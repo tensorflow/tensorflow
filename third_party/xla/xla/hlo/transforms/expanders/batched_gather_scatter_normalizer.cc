@@ -90,6 +90,28 @@ bool GetUpdatedIndicesAreSorted(bool indices_are_sorted,
          absl::c_is_sorted(updated_index_map);
 }
 
+// If `scatter_indices` is static and every non-batching, non-vector dimension
+// has size <= 1, each batch element emits at most one update into its disjoint
+// operand batch slice, so the normalized scatter has unique indices.
+bool GetUpdatedUniqueIndices(const HloScatterInstruction* scatter) {
+  if (scatter->unique_indices()) {
+    return true;
+  }
+  const Shape& indices_shape = scatter->scatter_indices()->shape();
+  if (!indices_shape.is_static()) {
+    return false;
+  }
+  const ScatterDimensionNumbers& dims = scatter->scatter_dimension_numbers();
+  const int64_t index_vector_dim = dims.index_vector_dim();
+  for (int64_t dim = 0; dim < indices_shape.dimensions().size(); ++dim) {
+    if (dim != index_vector_dim && indices_shape.dimensions(dim) > 1 &&
+        !absl::c_linear_search(dims.scatter_indices_batching_dims(), dim)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 // Update gather/scater indices by adding fake batching iota dimensions.
 HloInstruction* CreateConcatIndices(
     HloInstruction* inst, HloInstruction* indices, int64_t index_vector_dim,
@@ -210,7 +232,7 @@ absl::StatusOr<HloInstruction*> NormalizeBatchScatter(
       GetUpdatedIndicesAreSorted(scatter->indices_are_sorted(),
                                  dims.scatter_indices_batching_dims(),
                                  scatter_dims_to_operand_dims),
-      scatter->unique_indices()));
+      GetUpdatedUniqueIndices(scatter)));
 }
 
 }  // namespace

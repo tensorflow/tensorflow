@@ -21,6 +21,7 @@ limitations under the License.
 #include <gtest/gtest.h>
 #include "absl/strings/string_view.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
+#include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 
@@ -409,6 +410,81 @@ ENTRY %Scatter (input_tensor: f32[50,49,48,47,46,0], scatter_indices: s64[10,9,8
     CHECK-SAME:     index_vector_dim=4,
     CHECK-SAME:     to_apply=%add_F32.v3
   )");
+}
+
+TEST_F(BatchedGatherScatterNormalizerTest,
+       NormalizeBatchScatterUniqueIndicesInference) {
+  constexpr absl::string_view kModuleStr = R"(
+HloModule BatchedScatterUniqueIndices
+
+%add_F32 (lhs: f32[], rhs: f32[]) -> f32[] {
+  %lhs = f32[] parameter(0)
+  %rhs = f32[] parameter(1)
+  ROOT %add = f32[] add(f32[] %lhs, f32[] %rhs)
+}
+
+ENTRY %main {
+  %op = f32[4,6,8] parameter(0)
+  %idx_singleton = s32[4,1,1] parameter(1)
+  %upd_singleton = f32[4,1,8] parameter(2)
+  %s_singleton = f32[4,6,8] scatter(%op, %idx_singleton, %upd_singleton),
+    update_window_dims={2}, inserted_window_dims={1},
+    scatter_dims_to_operand_dims={1}, input_batching_dims={0},
+    scatter_indices_batching_dims={0}, index_vector_dim=2, to_apply=%add_F32
+
+  %idx_multi_coord = s32[4,1,2] parameter(3)
+  %upd_multi_coord = f32[4,1] parameter(4)
+  %s_multi_coord = f32[4,6,8] scatter(%op, %idx_multi_coord, %upd_multi_coord),
+    update_window_dims={}, inserted_window_dims={1,2},
+    scatter_dims_to_operand_dims={1,2}, input_batching_dims={0},
+    scatter_indices_batching_dims={0}, index_vector_dim=2, to_apply=%add_F32
+
+  %idx_implicit_vec = s32[4,1] parameter(5)
+  %s_implicit_vec = f32[4,6,8] scatter(%op, %idx_implicit_vec, %upd_singleton),
+    update_window_dims={2}, inserted_window_dims={1},
+    scatter_dims_to_operand_dims={1}, input_batching_dims={0},
+    scatter_indices_batching_dims={0}, index_vector_dim=2, to_apply=%add_F32
+
+  %idx_multi = s32[4,2,1] parameter(6)
+  %upd_multi = f32[4,2,8] parameter(7)
+  %s_multi = f32[4,6,8] scatter(%op, %idx_multi, %upd_multi),
+    update_window_dims={2}, inserted_window_dims={1},
+    scatter_dims_to_operand_dims={1}, input_batching_dims={0},
+    scatter_indices_batching_dims={0}, index_vector_dim=2, to_apply=%add_F32
+
+  %s_preserve_unique = f32[4,6,8] scatter(%op, %idx_multi, %upd_multi),
+    update_window_dims={2}, inserted_window_dims={1},
+    scatter_dims_to_operand_dims={1}, input_batching_dims={0},
+    scatter_indices_batching_dims={0}, index_vector_dim=2, unique_indices=true,
+    to_apply=%add_F32
+
+  %idx_dyn = s32[4,<=1,1] parameter(8)
+  %upd_dyn = f32[4,<=1,8] parameter(9)
+  %s_dyn = f32[4,6,8] scatter(%op, %idx_dyn, %upd_dyn),
+    update_window_dims={2}, inserted_window_dims={1},
+    scatter_dims_to_operand_dims={1}, input_batching_dims={0},
+    scatter_indices_batching_dims={0}, index_vector_dim=2, to_apply=%add_F32
+
+  ROOT %out = (f32[4,6,8], f32[4,6,8], f32[4,6,8], f32[4,6,8], f32[4,6,8],
+               f32[4,6,8])
+    tuple(%s_singleton, %s_multi_coord, %s_implicit_vec, %s_multi,
+          %s_preserve_unique, %s_dyn)
+})";
+
+  ASSERT_OK_AND_ASSIGN(
+      auto module,
+      RunAndCheckHloRewrite(kModuleStr, BatchedGatherScatterNormalizer(),
+                            /*expect_change=*/true));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  auto is_unique = [&](int i) {
+    return Cast<HloScatterInstruction>(root->operand(i))->unique_indices();
+  };
+  EXPECT_TRUE(is_unique(0)) << "singleton";
+  EXPECT_TRUE(is_unique(1)) << "multi_coord_index_vector";
+  EXPECT_TRUE(is_unique(2)) << "implicit_index_vector_dim";
+  EXPECT_FALSE(is_unique(3)) << "multi_update";
+  EXPECT_TRUE(is_unique(4)) << "preserve_unique_indices";
+  EXPECT_FALSE(is_unique(5)) << "dynamic_scatter_dim";
 }
 
 TEST_F(BatchedGatherScatterNormalizerTest, IndexVectorDimOnLastDim) {
