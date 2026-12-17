@@ -1217,7 +1217,7 @@ absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>> CommonPjRtClient::Load(
 }
 
 absl::Status CommonPjRtClient::ResolveAddressableDevices(
-    PjRtExecutable* executable, const CompileOptions& compile_options,
+    PjRtExecutableInterface* executable, const CompileOptions& compile_options,
     std::vector<PjRtLoadedExecutable::LogicalDeviceIds>&
         addressable_device_logical_ids,
     std::vector<PjRtDevice*>& addressable_devices,

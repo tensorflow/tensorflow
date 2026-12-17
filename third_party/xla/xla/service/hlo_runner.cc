@@ -247,7 +247,7 @@ class HloRunnerExecutable : public OpaqueExecutable {
       : OpaqueExecutable(creator),
         loaded_executable_(std::move(loaded_executable)) {}
 
-  PjRtExecutable* executable() const {
+  PjRtExecutableInterface* executable() const {
     if (executable_ != nullptr) {
       return executable_.get();
     }

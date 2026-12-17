@@ -124,7 +124,9 @@ class PjRtExecutable final
   // PjRtCompatibleExecutable implementation.
 
   xla::PjRtExecutable* pjrt_executable() override {
-    return pjrt_executable_.get();
+    return pjrt_executable_ != nullptr
+               ? pjrt_executable_->down_cast<xla::PjRtExecutable>()
+               : nullptr;
   }
   xla::PjRtExecutableRef shared_ptr_pjrt_executable() override {
     return pjrt_executable_;
@@ -216,7 +218,7 @@ class PjRtExecutable final
 
     // Serializes the common metadata and a `PjRtExecutable`.
     absl::StatusOr<std::string> Serialize(
-        xla::PjRtExecutable* pjrt_executable) const;
+        xla::PjRtExecutableInterface* pjrt_executable) const;
 
     // Deserializes the common metadata and finds the span of the serialized
     // executable string in the `serialized_executable`, which can be

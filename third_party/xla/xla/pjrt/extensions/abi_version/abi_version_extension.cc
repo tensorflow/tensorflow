@@ -66,8 +66,9 @@ PJRT_Error* ExecutableGetAbiVersion(PJRT_Executable_GetAbiVersion_Args* args) {
   PJRT_RETURN_IF_ERROR(ActualStructSizeIsGreaterOrEqual(
       "PJRT_Executable_GetAbiVersion_Args",
       PJRT_Executable_GetAbiVersion_Args_STRUCT_SIZE, args->struct_size));
-  PJRT_ASSIGN_OR_RETURN(auto version,
-                        args->executable->executable->GetAbiVersion());
+  PJRT_ASSIGN_OR_RETURN(
+      auto version,
+      xla::PjRtExecutableInterface::FromC(args->executable)->GetAbiVersion());
   args->abi_version = new PJRT_ExecutableAbiVersion{std::move(version)};
   return nullptr;
 }

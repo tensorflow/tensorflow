@@ -2174,10 +2174,14 @@ absl::StatusOr<PjRtExecutableRef> PjRtStreamExecutorRawClient::CrossCompile(
 }
 
 absl::Status PjRtStreamExecutorExecutableLoadState::Preload(
-    PjRtExecutable* executable) {
-  return executable->down_cast<StreamExecutorExecutable>()
-      ->GetOrLoadExecutable(raw_client_->client())
-      .status();
+    PjRtExecutableInterface* executable) {
+  auto* se_executable = executable != nullptr
+                            ? executable->down_cast<StreamExecutorExecutable>()
+                            : nullptr;
+  if (se_executable == nullptr) {
+    return absl::InvalidArgumentError("Expected StreamExecutorExecutable.");
+  }
+  return se_executable->GetOrLoadExecutable(raw_client_->client()).status();
 }
 
 absl::StatusOr<PjRtExecutableLoadStateRef>

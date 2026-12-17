@@ -67,6 +67,7 @@ limitations under the License.
 #include "xla/pjrt/gpu/se_gpu_pjrt_client.h"
 #include "xla/pjrt/pjrt_common.h"
 #include "xla/pjrt/pjrt_compiler.h"
+#include "xla/pjrt/pjrt_executable.h"
 #include "xla/pjrt/se/pjrt_stream_executor_client.h"
 #include "xla/service/custom_call_target_registry.h"
 #include "xla/service/device_assignment.h"
@@ -459,7 +460,8 @@ TEST_F(PjrtCApiGpuExecutableTest, GetCompiledMemoryStats) {
   TF_ASSERT_OK_AND_ASSIGN(auto stats,
                           pjrt::GetCompiledMemoryStats(api_, executable.get()));
   TF_ASSERT_OK_AND_ASSIGN(auto ref_stats,
-                          executable.get()->get()->GetCompiledMemoryStats());
+                          xla::PjRtExecutableInterface::FromC(executable.get())
+                              ->GetCompiledMemoryStats());
   EXPECT_EQ(ref_stats.generated_code_size_in_bytes,
             stats.generated_code_size_in_bytes);
   EXPECT_EQ(ref_stats.argument_size_in_bytes, stats.argument_size_in_bytes);
@@ -485,8 +487,9 @@ TEST_F(PjrtCApiGpuExecutableTest, GetNumOutputs) {
   LogFatalIfPjrtError(api_->PJRT_Executable_NumOutputs(&num_outputs_args),
                       api_);
 
-  TF_ASSERT_OK_AND_ASSIGN(auto ref_output_shapes,
-                          executable.get()->get()->GetOutputShapes());
+  TF_ASSERT_OK_AND_ASSIGN(
+      auto ref_output_shapes,
+      xla::PjRtExecutableInterface::FromC(executable.get())->GetOutputShapes());
   EXPECT_EQ(num_outputs_args.num_outputs, ref_output_shapes.size());
 }
 

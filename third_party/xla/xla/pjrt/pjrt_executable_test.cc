@@ -15,6 +15,7 @@ limitations under the License.
 #include "xla/pjrt/pjrt_executable.h"
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -24,7 +25,10 @@ limitations under the License.
 #include "absl/container/flat_hash_map.h"
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
+#include "absl/status/statusor.h"
+#include "absl/strings/string_view.h"
 #include "xla/client/executable_build_options.h"
+#include "xla/pjrt/c/pjrt_c_api.h"
 #include "xla/pjrt/proto/compile_options.pb.h"
 #include "xla/pjrt/proto/executable_metadata.pb.h"
 #include "xla/pjrt/proto/execute_options.pb.h"
@@ -305,6 +309,142 @@ TEST(IsEarlyExitCompilationTest, CombinedEnvOptionOverrides) {
        std::string("EARLY_EXIT_POINT_AFTER_CONFIG_ASSIGNMENT")},
       {"xla_early_exit_with_layouts", false}};
   EXPECT_TRUE(IsEarlyExitCompilation(options));
+}
+
+class FakeExecutableA : public PjRtExecutable {
+ public:
+  explicit FakeExecutableA(int* destroy_count = nullptr)
+      : destroy_count_(destroy_count) {}
+  ~FakeExecutableA() override {
+    if (destroy_count_ != nullptr) {
+      ++(*destroy_count_);
+    }
+  }
+  int num_replicas() const override { return 2; }
+  int num_partitions() const override { return 3; }
+  int64_t SizeOfGeneratedCodeInBytes() const override { return 42; }
+  absl::string_view name() const override { return "fake_a"; }
+  absl::StatusOr<std::vector<std::vector<absl::string_view>>>
+  GetParameterMemoryKinds() const override {
+    return std::vector<std::vector<absl::string_view>>{};
+  }
+  absl::StatusOr<std::vector<std::vector<absl::string_view>>>
+  GetOutputMemoryKinds() const override {
+    return std::vector<std::vector<absl::string_view>>{};
+  }
+
+ private:
+  int* destroy_count_;
+};
+
+class FakeExecutableB : public PjRtExecutable {
+ public:
+  int num_replicas() const override { return 1; }
+  int num_partitions() const override { return 1; }
+  int64_t SizeOfGeneratedCodeInBytes() const override { return 0; }
+  absl::string_view name() const override { return "fake_b"; }
+  absl::StatusOr<std::vector<std::vector<absl::string_view>>>
+  GetParameterMemoryKinds() const override {
+    return std::vector<std::vector<absl::string_view>>{};
+  }
+  absl::StatusOr<std::vector<std::vector<absl::string_view>>>
+  GetOutputMemoryKinds() const override {
+    return std::vector<std::vector<absl::string_view>>{};
+  }
+};
+
+TEST(PjRtExecutableInterfaceTest, CApiRoundTripRefCountAndDownCast) {
+  int destroy_count = 0;
+  PjRtExecutableRef ref = tsl::MakeRef<FakeExecutableA>(&destroy_count);
+  PJRT_Executable* c_exec = ref->ToCApiPtr();
+  PjRtExecutableInterface* iface = PjRtExecutableInterface::FromC(c_exec);
+  EXPECT_EQ(iface, ref.get());
+  EXPECT_EQ(iface->num_replicas(), 2);
+  EXPECT_EQ(iface->num_partitions(), 3);
+  EXPECT_EQ(iface->SizeOfGeneratedCodeInBytes(), 42);
+  EXPECT_EQ(iface->name(), "fake_a");
+  EXPECT_NE(iface->down_cast<FakeExecutableA>(), nullptr);
+  EXPECT_EQ(iface->down_cast<FakeExecutableB>(), nullptr);
+
+  iface->AddRef();
+  ref.reset();
+  EXPECT_EQ(destroy_count, 0);
+  iface->DropRef();
+  EXPECT_EQ(destroy_count, 1);
+}
+
+TEST(PjRtExecutableInterfaceTest, ForeignAndNullVtableFallbacks) {
+  PJRT_Executable_FunctionTable foreign_vtable = {};
+  PJRT_Executable foreign_exec = {&foreign_vtable};
+  PjRtExecutableInterface* iface =
+      PjRtExecutableInterface::FromC(&foreign_exec);
+  EXPECT_EQ(iface->down_cast<PjRtExecutable>(), nullptr);
+  EXPECT_EQ(iface->GetHloModule().status().code(),
+            absl::StatusCode::kUnimplemented);
+  EXPECT_EQ(iface->GetOutputShapes().status().code(),
+            absl::StatusCode::kUnimplemented);
+  EXPECT_EQ(iface->GetCompiledMemoryStats().status().code(),
+            absl::StatusCode::kUnimplemented);
+  EXPECT_EQ(iface->SerializeExecutable().status().code(),
+            absl::StatusCode::kUnimplemented);
+  EXPECT_EQ(iface->FingerprintExecutable().status().code(),
+            absl::StatusCode::kUnimplemented);
+  EXPECT_EQ(iface->GetCompileOptions().status().code(),
+            absl::StatusCode::kUnimplemented);
+  EXPECT_EQ(iface->GetUnoptimizedHloModule(), std::nullopt);
+  EXPECT_EQ(iface->GetParameterShardings(), std::nullopt);
+  EXPECT_EQ(iface->GetOutputShardings(), std::nullopt);
+
+  PJRT_Executable null_vtable_exec = {nullptr};
+  EXPECT_EQ(PjRtExecutableInterface::FromC(&null_vtable_exec)
+                ->down_cast<PjRtExecutable>(),
+            nullptr);
+}
+
+TEST(PjRtExecutableInterfaceTest, GetOrCreateUserData) {
+  static int dtor_count = 0;
+  dtor_count = 0;
+  const char key1 = 0;
+  const char key2 = 0;
+  auto dtor = +[](void* data) {
+    ++dtor_count;
+    delete static_cast<int*>(data);
+  };
+
+  {
+    PjRtExecutableRef ref = tsl::MakeRef<FakeExecutableA>();
+    PJRT_Executable* c_exec = ref->ToCApiPtr();
+
+    // Null create performs lookup only.
+    EXPECT_EQ(
+        c_exec->vtable->get_or_create_user_data(c_exec, &key1, nullptr, dtor),
+        nullptr);
+    // create returning nullptr does not poison the key.
+    EXPECT_EQ(c_exec->vtable->get_or_create_user_data(
+                  c_exec, &key1,
+                  +[](PJRT_Executable*) -> void* { return nullptr; }, dtor),
+              nullptr);
+
+    void* v1 = c_exec->vtable->get_or_create_user_data(
+        c_exec, &key1, +[](PJRT_Executable*) -> void* { return new int(10); },
+        dtor);
+    ASSERT_NE(v1, nullptr);
+    EXPECT_EQ(*static_cast<int*>(v1), 10);
+    // Reuses existing entry without invoking create.
+    EXPECT_EQ(
+        c_exec->vtable->get_or_create_user_data(c_exec, &key1, nullptr, dtor),
+        v1);
+
+    // Distinct key is isolated.
+    void* v2 = c_exec->vtable->get_or_create_user_data(
+        c_exec, &key2, +[](PJRT_Executable*) -> void* { return new int(20); },
+        dtor);
+    ASSERT_NE(v2, nullptr);
+    EXPECT_NE(v1, v2);
+    EXPECT_EQ(*static_cast<int*>(v2), 20);
+    EXPECT_EQ(dtor_count, 0);
+  }
+  EXPECT_EQ(dtor_count, 2);
 }
 
 }  // namespace
