@@ -1044,6 +1044,7 @@ CudaExecutor::VmmMemoryHandle& CudaExecutor::VmmMemoryHandle::operator=(
 
 absl::StatusOr<CudaExecutor::VmmMemoryHandle>
 CudaExecutor::RetainVmmMemoryHandle(void* ptr) const {
+  ScopedActivateContext activation(cuda_context_);
   CUmemGenericAllocationHandle handle;
   ABSL_RETURN_IF_ERROR(cuda::ToStatus(cuMemRetainAllocationHandle(&handle, ptr)));
 
@@ -1090,6 +1091,7 @@ absl::StatusOr<std::string> CudaExecutor::ExportFabricHandle(void* ptr) const {
         "ExportFabricHandle requires CUDA driver 12.3 or newer");
   }
 
+  ScopedActivateContext activation(cuda_context_);
   ABSL_ASSIGN_OR_RETURN(VmmMemoryHandle handle, RetainVmmMemoryHandle(ptr));
 
   FabricHandle fabric_handle;
@@ -1125,6 +1127,7 @@ absl::StatusOr<DeviceAddressBase> CudaExecutor::ImportFabricHandle(
   FabricHandle fabric_handle;
   memcpy(&fabric_handle, serialized.data(), sizeof(FabricHandle));
 
+  std::unique_ptr<ActivateContext> activation = Activate();
   CUmemGenericAllocationHandle handle;
   ABSL_RETURN_IF_ERROR(cuda::ToStatus(cuMemImportFromShareableHandle(
       &handle, &fabric_handle.handle, CU_MEM_HANDLE_TYPE_FABRIC)));
@@ -2492,6 +2495,7 @@ CudaExecutor::CreateMulticastMemory(uint64_t size, int num_devices) const {
 
 CudaExecutor::CudaMulticastMemory::~CudaMulticastMemory() {
   if (handle_ != 0) {
+    ScopedActivateContext activation(context_);
     for (auto const& [device_ordinal, mapped_memory_ptr] : mapped_devices_) {
       XLA_VLOG_DEVICE(3, device_ordinal) << "Unbind multicast: " << handle_;
       CHECK_OK(cuda::ToStatus(cuMulticastUnbind(handle_, device_ordinal,
@@ -2528,6 +2532,8 @@ absl::Status CudaExecutor::CudaMulticastMemory::Initialize(
                      num_devices, "."));
   }
 
+  context_ = cuda_executor->cuda_context_;
+  ScopedActivateContext activation(context_);
   CUmemAllocationProp properties = BuildVmmAllocationProp(
       cuda_executor->device_, cuda_executor->device_allocator_options_);
   ABSL_RETURN_IF_ERROR(cuda::ToStatus(cuMemGetAllocationGranularity(
@@ -2559,6 +2565,7 @@ absl::Status CudaExecutor::CudaMulticastMemory::SubscribeDevice(
   }
 
   XLA_VLOG_DEVICE(3, device_number) << "Subscribe to multicast: " << handle_;
+  ScopedActivateContext activation(context_);
   ABSL_RETURN_IF_ERROR(cuda::ToStatus(cuMulticastAddDevice(handle_, device_number)));
   subscribed_devices_++;
   return absl::OkStatus();
@@ -2585,6 +2592,7 @@ absl::StatusOr<void*> CudaExecutor::CudaMulticastMemory::MapMemory(
     return absl::FailedPreconditionError("All devices should be subscribed.");
   }
 
+  ScopedActivateContext activation(cuda_executor->cuda_context_);
   ABSL_ASSIGN_OR_RETURN(CudaExecutor::VmmMemoryHandle memory_handle,
                    cuda_executor->RetainVmmMemoryHandle(location.opaque()));
 
