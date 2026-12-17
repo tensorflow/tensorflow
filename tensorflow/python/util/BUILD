@@ -709,6 +709,7 @@ tf_py_strict_test(
     srcs = ["tf_decorator_test.py"],
     deps = [
         ":tf_decorator_py",
+        ":tf_export",
         ":tf_inspect",
         "//tensorflow/python/platform:client_testlib",
         "//tensorflow/python/platform:tf_logging",

@@ -21,6 +21,7 @@ import inspect
 from tensorflow.python.platform import test
 from tensorflow.python.platform import tf_logging as logging
 from tensorflow.python.util import tf_decorator
+from tensorflow.python.util import tf_export
 from tensorflow.python.util import tf_inspect
 
 
@@ -130,6 +131,18 @@ class TfDecoratorTest(test.TestCase):
         argspec,
         tf_decorator.TFDecorator('', test_function, '',
                                  argspec).decorator_argspec)
+
+  def testSignaturePreservesAnnotatedArgspec(self):
+
+    def target(value: int, other=1, *rest: float, flag: bool = True,
+               **options: str) -> None:
+      del value, other, rest, flag, options
+      return None
+
+    decorated = tf_decorator.TFDecorator(
+        'annotated', target, decorator_argspec=inspect.getfullargspec(target))
+    self.assertEqual(inspect.signature(target), inspect.signature(decorated))
+    self.assertIsNone(decorated(3, 4, 1.0, flag=True, state='ready'))
 
   def testInitSetsDecoratorNameToTargetName(self):
     self.assertEqual('test_function',
@@ -262,6 +275,43 @@ class TfMakeDecoratorTest(test.TestCase):
             inspect.Parameter('kwargs', inspect.Parameter.VAR_KEYWORD),
         ]),
     )
+
+  def testSignaturePreservesAnnotatedArgspec(self):
+
+    def target(value: int, *args: float, option: 'str' = 'default',
+               **kwargs: bool) -> 'tuple':
+      return value, args, option, kwargs
+
+    def wrapper(*args, **kwargs):
+      return target(*args, **kwargs)
+
+    decorated = tf_decorator.make_decorator(
+        target, wrapper, decorator_argspec=inspect.getfullargspec(target))
+    self.assertEqual(inspect.signature(target), inspect.signature(decorated))
+    self.assertEqual((3, (1.0,), 'chosen', {'enabled': True}),
+                     decorated(3, 1.0, option='chosen', enabled=True))
+
+  def testKwargOnlyPreservesSignatureAnnotations(self):
+
+    def target(value: 'str', scale: float = 1.0, *,
+               label: str = 'ready') -> 'tuple':
+      return value, scale, label
+
+    decorated = tf_export.kwarg_only(target)
+    self.assertEqual(inspect.signature(target), inspect.signature(decorated))
+    self.assertEqual(('value', 2.0, 'checked'),
+                     decorated(value='value', scale=2.0, label='checked'))
+
+  def testKwargOnlyPreservesUnannotatedSignatureDefaults(self):
+
+    def target(value, scale=1.0, *, label='ready'):
+      return value, scale, label
+
+    decorated = tf_export.kwarg_only(target)
+    self.assertEqual(inspect.signature(target), inspect.signature(decorated))
+    self.assertEqual(('value', 1.0, 'ready'), decorated(value='value'))
+    with self.assertRaisesRegex(TypeError, 'only takes keyword args'):
+      decorated('value')
 
   def testSetsDecoratorNameToFunctionThatCallsMakeDecoratorIfAbsent(self):
 

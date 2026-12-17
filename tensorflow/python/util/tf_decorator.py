@@ -79,6 +79,7 @@ def fullargspec_to_signature(
     fullargspec: inspect.FullArgSpec) -> inspect.Signature:
   """Repackages fullargspec information into an equivalent inspect.Signature."""
   defaults = _make_default_values(fullargspec)
+  annotations = fullargspec.annotations or {}
   parameters = []
 
   for arg in fullargspec.args:
@@ -87,12 +88,19 @@ def fullargspec_to_signature(
             arg,
             inspect.Parameter.POSITIONAL_OR_KEYWORD,
             default=defaults.get(arg, inspect.Parameter.empty),
+            annotation=annotations.get(arg, inspect.Parameter.empty),
         )
     )
 
   if fullargspec.varargs is not None:
     parameters.append(
-        inspect.Parameter(fullargspec.varargs, inspect.Parameter.VAR_POSITIONAL)
+        inspect.Parameter(
+            fullargspec.varargs,
+            inspect.Parameter.VAR_POSITIONAL,
+            annotation=annotations.get(
+                fullargspec.varargs, inspect.Parameter.empty
+            ),
+        )
     )
 
   for kwarg in fullargspec.kwonlyargs:
@@ -101,15 +109,25 @@ def fullargspec_to_signature(
             kwarg,
             inspect.Parameter.KEYWORD_ONLY,
             default=defaults.get(kwarg, inspect.Parameter.empty),
+            annotation=annotations.get(kwarg, inspect.Parameter.empty),
         )
     )
 
   if fullargspec.varkw is not None:
     parameters.append(
-        inspect.Parameter(fullargspec.varkw, inspect.Parameter.VAR_KEYWORD)
+        inspect.Parameter(
+            fullargspec.varkw,
+            inspect.Parameter.VAR_KEYWORD,
+            annotation=annotations.get(
+                fullargspec.varkw, inspect.Parameter.empty
+            ),
+        )
     )
 
-  return inspect.Signature(parameters)
+  return inspect.Signature(
+      parameters,
+      return_annotation=annotations.get('return', inspect.Signature.empty),
+  )
 
 
 def make_decorator(target,
