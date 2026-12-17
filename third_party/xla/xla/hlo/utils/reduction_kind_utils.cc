@@ -108,6 +108,10 @@ std::optional<Literal> GetReductionIdentity(ReductionKind kind,
                                             PrimitiveType type) {
   switch (kind) {
     case ReductionKind::SUM:
+      if (primitive_util::IsFloatingPointType(type) &&
+          !primitive_util::HasPositiveZero(type)) {
+        return std::nullopt;
+      }
       return LiteralUtil::Zero(type);
     case ReductionKind::PRODUCT:
       return LiteralUtil::One(type);

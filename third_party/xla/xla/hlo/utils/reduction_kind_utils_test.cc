@@ -33,5 +33,21 @@ TEST(GetReductionIdentity, NoCrashForComplexType) {
   EXPECT_FALSE(identity.has_value());
 }
 
+TEST(GetReductionIdentity, SumReturnsNulloptForZerolessFloat) {
+  EXPECT_FALSE(GetReductionIdentity(ReductionKind::SUM, F8E8M0FNU).has_value());
+  EXPECT_TRUE(
+      GetReductionIdentity(ReductionKind::PRODUCT, F8E8M0FNU).has_value());
+  EXPECT_TRUE(GetReductionIdentity(ReductionKind::MIN, F8E8M0FNU).has_value());
+  EXPECT_TRUE(GetReductionIdentity(ReductionKind::MAX, F8E8M0FNU).has_value());
+}
+
+TEST(GetReductionIdentity, SumPreservesTypesWithZero) {
+  for (PrimitiveType type :
+       {F32, BF16, F16, F8E4M3FN, F8E5M2, F4E2M1FN, S32, U32, C64, C128}) {
+    EXPECT_TRUE(GetReductionIdentity(ReductionKind::SUM, type).has_value())
+        << PrimitiveType_Name(type);
+  }
+}
+
 }  // namespace
 }  // namespace xla

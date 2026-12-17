@@ -22425,6 +22425,130 @@ ENTRY entry {
                   _, _, op::Gather(op::Shape("bf16[7816,4096]"), _)))));
 }
 
+TEST_P(SpmdPartitioningTest,
+       ScatterIndexPassthroughZerolessFloatSumFallsBackToReplication) {
+  constexpr absl::string_view kReplicatedOperandHlo = R"(
+HloModule module
+
+add {
+  lhs = f8e8m0fnu[] parameter(0)
+  rhs = f8e8m0fnu[] parameter(1)
+  ROOT add = f8e8m0fnu[] add(lhs, rhs)
+}
+
+ENTRY entry {
+  %operand = f8e8m0fnu[8,4] parameter(0), sharding={replicated}
+  %indices = s32[4,1] parameter(1), sharding={devices=[4,1]<=[4]}
+  %updates = f8e8m0fnu[4,4] parameter(2), sharding={devices=[4,1]<=[4]}
+  ROOT %scatter = f8e8m0fnu[8,4] scatter(%operand, %indices, %updates),
+      update_window_dims={1},
+      inserted_window_dims={0},
+      scatter_dims_to_operand_dims={0},
+      index_vector_dim=1,
+      to_apply=add,
+      sharding={replicated}
+})";
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> module,
+      PartitionComputation(kReplicatedOperandHlo, /*num_devices=*/4));
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              op::Scatter(op::Parameter(0), op::AllGather(op::Parameter(1)),
+                          op::AllGather(op::Parameter(2))));
+
+  SpmdPartitionerOptions no_conflicts_options;
+  no_conflicts_options.need_resolve_conflicts = false;
+  EXPECT_THAT(PartitionComputation(kReplicatedOperandHlo, /*num_devices=*/4,
+                                   no_conflicts_options),
+              absl_testing::StatusIs(absl::StatusCode::kInternal));
+
+  // Operand window sharding stays partitioned while index passthrough gathers.
+  constexpr absl::string_view kWindowShardedOperandHlo = R"(
+HloModule module
+
+add {
+  lhs = f8e8m0fnu[] parameter(0)
+  rhs = f8e8m0fnu[] parameter(1)
+  ROOT add = f8e8m0fnu[] add(lhs, rhs)
+}
+
+ENTRY entry {
+  %operand = f8e8m0fnu[8,4] parameter(0), sharding={devices=[1,2,2]<=[4] last_tile_dim_replicate}
+  %indices = s32[4,1] parameter(1), sharding={devices=[2,1,2]<=[2,2]T(1,0) last_tile_dim_replicate}
+  %updates = f8e8m0fnu[4,4] parameter(2), sharding={devices=[2,2]<=[2,2]T(1,0)}
+  ROOT %scatter = f8e8m0fnu[8,4] scatter(%operand, %indices, %updates),
+      update_window_dims={1},
+      inserted_window_dims={0},
+      scatter_dims_to_operand_dims={0},
+      index_vector_dim=1,
+      to_apply=add,
+      sharding={devices=[1,2,2]<=[4] last_tile_dim_replicate}
+})";
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> window_module,
+      PartitionComputation(kWindowShardedOperandHlo, /*num_devices=*/4));
+  EXPECT_THAT(window_module->entry_computation()->root_instruction(),
+              op::Scatter(op::Shape("f8e8m0fnu[8,2]"), op::Shape("s32[4,1]"),
+                          op::Shape("f8e8m0fnu[4,2]")));
+}
+
+TEST_P(SpmdPartitioningTest,
+       ScatterIndexPassthroughWithIdentityKeepsAllReduce) {
+  struct Case {
+    absl::string_view name;
+    absl::string_view type;
+    absl::string_view op;
+  };
+  static constexpr Case kCases[] = {
+      {"e8m0_mul", "f8e8m0fnu", "multiply"},
+      {"e8m0_max", "f8e8m0fnu", "maximum"},
+      {"e8m0_min", "f8e8m0fnu", "minimum"},
+      {"e4m3_add", "f8e4m3fn", "add"},
+      {"bf16_add", "bf16", "add"},
+      {"f32_add", "f32", "add"},
+      {"s32_add", "s32", "add"},
+      {"c64_add", "c64", "add"},
+  };
+  for (const Case& test_case : kCases) {
+    SCOPED_TRACE(test_case.name);
+    const std::string hlo = absl::StrCat(
+        "HloModule module\n"
+        "reduce {\n"
+        "  lhs = ",
+        test_case.type,
+        "[] parameter(0)\n"
+        "  rhs = ",
+        test_case.type,
+        "[] parameter(1)\n"
+        "  ROOT r = ",
+        test_case.type, "[] ", test_case.op,
+        "(lhs, rhs)\n"
+        "}\n"
+        "ENTRY entry {\n"
+        "  %operand = ",
+        test_case.type,
+        "[8,4] parameter(0), sharding={replicated}\n"
+        "  %indices = s32[4,1] parameter(1), sharding={devices=[4,1]<=[4]}\n"
+        "  %updates = ",
+        test_case.type,
+        "[4,4] parameter(2), sharding={devices=[4,1]<=[4]}\n"
+        "  ROOT %scatter = ",
+        test_case.type,
+        "[8,4] scatter(%operand, %indices, %updates),\n"
+        "      update_window_dims={1},\n"
+        "      inserted_window_dims={0},\n"
+        "      scatter_dims_to_operand_dims={0},\n"
+        "      index_vector_dim=1,\n"
+        "      to_apply=reduce,\n"
+        "      sharding={replicated}\n"
+        "}");
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         PartitionComputation(hlo, /*num_devices=*/4));
+    EXPECT_THAT(module->entry_computation()->root_instruction(),
+                op::AllReduce(op::Scatter(_, _, _)));
+  }
+}
+
 TEST_P(SpmdPartitioningTest, SliceTo1) {
   const char* const hlo_string = R"(
 HloModule module
