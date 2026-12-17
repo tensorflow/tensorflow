@@ -1081,9 +1081,11 @@ class Queue {
       std::vector<std::unique_ptr<TaskType>>* output_tasks)
       TF_EXCLUSIVE_LOCKS_REQUIRED(mu_);
 
-  // Determines whether the open batch residing at the back of
-  // 'high_priority_batches_' is currently schedulable.
-  bool IsOpenBatchSchedulable() const TF_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+  // Returns whether PeekBatchPriorityImpl() returns a priority: a queued warmup
+  // task (when !enable_warmup_queue_), a schedulable priority-aware queue, or a
+  // schedulable legacy closed/open batch. Does not cover standalone
+  // low-priority batches from ScheduleLowPriorityBatch().
+  bool HasSchedulableBatch() const TF_EXCLUSIVE_LOCKS_REQUIRED(mu_);
 
   std::optional<BatchPriorityKey> PeekBatchPriorityImpl() const
       TF_EXCLUSIVE_LOCKS_REQUIRED(mu_);
@@ -1133,7 +1135,8 @@ class Queue {
 
   // Retrieves the tasks up to the specified size from the low priority task
   // queue. It will immediately return an empty vector when
-  // enable_priority_queue is false.
+  // enable_priority_aware_batch_scheduler is true or enable_priority_queue is
+  // false.
   std::vector<std::unique_ptr<TaskType>> GetLowPriorityTasks(size_t size);
 
   const typename SharedBatchScheduler<TaskType>::QueueOptions options_;
@@ -1860,20 +1863,16 @@ absl::Status Queue<TaskType>::Schedule(std::unique_ptr<TaskType>* task) {
           num_batch_notifications = output_tasks.size();
         }
       }
-    } else if (options_.enable_priority_aware_batch_scheduler) {
-      if ((*task)->size() > options_.input_batch_size_limit) {
-        return absl::InvalidArgumentError(absl::StrFormat(
-            "Task size %d is larger than maximum input batch size %d",
-            (*task)->size(), options_.input_batch_size_limit));
-      }
-      TF_RETURN_IF_ERROR(
-          tasks_priority_queue_.AddTask(task, env_->NowMicros()));
-      if (!schedulable_batch_ && IsOpenBatchSchedulable()) {
-        schedulable_batch_ = true;
-        num_batch_notifications = 1;
-      }
     } else {
-      if (IsLowPriorityTask(task)) {
+      if (options_.enable_priority_aware_batch_scheduler) {
+        if ((*task)->size() > options_.input_batch_size_limit) {
+          return absl::InvalidArgumentError(absl::StrFormat(
+              "Task size %d is larger than maximum input batch size %d",
+              (*task)->size(), options_.input_batch_size_limit));
+        }
+        TF_RETURN_IF_ERROR(
+            tasks_priority_queue_.AddTask(task, env_->NowMicros()));
+      } else if (IsLowPriorityTask(task)) {
         // Insert the task to the low priority task queue instead of the high
         // priority batch queue below.
         TF_RETURN_IF_ERROR(ValidateLowPriorityTaskQueueCapacity(**task));
@@ -1883,12 +1882,10 @@ absl::Status Queue<TaskType>::Schedule(std::unique_ptr<TaskType>* task) {
       }
 
       // Check if the batch queue has a schedulable batch and mark it
-      // schedulable if it not already marked.
-      if (!schedulable_batch_) {
-        if (GetBatches().size() > 1 || IsOpenBatchSchedulable()) {
-          schedulable_batch_ = true;
-          num_batch_notifications = 1;
-        }
+      // schedulable if it is not already marked.
+      if (!schedulable_batch_ && HasSchedulableBatch()) {
+        schedulable_batch_ = true;
+        num_batch_notifications = 1;
       }
     }
   }
@@ -2073,7 +2070,7 @@ Queue<TaskType>::ScheduleBatch(bool* is_warmup_batch) {
       std::deque<std::unique_ptr<Batch<TaskType>>>& batches = GetBatches();
 
       // Consider closing the open batch at this time, to schedule it.
-      if (batches.size() == 1 && IsOpenBatchSchedulable()) {
+      if (batches.size() == 1 && HasSchedulableBatch()) {
         // Just in time merging of low priority tasks into the open batch.
         PadOpenBatchWithLowPriorityTasks();
         // Support BatchPaddingPolicy::kBatchDown and
@@ -2148,6 +2145,9 @@ Queue<TaskType>::ScheduleBatch(bool* is_warmup_batch) {
 
     // Otherwise, increment the counter and return the batch.
     ++num_batches_being_processed_;
+    if (options_.enable_priority_aware_batch_scheduler) {
+      schedulable_batch_ = HasSchedulableBatch();
+    }
   }
   return batch_to_schedule;
 }
@@ -2156,9 +2156,10 @@ template <typename TaskType>
 std::vector<std::unique_ptr<TaskType>> Queue<TaskType>::GetLowPriorityTasks(
     size_t size) {
   std::vector<std::unique_ptr<TaskType>> low_priority_tasks_to_pad;
-  // If priority queue is not enabled, immediately return instead of attempting
-  // to acquire a lock.
-  if (!options_.enable_priority_queue || size == 0)
+  // If priority queue is not enabled (or priority-aware scheduler is managing
+  // tasks directly), immediately return instead of acquiring a lock.
+  if (options_.enable_priority_aware_batch_scheduler ||
+      !options_.enable_priority_queue || size == 0)
     return low_priority_tasks_to_pad;
   {
     mutex_lock l(mu_);
@@ -2282,7 +2283,7 @@ absl::Status Queue<TaskType>::SplitInputBatchIntoSubtasks(
 }
 
 template <typename TaskType>
-bool Queue<TaskType>::IsOpenBatchSchedulable() const {
+bool Queue<TaskType>::HasSchedulableBatch() const {
   return PeekBatchPriorityImpl().has_value();
 }
 

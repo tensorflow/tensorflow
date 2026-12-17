@@ -4445,6 +4445,40 @@ TEST(SharedBatchSchedulerNonPriorityAwareTest,
   EXPECT_FALSE(queue->GetPriorityQueueState().has_value());
 }
 
+// Tests that Schedule() notifies the scheduler when a task closes a batch,
+// although the batch that the task opens is not schedulable yet.
+TEST(SharedBatchSchedulerNonPriorityAwareTest,
+     ScheduleNotifiesWhenTaskClosesBatch) {
+  test_util::FakeClockEnv env(Env::Default());
+  QueueOptions queue_options;
+  queue_options.input_batch_size_limit = 3;
+  queue_options.max_execution_batch_size = 3;
+  queue_options.batch_timeout_micros = 100;
+  queue_options.max_enqueued_batches = 10;
+  int schedulable_notifications = 0;
+  internal::Queue<FakeTask> queue(
+      queue_options, &env, /*enable_warmup_queue=*/false,
+      [](std::unique_ptr<Batch<FakeTask>>) {},
+      [&schedulable_notifications] { ++schedulable_notifications; }, [] {});
+
+  // The open batch is neither full nor timed out.
+  auto task_1 = std::make_unique<FakeTask>(2);
+  TF_ASSERT_OK(queue.Schedule(&task_1));
+  EXPECT_EQ(schedulable_notifications, 0);
+
+  // The second task does not fit into the open batch: it closes that batch and
+  // opens another one, which is neither full nor timed out.
+  auto task_2 = std::make_unique<FakeTask>(2);
+  TF_ASSERT_OK(queue.Schedule(&task_2));
+  EXPECT_EQ(schedulable_notifications, 1);
+
+  // Empty the queue, as its destructor expects.
+  env.AdvanceByMicroseconds(100);
+  while (std::unique_ptr<Batch<FakeTask>> batch = queue.ScheduleBatch()) {
+    queue.ProcessBatch(std::move(batch), /*padding_task=*/{});
+  }
+}
+
 TEST_P(SharedBatchSchedulerPriorityAwareTest,
        EvictionOfMultipleTasksSameCriticality) {
   // Use a thread pool of 1 to control execution order.
@@ -6418,6 +6452,66 @@ TEST(SharedBatchSchedulerPriorityPolicyTest,
       warmup_batch_running.WaitForNotificationWithTimeout(absl::Seconds(10)));
 
   proceed.Notify();
+}
+
+TEST(SharedBatchSchedulerPriorityAwareWakeupTest,
+     ScheduleBatchUpdatesSchedulableFlagForPriorityAwareQueue) {
+  QueueOptions queue_options;
+  queue_options.input_batch_size_limit = 1;
+  queue_options.max_execution_batch_size = 1;
+  queue_options.max_enqueued_batches = 10;
+  queue_options.enable_priority_aware_batch_scheduler = true;
+
+  int schedulable_notifications = 0;
+  internal::Queue<FakeTask> queue(
+      queue_options, Env::Default(), /*enable_warmup_queue=*/false,
+      [](std::unique_ptr<Batch<FakeTask>>) {},
+      [&] { ++schedulable_notifications; }, [] {});
+
+  auto task_1 = std::make_unique<FakeTask>(1);
+  TF_ASSERT_OK(queue.Schedule(&task_1));
+  EXPECT_EQ(schedulable_notifications, 1);
+
+  std::unique_ptr<Batch<FakeTask>> batch_1 = queue.ScheduleBatch();
+  ASSERT_NE(batch_1, nullptr);
+
+  // Because ScheduleBatch() reset `schedulable_batch_` when the queue became
+  // unschedulable, the next completed batch notifies immediately.
+  auto task_2 = std::make_unique<FakeTask>(1);
+  TF_ASSERT_OK(queue.Schedule(&task_2));
+  EXPECT_EQ(schedulable_notifications, 2);
+
+  // Enqueue a second ready batch while `schedulable_batch_` is already true.
+  auto task_3 = std::make_unique<FakeTask>(1);
+  TF_ASSERT_OK(queue.Schedule(&task_3));
+  EXPECT_EQ(schedulable_notifications, 2);
+
+  // Scheduling one batch leaves another ready, so `schedulable_batch_` stays
+  // true and an additional task does not send another notification.
+  std::unique_ptr<Batch<FakeTask>> batch_2 = queue.ScheduleBatch();
+  ASSERT_NE(batch_2, nullptr);
+  auto task_4 = std::make_unique<FakeTask>(1);
+  TF_ASSERT_OK(queue.Schedule(&task_4));
+  EXPECT_EQ(schedulable_notifications, 2);
+
+  // Draining the remaining batches clears `schedulable_batch_`, so a subsequent
+  // ready batch notifies again.
+  std::unique_ptr<Batch<FakeTask>> batch_3 = queue.ScheduleBatch();
+  ASSERT_NE(batch_3, nullptr);
+  std::unique_ptr<Batch<FakeTask>> batch_4 = queue.ScheduleBatch();
+  ASSERT_NE(batch_4, nullptr);
+  auto task_5 = std::make_unique<FakeTask>(1);
+  TF_ASSERT_OK(queue.Schedule(&task_5));
+  EXPECT_EQ(schedulable_notifications, 3);
+
+  std::unique_ptr<Batch<FakeTask>> batch_5 = queue.ScheduleBatch();
+  ASSERT_NE(batch_5, nullptr);
+
+  queue.ProcessBatch(std::move(batch_1), /*padding_task=*/{});
+  queue.ProcessBatch(std::move(batch_2), /*padding_task=*/{});
+  queue.ProcessBatch(std::move(batch_3), /*padding_task=*/{});
+  queue.ProcessBatch(std::move(batch_4), /*padding_task=*/{});
+  queue.ProcessBatch(std::move(batch_5), /*padding_task=*/{});
 }
 
 }  // namespace

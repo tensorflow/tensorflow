@@ -6676,12 +6676,10 @@ SpmdPartitioningVisitor::ProcessUpdatePieceExtractOperand(
           return localized;
         }
       }
-      // The concatenate handler has no input tensor; the target is the
-      // result's shard shape either way.
+      // Use the result shard shape; input_tensor may be null (concatenate
+      // handler) or have a different sharding.
       Shape broadcast_shape =
-          input_tensor != nullptr
-              ? GetPartitionedHlo(input_tensor).hlo()->shape()
-              : MakePartitionedShape(hlo->shape(), hlo->sharding());
+          MakePartitionedShape(hlo->shape(), hlo->sharding());
       newOperand = add_hlo(HloInstruction::CreateBroadcast(
           broadcast_shape, GetPartitionedHlo(actual_update->operand(0)).hlo(),
           {}));
@@ -7231,7 +7229,8 @@ SpmdPartitioningVisitor::HandleDUSAllPartitionedSliceDimsHaveConstantIndices(
     has_dynamic_start = true;
   }
 
-  HloInstruction* current_result = GetPartitionedHlo(input_tensor).hlo();
+  HloInstruction* current_result =
+      GetPartitionedHlo(input_tensor).Reshard(hlo->sharding()).hlo();
 
   if (!has_dynamic_start) {
     ABSL_ASSIGN_OR_RETURN(current_result,

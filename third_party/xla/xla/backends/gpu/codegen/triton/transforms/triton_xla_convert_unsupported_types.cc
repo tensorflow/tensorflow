@@ -126,6 +126,7 @@ class TritonXLAConvertUnsupportedTypesPass
         // go/keep-sorted start
         ConstantOpConversionPattern,
         GenericOpConversionPattern<::xla::xtile::ExtractTileOp>,
+        GenericOpConversionPattern<::xla::xtile::GatherOp>,
         GenericOpConversionPattern<::xla::xtile::InsertTileOp>,
         GenericOpConversionPattern<BitcastOp>,
         GenericOpConversionPattern<BroadcastOp>,

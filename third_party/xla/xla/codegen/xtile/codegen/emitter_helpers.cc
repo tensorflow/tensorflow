@@ -83,7 +83,7 @@ limitations under the License.
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/status_macros.h"
-#include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/gpu_compute_capability.h"
 #include "xla/types.h"
 #include "xla/util.h"
 #include "xla/xla_data.pb.h"
@@ -691,6 +691,10 @@ bool HasUnlegalizedI1Storage(mlir::Operation* op) {
   if (auto tiled = mlir::dyn_cast<TiledBufferInterface>(op)) {
     return tiled.getBuffer().getType().getElementType().isInteger(1) ||
            tiled.getTile().getType().getElementType().isInteger(1);
+  }
+  if (auto gather = mlir::dyn_cast<GatherOp>(op)) {
+    return IsI1MemRef(gather.getSource().getType()) ||
+           gather.getType().getElementType().isInteger(1);
   }
   return false;
 }
