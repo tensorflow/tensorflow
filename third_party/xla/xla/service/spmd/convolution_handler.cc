@@ -30,6 +30,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_sharding.h"
 #include "xla/hlo/utils/hlo_sharding_util.h"
 #include "xla/literal_util.h"
+#include "xla/primitive_util.h"
 #include "xla/service/dot_as_convolution_util.h"
 #include "xla/service/shape_inference.h"
 #include "xla/service/spmd/shardy/constants.h"
@@ -46,6 +47,11 @@ namespace xla {
 namespace spmd {
 
 namespace {
+
+bool IsZerolessFloat(const Shape& shape) {
+  return primitive_util::IsFloatingPointType(shape.element_type()) &&
+         !primitive_util::HasPositiveZero(shape.element_type());
+}
 
 // Partition convolution with batch group count.
 absl::StatusOr<HloInstruction*> PartitionConvolutionWithBatchGroupCount(
@@ -815,6 +821,15 @@ absl::StatusOr<HloInstruction*> PartitionConvolutionTiledOutput(
   input_to_output_indices[dnums.input_feature_dimension()] =
       dnums.output_feature_dimension();
   for (int64_t i = 0; i < dnums.input_spatial_dimensions_size(); ++i) {
+    // Spatial halo exchange materializes explicit zero padding, which zeroless
+    // floats like F8E8M0FNU cannot represent.
+    if ((IsZerolessFloat(lhs.base_shape()) ||
+         IsZerolessFloat(output_base_shape)) &&
+        !window_util::IsTrivialWindowDimension(conv_window.dimensions(i)) &&
+        ShardCountAtDim(output_sharding, dnums.output_spatial_dimensions(i)) >
+            1) {
+      return nullptr;
+    }
     input_to_output_indices[dnums.input_spatial_dimensions(i)] =
         dnums.output_spatial_dimensions(i);
   }
@@ -916,7 +931,9 @@ absl::StatusOr<HloInstruction*> PartitionConvolutionBaseCase(
   // output feature dimension in aligned_rhs_sharding, which are not the same
   // dimension.
   if (!lhs.sharding().IsReplicatedOrSingleDevice() &&
-      !rhs.sharding().IsReplicatedOrSingleDevice()) {
+      !rhs.sharding().IsReplicatedOrSingleDevice() &&
+      !IsZerolessFloat(lhs.base_shape()) &&
+      !IsZerolessFloat(rhs.base_shape())) {
     if (options.conv_halo_exchange_always_on_lhs) {
       ABSL_ASSIGN_OR_RETURN(
           auto partitioned_conv,

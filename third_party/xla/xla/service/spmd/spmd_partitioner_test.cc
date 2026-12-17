@@ -3811,6 +3811,83 @@ ENTRY entry {
 }
 
 TEST_P(SpmdPartitioningTest,
+       ConvolutionZerolessFloatSpatialHaloFallsBackToReplication) {
+  constexpr absl::string_view kTiledOut = R"(
+HloModule module
+ENTRY entry {
+  %lhs = f8e8m0fnu[1,8,1] parameter(0), sharding={devices=[1,4,1]<=[4]}
+  %rhs = f8e8m0fnu[3,1,1] parameter(1), sharding={replicated}
+  ROOT %conv = f32[1,8,1] convolution(%lhs, %rhs),
+    window={size=3 pad=1_1}, dim_labels=b0f_0io->b0f,
+    sharding={devices=[1,4,1]<=[4]}
+})";
+  ASSERT_OK_AND_ASSIGN(auto tiled_out, PartitionComputation(kTiledOut, 4));
+  EXPECT_EQ(NumOfInstructions(tiled_out->entry_computation(),
+                              HloOpcode::kCollectivePermute),
+            0);
+  EXPECT_THAT(
+      tiled_out->entry_computation()->root_instruction(),
+      op::DynamicSlice(AllOf(op::Convolution(op::AllGather(op::Parameter(0)),
+                                             op::Parameter(1)),
+                             op::Shape("f32[1,8,1]")),
+                       _, _, _));
+
+  constexpr absl::string_view kBothTiled = R"(
+HloModule module
+ENTRY entry {
+  %lhs = f8e8m0fnu[1,8,4] parameter(0), sharding={devices=[1,4,1]<=[4]}
+  %rhs = f8e8m0fnu[4,4,1] parameter(1), sharding={devices=[4,1,1]<=[4]}
+  ROOT %conv = f32[1,9,1] convolution(%lhs, %rhs),
+    window={size=4 pad=2_2}, dim_labels=b0f_0io->b0f, sharding={replicated}
+})";
+  for (bool halo_on_lhs : {true, false}) {
+    SpmdPartitionerOptions opts;
+    opts.conv_halo_exchange_always_on_lhs = halo_on_lhs;
+    ASSERT_OK_AND_ASSIGN(auto m, PartitionComputation(kBothTiled, 4, opts));
+    EXPECT_EQ(NumOfInstructions(m->entry_computation(),
+                                HloOpcode::kCollectivePermute),
+              0);
+    EXPECT_THAT(m->entry_computation()->root_instruction(),
+                AllOf(op::Convolution(op::AllGather(op::Parameter(0)),
+                                      op::AllGather(op::Parameter(1))),
+                      op::Shape("f32[1,9,1]")));
+  }
+
+  // Control: trivial 1x1 unpadded window stays spatially sharded on f8e8m0fnu.
+  constexpr absl::string_view kPassthrough = R"(
+HloModule module
+ENTRY entry {
+  %lhs = f8e8m0fnu[1,8,1] parameter(0), sharding={devices=[1,4,1]<=[4]}
+  %rhs = f8e8m0fnu[1,1,1] parameter(1), sharding={replicated}
+  ROOT %conv = f32[1,8,1] convolution(%lhs, %rhs),
+    window={size=1 pad=0_0}, dim_labels=b0f_0io->b0f,
+    sharding={devices=[1,4,1]<=[4]}
+})";
+  ASSERT_OK_AND_ASSIGN(auto passthrough, PartitionComputation(kPassthrough, 4));
+  EXPECT_THAT(passthrough->entry_computation()->root_instruction(),
+              AllOf(op::Convolution(op::Parameter(0), op::Parameter(1)),
+                    op::Shape("f32[1,2,1]")));
+
+  // Control: float types with zero (f8e4m3fn) keep spatial halo exchange.
+  constexpr absl::string_view kControl = R"(
+HloModule module
+ENTRY entry {
+  %lhs = f8e4m3fn[1,8,1] parameter(0), sharding={devices=[1,4,1]<=[4]}
+  %rhs = f8e4m3fn[3,1,1] parameter(1), sharding={replicated}
+  ROOT %conv = f32[1,8,1] convolution(%lhs, %rhs),
+    window={size=3 pad=1_1}, dim_labels=b0f_0io->b0f,
+    sharding={devices=[1,4,1]<=[4]}
+})";
+  ASSERT_OK_AND_ASSIGN(auto control, PartitionComputation(kControl, 4));
+  EXPECT_GT(NumOfInstructions(control->entry_computation(),
+                              HloOpcode::kCollectivePermute),
+            0);
+  EXPECT_THAT(
+      control->entry_computation()->root_instruction(),
+      AllOf(op::Convolution(_, op::Parameter(1)), op::Shape("f32[1,2,1]")));
+}
+
+TEST_P(SpmdPartitioningTest,
        ConvolutionLhsTiledRhsTiledWindowDilate_HaloOnLhs) {
   absl::string_view hlo_string = R"(
 HloModule module
