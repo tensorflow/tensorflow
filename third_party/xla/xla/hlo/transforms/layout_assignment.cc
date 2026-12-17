@@ -312,10 +312,6 @@ absl::Status LayoutAssignment::SetBufferLayout(const Layout& layout,
   VLOG(3) << "SetBufferLayout : " << buffer << " : "
           << LayoutUtil::HumanString(layout) << " with priority " << priority
           << "; mandatory = " << mandatory << "; dfs = " << dfs << "\n";
-  if (unconstrained_buffer_ids_.erase(buffer.id()) > 0) {
-    VLOG(3) << "Erase buffer from unconstrained ids\n";
-  }
-
   if (!buffer.IsArray()) {
     return FailedPrecondition(
         "Layout of buffer %s cannot be constrained because buffer is not "
@@ -327,6 +323,9 @@ absl::Status LayoutAssignment::SetBufferLayout(const Layout& layout,
     return absl::OkStatus();
   }
   ABSL_RETURN_IF_ERROR(LayoutUtil::ValidateLayoutForShape(layout, buffer.shape()));
+  if (unconstrained_buffer_ids_.erase(buffer.id()) > 0) {
+    VLOG(3) << "Erase buffer from unconstrained ids\n";
+  }
 
   BufferLayoutConstraint* buffer_constraint =
       buffer_constraints_.Find(buffer.id());
@@ -541,7 +540,8 @@ absl::Status LayoutAssignment::SetInstructionLayout(
           CHECK_EQ(buffers[0]->instruction(), instruction);
         }
 
-        if (subshape.IsArray() && subshape.has_layout()) {
+        if (subshape.IsArray() &&
+            LayoutUtil::HasMinorToMajorSetInLayout(subshape)) {
           return SetBufferLayout(subshape.layout(), *buffers[0], mandatory,
                                  /*dfs=*/dfs, priority);
         }
@@ -549,6 +549,7 @@ absl::Status LayoutAssignment::SetInstructionLayout(
       }));
   VLOG(3) << "Setting operand layout?\n";
   if (shape_with_layout.IsArray() &&
+      LayoutUtil::HasMinorToMajorSetInLayout(shape_with_layout) &&
       instruction->opcode() != HloOpcode::kWhile &&
       instruction->opcode() != HloOpcode::kConditional &&
       !InstructionCanChangeLayoutInstance(instruction)) {
@@ -676,8 +677,12 @@ absl::Status ResetMemorySpaceInLayout(ShapeLayout& mutable_shape_layout) {
   ABSL_RETURN_IF_ERROR(ShapeUtil::ForEachMutableSubshapeWithStatus(
       &shape, [](Shape* subshape, const ShapeIndex& shape_index) {
         if (subshape->has_layout() && subshape->IsArray()) {
-          subshape->mutable_layout()->set_memory_space(
-              Layout::kDefaultMemorySpace);
+          if (!LayoutUtil::HasMinorToMajorSetInLayout(*subshape)) {
+            subshape->clear_layout();
+          } else {
+            subshape->mutable_layout()->set_memory_space(
+                Layout::kDefaultMemorySpace);
+          }
         }
         return absl::OkStatus();
       }));
@@ -1109,7 +1114,7 @@ absl::Status CheckParameterLayout(HloInstruction* parameter,
       [&](const Shape& subshape,
           const ShapeIndex& shape_index) -> absl::Status {
         if (!ShapeUtil::IsLeafIndex(parameter_layout.shape(), shape_index) ||
-            !subshape.has_layout()) {
+            !LayoutUtil::HasMinorToMajorSetInLayout(subshape)) {
           return absl::OkStatus();
         }
         if (!Shape::Equal().MinorToMajorOnlyInLayout().IgnoreDynamicDimension()(
@@ -1928,7 +1933,7 @@ absl::Status LayoutAssignment::PropagateUseConstraintToDefs(
         const auto& subshape =
             ShapeUtil::GetSubshape(shape_layout.shape(), index);
         if (ShapeUtil::IsLeafIndex(shape_layout.shape(), index) &&
-            subshape.has_layout()) {
+            LayoutUtil::HasMinorToMajorSetInLayout(subshape)) {
           for (const HloValue* buffer : value_set.values()) {
             if (buffer->shape().IsArray() &&
                 (buffer->instruction()->opcode() != HloOpcode::kReduce ||
@@ -2898,6 +2903,35 @@ absl::Status LayoutAssignment::AssignLayouts(LayoutConstraints& constraints) {
   return absl::OkStatus();
 }
 
+namespace {
+
+void CopyMemorySpace(const Shape& src, Shape* dst) {
+  ShapeUtil::ForEachMutableSubshape(dst, [&](Shape* dst_subshape,
+                                             const ShapeIndex& index) {
+    const Shape& src_subshape = ShapeUtil::GetSubshape(src, index);
+    if (src_subshape.IsArray() && src_subshape.has_layout() &&
+        (dst_subshape->has_layout() ||
+         src_subshape.layout().memory_space() != Layout::kDefaultMemorySpace)) {
+      dst_subshape->mutable_layout()->set_memory_space(
+          src_subshape.layout().memory_space());
+    }
+  });
+}
+
+void CopyMemorySpaceFromComputationLayout(const ComputationLayout& src,
+                                          ComputationLayout* dst) {
+  for (int64_t i = 0; i < src.parameter_count(); ++i) {
+    Shape new_shape = dst->parameter_shape(i);
+    CopyMemorySpace(src.parameter_shape(i), &new_shape);
+    *dst->mutable_parameter_layout(i) = ShapeLayout(new_shape);
+  }
+  Shape new_result_shape = dst->result_shape();
+  CopyMemorySpace(src.result_shape(), &new_result_shape);
+  *dst->mutable_result_layout() = ShapeLayout(new_result_shape);
+}
+
+}  // namespace
+
 absl::Status LayoutAssignment::CalculateComputationLayout(
     LayoutConstraints* constraints) {
   const bool is_single_instruction_async =
@@ -2924,7 +2958,7 @@ absl::Status LayoutAssignment::CalculateComputationLayout(
           if (param_constraint != nullptr) {
             const Shape& target_subshape =
                 ShapeUtil::GetSubshape(update->shape(), index);
-            if (!target_subshape.has_layout() ||
+            if (!LayoutUtil::HasMinorToMajorSetInLayout(target_subshape) ||
                 !Layout::Equal().MinorToMajorOnly()(
                     target_subshape.layout(), param_constraint->layout())) {
               VLOG(5) << index << ":" << param_constraint->layout().ToString()
@@ -3017,6 +3051,8 @@ absl::Status LayoutAssignment::CalculateComputationLayout(
         /*force_reset=*/is_single_instruction_async));
     if (constraints->computation()->IsEntryComputation()) {
       *entry_computation_layout_ = constraints->computation_layout();
+      CopyMemorySpaceFromComputationLayout(saved_entry_computation_layout_,
+                                           entry_computation_layout_);
     }
   }
   return absl::OkStatus();
@@ -3097,21 +3133,6 @@ absl::Status LayoutAssignment::AssignLayoutsToUnconstrainedBuffers(
   }
   return absl::OkStatus();
 }
-
-namespace {
-
-void CopyMemorySpace(const Shape& src, Shape* dst) {
-  ShapeUtil::ForEachMutableSubshape(
-      dst, [&](Shape* dst_subshape, const ShapeIndex& index) {
-        const Shape& src_subshape = ShapeUtil::GetSubshape(src, index);
-        if (src_subshape.IsArray() && src_subshape.has_layout()) {
-          dst_subshape->mutable_layout()->set_memory_space(
-              src_subshape.layout().memory_space());
-        }
-      });
-}
-
-}  // namespace
 
 absl::Status LayoutAssignment::PropagateComputationLayouts(
     HloComputation* computation, ComputationLayout* computation_layout) {
@@ -3320,14 +3341,14 @@ absl::StatusOr<bool> LayoutAssignment::ResolveInputOutputAliasing(
           const HloInputOutputAliasConfig::Alias& alias) {
         const auto param = alias.parameter_number;
         const auto& index = alias.parameter_index;
+        const Shape& saved_param_subshape = ShapeUtil::GetSubshape(
+            saved_entry_computation_layout_.parameter_shape(param), index);
+        const Shape& saved_result_subshape = ShapeUtil::GetSubshape(
+            saved_entry_computation_layout_.result_shape(), output_index);
         bool param_is_forced =
-            ShapeUtil::GetSubshape(
-                saved_entry_computation_layout_.parameter_shape(param), index)
-                .has_layout();
+            LayoutUtil::HasMinorToMajorSetInLayout(saved_param_subshape);
         bool result_is_forced =
-            ShapeUtil::GetSubshape(
-                saved_entry_computation_layout_.result_shape(), output_index)
-                .has_layout();
+            LayoutUtil::HasMinorToMajorSetInLayout(saved_result_subshape);
         if (param_is_forced && result_is_forced) {
           return absl::OkStatus();
         }
@@ -3342,25 +3363,22 @@ absl::StatusOr<bool> LayoutAssignment::ResolveInputOutputAliasing(
           return absl::OkStatus();
         }
         changed = true;
-        if (!param_is_forced) {
-          entry_computation_layout_->mutable_parameter_layout(param)
-              ->ResetLayout(result_layout, index);
-          entry_computation_layout_->mutable_result_layout()->ResetLayout(
-              result_layout, output_index);
-          entry_constraint->mutable_parameter_layout(param)->ResetLayout(
-              result_layout, index);
-          entry_constraint->mutable_result_layout()->ResetLayout(result_layout,
-                                                                 output_index);
-          return absl::OkStatus();
-        }
+        const Layout& chosen_layout =
+            !param_is_forced ? result_layout : param_layout;
+        Layout param_chosen_layout = chosen_layout;
+        param_chosen_layout.set_memory_space(
+            LayoutUtil::MemorySpace(saved_param_subshape));
+        Layout result_chosen_layout = chosen_layout;
+        result_chosen_layout.set_memory_space(
+            LayoutUtil::MemorySpace(saved_result_subshape));
         entry_computation_layout_->mutable_parameter_layout(param)->ResetLayout(
-            param_layout, index);
+            param_chosen_layout, index);
         entry_computation_layout_->mutable_result_layout()->ResetLayout(
-            param_layout, output_index);
+            result_chosen_layout, output_index);
         entry_constraint->mutable_parameter_layout(param)->ResetLayout(
-            param_layout, index);
-        entry_constraint->mutable_result_layout()->ResetLayout(param_layout,
-                                                               output_index);
+            param_chosen_layout, index);
+        entry_constraint->mutable_result_layout()->ResetLayout(
+            result_chosen_layout, output_index);
         return absl::OkStatus();
       }));
   return changed;
