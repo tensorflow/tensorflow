@@ -16,6 +16,7 @@ limitations under the License.
 #include "xla/backends/gpu/target_config/target_config.h"
 
 #include <cstddef>
+#include <optional>
 #include <string>
 
 #include "absl/base/const_init.h"
@@ -178,6 +179,15 @@ GpuTargetConfig::GpuTargetConfig(se::StreamExecutor* s)
           s->GetDeviceDescription().DeviceSpecificFieldsCleared()),
       platform_name(s->GetPlatform()->Name()),
       device_description_str(s->GetDeviceDescription().name()) {}
+
+bool GpuTargetConfig::MatchesTargetConfig(const GpuTargetConfig& target) const {
+  if (target.device_description.memory_bus_width().has_value()) {
+    return *this == target;
+  }
+  GpuTargetConfig legacy_local = *this;
+  legacy_local.device_description.set_memory_bus_width(std::nullopt);
+  return legacy_local == target;
+}
 
 absl::StatusOr<GpuTargetConfig> GpuTargetConfig::FromProto(
     const se::GpuTargetConfigProto& proto) {

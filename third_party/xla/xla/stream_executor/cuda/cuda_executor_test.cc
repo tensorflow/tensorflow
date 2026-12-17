@@ -74,6 +74,21 @@ using ::testing::HasSubstr;
 using ::testing::IsEmpty;
 using ::testing::Not;
 
+TEST(CudaExecutorTest, PreservesReportedMemoryBusWidth) {
+  ASSERT_OK_AND_ASSIGN(Platform * platform,
+                       PlatformManager::PlatformWithName("CUDA"));
+  ASSERT_GT(platform->VisibleDeviceCount(), 0);
+  CUdevice device;
+  ASSERT_EQ(cuDeviceGet(&device, 0), CUDA_SUCCESS);
+  int width = 0;
+  ASSERT_EQ(cuDeviceGetAttribute(
+                &width, CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH, device),
+            CUDA_SUCCESS);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<DeviceDescription> description,
+                       CudaExecutor::CreateDeviceDescription(0));
+  EXPECT_THAT(description->memory_bus_width(), ::testing::Optional(width));
+}
+
 TEST(CudaExecutorTest, CreateDeviceDescription) {
   CudaPlatform platform;
   ASSERT_GT(platform.VisibleDeviceCount(), 0);

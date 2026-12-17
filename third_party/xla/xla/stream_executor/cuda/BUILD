@@ -1850,6 +1850,7 @@ xla_test(
         "//xla/stream_executor/gpu:dma_buf",
         "//xla/stream_executor/gpu:gpu_executor_header",
         "//xla/stream_executor/gpu:gpu_test_kernels",
+        "//xla/tsl/cuda",
         "//xla/tsl/platform:statusor",
         "//xla/tsl/util:command_line_flags",
         "@com_google_absl//absl/cleanup",

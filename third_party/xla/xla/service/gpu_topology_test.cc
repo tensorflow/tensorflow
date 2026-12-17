@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/service/gpu_topology.h"
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -95,6 +96,41 @@ TEST(GpuTopologyTest, FromProto) {
   // But original value is not set.
   EXPECT_EQ(topology->num_devices_per_process_opt(), std::nullopt);
   EXPECT_THAT(topology->ToProto(), EqualsProto(gpu_topology_proto));
+}
+
+TEST(GpuTopologyTest, MemoryBusWidthPresenceSurvivesSerialization) {
+  for (std::optional<int64_t> width :
+       {std::optional<int64_t>(), std::optional<int64_t>(0),
+        std::optional<int64_t>(5120)}) {
+    SCOPED_TRACE(width.has_value() ? std::to_string(*width) : "absent");
+    GpuTopologyProto proto;
+    proto.set_platform_version("some_platform_version");
+    proto.set_num_partitions(1);
+    proto.set_num_hosts_per_partition(1);
+    proto.set_num_devices_per_host(1);
+    auto* device = proto.mutable_gpu_target_config()->mutable_gpu_device_info();
+    device->mutable_cuda_compute_capability()->set_major(9);
+    device->set_dnn_version("9.0.0");
+    if (width.has_value()) {
+      device->set_memory_bus_width(*width);
+    }
+
+    // Legacy metadata must remain decodable without inventing a width.
+    GpuTopologyProto parsed;
+    ASSERT_TRUE(parsed.ParseFromString(proto.SerializeAsString()));
+    ASSERT_OK_AND_ASSIGN(auto topology, GpuTopology::FromProto(parsed));
+    ASSERT_TRUE(topology->has_gpu_target_config());
+    EXPECT_EQ(
+        topology->gpu_target_config().device_description.memory_bus_width(),
+        width);
+    const auto output = topology->ToProto();
+    ASSERT_TRUE(output.has_gpu_target_config());
+    const auto& output_device = output.gpu_target_config().gpu_device_info();
+    EXPECT_EQ(output_device.has_memory_bus_width(), width.has_value());
+    if (width.has_value()) {
+      EXPECT_EQ(output_device.memory_bus_width(), *width);
+    }
+  }
 }
 
 TEST(GpuTopologyTest, FromProtoWithNumDevicesPerProcess) {
