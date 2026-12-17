@@ -37,4 +37,19 @@ limitations under the License.
 
 #endif  // defined(USE_NEON)
 
+namespace tflite {
+
+// Returns true if ARM v8.2a-dotprod extension (sdot, udot instructions) are
+// supported. Note this can happen both on AArch64 and AArch32.
+#if defined(__ARM_FEATURE_DOTPROD)
+inline bool HasArmNeonDotprod() { return true; }
+#elif !defined(__arm__) && !defined(_M_ARM) && !defined(__aarch64__) && \
+    !defined(_M_ARM64)
+inline bool HasArmNeonDotprod() { return false; }
+#else
+bool HasArmNeonDotprod();
+#endif
+
+}  // namespace tflite
+
 #endif  // TENSORFLOW_LITE_KERNELS_INTERNAL_OPTIMIZED_NEON_CHECK_H_

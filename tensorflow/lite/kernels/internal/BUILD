@@ -181,6 +181,68 @@ config_setting(
     ],
 )
 
+selects.config_setting_group(
+    name = "_cpuinfo_arm64_os",
+    match_any = [
+        "@platforms//os:android",
+        "@platforms//os:chromiumos",
+        "@platforms//os:ios",
+        "@platforms//os:linux",
+        "@platforms//os:macos",
+        "@platforms//os:tvos",
+        "@platforms//os:visionos",
+        "@platforms//os:windows",
+    ],
+    visibility = ["//visibility:private"],
+)
+
+selects.config_setting_group(
+    name = "_cpuinfo_arm64",
+    match_all = [
+        "@platforms//cpu:aarch64",
+        ":_cpuinfo_arm64_os",
+    ],
+    visibility = ["//visibility:private"],
+)
+
+selects.config_setting_group(
+    name = "_cpuinfo_armv7_os",
+    match_any = [
+        "@platforms//os:android",
+        "@platforms//os:chromiumos",
+        "@platforms//os:linux",
+    ],
+    visibility = ["//visibility:private"],
+)
+
+selects.config_setting_group(
+    name = "_cpuinfo_armv7",
+    match_all = [
+        "@platforms//cpu:armv7",
+        ":_cpuinfo_armv7_os",
+    ],
+    visibility = ["//visibility:private"],
+)
+
+config_setting(
+    name = "_cpuinfo_watchos_arm64_32",
+    constraint_values = [
+        "@platforms//cpu:arm64_32",
+        "@platforms//os:watchos",
+    ],
+    visibility = ["//visibility:private"],
+)
+
+selects.config_setting_group(
+    name = "arm_with_cpuinfo",
+    match_any = [
+        ":_cpuinfo_arm64",
+        ":_cpuinfo_armv7",
+        ":_cpuinfo_watchos_arm64_32",
+    ],
+    visibility = ["//visibility:private"],
+)
+
 cc_library(
     name = "common",
     srcs = ["common.cc"],
@@ -380,7 +442,7 @@ cc_library(
     }),
     deps = [
         ":cppmath",
-        "@cpuinfo//:cpuinfo_with_unstripped_include_path",
+        ":cpu_check",
     ],
 )
 
@@ -873,7 +935,7 @@ cc_library(
         ":portable_tensor_utils",
         "//tensorflow/lite/kernels:cpu_backend_context",
         "//tensorflow/lite/kernels:cpu_backend_gemm",
-        "@ruy//ruy",
+        "@gemmlowp//:fixedpoint",
     ],
 )
 
@@ -1113,7 +1175,6 @@ cc_test(
         "//tensorflow/lite/kernels:cpu_backend_context",
         "@com_google_absl//absl/strings",
         "@com_google_googletest//:gtest_main",
-        "@ruy//ruy:context",
     ],
 )
 
@@ -1306,16 +1367,22 @@ cc_test(
 
 cc_library(
     name = "cpu_check",
-    srcs = ["optimized/cpu_check.cc"],
+    srcs = ["optimized/neon_check.cc"],
     hdrs = [
         "optimized/cpu_check.h",
         "optimized/neon_check.h",
         "optimized/sse_check.h",
     ],
     compatible_with = get_compatible_with_portable(),
-    copts = tflite_copts(),
+    copts = tflite_copts() + select({
+        ":arm_with_cpuinfo": ["-DTFLITE_HAVE_CPUINFO"],
+        "//conditions:default": [],
+    }),
     deps = select({
         ":x86_any": ["@arm_neon_2_x86_sse"],
+        "//conditions:default": [],
+    }) + select({
+        ":arm_with_cpuinfo": ["@cpuinfo//:cpuinfo_with_unstripped_include_path"],
         "//conditions:default": [],
     }),
 )
