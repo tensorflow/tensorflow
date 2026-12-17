@@ -27,6 +27,7 @@ cc_library(
     deps = [
         "//xla:literal",
         "//xla:shape_util",
+        "//xla:types",
         "//xla:xla_data_proto_cc",
         "//xla/tsl/platform:env",
         "@com_google_absl//absl/algorithm:container",

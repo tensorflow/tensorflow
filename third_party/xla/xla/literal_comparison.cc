@@ -259,7 +259,7 @@ inline double RoundUpTo1SigFig(double val) {
 }
 
 // Base class for NearComparator<NativeT> factored out to avoid duplicating
-// type-independent state, setup, and error formatting across all 17
+// type-independent state, setup, and error formatting across
 // floating-point and complex primitive type instantiations.
 class NearComparatorBase {
  protected:
@@ -623,6 +623,7 @@ class NearComparator : private NearComparatorBase {
   // Compares the two given elements from the expected and actual literals at
   // the given literal_index and keeps track of various mismatch statistics.
   template <typename T>
+    requires(!is_complex_v<T>)
   void CompareValues(T expected, T actual, int64_t linear_index) {
     double abs_error;
     double rel_error;
@@ -740,18 +741,14 @@ class NearComparator : private NearComparatorBase {
     mismatches_.data<bool>()[linear_index] = true;
   }
 
-  // For complex types, we compare real and imaginary parts individually.
   template <typename T>
-  void CompareValues(std::complex<T> expected, std::complex<T> actual,
-                     int64_t linear_index) {
+    requires is_complex_v<T>
+  void CompareValues(T expected, T actual, int64_t linear_index) {
     const auto both_parts_mismatch = num_mismatches_ + 2;
-    CompareValues<T>(expected.real(), actual.real(), linear_index);
-    CompareValues<T>(expected.imag(), actual.imag(), linear_index);
+    CompareValues(expected.real(), actual.real(), linear_index);
+    CompareValues(expected.imag(), actual.imag(), linear_index);
     if (num_mismatches_ == both_parts_mismatch) {
-      // The mismatch counter had been incremented by each CompareValues() call,
-      // which means that both real and imaginary parts of the passed-in complex
-      // values are different. However, the counter should reflect a single
-      // mismatch between these complex values.
+      // Both component mismatches belong to one complex element.
       num_mismatches_--;
     }
   }

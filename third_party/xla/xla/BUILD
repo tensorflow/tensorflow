@@ -219,6 +219,7 @@ cc_library(
         "@com_google_absl//absl/numeric:int128",
         "@com_google_absl//absl/strings",
         "@eigen_archive//:eigen3",
+        "@ml_dtypes_py//ml_dtypes:complex_types",
         "@ml_dtypes_py//ml_dtypes:intn",
         "@tsl//tsl/platform:ml_dtypes",
     ],

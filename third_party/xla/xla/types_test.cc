@@ -24,6 +24,9 @@ limitations under the License.
 namespace xla {
 namespace {
 
+static_assert(is_complex_v<complex32>);
+static_assert(is_complex_v<bcomplex32>);
+
 TEST(U4Test, NumericLimits) {
   EXPECT_EQ(static_cast<int64_t>(std::numeric_limits<u4>::min()), 0);
   EXPECT_EQ(static_cast<int64_t>(std::numeric_limits<u4>::max()), 15);
