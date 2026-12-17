@@ -89,10 +89,13 @@ struct LaunchFusedMatMulOp {
 
 template <typename T>
 struct LaunchFusedMatMulOp<CPUDevice, T> {
-  // Use F32 compute for F16 inputs on CPU to preserve precision and reduce
-  // excessive casting during intermediate computations.
+  // Use F32 compute for F16 and BF16 inputs on CPU to preserve precision,
+  // avoid excessive per-FMA casting during contraction, and enable the custom
+  // float32 contraction kernel (oneDNN sgemm).
   using ComputeType =
-      std::conditional_t<DataTypeToEnum<T>::value == DT_HALF, float, T>;
+      std::conditional_t<DataTypeToEnum<T>::value == DT_HALF ||
+                             DataTypeToEnum<T>::value == DT_BFLOAT16,
+                         float, T>;
 
   void operator()(
       OpKernelContext* context, const Tensor& a, const Tensor& b,

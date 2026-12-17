@@ -4219,11 +4219,9 @@ tf_cuda_cc_test(
     deps = [
         ":matmul_op",
         ":ops_testutil",
-        ":ops_util",
         ":quantized_ops",
         "//tensorflow/cc:cc_ops",
         "//tensorflow/cc:cc_ops_internal",
-        "//tensorflow/cc:client_session",
         "//tensorflow/core:core_cpu",
         "//tensorflow/core:framework",
         "//tensorflow/core:framework_internal",
@@ -4235,6 +4233,8 @@ tf_cuda_cc_test(
         "//tensorflow/core:testlib",
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/strings",
+        "@com_google_googletest//:gtest",
+        "@eigen_archive//:eigen3",
         "@xla//xla/tsl/platform:status",
     ],
 )
