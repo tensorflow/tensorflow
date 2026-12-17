@@ -73,7 +73,7 @@ struct OneHotGatherSpec {
 };
 
 // Emits a 1-slice `Gather` in simplified form (satisfying
-// `BatchedGatherScatterNormalizer` and `GatherSimplifier::IsSimplifiedGather`),
+// `BatchedGatherScatterNormalizer` and `IsSimplifiedGather`),
 // guarded by an in-bounds `Select` (`0 <= indices <= num_classes - 1`) that
 // masks out-of-bounds indices to zero.
 absl::StatusOr<HloInstruction*> BuildOneHotGatherAndSelect(

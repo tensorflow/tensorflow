@@ -67,7 +67,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_opcode.h"
-#include "xla/hlo/transforms/expanders/scatter_simplifier.h"
+#include "xla/hlo/utils/hlo_invariants.h"
 #include "xla/primitive_util.h"
 #include "xla/runtime/work_dimensions.h"
 #include "xla/runtime/work_group.h"
@@ -335,7 +335,7 @@ absl::Status CpuScatterFusion::EmitEntryFunction(
 
   const ScatterDimensionNumbers& scatter_dims =
       scatter->scatter_dimension_numbers();
-  TF_RET_CHECK(ScatterSimplifier::IsSimplifiedScatter(scatter) &&
+  TF_RET_CHECK(IsSimplifiedScatter(scatter) &&
                scatter_dims.input_batching_dims().empty())
       << "Non-simplified HLO Scatter is not supported.";
 

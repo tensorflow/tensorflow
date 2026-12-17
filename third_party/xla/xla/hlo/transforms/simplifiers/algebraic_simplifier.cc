@@ -60,6 +60,7 @@ limitations under the License.
 #include "xla/hlo/pass/hlo_pass_interface.h"
 #include "xla/hlo/transforms/expanders/scatter_simplifier.h"
 #include "xla/hlo/transforms/simplifiers/conv_operand_swapper.h"
+#include "xla/hlo/utils/hlo_invariants.h"
 #include "xla/hlo/utils/hlo_sharding_util.h"
 #include "xla/layout.h"
 #include "xla/layout_util.h"
@@ -10405,8 +10406,7 @@ absl::StatusOr<bool> AlgebraicSimplifierVisitor::TryFoldTransposeIntoScatter(
 
   auto* scatter = Cast<HloScatterInstruction>(operand);
   // Intentionally restricted to non-variadic, simplified scatter operations.
-  if (scatter->scatter_operand_count() != 1 ||
-      !xla::ScatterSimplifier::IsSimplifiedScatter(scatter)) {
+  if (scatter->scatter_operand_count() != 1 || !IsSimplifiedScatter(scatter)) {
     return false;
   }
   const ScatterDimensionNumbers& old_dnums =

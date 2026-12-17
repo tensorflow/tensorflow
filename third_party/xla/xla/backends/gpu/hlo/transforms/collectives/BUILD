@@ -207,6 +207,7 @@ cc_library(
         "//xla:util",
         "//xla:xla_data_proto_cc",
         "//xla:xla_proto_cc",
+        "//xla/backends/gpu/codegen/triton:triton_build_config",
         "//xla/backends/gpu/hlo/analysis:hlo_fusion_analysis",
         "//xla/backends/gpu/target_config",
         "//xla/hlo/ir:hlo",
@@ -982,9 +983,12 @@ xla_cc_test(
 )
 
 cc_library(
-    name = "collective_fusion",
-    srcs = ["collective_fusion.cc"],
-    hdrs = ["collective_fusion.h"],
+    name = "collective_fusion_impl",
+    srcs = [
+        "collective_fusion.cc",
+        "collective_fusion.h",
+    ],
+    tags = ["manual"],
     deps = [
         ":collective_ops_utils",
         "//xla:shape_util",
@@ -1011,6 +1015,39 @@ cc_library(
         "@com_google_absl//absl/types:span",
         "@llvm-project//llvm:Support",
     ],
+)
+
+cc_library(
+    name = "collective_fusion_stub",
+    srcs = [
+        "collective_fusion.h",
+        "collective_fusion_stub.cc",
+    ],
+    tags = ["manual"],
+    deps = [
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/pass:hlo_pass",
+        "//xla/service:gpu_topology",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
+    ],
+)
+
+cc_library(
+    name = "collective_fusion",
+    hdrs = ["collective_fusion.h"],
+    deps = [
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/pass:hlo_pass",
+        "//xla/service:gpu_topology",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
+    ] + select({
+        "//xla/backends/gpu/codegen/triton:triton_enabled": [":collective_fusion_impl"],
+        "//conditions:default": [":collective_fusion_stub"],
+    }),
 )
 
 xla_cc_test(
