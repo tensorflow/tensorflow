@@ -5325,6 +5325,117 @@ absl::StatusOr<HloInstruction*> SpmdPartitioningVisitor::ProcessUpdatePiece(
     return current_input;
   }
 
+  // A narrow piece that is itself a dynamic-update-slice with constant starts
+  // on partitioned dimensions is written as its base followed by its update, so
+  // that each of the two can be handled by the existing shard-local paths.
+  // Non-constant starts on unsharded dimensions are applied via dynamic-slice
+  // and dynamic-update-slice after clamping against the nested base.
+  if (piece_update_tensor->opcode() == HloOpcode::kDynamicUpdateSlice &&
+      piece_update_tensor->user_count() == 1) {
+    const HloInstruction* base = piece_update_tensor->operand(0);
+    const HloInstruction* update = piece_update_tensor->operand(1);
+    const Shape target_shard_shape =
+        MakePartitionedShape(target_shape, hlo->sharding());
+    const int64_t rank = target_shape.dimensions().size();
+    bool is_narrow = false;
+    bool can_unpack = true;
+    bool has_dynamic_start = false;
+    bool overwrites_base = true;
+    std::vector<int64_t> update_starts = piece_dus_starts;
+    Shape sub_region_shape = target_shape;
+    for (int64_t d = 0; d < rank; ++d) {
+      const bool is_partitioned = ShardCountAtDim(hlo->sharding(), d) > 1;
+      is_narrow |= is_partitioned && base->shape().dimensions(d) <=
+                                         target_shard_shape.dimensions(d);
+      const int64_t max_start =
+          base->shape().dimensions(d) - update->shape().dimensions(d);
+      if (max_start == 0) {
+        continue;
+      }
+      overwrites_base = false;
+      const HloInstruction* start = piece_update_tensor->operand(2 + d);
+      if (start->IsConstant()) {
+        if (start->shape().element_type() == U64) {
+          uint64_t uval = start->literal().Get<uint64_t>({});
+          update_starts[d] += static_cast<int64_t>(
+              std::min<uint64_t>(uval, static_cast<uint64_t>(max_start)));
+        } else {
+          int64_t val = start->literal().GetIntegralAsS64({}).value();
+          update_starts[d] += std::clamp<int64_t>(val, 0, max_start);
+        }
+        continue;
+      }
+      if (is_partitioned) {
+        can_unpack = false;
+        break;
+      }
+      has_dynamic_start = true;
+      sub_region_shape.set_dimensions(d, update->shape().dimensions(d));
+      update_starts[d] = 0;
+    }
+    if (is_narrow && can_unpack) {
+      if (overwrites_base) {
+        return ProcessUpdatePiece(hlo, input_tensor, update, piece_dus_starts,
+                                  current_input, region_shape);
+      }
+      ABSL_ASSIGN_OR_RETURN(
+          current_input,
+          ProcessUpdatePiece(hlo, input_tensor, base, piece_dus_starts,
+                             current_input, region_shape));
+      if (!has_dynamic_start) {
+        return ProcessUpdatePiece(hlo, input_tensor, update, update_starts,
+                                  current_input, region_shape);
+      }
+      const PrimitiveType raw_index_type =
+          piece_update_tensor->operand(2)->shape().element_type();
+      const PrimitiveType offset_type = GetOffsetType(target_shape);
+      const PrimitiveType index_type =
+          (raw_index_type == U64 || raw_index_type == S64 ||
+           (raw_index_type == U32 && offset_type == S32))
+              ? raw_index_type
+              : offset_type;
+      const Shape index_shape = ShapeUtil::MakeShape(index_type, {});
+      std::vector<HloInstruction*> sub_region_starts(rank, nullptr);
+      for (int64_t d = 0; d < rank; ++d) {
+        const int64_t max_start =
+            base->shape().dimensions(d) - update->shape().dimensions(d);
+        const HloInstruction* start = piece_update_tensor->operand(2 + d);
+        if (max_start == 0 || start->IsConstant()) {
+          sub_region_starts[d] = CreateZero(index_shape, &b_);
+          continue;
+        }
+        // Clamp against the nested base before shifting by `piece_dus_starts`,
+        // matching the nested DUS's clamping semantics.
+        HloInstruction* replicated_start =
+            GetPartitionedHlo(start).Replicate().hlo();
+        if (index_type != raw_index_type) {
+          replicated_start = add_hlo(
+              HloInstruction::CreateConvert(index_shape, replicated_start));
+        }
+        HloInstruction* clamped = add_hlo(HloInstruction::CreateTernary(
+            index_shape, HloOpcode::kClamp, CreateZero(index_shape, &b_),
+            replicated_start, CreateR0WithType(index_type, max_start, &b_)));
+        if (piece_dus_starts[d] != 0) {
+          clamped = add_hlo(HloInstruction::CreateBinary(
+              index_shape, HloOpcode::kAdd, clamped,
+              CreateR0WithType(index_type, piece_dus_starts[d], &b_)));
+        }
+        sub_region_starts[d] = clamped;
+      }
+      const Shape shard_sub_region_shape =
+          MakePartitionedShape(sub_region_shape, hlo->sharding());
+      HloInstruction* sub_region = add_hlo(HloInstruction::CreateDynamicSlice(
+          shard_sub_region_shape, current_input, sub_region_starts,
+          shard_sub_region_shape.dimensions()));
+      ABSL_ASSIGN_OR_RETURN(sub_region, ProcessUpdatePiece(hlo, input_tensor, update,
+                                                      update_starts, sub_region,
+                                                      &sub_region_shape));
+      return add_hlo(HloInstruction::CreateDynamicUpdateSlice(
+          current_input->shape(), current_input, sub_region,
+          sub_region_starts));
+    }
+  }
+
   PaddingConfig padding_config;
   for (int64_t input_tensor_dim = 0;
        input_tensor_dim < target_shape.dimensions().size();
