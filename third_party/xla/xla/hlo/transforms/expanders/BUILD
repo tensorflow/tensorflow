@@ -725,6 +725,7 @@ cc_library(
         "//xla:shape_util",
         "//xla:shuffle",
         "//xla:util",
+        "//xla:xla_data_proto_cc",
         "//xla/hlo/ir:hlo",
         "//xla/service:hlo_creation_utils",
         "@com_google_absl//absl/status:status_macros",
