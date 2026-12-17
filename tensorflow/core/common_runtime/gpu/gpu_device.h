@@ -32,7 +32,7 @@ limitations under the License.
 #include "unsupported/Eigen/CXX11/Tensor"  // from @eigen_archive
 #include "tensorflow/compiler/jit/pjrt_device_context.h"
 #include "tensorflow/compiler/tf2xla/layout_util.h"
-#include "xla/pjrt/local_device_state.h"
+#include "xla/pjrt/se/local_device_state.h"
 #include "xla/stream_executor/integrations/tf_allocator_adapter.h"
 #include "xla/tsl/framework/device_id.h"
 #include "tensorflow/core/common_runtime/device_factory.h"
