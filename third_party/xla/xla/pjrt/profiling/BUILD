@@ -68,6 +68,7 @@ cc_library(
     # compatible_with = ["//buildenv/target:non_prod"],
     # copybara:uncomment_end
     textual_hdrs = ["device_time_measurement.h"],
+    visibility = internal_visibility(["//xla/pjrt:friends"]),
     deps = [
         # copybara:comment_begin(oss-only)
         ":no_op_device_time_measurement",
