@@ -174,6 +174,10 @@ xla_cc_test(
     srcs = ["hlo_fusion_analysis_test.cc"],
     deps = [
         ":hlo_fusion_analysis",
+        "//xla:permutation_util",
+        "//xla:shape_util",
+        "//xla:xla_data_proto_cc",
+        "//xla/hlo/ir:hlo",
         "//xla/hlo/testlib:hlo_hardware_independent_test_base",
         "//xla/hlo/utils:hlo_traversal",
         "//xla/service/gpu:backend_configs_cc",
@@ -182,6 +186,11 @@ xla_cc_test(
         "//xla/stream_executor:gpu_device_info_for_tests",
         "//xla/tests:xla_internal_test_main",
         "//xla/tsl/util/proto:proto_matchers",
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/container:inlined_vector",
+        "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
         "@com_google_googletest//:gtest",
     ],
 )

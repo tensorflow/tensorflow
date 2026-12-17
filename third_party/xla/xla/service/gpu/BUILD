@@ -101,32 +101,6 @@ tf_proto_library(
     deps = ["//xla/backends/gpu/executable:dense_data_intermediate_proto"],
 )
 
-xla_cc_test(
-    name = "ir_emission_utils_test",
-    srcs = ["ir_emission_utils_test.cc"],
-    deps = [
-        ":backend_configs_cc",
-        "//xla:permutation_util",
-        "//xla:shape_util",
-        "//xla:xla_data_proto_cc",
-        "//xla/backends/gpu/hlo/analysis:hlo_fusion_analysis",
-        "//xla/hlo/ir:hlo",
-        "//xla/hlo/testlib:hlo_hardware_independent_test_base",
-        "//xla/hlo/utils:hlo_traversal",
-        "//xla/stream_executor:device_description",
-        "//xla/stream_executor/cuda:cuda_compute_capability",
-        "//xla/stream_executor/rocm:rocm_compute_capability",
-        "//xla/tests:xla_internal_test_main",
-        "//xla/tsl/platform:statusor",
-        "//xla/tsl/protobuf:dnn_proto_cc",
-        "@com_google_absl//absl/algorithm:container",
-        "@com_google_absl//absl/container:inlined_vector",
-        "@com_google_absl//absl/status:status_matchers",
-        "@com_google_absl//absl/strings",
-        "@com_google_googletest//:gtest",
-    ],
-)
-
 cc_library(
     name = "cublas_cudnn",
     hdrs = ["cublas_cudnn.h"],
