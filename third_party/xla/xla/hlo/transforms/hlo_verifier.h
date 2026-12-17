@@ -43,6 +43,11 @@ namespace xla {
 // Callback to return shape size, in bytes.
 using ShapeSizeFn = std::function<int64_t(const Shape&)>;
 
+// Callback to verify whether a kCopy instruction can change memory space.
+using CopyCanChangeMemorySpaceFn = std::function<absl::Status(
+    const HloInstruction* copy, int64_t operand_memory_space,
+    int64_t result_memory_space)>;
+
 struct HloVerifierOpts {
   HloVerifierOpts&& MakeLayoutSensitive() && {
     layout_sensitive = true;
@@ -87,6 +92,12 @@ struct HloVerifierOpts {
   HloVerifierOpts&& WithInstructionCanChangeLayout(
       const HloPredicate& instruction_can_change_layout_p) && {
     instruction_can_change_layout = instruction_can_change_layout_p;
+    return std::move(*this);
+  }
+
+  HloVerifierOpts&& WithCopyCanChangeMemorySpace(
+      CopyCanChangeMemorySpaceFn fn) && {
+    copy_can_change_memory_space = std::move(fn);
     return std::move(*this);
   }
 
@@ -189,6 +200,8 @@ struct HloVerifierOpts {
   bool check_replica_groups = true;
 
   HloPredicate instruction_can_change_layout;
+
+  CopyCanChangeMemorySpaceFn copy_can_change_memory_space;
 
   // Returns a target-specific shape size.
   ShapeSizeFn shape_size = [](const Shape& shape) {
@@ -452,9 +465,9 @@ class InstructionVerifier : public DfsHloVisitorWithDefault {
   // memory space from `operand_memory_space` to `result_memory_space`.
   // Returns absl::OkStatus() if the instruction's layout changes are valid;
   // otherwise, returns an appropriate error status.
-  static absl::Status HostOffloadInstructionCanChangeMemorySpace(
+  absl::Status HostOffloadInstructionCanChangeMemorySpace(
       const HloInstruction* instruction, int64_t operand_memory_space,
-      int64_t result_memory_space);
+      int64_t result_memory_space) const;
 
   // Returns an error status if an instruction or any operand contains host
   // memory space.
