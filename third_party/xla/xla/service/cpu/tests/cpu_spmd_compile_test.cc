@@ -284,9 +284,9 @@ false_branch {
 ENTRY main {
   %cond_pred = pred[] parameter(0), sharding={mesh['x'=2], replicated}
   %x = f32[4] parameter(1), sharding={mesh['x'=2], [{'x'}]}
-  %cond = f32[4] conditional(%cond_pred, %x, %x),
-    true_computation=true_branch, false_computation=false_branch
-  ROOT %out = f32[4] copy(%cond), sharding={mesh['x'=2], [{}]}
+  ROOT %cond = f32[4] conditional(%cond_pred, %x, %x),
+    true_computation=true_branch, false_computation=false_branch,
+    sharding={mesh['x'=2], [{}]}
 }
 )hlo";
 
@@ -331,6 +331,51 @@ ENTRY main {
           LiteralTestUtil::Near(expected, results[i], ErrorSpec{1e-5, 1e-5}));
     }
   }
+}
+
+TEST_F(CpuSpmdCompileTest, GspmdNonTupleConditional) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule gspmd_non_tuple_conditional
+
+true_branch {
+  %arg = f32[4] parameter(0)
+  %ten = f32[] constant(10.0)
+  %ten_bcast = f32[4] broadcast(%ten), dimensions={}
+  ROOT %added = f32[4] add(%arg, %ten_bcast)
+}
+
+false_branch {
+  %arg = f32[4] parameter(0)
+  %two = f32[] constant(2.0)
+  %two_bcast = f32[4] broadcast(%two), dimensions={}
+  ROOT %mul = f32[4] multiply(%arg, %two_bcast)
+}
+
+ENTRY main {
+  %cond_pred = pred[] parameter(0), sharding={replicated}
+  %x = f32[4] parameter(1), sharding={devices=[2]<=[2]}
+  ROOT %cond = f32[4] conditional(%cond_pred, %x, %x),
+    true_computation=true_branch, false_computation=false_branch,
+    sharding={replicated}
+}
+)hlo";
+
+  HloModuleConfig config =
+      GetModuleConfigForTest(/*replica_count=*/1, /*num_partitions=*/2);
+  config.set_use_spmd_partitioning(true);
+  config.set_use_shardy_partitioner(false);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> optimized_module,
+                       GetOptimizedModule(kHlo, config));
+
+  // Verify the conditional honors its explicit replicated sharding rather than
+  // losing it to pre-SPMD ConditionalCanonicalizer and partitioning as f32[2].
+  const HloInstruction* conditional =
+      FindInstruction(optimized_module.get(), HloOpcode::kConditional);
+  ASSERT_NE(conditional, nullptr);
+  EXPECT_TRUE(ShapeUtil::Compatible(
+      conditional->shape(),
+      ShapeUtil::MakeTupleShape({ShapeUtil::MakeShape(F32, {4})})))
+      << conditional->ToString();
 }
 
 TEST_F(CpuSpmdCompileTest, ShardyZeroSizedParameterAndManualComputation) {
