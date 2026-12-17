@@ -59,6 +59,18 @@ absl::StatusOr<internal::DynShmemKernel::KernelType> LoadDynShmemTestKernel(
       .LoadKernel<internal::DynShmemKernel>(executor);
 }
 
+absl::StatusOr<internal::ClusterIdKernel::KernelType> LoadClusterIdTestKernel(
+    StreamExecutor* executor) {
+  return GpuKernelRegistry::GetGlobalRegistry()
+      .LoadKernel<internal::ClusterIdKernel>(executor);
+}
+
+absl::StatusOr<internal::ClusterBarrierKernel::KernelType>
+LoadClusterBarrierTestKernel(StreamExecutor* executor) {
+  return GpuKernelRegistry::GetGlobalRegistry()
+      .LoadKernel<internal::ClusterBarrierKernel>(executor);
+}
+
 absl::StatusOr<KernelLoaderSpec> GetAddI32TestKernelSpec(
     Platform::Id platform_id) {
   return GpuKernelRegistry::GetGlobalRegistry()

@@ -49,6 +49,22 @@ absl::StatusOr<internal::CopyKernel::KernelType> LoadCopyTestKernel(
 absl::StatusOr<internal::DynShmemKernel::KernelType> LoadDynShmemTestKernel(
     StreamExecutor* executor);
 
+// Workgroup cluster kernels. They are only registered for ROCm and trap on
+// targets other than gfx1250.
+//
+// ClusterIdKernel(out) writes, for every block `b`, the cluster ID, the
+// block's ID within its cluster and `b` to out[3 * b], out[3 * b + 1] and
+// out[3 * b + 2]. It supports clusters along x only.
+absl::StatusOr<internal::ClusterIdKernel::KernelType> LoadClusterIdTestKernel(
+    StreamExecutor* executor);
+
+// ClusterBarrierKernel(data, out): the first block of each cluster `c` writes
+// c * blockDim.x + threadIdx.x + 1 to `data`, then every block of the cluster
+// copies that value to out[blockIdx.x * blockDim.x + threadIdx.x] after the
+// cluster barrier. It supports clusters along x only.
+absl::StatusOr<internal::ClusterBarrierKernel::KernelType>
+LoadClusterBarrierTestKernel(StreamExecutor* executor);
+
 absl::StatusOr<KernelLoaderSpec> GetAddI32TestKernelSpec(
     Platform::Id platform_id);
 

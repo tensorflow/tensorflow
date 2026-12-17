@@ -67,6 +67,15 @@ struct DynShmemKernel {
                   DeviceAddress<uint32_t>>;
 };
 
+struct ClusterIdKernel {
+  using KernelType = TypedKernel<DeviceAddress<uint32_t>>;
+};
+
+struct ClusterBarrierKernel {
+  using KernelType =
+      TypedKernel<DeviceAddress<uint32_t>, DeviceAddress<uint32_t>>;
+};
+
 }  // namespace internal
 }  // namespace stream_executor::gpu
 

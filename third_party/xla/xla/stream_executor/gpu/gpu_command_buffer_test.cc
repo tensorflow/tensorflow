@@ -31,6 +31,7 @@ limitations under the License.
 #include "xla/stream_executor/command_buffer.h"
 #include "xla/stream_executor/cuda/cuda_platform_id.h"
 #include "xla/stream_executor/device_address.h"
+#include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/gpu/gpu_test_kernels.h"
 #include "xla/stream_executor/kernel.h"
 #include "xla/stream_executor/kernel_args.h"
@@ -38,6 +39,7 @@ limitations under the License.
 #include "xla/stream_executor/launch_dim.h"
 #include "xla/stream_executor/platform.h"
 #include "xla/stream_executor/platform_manager.h"
+#include "xla/stream_executor/rocm/rocm_compute_capability.h"
 #include "xla/stream_executor/semantic_version.h"
 #include "xla/stream_executor/stream.h"
 #include "xla/stream_executor/stream_executor.h"
@@ -201,6 +203,67 @@ TEST_F(GpuCommandBufferTest, LaunchKernelWithDynamicSharedMemory) {
   ASSERT_OK(cmd_buffer->Finalize());
   ASSERT_OK(cmd_buffer->Submit(stream.get()));
   ASSERT_NO_FATAL_FAILURE(expect_reversed(before));
+}
+
+TEST_F(GpuCommandBufferTest, LaunchKernelWithClusterDims) {
+  Platform* platform = GpuPlatform();
+  StreamExecutor* executor = platform->ExecutorForDevice(0).value();
+  if (!executor->GetDeviceDescription()
+           .rocm_compute_capability()
+           .has_cluster_support()) {
+    GTEST_SKIP() << "Requires a ROCm GPU with workgroup clusters (gfx1250).";
+  }
+  // On ROCm the compile-time toolkit version is the HIP version, and ROCm 7.14
+  // ships HIP 7.14.
+  if (executor->GetDeviceDescription().compile_time_toolkit_version() <
+      SemanticVersion{7, 14, 0}) {
+    GTEST_SKIP() << "Cluster launches require ROCm 7.14 or newer.";
+  }
+
+  ASSERT_OK_AND_ASSIGN(auto stream, executor->CreateStream());
+  ASSERT_OK_AND_ASSIGN(auto kernel, LoadClusterIdTestKernel(executor));
+
+  constexpr uint32_t kNumBlocks = 8;
+  constexpr uint32_t kClusterSize = 2;
+  constexpr int64_t kLength = 3 * kNumBlocks;
+  constexpr int64_t kByteLength = sizeof(uint32_t) * kLength;
+  DeviceAddress<uint32_t> a = executor->AllocateArray<uint32_t>(kLength, 0);
+  DeviceAddress<uint32_t> b = executor->AllocateArray<uint32_t>(kLength, 0);
+  ASSERT_OK(stream->MemZero(&a, kByteLength));
+  ASSERT_OK(stream->MemZero(&b, kByteLength));
+
+  std::vector<uint32_t> expected(kLength);
+  for (uint32_t block = 0; block < kNumBlocks; ++block) {
+    expected[3 * block] = block / kClusterSize;
+    expected[3 * block + 1] = block % kClusterSize;
+    expected[3 * block + 2] = block;
+  }
+
+  ASSERT_OK_AND_ASSIGN(auto cmd_buffer, executor->CreateCommandBuffer(primary));
+  ASSERT_OK_AND_ASSIGN(
+      auto* launch,
+      cmd_buffer->CreateLaunch(kernel, ThreadDim(64), BlockDim(kNumBlocks),
+                               ClusterDim(kClusterSize), {}, a));
+  ASSERT_OK(cmd_buffer->Finalize());
+  ASSERT_OK(cmd_buffer->Submit(stream.get()));
+
+  std::vector<uint32_t> dst(kLength, 42);
+  ASSERT_OK(stream->Memcpy(dst.data(), a, kByteLength));
+  ASSERT_OK(stream->BlockHostUntilDone());
+  ASSERT_EQ(dst, expected);
+
+  // Updating the launch must keep the cluster dimensions.
+  ASSERT_OK(cmd_buffer->Update());
+  ASSERT_OK(cmd_buffer->UpdateLaunch(launch, kernel, ThreadDim(64),
+                                     BlockDim(kNumBlocks),
+                                     ClusterDim(kClusterSize), b));
+  ASSERT_OK(cmd_buffer->Finalize());
+  ASSERT_OK(cmd_buffer->Submit(stream.get()));
+
+  std::fill(dst.begin(), dst.end(), 42);
+  ASSERT_OK(stream->Memcpy(dst.data(), b, kByteLength));
+  ASSERT_OK(stream->BlockHostUntilDone());
+  ASSERT_EQ(dst, expected);
 }
 
 TEST_F(GpuCommandBufferTest, TraceSingleKernel) {

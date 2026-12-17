@@ -50,6 +50,12 @@ llvm::Function* CreateTestKernel(llvm::Module* module,
                                 "test_kernel", module);
 }
 
+se::DeviceDescription Gfx1250DeviceInfo() {
+  se::DeviceDescription device_info = TestGpuDeviceInfo::AMDMI350DeviceInfo();
+  device_info.set_rocm_compute_capability("gfx1250");
+  return device_info;
+}
+
 TEST(AnnotateKernelLaunchDimensionsTest, AnnotatesNvptxWithoutClusterDims) {
   llvm::LLVMContext context;
   llvm::Module module("test_module", context);
@@ -99,19 +105,71 @@ TEST(AnnotateKernelLaunchDimensionsTest, AnnotatesAmdgpuFlatWorkGroupSize) {
                 .getValueAsString()
                 .str(),
             "256,256");
+  EXPECT_FALSE(kernel->hasFnAttribute("amdgpu-cluster-dims"));
 }
 
-TEST(AnnotateKernelLaunchDimensionsTest, RejectsClusterDimsOnNonNvptxTarget) {
+TEST(AnnotateKernelLaunchDimensionsTest, AnnotatesAmdgpuWithValidClusterDims) {
   llvm::LLVMContext context;
   llvm::Module module("test_module", context);
   llvm::Function* kernel = CreateTestKernel(&module, "amdgcn-amd-amdhsa");
+  se::DeviceDescription device_info = Gfx1250DeviceInfo();
+
+  LaunchDimensions dims(se::BlockDim(8, 4, 1), se::ThreadDim(256, 1, 1),
+                        se::ClusterDim(4, 2, 1));
+  EXPECT_THAT(
+      AnnotateKernelLaunchDimensions(device_info, dims, kernel, &module),
+      IsOk());
+  EXPECT_EQ(kernel->getFnAttribute("amdgpu-flat-work-group-size")
+                .getValueAsString()
+                .str(),
+            "256,256");
+  EXPECT_EQ(
+      kernel->getFnAttribute("amdgpu-cluster-dims").getValueAsString().str(),
+      "4,2,1");
+}
+
+TEST(AnnotateKernelLaunchDimensionsTest,
+     RejectsClusterDimsOnAmdgpuWithoutClusterSupport) {
+  llvm::LLVMContext context;
+  llvm::Module module("test_module", context);
+  llvm::Function* kernel = CreateTestKernel(&module, "amdgcn-amd-amdhsa");
+  se::DeviceDescription device_info = TestGpuDeviceInfo::AMDMI350DeviceInfo();
+
+  LaunchDimensions dims(se::BlockDim(8, 1, 1), se::ThreadDim(128, 1, 1),
+                        se::ClusterDim(2, 1, 1));
+  EXPECT_THAT(
+      AnnotateKernelLaunchDimensions(device_info, dims, kernel, &module),
+      StatusIs(absl::StatusCode::kInternal,
+               HasSubstr("without workgroup cluster support")));
+}
+
+TEST(AnnotateKernelLaunchDimensionsTest,
+     RejectsAmdgpuClusterLargerThanMaxClusterSize) {
+  llvm::LLVMContext context;
+  llvm::Module module("test_module", context);
+  llvm::Function* kernel = CreateTestKernel(&module, "amdgcn-amd-amdhsa");
+  se::DeviceDescription device_info = Gfx1250DeviceInfo();
+
+  LaunchDimensions dims(se::BlockDim(32, 4, 1), se::ThreadDim(128, 1, 1),
+                        se::ClusterDim(8, 4, 1));
+  EXPECT_THAT(
+      AnnotateKernelLaunchDimensions(device_info, dims, kernel, &module),
+      StatusIs(absl::StatusCode::kInternal, HasSubstr("maximum cluster size")));
+}
+
+TEST(AnnotateKernelLaunchDimensionsTest,
+     RejectsClusterDimsOnUnsupportedTarget) {
+  llvm::LLVMContext context;
+  llvm::Module module("test_module", context);
+  llvm::Function* kernel = CreateTestKernel(&module, "spirv64-unknown-unknown");
   se::DeviceDescription device_info = TestGpuDeviceInfo::H100SXMDeviceInfo();
 
   LaunchDimensions dims(se::BlockDim(8, 1, 1), se::ThreadDim(128, 1, 1),
                         se::ClusterDim(2, 1, 1));
   EXPECT_THAT(
       AnnotateKernelLaunchDimensions(device_info, dims, kernel, &module),
-      StatusIs(absl::StatusCode::kInternal, HasSubstr("non-NVPTX")));
+      StatusIs(absl::StatusCode::kInternal,
+               HasSubstr("non-NVPTX, non-AMDGPU")));
 }
 
 TEST(AnnotateKernelLaunchDimensionsTest,

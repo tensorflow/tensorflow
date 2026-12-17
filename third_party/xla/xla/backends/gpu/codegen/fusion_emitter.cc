@@ -48,6 +48,7 @@ limitations under the License.
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/launch_dim.h"
+#include "xla/stream_executor/rocm/rocm_compute_capability.h"
 
 namespace xla {
 namespace gpu {
@@ -132,18 +133,27 @@ absl::Status AnnotateKernelLaunchDimensions(
   // avoid out-of-resources launching errors.
 
   llvm::Triple target_triple = llvm::Triple(llvm_module->getTargetTriple());
+  const bool is_amdgpu = target_triple.getArch() == llvm::Triple::amdgpu;
 
   if (launch_dims.cluster_dims().has_value()) {
     const se::ClusterDim& cluster = *launch_dims.cluster_dims();
-    TF_RET_CHECK(target_triple.isNVPTX())
+    TF_RET_CHECK(target_triple.isNVPTX() || is_amdgpu)
         << "Kernel '" << kernel->getName().str()
-        << "' specifies cluster dimensions on non-NVPTX target '"
+        << "' specifies cluster dimensions on non-NVPTX, non-AMDGPU target '"
         << target_triple.str() << "'.";
-    TF_RET_CHECK(device_info.cuda_compute_capability().IsAtLeastHopper())
-        << "Kernel '" << kernel->getName().str()
-        << "' specifies cluster dimensions on pre-Hopper CUDA compute "
-        << "capability " << device_info.cuda_compute_capability().ToString()
-        << ".";
+    if (is_amdgpu) {
+      TF_RET_CHECK(device_info.rocm_compute_capability().has_cluster_support())
+          << "Kernel '" << kernel->getName().str()
+          << "' specifies cluster dimensions on ROCm compute capability "
+          << device_info.rocm_compute_capability().ToString()
+          << " without workgroup cluster support.";
+    } else {
+      TF_RET_CHECK(device_info.cuda_compute_capability().IsAtLeastHopper())
+          << "Kernel '" << kernel->getName().str()
+          << "' specifies cluster dimensions on pre-Hopper CUDA compute "
+          << "capability " << device_info.cuda_compute_capability().ToString()
+          << ".";
+    }
     TF_RET_CHECK(cluster.x > 0 && cluster.y > 0 && cluster.z > 0)
         << "Kernel '" << kernel->getName().str()
         << "' has non-positive cluster dimensions: " << cluster.ToString();
@@ -154,6 +164,14 @@ absl::Status AnnotateKernelLaunchDimensions(
         << block_count.ToString()
         << ") must be divisible by cluster dimensions (" << cluster.ToString()
         << ").";
+    if (is_amdgpu) {
+      const uint64_t max_cluster_size =
+          device_info.rocm_compute_capability().max_cluster_size();
+      TF_RET_CHECK(cluster.x * cluster.y * cluster.z <= max_cluster_size)
+          << "Kernel '" << kernel->getName().str() << "' cluster dimensions ("
+          << cluster.ToString() << ") exceed the maximum cluster size of "
+          << max_cluster_size << " workgroups.";
+    }
   }
 
   if (target_triple.isNVPTX()) {
@@ -170,7 +188,7 @@ absl::Status AnnotateKernelLaunchDimensions(
           "nvvm.cluster_dim",
           absl::StrCat(cluster.x, ",", cluster.y, ",", cluster.z));
     }
-  } else if (target_triple.getArch() == llvm::Triple::amdgpu) {
+  } else if (is_amdgpu) {
     kernel->addFnAttr("amdgpu-flat-work-group-size",
                       absl::StrJoin({launch_dims.num_threads_per_block(),
                                      launch_dims.num_threads_per_block()},
@@ -178,6 +196,14 @@ absl::Status AnnotateKernelLaunchDimensions(
     kernel->addFnAttr(
         "amdgpu-max-num-workgroups",
         absl::StrJoin({block_count.x, block_count.y, block_count.z}, ","));
+    if (launch_dims.cluster_dims().has_value()) {
+      // LLVM derives workgroup IDs from the cluster ID and these dimensions,
+      // so they must match the cluster dimensions of the launch.
+      const se::ClusterDim& cluster = *launch_dims.cluster_dims();
+      kernel->addFnAttr(
+          "amdgpu-cluster-dims",
+          absl::StrCat(cluster.x, ",", cluster.y, ",", cluster.z));
+    }
   }
   return absl::OkStatus();
 }

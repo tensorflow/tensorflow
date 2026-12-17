@@ -23,6 +23,44 @@ limitations under the License.
 #include "xla/stream_executor/kernel_spec.h"
 #include "xla/stream_executor/rocm/rocm_platform_id.h"
 
+namespace stream_executor::gpu {
+// Test kernels are compiled for every target in TF_ROCM_AMDGPU_TARGETS, but
+// clang has the workgroup cluster builtins only for targets with clusters.
+extern "C" {
+
+__global__ void ClusterIdKernel(uint32_t* out) {
+#if __has_builtin(__builtin_amdgcn_cluster_id_x)
+  if (threadIdx.x == 0) {
+    out[3 * blockIdx.x] = __builtin_amdgcn_cluster_id_x();
+    out[3 * blockIdx.x + 1] = __builtin_amdgcn_cluster_workgroup_id_x();
+    out[3 * blockIdx.x + 2] = blockIdx.x;
+  }
+#else
+  __builtin_trap();
+#endif
+}
+
+__global__ void ClusterBarrierKernel(uint32_t* data, uint32_t* out) {
+#if __has_builtin(__builtin_amdgcn_cluster_id_x)
+  uint32_t index = __builtin_amdgcn_cluster_id_x() * blockDim.x + threadIdx.x;
+  if (__builtin_amdgcn_cluster_workgroup_id_x() == 0) {
+    // Delay the writes so that a missing barrier shows up as zeros in `out`.
+    for (int i = 0; i < 64; ++i) {
+      __builtin_amdgcn_s_sleep(127);
+    }
+    data[index] = index + 1;
+  }
+  __builtin_amdgcn_fence(__ATOMIC_RELEASE, "cluster");
+  __builtin_amdgcn_s_cluster_barrier();
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "cluster");
+  out[blockIdx.x * blockDim.x + threadIdx.x] = data[index];
+#else
+  __builtin_trap();
+#endif
+}
+}
+}  // namespace stream_executor::gpu
+
 GPU_KERNEL_REGISTRY_REGISTER_KERNEL_STATICALLY(
     AddI32KernelRocm, stream_executor::gpu::internal::AddI32Kernel,
     stream_executor::rocm::kROCmPlatformId, ([](size_t arity) {
@@ -107,4 +145,21 @@ GPU_KERNEL_REGISTRY_REGISTER_KERNEL_STATICALLY(
       return stream_executor::KernelLoaderSpec::CreateInProcessSymbolSpec(
           absl::bit_cast<void*>(&stream_executor::gpu::DynShmemKernel),
           "DynShmemKernel", arity);
+    }));
+
+GPU_KERNEL_REGISTRY_REGISTER_KERNEL_STATICALLY(
+    ClusterIdKernelRocm, stream_executor::gpu::internal::ClusterIdKernel,
+    stream_executor::rocm::kROCmPlatformId, ([](size_t arity) {
+      return stream_executor::KernelLoaderSpec::CreateInProcessSymbolSpec(
+          absl::bit_cast<void*>(&stream_executor::gpu::ClusterIdKernel),
+          "ClusterIdKernel", arity);
+    }));
+
+GPU_KERNEL_REGISTRY_REGISTER_KERNEL_STATICALLY(
+    ClusterBarrierKernelRocm,
+    stream_executor::gpu::internal::ClusterBarrierKernel,
+    stream_executor::rocm::kROCmPlatformId, ([](size_t arity) {
+      return stream_executor::KernelLoaderSpec::CreateInProcessSymbolSpec(
+          absl::bit_cast<void*>(&stream_executor::gpu::ClusterBarrierKernel),
+          "ClusterBarrierKernel", arity);
     }));

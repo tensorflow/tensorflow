@@ -452,12 +452,52 @@ absl::Status LaunchRocmKernel(
     unsigned int block_dim_x, unsigned int block_dim_y,
     unsigned int block_dim_z, unsigned int shared_mem_bytes, hipStream_t stream,
     void** kernel_params, void** extra) {
-  if (cluster_dim_x != 1 || cluster_dim_y != 1 || cluster_dim_z != 1)
-    return absl::UnimplementedError("Not implemented for ROCm");
-  return LaunchRocmKernel(executor, kernel_name, function, grid_dim_x,
-                          grid_dim_y, grid_dim_z, block_dim_x, block_dim_y,
-                          block_dim_z, shared_mem_bytes, stream, kernel_params,
-                          extra);
+  // The ROCm 7.2 headers don't define hipLaunchAttributeClusterDimension, and
+  // ROCm 7.13 defines it but rejects it in hipDrvLaunchKernelEx.
+#if TF_ROCM_VERSION >= 71400
+  std::unique_ptr<ActivateContext> activation = executor->Activate();
+  VLOG(2) << "launching kernel: " << kernel_name << "; cdx: " << cluster_dim_x
+          << " cdy: " << cluster_dim_y << " cdz: " << cluster_dim_z
+          << "; gdx: " << grid_dim_x << " gdy: " << grid_dim_y
+          << " gdz: " << grid_dim_z << " bdx: " << block_dim_x
+          << " bdy: " << block_dim_y << " bdz: " << block_dim_z
+          << " smem: " << shared_mem_bytes
+          << " func: " << (const void*)function;
+
+  hipLaunchAttribute attr{};
+  attr.id = hipLaunchAttributeClusterDimension;
+  attr.val.clusterDim.x = cluster_dim_x;
+  attr.val.clusterDim.y = cluster_dim_y;
+  attr.val.clusterDim.z = cluster_dim_z;
+
+  HIP_LAUNCH_CONFIG config{};
+  config.gridDimX = grid_dim_x;
+  config.gridDimY = grid_dim_y;
+  config.gridDimZ = grid_dim_z;
+  config.blockDimX = block_dim_x;
+  config.blockDimY = block_dim_y;
+  config.blockDimZ = block_dim_z;
+  config.sharedMemBytes = shared_mem_bytes;
+  config.hStream = stream;
+  config.attrs = &attr;
+  config.numAttrs = 1;
+
+  auto res = hipDrvLaunchKernelEx(&config, function, kernel_params, extra);
+  ABSL_RETURN_IF_ERROR(ToStatus(
+      res,
+      absl::StrCat("Failed to launch ROCm kernel: ", kernel_name,
+                   "; cluster: ", cluster_dim_x, "x", cluster_dim_y, "x",
+                   cluster_dim_z, "; grid: ", grid_dim_x, "x", grid_dim_y, "x",
+                   grid_dim_z, "; block: ", block_dim_x, "x", block_dim_y, "x",
+                   block_dim_z, "; shared_mem: ", shared_mem_bytes)));
+
+  VLOG(2) << "successfully launched kernel";
+  return absl::OkStatus();
+#else
+  return absl::UnimplementedError(
+      absl::StrCat("Launching ROCm kernel ", kernel_name,
+                   " with cluster dimensions requires ROCm 7.14 or newer"));
+#endif
 }
 
 }  // namespace

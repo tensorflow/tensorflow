@@ -28,17 +28,21 @@ limitations under the License.
 #include <gtest/gtest.h>
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"  // IWYU pragma: keep
+#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "xla/stream_executor/device_address.h"
+#include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/gpu/gpu_test_kernels.h"
 #include "xla/stream_executor/kernel.h"
 #include "xla/stream_executor/launch_dim.h"
 #include "xla/stream_executor/platform.h"
 #include "xla/stream_executor/platform_manager.h"
+#include "xla/stream_executor/rocm/rocm_compute_capability.h"
 #include "xla/stream_executor/rocm/rocm_event.h"
 #include "xla/stream_executor/rocm/rocm_executor.h"
 #include "xla/stream_executor/rocm/rocm_platform_id.h"
+#include "xla/stream_executor/semantic_version.h"
 #include "xla/tsl/platform/statusor.h"
 #include "xla/tsl/platform/test.h"
 
@@ -50,6 +54,12 @@ using ::testing::Each;
 using ::testing::ElementsAre;
 using ::testing::ElementsAreArray;
 using ::testing::UnorderedElementsAreArray;
+
+// Cluster launches need XLA built with ROCm 7.14 or newer. On ROCm, the
+// toolkit version is the HIP version, and ROCm 7.14 ships HIP 7.14.
+bool BuiltWithClusterLaunchSupport(const DeviceDescription& device) {
+  return device.compile_time_toolkit_version() >= SemanticVersion{7, 14, 0};
+}
 
 class RocmStreamTest : public ::testing::Test {
  public:
@@ -224,6 +234,131 @@ TEST_F(RocmStreamTest, LaunchKernel) {
   EXPECT_THAT(stream->MemcpyD2H(c, absl::MakeSpan(host_buffer)),
               absl_testing::IsOk());
   EXPECT_THAT(host_buffer, Each(3));
+}
+
+TEST_F(RocmStreamTest, LaunchKernelWithUnitClusterDims) {
+  if (!BuiltWithClusterLaunchSupport(executor_->GetDeviceDescription())) {
+    GTEST_SKIP() << "Cluster launches require ROCm 7.14 or newer.";
+  }
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<RocmStream> stream,
+                       RocmStream::Create(&executor_.value(),
+                                          /*priority=*/std::nullopt));
+
+  ASSERT_OK_AND_ASSIGN(auto add, LoadAddI32TestKernel(&executor_.value()));
+
+  constexpr int64_t kLength = 4;
+  constexpr int64_t kByteLength = sizeof(int32_t) * kLength;
+
+  DeviceAddress<int32_t> a = executor_->AllocateArray<int32_t>(kLength, 0);
+  DeviceAddress<int32_t> b = executor_->AllocateArray<int32_t>(kLength, 0);
+  DeviceAddress<int32_t> c = executor_->AllocateArray<int32_t>(kLength, 0);
+
+  EXPECT_THAT(stream->Memset32(&a, 1, kByteLength), absl_testing::IsOk());
+  EXPECT_THAT(stream->Memset32(&b, 2, kByteLength), absl_testing::IsOk());
+  EXPECT_THAT(stream->MemZero(&c, kByteLength), absl_testing::IsOk());
+  // A 1x1x1 cluster is a regular launch, so it works on every GPU.
+  EXPECT_THAT(add->Launch(ThreadDim(), BlockDim(kLength), ClusterDim(1, 1, 1),
+                          stream.get(), *PackKernelArgs(add, a, b, c)),
+              absl_testing::IsOk());
+
+  EXPECT_THAT(stream->BlockHostUntilDone(), absl_testing::IsOk());
+
+  std::array<int32_t, kLength> host_buffer;
+  EXPECT_THAT(stream->MemcpyD2H(c, absl::MakeSpan(host_buffer)),
+              absl_testing::IsOk());
+  EXPECT_THAT(host_buffer, Each(3));
+}
+
+TEST_F(RocmStreamTest, LaunchKernelWithClusterDims) {
+  if (!executor_->GetDeviceDescription()
+           .rocm_compute_capability()
+           .has_cluster_support()) {
+    GTEST_SKIP() << "Requires a GPU with workgroup clusters (gfx1250).";
+  }
+  if (!BuiltWithClusterLaunchSupport(executor_->GetDeviceDescription())) {
+    GTEST_SKIP() << "Cluster launches require ROCm 7.14 or newer.";
+  }
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<RocmStream> stream,
+                       RocmStream::Create(&executor_.value(),
+                                          /*priority=*/std::nullopt));
+  ASSERT_OK_AND_ASSIGN(auto kernel,
+                       LoadClusterIdTestKernel(&executor_.value()));
+
+  constexpr uint32_t kNumBlocks = 8;
+  constexpr int64_t kLength = 3 * kNumBlocks;
+  DeviceAddress<uint32_t> out = executor_->AllocateArray<uint32_t>(kLength, 0);
+
+  for (uint32_t cluster_size : {2, 4}) {
+    SCOPED_TRACE(absl::StrCat("cluster_size: ", cluster_size));
+    ASSERT_THAT(stream->MemZero(&out, kLength * sizeof(uint32_t)),
+                absl_testing::IsOk());
+    ASSERT_THAT(kernel->Launch(ThreadDim(64), BlockDim(kNumBlocks),
+                               ClusterDim(cluster_size), stream.get(),
+                               *PackKernelArgs(kernel, out)),
+                absl_testing::IsOk());
+
+    std::array<uint32_t, kLength> host_buffer;
+    ASSERT_THAT(stream->MemcpyD2H(out, absl::MakeSpan(host_buffer)),
+                absl_testing::IsOk());
+    ASSERT_THAT(stream->BlockHostUntilDone(), absl_testing::IsOk());
+
+    std::array<uint32_t, kLength> expected;
+    for (uint32_t block = 0; block < kNumBlocks; ++block) {
+      expected[3 * block] = block / cluster_size;
+      expected[3 * block + 1] = block % cluster_size;
+      expected[3 * block + 2] = block;
+    }
+    EXPECT_THAT(host_buffer, ElementsAreArray(expected));
+  }
+}
+
+TEST_F(RocmStreamTest, ClusterBarrierMakesWritesVisibleToCluster) {
+  if (!executor_->GetDeviceDescription()
+           .rocm_compute_capability()
+           .has_cluster_support()) {
+    GTEST_SKIP() << "Requires a GPU with workgroup clusters (gfx1250).";
+  }
+  if (!BuiltWithClusterLaunchSupport(executor_->GetDeviceDescription())) {
+    GTEST_SKIP() << "Cluster launches require ROCm 7.14 or newer.";
+  }
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<RocmStream> stream,
+                       RocmStream::Create(&executor_.value(),
+                                          /*priority=*/std::nullopt));
+  ASSERT_OK_AND_ASSIGN(auto kernel,
+                       LoadClusterBarrierTestKernel(&executor_.value()));
+
+  // Two waves per block, so the barrier also has to synchronize within blocks.
+  constexpr uint32_t kNumThreads = 64;
+  constexpr uint32_t kNumBlocks = 8;
+  constexpr int64_t kLength = kNumThreads * kNumBlocks;
+  DeviceAddress<uint32_t> data = executor_->AllocateArray<uint32_t>(kLength, 0);
+  DeviceAddress<uint32_t> out = executor_->AllocateArray<uint32_t>(kLength, 0);
+
+  for (uint32_t cluster_size : {2, 4}) {
+    SCOPED_TRACE(absl::StrCat("cluster_size: ", cluster_size));
+    ASSERT_THAT(stream->MemZero(&data, kLength * sizeof(uint32_t)),
+                absl_testing::IsOk());
+    ASSERT_THAT(stream->MemZero(&out, kLength * sizeof(uint32_t)),
+                absl_testing::IsOk());
+    ASSERT_THAT(kernel->Launch(ThreadDim(kNumThreads), BlockDim(kNumBlocks),
+                               ClusterDim(cluster_size), stream.get(),
+                               *PackKernelArgs(kernel, data, out)),
+                absl_testing::IsOk());
+
+    std::vector<uint32_t> host_buffer(kLength);
+    ASSERT_THAT(stream->MemcpyD2H(out, absl::MakeSpan(host_buffer)),
+                absl_testing::IsOk());
+    ASSERT_THAT(stream->BlockHostUntilDone(), absl_testing::IsOk());
+
+    std::vector<uint32_t> expected(kLength);
+    for (uint32_t block = 0; block < kNumBlocks; ++block) {
+      for (uint32_t thread = 0; thread < kNumThreads; ++thread) {
+        expected[block * kNumThreads + thread] =
+            (block / cluster_size) * kNumThreads + thread + 1;
+      }
+    }
+    EXPECT_THAT(host_buffer, ElementsAreArray(expected));
+  }
 }
 
 TEST_F(RocmStreamTest, SetName) {

@@ -235,6 +235,19 @@ class RocmComputeCapability {
 
   bool has_tdm_support() const { return gfx1250(); }
 
+  // Workgroup clusters: launches with cluster dimensions, cluster IDs and the
+  // cluster barrier.
+  bool has_cluster_support() const { return gfx1250(); }
+
+  // Triton's AMD backend disables cluster multicast loads on gfx1250-strict.
+  bool has_cluster_multicast_support() const {
+    return gfx_version() == "gfx1250";
+  }
+
+  // Maximum number of workgroups in a cluster, 1 without workgroup clusters.
+  // On gfx1250 it is bounded by the workgroup mask of cluster loads.
+  int max_cluster_size() const { return gfx1250() ? 16 : 1; }
+
   int threads_per_warp() const { return gfx9_mi100_or_later() ? 64 : 32; }
 
   /// \brief Invalid gfx id for default gcn_arch_name_ value and testing

@@ -137,6 +137,17 @@ class GpuComputeCapability {
     return std::get_if<OneAPIComputeCapability>(&compute_capability_);
   }
 
+  // Returns true if kernels can be launched with cluster dimensions.
+  bool SupportsClusterLaunch() const {
+    if (auto ptr = cuda_compute_capability()) {
+      return ptr->IsAtLeastHopper();
+    }
+    if (auto ptr = rocm_compute_capability()) {
+      return ptr->has_cluster_support();
+    }
+    return false;
+  }
+
   std::string ToString() const {
     if (auto ptr = cuda_compute_capability()) {
       return ptr->ToString();

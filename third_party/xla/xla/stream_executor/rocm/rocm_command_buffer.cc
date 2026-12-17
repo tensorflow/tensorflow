@@ -34,6 +34,7 @@ limitations under the License.
 #include "absl/types/span.h"
 #include "rocm/include/hip/driver_types.h"
 #include "rocm/include/hip/hip_runtime.h"
+#include "rocm/rocm_config.h"
 #include "xla/stream_executor/bit_pattern.h"
 #include "xla/stream_executor/command_buffer.h"
 #include "xla/stream_executor/device_address.h"
@@ -90,6 +91,29 @@ std::vector<hipGraphNode_t> ToHipGraphHandles(
 // functions have been migrated into the subclasses.
 GraphNodeHandle FromHipGraphHandle(hipGraphNode_t handle) {
   return absl::bit_cast<GpuCommandBuffer::GraphNodeHandle>(handle);
+}
+
+// Sets the cluster dimensions launch attribute on a kernel node.
+absl::Status SetKernelNodeClusterDims(
+    hipGraphNode_t node, const std::optional<ClusterDim>& cluster_dims) {
+  if (!cluster_dims.has_value()) {
+    return absl::OkStatus();
+  }
+  // The ROCm 7.2 headers don't define hipLaunchAttributeClusterDimension, and
+  // ROCm 7.13 defines it but rejects it on graph kernel nodes.
+#if TF_ROCM_VERSION >= 71400
+  hipKernelNodeAttrValue value{};
+  value.clusterDim.x = static_cast<unsigned int>(cluster_dims->x);
+  value.clusterDim.y = static_cast<unsigned int>(cluster_dims->y);
+  value.clusterDim.z = static_cast<unsigned int>(cluster_dims->z);
+  return ToStatus(hipGraphKernelNodeSetAttribute(
+                      node, hipLaunchAttributeClusterDimension, &value),
+                  "Failed to set kernel node cluster dimensions");
+#else
+  return absl::UnimplementedError(
+      "HIP graph kernel nodes with cluster dimensions require ROCm 7.14 or "
+      "newer");
+#endif
 }
 }  // namespace
 
@@ -379,6 +403,7 @@ absl::StatusOr<GraphNodeHandle> RocmCommandBuffer::CreateKernelNode(
       ToStatus(hipGraphAddKernelNode(&node_handle, graph_, deps.data(),
                                      deps.size(), &params),
                "Failed to add kernel node to a HIP graph"));
+  ABSL_RETURN_IF_ERROR(SetKernelNodeClusterDims(node_handle, cluster_dims));
 
   return FromHipGraphHandle(node_handle);
 }
@@ -429,6 +454,8 @@ absl::Status RocmCommandBuffer::UpdateKernelNode(
   params.kernelParams = const_cast<void**>(args.argument_addresses().data());
   params.extra = nullptr;
 
+  ABSL_RETURN_IF_ERROR(
+      SetKernelNodeClusterDims(ToHipGraphHandle(node_handle), cluster_dims));
   return ToStatus(hipGraphExecKernelNodeSetParams(
                       exec_, ToHipGraphHandle(node_handle), &params),
                   "Failed to set HIP graph kernel node params");
