@@ -1432,9 +1432,12 @@ class PjRtBuffer {
     return absl::UnimplementedError("CopySlice is not supported.");
   }
 
-  // Updates a strided slice of the buffer's on-device bytes with the contents
-  // of `slice` in the same memory space. The original buffer will be donated,
-  // and underlying device memory will be handed over to the new buffer.
+  // Updates a strided slice of the buffer's on-device bytes with the raw bytes
+  // of `slice` without layout conversion. `slice` must be non-null and reside
+  // in an addressable memory space belonging to the same client (which may
+  // differ from this buffer's memory space). The original buffer will be
+  // donated, and underlying device memory will be handed over to the new
+  // buffer. Unsupported memory-space combinations fail with UNIMPLEMENTED.
   virtual absl::StatusOr<std::unique_ptr<PjRtBuffer>> UpdateSlice(
       const StridedGather& gather, PjRtBuffer* slice) {
     return absl::UnimplementedError("UpdateSlice is not supported.");

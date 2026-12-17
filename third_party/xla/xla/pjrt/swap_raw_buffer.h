@@ -34,7 +34,6 @@ limitations under the License.
 #include "xla/pjrt/host_memory_allocator.h"
 #include "xla/pjrt/raw_buffer.h"
 #include "xla/pjrt/raw_pjrt_client.h"
-#include "xla/pjrt/strided_gather.h"
 #include "xla/runtime/device_id.h"
 #include "xla/tsl/concurrency/async_value.h"
 #include "xla/tsl/concurrency/async_value_ref.h"
@@ -120,6 +119,11 @@ class SwapRawBuffer : public CommonPjRtRawBufferImpl {
   // underlying chunks into `dst`.
   absl::Status CopyToHostSync(void* dst, int64_t offset, int64_t size) const;
 
+  // Synchronously copies `size` bytes from `[src_offset, src_offset + size)` of
+  // this buffer into `[dst_offset, dst_offset + size)` of `dst`.
+  absl::Status CopyToSwapSync(SwapRawBuffer& dst, int64_t src_offset,
+                              int64_t dst_offset, int64_t size) const;
+
   absl::StatusOr<PjRtRawBufferRef> Slice(int64_t offset, int64_t size) override;
 
   absl::StatusOr<PjRtDeviceEventRef> CopyRawHostToDeviceAndReturnEvent(
@@ -148,19 +152,6 @@ class SwapRawBuffer : public CommonPjRtRawBufferImpl {
       PjRtDeviceEventPromiseRef definition_event_promise,
       PjRtDeviceEventPromiseRef src_usage_event_promise,
       absl::AnyInvocable<void(absl::Status) &&> allocation_event) override;
-
-  void ScheduleCopySliceTo(
-      PjRtDeviceEventRefVector transfer_dependency_events,
-      const StridedGather& gather, PjRtRawBufferRef dst_raw_buffer,
-      PjRtDeviceEventPromiseRef definition_event_promise,
-      PjRtDeviceEventPromiseRef src_usage_event_promise,
-      absl::AnyInvocable<void(absl::Status) &&> allocation_event) override;
-
-  void ScheduleUpdateSlice(
-      PjRtDeviceEventRefVector transfer_dependency_events,
-      const StridedGather& gather, PjRtRawBufferRef src_raw_buffer,
-      PjRtDeviceEventPromiseRef definition_event_promise,
-      PjRtDeviceEventPromiseRef src_usage_event_promise) override;
 
   // Schedules a direct chunked copy from `src_raw_buffer` into `this` swap
   // buffer without allocating a contiguous host bounce buffer.

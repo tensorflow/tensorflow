@@ -2885,11 +2885,34 @@ TEST(StreamExecutorGpuClientTest,
   };
   StridedGather gather(spec);
   Shape dst_shape = ShapeUtil::MakeShape(S32, {1});
-  TF_ASSERT_OK_AND_ASSIGN(
-      std::unique_ptr<PjRtBuffer> sliced_buffer,
-      buffer->CopySlice(gather, dst_shape, device_memory_space));
-  EXPECT_THAT(sliced_buffer->GetReadyFuture().Await(),
-              ::absl_testing::StatusIs(absl::StatusCode::kUnimplemented));
+  EXPECT_THAT(buffer->CopySlice(gather, dst_shape, device_memory_space),
+              StatusIs(absl::StatusCode::kUnimplemented));
+}
+
+TEST(StreamExecutorGpuClientTest,
+     UpdateSliceDeviceMemorySpaceReturnsUnimplemented) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetStreamExecutorGpuClient(GetTestGpuClientOptions()));
+  PjRtDevice* device = client->addressable_devices()[0];
+  ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * device_space,
+                       device->default_memory_space());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> target,
+                       client->CreateUninitializedBuffer(
+                           ShapeUtil::MakeShape(S32, {4}), device_space));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> slice,
+                       client->CreateUninitializedBuffer(
+                           ShapeUtil::MakeShape(S32, {1}), device_space));
+  StridedGather::Spec spec = {
+      .element_size = sizeof(int32_t),
+      .counts = {1},
+      .src_byte_offset = 0,
+      .src_byte_size = 4 * sizeof(int32_t),
+      .src_byte_strides = {sizeof(int32_t)},
+  };
+
+  EXPECT_THAT(target->UpdateSlice(StridedGather(spec), slice.get()),
+              StatusIs(absl::StatusCode::kUnimplemented));
+  EXPECT_FALSE(target->IsDeleted());
 }
 
 namespace {

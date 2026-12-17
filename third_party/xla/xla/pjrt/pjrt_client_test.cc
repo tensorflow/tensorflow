@@ -2010,5 +2010,120 @@ TEST(PjRtClientTest, SwapMemorySpaceCopySliceAndUpdateSlice) {
   EXPECT_EQ(updated_literal->data<int32_t>(), expected_updated);
 }
 
+class PjRtClientSwapCrossMemorySliceTest
+    : public ::testing::TestWithParam<
+          std::pair<absl::string_view, absl::string_view>> {};
+
+TEST_P(PjRtClientSwapCrossMemorySliceTest, CopySlice) {
+  const auto [src_kind, dst_kind] = GetParam();
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client, GetClient());
+  ASSERT_FALSE(client->addressable_devices().empty());
+  PjRtDevice* device = client->addressable_devices()[0];
+  absl::StatusOr<PjRtMemorySpace*> src_space =
+      device->memory_space_by_kind(src_kind);
+  absl::StatusOr<PjRtMemorySpace*> dst_space =
+      device->memory_space_by_kind(dst_kind);
+  if (!src_space.ok() || !dst_space.ok()) {
+    GTEST_SKIP() << "Client does not support required memory spaces.";
+  }
+
+  // Use 128-element chunks (granule multiples) so these 1D S32 shapes have
+  // unpadded physical byte layouts (T(512)/T(256) on TPU) matching CPU and GPU.
+  constexpr int64_t kTileElems = 128;
+  constexpr int64_t kTotalElems = 4 * kTileElems;
+  constexpr int64_t kSliceElems = 2 * kTileElems;
+  constexpr int64_t kTileBytes = kTileElems * sizeof(int32_t);
+  std::vector<int32_t> src_values(kTotalElems);
+  std::iota(src_values.begin(), src_values.end(), 0);
+  Literal src_literal = LiteralUtil::CreateR1<int32_t>(src_values);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> src_buf,
+                       client->BufferFromHostLiteral(src_literal, *src_space));
+  StridedGather::Spec spec = {
+      .element_size = kTileBytes,
+      .counts = {2},
+      .src_byte_offset = 0,
+      .src_byte_size = kTotalElems * sizeof(int32_t),
+      .src_byte_strides = {2 * kTileBytes},
+  };
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> copied_slice,
+      src_buf->CopySlice(StridedGather(spec),
+                         ShapeUtil::MakeShape(S32, {kSliceElems}), *dst_space));
+
+  EXPECT_EQ(copied_slice->memory_space(), *dst_space);
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> copied_literal,
+                       copied_slice->ToLiteral().Await());
+  std::vector<int32_t> expected_slice(kSliceElems);
+  std::copy_n(src_values.begin(), kTileElems, expected_slice.begin());
+  std::copy_n(src_values.begin() + 2 * kTileElems, kTileElems,
+              expected_slice.begin() + kTileElems);
+  EXPECT_EQ(copied_literal->data<int32_t>(), expected_slice);
+}
+
+TEST_P(PjRtClientSwapCrossMemorySliceTest, UpdateSlice) {
+  const auto [src_kind, dst_kind] = GetParam();
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client, GetClient());
+  ASSERT_FALSE(client->addressable_devices().empty());
+  PjRtDevice* device = client->addressable_devices()[0];
+  absl::StatusOr<PjRtMemorySpace*> slice_space =
+      device->memory_space_by_kind(src_kind);
+  absl::StatusOr<PjRtMemorySpace*> target_space =
+      device->memory_space_by_kind(dst_kind);
+  if (!slice_space.ok() || !target_space.ok()) {
+    GTEST_SKIP() << "Client does not support required memory spaces.";
+  }
+
+  constexpr int64_t kTileElems = 128;
+  constexpr int64_t kTotalElems = 4 * kTileElems;
+  constexpr int64_t kSliceElems = 2 * kTileElems;
+  constexpr int64_t kTileBytes = kTileElems * sizeof(int32_t);
+  std::vector<int32_t> target_values(kTotalElems);
+  std::iota(target_values.begin(), target_values.end(), 0);
+  Literal target_literal = LiteralUtil::CreateR1<int32_t>(target_values);
+  std::vector<int32_t> patch_values(kSliceElems);
+  std::iota(patch_values.begin(), patch_values.end(), 1000);
+  Literal patch_literal = LiteralUtil::CreateR1<int32_t>(patch_values);
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> target_buf,
+      client->BufferFromHostLiteral(target_literal, *target_space));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> patch_buf,
+      client->BufferFromHostLiteral(patch_literal, *slice_space));
+  StridedGather::Spec spec = {
+      .element_size = kTileBytes,
+      .counts = {2},
+      .src_byte_offset = 0,
+      .src_byte_size = kTotalElems * sizeof(int32_t),
+      .src_byte_strides = {2 * kTileBytes},
+  };
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> updated_buf,
+      target_buf->UpdateSlice(StridedGather(spec), patch_buf.get()));
+
+  EXPECT_TRUE(target_buf->IsDeleted());
+  EXPECT_FALSE(patch_buf->IsDeleted());
+  EXPECT_EQ(updated_buf->memory_space(), *target_space);
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> updated_literal,
+                       updated_buf->ToLiteral().Await());
+  std::vector<int32_t> expected_updated = target_values;
+  std::copy_n(patch_values.begin(), kTileElems, expected_updated.begin());
+  std::copy_n(patch_values.begin() + kTileElems, kTileElems,
+              expected_updated.begin() + 2 * kTileElems);
+  EXPECT_EQ(updated_literal->data<int32_t>(), expected_updated);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    PinnedHostAndSwap, PjRtClientSwapCrossMemorySliceTest,
+    ::testing::Values(
+        std::make_pair(PinnedHostMemorySpace::kKind, SwapMemorySpace::kKind),
+        std::make_pair(SwapMemorySpace::kKind, PinnedHostMemorySpace::kKind)),
+    [](const ::testing::TestParamInfo<
+        PjRtClientSwapCrossMemorySliceTest::ParamType>& info) {
+      return std::string(info.param.first) + "_to_" +
+             std::string(info.param.second);
+    });
+
 }  // namespace
 }  // namespace xla
