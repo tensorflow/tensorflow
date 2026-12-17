@@ -40,7 +40,6 @@ limitations under the License.
 #include "xla/backends/cpu/runtime/function_library.h"
 #include "xla/backends/cpu/runtime/sort_lib.h"
 #include "xla/backends/cpu/runtime/thunk.h"
-#include "xla/backends/cpu/runtime/work_queue.h"
 #include "xla/layout_util.h"
 #include "xla/primitive_util.h"
 #include "xla/runtime/buffer_use.h"
@@ -308,18 +307,15 @@ tsl::AsyncValueRef<SortThunk::ExecuteEvent> SortThunk::Execute(
 
   // If work fits in a single chunk or no threadpool, sort sequentially on the
   // caller thread.
-  if (params.intra_op_threadpool == nullptr || num_slices <= grain_slices) {
+  if (!params.HasIntraOpThreadPool() || num_slices <= grain_slices) {
     sort_slice_range(0, num_slices);
     return OkExecuteEvent();
   }
 
   // Use intra-op thread pool to sort slices in parallel.
   int64_t num_tasks = CeilOfRatio(num_slices, grain_slices);
-  size_t num_workers = std::min<size_t>(
-      num_tasks, params.intra_op_threadpool->numThreadsInPool());
-  return Worker::Parallelize(
-      params.intra_op_threadpool->getPool(), num_workers, num_tasks,
-      [sort_slice_range, grain_slices, num_slices](size_t t) {
+  return params.Parallelize(
+      num_tasks, [sort_slice_range, grain_slices, num_slices](size_t t) {
         int64_t start_slice = static_cast<int64_t>(t) * grain_slices;
         int64_t end_slice = std::min(num_slices, start_slice + grain_slices);
         sort_slice_range(start_slice, end_slice);

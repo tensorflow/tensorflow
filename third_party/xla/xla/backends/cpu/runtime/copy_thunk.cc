@@ -40,7 +40,6 @@ limitations under the License.
 #include "unsupported/Eigen/CXX11/Tensor"
 #include "xla/backends/cpu/runtime/buffer_allocations.h"
 #include "xla/backends/cpu/runtime/thunk.h"
-#include "xla/backends/cpu/runtime/work_queue.h"
 #include "xla/pjrt/transpose.h"
 #include "xla/service/buffer_allocation.h"
 #include "xla/shape.h"
@@ -186,7 +185,7 @@ tsl::AsyncValueRef<Thunk::ExecuteEvent> CopyThunk::Execute(
 
   // For a single block, use std::memcpy to copy data from source to
   // destination.
-  if (ABSL_PREDICT_TRUE(params.intra_op_threadpool == nullptr ||
+  if (ABSL_PREDICT_TRUE(!params.HasIntraOpThreadPool() ||
                         parallel_block_params_.block_count == 1)) {
     std::memcpy(dst_data.opaque(), src_data.opaque(),
                 parallel_block_params_.size_in_bytes);
@@ -194,17 +193,13 @@ tsl::AsyncValueRef<Thunk::ExecuteEvent> CopyThunk::Execute(
   }
 
   // Use intra-op thread pool to run copy operation in parallel.
-  size_t num_workers =
-      std::min<size_t>(parallel_block_params_.block_count,
-                       params.intra_op_threadpool->numThreadsInPool());
-  return Worker::Parallelize(params.intra_op_threadpool->getPool(), num_workers,
-                             parallel_block_params_.block_count,
-                             [this, dst_data, src_data](size_t block_index) {
-                               auto [dst, src, size] = GetBlockCopyParameters(
-                                   parallel_block_params_, block_index,
-                                   dst_data, src_data);
-                               std::memcpy(dst, src, size);
-                             });
+  return params.Parallelize(parallel_block_params_.block_count,
+                            [this, dst_data, src_data](size_t block_index) {
+                              auto [dst, src, size] = GetBlockCopyParameters(
+                                  parallel_block_params_, block_index, dst_data,
+                                  src_data);
+                              std::memcpy(dst, src, size);
+                            });
 }
 
 }  // namespace xla::cpu

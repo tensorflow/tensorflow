@@ -29,6 +29,7 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "xla/backends/cpu/nanort/nanort_client.h"
+#include "xla/backends/cpu/runtime/parallel_for_runner.h"
 #include "xla/pjrt/pjrt_layout.h"
 #include "xla/python/ifrt/array.h"
 #include "xla/python/ifrt/array_spec.h"
@@ -67,6 +68,11 @@ struct NanoIfrtOptions {
   // the underlying NanoRtClient. It is a user's responsibility to ensure that
   // the thread pool outlives all pending executions.
   Eigen::ThreadPoolInterface* intra_op_threadpool = nullptr;
+
+  // If set, this runner will be used for fork-join intra-op parallelism in
+  // the underlying NanoRtClient. It is a user's responsibility to ensure that
+  // the runner outlives all pending executions.
+  ParallelForRunner* parallel_for_runner = nullptr;
 };
 
 // NanoIfrtClient is a thin wrapper around NanoRtClient that implements the
@@ -111,6 +117,11 @@ class NanoIfrtClient
   // pool passed to the constructor via NanoIfrtOptions.
   const Eigen::ThreadPoolDevice* intra_op_device() const {
     return intra_op_device_.get();
+  }
+
+  // Returns the optional fork-join parallel runner passed via NanoIfrtOptions.
+  ParallelForRunner* parallel_for_runner() const {
+    return parallel_for_runner_;
   }
 
   using HostBufferSemantics = ifrt::Client::HostBufferSemantics;
@@ -285,6 +296,7 @@ class NanoIfrtClient
   // Optional intra-op device constructed from the Eigen thread pool passed to
   // the constructor via NanoIfrtOptions.
   std::unique_ptr<Eigen::ThreadPoolDevice> intra_op_device_;
+  ParallelForRunner* parallel_for_runner_ = nullptr;
 };
 
 }  // namespace xla::cpu

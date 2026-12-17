@@ -15,7 +15,10 @@ limitations under the License.
 
 #include "xla/backends/cpu/runtime/thunk.h"
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <ostream>
@@ -30,6 +33,8 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "xla/backends/cpu/collectives/cpu_collectives.h"
 #include "xla/backends/cpu/collectives/in_process_collectives.h"
+#include "xla/backends/cpu/runtime/parallel_for_runner.h"
+#include "xla/backends/cpu/runtime/work_queue.h"
 #include "xla/executable_run_options.h"
 #include "xla/runtime/device_id.h"
 #include "xla/runtime/logical_device_id.h"
@@ -38,10 +43,14 @@ limitations under the License.
 #include "xla/stream_executor/stream.h"
 #include "xla/stream_executor/stream_executor.h"
 #include "xla/tsl/concurrency/async_value_ref.h"
+#include "xla/tsl/concurrency/chain.h"
 #include "xla/tsl/platform/errors.h"
 #include "xla/tsl/platform/logging.h"
 #include "xla/tsl/platform/statusor.h"
 #include "tsl/profiler/lib/traceme_encode.h"
+
+#define EIGEN_USE_THREADS
+#include "unsupported/Eigen/CXX11/Tensor"
 
 namespace xla::cpu {
 
@@ -241,6 +250,31 @@ static absl::Status ForEach(const ThunkSequence& sequence,
 
 void ThunkSequence::ForEach(absl::FunctionRef<void(const Thunk&)> fn) const {
   xla::cpu::ForEach(*this, fn);
+}
+
+bool Thunk::ExecuteParams::HasIntraOpThreadPool() const {
+  return parallel_for_runner != nullptr ||
+         (intra_op_threadpool != nullptr &&
+          intra_op_threadpool->getPool() != nullptr);
+}
+
+int Thunk::ExecuteParams::NumIntraOpThreads() const {
+  if (parallel_for_runner != nullptr) {
+    return parallel_for_runner->NumThreads();
+  }
+  if (intra_op_threadpool != nullptr &&
+      intra_op_threadpool->getPool() != nullptr) {
+    return intra_op_threadpool->numThreadsInPool();
+  }
+  return 1;
+}
+
+tsl::AsyncValueRef<tsl::Chain> Thunk::ExecuteParams::ParallelizeWithEigenPool(
+    size_t num_tasks, std::function<void(size_t)> work) const {
+  size_t num_workers =
+      std::min<size_t>(num_tasks, intra_op_threadpool->numThreadsInPool());
+  return Worker::Parallelize(intra_op_threadpool->getPool(), num_workers,
+                             num_tasks, std::move(work));
 }
 
 absl::Status ThunkSequence::ForEachWithStatus(

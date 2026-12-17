@@ -32,6 +32,7 @@ limitations under the License.
 #include "absl/base/casts.h"
 #include "absl/base/config.h"  // IWYU pragma: keep
 #include "absl/container/inlined_vector.h"
+#include "absl/functional/function_ref.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
@@ -40,6 +41,7 @@ limitations under the License.
 #include "xla/array2d.h"
 #include "xla/backends/cpu/alignment.h"
 #include "xla/backends/cpu/nanort/nanort_executable.h"
+#include "xla/backends/cpu/runtime/parallel_for_runner.h"
 #include "xla/custom_options.h"
 #include "xla/ffi/execution_context.h"
 #include "xla/ffi/ffi.h"
@@ -504,6 +506,53 @@ TEST_P(NanoRtClientTest, YnnFusionUsesIntraOpThreadPool) {
   // thunk executor, so all tasks scheduled on the intra-op thread pool come
   // from the YNNPACK runtime parallelizing the dot.
   EXPECT_GT(tp.num_scheduled(), 0);
+}
+
+TEST_P(NanoRtClientTest, ExecuteWithParallelForRunner) {
+  constexpr absl::string_view hlo = R"(
+    HloModule parallel-add
+    ENTRY main {
+      p0 = f32[524288] parameter(0)
+      ROOT out = f32[524288] add(p0, p0)
+    }
+  )";
+
+  TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnUnverifiedModule(hlo));
+  XlaComputation computation(module->ToProto());
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<NanoRtExecutable> executable,
+                          GetExecutable(computation, GetParam()));
+
+  std::vector<float> input(524288, 3.0f);
+  std::vector<float> output(524288, 0.0f);
+  Arguments arguments = {{input.data(), static_cast<int64_t>(input.size())}};
+  Results results = {{output.data(), static_cast<int64_t>(output.size())}};
+  NanoRtExecutable::ManagedTemp<32> temp(executable->temp_buffer_size());
+
+  class CountingParallelForRunner final : public ParallelForRunner {
+   public:
+    int NumThreads() const override { return 4; }
+    void ParallelFor(size_t num_tasks,
+                     absl::FunctionRef<void(size_t, size_t)> fn) override {
+      ++calls_;
+      for (size_t i = 0; i < num_tasks; ++i) {
+        fn(i, 0);
+      }
+    }
+    int calls() const { return calls_; }
+
+   private:
+    int calls_ = 0;
+  } runner;
+
+  NanoRtExecutable::ExecuteOptions execute_options;
+  execute_options.set_parallel_for_runner(&runner);
+  auto event = executable->Execute(arguments, results, temp, execute_options);
+  tsl::BlockUntilReady(event);
+
+  ASSERT_TRUE(event.IsConcrete());
+  EXPECT_GT(runner.calls(), 0);
+  EXPECT_FLOAT_EQ(output[0], 6.0f);
+  EXPECT_FLOAT_EQ(output.back(), 6.0f);
 }
 
 TEST_P(NanoRtClientTest, CompileAndRunPartitionAndReplicaIdInstructions) {

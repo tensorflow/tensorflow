@@ -30,6 +30,7 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
 #include "xla/backends/cpu/alignment.h"
+#include "xla/backends/cpu/runtime/parallel_for_runner.h"
 #include "xla/backends/cpu/runtime/thread_pool_task_runner.h"
 #include "xla/custom_options.h"
 #include "xla/ffi/execution_context.h"
@@ -73,6 +74,7 @@ class NanoRtExecutable {
    public:
     ExecuteOptions()
         : intra_op_thread_pool_(nullptr),
+          parallel_for_runner_(nullptr),
           task_runner_(nullptr),
           local_device_id_(0),
           global_device_id_(0),
@@ -90,6 +92,14 @@ class NanoRtExecutable {
     ExecuteOptions& set_intra_op_thread_pool(
         const Eigen::ThreadPoolDevice* intra_op_thread_pool);
 
+    // Sets an optional fork-join parallel runner for intra-op work. Does not
+    // take ownership.
+    ExecuteOptions& set_parallel_for_runner(
+        ParallelForRunner* parallel_for_runner) {
+      parallel_for_runner_ = parallel_for_runner;
+      return *this;
+    }
+
     ExecuteOptions& set_ffi_context(const ffi::ExecutionContext* ffi_context);
 
     ExecuteOptions& set_custom_options(
@@ -103,6 +113,9 @@ class NanoRtExecutable {
     ExecuteOptions& set_device_assignment(DeviceAssignment* device_assignment);
 
     const Eigen::ThreadPoolDevice* intra_op_thread_pool() const;
+    ParallelForRunner* parallel_for_runner() const {
+      return parallel_for_runner_;
+    }
     ThreadPoolTaskRunner* task_runner() const;
 
     LocalDeviceId local_device_id() const { return local_device_id_; }
@@ -116,6 +129,7 @@ class NanoRtExecutable {
 
    private:
     const Eigen::ThreadPoolDevice* intra_op_thread_pool_;
+    ParallelForRunner* parallel_for_runner_;
     std::unique_ptr<ThreadPoolTaskRunner> task_runner_;
 
     LocalDeviceId local_device_id_;

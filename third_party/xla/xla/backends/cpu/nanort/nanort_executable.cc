@@ -418,10 +418,12 @@ tsl::AsyncValueRef<NanoRtExecutable::ExecuteEvent> NanoRtExecutable::Execute(
                      const ExecuteOptions& options)
         : allocations(std::move(buffers)),
           custom_options(options.custom_options()),
-          execute_params(Thunk::ExecuteParams{function_library, &allocations,
-                                              /*xfeed=*/nullptr,
-                                              options.intra_op_thread_pool(),
-                                              options.task_runner()}),
+          execute_params(Thunk::ExecuteParams{
+              function_library, &allocations,
+              /*xfeed=*/nullptr, options.intra_op_thread_pool(),
+              options.parallel_for_runner() != nullptr
+                  ? nullptr
+                  : options.task_runner()}),
           collective_execute_params(
               RunId(options.launch_id()), options.local_device_id().value(),
 
@@ -434,6 +436,7 @@ tsl::AsyncValueRef<NanoRtExecutable::ExecuteEvent> NanoRtExecutable::Execute(
       execute_params.collective_params = &collective_execute_params;
       execute_params.custom_call_params = &custom_call_execute_params;
       execute_params.custom_options = custom_options.get();
+      execute_params.parallel_for_runner = options.parallel_for_runner();
     }
 
     cpu::BufferAllocations allocations;
@@ -470,8 +473,11 @@ tsl::AsyncValueRef<NanoRtExecutable::ExecuteEvent> NanoRtExecutable::Execute(
       /*intra_op_thread_pool=*/nullptr, /*ffi_execution_context=*/nullptr);
   Thunk::ExecuteParams execute_params{
       executable->function_library(), &allocations,
-      /*xfeed=*/nullptr, options.intra_op_thread_pool(), options.task_runner()};
+      /*xfeed=*/nullptr, options.intra_op_thread_pool(),
+      options.parallel_for_runner() != nullptr ? nullptr
+                                               : options.task_runner()};
   execute_params.custom_call_params = &custom_call_execute_params;
+  execute_params.parallel_for_runner = options.parallel_for_runner();
   return executable->thunks().Execute(execute_params);
 }
 

@@ -16,6 +16,7 @@ limitations under the License.
 #ifndef XLA_BACKENDS_CPU_RUNTIME_THUNK_H_
 #define XLA_BACKENDS_CPU_RUNTIME_THUNK_H_
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -36,6 +37,7 @@ limitations under the License.
 #include "xla/backends/cpu/collectives/cpu_collectives.h"
 #include "xla/backends/cpu/runtime/buffer_allocations.h"
 #include "xla/backends/cpu/runtime/function_library.h"
+#include "xla/backends/cpu/runtime/parallel_for_runner.h"
 #include "xla/backends/cpu/runtime/xfeed_manager.h"
 #include "xla/executable_run_options.h"
 #include "xla/ffi/execution_context.h"
@@ -310,6 +312,45 @@ class Thunk {
     const CustomOptions* custom_options = nullptr;
 
     YnnParams ynn_params;
+
+    // Optional fork-join parallel runner injected by the caller. When set,
+    // thunks dispatch intra-op parallel work through it instead of
+    // `intra_op_threadpool`.
+    ParallelForRunner* parallel_for_runner = nullptr;
+
+    // Returns true if parallel intra-op execution is available (either via
+    // `parallel_for_runner` or an `intra_op_threadpool` with a non-null pool).
+    bool HasIntraOpThreadPool() const;
+
+    // Returns the number of intra-op threads available (1 if none).
+    int NumIntraOpThreads() const;
+
+    // Executes `work(i)` for `i` in `[0, num_tasks)` using
+    // `parallel_for_runner` if set, otherwise `intra_op_threadpool` via
+    // `Worker::Parallelize` (or inline if neither is set).
+    template <typename Work>
+    tsl::AsyncValueRef<tsl::Chain> Parallelize(size_t num_tasks,
+                                               Work&& work) const {
+      if (num_tasks == 0) {
+        return Thunk::OkExecuteEvent();
+      }
+      if (num_tasks == 1 || !HasIntraOpThreadPool()) {
+        for (size_t i = 0; i < num_tasks; ++i) {
+          work(i);
+        }
+        return Thunk::OkExecuteEvent();
+      }
+      if (parallel_for_runner != nullptr) {
+        parallel_for_runner->ParallelFor(
+            num_tasks, [&](size_t i, size_t /*worker_id*/) { work(i); });
+        return Thunk::OkExecuteEvent();
+      }
+      return ParallelizeWithEigenPool(num_tasks, std::forward<Work>(work));
+    }
+
+   private:
+    tsl::AsyncValueRef<tsl::Chain> ParallelizeWithEigenPool(
+        size_t num_tasks, std::function<void(size_t)> work) const;
   };
 
   // An execute event that becomes ready when all tasks are completed.

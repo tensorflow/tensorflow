@@ -233,6 +233,13 @@ KernelThunk<num_arguments, num_results>::ExecuteInternal(
     return OkExecuteEvent();
   }
 
+  // If a fork-join parallel runner is provided, launch the host kernel
+  // synchronously across workgroups using it instead of the Eigen pool.
+  if (params.parallel_for_runner != nullptr) {
+    return kernel->Launch(num_workgroups_, kernel_args,
+                          params.parallel_for_runner);
+  }
+
   // If intra-op thread pool is not nullptr, we launch HostKernel in async mode
   // by scheduling tasks into it. HostKernel launch completion will
   // automatically signal KernelThunk execute completion.

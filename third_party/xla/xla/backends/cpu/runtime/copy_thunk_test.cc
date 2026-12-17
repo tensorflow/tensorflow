@@ -15,10 +15,16 @@ limitations under the License.
 
 #include "xla/backends/cpu/runtime/copy_thunk.h"
 
+#include <cstddef>
+#include <cstdint>
+
+#include "absl/functional/function_ref.h"
 #include "xla/backends/cpu/runtime/buffer_allocations.h"
+#include "xla/backends/cpu/runtime/parallel_for_runner.h"
 #include "xla/backends/cpu/runtime/thunk.h"
 #include "xla/backends/cpu/runtime/thunk_testlib.h"
 #include "xla/layout_util.h"
+#include "xla/literal.h"
 #include "xla/literal_util.h"
 #include "xla/service/buffer_allocation.h"
 #include "xla/shape.h"
@@ -131,6 +137,50 @@ TEST(CopyThunkTest, CopyTransposedEmptyShape) {
   auto execute_event = thunk->Execute(params);
   tsl::BlockUntilReady(execute_event);
   ASSERT_FALSE(execute_event.IsError());
+}
+
+TEST(CopyThunkTest, CopySameShapeWithParallelForRunner) {
+  // Exceeds CopyThunk's 1 MiB parallel-copy threshold.
+  constexpr int64_t kNumElements = 512 * 1024;
+  Literal src(ShapeUtil::MakeShape(F32, {kNumElements}));
+  for (int64_t i = 0; i < kNumElements; ++i) {
+    src.Set<float>({i}, static_cast<float>(i));
+  }
+  Literal dst(ShapeUtil::MakeShape(F32, {kNumElements}));
+
+  BufferAllocations allocations = CreateBufferAllocations(src, dst);
+  auto [src_alloc, dst_alloc] = CreateBufferAllocation(src, dst);
+  auto [src_slice, dst_slice] =
+      CreateBufferAllocationSlice(src_alloc, dst_alloc);
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      auto thunk, CopyThunk::Create({"copy"}, src_slice, src.shape(), dst_slice,
+                                    dst.shape()));
+
+  class CountingParallelForRunner final : public ParallelForRunner {
+   public:
+    int NumThreads() const override { return 4; }
+    void ParallelFor(size_t num_tasks,
+                     absl::FunctionRef<void(size_t, size_t)> fn) override {
+      ++calls_;
+      for (size_t i = 0; i < num_tasks; ++i) {
+        fn(i, 0);
+      }
+    }
+    int calls() const { return calls_; }
+
+   private:
+    int calls_ = 0;
+  } runner;
+
+  Thunk::ExecuteParams params = {nullptr, &allocations};
+  params.parallel_for_runner = &runner;
+
+  auto execute_event = thunk->Execute(params);
+  tsl::BlockUntilReady(execute_event);
+  ASSERT_FALSE(execute_event.IsError());
+  EXPECT_GT(runner.calls(), 0);
+  EXPECT_EQ(src, dst);
 }
 
 }  // namespace

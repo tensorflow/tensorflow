@@ -25,6 +25,7 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/types/span.h"
 #include "xla/backends/cpu/runtime/kernel_c_api.h"
+#include "xla/backends/cpu/runtime/parallel_for_runner.h"
 #include "xla/runtime/work_group.h"
 #include "xla/stream_executor/device_address.h"
 #include "xla/tsl/concurrency/async_value_ref.h"
@@ -93,6 +94,12 @@ class Kernel {
       const NumWorkGroups& num_workgroups,
       absl::Span<const XLA_CPU_KernelArg> args,
       const Eigen::ThreadPoolDevice* device) const;
+
+  // Launches the kernel synchronously across all workgroups using `runner`.
+  tsl::AsyncValueRef<LaunchEvent> Launch(
+      const NumWorkGroups& num_workgroups,
+      absl::Span<const XLA_CPU_KernelArg> args,
+      ParallelForRunner* runner) const;
 
   void SetArity(unsigned arity) { arity_ = arity; };
   unsigned Arity() const { return arity_; };

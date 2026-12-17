@@ -458,6 +458,7 @@ cc_library(
     srcs = ["cpu_executable.cc"],
     hdrs = ["cpu_executable.h"],
     deps = [
+        ":cpu_executable_run_options",
         ":executable_proto_cc",
         "//xla:executable_run_options",
         "//xla:shape_tree",
@@ -469,6 +470,7 @@ cc_library(
         "//xla/backends/cpu:target_machine_options",
         "//xla/backends/cpu/runtime:buffer_allocations",
         "//xla/backends/cpu/runtime:function_library",
+        "//xla/backends/cpu/runtime:parallel_for_runner",
         "//xla/backends/cpu/runtime:thread_pool_task_runner",
         "//xla/backends/cpu/runtime:thunk",
         "//xla/backends/cpu/runtime:thunk_executor",
@@ -495,6 +497,7 @@ cc_library(
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/base:nullability",
         "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/functional:function_ref",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/status",
@@ -1031,7 +1034,10 @@ cc_library(
 cc_library(
     name = "cpu_executable_run_options",
     hdrs = ["cpu_executable_run_options.h"],
-    deps = ["//xla/backends/cpu/collectives:cpu_collectives"],
+    deps = [
+        "//xla/backends/cpu/collectives:cpu_collectives",
+        "//xla/backends/cpu/runtime:parallel_for_runner",
+    ],
 )
 
 cc_library(

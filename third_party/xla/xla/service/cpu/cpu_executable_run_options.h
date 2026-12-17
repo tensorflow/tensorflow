@@ -17,6 +17,7 @@ limitations under the License.
 #define XLA_SERVICE_CPU_CPU_EXECUTABLE_RUN_OPTIONS_H_
 
 #include "xla/backends/cpu/collectives/cpu_collectives.h"
+#include "xla/backends/cpu/runtime/parallel_for_runner.h"
 
 namespace xla::cpu {
 
@@ -31,10 +32,22 @@ class CpuExecutableRunOptions {
   }
   CpuCollectives* collectives() const { return collectives_; }
 
+  CpuExecutableRunOptions& set_parallel_for_runner(
+      ParallelForRunner* parallel_for_runner) {
+    parallel_for_runner_ = parallel_for_runner;
+    return *this;
+  }
+  ParallelForRunner* parallel_for_runner() const {
+    return parallel_for_runner_;
+  }
+
  private:
   // For cross-process collectives, use this collective implementation to
   // communicate.
-  CpuCollectives* collectives_;
+  CpuCollectives* collectives_ = nullptr;
+
+  // Optional fork-join parallel runner for intra-op execution.
+  ParallelForRunner* parallel_for_runner_ = nullptr;
 };
 
 }  // namespace xla::cpu
