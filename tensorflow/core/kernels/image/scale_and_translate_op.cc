@@ -15,6 +15,7 @@ limitations under the License.
 
 // See docs in ../ops/image_ops.cc
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <limits>
 #include <optional>
@@ -61,6 +62,10 @@ absl::Status ComputeSpansCore(OpKernelContext* context, const Kernel& kernel,
                               const int64_t input_size, const float scale,
                               const float translate, const bool antialias,
                               Spans* spans) {
+  if (input_size <= 0 || output_size <= 0) {
+    return absl::InvalidArgumentError(
+        "input_size and output_size must be positive.");
+  }
   // When sampling, we need the inverse scale and translation, to map from an
   // output to an input pixel.
   const float inv_scale = 1.0 / scale;
@@ -69,9 +74,11 @@ absl::Status ComputeSpansCore(OpKernelContext* context, const Kernel& kernel,
   // filter and interpolate, but when upsampling it should not be since we only
   // want to interpolate.
   const float kernel_scale = antialias ? std::max(inv_scale, 1.0f) : 1.0f;
-  spans->span_size = std::min(
-      2 * static_cast<int>(std::ceil(kernel.Radius() * kernel_scale)) + 1,
-      static_cast<int>(input_size));
+  const double radius_scaled =
+      static_cast<double>(kernel.Radius()) * static_cast<double>(kernel_scale);
+  const double raw_span_size = 2.0 * std::ceil(radius_scaled) + 1.0;
+  spans->span_size = static_cast<int>(
+      std::min(raw_span_size, static_cast<double>(input_size)));
   AllocatorAttributes alloc_attr;
   alloc_attr.set_on_host(true);
   TF_RETURN_IF_ERROR(context->allocate_temp(
@@ -80,7 +87,8 @@ absl::Status ComputeSpansCore(OpKernelContext* context, const Kernel& kernel,
   auto starts_vec = spans->starts.vec<int32_t>();
   TF_RETURN_IF_ERROR(context->allocate_temp(
       tensorflow::DT_FLOAT,
-      tensorflow::TensorShape({spans->span_size * output_size}),
+      tensorflow::TensorShape(
+          {static_cast<int64_t>(spans->span_size) * output_size}),
       &spans->weights, alloc_attr));
   auto weights_vec = spans->weights.vec<float>();
   weights_vec.setZero();
@@ -88,7 +96,7 @@ absl::Status ComputeSpansCore(OpKernelContext* context, const Kernel& kernel,
   const float one_over_kernel_scale = 1.0f / kernel_scale;
   int max_span_size = 0;
   std::vector<float> temp_weights;
-  for (int x = 0; x < output_size; ++x) {
+  for (int64_t x = 0; x < output_size; ++x) {
     const float col_f = x + 0.5f;
     const float sample_f = col_f * inv_scale + inv_translate;
 
@@ -111,7 +119,7 @@ absl::Status ComputeSpansCore(OpKernelContext* context, const Kernel& kernel,
     }
     float total_weight_sum = 0.0f;
     temp_weights.clear();
-    for (int source = span_start; source < span_end; ++source) {
+    for (int64_t source = span_start; source < span_end; ++source) {
       float kernel_pos = static_cast<float>(source) + 0.5f - sample_f;
       float weight = kernel(std::abs(kernel_pos * one_over_kernel_scale));
       total_weight_sum += weight;
@@ -121,13 +129,13 @@ absl::Status ComputeSpansCore(OpKernelContext* context, const Kernel& kernel,
     if (std::abs(total_weight_sum) >=
         1000.0f * std::numeric_limits<float>::min()) {
       float one_over_total_weight_sum = 1.0f / total_weight_sum;
-      int out_index = spans->span_size * x;
+      int64_t out_index = static_cast<int64_t>(spans->span_size) * x;
       for (float weight : temp_weights) {
         weights_vec(out_index) = weight * one_over_total_weight_sum;
         ++out_index;
       }
     }
-    starts_vec(x) = span_start;
+    starts_vec(x) = static_cast<int32_t>(span_start);
   }
   return absl::OkStatus();
 }
@@ -143,14 +151,16 @@ absl::Status ComputeGradSpansCore(OpKernelContext* context, const Spans& spans,
   std::vector<std::vector<GradComponent>> grad_components(forward_input_size);
   auto weights_vec = spans.weights.vec<float>();
   auto starts_vec = spans.starts.vec<int32_t>();
-  for (int output_index = 0; output_index < forward_output_size;
+  for (int64_t output_index = 0; output_index < forward_output_size;
        ++output_index) {
     int input_index = starts_vec(output_index);
     for (int j = 0; j < spans.span_size; ++j, ++input_index) {
-      const float weight = weights_vec(output_index * spans.span_size + j);
-      if (weight != 0.0f && input_index < forward_input_size) {
+      const float weight = weights_vec(
+          output_index * static_cast<int64_t>(spans.span_size) + j);
+      if (weight != 0.0f && input_index >= 0 &&
+          input_index < forward_input_size) {
         grad_components[input_index].push_back(
-            GradComponent{output_index, weight});
+            GradComponent{static_cast<int>(output_index), weight});
       }
     }
   }
@@ -173,17 +183,20 @@ absl::Status ComputeGradSpansCore(OpKernelContext* context, const Spans& spans,
   auto grad_starts_vec = grad_spans->starts.vec<int32_t>();
   TF_RETURN_IF_ERROR(context->allocate_temp(
       tensorflow::DT_FLOAT,
-      tensorflow::TensorShape({grad_spans->span_size * forward_input_size}),
+      tensorflow::TensorShape(
+          {static_cast<int64_t>(grad_spans->span_size) * forward_input_size}),
       &grad_spans->weights, alloc_attr));
   auto grad_weights_vec = grad_spans->weights.vec<float>();
   grad_weights_vec.setZero();
-  for (int input_index = 0; input_index < forward_input_size; ++input_index) {
+  for (int64_t input_index = 0; input_index < forward_input_size;
+       ++input_index) {
     if (!grad_components[input_index].empty()) {
       const int start_span = grad_components[input_index].front().index;
       grad_starts_vec(input_index) = start_span;
       for (const GradComponent& gc : grad_components[input_index]) {
-        grad_weights_vec(input_index * grad_spans->span_size + gc.index -
-                         start_span) += gc.weight;
+        grad_weights_vec(input_index *
+                             static_cast<int64_t>(grad_spans->span_size) +
+                         gc.index - start_span) += gc.weight;
       }
     } else {
       grad_starts_vec(input_index) = 0;
@@ -258,20 +271,39 @@ absl::Status ComputeGradSpans(OpKernelContext* context,
                               forward_input_size, grad_spans);
 }
 
-void GetValues(OpKernelContext* context, int input_index, float* v_1,
-               float* v_2) {
-  // Tensor mutable_input(int index, False);
+absl::Status GetPairValues(OpKernelContext* context, int input_index,
+                           float* v_1, float* v_2) {
   const Tensor& t = context->input(input_index);
-  OP_REQUIRES(context, t.dims() == 1,
-              absl::InvalidArgumentError(absl::StrCat(
-                  "t must be 1-dimensional", t.shape().DebugString())));
-  OP_REQUIRES(context, t.NumElements() == 2,
-              absl::InvalidArgumentError(absl::StrCat(
-                  "t must have two elements", t.shape().DebugString())));
+  if (t.dims() != 1) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("t must be 1-dimensional", t.shape().DebugString()));
+  }
+  if (t.NumElements() != 2) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("t must have two elements", t.shape().DebugString()));
+  }
 
   auto data_vec = t.flat<float>().data();
   *v_1 = data_vec[0];
   *v_2 = data_vec[1];
+  return absl::OkStatus();
+}
+
+absl::Status GetScaleAndTranslation(OpKernelContext* context, float* row_scale,
+                                    float* col_scale, float* row_translation,
+                                    float* col_translation) {
+  TF_RETURN_IF_ERROR(GetPairValues(context, 2, row_scale, col_scale));
+  if (!std::isfinite(*row_scale) || !std::isfinite(*col_scale) ||
+      *row_scale <= 0.0f || *col_scale <= 0.0f) {
+    return absl::InvalidArgumentError(
+        "Scale must be finite and greater than zero.");
+  }
+  TF_RETURN_IF_ERROR(
+      GetPairValues(context, 3, row_translation, col_translation));
+  if (!std::isfinite(*row_translation) || !std::isfinite(*col_translation)) {
+    return absl::InvalidArgumentError("Translation must be finite.");
+  }
+  return absl::OkStatus();
 }
 
 template <typename Device, typename T>
@@ -323,6 +355,12 @@ class ScaleAndTranslateOp : public OpKernel {
         context, output_height > 0 && output_width > 0,
         absl::InvalidArgumentError("output dimensions must be positive"));
     OP_REQUIRES(
+        context,
+        FastBoundsCheck(output_height, std::numeric_limits<int32_t>::max()) &&
+            FastBoundsCheck(output_width, std::numeric_limits<int32_t>::max()),
+        absl::InvalidArgumentError(
+            "output sizes must be between 0 and max int32"));
+    OP_REQUIRES(
         context, channels > 0,
         absl::InvalidArgumentError("image must have at least one channel"));
     OP_REQUIRES(
@@ -330,11 +368,10 @@ class ScaleAndTranslateOp : public OpKernel {
         absl::InvalidArgumentError("input image must be of non-zero size"));
 
     float row_scale, col_scale;
-    GetValues(context, 2, &row_scale, &col_scale);
-    OP_REQUIRES(context, row_scale > 0 && col_scale > 0,
-                absl::InvalidArgumentError("Scale must be greater than zero."));
     float row_translation, col_translation;
-    GetValues(context, 3, &row_translation, &col_translation);
+    OP_REQUIRES_OK(context,
+                   GetScaleAndTranslation(context, &row_scale, &col_scale,
+                                          &row_translation, &col_translation));
 
     Tensor* output = nullptr;
     TensorShape output_shape;
@@ -426,38 +463,64 @@ class ScaleAndTranslateGradOp : public OpKernel {
 
     // Allocate output and initialize to zeros.
     const int64_t batch_size = input.dim_size(0);
+    const int64_t forward_output_height = input.dim_size(1);
+    const int64_t forward_output_width = input.dim_size(2);
     const int64_t channels = input.dim_size(3);
     const int64_t forward_input_height = original_image.dim_size(1);
     const int64_t forward_input_width = original_image.dim_size(2);
 
-    OP_REQUIRES(context,
-                FastBoundsCheck(forward_input_height,
-                                std::numeric_limits<int32_t>::max()) &&
-                    FastBoundsCheck(forward_input_width,
-                                    std::numeric_limits<int32_t>::max()),
-                absl::InvalidArgumentError(
-                    "original sizes must be between 0 and max int32"));
-    Tensor* output = nullptr;
-    OP_REQUIRES_OK(context, context->allocate_output(
-                                0,
-                                TensorShape({batch_size, forward_input_height,
-                                             forward_input_width, channels}),
-                                &output));
+    OP_REQUIRES(context, original_image.dim_size(0) == batch_size,
+                absl::InvalidArgumentError(absl::StrCat(
+                    "input_grad and original_image must have the same batch "
+                    "size: ",
+                    batch_size, " vs ", original_image.dim_size(0))));
+    OP_REQUIRES(context, original_image.dim_size(3) == channels,
+                absl::InvalidArgumentError(absl::StrCat(
+                    "input_grad and original_image must have the same number "
+                    "of channels: ",
+                    channels, " vs ", original_image.dim_size(3))));
+    OP_REQUIRES(
+        context, forward_input_height > 0 && forward_input_width > 0,
+        absl::InvalidArgumentError(
+            "original_image spatial dimensions must be positive."));
+    OP_REQUIRES(
+        context, forward_output_height > 0 && forward_output_width > 0,
+        absl::InvalidArgumentError(
+            "input_grad spatial dimensions must be positive."));
+    OP_REQUIRES(
+        context, channels > 0,
+        absl::InvalidArgumentError("image must have at least one channel."));
+    OP_REQUIRES(
+        context,
+        FastBoundsCheck(forward_input_height,
+                        std::numeric_limits<int32_t>::max()) &&
+            FastBoundsCheck(forward_input_width,
+                            std::numeric_limits<int32_t>::max()) &&
+            FastBoundsCheck(forward_output_height,
+                            std::numeric_limits<int32_t>::max()) &&
+            FastBoundsCheck(forward_output_width,
+                            std::numeric_limits<int32_t>::max()),
+        absl::InvalidArgumentError(
+            "image sizes must be between 0 and max int32"));
 
     float row_scale, col_scale;
-    GetValues(context, 2, &row_scale, &col_scale);
-    OP_REQUIRES(context, row_scale > 0 && col_scale > 0,
-                absl::InvalidArgumentError("Scale must be greater than zero."));
     float row_translation, col_translation;
-    GetValues(context, 3, &row_translation, &col_translation);
+    OP_REQUIRES_OK(context,
+                   GetScaleAndTranslation(context, &row_scale, &col_scale,
+                                          &row_translation, &col_translation));
 
-    if (!context->status().ok()) return;
+    Tensor* output = nullptr;
+    TensorShape output_shape;
+    OP_REQUIRES_OK(context, output_shape.AddDimWithStatus(batch_size));
+    OP_REQUIRES_OK(context,
+                   output_shape.AddDimWithStatus(forward_input_height));
+    OP_REQUIRES_OK(context, output_shape.AddDimWithStatus(forward_input_width));
+    OP_REQUIRES_OK(context, output_shape.AddDimWithStatus(channels));
+    OP_REQUIRES_OK(context, context->allocate_output(0, output_shape, &output));
+    if (output->NumElements() == 0) return;
 
     TTypes<float, 4>::ConstTensor input_grad = input.tensor<float, 4>();
     typename TTypes<T, 4>::Tensor output_grad(output->tensor<T, 4>());
-
-    const int64_t forward_output_height = input_grad.dimension(1);
-    const int64_t forward_output_width = input_grad.dimension(2);
 
     functor::Spans col_spans;
     OP_REQUIRES_OK(context,
@@ -512,8 +575,9 @@ void GatherColumns(OpKernelContext* context, int span_size,
     for (int y = start; y < end; ++y) {
       const T* input_row_start = image + in_row_size * y;
       float* out_pix = output + out_row_size * y;
-      for (int x = 0; x < output_width; ++x, out_pix += channels) {
-        const T* in_pix = input_row_start + starts[x] * channels;
+      for (int64_t x = 0; x < output_width; ++x, out_pix += channels) {
+        const T* in_pix =
+            input_row_start + static_cast<int64_t>(starts[x]) * channels;
         const float* weights_start = weights + x * span_size;
         const int real_span_size =
             std::min(starts[x] + span_size, static_cast<int>(input_width)) -
@@ -567,7 +631,8 @@ void GatherRows(OpKernelContext* context, int span_size, const int32_t* starts,
       std::fill(out_row_data, out_row_data + out_row_size, 0.0f);
       int in_row = starts[y];
       const T* in_row_data = image + in_row_size * in_row;
-      const float* weights_start = weights + y * span_size;
+      const float* weights_start =
+          weights + y * static_cast<int64_t>(span_size);
       const int real_span_size =
           std::min(starts[y] + span_size, static_cast<int>(input_height)) -
           starts[y];

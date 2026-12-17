@@ -437,4 +437,77 @@ TEST_F(ScaleAndTranslateOpTest, TestKernelTypes) {
   }
 }
 
+TEST_F(ScaleAndTranslateOpTest, TinyScaleAntialiasDoesNotOverflow) {
+  CreateOp("lanczos3", true);
+  SetCheckerboardImageInput(1, 2, 2, 2, 3);
+  AddInputFromArray<int32_t>(TensorShape({2}), {2, 2});
+  AddInputFromArray<float>(TensorShape({2}), {1e-12f, 1e-12f});
+  AddInputFromArray<float>(TensorShape({2}), {0.0f, 0.0f});
+  TF_EXPECT_OK(RunOpKernel());
+  EXPECT_EQ(GetOutput(0)->shape(), TensorShape({1, 2, 2, 3}));
+}
+
+TEST_F(ScaleAndTranslateOpTest, RejectsNonFiniteAndInvalidScaleTranslation) {
+  const float inf = std::numeric_limits<float>::infinity();
+  const float nan = std::numeric_limits<float>::quiet_NaN();
+
+  // Infinite scale
+  CreateOp("lanczos3", true);
+  SetCheckerboardImageInput(1, 2, 2, 2, 3);
+  AddInputFromArray<int32_t>(TensorShape({2}), {4, 4});
+  AddInputFromArray<float>(TensorShape({2}), {inf, 1.0f});
+  AddInputFromArray<float>(TensorShape({2}), {0.0f, 0.0f});
+  absl::Status s = RunOpKernel();
+  EXPECT_EQ(s.code(), error::INVALID_ARGUMENT);
+
+  // NaN translation
+  CreateOp("lanczos3", true);
+  SetCheckerboardImageInput(1, 2, 2, 2, 3);
+  AddInputFromArray<int32_t>(TensorShape({2}), {4, 4});
+  AddInputFromArray<float>(TensorShape({2}), {1.0f, 1.0f});
+  AddInputFromArray<float>(TensorShape({2}), {nan, 0.0f});
+  s = RunOpKernel();
+  EXPECT_EQ(s.code(), error::INVALID_ARGUMENT);
+
+  // Wrong rank/length for scale tensor
+  CreateOp("lanczos3", true);
+  SetCheckerboardImageInput(1, 2, 2, 2, 3);
+  AddInputFromArray<int32_t>(TensorShape({2}), {4, 4});
+  AddInputFromArray<float>(TensorShape({3}), {1.0f, 1.0f, 1.0f});
+  AddInputFromArray<float>(TensorShape({2}), {0.0f, 0.0f});
+  s = RunOpKernel();
+  EXPECT_EQ(s.code(), error::INVALID_ARGUMENT);
+}
+
+TEST_F(ScaleAndTranslateOpTest, GradValidatesBatchChannelsAndEmptyBatch) {
+  // Mismatched batch size between input_grad and original_image
+  TF_EXPECT_OK(
+      NodeDefBuilder("scale_and_translate_grad_op", "ScaleAndTranslateGrad")
+          .Input(FakeInput(DT_FLOAT))
+          .Input(FakeInput(DT_FLOAT))
+          .Input(FakeInput(DT_FLOAT))
+          .Input(FakeInput(DT_FLOAT))
+          .Attr("kernel_type", "lanczos3")
+          .Attr("antialias", true)
+          .Finalize(node_def()));
+  TF_EXPECT_OK(InitOp());
+  AddInputFromArray<float>(TensorShape({2, 4, 4, 3}),
+                           std::vector<float>(2 * 4 * 4 * 3, 1.0f));
+  AddInputFromArray<float>(TensorShape({1, 4, 4, 3}),
+                           std::vector<float>(1 * 4 * 4 * 3, 1.0f));
+  AddInputFromArray<float>(TensorShape({2}), {1.0f, 1.0f});
+  AddInputFromArray<float>(TensorShape({2}), {0.0f, 0.0f});
+  absl::Status s = RunOpKernel();
+  EXPECT_EQ(s.code(), error::INVALID_ARGUMENT);
+
+  // Empty batch succeeds cleanly
+  inputs_.clear();
+  AddInputFromArray<float>(TensorShape({0, 4, 4, 3}), {});
+  AddInputFromArray<float>(TensorShape({0, 4, 4, 3}), {});
+  AddInputFromArray<float>(TensorShape({2}), {1.0f, 1.0f});
+  AddInputFromArray<float>(TensorShape({2}), {0.0f, 0.0f});
+  TF_EXPECT_OK(RunOpKernel());
+  EXPECT_EQ(GetOutput(0)->shape(), TensorShape({0, 4, 4, 3}));
+}
+
 }  // namespace tensorflow
