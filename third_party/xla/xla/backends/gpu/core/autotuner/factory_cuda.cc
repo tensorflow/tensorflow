@@ -22,6 +22,7 @@ limitations under the License.
 #include "absl/algorithm/container.h"
 #include "absl/types/span.h"
 #include "mlir/IR/MLIRContext.h"
+#include "xla/backends/gpu/codegen/triton/triton_build_config.h"
 #include "xla/backends/gpu/core/autotuner/block_level_emitter.h"
 #include "xla/backends/gpu/core/autotuner/cublaslt.h"
 #include "xla/backends/gpu/core/autotuner/cudnn.h"
@@ -98,8 +99,10 @@ std::vector<std::unique_ptr<CodegenBackend>> GetCodegenBackendsForCuda(
   std::vector<std::unique_ptr<CodegenBackend>> backends;
   backends.push_back(std::make_unique<CudnnBackend>(
       stream_executor, debug_options, compiler, target_config));
-  backends.push_back(std::make_unique<TritonBackend>(
-      debug_options, compiler, target_config, alias_info, mlir_context_pool));
+  if (IsTritonEnabledInBuild()) {
+    backends.push_back(std::make_unique<TritonBackend>(
+        debug_options, compiler, target_config, alias_info, mlir_context_pool));
+  }
   // cuDNN fusions only compile with a stream executor, unless deviceless
   // compilation is enabled.
   backends.push_back(std::make_unique<FissionBackend>(
@@ -118,9 +121,11 @@ std::vector<std::unique_ptr<CodegenBackend>> GetCodegenBackendsForCuda(
       alias_info, mlir_context_pool));
   backends.push_back(std::make_unique<NativeEmitterBackend>(
       debug_options, compiler, target_config));
-  backends.push_back(std::make_unique<BlockLevelEmitterBackend>(
-      debug_options, compiler, shape_size_fn, target_config, thread_pool,
-      mlir_context_pool));
+  if (IsTritonEnabledInBuild()) {
+    backends.push_back(std::make_unique<BlockLevelEmitterBackend>(
+        debug_options, compiler, shape_size_fn, target_config, thread_pool,
+        mlir_context_pool));
+  }
   backends.push_back(std::make_unique<TensorIrBackend>(debug_options, compiler,
                                                        target_config));
 

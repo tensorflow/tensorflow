@@ -29,7 +29,6 @@ limitations under the License.
 #include "absl/types/span.h"
 #include "llvm/ADT/STLExtras.h"
 #include "google/protobuf/repeated_field.h"
-#include "xla/backends/gpu/codegen/triton/tma_utils.h"
 #include "xla/backends/gpu/codegen/triton/triton_gemm_config.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_performance_model_base.h"
 #include "xla/hlo/ir/hlo_instructions.h"
@@ -48,6 +47,21 @@ limitations under the License.
 
 namespace xla::gpu {
 namespace {
+
+// Recommends whether to attempt using TMA for a given configuration. This helps
+// prune the search space and avoid compile-time regressions from trying out all
+// configurations.
+//
+// The current recommendation is based on analyzing the E2E "Nucleo" group
+// data. It might make sense to re-evaluate this recommendation later if we
+// believe there are missed opportunities.
+bool IsTmaRecommended(const TritonGemmConfig& config) {
+  return config.num_warps <= 8 &&
+         (config.num_stages == 1 || config.num_stages == 3 ||
+          config.num_stages == 4) &&
+         config.block_m <= 256 && config.block_n <= 256 &&
+         config.block_k <= 256;
+}
 
 // Returns the size (in number of elements) of the subshape of `shape` defined
 // by `dimensions`.
