@@ -18,6 +18,7 @@ limitations under the License.
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -849,6 +850,91 @@ TileOrder CompareTileOrder(const PeerOpGraph& graph, const PeerOpTiling& tiling,
     }
   }
   return TileOrder::kSame;
+}
+
+namespace {
+
+constexpr int64_t kMaxInt32 = std::numeric_limits<int32_t>::max();
+
+int64_t PhaseTileCount(const PeerOpTiling& tiling, const ComputePhase& phase) {
+  int64_t tiles = 0;
+  for (int32_t id : phase.node_ids) {
+    tiles += tiling.nodes[id].num_tiles;
+  }
+  return tiles;
+}
+
+// Counts blocks per group for one stage, capped at `max_blocks / groups`.
+// Example: 2 GPUs, max 128, GPU-split phases of 20 and 30 total tiles
+// (10 and 15 per GPU) -> 25 blocks per GPU.
+absl::StatusOr<int32_t> CountStageBlocksPerGroup(const PeerOpTiling& tiling,
+                                                 int32_t groups,
+                                                 int64_t max_blocks,
+                                                 const ComputeStep& stage) {
+  const bool split = groups > 1;
+  const int64_t cap = max_blocks / groups;
+  int64_t blocks_per_group = 0;
+  for (const ComputePhase& phase : stage.phases) {
+    if (tiling.nodes[phase.node_ids.front()].peer_dim.has_value() != split) {
+      return absl::UnimplementedError(
+          "Mixed GPU-split and unsplit phases in one stage are not supported.");
+    }
+    blocks_per_group += std::min(PhaseTileCount(tiling, phase) / groups,
+                                 cap - blocks_per_group);
+  }
+  if (blocks_per_group == 0) {
+    return absl::InvalidArgumentError(
+        absl::StrFormat("Cannot fit plan in %d blocks.", max_blocks));
+  }
+  return static_cast<int32_t>(blocks_per_group);
+}
+
+// Assigns each phase in `stage` its PeerSchedule under `max_blocks`.
+// Example: 2 GPUs, 4 blocks/GPU, phases of 5 and 3 tiles/GPU -> starts 0, 1.
+absl::Status AssignStageBlocks(const PeerOpTiling& tiling, int32_t world_size,
+                               int64_t max_blocks, ComputeStep& stage) {
+  const int32_t groups =
+      tiling.nodes[stage.phases.front().node_ids.front()].peer_dim.has_value()
+          ? world_size
+          : 1;
+  ABSL_ASSIGN_OR_RETURN(const int32_t blocks_per_group,
+                   CountStageBlocksPerGroup(tiling, groups, max_blocks, stage));
+  int32_t start = 0;
+  for (ComputePhase& phase : stage.phases) {
+    const int64_t tiles_per_group = PhaseTileCount(tiling, phase) / groups;
+    if (CeilOfRatio<int64_t>(tiles_per_group, blocks_per_group) > kMaxInt32) {
+      return absl::InvalidArgumentError(
+          "Plan needs more than INT32_MAX tiles per block.");
+    }
+    phase.schedule = {
+        .num_blocks = groups * blocks_per_group,
+        .num_groups = groups,
+        .start_block = start,
+        .group_dim = tiling.nodes[phase.node_ids.front()].peer_dim.value_or(0),
+        .tiles_per_group = tiles_per_group};
+    start = (int64_t{start} + tiles_per_group) % blocks_per_group;
+  }
+  return absl::OkStatus();
+}
+
+}  // namespace
+
+absl::StatusOr<std::vector<ComputeStep>> SchedulePhases(
+    const PeerOpGraph& graph, const PeerOpTiling& tiling,
+    int64_t max_num_blocks) {
+  if (max_num_blocks <= 0 || max_num_blocks > kMaxInt32) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "max_num_blocks must be in [1, INT32_MAX], got %d.", max_num_blocks));
+  }
+  std::vector<ComputeStep> stages(graph.num_stages);
+  for (int32_t id = 0; id < static_cast<int32_t>(graph.nodes.size()); ++id) {
+    stages[graph.nodes[id].stage].phases.push_back({.node_ids = {id}});
+  }
+  for (ComputeStep& stage : stages) {
+    ABSL_RETURN_IF_ERROR(
+        AssignStageBlocks(tiling, graph.world_size, max_num_blocks, stage));
+  }
+  return stages;
 }
 
 }  // namespace xla::xtile

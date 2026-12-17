@@ -187,7 +187,8 @@ absl::StatusOr<PeerOpTiling> TilePeerOpGraph(
 //  - With num_groups > 1 there is one group of blocks per GPU, and group g
 //    handles GPU g's part of group_dim.
 struct PeerSchedule {
-  // Blocks this phase runs on; the same for every phase in a stage (<= 128).
+  // Blocks this phase runs on; the same for every phase in a stage (at most
+  // max_num_blocks).
   int32_t num_blocks = 0;
   // 1 = blocks are not split by GPU; world_size = one group of blocks per GPU.
   int32_t num_groups = 1;
@@ -198,8 +199,8 @@ struct PeerSchedule {
   // Output dim split between groups (parallel dims only). Unused if
   // num_groups == 1.
   int64_t group_dim = 0;
-  // Tiles each group handles in this phase, counting every node in it.
-  // Example: 2 GPUs, 3 merged outputs of 128 tiles each -> 3 * 128 / 2 = 192.
+  // Tiles each group handles in this phase.
+  // Example: 2 GPUs, 1 output of 128 tiles -> 128 / 2 = 64.
   int64_t tiles_per_group = 0;
 
   int32_t stride() const {
@@ -298,6 +299,39 @@ std::optional<BarrierStep> MergeEdgeBarriers(const BarrierStep& a,
 //    statically.
 TileOrder CompareTileOrder(const PeerOpGraph& graph, const PeerOpTiling& tiling,
                            size_t edge_index);
+
+// How graph nodes map to the kernel.
+// Example: two @all_to_all ops added into one output -> stage 0: {send0},
+// {send1}; barrier; stage 1: {add}.
+//  - node: one write (an @all_to_all send or one fusion output).
+//  - phase (ComputePhase): nodes sharing one set of blocks (one PeerSchedule).
+//  - stage (ComputeStep): phases running between two barriers.
+struct ComputePhase {
+  PeerSchedule schedule;
+  std::vector<int32_t> node_ids;
+};
+struct ComputeStep {
+  std::vector<ComputePhase> phases;
+};
+
+// Splits `graph` into stages (one phase per node) and assigns blocks per phase.
+// Example: 2 GPUs, max 128 blocks, a send with 64 total tiles -> 64 blocks
+// (32 per GPU).
+//  - `graph` and `tiling` must come from BuildPeerOpGraph and TilePeerOpGraph.
+//  - Every phase in a stage shares the same `num_groups` and `num_blocks`
+//    (`num_groups * per_group`), where `per_group` sums each phase's
+//    `tiles_per_group`, capped at `max_num_blocks / num_groups`.
+//  - `start_block` advances by `tiles_per_group` (mod `per_group`) after each
+//    phase in `graph.nodes` order, so extra tiles spread across blocks.
+//  - Does not align `num_blocks` or `start_block` across stages; callers still
+//    validate edges with ResolveEdgeBarrier.
+//  - Rejects mixed GPU-split and unsplit stages (UnimplementedError).
+//  - Rejects `max_num_blocks` outside [1, INT32_MAX] (InvalidArgumentError).
+//  - Rejects GPU-split stages with `max_num_blocks < world_size` or phases
+//    needing more than INT32_MAX tiles per block (InvalidArgumentError).
+absl::StatusOr<std::vector<ComputeStep>> SchedulePhases(
+    const PeerOpGraph& graph, const PeerOpTiling& tiling,
+    int64_t max_num_blocks);
 
 }  // namespace xla::xtile
 

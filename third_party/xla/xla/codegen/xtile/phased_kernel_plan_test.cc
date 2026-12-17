@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -1586,6 +1587,267 @@ INSTANTIATE_TEST_SUITE_P(
                         2),
          .out_tile = {1, 1},
          .expected_order = TileOrder::kDifferent},
+    }),
+    [](const auto& info) { return info.param.name; });
+
+struct SchedulePhasesCase {
+  std::string name;
+  std::string hlo;
+  std::vector<std::vector<int64_t>> out_tiles;
+  int64_t max_num_blocks;
+  std::vector<std::vector<ComputePhase>> expected_stages;
+};
+class SchedulePhasesTest
+    : public PhasedKernelPlanTest,
+      public testing::WithParamInterface<SchedulePhasesCase> {};
+
+TEST_P(SchedulePhasesTest, SplitsStagesAndAssignsBlocks) {
+  const SchedulePhasesCase& test_case = GetParam();
+  ASSERT_OK_AND_ASSIGN(const HloFusionInstruction* fusion,
+                       ParseFusionBody(test_case.hlo));
+  ASSERT_OK_AND_ASSIGN(PeerOpGraph graph, BuildPeerOpGraph(*fusion));
+  ASSERT_OK_AND_ASSIGN(PeerOpTiling tiling,
+                       TilePeerOpGraph(graph, test_case.out_tiles,
+                                       kTestMaxTileElements, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(std::vector<ComputeStep> stages,
+                       SchedulePhases(graph, tiling, test_case.max_num_blocks));
+  ASSERT_EQ(stages.size(), test_case.expected_stages.size());
+  for (size_t s = 0; s < stages.size(); ++s) {
+    const std::vector<ComputePhase>& got = stages[s].phases;
+    const std::vector<ComputePhase>& want = test_case.expected_stages[s];
+    ASSERT_EQ(got.size(), want.size()) << "stage " << s;
+    for (size_t p = 0; p < got.size(); ++p) {
+      SCOPED_TRACE(absl::StrCat("stage ", s, ", phase ", p));
+      EXPECT_EQ(got[p].node_ids, want[p].node_ids);
+      const PeerSchedule& sched = want[p].schedule;
+      EXPECT_THAT(got[p].schedule, FieldsAre(sched.num_blocks, sched.num_groups,
+                                             sched.start_block, sched.group_dim,
+                                             sched.tiles_per_group));
+    }
+  }
+}
+
+// Three exchanges in stage 0 feeding two outputs in stage 1.
+constexpr absl::string_view kThreeExchangesHlo = R"(
+  ENTRY f {
+    p0 = f32[2,32] parameter(0)
+    x0 = f32[2,32] custom-call(p0), custom_call_target="%1$s", backend_config=%2$s
+    x1 = f32[2,32] custom-call(p0), custom_call_target="%1$s", backend_config=%2$s
+    x2 = f32[2,32] custom-call(p0), custom_call_target="%1$s", backend_config=%2$s
+    s = f32[2,32] add(x0, x1)
+    ROOT t = (f32[2,32], f32[2,32]) tuple(s, x2)
+  })";
+
+INSTANTIATE_TEST_SUITE_P(
+    SchedulePhasesTests, SchedulePhasesTest,
+    testing::ValuesIn<SchedulePhasesCase>({
+        {.name = "WorldSizeOne",
+         .hlo = PeerHlo(kWorldSizeOneHlo, 1),
+         .out_tiles = {{16}},
+         .max_num_blocks = std::numeric_limits<int32_t>::max(),
+         .expected_stages = {
+             {{.schedule = {
+                   .num_blocks = 4, .num_groups = 1, .tiles_per_group = 4},
+               .node_ids = {0}}},
+             {{.schedule = {
+                   .num_blocks = 4, .num_groups = 1, .tiles_per_group = 4},
+               .node_ids = {1}}}}},
+        {.name = "SplitByDistinctPeerDims",
+         .hlo = PeerHlo(kExchange64Hlo, 2,
+                        "tr = f32[64,2] transpose(ld), dimensions={1,0}\n"
+                        "ROOT t = (f32[2,64], f32[64,2]) tuple(ld, tr)"),
+         .out_tiles = {{1, 2}, {2, 1}},
+         .max_num_blocks = 128,
+         .expected_stages = {
+             {{.schedule = {
+                   .num_blocks = 64, .num_groups = 2, .tiles_per_group = 32},
+               .node_ids = {0}}},
+             {{.schedule = {
+                   .num_blocks = 128, .num_groups = 2, .tiles_per_group = 32},
+               .node_ids = {1}},
+              {.schedule = {.num_blocks = 128,
+                            .num_groups = 2,
+                            .start_block = 32,
+                            .group_dim = 1,
+                            .tiles_per_group = 32},
+               .node_ids = {2}}}}},
+        {.name = "UnsplitReduceScatter",
+         .hlo = PeerHlo(kReduceScatterHlo, 4),
+         .out_tiles = {{16}},
+         .max_num_blocks = 128,
+         .expected_stages = {
+             {{.schedule = {
+                   .num_blocks = 16, .num_groups = 4, .tiles_per_group = 4},
+               .node_ids = {0}}},
+             {{.schedule = {
+                   .num_blocks = 4, .num_groups = 1, .tiles_per_group = 4},
+               .node_ids = {1}}}}},
+        {.name = "CapsSplitAndUnsplitBlocks",
+         .hlo = PeerHlo(kReduceScatterHlo, 4),
+         .out_tiles = {{8}},
+         .max_num_blocks = 4,
+         .expected_stages = {
+             {{.schedule = {
+                   .num_blocks = 4, .num_groups = 4, .tiles_per_group = 8},
+               .node_ids = {0}}},
+             {{.schedule = {
+                   .num_blocks = 4, .num_groups = 1, .tiles_per_group = 8},
+               .node_ids = {1}}}}},
+        {.name = "RoundsCappedSplitBlocksDownToMultipleOfWorldSize",
+         .hlo = PeerHlo(kReduceScatterHlo, 4),
+         .out_tiles = {{4}},
+         .max_num_blocks = 10,
+         .expected_stages = {
+             {{.schedule = {
+                   .num_blocks = 8, .num_groups = 4, .tiles_per_group = 16},
+               .node_ids = {0}}},
+             {{.schedule = {
+                   .num_blocks = 10, .num_groups = 1, .tiles_per_group = 16},
+               .node_ids = {1}}}}},
+        {.name = "ThreePhasesInOneStageRotateStartBlock",
+         .hlo = PeerHlo(kThreeExchangesHlo, 2),
+         .out_tiles = {{1, 16}, {1, 32}},
+         .max_num_blocks = 6,
+         .expected_stages = {
+             {{.schedule = {
+                   .num_blocks = 6, .num_groups = 2, .tiles_per_group = 2},
+               .node_ids = {0}},
+              {.schedule = {.num_blocks = 6,
+                            .num_groups = 2,
+                            .start_block = 2,
+                            .tiles_per_group = 2},
+               .node_ids = {1}},
+              {.schedule = {.num_blocks = 6,
+                            .num_groups = 2,
+                            .start_block = 1,
+                            .tiles_per_group = 1},
+               .node_ids = {3}}},
+             {{.schedule = {
+                   .num_blocks = 6, .num_groups = 2, .tiles_per_group = 2},
+               .node_ids = {2}},
+              {.schedule = {.num_blocks = 6,
+                            .num_groups = 2,
+                            .start_block = 2,
+                            .tiles_per_group = 1},
+               .node_ids = {4}}}}},
+        {.name = "SumsMultiplePhasesBelowCap",
+         .hlo = PeerHlo(kThreeExchangesHlo, 2),
+         .out_tiles = {{1, 16}, {1, 32}},
+         .max_num_blocks = 128,
+         .expected_stages = {
+             {{.schedule = {
+                   .num_blocks = 10, .num_groups = 2, .tiles_per_group = 2},
+               .node_ids = {0}},
+              {.schedule = {.num_blocks = 10,
+                            .num_groups = 2,
+                            .start_block = 2,
+                            .tiles_per_group = 2},
+               .node_ids = {1}},
+              {.schedule = {.num_blocks = 10,
+                            .num_groups = 2,
+                            .start_block = 4,
+                            .tiles_per_group = 1},
+               .node_ids = {3}}},
+             {{.schedule = {
+                   .num_blocks = 6, .num_groups = 2, .tiles_per_group = 2},
+               .node_ids = {2}},
+              {.schedule = {.num_blocks = 6,
+                            .num_groups = 2,
+                            .start_block = 2,
+                            .tiles_per_group = 1},
+               .node_ids = {4}}}}},
+        {.name = "ExactInt32MaxTilesPerBlock",
+         .hlo = PeerHlo(kSingleExchangeBodyHlo, 1, "f32[1,2147483647]"),
+         .out_tiles = {{1, 1}},
+         .max_num_blocks = 1,
+         .expected_stages = {{{.schedule = {.num_blocks = 1,
+                                            .num_groups = 1,
+                                            .tiles_per_group = 2147483647},
+                               .node_ids = {0}}},
+                             {{.schedule = {.num_blocks = 1,
+                                            .num_groups = 1,
+                                            .tiles_per_group = 2147483647},
+                               .node_ids = {1}}}}},
+        {.name = "ExactInt32MaxTilesPerBlockAcrossMultipleBlocksAndGpus",
+         .hlo = PeerHlo(kSingleExchangeBodyHlo, 2, "f32[2,4294967294]"),
+         .out_tiles = {{1, 1}},
+         .max_num_blocks = 4,
+         .expected_stages = {
+             {{.schedule = {.num_blocks = 4,
+                            .num_groups = 2,
+                            .tiles_per_group = int64_t{4294967294}},
+               .node_ids = {0}}},
+             {{.schedule = {.num_blocks = 4,
+                            .num_groups = 2,
+                            .tiles_per_group = int64_t{4294967294}},
+               .node_ids = {1}}}}},
+    }),
+    [](const auto& info) { return info.param.name; });
+
+struct InvalidSchedulePhasesCase {
+  std::string name;
+  std::string hlo;
+  std::vector<std::vector<int64_t>> out_tiles;
+  int64_t max_num_blocks;
+  absl::StatusCode expected_status = absl::StatusCode::kInvalidArgument;
+  std::string expected_error;
+};
+class InvalidSchedulePhasesTest
+    : public PhasedKernelPlanTest,
+      public testing::WithParamInterface<InvalidSchedulePhasesCase> {};
+
+TEST_P(InvalidSchedulePhasesTest, RejectsInvalidSchedule) {
+  const InvalidSchedulePhasesCase& test_case = GetParam();
+  ASSERT_OK_AND_ASSIGN(const HloFusionInstruction* fusion,
+                       ParseFusionBody(test_case.hlo));
+  ASSERT_OK_AND_ASSIGN(PeerOpGraph graph, BuildPeerOpGraph(*fusion));
+  ASSERT_OK_AND_ASSIGN(PeerOpTiling tiling,
+                       TilePeerOpGraph(graph, test_case.out_tiles,
+                                       kTestMaxTileElements, &mlir_context_));
+  EXPECT_THAT(
+      SchedulePhases(graph, tiling, test_case.max_num_blocks),
+      StatusIs(test_case.expected_status, HasSubstr(test_case.expected_error)));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    InvalidSchedulePhasesTests, InvalidSchedulePhasesTest,
+    testing::ValuesIn<InvalidSchedulePhasesCase>({
+        {.name = "RejectsNonPositiveMaxBlocks",
+         .hlo = PeerHlo(kWorldSizeOneHlo, 1),
+         .out_tiles = {{16}},
+         .max_num_blocks = 0,
+         .expected_error = "max_num_blocks"},
+        {.name = "RejectsMaxBlocksOverInt32Max",
+         .hlo = PeerHlo(kWorldSizeOneHlo, 1),
+         .out_tiles = {{16}},
+         .max_num_blocks = int64_t{std::numeric_limits<int32_t>::max()} + 1,
+         .expected_error = "max_num_blocks"},
+        {.name = "RejectsWorldSizeExceedsMaxBlocks",
+         .hlo = PeerHlo(kSingleExchangeBodyHlo, 2, "f32[2,16]"),
+         .out_tiles = {{1, 16}},
+         .max_num_blocks = 1,
+         .expected_error = "Cannot fit plan"},
+        {.name = "RejectsMixedSplitAndUnsplitStage",
+         .hlo = PeerHlo(kExchange64Hlo, 2,
+                        "n = f32[64] negate(p0)\n"
+                        "ROOT t = (f32[2,64], f32[64]) tuple(ld, n)"),
+         .out_tiles = {{1, 64}, {64}},
+         .max_num_blocks = 128,
+         .expected_status = absl::StatusCode::kUnimplemented,
+         .expected_error = "Mixed GPU-split and unsplit"},
+        {.name = "RejectsMixedUnsplitAndSplitStage",
+         .hlo = PeerHlo(kExchange64Hlo, 2,
+                        "n = f32[64] negate(p0)\n"
+                        "ROOT t = (f32[64], f32[2,64]) tuple(n, ld)"),
+         .out_tiles = {{64}, {1, 64}},
+         .max_num_blocks = 128,
+         .expected_status = absl::StatusCode::kUnimplemented,
+         .expected_error = "Mixed GPU-split and unsplit"},
+        {.name = "RejectsMoreThanInt32MaxTilesPerBlock",
+         .hlo = PeerHlo(kSingleExchangeBodyHlo, 1, "f32[1,4294967295]"),
+         .out_tiles = {{1, 1}},
+         .max_num_blocks = 2,
+         .expected_error = "INT32_MAX tiles per block"},
     }),
     [](const auto& info) { return info.param.name; });
 
