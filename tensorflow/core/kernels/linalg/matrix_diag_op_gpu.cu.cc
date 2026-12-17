@@ -45,26 +45,28 @@ __device__ inline int ComputeContentOffset(const int diag_index,
 
 template <typename T>
 __global__ void MatrixDiagKernel(
-    const int num_threads, const int num_rows, const int num_cols,
+    const int64_t num_threads, const int num_rows, const int num_cols,
     const int num_diags, const int max_diag_len, const int lower_diag_index,
     const int upper_diag_index, const T padding_value,
     const bool left_align_superdiagonal, const bool left_align_subdiagonal,
     const T* diag_ptr, T* output_ptr) {
-  GPU_1D_KERNEL_LOOP(index, num_threads) {
-    const int batch_and_row_index = index / num_cols;
-    const int col = index - batch_and_row_index * num_cols;
-    const int batch = batch_and_row_index / num_rows;
-    const int row = batch_and_row_index - batch * num_rows;
-    const int diag_index = col - row;
+  GPU_1D_KERNEL_LOOP(index, num_threads, int64_t) {
+    const int64_t batch_and_row_index = index / num_cols;
+    const int64_t col = index - batch_and_row_index * num_cols;
+    const int64_t batch = batch_and_row_index / num_rows;
+    const int64_t row = batch_and_row_index - batch * num_rows;
+    const int diag_index = static_cast<int>(col - row);
     const int diag_index_in_input = upper_diag_index - diag_index;
     const int content_offset =
         ComputeContentOffset(diag_index, max_diag_len, num_rows, num_cols,
                              left_align_superdiagonal, left_align_subdiagonal);
-    const int index_in_the_diagonal = col - max(diag_index, 0) + content_offset;
+    const int index_in_the_diagonal =
+        static_cast<int>(col) - max(diag_index, 0) + content_offset;
     if (lower_diag_index <= diag_index && diag_index <= upper_diag_index) {
       output_ptr[index] =
           diag_ptr[batch * num_diags * max_diag_len +
-                   diag_index_in_input * max_diag_len + index_in_the_diagonal];
+                   static_cast<int64_t>(diag_index_in_input) * max_diag_len +
+                   index_in_the_diagonal];
     } else {
       output_ptr[index] = padding_value;
     }
@@ -89,11 +91,12 @@ struct MatrixDiag<GPUDevice, T> {
         num_cols == 0) {
       return;
     }
-    GpuLaunchConfig config =
-        GetGpuLaunchConfig(batch_size * num_rows * num_cols, device);
+    absl::StatusOr<GpuLaunchConfig64> config = GetGpuLaunchConfig64(
+        static_cast<int64_t>(batch_size) * num_rows * num_cols, device);
+    TF_CHECK_OK(config.status());
     TF_CHECK_OK(GpuLaunchKernel(
-        MatrixDiagKernel<T>, config.block_count, config.thread_per_block, 0,
-        device.stream(), config.virtual_thread_count, num_rows, num_cols,
+        MatrixDiagKernel<T>, config->block_count, config->thread_per_block, 0,
+        device.stream(), config->virtual_thread_count, num_rows, num_cols,
         num_diags, max_diag_len, lower_diag_index, upper_diag_index,
         padding_value, left_align_superdiagonal, left_align_subdiagonal,
         diag.data(), output.data()));
@@ -102,18 +105,18 @@ struct MatrixDiag<GPUDevice, T> {
 
 template <typename T>
 __global__ void MatrixDiagPartKernel(
-    const int num_threads, const int num_rows, const int num_cols,
+    const int64_t num_threads, const int num_rows, const int num_cols,
     const int num_diags, const int max_diag_len, const int lower_diag_index,
     const int upper_diag_index, const T padding_value,
     const bool left_align_superdiagonal, const bool left_align_subdiagonal,
     const T* input_ptr, T* output_ptr) {
-  GPU_1D_KERNEL_LOOP(index, num_threads) {
-    const int batch_and_mapped_diag_index = index / max_diag_len;
+  GPU_1D_KERNEL_LOOP(index, num_threads, int64_t) {
+    const int64_t batch_and_mapped_diag_index = index / max_diag_len;
     const int index_in_the_diagonal =
-        index - batch_and_mapped_diag_index * max_diag_len;
-    const int batch = batch_and_mapped_diag_index / num_diags;
+        static_cast<int>(index - batch_and_mapped_diag_index * max_diag_len);
+    const int64_t batch = batch_and_mapped_diag_index / num_diags;
     const int mapped_diag_index =
-        batch_and_mapped_diag_index - batch * num_diags;
+        static_cast<int>(batch_and_mapped_diag_index - batch * num_diags);
     const int diag_index = upper_diag_index - mapped_diag_index;
     const int content_offset =
         ComputeContentOffset(diag_index, max_diag_len, num_rows, num_cols,
@@ -125,9 +128,7 @@ __global__ void MatrixDiagPartKernel(
     if (0 <= y_index && y_index < num_rows && 0 <= x_index &&
         x_index < num_cols) {
       output_ptr[index] =
-          input_ptr[(static_cast<int64_t>(batch) * num_rows + y_index) *
-                        num_cols +
-                    x_index];
+          input_ptr[(batch * num_rows + y_index) * num_cols + x_index];
     } else {
       output_ptr[index] = padding_value;
     }
@@ -152,11 +153,12 @@ struct MatrixDiagPart<GPUDevice, T> {
         num_cols == 0) {
       return;
     }
-    GpuLaunchConfig config =
-        GetGpuLaunchConfig(batch_size * num_diags * max_diag_len, device);
+    absl::StatusOr<GpuLaunchConfig64> config = GetGpuLaunchConfig64(
+        static_cast<int64_t>(batch_size) * num_diags * max_diag_len, device);
+    TF_CHECK_OK(config.status());
     TF_CHECK_OK(GpuLaunchKernel(
-        MatrixDiagPartKernel<T>, config.block_count, config.thread_per_block, 0,
-        device.stream(), config.virtual_thread_count, num_rows, num_cols,
+        MatrixDiagPartKernel<T>, config->block_count, config->thread_per_block,
+        0, device.stream(), config->virtual_thread_count, num_rows, num_cols,
         num_diags, max_diag_len, lower_diag_index, upper_diag_index,
         padding_value, left_align_superdiagonal, left_align_subdiagonal,
         input.data(), output.data()));
