@@ -6,16 +6,12 @@ Follow [xla/AGENTS.md](../../AGENTS.md) as the base guidelines.
 
 *   **MLIR emitters**: Put new codegen work in
     `xla/backends/cpu/codegen/emitters/` and `xla/backends/cpu/codegen/tiled/`.
-    Do not add features or optimizations to legacy LLVM IR emitters
-    (`xla/service/cpu/ir_emitter*`).
+    Do not add features or optimizations to legacy LLVM IR emitters.
 *   **Intrinsics**: Put new math and conversion intrinsics in YNNPACK when
     possible. Otherwise, we only accept C++-generated bitcode intrinsics in
     `xla/codegen/intrinsic/cpp/` (`CppGenIntrinsicLibrary`), not hand-written
     LLVM IR builders, external `libm`/`compiler-rt` calls, or legacy CPU math
     emitters.
-*   **FMA semantics**: Never emit `llvm.fmuladd` (`CreateFMulAdd`,
-    `#pragma STDC FP_CONTRACT`); it allows target-dependent rounding. Use
-    `llvm.fma`, `std::fma`, `__builtin_fma*`, or `__builtin_elementwise_fma`.
 
 ## Requirements Before Review
 
