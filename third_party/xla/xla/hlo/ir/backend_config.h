@@ -102,6 +102,12 @@ class BackendConfigWrapper {
   }
   absl::Status GetProto(tsl::protobuf::Message* output_proto) const;
 
+  // Returns an id of the current contents of this wrapper. An id is never
+  // reused: any change of the contents makes the wrapper take a new one. Equal
+  // ids thus imply equal contents (but not vice versa), so values derived from
+  // the contents can be cached keyed by this id.
+  uint64_t content_id() const;
+
   // Applies a function `fn` to the underlying proto. The function receives a
   // mutable pointer to a proto of type `ConfigProto`.
   //
@@ -141,6 +147,7 @@ class BackendConfigWrapper {
     absl::Status status = fn(static_cast<ConfigProto*>(proto_.get()));
     // Invalidate string cache, as the proto might have been mutated.
     raw_string_.clear();
+    content_id_ = 0;
     return status;
   }
 
@@ -165,6 +172,10 @@ class BackendConfigWrapper {
   // between empty and non-empty, this only changes during construction and
   // move-assignment and can be read without locking `mutex_`.
   bool empty_ = true;
+  // Assigned on first use by content_id(), so wrappers whose id is never
+  // queried cost nothing. 0 means unassigned and is set whenever the contents
+  // change.
+  mutable uint64_t content_id_ ABSL_GUARDED_BY(mutex_) = 0;
 };
 
 class HloInstruction;
