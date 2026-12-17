@@ -3270,7 +3270,7 @@ cc_library(
         "//xla/hlo/ir:dfs_hlo_visitor_with_default",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/pass:hlo_pass",
-        "//xla/hlo/transforms/expanders:scatter_simplifier",
+        "//xla/hlo/utils:hlo_invariants",
         "//xla/service:hlo_creation_utils",
         "//xla/tsl/platform:errors",
         "//xla/tsl/platform:statusor",
