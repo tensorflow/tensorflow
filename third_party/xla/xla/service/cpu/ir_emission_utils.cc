@@ -27,8 +27,8 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_opcode.h"
-#include "xla/hlo/transforms/expanders/scatter_simplifier.h"
 #include "xla/hlo/transforms/expanders/scatter_utils.h"
+#include "xla/hlo/utils/hlo_invariants.h"
 #include "xla/layout_util.h"
 #include "xla/primitive_util.h"
 #include "xla/shape.h"
@@ -175,7 +175,7 @@ int64_t ClampCpuScatterWorkGroups(const HloFusionInstruction& fusion,
   }
   const auto* scatter =
       DynCast<HloScatterInstruction>(fusion.fused_expression_root());
-  if (scatter == nullptr || !ScatterSimplifier::IsSimplifiedScatter(scatter) ||
+  if (scatter == nullptr || !IsSimplifiedScatter(scatter) ||
       !scatter->scatter_dimension_numbers().input_batching_dims().empty()) {
     return 1;
   }
