@@ -16,15 +16,20 @@ limitations under the License.
 
 #include <cstdint>
 #include <memory>
+#include <string>
+#include <vector>
 
 #include "absl/log/check.h"
+#include "absl/strings/match.h"
 #include "absl/synchronization/notification.h"
 #include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/test.h"
 #include "xla/tsl/platform/test_benchmark.h"
 #include "xla/tsl/profiler/backends/cpu/traceme_recorder.h"
 #include "xla/tsl/profiler/utils/time_utils.h"
+#include "xla/tsl/profiler/utils/xplane_schema.h"
 #include "tsl/platform/tracing.h"
+#include "tsl/profiler/lib/traceme.h"
 
 namespace tsl {
 namespace profiler {
@@ -56,6 +61,37 @@ TEST(ThreadpoolListenerTest, StartAndStopWhileThreadEmitsEvents) {
 
   stop_thread.Notify();
   worker.reset();
+}
+
+std::vector<std::string> RecordThreadpoolCollectorEvents(uint64_t filter_mask) {
+  TraceMeRecorder::Stop();
+  TraceMeRecorder::Start(/*level=*/1, filter_mask);
+  ThreadpoolEventCollector collector;
+  collector.RecordEvent(/*arg=*/1);
+  collector.StartRegion(/*arg=*/2);
+  collector.StopRegion();
+  std::vector<std::string> event_names;
+  for (const auto& thread : TraceMeRecorder::Stop()) {
+    for (const auto& event : thread.events) {
+      event_names.push_back(event.name);
+    }
+  }
+  return event_names;
+}
+
+TEST(ThreadpoolListenerTest, SelectiveFilterMaskSuppressesEvents) {
+  constexpr uint64_t kSelectiveFilterMask =
+      uint64_t{1} << kTraceMeHostEnqueueCallbackFilter;
+  EXPECT_TRUE(RecordThreadpoolCollectorEvents(kSelectiveFilterMask).empty());
+}
+
+TEST(ThreadpoolListenerTest, DefaultFilterMaskCapturesEvents) {
+  std::vector<std::string> event_names =
+      RecordThreadpoolCollectorEvents(kTraceMeDefaultFilterMask);
+  ASSERT_EQ(event_names.size(), 3);
+  EXPECT_TRUE(absl::StartsWith(event_names[0], kThreadpoolListenerRecord));
+  EXPECT_TRUE(absl::StartsWith(event_names[1], kThreadpoolListenerStartRegion));
+  EXPECT_TRUE(absl::StartsWith(event_names[2], kThreadpoolListenerStopRegion));
 }
 
 ThreadpoolProfilerInterface* g_listener = nullptr;

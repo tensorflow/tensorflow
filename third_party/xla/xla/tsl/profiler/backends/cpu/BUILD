@@ -161,6 +161,7 @@ cc_library(
         "@tsl//tsl/platform:tracing",
         "@tsl//tsl/profiler/lib:context_types_hdrs",
         "@tsl//tsl/profiler/lib:profiler_interface",
+        "@tsl//tsl/profiler/lib:traceme",
         "@tsl//tsl/profiler/lib:traceme_encode",
         "@tsl//tsl/profiler/protobuf:xplane_proto_cc",
     ],
@@ -189,9 +190,12 @@ tsl_cc_test(
         "//xla/tsl/platform:test_main",
         "//xla/tsl/profiler/utils:time_utils",
         "//xla/tsl/profiler/utils:time_utils_impl",
+        "//xla/tsl/profiler/utils:xplane_schema",
         "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/strings",
         "@com_google_absl//absl/synchronization",
         "@tsl//tsl/platform:tracing",
+        "@tsl//tsl/profiler/lib:traceme",
     ],
 )
 

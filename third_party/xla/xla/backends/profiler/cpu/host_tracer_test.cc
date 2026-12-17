@@ -25,6 +25,7 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/status/status.h"
+#include "absl/status/statusor.h"
 #include "absl/synchronization/blocking_counter.h"
 #include "xla/tsl/lib/core/status_test_util.h"
 #include "xla/tsl/platform/env.h"
@@ -43,6 +44,8 @@ namespace xla {
 namespace profiler {
 namespace {
 
+using ::testing::Contains;
+using ::testing::Not;
 using ::tsl::Env;
 using ::tsl::Thread;
 using ::tsl::ThreadOptions;
@@ -230,6 +233,79 @@ TEST(HostTracerTest, CollectEventsFromThreadPool) {
   EXPECT_EQ(record_region_id, start_region_id);
 
   EXPECT_TRUE(region_timespan.Includes(traceme_timespan));
+}
+
+constexpr uint64_t kSelectiveFilterMask =
+    uint64_t{1} << tsl::profiler::kTraceMeHostEnqueueCallbackFilter;
+
+absl::StatusOr<std::vector<std::string>> CollectThreadPoolEventNames(
+    uint64_t filter_mask) {
+  auto thread_pool =
+      std::make_unique<tsl::thread::ThreadPool>(/*env=*/Env::Default(),
+                                                /*name=*/"HostTracerFilterTest",
+                                                /*num_threads=*/1);
+  HostTracerOptions options;
+  options.filter_mask = filter_mask;
+  auto tracer = CreateHostTracer(options);
+  if (absl::Status status = tracer->Start(); !status.ok()) {
+    return status;
+  }
+  absl::BlockingCounter counter(1);
+  thread_pool->Schedule([&counter] {
+    {
+      TraceMe tagged("tagged_event", /*level=*/1, kSelectiveFilterMask);
+    }
+    {
+      TraceMe untagged("untagged_event");
+    }
+    counter.DecrementCount();
+  });
+  counter.Wait();
+  // Destroy thread_pool before Stop() so RunClosure StopRegion finishes.
+  thread_pool.reset();
+  if (absl::Status status = tracer->Stop(); !status.ok()) {
+    return status;
+  }
+  tensorflow::profiler::XSpace space;
+  if (absl::Status status = tracer->CollectData(&space); !status.ok()) {
+    return status;
+  }
+  std::vector<std::string> event_names;
+  for (const auto& plane : space.planes()) {
+    XPlaneVisitor xplane = tsl::profiler::CreateTfXPlaneVisitor(&plane);
+    xplane.ForEachLine([&](const XLineVisitor& line) {
+      line.ForEachEvent([&](const XEventVisitor& event) {
+        event_names.push_back(std::string(event.Name()));
+      });
+    });
+  }
+  return event_names;
+}
+
+TEST(HostTracerTest, SelectiveFilterMaskExcludesThreadPoolEvents) {
+  ASSERT_OK_AND_ASSIGN(std::vector<std::string> event_names,
+                       CollectThreadPoolEventNames(kSelectiveFilterMask));
+  EXPECT_THAT(event_names, Contains("tagged_event"));
+  EXPECT_THAT(event_names, Not(Contains("untagged_event")));
+  EXPECT_THAT(event_names,
+              Not(Contains(tsl::profiler::kThreadpoolListenerRecord)));
+  EXPECT_THAT(event_names,
+              Not(Contains(tsl::profiler::kThreadpoolListenerStartRegion)));
+  EXPECT_THAT(event_names,
+              Not(Contains(tsl::profiler::kThreadpoolListenerStopRegion)));
+}
+
+TEST(HostTracerTest, DefaultFilterMaskIncludesThreadPoolEvents) {
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<std::string> event_names,
+      CollectThreadPoolEventNames(tsl::profiler::kTraceMeDefaultFilterMask));
+  EXPECT_THAT(event_names, Contains("untagged_event"));
+  EXPECT_THAT(event_names, Not(Contains("tagged_event")));
+  EXPECT_THAT(event_names, Contains(tsl::profiler::kThreadpoolListenerRecord));
+  EXPECT_THAT(event_names,
+              Contains(tsl::profiler::kThreadpoolListenerStartRegion));
+  EXPECT_THAT(event_names,
+              Contains(tsl::profiler::kThreadpoolListenerStopRegion));
 }
 
 TEST(HostTracerTest, ConsumeSucceedsWhileRecording) {

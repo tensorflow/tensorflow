@@ -27,6 +27,7 @@ limitations under the License.
 #include "xla/tsl/profiler/utils/xplane_schema.h"
 #include "tsl/platform/tracing.h"
 #include "tsl/profiler/lib/context_types.h"
+#include "tsl/profiler/lib/traceme.h"
 #include "tsl/profiler/lib/traceme_encode.h"
 #include "tsl/profiler/protobuf/xplane.pb.h"
 
@@ -49,6 +50,9 @@ void RegisterThreadpoolEventCollector(
 }  // namespace
 
 void ThreadpoolEventCollector::RecordEvent(uint64_t arg) const {
+  if (!TraceMeRecorder::CheckFilter(kTraceMeDefaultFilterMask)) {
+    return;
+  }
   int64_t now = GetCurrentTimeNanos();
   TraceMeRecorder::Record(
       {TraceMeEncode(kThreadpoolListenerRecord,
@@ -56,6 +60,9 @@ void ThreadpoolEventCollector::RecordEvent(uint64_t arg) const {
        now, now});
 }
 void ThreadpoolEventCollector::StartRegion(uint64_t arg) const {
+  if (!TraceMeRecorder::CheckFilter(kTraceMeDefaultFilterMask)) {
+    return;
+  }
   int64_t now = GetCurrentTimeNanos();
   TraceMeRecorder::Record(
       {TraceMeEncode(kThreadpoolListenerStartRegion,
@@ -63,6 +70,9 @@ void ThreadpoolEventCollector::StartRegion(uint64_t arg) const {
        now, now});
 }
 void ThreadpoolEventCollector::StopRegion() const {
+  if (!TraceMeRecorder::CheckFilter(kTraceMeDefaultFilterMask)) {
+    return;
+  }
   int64_t now = GetCurrentTimeNanos();
   TraceMeRecorder::Record(
       {TraceMeEncode(kThreadpoolListenerStopRegion, {}), now, now});
