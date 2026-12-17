@@ -22,6 +22,7 @@ limitations under the License.
 #include <optional>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -63,12 +64,14 @@ using ::testing::Each;
 using ::testing::ElementsAre;
 using ::testing::ElementsAreArray;
 using ::testing::EndsWith;
+using ::testing::Field;
 using ::testing::FieldsAre;
 using ::testing::HasSubstr;
 using ::testing::IsEmpty;
 using ::testing::Not;
 using ::testing::Optional;
 using ::testing::Property;
+using ::testing::VariantWith;
 
 constexpr int64_t kTestMaxTileElements = int64_t{1} << 20;
 
@@ -189,6 +192,20 @@ class PhasedKernelPlanTest : public HloHardwareIndependentTestBase {
         module->AddEmbeddedComputation(builder.Build()));
     modules_.push_back(std::move(module));
     return fusion;
+  }
+
+  // Builds and tiles `hlo` (aborting on setup errors), then plans the kernel.
+  absl::StatusOr<PhasedKernelPlan> PlanHlo(
+      absl::string_view hlo, const std::vector<std::vector<int64_t>>& tiles,
+      const PhasedKernelPlanOptions& options) {
+    absl::StatusOr<const HloFusionInstruction*> fusion = ParseFusionBody(hlo);
+    CHECK_OK(fusion);
+    absl::StatusOr<PeerOpGraph> graph = BuildPeerOpGraph(**fusion);
+    CHECK_OK(graph);
+    absl::StatusOr<PeerOpTiling> tiling =
+        TilePeerOpGraph(*graph, tiles, kTestMaxTileElements, &mlir_context_);
+    CHECK_OK(tiling);
+    return BuildPhasedKernelPlan(*graph, *tiling, options);
   }
 
   mlir::MLIRContext mlir_context_;
@@ -1848,6 +1865,178 @@ INSTANTIATE_TEST_SUITE_P(
          .out_tiles = {{1, 1}},
          .max_num_blocks = 2,
          .expected_error = "INT32_MAX tiles per block"},
+    }),
+    [](const auto& info) { return info.param.name; });
+
+// One BuildPhasedKernelPlan case.
+//  - Non-empty `expected_error` expects InvalidArgumentError containing it.
+//  - Otherwise expects `expected_steps` in plan order (node ids for a compute
+//    step, or a BarrierStep), and `grid_size == expected_grid_size`.
+struct BuildPlanCase {
+  std::string name;
+  std::string hlo;
+  std::vector<std::vector<int64_t>> out_tiles;
+  std::optional<int32_t> max_num_blocks;
+  int64_t expected_grid_size = 0;
+  std::vector<std::variant<std::vector<int32_t>, BarrierStep>> expected_steps;
+  std::string expected_error;
+};
+
+class BuildPhasedKernelPlanTest
+    : public PhasedKernelPlanTest,
+      public testing::WithParamInterface<BuildPlanCase> {};
+
+TEST_P(BuildPhasedKernelPlanTest, BuildsStagesAndBarriers) {
+  const BuildPlanCase& tc = GetParam();
+  PhasedKernelPlanOptions options;
+  if (tc.max_num_blocks.has_value()) {
+    options.max_num_blocks = *tc.max_num_blocks;
+  }
+  absl::StatusOr<PhasedKernelPlan> plan =
+      PlanHlo(tc.hlo, tc.out_tiles, options);
+  if (!tc.expected_error.empty()) {
+    EXPECT_THAT(plan, StatusIs(absl::StatusCode::kInvalidArgument,
+                               HasSubstr(tc.expected_error)));
+    return;
+  }
+  ASSERT_OK(plan);
+  EXPECT_EQ(plan->grid_size, tc.expected_grid_size);
+  auto match_stage = [](const std::vector<int32_t>& ids) {
+    std::vector<testing::Matcher<const ComputePhase&>> phases;
+    phases.reserve(ids.size());
+    for (int32_t id : ids) {
+      phases.push_back(Field(&ComputePhase::node_ids, ElementsAre(id)));
+    }
+    return VariantWith<ComputeStep>(
+        Field(&ComputeStep::phases, ElementsAreArray(phases)));
+  };
+  std::vector<testing::Matcher<const PhasedKernelStep&>> want;
+  want.reserve(tc.expected_steps.size());
+  for (const auto& step : tc.expected_steps) {
+    if (const auto* b = std::get_if<BarrierStep>(&step)) {
+      want.push_back(
+          VariantWith<BarrierStep>(FieldsAre(b->mode, b->signal_stride)));
+    } else {
+      want.push_back(match_stage(std::get<std::vector<int32_t>>(step)));
+    }
+  }
+  EXPECT_THAT(plan->steps, ElementsAreArray(want));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    BuildPhasedKernelPlanTests, BuildPhasedKernelPlanTest,
+    testing::ValuesIn<BuildPlanCase>({
+        {.name = "AllToAllRootIsSplitIntoSendAndOutput",
+         .hlo = PeerHlo(kSingleExchangeBodyHlo, 2, "f32[2,8]"),
+         .out_tiles = {{1, 8}},
+         .expected_grid_size = 2,
+         .expected_steps = {std::vector<int32_t>{0},
+                            BarrierStep{BarrierMode::kPairwiseSymmetric, 1},
+                            std::vector<int32_t>{1}}},
+        {.name = "ReduceScatterProducerSymmetric",
+         .hlo = PeerHlo(kReduceScatterHlo, 4),
+         .out_tiles = {{16}},
+         .expected_grid_size = 16,
+         .expected_steps = {std::vector<int32_t>{0},
+                            BarrierStep{BarrierMode::kProducerSymmetric, 4},
+                            std::vector<int32_t>{1}}},
+        {.name = "WorldSizeOneSymmetric",
+         .hlo = PeerHlo(kWorldSizeOneHlo, 1),
+         .out_tiles = {{16}},
+         .expected_grid_size = 4,
+         .expected_steps = {std::vector<int32_t>{0},
+                            BarrierStep{BarrierMode::kSymmetric, 0},
+                            std::vector<int32_t>{1}}},
+        {.name = "MergesPairwiseAndProducerSymmetric",
+         .hlo = PeerHlo(R"(
+           add {
+             a = f32[] parameter(0)
+             b = f32[] parameter(1)
+             ROOT s = f32[] add(a, b)
+           }
+           ENTRY f {
+             p0 = f32[64] parameter(0)
+             b = f32[2,64] broadcast(p0), dimensions={1}
+             x0 = f32[2,64] custom-call(b), custom_call_target="%1$s", backend_config=%2$s
+             x1 = f32[2,64] custom-call(b), custom_call_target="%1$s", backend_config=%2$s
+             z = f32[] constant(0)
+             red = f32[64] reduce(x1, z), dimensions={0}, to_apply=add
+             rb = f32[2,64] broadcast(red), dimensions={1}
+             sum = f32[2,64] add(x0, rb)
+             x2 = f32[2,64] custom-call(sum), custom_call_target="%1$s", backend_config=%2$s
+             ROOT out = f32[64] reduce(x2, z), dimensions={0}, to_apply=add
+           })",
+                        2),
+         .out_tiles = {{16}},
+         .max_num_blocks = 8,
+         .expected_grid_size = 8,
+         .expected_steps = {std::vector<int32_t>{0, 1},
+                            BarrierStep{BarrierMode::kProducerSymmetric, 4},
+                            std::vector<int32_t>{2},
+                            BarrierStep{BarrierMode::kProducerSymmetric, 4},
+                            std::vector<int32_t>{3}}},
+        {.name = "MultiStageCompatiblePairwiseBarriers",
+         .hlo = PeerHlo(R"(
+           ENTRY f {
+             p0 = f32[64] parameter(0)
+             b = f32[2,64] broadcast(p0), dimensions={1}
+             ld0 = f32[2,64] custom-call(b), custom_call_target="%1$s", backend_config=%2$s
+             neg = f32[2,64] negate(ld0)
+             ld1 = f32[2,64] custom-call(neg), custom_call_target="%1$s", backend_config=%2$s
+             ROOT out = f32[128] bitcast(ld1)
+           })",
+                        2),
+         .out_tiles = {{16}},
+         .expected_grid_size = 8,
+         .expected_steps = {std::vector<int32_t>{0},
+                            BarrierStep{BarrierMode::kPairwiseSymmetric, 4},
+                            std::vector<int32_t>{1},
+                            BarrierStep{BarrierMode::kPairwiseSymmetric, 4},
+                            std::vector<int32_t>{2}}},
+        {.name = "PromotesPairwiseToProducerSymmetricAcrossBoundaries",
+         .hlo = PeerHlo(R"(
+           add {
+             a = f32[] parameter(0)
+             b = f32[] parameter(1)
+             ROOT s = f32[] add(a, b)
+           }
+           ENTRY f {
+             p0 = f32[64] parameter(0)
+             b = f32[2,64] broadcast(p0), dimensions={1}
+             x0 = f32[2,64] custom-call(b), custom_call_target="%1$s", backend_config=%2$s
+             neg = f32[2,64] negate(x0)
+             x1 = f32[2,64] custom-call(neg), custom_call_target="%1$s", backend_config=%2$s
+             z = f32[] constant(0)
+             ROOT out = f32[64] reduce(x1, z), dimensions={0}, to_apply=add
+           })",
+                        2),
+         .out_tiles = {{16}},
+         .expected_grid_size = 8,
+         .expected_steps = {std::vector<int32_t>{0},
+                            BarrierStep{BarrierMode::kProducerSymmetric, 4},
+                            std::vector<int32_t>{1},
+                            BarrierStep{BarrierMode::kProducerSymmetric, 4},
+                            std::vector<int32_t>{2}}},
+        {.name = "MultiPhaseStagesWithMatchingRotatedStarts",
+         .hlo = PeerHlo(R"(
+           ENTRY f {
+             p0 = f32[2,32] parameter(0)
+             x0 = f32[2,32] custom-call(p0), custom_call_target="%1$s", backend_config=%2$s
+             x1 = f32[2,32] custom-call(p0), custom_call_target="%1$s", backend_config=%2$s
+             ROOT t = (f32[2,32], f32[2,32]) tuple(x0, x1)
+           })",
+                        2),
+         .out_tiles = {{1, 32}, {1, 32}},
+         .expected_grid_size = 4,
+         .expected_steps = {std::vector<int32_t>{0, 2},
+                            BarrierStep{BarrierMode::kPairwiseSymmetric, 2},
+                            std::vector<int32_t>{1, 3}}},
+        {.name = "RejectsReverseDataDim",
+         .hlo = PeerHlo(kExchange64Hlo, 2,
+                        "rev = f32[2,64] reverse(ld), dimensions={1}\n"
+                        "ROOT out = f32[128] reshape(rev)"),
+         .out_tiles = {{16}},
+         .expected_error = "No valid barrier mode"},
     }),
     [](const auto& info) { return info.param.name; });
 

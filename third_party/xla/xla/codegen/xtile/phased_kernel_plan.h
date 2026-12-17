@@ -19,6 +19,7 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <variant>
 #include <vector>
 
 #include "absl/base/nullability.h"
@@ -34,6 +35,11 @@ limitations under the License.
 #include "xla/util.h"
 
 namespace xla::xtile {
+
+// Default for PhasedKernelPlanOptions::max_num_blocks.
+//  - Every block of the kernel must be running at once, since blocks wait on
+//    each other at barriers. The caller makes sure the GPU can do that.
+inline constexpr int32_t kMaxPeerOpBlocksPerGrid = 128;
 
 // One piece of the fusion that runs without waiting on other GPUs. See the
 // examples on PeerOpGraph. A node writes exactly one thing and may read any
@@ -332,6 +338,38 @@ struct ComputeStep {
 absl::StatusOr<std::vector<ComputeStep>> SchedulePhases(
     const PeerOpGraph& graph, const PeerOpTiling& tiling,
     int64_t max_num_blocks);
+
+using PhasedKernelStep = std::variant<ComputeStep, BarrierStep>;
+
+// Full kernel plan: compute stages separated by barriers.
+// Example: 3 stages -> steps = [compute 0, barrier, compute 1, barrier,
+// compute 2].
+//  - steps alternate ComputeStep and BarrierStep, starting and ending with a
+//    ComputeStep.
+//  - grid_size is the largest num_blocks of any phase.
+struct PhasedKernelPlan {
+  std::vector<PhasedKernelStep> steps;
+  // Blocks to launch. Every barrier in `steps` was checked against it.
+  int64_t grid_size = 0;
+};
+
+// Options for BuildPhasedKernelPlan.
+struct PhasedKernelPlanOptions {
+  int32_t max_num_blocks = kMaxPeerOpBlocksPerGrid;
+};
+
+// Runs SchedulePhases, picks one barrier setting for the kernel, and
+// interleaves stages and barriers into a PhasedKernelPlan.
+// Example: 2 GPUs, boundary 0 needs pairwise and boundary 1 needs
+// producer-symmetric (both stride 4) -> both boundaries use
+// producer-symmetric, which also waits for the one GPU pairwise needs.
+//  - `graph` and `tiling` must come from BuildPeerOpGraph and TilePeerOpGraph.
+//  - Merges every edge's barrier into one setting used at every boundary
+//    (barriers of different kinds share one signal area today).
+//  - Passes on SchedulePhases and ResolveEdgeBarrier errors.
+absl::StatusOr<PhasedKernelPlan> BuildPhasedKernelPlan(
+    const PeerOpGraph& graph, const PeerOpTiling& tiling,
+    const PhasedKernelPlanOptions& options);
 
 }  // namespace xla::xtile
 

@@ -917,6 +917,60 @@ absl::Status AssignStageBlocks(const PeerOpTiling& tiling, int32_t world_size,
   return absl::OkStatus();
 }
 
+// Every boundary uses the same barrier setting, merged from all edges.
+// Example: 2 GPUs, boundary 0 needs pairwise and boundary 1 needs
+// producer-symmetric (both stride 4) -> both boundaries use
+// producer-symmetric, which also waits for the one GPU pairwise needs.
+//  - Needed because barriers of different kinds share one signal area today.
+absl::StatusOr<BarrierStep> ResolveKernelBarrier(
+    const PeerOpGraph& graph, const PeerOpTiling& tiling,
+    absl::Span<const ComputeStep> stages,
+    absl::Span<const size_t> phase_of_node, int64_t grid_size) {
+  std::optional<BarrierStep> resolved;
+  for (size_t e = 0; e < graph.edges.size(); ++e) {
+    const PeerOpEdge& edge = graph.edges[e];
+    const int32_t from_stage = graph.nodes[edge.from].stage;
+    const int32_t to_stage = graph.nodes[edge.to].stage;
+    ABSL_ASSIGN_OR_RETURN(
+        BarrierStep edge_barrier,
+        ResolveEdgeBarrier(
+            stages[from_stage].phases[phase_of_node[edge.from]].schedule,
+            stages[to_stage].phases[phase_of_node[edge.to]].schedule,
+            tiling.edge_needs[e], CompareTileOrder(graph, tiling, e),
+            graph.world_size, grid_size));
+    if (!resolved.has_value()) {
+      resolved = edge_barrier;
+      continue;
+    }
+    const BarrierStep previous = *resolved;
+    resolved = MergeEdgeBarriers(previous, edge_barrier);
+    CHECK(resolved.has_value())
+        << "edge " << e << " needs barrier mode "
+        << stringifyBarrierMode(edge_barrier.mode).str() << " stride "
+        << edge_barrier.signal_stride << ", which can't merge with mode "
+        << stringifyBarrierMode(previous.mode).str() << " stride "
+        << previous.signal_stride
+        << "; every sending stage should use the same signal stride";
+  }
+  CHECK(resolved.has_value()) << "peer-op graph has no edges";
+  return *resolved;
+}
+
+// Which phase each node is in, indexed by node id.
+// Example: stage 0 phases {node 0}, {node 1} -> phase_of_node = {0, 1, ...}.
+std::vector<size_t> PhaseOfNode(absl::Span<const ComputeStep> stages,
+                                size_t num_nodes) {
+  std::vector<size_t> phase_of_node(num_nodes, 0);
+  for (const ComputeStep& stage : stages) {
+    for (size_t p = 0; p < stage.phases.size(); ++p) {
+      for (int32_t id : stage.phases[p].node_ids) {
+        phase_of_node[id] = p;
+      }
+    }
+  }
+  return phase_of_node;
+}
+
 }  // namespace
 
 absl::StatusOr<std::vector<ComputeStep>> SchedulePhases(
@@ -935,6 +989,32 @@ absl::StatusOr<std::vector<ComputeStep>> SchedulePhases(
         AssignStageBlocks(tiling, graph.world_size, max_num_blocks, stage));
   }
   return stages;
+}
+
+absl::StatusOr<PhasedKernelPlan> BuildPhasedKernelPlan(
+    const PeerOpGraph& graph, const PeerOpTiling& tiling,
+    const PhasedKernelPlanOptions& options) {
+  ABSL_ASSIGN_OR_RETURN(std::vector<ComputeStep> compute_steps,
+                   SchedulePhases(graph, tiling, options.max_num_blocks));
+  int64_t grid_size = 0;
+  for (const ComputeStep& stage : compute_steps) {
+    for (const ComputePhase& phase : stage.phases) {
+      grid_size = std::max<int64_t>(grid_size, phase.schedule.num_blocks);
+    }
+  }
+  const std::vector<size_t> phase_of_node =
+      PhaseOfNode(compute_steps, graph.nodes.size());
+  ABSL_ASSIGN_OR_RETURN(BarrierStep barrier,
+                   ResolveKernelBarrier(graph, tiling, compute_steps,
+                                        phase_of_node, grid_size));
+  PhasedKernelPlan plan{.grid_size = grid_size};
+  for (int32_t s = 0; s < graph.num_stages; ++s) {
+    plan.steps.push_back(std::move(compute_steps[s]));
+    if (s + 1 < graph.num_stages) {
+      plan.steps.push_back(barrier);
+    }
+  }
+  return plan;
 }
 
 }  // namespace xla::xtile
