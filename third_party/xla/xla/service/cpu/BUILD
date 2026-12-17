@@ -704,8 +704,8 @@ cc_library(
         "//xla/backends/cpu/codegen:target_machine_features",
         "//xla/backends/cpu/codegen:work_dimensions_util",
         "//xla/hlo/ir:hlo",
-        "//xla/hlo/transforms/expanders:scatter_simplifier",
         "//xla/hlo/transforms/expanders:scatter_utils",
+        "//xla/hlo/utils:hlo_invariants",
         "@com_google_absl//absl/log:check",
     ],
 )

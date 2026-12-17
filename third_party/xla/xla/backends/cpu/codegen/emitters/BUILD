@@ -61,7 +61,7 @@ cc_library(
         "//xla/hlo/analysis:interval",
         "//xla/hlo/analysis:symbolic_map",
         "//xla/hlo/ir:hlo",
-        "//xla/hlo/transforms/expanders:scatter_simplifier",
+        "//xla/hlo/utils:hlo_invariants",
         "//xla/runtime:work_dimensions",
         "//xla/runtime:work_group",
         "//xla/service:buffer_assignment",

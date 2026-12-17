@@ -18,7 +18,7 @@ limitations under the License.
 
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
-#include "xla/hlo/ir/hlo_instructions.h"
+#include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/transforms/expanders/op_expander_pass.h"
 
 namespace xla {
@@ -37,8 +37,6 @@ namespace xla {
 class GatherSimplifier : public OpExpanderPass {
  public:
   absl::string_view name() const override { return "gather_simplifier"; }
-
-  static bool IsSimplifiedGather(const HloGatherInstruction* gather);
 
  protected:
   bool InstructionMatchesPattern(HloInstruction* inst) override;

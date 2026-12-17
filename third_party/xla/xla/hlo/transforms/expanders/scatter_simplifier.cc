@@ -29,6 +29,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/transforms/call_inliner.h"
+#include "xla/hlo/utils/hlo_invariants.h"
 #include "xla/permutation_util.h"
 #include "xla/service/gather_scatter_utils.h"
 #include "xla/service/hlo_creation_utils.h"
@@ -260,24 +261,6 @@ absl::StatusOr<HloInstruction*> ScatterSimplifier::ExpandInstruction(
   // ShouldReorderOperandDims only allows non-variadic scatters, so the
   // result is a single array.
   return MaybeTranspose(result, operand_permutation_inverse);
-}
-
-bool ScatterSimplifier::IsSimplifiedScatter(
-    const HloScatterInstruction* scatter) {
-  const auto& dims = scatter->scatter_dimension_numbers();
-  bool standard_index_vector_dim =
-      dims.index_vector_dim() + 1 ==
-      scatter->scatter_indices()->shape().dimensions().size();
-  int64_t num_scatter_dims =
-      scatter->scatter_updates().front()->shape().dimensions().size() -
-      dims.update_window_dims().size();
-  bool first_dim_not_in_update_window_dims =
-      !absl::c_linear_search(dims.update_window_dims(), 0);
-  bool update_window_dims_sorted = absl::c_is_sorted(dims.update_window_dims());
-
-  return standard_index_vector_dim && num_scatter_dims == 1 &&
-         first_dim_not_in_update_window_dims && update_window_dims_sorted &&
-         dims.inserted_window_dims().empty();
 }
 
 int64_t ScatterSimplifier::WriteRunLength(
