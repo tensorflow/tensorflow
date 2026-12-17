@@ -22,8 +22,11 @@ limitations under the License.
 
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/synchronization/blocking_counter.h"
 #include "absl/synchronization/notification.h"
+#include "absl/time/clock.h"
 #include "absl/time/time.h"
+#include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/test.h"
 #include "tsl/profiler/lib/profiler_interface.h"
 #include "tsl/profiler/protobuf/xplane.pb.h"
@@ -492,6 +495,311 @@ TEST(ContinuousProfilerOrchestratorTest, StopDrainAccounting) {
   ASSERT_EQ(chunks.size(), 2);
   EXPECT_EQ(std::any_cast<int>(chunks[0]), 1);
   EXPECT_EQ(std::any_cast<int>(chunks[1]), 2);
+}
+
+TEST(ContinuousProfilerOrchestratorTest, ConsumeNowWhenNotRunningIsNoOp) {
+  auto mock_profiler = std::make_unique<MockProfiler>();
+  MockProfiler* mock = mock_profiler.get();
+  EXPECT_CALL(*mock, Consume()).Times(0);
+
+  ContinuousProfilerOrchestrator<ProfilerInterface> orchestrator(
+      std::move(mock_profiler));
+
+  EXPECT_OK(orchestrator.ConsumeNow());
+  EXPECT_TRUE(orchestrator.PopBuffer().empty());
+}
+
+TEST(ContinuousProfilerOrchestratorTest, ConsumeNowAfterStopIsNoOp) {
+  auto mock_profiler = std::make_unique<MockProfiler>();
+  MockProfiler* mock = mock_profiler.get();
+  EXPECT_CALL(*mock, Start()).WillOnce(Return(absl::OkStatus()));
+  EXPECT_CALL(*mock, Stop()).WillOnce(Return(absl::OkStatus()));
+
+  std::atomic<int> consume_count(0);
+  EXPECT_CALL(*mock, Consume())
+      .WillRepeatedly([&]() -> absl::StatusOr<ConsumeResult> {
+        return ConsumeResult{
+            .data = std::any(
+                consume_count.fetch_add(1, std::memory_order_relaxed) + 1),
+            .estimated_size_bytes = 1};
+      });
+
+  ContinuousProfilerOrchestrator<ProfilerInterface> orchestrator(
+      std::move(mock_profiler));
+  ASSERT_OK(orchestrator.Start());
+  ASSERT_OK(orchestrator.Stop());
+  orchestrator.PopBuffer();
+  const int count_after_stop = consume_count.load(std::memory_order_relaxed);
+
+  EXPECT_OK(orchestrator.ConsumeNow());
+  EXPECT_EQ(consume_count.load(std::memory_order_relaxed), count_after_stop);
+  EXPECT_TRUE(orchestrator.PopBuffer().empty());
+}
+
+TEST(ContinuousProfilerOrchestratorTest, ConsumeNowBuffersChunkSynchronously) {
+  auto mock_profiler = std::make_unique<MockProfiler>();
+  MockProfiler* mock = mock_profiler.get();
+  EXPECT_CALL(*mock, Start()).WillOnce(Return(absl::OkStatus()));
+  EXPECT_CALL(*mock, Stop()).WillOnce(Return(absl::OkStatus()));
+
+  absl::Notification first_consumed;
+  std::atomic<int> consume_count(0);
+  EXPECT_CALL(*mock, Consume())
+      .WillRepeatedly([&]() -> absl::StatusOr<ConsumeResult> {
+        int count = consume_count.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (!first_consumed.HasBeenNotified()) first_consumed.Notify();
+        return ConsumeResult{.data = std::any(count),
+                             .estimated_size_bytes = 1};
+      });
+
+  ContinuousProfilerOrchestrator<ProfilerInterface> orchestrator(
+      std::move(mock_profiler));
+  ASSERT_OK(orchestrator.Start());
+  // Drain whatever the background thread has buffered so far.
+  first_consumed.WaitForNotification();
+  orchestrator.PopBuffer();
+
+  const int before = consume_count.load(std::memory_order_relaxed);
+  ASSERT_OK(orchestrator.ConsumeNow());
+  const int after = consume_count.load(std::memory_order_relaxed);
+  ASSERT_GT(after, before);
+
+  // The chunk consumed by ConsumeNow() is available right away, without
+  // waiting for the next background poll.
+  std::vector<std::any> chunks = orchestrator.PopBuffer();
+  ASSERT_FALSE(chunks.empty());
+  bool found = false;
+  for (const std::any& chunk : chunks) {
+    int value = std::any_cast<int>(chunk);
+    if (value > before && value <= after) found = true;
+  }
+  EXPECT_TRUE(found);
+
+  ASSERT_OK(orchestrator.Stop());
+}
+
+TEST(ContinuousProfilerOrchestratorTest, ConsumeNowPropagatesConsumeErrors) {
+  auto mock_profiler = std::make_unique<MockProfiler>();
+  MockProfiler* mock = mock_profiler.get();
+  EXPECT_CALL(*mock, Start()).WillOnce(Return(absl::OkStatus()));
+  EXPECT_CALL(*mock, Stop()).WillOnce(Return(absl::OkStatus()));
+  EXPECT_CALL(*mock, Consume())
+      .WillRepeatedly(Return(absl::InternalError("consume failed")));
+
+  ContinuousProfilerOrchestrator<ProfilerInterface> orchestrator(
+      std::move(mock_profiler));
+  ASSERT_OK(orchestrator.Start());
+  EXPECT_EQ(orchestrator.ConsumeNow().code(), absl::StatusCode::kInternal);
+  EXPECT_TRUE(orchestrator.PopBuffer().empty());
+  EXPECT_OK(orchestrator.Stop());
+}
+
+TEST(ContinuousProfilerOrchestratorTest, ConsumeNowIgnoresUnimplemented) {
+  auto mock_profiler = std::make_unique<MockProfiler>();
+  MockProfiler* mock = mock_profiler.get();
+  EXPECT_CALL(*mock, Start()).WillOnce(Return(absl::OkStatus()));
+  EXPECT_CALL(*mock, Stop()).WillOnce(Return(absl::OkStatus()));
+  EXPECT_CALL(*mock, Consume())
+      .WillRepeatedly(Return(absl::UnimplementedError("no consume")));
+
+  ContinuousProfilerOrchestrator<ProfilerInterface> orchestrator(
+      std::move(mock_profiler));
+  ASSERT_OK(orchestrator.Start());
+  EXPECT_OK(orchestrator.ConsumeNow());
+  EXPECT_TRUE(orchestrator.PopBuffer().empty());
+  ASSERT_OK(orchestrator.Stop());
+}
+
+TEST(ContinuousProfilerOrchestratorTest, ConsumeIsNeverCalledConcurrently) {
+  auto mock_profiler = std::make_unique<MockProfiler>();
+  MockProfiler* mock = mock_profiler.get();
+  EXPECT_CALL(*mock, Start()).WillOnce(Return(absl::OkStatus()));
+  EXPECT_CALL(*mock, Stop()).WillOnce(Return(absl::OkStatus()));
+
+  std::atomic<int> in_flight(0);
+  std::atomic<int> max_in_flight(0);
+  std::atomic<int> consume_count(0);
+  EXPECT_CALL(*mock, Consume())
+      .WillRepeatedly([&]() -> absl::StatusOr<ConsumeResult> {
+        int now = in_flight.fetch_add(1, std::memory_order_relaxed) + 1;
+        int prev_max = max_in_flight.load(std::memory_order_relaxed);
+        while (now > prev_max &&
+               !max_in_flight.compare_exchange_weak(
+                   prev_max, now, std::memory_order_relaxed)) {
+        }
+        absl::SleepFor(absl::Microseconds(100));
+        in_flight.fetch_sub(1, std::memory_order_relaxed);
+        return ConsumeResult{
+            .data = std::any(
+                consume_count.fetch_add(1, std::memory_order_relaxed) + 1),
+            .estimated_size_bytes = 1};
+      });
+
+  ContinuousProfilerOrchestrator<ProfilerInterface> orchestrator(
+      std::move(mock_profiler));
+  ASSERT_OK(orchestrator.Start());
+  {
+    std::vector<std::unique_ptr<tsl::Thread>> threads;
+    for (int t = 0; t < 4; ++t) {
+      threads.emplace_back(tsl::Env::Default()->StartThread(
+          tsl::ThreadOptions{}, "ConsumeNowTest", [&orchestrator]() {
+            for (int i = 0; i < 50; ++i) {
+              orchestrator.ConsumeNow().IgnoreError();
+              orchestrator.PopBuffer();
+            }
+          }));
+    }
+  }  // Joins the threads.
+  ASSERT_OK(orchestrator.Stop());
+
+  // Concurrent ConsumeNow() calls may be coalesced, so there can be fewer
+  // Consume() calls than ConsumeNow() calls.
+  EXPECT_GT(consume_count.load(std::memory_order_relaxed), 0);
+  EXPECT_EQ(max_in_flight.load(std::memory_order_relaxed), 1);
+}
+
+TEST(ContinuousProfilerOrchestratorTest, ConcurrentConsumeNowCallsCoalesce) {
+  auto mock_profiler = std::make_unique<MockProfiler>();
+  MockProfiler* mock = mock_profiler.get();
+  EXPECT_CALL(*mock, Start()).WillOnce(Return(absl::OkStatus()));
+  EXPECT_CALL(*mock, Stop()).WillOnce(Return(absl::OkStatus()));
+
+  // The first (background) Consume() blocks until released, so that both
+  // ConsumeNow() callers below enter while it is in flight.
+  absl::Notification first_consume_started;
+  absl::Notification release_first_consume;
+  std::atomic<int> consume_count(0);
+  EXPECT_CALL(*mock, Consume())
+      .WillRepeatedly([&]() -> absl::StatusOr<ConsumeResult> {
+        int count = consume_count.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (count == 1) {
+          first_consume_started.Notify();
+          release_first_consume.WaitForNotification();
+        }
+        return ConsumeResult{.data = std::any(count),
+                             .estimated_size_bytes = 1};
+      });
+
+  ContinuousProfilerOrchestrator<ProfilerInterface> orchestrator(
+      std::move(mock_profiler));
+  ASSERT_OK(orchestrator.Start());
+  first_consume_started.WaitForNotification();
+  absl::BlockingCounter entering(2);
+  {
+    std::vector<std::unique_ptr<tsl::Thread>> threads;
+    for (int t = 0; t < 2; ++t) {
+      threads.emplace_back(tsl::Env::Default()->StartThread(
+          tsl::ThreadOptions{}, "ConsumeNowCoalesceTest",
+          [&orchestrator, &entering]() {
+            entering.DecrementCount();
+            EXPECT_OK(orchestrator.ConsumeNow());
+          }));
+    }
+    // Both callers are about to enter ConsumeNow(); give them a moment to
+    // block on the in-flight background Consume().
+    entering.Wait();
+    absl::SleepFor(absl::Milliseconds(50));
+    release_first_consume.Notify();
+  }  // Joins the threads.
+
+  // One background Consume() plus a single Consume() shared by both callers.
+  EXPECT_EQ(consume_count.load(std::memory_order_relaxed), 2);
+  std::vector<std::any> chunks = orchestrator.PopBuffer();
+  ASSERT_EQ(chunks.size(), 2);
+  EXPECT_EQ(std::any_cast<int>(chunks[0]), 1);
+  EXPECT_EQ(std::any_cast<int>(chunks[1]), 2);
+  ASSERT_OK(orchestrator.Stop());
+}
+
+TEST(ContinuousProfilerOrchestratorTest,
+     CoalescedConsumeNowReturnsSharedError) {
+  auto mock_profiler = std::make_unique<MockProfiler>();
+  MockProfiler* mock = mock_profiler.get();
+  EXPECT_CALL(*mock, Start()).WillOnce(Return(absl::OkStatus()));
+  EXPECT_CALL(*mock, Stop()).WillOnce(Return(absl::OkStatus()));
+
+  // The first (background) Consume() blocks until released and succeeds; all
+  // later Consume() calls fail.
+  absl::Notification first_consume_started;
+  absl::Notification release_first_consume;
+  std::atomic<int> consume_count(0);
+  EXPECT_CALL(*mock, Consume())
+      .WillRepeatedly([&]() -> absl::StatusOr<ConsumeResult> {
+        int count = consume_count.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (count == 1) {
+          first_consume_started.Notify();
+          release_first_consume.WaitForNotification();
+          return ConsumeResult{.data = std::any(count),
+                               .estimated_size_bytes = 1};
+        }
+        return absl::InternalError("consume failed");
+      });
+
+  ContinuousProfilerOrchestrator<ProfilerInterface> orchestrator(
+      std::move(mock_profiler));
+  ASSERT_OK(orchestrator.Start());
+  first_consume_started.WaitForNotification();
+  absl::BlockingCounter entering(2);
+  {
+    std::vector<std::unique_ptr<tsl::Thread>> threads;
+    for (int t = 0; t < 2; ++t) {
+      threads.emplace_back(tsl::Env::Default()->StartThread(
+          tsl::ThreadOptions{}, "ConsumeNowCoalesceErrorTest",
+          [&orchestrator, &entering]() {
+            entering.DecrementCount();
+            // Both the caller that ran Consume() and the coalesced caller see
+            // the failure.
+            EXPECT_EQ(orchestrator.ConsumeNow().code(),
+                      absl::StatusCode::kInternal);
+          }));
+    }
+    // Both callers are about to enter ConsumeNow(); give them a moment to
+    // block on the in-flight background Consume().
+    entering.Wait();
+    absl::SleepFor(absl::Milliseconds(50));
+    release_first_consume.Notify();
+  }  // Joins the threads.
+
+  EXPECT_EQ(consume_count.load(std::memory_order_relaxed), 2);
+  EXPECT_OK(orchestrator.Stop());
+}
+
+TEST(ContinuousProfilerOrchestratorTest, TracksLastSuccessfulConsumeTime) {
+  auto mock_profiler = std::make_unique<MockProfiler>();
+  MockProfiler* mock = mock_profiler.get();
+  EXPECT_CALL(*mock, Start()).WillOnce(Return(absl::OkStatus()));
+  EXPECT_CALL(*mock, Stop()).WillOnce(Return(absl::OkStatus()));
+  absl::Notification first_consumed;
+  std::atomic<bool> fail(false);
+  EXPECT_CALL(*mock, Consume())
+      .WillRepeatedly([&]() -> absl::StatusOr<ConsumeResult> {
+        if (!first_consumed.HasBeenNotified()) first_consumed.Notify();
+        if (fail.load(std::memory_order_relaxed)) {
+          return absl::InternalError("consume failed");
+        }
+        return ConsumeResult{.data = std::any(1), .estimated_size_bytes = 1};
+      });
+
+  ContinuousProfilerOrchestrator<ProfilerInterface> orchestrator(
+      std::move(mock_profiler));
+  EXPECT_EQ(orchestrator.last_successful_consume_time_ns(), 0);
+  ASSERT_OK(orchestrator.Start());
+  first_consumed.WaitForNotification();
+
+  const int64_t before_ns = absl::GetCurrentTimeNanos();
+  ASSERT_OK(orchestrator.ConsumeNow());
+  const int64_t success_ns = orchestrator.last_successful_consume_time_ns();
+  EXPECT_GE(success_ns, before_ns);
+
+  // A failed consume does not move it.
+  fail.store(true, std::memory_order_relaxed);
+  EXPECT_FALSE(orchestrator.ConsumeNow().ok());
+  EXPECT_EQ(orchestrator.last_successful_consume_time_ns(), success_ns);
+  // The drained buffer reports the same time.
+  EXPECT_EQ(
+      orchestrator.PopBufferWithTelemetry().last_successful_consume_time_ns,
+      success_ns);
+  EXPECT_OK(orchestrator.Stop());
 }
 
 }  // namespace
