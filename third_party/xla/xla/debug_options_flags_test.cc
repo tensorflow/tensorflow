@@ -248,33 +248,32 @@ TEST(DebugOptions, EnableNcclSymmetricBuffersForCollectives) {
               1);
 
   DebugOptions options = GetDebugOptionsFromProtoAndFlags(&empty_options);
-  ASSERT_EQ(options.xla_enable_nccl_symmetric_buffers_for_collectives_size(),
-            4);
+  ASSERT_EQ(options.xla_gpu_use_symmetric_memory_for_collectives_size(), 4);
 
   {
     const auto& filter =
-        options.xla_enable_nccl_symmetric_buffers_for_collectives(0);
+        options.xla_gpu_use_symmetric_memory_for_collectives(0);
     EXPECT_EQ(filter.collective(), DebugOptions::ALLREDUCE);
     EXPECT_EQ(filter.max_size_bytes(), 1024);
     EXPECT_EQ(filter.op_type(), xla::F32);
   }
   {
     const auto& filter =
-        options.xla_enable_nccl_symmetric_buffers_for_collectives(1);
+        options.xla_gpu_use_symmetric_memory_for_collectives(1);
     EXPECT_EQ(filter.collective(), DebugOptions::ALLGATHER);
     EXPECT_EQ(filter.max_size_bytes(), 2048);
     EXPECT_EQ(filter.op_type(), xla::S32);
   }
   {
     const auto& filter =
-        options.xla_enable_nccl_symmetric_buffers_for_collectives(2);
+        options.xla_gpu_use_symmetric_memory_for_collectives(2);
     EXPECT_EQ(filter.collective(), DebugOptions::REDUCESCATTER);
     EXPECT_FALSE(filter.has_max_size_bytes());
     EXPECT_FALSE(filter.has_op_type());
   }
   {
     const auto& filter =
-        options.xla_enable_nccl_symmetric_buffers_for_collectives(3);
+        options.xla_gpu_use_symmetric_memory_for_collectives(3);
     EXPECT_EQ(filter.collective(), DebugOptions::ALLCOLLECTIVES);
     EXPECT_FALSE(filter.has_max_size_bytes());
     EXPECT_FALSE(filter.has_op_type());
@@ -840,6 +839,16 @@ TEST(DebugOptions, ApplyLoadTimeDebugOptionsOverrides) {
             defaults.xla_gpu_executable_warn_stuck_timeout_seconds());
   EXPECT_EQ(target.xla_gpu_executable_terminate_timeout_seconds(),
             defaults.xla_gpu_executable_terminate_timeout_seconds());
+
+  // When target leaves `xla_gpu_experimental_nccl_window_symmetric` unset,
+  // defaults keep it unset while an explicit `false` at load time sets it.
+  DebugOptions unset_target = DefaultDebugOptionsIgnoringFlags();
+  EXPECT_FALSE(unset_target.has_xla_gpu_experimental_nccl_window_symmetric());
+  ApplyLoadTimeDebugOptionsOverrides(defaults, unset_target);
+  EXPECT_FALSE(unset_target.has_xla_gpu_experimental_nccl_window_symmetric());
+  ApplyLoadTimeDebugOptionsOverrides(disable_sticky, unset_target);
+  EXPECT_TRUE(unset_target.has_xla_gpu_experimental_nccl_window_symmetric());
+  EXPECT_FALSE(unset_target.xla_gpu_experimental_nccl_window_symmetric());
 }
 }  // namespace
 }  // namespace xla

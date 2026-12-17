@@ -3478,6 +3478,7 @@ cc_library(
         ":device_assignment",
         ":hlo_module_config",
         ":source_target_pairs",
+        "//xla:debug_options_flags",
         "//xla:shape_util",
         "//xla:side_effect_util",
         "//xla:status_macros",

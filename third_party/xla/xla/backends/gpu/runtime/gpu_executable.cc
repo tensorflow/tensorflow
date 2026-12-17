@@ -924,8 +924,16 @@ absl::Status GpuExecutable::ExecuteThunksImpl(
   int64_t p2p_max_nchannels = debug_options.xla_gpu_nccl_p2p_max_nchannels();
   bool use_highest_priority_for_async_stream =
       debug_options.xla_gpu_enable_highest_priority_async_stream();
-  bool nccl_window_symmetric =
-      debug_options.xla_gpu_experimental_nccl_window_symmetric();
+  // A symmetric window can hold default memory, where offsets differ by rank.
+  bool all_collectives_use_symmetric_memory =
+      // NOLINTNEXTLINE(clang-diagnostic-deprecated-declarations)
+      debug_options.xla_gpu_experimental_enable_nccl_symmetric_buffers() ||
+      absl::c_any_of(
+          SymmetricMemoryFilters(debug_options),
+          [](const DebugOptions::CollectiveFilter& filter) {
+            return filter.collective() == DebugOptions::ALLCOLLECTIVES &&
+                   !filter.has_max_size_bytes() && !filter.has_op_type();
+          });
 
   se::Stream* main_stream = run_options->stream();
   se::StreamExecutor* executor = main_stream->parent();
@@ -1113,8 +1121,14 @@ absl::Status GpuExecutable::ExecuteThunksImpl(
                    CollectiveParams::Create(
                        *run_options, communication_streams.streams,
                        LocalDeviceId(device_ordinal), collective_max_nchannels,
-                       p2p_max_nchannels, collective_use_minimal_resource,
-                       nccl_window_symmetric));
+                       p2p_max_nchannels, collective_use_minimal_resource));
+  // NCCL has known issues related to symmetric memory below 2.32.6.
+  collective_params.nccl_window_symmetric =
+      debug_options.has_xla_gpu_experimental_nccl_window_symmetric()
+          ? debug_options.xla_gpu_experimental_nccl_window_symmetric()
+          : all_collectives_use_symmetric_memory &&
+                collective_params.collectives->LinkedVersion() >= 23206 &&
+                collective_params.collectives->CompilerVersion() >= 23206;
   collective_params.cache_nccl_window_in_communicator =
       debug_options.xla_gpu_experimental_cache_nccl_window_in_communicator();
 

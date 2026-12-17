@@ -50,12 +50,15 @@ limitations under the License.
 #include "xla/autotune_results.pb.h"
 #include "xla/backends/gpu/core/autotuner/autotuner_cache.h"
 #include "xla/backends/gpu/core/metrics.h"
+#include "xla/backends/gpu/executable/gpu_executable.pb.h"
 #include "xla/backends/gpu/export_hlo.h"
 #include "xla/backends/gpu/ffi/ffi.h"
 #include "xla/backends/gpu/runtime/async_thunk.h"
+#include "xla/backends/gpu/runtime/collective_thunk.pb.h"
 #include "xla/backends/gpu/runtime/gpu_executable.h"
 #include "xla/backends/gpu/runtime/host_execute_thunk.h"
 #include "xla/backends/gpu/runtime/thunk.h"
+#include "xla/backends/gpu/runtime/thunk.pb.h"
 #include "xla/backends/gpu/runtime/thunk_executor.h"
 #include "xla/backends/gpu/tests/hlo_pjrt_gpu_test_base.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
@@ -5453,6 +5456,53 @@ ENTRY main {
                                      /*executor=*/nullptr, compile_options),
               absl_testing::StatusIs(absl::StatusCode::kInternal,
                                      HasSubstr("Fused computation shape")));
+}
+
+TEST_F(GpuCompilerTest, RunBackendConsolidatesSymmetricMemoryOptions) {
+  constexpr absl::string_view kHlo = R"hlo(
+    HloModule test, replica_count=2, is_scheduled=true
+
+    ENTRY main {
+      p = u32[2]{0} parameter(0)
+      ROOT permute = u32[2]{0} collective-permute(p), source_target_pairs={{0,1},{1,0}}
+    }
+  )hlo";
+  HloModuleConfig config = GetModuleConfigForTest(/*replica_count=*/2);
+  config.mutable_debug_options().set_xla_gpu_collective_permute_mode(
+      DebugOptions::COLLECTIVES_SYMMETRIC_MEMORY);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo, config));
+
+  Compiler::CompileOptions compile_options;
+  compile_options.gpu_topology =
+      GetSingleDeviceGpuTopology(/*platform_version=*/"", gpu_target_config());
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<Executable> executable,
+      compiler()->RunBackend(std::move(module), /*executor=*/nullptr,
+                             compile_options));
+  auto* gpu_exec = absl::down_cast<GpuExecutable*>(executable.get());
+  ASSERT_NE(gpu_exec, nullptr);
+  ASSERT_OK_AND_ASSIGN(GpuExecutableProto proto, gpu_exec->ToProto());
+  const CollectivePermuteThunkProto* permute_thunk = nullptr;
+  for (const ThunkProto& thunk : proto.thunks()) {
+    if (thunk.has_collective_permute_thunk()) {
+      permute_thunk = &thunk.collective_permute_thunk();
+      break;
+    }
+    if (thunk.has_async_start_thunk()) {
+      for (const ThunkProto& nested :
+           thunk.async_start_thunk().thunks().thunks()) {
+        if (nested.has_collective_permute_thunk()) {
+          permute_thunk = &nested.collective_permute_thunk();
+          break;
+        }
+      }
+    }
+  }
+  ASSERT_NE(permute_thunk, nullptr) << proto.ShortDebugString();
+  EXPECT_EQ(permute_thunk->collectives_mode(),
+            DebugOptions::COLLECTIVES_PRIVATE_MEMORY);
+  EXPECT_TRUE(permute_thunk->collective_config().use_symmetric_buffer());
 }
 
 }  // namespace

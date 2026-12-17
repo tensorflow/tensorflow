@@ -2446,9 +2446,39 @@ absl::Status GpuCompiler::OptimizeHloPostLayoutAssignment(
   return absl::OkStatus();
 }
 
+namespace {
+// Turns each symmetric mode option into the private mode and a list entry.
+void ConsolidateSymmetricMemoryOptions(DebugOptions& opts) {
+  auto consolidate_mode = [&](DebugOptions::CollectivesMode mode,
+                              void (DebugOptions::*set_mode)(
+                                  DebugOptions::CollectivesMode),
+                              DebugOptions::CollectiveOpType collective) {
+    // The symmetric mode runs one sided transfers, kept for backward
+    // compatibility of AOT executables. The private mode calls NCCL,
+    // and the added filter puts the collective on symmetric memory.
+    if (mode == DebugOptions::COLLECTIVES_SYMMETRIC_MEMORY) {
+      (opts.*set_mode)(DebugOptions::COLLECTIVES_PRIVATE_MEMORY);
+      opts.add_xla_gpu_use_symmetric_memory_for_collectives()->set_collective(
+          collective);
+    }
+  };
+  consolidate_mode(opts.xla_gpu_all_gather_mode(),
+                   &DebugOptions::set_xla_gpu_all_gather_mode,
+                   DebugOptions::ALLGATHER);
+  consolidate_mode(opts.xla_gpu_collective_permute_mode(),
+                   &DebugOptions::set_xla_gpu_collective_permute_mode,
+                   DebugOptions::COLLECTIVEPERMUTE);
+  consolidate_mode(opts.xla_gpu_ragged_all_to_all_mode(),
+                   &DebugOptions::set_xla_gpu_ragged_all_to_all_mode,
+                   DebugOptions::RAGGEDALLTOALL);
+}
+}  // namespace
+
 absl::StatusOr<std::unique_ptr<HloModule>> GpuCompiler::RunHloPasses(
     std::unique_ptr<HloModule> module, se::StreamExecutor* stream_exec,
     const CompileOptions& options) {
+  ConsolidateSymmetricMemoryOptions(
+      module->mutable_config().mutable_debug_options());
   const DebugOptions debug_opts = module->config().debug_options();
   ABSL_RETURN_IF_ERROR(LoadAutotuneResultsFromFile(debug_opts));
 
@@ -2962,6 +2992,8 @@ absl::StatusOr<std::unique_ptr<Executable>> GpuCompiler::RunBackend(
     }
   }
 
+  ConsolidateSymmetricMemoryOptions(
+      module->mutable_config().mutable_debug_options());
   const DebugOptions& debug_opts = module->config().debug_options();
   XLA_SCOPED_LOGGING_TIMER_IF(
       absl::StrCat("GpuCompiler::RunBackend for ", module->name()),
