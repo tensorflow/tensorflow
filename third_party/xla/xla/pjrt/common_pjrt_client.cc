@@ -4216,6 +4216,49 @@ absl::Span<int const> CommonPjRtLoadedExecutable::ParametersThatMayBeDonated()
   return parameters_that_may_be_donated_;
 }
 
+namespace {
+
+bool ArePrefixDynamicParameterLayoutsCompatible(const Shape& expected_shape,
+                                                const Shape& actual_shape) {
+  if (!expected_shape.IsArray() || !actual_shape.IsArray() ||
+      expected_shape.dimensions().size() != actual_shape.dimensions().size()) {
+    return false;
+  }
+  if (expected_shape.has_layout() != actual_shape.has_layout()) {
+    return false;
+  }
+  if (!expected_shape.has_layout()) {
+    return true;
+  }
+  const Layout& expected_layout = expected_shape.layout();
+  const Layout& actual_layout = actual_shape.layout();
+  const int64_t expected_prefix =
+      expected_layout.dynamic_shape_metadata_prefix_bytes();
+  const int64_t actual_prefix =
+      actual_layout.dynamic_shape_metadata_prefix_bytes();
+  if (expected_prefix == actual_prefix) {
+    return Layout::Equal().IgnoreTiles()(expected_layout, actual_layout);
+  }
+  // Static buffers are not sliced by `PrepareArguments`, so only unprefixed
+  // static buffers (`M(0)`) may feed prefixed dynamic parameters. Prefixed
+  // dynamic buffers may feed unprefixed parameters (`M(0)`, e.g.
+  // `PadRealToStatic`) because `PrepareArguments` strips the prefix.
+  const bool prefix_compatible =
+      actual_shape.is_static() ? (actual_prefix == 0) : (expected_prefix == 0);
+  if (!prefix_compatible) {
+    return false;
+  }
+  // Normalize the prefix on a local copy so `Layout::Equal` compares all other
+  // layout fields regardless of whether it checks prefix bytes.
+  Layout normalized_actual_layout = actual_layout;
+  normalized_actual_layout.set_dynamic_shape_metadata_prefix_bytes(
+      expected_prefix);
+  return Layout::Equal().IgnoreTiles()(expected_layout,
+                                       normalized_actual_layout);
+}
+
+}  // namespace
+
 absl::Status CommonPjRtLoadedExecutable::CheckBufferCompatibilities(
     const ExecuteOptions& options,
     absl::Span<const PjRtRawBufferRef> input_buffers,
@@ -4258,14 +4301,16 @@ absl::Status CommonPjRtLoadedExecutable::CheckBufferCompatibilities(
             actual_shape.dimensions().size());
       }
       // Layout check
-      if (!xla::LayoutUtil::LayoutsInShapesEqual(
-              expected_shape, actual_shape,
-              xla::Layout::Equal().IgnoreTiles())) {
+      if (!ArePrefixDynamicParameterLayoutsCompatible(expected_shape,
+                                                      actual_shape)) {
+        auto format_layout = [](const Shape& shape) {
+          return shape.has_layout() ? shape.layout().ToString() : "<no layout>";
+        };
         return error::RuntimeProgramInputMismatch(
             "Executable(%s) expected parameter %d to have layout %s but "
             "got buffer with layout %s",
-            name(), i, expected_shape.layout().ToString(),
-            actual_shape.layout().ToString());
+            name(), i, format_layout(expected_shape),
+            format_layout(actual_shape));
       }
       // Bounds check
       bool needs_runtime_bounds_check = false;
@@ -4309,6 +4354,7 @@ absl::Status CommonPjRtLoadedExecutable::CheckBufferCompatibilities(
       // shape whose prefix bytes are zero requires the framework to keep track
       // of and enforce the expected shape constraints.
       const bool dynamic_shape_checks_are_external =
+          !expected_shape.has_layout() ||
           expected_shape.layout().dynamic_shape_metadata_prefix_bytes() == 0;
       if (needs_runtime_bounds_check && !dynamic_shape_checks_are_external) {
         ABSL_ASSIGN_OR_RETURN(Shape actual_logical_shape,

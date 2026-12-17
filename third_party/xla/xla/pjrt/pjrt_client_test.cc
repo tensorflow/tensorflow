@@ -49,6 +49,7 @@ limitations under the License.
 #include "xla/future.h"
 #include "xla/hlo/builder/xla_builder.h"
 #include "xla/hlo/builder/xla_computation.h"
+#include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/parser/hlo_parser.h"
 #include "xla/hlo/testlib/test.h"
 #include "xla/layout.h"
@@ -65,6 +66,7 @@ limitations under the License.
 #include "xla/pjrt/pjrt_compiler.h"
 #include "xla/pjrt/pjrt_device_description.h"
 #include "xla/pjrt/pjrt_executable.h"
+#include "xla/pjrt/pjrt_layout.h"
 #include "xla/pjrt/strided_gather.h"
 #include "xla/pjrt/transpose.h"
 #include "xla/runtime/device_id.h"
@@ -2123,6 +2125,159 @@ INSTANTIATE_TEST_SUITE_P(
         PjRtClientSwapCrossMemorySliceTest::ParamType>& info) {
       return std::string(info.param.first) + "_to_" +
              std::string(info.param.second);
+    });
+
+struct PrefixDynamicLayoutTestCase {
+  std::string name;
+  bool expect_prefix_on_param;
+  Shape input_shape;
+  bool expect_ok;
+};
+
+Shape MakePrefixDynamicTestShape(bool dynamic_dim0, int64_t dim0,
+                                 absl::Span<const int64_t> minor_to_major,
+                                 int64_t prefix_bytes = 0,
+                                 std::optional<Tile> tile = std::nullopt) {
+  Shape s = ShapeUtil::MakeShapeWithDenseLayout(
+      F32, {dim0, 128}, minor_to_major,
+      tile ? std::vector<Tile>{*tile} : std::vector<Tile>{});
+  if (dynamic_dim0) {
+    s.set_dynamic_dimension(0, true);
+  }
+  if (prefix_bytes != 0) {
+    s.mutable_layout()->set_dynamic_shape_metadata_prefix_bytes(prefix_bytes);
+  }
+  return s;
+}
+
+class PrefixDynamicLayoutTest
+    : public ::testing::TestWithParam<PrefixDynamicLayoutTestCase> {};
+
+TEST_P(PrefixDynamicLayoutTest, Compatibility) {
+  const PrefixDynamicLayoutTestCase& test_case = GetParam();
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client, GetClient());
+  if (!IsTpuId(client->platform_id())) {
+    GTEST_SKIP() << "Requires TPU client for prefix dynamic shapes.";
+  }
+  ASSERT_FALSE(client->addressable_devices().empty());
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * memory_space,
+      client->addressable_devices()[0]->default_memory_space());
+
+  constexpr absl::string_view kPrefixedHlo = R"hlo(
+    HloModule dynamic_prefixed
+    ENTRY main {
+      p0 = f32[<=16,128]{1,0} parameter(0)
+      d0 = s32[] parameter(1)
+      ROOT out = s32[] add(d0, d0)
+    }
+  )hlo";
+  constexpr absl::string_view kUnprefixedPadRealToStaticHlo = R"hlo(
+    HloModule pad_real_to_static
+    ENTRY main {
+      p0 = f32[<=16,128]{1,0} parameter(0)
+      d0 = s32[] parameter(1)
+      d1 = s32[] constant(128)
+      padded = f32[16,128]{1,0} custom-call(p0, d0, d1),
+          custom_call_target="PadRealToStatic"
+      static_rows = s32[] constant(16)
+      ROOT out = f32[16,128]{1,0} set-dimension-size(padded, static_rows),
+          dimensions={0}
+    }
+  )hlo";
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> module,
+      ParseAndReturnUnverifiedModule(test_case.expect_prefix_on_param
+                                         ? kPrefixedHlo
+                                         : kUnprefixedPadRealToStaticHlo,
+                                     {}));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtLoadedExecutable> exec,
+                       client->CompileAndLoad(XlaComputation(module->ToProto()),
+                                              CompileOptions{}));
+  ASSERT_OK_AND_ASSIGN(std::vector<std::shared_ptr<const PjRtLayout>> layouts,
+                       exec->GetParameterLayouts());
+  ASSERT_EQ(layouts.size(), 2);
+  if (test_case.expect_prefix_on_param) {
+    ASSERT_GT(layouts[0]->xla_layout().dynamic_shape_metadata_prefix_bytes(),
+              0);
+  } else {
+    ASSERT_EQ(layouts[0]->xla_layout().dynamic_shape_metadata_prefix_bytes(),
+              0);
+  }
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> input_buf,
+      client->CreateUninitializedBuffer(test_case.input_shape, memory_space));
+  int32_t size_4 = 4;
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> size_4_buf,
+      client->BufferFromHostBuffer(
+          &size_4, S32, {}, /*byte_strides=*/std::nullopt,
+          PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall,
+          /*on_done_with_host_buffer=*/nullptr, memory_space,
+          /*device_layout=*/nullptr));
+
+  auto results =
+      exec->Execute({{input_buf.get(), size_4_buf.get()}}, ExecuteOptions{});
+  if (test_case.expect_ok) {
+    ASSERT_OK(results.status());
+    ASSERT_OK((*results)[0][0]->GetReadyFuture().Await());
+  } else {
+    EXPECT_THAT(results.status(),
+                ::absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                                         ::testing::HasSubstr("layout")));
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    PrefixDynamicLayout, PrefixDynamicLayoutTest,
+    ::testing::Values(
+        PrefixDynamicLayoutTestCase{
+            "MatchingPrefixedDynamic",
+            /*expect_prefix_on_param=*/true,
+            MakePrefixDynamicTestShape(/*dynamic_dim0=*/true, 16, {1, 0}),
+            /*expect_ok=*/true},
+        // Static M(0) with T(4,128) into M(1024) T(8,128) dynamic parameter
+        // covers both prefix compatibility and tile-ignoring equality.
+        PrefixDynamicLayoutTestCase{
+            "UnprefixedStaticForPrefixedDynamic",
+            /*expect_prefix_on_param=*/true,
+            MakePrefixDynamicTestShape(/*dynamic_dim0=*/false, 4, {1, 0}),
+            /*expect_ok=*/true},
+        // Prefixed dynamic buffer (bound 32 > 16) into M(0) PadRealToStatic
+        // parameter strips the prefix and keeps runtime bounds checks external.
+        PrefixDynamicLayoutTestCase{
+            "PrefixedDynamicForUnprefixedPadRealToStatic",
+            /*expect_prefix_on_param=*/false,
+            MakePrefixDynamicTestShape(/*dynamic_dim0=*/true, 32, {1, 0}),
+            /*expect_ok=*/true},
+        // Prefixed static buffers are not sliced by PrepareArguments.
+        PrefixDynamicLayoutTestCase{
+            "RejectsPrefixedStaticForUnprefixedDynamic",
+            /*expect_prefix_on_param=*/false,
+            MakePrefixDynamicTestShape(/*dynamic_dim0=*/false, 4, {1, 0}, 1024,
+                                       Tile({8, 128})),
+            /*expect_ok=*/false},
+        PrefixDynamicLayoutTestCase{
+            "RejectsMismatchedPrefixedStaticForPrefixedDynamic",
+            /*expect_prefix_on_param=*/true,
+            MakePrefixDynamicTestShape(/*dynamic_dim0=*/false, 4, {1, 0}, 512,
+                                       Tile({8, 128})),
+            /*expect_ok=*/false},
+        // Non-prefix layout mismatches are still rejected.
+        PrefixDynamicLayoutTestCase{
+            "RejectsMinorToMajorMismatchOnStaticInput",
+            /*expect_prefix_on_param=*/true,
+            MakePrefixDynamicTestShape(/*dynamic_dim0=*/false, 4, {0, 1}),
+            /*expect_ok=*/false},
+        PrefixDynamicLayoutTestCase{
+            "RejectsMinorToMajorMismatchOnDynamicInput",
+            /*expect_prefix_on_param=*/false,
+            MakePrefixDynamicTestShape(/*dynamic_dim0=*/true, 16, {0, 1}),
+            /*expect_ok=*/false}),
+    [](const ::testing::TestParamInfo<PrefixDynamicLayoutTestCase>& info) {
+      return info.param.name;
     });
 
 }  // namespace
