@@ -30,7 +30,7 @@ namespace xla::parallel {
 // module. Returns the pointer to the linked version of `root_computation`
 // in the `module`.
 absl::StatusOr<HloComputation* absl_nonnull> LinkComputationInto(
-    HloModule* module, const HloLinkingManifest& linking_manifest,
+    HloModule* absl_nonnull module, const HloLinkingManifest& linking_manifest,
     const HloComputation* absl_nonnull root_computation);
 
 // Create a new module by linking computations starting from `root_computation`.

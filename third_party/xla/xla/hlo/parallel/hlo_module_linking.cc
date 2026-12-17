@@ -54,8 +54,9 @@ struct TraversalState {
 // Helper class to encapsulate the state and logic of linking HLO computations.
 class HloLinker {
  public:
-  HloLinker(HloModule* module, const HloLinkingManifest& linking_manifest,
-            const HloComputation* root_computation)
+  HloLinker(HloModule* absl_nonnull module,
+            const HloLinkingManifest& linking_manifest,
+            const HloComputation* absl_nonnull root_computation)
       : module_(module),
         linking_manifest_(linking_manifest),
         root_computation_(root_computation),
@@ -175,9 +176,9 @@ class HloLinker {
     return linked_computation;
   }
 
-  HloModule* module_;
+  HloModule* absl_nonnull module_;
   const HloLinkingManifest& linking_manifest_;
-  const HloComputation* root_computation_;
+  const HloComputation* absl_nonnull root_computation_;
 
   // Cycle detection.
   absl::flat_hash_set<const HloComputation*> being_linked_;
@@ -189,6 +190,21 @@ class HloLinker {
 };
 }  // namespace
 
+absl::StatusOr<HloComputation* absl_nonnull> LinkComputationInto(
+    HloModule* absl_nonnull module, const HloLinkingManifest& linking_manifest,
+    const HloComputation* absl_nonnull root_computation) {
+  VLOG(6) << "Root computation: " << root_computation->name();
+  HloLinker linker(module, linking_manifest, root_computation);
+  ABSL_ASSIGN_OR_RETURN(HloComputation * linked_clone_ptr, linker.Link());
+
+  module->ReplaceEntryComputation(linked_clone_ptr);
+  module->mutable_config().SetComputationLayoutIfExists(
+      linked_clone_ptr->ComputeProgramShape());
+  xla::HloDCE dce_pass;
+  ABSL_RETURN_IF_ERROR(dce_pass.Run(module).status());
+  return linked_clone_ptr;
+}
+
 absl::StatusOr<std::unique_ptr<HloModule>> LinkComputation(
     const HloLinkingManifest& linking_manifest,
     const HloComputation* absl_nonnull root_computation) {
@@ -198,14 +214,9 @@ absl::StatusOr<std::unique_ptr<HloModule>> LinkComputation(
       std::make_unique<CompilationEnvironments>(
           *linking_manifest.compilation_environment));
 
-  HloLinker linker(linked_module.get(), linking_manifest, root_computation);
-  ABSL_ASSIGN_OR_RETURN(HloComputation * linked_clone_ptr, linker.Link());
-
-  linked_module->ReplaceEntryComputation(linked_clone_ptr);
-  linked_module->mutable_config().SetComputationLayoutIfExists(
-      linked_clone_ptr->ComputeProgramShape());
-  xla::HloDCE dce_pass;
-  ABSL_RETURN_IF_ERROR(dce_pass.Run(linked_module.get()).status());
+  ABSL_RETURN_IF_ERROR(LinkComputationInto(linked_module.get(), linking_manifest,
+                                      root_computation)
+                      .status());
 
   if (VLOG_IS_ON(6)) {
     for (const HloComputation* comp : linked_module->computations()) {
