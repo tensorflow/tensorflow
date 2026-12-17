@@ -13641,6 +13641,93 @@ TEST_P(SpmdPartitioningTest, DusOfSliceWithEnzymeOpt2) {
           op::Shape("f32[20,768,1528]")));
 }
 
+TEST_P(SpmdPartitioningTest, DusOfReversedSliceOfShardedSourceWithEnzymeOpt) {
+  absl::string_view hlo_string = R"hlo(
+  HloModule module
+
+  ENTRY entry {
+    %target = f32[8,8] parameter(0), sharding={devices=[4,1]<=[4]}
+    %source = f32[8,8] parameter(1), sharding={devices=[1,4]<=[4]}
+    %sliced = f32[4,8] slice(%source), slice={[0:4], [0:8]}, sharding={devices=[1,4]<=[4]}
+    %reversed = f32[4,8] reverse(%sliced), dimensions={1}, sharding={devices=[1,4]<=[4]}
+    %zero = s32[] constant(0)
+    ROOT %dus_out = f32[8,8] dynamic-update-slice(%target, %reversed, %zero, %zero), sharding={devices=[4,1]<=[4]}
+  }
+  )hlo";
+
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       PartitionComputation(hlo_string, /*num_devices=*/4,
+                                            SpmdPartitionerOptions(),
+                                            /*enable_enzyme_opt=*/true));
+
+  const HloComputation* entry = module->entry_computation();
+  // Local reverse directly on the sharded source parameter would omit reversing
+  // the shard order along dimension 1.
+  int64_t reverse_count = 0;
+  for (const HloInstruction* instruction : entry->instructions()) {
+    if (instruction->opcode() == HloOpcode::kReverse) {
+      ++reverse_count;
+      EXPECT_NE(instruction->operand(0)->opcode(), HloOpcode::kParameter);
+      EXPECT_THAT(instruction->operand(0),
+                  AnyOf(op::CollectivePermute(_), op::Shape("f32[4,8]"),
+                        op::Shape("f32[8,8]")));
+    }
+  }
+  EXPECT_EQ(reverse_count, 1);
+}
+
+TEST_P(SpmdPartitioningTest, DusOfReversedSliceOfUnshardedSourceWithEnzymeOpt) {
+  absl::string_view hlo_string = R"hlo(
+  HloModule module
+
+  ENTRY entry {
+    %target = f32[8,8] parameter(0), sharding={devices=[4,1]<=[4]}
+    %source = f32[8,8] parameter(1), sharding={devices=[4,1]<=[4]}
+    %sliced = f32[4,8] slice(%source), slice={[0:4], [0:8]}, sharding={devices=[4,1]<=[4]}
+    %reversed = f32[4,8] reverse(%sliced), dimensions={1}, sharding={devices=[4,1]<=[4]}
+    %zero = s32[] constant(0)
+    ROOT %dus_out = f32[8,8] dynamic-update-slice(%target, %reversed, %zero, %zero), sharding={devices=[4,1]<=[4]}
+  }
+  )hlo";
+
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       PartitionComputation(hlo_string, /*num_devices=*/4,
+                                            SpmdPartitionerOptions(),
+                                            /*enable_enzyme_opt=*/true));
+
+  const HloComputation* entry = module->entry_computation();
+  EXPECT_EQ(NumOfInstructions(entry, HloOpcode::kAllGather), 0);
+  EXPECT_EQ(NumOfInstructions(entry, HloOpcode::kAllToAll), 0);
+  EXPECT_EQ(NumOfInstructions(entry, HloOpcode::kCollectivePermute), 0);
+  EXPECT_THAT(entry->root_instruction(),
+              op::Select(_, op::Parameter(0), op::Reverse(op::Parameter(1))));
+}
+
+TEST_P(SpmdPartitioningTest,
+       DusOfDoubleReversedSliceOfShardedSourceWithEnzymeOpt) {
+  absl::string_view hlo_string = R"hlo(
+  HloModule module
+
+  ENTRY entry {
+    %target = f32[8,8] parameter(0), sharding={devices=[4,1]<=[4]}
+    %source = f32[8,8] parameter(1), sharding={devices=[1,4]<=[4]}
+    %sliced = f32[4,8] slice(%source), slice={[0:4], [0:8]}, sharding={devices=[1,4]<=[4]}
+    %rev_first = f32[4,8] reverse(%sliced), dimensions={1}, sharding={devices=[1,4]<=[4]}
+    %rev_second = f32[4,8] reverse(%rev_first), dimensions={1}, sharding={devices=[1,4]<=[4]}
+    %zero = s32[] constant(0)
+    ROOT %dus_out = f32[8,8] dynamic-update-slice(%target, %rev_second, %zero, %zero), sharding={devices=[4,1]<=[4]}
+  }
+  )hlo";
+
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       PartitionComputation(hlo_string, /*num_devices=*/4,
+                                            SpmdPartitionerOptions(),
+                                            /*enable_enzyme_opt=*/true));
+
+  const HloComputation* entry = module->entry_computation();
+  EXPECT_EQ(NumOfInstructions(entry, HloOpcode::kReverse), 0);
+}
+
 TEST_P(SpmdPartitioningTest, UnpartitionedGather) {
   absl::string_view hlo_string = R"(
 HloModule module

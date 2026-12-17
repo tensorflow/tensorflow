@@ -6520,11 +6520,17 @@ SpmdPartitioningVisitor::ProcessUpdatePieceExtractOperand(
 
       std::vector<int64_t> post_to_pre;
 
-      for (auto dim : reverse_dims) {
-        if (ShardCountAtDim(hlo->sharding(), dim) > 1) {
-          // TODO(wmoses): Add support slice of reversed shardable dimension.
-          slice_expand_eligible = false;
-          break;
+      if (!reverse_dims.empty()) {
+        const HloSharding& source_sharding =
+            GetPartitionedHlo(sd->source).sharding();
+        for (int64_t dim : reverse_dims) {
+          if (ShardCountAtDim(hlo->sharding(), dim) > 1 ||
+              (source_sharding.IsTiled() &&
+               ShardCountAtDim(source_sharding, dim) > 1)) {
+            // TODO(wmoses): Add support slice of reversed shardable dimension.
+            slice_expand_eligible = false;
+            break;
+          }
         }
       }
 
