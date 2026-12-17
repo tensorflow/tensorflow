@@ -116,11 +116,31 @@ class TracebackUtilsTest(test.TestCase):
     self.assert_trace_line_count(fn, count=30, filtering_enabled=False)
 
 
+class RegisteredValueForTest:
+  pass
+
+
 class TracebackUtilsCallbackTest(test.TestCase):
+
+  _conversion_error_to_raise = NameError
+
+  @classmethod
+  def setUpClass(cls):
+    super().setUpClass()
+    cls._registered_calls = []
+
+    def converter(value, dtype=None, name=None, as_ref=False):
+      cls._registered_calls.append(value)
+      raise cls._conversion_error_to_raise(
+          'ordinary conversion callback failure')
+
+    tensor_conversion_registry.register_tensor_conversion_function(
+        RegisteredValueForTest, converter)
 
   def setUp(self):
     super().setUp()
     self._original_filtering = traceback_utils.is_traceback_filtering_enabled()
+    self._registered_calls.clear()
 
   def tearDown(self):
     if self._original_filtering:
@@ -140,23 +160,13 @@ class TracebackUtilsCallbackTest(test.TestCase):
         self.calls += 1
         raise error_type('ordinary conversion callback failure')
 
-    class RegisteredValue:
-      pass
-
-    registered_calls = []
-
-    def converter(value, dtype=None, name=None, as_ref=False):
-      registered_calls.append(value)
-      raise error_type('ordinary conversion callback failure')
-
-    tensor_conversion_registry.register_tensor_conversion_function(
-        RegisteredValue, converter)
+    self.__class__._conversion_error_to_raise = error_type
     protocol_value = ProtocolValue()
-    registered_value = RegisteredValue()
+    registered_value = RegisteredValueForTest()
     for value in (protocol_value, registered_value):
       with self.assertRaises(error_type):
         tensor_conversion.convert_to_tensor_v2_with_dispatch(value)
-    return [protocol_value.calls, len(registered_calls)]
+    return [protocol_value.calls, len(self._registered_calls)]
 
   def test_disabled_nameerror_calls_function_once(self):
     calls = []
