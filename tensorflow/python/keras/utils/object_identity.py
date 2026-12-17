@@ -165,11 +165,11 @@ class ObjectIdentityWeakKeyDictionary(ObjectIdentityDictionary):
     return len(list(self._storage))
 
   def __iter__(self):
-    keys = self._storage.keys()
+    keys = list(self._storage)
     for key in keys:
       unwrapped = key.unwrapped
       if unwrapped is None:
-        del self[key]
+        del self._storage[key]
       else:
         yield unwrapped
 

@@ -630,7 +630,9 @@ tf_py_strict_test(
     deps = [
         ":nest",
         ":object_identity",
+        "//tensorflow/python/keras/utils:object_identity",
         "//tensorflow/python/platform:client_testlib",
+        "@absl_py//absl/testing:parameterized",
     ],
 )
 

@@ -14,6 +14,12 @@
 # ==============================================================================
 """Unit tests for object_identity."""
 
+import gc
+import weakref
+
+from absl.testing import parameterized
+
+from tensorflow.python.keras.utils import object_identity as keras_identity
 from tensorflow.python.platform import test
 from tensorflow.python.util import nest
 from tensorflow.python.util import object_identity
@@ -95,6 +101,36 @@ class ObjectIdentitySetTest(test.TestCase):
     set1 = object_identity.ObjectIdentitySet([a, b])
     set1.clear()
     self.assertLen(set1, 0)
+
+
+class ObjectIdentityWeakKeyDictionaryTest(
+    test.TestCase, parameterized.TestCase):
+
+  @parameterized.named_parameters(
+      ('util', object_identity), ('keras', keras_identity))
+  def testCollectedKeysAreIgnoredDuringIteration(self, identity_module):
+
+    class Element(object):
+      pass
+
+    mapping = identity_module.ObjectIdentityWeakKeyDictionary()
+    collected = Element()
+    live = Element()
+    mapping[collected] = 'collected'
+    mapping[live] = 'live'
+    collected_ref = weakref.ref(collected)
+    del collected
+    gc.collect()
+    self.assertIsNone(collected_ref())
+
+    try:
+      items = list(mapping.items())
+    except KeyError as error:
+      self.fail(
+          'Iterating a collected weak key raised KeyError: %s' % error)
+    self.assertEqual(
+        ([(key is live, value) for key, value in items], len(mapping)),
+        ([(True, 'live')], 1))
 
 
 if __name__ == '__main__':
