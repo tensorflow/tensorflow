@@ -32,7 +32,8 @@ using ::testing::ElementsAreArray;
 class StablehloGatherOpModel : public SingleOpModel {
  public:
   StablehloGatherOpModel(const TensorData& input, const TensorData& indices,
-                         const TfLiteStablehloGatherParams& params) {
+                         const TfLiteStablehloGatherParams& params,
+                         bool allocate_and_delegate = true) {
     input_ = AddInput(input);
     indices_ = AddInput(indices);
     output_ = AddOutput(TensorData(input.type, {2, 3, 2, 2}));
@@ -56,7 +57,9 @@ class StablehloGatherOpModel : public SingleOpModel {
                             params.slice_sizes + params.num_slice_sizes)),
             params.indices_are_sorted)
             .Union());
-    BuildInterpreter({GetShape(input_), GetShape(indices_)});
+    BuildInterpreter({GetShape(input_), GetShape(indices_)},
+                     /*num_threads=*/-1, /*allow_fp32_relax_to_fp16=*/false,
+                     /*apply_delegate=*/true, allocate_and_delegate);
   }
 
   template <typename T>
@@ -179,6 +182,49 @@ TEST(StablehloScatterOpTest, WorksWithDynamicShapes) {
                                         13, 14, 15, 16, 9,  10, 11, 12,
                                         11, 12, 13, 14, 17, 18, 19, 20};
   EXPECT_THAT(model.GetOutput<float>(), ElementsAreArray(expected_values));
+}
+
+// The gather dimension attributes come from the model file and are used as
+// dimension indices while the result shape is computed, so Prepare() has to
+// range check them.
+TEST(StablehloGatherOpTest, RejectsOutOfRangeCollapsedSliceDims) {
+  TfLiteStablehloGatherParams params = {
+      {2, 3},     // offset_dims
+      2,          // num_offset_dims;
+      {7},        // collapsed_slice_dims
+      1,          // num_collapsed_slice_dims;
+      {1, 0},     // start_index_map
+      2,          // num_start_index_map;
+      2,          // index_vector_dim;
+      {1, 2, 2},  // slice_sizes
+      3,          // num_slice_sizes;
+      false       // indices_are_sorted;
+  };
+  StablehloGatherOpModel model({TensorType_FLOAT32, {3, 4, 2}},
+                               {TensorType_INT64, {2, 3, 2}}, params,
+                               /*allocate_and_delegate=*/false);
+
+  EXPECT_EQ(model.AllocateTensors(), kTfLiteError);
+}
+
+TEST(StablehloGatherOpTest, RejectsOutOfRangeOffsetDims) {
+  TfLiteStablehloGatherParams params = {
+      {2, 9},     // offset_dims
+      2,          // num_offset_dims;
+      {0},        // collapsed_slice_dims
+      1,          // num_collapsed_slice_dims;
+      {1, 0},     // start_index_map
+      2,          // num_start_index_map;
+      2,          // index_vector_dim;
+      {1, 2, 2},  // slice_sizes
+      3,          // num_slice_sizes;
+      false       // indices_are_sorted;
+  };
+  StablehloGatherOpModel model({TensorType_FLOAT32, {3, 4, 2}},
+                               {TensorType_INT64, {2, 3, 2}}, params,
+                               /*allocate_and_delegate=*/false);
+
+  EXPECT_EQ(model.AllocateTensors(), kTfLiteError);
 }
 
 }  // namespace

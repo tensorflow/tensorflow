@@ -306,7 +306,44 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
   TF_LITE_ENSURE(context,
                  data->num_collapsed_slice_dims <= data->num_slice_sizes);
   TF_LITE_ENSURE(context, data->num_offset_dims <= output->dims->size);
+  TF_LITE_ENSURE(context, data->index_vector_dim >= 0);
   TF_LITE_ENSURE(context, data->index_vector_dim <= start_indices->dims->size);
+
+  // The checks above only cover how many entries each attribute has. The
+  // entries themselves are dimension indices and slice extents that
+  // GetResultShape() and the Eval helpers use without further checking, so
+  // validate them against the ranks and shapes they index. The stablehlo spec
+  // also requires both dimension lists to be sorted and unique.
+  int64_t previous_dim = -1;
+  for (int i = 0; i < data->num_collapsed_slice_dims; ++i) {
+    TF_LITE_ENSURE(context, data->collapsed_slice_dims[i] > previous_dim);
+    TF_LITE_ENSURE(context,
+                   data->collapsed_slice_dims[i] < data->num_slice_sizes);
+    previous_dim = data->collapsed_slice_dims[i];
+  }
+  TF_LITE_ENSURE_EQ(context, data->num_offset_dims,
+                    data->num_slice_sizes - data->num_collapsed_slice_dims);
+  previous_dim = -1;
+  for (int i = 0; i < data->num_offset_dims; ++i) {
+    TF_LITE_ENSURE(context, data->offset_dims[i] > previous_dim);
+    TF_LITE_ENSURE(context, data->offset_dims[i] < output->dims->size);
+    previous_dim = data->offset_dims[i];
+  }
+  for (int i = 0; i < data->num_slice_sizes; ++i) {
+    TF_LITE_ENSURE(context, data->slice_sizes[i] >= 0);
+    TF_LITE_ENSURE(context, data->slice_sizes[i] <= operand->dims->data[i]);
+  }
+  // Every result dimension that is not an offset dimension reads one
+  // start_indices dimension other than index_vector_dim.
+  const int num_batch_dims =
+      start_indices->dims->size -
+      (data->index_vector_dim < start_indices->dims->size ? 1 : 0);
+  TF_LITE_ENSURE_EQ(context, output->dims->size,
+                    data->num_offset_dims + num_batch_dims);
+  if (data->index_vector_dim < start_indices->dims->size) {
+    TF_LITE_ENSURE_EQ(context, data->num_start_index_map,
+                      start_indices->dims->data[data->index_vector_dim]);
+  }
 
   RuntimeShape start_indices_shape = GetTensorShape(start_indices);
 
