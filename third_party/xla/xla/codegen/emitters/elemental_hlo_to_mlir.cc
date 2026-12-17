@@ -81,8 +81,8 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
-#include "xla/hlo/transforms/simplifiers/gather_simplifier.h"
 #include "xla/hlo/translate/hlo_to_mhlo/hlo_utils.h"
+#include "xla/hlo/utils/hlo_invariants.h"
 #include "xla/mlir_hlo/mhlo/IR/hlo_ops.h"
 #include "xla/mlir_hlo/mhlo/transforms/map_mhlo_to_scalar_op.h"
 #include "xla/primitive_util.h"
@@ -442,7 +442,7 @@ absl::StatusOr<SmallVector<Value, 1>> EmitGather(
     const HloInstruction* instr, ValueRange indices,
     const OperandProvider& operand_provider, ImplicitLocOpBuilder& b) {
   const auto* gather = Cast<HloGatherInstruction>(instr);
-  CHECK(GatherSimplifier::IsSimplifiedGather(gather))
+  CHECK(IsSimplifiedGather(gather))
       << "Non-simplified HLO Gather is not supported.";
   auto row = indices[0];
   auto zero = ConstantIndexOp::create(b, 0);
