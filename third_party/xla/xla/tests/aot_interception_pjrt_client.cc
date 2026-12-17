@@ -35,8 +35,11 @@ limitations under the License.
 #include "riegeli/base/maker.h"
 #include "riegeli/bytes/string_reader.h"
 #include "riegeli/bytes/string_writer.h"
+#include "xla/backends/gpu/codegen/gpu_kernel_spec.pb.h"
+#include "xla/backends/gpu/core/launch_dimensions.pb.h"
 #include "xla/backends/gpu/executable/gpu_executable.pb.h"
 #include "xla/backends/gpu/runtime/collective_kernel_thunk.pb.h"
+#include "xla/backends/gpu/runtime/thunk.pb.h"
 #include "xla/debug_options_runtime_fields.h"
 #include "xla/hlo/builder/xla_computation.h"
 #include "xla/layout.h"
@@ -311,19 +314,28 @@ absl::Status AOTInterceptionPjrtClient::CompareGPUExecutables(
               "ptx"),
           stream_executor::KernelLoaderSpecProto::descriptor()->FindFieldByName(
               "cubin"),
-          // Opaque collective-kernel binary and its compiler-computed dynamic
-          // shared-memory size, same as the KernelLoaderSpecProto payloads
-          // above.
+          // Opaque collective-kernel binary and compiler-chosen dynamic
+          // shared-memory sizes across kernel, custom-kernel, and collective
+          // kernel thunks.
           gpu::CollectiveKernelThunkProto::descriptor()->FindFieldByName(
               "cubin"),
           gpu::CollectiveKernelThunkProto::descriptor()->FindFieldByName(
               "shmem_bytes"),
-          // Per-kernel launch and scratch-buffer settings chosen by the
+          gpu::KernelThunkProto::descriptor()->FindFieldByName("shmem_bytes"),
+          gpu::GpuKernelSpecProto::descriptor()->FindFieldByName(
+              "scratch_bytes"),
+          // Compiler-chosen grid/block launch dimensions across kernel,
+          // custom-kernel, and collective kernel thunks. Ignoring only these
+          // leaf fields keeps `cluster_dims` (which switches to cluster launch
+          // attributes) and any future LaunchDimensionsProto fields compared.
+          gpu::LaunchDimensionsProto::descriptor()->FindFieldByName(
+              "block_counts"),
+          gpu::LaunchDimensionsProto::descriptor()->FindFieldByName(
+              "thread_counts_per_block"),
+          // Per-kernel scratch-buffer and barrier settings chosen by the
           // compiler. Older runtimes already handle any value for these fields,
           // while mode switches and any newly added kernel_spec fields stay
           // compared.
-          gpu::CollectiveKernelThunkProto::descriptor()->FindFieldByName(
-              "launch_dimensions"),
           gpu::ScratchBufferSpecProto::descriptor()->FindFieldByName(
               "size_bytes"),
           gpu::CollectiveKernelSpecProto::descriptor()->FindFieldByName(

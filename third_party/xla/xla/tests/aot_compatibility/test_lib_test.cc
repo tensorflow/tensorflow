@@ -402,6 +402,78 @@ TEST(TestLibTest, CompareGPUExecutables_IgnoresCollectiveKernelCodegenParams) {
               fails_on("symmetric_memory_type"));
 }
 
+TEST(TestLibTest, CompareGPUExecutables_IgnoresKernelLaunchDimsAndShmem) {
+  const auto golden = ParseTextProtoOrDie<HumanReadableAotExecutable>(R"pb(
+    gpu_executable {
+      thunks {
+        kernel_thunk {
+          launch_dimensions {
+            block_counts { coordinates { x: 1 } }
+            thread_counts_per_block { coordinates { x: 1 } }
+            cluster_dims { coordinates { x: 2 } }
+          }
+          shmem_bytes: 0
+        }
+      }
+      thunks {
+        custom_kernel_thunk {
+          custom_kernel {
+            spec {
+              launch_dimensions {
+                block_counts { coordinates { x: 1 } }
+                thread_counts_per_block { coordinates { x: 1 } }
+              }
+              scratch_bytes: 0
+            }
+          }
+        }
+      }
+    }
+  )pb");
+  const auto fresh = ParseTextProtoOrDie<HumanReadableAotExecutable>(R"pb(
+    gpu_executable {
+      thunks {
+        kernel_thunk {
+          launch_dimensions {
+            block_counts { coordinates { x: 8 } }
+            thread_counts_per_block { coordinates { x: 32 } }
+            cluster_dims { coordinates { x: 2 } }
+          }
+          shmem_bytes: 4096
+        }
+      }
+      thunks {
+        custom_kernel_thunk {
+          custom_kernel {
+            spec {
+              launch_dimensions {
+                block_counts { coordinates { x: 16 } }
+                thread_counts_per_block { coordinates { x: 64 } }
+              }
+              scratch_bytes: 8192
+            }
+          }
+        }
+      }
+    }
+  )pb");
+  EXPECT_OK(AOTInterceptionPjrtClient::CompareGPUExecutables(fresh, golden));
+
+  const auto bad_cluster = ParseTextProtoOrDie<HumanReadableAotExecutable>(R"pb(
+    gpu_executable {
+      thunks {
+        kernel_thunk {
+          launch_dimensions { cluster_dims { coordinates { x: 4 } } }
+        }
+      }
+      thunks { custom_kernel_thunk { custom_kernel { spec {} } } }
+    }
+  )pb");
+  EXPECT_THAT(
+      AOTInterceptionPjrtClient::CompareGPUExecutables(bad_cluster, golden),
+      StatusIs(absl::StatusCode::kInternal, HasSubstr("cluster_dims")));
+}
+
 TEST(TestLibTest, CompareGPUExecutables_IgnoresHostSpecificHostExecuteFields) {
   constexpr absl::string_view kGolden = R"pb(
     gpu_executable {
