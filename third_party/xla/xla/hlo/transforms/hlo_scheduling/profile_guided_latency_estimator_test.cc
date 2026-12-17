@@ -35,6 +35,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_schedule.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
+#include "xla/hlo/transforms/hlo_scheduling/latency_estimator.h"
 #include "xla/hlo/transforms/hlo_scheduling/latency_hiding_scheduler.h"
 #include "tsl/platform/protobuf.h"
 #include "tsl/profiler/protobuf/profiled_instructions.pb.h"

@@ -154,6 +154,7 @@ cc_library(
         "//xla/backends/gpu/libraries/cublas:cublas_support_utils",
         "//xla/backends/gpu/libraries/cudnn:cudnn_support_utils",
         "//xla/hlo/ir:hlo",
+        "//xla/hlo/transforms/hlo_scheduling:latency_estimator",
         "//xla/hlo/transforms/hlo_scheduling:latency_hiding_scheduler",
         "//xla/hlo/transforms/hlo_scheduling:profile_guided_latency_estimator",
         "//xla/hlo/utils:hlo_query",
