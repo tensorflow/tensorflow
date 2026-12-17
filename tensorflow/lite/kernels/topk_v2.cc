@@ -221,17 +221,36 @@ class TopContainer {
   }
 };
 
+// Stores the indices of one row into an output tensor whose elements are either
+// int16 or int32. Callers have checked that the indices fit the output type.
+void StoreIndexes(const std::vector<int32>& indexes, bool int16_output,
+                  void* output_indexes, int offset) {
+  if (int16_output) {
+    std::transform(indexes.begin(), indexes.end(),
+                   static_cast<int16_t*>(output_indexes) + offset,
+                   [](int32 index) { return static_cast<int16_t>(index); });
+  } else {
+    std::copy(indexes.begin(), indexes.end(),
+              static_cast<int32*>(output_indexes) + offset);
+  }
+}
+
 // Mostly modeled on tensorflow/core/kernels/topk_op.cc for CPU.
-template <typename T, typename Tidx = int32>
-void TopK(int32 row_size, int32 num_rows, const T* data, int32 k,
-          Tidx* output_indexes, T* output_values) {
+//
+// The indices are always collected as int32 and narrowed when they are stored,
+// so that this is instantiated once per value type rather than once per value
+// type and output index type.
+template <typename T>
+void TopKWithInt32Container(int32 row_size, int32 num_rows, const T* data,
+                            int32 k, bool int16_output_indexes,
+                            void* output_indexes, T* output_values) {
   if (k <= 0) {
     // If k is 0 or negative, there are no top elements to find.
     // The output tensors should already be sized with the last dimension as 0
     // by the Prepare/ResizeOutput functions.
     return;
   }
-  TopContainer<T, Tidx> topc(k, row_size);
+  TopContainer<T, int32> topc(k, row_size);
   for (int row = 0; row < num_rows; ++row) {
     const T* values_row = data + row * row_size;
     topc.start_collecting(values_row);
@@ -240,14 +259,24 @@ void TopK(int32 row_size, int32 num_rows, const T* data, int32 k,
     }
 
     // Prepare output buffers.
-    Tidx* indexes_row = output_indexes + row * k;
     T* output_row = output_values + row * k;
     // We always assume that the output is sorted.
     const auto& top_k = topc.sorted_result();
-    std::copy(top_k.begin(), top_k.end(), indexes_row);
+    StoreIndexes(top_k, int16_output_indexes, output_indexes, row * k);
     std::transform(top_k.begin(), top_k.end(), output_row,
                    [values_row](const int32 loc) { return values_row[loc]; });
   }
+}
+
+template <typename T, typename Tidx = int32>
+void TopK(int32 row_size, int32 num_rows, const T* data, int32 k,
+          Tidx* output_indexes, T* output_values) {
+  static_assert(
+      sizeof(Tidx) == sizeof(int16_t) || sizeof(Tidx) == sizeof(int32),
+      "TOPK_V2 output indices are int16 or int32");
+  constexpr bool kInt16OutputIndexes = sizeof(Tidx) == sizeof(int16_t);
+  TopKWithInt32Container(row_size, num_rows, data, k, kInt16OutputIndexes,
+                         output_indexes, output_values);
 }
 
 }  // namespace

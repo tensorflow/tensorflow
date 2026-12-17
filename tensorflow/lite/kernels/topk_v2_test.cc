@@ -226,6 +226,34 @@ TEST(TopKV2OpEdgeTest, Int16TopKTypeWorks) {
   EXPECT_THAT(m.GetValues(), ElementsAreArray(ArrayFloatNear({3.0f, 2.0f})));
 }
 
+TEST(TopKV2OpEdgeTest, Int16OutputIndexesFloat) {
+  TopKV2OpModel<float> m(
+      2, {2, 4}, {-2.0, -3.0, -4.0, 0.2, 0.8, 0.1, -0.1, -0.8},
+      TestType::kDynamic, TensorType_INT32, TensorType_INT16);
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetInt16Indexes(), ElementsAreArray({3, 0, 0, 1}));
+  EXPECT_THAT(m.GetValues(),
+              ElementsAreArray(ArrayFloatNear({0.2, -2.0, 0.8, 0.1})));
+}
+
+TEST(TopKV2OpEdgeTest, Int16OutputIndexesWholeRowsInt8) {
+  TopKV2OpModel<int8_t> m(3, {2, 3}, {5, -7, 5, 1, 2, 3}, TestType::kConst,
+                          TensorType_INT32, TensorType_INT16);
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetInt16Indexes(), ElementsAreArray({0, 2, 1, 2, 1, 0}));
+  EXPECT_THAT(m.GetValues(), ElementsAreArray({5, 5, -7, 3, 2, 1}));
+}
+
+TEST(TopKV2OpEdgeTest, Int16OutputIndexAtTypeLimit) {
+  std::vector<float> input(32767, 0.0f);
+  input[32766] = 1.0f;
+  TopKV2OpModel<float> m(1, {1, 32767}, input, TestType::kDynamic,
+                         TensorType_INT32, TensorType_INT16);
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetInt16Indexes(), ElementsAreArray({32766}));
+  EXPECT_THAT(m.GetValues(), ElementsAreArray(ArrayFloatNear({1.0f})));
+}
+
 TEST(TopKV2OpEdgeTest, UnsupportedTopKTypeRejectedByPrepare) {
   TopKV2OpModel<float> m(1, {1, 3}, {1.0f, 3.0f, 2.0f}, TestType::kConst,
                          TensorType_INT64, TensorType_INT32,
