@@ -159,6 +159,8 @@ struct RocmTracerEvent {
   uint64_t end_time_ns = 0;
   uint32_t device_id = kInvalidDeviceId;
   uint64_t correlation_id = kInvalidCorrelationId;
+  // HIP API and marker events: the TSL thread id TraceMe uses for host lines.
+  // Kernel and memcpy events: the OS thread id; they are placed by stream_id.
   uint64_t thread_id = kInvalidThreadId;
   uint64_t stream_id = kInvalidStreamId;
   uint64_t queue_id = 0;  // HSA queue handle, preserved for debugging/rocprof

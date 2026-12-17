@@ -40,12 +40,15 @@ limitations under the License.
 #include "rocm/include/hip/hip_runtime.h"
 #include "rocm/include/rocprofiler-sdk-roctx/roctx.h"
 #include "rocm/include/rocprofiler-sdk/buffer.h"
+#include "rocm/include/rocprofiler-sdk/buffer_tracing.h"
 #include "rocm/include/rocprofiler-sdk/callback_tracing.h"
 #include "rocm/include/rocprofiler-sdk/context.h"
 #include "rocm/include/rocprofiler-sdk/fwd.h"
+#include "rocm/include/rocprofiler-sdk/hip/runtime_api_id.h"
 #include "rocm/include/rocprofiler-sdk/marker.h"
 #include "xla/backends/profiler/gpu/rocm_collector.h"
 #include "xla/backends/profiler/gpu/rocm_tracer_utils.h"
+#include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/env_time.h"
 #include "tsl/profiler/protobuf/xplane.pb.h"
 
@@ -53,10 +56,14 @@ namespace xla {
 namespace profiler {
 namespace {
 
+using ::testing::_;
 using ::testing::AllOf;
+using ::testing::Contains;
 using ::testing::Each;
+using ::testing::Field;
 using ::testing::IsEmpty;
 using ::testing::Not;
+using ::testing::Pair;
 using tsl::profiler::XSpace;
 
 // Minimal mock collector implementation based on RocmTraceCollectorImpl.
@@ -492,7 +499,8 @@ TEST(RocmTracerTest, MarkerCallbackPushPopEmitsRoctxRange) {
   EXPECT_EQ(e.name, label);
   EXPECT_TRUE(e.roctx_range.empty())
       << "marker events must not carry a roctx_range view";
-  EXPECT_EQ(e.thread_id, tid);
+  // The marking thread's TraceMe id, not the record's OS thread id.
+  EXPECT_EQ(e.thread_id, tsl::Env::Default()->GetCurrentThreadId());
   // GE, not GT: both timestamps come from rocprofiler_get_timestamp and a
   // zero-length range is legal, so strict inequality is a flake tail.
   EXPECT_GE(e.end_time_ns, e.start_time_ns);
@@ -526,7 +534,7 @@ TEST(RocmTracerTest, MarkerCallbackMarkEmitsInstantaneousEvent) {
   EXPECT_EQ(e.type, RocmTracerEventType::Generic);
   EXPECT_EQ(e.name, label);
   EXPECT_TRUE(e.roctx_range.empty());
-  EXPECT_EQ(e.thread_id, tid);
+  EXPECT_EQ(e.thread_id, tsl::Env::Default()->GetCurrentThreadId());
   EXPECT_EQ(e.start_time_ns, e.end_time_ns)
       << "roctxMarkA produces an instantaneous event (start == end)";
 }
@@ -1041,6 +1049,83 @@ TEST(RocmTracerTest, RowsAreNumberedByHipDevice) {
   }
   ASSERT_EQ(hipHostFree(host), hipSuccess);
   ASSERT_EQ(hipSetDevice(0), hipSuccess);
+}
+
+// Keeps each HIP API event, keyed by correlation id.
+class HipApiEventCollector : public EventCapturingCollector {
+ public:
+  void AddEvent(RocmTracerEvent&& event, bool) override {
+    if (event.domain != RocmTracerEventDomain::HIP_API) {
+      return;
+    }
+    absl::MutexLock lock(mu_);
+    events_[event.correlation_id] = std::move(event);
+  }
+
+  absl::flat_hash_map<uint64_t, RocmTracerEvent> events() {
+    absl::MutexLock lock(mu_);
+    return events_;
+  }
+
+ private:
+  absl::Mutex mu_;
+  absl::flat_hash_map<uint64_t, RocmTracerEvent> events_ ABSL_GUARDED_BY(mu_);
+};
+
+// XProf groups a HIP launch into a step only when it shares a host line with
+// the step's TraceMe, which is keyed by tsl::Env::GetCurrentThreadId().
+// rocprofiler stamps records with the OS thread id, which differs where TSL
+// hashes std::thread::id, so the test gives the record an OS id no thread has
+// and checks that the event takes the external correlation id instead.
+TEST(RocmTracerTest, HipApiEventTakesThreadIdFromExternalCorrelationId) {
+  RocmTracer& tracer = RocmTracer::GetRocmTracerSingleton();
+  ASSERT_TRUE(tracer.IsAvailable());
+  constexpr uint64_t kOsTid = uint64_t{1} << 40;  // Above Linux's pid_max.
+  constexpr uint64_t kTraceMeTid = kOsTid + 1;
+  constexpr uint64_t kCallId = uint64_t{1} << 62;
+  // A buffered HIP API record, as rocprofiler's callback thread delivers it.
+  // Its external correlation id is what the tracer's request callback returned
+  // on the calling thread.
+  rocprofiler_buffer_tracing_hip_api_record_t record{};
+  record.size = sizeof(record);
+  record.kind = ROCPROFILER_BUFFER_TRACING_HIP_RUNTIME_API;
+  record.operation = ROCPROFILER_HIP_RUNTIME_API_ID_hipLaunchKernel;
+  record.correlation_id.internal = kCallId;
+  record.correlation_id.external.value = kTraceMeTid;
+  record.thread_id = kOsTid;
+  rocprofiler_record_header_t header{};
+  header.category = ROCPROFILER_BUFFER_CATEGORY_TRACING;
+  header.kind = ROCPROFILER_BUFFER_TRACING_HIP_RUNTIME_API;
+  header.payload = &record;
+  rocprofiler_record_header_t* headers[] = {&header};
+
+  HipApiEventCollector collector;
+  ASSERT_OK(tracer.Enable(&collector));
+  tracer.TracingCallback(tracer.context_, tracer.buffer_, headers, 1,
+                         /*drop_count=*/0);
+  tracer.Disable();
+
+  EXPECT_THAT(
+      collector.events(),
+      Contains(Pair(kCallId, Field(&RocmTracerEvent::thread_id, kTraceMeTid))));
+}
+
+// rocprofiler stamps a real HIP call's record with what the tracer's external
+// correlation callback returned on the calling thread. In this build TSL's id
+// is the OS id, so this guards that HIP API calls are requested at all and get
+// the thread id: otherwise the external id would be 0 or a stream.
+TEST(RocmTracerTest, HipApiEventFromARealCallCarriesTheTraceMeId) {
+  RocmTracer& tracer = RocmTracer::GetRocmTracerSingleton();
+  ASSERT_TRUE(tracer.IsAvailable());
+  HipApiEventCollector collector;
+  ASSERT_OK(tracer.Enable(&collector));
+  EXPECT_EQ(hipDeviceSynchronize(), hipSuccess);
+  tracer.Disable();
+
+  EXPECT_THAT(
+      collector.events(),
+      Contains(Pair(_, Field(&RocmTracerEvent::thread_id,
+                             tsl::Env::Default()->GetCurrentThreadId()))));
 }
 
 }  // namespace

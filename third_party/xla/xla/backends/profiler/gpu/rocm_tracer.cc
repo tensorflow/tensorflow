@@ -55,6 +55,7 @@ limitations under the License.
 #include "rocm/include/rocprofiler-sdk/rocprofiler.h"
 #include "xla/backends/profiler/gpu/rocm_collector.h"
 #include "xla/backends/profiler/gpu/rocm_tracer_utils.h"
+#include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/errors.h"
 #include "xla/tsl/profiler/backends/cpu/annotation_stack.h"
 #include "tsl/platform/abi.h"
@@ -278,7 +279,8 @@ void RocmTracer::HipApiEvent(const rocprofiler_record_header_t* hdr,
       annotation_map()->LookUpRoctxRange(trace_event->correlation_id);
   trace_event->scope_range_id =
       annotation_map()->LookUpScopeRangeId(trace_event->correlation_id);
-  trace_event->thread_id = rec.thread_id;
+  // The calling thread's TraceMe id, set by external_correlation_callback().
+  trace_event->thread_id = rec.correlation_id.external.value;
   trace_event->stream_id = RocmTracerEvent::kInvalidStreamId;
   trace_event->kernel_info = KernelDetails{};
 
@@ -380,7 +382,7 @@ void RocmTracer::MemcpyEvent(const rocprofiler_record_header_t* hdr,
   trace_event->scope_range_id =
       annotation_map()->LookUpScopeRangeId(trace_event->correlation_id);
   trace_event->thread_id = rec.thread_id;
-  // HIP stream handle set by stream_external_correlation_callback().
+  // HIP stream handle set by external_correlation_callback().
   trace_event->stream_id = rec.correlation_id.external.value;
   trace_event->memcpy_info = MemcpyDetails{
       .num_bytes = rec.bytes,
@@ -416,7 +418,7 @@ void RocmTracer::KernelEvent(const rocprofiler_record_header_t* hdr,
   trace_event->scope_range_id =
       annotation_map()->LookUpScopeRangeId(trace_event->correlation_id);
   trace_event->thread_id = rec.thread_id;
-  // HIP stream handle set by stream_external_correlation_callback().
+  // HIP stream handle set by external_correlation_callback().
   trace_event->stream_id = rec.correlation_id.external.value;
   trace_event->queue_id = kinfo.queue_id.handle;
   trace_event->kernel_info = KernelDetails{
@@ -484,7 +486,9 @@ void RocmTracer::MarkerCallback(
   const auto* data =
       static_cast<const rocprofiler_callback_tracing_marker_api_data_t*>(
           record.payload);
-  const uint64_t tid = record.thread_id;
+  // Runs on the marking thread, so this is the id that thread's TraceMe and
+  // HIP API events use.
+  const uint64_t tid = tsl::Env::Default()->GetCurrentThreadId();
 
   if (record.operation == ROCPROFILER_MARKER_CORE_API_ID_roctxRangePushA &&
       record.phase == ROCPROFILER_CALLBACK_PHASE_ENTER) {
@@ -668,15 +672,23 @@ static void hip_stream_callback(rocprofiler_callback_tracing_record_t record,
   }
 }
 
-// External correlation ID request callback. Invoked by rocprofiler-SDK for
-// every kernel dispatch and memory copy to attach the current HIP stream_id.
-static int stream_external_correlation_callback(
+// External correlation ID request callback. rocprofiler-SDK invokes it on the
+// calling thread for every HIP API call, kernel dispatch and memory copy.
+// HIP API records get the thread's TraceMe id: TraceMe keys host lines by
+// tsl::Env::GetCurrentThreadId(), and XProf groups a HIP launch into a step
+// only when it shares the step's line, while the record's own thread_id is the
+// OS id. Kernel dispatches and memory copies get the current HIP stream_id.
+static int external_correlation_callback(
     rocprofiler_thread_id_t /*thread_id*/,
     rocprofiler_context_id_t /*context_id*/,
-    rocprofiler_external_correlation_id_request_kind_t /*kind*/,
+    rocprofiler_external_correlation_id_request_kind_t kind,
     rocprofiler_tracing_operation_t /*operation*/,
     uint64_t /*internal_corr_id_value*/,
     rocprofiler_user_data_t* external_corr_id_value, void* /*data*/) {
+  if (kind == ROCPROFILER_EXTERNAL_CORRELATION_REQUEST_HIP_RUNTIME_API) {
+    external_corr_id_value->value = tsl::Env::Default()->GetCurrentThreadId();
+    return 0;
+  }
   external_corr_id_value->value =
       tls_stream_stack.empty() ? 0 : tls_stream_stack.back();
   return 0;
@@ -740,17 +752,19 @@ absl::Status RocmTracer::InitProfiling(void* tool_data) {
           buffer_)));
 
   // Configure external correlation ID request service on the main context.
-  // This attaches the current HIP stream_id (from tls_stream_stack) to every
-  // kernel dispatch and memory copy record via correlation_id.external.value.
+  // This attaches the calling thread's TraceMe id to every HIP API record, and
+  // the current HIP stream_id (from tls_stream_stack) to every kernel dispatch
+  // and memory copy record, via correlation_id.external.value.
   {
     rocprofiler_external_correlation_id_request_kind_t kinds[] = {
+        ROCPROFILER_EXTERNAL_CORRELATION_REQUEST_HIP_RUNTIME_API,
         ROCPROFILER_EXTERNAL_CORRELATION_REQUEST_KERNEL_DISPATCH,
         ROCPROFILER_EXTERNAL_CORRELATION_REQUEST_MEMORY_COPY,
     };
     ABSL_RETURN_IF_ERROR(RocprofilerStatusToAbslStatus(
         rocprofiler_configure_external_correlation_id_request_service(
-            context_, kinds, std::size(kinds),
-            stream_external_correlation_callback, nullptr)));
+            context_, kinds, std::size(kinds), external_correlation_callback,
+            nullptr)));
   }
 
   // Create a dedicated context for HIP stream tracking callbacks.
