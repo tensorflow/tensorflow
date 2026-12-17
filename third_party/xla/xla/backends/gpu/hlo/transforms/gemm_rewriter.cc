@@ -1225,6 +1225,23 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
         return absl::OkStatus();
       }
     }
+    // Only match a GEMM whose epilogue can accept a matrix bias (`beta == 0`
+    // and DEFAULT/BIAS epilogue). Otherwise `m::AddAnyOrder` can bind to a
+    // left operand that already has `beta == 1` (e.g. `add(dV+dK, dQ)` in
+    // split-KV backward), bail inside `FuseMatrixBiasAdd`, and skip the
+    // symmetric `beta == 0` sibling (`dQ`).
+    auto can_fuse_matrix_bias = [](const HloInstruction* hlo) {
+      absl::StatusOr<GpuBackendConfig> gpu_cfg =
+          hlo->backend_config<GpuBackendConfig>();
+      if (!gpu_cfg.ok()) {
+        return false;
+      }
+      const GemmBackendConfig* gemm_cfg = GetGemmBackendConfig(*gpu_cfg);
+      return gemm_cfg != nullptr && gemm_cfg->beta() == 0 &&
+             (gemm_cfg->epilogue() == GemmBackendConfig::DEFAULT ||
+              gemm_cfg->epilogue() == GemmBackendConfig::BIAS);
+    };
+
     // Attempt to elide broadcast and fuse addition of a vector bias into
     // *batched* GEMM as a matrix bias addition using FuseMatrixBiasAdd.
     // add(bitcast(gemm(a, b)), broadcast(bias)) ->
@@ -1234,7 +1251,8 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
     if (Match(instr,
               m::AddAnyOrder(
                   m::Bitcast(CublasLtMatmulMaybeF8OrGrouped(&existing_gemm)
-                                 .WithOneUser())
+                                 .WithOneUser()
+                                 .WithPredicate(can_fuse_matrix_bias))
                       .WithOneUser(),
                   m::Broadcast(&bias, m::Op()).WithOneUser()))) {
       ABSL_ASSIGN_OR_RETURN(
@@ -1263,12 +1281,12 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
     // The last stage of the transform may fail (because of any of the checks in
     // FuseMatrixBiasAdd), but if so that's okay -- we'll have done a useless
     // transformation, but it doesn't hurt anything.
-    if (Match(
-            instr,
-            m::AddAnyOrder(
-                m::Bitcast(CublasLtMatmulMaybeF8(&existing_gemm).WithOneUser())
-                    .WithOneUser(),
-                m::Op(&bias).WithPredicate(is_not_broadcast)))) {
+    if (Match(instr, m::AddAnyOrder(
+                         m::Bitcast(CublasLtMatmulMaybeF8(&existing_gemm)
+                                        .WithOneUser()
+                                        .WithPredicate(can_fuse_matrix_bias))
+                             .WithOneUser(),
+                         m::Op(&bias).WithPredicate(is_not_broadcast)))) {
       HloInstruction* new_bitcast =
           MakeBitcastHlo(bias, existing_gemm->shape(), &bias->metadata());
       ABSL_ASSIGN_OR_RETURN(HloInstruction * new_add,
@@ -1287,8 +1305,12 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
     if (Match(instr,
               m::AddAnyOrder(
                   m::AnyOf<HloInstruction>(
-                      CublasLtMatmul(&existing_gemm).WithOneUser(),
-                      m::Convert(CublasLtMatmul(&existing_gemm).WithOneUser())
+                      CublasLtMatmul(&existing_gemm)
+                          .WithOneUser()
+                          .WithPredicate(can_fuse_matrix_bias),
+                      m::Convert(CublasLtMatmul(&existing_gemm)
+                                     .WithOneUser()
+                                     .WithPredicate(can_fuse_matrix_bias))
                           .WithOneUser()),
                   m::Op(&bias).WithPredicate(is_not_broadcast)))) {
       ABSL_ASSIGN_OR_RETURN(GpuBackendConfig gpu_backend_config,
@@ -1318,15 +1340,16 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
 
     HloInstruction* optional_bitcast_matrix = nullptr;
     HloInstruction* optional_slice_matrix = nullptr;
-    if (Match(instr,
-              m::AddAnyOrder(
-                  OptionalBitcast(&optional_bitcast_matrix,
-                                  OptionalSlice(&optional_slice_matrix,
-                                                CublasLtMatmulMaybeF8OrGrouped(
-                                                    &existing_gemm)
-                                                    .WithOneUser()))
-                      .WithOneUser(),
-                  m::Op(&bias).WithPredicate(is_not_broadcast)))) {
+    if (Match(instr, m::AddAnyOrder(
+                         OptionalBitcast(
+                             &optional_bitcast_matrix,
+                             OptionalSlice(
+                                 &optional_slice_matrix,
+                                 CublasLtMatmulMaybeF8OrGrouped(&existing_gemm)
+                                     .WithOneUser()
+                                     .WithPredicate(can_fuse_matrix_bias)))
+                             .WithOneUser(),
+                         m::Op(&bias).WithPredicate(is_not_broadcast)))) {
       // The matrix bias must not be FP8, see
       // https://docs.nvidia.com/cuda/cublas/index.html.
       if (!IsF8Type(bias)) {

@@ -589,6 +589,80 @@ ENTRY BF16GemmWithBias {
 )");
 }
 
+TEST_F(CublasLtGemmRewriteTest, SumOfThreeBf16DotsReusesBeta) {
+  const char* hlo_text = R"(
+HloModule test
+
+ENTRY SumOfThreeBf16Dots {
+  dq = bf16[16,16]{1,0} parameter(0)
+  wq = bf16[16,16]{1,0} parameter(1)
+  dk = bf16[16,8]{1,0} parameter(2)
+  wk = bf16[8,16]{1,0} parameter(3)
+  dv = bf16[16,8]{1,0} parameter(4)
+  wv = bf16[8,16]{1,0} parameter(5)
+  g_k = bf16[16,16]{1,0} dot(dk, wk), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  g_v = bf16[16,16]{1,0} dot(dv, wv), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  g_kv = bf16[16,16]{1,0} add(g_v, g_k)
+  g_q = bf16[16,16]{1,0} dot(dq, wq), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  ROOT out = bf16[16,16]{1,0} add(g_kv, g_q)
+}
+  )";
+
+  EXPECT_TRUE(RunAndCompare(hlo_text, ErrorSpec{2e-2, 2e-2}));
+
+  if (IsCuda() &&
+      !HasCudaComputeCapability(se::CudaComputeCapability::Ampere())) {
+    GTEST_SKIP() << "Pre-Ampere casts up bf16 to fp32";
+  }
+
+  MatchOptimizedHlo(hlo_text,
+                    R"(
+; CHECK-LABEL: ENTRY %SumOfThreeBf16Dots
+; CHECK:       "beta":0
+; CHECK:       "beta":1
+; CHECK:       "beta":1
+; CHECK-NOT:   add(
+)");
+}
+
+TEST_F(CublasLtGemmRewriteTest, SumOfThreeBitcastBf16DotsReusesBeta) {
+  const char* hlo_text = R"(
+HloModule test
+
+ENTRY SumOfThreeBitcastBf16Dots {
+  dq = bf16[16,16]{1,0} parameter(0)
+  wq = bf16[16,16]{1,0} parameter(1)
+  dk = bf16[16,8]{1,0} parameter(2)
+  wk = bf16[8,16]{1,0} parameter(3)
+  dv = bf16[16,8]{1,0} parameter(4)
+  wv = bf16[8,16]{1,0} parameter(5)
+  g_k = bf16[16,16]{1,0} dot(dk, wk), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  g_v = bf16[16,16]{1,0} dot(dv, wv), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  g_kv = bf16[16,16]{1,0} add(g_v, g_k)
+  g_q = bf16[16,16]{1,0} dot(dq, wq), lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  g_kv_bc = bf16[4,4,16]{2,1,0} reshape(g_kv)
+  g_q_bc = bf16[4,4,16]{2,1,0} reshape(g_q)
+  ROOT out = bf16[4,4,16]{2,1,0} add(g_kv_bc, g_q_bc)
+}
+  )";
+
+  EXPECT_TRUE(RunAndCompare(hlo_text, ErrorSpec{2e-2, 2e-2}));
+
+  if (IsCuda() &&
+      !HasCudaComputeCapability(se::CudaComputeCapability::Ampere())) {
+    GTEST_SKIP() << "Pre-Ampere casts up bf16 to fp32";
+  }
+
+  MatchOptimizedHlo(hlo_text,
+                    R"(
+; CHECK-LABEL: ENTRY %SumOfThreeBitcastBf16Dots
+; CHECK:       "beta":0
+; CHECK:       "beta":1
+; CHECK:       "beta":1
+; CHECK-NOT:   add(
+)");
+}
+
 TEST_F(CublasLtGemmRewriteTest, MatrixBias) {
   const char* hlo_text = R"(
 HloModule test
