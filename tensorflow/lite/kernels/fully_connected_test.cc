@@ -4556,5 +4556,172 @@ TEST_P(QuantizedFullyConnectedOpTest, Int8ToFloatActivationValidation) {
   }
 }
 
+// A FULLY_CONNECTED model with quantized tensors of the given types: 4 units
+// of 16 inputs, a shape the shuffled weights format takes as well. The scales
+// are consistent with each other. The model is built without allocating its
+// tensors, so that a test can read what Prepare returns for the types.
+class QuantizedTypesFullyConnectedOpModel : public SingleOpModel {
+ public:
+  QuantizedTypesFullyConnectedOpModel(
+      TfLiteRegistration* registration, TensorType input_type,
+      TensorType filter_type, std::optional<TensorType> bias_type,
+      TensorType output_type,
+      FullyConnectedOptionsWeightsFormat weights_format) {
+    constexpr float kInputScale = 0.5f;
+    constexpr float kFilterScale = 0.25f;
+    const int input = AddInput({input_type, {4, 16}, 0, 0, kInputScale, 0});
+    const int filter = AddInput({filter_type, {4, 16}, 0, 0, kFilterScale, 0});
+    if (bias_type.has_value()) {
+      AddInput({*bias_type, {4}, 0, 0, kInputScale * kFilterScale, 0});
+    } else {
+      AddNullInput();
+    }
+    AddOutput({output_type, {}, 0, 0, /*scale=*/1.0f, 0});
+    if (weights_format != FullyConnectedOptionsWeightsFormat_DEFAULT) {
+      // The workspace of the shuffled kernel.
+      AddOutput({TensorType_UINT8, {4, 16}});
+    }
+    SetBuiltinOp(BuiltinOperator_FULLY_CONNECTED,
+                 BuiltinOptions_FullyConnectedOptions,
+                 CreateFullyConnectedOptions(
+                     builder_, ActivationFunctionType_NONE, weights_format)
+                     .Union());
+    resolver_ = std::make_unique<SingleOpResolver>(
+        BuiltinOperator_FULLY_CONNECTED, registration);
+    BuildInterpreter({GetShape(input), GetShape(filter)}, /*num_threads=*/-1,
+                     /*allow_fp32_relax_to_fp16=*/false,
+                     /*apply_delegate=*/false,
+                     /*allocate_and_delegate=*/false);
+  }
+};
+
+// What Prepare returns for a FULLY_CONNECTED with tensors of these types.
+TfLiteStatus PrepareWithTypes(
+    TfLiteRegistration* registration, TensorType input_type,
+    TensorType filter_type, std::optional<TensorType> bias_type,
+    TensorType output_type,
+    FullyConnectedOptionsWeightsFormat weights_format =
+        FullyConnectedOptionsWeightsFormat_DEFAULT) {
+  QuantizedTypesFullyConnectedOpModel m(registration, input_type, filter_type,
+                                        bias_type, output_type, weights_format);
+  return m.AllocateTensors();
+}
+
+TEST_P(QuantizedFullyConnectedOpTest, PreparesTheTypesOfItsQuantizedKernels) {
+  TfLiteRegistration* registration = GetRegistration();
+
+  // uint8 input and filter, into a uint8 or an int16 output.
+  EXPECT_EQ(PrepareWithTypes(registration, TensorType_UINT8, TensorType_UINT8,
+                             TensorType_INT32, TensorType_UINT8),
+            kTfLiteOk);
+  EXPECT_EQ(PrepareWithTypes(registration, TensorType_UINT8, TensorType_UINT8,
+                             TensorType_INT32, TensorType_INT16),
+            kTfLiteOk);
+  EXPECT_EQ(
+      PrepareWithTypes(registration, TensorType_UINT8, TensorType_UINT8,
+                       TensorType_INT32, TensorType_INT16,
+                       FullyConnectedOptionsWeightsFormat_SHUFFLED4x16INT8),
+      kTfLiteOk);
+  // int8 input and output, with an int8, int4 or int2 filter.
+  EXPECT_EQ(PrepareWithTypes(registration, TensorType_INT8, TensorType_INT8,
+                             TensorType_INT32, TensorType_INT8),
+            kTfLiteOk);
+  EXPECT_EQ(PrepareWithTypes(registration, TensorType_INT8, TensorType_INT4,
+                             TensorType_INT32, TensorType_INT8),
+            kTfLiteOk);
+  EXPECT_EQ(PrepareWithTypes(registration, TensorType_INT8, TensorType_INT2,
+                             std::nullopt, TensorType_INT8),
+            kTfLiteOk);
+  // int16 input and output, with an int32 or an int64 bias.
+  EXPECT_EQ(PrepareWithTypes(registration, TensorType_INT16, TensorType_INT8,
+                             TensorType_INT32, TensorType_INT16),
+            kTfLiteOk);
+  EXPECT_EQ(PrepareWithTypes(registration, TensorType_INT16, TensorType_INT8,
+                             TensorType_INT64, TensorType_INT16),
+            kTfLiteOk);
+  EXPECT_EQ(PrepareWithTypes(registration, TensorType_INT16, TensorType_INT4,
+                             TensorType_INT64, TensorType_INT16),
+            kTfLiteOk);
+  EXPECT_EQ(PrepareWithTypes(registration, TensorType_INT16, TensorType_INT16,
+                             TensorType_INT64, TensorType_INT16),
+            kTfLiteOk);
+}
+
+// The output type selects the quantized kernel, and each kernel reads the
+// input as one type.
+TEST_P(QuantizedFullyConnectedOpTest, RejectsInputTypeOfAnotherKernel) {
+  TfLiteRegistration* registration = GetRegistration();
+
+  EXPECT_EQ(PrepareWithTypes(registration, TensorType_INT8, TensorType_INT8,
+                             TensorType_INT32, TensorType_UINT8),
+            kTfLiteError);
+  EXPECT_EQ(PrepareWithTypes(registration, TensorType_INT16, TensorType_INT8,
+                             TensorType_INT32, TensorType_UINT8),
+            kTfLiteError);
+  EXPECT_EQ(PrepareWithTypes(registration, TensorType_UINT8, TensorType_UINT8,
+                             TensorType_INT32, TensorType_INT8),
+            kTfLiteError);
+  EXPECT_EQ(PrepareWithTypes(registration, TensorType_INT16, TensorType_INT8,
+                             TensorType_INT32, TensorType_INT8),
+            kTfLiteError);
+  EXPECT_EQ(PrepareWithTypes(registration, TensorType_INT8, TensorType_INT8,
+                             TensorType_INT32, TensorType_INT16),
+            kTfLiteError);
+}
+
+// The uint8 kernels read a uint8 filter; the int8 and int16 kernels read an
+// int8, int4 or int2 filter.
+TEST_P(QuantizedFullyConnectedOpTest, RejectsFilterTypeOfAnotherKernel) {
+  TfLiteRegistration* registration = GetRegistration();
+
+  EXPECT_EQ(PrepareWithTypes(registration, TensorType_UINT8, TensorType_INT8,
+                             TensorType_INT32, TensorType_UINT8),
+            kTfLiteError);
+  EXPECT_EQ(PrepareWithTypes(registration, TensorType_UINT8, TensorType_INT4,
+                             TensorType_INT32, TensorType_UINT8),
+            kTfLiteError);
+  EXPECT_EQ(PrepareWithTypes(registration, TensorType_INT8, TensorType_UINT8,
+                             TensorType_INT32, TensorType_INT8),
+            kTfLiteError);
+  EXPECT_EQ(PrepareWithTypes(registration, TensorType_INT16, TensorType_UINT8,
+                             TensorType_INT32, TensorType_INT16),
+            kTfLiteError);
+  EXPECT_EQ(PrepareWithTypes(registration, TensorType_UINT8, TensorType_INT8,
+                             TensorType_INT32, TensorType_INT16),
+            kTfLiteError);
+}
+
+// The quantized kernels write a uint8, int8 or int16 output.
+TEST_P(QuantizedFullyConnectedOpTest, RejectsOutputTypeOfNoQuantizedKernel) {
+  TfLiteRegistration* registration = GetRegistration();
+
+  EXPECT_EQ(PrepareWithTypes(registration, TensorType_UINT8, TensorType_UINT8,
+                             TensorType_INT32, TensorType_INT32),
+            kTfLiteError);
+  EXPECT_EQ(PrepareWithTypes(registration, TensorType_UINT8, TensorType_UINT8,
+                             TensorType_INT32, TensorType_FLOAT32),
+            kTfLiteError);
+}
+
+// Only the kernels for int16 input and output read an int64 bias.
+TEST_P(QuantizedFullyConnectedOpTest, RejectsInt64BiasWithoutInt16Input) {
+  TfLiteRegistration* registration = GetRegistration();
+
+  EXPECT_EQ(PrepareWithTypes(registration, TensorType_UINT8, TensorType_UINT8,
+                             TensorType_INT64, TensorType_UINT8),
+            kTfLiteError);
+  EXPECT_EQ(PrepareWithTypes(registration, TensorType_INT8, TensorType_INT8,
+                             TensorType_INT64, TensorType_INT8),
+            kTfLiteError);
+  EXPECT_EQ(PrepareWithTypes(registration, TensorType_UINT8, TensorType_UINT8,
+                             TensorType_INT64, TensorType_INT16),
+            kTfLiteError);
+  EXPECT_EQ(
+      PrepareWithTypes(registration, TensorType_UINT8, TensorType_UINT8,
+                       TensorType_INT64, TensorType_INT16,
+                       FullyConnectedOptionsWeightsFormat_SHUFFLED4x16INT8),
+      kTfLiteError);
+}
+
 }  // namespace
 }  // namespace tflite
