@@ -15,6 +15,9 @@ limitations under the License.
 
 #include "tensorflow/core/kernels/composite_tensor_variant.h"
 
+#include <string>
+
+#include "absl/types/span.h"
 #include "tensorflow/core/framework/variant_op_registry.h"
 #include "tensorflow/core/platform/errors.h"
 #include "tensorflow/core/protobuf/composite_tensor_variant.pb.h"
