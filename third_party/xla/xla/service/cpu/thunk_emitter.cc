@@ -1353,6 +1353,11 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitCustomCallThunk(
   auto custom_call = Cast<HloCustomCallInstruction>(instruction);
 
   auto custom_call_target = custom_call->custom_call_target();
+  if (custom_call_target == kPinCustomCallTarget ||
+      custom_call_target == kUnpinCustomCallTarget ||
+      custom_call_target == kCreateBufferCustomCallTarget) {
+    return ThunkSequence::Empty();
+  }
   if (custom_call_target == "PadToStatic") {
     return EmitPadToStaticThunk(instruction);
   }
