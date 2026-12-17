@@ -304,8 +304,15 @@ def getcallargs(*func_and_positional, **named):
   positional = func_and_positional[1:]
   argspec = getfullargspec(func)
   call_args = named.copy()
-  this = getattr(func, 'im_self', None) or getattr(func, '__self__', None)
-  if ismethod(func) and this:
+  decorators, target = tf_decorator.unwrap(func)
+  binding_func = func
+  if (_inspect.ismethod(target) and
+      not any(d.decorator_argspec is not None for d in decorators)):
+    binding_func = target
+  this = getattr(binding_func, 'im_self', None)
+  if this is None:
+    this = getattr(binding_func, '__self__', None)
+  if _inspect.ismethod(binding_func) and this is not None:
     positional = (this,) + positional
   remaining_positionals = [arg for arg in argspec.args if arg not in call_args]
   call_args.update(dict(zip(remaining_positionals, positional)))

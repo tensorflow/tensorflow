@@ -829,6 +829,133 @@ class TfInspectGetCallArgsTest(test.TestCase):
         'c': 'goodbye'
     }, tf_inspect.getcallargs(Test.test, 5, c='goodbye'))
 
+  def testBoundFuncWithFalseReceiver(self):
+
+    class Test(object):
+
+      def __bool__(self):
+        return False
+
+      def bound(self, value=9):
+        return value
+
+    target = Test()
+    self.assertEqual({'self': target, 'value': 7},
+                     tf_inspect.getcallargs(target.bound, 7))
+
+  def testBoundFuncDoesNotInspectReceiverTruthValue(self):
+
+    class Test(object):
+
+      def __bool__(self):
+        raise AssertionError('Receiver truth value must not be inspected.')
+
+      def bound(self, value=9):
+        return value
+
+    target = Test()
+    self.assertEqual({'self': target, 'value': 7},
+                     tf_inspect.getcallargs(target.bound, 7))
+
+  def testTransparentDecoratedBoundFunc(self):
+
+    class Test(object):
+
+      def bound(self, value=9):
+        return value
+
+    target = Test()
+
+    def wrapper(*args, **kwargs):
+      return target.bound(*args, **kwargs)
+
+    decorated = tf_decorator.make_decorator(target.bound, wrapper)
+    self.assertEqual({'self': target, 'value': 7},
+                     tf_inspect.getcallargs(decorated, 7))
+
+  def testTransparentDecoratedBoundFuncWithFalseReceiver(self):
+
+    class Test(object):
+
+      def __bool__(self):
+        return False
+
+      def bound(self, value=9):
+        return value
+
+    target = Test()
+
+    def wrapper(*args, **kwargs):
+      return target.bound(*args, **kwargs)
+
+    decorated = tf_decorator.make_decorator(target.bound, wrapper)
+    self.assertEqual({'self': target, 'value': 7},
+                     tf_inspect.getcallargs(decorated, 7))
+
+  def testDecoratedMethodDescriptorKeepsOuterBinding(self):
+
+    def decorate(func):
+
+      def wrapper(*args, **kwargs):
+        return func(*args, **kwargs)
+
+      return tf_decorator.make_decorator(func, wrapper)
+
+    class Test(object):
+
+      @decorate
+      def bound(self, value=9):
+        return value
+
+    target = Test()
+    self.assertEqual({'self': target, 'value': 7},
+                     tf_inspect.getcallargs(target.bound, 7))
+
+  def testBoundFuncDecoratorArgspecOverride(self):
+
+    class Test(object):
+
+      def bound(self, value=9):
+        return value
+
+    target = Test()
+
+    def wrapper(*args, **kwargs):
+      return target.bound(*args, **kwargs)
+
+    decorated = tf_decorator.make_decorator(
+        target.bound,
+        wrapper,
+        decorator_argspec=tf_inspect.FullArgSpec(
+            args=['renamed'], varargs=None, varkw=None, defaults=None,
+            kwonlyargs=[], kwonlydefaults=None, annotations={}))
+    self.assertEqual({'renamed': 7}, tf_inspect.getcallargs(decorated, 7))
+
+  def testNestedTransparentDecoratorKeepsArgspecOverride(self):
+
+    class Test(object):
+
+      def bound(self, value=9):
+        return value
+
+    target = Test()
+
+    def inner_wrapper(*args, **kwargs):
+      return target.bound(*args, **kwargs)
+
+    inner = tf_decorator.make_decorator(
+        target.bound,
+        inner_wrapper,
+        decorator_argspec=tf_inspect.FullArgSpec(
+            args=['renamed'], varargs=None, varkw=None, defaults=None,
+            kwonlyargs=[], kwonlydefaults=None, annotations={}))
+
+    def outer_wrapper(*args, **kwargs):
+      return inner(*args, **kwargs)
+
+    outer = tf_decorator.make_decorator(inner, outer_wrapper)
+    self.assertEqual({'renamed': 7}, tf_inspect.getcallargs(outer, 7))
+
   def testUsesOutermostDecoratorsArgSpec(self):
 
     def func():
