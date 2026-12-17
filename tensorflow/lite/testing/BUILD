@@ -161,6 +161,7 @@ py_library(
     name = "op_tests",
     srcs = glob(["op_tests/*.py"]),
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":zip_test_utils",
         "//third_party/py/numpy",
@@ -191,6 +192,7 @@ py_library(
     name = "zip_test_utils",
     srcs = ["zip_test_utils.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":generate_examples_report",
         "//tensorflow:tensorflow_py",

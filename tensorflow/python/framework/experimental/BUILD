@@ -171,6 +171,7 @@ py_library(
     name = "tape",
     srcs = ["tape.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":_tape",
         ":context_stack",

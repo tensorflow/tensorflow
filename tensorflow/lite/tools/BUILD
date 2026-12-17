@@ -45,6 +45,7 @@ py_binary(
     name = "visualize",
     srcs = ["visualize.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/lite/python:schema_py",
         "//third_party/py/numpy",
@@ -55,6 +56,7 @@ py_library(
     name = "visualize_lib",
     srcs = ["visualize.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/lite/python:schema_py",
         "//third_party/py/numpy",

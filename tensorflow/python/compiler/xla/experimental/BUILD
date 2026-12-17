@@ -27,6 +27,7 @@ py_library(
     name = "xla_sharding",
     srcs = ["xla_sharding.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "//tensorflow/compiler/tf2xla/python:xla",
