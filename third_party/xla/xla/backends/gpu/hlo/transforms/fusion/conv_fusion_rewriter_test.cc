@@ -2638,6 +2638,34 @@ TEST_F(ConvFusionRewriterUnitTest, NonChannel1DBroadcastNotFusedIntoCudnn) {
       /*run_algebraic_simplifier=*/false, ampere_device);
 }
 
+TEST_F(ConvFusionRewriterUnitTest,
+       UnnormalizedNHWC1DBroadcastUsesOutputFeatureDim) {
+  se::DeviceDescription ampere_device;
+  ampere_device.set_gpu_compute_capability(se::CudaComputeCapability::Ampere());
+
+  constexpr absl::string_view kHloTemplate = R"(
+    HloModule Test
+    ENTRY Test {
+      input = f32[1,4,5,5]{1,3,2,0} parameter(0)
+      filter = f32[3,3,4,8]{2,1,0,3} parameter(1)
+      conv = f32[1,8,5,5]{1,3,2,0} convolution(input, filter),
+               window={size=3x3 pad=1_1x1_1}, dim_labels=bf01_01io->bf01
+      vec = f32[SIZE] parameter(2)
+      bcast = f32[1,8,5,5]{1,3,2,0} broadcast(vec), dimensions={DIM}
+      ROOT add = f32[1,8,5,5]{1,3,2,0} add(conv, bcast)
+    })";
+  // Spatial dim 3 is not fused; output feature dim 1 is fused.
+  RunAndMatch(
+      absl::StrReplaceAll(kHloTemplate, {{"SIZE", "5"}, {"DIM", "3"}}),
+      m::Fusion(m::Parameter(0), m::Parameter(1), m::Broadcast(m::Parameter(2)))
+          .WithFusionKind(HloInstruction::FusionKind::kCustom),
+      /*run_algebraic_simplifier=*/false, ampere_device);
+  RunAndMatch(absl::StrReplaceAll(kHloTemplate, {{"SIZE", "8"}, {"DIM", "1"}}),
+              m::Fusion(m::Parameter(0), m::Parameter(1), m::Parameter(2))
+                  .WithFusionKind(HloInstruction::FusionKind::kCustom),
+              /*run_algebraic_simplifier=*/false, ampere_device);
+}
+
 TEST_F(ConvFusionRewriterIntegrationTest,
        ConvEpilogueWithNonChannel1DBroadcasts) {
   MAYBE_SKIP_TEST("F32");

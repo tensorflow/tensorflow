@@ -45,6 +45,7 @@ cc_library(
         "//xla:xla_data_proto_cc",
         "//xla/backends/gpu/hlo/analysis:hlo_fusion_analysis",
         "//xla/backends/gpu/hlo/transforms:cudnn_fusion_utils",
+        "//xla/backends/gpu/hlo/utils:conv_utils",
         "//xla/hlo/analysis:hlo_reachability",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/pass:hlo_pass",

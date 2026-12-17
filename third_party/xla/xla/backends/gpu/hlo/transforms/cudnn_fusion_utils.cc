@@ -16,6 +16,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/cudnn_fusion_utils.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <limits>
 #include <vector>
 
@@ -107,17 +108,18 @@ bool IsCudnnAmaxReduce(const HloInstruction& hlo) {
 namespace {
 
 // Returns true if `hlo` is a broadcast supported by cuDNN epilogue fusion.
-// Layout-normalized NHWC convolutions place the feature (channel) dimension
-// last, and cuDNN runtime kernels can misindex non-channel 1D broadcasts in 2D
-// conv epilogues, so 1D broadcasts are restricted to the last dimension.
-bool IsSupportedBroadcast(const HloInstruction& hlo) {
+// cuDNN runtime kernels can misindex non-channel 1D broadcasts in 2D conv
+// epilogues, so 1D broadcasts are restricted to `output_feature_dim`.
+bool IsSupportedBroadcast(const HloInstruction& hlo,
+                          int64_t output_feature_dim) {
   return ShapeUtil::IsScalar(hlo.operand(0)->shape()) ||
          (hlo.operand(0)->shape().dimensions().size() == 1 &&
-          hlo.dimensions(0) == hlo.shape().dimensions().size() - 1);
+          hlo.dimensions(0) == output_feature_dim);
 }
 
 bool IsEpilogueOpSupportedByCuDNN(const HloInstruction& hlo,
                                   bool can_fuse_reduce, bool is_nchw,
+                                  int64_t output_feature_dim,
                                   const se::DeviceDescription& device_info) {
   if (is_nchw) {
     return false;
@@ -173,9 +175,10 @@ bool IsEpilogueOpSupportedByCuDNN(const HloInstruction& hlo,
       return hlo.user_count() == 1 &&
              hlo.users()[0]->opcode() == HloOpcode::kReduce &&
              IsEpilogueOpSupportedByCuDNN(*hlo.users()[0], can_fuse_reduce,
-                                          is_nchw, device_info);
+                                          is_nchw, output_feature_dim,
+                                          device_info);
     case HloOpcode::kBroadcast:
-      return IsSupportedBroadcast(hlo);
+      return IsSupportedBroadcast(hlo, output_feature_dim);
     case HloOpcode::kConstant:
       return ShapeUtil::IsScalar(hlo.shape());
     // The fusion compiler emits every reduce as a cuDNN AMAX reduction.
@@ -188,12 +191,12 @@ bool IsEpilogueOpSupportedByCuDNN(const HloInstruction& hlo,
 
 namespace {
 
-bool IsCheapToDuplicate(const HloInstruction* hlo) {
+bool IsCheapToDuplicate(const HloInstruction* hlo, int64_t output_feature_dim) {
   if (hlo->opcode() == HloOpcode::kConstant) {
     return ShapeUtil::IsScalar(hlo->shape());
   }
   if (hlo->opcode() == HloOpcode::kBroadcast) {
-    return IsSupportedBroadcast(*hlo);
+    return IsSupportedBroadcast(*hlo, output_feature_dim);
   }
   if (hlo->opcode() == HloOpcode::kConvert) {
     return ShapeUtil::IsScalar(hlo->shape()) ||
@@ -208,20 +211,21 @@ HloInstruction* FuseTowardOperand(
     HloInstruction* hlo, HloComputation::Builder& builder,
     std::vector<HloInstruction*>& fusion_params,
     absl::flat_hash_map<HloInstruction*, HloInstruction*>& fused_hlo_map,
-    const se::DeviceDescription& device_info, bool is_nchw) {
+    const se::DeviceDescription& device_info, bool is_nchw,
+    int64_t output_feature_dim) {
   if (auto it = fused_hlo_map.find(hlo); it != fused_hlo_map.end()) {
     return it->second;
   }
   HloInstruction* fused_hlo;
   if (IsEpilogueOpSupportedByCuDNN(*hlo, /*can_fuse_reduce=*/false, is_nchw,
-                                   device_info) &&
-      (hlo->user_count() == 1 || IsCheapToDuplicate(hlo))) {
+                                   output_feature_dim, device_info) &&
+      (hlo->user_count() == 1 || IsCheapToDuplicate(hlo, output_feature_dim))) {
     HloInstruction::InstructionVector new_operands;
     for (int i = 0; i < hlo->operand_count(); ++i) {
       HloInstruction* operand = hlo->mutable_operand(i);
       new_operands.push_back(FuseTowardOperand(operand, builder, fusion_params,
                                                fused_hlo_map, device_info,
-                                               is_nchw));
+                                               is_nchw, output_feature_dim));
     }
     fused_hlo = builder.AddInstruction(
         hlo->CloneWithNewOperands(hlo->shape(), new_operands));
@@ -235,7 +239,7 @@ HloInstruction* FuseTowardOperand(
 }
 
 bool ShouldKeepFusingUsers(HloInstruction* hlo, bool& can_fuse_reduce,
-                           bool is_nchw,
+                           bool is_nchw, int64_t output_feature_dim,
                            const se::DeviceDescription& device_info) {
   if (hlo->user_count() == 0 || hlo->opcode() == HloOpcode::kReduce) {
     return false;
@@ -243,7 +247,7 @@ bool ShouldKeepFusingUsers(HloInstruction* hlo, bool& can_fuse_reduce,
   bool cached_can_fuse_reduce = can_fuse_reduce;
   for (HloInstruction* user : hlo->users()) {
     if (!IsEpilogueOpSupportedByCuDNN(*user, can_fuse_reduce, is_nchw,
-                                      device_info)) {
+                                      output_feature_dim, device_info)) {
       can_fuse_reduce = cached_can_fuse_reduce;
       return false;
     }
@@ -270,13 +274,15 @@ void FuseTowardUsers(
     std::vector<HloInstruction*>& fusion_params,
     std::vector<HloInstruction*>& fusible_users,
     absl::flat_hash_map<HloInstruction*, HloInstruction*>& fused_hlo_map,
-    const se::DeviceDescription& device_info, bool is_nchw) {
+    const se::DeviceDescription& device_info, bool is_nchw,
+    int64_t output_feature_dim) {
   for (auto user : fusible_users) {
     HloInstruction::InstructionVector new_operands;
     for (int i = 0; i < user->operand_count(); ++i) {
       HloInstruction* operand = user->mutable_operand(i);
-      HloInstruction* fused_operand = FuseTowardOperand(
-          operand, builder, fusion_params, fused_hlo_map, device_info, is_nchw);
+      HloInstruction* fused_operand =
+          FuseTowardOperand(operand, builder, fusion_params, fused_hlo_map,
+                            device_info, is_nchw, output_feature_dim);
       new_operands.push_back(fused_operand);
     }
     HloInstruction* fused_user = builder.AddInstruction(
@@ -289,6 +295,7 @@ bool GrowFusionDFS(HloInstruction* hlo, HloReachabilityMap* reachability,
                    FusionState& state,
                    absl::flat_hash_map<HloInstruction*, bool>& fusible_cache,
                    const se::DeviceDescription& device_info, bool is_nchw,
+                   int64_t output_feature_dim,
                    absl::FunctionRef<bool(const std::vector<HloInstruction*>&)>
                        is_outputs_valid) {
   if (fusible_cache.contains(hlo)) {
@@ -297,13 +304,13 @@ bool GrowFusionDFS(HloInstruction* hlo, HloReachabilityMap* reachability,
 
   const auto snapshot = state.TakeSnapshot();
 
-  bool is_endpoint =
-      !ShouldKeepFusingUsers(hlo, state.can_fuse_reduce, is_nchw, device_info);
+  bool is_endpoint = !ShouldKeepFusingUsers(hlo, state.can_fuse_reduce, is_nchw,
+                                            output_feature_dim, device_info);
   bool is_subgraph_valid = true;
   if (!is_endpoint) {
     for (HloInstruction* user : hlo->users()) {
       if (!GrowFusionDFS(user, reachability, state, fusible_cache, device_info,
-                         is_nchw, is_outputs_valid)) {
+                         is_nchw, output_feature_dim, is_outputs_valid)) {
         is_subgraph_valid = false;
         is_endpoint = true;
         break;

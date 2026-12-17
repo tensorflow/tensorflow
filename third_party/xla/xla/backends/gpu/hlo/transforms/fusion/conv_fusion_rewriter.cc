@@ -35,6 +35,7 @@ limitations under the License.
 #include "absl/types/span.h"
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/backends/gpu/hlo/transforms/cudnn_fusion_utils.h"
+#include "xla/backends/gpu/hlo/utils/conv_utils.h"
 #include "xla/hlo/analysis/hlo_reachability.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
@@ -114,7 +115,10 @@ std::vector<HloInstruction*> GetAllReachableAndFusible(
 
   FusionState state{fusible_users, fusion_outputs, can_fuse_reduce};
   GrowFusionDFS(convolution, reachability.get(), state, fusible_cache,
-                device_info, IsNCHW(convolution), IsConvFusionOutputsValid);
+                device_info, IsNCHW(convolution),
+                RestoreDimNumber(Cast<HloConvolutionInstruction>(convolution))
+                    .output_feature_dimension(),
+                IsConvFusionOutputsValid);
 
   // Remove convolution from the users.
   fusible_users.pop_back();
@@ -258,7 +262,9 @@ HloInstruction* CreateGpuConvFusion(
   fused_hlo_map[convolution] = fused_conv;
 
   FuseTowardUsers(builder, fusion_params, fusible_users, fused_hlo_map,
-                  device_info, IsNCHW(convolution));
+                  device_info, IsNCHW(convolution),
+                  RestoreDimNumber(Cast<HloConvolutionInstruction>(convolution))
+                      .output_feature_dimension());
 
   HloInstruction* root = nullptr;
   Shape root_shape;

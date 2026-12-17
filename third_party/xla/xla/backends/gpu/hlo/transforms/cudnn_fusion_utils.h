@@ -81,13 +81,14 @@ struct FusionState {
 // Clones all instructions in fusible_users into builder using fused_hlo_map to
 // resolve already-fused operands. Operands not yet in fused_hlo_map become new
 // fusion parameters appended to fusion_params.
-// is_nchw must match the value used during GrowFusionDFS.
+// is_nchw and output_feature_dim must match the values used in GrowFusionDFS.
 void FuseTowardUsers(
     HloComputation::Builder& builder,
     std::vector<HloInstruction*>& fusion_params,
     std::vector<HloInstruction*>& fusible_users,
     absl::flat_hash_map<HloInstruction*, HloInstruction*>& fused_hlo_map,
-    const se::DeviceDescription& device_info, bool is_nchw = false);
+    const se::DeviceDescription& device_info, bool is_nchw,
+    int64_t output_feature_dim);
 
 // Performs a DFS from hlo through its users to collect all instructions that
 // can be fused into a cuDNN epilogue. Updates state.fusible_users with nodes
@@ -96,12 +97,15 @@ void FuseTowardUsers(
 // is_outputs_valid is called whenever the output set changes; it should return
 // false if the current set of outputs is not supported (e.g. too many outputs).
 // is_nchw disables all epilogue fusing (for NCHW convolutions).
+// output_feature_dim is the convolution's logical output feature dimension,
+// used to restrict 1D epilogue broadcasts to channel broadcasts.
 //
 // Returns false if hlo or any descendant forms an invalid subgraph.
 bool GrowFusionDFS(HloInstruction* hlo, HloReachabilityMap* reachability,
                    FusionState& state,
                    absl::flat_hash_map<HloInstruction*, bool>& fusible_cache,
                    const se::DeviceDescription& device_info, bool is_nchw,
+                   int64_t output_feature_dim,
                    absl::FunctionRef<bool(const std::vector<HloInstruction*>&)>
                        is_outputs_valid);
 
