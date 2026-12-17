@@ -91,6 +91,7 @@ bool IsSupportedFusionOpcode(HloOpcode opcode) {
     case HloOpcode::kSubtract:
     case HloOpcode::kAnd:
     case HloOpcode::kOr:
+    case HloOpcode::kXor:
 
     // Ternary elementwise operations.
     case HloOpcode::kSelect:
@@ -266,7 +267,8 @@ CodegenDecision IsInstructionSupportedForFusion(const HloInstruction& instr) {
       break;
     }
     case HloOpcode::kAnd:
-    case HloOpcode::kOr: {
+    case HloOpcode::kOr:
+    case HloOpcode::kXor: {
       // Logical/bitwise operations are not defined on floating point and
       // complex types.
       PrimitiveType element_type = instr.shape().element_type();

@@ -1526,14 +1526,12 @@ void populateLegalizeStablehloToTensorIrPatterns(
                ElementwiseBinaryOpConversion<mlir::stablehlo::AndOp,
                                              mlir::nv_tensor_ir::AndOp>,
                ElementwiseBinaryOpConversion<mlir::stablehlo::OrOp,
-                                             mlir::nv_tensor_ir::OrOp>>(
+                                             mlir::nv_tensor_ir::OrOp>,
+               ElementwiseBinaryOpConversion<mlir::stablehlo::XorOp,
+                                             mlir::nv_tensor_ir::XorOp>>(
       type_converter, context);
 
   // Select, Compare, Convert, and Results.
-  // Note: stablehlo.xor has no nv_tensor_ir equivalent at tensor granularity
-  // and is intentionally left unhandled so that the conversion target and
-  // final check reject it. Inside a reduction body it is expressible, and
-  // ConvertReductionBodyOp does handle it.
   patterns.add<SelectOpConversion, CompareOpConversion, ConvertOpConversion,
                ResultsOpConversion>(type_converter, context);
 

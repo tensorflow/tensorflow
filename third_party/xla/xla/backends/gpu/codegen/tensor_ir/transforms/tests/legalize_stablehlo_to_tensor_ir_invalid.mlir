@@ -1,14 +1,5 @@
 // RUN: xla-opt %s --legalize-stablehlo-to-tensor-ir --verify-diagnostics --split-input-file
 
-func.func @unsupported_xor(%arg0: tensor<4xi1>, %arg1: tensor<4xi1>) -> tensor<4xi1> {
-  // expected-error @+2 {{failed to legalize operation 'stablehlo.xor'}}
-  // expected-error @+1 {{operation was not legalized to nv_tensor_ir dialect}}
-  %0 = stablehlo.xor %arg0, %arg1 : tensor<4xi1>
-  return %0 : tensor<4xi1>
-}
-
-// -----
-
 func.func @unsupported_totalorder(%arg0: tensor<4xf32>, %arg1: tensor<4xf32>) -> tensor<4xi1> {
   // expected-error @+2 {{failed to legalize operation 'stablehlo.compare'}}
   // expected-error @+1 {{operation was not legalized to nv_tensor_ir dialect}}

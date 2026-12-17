@@ -390,6 +390,28 @@ func.func @or_bitwise(%arg0: tensor<4xi32>, %arg1: tensor<4xi32>) -> tensor<4xi3
 
 // -----
 
+// CHECK-LABEL: nv_tensor_ir.graph @xor_logical
+// CHECK-SAME: (%[[LHS:.*]]: tensor<4xi1>, %[[RHS:.*]]: tensor<4xi1>) -> tensor<4xi1>
+// CHECK-NEXT: %[[RES:.*]] = xor %[[LHS]], %[[RHS]] : tensor<4xi1>
+// CHECK-NEXT: results %[[RES]] : tensor<4xi1>
+func.func @xor_logical(%arg0: tensor<4xi1>, %arg1: tensor<4xi1>) -> tensor<4xi1> {
+  %0 = stablehlo.xor %arg0, %arg1 : tensor<4xi1>
+  return %0 : tensor<4xi1>
+}
+
+// -----
+
+// CHECK-LABEL: nv_tensor_ir.graph @xor_bitwise
+// CHECK-SAME: (%[[LHS:.*]]: tensor<4xsi32>, %[[RHS:.*]]: tensor<4xsi32>) -> tensor<4xsi32>
+// CHECK-NEXT: %[[RES:.*]] = xor %[[LHS]], %[[RHS]] : tensor<4xsi32>
+// CHECK-NEXT: results %[[RES]] : tensor<4xsi32>
+func.func @xor_bitwise(%arg0: tensor<4xi32>, %arg1: tensor<4xi32>) -> tensor<4xi32> {
+  %0 = stablehlo.xor %arg0, %arg1 : tensor<4xi32>
+  return %0 : tensor<4xi32>
+}
+
+// -----
+
 // CHECK-LABEL: nv_tensor_ir.graph @select
 // CHECK-SAME: (%[[PRED:.*]]: tensor<4xi1>, %[[ON_TRUE:.*]]: tensor<4xf32>, %[[ON_FALSE:.*]]: tensor<4xf32>) -> tensor<4xf32>
 // CHECK-NEXT: %[[RES:.*]] = binary_select %[[PRED]], %[[ON_TRUE]], %[[ON_FALSE]] : tensor<4xf32>

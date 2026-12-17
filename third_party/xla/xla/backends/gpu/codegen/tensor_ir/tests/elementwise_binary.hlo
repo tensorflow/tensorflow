@@ -166,3 +166,29 @@ test_or_bitwise {
   %p1 = s32[8,16] parameter(1)
   %out = s32[8,16] or(%p0, %p1)
 }
+
+// -----
+
+// CHECK-LABEL: @test_xor_logical
+// CHECK-SAME: %[[ARG0:.*]]: tensor<8x16xi1>, %[[ARG1:.*]]: tensor<8x16xi1>
+// CHECK: %[[OUT:.*]] = xor %[[ARG0]], %[[ARG1]]
+// CHECK: results %[[OUT]]
+
+test_xor_logical {
+  %p0 = pred[8,16] parameter(0)
+  %p1 = pred[8,16] parameter(1)
+  %out = pred[8,16] xor(%p0, %p1)
+}
+
+// -----
+
+// CHECK-LABEL: @test_xor_bitwise
+// CHECK-SAME: %[[ARG0:.*]]: tensor<8x16xsi32>, %[[ARG1:.*]]: tensor<8x16xsi32>
+// CHECK: %[[OUT:.*]] = xor %[[ARG0]], %[[ARG1]]
+// CHECK: results %[[OUT]]
+
+test_xor_bitwise {
+  %p0 = s32[8,16] parameter(0)
+  %p1 = s32[8,16] parameter(1)
+  %out = s32[8,16] xor(%p0, %p1)
+}

@@ -726,5 +726,39 @@ ENTRY main {
   EXPECT_TRUE(RunAndCompareNoHloPasses(kHloText, ErrorSpec{1e-5, 1e-5}));
 }
 
+TEST_F(TensorIrCommandBufferTest, ElementwiseXorPred) {
+  constexpr absl::string_view kHloText = R"(
+fused_computation {
+  p0 = pred [8,16] parameter(0)
+  p1 = pred [8,16] parameter(1)
+  ROOT xor = pred [8,16] xor(p0, p1)
+}
+
+ENTRY main {
+  p0 = pred [8,16] parameter(0)
+  p1 = pred [8,16] parameter(1)
+  ROOT fusion = pred [8,16] fusion(p0, p1), kind=kCustom, calls=fused_computation,
+    backend_config={"fusion_backend_config":{"kind":"__tensorir","tensor_ir_fusion_config":{}}}
+})";
+  EXPECT_TRUE(RunAndCompareNoHloPasses(kHloText, kExactMatch));
+}
+
+TEST_F(TensorIrCommandBufferTest, ElementwiseXorS32) {
+  constexpr absl::string_view kHloText = R"(
+fused_computation {
+  p0 = s32[8,16] parameter(0)
+  p1 = s32[8,16] parameter(1)
+  ROOT xor = s32[8,16] xor(p0, p1)
+}
+
+ENTRY main {
+  p0 = s32[8,16] parameter(0)
+  p1 = s32[8,16] parameter(1)
+  ROOT fusion = s32[8,16] fusion(p0, p1), kind=kCustom, calls=fused_computation,
+    backend_config={"fusion_backend_config":{"kind":"__tensorir","tensor_ir_fusion_config":{}}}
+})";
+  EXPECT_TRUE(RunAndCompareNoHloPasses(kHloText, kExactMatch));
+}
+
 }  // namespace
 }  // namespace xla::gpu

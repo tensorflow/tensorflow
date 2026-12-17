@@ -188,14 +188,13 @@ TEST_F(HloToTensorIrTest, GraphNameIsSanitized) {
 }
 
 TEST_F(HloToTensorIrTest, UnsupportedOpFailsAndNamesTheOp) {
-  // stablehlo.xor has no nv_tensor_ir equivalent.
+  // stablehlo.popcnt has no nv_tensor_ir equivalent.
   constexpr absl::string_view kHloText = R"(
     HloModule test_module
 
     ENTRY main {
-      p0 = s32[4,8]{1,0} parameter(0)
-      p1 = s32[4,8]{1,0} parameter(1)
-      ROOT x = s32[4,8]{1,0} xor(p0, p1)
+      p0 = u32[4,8]{1,0} parameter(0)
+      ROOT x = u32[4,8]{1,0} popcnt(p0)
     }
   )";
   ASSERT_OK_AND_ASSIGN(auto hlo_module,
@@ -204,7 +203,7 @@ TEST_F(HloToTensorIrTest, UnsupportedOpFailsAndNamesTheOp) {
   auto graph =
       ImportAndLegalizeComputation(*hlo_module->entry_computation(), *module_);
   EXPECT_THAT(graph, Not(IsOk()));
-  EXPECT_THAT(graph.status().message(), HasSubstr("stablehlo.xor"));
+  EXPECT_THAT(graph.status().message(), HasSubstr("stablehlo.popcnt"));
 }
 
 TEST_F(HloToTensorIrTest, TupleRootBecomesMultipleResults) {
