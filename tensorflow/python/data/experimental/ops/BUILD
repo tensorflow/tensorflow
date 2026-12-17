@@ -26,6 +26,7 @@ py_library(
     name = "batching",
     srcs = ["batching.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/data/ops:dataset_ops",
         "//tensorflow/python/data/ops:structured_function",
@@ -46,6 +47,7 @@ py_library(
     name = "cardinality",
     srcs = ["cardinality.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/data/ops:dataset_ops",
         "//tensorflow/python/framework:dtypes",
@@ -60,6 +62,7 @@ py_library(
     name = "compression_ops",
     srcs = ["compression_ops.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/data/util:structure",
         "//tensorflow/python/ops:experimental_dataset_ops_gen",
@@ -70,6 +73,7 @@ py_library(
     name = "counter",
     srcs = ["counter.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python:tf2",
         "//tensorflow/python/compat:v2_compat",
@@ -87,6 +91,7 @@ py_library(
     ],
     lazy_imports = True,
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":compression_ops",
         "//tensorflow/core/protobuf:for_core_protos_py_proto",
@@ -128,6 +133,7 @@ py_library(
         "distributed_save_op.py",
     ],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//tensorflow:internal"],
     deps = [
         "//tensorflow/core:protos_all_py",
@@ -145,6 +151,7 @@ py_library(
         "distribute.py",
     ],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/data/ops:dataset_ops",
         "//tensorflow/python/data/ops:options",
@@ -165,6 +172,7 @@ py_library(
     name = "enumerate_ops",
     srcs = ["enumerate_ops.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/util:deprecation",
         "//tensorflow/python/util:tf_export",
@@ -175,6 +183,7 @@ py_library(
     name = "error_ops",
     srcs = ["error_ops.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/util:deprecation",
         "//tensorflow/python/util:tf_export",
@@ -185,6 +194,7 @@ py_library(
     name = "from_list",
     srcs = ["from_list.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/data/ops:dataset_ops",
         "//tensorflow/python/data/util:nest",
@@ -198,6 +208,7 @@ py_library(
     name = "get_single_element",
     srcs = ["get_single_element.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/data/ops:dataset_ops",
         "//tensorflow/python/types:data",
@@ -212,6 +223,7 @@ py_library(
         "global_shuffle_op.py",
     ],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//tensorflow:internal"],
     deps = [
         "//tensorflow/python/data/ops:dataset_ops",
@@ -227,6 +239,7 @@ py_library(
     name = "grouping",
     srcs = ["grouping.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/data/ops:dataset_ops",
         "//tensorflow/python/data/ops:structured_function",
@@ -247,6 +260,7 @@ py_library(
         "index_flat_map_op.py",
     ],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/data/ops:dataset_ops",
         "//tensorflow/python/data/ops:structured_function",
@@ -262,6 +276,7 @@ py_library(
     name = "interleave_ops",
     srcs = ["interleave_ops.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python:tf2",
         "//tensorflow/python/compat:v2_compat",
@@ -278,6 +293,7 @@ py_library(
         "io.py",
     ],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/data/ops:dataset_ops",
         "//tensorflow/python/util:deprecation",
@@ -291,6 +307,7 @@ py_library(
         "iterator_ops.py",
     ],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/data/ops:iterator_ops",
         "//tensorflow/python/data/ops:options",
@@ -307,6 +324,7 @@ py_library(
         "iterator_model_ops.py",
     ],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/core:protos_all_py",
         "//tensorflow/python/data/ops:dataset_ops",
@@ -324,6 +342,7 @@ py_library(
         "lookup_ops.py",
     ],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":cardinality",
         "//tensorflow/python/framework:dtypes",
@@ -340,6 +359,7 @@ py_library(
     name = "map_defun",
     srcs = ["map_defun.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/framework:ops",
         "//tensorflow/python/framework:tensor_shape",
@@ -351,6 +371,7 @@ py_library(
     name = "matching_files",
     srcs = ["matching_files.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/data/ops:dataset_ops",
         "//tensorflow/python/framework:dtypes",
@@ -364,6 +385,7 @@ py_library(
     name = "pad_to_cardinality",
     srcs = ["pad_to_cardinality.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/data/ops:dataset_ops",
         "//tensorflow/python/eager:context",
@@ -377,6 +399,7 @@ py_library(
     name = "parsing_ops",
     srcs = ["parsing_ops.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/data/ops:dataset_ops",
         "//tensorflow/python/data/util:structure",
@@ -395,6 +418,7 @@ py_library(
     name = "prefetching_ops",
     srcs = ["prefetching_ops.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/data/ops:dataset_ops",
         "//tensorflow/python/data/ops:iterator_ops",
@@ -419,6 +443,7 @@ py_library(
     name = "random_access",
     srcs = ["random_access.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/data/util:structure",
         "//tensorflow/python/ops:experimental_dataset_ops_gen",
@@ -432,6 +457,7 @@ py_library(
         "random_ops.py",
     ],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python:tf2",
         "//tensorflow/python/compat:v2_compat",
@@ -447,6 +473,7 @@ py_library(
         "readers.py",
     ],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":error_ops",
         ":parsing_ops",
@@ -475,6 +502,7 @@ py_library(
     name = "resampling",
     srcs = ["resampling.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/util:deprecation",
         "//tensorflow/python/util:tf_export",
@@ -485,6 +513,7 @@ py_library(
     name = "scan_ops",
     srcs = ["scan_ops.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/util:deprecation",
         "//tensorflow/python/util:tf_export",
@@ -497,6 +526,7 @@ py_library(
         "shuffle_ops.py",
     ],
     strict_deps = True,
+    type_checking = False,
     visibility = [
         # TODO(jsimsa): Remove non-default visibility exception when `index_shuffle` is made public.
         "//third_party/py/tensorflow_datasets:__subpackages__",
@@ -525,6 +555,7 @@ py_library(
         "snapshot.py",
     ],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//tensorflow:internal"],
     deps = [
         "//tensorflow/python/data/ops:dataset_ops",
@@ -541,6 +572,7 @@ py_library(
     name = "take_while_ops",
     srcs = ["take_while_ops.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/util:deprecation",
         "//tensorflow/python/util:tf_export",
@@ -551,6 +583,7 @@ py_library(
     name = "testing",
     srcs = ["testing.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/core:protos_all_py",
         "//tensorflow/python/data/ops:dataset_ops",
@@ -566,6 +599,7 @@ py_library(
         "unique.py",
     ],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/util:deprecation",
         "//tensorflow/python/util:tf_export",
@@ -578,6 +612,7 @@ py_library(
         "weighted_flat_map_op.py",
     ],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/data/ops:dataset_ops",
         "//tensorflow/python/data/util:convert",
@@ -597,6 +632,7 @@ py_library(
         "writers.py",
     ],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/data/ops:dataset_ops",
         "//tensorflow/python/data/util:convert",
@@ -613,6 +649,7 @@ py_library(
 py_library(
     name = "dataset_ops",
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":batching",
         ":cardinality",

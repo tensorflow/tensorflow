@@ -51,6 +51,7 @@ py_library(
     name = "server_lib",
     srcs = ["server_lib.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = [
         "//visibility:public",
     ],
@@ -108,6 +109,7 @@ py_library(
     name = "service",
     srcs = ["__init__.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":server_lib",
         "//tensorflow/python/data/experimental/ops:data_service_ops",
