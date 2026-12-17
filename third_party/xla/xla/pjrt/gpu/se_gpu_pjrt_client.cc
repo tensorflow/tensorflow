@@ -2705,11 +2705,6 @@ absl::StatusOr<std::unique_ptr<PjRtClient>> GetSharedStreamExecutorGpuClient(
     LOG(INFO)
         << "Confidential computing is enabled. All transfers between host and "
            "device will use bounce buffers.";
-    if (host_memory_allocator != nullptr) {
-      return absl::InvalidArgumentError(
-          "Custom host memory allocator is not supported when confidential "
-          "computing mode is enabled.");
-    }
   }
 
   se::StreamExecutor* first_executor =
