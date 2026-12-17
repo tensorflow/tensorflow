@@ -78,10 +78,11 @@ TiledLinearizer::CreateChunkedTransposePlan(
   // - On-device element bit widths that match neither the primitive storage
   //   width nor the unpacked host byte width (e.g., `E(16)` or `E(32)` padding
   //   on 8/16-bit types).
-  // - `> 32`-bit types (`elem_bits > 32`): TPU splits 64-bit elements into
-  //   separate high/low 32-bit words across tiles.
-  // - Any bit width where `packing_factor` elements do not make a 32-bit word.
-  if (elem_bits <= 0 || elem_bits > 32 || 32 % elem_bits != 0 ||
+  // - Non-power-of-two bit widths or widths above 128 bits.
+  // Elements wider than 32 bits are kept contiguous (not split into 32-bit
+  // planes or converted to EF57); callers for backends that split wide elements
+  // (such as TPU) must exclude them.
+  if (elem_bits <= 0 || elem_bits > 128 || 128 % elem_bits != 0 ||
       (elem_bits !=
            primitive_util::StorageBitWidth(device_shape.element_type()) &&
        elem_bits != host_bits)) {

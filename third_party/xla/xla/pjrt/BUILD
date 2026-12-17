@@ -1509,6 +1509,23 @@ xla_cc_test(
 )
 
 xla_cc_test(
+    name = "chunked_tiled_linearizer_test",
+    srcs = ["chunked_tiled_linearizer_test.cc"],
+    deps = [
+        ":tiled_linearizer",
+        ":transpose",
+        "//xla:literal",
+        "//xla:shape_util",
+        "//xla:util",
+        "//xla:xla_data_proto_cc",
+        "//xla/hlo/testlib:test",
+        "//xla/tests:literal_test_util",
+        "//xla/tsl/platform:test_main",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+xla_cc_test(
     name = "transpose_test",
     srcs = ["transpose_test.cc"],
     shard_count = 10,

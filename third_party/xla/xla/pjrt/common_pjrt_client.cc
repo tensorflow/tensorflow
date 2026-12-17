@@ -318,7 +318,9 @@ class PipelinedChunkedTransfer {
     }
   }
 
-  void Finish(const absl::Status& final_status) {
+  // Takes `final_status` by value because releasing `staging_buf_` below may
+  // destroy the `ErrorAsyncValue` owning the caller's status (see `Start`).
+  void Finish(absl::Status final_status) {
     tsl::AsyncValueRef<PjRtStagingBuffer> staging_to_release;
     PjRtRawBufferRef raw_to_release;
     absl::AnyInvocable<void(const absl::Status&) &&> host_done;
@@ -336,7 +338,8 @@ class PipelinedChunkedTransfer {
       std::move(host_done)(final_status);
     }
     if (promise) {
-      final_status.ok() ? promise.SetReady() : promise.SetError(final_status);
+      final_status.ok() ? promise.SetReady()
+                        : promise.SetError(std::move(final_status));
     }
   }
 
@@ -360,7 +363,7 @@ class PipelinedChunkedTransfer {
     if (next >= 0) {
       return IssueChunk(std::move(self), next, slot);
     }
-    Finish(final_status);
+    Finish(std::move(final_status));
   }
 
   void IssueChunk(std::shared_ptr<PipelinedChunkedTransfer> self, int chunk_id,
@@ -593,6 +596,33 @@ LinearizeThrottler::StagingReservation CreateUnpinnedStagingReservation(
   absl::Span<uint8_t> span = absl::MakeSpan(*vec);
   return LinearizeThrottler::StagingReservation(
       PjRtStagingBuffer::Create(span, [vec = std::move(vec)]() {}));
+}
+
+bool IsSameLayoutUnpackedUntiledH2D(
+    const Shape& host_shape,
+    std::optional<absl::Span<int64_t const>> host_byte_strides,
+    const Shape& device_shape) {
+  if (!device_shape.IsArray() || !device_shape.has_layout() ||
+      !device_shape.layout().tiles().empty() || !host_shape.IsArray() ||
+      host_shape.dimensions() != device_shape.dimensions() ||
+      ShapeUtil::ElementSizeInBits(device_shape) !=
+          primitive_util::ByteWidth(device_shape.element_type()) * 8) {
+    return false;
+  }
+  std::optional<absl::InlinedVector<int64_t, 4>> device_strides =
+      ShapeUtil::UnpackedByteStrides(device_shape);
+  if (!device_strides.has_value()) {
+    return false;
+  }
+  if (host_byte_strides.has_value() && !host_byte_strides->empty()) {
+    return *host_byte_strides == absl::MakeConstSpan(*device_strides);
+  }
+  if (!host_shape.has_layout()) {
+    return false;
+  }
+  std::optional<absl::InlinedVector<int64_t, 4>> input_strides =
+      ShapeUtil::UnpackedByteStrides(host_shape);
+  return input_strides.has_value() && *input_strides == *device_strides;
 }
 
 }  // namespace
@@ -835,7 +865,21 @@ std::shared_ptr<TransposePlan> CommonPjRtClient::CreateChunkedTransposePlan(
     bool is_h2d, const Shape& host_shape,
     std::optional<absl::Span<int64_t const>> host_byte_strides,
     const Shape& device_shape) {
-  if (!tiled_linearizer_options_.has_value() || !IsTpuId(platform_id())) {
+  if (chunked_transfer_target_bytes_ <= 0) {
+    return nullptr;
+  }
+  // TPU splits > 32-bit elements into 32-bit planes (converting F64 to EF57)
+  // in TiledLinearizer, which CreateChunkedTransposePlan does not yet emit.
+  if (IsTpuId(platform_id()) && device_shape.IsArray() &&
+      ShapeUtil::ElementSizeInBits(device_shape) > 32) {
+    return nullptr;
+  }
+  // Keep same-layout unpacked GPU H2D transfers on the existing single-buffer
+  // staging path until chunked same-layout H2D is evaluated separately
+  // (same-layout non-sub-byte D2H already uses ShouldDoDirectTransfer).
+  if (is_h2d && IsGpuId(platform_id()) &&
+      IsSameLayoutUnpackedUntiledH2D(host_shape, host_byte_strides,
+                                     device_shape)) {
     return nullptr;
   }
   int64_t offset_alignment =

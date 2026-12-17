@@ -2383,6 +2383,9 @@ std::unique_ptr<PjRtClient> MakeStreamExecutorGpuClient(
       !raw_client->confidential_computing_enabled();
   attrs.attributes["should_stage_host_to_device_transfers"] =
       should_stage_host_to_device_transfers;
+  constexpr int64_t kDefaultChunkedTransferTargetBytes = 2LL << 20;
+  attrs.attributes["chunked_transfer_target_bytes"] =
+      PjRtValueType(kDefaultChunkedTransferTargetBytes);
   std::optional<LinearizeThrottler::Options> throttler_options;
   if (should_stage_host_to_device_transfers &&
       raw_client->GetHostMemoryAllocator() != nullptr) {
