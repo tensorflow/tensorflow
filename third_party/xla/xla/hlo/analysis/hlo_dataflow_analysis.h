@@ -33,6 +33,7 @@ limitations under the License.
 
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
+#include "absl/container/inlined_vector.h"
 #include "absl/functional/function_ref.h"
 #include "absl/hash/hash.h"
 #include "absl/log/log.h"
@@ -556,6 +557,7 @@ class HloDataflowPropagation {
 
   void set_dataflow_analysis(const HloDataflowAnalysis* dataflow_analysis) {
     dataflow_analysis_ = dataflow_analysis;
+    call_boundary_users_cache_.clear();
   }
 
   // Runs iterative bottom up (callee to caller) and top down (caller to callee)
@@ -728,9 +730,17 @@ class HloDataflowPropagation {
 
  private:
   absl::Status FlushPending(bool* dirty, bool* changed);
+  absl::InlinedVector<HloInstruction*, 2> GetCallBoundaryUsers(
+      const HloInstruction* instruction);
 
   const HloDataflowAnalysis* dataflow_analysis_;
   HloCallBoundaryOptions options_;
+  // Caches call-boundary users (in `users()` order) for high-fanout
+  // instructions across `PropagateForValue` calls. Assumes instruction user
+  // lists are immutable while `dataflow_analysis_` is bound.
+  absl::flat_hash_map<const HloInstruction*,
+                      absl::InlinedVector<HloInstruction*, 2>>
+      call_boundary_users_cache_;
 };
 
 // Each pair {operand, output_index} means: values in the subtree of operand

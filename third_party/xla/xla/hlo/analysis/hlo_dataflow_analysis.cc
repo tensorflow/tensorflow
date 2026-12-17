@@ -466,6 +466,40 @@ bool MayUseOperandValue(const ShapeIndex& operand_index,
   }
 }
 
+// Maximum number of users scanned directly before caching the filtered
+// call-boundary users of an instruction across PropagateForValue calls.
+constexpr int64_t kMaxCallBoundaryUsersToScan = 8;
+
+// Returns true if `callsite`'s opcode is enabled in `options` as a call
+// boundary (without checking execution threads or scan associativity).
+bool IsCallBoundaryCandidate(const HloInstruction* callsite,
+                             const HloCallBoundaryOptions& options) {
+  switch (callsite->opcode()) {
+    case HloOpcode::kCall:
+      return options.include_calls;
+    case HloOpcode::kWhile:
+    case HloOpcode::kConditional:
+    case HloOpcode::kAsyncStart:
+      return options.include_control_flow;
+    case HloOpcode::kFusion:
+      return options.include_fusions;
+    case HloOpcode::kScan:
+      return options.include_associative_scans;
+    default:
+      return false;
+  }
+}
+
+// Returns true if `inst` may propagate across a call boundary in
+// `PropagateCallerOutputToCallees` or `PropagateCallerOperandToCallees`
+// (`kWhile` is routed through `PropagateWhileBoundary` regardless of
+// `options.include_control_flow`).
+bool IsCallerBoundaryCandidate(const HloInstruction* inst,
+                               const HloCallBoundaryOptions& options) {
+  return inst->opcode() == HloOpcode::kWhile ||
+         IsCallBoundaryCandidate(inst, options);
+}
+
 }  // namespace
 using absl::StrAppend;
 using absl::StrCat;
@@ -2774,25 +2808,25 @@ absl::Status HloDataflowPropagation::ForEachCallBoundaryWithStatus(
     const HloInstruction* callsite,
     absl::FunctionRef<absl::Status(const HloCallBoundary&)> fn,
     const HloCallBoundaryOptions& options) {
-  if (callsite == nullptr) {
+  if (callsite == nullptr || !IsCallBoundaryCandidate(callsite, options)) {
     return absl::OkStatus();
   }
-  auto is_thread_included = [&](absl::string_view thread) {
-    return options.execution_threads == nullptr ||
-           HloInstruction::IsThreadIncluded(thread, *options.execution_threads);
+  const bool filter_threads = options.execution_threads != nullptr &&
+                              !options.execution_threads->empty();
+  auto is_computation_thread_included = [&](const HloComputation* comp) {
+    return !filter_threads ||
+           HloInstruction::IsThreadIncluded(comp->execution_thread(),
+                                            *options.execution_threads);
   };
   if (callsite->parent() != nullptr &&
-      !is_thread_included(callsite->parent()->execution_thread())) {
+      !is_computation_thread_included(callsite->parent())) {
     return absl::OkStatus();
   }
   const auto& operands = callsite->operands();
   switch (callsite->opcode()) {
     case HloOpcode::kCall: {
-      if (!options.include_calls) {
-        return absl::OkStatus();
-      }
       HloComputation* callee = callsite->to_apply();
-      if (callee != nullptr && is_thread_included(callee->execution_thread())) {
+      if (callee != nullptr && is_computation_thread_included(callee)) {
         return fn(HloCallBoundary(callsite, callee, operands,
                                   /*first_operand_index_in=*/0,
                                   /*root_feeds_callsite_in=*/true,
@@ -2801,19 +2835,15 @@ absl::Status HloDataflowPropagation::ForEachCallBoundaryWithStatus(
       return absl::OkStatus();
     }
     case HloOpcode::kWhile: {
-      if (!options.include_control_flow) {
-        return absl::OkStatus();
-      }
       HloComputation* condition = callsite->while_condition();
-      if (condition != nullptr &&
-          is_thread_included(condition->execution_thread())) {
+      if (condition != nullptr && is_computation_thread_included(condition)) {
         ABSL_RETURN_IF_ERROR(fn(HloCallBoundary(callsite, condition, operands,
                                            /*first_operand_index_in=*/0,
                                            /*root_feeds_callsite_in=*/false,
                                            /*callsite_output_prefix_in=*/{})));
       }
       HloComputation* body = callsite->while_body();
-      if (body != nullptr && is_thread_included(body->execution_thread())) {
+      if (body != nullptr && is_computation_thread_included(body)) {
         ABSL_RETURN_IF_ERROR(fn(HloCallBoundary(callsite, body, operands,
                                            /*first_operand_index_in=*/0,
                                            /*root_feeds_callsite_in=*/true,
@@ -2822,14 +2852,10 @@ absl::Status HloDataflowPropagation::ForEachCallBoundaryWithStatus(
       return absl::OkStatus();
     }
     case HloOpcode::kConditional: {
-      if (!options.include_control_flow) {
-        return absl::OkStatus();
-      }
       const absl::Span<HloInstruction* const> all_operands(operands);
       for (int64_t b = 0; b < callsite->branch_count(); ++b) {
         HloComputation* branch = callsite->branch_computation(b);
-        if (branch == nullptr ||
-            !is_thread_included(branch->execution_thread())) {
+        if (branch == nullptr || !is_computation_thread_included(branch)) {
           continue;
         }
         const int64_t op_idx = b + 1;
@@ -2845,13 +2871,13 @@ absl::Status HloDataflowPropagation::ForEachCallBoundaryWithStatus(
       return absl::OkStatus();
     }
     case HloOpcode::kAsyncStart: {
-      if (!options.include_control_flow ||
-          !is_thread_included(callsite->async_execution_thread())) {
+      if (filter_threads &&
+          !HloInstruction::IsThreadIncluded(callsite->async_execution_thread(),
+                                            *options.execution_threads)) {
         return absl::OkStatus();
       }
       HloComputation* wrapped = callsite->async_wrapped_computation();
-      if (wrapped != nullptr &&
-          is_thread_included(wrapped->execution_thread())) {
+      if (wrapped != nullptr && is_computation_thread_included(wrapped)) {
         return fn(HloCallBoundary(callsite, wrapped, operands,
                                   /*first_operand_index_in=*/0,
                                   /*root_feeds_callsite_in=*/true,
@@ -2860,11 +2886,8 @@ absl::Status HloDataflowPropagation::ForEachCallBoundaryWithStatus(
       return absl::OkStatus();
     }
     case HloOpcode::kFusion: {
-      if (!options.include_fusions) {
-        return absl::OkStatus();
-      }
       HloComputation* fused = callsite->fused_instructions_computation();
-      if (fused != nullptr && is_thread_included(fused->execution_thread())) {
+      if (fused != nullptr && is_computation_thread_included(fused)) {
         return fn(HloCallBoundary(callsite, fused, operands,
                                   /*first_operand_index_in=*/0,
                                   /*root_feeds_callsite_in=*/true,
@@ -2873,13 +2896,12 @@ absl::Status HloDataflowPropagation::ForEachCallBoundaryWithStatus(
       return absl::OkStatus();
     }
     case HloOpcode::kScan: {
-      if (!options.include_associative_scans ||
-          Cast<HloScanInstruction>(callsite)->is_associative() !=
-              TRI_STATE_TRUE) {
+      if (Cast<HloScanInstruction>(callsite)->is_associative() !=
+          TRI_STATE_TRUE) {
         return absl::OkStatus();
       }
       HloComputation* body = callsite->to_apply();
-      if (body != nullptr && is_thread_included(body->execution_thread())) {
+      if (body != nullptr && is_computation_thread_included(body)) {
         return fn(HloCallBoundary(callsite, body, operands,
                                   /*first_operand_index_in=*/0,
                                   /*root_feeds_callsite_in=*/true,
@@ -3082,6 +3104,28 @@ absl::Status HloDataflowPropagation::FlushPending(bool* dirty, bool* changed) {
   return absl::OkStatus();
 }
 
+absl::InlinedVector<HloInstruction*, 2>
+HloDataflowPropagation::GetCallBoundaryUsers(
+    const HloInstruction* instruction) {
+  auto collect_users = [&]() {
+    absl::InlinedVector<HloInstruction*, 2> users;
+    for (HloInstruction* user : instruction->users()) {
+      if (IsCallerBoundaryCandidate(user, options_)) {
+        users.push_back(user);
+      }
+    }
+    return users;
+  };
+  if (instruction->user_count() <= kMaxCallBoundaryUsersToScan) {
+    return collect_users();
+  }
+  auto [it, inserted] = call_boundary_users_cache_.try_emplace(instruction);
+  if (inserted) {
+    it->second = collect_users();
+  }
+  return it->second;
+}
+
 absl::Status HloDataflowPropagation::PropagateWhileBoundary(
     const HloInstruction* while_inst, const ShapeIndex& index,
     const HloInstruction* fallback_source, bool allow_override, bool* changed,
@@ -3241,20 +3285,33 @@ absl::Status HloDataflowPropagation::PropagateForValue(const HloValue& value) {
     HloInstruction* inst = pos.instruction;
     const ShapeIndex& index = pos.index;
     HloComputation* computation = inst->parent();
-    if (!IsComputationIncluded(computation) || !HasValueAt(inst, index)) {
+    if (!IsComputationIncluded(computation)) {
       continue;
     }
-    if (inst->opcode() == HloOpcode::kParameter) {
+    const bool is_parameter = inst->opcode() == HloOpcode::kParameter;
+    const bool is_root =
+        computation != nullptr && inst == computation->root_instruction();
+    const bool is_caller_output = IsCallerBoundaryCandidate(inst, options_);
+    absl::InlinedVector<HloInstruction*, 2> call_users =
+        GetCallBoundaryUsers(inst);
+    if ((!is_parameter && !is_root && !is_caller_output &&
+         call_users.empty()) ||
+        !HasValueAt(inst, index)) {
+      continue;
+    }
+    if (is_parameter) {
       ABSL_RETURN_IF_ERROR(PropagateParameterToCallers(
           inst, index, /*allow_override=*/false, /*changed=*/nullptr));
     }
-    if (inst == computation->root_instruction()) {
+    if (is_root) {
       ABSL_RETURN_IF_ERROR(PropagateRootToCallers(
           inst, index, /*allow_override=*/false, /*changed=*/nullptr));
     }
-    ABSL_RETURN_IF_ERROR(PropagateCallerOutputToCallees(
-        inst, index, /*allow_override=*/false, /*changed=*/nullptr));
-    for (HloInstruction* user : inst->users()) {
+    if (is_caller_output) {
+      ABSL_RETURN_IF_ERROR(PropagateCallerOutputToCallees(
+          inst, index, /*allow_override=*/false, /*changed=*/nullptr));
+    }
+    for (HloInstruction* user : call_users) {
       ABSL_RETURN_IF_ERROR(PropagateCallerOperandToCallees(
           user, inst, index, /*allow_override=*/false, /*changed=*/nullptr));
     }
@@ -3366,6 +3423,7 @@ absl::Status HloDataflowPropagation::PropagateCallerToCallees(
 
 absl::Status HloDataflowPropagation::Run(
     absl::Span<HloComputation* const> computations) {
+  call_boundary_users_cache_.clear();
   ResetPropagationState();
   bool changed = true;
   while (changed) {

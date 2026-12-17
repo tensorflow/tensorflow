@@ -28,6 +28,7 @@ limitations under the License.
 #include <gtest/gtest.h>
 #include "absl/algorithm/container.h"
 #include "absl/container/flat_hash_map.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
@@ -5259,6 +5260,68 @@ ENTRY main {
             &analysis->GetValueDefinedAt(add));
 }
 
+class TagPropagation final : public HloDataflowPropagation {
+ public:
+  explicit TagPropagation(const HloDataflowAnalysis* analysis)
+      : HloDataflowPropagation(analysis) {}
+
+  void SetTag(const HloInstruction* inst, const ShapeIndex& index, int tag) {
+    for (const HloValue* val :
+         dataflow_analysis().GetValueSet(inst, index).values()) {
+      tags_[val->id()] = tag;
+    }
+  }
+
+  std::optional<int> GetTag(const HloInstruction* inst,
+                            const ShapeIndex& index = {}) const {
+    std::optional<int> result;
+    for (const HloValue* val :
+         dataflow_analysis().GetValueSet(inst, index).values()) {
+      auto it = tags_.find(val->id());
+      if (it == tags_.end()) {
+        return std::nullopt;
+      }
+      if (result.has_value() && *result != it->second) {
+        return std::nullopt;
+      }
+      result = it->second;
+    }
+    return result;
+  }
+
+ protected:
+  bool HasValueAt(const HloInstruction* instruction,
+                  const ShapeIndex& index) const override {
+    return GetTag(instruction, index).has_value();
+  }
+
+  absl::Status PropagateAcrossEdge(const HloInstruction* src_instruction,
+                                   const ShapeIndex& src_index,
+                                   const HloInstruction* dst_instruction,
+                                   const ShapeIndex& dst_index,
+                                   bool allow_override,
+                                   bool* changed) override {
+    std::optional<int> src_tag = GetTag(src_instruction, src_index);
+    if (!src_tag.has_value()) {
+      return absl::OkStatus();
+    }
+    for (const HloValue* val :
+         dataflow_analysis().GetValueSet(dst_instruction, dst_index).values()) {
+      auto it = tags_.find(val->id());
+      if (it == tags_.end() || (allow_override && it->second != *src_tag)) {
+        tags_[val->id()] = *src_tag;
+        if (changed != nullptr) {
+          *changed = true;
+        }
+      }
+    }
+    return absl::OkStatus();
+  }
+
+ private:
+  absl::flat_hash_map<HloValue::Id, int> tags_;
+};
+
 TEST_F(HloDataflowAnalysisTest, DataflowPropagationCallBoundaries) {
   const char* hlo_text = R"hlo(
 HloModule module
@@ -5376,69 +5439,6 @@ ENTRY main {
       });
   EXPECT_EQ(while_boundary_insts.size(), 5);
 
-  class TagPropagation final : public HloDataflowPropagation {
-   public:
-    explicit TagPropagation(const HloDataflowAnalysis* analysis)
-        : HloDataflowPropagation(analysis) {}
-
-    void SetTag(const HloInstruction* inst, const ShapeIndex& index, int tag) {
-      for (const HloValue* val :
-           dataflow_analysis().GetValueSet(inst, index).values()) {
-        tags_[val->id()] = tag;
-      }
-    }
-
-    std::optional<int> GetTag(const HloInstruction* inst,
-                              const ShapeIndex& index = {}) const {
-      std::optional<int> result;
-      for (const HloValue* val :
-           dataflow_analysis().GetValueSet(inst, index).values()) {
-        auto it = tags_.find(val->id());
-        if (it == tags_.end()) {
-          return std::nullopt;
-        }
-        if (result.has_value() && *result != it->second) {
-          return std::nullopt;
-        }
-        result = it->second;
-      }
-      return result;
-    }
-
-   protected:
-    bool HasValueAt(const HloInstruction* instruction,
-                    const ShapeIndex& index) const override {
-      return GetTag(instruction, index).has_value();
-    }
-
-    absl::Status PropagateAcrossEdge(const HloInstruction* src_instruction,
-                                     const ShapeIndex& src_index,
-                                     const HloInstruction* dst_instruction,
-                                     const ShapeIndex& dst_index,
-                                     bool allow_override,
-                                     bool* changed) override {
-      std::optional<int> src_tag = GetTag(src_instruction, src_index);
-      if (!src_tag.has_value()) {
-        return absl::OkStatus();
-      }
-      for (const HloValue* val : dataflow_analysis()
-                                     .GetValueSet(dst_instruction, dst_index)
-                                     .values()) {
-        auto it = tags_.find(val->id());
-        if (it == tags_.end() || (allow_override && it->second != *src_tag)) {
-          tags_[val->id()] = *src_tag;
-          if (changed != nullptr) {
-            *changed = true;
-          }
-        }
-      }
-      return absl::OkStatus();
-    }
-
-   private:
-    absl::flat_hash_map<HloValue::Id, int> tags_;
-  };
-
   HloInstruction* x = FindInstruction(module_.get(), "x");
   std::vector<HloComputation*> computations =
       module_->MakeComputationPostOrder();
@@ -5460,6 +5460,167 @@ ENTRY main {
                 42);
     }
   }
+}
+
+TEST_F(HloDataflowAnalysisTest, PropagateForValueCachesHighFanoutUsers) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule wide_tuple_prop
+
+callee {
+  p = (f32[], f32[], f32[]) parameter(0)
+  ROOT g0 = f32[] get-tuple-element(p), index=0
+}
+
+while_cond {
+  p = (f32[], f32[], f32[]) parameter(0)
+  ROOT c = pred[] constant(false)
+}
+
+while_body {
+  ROOT p = (f32[], f32[], f32[]) parameter(0)
+}
+
+ENTRY main {
+  p0 = f32[] parameter(0)
+  p1 = f32[] parameter(1)
+  p2 = f32[] parameter(2)
+  wide = (f32[], f32[], f32[]) tuple(p0, p1, p2)
+  call_inst = f32[] call(wide), to_apply=callee
+  while_inst = (f32[], f32[], f32[]) while(wide),
+      condition=while_cond, body=while_body
+  local_wide = (f32[], f32[], f32[]) tuple(p0, p1, p2)
+  ROOT out = (f32[], (f32[], f32[], f32[]), (f32[], f32[], f32[]))
+      tuple(call_inst, while_inst, local_wide)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(
+      module_, ParseAndReturnVerifiedModule(kHlo, GetModuleConfigForTest()));
+
+  HloComputation* entry = module_->entry_computation();
+  HloInstruction* wide = FindInstruction(module_.get(), "wide");
+  HloInstruction* local_wide = FindInstruction(module_.get(), "local_wide");
+  // Add >8 non-call users so both tuples exercise the user-list cache.
+  for (int i = 0; i < 9; ++i) {
+    entry->AddInstruction(HloInstruction::CreateGetTupleElement(wide, i % 3));
+    entry->AddInstruction(
+        HloInstruction::CreateGetTupleElement(local_wide, i % 3));
+  }
+
+  auto run_analysis = [&]() {
+    return HloDataflowAnalysis::Run(*module_, /*ssa_form=*/false,
+                                    /*bitcast_defines_value=*/false,
+                                    /*execution_threads=*/{},
+                                    /*propagate_through_calls=*/false,
+                                    /*precompute_uses=*/std::nullopt,
+                                    /*propagate_through_control_flow=*/false);
+  };
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloDataflowAnalysis> analysis,
+                       run_analysis());
+  TagPropagation prop(analysis.get());
+  HloInstruction* callee_param =
+      module_->GetComputationWithName("callee")->parameter_instruction(0);
+  HloInstruction* while_body_param =
+      module_->GetComputationWithName("while_body")->parameter_instruction(0);
+  HloInstruction* while_inst = FindInstruction(module_.get(), "while_inst");
+
+  // Two values populate and then hit the cache on `wide` and `local_wide`.
+  for (int64_t i = 0; i < 2; ++i) {
+    HloInstruction* param = entry->parameter_instruction(i);
+    const int tag = 100 + static_cast<int>(i);
+    prop.SetTag(param, {}, tag);
+    ASSERT_OK(prop.PropagateForValue(analysis->GetUniqueValueAt(param)));
+    EXPECT_EQ(prop.GetTag(callee_param, {i}), tag);
+    EXPECT_EQ(prop.GetTag(while_body_param, {i}), tag);
+    EXPECT_EQ(prop.GetTag(while_inst, {i}), tag);
+  }
+
+  // Re-binding a fresh analysis invalidates cached call-boundary user lists.
+  HloInstruction* p2 = entry->parameter_instruction(2);
+  HloComputation* extra_callee = module_->AddEmbeddedComputation(
+      module_->GetComputationWithName("callee")->Clone("extra_callee"));
+  entry->AddInstruction(
+      HloInstruction::CreateCall(p2->shape(), {wide}, extra_callee));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloDataflowAnalysis> analysis2,
+                       run_analysis());
+  prop.set_dataflow_analysis(analysis2.get());
+  prop.SetTag(p2, {}, 200);
+  ASSERT_OK(prop.PropagateForValue(analysis2->GetUniqueValueAt(p2)));
+  EXPECT_EQ(prop.GetTag(callee_param, {2}), 200);
+  EXPECT_EQ(prop.GetTag(extra_callee->parameter_instruction(0), {2}), 200);
+  EXPECT_EQ(prop.GetTag(while_body_param, {2}), 200);
+  EXPECT_EQ(prop.GetTag(while_inst, {2}), 200);
+}
+
+TEST_F(HloDataflowAnalysisTest,
+       ForEachCallBoundaryRespectsOptionsAndExecutionThreads) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule boundary_options_threads
+
+callee_main {
+  ROOT p = f32[4] parameter(0)
+}
+
+async_aux {
+  ROOT p = f32[4] parameter(0)
+}, execution_thread="aux"
+
+ENTRY main {
+  x = f32[4] parameter(0)
+  called = f32[4] call(x), to_apply=callee_main
+  async_start = ((f32[4]), f32[4], u32[]) async-start(called),
+      async_execution_thread="aux", calls=async_aux
+  async_done = f32[4] async-done(async_start)
+  ROOT out = f32[4] add(called, async_done)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(
+      module_, ParseAndReturnVerifiedModule(kHlo, GetModuleConfigForTest()));
+
+  HloInstruction* called = FindInstruction(module_.get(), "called");
+  HloInstruction* async_start = FindInstruction(module_.get(), "async_start");
+  HloInstruction* out = FindInstruction(module_.get(), "out");
+
+  auto count_boundaries = [](const HloInstruction* inst,
+                             const HloCallBoundaryOptions& options) {
+    int count = 0;
+    HloDataflowPropagation::ForEachCallBoundary(
+        inst, [&](const HloCallBoundary&) { ++count; }, options);
+    return count;
+  };
+
+  EXPECT_EQ(count_boundaries(out, HloCallBoundaryOptions()), 0);
+  EXPECT_EQ(count_boundaries(called, HloCallBoundaryOptions(
+                                         /*include_calls_in=*/false,
+                                         /*include_control_flow_in=*/true,
+                                         /*include_fusions_in=*/true)),
+            0);
+  EXPECT_EQ(count_boundaries(async_start, HloCallBoundaryOptions(
+                                              /*include_calls_in=*/true,
+                                              /*include_control_flow_in=*/false,
+                                              /*include_fusions_in=*/true)),
+            0);
+
+  auto with_threads =
+      [](const absl::flat_hash_set<absl::string_view>& threads) {
+        return HloCallBoundaryOptions(/*include_calls_in=*/true,
+                                      /*include_control_flow_in=*/true,
+                                      /*include_fusions_in=*/true,
+                                      /*include_associative_scans_in=*/true,
+                                      /*execution_threads_in=*/&threads);
+      };
+
+  absl::flat_hash_set<absl::string_view> empty_threads;
+  EXPECT_EQ(count_boundaries(async_start, with_threads(empty_threads)), 1);
+
+  absl::flat_hash_set<absl::string_view> main_only = {"main"};
+  EXPECT_EQ(count_boundaries(called, with_threads(main_only)), 1);
+  EXPECT_EQ(count_boundaries(async_start, with_threads(main_only)), 0);
+
+  absl::flat_hash_set<absl::string_view> aux_only = {"aux"};
+  EXPECT_EQ(count_boundaries(called, with_threads(aux_only)), 0);
+
+  absl::flat_hash_set<absl::string_view> main_and_aux = {"main", "aux"};
+  EXPECT_EQ(count_boundaries(async_start, with_threads(main_and_aux)), 1);
 }
 
 TEST_P(HloDataflowAnalysisTest, LateBoundAsyncStartWrappingDynamicUpdateSlice) {
