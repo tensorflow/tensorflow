@@ -14,6 +14,7 @@ limitations under the License.
 
 #include <cstdint>
 
+#include "absl/base/thread_annotations.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
@@ -49,6 +50,12 @@ constexpr int64_t ComputePcieBandwidthFromSpeedAndWidth(
                               width / 8.0 * efficiency);
 }
 
+absl::StatusOr<PcieLinkStatus> QueryLinkStatus(const BdfComponents& bdf)
+    ABSL_EXCLUSIVE_LOCKS_REQUIRED(smi_mutex) {
+  ABSL_ASSIGN_OR_RETURN(SmiDeviceHandle device, FindDevice(bdf));
+  return QueryPcieLinkStatus(device);
+}
+
 }  // namespace
 
 absl::StatusOr<int64_t> GetRocmPcieBandwidth(absl::string_view pci_bus_id) {
@@ -57,8 +64,22 @@ absl::StatusOr<int64_t> GetRocmPcieBandwidth(absl::string_view pci_bus_id) {
   ABSL_RETURN_IF_ERROR(InitSmi());
 
   ABSL_ASSIGN_OR_RETURN(BdfComponents bdf, ParseBdf(pci_bus_id));
-  ABSL_ASSIGN_OR_RETURN(SmiDeviceHandle device, FindDevice(bdf));
-  ABSL_ASSIGN_OR_RETURN(PcieLinkStatus link, QueryPcieLinkStatus(device));
+  absl::StatusOr<PcieLinkStatus> status = QueryLinkStatus(bdf);
+  if (!status.ok() && bdf.function != 0) {
+    // The link belongs to the card, and only function 0 of an SR-IOV card
+    // reports it; the others answer NOT_SUPPORTED. Reading function 0
+    // describes this device correctly and keeps every process on the host in
+    // agreement, which matters because the result feeds comparisons made
+    // across processes, such as the distributed topology fingerprint.
+    BdfComponents physical_function = bdf;
+    physical_function.function = 0;
+    if (absl::StatusOr<PcieLinkStatus> shared =
+            QueryLinkStatus(physical_function);
+        shared.ok()) {
+      status = shared;
+    }
+  }
+  ABSL_ASSIGN_OR_RETURN(PcieLinkStatus link, status);
 
   uint32_t speed_mt_per_sec = link.speed_mt_per_sec;
   uint16_t width = link.width;

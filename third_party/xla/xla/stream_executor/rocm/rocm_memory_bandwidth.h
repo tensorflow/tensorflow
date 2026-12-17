@@ -29,6 +29,11 @@ namespace stream_executor::gpu {
 //   2. a per-gfx peak for architectures the formula gets wrong;
 //   3. the legacy formula otherwise (correct on HBM2/HBM2e).
 //
+// Tier 1 is resolved per card rather than per PCI function: only function 0
+// of an SR-IOV card serves telemetry, so a query for a secondary function
+// falls back to function 0 instead of dropping to a lower tier. Without that,
+// two processes on one host report different bandwidths for the same GPU.
+//
 // `pci_bus_id` identifies the device to SMI. `mem_bus_width_bits` and
 // `mem_clock_khz` come from hipDeviceProp_t (memoryBusWidth, memoryClockRate)
 // and feed the formula.

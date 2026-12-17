@@ -101,7 +101,16 @@ absl::StatusOr<PjRtEnvironment> GetPjRtEnvironmentForGpu(
     CHECK_GT(gpu_options.num_nodes, 1);
   }
 
-  ABSL_ASSIGN_OR_RETURN(env.client, CreateGpuClient(gpu_options));
+  // Log here rather than relying on the caller: `env` owns the distributed
+  // runtime client, and destroying it blocks on the coordination service
+  // shutdown barrier until that barrier times out. Peers that are still
+  // working never reach the barrier, so the service fails it and aborts every
+  // task through error polling - typically before the caller gets a chance to
+  // report this status. Without this log the only surviving evidence is a
+  // shutdown barrier timeout that names no root cause.
+  ABSL_ASSIGN_OR_RETURN(env.client, CreateGpuClient(gpu_options),
+                   _.LogError() << "Failed to create GPU client for node "
+                                << gpu_options.node_id);
   return env;
 }
 

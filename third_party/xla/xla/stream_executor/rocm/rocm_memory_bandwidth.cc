@@ -15,6 +15,7 @@ limitations under the License.
 #include <cstdint>
 #include <string>
 
+#include "absl/base/thread_annotations.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
@@ -30,6 +31,13 @@ namespace {
 
 constexpr int64_t kGbps = int64_t{1000} * 1000 * 1000;
 
+absl::StatusOr<int64_t> QueryFirmwarePeak(const BdfComponents& bdf)
+    ABSL_EXCLUSIVE_LOCKS_REQUIRED(smi_mutex) {
+  ABSL_ASSIGN_OR_RETURN(SmiDeviceHandle device, FindDevice(bdf));
+  ABSL_ASSIGN_OR_RETURN(uint64_t gbps, QueryPeakMemoryBandwidthGbps(device));
+  return static_cast<int64_t>(gbps) * kGbps;
+}
+
 // Tier 1, the firmware peak.
 absl::StatusOr<int64_t> FirmwareBandwidth(absl::string_view pci_bus_id) {
   absl::MutexLock lock(smi_mutex);
@@ -37,10 +45,26 @@ absl::StatusOr<int64_t> FirmwareBandwidth(absl::string_view pci_bus_id) {
   ABSL_RETURN_IF_ERROR(InitSmi());
 
   ABSL_ASSIGN_OR_RETURN(BdfComponents bdf, ParseBdf(pci_bus_id));
-  ABSL_ASSIGN_OR_RETURN(SmiDeviceHandle device, FindDevice(bdf));
-  ABSL_ASSIGN_OR_RETURN(uint64_t gbps, QueryPeakMemoryBandwidthGbps(device));
+  absl::StatusOr<int64_t> peak = QueryFirmwarePeak(bdf);
+  if (peak.ok() || bdf.function == 0) {
+    return peak;
+  }
 
-  return static_cast<int64_t>(gbps) * kGbps;
+  // Firmware telemetry is served by function 0; the other functions of an
+  // SR-IOV card answer NOT_SUPPORTED. They share one memory system, so
+  // function 0 reports the peak for this device too. Resolving it per card
+  // rather than per function keeps every process on the host in agreement,
+  // which matters because the result feeds comparisons made across processes,
+  // such as the autotune cache device key and the distributed topology
+  // fingerprint.
+  BdfComponents physical_function = bdf;
+  physical_function.function = 0;
+  absl::StatusOr<int64_t> shared_peak = QueryFirmwarePeak(physical_function);
+  if (!shared_peak.ok()) {
+    // Report the failure for the requested device, which the caller logs.
+    return peak;
+  }
+  return shared_peak;
 }
 
 // Tiers 2 and 3, a per-gfx peak where the formula is known to be wrong, else
