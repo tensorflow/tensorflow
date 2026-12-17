@@ -22,6 +22,7 @@ limitations under the License.
 #include "absl/algorithm/container.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
+#include "third_party/gpus/cuda/extras/CUPTI/include/cupti_driver_cbid.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/hlo_op_profiler.h"
 #include "xla/backends/profiler/gpu/cupti_buffer_events.h"
 #include "xla/backends/profiler/gpu/cupti_collector.h"
@@ -39,8 +40,9 @@ class CuptiKernelTracer : public HloOpProfiler::KernelTracer,
     CHECK(cupti_tracer_->IsAvailable());
     profiler::CuptiTracerOptions options;
     options.cbids_selected.push_back(
-        // Not interested in API callbacks, but empty list enables them all.
-        CUPTI_DRIVER_TRACE_CBID_cu64GLMapBufferObject);
+        // Not interested in API callbacks, but an empty list enables them all.
+        // cuInit is part of the core driver API and already ran before tracing.
+        CUPTI_DRIVER_TRACE_CBID_cuInit);
     options.activities_selected.push_back(CUPTI_ACTIVITY_KIND_KERNEL);
     cupti_tracer_->Enable(options, this).IgnoreError();
   }
