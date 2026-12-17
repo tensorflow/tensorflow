@@ -4413,13 +4413,27 @@ TFLITE_NOINLINE void TypedMemset(void* ptr, T value, size_t num) {
 //
 // Note that two typenames are required, so that T=P=int32_t is considered a
 // specialization distinct from P=int32_t.
-template <typename T, typename P>
-inline void PadImpl(const tflite::PadParams& op_params,
-                    const RuntimeShape& input_shape, const T* input_data,
-                    const P* pad_value_ptr, const RuntimeShape& output_shape,
-                    T* output_data) {
+// Fills `num` elements at `ptr` with the element that `value` points to.
+using PadFillFn = void (*)(void* ptr, const void* value, size_t num);
+
+template <typename T>
+void PadFill(void* ptr, const void* value, size_t num) {
+  TypedMemset<T>(ptr, *static_cast<const T*>(value), num);
+}
+
+// The body of PadImpl() for elements of `element_size` bytes. This is
+// deliberately not a template: nothing in it depends on the element type other
+// than the element size and how a region is filled with the pad value, so all
+// instantiations of PadImpl() share this one copy. `fill` is called once per
+// padded region and the data is copied with memcpy, as before.
+TFLITE_NOINLINE inline void PadImplGeneric(
+    const tflite::PadParams& op_params, const RuntimeShape& input_shape,
+    const void* input_data, const void* pad_value_ptr, size_t element_size,
+    PadFillFn fill, const RuntimeShape& output_shape, void* output_data) {
   ruy::profiler::ScopeLabel label("PadImpl");
   const int max_supported_dims = 5;
+  const char* const input = static_cast<const char*>(input_data);
+  char* const output = static_cast<char*>(output_data);
   const RuntimeShape ext_input_shape =
       RuntimeShape::ExtendedShape(max_supported_dims, input_shape);
   const RuntimeShape ext_output_shape =
@@ -4468,92 +4482,105 @@ inline void PadImpl(const tflite::PadParams& op_params,
   const int right_c_padding = right_padding_copy[4];
 
   const int input_depth = ext_input_shape.Dims(4);
-  const T pad_value = *pad_value_ptr;
 
   if (left_b_padding != 0) {
-    TypedMemset<T>(output_data, pad_value,
-                   left_b_padding * output_spatial_dim1 * output_spatial_dim2 *
-                       output_spatial_dim3 * output_channel);
+    fill(output, pad_value_ptr,
+         left_b_padding * output_spatial_dim1 * output_spatial_dim2 *
+             output_spatial_dim3 * output_channel);
   }
   for (int out_b = left_b_padding; out_b < output_batch - right_b_padding;
        ++out_b) {
     if (left_s1_padding != 0) {
-      TypedMemset<T>(output_data + Offset(ext_output_shape, out_b, 0, 0, 0, 0),
-                     pad_value,
-                     left_s1_padding * output_spatial_dim2 *
-                         output_spatial_dim3 * output_channel);
+      fill(output + Offset(ext_output_shape, out_b, 0, 0, 0, 0) * element_size,
+           pad_value_ptr,
+           left_s1_padding * output_spatial_dim2 * output_spatial_dim3 *
+               output_channel);
     }
     for (int out_p = left_s1_padding;
          out_p < output_spatial_dim1 - right_s1_padding; ++out_p) {
       if (left_s2_padding != 0) {
-        TypedMemset<T>(
-            output_data + Offset(ext_output_shape, out_b, out_p, 0, 0, 0),
-            pad_value, left_s2_padding * output_spatial_dim3 * output_channel);
+        fill(output +
+                 Offset(ext_output_shape, out_b, out_p, 0, 0, 0) * element_size,
+             pad_value_ptr,
+             left_s2_padding * output_spatial_dim3 * output_channel);
       }
       for (int out_h = left_s2_padding;
            out_h < output_spatial_dim2 - right_s2_padding; ++out_h) {
         if (left_s3_padding != 0) {
-          TypedMemset<T>(
-              output_data + Offset(ext_output_shape, out_b, out_p, out_h, 0, 0),
-              pad_value, left_s3_padding * output_channel);
+          fill(output + Offset(ext_output_shape, out_b, out_p, out_h, 0, 0) *
+                            element_size,
+               pad_value_ptr, left_s3_padding * output_channel);
         }
         for (int out_w = left_s3_padding;
              out_w < output_spatial_dim3 - right_s3_padding; ++out_w) {
           if (left_c_padding != 0) {
-            TypedMemset<T>(output_data + Offset(ext_output_shape, out_b, out_p,
-                                                out_h, out_w, 0),
-                           pad_value, left_c_padding);
+            fill(output +
+                     Offset(ext_output_shape, out_b, out_p, out_h, out_w, 0) *
+                         element_size,
+                 pad_value_ptr, left_c_padding);
           }
 
           if (input_depth != 0) {
-            T* out = output_data + Offset(ext_output_shape, out_b, out_p, out_h,
-                                          out_w, left_c_padding);
-            const T* in =
-                input_data + Offset(ext_input_shape, out_b - left_b_padding,
-                                    out_p - left_s1_padding,
-                                    out_h - left_s2_padding,
-                                    out_w - left_s3_padding, 0);
-            memcpy(out, in, input_depth * sizeof(T));
+            char* out = output + Offset(ext_output_shape, out_b, out_p, out_h,
+                                        out_w, left_c_padding) *
+                                     element_size;
+            const char* in =
+                input + Offset(ext_input_shape, out_b - left_b_padding,
+                               out_p - left_s1_padding, out_h - left_s2_padding,
+                               out_w - left_s3_padding, 0) *
+                            element_size;
+            memcpy(out, in, input_depth * element_size);
           }
 
           if (right_c_padding != 0) {
-            TypedMemset<T>(
-                output_data + Offset(ext_output_shape, out_b, out_p, out_h,
-                                     out_w, output_channel - right_c_padding),
-                pad_value, right_c_padding);
+            fill(output + Offset(ext_output_shape, out_b, out_p, out_h, out_w,
+                                 output_channel - right_c_padding) *
+                              element_size,
+                 pad_value_ptr, right_c_padding);
           }
         }
         if (right_s3_padding != 0) {
-          TypedMemset<T>(
-              output_data + Offset(ext_output_shape, out_b, out_p, out_h,
-                                   output_spatial_dim3 - right_s3_padding, 0),
-              pad_value, right_s3_padding * output_channel);
+          fill(output + Offset(ext_output_shape, out_b, out_p, out_h,
+                               output_spatial_dim3 - right_s3_padding, 0) *
+                            element_size,
+               pad_value_ptr, right_s3_padding * output_channel);
         }
       }
       if (right_s2_padding != 0) {
-        TypedMemset<T>(
-            output_data + Offset(ext_output_shape, out_b, out_p,
-                                 output_spatial_dim2 - right_s2_padding, 0, 0),
-            pad_value, right_s2_padding * output_spatial_dim3 * output_channel);
+        fill(output + Offset(ext_output_shape, out_b, out_p,
+                             output_spatial_dim2 - right_s2_padding, 0, 0) *
+                          element_size,
+             pad_value_ptr,
+             right_s2_padding * output_spatial_dim3 * output_channel);
       }
     }
     if (right_s1_padding != 0) {
-      TypedMemset<T>(
-          output_data + Offset(ext_output_shape, out_b,
-                               output_spatial_dim1 - right_s1_padding, 0, 0, 0),
-          pad_value,
-          right_s1_padding * output_spatial_dim2 * output_spatial_dim3 *
-              output_channel);
+      fill(output + Offset(ext_output_shape, out_b,
+                           output_spatial_dim1 - right_s1_padding, 0, 0, 0) *
+                        element_size,
+           pad_value_ptr,
+           right_s1_padding * output_spatial_dim2 * output_spatial_dim3 *
+               output_channel);
     }
   }
   if (right_b_padding != 0) {
-    TypedMemset<T>(
-        output_data + Offset(ext_output_shape, output_batch - right_b_padding,
-                             0, 0, 0, 0),
-        pad_value,
-        right_b_padding * output_spatial_dim1 * output_spatial_dim2 *
-            output_spatial_dim3 * output_channel);
+    fill(output + Offset(ext_output_shape, output_batch - right_b_padding, 0, 0,
+                         0, 0) *
+                      element_size,
+         pad_value_ptr,
+         right_b_padding * output_spatial_dim1 * output_spatial_dim2 *
+             output_spatial_dim3 * output_channel);
   }
+}
+
+template <typename T, typename P>
+inline void PadImpl(const tflite::PadParams& op_params,
+                    const RuntimeShape& input_shape, const T* input_data,
+                    const P* pad_value_ptr, const RuntimeShape& output_shape,
+                    T* output_data) {
+  const T pad_value = *pad_value_ptr;
+  PadImplGeneric(op_params, input_shape, input_data, &pad_value, sizeof(T),
+                 &PadFill<T>, output_shape, output_data);
 }
 
 template <typename T, typename P>
