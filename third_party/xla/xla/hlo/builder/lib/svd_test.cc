@@ -31,6 +31,7 @@ limitations under the License.
 #include "xla/hlo/builder/xla_builder.h"
 #include "xla/literal.h"
 #include "xla/literal_util.h"
+#include "xla/service/hlo_runner_interface.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/tests/client_library_test_runner_mixin.h"
@@ -61,6 +62,13 @@ class SVDTest : public ClientLibraryTestRunnerMixin<
             {12, 48, 6, 62, 3},
         },
     };
+  }
+
+  // Large matrices run thousands of Jacobi while-loop iterations, each with a
+  // host round trip that raises GPU completion interrupts. On ROCm SR-IOV VFs
+  // this overflows the interrupt ring, and the overflow resets the GPU.
+  bool SkipLargeMatrixOnRocm() {
+    return test_runner().HasProperty(HloRunnerPropertyTag::kUsingGpuRocm);
   }
 
   Array3D<float> GetUnitMatrix3D(int32_t batch_dim, int32_t mat_dim) {
@@ -250,6 +258,9 @@ TEST_F(SVDTest, Various_Size_Random_Matrix_512x128) {
   if (test::DeviceIs(test::kInterpreter)) {
     GTEST_SKIP();
   }
+  if (SkipLargeMatrixOnRocm()) {
+    GTEST_SKIP() << "Overflows the GPU interrupt ring on ROCm.";
+  }
   XlaBuilder builder(TestName());
   Array2D<float> a_val = GenerateRandomMatrix(512, 128);
   XlaOp a;
@@ -261,6 +272,9 @@ TEST_F(SVDTest, Various_Size_Random_Matrix_512x128) {
 }
 
 TEST_F(SVDTest, Various_Size_Random_Matrix_128x256) {
+  if (SkipLargeMatrixOnRocm()) {
+    GTEST_SKIP() << "Overflows the GPU interrupt ring on ROCm.";
+  }
   XlaBuilder builder(TestName());
   Array2D<float> a_val = GenerateRandomMatrix(128, 256);
   XlaOp a;
@@ -272,6 +286,9 @@ TEST_F(SVDTest, Various_Size_Random_Matrix_128x256) {
 }
 
 TEST_F(SVDTest, Various_Size_Random_Matrix_256x128) {
+  if (SkipLargeMatrixOnRocm()) {
+    GTEST_SKIP() << "Overflows the GPU interrupt ring on ROCm.";
+  }
   XlaBuilder builder(TestName());
   Array2D<float> a_val = GenerateRandomMatrix(256, 128);
   XlaOp a;
@@ -287,6 +304,9 @@ TEST_F(SVDTest, Various_Size_Random_Matrix_128x512) {
   if (test::DeviceIs(test::kInterpreter)) {
     GTEST_SKIP();
   }
+  if (SkipLargeMatrixOnRocm()) {
+    GTEST_SKIP() << "Overflows the GPU interrupt ring on ROCm.";
+  }
   XlaBuilder builder(TestName());
   Array2D<float> a_val = GenerateRandomMatrix(128, 512);
   XlaOp a;
@@ -301,6 +321,9 @@ TEST_F(SVDTest, Various_Size_Random_Matrix_128x512) {
 TEST_F(SVDTest, Various_Size_Random_Matrix_512x256) {
   if (test::DeviceIsOneOf({test::kCpu, test::kInterpreter})) {
     GTEST_SKIP();
+  }
+  if (SkipLargeMatrixOnRocm()) {
+    GTEST_SKIP() << "Overflows the GPU interrupt ring on ROCm.";
   }
   XlaBuilder builder(TestName());
   Array2D<float> a_val = GenerateRandomMatrix(512, 256);
