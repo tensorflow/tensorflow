@@ -96,7 +96,9 @@ class CoordinationServiceAgent {
     bool agent_destruction_without_shutdown = false;
 
     // Use long polling to get error from coordination service as the error
-    // propagation mechanism.
+    // propagation mechanism. If the polling RPC itself fails (e.g. the
+    // connection to the service is lost), polling resumes after the next
+    // successful heartbeat.
     bool poll_for_error_from_service_at_startup = false;
   };
 
@@ -363,6 +365,9 @@ class CoordinationServiceAgent {
 
   // Starts sending heartbeats to the coordination service.
   void StartSendingHeartbeats();
+  // Returns true if the heartbeat thread should stop waiting for the next
+  // heartbeat interval.
+  bool ShouldSendHeartbeatNow() const ABSL_SHARED_LOCKS_REQUIRED(shutdown_mu_);
   // Use long polling to get error from the coordination service.
   void PollForErrorAsync(tsl::StatusCallback done);
 
@@ -392,6 +397,11 @@ class CoordinationServiceAgent {
 
   absl::Mutex shutdown_mu_;
   bool shutting_down_ ABSL_GUARDED_BY(shutdown_mu_) = false;
+  // Set when the error polling RPC failed without the service reporting an
+  // error (e.g. the connection was lost). The heartbeat thread then clears
+  // it, sends a heartbeat, and restarts error polling if the heartbeat
+  // succeeds.
+  bool error_polling_interrupted_ ABSL_GUARDED_BY(shutdown_mu_) = false;
   std::unique_ptr<tsl::Thread> heartbeat_thread_;
 
   // The latest known incarnation ids for all alive tasks, keyed by task id.

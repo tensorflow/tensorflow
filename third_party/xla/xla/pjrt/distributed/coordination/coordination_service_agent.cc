@@ -68,6 +68,20 @@ auto* enabled_usage_metric = tsl::monitoring::Gauge<bool, 0>::New(
 
 constexpr char kHeartbeatThread[] = "CoordinationServiceHeartbeatLoop";
 
+// How long the heartbeat thread waits after the error polling RPC fails before
+// it checks, with a heartbeat, that the service is reachable again. The delay
+// gives a dropped connection time to recover and limits how often error
+// polling is restarted.
+constexpr absl::Duration kErrorPollingResumeDelay = absl::Seconds(1);
+
+// Returns true if `status` says that the RPC itself failed (for example because
+// the connection to the coordination service was lost), as opposed to an error
+// that the coordination service reported.
+bool IsRpcUnavailableError(const absl::Status& status) {
+  return absl::IsUnavailable(status) &&
+         !status.GetPayload(CoordinationErrorPayloadKey()).has_value();
+}
+
 }  // namespace
 
 /*static*/ absl::StatusOr<std::unique_ptr<CoordinationServiceAgent>>
@@ -218,13 +232,33 @@ void CoordinationServiceAgent::StartSendingHeartbeats() {
   call_opts.SetTimeout(absl::ToInt64Milliseconds(heartbeat_interval));
 
   while (true) {
-    // Send next heartbeat after an interval.
+    // Send next heartbeat after an interval, or sooner if error polling was
+    // interrupted and is waiting for a heartbeat to confirm that the service
+    // is reachable.
+    bool resume_error_polling = false;
     {
       absl::MutexLock l(shutdown_mu_);
-      shutdown_mu_.AwaitWithTimeout(absl::Condition(&shutting_down_),
-                                    heartbeat_interval);
+      const absl::Time heartbeat_deadline = absl::Now() + heartbeat_interval;
+      shutdown_mu_.AwaitWithDeadline(
+          absl::Condition(this,
+                          &CoordinationServiceAgent::ShouldSendHeartbeatNow),
+          heartbeat_deadline);
       if (shutting_down_) {
         return;
+      }
+      if (error_polling_interrupted_) {
+        // Bound the resume delay by `heartbeat_deadline` so short
+        // `heartbeat_timeout` configs or late interruptions do not delay the
+        // next heartbeat past `heartbeat_interval`.
+        const absl::Time resume_deadline = std::min(
+            heartbeat_deadline, absl::Now() + kErrorPollingResumeDelay);
+        shutdown_mu_.AwaitWithDeadline(absl::Condition(&shutting_down_),
+                                       resume_deadline);
+        if (shutting_down_) {
+          return;
+        }
+        error_polling_interrupted_ = false;
+        resume_error_polling = true;
       }
     }
 
@@ -266,8 +300,24 @@ void CoordinationServiceAgent::StartSendingHeartbeats() {
           "(usually slice 0 task 0) has restarted. Check for earlier "
           "errors or any scheduler events (e.g. preemption, eviction) to "
           "debug further.")));
+    } else if (resume_error_polling) {
+      {
+        absl::MutexLock l(shutdown_mu_);
+        if (shutting_down_) {
+          return;
+        }
+      }
+      if (!IsError()) {
+        LOG(INFO) << "Coordination service answered a heartbeat. Resuming "
+                     "error polling.";
+        StartPollingForError();
+      }
     }
   }
+}
+
+bool CoordinationServiceAgent::ShouldSendHeartbeatNow() const {
+  return shutting_down_ || error_polling_interrupted_;
 }
 
 void CoordinationServiceAgent::StartPollingForError() {
@@ -282,6 +332,19 @@ void CoordinationServiceAgent::StartPollingForError() {
           << "Cancelling error polling because the service or the agent is "
              "shutting down.";
       // Return early and there is no need to set error.
+      return;
+    }
+    if (IsRpcUnavailableError(status)) {
+      // The polling RPC itself failed, for example because the connection to
+      // the service was lost. The service did not report an error, so do not
+      // fail the agent here. The heartbeat thread checks whether the service
+      // is still reachable: if it is, polling resumes; if it is not, the
+      // heartbeat fails and sets the error.
+      LOG(WARNING) << "Error polling RPC failed. Polling will resume after "
+                      "the next successful heartbeat. Status: "
+                   << status;
+      absl::MutexLock l(shutdown_mu_);
+      error_polling_interrupted_ = true;
       return;
     }
     LOG(ERROR) << "Polled an error from coordination service (this can be "
