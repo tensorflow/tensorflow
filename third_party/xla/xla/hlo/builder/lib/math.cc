@@ -36,6 +36,7 @@ limitations under the License.
 #include "xla/hlo/builder/lib/arithmetic.h"
 #include "xla/hlo/builder/lib/constants.h"
 #include "xla/hlo/builder/lib/loops.h"
+#include "xla/hlo/builder/lib/math_impl.h"
 #include "xla/hlo/builder/xla_builder.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/primitive_util.h"
@@ -1225,28 +1226,25 @@ XlaOp Acosh(XlaOp x, const std::optional<ResultAccuracy>& result_accuracy,
   XlaBuilder* b = x.builder();
   return b->ReportErrorOrReturn([&]() -> absl::StatusOr<XlaOp> {
     ABSL_ASSIGN_OR_RETURN(auto shape, b->GetShape(x));
+    if (primitive_util::IsComplexType(shape.element_type())) {
+      return shape.element_type() == C64 ? math_impl::AcoshComplex<float>(x)
+                                         : math_impl::AcoshComplex<double>(x);
+    }
 
     auto one = ScalarLike(x, 1);
-    auto neg_one = ScalarLike(x, -1);
     auto nan = FullLike(x, std::numeric_limits<float>::quiet_NaN());
 
     // return
     //
-    //   nan                        if x < -1
-    //   log(x) + log(2)            if x >= sqrt_max_value
-    //   log(x + sqrt((x+1)*(x-1))) otherwise
-    //
-    // TODO(jlebar): For now, we ignore the question of overflow if x is a
-    // complex type, because we don't yet have exhaustive tests for complex trig
-    // functions.
-    auto naive_result = Log(x + Sqrt((x + one) * (x - one)));
-    if (primitive_util::IsComplexType(shape.element_type())) {
-      return naive_result;
-    }
+    //   nan                                              if x < 1
+    //   log(x) + log(2)                                  if x >= sqrt_max_value
+    //   log1p(sqrt(x - 1) * (sqrt(x + 1) + sqrt(x - 1))) otherwise
+    auto sqrt_xm1 = Sqrt(x - one);
+    auto naive_result = Log1p(sqrt_xm1 * (Sqrt(x + one) + sqrt_xm1));
     auto overflow_result = Log(x) + Log(ScalarLike(x, 2));
 
     auto sqrt_max_value = Sqrt(MaxFiniteValue(b, shape.element_type()));
-    return Select(Lt(x, neg_one), nan,
+    return Select(Lt(x, one), nan,
                   Select(Ge(x, sqrt_max_value), overflow_result, naive_result));
   });
 }
@@ -1331,14 +1329,12 @@ XlaOp Atanh(XlaOp x, const std::optional<ResultAccuracy>& result_accuracy,
   XlaBuilder* b = x.builder();
   auto do_it = [&](XlaOp x) -> absl::StatusOr<XlaOp> {
     ABSL_ASSIGN_OR_RETURN(auto shape, b->GetShape(x));
-    auto naive_result = (Log1p(x) - Log1p(-x)) * ScalarLike(x, 0.5);
-
-    // TODO(jlebar): For now, we ignore the nan edge case for complex inputs,
-    // because we don't yet have exhaustive tests for complex trig functions.
     if (primitive_util::IsComplexType(shape.element_type())) {
-      return naive_result;
+      return shape.element_type() == C64 ? math_impl::AtanhComplex<float>(x)
+                                         : math_impl::AtanhComplex<double>(x);
     }
 
+    auto naive_result = (Log1p(x) - Log1p(-x)) * ScalarLike(x, 0.5);
     auto nan = FullLike(x, std::numeric_limits<float>::quiet_NaN());
     return Select(Gt(Abs(x), ScalarLike(x, 1)), nan, naive_result);
   };

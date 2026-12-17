@@ -411,6 +411,422 @@ TEST_F(MathTest, AtanhSmallValues) {
   ComputeAndCompareR1<float>(&builder, expected, {}, kErrorSpec);
 }
 
+template <typename FloatType>
+std::vector<FloatType> ChloRealAcoshInputs() {
+  const FloatType inf = std::numeric_limits<FloatType>::infinity();
+  const FloatType max = std::numeric_limits<FloatType>::max();
+  const FloatType eps = std::numeric_limits<FloatType>::epsilon();
+  const FloatType sqrt_max = std::sqrt(max);
+  const FloatType nan = std::numeric_limits<FloatType>::quiet_NaN();
+  return {
+      -inf,
+      -max,
+      FloatType{-1.5},
+      FloatType{-1.0},
+      FloatType{-0.5},
+      FloatType{0.0},
+      FloatType{0.5},
+      FloatType{1.0} - eps,
+      FloatType{1.0},
+      FloatType{1.0} + eps,
+      FloatType{1.0} + FloatType{1e-6},
+      FloatType{1.0} + FloatType{1e-4},
+      FloatType{1.5},
+      FloatType{2.0},
+      FloatType{10.0},
+      sqrt_max * FloatType{0.5},
+      sqrt_max,
+      sqrt_max * FloatType{2.0},
+      max * FloatType{0.5},
+      std::nextafter(max, FloatType{0.0}),
+      max,
+      inf,
+      nan,
+  };
+}
+
+// 13x13 complex grid covering interior, branch cuts, small normal floats
+// (avoiding subnormals which FTZ/DAZ backends flush to zero), and moderate
+// magnitudes where double-precision std::acosh/asin/atanh are exact.
+template <typename FloatType>
+std::vector<std::complex<FloatType>> ChloInteriorComplexGrid() {
+  const FloatType min_normal = std::numeric_limits<FloatType>::min();
+  const FloatType sqrt_min = std::sqrt(min_normal);
+  const FloatType axis[] = {
+      FloatType{-100.0}, FloatType{-1.5}, FloatType{-1.0}, FloatType{-0.5},
+      -sqrt_min,         -min_normal,     FloatType{0.0},  min_normal,
+      sqrt_min,          FloatType{0.5},  FloatType{1.0},  FloatType{1.5},
+      FloatType{100.0},
+  };
+  std::vector<std::complex<FloatType>> grid;
+  grid.reserve(169);
+  for (FloatType re : axis) {
+    for (FloatType im : axis) {
+      grid.emplace_back(re, im);
+    }
+  }
+  return grid;
+}
+
+TEST_F(MathTest, AcoshRealF32) {
+  {
+    XlaBuilder builder(TestName());
+    auto inputs = ChloRealAcoshInputs<float>();
+    Acosh(ConstantR1<float>(&builder, inputs));
+    std::vector<float> expected;
+    expected.reserve(inputs.size());
+    for (float v : inputs) {
+      expected.push_back(
+          static_cast<float>(std::acosh(static_cast<double>(v))));
+    }
+    ComputeAndCompareR1<float>(&builder, expected, {}, kErrorSpec);
+  }
+  {
+    // Tighter bound near 1 to guard the log1p cancellation fix.
+    XlaBuilder builder(TestName());
+    const float eps = std::numeric_limits<float>::epsilon();
+    std::vector<float> near_one = {1.0f + eps, 1.0f + 1e-6f, 1.0f + 1e-4f};
+    Acosh(ConstantR1<float>(&builder, near_one));
+    std::vector<float> expected;
+    expected.reserve(near_one.size());
+    for (float v : near_one) {
+      expected.push_back(
+          static_cast<float>(std::acosh(static_cast<double>(v))));
+    }
+    ComputeAndCompareR1<float>(&builder, expected, {}, ErrorSpec{1e-9, 1e-6});
+  }
+}
+
+TEST_F(MathTest, AcoshRealF64) {
+  if (!test::BackendSupportsFloat64()) {
+    GTEST_SKIP();
+  }
+  XlaBuilder builder(TestName());
+  auto inputs = ChloRealAcoshInputs<double>();
+  Acosh(ConstantR1<double>(&builder, inputs));
+  std::vector<double> expected;
+  expected.reserve(inputs.size());
+  for (double v : inputs) {
+    expected.push_back(std::acosh(v));
+  }
+  ComputeAndCompareR1<double>(&builder, expected, {}, ErrorSpec{1e-12, 1e-12});
+}
+
+TEST_F(MathTest, AcoshComplex64) {
+  {
+    XlaBuilder builder(TestName());
+    auto inputs = ChloInteriorComplexGrid<float>();
+    inputs.emplace_back(-0.5f, 0.25f);
+    inputs.emplace_back(0.0f, -1.0f);
+    Acosh(ConstantR1<complex64>(&builder, inputs));
+    std::vector<complex64> expected;
+    expected.reserve(inputs.size());
+    for (complex64 z : inputs) {
+      expected.push_back(
+          static_cast<complex64>(std::acosh(complex128(z.real(), z.imag()))));
+    }
+    ComputeAndCompareR1<complex64>(&builder, expected, {},
+                                   ErrorSpec{1e-4, 1e-4});
+  }
+  {
+    // Overflow & infinity cases from StableHLO acosh_complex64.mlir (where
+    // std::acosh overflows to inf) plus -0.0j principal branch (+pi).
+    XlaBuilder builder(TestName());
+    const float max = std::numeric_limits<float>::max();
+    const float inf = std::numeric_limits<float>::infinity();
+    const float pi = static_cast<float>(std::numbers::pi);
+    const float log_2max = static_cast<float>(std::log(2.0) + std::log(max));
+    const float log_2sqrt2_max =
+        static_cast<float>(std::log(2.0) + std::log(max) + 0.5 * std::log(2.0));
+    auto z = ConstantR1<complex64>(
+        &builder,
+        {complex64(-2.0f, -0.0f), complex64(max, 0.0f), complex64(-max, 0.0f),
+         complex64(0.0f, max), complex64(0.0f, -max), complex64(max, max),
+         complex64(-max, -max), complex64(inf, 0.0f), complex64(-inf, 0.0f),
+         complex64(inf, inf), complex64(-inf, -inf)});
+    Acosh(z);
+    std::vector<complex64> expected = {
+        complex64(static_cast<float>(std::acosh(2.0)), pi),
+        complex64(log_2max, 0.0f),
+        complex64(log_2max, pi),
+        complex64(log_2max, pi / 2.0f),
+        complex64(log_2max, -pi / 2.0f),
+        complex64(log_2sqrt2_max, pi / 4.0f),
+        complex64(log_2sqrt2_max, -3.0f * pi / 4.0f),
+        complex64(inf, 0.0f),
+        complex64(inf, pi),
+        complex64(inf, pi / 4.0f),
+        complex64(inf, -3.0f * pi / 4.0f),
+    };
+    ComputeAndCompareR1<complex64>(&builder, expected, {},
+                                   ErrorSpec{1e-4, 1e-4});
+  }
+  {
+    // Verify NaN propagation across safe, large-finite, and infinity regions.
+    XlaBuilder builder(TestName());
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    auto z = ConstantR1<complex64>(
+        &builder,
+        {complex64(nan, 0.0f), complex64(0.0f, nan), complex64(nan, 1e20f),
+         complex64(1e20f, nan), complex64(nan, nan), complex64(inf, nan),
+         complex64(nan, inf)});
+    Acosh(z);
+    ComputeAndCompareR1<complex64>(
+        &builder,
+        {complex64(nan, nan), complex64(nan, nan), complex64(nan, nan),
+         complex64(nan, nan), complex64(nan, nan), complex64(inf, nan),
+         complex64(inf, nan)},
+        {}, kErrorSpec);
+  }
+}
+
+TEST_F(MathTest, AcoshComplex128) {
+  if (!test::BackendSupportsFloat64()) {
+    GTEST_SKIP();
+  }
+  {
+    XlaBuilder builder(TestName());
+    auto inputs = ChloInteriorComplexGrid<double>();
+    inputs.emplace_back(-0.5, 0.25);
+    inputs.emplace_back(0.0, -1.0);
+    Acosh(ConstantR1<complex128>(&builder, inputs));
+    std::vector<complex128> expected;
+    expected.reserve(inputs.size());
+    for (complex128 z : inputs) {
+      expected.push_back(std::acosh(z));
+    }
+    ComputeAndCompareR1<complex128>(&builder, expected, {},
+                                    ErrorSpec{1e-12, 1e-12});
+  }
+  {
+    XlaBuilder builder(TestName());
+    const double max = std::numeric_limits<double>::max();
+    const double inf = std::numeric_limits<double>::infinity();
+    const double pi = std::numbers::pi;
+    const double log_2max = std::log(2.0) + std::log(max);
+    const double log_2sqrt2_max =
+        std::log(2.0) + std::log(max) + 0.5 * std::log(2.0);
+    auto z = ConstantR1<complex128>(
+        &builder,
+        {complex128(max, 0.0), complex128(-max, 0.0), complex128(0.0, max),
+         complex128(0.0, -max), complex128(max, max), complex128(-max, -max),
+         complex128(inf, 0.0), complex128(-inf, 0.0)});
+    Acosh(z);
+    std::vector<complex128> expected = {
+        complex128(log_2max, 0.0),
+        complex128(log_2max, pi),
+        complex128(log_2max, pi / 2.0),
+        complex128(log_2max, -pi / 2.0),
+        complex128(log_2sqrt2_max, pi / 4.0),
+        complex128(log_2sqrt2_max, -3.0 * pi / 4.0),
+        complex128(inf, 0.0),
+        complex128(inf, pi),
+    };
+    ComputeAndCompareR1<complex128>(&builder, expected, {},
+                                    ErrorSpec{1e-12, 1e-12});
+  }
+}
+
+TEST_F(MathTest, AsinComplex64) {
+  if (test::DeviceTypeIs(test::kInterpreter)) {
+    // Interpreter evaluates kAsin via std::asin(complex<float>) rather than
+    // math_impl::AsinComplex, which loses precision near (-100, sqrt(FLT_MIN)).
+    GTEST_SKIP();
+  }
+  XlaBuilder builder(TestName());
+  auto inputs = ChloInteriorComplexGrid<float>();
+  inputs.emplace_back(-0.5f, 0.25f);
+  inputs.emplace_back(0.0f, -1.0f);
+  Asin(ConstantR1<complex64>(&builder, inputs));
+  std::vector<complex64> expected;
+  expected.reserve(inputs.size());
+  for (complex64 z : inputs) {
+    expected.push_back(
+        static_cast<complex64>(std::asin(complex128(z.real(), z.imag()))));
+  }
+  ComputeAndCompareR1<complex64>(&builder, expected, {}, ErrorSpec{1e-4, 1e-4});
+}
+
+TEST_F(MathTest, AsinComplex128) {
+  if (!test::BackendSupportsFloat64()) {
+    GTEST_SKIP();
+  }
+  XlaBuilder builder(TestName());
+  auto inputs = ChloInteriorComplexGrid<double>();
+  inputs.emplace_back(-0.5, 0.25);
+  inputs.emplace_back(0.0, -1.0);
+  Asin(ConstantR1<complex128>(&builder, inputs));
+  std::vector<complex128> expected;
+  expected.reserve(inputs.size());
+  for (complex128 z : inputs) {
+    expected.push_back(std::asin(z));
+  }
+  ComputeAndCompareR1<complex128>(&builder, expected, {},
+                                  ErrorSpec{1e-11, 1e-11});
+}
+
+TEST_F(MathTest, AtanhComplex64) {
+  {
+    XlaBuilder builder(TestName());
+    auto inputs = ChloInteriorComplexGrid<float>();
+    // Additional tricky points from StableHLO atanh_complex64.mlir.
+    inputs.emplace_back(-0.99397588f, -0.00042062782f);
+    inputs.emplace_back(0.99397588f, -0.00085302145f);
+    inputs.emplace_back(-0.73795176f, 0.08772590f);
+    Atanh(ConstantR1<complex64>(&builder, inputs));
+    std::vector<complex64> expected;
+    expected.reserve(inputs.size());
+    for (complex64 z : inputs) {
+      expected.push_back(
+          static_cast<complex64>(std::atanh(complex128(z.real(), z.imag()))));
+    }
+    ComputeAndCompareR1<complex64>(&builder, expected, {},
+                                   ErrorSpec{1e-4, 1e-4});
+  }
+  {
+    // Overflow & infinity cases from StableHLO atanh_complex64.mlir (where
+    // std::atanh returns inf/nan).
+    XlaBuilder builder(TestName());
+    const float max = std::numeric_limits<float>::max();
+    const float inf = std::numeric_limits<float>::infinity();
+    const float half_pi = static_cast<float>(std::numbers::pi / 2.0);
+    auto z = ConstantR1<complex64>(
+        &builder,
+        {complex64(max, max), complex64(-max, -max), complex64(max, -1.5f),
+         complex64(-1.5f, max), complex64(inf, 0.0f), complex64(-inf, -1.0f),
+         complex64(0.0f, inf), complex64(0.0f, -inf),
+         complex64(3.153876e14f, 3.688e13f)});
+    Atanh(z);
+    std::vector<complex64> expected = {
+        complex64(0.0f, half_pi),         complex64(0.0f, -half_pi),
+        complex64(0.0f, -half_pi),        complex64(0.0f, half_pi),
+        complex64(0.0f, half_pi),         complex64(0.0f, -half_pi),
+        complex64(0.0f, half_pi),         complex64(0.0f, -half_pi),
+        complex64(3.12803e-15f, half_pi),
+    };
+    ComputeAndCompareR1<complex64>(&builder, expected, {},
+                                   ErrorSpec{1e-4, 1e-4});
+  }
+  {
+    // Verify large-magnitude real part (~5e-9) does not cancel to 0.0.
+    XlaBuilder builder(TestName());
+    auto z = ConstantR1<complex64>(&builder, {complex64(1e8f, 1e8f)});
+    Real(Atanh(z));
+    ComputeAndCompareR1<float>(&builder, {5e-9f}, {}, ErrorSpec{1e-12, 1e-3});
+  }
+  {
+    // Verify near-pole (1, 2^-63) does not overflow to +inf.
+    XlaBuilder builder(TestName());
+    const float tiny_y = std::ldexp(1.0f, -63);
+    auto z = ConstantR1<complex64>(&builder, {complex64(1.0f, tiny_y)});
+    Real(Atanh(z));
+    const float expected = std::atanh(std::complex<float>(1.0f, tiny_y)).real();
+    ComputeAndCompareR1<float>(&builder, {expected}, {}, ErrorSpec{1e-4, 1e-4});
+  }
+  {
+    // Verify NaN propagation in real/imag, including large finite y
+    // (|y| >= safe_max), (NaN, +/-inf) -> (0, +/-pi/2), and signed -0.0 imag
+    // in the overflow region.
+    XlaBuilder builder(TestName());
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    const float max = std::numeric_limits<float>::max();
+    const float half_pi = static_cast<float>(std::numbers::pi / 2.0);
+    auto z = ConstantR1<complex64>(
+        &builder,
+        {complex64(nan, 0.0f), complex64(0.0f, nan), complex64(nan, nan),
+         complex64(inf, nan), complex64(nan, 1e20f), complex64(nan, -1e20f),
+         complex64(nan, inf), complex64(nan, -inf), complex64(inf, -0.0f),
+         complex64(-inf, -0.0f), complex64(max, -0.0f)});
+    Atanh(z);
+    ComputeAndCompareR1<complex64>(
+        &builder,
+        {complex64(nan, nan), complex64(nan, nan), complex64(nan, nan),
+         complex64(0.0f, nan), complex64(nan, nan), complex64(nan, nan),
+         complex64(0.0f, half_pi), complex64(0.0f, -half_pi),
+         complex64(0.0f, -half_pi), complex64(0.0f, -half_pi),
+         complex64(0.0f, -half_pi)},
+        {}, kErrorSpec);
+  }
+  {
+    // Verify signed zero preservation in real part.
+    XlaBuilder builder(TestName());
+    auto z = ConstantR1<complex64>(
+        &builder, {complex64(-0.0f, 0.0f), complex64(0.0f, 0.0f)});
+    BitcastConvertType(Real(Atanh(z)), U32);
+    ComputeAndCompareR1<uint32_t>(&builder, {0x80000000u, 0u}, {});
+  }
+}
+
+TEST_F(MathTest, AtanhComplex128) {
+  if (!test::BackendSupportsFloat64()) {
+    GTEST_SKIP();
+  }
+  {
+    XlaBuilder builder(TestName());
+    auto inputs = ChloInteriorComplexGrid<double>();
+    inputs.emplace_back(-0.99397588, -0.00042062782);
+    inputs.emplace_back(0.99397588, -0.00085302145);
+    inputs.emplace_back(-0.73795176, 0.08772590);
+    Atanh(ConstantR1<complex128>(&builder, inputs));
+    std::vector<complex128> expected;
+    expected.reserve(inputs.size());
+    for (complex128 z : inputs) {
+      expected.push_back(std::atanh(z));
+    }
+    ComputeAndCompareR1<complex128>(&builder, expected, {},
+                                    ErrorSpec{1e-12, 1e-12});
+  }
+  {
+    XlaBuilder builder(TestName());
+    const double max = std::numeric_limits<double>::max();
+    const double inf = std::numeric_limits<double>::infinity();
+    const double half_pi = std::numbers::pi / 2.0;
+    auto z = ConstantR1<complex128>(
+        &builder, {complex128(max, max), complex128(-max, -max),
+                   complex128(inf, 0.0), complex128(-inf, -1.0),
+                   complex128(0.0, inf), complex128(1e150, 1e150)});
+    Atanh(z);
+    std::vector<complex128> expected = {
+        complex128(0.0, half_pi), complex128(0.0, -half_pi),
+        complex128(0.0, half_pi), complex128(0.0, -half_pi),
+        complex128(0.0, half_pi), complex128(5e-151, half_pi),
+    };
+    ComputeAndCompareR1<complex128>(&builder, expected, {},
+                                    ErrorSpec{1e-12, 1e-12});
+  }
+  {
+    // Verify near-pole (1, 2^-512) does not overflow to +inf.
+    XlaBuilder builder(TestName());
+    const double tiny_y = std::ldexp(1.0, -512);
+    auto z = ConstantR1<complex128>(&builder, {complex128(1.0, tiny_y)});
+    Real(Atanh(z));
+    const double expected =
+        std::atanh(std::complex<double>(1.0, tiny_y)).real();
+    ComputeAndCompareR1<double>(&builder, {expected}, {},
+                                ErrorSpec{1e-12, 1e-12});
+  }
+  {
+    XlaBuilder builder(TestName());
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+    const double half_pi = std::numbers::pi / 2.0;
+    auto z = ConstantR1<complex128>(
+        &builder,
+        {complex128(nan, 0.0), complex128(0.0, nan), complex128(inf, nan),
+         complex128(nan, 1e35), complex128(nan, -1e35), complex128(nan, inf),
+         complex128(inf, -0.0)});
+    Atanh(z);
+    ComputeAndCompareR1<complex128>(
+        &builder,
+        {complex128(nan, nan), complex128(nan, nan), complex128(0.0, nan),
+         complex128(nan, nan), complex128(nan, nan), complex128(0.0, half_pi),
+         complex128(0.0, -half_pi)},
+        {}, ErrorSpec{1e-12, 1e-12});
+  }
+}
+
 TEST_F(MathTest, Lgamma) {
   XlaBuilder builder(TestName());
   auto x = ConstantR1<float>(&builder, {1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 0.5, 1.5,

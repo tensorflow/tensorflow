@@ -20,6 +20,12 @@ limitations under the License.
 #ifndef XLA_HLO_BUILDER_LIB_MATH_IMPL_H_
 #define XLA_HLO_BUILDER_LIB_MATH_IMPL_H_
 
+#include <cmath>
+#include <limits>
+#include <numbers>
+#include <type_traits>
+#include <utility>
+
 #include "xla/hlo/builder/lib/constants.h"
 #include "xla/hlo/builder/lib/math.h"
 #include "xla/hlo/builder/xla_builder.h"
@@ -158,7 +164,7 @@ namespace math_impl {
 //
 //
 template <typename FloatType>
-XlaOp AsinComplex(XlaOp z) {
+std::pair<XlaOp, XlaOp> AsinAcosKernel(XlaOp z) {
   XlaOp signed_x = Real(z);
   XlaOp x = Abs(signed_x);
   XlaOp signed_y = Imag(z);
@@ -200,12 +206,11 @@ XlaOp AsinComplex(XlaOp z) {
   XlaOp rpxp1 = Add(r, xp1);
   XlaOp smxm1 = Sub(s, xm1);
   XlaOp spxm1 = Add(s, xm1);
-  XlaOp real = Atan2(
-      signed_x,
+  XlaOp real =
       Select(Ge(Max(x, y), safe_max), y,
              Select(Le(x, one), Sqrt(Mul(half_apx, Add(Div(yy, rpxp1), smxm1))),
                     Mul(y, Sqrt(Add(Div(half_apx, rpxp1),
-                                    Div(half_apx, spxm1)))))));
+                                    Div(half_apx, spxm1))))));
   XlaOp safe_max_opt =
       Select(Lt(x, ScalarLike(signed_x, (safe_max_) * (1000000000000.0))),
              ScalarLike(signed_x, (safe_max_) * (1e-06)),
@@ -237,7 +242,94 @@ XlaOp AsinComplex(XlaOp z) {
                           Mul(half, Log1p(Mul(xoy, xoy)))),
                       Select(logical_and_lt_y_safe_min_lt_x_one, Div(y, sq),
                              Log1p(Add(am1, sq))));
-  return Complex(real, Select(Lt(signed_y, zero), Neg(imag), imag));
+  return {real, imag};
+}
+
+template <typename FloatType>
+XlaOp AsinComplex(XlaOp z) {
+  auto [real, imag] = AsinAcosKernel<FloatType>(z);
+  XlaOp signed_y = Imag(z);
+  XlaOp zero = ScalarLike(signed_y, 0);
+  return Complex(Atan2(Real(z), real),
+                 Select(Lt(signed_y, zero), Neg(imag), imag));
+}
+
+// Ported 1:1 from StableHLO ChloDecompositionPatternsMath.td (CHLO_AcoshOp):
+//   acosh(z) = complex(w.imag, sign(z.imag) * atan2(w.real, z.real))
+template <typename FloatType>
+XlaOp AcoshComplex(XlaOp z) {
+  auto [real, imag] = AsinAcosKernel<FloatType>(z);
+  XlaOp signed_x = Real(z);
+  XlaOp signed_y = Imag(z);
+  XlaOp zero = ScalarLike(signed_y, 0);
+  XlaOp acosh_real =
+      Select(And(Ne(signed_y, signed_y), Not(IsInf(signed_x))), signed_y, imag);
+  XlaOp acosh_imag = Atan2(real, signed_x);
+  return Complex(acosh_real,
+                 Select(Lt(signed_y, zero), Neg(acosh_imag), acosh_imag));
+}
+
+// Ported from StableHLO ChloDecompositionPatternsMath.td (CHLO_AtanhOp):
+//   real(atanh(x + i*y)) = sign(x) * 0.25 * log1p(4 * |x| / ((1 - |x|)^2 + y^2))
+//   imag(atanh(x + i*y)) = 0.5 * atan2(2 * y, (1 - |x|) * (1 + |x|) - y^2)
+// with overflow-safe branches for large |x|, |y| and near the poles z = +/-1.
+template <typename FloatType>
+XlaOp AtanhComplex(XlaOp z) {
+  XlaOp x = Real(z);
+  XlaOp y = Imag(z);
+  XlaOp ax = Abs(x);
+  XlaOp ay = Abs(y);
+  XlaOp zero = ScalarLike(x, 0);
+  XlaOp one = ScalarLike(x, 1);
+  XlaOp two = ScalarLike(x, 2);
+  XlaOp four = ScalarLike(x, 4);
+
+  // Thresholds matching CHLO: safe_max = (1 / epsneg)^2, safe_min = 4*sqrt(min).
+  const FloatType inv_negeps_val =
+      FloatType{2} / std::numeric_limits<FloatType>::epsilon() + FloatType{2};
+  XlaOp inv_negeps = ScalarLike(x, inv_negeps_val);
+  XlaOp safe_max = ScalarLike(x, inv_negeps_val * inv_negeps_val);
+  XlaOp safe_min = ScalarLike(
+      x, std::sqrt(std::numeric_limits<FloatType>::min()) * FloatType{4});
+  XlaOp in_safe_region = Not(Or(Ge(ax, safe_max), Ge(ay, safe_max)));
+
+  XlaOp one_minus_ax = one - ax;
+  XlaOp dx = Abs(one_minus_ax);
+  XlaOp y2 = y * y;
+
+  // Real part: safe region, overflow region, and near-pole (|x| ~= 1, |y| << 1)
+  // where 4*|x| / ((1-|x|)^2 + y^2) would overflow FloatType.
+  XlaOp safe_arg = ax / (one_minus_ax * one_minus_ax + y2);
+  XlaOp overflow_arg =
+      Select(Lt(ay * inv_negeps, ax), one / ax,
+             Select(Or(IsInf(x), IsInf(y)), zero,
+                    (one / (ax / ay + ay / ax)) / ay));
+  XlaOp near_pole = And(And(in_safe_region, Gt(ax, zero)),
+                        And(Lt(dx, safe_min), Lt(ay, safe_min)));
+  XlaOp hypot_max = Max(dx, ay);
+  XlaOp hypot_min = Min(dx, ay);
+  XlaOp dist = Select(Eq(hypot_max, zero), zero,
+                      hypot_max * Sqrt(one + Square(hypot_min / hypot_max)));
+  XlaOp real_log =
+      Select(near_pole, Log(four * ax) - two * Log(dist),
+             Log1p(four * Select(in_safe_region, safe_arg, overflow_arg)));
+  XlaOp real = Select(And(IsInf(y), Ne(x, x)), zero,
+                      Sign(x) * real_log * ScalarLike(x, 0.25));
+
+  // Imaginary part.
+  XlaOp pi = ScalarLike(x, std::numbers::pi_v<FloatType>);
+  constexpr PrimitiveType kSignedIntType =
+      std::is_same_v<FloatType, float> ? S32 : S64;
+  XlaOp y_bits = BitcastConvertType(y, kSignedIntType);
+  XlaOp imag_sign = Select(Lt(y_bits, ScalarLike(y_bits, 0)), -one, one);
+  XlaOp nan_val = Select(Ne(y, y), y, x);
+  XlaOp imag_overflow = Select(Or(Ne(y, y), And(Ne(x, x), Not(IsInf(y)))),
+                               nan_val, imag_sign * pi);
+  XlaOp imag =
+      Select(in_safe_region, Atan2(two * y, one_minus_ax * (one + ax) - y2),
+             imag_overflow) *
+      ScalarLike(x, 0.5);
+  return Complex(real, imag);
 }
 
 // Arcus sine on real input:
