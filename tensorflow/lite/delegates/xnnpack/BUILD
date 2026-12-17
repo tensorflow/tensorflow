@@ -341,11 +341,21 @@ cc_library(
 
 cc_library(
     name = "macros",
+    srcs = ["macros.cc"],
     hdrs = ["macros.h"],
     compatible_with = get_compatible_with_portable(),
     copts = tflite_copts(),
     deps = [
         "//tensorflow/lite:minimal_logging",
+    ],
+)
+
+cc_test(
+    name = "macros_test",
+    srcs = ["macros_test.cc"],
+    deps = [
+        ":macros",
+        "@com_google_googletest//:gtest_main",
     ],
 )
 
