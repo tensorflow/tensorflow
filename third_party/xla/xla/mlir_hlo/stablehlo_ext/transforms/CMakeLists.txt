@@ -33,6 +33,7 @@ add_mlir_dialect_library(StablehloExtensionPasses
   MLIRFuncDialect
   MLIRIR
   MLIRInferTypeOpInterface
+  MLIRSideEffectInterfaces
   MLIRSupport
   MLIRTransformUtils
   StablehloExtensionOps
