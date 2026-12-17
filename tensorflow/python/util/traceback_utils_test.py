@@ -19,6 +19,8 @@ import traceback
 
 from tensorflow.python.eager import def_function
 from tensorflow.python.framework import ops
+from tensorflow.python.framework import tensor_conversion
+from tensorflow.python.framework import tensor_conversion_registry
 from tensorflow.python.ops import array_ops
 from tensorflow.python.ops import math_ops
 from tensorflow.python.ops import variables
@@ -112,6 +114,89 @@ class TracebackUtilsTest(test.TestCase):
 
     self.assert_trace_line_count(fn, count=15, filtering_enabled=True)
     self.assert_trace_line_count(fn, count=30, filtering_enabled=False)
+
+
+class TracebackUtilsCallbackTest(test.TestCase):
+
+  def setUp(self):
+    super().setUp()
+    self._original_filtering = traceback_utils.is_traceback_filtering_enabled()
+
+  def tearDown(self):
+    if self._original_filtering:
+      traceback_utils.enable_traceback_filtering()
+    else:
+      traceback_utils.disable_traceback_filtering()
+    super().tearDown()
+
+  def _conversion_callback_counts(self, error_type):
+
+    class ProtocolValue:
+
+      def __init__(self):
+        self.calls = 0
+
+      def __tf_tensor__(self, dtype=None, name=None):
+        self.calls += 1
+        raise error_type('ordinary conversion callback failure')
+
+    class RegisteredValue:
+      pass
+
+    registered_calls = []
+
+    def converter(value, dtype=None, name=None, as_ref=False):
+      registered_calls.append(value)
+      raise error_type('ordinary conversion callback failure')
+
+    tensor_conversion_registry.register_tensor_conversion_function(
+        RegisteredValue, converter)
+    protocol_value = ProtocolValue()
+    registered_value = RegisteredValue()
+    for value in (protocol_value, registered_value):
+      with self.assertRaises(error_type):
+        tensor_conversion.convert_to_tensor_v2_with_dispatch(value)
+    return [protocol_value.calls, len(registered_calls)]
+
+  def test_disabled_nameerror_calls_function_once(self):
+    calls = []
+
+    def fn():
+      calls.append('called')
+      raise NameError('ordinary callback failure')
+
+    wrapped = traceback_utils.filter_traceback(fn)
+    traceback_utils.disable_traceback_filtering()
+    with self.assertRaises(NameError):
+      wrapped()
+    self.assertEqual(calls, ['called'])
+
+  def test_disabled_nameerror_does_not_retry_successfully(self):
+    calls = []
+
+    def fn():
+      calls.append('called')
+      if len(calls) == 1:
+        raise NameError('ordinary callback failure')
+      return 7
+
+    wrapped = traceback_utils.filter_traceback(fn)
+    traceback_utils.disable_traceback_filtering()
+    with self.assertRaises(NameError):
+      wrapped()
+    self.assertEqual(calls, ['called'])
+
+  def test_disabled_public_conversion_nameerror_calls_once(self):
+    traceback_utils.disable_traceback_filtering()
+    self.assertEqual(self._conversion_callback_counts(NameError), [1, 1])
+
+  def test_enabled_public_conversion_nameerror_control(self):
+    traceback_utils.enable_traceback_filtering()
+    self.assertEqual(self._conversion_callback_counts(NameError), [1, 1])
+
+  def test_disabled_public_conversion_valueerror_control(self):
+    traceback_utils.disable_traceback_filtering()
+    self.assertEqual(self._conversion_callback_counts(ValueError), [1, 1])
 
 
 if __name__ == '__main__':

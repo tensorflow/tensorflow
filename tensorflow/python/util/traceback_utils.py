@@ -151,12 +151,14 @@ def filter_traceback(fn):
 
   def error_handler(*args, **kwargs):
     try:
-      if not is_traceback_filtering_enabled():
-        return fn(*args, **kwargs)
+      filtering_enabled = is_traceback_filtering_enabled()
     except NameError:
       # In some very rare cases,
       # `is_traceback_filtering_enabled` (from the outer scope) may not be
       # accessible from inside this function
+      return fn(*args, **kwargs)
+
+    if not filtering_enabled:
       return fn(*args, **kwargs)
 
     filtered_tb = None
