@@ -17,6 +17,7 @@ limitations under the License.
 #include <atomic>
 #include <optional>
 
+#include "absl/base/attributes.h"
 #include "absl/synchronization/mutex.h"
 #include "xla/tsl/framework/allocator.h"
 #include "xla/tsl/framework/allocator_registry.h"
@@ -79,10 +80,12 @@ class CPUAllocator : public Allocator {
     return AllocateRawCommon(alignment, num_bytes, port::AlignedMalloc);
   }
 
+  ABSL_ATTRIBUTE_NO_TAIL_CALL
   void* AllocateRawAlignedNew(size_t alignment, size_t num_bytes) override {
     return AllocateRawCommon(alignment, num_bytes, port::AlignedNew);
   }
 
+  ABSL_ATTRIBUTE_NO_TAIL_CALL
   void* AllocateRawAlignedNew(
       size_t alignment, size_t num_bytes,
       const AllocationAttributes& allocation_attr) override {
@@ -168,6 +171,7 @@ class CPUAllocator : public Allocator {
   std::atomic<int> single_allocation_warning_count_;
   int total_allocation_warning_count_ TF_GUARDED_BY(mu_);
 
+  ABSL_ATTRIBUTE_ALWAYS_INLINE
   void* AllocateRawCommon(size_t alignment, size_t num_bytes,
                           void* (*alloc_func)(size_t, std::align_val_t)) {
     if (num_bytes > static_cast<size_t>(LargeAllocationWarningBytes()) &&
