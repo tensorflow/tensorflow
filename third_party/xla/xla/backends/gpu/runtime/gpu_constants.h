@@ -18,7 +18,9 @@ limitations under the License.
 
 #include <cstdint>
 
+#include "absl/strings/string_view.h"
 #include "xla/codegen/emitters/kernel_arguments.h"
+#include "xla/stream_executor/device_description.h"
 
 namespace xla {
 namespace gpu {
@@ -56,6 +58,18 @@ inline emitters::KernelArguments::BufferAlignment GetDefaultBufferAlignment() {
   buffer_alignment.constant_buffer_align_bytes = kConstantBufferAlignBytes;
 
   return buffer_alignment;
+}
+
+inline constexpr absl::string_view kTopKCustomCallTarget = "__gpu$TopK";
+
+// The number of shared memory banks.
+inline constexpr int64_t kNumShmemBanks = 32;
+
+// The bitwidth of a shared memory bank.
+inline constexpr int64_t kBankBitwidth = 32;
+
+constexpr int64_t WarpSize(const se::DeviceDescription& gpu_device_info) {
+  return gpu_device_info.threads_per_warp();
 }
 
 }  // namespace gpu

@@ -65,7 +65,6 @@ limitations under the License.
 #include "xla/service/compiler.h"
 #include "xla/service/decision.h"
 #include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/service/hlo_cost_analysis.h"
 #include "xla/stream_executor/device_address_allocator.h"
 #include "xla/stream_executor/device_description.h"

@@ -25,11 +25,11 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "xla/backends/gpu/runtime/gpu_constants.h"
 #include "xla/ffi/call_frame.h"
 #include "xla/ffi/ffi.h"
 #include "xla/ffi/ffi_registry.h"
 #include "xla/ffi/invoke.h"
-#include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/stream_executor/device_address.h"
 #include "xla/xla_data.pb.h"
 

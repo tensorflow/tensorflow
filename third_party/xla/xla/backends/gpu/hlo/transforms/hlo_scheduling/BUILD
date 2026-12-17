@@ -69,7 +69,6 @@ cc_library(
         "//xla/service:hlo_profiling_utils",
         "//xla/service:hlo_proto_cc",
         "//xla/service/gpu:backend_configs_cc",
-        "//xla/service/gpu:ir_emission_utils",
         "//xla/stream_executor:device_description",
         "//xla/tsl/platform:env",
         "@com_google_absl//absl/algorithm:container",

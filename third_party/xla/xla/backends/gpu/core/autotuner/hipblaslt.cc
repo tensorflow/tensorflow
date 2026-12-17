@@ -43,7 +43,6 @@ limitations under the License.
 #include "xla/service/compiler.h"
 #include "xla/service/decision.h"
 #include "xla/service/gpu/backend_configs.pb.h"
-#include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/shape.h"
 #include "xla/shape_layout.h"
 #include "xla/shape_util.h"

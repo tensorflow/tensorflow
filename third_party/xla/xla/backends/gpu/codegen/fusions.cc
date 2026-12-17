@@ -39,7 +39,6 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/utils/hlo_traversal.h"
 #include "xla/layout_util.h"
-#include "xla/service/gpu/ir_emission_utils.h"
 #include "xla/shape.h"
 
 namespace xla {

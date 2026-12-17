@@ -16,6 +16,7 @@ limitations under the License.
 #ifndef XLA_BACKENDS_GPU_LIBRARIES_CUBLAS_CUBLAS_SUPPORT_UTILS_H_
 #define XLA_BACKENDS_GPU_LIBRARIES_CUBLAS_CUBLAS_SUPPORT_UTILS_H_
 
+#include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 
@@ -51,6 +52,13 @@ bool IsCublasLtGroupedMatmul(const HloInstruction& hlo);
 
 // Triangular solve that calls into legacy cublas.
 bool IsTriangularSolve(const HloInstruction& hlo);
+
+// Returns true if the given dot is supported by cuBLAS. If `is_normalized` is
+// false, checks whether the dot will be supported after DotDimensionNormalizer
+// and GpuLayoutAssignment run.
+absl::StatusOr<bool> IsCublasSupportedMatMul(
+    const HloInstruction& dot, bool allow_matrix_vector_multiplication,
+    bool is_normalized = true);
 
 // A call to cuBLAS general matrix multiplication API.
 inline constexpr absl::string_view kGemmCallTarget = "__cublas$gemm";

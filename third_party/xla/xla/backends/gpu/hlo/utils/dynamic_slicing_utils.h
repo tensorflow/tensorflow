@@ -17,12 +17,17 @@ limitations under the License.
 #define XLA_BACKENDS_GPU_HLO_UTILS_DYNAMIC_SLICING_UTILS_H_
 
 #include "absl/container/inlined_vector.h"
+#include "absl/strings/string_view.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/service/call_graph.h"
 #include "xla/util.h"
 
 namespace xla::gpu {
+
+// The name of the custom fusion config for dynamic slice fusion V2.
+inline constexpr absl::string_view kDynamicSliceFusionConfigName =
+    "dynamic_slice_fusion";
 
 // Each user of `instr` that goes into a DUS will have an entry in the returned
 // vector.

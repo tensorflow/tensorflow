@@ -20,6 +20,7 @@ limitations under the License.
 #include <tuple>
 
 #include "absl/base/nullability.h"
+#include "absl/container/flat_hash_map.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
@@ -36,6 +37,9 @@ limitations under the License.
 
 namespace xla {
 namespace gpu {
+
+// <HLO computation fingerprint, serialized compiled object>.
+using BinaryMap = absl::flat_hash_map<std::string, std::string>;
 
 // Resolves the DnnSupport pointer to use for cuDNN graph compilation.
 //
