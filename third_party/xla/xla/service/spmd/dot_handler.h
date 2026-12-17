@@ -16,6 +16,9 @@ limitations under the License.
 #ifndef XLA_SERVICE_SPMD_DOT_HANDLER_H_
 #define XLA_SERVICE_SPMD_DOT_HANDLER_H_
 
+#include <cstdint>
+#include <vector>
+
 #include "absl/status/statusor.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/service/spmd/spmd_partitioner.h"
@@ -49,6 +52,14 @@ class CreateShardedFunctorBase {
     custom_create_sharded_ = std::move(custom_create_sharded);
   }
 
+  bool HasCustomCreateSharded() const { return bool{custom_create_sharded_}; }
+
+  void AddSlicedOutputDim(int64_t dim) { sliced_output_dims_.push_back(dim); }
+
+  const std::vector<int64_t>& sliced_output_dims() const {
+    return sliced_output_dims_;
+  }
+
   absl::StatusOr<HloInstruction*> operator()(
       const PartitionedHloMaybeMX& ll, const PartitionedHloMaybeMX& rr,
       SpmdBuilder* builder, const Window& conv_window,
@@ -66,6 +77,7 @@ class CreateShardedFunctorBase {
                                                 const PartitionedHloMaybeMX&,
                                                 SpmdBuilder*, const Window&)>
       custom_create_sharded_;
+  std::vector<int64_t> sliced_output_dims_;
 };
 
 }  // namespace spmd

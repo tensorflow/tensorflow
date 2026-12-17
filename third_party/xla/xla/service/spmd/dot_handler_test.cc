@@ -16,6 +16,7 @@ limitations under the License.
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <utility>
 
@@ -25,7 +26,10 @@ limitations under the License.
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
+#include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/pass/hlo_pass_pipeline.h"
@@ -45,6 +49,7 @@ namespace xla {
 namespace spmd {
 namespace {
 
+using ::testing::HasSubstr;
 using ::xla::test_only::ShardingFormatPicker;
 
 namespace op = xla::testing::opcode_matchers;
@@ -59,7 +64,12 @@ class DotHandlerTest
       int64_t threshold_for_windowed_einsum_mib = 256,
       bool disable_ag_rewrite_for_multiple_consumers = false,
       std::optional<int64_t> total_bytes_windowed_einsum_threshold =
-          std::nullopt) {
+          std::nullopt,
+      bool bidirectional_windowed_einsum = false,
+      bool choose_faster_windowed_einsum_over_mem = false,
+      bool partial_windowed_einsum = false,
+      bool enable_windowed_einsum_for_all_gather = true,
+      bool enable_windowed_einsum_for_reduce_scatter = true) {
     HloModuleConfig config = GetModuleConfigForTest(1, num_partitions);
     config.set_use_spmd_partitioning(true);
 
@@ -81,7 +91,16 @@ class DotHandlerTest
     options.threshold_for_windowed_einsum_mib =
         threshold_for_windowed_einsum_mib;
     options.unroll_windowed_einsum =
+        !bidirectional_windowed_einsum && !partial_windowed_einsum &&
         debug_options.xla_gpu_multi_streamed_windowed_einsum();
+    options.bidirectional_windowed_einsum = bidirectional_windowed_einsum;
+    options.choose_faster_windowed_einsum_over_mem =
+        choose_faster_windowed_einsum_over_mem;
+    options.partial_windowed_einsum = partial_windowed_einsum;
+    options.enable_windowed_einsum_for_all_gather =
+        enable_windowed_einsum_for_all_gather;
+    options.enable_windowed_einsum_for_reduce_scatter =
+        enable_windowed_einsum_for_reduce_scatter;
     options.skip_checking_windowed_einsum_users = true;
     options.disable_ag_rewrite_for_multiple_consumers =
         disable_ag_rewrite_for_multiple_consumers;
@@ -111,6 +130,28 @@ class DotHandlerTest
       }
     }
     return count;
+  }
+
+  std::set<int64_t> CollectChannelIds(const HloModule& module) {
+    std::set<int64_t> channel_ids;
+    for (const HloComputation* comp : module.computations()) {
+      for (const HloInstruction* inst : comp->instructions()) {
+        if (const auto* ch = DynCast<HloChannelInstruction>(inst);
+            ch != nullptr && ch->channel_id().has_value()) {
+          channel_ids.insert(*ch->channel_id());
+        }
+      }
+    }
+    return channel_ids;
+  }
+
+  void ExpectContiguousChannelIds(const HloModule& module,
+                                  int64_t max_leading_unused_ids = 0) {
+    std::set<int64_t> channel_ids = CollectChannelIds(module);
+    ASSERT_FALSE(channel_ids.empty());
+    EXPECT_LE(*channel_ids.begin(), 1 + max_leading_unused_ids);
+    EXPECT_EQ(*channel_ids.rbegin() - *channel_ids.begin() + 1,
+              static_cast<int64_t>(channel_ids.size()));
   }
 };
 
@@ -1206,6 +1247,401 @@ ENTRY main {
   EXPECT_EQ(
       CountInstructions(*module->entry_computation(), HloOpcode::kAllGather),
       0);
+}
+
+TEST_P(DotHandlerTest,
+       ContractingGroupKeepsBidirectionalWindowedEinsumWhenNoSliceDims) {
+  absl::string_view hlo_string = R"(
+HloModule test, entry_computation_layout={(f32[8,8]{1,0}, f32[8,8]{1,0})->f32[8,8]{1,0}}, num_partitions=8
+
+ENTRY main {
+  lhs = f32[8,8]{1,0} parameter(0), sharding={devices=[4,2]<=[2,4]T(1,0)}
+  rhs = f32[8,8]{1,0} parameter(1), sharding={devices=[2,4]<=[8]}
+  ROOT dot = f32[8,8]{1,0} dot(lhs, rhs), lhs_contracting_dims={1}, rhs_contracting_dims={0}, sharding={devices=[4,1,2]<=[8] last_tile_dim_replicate}
+}
+)";
+  for (bool choose_faster : {false, true}) {
+    SCOPED_TRACE(choose_faster);
+    ASSERT_OK_AND_ASSIGN(
+        auto module,
+        PartitionComputation(
+            hlo_string, /*num_partitions=*/8,
+            /*max_windowed_einsum_iteration=*/32,
+            /*threshold_for_windowed_einsum_mib=*/0,
+            /*disable_ag_rewrite_for_multiple_consumers=*/false,
+            /*total_bytes_windowed_einsum_threshold=*/std::nullopt,
+            /*bidirectional_windowed_einsum=*/true,
+            /*choose_faster_windowed_einsum_over_mem=*/choose_faster));
+    const HloInstruction* while_op =
+        FindInstruction(module.get(), HloOpcode::kWhile);
+    ASSERT_NE(while_op, nullptr) << module->ToString();
+    EXPECT_EQ(CountInstructions(*while_op->while_body(), HloOpcode::kDot), 2);
+    EXPECT_EQ(CountInstructions(*while_op->while_body(), HloOpcode::kAllReduce),
+              0);
+    EXPECT_EQ(
+        CountInstructions(*module->entry_computation(), HloOpcode::kAllReduce),
+        1);
+    // GetWindowedEinsumConfiguration's cost probe consumes at most 1 channel id
+    // before emitting the loop; no second PartitionDot may run after the loop.
+    ExpectContiguousChannelIds(*module, /*max_leading_unused_ids=*/1);
+  }
+}
+
+TEST_P(DotHandlerTest,
+       ContractingGroupDisablesBidirectionalForDisjointOutputSliceDim) {
+  absl::string_view hlo_string = R"(
+HloModule test, entry_computation_layout={(f32[8,8,8]{2,1,0}, f32[8,8]{1,0})->f32[8,8,8]{2,1,0}}, num_partitions=8
+
+ENTRY main {
+  lhs = f32[8,8,8]{2,1,0} parameter(0), sharding={devices=[1,4,2]<=[2,4]T(1,0)}
+  rhs = f32[8,8]{1,0} parameter(1), sharding={devices=[2,4]<=[8]}
+  ROOT dot = f32[8,8,8]{2,1,0} dot(lhs, rhs), lhs_contracting_dims={2}, rhs_contracting_dims={0}, sharding={devices=[2,4,1]0,1,2,3,7,6,5,4}
+}
+)";
+  ASSERT_OK_AND_ASSIGN(
+      auto module, PartitionComputation(
+                       hlo_string, /*num_partitions=*/8,
+                       /*max_windowed_einsum_iteration=*/32,
+                       /*threshold_for_windowed_einsum_mib=*/0,
+                       /*disable_ag_rewrite_for_multiple_consumers=*/false,
+                       /*total_bytes_windowed_einsum_threshold=*/std::nullopt,
+                       /*bidirectional_windowed_einsum=*/true,
+                       /*choose_faster_windowed_einsum_over_mem=*/false));
+  const HloInstruction* while_op =
+      FindInstruction(module.get(), HloOpcode::kWhile);
+  ASSERT_NE(while_op, nullptr);
+  EXPECT_EQ(CountInstructions(*while_op->while_body(), HloOpcode::kDot), 1);
+  EXPECT_EQ(CountInstructions(*while_op->while_body(), HloOpcode::kAllReduce),
+            1);
+  EXPECT_GE(
+      CountInstructions(*while_op->while_body(), HloOpcode::kDynamicSlice), 1);
+}
+
+TEST_P(DotHandlerTest,
+       ContractingGroupKeepsWindowedEinsumForSingleShardOutputSliceDim) {
+  // Multi dim LHS non contracting dims {0, 1}: output shards dim 0 by 2 and
+  // leaves dim 1 single shard, so fallback grouping pushes both {0, 1} into
+  // output_slice_dims. Dim 1 is not actually sliced, so windowing LHS along
+  // dim 1 must stay enabled.
+  absl::string_view hlo_string = R"(
+HloModule test, entry_computation_layout={(f32[8,8,8]{2,1,0}, f32[8,8]{1,0})->f32[8,8,8]{2,1,0}}, num_partitions=8
+
+ENTRY main {
+  lhs = f32[8,8,8]{2,1,0} parameter(0), sharding={devices=[1,4,2]<=[2,4]T(1,0)}
+  rhs = f32[8,8]{1,0} parameter(1), sharding={devices=[2,4]<=[8]}
+  ROOT dot = f32[8,8,8]{2,1,0} dot(lhs, rhs), lhs_contracting_dims={2}, rhs_contracting_dims={0}, sharding={devices=[2,1,4]<=[4,2]T(1,0)}
+}
+)";
+  ASSERT_OK_AND_ASSIGN(
+      auto module, PartitionComputation(
+                       hlo_string, /*num_partitions=*/8,
+                       /*max_windowed_einsum_iteration=*/32,
+                       /*threshold_for_windowed_einsum_mib=*/0,
+                       /*disable_ag_rewrite_for_multiple_consumers=*/false,
+                       /*total_bytes_windowed_einsum_threshold=*/std::nullopt,
+                       /*bidirectional_windowed_einsum=*/true,
+                       /*choose_faster_windowed_einsum_over_mem=*/false));
+  const HloInstruction* while_op =
+      FindInstruction(module.get(), HloOpcode::kWhile);
+  ASSERT_NE(while_op, nullptr);
+  EXPECT_EQ(CountInstructions(*while_op->while_body(), HloOpcode::kDot), 1);
+  EXPECT_EQ(CountInstructions(*while_op->while_body(), HloOpcode::kAllReduce),
+            1);
+  EXPECT_EQ(
+      CountInstructions(*module->entry_computation(), HloOpcode::kAllGather),
+      0);
+}
+
+TEST_P(DotHandlerTest,
+       ContractingGroupKeepsContractingDimWindowedEinsumWithOutputSliceDim) {
+  absl::string_view hlo_string = R"(
+HloModule test, entry_computation_layout={(f32[8,8,8,8]{3,2,1,0}, f32[8,8,8]{2,1,0})->f32[8,8,8]{2,1,0}}, num_partitions=8
+
+ENTRY main {
+  lhs = f32[8,8,8,8]{3,2,1,0} parameter(0), sharding={devices=[1,4,2,1]<=[2,4]T(1,0)}
+  rhs = f32[8,8,8]{2,1,0} parameter(1), sharding={devices=[2,4,1]<=[8]}
+  ROOT dot = f32[8,8,8]{2,1,0} dot(lhs, rhs), lhs_contracting_dims={2,3}, rhs_contracting_dims={0,1}, sharding={devices=[2,4,1]0,1,2,3,7,6,5,4}
+}
+)";
+  ASSERT_OK_AND_ASSIGN(
+      auto module, PartitionComputation(
+                       hlo_string, /*num_partitions=*/8,
+                       /*max_windowed_einsum_iteration=*/32,
+                       /*threshold_for_windowed_einsum_mib=*/0,
+                       /*disable_ag_rewrite_for_multiple_consumers=*/false,
+                       /*total_bytes_windowed_einsum_threshold=*/std::nullopt,
+                       /*bidirectional_windowed_einsum=*/true,
+                       /*choose_faster_windowed_einsum_over_mem=*/false));
+  const HloInstruction* while_op =
+      FindInstruction(module.get(), HloOpcode::kWhile);
+  ASSERT_NE(while_op, nullptr);
+  EXPECT_EQ(CountInstructions(*while_op->while_body(), HloOpcode::kDot), 1);
+  EXPECT_EQ(CountInstructions(*while_op->while_body(), HloOpcode::kAllReduce),
+            1);
+  EXPECT_EQ(
+      CountInstructions(*module->entry_computation(), HloOpcode::kAllGather),
+      0);
+}
+
+TEST_P(DotHandlerTest,
+       ContractingGroupKeepsReduceScatterWindowedEinsumForDisjointSliceDim) {
+  // Outer contracting group matches only contracting dim k0 (size 2) and slices
+  // output dim 0 (m) by 2. Inner 8 device call groups rhs non contracting dim
+  // n0 (size 2) and replicates lhs dim k1a, leaving a 4 device inner dot with
+  // both operands sharded on contracting dims (k1b/k1c) and output sharded on
+  // disjoint dim n1 (size 4), entering reduce scatter windowed einsum with
+  // bidirectional disabled due to custom creator.
+  absl::string_view hlo_string = R"(
+HloModule test, entry_computation_layout={(f32[4,4,4,4,4]{4,3,2,1,0}, f32[4,4,4,4,4,4]{5,4,3,2,1,0})->f32[4,4,4]{2,1,0}}, num_partitions=16
+
+ENTRY main {
+  lhs = f32[4,4,4,4,4]{4,3,2,1,0} parameter(0), sharding={devices=[1,2,2,4,1]<=[16]}
+  rhs = f32[4,4,4,4,4,4]{5,4,3,2,1,0} parameter(1), sharding={devices=[2,1,1,4,2,1]<=[2,2,4]T(0,2,1)}
+  ROOT dot = f32[4,4,4]{2,1,0} dot(lhs, rhs), lhs_contracting_dims={1,2,3,4}, rhs_contracting_dims={0,1,2,3}, sharding={devices=[2,2,4]0,1,2,3,4,5,6,7,12,13,14,15,8,9,10,11}
+}
+)";
+  ASSERT_OK_AND_ASSIGN(
+      auto module, PartitionComputation(
+                       hlo_string, /*num_partitions=*/16,
+                       /*max_windowed_einsum_iteration=*/32,
+                       /*threshold_for_windowed_einsum_mib=*/0,
+                       /*disable_ag_rewrite_for_multiple_consumers=*/false,
+                       /*total_bytes_windowed_einsum_threshold=*/std::nullopt,
+                       /*bidirectional_windowed_einsum=*/true,
+                       /*choose_faster_windowed_einsum_over_mem=*/false));
+  const HloInstruction* while_op =
+      FindInstruction(module.get(), HloOpcode::kWhile);
+  ASSERT_NE(while_op, nullptr);
+  EXPECT_THAT(while_op->while_body()->name(), HasSubstr("_rs"));
+  EXPECT_EQ(CountInstructions(*while_op->while_body(), HloOpcode::kDot), 1);
+  EXPECT_EQ(CountInstructions(*while_op->while_body(), HloOpcode::kAllReduce),
+            1);
+  EXPECT_GE(
+      CountInstructions(*while_op->while_body(), HloOpcode::kDynamicSlice), 1);
+}
+
+TEST_P(DotHandlerTest,
+       ContractingGroupSkipsWindowedEinsumOnOverlappingOutputSliceDim) {
+  absl::string_view hlo_string = R"(
+HloModule test, entry_computation_layout={(f32[8,8]{1,0}, f32[8,8]{1,0})->f32[8,8]{1,0}}, num_partitions=8
+
+ENTRY main {
+  lhs = f32[8,8]{1,0} parameter(0), sharding={devices=[4,2]<=[2,4]T(1,0)}
+  rhs = f32[8,8]{1,0} parameter(1), sharding={devices=[2,4]<=[8]}
+  ROOT dot = f32[8,8]{1,0} dot(lhs, rhs), lhs_contracting_dims={1}, rhs_contracting_dims={0}, sharding={devices=[4,2]<=[8]}
+}
+)";
+  for (bool bidirectional : {true, false}) {
+    ASSERT_OK_AND_ASSIGN(
+        auto module, PartitionComputation(
+                         hlo_string, /*num_partitions=*/8,
+                         /*max_windowed_einsum_iteration=*/32,
+                         /*threshold_for_windowed_einsum_mib=*/0,
+                         /*disable_ag_rewrite_for_multiple_consumers=*/false,
+                         /*total_bytes_windowed_einsum_threshold=*/std::nullopt,
+                         /*bidirectional_windowed_einsum=*/bidirectional,
+                         /*choose_faster_windowed_einsum_over_mem=*/false));
+    EXPECT_EQ(
+        CountInstructions(*module->entry_computation(), HloOpcode::kWhile), 0);
+    EXPECT_EQ(
+        CountInstructions(*module->entry_computation(), HloOpcode::kAllGather),
+        1);
+    EXPECT_EQ(
+        CountInstructions(*module->entry_computation(), HloOpcode::kAllReduce),
+        1);
+    ExpectContiguousChannelIds(*module);
+  }
+}
+
+TEST_P(DotHandlerTest,
+       ContractingGroupSkipsPartialWindowedEinsumOnOverlappingOutputSliceDim) {
+  absl::string_view hlo_string = R"(
+HloModule test, entry_computation_layout={(f32[8,8,8]{2,1,0}, f32[8,8]{1,0})->f32[8,8,8]{2,1,0}}, num_partitions=8
+
+ENTRY main {
+  lhs = f32[8,8,8]{2,1,0} parameter(0), sharding={devices=[2,2,2]0,4,1,5,2,6,3,7}
+  rhs = f32[8,8]{1,0} parameter(1), sharding={devices=[2,2,2]0,3,1,2,4,7,5,6 last_tile_dim_replicate}
+  ROOT dot = f32[8,8,8]{2,1,0} dot(lhs, rhs), lhs_contracting_dims={2}, rhs_contracting_dims={0}, sharding={devices=[2,2,2]0,2,3,1,4,6,7,5}
+}
+)";
+  ASSERT_OK_AND_ASSIGN(
+      auto module, PartitionComputation(
+                       hlo_string, /*num_partitions=*/8,
+                       /*max_windowed_einsum_iteration=*/32,
+                       /*threshold_for_windowed_einsum_mib=*/0,
+                       /*disable_ag_rewrite_for_multiple_consumers=*/false,
+                       /*total_bytes_windowed_einsum_threshold=*/std::nullopt,
+                       /*bidirectional_windowed_einsum=*/false,
+                       /*choose_faster_windowed_einsum_over_mem=*/false,
+                       /*partial_windowed_einsum=*/true));
+  EXPECT_EQ(CountInstructions(*module->entry_computation(), HloOpcode::kWhile),
+            0);
+  EXPECT_EQ(
+      CountInstructions(*module->entry_computation(), HloOpcode::kAllReduce),
+      1);
+  EXPECT_EQ(
+      CountInstructions(*module->entry_computation(), HloOpcode::kAllGather),
+      1);
+}
+
+TEST_P(DotHandlerTest,
+       ContractingGroupSkipsSecondPartitionDotWhenFasterWindowedEinsumFires) {
+  constexpr absl::string_view kHlo = R"(
+HloModule test, entry_computation_layout={(f32[8,8,8]{2,1,0}, f32[8,8]{1,0})->f32[8,8,8]{2,1,0}}, num_partitions=8
+
+ENTRY main {
+  lhs = f32[8,8,8]{2,1,0} parameter(0), sharding={devices=[1,4,2]<=[2,4]T(1,0)}
+  rhs = f32[8,8]{1,0} parameter(1), sharding={devices=[2,4]<=[8]}
+  ROOT dot = f32[8,8,8]{2,1,0} dot(lhs, rhs), lhs_contracting_dims={2}, rhs_contracting_dims={0}, sharding={devices=[2,4,1]0,1,2,3,7,6,5,4}
+}
+)";
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> module,
+      PartitionComputation(
+          kHlo, /*num_partitions=*/8,
+          /*max_windowed_einsum_iteration=*/32,
+          /*threshold_for_windowed_einsum_mib=*/0,
+          /*disable_ag_rewrite_for_multiple_consumers=*/false,
+          /*total_bytes_windowed_einsum_threshold=*/std::nullopt,
+          /*bidirectional_windowed_einsum=*/true,
+          /*choose_faster_windowed_einsum_over_mem=*/true));
+  const HloInstruction* while_op =
+      FindInstruction(module.get(), HloOpcode::kWhile);
+  ASSERT_NE(while_op, nullptr);
+  EXPECT_EQ(CountInstructions(*while_op->while_body(), HloOpcode::kDot), 2);
+  EXPECT_EQ(CountInstructions(*while_op->while_body(), HloOpcode::kAllReduce),
+            0);
+  EXPECT_EQ(
+      CountInstructions(*module->entry_computation(), HloOpcode::kAllReduce),
+      1);
+  ExpectContiguousChannelIds(*module, /*max_leading_unused_ids=*/1);
+}
+
+TEST_P(DotHandlerTest,
+       ContractingGroupSkipsSpeculativePartitionDotWhenWindowedImpossible) {
+  constexpr absl::string_view kReplicatedOutputHlo = R"(
+HloModule test, entry_computation_layout={(f32[8,8]{1,0}, f32[8,8]{1,0})->f32[8,8]{1,0}}, num_partitions=8
+
+ENTRY main {
+  lhs = f32[8,8]{1,0} parameter(0), sharding={devices=[4,2]<=[2,4]T(1,0)}
+  rhs = f32[8,8]{1,0} parameter(1), sharding={devices=[2,4]<=[8]}
+  ROOT dot = f32[8,8]{1,0} dot(lhs, rhs), lhs_contracting_dims={1}, rhs_contracting_dims={0}, sharding={replicated}
+}
+)";
+  for (bool choose_faster : {false, true}) {
+    SCOPED_TRACE(choose_faster);
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<HloModule> module,
+        PartitionComputation(
+            kReplicatedOutputHlo, /*num_partitions=*/8,
+            /*max_windowed_einsum_iteration=*/32,
+            /*threshold_for_windowed_einsum_mib=*/0,
+            /*disable_ag_rewrite_for_multiple_consumers=*/false,
+            /*total_bytes_windowed_einsum_threshold=*/std::nullopt,
+            /*bidirectional_windowed_einsum=*/true,
+            /*choose_faster_windowed_einsum_over_mem=*/choose_faster));
+    EXPECT_EQ(
+        CountInstructions(*module->entry_computation(), HloOpcode::kWhile), 0);
+    EXPECT_EQ(
+        CountInstructions(*module->entry_computation(), HloOpcode::kAllReduce),
+        1);
+    ExpectContiguousChannelIds(*module);
+  }
+
+  constexpr absl::string_view kTiledNoSliceHlo = R"(
+HloModule test, entry_computation_layout={(f32[8,8]{1,0}, f32[8,8]{1,0})->f32[8,8]{1,0}}, num_partitions=8
+
+ENTRY main {
+  lhs = f32[8,8]{1,0} parameter(0), sharding={devices=[4,2]<=[2,4]T(1,0)}
+  rhs = f32[8,8]{1,0} parameter(1), sharding={devices=[2,4]<=[8]}
+  ROOT dot = f32[8,8]{1,0} dot(lhs, rhs), lhs_contracting_dims={1}, rhs_contracting_dims={0}, sharding={devices=[4,1,2]<=[8] last_tile_dim_replicate}
+}
+)";
+  {
+    SCOPED_TRACE("windowed_einsum_disabled");
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<HloModule> module,
+        PartitionComputation(
+            kTiledNoSliceHlo, /*num_partitions=*/8,
+            /*max_windowed_einsum_iteration=*/32,
+            /*threshold_for_windowed_einsum_mib=*/0,
+            /*disable_ag_rewrite_for_multiple_consumers=*/false,
+            /*total_bytes_windowed_einsum_threshold=*/std::nullopt,
+            /*bidirectional_windowed_einsum=*/true,
+            /*choose_faster_windowed_einsum_over_mem=*/false,
+            /*partial_windowed_einsum=*/false,
+            /*enable_windowed_einsum_for_all_gather=*/false,
+            /*enable_windowed_einsum_for_reduce_scatter=*/false));
+    EXPECT_EQ(
+        CountInstructions(*module->entry_computation(), HloOpcode::kWhile), 0);
+    EXPECT_EQ(
+        CountInstructions(*module->entry_computation(), HloOpcode::kAllGather),
+        1);
+    EXPECT_EQ(
+        CountInstructions(*module->entry_computation(), HloOpcode::kAllReduce),
+        1);
+    // Only the single PartitionDot runs (GetWindowedEinsumConfiguration's cost
+    // probe runs once before checking enable_windowed_einsum_for_all_gather,
+    // leaving at most 1 unused channel id instead of a full duplicate attempt).
+    std::set<int64_t> channel_ids = CollectChannelIds(*module);
+    ASSERT_FALSE(channel_ids.empty());
+    EXPECT_LE(*channel_ids.rbegin() - static_cast<int64_t>(channel_ids.size()),
+              1);
+  }
+  {
+    SCOPED_TRACE("below_threshold");
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<HloModule> module,
+        PartitionComputation(
+            kTiledNoSliceHlo, /*num_partitions=*/8,
+            /*max_windowed_einsum_iteration=*/32,
+            /*threshold_for_windowed_einsum_mib=*/256,
+            /*disable_ag_rewrite_for_multiple_consumers=*/false,
+            /*total_bytes_windowed_einsum_threshold=*/std::nullopt,
+            /*bidirectional_windowed_einsum=*/true,
+            /*choose_faster_windowed_einsum_over_mem=*/false));
+    EXPECT_EQ(
+        CountInstructions(*module->entry_computation(), HloOpcode::kWhile), 0);
+    EXPECT_EQ(
+        CountInstructions(*module->entry_computation(), HloOpcode::kAllGather),
+        1);
+    EXPECT_EQ(
+        CountInstructions(*module->entry_computation(), HloOpcode::kAllReduce),
+        1);
+    ExpectContiguousChannelIds(*module);
+  }
+
+  constexpr absl::string_view kFrontendAttrNoneHlo = R"(
+HloModule test, entry_computation_layout={(f32[8,8]{1,0}, f32[8,8]{1,0})->f32[8,8]{1,0}}, num_partitions=8
+
+ENTRY main {
+  lhs = f32[8,8]{1,0} parameter(0), sharding={devices=[4,2]<=[2,4]T(1,0)}
+  rhs = f32[8,8]{1,0} parameter(1), sharding={devices=[2,4]<=[8]}
+  ROOT dot = f32[8,8]{1,0} dot(lhs, rhs), lhs_contracting_dims={1}, rhs_contracting_dims={0}, sharding={devices=[4,1,2]<=[8] last_tile_dim_replicate}, frontend_attributes={_xla_collective_matmul="none"}
+}
+)";
+  {
+    SCOPED_TRACE("frontend_attr_none");
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<HloModule> module,
+        PartitionComputation(
+            kFrontendAttrNoneHlo, /*num_partitions=*/8,
+            /*max_windowed_einsum_iteration=*/32,
+            /*threshold_for_windowed_einsum_mib=*/0,
+            /*disable_ag_rewrite_for_multiple_consumers=*/false,
+            /*total_bytes_windowed_einsum_threshold=*/std::nullopt,
+            /*bidirectional_windowed_einsum=*/true,
+            /*choose_faster_windowed_einsum_over_mem=*/false));
+    EXPECT_EQ(
+        CountInstructions(*module->entry_computation(), HloOpcode::kWhile), 0);
+    EXPECT_EQ(
+        CountInstructions(*module->entry_computation(), HloOpcode::kAllGather),
+        1);
+    EXPECT_EQ(
+        CountInstructions(*module->entry_computation(), HloOpcode::kAllReduce),
+        1);
+    ExpectContiguousChannelIds(*module);
+  }
 }
 
 std::string TestParamToString(
