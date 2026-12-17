@@ -468,6 +468,10 @@ mlir::sdy::TensorShardingAttr convertToSdyShardingAttr(
   }
 
   const NamedSharding& namedSharding = hloSharding.named_sharding();
+  CHECK(namedSharding.unreduced_axes().empty())
+      << "Unreduced axes are not supported when importing shardings into "
+         "Shardy: "
+      << hloSharding.ToString();
   if (namedSharding.IsSingleDevice()) {
     return mlir::sdy::TensorShardingAttr::getFullyClosed(
         context, /*rank=*/0,
@@ -502,28 +506,9 @@ mlir::sdy::TensorShardingAttr convertToSdyShardingAttr(
         toSdyAxisRefAttr(axisRef, namedSharding.mesh(), context));
   }
 
-  SmallVector<mlir::sdy::AxisRefAttr> unreducedAxes;
-  for (const auto& axisRef : namedSharding.unreduced_axes()) {
-    unreducedAxes.push_back(
-        toSdyAxisRefAttr(axisRef, namedSharding.mesh(), context));
-  }
-
-  mlir::sdy::ReductionOp reductionOp = mlir::sdy::ReductionOp::SUM;
-  switch (namedSharding.reduction_op()) {
-    case xla::ReductionOp::kSum:
-      reductionOp = mlir::sdy::ReductionOp::SUM;
-      break;
-    case xla::ReductionOp::kMax:
-      reductionOp = mlir::sdy::ReductionOp::MAX;
-      break;
-    case xla::ReductionOp::kMin:
-      reductionOp = mlir::sdy::ReductionOp::MIN;
-      break;
-  }
-
   return mlir::sdy::TensorShardingAttr::get(context, meshAttr, dimShardings,
-                                            replicatedAxes, unreducedAxes,
-                                            reductionOp);
+                                            replicatedAxes,
+                                            /*unreducedAxes=*/{});
 }
 
 mlir::sdy::TensorShardingPerValueAttr convertToSdySharding(

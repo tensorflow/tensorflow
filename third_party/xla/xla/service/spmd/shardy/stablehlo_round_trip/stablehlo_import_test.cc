@@ -252,46 +252,6 @@ TEST(StablehloImportTest, ConvertOpShardingMaximal) {
       "#sdy.sharding_per_value<[<mesh<[], device_ids=[42]>, []>]>");
 }
 
-TEST(StablehloImportTest, UnreducedMaxSharding) {
-  MLIRContext context;
-  loadAllRequiredDialects(&context);
-  SmallVector<sdy::MeshAxisAttr> axes;
-  axes.emplace_back(mlir::sdy::MeshAxisAttr::get(&context, "x", 2));
-  axes.emplace_back(mlir::sdy::MeshAxisAttr::get(&context, "y", 2));
-  auto mesh = sdy::MeshAttr::get(&context, axes);
-
-  xla::HloSharding hloSharding =
-      xla::ParseSharding("{mesh['x'=2, 'y'=2], [{}, {}], unreduced=max{'x'}}")
-          .value();
-
-  TensorShardingAttr sharding = xla::sdy::convertToSdySharding(
-      hloSharding, mesh, llvm::SmallDenseMap<int64_t, mlir::StringRef>(),
-      /*rank=*/2,
-      /*openDims=*/true);
-  EXPECT_EQ(attributeToString(sharding),
-            "#sdy.sharding<@mesh, [{}, {}], unreduced=max{\"x\"}>");
-}
-
-TEST(StablehloImportTest, UnreducedMinSharding) {
-  MLIRContext context;
-  loadAllRequiredDialects(&context);
-  SmallVector<sdy::MeshAxisAttr> axes;
-  axes.emplace_back(mlir::sdy::MeshAxisAttr::get(&context, "x", 2));
-  axes.emplace_back(mlir::sdy::MeshAxisAttr::get(&context, "y", 2));
-  auto mesh = sdy::MeshAttr::get(&context, axes);
-
-  xla::HloSharding hloSharding =
-      xla::ParseSharding("{mesh['x'=2, 'y'=2], [{}, {}], unreduced=min{'x'}}")
-          .value();
-
-  TensorShardingAttr sharding = xla::sdy::convertToSdySharding(
-      hloSharding, mesh, llvm::SmallDenseMap<int64_t, mlir::StringRef>(),
-      /*rank=*/2,
-      /*openDims=*/true);
-  EXPECT_EQ(attributeToString(sharding),
-            "#sdy.sharding<@mesh, [{}, {}], unreduced=min{\"x\"}>");
-}
-
 TEST(StablehloImportTest, NamedShardingEmptyDimShardings) {
   MLIRContext context;
   loadAllRequiredDialects(&context);
@@ -318,13 +278,57 @@ TEST(StablehloImportTest, NamedShardingEmptyDimShardings) {
                 manual, mesh, emptySingleDeviceMap, /*rank=*/2,
                 /*openDims=*/false)),
             "#sdy.sharding<@mesh, [{}, {}]>");
+}
 
-  xla::HloSharding unreduced =
-      xla::ParseSharding("{mesh['x'=2, 'y'=2], unreduced}").value();
-  EXPECT_EQ(attributeToString(xla::sdy::convertToSdySharding(
-                unreduced, mesh, emptySingleDeviceMap, /*rank=*/2,
-                /*openDims=*/false)),
-            "#sdy.sharding<@mesh, [{}, {}], unreduced={\"x\", \"y\"}>");
+TEST(StablehloImportDeathTest, RejectsUnreducedShardings) {
+  MLIRContext context(MLIRContext::Threading::DISABLED);
+  loadAllRequiredDialects(&context);
+  SmallVector<sdy::MeshAxisAttr> axes;
+  axes.emplace_back(mlir::sdy::MeshAxisAttr::get(&context, "x", 2));
+  axes.emplace_back(mlir::sdy::MeshAxisAttr::get(&context, "y", 2));
+  axes.emplace_back(mlir::sdy::MeshAxisAttr::get(&context, "z", 2));
+  auto mesh = sdy::MeshAttr::get(&context, axes);
+  llvm::SmallDenseMap<int64_t, mlir::StringRef> emptySingleDeviceMap;
+
+  xla::HloSharding namedUnreduced =
+      xla::ParseSharding(
+          "{mesh['x'=2, 'y'=2, 'z'=2], [{'x'}, {}], "
+          "unreduced={'y'}}")
+          .value();
+  EXPECT_DEATH(
+      xla::sdy::convertToSdySharding(namedUnreduced, mesh, emptySingleDeviceMap,
+                                     /*rank=*/2, /*openDims=*/false),
+      "Unreduced axes are not supported");
+
+  xla::HloSharding namedFullUnreduced =
+      xla::ParseSharding("{mesh['x'=2, 'y'=2, 'z'=2], unreduced}").value();
+  EXPECT_DEATH(xla::sdy::convertToSdySharding(namedFullUnreduced, mesh,
+                                              emptySingleDeviceMap, /*rank=*/2,
+                                              /*openDims=*/false),
+               "Unreduced axes are not supported");
+
+  xla::HloSharding fullUnreduced = xla::HloSharding::Unreduced();
+  EXPECT_DEATH(
+      xla::sdy::convertToSdySharding(fullUnreduced, mesh, emptySingleDeviceMap,
+                                     /*rank=*/2, /*openDims=*/false),
+      "Unreduced axes are not supported");
+
+  xla::HloSharding subgroupUnreduced =
+      xla::ParseSharding(
+          "{devices=[2,2,2]<=[8] last_tile_dims={manual, unreduced}}")
+          .value();
+  EXPECT_DEATH(xla::sdy::convertToSdySharding(subgroupUnreduced, mesh,
+                                              emptySingleDeviceMap, /*rank=*/1,
+                                              /*openDims=*/false),
+               "Unreduced axes are not supported");
+
+  xla::OpSharding opSharding;
+  opSharding.set_type(xla::OpSharding::UNREDUCED);
+  xla::Shape shape = xla::ShapeUtil::MakeShape(xla::F32, {2, 4});
+  EXPECT_DEATH(
+      xla::sdy::convertToSdySharding(opSharding, shape, /*openDims=*/false,
+                                     /*inlineMesh=*/true),
+      "Unreduced axes are not supported");
 }
 
 TEST(StablehloImportTest, NamedShardingSingleDevice) {

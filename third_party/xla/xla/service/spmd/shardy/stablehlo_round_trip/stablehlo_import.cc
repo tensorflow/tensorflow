@@ -188,6 +188,12 @@ ModuleMeshesAndIds collectMeshesAndIds(ArrayRef<xla::HloSharding> oldShardings,
       continue;
     }
 
+    CHECK(!hloSharding.IsTuple());
+    CHECK(!hloSharding.IsUnreduced() && !hloSharding.IsUnreducedSubgroup())
+        << "Unreduced axes are not supported when importing shardings into "
+           "Shardy: "
+        << hloSharding.ToString();
+
     if (hloSharding.UseNamedShardingLeaf()) {
       const xla::Mesh& mesh = hloSharding.named_sharding().mesh();
       if (mesh.num_axes() > 0) {
@@ -199,7 +205,6 @@ ModuleMeshesAndIds collectMeshesAndIds(ArrayRef<xla::HloSharding> oldShardings,
       continue;
     }
 
-    CHECK(!hloSharding.IsTuple());
     if (hloSharding.IsReplicated() || hloSharding.IsManual() ||
         hloSharding.IsUnknown()) {
       continue;
@@ -244,24 +249,17 @@ MeshAttr buildV2GlobalMesh(ArrayRef<int64_t> v2Axes,
   return MeshAttr::get(context, namedAxes);
 }
 
-mlir::sdy::ReductionOp toSdyReductionOp(xla::ReductionOp reductionOp) {
-  switch (reductionOp) {
-    case xla::ReductionOp::kSum:
-      return mlir::sdy::ReductionOp::SUM;
-    case xla::ReductionOp::kMax:
-      return mlir::sdy::ReductionOp::MAX;
-    case xla::ReductionOp::kMin:
-      return mlir::sdy::ReductionOp::MIN;
-  }
-  return mlir::sdy::ReductionOp::SUM;
-}
-
 TensorShardingAttr convertToSdyShardingImpl(
     const xla::HloSharding& hloSharding, MeshAttr globalMesh,
     const SmallDenseMap<MeshAttr, StringRef>& meshAttrToName,
     const SmallDenseMap<int64_t, StringRef>& deviceIdToSingleDeviceMeshName,
     int64_t rank, bool openDims, bool inlineMesh) {
   mlir::MLIRContext* ctx = globalMesh.getContext();
+  CHECK(!hloSharding.IsTuple());
+  CHECK(!hloSharding.IsUnreduced() && !hloSharding.IsUnreducedSubgroup())
+      << "Unreduced axes are not supported when importing shardings into "
+         "Shardy: "
+      << hloSharding.ToString();
 
   // If the sharding is a single-device sharding, return a fully closed
   // sharding. The exact sharding does not matter since the tensor can only
@@ -276,7 +274,6 @@ TensorShardingAttr convertToSdyShardingImpl(
         ctx, /*rank=*/0,
         deviceIdToSingleDeviceMeshName.lookup(hloSharding.GetUniqueDevice()));
   }
-  CHECK(!hloSharding.IsTuple());
 
   if (hloSharding.UseNamedShardingLeaf()) {
     const xla::NamedSharding& namedSharding = hloSharding.named_sharding();
@@ -284,8 +281,7 @@ TensorShardingAttr convertToSdyShardingImpl(
     bool hasMeshAxes = mesh.num_axes() > 0;
     SmallVector<DimensionShardingAttr, 4> dimShardings;
     if (namedSharding.dim_shardings().empty() &&
-        (namedSharding.IsReplicated() || namedSharding.IsManual() ||
-         namedSharding.IsUnreduced())) {
+        (namedSharding.IsReplicated() || namedSharding.IsManual())) {
       dimShardings.assign(
           rank, DimensionShardingAttr::get(ctx, {}, /*isClosed=*/!openDims));
     } else {
@@ -301,18 +297,11 @@ TensorShardingAttr convertToSdyShardingImpl(
       }
     }
 
-    auto convertAxes = [&](absl::Span<const xla::AxisRef> axisRefs) {
-      SmallVector<AxisRefAttr, 4> sdyAxes;
-      sdyAxes.reserve(axisRefs.size());
-      for (const xla::AxisRef& axis : axisRefs) {
-        sdyAxes.push_back(toSdyAxisRefAttr(axis, mesh, ctx));
-      }
-      return sdyAxes;
-    };
-    SmallVector<AxisRefAttr, 4> replicatedAxes =
-        convertAxes(namedSharding.replicated_axes());
-    SmallVector<AxisRefAttr, 4> unreducedAxes =
-        convertAxes(namedSharding.unreduced_axes());
+    SmallVector<AxisRefAttr, 4> replicatedAxes;
+    replicatedAxes.reserve(namedSharding.replicated_axes().size());
+    for (const xla::AxisRef& axis : namedSharding.replicated_axes()) {
+      replicatedAxes.push_back(toSdyAxisRefAttr(axis, mesh, ctx));
+    }
 
     mlir::Attribute meshOrRef;
     if (hasMeshAxes) {
@@ -331,9 +320,8 @@ TensorShardingAttr convertToSdyShardingImpl(
       meshOrRef = mlir::FlatSymbolRefAttr::get(ctx, kGlobalMeshName);
     }
 
-    return TensorShardingAttr::get(
-        ctx, meshOrRef, dimShardings, replicatedAxes, unreducedAxes,
-        toSdyReductionOp(namedSharding.reduction_op()));
+    return TensorShardingAttr::get(ctx, meshOrRef, dimShardings, replicatedAxes,
+                                   /*unreducedAxes=*/{});
   }
 
   if (hloSharding.IsReplicated() || hloSharding.IsManual() ||
@@ -345,10 +333,9 @@ TensorShardingAttr convertToSdyShardingImpl(
         inlineMesh ? mlir::Attribute(globalMesh)
                    : mlir::Attribute(
                          mlir::FlatSymbolRefAttr::get(ctx, kGlobalMeshName));
-    return TensorShardingAttr::get(
-        ctx, meshOrRef, dimShardings,
-        /*replicatedAxes=*/{},
-        /*unreducedAxes=*/{}, toSdyReductionOp(hloSharding.reduction_op()));
+    return TensorShardingAttr::get(ctx, meshOrRef, dimShardings,
+                                   /*replicatedAxes=*/{},
+                                   /*unreducedAxes=*/{});
   }
 
   CHECK(hloSharding.IsTiled());
@@ -369,7 +356,6 @@ TensorShardingAttr convertToSdyShardingImpl(
   CHECK_OK(factorized.status());
 
   SmallVector<AxisRefAttr> replicatedAxes;
-  SmallVector<AxisRefAttr> unreducedAxes;
   for (auto [localAxisIndex, subDimInfo] : llvm::enumerate(result->sub_dims)) {
     if (subDimInfo.tile_dim_index >= rank) {
       int64_t subgroupIndex = subDimInfo.tile_sub_dim_index;
@@ -378,25 +364,18 @@ TensorShardingAttr convertToSdyShardingImpl(
         if (subgroupType == xla::OpSharding::REPLICATED) {
           absl::c_copy(factorized->localAxisIndexToGlobalAxes[localAxisIndex],
                        std::back_inserter(replicatedAxes));
-        } else if (subgroupType == xla::OpSharding::UNREDUCED) {
-          absl::c_copy(factorized->localAxisIndexToGlobalAxes[localAxisIndex],
-                       std::back_inserter(unreducedAxes));
         }
       }
     }
   }
 
-  mlir::sdy::ReductionOp reductionOp =
-      unreducedAxes.empty() ? mlir::sdy::ReductionOp::SUM
-                            : toSdyReductionOp(hloSharding.reduction_op());
-
   if (inlineMesh) {
     return TensorShardingAttr::get(ctx, globalMesh, factorized->dimShardings,
-                                   replicatedAxes, unreducedAxes, reductionOp);
+                                   replicatedAxes, /*unreducedAxes=*/{});
   }
   return TensorShardingAttr::get(ctx, StringAttr::get(ctx, kGlobalMeshName),
                                  factorized->dimShardings, replicatedAxes,
-                                 unreducedAxes, reductionOp);
+                                 /*unreducedAxes=*/{});
 }
 
 }  // namespace

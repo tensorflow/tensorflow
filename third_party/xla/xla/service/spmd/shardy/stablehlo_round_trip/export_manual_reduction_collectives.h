@@ -23,11 +23,10 @@ limitations under the License.
 namespace xla {
 namespace sdy {
 
-// Exports `sdy.all_reduce`, `sdy.sharded_to_unreduced`, and
-// `sdy.replicated_to_unreduced` that originate from user-defined shardings
-// with unreduced axes. Also exports `sdy.reduce_scatter` if it has unreduced
-// axes or if `exportAllReduceScatter` is true. The exported ops are inside a
-// full manual `sdy.manual_computation`.
+// Exports sdy.all_reduce and sdy.reduce_scatter ops whose inputs carry
+// unreduced axes (or all sdy.reduce_scatter ops when exportAllReduceScatter is
+// true). The exported ops are placed inside a full manual
+// sdy.manual_computation.
 std::unique_ptr<mlir::Pass> createStablehloExportManualReductionCollectivesPass(
     bool exportAllReduceScatter = false);
 

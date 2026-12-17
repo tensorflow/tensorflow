@@ -278,21 +278,6 @@ func.func @named_sharding_module(%arg0: tensor<8x8xf32> {mhlo.sharding = "{mesh[
 
 // -----
 
-sdy.mesh @mesh_1 = <["x"=8, "y"=4]>
-
-// CHECK-LABEL: func @sharding_constraint_unreduced
-// CHECK-SAME:      %arg0: tensor<8x8xf32>) -> tensor<8x8xf32> {
-func.func @sharding_constraint_unreduced(%arg0: tensor<8x8xf32>) -> tensor<8x8xf32> {
-  // CHECK: stablehlo.custom_call @Sharding(%arg0)
-  // CHECK-V2-SAME: {has_side_effect = true, mhlo.frontend_attributes = {xla.sdy.sharding = "#sdy.sharding_per_value<[<@mesh_1, [{\22x\22, ?}, {?}], unreduced={\22y\22}>]>"}
-  // CHECK-V3-NOT: mhlo.frontend_attributes
-  // CHECK-V3-SAME: {has_side_effect = true, mhlo.sharding = "{mesh['x'=8,'y'=4], [{'x', ?}, {?}], unreduced={'y'}}"}
-  %0 = sdy.sharding_constraint %arg0 <@mesh_1, [{"x", ?}, {?}], unreduced={"y"}> :  tensor<8x8xf32>
-  return %0 : tensor<8x8xf32>
-}
-
-// -----
-
 sdy.mesh @mesh_size_1 = <["axis_0"=1]>
 
 // CHECK-LABEL: func @trivial_manual_computation

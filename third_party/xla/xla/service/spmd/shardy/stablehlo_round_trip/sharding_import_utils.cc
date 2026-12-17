@@ -95,7 +95,7 @@ absl::StatusOr<TileFactorizationResult> factorizeTileAssignmentToSdy(
       rank);
   for (auto [localAxisIndex, subDimInfo] : llvm::enumerate(tileInfo.sub_dims)) {
     if (subDimInfo.tile_dim_index >= rank) {
-      // Subgroup dimension (e.g., replicated or unreduced).
+      // Subgroup dimension (e.g., replicated or manual).
       continue;
     }
     llvm::SmallVector<int64_t>& subDimToLocalAxisIndex =

@@ -29,6 +29,8 @@ limitations under the License.
 #include "mlir/IR/Operation.h"
 #include "mlir/IR/OperationSupport.h"
 #include "shardy/dialect/sdy/ir/dialect.h"
+#include "xla/hlo/ir/hlo_sharding.h"
+#include "xla/hlo/parser/hlo_parser.h"
 
 namespace xla {
 namespace sdy {
@@ -134,6 +136,30 @@ TEST(UtilsTest, SetAndRemoveFrontendAttributeOnFuncArg) {
   EXPECT_EQ(getFuncArgFrontendAttrs(funcOp, 0), nullptr);
 
   funcOp->destroy();
+}
+
+TEST(UtilsDeathTest, ConvertToSdyShardingAttrRejectsUnreduced) {
+  mlir::MLIRContext context(mlir::MLIRContext::Threading::DISABLED);
+  context.loadDialect<mlir::sdy::SdyDialect>();
+
+  HloSharding partialUnreduced =
+      ParseSharding("{mesh['x'=2, 'y'=2], [{'x'}, {}], unreduced={'y'}}")
+          .value();
+  EXPECT_DEATH(convertToSdyShardingAttr(partialUnreduced, /*rank=*/2, &context),
+               "Unreduced axes are not supported");
+
+  HloSharding fullUnreduced =
+      ParseSharding("{mesh['x'=2, 'y'=2], unreduced}").value();
+  EXPECT_DEATH(convertToSdyShardingAttr(fullUnreduced, /*rank=*/2, &context),
+               "Unreduced axes are not supported");
+
+  HloSharding manualAndUnreduced =
+      ParseSharding(
+          "{mesh['x'=2, 'y'=1], [{}, {}], manual={'x'}, unreduced={'y'}}")
+          .value();
+  EXPECT_DEATH(
+      convertToSdyShardingAttr(manualAndUnreduced, /*rank=*/2, &context),
+      "Unreduced axes are not supported");
 }
 
 }  // namespace
