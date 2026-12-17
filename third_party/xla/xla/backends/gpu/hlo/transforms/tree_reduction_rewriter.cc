@@ -20,6 +20,7 @@ limitations under the License.
 #include <iterator>
 #include <memory>
 #include <utility>
+#include <vector>
 
 #include "absl/algorithm/container.h"
 #include "absl/container/flat_hash_set.h"
@@ -38,6 +39,8 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
+#include "xla/layout.h"
+#include "xla/layout_util.h"
 #include "xla/service/collective_ops_utils.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/shape.h"
@@ -51,12 +54,26 @@ namespace xla {
 namespace gpu {
 namespace {
 
-absl::InlinedVector<int64_t, 2> GetSortedReducedDims(
-    HloReduceInstruction *reduce) {
-  absl::InlinedVector<int64_t, 2> reduced_dims{reduce->dimensions().begin(),
-                                               reduce->dimensions().end()};
-  absl::c_sort(reduced_dims);
-  return reduced_dims;
+// Returns `dims` sorted from physically major to minor according to `layout`.
+DimensionVector SortByPhysicalIndex(absl::Span<const int64_t> dims,
+                                    const Layout& layout) {
+  std::vector<int64_t> logical_to_physical =
+      LayoutUtil::MakeLogicalToPhysical(layout);
+  DimensionVector sorted_dims(dims.begin(), dims.end());
+  absl::c_sort(sorted_dims, [&](int64_t a, int64_t b) {
+    return logical_to_physical[a] < logical_to_physical[b];
+  });
+  return sorted_dims;
+}
+
+// Splits `split_dim` of `shape` into two consecutive logical dimensions of
+// sizes `k1` and `k2` while preserving the physical layout so that bitcasting
+// from `shape` to the returned shape does not transpose the tensor.
+Shape SplitShapeDimension(const Shape& shape, int64_t split_dim, int64_t k1,
+                          int64_t k2) {
+  Shape new_shape = shape;
+  new_shape.set_dimensions(split_dim, k2);
+  return ShapeUtil::InsertDimensionAtIndex(std::move(new_shape), split_dim, k1);
 }
 
 bool IsMinMaxReduction(HloReduceInstruction *reduce) {
@@ -90,7 +107,8 @@ class ReductionRewriterVisitor : public DfsHloRewriteVisitor {
       VLOG(3) << "Base case: dimensions fit";
       return absl::OkStatus();
     }
-    auto sorted_dims_to_reduce = GetSortedReducedDims(reduce);
+    auto sorted_dims_to_reduce = SortByPhysicalIndex(
+        reduce->dimensions(), reduce->inputs()[0]->shape().layout());
     CHECK_LE(sorted_dims_to_reduce.size(), 2);
 
     // If the major reduced dimension does not fit, reduce the minor dimension
@@ -252,10 +270,7 @@ class ReductionRewriterVisitor : public DfsHloRewriteVisitor {
     HloInstruction::InstructionVector padded_inputs(reduce->inputs().begin(),
                                                     reduce->inputs().end());
     auto padded_size = split_params.k1 * split_params.k2;
-    absl::InlinedVector<int64_t, 3> padded_dimensions(reduce_input_dims.begin(),
-                                                      reduce_input_dims.end());
     if (split_dim_size != padded_size) {
-      padded_dimensions[split_params.dim] = padded_size;
       PaddingConfig padding_config =
           MakeNoPaddingConfig(reduce_input_dims.size());
       padding_config.mutable_dimensions(split_params.dim)
@@ -263,8 +278,8 @@ class ReductionRewriterVisitor : public DfsHloRewriteVisitor {
 
       for (int input_idx = 0; input_idx < padded_inputs.size(); ++input_idx) {
         auto &reduction_input = padded_inputs[input_idx];
-        Shape padded_shape = ShapeUtil::MakeShape(
-            reduction_input->shape().element_type(), padded_dimensions);
+        Shape padded_shape = reduction_input->shape();
+        padded_shape.set_dimensions(split_params.dim, padded_size);
         VLOG(2) << "Generated padded shape: " << padded_shape.ToString();
         reduction_input = reduce->parent()->AddInstruction(
             HloInstruction::CreatePad(padded_shape, reduction_input,
@@ -274,47 +289,36 @@ class ReductionRewriterVisitor : public DfsHloRewriteVisitor {
       }
     }
 
-    // Compute output type of reshape that expands the split dimension into
-    // [k1, k2].
-    absl::InlinedVector<int64_t, 3> reshaped_dimensions;
-    int64_t input_rank = reduce_input_dims.size();
-    for (int64_t dim_idx = 0; dim_idx < input_rank; dim_idx++) {
-      if (dim_idx == split_params.dim) {
-        reshaped_dimensions.push_back(split_params.k1);
-        reshaped_dimensions.push_back(split_params.k2);
-      } else {
-        reshaped_dimensions.push_back(padded_dimensions[dim_idx]);
-      }
+    // Compute dimensions to reduce for inner reduction; dimensions at or after
+    // the split are shifted by +1.
+    DimensionVector inner_reduce_dims;
+    inner_reduce_dims.reserve(sorted_dims_to_reduce.size());
+    for (int64_t dim : sorted_dims_to_reduce) {
+      inner_reduce_dims.push_back(split_params.dim <= dim ? dim + 1 : dim);
     }
+    absl::c_sort(inner_reduce_dims);
 
-    // Compute dimensions to reduce for inner reduction.
-    absl::InlinedVector<int64_t, 2> inner_reduce_dims(
-        sorted_dims_to_reduce.begin(), sorted_dims_to_reduce.end());
-    auto split_dim_it = absl::c_find(inner_reduce_dims, split_params.dim);
-    *split_dim_it += 1;
-
-    // Compute dimension to reduce for outer reduction.
-    absl::InlinedVector<int64_t, 1> outer_reduce_dims{
-        split_params.dim -
-        std::distance(inner_reduce_dims.begin(), split_dim_it)};
-
-    // Compute output shape of the inner reduction.
-    absl::InlinedVector<int64_t, 3> inner_reduce_shape =
-        RemoveElements(inner_reduce_dims, reshaped_dimensions);
+    // Compute dimension to reduce for outer reduction; the split dimension is
+    // shifted left by the number of inner-reduced dimensions before it.
+    int64_t num_inner_dims_before = absl::c_count_if(
+        inner_reduce_dims, [&](int64_t dim) { return dim < split_params.dim; });
+    absl::InlinedVector<int64_t, 1> outer_reduce_dims{split_params.dim -
+                                                      num_inner_dims_before};
 
     // Reshape the split dimensions of the padded inputs into [k1, k2].
     HloInstruction::InstructionVector reshaped_padded_inputs;
     absl::InlinedVector<Shape, 2> inner_reduce_shapes;
     for (HloInstruction *padded_input : padded_inputs) {
-      Shape reshaped_shape = ShapeUtil::MakeShape(
-          padded_input->shape().element_type(), reshaped_dimensions);
+      Shape reshaped_shape =
+          SplitShapeDimension(padded_input->shape(), split_params.dim,
+                              split_params.k1, split_params.k2);
       HloInstruction *reshaped_padded_input = reduce->parent()->AddInstruction(
           HloInstruction::CreateBitcast(reshaped_shape, padded_input),
           &padded_input->metadata());
       VLOG(2) << "Generated reshape: " << reshaped_padded_input->ToString();
       reshaped_padded_inputs.push_back(reshaped_padded_input);
-      inner_reduce_shapes.push_back(ShapeUtil::MakeShape(
-          padded_input->shape().element_type(), inner_reduce_shape));
+      inner_reduce_shapes.push_back(
+          ShapeUtil::DeleteDimensions(inner_reduce_dims, reshaped_shape));
     }
 
     // Inner reduce that reduces [k1, k2] to [k1].
@@ -345,8 +349,10 @@ class ReductionRewriterVisitor : public DfsHloRewriteVisitor {
     // algebraic_simplifier is doing, we need to make sure they don't keep
     // undoing each other.
     CHECK(reduction_dimensions.is_row_reduction);
+    CHECK_EQ(sorted_dims_to_reduce.size(), 2);
 
     absl::InlinedVector<Shape, 2> tuple_shapes;
+    int64_t major_reduction_dim = sorted_dims_to_reduce.front();
     int64_t minor_reduction_dim = sorted_dims_to_reduce.back();
     for (HloInstruction *input : hlo->inputs()) {
       tuple_shapes.push_back(
@@ -360,9 +366,15 @@ class ReductionRewriterVisitor : public DfsHloRewriteVisitor {
             tuple_shape, hlo->inputs(), hlo->init_values(),
             {minor_reduction_dim}, hlo->to_apply()));
 
+    // The inner reduction removed the minor reduced dimension, shifting any
+    // subsequent logical dimensions left by 1.
+    int64_t outer_reduction_dim = minor_reduction_dim < major_reduction_dim
+                                      ? major_reduction_dim - 1
+                                      : major_reduction_dim;
     VLOG(1) << "Inner reduction: " << inner_reduce->ToString();
     std::unique_ptr<HloInstruction> out = HloInstruction::CreateReduce(
-        hlo->shape(), inner_reduce, hlo->init_values(), {0}, hlo->to_apply());
+        hlo->shape(), inner_reduce, hlo->init_values(), {outer_reduction_dim},
+        hlo->to_apply());
     VLOG(1) << "Generated: " << out->ToString();
     return ReplaceWithNewInstruction(hlo, std::move(out));
   }
