@@ -11,8 +11,8 @@ following pipeline:
 1. **Source Resolution**: Resolves the `openxla/xla` checkout directory (whether
    invoked internally from `openxla/xla` or from an external repository).
 2. **Binary Building**: Builds required benchmarking binaries
-   (`hlo_runner_main`, `compute_xspace_stats_main`) via Bazel using
-   `.github/workflows/benchmarks/build_binaries.sh`.
+   (`hlo_runner_main`, `compute_xspace_stats_main`, `json_to_tensorboard`) via
+   Bazel using `.github/workflows/benchmarks/build_binaries.sh`.
 3. **Artifact Preparation**: Downloads or verifies the target HLO artifact
    (`.hlo`) using `.github/workflows/benchmarks/prepare_artifact.sh`. Supports
    both local repository paths (`xla/tools/benchmarks/hlo/...`) and GCS URIs
@@ -22,9 +22,9 @@ following pipeline:
    flags (`--num_repeats=5`), capturing execution profiles (`_xspace.pb`) and
    writing raw parsed results to `$WORKLOAD_ARTIFACTS_DIR/results.json`.
 5. **TensorBoard Export**: Converts the parsed metrics in `results.json` into
-   TensorBoard scalar events (`$TENSORBOARD_OUTPUT_DIR`) via
-   `xla/tools/benchmarks/json_to_tensorboard.py` for BAP metric harvesting
-   (`tb_parser`).
+   TensorBoard scalar events (`$TENSORBOARD_OUTPUT_DIR`) using the Bazel-built
+   `json_to_tensorboard` binary (`//xla/tools/benchmarks:json_to_tensorboard`)
+   for BAP metric harvesting (`tb_parser`).
 
 ## Inputs
 

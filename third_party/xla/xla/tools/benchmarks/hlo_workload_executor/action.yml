@@ -133,19 +133,17 @@ runs:
       working-directory: ${{ steps.resolve_xla_source_path.outputs.xla_src_path }}
       env:
         OUTPUT_DIR: ${{ env.WORKLOAD_ARTIFACTS_DIR }}
+        TENSORBOARD_BINARY: ${{ steps.build_binaries.outputs.tensorboard_binary }}
       run: |
         echo "::group::Convert results to TB event files"
         set -euo pipefail
 
-        # Install tensorboardx pypi package.
-        # Keep standalone pip install so this step does not require rebuilding
-        # with matching Bazel config flags from build_binaries.sh.
-        python3 -m pip install \
-          -q \
-          --root-user-action=ignore \
-          tensorboardx==2.6.5
+        if [ -z "$TENSORBOARD_BINARY" ] || [ ! -x "$TENSORBOARD_BINARY" ]; then
+          echo "::error::TENSORBOARD_BINARY path is invalid or file not executable: '$TENSORBOARD_BINARY'"
+          exit 1
+        fi
 
-        python3 xla/tools/benchmarks/json_to_tensorboard.py \
+        "$TENSORBOARD_BINARY" \
           --results-json="${OUTPUT_DIR}/results.json" \
           --step=0
 
