@@ -1,0 +1,11 @@
+// RUN: test_correctness %s
+
+square {
+  p = f32[1025,1]{1,0} parameter(0)
+  ROOT sq = f32[1025,1]{1,0} multiply(p, p)
+}
+
+ENTRY main {
+  p = f32[1025,1]{1,0} parameter(0)
+  ROOT f = f32[1025,1]{1,0} fusion(p), kind=kLoop, calls=square
+}

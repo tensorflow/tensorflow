@@ -348,6 +348,9 @@ void AddVectorToLLVMPasses(mlir::OpPassManager& pm, bool fast_min_max,
 
   // Get rid of 0d vectors.
   pm.addPass(cpu::createVectorToScalarPass());
+  // Expose packed arithmetic in column tiles before unrolling can split
+  // vector<8x1xf32> into eight single-lane operations.
+  pm.addPass(cpu::createDropVectorUnitDimsPass());
   // Get rid of multi-dimensional vectors.
   pm.addPass(cpu::createUnrollVectorsPass());
   // Get rid of unit dimensions.

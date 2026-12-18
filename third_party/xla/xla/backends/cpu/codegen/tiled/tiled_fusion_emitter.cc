@@ -112,7 +112,15 @@ int64_t EvaluateSymbolicCost(
     }
 
     const OpTile& tile = inst.tile();
-    int64_t minor_dim_idx = LayoutUtil::Minor(shape.layout(), 0);
+    // A size-one dimension does not affect the memory stride of the next
+    // dimension in layout order. Estimate contiguous accesses along the first
+    // non-unit dimension so column vectors get the same cost as flat vectors.
+    auto minor_to_major = LayoutUtil::MinorToMajor(shape.layout());
+    auto contiguous = absl::c_find_if(minor_to_major, [&](int64_t dim) {
+      return shape.dimensions(dim) != 1;
+    });
+    // Effective scalars have already returned above.
+    int64_t minor_dim_idx = *contiguous;
 
     // Estimate cost based on cache line hits (touched cache lines).
     // We calculate the number of cache lines needed for the minor dimension,

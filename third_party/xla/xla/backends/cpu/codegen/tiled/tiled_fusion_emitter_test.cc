@@ -23,6 +23,7 @@ limitations under the License.
 #include <gtest/gtest.h>
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/strings/substitute.h"
 #include "xla/backends/cpu/codegen/fusion_compiler.h"
@@ -43,8 +44,11 @@ namespace xla {
 namespace cpu {
 namespace {
 
+using ::testing::ContainsRegex;
 using ::testing::HasSubstr;
 using ::testing::Not;
+using ::testing::Values;
+using ::testing::WithParamInterface;
 
 class TiledFusionEmitterTest : public HloHardwareIndependentTestBase {
  protected:
@@ -704,6 +708,60 @@ TEST_F(TiledFusionEmitterTest, CompilesUnsignedGemvDotFusions) {
     EXPECT_OK(compiler.Compile(std::move(kernel_def).TakeSource()));
   }
 }
+
+struct PackedArithmeticCase {
+  absl::string_view shape;
+  absl::string_view llvm_type;
+};
+
+class PackedArithmeticTest : public TiledFusionEmitterTest,
+                             public WithParamInterface<PackedArithmeticCase> {};
+
+TEST_P(PackedArithmeticTest, PreservesContiguousLanesThroughLowering) {
+  const auto& [shape, llvm_type] = GetParam();
+  std::string hlo = absl::Substitute(R"hlo(
+    fused_computation {
+      p = $0 parameter(0)
+      ROOT square = $0 multiply(p, p)
+    }
+
+    ENTRY main {
+      p = $0 parameter(0)
+      ROOT f = $0 fusion(p), kind=kLoop, calls=fused_computation
+    }
+  )hlo",
+                                     shape);
+  ASSERT_OK_AND_ASSIGN(auto hlo_module, ParseAndReturnVerifiedModule(hlo));
+  hlo_module->mutable_config()
+      .mutable_debug_options()
+      .set_xla_cpu_prefer_vector_width(256);
+  ASSERT_OK_AND_ASSIGN(auto buffer_assignment,
+                       RunBufferAssignment(*hlo_module));
+  auto fusion = Cast<HloFusionInstruction>(
+      hlo_module->entry_computation()->root_instruction());
+  auto mlir_context = FusionCompiler::CreateContext();
+  TiledEmissionResult result = EmitTiledFusionKernel(
+      *mlir_context, *fusion, buffer_assignment.get(), "f",
+      /*num_work_groups=*/1);
+  ASSERT_OK(result.kernel.status());
+  FusionCompiler compiler(
+      mlir_context.get(),
+      FusionCompiler::Options{/*vector_width=*/256, /*verification_level=*/1,
+                              /*fast_min_max=*/false});
+  ASSERT_OK_AND_ASSIGN(
+      auto kernel, compiler.Compile(std::move(*result.kernel).TakeSource()));
+  EXPECT_THAT(kernel.ToString(),
+              ContainsRegex(absl::StrCat("fmul ", llvm_type)));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    TileShapes, PackedArithmeticTest,
+    Values(PackedArithmeticCase{"f32[1025,1]{1,0}", "<8 x float>"},
+           PackedArithmeticCase{"f64[1025,1]{1,0}", "<(4|8) x double>"},
+           PackedArithmeticCase{"f32[1025,1,1]{2,1,0}", "<8 x float>"},
+           PackedArithmeticCase{"f32[1,1025]{1,0}", "<8 x float>"},
+           PackedArithmeticCase{"f32[1,1025]{0,1}", "<8 x float>"},
+           PackedArithmeticCase{"f32[1,1]{1,0}", "float"}));
 
 }  // namespace
 }  // namespace cpu
