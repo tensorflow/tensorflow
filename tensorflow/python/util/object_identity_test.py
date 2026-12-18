@@ -120,6 +120,12 @@ class ObjectIdentitySetTest(test.TestCase):
     self.assertGreaterEqual(sup, sub)
     self.assertFalse(sup <= sub)
     self.assertFalse(sub <= other)
+    # Test comparisons with standard Python sets
+    self.assertLessEqual(sub, set([a, b]))
+    self.assertGreaterEqual(sup, set([a]))
+    self.assertFalse(sup <= set([a]))
+    self.assertLessEqual(set([a]), sup)
+    self.assertGreaterEqual(set([a, b]), sub)
 
 
 if __name__ == '__main__':

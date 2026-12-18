@@ -15,6 +15,7 @@
 # ==============================================================================
 
 import collections
+from collections import abc as collections_abc
 from typing import Any, Set
 import weakref
 
@@ -183,7 +184,7 @@ class ObjectIdentitySet(collections.abc.MutableSet):
     self._storage = set(self._wrap_key(obj) for obj in list(*args))
 
   def __le__(self, other: Set[Any]) -> bool:
-    if not isinstance(other, collections.abc.Set):
+    if not isinstance(other, collections_abc.Set):
       return NotImplemented
     if len(self) > len(other):
       return False
@@ -193,7 +194,7 @@ class ObjectIdentitySet(collections.abc.MutableSet):
     return True
 
   def __ge__(self, other: Set[Any]) -> bool:
-    if not isinstance(other, collections.abc.Set):
+    if not isinstance(other, collections_abc.Set):
       return NotImplemented
     if len(self) < len(other):
       return False
