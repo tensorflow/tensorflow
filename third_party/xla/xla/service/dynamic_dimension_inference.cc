@@ -159,6 +159,8 @@ class DynamicDimensionInferenceVisitor : public DfsHloRewriteVisitor {
 
   absl::Status HandleDot(HloInstruction* hlo) override;
 
+  absl::Status HandleRaggedDot(HloInstruction* hlo) override;
+
   absl::Status HandleTuple(HloInstruction* hlo) override;
 
   absl::Status HandleTranspose(HloInstruction* hlo) override;
@@ -813,6 +815,77 @@ absl::Status DynamicDimensionInferenceVisitor::HandleDot(HloInstruction* hlo) {
 
   SetDynamicSizes(hlo, {}, dynamic_sizes);
 
+  return absl::OkStatus();
+}
+
+absl::Status DynamicDimensionInferenceVisitor::HandleRaggedDot(
+    HloInstruction* hlo) {
+  if (!CanInfer(hlo)) {
+    return absl::OkStatus();
+  }
+  const RaggedDotDimensionNumbers& ragged_dot_dnums =
+      hlo->ragged_dot_dimension_numbers();
+  const DotDimensionNumbers& dnums = ragged_dot_dnums.dot_dimension_numbers();
+  TF_RET_CHECK(ragged_dot_dnums.lhs_ragged_dimensions_size() == 1);
+  const int64_t lhs_ragged_dim = ragged_dot_dnums.lhs_ragged_dimensions(0);
+  const bool ragged_contracting =
+      absl::c_linear_search(dnums.lhs_contracting_dimensions(), lhs_ragged_dim);
+
+  // The result is laid out as [g (ragged contracting only), batch dims, lhs
+  // non-contracting dims, rhs non-contracting non-group dims].
+  const int64_t result_offset = ragged_contracting ? 1 : 0;
+  absl::flat_hash_map<int64_t, int64_t> lhs_result_dims;
+  absl::flat_hash_map<int64_t, int64_t> rhs_result_dims;
+  int64_t current_result_dim = result_offset;
+  for (int64_t i = 0; i < dnums.lhs_batch_dimensions_size(); ++i) {
+    lhs_result_dims[dnums.lhs_batch_dimensions(i)] = current_result_dim;
+    rhs_result_dims[dnums.rhs_batch_dimensions(i)] = current_result_dim;
+    ++current_result_dim;
+  }
+  for (int64_t i = 0; i < hlo->operand(0)->shape().dimensions().size(); ++i) {
+    if (absl::c_linear_search(dnums.lhs_contracting_dimensions(), i) ||
+        absl::c_linear_search(dnums.lhs_batch_dimensions(), i)) {
+      continue;
+    }
+    lhs_result_dims[i] = current_result_dim++;
+  }
+  for (int64_t i = 0; i < hlo->operand(1)->shape().dimensions().size(); ++i) {
+    if (absl::c_linear_search(dnums.rhs_contracting_dimensions(), i) ||
+        absl::c_linear_search(dnums.rhs_batch_dimensions(), i) ||
+        absl::c_linear_search(ragged_dot_dnums.rhs_group_dimensions(), i)) {
+      continue;
+    }
+    rhs_result_dims[i] = current_result_dim++;
+  }
+  TF_RET_CHECK(current_result_dim == hlo->shape().dimensions().size());
+
+  absl::InlinedVector<HloInstruction*, 4> dynamic_sizes(
+      hlo->shape().dimensions().size(), nullptr);
+  ABSL_RETURN_IF_ERROR(ForEachOperandDynamicDimension(
+      hlo,
+      [&](HloInstruction* operand, ShapeIndex operand_shape_index,
+          int64_t operand_dimension, int64_t operand_index,
+          HloInstruction* dynamic_size) -> absl::Status {
+        if (operand_index == 2) {
+          // The leading dimensions of group_sizes mirror lhs dimensions, which
+          // carry their own dynamic sizes. A dynamic number of groups only
+          // appears in the result for ragged contracting.
+          if (ragged_contracting &&
+              operand_dimension == operand->shape().dimensions().size() - 1) {
+            dynamic_sizes[0] = dynamic_size;
+          }
+          return absl::OkStatus();
+        }
+        const auto& result_dims =
+            operand_index == 0 ? lhs_result_dims : rhs_result_dims;
+        auto it = result_dims.find(operand_dimension);
+        if (it != result_dims.end()) {
+          dynamic_sizes[it->second] = dynamic_size;
+        }
+        return absl::OkStatus();
+      }));
+
+  SetDynamicSizes(hlo, {}, dynamic_sizes);
   return absl::OkStatus();
 }
 

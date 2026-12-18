@@ -135,6 +135,15 @@ absl::StatusOr<HloInstruction*> ChooseIdentityValue(HloInstruction* inst,
       return inst->AddInstruction(
           HloInstruction::CreateConstant(LiteralUtil::Zero(ptype)));
     }
+    case HloOpcode::kRaggedDot: {
+      // Use 0 as padding value for the lhs and rhs, as for dot. Padding
+      // group_sizes with 0 adds empty groups, which don't contribute to the
+      // result.
+      PrimitiveType ptype =
+          inst->operand(operand_number)->shape().element_type();
+      return inst->AddInstruction(
+          HloInstruction::CreateConstant(LiteralUtil::Zero(ptype)));
+    }
 
     case HloOpcode::kPad:
       return inst->mutable_operand(1);
@@ -284,6 +293,31 @@ bool ShouldSkipPadOnOperand(
       return !absl::c_linear_search(
           inst->dot_dimension_numbers().rhs_contracting_dimensions(),
           dimension);
+    }
+    case HloOpcode::kRaggedDot: {
+      const DotDimensionNumbers& dnums =
+          inst->ragged_dot_dimension_numbers().dot_dimension_numbers();
+      switch (operand_num) {
+        case 0:
+          // Pad contracting dimensions, including a ragged contracting
+          // dimension. Rows of a ragged non-contracting dimension that are not
+          // covered by any group are zero in the result, so the lhs ragged
+          // non-contracting dimension needs no padding.
+          return !absl::c_linear_search(dnums.lhs_contracting_dimensions(),
+                                        dimension);
+        case 1:
+          // Pad rhs contracting dimensions and rhs group dimensions (to prevent
+          // unused groups from leaking NaN/Inf).
+          return !absl::c_linear_search(dnums.rhs_contracting_dimensions(),
+                                        dimension) &&
+                 !absl::c_linear_search(inst->ragged_dot_dimension_numbers()
+                                            .rhs_group_dimensions(),
+                                        dimension);
+        default:
+          // Pad all dynamic dimensions of group_sizes with zeros (empty
+          // groups).
+          return false;
+      }
     }
     case HloOpcode::kReduce:
       return !absl::c_linear_search(inst->dimensions(), dimension);

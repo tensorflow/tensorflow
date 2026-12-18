@@ -3815,6 +3815,7 @@ xla_test(
     deps = [
         ":hlo_pjrt_interpreter_reference_mixin",
         ":hlo_pjrt_test_base",
+        ":literal_test_util",
         ":xla_internal_test_main",
         "//xla:error_spec",
         "//xla:literal",

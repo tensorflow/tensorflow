@@ -424,6 +424,99 @@ TEST_F(DynamicDimensionInferenceTest, DotTestMultiContracting) {
   EXPECT_EQ(inference_->GetDynamicSize(dot, {}, 2), nullptr);
 }
 
+TEST_F(DynamicDimensionInferenceTest, RaggedDotNonContractingTest) {
+  const std::string hlo_text = R"(
+HloModule RaggedDotNonContractingTest
+
+ENTRY main {
+  lhs = f32[16,8] parameter(0)
+  rhs = f32[4,8,32] parameter(1)
+  group_sizes = s32[4] parameter(2)
+  m = s32[] parameter(3)
+  n = s32[] parameter(4)
+  g = s32[] parameter(5)
+  lhs_dynamic = f32[<=16,8] set-dimension-size(lhs, m), dimensions={0}
+  rhs_dynamic = f32[4,8,<=32] set-dimension-size(rhs, n), dimensions={2}
+  group_sizes_dynamic = s32[<=4] set-dimension-size(group_sizes, g),
+      dimensions={0}
+  ROOT ragged-dot = f32[<=16,<=32] ragged-dot(lhs_dynamic, rhs_dynamic,
+      group_sizes_dynamic), lhs_contracting_dims={1}, rhs_contracting_dims={1},
+      lhs_ragged_dims={0}, rhs_group_dims={0}
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(module_, ParseAndReturnVerifiedModule(hlo_text));
+  SCOPED_TRACE(module_->ToString());
+  ASSERT_OK(RunInference());
+  HloComputation* entry = module_->entry_computation();
+  HloInstruction* root = entry->root_instruction();
+  EXPECT_EQ(inference_->GetDynamicSize(root, {}, 0),
+            entry->parameter_instruction(3));
+  EXPECT_EQ(inference_->GetDynamicSize(root, {}, 1),
+            entry->parameter_instruction(4));
+}
+
+TEST_F(DynamicDimensionInferenceTest, RaggedDotContractingTest) {
+  const std::string hlo_text = R"(
+HloModule RaggedDotContractingTest
+
+ENTRY main {
+  lhs = f32[16,8] parameter(0)
+  rhs = f32[8,32] parameter(1)
+  group_sizes = s32[4] parameter(2)
+  k = s32[] parameter(3)
+  g = s32[] parameter(4)
+  lhs_dynamic = f32[16,<=8] set-dimension-size(lhs, k), dimensions={1}
+  rhs_dynamic = f32[<=8,32] set-dimension-size(rhs, k), dimensions={0}
+  group_sizes_dynamic = s32[<=4] set-dimension-size(group_sizes, g),
+      dimensions={0}
+  ROOT ragged-dot = f32[<=4,16,32] ragged-dot(lhs_dynamic, rhs_dynamic,
+      group_sizes_dynamic), lhs_contracting_dims={1}, rhs_contracting_dims={0},
+      lhs_ragged_dims={1}
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(module_, ParseAndReturnVerifiedModule(hlo_text));
+  SCOPED_TRACE(module_->ToString());
+  ASSERT_OK(RunInference());
+  HloComputation* entry = module_->entry_computation();
+  HloInstruction* root = entry->root_instruction();
+  // The dynamic number of groups is the leading result dimension. The
+  // contracting dimension doesn't appear in the result.
+  EXPECT_EQ(inference_->GetDynamicSize(root, {}, 0),
+            entry->parameter_instruction(4));
+  EXPECT_EQ(inference_->GetDynamicSize(root, {}, 1), nullptr);
+  EXPECT_EQ(inference_->GetDynamicSize(root, {}, 2), nullptr);
+}
+
+TEST_F(DynamicDimensionInferenceTest, RaggedDotBatchTest) {
+  const std::string hlo_text = R"(
+HloModule RaggedDotBatchTest
+
+ENTRY main {
+  lhs = f32[4,16,8] parameter(0)
+  rhs = f32[4,8,32] parameter(1)
+  group_sizes = s32[2] parameter(2)
+  b = s32[] parameter(3)
+  lhs_dynamic = f32[<=4,16,8] set-dimension-size(lhs, b), dimensions={0}
+  rhs_dynamic = f32[<=4,8,32] set-dimension-size(rhs, b), dimensions={0}
+  ROOT ragged-dot = f32[<=4,16,32] ragged-dot(lhs_dynamic, rhs_dynamic,
+      group_sizes), lhs_batch_dims={0}, rhs_batch_dims={0},
+      lhs_contracting_dims={2}, rhs_contracting_dims={1}, lhs_ragged_dims={0}
+}
+)";
+
+  ASSERT_OK_AND_ASSIGN(module_, ParseAndReturnVerifiedModule(hlo_text));
+  SCOPED_TRACE(module_->ToString());
+  ASSERT_OK(RunInference());
+  HloComputation* entry = module_->entry_computation();
+  HloInstruction* root = entry->root_instruction();
+  EXPECT_EQ(inference_->GetDynamicSize(root, {}, 0),
+            entry->parameter_instruction(3));
+  EXPECT_EQ(inference_->GetDynamicSize(root, {}, 1), nullptr);
+  EXPECT_EQ(inference_->GetDynamicSize(root, {}, 2), nullptr);
+}
+
 TEST_F(DynamicDimensionInferenceTest, ConvolutionTest) {
   auto builder = HloComputation::Builder(TestName());
   constexpr int xdim = 3;
