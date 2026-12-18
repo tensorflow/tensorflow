@@ -23,12 +23,12 @@ limitations under the License.
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/hlo/transforms/collectives/collective_combiner_annotator.h"
 #include "xla/backends/gpu/hlo/transforms/collectives/gpu_collective_combiner_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/transforms/collectives/all_reduce_combiner.h"
-#include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/tsl/platform/statusor.h"
 
 namespace xla::gpu {

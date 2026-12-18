@@ -3,7 +3,6 @@
 
 load("@bazel_skylib//rules:common_settings.bzl", "bool_flag")
 load("@rules_cc//cc:cc_library.bzl", "cc_library")
-load("//xla:xla.default.bzl", "xla_cc_test")
 load(
     "//xla/tsl:tsl.bzl",
     "if_google",
@@ -37,34 +36,13 @@ filegroup(
     ]),
 )
 
+# Forwarding proto target kept temporarily for downstream consumers (e.g. JAX).
 tf_proto_library(
     name = "backend_configs",
     srcs = ["backend_configs.proto"],
     make_default_target_header_only = True,
-    deps = [
-        "//xla:autotuning_proto",
-        "//xla:xla_data_proto",
-        "//xla:xla_proto",
-        "//xla/backends/gpu/runtime:collective_types_proto",
-        "//xla/codegen/xtile:xtile_config_proto",
-        "//xla/stream_executor/gpu:blas_lt_matmul_algorithm_proto",
-        "//xla/tsl/protobuf:dnn_proto",
-    ],
-)
-
-xla_cc_test(
-    name = "backend_configs_test",
-    srcs = ["backend_configs_test.cc"],
-    deps = [
-        ":backend_configs_cc",
-        "//xla/hlo/ir:hlo",
-        "//xla/hlo/testlib:hlo_hardware_independent_test_base",
-        "//xla/tests:xla_internal_test_main",
-        "//xla/tsl/platform:statusor",
-        "@com_google_absl//absl/status:status_matchers",
-        "@com_google_absl//absl/strings:string_view",
-        "@com_google_googletest//:gtest",
-    ],
+    exports = ["//xla/backends/gpu/core:backend_configs_proto"],
+    deps = ["//xla/backends/gpu/core:backend_configs_proto"],
 )
 
 # Forwarding proto target kept temporarily for downstream consumers (e.g. JAX).

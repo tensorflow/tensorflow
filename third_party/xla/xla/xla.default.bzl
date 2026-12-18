@@ -68,7 +68,7 @@ _XLA_SHARED_OBJECT_SENSITIVE_DEPS = [
     Label("//xla/service:buffer_assignment_proto_cc_impl"),
     Label("//xla/service:hlo_proto_cc_impl"),
     Label("//xla/service:metrics_proto_cc_impl"),
-    Label("//xla/service/gpu:backend_configs_cc_impl"),
+    Label("//xla/backends/gpu/core:backend_configs_proto_cc_impl"),
     Label("//xla/backends/gpu/hlo/analysis/cost_model:hlo_op_profile_proto_cc_impl"),
     Label("//xla/stream_executor:device_description_proto_cc_impl"),
     Label("//xla/stream_executor:stream_executor_impl"),

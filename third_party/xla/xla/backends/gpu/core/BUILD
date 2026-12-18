@@ -63,6 +63,41 @@ cc_library(
 )
 
 tf_proto_library(
+    name = "backend_configs_proto",
+    srcs = ["backend_configs.proto"],
+    make_default_target_header_only = True,
+    deps = [
+        ":collective_types_proto",
+        "//xla:autotuning_proto",
+        "//xla:xla_data_proto",
+        "//xla:xla_proto",
+        "//xla/codegen/xtile:xtile_config_proto",
+        "//xla/stream_executor/gpu:blas_lt_matmul_algorithm_proto",
+        "//xla/tsl/protobuf:dnn_proto",
+    ],
+)
+
+xla_cc_test(
+    name = "backend_configs_test",
+    srcs = ["backend_configs_test.cc"],
+    deps = [
+        ":backend_configs_proto_cc",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/testlib:hlo_hardware_independent_test_base",
+        "//xla/tests:xla_internal_test_main",
+        "//xla/tsl/platform:statusor",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest",
+    ],
+)
+
+tf_proto_library(
+    name = "collective_types_proto",
+    srcs = ["collective_types.proto"],
+)
+
+tf_proto_library(
     name = "launch_dimensions_proto",
     srcs = ["launch_dimensions.proto"],
     deps = ["//xla/stream_executor:launch_dim_proto"],

@@ -417,7 +417,7 @@ xla_cc_test(
     srcs = ["backend_config_test.cc"],
     deps = [
         ":backend_config",
-        "//xla/service/gpu:backend_configs_cc",
+        "//xla/backends/gpu/core:backend_configs_proto_cc",
         "//xla/tsl/lib/core:status_test_util",
         "//xla/tsl/platform:test",
         "//xla/tsl/platform:test_main",

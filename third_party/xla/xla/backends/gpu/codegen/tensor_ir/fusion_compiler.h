@@ -19,9 +19,9 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/codegen/tensor_ir/tensor_ir_kernel.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/codegen/emitters/kernel_arguments.h"
 #include "xla/hlo/ir/hlo_instructions.h"
-#include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/stream_executor/device_description.h"
 
 namespace xla::gpu {

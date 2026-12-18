@@ -24,10 +24,10 @@ limitations under the License.
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/Support/LLVM.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/ffi/attribute_map.h"
 #include "xla/ffi/attributes.h"
 #include "xla/hlo/ir/hlo_instructions.h"
-#include "xla/service/gpu/backend_configs.pb.h"
 #include "xla/status_macros.h"
 
 namespace xla::gpu {

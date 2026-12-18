@@ -17,7 +17,7 @@ syntax = "proto3";
 
 package xla.gpu;
 
-import "xla/service/gpu/backend_configs.proto";
+import "xla/backends/gpu/core/backend_configs.proto";
 import "xla/tsl/protobuf/dnn.proto";
 import "xla/xla_data.proto";
 
