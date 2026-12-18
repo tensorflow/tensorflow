@@ -21,6 +21,7 @@ limitations under the License.
 #include "tensorflow/lite/kernels/internal/tensor.h"
 #include "tensorflow/lite/kernels/internal/tensor_ctypes.h"
 #include "tensorflow/lite/kernels/kernel_util.h"
+#include "tensorflow/lite/util.h"
 
 namespace tflite {
 namespace ops {
@@ -75,17 +76,36 @@ TfLiteStatus ResizeOutputTensor(TfLiteContext* context,
   }
 
   TfLiteIntArray* output_size = TfLiteIntArrayCopy(input_size);
-  int output_batch_size = input_size->data[0];
+
+  // input dimensions, block_shape and crops are model-controlled values:
+  // constant tensor payloads are not constrained by the TFLite verifier. The
+  // core TensorFlow BatchToSpaceND op rejects non-positive block_shape and
+  // checks the block_shape product and the crop arithmetic for overflow, so
+  // mirror those checks here and use overflow-checked arithmetic for the
+  // output shape before it reaches the kernels below.
+  TF_LITE_ENSURE_MSG(context, input_size->data[0] >= 0,
+                     "BatchToSpaceND batch dimension must be non-negative.");
+  CheckedInt<int> output_batch_size(input_size->data[0]);
   for (int dim = 0; dim < spatial_dims_num; ++dim) {
+    const int input_dim_size = input_size->data[dim + 1];
+    TF_LITE_ENSURE_MSG(context, input_dim_size >= 0,
+                       "BatchToSpaceND input dimensions must be non-negative.");
     // Number of batch must be multiple of (block_shape[dim]).
-    TF_LITE_ENSURE(context, block_shape[dim] != 0);
-    TF_LITE_ENSURE_EQ(context, output_batch_size % block_shape[dim], 0);
-    output_batch_size = output_batch_size / block_shape[dim];
-    output_size->data[dim + 1] = input_size->data[dim + 1] * block_shape[dim] -
-                                 crops[dim * 2] - crops[dim * 2 + 1];
+    TF_LITE_ENSURE_MSG(context, block_shape[dim] > 0,
+                       "BatchToSpaceND block_shape must be positive.");
+    TF_LITE_ENSURE_EQ(context, output_batch_size.Value() % block_shape[dim], 0);
+    output_batch_size /= block_shape[dim];
+    const CheckedInt<int> output_dim = CheckedInt<int>(input_dim_size) *
+                                           block_shape[dim] - crops[dim * 2] -
+                                           crops[dim * 2 + 1];
+    TF_LITE_ENSURE_MSG(context, output_dim.Status() == kTfLiteOk,
+                       "BatchToSpaceND output dimension overflowed.");
+    TF_LITE_ENSURE_MSG(context, output_dim.Value() >= 0,
+                       "BatchToSpaceND output dimension must be non-negative.");
+    output_size->data[dim + 1] = output_dim.Value();
   }
 
-  output_size->data[0] = output_batch_size;
+  output_size->data[0] = output_batch_size.Value();
   output_size->data[input_size->size - 1] =
       input_size->data[input_size->size - 1];
 

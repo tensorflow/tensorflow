@@ -122,7 +122,71 @@ TEST(SpaceToBatchNDOpTest, InvalidShapeTest) {
                                  {0, 0, 0, 0}, {TensorType_FLOAT32}),
       "Cannot allocate tensors");
 }
+
+TEST(SpaceToBatchNDOpTest, NegativePaddingsConstTest) {
+  EXPECT_DEATH(SpaceToBatchNDOpConstModel({TensorType_FLOAT32, {1, 4, 4, 1}},
+                                          {2, 2}, {-1, 1, 0, 0},
+                                          {TensorType_FLOAT32}),
+               "Cannot allocate tensors");
+}
+
+TEST(SpaceToBatchNDOpTest, PaddingSumOverflowConstTest) {
+  EXPECT_DEATH(SpaceToBatchNDOpConstModel({TensorType_FLOAT32, {1, 4, 4, 1}},
+                                          {2, 2},
+                                          {2147483647, 2147483647, 0, 0},
+                                          {TensorType_FLOAT32}),
+               "Cannot allocate tensors");
+}
+
+TEST(SpaceToBatchNDOpTest, NegativeBlockShapeConstTest) {
+  // block_shape[dim] == -1 with a padded dimension of INT_MIN reaches
+  // INT_MIN % -1 in the unpatched kernel, which is undefined behavior (and a
+  // hardware trap on x86). The kernel now rejects non-positive block_shape.
+  EXPECT_DEATH(SpaceToBatchNDOpConstModel({TensorType_FLOAT32, {1, 4, 4, 1}},
+                                          {-1, 1},
+                                          {-2147483647 - 1, -4, 0, 0},
+                                          {TensorType_FLOAT32}),
+               "Cannot allocate tensors");
+}
 #endif
+
+TEST(SpaceToBatchNDOpTest, NegativePaddingsDynamicTest) {
+  SpaceToBatchNDOpDynamicModel m({TensorType_FLOAT32, {1, 4, 4, 1}},
+                                 {TensorType_FLOAT32});
+  m.SetInput({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16});
+  m.SetBlockShape({2, 2});
+  m.SetPaddings({-1, 1, 0, 0});
+  ASSERT_NE(m.Invoke(), kTfLiteOk) << "paddings must be non-negative.";
+}
+
+TEST(SpaceToBatchNDOpTest, NegativeBlockShapeDynamicTest) {
+  SpaceToBatchNDOpDynamicModel m({TensorType_FLOAT32, {1, 4, 4, 1}},
+                                 {TensorType_FLOAT32});
+  m.SetInput({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16});
+  m.SetBlockShape({-2, -2});
+  m.SetPaddings({-6, 0, -6, 0});
+  ASSERT_NE(m.Invoke(), kTfLiteOk) << "block_shape must be positive.";
+}
+
+TEST(SpaceToBatchNDOpTest, PaddingSumOverflowDynamicTest) {
+  SpaceToBatchNDOpDynamicModel m({TensorType_FLOAT32, {1, 4, 4, 1}},
+                                 {TensorType_FLOAT32});
+  m.SetInput({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16});
+  m.SetBlockShape({2, 2});
+  m.SetPaddings({2147483647, 2147483647, 0, 0});
+  ASSERT_NE(m.Invoke(), kTfLiteOk)
+      << "padded dimension arithmetic must not overflow.";
+}
+
+TEST(SpaceToBatchNDOpTest, BlockShapeProductOverflowDynamicTest) {
+  SpaceToBatchNDOpDynamicModel m({TensorType_FLOAT32, {2, 1, 1, 1}},
+                                 {TensorType_FLOAT32});
+  m.SetInput({1, 2});
+  m.SetBlockShape({65536, 32769});
+  m.SetPaddings({65535, 0, 32768, 0});
+  ASSERT_NE(m.Invoke(), kTfLiteOk)
+      << "output batch dimension arithmetic must not overflow.";
+}
 
 TEST(SpaceToBatchNDOpTest, SimpleConstTest) {
   SpaceToBatchNDOpConstModel m({TensorType_FLOAT32, {1, 4, 4, 1}}, {2, 2},
