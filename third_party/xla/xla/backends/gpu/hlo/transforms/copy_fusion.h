@@ -16,15 +16,11 @@ limitations under the License.
 #ifndef XLA_BACKENDS_GPU_HLO_TRANSFORMS_COPY_FUSION_H_
 #define XLA_BACKENDS_GPU_HLO_TRANSFORMS_COPY_FUSION_H_
 
-#include <memory>
-
 #include "absl/container/flat_hash_set.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
-#include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/pass/hlo_pass_interface.h"
-#include "xla/service/call_graph.h"
 #include "xla/stream_executor/device_description.h"
 
 namespace xla {
@@ -45,9 +41,6 @@ class CopyFusion : public HloModulePass {
       const absl::flat_hash_set<absl::string_view>& execution_threads) override;
 
  private:
-  absl::StatusOr<bool> DoCopyFusion(HloComputation* computation,
-                                    std::unique_ptr<CallGraph> call_graph);
-
   const se::DeviceDescription& device_description_;
 };
 
