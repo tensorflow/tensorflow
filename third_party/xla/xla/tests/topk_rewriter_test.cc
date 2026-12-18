@@ -37,6 +37,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
+#include "xla/hlo/ir/hlo_sharding.h"
 #include "xla/hlo/pass/hlo_pass_interface.h"
 #include "xla/hlo/pass/hlo_pass_options.h"
 #include "xla/hlo/pass/hlo_pass_registry.h"
@@ -102,6 +103,26 @@ class TopkRewriterTest : public HloInterpreterReferenceMixin<HloTestBase> {
                          ParseAndReturnVerifiedModule(hlo_string));
     DecomposeAndExpectSingleSort(module.get(), std::move(options),
                                  expected_operand_types, expected_is_stable);
+  }
+
+  template <typename CheckFn>
+  void RewriteVerifyAndCompare(absl::string_view hlo_string,
+                               CheckFn&& check_rewritten) {
+    auto test_preprocessor = [&](HloModule* module) {
+      EXPECT_THAT(TopkRewriter([](const HloSortInstruction*, int64_t) {
+                    return true;
+                  }).Run(module),
+                  absl_testing::IsOkAndHolds(true));
+      EXPECT_OK(HloDCE().Run(module).status());
+      EXPECT_OK(verifier().Run(module).status());
+      check_rewritten(module);
+      EXPECT_THAT(TopkDecomposer().Run(module),
+                  absl_testing::IsOkAndHolds(true));
+      EXPECT_OK(verifier().Run(module).status());
+    };
+    EXPECT_TRUE(RunAndCompareNoHloPasses(hlo_string, std::nullopt,
+                                         /*reference_preprocessor=*/nullptr,
+                                         test_preprocessor));
   }
 };
 
@@ -1889,6 +1910,337 @@ ENTRY cluster {
   EXPECT_FALSE(changed);
   EXPECT_THAT(FindInstructions(module.get(), HloOpcode::kCustomCall),
               ::testing::IsEmpty());
+}
+
+std::string WrapOneOperandGtSortHlo(absl::string_view entry_body) {
+  return absl::Substitute(
+      R"hlo(
+HloModule m
+%compare {
+  %lhs = f32[] parameter(0)
+  %rhs = f32[] parameter(1)
+  ROOT %cmp = pred[] compare(%lhs, %rhs), direction=GT, order=TOTAL
+}
+ENTRY main {
+$0
+})hlo",
+      entry_body);
+}
+
+TEST_F(TopkRewriterTest, BatchReshapeTwoOperandRewritesValuesAndIndices) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule module
+%compare {
+  %p0 = f32[] parameter(0)
+  %p1 = f32[] parameter(1)
+  %p2 = s32[] parameter(2)
+  %p3 = s32[] parameter(3)
+  ROOT %cmp = pred[] compare(%p0, %p1), direction=GT, order=TOTAL
+}
+ENTRY cluster {
+  %arg = f32[6,256] parameter(0)
+  %iota = s32[6,256] iota(), iota_dimension=1
+  %sort = (f32[6,256], s32[6,256]) sort(%arg, %iota),
+    dimensions={1}, is_stable=true, to_apply=%compare
+  %vals = f32[6,256] get-tuple-element(%sort), index=0
+  %vals_reshaped = f32[2,3,256] reshape(%vals)
+  %vals_slice = f32[2,3,8] slice(%vals_reshaped), slice={[0:2], [0:3], [0:8]}
+  %idxs = s32[6,256] get-tuple-element(%sort), index=1
+  %idxs_reshaped = s32[2,3,256] reshape(%idxs)
+  %idxs_slice = s32[2,3,8] slice(%idxs_reshaped), slice={[0:2], [0:3], [0:8]}
+  ROOT %tuple = (f32[2,3,8], s32[2,3,8]) tuple(%vals_slice, %idxs_slice)
+})hlo";
+  RewriteVerifyAndCompare(kHlo, [](const HloModule* module) {
+    const HloInstruction* cc_values = nullptr;
+    const HloInstruction* cc_indices = nullptr;
+    EXPECT_THAT(module->entry_computation()->root_instruction(),
+                GmockMatch(m::Tuple(
+                    m::Reshape(m::GetTupleElement(
+                        m::CustomCall(&cc_values, m::Parameter(0)), 0)),
+                    m::Reshape(m::GetTupleElement(
+                        m::CustomCall(&cc_indices, m::Parameter(0)), 1)))));
+    EXPECT_NE(cc_values, nullptr);
+    if (cc_values != nullptr) {
+      EXPECT_EQ(cc_indices, cc_values);
+      EXPECT_EQ(cc_values->custom_call_target(), "TopK");
+    }
+  });
+}
+
+struct BatchReshapeRewriteTestCase {
+  std::string name;
+  std::string entry_body;
+};
+
+class TopkRewriterBatchReshapeVariantTest
+    : public TopkRewriterTest,
+      public ::testing::WithParamInterface<BatchReshapeRewriteTestCase> {};
+
+TEST_P(TopkRewriterBatchReshapeVariantTest, RewritesAndMatchesInterpreter) {
+  RewriteVerifyAndCompare(
+      WrapOneOperandGtSortHlo(GetParam().entry_body),
+      [](const HloModule* module) {
+        EXPECT_THAT(FindInstructions(module, HloOpcode::kCustomCall),
+                    ::testing::ElementsAre(::testing::Property(
+                        &HloInstruction::custom_call_target, "TopK")));
+        EXPECT_THAT(FindInstructions(module, HloOpcode::kSort),
+                    ::testing::IsEmpty());
+      });
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    TopkRewriterBatchReshapeVariantTests, TopkRewriterBatchReshapeVariantTest,
+    ::testing::Values(
+        BatchReshapeRewriteTestCase{
+            .name = "ExpandBatchRank2To3",
+            .entry_body = R"hlo(
+  %input = f32[6,64] parameter(0)
+  %sorted = f32[6,64] sort(%input), dimensions={1}, is_stable=true, to_apply=%compare
+  %regrouped = f32[2,3,64] reshape(%sorted)
+  ROOT %result = f32[2,3,8] slice(%regrouped), slice={[0:2], [0:3], [0:8]})hlo",
+        },
+        BatchReshapeRewriteTestCase{
+            .name = "SortDim0ExpandBatch",
+            .entry_body = R"hlo(
+  %input = f32[64,6] parameter(0)
+  %sorted = f32[64,6] sort(%input), dimensions={0}, is_stable=true, to_apply=%compare
+  %regrouped = f32[64,2,3] reshape(%sorted)
+  ROOT %result = f32[8,2,3] slice(%regrouped), slice={[0:8], [0:2], [0:3]})hlo",
+        },
+        BatchReshapeRewriteTestCase{
+            .name = "FlattenBatchRank3To2",
+            .entry_body = R"hlo(
+  %input = f32[2,3,64] parameter(0)
+  %sorted = f32[2,3,64] sort(%input), dimensions={2}, is_stable=true, to_apply=%compare
+  %regrouped = f32[6,64] reshape(%sorted)
+  ROOT %result = f32[6,8] slice(%regrouped), slice={[0:6], [0:8]})hlo",
+        },
+        BatchReshapeRewriteTestCase{
+            .name = "UnbatchedToBatched1D",
+            .entry_body = R"hlo(
+  %input = f32[64] parameter(0)
+  %sorted = f32[64] sort(%input), dimensions={0}, is_stable=true, to_apply=%compare
+  %regrouped = f32[1,64] reshape(%sorted)
+  ROOT %result = f32[1,8] slice(%regrouped), slice={[0:1], [0:8]})hlo",
+        },
+        BatchReshapeRewriteTestCase{
+            .name = "Unbatched1DToTrailingUnitDim",
+            .entry_body = R"hlo(
+  %input = f32[64] parameter(0)
+  %sorted = f32[64] sort(%input), dimensions={0}, is_stable=true, to_apply=%compare
+  %regrouped = f32[64,1] reshape(%sorted)
+  ROOT %result = f32[8,1] slice(%regrouped), slice={[0:8], [0:1]})hlo",
+        },
+        BatchReshapeRewriteTestCase{
+            .name = "Unbatched1DToSurroundingUnitDims",
+            .entry_body = R"hlo(
+  %input = f32[64] parameter(0)
+  %sorted = f32[64] sort(%input), dimensions={0}, is_stable=true, to_apply=%compare
+  %regrouped = f32[1,64,1] reshape(%sorted)
+  ROOT %result = f32[1,8,1] slice(%regrouped), slice={[0:1], [0:8], [0:1]})hlo",
+        },
+        BatchReshapeRewriteTestCase{
+            .name = "NonZeroStartSliceAfterReshape",
+            .entry_body = R"hlo(
+  %input = f32[6,64] parameter(0)
+  %sorted = f32[6,64] sort(%input), dimensions={1}, is_stable=true, to_apply=%compare
+  %regrouped = f32[2,3,64] reshape(%sorted)
+  ROOT %result = f32[2,3,6] slice(%regrouped), slice={[0:2], [0:3], [2:8]})hlo",
+        },
+        BatchReshapeRewriteTestCase{
+            .name = "MultipleSlicesFromSingleReshape",
+            .entry_body = R"hlo(
+  %input = f32[6,64] parameter(0)
+  %sorted = f32[6,64] sort(%input), dimensions={1}, is_stable=true, to_apply=%compare
+  %regrouped = f32[2,3,64] reshape(%sorted)
+  %slice.0 = f32[2,3,8] slice(%regrouped), slice={[0:2], [0:3], [0:8]}
+  %slice.1 = f32[2,3,6] slice(%regrouped), slice={[0:2], [0:3], [2:8]}
+  ROOT %out = (f32[2,3,8], f32[2,3,6]) tuple(%slice.0, %slice.1))hlo",
+        },
+        BatchReshapeRewriteTestCase{
+            .name = "MixedDirectSliceAndBatchReshape",
+            .entry_body = R"hlo(
+  %input = f32[6,64] parameter(0)
+  %sorted = f32[6,64] sort(%input), dimensions={1}, is_stable=true, to_apply=%compare
+  %direct_slice = f32[6,8] slice(%sorted), slice={[0:6], [0:8]}
+  %regrouped = f32[2,3,64] reshape(%sorted)
+  %reshaped_slice = f32[2,3,8] slice(%regrouped), slice={[0:2], [0:3], [0:8]}
+  ROOT %out = (f32[6,8], f32[2,3,8]) tuple(%direct_slice, %reshaped_slice))hlo",
+        }),
+    [](const ::testing::TestParamInfo<BatchReshapeRewriteTestCase>& info) {
+      return info.param.name;
+    });
+
+class TopkRewriterBatchReshapeRejectedTest
+    : public TopkRewriterTest,
+      public ::testing::WithParamInterface<BatchReshapeRewriteTestCase> {};
+
+TEST_P(TopkRewriterBatchReshapeRejectedTest, NotRewritten) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(
+                           WrapOneOperandGtSortHlo(GetParam().entry_body)));
+  TopkRewriter rewriter(
+      [](const HloSortInstruction*, int64_t) { return true; });
+  ASSERT_OK_AND_ASSIGN(bool changed, rewriter.Run(module.get()));
+  EXPECT_FALSE(changed);
+  EXPECT_THAT(FindInstructions(module.get(), HloOpcode::kCustomCall),
+              ::testing::IsEmpty());
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    TopkRewriterBatchReshapeRejectedTests, TopkRewriterBatchReshapeRejectedTest,
+    ::testing::Values(
+        BatchReshapeRewriteTestCase{
+            .name = "ReshapeSplitsSortDim",
+            .entry_body = R"hlo(
+  %input = f32[6,64] parameter(0)
+  %sorted = f32[6,64] sort(%input), dimensions={1}, is_stable=true, to_apply=%compare
+  %regrouped = f32[12,32] reshape(%sorted)
+  ROOT %result = f32[12,8] slice(%regrouped), slice={[0:12], [0:8]})hlo",
+        },
+        BatchReshapeRewriteTestCase{
+            .name = "SortDim0ReshapeMovesSortDim",
+            .entry_body = R"hlo(
+  %input = f32[64,6] parameter(0)
+  %sorted = f32[64,6] sort(%input), dimensions={0}, is_stable=true, to_apply=%compare
+  %regrouped = f32[2,3,64] reshape(%sorted)
+  ROOT %result = f32[2,3,8] slice(%regrouped), slice={[0:2], [0:3], [0:8]})hlo",
+        },
+        BatchReshapeRewriteTestCase{
+            .name = "ReshapeFoldsUnitSortDimIntoBatch",
+            .entry_body = R"hlo(
+  %input = f32[6,1] parameter(0)
+  %sorted = f32[6,1] sort(%input), dimensions={1}, is_stable=true, to_apply=%compare
+  %regrouped = f32[6] reshape(%sorted)
+  ROOT %result = f32[4] slice(%regrouped), slice={[0:4]})hlo",
+        },
+        BatchReshapeRewriteTestCase{
+            .name = "SliceAlongBatchDim",
+            .entry_body = R"hlo(
+  %input = f32[6,64] parameter(0)
+  %sorted = f32[6,64] sort(%input), dimensions={1}, is_stable=true, to_apply=%compare
+  %regrouped = f32[2,3,64] reshape(%sorted)
+  ROOT %result = f32[1,3,8] slice(%regrouped), slice={[0:1], [0:3], [0:8]})hlo",
+        },
+        BatchReshapeRewriteTestCase{
+            .name = "ReshapeHasNonSliceUser",
+            .entry_body = R"hlo(
+  %input = f32[6,64] parameter(0)
+  %sorted = f32[6,64] sort(%input), dimensions={1}, is_stable=true, to_apply=%compare
+  %regrouped = f32[2,3,64] reshape(%sorted)
+  %slice = f32[2,3,8] slice(%regrouped), slice={[0:2], [0:3], [0:8]}
+  %neg = f32[2,3,64] negate(%regrouped)
+  ROOT %out = (f32[2,3,8], f32[2,3,64]) tuple(%slice, %neg))hlo",
+        },
+        BatchReshapeRewriteTestCase{
+            .name = "DynamicBatchReshape",
+            .entry_body = R"hlo(
+  %input = f32[<=6,64] parameter(0)
+  %sorted = f32[<=6,64] sort(%input), dimensions={1}, is_stable=true, to_apply=%compare
+  %regrouped = f32[<=2,3,64] reshape(%sorted)
+  ROOT %result = f32[<=2,3,8] slice(%regrouped), slice={[0:2], [0:3], [0:8]})hlo",
+        },
+        BatchReshapeRewriteTestCase{
+            .name = "ZeroSizedKSlice",
+            .entry_body = R"hlo(
+  %input = f32[6,64] parameter(0)
+  %sorted = f32[6,64] sort(%input), dimensions={1}, is_stable=true, to_apply=%compare
+  %regrouped = f32[2,3,64] reshape(%sorted)
+  ROOT %result = f32[2,3,0] slice(%regrouped), slice={[0:2], [0:3], [0:0]})hlo",
+        },
+        BatchReshapeRewriteTestCase{
+            .name = "ZeroSizedSortDim",
+            .entry_body = R"hlo(
+  %input = f32[6,0] parameter(0)
+  %sorted = f32[6,0] sort(%input), dimensions={1}, is_stable=true, to_apply=%compare
+  %regrouped = f32[2,3,0] reshape(%sorted)
+  ROOT %result = f32[2,3,0] slice(%regrouped), slice={[0:2], [0:3], [0:0]})hlo",
+        },
+        BatchReshapeRewriteTestCase{
+            .name = "RootReshapeWithDeadSliceUser",
+            .entry_body = R"hlo(
+  %input = f32[6,64] parameter(0)
+  %sorted = f32[6,64] sort(%input), dimensions={1}, is_stable=true, to_apply=%compare
+  ROOT %regrouped = f32[2,3,64] reshape(%sorted)
+  %dead_slice = f32[2,3,8] slice(%regrouped), slice={[0:2], [0:3], [0:8]})hlo",
+        },
+        BatchReshapeRewriteTestCase{
+            .name = "ReshapeWithControlDependency",
+            .entry_body = R"hlo(
+  %input = f32[6,64] parameter(0)
+  %sorted = f32[6,64] sort(%input), dimensions={1}, is_stable=true, to_apply=%compare
+  %regrouped = f32[2,3,64] reshape(%sorted), control-predecessors={%input}
+  ROOT %result = f32[2,3,8] slice(%regrouped), slice={[0:2], [0:3], [0:8]})hlo",
+        },
+        BatchReshapeRewriteTestCase{
+            .name = "MismatchedKBetweenSlices",
+            .entry_body = R"hlo(
+  %input = f32[6,64] parameter(0)
+  %sorted = f32[6,64] sort(%input), dimensions={1}, is_stable=true, to_apply=%compare
+  %regrouped = f32[2,3,64] reshape(%sorted)
+  %slice.0 = f32[2,3,8] slice(%regrouped), slice={[0:2], [0:3], [0:8]}
+  %slice.1 = f32[2,3,16] slice(%regrouped), slice={[0:2], [0:3], [0:16]}
+  ROOT %out = (f32[2,3,8], f32[2,3,16]) tuple(%slice.0, %slice.1))hlo",
+        }),
+    [](const ::testing::TestParamInfo<BatchReshapeRewriteTestCase>& info) {
+      return info.param.name;
+    });
+
+TEST_F(TopkRewriterTest,
+       BatchReshapeTwoOperandShardedSortPreservesTopKSharding) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule m
+%compare {
+  %p0 = f32[] parameter(0)
+  %p1 = f32[] parameter(1)
+  %p2 = s32[] parameter(2)
+  %p3 = s32[] parameter(3)
+  ROOT %cmp = pred[] compare(%p0, %p1), direction=GT, order=TOTAL
+}
+ENTRY main {
+  %arg = f32[6,1024] parameter(0), sharding={devices=[2,1]0,1}
+  %iota = s32[6,1024] iota(), iota_dimension=1, sharding={devices=[2,1]0,1}
+  %sort = (f32[6,1024], s32[6,1024]) sort(%arg, %iota), dimensions={1},
+    is_stable=true, to_apply=%compare,
+    sharding={{devices=[2,1]0,1}, {devices=[2,1]0,1}}
+  %vals = f32[6,1024] get-tuple-element(%sort), index=0
+  %vals_reshaped = f32[2,3,1024] reshape(%vals), sharding={devices=[2,1,1]0,1}
+  %vals_slice = f32[2,3,16] slice(%vals_reshaped), slice={[0:2], [0:3], [0:16]}
+  %idxs = s32[6,1024] get-tuple-element(%sort), index=1
+  %idxs_reshaped = s32[2,3,1024] reshape(%idxs), sharding={devices=[2,1,1]0,1}
+  %idxs_slice = s32[2,3,16] slice(%idxs_reshaped), slice={[0:2], [0:3], [0:16]}
+  ROOT %out = (f32[2,3,16], s32[2,3,16]) tuple(%vals_slice, %idxs_slice)
+})hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  std::vector<HloInstruction*> sorts =
+      FindInstructions(module.get(), HloOpcode::kSort);
+  ASSERT_EQ(sorts.size(), 1);
+  ASSERT_TRUE(sorts[0]->has_sharding());
+  const HloSharding expected_sharding = sorts[0]->sharding();
+
+  TopkRewriter rewriter(
+      [](const HloSortInstruction*, int64_t) { return true; });
+  ASSERT_OK_AND_ASSIGN(bool changed, rewriter.Run(module.get()));
+  EXPECT_TRUE(changed);
+  ASSERT_OK(HloDCE().Run(module.get()).status());
+  ASSERT_OK(verifier().Run(module.get()).status());
+
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  const HloInstruction* cc_values = nullptr;
+  const HloInstruction* cc_indices = nullptr;
+  EXPECT_THAT(root, GmockMatch(m::Tuple(
+                        m::Reshape(m::GetTupleElement(
+                            m::CustomCall(&cc_values, m::Parameter(0)), 0)),
+                        m::Reshape(m::GetTupleElement(
+                            m::CustomCall(&cc_indices, m::Parameter(0)), 1)))));
+  ASSERT_NE(cc_values, nullptr);
+  EXPECT_EQ(cc_indices, cc_values);
+  EXPECT_EQ(cc_values->custom_call_target(), "TopK");
+  ASSERT_TRUE(cc_values->has_sharding());
+  EXPECT_EQ(cc_values->sharding(), expected_sharding);
+  EXPECT_FALSE(root->operand(0)->has_sharding());
+  EXPECT_FALSE(root->operand(1)->has_sharding());
 }
 
 }  // namespace

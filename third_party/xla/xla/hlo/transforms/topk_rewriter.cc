@@ -78,11 +78,53 @@ static bool HasIota(HloSortInstruction* sort, HloInstruction* data) {
   return false;
 }
 
-std::optional<int64_t> TopkRewriter::SortIsInTopK(HloInstruction* inst,
-                                                  ComparisonOrder* order,
-                                                  bool* is_stable_expanded) {
+// Returns the sort dimension index in `output_shape` when reshaping from
+// `input_shape` leaves `sort_dim` unmodified (only regrouping batch dimensions
+// or inserting/deleting unit dimensions), or `std::nullopt` otherwise.
+static std::optional<int64_t> GetReshapedSortDimension(
+    const Shape& input_shape, const Shape& output_shape, int64_t sort_dim) {
+  if (input_shape.is_dynamic() || output_shape.is_dynamic()) {
+    return std::nullopt;
+  }
+  std::optional<std::vector<int64_t>> unmodified_dims =
+      ShapeUtil::ReshapeLeavesDimensionsUnmodified(input_shape, output_shape,
+                                                   {sort_dim});
+  if (!unmodified_dims.has_value()) {
+    return std::nullopt;
+  }
+  return (*unmodified_dims)[0];
+}
+
+// Checks whether `slice` is a static, unstrided slice along `sort_dim` only
+// and returns its slice limit along `sort_dim` (the TopK `k`), or
+// `std::nullopt` otherwise.
+static std::optional<int64_t> MatchTopKSlice(const HloInstruction* slice,
+                                             int64_t sort_dim) {
+  if (slice->opcode() != HloOpcode::kSlice || slice->shape().is_dynamic()) {
+    return std::nullopt;
+  }
+  const int64_t rank = slice->slice_starts().size();
+  for (int64_t i = 0; i < rank; ++i) {
+    if (slice->slice_strides(i) != 1) {
+      // Strided slicing isn't supported.
+      return std::nullopt;
+    }
+    if (i != sort_dim &&
+        (slice->slice_starts(i) != 0 ||
+         slice->slice_limits(i) != slice->operand(0)->shape().dimensions(i))) {
+      // Slicing along a non-sort dimension isn't supported.
+      return std::nullopt;
+    }
+  }
+  return slice->slice_limits(sort_dim);
+}
+
+static std::optional<int64_t> MatchSortInTopK(HloInstruction* inst,
+                                              ComparisonOrder* order,
+                                              bool* is_stable_expanded,
+                                              bool allow_batch_reshape) {
   HloSortInstruction* sort = DynCast<HloSortInstruction>(inst);
-  if (sort == nullptr) {
+  if (sort == nullptr || sort->IsRoot()) {
     return std::nullopt;
   }
   if (sort->operand_count() != 1 && sort->operand_count() != 2) {
@@ -104,53 +146,62 @@ std::optional<int64_t> TopkRewriter::SortIsInTopK(HloInstruction* inst,
     *is_stable_expanded = matched->is_stable_expanded;
   }
   const int64_t sort_dim = sort->sort_dimension();
-
-  bool supported = true;
-  std::optional<int64_t> k;
-  for (HloInstruction* user : sort->users()) {
-    const HloInstruction* slice = user;
-    if (sort->operand_count() == 2) {
-      if (user->opcode() != HloOpcode::kGetTupleElement ||
-          user->user_count() != 1) {
-        supported = false;
-        break;
-      }
-      slice = user->users()[0];
-    }
-    if (slice->opcode() != HloOpcode::kSlice) {
-      // Non-slice user means we are not doing a TopK
-      supported = false;
-      break;
-    }
-    for (int64_t i = 0; i < slice->slice_starts().size(); ++i) {
-      if (slice->slice_strides(i) != 1) {
-        // Strided slicing isn't supported.
-        supported = false;
-        break;
-      }
-      if (i != sort_dim && (slice->slice_starts(i) != 0 ||
-                            slice->slice_limits(i) !=
-                                slice->operand(0)->shape().dimensions(i))) {
-        // Slicing along a non-sort dimension isn't supported.
-        supported = false;
-        break;
-      }
-    }
-    if (!supported) {
-      break;
-    }
-    if (k == std::nullopt) {
-      k = slice->slice_limits(sort_dim);
-    } else if (k != slice->slice_limits(sort_dim)) {
-      // Different k for the different operands isn't supported.
-      supported = false;
-      break;
-    }
-  }
-  if (k == std::nullopt || !supported) {
+  if (data->shape().dimensions(sort_dim) == 0) {
     return std::nullopt;
   }
+
+  std::optional<int64_t> k;
+  auto match_slice = [&](const HloInstruction* slice, int64_t slice_sort_dim) {
+    std::optional<int64_t> slice_k = MatchTopKSlice(slice, slice_sort_dim);
+    if (!slice_k.has_value()) {
+      return false;
+    }
+    if (!k.has_value()) {
+      k = slice_k;
+      return true;
+    }
+    // Different k for the different operands or slices isn't supported.
+    return *k == *slice_k;
+  };
+  for (const HloInstruction* user : sort->users()) {
+    const HloInstruction* stream_user = user;
+    if (sort->operand_count() == 2) {
+      if (user->opcode() != HloOpcode::kGetTupleElement ||
+          user->user_count() != 1 || user->IsRoot()) {
+        return std::nullopt;
+      }
+      stream_user = user->users()[0];
+    }
+    if (stream_user->opcode() == HloOpcode::kSlice) {
+      if (!match_slice(stream_user, sort_dim)) {
+        return std::nullopt;
+      }
+      continue;
+    }
+    if (!allow_batch_reshape || stream_user->opcode() != HloOpcode::kReshape ||
+        stream_user->IsRoot() || stream_user->user_count() == 0 ||
+        stream_user->HasControlDependencies()) {
+      return std::nullopt;
+    }
+    std::optional<int64_t> reshaped_sort_dim = GetReshapedSortDimension(
+        stream_user->operand(0)->shape(), stream_user->shape(), sort_dim);
+    if (!reshaped_sort_dim.has_value()) {
+      return std::nullopt;
+    }
+    for (const HloInstruction* slice : stream_user->users()) {
+      if (!match_slice(slice, *reshaped_sort_dim)) {
+        return std::nullopt;
+      }
+    }
+  }
   return k;
+}
+
+std::optional<int64_t> TopkRewriter::SortIsInTopK(HloInstruction* inst,
+                                                  ComparisonOrder* order,
+                                                  bool* is_stable_expanded) {
+  return MatchSortInTopK(inst, order, is_stable_expanded,
+                         /*allow_batch_reshape=*/false);
 }
 
 struct TopKCustomCall {
@@ -261,7 +312,9 @@ absl::StatusOr<HloInstruction*> TopkRewriter::TransformPatternToCustomCall(
     HloInstruction* inst) {
   // Check if sort is in TopK.
   ComparisonOrder order;
-  std::optional<int64_t> k = SortIsInTopK(inst, &order);
+  std::optional<int64_t> k =
+      MatchSortInTopK(inst, &order, /*is_stable_expanded=*/nullptr,
+                      /*allow_batch_reshape=*/true);
   if (!k) {
     return nullptr;
   }
@@ -283,6 +336,9 @@ absl::StatusOr<HloInstruction*> TopkRewriter::TransformPatternToCustomCall(
   if (sort_dim != 0 && sort_dim != data->shape().dimensions().size() - 1) {
     return nullptr;
   }
+  if (*k == 0) {
+    return nullptr;
+  }
 
   // Profitability check.
   if (is_profitable_to_convert_ && !is_profitable_to_convert_(sort, *k)) {
@@ -291,26 +347,47 @@ absl::StatusOr<HloInstruction*> TopkRewriter::TransformPatternToCustomCall(
 
   TopKCustomCall topkcc = CreateTopKCustomCall(sort, k.value(), order);
 
+  auto replace_stream_user = [&](HloInstruction* stream_user,
+                                 HloInstruction* topk_output) -> absl::Status {
+    if (stream_user->opcode() == HloOpcode::kSlice) {
+      return ReplaceSliceWithTopKOutput(stream_user, topk_output);
+    }
+    std::optional<int64_t> reshaped_sort_dim = GetReshapedSortDimension(
+        stream_user->operand(0)->shape(), stream_user->shape(), sort_dim);
+    CHECK(reshaped_sort_dim.has_value())
+        << "Expected batch-only reshape in TopkRewriter, got: "
+        << stream_user->ToString();
+    Shape reshaped_topk_shape = stream_user->shape();
+    reshaped_topk_shape.set_dimensions(*reshaped_sort_dim, *k);
+    HloInstruction* reshaped_topk = stream_user->AddInstruction(
+        HloInstruction::CreateReshape(reshaped_topk_shape, topk_output));
+    std::vector<HloInstruction*> reshape_users = stream_user->users();
+    for (HloInstruction* slice : reshape_users) {
+      ABSL_RETURN_IF_ERROR(ReplaceSliceWithTopKOutput(slice, reshaped_topk));
+    }
+    return absl::OkStatus();
+  };
+
   std::vector<HloInstruction*> sort_users = sort->users();
   for (HloInstruction* user : sort_users) {
     if (sort->operand_count() == 2) {
       HloInstruction* gte = user;
       std::vector<HloInstruction*> gte_users = gte->users();
-      for (HloInstruction* slice : gte_users) {
+      for (HloInstruction* gte_user : gte_users) {
         if (gte->tuple_index() == 0) {
-          ABSL_RETURN_IF_ERROR(ReplaceSliceWithTopKOutput(slice, topkcc.value_gte));
+          ABSL_RETURN_IF_ERROR(replace_stream_user(gte_user, topkcc.value_gte));
         } else if (gte->tuple_index() == 1) {
-          ABSL_RETURN_IF_ERROR(ReplaceSliceWithTopKOutput(slice, topkcc.index_gte));
+          ABSL_RETURN_IF_ERROR(replace_stream_user(gte_user, topkcc.index_gte));
         } else {
-          // The line below should be unreachable. SortIsInTopK() already checks
-          // that sort has either 1 or 2 operands. Reaching this line indicates
-          // a programming error (not a bad input), so crashing is OK.
+          // The line below should be unreachable. MatchSortInTopK() already
+          // checks that sort has either 1 or 2 operands. Reaching this line
+          // indicates a programming error (not a bad input), so crashing is OK.
           LOG(FATAL) << "Sort with more than 2 output isn't supported in "
                         "topk rewriter";
         }
       }
     } else {
-      ABSL_RETURN_IF_ERROR(ReplaceSliceWithTopKOutput(user, topkcc.value_gte));
+      ABSL_RETURN_IF_ERROR(replace_stream_user(user, topkcc.value_gte));
     }
   }
 

@@ -50,7 +50,8 @@ class TopkRewriter : public HloModulePass {
       HloModule* module,
       const absl::flat_hash_set<absl::string_view>& execution_threads) override;
 
-  // Check if the sort instruction is in TopK.
+  // Checks if the sort instruction is in TopK with direct slice users
+  // (excluding intermediate batch-only reshapes).
   std::optional<int64_t> SortIsInTopK(HloInstruction* inst,
                                       ComparisonOrder* order = nullptr,
                                       bool* is_stable_expanded = nullptr);
