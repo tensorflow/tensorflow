@@ -21,8 +21,8 @@ def repo():
     # LINT.IfChange
     tf_http_archive(
         name = "XNNPACK",
-        sha256 = "76c99f0016f994f2f92711fe0b90b6567afa31609b2b9a76189a1c729d91172d",
-        strip_prefix = "XNNPACK-e445d90a182e292084e1dc6c6e6d28d4b8a133cb",
-        urls = tf_mirror_urls("https://github.com/google/XNNPACK/archive/e445d90a182e292084e1dc6c6e6d28d4b8a133cb.zip"),
+        sha256 = "2b61eaccb8d69de3bd649b3e1910288c10763a4dcabf06c9debceda787a5205a",
+        strip_prefix = "XNNPACK-4ccda81cce710cafa6bb1da66fdc43fddd3a3e77",
+        urls = tf_mirror_urls("https://github.com/google/XNNPACK/archive/4ccda81cce710cafa6bb1da66fdc43fddd3a3e77.zip"),
     )
     # LINT.ThenChange(//tensorflow/lite/tools/cmake/modules/xnnpack.cmake)
