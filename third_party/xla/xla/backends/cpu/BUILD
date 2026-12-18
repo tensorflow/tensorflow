@@ -42,9 +42,9 @@ cc_library(
     deps = [
         ":custom_fusion_configs",
         "//xla:shape_util",
+        "//xla/backends/cpu/core:backend_config_proto_cc",
         "//xla/hlo/analysis:alias_info",
         "//xla/hlo/ir:hlo",
-        "//xla/service/cpu:backend_config_proto_cc",
         "@com_google_absl//absl/status:statusor",
     ],
 )
@@ -160,9 +160,9 @@ onednn_graph_cc_library(
         "//xla:util",
         "//xla:xla_data_proto_cc",
         "//xla/backends/cpu/codegen:target_machine_features",
+        "//xla/backends/cpu/libraries/onednn:onednn_util",
         "//xla/backends/cpu/runtime:dot_dims",
         "//xla/hlo/ir:hlo",
-        "//xla/service/cpu:onednn_util",
         "//xla/tsl/mkl:onednn",
         "@com_google_absl//absl/base:no_destructor",
         "@com_google_absl//absl/container:flat_hash_map",

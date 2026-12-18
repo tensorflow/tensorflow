@@ -19,10 +19,10 @@ limitations under the License.
 #include <optional>
 
 #include "absl/status/statusor.h"
+#include "xla/backends/cpu/core/backend_config.pb.h"
 #include "xla/backends/cpu/custom_fusion_configs.h"
 #include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/ir/hlo_instruction.h"
-#include "xla/service/cpu/backend_config.pb.h"
 #include "xla/shape_util.h"
 
 namespace xla::cpu {

@@ -124,14 +124,18 @@ struct DimTile {
   //                      upper bounds [17 * tid0]
   SymbolicExpr upper_bound;
 
-  // Returns true if any expression in this DimTile references `variable`.
-  bool DependsOnVariable(VariableID variable) const;
-
   // Simplify expressions inside the DimTile using the actual dimension and
   // symbol bounds.
   void Simplify(
       const TilingSpace& space,
       llvm::ArrayRef<std::pair<SymbolicExpr, Interval>> constraints = {});
+
+  // Returns true if any expression in this DimTile depends on `var`.
+  bool DependsOnVariable(VariableID var) const;
+
+  // Returns true if any expression in this DimTile depends on any variable in
+  // `variables`.
+  bool DependsOnVariables(llvm::ArrayRef<VariableID> variables) const;
 
   std::string ToString() const;
 
@@ -202,6 +206,11 @@ class OpTile {
   // order.
   llvm::SmallVector<VariableID> GetMultiTileVarIds() const;
   bool is_multi_tile() const;
+
+  // Returns the canonical ordered list of flat VariableIDs for index-tensor
+  // RTVars (`2*D + rt_id`) referenced by `dim_tiles_` in `rt_vars_` order.
+  llvm::SmallVector<VariableID> GetIndexTensorRTVarIds() const;
+  bool HasIndexTensorRTVars() const;
   absl::StatusOr<llvm::SmallVector<int64_t>> GetStaticTileSizes() const;
   absl::StatusOr<llvm::SmallVector<int64_t>> GetStaticTileStrides() const;
 

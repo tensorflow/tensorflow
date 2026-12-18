@@ -706,7 +706,7 @@ onednn_cc_test(
         "//xla:literal_util",
         "//xla:shape_util",
         "//xla:xla_data_proto_cc",
-        "//xla/service/cpu:onednn_util",
+        "//xla/backends/cpu/libraries/onednn:onednn_util",
         "//xla/tsl/platform:test",
         "//xla/tsl/platform:test_benchmark",
         "//xla/tsl/platform:test_main",

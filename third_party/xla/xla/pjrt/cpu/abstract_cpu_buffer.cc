@@ -36,7 +36,6 @@ limitations under the License.
 #include "xla/pjrt/utils.h"
 #include "xla/primitive_util.h"
 #include "xla/service/cpu/cpu_executable.h"
-#include "xla/service/cpu/cpu_xfeed.h"
 #include "xla/service/shaped_buffer.h"
 #include "xla/shape.h"
 #include "xla/shape_tree.h"

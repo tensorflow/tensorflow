@@ -128,7 +128,7 @@ containing `ThunkSequenceProto` / `ThunkProto` from
      only touches Surface E.
 
    Files outside the core runtime path set (e.g.
-   `xla/service/cpu/thunk_emitter.*`, `xla/service/hlo.proto`,
+   `xla/backends/cpu/thunk_emitter/thunk_emitter.*`, `xla/service/hlo.proto`,
    `xla/service/buffer_assignment.proto`) must also be evaluated when they
    change in the same commit as a runtime/executable file. Compiler-side changes
    such as emitting a different existing thunk are compatible on their own as

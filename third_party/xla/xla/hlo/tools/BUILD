@@ -135,6 +135,7 @@ xla_cc_binary(
     srcs = ["hlo_translate.cc"],
     deps = [
         "//xla:shape_util",
+        "//xla/backends/cpu/runtime/transfer_manager:cpu_transfer_manager",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/parser:hlo_parser",
         "//xla/hlo/translate:register",
@@ -144,7 +145,6 @@ xla_cc_binary(
         "//xla/service:hlo_proto_cc",
         "//xla/service:hlo_proto_util",
         "//xla/service/cpu:cpu_compiler",
-        "//xla/service/cpu:cpu_transfer_manager",
         "//xla/service/llvm_ir:llvm_util",
         "//xla/stream_executor/host:host_platform",
         "@com_google_absl//absl/log",
