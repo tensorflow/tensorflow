@@ -2,7 +2,30 @@ Auto generated patch. Do not edit or delete it, even if empty.
 diff -ruN --strip-trailing-cr a/clang/include/clang/AST/AbstractBasicReader.h b/clang/include/clang/AST/AbstractBasicReader.h
 --- a/clang/include/clang/AST/AbstractBasicReader.h
 +++ b/clang/include/clang/AST/AbstractBasicReader.h
-@@ -279,9 +279,9 @@
+@@ -10,8 +10,6 @@
+ #define LLVM_CLANG_AST_ABSTRACTBASICREADER_H
+ 
+ #include "clang/AST/DeclTemplate.h"
+-#include "llvm/ADT/Twine.h"
+-#include "llvm/Support/ErrorHandling.h"
+ #include <optional>
+ 
+ namespace clang {
+@@ -129,13 +127,6 @@
+ 
+ public:
+   using BasicReaderBase<Impl>::getASTContext;
+-
+-  /// Report that the serialized data being read is malformed or corrupted,
+-  /// with \p Msg describing the problem, and stop.
+-  [[noreturn]] void reportFatalError(StringRef Msg) {
+-    llvm::reportFatalUsageError(
+-        llvm::Twine("malformed or corrupted serialized AST data: ") + Msg);
+-  }
+ 
+   /// Implement property-find by ignoring it.  We rely on properties being
+   /// serialized and deserialized in a reliable order instead.
+@@ -288,9 +279,9 @@
          cur = NestedNameSpecifier(asImpl().readCXXRecordDeclRef());
          continue;
        case NestedNameSpecifier::Kind::Null:
@@ -58,6 +81,36 @@ diff -ruN --strip-trailing-cr a/clang/lib/Serialization/ASTReader.cpp b/clang/li
      }
    }
  
+diff -ruN --strip-trailing-cr a/clang/test/CodeGen/link-bitcode-file.c b/clang/test/CodeGen/link-bitcode-file.c
+--- a/clang/test/CodeGen/link-bitcode-file.c
++++ b/clang/test/CodeGen/link-bitcode-file.c
+@@ -1,4 +1,4 @@
+-// RUN: %clang_cc1 -triple i386-pc-linux-gnu -DBITCODE -disable-O0-optnone -emit-llvm-bc -o %t.bc %s
++// RUN: %clang_cc1 -triple i386-pc-linux-gnu -DBITCODE -emit-llvm-bc -o %t.bc %s
+ // RUN: %clang_cc1 -triple i386-pc-linux-gnu -DBITCODE2 -emit-llvm-bc -o %t-2.bc %s
+ // RUN: %clang_cc1 -triple i386-pc-linux-gnu -mlink-bitcode-file %t.bc \
+ // RUN:     -O3 -emit-llvm -o - %s | FileCheck -check-prefix=CHECK-NO-BC %s
+diff -ruN --strip-trailing-cr a/clang/test/CodeGenCXX/merge-functions.cpp b/clang/test/CodeGenCXX/merge-functions.cpp
+--- a/clang/test/CodeGenCXX/merge-functions.cpp
++++ b/clang/test/CodeGenCXX/merge-functions.cpp
+@@ -1,6 +1,6 @@
+ // REQUIRES: x86-registered-target
+-// RUN: %clang_cc1 -triple x86_64-pc-linux-gnu -O0 -fmerge-functions -emit-llvm -o - -x c++ < %s | FileCheck %s --check-prefix=O0 --implicit-check-not=call
+-// RUN: %if cir-enabled %{ %clang_cc1 -fclangir -triple x86_64-pc-linux-gnu -O0 -fmerge-functions -emit-llvm -o - -x c++ < %s | FileCheck %s --check-prefix=O0 --implicit-check-not=call %}
++// RUN: %clang_cc1 -triple x86_64-pc-linux-gnu -O0 -fmerge-functions -emit-llvm -o - -x c++ < %s | FileCheck %s
++// RUN: %if cir-enabled %{ %clang_cc1 -fclangir -triple x86_64-pc-linux-gnu -O0 -fmerge-functions -emit-llvm -o - -x c++ < %s | FileCheck %s %}
+ // RUN: %clang_cc1 -triple x86_64-pc-linux-gnu -O1 -fmerge-functions -emit-llvm -o - -x c++ < %s | FileCheck %s
+ // RUN: %if cir-enabled %{ %clang_cc1 -fclangir -triple x86_64-pc-linux-gnu -O1 -fmerge-functions -emit-llvm -o - -x c++ < %s | FileCheck %s %}
+ 
+@@ -17,8 +17,3 @@
+ 
+ // CHECK: define linkonce_odr noundef i32 @_ZN1A1fEiPi(
+ // CHECK:   tail call noundef i32 @0(
+-
+-// MergeFunctions is not scheduled at -O0 (and functions at -O0 are optnone,
+-// which implies noipa), so they're not merged.
+-// O0: define linkonce_odr noundef i32 @_ZN1A1fEiPi(
+-// O0: define linkonce_odr noundef i32 @_ZN1A1gEiPi(
 diff -ruN --strip-trailing-cr a/clang/unittests/Serialization/CMakeLists.txt b/clang/unittests/Serialization/CMakeLists.txt
 --- a/clang/unittests/Serialization/CMakeLists.txt
 +++ b/clang/unittests/Serialization/CMakeLists.txt
@@ -81,7 +134,7 @@ diff -ruN --strip-trailing-cr a/clang/unittests/Serialization/CMakeLists.txt b/c
 diff -ruN --strip-trailing-cr a/clang/unittests/Serialization/SerializedKindErrorTest.cpp b/clang/unittests/Serialization/SerializedKindErrorTest.cpp
 --- a/clang/unittests/Serialization/SerializedKindErrorTest.cpp
 +++ b/clang/unittests/Serialization/SerializedKindErrorTest.cpp
-@@ -1,213 +0,0 @@
+@@ -1,285 +0,0 @@
 -//===- unittests/Serialization/SerializedKindErrorTest.cpp ----------------===//
 -//
 -// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -106,18 +159,25 @@ diff -ruN --strip-trailing-cr a/clang/unittests/Serialization/SerializedKindErro
 -//   * NestedNameSpecifier    - the shared readNestedNameSpecifier().
 -//   * NestedNameSpecifierLoc - readNestedNameSpecifierLoc().
 -//
+-// They also cover a reader built directly on DataStreamBasicReader that does
+-// not provide its own reportFatalError, as readers outside clang are, which
+-// relies on the default one.
+-//
 -//===----------------------------------------------------------------------===//
 -
+-#include "clang/AST/AbstractBasicReader.h"
 -#include "clang/AST/NestedNameSpecifier.h"
 -#include "clang/Basic/Diagnostic.h"
 -#include "clang/Basic/DiagnosticOptions.h"
 -#include "clang/Driver/CreateInvocationFromArgs.h"
+-#include "clang/Frontend/ASTUnit.h"
 -#include "clang/Frontend/CompilerInstance.h"
 -#include "clang/Frontend/CompilerInvocation.h"
 -#include "clang/Frontend/FrontendActions.h"
 -#include "clang/Serialization/ASTReader.h"
 -#include "clang/Serialization/ASTRecordReader.h"
 -#include "clang/Serialization/ModuleManager.h"
+-#include "clang/Tooling/Tooling.h"
 -#include "llvm/ADT/ArrayRef.h"
 -#include "llvm/ADT/ScopeExit.h"
 -#include "llvm/ADT/SmallVector.h"
@@ -294,6 +354,71 @@ diff -ruN --strip-trailing-cr a/clang/unittests/Serialization/SerializedKindErro
 -      "invalid serialized NestedNameSpecifier::Kind");
 -}
 -
+-// A reader built directly on DataStreamBasicReader that, unlike
+-// ASTRecordReader, does not provide its own reportFatalError, so an invalid
+-// kind reaches the default one. It reads its values from a list of integers.
+-class MinimalStreamReader
+-    : public serialization::DataStreamBasicReader<MinimalStreamReader> {
+-public:
+-  MinimalStreamReader(ASTContext &Ctx, ArrayRef<uint64_t> Values)
+-      : DataStreamBasicReader(Ctx), Values(Values) {}
+-
+-  uint64_t readUInt64() {
+-    uint64_t Value = Values.front();
+-    Values = Values.drop_front();
+-    return Value;
+-  }
+-  uint32_t readUInt32() { return uint32_t(readUInt64()); }
+-  bool readBool() { return readUInt64() != 0; }
+-
+-  // The tests stop at the invalid kind, before any of these are read.
+-  IdentifierInfo *readIdentifier() { return nullptr; }
+-  Selector readSelector() { return Selector(); }
+-  SourceLocation readSourceLocation() { return SourceLocation(); }
+-  QualType readQualType() { return QualType(); }
+-  Stmt *readStmtRef() { return nullptr; }
+-  Decl *readDeclRef() { return nullptr; }
+-
+-private:
+-  ArrayRef<uint64_t> Values;
+-};
+-
+-// Hands Read a MinimalStreamReader that reads Values, and requires it to stop
+-// with ExpectedMessage.
+-template <typename ReadFn>
+-void expectRejectedByDefault(ArrayRef<uint64_t> Values, ReadFn Read,
+-                             StringRef ExpectedMessage) {
+-  // The reader needs an ASTContext; an empty translation unit provides one.
+-  std::unique_ptr<ASTUnit> AST = tooling::buildASTFromCode("");
+-  ASSERT_TRUE(AST);
+-  MinimalStreamReader Reader(AST->getASTContext(), Values);
+-
+-#if GTEST_HAS_DEATH_TEST
+-  EXPECT_EXIT(Read(Reader), ::testing::ExitedWithCode(1),
+-              ::testing::HasSubstr(ExpectedMessage.str()));
+-#else
+-  GTEST_SKIP() << "death tests are not supported on this platform";
+-#endif
+-}
+-
+-// The kind is read by a TableGen-generated reader.
+-TEST(DefaultReportFatalErrorTest, OutOfRangeDeclarationNameKindIsRejected) {
+-  expectRejectedByDefault(
+-      {OutOfRangeKind},
+-      [](MinimalStreamReader &R) { (void)R.readDeclarationName(); },
+-      "malformed or corrupted serialized AST data: invalid serialized "
+-      "DeclarationName::NameKind");
+-}
+-
+-// The kind is read by the shared readNestedNameSpecifier().
+-TEST(DefaultReportFatalErrorTest, OutOfRangeNestedNameSpecifierKindIsRejected) {
+-  expectRejectedByDefault(
+-      {SingleLevelDepth, OutOfRangeKind},
+-      [](MinimalStreamReader &R) { (void)R.readNestedNameSpecifier(); },
+-      "malformed or corrupted serialized AST data: invalid serialized "
+-      "NestedNameSpecifier::Kind");
+-}
+-
 -} // namespace
 diff -ruN --strip-trailing-cr a/clang/utils/TableGen/ClangASTPropertiesEmitter.cpp b/clang/utils/TableGen/ClangASTPropertiesEmitter.cpp
 --- a/clang/utils/TableGen/ClangASTPropertiesEmitter.cpp
@@ -319,20 +444,64 @@ diff -ruN --strip-trailing-cr a/clang/utils/TableGen/ClangASTPropertiesEmitter.c
  }
  
  void ASTPropsEmitter::emitBasicReaderWriterFile(const ReaderWriterInfo &info) {
+diff -ruN --strip-trailing-cr a/lld/test/ELF/lto/devirt_validate_vtable_typeinfos_mixed_lto.ll b/lld/test/ELF/lto/devirt_validate_vtable_typeinfos_mixed_lto.ll
+--- a/lld/test/ELF/lto/devirt_validate_vtable_typeinfos_mixed_lto.ll
++++ b/lld/test/ELF/lto/devirt_validate_vtable_typeinfos_mixed_lto.ll
+@@ -53,7 +53,7 @@
+ ;; Prevent the vtables from being dead code eliminated.
+ @llvm.used = appending global [3 x ptr] [ ptr @_ZTV1B, ptr @_ZTV1C, ptr @_ZTV1D ], section "llvm.metadata"
+ 
+-; CHECK-COMMON-IR-LABEL: define dso_local i32 @_start
++; CHECK-COMMON-IR-LABEL: define dso_local noundef i32 @_start
+ define i32 @_start(ptr %obj, ptr %obj2, i32 %a) {
+   ;; Call function built with RegularLTO
+   %RegularLTOResult = call i32 @RegularLTO(ptr %obj, i32 %a)
 diff -ruN --strip-trailing-cr a/llvm/docs/LangRef.md b/llvm/docs/LangRef.md
 --- a/llvm/docs/LangRef.md
 +++ b/llvm/docs/LangRef.md
-@@ -1566,9 +1566,7 @@
+@@ -2515,8 +2515,7 @@
+     still respected (as they would be if they remained on a function declaration
+     in this module). This attribute does *not* control inlining or outlining.
+     Add the `noinline` and `nooutline` attributes as well in cases where
+-    inlining and outlining should additionally be disabled. The `optnone`
+-    attribute implies `noipa`.
++    inlining and outlining should additionally be disabled.
  
-     Additionally, it is possible to specify that some components are only
-     captured in certain locations. Currently only the return value (`ret`)
--    and other (default) locations are supported. Components that are captured
--    only through the return value require the function's return type to be a
--    pointer.
-+    and other (default) locations are supported.
+ `nomerge`
+ :   This attribute indicates that calls to this function should never be merged
+@@ -2641,9 +2640,9 @@
  
-     The {ref}`pointer capture section <pointercapture>` discusses these semantics
-     in more detail.
+ `optnone`
+ :   This function attribute indicates that most optimization passes will skip
+-    this function. This attribute implies `noipa`, so interprocedural
+-    analysis will not inspect this function's definition, and interprocedural
+-    passes will not rewrite its signature.
++    this function, with the exception of interprocedural optimization passes.
++    Interprocedural passes may still analyze this function, transform its body,
++    and refine its attributes, but they will not rewrite its signature.
+     Code generation defaults to the "fast" instruction selector.
+     This attribute is incompatible with the `minsize`, `optsize`, and
+     `optdebug` attributes.
+diff -ruN --strip-trailing-cr a/llvm/docs/ReleaseNotes.md b/llvm/docs/ReleaseNotes.md
+--- a/llvm/docs/ReleaseNotes.md
++++ b/llvm/docs/ReleaseNotes.md
+@@ -308,12 +308,10 @@
+ 
+ ### Changes to Interprocedural Optimizations
+ 
+-- The `optnone` function attribute now implies `noipa`. Interprocedural
+-  analysis no longer inspects the definitions of `optnone` functions, and
+-  interprocedural passes no longer rewrite their signatures. Use
+-  `Function::isNoIPA()` (or `GlobalValue::isInterposable()`) to query this.
+-  `MergeFunctionsPass` no longer merges `optnone` functions and is no longer
+-  scheduled in `buildO0DefaultPipeline()`.
++- Interprocedural passes no longer rewrite the signature of functions marked
++  `optnone`, so their argument list, return type, and calling convention are
++  preserved. Interprocedural analysis and transformation of such functions is
++  otherwise unaffected.
+ 
+ - The IR Outliner has been removed, due to lack of a maintainer and the presence
+   of correctness issues.
 diff -ruN --strip-trailing-cr a/llvm/include/llvm/CodeGen/TargetRegisterInfo.h b/llvm/include/llvm/CodeGen/TargetRegisterInfo.h
 --- a/llvm/include/llvm/CodeGen/TargetRegisterInfo.h
 +++ b/llvm/include/llvm/CodeGen/TargetRegisterInfo.h
@@ -349,22 +518,76 @@ diff -ruN --strip-trailing-cr a/llvm/include/llvm/CodeGen/TargetRegisterInfo.h b
  
    //===--------------------------------------------------------------------===//
    /// Debug information queries.
-diff -ruN --strip-trailing-cr a/llvm/include/llvm/IR/Attributes.h b/llvm/include/llvm/IR/Attributes.h
---- a/llvm/include/llvm/IR/Attributes.h
-+++ b/llvm/include/llvm/IR/Attributes.h
-@@ -1515,12 +1515,6 @@
- /// Update min-legal-vector-width if it is in Attribute and less than Width.
- LLVM_ABI void updateMinLegalVectorWidthAttr(Function &Fn, uint64_t Width);
+diff -ruN --strip-trailing-cr a/llvm/include/llvm/IR/Attributes.td b/llvm/include/llvm/IR/Attributes.td
+--- a/llvm/include/llvm/IR/Attributes.td
++++ b/llvm/include/llvm/IR/Attributes.td
+@@ -231,8 +231,6 @@
+ def NoOutline : EnumAttr<"nooutline", IntersectPreserve, [FnAttr]>;
  
--/// Adjust the parameter attributes \p ParamAttrs for a function or call site
--/// whose return type becomes \p RetTy. If the new return type is no longer a
--/// pointer, a function parameter cannot be captured through the return value
--/// anymore. Thus, strip the return-only components from its captures attribute.
--[[nodiscard]] LLVM_ABI AttributeSet dropRetOnlyCaptureComponents(
--    LLVMContext &C, AttributeSet ParamAttrs, Type *RetTy);
- } // end namespace AttributeFuncs
+ /// Do not do interprocedural analysis or optimization including this function
+-/// Note: optnone implies noipa. Use Function::isNoIPA() or
+-/// GlobalValue::isInterposable() rather than querying this attribute directly.
+ def NoIPA : EnumAttr<"noipa", IntersectPreserve, [FnAttr]>;
  
- } // end namespace llvm
+ /// Function is called early and/or often, so lazy binding isn't worthwhile.
+diff -ruN --strip-trailing-cr a/llvm/include/llvm/IR/Function.h b/llvm/include/llvm/IR/Function.h
+--- a/llvm/include/llvm/IR/Function.h
++++ b/llvm/include/llvm/IR/Function.h
+@@ -690,14 +690,6 @@
+ 
+   /// Do not optimize this function (-O0).
+   bool hasOptNone() const { return hasFnAttribute(Attribute::OptimizeNone); }
+-
+-  /// Determine if interprocedural analysis and optimization based on this
+-  /// function's definition is disabled. This is the case if the function has
+-  /// the noipa attribute, or the optnone attribute (which implies noipa).
+-  /// Prefer this over querying Attribute::NoIPA directly.
+-  bool isNoIPA() const {
+-    return hasFnAttribute(Attribute::NoIPA) || hasOptNone();
+-  }
+ 
+   /// Determine if this function should not be inlined. This is the case if the
+   /// function has the noinline attribute, or the optnone attribute (which
+@@ -711,7 +703,8 @@
+   /// Determine whether interprocedural transforms may rewrite this function's
+   /// signature.
+   bool canChangeSignature() const {
+-    return !hasFnAttribute(Attribute::Naked) && !isNoIPA();
++    return !hasFnAttribute(Attribute::Naked) &&
++           !hasFnAttribute(Attribute::NoIPA) && !hasOptNone();
+   }
+ 
+   /// Optimize this function for minimum size (-Oz).
+diff -ruN --strip-trailing-cr a/llvm/lib/Analysis/GlobalsModRef.cpp b/llvm/lib/Analysis/GlobalsModRef.cpp
+--- a/llvm/lib/Analysis/GlobalsModRef.cpp
++++ b/llvm/lib/Analysis/GlobalsModRef.cpp
+@@ -496,11 +496,11 @@
+     Handles.front().I = Handles.begin();
+     bool KnowNothing = false;
+ 
+-    // Only the attributes of declarations and functions without an exact
+-    // definition (which may be replaced at link time, or are noipa/optnone) can
+-    // be relied on, not their bodies.
++    // Only the attributes of declarations, functions without an exact
++    // definition (which may be replaced at link time), and optnone functions
++    // can be relied on, not their bodies.
+     auto UseAttributesOnly = [](const Function &F) {
+-      return F.isDeclaration() || !F.isDefinitionExact();
++      return F.isDeclaration() || !F.isDefinitionExact() || F.hasOptNone();
+     };
+ 
+     // Intrinsics, like any other synchronizing function, can make effects
+@@ -508,8 +508,8 @@
+     // Similarly, if `nocallback` is missing the function, or intrinsic,
+     // can call into the module arbitrarily. If both are set the function
+     // has an effect but will not interact with accesses of internal
+-    // globals inside the module. We are conservative here for non-exact
+-    // definitions, might not be necessary.
++    // globals inside the module. We are conservative here for definitions
++    // (optnone or non-exact), might not be necessary.
+     auto MaySyncOrCallIntoModule = [](const Function &F) {
+       return !F.isDeclaration() || !F.hasNoSync() ||
+              !F.hasFnAttribute(Attribute::NoCallback);
 diff -ruN --strip-trailing-cr a/llvm/lib/CodeGen/RegAllocGreedy.cpp b/llvm/lib/CodeGen/RegAllocGreedy.cpp
 --- a/llvm/lib/CodeGen/RegAllocGreedy.cpp
 +++ b/llvm/lib/CodeGen/RegAllocGreedy.cpp
@@ -404,43 +627,31 @@ diff -ruN --strip-trailing-cr a/llvm/lib/CodeGen/RegAllocGreedy.cpp b/llvm/lib/C
  
    initializeCSRCost();
  
-diff -ruN --strip-trailing-cr a/llvm/lib/IR/Attributes.cpp b/llvm/lib/IR/Attributes.cpp
---- a/llvm/lib/IR/Attributes.cpp
-+++ b/llvm/lib/IR/Attributes.cpp
-@@ -2881,15 +2881,3 @@
-       Fn.addFnAttr("min-legal-vector-width", llvm::utostr(Width));
-   }
+diff -ruN --strip-trailing-cr a/llvm/lib/IR/Globals.cpp b/llvm/lib/IR/Globals.cpp
+--- a/llvm/lib/IR/Globals.cpp
++++ b/llvm/lib/IR/Globals.cpp
+@@ -430,7 +430,7 @@
+   const Function *F = dyn_cast<Function>(this);
+   if (!F || F->isDeclaration())
+     return false;
+-  return F->isNoIPA();
++  return F->hasFnAttribute(Attribute::NoIPA);
  }
--
--AttributeSet AttributeFuncs::dropRetOnlyCaptureComponents(
--    LLVMContext &C, AttributeSet ParamAttrs, Type *RetTy) {
--  if (RetTy->isPointerTy())
--    return ParamAttrs;
--  CaptureInfo CI = ParamAttrs.getCaptureInfo();
--  if (capturesNothing(CI.getRetComponents() & ~CI.getOtherComponents()))
--    return ParamAttrs;
--  AttrBuilder B(C, ParamAttrs);
--  B.addCapturesAttr(CaptureInfo(CI.getOtherComponents()));
--  return AttributeSet::get(C, B);
--}
-diff -ruN --strip-trailing-cr a/llvm/lib/IR/Verifier.cpp b/llvm/lib/IR/Verifier.cpp
---- a/llvm/lib/IR/Verifier.cpp
-+++ b/llvm/lib/IR/Verifier.cpp
-@@ -2707,14 +2707,6 @@
-       Check(i == FT->getNumParams() - 1,
-             "inalloca isn't on the last parameter!", V);
-     }
--
--    if (ArgAttrs.hasAttribute(Attribute::Captures)) {
--      CaptureInfo CI = ArgAttrs.getCaptureInfo();
--      bool HasRetOnlyCC =
--          capturesAnything(CI.getRetComponents() & ~CI.getOtherComponents());
--      Check(!HasRetOnlyCC || FT->getReturnType()->isPointerTy(),
--            "Attribute 'captures(ret: ...)' requires a pointer return type", V);
--    }
-   }
  
-   if (!Attrs.hasFnAttrs())
+ bool GlobalValue::isDeclaration() const {
+diff -ruN --strip-trailing-cr a/llvm/lib/Passes/PassBuilderPipelines.cpp b/llvm/lib/Passes/PassBuilderPipelines.cpp
+--- a/llvm/lib/Passes/PassBuilderPipelines.cpp
++++ b/llvm/lib/Passes/PassBuilderPipelines.cpp
+@@ -2378,6 +2378,9 @@
+   MPM.addPass(AlwaysInlinerPass(
+       /*InsertLifetimeIntrinsics=*/false));
+ 
++  if (*PTO.MergeFunctions)
++    MPM.addPass(MergeFunctionsPass());
++
+   if (Opts.enable_matrix)
+     MPM.addPass(
+         createModuleToFunctionPassAdaptor(LowerMatrixIntrinsicsPass(true)));
 diff -ruN --strip-trailing-cr a/llvm/lib/Target/AArch64/AArch64RegisterInfo.h b/llvm/lib/Target/AArch64/AArch64RegisterInfo.h
 --- a/llvm/lib/Target/AArch64/AArch64RegisterInfo.h
 +++ b/llvm/lib/Target/AArch64/AArch64RegisterInfo.h
@@ -679,186 +890,28 @@ diff -ruN --strip-trailing-cr a/llvm/lib/Target/Xtensa/XtensaRegisterInfo.h b/ll
  
    const uint16_t *
    getCalleeSavedRegs(const MachineFunction *MF = 0) const override;
-diff -ruN --strip-trailing-cr a/llvm/lib/Transforms/IPO/DeadArgumentElimination.cpp b/llvm/lib/Transforms/IPO/DeadArgumentElimination.cpp
---- a/llvm/lib/Transforms/IPO/DeadArgumentElimination.cpp
-+++ b/llvm/lib/Transforms/IPO/DeadArgumentElimination.cpp
-@@ -716,7 +716,6 @@
+diff -ruN --strip-trailing-cr a/llvm/lib/Transforms/IPO/MergeFunctions.cpp b/llvm/lib/Transforms/IPO/MergeFunctions.cpp
+--- a/llvm/lib/Transforms/IPO/MergeFunctions.cpp
++++ b/llvm/lib/Transforms/IPO/MergeFunctions.cpp
+@@ -428,7 +428,8 @@
+   // Oracle functions of llvm.speculative.load may only be referenced by
+   // llvm.speculative.load, so they can neither become thunks nor be called.
+   return !F.isDeclaration() && !F.hasAvailableExternallyLinkage() &&
+-         !F.isNoIPA() && !F.hasFnAttribute("oracle-function") &&
++         !F.hasFnAttribute(Attribute::NoIPA) &&
++         !F.hasFnAttribute("oracle-function") &&
+          !hasDistinctMetadataIntrinsic(F);
+ }
  
-   // Start by computing a new prototype for the function, which is the same as
-   // the old function, but has fewer arguments and a different return type.
--  LLVMContext &Ctx = F->getContext();
-   FunctionType *FTy = F->getFunctionType();
-   std::vector<Type *> Params;
- 
-@@ -822,13 +821,13 @@
-       NRetTy = RetTypes.front();
-     else if (RetTypes.empty())
-       // No return types? Make it void, but only if we didn't use to return {}.
--      NRetTy = Type::getVoidTy(Ctx);
-+      NRetTy = Type::getVoidTy(F->getContext());
-   }
- 
-   assert(NRetTy && "No new return type found?");
- 
-   // The existing function return attributes.
--  AttrBuilder RAttrs(Ctx, PAL.getRetAttrs());
-+  AttrBuilder RAttrs(F->getContext(), PAL.getRetAttrs());
- 
-   // Remove any incompatible attributes, but only if we removed all return
-   // values. Otherwise, ensure that we don't have any conflicting attributes
-@@ -841,19 +840,16 @@
-                AttributeFuncs::typeIncompatible(NRetTy, PAL.getRetAttrs())) &&
-            "Return attributes no longer compatible?");
- 
--  AttributeSet RetAttrs = AttributeSet::get(Ctx, RAttrs);
-+  AttributeSet RetAttrs = AttributeSet::get(F->getContext(), RAttrs);
- 
-   // Strip allocsize attributes. They might refer to the deleted arguments.
-   AttributeSet FnAttrs =
--      PAL.getFnAttrs().removeAttribute(Ctx, Attribute::AllocSize);
--
--  // Strip ret-only captures attribute if the new return type is not a pointer.
--  for (AttributeSet &Attrs : ArgAttrVec)
--    Attrs = AttributeFuncs::dropRetOnlyCaptureComponents(Ctx, Attrs, NRetTy);
-+      PAL.getFnAttrs().removeAttribute(F->getContext(), Attribute::AllocSize);
- 
-   // Reconstruct the AttributesList based on the vector we constructed.
-   assert(ArgAttrVec.size() == Params.size());
--  AttributeList NewPAL = AttributeList::get(Ctx, FnAttrs, RetAttrs, ArgAttrVec);
-+  AttributeList NewPAL =
-+      AttributeList::get(F->getContext(), FnAttrs, RetAttrs, ArgAttrVec);
- 
-   // Create the new function type based on the recomputed parameters.
-   FunctionType *NFTy = FunctionType::get(NRetTy, Params, FTy->isVarArg());
-@@ -884,10 +880,10 @@
- 
-     // Adjust the call return attributes in case the function was changed to
-     // return void.
--    AttrBuilder RAttrs(Ctx, CallPAL.getRetAttrs());
-+    AttrBuilder RAttrs(F->getContext(), CallPAL.getRetAttrs());
-     RAttrs.remove(
-         AttributeFuncs::typeIncompatible(NRetTy, CallPAL.getRetAttrs()));
--    AttributeSet RetAttrs = AttributeSet::get(Ctx, RAttrs);
-+    AttributeSet RetAttrs = AttributeSet::get(F->getContext(), RAttrs);
- 
-     // Declare these outside of the loops, so we can reuse them for the second
-     // loop, which loops the varargs.
-@@ -907,8 +903,8 @@
-           // attributes on function declaration, but it's less clearly a win and
-           // this is not an expected case anyway
-           ArgAttrVec.push_back(AttributeSet::get(
--              Ctx,
--              AttrBuilder(Ctx, Attrs).removeAttribute(Attribute::Returned)));
-+              F->getContext(), AttrBuilder(F->getContext(), Attrs)
-+                                   .removeAttribute(Attribute::Returned)));
-         } else {
-           // Otherwise, use the original attributes.
-           ArgAttrVec.push_back(Attrs);
-@@ -920,20 +916,17 @@
-       Args.push_back(*I);
-       ArgAttrVec.push_back(CallPAL.getParamAttrs(Pi));
-     }
--
--    for (AttributeSet &Attrs : ArgAttrVec)
--      Attrs = AttributeFuncs::dropRetOnlyCaptureComponents(Ctx, Attrs, NRetTy);
- 
-     // Reconstruct the AttributesList based on the vector we constructed.
-     assert(ArgAttrVec.size() == Args.size());
- 
-     // Again, be sure to remove any allocsize attributes, since their indices
-     // may now be incorrect.
--    AttributeSet FnAttrs =
--        CallPAL.getFnAttrs().removeAttribute(Ctx, Attribute::AllocSize);
-+    AttributeSet FnAttrs = CallPAL.getFnAttrs().removeAttribute(
-+        F->getContext(), Attribute::AllocSize);
- 
-     AttributeList NewCallPAL =
--        AttributeList::get(Ctx, FnAttrs, RetAttrs, ArgAttrVec);
-+        AttributeList::get(F->getContext(), FnAttrs, RetAttrs, ArgAttrVec);
- 
-     SmallVector<OperandBundleDef, 1> OpBundles;
-     CB.getOperandBundlesAsDefs(OpBundles);
-@@ -1065,7 +1058,8 @@
-         }
-         // Replace the return instruction with one returning the new return
-         // value (possibly 0 if we became void).
--        auto *NewRet = ReturnInst::Create(Ctx, RetVal, RI->getIterator());
-+        auto *NewRet =
-+            ReturnInst::Create(F->getContext(), RetVal, RI->getIterator());
-         NewRet->setDebugLoc(RI->getDebugLoc());
-         RI->eraseFromParent();
+@@ -475,7 +476,7 @@
+         continue;
+       Function *F = cast<Function>(I);
+       if (!F->isDeclaration() && !F->hasAvailableExternallyLinkage() &&
+-          !F->isNoIPA()) {
++          !F->hasFnAttribute(Attribute::NoIPA)) {
+         Changed |= insert(F);
        }
-diff -ruN --strip-trailing-cr a/llvm/lib/Transforms/InstCombine/InstCombineCalls.cpp b/llvm/lib/Transforms/InstCombine/InstCombineCalls.cpp
---- a/llvm/lib/Transforms/InstCombine/InstCombineCalls.cpp
-+++ b/llvm/lib/Transforms/InstCombine/InstCombineCalls.cpp
-@@ -5717,10 +5717,8 @@
-     // type. Note that we made sure all incompatible ones are safe to drop.
-     AttributeMask IncompatibleAttrs = AttributeFuncs::typeIncompatible(
-         ParamTy, CallerPAL.getParamAttrs(i), AttributeFuncs::ASK_SAFE_TO_DROP);
--    AttributeSet ParamAttrs =
--        CallerPAL.getParamAttrs(i).removeAttributes(Ctx, IncompatibleAttrs);
--    ArgAttrs.push_back(AttributeFuncs::dropRetOnlyCaptureComponents(
--        Ctx, ParamAttrs, NewRetTy));
-+    ArgAttrs.push_back(
-+        CallerPAL.getParamAttrs(i).removeAttributes(Ctx, IncompatibleAttrs));
-   }
- 
-   // If the function takes more arguments than the call was taking, add them
-diff -ruN --strip-trailing-cr a/llvm/lib/Transforms/Utils/CallPromotionUtils.cpp b/llvm/lib/Transforms/Utils/CallPromotionUtils.cpp
---- a/llvm/lib/Transforms/Utils/CallPromotionUtils.cpp
-+++ b/llvm/lib/Transforms/Utils/CallPromotionUtils.cpp
-@@ -413,19 +413,6 @@
-         *FailureReason = "Return type mismatch";
-       return false;
      }
--
--  // Capture components that are captured through only the return value require
--  // a pointer return type.
--  if (!FuncRetTy->isPointerTy()) {
--    for (unsigned I = 0, E = CB.arg_size(); I != E; ++I) {
--      CaptureInfo CI = CB.getParamAttributes(I).getCaptureInfo();
--      if (capturesAnything(CI.getRetComponents() & ~CI.getOtherComponents())) {
--        if (FailureReason)
--          *FailureReason = "captures(ret: ...) with non-pointer return type";
--        return false;
--      }
--    }
--  }
- 
-   // The number of formal arguments of the callee.
-   unsigned NumParams = Callee->getFunctionType()->getNumParams();
-diff -ruN --strip-trailing-cr a/llvm/test/Assembler/captures.ll b/llvm/test/Assembler/captures.ll
---- a/llvm/test/Assembler/captures.ll
-+++ b/llvm/test/Assembler/captures.ll
-@@ -42,20 +42,20 @@
-   ret void
- }
- 
--define ptr @test_ret(ptr captures(ret: address, provenance) %p) {
--; CHECK-LABEL: define ptr @test_ret(
-+define void @test_ret(ptr captures(ret: address, provenance) %p) {
-+; CHECK-LABEL: define void @test_ret(
- ; CHECK-SAME: ptr captures(ret: address, provenance) [[P:%.*]]) {
--; CHECK-NEXT:    ret ptr %p
-+; CHECK-NEXT:    ret void
- ;
--  ret ptr %p
-+  ret void
- }
- 
--define ptr @test_address_is_null_and_ret(ptr captures(address_is_null, ret: address, provenance) %p) {
--; CHECK-LABEL: define ptr @test_address_is_null_and_ret(
-+define void @test_address_is_null_and_ret(ptr captures(address_is_null, ret: address, provenance) %p) {
-+; CHECK-LABEL: define void @test_address_is_null_and_ret(
- ; CHECK-SAME: ptr captures(address_is_null, ret: address, provenance) [[P:%.*]]) {
--; CHECK-NEXT:    ret ptr %p
-+; CHECK-NEXT:    ret void
- ;
--  ret ptr %p
-+  ret void
- }
- 
- define void @test_address_and_ret_none(ptr captures(address, ret: none) %p) {
 diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/AMDGPU/greedy-compact-slot-indexes-priority.mir b/llvm/test/CodeGen/AMDGPU/greedy-compact-slot-indexes-priority.mir
 --- a/llvm/test/CodeGen/AMDGPU/greedy-compact-slot-indexes-priority.mir
 +++ b/llvm/test/CodeGen/AMDGPU/greedy-compact-slot-indexes-priority.mir
@@ -968,6 +1021,305 @@ diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/AMDGPU/greedy-compact-slot-ind
  
  define amdgpu_kernel void @sdiv_i32_pow2_shl_denom(ptr addrspace(1) %out, i32 %x, i32 %y) !dbg !5 {
    %shl.y = shl i32 4096, %y, !dbg !12
+diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/AMDGPU/insert-delay-alu-bug.ll b/llvm/test/CodeGen/AMDGPU/insert-delay-alu-bug.ll
+--- a/llvm/test/CodeGen/AMDGPU/insert-delay-alu-bug.ll
++++ b/llvm/test/CodeGen/AMDGPU/insert-delay-alu-bug.ll
+@@ -23,29 +23,27 @@
+ ; GFX11-LABEL: f0:
+ ; GFX11:       ; %bb.0: ; %bb
+ ; GFX11-NEXT:    s_waitcnt vmcnt(0) expcnt(0) lgkmcnt(0)
+-; GFX11-NEXT:    s_mov_b32 s0, s33
++; GFX11-NEXT:    s_mov_b32 s16, s33
+ ; GFX11-NEXT:    s_mov_b32 s33, s32
+-; GFX11-NEXT:    s_or_saveexec_b32 s1, -1
+-; GFX11-NEXT:    scratch_store_b32 off, v40, s33 ; 4-byte Folded Spill
+-; GFX11-NEXT:    s_mov_b32 exec_lo, s1
+-; GFX11-NEXT:    v_writelane_b32 v40, s0, 2
+-; GFX11-NEXT:    v_writelane_b32 v40, s30, 0
++; GFX11-NEXT:    s_xor_saveexec_b32 s0, -1
++; GFX11-NEXT:    scratch_store_b32 off, v4, s33 ; 4-byte Folded Spill
++; GFX11-NEXT:    s_mov_b32 exec_lo, s0
++; GFX11-NEXT:    v_writelane_b32 v4, s30, 0
+ ; GFX11-NEXT:    s_add_i32 s32, s32, 16
+-; GFX11-NEXT:    v_writelane_b32 v40, s31, 1
++; GFX11-NEXT:    v_writelane_b32 v4, s31, 1
+ ; GFX11-NEXT:    s_getpc_b64 s[0:1]
+ ; GFX11-NEXT:    s_add_u32 s0, s0, f1@gotpcrel32@lo+4
+ ; GFX11-NEXT:    s_addc_u32 s1, s1, f1@gotpcrel32@hi+12
+ ; GFX11-NEXT:    s_load_b64 s[0:1], s[0:1], 0x0
+ ; GFX11-NEXT:    s_waitcnt lgkmcnt(0)
+ ; GFX11-NEXT:    s_swappc_b64 s[30:31], s[0:1]
+-; GFX11-NEXT:    v_readlane_b32 s30, v40, 0
+-; GFX11-NEXT:    v_readlane_b32 s31, v40, 1
++; GFX11-NEXT:    v_readlane_b32 s30, v4, 0
++; GFX11-NEXT:    v_readlane_b32 s31, v4, 1
+ ; GFX11-NEXT:    s_mov_b32 s32, s33
+-; GFX11-NEXT:    v_readlane_b32 s0, v40, 2
+-; GFX11-NEXT:    s_or_saveexec_b32 s1, -1
+-; GFX11-NEXT:    scratch_load_b32 v40, off, s33 ; 4-byte Folded Reload
+-; GFX11-NEXT:    s_mov_b32 exec_lo, s1
+-; GFX11-NEXT:    s_mov_b32 s33, s0
++; GFX11-NEXT:    s_xor_saveexec_b32 s0, -1
++; GFX11-NEXT:    scratch_load_b32 v4, off, s33 ; 4-byte Folded Reload
++; GFX11-NEXT:    s_mov_b32 exec_lo, s0
++; GFX11-NEXT:    s_mov_b32 s33, s16
+ ; GFX11-NEXT:    s_waitcnt vmcnt(0)
+ ; GFX11-NEXT:    s_setpc_b64 s[30:31]
+ bb:
+@@ -56,165 +54,151 @@
+ define amdgpu_kernel void @f2(i32 %arg, i32 %arg1, i32 %arg2, i1 %arg3, i32 %arg4, i1 %arg5, ptr %arg6, i32 %arg7, i32 %arg8, i32 %arg9, i32 %arg10, i1 %arg11) {
+ ; GFX11-LABEL: f2:
+ ; GFX11:       ; %bb.0: ; %bb
+-; GFX11-NEXT:    s_load_b32 s64, s[4:5], 0x24
+-; GFX11-NEXT:    v_and_b32_e32 v1, 0x3ff, v0
+-; GFX11-NEXT:    s_mov_b64 s[34:35], s[6:7]
+-; GFX11-NEXT:    s_mov_b32 s36, 0
+-; GFX11-NEXT:    s_mov_b32 s6, -1
+-; GFX11-NEXT:    s_mov_b32 s54, exec_lo
++; GFX11-NEXT:    s_load_b32 s27, s[4:5], 0x24
++; GFX11-NEXT:    v_mov_b32_e32 v31, v0
++; GFX11-NEXT:    s_mov_b32 s12, s13
++; GFX11-NEXT:    s_mov_b64 s[10:11], s[6:7]
++; GFX11-NEXT:    s_mov_b64 s[6:7], s[2:3]
++; GFX11-NEXT:    s_mov_b32 s18, 0
++; GFX11-NEXT:    v_and_b32_e32 v0, 0x3ff, v31
++; GFX11-NEXT:    s_mov_b32 s2, -1
++; GFX11-NEXT:    s_mov_b32 s17, exec_lo
+ ; GFX11-NEXT:    s_mov_b32 s32, 0
+ ; GFX11-NEXT:    s_waitcnt lgkmcnt(0)
+-; GFX11-NEXT:    v_mul_lo_u32 v1, s64, v1
++; GFX11-NEXT:    v_mul_lo_u32 v0, s27, v0
+ ; GFX11-NEXT:    s_delay_alu instid0(VALU_DEP_1)
+-; GFX11-NEXT:    v_cmpx_eq_u32_e32 0, v1
++; GFX11-NEXT:    v_cmpx_eq_u32_e32 0, v0
+ ; GFX11-NEXT:    s_cbranch_execz .LBB2_11
+ ; GFX11-NEXT:  ; %bb.1: ; %bb14
+-; GFX11-NEXT:    s_load_b128 s[36:39], s[4:5], 0x2c
++; GFX11-NEXT:    s_load_b128 s[20:23], s[4:5], 0x2c
+ ; GFX11-NEXT:    s_waitcnt lgkmcnt(0)
+-; GFX11-NEXT:    s_bitcmp1_b32 s37, 0
+-; GFX11-NEXT:    s_cselect_b32 s55, -1, 0
+-; GFX11-NEXT:    s_bitcmp0_b32 s37, 0
+-; GFX11-NEXT:    s_mov_b32 s37, 0
++; GFX11-NEXT:    s_bitcmp1_b32 s21, 0
++; GFX11-NEXT:    s_cselect_b32 s26, -1, 0
++; GFX11-NEXT:    s_bitcmp0_b32 s21, 0
++; GFX11-NEXT:    s_mov_b32 s21, 0
+ ; GFX11-NEXT:    s_cbranch_scc0 .LBB2_3
+ ; GFX11-NEXT:  ; %bb.2: ; %bb15
+ ; GFX11-NEXT:    s_add_u32 s8, s4, 0x58
+ ; GFX11-NEXT:    s_addc_u32 s9, s5, 0
+-; GFX11-NEXT:    s_getpc_b64 s[6:7]
+-; GFX11-NEXT:    s_add_u32 s6, s6, f0@gotpcrel32@lo+4
+-; GFX11-NEXT:    s_addc_u32 s7, s7, f0@gotpcrel32@hi+12
+-; GFX11-NEXT:    v_mov_b32_e32 v31, v0
+-; GFX11-NEXT:    s_load_b64 s[16:17], s[6:7], 0x0
+-; GFX11-NEXT:    s_mov_b64 s[48:49], s[4:5]
++; GFX11-NEXT:    s_getpc_b64 s[2:3]
++; GFX11-NEXT:    s_add_u32 s2, s2, f0@gotpcrel32@lo+4
++; GFX11-NEXT:    s_addc_u32 s3, s3, f0@gotpcrel32@hi+12
++; GFX11-NEXT:    s_mov_b64 s[18:19], s[4:5]
++; GFX11-NEXT:    s_load_b64 s[2:3], s[2:3], 0x0
+ ; GFX11-NEXT:    s_mov_b64 s[4:5], s[0:1]
+-; GFX11-NEXT:    s_mov_b64 s[6:7], s[2:3]
+-; GFX11-NEXT:    s_mov_b64 s[10:11], s[34:35]
+-; GFX11-NEXT:    s_mov_b32 s12, s13
+-; GFX11-NEXT:    s_mov_b32 s65, s13
+ ; GFX11-NEXT:    s_mov_b32 s13, s14
+-; GFX11-NEXT:    s_mov_b32 s66, s14
++; GFX11-NEXT:    s_mov_b32 s28, s14
+ ; GFX11-NEXT:    s_mov_b32 s14, s15
+-; GFX11-NEXT:    s_mov_b64 s[50:51], s[2:3]
+-; GFX11-NEXT:    s_mov_b64 s[52:53], s[0:1]
+-; GFX11-NEXT:    s_mov_b32 s67, s15
+-; GFX11-NEXT:    v_mov_b32_e32 v41, v0
++; GFX11-NEXT:    s_mov_b64 s[24:25], s[0:1]
+ ; GFX11-NEXT:    s_waitcnt lgkmcnt(0)
+-; GFX11-NEXT:    s_swappc_b64 s[30:31], s[16:17]
+-; GFX11-NEXT:    s_delay_alu instid0(VALU_DEP_1)
+-; GFX11-NEXT:    v_mov_b32_e32 v0, v41
+-; GFX11-NEXT:    s_mov_b32 s13, s65
+-; GFX11-NEXT:    s_mov_b32 s14, s66
+-; GFX11-NEXT:    s_mov_b32 s15, s67
+-; GFX11-NEXT:    s_mov_b64 s[0:1], s[52:53]
+-; GFX11-NEXT:    s_mov_b64 s[4:5], s[48:49]
+-; GFX11-NEXT:    s_mov_b64 s[2:3], s[50:51]
+-; GFX11-NEXT:    s_mov_b32 s6, 0
++; GFX11-NEXT:    s_swappc_b64 s[30:31], s[2:3]
++; GFX11-NEXT:    s_mov_b32 s14, s28
++; GFX11-NEXT:    s_mov_b64 s[0:1], s[24:25]
++; GFX11-NEXT:    s_mov_b64 s[4:5], s[18:19]
++; GFX11-NEXT:    s_mov_b32 s2, 0
+ ; GFX11-NEXT:    s_mov_b32 s8, -1
+-; GFX11-NEXT:    s_and_b32 s6, s6, exec_lo
++; GFX11-NEXT:    s_and_b32 s2, s2, exec_lo
+ ; GFX11-NEXT:    s_cbranch_scc1 .LBB2_4
+ ; GFX11-NEXT:    s_branch .LBB2_10
+ ; GFX11-NEXT:  .LBB2_3:
+ ; GFX11-NEXT:    s_mov_b32 s8, 0
+-; GFX11-NEXT:    s_and_b32 s6, s6, exec_lo
++; GFX11-NEXT:    s_and_b32 s2, s2, exec_lo
+ ; GFX11-NEXT:    s_cbranch_scc0 .LBB2_10
+ ; GFX11-NEXT:  .LBB2_4: ; %bb16
+-; GFX11-NEXT:    s_load_b32 s6, s[4:5], 0x54
+-; GFX11-NEXT:    s_bitcmp1_b32 s39, 0
+-; GFX11-NEXT:    s_cselect_b32 s10, -1, 0
+-; GFX11-NEXT:    s_and_b32 s7, s39, 1
++; GFX11-NEXT:    s_load_b32 s2, s[4:5], 0x54
++; GFX11-NEXT:    s_bitcmp1_b32 s23, 0
++; GFX11-NEXT:    s_cselect_b32 s13, -1, 0
++; GFX11-NEXT:    s_and_b32 s3, s23, 1
+ ; GFX11-NEXT:    s_waitcnt lgkmcnt(0)
+-; GFX11-NEXT:    s_bitcmp1_b32 s6, 0
++; GFX11-NEXT:    s_bitcmp1_b32 s2, 0
+ ; GFX11-NEXT:    s_cselect_b32 s9, -1, 0
+-; GFX11-NEXT:    s_cmp_eq_u32 s7, 0
+-; GFX11-NEXT:    s_mov_b32 s7, -1
++; GFX11-NEXT:    s_cmp_eq_u32 s3, 0
++; GFX11-NEXT:    s_mov_b32 s3, -1
+ ; GFX11-NEXT:    s_cbranch_scc0 .LBB2_7
+ ; GFX11-NEXT:  ; %bb.5: ; %bb18.preheader
+-; GFX11-NEXT:    s_load_b128 s[16:19], s[4:5], 0x44
+-; GFX11-NEXT:    v_mov_b32_e32 v1, 0
+-; GFX11-NEXT:    s_mov_b32 s12, 0
+-; GFX11-NEXT:    s_mov_b32 s11, 0
++; GFX11-NEXT:    s_load_b128 s[28:31], s[4:5], 0x44
++; GFX11-NEXT:    v_mov_b32_e32 v0, 0
++; GFX11-NEXT:    s_mov_b32 s16, 0
+ ; GFX11-NEXT:    s_mov_b32 vcc_lo, exec_lo
+ ; GFX11-NEXT:    s_waitcnt lgkmcnt(0)
+-; GFX11-NEXT:    s_mul_hi_u32 s7, s17, s16
+-; GFX11-NEXT:    s_mul_i32 s6, s17, s16
++; GFX11-NEXT:    s_mul_hi_u32 s3, s29, s28
++; GFX11-NEXT:    s_mul_i32 s2, s29, s28
+ ; GFX11-NEXT:    s_delay_alu instid0(SALU_CYCLE_1) | instskip(SKIP_2) | instid1(SALU_CYCLE_1)
+-; GFX11-NEXT:    s_lshr_b64 s[6:7], s[6:7], 1
+-; GFX11-NEXT:    s_mov_b32 s7, 0
+-; GFX11-NEXT:    s_or_b32 s6, s6, 1
+-; GFX11-NEXT:    s_lshr_b32 s6, s6, s18
++; GFX11-NEXT:    s_lshr_b64 s[2:3], s[2:3], 1
++; GFX11-NEXT:    s_mov_b32 s3, 0
++; GFX11-NEXT:    s_or_b32 s2, s2, 1
++; GFX11-NEXT:    s_lshr_b32 s2, s2, s30
+ ; GFX11-NEXT:    s_delay_alu instid0(SALU_CYCLE_1) | instskip(NEXT) | instid1(SALU_CYCLE_1)
+-; GFX11-NEXT:    s_mul_i32 s6, s6, s38
+-; GFX11-NEXT:    s_mul_i32 s6, s6, s36
++; GFX11-NEXT:    s_mul_i32 s2, s2, s22
++; GFX11-NEXT:    s_mul_i32 s2, s2, s20
+ ; GFX11-NEXT:    s_delay_alu instid0(SALU_CYCLE_1) | instskip(NEXT) | instid1(SALU_CYCLE_1)
+-; GFX11-NEXT:    s_or_b32 s6, s64, s6
+-; GFX11-NEXT:    s_lshl_b64 s[16:17], s[6:7], 1
+-; GFX11-NEXT:    global_load_u16 v1, v1, s[16:17]
++; GFX11-NEXT:    s_or_b32 s2, s27, s2
++; GFX11-NEXT:    s_lshl_b64 s[18:19], s[2:3], 1
++; GFX11-NEXT:    global_load_u16 v0, v0, s[18:19]
++; GFX11-NEXT:    s_mov_b32 s18, 0
+ ; GFX11-NEXT:    s_waitcnt vmcnt(0)
+-; GFX11-NEXT:    v_readfirstlane_b32 s6, v1
+-; GFX11-NEXT:    s_cmp_eq_u32 s6, 0
+-; GFX11-NEXT:    s_cselect_b32 s6, -1, 0
++; GFX11-NEXT:    v_readfirstlane_b32 s2, v0
++; GFX11-NEXT:    s_cmp_eq_u32 s2, 0
++; GFX11-NEXT:    s_cselect_b32 s2, -1, 0
+ ; GFX11-NEXT:    .p2align 6
+ ; GFX11-NEXT:  .LBB2_6: ; %bb18
+ ; GFX11-NEXT:    ; =>This Inner Loop Header: Depth=1
+-; GFX11-NEXT:    s_and_b32 s12, 0xffff, s12
+-; GFX11-NEXT:    s_cselect_b32 s12, -1, 0
++; GFX11-NEXT:    s_and_b32 s18, 0xffff, s18
++; GFX11-NEXT:    s_cselect_b32 s18, -1, 0
+ ; GFX11-NEXT:    s_delay_alu instid0(SALU_CYCLE_1)
+-; GFX11-NEXT:    s_and_b32 s16, s12, exec_lo
+-; GFX11-NEXT:    s_cselect_b32 s16, 1, 0
+-; GFX11-NEXT:    s_and_b32 s12, s9, s12
+-; GFX11-NEXT:    s_and_b32 s17, s55, exec_lo
+-; GFX11-NEXT:    s_cselect_b32 s17, 1, 0
+-; GFX11-NEXT:    s_and_b32 s12, s12, exec_lo
+-; GFX11-NEXT:    s_cselect_b32 s12, s16, s17
++; GFX11-NEXT:    s_and_b32 s19, s18, exec_lo
++; GFX11-NEXT:    s_cselect_b32 s19, 1, 0
++; GFX11-NEXT:    s_and_b32 s18, s9, s18
++; GFX11-NEXT:    s_and_b32 s20, s26, exec_lo
++; GFX11-NEXT:    s_cselect_b32 s20, 1, 0
++; GFX11-NEXT:    s_and_b32 s18, s18, exec_lo
++; GFX11-NEXT:    s_cselect_b32 s18, s19, s20
+ ; GFX11-NEXT:    s_delay_alu instid0(SALU_CYCLE_1)
+-; GFX11-NEXT:    s_and_b32 s12, s12, 1
+-; GFX11-NEXT:    s_and_b32 s16, 0xffff, s11
+-; GFX11-NEXT:    s_cselect_b32 s16, 1, 0
+-; GFX11-NEXT:    s_and_b32 s17, s6, exec_lo
+-; GFX11-NEXT:    s_cselect_b32 s17, 1, 0
+-; GFX11-NEXT:    s_and_b32 s18, s10, exec_lo
+-; GFX11-NEXT:    s_cselect_b32 s16, s16, s17
++; GFX11-NEXT:    s_and_b32 s18, s18, 1
++; GFX11-NEXT:    s_and_b32 s19, 0xffff, s16
++; GFX11-NEXT:    s_cselect_b32 s19, 1, 0
++; GFX11-NEXT:    s_and_b32 s20, s2, exec_lo
++; GFX11-NEXT:    s_cselect_b32 s20, 1, 0
++; GFX11-NEXT:    s_and_b32 s22, s13, exec_lo
++; GFX11-NEXT:    s_cselect_b32 s19, s19, s20
+ ; GFX11-NEXT:    s_delay_alu instid0(SALU_CYCLE_1) | instskip(NEXT) | instid1(SALU_CYCLE_1)
+-; GFX11-NEXT:    s_bfe_i32 s16, s16, 0x10000
+-; GFX11-NEXT:    s_and_b32 s16, s16, 0x100
++; GFX11-NEXT:    s_bfe_i32 s19, s19, 0x10000
++; GFX11-NEXT:    s_and_b32 s19, s19, 0x100
+ ; GFX11-NEXT:    s_delay_alu instid0(SALU_CYCLE_1)
+-; GFX11-NEXT:    s_or_b32 s11, s16, s11
++; GFX11-NEXT:    s_or_b32 s16, s19, s16
+ ; GFX11-NEXT:    s_cbranch_vccnz .LBB2_6
+ ; GFX11-NEXT:  .LBB2_7: ; %Flow9
+-; GFX11-NEXT:    s_and_b32 vcc_lo, exec_lo, s7
++; GFX11-NEXT:    s_and_b32 vcc_lo, exec_lo, s3
+ ; GFX11-NEXT:    s_cbranch_vccz .LBB2_10
+ ; GFX11-NEXT:  .LBB2_8: ; %bb17
+ ; GFX11-NEXT:    ; =>This Inner Loop Header: Depth=1
+ ; GFX11-NEXT:    s_and_b32 vcc_lo, exec_lo, s9
+ ; GFX11-NEXT:    s_cbranch_vccnz .LBB2_8
+ ; GFX11-NEXT:  ; %bb.9:
+-; GFX11-NEXT:    s_mov_b32 s37, -1
++; GFX11-NEXT:    s_mov_b32 s21, -1
+ ; GFX11-NEXT:  .LBB2_10: ; %Flow8
+-; GFX11-NEXT:    s_and_b32 s36, s8, exec_lo
+-; GFX11-NEXT:    s_or_not1_b32 s6, s37, exec_lo
++; GFX11-NEXT:    s_and_b32 s18, s8, exec_lo
++; GFX11-NEXT:    s_or_not1_b32 s2, s21, exec_lo
+ ; GFX11-NEXT:  .LBB2_11: ; %Flow
+-; GFX11-NEXT:    s_or_b32 exec_lo, exec_lo, s54
+-; GFX11-NEXT:    s_and_saveexec_b32 s37, s6
++; GFX11-NEXT:    s_or_b32 exec_lo, exec_lo, s17
++; GFX11-NEXT:    s_and_saveexec_b32 s17, s2
+ ; GFX11-NEXT:    s_cbranch_execz .LBB2_13
+ ; GFX11-NEXT:  ; %bb.12: ; %bb43
+ ; GFX11-NEXT:    s_add_u32 s8, s4, 0x58
+ ; GFX11-NEXT:    s_addc_u32 s9, s5, 0
+-; GFX11-NEXT:    s_getpc_b64 s[4:5]
+-; GFX11-NEXT:    s_add_u32 s4, s4, f0@gotpcrel32@lo+4
+-; GFX11-NEXT:    s_addc_u32 s5, s5, f0@gotpcrel32@hi+12
+-; GFX11-NEXT:    v_mov_b32_e32 v31, v0
+-; GFX11-NEXT:    s_load_b64 s[16:17], s[4:5], 0x0
++; GFX11-NEXT:    s_getpc_b64 s[2:3]
++; GFX11-NEXT:    s_add_u32 s2, s2, f0@gotpcrel32@lo+4
++; GFX11-NEXT:    s_addc_u32 s3, s3, f0@gotpcrel32@hi+12
+ ; GFX11-NEXT:    s_mov_b64 s[4:5], s[0:1]
+-; GFX11-NEXT:    s_mov_b64 s[6:7], s[2:3]
+-; GFX11-NEXT:    s_mov_b64 s[10:11], s[34:35]
+-; GFX11-NEXT:    s_mov_b32 s12, s13
++; GFX11-NEXT:    s_load_b64 s[2:3], s[2:3], 0x0
+ ; GFX11-NEXT:    s_mov_b32 s13, s14
+ ; GFX11-NEXT:    s_mov_b32 s14, s15
+ ; GFX11-NEXT:    s_waitcnt lgkmcnt(0)
+-; GFX11-NEXT:    s_swappc_b64 s[30:31], s[16:17]
+-; GFX11-NEXT:    s_or_b32 s36, s36, exec_lo
++; GFX11-NEXT:    s_swappc_b64 s[30:31], s[2:3]
++; GFX11-NEXT:    s_or_b32 s18, s18, exec_lo
+ ; GFX11-NEXT:  .LBB2_13: ; %Flow11
+-; GFX11-NEXT:    s_or_b32 exec_lo, exec_lo, s37
+-; GFX11-NEXT:    s_and_saveexec_b32 s0, s36
++; GFX11-NEXT:    s_or_b32 exec_lo, exec_lo, s17
++; GFX11-NEXT:    s_and_saveexec_b32 s0, s18
+ ; GFX11-NEXT:  ; %bb.14: ; %UnifiedUnreachableBlock
+ ; GFX11-NEXT:    ; divergent unreachable
+ ; GFX11-NEXT:  ; %bb.15: ; %UnifiedReturnBlock
 diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/RISCV/rvv/greedy-compact-slot-indexes-spill-slot.ll b/llvm/test/CodeGen/RISCV/rvv/greedy-compact-slot-indexes-spill-slot.ll
 --- a/llvm/test/CodeGen/RISCV/rvv/greedy-compact-slot-indexes-spill-slot.ll
 +++ b/llvm/test/CodeGen/RISCV/rvv/greedy-compact-slot-indexes-spill-slot.ll
@@ -980,112 +1332,262 @@ diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/RISCV/rvv/greedy-compact-slot-
  
  ; %t (two vector registers) and %b (one vector register) are both spilled, and
  ; %b is spilled while %t is still waiting for its reload, so they must get
-diff -ruN --strip-trailing-cr a/llvm/test/Transforms/DeadArgElim/captures-ret.ll b/llvm/test/Transforms/DeadArgElim/captures-ret.ll
---- a/llvm/test/Transforms/DeadArgElim/captures-ret.ll
-+++ b/llvm/test/Transforms/DeadArgElim/captures-ret.ll
-@@ -1,38 +0,0 @@
--; NOTE: Assertions have been autogenerated by utils/update_test_checks.py UTC_ARGS: --version 6
--; RUN: opt -S -passes=deadargelim < %s | FileCheck %s
+diff -ruN --strip-trailing-cr a/llvm/test/LTO/AArch64/link-branch-target-enforcement.ll b/llvm/test/LTO/AArch64/link-branch-target-enforcement.ll
+--- a/llvm/test/LTO/AArch64/link-branch-target-enforcement.ll
++++ b/llvm/test/LTO/AArch64/link-branch-target-enforcement.ll
+@@ -18,7 +18,7 @@
+ 
+ define i32 @main() "sign-return-address"="non-leaf" "sign-return-address-key"="a_key" {
+ entry:
+-  %add = notail call i32 @foo_on()
++  %add = call i32 @foo_on()
+   ret i32 %add
+ }
+ 
+diff -ruN --strip-trailing-cr a/llvm/test/Other/new-pm-O0-defaults.ll b/llvm/test/Other/new-pm-O0-defaults.ll
+--- a/llvm/test/Other/new-pm-O0-defaults.ll
++++ b/llvm/test/Other/new-pm-O0-defaults.ll
+@@ -9,9 +9,6 @@
+ 
+ ; RUN: opt -disable-verify -verify-analysis-invalidation=0 -debug-pass-manager \
+ ; RUN:     -passes='default<O0>' -S %s 2>&1 \
+-; RUN:     | FileCheck %s --check-prefixes=CHECK,CHECK-DEFAULT,CHECK-CORO,CHECK-ALLOCTOKEN
+-; RUN: opt -disable-verify -verify-analysis-invalidation=0 -debug-pass-manager -enable-merge-functions \
+-; RUN:     -passes='default<O0>' -S %s 2>&1 \
+ ; RUN:     | FileCheck %s --check-prefixes=CHECK,CHECK-DEFAULT,CHECK-CORO,CHECK-ALLOCTOKEN
+ ; RUN: opt -disable-verify -verify-analysis-invalidation=0 -debug-pass-manager -enable-matrix \
+ ; RUN:     -passes='default<O0>' -S %s 2>&1 \
+diff -ruN --strip-trailing-cr a/llvm/test/ThinLTO/X86/devirt2.ll b/llvm/test/ThinLTO/X86/devirt2.ll
+--- a/llvm/test/ThinLTO/X86/devirt2.ll
++++ b/llvm/test/ThinLTO/X86/devirt2.ll
+@@ -202,7 +202,7 @@
+ ; CHECK-IR1-LABEL: ret i32
+ ; CHECK-IR1-LABEL: }
+ 
+-; CHECK-IR2: define i32 @test2
++; CHECK-IR2: define noundef i32 @test2
+ ; CHECK-IR2-NEXT: entry:
+ ; Check that the call was devirtualized. Ignore extra character before
+ ; symbol name which would happen if it was promoted during module
+diff -ruN --strip-trailing-cr a/llvm/test/ThinLTO/X86/devirt_external_comdat_same_guid.ll b/llvm/test/ThinLTO/X86/devirt_external_comdat_same_guid.ll
+--- a/llvm/test/ThinLTO/X86/devirt_external_comdat_same_guid.ll
++++ b/llvm/test/ThinLTO/X86/devirt_external_comdat_same_guid.ll
+@@ -55,7 +55,7 @@
+   ret i32 0
+ }
+ 
+-; CHECK-IR1: define i32 @test(
++; CHECK-IR1: define noundef i32 @test(
+ define i32 @test(ptr %obj, i32 %a) {
+ entry:
+   %vtable = load ptr, ptr %obj
+diff -ruN --strip-trailing-cr a/llvm/test/ThinLTO/X86/devirt_promote.ll b/llvm/test/ThinLTO/X86/devirt_promote.ll
+--- a/llvm/test/ThinLTO/X86/devirt_promote.ll
++++ b/llvm/test/ThinLTO/X86/devirt_promote.ll
+@@ -63,7 +63,7 @@
+ ; CHECK-IR1-LABEL: ret i32
+ ; CHECK-IR1-LABEL: }
+ 
+-; CHECK-IR2: define i32 @test2
++; CHECK-IR2: define noundef i32 @test2
+ ; Check that the call was devirtualized.
+ ; CHECK-IR2:   %call4 = tail call i32 @_ZN1A1nEi
+ 
+diff -ruN --strip-trailing-cr a/llvm/test/ThinLTO/X86/devirt_promote_legacy.ll b/llvm/test/ThinLTO/X86/devirt_promote_legacy.ll
+--- a/llvm/test/ThinLTO/X86/devirt_promote_legacy.ll
++++ b/llvm/test/ThinLTO/X86/devirt_promote_legacy.ll
+@@ -45,7 +45,7 @@
+ ; CHECK-IR1-LABEL: ret i32
+ ; CHECK-IR1-LABEL: }
+ 
+-; CHECK-IR2: define i32 @test2
++; CHECK-IR2: define noundef i32 @test2
+ ; Check that the call was devirtualized.
+ ; CHECK-IR2: = tail call i32 @_ZN1A1nEi
+ 
+diff -ruN --strip-trailing-cr a/llvm/test/Transforms/Attributor/nonnull.ll b/llvm/test/Transforms/Attributor/nonnull.ll
+--- a/llvm/test/Transforms/Attributor/nonnull.ll
++++ b/llvm/test/Transforms/Attributor/nonnull.ll
+@@ -1057,7 +1057,7 @@
+ ;
+ ; CHECK: Function Attrs: noinline optnone
+ ; CHECK-LABEL: define {{[^@]+}}@optnone
+-; CHECK-SAME: (ptr dereferenceable(4) [[A:%.*]]) #[[ATTR12:[0-9]+]] {
++; CHECK-SAME: (ptr noundef nonnull dereferenceable(4) [[A:%.*]]) #[[ATTR12:[0-9]+]] {
+ ; CHECK-NEXT:    call void @use_i32_ptr(ptr nofree noundef nonnull captures(none) [[A]])
+ ; CHECK-NEXT:    ret void
+ ;
+diff -ruN --strip-trailing-cr a/llvm/test/Transforms/FunctionAttrs/nonnull.ll b/llvm/test/Transforms/FunctionAttrs/nonnull.ll
+--- a/llvm/test/Transforms/FunctionAttrs/nonnull.ll
++++ b/llvm/test/Transforms/FunctionAttrs/nonnull.ll
+@@ -1090,10 +1090,15 @@
+ }
+ ; Avoid nonnull as we do not touch optnone
+ define internal void @optnone(ptr dereferenceable(4) %a) optnone noinline {
+-; COMMON-LABEL: define internal void @optnone(
+-; COMMON-SAME: ptr dereferenceable(4) [[A:%.*]]) #[[ATTR12:[0-9]+]] {
+-; COMMON-NEXT:    call void @use_i32_ptr(ptr [[A]])
+-; COMMON-NEXT:    ret void
++; FNATTRS-LABEL: define internal void @optnone(
++; FNATTRS-SAME: ptr dereferenceable(4) [[A:%.*]]) #[[ATTR12:[0-9]+]] {
++; FNATTRS-NEXT:    call void @use_i32_ptr(ptr [[A]])
++; FNATTRS-NEXT:    ret void
++;
++; ATTRIBUTOR-LABEL: define internal void @optnone(
++; ATTRIBUTOR-SAME: ptr nonnull dereferenceable(4) [[A:%.*]]) #[[ATTR12:[0-9]+]] {
++; ATTRIBUTOR-NEXT:    call void @use_i32_ptr(ptr [[A]])
++; ATTRIBUTOR-NEXT:    ret void
+ ;
+   call void @use_i32_ptr(ptr %a)
+   ret void
+diff -ruN --strip-trailing-cr a/llvm/test/Transforms/MergeFunc/cfi-thunk-merging.ll b/llvm/test/Transforms/MergeFunc/cfi-thunk-merging.ll
+--- a/llvm/test/Transforms/MergeFunc/cfi-thunk-merging.ll
++++ b/llvm/test/Transforms/MergeFunc/cfi-thunk-merging.ll
+@@ -8,7 +8,7 @@
+ 
+ @0 = private unnamed_addr constant { i16, i16, [12 x i8] } { i16 -1, i16 0, [12 x i8] c"'int (int)'\00" }
+ 
+-; Function Attrs: noinline nounwind
++; Function Attrs: noinline nounwind optnone
+ define dso_local i32 @f(i32 noundef %arg) #0 !type !3 !type !4 {
+ entry:
+   %arg.addr = alloca i32, align 4
+@@ -31,7 +31,7 @@
+   ret i32 %add
+ }
+ 
+-; Function Attrs: noinline nounwind
++; Function Attrs: noinline nounwind optnone
+ define dso_local i32 @f_thunk(i32 noundef %arg) #0 !type !3 !type !4 {
+ entry:
+   %arg.addr = alloca i32, align 4
+@@ -54,7 +54,7 @@
+   ret i32 %add
+ }
+ 
+-; Function Attrs: noinline nounwind
++; Function Attrs: noinline nounwind optnone
+ define dso_local i32 @g(i32 noundef %b) #0 !type !3 !type !4 {
+ entry:
+   %b.addr = alloca i32, align 4
+@@ -85,7 +85,7 @@
+ ; Function Attrs: cold noreturn nounwind
+ declare void @llvm.ubsantrap(i8 immarg) #2
+ 
+-attributes #0 = { noinline nounwind "min-legal-vector-width"="0" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "target-features"="+cx8,+mmx,+sse,+sse2,+x87" }
++attributes #0 = { noinline nounwind optnone "min-legal-vector-width"="0" "no-trapping-math"="true" "stack-protector-buffer-size"="8" "target-features"="+cx8,+mmx,+sse,+sse2,+x87" }
+ attributes #1 = { nocallback nofree nosync nounwind speculatable willreturn memory(none) }
+ attributes #2 = { cold noreturn nounwind }
+ attributes #3 = { noreturn nounwind }
+diff -ruN --strip-trailing-cr a/llvm/test/Transforms/MergeFunc/noipa.ll b/llvm/test/Transforms/MergeFunc/noipa.ll
+--- a/llvm/test/Transforms/MergeFunc/noipa.ll
++++ b/llvm/test/Transforms/MergeFunc/noipa.ll
+@@ -1,9 +1,9 @@
+ ; RUN: opt -passes=mergefunc -S < %s | FileCheck %s
+ 
+-; MergeFunctions merging a `noipa` or `optnone` function with an identical one.
+-; If `noipa` (and `optnone` implying `noipa`) is working, MergeFunctions should
+-; NOT merge @foo_noipa/@baz_noipa or @foo_optnone/@baz_optnone, because it
+-; inspects the function definitions.
++; MergeFunctions merging a `noipa` function with an identical one.
++; If `noipa` is working, MergeFunctions should NOT merge
++; @foo_noipa into @baz_noipa (or vice versa), because it inspects
++; the function definitions.
+ 
+ ; CHECK-NOT: define internal i32 @foo(
+ define internal i32 @foo(i32 %x, i32 %y) noinline {
+@@ -36,22 +36,6 @@
+   %sub = sub i32 %mul, %y
+   ret i32 %sub
+ }
 -
--; If a dead pointer return value is removed, arguments annotated with captures(ret: ...)
--; cannot be captured through the return value any longer. Ensure such return-only components
--; are dropped from the attribute as well.
--
--define internal ptr @capture_ret_only(ptr captures(ret: address, provenance) %p) {
--; CHECK-LABEL: define internal void @capture_ret_only(
--; CHECK-SAME: ptr captures(none) [[P:%.*]]) {
--; CHECK-NEXT:    store i64 0, ptr [[P]], align 4
--; CHECK-NEXT:    ret void
--;
--  store i64 0, ptr %p
--  ret ptr %p
+-; CHECK: define internal i32 @foo_optnone(
+-define internal i32 @foo_optnone(i32 %x, i32 %y) optnone noinline {
+-  %sum = add i32 %x, %y
+-  %mul = mul i32 %sum, %x
+-  %sub = sub i32 %mul, %y
+-  ret i32 %sub
 -}
 -
--define internal ptr @capture_ret_and_other(ptr captures(address_is_null, ret: address, provenance) %p) {
--; CHECK-LABEL: define internal void @capture_ret_and_other(
--; CHECK-SAME: ptr captures(address_is_null) [[P:%.*]]) {
--; CHECK-NEXT:    store i64 0, ptr [[P]], align 4
--; CHECK-NEXT:    ret void
--;
--  store i64 0, ptr %p
--  ret ptr %p
+-; CHECK: define internal i32 @baz_optnone(
+-define internal i32 @baz_optnone(i32 %x, i32 %y) optnone noinline {
+-  %sum = add i32 %x, %y
+-  %mul = mul i32 %sum, %x
+-  %sub = sub i32 %mul, %y
+-  ret i32 %sub
 -}
+ 
+ define i32 @bar() {
+   ; CHECK: call i32 @baz(
+@@ -62,14 +46,8 @@
+   %r3 = call i32 @foo_noipa(i32 1, i32 2)
+   ; CHECK: call i32 @baz_noipa(
+   %r4 = call i32 @baz_noipa(i32 3, i32 4)
+-  ; CHECK: call i32 @foo_optnone(
+-  %r5 = call i32 @foo_optnone(i32 1, i32 2)
+-  ; CHECK: call i32 @baz_optnone(
+-  %r6 = call i32 @baz_optnone(i32 3, i32 4)
+   %res1 = add i32 %r1, %r2
+   %res2 = add i32 %r3, %r4
+-  %res3 = add i32 %r5, %r6
+-  %res4 = add i32 %res1, %res2
+-  %res5 = add i32 %res4, %res3
+-  ret i32 %res5
++  %res3 = add i32 %res1, %res2
++  ret i32 %res3
+ }
+diff -ruN --strip-trailing-cr a/llvm/test/Transforms/SCCP/noipa.ll b/llvm/test/Transforms/SCCP/noipa.ll
+--- a/llvm/test/Transforms/SCCP/noipa.ll
++++ b/llvm/test/Transforms/SCCP/noipa.ll
+@@ -15,21 +15,11 @@
+ define internal i32 @foo_noipa(i32 %x) noipa noinline {
+   ret i32 %x
+ }
 -
--define void @caller(ptr %p) {
--; CHECK-LABEL: define void @caller(
--; CHECK-SAME: ptr [[P:%.*]]) {
--; CHECK-NEXT:    call void @capture_ret_only(ptr captures(none) [[P]])
--; CHECK-NEXT:    call void @capture_ret_and_other(ptr captures(address_is_null) [[P]])
--; CHECK-NEXT:    ret void
--;
--  call ptr @capture_ret_only(ptr captures(ret: address, provenance) %p)
--  call ptr @capture_ret_and_other(ptr captures(address_is_null, ret: address, provenance) %p)
--  ret void
+-; optnone implies noipa.
+-; CHECK:      define internal i32 @foo_optnone(i32 %x)
+-; CHECK-NEXT:   ret i32 %x
+-define internal i32 @foo_optnone(i32 %x) optnone noinline {
+-  ret i32 %x
 -}
-diff -ruN --strip-trailing-cr a/llvm/test/Transforms/InstCombine/call-cast-captures-ret.ll b/llvm/test/Transforms/InstCombine/call-cast-captures-ret.ll
---- a/llvm/test/Transforms/InstCombine/call-cast-captures-ret.ll
-+++ b/llvm/test/Transforms/InstCombine/call-cast-captures-ret.ll
-@@ -1,20 +0,0 @@
--; NOTE: Assertions have been autogenerated by utils/update_test_checks.py UTC_ARGS: --version 6
--; RUN: opt < %s -passes=instcombine -S | FileCheck %s
+ 
+ define i32 @bar() {
+   %r = call i32 @foo(i32 42)
+   %s = call i32 @foo_noipa(i32 42)
+-  %t = call i32 @foo_optnone(i32 42)
+   ; CHECK: %res = add i32 42, %s
+   %res = add i32 %r, %s
+-  ; CHECK: %res2 = add i32 %res, %t
+-  %res2 = add i32 %res, %t
+-  ret i32 %res2
++  ret i32 %res
+ }
+diff -ruN --strip-trailing-cr a/llvm/unittests/IR/FunctionTest.cpp b/llvm/unittests/IR/FunctionTest.cpp
+--- a/llvm/unittests/IR/FunctionTest.cpp
++++ b/llvm/unittests/IR/FunctionTest.cpp
+@@ -723,22 +723,5 @@
+   EXPECT_TRUE(M->getFunction("bar")->isInterposable());
+   EXPECT_FALSE(M->getFunction("bar")->isDefinitionExact());
+ }
 -
--define void @callee_void(ptr %p) {
--; CHECK-LABEL: define void @callee_void(
--; CHECK-SAME: ptr [[P:%.*]]) {
--; CHECK-NEXT:    ret void
--;
--  ret void
+-TEST(FunctionTest, OptNoneImpliesNoIPA) {
+-  LLVMContext Ctx;
+-  std::unique_ptr<Module> M = parseIR(Ctx, R"(
+-    define void @foo() { bb1: ret void }
+-    define void @bar() #0 { bb1: ret void }
+-    attributes #0 = { noinline optnone }
+-  )");
+-  Function *Foo = M->getFunction("foo");
+-  Function *Bar = M->getFunction("bar");
+-  EXPECT_FALSE(Foo->isNoIPA());
+-  EXPECT_TRUE(Bar->isNoIPA());
+-  EXPECT_TRUE(Bar->isInterposable());
+-  EXPECT_FALSE(Bar->isInterposable(/*CheckNoIPA=*/false));
+-  EXPECT_FALSE(Bar->isDefinitionExact());
+-  EXPECT_FALSE(Bar->canChangeSignature());
 -}
--
--define void @caller_void(ptr %p) {
--; CHECK-LABEL: define void @caller_void(
--; CHECK-SAME: ptr [[P:%.*]]) {
--; CHECK-NEXT:    call void @callee_void(ptr captures(none) [[P]])
--; CHECK-NEXT:    ret void
--;
--  %r = call ptr @callee_void(ptr captures(ret: address, provenance) %p)
--  ret void
--}
-diff -ruN --strip-trailing-cr a/llvm/test/Transforms/PGOProfile/indirect-call-promotion-captures-ret.ll b/llvm/test/Transforms/PGOProfile/indirect-call-promotion-captures-ret.ll
---- a/llvm/test/Transforms/PGOProfile/indirect-call-promotion-captures-ret.ll
-+++ b/llvm/test/Transforms/PGOProfile/indirect-call-promotion-captures-ret.ll
-@@ -1,14 +0,0 @@
--; RUN: opt < %s -S -passes=pgo-icall-prom -pass-remarks-missed=pgo-icall-prom 2>&1 | FileCheck %s
--
--; CHECK: remark: <unknown>:0:0: Cannot promote indirect call to target (count=1600): captures(ret: ...) with non-pointer return type
--
--define i64 @target(ptr %p) {
--  ret i64 0
--}
--
--define ptr @caller(ptr %fp, ptr %p) {
--  %r = call ptr %fp(ptr captures(ret: address, provenance) %p), !prof !0
--  ret ptr %r
--}
--
--!0 = !{!"VP", i32 0, i64 1600, i64 -2747246343000183230, i64 1600}
-diff -ruN --strip-trailing-cr a/llvm/test/Verifier/captures-ret.ll b/llvm/test/Verifier/captures-ret.ll
---- a/llvm/test/Verifier/captures-ret.ll
-+++ b/llvm/test/Verifier/captures-ret.ll
-@@ -1,18 +0,0 @@
--; RUN: not opt -passes=verify < %s 2>&1 | FileCheck %s
--
--; Ensure that a pointer return type is required when capturing through the return value.
--
--; CHECK-NOT: ptr @valid_ret_ty
--declare ptr @valid_ret_ty(ptr captures(ret: address, provenance))
--
--; CHECK: Attribute 'captures(ret: ...)' requires a pointer return type
--; CHECK-NEXT: ptr @invalid_void
--declare void @invalid_void(ptr captures(ret: address, provenance))
--
--; CHECK: Attribute 'captures(ret: ...)' requires a pointer return type
--; CHECK-NEXT: ptr @invalid_struct
--declare { ptr, i64 } @invalid_struct(ptr captures(ret: address))
--
--; CHECK: Attribute 'captures(ret: ...)' requires a pointer return type
--; CHECK-NEXT: ptr @invalid_vector
--declare <2 x ptr> @invalid_vector(ptr captures(address_is_null, ret: address, provenance))
+ 
+ } // end namespace
 diff -ruN --strip-trailing-cr a/mlir/docs/OwnershipBasedBufferDeallocation.md b/mlir/docs/OwnershipBasedBufferDeallocation.md
 --- a/mlir/docs/OwnershipBasedBufferDeallocation.md
 +++ b/mlir/docs/OwnershipBasedBufferDeallocation.md

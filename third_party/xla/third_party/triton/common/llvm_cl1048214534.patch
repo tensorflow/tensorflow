@@ -1,0 +1,42 @@
+--- a/test/Conversion/warp_specialize_to_llvm.mlir
++++ b/test/Conversion/warp_specialize_to_llvm.mlir
+@@ -439,8 +439,7 @@
+   // AMD-NEXT: rocdl.barrier
+ 
+   // CHECK: [[PAYLOAD]]:
+-  // CHECK-NEXT: [[ARG0_PTR:%.*]] = llvm.getelementptr [[SMEM_ADDR]][0, 0] : (!llvm.ptr<3>) -> !llvm.ptr<3>, !llvm.struct<packed (i32, i64)>
+-  // CHECK-NEXT: [[ARG0:%.*]] = llvm.load [[ARG0_PTR]] <alignment = 1>
++  // CHECK-NEXT: [[ARG0:%.*]] = llvm.load [[SMEM_ADDR]] <alignment = 1>
+   // CHECK-NEXT: [[ARG1_PTR:%.*]] = llvm.getelementptr [[SMEM_ADDR]][0, 1] : (!llvm.ptr<3>) -> !llvm.ptr<3>, !llvm.struct<packed (i32, i64)>
+   // CHECK-NEXT: [[ARG1:%.*]] = llvm.load [[ARG1_PTR]] <alignment = 1>
+   // CHECK-NEXT: nvvm.barrier id = [[C1]] aligned = false
+@@ -452,16 +451,14 @@
+ 
+   // CHECK: [[DEFAULT]]:
+   // CHECK: [[INS:%.*]]:2 = "produce"()
+-  // CHECK: [[ARG0_PTR:%.*]] = llvm.getelementptr [[SMEM_ADDR]][0, 0] : (!llvm.ptr<3>) -> !llvm.ptr<3>, !llvm.struct<packed (i32, i64)>
+-  // CHECK-NEXT: llvm.store [[INS]]#0, [[ARG0_PTR]] <alignment = 1>
++  // CHECK: llvm.store [[INS]]#0, [[SMEM_ADDR]] <alignment = 1>
+   // CHECK-NEXT: [[ARG1_PTR:%.*]] = llvm.getelementptr [[SMEM_ADDR]][0, 1] : (!llvm.ptr<3>) -> !llvm.ptr<3>, !llvm.struct<packed (i32, i64)>
+   // CHECK-NEXT: llvm.store [[INS]]#1, [[ARG1_PTR]] <alignment = 1>
+   // CHECK-NEXT: nvvm.barrier id = [[C1]] aligned = false
+   // CHECK-NEXT: nvvm.barrier id = [[C1]] aligned = false
+ 
+   // AMD: [[PAYLOAD]]:
+-  // AMD-NEXT: [[ARG0_PTR:%.*]] = llvm.getelementptr [[SMEM_ADDR]][0, 0] : (!llvm.ptr<3>) -> !llvm.ptr<3>, !llvm.struct<packed (i32, i64)>
+-  // AMD-NEXT: [[ARG0:%.*]] = llvm.load [[ARG0_PTR]] <alignment = 1>
++  // AMD-NEXT: [[ARG0:%.*]] = llvm.load [[SMEM_ADDR]] <alignment = 1>
+   // AMD-NEXT: [[ARG1_PTR:%.*]] = llvm.getelementptr [[SMEM_ADDR]][0, 1] : (!llvm.ptr<3>) -> !llvm.ptr<3>, !llvm.struct<packed (i32, i64)>
+   // AMD-NEXT: [[ARG1:%.*]] = llvm.load [[ARG1_PTR]] <alignment = 1>
+   // AMD-NEXT: rocdl.barrier
+@@ -473,8 +470,7 @@
+ 
+   // AMD: [[DEFAULT]]:
+   // AMD: [[INS:%.*]]:2 = "produce"()
+-  // AMD: [[ARG0_PTR:%.*]] = llvm.getelementptr [[SMEM_ADDR]][0, 0] : (!llvm.ptr<3>) -> !llvm.ptr<3>, !llvm.struct<packed (i32, i64)>
+-  // AMD-NEXT: llvm.store [[INS]]#0, [[ARG0_PTR]] <alignment = 1>
++  // AMD: llvm.store [[INS]]#0, [[SMEM_ADDR]] <alignment = 1>
+   // AMD-NEXT: [[ARG1_PTR:%.*]] = llvm.getelementptr [[SMEM_ADDR]][0, 1] : (!llvm.ptr<3>) -> !llvm.ptr<3>, !llvm.struct<packed (i32, i64)>
+   // AMD-NEXT: llvm.store [[INS]]#1, [[ARG1_PTR]] <alignment = 1>
+   // AMD-NEXT: rocdl.barrier
+
