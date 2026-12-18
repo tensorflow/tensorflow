@@ -249,6 +249,12 @@ using Token = BufferR0<PrimitiveType::TOKEN>;  // NOLINT
 namespace internal {
 
 template <PrimitiveType dtype, size_t rank>
+ABSL_ATTRIBUTE_ALWAYS_INLINE bool IsaBuffer(XLA_FFI_Buffer* buf) {
+  return PrimitiveType(buf->dtype) == dtype &&
+         (rank == kDynamicRank || buf->rank == rank);
+}
+
+template <PrimitiveType dtype, size_t rank>
 ABSL_ATTRIBUTE_ALWAYS_INLINE std::optional<Buffer<dtype, rank>> DecodeBuffer(
     XLA_FFI_Buffer* buf, DiagnosticEngine& diagnostic) {
   if (auto buf_dtype = PrimitiveType(buf->dtype);
@@ -423,6 +429,11 @@ struct RetBinding<Result<Buffer<dtype, rank>>> {
 template <>
 struct ArgDecoding<AnyBuffer> {
   ABSL_ATTRIBUTE_ALWAYS_INLINE
+  static bool Isa(XLA_FFI_ArgType type, void* arg) {
+    return type == XLA_FFI_ArgType_BUFFER;
+  }
+
+  ABSL_ATTRIBUTE_ALWAYS_INLINE
   static std::optional<AnyBuffer> Decode(XLA_FFI_ArgType type, void* arg,
                                          DiagnosticEngine& diagnostic) {
     if (ABSL_PREDICT_FALSE(type != XLA_FFI_ArgType_BUFFER)) {
@@ -436,6 +447,13 @@ struct ArgDecoding<AnyBuffer> {
 
 template <PrimitiveType dtype, size_t rank>
 struct ArgDecoding<Buffer<dtype, rank>> {
+  ABSL_ATTRIBUTE_ALWAYS_INLINE
+  static bool Isa(XLA_FFI_ArgType type, void* arg) {
+    return type == XLA_FFI_ArgType_BUFFER &&
+           internal::IsaBuffer<dtype, rank>(
+               reinterpret_cast<XLA_FFI_Buffer*>(arg));
+  }
+
   ABSL_ATTRIBUTE_ALWAYS_INLINE
   static std::optional<Buffer<dtype, rank>> Decode(
       XLA_FFI_ArgType type, void* arg, DiagnosticEngine& diagnostic) {
@@ -491,6 +509,11 @@ struct internal::Decode<internal::RemainingArgsTag> {
 template <>
 struct RetDecoding<AnyBuffer> {
   ABSL_ATTRIBUTE_ALWAYS_INLINE
+  static bool Isa(XLA_FFI_RetType type, void* ret) {
+    return type == XLA_FFI_RetType_BUFFER;
+  }
+
+  ABSL_ATTRIBUTE_ALWAYS_INLINE
   static std::optional<Result<AnyBuffer>> Decode(XLA_FFI_RetType type,
                                                  void* arg,
                                                  DiagnosticEngine& diagnostic) {
@@ -504,6 +527,13 @@ struct RetDecoding<AnyBuffer> {
 
 template <PrimitiveType dtype, size_t rank>
 struct RetDecoding<Buffer<dtype, rank>> {
+  ABSL_ATTRIBUTE_ALWAYS_INLINE
+  static bool Isa(XLA_FFI_RetType type, void* ret) {
+    return type == XLA_FFI_RetType_BUFFER &&
+           internal::IsaBuffer<dtype, rank>(
+               reinterpret_cast<XLA_FFI_Buffer*>(ret));
+  }
+
   ABSL_ATTRIBUTE_ALWAYS_INLINE
   static std::optional<Result<Buffer<dtype, rank>>> Decode(
       XLA_FFI_RetType type, void* arg, DiagnosticEngine& diagnostic) {

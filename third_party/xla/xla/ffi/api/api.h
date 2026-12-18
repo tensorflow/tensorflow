@@ -1579,6 +1579,31 @@ MatchBuffer(std::string_view name, Buffer buffer, const Pattern& pattern,
 }  // namespace internal
 
 //===----------------------------------------------------------------------===//
+// Arguments and results bindings
+//===----------------------------------------------------------------------===//
+
+// Argument binding for `std::variant` parameters. Variant is bound as an
+// argument only if all variant types can be bound as arguments.
+template <typename T0, typename T1, typename... Ts>
+struct ArgBinding<std::variant<T0, T1, Ts...>> {
+  using Arg = std::conditional_t<internal::is_arg_binding_v<T0> &&
+                                     internal::is_arg_binding_v<T1> &&
+                                     (internal::is_arg_binding_v<Ts> && ...),
+                                 std::variant<T0, T1, Ts...>, void>;
+};
+
+// Result binding for `Result<std::variant>` parameters. Variant is bound as a
+// result only if all variant types can be bound as results.
+template <typename T0, typename T1, typename... Ts>
+struct RetBinding<Result<std::variant<T0, T1, Ts...>>> {
+  using Ret =
+      std::conditional_t<internal::is_ret_binding_v<Result<T0>> &&
+                             internal::is_ret_binding_v<Result<T1>> &&
+                             (internal::is_ret_binding_v<Result<Ts>> && ...),
+                         std::variant<T0, T1, Ts...>, void>;
+};
+
+//===----------------------------------------------------------------------===//
 // Attributes bindings
 //===----------------------------------------------------------------------===//
 
@@ -2712,6 +2737,94 @@ class Handler : public Ffi {
   // has exact same attributes as the binding. If not, this allows to do a more
   // efficient binary search by skipping a part of the call frame attributes.
   std::vector<size_t> attrs_idx_;
+};
+
+//===----------------------------------------------------------------------===//
+// Builtin arguments and results decoding
+//===----------------------------------------------------------------------===//
+
+// Decoding for an argument of `std::variant<T0, T1, Ts...>` type.
+//
+// Returns the decoding result for a first type that matches the argument type,
+// if no type matches, returns std::nullopt. Types are checked in order, so a
+// catch-all type (e.g. `AnyBuffer`) must be the last one.
+template <typename T0, typename T1, typename... Ts>
+struct ArgDecoding<std::variant<T0, T1, Ts...>> {
+  using Type = std::variant<T0, T1, Ts...>;
+
+  XLA_FFI_ATTRIBUTE_ALWAYS_INLINE static bool Isa(XLA_FFI_ArgType type,
+                                                  void* arg) {
+    return ArgDecoding<T0>::Isa(type, arg) || ArgDecoding<T1>::Isa(type, arg) ||
+           (ArgDecoding<Ts>::Isa(type, arg) || ...);
+  }
+
+  XLA_FFI_ATTRIBUTE_ALWAYS_INLINE static std::optional<Type> Decode(
+      XLA_FFI_ArgType type, void* arg, DiagnosticEngine& diagnostic) {
+    return Decode<T0, T1, Ts...>(type, arg, diagnostic);
+  }
+
+ private:
+  template <typename U, typename... Us>
+  XLA_FFI_ATTRIBUTE_ALWAYS_INLINE static std::optional<Type> Decode(
+      XLA_FFI_ArgType type, void* arg, DiagnosticEngine& diagnostic) {
+    if (ArgDecoding<U>::Isa(type, arg)) {
+      if (std::optional<U> decoded =
+              ArgDecoding<U>::Decode(type, arg, diagnostic);
+          XLA_FFI_PREDICT_TRUE(decoded)) {
+        return Type(std::in_place_type<U>, std::move(*decoded));
+      }
+      return std::nullopt;
+    }
+
+    if constexpr (sizeof...(Us) > 0) {
+      return Decode<Us...>(type, arg, diagnostic);
+    }
+
+    return diagnostic.Emit(
+        "Wrong argument type: it doesn't match any of the variant types");
+  }
+};
+
+// Decoding for a result of `std::variant<T0, T1, Ts...>` type.
+//
+// Returns the decoding result for a first type that matches the result type,
+// if no type matches, returns std::nullopt. Types are checked in order, so a
+// catch-all type (e.g. `AnyBuffer`) must be the last one.
+template <typename T0, typename T1, typename... Ts>
+struct RetDecoding<std::variant<T0, T1, Ts...>> {
+  using Type = std::variant<T0, T1, Ts...>;
+
+  XLA_FFI_ATTRIBUTE_ALWAYS_INLINE static bool Isa(XLA_FFI_RetType type,
+                                                  void* ret) {
+    return RetDecoding<T0>::Isa(type, ret) || RetDecoding<T1>::Isa(type, ret) ||
+           (RetDecoding<Ts>::Isa(type, ret) || ...);
+  }
+
+  XLA_FFI_ATTRIBUTE_ALWAYS_INLINE static std::optional<Result<Type>> Decode(
+      XLA_FFI_RetType type, void* ret, DiagnosticEngine& diagnostic) {
+    return Decode<T0, T1, Ts...>(type, ret, diagnostic);
+  }
+
+ private:
+  template <typename U, typename... Us>
+  XLA_FFI_ATTRIBUTE_ALWAYS_INLINE static std::optional<Result<Type>> Decode(
+      XLA_FFI_RetType type, void* ret, DiagnosticEngine& diagnostic) {
+    if (RetDecoding<U>::Isa(type, ret)) {
+      if (std::optional<Result<U>> decoded =
+              RetDecoding<U>::Decode(type, ret, diagnostic);
+          XLA_FFI_PREDICT_TRUE(decoded)) {
+        return Result<Type>(Type(std::in_place_type<U>, std::move(**decoded)));
+      }
+      return std::nullopt;
+    }
+
+    if constexpr (sizeof...(Us) > 0) {
+      return Decode<Us...>(type, ret, diagnostic);
+    }
+
+    return diagnostic.Emit(
+        "Wrong result type: it doesn't match any of the variant types");
+  }
 };
 
 //===----------------------------------------------------------------------===//

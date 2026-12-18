@@ -24,6 +24,7 @@ limitations under the License.
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -1120,6 +1121,156 @@ TEST(FfiTest, WrongTypeBufferArgument) {
                   HasSubstr("Wrong buffer dtype: expected f32 but got s32")));
 }
 
+TEST(FfiTest, VariantBufferArgument) {
+  using TokenBuffer =
+      std::variant<BufferR2<PrimitiveType::F32>, BufferR2<PrimitiveType::BF16>>;
+
+  std::vector<float> storage(4, 0.0f);
+  se::DeviceAddressBase memory(storage.data(), 4 * sizeof(float));
+
+  CallFrameBuilder f32_builder(/*num_args=*/1, /*num_rets=*/0);
+  f32_builder.AddBufferArg(memory, PrimitiveType::F32, /*dims=*/{2, 2});
+  auto f32_call_frame = f32_builder.Build();
+
+  CallFrameBuilder bf16_builder(/*num_args=*/1, /*num_rets=*/0);
+  bf16_builder.AddBufferArg(memory, PrimitiveType::BF16, /*dims=*/{2, 4});
+  auto bf16_call_frame = bf16_builder.Build();
+
+  size_t index = std::variant_npos;
+  auto fn = [&](TokenBuffer buffer) {
+    index = buffer.index();
+    std::visit([&](auto b) { EXPECT_EQ(b.untyped_data(), storage.data()); },
+               buffer);
+    return absl::OkStatus();
+  };
+
+  {  // Test explicit binding signature declaration.
+    auto handler = Ffi::Bind().Arg<TokenBuffer>().To(fn);
+
+    ASSERT_OK(Invoke(Api(), *handler, f32_call_frame));
+    EXPECT_EQ(index, 0);
+
+    ASSERT_OK(Invoke(Api(), *handler, bf16_call_frame));
+    EXPECT_EQ(index, 1);
+  }
+
+  {  // Test inferring binding signature from a handler type.
+    auto handler = Ffi::BindTo(fn);
+
+    ASSERT_OK(Invoke(Api(), *handler, f32_call_frame));
+    EXPECT_EQ(index, 0);
+
+    ASSERT_OK(Invoke(Api(), *handler, bf16_call_frame));
+    EXPECT_EQ(index, 1);
+  }
+}
+
+TEST(FfiTest, VariantBufferArgumentFallback) {
+  using TokenBuffer = std::variant<BufferR2<PrimitiveType::F32>,
+                                   BufferR2<PrimitiveType::BF16>, AnyBuffer>;
+
+  std::vector<float> storage(4, 0.0f);
+  se::DeviceAddressBase memory(storage.data(), 4 * sizeof(float));
+
+  CallFrameBuilder f32_builder(/*num_args=*/1, /*num_rets=*/0);
+  f32_builder.AddBufferArg(memory, PrimitiveType::F32, /*dims=*/{2, 2});
+  auto f32_call_frame = f32_builder.Build();
+
+  // Buffers that do not match typed alternatives fall back to `AnyBuffer`.
+  CallFrameBuilder s32_builder(/*num_args=*/1, /*num_rets=*/0);
+  s32_builder.AddBufferArg(memory, PrimitiveType::S32, /*dims=*/{2, 2});
+  auto s32_call_frame = s32_builder.Build();
+
+  CallFrameBuilder f32_r1_builder(/*num_args=*/1, /*num_rets=*/0);
+  f32_r1_builder.AddBufferArg(memory, PrimitiveType::F32, /*dims=*/{4});
+  auto f32_r1_call_frame = f32_r1_builder.Build();
+
+  size_t index = std::variant_npos;
+  auto handler = Ffi::Bind().Arg<TokenBuffer>().To([&](TokenBuffer buffer) {
+    index = buffer.index();
+    return absl::OkStatus();
+  });
+
+  ASSERT_OK(Invoke(Api(), *handler, f32_call_frame));
+  EXPECT_EQ(index, 0);
+
+  ASSERT_OK(Invoke(Api(), *handler, s32_call_frame));
+  EXPECT_EQ(index, 2);
+
+  ASSERT_OK(Invoke(Api(), *handler, f32_r1_call_frame));
+  EXPECT_EQ(index, 2);
+}
+
+TEST(FfiTest, WrongVariantBufferArgument) {
+  using TokenBuffer =
+      std::variant<BufferR2<PrimitiveType::F32>, BufferR2<PrimitiveType::BF16>>;
+
+  std::vector<float> storage(4, 0.0f);
+  se::DeviceAddressBase memory(storage.data(), 4 * sizeof(float));
+
+  CallFrameBuilder s32_builder(/*num_args=*/1, /*num_rets=*/0);
+  s32_builder.AddBufferArg(memory, PrimitiveType::S32, /*dims=*/{2, 2});
+  auto s32_call_frame = s32_builder.Build();
+
+  CallFrameBuilder f32_r1_builder(/*num_args=*/1, /*num_rets=*/0);
+  f32_r1_builder.AddBufferArg(memory, PrimitiveType::F32, /*dims=*/{4});
+  auto f32_r1_call_frame = f32_r1_builder.Build();
+
+  auto handler =
+      Ffi::Bind().Arg<TokenBuffer>().To([](auto) { return absl::OkStatus(); });
+
+  auto no_match = absl_testing::StatusIs(
+      absl::StatusCode::kInvalidArgument,
+      HasSubstr(
+          "Wrong argument type: it doesn't match any of the variant types"));
+  EXPECT_THAT(Invoke(Api(), *handler, s32_call_frame), no_match);
+  EXPECT_THAT(Invoke(Api(), *handler, f32_r1_call_frame), no_match);
+}
+
+TEST(FfiTest, VariantBufferResult) {
+  using OutputBuffer =
+      std::variant<BufferR2<PrimitiveType::F32>, BufferR2<PrimitiveType::BF16>>;
+
+  std::vector<float> storage(4, 0.0f);
+  se::DeviceAddressBase memory(storage.data(), 4 * sizeof(float));
+
+  CallFrameBuilder bf16_builder(/*num_args=*/0, /*num_rets=*/1);
+  bf16_builder.AddBufferRet(memory, PrimitiveType::BF16, /*dims=*/{2, 4});
+  auto bf16_call_frame = bf16_builder.Build();
+
+  CallFrameBuilder s32_builder(/*num_args=*/0, /*num_rets=*/1);
+  s32_builder.AddBufferRet(memory, PrimitiveType::S32, /*dims=*/{2, 2});
+  auto s32_call_frame = s32_builder.Build();
+
+  size_t index = std::variant_npos;
+  auto fn = [&](Result<OutputBuffer> buffer) {
+    index = buffer->index();
+    std::visit([&](auto b) { EXPECT_EQ(b.untyped_data(), storage.data()); },
+               *buffer);
+    return absl::OkStatus();
+  };
+
+  {  // Test explicit binding signature declaration.
+    auto handler = Ffi::Bind().Ret<OutputBuffer>().To(fn);
+
+    ASSERT_OK(Invoke(Api(), *handler, bf16_call_frame));
+    EXPECT_EQ(index, 1);
+
+    EXPECT_THAT(Invoke(Api(), *handler, s32_call_frame),
+                absl_testing::StatusIs(
+                    absl::StatusCode::kInvalidArgument,
+                    HasSubstr("Wrong result type: it doesn't match any of the "
+                              "variant types")));
+  }
+
+  {  // Test inferring binding signature from a handler type.
+    auto handler = Ffi::BindTo(fn);
+
+    ASSERT_OK(Invoke(Api(), *handler, bf16_call_frame));
+    EXPECT_EQ(index, 1);
+  }
+}
+
 TEST(FfiTest, RemainingArgs) {
   std::vector<float> storage(4, 0.0f);
   se::DeviceAddressBase memory(storage.data(), 4 * sizeof(float));
@@ -1854,6 +2005,29 @@ void BM_BufferArgX8(benchmark::State& state) {
 }
 
 BENCHMARK(BM_BufferArgX8);
+
+//===----------------------------------------------------------------------===//
+// BM_VariantBufferArgX1
+//===----------------------------------------------------------------------===//
+
+void BM_VariantBufferArgX1(benchmark::State& state) {
+  auto call_frame = WithBufferArgs(1).Build();
+
+  // F32 buffer matches the last variant type, so all types are checked.
+  using Variant =
+      std::variant<BufferR4<PrimitiveType::BF16>, BufferR4<PrimitiveType::F32>>;
+
+  auto handler = Ffi::Bind().Arg<Variant>().To([](auto buffer) {
+    benchmark::DoNotOptimize(buffer);
+    return absl::OkStatus();
+  });
+
+  for (auto _ : state) {
+    CHECK_OK(Invoke(Api(), *handler, call_frame));
+  }
+}
+
+BENCHMARK(BM_VariantBufferArgX1);
 
 //===----------------------------------------------------------------------===//
 // BM_TupleOfI32Attrs

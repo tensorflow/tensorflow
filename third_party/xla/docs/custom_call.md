@@ -129,6 +129,31 @@ auto handler = Ffi::Bind().Arg<BufferR2<F32>>().Ret<BufferR2<F32>>().To(
     });
 ```
 
+### Variant Buffer Arguments And Results
+
+`std::variant` of buffer types allows to accept a fixed set of buffer types for
+a single argument or result. A buffer is decoded as the first variant type that
+matches its data type and number of dimensions, and if none of them match, the
+handler returns an error to XLA runtime. `AnyBuffer` can be used as the last
+variant type to handle all other buffers in the handler itself.
+
+```c++
+// Buffers of number of dimensions 2 and F32 or BF16 data type.
+using TokenBuffer = std::variant<BufferR2<F32>, BufferR2<BF16>>;
+
+template <DataType dtype>
+Error Compute(BufferR2<dtype> tokens, Result<BufferR2<F32>> res);
+
+auto handler = Ffi::Bind().Arg<TokenBuffer>().Ret<BufferR2<F32>>().To(
+    [](TokenBuffer tokens, Result<BufferR2<F32>> res) -> Error {
+      return std::visit([&](auto buffer) { return Compute(buffer, res); },
+                        tokens);
+    });
+```
+
+Results of `std::variant` type are bound the same way, and passed to the handler
+as `Result<std::variant<...>>`.
+
 ### Matching And Verifying Buffers
 
 Buffer patterns can express constraints that are more specific than the argument
