@@ -148,7 +148,6 @@ xla_cc_test(
         "//xla/pjrt/c:pjrt_c_api_hdrs",
         "//xla/pjrt/c:pjrt_c_api_helpers",
         "//xla/pjrt/c:pjrt_c_api_megascale_extension_hdrs",
-        "//xla/pjrt/c:pjrt_c_api_multi_slice_internal_types",
         "//xla/pjrt/plugin:plugin_names",
         "//xla/pjrt/plugin/xla_tpu:tpu_static_registration",
         "//xla/pjrt/plugin/xla_tpu:xla_tpu_pjrt_client",

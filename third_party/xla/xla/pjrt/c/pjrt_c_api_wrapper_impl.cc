@@ -59,7 +59,6 @@ limitations under the License.
 #include "xla/pjrt/c/pjrt_c_api_helpers.h"
 #include "xla/pjrt/c/pjrt_c_api_layouts_extension.h"
 #include "xla/pjrt/c/pjrt_c_api_memory_descriptions_extension.h"
-#include "xla/pjrt/c/pjrt_c_api_multi_slice_internal_types.h"
 #include "xla/pjrt/c/pjrt_c_api_shardings_extension.h"
 #include "xla/pjrt/c/pjrt_c_api_status_utils.h"
 #include "xla/pjrt/distributed/coordination/coordination_service.pb.h"
@@ -2453,7 +2452,12 @@ PJRT_Error* PJRT_LoadedExecutable_Execute(
           PJRT_STRUCT_SIZE(PJRT_ExecuteOptions, multi_slice_config) &&
       args->options->multi_slice_config != nullptr) {
     options.multi_slice_config =
-        args->options->multi_slice_config->config.get();
+        xla::MultiSliceConfigInterface::FromC(args->options->multi_slice_config)
+            ->down_cast<xla::MultiSliceConfig>();
+    if (options.multi_slice_config == nullptr) {
+      return StatusToPjRtError(absl::UnimplementedError(
+          "Foreign PJRT_MultiSlice_Config is not yet supported."));
+    }
   }
   options.use_major_to_minor_data_layout_for_callbacks = true;
   if (args->options->struct_size >=
@@ -2756,7 +2760,13 @@ PJRT_Error* PJRT_Executable_DeserializeAndLoad(
 
       if (args->load_options->multi_slice_config != nullptr) {
         load_options.multi_slice_config =
-            args->load_options->multi_slice_config->config.get();
+            xla::MultiSliceConfigInterface::FromC(
+                args->load_options->multi_slice_config)
+                ->down_cast<xla::MultiSliceConfig>();
+        if (load_options.multi_slice_config == nullptr) {
+          return StatusToPjRtError(absl::UnimplementedError(
+              "Foreign PJRT_MultiSlice_Config is not yet supported."));
+        }
       }
     }
   }

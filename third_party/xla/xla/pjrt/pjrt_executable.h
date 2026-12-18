@@ -72,8 +72,51 @@ class PjRtClient;
 // environment specific information to enable communication between devices on
 // different slices. Passed as options during compile and execute.
 // Implementations that do not support this are allowed to pass nullptr.
-class MultiSliceConfig : public tsl::ReferenceCounted<MultiSliceConfig> {
+class MultiSliceConfig;
+
+class MultiSliceConfigInterface : public PJRT_MultiSlice_Config {
  public:
+  void AddRef() const;
+  void DropRef() const;
+
+  static MultiSliceConfigInterface* FromC(PJRT_MultiSlice_Config* c_config) {
+    return static_cast<MultiSliceConfigInterface*>(c_config);
+  }
+  static const MultiSliceConfigInterface* FromC(
+      const PJRT_MultiSlice_Config* c_config) {
+    return static_cast<const MultiSliceConfigInterface*>(c_config);
+  }
+  PJRT_MultiSlice_Config* ToCApiPtr() { return this; }
+  const PJRT_MultiSlice_Config* ToCApiPtr() const { return this; }
+
+  int32_t NumSlices() const;
+  int32_t SliceId() const;
+  absl::flat_hash_map<int32_t, int32_t> NumDevicesPerSlice() const;
+  std::string Serialize() const;
+  absl::StatusOr<std::optional<GlobalDeviceId>> GetSliceLocalDeviceId(
+      int64_t multi_slice_device_id) const;
+
+  template <typename T>
+  T* down_cast();
+
+  template <typename T>
+  const T* down_cast() const;
+
+ protected:
+  MultiSliceConfigInterface() = default;
+  ~MultiSliceConfigInterface() = default;
+  MultiSliceConfigInterface(const MultiSliceConfigInterface&) = delete;
+  MultiSliceConfigInterface& operator=(const MultiSliceConfigInterface&) =
+      delete;
+};
+
+class MultiSliceConfig : public MultiSliceConfigInterface,
+                         public tsl::ReferenceCounted<MultiSliceConfig> {
+ public:
+  using tsl::ReferenceCounted<MultiSliceConfig>::AddRef;
+  using tsl::ReferenceCounted<MultiSliceConfig>::DropRef;
+
+  MultiSliceConfig();
   virtual ~MultiSliceConfig();
 
   // Returns the total number of slices.
@@ -95,7 +138,31 @@ class MultiSliceConfig : public tsl::ReferenceCounted<MultiSliceConfig> {
       int64_t multi_slice_device_id) const {
     return absl::UnimplementedError("GetSliceLocalDeviceId is not supported.");
   }
+
+ private:
+  friend class MultiSliceConfigInterface;
+  static const PJRT_MultiSlice_Config_FunctionTable kMultiSliceConfigVtable;
 };
+
+template <typename T>
+T* MultiSliceConfigInterface::down_cast() {
+  if (vtable != &MultiSliceConfig::kMultiSliceConfigVtable) {
+    return nullptr;
+  }
+  auto* cpp_config = static_cast<MultiSliceConfig*>(
+      static_cast<PJRT_MultiSlice_Config*>(this));
+  return dynamic_cast<T*>(cpp_config);
+}
+
+template <typename T>
+const T* MultiSliceConfigInterface::down_cast() const {
+  if (vtable != &MultiSliceConfig::kMultiSliceConfigVtable) {
+    return nullptr;
+  }
+  auto* cpp_config = static_cast<const MultiSliceConfig*>(
+      static_cast<const PJRT_MultiSlice_Config*>(this));
+  return dynamic_cast<const T*>(cpp_config);
+}
 
 using MultiSliceConfigRef = tsl::RCReference<const MultiSliceConfig>;
 

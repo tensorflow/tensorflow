@@ -25,6 +25,7 @@ limitations under the License.
 #include "xla/pjrt/c/pjrt_c_api_helpers.h"
 #include "xla/pjrt/c/pjrt_c_api_multi_slice_extension.h"
 #include "xla/pjrt/c/pjrt_c_api_wrapper_impl.h"
+#include "xla/pjrt/pjrt_executable.h"
 
 struct PJRT_MultiSlice_SerializedConfig {
   std::string serialized_string;
@@ -51,7 +52,9 @@ PJRT_Error* ConfigDestroy(PJRT_MultiSlice_Config_Destroy_Args* args) {
   PJRT_RETURN_IF_ERROR(ActualStructSizeIsGreaterOrEqual(
       "PJRT_MultiSlice_Config_Destroy_Args",
       PJRT_MultiSlice_Config_Destroy_Args_STRUCT_SIZE, args->struct_size));
-  delete args->config;
+  if (args->config != nullptr) {
+    xla::MultiSliceConfigInterface::FromC(args->config)->DropRef();
+  }
   return nullptr;
 }
 
@@ -59,7 +62,8 @@ PJRT_Error* ConfigNumSlices(PJRT_MultiSlice_Config_NumSlices_Args* args) {
   PJRT_RETURN_IF_ERROR(ActualStructSizeIsGreaterOrEqual(
       "PJRT_MultiSlice_Config_NumSlices_Args",
       PJRT_MultiSlice_Config_NumSlices_Args_STRUCT_SIZE, args->struct_size));
-  args->num_slices = args->config->config->NumSlices();
+  args->num_slices =
+      xla::MultiSliceConfigInterface::FromC(args->config)->NumSlices();
   return nullptr;
 }
 
@@ -67,7 +71,8 @@ PJRT_Error* ConfigSliceId(PJRT_MultiSlice_Config_SliceId_Args* args) {
   PJRT_RETURN_IF_ERROR(ActualStructSizeIsGreaterOrEqual(
       "PJRT_MultiSlice_Config_SliceId_Args",
       PJRT_MultiSlice_Config_SliceId_Args_STRUCT_SIZE, args->struct_size));
-  args->slice_id = args->config->config->SliceId();
+  args->slice_id =
+      xla::MultiSliceConfigInterface::FromC(args->config)->SliceId();
   return nullptr;
 }
 
@@ -78,7 +83,7 @@ PJRT_Error* ConfigNumDevicesPerSlice(
       PJRT_MultiSlice_Config_NumDevicesPerSlice_Args_STRUCT_SIZE,
       args->struct_size));
   absl::flat_hash_map<int32_t, int32_t> devices_per_slice_map =
-      args->config->config->NumDevicesPerSlice();
+      xla::MultiSliceConfigInterface::FromC(args->config)->NumDevicesPerSlice();
   args->num_devices_per_slice_map = devices_per_slice_map.size();
 
   auto devices_per_slice_map_ptr =
@@ -106,7 +111,8 @@ PJRT_Error* ConfigSerialize(PJRT_MultiSlice_Config_Serialize_Args* args) {
       "PJRT_MultiSlice_Config_Serialize_Args",
       PJRT_MultiSlice_Config_Serialize_Args_STRUCT_SIZE, args->struct_size));
   auto serialized_config = std::make_unique<PJRT_MultiSlice_SerializedConfig>();
-  serialized_config->serialized_string = args->config->config->Serialize();
+  serialized_config->serialized_string =
+      xla::MultiSliceConfigInterface::FromC(args->config)->Serialize();
 
   args->serialized = serialized_config->serialized_string.c_str();
   args->size = serialized_config->serialized_string.size();

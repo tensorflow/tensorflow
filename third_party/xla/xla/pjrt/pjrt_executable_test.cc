@@ -182,6 +182,45 @@ TEST(CompileOptionsTest, MultiSliceConfigRCReferenceOwnershipAndAccessors) {
   EXPECT_TRUE(destroyed);
 }
 
+TEST(MultiSliceConfigInterfaceTest, CApiRefCountingAndDownCast) {
+  bool destroyed = false;
+  auto config = tsl::MakeRef<FakeMultiSliceConfig>("test_topology", &destroyed);
+  const PJRT_MultiSlice_Config* c_config = config.release()->ToCApiPtr();
+  const MultiSliceConfigInterface* iface =
+      MultiSliceConfigInterface::FromC(c_config);
+  EXPECT_EQ(iface->ToCApiPtr(), c_config);
+  EXPECT_NE(iface->down_cast<FakeMultiSliceConfig>(), nullptr);
+  EXPECT_NE(iface->down_cast<MultiSliceConfig>(), nullptr);
+  EXPECT_EQ(iface->NumSlices(), 2);
+  EXPECT_EQ(iface->SliceId(), 0);
+  EXPECT_EQ(iface->NumDevicesPerSlice().size(), 2);
+  EXPECT_EQ(iface->Serialize(), "test_topology");
+  EXPECT_THAT(iface->GetSliceLocalDeviceId(0),
+              absl_testing::StatusIs(absl::StatusCode::kUnimplemented));
+
+  iface->AddRef();
+  iface->DropRef();
+  EXPECT_FALSE(destroyed);
+  iface->DropRef();
+  EXPECT_TRUE(destroyed);
+}
+
+TEST(MultiSliceConfigInterfaceTest, ForeignVtableDownCastReturnsNull) {
+  static const PJRT_MultiSlice_Config_FunctionTable kForeignVtable = {
+      /*struct_size=*/PJRT_MultiSlice_Config_FunctionTable_STRUCT_SIZE,
+      /*extension_start=*/nullptr,
+      /*instance_struct_size=*/PJRT_MultiSlice_Config_STRUCT_SIZE,
+      /*inc_ref=*/+[](const PJRT_MultiSlice_Config*) {},
+      /*dec_ref=*/+[](const PJRT_MultiSlice_Config*) {},
+  };
+  PJRT_MultiSlice_Config foreign{&kForeignVtable};
+  const MultiSliceConfigInterface* iface =
+      MultiSliceConfigInterface::FromC(&foreign);
+  EXPECT_EQ(iface->down_cast<MultiSliceConfig>(), nullptr);
+  EXPECT_THAT(iface->GetSliceLocalDeviceId(0),
+              absl_testing::StatusIs(absl::StatusCode::kUnimplemented));
+}
+
 TEST(ExecuteOptionsTest, Serialization) {
   ExecuteOptions src;
   src.launch_id = 1234;

@@ -40,7 +40,6 @@ limitations under the License.
 #include "xla/pjrt/c/pjrt_c_api.h"
 #include "xla/pjrt/c/pjrt_c_api_device_event.h"
 #include "xla/pjrt/c/pjrt_c_api_helpers.h"
-#include "xla/pjrt/c/pjrt_c_api_multi_slice_internal_types.h"
 #include "xla/pjrt/c/pjrt_c_api_raw_buffer_extension.h"
 #include "xla/pjrt/c/pjrt_c_api_raw_client.h"
 #include "xla/pjrt/c/pjrt_c_api_raw_client_cross_host_transfers_extension.h"
@@ -1106,7 +1105,12 @@ const PJRT_RawClient_FunctionTable PjRtRawClient::kRawClientVtable = {
         }
         if (c_options->multi_slice_config != nullptr) {
           load_options.multi_slice_config =
-              c_options->multi_slice_config->config.get();
+              MultiSliceConfigInterface::FromC(c_options->multi_slice_config)
+                  ->down_cast<MultiSliceConfig>();
+          if (load_options.multi_slice_config == nullptr) {
+            return pjrt::StatusToPjRtError(absl::UnimplementedError(
+                "Foreign PJRT_MultiSlice_Config is not yet supported."));
+          }
         }
       }
       auto result =
@@ -1473,10 +1477,8 @@ PjRtRawClientInterface::MakeLoadState(const LoadOptions& load_options) {
     c_options.computation_origin = load_options.computation_origin->data();
     c_options.computation_origin_size = load_options.computation_origin->size();
   }
-  PJRT_MultiSlice_Config c_multi_slice_config;
   if (load_options.multi_slice_config != nullptr) {
-    c_multi_slice_config.config = tsl::FormRef(load_options.multi_slice_config);
-    c_options.multi_slice_config = &c_multi_slice_config;
+    c_options.multi_slice_config = load_options.multi_slice_config->ToCApiPtr();
   }
   PJRT_ExecutableLoadState* out_load_state = nullptr;
   PJRT_Error* error =

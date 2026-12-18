@@ -1,5 +1,11 @@
 # PJRT C API changelog
 
+## 0.122
+
+*   Added `PJRT_MultiSlice_Config_FunctionTable*` to `PJRT_MultiSlice_Config`.
+*   Changed `PJRT_ExecuteOptions::multi_slice_config` and
+    `PJRT_LoadOptions::multi_slice_config` to `const PJRT_MultiSlice_Config*`.
+
 ## 0.121
 
 *   Added `PJRT_Executable_FunctionTable*` to `PJRT_Executable`.

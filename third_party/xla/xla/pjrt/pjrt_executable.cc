@@ -199,6 +199,69 @@ bool IsEarlyExitCompilation(const xla::CompileOptions& compile_options) {
          early_exit_point != DebugOptions::EARLY_EXIT_POINT_UNSET;
 }
 
+void MultiSliceConfigInterface::AddRef() const {
+  tsl::NoCfiCall(vtable->inc_ref, this);
+}
+
+void MultiSliceConfigInterface::DropRef() const {
+  tsl::NoCfiCall(vtable->dec_ref, this);
+}
+
+int32_t MultiSliceConfigInterface::NumSlices() const {
+  if (const auto* cpp = down_cast<MultiSliceConfig>()) {
+    return cpp->NumSlices();
+  }
+  LOG(FATAL) << "NumSlices is not supported.";
+}
+
+int32_t MultiSliceConfigInterface::SliceId() const {
+  if (const auto* cpp = down_cast<MultiSliceConfig>()) {
+    return cpp->SliceId();
+  }
+  LOG(FATAL) << "SliceId is not supported.";
+}
+
+absl::flat_hash_map<int32_t, int32_t>
+MultiSliceConfigInterface::NumDevicesPerSlice() const {
+  if (const auto* cpp = down_cast<MultiSliceConfig>()) {
+    return cpp->NumDevicesPerSlice();
+  }
+  LOG(FATAL) << "NumDevicesPerSlice is not supported.";
+}
+
+std::string MultiSliceConfigInterface::Serialize() const {
+  if (const auto* cpp = down_cast<MultiSliceConfig>()) {
+    return cpp->Serialize();
+  }
+  LOG(FATAL) << "Serialize is not supported.";
+}
+
+absl::StatusOr<std::optional<GlobalDeviceId>>
+MultiSliceConfigInterface::GetSliceLocalDeviceId(
+    int64_t multi_slice_device_id) const {
+  if (const auto* cpp = down_cast<MultiSliceConfig>()) {
+    return cpp->GetSliceLocalDeviceId(multi_slice_device_id);
+  }
+  return absl::UnimplementedError("GetSliceLocalDeviceId is not supported.");
+}
+
+const PJRT_MultiSlice_Config_FunctionTable
+    MultiSliceConfig::kMultiSliceConfigVtable = {
+        /*struct_size=*/PJRT_MultiSlice_Config_FunctionTable_STRUCT_SIZE,
+        /*extension_start=*/nullptr,
+        /*instance_struct_size=*/PJRT_MultiSlice_Config_STRUCT_SIZE,
+        /*inc_ref=*/
+        +[](const PJRT_MultiSlice_Config* config) {
+          static_cast<const MultiSliceConfig*>(config)->AddRef();
+        },
+        /*dec_ref=*/
+        +[](const PJRT_MultiSlice_Config* config) {
+          static_cast<const MultiSliceConfig*>(config)->DropRef();
+        },
+};
+
+MultiSliceConfig::MultiSliceConfig() { vtable = &kMultiSliceConfigVtable; }
+
 MultiSliceConfig::~MultiSliceConfig() = default;
 
 absl::StatusOr<ExecuteOptionsProto> ExecuteOptions::ToProto() const {

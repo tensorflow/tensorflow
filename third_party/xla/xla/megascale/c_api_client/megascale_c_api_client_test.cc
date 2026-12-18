@@ -32,7 +32,6 @@ limitations under the License.
 #include "xla/pjrt/c/pjrt_c_api.h"
 #include "xla/pjrt/c/pjrt_c_api_helpers.h"
 #include "xla/pjrt/c/pjrt_c_api_megascale_extension.h"
-#include "xla/pjrt/c/pjrt_c_api_multi_slice_internal_types.h"
 #include "xla/pjrt/pjrt_api.h"
 #include "xla/pjrt/pjrt_executable.h"
 #include "xla/pjrt/plugin/plugin_names.h"
@@ -245,8 +244,8 @@ TEST(MegaScaleCApiClientTest, DiscoverSlicesReturnsRefCountedConfig) {
   stub_extension.discover_slices =
       +[](PJRT_Megascale_DiscoverSlices_Args* args) -> PJRT_Error* {
     bool* destroyed = reinterpret_cast<bool*>(args->client_context);
-    args->multi_slice_config = new PJRT_MultiSlice_Config{
-        tsl::MakeRef<TrackedMultiSliceConfig>(destroyed)};
+    args->multi_slice_config =
+        tsl::MakeRef<TrackedMultiSliceConfig>(destroyed).release()->ToCApiPtr();
     return nullptr;
   };
 
