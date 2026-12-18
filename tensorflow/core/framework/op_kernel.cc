@@ -16,20 +16,25 @@ limitations under the License.
 #include "tensorflow/core/framework/op_kernel.h"
 
 #include <atomic>
+#include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <memory>
 #include <mutex>  // NOLINT
 #include <string>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include "absl/base/call_once.h"
+#include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
+#include "absl/hash/hash.h"
 #include "absl/status/status.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/string_view.h"
 #include "absl/synchronization/notification.h"
 #include "tensorflow/core/framework/allocation_description.pb.h"
 #include "tensorflow/core/framework/attr_value.pb.h"
@@ -1166,21 +1171,91 @@ const std::string& OpKernelContext::executor_type() const {
 
 struct KernelRegistration {
   KernelRegistration(const KernelDef& d, absl::string_view c,
-                     std::shared_ptr<kernel_factory::OpKernelFactory> f)
+                     std::unique_ptr<kernel_factory::OpKernelFactory> f)
       : def(d), kernel_class_name(c), factory(std::move(f)) {}
 
   KernelDef def;
   std::string kernel_class_name;
-  std::shared_ptr<kernel_factory::OpKernelFactory> factory;
+  std::unique_ptr<kernel_factory::OpKernelFactory> factory;
 };
 
-// This maps from 'op_type' + DeviceType to the set of KernelDefs and
-// factory functions for instantiating the OpKernel that matches the
-// KernelDef.
+namespace {
+
+struct KernelKey {
+  absl::string_view op;
+  absl::string_view device_type;
+  absl::string_view label;
+
+  friend bool operator==(const KernelKey& a, const KernelKey& b) {
+    return a.op == b.op && a.device_type == b.device_type && a.label == b.label;
+  }
+};
+
+struct KernelKeyHash {
+  using is_transparent = void;
+
+  size_t operator()(const KernelKey& key) const {
+    return absl::HashOf(key.op, key.device_type, key.label);
+  }
+
+  size_t operator()(const KernelRegistration* reg) const {
+    return absl::HashOf(absl::string_view(reg->def.op()),
+                        absl::string_view(reg->def.device_type()),
+                        absl::string_view(reg->def.label()));
+  }
+};
+
+struct KernelKeyEq {
+  using is_transparent = void;
+
+  static KernelKey ToKey(const KernelRegistration* reg) {
+    return KernelKey{reg->def.op(), reg->def.device_type(), reg->def.label()};
+  }
+
+  bool operator()(const KernelKey& a, const KernelKey& b) const {
+    return a == b;
+  }
+
+  bool operator()(const KernelRegistration* a, const KernelKey& b) const {
+    return ToKey(a) == b;
+  }
+
+  bool operator()(const KernelKey& a, const KernelRegistration* b) const {
+    return a == ToKey(b);
+  }
+
+  bool operator()(const KernelRegistration* a,
+                  const KernelRegistration* b) const {
+    return a == b || ToKey(a) == ToKey(b);
+  }
+};
+
+}  // namespace
+
+// Immutable lookup snapshot shared lock-free across readers. Registrations
+// live once in `MutableKernelRegistry::registrations` (pointer-stable
+// `std::deque`), so snapshots only store pointers and per-key index ranges.
 struct KernelRegistry {
+  struct Range {
+    uint32_t offset = 0;
+    uint32_t size = 0;
+  };
+
+  uint64_t version = 0;
+  std::vector<const KernelRegistration*> entries;
+  absl::flat_hash_map<const KernelRegistration*, Range, KernelKeyHash,
+                      KernelKeyEq>
+      index;
+};
+
+// Holds the single copy of each registration. Snapshots and FindKernelDef
+// callers keep raw pointers into `registrations`, and the index hashes each
+// element's op, device type, and label, so once the first snapshot is built it
+// must stay append-only: never erase, reorder, or re-key an existing element.
+// SetupOrDisableJit is the only exception and runs once before any snapshot.
+struct MutableKernelRegistry {
   mutex mu;
-  std::unordered_multimap<std::string, KernelRegistration> registry
-      TF_GUARDED_BY(mu);
+  std::deque<KernelRegistration> registrations TF_GUARDED_BY(mu);
   std::atomic<uint64_t> version{0};
 };
 
@@ -1276,51 +1351,29 @@ void LoadDynamicKernels() {
   absl::call_once(dll_loader_flag, LoadDynamicKernelsInternal);
 }
 
-static std::string Key(absl::string_view op_type, const DeviceType& device_type,
-                       absl::string_view label) {
-  return strings::StrCat(op_type, ":", DeviceTypeString(device_type), ":",
-                         label);
-}
-
 // Provide a way for users to disable JIT kernels for a transitional period.
 // Until this is removed, this function also removes the JIT label that is added
 // to JIT kernels during the static registration, to allow them to be found
 // during lookup as normal kernels.
-void SetupOrDisableJit(KernelRegistry* registry) {
-  std::unordered_multimap<std::string, KernelRegistration> jit_kernels;
+void SetupOrDisableJit(MutableKernelRegistry* registry) {
   bool remove_jit_kernels = absl::StrContains(
       absl::NullSafeStringView(getenv(kDisableJitKernelsEnvVar)), "1");
 
   mutex_lock l(registry->mu);
-  std::unordered_multimap<std::string, KernelRegistration>& all_kernels =
-      registry->registry;
-  auto it = all_kernels.begin();
-  while (it != all_kernels.end()) {
-    if (absl::StrContains(it->second.def.label(), kJitKernelLabel)) {
-      // Remove all kernels that have the jit label. They will be added back
-      // without the label if they are not to be disabled.
-      KernelDef def_without_label = it->second.def;
-      def_without_label.set_label("");
-
-      if (!remove_jit_kernels) {
-        jit_kernels.emplace(
-            Key(def_without_label.op(),
-                DeviceType(def_without_label.device_type()),
-                def_without_label.label()),
-            KernelRegistration(def_without_label, it->second.kernel_class_name,
-                               std::move(it->second.factory)));
+  if (remove_jit_kernels) {
+    std::deque<KernelRegistration> kept;
+    for (auto& reg : registry->registrations) {
+      if (!absl::StrContains(reg.def.label(), kJitKernelLabel)) {
+        kept.push_back(std::move(reg));
       }
-
-      it = all_kernels.erase(it);
-    } else {
-      it++;
     }
-  }
-
-  // Add back kernels if they are not disabled. This new key-value pair have all
-  // references to the label removed.
-  for (auto& jit_kernel : jit_kernels) {
-    all_kernels.insert(std::move(jit_kernel));
+    registry->registrations = std::move(kept);
+  } else {
+    for (auto& reg : registry->registrations) {
+      if (absl::StrContains(reg.def.label(), kJitKernelLabel)) {
+        reg.def.set_label("");
+      }
+    }
   }
 }
 
@@ -1332,24 +1385,57 @@ Name::Name(const char* op) : KernelDefBuilder(op) {}
 }  // namespace register_kernel
 
 void* GlobalKernelRegistry() {
-  static KernelRegistry* global_kernel_registry = []() {
-    KernelRegistry* registry = new KernelRegistry;
+  static MutableKernelRegistry* global_kernel_registry = []() {
+    MutableKernelRegistry* registry = new MutableKernelRegistry;
     OpRegistry::Global()->RegisterValidator(ValidateKernelRegistrations);
     return registry;
   }();
   return global_kernel_registry;
 }
 
-static KernelRegistry* GlobalKernelRegistryTypedMutable() {
+static MutableKernelRegistry* GlobalKernelRegistryTypedMutable() {
 #ifdef AUTOLOAD_DYNAMIC_KERNELS
   LoadDynamicKernels();
 #endif  // AUTOLOAD_DYNAMIC_KERNELS
-  auto* registry = reinterpret_cast<KernelRegistry*>(GlobalKernelRegistry());
+  auto* registry =
+      reinterpret_cast<MutableKernelRegistry*>(GlobalKernelRegistry());
   // Update or disable JIT kernels based on user configuration. This is a
   // temporary fallback as part of the initial release of JIT kernels.
   static absl::once_flag setup_or_disable_jit;
   absl::call_once(setup_or_disable_jit, SetupOrDisableJit, registry);
   return registry;
+}
+
+static std::shared_ptr<KernelRegistry> BuildRegistrySnapshot(
+    const MutableKernelRegistry& mutable_registry, uint64_t current_version)
+    TF_EXCLUSIVE_LOCKS_REQUIRED(mutable_registry.mu) {
+  auto snapshot = std::make_shared<KernelRegistry>();
+  snapshot->version = current_version;
+  const size_t total = mutable_registry.registrations.size();
+  if (total == 0) {
+    return snapshot;
+  }
+
+  for (const KernelRegistration& reg : mutable_registry.registrations) {
+    snapshot->index.try_emplace(&reg).first->second.size++;
+  }
+
+  // Lay groups out in first-registration order so listings do not depend on
+  // hash-table iteration order.
+  snapshot->entries.resize(total);
+  uint32_t cursor = 0;
+  for (const KernelRegistration& reg : mutable_registry.registrations) {
+    auto it = snapshot->index.find(&reg);
+    if (it->first == &reg) {
+      it->second.offset = cursor;
+      cursor += it->second.size;
+    }
+    snapshot->entries[it->second.offset++] = &reg;
+  }
+  for (auto& entry : snapshot->index) {
+    entry.second.offset -= entry.second.size;
+  }
+  return snapshot;
 }
 
 static inline const KernelRegistry* GlobalKernelRegistryTyped() {
@@ -1360,14 +1446,13 @@ static inline const KernelRegistry* GlobalKernelRegistryTyped() {
       new std::shared_ptr<const KernelRegistry>();
   static thread_local std::shared_ptr<const KernelRegistry> local_registry;
 
-  KernelRegistry* mutable_registry = GlobalKernelRegistryTypedMutable();
+  MutableKernelRegistry* mutable_registry = GlobalKernelRegistryTypedMutable();
   // Acquire load to see updates from other threads.
   uint64_t current_version =
       mutable_registry->version.load(std::memory_order_acquire);
 
   if (TF_PREDICT_TRUE(local_registry != nullptr &&
-                      local_registry->version.load(std::memory_order_relaxed) ==
-                          current_version)) {
+                      local_registry->version == current_version)) {
     return local_registry.get();
   }
 
@@ -1377,13 +1462,9 @@ static inline const KernelRegistry* GlobalKernelRegistryTyped() {
 
   // Update the global snapshot if it is stale.
   if (*global_registry_ptr == nullptr ||
-      (*global_registry_ptr)->version.load(std::memory_order_relaxed) !=
-          current_version) {
-    std::shared_ptr<KernelRegistry> new_registry =
-        std::make_shared<KernelRegistry>();
-    new_registry->registry = mutable_registry->registry;
-    new_registry->version.store(current_version, std::memory_order_relaxed);
-    *global_registry_ptr = std::move(new_registry);
+      (*global_registry_ptr)->version != current_version) {
+    *global_registry_ptr =
+        BuildRegistrySnapshot(*mutable_registry, current_version);
   }
 
   // Update local cache.
@@ -1397,10 +1478,6 @@ namespace kernel_factory {
 void OpKernelRegistrar::InitInternal(const KernelDef* kernel_def,
                                      absl::string_view kernel_class_name,
                                      std::unique_ptr<OpKernelFactory> factory) {
-  const std::string key =
-      Key(kernel_def->op(), DeviceType(kernel_def->device_type()),
-          kernel_def->label());
-
   // To avoid calling LoadDynamicKernels DO NOT CALL GlobalKernelRegistryTyped
   // here.
   // InitInternal gets called by static initializers, so it ends up executing
@@ -1409,11 +1486,10 @@ void OpKernelRegistrar::InitInternal(const KernelDef* kernel_def,
   // program flakily. Until we get rid of static initializers in kernel
   // registration mechanism, we have this workaround here.
   auto global_registry =
-      reinterpret_cast<KernelRegistry*>(GlobalKernelRegistry());
+      reinterpret_cast<MutableKernelRegistry*>(GlobalKernelRegistry());
   mutex_lock l(global_registry->mu);
-  global_registry->registry.emplace(
-      key,
-      KernelRegistration(*kernel_def, kernel_class_name, std::move(factory)));
+  global_registry->registrations.emplace_back(*kernel_def, kernel_class_name,
+                                              std::move(factory));
   global_registry->version.fetch_add(1);
   delete kernel_def;
 }
@@ -1456,59 +1532,69 @@ absl::Status FindKernelRegistration(
 
   const std::string& label = GetKernelLabelAttr(node_attrs);
 
-  const std::string key = Key(node_op, device_type, label);
   const KernelRegistry* typed_registry =
       registry ? registry : GlobalKernelRegistryTyped();
-  auto regs = typed_registry->registry.equal_range(key);
-  for (auto iter = regs.first; iter != regs.second; ++iter) {
-    // If there is a kernel registered for the op and device_type,
-    // check that the attrs match.
-    bool match;
-    TF_RETURN_IF_ERROR(KernelAttrsMatch(iter->second.def, node_attrs, &match));
-    if (match) {
-      if (*reg != nullptr) {
-        if ((*reg)->def.priority() == iter->second.def.priority()) {
-          return absl::InvalidArgumentError(absl::StrCat(
-              "Multiple OpKernel registrations match NodeDef at the same "
-              "priority '",
-              FormatNodeDefForError(node_name, has_experimental_debug_info,
-                                    experimental_debug_info),
-              "': '", (*reg)->def.ShortDebugString(), "' and '",
-              iter->second.def.ShortDebugString(), "'"));
-        } else if ((*reg)->def.priority() > iter->second.def.priority()) {
-          continue;
+  const KernelKey key{node_op, device_type.type_string(), label};
+  if (auto group_it = typed_registry->index.find(key);
+      group_it != typed_registry->index.end()) {
+    const KernelRegistry::Range range = group_it->second;
+    for (uint32_t i = 0; i < range.size; ++i) {
+      const KernelRegistration* candidate =
+          typed_registry->entries[range.offset + i];
+      // If there is a kernel registered for the op and device_type,
+      // check that the attrs match.
+      bool match;
+      TF_RETURN_IF_ERROR(KernelAttrsMatch(candidate->def, node_attrs, &match));
+      if (match) {
+        if (*reg != nullptr) {
+          if ((*reg)->def.priority() == candidate->def.priority()) {
+            return absl::InvalidArgumentError(absl::StrCat(
+                "Multiple OpKernel registrations match NodeDef at the same "
+                "priority '",
+                FormatNodeDefForError(node_name, has_experimental_debug_info,
+                                      experimental_debug_info),
+                "': '", (*reg)->def.ShortDebugString(), "' and '",
+                candidate->def.ShortDebugString(), "'"));
+          } else if ((*reg)->def.priority() > candidate->def.priority()) {
+            continue;
+          }
+          // candidate's priority is higher than *reg.
         }
-        // iter->second's priority is higher than *reg.
+        *reg = candidate;
+      } else {
+        *was_attr_mismatch = true;
       }
-      *reg = &iter->second;
-    } else {
-      *was_attr_mismatch = true;
     }
   }
   // Check if no device specific registrations found. If not, try finding a
   // default kernel.
   if (*reg == nullptr &&
       !IsSymbolicExecutionDevice(device_type.type_string())) {
-    const std::string default_key = Key(node_op, DEVICE_DEFAULT, label);
-    auto regs = typed_registry->registry.equal_range(default_key);
-    for (auto iter = regs.first; iter != regs.second; ++iter) {
-      // If there is a kernel registered for the op and device_type,
-      // check that the attrs match.
-      bool match;
-      TF_RETURN_IF_ERROR(
-          KernelAttrsMatch(iter->second.def, node_attrs, &match));
-      if (match) {
-        if (*reg != nullptr) {
-          return absl::InvalidArgumentError(absl::StrCat(
-              "Multiple Default OpKernel registrations match NodeDef '",
-              FormatNodeDefForError(node_name, has_experimental_debug_info,
-                                    experimental_debug_info),
-              "': '", (*reg)->def.ShortDebugString(), "' and '",
-              iter->second.def.ShortDebugString(), "'"));
+    const KernelKey default_key{node_op, DEVICE_DEFAULT, label};
+    if (auto group_it = typed_registry->index.find(default_key);
+        group_it != typed_registry->index.end()) {
+      const KernelRegistry::Range range = group_it->second;
+      for (uint32_t i = 0; i < range.size; ++i) {
+        const KernelRegistration* candidate =
+            typed_registry->entries[range.offset + i];
+        // If there is a kernel registered for the op and device_type,
+        // check that the attrs match.
+        bool match;
+        TF_RETURN_IF_ERROR(
+            KernelAttrsMatch(candidate->def, node_attrs, &match));
+        if (match) {
+          if (*reg != nullptr) {
+            return absl::InvalidArgumentError(absl::StrCat(
+                "Multiple Default OpKernel registrations match NodeDef '",
+                FormatNodeDefForError(node_name, has_experimental_debug_info,
+                                      experimental_debug_info),
+                "': '", (*reg)->def.ShortDebugString(), "' and '",
+                candidate->def.ShortDebugString(), "'"));
+          }
+          *reg = candidate;
+        } else {
+          *was_attr_mismatch = true;
         }
-        *reg = &iter->second;
-      } else {
-        *was_attr_mismatch = true;
       }
     }
 
@@ -1706,9 +1792,9 @@ KernelList GetFilteredRegisteredKernels(
     TF_NO_THREAD_SAFETY_ANALYSIS {
   const KernelRegistry* const typed_registry = GlobalKernelRegistryTyped();
   KernelList kernel_list;
-  kernel_list.mutable_kernel()->Reserve(typed_registry->registry.size());
-  for (const auto& p : typed_registry->registry) {
-    const KernelDef& kernel_def = p.second.def;
+  kernel_list.mutable_kernel()->Reserve(typed_registry->entries.size());
+  for (const KernelRegistration* reg : typed_registry->entries) {
+    const KernelDef& kernel_def = reg->def;
     if (predicate(kernel_def)) {
       *kernel_list.add_kernel() = kernel_def;
     }
@@ -1855,8 +1941,8 @@ bool FindArgInOp(absl::string_view arg_name,
 absl::Status ValidateKernelRegistrations(const OpRegistryInterface& op_registry)
     TF_NO_THREAD_SAFETY_ANALYSIS {
   auto typed_registry = GlobalKernelRegistryTyped();
-  for (const auto& key_registration : typed_registry->registry) {
-    const KernelDef& kernel_def(key_registration.second.def);
+  for (const KernelRegistration* reg : typed_registry->entries) {
+    const KernelDef& kernel_def(reg->def);
     const OpRegistrationData* op_reg_data;
     const absl::Status status =
         op_registry.LookUp(kernel_def.op(), &op_reg_data);

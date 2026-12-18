@@ -15,11 +15,14 @@ limitations under the License.
 
 #include "tensorflow/core/framework/op_kernel.h"
 
+#include <atomic>
 #include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 
 #include "absl/strings/str_cat.h"
+#include "absl/synchronization/notification.h"
 #include "tensorflow/core/framework/allocator.h"
 #include "tensorflow/core/framework/attr_value.pb.h"
 #include "tensorflow/core/framework/attr_value_util.h"
@@ -29,12 +32,14 @@ limitations under the License.
 #include "tensorflow/core/framework/op_kernel_test_base.h"
 #include "tensorflow/core/framework/tensor_shape.pb.h"
 #include "tensorflow/core/framework/tensor_util.h"
+#include "tensorflow/core/framework/types.h"
 #include "tensorflow/core/framework/types.pb.h"
 #include "tensorflow/core/graph/graph.h"
 #include "tensorflow/core/lib/core/errors.h"
 #include "tensorflow/core/lib/core/status_test_util.h"
 #include "tensorflow/core/lib/strings/str_util.h"
 #include "tensorflow/core/lib/strings/strcat.h"
+#include "tensorflow/core/platform/env.h"
 #include "tensorflow/core/platform/logging.h"
 #include "tensorflow/core/platform/protobuf.h"
 #include "tensorflow/core/platform/status_matchers.h"
@@ -1226,6 +1231,151 @@ TEST(RegisterKernelMacro, ExtractName) {
   static constexpr char const* kExtractedName =
       EXTRACT_KERNEL_NAME_TO_STRING(Name(kName).Label("Label"));
   EXPECT_THAT(kExtractedName, ::testing::StrEq(kName));
+}
+
+REGISTER_OP("SameDevicePriorityOp");
+REGISTER_KERNEL_BUILDER(
+    Name("SameDevicePriorityOp").Device(DEVICE_CPU).Priority(1),
+    LabeledKernel<1>);
+REGISTER_KERNEL_BUILDER(
+    Name("SameDevicePriorityOp").Device(DEVICE_CPU).Priority(3),
+    LabeledKernel<3>);
+
+REGISTER_OP("SameDevicePriorityReverseOp");
+REGISTER_KERNEL_BUILDER(
+    Name("SameDevicePriorityReverseOp").Device(DEVICE_CPU).Priority(3),
+    LabeledKernel<3>);
+REGISTER_KERNEL_BUILDER(
+    Name("SameDevicePriorityReverseOp").Device(DEVICE_CPU).Priority(1),
+    LabeledKernel<1>);
+
+TEST_F(LabelTest, SameDevicePrioritySelection) {
+  EXPECT_EQ("LabeledKernel<3>",
+            GetKernelClassName("SameDevicePriorityOp", DEVICE_CPU, {}));
+  EXPECT_EQ("LabeledKernel<3>",
+            GetKernelClassName("SameDevicePriorityReverseOp", DEVICE_CPU, {}));
+}
+
+REGISTER_OP("DefaultDeviceOnlyOp");
+REGISTER_KERNEL_BUILDER(Name("DefaultDeviceOnlyOp").Device(DEVICE_DEFAULT),
+                        LabeledKernel<10>);
+
+REGISTER_OP("DefaultAndSpecificDeviceOp");
+REGISTER_KERNEL_BUILDER(
+    Name("DefaultAndSpecificDeviceOp").Device(DEVICE_DEFAULT),
+    LabeledKernel<11>);
+REGISTER_KERNEL_BUILDER(Name("DefaultAndSpecificDeviceOp").Device(DEVICE_GPU),
+                        LabeledKernel<12>);
+
+REGISTER_OP("DuplicateDefaultDeviceOp");
+REGISTER_KERNEL_BUILDER(Name("DuplicateDefaultDeviceOp").Device(DEVICE_DEFAULT),
+                        LabeledKernel<13>);
+REGISTER_KERNEL_BUILDER(Name("DuplicateDefaultDeviceOp").Device(DEVICE_DEFAULT),
+                        LabeledKernel<14>);
+
+TEST_F(LabelTest, DefaultDeviceFallback) {
+  EXPECT_EQ("LabeledKernel<10>",
+            GetKernelClassName("DefaultDeviceOnlyOp", DEVICE_CPU, {}));
+  EXPECT_EQ("LabeledKernel<10>",
+            GetKernelClassName("DefaultDeviceOnlyOp", DEVICE_GPU, {}));
+  EXPECT_EQ("LabeledKernel<11>",
+            GetKernelClassName("DefaultAndSpecificDeviceOp", DEVICE_CPU, {}));
+  EXPECT_EQ("LabeledKernel<12>",
+            GetKernelClassName("DefaultAndSpecificDeviceOp", DEVICE_GPU, {}));
+  ExpectFailure("DuplicateDefaultDeviceOp", DEVICE_CPU, {},
+                error::INVALID_ARGUMENT);
+}
+
+TEST(RegisteredKernels, ListingFollowsRegistrationOrder) {
+  auto test4 = GetRegisteredKernelsForOp("Test4");
+  ASSERT_EQ(test4.kernel_size(), 2);
+  EXPECT_EQ(test4.kernel(0).device_type(), "CPU");
+  EXPECT_EQ(test4.kernel(1).device_type(), "GPU");
+
+  auto labeled = GetRegisteredKernelsForOp("LabeledKernel");
+  ASSERT_EQ(labeled.kernel_size(), 4);
+  EXPECT_EQ(labeled.kernel(0).label(), "");
+  EXPECT_EQ(labeled.kernel(1).label(), "one");
+  EXPECT_EQ(labeled.kernel(2).label(), "dupe");
+  EXPECT_EQ(labeled.kernel(3).label(), "dupe");
+}
+
+REGISTER_OP("LateDynamicOp");
+
+TEST_F(OpKernelTest, LateRegistrationRefreshesSnapshotAcrossThreads) {
+  static std::atomic<int> run_counter{0};
+  const std::string label = absl::StrCat(
+      "late_label_", run_counter.fetch_add(1, std::memory_order_relaxed));
+
+  NodeDef existing_node_def = CreateNodeDef("Test1", {DT_FLOAT, DT_INT32});
+  const KernelDef* existing_def = nullptr;
+  std::string existing_class_name;
+  TF_ASSERT_OK(FindKernelDef(DEVICE_CPU, existing_node_def, &existing_def,
+                             &existing_class_name));
+  ASSERT_NE(existing_def, nullptr);
+  EXPECT_EQ(existing_def->op(), "Test1");
+  EXPECT_EQ(existing_class_name, "DummyKernel");
+
+  NodeDef late_node_def = CreateNodeDef("LateDynamicOp", {});
+  AttrValue label_attr;
+  label_attr.set_s(label);
+  late_node_def.mutable_attr()->insert({"_kernel", label_attr});
+
+  EXPECT_FALSE(KernelDefAvailable(DEVICE_CPU, late_node_def));
+
+  absl::Notification worker_warmed;
+  absl::Notification late_registered;
+  bool worker_saw_before = true;
+  absl::Status worker_after_status;
+  const KernelDef* worker_after_def = nullptr;
+  std::string worker_after_class;
+
+  std::unique_ptr<Thread> worker(Env::Default()->StartThread(
+      ThreadOptions{}, "late_kernel_reg_worker", [&]() {
+        worker_saw_before = KernelDefAvailable(DEVICE_CPU, late_node_def);
+        worker_warmed.Notify();
+        late_registered.WaitForNotification();
+        worker_after_status = FindKernelDef(
+            DEVICE_CPU, late_node_def, &worker_after_def, &worker_after_class);
+      }));
+
+  worker_warmed.WaitForNotification();
+
+  const KernelDef* built_def = KernelDefBuilder("LateDynamicOp")
+                                   .Device(DEVICE_CPU)
+                                   .Label(label.c_str())
+                                   .Build();
+  kernel_factory::OpKernelRegistrar registrar(
+      built_def, "LateDynamicKernel",
+      +[](OpKernelConstruction* context) -> OpKernel* {
+        return new DummyKernel(context);
+      });
+  (void)registrar;
+
+  late_registered.Notify();
+  worker.reset();
+
+  EXPECT_FALSE(worker_saw_before);
+  TF_EXPECT_OK(worker_after_status);
+  ASSERT_NE(worker_after_def, nullptr);
+  EXPECT_EQ(worker_after_class, "LateDynamicKernel");
+  EXPECT_EQ(worker_after_def->label(), label);
+
+  EXPECT_TRUE(KernelDefAvailable(DEVICE_CPU, late_node_def));
+  const KernelDef* main_after_def = nullptr;
+  std::string main_after_class;
+  TF_ASSERT_OK(FindKernelDef(DEVICE_CPU, late_node_def, &main_after_def,
+                             &main_after_class));
+  EXPECT_EQ(main_after_def, worker_after_def);
+  EXPECT_EQ(main_after_class, "LateDynamicKernel");
+
+  // Pointer obtained before late registration must remain valid and unchanged.
+  const KernelDef* existing_def_after = nullptr;
+  TF_ASSERT_OK(FindKernelDef(DEVICE_CPU, existing_node_def, &existing_def_after,
+                             nullptr));
+  ASSERT_EQ(existing_def_after, existing_def);
+  EXPECT_EQ(existing_def->op(), "Test1");
+  EXPECT_EQ(existing_def->device_type(), "CPU");
 }
 
 }  // namespace
