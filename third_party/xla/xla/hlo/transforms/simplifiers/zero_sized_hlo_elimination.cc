@@ -30,7 +30,6 @@ limitations under the License.
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/util.h"
-#include "tsl/platform/errors.h"
 
 namespace xla {
 
@@ -80,9 +79,9 @@ absl::StatusOr<bool> ZeroSizedHloElimination::RunImpl(
       } else if (instruction->opcode() == HloOpcode::kParameter &&
                  !instruction->HasControlDependencies() &&
                  !instruction->IsDead()) {
-        HloInstruction* constant =
-            comp->AddInstruction(HloInstruction::CreateConstant(
-                Literal::CreateFromShape(instruction->shape())));
+        HloInstruction* constant = comp->AddInstruction(
+            HloInstruction::CreateConstant(Literal::CreateFromShape(shape)));
+        constant->copy_sharding(instruction);
         ABSL_RETURN_IF_ERROR(instruction->ReplaceAllUsesWith(constant));
         changed = true;
       }

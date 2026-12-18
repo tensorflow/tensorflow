@@ -18,14 +18,19 @@ limitations under the License.
 #include <memory>
 
 #include <gmock/gmock.h>
+#include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/string_view.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
+#include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
+#include "xla/hlo/ir/hlo_sharding.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/hlo/testlib/test.h"
+#include "xla/layout_util.h"
 #include "xla/literal_util.h"
 #include "xla/service/spmd/shardy/constants.h"
 #include "xla/service/spmd/shardy/utils.h"
@@ -37,6 +42,7 @@ limitations under the License.
 namespace xla {
 namespace {
 
+using ::absl_testing::IsOkAndHolds;
 using ::testing::Each;
 using ::testing::Eq;
 using ::testing::Property;
@@ -128,6 +134,115 @@ TEST_F(ZeroSizedHloEliminationTest, ZeroSizedInstructionWithoutLayoutFolded) {
   EXPECT_THAT(entry->parameter_instructions(),
               Each(Property(&HloInstruction::user_count, Eq(0))));
   EXPECT_EQ(entry->root_instruction()->opcode(), HloOpcode::kConstant);
+}
+
+TEST_F(ZeroSizedHloEliminationTest,
+       PreservesParameterShardingOnReplacementConstant) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule sharded_zero_sized_param
+
+ENTRY main {
+  %zero_param = f32[0,4] parameter(0), sharding={mesh['x'=2], [{}, {'x'}]}
+  %data_param = f32[2,4] parameter(1), sharding={mesh['x'=2], [{}, {'x'}]}
+  ROOT %cat = f32[2,4] concatenate(%zero_param, %data_param), dimensions={0}
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  const HloComputation* entry = module->entry_computation();
+  const HloInstruction* zero_param = entry->parameter_instruction(0);
+  ASSERT_TRUE(zero_param->has_sharding());
+  const HloSharding expected_sharding = zero_param->sharding();
+
+  EXPECT_THAT(ZeroSizedHloElimination().Run(module.get()), IsOkAndHolds(true));
+  EXPECT_EQ(zero_param->user_count(), 0);
+  ASSERT_TRUE(zero_param->has_sharding());
+  EXPECT_EQ(zero_param->sharding(), expected_sharding);
+  const HloInstruction* root = entry->root_instruction();
+  ASSERT_EQ(root->opcode(), HloOpcode::kConcatenate);
+  const HloInstruction* replacement = root->operand(0);
+  EXPECT_EQ(replacement->opcode(), HloOpcode::kConstant);
+  ASSERT_TRUE(replacement->has_sharding());
+  EXPECT_EQ(replacement->sharding(), expected_sharding);
+}
+
+TEST_F(ZeroSizedHloEliminationTest,
+       PreservesManualParameterShardingOnReplacementConstant) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule manual_zero_sized_param
+
+ENTRY main {
+  %zero_param = f32[0,2] parameter(0), sharding={mesh['x'=2], manual}
+  %data_param = f32[2,2] parameter(1), sharding={mesh['x'=2], manual}
+  ROOT %cat = f32[2,2] concatenate(%zero_param, %data_param), dimensions={0}
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  const HloComputation* entry = module->entry_computation();
+  const HloInstruction* zero_param = entry->parameter_instruction(0);
+  ASSERT_TRUE(zero_param->has_sharding());
+  const HloSharding expected_sharding = zero_param->sharding();
+
+  EXPECT_THAT(ZeroSizedHloElimination().Run(module.get()), IsOkAndHolds(true));
+  EXPECT_EQ(zero_param->user_count(), 0);
+  ASSERT_TRUE(zero_param->has_sharding());
+  EXPECT_EQ(zero_param->sharding(), expected_sharding);
+  const HloInstruction* root = entry->root_instruction();
+  ASSERT_EQ(root->opcode(), HloOpcode::kConcatenate);
+  const HloInstruction* replacement = root->operand(0);
+  EXPECT_EQ(replacement->opcode(), HloOpcode::kConstant);
+  ASSERT_TRUE(replacement->has_sharding());
+  EXPECT_EQ(replacement->sharding(), expected_sharding);
+  EXPECT_TRUE(replacement->sharding().IsManual());
+}
+
+TEST_F(ZeroSizedHloEliminationTest, PreservesShardingOnEliminatedZeroSizedOp) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule sharded_zero_sized_op
+
+ENTRY main {
+  %zero_param = f32[0,4] parameter(0), sharding={mesh['x'=2], [{}, {'x'}]}
+  ROOT %tanh = f32[0,4] tanh(%zero_param), sharding={mesh['x'=2], [{}, {}]}
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  const HloSharding expected_sharding =
+      module->entry_computation()->root_instruction()->sharding();
+
+  EXPECT_THAT(ZeroSizedHloElimination().Run(module.get()), IsOkAndHolds(true));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  EXPECT_EQ(root->opcode(), HloOpcode::kConstant);
+  ASSERT_TRUE(root->has_sharding());
+  EXPECT_EQ(root->sharding(), expected_sharding);
+}
+
+TEST_F(ZeroSizedHloEliminationTest,
+       ReplacesLayoutlessParameterUsesWithConstant) {
+  Shape zero_shape = ShapeUtil::MakeShape(F32, {0, 4});
+  zero_shape.clear_layout();
+  HloComputation::Builder builder("layoutless_param");
+  HloInstruction* zero_param = builder.AddInstruction(
+      HloInstruction::CreateParameter(0, zero_shape, "zero_param"));
+  HloInstruction* data_param =
+      builder.AddInstruction(HloInstruction::CreateParameter(
+          1, ShapeUtil::MakeShape(F32, {2, 4}), "data_param"));
+  builder.AddInstruction(HloInstruction::CreateConcatenate(
+      ShapeUtil::MakeShape(F32, {2, 4}), {zero_param, data_param},
+      /*dimension=*/0));
+  std::unique_ptr<HloModule> module =
+      CreateNewVerifiedModule("layoutless_param_module");
+  module->AddEntryComputation(builder.Build());
+
+  EXPECT_THAT(ZeroSizedHloElimination().Run(module.get()), IsOkAndHolds(true));
+  const HloComputation* entry = module->entry_computation();
+  EXPECT_EQ(entry->parameter_instruction(0)->user_count(), 0);
+  const HloInstruction* root = entry->root_instruction();
+  ASSERT_EQ(root->opcode(), HloOpcode::kConcatenate);
+  const HloInstruction* replacement = root->operand(0);
+  EXPECT_EQ(replacement->opcode(), HloOpcode::kConstant);
+  EXPECT_TRUE(LayoutUtil::HasLayout(replacement->shape()));
 }
 
 }  // namespace

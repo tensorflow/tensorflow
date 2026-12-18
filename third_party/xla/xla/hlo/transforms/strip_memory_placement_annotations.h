@@ -23,11 +23,36 @@ limitations under the License.
 
 namespace xla {
 
-// Pass which strips memory placement annotations (custom calls like
-// annotate_device_placement, MoveToHost, MoveToDevice) from the HLO module,
-// replacing them with their input operands.
+// Pass that strips memory placement annotations (`annotate_device_placement`,
+// `MoveToHost`, `MoveToDevice`) from the HLO module.
+//
+// Each annotation must have a single operand with a compatible shape.
+// - Under `ShardingMode::kPreShardingPropagation` (default), an unsharded
+//   annotation forwards its operand, and a sharded annotation copies its
+//   sharding onto an unsharded operand.
+// - Under `ShardingMode::kPostShardingPropagation`, operands are never mutated
+//   in place: an unsharded annotation or operand is treated as implicitly
+//   replicated (except unsharded `kRng`, `kReverse`, and `kGetTupleElement`
+//   operands, whose implicit shardings `SpmdPartitioner` derives separately).
+// - When the annotation and operand have differing shardings (or an unsharded
+//   non-implicitly-replicated operand under `kPostShardingPropagation`):
+//   - For array shapes, inserts a `kCopy` carrying the annotation's sharding
+//     (if present), metadata, and original value (without propagating
+//     memory-placement frontend attributes).
+//   - For tuple shapes, returns an `InvalidArgumentError`.
+//   - For other non-array shapes (e.g., `token[]`, `opaque[]`), forwards the
+//     operand directly.
 class StripMemoryPlacementAnnotations : public HloModulePass {
  public:
+  enum class ShardingMode {
+    kPreShardingPropagation,
+    kPostShardingPropagation,
+  };
+
+  explicit StripMemoryPlacementAnnotations(
+      ShardingMode sharding_mode = ShardingMode::kPreShardingPropagation)
+      : sharding_mode_(sharding_mode) {}
+
   absl::string_view name() const override {
     return "strip-memory-placement-annotations";
   }
@@ -36,6 +61,9 @@ class StripMemoryPlacementAnnotations : public HloModulePass {
   absl::StatusOr<bool> RunImpl(
       HloModule* module,
       const absl::flat_hash_set<absl::string_view>& execution_threads) override;
+
+ private:
+  ShardingMode sharding_mode_;
 };
 
 }  // namespace xla

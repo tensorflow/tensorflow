@@ -94,7 +94,6 @@ limitations under the License.
 #include "xla/backends/cpu/ynn_support.h"
 #include "xla/comparison_util.h"
 #include "xla/hlo/analysis/hlo_ordering.h"
-#include "xla/hlo/ir/dfs_hlo_visitor_with_default.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -186,7 +185,6 @@ limitations under the License.
 #include "xla/hlo/transforms/while_loop_invariant_code_motion.h"
 #include "xla/hlo/transforms/while_loop_trip_count_annotator.h"
 #include "xla/literal_pool.h"
-#include "xla/map_util.h"
 #include "xla/service/buffer_assignment.h"
 #include "xla/service/call_graph.h"
 #include "xla/service/compiled_module.h"
@@ -224,7 +222,6 @@ limitations under the License.
 #include "xla/service/xla_transform.h"
 #include "xla/shape.h"
 #include "xla/shape_pool.h"
-#include "xla/shape_util.h"
 #include "xla/status_macros.h"
 #include "xla/stream_executor/host/host_platform_id.h"
 #include "xla/stream_executor/platform.h"
@@ -514,13 +511,6 @@ absl::Status CpuCompiler::RunHloPassesThroughLayoutAssn(
   async_collective_pipeline.AddPass<AsyncCollectiveReplacer>(acr_config);
   ABSL_RETURN_IF_ERROR(async_collective_pipeline.Run(module).status());
 
-  // Strip memory placement annotations early before SPMD partitioner runs.
-  {
-    HloPassPipeline pre_spmd_pipeline("pre-spmd-partitioner");
-    pre_spmd_pipeline.AddPass<StripMemoryPlacementAnnotations>();
-    ABSL_RETURN_IF_ERROR(pre_spmd_pipeline.Run(module).status());
-  }
-
   if (num_partitions > 1) {
     if (!module->config().use_spmd_partitioning()) {
       return InvalidArgument(
@@ -533,10 +523,15 @@ absl::Status CpuCompiler::RunHloPassesThroughLayoutAssn(
     AddHloVerifier(&spmd_pipeline);
     spmd_pipeline.AddPass<FlattenCallGraph>();
     spmd_pipeline.AddPass<CallInliner>();
-    spmd_pipeline.AddPass<ZeroSizedHloElimination>();
     if (use_shardy_partitioner) {
       spmd_pipeline.AddPass<sdy::ShardyXLA>();
+      spmd_pipeline.AddPass<StripMemoryPlacementAnnotations>(
+          StripMemoryPlacementAnnotations::ShardingMode::
+              kPostShardingPropagation);
+      spmd_pipeline.AddPass<ZeroSizedHloElimination>();
     } else {
+      spmd_pipeline.AddPass<StripMemoryPlacementAnnotations>();
+      spmd_pipeline.AddPass<ZeroSizedHloElimination>();
       spmd_pipeline.AddPass<ShardingPropagation>(
           /*is_spmd=*/true, /*propagate_metadata=*/false);
     }
@@ -576,6 +571,7 @@ absl::Status CpuCompiler::RunHloPassesThroughLayoutAssn(
       sharding_removal_pipeline.AddPass<sdy::ShardyXLA>(
           /*runSdyShardingPropagation=*/false);
     }
+    sharding_removal_pipeline.AddPass<StripMemoryPlacementAnnotations>();
     sharding_removal_pipeline.AddPass<ControlDepRewriter>();
     sharding_removal_pipeline.AddPass<NullaryFunctionWrapInliner>();
     sharding_removal_pipeline.AddPass<HloDCE>();
