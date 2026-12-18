@@ -1,0 +1,23 @@
+// RUN: fusion_to_triton %s 2>&1 | FileCheck %s
+
+// CHECK: FAILED_PRECONDITION:{{.*}}not divisible by the selected tile span 8 (size 4 * stride 2)
+fusion {
+  p0 = s32[4] parameter(0)
+  p1 = s32[4] parameter(1)
+  cat = s32[8] concatenate(p0, p1), dimensions={0}
+  ROOT sliced = s32[4] slice(cat), slice={[0:8:2]}
+}
+
+ENTRY main {
+  p0 = s32[4] parameter(0)
+  p1 = s32[4] parameter(1)
+  ROOT fusion = s32[4] fusion(p0, p1), kind=kCustom,
+    calls=fusion, backend_config={
+    "fusion_backend_config":{
+      "kind":"__triton_nested_gemm_fusion",
+      "block_level_fusion_config":{
+        "output_tiles":[{"sizes":["4"]}],
+        "num_warps":"1",
+        "num_ctas":"1",
+        "num_stages":"1"}}}
+}

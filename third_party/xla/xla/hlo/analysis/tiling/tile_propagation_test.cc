@@ -16,6 +16,7 @@ limitations under the License.
 #include "xla/hlo/analysis/tiling/tile_propagation.h"
 
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -67,6 +68,29 @@ class TilePropagationTest : public HloHardwareIndependentTestBase {
     CHECK_OK(module_or);
     module_ = std::move(module_or.value());
     return module_->entry_computation()->root_instruction();
+  }
+
+  absl::StatusOr<std::unique_ptr<TilingSpace>> PropagateToConcat(
+      absl::string_view hlo_text, absl::Span<const int64_t> tile_sizes = {}) {
+    HloInstruction* slice = ParseAndGetRoot(hlo_text);
+    absl::StatusOr<std::unique_ptr<TilingSpace>> space = TilingSpace::Create(
+        *HloFusionAdaptor::ForInstruction(slice), &mlir_context_);
+    if (!space.ok()) return space.status();
+    if (!tile_sizes.empty()) {
+      if (absl::Status s = (*space)->AssignTileSizes(tile_sizes); !s.ok()) {
+        return s;
+      }
+    }
+    absl::StatusOr<Tiles> slice_operands =
+        PropagateTileToInput(**space, *slice, (*space)->tiled_roots()[0], 0);
+    if (!slice_operands.ok()) return slice_operands.status();
+    if (absl::Status s = PropagateTileToInput(**space, *slice->operand(0),
+                                              (*slice_operands)[0], 0)
+                             .status();
+        !s.ok()) {
+      return s;
+    }
+    return space;
   }
 
   mlir::MLIRContext mlir_context_;
@@ -2738,6 +2762,112 @@ TEST_F(TilePropagationTest, ConcatenateRejectsNonPositiveTileSizeSymbolic) {
                  HasSubstr(absl::StrCat("The tile size ", bad_size,
                                         " must be positive."))));
   }
+}
+
+TEST_F(TilePropagationTest, ConcatenateRejectsInvalidStride) {
+  HloInstruction* root = ParseAndGetRoot(R"(
+    HloModule m
+    ENTRY e {
+      p0 = f32[16] parameter(0)
+      p1 = f32[32] parameter(1)
+      ROOT concatenate = f32[48] concatenate(p0, p1), dimensions={0}
+    }
+  )");
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
+                          &mlir_context_));
+  ASSERT_OK(tiling_space->AssignTileSizes({4}));
+  const OpTile& root_tile = tiling_space->tiled_roots()[0];
+
+  auto make_tile_with_stride = [&](SymbolicExpr stride) {
+    return OpTile{*tiling_space, root_tile.offsets(), root_tile.sizes(),
+                  SmallVector<SymbolicExpr, 1>{stride},
+                  root_tile.upper_bounds()};
+  };
+
+  EXPECT_THAT(PropagateTileToInput(
+                  *tiling_space, *root,
+                  make_tile_with_stride(CreateDimExpr(0, &mlir_context_)), 0),
+              StatusIs(absl::StatusCode::kFailedPrecondition,
+                       HasSubstr("is not a constant.")));
+
+  for (int64_t bad_stride : {0, -2}) {
+    EXPECT_THAT(
+        PropagateTileToInput(*tiling_space, *root,
+                             make_tile_with_stride(CreateSymbolicConstant(
+                                 bad_stride, &mlir_context_)),
+                             0),
+        StatusIs(absl::StatusCode::kFailedPrecondition,
+                 HasSubstr(absl::StrCat("The tile stride ", bad_stride,
+                                        " must be positive."))));
+  }
+
+  EXPECT_THAT(PropagateTileToInput(
+                  *tiling_space, *root,
+                  make_tile_with_stride(CreateSymbolicConstant(
+                      std::numeric_limits<int64_t>::max(), &mlir_context_)),
+                  0),
+              StatusIs(absl::StatusCode::kFailedPrecondition,
+                       HasSubstr("overflows int64_t.")));
+}
+
+constexpr absl::string_view kConcatStride2Hlo = R"(
+  HloModule m
+  ENTRY e {
+    p0 = f32[4] parameter(0)
+    p1 = f32[4] parameter(1)
+    cat = f32[8] concatenate(p0, p1), dimensions={0}
+    ROOT s = f32[4] slice(cat), slice={[0:8:2]}
+  }
+)";
+
+TEST_F(TilePropagationTest,
+       ConcatenateStride2SymbolicRequiresTileSpanAlignment) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> space,
+                       PropagateToConcat(kConcatStride2Hlo));
+  EXPECT_TRUE(space->IsSatisfiedBy({1}));
+  EXPECT_TRUE(space->IsSatisfiedBy({2}));
+  EXPECT_FALSE(space->IsSatisfiedBy({4}));
+}
+
+TEST_F(TilePropagationTest, ConcatenateStride2AllowsAlignedTileSpan) {
+  EXPECT_OK(PropagateToConcat(kConcatStride2Hlo, {2}));
+}
+
+TEST_F(TilePropagationTest, ConcatenateStride2RejectsMisalignedTileSpan) {
+  EXPECT_THAT(PropagateToConcat(kConcatStride2Hlo, {4}),
+              StatusIs(absl::StatusCode::kFailedPrecondition,
+                       HasSubstr("tile span 8 (size 4 * stride 2)")));
+}
+
+constexpr absl::string_view kConcatStride3Hlo = R"(
+  HloModule m
+  ENTRY e {
+    p0 = f32[4] parameter(0)
+    p1 = f32[4] parameter(1)
+    cat = f32[8] concatenate(p0, p1), dimensions={0}
+    ROOT s = f32[3] slice(cat), slice={[0:8:3]}
+  }
+)";
+
+// Size 1 is still valid when stride does not divide operand size because a
+// 1-element tile cannot cross an operand boundary.
+TEST_F(TilePropagationTest, ConcatenateStride3SymbolicAllowsOnlyUnitTileSize) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> space,
+                       PropagateToConcat(kConcatStride3Hlo));
+  EXPECT_TRUE(space->IsSatisfiedBy({1}));
+  EXPECT_FALSE(space->IsSatisfiedBy({2}));
+}
+
+TEST_F(TilePropagationTest, ConcatenateStride3AllowsUnitTileSize) {
+  EXPECT_OK(PropagateToConcat(kConcatStride3Hlo, {1}));
+}
+
+TEST_F(TilePropagationTest, ConcatenateStride3RejectsMisalignedTileSpan) {
+  EXPECT_THAT(PropagateToConcat(kConcatStride3Hlo, {2}),
+              StatusIs(absl::StatusCode::kFailedPrecondition,
+                       HasSubstr("tile span 6 (size 2 * stride 3)")));
 }
 
 TEST_F(TilePropagationTest, CanPropagateToInputOfScanOp) {

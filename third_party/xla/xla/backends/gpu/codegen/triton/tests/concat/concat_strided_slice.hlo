@@ -1,0 +1,32 @@
+// RUN: fusion_to_triton %s | FileCheck %s
+// RUN: triton_test_correctness %s
+
+// Verifies that a strided slice after concatenate compiles and executes
+// correctly when `tile_size * stride` (2 * 2 = 4) divides the operand size (4).
+fusion {
+  p0 = s32[4] parameter(0)
+  p1 = s32[4] parameter(1)
+  cat = s32[8] concatenate(p0, p1), dimensions={0}
+  ROOT sliced = s32[4] slice(cat), slice={[0:8:2]}
+}
+
+// CHECK: xtile.entry_func
+// CHECK: scf.if
+// CHECK: xtile.extract {{.*}} [2] [2] : memref<4xi32> -> tensor<2xi32>
+// CHECK: else
+// CHECK: xtile.extract {{.*}} [2] [2] : memref<4xi32> -> tensor<2xi32>
+// CHECK: xtile.insert {{.*}} [2] [1] : tensor<2xi32> -> memref<4xi32>
+
+ENTRY main {
+  p0 = s32[4] parameter(0)
+  p1 = s32[4] parameter(1)
+  ROOT fusion = s32[4] fusion(p0, p1), kind=kCustom,
+    calls=fusion, backend_config={
+    "fusion_backend_config":{
+      "kind":"__triton_nested_gemm_fusion",
+      "block_level_fusion_config":{
+        "output_tiles":[{"sizes":["2"]}],
+        "num_warps":"1",
+        "num_ctas":"1",
+        "num_stages":"1"}}}
+}
