@@ -46,6 +46,7 @@ limitations under the License.
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/Attributes.h"
+#include "mlir/IR/Block.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
@@ -2919,10 +2920,23 @@ absl::StatusOr<RootInsertTarget> EmitRootInsertTarget(
   return RootInsertTarget{dest_buffer, std::move(offsets)};
 }
 
+absl::Status EmitTiledScans(EmitterContext& emitter_ctx) {
+  const TiledHloRegion& root_region =
+      emitter_ctx.tiled_computation().tiled_root_region();
+  for (const TiledHloInstruction* tiled_hlo : root_region.instructions()) {
+    if (tiled_hlo->hlo()->opcode() == HloOpcode::kScan &&
+        !tiled_hlo->hlo_regions().empty()) {
+      ABSL_RETURN_IF_ERROR(EmitRegionInstructionWithDependencies(
+                          emitter_ctx, root_region, tiled_hlo)
+                          .status());
+    }
+  }
+  return absl::OkStatus();
+}
+
 // Emits the tiles of one program id: computes the tile offsets from
 // `schedule`, emits the fused computation and inserts the root tiles into
-// `output_buffers`. When a program id handles several tiles, the body goes into
-// an scf.for over them. Leaves the insertion point inside the emitted code.
+// `output_buffers`.
 absl::Status EmitTilesForProgramId(ImplicitLocOpBuilder& b,
                                    const HloFusionInstruction& fusion,
                                    const TiledHloComputation& tiled_computation,
@@ -2930,85 +2944,40 @@ absl::Status EmitTilesForProgramId(ImplicitLocOpBuilder& b,
                                    xtile::EntryFuncOp fn,
                                    ValueRange output_buffers, Value program_id,
                                    MLIRContext* mlir_context, bool is_cpu) {
-  Value tile_id = program_id;
-  // If there are more than one tile per pid, we need to add a scf.for loop to
-  // iterate through the tiles.
-  int64_t num_tiles_per_pid = schedule.GetNumTilesPerPid();
-  if (num_tiles_per_pid > 1) {
-    Value zero = arith::ConstantIndexOp::create(b, 0);
-    Value one = arith::ConstantIndexOp::create(b, 1);
-    SymbolicExpr pid_dim = CreateDimExpr(0, mlir_context);
-    SymbolicExpr num_tiles_expr =
-        CreateSymbolicConstant(schedule.num_tiles, mlir_context);
-    SymbolicExpr upper_bound_expr =
-        (num_tiles_expr - pid_dim * num_tiles_per_pid).min(num_tiles_per_pid);
-    SymbolicMap symbolic_map =
-        SymbolicMap::Get(mlir_context, /*num_dimensions=*/1, /*num_symbols=*/0,
-                         {upper_bound_expr});
-    Value upper_bound =
-        xla::ApplyIndexingOp::create(
-            b, ValueRange{program_id}, symbolic_map,
-            {IndexingMap::Variable{{0, schedule.num_pids - 1}, "pid"}},
-            /*range_vars=*/{})
-            .getResult(0);
-    auto for_op = mlir::scf::ForOp::create(b, zero, upper_bound, one);
-
-    tile_id = for_op.getInductionVar();
-    b.setInsertionPointToStart(for_op.getBody());
-  }
-  EmitterContext emitter_ctx{b,        &fusion, program_id,        tile_id,
-                             schedule, fn,      tiled_computation, is_cpu};
-
-  VLOG(2) << "EmitTiledComputation: " << tiled_computation.ToString();
-  ABSL_ASSIGN_OR_RETURN(
-      std::vector<ScopedSequentialDimBinding> fully_tiled_dim_bindings,
-      EmitFullyTiledSequentialDimensions(b, emitter_ctx, tiled_computation));
-  // Emit tiled scans first to open their loop and bind its induction variable,
-  // which epilogue instructions tiled along the scan dimension (e.g. an iota)
-  // depend on.
-  for (const TiledHloInstruction* tiled_hlo :
-       tiled_computation.tiled_root_region().instructions()) {
-    if (tiled_hlo->hlo()->opcode() == HloOpcode::kScan &&
-        !tiled_hlo->hlo_regions().empty()) {
-      ABSL_RETURN_IF_ERROR(
-          EmitRegionInstructionWithDependencies(
-              emitter_ctx, tiled_computation.tiled_root_region(), tiled_hlo)
-              .status());
-    }
-  }
-  ABSL_ASSIGN_OR_RETURN(
-      auto results,
-      EmitTiledComputation(emitter_ctx, tiled_computation.tiled_root_region(),
-                           tiled_computation.roots()));
-  // A root writes one buffer per tile, i.e. per output.
-  TF_RET_CHECK(output_buffers.size() == results.size());
-  int64_t buffer_index = 0;
-  for (const TiledHloInstruction* root : tiled_computation.roots()) {
-    const int64_t num_outputs = root->tiles().size();
-    TF_RET_CHECK(emitter_ctx.TiledHloToTensorValues(*root).size() ==
-                 num_outputs)
-        << "Mismatch between tiles and emitted results for "
-        << root->hlo()->ToString();
-    for (int64_t output_index = 0; output_index < num_outputs;
-         ++output_index, ++buffer_index) {
-      ABSL_ASSIGN_OR_RETURN(auto tile_info,
-                       TileInfo::Construct(emitter_ctx, *root, output_index));
-      ABSL_ASSIGN_OR_RETURN(
-          RootInsertTarget target,
-          EmitRootInsertTarget(emitter_ctx, *root->hlo(), output_index,
-                               tile_info, output_buffers[buffer_index]));
-      xtile::InsertTileOp::create(b, results[buffer_index], target.buffer,
-                                  target.offsets, tile_info.padded_tile_sizes(),
-                                  tile_info.tile_strides());
-    }
-  }
-  // Close the loop of a tiled scan, see SetOpenScanLoop.
-  if (mlir::scf::ForOp for_op = emitter_ctx.open_scan_loop()) {
-    b.setInsertionPointToEnd(for_op.getBody());
-    mlir::scf::YieldOp::create(b, emitter_ctx.open_scan_carries());
-    emitter_ctx.ResetOpenScanLoop();
-  }
-  return absl::OkStatus();
+  const int64_t num_tiles_per_pid = schedule.GetNumTilesPerPid();
+  SymbolicExpr count_expr =
+      num_tiles_per_pid > 1
+          ? (CreateSymbolicConstant(schedule.num_tiles, mlir_context) -
+             CreateDimExpr(0, mlir_context) * num_tiles_per_pid)
+                .min(num_tiles_per_pid)
+          : CreateSymbolicConstant(1, mlir_context);
+  return EmitTileLoop(
+      b, program_id, schedule.num_pids, count_expr,
+      static_cast<int32_t>(num_tiles_per_pid),
+      [&](Value tile_id) -> absl::Status {
+        EmitterContext emitter_ctx{
+            b,        &fusion, program_id,        tile_id,
+            schedule, fn,      tiled_computation, is_cpu};
+        int64_t num_stored = 0;
+        ABSL_RETURN_IF_ERROR(EmitTile(
+            emitter_ctx,
+            [&](const TiledHloInstruction& root, int64_t output_index,
+                int64_t result_index, TensorValue value,
+                const TileInfo& tile_info) -> absl::Status {
+              TF_RET_CHECK(result_index < output_buffers.size());
+              ABSL_ASSIGN_OR_RETURN(RootInsertTarget target,
+                               EmitRootInsertTarget(
+                                   emitter_ctx, *root.hlo(), output_index,
+                                   tile_info, output_buffers[result_index]));
+              xtile::InsertTileOp::create(
+                  b, value, target.buffer, target.offsets,
+                  tile_info.padded_tile_sizes(), tile_info.tile_strides());
+              ++num_stored;
+              return absl::OkStatus();
+            }));
+        TF_RET_CHECK(num_stored == static_cast<int64_t>(output_buffers.size()));
+        return absl::OkStatus();
+      });
 }
 
 absl::Status EmitGeneric(ImplicitLocOpBuilder& b,
@@ -3353,6 +3322,93 @@ absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> EmitXTileModuleWithBody(
     ABSL_RETURN_IF_ERROR(diagnostic_handler.consumeStatus(pm.run(*xtile_module)));
   }
   return xtile_module;
+}
+
+Value EvaluateBlockExpr(ImplicitLocOpBuilder& b, Value pid, int64_t num_pids,
+                        SymbolicExpr expr) {
+  CHECK_GT(num_pids, 0) << "EvaluateBlockExpr needs at least one block";
+  if (expr.IsConstantValue(0)) {
+    return MakeIndex(b, 0);
+  }
+  SymbolicMap symbolic_map = SymbolicMap::Get(
+      b.getContext(), /*num_dimensions=*/1, /*num_symbols=*/0, {expr});
+  return xla::ApplyIndexingOp::create(
+             b, ValueRange{pid}, symbolic_map,
+             {IndexingMap::Variable{{0, num_pids - 1}, "pid"}},
+             /*range_vars=*/{})
+      .getResult(0);
+}
+
+absl::Status EmitTileLoop(ImplicitLocOpBuilder& b, Value pid, int64_t num_pids,
+                          SymbolicExpr count_expr, int32_t max_count,
+                          absl::FunctionRef<absl::Status(Value)> body) {
+  CHECK_GT(max_count, 0) << "EmitTileLoop max_count must be positive";
+  mlir::OpBuilder::InsertionGuard guard(b);
+  if (max_count == 1) {
+    if (count_expr.IsConstantValue(1)) {
+      return body(MakeIndex(b, 0));
+    }
+    Value count = EvaluateBlockExpr(b, pid, num_pids, count_expr);
+    auto if_op = mlir::scf::IfOp::create(
+        b,
+        arith::CmpIOp::create(b, arith::CmpIPredicate::sgt, count,
+                              MakeIndex(b, 0)),
+        /*withElseRegion=*/false);
+    b.setInsertionPointToStart(if_op.thenBlock());
+    return body(MakeIndex(b, 0));
+  }
+  Value zero = MakeIndex(b, 0);
+  Value one = MakeIndex(b, 1);
+  Value count = EvaluateBlockExpr(b, pid, num_pids, count_expr);
+  auto for_op = mlir::scf::ForOp::create(b, zero, count, one);
+  b.setInsertionPointToStart(for_op.getBody());
+  return body(for_op.getInductionVar());
+}
+
+absl::Status EmitTile(
+    EmitterContext& emitter_ctx,
+    absl::FunctionRef<absl::Status(
+        const TiledHloInstruction& root, int64_t output_index,
+        int64_t result_index, TensorValue value, const TileInfo& tile_info)>
+        store) {
+  ImplicitLocOpBuilder& b = emitter_ctx.b();
+  mlir::OpBuilder::InsertionGuard guard(b);
+  const TiledHloComputation& tiled_computation =
+      emitter_ctx.tiled_computation();
+  VLOG(2) << "EmitTiledComputation: " << tiled_computation.ToString();
+  ABSL_ASSIGN_OR_RETURN(
+      std::vector<ScopedSequentialDimBinding> fully_tiled_dim_bindings,
+      EmitFullyTiledSequentialDimensions(b, emitter_ctx, tiled_computation));
+  // Emit tiled scans first to open their loop and bind its induction variable,
+  // which epilogue instructions tiled along the scan dimension (e.g. an iota)
+  // depend on.
+  ABSL_RETURN_IF_ERROR(EmitTiledScans(emitter_ctx));
+  ABSL_ASSIGN_OR_RETURN(
+      auto results,
+      EmitTiledComputation(emitter_ctx, tiled_computation.tiled_root_region(),
+                           tiled_computation.roots()));
+  int64_t result_index = 0;
+  for (const TiledHloInstruction* root : tiled_computation.roots()) {
+    const int64_t num_outputs = root->tiles().size();
+    TF_RET_CHECK(emitter_ctx.TiledHloToTensorValues(*root).size() ==
+                 num_outputs)
+        << "Mismatch between tiles and emitted results for "
+        << root->hlo()->ToString();
+    for (int64_t output_index = 0; output_index < num_outputs;
+         ++output_index, ++result_index) {
+      ABSL_ASSIGN_OR_RETURN(auto tile_info,
+                       TileInfo::Construct(emitter_ctx, *root, output_index));
+      ABSL_RETURN_IF_ERROR(store(*root, output_index, result_index,
+                            results[result_index], tile_info));
+    }
+  }
+  // Close the loop of a tiled scan, see SetOpenScanLoop.
+  if (mlir::scf::ForOp for_op = emitter_ctx.open_scan_loop()) {
+    b.setInsertionPointToEnd(for_op.getBody());
+    mlir::scf::YieldOp::create(b, emitter_ctx.open_scan_carries());
+    emitter_ctx.ResetOpenScanLoop();
+  }
+  return absl::OkStatus();
 }
 
 absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> EmitXTileModule(

@@ -16,6 +16,7 @@ limitations under the License.
 #ifndef XLA_CODEGEN_XTILE_CODEGEN_FUSION_EMITTER_H_
 #define XLA_CODEGEN_XTILE_CODEGEN_FUSION_EMITTER_H_
 
+#include <cstdint>
 #include <optional>
 #include <vector>
 
@@ -32,6 +33,7 @@ limitations under the License.
 #include "xla/autotuning.pb.h"
 #include "xla/codegen/xtile/codegen/emitter_helpers.h"
 #include "xla/codegen/xtile/ir/xtile_ops.h"
+#include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/analysis/tiling/scheduling.h"
 #include "xla/hlo/analysis/tiling/tiled_hlo.h"
 #include "xla/hlo/ir/hlo_instructions.h"
@@ -87,6 +89,42 @@ mlir::Value ApplyGroupSizeProgramIdRemapping(
     mlir::ImplicitLocOpBuilder& b, const HloFusionInstruction& fusion,
     const ::xla::TiledHloComputation& tiled_computation,
     const ::xla::Schedule& schedule, mlir::Value program_id);
+
+// Evaluates a single-dimension symbolic expression of block id `pid` in
+// `[0, num_pids)`. Returns constant 0 directly when `expr` is constant 0.
+mlir::Value EvaluateBlockExpr(mlir::ImplicitLocOpBuilder& b, mlir::Value pid,
+                              int64_t num_pids, SymbolicExpr expr);
+
+// Runs `body(tile_in_block)` for each tile assigned to `pid`.
+// Example: 10 tiles on 4 blocks -> blocks 0-1 run 3 tiles (0, 1, 2) and
+// blocks 2-3 run 2 tiles (0, 1) inside an scf.for loop.
+//  - `count_expr` is a 1-D symbolic expression of `pid` in `[0, num_pids)`,
+//    bounded above by `max_count` (which must be > 0).
+//  - `max_count == 1` and `count_expr` is constant 1 -> no loop, no guard;
+//    calls `body(0)`.
+//  - `max_count == 1` otherwise -> scf.if (count > 0), calls `body(0)`.
+//  - `max_count > 1` -> scf.for from 0 to `count` stepping by 1.
+//  - Leaves the builder's insertion point where it was on entry.
+absl::Status EmitTileLoop(mlir::ImplicitLocOpBuilder& b, mlir::Value pid,
+                          int64_t num_pids, SymbolicExpr count_expr,
+                          int32_t max_count,
+                          absl::FunctionRef<absl::Status(mlir::Value)> body);
+
+// Emits one tile of a tiled computation and hands every root tile to `store`.
+// Example: normal fusion inserts each root tile into its output buffer; a
+// phased peer-op fusion collects sends or outputs to write.
+//  - Binds full-tile sequential dims, emits tiled scans first, emits the root
+//    region, invokes `store` for every root output, then closes any open scan
+//    loop.
+//  - In `store`, `output_index` is the output index within `root` and
+//    `result_index` is the flat output index across all roots.
+//  - Leaves the builder's insertion point where it was on entry.
+absl::Status EmitTile(
+    EmitterContext& emitter_ctx,
+    absl::FunctionRef<absl::Status(
+        const TiledHloInstruction& root, int64_t output_index,
+        int64_t result_index, TensorValue value, const TileInfo& tile_info)>
+        store);
 
 }  // namespace xla::xtile
 

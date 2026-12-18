@@ -22,6 +22,7 @@ limitations under the License.
 #include "absl/log/check.h"
 #include "absl/status/statusor.h"
 #include "llvm/ADT/MapVector.h"
+#include "mlir/IR/MLIRContext.h"
 #include "xla/hlo/analysis/interval.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/analysis/tiling/tiled_hlo.h"
@@ -122,6 +123,25 @@ struct BlockRangeScheduleOptions {
   // Unused when num_groups == 1.
   int64_t group_dim = 0;
 };
+
+// Which tiles inside a group one block handles.
+// Example: 10 tiles, 4 blocks, start_block 1 -> block 1 gets first = 0,
+// count = 3; max_count = 3.
+struct BlockTiles {
+  SymbolicExpr first;
+  SymbolicExpr count;
+  int32_t max_count = 0;
+};
+
+// Returns which tiles in its group each block handles.
+// Example: 2 GPUs, 8 blocks (4 per GPU), 10 tiles per GPU, start_block 1 ->
+// blocks 1 and 5 get first = 0, count = 3; blocks 0 and 4 get first = 8,
+// count = 2.
+//  - `first` and `count` take the block's phase-local id as dimension 0.
+//  - `options.group_dim` is ignored.
+absl::StatusOr<BlockTiles> GetBlockTiles(
+    const BlockRangeScheduleOptions& options, int64_t tiles_per_group,
+    mlir::MLIRContext* ctx);
 
 // Builds the Schedule of one tiled computation on options.num_pids blocks
 // split into options.num_groups groups.

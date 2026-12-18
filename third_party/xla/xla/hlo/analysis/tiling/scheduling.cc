@@ -759,18 +759,12 @@ absl::Status ValidateNumPidsOptions(const BlockRangeScheduleOptions& options) {
   return absl::OkStatus();
 }
 
-struct BlockTileRange {
-  SymbolicExpr first_tile;
-  SymbolicExpr num_tiles;
-  int32_t max_tiles;
-};
-
 // Example: 10 tiles, 4 blocks, start 1 -> blocks 1,2 get 3 tiles; 3,0 get 2.
-absl::StatusOr<BlockTileRange> BalanceTilesInGroup(SymbolicExpr index_in_group,
-                                                   int64_t pids_per_group,
-                                                   int64_t tiles_per_group,
-                                                   int64_t start_block,
-                                                   mlir::MLIRContext* ctx) {
+absl::StatusOr<BlockTiles> BalanceTilesInGroup(SymbolicExpr index_in_group,
+                                               int64_t pids_per_group,
+                                               int64_t tiles_per_group,
+                                               int64_t start_block,
+                                               mlir::MLIRContext* ctx) {
   const int64_t q = tiles_per_group / pids_per_group;
   const int64_t rem = tiles_per_group % pids_per_group;
   const int64_t max_tiles = q + (rem > 0 ? 1 : 0);
@@ -789,9 +783,9 @@ absl::StatusOr<BlockTileRange> BalanceTilesInGroup(SymbolicExpr index_in_group,
       rem == 0 ? CreateSymbolicConstant(q, ctx)
                : CreateSymbolicConstant(q, ctx) +
                      (CreateSymbolicConstant(rem, ctx) - rotated).max(0).min(1);
-  return BlockTileRange{.first_tile = first_tile,
-                        .num_tiles = num_tiles,
-                        .max_tiles = static_cast<int32_t>(max_tiles)};
+  return BlockTiles{.first = first_tile,
+                    .count = num_tiles,
+                    .max_count = static_cast<int32_t>(max_tiles)};
 }
 
 }  // namespace
@@ -819,6 +813,22 @@ absl::StatusOr<Schedule> GetSchedule(
   return schedule;
 }
 
+absl::StatusOr<BlockTiles> GetBlockTiles(
+    const BlockRangeScheduleOptions& options, int64_t tiles_per_group,
+    mlir::MLIRContext* ctx) {
+  ABSL_RETURN_IF_ERROR(ValidateNumPidsOptions(options));
+  if (tiles_per_group < 0) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "tiles_per_group must be >= 0, got %d.", tiles_per_group));
+  }
+  const int64_t pids_per_group = options.num_pids / options.num_groups;
+  SymbolicExpr local_pid = CreateDimExpr(0, ctx);
+  SymbolicExpr index_in_group =
+      options.num_groups == 1 ? local_pid : local_pid % pids_per_group;
+  return BalanceTilesInGroup(index_in_group, pids_per_group, tiles_per_group,
+                             options.start_block, ctx);
+}
+
 absl::StatusOr<Schedule> GetScheduleForNumPids(
     const TiledHloComputation& tiled_computation,
     const BlockRangeScheduleOptions& options) {
@@ -838,28 +848,23 @@ absl::StatusOr<Schedule> GetScheduleForNumPids(
       GetScheduleForTileId(tiled_computation, local_pid, options.num_groups,
                            options.group_dim, /*use_dot_permutation=*/false));
   const int64_t tiles_per_group = schedule.num_tiles / options.num_groups;
-  SymbolicExpr index_in_group =
-      options.num_groups == 1 ? local_pid : local_pid % pids_per_group;
-  ABSL_ASSIGN_OR_RETURN(
-      BlockTileRange range,
-      BalanceTilesInGroup(index_in_group, pids_per_group, tiles_per_group,
-                          options.start_block, ctx));
+  ABSL_ASSIGN_OR_RETURN(BlockTiles range,
+                   GetBlockTiles(options, tiles_per_group, ctx));
   SymbolicExpr first_tile =
       options.num_groups > 1
-          ? local_pid.floorDiv(pids_per_group) * tiles_per_group +
-                range.first_tile
-          : range.first_tile;
+          ? local_pid.floorDiv(pids_per_group) * tiles_per_group + range.first
+          : range.first;
   SymbolicExpr global_tile_id =
-      range.max_tiles > 1 ? first_tile + CreateDimExpr(1, ctx) : first_tile;
+      range.max_count > 1 ? first_tile + CreateDimExpr(1, ctx) : first_tile;
   for (auto& [dim_id, expr] : schedule.dim_id_to_pid_expr) {
     expr = expr.ReplaceVariables({global_tile_id});
   }
   schedule.num_pids = options.num_pids;
-  schedule.num_tiles_per_pid = range.max_tiles;
+  schedule.num_tiles_per_pid = range.max_count;
   schedule.first_tile_for_pid_expr = first_tile;
-  schedule.first_tile_in_group_expr = range.first_tile;
+  schedule.first_tile_in_group_expr = range.first;
   schedule.tiles_per_group = tiles_per_group;
-  schedule.num_tiles_for_pid_expr = range.num_tiles;
+  schedule.num_tiles_for_pid_expr = range.count;
   return schedule;
 }
 

@@ -1227,4 +1227,59 @@ INSTANTIATE_TEST_SUITE_P(
     }),
     [](const auto& info) { return info.param.name; });
 
+struct BlockTilesCase {
+  std::string name;
+  BlockRangeScheduleOptions options;
+  int64_t tiles_per_group;
+  int32_t expected_max_count = 0;
+  std::vector<int64_t> expected_first;
+  std::vector<int64_t> expected_count;
+  std::string expected_error;
+};
+
+class GetBlockTilesTest : public SchedulingTest,
+                          public testing::WithParamInterface<BlockTilesCase> {};
+
+TEST_P(GetBlockTilesTest, SplitsOrRejects) {
+  const BlockTilesCase& tc = GetParam();
+  absl::StatusOr<BlockTiles> result =
+      GetBlockTiles(tc.options, tc.tiles_per_group, &mlir_context_);
+  if (!tc.expected_error.empty()) {
+    EXPECT_THAT(result, StatusIs(absl::StatusCode::kInvalidArgument,
+                                 HasSubstr(tc.expected_error)));
+    return;
+  }
+  ASSERT_OK(result);
+  EXPECT_EQ(result->max_count, tc.expected_max_count);
+  std::vector<int64_t> firsts;
+  std::vector<int64_t> counts;
+  for (int64_t pid = 0; pid < tc.options.num_pids; ++pid) {
+    firsts.push_back(result->first.Evaluate({pid}));
+    counts.push_back(result->count.Evaluate({pid}));
+  }
+  EXPECT_THAT(firsts, ElementsAreArray(tc.expected_first));
+  EXPECT_THAT(counts, ElementsAreArray(tc.expected_count));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    GetBlockTilesTests, GetBlockTilesTest,
+    testing::ValuesIn<BlockTilesCase>({
+        {"MultiGroupRotated",
+         {.num_pids = 8, .num_groups = 2, .start_block = 1, .group_dim = 99},
+         10,
+         3,
+         {8, 0, 3, 6, 8, 0, 3, 6},
+         {2, 3, 3, 2, 2, 3, 3, 2}},
+        {"ZeroTiles", {.num_pids = 4}, 0, 0, {0, 0, 0, 0}, {0, 0, 0, 0}},
+        {"NegativeTiles", {.num_pids = 4}, -1, 0, {}, {}, "tiles_per_group"},
+        {"InvalidOptions",
+         {.num_pids = 5, .num_groups = 3},
+         4,
+         0,
+         {},
+         {},
+         "divisible by num_groups"},
+    }),
+    [](const auto& info) { return info.param.name; });
+
 }  // namespace xla

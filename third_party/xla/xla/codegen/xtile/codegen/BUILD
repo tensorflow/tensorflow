@@ -228,6 +228,27 @@ xla_cc_test(
 )
 
 xla_cc_test(
+    name = "fusion_emitter_test",
+    srcs = ["fusion_emitter_test.cc"],
+    deps = [
+        ":fusion_emitter",
+        "//xla/codegen/emitters/ir:xla",
+        "//xla/codegen/xtile/ir:xtile",
+        "//xla/hlo/analysis:indexing_analysis",
+        "//xla/hlo/analysis:interval",
+        "//xla/hlo/analysis:symbolic_map",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_googletest//:gtest_main",
+        "@llvm-project//mlir:ArithDialect",
+        "@llvm-project//mlir:IR",
+        "@llvm-project//mlir:Parser",
+        "@llvm-project//mlir:SCFDialect",
+        "@llvm-project//mlir:Support",
+    ],
+)
+
+xla_cc_test(
     name = "peer_op_emitter_test",
     srcs = ["peer_op_emitter_test.cc"],
     deps = [
