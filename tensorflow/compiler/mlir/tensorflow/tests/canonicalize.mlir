@@ -343,6 +343,199 @@ func.func @testConcatCwiseBinarySynthMulOp2Inputs(%arg0: tensor<?x1xf32>, %arg1:
   func.return %ret : tensor<?x2xf32>
 }
 
+// Do not hoist non-commutative left-scalar tf.Sub when synthesizing an
+// exception operand (0.0 - e != e).
+// CHECK-LABEL: func @testConcatCwiseBinarySynthLeftScalarSubNotHoisted
+func.func @testConcatCwiseBinarySynthLeftScalarSubNotHoisted(%arg0: tensor<?x1xf32>, %arg1: tensor<?x1xf32>, %arg2: tensor<?x1xf32>) -> tensor<?x3xf32> {
+  // CHECK-DAG: %[[AXIS:.*]] = "tf.Const"() <{value = dense<1> : tensor<i32>}>
+  // CHECK-DAG: %[[C0:.*]] = "tf.Const"() <{value = dense<2.000000e+00> : tensor<f32>}>
+  // CHECK-DAG: %[[C1:.*]] = "tf.Const"() <{value = dense<3.000000e+00> : tensor<f32>}>
+  // CHECK-DAG: %[[SUB0:.*]] = "tf.Sub"(%[[C0]], %arg0)
+  // CHECK-DAG: %[[SUB1:.*]] = "tf.Sub"(%[[C1]], %arg1)
+  // CHECK: %[[RET:.*]] = "tf.ConcatV2"(%[[SUB0]], %[[SUB1]], %arg2, %[[AXIS]])
+  // CHECK: return %[[RET]]
+  %axis = "tf.Const"() { value = dense<1> : tensor<i32> } : () -> tensor<i32>
+  %c0 = "tf.Const"() { value = dense<2.0> : tensor<f32> } : () -> tensor<f32>
+  %sub0 = "tf.Sub"(%c0, %arg0) : (tensor<f32>, tensor<?x1xf32>) -> tensor<?x1xf32>
+  %c1 = "tf.Const"() { value = dense<3.0> : tensor<f32> } : () -> tensor<f32>
+  %sub1 = "tf.Sub"(%c1, %arg1) : (tensor<f32>, tensor<?x1xf32>) -> tensor<?x1xf32>
+  %ret = "tf.ConcatV2"(%sub0, %sub1, %arg2, %axis) : (tensor<?x1xf32>, tensor<?x1xf32>, tensor<?x1xf32>, tensor<i32>) -> tensor<?x3xf32>
+  func.return %ret : tensor<?x3xf32>
+}
+
+// Do not hoist non-commutative left-scalar tf.RealDiv when synthesizing an
+// exception operand (1.0 / e != e).
+// CHECK-LABEL: func @testConcatCwiseBinarySynthLeftScalarRealDivNotHoisted
+func.func @testConcatCwiseBinarySynthLeftScalarRealDivNotHoisted(%arg0: tensor<?x1xf32>, %arg1: tensor<?x1xf32>, %arg2: tensor<?x1xf32>) -> tensor<?x3xf32> {
+  // CHECK-DAG: %[[AXIS:.*]] = "tf.Const"() <{value = dense<1> : tensor<i32>}>
+  // CHECK-DAG: %[[C0:.*]] = "tf.Const"() <{value = dense<2.000000e+00> : tensor<f32>}>
+  // CHECK-DAG: %[[C1:.*]] = "tf.Const"() <{value = dense<3.000000e+00> : tensor<f32>}>
+  // CHECK-DAG: %[[DIV0:.*]] = "tf.RealDiv"(%[[C0]], %arg0)
+  // CHECK-DAG: %[[DIV1:.*]] = "tf.RealDiv"(%[[C1]], %arg1)
+  // CHECK: %[[RET:.*]] = "tf.ConcatV2"(%[[DIV0]], %[[DIV1]], %arg2, %[[AXIS]])
+  // CHECK: return %[[RET]]
+  %axis = "tf.Const"() { value = dense<1> : tensor<i32> } : () -> tensor<i32>
+  %c0 = "tf.Const"() { value = dense<2.0> : tensor<f32> } : () -> tensor<f32>
+  %div0 = "tf.RealDiv"(%c0, %arg0) : (tensor<f32>, tensor<?x1xf32>) -> tensor<?x1xf32>
+  %c1 = "tf.Const"() { value = dense<3.0> : tensor<f32> } : () -> tensor<f32>
+  %div1 = "tf.RealDiv"(%c1, %arg1) : (tensor<f32>, tensor<?x1xf32>) -> tensor<?x1xf32>
+  %ret = "tf.ConcatV2"(%div0, %div1, %arg2, %axis) : (tensor<?x1xf32>, tensor<?x1xf32>, tensor<?x1xf32>, tensor<i32>) -> tensor<?x3xf32>
+  func.return %ret : tensor<?x3xf32>
+}
+
+// Hoist non-commutative left-scalar tf.Sub when there are no exceptions.
+// CHECK-LABEL: func @testConcatCwiseBinaryLeftScalarSubNoExceptions
+func.func @testConcatCwiseBinaryLeftScalarSubNoExceptions(%arg0: tensor<?x1xf32>, %arg1: tensor<?x1xf32>) -> tensor<?x2xf32> {
+  // CHECK-DAG: %[[AXIS:.*]] = "tf.Const"() <{value = dense<1> : tensor<i32>}>
+  // CHECK-DAG: %[[CONST:.*]] = "tf.Const"() <{value = dense<[2.000000e+00, 3.000000e+00]> : tensor<2xf32>}>
+  // CHECK: %[[CONCAT:.*]] = "tf.ConcatV2"(%arg0, %arg1, %[[AXIS]])
+  // CHECK: %[[SUB:.*]] = "tf.Sub"(%[[CONST]], %[[CONCAT]])
+  // CHECK: return %[[SUB]]
+  %axis = "tf.Const"() { value = dense<1> : tensor<i32> } : () -> tensor<i32>
+  %c0 = "tf.Const"() { value = dense<2.0> : tensor<f32> } : () -> tensor<f32>
+  %sub0 = "tf.Sub"(%c0, %arg0) : (tensor<f32>, tensor<?x1xf32>) -> tensor<?x1xf32>
+  %c1 = "tf.Const"() { value = dense<3.0> : tensor<f32> } : () -> tensor<f32>
+  %sub1 = "tf.Sub"(%c1, %arg1) : (tensor<f32>, tensor<?x1xf32>) -> tensor<?x1xf32>
+  %ret = "tf.ConcatV2"(%sub0, %sub1, %axis) : (tensor<?x1xf32>, tensor<?x1xf32>, tensor<i32>) -> tensor<?x2xf32>
+  func.return %ret : tensor<?x2xf32>
+}
+
+// Hoist commutative left-scalar tf.Mul when 1 of 3 inputs is an exception.
+// CHECK-LABEL: func @testConcatCwiseBinarySynthLeftScalarMul3Inputs
+func.func @testConcatCwiseBinarySynthLeftScalarMul3Inputs(%arg0: tensor<?x1xf32>, %arg1: tensor<?x1xf32>, %arg2: tensor<?x1xf32>, %arg3: tensor<f32>, %arg4: tensor<f32>) -> tensor<?x3xf32> {
+  // CHECK-DAG: %[[AXIS:.*]] = "tf.Const"() <{value = dense<1> : tensor<i32>}>
+  // CHECK-DAG: %[[ONE:.*]] = "tf.Const"() <{value = dense<1.000000e+00> : tensor<f32>}>
+  // CHECK-DAG: %[[PACK:.*]] = "tf.Pack"(%arg3, %arg4, %[[ONE]]) <{axis = 0 : i64}>
+  // CHECK-DAG: %[[CONCAT:.*]] = "tf.ConcatV2"(%arg0, %arg1, %arg2, %[[AXIS]])
+  // CHECK: %[[MUL:.*]] = "tf.Mul"(%[[PACK]], %[[CONCAT]])
+  // CHECK: return %[[MUL]]
+  %axis = "tf.Const"() { value = dense<1> : tensor<i32> } : () -> tensor<i32>
+  %mul0 = "tf.Mul"(%arg3, %arg0) : (tensor<f32>, tensor<?x1xf32>) -> tensor<?x1xf32>
+  %mul1 = "tf.Mul"(%arg4, %arg1) : (tensor<f32>, tensor<?x1xf32>) -> tensor<?x1xf32>
+  %ret = "tf.ConcatV2"(%mul0, %mul1, %arg2, %axis) : (tensor<?x1xf32>, tensor<?x1xf32>, tensor<?x1xf32>, tensor<i32>) -> tensor<?x3xf32>
+  func.return %ret : tensor<?x3xf32>
+}
+
+// Hoist right-scalar tf.RealDiv when 1 of 3 inputs is an exception.
+// CHECK-LABEL: func @testConcatCwiseBinarySynthRightScalarRealDiv3Inputs
+func.func @testConcatCwiseBinarySynthRightScalarRealDiv3Inputs(%arg0: tensor<?x1xf32>, %arg1: tensor<?x1xf32>, %arg2: tensor<?x1xf32>, %arg3: tensor<f32>, %arg4: tensor<f32>) -> tensor<?x3xf32> {
+  // CHECK-DAG: %[[AXIS:.*]] = "tf.Const"() <{value = dense<1> : tensor<i32>}>
+  // CHECK-DAG: %[[ONE:.*]] = "tf.Const"() <{value = dense<1.000000e+00> : tensor<f32>}>
+  // CHECK-DAG: %[[CONCAT:.*]] = "tf.ConcatV2"(%arg0, %arg1, %arg2, %[[AXIS]])
+  // CHECK-DAG: %[[PACK:.*]] = "tf.Pack"(%arg3, %arg4, %[[ONE]]) <{axis = 0 : i64}>
+  // CHECK: %[[DIV:.*]] = "tf.RealDiv"(%[[CONCAT]], %[[PACK]])
+  // CHECK: return %[[DIV]]
+  %axis = "tf.Const"() { value = dense<1> : tensor<i32> } : () -> tensor<i32>
+  %div0 = "tf.RealDiv"(%arg0, %arg3) : (tensor<?x1xf32>, tensor<f32>) -> tensor<?x1xf32>
+  %div1 = "tf.RealDiv"(%arg1, %arg4) : (tensor<?x1xf32>, tensor<f32>) -> tensor<?x1xf32>
+  %ret = "tf.ConcatV2"(%div0, %div1, %arg2, %axis) : (tensor<?x1xf32>, tensor<?x1xf32>, tensor<?x1xf32>, tensor<i32>) -> tensor<?x3xf32>
+  func.return %ret : tensor<?x3xf32>
+}
+
+// Synthesize type-matched identity 1.0 for bf16 tf.Mul exceptions.
+// CHECK-LABEL: func @testConcatCwiseBinarySynthMulOp3InputsBF16
+func.func @testConcatCwiseBinarySynthMulOp3InputsBF16(%arg0: tensor<?x1xbf16>, %arg1: tensor<?x1xbf16>, %arg2: tensor<?x1xbf16>) -> tensor<?x3xbf16> {
+  // CHECK-DAG: %[[AXIS:.*]] = "tf.Const"() <{value = dense<1> : tensor<i32>}>
+  // CHECK-DAG: %[[CONST:.*]] = "tf.Const"() <{value = dense<[2.000000e+00, 3.000000e+00, 1.000000e+00]> : tensor<3xbf16>}>
+  // CHECK: %[[CONCAT:.*]] = "tf.ConcatV2"(%arg0, %arg1, %arg2, %[[AXIS]])
+  // CHECK: %[[MUL:.*]] = "tf.Mul"(%[[CONCAT]], %[[CONST]])
+  // CHECK: return %[[MUL]]
+  %axis = "tf.Const"() { value = dense<1> : tensor<i32> } : () -> tensor<i32>
+  %c0 = "tf.Const"() { value = dense<2.0> : tensor<bf16> } : () -> tensor<bf16>
+  %mul0 = "tf.Mul"(%arg0, %c0) : (tensor<?x1xbf16>, tensor<bf16>) -> tensor<?x1xbf16>
+  %c1 = "tf.Const"() { value = dense<3.0> : tensor<bf16> } : () -> tensor<bf16>
+  %mul1 = "tf.Mul"(%arg1, %c1) : (tensor<?x1xbf16>, tensor<bf16>) -> tensor<?x1xbf16>
+  %ret = "tf.ConcatV2"(%mul0, %mul1, %arg2, %axis) : (tensor<?x1xbf16>, tensor<?x1xbf16>, tensor<?x1xbf16>, tensor<i32>) -> tensor<?x3xbf16>
+  func.return %ret : tensor<?x3xbf16>
+}
+
+// Synthesize type-matched identity 1.0 for f16 tf.Mul exceptions.
+// CHECK-LABEL: func @testConcatCwiseBinarySynthMulOp3InputsF16
+func.func @testConcatCwiseBinarySynthMulOp3InputsF16(%arg0: tensor<?x1xf16>, %arg1: tensor<?x1xf16>, %arg2: tensor<?x1xf16>) -> tensor<?x3xf16> {
+  // CHECK-DAG: %[[AXIS:.*]] = "tf.Const"() <{value = dense<1> : tensor<i32>}>
+  // CHECK-DAG: %[[CONST:.*]] = "tf.Const"() <{value = dense<[2.000000e+00, 3.000000e+00, 1.000000e+00]> : tensor<3xf16>}>
+  // CHECK: %[[CONCAT:.*]] = "tf.ConcatV2"(%arg0, %arg1, %arg2, %[[AXIS]])
+  // CHECK: %[[MUL:.*]] = "tf.Mul"(%[[CONCAT]], %[[CONST]])
+  // CHECK: return %[[MUL]]
+  %axis = "tf.Const"() { value = dense<1> : tensor<i32> } : () -> tensor<i32>
+  %c0 = "tf.Const"() { value = dense<2.0> : tensor<f16> } : () -> tensor<f16>
+  %mul0 = "tf.Mul"(%arg0, %c0) : (tensor<?x1xf16>, tensor<f16>) -> tensor<?x1xf16>
+  %c1 = "tf.Const"() { value = dense<3.0> : tensor<f16> } : () -> tensor<f16>
+  %mul1 = "tf.Mul"(%arg1, %c1) : (tensor<?x1xf16>, tensor<f16>) -> tensor<?x1xf16>
+  %ret = "tf.ConcatV2"(%mul0, %mul1, %arg2, %axis) : (tensor<?x1xf16>, tensor<?x1xf16>, tensor<?x1xf16>, tensor<i32>) -> tensor<?x3xf16>
+  func.return %ret : tensor<?x3xf16>
+}
+
+// Synthesize type-matched identity 1.0 for f64 tf.Mul exceptions.
+// CHECK-LABEL: func @testConcatCwiseBinarySynthMulOp3InputsF64
+func.func @testConcatCwiseBinarySynthMulOp3InputsF64(%arg0: tensor<?x1xf64>, %arg1: tensor<?x1xf64>, %arg2: tensor<?x1xf64>) -> tensor<?x3xf64> {
+  // CHECK-DAG: %[[AXIS:.*]] = "tf.Const"() <{value = dense<1> : tensor<i32>}>
+  // CHECK-DAG: %[[CONST:.*]] = "tf.Const"() <{value = dense<[2.000000e+00, 3.000000e+00, 1.000000e+00]> : tensor<3xf64>}>
+  // CHECK: %[[CONCAT:.*]] = "tf.ConcatV2"(%arg0, %arg1, %arg2, %[[AXIS]])
+  // CHECK: %[[MUL:.*]] = "tf.Mul"(%[[CONCAT]], %[[CONST]])
+  // CHECK: return %[[MUL]]
+  %axis = "tf.Const"() { value = dense<1> : tensor<i32> } : () -> tensor<i32>
+  %c0 = "tf.Const"() { value = dense<2.0> : tensor<f64> } : () -> tensor<f64>
+  %mul0 = "tf.Mul"(%arg0, %c0) : (tensor<?x1xf64>, tensor<f64>) -> tensor<?x1xf64>
+  %c1 = "tf.Const"() { value = dense<3.0> : tensor<f64> } : () -> tensor<f64>
+  %mul1 = "tf.Mul"(%arg1, %c1) : (tensor<?x1xf64>, tensor<f64>) -> tensor<?x1xf64>
+  %ret = "tf.ConcatV2"(%mul0, %mul1, %arg2, %axis) : (tensor<?x1xf64>, tensor<?x1xf64>, tensor<?x1xf64>, tensor<i32>) -> tensor<?x3xf64>
+  func.return %ret : tensor<?x3xf64>
+}
+
+// Synthesize type-matched identity 0.0 for f64 right-scalar tf.Sub exceptions.
+// CHECK-LABEL: func @testConcatCwiseBinarySynthSubOp3InputsF64
+func.func @testConcatCwiseBinarySynthSubOp3InputsF64(%arg0: tensor<?x1xf64>, %arg1: tensor<?x1xf64>, %arg2: tensor<?x1xf64>) -> tensor<?x3xf64> {
+  // CHECK-DAG: %[[AXIS:.*]] = "tf.Const"() <{value = dense<1> : tensor<i32>}>
+  // CHECK-DAG: %[[CONST:.*]] = "tf.Const"() <{value = dense<[2.000000e+00, 3.000000e+00, 0.000000e+00]> : tensor<3xf64>}>
+  // CHECK: %[[CONCAT:.*]] = "tf.ConcatV2"(%arg0, %arg1, %arg2, %[[AXIS]])
+  // CHECK: %[[SUB:.*]] = "tf.Sub"(%[[CONCAT]], %[[CONST]])
+  // CHECK: return %[[SUB]]
+  %axis = "tf.Const"() { value = dense<1> : tensor<i32> } : () -> tensor<i32>
+  %c0 = "tf.Const"() { value = dense<2.0> : tensor<f64> } : () -> tensor<f64>
+  %sub0 = "tf.Sub"(%arg0, %c0) : (tensor<?x1xf64>, tensor<f64>) -> tensor<?x1xf64>
+  %c1 = "tf.Const"() { value = dense<3.0> : tensor<f64> } : () -> tensor<f64>
+  %sub1 = "tf.Sub"(%arg1, %c1) : (tensor<?x1xf64>, tensor<f64>) -> tensor<?x1xf64>
+  %ret = "tf.ConcatV2"(%sub0, %sub1, %arg2, %axis) : (tensor<?x1xf64>, tensor<?x1xf64>, tensor<?x1xf64>, tensor<i32>) -> tensor<?x3xf64>
+  func.return %ret : tensor<?x3xf64>
+}
+
+// Track duplicate exception operands by index: 3 tf.Mul + 2 duplicate %arg3
+// (2/5 < 50%) hoists with identity 1.0 in both exception slots.
+// CHECK-LABEL: func @testConcatCwiseBinarySynthMulOpDuplicateExceptionHoisted
+func.func @testConcatCwiseBinarySynthMulOpDuplicateExceptionHoisted(%arg0: tensor<?x1xf32>, %arg1: tensor<?x1xf32>, %arg2: tensor<?x1xf32>, %arg3: tensor<?x1xf32>) -> tensor<?x5xf32> {
+  // CHECK-DAG: %[[AXIS:.*]] = "tf.Const"() <{value = dense<1> : tensor<i32>}>
+  // CHECK-DAG: %[[CONST:.*]] = "tf.Const"() <{value = dense<[2.000000e+00, 3.000000e+00, 1.000000e+00, 4.000000e+00, 1.000000e+00]> : tensor<5xf32>}>
+  // CHECK: %[[CONCAT:.*]] = "tf.ConcatV2"(%arg0, %arg1, %arg3, %arg2, %arg3, %[[AXIS]])
+  // CHECK: %[[MUL:.*]] = "tf.Mul"(%[[CONCAT]], %[[CONST]])
+  // CHECK: return %[[MUL]]
+  %axis = "tf.Const"() { value = dense<1> : tensor<i32> } : () -> tensor<i32>
+  %c0 = "tf.Const"() { value = dense<2.0> : tensor<f32> } : () -> tensor<f32>
+  %mul0 = "tf.Mul"(%arg0, %c0) : (tensor<?x1xf32>, tensor<f32>) -> tensor<?x1xf32>
+  %c1 = "tf.Const"() { value = dense<3.0> : tensor<f32> } : () -> tensor<f32>
+  %mul1 = "tf.Mul"(%arg1, %c1) : (tensor<?x1xf32>, tensor<f32>) -> tensor<?x1xf32>
+  %c2 = "tf.Const"() { value = dense<4.0> : tensor<f32> } : () -> tensor<f32>
+  %mul2 = "tf.Mul"(%arg2, %c2) : (tensor<?x1xf32>, tensor<f32>) -> tensor<?x1xf32>
+  %ret = "tf.ConcatV2"(%mul0, %mul1, %arg3, %mul2, %arg3, %axis) : (tensor<?x1xf32>, tensor<?x1xf32>, tensor<?x1xf32>, tensor<?x1xf32>, tensor<?x1xf32>, tensor<i32>) -> tensor<?x5xf32>
+  func.return %ret : tensor<?x5xf32>
+}
+
+// Track duplicate exception operands by index: 1 tf.Mul + 2 duplicate %arg1
+// (2/3 >= 50%) must not be hoisted.
+// CHECK-LABEL: func @testConcatCwiseBinarySynthMulOpDuplicateExceptionNotHoisted
+func.func @testConcatCwiseBinarySynthMulOpDuplicateExceptionNotHoisted(%arg0: tensor<?x1xf32>, %arg1: tensor<?x1xf32>) -> tensor<?x3xf32> {
+  // CHECK-DAG: %[[AXIS:.*]] = "tf.Const"() <{value = dense<1> : tensor<i32>}>
+  // CHECK-DAG: %[[C0:.*]] = "tf.Const"() <{value = dense<2.000000e+00> : tensor<f32>}>
+  // CHECK: %[[MUL:.*]] = "tf.Mul"(%arg0, %[[C0]])
+  // CHECK: %[[RET:.*]] = "tf.ConcatV2"(%[[MUL]], %arg1, %arg1, %[[AXIS]])
+  // CHECK: return %[[RET]]
+  %axis = "tf.Const"() { value = dense<1> : tensor<i32> } : () -> tensor<i32>
+  %c0 = "tf.Const"() { value = dense<2.0> : tensor<f32> } : () -> tensor<f32>
+  %mul0 = "tf.Mul"(%arg0, %c0) : (tensor<?x1xf32>, tensor<f32>) -> tensor<?x1xf32>
+  %ret = "tf.ConcatV2"(%mul0, %arg1, %arg1, %axis) : (tensor<?x1xf32>, tensor<?x1xf32>, tensor<?x1xf32>, tensor<i32>) -> tensor<?x3xf32>
+  func.return %ret : tensor<?x3xf32>
+}
+
 // CHECK-LABEL: testLogOfSoftmax
 func.func @testLogOfSoftmax(%arg0: tensor<8x16xf32>) -> tensor<8x16xf32> {
   %0 = "tf.Softmax"(%arg0) : (tensor<8x16xf32>) -> tensor<8x16xf32>
