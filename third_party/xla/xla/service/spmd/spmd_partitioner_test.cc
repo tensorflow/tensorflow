@@ -27030,6 +27030,64 @@ ENTRY entry {
   %nested = f32[2,3,64] dynamic-update-slice(%base, %update, %dyn_z, %c7, %c0), sharding={devices=[1,2,4]<=[4,2]T(1,0)}
   ROOT %dus = f32[4,32,64] dynamic-update-slice(%dst, %nested, %c1, %c29, %c0), sharding={devices=[1,2,4]<=[4,2]T(1,0)}
 })hlo"},
+      // A shared nested DUS consumed by two outer DUSes on different y shards.
+      {"shared_nested_dus", 8, 2, R"hlo(
+HloModule module
+
+ENTRY entry {
+  %dst0 = f32[4,34,64] parameter(0), sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+  %dst1 = f32[4,34,64] parameter(1), sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+  %a = f32[4,34,64] parameter(2), sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+  %b = f32[4,32,64] parameter(3), sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+  %base = f32[4,1,64] slice(%a), slice={[0:4], [0:1], [0:64]}, sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+  %update = f32[2,1,64] slice(%b), slice={[0:2], [0:1], [0:64]}, sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+  %c0 = s32[] constant(0)
+  %c1 = s32[] constant(1)
+  %c2 = s32[] constant(2)
+  %c30 = s32[] constant(30)
+  %nested = f32[4,1,64] dynamic-update-slice(%base, %update, %c1, %c0, %c0), sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+  %dus0 = f32[4,34,64] dynamic-update-slice(%dst0, %nested, %c0, %c2, %c0), sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+  %dus1 = f32[4,34,64] dynamic-update-slice(%dst1, %nested, %c0, %c30, %c0), sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+  ROOT %out = f32[4,34,64] add(%dus0, %dus1), sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+})hlo"},
+      // A nested DUS with a dynamic start on the narrow partitioned dimension.
+      {"nested_dus_with_dynamic_narrow_start", 8, 0, R"hlo(
+HloModule module
+
+ENTRY entry {
+  %dst = f32[4,32,64] parameter(0), sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+  %a = f32[4,32,64] parameter(1), sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+  %b = f32[4,32,64] parameter(2), sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+  %idx_f = f32[] parameter(3), sharding={replicated}
+  %bias = f32[] constant(3999999.0)
+  %sub = f32[] subtract(%idx_f, %bias), sharding={replicated}
+  %dyn_y = s32[] convert(%sub), sharding={replicated}
+  %base = f32[4,3,64] slice(%a), slice={[0:4], [1:4], [0:64]}, sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+  %update = f32[2,1,64] slice(%b), slice={[0:2], [5:6], [0:64]}, sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+  %c0 = s32[] constant(0)
+  %c1 = s32[] constant(1)
+  %nested = f32[4,3,64] dynamic-update-slice(%base, %update, %c1, %dyn_y, %c0), sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+  ROOT %dus = f32[4,32,64] dynamic-update-slice(%dst, %nested, %c0, %c1, %c0), sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+})hlo"},
+      // A nested DUS wrapped along x before being written into the target.
+      {"wrap_of_nested_dus", 32, 2, R"hlo(
+HloModule module
+
+ENTRY entry {
+  %dst = f32[4,66,130] parameter(0), sharding={devices=[1,8,4]<=[4,8]T(1,0)}
+  %src = f32[4,64,128] parameter(1), sharding={devices=[1,8,4]<=[4,8]T(1,0)}
+  %base = f32[4,3,128] slice(%src), slice={[0:4], [0:3], [0:128]}, sharding={devices=[1,8,4]<=[4,8]T(1,0)}
+  %update = f32[2,1,128] slice(%src), slice={[0:2], [2:3], [0:128]}, sharding={devices=[1,8,4]<=[4,8]T(1,0)}
+  %c0 = s32[] constant(0)
+  %c1 = s32[] constant(1)
+  %nested = f32[4,3,128] dynamic-update-slice(%base, %update, %c1, %c1, %c0), sharding={devices=[1,8,4]<=[4,8]T(1,0)}
+$0
+  ROOT %dus = f32[4,66,130] dynamic-update-slice(%dst, %wrap, %c0, %c0, %c0), sharding={devices=[1,8,4]<=[4,8]T(1,0)}
+})hlo",
+       R"hlo(  %wrap = f32[4,3,130] custom-call(%nested), custom_call_target="_SPMDInternalOp_Wrap", backend_config="dimension=2,left_amount=1,right_amount=1", sharding={devices=[1,8,4]<=[4,8]T(1,0)})hlo",
+       R"hlo(  %left = f32[4,3,1] slice(%nested), slice={[0:4], [0:3], [127:128]}
+  %right = f32[4,3,1] slice(%nested), slice={[0:4], [0:3], [0:1]}
+  %wrap = f32[4,3,130] concatenate(%left, %nested, %right), dimensions={2})hlo"},
   };
   for (const Case& c : kCases) {
     SCOPED_TRACE(c.name);
@@ -27131,6 +27189,71 @@ ENTRY entry {
                                             /*enable_enzyme_opt=*/true));
   EXPECT_THAT(module->entry_computation()->root_instruction(),
               op::Shape("f32[2,8,4]"));
+}
+
+TEST_P(SpmdPartitioningTest,
+       DusNarrowBoundaryUpdateOfSharedNestedDusWithWiderTarget) {
+  // The shared nested DUS feeds two outer DUSes on the same y shard, one with
+  // a wider x target: localization builds the combined strip locally and pads
+  // along x once instead of emitting all-reduce/all-gather or padding twice.
+  absl::string_view hlo_string = R"hlo(
+HloModule module
+
+ENTRY entry {
+  %dst0 = f32[4,34,64] parameter(0), sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+  %dst1 = f32[4,34,66] parameter(1), sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+  %a = f32[4,34,64] parameter(2), sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+  %b = f32[4,32,64] parameter(3), sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+  %base = f32[4,1,64] slice(%a), slice={[0:4], [0:1], [0:64]}, sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+  %update = f32[2,1,64] slice(%b), slice={[0:2], [0:1], [0:64]}, sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+  %c0 = s32[] constant(0)
+  %c1 = s32[] constant(1)
+  %c2 = s32[] constant(2)
+  %nested = f32[4,1,64] dynamic-update-slice(%base, %update, %c1, %c0, %c0), sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+  %dus0 = f32[4,34,64] dynamic-update-slice(%dst0, %nested, %c0, %c2, %c0), sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+  %dus1 = f32[4,34,66] dynamic-update-slice(%dst1, %nested, %c0, %c2, %c0), sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+  ROOT %out = (f32[4,34,64], f32[4,34,66]) tuple(%dus0, %dus1), sharding={{devices=[1,2,4]<=[4,2]T(1,0)}, {devices=[1,2,4]<=[4,2]T(1,0)}}
+})hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       PartitionComputation(hlo_string, /*num_devices=*/8,
+                                            SpmdPartitionerOptions(),
+                                            /*enable_enzyme_opt=*/true));
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              op::Tuple(op::Shape("f32[4,17,16]"), op::Shape("f32[4,17,17]")));
+  EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllGather), 0);
+  EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllReduce), 0);
+  EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kCollectivePermute), 1);
+}
+
+TEST_P(SpmdPartitioningTest,
+       DusNarrowBoundaryUpdateOfSharedNestedDusOnPartitionedDimFallsBack) {
+  // The shared nested DUS updates a sub-range along x, which remains
+  // partitioned in `local_sharding_`, so localization falls back cleanly.
+  absl::string_view hlo_string = R"hlo(
+HloModule module
+
+ENTRY entry {
+  %dst0 = f32[4,32,64] parameter(0), sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+  %dst1 = f32[4,32,64] parameter(1), sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+  %a = f32[4,32,64] parameter(2), sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+  %b = f32[4,32,32] parameter(3), sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+  %base = f32[4,1,64] slice(%a), slice={[0:4], [0:1], [0:64]}, sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+  %update = f32[4,1,32] slice(%b), slice={[0:4], [0:1], [0:32]}, sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+  %c0 = s32[] constant(0)
+  %c1 = s32[] constant(1)
+  %nested = f32[4,1,64] dynamic-update-slice(%base, %update, %c0, %c0, %c0), sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+  %dus0 = f32[4,32,64] dynamic-update-slice(%dst0, %nested, %c0, %c0, %c0), sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+  %dus1 = f32[4,32,64] dynamic-update-slice(%dst1, %nested, %c0, %c1, %c0), sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+  ROOT %out = (f32[4,32,64], f32[4,32,64]) tuple(%dus0, %dus1), sharding={{devices=[1,2,4]<=[4,2]T(1,0)}, {devices=[1,2,4]<=[4,2]T(1,0)}}
+})hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       PartitionComputation(hlo_string, /*num_devices=*/8,
+                                            SpmdPartitionerOptions(),
+                                            /*enable_enzyme_opt=*/true));
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              op::Tuple(op::Shape("f32[4,16,16]"), op::Shape("f32[4,16,16]")));
 }
 
 TEST_P(SpmdPartitioningTest,

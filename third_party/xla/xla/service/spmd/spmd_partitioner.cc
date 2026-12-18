@@ -6148,6 +6148,8 @@ class NarrowBoundaryLocalizer {
         return LocalizeConcatenate(node, local_shape);
       case HloOpcode::kSlice:
         return LocalizeSlice(node, local_shape);
+      case HloOpcode::kDynamicUpdateSlice:
+        return LocalizeDynamicUpdateSlice(node, local_shape);
       case HloOpcode::kCustomCall:
         if (node->custom_call_target() != "_SPMDInternalOp_Wrap") {
           return nullptr;
@@ -6257,6 +6259,41 @@ class NarrowBoundaryLocalizer {
     }
     return ExtractSourceWindow(operand, slice->slice_starts(),
                                slice->slice_limits());
+  }
+
+  absl::StatusOr<HloInstruction*> LocalizeDynamicUpdateSlice(
+      const HloInstruction* dus, const Shape& local_shape) {
+    const HloInstruction* base = dus->operand(0);
+    const HloInstruction* update = dus->operand(1);
+    const int64_t rank = dus->shape().dimensions().size();
+    for (int64_t d = 0; d < rank; ++d) {
+      if (IsPartitioned(d) &&
+          update->shape().dimensions(d) != base->shape().dimensions(d)) {
+        return nullptr;
+      }
+    }
+    ABSL_ASSIGN_OR_RETURN(HloInstruction * local_base, Localize(base));
+    if (local_base == nullptr) {
+      return nullptr;
+    }
+    ABSL_ASSIGN_OR_RETURN(HloInstruction * local_update, Localize(update));
+    if (local_update == nullptr) {
+      return nullptr;
+    }
+    std::vector<HloInstruction*> starts(rank);
+    for (int64_t d = 0; d < rank; ++d) {
+      const HloInstruction* start = dus->operand(2 + d);
+      if (IsPartitioned(d) ||
+          update->shape().dimensions(d) == base->shape().dimensions(d)) {
+        // `update` covers `base` along `d`, so any start clamps to 0.
+        starts[d] = CreateZero(start->shape(), visitor_.builder());
+      } else {
+        starts[d] = visitor_.GetPartitionedHlo(start).Replicate().hlo();
+      }
+    }
+    return visitor_.builder()->AddInstruction(
+        HloInstruction::CreateDynamicUpdateSlice(local_shape, local_base,
+                                                 local_update, starts));
   }
 
   absl::StatusOr<HloInstruction*> LocalizeWrap(const HloInstruction* wrap) {
