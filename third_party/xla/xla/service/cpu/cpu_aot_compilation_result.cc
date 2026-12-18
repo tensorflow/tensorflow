@@ -56,6 +56,15 @@ limitations under the License.
 #include "xla/util.h"
 
 namespace xla::cpu {
+namespace {
+
+bool IsMsanEnabled(
+    const CompilationResultProto::SanitizerOptions& sanitizer_options) {
+  return sanitizer_options.msan_enabled() ||
+         sanitizer_options.msan_track_origins() > 0;
+}
+
+}  // namespace
 
 CpuAotCompilationOptions::CpuAotCompilationOptions(
     std::string triple, std::string cpu_name, std::string features,
@@ -221,6 +230,11 @@ CpuAotCompilationResult::LoadExecutableImpl(bool embed_ir_in_executable) && {
   ABSL_ASSIGN_OR_RETURN(
       TargetMachineOptions target_machine_options,
       TargetMachineOptions::FromProto(proto_.target_machine_options()));
+
+  if (function_library_ != nullptr) {
+    function_library_->set_is_msan_instrumented(
+        IsMsanEnabled(proto_.sanitizer_options()));
+  }
 
   ABSL_ASSIGN_OR_RETURN(
       cpu_executable,

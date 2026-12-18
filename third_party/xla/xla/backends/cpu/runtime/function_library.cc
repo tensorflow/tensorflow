@@ -18,7 +18,20 @@ limitations under the License.
 #include <atomic>
 #include <cstdint>
 
+#include "absl/base/config.h"  // IWYU pragma: keep
+
 namespace xla::cpu {
+namespace {
+
+#ifdef ABSL_HAVE_MEMORY_SANITIZER
+constexpr bool kHostMsanEnabled = true;
+#else
+constexpr bool kHostMsanEnabled = false;
+#endif
+
+}  // namespace
+
+FunctionLibrary::FunctionLibrary() : is_msan_instrumented_(kHostMsanEnabled) {}
 
 FunctionLibrary::TypeId FunctionLibrary::GetNextTypeId() {
   static auto* counter = new std::atomic<int64_t>(1);

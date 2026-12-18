@@ -46,6 +46,7 @@ class FunctionLibrary {
   // Comparator functor for `sort` operation.
   using Comparator = bool(const void** data);
 
+  FunctionLibrary();
   virtual ~FunctionLibrary() = default;
 
   // We use a `TypeId` to distinguish functions of different type at run time.
@@ -70,6 +71,14 @@ class FunctionLibrary {
     return reinterpret_cast<F*>(ptr);  // NOLINT
   }
 
+  // Whether the functions in this library are MSan-instrumented. Defaults to
+  // whether the host binary itself is built with MSan. Must only be mutated
+  // during initialization before concurrent execution.
+  bool is_msan_instrumented() const { return is_msan_instrumented_; }
+  void set_is_msan_instrumented(bool is_msan_instrumented) {
+    is_msan_instrumented_ = is_msan_instrumented;
+  }
+
  protected:
   // Returns a type-erased pointer to the function with the given name and type
   // id. Implementation might choose not to verify the type id and then it is up
@@ -87,6 +96,8 @@ class FunctionLibrary {
   }
 
   static TypeId GetNextTypeId();
+
+  bool is_msan_instrumented_;
 };
 
 }  // namespace xla::cpu

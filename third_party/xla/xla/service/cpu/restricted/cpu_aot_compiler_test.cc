@@ -34,6 +34,7 @@ limitations under the License.
 #include "llvm/TargetParser/Triple.h"
 #include "xla/backends/cpu/codegen/cpu_features.h"
 #include "xla/backends/cpu/codegen/ir_compiler.h"
+#include "xla/backends/cpu/runtime/function_library.h"
 #include "xla/backends/cpu/target_machine_options.h"
 #include "xla/debug_options_flags.h"
 #include "xla/hlo/ir/hlo_module.h"
@@ -41,6 +42,7 @@ limitations under the License.
 #include "xla/literal_util.h"
 #include "xla/service/compiler.h"
 #include "xla/service/cpu/cpu_aot_compilation_result.h"
+#include "xla/service/cpu/cpu_executable.h"
 #include "xla/service/cpu/executable.pb.h"
 #include "xla/service/cpu/test_target_triple_helper.h"
 #include "xla/service/executable.h"
@@ -715,6 +717,43 @@ ENTRY main {
     EXPECT_EQ(cpu_aot_result->proto().sanitizer_options().msan_track_origins(),
               IrCompiler::HostMsanTrackOrigins());
   }
+}
+
+TEST_F(CpuAotCompilerTest, ExecuteUninstrumentedAotUnderMsan) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(R"(
+    ENTRY main {
+      p = s32[] parameter(0)
+      ROOT add = s32[] add(p, p)
+    })"));
+  CpuAotCompilationOptions aot_options(
+      kTargetTripleForHost, kTargetCpuForHost, /*features=*/"",
+      /*entry_point_name=*/"entry",
+      CpuAotCompilationOptions::RelocationModel::BigPic);
+  aot_options.set_sanitize_memory(false);
+
+  Compiler* compiler = backend().compiler();
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<std::unique_ptr<CompiledModule>> aot_results,
+      compiler->CompileAheadOfTime(std::move(module), aot_options));
+  ASSERT_EQ(aot_results.size(), 1);
+  ASSERT_OK_AND_ASSIGN(std::string serialized,
+                       aot_results[0]->SerializeAsString());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<CompiledModule> loaded,
+                       compiler->LoadAotCompilationResult(serialized));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Executable> executable,
+                       std::move(*loaded).LoadExecutable());
+  auto* cpu_executable = absl::down_cast<CpuExecutable*>(executable.get());
+  ASSERT_NE(cpu_executable->function_library(), nullptr);
+  EXPECT_FALSE(cpu_executable->function_library()->is_msan_instrumented());
+
+  std::unique_ptr<OpaqueExecutable> wrapped =
+      test_runner_as_hlo_runner().WrapExecutable(std::move(executable));
+  Literal input = LiteralUtil::CreateR0<int32_t>(21);
+  ASSERT_OK_AND_ASSIGN(Literal result,
+                       test_runner_as_hlo_runner().ExecuteWithExecutable(
+                           wrapped.get(), {&input}));
+  EXPECT_EQ(result, LiteralUtil::CreateR0<int32_t>(42));
 }
 
 }  // namespace

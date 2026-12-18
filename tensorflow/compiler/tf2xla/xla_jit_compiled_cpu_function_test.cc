@@ -15,9 +15,12 @@ limitations under the License.
 
 #include "tensorflow/compiler/tf2xla/xla_jit_compiled_cpu_function.h"
 
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
 
+#include "absl/base/config.h"  // IWYU pragma: keep
 #include "absl/log/check.h"
 #include "absl/status/statusor.h"
 #include "tensorflow/compiler/tf2xla/tf2xla.pb.h"
@@ -39,8 +42,26 @@ limitations under the License.
 #include "tensorflow/core/platform/test.h"
 #include "tensorflow/core/platform/types.h"
 
+#ifdef ABSL_HAVE_MEMORY_SANITIZER
+#include <sanitizer/msan_interface.h>
+#endif
+
 namespace tensorflow {
 namespace {
+
+#ifdef ABSL_HAVE_MEMORY_SANITIZER
+constexpr bool kHasMemorySanitizer = true;
+void PoisonMemory(const volatile void* ptr, std::size_t size) {
+  __msan_poison(ptr, size);
+}
+std::ptrdiff_t TestShadow(const volatile void* ptr, std::size_t size) {
+  return __msan_test_shadow(ptr, size);
+}
+#else
+constexpr bool kHasMemorySanitizer = false;
+void PoisonMemory(const volatile void*, std::size_t) {}
+std::ptrdiff_t TestShadow(const volatile void*, std::size_t) { return -1; }
+#endif
 
 using ::testing::HasSubstr;
 
@@ -356,6 +377,28 @@ TEST(XlaJitCompiledCpuFunction, CanCompileWithAdditionalPlatform) {
       std::unique_ptr<XlaJitCompiledCpuFunction> jit,
       XlaJitCompiledCpuFunction::Compile(graph_def, config,
                                          xla::ExecutableBuildOptions()));
+}
+
+TEST(XlaJitCompiledCpuFunction, PreservesMsanInstrumentationOnResult) {
+  if constexpr (!kHasMemorySanitizer) {
+    GTEST_SKIP() << "This test requires an msan build.";
+  }
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<XlaJitCompiledCpuFunction> jit,
+      XlaJitCompiledCpuFunction::Compile(SumGraph(), SumConfig(),
+                                         xla::ExecutableBuildOptions()));
+  XlaCompiledCpuFunctionThunks function(jit->StaticData());
+  ASSERT_EQ(function.num_args(), 2);
+  ASSERT_EQ(function.num_results(), 1);
+
+  PoisonMemory(function.arg_data(0), sizeof(int32_t));
+  *static_cast<int32_t*>(function.arg_data(1)) = 32;
+  ASSERT_EQ(TestShadow(function.result_data(0), sizeof(int32_t)), -1);
+  ASSERT_TRUE(function.Run());
+  // If sanitizer_options were dropped, KernelThunk would treat the JIT kernel
+  // as uninstrumented and unpoison result_data(0).
+  EXPECT_NE(TestShadow(function.result_data(0), sizeof(int32_t)), -1);
 }
 
 }  // namespace

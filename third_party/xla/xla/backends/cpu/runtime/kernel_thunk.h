@@ -157,6 +157,10 @@ class KernelThunk : public KernelThunkBase {
   // workgroup.
   bool call_once_;
 
+  // Cached from `params.function_library->is_msan_instrumented()` inside
+  // `kernel_init_flag_`.
+  bool is_msan_instrumented_ = false;
+
   // Lazily loaded host kernel corresponding to `kernel_name_`.
   absl::once_flag kernel_init_flag_;
   absl::StatusOr<Kernel> kernel_;

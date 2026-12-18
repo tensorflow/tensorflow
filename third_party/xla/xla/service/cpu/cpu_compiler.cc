@@ -1677,6 +1677,11 @@ CpuCompiler::CompileCpuExecutable(std::unique_ptr<HloModule> module,
         return std::move(*llvm_module_compiler).Compile(compiled_symbols);
       }));
 
+  if (function_library != nullptr) {
+    function_library->set_is_msan_instrumented(
+        sanitizer_options.has_value() && sanitizer_options->msan_enabled());
+  }
+
   // Create constant allocations from the buffer assignment.
   ABSL_ASSIGN_OR_RETURN(std::vector<ConstantAllocation> constants,
                    CreateConstantAllocations(*assignment));
