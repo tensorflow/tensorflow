@@ -454,7 +454,7 @@ class XLAConfigOptions:
       self.compiler_options.append("-Wno-c23-extensions")
 
     rc.append(f"build --action_env PYTHON_BIN_PATH={self.python_bin_path}")
-    rc.append(f"build --python_path {self.python_bin_path}")
+    rc.append(f"build --python_path={self.python_bin_path}")
     rc.append("test --test_env LD_LIBRARY_PATH")
     rc.append("test --test_size_filters small,medium")
 
