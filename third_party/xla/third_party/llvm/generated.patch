@@ -1,321 +1,324 @@
 Auto generated patch. Do not edit or delete it, even if empty.
-diff -ruN --strip-trailing-cr a/clang/lib/Driver/ToolChains/Hexagon.cpp b/clang/lib/Driver/ToolChains/Hexagon.cpp
---- a/clang/lib/Driver/ToolChains/Hexagon.cpp
-+++ b/clang/lib/Driver/ToolChains/Hexagon.cpp
-@@ -425,11 +425,6 @@
- 
-       if (!Args.hasArg(options::OPT_nolibc))
-         CmdArgs.push_back("-lc");
--      // TODO: Linux (musl) ignores --rtlib and links
--      // -lclang_rt.builtins-hexagon, which does not match the packaged
--      // libclang_rt.builtins.a in <resource-dir>/lib/hexagon/<variant>. Use the
--      // same runtime selection and name as the other Hexagon targets, and
--      // update hexagon-toolchain-linux.c.
-       CmdArgs.push_back("-lclang_rt.builtins-hexagon");
+diff -ruN --strip-trailing-cr a/clang/include/clang/AST/AbstractBasicReader.h b/clang/include/clang/AST/AbstractBasicReader.h
+--- a/clang/include/clang/AST/AbstractBasicReader.h
++++ b/clang/include/clang/AST/AbstractBasicReader.h
+@@ -279,9 +279,9 @@
+         cur = NestedNameSpecifier(asImpl().readCXXRecordDeclRef());
+         continue;
+       case NestedNameSpecifier::Kind::Null:
+-        asImpl().reportFatalError("unexpected null NestedNameSpecifier::Kind");
++        llvm_unreachable("unexpected null nested name specifier");
+       }
+-      asImpl().reportFatalError("invalid serialized NestedNameSpecifier::Kind");
++      llvm_unreachable("bad nested name specifier kind");
      }
-     if (D.CCCIsCXX()) {
-@@ -543,7 +538,15 @@
-       if (!Args.hasArg(options::OPT_nolibc))
-         CmdArgs.push_back("-lc");
-     }
--    tools::AddRunTimeLibs(HTC, D, CmdArgs, Args);
-+    ToolChain::RuntimeLibType RLT = HTC.GetRuntimeLibType(Args);
-+    if (HTC.GetCStdlibType(Args) == ToolChain::CST_Picolibc) {
-+      if (RLT == ToolChain::RLT_CompilerRT)
-+        CmdArgs.push_back("-lclang_rt.builtins");
-+      else if (RLT == ToolChain::RLT_Libgcc)
-+        CmdArgs.push_back("-lgcc");
-+    } else if (RLT != ToolChain::RLT_None) {
-+      CmdArgs.push_back("-lgcc");
-+    }
  
-     CmdArgs.push_back("--end-group");
-   }
-@@ -695,26 +698,6 @@
-   }
-   return std::string(Dir);
- }
+     return cur;
+diff -ruN --strip-trailing-cr a/clang/include/clang/Serialization/ASTRecordReader.h b/clang/include/clang/Serialization/ASTRecordReader.h
+--- a/clang/include/clang/Serialization/ASTRecordReader.h
++++ b/clang/include/clang/Serialization/ASTRecordReader.h
+@@ -22,8 +22,6 @@
+ #include "llvm/ADT/APFloat.h"
+ #include "llvm/ADT/APInt.h"
+ #include "llvm/ADT/APSInt.h"
+-#include "llvm/ADT/Twine.h"
+-#include "llvm/Support/ErrorHandling.h"
+ 
+ namespace clang {
+ class OpenACCClause;
+@@ -58,15 +56,6 @@
+ 
+   /// Retrieve the AST context that this AST reader supplements.
+   ASTContext &getContext() { return Reader->getContext(); }
 -
--// <cpu>[-G0][-pic], the directory name for the packaged Hexagon builtins.
--std::string HexagonToolChain::getHexagonLibraryVariant(const ArgList &Args) {
--  // Assume G0 with -shared.
--  bool HasG0 = Args.hasArg(options::OPT_shared);
--  if (auto G = getSmallDataThreshold(Args))
--    HasG0 = *G == 0;
--
--  // -shared also implies -pic.
--  bool HasPICOrShared =
--      Args.hasArg(options::OPT_fpic, options::OPT_fPIC, options::OPT_shared);
--  // Base case (no G0/pic): v68. G0: v68-G0, plus -pic if PIC or shared.
--  std::string Variant = GetTargetCPUVersion(Args).str();
--  if (HasG0) {
--    Variant += "-G0";
--    if (HasPICOrShared)
--      Variant += "-pic";
+-  /// Report, as a fatal diagnostic, that the AST file being read is malformed
+-  /// or corrupted, with \p Msg describing the problem, and stop. The rest of
+-  /// the record cannot be decoded meaningfully, so this does not return.
+-  [[noreturn]] void reportFatalError(StringRef Msg) {
+-    Reader->Error(Msg);
+-    llvm::reportFatalUsageError(
+-        llvm::Twine("malformed or corrupted AST file: ") + Msg);
 -  }
--  return Variant;
--}
  
- void HexagonToolChain::getHexagonLibraryPaths(const ArgList &Args,
-       ToolChain::path_list &LibPaths) const {
-@@ -745,14 +728,22 @@
+   /// The current position in this record.
+   unsigned getIdx() const { return Idx; }
+diff -ruN --strip-trailing-cr a/clang/lib/Serialization/ASTReader.cpp b/clang/lib/Serialization/ASTReader.cpp
+--- a/clang/lib/Serialization/ASTReader.cpp
++++ b/clang/lib/Serialization/ASTReader.cpp
+@@ -10704,10 +10704,8 @@
+       break;
+     }
  
-   bool IsPicolibc = GetCStdlibType(Args) == ToolChain::CST_Picolibc;
-   const std::string CpuVer = GetTargetCPUVersion(Args).str();
--  const std::string LibraryVariant = getHexagonLibraryVariant(Args);
--
-   for (auto &Dir : RootDirs) {
-     std::string LibDir = Dir + "/lib";
-     std::string LibDirCpu = LibDir + '/' + CpuVer;
-     if (IsPicolibc) {
-       // Flat layout: push only the single most-specific variant dir, then lib.
--      LibPaths.push_back(LibDir + "/" + LibraryVariant);
-+      // Base case (no G0/pic): lib/v68, lib.
-+      // -shared also implies -pic for Picolibc library search paths.
-+      bool HasPICOrShared = HasPIC || Args.hasArg(options::OPT_shared);
-+      if (HasG0) {
-+        std::string Variant = CpuVer + "-G0";
-+        if (HasPICOrShared)
-+          Variant += "-pic";
-+        LibPaths.push_back(LibDir + "/" + Variant);
-+      } else {
-+        LibPaths.push_back(LibDirCpu);
-+      }
-     } else {
-       // Nested layout (non-Picolibc): lib/v68/G0/pic, lib/v68/G0
-       if (HasG0) {
-@@ -777,15 +768,6 @@
-   LibPaths.clear();
-   getHexagonLibraryPaths(Args, LibPaths);
- 
--  // Packaged builtins live in <resource-dir>/lib/hexagon/<variant>. Like
--  // BareMetal's multilib directories, this is a runtime library path, so
--  // getCompilerRT finds libclang_rt.builtins.a there.
--  SmallString<128> RuntimeLibDir(D.ResourceDir);
--  llvm::sys::path::append(RuntimeLibDir, "lib", "hexagon",
--                          getHexagonLibraryVariant(Args));
--  getLibraryPaths().insert(getLibraryPaths().begin(),
--                           std::string(RuntimeLibDir));
--
-   if (getTriple().isMusl()) {
-     Multilibs.push_back(Multilib());
-     Multilibs.push_back(MultilibBuilder("msan", {}, {})
-@@ -841,9 +823,7 @@
-     if (Args.hasArg(options::OPT_fexperimental_library))
-       CmdArgs.push_back("-lc++experimental");
-     CmdArgs.push_back("-lc++abi");
--    // Bare-metal links get the unwinder from AddRunTimeLibs, inside the link
--    // group, so only Linux adds it here.
--    if (UNW != ToolChain::UNW_None && getTriple().isOSLinux())
-+    if (UNW != ToolChain::UNW_None)
-       CmdArgs.push_back("-lunwind");
-     break;
- 
-@@ -1036,10 +1016,6 @@
-       return ToolChain::GetUnwindLibType(Args);
-     return ToolChain::UNW_CompilerRT;
+-    default:
+-      // Null is not valid here, and any other value is not a kind at all;
+-      // either means the AST file is malformed.
+-      reportFatalError("invalid serialized NestedNameSpecifier::Kind");
++    case NestedNameSpecifier::Kind::Null:
++      llvm_unreachable("unexpected null nested name specifier");
+     }
    }
--  // Bare-metal Hexagon ships libgcc.a but not libgcc_s, so don't use the
--  // libgcc unwinder unless it is requested explicitly.
--  if (!getTriple().isOSLinux() && !Args.getLastArg(options::OPT_unwindlib_EQ))
--    return ToolChain::UNW_None;
-   return ToolChain::GetUnwindLibType(Args);
+ 
+diff -ruN --strip-trailing-cr a/clang/unittests/Serialization/CMakeLists.txt b/clang/unittests/Serialization/CMakeLists.txt
+--- a/clang/unittests/Serialization/CMakeLists.txt
++++ b/clang/unittests/Serialization/CMakeLists.txt
+@@ -5,7 +5,6 @@
+   ModuleManagerVisitSubsetTest.cpp
+   NamespaceLookupTest.cpp
+   CommentsTest.cpp
+-  SerializedKindErrorTest.cpp
+   PreambleInNamedModulesTest.cpp
+   ResolveImportedPathTest.cpp
+   LoadSpecLazilyTest.cpp
+@@ -20,8 +19,6 @@
+   clangSerialization
+   clangTooling
+   clangASTMatchers
+-  LINK_LIBS
+-  LLVMTestingSupport
+   LLVM_COMPONENTS
+   BitReader
+   BitstreamReader
+diff -ruN --strip-trailing-cr a/clang/unittests/Serialization/SerializedKindErrorTest.cpp b/clang/unittests/Serialization/SerializedKindErrorTest.cpp
+--- a/clang/unittests/Serialization/SerializedKindErrorTest.cpp
++++ b/clang/unittests/Serialization/SerializedKindErrorTest.cpp
+@@ -1,213 +0,0 @@
+-//===- unittests/Serialization/SerializedKindErrorTest.cpp ----------------===//
+-//
+-// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
+-// See https://llvm.org/LICENSE.txt for license information.
+-// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+-//
+-//===----------------------------------------------------------------------===//
+-//
+-// Regression tests for how the AST record readers handle an invalid serialized
+-// "kind". Each test hands a reader a record whose kind is out of range (or, for
+-// nested name specifiers, null where a kind is required) and checks that the
+-// reader stops with an error instead of decoding the rest of the record.
+-//
+-// The record is built from the reader's own input format (for a nested name
+-// specifier: a depth, then one kind per level), so the tests do not depend on
+-// how the writer lays out the statement or type records that embed these
+-// values.
+-//
+-// The cases cover the readers that diagnose an invalid kind:
+-//   * DeclarationName, TemplateName, TemplateArgument and APValue - the
+-//     TableGen-generated readers.
+-//   * NestedNameSpecifier    - the shared readNestedNameSpecifier().
+-//   * NestedNameSpecifierLoc - readNestedNameSpecifierLoc().
+-//
+-//===----------------------------------------------------------------------===//
+-
+-#include "clang/AST/NestedNameSpecifier.h"
+-#include "clang/Basic/Diagnostic.h"
+-#include "clang/Basic/DiagnosticOptions.h"
+-#include "clang/Driver/CreateInvocationFromArgs.h"
+-#include "clang/Frontend/CompilerInstance.h"
+-#include "clang/Frontend/CompilerInvocation.h"
+-#include "clang/Frontend/FrontendActions.h"
+-#include "clang/Serialization/ASTReader.h"
+-#include "clang/Serialization/ASTRecordReader.h"
+-#include "clang/Serialization/ModuleManager.h"
+-#include "llvm/ADT/ArrayRef.h"
+-#include "llvm/ADT/ScopeExit.h"
+-#include "llvm/ADT/SmallVector.h"
+-#include "llvm/Bitstream/BitstreamReader.h"
+-#include "llvm/Bitstream/BitstreamWriter.h"
+-#include "llvm/Support/VirtualFileSystem.h"
+-#include "llvm/Support/raw_ostream.h"
+-#include "llvm/Testing/Support/SupportHelpers.h"
+-#include "gtest/gtest.h"
+-
+-using namespace llvm;
+-using namespace clang;
+-
+-namespace {
+-
+-// A value that is not a member of any of the kind enumerations tested here.
+-constexpr uint64_t OutOfRangeKind = 31;
+-
+-// A nested name specifier record starts with its number of levels.
+-constexpr uint64_t SingleLevelDepth = 1;
+-
+-constexpr uint64_t NullNestedNameSpecifierKind =
+-    static_cast<uint64_t>(NestedNameSpecifier::Kind::Null);
+-
+-// The readers do not look at the code of the record they read.
+-constexpr unsigned SyntheticRecordCode = 1;
+-
+-class SerializedKindErrorTest : public ::testing::Test {
+-protected:
+-  // Hands Read a reader positioned at the start of a record holding Operands,
+-  // and requires it to stop with ExpectedMessage.
+-  template <typename ReadFn>
+-  void expectRejected(ArrayRef<uint64_t> Operands, ReadFn Read,
+-                      StringRef ExpectedMessage) {
+-    // A record reader is constructed from an ASTReader. Load a trivial PCH to
+-    // get one; the contents of the PCH are never read.
+-    std::string SeedPath(TestDir.path("seed.h"));
+-    std::string PCHPath(TestDir.path("seed.pch"));
+-    std::string ConsumerPath(TestDir.path("consumer.cpp"));
+-    addFile("seed.h", "int seed;\n");
+-    addFile("consumer.cpp", "");
+-
+-    CreateInvocationOptions CIOpts;
+-    CIOpts.VFS = vfs::createPhysicalFileSystem();
+-    DiagnosticOptions DiagOpts;
+-    IntrusiveRefCntPtr<DiagnosticsEngine> Diags =
+-        CompilerInstance::createDiagnostics(*CIOpts.VFS, DiagOpts);
+-    CIOpts.Diags = Diags;
+-    {
+-      const char *Args[] = {"clang++",      "-std=c++20",     "-x",
+-                            "c++-header",   SeedPath.c_str(), "-o",
+-                            PCHPath.c_str()};
+-      std::shared_ptr<CompilerInvocation> Invocation =
+-          createInvocation(Args, CIOpts);
+-      ASSERT_TRUE(Invocation);
+-      Invocation->getFrontendOpts().DisableFree = false;
+-      CompilerInstance Instance(std::move(Invocation));
+-      Instance.setDiagnostics(Diags);
+-      Instance.getFrontendOpts().OutputFile = PCHPath;
+-      GeneratePCHAction Action;
+-      ASSERT_TRUE(Instance.ExecuteAction(Action));
+-      ASSERT_FALSE(Diags->hasErrorOccurred());
+-    }
+-
+-    const char *Args[] = {"clang++",       "-std=c++20",
+-                          "-fsyntax-only", "-include-pch",
+-                          PCHPath.c_str(), ConsumerPath.c_str()};
+-    std::shared_ptr<CompilerInvocation> Invocation =
+-        createInvocation(Args, CIOpts);
+-    ASSERT_TRUE(Invocation);
+-    Invocation->getFrontendOpts().DisableFree = false;
+-    CompilerInstance Instance(std::move(Invocation));
+-    Instance.setDiagnostics(Diags);
+-    SyntaxOnlyAction Action;
+-    ASSERT_TRUE(Instance.createTarget());
+-    ASSERT_TRUE(
+-        Action.BeginSourceFile(Instance, Instance.getFrontendOpts().Inputs[0]));
+-    llvm::scope_exit EndSource([&] { Action.EndSourceFile(); });
+-    ASTReader *Reader = Instance.getASTReader().get();
+-    ASSERT_TRUE(Reader);
+-
+-    // Encode the record as an unabbreviated bitstream record and load it
+-    // through the same entry point ASTReader uses for its records.
+-    SmallVector<char, 64> Buffer;
+-    {
+-      BitstreamWriter Writer(Buffer);
+-      Writer.EmitRecord(SyntheticRecordCode, Operands);
+-      Writer.FlushToWord();
+-    }
+-    BitstreamCursor Cursor(ArrayRef<uint8_t>(
+-        reinterpret_cast<const uint8_t *>(Buffer.data()), Buffer.size()));
+-    Expected<BitstreamEntry> Entry = Cursor.advance();
+-    ASSERT_TRUE(bool(Entry));
+-    ASSERT_EQ(Entry->Kind, BitstreamEntry::Record);
+-    ASTRecordReader Record(*Reader,
+-                           Reader->getModuleManager().getPrimaryModule());
+-    Expected<unsigned> Code = Record.readRecord(Cursor, Entry->ID);
+-    ASSERT_TRUE(bool(Code));
+-
+-    // Reading the invalid kind must stop with a fatal error. That terminates
+-    // the process, so run it in a child process.
+-#if GTEST_HAS_DEATH_TEST
+-    EXPECT_EXIT(Read(Record), ::testing::ExitedWithCode(1),
+-                ::testing::HasSubstr(ExpectedMessage.str()));
+-#else
+-    GTEST_SKIP() << "death tests are not supported on this platform";
+-#endif
+-  }
+-
+-private:
+-  // Creates a unique temporary directory and removes it when the test ends.
+-  unittest::TempDir TestDir{"serialized-kind-test", /*Unique=*/true};
+-
+-  void addFile(StringRef Name, StringRef Contents) {
+-    std::error_code EC;
+-    raw_fd_ostream OS(TestDir.path(Name), EC);
+-    EXPECT_FALSE(EC);
+-    OS << Contents;
+-  }
+-};
+-
+-TEST_F(SerializedKindErrorTest, OutOfRangeDeclarationNameKindIsRejected) {
+-  expectRejected(
+-      {OutOfRangeKind},
+-      [](ASTRecordReader &R) { (void)R.readDeclarationName(); },
+-      "invalid serialized DeclarationName::NameKind");
+-}
+-
+-TEST_F(SerializedKindErrorTest, OutOfRangeTemplateNameKindIsRejected) {
+-  expectRejected(
+-      {OutOfRangeKind}, [](ASTRecordReader &R) { (void)R.readTemplateName(); },
+-      "invalid serialized TemplateName::NameKind");
+-}
+-
+-TEST_F(SerializedKindErrorTest, OutOfRangeTemplateArgumentKindIsRejected) {
+-  expectRejected(
+-      {OutOfRangeKind},
+-      [](ASTRecordReader &R) { (void)R.readTemplateArgument(); },
+-      "invalid serialized TemplateArgument::ArgKind");
+-}
+-
+-TEST_F(SerializedKindErrorTest, OutOfRangeAPValueKindIsRejected) {
+-  expectRejected(
+-      {OutOfRangeKind}, [](ASTRecordReader &R) { (void)R.readAPValue(); },
+-      "invalid serialized APValue::ValueKind");
+-}
+-
+-TEST_F(SerializedKindErrorTest, OutOfRangeNestedNameSpecifierKindIsRejected) {
+-  expectRejected(
+-      {SingleLevelDepth, OutOfRangeKind},
+-      [](ASTRecordReader &R) { (void)R.readNestedNameSpecifier(); },
+-      "invalid serialized NestedNameSpecifier::Kind");
+-}
+-
+-TEST_F(SerializedKindErrorTest, NullNestedNameSpecifierKindIsRejected) {
+-  expectRejected(
+-      {SingleLevelDepth, NullNestedNameSpecifierKind},
+-      [](ASTRecordReader &R) { (void)R.readNestedNameSpecifier(); },
+-      "unexpected null NestedNameSpecifier::Kind");
+-}
+-
+-TEST_F(SerializedKindErrorTest,
+-       OutOfRangeNestedNameSpecifierLocKindIsRejected) {
+-  expectRejected(
+-      {SingleLevelDepth, OutOfRangeKind},
+-      [](ASTRecordReader &R) { (void)R.readNestedNameSpecifierLoc(); },
+-      "invalid serialized NestedNameSpecifier::Kind");
+-}
+-
+-TEST_F(SerializedKindErrorTest, NullNestedNameSpecifierLocKindIsRejected) {
+-  expectRejected(
+-      {SingleLevelDepth, NullNestedNameSpecifierKind},
+-      [](ASTRecordReader &R) { (void)R.readNestedNameSpecifierLoc(); },
+-      "invalid serialized NestedNameSpecifier::Kind");
+-}
+-
+-} // namespace
+diff -ruN --strip-trailing-cr a/clang/utils/TableGen/ClangASTPropertiesEmitter.cpp b/clang/utils/TableGen/ClangASTPropertiesEmitter.cpp
+--- a/clang/utils/TableGen/ClangASTPropertiesEmitter.cpp
++++ b/clang/utils/TableGen/ClangASTPropertiesEmitter.cpp
+@@ -830,17 +830,9 @@
+       Out << "    return;\n";
+     Out << "    }\n\n";
+   }
+-  Out << "    }\n";
+-  if (info.IsReader) {
+-    // The reader must validate serialized input and stop with an error when it
+-    // is corrupted, instead of assuming the input is clean and well-formed.
+-    Out << "    asImpl().reportFatalError(\"invalid serialized "
+-        << kindType.getCXXTypeName() << "\");\n";
+-  } else {
+-    // Writers serialize in-memory nodes, whose kind is always valid.
+-    Out << "    llvm_unreachable(\"bad " << kindType.getCXXTypeName()
+-        << "\");\n";
+-  }
++  Out << "    }\n"
++         "    llvm_unreachable(\"bad " << kindType.getCXXTypeName()
++                                       << "\");\n";
  }
  
-diff -ruN --strip-trailing-cr a/clang/lib/Driver/ToolChains/Hexagon.h b/clang/lib/Driver/ToolChains/Hexagon.h
---- a/clang/lib/Driver/ToolChains/Hexagon.h
-+++ b/clang/lib/Driver/ToolChains/Hexagon.h
-@@ -128,7 +128,6 @@
- 
-   static std::optional<unsigned>
-   getSmallDataThreshold(const llvm::opt::ArgList &Args);
--  static std::string getHexagonLibraryVariant(const llvm::opt::ArgList &Args);
-   static std::optional<std::string>
-   GetHVXVersion(const llvm::opt::ArgList &Args);
- };
-diff -ruN --strip-trailing-cr a/clang/test/Driver/hexagon-library-search-path.c b/clang/test/Driver/hexagon-library-search-path.c
---- a/clang/test/Driver/hexagon-library-search-path.c
-+++ b/clang/test/Driver/hexagon-library-search-path.c
-@@ -1,71 +0,0 @@
--// REQUIRES: hexagon-registered-target
--
--// Packaged Hexagon builtins are found in <resource-dir>/lib/hexagon/<variant>
--// for every Hexagon target that links compiler-rt builtins. The variant is
--// derived from the CPU and the -G0 / -fpic flags. The resource dir is captured
--// from the -resource-dir argument, so each check matches the full path.
--//
--// Linux (musl) still links -lclang_rt.builtins-hexagon; see the TODO in
--// Hexagon.cpp.
--
--// -----------------------------------------------------------------------------
--// Builtins archive for each Hexagon OS and libc
--// -----------------------------------------------------------------------------
--// RUN: %clang --target=hexagon-none-elf -mcpu=hexagonv68 --rtlib=compiler-rt --sysroot= \
--// RUN:   -ccc-install-dir %S/Inputs/hexagon_tree/Tools/bin -### %s 2>&1 | FileCheck -check-prefix=CHECK-NONE %s
--// CHECK-NONE: "-resource-dir" "[[RESOURCE:[^"]+]]"
--// CHECK-NONE: "[[RESOURCE]]{{/|\\\\}}lib{{/|\\\\}}hexagon{{/|\\\\}}v68{{/|\\\\}}libclang_rt.builtins.a"
--
--// RUN: %clang --target=hexagon-unknown-elf -mcpu=hexagonv68 --rtlib=compiler-rt --sysroot= \
--// RUN:   -ccc-install-dir %S/Inputs/hexagon_tree/Tools/bin -### %s 2>&1 | FileCheck -check-prefix=CHECK-UNKNOWN-ELF %s
--// CHECK-UNKNOWN-ELF: "-resource-dir" "[[RESOURCE:[^"]+]]"
--// CHECK-UNKNOWN-ELF: "[[RESOURCE]]{{/|\\\\}}lib{{/|\\\\}}hexagon{{/|\\\\}}v68{{/|\\\\}}libclang_rt.builtins.a"
--
--// RUN: %clang --target=hexagon-none-elf --cstdlib=picolibc -mcpu=hexagonv68 --sysroot= \
--// RUN:   -ccc-install-dir %S/Inputs/hexagon_tree/Tools/bin -### %s 2>&1 | FileCheck -check-prefix=CHECK-PICOLIBC %s
--// CHECK-PICOLIBC: "-resource-dir" "[[RESOURCE:[^"]+]]"
--// CHECK-PICOLIBC: "[[RESOURCE]]{{/|\\\\}}lib{{/|\\\\}}hexagon{{/|\\\\}}v68{{/|\\\\}}libclang_rt.builtins.a"
--
--// RUN: %clang --target=hexagon-h2-elf --cstdlib=picolibc -mcpu=hexagonv68 --sysroot= \
--// RUN:   -ccc-install-dir %S/Inputs/hexagon_tree/Tools/bin -### %s 2>&1 | FileCheck -check-prefix=CHECK-H2 %s
--// CHECK-H2: "-resource-dir" "[[RESOURCE:[^"]+]]"
--// CHECK-H2: "[[RESOURCE]]{{/|\\\\}}lib{{/|\\\\}}hexagon{{/|\\\\}}v68{{/|\\\\}}libclang_rt.builtins.a"
--
--// -----------------------------------------------------------------------------
--// Variant selection: -G0 and -fpic select the matching packaged directory
--// -----------------------------------------------------------------------------
--// RUN: %clang --target=hexagon-none-elf -mcpu=hexagonv68 -G0 -fpic --rtlib=compiler-rt --sysroot= \
--// RUN:   -ccc-install-dir %S/Inputs/hexagon_tree/Tools/bin -### %s 2>&1 | FileCheck -check-prefix=CHECK-VARIANT-NONE %s
--// CHECK-VARIANT-NONE: "-resource-dir" "[[RESOURCE:[^"]+]]"
--// CHECK-VARIANT-NONE: "[[RESOURCE]]{{/|\\\\}}lib{{/|\\\\}}hexagon{{/|\\\\}}v68-G0-pic{{/|\\\\}}libclang_rt.builtins.a"
--
--// RUN: %clang --target=hexagon-none-elf --cstdlib=picolibc -mcpu=hexagonv68 -G0 --sysroot= \
--// RUN:   -ccc-install-dir %S/Inputs/hexagon_tree/Tools/bin -### %s 2>&1 | FileCheck -check-prefix=CHECK-VARIANT-PICOLIBC %s
--// CHECK-VARIANT-PICOLIBC: "-resource-dir" "[[RESOURCE:[^"]+]]"
--// CHECK-VARIANT-PICOLIBC: "[[RESOURCE]]{{/|\\\\}}lib{{/|\\\\}}hexagon{{/|\\\\}}v68-G0{{/|\\\\}}libclang_rt.builtins.a"
--
--// -----------------------------------------------------------------------------
--// Runtime selection: -lgcc by default, builtins archive with --rtlib=compiler-rt
--// -----------------------------------------------------------------------------
--// RUN: %clang --target=hexagon-none-elf -mcpu=hexagonv68 --sysroot= \
--// RUN:   -ccc-install-dir %S/Inputs/hexagon_tree/Tools/bin -### %s 2>&1 | FileCheck -check-prefix=CHECK-RT-DEFAULT %s
--// CHECK-RT-DEFAULT: "-lgcc"
--// CHECK-RT-DEFAULT-NOT: "{{.*}}libclang_rt.builtins.a"
--// CHECK-RT-DEFAULT-NOT: "-lgcc_s"
--// CHECK-RT-DEFAULT-NOT: "-lunwind"
--
--// RUN: %clang --target=hexagon-none-elf -mcpu=hexagonv68 --rtlib=compiler-rt --sysroot= \
--// RUN:   -ccc-install-dir %S/Inputs/hexagon_tree/Tools/bin -### %s 2>&1 | FileCheck -check-prefix=CHECK-RT-COMPILER-RT %s
--// CHECK-RT-COMPILER-RT: "-resource-dir" "[[RESOURCE:[^"]+]]"
--// CHECK-RT-COMPILER-RT: "[[RESOURCE]]{{/|\\\\}}lib{{/|\\\\}}hexagon{{/|\\\\}}v68{{/|\\\\}}libclang_rt.builtins.a"
--// CHECK-RT-COMPILER-RT-NOT: "-lgcc"
--// CHECK-RT-COMPILER-RT-NOT: "-lgcc_s"
--// CHECK-RT-COMPILER-RT-NOT: "-lunwind"
--
--// RUN: %clang --target=hexagon-none-elf --cstdlib=picolibc -mcpu=hexagonv68 --sysroot= \
--// RUN:   -ccc-install-dir %S/Inputs/hexagon_tree/Tools/bin -### %s 2>&1 | FileCheck -check-prefix=CHECK-RT-PICOLIBC %s
--// CHECK-RT-PICOLIBC: "-resource-dir" "[[RESOURCE:[^"]+]]"
--// CHECK-RT-PICOLIBC: "[[RESOURCE]]{{/|\\\\}}lib{{/|\\\\}}hexagon{{/|\\\\}}v68{{/|\\\\}}libclang_rt.builtins.a"
--// CHECK-RT-PICOLIBC: "-lunwind"
--// CHECK-RT-PICOLIBC-NOT: "-lgcc"
--// CHECK-RT-PICOLIBC-NOT: "-lgcc_s"
-diff -ruN --strip-trailing-cr a/clang/test/Driver/hexagon-toolchain-picolibc.c b/clang/test/Driver/hexagon-toolchain-picolibc.c
---- a/clang/test/Driver/hexagon-toolchain-picolibc.c
-+++ b/clang/test/Driver/hexagon-toolchain-picolibc.c
-@@ -47,7 +47,7 @@
- // CHECK-NOSTDLIB-NOT: "--start-group"
- // CHECK-NOSTDLIB-NOT: "-lsemihost"
- // CHECK-NOSTDLIB-NOT: "-lc"
--// CHECK-NOSTDLIB-NOT: "{{.*}}libclang_rt.builtins.a"
-+// CHECK-NOSTDLIB-NOT: "-l{{(clang_rt\.builtins)}}"
- // CHECK-NOSTDLIB-NOT: "--end-group"
- 
- // RUN: %clangxx --sysroot= -### --target=hexagon-none-elf --cstdlib=picolibc \
-@@ -55,10 +55,9 @@
- // RUN:   -mcpu=hexagonv60 \
- // RUN:   -nostartfiles %s 2>&1 | FileCheck -check-prefix=CHECK-NOSTARTFILES %s
- // CHECK-NOSTARTFILES: "-cc1"
--// CHECK-NOSTARTFILES: "-resource-dir" "[[RESOURCE:[^"]+]]"
- // CHECK-NOSTARTFILES: {{hexagon-link|ld}}
- // CHECK-NOSTARTFILES-NOT: {{.*}}crt0-semihost.o
--// CHECK-NOSTARTFILES: "-lc++" "-lc++abi" "-lm" "--start-group" "-lsemihost" "-lc" "[[RESOURCE]]{{/|\\\\}}lib{{/|\\\\}}hexagon{{/|\\\\}}v60{{/|\\\\}}libclang_rt.builtins.a" "--as-needed" "-lunwind" "--no-as-needed" "--end-group"
-+// CHECK-NOSTARTFILES: "-lc++" "-lc++abi" "-lunwind" "-lm" "--start-group" "-lsemihost" "-lc" "-lclang_rt.builtins" "--end-group"
- 
- // RUN: %clangxx --sysroot= -### --target=hexagon-none-elf --cstdlib=picolibc \
- // RUN:   -ccc-install-dir %S/Inputs/hexagon_tree/Tools/bin \
-@@ -72,7 +71,7 @@
- // CHECK-NODEFAULTLIBS-NOT: "--start-group"
- // CHECK-NODEFAULTLIBS-NOT: "-lsemihost"
- // CHECK-NODEFAULTLIBS-NOT: "-lc"
--// CHECK-NODEFAULTLIBS-NOT: "{{.*}}libclang_rt.builtins.a"
-+// CHECK-NODEFAULTLIBS-NOT: "-lclang_rt.builtins"
- // CHECK-NODEFAULTLIBS-NOT: "--end-group"
- 
- // RUN: %clangxx --sysroot= -### --target=hexagon-none-elf --cstdlib=picolibc \
-@@ -86,22 +85,21 @@
- // CHECK-NOLIBC-SAME: "--start-group"
- // CHECK-NOLIBC-SAME: "-lsemihost"
- // CHECK-NOLIBC-NOT: "-lc"
--// CHECK-NOLIBC-SAME: "{{.*}}libclang_rt.builtins.a"
-+// CHECK-NOLIBC-SAME: "-lclang_rt.builtins"
- // CHECK-NOLIBC-SAME: "--end-group"
- // -----------------------------------------------------------------------------
- // Force compiler-rt when Picolibc is selected
- // -----------------------------------------------------------------------------
- // RUN: %clang --target=hexagon-none-elf --cstdlib=picolibc --sysroot= -### %s 2>&1 | FileCheck %s --check-prefix=CHECK-RTLIB
- // RUN: %clangxx --target=hexagon-none-elf --cstdlib=picolibc --sysroot= -### %s 2>&1 | FileCheck %s --check-prefix=CHECK-RTLIB
--// CHECK-RTLIB: "-resource-dir" "[[RESOURCE:[^"]+]]"
--// CHECK-RTLIB: "[[RESOURCE]]{{/|\\\\}}lib{{/|\\\\}}hexagon{{/|\\\\}}v68{{/|\\\\}}libclang_rt.builtins.a"
-+// CHECK-RTLIB: "-lclang_rt.builtins"
- // CHECK-RTLIB-NOT: "-lgcc"
- // -----------------------------------------------------------------------------
- // Allow --rtlib to override the default compiler-rt when Picolibc is selected
- // -----------------------------------------------------------------------------
- // RUN: %clang --target=hexagon-none-elf --cstdlib=picolibc --rtlib=libgcc --sysroot= -### %s 2>&1 | FileCheck %s --check-prefix=CHECK-RTLIB-OVERRIDE
- // CHECK-RTLIB-OVERRIDE: "-lgcc"
--// CHECK-RTLIB-OVERRIDE-NOT: "{{.*}}libclang_rt.builtins.a"
-+// CHECK-RTLIB-OVERRIDE-NOT: "-lclang_rt.builtins"
- // -----------------------------------------------------------------------------
- // libunwind is linked by default for C++ when Picolibc is selected; user can
- // override with --unwindlib=
-@@ -182,7 +180,7 @@
- // CHECK-H2-NOSTDLIB-NOT: "-lh2"
- // CHECK-H2-NOSTDLIB-NOT: "-lsyscall_wrapper"
- // CHECK-H2-NOSTDLIB-NOT: "-lc"
--// CHECK-H2-NOSTDLIB-NOT: "{{.*}}libclang_rt.builtins.a"
-+// CHECK-H2-NOSTDLIB-NOT: "-lclang_rt.builtins"
- // CHECK-H2-NOSTDLIB-NOT: "--end-group"
- 
- // RUN: %clangxx --sysroot= -### --target=hexagon-h2-elf --cstdlib=picolibc \
-@@ -190,10 +188,9 @@
- // RUN:   -mcpu=hexagonv68 \
- // RUN:   -nostartfiles %s 2>&1 | FileCheck -check-prefix=CHECK-H2-NOSTARTFILES %s
- // CHECK-H2-NOSTARTFILES: "-cc1"
--// CHECK-H2-NOSTARTFILES: "-resource-dir" "[[RESOURCE:[^"]+]]"
- // CHECK-H2-NOSTARTFILES: {{hexagon-link|ld}}
- // CHECK-H2-NOSTARTFILES-NOT: "{{.*}}crt0-noflash-hosted.o"
--// CHECK-H2-NOSTARTFILES: "-lc++" "-lc++abi" "-lm" "--start-group" "-lh2" "-lsyscall_wrapper" "-lc" "[[RESOURCE]]{{/|\\\\}}lib{{/|\\\\}}hexagon{{/|\\\\}}v68{{/|\\\\}}libclang_rt.builtins.a" "--as-needed" "-lunwind" "--no-as-needed" "--end-group"
-+// CHECK-H2-NOSTARTFILES: "-lc++" "-lc++abi" "-lunwind" "-lm" "--start-group" "-lh2" "-lsyscall_wrapper" "-lc" "-lclang_rt.builtins" "--end-group"
- 
- // RUN: %clangxx --sysroot= -### --target=hexagon-h2-elf --cstdlib=picolibc \
- // RUN:   -ccc-install-dir %S/Inputs/hexagon_tree/Tools/bin \
-@@ -208,7 +205,7 @@
- // CHECK-H2-NODEFAULTLIBS-NOT: "-lh2"
- // CHECK-H2-NODEFAULTLIBS-NOT: "-lsyscall_wrapper"
- // CHECK-H2-NODEFAULTLIBS-NOT: "-lc"
--// CHECK-H2-NODEFAULTLIBS-NOT: "{{.*}}libclang_rt.builtins.a"
-+// CHECK-H2-NODEFAULTLIBS-NOT: "-lclang_rt.builtins"
- // CHECK-H2-NODEFAULTLIBS-NOT: "--end-group"
- 
- // RUN: %clangxx --sysroot= -### --target=hexagon-h2-elf --cstdlib=picolibc \
-@@ -224,7 +221,7 @@
- // CHECK-H2-NOLIBC-SAME: "-lh2"
- // CHECK-H2-NOLIBC-SAME: "-lsyscall_wrapper"
- // CHECK-H2-NOLIBC-NOT: "-lc"
--// CHECK-H2-NOLIBC-SAME: "{{.*}}libclang_rt.builtins.a"
-+// CHECK-H2-NOLIBC-SAME: "-lclang_rt.builtins"
- // CHECK-H2-NOLIBC-SAME: "--end-group"
- 
- // -----------------------------------------------------------------------------
-@@ -232,8 +229,7 @@
- // -----------------------------------------------------------------------------
- // RUN: %clang --target=hexagon-h2-elf --cstdlib=picolibc --sysroot= -### %s 2>&1 | FileCheck %s --check-prefix=CHECK-H2-RTLIB
- // RUN: %clangxx --target=hexagon-h2-elf --cstdlib=picolibc --sysroot= -### %s 2>&1 | FileCheck %s --check-prefix=CHECK-H2-RTLIB
--// CHECK-H2-RTLIB: "-resource-dir" "[[RESOURCE:[^"]+]]"
--// CHECK-H2-RTLIB: "[[RESOURCE]]{{/|\\\\}}lib{{/|\\\\}}hexagon{{/|\\\\}}v68{{/|\\\\}}libclang_rt.builtins.a"
-+// CHECK-H2-RTLIB: "-lclang_rt.builtins"
- // CHECK-H2-RTLIB-NOT: "-lgcc"
- 
- // -----------------------------------------------------------------------------
+ void ASTPropsEmitter::emitBasicReaderWriterFile(const ReaderWriterInfo &info) {
 diff -ruN --strip-trailing-cr a/llvm/docs/LangRef.md b/llvm/docs/LangRef.md
 --- a/llvm/docs/LangRef.md
 +++ b/llvm/docs/LangRef.md
