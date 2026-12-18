@@ -94,6 +94,10 @@ struct Loop {
   int64_t lda = 0;  // Stride in A for this loop.
   int64_t ldb = 0;  // Stride in B for this loop.
 
+  // True for the leading contiguous plane dimension kept unpartitioned across
+  // chunks when `num_chunk_planes > 1`.
+  bool is_plane = false;
+
   // Number of parallel threads to use for this loop.
   int64_t parallelism = -1;
 
@@ -124,6 +128,7 @@ struct PlanOptions {
   std::optional<int> dest_bits_per_element;
   int num_threads = 1;
   ChunkContiguity chunk_contiguity = ChunkContiguity::kNone;
+  bool chunk_leading_dim_as_planes = false;
   std::optional<uint8_t> tile_padding;
 };
 
@@ -161,6 +166,9 @@ struct FlattenedPlan {
   std::vector<int64_t> output_chunk_size_bytes;
   int64_t max_input_chunk_size_bytes = 0;
   int64_t max_output_chunk_size_bytes = 0;
+
+  int num_chunk_planes = 1;
+  int64_t chunk_plane_stride_bytes = 0;
 
   // Flattened preorder plan ops per chunk (indexed by chunk_id).
   absl::InlinedVector<std::vector<TransposeOp>, 1> chunk_ops;

@@ -49,14 +49,16 @@ class TiledLinearizer {
   // `~target_chunk_bytes` device chunks, or nullptr to fall back to the
   // unchunked path. Supports static tiled and untiled array layouts with
   // power-of-two element bit widths from 1 through 128 bits (including
-  // sub-byte packing/unpacking when rows are byte-aligned). Elements wider
-  // than 32 bits are treated as contiguous values rather than split into
-  // 32-bit planes or converted to EF57.
+  // sub-byte packing/unpacking when rows are byte-aligned). When
+  // `split_wide_elements_into_32bit_planes` is true (TPU), 64-bit and `C128`
+  // elements are split into 2 or 4 32-bit planes (with EF57 conversion for
+  // `F64` and `C128`); otherwise elements up to 128 bits are kept contiguous.
   static std::shared_ptr<TransposePlan> CreateChunkedTransposePlan(
       bool is_h2d, const Shape& host_shape,
       std::optional<absl::Span<int64_t const>> host_byte_strides,
       const Shape& device_shape, int64_t target_chunk_bytes,
-      int64_t offset_alignment = 1, int64_t size_alignment = 1);
+      int64_t offset_alignment = 1, int64_t size_alignment = 1,
+      bool split_wide_elements_into_32bit_planes = false);
 
   // Linearizes `data` (with shape `host_shape` and `byte_strides`) into the
   // pre-allocated `dest` buffer according to the resolved `device_layout`.

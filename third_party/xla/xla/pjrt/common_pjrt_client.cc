@@ -263,6 +263,8 @@ class PipelinedChunkedTransfer {
         total_chunks_(total_chunks),
         is_h2d_(std::holds_alternative<const void*>(host_ptr_)),
         slot_bytes_(slot_bytes),
+        num_planes_(plan_->NumChunkPlanes()),
+        plane_stride_(plan_->ChunkPlaneStrideBytes()),
         context_id_(context_id),
         context_(tsl::ContextKind::kThread),
         staging_buf_(std::move(staging_buf)),
@@ -281,9 +283,9 @@ class PipelinedChunkedTransfer {
     for (int s = 0; s < num_stages; ++s) {
       uint8_t* slot = nullptr;
       if (base_ptr != nullptr) {
-        slot = exact_slots
-                   ? base_ptr + DeviceChunkOffsetBytes(*plan_, is_h2d_, s)
-                   : base_ptr + s * slot_bytes_;
+        slot = exact_slots ? base_ptr + num_planes_ * DeviceChunkOffsetBytes(
+                                                          *plan_, is_h2d_, s)
+                           : base_ptr + s * slot_bytes_;
       }
       IssueChunk(self, s, slot);
     }
@@ -376,31 +378,40 @@ class PipelinedChunkedTransfer {
             return tsl::profiler::TraceMeEncode(
                 is_h2d_ ? "PipelinedChunkedTransfer::H2DChunk"
                         : "PipelinedChunkedTransfer::D2HIssueChunk",
-                {{"chunk_id", chunk_id}, {"bytes", bytes}});
+                {{"chunk_id", chunk_id}, {"bytes", num_planes_ * bytes}});
           },
           tsl::profiler::ContextType::kPjRt, context_id_);
-      CHECK_LE(bytes, slot_bytes_);
-      const size_t offset = DeviceChunkOffsetBytes(*plan_, is_h2d_, chunk_id);
+      CHECK_LE(num_planes_ * bytes, slot_bytes_);
+      const size_t per_plane_offset =
+          DeviceChunkOffsetBytes(*plan_, is_h2d_, chunk_id);
       if (auto* const swap = raw_buffer_->down_cast<SwapRawBuffer>();
           swap != nullptr) {
-        if (absl::Status status = swap->ValidateSlice(offset, bytes);
-            !status.ok()) {
-          return CompleteStage2Chunk(std::move(self), slot, status);
+        for (int p = 0; p < num_planes_; ++p) {
+          if (absl::Status status = swap->ValidateSlice(
+                  p * plane_stride_ + per_plane_offset, bytes);
+              !status.ok()) {
+            return CompleteStage2Chunk(std::move(self), slot, status);
+          }
         }
         std::unique_ptr<uint8_t[]> scratch;
         std::optional<absl::Span<uint8_t>> direct =
-            swap->GetContiguousSpan(offset, bytes);
+            num_planes_ == 1 ? swap->GetContiguousSpan(per_plane_offset, bytes)
+                             : std::nullopt;
         uint8_t* device_ptr = nullptr;
         if (direct.has_value()) {
           device_ptr = direct->data();
         } else {
-          scratch = std::make_unique_for_overwrite<uint8_t[]>(bytes);
+          scratch =
+              std::make_unique_for_overwrite<uint8_t[]>(num_planes_ * bytes);
           device_ptr = scratch.get();
           if (!is_h2d_) {
-            if (absl::Status status =
-                    swap->CopyToHostSync(device_ptr, offset, bytes);
-                !status.ok()) {
-              return CompleteStage2Chunk(std::move(self), slot, status);
+            for (int p = 0; p < num_planes_; ++p) {
+              if (absl::Status status = swap->CopyToHostSync(
+                      device_ptr + p * bytes,
+                      p * plane_stride_ + per_plane_offset, bytes);
+                  !status.ok()) {
+                return CompleteStage2Chunk(std::move(self), slot, status);
+              }
             }
           }
         }
@@ -409,10 +420,13 @@ class PipelinedChunkedTransfer {
                               device_ptr, /*input_is_global=*/true,
                               /*output_is_global=*/false);
           if (!direct.has_value()) {
-            if (absl::Status status =
-                    swap->CopyFromHostSync(device_ptr, offset, bytes);
-                !status.ok()) {
-              return CompleteStage2Chunk(std::move(self), slot, status);
+            for (int p = 0; p < num_planes_; ++p) {
+              if (absl::Status status = swap->CopyFromHostSync(
+                      device_ptr + p * bytes,
+                      p * plane_stride_ + per_plane_offset, bytes);
+                  !status.ok()) {
+                return CompleteStage2Chunk(std::move(self), slot, status);
+              }
             }
           }
         } else {
@@ -428,43 +442,60 @@ class PipelinedChunkedTransfer {
                             /*input_is_global=*/true,
                             /*output_is_global=*/false);
       }
-      absl::StatusOr<PjRtDeviceEventRef> dma_event =
-          is_h2d_ ? raw_buffer_->CopyRawHostToDeviceAndReturnEvent(slot, offset,
-                                                                   bytes)
-                  : raw_buffer_->CopyRawDeviceToHostAndReturnEvent(slot, offset,
-                                                                   bytes);
-      if (!dma_event.ok()) {
-        return CompleteStage2Chunk(std::move(self), slot, dma_event.status());
+      // TODO(phawkins): Issue a single strided DMA across planes once
+      // PjRtRawBuffer supports strided transfers.
+      absl::InlinedVector<PjRtDeviceEventRef, 4> dma_events;
+      absl::InlinedVector<PjRtDeviceEventPtr, 4> event_ptrs;
+      absl::Status submit_status;
+      for (int p = 0; p < num_planes_; ++p) {
+        uint8_t* ptr = slot + p * bytes;
+        const size_t offset = p * plane_stride_ + per_plane_offset;
+        absl::StatusOr<PjRtDeviceEventRef> ev =
+            is_h2d_ ? raw_buffer_->CopyRawHostToDeviceAndReturnEvent(
+                          ptr, offset, bytes)
+                    : raw_buffer_->CopyRawDeviceToHostAndReturnEvent(
+                          ptr, offset, bytes);
+        if (!ev.ok()) {
+          submit_status = ev.status();
+          break;
+        }
+        event_ptrs.push_back(ev->ptr());
+        dma_events.push_back(*std::move(ev));
       }
-      if (is_h2d_) {
+      if (is_h2d_ && submit_status.ok()) {
         CompleteStage1Chunk();
       }
-      PjRtDeviceEventPtr event_ptr = dma_event->ptr();
-      event_ptr.AndThen([this, self = std::move(self), chunk_id, slot, bytes,
-                         dma_event = *std::move(dma_event)]() mutable {
-        if (std::optional<absl::Status> err = dma_event.GetErrorIfPresent()) {
-          return CompleteStage2Chunk(std::move(self), slot, *err);
+      ScopedLauncher launcher([this, self = std::move(self), chunk_id, slot,
+                               bytes, submit_status = std::move(submit_status),
+                               dma_events = std::move(dma_events)]() mutable {
+        absl::Status status = std::move(submit_status);
+        status.Update(GetErrors(dma_events));
+        if (!status.ok()) {
+          return CompleteStage2Chunk(std::move(self), slot, status);
         }
         if (is_h2d_) {
           return CompleteStage2Chunk(std::move(self), slot, absl::OkStatus());
         }
         CompleteStage1Chunk();
-        runner_->Execute(
-            [this, self = std::move(self), chunk_id, slot, bytes]() mutable {
-              tsl::WithContext wc(context_);
-              tsl::profiler::TraceMeConsumer traceme(
-                  [&] {
-                    return tsl::profiler::TraceMeEncode(
-                        "PipelinedChunkedTransfer::D2HTransposeChunk",
-                        {{"chunk_id", chunk_id}, {"bytes", bytes}});
-                  },
-                  tsl::profiler::ContextType::kPjRt, context_id_);
-              plan_->ExecuteChunk(chunk_id, slot, std::get<void*>(host_ptr_),
-                                  /*input_is_global=*/false,
-                                  /*output_is_global=*/true);
-              CompleteStage2Chunk(std::move(self), slot, absl::OkStatus());
-            });
+        runner_->Execute([this, self = std::move(self), chunk_id, slot,
+                          bytes]() mutable {
+          tsl::WithContext wc(context_);
+          tsl::profiler::TraceMeConsumer traceme(
+              [&] {
+                return tsl::profiler::TraceMeEncode(
+                    "PipelinedChunkedTransfer::D2HTransposeChunk",
+                    {{"chunk_id", chunk_id}, {"bytes", num_planes_ * bytes}});
+              },
+              tsl::profiler::ContextType::kPjRt, context_id_);
+          plan_->ExecuteChunk(chunk_id, slot, std::get<void*>(host_ptr_),
+                              /*input_is_global=*/false,
+                              /*output_is_global=*/true);
+          CompleteStage2Chunk(std::move(self), slot, absl::OkStatus());
+        });
       });
+      for (PjRtDeviceEventPtr ptr : event_ptrs) {
+        launcher.AddDependency(ptr);
+      }
     });
   }
 
@@ -474,6 +505,8 @@ class PipelinedChunkedTransfer {
   const int total_chunks_;
   const bool is_h2d_;
   const size_t slot_bytes_;
+  const int num_planes_;
+  const int64_t plane_stride_;
   const uint64_t context_id_;
   const tsl::Context context_;
 
@@ -504,8 +537,10 @@ void RunPipelinedChunkedTransfer(
   const int total_chunks = plan->Parallelism();
   const int num_stages =
       std::min(total_chunks, PipelinedChunkedTransfer::kMaxStages);
+  const int num_planes = plan->NumChunkPlanes();
   const size_t slot_bytes =
-      is_h2d ? plan->MaxOutputChunkSizeBytes() : plan->MaxInputChunkSizeBytes();
+      num_planes * (is_h2d ? plan->MaxOutputChunkSizeBytes()
+                           : plan->MaxInputChunkSizeBytes());
   const size_t total_device_bytes = ShapeUtil::ArraySize(device_shape);
   // Record total linearized/delinearized bytes up front when the chunked
   // transfer is scheduled.
@@ -868,12 +903,6 @@ std::shared_ptr<TransposePlan> CommonPjRtClient::CreateChunkedTransposePlan(
   if (chunked_transfer_target_bytes_ <= 0) {
     return nullptr;
   }
-  // TPU splits > 32-bit elements into 32-bit planes (converting F64 to EF57)
-  // in TiledLinearizer, which CreateChunkedTransposePlan does not yet emit.
-  if (IsTpuId(platform_id()) && device_shape.IsArray() &&
-      ShapeUtil::ElementSizeInBits(device_shape) > 32) {
-    return nullptr;
-  }
   // Keep same-layout unpacked GPU H2D transfers on the existing single-buffer
   // staging path until chunked same-layout H2D is evaluated separately
   // (same-layout non-sub-byte D2H already uses ShouldDoDirectTransfer).
@@ -895,7 +924,8 @@ std::shared_ptr<TransposePlan> CommonPjRtClient::CreateChunkedTransposePlan(
   }
   return TiledLinearizer::CreateChunkedTransposePlan(
       is_h2d, host_shape, host_byte_strides, device_shape,
-      chunked_transfer_target_bytes_, offset_alignment, size_alignment);
+      chunked_transfer_target_bytes_, offset_alignment, size_alignment,
+      /*split_wide_elements_into_32bit_planes=*/IsTpuId(platform_id()));
 }
 
 AsyncWorkRunner* CommonPjRtClient::GetLinearizeWorkRunner(

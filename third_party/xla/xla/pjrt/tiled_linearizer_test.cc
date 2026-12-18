@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/pjrt/tiled_linearizer.h"
 
+#include <algorithm>
 #include <complex>
 #include <cstddef>
 #include <cstdint>
@@ -31,10 +32,12 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "xla/ef57.h"
+#include "xla/error_spec.h"
 #include "xla/hlo/parser/hlo_parser.h"
 #include "xla/layout.h"
 #include "xla/layout_util.h"
 #include "xla/literal.h"
+#include "xla/literal_comparison.h"
 #include "xla/literal_util.h"
 #include "xla/pjrt/transpose.h"
 #include "xla/primitive_util.h"
@@ -280,41 +283,72 @@ TEST_P(TiledLinearizerRoundTripTest, LinearizeDelinearizeAndChunked) {
   ASSERT_OK(TiledLinearizer::Delinearize(
       host_shape, dev_bytes, dev_layout, &roundtrip,
       TiledLinearizer::ParallelismOptions{}));
-  EXPECT_EQ(src, roundtrip);
+  const PrimitiveType type = dev_shape.element_type();
+  if (type == F64 || type == C128) {
+    EXPECT_OK(literal_comparison::Near(src, roundtrip, ErrorSpec(1e-12),
+                                       /*detailed_message=*/false,
+                                       /*miscompare_callback=*/nullptr));
+  } else {
+    EXPECT_EQ(src, roundtrip);
+  }
 
   constexpr int64_t kTargetChunkBytes = 4096;
   constexpr int64_t kAlign = 64;
   std::shared_ptr<TransposePlan> h2d_plan =
       TiledLinearizer::CreateChunkedTransposePlan(
           /*is_h2d=*/true, host_shape, /*host_byte_strides=*/std::nullopt,
-          dev_shape, kTargetChunkBytes, kAlign, kAlign);
+          dev_shape, kTargetChunkBytes, kAlign, kAlign,
+          /*split_wide_elements_into_32bit_planes=*/true);
   std::shared_ptr<TransposePlan> d2h_plan =
       TiledLinearizer::CreateChunkedTransposePlan(
           /*is_h2d=*/false, host_shape, /*host_byte_strides=*/std::nullopt,
-          dev_shape, kTargetChunkBytes, kAlign, kAlign);
-  if (dev_size > kTargetChunkBytes && dev_shape.dimensions().size() == 1) {
+          dev_shape, kTargetChunkBytes, kAlign, kAlign,
+          /*split_wide_elements_into_32bit_planes=*/true);
+  const int64_t bit_width = primitive_util::BitWidth(type);
+  if (dev_size > kTargetChunkBytes &&
+      (dev_shape.dimensions().size() == 1 || bit_width > 32)) {
     ASSERT_NE(h2d_plan, nullptr);
     ASSERT_NE(d2h_plan, nullptr);
   }
   if (h2d_plan != nullptr && d2h_plan != nullptr) {
+    const int num_planes = h2d_plan->NumChunkPlanes();
+    EXPECT_EQ(num_planes, bit_width <= 32 ? 1 : (bit_width == 64 ? 2 : 4));
+    EXPECT_EQ(d2h_plan->NumChunkPlanes(), num_planes);
+    const int64_t plane_stride = h2d_plan->ChunkPlaneStrideBytes();
+    if (num_planes > 1) {
+      EXPECT_EQ(d2h_plan->ChunkPlaneStrideBytes(), plane_stride);
+      EXPECT_EQ(dev_size, num_planes * plane_stride);
+    }
     std::vector<uint32_t> chunked_words(dev_words.size(), 0xccccccccU);
     auto* chunked_bytes = reinterpret_cast<uint8_t*>(chunked_words.data());
     for (int i = 0; i < h2d_plan->Parallelism(); ++i) {
-      h2d_plan->ExecuteChunk(
-          i, src.untyped_data(),
-          chunked_bytes + h2d_plan->OutputChunkOffsetBytes(i),
-          /*input_is_global=*/true, /*output_is_global=*/false);
+      const int64_t csize = h2d_plan->OutputChunkSizeBytes(i);
+      const int64_t coff = h2d_plan->OutputChunkOffsetBytes(i);
+      std::vector<uint8_t> slot(num_planes * csize, 0xef);
+      h2d_plan->ExecuteChunk(i, src.untyped_data(), slot.data(),
+                             /*input_is_global=*/true,
+                             /*output_is_global=*/false);
+      for (int p = 0; p < num_planes; ++p) {
+        std::copy_n(slot.data() + p * csize, csize,
+                    chunked_bytes + p * plane_stride + coff);
+      }
     }
     EXPECT_EQ(absl::MakeConstSpan(chunked_bytes, dev_size),
               absl::MakeConstSpan(dev_bytes));
     ASSERT_OK_AND_ASSIGN(Literal chunked_rt, Literal::Make(host_shape));
     for (int i = 0; i < d2h_plan->Parallelism(); ++i) {
-      d2h_plan->ExecuteChunk(
-          i, chunked_bytes + d2h_plan->InputChunkOffsetBytes(i),
-          chunked_rt.untyped_data(), /*input_is_global=*/false,
-          /*output_is_global=*/true);
+      const int64_t csize = d2h_plan->InputChunkSizeBytes(i);
+      const int64_t coff = d2h_plan->InputChunkOffsetBytes(i);
+      std::vector<uint8_t> slot(num_planes * csize);
+      for (int p = 0; p < num_planes; ++p) {
+        std::copy_n(chunked_bytes + p * plane_stride + coff, csize,
+                    slot.data() + p * csize);
+      }
+      d2h_plan->ExecuteChunk(i, slot.data(), chunked_rt.untyped_data(),
+                             /*input_is_global=*/false,
+                             /*output_is_global=*/true);
     }
-    EXPECT_EQ(src, chunked_rt);
+    EXPECT_EQ(roundtrip, chunked_rt);
   }
 }
 
@@ -333,6 +367,16 @@ INSTANTIATE_TEST_SUITE_P(
         "pred[19,131]{1,0:T(16,128)(2,1)}", "bf16[500]{0:T(512)(128)E(16)}",
         "bf16[4396]{0:T(1024)(128)E(16)}", "bf16[65,130]{1,0:T(8,128)E(16)}",
         "bf16[300]{0:T(d,128)(2,1)E(16)}", "bf16[2100]{0:T(d,128)(2,1)E(16)}"));
+
+INSTANTIATE_TEST_SUITE_P(
+    MultiPlane, TiledLinearizerRoundTripTest,
+    ::testing::Values("s64[2061]{0:T(1024)}", "u64[2061]{0:T(1024)}",
+                      "c64[2061]{0:T(1024)}", "f64[2061]{0:T(1024)}",
+                      "c128[2061]{0:T(1024)}", "s64[2,17,130]{2,1,0:T(8,128)}",
+                      "u64[2,17,130]{2,1,0:T(8,128)}",
+                      "c64[2,17,130]{2,1,0:T(8,128)}",
+                      "f64[2,17,130]{2,1,0:T(8,128)}",
+                      "c128[2,17,130]{2,1,0:T(8,128)}"));
 
 template <typename T, bool kDelinearize, int kMode>
 void BM_TiledLinearizer_Wide(::testing::benchmark::State& state) {

@@ -154,6 +154,20 @@ class TransposePlan {
 
     ChunkContiguity chunk_contiguity = ChunkContiguity::kNone;
 
+    // If true, treats dimension 0 on the contiguous side (output for `kOutput`,
+    // input for `kInput`) as `P` separate equal-sized planes kept together in
+    // every chunk rather than split across chunks (used for TPU 64/128-bit
+    // planar layouts). Requires `chunk_contiguity != kNone`, an untiled plane
+    // dimension on both input and output, no sub-byte packing/unpacking, and no
+    // `input_striding` when `chunk_contiguity == kInput`.
+    //
+    // Chunk `i` covers the same slice `[offset, offset + size)` inside each
+    // plane (spaced by `ChunkPlaneStrideBytes()` globally). When
+    // `NumChunkPlanes() > 1`, `ExecuteChunk` requires a per-chunk local buffer
+    // on the contiguous side with plane `p` packed at offset `p * size`;
+    // full-buffer `Execute()` is not supported.
+    bool chunk_leading_dim_as_planes = false;
+
     // If set, fills every padding byte in the tiled output buffer with this
     // value. When `dest_bits_per_element` is set, the low
     // `dest_bits_per_element` bits are repeated for each padded sub-byte
@@ -208,6 +222,13 @@ class TransposePlan {
   int64_t MaxOutputChunkSizeBytes() const {
     return max_output_chunk_size_bytes_;
   }
+
+  // Number of leading contiguous planes per chunk (1 for single-plane plans).
+  int NumChunkPlanes() const { return num_chunk_planes_; }
+
+  // Global byte stride between adjacent planes on the contiguous side (0 when
+  // `chunk_leading_dim_as_planes` is false or `NumChunkPlanes() == 0`).
+  int64_t ChunkPlaneStrideBytes() const { return chunk_plane_stride_bytes_; }
 
   size_t ElemSizeInBytes() const { return elem_size_in_bytes_; }
 
@@ -264,6 +285,10 @@ class TransposePlan {
   int64_t max_input_chunk_size_bytes_ = 0;
   int64_t max_output_chunk_size_bytes_ = 0;
 
+  int num_chunk_planes_ = 1;
+  int64_t chunk_plane_stride_bytes_ = 0;
+  ChunkContiguity chunk_contiguity_ = ChunkContiguity::kNone;
+
   // Flattened preorder plan ops per chunk (indexed by chunk_id).
   absl::InlinedVector<std::vector<TransposeOp>, 1> chunk_ops_;
 
@@ -287,6 +312,7 @@ struct TransposePlanCacheKey {
   std::optional<int> dest_bits_per_element;
   int num_threads;
   TransposePlan::ChunkContiguity chunk_contiguity;
+  bool chunk_leading_dim_as_planes;
   std::optional<uint8_t> tile_padding;
 
   bool operator==(const TransposePlanCacheKey& other) const = default;

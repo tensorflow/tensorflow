@@ -137,6 +137,10 @@ ABSL_ATTRIBUTE_FUNC_ALIGN(64)
 void TransposePlan::ExecuteChunk(int chunk_id, const void* a, void* b,
                                  bool input_is_global,
                                  bool output_is_global) const {
+  CHECK(
+      !(num_chunk_planes_ > 1 &&
+        ((chunk_contiguity_ == ChunkContiguity::kOutput && output_is_global) ||
+         (chunk_contiguity_ == ChunkContiguity::kInput && input_is_global))));
   if (num_elems_ == 0) {
     return;
   }
@@ -174,6 +178,9 @@ void TransposePlan::Execute(
     const void* a, void* b,
     std::optional<absl::FunctionRef<void(std::function<void()>)>> schedule_work)
     const {
+  CHECK_LE(num_chunk_planes_, 1)
+      << "Execute() is not supported when NumChunkPlanes() > 1; use "
+         "ExecuteChunk() with a local buffer.";
   if (num_elems_ == 0) {
     return;
   }
@@ -221,6 +228,7 @@ absl::StatusOr<std::unique_ptr<TransposePlan>> TransposePlan::Create(
   plan_options.num_threads = o.num_threads;
   plan_options.chunk_contiguity =
       static_cast<transpose_internal::ChunkContiguity>(o.chunk_contiguity);
+  plan_options.chunk_leading_dim_as_planes = o.chunk_leading_dim_as_planes;
   plan_options.tile_padding = o.tile_padding;
 
   ABSL_ASSIGN_OR_RETURN(transpose_internal::FlattenedPlan flattened,
@@ -249,6 +257,9 @@ absl::StatusOr<std::unique_ptr<TransposePlan>> TransposePlan::Create(
   plan->output_chunk_size_bytes_ = std::move(flattened.output_chunk_size_bytes);
   plan->max_input_chunk_size_bytes_ = flattened.max_input_chunk_size_bytes;
   plan->max_output_chunk_size_bytes_ = flattened.max_output_chunk_size_bytes;
+  plan->num_chunk_planes_ = flattened.num_chunk_planes;
+  plan->chunk_plane_stride_bytes_ = flattened.chunk_plane_stride_bytes;
+  plan->chunk_contiguity_ = o.chunk_contiguity;
   plan->chunk_ops_ = std::move(flattened.chunk_ops);
   plan->scratch_size_ = flattened.scratch_size;
   return plan;
@@ -257,7 +268,8 @@ absl::StatusOr<std::unique_ptr<TransposePlan>> TransposePlan::Create(
 template <typename H>
 H AbslHashValue(H h, const TransposePlanCacheKey& key) {
   return H::combine(std::move(h), key.elem_size_in_bytes, key.num_threads,
-                    key.chunk_contiguity, key.tile_padding, key.transformation,
+                    key.chunk_contiguity, key.chunk_leading_dim_as_planes,
+                    key.tile_padding, key.transformation,
                     key.src_bits_per_element, key.dest_bits_per_element,
                     key.dims, key.permutation, key.input_tiling,
                     key.input_striding, key.output_tiling);
@@ -290,6 +302,7 @@ TransposePlanCacheKey MakeTransposePlanCacheKey(
   key.dest_bits_per_element = o.dest_bits_per_element;
   key.num_threads = o.num_threads;
   key.chunk_contiguity = o.chunk_contiguity;
+  key.chunk_leading_dim_as_planes = o.chunk_leading_dim_as_planes;
   key.tile_padding = o.tile_padding;
   return key;
 }
