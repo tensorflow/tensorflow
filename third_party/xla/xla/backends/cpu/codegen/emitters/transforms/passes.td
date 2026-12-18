@@ -37,6 +37,21 @@ def LowerToLLVMPass : Pass<"xla-cpu-lower-to-llvm", "mlir::ModuleOp"> {
   ];
 }
 
+def FlattenTensorsPass : Pass<"xla-cpu-flatten-tensors", "mlir::ModuleOp"> {
+  let summary = "Flatten tensors for CPU.";
+
+  let description = [{
+    Linearizes all tensor and vector loads and stores for XLA:CPU.
+  }];
+
+  let dependentDialects = [
+    "mlir::arith::ArithDialect",
+    "mlir::func::FuncDialect",
+    "mlir::tensor::TensorDialect",
+    "xla::XlaDialect",
+  ];
+}
+
 def LowerTensorsPass : Pass<"xla-cpu-lower-tensors", "mlir::ModuleOp"> {
   let summary = "Lowers tensors to LLVM pointers and loads/stores for CPU.";
 

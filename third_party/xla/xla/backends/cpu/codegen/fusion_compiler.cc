@@ -198,7 +198,7 @@ void AddScalarOptimizationPasses(mlir::OpPassManager& pm) {
       emitters::createLowerXlaLoopsToScfPass());
   pm.addPass(mlir::stablehlo::createStablehloConvertToSignlessPass());
   pm.addPass(emitters::createPropagateSliceIndicesPass());
-  pm.addPass(emitters::createFlattenTensorsPass());
+  pm.addPass(cpu::createFlattenTensorsPass());
   // We need LICM before unswitching loops, because our loop unswitcher only
   // detects for loops with a single if inside them.
   pm.addPass(mlir::createLoopInvariantCodeMotionPass());

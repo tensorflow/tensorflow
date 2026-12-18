@@ -124,6 +124,21 @@ def LowerXlaSharedPass :
   ];
 }
 
+def FlattenTensorsPass : Pass<"xla-gpu-flatten-tensors", "mlir::ModuleOp"> {
+  let summary = "Flatten tensors for GPU.";
+
+  let description = [{
+    Linearizes all tensor and vector loads and stores for XLA:GPU.
+  }];
+
+  let dependentDialects = [
+    "mlir::arith::ArithDialect",
+    "mlir::func::FuncDialect",
+    "mlir::tensor::TensorDialect",
+    "xla::XlaDialect",
+  ];
+}
+
 def LowerTensorsPass : Pass<"xla-gpu-lower-tensors", "mlir::ModuleOp"> {
   let summary = "Lowers tensors to LLVM pointers and loads/stores for GPU.";
 

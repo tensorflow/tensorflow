@@ -12,7 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 // ==============================================================================
-// RUN: emitters_opt %s -split-input-file -xla-flatten-tensors \
+// RUN: emitters_opt %s -split-input-file -xla-gpu-flatten-tensors \
+// RUN: --verify-diagnostics | FileCheck %s
+// RUN: emitters_opt %s -split-input-file -xla-cpu-flatten-tensors \
 // RUN: --verify-diagnostics | FileCheck %s
 
 func.func @tensor_extract(
@@ -68,6 +70,30 @@ func.func @pure_call(%arg0: tensor<10x24xf32>) -> tensor<10x24xf32> {
 // CHECK-NEXT:    xla.pure_call @update(%[[TENSOR]])
 // CHECK-SAME:      : (tensor<240xf32>) -> tensor<240xf32>
 // CHECK-NEXT:  return
+
+// -----
+
+func.func @update_with_scalar(%arg0: tensor<10x24xf32>, %i: index, %j: index)
+    -> (tensor<10x24xf32>, f32) {
+  %v = tensor.extract %arg0[%i, %j] : tensor<10x24xf32>
+  func.return %arg0, %v : tensor<10x24xf32>, f32
+}
+
+func.func @pure_call_mixed_results(
+    %arg0: tensor<10x24xf32>, %i: index, %j: index) -> (f32, f32) {
+  %updated_tensor, %scalar = xla.pure_call @update_with_scalar(%arg0, %i, %j)
+    : (tensor<10x24xf32>, index, index) -> (tensor<10x24xf32>, f32)
+  %extracted = tensor.extract %updated_tensor[%i, %j] : tensor<10x24xf32>
+  func.return %extracted, %scalar : f32, f32
+}
+// CHECK-LABEL: func.func @pure_call_mixed_results(
+// CHECK-SAME:      %[[TENSOR:.*]]: tensor<240xf32>, %[[I:.*]]: index, %[[J:.*]]: index) -> (f32, f32) {
+// CHECK-NOT:     builtin.unrealized_conversion_cast
+// CHECK:         %[[CALL0:.*]], %[[CALL1:.*]] = xla.pure_call @update_with_scalar(%[[TENSOR]], %[[I]], %[[J]])
+// CHECK-SAME:      : (tensor<240xf32>, index, index) -> (tensor<240xf32>, f32)
+// CHECK:         %[[IDX:.*]] = xla.apply_indexing
+// CHECK:         %[[VAL:.*]] = tensor.extract %[[CALL0]][%[[IDX]]] : tensor<240xf32>
+// CHECK:         return %[[VAL]], %[[CALL1]] : f32, f32
 
 // -----
 
@@ -196,63 +222,6 @@ func.func @if_op(%arg0: tensor<4000x4x9xf32>, %arg1: tensor<1400x1xi32>,
 
 // -----
 
-func.func @allocate_shared() -> tensor<10x15xf32> {
-  %shmem = xla_gpu.allocate_shared : tensor<10x15xf32>
-  func.return %shmem : tensor<10x15xf32>
-}
-// CHECK-LABEL: func.func @allocate_shared() -> tensor<150xf32>
-// CHECK:         xla_gpu.allocate_shared : tensor<150xf32>
-// CHECK-NOT:     builtin.unrealized_conversion_cast
-
-// -----
-
-func.func @sync() -> (tensor<8x4xf32>, tensor<8x4xf32>) {
-  %shared1 = xla_gpu.allocate_shared : tensor<8x4xf32>
-  %shared2 = xla_gpu.allocate_shared : tensor<8x4xf32>
-  %sync:2 = xla_gpu.sync_threads %shared1, %shared2
-    : tensor<8x4xf32>, tensor<8x4xf32>
-  return %sync#0, %sync#1 : tensor<8x4xf32>, tensor<8x4xf32>
-}
-// CHECK-LABEL: func.func @sync() -> (tensor<32xf32>, tensor<32xf32>) {
-// CHECK:         %[[SHARED1:.*]] = xla_gpu.allocate_shared : tensor<32xf32>
-// CHECK:         %[[SHARED2:.*]] = xla_gpu.allocate_shared : tensor<32xf32>
-// CHECK:         %[[SYNC:.*]] = xla_gpu.sync_threads %[[SHARED1]], %[[SHARED2]]
-// CHECK-SAME:      : tensor<32xf32>, tensor<32xf32>
-// CHECK-NEXT:    return
-
-// -----
-
-func.func @sync_cluster() -> tensor<8x4xf32> {
-  %shared = xla_gpu.allocate_shared : tensor<8x4xf32>
-  %sync = xla_gpu.sync_threads scope <cluster> %shared : tensor<8x4xf32>
-  return %sync : tensor<8x4xf32>
-}
-// CHECK-LABEL: func.func @sync_cluster() -> tensor<32xf32> {
-// CHECK:         %[[SHARED:.*]] = xla_gpu.allocate_shared : tensor<32xf32>
-// CHECK:         %[[SYNC:.*]] = xla_gpu.sync_threads scope <cluster> %[[SHARED]]
-// CHECK-SAME:      : tensor<32xf32>
-// CHECK-NEXT:    return
-
-// -----
-
-func.func @sync_mixed_rank(%i: index) -> (tensor<16xf32>, f32) {
-  %shared1 = xla_gpu.allocate_shared : tensor<16xf32>
-  %shared2 = xla_gpu.allocate_shared : tensor<8x4xf32>
-  %sync:2 = xla_gpu.sync_threads %shared1, %shared2
-    : tensor<16xf32>, tensor<8x4xf32>
-  %v = tensor.extract %sync#1[%i, %i] : tensor<8x4xf32>
-  return %sync#0, %v : tensor<16xf32>, f32
-}
-// CHECK-LABEL: func.func @sync_mixed_rank(
-// CHECK:         %[[SHARED1:.*]] = xla_gpu.allocate_shared : tensor<16xf32>
-// CHECK:         %[[SHARED2:.*]] = xla_gpu.allocate_shared : tensor<32xf32>
-// CHECK:         %[[SYNC0:.*]], %[[SYNC1:.*]] = xla_gpu.sync_threads %[[SHARED1]], %[[SHARED2]]
-// CHECK-SAME:      : tensor<16xf32>, tensor<32xf32>
-// CHECK:         %[[V:.*]] = tensor.extract %[[SYNC1]][{{.*}}] : tensor<32xf32>
-// CHECK-NEXT:    return %[[SYNC0]], %[[V]] : tensor<16xf32>, f32
-
-// -----
-
 func.func @index_switch(%arg0: tensor<2x3xf32>, %arg1: tensor<2x3xf32>,
     %arg2: tensor<2x3xf32>, %arg3: tensor<2x3xf32>
     ) -> (tensor<2x3xf32>, tensor<2x3xf32>) {
@@ -268,16 +237,6 @@ func.func @index_switch(%arg0: tensor<2x3xf32>, %arg1: tensor<2x3xf32>,
 }
 // CHECK-LABEL: func.func @index_switch
 // CHECK-SAME: -> (tensor<6xf32>, tensor<6xf32>)
-// CHECK-NOT:  builtin.unrealized_conversion_cast
-
-// -----
-
-func.func @cpu_load(%arg0: !xla_cpu.call_frame) -> tensor<10x10x4xf32> {
-  %0 = xla_cpu.load %arg0, 0 : tensor<10x10x4xf32>
-  return %0 : tensor<10x10x4xf32>
-}
-// CHECK-LABEL: func.func @cpu_load
-// CHECK-SAME: -> tensor<400xf32>
 // CHECK-NOT:  builtin.unrealized_conversion_cast
 
 // -----
@@ -555,3 +514,54 @@ func.func @set_dynamic_dim_size(
 // CHECK-NOT:     builtin.unrealized_conversion_cast
 // CHECK:         %[[RES:.*]] = xla.set_dynamic_dim_size %[[SIZE]] into %[[TENSOR]][1] : tensor<512xf32>
 // CHECK:         return %[[RES]] : tensor<512xf32>
+
+// -----
+
+func.func @dynamic_tensor_ops(
+    %t: tensor<?x4xf32>, %i: index, %j: index, %val: f32)
+    -> (f32, tensor<?x4xf32>, f32, tensor<?x4xf32>) {
+  %e = tensor.extract %t[%i, %j] : tensor<?x4xf32>
+  %ins = tensor.insert %val into %t[%i, %j] : tensor<?x4xf32>
+  %le = xla.linear_extract %t[%i] : tensor<?x4xf32>
+  %li = xla.linear_insert %val into %t[%i] : tensor<?x4xf32>
+  func.return %e, %ins, %le, %li : f32, tensor<?x4xf32>, f32, tensor<?x4xf32>
+}
+// CHECK-LABEL: func.func @dynamic_tensor_ops(
+// CHECK-SAME:      %[[T:.*]]: tensor<?x4xf32>, %[[I:.*]]: index, %[[J:.*]]: index, %[[VAL:.*]]: f32)
+// CHECK-NOT:     builtin.unrealized_conversion_cast
+// CHECK:         %[[E:.*]] = tensor.extract %[[T]][%[[I]], %[[J]]] : tensor<?x4xf32>
+// CHECK:         %[[INS:.*]] = tensor.insert %[[VAL]] into %[[T]][%[[I]], %[[J]]] : tensor<?x4xf32>
+// CHECK:         %[[LE:.*]] = xla.linear_extract %[[T]][%[[I]]] : tensor<?x4xf32>
+// CHECK:         %[[LI:.*]] = xla.linear_insert %[[VAL]] into %[[T]][%[[I]]] : tensor<?x4xf32>
+// CHECK:         return %[[E]], %[[INS]], %[[LE]], %[[LI]] : f32, tensor<?x4xf32>, f32, tensor<?x4xf32>
+
+// -----
+
+func.func @linear_ops_1d_dynamic(
+    %t: tensor<?xf32>, %i: index, %val: f32) -> (f32, tensor<?xf32>) {
+  %e = xla.linear_extract %t[%i] : tensor<?xf32>
+  %ins = xla.linear_insert %val into %t[%i] : tensor<?xf32>
+  func.return %e, %ins : f32, tensor<?xf32>
+}
+// CHECK-LABEL: func.func @linear_ops_1d_dynamic(
+// CHECK-SAME:      %[[T:.*]]: tensor<?xf32>, %[[I:.*]]: index, %[[VAL:.*]]: f32) -> (f32, tensor<?xf32>) {
+// CHECK-NOT:     builtin.unrealized_conversion_cast
+// CHECK:         %[[E:.*]] = tensor.extract %[[T]][%[[I]]] : tensor<?xf32>
+// CHECK:         %[[INS:.*]] = tensor.insert %[[VAL]] into %[[T]][%[[I]]] : tensor<?xf32>
+// CHECK:         return %[[E]], %[[INS]] : f32, tensor<?xf32>
+
+// -----
+
+func.func @copy_slice_mixed_dynamic(
+    %src: tensor<?x4xf32>, %dst: tensor<2x4xf32>, %i: index, %j: index)
+    -> tensor<2x4xf32> {
+  %out = xla.copy_slice %src[%i, %j] into %dst[%i, %j] count(2)
+      : tensor<?x4xf32> into tensor<2x4xf32>
+  func.return %out : tensor<2x4xf32>
+}
+// CHECK-LABEL: func.func @copy_slice_mixed_dynamic(
+// CHECK-SAME:      %[[SRC:.*]]: tensor<?x4xf32>, %[[DST:.*]]: tensor<8xf32>, %[[I:.*]]: index, %[[J:.*]]: index) -> tensor<8xf32> {
+// CHECK-NOT:     builtin.unrealized_conversion_cast
+// CHECK:         %[[IDX:.*]] = xla.apply_indexing #{{.*}}(%[[I]], %[[J]])
+// CHECK:         %[[OUT:.*]] = xla.copy_slice %[[SRC]][%[[I]], %[[J]]] into %[[DST]][%[[IDX]]] count(2) : tensor<?x4xf32> into tensor<8xf32>
+// CHECK:         return %[[OUT]] : tensor<8xf32>

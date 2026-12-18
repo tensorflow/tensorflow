@@ -12,11 +12,14 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
+#include "xla/codegen/emitters/transforms/flatten_tensors_common.h"
+
 #include <cstdint>
 #include <optional>
 #include <utility>
 
-#include "llvm/ADT/APInt.h"
+#include "absl/functional/function_ref.h"
+#include "absl/log/check.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallBitVector.h"
 #include "llvm/ADT/SmallVector.h"
@@ -25,10 +28,8 @@ limitations under the License.
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
-#include "mlir/Dialect/SCF/Utils/Utils.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/Dialect/Vector/IR/VectorOps.h"
-#include "mlir/IR/AffineExpr.h"
 #include "mlir/IR/Attributes.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
@@ -43,24 +44,24 @@ limitations under the License.
 #include "mlir/IR/Value.h"
 #include "mlir/IR/ValueRange.h"
 #include "mlir/IR/Visitors.h"
-#include "mlir/Pass/Pass.h"  // IWYU pragma: keep
 #include "mlir/Support/LLVM.h"
 #include "mlir/Support/LogicalResult.h"
 #include "mlir/Support/WalkResult.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
-#include "xla/backends/cpu/codegen/emitters/ir/xla_cpu_ops.h"
-#include "xla/backends/gpu/codegen/emitters/ir/xla_gpu_ops.h"
 #include "xla/codegen/emitters/ir/xla_ops.h"
 #include "xla/hlo/analysis/indexing_analysis.h"
 #include "xla/layout_util.h"
 #include "xla/shape_util.h"
 #include "xla/xla_data.pb.h"
 
-namespace xla {
-namespace emitters {
+namespace xla::emitters {
 
-#define GEN_PASS_DEF_FLATTENTENSORSPASS
-#include "xla/codegen/emitters/transforms/passes.h.inc"
+mlir::RankedTensorType GetFlattenedType(mlir::RankedTensorType tensor_type) {
+  CHECK(tensor_type.hasStaticShape())
+      << "cannot flatten dynamically shaped tensor";
+  return mlir::RankedTensorType::get({tensor_type.getNumElements()},
+                                     tensor_type.getElementType());
+}
 
 namespace {
 
@@ -74,7 +75,6 @@ using mlir::RankedTensorType;
 using mlir::ShapedType;
 using mlir::SmallVector;
 using mlir::Type;
-using mlir::TypedValue;
 using mlir::TypeRange;
 using mlir::UnrealizedConversionCastOp;
 using mlir::Value;
@@ -89,26 +89,24 @@ using mlir::tensor::ExtractOp;
 using mlir::tensor::InsertOp;
 namespace mv = mlir::vector;
 
-RankedTensorType GetFlattenedType(RankedTensorType tensor_type) {
-  return RankedTensorType::get({tensor_type.getNumElements()},
-                               tensor_type.getElementType());
-}
-
-VectorType GetFlattenedType(VectorType vector_type) {
+VectorType GetFlattenedVectorType(VectorType vector_type) {
   return VectorType::get({vector_type.getNumElements()},
                          vector_type.getElementType());
 }
 
-ShapedType GetFlattenedType(Type type) {
+ShapedType GetFlattenedShapedType(Type type) {
   if (auto vector_type = mlir::dyn_cast<VectorType>(type)) {
-    return GetFlattenedType(vector_type);
+    return GetFlattenedVectorType(vector_type);
   }
   return GetFlattenedType(mlir::cast<RankedTensorType>(type));
 }
 
 bool IsScalarOrFlat(Type type) {
-  if (auto shaped_type = mlir::dyn_cast<ShapedType>(type)) {
-    return shaped_type.getRank() < 2;
+  if (auto tensor_type = mlir::dyn_cast<RankedTensorType>(type)) {
+    return !tensor_type.hasStaticShape() || tensor_type.getRank() < 2;
+  }
+  if (auto vector_type = mlir::dyn_cast<VectorType>(type)) {
+    return vector_type.getRank() < 2;
   }
   return true;
 }
@@ -121,7 +119,7 @@ Value Flatten(Value value, PatternRewriter& rewriter) {
   if (IsScalarOrFlat(value.getType())) {
     return value;
   }
-  auto flat_type = GetFlattenedType(value.getType());
+  auto flat_type = GetFlattenedShapedType(value.getType());
   return UnrealizedConversionCastOp::create(rewriter, value.getLoc(), flat_type,
                                             value)
       .getResult(0);
@@ -167,7 +165,7 @@ struct RewriteFunctionSignatures : OpRewritePattern<FuncOp> {
           rewriter, loc, operand_type, func_argument);
       func_argument.replaceAllUsesExcept(cast_to_orig_type.getResult(0),
                                          cast_to_orig_type);
-      operand_type = GetFlattenedType(operand_type);
+      operand_type = GetFlattenedShapedType(operand_type);
     }
     // Replace the function arguments with the new types.
     for (auto [arg, arg_type] :
@@ -203,7 +201,7 @@ struct RewritePureCall : OpRewritePattern<PureCallOp> {
         continue;
       }
       results_to_update.set(index);
-      flat_result_types.push_back(GetFlattenedType(result_type));
+      flat_result_types.push_back(GetFlattenedShapedType(result_type));
     }
     Location loc = op.getLoc();
     auto new_call_op = PureCallOp::create(rewriter, loc, flat_result_types,
@@ -211,7 +209,7 @@ struct RewritePureCall : OpRewritePattern<PureCallOp> {
     SmallVector<Value> new_results;
     new_results.reserve(op.getNumResults());
     for (auto [index, new_result] : llvm::enumerate(new_call_op.getResults())) {
-      if (results_to_update.test(index)) {
+      if (!results_to_update.test(index)) {
         new_results.push_back(new_result);
         continue;
       }
@@ -242,46 +240,6 @@ Value LinearizeIndex(Location loc, ShapedType type, ValueRange indices,
   return result.front();
 }
 
-struct RewriteAllocateShared : OpRewritePattern<gpu::AllocateSharedOp> {
-  using OpRewritePattern::OpRewritePattern;
-
-  LogicalResult matchAndRewrite(gpu::AllocateSharedOp op,
-                                PatternRewriter& rewriter) const override {
-    auto tensor_type = op.getResult().getType();
-    if (IsScalarOrFlat(tensor_type)) {
-      return rewriter.notifyMatchFailure(op, "the tensor is already flat");
-    }
-    auto flat_type = GetFlattenedType(tensor_type);
-    Location loc = op.getLoc();
-    Value new_op =
-        gpu::AllocateSharedOp::create(rewriter, op.getLoc(), flat_type);
-    auto cast_to_orig_type =
-        UnrealizedConversionCastOp::create(rewriter, loc, tensor_type, new_op);
-    rewriter.replaceOp(op, cast_to_orig_type.getResult(0));
-    return mlir::success();
-  }
-};
-
-struct RewriteCpuLoad : OpRewritePattern<cpu::LoadOp> {
-  using OpRewritePattern::OpRewritePattern;
-
-  LogicalResult matchAndRewrite(cpu::LoadOp op,
-                                PatternRewriter& rewriter) const override {
-    auto tensor_type = op.getResult().getType();
-    if (IsScalarOrFlat(tensor_type)) {
-      return rewriter.notifyMatchFailure(op, "the tensor is already flat");
-    }
-    auto flat_type = GetFlattenedType(tensor_type);
-    Location loc = op.getLoc();
-    Value new_op = cpu::LoadOp::create(rewriter, op.getLoc(), flat_type,
-                                       op.getCallFrame(), op.getIndex());
-    auto cast_to_orig_type =
-        UnrealizedConversionCastOp::create(rewriter, loc, tensor_type, new_op);
-    rewriter.replaceOp(op, cast_to_orig_type.getResult(0));
-    return mlir::success();
-  }
-};
-
 struct RewriteConstant : OpRewritePattern<mlir::arith::ConstantOp> {
   using OpRewritePattern::OpRewritePattern;
 
@@ -292,7 +250,10 @@ struct RewriteConstant : OpRewritePattern<mlir::arith::ConstantOp> {
           op, "the tensor or vector is already flat");
     }
     auto dense_attr = mlir::dyn_cast<mlir::DenseElementsAttr>(op.getValue());
-    auto new_type = GetFlattenedType(op.getType());
+    if (!dense_attr) {
+      return rewriter.notifyMatchFailure(op, "expected DenseElementsAttr");
+    }
+    auto new_type = GetFlattenedShapedType(op.getType());
     Value new_constant = mlir::arith::ConstantOp::create(
         rewriter, op.getLoc(), dense_attr.reshape(new_type));
     rewriter.replaceOpWithNewOp<UnrealizedConversionCastOp>(op, op.getType(),
@@ -308,8 +269,9 @@ struct RewriteTensorExtract : OpRewritePattern<ExtractOp> {
                                 PatternRewriter& rewriter) const override {
     auto tensor = op.getTensor();
     auto tensor_type = tensor.getType();
-    if (tensor_type.getRank() < 2) {
-      return rewriter.notifyMatchFailure(op, "the tensor is already flat");
+    if (IsScalarOrFlat(tensor_type)) {
+      return rewriter.notifyMatchFailure(
+          op, "the tensor is already flat or dynamically shaped");
     }
     auto loc = op.getLoc();
     auto linear_index = LinearizeIndex(loc, tensor_type, op.getIndices(),
@@ -333,10 +295,11 @@ struct RewriteVectorTransferRead : OpRewritePattern<mv::TransferReadOp> {
       return rewriter.notifyMatchFailure(op, "the vector should be 1D");
     }
     auto tensor = op.getBase();
-    auto tensor_type = tensor.getType();
-    if (tensor_type.getRank() < 2) {
-      return rewriter.notifyMatchFailure(op,
-                                         "the source tensore is already flat");
+    auto tensor_type = mlir::dyn_cast<RankedTensorType>(tensor.getType());
+    if (!tensor_type || !tensor_type.hasStaticShape() ||
+        tensor_type.getRank() < 2) {
+      return rewriter.notifyMatchFailure(
+          op, "the source is not a multi-dimensional static tensor");
     }
     auto loc = op.getLoc();
     auto linear_index =
@@ -366,7 +329,7 @@ struct RewriteVectorExtract : OpRewritePattern<mv::ExtractOp> {
         LinearizeIndex(op.getLoc(), vector_type, indices, rewriter);
     auto vector_1D =
         UnrealizedConversionCastOp::create(
-            rewriter, op.getLoc(), GetFlattenedType(vector_type), vector)
+            rewriter, op.getLoc(), GetFlattenedVectorType(vector_type), vector)
             .getResult(0);
     rewriter.replaceOpWithNewOp<mv::ExtractOp>(op, vector_1D, linear_index);
     return mlir::success();
@@ -380,8 +343,9 @@ struct RewriteTensorInsert : OpRewritePattern<InsertOp> {
                                 PatternRewriter& rewriter) const override {
     auto tensor = op.getDest();
     auto tensor_type = tensor.getType();
-    if (tensor_type.getRank() < 2) {
-      return rewriter.notifyMatchFailure(op, "the tensor is already flat");
+    if (IsScalarOrFlat(tensor_type)) {
+      return rewriter.notifyMatchFailure(
+          op, "the tensor is already flat or dynamically shaped");
     }
     auto loc = op.getLoc();
     auto linear_index = LinearizeIndex(loc, tensor_type, op.getIndices(),
@@ -415,7 +379,7 @@ struct RewriteCopySlice : OpRewritePattern<CopySliceOp> {
     auto loc = op.getLoc();
     mlir::ImplicitLocOpBuilder b(loc, rewriter);
     SmallVector<Value> src_indices(op.getSrcIndices());
-    if (src_type.getRank() >= 2) {
+    if (!IsScalarOrFlat(src_type)) {
       src_indices = {LinearizeIndex(loc, src_type, op.getSrcIndices(), rewriter,
                                     src_type.getEncoding())};
       src =
@@ -423,7 +387,7 @@ struct RewriteCopySlice : OpRewritePattern<CopySliceOp> {
               .getResult(0);
     }
     SmallVector<Value> dest_indices(op.getDestIndices());
-    if (dest_type.getRank() >= 2) {
+    if (!IsScalarOrFlat(dest_type)) {
       dest_indices = {LinearizeIndex(loc, dest_type, op.getDestIndices(),
                                      rewriter, dest_type.getEncoding())};
       dest = UnrealizedConversionCastOp::create(b, GetFlattenedType(dest_type),
@@ -433,7 +397,7 @@ struct RewriteCopySlice : OpRewritePattern<CopySliceOp> {
 
     auto new_copy = CopySliceOp::create(b, src, dest, src_indices, dest_indices,
                                         op.getNumElements());
-    if (dest_type.getRank() >= 2) {
+    if (!IsScalarOrFlat(dest_type)) {
       auto cast_to_orig_type = UnrealizedConversionCastOp::create(
           b, dest_type, new_copy.getResult());
       rewriter.replaceOp(op, cast_to_orig_type.getResult(0));
@@ -459,7 +423,7 @@ struct RewriteVectorInsert : OpRewritePattern<mv::InsertOp> {
     auto linear_index = LinearizeIndex(loc, vector_type, indices, rewriter);
     mlir::ImplicitLocOpBuilder b(loc, rewriter);
     auto vector_1D = UnrealizedConversionCastOp::create(
-                         b, GetFlattenedType(vector_type), vector)
+                         b, GetFlattenedVectorType(vector_type), vector)
                          .getResult(0);
     auto new_insert =
         mv::InsertOp::create(b, op.getValueToStore(), vector_1D, linear_index);
@@ -483,7 +447,7 @@ struct RewriteVectorFromElements : OpRewritePattern<mv::FromElementsOp> {
     auto loc = op.getLoc();
     mlir::ImplicitLocOpBuilder b(loc, rewriter);
     auto new_from_elements = mv::FromElementsOp::create(
-        b, GetFlattenedType(vector_type), op.getElements());
+        b, GetFlattenedVectorType(vector_type), op.getElements());
     auto cast_to_orig_type = UnrealizedConversionCastOp::create(
         b, vector_type, new_from_elements.getResult());
     rewriter.replaceOp(op, cast_to_orig_type.getResult(0));
@@ -498,8 +462,9 @@ struct RewriteAtomicStore : OpRewritePattern<AtomicStoreOp> {
                                 PatternRewriter& rewriter) const override {
     auto tensor = op.getDest();
     auto tensor_type = tensor.getType();
-    if (tensor_type.getRank() < 2) {
-      return rewriter.notifyMatchFailure(op, "the tensor is already flat");
+    if (IsScalarOrFlat(tensor_type)) {
+      return rewriter.notifyMatchFailure(
+          op, "the tensor is already flat or dynamically shaped");
     }
     auto loc = op.getLoc();
     auto linear_index = LinearizeIndex(loc, tensor_type, op.getIndices(),
@@ -547,8 +512,11 @@ struct RewriteAtomicRMW : OpRewritePattern<AtomicRMWOp> {
 
 // Returns the rank of the tensor or vector or nullopt if it is of neither type.
 std::optional<int64_t> GetRankOfTensorOrVector(Type type) {
-  if (auto shaped_type = mlir::dyn_cast<ShapedType>(type)) {
-    return shaped_type.getRank();
+  if (auto tensor_type = mlir::dyn_cast<RankedTensorType>(type)) {
+    return tensor_type.getRank();
+  }
+  if (auto vector_type = mlir::dyn_cast<VectorType>(type)) {
+    return vector_type.getRank();
   }
   return std::nullopt;
 }
@@ -792,51 +760,6 @@ struct RewriteIndexSwitch : public OpRewritePattern<IndexSwitchOp> {
   }
 };
 
-struct RewriteSyncThreads : OpRewritePattern<gpu::SyncThreadsOp> {
-  using OpRewritePattern::OpRewritePattern;
-
-  LogicalResult matchAndRewrite(gpu::SyncThreadsOp op,
-                                PatternRewriter& rewriter) const override {
-    auto types = op.getResultTypes();
-    if (HasOnlyFlatTensorsFlatVectorsOrScalars(types)) {
-      return rewriter.notifyMatchFailure(op, "nothing to flatten");
-    }
-
-    auto loc = op.getLoc();
-
-    SmallVector<Value> new_operands;
-    new_operands.reserve(op.getNumOperands());
-    llvm::SmallBitVector results_to_update(op.getNumResults(), false);
-    for (auto& operand : op->getOpOperands()) {
-      auto tensor_type = mlir::cast<RankedTensorType>(operand.get().getType());
-      if (tensor_type.getRank() < 2) {
-        new_operands.push_back(operand.get());
-        continue;
-      }
-      results_to_update.set(operand.getOperandNumber());
-      new_operands.push_back(
-          UnrealizedConversionCastOp::create(
-              rewriter, loc, GetFlattenedType(tensor_type), operand.get())
-              .getResult(0));
-    }
-    auto new_op = gpu::SyncThreadsOp::create(
-        rewriter, loc, TypeRange(new_operands), new_operands, op.getScope());
-    SmallVector<Value> new_results;
-    new_results.reserve(op.getNumResults());
-    for (auto [index, result] : llvm::enumerate(new_op.getResults())) {
-      if (!results_to_update.test(index)) {
-        new_results.push_back(result);
-        continue;
-      }
-      auto cast_to_orig_type = UnrealizedConversionCastOp::create(
-          rewriter, loc, op.getResult(index).getType(), result);
-      new_results.push_back(cast_to_orig_type.getResult(0));
-    }
-    rewriter.replaceOp(op, new_results);
-    return mlir::success();
-  }
-};
-
 struct RewriteGetDynamicDimSizeOp : OpRewritePattern<GetDynamicDimSizeOp> {
   using OpRewritePattern::OpRewritePattern;
 
@@ -844,8 +767,9 @@ struct RewriteGetDynamicDimSizeOp : OpRewritePattern<GetDynamicDimSizeOp> {
                                 PatternRewriter& rewriter) const override {
     auto tensor = op.getTensor();
     auto tensor_type = tensor.getType();
-    if (tensor_type.getRank() < 2) {
-      return rewriter.notifyMatchFailure(op, "the tensor is already flat");
+    if (IsScalarOrFlat(tensor_type)) {
+      return rewriter.notifyMatchFailure(
+          op, "the tensor is already flat or dynamically shaped");
     }
 
     auto tensor_1D =
@@ -864,6 +788,11 @@ struct RewriteLinearExtractOp : OpRewritePattern<LinearExtractOp> {
 
   LogicalResult matchAndRewrite(LinearExtractOp op,
                                 PatternRewriter& rewriter) const override {
+    RankedTensorType tensor_type = op.getTensor().getType();
+    if (tensor_type.getRank() >= 2 && !tensor_type.hasStaticShape()) {
+      return rewriter.notifyMatchFailure(
+          op, "cannot flatten dynamically shaped tensor");
+    }
     Value flat_tensor = Flatten(op.getTensor(), rewriter);
     rewriter.replaceOpWithNewOp<ExtractOp>(op, flat_tensor, op.getIndex());
     return mlir::success();
@@ -877,6 +806,10 @@ struct RewriteLinearInsertOp : OpRewritePattern<LinearInsertOp> {
                                 PatternRewriter& rewriter) const override {
     auto tensor = op.getTensor();
     auto tensor_type = tensor.getType();
+    if (tensor_type.getRank() >= 2 && !tensor_type.hasStaticShape()) {
+      return rewriter.notifyMatchFailure(
+          op, "cannot flatten dynamically shaped tensor");
+    }
     Value flat_tensor = Flatten(tensor, rewriter);
     auto insert_op = InsertOp::create(rewriter, op.getLoc(), op.getValue(),
                                       flat_tensor, op.getIndex());
@@ -897,8 +830,9 @@ struct RewriteSetDynamicDimSizeOp : OpRewritePattern<SetDynamicDimSizeOp> {
                                 PatternRewriter& rewriter) const override {
     auto tensor = op.getTensor();
     auto tensor_type = tensor.getType();
-    if (tensor_type.getRank() < 2) {
-      return rewriter.notifyMatchFailure(op, "the tensor is already flat");
+    if (IsScalarOrFlat(tensor_type)) {
+      return rewriter.notifyMatchFailure(
+          op, "the tensor is already flat or dynamically shaped");
     }
 
     auto tensor_1D =
@@ -913,60 +847,52 @@ struct RewriteSetDynamicDimSizeOp : OpRewritePattern<SetDynamicDimSizeOp> {
   }
 };
 
-class FlattenTensorsPass
-    : public impl::FlattenTensorsPassBase<FlattenTensorsPass> {
- public:
-  void runOnOperation() override {
-    mlir::ModuleOp module = getOperation();
-    MLIRContext* mlir_context = &getContext();
-    mlir::RewritePatternSet patterns(mlir_context);
-    // clang-format off
-    patterns.add<
-        RewriteAllocateShared,
-        RewriteAtomicRMW,
-        RewriteAtomicStore,
-        RewriteConstant,
-        RewriteCopySlice,
-        RewriteCpuLoad,
-        RewriteFor,
-        RewriteFunctionSignatures,
-        RewriteGetDynamicDimSizeOp,
-        RewriteIf,
-        RewriteIndexSwitch,
-        RewriteLinearExtractOp,
-        RewriteLinearInsertOp,
-        RewritePureCall,
-        RewriteSetDynamicDimSizeOp,
-        RewriteSyncThreads,
-        RewriteTensorExtract,
-        RewriteTensorInsert,
-        RewriteVectorExtract,
-        RewriteVectorFromElements,
-        RewriteVectorInsert,
-        RewriteVectorTransferRead
-    >(mlir_context);
-    // clang-format on
-    ApplyIndexingOp::getCanonicalizationPatterns(patterns, mlir_context);
-    if (mlir::failed(
-            mlir::applyPatternsGreedily(module, std::move(patterns)))) {
-      signalPassFailure();
-      return;
-    }
-    // Check if there are no unrealized_conversion_casts.
-    bool module_has_casts = module
-                                .walk([](UnrealizedConversionCastOp op) {
-                                  return mlir::WalkResult::interrupt();
-                                })
-                                .wasInterrupted();
-    if (module_has_casts) {
-      llvm::outs() << "FlattenTensorsPass failed to converge";
-      signalPassFailure();
-      return;
-    }
-  }
-};
-
 }  // namespace
 
-}  // namespace emitters
-}  // namespace xla
+mlir::LogicalResult FlattenTensors(
+    mlir::ModuleOp module, absl::FunctionRef<void(mlir::RewritePatternSet&)>
+                               populate_backend_patterns) {
+  MLIRContext* mlir_context = module.getContext();
+  mlir::RewritePatternSet patterns(mlir_context);
+  // clang-format off
+  patterns.add<
+      RewriteAtomicRMW,
+      RewriteAtomicStore,
+      RewriteConstant,
+      RewriteCopySlice,
+      RewriteFor,
+      RewriteFunctionSignatures,
+      RewriteGetDynamicDimSizeOp,
+      RewriteIf,
+      RewriteIndexSwitch,
+      RewriteLinearExtractOp,
+      RewriteLinearInsertOp,
+      RewritePureCall,
+      RewriteSetDynamicDimSizeOp,
+      RewriteTensorExtract,
+      RewriteTensorInsert,
+      RewriteVectorExtract,
+      RewriteVectorFromElements,
+      RewriteVectorInsert,
+      RewriteVectorTransferRead
+  >(mlir_context);
+  // clang-format on
+  populate_backend_patterns(patterns);
+  ApplyIndexingOp::getCanonicalizationPatterns(patterns, mlir_context);
+  if (mlir::failed(mlir::applyPatternsGreedily(module, std::move(patterns)))) {
+    return mlir::failure();
+  }
+  // Check if there are no unrealized_conversion_casts.
+  bool module_has_casts = module
+                              .walk([](UnrealizedConversionCastOp op) {
+                                return mlir::WalkResult::interrupt();
+                              })
+                              .wasInterrupted();
+  if (module_has_casts) {
+    llvm::outs() << "FlattenTensorsPass failed to converge";
+    return mlir::failure();
+  }
+  return mlir::success();
+}
+
+}  // namespace xla::emitters

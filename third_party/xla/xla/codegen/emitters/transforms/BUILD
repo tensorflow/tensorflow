@@ -66,6 +66,29 @@ xla_cc_test(
 )
 
 cc_library(
+    name = "flatten_tensors_common",
+    srcs = ["flatten_tensors_common.cc"],
+    hdrs = ["flatten_tensors_common.h"],
+    deps = [
+        "//xla:shape_util",
+        "//xla:xla_data_proto_cc",
+        "//xla/codegen/emitters/ir:xla",
+        "//xla/hlo/analysis:indexing_analysis",
+        "@com_google_absl//absl/functional:function_ref",
+        "@com_google_absl//absl/log:check",
+        "@llvm-project//llvm:Support",
+        "@llvm-project//mlir:ArithDialect",
+        "@llvm-project//mlir:FuncDialect",
+        "@llvm-project//mlir:IR",
+        "@llvm-project//mlir:SCFDialect",
+        "@llvm-project//mlir:Support",
+        "@llvm-project//mlir:TensorDialect",
+        "@llvm-project//mlir:TransformUtils",
+        "@llvm-project//mlir:VectorDialect",
+    ],
+)
+
+cc_library(
     name = "lowering_utils",
     srcs = ["lowering_utils.cc"],
     hdrs = ["lowering_utils.h"],
@@ -158,7 +181,6 @@ cc_library(
         "erase_dead_functions.cc",
         "expand_float_ops.cc",
         "expand_integer_power.cc",
-        "flatten_tensors.cc",
         "lower_xla_intrinsic_lib.cc",
         "lower_xla_to_scf.cc",
         "merge_pointers_to_same_slice.cc",
@@ -172,10 +194,7 @@ cc_library(
         ":passes_inc_gen",
         ":simplify_affine_pass",
         ":simplify_arith_pass",
-        "//xla:shape_util",
         "//xla:xla_data_proto_cc",
-        "//xla/backends/cpu/codegen/emitters/ir:xla_cpu",
-        "//xla/backends/gpu/codegen/emitters/ir:xla_gpu",
         "//xla/codegen/emitters:elemental_hlo_to_mlir",
         "//xla/codegen/emitters:implicit_arith_op_builder",
         "//xla/codegen/emitters:utils",
@@ -205,7 +224,6 @@ cc_library(
         "@llvm-project//mlir:MathTransforms",
         "@llvm-project//mlir:Pass",
         "@llvm-project//mlir:SCFDialect",
-        "@llvm-project//mlir:SCFUtils",
         "@llvm-project//mlir:Support",
         "@llvm-project//mlir:TensorDialect",
         "@llvm-project//mlir:TransformUtils",
