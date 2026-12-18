@@ -2040,5 +2040,224 @@ INSTANTIATE_TEST_SUITE_P(
     }),
     [](const auto& info) { return info.param.name; });
 
+struct ExpectedPhase {
+  std::optional<PeerSchedule> schedule;
+  int32_t unroll_factor = 1;
+  std::vector<int32_t> node_ids;
+};
+
+struct OutputPhasePlanCase {
+  std::string name;
+  std::string hlo;
+  std::vector<std::vector<int64_t>> out_tiles;
+  int32_t max_num_blocks = 2;
+  bool batch_output_phases = true;
+  // Default budget below any tile size keeps batching rows at unroll_factor = 1
+  // so only the dedicated unroll-factor rows exercise the unroll-factor logic.
+  int64_t max_bytes_in_flight = 1;
+  std::vector<ExpectedPhase> expected_phases;
+};
+
+class OutputPhaseBatchAndUnrollTest
+    : public PhasedKernelPlanTest,
+      public testing::WithParamInterface<OutputPhasePlanCase> {};
+
+TEST_P(OutputPhaseBatchAndUnrollTest, PlansOutputPhases) {
+  const OutputPhasePlanCase& tc = GetParam();
+  ASSERT_OK_AND_ASSIGN(
+      PhasedKernelPlan plan,
+      PlanHlo(tc.hlo, tc.out_tiles,
+              {.max_num_blocks = tc.max_num_blocks,
+               .batch_output_phases = tc.batch_output_phases,
+               .max_bytes_in_flight = tc.max_bytes_in_flight}));
+  // Stage 1 is at index 2 (stage 0, barrier, stage 1, ...).
+  constexpr size_t kStage1StepIndex = 2;
+  ASSERT_GT(plan.steps.size(), kStage1StepIndex);
+  ASSERT_TRUE(
+      std::holds_alternative<ComputeStep>(plan.steps[kStage1StepIndex]));
+  const auto& step = std::get<ComputeStep>(plan.steps[kStage1StepIndex]);
+  ASSERT_EQ(step.phases.size(), tc.expected_phases.size());
+  for (size_t i = 0; i < tc.expected_phases.size(); ++i) {
+    SCOPED_TRACE(absl::StrCat("phase ", i));
+    if (tc.expected_phases[i].schedule.has_value()) {
+      const PeerSchedule& sched = *tc.expected_phases[i].schedule;
+      EXPECT_THAT(
+          step.phases[i].schedule,
+          FieldsAre(sched.num_blocks, sched.num_groups, sched.start_block,
+                    sched.group_dim, sched.tiles_per_group));
+    }
+    EXPECT_EQ(step.phases[i].unroll_factor,
+              tc.expected_phases[i].unroll_factor);
+    EXPECT_EQ(step.phases[i].node_ids, tc.expected_phases[i].node_ids);
+  }
+}
+
+// 3 outputs on 2 GPUs, each reading its own exchange: r2 (s32[64]),
+// r0 (s32[16]), r1 (f32[16,8]).
+constexpr absl::string_view kThreeExchangeOutputsHlo = R"(
+  ENTRY f {
+    p0 = s32[8] parameter(0)
+    p1 = f32[8,8] parameter(1)
+    p2 = s32[32] parameter(2)
+    b0 = s32[2,8] broadcast(p0), dimensions={1}
+    b1 = f32[2,8,8] broadcast(p1), dimensions={1,2}
+    b2 = s32[2,32] broadcast(p2), dimensions={1}
+    ld0 = s32[2,8] custom-call(b0), custom_call_target="%1$s", backend_config=%2$s
+    ld1 = f32[2,8,8] custom-call(b1), custom_call_target="%1$s", backend_config=%2$s
+    ld2 = s32[2,32] custom-call(b2), custom_call_target="%1$s", backend_config=%2$s
+    r0 = s32[16] bitcast(ld0)
+    r1 = f32[16,8] bitcast(ld1)
+    r2 = s32[64] bitcast(ld2)
+    ROOT t = (s32[64], s32[16], f32[16,8]) tuple(r2, r0, r1)
+  })";
+
+// Two chained exchanges on 2 GPUs so stage 1 holds two send nodes (nodes 1, 4).
+constexpr absl::string_view kTwoStageSendsHlo = R"(
+  ENTRY f {
+    p0 = f32[8] parameter(0)
+    b = f32[2,8] broadcast(p0), dimensions={1}
+    ld0 = f32[2,8] custom-call(b), custom_call_target="%1$s", backend_config=%2$s
+    ld1 = f32[2,8] custom-call(b), custom_call_target="%1$s", backend_config=%2$s
+    n0 = f32[2,8] negate(ld0)
+    n1 = f32[2,8] negate(ld1)
+    x0 = f32[2,8] custom-call(n0), custom_call_target="%1$s", backend_config=%2$s
+    x1 = f32[2,8] custom-call(n1), custom_call_target="%1$s", backend_config=%2$s
+    r0 = f32[16] bitcast(x0)
+    r1 = f32[16] bitcast(x1)
+    ROOT t = (f32[16], f32[16]) tuple(r0, r1)
+  })";
+
+INSTANTIATE_TEST_SUITE_P(
+    OutputPhaseBatchAndUnrollTests, OutputPhaseBatchAndUnrollTest,
+    testing::ValuesIn<OutputPhasePlanCase>({
+        {.name = "DisabledLeavesPhasesUnbatched",
+         .hlo = PeerHlo(kThreeExchangeOutputsHlo, 2),
+         .out_tiles = {{16}, {8}, {8, 8}},
+         .batch_output_phases = false,
+         .expected_phases = {
+             {.node_ids = {1}}, {.node_ids = {3}}, {.node_ids = {5}}}},
+        {.name = "SkipsDifferentTileCounts",
+         .hlo = PeerHlo(kThreeExchangeOutputsHlo, 2),
+         .out_tiles = {{16}, {8}, {8, 8}},
+         .expected_phases = {{.node_ids = {3, 5}}, {.node_ids = {1}}}},
+        {.name = "BatchesSameNonZeroStartBlock",
+         .hlo = PeerHlo(kThreeExchangeOutputsHlo, 2),
+         .out_tiles = {{32}, {4}, {4, 8}},
+         .max_num_blocks = 4,
+         .expected_phases = {
+             {.schedule = Schedule(4, 2, 1, 2), .node_ids = {3, 5}},
+             {.schedule = Schedule(4, 2, 0, 1), .node_ids = {1}}}},
+        {.name = "SkipsDifferentStartBlock",
+         .hlo = PeerHlo(kThreeExchangeOutputsHlo, 2),
+         .out_tiles = {{32}, {8}, {8, 8}},
+         .max_num_blocks = 6,
+         .expected_phases = {
+             {.node_ids = {1}}, {.node_ids = {3}}, {.node_ids = {5}}}},
+        {.name = "SkipsMismatchedGroupDim",
+         .hlo = PeerHlo(R"(
+           ENTRY f {
+             p0 = f32[8,8] parameter(0)
+             b = f32[2,8,8] broadcast(p0), dimensions={1,2}
+             ld0 = f32[2,8,8] custom-call(b), custom_call_target="%1$s", backend_config=%2$s
+             ld1 = f32[2,8,8] custom-call(b), custom_call_target="%1$s", backend_config=%2$s
+             ld2 = f32[2,8,8] custom-call(b), custom_call_target="%1$s", backend_config=%2$s
+             r0 = f32[16,8] bitcast(ld0)
+             tr1 = f32[8,2,8] transpose(ld1), dimensions={1,0,2}
+             r1 = f32[8,16] reshape(tr1)
+             r2 = f32[16,8] bitcast(ld2)
+             ROOT t = (f32[16,8], f32[8,16], f32[16,8]) tuple(r0, r1, r2)
+           })",
+                        2),
+         .out_tiles = {{8, 8}, {8, 8}, {8, 8}},
+         .expected_phases = {{.node_ids = {1, 5}}, {.node_ids = {3}}}},
+        {.name = "SkipsSendNodes",
+         .hlo = PeerHlo(kTwoStageSendsHlo, 2),
+         .out_tiles = {{8}, {8}},
+         .expected_phases = {{.node_ids = {1}}, {.node_ids = {4}}}},
+        {.name = "SkipsSendNodeBetweenMatchingOutputs",
+         .hlo = PeerHlo(R"(
+           ENTRY f {
+             p0 = f32[8] parameter(0)
+             b = f32[2,8] broadcast(p0), dimensions={1}
+             ld0 = f32[2,8] custom-call(b), custom_call_target="%1$s", backend_config=%2$s
+             out0 = f32[16] bitcast(ld0)
+             n0 = f32[2,8] negate(ld0)
+             x0 = f32[2,8] custom-call(n0), custom_call_target="%1$s", backend_config=%2$s
+             out1 = f32[16] bitcast(x0)
+             a0 = f32[2,8] abs(ld0)
+             out2 = f32[16] bitcast(a0)
+             ROOT t = (f32[16], f32[16], f32[16]) tuple(out0, out1, out2)
+           })",
+                        2),
+         .out_tiles = {{8}, {8}, {8}},
+         .expected_phases = {{.node_ids = {1, 4}}, {.node_ids = {2}}}},
+        {.name = "UnrollFactorAppliesToSendPhases",
+         .hlo = PeerHlo(kTwoStageSendsHlo, 2),
+         .out_tiles = {{4}, {4}},
+         .max_bytes_in_flight = 64,
+         .expected_phases = {{.unroll_factor = 2, .node_ids = {1}},
+                             {.unroll_factor = 2, .node_ids = {4}}}},
+        {.name = "UnrollFactorRoundsBudgetDownToPowerOfTwo",
+         .hlo = PeerHlo(kExchange64Hlo, 2, "ROOT r0 = f32[128] bitcast(ld)"),
+         .out_tiles = {{4}},
+         .batch_output_phases = false,
+         .max_bytes_in_flight = 112,
+         .expected_phases = {{.unroll_factor = 4, .node_ids = {1}}}},
+        {.name = "UnrollFactorCappedByTilesPerBlockWithoutRounding",
+         .hlo = PeerHlo(R"(
+           ENTRY f {
+             p0 = f32[20] parameter(0)
+             b0 = f32[2,20] broadcast(p0), dimensions={1}
+             ld0 = f32[2,20] custom-call(b0), custom_call_target="%1$s", backend_config=%2$s
+             ROOT r0 = f32[40] bitcast(ld0)
+           })",
+                        2),
+         .out_tiles = {{4}},
+         .max_num_blocks = 4,
+         .max_bytes_in_flight = 64,
+         .expected_phases = {{.unroll_factor = 3, .node_ids = {1}}}},
+        {.name = "UnrollFactorUsesLargestTileInBatch",
+         .hlo = PeerHlo(kThreeExchangeOutputsHlo, 2),
+         .out_tiles = {{16}, {4}, {4, 8}},
+         .max_bytes_in_flight = 256,
+         .expected_phases = {{.unroll_factor = 2, .node_ids = {1, 3, 5}}}},
+        {.name = "UnrollFactorCapCountsEveryNodeInBatch",
+         .hlo = PeerHlo(kThreeExchangeOutputsHlo, 2),
+         .out_tiles = {{16}, {4}, {4, 8}},
+         .max_bytes_in_flight = 1024,
+         .expected_phases = {{.unroll_factor = 6, .node_ids = {1, 3, 5}}}},
+        {.name = "UnrollFactorClampsToOneWhenTileExceedsBudget",
+         .hlo = PeerHlo(kExchange64Hlo, 2, "ROOT r0 = f32[128] bitcast(ld)"),
+         .out_tiles = {{4}},
+         .max_bytes_in_flight = 8,
+         .expected_phases = {{.unroll_factor = 1, .node_ids = {1}}}},
+        {.name = "UnrollFactorClampsToInt32Max",
+         .hlo = PeerHlo(R"(
+           ENTRY f {
+             p0 = f32[1,1073741824] parameter(0)
+             x0 = f32[1,1073741824] custom-call(p0), custom_call_target="%1$s", backend_config=%2$s
+             n0 = f32[1,1073741824] negate(x0)
+             a0 = f32[1,1073741824] abs(x0)
+             ROOT t = (f32[1,1073741824], f32[1,1073741824]) tuple(n0, a0)
+           })",
+                        1),
+         .out_tiles = {{1, 1}, {1, 1}},
+         .max_num_blocks = 1,
+         .max_bytes_in_flight = std::numeric_limits<int64_t>::max(),
+         .expected_phases = {
+             {.unroll_factor = std::numeric_limits<int32_t>::max(),
+              .node_ids = {1, 2}}}},
+    }),
+    [](const auto& info) { return info.param.name; });
+
+TEST_F(PhasedKernelPlanTest, RejectsNonPositiveMaxBytesInFlight) {
+  const std::string hlo =
+      PeerHlo(kExchange64Hlo, 2, "ROOT r0 = f32[128] bitcast(ld)");
+  EXPECT_THAT(PlanHlo(hlo, {{4}}, {.max_bytes_in_flight = 0}),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(PlanHlo(hlo, {{4}}, {.max_bytes_in_flight = -1}),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
 }  // namespace
 }  // namespace xla::xtile

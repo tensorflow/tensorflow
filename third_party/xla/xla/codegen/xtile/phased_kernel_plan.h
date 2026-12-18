@@ -313,7 +313,12 @@ TileOrder CompareTileOrder(const PeerOpGraph& graph, const PeerOpTiling& tiling,
 //  - phase (ComputePhase): nodes sharing one set of blocks (one PeerSchedule).
 //  - stage (ComputeStep): phases running between two barriers.
 struct ComputePhase {
+  // Blocks and tiles for one node; every node in the phase uses the same.
   PeerSchedule schedule;
+  // How many tiles one block loads before storing them.
+  // Example: unroll_factor = 4 -> load 4 tiles, then store those 4.
+  //  - Derived from max_bytes_in_flight / largest tile bytes.
+  int32_t unroll_factor = 1;
   std::vector<int32_t> node_ids;
 };
 struct ComputeStep {
@@ -356,6 +361,15 @@ struct PhasedKernelPlan {
 // Options for BuildPhasedKernelPlan.
 struct PhasedKernelPlanOptions {
   int32_t max_num_blocks = kMaxPeerOpBlocksPerGrid;
+  // Merges output phases in a stage that share the same tile-to-block mapping
+  // into one phase at the front of the stage. Off by default.
+  // Example: outputs A (2 tiles/block), B (1), C (1) -> [{B, C}, A].
+  bool batch_output_phases = false;
+  // Most bytes one block loads before storing them.
+  // Example: 128 KB budget, 16 KB tiles -> each block loads 8 tiles, then
+  // stores them.
+  //  - Must be > 0.
+  int64_t max_bytes_in_flight = 128 * 1024;
 };
 
 // Runs SchedulePhases, picks one barrier setting for the kernel, and
@@ -367,6 +381,10 @@ struct PhasedKernelPlanOptions {
 //  - Merges every edge's barrier into one setting used at every boundary
 //    (barriers of different kinds share one signal area today).
 //  - Passes on SchedulePhases and ResolveEdgeBarrier errors.
+//  - With `options.batch_output_phases`, merges eligible output phases after
+//    barriers are picked, so barrier choice never sees a merged phase.
+//  - Sets `unroll_factor` on every phase (sends and outputs alike) from
+//    `options.max_bytes_in_flight`.
 absl::StatusOr<PhasedKernelPlan> BuildPhasedKernelPlan(
     const PeerOpGraph& graph, const PeerOpTiling& tiling,
     const PhasedKernelPlanOptions& options);
