@@ -219,6 +219,19 @@ void TilingSpace::AppendRTVar(const HloInstruction* hlo, int64_t operand_id,
   hlo_to_rt_var_[std::make_pair(hlo, operand_id)] = &rt_vars_.back();
 }
 
+void TilingSpace::AppendMultiTileVar(const HloInstruction* hlo,
+                                     int64_t var_position,
+                                     int64_t upper_bound) {
+  multi_tile_vars_.push_back(MultiTileVarInfo{
+      static_cast<int64_t>(multi_tile_vars_.size()),
+      Interval{0, upper_bound},
+      hlo,
+      var_position,
+  });
+  hlo_to_multi_tile_var_[std::make_pair(hlo, var_position)] =
+      &multi_tile_vars_.back();
+}
+
 absl::Status TilingSpace::ProcessInstruction(const HloInstruction& hlo) {
   switch (hlo.opcode()) {
     case HloOpcode::kDot:
@@ -227,6 +240,9 @@ absl::Status TilingSpace::ProcessInstruction(const HloInstruction& hlo) {
       break;
     case HloOpcode::kReduce:
       ProcessReduce(hlo);
+      break;
+    case HloOpcode::kReduceWindow:
+      ProcessReduceWindow(hlo);
       break;
     case HloOpcode::kAllGather:
       // TODO(b/579307586): Remove collective-specific check once phase-based
@@ -493,6 +509,16 @@ void TilingSpace::ProcessDynamicIndex(const HloInstruction& hlo) {
   }
 }
 
+void TilingSpace::ProcessReduceWindow(const HloInstruction& hlo) {
+  const auto* reduce_window = Cast<HloReduceWindowInstruction>(&hlo);
+  for (const auto& [dim, window_dim] :
+       llvm::enumerate(reduce_window->window().dimensions())) {
+    if (window_dim.size() > 1) {
+      AppendMultiTileVar(&hlo, dim, window_dim.size() - 1);
+    }
+  }
+}
+
 absl::Status TilingSpace::ProcessGather(const HloInstruction& hlo) {
   const auto* gather = Cast<HloGatherInstruction>(&hlo);
   const GatherDimensionNumbers& dnums = gather->gather_dimension_numbers();
@@ -565,6 +591,13 @@ std::string TilingSpace::ToString() const {
          << " hlo: " << HloPtrToString(rt_var.hlo) << "\n";
     }
   }
+  if (!multi_tile_vars_.empty()) {
+    ss << "Multi-tile variables:\n";
+    for (const auto& mt_var : multi_tile_vars_) {
+      ss << "mt_" << mt_var.id << " bounds: " << mt_var.bounds
+         << " hlo: " << HloPtrToString(mt_var.hlo) << "\n";
+    }
+  }
   ss << "Root tiles:\n";
   for (const auto& [index, tile] : llvm::enumerate(tiled_roots_)) {
     ss << index << " root tile: " << tile.ToString(/*print_variables=*/false)
@@ -596,6 +629,16 @@ std::optional<const TilingSpace::RTVarInfo*> TilingSpace::GetRTVarInfo(
     const HloInstruction& hlo, int64_t operand_id) const {
   auto it = hlo_to_rt_var_.find(std::make_pair(&hlo, operand_id));
   if (it == hlo_to_rt_var_.end()) {
+    return std::nullopt;
+  }
+  return it->second;
+}
+
+std::optional<const TilingSpace::MultiTileVarInfo*>
+TilingSpace::GetMultiTileVarInfo(const HloInstruction& hlo,
+                                 int64_t var_position) const {
+  auto it = hlo_to_multi_tile_var_.find(std::make_pair(&hlo, var_position));
+  if (it == hlo_to_multi_tile_var_.end()) {
     return std::nullopt;
   }
   return it->second;
@@ -823,8 +866,6 @@ std::unique_ptr<TilingSpace> TilingSpace::Clone(
 
   cloned->dimensions_ = dimensions_;
   cloned->hlo_to_dimension_.reserve(hlo_to_dimension_.size());
-  // Populating an unordered map from another unordered map is order-independent
-  // since keys are unique and elements are only accessed via direct lookups.
   // NOLINTNEXTLINE
   for (const auto& [key, dim_ptr] : hlo_to_dimension_) {
     cloned->hlo_to_dimension_[key] = &cloned->dimensions_[dim_ptr->id.value()];
@@ -832,11 +873,19 @@ std::unique_ptr<TilingSpace> TilingSpace::Clone(
 
   cloned->rt_vars_ = rt_vars_;
   cloned->hlo_to_rt_var_.reserve(hlo_to_rt_var_.size());
-  // Populating an unordered map from another unordered map is order-independent
-  // since keys are unique and elements are only accessed via direct lookups.
   // NOLINTNEXTLINE
   for (const auto& [key, rt_var_ptr] : hlo_to_rt_var_) {
     cloned->hlo_to_rt_var_[key] = &cloned->rt_vars_[rt_var_ptr->id];
+  }
+
+  cloned->multi_tile_vars_ = multi_tile_vars_;
+  cloned->hlo_to_multi_tile_var_.reserve(hlo_to_multi_tile_var_.size());
+  // Populating an unordered map from another unordered map is order-independent
+  // since keys are unique and elements are only accessed via direct lookups.
+  // NOLINTNEXTLINE
+  for (const auto& [key, mt_var_ptr] : hlo_to_multi_tile_var_) {
+    cloned->hlo_to_multi_tile_var_[key] =
+        &cloned->multi_tile_vars_[mt_var_ptr->id];
   }
 
   cloned->tiled_roots_.reserve(tiled_roots_.size());
@@ -935,9 +984,12 @@ void TilingSpace::InitSimplificationIndexing() {
     // initialize their bounds to [tile_size, tile_size] for completeness.
     range_vars_indexing_.push_back(IndexingMap::Variable{tile_size, tile_size});
   }
-  rt_vars_indexing_.reserve(rt_vars_.size());
+  rt_vars_indexing_.reserve(rt_vars_.size() + multi_tile_vars_.size());
   for (const RTVarInfo& rt_var : rt_vars_) {
     rt_vars_indexing_.push_back(IndexingMap::Variable{rt_var.bounds});
+  }
+  for (const MultiTileVarInfo& mt_var : multi_tile_vars_) {
+    rt_vars_indexing_.push_back(IndexingMap::Variable{mt_var.bounds});
   }
 }
 
@@ -954,12 +1006,13 @@ TilingSpace::SimplificationResult TilingSpace::SimplifyExpressions(
   }
   CHECK_EQ(dimensions_.size(), dim_vars_indexing_.size());
   CHECK_EQ(dimensions_.size(), range_vars_indexing_.size());
-  CHECK_EQ(rt_vars_indexing_.size(), rt_vars_.size());
+  CHECK_EQ(rt_vars_indexing_.size(), rt_vars_.size() + multi_tile_vars_.size());
   // TODO(b/565301234): add constraints from tiling space? They don't seem to
   // be used in the current implementation.
-  SymbolicMap map =
-      SymbolicMap::Get(mlir_context(), dimensions_.size(),
-                       dimensions_.size() + rt_vars_.size(), expressions);
+  SymbolicMap map = SymbolicMap::Get(
+      mlir_context(), dimensions_.size(),
+      dimensions_.size() + rt_vars_.size() + multi_tile_vars_.size(),
+      expressions);
   IndexingMap indexing_map(
       map, dim_vars_indexing_, range_vars_indexing_, rt_vars_indexing_,
       absl::MakeConstSpan(constraints.data(), constraints.size()));

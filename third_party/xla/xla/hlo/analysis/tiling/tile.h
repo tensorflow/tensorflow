@@ -77,11 +77,12 @@ class TilingSpace;
 // Expressions for offset, size, stride and upper bound are SymbolicExpr
 // functions over variables defined by TilingSpace. For a TilingSpace with
 // D = num_dimensions() (all parallel, sequential, and replica dimensions in
-// TilingSpace::dimensions() order) and R = num_rt_vars(), the flat variable IDs
-// are laid out as:
-//   - [0, D)          dimensions: tile IDs (tid_0 .. tid_{D-1})
-//   - [D, 2*D)        symbols:    tile sizes (ts_0 .. ts_{D-1})
-//   - [2*D, 2*D + R)  symbols:    runtime variables (rt_0 .. rt_{R-1})
+// TilingSpace::dimensions() order), R = num_rt_vars(), and
+// M = num_multi_tile_vars(), the flat variable IDs are laid out as:
+//   - [0, D)                   dimensions: tile IDs (tid_0 .. tid_{D-1})
+//   - [D, 2*D)                 symbols:    tile sizes (ts_0 .. ts_{D-1})
+//   - [2*D, 2*D + R)           symbols:    runtime variables (rt_0 .. rt_{R-1})
+//   - [2*D + R, 2*D + R + M)   symbols:    multi-tile vars (mt_0 .. mt_{M-1})
 //
 // After TilingSpace::AssignTileSizes, tile-size symbols are replaced with
 // constants.
@@ -122,6 +123,9 @@ struct DimTile {
   //                      strides [1]
   //                      upper bounds [17 * tid0]
   SymbolicExpr upper_bound;
+
+  // Returns true if any expression in this DimTile references `variable`.
+  bool DependsOnVariable(VariableID variable) const;
 
   // Simplify expressions inside the DimTile using the actual dimension and
   // symbol bounds.
@@ -192,6 +196,12 @@ class OpTile {
   int64_t num_dim_tiles() const { return dim_tiles_.size(); }
   int64_t num_replica_ids() const { return replica_ids_.size(); }
 
+  // Returns the canonical ordered list of flat VariableIDs for direct
+  // multi-tile variables (`2*D + R + mt_id`) referenced by this tile (including
+  // `dim_tiles_`, `replica_ids_`, and `constraints_`) in `multi_tile_vars_`
+  // order.
+  llvm::SmallVector<VariableID> GetMultiTileVarIds() const;
+  bool is_multi_tile() const;
   absl::StatusOr<llvm::SmallVector<int64_t>> GetStaticTileSizes() const;
   absl::StatusOr<llvm::SmallVector<int64_t>> GetStaticTileStrides() const;
 
@@ -221,8 +231,8 @@ class OpTile {
 
   // Clone the tile with new dim tiles.
   // When we are propagating a tile to an input, we need to adjust the offsets
-  // and upper bounds according to the input. The other fields are copied from
-  // the original tile.
+  // and upper bounds according to the input. The other fields (including
+  // replica IDs and constraints) are copied from the original tile.
   OpTile CloneWithNewDims(llvm::SmallVector<DimTile> new_dim_tiles) const;
 
   // Creates a copy of the tile associated with a new tiling space.

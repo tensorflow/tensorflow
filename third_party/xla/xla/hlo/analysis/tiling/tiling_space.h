@@ -146,6 +146,19 @@ class TilingSpace {
     const HloInstruction* hlo;
   };
 
+  // Information about a direct multi-tile variable (e.g. a reduce-window window
+  // index ranging in [0, window_size - 1]).
+  struct MultiTileVarInfo {
+    // Unique ID within `multi_tile_vars_` (0 .. num_multi_tile_vars() - 1).
+    int64_t id;
+    // Feasible bounds of the multi-tile index, e.g. [0, window_size - 1].
+    Interval bounds;
+    // HLO instruction that introduces this multi-tile variable.
+    const HloInstruction* hlo;
+    // Index among the multi-tile variables introduced by `hlo`.
+    int64_t var_position;
+  };
+
   static absl::StatusOr<std::unique_ptr<TilingSpace>> Create(
       const HloFusionAdaptor& fusion, mlir::MLIRContext* ctx);
 
@@ -202,6 +215,10 @@ class TilingSpace {
   std::optional<const RTVarInfo*> GetRTVarInfo(const HloInstruction& hlo,
                                                int64_t operand_id) const;
 
+  // Returns the multi-tile variable info for `hlo` and its `var_position`.
+  std::optional<const MultiTileVarInfo*> GetMultiTileVarInfo(
+      const HloInstruction& hlo, int64_t var_position) const;
+
   // Returns the list of dimension info for the tiling space in the order they
   // were appended - in increasing order of dimension IDs.
   llvm::SmallVector<DimensionInfo, 4> dimensions() const {
@@ -212,6 +229,12 @@ class TilingSpace {
   // they were appended - in increasing order of runtime variable IDs.
   llvm::SmallVector<RTVarInfo, 4> rt_vars() const {
     return llvm::to_vector(rt_vars_);
+  }
+
+  // Returns the list of multi-tile variable info for the tiling space in the
+  // order they were appended - in increasing order of multi-tile variable IDs.
+  llvm::SmallVector<MultiTileVarInfo, 4> multi_tile_vars() const {
+    return llvm::to_vector(multi_tile_vars_);
   }
 
   // Adds a `constraint` into the tiling space's tile-size constraints.
@@ -239,6 +262,7 @@ class TilingSpace {
   int64_t num_parallel_dimensions() const;
   int64_t num_sequential_dimensions() const;
   int64_t num_rt_vars() const { return rt_vars_.size(); }
+  int64_t num_multi_tile_vars() const { return multi_tile_vars_.size(); }
 
   void AppendDimension(const HloInstruction* hlo, int64_t dim_position,
                        int64_t dim_size, DimensionSemantics dim_type);
@@ -248,6 +272,11 @@ class TilingSpace {
   // `upper_bound` is a compile-time upper bound on the variable's value.
   void AppendRTVar(const HloInstruction* hlo, int64_t operand_id,
                    const HloInstruction* rt_var, int64_t upper_bound);
+
+  // Registers a direct multi-tile variable associated with (`hlo`,
+  // `var_position`), ranging in `[0, upper_bound]`.
+  void AppendMultiTileVar(const HloInstruction* hlo, int64_t var_position,
+                          int64_t upper_bound);
 
   bool IsSymbolic() const { return is_symbolic_; }
 
@@ -307,6 +336,7 @@ class TilingSpace {
 
   void ProcessDotLike(const HloInstruction& hlo);
   void ProcessReduce(const HloInstruction& hlo);
+  void ProcessReduceWindow(const HloInstruction& hlo);
   // Registers a `kReplica` dimension per output and links it to `peer_dim`.
   absl::Status AddReplicaDimensions(const HloInstruction& hlo, int64_t peer_dim,
                                     PeerIndexing mode);
@@ -356,6 +386,13 @@ class TilingSpace {
       hlo_to_rt_var_;
   // The deque is used to guarantee the pointer stability.
   std::deque<RTVarInfo> rt_vars_;
+
+  // Maps from (hlo, var_position) to the multi-tile variable info.
+  absl::flat_hash_map<std::pair<const HloInstruction*, int64_t>,
+                      const MultiTileVarInfo*>
+      hlo_to_multi_tile_var_;
+  // The deque is used to guarantee the pointer stability.
+  std::deque<MultiTileVarInfo> multi_tile_vars_;
 
   // Symbolic tiles for the fusion roots.
   // For tuple roots, there will be one tile per tuple element. Otherwise,

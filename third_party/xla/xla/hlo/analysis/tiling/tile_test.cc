@@ -328,5 +328,33 @@ TEST_F(TileTest, SimplifyCanonicalizesStrideForSizeOneWhenDomainIsEmpty) {
   EXPECT_EQ(tile.dim_tiles()[0].upper_bound, c16);
 }
 
+TEST_F(TileTest, MultiTileVarIdsDerivedFromTilingSpace) {
+  std::unique_ptr<TilingSpace> space =
+      GetFakeTilingSpace(/*num_dims=*/2, /*num_rt_vars=*/0);
+  space->AppendMultiTileVar(nullptr, /*var_position=*/0, /*upper_bound=*/2);
+
+  SymbolicExpr tid1 = CreateDimExpr(1, &mlir_context_);
+  SymbolicExpr ts1 = CreateSymbolExpr(1, /*num_dims=*/2, &mlir_context_);
+  SymbolicExpr mt0 = CreateSymbolExpr(2, /*num_dims=*/2, &mlir_context_);
+  SymbolicExpr c1 = CreateSymbolicConstant(1, &mlir_context_);
+  SymbolicExpr c4 = CreateSymbolicConstant(4, &mlir_context_);
+  SymbolicExpr c16 = CreateSymbolicConstant(16, &mlir_context_);
+
+  // Flat variable IDs: tid_0=0, tid_1=1, ts_0=2, ts_1=3, mt_0=4.
+  constexpr VariableID kMt0Id = 4;
+
+  DimTile spatial_0{mt0, c4, c1, c16};
+  DimTile spatial_1{tid1 * ts1, ts1, c1, c16};
+  EXPECT_TRUE(spatial_0.DependsOnVariable(kMt0Id));
+  EXPECT_FALSE(spatial_1.DependsOnVariable(kMt0Id));
+
+  OpTile multi_tile{*space, {spatial_0, spatial_1}};
+  EXPECT_TRUE(multi_tile.is_multi_tile());
+  EXPECT_THAT(multi_tile.GetMultiTileVarIds(), ::testing::ElementsAre(kMt0Id));
+
+  OpTile single_tile = multi_tile.CloneWithNewDims({spatial_1});
+  EXPECT_FALSE(single_tile.is_multi_tile());
+  EXPECT_THAT(single_tile.GetMultiTileVarIds(), ::testing::IsEmpty());
+}
 }  // namespace
 }  // namespace xla

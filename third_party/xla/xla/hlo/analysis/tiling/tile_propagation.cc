@@ -121,10 +121,15 @@ Interval ComputeExpressionRange(
     range_vars.push_back(IndexingMap::Variable{tile_size, tile_size});
   }
   SmallVector<TilingSpace::RTVarInfo, 4> rt_var_infos = tiling_space.rt_vars();
+  SmallVector<TilingSpace::MultiTileVarInfo, 4> mt_var_infos =
+      tiling_space.multi_tile_vars();
   std::vector<IndexingMap::Variable> rt_vars;
-  rt_vars.reserve(rt_var_infos.size());
+  rt_vars.reserve(rt_var_infos.size() + mt_var_infos.size());
   for (const TilingSpace::RTVarInfo& rt_var : rt_var_infos) {
     rt_vars.push_back(IndexingMap::Variable{rt_var.bounds});
+  }
+  for (const TilingSpace::MultiTileVarInfo& mt_var : mt_var_infos) {
+    rt_vars.push_back(IndexingMap::Variable{mt_var.bounds});
   }
   SymbolicMap map = SymbolicMap::Get(tiling_space.mlir_context(), dims.size(),
                                      dims.size() + rt_vars.size(), {expr});
@@ -1404,12 +1409,8 @@ Tiles PropagateTileToInputForReduceOp(const TilingSpace& tiling_space,
   return Tiles{std::move(operand_tiles)};
 }
 
-// Propagates `output_tile` along `dim` of `reduce_window` (assuming
-// `base_dilation == 1` and no window reversal) to the corresponding input
-// `DimTile`.
-//
-// For output element `i` and window element `w`, the accessed input index is
-// `in_offset + i * (out_stride * window_stride) + w * window_dilation`.
+// When `window_dim.size() > 1`, introduces an offset `mt_k * window_dilation`,
+// where `mt_k` is a multi-tile variable.
 absl::StatusOr<DimTile> PropagateDimTileToInputForReduceWindow(
     const TilingSpace& tiling_space,
     const HloReduceWindowInstruction& reduce_window, const OpTile& output_tile,
@@ -1427,67 +1428,33 @@ absl::StatusOr<DimTile> PropagateDimTileToInputForReduceWindow(
   const int64_t valid_upper_bound = std::max<int64_t>(
       0, operand_dim + std::min<int64_t>(0, window_dim.padding_high()));
 
-  const SymbolicExpr in_offset =
+  SymbolicExpr in_offset =
       (result_dim_tile.offset * window_dim.stride() - window_dim.padding_low())
           .Canonicalize();
-  const SymbolicExpr in_upper_bound =
-      CreateSymbolicConstant(valid_upper_bound, ctx);
-
-  if (window_dim.size() == 1) {
-    return DimTile{
-        /*offset=*/in_offset,
-        /*size=*/result_dim_tile.size,
-        /*stride=*/
-        is_size_one
-            ? CreateSymbolicConstant(1, ctx)
-            : (result_dim_tile.stride * window_dim.stride()).Canonicalize(),
-        /*upper_bound=*/in_upper_bound,
-    };
-  }
-
-  // A size-1 output tile has no output step, so treat its stride as 0;
-  // gcd(0, window_dilation) == window_dilation.
-  std::optional<int64_t> stride_const =
-      is_size_one ? std::optional<int64_t>(0)
-                  : simplified.stride.TryGetConstantValue();
-  if (stride_const.has_value()) {
-    const int64_t scaled_stride = *stride_const * window_dim.stride();
-    const int64_t in_stride =
-        std::gcd(std::abs(scaled_stride), window_dim.window_dilation());
-    const int64_t out_step = scaled_stride / in_stride;
-    const int64_t win_span =
-        (window_dim.size() - 1) * (window_dim.window_dilation() / in_stride);
-
-    SymbolicExpr in_size;
-    if (tiling_space.IsSymbolic()) {
-      in_size = ((result_dim_tile.size - 1) * out_step + (win_span + 1))
-                    .Canonicalize();
-    } else {
-      std::optional<int64_t> size_const = simplified.size.TryGetConstantValue();
-      if (!size_const.has_value() || *size_const < 1) {
-        return absl::InternalError(absl::StrCat(
-            "Expected positive constant tile size for dimension ", dim, " in ",
-            reduce_window.ToString(), ", got ", simplified.size.ToString()));
-      }
-      const int64_t span = (*size_const - 1) * out_step + win_span + 1;
-      in_size = CreateSymbolicConstant(llvm::PowerOf2Ceil(span), ctx);
+  if (window_dim.size() > 1) {
+    std::optional<const TilingSpace::MultiTileVarInfo*> mt_var =
+        tiling_space.GetMultiTileVarInfo(reduce_window, dim);
+    if (!mt_var.has_value()) {
+      return absl::InternalError(
+          absl::StrCat("Multi-tile variable not found for reduce-window ",
+                       reduce_window.ToString()));
     }
-    return DimTile{
-        /*offset=*/in_offset,
-        /*size=*/in_size,
-        /*stride=*/CreateSymbolicConstant(in_stride, ctx),
-        /*upper_bound=*/in_upper_bound,
-    };
+    const int64_t mt_sym_idx = tiling_space.num_dimensions() +
+                               tiling_space.num_rt_vars() + (*mt_var)->id;
+    SymbolicExpr mt_expr =
+        CreateSymbolExpr(mt_sym_idx, tiling_space.num_dimensions(), ctx);
+    in_offset =
+        (in_offset + mt_expr * window_dim.window_dilation()).Canonicalize();
   }
+
   return DimTile{
       /*offset=*/in_offset,
-      /*size=*/
-      ((result_dim_tile.size - 1) * result_dim_tile.stride *
-           window_dim.stride() +
-       ((window_dim.size() - 1) * window_dim.window_dilation() + 1))
-          .Canonicalize(),
-      /*stride=*/CreateSymbolicConstant(1, ctx),
-      /*upper_bound=*/in_upper_bound,
+      /*size=*/result_dim_tile.size,
+      /*stride=*/
+      is_size_one
+          ? CreateSymbolicConstant(1, ctx)
+          : (result_dim_tile.stride * window_dim.stride()).Canonicalize(),
+      /*upper_bound=*/CreateSymbolicConstant(valid_upper_bound, ctx),
   };
 }
 
@@ -1495,6 +1462,11 @@ absl::StatusOr<Tiles> PropagateTileToInputForReduceWindowOp(
     const TilingSpace& tiling_space,
     const HloReduceWindowInstruction& reduce_window,
     const OpTile& output_tile) {
+  if (output_tile.is_multi_tile()) {
+    return absl::UnimplementedError(absl::StrCat(
+        "Nested multi-tile propagation is not supported for reduce-window in ",
+        reduce_window.ToString()));
+  }
   if (reduce_window.input_count() != 1) {
     return absl::UnimplementedError(
         absl::StrCat("Variadic reduce-window is not supported in ",
