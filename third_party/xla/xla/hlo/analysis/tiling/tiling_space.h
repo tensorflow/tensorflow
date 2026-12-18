@@ -144,6 +144,24 @@ class TilingSpace {
     Interval bounds;
     // HLO instruction that defines the runtime variable.
     const HloInstruction* hlo;
+    struct IndexVectorSlice {
+      // Dimension of the indices tensor that holds the coordinate vector.
+      int64_t dim;
+      // Coordinate along `dim` that this runtime variable extracts
+      // (e.g. 0 for `indices[:, 0]`, 1 for `indices[:, 1]`).
+      int64_t index;
+    };
+
+    // For multi-tile index RTVars (gather `start_indices` or scatter
+    // `scatter_indices`), identifies the slice along `index_vector_dim` of the
+    // indices tensor. `std::nullopt` for scalar or non-multi-tile RTVars
+    // (e.g. dynamic-slice, ragged-dot).
+    std::optional<IndexVectorSlice> index_vector_slice;
+
+    // Returns true if this RTVar represents a non-degenerate tensor of indices
+    // (i.e. has an `index_vector_slice` and at least one non-index-vector
+    // dimension).
+    bool is_index_tensor() const;
   };
 
   // Information about a direct multi-tile variable (e.g. a reduce-window window
@@ -210,10 +228,16 @@ class TilingSpace {
   llvm::SmallVector<int64_t, 4> ExpandTileSizes(
       absl::Span<const int64_t> tile_sizes) const;
 
-  // Returns the runtime variable info for `hlo` that uses it and its
-  // `operand_id`.
-  std::optional<const RTVarInfo*> GetRTVarInfo(const HloInstruction& hlo,
-                                               int64_t operand_id) const;
+  // Returns the runtime variable info for `hlo` that uses it, its `operand_id`,
+  // and `index_vector_coord` (0 for scalar or single-index RTVars).
+  std::optional<const RTVarInfo*> GetRTVarInfo(
+      const HloInstruction& hlo, int64_t operand_id,
+      int64_t index_vector_coord = 0) const;
+
+  // Returns all runtime variable infos associated with `(hlo, operand_id)`
+  // in registration order (multiple entries for multi-indexed gather/scatter).
+  absl::Span<const RTVarInfo* const> GetRTVarInfos(const HloInstruction& hlo,
+                                                   int64_t operand_id) const;
 
   // Returns the multi-tile variable info for `hlo` and its `var_position`.
   std::optional<const MultiTileVarInfo*> GetMultiTileVarInfo(
@@ -271,7 +295,9 @@ class TilingSpace {
   // `rt_var` is the HLO instruction whose value is the runtime variable.
   // `upper_bound` is a compile-time upper bound on the variable's value.
   void AppendRTVar(const HloInstruction* hlo, int64_t operand_id,
-                   const HloInstruction* rt_var, int64_t upper_bound);
+                   const HloInstruction* rt_var, int64_t upper_bound,
+                   std::optional<RTVarInfo::IndexVectorSlice>
+                       index_vector_slice = std::nullopt);
 
   // Registers a direct multi-tile variable associated with (`hlo`,
   // `var_position`), ranging in `[0, upper_bound]`.
@@ -380,9 +406,10 @@ class TilingSpace {
   // The deque is used to guarantee the pointer stability.
   std::deque<DimensionInfo> dimensions_;
 
-  // Maps from (hlo, operand_id) to the runtime variable info.
+  // Maps from (hlo, operand_id) to the runtime variable infos (multiple for
+  // multi-indexed gather/scatter operands).
   absl::flat_hash_map<std::pair<const HloInstruction*, int64_t>,
-                      const RTVarInfo*>
+                      llvm::SmallVector<const RTVarInfo*, 1>>
       hlo_to_rt_var_;
   // The deque is used to guarantee the pointer stability.
   std::deque<RTVarInfo> rt_vars_;
