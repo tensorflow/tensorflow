@@ -687,6 +687,7 @@ tf_py_strict_test(
     srcs = ["function_utils_test.py"],
     deps = [
         ":function_utils",
+        ":tf_decorator_py",
         "//tensorflow/python/platform:client_testlib",
     ],
 )

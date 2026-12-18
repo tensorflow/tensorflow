@@ -15,9 +15,11 @@
 """Tests for function args retrieval utils."""
 
 import functools
+import inspect
 
 from tensorflow.python.platform import test
 from tensorflow.python.util import function_utils
+from tensorflow.python.util import tf_decorator
 
 
 def silly_example_function():
@@ -139,6 +141,88 @@ class FnArgsTest(test.TestCase):
     self.assertEqual(3, double_wrapped_fn(3))  # pylint: disable=no-value-for-parameter
     self.assertEqual(3, double_wrapped_fn(a=3))  # pylint: disable=no-value-for-parameter
 
+  def test_tf_decorator_function(self):
+
+    def fn(first, second=3):
+      return first + second
+
+    class Counter(tf_decorator.TFDecorator):
+
+      def __init__(self, target):
+        super().__init__('counter', target)
+        self.calls = 0
+
+      def __call__(self, *args, **kwargs):
+        self.calls += 1
+        return self.decorated_target(*args, **kwargs)
+
+    wrapped = [tf_decorator.TFDecorator('plain', fn), Counter(fn),
+               tf_decorator.TFDecorator('outer', Counter(fn))]
+    for callback in wrapped:
+      self.assertEqual(('first', 'second'), function_utils.fn_args(callback))
+      self.assertEqual(5, callback(2))
+
+  def test_tf_decorator_callable(self):
+
+    class Foo:
+
+      def __call__(self, first, second):
+        return first + second
+
+    callback = tf_decorator.TFDecorator('callable', Foo())
+    self.assertEqual(('first', 'second'), function_utils.fn_args(callback))
+    self.assertEqual(5, callback(2, 3))
+
+  def test_partial_tf_decorator_function(self):
+
+    def fn(first, second):
+      return first + second
+
+    wrapped = tf_decorator.TFDecorator('plain', fn)
+    callbacks = [functools.partial(wrapped, 2),
+                 tf_decorator.TFDecorator('partial', functools.partial(fn, 2)),
+                 functools.partial(wrapped, first=2),
+                 tf_decorator.TFDecorator(
+                     'partial', functools.partial(fn, first=2))]
+    for callback in callbacks:
+      self.assertEqual(('second',), function_utils.fn_args(callback))
+      self.assertEqual(5, callback(second=3))
+
+  def test_tf_decorator_explicit_outer_argspec(self):
+
+    def target(left, right):
+      return left + right
+
+    def outer(value):
+      return value
+
+    signature = inspect.signature(outer)
+    argspec = inspect.getfullargspec(outer)
+
+    class Adapter(tf_decorator.TFDecorator):
+
+      def __call__(self, *args, **kwargs):
+        bound = signature.bind(*args, **kwargs)
+        return self.decorated_target(bound.arguments['value'], 3)
+
+    callback = Adapter('adapter', target, decorator_argspec=argspec)
+    self.assertEqual(('value',), function_utils.fn_args(callback))
+    self.assertFalse(function_utils.has_kwargs(callback))
+    self.assertEqual(5, callback(value=2))
+    self.assertEqual(['value'], argspec.args)
+
+  def test_tf_decorator_bound_method(self):
+
+    class Foo:
+
+      def fn(self, value):
+        return value + 3
+
+    callback = tf_decorator.TFDecorator('bound', Foo().fn)
+    self.assertEqual(('value',), function_utils.fn_args(callback))
+    self.assertFalse(function_utils.has_kwargs(callback))
+    self.assertEqual(5, callback(2))
+
 
 class HasKwargsTest(test.TestCase):
 
@@ -233,6 +317,21 @@ class HasKwargsTest(test.TestCase):
     with self.assertRaisesRegex(TypeError,
                                 'should be a callable'):
       function_utils.has_kwargs('not a function')
+
+  def test_tf_decorator_keyword_capability(self):
+
+    def without_kwargs(value):
+      return value
+
+    def with_kwargs(value, **kwargs):
+      return value, kwargs
+
+    plain = tf_decorator.TFDecorator('plain', without_kwargs)
+    keyword = tf_decorator.TFDecorator('keyword', with_kwargs)
+    self.assertFalse(function_utils.has_kwargs(plain))
+    self.assertTrue(function_utils.has_kwargs(keyword))
+    self.assertEqual(2, plain(2))
+    self.assertEqual((2, {'enabled': True}), keyword(2, enabled=True))
 
 
 class GetFuncNameTest(test.TestCase):

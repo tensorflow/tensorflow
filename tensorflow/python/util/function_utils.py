@@ -15,6 +15,7 @@
 """Utility to retrieve function args."""
 
 import functools
+import inspect
 
 from tensorflow.core.protobuf import config_pb2
 from tensorflow.python.util import tf_decorator
@@ -22,12 +23,22 @@ from tensorflow.python.util import tf_inspect
 
 
 def _is_bound_method(fn):
-  _, fn = tf_decorator.unwrap(fn)
-  return tf_inspect.ismethod(fn) and (fn.__self__ is not None)
+  return inspect.ismethod(fn) and (fn.__self__ is not None)
 
 
 def _is_callable_object(obj):
   return hasattr(obj, '__call__') and tf_inspect.ismethod(obj.__call__)
+
+
+def _get_callable_target(fn):
+  """Keep decorator signatures while resolving callable object methods."""
+  decorators, target = tf_decorator.unwrap(fn)
+  if (inspect.ismethod(fn) or
+      any(d.decorator_argspec is not None for d in decorators)):
+    return fn
+  if _is_callable_object(target):
+    return target.__call__
+  return target
 
 
 def fn_args(fn):
@@ -42,13 +53,12 @@ def fn_args(fn):
   Raises:
     ValueError: if partial function has positionally bound arguments
   """
+  fn = _get_callable_target(fn)
   if isinstance(fn, functools.partial):
     args = fn_args(fn.func)
     args = [a for a in args[len(fn.args):] if a not in (fn.keywords or [])]
   else:
-    if _is_callable_object(fn):
-      fn = fn.__call__
-    args = tf_inspect.getfullargspec(fn).args
+    args = list(tf_inspect.getfullargspec(fn).args)
     if _is_bound_method(fn) and args:
       # If it's a bound method, it may or may not have a self/cls first
       # argument; for example, self could be captured in *args.
@@ -69,10 +79,9 @@ def has_kwargs(fn):
   Raises:
      `TypeError`: If fn is not a Function, or function-like object.
   """
+  fn = _get_callable_target(fn)
   if isinstance(fn, functools.partial):
-    fn = fn.func
-  elif _is_callable_object(fn):
-    fn = fn.__call__
+    fn = _get_callable_target(fn.func)
   elif not callable(fn):
     raise TypeError(
         'Argument `fn` should be a callable. '
