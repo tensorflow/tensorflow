@@ -21,7 +21,6 @@ limitations under the License.
 #include <cstdint>
 #include <functional>
 #include <initializer_list>
-#include <numeric>
 #include <optional>
 #include <ostream>
 #include <string>
