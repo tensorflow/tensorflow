@@ -67,6 +67,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/triangular_solve_rewriter.h"
 #include "xla/backends/gpu/libraries/cudnn/cudnn_support_utils.h"
 #include "xla/backends/gpu/target_lowering/nvptx_backend.h"
+#include "xla/backends/gpu/target_lowering/nvptx_compilation_target.h"
 #include "xla/backends/gpu/target_lowering/ptx_compile_options_from_debug_options.h"
 #include "xla/backends/gpu/target_lowering/target_constants.h"
 #include "xla/hlo/analysis/alias_info.h"

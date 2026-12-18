@@ -81,6 +81,32 @@ cc_library(
 )
 
 cc_library(
+    name = "nvptx_compilation_target",
+    srcs = ["nvptx_compilation_target.cc"],
+    hdrs = ["nvptx_compilation_target.h"],
+    tags = [
+        "cuda-only",
+        "gpu",
+    ],
+    deps = [
+        "//xla:util",
+        "//xla/stream_executor:semantic_version",
+        "//xla/stream_executor/cuda:cuda_compute_capability",
+        "@com_google_absl//absl/base",
+        "@com_google_absl//absl/log",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@llvm-project//llvm:MC",
+        "@llvm-project//llvm:NVPTXInfo",  # buildcleaner: keep
+        "@llvm-project//llvm:NVPTXUtilsAndDesc",  # buildcleaner: keep
+        "@llvm-project//llvm:Support",
+        "@llvm-project//llvm:TargetParser",
+    ],
+)
+
+cc_library(
     name = "nvptx_backend",
     srcs = ["nvptx_backend.cc"],
     hdrs = ["nvptx_backend.h"],
@@ -90,6 +116,7 @@ cc_library(
     ],
     deps = [
         ":load_ir_module",
+        ":nvptx_compilation_target",
         ":nvptx_libdevice_path",
         ":target_lowering",
         "//xla:util",
@@ -114,7 +141,6 @@ cc_library(
         "@llvm-project//llvm:Core",
         "@llvm-project//llvm:IPO",
         "@llvm-project//llvm:Linker",
-        "@llvm-project//llvm:MC",
         "@llvm-project//llvm:NVPTXCodeGen",  # buildcleaner: keep
         "@llvm-project//llvm:ObjCARC",  # buildcleaner: keep
         "@llvm-project//llvm:Passes",
@@ -292,6 +318,24 @@ cc_library(
 )
 
 xla_cc_test(
+    name = "nvptx_compilation_target_test",
+    size = "small",
+    srcs = ["nvptx_compilation_target_test.cc"],
+    tags = [
+        "cuda-only",
+        "gpu",
+    ],
+    deps = [
+        ":nvptx_compilation_target",
+        "//xla/stream_executor:semantic_version",
+        "//xla/stream_executor/cuda:cuda_compute_capability",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_googletest//:gtest_main",
+        "@llvm-project//llvm:TargetParser",
+    ],
+)
+
+xla_cc_test(
     name = "nvptx_backend_test",
     size = "small",
     srcs = ["nvptx_backend_test.cc"],
@@ -301,6 +345,7 @@ xla_cc_test(
     ],
     deps = [
         ":nvptx_backend",
+        ":nvptx_compilation_target",
         ":ptx_version_util",
         "//xla:xla_proto_cc",
         "//xla/stream_executor:device_description",
@@ -311,7 +356,6 @@ xla_cc_test(
         "@com_google_absl//absl/strings",
         "@com_google_googletest//:gtest_main",
         "@llvm-project//llvm:Core",
-        "@llvm-project//llvm:Support",
         "@llvm-project//llvm:TargetParser",
     ],
 )
