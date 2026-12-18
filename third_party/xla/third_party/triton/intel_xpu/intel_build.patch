@@ -75,8 +75,9 @@ diff --git b/third_party/intel/BUILD b/third_party/intel/BUILD
 new file mode 100644
 --- /dev/null
 +++ b/third_party/intel/BUILD
-@@ -0,0 +1,559 @@
+@@ -0,0 +1,560 @@
 +load("@llvm-project//mlir:tblgen.bzl", "gentbl_cc_library", "td_library")
++load("@rules_cc//cc:cc_library.bzl", "cc_library")
 +
 +package(
 +    # copybara:uncomment_begin
@@ -641,7 +642,7 @@ new file mode 100644
 --- /dev/null
 +++ b/third_party/intel/backend/BUILD
 @@ -0,0 +1,43 @@
-+# load("@rules_cc//cc:cc_library.bzl", "cc_library")
++load("@rules_cc//cc:cc_library.bzl", "cc_library")
 +
 +package(
 +    # copybara:uncomment_begin
