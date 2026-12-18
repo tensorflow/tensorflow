@@ -18,7 +18,6 @@ limitations under the License.
 #include <algorithm>
 #include <cassert>
 #include <cstdint>
-#include <cstring>
 #include <functional>
 #include <limits>
 #include <memory>
@@ -190,31 +189,23 @@ InterpreterValue Broadcast(InterpreterState&, vector::BroadcastOp broadcast,
 }
 
 void CompressStore(InterpreterState& state, vector::CompressStoreOp,
-                   InterpreterValue dst, ArrayRef<int64_t> indices,
+                   InterpreterValue dst, SmallVector<int64_t> offsets,
                    TensorOrMemref<bool> mask, InterpreterValue value) {
-  auto dst_buffer = dst.GetBuffer();
   const auto& dst_view = dst.View();
   if (dst_view.strides.back() != 1) {
     state.AddFailure("trailing dimension must be continguous");
     return;
   }
-  auto offset = dst_view.GetPhysicalIndex(indices);
-  if (!offset) {
-    state.AddFailure("index out of bounds");
-    return;
-  }
 
-  auto src_buffer = value.GetBuffer();
-  const auto& src_view = value.View();
-
-  // TODO(jreiffers): Bounds checks.
-  int64_t n = src_view.sizes[0];
-  int64_t element_size = value.GetByteSizeOfElement();
+  int64_t n = value.View().sizes[0];
   for (int64_t i = 0; i < n; ++i) {
     if (mask.at(i)) {
-      memcpy(dst_buffer->at(offset, element_size),
-             src_buffer->at(i, element_size), element_size);
-      ++*offset;
+      if (!dst_view.InBounds(offsets)) {
+        state.AddFailure("index out of bounds");
+        return;
+      }
+      dst.InsertElement(offsets, value.ExtractElement({i}));
+      ++offsets.back();
     }
   }
 }

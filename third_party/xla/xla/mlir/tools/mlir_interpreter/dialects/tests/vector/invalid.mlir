@@ -51,3 +51,16 @@ func.func @store_vector_memref() -> memref<1x2xvector<2xi32>> {
 
 // CHECK-LABEL: @store_vector_memref
 // CHECK-NEXT: index out of bounds
+
+func.func @compressstore_oob() {
+  %m = memref.alloc() : memref<4xi32>
+  %c3 = arith.constant 3 : index
+  %v = arith.constant dense<[1, 2, 3, 4]> : vector<4xi32>
+  %mask = arith.constant dense<[true, false, true, false]> : vector<4xi1>
+  vector.compressstore %m[%c3], %mask, %v
+    : memref<4xi32>, vector<4xi1>, vector<4xi32>
+  return
+}
+
+// CHECK-LABEL: @compressstore_oob
+// CHECK-NEXT: index out of bounds
