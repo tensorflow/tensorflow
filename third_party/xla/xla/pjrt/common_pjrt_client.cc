@@ -56,6 +56,7 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
+#include "third_party/gloop/util/gtl/c_memcpy.h"
 #include "llvm/Support/MathExtras.h"
 #include "riegeli/bytes/cord_reader.h"
 #include "riegeli/bytes/string_reader.h"
@@ -1958,7 +1959,7 @@ absl::Status CommonPjRtClient::Delinearize(absl::Span<const uint8_t> input_data,
     if (primitive_util::IsSubByteNonPredType(shape.element_type())) {
       primitive_util::UnpackIntN(shape.element_type(), input_span, output_span);
     } else if (output_size > 0) {
-      std::memcpy(output_span.data(), input_span.data(), output_size);
+      gtl::c_memcpy(output_span, input_span, output_size);
     }
   }
 
