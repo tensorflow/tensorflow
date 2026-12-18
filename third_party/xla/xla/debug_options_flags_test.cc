@@ -850,5 +850,46 @@ TEST(DebugOptions, ApplyLoadTimeDebugOptionsOverrides) {
   EXPECT_TRUE(unset_target.has_xla_gpu_experimental_nccl_window_symmetric());
   EXPECT_FALSE(unset_target.xla_gpu_experimental_nccl_window_symmetric());
 }
+
+bool ParseExperimentalTilingOptionsFlag(const std::string& value,
+                                        DebugOptions& opts) {
+  std::vector<tsl::Flag> flags;
+  MakeDebugOptionsFlags(&flags, &opts);
+  std::vector<std::string> args = {"--xla_experimental_tiling_options=" +
+                                   value};
+  return tsl::Flags::Parse(args, flags);
+}
+
+TEST(DebugOptions, ExperimentalTilingOptionsFlagWiring) {
+  DebugOptions opts = DefaultDebugOptionsIgnoringFlags();
+  EXPECT_TRUE(ParseExperimentalTilingOptionsFlag("all", opts));
+  EXPECT_THAT(opts.xla_experimental_tiling_options(),
+              ElementsAre(DebugOptions::EXPERIMENTAL_TILING_OPTION_ALL));
+
+  EXPECT_TRUE(ParseExperimentalTilingOptionsFlag("-all", opts));
+  EXPECT_THAT(opts.xla_experimental_tiling_options(), IsEmpty());
+
+  EXPECT_TRUE(ParseExperimentalTilingOptionsFlag("+all", opts));
+  EXPECT_THAT(opts.xla_experimental_tiling_options(),
+              ElementsAre(DebugOptions::EXPERIMENTAL_TILING_OPTION_ALL));
+
+  EXPECT_TRUE(ParseExperimentalTilingOptionsFlag("ALL", opts));
+  EXPECT_THAT(opts.xla_experimental_tiling_options(),
+              ElementsAre(DebugOptions::EXPERIMENTAL_TILING_OPTION_ALL));
+
+  EXPECT_TRUE(ParseExperimentalTilingOptionsFlag(
+      "EXPERIMENTAL_TILING_OPTION_ALL", opts));
+  EXPECT_THAT(opts.xla_experimental_tiling_options(),
+              ElementsAre(DebugOptions::EXPERIMENTAL_TILING_OPTION_ALL));
+
+  EXPECT_TRUE(ParseExperimentalTilingOptionsFlag("", opts));
+  EXPECT_THAT(opts.xla_experimental_tiling_options(), IsEmpty());
+}
+
+TEST(DebugOptions, ExperimentalTilingOptionsInvalidFlagReturnsFalse) {
+  DebugOptions opts = DefaultDebugOptionsIgnoringFlags();
+  EXPECT_FALSE(ParseExperimentalTilingOptionsFlag("unknown", opts));
+  EXPECT_FALSE(ParseExperimentalTilingOptionsFlag("unspecified", opts));
+}
 }  // namespace
 }  // namespace xla

@@ -165,6 +165,13 @@ message DebugOptions {
     WHILE_LOOP_UNROLLING_MANUAL_UNROLL = 4;
   }
 
+  // Experimental options for XLA's tiling.
+  // Used with xla_experimental_tiling_options.
+  enum ExperimentalTilingOption {
+    EXPERIMENTAL_TILING_OPTION_UNSPECIFIED = 0;
+    EXPERIMENTAL_TILING_OPTION_ALL = 1;
+  }
+
   //--------------------------------------------------------------------------//
   // XLA backend-agnostic options.
   //--------------------------------------------------------------------------//
@@ -206,6 +213,13 @@ message DebugOptions {
   // Maximum size (in bytes) of an all-reduce that the while-loop all-reduce
   // code motion pass is allowed to hoist out of a loop.
   optional int64 xla_while_loop_all_reduce_dus_code_motion_max_size_bytes = 528;
+  // Experimental options for XLA's tiling.
+  //
+  // CLI flag syntax: comma-separated list of `ExperimentalTilingOption` names
+  // (without the `EXPERIMENTAL_TILING_OPTION_` prefix, e.g., `all`) to replace
+  // existing options, or incremental `+`/`-` modifiers to add/remove from
+  // existing options. An empty value clears all options.
+  repeated ExperimentalTilingOption xla_experimental_tiling_options = 603;
 
   // go/keep-sorted end
 
@@ -2195,7 +2209,7 @@ message DebugOptions {
   // updated in place, or an operand of a custom call, dot or convolution).
   optional bool xla_gpu_experimental_while_loop_sink_broadcast_constants = 601;
 
-  // Next id: 603
+  // Next id: 604
 
   // Extra options to pass to the compilation backend (e.g. LLVM); specific
   // interpretation of these values is left to the backend.

@@ -4424,6 +4424,25 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
         "selection; comma-separated list of 'key=val' strings (=val may be "
         "omitted); no whitespace around commas."));
     flag_list->push_back(tsl::Flag(
+        "xla_experimental_tiling_options",
+        SetterForRepeatedEnum<DebugOptions::ExperimentalTilingOption>(
+            "xla_experimental_tiling_options",
+            /*enum_prefix=*/"EXPERIMENTAL_TILING_OPTION_",
+            [](absl::string_view s, DebugOptions::ExperimentalTilingOption* v) {
+              return DebugOptions::ExperimentalTilingOption_Parse(s, v) &&
+                     *v != DebugOptions::EXPERIMENTAL_TILING_OPTION_UNSPECIFIED;
+            },
+            [debug_options]() {
+              return debug_options->mutable_xla_experimental_tiling_options();
+            }),
+        "",
+        "Comma-separated list of experimental tiling options "
+        "(ExperimentalTilingOption names without the "
+        "EXPERIMENTAL_TILING_OPTION_ prefix, e.g., 'all'; case-insensitive; no "
+        "whitespace around commas). Supports '+'/'-' incremental modifiers to "
+        "add/remove from existing options; an empty value clears all "
+        "options."));
+    flag_list->push_back(tsl::Flag(
         "xla_gpu_experimental_cost_model_gemm_tiling_default",
         bool_setter_for(
             &DebugOptions::
