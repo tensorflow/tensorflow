@@ -182,6 +182,95 @@ class LazyLoadingWrapperTest(test.TestCase):
     delattr(wrapped_module, 'foo')
     self.assertFalse(hasattr(wrapped_module, 'foo'))
 
+  def testTupleExportsAllowAddingAttributes(self):
+    module = MockModule('test')
+    module.foo = 1
+    module.__all__ = ('foo',)
+    wrapped_module = module_wrapper.TFModuleWrapper(
+        module, 'test', deprecation=False)
+
+    try:
+      wrapped_module.bar = 2
+    except AttributeError as error:
+      self.fail('Adding an attribute with tuple exports failed: %s' % error)
+
+    self.assertEqual(wrapped_module.bar, 2)
+    self.assertEqual(module.bar, 2)
+    self.assertEqual(list(wrapped_module.__all__), ['foo', 'bar'])
+    self.assertIs(wrapped_module.__all__, module.__all__)
+
+  def testTupleExportsAllowDeletingCachedAttributes(self):
+    module = MockModule('test')
+    module.foo = 1
+    module.__all__ = ('foo',)
+    wrapped_module = module_wrapper.TFModuleWrapper(
+        module, 'test', deprecation=False)
+    self.assertEqual(wrapped_module.foo, 1)
+    self.assertTrue(wrapped_module._fastdict_key_in('foo'))
+
+    try:
+      del wrapped_module.foo
+    except AttributeError as error:
+      self.fail('Deleting a cached attribute with tuple exports failed: %s' %
+                error)
+
+    self.assertFalse(hasattr(wrapped_module, 'foo'))
+    self.assertFalse(hasattr(module, 'foo'))
+    self.assertNotIn('foo', wrapped_module.__all__)
+    self.assertFalse(wrapped_module._fastdict_key_in('foo'))
+
+  def testEmptyTupleExportsAssignedAfterConstruction(self):
+    module = MockModule('test')
+    wrapped_module = module_wrapper.TFModuleWrapper(
+        module, 'test', deprecation=False)
+    wrapped_module.__all__ = ()
+
+    try:
+      wrapped_module.foo = 1
+    except AttributeError as error:
+      self.fail('Adding an attribute after assigning tuple exports failed: %s' %
+                error)
+
+    self.assertEqual(wrapped_module.foo, 1)
+    self.assertEqual(list(wrapped_module.__all__), ['foo'])
+    self.assertIs(wrapped_module.__all__, module.__all__)
+
+  def testListExportsPreserveIdentityThroughMutations(self):
+    module = MockModule('test')
+    module.foo = 1
+    exports = ['foo']
+    module.__all__ = exports
+    wrapped_module = module_wrapper.TFModuleWrapper(
+        module, 'test', deprecation=False)
+    self.assertIs(wrapped_module.__all__, exports)
+
+    wrapped_module.bar = 2
+    self.assertEqual(exports, ['foo', 'bar'])
+    self.assertEqual(wrapped_module.foo, 1)
+    del wrapped_module.foo
+
+    self.assertEqual(exports, ['bar'])
+    self.assertFalse(hasattr(wrapped_module, 'foo'))
+    self.assertIs(wrapped_module.__all__, exports)
+    self.assertIs(module.__all__, exports)
+
+  def testEmptyListExportsPreserveIdentityThroughMutations(self):
+    module = MockModule('test')
+    exports = []
+    module.__all__ = exports
+    wrapped_module = module_wrapper.TFModuleWrapper(
+        module, 'test', deprecation=False)
+
+    wrapped_module.foo = 1
+    self.assertEqual(exports, ['foo'])
+    self.assertEqual(wrapped_module.foo, 1)
+    del wrapped_module.foo
+
+    self.assertEqual(exports, [])
+    self.assertFalse(hasattr(wrapped_module, 'foo'))
+    self.assertIs(wrapped_module.__all__, exports)
+    self.assertIs(module.__all__, exports)
+
 
 class PickleTest(test.TestCase):
 

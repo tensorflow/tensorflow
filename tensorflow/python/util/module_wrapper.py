@@ -248,7 +248,10 @@ class TFModuleWrapper(FastModuleType):
       setattr(self._tfmw_wrapped_module, arg, val)
       self.__dict__[arg] = val
       if arg not in self.__all__ and arg != '__all__':
-        self.__all__.append(arg)
+        if isinstance(self.__all__, tuple):
+          self.__all__ += (arg,)
+        else:
+          self.__all__.append(arg)
       # Update the cache
       if self._fastdict_key_in(arg):
         self._fastdict_insert(arg, val)
@@ -272,7 +275,11 @@ class TFModuleWrapper(FastModuleType):
       delattr(self._tfmw_wrapped_module, name)
       self.__dict__.pop(name)
       if name in self.__all__:
-        self.__all__.remove(name)
+        if isinstance(self.__all__, tuple):
+          index = self.__all__.index(name)
+          self.__all__ = self.__all__[:index] + self.__all__[index + 1:]
+        else:
+          self.__all__.remove(name)
       self._fastdict_pop(name)
       # delattr(self._tfmw_wrapped_module, name)
 
