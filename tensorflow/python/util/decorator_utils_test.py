@@ -97,6 +97,64 @@ class AddNoticeToDocstringTest(test.TestCase):
     self._check("Brief (suffix)   ", expected)
     self._check("   ", "Nothing here\n\nWarning: Go away\nInstructions")
 
+  def test_notice_is_not_modified(self):
+    notice = ["Go away", "Additional guidance"]
+    doc = decorator_utils.add_notice_to_docstring(
+        doc="Brief",
+        instructions="Instructions",
+        no_doc_str="Nothing here",
+        suffix_str="(suffix)",
+        notice=notice)
+
+    self.assertEqual(notice, ["Go away", "Additional guidance"])
+    self.assertEqual(
+        doc, "Brief (suffix)\n\nWarning: Go away\nAdditional guidance\n"
+        "Instructions")
+
+  def test_notice_can_be_reused_for_docstrings(self):
+    notice = ["Go away"]
+    first = decorator_utils.add_notice_to_docstring(
+        doc="First",
+        instructions="Instructions",
+        no_doc_str="Nothing here",
+        suffix_str="(suffix)",
+        notice=notice)
+    second = decorator_utils.add_notice_to_docstring(
+        doc="Second",
+        instructions="Instructions",
+        no_doc_str="Nothing here",
+        suffix_str="(suffix)",
+        notice=notice)
+
+    self.assertEqual(
+        first, "First (suffix)\n\nWarning: Go away\nInstructions")
+    self.assertEqual(
+        second, "Second (suffix)\n\nWarning: Go away\nInstructions")
+
+  def test_reused_notice_can_have_a_different_type(self):
+    notice = ["Go away", "Additional guidance"]
+    warning = decorator_utils.add_notice_to_docstring(
+        doc="First",
+        instructions="Instructions",
+        no_doc_str="Nothing here",
+        suffix_str="(suffix)",
+        notice=notice,
+        notice_type="Warning")
+    deprecated = decorator_utils.add_notice_to_docstring(
+        doc="Second",
+        instructions="Instructions",
+        no_doc_str="Nothing here",
+        suffix_str="(suffix)",
+        notice=notice,
+        notice_type="Deprecated")
+
+    self.assertEqual(
+        warning, "First (suffix)\n\nWarning: Go away\nAdditional guidance\n"
+        "Instructions")
+    self.assertEqual(
+        deprecated, "Second (suffix)\n\nDeprecated: Go away\n"
+        "Additional guidance\nInstructions")
+
 
 class ValidateCallableTest(test.TestCase):
 

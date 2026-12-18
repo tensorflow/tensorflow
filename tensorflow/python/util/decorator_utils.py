@@ -110,7 +110,7 @@ def add_notice_to_docstring(doc,
   if not notice:
     raise ValueError('The `notice` arg must not be empty.')
 
-  notice[0] = f'{notice_type}: {notice[0]}'
+  notice = [f'{notice_type}: {notice[0]}'] + notice[1:]
   notice = [''] + notice + ([instructions] if instructions else [])
 
   if len(lines) > 1:
