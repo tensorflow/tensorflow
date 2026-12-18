@@ -302,8 +302,7 @@ auto BlasLt::MatmulPlan::GetAlgorithms(size_t max_algorithm_count,
     SE_CUBLAS_RETURN_IF_ERROR(cublasLtMatmulPreferenceCreate(&cu_preference));
     // Wrap cublas handle immediately, so it is cleaned up if an error occurs.
     // Wrap hipblas handle immediately, so it is cleaned up if an error occurs.
-    Owned<cublasLtMatmulPreference_t> preference(
-        cu_preference, cublasLtMatmulPreferenceDestroy);
+    Owned<cublasLtMatmulPreference_t> preference(cu_preference);
 
     ABSL_RETURN_IF_ERROR(SetAttr<uint64_t>(cu_preference,
                                       CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,

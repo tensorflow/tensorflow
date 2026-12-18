@@ -43,9 +43,21 @@ namespace stream_executor {
 namespace cuda {
 
 class BlasLt : public gpu::BlasLt {
+  struct HandleDeleter {
+    void operator()(cublasLtHandle_t handle) const { cublasLtDestroy(handle); }
+    void operator()(cublasLtMatrixLayout_t handle) const {
+      cublasLtMatrixLayoutDestroy(handle);
+    }
+    void operator()(cublasLtMatmulDesc_t handle) const {
+      cublasLtMatmulDescDestroy(handle);
+    }
+    void operator()(cublasLtMatmulPreference_t handle) const {
+      cublasLtMatmulPreferenceDestroy(handle);
+    }
+  };
+
   template <typename T>
-  using Owned =
-      std::unique_ptr<std::remove_pointer_t<T>, cublasStatus_t (*)(T)>;
+  using Owned = std::unique_ptr<std::remove_pointer_t<T>, HandleDeleter>;
 
  public:
   struct MatrixLayout {
@@ -60,8 +72,7 @@ class BlasLt : public gpu::BlasLt {
     cublasLtMatrixLayout_t get() const { return handle_.get(); }
 
    private:
-    explicit MatrixLayout(cublasLtMatrixLayout_t handle)
-        : handle_(handle, cublasLtMatrixLayoutDestroy) {}
+    explicit MatrixLayout(cublasLtMatrixLayout_t handle) : handle_(handle) {}
 
     Owned<cublasLtMatrixLayout_t> handle_;
   };
@@ -81,8 +92,7 @@ class BlasLt : public gpu::BlasLt {
     cublasLtMatmulDesc_t get() const { return handle_.get(); }
 
    private:
-    explicit MatmulDesc(cublasLtMatmulDesc_t handle)
-        : handle_(handle, cublasLtMatmulDescDestroy) {}
+    explicit MatmulDesc(cublasLtMatmulDesc_t handle) : handle_(handle) {}
 
     Owned<cublasLtMatmulDesc_t> handle_;
   };
@@ -149,8 +159,7 @@ class BlasLt : public gpu::BlasLt {
     size_t workspace_size_ = 0;
   };  // class MatmulPlan
 
-  explicit BlasLt(StreamExecutor* executor)
-      : executor_(executor), handle_(nullptr, cublasLtDestroy) {}
+  explicit BlasLt(StreamExecutor* executor) : executor_(executor) {}
 
   absl::Status Init() override;
 
