@@ -23,6 +23,7 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/time/time.h"
+#include "third_party/protobuf/descriptor.h"
 #include "xla/tsl/util/tfevent.pb.h"
 #include "xla/tsl/util/tfevents_writer.h"
 #include "tensorflow/core/framework/summary.pb.h"
