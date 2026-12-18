@@ -220,7 +220,48 @@ objc_library(
     hdrs = ["metal_device.h"],
     copts = DEFAULT_COPTS,
     sdk_frameworks = ["Metal"],
-    deps = ["//tensorflow/lite/delegates/gpu/common:gpu_info"],
+    deps = [
+        "//tensorflow/lite/delegates/gpu/common:gpu_info",
+        "@com_google_absl//absl/strings",
+    ],
+)
+
+objc_library(
+    name = "metal_device_test_lib",
+    testonly = 1,
+    srcs = ["metal_device_test.mm"],
+    copts = DEFAULT_COPTS,
+    sdk_frameworks = [
+        "Metal",
+        "XCTest",
+    ],
+    tags = ["manual"],
+    deps = [
+        ":metal_device",
+        ":metal_spatial_tensor",
+        "//tensorflow/lite/delegates/gpu/common:gpu_info",
+        "//tensorflow/lite/delegates/gpu/common/task:tensor_desc",
+    ],
+)
+
+ios_unit_test(
+    name = "metal_device_test",
+    size = "small",
+    timeout = "moderate",
+    testonly = 1,
+    minimum_os_version = "15.0",
+    runner = tflite_ios_lab_runner("IOS_LATEST"),
+    tags = [
+        "apple",
+        "manual",
+        "noasan",
+        "nomsan",
+        "notap",
+        "notsan",
+        "tflite_mobile_test_jet",
+        "tflite_not_portable_android",
+    ],
+    deps = [":metal_device_test_lib"],
 )
 
 objc_library(

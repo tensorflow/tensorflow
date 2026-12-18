@@ -53,6 +53,63 @@ TEST(AppleInfoTest, DetectsA19AndA20ProFamilyAndComputeUnits) {
   EXPECT_EQ(a20_pro.GetComputeUnitsCount(), 7);
 }
 
+TEST(AppleInfoTest, DefaultsUnrecognizedAppleGpusToApple1) {
+  const GpuInfo default_info{};
+  EXPECT_EQ(default_info.apple_info.gpu_type, AppleGpu::kUnknown);
+  EXPECT_EQ(default_info.apple_info.gpu_family, AppleInfo::Family::kApple1);
+
+  EXPECT_EQ(GetAppleInfo("Apple A7 GPU").gpu_family,
+            AppleInfo::Family::kApple1);
+  EXPECT_EQ(GetAppleInfo("Apple A8 GPU").gpu_family,
+            AppleInfo::Family::kApple2);
+  EXPECT_EQ(GetAppleInfo("Apple A8X GPU").gpu_type, AppleGpu::kA8X);
+  EXPECT_EQ(GetAppleInfo("Apple M4 Pro").gpu_family,
+            AppleInfo::Family::kApple9);
+
+  for (const std::string& description :
+       {"Apple A20 GPU", "Apple A21 Pro GPU", "Apple A70 GPU", "Apple M5 Max",
+        "Apple M10", "Apple M10 Pro"}) {
+    const AppleInfo info = GetAppleInfo(description);
+    EXPECT_EQ(info.gpu_type, AppleGpu::kUnknown) << description;
+    EXPECT_EQ(info.gpu_family, AppleInfo::Family::kApple1) << description;
+    EXPECT_TRUE(info.IsLocalMemoryPreferredOverGlobal()) << description;
+    EXPECT_FALSE(info.IsRoundToNearestSupported()) << description;
+    EXPECT_FALSE(info.IsSIMDMatMulSupported()) << description;
+  }
+}
+
+TEST(GpuInfoTest, SupportsMetalBufferBackedTexture2d) {
+  auto make_metal_info = [](const std::string& description) {
+    GpuInfo gpu_info;
+    GetGpuInfoFromDeviceDescription(description, GpuApi::kMetal, &gpu_info);
+    return gpu_info;
+  };
+
+  EXPECT_TRUE(make_metal_info("Apple A20 Pro GPU")
+                  .SupportsMetalBufferBackedTexture2d());
+  EXPECT_FALSE(make_metal_info("Apple Unlisted GPU")
+                   .SupportsMetalBufferBackedTexture2d());
+  GpuInfo unlisted_resolved = make_metal_info("Apple Unlisted GPU");
+  unlisted_resolved.apple_info.gpu_family = AppleInfo::Family::kApple9;
+  EXPECT_TRUE(unlisted_resolved.SupportsMetalBufferBackedTexture2d());
+  EXPECT_FALSE(
+      make_metal_info("Apple A7 GPU").SupportsMetalBufferBackedTexture2d());
+
+  GpuInfo simulator = make_metal_info("Apple iOS simulator GPU");
+  simulator.apple_info.gpu_family = AppleInfo::Family::kApple9;
+  simulator.metal_info.is_simulator = true;
+  EXPECT_FALSE(simulator.SupportsMetalBufferBackedTexture2d());
+
+  GpuInfo paravirtual = make_metal_info("Apple Paravirtual device 1");
+  paravirtual.apple_info.gpu_family = AppleInfo::Family::kApple9;
+  paravirtual.metal_info.is_paravirtual = true;
+  EXPECT_FALSE(paravirtual.SupportsMetalBufferBackedTexture2d());
+
+  GpuInfo opencl;
+  GetGpuInfoFromDeviceDescription("Apple M4 Pro", GpuApi::kOpenCl, &opencl);
+  EXPECT_FALSE(opencl.SupportsMetalBufferBackedTexture2d());
+}
+
 }  // namespace
 }  // namespace gpu
 }  // namespace tflite
