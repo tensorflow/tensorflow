@@ -56,6 +56,7 @@ limitations under the License.
 #include "xla/tools/gpu_cost_model_eval/config_estimates.pb.h"
 #include "xla/tsl/platform/env.h"
 #include "xla/tsl/util/proto/proto_utils.h"
+#include "xla/xla.pb.h"
 #include "tsl/platform/protobuf.h"
 
 namespace xla::gpu {
