@@ -179,37 +179,59 @@ HloInstruction* FlattenIndices(
       flattened_indices));
 }
 
-// Computation for sorting the scalar scatter indices and updates together
+// Comparator for sorting flattened scatter indices alongside either the updates
+// (scalar indices) or the index permutation (non-scalar indices).
 static HloComputation* SortingComparison(HloModule* module,
                                          const PrimitiveType indices_type,
-                                         const PrimitiveType updates_type,
+                                         const PrimitiveType value_type,
                                          int64_t num_updates,
                                          bool has_scalar_indices) {
   Shape key_shape = ShapeUtil::MakeShape(indices_type, {});
-  Shape update_shape = ShapeUtil::MakeShape(updates_type, {});
+  Shape value_shape = ShapeUtil::MakeShape(value_type, {});
   HloComputation::Builder builder("sorting_computation");
   auto param0 = builder.AddInstruction(
       HloInstruction::CreateParameter(0, key_shape, "lhs_key"));
   auto param1 = builder.AddInstruction(
       HloInstruction::CreateParameter(1, key_shape, "rhs_key"));
-  int param_count = 2;
-  for (int i = 0; i < num_updates; ++i) {
-    builder.AddInstruction(HloInstruction::CreateParameter(
-        param_count, update_shape, absl::StrFormat("lhs_update_%d", i)));
-    builder.AddInstruction(HloInstruction::CreateParameter(
-        param_count + 1, update_shape, absl::StrFormat("rhs_update_%d", i)));
-    param_count += 2;
-  }
-  if (!has_scalar_indices) {
-    builder.AddInstruction(HloInstruction::CreateParameter(
-        param_count, key_shape, "lhs_permutation"));
-    builder.AddInstruction(HloInstruction::CreateParameter(
-        param_count + 1, key_shape, "rhs_permutation"));
+  if (has_scalar_indices) {
+    int param_count = 2;
+    for (int i = 0; i < num_updates; ++i) {
+      builder.AddInstruction(HloInstruction::CreateParameter(
+          param_count, value_shape, absl::StrFormat("lhs_update_%d", i)));
+      builder.AddInstruction(HloInstruction::CreateParameter(
+          param_count + 1, value_shape, absl::StrFormat("rhs_update_%d", i)));
+      param_count += 2;
+    }
+  } else {
+    builder.AddInstruction(
+        HloInstruction::CreateParameter(2, value_shape, "lhs_permutation"));
+    builder.AddInstruction(
+        HloInstruction::CreateParameter(3, value_shape, "rhs_permutation"));
   }
   builder.AddInstruction(
       HloInstruction::CreateCompare(ShapeUtil::MakeShape(PRED, {}), param0,
                                     param1, ComparisonDirection::kLt));
   return module->AddEmbeddedComputation(builder.Build());
+}
+
+// Gathers dimension-0 slices of `operand` indexed by `{N, 1}` `indices`.
+static HloInstruction* GatherAlongFirstDim(HloComputation* parent,
+                                           HloInstruction* operand,
+                                           HloInstruction* indices) {
+  const Shape& operand_shape = operand->shape();
+  const int64_t rank = operand_shape.dimensions().size();
+  GatherDimensionNumbers dim_numbers;
+  dim_numbers.add_start_index_map(0);
+  dim_numbers.add_collapsed_slice_dims(0);
+  dim_numbers.set_index_vector_dim(1);
+  std::vector<int64_t> slice_sizes = {1};
+  for (int64_t dim = 1; dim < rank; ++dim) {
+    dim_numbers.add_offset_dims(dim);
+    slice_sizes.push_back(operand_shape.dimensions(dim));
+  }
+  return parent->AddInstruction(HloInstruction::CreateGather(
+      operand_shape, operand, indices, dim_numbers, slice_sizes,
+      /*indices_are_sorted=*/false));
 }
 
 static std::vector<HloInstruction*> SortIndicesAndUpdates(
@@ -228,10 +250,12 @@ static std::vector<HloInstruction*> SortIndicesAndUpdates(
       FlattenIndices(scatter->parent(), scatter_indices, operand_dims,
                      scatter_dims_to_operand_dims);
 
-  // Create the shape for a single index tuple
-  // Create [0...num_indices] tensor for permutation in sorting
+  // Use S64 when expanded updates exceed INT32_MAX so the permutation iota does
+  // not wrap in S32.
+  const PrimitiveType permutation_type =
+      IsInt32(num_indices) ? indices_shape.element_type() : S64;
   auto indices_permutation = parent->AddInstruction(HloInstruction::CreateIota(
-      ShapeUtil::MakeShape(indices_shape.element_type(), {num_indices}), 0));
+      ShapeUtil::MakeShape(permutation_type, {num_indices}), 0));
 
   std::vector<int64_t> single_update_dimensions(updates_dims.begin() + 1,
                                                 updates_dims.end());
@@ -243,18 +267,19 @@ static std::vector<HloInstruction*> SortIndicesAndUpdates(
       ShapeUtil::MakeShape(indices_shape.element_type(), {num_indices});
   auto* comparison = SortingComparison(
       scatter->GetModule(), indices_shape.element_type(),
-      updates_shape.element_type(), scatter_updates.size(), has_scalar_indices);
+      has_scalar_indices ? updates_shape.element_type() : permutation_type,
+      scatter_updates.size(), has_scalar_indices);
 
-  // The sorting operation contains the scalar indices and the updates, and if
-  // the scatter indices were not scalar, the sorting operation will also
-  // contain the indices permutation
+  // For non-scalar indices, sort only keys and the permutation so SortRewriter
+  // can lower the 2-operand sort to CUB radix sort, then gather the updates.
   std::vector<HloInstruction*> sort_operands = {scalar_indices};
   std::vector<Shape> sort_shapes = {scalar_index_shape};
-  for (auto update : scatter_updates) {
-    sort_operands.push_back(update);
-    sort_shapes.push_back(update->shape());
-  }
-  if (!has_scalar_indices) {
+  if (has_scalar_indices) {
+    for (HloInstruction* update : scatter_updates) {
+      sort_operands.push_back(update);
+      sort_shapes.push_back(update->shape());
+    }
+  } else {
     sort_operands.push_back(indices_permutation);
     sort_shapes.push_back(indices_permutation->shape());
   }
@@ -266,43 +291,29 @@ static std::vector<HloInstruction*> SortIndicesAndUpdates(
       parent->AddInstruction(HloInstruction::CreateGetTupleElement(
           scalar_indices->shape(), sorting, 0));
 
-  std::vector<HloInstruction*> sorted_updates(scatter_updates.size());
-  for (int i = 0; i < scatter_updates.size(); i++) {
-    sorted_updates[i] =
-        parent->AddInstruction(HloInstruction::CreateGetTupleElement(
-            scatter_updates[i]->shape(), sorting, i + 1));
-  }
   std::vector<HloInstruction*> sorted_tensors = {sorted_scalar_indices};
-  sorted_tensors.insert(sorted_tensors.end(), sorted_updates.begin(),
-                        sorted_updates.end());
   if (has_scalar_indices) {
+    for (int i = 0; i < scatter_updates.size(); ++i) {
+      sorted_tensors.push_back(
+          parent->AddInstruction(HloInstruction::CreateGetTupleElement(
+              scatter_updates[i]->shape(), sorting, i + 1)));
+    }
     return sorted_tensors;
   }
-  // When the scatter indices were not scalar, need to return the sorted scatter
-  // indices
+
   auto* sorted_indices_arg =
       parent->AddInstruction(HloInstruction::CreateGetTupleElement(
-          indices_permutation->shape(), sorting, sorted_tensors.size()));
+          indices_permutation->shape(), sorting, 1));
   sorted_indices_arg = parent->AddInstruction(HloInstruction::CreateReshape(
       ShapeUtil::MakeShape(sorted_indices_arg->shape().element_type(),
                            {num_indices, 1}),
       sorted_indices_arg));
-  // Use gather of sorted_indices_arg to get the sorted original indices
-  GatherDimensionNumbers gather_dim_numbers;
-  gather_dim_numbers.add_offset_dims(
-      1);  // Preserving the inner dimension (columns)
-  gather_dim_numbers.add_start_index_map(
-      0);  // Mapping start_indices to the first dimension of the operand
-  gather_dim_numbers.add_collapsed_slice_dims(0);
-  gather_dim_numbers.set_index_vector_dim(1);
-  std::vector<int64_t> slice_sizes = {1,
-                                      scatter_indices->shape().dimensions(1)};
-  auto* sorted_expanded_indices =
-      parent->AddInstruction(HloInstruction::CreateGather(
-          scatter_indices->shape(), scatter_indices, sorted_indices_arg,
-          gather_dim_numbers, slice_sizes,
-          /*indices_are_sorted=*/true));
-  sorted_tensors.push_back(sorted_expanded_indices);
+  for (HloInstruction* update : scatter_updates) {
+    sorted_tensors.push_back(
+        GatherAlongFirstDim(parent, update, sorted_indices_arg));
+  }
+  sorted_tensors.push_back(
+      GatherAlongFirstDim(parent, scatter_indices, sorted_indices_arg));
   return sorted_tensors;
 }
 

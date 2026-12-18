@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/backends/gpu/hlo/transforms/scatter_determinism_expander.h"
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <utility>
@@ -1353,6 +1354,111 @@ TEST_F(ScatterDeterminismExpanderTest,
   ScatterDeterminismExpander pass;
   ASSERT_OK_AND_ASSIGN(bool changed, RunHloPass(&pass, module.get()));
   EXPECT_TRUE(changed);
+}
+
+std::string TwoOperandSortPattern(absl::string_view index_type,
+                                  absl::string_view permutation_type,
+                                  int64_t num_elements) {
+  constexpr absl::string_view kPatternTemplate = R"hlo(
+    CHECK: %sorting_computation ([[LHS:[^:, ]+]]: $0[], [[RHS:[^:, ]+]]: $0[], {{[^:, ]+}}: $1[], {{[^:, ]+}}: $1[]) -> pred[] {
+    CHECK:   ROOT {{.*}} = pred[] compare(%[[LHS]], %[[RHS]]), direction=LT
+    CHECK: ENTRY %main
+    CHECK:   %[[IOTA:.*]] = $1[$2]{0} iota(), iota_dimension=0
+    CHECK:   %[[SORT:.*]] = ($0[$2]{0}, $1[$2]{0}) sort(%{{.*}}, %[[IOTA]]), dimensions={0}, to_apply=%sorting_computation
+    CHECK:   %[[PERM_1D:.*]] = $1[$2]{0} get-tuple-element(%[[SORT]]), index=1
+    CHECK:   %[[PERM_2D:.*]] = $1[$2,1]{1,0} reshape(%[[PERM_1D]])
+    CHECK-DAG: %{{.*}} = f16[$2]{0} gather(%{{.*}}, %[[PERM_2D]]), offset_dims={}, collapsed_slice_dims={0}, start_index_map={0}, index_vector_dim=1, slice_sizes={1}{{$$}}
+    CHECK-DAG: %{{.*}} = $0[$2,2]{1,0} gather(%{{.*}}, %[[PERM_2D]]), offset_dims={1}, collapsed_slice_dims={0}, start_index_map={0}, index_vector_dim=1, slice_sizes={1,2}{{$$}}
+  )hlo";
+  return absl::Substitute(kPatternTemplate, index_type, permutation_type,
+                          num_elements);
+}
+
+TEST_P(ScatterDeterminismExpanderTest,
+       NonScalarIndexUsesTwoOperandSortAndGathersUpdates) {
+  constexpr absl::string_view kModuleTemplate = R"hlo(
+    HloModule non_scalar_index_scatter
+
+    overwrite {
+      lhs = f16[] parameter(0)
+      ROOT rhs = f16[] parameter(1)
+    }
+
+    ENTRY main {
+      operand = f16[2,4] parameter(0)
+      indices = $0[5,2] parameter(1)
+      updates = f16[5] parameter(2)
+      ROOT scatter = f16[2,4] scatter(operand, indices, updates),
+        update_window_dims={},
+        inserted_window_dims={0,1},
+        scatter_dims_to_operand_dims={0,1},
+        index_vector_dim=1,
+        to_apply=overwrite
+    }
+  )hlo";
+
+  const std::string index_type =
+      primitive_util::LowercasePrimitiveTypeName(GetParam());
+  RunAndFilecheckHloRewrite(absl::Substitute(kModuleTemplate, index_type),
+                            ScatterDeterminismExpander(),
+                            TwoOperandSortPattern(index_type, index_type, 5));
+}
+
+TEST_P(ScatterDeterminismExpanderTest,
+       NonScalarUpdateUsesTwoOperandSortAndGathersUpdates) {
+  constexpr absl::string_view kModuleTemplate = R"hlo(
+    HloModule non_scalar_update_scatter
+
+    overwrite {
+      lhs = f16[] parameter(0)
+      ROOT rhs = f16[] parameter(1)
+    }
+
+    ENTRY main {
+      operand = f16[2,3] parameter(0)
+      indices = $0[2,1] parameter(1)
+      updates = f16[2,3] parameter(2)
+      ROOT scatter = f16[2,3] scatter(operand, indices, updates),
+        update_window_dims={1},
+        inserted_window_dims={0},
+        scatter_dims_to_operand_dims={0},
+        index_vector_dim=1,
+        to_apply=overwrite
+    }
+  )hlo";
+
+  const std::string index_type =
+      primitive_util::LowercasePrimitiveTypeName(GetParam());
+  RunAndFilecheckHloRewrite(absl::Substitute(kModuleTemplate, index_type),
+                            ScatterDeterminismExpander(),
+                            TwoOperandSortPattern(index_type, index_type, 6));
+}
+
+TEST_F(ScatterDeterminismExpanderTest,
+       ExpandedS32UpdatesExceedingInt32UseS64Permutation) {
+  constexpr absl::string_view kModuleStr = R"hlo(
+    HloModule large_expanded_scatter
+
+    overwrite {
+      lhs = f16[] parameter(0)
+      ROOT rhs = f16[] parameter(1)
+    }
+
+    ENTRY main {
+      operand = f16[1,2] parameter(0)
+      indices = s32[1073741825,1] parameter(1)
+      updates = f16[1073741825,2] parameter(2)
+      ROOT scatter = f16[1,2] scatter(operand, indices, updates),
+        update_window_dims={1},
+        inserted_window_dims={0},
+        scatter_dims_to_operand_dims={0},
+        index_vector_dim=1,
+        to_apply=overwrite
+    }
+  )hlo";
+
+  RunAndFilecheckHloRewrite(kModuleStr, ScatterDeterminismExpander(),
+                            TwoOperandSortPattern("s32", "s64", 2147483650));
 }
 
 INSTANTIATE_TEST_SUITE_P(ScatterDeterminismExpanderTestSuite,
