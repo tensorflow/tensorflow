@@ -77,6 +77,14 @@ absl::Status FractionalPoolShapeFn(InferenceContext* c) {
   return absl::OkStatus();
 }
 
+absl::Status CheckMaxPoolVectCDim(InferenceContext* c) {
+  if (c->Rank(c->input(0)) == 5) {
+    DimensionHandle unused;
+    TF_RETURN_IF_ERROR(c->WithValue(c->Dim(c->input(0), 4), 4, &unused));
+  }
+  return absl::OkStatus();
+}
+
 }  // namespace
 
 // --------------------------------------------------------------------------
@@ -932,7 +940,10 @@ REGISTER_OP("MaxPool")
     .Attr("data_format: {'NHWC', 'NCHW', 'NCHW_VECT_C'} = 'NHWC'")
     .Input("input: T")
     .Output("output: T")
-    .SetShapeFn(shape_inference::MaxPoolShapeWithExplicitPadding);
+    .SetShapeFn([](InferenceContext* c) {
+      TF_RETURN_IF_ERROR(shape_inference::MaxPoolShapeWithExplicitPadding(c));
+      return CheckMaxPoolVectCDim(c);
+    });
 
 REGISTER_OP("MaxPoolV2")
     .Attr(
@@ -946,7 +957,7 @@ REGISTER_OP("MaxPoolV2")
     .Output("output: T")
     .SetShapeFn([](InferenceContext* c) {
       TF_RETURN_IF_ERROR(shape_inference::MaxPoolV2Shape(c, 3));
-      return absl::OkStatus();
+      return CheckMaxPoolVectCDim(c);
     });
 
 REGISTER_OP("MaxPoolGrad")

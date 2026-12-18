@@ -13,11 +13,15 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include <cstdint>
+
 #include "tensorflow/core/framework/fake_input.h"
 #include "tensorflow/core/framework/node_def_builder.h"
 #include "tensorflow/core/framework/op.h"
 #include "tensorflow/core/framework/shape_inference_testutil.h"
+#include "tensorflow/core/framework/tensor.h"
 #include "tensorflow/core/framework/tensor_testutil.h"
+#include "tensorflow/core/framework/types.pb.h"
 #include "tensorflow/core/lib/core/status_test_util.h"
 #include "tensorflow/core/platform/test.h"
 
@@ -573,6 +577,38 @@ TEST(NNOpsTest, FractionalAvgPoolGrad) {
   Tensor shape_t = test::AsTensor<int32_t>(shape);
   op.input_tensors[0] = &shape_t;
   INFER_OK(op, "[5];?;?;?", "[1,2,3,4]");
+}
+
+TEST(NNOpsTest, MaxPoolNchwVectC_ShapeFn) {
+  ShapeInferenceTestOp op("MaxPool");
+  TF_ASSERT_OK(NodeDefBuilder("test", "MaxPool")
+                   .Input("input", 0, DT_QINT8)
+                   .Attr("strides", {1, 1, 1, 1})
+                   .Attr("ksize", {1, 1, 2, 2})
+                   .Attr("padding", "VALID")
+                   .Attr("data_format", "NCHW_VECT_C")
+                   .Finalize(&op.node_def));
+  INFER_OK(op, "[1,2,2,2,4]", "[d0_0,2,1,1,4]");
+  INFER_ERROR("Dimension must be 4 but is 32", op, "[1,2,2,2,32]");
+}
+
+TEST(NNOpsTest, MaxPoolV2NchwVectC_ShapeFn) {
+  ShapeInferenceTestOp op("MaxPoolV2");
+  TF_ASSERT_OK(NodeDefBuilder("test", "MaxPoolV2")
+                   .Input("input", 0, DT_QINT8)
+                   .Input("ksize", 1, DT_INT32)
+                   .Input("strides", 2, DT_INT32)
+                   .Attr("padding", "VALID")
+                   .Attr("data_format", "NCHW_VECT_C")
+                   .Finalize(&op.node_def));
+  Tensor ksize = test::AsTensor<int32_t>({1, 1, 2, 2});
+  Tensor stride = test::AsTensor<int32_t>({1, 1, 1, 1});
+  op.input_tensors = {nullptr, &ksize, &stride};
+  INFER_OK(op, "[1,2,2,2,4];[4];[4]", "[d0_0,2,1,1,4]");
+  INFER_ERROR("Dimension must be 4 but is 32", op, "[1,2,2,2,32];[4];[4]");
+  op.input_tensors = {nullptr, nullptr, nullptr};
+  INFER_OK(op, "[1,2,2,2,4];[4];[4]", "?");
+  INFER_ERROR("Dimension must be 4 but is 32", op, "[1,2,2,2,32];[4];[4]");
 }
 
 }  // end namespace tensorflow
