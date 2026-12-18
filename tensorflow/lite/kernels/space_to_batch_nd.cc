@@ -22,6 +22,7 @@ limitations under the License.
 #include "tensorflow/lite/kernels/internal/tensor_ctypes.h"
 #include "tensorflow/lite/kernels/internal/types.h"
 #include "tensorflow/lite/kernels/kernel_util.h"
+#include "tensorflow/lite/util.h"
 
 namespace tflite {
 namespace ops {
@@ -73,19 +74,41 @@ TfLiteStatus ResizeOutputTensor(TfLiteContext* context,
 
   TfLiteIntArray* output_size = TfLiteIntArrayCopy(input_size);
 
+  // input dimensions, block_shape and paddings are model-controlled values:
+  // constant tensor payloads are not constrained by the TFLite verifier. The
+  // core TensorFlow SpaceToBatchND op rejects negative paddings and
+  // non-positive block_shape and checks the block_shape product for overflow,
+  // so mirror those checks here and use overflow-checked arithmetic for the
+  // output shape before it reaches the kernels below.
+  TF_LITE_ENSURE_MSG(context, input_size->data[0] >= 0,
+                     "SpaceToBatchND input batch dimension must be "
+                     "non-negative.");
+  CheckedInt<int> output_batch_size(input_size->data[0]);
+
   // Ensures the input height and width (with padding) is a multiple of block
   // shape height and width.
-  int output_batch_size = input_size->data[0];
   for (int dim = 0; dim < spatial_dims_num; ++dim) {
-    int final_dim_size = (input_size->data[dim + 1] + paddings_data[dim * 2] +
-                          paddings_data[dim * 2 + 1]);
-    TF_LITE_ENSURE(context, block_shape[dim] != 0);
-    TF_LITE_ENSURE_EQ(context, final_dim_size % block_shape[dim], 0);
-    output_size->data[dim + 1] = final_dim_size / block_shape[dim];
+    const int input_dim_size = input_size->data[dim + 1];
+    TF_LITE_ENSURE_MSG(context, input_dim_size >= 0,
+                       "SpaceToBatchND input dimensions must be non-negative.");
+    TF_LITE_ENSURE_MSG(context, block_shape[dim] > 0,
+                       "SpaceToBatchND block_shape must be positive.");
+    TF_LITE_ENSURE_MSG(context, paddings_data[dim * 2] >= 0 &&
+                                    paddings_data[dim * 2 + 1] >= 0,
+                       "SpaceToBatchND paddings must be non-negative.");
+    const CheckedInt<int> final_dim_size =
+        CheckedInt<int>(input_dim_size) + paddings_data[dim * 2] +
+        paddings_data[dim * 2 + 1];
+    TF_LITE_ENSURE_MSG(context, final_dim_size.Status() == kTfLiteOk,
+                       "SpaceToBatchND padded dimension overflowed.");
+    TF_LITE_ENSURE_EQ(context, final_dim_size.Value() % block_shape[dim], 0);
+    output_size->data[dim + 1] = final_dim_size.Value() / block_shape[dim];
     output_batch_size *= block_shape[dim];
+    TF_LITE_ENSURE_MSG(context, output_batch_size.Status() == kTfLiteOk,
+                       "SpaceToBatchND output batch dimension overflowed.");
   }
 
-  output_size->data[0] = output_batch_size;
+  output_size->data[0] = output_batch_size.Value();
   output_size->data[input_size->size - 1] =
       input_size->data[input_size->size - 1];
 

@@ -235,6 +235,32 @@ TEST(BatchToSpaceNDOpTest, InvalidCropsConstTest) {
                                  {0, 0, 0, -1}, {TensorType_FLOAT32}),
       "crops.i. >= 0 was not true.");
 }
+
+TEST(BatchToSpaceNDOpTest, NegativeBlockShapeConstTest) {
+  // With block_shape = {-1, -1} and large crops the unpatched kernel accepts a
+  // negative block_shape, wraps the output shape back to positive values
+  // [2, 4, 5, 1] and the optimized kernel then evaluates INT_MIN / -1 inside
+  // GetIndexRange on Invoke (undefined behavior, SIGFPE on x86). The kernel
+  // now rejects non-positive block_shape during Prepare.
+  EXPECT_DEATH(
+      {
+        BatchToSpaceNDOpConstModel m(
+            {TensorType_FLOAT32, {2, 1, 1, 1}}, {-1, -1},
+            {2147483646, 2147483645, 2147483645, 2147483645},
+            {TensorType_FLOAT32});
+        m.SetInput<float>({1, 2});
+        m.Invoke();
+      },
+      "Cannot allocate tensors");
+}
+
+TEST(BatchToSpaceNDOpTest, CropUnderflowConstTest) {
+  EXPECT_DEATH(BatchToSpaceNDOpConstModel({TensorType_FLOAT32, {4, 2, 2, 1}},
+                                          {2, 2},
+                                          {2147483646, 2147483646, 0, 0},
+                                          {TensorType_FLOAT32}),
+               "Cannot allocate tensors");
+}
 #endif
 
 TEST(BatchToSpaceNDOpTest, Simple3DConstTest) {
@@ -350,6 +376,25 @@ TEST(BatchToSpaceNDOpTest, Simple3DDynamicTestWithCropsQuantINT8) {
 
 TEST(BatchToSpaceNDOpTest, Simple3DDynamicTestWithCropsQuantINT16) {
   Simple3DDynamicTestWithCropsQuant<int16_t>();
+}
+
+TEST(BatchToSpaceNDOpTest, CropUnderflowDynamicTest) {
+  BatchToSpaceNDOpDynamicModel m({TensorType_FLOAT32, {4, 2, 2, 1}},
+                                 {TensorType_FLOAT32});
+  m.SetInput<float>({1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16});
+  m.SetBlockShape({2, 2});
+  m.SetCrops({2147483646, 2147483646, 0, 0});
+  ASSERT_NE(m.Invoke(), kTfLiteOk)
+      << "output dimension arithmetic must not overflow.";
+}
+
+TEST(BatchToSpaceNDOpTest, NegativeBlockShapeDynamicTest) {
+  BatchToSpaceNDOpDynamicModel m({TensorType_FLOAT32, {2, 1, 1, 1}},
+                                 {TensorType_FLOAT32});
+  m.SetInput<float>({1, 2});
+  m.SetBlockShape({-1, -1});
+  m.SetCrops({2147483646, 2147483645, 2147483645, 2147483645});
+  ASSERT_NE(m.Invoke(), kTfLiteOk) << "block_shape must be positive.";
 }
 
 }  // namespace
