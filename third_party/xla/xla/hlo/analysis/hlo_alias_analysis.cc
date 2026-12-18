@@ -26,6 +26,7 @@ limitations under the License.
 #include "absl/algorithm/container.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
+#include "absl/container/inlined_vector.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/memory/memory.h"
@@ -39,7 +40,6 @@ limitations under the License.
 #include "xla/comparison_util.h"
 #include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/analysis/hlo_dataflow_analysis.h"
-#include "xla/hlo/analysis/hlo_operand_index.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_input_output_alias_config.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -181,47 +181,48 @@ void ComputeConditionalAliasedValues(const HloValue& value,
   }
 }
 
-void ComputeInPlaceOperationAliasedValues(const HloValue& value,
-                                          const HloDataflowAnalysis& dataflow,
-                                          const AliasInfo* alias_info,
-                                          FlatValueSet& aliased_values) {
-  VLOG(3) << "Compute aliases for in-place operations (e.g. "
-             "kDynamicUpdateSlice and kScatter)";
-  for (const HloPosition& position : value.positions()) {
-    HloInstruction* instruction = position.instruction;
-    for (const auto& operand_and_output_index :
-         alias_info->GetInPlaceInputOutputPairs(instruction)) {
-      if (position.index == operand_and_output_index.second) {
-        const HloOperandIndex& operand_index = operand_and_output_index.first;
-        const HloValue& operand_value = dataflow.GetUniqueValueAt(
-            instruction->operand(operand_index.operand_number),
-            operand_index.operand_index);
-        VLOG(3) << " operand value " << operand_value << " aliases.";
-        aliased_values.insert(&operand_value);
-      }
-    }
-  }
+using InPlaceAliasMap =
+    absl::flat_hash_map<const HloValue*,
+                        absl::InlinedVector<const HloValue*, 2>>;
 
-  for (const HloUse& use : value.GetUses()) {
-    for (const auto& operand_and_output_index :
-         alias_info->GetInPlaceInputOutputPairs(use.instruction)) {
-      const HloOperandIndex& operand_index = operand_and_output_index.first;
-      if (use.operand_number == operand_index.operand_number &&
-          use.operand_index == operand_index.operand_index) {
-        const HloValue& use_value = dataflow.GetUniqueValueAt(
-            use.instruction, operand_and_output_index.second);
-        VLOG(3) << " use value " << use_value << " aliases.";
-        aliased_values.insert(&use_value);
+InPlaceAliasMap BuildInPlaceAliasMap(const HloDataflowAnalysis& dataflow,
+                                     const AliasInfo* alias_info) {
+  InPlaceAliasMap in_place_aliases;
+  for (const HloComputation* computation : dataflow.module().computations()) {
+    for (const HloInstruction* instruction : computation->instructions()) {
+      for (const auto& [operand_index, output_index] :
+           alias_info->GetInPlaceInputOutputPairs(instruction)) {
+        const HloInstruction* operand =
+            instruction->operand(operand_index.operand_number);
+        const HloValueSet& output_values =
+            dataflow.GetValueSet(instruction, output_index);
+        if (!output_values.values().empty()) {
+          const HloValue& operand_value =
+              dataflow.GetUniqueValueAt(operand, operand_index.operand_index);
+          for (const HloValue* output_value : output_values.values()) {
+            in_place_aliases[output_value].push_back(&operand_value);
+          }
+        }
+        const HloValueSet& operand_values =
+            dataflow.GetValueSet(operand, operand_index.operand_index);
+        if (!operand_values.values().empty()) {
+          const HloValue& use_value =
+              dataflow.GetUniqueValueAt(instruction, output_index);
+          for (const HloValue* op_value : operand_values.values()) {
+            in_place_aliases[op_value].push_back(&use_value);
+          }
+        }
       }
     }
   }
+  return in_place_aliases;
 }
 
 // Compute and return a set of values that the given value must be aliased
 // with due to HLO aliasing rules (including the value itself).
 FlatValueSet ComputeAliasedValues(const HloValue& value,
                                   const HloDataflowAnalysis& dataflow,
-                                  const AliasInfo* alias_info) {
+                                  const InPlaceAliasMap& in_place_aliases) {
   if (VLOG_IS_ON(2)) {
     for (const HloUse& use : value.GetUses()) {
       VLOG(2) << "Use of value " << value << ": " << use;
@@ -232,8 +233,9 @@ FlatValueSet ComputeAliasedValues(const HloValue& value,
   ComputeInputOutputAliasedValues(value, dataflow, aliased_values);
   ComputeWhileAliasedValues(value, dataflow, aliased_values);
   ComputeConditionalAliasedValues(value, dataflow, aliased_values);
-  ComputeInPlaceOperationAliasedValues(value, dataflow, alias_info,
-                                       aliased_values);
+  if (auto it = in_place_aliases.find(&value); it != in_place_aliases.end()) {
+    aliased_values.insert(it->second.begin(), it->second.end());
+  }
   return aliased_values;
 }
 
@@ -252,13 +254,16 @@ std::vector<HloBuffer> CreateBuffers(const HloDataflowAnalysis& dataflow,
     value_to_set[values[i]] = &buffer_values[i];
   }
 
+  const InPlaceAliasMap in_place_aliases =
+      BuildInPlaceAliasMap(dataflow, alias_info);
+
   // Merge together sets of HloValues which must be in the same HloBuffer
   // because of aliasing rules (e.g. in-place kWhile instruction).
   for (const HloValue* value : values) {
     VLOG(3) << "Merging colocated values, value: " << *value;
 
     FlatValueSet aliased_values =
-        ComputeAliasedValues(*value, dataflow, alias_info);
+        ComputeAliasedValues(*value, dataflow, in_place_aliases);
     if (aliased_values.size() < 2) {
       continue;  // Fast path.
     }

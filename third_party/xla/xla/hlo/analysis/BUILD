@@ -480,7 +480,6 @@ cc_library(
     deps = [
         ":alias_info",
         ":hlo_dataflow_analysis",
-        ":hlo_operand_index",
         "//xla:comparison_util",
         "//xla:shape_util",
         "//xla:status_macros",
@@ -495,6 +494,7 @@ cc_library(
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/container:inlined_vector",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/memory",
