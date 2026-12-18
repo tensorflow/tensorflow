@@ -833,13 +833,13 @@ class UnaryOpTest(test.TestCase):
         # Use hardcoded expected values for boundary/pole inputs to avoid
         # scipy inconsistencies (e.g., scipy returns nan for digamma(0.0) in
         # some environments). The key behaviors being tested:
-        #   x=0.0, x=-0.0 -> -inf  (pole fix: PR #111945)
+        #   x=0.0 -> -inf, x=-0.0 -> +inf  (the sign of zero picks the side)
         #   x=-1.0, x=-2.0 -> nan  (negative integer poles)
         expected = np.array([
             -0.57721566490153286,  # digamma(1.0)   = -euler_mascheroni
             -1.9635100260214238,  # digamma(0.5)
             -np.inf,  # digamma(0.0)   -> -inf (pole)
-            -np.inf,  # digamma(-0.0)  -> -inf (pole)
+            np.inf,  # digamma(-0.0)  -> +inf (limit from the left)
             np.nan,  # digamma(-1.0)  -> nan (negative integer)
             np.nan,  # digamma(-2.0)  -> nan (negative integer)
             0.7031566378415714,  # digamma(2.5)
@@ -852,8 +852,26 @@ class UnaryOpTest(test.TestCase):
               scipy_expected, y_val[regular_mask], rtol=1e-5, atol=1e-5
           )
 
+        # The GPU kernel is generated from chlo.digamma, which still returns
+        # -inf at -0.0 (openxla/stablehlo#3087), so the sign of that pole is
+        # only checked on CPU, in testDigammaSignedZero.
+        if test_util.is_gpu_available():
+          self.assertTrue(np.isinf(y_val[3]))
+          expected[3] = y_val[3]
+
         # Always check the full array including boundary/pole values.
         self.assertAllClose(expected, y_val)
+
+  def testDigammaSignedZero(self):
+    # Long enough to reach packetOp on devices with a packet digamma.
+    x = np.tile([0.0, -0.0], 16)
+    expected = np.tile([-np.inf, np.inf], 16)
+    for dtype in [np.float16, np.float32, np.float64]:
+      with self.subTest(dtype=dtype), self.cached_session():
+        with test_util.force_cpu():
+          x_tf = constant_op.constant(x.astype(dtype))
+          y_val = self.evaluate(math_ops.digamma(x_tf))
+        self.assertAllEqual(expected.astype(dtype), y_val)
 
   @test_util.run_in_graph_and_eager_modes(use_gpu=False)
   def testLogSigmoidSecondDerivativePreservesSmallValue(self):
