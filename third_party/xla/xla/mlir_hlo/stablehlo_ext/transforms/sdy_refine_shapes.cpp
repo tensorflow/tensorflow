@@ -28,6 +28,7 @@ limitations under the License.
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/TypeSwitch.h"
+#include "mlir/IR/Block.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypeInterfaces.h"
 #include "mlir/IR/BuiltinTypes.h"
@@ -218,19 +219,13 @@ bool isSafeReplicatedSharding(sdy::TensorShardingAttr sharding, Operation* op) {
          !sdy::isSingleDeviceSharding(sharding, op);
 }
 
-bool isSdyShapeCarrier(Value value) {
-  if (value.getDefiningOp<sdy::ShardingConstraintOp>()) return true;
-  if (auto blockArg = dyn_cast<BlockArgument>(value)) {
-    return isa_and_nonnull<sdy::ManualComputationOp, sdy::NamedComputationOp>(
-        blockArg.getOwner()->getParentOp());
-  }
-  return false;
-}
-
-// If `regionOp` is a `sdy.manual_computation` or `sdy.named_computation` whose
-// operand `idx` has a safely replicated `in_sharding` and matches the block
-// argument type, returns that block argument; otherwise returns null.
-BlockArgument getSafeSdyRegionBlockArg(Operation* regionOp, unsigned idx) {
+// If `regionOp` is a `sdy.manual_computation`, `sdy.named_computation`, or an
+// op recognized by `extraResolver` whose operand `idx` safely forwards a
+// replicated shape constant to a block argument, returns that block argument;
+// otherwise returns null.
+BlockArgument getSafeRegionBlockArg(
+    Operation* regionOp, unsigned idx,
+    const RegionBlockArgResolver& extraResolver) {
   if (!regionOp || regionOp->hasAttr(sdy::kBlockArgPropagationEdgesAttr)) {
     return nullptr;
   }
@@ -249,8 +244,32 @@ BlockArgument getSafeSdyRegionBlockArg(Operation* regionOp, unsigned idx) {
       BlockArgument arg = nc.getBody().getArgument(idx);
       return nc.getOperand(idx).getType() == arg.getType() ? arg : nullptr;
     }
+  } else if (extraResolver && idx < regionOp->getNumOperands() &&
+             regionOp->getNumRegions() == 1) {
+    if (BlockArgument arg = extraResolver(regionOp, idx);
+        arg && arg.getOwner()->getParentOp() == regionOp &&
+        arg.getOwner()->isEntryBlock() && arg.getArgNumber() == idx &&
+        regionOp->getOperand(idx).getType() == arg.getType()) {
+      return arg;
+    }
   }
   return nullptr;
+}
+
+bool isShapeCarrier(Value value, const RegionBlockArgResolver& extraResolver) {
+  if (value.getDefiningOp<sdy::ShardingConstraintOp>()) return true;
+  if (auto blockArg = dyn_cast<BlockArgument>(value)) {
+    Operation* parentOp = blockArg.getOwner()->getParentOp();
+    if (isa_and_nonnull<sdy::ManualComputationOp, sdy::NamedComputationOp>(
+            parentOp)) {
+      return true;
+    }
+    if (extraResolver) {
+      return getSafeRegionBlockArg(parentOp, blockArg.getArgNumber(),
+                                   extraResolver) == blockArg;
+    }
+  }
+  return false;
 }
 
 struct ResolvedShapeConstant {
@@ -259,8 +278,10 @@ struct ResolvedShapeConstant {
 };
 
 // Resolves `value` backward through safely replicated `sdy.sharding_constraint`
-// ops and SDY region block arguments to a small replicated integer constant.
-ResolvedShapeConstant resolveShapeConstant(Value value) {
+// ops and SDY/extensible region block arguments to a small replicated integer
+// constant.
+ResolvedShapeConstant resolveShapeConstant(
+    Value value, const RegionBlockArgResolver& extraResolver) {
   if (!isIntegerShapeType(value.getType())) return {};
   bool crossedRegion = false;
   while (true) {
@@ -275,7 +296,9 @@ ResolvedShapeConstant resolveShapeConstant(Value value) {
     if (auto blockArg = dyn_cast<BlockArgument>(value)) {
       Operation* parentOp = blockArg.getOwner()->getParentOp();
       unsigned idx = blockArg.getArgNumber();
-      if (!getSafeSdyRegionBlockArg(parentOp, idx)) return {};
+      if (getSafeRegionBlockArg(parentOp, idx, extraResolver) != blockArg) {
+        return {};
+      }
       value = parentOp->getOperand(idx);
       crossedRegion = true;
       continue;
@@ -377,9 +400,9 @@ bool isShapeCalculationOp(Operation* op) {
 
 // Validates that shape-calculation `op` satisfies
 // `StablehloAggressiveFolder`'s constant-folding preconditions and appends its
-// SDY shape-carrier operands to `replacements` in a single pass.
+// shape-carrier operands to `replacements` in a single pass.
 bool collectFoldableShapeReplacements(
-    Operation* op,
+    Operation* op, const RegionBlockArgResolver& extraResolver,
     SmallVectorImpl<std::pair<unsigned, ResolvedShapeConstant>>& replacements) {
   if (!isSafeReplicatedSharding(sdy::getSharding(op->getResult(0)), op)) {
     return false;
@@ -394,7 +417,8 @@ bool collectFoldableShapeReplacements(
     }
   }
   for (auto [idx, operand] : llvm::enumerate(op->getOperands())) {
-    ResolvedShapeConstant resolved = resolveShapeConstant(operand);
+    ResolvedShapeConstant resolved =
+        resolveShapeConstant(operand, extraResolver);
     if (!resolved.constOp) return false;
     if (isa<stablehlo::BroadcastInDimOp>(op) &&
         !isa<SplatElementsAttr>(resolved.constOp.getValue())) {
@@ -407,7 +431,7 @@ bool collectFoldableShapeReplacements(
         return false;
       }
     }
-    if (isSdyShapeCarrier(operand)) {
+    if (isShapeCarrier(operand, extraResolver)) {
       replacements.emplace_back(idx, resolved);
     }
   }
@@ -439,7 +463,8 @@ bool isDeadPureSubgraph(Operation* rootOp) {
 
 // Bounded forward walk checking that `root` has at least one use and every
 // live forward path terminates at a direct dynamic shape operand.
-bool onlyFeedsShapeSinks(Value root) {
+bool onlyFeedsShapeSinks(Value root,
+                         const RegionBlockArgResolver& extraResolver) {
   if (root.use_empty()) return false;
   constexpr unsigned kMaxVisitedValues = 64;
   SmallVector<Value, 8> worklist{root};
@@ -484,8 +509,8 @@ bool onlyFeedsShapeSinks(Value root) {
                  isSafeReplicatedSharding(sdy::getSharding(owner->getResult(0)),
                                           owner)) {
         nextValue = owner->getResult(0);
-      } else if (BlockArgument arg =
-                     getSafeSdyRegionBlockArg(owner, use.getOperandNumber())) {
+      } else if (BlockArgument arg = getSafeRegionBlockArg(
+                     owner, use.getOperandNumber(), extraResolver)) {
         nextValue = arg;
       }
 
@@ -505,29 +530,38 @@ bool onlyFeedsShapeSinks(Value root) {
 // `StablehloAggressiveFolder` patterns so shape consumers fold in the first
 // top-down pass without modifying data/collective uses or region operand arity.
 struct MaterializeShapeConstantsPattern : public RewritePattern {
-  explicit MaterializeShapeConstantsPattern(MLIRContext* context)
-      : RewritePattern(MatchAnyOpTypeTag(), /*benefit=*/2, context) {}
+  explicit MaterializeShapeConstantsPattern(
+      MLIRContext* context,
+      RegionBlockArgResolver extraRegionBlockArgResolver = nullptr)
+      : RewritePattern(MatchAnyOpTypeTag(), /*benefit=*/2, context),
+        extraRegionBlockArgResolver_(std::move(extraRegionBlockArgResolver)) {}
 
   LogicalResult matchAndRewrite(Operation* op,
                                 PatternRewriter& rewriter) const override {
     if (op->hasAttr(sdy::kPropagationEdgesAttr) ||
-        llvm::none_of(op->getOperands(), isSdyShapeCarrier)) {
+        llvm::none_of(op->getOperands(), [&](Value v) {
+          return isShapeCarrier(v, extraRegionBlockArgResolver_);
+        })) {
       return failure();
     }
 
     SmallVector<std::pair<unsigned, ResolvedShapeConstant>, 4> replacements;
     if (isShapeCalculationOp(op)) {
-      if (!collectFoldableShapeReplacements(op, replacements) ||
-          !onlyFeedsShapeSinks(op->getResult(0))) {
+      if (!collectFoldableShapeReplacements(op, extraRegionBlockArgResolver_,
+                                            replacements) ||
+          !onlyFeedsShapeSinks(op->getResult(0),
+                               extraRegionBlockArgResolver_)) {
         replacements.clear();
       }
     } else {
       for (OpOperand& use : op->getOpOperands()) {
         if (!isDirectDynamicShapeOperand(use) ||
-            !isSdyShapeCarrier(use.get())) {
+            !isShapeCarrier(use.get(), extraRegionBlockArgResolver_)) {
           continue;
         }
-        if (auto resolved = resolveShapeConstant(use.get()); resolved.constOp) {
+        if (auto resolved =
+                resolveShapeConstant(use.get(), extraRegionBlockArgResolver_);
+            resolved.constOp) {
           replacements.emplace_back(use.getOperandNumber(), resolved);
         }
       }
@@ -583,6 +617,9 @@ struct MaterializeShapeConstantsPattern : public RewritePattern {
     }
     return success();
   }
+
+ private:
+  RegionBlockArgResolver extraRegionBlockArgResolver_;
 };
 
 struct RefineInferTypeOpInterfacePattern
@@ -615,12 +652,15 @@ struct RefineInferTypeOpInterfacePattern
 }  // namespace
 
 /// Patterns for refining shapes of Shardy ops.
-void populateSdyShapeRefinementPatterns(MLIRContext* context,
-                                        RewritePatternSet* patterns) {
+void populateSdyShapeRefinementPatterns(
+    MLIRContext* context, RewritePatternSet* patterns,
+    RegionBlockArgResolver extraRegionBlockArgResolver) {
   patterns
       ->add<RefineManualComputationOpPattern, RefineNamedComputationOpPattern,
-            UpdateSdyRegionTypePattern, MaterializeShapeConstantsPattern,
-            RefineInferTypeOpInterfacePattern>(context);
+            UpdateSdyRegionTypePattern, RefineInferTypeOpInterfacePattern>(
+          context);
+  patterns->add<MaterializeShapeConstantsPattern>(
+      context, std::move(extraRegionBlockArgResolver));
 }
 
 }  // namespace stablehlo_ext

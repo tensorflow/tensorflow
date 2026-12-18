@@ -18,21 +18,24 @@ limitations under the License.
 
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/PatternMatch.h"
+#include "stablehlo_ext/transforms/sdy_refine_shapes.h"
 
 namespace mlir {
 namespace stablehlo_ext {
 
 // Populates extension patterns for refining shapes of StableHLO and Shardy ops
 // together with base StableHLO refinement and folding patterns.
-void populateStablehloExtRefineShapesPatterns(RewritePatternSet* patterns,
-                                              MLIRContext* context);
+void populateStablehloExtRefineShapesPatterns(
+    RewritePatternSet* patterns, MLIRContext* context,
+    RegionBlockArgResolver extraRegionBlockArgResolver = nullptr);
 
 // Populates only the StableHLO-extension and Shardy shape-refinement patterns
 // (without re-adding base StableHLO patterns or float folding), intended for
 // callers passing an `additionalPatternsFn` to
 // `stablehlo::refineEntryFunction`.
 void populateStablehloExtAdditionalRefineShapesPatterns(
-    RewritePatternSet* patterns, MLIRContext* context);
+    RewritePatternSet* patterns, MLIRContext* context,
+    RegionBlockArgResolver extraRegionBlockArgResolver = nullptr);
 
 }  // namespace stablehlo_ext
 }  // namespace mlir

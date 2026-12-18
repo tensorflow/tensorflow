@@ -16,6 +16,7 @@ limitations under the License.
 
 #include <cstdint>
 #include <functional>
+#include <utility>
 
 #include "llvm/ADT/SmallVector.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
@@ -163,18 +164,22 @@ struct StablehloRefineShapesPass
 }  // namespace
 
 void populateStablehloExtAdditionalRefineShapesPatterns(
-    RewritePatternSet *patterns, MLIRContext *context) {
+    RewritePatternSet* patterns, MLIRContext* context,
+    RegionBlockArgResolver extraRegionBlockArgResolver) {
   patterns->add<RefineDynamicReduceWindowOpPattern>(context);
   patterns->add<RefineDynamicRngBitGeneratorOpPattern>(context);
   patterns->add<RefineDynamicTopKOpPattern>(context);
-  populateSdyShapeRefinementPatterns(context, patterns);
+  populateSdyShapeRefinementPatterns(context, patterns,
+                                     std::move(extraRegionBlockArgResolver));
 }
 
-void populateStablehloExtRefineShapesPatterns(RewritePatternSet *patterns,
-                                              MLIRContext *context) {
+void populateStablehloExtRefineShapesPatterns(
+    RewritePatternSet* patterns, MLIRContext* context,
+    RegionBlockArgResolver extraRegionBlockArgResolver) {
   stablehlo::populateStablehloRefineShapesPatterns(context, patterns);
   stablehlo::populateStablehloShapeFolderPatterns(context, patterns);
-  populateStablehloExtAdditionalRefineShapesPatterns(patterns, context);
+  populateStablehloExtAdditionalRefineShapesPatterns(
+      patterns, context, std::move(extraRegionBlockArgResolver));
 }
 
 }  // namespace stablehlo_ext
