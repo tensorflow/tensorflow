@@ -1127,19 +1127,20 @@ class PriorityFusionQueue {
           "both the producer and the consumer contain a reduce");
     }
 
-    // Avoid doing fusions into the output of an "input" fusion when it would
-    // switch it to the loop emitter. This often occurs during epilog fusion for
-    // reductions, which suffer from limited emitter support.
+    // Avoid doing fusions into the output of a reduction fusion when it would
+    // switch away from the reduction emitter (e.g. to the loop or concatenate
+    // emitter, which would emit the reduction as a sequential elemental loop).
     // TODO(b/312686229): Cost model should handle this.
     const auto& analysis = fusion_analysis_cache_.Get(*producer);
     if (analysis.emitter_fusion_kind() ==
         HloFusionAnalysis::EmitterFusionKind::kReduction) {
       const auto& analysis_fused =
           fusion_analysis_cache_.Get(*producer, *consumer);
-      if (analysis_fused.emitter_fusion_kind() ==
-          HloFusionAnalysis::EmitterFusionKind::kLoop) {
+      if (analysis_fused.emitter_fusion_kind() !=
+          HloFusionAnalysis::EmitterFusionKind::kReduction) {
         return FusionDecision::Forbid(
-            "fusion into output of a reduce fusion would create a loop fusion");
+            "fusion into output of a reduce fusion would drop the reduction "
+            "emitter");
       }
     }
 

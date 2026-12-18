@@ -2843,5 +2843,83 @@ ENTRY main {
   ASSERT_TRUE(IsGenericTritonFusion(*root));
   EXPECT_EQ(root->operand(0)->opcode(), HloOpcode::kShiftRightLogical);
 }
+
+TEST_F(PriorityFusionTest, DoNotFuseReductionIntoConcatenate) {
+  constexpr absl::string_view kHloText = R"hlo(
+HloModule test_module
+
+add_f64 {
+  lhs = f64[] parameter(0)
+  rhs = f64[] parameter(1)
+  ROOT out = f64[] add(lhs, rhs)
+}
+
+ENTRY main {
+  p0 = f64[10000]{0} parameter(0)
+  zero = f64[] constant(0)
+  sum = f64[] reduce(p0, zero), dimensions={0}, to_apply=add_f64
+  sum_1d = f64[1]{0} bitcast(sum)
+  ROOT out = f64[10001]{0} concatenate(p0, sum_1d), dimensions={0}
+})hlo";
+
+  using Kind = HloFusionAnalysis::EmitterFusionKind;
+  EXPECT_THAT(RunAndGetFusionKinds(kHloText),
+              UnorderedElementsAre(Kind::kReduction, Kind::kConcatenate));
+}
+
+TEST_F(PriorityFusionTest, DoNotFuseReductionWithEpilogueIntoConcatenate) {
+  constexpr absl::string_view kHloText = R"hlo(
+HloModule test_module
+
+add_f64 {
+  lhs = f64[] parameter(0)
+  rhs = f64[] parameter(1)
+  ROOT out = f64[] add(lhs, rhs)
+}
+
+ENTRY main {
+  p0 = f64[10000]{0} parameter(0)
+  zero = f64[] constant(0)
+  sum = f64[] reduce(p0, zero), dimensions={0}, to_apply=add_f64
+  neg_sum = f64[] negate(sum)
+  sum_1d = f64[1]{0} reshape(neg_sum)
+  ROOT out = f64[10001]{0} concatenate(p0, sum_1d), dimensions={0}
+})hlo";
+
+  RunAndFilecheckHloRewrite(kHloText, std::move(priority_fusion_), R"(
+CHECK: ENTRY %main
+CHECK-DAG: %[[P0:.*]] = f64[10000]{0} parameter(0)
+CHECK: %[[RED:.*]] = f64[1]{0} fusion(%[[P0]]), kind=kInput
+CHECK-NOT: fusion(
+CHECK: ROOT %{{.*}} = f64[10001]{0} concatenate(%[[P0]], %[[RED]]), dimensions={0}
+  )");
+}
+
+TEST_F(PriorityFusionTest, FusesTinyElementalReductionIntoConcatenate) {
+  // Non-power-of-two size `3` uses `EmitterFusionKind::kLoop` rather than
+  // `kReduction`, so fusing it into `concatenate` does not drop the parallel
+  // reduction emitter.
+  constexpr absl::string_view kHloText = R"hlo(
+HloModule test_module
+
+add_f64 {
+  lhs = f64[] parameter(0)
+  rhs = f64[] parameter(1)
+  ROOT out = f64[] add(lhs, rhs)
+}
+
+ENTRY main {
+  p0 = f64[10000]{0} parameter(0)
+  vals = f64[3]{0} parameter(1)
+  zero = f64[] constant(0)
+  sum = f64[] reduce(vals, zero), dimensions={0}, to_apply=add_f64
+  sum_1d = f64[1]{0} bitcast(sum)
+  ROOT out = f64[10001]{0} concatenate(p0, sum_1d), dimensions={0}
+})hlo";
+
+  using Kind = HloFusionAnalysis::EmitterFusionKind;
+  EXPECT_THAT(RunAndGetFusionKinds(kHloText),
+              UnorderedElementsAre(Kind::kConcatenate));
+}
 }  // namespace gpu
 }  // namespace xla
