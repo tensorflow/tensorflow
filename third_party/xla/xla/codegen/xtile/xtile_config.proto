@@ -51,6 +51,34 @@ message CustomFusionConfig {
   int32 kernel_index = 2;
 }
 
+// Anchor-based tiling configuration for a fusion.
+message TilingConfig {
+  // Explicit tile sizes anchored at a specific instruction in the fusion.
+  message Anchor {
+    // Instruction selector within the fusion computation:
+    // "root[@i]", "param.<k>", "<opcode>[.<k>]", or "%<name>".
+    // `@i` is the index of the tuple. E.g. "root@1" is a second output.
+    string instruction = 1;
+
+    // Output tile sizes in shape order.
+    // Either full rank of strictly positive sizes, or empty.
+    repeated int64 parallel = 2;
+
+    // Tile sizes of sequential loops introduced by this instruction, in op
+    // order. Omitted when not tiled.
+    repeated int64 sequential = 3;
+  }
+
+  repeated Anchor anchors = 1;
+
+  // Number of tiles per program ID (pid).
+  int32 num_tiles_per_pid = 2;
+
+  // Group size for L2 tile reordering (grouping). A value <= 1 disables
+  // reordering.
+  int32 group_size = 3;
+}
+
 // Block-level parameters for a fusion.
 message BlockLevelFusionConfig {
   reserved 1;  // Was output_tile_sizes
@@ -97,4 +125,7 @@ message BlockLevelFusionConfig {
   // AMD MFMA K packing factor, 1 or 2 (0 means 1). Ignored on WMMA, gfx950
   // and non-ROCm targets.
   int32 kpack = 13;
+
+  // Anchor-based tiling configuration.
+  TilingConfig tiling = 14;
 }
