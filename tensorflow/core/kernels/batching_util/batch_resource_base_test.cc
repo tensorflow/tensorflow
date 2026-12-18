@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "tensorflow/core/kernels/batching_util/batch_resource_base.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -28,12 +29,14 @@ limitations under the License.
 #endif
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/log/check.h"
 #include "absl/status/status.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/blocking_counter.h"
+#include "absl/synchronization/mutex.h"
 #include "absl/synchronization/notification.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
@@ -62,6 +65,7 @@ limitations under the License.
 #include "tensorflow/core/kernels/batching_util/batch_stats.h"
 #include "tensorflow/core/kernels/batching_util/shared_batch_scheduler.h"
 #include "tensorflow/core/kernels/batching_util/threadsafe_status.h"
+#include "tensorflow/core/kernels/batching_util/warmup.h"
 #include "tensorflow/core/lib/monitoring/cell_reader.h"
 #include "tensorflow/core/platform/context.h"
 #include "tensorflow/core/platform/logging.h"
@@ -111,6 +115,7 @@ TEST(BatchTaskTest, CreateSplitTaskCopiesFields) {
   task.rpc_deadline = absl::Now() + absl::Seconds(10);
   bool cancelled = false;
   task.is_rpc_cancelled = [&cancelled]() { return cancelled; };
+  task.is_warmup_task = true;
 
   std::unique_ptr<BatchResourceBase::BatchTask> split_task =
       task.CreateSplitTask(0, []() {});
@@ -119,6 +124,7 @@ TEST(BatchTaskTest, CreateSplitTaskCopiesFields) {
   EXPECT_FALSE(split_task->IsCancelled());
   cancelled = true;
   EXPECT_TRUE(split_task->IsCancelled());
+  EXPECT_TRUE(split_task->is_warmup());
 }
 
 struct PriorityTestParams {
@@ -1706,6 +1712,94 @@ class BatchResourceBaseTest : public ::testing::Test {
     mutable absl::Notification process_func_batch_called_;
   };
 
+  // Base-from-member so `process_fn` outlives `~BatchResourceBase()`, which
+  // waits for in-flight `ProcessFuncBatchImpl` calls when closing its queues.
+  struct ProcessFnHolder {
+    using ProcessFn = std::function<void(
+        const BatchResourceBase::BatchTask&, absl::Span<const Tensor>,
+        std::vector<Tensor>*, std::function<void(const absl::Status&)>)>;
+    ProcessFn process_fn;
+  };
+
+  class CallbackBatchResource : private ProcessFnHolder,
+                                public BatchResourceBase {
+   public:
+    using ProcessFn = ProcessFnHolder::ProcessFn;
+    CallbackBatchResource(std::shared_ptr<BatcherT> batcher,
+                          const BatcherT::QueueOptions& queue_options,
+                          std::vector<int32_t> allowed_batch_sizes,
+                          ProcessFn fn)
+        : ProcessFnHolder{std::move(fn)},
+          BatchResourceBase(/*has_process_batch_function=*/true,
+                            std::move(batcher), queue_options,
+                            std::move(allowed_batch_sizes)) {}
+    std::string DebugString() const override { return "CallbackBatchResource"; }
+
+   private:
+    void ProcessFuncBatchImpl(
+        const BatchTask& last_task, absl::Span<const Tensor> inputs,
+        std::vector<Tensor>* combined_outputs,
+        std::function<void(const absl::Status&)> done) const override {
+      process_fn(last_task, inputs, combined_outputs, std::move(done));
+    }
+  };
+
+  using BatcherT = BatchResourceBase::BatcherT;
+  using BatchTask = BatchResourceBase::BatchTask;
+  struct WarmupModel {
+    SessionMetadata metadata;
+    WarmupStateRegistry::Handle handle;
+  };
+
+  static absl::StatusOr<std::unique_ptr<BatchTask>> CreateDefaultTask() {
+    return std::make_unique<BatchTask>();
+  }
+  static bool WaitFor(absl::Notification& n) {
+    return n.WaitForNotificationWithTimeout(absl::Seconds(10));
+  }
+  static auto NotifyOnExit(absl::Notification* n) {
+    return absl::MakeCleanup([n] {
+      if (!n->HasBeenNotified()) n->Notify();
+    });
+  }
+  static BatcherT::QueueOptions WarmupQueueOpts(
+      int max_batch_size, std::vector<int32_t> allowed = {}, bool split = false,
+      int threads = 1) {
+    return BatchResourceBase::GetBatcherQueueOptions(
+        threads, max_batch_size, /*batch_timeout_micros=*/100 * 1000 * 1000,
+        /*max_enqueued_batches=*/1, allowed, split, /*disable_padding=*/false);
+  }
+  static absl::StatusOr<WarmupModel> RegisterWarmupModel(absl::string_view name,
+                                                         bool warmup_all) {
+    WarmupModel model;
+    model.metadata.set_name(name);
+    model.metadata.set_version(1);
+    auto data = std::make_unique<WarmupStateRegistry::PerModelData>();
+    data->warmup_all_batch_sizes = warmup_all;
+    auto handle = GetGlobalWarmupStateRegistry().Register(
+        WarmupStateRegistry::Key(model.metadata.name(), 1), std::move(data));
+    if (!handle.ok()) return handle.status();
+    model.handle = std::move(*handle);
+    return model;
+  }
+  static absl::StatusOr<tsl::core::RefCountPtr<CallbackBatchResource>>
+  MakeWarmupResource(int threads, const BatcherT::QueueOptions& opts,
+                     std::vector<int32_t> allowed,
+                     CallbackBatchResource::ProcessFn fn,
+                     const SessionMetadata* metadata = nullptr) {
+    std::shared_ptr<BatcherT> batcher;
+    if (auto s = BatcherT::Create(
+            {.num_batch_threads = threads, .num_warmup_batch_threads = 0},
+            &batcher);
+        !s.ok()) {
+      return s;
+    }
+    tsl::core::RefCountPtr<CallbackBatchResource> res(new CallbackBatchResource(
+        std::move(batcher), opts, std::move(allowed), std::move(fn)));
+    if (metadata != nullptr) res->set_session_metadata(*metadata);
+    return res;
+  }
+
   BatchResourceBaseTest() {
     // The whole point of this test fixture is to create a usable batch function
     // context, context_.
@@ -1842,6 +1936,182 @@ TEST_F(BatchResourceBaseTest, PassesCorrectModelBatchStatsToSbs) {
 
   // This is how we have to destroy the BatchResource.
   my_batch_resource->Unref();
+}
+
+TEST_F(BatchResourceBaseTest, RegisterInputDoesNotBlockDuringWarmup) {
+  TF_ASSERT_OK_AND_ASSIGN(auto model,
+                          RegisterWarmupModel("brb_nonblocking_warmup", false));
+  absl::Notification first_started, release_first, all_done;
+  absl::Mutex mu;
+  std::vector<int64_t> observed_sizes;
+  OpKernelContext ctx1(&params_), ctx2(&params_), ctx3(&params_);
+  std::atomic<int> remaining{3};
+  auto fn = [&](const auto&, auto in, auto* out, auto done) {
+    bool first = false;
+    {
+      absl::MutexLock lock(mu);
+      first = observed_sizes.empty();
+      observed_sizes.push_back(in[0].dim_size(0));
+    }
+    if (first) {
+      first_started.Notify();
+      release_first.WaitForNotification();
+    }
+    out->push_back(in[0]);
+    done(absl::OkStatus());
+  };
+  TF_ASSERT_OK_AND_ASSIGN(
+      auto res,
+      MakeWarmupResource(1, WarmupQueueOpts(100), {}, fn, &model.metadata));
+  auto notify_first = NotifyOnExit(&release_first);
+  auto on_done = [&] {
+    if (remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+      all_done.Notify();
+    }
+  };
+  auto reg = [&](int id, OpKernelContext* c) {
+    return res->RegisterInput(id, c, "q", CreateDefaultTask, on_done);
+  };
+  TF_ASSERT_OK(reg(1, &ctx1));
+  ASSERT_TRUE(WaitFor(first_started));
+  // Both subsequent calls return immediately while the first batch is paused.
+  TF_ASSERT_OK(reg(2, &ctx2));
+  TF_ASSERT_OK(reg(3, &ctx3));
+  release_first.Notify();
+  ASSERT_TRUE(WaitFor(all_done));
+  for (auto* c : {&ctx1, &ctx2, &ctx3}) TF_EXPECT_OK(c->status());
+  absl::MutexLock lock(mu);
+  EXPECT_THAT(observed_sizes, ::testing::ElementsAre(5, 5, 5));
+}
+
+TEST_F(BatchResourceBaseTest, RegisterWarmupInputsWithLargeBatchSplitting) {
+  auto input_flat = input_tensor_.flat<int64_t>();
+  for (int64_t i = 0; i < input_flat.size(); ++i) input_flat(i) = 10 + i;
+  TF_ASSERT_OK_AND_ASSIGN(auto model,
+                          RegisterWarmupModel("brb_large_split_warmup", true));
+  const std::vector<int32_t> allowed = {2, 4};
+  absl::Mutex mu;
+  std::vector<std::pair<int, int64_t>> calls;
+  absl::Notification done;
+  auto record = [&](const auto& task, auto in, auto* out, auto batch_done) {
+    {
+      absl::MutexLock lock(mu);
+      calls.emplace_back(task.forced_warmup_batch_size, in[0].dim_size(0));
+    }
+    out->push_back(in[0]);
+    batch_done(absl::OkStatus());
+  };
+  // Size 5 exceeds max_execution_batch_size (4) but fits max_batch_size (16):
+  // dummies run once each; real task splits into [4, 1] (padded to [4, 2]).
+  auto opts = WarmupQueueOpts(16, allowed, /*split=*/true, /*threads=*/2);
+  TF_ASSERT_OK_AND_ASSIGN(
+      auto res, MakeWarmupResource(2, opts, allowed, record, &model.metadata));
+  TF_ASSERT_OK(res->RegisterWarmupInputs(
+      1, context_.get(), "q", CreateDefaultTask, [&] { done.Notify(); }));
+  ASSERT_TRUE(WaitFor(done));
+  TF_EXPECT_OK(context_->status());
+  const Tensor* out = context_->mutable_output(0);
+  ASSERT_NE(out, nullptr);
+  EXPECT_EQ(out->shape(), input_tensor_.shape());
+  EXPECT_THAT(
+      absl::MakeConstSpan(out->flat<int64_t>().data(), out->NumElements()),
+      ::testing::ElementsAreArray(input_flat.data(), input_flat.size()));
+  absl::MutexLock lock(mu);
+  EXPECT_THAT(calls, UnorderedElementsAre(Pair(2, 2), Pair(4, 4), Pair(0, 4),
+                                          Pair(0, 2)));
+}
+
+TEST_F(BatchResourceBaseTest, RegisterWarmupInputsDoesNotBlockRealBatchWorker) {
+  TF_ASSERT_OK_AND_ASSIGN(
+      auto model, RegisterWarmupModel("brb_nonblocking_reg_warmup", true));
+  BatcherT::QueueOptions opts{.input_batch_size_limit = 16,
+                              .max_execution_batch_size = 8,
+                              .allowed_batch_sizes = {2, 8}};
+  absl::Notification dummy_started, release_dummy, real_done, overall_done;
+  absl::Mutex mu;
+  std::vector<int> observed;
+  auto fn = [&](const auto& task, auto in, auto* out, auto done) {
+    {
+      absl::MutexLock lock(mu);
+      observed.push_back(task.forced_warmup_batch_size);
+    }
+    if (task.forced_warmup_batch_size == 8) {
+      dummy_started.Notify();
+      release_dummy.WaitForNotification();
+    }
+    out->push_back(in[0]);
+    done(absl::OkStatus());
+    if (task.forced_warmup_batch_size == 0) real_done.Notify();
+  };
+  TF_ASSERT_OK_AND_ASSIGN(
+      auto res, MakeWarmupResource(2, opts, {2, 8}, fn, &model.metadata));
+  auto notify_dummy = NotifyOnExit(&release_dummy);
+  TF_ASSERT_OK(res->RegisterWarmupInputs(1, context_.get(), "q",
+                                         CreateDefaultTask,
+                                         [&] { overall_done.Notify(); }));
+  ASSERT_TRUE(WaitFor(dummy_started));
+  ASSERT_TRUE(WaitFor(real_done));
+  EXPECT_FALSE(overall_done.HasBeenNotified());
+  release_dummy.Notify();
+  ASSERT_TRUE(WaitFor(overall_done));
+  TF_EXPECT_OK(context_->status());
+  absl::MutexLock lock(mu);
+  EXPECT_THAT(observed, UnorderedElementsAre(2, 8, 0));
+}
+
+TEST_F(BatchResourceBaseTest, RegisterWarmupInputsPartialEnqueueFailure) {
+  BatcherT::QueueOptions opts{.input_batch_size_limit = 16,
+                              .max_execution_batch_size = 16};
+  // fail_at=0 returns synchronously with 0 done calls; fail_at=1 fails while
+  // the first dummy is paused and drains asynchronously with 1 done call.
+  for (int fail_at : {0, 1}) {
+    absl::Notification started, release, overall_done;
+    std::atomic<int> done_count{0};
+    absl::Mutex mu;
+    std::vector<int> observed;
+    OpKernelContext ctx(&params_);
+    auto fn = [&](const auto& task, auto in, auto* out, auto done) {
+      {
+        absl::MutexLock lock(mu);
+        observed.push_back(task.forced_warmup_batch_size);
+      }
+      if (task.forced_warmup_batch_size == 2) {
+        started.Notify();
+        release.WaitForNotification();
+      }
+      out->push_back(in[0]);
+      done(absl::OkStatus());
+    };
+    TF_ASSERT_OK_AND_ASSIGN(auto res, MakeWarmupResource(1, opts, {2, 8}, fn));
+    auto notify_release = NotifyOnExit(&release);
+    int calls = 0;
+    auto create_task = [&]() -> absl::StatusOr<std::unique_ptr<BatchTask>> {
+      if (calls++ != fail_at) return CreateDefaultTask();
+      if (fail_at > 0) EXPECT_TRUE(WaitFor(started));
+      return absl::ResourceExhaustedError("injected");
+    };
+    absl::Status status =
+        res->RegisterWarmupInputs(1, &ctx, "q", create_task, [&] {
+          if (done_count.fetch_add(1, std::memory_order_acq_rel) == 0) {
+            overall_done.Notify();
+          }
+        });
+    if (fail_at == 0) {
+      EXPECT_EQ(status.code(), absl::StatusCode::kResourceExhausted);
+      EXPECT_EQ(done_count.load(std::memory_order_acquire), 0);
+      absl::MutexLock lock(mu);
+      EXPECT_TRUE(observed.empty());
+    } else {
+      TF_EXPECT_OK(status);
+      EXPECT_FALSE(overall_done.HasBeenNotified());
+      release.Notify();
+      ASSERT_TRUE(WaitFor(overall_done));
+      EXPECT_EQ(done_count.load(std::memory_order_acquire), 1);
+      EXPECT_EQ(ctx.status().code(), absl::StatusCode::kResourceExhausted);
+      absl::MutexLock lock(mu);
+      EXPECT_THAT(observed, ::testing::ElementsAre(2));
+    }
+  }
 }
 
 TEST_F(BatchResourceBaseTest, ProcessFuncBatchPropagatesError) {

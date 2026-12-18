@@ -16,6 +16,7 @@ limitations under the License.
 #include "tensorflow/core/kernels/batching_util/batch_resource_base.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -38,7 +39,6 @@ limitations under the License.
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
-#include "absl/synchronization/blocking_counter.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/time/time.h"
 #include "absl/types/optional.h"
@@ -531,6 +531,7 @@ BatchResourceBase::BatchTask::CreateSplitTask(
   task->start_time = this->start_time;
   task->request_cost = this->request_cost;
   task->forced_warmup_batch_size = this->forced_warmup_batch_size;
+  task->is_warmup_task = this->is_warmup_task;
   task->rpc_deadline = this->rpc_deadline;
   task->is_rpc_cancelled = this->is_rpc_cancelled;
   task->latency_priority_val = this->latency_priority_val;
@@ -573,26 +574,60 @@ absl::Status BatchResourceBase::RegisterWarmupInputs(
     (*batch_task)->status = shared_status;
     return batch_task;
   };
-  auto warmup_counter =
-      std::make_shared<absl::BlockingCounter>(allowed_batch_sizes_.size());
+  struct WarmupState {
+    WarmupState(size_t count, OpKernelContext* context,
+                std::shared_ptr<ThreadSafeStatus> status,
+                AsyncOpKernel::DoneCallback done)
+        : remaining(count),
+          context(context),
+          status(std::move(status)),
+          done(std::move(done)) {}
+
+    void Complete(size_t count) {
+      if (remaining.fetch_sub(count, std::memory_order_acq_rel) == count) {
+        AsyncOpKernel::DoneCallback final_done = std::move(done);
+        context->SetStatus(status->status());
+        final_done();
+      }
+    }
+
+    std::atomic<size_t> remaining;
+    OpKernelContext* context;
+    std::shared_ptr<ThreadSafeStatus> status;
+    AsyncOpKernel::DoneCallback done;
+  };
+  const size_t total_tasks = allowed_batch_sizes_.size() + 1;
+  auto state = std::make_shared<WarmupState>(total_tasks, context,
+                                             shared_status, std::move(done));
+  auto task_done = [state]() { state->Complete(1); };
+  auto handle_enqueue_error = [&](size_t enqueued_count,
+                                  const absl::Status& status) -> absl::Status {
+    if (enqueued_count == 0) {
+      return status;
+    }
+    // Keep `context` alive until already-enqueued tasks finish by returning OK
+    // and completing via the shared countdown once those tasks drain.
+    shared_status->Update(status);
+    state->Complete(total_tasks - enqueued_count);
+    return absl::OkStatus();
+  };
   // Enqueue warmup batches.
-  for (int i = 0; i < allowed_batch_sizes_.size(); ++i) {
-    absl::Status status = RegisterInput(
-        guid, context, batcher_queue_name, create_batch_task_fn_share_status,
-        [warmup_counter = warmup_counter.get()]() {
-          warmup_counter->DecrementCount();
-        },
-        allowed_batch_sizes_[i]);
-    if (!status.ok()) return status;
+  for (size_t i = 0; i < allowed_batch_sizes_.size(); ++i) {
+    absl::Status status = RegisterInput(guid, context, batcher_queue_name,
+                                        create_batch_task_fn_share_status,
+                                        task_done, allowed_batch_sizes_[i]);
+    if (!status.ok()) {
+      return handle_enqueue_error(i, status);
+    }
   }
   // Enqueue real batch if the other batches were enqueued successfully.
-  return RegisterInput(
-      guid, context, batcher_queue_name, create_batch_task_fn_share_status,
-      [warmup_counter, context, shared_status, done = std::move(done)]() {
-        warmup_counter->Wait();
-        context->SetStatus(shared_status->status());
-        done();
-      });
+  absl::Status status =
+      RegisterInput(guid, context, batcher_queue_name,
+                    create_batch_task_fn_share_status, std::move(task_done));
+  if (!status.ok()) {
+    return handle_enqueue_error(allowed_batch_sizes_.size(), status);
+  }
+  return absl::OkStatus();
 }
 
 absl::Status BatchResourceBase::RegisterInput(
@@ -706,6 +741,7 @@ absl::Status BatchResourceBase::RegisterInput(
     batch_components->set_done_callback(std::move(done_callback));
   }
   batch_components->forced_warmup_batch_size = forced_warmup_batch_size;
+  batch_components->is_warmup_task = forced_warmup_batch_size > 0;
 
   std::unique_ptr<RequestCostAccessor> request_cost_accessor =
       CreateRequestCostAccessor();
@@ -719,18 +755,50 @@ absl::Status BatchResourceBase::RegisterInput(
       /* model_name= */ GetModelName(context),
       /* op_name= */ context->op_kernel().name(), /* queue= */ &batcher_queue));
 
+  const bool splitting_enabled =
+      batcher_
+          ? batcher_queue_options_.enable_large_batch_splitting
+          : adaptive_batcher_queue_options_.split_input_task_func != nullptr;
+  if (forced_warmup_batch_size > 0 && splitting_enabled &&
+      batch_components->size() > 1) {
+    const size_t max_input_task_size =
+        batcher_
+            ? batcher_queue_options_.input_batch_size_limit
+            : static_cast<size_t>(
+                  adaptive_batcher_queue_options_.max_input_task_size.value_or(
+                      adaptive_batcher_queue_options_.max_batch_size));
+    if (batch_components->size() <= max_input_task_size) {
+      // ConcatInputTensors only repeats row 0 for dummy warmup tasks; slicing
+      // to 1 row avoids splitting inputs larger than max_execution_batch_size
+      // into redundant forced-size executions while still letting inputs above
+      // the input size limit be rejected.
+      for (Tensor& input : batch_components->inputs) {
+        input = input.Slice(0, 1);
+      }
+    }
+  }
+
   if (!session_metadata().name().empty()) {
-    absl::MutexLock lock(outstanding_batch_mu_);
     WarmupStateRegistry::Key key(session_metadata().name(),
                                  session_metadata().version());
-    if (GetGlobalWarmupStateRegistry().Lookup(key)) {
-      outstanding_batch_mu_.Await({+[](int* num_outstanding_batched_items) {
-                                     return *num_outstanding_batched_items == 0;
-                                   },
-                                   &num_outstanding_batched_items_});
+    // TODO(b/597617397): Support non-blocking warmup task isolation in
+    // AdaptiveSharedBatchScheduler and remove outstanding_batch_mu_.
+    if (adaptive_batcher_) {
+      absl::MutexLock lock(outstanding_batch_mu_);
+      if (GetGlobalWarmupStateRegistry().Lookup(key)) {
+        outstanding_batch_mu_.Await({+[](int* num_outstanding_batched_items) {
+                                       return *num_outstanding_batched_items ==
+                                              0;
+                                     },
+                                     &num_outstanding_batched_items_});
+        batch_components->is_warmup_task = true;
+      }
+      num_outstanding_batched_items_ += batch_components->size();
+    } else if (GetGlobalWarmupStateRegistry().Lookup(key)) {
+      // SharedBatchScheduler keeps warmup tasks isolated in single-task batches
+      // without blocking caller threads.
       batch_components->is_warmup_task = true;
     }
-    num_outstanding_batched_items_ += batch_components->size();
   }
 
   // Capture the metric label strings before Schedule(): once the task is
@@ -1540,7 +1608,7 @@ void BatchResourceBase::ProcessBatch(std::unique_ptr<BatchT> batch) const {
 void BatchResourceBase::ProcessBatchCallBack(
     std::unique_ptr<Batch<BatchTask>> batch,
     std::vector<std::unique_ptr<BatchTask>> unbatched_tasks) {
-  if (!session_metadata().name().empty()) {
+  if (adaptive_batcher_ && !session_metadata().name().empty()) {
     absl::MutexLock lock(outstanding_batch_mu_);
     num_outstanding_batched_items_ -= batch->size();
   }
