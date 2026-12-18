@@ -154,7 +154,7 @@ class PjRtExecutableLoadStateInterface : public PJRT_ExecutableLoadState {
   absl::Status Preload(PjRtExecutableInterface* executable);
   absl::Status SetupMultiSliceConfig(
       PjRtExecutableInterface* executable,
-      const MultiSliceConfig* multi_slice_config) const;
+      const MultiSliceConfigInterface* multi_slice_config) const;
   absl::StatusOr<std::unique_ptr<PjRtRawLoadedExecutable>> LoadRawExecutable(
       tsl::AsyncValueRef<PjRtExecutable> executable,
       const ExecuteOptions& options, size_t host_callback_idx,
@@ -187,7 +187,7 @@ class PjRtExecutableLoadState
 
   virtual absl::Status SetupMultiSliceConfig(
       PjRtExecutableInterface* executable,
-      const MultiSliceConfig* multi_slice_config) const {
+      const MultiSliceConfigInterface* multi_slice_config) const {
     return absl::OkStatus();
   }
 

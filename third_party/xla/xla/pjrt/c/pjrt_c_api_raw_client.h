@@ -91,6 +91,14 @@ typedef struct PJRT_ExecutableLoadState_FunctionTable {
   // Clears any execution state cached in `load_state`.
   PJRT_NO_DISCARD PJRT_Error* (*clear_execution_state)(
       PJRT_ExecutableLoadState* load_state);
+  // Preloads `executable` (borrowed) into `load_state`.
+  PJRT_NO_DISCARD PJRT_Error* (*preload)(PJRT_ExecutableLoadState* load_state,
+                                         PJRT_Executable* executable);
+  // Configures multi-slice state for `executable` (borrowed) using
+  // `multi_slice_config` (borrowed, may be nullptr).
+  PJRT_NO_DISCARD PJRT_Error* (*setup_multi_slice_config)(
+      const PJRT_ExecutableLoadState* load_state, PJRT_Executable* executable,
+      const PJRT_MultiSlice_Config* multi_slice_config);
 } PJRT_ExecutableLoadState_FunctionTable;
 
 struct PJRT_ExecutableLoadState {
@@ -98,7 +106,7 @@ struct PJRT_ExecutableLoadState {
 };
 
 PJRT_DEFINE_STRUCT_TRAITS(PJRT_ExecutableLoadState_FunctionTable,
-                          clear_execution_state);
+                          setup_multi_slice_config);
 PJRT_DEFINE_STRUCT_TRAITS(PJRT_ExecutableLoadState, vtable);
 
 typedef struct PJRT_AsyncWorkRunner PJRT_AsyncWorkRunner;
@@ -321,13 +329,21 @@ typedef struct PJRT_RawClient_FunctionTable {
   // Returns a caller-owned runtime ABI version for `client`.
   PJRT_NO_DISCARD PJRT_Error* (*runtime_abi_version)(
       const PJRT_RawClient* client, PJRT_RawRuntimeAbiVersion** out_version);
+  // Translates a subslice-relative device ID from `executable` (borrowed)
+  // compiled for a subslice into a full-topology global device ID given
+  // `computation_origin`.
+  PJRT_NO_DISCARD PJRT_Error* (*translate_subslice_device_id)(
+      const PJRT_RawClient* client, int64_t subslice_device_id,
+      const PJRT_Executable* executable, const int32_t* computation_origin,
+      size_t computation_origin_size, int32_t* out_global_device_id);
 } PJRT_RawClient_FunctionTable;
 
 struct PJRT_RawClient {
   const PJRT_RawClient_FunctionTable* vtable;
 };
 
-PJRT_DEFINE_STRUCT_TRAITS(PJRT_RawClient_FunctionTable, runtime_abi_version);
+PJRT_DEFINE_STRUCT_TRAITS(PJRT_RawClient_FunctionTable,
+                          translate_subslice_device_id);
 PJRT_DEFINE_STRUCT_TRAITS(PJRT_RawClient, vtable);
 
 #ifdef __cplusplus

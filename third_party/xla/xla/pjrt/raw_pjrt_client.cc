@@ -413,7 +413,24 @@ const PJRT_ExecutableLoadState_FunctionTable
               static_cast<PjRtExecutableLoadState*>(load_state)
                   ->ClearExecutionState());
         },
-    };
+        /*preload=*/
+        +[](PJRT_ExecutableLoadState* load_state,
+            PJRT_Executable* executable) -> PJRT_Error* {
+          return pjrt::StatusToPjRtError(
+              static_cast<PjRtExecutableLoadState*>(load_state)
+                  ->Preload(PjRtExecutableInterface::FromC(executable)));
+        },
+        /*setup_multi_slice_config=*/
+        +[](const PJRT_ExecutableLoadState* load_state,
+            PJRT_Executable* executable,
+            const PJRT_MultiSlice_Config* multi_slice_config) -> PJRT_Error* {
+          return pjrt::StatusToPjRtError(
+              static_cast<const PjRtExecutableLoadState*>(load_state)
+                  ->SetupMultiSliceConfig(
+                      PjRtExecutableInterface::FromC(executable),
+                      MultiSliceConfigInterface::FromC(multi_slice_config)));
+        },
+};
 
 PjRtExecutableLoadState::PjRtExecutableLoadState() {
   vtable = &kLoadStateVtable;
@@ -437,19 +454,14 @@ absl::Status PjRtExecutableLoadStateInterface::ClearExecutionState() {
 
 absl::Status PjRtExecutableLoadStateInterface::Preload(
     PjRtExecutableInterface* executable) {
-  if (auto* cpp = down_cast<PjRtExecutableLoadState>()) {
-    return cpp->Preload(executable);
-  }
-  return absl::UnimplementedError("Preload is not supported.");
+  return pjrt::PjrtErrorToStatus(vtable->preload(this, executable));
 }
 
 absl::Status PjRtExecutableLoadStateInterface::SetupMultiSliceConfig(
     PjRtExecutableInterface* executable,
-    const MultiSliceConfig* multi_slice_config) const {
-  if (const auto* cpp = down_cast<PjRtExecutableLoadState>()) {
-    return cpp->SetupMultiSliceConfig(executable, multi_slice_config);
-  }
-  return absl::UnimplementedError("SetupMultiSliceConfig is not supported.");
+    const MultiSliceConfigInterface* multi_slice_config) const {
+  return pjrt::PjrtErrorToStatus(
+      vtable->setup_multi_slice_config(this, executable, multi_slice_config));
 }
 
 absl::StatusOr<std::unique_ptr<PjRtRawLoadedExecutable>>
@@ -1156,6 +1168,25 @@ const PJRT_RawClient_FunctionTable PjRtRawClient::kRawClientVtable = {
       *out_version = wrapped;
       return nullptr;
     },
+    /*translate_subslice_device_id=*/
+    +[](const PJRT_RawClient* client, int64_t subslice_device_id,
+        const PJRT_Executable* executable, const int32_t* computation_origin,
+        size_t computation_origin_size,
+        int32_t* out_global_device_id) -> PJRT_Error* {
+      PjRtDeviceDimensions origin(
+          computation_origin_size > 0
+              ? absl::MakeConstSpan(computation_origin, computation_origin_size)
+              : absl::Span<const int32_t>());
+      absl::StatusOr<GlobalDeviceId> result =
+          static_cast<const PjRtRawClient*>(client)->TranslateSubsliceDeviceId(
+              subslice_device_id, PjRtExecutableInterface::FromC(executable),
+              origin);
+      if (!result.ok()) {
+        return pjrt::StatusToPjRtError(result.status());
+      }
+      *out_global_device_id = result->value();
+      return nullptr;
+    },
 };
 
 PjRtRawClient::PjRtRawClient() { vtable = &kRawClientVtable; }
@@ -1493,12 +1524,14 @@ absl::StatusOr<GlobalDeviceId>
 PjRtRawClientInterface::TranslateSubsliceDeviceId(
     int64_t subslice_device_id, const PjRtExecutableInterface* executable,
     const PjRtDeviceDimensions& computation_origin) const {
-  if (const auto* cpp = down_cast<PjRtRawClient>()) {
-    return cpp->TranslateSubsliceDeviceId(subslice_device_id, executable,
-                                          computation_origin);
+  int32_t out_global_device_id = 0;
+  PJRT_Error* error = vtable->translate_subslice_device_id(
+      this, subslice_device_id, executable, computation_origin.data(),
+      computation_origin.size(), &out_global_device_id);
+  if (error != nullptr) {
+    return pjrt::PjrtErrorToStatus(error);
   }
-  return absl::UnimplementedError(
-      "Subslice computation_origin is not supported.");
+  return GlobalDeviceId(out_global_device_id);
 }
 
 std::unique_ptr<ScopedAsyncTrackingEvent>
