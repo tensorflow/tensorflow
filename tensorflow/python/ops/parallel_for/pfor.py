@@ -3020,9 +3020,17 @@ def _convert_biasadd(pfor_input: _PforInput):
     t, _, _ = pfor_input.input(0)
     bias = math_ops.cast(pfor_input.stacked_input(1), t.dtype)
     if compat.as_bytes(data_format) == b"NCHW":
+      # Reshape the stacked bias so that its channel dimension (the last dim)
+      # lines up with axis 2 of the stacked value, i.e.
+      # [loop_len, batch, channel, spatial...] (the "NCHW" op data_format
+      # places the channel at axis 1 of the unstacked value). The bias has
+      # been expanded to the value's rank with unit dims before its trailing
+      # channel dim, so moving the last dim to position 2 yields
+      # [loop_len, 1, channel, 1, ..., 1], which broadcasts correctly for
+      # values of any rank (e.g. NCW, NCHW, NCDHW).
       b_shape = array_ops.shape(bias)
       new_b_shape = array_ops.concat(
-          [b_shape[:-3], b_shape[-1:], b_shape[-3:-1]], axis=0)
+          [b_shape[:2], b_shape[-1:], b_shape[2:-1]], axis=0)
       bias = array_ops.reshape(bias, new_b_shape)
     return wrap(math_ops.add(t, bias), True)
   else:
@@ -3372,7 +3380,16 @@ def _convert_biasaddgrad(pfor_input: _PforInput):
   grad = pfor_input.stacked_input(0)
   fmt = pfor_input.get_attr("data_format")
   if fmt == b"NCHW":
-    output = math_ops.reduce_sum(grad, axis=[1, 3, 4], keepdims=False)
+    # The channel dim is axis 2 of the stacked gradient
+    # [loop_len, batch, channel, spatial...]. Reduce the batch axis first,
+    # then flatten and reduce the remaining (spatial) axes. Unlike reducing
+    # hardcoded axes [1, 3, 4], this works for gradients of any rank (e.g.
+    # NCW, NCHW, NCDHW).
+    output = math_ops.reduce_sum(grad, axis=1)
+    output_shape = array_ops.shape(output)
+    output = array_ops.reshape(
+        output, [output_shape[0], output_shape[1], -1])
+    output = math_ops.reduce_sum(output, axis=2, keepdims=False)
   else:
     grad_shape = array_ops.shape(grad)
     last_dim_shape = grad_shape[-1]
