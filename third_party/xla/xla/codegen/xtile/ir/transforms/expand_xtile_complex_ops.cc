@@ -277,6 +277,8 @@ Value ComputePower(Value a, Value b, Value c, Value d, Location loc,
 
   Value zero_le_c =
       ma::CmpFOp::create(rewriter, loc, ma::CmpFPredicate::OLE, zero, c);
+  Value c_gt_zero =
+      ma::CmpFOp::create(rewriter, loc, ma::CmpFPredicate::OGT, c, zero);
   Value coeff_cos_q = ma::MulFOp::create(rewriter, loc, coeff, cos_q);
   Value coeff_sin_q = ma::MulFOp::create(rewriter, loc, coeff, sin_q);
 
@@ -285,7 +287,14 @@ Value ComputePower(Value a, Value b, Value c, Value d, Location loc,
   Value complex_one_or_zero_imag = zero;
 
   Value abs_and_d = ma::AndIOp::create(rewriter, loc, abs_eq_zero, d_eq_zero);
-  Value cond0 = ma::AndIOp::create(rewriter, loc, abs_and_d, zero_le_c);
+  Value real_rhs_cond0 =
+      ma::AndIOp::create(rewriter, loc, abs_and_d, zero_le_c);
+  // 0^(c + d*i) is also 0 if c > 0 and d != 0. Without this case,
+  // d * ln(0) = -inf makes q infinite and the result NaN.
+  Value complex_rhs_cond0 =
+      ma::AndIOp::create(rewriter, loc, abs_eq_zero, c_gt_zero);
+  Value cond0 =
+      ma::OrIOp::create(rewriter, loc, real_rhs_cond0, complex_rhs_cond0);
 
   Value cutoff0_real = ma::SelectOp::create(
       rewriter, loc, cond0, complex_one_or_zero_real, coeff_cos_q);
@@ -317,8 +326,6 @@ Value ComputePower(Value a, Value b, Value c, Value d, Location loc,
   Value a_eq_inf =
       ma::CmpFOp::create(rewriter, loc, ma::CmpFPredicate::OEQ, a, inf);
   Value lhs_eq_inf = ma::AndIOp::create(rewriter, loc, a_eq_inf, b_eq_zero);
-  Value c_gt_zero =
-      ma::CmpFOp::create(rewriter, loc, ma::CmpFPredicate::OGT, c, zero);
   Value rhs_gt_zero = ma::AndIOp::create(rewriter, loc, d_eq_zero, c_gt_zero);
   Value cond3 = ma::AndIOp::create(rewriter, loc, lhs_eq_inf, rhs_gt_zero);
   Value cutoff3_real =

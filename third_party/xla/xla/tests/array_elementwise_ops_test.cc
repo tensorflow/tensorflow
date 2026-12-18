@@ -1986,6 +1986,37 @@ TEST_F(ArrayElementwiseOpTest, PowC64s) {
                                  {}, error_spec_);
 }
 
+TEST_F(ArrayElementwiseOpTest, PowC64sZeroBaseComplexExponent) {
+  // TODO: Enable on GPU once MLIR's ComplexToStandard lowering of complex.pow
+  // also returns 0 for a zero base and an exponent with a positive real part
+  // and a nonzero imaginary part.
+  if (!test::DeviceTypeIsOneOf({test::kCpu, test::kInterpreter})) {
+    GTEST_SKIP();
+  }
+  // Use parameters so that the power is computed at runtime, not folded.
+  SetFastMathDisabled(true);
+  XlaBuilder builder(TestName());
+  XlaOp lhs;
+  XlaOp rhs;
+  auto lhs_data = CreateR1Parameter<complex64>(
+      {0.0f, 0.0f, {-0.0f, 0.0f}, 0.0f, 0.0f, 2.0f}, 0, "lhs", &builder, &lhs);
+  auto rhs_data = CreateR1Parameter<complex64>(
+      {{0.78f, 0.15f}, {2.0f, 1.0f}, {0.5f, -2.0f}, 0.5f, 0.0f, {1.0f, 1.0f}},
+      1, "rhs", &builder, &rhs);
+  Pow(lhs, rhs);
+
+  ComputeAndCompareR1<complex64>(&builder,
+                                 {
+                                     {0, 0},
+                                     {0, 0},
+                                     {0, 0},
+                                     {0, 0},
+                                     {1, 0},
+                                     {1.53847780, 1.27792255},
+                                 },
+                                 {&lhs_data, &rhs_data}, error_spec_);
+}
+
 TEST_F(ArrayElementwiseOpTest, PowZeroElementF32s) {
   XlaBuilder builder(TestName());
   auto lhs = ConstantR1<float>(&builder, {});
