@@ -15,10 +15,12 @@ limitations under the License.
 
 // See docs in ../ops/image_ops.cc
 #include <algorithm>
+#include <cstdint>
 #include <cstdlib>
 #include <limits>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "absl/status/status.h"
@@ -26,6 +28,7 @@ limitations under the License.
 #include "absl/strings/str_format.h"
 #define EIGEN_USE_THREADS
 
+#include "Eigen/Core"  // from @eigen_archive
 #include "unsupported/Eigen/CXX11/Tensor"  // from @eigen_archive
 #include "tensorflow/core/framework/bounds_check.h"
 #include "tensorflow/core/framework/op_kernel.h"
@@ -509,7 +512,42 @@ void GatherColumns(OpKernelContext* context, int span_size,
   const int64_t out_row_size = output_width * channels;
 
   auto ParallelGatherColumns = [&](int64_t start, int64_t end) {
-    for (int y = start; y < end; ++y) {
+    int64_t y = start;
+    if constexpr (std::is_same_v<T, float>) {
+      auto gather_4_rows = [&](auto ch_tag) {
+        constexpr int kCh = ch_tag.value;
+        // For kCh == 3, 4-float loads on row y + 3 read 1 float into row y + 4.
+        const int64_t end4 = kCh == 3 ? std::min(end, input_height - 1) : end;
+        for (; y + 4 <= end4; y += 4) {
+          const float* row0 = image + in_row_size * y;
+          float* out0 = output + out_row_size * y;
+          for (int64_t x = 0; x < output_width; ++x, out0 += kCh) {
+            const int64_t span_start = starts[x];
+            const float* p0 = row0 + span_start * kCh;
+            const float* w = weights + x * span_size;
+            const int64_t real_span_size =
+                std::min<int64_t>(span_size, input_width - span_start);
+            Eigen::Array44f acc = Eigen::Array44f::Zero();
+            for (int64_t k = 0; k < real_span_size; ++k, p0 += kCh) {
+              const Eigen::Array4f wv = Eigen::Array4f::Constant(w[k]);
+              for (int i = 0; i < 4; ++i) {
+                acc.col(i) +=
+                    wv * Eigen::Map<const Eigen::Array4f>(p0 + i * in_row_size);
+              }
+            }
+            for (int i = 0; i < 4; ++i) {
+              std::copy_n(acc.col(i).data(), kCh, out0 + i * out_row_size);
+            }
+          }
+        }
+      };
+      if (channels == 3) {
+        gather_4_rows(std::integral_constant<int, 3>{});
+      } else if (channels == 4) {
+        gather_4_rows(std::integral_constant<int, 4>{});
+      }
+    }
+    for (; y < end; ++y) {
       const T* input_row_start = image + in_row_size * y;
       float* out_pix = output + out_row_size * y;
       for (int x = 0; x < output_width; ++x, out_pix += channels) {
@@ -534,7 +572,8 @@ void GatherColumns(OpKernelContext* context, int span_size,
     }
   };
   auto worker_threads = *(context->device()->tensorflow_cpu_worker_threads());
-  const int64_t block_size = 1;
+  const int64_t block_size =
+      (std::is_same_v<T, float> && (channels == 3 || channels == 4)) ? 4 : 1;
   worker_threads.workers->ParallelFor(
       output_height,
       tsl::thread::ThreadPool::SchedulingParams(
@@ -543,12 +582,18 @@ void GatherColumns(OpKernelContext* context, int span_size,
       ParallelGatherColumns);
 }
 
-template <typename T>
-inline void AddScaledVector(const T* in_vec, int vec_len, float weight,
-                            float* out_vec) {
-  float* out_vec_end = out_vec + vec_len;
-  for (; out_vec != out_vec_end; ++out_vec, ++in_vec) {
-    *out_vec += weight * static_cast<float>(*in_vec);
+// NOLINTBEGIN(misc-include-cleaner): EIGEN_RESTRICT comes from Eigen/Core.
+template <int kTaps, typename T>
+void AddScaledVectors(const T* EIGEN_RESTRICT in, int64_t row_size,
+                      const float* EIGEN_RESTRICT weights, bool init,
+                      float* EIGEN_RESTRICT out) {
+  // NOLINTEND(misc-include-cleaner)
+  for (int64_t i = 0; i < row_size; ++i) {
+    float acc = init ? 0.0f : out[i];
+    for (int k = 0; k < kTaps; ++k) {
+      acc += weights[k] * static_cast<float>(in[k * row_size + i]);
+    }
+    out[i] = acc;
   }
 }
 
@@ -564,18 +609,28 @@ void GatherRows(OpKernelContext* context, int span_size, const int32_t* starts,
   auto ParallelGatherRows = [&](int64_t start, int64_t end) {
     for (int y = start; y < end; ++y) {
       float* out_row_data = output + out_row_size * y;
-      std::fill(out_row_data, out_row_data + out_row_size, 0.0f);
       int in_row = starts[y];
       const T* in_row_data = image + in_row_size * in_row;
       const float* weights_start = weights + y * span_size;
       const int real_span_size =
           std::min(starts[y] + span_size, static_cast<int>(input_height)) -
           starts[y];
-      const float* const weights_end = weights_start + real_span_size;
-      for (const float* weight_it = weights_start; weight_it != weights_end;
-           ++weight_it) {
-        AddScaledVector(in_row_data, in_row_size, *weight_it, out_row_data);
-        in_row_data += in_row_size;
+      if (real_span_size <= 0) {
+        std::fill(out_row_data, out_row_data + out_row_size, 0.0f);
+      }
+      for (int64_t k = 0; k < real_span_size; k += 4) {
+        const T* row_in = in_row_data + k * in_row_size;
+        const float* row_w = weights_start + k;
+        const int64_t step = std::min<int64_t>(4, real_span_size - k);
+        if (step == 4) {
+          AddScaledVectors<4>(row_in, in_row_size, row_w, k == 0, out_row_data);
+        } else if (step == 3) {
+          AddScaledVectors<3>(row_in, in_row_size, row_w, k == 0, out_row_data);
+        } else if (step == 2) {
+          AddScaledVectors<2>(row_in, in_row_size, row_w, k == 0, out_row_data);
+        } else {
+          AddScaledVectors<1>(row_in, in_row_size, row_w, k == 0, out_row_data);
+        }
       }
     }
   };
