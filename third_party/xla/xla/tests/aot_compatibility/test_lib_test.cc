@@ -973,8 +973,8 @@ TEST(TestLibTest, CompareGPUExecutables_DetectsDifferencesInNonGpuPayload) {
 }
 
 // The CPU comparator must ignore both copies of debug_options as well as the
-// compiled machine-code fields (object_files, target_machine_options,
-// data_layout). See b/567825028.
+// compiled machine-code and host-build fields (object_files,
+// target_machine_options, data_layout, sanitizer_options). See b/567825028.
 TEST(TestLibTest, CompareGoldenCPUExecutable_IgnoresDebugOptionsAndReturnsOk) {
   HumanReadableAotExecutable golden;
   golden.mutable_cpu_executable()->set_entry_function_name("main");
@@ -993,6 +993,8 @@ TEST(TestLibTest, CompareGoldenCPUExecutable_IgnoresDebugOptionsAndReturnsOk) {
       ->mutable_debug_options()
       ->set_xla_dump_to("/tmp/fresh_dir");
   fresh.mutable_cpu_executable()->set_data_layout("fresh_layout_ignored");
+  fresh.mutable_cpu_executable()->mutable_sanitizer_options()->set_msan_enabled(
+      true);
 
   EXPECT_OK(
       AOTInterceptionPjrtClient::CompareGoldenCPUExecutable(fresh, golden));

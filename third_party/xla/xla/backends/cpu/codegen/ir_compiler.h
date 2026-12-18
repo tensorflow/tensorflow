@@ -163,6 +163,8 @@ class IrCompiler : public llvm::orc::IRCompileLayer::IRCompiler {
   absl::StatusOr<std::unique_ptr<llvm::TargetMachine>> build_target_machine()
       const;
 
+  const Options& options() const { return options_; }
+
   void register_compilation_hooks(CompilationHooks hooks) {
     absl::MutexLock lock(mutex_);
     hooks_ = std::move(hooks);

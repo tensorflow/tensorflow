@@ -288,11 +288,14 @@ absl::Status AOTInterceptionPjrtClient::CompareGPUExecutables(
           gpu::GpuExecutableProto::descriptor()->FindFieldByName("binary"),
           gpu::GpuExecutableProto::descriptor()->FindFieldByName("asm_text"),
           // The XLA:CPU executable embedded in HostExecuteStartThunk holds the
-          // compile host's machine code and CPU name and features.
+          // compile host's machine code, CPU name/features, and sanitizer
+          // options.
           cpu::CompilationResultProto::descriptor()->FindFieldByName(
               "object_files"),
           cpu::CompilationResultProto::descriptor()->FindFieldByName(
               "target_machine_options"),
+          cpu::CompilationResultProto::descriptor()->FindFieldByName(
+              "sanitizer_options"),
           // Module ids come from a process-wide counter. IgnoreField applies
           // per message type, so this ignores HloModuleProto.id everywhere.
           FieldByPath(gpu::GpuExecutableProto::descriptor(),
@@ -373,6 +376,8 @@ absl::Status AOTInterceptionPjrtClient::CompareGoldenCPUExecutable(
               "target_machine_options"),
           cpu::CompilationResultProto::descriptor()->FindFieldByName(
               "data_layout"),
+          cpu::CompilationResultProto::descriptor()->FindFieldByName(
+              "sanitizer_options"),
           // TODO(b/567825028): Debug options are still ignored entirely on CPU,
           // and the CPU golden predates current DebugOptions defaults. Compare
           // the runtime fields here too once the runtime field list is audited

@@ -21,6 +21,7 @@ limitations under the License.
 #include "absl/base/casts.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
+#include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
@@ -40,6 +41,7 @@ limitations under the License.
 #include "xla/literal_util.h"
 #include "xla/service/compiler.h"
 #include "xla/service/cpu/cpu_aot_compilation_result.h"
+#include "xla/service/cpu/executable.pb.h"
 #include "xla/service/cpu/test_target_triple_helper.h"
 #include "xla/service/executable.h"
 #include "xla/service/hlo.pb.h"
@@ -57,7 +59,9 @@ namespace xla {
 namespace cpu {
 namespace {
 
+using ::absl_testing::StatusIs;
 using ::testing::Contains;
+using ::testing::HasSubstr;
 using ::testing::Not;
 
 using CpuAotCompilerTest = HloTestBaseLegacy;
@@ -337,6 +341,10 @@ ENTRY main {
 
     auto* cpu_aot_result =
         absl::down_cast<CpuAotCompilationResult*>(aot_results[0].get());
+    EXPECT_TRUE(cpu_aot_result->proto().has_sanitizer_options());
+    EXPECT_TRUE(cpu_aot_result->proto().sanitizer_options().msan_enabled());
+    EXPECT_EQ(cpu_aot_result->proto().sanitizer_options().msan_track_origins(),
+              0);
     std::vector<absl::string_view> features = absl::StrSplit(
         cpu_aot_result->proto().target_machine_options().features(), ',');
     if (test_case.expected_override.empty()) {
@@ -622,6 +630,91 @@ ENTRY main {
     GTEST_SKIP() << "This build can't compile for " << triple;
   }
   EXPECT_OK(aot_results);
+}
+
+TEST_F(CpuAotCompilerTest, SanitizerOptionsSerializedInProto) {
+  constexpr absl::string_view kHlo = R"(
+HloModule module
+
+ENTRY main {
+  p0 = f32[4] parameter(0)
+  p1 = f32[4] parameter(1)
+  ROOT add = f32[4] add(p0, p1)
+})";
+
+  Compiler* compiler = backend().compiler();
+  ASSERT_NE(compiler, nullptr);
+
+  auto compile_aot = [&](bool sanitize_memory, int track_origins)
+      -> absl::StatusOr<std::unique_ptr<CpuAotCompilationResult>> {
+    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloModule> module,
+                     ParseAndReturnVerifiedModule(kHlo));
+    CpuAotCompilationOptions aot_options(
+        kTargetTripleForHost, kTargetCpuForHost, /*features=*/"",
+        /*entry_point_name=*/"entry",
+        CpuAotCompilationOptions::RelocationModel::BigPic);
+    aot_options.set_sanitize_memory(sanitize_memory);
+    aot_options.set_sanitize_memory_track_origins(track_origins);
+    ABSL_ASSIGN_OR_RETURN(
+        std::vector<std::unique_ptr<CompiledModule>> aot_results,
+        compiler->CompileAheadOfTime(std::move(module), aot_options));
+    if (aot_results.size() != 1) {
+      return absl::InternalError(
+          absl::StrCat("Expected 1 AOT result, got ", aot_results.size()));
+    }
+    return std::unique_ptr<CpuAotCompilationResult>(
+        absl::down_cast<CpuAotCompilationResult*>(aot_results[0].release()));
+  };
+
+  // Uninstrumented AOT compilation leaves sanitizer_options unset.
+  {
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<CpuAotCompilationResult> cpu_aot_result,
+        compile_aot(/*sanitize_memory=*/false, /*track_origins=*/0));
+    EXPECT_FALSE(cpu_aot_result->proto().has_sanitizer_options());
+  }
+
+  // Instrumented AOT compilation records msan_enabled and msan_track_origins.
+  if (!llvm::Triple(kTargetTripleForHost).isRISCV()) {
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<CpuAotCompilationResult> cpu_aot_result,
+        compile_aot(/*sanitize_memory=*/true, /*track_origins=*/2));
+    EXPECT_TRUE(cpu_aot_result->proto().has_sanitizer_options());
+    EXPECT_TRUE(cpu_aot_result->proto().sanitizer_options().msan_enabled());
+    EXPECT_EQ(cpu_aot_result->proto().sanitizer_options().msan_track_origins(),
+              2);
+  }
+
+  // Invalid msan_track_origins values are rejected at compile time.
+  for (int invalid_track_origins : {-1, 3}) {
+    EXPECT_THAT(compile_aot(/*sanitize_memory=*/true, invalid_track_origins),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("sanitize_memory_track_origins")));
+  }
+
+  // Export records the host's msan settings.
+  {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnVerifiedModule(kHlo));
+    se::StreamExecutor* stream_exec = backend().default_stream_executor();
+    Compiler::CompileOptions compile_options;
+    ASSERT_OK_AND_ASSIGN(module,
+                         compiler->RunHloPasses(std::move(module), stream_exec,
+                                                compile_options));
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<Executable> executable,
+        compiler->RunBackend(std::move(module), stream_exec, compile_options));
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<CompiledModule> aot_result,
+                         compiler->Export(executable.get()));
+    auto* cpu_aot_result =
+        absl::down_cast<CpuAotCompilationResult*>(aot_result.get());
+    EXPECT_EQ(cpu_aot_result->proto().has_sanitizer_options(),
+              IrCompiler::HostMsanEnabled());
+    EXPECT_EQ(cpu_aot_result->proto().sanitizer_options().msan_enabled(),
+              IrCompiler::HostMsanEnabled());
+    EXPECT_EQ(cpu_aot_result->proto().sanitizer_options().msan_track_origins(),
+              IrCompiler::HostMsanTrackOrigins());
+  }
 }
 
 }  // namespace

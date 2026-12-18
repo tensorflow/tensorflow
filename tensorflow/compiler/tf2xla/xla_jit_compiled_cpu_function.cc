@@ -22,6 +22,7 @@ limitations under the License.
 #include <vector>
 
 #include "absl/status/status.h"
+#include "absl/status/statusor.h"
 #include "absl/types/span.h"
 #include "tensorflow/compiler/tf2xla/tf2xla.h"
 #include "tensorflow/compiler/tf2xla/tf2xla.pb.h"
@@ -189,7 +190,9 @@ XlaJitCompiledCpuFunction::Compile(
             // owned by XlaJitCompiledCpuFunction.
             /*obj_files=*/{}, /*symbols=*/{},
             cpu_executable->thunks().thunk_sequence(),
-            /*function_library=*/nullptr));
+            /*function_library=*/nullptr,
+            /*target_machine_options=*/{}, /*data_layout=*/"",
+            cpu_executable->sanitizer_options()));
 
     const std::optional<size_t> temp_allocation_index =
         compilation_result->temp_allocation_index();

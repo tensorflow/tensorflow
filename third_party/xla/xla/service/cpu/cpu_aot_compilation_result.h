@@ -110,7 +110,9 @@ class CpuAotCompilationResult : public CompiledModule {
       std::unique_ptr<FunctionLibrary> function_library,
       TargetMachineOptionsProto target_machine_options =
           TargetMachineOptionsProto(),
-      std::string data_layout = "");
+      std::string data_layout = "",
+      std::optional<CompilationResultProto::SanitizerOptions>
+          sanitizer_options = std::nullopt);
 
   ~CpuAotCompilationResult() override = default;
 
@@ -187,8 +189,9 @@ class CpuAotCompilationResult : public CompiledModule {
       std::optional<size_t> temp_allocation_index,
       std::vector<BufferAllocationInfo> buffer_allocation_infos,
       std::unique_ptr<FunctionLibrary> function_library,
-      TargetMachineOptionsProto target_machine_options,
-      std::string data_layout);
+      TargetMachineOptionsProto target_machine_options, std::string data_layout,
+      std::optional<CompilationResultProto::SanitizerOptions>
+          sanitizer_options);
 
   explicit CpuAotCompilationResult(
       CompilationResultProto proto, std::unique_ptr<HloModule> module,

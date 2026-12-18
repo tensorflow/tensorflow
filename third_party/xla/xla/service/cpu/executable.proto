@@ -95,6 +95,16 @@ message CompilationResultProto {
     KERNELS = 2;
   }
 
+  // Sanitizer instrumentation that the compiled object code was built with.
+  message SanitizerOptions {
+    // True when compiled with MemorySanitizer. Also implied when
+    // `msan_track_origins > 0`.
+    bool msan_enabled = 1;
+    // Level of msan origin tracking (0 = off, 1 = without store history,
+    // 2 = with store history).
+    int32 msan_track_origins = 2;
+  }
+
   HloModuleProtoWithConfig hlo_module = 1;
   BufferAssignmentProto buffer_assignment = 2;
   string entry_function_name = 3;
@@ -109,4 +119,6 @@ message CompilationResultProto {
   // Set when compiled with `xla_cpu_aot_emit_shared_object`. The `object_files`
   // are still populated, for loaders that don't support shared objects.
   SharedObjectProto shared_object = 12;
+
+  SanitizerOptions sanitizer_options = 13;
 }
