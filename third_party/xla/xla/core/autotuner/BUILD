@@ -635,9 +635,9 @@ tf_proto_library(
     deps = [
         "//xla:autotuning_proto",
         "//xla/backends/cpu:ynn_fusion_options_proto",
+        "//xla/backends/cpu/core:backend_config_proto",
         "//xla/backends/gpu/core:backend_configs_proto",
         "//xla/codegen/xtile:xtile_config_proto",
-        "//xla/service/cpu:backend_config_proto",
         "//xla/tsl/protobuf:dnn_proto",
     ],
 )

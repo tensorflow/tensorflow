@@ -21,9 +21,9 @@ limitations under the License.
 #include "absl/log/log.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "xla/backends/cpu/core/backend_config.pb.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/pass/hlo_pass_interface.h"
-#include "xla/service/cpu/backend_config.pb.h"
 #include "xla/util.h"
 #include "xla/xla_data.pb.h"
 

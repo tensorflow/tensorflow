@@ -22,12 +22,12 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "unsupported/Eigen/CXX11/Tensor"
+#include "xla/backends/cpu/libraries/onednn/onednn_convolution.h"
+#include "xla/backends/cpu/libraries/onednn/onednn_matmul.h"
+#include "xla/backends/cpu/libraries/onednn/onednn_util.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/pass/hlo_pass_interface.h"
-#include "xla/service/cpu/onednn_convolution.h"
-#include "xla/service/cpu/onednn_matmul.h"
-#include "xla/service/cpu/onednn_util.h"
 #include "xla/tsl/platform/threadpool.h"
 
 namespace xla {

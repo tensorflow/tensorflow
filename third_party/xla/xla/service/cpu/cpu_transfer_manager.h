@@ -16,56 +16,7 @@ limitations under the License.
 #ifndef XLA_SERVICE_CPU_CPU_TRANSFER_MANAGER_H_
 #define XLA_SERVICE_CPU_CPU_TRANSFER_MANAGER_H_
 
-#include <vector>
-
-#include "absl/status/status.h"
-#include "absl/status/statusor.h"
-#include "absl/types/span.h"
-#include "xla/backends/cpu/runtime/xfeed_manager.h"
-#include "xla/literal.h"
-#include "xla/service/generic_transfer_manager.h"
-#include "xla/service/transfer_manager.h"
-#include "xla/stream_executor/device_address.h"
-#include "xla/stream_executor/stream_executor.h"
-#include "xla/xla_data.pb.h"
-
-namespace xla {
-
-// An implementation of the XLA GenericTransferManager that
-// handles CPU-specific infeed.
-class CpuTransferManager : public GenericTransferManager {
- public:
-  CpuTransferManager();
-  ~CpuTransferManager() override {}
-
-  absl::Status TransferLiteralToInfeed(se::StreamExecutor* executor,
-                                       const LiteralSlice& literal) override;
-  absl::Status TransferLiteralFromOutfeed(
-      se::StreamExecutor* executor, MutableBorrowingLiteral literal) override;
-
-  bool CanShapedBufferBeAccessedNow(
-      se::StreamExecutor* executor,
-      const ShapedBuffer& device_buffer) const override {
-    return true;
-  }
-
-  bool CanBufferBeAccessedNow(
-      se::StreamExecutor* executor,
-      const se::DeviceAddressBase& device_buffer) const override {
-    return true;
-  }
-
-  absl::Status ReadDynamicShapes(se::Stream* stream,
-                                 const ShapedBuffer* device_buffer,
-                                 Shape* device_shape) override;
-
- private:
-  bool PackSubbyteTypes() const override { return true; }
-
-  CpuTransferManager(const CpuTransferManager&) = delete;
-  CpuTransferManager& operator=(const CpuTransferManager&) = delete;
-};
-
-}  // namespace xla
+// IWYU pragma: private, include "xla/backends/cpu/runtime/transfer_manager/cpu_transfer_manager.h"
+#include "xla/backends/cpu/runtime/transfer_manager/cpu_transfer_manager.h"  // IWYU pragma: export // INLINER_FORWARD_TO
 
 #endif  // XLA_SERVICE_CPU_CPU_TRANSFER_MANAGER_H_

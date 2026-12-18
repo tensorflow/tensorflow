@@ -22,13 +22,13 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/strings/string_view.h"
 #include "xla/backends/cpu/core/autotuner/cpu_codegen_backend.h"
+#include "xla/backends/cpu/core/backend_config.pb.h"
 #include "xla/backends/cpu/ynn_fusion_options.pb.h"
 #include "xla/core/autotuner/codegen_backend.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/service/compiler.h"
-#include "xla/service/cpu/backend_config.pb.h"
 
 namespace xla::cpu {
 namespace {

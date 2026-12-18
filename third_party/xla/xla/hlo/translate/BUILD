@@ -60,11 +60,11 @@ xla_cc_binary(
     testonly = True,
     srcs = ["xla_translate_main.cc"],
     deps = [
+        "//xla/backends/cpu/runtime/transfer_manager:cpu_transfer_manager",
         "//xla/hlo/translate/hlo_to_mhlo:translate_registration",
         "//xla/hlo/translate/mhlo_to_hlo:translate_registration",
         "//xla/hlo/translate/stablehlo_to_hlo:translate_registration",
         "//xla/service/cpu:cpu_compiler",
-        "//xla/service/cpu:cpu_transfer_manager",
         "//xla/stream_executor/host:host_platform",
         "@llvm-project//llvm:Support",
         "@llvm-project//mlir:IR",

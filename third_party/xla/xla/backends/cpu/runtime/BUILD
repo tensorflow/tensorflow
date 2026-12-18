@@ -313,10 +313,10 @@ tf_proto_library(
         "//xla:xla_data_proto",
         "//xla/backends/cpu:xnn_fusion_options_proto",
         "//xla/backends/cpu:ynn_fusion_options_proto",
+        "//xla/backends/cpu/libraries/onednn:onednn_config_proto",
         "//xla/service:buffer_assignment_proto",
         "//xla/service:hlo_proto",
         "//xla/service:shaped_slice_proto",
-        "//xla/service/cpu:onednn_config_proto",
     ],
 )
 

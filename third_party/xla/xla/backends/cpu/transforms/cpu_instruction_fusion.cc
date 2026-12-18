@@ -31,7 +31,6 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/transforms/instruction_fusion.h"
 #include "xla/layout_util.h"
-#include "xla/service/cpu/cpu_options.h"
 #include "xla/service/fusion_node_indexing_evaluation.h"
 #include "xla/service/pattern_matcher.h"
 #include "xla/shape_util.h"

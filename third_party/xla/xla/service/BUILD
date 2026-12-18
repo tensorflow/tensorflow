@@ -1050,8 +1050,8 @@ cc_library(
     name = "cpu_plugin",
     deps = [
         ":service",
+        "//xla/backends/cpu/runtime/transfer_manager:cpu_transfer_manager",
         "//xla/service/cpu:cpu_compiler",
-        "//xla/service/cpu:cpu_transfer_manager",
         "//xla/stream_executor/host:host_platform",
     ],
 )
@@ -1287,6 +1287,7 @@ cc_library(
         "//xla/backends/gpu:__pkg__",
         "//xla/backends/gpu/ffi:__pkg__",
         "//xla:native_custom_call_handler_allowlist",
+        "//xla/backends/cpu/runtime:__subpackages__",
         "//xla/backends/gpu/runtime:__subpackages__",
         "//xla/backends/gpu/tests:__pkg__",
         "//xla/backends/gpu/hlo/transforms:__subpackages__",
