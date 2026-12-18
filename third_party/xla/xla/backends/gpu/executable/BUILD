@@ -47,7 +47,7 @@ tf_proto_library(
         "//xla/service:gpu_topology_proto",
         "//xla/service:hlo_proto",
         "//xla/service/cpu:executable_proto",
-        "//xla/stream_executor:device_description_proto",
+        "//xla/stream_executor:gpu_compute_capability_proto",
         "//xla/stream_executor/abi:executable_abi_version_proto",
     ],
 )

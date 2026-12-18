@@ -41,6 +41,7 @@ cc_library(
         "//xla/service:hlo_proto_cc",
         "//xla/service/cpu:executable_proto_cc",
         "//xla/stream_executor:device_description_proto_cc",
+        "//xla/stream_executor:gpu_compute_capability_proto_cc",
         "//xla/stream_executor/abi:executable_abi_version_proto_cc",
         "//xla/tsl/util:fixed_option_set_flag",
         "//xla/tsl/util:sorted_range",

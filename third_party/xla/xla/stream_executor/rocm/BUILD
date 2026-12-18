@@ -34,6 +34,7 @@ load(
     "//xla/tsl:tsl.bzl",
     "internal_visibility",
 )
+load("//xla/tsl/platform:build_config.bzl", "tf_proto_library")
 load("//xla/tsl/platform:build_config_root.bzl", "if_static")
 load("//xla/tsl/platform:rules_cc.bzl", "cc_library")
 
@@ -48,11 +49,16 @@ package_group(
     packages = stream_executor_friends(),
 )
 
+tf_proto_library(
+    name = "rocm_compute_capability_proto",
+    srcs = ["rocm_compute_capability.proto"],
+)
+
 cc_library(
     name = "rocm_compute_capability",
     hdrs = ["rocm_compute_capability.h"],
     deps = [
-        "//xla/stream_executor:device_description_proto_cc",
+        ":rocm_compute_capability_proto_cc",
         "@com_google_absl//absl/strings",
     ],
 )
@@ -87,7 +93,7 @@ xla_cc_test(
     srcs = ["rocm_compute_capability_test.cc"],
     deps = [
         ":rocm_compute_capability",
-        "//xla/stream_executor:device_description_proto_cc",
+        ":rocm_compute_capability_proto_cc",
         "//xla/tsl/util/proto:proto_matchers",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_googletest//:gtest_main",

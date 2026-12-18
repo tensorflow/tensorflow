@@ -78,8 +78,8 @@ limitations under the License.
 #include "xla/codegen/emitters/transforms/atomic_rmw_utils.h"
 #include "xla/codegen/emitters/transforms/lower_tensors_common.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
-#include "xla/stream_executor/device_description.h"
-#include "xla/stream_executor/device_description.pb.h"
+#include "xla/stream_executor/gpu_compute_capability.h"
+#include "xla/stream_executor/gpu_compute_capability.pb.h"
 #include "xla/stream_executor/rocm/rocm_compute_capability.h"
 #include "xla/util.h"
 

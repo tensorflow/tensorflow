@@ -51,6 +51,7 @@ limitations under the License.
 #include "xla/service/hlo.pb.h"
 #include "xla/stream_executor/abi/executable_abi_version.pb.h"
 #include "xla/stream_executor/device_description.pb.h"
+#include "xla/stream_executor/gpu_compute_capability.pb.h"
 #include "xla/tsl/util/fixed_option_set_flag.h"
 #include "xla/tsl/util/sorted_range.h"
 #include "xla/util/split_proto/human_readable_aot_executable.pb.h"

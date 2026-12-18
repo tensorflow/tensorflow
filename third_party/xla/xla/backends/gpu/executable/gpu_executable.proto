@@ -24,7 +24,7 @@ import "xla/service/gpu_topology.proto";
 import "xla/service/hlo.proto";
 import "xla/shape_util.proto";
 import "xla/stream_executor/abi/executable_abi_version.proto";
-import "xla/stream_executor/device_description.proto";
+import "xla/stream_executor/gpu_compute_capability.proto";
 import "xla/xla.proto";
 import "xla/xla_data.proto";
 

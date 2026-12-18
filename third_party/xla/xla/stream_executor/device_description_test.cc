@@ -22,7 +22,6 @@ limitations under the License.
 #include <gtest/gtest.h>
 #include "absl/status/status_matchers.h"
 #include "xla/backends/gpu/target_config/target_config.h"
-#include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.pb.h"
 #include "xla/stream_executor/rocm/rocm_compute_capability.h"
 #include "xla/stream_executor/semantic_version.h"
@@ -188,32 +187,6 @@ TEST(RocmComputeCapability, Accessors) {
   EXPECT_FALSE(RocmComputeCapability{"gfx1250"}.has_peer_visible_atomics());
   EXPECT_FALSE(
       RocmComputeCapability{"gfx1250-strict"}.has_peer_visible_atomics());
-}
-
-TEST(GpuComputeCapability, SupportsClusterLaunch) {
-  EXPECT_FALSE(GpuComputeCapability(CudaComputeCapability::Ampere())
-                   .SupportsClusterLaunch());
-  EXPECT_TRUE(GpuComputeCapability(CudaComputeCapability::Hopper())
-                  .SupportsClusterLaunch());
-  EXPECT_TRUE(GpuComputeCapability(CudaComputeCapability::Blackwell())
-                  .SupportsClusterLaunch());
-  EXPECT_FALSE(GpuComputeCapability(RocmComputeCapability("gfx950"))
-                   .SupportsClusterLaunch());
-  EXPECT_TRUE(GpuComputeCapability(RocmComputeCapability("gfx1250"))
-                  .SupportsClusterLaunch());
-  EXPECT_TRUE(GpuComputeCapability(RocmComputeCapability("gfx1250-strict"))
-                  .SupportsClusterLaunch());
-}
-
-TEST(GpuComputeCapability, ProtoConversion) {
-  EXPECT_THAT(
-      GpuComputeCapability::FromProto(
-          GpuComputeCapability(CudaComputeCapability::Volta()).ToProto()),
-      IsOkAndHolds(GpuComputeCapability(CudaComputeCapability::Volta())));
-  EXPECT_THAT(
-      GpuComputeCapability::FromProto(
-          GpuComputeCapability(RocmComputeCapability("gfx908")).ToProto()),
-      IsOkAndHolds(GpuComputeCapability(RocmComputeCapability("gfx908"))));
 }
 
 TEST(ExecutionUnitDescription, ProtoConversion) {
