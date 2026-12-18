@@ -18,7 +18,6 @@ limitations under the License.
 
 #include "absl/algorithm/container.h"
 #include "tensorflow/compiler/tf2xla/lib/broadcast.h"
-#include "tensorflow/compiler/tf2xla/mlir_xla_op_kernel.h"
 #include "tensorflow/compiler/tf2xla/xla_op_kernel.h"
 #include "tensorflow/compiler/tf2xla/xla_op_registry.h"
 #include "xla/hlo/builder/xla_builder.h"
@@ -81,7 +80,7 @@ class SelectOp : public XlaOpKernel {
   void operator=(const SelectOp&) = delete;
 };
 
-REGISTER_XLA_OP(Name("Select"), MlirXlaOpKernel);
+REGISTER_XLA_OP(Name("Select"), SelectOp);
 
 class SelectOpV2 : public XlaOpKernel {
  public:

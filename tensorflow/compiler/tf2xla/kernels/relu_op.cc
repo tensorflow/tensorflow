@@ -17,7 +17,8 @@ limitations under the License.
 
 #include "tensorflow/compiler/tf2xla/kernels/relu_op.h"
 
-#include "tensorflow/compiler/tf2xla/mlir_xla_op_kernel.h"
+#include "absl/status/status.h"
+#include "absl/strings/str_cat.h"
 #include "tensorflow/compiler/tf2xla/xla_helpers.h"
 #include "tensorflow/compiler/tf2xla/xla_op_kernel.h"
 #include "tensorflow/compiler/tf2xla/xla_op_registry.h"
@@ -41,8 +42,23 @@ XlaOp Relu6(XlaOp x) {
 namespace tensorflow {
 namespace {
 
-REGISTER_XLA_OP(Name("Relu"), MlirXlaOpKernel);
-REGISTER_XLA_OP(Name("Relu6"), MlirXlaOpKernel);
+class ReluOp : public XlaOpKernel {
+ public:
+  explicit ReluOp(OpKernelConstruction* ctx) : XlaOpKernel(ctx) {}
+  void Compile(XlaOpKernelContext* ctx) override {
+    ctx->SetOutput(0, xla::Relu(ctx->Input(0)));
+  }
+};
+REGISTER_XLA_OP(Name("Relu"), ReluOp);
+
+class Relu6Op : public XlaOpKernel {
+ public:
+  explicit Relu6Op(OpKernelConstruction* ctx) : XlaOpKernel(ctx) {}
+  void Compile(XlaOpKernelContext* ctx) override {
+    ctx->SetOutput(0, xla::Relu6(ctx->Input(0)));
+  }
+};
+REGISTER_XLA_OP(Name("Relu6"), Relu6Op);
 
 class LeakyReluOp : public XlaOpKernel {
  public:
@@ -60,7 +76,26 @@ class LeakyReluOp : public XlaOpKernel {
 };
 REGISTER_XLA_OP(Name("LeakyRelu"), LeakyReluOp);
 
-REGISTER_XLA_OP(Name("ReluGrad"), MlirXlaOpKernel);
+class ReluGradOp : public XlaOpKernel {
+ public:
+  explicit ReluGradOp(OpKernelConstruction* ctx) : XlaOpKernel(ctx) {}
+  void Compile(XlaOpKernelContext* ctx) override {
+    const TensorShape gradients_shape = ctx->InputShape(0);
+    const TensorShape features_shape = ctx->InputShape(1);
+    OP_REQUIRES(ctx, gradients_shape.IsSameSize(features_shape),
+                absl::InvalidArgumentError(
+                    absl::StrCat("Inputs to ReluGrad must have the same size: ",
+                                 gradients_shape.DebugString(), " vs. ",
+                                 features_shape.DebugString())));
+    xla::XlaOp gradients = ctx->Input(0);
+    xla::XlaOp features = ctx->Input(1);
+    xla::XlaOp zero =
+        xla::Broadcast(XlaHelpers::Zero(ctx->builder(), ctx->input_type(0)),
+                       features_shape.dim_sizes());
+    ctx->SetOutput(0, xla::Select(xla::Gt(features, zero), gradients, zero));
+  }
+};
+REGISTER_XLA_OP(Name("ReluGrad"), ReluGradOp);
 
 class Relu6GradOp : public XlaOpKernel {
  public:
