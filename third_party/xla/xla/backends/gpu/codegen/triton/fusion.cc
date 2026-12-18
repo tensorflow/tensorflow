@@ -255,6 +255,9 @@ xla::Future<KernelReuseCache::Kernel> TritonFusion::EmitKernel(
   // `TextFormat::Printer` rather than `ShortDebugString` so the key is
   // deterministic across processes).
   std::string discriminator = "TritonFusion";
+  if (frontend::DoesPdlLaunch(fusion)) {
+    absl::StrAppend(&discriminator, ",pdl_launch");
+  }
   if (analysis_.fusion_backend_config().has_block_level_fusion_config()) {
     tsl::protobuf::TextFormat::Printer printer;
     printer.SetSingleLineMode(true);

@@ -423,9 +423,12 @@ AsyncThunkSequence MlirKernelFusion::Emit(
                    emitters::KernelArguments::Create(
                        thunk_emitter_context.buffer_assignment(),
                        GetDefaultBufferAlignment(), &fusion));
+  std::string discriminator = "MlirKernelFusion";
+  if (frontend::DoesPdlLaunch(fusion)) {
+    absl::StrAppend(&discriminator, ",pdl_launch");
+  }
   // The hints depend on which operands other instructions read, which the
   // fused computation and the arguments do not capture.
-  std::string discriminator = "MlirKernelFusion";
   if (NontemporalHintsEnabled(fusion,
                               thunk_emitter_context.gpu_device_info())) {
     absl::StrAppend(&discriminator, ",nontemporal_hints,read_elsewhere=");

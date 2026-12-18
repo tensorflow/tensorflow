@@ -813,6 +813,35 @@ TEST_F(MlirKernelFusionTest, OtherReadersShareKernelWhenHintsDisabled) {
               absl_testing::IsOkAndHolds(1));
 }
 
+TEST_F(MlirKernelFusionTest, PdlLaunchFusionsGetDistinctKernel) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"(
+    fused_computation0 {
+      ROOT %p0 = f32[100] parameter(0)
+    }
+    fused_computation1 {
+      ROOT %p0 = f32[100] parameter(0)
+    }
+    fused_computation2 {
+      ROOT %p0 = f32[100] parameter(0)
+    }
+    ENTRY main {
+      %p0 = f32[100] parameter(0)
+      %p1 = f32[100] parameter(1)
+      %p2 = f32[100] parameter(2)
+      %fusion0 = f32[100] fusion(%p0), kind=kLoop, calls=fused_computation0
+      %fusion1 = f32[100] fusion(%p1), kind=kLoop, calls=fused_computation1,
+        frontend_attributes={xla.pdl_launch="true"}
+      %fusion2 = f32[100] fusion(%p2), kind=kLoop, calls=fused_computation2,
+        frontend_attributes={xla.pdl_launch="true"}
+      ROOT %tuple = (f32[100], f32[100], f32[100])
+        tuple(%fusion0, %fusion1, %fusion2)
+    })"));
+  // %fusion1 and %fusion2 share a kernel; %fusion0 gets its own.
+  EXPECT_THAT(CountCompiledKernelsOnMI300(*module),
+              absl_testing::IsOkAndHolds(2));
+}
+
 }  // namespace
 }  // namespace gpu
 }  // namespace xla

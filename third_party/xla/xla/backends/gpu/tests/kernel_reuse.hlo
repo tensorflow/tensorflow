@@ -1,4 +1,4 @@
-// RUN: hlo-opt %s --platform=gpu --stage=llvm-before-optimizations --xla_gpu_target_config_filename=%S/../target_config/specs/%{GPU}.txtpb --split-input-file | FileCheck --check-prefixes=CHECK,CHECK-%{PTX} %s
+// RUN: hlo-opt %s --platform=gpu --stage=llvm-before-optimizations --xla_gpu_target_config_filename=%S/../target_config/specs/%{GPU}.txtpb --split-input-file | FileCheck --check-prefixes=CHECK,CHECK-%{PTX},CHECK-%{GPU} --allow-unused-prefixes %s
 // RUN: hlo-opt %s --platform=gpu --stage=llvm-before-optimizations --xla_gpu_target_config_filename=%S/../target_config/specs/%{GPU}.txtpb --split-input-file | FileCheck --check-prefix=NOINV %s
 
 // Loads are not invariant over the whole program.
@@ -48,13 +48,28 @@ ENTRY main {
 
 // -----
 
-// All (Triton) fusions must reuse the same kernel:
+// All (Triton) fusions with matching PDL launch state reuse the same kernel.
+// Example: on Hopper+ (h100_sxm, b200), dot1 and dot2 each have a successor
+// fusion so both get PDL launch and share @triton_gemm_dot1; dot0 is last so
+// it gets its own kernel without launch_dependents. On older GPUs and ROCm,
+// all three share @triton_gemm_dot1.
 // CHECK-LABEL: target triple
 // CHECK-PTX-NOT: define ptx_kernel void
 // CHECK-GCN-NOT: define amdgpu_kernel void
 // CHECK-PTX: define ptx_kernel void @triton_gemm_dot1(
+// CHECK-h100_sxm: call void @llvm.nvvm.griddepcontrol.launch.dependents()
+// CHECK-h100_sxm-NOT: define ptx_kernel void
+// CHECK-h100_sxm: define ptx_kernel void @triton_gemm_dot0(
+// CHECK-h100_sxm-NOT: call void @llvm.nvvm.griddepcontrol.launch.dependents()
+// CHECK-h100_sxm-NOT: define ptx_kernel void
+// CHECK-b200: call void @llvm.nvvm.griddepcontrol.launch.dependents()
+// CHECK-b200-NOT: define ptx_kernel void
+// CHECK-b200: define ptx_kernel void @triton_gemm_dot0(
+// CHECK-b200-NOT: call void @llvm.nvvm.griddepcontrol.launch.dependents()
+// CHECK-b200-NOT: define ptx_kernel void
+// CHECK-a100_pcie_80-NOT: define ptx_kernel void
+// CHECK-a6000-NOT: define ptx_kernel void
 // CHECK-GCN: define amdgpu_kernel void @triton_gemm_dot1(
-// CHECK-PTX-NOT: define ptx_kernel void
 // CHECK-GCN-NOT: define amdgpu_kernel void
 
 HloModule t, is_scheduled=true
@@ -90,14 +105,28 @@ triton_gemm_dot1 {
     backend_config={sizes:[16]}
 }
 
+triton_gemm_dot2 {
+  parameter_1.2 = f16[15,19]{1,0} parameter(1)
+  parameter_0.2 = s8[19,17]{1,0} parameter(0)
+  a = f16[15,19]{1,0} copy(parameter_1.2)
+  c = f16[19,17]{1,0} convert(parameter_0.2)
+  b = f16[19,17]{1,0} copy(c)
+  ROOT dot2.1 = f16[15,17]{1,0} dot(a, b),
+    lhs_contracting_dims={1}, rhs_contracting_dims={0},
+    backend_config={sizes:[16]}
+}
+
 ENTRY e {
+  p5 = s8[19,17]{1,0} parameter(5)
+  p4 = f16[15,19]{1,0} parameter(4)
   p3 = s8[19,17]{1,0} parameter(3)
   p2 = f16[15,19]{1,0} parameter(2)
   p1 = s8[19,17]{1,0} parameter(1)
   p0 = f16[15,19]{1,0} parameter(0)
   triton_gemm_dot1 = f16[15,17]{1,0} fusion(p3, p2), kind=kCustom, calls=triton_gemm_dot1, backend_config="{\"fusion_backend_config\": {kind: \"__triton_nested_gemm_fusion\", block_level_fusion_config: {\"output_tiles\":[{\"sizes\":[\"16\",\"16\"]}], \"num_stages\":\"4\", \"num_warps\":\"4\", \"num_ctas\":\"1\"}}}"
+  triton_gemm_dot2 = f16[15,17]{1,0} fusion(p5, p4), kind=kCustom, calls=triton_gemm_dot2, backend_config="{\"fusion_backend_config\": {kind: \"__triton_nested_gemm_fusion\", block_level_fusion_config: {\"output_tiles\":[{\"sizes\":[\"16\",\"16\"]}], \"num_stages\":\"4\", \"num_warps\":\"4\", \"num_ctas\":\"1\"}}}"
   triton_gemm_dot0 = f16[15,17]{1,0} fusion(p1, p0), kind=kCustom, calls=triton_gemm_dot0, backend_config="{\"fusion_backend_config\": {kind: \"__triton_nested_gemm_fusion\", block_level_fusion_config: {\"output_tiles\":[{\"sizes\":[\"16\",\"16\"]}], \"num_stages\":\"4\", \"num_warps\":\"4\", \"num_ctas\":\"1\"}}}"
-  ROOT tuple = (f16[15,17]{1,0}, f16[15,17]{1,0}) tuple(triton_gemm_dot0, triton_gemm_dot1)
+  ROOT tuple = (f16[15,17]{1,0}, f16[15,17]{1,0}, f16[15,17]{1,0}) tuple(triton_gemm_dot0, triton_gemm_dot1, triton_gemm_dot2)
 }
 
 // -----
