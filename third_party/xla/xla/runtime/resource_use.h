@@ -44,11 +44,17 @@ class Resource {
     // Stateful RNG operations (`rng-get-and-update-state`) share an executable
     // wide counter and must be scheduled deterministically.
     kRngState,
+
+    // Launch-order scheduling constraint where the dependent operation can
+    // begin once the dependency operation has started, without waiting for
+    // completion.
+    kLaunchOrder,
   };
 
   static constexpr Kind kToken = Kind::kToken;
   static constexpr Kind kCollectiveCommunicator = Kind::kCollectiveCommunicator;
   static constexpr Kind kRngState = Kind::kRngState;
+  static constexpr Kind kLaunchOrder = Kind::kLaunchOrder;
 
   // Creates a resource of the given kind. `kRngState` is rejected (CHECK
   // failure) because it requires a backend subclass that owns the counter.
@@ -67,6 +73,8 @@ class Resource {
         return "collective_communicator";
       case Kind::kRngState:
         return "rng_state";
+      case Kind::kLaunchOrder:
+        return "launch_order";
     }
   }
 

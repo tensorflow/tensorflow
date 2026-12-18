@@ -55,8 +55,8 @@ namespace xla {
 //
 // Resources can require an execution order (an operation must wait for all
 // dependencies to finish executing) or a scheduling barrier (an operation must
-// wait for all dependencies to start executing). Currently all resources use
-// execution order; see `NodeEdge::Kind` for details.
+// wait for all dependencies to start executing). See `NodeEdge::Kind` for
+// details.
 //
 // We use buffer and resource use conflicts to define an execution order of
 // operations as a directed acyclic graph (DAG) that satisfies all dependencies.
@@ -122,9 +122,7 @@ class ExecutionGraph {
       // If two operations have a scheduling edge between them, then the
       // dependent operation must be scheduled (start execution) after the
       // dependency operation has been scheduled (started execution), without
-      // waiting for it to finish. Currently no `Resource::Kind` uses
-      // `kScheduling`; it is retained for operations whose `Execute()` starts
-      // work in a deterministic order across ranks before returning.
+      // waiting for it to finish.
       kScheduling,
 
       // If two operations have an execution edge between them, then the
@@ -135,16 +133,17 @@ class ExecutionGraph {
       kExecution,
     };
 
-    // Currently all resources map to `kExecution`. `kCollectiveCommunicator`
-    // cannot use `kScheduling` because container operations (such as while
-    // loops and conditionals) may return from `Execute()` before their nested
-    // collectives have started.
+    // `kCollectiveCommunicator` cannot use `kScheduling` because container
+    // operations (such as while loops and conditionals) may return from
+    // `Execute()` before their nested collectives have started.
     static constexpr NodeEdge::Kind KindOf(Resource::Kind resource) {
       switch (resource) {
         case Resource::kToken:
         case Resource::kCollectiveCommunicator:
         case Resource::kRngState:
           return NodeEdge::Kind::kExecution;
+        case Resource::kLaunchOrder:
+          return NodeEdge::Kind::kScheduling;
       }
     }
 
@@ -165,17 +164,38 @@ class ExecutionGraph {
   };
 
   // NodeDef defines a dependency-based execution order for all operations.
-  struct NodeDef {
+  class NodeDef {
+   public:
+    NodeDef() = default;
+    NodeDef(NodeId id, absl::Span<const NodeEdge> in_edges,
+            absl::Span<const NodeEdge> out_edges, int64_t priority)
+        : id(id),
+          in_edges(in_edges),
+          out_edges(out_edges),
+          priority(priority),
+          is_sink_(IsSink(out_edges)) {}
+
     NodeId id = kInvalidNodeId;
 
     absl::Span<const NodeEdge> in_edges;
     absl::Span<const NodeEdge> out_edges;
+    bool is_sink() const { return is_sink_; }
 
     // When doing the transitive reduction, we assign a priority to each node
     // based on the number of nodes that are reachable from the given node. The
     // assumption is that by executing nodes with higher priority first we will
     // unlock more nodes for execution.
     int64_t priority = 0;
+
+   private:
+    bool IsSink(absl::Span<const NodeEdge> out_edges) const {
+      // A node is a sink if it has no outgoing `kExecution` edges.
+      return absl::c_none_of(out_edges, [](NodeEdge edge) {
+        return edge.kind == NodeEdge::Kind::kExecution;
+      });
+    }
+
+    bool is_sink_ = true;
   };
 
   class Renderer {
@@ -220,7 +240,7 @@ class ExecutionGraph {
   // Source nodes are the nodes that do not have any in-edges.
   absl::Span<const NodeId> source() const { return source_; }
 
-  // Sink nodes are the nodes that do not have any out-edges.
+  // Sink nodes are the nodes that do not have any outgoing `kExecution` edges.
   absl::Span<const NodeId> sink() const { return sink_; }
 
   // Returns true if a given node id is a source node.

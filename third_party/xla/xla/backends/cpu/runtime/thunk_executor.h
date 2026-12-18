@@ -183,6 +183,7 @@ class ThunkExecutor {
 
       ABSL_CACHELINE_ALIGNED std::atomic<int64_t> counter;
       absl::Span<const NodeEdge> out_edges;
+      bool is_sink;
     };
 
     static_assert(std::is_trivially_destructible_v<Node>,
@@ -249,12 +250,10 @@ class ThunkExecutor {
                        const Thunk::ExecuteParams& params,
                        ReadyQueue& ready_queue, int64_t split_threshold);
 
-  // Processes out edges of a scheduled `node` and updates `ready_queue` with
-  // nodes that are ready to execute. Returns true if `node` had any scheduling
-  // edges, and pending nodes counter was incremented, and must be dropped when
-  // `node` is completed.
+  // Processes scheduling out edges of a scheduled `node` and updates
+  // `ready_queue` with nodes that are ready to execute.
   template <typename ReadyQueue>
-  bool ProcessScheduledOutEdges(ExecuteState* state, ExecuteState::Node& node,
+  void ProcessScheduledOutEdges(ExecuteState* state, ExecuteState::Node& node,
                                 ReadyQueue& ready_queue);
 
   // Processes out edges of a completed `node` and updates `ready_queue` with

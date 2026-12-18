@@ -77,8 +77,8 @@ ExecutionGraph::ExecutionGraph(NodesEdges nodes_in_edges,
       source_.push_back(i);
     }
 
-    // Mark nodes with empty out-edges as sink nodes.
-    if (nodes_defs_[i].out_edges.empty()) {
+    // Mark nodes with no outgoing execution edges as sink nodes.
+    if (nodes_defs_[i].is_sink()) {
       sink_.push_back(i);
     }
   }
@@ -87,7 +87,9 @@ ExecutionGraph::ExecutionGraph(NodesEdges nodes_in_edges,
   // completion of the previous node.
   for (NodeId i = 1; i < nodes_defs_.size() && is_sequential_; ++i) {
     is_sequential_ &=
-        (absl::c_count_if(nodes_defs_[i].in_edges, EdgePredicate(i - 1)) != 0);
+        absl::c_any_of(nodes_defs_[i].in_edges, [i](const NodeEdge& edge) {
+          return edge.id == i - 1 && edge.kind == kExecution;
+        });
   }
 
   VLOG(2) << absl::StreamFormat(
@@ -310,8 +312,6 @@ class TransitiveReductionDfsState {
  public:
   void PushToStack(ExecutionGraph::NodeEdge edge) {
     if (!visited_[edge.id]) {
-      ++(edge.kind == kExecution ? num_execution_edges_
-                                 : num_scheduling_edges_);
       stack_.push_back(edge);
       visited_[edge.id] = true;
     }
@@ -325,7 +325,6 @@ class TransitiveReductionDfsState {
 
   ExecutionGraph::NodeEdge PopFromStack() {
     ExecutionGraph::NodeEdge edge = stack_.back();
-    --(edge.kind == kExecution ? num_execution_edges_ : num_scheduling_edges_);
     stack_.pop_back();
     return edge;
   }
@@ -340,16 +339,9 @@ class TransitiveReductionDfsState {
     visited_.assign(num_nodes, false);
   }
 
-  bool num_execution_edges() const { return num_execution_edges_; }
-  bool num_scheduling_edges() const { return num_scheduling_edges_; }
-
  private:
   std::vector<ExecutionGraph::NodeEdge> stack_;
   std::vector<bool> visited_;
-
-  // The number of execution and scheduling edges currently in the stack.
-  size_t num_execution_edges_ = 0;
-  size_t num_scheduling_edges_ = 0;
 };
 
 }  // namespace
@@ -370,33 +362,36 @@ int64_t ExecutionGraph::RunTransitiveReductionAndUpdatePriorities(
     // Clear DFS state from previous iteration.
     state.Clear(builders.size());
 
-    // Make a copy of out edges to avoid invalidating iterators.
-    for (NodeEdge out_edge : std::vector<NodeEdge>(source_node.out_edges)) {
+    // We do two passes over out-edges, kExecution edges then kScheduling edges:
+    // 1) Every node reachable via a kExecution edge gets its direct edge
+    //    source_node->node removed (whether it's kExecution or kScheduling).
+    // 2) Every previously unvisited node reachable via a kScheduling edge gets
+    //    its direct kScheduling edge source_node->node removed.
+    for (NodeEdge::Kind pass_kind : {kExecution, kScheduling}) {
       DCHECK(state.Empty()) << "Stack must be empty at the start of the DFS";
+      // Make a copy of out edges to avoid invalidating iterators.
+      for (NodeEdge out_edge : std::vector<NodeEdge>(source_node.out_edges)) {
+        if (out_edge.kind != pass_kind) {
+          continue;
+        }
 
-      // Initialize state with nodes reachable via `out_edge`. We mark immediate
-      // out nodes as visited to correctly compute node priority below.
-      NodeDefBuilder& out_node = builders[out_edge.id];
-      state.Visited(out_edge.id);
-      state.PushToStack(out_node.out_edges);
+        // Initialize state with nodes reachable via `out_edge`. We mark
+        // immediate out nodes as visited to correctly compute node priority
+        // below.
+        NodeDefBuilder& out_node = builders[out_edge.id];
+        state.Visited(out_edge.id);
+        state.PushToStack(out_node.out_edges);
 
-      // Do a round of DFS traversal and delete redundant edges from the
-      // `source_node` to the nodes reachable via DFS.
-      while (!state.Empty()) {
-        NodeEdge node_edge = state.PopFromStack();
-        NodeDefBuilder& node = builders[node_edge.id];
+        // Do a round of DFS traversal and delete redundant edges from the
+        // `source_node` to the nodes reachable via DFS.
+        while (!state.Empty()) {
+          NodeEdge node_edge = state.PopFromStack();
+          NodeDefBuilder& node = builders[node_edge.id];
+          num_erased_edges += EraseEdge(source_node, node, pass_kind);
 
-        // If we reached `node` via a scheduling edge, then we can't remove an
-        // execution edge from the `source_node`, as we might weaker the
-        // execution order and introduce a data race.
-        bool has_scheduling_edge = out_edge.kind == kScheduling ||
-                                   node_edge.kind == kScheduling ||
-                                   state.num_scheduling_edges();
-        NodeEdge::Kind kind = has_scheduling_edge ? kScheduling : kExecution;
-        num_erased_edges += EraseEdge(source_node, node, kind);
-
-        // Keep following nodes reachable via `node` out edges.
-        state.PushToStack(node.out_edges);
+          // Keep following nodes reachable via `node` out edges.
+          state.PushToStack(node.out_edges);
+        }
       }
     }
 

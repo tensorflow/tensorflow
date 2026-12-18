@@ -273,6 +273,9 @@ AddI32Thunk::ResourceUses AddI32Thunk::resource_uses() const {
       return ResourceUses{ResourceUse::Write(*comm_resource)};
     case Resource::kRngState:
       return ResourceUses{ResourceUse::Write(*rng_resource)};
+    case Resource::kLaunchOrder:
+      LOG(FATAL) << "AddI32Thunk requires an execution-ordered resource; "
+                    "kLaunchOrder only enforces scheduling order";
   }
 }
 
@@ -593,6 +596,147 @@ TEST(ThunkExecutorTest, ExecuteOnCorrectThreadPool) {
   // non-determinism and ThunkExecutor might resume after NoOpAsyncThunk already
   // completes its execution event.
   EXPECT_GE(num_tasks, 90);
+}
+
+class LaunchOrderTestThunk final : public Thunk {
+ public:
+  LaunchOrderTestThunk(std::string name, BufferUses buffer_uses,
+                       ResourceUses resource_uses,
+                       std::vector<std::string>* trace,
+                       std::optional<tsl::AsyncValueRef<ExecuteEvent>>
+                           execute_event = std::nullopt)
+      : Thunk(Kind::kKernel, Info{std::move(name)}),
+        buffer_uses_(std::move(buffer_uses)),
+        resource_uses_(std::move(resource_uses)),
+        trace_(trace),
+        execute_event_(std::move(execute_event)) {}
+
+  tsl::AsyncValueRef<ExecuteEvent> Execute(const ExecuteParams&) final {
+    if (trace_) {
+      trace_->push_back(info().op_name);
+    }
+    return execute_event_ ? *execute_event_ : Thunk::OkExecuteEvent();
+  }
+
+  BufferUses buffer_uses() const final { return buffer_uses_; }
+  ResourceUses resource_uses() const final { return resource_uses_; }
+
+ private:
+  BufferUses buffer_uses_;
+  ResourceUses resource_uses_;
+  std::vector<std::string>* trace_;
+  std::optional<tsl::AsyncValueRef<ExecuteEvent>> execute_event_;
+};
+
+TEST(ThunkExecutorTest, LaunchOrderSyncCompletes) {
+  BufferAllocation alloc(/*index=*/0, /*size=*/80, /*color=*/0);
+  Shape shape = ShapeUtil::MakeShape(S32, {10});
+  BufferAllocation::Slice slice0(&alloc, /*offset=*/0, /*size=*/40);
+  BufferAllocation::Slice slice1(&alloc, /*offset=*/40, /*size=*/40);
+
+  auto launch_order = Resource::Create(Resource::Kind::kLaunchOrder);
+  std::vector<std::string> trace;
+
+  ThunkSequence sequence;
+  sequence.push_back(std::make_unique<LaunchOrderTestThunk>(
+      "a", LaunchOrderTestThunk::BufferUses{BufferUse::Write(slice0, shape)},
+      LaunchOrderTestThunk::ResourceUses{ResourceUse::Write(launch_order)},
+      &trace));
+  sequence.push_back(std::make_unique<LaunchOrderTestThunk>(
+      "b", LaunchOrderTestThunk::BufferUses{BufferUse::Write(slice1, shape)},
+      LaunchOrderTestThunk::ResourceUses{ResourceUse::Read(launch_order)},
+      &trace));
+
+  ASSERT_OK_AND_ASSIGN(
+      ThunkExecutor executor,
+      ThunkExecutor::Create(std::move(sequence), OptionsForTest()));
+
+  auto data = LiteralUtil::CreateFull({20}, int32_t{1});
+  BufferAllocations allocations = CreateBufferAllocations(data);
+  Thunk::ExecuteParams params = {nullptr, &allocations};
+
+  auto execute_event = executor.Execute(params);
+  EXPECT_TRUE(execute_event.IsAvailable());
+  EXPECT_TRUE(execute_event.IsConcrete());
+  EXPECT_THAT(trace, ElementsAre("a", "b"));
+}
+
+TEST(ThunkExecutorTest, LaunchOrderAsyncSinkCompletesAfterSuccessor) {
+  BufferAllocation alloc(/*index=*/0, /*size=*/80, /*color=*/0);
+  Shape shape = ShapeUtil::MakeShape(S32, {10});
+  BufferAllocation::Slice slice0(&alloc, /*offset=*/0, /*size=*/40);
+  BufferAllocation::Slice slice1(&alloc, /*offset=*/40, /*size=*/40);
+
+  auto launch_order = Resource::Create(Resource::Kind::kLaunchOrder);
+  auto event_a = tsl::MakeConstructedAsyncValueRef<Thunk::ExecuteEvent>();
+  std::vector<std::string> trace;
+
+  ThunkSequence sequence;
+  sequence.push_back(std::make_unique<LaunchOrderTestThunk>(
+      "a", LaunchOrderTestThunk::BufferUses{BufferUse::Write(slice0, shape)},
+      LaunchOrderTestThunk::ResourceUses{ResourceUse::Write(launch_order)},
+      &trace, event_a));
+  sequence.push_back(std::make_unique<LaunchOrderTestThunk>(
+      "b", LaunchOrderTestThunk::BufferUses{BufferUse::Write(slice1, shape)},
+      LaunchOrderTestThunk::ResourceUses{ResourceUse::Read(launch_order)},
+      &trace));
+
+  ASSERT_OK_AND_ASSIGN(
+      ThunkExecutor executor,
+      ThunkExecutor::Create(std::move(sequence), OptionsForTest()));
+
+  auto data = LiteralUtil::CreateFull({20}, int32_t{1});
+  BufferAllocations allocations = CreateBufferAllocations(data);
+  Thunk::ExecuteParams params = {nullptr, &allocations};
+
+  auto execute_event = executor.Execute(params);
+  EXPECT_THAT(trace, ElementsAre("a", "b"));
+  EXPECT_FALSE(execute_event.IsAvailable());
+
+  event_a.SetStateConcrete();
+  EXPECT_TRUE(execute_event.IsAvailable());
+  EXPECT_TRUE(execute_event.IsConcrete());
+}
+
+TEST(ThunkExecutorTest, LaunchOrderAsyncMixedSchedulingAndExecutionOutEdges) {
+  BufferAllocation alloc(/*index=*/0, /*size=*/80, /*color=*/0);
+  Shape shape = ShapeUtil::MakeShape(S32, {10});
+  BufferAllocation::Slice slice0(&alloc, /*offset=*/0, /*size=*/40);
+  BufferAllocation::Slice slice1(&alloc, /*offset=*/40, /*size=*/40);
+
+  auto launch_order = Resource::Create(Resource::Kind::kLaunchOrder);
+  auto event_a = tsl::MakeConstructedAsyncValueRef<Thunk::ExecuteEvent>();
+  std::vector<std::string> trace;
+
+  ThunkSequence sequence;
+  sequence.push_back(std::make_unique<LaunchOrderTestThunk>(
+      "a", LaunchOrderTestThunk::BufferUses{BufferUse::Write(slice0, shape)},
+      LaunchOrderTestThunk::ResourceUses{ResourceUse::Write(launch_order)},
+      &trace, event_a));
+  sequence.push_back(std::make_unique<LaunchOrderTestThunk>(
+      "b", LaunchOrderTestThunk::BufferUses{BufferUse::Write(slice1, shape)},
+      LaunchOrderTestThunk::ResourceUses{ResourceUse::Read(launch_order)},
+      &trace));
+  sequence.push_back(std::make_unique<LaunchOrderTestThunk>(
+      "c", LaunchOrderTestThunk::BufferUses{BufferUse::Read(slice0, shape)},
+      LaunchOrderTestThunk::ResourceUses{}, &trace));
+
+  ASSERT_OK_AND_ASSIGN(
+      ThunkExecutor executor,
+      ThunkExecutor::Create(std::move(sequence), OptionsForTest()));
+
+  auto data = LiteralUtil::CreateFull({20}, int32_t{1});
+  BufferAllocations allocations = CreateBufferAllocations(data);
+  Thunk::ExecuteParams params = {nullptr, &allocations};
+
+  auto execute_event = executor.Execute(params);
+  EXPECT_THAT(trace, ElementsAre("a", "b"));
+  EXPECT_FALSE(execute_event.IsAvailable());
+
+  event_a.SetStateConcrete();
+  EXPECT_THAT(trace, ElementsAre("a", "b", "c"));
+  EXPECT_TRUE(execute_event.IsAvailable());
+  EXPECT_TRUE(execute_event.IsConcrete());
 }
 
 //===----------------------------------------------------------------------===//

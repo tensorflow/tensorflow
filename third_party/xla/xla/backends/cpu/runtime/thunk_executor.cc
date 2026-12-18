@@ -205,7 +205,9 @@ absl::StatusOr<ThunkExecutor> ThunkExecutor::Create(
 }
 
 ThunkExecutor::ExecuteState::Node::Node(const NodeDef& node_def)
-    : counter(node_def.in_edges.size()), out_edges(node_def.out_edges) {}
+    : counter(node_def.in_edges.size()),
+      out_edges(node_def.out_edges),
+      is_sink(node_def.is_sink()) {}
 
 ThunkExecutor::ExecuteState::ExecuteState(ThunkExecutor* executor)
     : nodes(executor->execution_graph_.nodes_defs().size()),
@@ -462,8 +464,6 @@ void ThunkExecutor::Execute(std::shared_ptr<ExecuteState> state,
     int64_t cnt = node.counter.load(std::memory_order_acquire);
     DCHECK_EQ(cnt, 0) << "Node counter must be 0";
 
-    bool is_sink = node.out_edges.empty();
-
     // If we have multiple ready thunks, split the ready queue and offload
     // thunks processing to the task runner.
     int64_t num_ready_thunks = ready_queue.Size();
@@ -502,19 +502,13 @@ void ThunkExecutor::Execute(std::shared_ptr<ExecuteState> state,
       // thread and keep working on the ready queue.
       ProcessCompletedOutEdges</*process_scheduling_edges=*/true>(
           &*state, execute_event.AsPtr(), node, ready_queue,
-          /*drop_pending_nodes=*/is_sink);
+          /*drop_pending_nodes=*/node.is_sink);
 
     } else {
       // Process scheduling edges first, before waiting for the completion of
       // thunk execution. This allows to schedule more thunks without having to
       // wait for the execution completion.
-      bool inc_pending_nodes =
-          ProcessScheduledOutEdges(&*state, node, ready_queue);
-
-      // Drop pending nodes counter only if we are processing a sink node
-      // (pending counter initialized to the number of sink nodes) or we
-      // incremented it above (for scheduled but not completed thunks).
-      bool drop_pending_nodes = is_sink || inc_pending_nodes;
+      ProcessScheduledOutEdges(&*state, node, ready_queue);
 
       // If the ready queue is empty, we can move the state and lock to the
       // continuation as we no longer need them in this thread.
@@ -524,13 +518,17 @@ void ThunkExecutor::Execute(std::shared_ptr<ExecuteState> state,
       // event and resume execution on the continuation thread (ready queue
       // processing will continue on a thread that marked event completed).
       //
+      // Only sink nodes drop `pending_nodes` (initialized to `sink().size()`);
+      // non-sink nodes have an outgoing `kExecution` path to a sink node that
+      // cannot become ready until this node completes.
+      //
       // We unconditionally join the execute session by passing the session
       // lock to the callback, because having a pending execute event means
       // that we have at least one more thread that is processing the same
       // execute session. If we happen to process the last thunk in the ready
       // queue, we will forward the lock that we already hold (note that the
       // lock might be empty, if `Execute` was called by the main thread).
-      execute_event.AndThen([this, &params, &node, &thunk, drop_pending_nodes,
+      execute_event.AndThen([this, &params, &node, &thunk,
                              execute_event = execute_event.AsPtr(),
                              ready_queue = ready_queue.CreateEmptyReadyQueue(),
                              state = ABSL_PREDICT_TRUE(is_empty_ready_queue)
@@ -541,7 +539,8 @@ void ThunkExecutor::Execute(std::shared_ptr<ExecuteState> state,
                                         : params.session.Join()]() mutable {
         // Process completed out edges and maybe drop pending nodes counter.
         ProcessCompletedOutEdges</*process_scheduling_edges=*/false>(
-            &*state, execute_event, node, ready_queue, drop_pending_nodes);
+            &*state, execute_event, node, ready_queue,
+            /*drop_pending_nodes=*/node.is_sink);
 
         // If ready queue is empty, it might mean that we have completed an
         // execution and destroyed the `state`, so we make sure we don't
@@ -602,28 +601,20 @@ inline ABSL_ATTRIBUTE_ALWAYS_INLINE void ThunkExecutor::SplitReadyQueue(
 }
 
 template <typename ReadyQueue>
-bool ThunkExecutor::ProcessScheduledOutEdges(ExecuteState* state,
+void ThunkExecutor::ProcessScheduledOutEdges(ExecuteState* state,
                                              ExecuteState::Node& node,
                                              ReadyQueue& ready_queue) {
-  bool inc_pending_nodes = false;
-
   // Append ready nodes to the back of the ready queue.
+  //
+  // We don't increment `pending_nodes` here: sink nodes (nodes with no outgoing
+  // `kExecution` edges) are already counted in `pending_nodes`, and non-sink
+  // nodes have an outgoing `kExecution` path to a sink node that cannot start
+  // until this node completes.
   for (NodeEdge out_edge : node.out_edges) {
     // Do not process execution edges as they'll be processed later after thunk
     // execution is completed (async execute event becomes available).
     if (ABSL_PREDICT_TRUE(out_edge.kind == NodeEdge::Kind::kExecution)) {
       continue;
-    }
-
-    // If it is the first scheduling edge, we must increment the pending nodes
-    // counter to keep thunk executor alive until all scheduled thunks are
-    // completed. We don't need to do that for execution edges, as they have a
-    // path to sink nodes, and executor waits for the completion of all sink
-    // nodes. We must do it before we decrement the node counter, to avoid data
-    // races with the dependent thunks.
-    if (!inc_pending_nodes) {
-      state->pending_nodes.fetch_add(1, std::memory_order_relaxed);
-      inc_pending_nodes = true;
     }
 
     ExecuteState::Node& out_node = state->node(out_edge.id);
@@ -634,8 +625,6 @@ bool ThunkExecutor::ProcessScheduledOutEdges(ExecuteState* state,
       ready_queue.Push(out_edge.id);
     }
   }
-
-  return inc_pending_nodes;
 }
 
 template <bool process_scheduling_edges, typename ReadyQueue>
