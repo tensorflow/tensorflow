@@ -329,9 +329,9 @@ struct LaunchMaxPoolingNoMask_NCHW_VECT_C<Eigen::GpuDevice> {
     absl::Status status = functor::MaxPoolForwardNoMask_NCHW_VECT_C()(
         reinterpret_cast<const int32_t*>(input.flat<qint8>().data()),
         params.tensor_in_batch, params.tensor_in_rows, params.tensor_in_cols,
-        params.depth, params.out_height, params.out_width, params.window_rows,
-        params.window_cols, params.row_stride, params.col_stride,
-        params.pad_top, params.pad_left,
+        params.depth / 4, params.out_height, params.out_width,
+        params.window_rows, params.window_cols, params.row_stride,
+        params.col_stride, params.pad_top, params.pad_left,
         reinterpret_cast<int32_t*>(output->flat<qint8>().data()),
         context->eigen_gpu_device());
     if (!status.ok()) {
@@ -364,6 +364,10 @@ class MaxPoolingV2Op : public OpKernel {
     } else {
       data_format_ = FORMAT_NHWC;
     }
+    constexpr bool is_int8x4 = std::is_same_v<T, qint8>;
+    OP_REQUIRES(context, is_int8x4 == (data_format_ == FORMAT_NCHW_VECT_C),
+                absl::InvalidArgumentError(
+                    "qint8 should be used with data_format NCHW_VECT_C."));
     if (context->num_inputs() == 1) {
       OP_REQUIRES_OK(context, context->GetAttr("ksize", &ksize_));
       OP_REQUIRES(context, ksize_.size() == 4,
