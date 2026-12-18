@@ -111,6 +111,7 @@ cuFlushGPUDirectRDMAWrites
 cuFuncGetAttribute
 cuFuncGetModule
 cuFuncGetName
+cuFuncGetParamInfo
 cuFuncSetAttribute
 cuFuncSetBlockShape
 cuFuncSetCacheConfig

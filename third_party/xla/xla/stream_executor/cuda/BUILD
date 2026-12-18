@@ -1831,6 +1831,7 @@ xla_test(
     deps = [
         ":cuda_compute_capability",
         ":cuda_executor",
+        ":cuda_kernel",
         ":cuda_platform",
         ":cuda_platform_id",
         "//xla:debug_options_flags",

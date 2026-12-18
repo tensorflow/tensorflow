@@ -43,6 +43,7 @@ limitations under the License.
 #include "xla/debug_options_flags.h"
 #include "xla/stream_executor/activate_context.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
+#include "xla/stream_executor/cuda/cuda_kernel.h"
 #include "xla/stream_executor/cuda/cuda_platform.h"
 #include "xla/stream_executor/cuda/cuda_platform_id.h"
 #include "xla/stream_executor/device_address.h"
@@ -163,6 +164,42 @@ TEST(CudaExecutorTest, GetCudaKernel) {
                        GetAddI32TestKernelSpec(cuda::kCudaPlatformId));
   verify_kernel(add);
   verify_kernel(GetAddI32PtxKernelSpec());
+}
+
+TEST(CudaExecutorTest, GetKernelParamOffset) {
+  ASSERT_OK_AND_ASSIGN(Platform * platform,
+                       PlatformManager::PlatformWithName("CUDA"));
+  ASSERT_OK_AND_ASSIGN(StreamExecutor * executor,
+                       platform->ExecutorForDevice(0));
+
+  auto* cuda_executor = dynamic_cast<CudaExecutor*>(executor);
+  ASSERT_NE(cuda_executor, nullptr);
+
+  ASSERT_OK_AND_ASSIGN(KernelLoaderSpec add,
+                       GetAddI32TestKernelSpec(cuda::kCudaPlatformId));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Kernel> kernel,
+                       executor->LoadKernel(add));
+  ASSERT_OK_AND_ASSIGN(const CudaKernel* cuda_kernel,
+                       cuda_executor->GetCudaKernel(kernel.get()));
+  CUfunction func = cuda_kernel->gpu_function();
+
+  if (executor->GetDeviceDescription().driver_version() <
+      SemanticVersion{12, 4, 0}) {
+    EXPECT_THAT(cuda_executor->GetKernelParamOffset(func, 0),
+                absl_testing::StatusIs(absl::StatusCode::kUnimplemented));
+    return;
+  }
+
+  ASSERT_OK_AND_ASSIGN(size_t offset0,
+                       cuda_executor->GetKernelParamOffset(func, 0));
+  ASSERT_OK_AND_ASSIGN(size_t offset1,
+                       cuda_executor->GetKernelParamOffset(func, 1));
+  ASSERT_OK_AND_ASSIGN(size_t offset2,
+                       cuda_executor->GetKernelParamOffset(func, 2));
+  EXPECT_LT(offset0, offset1);
+  EXPECT_LT(offset1, offset2);
+  EXPECT_THAT(cuda_executor->GetKernelParamOffset(func, 99),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
 TEST(CudaExecutorTest, CreateUnifiedMemoryAllocatorWorks) {

@@ -2447,6 +2447,29 @@ absl::StatusOr<const CudaKernel*> CudaExecutor::GetCudaKernel(
   return static_cast<const CudaKernel*>(*it);
 }
 
+absl::StatusOr<size_t> CudaExecutor::GetKernelParamOffset(
+    CUfunction func, uint32_t param_index) {
+  const SemanticVersion driver_version =
+      GetDeviceDescription().driver_version();
+  if (driver_version < SemanticVersion{12, 4, 0}) {
+    return absl::UnimplementedError(absl::StrFormat(
+        "cuFuncGetParamInfo requires CUDA driver >= 12.4 (found %v).",
+        driver_version));
+  }
+  std::unique_ptr<ActivateContext> activation = Activate();
+  size_t param_offset = 0;
+  size_t param_size = 0;
+  const CUresult result =
+      cuFuncGetParamInfo(func, param_index, &param_offset, &param_size);
+  if (result == CUDA_ERROR_INVALID_VALUE) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "Invalid kernel parameter index %u for cuFuncGetParamInfo.",
+        param_index));
+  }
+  ABSL_RETURN_IF_ERROR(cuda::ToStatus(result, "Failed to query kernel param info"));
+  return param_offset;
+}
+
 absl::StatusOr<TensorMap> CudaExecutor::CreateTensorMap(
     const TmaDescriptor& tma_desc, void* global_address) {
   ABSL_ASSIGN_OR_RETURN(CUtensorMapDataType data_type,
