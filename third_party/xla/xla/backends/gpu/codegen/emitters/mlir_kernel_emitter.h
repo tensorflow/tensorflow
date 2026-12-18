@@ -145,6 +145,11 @@ class MlirKernelEmitter {
       uint64_t num_threads_x, uint64_t num_blocks_x,
       const se::DeviceDescription& info);
 
+  // Splits blocks.x into x and y if needed and moves blocks.y to blocks.z.
+  // Requires blocks.z == 1 when a split happens.
+  static LaunchDimensions MaybeSplitLaunchDimensionsX(
+      const LaunchDimensions& dims, const se::DeviceDescription& info);
+
   mlir::Value EmitWorkGroupId(mlir::ImplicitLocOpBuilder& builder,
                               WorkGroupDimension dim) const;
   mlir::Value EmitBlockId(mlir::ImplicitLocOpBuilder& builder, int dim) const;

@@ -138,6 +138,7 @@ limitations under the License.
 #include "xla/status_macros.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/launch_dim.h"
 #include "xla/stream_executor/rocm/rocm_compute_capability.h"
 #include "xla/stream_executor/semantic_version.h"
 #include "xla/tsl/framework/mlir/status_scoped_diagnostic_handler.h"
@@ -299,6 +300,19 @@ MlirKernelEmitter::MaybeSplitGridDimensionX(uint64_t num_threads_x,
   VLOG(1) << num_blocks_x << " splitting as: " << dimx << "x" << dimy
           << " wasted blocks: " << (dimx * dimy - num_blocks_x);
   return {dimx, dimy};
+}
+
+/* static */ LaunchDimensions MlirKernelEmitter::MaybeSplitLaunchDimensionsX(
+    const LaunchDimensions& dims, const se::DeviceDescription& info) {
+  const se::BlockDim& blocks = dims.block_counts();
+  std::array<uint64_t, 2> split_x = MaybeSplitGridDimensionX(
+      dims.thread_counts_per_block().x, blocks.x, info);
+  if (split_x[0] == blocks.x) {
+    return dims;
+  }
+  CHECK_EQ(blocks.z, 1) << "Unable to split launch dimensions";
+  return LaunchDimensions(se::BlockDim(split_x[0], split_x[1], blocks.y),
+                          dims.thread_counts_per_block());
 }
 
 Value MlirKernelEmitter::EmitWorkGroupId(mlir::ImplicitLocOpBuilder& builder,

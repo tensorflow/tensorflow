@@ -619,6 +619,31 @@ TEST_F(MlirKernelFusionTest,
               absl_testing::IsOkAndHolds(true));
 }
 
+TEST_F(MlirKernelFusionTest, ConcatenateUsesSplitGridOnMI300) {
+  // ROCm limits blocks.x * threads.x to uint32_t, so the grid gets a y dim.
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"(
+    fused_computation {
+      %p0 = bf16[4,64,4096,4096] parameter(0)
+      %p1 = bf16[4,64,4096,1] parameter(1)
+      ROOT %concat = bf16[4,64,4096,4097] concatenate(%p0, %p1), dimensions={3}
+    }
+
+    ENTRY main {
+      %p0 = bf16[4,64,4096,4096] parameter(0)
+      %p1 = bf16[4,64,4096,1] parameter(1)
+      ROOT fusion = bf16[4,64,4096,4097] fusion(%p0, %p1), kind=kInput,
+        calls=fused_computation
+    })"));
+  ASSERT_OK_AND_ASSIGN(std::string llvm_ir,
+                       EmitFusion<ConcatenateFusion>(
+                           *module, TestGpuDeviceInfo::AMDMI300DeviceInfo()));
+  EXPECT_THAT(RunFileCheck(llvm_ir, R"(
+    // CHECK: call {{.*}} @llvm.amdgcn.workgroup.id.y()
+  )"),
+              absl_testing::IsOkAndHolds(true));
+}
+
 TEST_F(MlirKernelFusionTest, NoNontemporalHintsBelow32xL2OnMI350) {
   // About 76 MiB: above 16x L2 but below 32x L2.
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,

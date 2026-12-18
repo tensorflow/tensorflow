@@ -24,6 +24,7 @@
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/gpu_device_info_for_tests.h"
+#include "xla/stream_executor/launch_dim.h"
 #include "xla/stream_executor/semantic_version.h"
 #include "xla/xla.pb.h"
 
@@ -56,6 +57,34 @@ TEST_F(ConcatenateFusionTest, PropagatesUnrollFactorToCompilationPipeline) {
 
   // Blackwell with CUDA 12.9 vectorizes up to 256 bits, or 16 BF16 elements.
   EXPECT_EQ(compilation_pipeline_emitter.unroll_factor(), 16);
+}
+
+TEST_F(ConcatenateFusionTest, SplitsGridDimensionOnRocm) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
+    fused_concatenate {
+      p0 = bf16[4,64,4096,4096]{3,2,1,0} parameter(0)
+      p1 = bf16[4,64,4096,1]{3,2,1,0} parameter(1)
+      ROOT result = bf16[4,64,4096,4097]{3,2,1,0}
+          concatenate(p0, p1), dimensions={3}
+    }
+
+    ENTRY main {
+      p0 = bf16[4,64,4096,4096]{3,2,1,0} parameter(0)
+      p1 = bf16[4,64,4096,1]{3,2,1,0} parameter(1)
+      ROOT fusion = bf16[4,64,4096,4097]{3,2,1,0}
+          fusion(p0, p1), kind=kInput, calls=fused_concatenate
+    })"));
+
+  se::DeviceDescription device_info = TestGpuDeviceInfo::AMDMI300DeviceInfo();
+  HloFusionAnalysis analysis = HloFusionAnalysis::Create(
+      *module->entry_computation()->root_instruction(), device_info);
+  ConcatenateFusion concatenate_fusion(analysis);
+
+  // ROCm limits the product of blocks.x and threads.x to uint32_t.
+  EXPECT_EQ(concatenate_fusion.launch_dimensions().block_counts(),
+            se::BlockDim(8'388'608, 2, 1));
+  EXPECT_EQ(concatenate_fusion.launch_dimensions().thread_counts_per_block(),
+            se::ThreadDim(256, 1, 1));
 }
 
 }  // namespace

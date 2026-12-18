@@ -57,8 +57,10 @@ ConcatenateFusion::ConcatenateFusion(const HloFusionAnalysis& analysis)
 }
 
 LaunchDimensions ConcatenateFusion::launch_dimensions() const {
-  return CalculateLaunchDimensions(largest_shape_, analysis_.device_info(),
-                                   unroll_factor_);
+  return MaybeSplitLaunchDimensionsX(
+      CalculateLaunchDimensions(largest_shape_, analysis_.device_info(),
+                                unroll_factor_),
+      analysis_.device_info());
 }
 
 std::optional<IndexingMap> ConcatenateFusion::ComputeThreadIdToOutputIndexing(
