@@ -109,7 +109,7 @@ struct CompilationCacheKeyResult {
 
 typedef struct XLA_TpuNodeContext XLA_TpuNodeContext;
 
-typedef struct TfTpu_OrdinalSelector TfTpuOrdinalSelector;
+typedef struct TfTpuOrdinalSelector TfTpuOrdinalSelector;
 
 struct TpuPartitionedCall_Params {
   bool input_shape_opt;
