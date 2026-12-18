@@ -563,3 +563,72 @@ module {
 // CHECK-LABEL: @apply_indexing_range_attr
 // CHECK-NEXT: %[[TRUE:.*]] = arith.constant true
 // CHECK-NEXT: return %[[TRUE]]
+
+// -----
+
+module {
+  func.func @scf_for_iter_arg_not_folded(%arg0: index, %arg1: index) -> i1 {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %false = arith.constant false
+    %res:3 = scf.for %iv = %c0 to %c1 step %c1
+        iter_args(%lo = %arg0, %hi = %arg1, %acc = %false)
+        -> (index, index, i1) {
+      %cmp = arith.cmpi ult, %lo, %hi : index
+      scf.yield %lo, %hi, %cmp : index, index, i1
+    }
+    return %res#2 : i1
+  }
+}
+
+// CHECK-LABEL: @scf_for_iter_arg_not_folded
+// CHECK: arith.cmpi ult
+// CHECK-NEXT: return
+
+// -----
+
+module {
+  func.func @scf_for_iter_arg_not_folded_against_const(%arg0: index) -> (index, i1) {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c4 = arith.constant 4 : index
+    %c10 = arith.constant 10 : index
+    %false = arith.constant false
+    %res:2 = scf.for %iv = %c0 to %c4 step %c1
+        iter_args(%a = %arg0, %flag = %false) -> (index, i1) {
+      %cmp = arith.cmpi slt, %a, %c10 : index
+      %next = arith.addi %a, %c1 : index
+      %or = arith.ori %flag, %cmp : i1
+      scf.yield %next, %or : index, i1
+    }
+    return %res#0, %res#1 : index, i1
+  }
+}
+
+// CHECK-LABEL: @scf_for_iter_arg_not_folded_against_const
+// CHECK: scf.for
+// CHECK: arith.cmpi slt
+
+// -----
+
+module {
+  func.func @scf_for_iv_range_still_known(%arg0: tensor<4xi1>) -> tensor<4xi1> {
+    %c0 = arith.constant 0 : index
+    %c1 = arith.constant 1 : index
+    %c4 = arith.constant 4 : index
+    %c5 = arith.constant 5 : index
+    %res = scf.for %iv = %c0 to %c4 step %c1
+        iter_args(%acc = %arg0) -> (tensor<4xi1>) {
+      %cmp = arith.cmpi slt, %iv, %c5 : index
+      %updated = tensor.insert %cmp into %acc[%iv] : tensor<4xi1>
+      scf.yield %updated : tensor<4xi1>
+    }
+    return %res : tensor<4xi1>
+  }
+}
+
+// CHECK-LABEL: @scf_for_iv_range_still_known
+// CHECK: %[[TRUE:.*]] = arith.constant true
+// CHECK: scf.for
+// CHECK-NOT: arith.cmpi
+// CHECK: tensor.insert %[[TRUE]]

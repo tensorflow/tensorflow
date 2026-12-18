@@ -16,6 +16,7 @@ limitations under the License.
 #include "xla/codegen/emitters/ir/xla_ops.h"
 
 #include <algorithm>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -27,7 +28,9 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/Support/raw_ostream.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/AsmState.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypes.h"
@@ -39,6 +42,7 @@ limitations under the License.
 #include "mlir/Parser/Parser.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/analysis/indexing_map_serialization.h"
+#include "xla/hlo/analysis/interval.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/testlib/filecheck.h"
 #include "xla/mlir/utils/error_util.h"
@@ -52,9 +56,11 @@ namespace {
 absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> ParseMlirModuleString(
     absl::string_view mlir_module_str, mlir::MLIRContext* context) {
   mlir::DialectRegistry registry;
-  registry.insert<mlir::func::FuncDialect, xla::XlaDialect>();
+  registry.insert<mlir::arith::ArithDialect, mlir::func::FuncDialect,
+                  mlir::scf::SCFDialect, xla::XlaDialect>();
   context->appendDialectRegistry(registry);
-  context->loadDialect<mlir::func::FuncDialect, xla::XlaDialect>();
+  context->loadDialect<mlir::arith::ArithDialect, mlir::func::FuncDialect,
+                       mlir::scf::SCFDialect, xla::XlaDialect>();
 
   mlir::BaseScopedDiagnosticHandler diagnostic_handler(context);
   mlir::OwningOpRef<mlir::ModuleOp> module =
@@ -200,6 +206,36 @@ TEST_F(XLAOpsTest, BackendKindCannotGetWrongAttributeName) {
   auto func = module->lookupSymbol<mlir::func::FuncOp>("main");
   ASSERT_TRUE(func);
   EXPECT_FALSE(GetBackendKind(func).has_value());
+}
+
+TEST_F(XLAOpsTest, GetIVRangeScfForExcludesIterArgs) {
+  constexpr absl::string_view kMlirModule = R"(
+  module {
+    func.func @main(%arg0: index, %arg1: index) -> (index, index) {
+      %c0 = arith.constant 0 : index
+      %c1 = arith.constant 1 : index
+      %c4 = arith.constant 4 : index
+      %0:2 = scf.for %iv = %c0 to %c4 step %c1
+          iter_args(%a = %arg0, %b = %arg1) -> (index, index) {
+        scf.yield %a, %b : index, index
+      }
+      return %0#0, %0#1 : index, index
+    }
+  })";
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       ParseMlirModuleString(kMlirModule, &mlir_context_));
+  auto func = module->lookupSymbol<mlir::func::FuncOp>("main");
+  ASSERT_TRUE(func);
+  mlir::scf::ForOp for_op;
+  func.walk([&](mlir::scf::ForOp op) { for_op = op; });
+  ASSERT_TRUE(for_op);
+
+  EXPECT_EQ(GetIVRange(for_op.getInductionVar()), (Interval{0, 3}));
+  EXPECT_EQ(GetRange(for_op.getInductionVar()), (Interval{0, 3}));
+  EXPECT_EQ(GetIVRange(for_op.getRegionIterArg(0)), std::nullopt);
+  EXPECT_EQ(GetIVRange(for_op.getRegionIterArg(1)), std::nullopt);
+  EXPECT_EQ(GetRange(for_op.getRegionIterArg(0)), std::nullopt);
+  EXPECT_EQ(GetRange(for_op.getRegionIterArg(1)), std::nullopt);
 }
 
 }  // namespace

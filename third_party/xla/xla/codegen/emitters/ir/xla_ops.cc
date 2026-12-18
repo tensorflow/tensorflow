@@ -176,6 +176,9 @@ std::optional<Interval> GetIVRange(mlir::Value iv) {
   }
   auto parent = bbarg.getParentBlock()->getParentOp();
   if (auto for_op = mlir::dyn_cast<mlir::scf::ForOp>(parent)) {
+    if (bbarg != for_op.getInductionVar()) {
+      return std::nullopt;
+    }
     llvm::APInt lb, ub;
     if (mlir::matchPattern(for_op.getLowerBound(), mlir::m_ConstantInt(&lb)) &&
         mlir::matchPattern(for_op.getUpperBound(), mlir::m_ConstantInt(&ub))) {
