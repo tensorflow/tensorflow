@@ -16,10 +16,14 @@
 
 import numpy as np
 
+from tensorflow.python.eager import backprop
 from tensorflow.python.framework import constant_op
+from tensorflow.python.framework import dtypes
 from tensorflow.python.framework import sparse_tensor
 from tensorflow.python.framework import test_util
+from tensorflow.python.ops import array_ops
 from tensorflow.python.ops import gradient_checker
+from tensorflow.python.ops import math_ops
 from tensorflow.python.ops import sparse_ops
 import tensorflow.python.ops.sparse_grad  # pylint: disable=unused-import
 from tensorflow.python.platform import test
@@ -101,6 +105,112 @@ class SparseTensorDenseMatMulGradientTest(test.TestCase):
     self._testGradientsType(np.complex128, np.int64)
     self._testGradientsType(np.float32, np.int32)
     self._testGradientsType(np.complex64, np.int32)
+
+  def _testDenseTimesSparseGradients(
+      self, adjoint_a, adjoint_b, name, values_dtype, indices_dtype
+  ):
+    n, k, m = np.random.randint(1, 10, size=3)
+    dense_t = self._randomTensor([n, k], values_dtype, adjoint=adjoint_a)
+    sp_t, nnz = self._randomTensor(
+        [k, m],
+        values_dtype,
+        adjoint=adjoint_b,
+        sparse=True,
+        indices_dtype=indices_dtype,
+    )
+
+    matmul = sparse_ops.sparse_tensor_dense_matmul(
+        dense_t, sp_t, adjoint_a=adjoint_a, adjoint_b=adjoint_b, name=name
+    )
+
+    with self.cached_session():
+      dense_t_shape = [k, n] if adjoint_a else [n, k]
+      sp_t_val_shape = [nnz]
+      delta = 1 / 16.0 if values_dtype == np.float16 else 1e-3
+      tolerance = delta / 2.0 if values_dtype == np.float16 else 1e-3
+      err = gradient_checker.compute_gradient_error(
+          [dense_t, sp_t.values],
+          [dense_t_shape, sp_t_val_shape],
+          matmul,
+          [n, m],
+          delta=delta,
+      )
+      self.assertLess(err, tolerance)
+
+  @test_util.run_deprecated_v1
+  def testDenseTimesSparseGradients(self):
+    np.random.seed(5)  # Fix seed to avoid flakiness
+    for values_dtype in (
+        np.float16,
+        np.float32,
+        np.float64,
+        np.complex64,
+        np.complex128,
+    ):
+      for adjoint_a in (True, False):
+        for adjoint_b in (True, False):
+          name = "dense_sparse_matmul_%s_%s_%s" % (
+              adjoint_a,
+              adjoint_b,
+              values_dtype.__name__,
+          )
+          self._testDenseTimesSparseGradients(
+              adjoint_a, adjoint_b, name, values_dtype, np.int64
+          )
+
+  @test_util.run_in_graph_and_eager_modes
+  def testDenseTimesSparseComplexGradientParity(self):
+    for dtype in (dtypes.complex64, dtypes.complex128):
+      a_dense = math_ops.complex(
+          constant_op.constant(
+              [[1.0, 3.0], [0.0, 5.0]], dtype=dtype.real_dtype
+          ),
+          constant_op.constant(
+              [[2.0, -1.0], [4.0, 2.0]], dtype=dtype.real_dtype
+          ),
+      )
+      b_dense = math_ops.complex(
+          constant_op.constant(
+              [[2.0, 0.0], [1.0, 4.0]], dtype=dtype.real_dtype
+          ),
+          constant_op.constant(
+              [[-1.0, 0.0], [3.0, 1.0]], dtype=dtype.real_dtype
+          ),
+      )
+      b_indices = constant_op.constant([[0, 0], [1, 0], [1, 1]], dtypes.int64)
+      b_values = array_ops.gather_nd(b_dense, b_indices)
+      b_sparse = sparse_tensor.SparseTensor(
+          indices=b_indices, values=b_values, dense_shape=[2, 2]
+      )
+      weights = math_ops.complex(
+          constant_op.constant(
+              [[1.0, 2.0], [0.5, -1.0]], dtype=dtype.real_dtype
+          ),
+          constant_op.constant(
+              [[1.0, -1.0], [3.0, 2.0]], dtype=dtype.real_dtype
+          ),
+      )
+      for adjoint_a in (False, True):
+        for adjoint_b in (False, True):
+          with backprop.GradientTape(persistent=True) as tape:
+            tape.watch([a_dense, b_dense, b_values])
+            ref_out = math_ops.matmul(
+                a_dense, b_dense, adjoint_a=adjoint_a, adjoint_b=adjoint_b
+            )
+            sp_out = sparse_ops.sparse_tensor_dense_matmul(
+                a_dense, b_sparse, adjoint_a=adjoint_a, adjoint_b=adjoint_b
+            )
+            ref_loss = math_ops.reduce_sum(math_ops.real(weights * ref_out))
+            sp_loss = math_ops.reduce_sum(math_ops.real(weights * sp_out))
+
+          ref_grad_a = tape.gradient(ref_loss, a_dense)
+          sp_grad_a = tape.gradient(sp_loss, a_dense)
+          ref_grad_b = array_ops.gather_nd(
+              tape.gradient(ref_loss, b_dense), b_indices
+          )
+          sp_grad_b = tape.gradient(sp_loss, b_values)
+          self.assertAllClose(ref_grad_a, sp_grad_a, rtol=1e-5, atol=1e-5)
+          self.assertAllClose(ref_grad_b, sp_grad_b, rtol=1e-5, atol=1e-5)
 
 
 if __name__ == "__main__":
