@@ -2,7 +2,30 @@ Auto generated patch. Do not edit or delete it, even if empty.
 diff -ruN --strip-trailing-cr a/clang/include/clang/AST/AbstractBasicReader.h b/clang/include/clang/AST/AbstractBasicReader.h
 --- a/clang/include/clang/AST/AbstractBasicReader.h
 +++ b/clang/include/clang/AST/AbstractBasicReader.h
-@@ -279,9 +279,9 @@
+@@ -10,8 +10,6 @@
+ #define LLVM_CLANG_AST_ABSTRACTBASICREADER_H
+ 
+ #include "clang/AST/DeclTemplate.h"
+-#include "llvm/ADT/Twine.h"
+-#include "llvm/Support/ErrorHandling.h"
+ #include <optional>
+ 
+ namespace clang {
+@@ -129,13 +127,6 @@
+ 
+ public:
+   using BasicReaderBase<Impl>::getASTContext;
+-
+-  /// Report that the serialized data being read is malformed or corrupted,
+-  /// with \p Msg describing the problem, and stop.
+-  [[noreturn]] void reportFatalError(StringRef Msg) {
+-    llvm::reportFatalUsageError(
+-        llvm::Twine("malformed or corrupted serialized AST data: ") + Msg);
+-  }
+ 
+   /// Implement property-find by ignoring it.  We rely on properties being
+   /// serialized and deserialized in a reliable order instead.
+@@ -288,9 +279,9 @@
          cur = NestedNameSpecifier(asImpl().readCXXRecordDeclRef());
          continue;
        case NestedNameSpecifier::Kind::Null:
@@ -81,7 +104,7 @@ diff -ruN --strip-trailing-cr a/clang/unittests/Serialization/CMakeLists.txt b/c
 diff -ruN --strip-trailing-cr a/clang/unittests/Serialization/SerializedKindErrorTest.cpp b/clang/unittests/Serialization/SerializedKindErrorTest.cpp
 --- a/clang/unittests/Serialization/SerializedKindErrorTest.cpp
 +++ b/clang/unittests/Serialization/SerializedKindErrorTest.cpp
-@@ -1,213 +0,0 @@
+@@ -1,285 +0,0 @@
 -//===- unittests/Serialization/SerializedKindErrorTest.cpp ----------------===//
 -//
 -// Part of the LLVM Project, under the Apache License v2.0 with LLVM Exceptions.
@@ -106,18 +129,25 @@ diff -ruN --strip-trailing-cr a/clang/unittests/Serialization/SerializedKindErro
 -//   * NestedNameSpecifier    - the shared readNestedNameSpecifier().
 -//   * NestedNameSpecifierLoc - readNestedNameSpecifierLoc().
 -//
+-// They also cover a reader built directly on DataStreamBasicReader that does
+-// not provide its own reportFatalError, as readers outside clang are, which
+-// relies on the default one.
+-//
 -//===----------------------------------------------------------------------===//
 -
+-#include "clang/AST/AbstractBasicReader.h"
 -#include "clang/AST/NestedNameSpecifier.h"
 -#include "clang/Basic/Diagnostic.h"
 -#include "clang/Basic/DiagnosticOptions.h"
 -#include "clang/Driver/CreateInvocationFromArgs.h"
+-#include "clang/Frontend/ASTUnit.h"
 -#include "clang/Frontend/CompilerInstance.h"
 -#include "clang/Frontend/CompilerInvocation.h"
 -#include "clang/Frontend/FrontendActions.h"
 -#include "clang/Serialization/ASTReader.h"
 -#include "clang/Serialization/ASTRecordReader.h"
 -#include "clang/Serialization/ModuleManager.h"
+-#include "clang/Tooling/Tooling.h"
 -#include "llvm/ADT/ArrayRef.h"
 -#include "llvm/ADT/ScopeExit.h"
 -#include "llvm/ADT/SmallVector.h"
@@ -294,6 +324,71 @@ diff -ruN --strip-trailing-cr a/clang/unittests/Serialization/SerializedKindErro
 -      "invalid serialized NestedNameSpecifier::Kind");
 -}
 -
+-// A reader built directly on DataStreamBasicReader that, unlike
+-// ASTRecordReader, does not provide its own reportFatalError, so an invalid
+-// kind reaches the default one. It reads its values from a list of integers.
+-class MinimalStreamReader
+-    : public serialization::DataStreamBasicReader<MinimalStreamReader> {
+-public:
+-  MinimalStreamReader(ASTContext &Ctx, ArrayRef<uint64_t> Values)
+-      : DataStreamBasicReader(Ctx), Values(Values) {}
+-
+-  uint64_t readUInt64() {
+-    uint64_t Value = Values.front();
+-    Values = Values.drop_front();
+-    return Value;
+-  }
+-  uint32_t readUInt32() { return uint32_t(readUInt64()); }
+-  bool readBool() { return readUInt64() != 0; }
+-
+-  // The tests stop at the invalid kind, before any of these are read.
+-  IdentifierInfo *readIdentifier() { return nullptr; }
+-  Selector readSelector() { return Selector(); }
+-  SourceLocation readSourceLocation() { return SourceLocation(); }
+-  QualType readQualType() { return QualType(); }
+-  Stmt *readStmtRef() { return nullptr; }
+-  Decl *readDeclRef() { return nullptr; }
+-
+-private:
+-  ArrayRef<uint64_t> Values;
+-};
+-
+-// Hands Read a MinimalStreamReader that reads Values, and requires it to stop
+-// with ExpectedMessage.
+-template <typename ReadFn>
+-void expectRejectedByDefault(ArrayRef<uint64_t> Values, ReadFn Read,
+-                             StringRef ExpectedMessage) {
+-  // The reader needs an ASTContext; an empty translation unit provides one.
+-  std::unique_ptr<ASTUnit> AST = tooling::buildASTFromCode("");
+-  ASSERT_TRUE(AST);
+-  MinimalStreamReader Reader(AST->getASTContext(), Values);
+-
+-#if GTEST_HAS_DEATH_TEST
+-  EXPECT_EXIT(Read(Reader), ::testing::ExitedWithCode(1),
+-              ::testing::HasSubstr(ExpectedMessage.str()));
+-#else
+-  GTEST_SKIP() << "death tests are not supported on this platform";
+-#endif
+-}
+-
+-// The kind is read by a TableGen-generated reader.
+-TEST(DefaultReportFatalErrorTest, OutOfRangeDeclarationNameKindIsRejected) {
+-  expectRejectedByDefault(
+-      {OutOfRangeKind},
+-      [](MinimalStreamReader &R) { (void)R.readDeclarationName(); },
+-      "malformed or corrupted serialized AST data: invalid serialized "
+-      "DeclarationName::NameKind");
+-}
+-
+-// The kind is read by the shared readNestedNameSpecifier().
+-TEST(DefaultReportFatalErrorTest, OutOfRangeNestedNameSpecifierKindIsRejected) {
+-  expectRejectedByDefault(
+-      {SingleLevelDepth, OutOfRangeKind},
+-      [](MinimalStreamReader &R) { (void)R.readNestedNameSpecifier(); },
+-      "malformed or corrupted serialized AST data: invalid serialized "
+-      "NestedNameSpecifier::Kind");
+-}
+-
 -} // namespace
 diff -ruN --strip-trailing-cr a/clang/utils/TableGen/ClangASTPropertiesEmitter.cpp b/clang/utils/TableGen/ClangASTPropertiesEmitter.cpp
 --- a/clang/utils/TableGen/ClangASTPropertiesEmitter.cpp
@@ -319,20 +414,6 @@ diff -ruN --strip-trailing-cr a/clang/utils/TableGen/ClangASTPropertiesEmitter.c
  }
  
  void ASTPropsEmitter::emitBasicReaderWriterFile(const ReaderWriterInfo &info) {
-diff -ruN --strip-trailing-cr a/llvm/docs/LangRef.md b/llvm/docs/LangRef.md
---- a/llvm/docs/LangRef.md
-+++ b/llvm/docs/LangRef.md
-@@ -1566,9 +1566,7 @@
- 
-     Additionally, it is possible to specify that some components are only
-     captured in certain locations. Currently only the return value (`ret`)
--    and other (default) locations are supported. Components that are captured
--    only through the return value require the function's return type to be a
--    pointer.
-+    and other (default) locations are supported.
- 
-     The {ref}`pointer capture section <pointercapture>` discusses these semantics
-     in more detail.
 diff -ruN --strip-trailing-cr a/llvm/include/llvm/CodeGen/TargetRegisterInfo.h b/llvm/include/llvm/CodeGen/TargetRegisterInfo.h
 --- a/llvm/include/llvm/CodeGen/TargetRegisterInfo.h
 +++ b/llvm/include/llvm/CodeGen/TargetRegisterInfo.h
@@ -349,22 +430,6 @@ diff -ruN --strip-trailing-cr a/llvm/include/llvm/CodeGen/TargetRegisterInfo.h b
  
    //===--------------------------------------------------------------------===//
    /// Debug information queries.
-diff -ruN --strip-trailing-cr a/llvm/include/llvm/IR/Attributes.h b/llvm/include/llvm/IR/Attributes.h
---- a/llvm/include/llvm/IR/Attributes.h
-+++ b/llvm/include/llvm/IR/Attributes.h
-@@ -1515,12 +1515,6 @@
- /// Update min-legal-vector-width if it is in Attribute and less than Width.
- LLVM_ABI void updateMinLegalVectorWidthAttr(Function &Fn, uint64_t Width);
- 
--/// Adjust the parameter attributes \p ParamAttrs for a function or call site
--/// whose return type becomes \p RetTy. If the new return type is no longer a
--/// pointer, a function parameter cannot be captured through the return value
--/// anymore. Thus, strip the return-only components from its captures attribute.
--[[nodiscard]] LLVM_ABI AttributeSet dropRetOnlyCaptureComponents(
--    LLVMContext &C, AttributeSet ParamAttrs, Type *RetTy);
- } // end namespace AttributeFuncs
- 
- } // end namespace llvm
 diff -ruN --strip-trailing-cr a/llvm/lib/CodeGen/RegAllocGreedy.cpp b/llvm/lib/CodeGen/RegAllocGreedy.cpp
 --- a/llvm/lib/CodeGen/RegAllocGreedy.cpp
 +++ b/llvm/lib/CodeGen/RegAllocGreedy.cpp
@@ -404,43 +469,6 @@ diff -ruN --strip-trailing-cr a/llvm/lib/CodeGen/RegAllocGreedy.cpp b/llvm/lib/C
  
    initializeCSRCost();
  
-diff -ruN --strip-trailing-cr a/llvm/lib/IR/Attributes.cpp b/llvm/lib/IR/Attributes.cpp
---- a/llvm/lib/IR/Attributes.cpp
-+++ b/llvm/lib/IR/Attributes.cpp
-@@ -2881,15 +2881,3 @@
-       Fn.addFnAttr("min-legal-vector-width", llvm::utostr(Width));
-   }
- }
--
--AttributeSet AttributeFuncs::dropRetOnlyCaptureComponents(
--    LLVMContext &C, AttributeSet ParamAttrs, Type *RetTy) {
--  if (RetTy->isPointerTy())
--    return ParamAttrs;
--  CaptureInfo CI = ParamAttrs.getCaptureInfo();
--  if (capturesNothing(CI.getRetComponents() & ~CI.getOtherComponents()))
--    return ParamAttrs;
--  AttrBuilder B(C, ParamAttrs);
--  B.addCapturesAttr(CaptureInfo(CI.getOtherComponents()));
--  return AttributeSet::get(C, B);
--}
-diff -ruN --strip-trailing-cr a/llvm/lib/IR/Verifier.cpp b/llvm/lib/IR/Verifier.cpp
---- a/llvm/lib/IR/Verifier.cpp
-+++ b/llvm/lib/IR/Verifier.cpp
-@@ -2707,14 +2707,6 @@
-       Check(i == FT->getNumParams() - 1,
-             "inalloca isn't on the last parameter!", V);
-     }
--
--    if (ArgAttrs.hasAttribute(Attribute::Captures)) {
--      CaptureInfo CI = ArgAttrs.getCaptureInfo();
--      bool HasRetOnlyCC =
--          capturesAnything(CI.getRetComponents() & ~CI.getOtherComponents());
--      Check(!HasRetOnlyCC || FT->getReturnType()->isPointerTy(),
--            "Attribute 'captures(ret: ...)' requires a pointer return type", V);
--    }
-   }
- 
-   if (!Attrs.hasFnAttrs())
 diff -ruN --strip-trailing-cr a/llvm/lib/Target/AArch64/AArch64RegisterInfo.h b/llvm/lib/Target/AArch64/AArch64RegisterInfo.h
 --- a/llvm/lib/Target/AArch64/AArch64RegisterInfo.h
 +++ b/llvm/lib/Target/AArch64/AArch64RegisterInfo.h
@@ -654,7 +682,7 @@ diff -ruN --strip-trailing-cr a/llvm/lib/Target/VE/VERegisterInfo.h b/llvm/lib/T
 diff -ruN --strip-trailing-cr a/llvm/lib/Target/X86/X86RegisterInfo.h b/llvm/lib/Target/X86/X86RegisterInfo.h
 --- a/llvm/lib/Target/X86/X86RegisterInfo.h
 +++ b/llvm/lib/Target/X86/X86RegisterInfo.h
-@@ -185,6 +185,10 @@
+@@ -183,6 +183,10 @@
    getRegClassToMinimizeDomainCrossings() const override {
      return &X86::VR128XRegClass;
    }
@@ -679,186 +707,6 @@ diff -ruN --strip-trailing-cr a/llvm/lib/Target/Xtensa/XtensaRegisterInfo.h b/ll
  
    const uint16_t *
    getCalleeSavedRegs(const MachineFunction *MF = 0) const override;
-diff -ruN --strip-trailing-cr a/llvm/lib/Transforms/IPO/DeadArgumentElimination.cpp b/llvm/lib/Transforms/IPO/DeadArgumentElimination.cpp
---- a/llvm/lib/Transforms/IPO/DeadArgumentElimination.cpp
-+++ b/llvm/lib/Transforms/IPO/DeadArgumentElimination.cpp
-@@ -716,7 +716,6 @@
- 
-   // Start by computing a new prototype for the function, which is the same as
-   // the old function, but has fewer arguments and a different return type.
--  LLVMContext &Ctx = F->getContext();
-   FunctionType *FTy = F->getFunctionType();
-   std::vector<Type *> Params;
- 
-@@ -822,13 +821,13 @@
-       NRetTy = RetTypes.front();
-     else if (RetTypes.empty())
-       // No return types? Make it void, but only if we didn't use to return {}.
--      NRetTy = Type::getVoidTy(Ctx);
-+      NRetTy = Type::getVoidTy(F->getContext());
-   }
- 
-   assert(NRetTy && "No new return type found?");
- 
-   // The existing function return attributes.
--  AttrBuilder RAttrs(Ctx, PAL.getRetAttrs());
-+  AttrBuilder RAttrs(F->getContext(), PAL.getRetAttrs());
- 
-   // Remove any incompatible attributes, but only if we removed all return
-   // values. Otherwise, ensure that we don't have any conflicting attributes
-@@ -841,19 +840,16 @@
-                AttributeFuncs::typeIncompatible(NRetTy, PAL.getRetAttrs())) &&
-            "Return attributes no longer compatible?");
- 
--  AttributeSet RetAttrs = AttributeSet::get(Ctx, RAttrs);
-+  AttributeSet RetAttrs = AttributeSet::get(F->getContext(), RAttrs);
- 
-   // Strip allocsize attributes. They might refer to the deleted arguments.
-   AttributeSet FnAttrs =
--      PAL.getFnAttrs().removeAttribute(Ctx, Attribute::AllocSize);
--
--  // Strip ret-only captures attribute if the new return type is not a pointer.
--  for (AttributeSet &Attrs : ArgAttrVec)
--    Attrs = AttributeFuncs::dropRetOnlyCaptureComponents(Ctx, Attrs, NRetTy);
-+      PAL.getFnAttrs().removeAttribute(F->getContext(), Attribute::AllocSize);
- 
-   // Reconstruct the AttributesList based on the vector we constructed.
-   assert(ArgAttrVec.size() == Params.size());
--  AttributeList NewPAL = AttributeList::get(Ctx, FnAttrs, RetAttrs, ArgAttrVec);
-+  AttributeList NewPAL =
-+      AttributeList::get(F->getContext(), FnAttrs, RetAttrs, ArgAttrVec);
- 
-   // Create the new function type based on the recomputed parameters.
-   FunctionType *NFTy = FunctionType::get(NRetTy, Params, FTy->isVarArg());
-@@ -884,10 +880,10 @@
- 
-     // Adjust the call return attributes in case the function was changed to
-     // return void.
--    AttrBuilder RAttrs(Ctx, CallPAL.getRetAttrs());
-+    AttrBuilder RAttrs(F->getContext(), CallPAL.getRetAttrs());
-     RAttrs.remove(
-         AttributeFuncs::typeIncompatible(NRetTy, CallPAL.getRetAttrs()));
--    AttributeSet RetAttrs = AttributeSet::get(Ctx, RAttrs);
-+    AttributeSet RetAttrs = AttributeSet::get(F->getContext(), RAttrs);
- 
-     // Declare these outside of the loops, so we can reuse them for the second
-     // loop, which loops the varargs.
-@@ -907,8 +903,8 @@
-           // attributes on function declaration, but it's less clearly a win and
-           // this is not an expected case anyway
-           ArgAttrVec.push_back(AttributeSet::get(
--              Ctx,
--              AttrBuilder(Ctx, Attrs).removeAttribute(Attribute::Returned)));
-+              F->getContext(), AttrBuilder(F->getContext(), Attrs)
-+                                   .removeAttribute(Attribute::Returned)));
-         } else {
-           // Otherwise, use the original attributes.
-           ArgAttrVec.push_back(Attrs);
-@@ -920,20 +916,17 @@
-       Args.push_back(*I);
-       ArgAttrVec.push_back(CallPAL.getParamAttrs(Pi));
-     }
--
--    for (AttributeSet &Attrs : ArgAttrVec)
--      Attrs = AttributeFuncs::dropRetOnlyCaptureComponents(Ctx, Attrs, NRetTy);
- 
-     // Reconstruct the AttributesList based on the vector we constructed.
-     assert(ArgAttrVec.size() == Args.size());
- 
-     // Again, be sure to remove any allocsize attributes, since their indices
-     // may now be incorrect.
--    AttributeSet FnAttrs =
--        CallPAL.getFnAttrs().removeAttribute(Ctx, Attribute::AllocSize);
-+    AttributeSet FnAttrs = CallPAL.getFnAttrs().removeAttribute(
-+        F->getContext(), Attribute::AllocSize);
- 
-     AttributeList NewCallPAL =
--        AttributeList::get(Ctx, FnAttrs, RetAttrs, ArgAttrVec);
-+        AttributeList::get(F->getContext(), FnAttrs, RetAttrs, ArgAttrVec);
- 
-     SmallVector<OperandBundleDef, 1> OpBundles;
-     CB.getOperandBundlesAsDefs(OpBundles);
-@@ -1065,7 +1058,8 @@
-         }
-         // Replace the return instruction with one returning the new return
-         // value (possibly 0 if we became void).
--        auto *NewRet = ReturnInst::Create(Ctx, RetVal, RI->getIterator());
-+        auto *NewRet =
-+            ReturnInst::Create(F->getContext(), RetVal, RI->getIterator());
-         NewRet->setDebugLoc(RI->getDebugLoc());
-         RI->eraseFromParent();
-       }
-diff -ruN --strip-trailing-cr a/llvm/lib/Transforms/InstCombine/InstCombineCalls.cpp b/llvm/lib/Transforms/InstCombine/InstCombineCalls.cpp
---- a/llvm/lib/Transforms/InstCombine/InstCombineCalls.cpp
-+++ b/llvm/lib/Transforms/InstCombine/InstCombineCalls.cpp
-@@ -5717,10 +5717,8 @@
-     // type. Note that we made sure all incompatible ones are safe to drop.
-     AttributeMask IncompatibleAttrs = AttributeFuncs::typeIncompatible(
-         ParamTy, CallerPAL.getParamAttrs(i), AttributeFuncs::ASK_SAFE_TO_DROP);
--    AttributeSet ParamAttrs =
--        CallerPAL.getParamAttrs(i).removeAttributes(Ctx, IncompatibleAttrs);
--    ArgAttrs.push_back(AttributeFuncs::dropRetOnlyCaptureComponents(
--        Ctx, ParamAttrs, NewRetTy));
-+    ArgAttrs.push_back(
-+        CallerPAL.getParamAttrs(i).removeAttributes(Ctx, IncompatibleAttrs));
-   }
- 
-   // If the function takes more arguments than the call was taking, add them
-diff -ruN --strip-trailing-cr a/llvm/lib/Transforms/Utils/CallPromotionUtils.cpp b/llvm/lib/Transforms/Utils/CallPromotionUtils.cpp
---- a/llvm/lib/Transforms/Utils/CallPromotionUtils.cpp
-+++ b/llvm/lib/Transforms/Utils/CallPromotionUtils.cpp
-@@ -413,19 +413,6 @@
-         *FailureReason = "Return type mismatch";
-       return false;
-     }
--
--  // Capture components that are captured through only the return value require
--  // a pointer return type.
--  if (!FuncRetTy->isPointerTy()) {
--    for (unsigned I = 0, E = CB.arg_size(); I != E; ++I) {
--      CaptureInfo CI = CB.getParamAttributes(I).getCaptureInfo();
--      if (capturesAnything(CI.getRetComponents() & ~CI.getOtherComponents())) {
--        if (FailureReason)
--          *FailureReason = "captures(ret: ...) with non-pointer return type";
--        return false;
--      }
--    }
--  }
- 
-   // The number of formal arguments of the callee.
-   unsigned NumParams = Callee->getFunctionType()->getNumParams();
-diff -ruN --strip-trailing-cr a/llvm/test/Assembler/captures.ll b/llvm/test/Assembler/captures.ll
---- a/llvm/test/Assembler/captures.ll
-+++ b/llvm/test/Assembler/captures.ll
-@@ -42,20 +42,20 @@
-   ret void
- }
- 
--define ptr @test_ret(ptr captures(ret: address, provenance) %p) {
--; CHECK-LABEL: define ptr @test_ret(
-+define void @test_ret(ptr captures(ret: address, provenance) %p) {
-+; CHECK-LABEL: define void @test_ret(
- ; CHECK-SAME: ptr captures(ret: address, provenance) [[P:%.*]]) {
--; CHECK-NEXT:    ret ptr %p
-+; CHECK-NEXT:    ret void
- ;
--  ret ptr %p
-+  ret void
- }
- 
--define ptr @test_address_is_null_and_ret(ptr captures(address_is_null, ret: address, provenance) %p) {
--; CHECK-LABEL: define ptr @test_address_is_null_and_ret(
-+define void @test_address_is_null_and_ret(ptr captures(address_is_null, ret: address, provenance) %p) {
-+; CHECK-LABEL: define void @test_address_is_null_and_ret(
- ; CHECK-SAME: ptr captures(address_is_null, ret: address, provenance) [[P:%.*]]) {
--; CHECK-NEXT:    ret ptr %p
-+; CHECK-NEXT:    ret void
- ;
--  ret ptr %p
-+  ret void
- }
- 
- define void @test_address_and_ret_none(ptr captures(address, ret: none) %p) {
 diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/AMDGPU/greedy-compact-slot-indexes-priority.mir b/llvm/test/CodeGen/AMDGPU/greedy-compact-slot-indexes-priority.mir
 --- a/llvm/test/CodeGen/AMDGPU/greedy-compact-slot-indexes-priority.mir
 +++ b/llvm/test/CodeGen/AMDGPU/greedy-compact-slot-indexes-priority.mir
@@ -980,112 +828,6 @@ diff -ruN --strip-trailing-cr a/llvm/test/CodeGen/RISCV/rvv/greedy-compact-slot-
  
  ; %t (two vector registers) and %b (one vector register) are both spilled, and
  ; %b is spilled while %t is still waiting for its reload, so they must get
-diff -ruN --strip-trailing-cr a/llvm/test/Transforms/DeadArgElim/captures-ret.ll b/llvm/test/Transforms/DeadArgElim/captures-ret.ll
---- a/llvm/test/Transforms/DeadArgElim/captures-ret.ll
-+++ b/llvm/test/Transforms/DeadArgElim/captures-ret.ll
-@@ -1,38 +0,0 @@
--; NOTE: Assertions have been autogenerated by utils/update_test_checks.py UTC_ARGS: --version 6
--; RUN: opt -S -passes=deadargelim < %s | FileCheck %s
--
--; If a dead pointer return value is removed, arguments annotated with captures(ret: ...)
--; cannot be captured through the return value any longer. Ensure such return-only components
--; are dropped from the attribute as well.
--
--define internal ptr @capture_ret_only(ptr captures(ret: address, provenance) %p) {
--; CHECK-LABEL: define internal void @capture_ret_only(
--; CHECK-SAME: ptr captures(none) [[P:%.*]]) {
--; CHECK-NEXT:    store i64 0, ptr [[P]], align 4
--; CHECK-NEXT:    ret void
--;
--  store i64 0, ptr %p
--  ret ptr %p
--}
--
--define internal ptr @capture_ret_and_other(ptr captures(address_is_null, ret: address, provenance) %p) {
--; CHECK-LABEL: define internal void @capture_ret_and_other(
--; CHECK-SAME: ptr captures(address_is_null) [[P:%.*]]) {
--; CHECK-NEXT:    store i64 0, ptr [[P]], align 4
--; CHECK-NEXT:    ret void
--;
--  store i64 0, ptr %p
--  ret ptr %p
--}
--
--define void @caller(ptr %p) {
--; CHECK-LABEL: define void @caller(
--; CHECK-SAME: ptr [[P:%.*]]) {
--; CHECK-NEXT:    call void @capture_ret_only(ptr captures(none) [[P]])
--; CHECK-NEXT:    call void @capture_ret_and_other(ptr captures(address_is_null) [[P]])
--; CHECK-NEXT:    ret void
--;
--  call ptr @capture_ret_only(ptr captures(ret: address, provenance) %p)
--  call ptr @capture_ret_and_other(ptr captures(address_is_null, ret: address, provenance) %p)
--  ret void
--}
-diff -ruN --strip-trailing-cr a/llvm/test/Transforms/InstCombine/call-cast-captures-ret.ll b/llvm/test/Transforms/InstCombine/call-cast-captures-ret.ll
---- a/llvm/test/Transforms/InstCombine/call-cast-captures-ret.ll
-+++ b/llvm/test/Transforms/InstCombine/call-cast-captures-ret.ll
-@@ -1,20 +0,0 @@
--; NOTE: Assertions have been autogenerated by utils/update_test_checks.py UTC_ARGS: --version 6
--; RUN: opt < %s -passes=instcombine -S | FileCheck %s
--
--define void @callee_void(ptr %p) {
--; CHECK-LABEL: define void @callee_void(
--; CHECK-SAME: ptr [[P:%.*]]) {
--; CHECK-NEXT:    ret void
--;
--  ret void
--}
--
--define void @caller_void(ptr %p) {
--; CHECK-LABEL: define void @caller_void(
--; CHECK-SAME: ptr [[P:%.*]]) {
--; CHECK-NEXT:    call void @callee_void(ptr captures(none) [[P]])
--; CHECK-NEXT:    ret void
--;
--  %r = call ptr @callee_void(ptr captures(ret: address, provenance) %p)
--  ret void
--}
-diff -ruN --strip-trailing-cr a/llvm/test/Transforms/PGOProfile/indirect-call-promotion-captures-ret.ll b/llvm/test/Transforms/PGOProfile/indirect-call-promotion-captures-ret.ll
---- a/llvm/test/Transforms/PGOProfile/indirect-call-promotion-captures-ret.ll
-+++ b/llvm/test/Transforms/PGOProfile/indirect-call-promotion-captures-ret.ll
-@@ -1,14 +0,0 @@
--; RUN: opt < %s -S -passes=pgo-icall-prom -pass-remarks-missed=pgo-icall-prom 2>&1 | FileCheck %s
--
--; CHECK: remark: <unknown>:0:0: Cannot promote indirect call to target (count=1600): captures(ret: ...) with non-pointer return type
--
--define i64 @target(ptr %p) {
--  ret i64 0
--}
--
--define ptr @caller(ptr %fp, ptr %p) {
--  %r = call ptr %fp(ptr captures(ret: address, provenance) %p), !prof !0
--  ret ptr %r
--}
--
--!0 = !{!"VP", i32 0, i64 1600, i64 -2747246343000183230, i64 1600}
-diff -ruN --strip-trailing-cr a/llvm/test/Verifier/captures-ret.ll b/llvm/test/Verifier/captures-ret.ll
---- a/llvm/test/Verifier/captures-ret.ll
-+++ b/llvm/test/Verifier/captures-ret.ll
-@@ -1,18 +0,0 @@
--; RUN: not opt -passes=verify < %s 2>&1 | FileCheck %s
--
--; Ensure that a pointer return type is required when capturing through the return value.
--
--; CHECK-NOT: ptr @valid_ret_ty
--declare ptr @valid_ret_ty(ptr captures(ret: address, provenance))
--
--; CHECK: Attribute 'captures(ret: ...)' requires a pointer return type
--; CHECK-NEXT: ptr @invalid_void
--declare void @invalid_void(ptr captures(ret: address, provenance))
--
--; CHECK: Attribute 'captures(ret: ...)' requires a pointer return type
--; CHECK-NEXT: ptr @invalid_struct
--declare { ptr, i64 } @invalid_struct(ptr captures(ret: address))
--
--; CHECK: Attribute 'captures(ret: ...)' requires a pointer return type
--; CHECK-NEXT: ptr @invalid_vector
--declare <2 x ptr> @invalid_vector(ptr captures(address_is_null, ret: address, provenance))
 diff -ruN --strip-trailing-cr a/mlir/docs/OwnershipBasedBufferDeallocation.md b/mlir/docs/OwnershipBasedBufferDeallocation.md
 --- a/mlir/docs/OwnershipBasedBufferDeallocation.md
 +++ b/mlir/docs/OwnershipBasedBufferDeallocation.md
