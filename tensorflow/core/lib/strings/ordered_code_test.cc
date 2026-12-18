@@ -17,9 +17,11 @@ limitations under the License.
 
 #include <float.h>
 #include <stddef.h>
+
 #include <limits>
 #include <vector>
 
+#include "absl/strings/string_view.h"
 #include "tensorflow/core/lib/core/stringpiece.h"
 #include "tensorflow/core/lib/random/simple_philox.h"
 #include "tensorflow/core/lib/strings/str_util.h"
@@ -104,7 +106,7 @@ template <typename T>
 T TestRead(const std::string& a) {
   // gracefully reject any proper prefix of an encoding
   for (int i = 0; i < a.size() - 1; ++i) {
-    absl::string_view s(a.data(), i);
+    absl::string_view s = absl::string_view(a).substr(0, i);
     CHECK(!OCRead<T>(&s, nullptr));
     CHECK_EQ(s, a.substr(0, i));
   }
