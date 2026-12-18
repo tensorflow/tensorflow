@@ -28,15 +28,18 @@ limitations under the License.
 #include <string>
 #include <vector>
 
+#include <gmock/gmock.h>
 #include "absl/container/inlined_vector.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
 #include "absl/strings/str_cat.h"
 #include "benchmark/benchmark.h"  // from @com_google_benchmark
 #include "Eigen/Core"  // from @eigen_archive
 #include "tensorflow/cc/framework/scope.h"
 #include "tensorflow/cc/ops/nn_ops_internal.h"
+#include "xla/tsl/lib/core/status_test_util.h"
 #include "xla/tsl/platform/status.h"
 #include "xla/tsl/platform/test_benchmark.h"
 #include "tensorflow/core/common_runtime/graph_constructor.h"
@@ -61,6 +64,7 @@ limitations under the License.
 #include "tensorflow/core/platform/bfloat16.h"
 #include "tensorflow/core/platform/env.h"
 #include "tensorflow/core/platform/strcat.h"
+#include "tensorflow/core/platform/test.h"
 #include "tensorflow/core/public/version.h"
 #include "tensorflow/core/util/padding.h"
 #include "tensorflow/core/util/port.h"
@@ -1557,6 +1561,26 @@ BM_TopKCPU(128, 70000, 70000, 16, "topk_nmt_r_128_c_70000_k_70000_th_16");
 BM_TopKCPU(128, 175000, 175000, 16, "topk_nmt_r_128_c_175000_k_175000_th_16");
 BM_TopKCPU(128, 350000, 350000, 16, "topk_nmt_r_128_c_350000_k_350000_th_16");
 
+namespace {
 
+class MaxPoolingCpuTest : public OpsTestBase {};
+
+TEST_F(MaxPoolingCpuTest, MaxPoolV2CpuFloatRejectsNchwVectC) {
+  TF_ASSERT_OK(NodeDefBuilder("maxpoolv2_cpu_float_vect_c", "MaxPoolV2")
+                   .Input(FakeInput(DT_FLOAT))
+                   .Input(FakeInput(DT_INT32))
+                   .Input(FakeInput(DT_INT32))
+                   .Attr("padding", "VALID")
+                   .Attr("data_format", "NCHW_VECT_C")
+                   .Attr("T", DT_FLOAT)
+                   .Finalize(node_def()));
+  EXPECT_THAT(InitOp(),
+              absl_testing::StatusIs(
+                  absl::StatusCode::kInvalidArgument,
+                  ::testing::HasSubstr(
+                      "qint8 should be used with data_format NCHW_VECT_C")));
+}
+
+}  // namespace
 
 }  // namespace tensorflow

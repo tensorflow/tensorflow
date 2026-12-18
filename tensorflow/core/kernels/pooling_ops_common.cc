@@ -17,11 +17,13 @@ limitations under the License.
 
 #include <vector>
 
+#include "absl/strings/str_cat.h"
 #include "tensorflow/core/common_runtime/device.h"
 #include "tensorflow/core/framework/bounds_check.h"
 #include "tensorflow/core/framework/kernel_shape_util.h"
 #include "tensorflow/core/framework/register_types.h"
 #include "tensorflow/core/framework/tensor.h"
+#include "tensorflow/core/util/tensor_format.h"
 
 #if GOOGLE_CUDA
 #include "third_party/gpus/cudnn/cudnn.h"
@@ -137,6 +139,12 @@ PoolParameters::PoolParameters(OpKernelContext* context,
               absl::InvalidArgumentError(absl::StrCat(
                   "tensor_in_shape must have 2 spatial dimensions. ",
                   tensor_in_shape.dims(), " ", data_format)));
+  if (data_format == FORMAT_NCHW_VECT_C) {
+    OP_REQUIRES(context, tensor_in_shape.dim_size(4) == 4,
+                absl::InvalidArgumentError(absl::StrCat(
+                    "NCHW_VECT_C requires inner channel dimension 4, got ",
+                    tensor_in_shape.dim_size(4))));
+  }
 
   this->data_format = data_format;
   depth = GetTensorDim(tensor_in_shape, data_format, 'C') *
