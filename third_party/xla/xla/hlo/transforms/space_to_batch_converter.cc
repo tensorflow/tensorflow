@@ -1431,6 +1431,12 @@ bool ConvolutionVisitor::CanPropagate(HloInstruction* consumer,
     }
 
     if (!old_to_new_instrs_.contains(activations)) {
+      // When `should_skip_conv` is set (for example, spatial minor stems kept
+      // unbatched), do not retroactively space to batch an unbatched activation
+      // tensor solely to convert a strided backprop filter conv.
+      if (ctrl_.should_skip_conv != nullptr) {
+        return false;
+      }
       const int64_t lhs_batch = activations->shape().dimensions(
           consumer->convolution_dimension_numbers().input_feature_dimension());
       auto dim_map_val_op_1 = instr_to_dim_map_[consumer->mutable_operand(1)];
@@ -4001,10 +4007,15 @@ bool ConvolutionVisitor::DoesConvolutionFeedUnpropagatableOp(
   }
 
   for (auto user : instr->users()) {
-    if (IsOpcodeNonPropagatable(user) ||
-        (user->opcode() == HloOpcode::kConvolution && ShouldSkipConv(user))) {
+    if (IsOpcodeNonPropagatable(user)) {
       unpropagatability_cache_[key] = true;
       return true;
+    }
+    // SpaceToBatch stops at skipped convolutions (inserting BatchToSpace before
+    // them) just like a rank-reducing reshape; do not abort upstream chains or
+    // walk past the skipped convolution.
+    if (user->opcode() == HloOpcode::kConvolution && ShouldSkipConv(user)) {
+      continue;
     }
 
     // SpaceToBatch propagation stops at the first kReshape and inserts
