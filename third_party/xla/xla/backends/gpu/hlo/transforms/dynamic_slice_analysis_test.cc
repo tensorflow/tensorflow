@@ -1607,5 +1607,87 @@ TEST_F(DynamicSliceAnalysisTest,
   EXPECT_THAT(IsNonOverlapping(chain), ::testing::Optional(true));
 }
 
+// A sub-byte row that does not fill a whole number of bytes (s4[3,15]: each
+// row is 15*4=60 bits) has no byte stride for dim0, so the analysis cannot
+// describe the slice. It must return std::nullopt (the annotation only
+// enables an optimization) instead of failing compilation. Regression test
+// for https://github.com/openxla/xla/issues/55638.
+TEST_F(DynamicSliceAnalysisTest, SubByteNonByteAlignedRowReturnsNullopt) {
+  constexpr absl::string_view kHlo = R"(
+    body {
+      p0 = (s32[], s4[3,15]{1,0:E(4)}) parameter(0)
+      ivar = s32[] get-tuple-element(p0), index=0
+      input = s4[3,15]{1,0:E(4)} get-tuple-element(p0), index=1
+      c0 = s32[] constant(0)
+      slice = s4[1,15]{1,0:E(4)} dynamic-slice(input, ivar, c0),
+          dynamic_slice_sizes={1,15}
+      c1 = s32[] constant(1)
+      next_ivar = s32[] add(ivar, c1)
+      ROOT result = (s32[], s4[3,15]{1,0:E(4)}) tuple(next_ivar, input)
+    }
+
+    condition {
+      p0 = (s32[], s4[3,15]{1,0:E(4)}) parameter(0)
+      ivar = s32[] get-tuple-element(p0), index=0
+      c3 = s32[] constant(3)
+      ROOT cmp = pred[] compare(ivar, c3), direction=LT
+    }
+
+    ENTRY main {
+      input = s4[3,15]{1,0:E(4)} parameter(0)
+      c0 = s32[] constant(0)
+      tuple = (s32[], s4[3,15]{1,0:E(4)}) tuple(c0, input)
+      ROOT while = (s32[], s4[3,15]{1,0:E(4)}) while(tuple),
+          condition=condition, body=body,
+          backend_config={"known_trip_count":{"n":"3"},
+                          "known_init_step":{"init":"0","step":"1"},
+                          "known_induction_variable":{"tuple_index":"0"}}
+    })";
+
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(auto desc, AnalyzeByName(module.get(), "slice"));
+  EXPECT_FALSE(desc.has_value());
+}
+
+// Byte-aligned sub-byte rows (s4[3,16]: each row is 16*4/8=8 bytes) are
+// still analyzed: offset=0, byte_stride=8.
+TEST_F(DynamicSliceAnalysisTest, SubByteByteAlignedRowIsAnalyzed) {
+  constexpr absl::string_view kHlo = R"(
+    body {
+      p0 = (s32[], s4[3,16]{1,0:E(4)}) parameter(0)
+      ivar = s32[] get-tuple-element(p0), index=0
+      input = s4[3,16]{1,0:E(4)} get-tuple-element(p0), index=1
+      c0 = s32[] constant(0)
+      slice = s4[1,16]{1,0:E(4)} dynamic-slice(input, ivar, c0),
+          dynamic_slice_sizes={1,16}
+      c1 = s32[] constant(1)
+      next_ivar = s32[] add(ivar, c1)
+      ROOT result = (s32[], s4[3,16]{1,0:E(4)}) tuple(next_ivar, input)
+    }
+
+    condition {
+      p0 = (s32[], s4[3,16]{1,0:E(4)}) parameter(0)
+      ivar = s32[] get-tuple-element(p0), index=0
+      c3 = s32[] constant(3)
+      ROOT cmp = pred[] compare(ivar, c3), direction=LT
+    }
+
+    ENTRY main {
+      input = s4[3,16]{1,0:E(4)} parameter(0)
+      c0 = s32[] constant(0)
+      tuple = (s32[], s4[3,16]{1,0:E(4)}) tuple(c0, input)
+      ROOT while = (s32[], s4[3,16]{1,0:E(4)}) while(tuple),
+          condition=condition, body=body,
+          backend_config={"known_trip_count":{"n":"3"},
+                          "known_init_step":{"init":"0","step":"1"},
+                          "known_induction_variable":{"tuple_index":"0"}}
+    })";
+
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(auto desc, AnalyzeByName(module.get(), "slice"));
+  ASSERT_TRUE(desc.has_value());
+  EXPECT_THAT(desc->offsets, VariantWith<Linear>(FieldsAre(0, 8)));
+}
+
 }  // namespace
 }  // namespace xla::gpu
