@@ -44,6 +44,7 @@ limitations under the License.
 #include "absl/numeric/int128.h"
 #include "absl/random/random.h"
 #include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/str_join.h"
@@ -2903,6 +2904,29 @@ TEST_P(ThreadSafeTransposePlanCacheTest, ConcurrentGetOrCreate) {
     }
     threads.clear();
   }
+}
+
+TEST_P(ThreadSafeTransposePlanCacheTest, ConcurrentGetOrCreateError) {
+  const int num_shards = GetParam();
+  constexpr int kNumThreads = 8;
+  ThreadSafeTransposePlanCache cache(/*capacity=*/16, num_shards);
+  const std::vector<int64_t> dims = {4, 5, 6};
+  const std::vector<int64_t> invalid_perm = {0, 0, 1};
+  std::vector<std::unique_ptr<tsl::Thread>> threads;
+  threads.reserve(kNumThreads);
+  for (int t = 0; t < kNumThreads; ++t) {
+    threads.emplace_back(tsl::Env::Default()->StartThread(
+        {}, "transpose_cache_error_worker", [&]() {
+          TransposePlan::Options o;
+          o.elem_size_in_bytes = 4;
+          o.dims = dims;
+          o.permutation = invalid_perm;
+          EXPECT_THAT(
+              cache.GetOrCreate(o),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+        }));
+  }
+  threads.clear();
 }
 
 INSTANTIATE_TEST_SUITE_P(ShardCounts, ThreadSafeTransposePlanCacheTest,

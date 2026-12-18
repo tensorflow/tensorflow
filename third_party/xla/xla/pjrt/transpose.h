@@ -43,6 +43,7 @@ limitations under the License.
 #include "absl/types/span.h"
 #include "xla/pjrt/lru_cache.h"
 #include "xla/pjrt/transpose_kernels.h"
+#include "xla/tsl/concurrency/future.h"
 
 namespace xla {
 
@@ -383,9 +384,8 @@ class ThreadSafeTransposePlanCache {
       return a.hash() == b.hash() && a.key() == b.key();
     }
   };
-  using Cache =
-      LRUCache<HashedKey, absl::StatusOr<std::shared_ptr<TransposePlan>>,
-               PassThroughHash, HashedKeyEq>;
+  using Cache = LRUCache<HashedKey, tsl::Future<std::shared_ptr<TransposePlan>>,
+                         PassThroughHash, HashedKeyEq>;
 
   struct alignas(64) Shard {
     explicit Shard(int capacity) : lru_list(capacity), cache(&lru_list) {}

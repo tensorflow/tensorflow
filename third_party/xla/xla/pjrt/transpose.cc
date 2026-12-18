@@ -77,6 +77,7 @@ limitations under the License.
 #include <memory>
 #include <new>
 #include <optional>
+#include <tuple>
 #include <utility>
 
 #include "absl/algorithm/container.h"
@@ -93,6 +94,7 @@ limitations under the License.
 #include "xla/permutation_util.h"
 #include "xla/pjrt/transpose_kernels.h"
 #include "xla/pjrt/transpose_plan.h"
+#include "xla/tsl/concurrency/future.h"
 #include "tsl/platform/mem.h"
 #include "tsl/profiler/lib/traceme.h"
 
@@ -350,25 +352,24 @@ ThreadSafeTransposePlanCache::GetOrCreate(
   const size_t shard_idx =
       shards_.size() == 1 ? 0 : hashed_key.hash() % shards_.size();
   Shard& shard = *shards_[shard_idx];
+  tsl::Promise<std::shared_ptr<TransposePlan>> promise;
+  tsl::Future<std::shared_ptr<TransposePlan>> future;
   {
     absl::MutexLock lock(shard.mu);
-    if (std::optional<absl::StatusOr<std::shared_ptr<TransposePlan>>> cached =
-            shard.cache.Get(hashed_key);
-        cached.has_value()) {
-      return *std::move(cached);
-    }
+    future = shard.cache.GetOrCreateIfAbsent(hashed_key, [&](const HashedKey&) {
+      tsl::Future<std::shared_ptr<TransposePlan>> created_future;
+      std::tie(promise, created_future) =
+          tsl::MakePromise<std::shared_ptr<TransposePlan>>();
+      return created_future;
+    });
   }
-  // Release shard.mu during TransposePlan::Create so concurrent callers can hit
-  // other cached plans while this plan is being built.
-  absl::StatusOr<std::shared_ptr<TransposePlan>> created =
-      [&]() -> absl::StatusOr<std::shared_ptr<TransposePlan>> {
-    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<TransposePlan> plan,
-                     TransposePlan::Create(options));
-    return std::shared_ptr<TransposePlan>(std::move(plan));
-  }();
-  absl::MutexLock lock(shard.mu);
-  return shard.cache.GetOrCreateIfAbsent(
-      hashed_key, [&](const HashedKey&) { return created; });
+  if (promise) {
+    absl::StatusOr<std::shared_ptr<TransposePlan>> plan =
+        TransposePlan::Create(options);
+    promise.Set(plan);
+    return plan;
+  }
+  return future.Await();
 }
 
 }  // namespace xla
