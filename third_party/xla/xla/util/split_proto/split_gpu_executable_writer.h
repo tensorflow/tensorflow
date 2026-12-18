@@ -16,6 +16,7 @@ limitations under the License.
 #ifndef XLA_UTIL_SPLIT_PROTO_SPLIT_GPU_EXECUTABLE_WRITER_H_
 #define XLA_UTIL_SPLIT_PROTO_SPLIT_GPU_EXECUTABLE_WRITER_H_
 
+#include <cstddef>
 #include <memory>
 
 #include "absl/status/status.h"
@@ -24,11 +25,21 @@ limitations under the License.
 
 namespace xla {
 
-// Serialized the `executable` into the `writer` using the split proto format.
+// Default upper bound (256 MiB) on serialized `thunks` bytes per merge record
+// before `WriteSplitGpuExecutable` splits `thunks` across multiple records.
+inline constexpr size_t kDefaultMaxThunkChunkBytes = 256ULL << 20;
+
+// Serializes `executable` into `writer` using the split proto format.
 // This supports serializing protos bigger than 2GiB, unlike regular proto
 // serialization.
 absl::Status WriteSplitGpuExecutable(gpu::GpuExecutableProto executable,
                                      std::unique_ptr<riegeli::Writer> writer);
+
+// Same as above, allowing callers/tests to override the thunk chunking
+// threshold in bytes (`max_thunk_chunk_bytes` must be positive).
+absl::Status WriteSplitGpuExecutable(gpu::GpuExecutableProto executable,
+                                     std::unique_ptr<riegeli::Writer> writer,
+                                     size_t max_thunk_chunk_bytes);
 
 }  // namespace xla
 

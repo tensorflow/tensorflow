@@ -15,8 +15,11 @@ limitations under the License.
 
 #include "xla/util/split_proto/split_gpu_executable_writer.h"
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -30,6 +33,7 @@ limitations under the License.
 #include "google/protobuf/message.h"
 #include "riegeli/bytes/writer.h"
 #include "riegeli/records/record_writer.h"
+#include "xla/backends/gpu/runtime/thunk.pb.h"
 #include "xla/service/hlo.pb.h"
 #include "xla/service/hlo_proto_util.h"
 #include "xla/sort_json.h"
@@ -38,12 +42,14 @@ limitations under the License.
 #include "xla/util/split_proto/split_proto_riegeli_options.h"
 #include "xla/util/split_proto/split_proto_write_record.h"
 #include "xla/xla.pb.h"
+#include "tsl/platform/protobuf.h"
 
 namespace xla {
 
 namespace {
 
-SplitProtoManifest BuildManifest(int32_t num_of_contants) {
+SplitProtoManifest BuildManifest(int32_t num_of_contants,
+                                 int32_t num_thunk_chunks) {
   SplitProtoManifest manifest;
   *manifest.mutable_result_proto_type() =
       gpu::GpuExecutableProto::descriptor()->full_name();
@@ -62,6 +68,12 @@ SplitProtoManifest BuildManifest(int32_t num_of_contants) {
   manifest.add_records()->mutable_proto_merge_record();
   // constants may be quite big, so put each of them in a separate record
   for (int i = 0; i < num_of_contants; ++i) {
+    manifest.add_records()->mutable_proto_merge_record();
+  }
+  // Large executables with many thunks or large custom-call payloads can exceed
+  // protobuf's 2 GiB single-message limit in `thunks`; split `thunks` into
+  // bounded merge records when needed.
+  for (int i = 0; i < num_thunk_chunks; ++i) {
     manifest.add_records()->mutable_proto_merge_record();
   }
   // The rest of the fields (i.e. the non-offloaded fields)
@@ -159,13 +171,75 @@ absl::Status NormalizeBackendConfig(gpu::GpuExecutableProto& executable) {
   return absl::OkStatus();
 }
 
+// Wire type 2 corresponds to length-delimited fields in the Protocol Buffers
+// binary wire format (used for submessage fields such as `thunks`).
+constexpr uint32_t kLengthDelimitedWireType = 2;
+
+// Partitions `executable.thunks()` into contiguous `[start, end)` index ranges
+// bounded by `max_thunk_chunk_bytes` whenever total wire bytes exceed the
+// threshold. Returns an empty vector when all thunks fit in the tail record.
+std::vector<std::pair<int, int>> ComputeThunkChunks(
+    const gpu::GpuExecutableProto& executable, size_t max_thunk_chunk_bytes) {
+  std::vector<size_t> thunk_sizes;
+  thunk_sizes.reserve(executable.thunks_size());
+  size_t total_thunk_bytes = 0;
+  const size_t thunk_tag_bytes =
+      tsl::protobuf::io::CodedOutputStream::VarintSize32(
+          (gpu::GpuExecutableProto::kThunksFieldNumber << 3) |
+          kLengthDelimitedWireType);
+  for (const gpu::ThunkProto& thunk : executable.thunks()) {
+    const size_t payload_bytes = thunk.ByteSizeLong();
+    const size_t framing_bytes =
+        thunk_tag_bytes +
+        tsl::protobuf::io::CodedOutputStream::VarintSize64(payload_bytes);
+    const size_t thunk_bytes =
+        payload_bytes +
+        std::min(framing_bytes,
+                 std::numeric_limits<size_t>::max() - payload_bytes);
+    thunk_sizes.push_back(thunk_bytes);
+    total_thunk_bytes += std::min(
+        thunk_bytes, std::numeric_limits<size_t>::max() - total_thunk_bytes);
+  }
+  std::vector<std::pair<int, int>> thunk_chunks;
+  if (total_thunk_bytes > max_thunk_chunk_bytes) {
+    int start = 0;
+    size_t chunk_bytes = 0;
+    for (int i = 0; i < executable.thunks_size(); ++i) {
+      const size_t thunk_bytes = thunk_sizes[i];
+      if (i > start && (chunk_bytes >= max_thunk_chunk_bytes ||
+                        thunk_bytes > max_thunk_chunk_bytes - chunk_bytes)) {
+        thunk_chunks.emplace_back(start, i);
+        start = i;
+        chunk_bytes = 0;
+      }
+      chunk_bytes += std::min(thunk_bytes,
+                              std::numeric_limits<size_t>::max() - chunk_bytes);
+    }
+    thunk_chunks.emplace_back(start, executable.thunks_size());
+  }
+  return thunk_chunks;
+}
+
 }  // namespace
 
 absl::Status WriteSplitGpuExecutable(gpu::GpuExecutableProto executable,
                                      std::unique_ptr<riegeli::Writer> writer) {
+  return WriteSplitGpuExecutable(std::move(executable), std::move(writer),
+                                 kDefaultMaxThunkChunkBytes);
+}
+
+absl::Status WriteSplitGpuExecutable(gpu::GpuExecutableProto executable,
+                                     std::unique_ptr<riegeli::Writer> writer,
+                                     size_t max_thunk_chunk_bytes) {
+  if (max_thunk_chunk_bytes == 0) {
+    return absl::InvalidArgumentError("max_thunk_chunk_bytes must be positive");
+  }
   riegeli::RecordWriter record_writer(std::move(writer),
                                       GetGpuSplitProtoOptions());
-  SplitProtoManifest manifest = BuildManifest(executable.constants_size());
+  const std::vector<std::pair<int, int>> thunk_chunks =
+      ComputeThunkChunks(executable, max_thunk_chunk_bytes);
+  SplitProtoManifest manifest = BuildManifest(
+      executable.constants_size(), static_cast<int32_t>(thunk_chunks.size()));
   TF_RETURN_WITH_CONTEXT_IF_ERROR(
       WriteRecord(record_writer, manifest),
       "failed to write manifest in GpuExecutableProto split proto");
@@ -198,6 +272,21 @@ absl::Status WriteSplitGpuExecutable(gpu::GpuExecutableProto executable,
   }
   executable.clear_constants();
 
+  if (!thunk_chunks.empty()) {
+    auto* thunks = executable.mutable_thunks();
+    for (const auto& [start, end] : thunk_chunks) {
+      gpu::GpuExecutableProto thunks_wrapper;
+      thunks_wrapper.mutable_thunks()->Reserve(end - start);
+      for (int i = start; i < end; ++i) {
+        *thunks_wrapper.add_thunks() = std::move((*thunks)[i]);
+      }
+      TF_RETURN_WITH_CONTEXT_IF_ERROR(
+          WriteRecord(record_writer, thunks_wrapper),
+          "failed to serialize thunks chunk in GpuExecutableProto split proto");
+    }
+    executable.clear_thunks();
+  }
+
   // The rest of the fields (i.e. the non-offloaded fields)
 
   // Ideally the backend configs would always be normalized when turned into a
@@ -214,9 +303,13 @@ absl::Status WriteSplitGpuExecutable(gpu::GpuExecutableProto executable,
   }
   TF_RETURN_WITH_CONTEXT_IF_ERROR(
       WriteRecord(record_writer, executable),
-      "failed to serialize the rest of the fields in GpuExecutableProto "
-      "split proto (all fields except asm_text, binary, "
-      "dnn_compiled_graphs, and constants)");
+      thunk_chunks.empty()
+          ? "failed to serialize the rest of the fields in GpuExecutableProto "
+            "split proto (all fields except asm_text, binary, "
+            "dnn_compiled_graphs, and constants)"
+          : "failed to serialize the rest of the fields in GpuExecutableProto "
+            "split proto (all fields except asm_text, binary, "
+            "dnn_compiled_graphs, constants, and thunks)");
 
   if (!record_writer.Close()) {
     return record_writer.status();
