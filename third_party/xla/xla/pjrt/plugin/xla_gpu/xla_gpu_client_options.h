@@ -123,6 +123,12 @@ struct GpuClientOptions {
   std::optional<int> compute_stream_priority;
 
   bool verify_topology_fingerprint = true;
+
+  // Share of the device-to-device copy streams reserved for transfers that
+  // have nothing left to wait on the GPU. 0 reserves none. If the
+  // XLA_PJRT_GPU_READY_D2D_STREAM_FRACTION environment variable is set, it is
+  // used instead of this value.
+  double ready_d2d_stream_fraction = 0.0;
 };
 
 }  //  namespace xla

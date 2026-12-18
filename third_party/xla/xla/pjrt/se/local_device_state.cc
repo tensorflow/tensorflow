@@ -15,6 +15,8 @@ limitations under the License.
 
 #include "xla/pjrt/se/local_device_state.h"
 
+#include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -30,6 +32,7 @@ limitations under the License.
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
@@ -105,6 +108,15 @@ LocalDeviceState::LocalDeviceState(se::StreamExecutor* executor,
   int num_device_to_device_streams =
       stream_options.has_value() ? stream_options->num_device_to_device_streams
                                  : kNumDeviceToDeviceStreams;
+  const double ready_d2d_stream_fraction =
+      stream_options.has_value() ? stream_options->ready_d2d_stream_fraction
+                                 : 0.0;
+  num_ready_d2d_streams_ = ComputeNumReadyD2dStreams(
+      num_device_to_device_streams, ready_d2d_stream_fraction);
+  VLOG(1) << "LocalDeviceState device " << local_device_id_.value()
+          << ": ready_d2d_stream_fraction=" << ready_d2d_stream_fraction
+          << ", num_d2d_streams=" << num_device_to_device_streams
+          << ", num_ready_d2d_streams=" << num_ready_d2d_streams_;
 
   auto create_stream =
       [executor, &stream_options](
@@ -114,8 +126,12 @@ LocalDeviceState::LocalDeviceState(se::StreamExecutor* executor,
         std::unique_ptr<stream_executor::Stream> stream;
         if (stream_priority_override.has_value()) {
           stream = executor->CreateStream(*stream_priority_override).value();
-        } else if (stream_options.has_value()) {
-          stream = executor->CreateStream(stream_options->priority).value();
+        } else if (stream_options.has_value() &&
+                   stream_options->priority.has_value()) {
+          absl::StatusOr<std::unique_ptr<se::Stream>> created_stream =
+              executor->CreateStream(*stream_options->priority);
+          CHECK_OK(created_stream);
+          stream = *std::move(created_stream);
         } else {
           stream = executor->CreateStream().value();
         }
@@ -318,11 +334,39 @@ se::Stream* LocalDeviceState::GetDeviceToHostStream() {
   return device_to_host_streams_.at(i).get();
 }
 
+int LocalDeviceState::ComputeNumReadyD2dStreams(int num_d2d_streams,
+                                                double fraction) {
+  if (num_d2d_streams < 2 || !std::isfinite(fraction) || fraction <= 0.0) {
+    return 0;
+  }
+  if (fraction >= 1.0) {
+    return num_d2d_streams - 1;
+  }
+  const int num_ready =
+      static_cast<int>(std::lround(fraction * num_d2d_streams));
+  return std::clamp(num_ready, 1, num_d2d_streams - 1);
+}
+
 se::Stream* LocalDeviceState::GetDeviceToDeviceStream() {
   absl::MutexLock lock(mu_);
-  int i = next_device_to_device_stream_;
-  next_device_to_device_stream_ =
-      (next_device_to_device_stream_ + 1) % device_to_device_streams_.size();
+  const int start = num_ready_d2d_streams_;
+  const int count = static_cast<int>(device_to_device_streams_.size()) - start;
+  int i = start + (next_device_to_device_stream_ % count);
+  next_device_to_device_stream_ = (next_device_to_device_stream_ + 1) % count;
+  return device_to_device_streams_.at(i).get();
+}
+
+se::Stream* LocalDeviceState::GetReadyCopyStream() {
+  if (num_ready_d2d_streams_ <= 0) {
+    LOG_FIRST_N(WARNING, 5)
+        << "GetReadyCopyStream() called with no ready copy streams reserved; "
+           "falling back to GetDeviceToDeviceStream().";
+    return GetDeviceToDeviceStream();
+  }
+  absl::MutexLock lock(mu_);
+  int i = next_ready_copy_stream_;
+  next_ready_copy_stream_ =
+      (next_ready_copy_stream_ + 1) % num_ready_d2d_streams_;
   return device_to_device_streams_.at(i).get();
 }
 

@@ -19,6 +19,7 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -79,6 +80,7 @@ limitations under the License.
 #include "xla/stream_executor/host/host_platform_id.h"
 #include "xla/stream_executor/platform.h"
 #include "xla/stream_executor/platform/initialize.h"
+#include "xla/stream_executor/stream.h"
 #include "xla/stream_executor/stream_executor.h"
 #include "xla/tsl/concurrency/async_value.h"
 #include "xla/tsl/concurrency/ref_count.h"
@@ -1240,6 +1242,69 @@ TEST(PjRtStreamExecutorClientTest,
   EXPECT_THAT(copied_buf->GetReadyFuture().Await(),
               StatusIs(absl::StatusCode::kResourceExhausted));
 }
+
+struct ReadyD2dStreamSplitCase {
+  int num_d2d_streams;
+  double fraction;
+  int expected_ready;
+};
+
+class ReadyD2dStreamSplitTest
+    : public ::testing::TestWithParam<ReadyD2dStreamSplitCase> {};
+
+TEST_P(ReadyD2dStreamSplitTest, SplitsStreams) {
+  const ReadyD2dStreamSplitCase& tc = GetParam();
+  SCOPED_TRACE(
+      absl::StrFormat("n=%d fraction=%v", tc.num_d2d_streams, tc.fraction));
+  LocalClient* local_client = ClientLibrary::LocalClientOrDie();
+  ASSERT_OK_AND_ASSIGN(se::Platform * platform,
+                       PlatformUtil::GetPlatform("Host"));
+  ASSERT_OK_AND_ASSIGN(se::StreamExecutor * executor,
+                       platform->ExecutorForDevice(0));
+
+  EXPECT_EQ(LocalDeviceState::ComputeNumReadyD2dStreams(tc.num_d2d_streams,
+                                                        tc.fraction),
+            tc.expected_ready);
+
+  LocalDeviceState::StreamOptions stream_options{
+      .priority = std::nullopt,
+      .num_device_to_host_streams = 1,
+      .num_device_to_device_streams = tc.num_d2d_streams,
+      .ready_d2d_stream_fraction = tc.fraction,
+  };
+  LocalDeviceState state(executor, local_client, LocalDeviceState::kSynchronous,
+                         /*max_inflight_computations=*/1,
+                         /*allow_event_reuse=*/false,
+                         /*use_callback_stream=*/false,
+                         /*device_ordinal=*/0, stream_options);
+
+  ASSERT_EQ(state.num_ready_d2d_streams(), tc.expected_ready);
+  std::vector<se::Stream*> all_streams = state.GetDeviceToDeviceStreams();
+  ASSERT_EQ(all_streams.size(), tc.num_d2d_streams);
+
+  const int num_waiting = tc.num_d2d_streams - tc.expected_ready;
+  for (int i = 0; i < 2 * num_waiting; ++i) {
+    EXPECT_EQ(state.GetDeviceToDeviceStream(),
+              all_streams[tc.expected_ready + (i % num_waiting)]);
+  }
+  if (tc.expected_ready == 0) {
+    EXPECT_THAT(all_streams, ::testing::Contains(state.GetReadyCopyStream()));
+  } else {
+    for (int i = 0; i < 2 * tc.expected_ready; ++i) {
+      EXPECT_EQ(state.GetReadyCopyStream(), all_streams[i % tc.expected_ready]);
+    }
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    Cases, ReadyD2dStreamSplitTest,
+    ::testing::Values(
+        ReadyD2dStreamSplitCase{4, 0.0, 0}, ReadyD2dStreamSplitCase{4, 0.1, 1},
+        ReadyD2dStreamSplitCase{4, 0.25, 1}, ReadyD2dStreamSplitCase{4, 0.5, 2},
+        ReadyD2dStreamSplitCase{4, 1.0, 3}, ReadyD2dStreamSplitCase{1, 0.25, 0},
+        ReadyD2dStreamSplitCase{1, 1.0, 0}, ReadyD2dStreamSplitCase{4, -0.5, 0},
+        ReadyD2dStreamSplitCase{4, std::numeric_limits<double>::quiet_NaN(),
+                                0}));
 
 }  // namespace
 }  // namespace xla

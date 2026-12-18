@@ -102,9 +102,12 @@ class LocalDeviceState {
 
   // Options for stream creations.
   struct StreamOptions {
-    int priority = 0;
+    std::optional<int> priority;
     int num_device_to_host_streams = 1;
     int num_device_to_device_streams = 1;
+    // Share of device-to-device copy streams reserved for transfers that have
+    // nothing left to wait on the GPU. 0 (default) reserves none.
+    double ready_d2d_stream_fraction = 0.0;
   };
 
   using DeviceErrorCallback =
@@ -150,6 +153,22 @@ class LocalDeviceState {
   // Returns a device to device stream. Allocates streams in a round-robin
   // fashion amongst the available streams.
   se::Stream* GetDeviceToDeviceStream();
+
+  // Returns how many of `num_d2d_streams` copy streams are reserved for ready
+  // transfers given `fraction`. Returns 0 when `fraction <= 0` or fewer than 2
+  // streams exist; otherwise clamps `round(fraction * num_d2d_streams)` to
+  // `[1, num_d2d_streams - 1]` so waiting copies always keep at least one
+  // stream.
+  static int ComputeNumReadyD2dStreams(int num_d2d_streams, double fraction);
+
+  // Returns a copy stream reserved for transfers that have nothing left to
+  // wait on the GPU (such as cross-host transfers and already-ready same-host
+  // copies). Round-robins over streams [0, num_ready_d2d_streams()) while
+  // GetDeviceToDeviceStream() rotates over the remaining streams so ready
+  // transfers do not queue behind copies waiting on GPU work. Callers should
+  // check `num_ready_d2d_streams() > 0` first; if none are reserved, logs a
+  // warning and falls back to GetDeviceToDeviceStream().
+  se::Stream* GetReadyCopyStream();
 
   // Returns a usage stream. Allocates streams in a round-robin fashion amongst
   // the available streams. When the overhead from BorrowStreamFromPool is too
@@ -220,7 +239,6 @@ class LocalDeviceState {
 
   std::optional<Semaphore>& compute_semaphore() { return compute_semaphore_; }
 
-
   // Whether to allow deleting a buffer before the operation fulfilling the
   // buffer is scheduled by the host.
   bool allow_delete_before_fulfill() const {
@@ -232,6 +250,10 @@ class LocalDeviceState {
   bool host_wait_cross_device_copies() const {
     return host_wait_cross_device_copies_;
   }
+
+  // Number of device-to-device copy streams [0, num_ready_d2d_streams())
+  // reserved for transfers that have nothing left to wait on the GPU.
+  int num_ready_d2d_streams() const { return num_ready_d2d_streams_; }
 
   absl::Status AllocateAndRecordEvent(
       BufferSequencingEventRef event, se::Stream* stream,
@@ -283,9 +305,9 @@ class LocalDeviceState {
   absl::Mutex mu_;
   int next_device_to_host_stream_ ABSL_GUARDED_BY(mu_) = 0;
   int next_device_to_device_stream_ ABSL_GUARDED_BY(mu_) = 0;
+  int next_ready_copy_stream_ ABSL_GUARDED_BY(mu_) = 0;
   int next_fixed_size_pool_usage_stream_ ABSL_GUARDED_BY(mu_) = 0;
   int next_external_ready_event_stream_ ABSL_GUARDED_BY(mu_) = 0;
-
 
   absl::Mutex stream_pool_mu_;
   std::stack<std::unique_ptr<se::Stream>> usage_stream_pool_
@@ -317,6 +339,7 @@ class LocalDeviceState {
 
   bool allow_delete_before_fulfill_ = true;
   bool host_wait_cross_device_copies_ = false;
+  int num_ready_d2d_streams_ = 0;
 
   std::atomic<size_t> next_compute_stream_sync_point_{0};
   size_t base_compute_event_sequence_id_ ABSL_GUARDED_BY(mu_) = 0;
