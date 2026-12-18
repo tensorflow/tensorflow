@@ -695,10 +695,14 @@ struct PopulateImpl {
   using NativeT = NativeTypeOf<kType>;
   static absl::Status Run(
       Literal& literal,
-      absl::FunctionRef<Literal(absl::Span<const int64_t>)> literal_generator) {
-    return literal.Populate<NativeT>(
-        [&literal_generator](absl::Span<const int64_t> output_index) {
-          return literal_generator(output_index).template Get<NativeT>({});
+      absl::FunctionRef<absl::StatusOr<Literal>(absl::Span<const int64_t>)>
+          literal_generator) {
+    return ShapeUtil::ForEachIndexWithStatus(
+        literal.shape(),
+        [&](absl::Span<const int64_t> output_index) -> absl::StatusOr<bool> {
+          ABSL_ASSIGN_OR_RETURN(Literal value, literal_generator(output_index));
+          literal.Set<NativeT>(output_index, value.template Get<NativeT>({}));
+          return true;
         });
   }
 };
@@ -4530,11 +4534,11 @@ absl::StatusOr<Literal> ExtractFromIndexPositions(
 // For one particular placement of a window in a base shape (the placement is
 // represented as `window_count_index`), iterates inside the window.
 // Translates the window index into base index. If the base index is within
-// bound, call `f` with the base index.
+// bound, call `f` with the base index. `f` returns false to stop iterating.
 void IterateThroughWindow(
     const Shape& window_shape, const Window& window, const Shape& base_shape,
     const absl::Span<const int64_t> window_count_index,
-    absl::FunctionRef<void(absl::Span<const int64_t>)> f) {
+    absl::FunctionRef<bool(absl::Span<const int64_t>)> f) {
   const size_t rank = base_shape.dimensions().size();
   if (rank == 0) {
     if (!ShapeUtil::IsZeroElementArray(window_shape) &&
@@ -4594,7 +4598,9 @@ void IterateThroughWindow(
   absl::Span<const int64_t> base_index_span(base_index);
   DimensionVector idx(rank, 0);
   while (true) {
-    f(base_index_span);
+    if (!f(base_index_span)) {
+      return;
+    }
     int64_t d = static_cast<int64_t>(rank) - 1;
     while (d >= 0) {
       if (++idx[d] < count[d]) {
@@ -4888,62 +4894,56 @@ absl::Status HloEvaluator::HandleSelectAndScatter(
 
   HloEvaluator embedded_evaluator(max_loop_iterations_);
   DimensionVector source_index(rank, 0);
+  absl::Status eval_status = absl::OkStatus();
 
   do {
     // For each element in `source`, we place a window in `operand`. For each
-    // window placement, we iterate inside the window twice:
+    // window placement:
     //
     // 1. Find the selected index by applying `select` function to all
     // elements. E.g., If the `select` function is GreaterEqual, the first
     // iteration through the window finds the biggest value and returns its
     // index.
     //
-    // 2. Using the selected index, scatter value from `source` to result. We
-    // do this by iterating through the window, and compare each index with
-    // the selected index.
+    // 2. Using the selected index, scatter value from `source` to result
+    // directly at the selected index.
     std::optional<Literal> selected_val;
     std::optional<DimensionVector> selected_index;
 
     IterateThroughWindow(
         window_shape, window, operand_literal.shape(), source_index,
-        [&](absl::Span<const int64_t> operand_index) {
+        [&](absl::Span<const int64_t> operand_index) -> bool {
           auto curr_val =
               LiteralUtil::GetScalarLiteral(operand_literal, operand_index);
           if (!selected_val.has_value()) {
             selected_val.emplace(curr_val.Clone());
             selected_index.emplace(operand_index.begin(), operand_index.end());
           }
-          Literal computed_result =
-              embedded_evaluator
-                  .Evaluate(*select, {&selected_val.value(), &curr_val})
-                  .value();
-          bool selected = !computed_result.Get<bool>({});
+          absl::StatusOr<Literal> computed_result = embedded_evaluator.Evaluate(
+              *select, {&selected_val.value(), &curr_val});
+          if (!computed_result.ok()) {
+            eval_status = computed_result.status();
+            return false;
+          }
+          embedded_evaluator.ResetVisitStates();
+          bool selected = !computed_result->Get<bool>({});
           if (selected) {
             *selected_val = std::move(curr_val);
             selected_index.emplace(operand_index.begin(), operand_index.end());
           }
-          embedded_evaluator.ResetVisitStates();
+          return true;
         });
 
-    IterateThroughWindow(
-        window_shape, window, operand_literal.shape(), source_index,
-        [&](absl::Span<const int64_t> operand_index) {
-          if (std::equal(operand_index.begin(), operand_index.end(),
-                         selected_index->begin())) {
-            auto source =
-                LiteralUtil::GetScalarLiteral(source_literal, source_index);
-            auto scattered =
-                LiteralUtil::GetScalarLiteral(result, operand_index);
-            Literal computed_result =
-                embedded_evaluator.Evaluate(*scatter, {&source, &scattered})
-                    .value();
-            LiteralUtil::SetScalarLiteral(result, operand_index,
-                                          computed_result);
-            // Clear visit states so that the we can use the evaluator again
-            // on the same computation.
-            embedded_evaluator.ResetVisitStates();
-          }
-        });
+    ABSL_RETURN_IF_ERROR(eval_status);
+    if (selected_index.has_value()) {
+      auto source = LiteralUtil::GetScalarLiteral(source_literal, source_index);
+      auto scattered = LiteralUtil::GetScalarLiteral(result, *selected_index);
+      ABSL_ASSIGN_OR_RETURN(
+          Literal computed_result,
+          embedded_evaluator.Evaluate(*scatter, {&source, &scattered}));
+      embedded_evaluator.ResetVisitStates();
+      LiteralUtil::SetScalarLiteral(result, *selected_index, computed_result);
+    }
   } while (
       IndexUtil::BumpIndices(source->shape(), absl::MakeSpan(source_index)));
 
@@ -5651,9 +5651,13 @@ absl::Status HloEvaluator::HandleReduceWindow(const HloInstruction* hlo) {
             compiled_rw->ReduceElement(
                 input_literal_vec, absl::MakeSpan(results), output_index,
                 [&](auto&& visit) {
-                  IterateThroughWindow(window_shape, window,
-                                       input_literal_vec[0]->shape(),
-                                       output_index, visit);
+                  IterateThroughWindow(
+                      window_shape, window, input_literal_vec[0]->shape(),
+                      output_index,
+                      [&](absl::Span<const int64_t> operand_index) {
+                        visit(operand_index);
+                        return true;
+                      });
                 });
             return true;
           }));
@@ -5672,11 +5676,12 @@ absl::Status HloEvaluator::HandleReduceWindow(const HloInstruction* hlo) {
   for (int i = 0; i < num_threads; ++i) {
     embedded_evaluators.push_back(CreateEmbedded(max_loop_iterations_));
   }
+  std::vector<absl::Status> eval_statuses(num_threads, absl::OkStatus());
 
   // For each resulting dimension, calculate and assign computed value.
   auto evaluate_impl = [&init_literal_vec, &window_shape, &window,
-                        &input_literal_vec, &embedded_evaluators, function,
-                        &inferred_return_shape](
+                        &input_literal_vec, &embedded_evaluators,
+                        &eval_statuses, function, &inferred_return_shape](
                            absl::Span<const int64_t> output_index,
                            int thread_id) -> absl::InlinedVector<Literal, 2> {
     const int embedded_evaluator_index = thread_id + 1;
@@ -5689,6 +5694,9 @@ absl::Status HloEvaluator::HandleReduceWindow(const HloInstruction* hlo) {
     for (const auto* init : init_literal_vec) {
       computed_result.push_back(init->Clone());
     }
+    if (!eval_statuses[embedded_evaluator_index].ok()) {
+      return computed_result;
+    }
     absl::InlinedVector<Literal, 2> curr_val_literal_vec;
     curr_val_literal_vec.reserve(input_literal_vec.size());
     for (const auto* input_literal : input_literal_vec) {
@@ -5698,7 +5706,7 @@ absl::Status HloEvaluator::HandleReduceWindow(const HloInstruction* hlo) {
     absl::InlinedVector<const Literal*, 2> args;
     IterateThroughWindow(
         window_shape, window, input_literal_vec[0]->shape(), output_index,
-        [&](absl::Span<const int64_t> operand_index) -> void {
+        [&](absl::Span<const int64_t> operand_index) -> bool {
           args.clear();
           for (auto& curr_result_val : computed_result) {
             VLOG(2) << "Pushing:" << curr_result_val.ToString() << "\n";
@@ -5710,13 +5718,18 @@ absl::Status HloEvaluator::HandleReduceWindow(const HloInstruction* hlo) {
             VLOG(2) << "Pushing:" << curr_val_literal_vec[i].ToString() << "\n";
             args.push_back(&curr_val_literal_vec[i]);
           }
-          computed_result[0] =
-              embedded_evaluator.Evaluate(*function, args).value();
-          VLOG(2) << "Computed result:" << computed_result[0].ToString()
-                  << "\n";
+          absl::StatusOr<Literal> computed =
+              embedded_evaluator.Evaluate(*function, args);
           // Clear visit states so that the we can use the evaluate again
           // on the same computation.
           embedded_evaluator.ResetVisitStates();
+          if (!computed.ok()) {
+            eval_statuses[embedded_evaluator_index] = computed.status();
+            return false;
+          }
+          computed_result[0] = std::move(*computed);
+          VLOG(2) << "Computed result:" << computed_result[0].ToString()
+                  << "\n";
           if (inferred_return_shape.IsTuple()) {
             auto decomposed = computed_result[0].DecomposeTuple();
             computed_result.clear();
@@ -5725,6 +5738,7 @@ absl::Status HloEvaluator::HandleReduceWindow(const HloInstruction* hlo) {
               computed_result.push_back(std::move(decomposed[i]));
             }
           }
+          return true;
         });
     VLOG(2) << "Final result size:" << computed_result.size() << "\n";
     for (const auto& res : computed_result) {
@@ -5765,6 +5779,9 @@ absl::Status HloEvaluator::HandleReduceWindow(const HloInstruction* hlo) {
                                  int thread_id) {
           return std::move(evaluate_impl(output_index, thread_id)[0]);
         }));
+  }
+  for (const absl::Status& status : eval_statuses) {
+    ABSL_RETURN_IF_ERROR(status);
   }
   VLOG(2) << "Final result is:" << result.ToString() << "\n";
   SetEvaluatedLiteralFor(reduce_window, std::move(result));
@@ -5824,8 +5841,9 @@ absl::Status HloEvaluator::HandleMap(const HloInstruction* map) {
   }
 
   HloEvaluator embedded_evaluator(max_loop_iterations_);
-  ABSL_RETURN_IF_ERROR(
-      Apply<PopulateImpl>(result, [&](absl::Span<const int64_t> multi_index) {
+  ABSL_RETURN_IF_ERROR(Apply<PopulateImpl>(
+      result,
+      [&](absl::Span<const int64_t> multi_index) -> absl::StatusOr<Literal> {
         std::vector<Literal> arg_literals;
         arg_literals.reserve(operands.size());
 
@@ -5837,8 +5855,9 @@ absl::Status HloEvaluator::HandleMap(const HloInstruction* map) {
               LiteralUtil::GetScalarLiteral(arg_literal, multi_index));
         }
 
-        Literal computed_result =
-            embedded_evaluator.Evaluate(*computation, arg_literals).value();
+        ABSL_ASSIGN_OR_RETURN(
+            Literal computed_result,
+            embedded_evaluator.Evaluate(*computation, arg_literals));
         // Clear visit states so that the we can use the evaluate again on
         // the same computation.
         embedded_evaluator.ResetVisitStates();
