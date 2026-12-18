@@ -13,11 +13,17 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include <algorithm>
+#include <cmath>
 #include <functional>
+#include <random>
 #include <string>
+#include <vector>
 
+#include <gtest/gtest.h>
 #include "absl/algorithm/container.h"
 #include "absl/strings/match.h"
+#include "Eigen/Core"  // from @eigen_archive
 #include "tensorflow/cc/ops/nn_ops_internal.h"
 #include "tensorflow/cc/ops/standard_ops.h"
 #include "xla/tsl/platform/status.h"
@@ -27,6 +33,7 @@ limitations under the License.
 #include "tensorflow/core/framework/types.h"
 #include "tensorflow/core/kernels/ops_testutil.h"
 #include "tensorflow/core/lib/core/status_test_util.h"
+#include "tensorflow/core/platform/bfloat16.h"
 #include "tensorflow/core/platform/test.h"
 #include "tensorflow/core/platform/test_benchmark.h"
 #include "tensorflow/core/protobuf/rewriter_config.pb.h"
@@ -251,10 +258,20 @@ class FusedMatMulOpTest : public OpsTestBase {
       ASSERT_EQ(matmul.dtype(), fused_matmul.dtype());
       ASSERT_EQ(matmul.shape(), fused_matmul.shape());
 
-      // use specific rtol value for DT_HALF datatype and the default one for
-      // all others
-      double atol = this->kTValueType == DT_HALF ? 1e-3 : 1e-5;
-      double rtol = this->kTValueType == DT_HALF ? 1e-3 : -1.0;
+      // Use specific atol/rtol values for reduced-precision datatypes and the
+      // default ones for float.
+      double atol = 1e-5;
+      double rtol = -1.0;
+      if (this->kTValueType == DT_HALF) {
+        atol = 1e-3;
+        rtol = 1e-3;
+      } else if (this->kTValueType == DT_BFLOAT16) {
+        // Unfused MatMul rounds via FloatToBFloat16 (truncation, <= 1 ULP)
+        // before BiasAdd and Activation, whereas FusedMatMul fuses in float32
+        // and rounds once to bfloat16 (RTNE, <= 0.5 ULP; 1 ULP ~ 7.8e-3).
+        atol = 2e-2;
+        rtol = 2e-2;
+      }
       test::ExpectClose(matmul, fused_matmul, atol, rtol);
     }
   }
@@ -265,12 +282,13 @@ class FusedMatMulOpTest : public OpsTestBase {
                             bool transpose_b) {
     VLOG(2) << "=== VerifyMatMulWithBias (" << m << ", " << k << ", " << n
             << ", " << (int)transpose_a << ", " << (int)transpose_b << ") ===";
+    const bool allow_gpu_device = (this->kTValueType != DT_BFLOAT16);
 
     const BiasAddGraphRunner run_default =
         [&](const Tensor& input_data, const Tensor& filter_data,
             const Tensor& bias_data, Tensor* out) {
           RunMatMulWithBias(input_data, filter_data, bias_data, transpose_a,
-                            transpose_b, out, /*allow_gpu_device=*/true);
+                            transpose_b, out, allow_gpu_device);
           return false;
         };
 
@@ -279,8 +297,8 @@ class FusedMatMulOpTest : public OpsTestBase {
             const Tensor& bias_data, Tensor* out) {
           bool skipped = false;
           RunFusedMatMulOp(input_data, filter_data, {bias_data}, {"BiasAdd"},
-                           transpose_a, transpose_b, out,
-                           /*allow_gpu_device=*/true, &skipped);
+                           transpose_a, transpose_b, out, allow_gpu_device,
+                           &skipped);
           return skipped;
         };
 
@@ -300,8 +318,9 @@ class FusedMatMulOpTest : public OpsTestBase {
 
     Tensor fused_matmul;
     bool skipped = false;
+    const bool allow_gpu_device = (this->kTValueType != DT_BFLOAT16);
     RunFusedMatMulOp(lhs, rhs, {bias}, {"BiasAdd"}, transpose_a, transpose_b,
-                     &fused_matmul, /*allow_gpu_device=*/true, &skipped);
+                     &fused_matmul, allow_gpu_device, &skipped);
     if (!skipped) {
       ASSERT_EQ(fused_matmul.shape(), TensorShape({m, n}));
     }
@@ -313,7 +332,8 @@ class FusedMatMulOpTest : public OpsTestBase {
                                          bool transpose_b,
                                          const std::string& activation) {
     bool use_gpu_device =
-        activation == "Relu" || (this->kTValueType == DT_HALF);
+        (this->kTValueType != DT_BFLOAT16) &&
+        (activation == "Relu" || (this->kTValueType == DT_HALF));
     const BiasAddGraphRunner run_default =
         [&](const Tensor& input_data, const Tensor& filter_data,
             const Tensor& bias_data, Tensor* out) {
@@ -380,14 +400,17 @@ TYPED_TEST_P(FusedMatMulWithBiasOpTest, MatMulWithBroadcastBias) {
 }
 
 static auto GetActivations(DataType dtype) {
-  // "GeluExact", "Tanh", "Sigmoid" fusions are only supported for half-float
-  // datatype
+  // On GPU, "GeluExact", "Tanh", and "Sigmoid" fusions are only supported for
+  // half-float; CPU _FusedMatMul supports all six below for bfloat16.
   switch (dtype) {
     case DT_HALF:
       // TODO: not sure how to add GeluExact op ??
-      return std::vector{/*"GeluExact",*/ "Tanh", "Sigmoid"};
+      return std::vector<const char*>{/*"GeluExact",*/ "Tanh", "Sigmoid"};
+    case DT_BFLOAT16:
+      return std::vector<const char*>{"Relu",      "Relu6", "Elu",
+                                      "LeakyRelu", "Tanh",  "Sigmoid"};
     default:
-      return std::vector{"Relu", "Relu6", "Elu", "LeakyRelu"};
+      return std::vector<const char*>{"Relu", "Relu6", "Elu", "LeakyRelu"};
   }
 }
 
@@ -437,9 +460,53 @@ REGISTER_TYPED_TEST_SUITE_P(FusedMatMulWithBiasOpTest,       //
                             MatMul1x256x1WithActivation);
 
 // TODO(ezhulenev): Add support for more data types.
-using FusedBiasAddDataTypes = ::testing::Types<float, Eigen::half>;
+using FusedBiasAddDataTypes = ::testing::Types<float, Eigen::half, bfloat16>;
 INSTANTIATE_TYPED_TEST_SUITE_P(Test, FusedMatMulWithBiasOpTest,
                                FusedBiasAddDataTypes);
+
+using FusedMatMulBf16PrecisionTest = FusedMatMulOpTest<bfloat16>;
+
+TEST_F(FusedMatMulBf16PrecisionTest, AccumulatesInFloat32) {
+  // Verify CPU _FusedMatMul<bfloat16> matches float32 accumulation within a
+  // single bfloat16 rounding step (per-FMA bfloat16 accumulation loses
+  // ~0.18 max abs error on this shape).
+  constexpr int kM = 16;
+  constexpr int kK = 256;
+  constexpr int kN = 32;
+  std::mt19937 rng(42);
+  std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+
+  Tensor lhs(DT_BFLOAT16, {kM, kK});
+  Tensor rhs(DT_BFLOAT16, {kK, kN});
+  Tensor bias(DT_BFLOAT16, {kN});
+  for (int i = 0; i < kM * kK; ++i)
+    lhs.flat<bfloat16>()(i) = bfloat16(dist(rng));
+  for (int i = 0; i < kK * kN; ++i)
+    rhs.flat<bfloat16>()(i) = bfloat16(dist(rng) * 0.25f);
+  for (int i = 0; i < kN; ++i) bias.flat<bfloat16>()(i) = bfloat16(dist(rng));
+
+  Tensor fused_out;
+  RunFusedMatMulOp(lhs, rhs, {bias}, {"BiasAdd"}, /*transpose_a=*/false,
+                   /*transpose_b=*/false, &fused_out,
+                   /*allow_gpu_device=*/false);
+  ASSERT_EQ(fused_out.shape(), TensorShape({kM, kN}));
+
+  for (int i = 0; i < kM; ++i) {
+    for (int j = 0; j < kN; ++j) {
+      double acc = 0.0;
+      for (int k = 0; k < kK; ++k) {
+        acc += static_cast<float>(lhs.flat<bfloat16>()(i * kK + k)) *
+               static_cast<float>(rhs.flat<bfloat16>()(k * kN + j));
+      }
+      acc += static_cast<float>(bias.flat<bfloat16>()(j));
+      const double got =
+          static_cast<float>(fused_out.flat<bfloat16>()(i * kN + j));
+      // One RTNE rounding to bfloat16 is <= 0.5 ULP (<= |acc| / 256).
+      const double tol = std::max(1e-2, std::abs(acc) / 128.0);
+      ASSERT_NEAR(got, acc, tol) << "i=" << i << " j=" << j;
+    }
+  }
+}
 
 //----------------------------------------------------------------------------//
 // Performance benchmarks are below.                                          //
