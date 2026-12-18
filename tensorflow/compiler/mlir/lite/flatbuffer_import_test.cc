@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "tensorflow/compiler/mlir/lite/flatbuffer_import.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -25,21 +26,35 @@ limitations under the License.
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/log/log.h"
+#include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
 #include "absl/strings/string_view.h"
+#include "Eigen/Core"  // from @eigen_archive
+#include "flatbuffers/buffer.h"  // from @flatbuffers
 #include "flatbuffers/flatbuffer_builder.h"  // from @flatbuffers
 #include "flatbuffers/flexbuffers.h"  // from @flatbuffers
+#include "llvm/ADT/APFloat.h"
+#include "llvm/ADT/APInt.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"  // from @llvm-project
 #include "mlir/IR/Attributes.h"  // from @llvm-project
 #include "mlir/IR/Builders.h"  // from @llvm-project
+#include "mlir/IR/BuiltinAttributeInterfaces.h"  // from @llvm-project
 #include "mlir/IR/BuiltinAttributes.h"  // from @llvm-project
 #include "mlir/IR/BuiltinOps.h"  // from @llvm-project
+#include "mlir/IR/BuiltinTypeInterfaces.h"  // from @llvm-project
+#include "mlir/IR/BuiltinTypes.h"  // from @llvm-project
 #include "mlir/IR/Diagnostics.h"  // from @llvm-project
 #include "mlir/IR/Location.h"  // from @llvm-project
 #include "mlir/IR/MLIRContext.h"  // from @llvm-project
 #include "mlir/IR/OwningOpRef.h"  // from @llvm-project
+#include "mlir/IR/Types.h"  // from @llvm-project
+#include "mlir/IR/Verifier.h"  // from @llvm-project
 #include "mlir/Support/LLVM.h"  // from @llvm-project
+#include "mlir/Support/LogicalResult.h"  // from @llvm-project
 #include "stablehlo/dialect/StablehloOps.h"  // from @stablehlo
 #include "stablehlo/dialect/VhloOps.h"  // from @stablehlo
 #include "tensorflow/compiler/mlir/lite/experimental/remat/metadata_util.h"
@@ -49,11 +64,17 @@ limitations under the License.
 #include "tensorflow/compiler/mlir/lite/schema/mutable/schema_generated.h"
 #include "tensorflow/compiler/mlir/lite/schema/schema_generated.h"
 #include "tensorflow/compiler/mlir/lite/utils/control_edges.h"
+#include "tensorflow/compiler/mlir/lite/utils/diagnostic_status_handler.h"
 
 namespace tflite {
 namespace {
 
+using ::absl_testing::StatusIs;
+using ::testing::ElementsAre;
+using ::testing::ElementsAreArray;
+using ::testing::FloatNear;
 using ::testing::HasSubstr;
+using ::testing::Pointwise;
 
 std::string SerializeModel(const ModelT& model) {
   flatbuffers::FlatBufferBuilder fbb;
@@ -1578,6 +1599,752 @@ TEST(FlatBufferImportTest, RejectsSelfInliningVhloRegionCallee) {
               nullptr);
     EXPECT_THAT(diag, HasSubstr("cannot enclose vhlo.case_v1"));
   }
+}
+
+// Encodes `values` as little-endian IEEE 754 float16 bytes.
+std::vector<uint8_t> EncodeFloat16(const std::vector<float>& values) {
+  std::vector<uint8_t> bytes;
+  bytes.reserve(values.size() * sizeof(uint16_t));
+  for (float value : values) {
+    const Eigen::half h(value);
+    const uint16_t bits = Eigen::numext::bit_cast<uint16_t>(h);
+    bytes.push_back(static_cast<uint8_t>(bits & 0xff));
+    bytes.push_back(static_cast<uint8_t>((bits >> 8) & 0xff));
+  }
+  return bytes;
+}
+
+// Encodes `values` as little-endian int32 bytes.
+std::vector<uint8_t> EncodeInt32(const std::vector<int32_t>& values) {
+  std::vector<uint8_t> bytes;
+  bytes.reserve(values.size() * sizeof(uint32_t));
+  for (int32_t value : values) {
+    const uint32_t bits = static_cast<uint32_t>(value);
+    for (int byte_idx = 0; byte_idx < 4; ++byte_idx) {
+      bytes.push_back(static_cast<uint8_t>((bits >> (byte_idx * 8)) & 0xff));
+    }
+  }
+  return bytes;
+}
+
+bool HasNonNegativeDims(const std::vector<int32_t>& shape) {
+  for (int32_t dim : shape) {
+    if (dim < 0) return false;
+  }
+  return true;
+}
+
+int64_t NumElements(const std::vector<int32_t>& shape) {
+  int64_t count = 1;
+  for (int32_t dim : shape) {
+    count *= dim;
+  }
+  return count;
+}
+
+// Allocates a valid packed integer buffer for `type` and `shape`.
+std::vector<uint8_t> MakeFilledIntBuffer(TensorType type,
+                                         const std::vector<int32_t>& shape) {
+  const int64_t elems = NumElements(shape);
+  size_t num_bytes = 0;
+  switch (type) {
+    case TensorType_INT2:
+      num_bytes = static_cast<size_t>((elems + 3) / 4);
+      break;
+    case TensorType_INT4:
+    case TensorType_UINT4:
+      num_bytes = static_cast<size_t>((elems + 1) / 2);
+      break;
+    case TensorType_INT8:
+      num_bytes = static_cast<size_t>(elems);
+      break;
+    default:
+      LOG(FATAL) << "Unsupported integer tensor type: "
+                 << static_cast<int>(type);
+  }
+  return std::vector<uint8_t>(num_bytes, 0x11);
+}
+
+uint32_t AddBuffer(ModelT& model, std::vector<uint8_t> data) {
+  const uint32_t idx = static_cast<uint32_t>(model.buffers.size());
+  auto buf = std::make_unique<BufferT>();
+  buf->data = std::move(data);
+  model.buffers.push_back(std::move(buf));
+  return idx;
+}
+
+std::unique_ptr<OperatorCodeT> MakeOpCode(BuiltinOperator code,
+                                          int32_t version = 1,
+                                          std::string custom_code = "") {
+  auto op_code = std::make_unique<OperatorCodeT>();
+  op_code->deprecated_builtin_code = static_cast<int8_t>(code);
+  op_code->builtin_code = code;
+  op_code->version = version;
+  op_code->custom_code = std::move(custom_code);
+  return op_code;
+}
+
+std::unique_ptr<TensorT> MakeTensor(std::string name, TensorType type,
+                                    std::vector<int32_t> shape,
+                                    uint32_t buffer = 0, bool has_rank = true) {
+  auto tensor = std::make_unique<TensorT>();
+  tensor->name = std::move(name);
+  tensor->type = type;
+  tensor->shape = std::move(shape);
+  tensor->buffer = buffer;
+  tensor->has_rank = has_rank;
+  return tensor;
+}
+
+std::unique_ptr<QuantizationParametersT> MakeBlockwiseQuant(
+    int32_t scales_idx, int32_t zero_points_idx, int32_t block_size,
+    std::vector<int32_t> block_shape = {},
+    bool add_stale_affine_params = false) {
+  auto quant = std::make_unique<QuantizationParametersT>();
+  if (add_stale_affine_params) {
+    quant->scale = {0.25f};
+    quant->zero_point = {3};
+  }
+  BlockwiseQuantizationT blockwise;
+  blockwise.scales = scales_idx;
+  blockwise.zero_points = zero_points_idx;
+  blockwise.block_size = block_size;
+  blockwise.block_shape = std::move(block_shape);
+  quant->details.Set(std::move(blockwise));
+  return quant;
+}
+
+std::vector<float> ResolveScalesValues(const std::vector<int32_t>& scales_shape,
+                                       const std::vector<float>& values) {
+  if (!values.empty()) return values;
+  return std::vector<float>(static_cast<size_t>(NumElements(scales_shape)),
+                            0.5f);
+}
+
+struct BlockwiseConstModelSpec {
+  std::vector<int32_t> weight_shape;
+  std::vector<int32_t> weight_shape_signature;
+  TensorType weight_type = TensorType_INT4;
+  std::vector<int32_t> scales_shape;
+  std::vector<float> scales_values;
+  std::vector<int32_t> zero_points_shape;
+  std::vector<int32_t> zero_points_values;
+  int32_t block_size = 64;
+  bool is_variable = false;
+  bool is_sparse = false;
+  bool add_stale_affine_params = false;
+  bool use_fully_connected = false;
+  bool use_external_buffer = false;
+  bool direct_subgraph_output = false;
+};
+
+// Builds a TFLite model containing a blockwise-quantized constant tensor
+// configured by `spec` (either consumed by Dequantize/FullyConnected or
+// returned directly as the subgraph output).
+std::string BuildBlockwiseConstModel(const BlockwiseConstModelSpec& spec) {
+  ModelT model;
+  model.version = 3;
+  // Buffer 0 is the sentinel empty buffer.
+  model.buffers.push_back(std::make_unique<BufferT>());
+
+  auto subgraph = std::make_unique<SubGraphT>();
+  subgraph->name = "main";
+
+  const std::vector<int32_t>& effective_weight_shape =
+      (!spec.weight_shape_signature.empty() &&
+       HasNonNegativeDims(spec.weight_shape_signature))
+          ? spec.weight_shape_signature
+          : spec.weight_shape;
+
+  int32_t input_tensor_idx = -1;
+  if (spec.use_fully_connected) {
+    input_tensor_idx = static_cast<int32_t>(subgraph->tensors.size());
+    subgraph->tensors.push_back(MakeTensor("input", TensorType_FLOAT32,
+                                           {1, effective_weight_shape.back()}));
+  }
+
+  const int32_t scales_tensor_idx =
+      static_cast<int32_t>(subgraph->tensors.size());
+  subgraph->tensors.push_back(MakeTensor(
+      "weight_scales", TensorType_FLOAT16, spec.scales_shape,
+      AddBuffer(model, EncodeFloat16(ResolveScalesValues(
+                           spec.scales_shape, spec.scales_values)))));
+
+  int32_t zero_points_tensor_idx = -1;
+  if (!spec.zero_points_shape.empty()) {
+    zero_points_tensor_idx = static_cast<int32_t>(subgraph->tensors.size());
+    subgraph->tensors.push_back(MakeTensor(
+        "weight_zero_points", TensorType_INT32, spec.zero_points_shape,
+        AddBuffer(model, EncodeInt32(spec.zero_points_values))));
+  }
+
+  const int32_t weight_tensor_idx =
+      static_cast<int32_t>(subgraph->tensors.size());
+  uint32_t weight_buffer_idx = 0;
+  if (!spec.is_variable && !spec.use_external_buffer) {
+    weight_buffer_idx = AddBuffer(
+        model, MakeFilledIntBuffer(spec.weight_type, effective_weight_shape));
+  }
+  auto weight = MakeTensor("weight", spec.weight_type, spec.weight_shape,
+                           weight_buffer_idx);
+  weight->shape_signature = spec.weight_shape_signature;
+  weight->is_variable = spec.is_variable;
+  if (spec.is_sparse) {
+    weight->sparsity = std::make_unique<SparsityParametersT>();
+  }
+  if (spec.use_external_buffer) {
+    auto group = std::make_unique<ExternalBufferGroupT>();
+    group->name = "weights.bin";
+    model.external_buffer_groups.push_back(std::move(group));
+
+    auto ext_buf = std::make_unique<ExternalBufferT>();
+    ext_buf->id = 1;
+    ext_buf->group = 0;
+    ext_buf->offset = 64;
+    ext_buf->length = 128;
+    ext_buf->packing = "none";
+    model.external_buffers.push_back(std::move(ext_buf));
+    weight->external_buffer = 1;
+  }
+  weight->quantization = MakeBlockwiseQuant(
+      scales_tensor_idx, zero_points_tensor_idx, spec.block_size,
+      /*block_shape=*/{}, spec.add_stale_affine_params);
+  subgraph->tensors.push_back(std::move(weight));
+
+  if (spec.direct_subgraph_output) {
+    subgraph->outputs = {weight_tensor_idx};
+    model.subgraphs.push_back(std::move(subgraph));
+    return SerializeModel(model);
+  }
+
+  model.operator_codes.push_back(
+      spec.use_fully_connected
+          ? MakeOpCode(BuiltinOperator_FULLY_CONNECTED, /*version=*/6)
+          : MakeOpCode(BuiltinOperator_DEQUANTIZE, /*version=*/1));
+
+  const int32_t output_tensor_idx =
+      static_cast<int32_t>(subgraph->tensors.size());
+  std::vector<int32_t> output_shape =
+      spec.use_fully_connected
+          ? std::vector<int32_t>{1, effective_weight_shape.front()}
+          : effective_weight_shape;
+  subgraph->tensors.push_back(
+      MakeTensor("output", TensorType_FLOAT32, std::move(output_shape)));
+
+  auto op = std::make_unique<OperatorT>();
+  op->opcode_index = 0;
+  if (spec.use_fully_connected) {
+    op->inputs = {input_tensor_idx, weight_tensor_idx, -1};
+    FullyConnectedOptionsT fc_opts;
+    fc_opts.asymmetric_quantize_inputs = true;
+    op->builtin_options.Set(std::move(fc_opts));
+    subgraph->inputs = {input_tensor_idx};
+  } else {
+    op->inputs = {weight_tensor_idx};
+  }
+  op->outputs = {output_tensor_idx};
+  subgraph->operators.push_back(std::move(op));
+  subgraph->outputs = {output_tensor_idx};
+
+  model.subgraphs.push_back(std::move(subgraph));
+  return SerializeModel(model);
+}
+
+struct FunctionIoModelSpec {
+  std::vector<int32_t> tensor_shape;
+  std::vector<int32_t> tensor_shape_signature;
+  bool has_rank = true;
+  std::vector<int32_t> scales_shape;
+  std::vector<float> scales_values;
+  int32_t block_size = 64;
+  std::vector<int32_t> block_shape;
+};
+
+// Builds a model with a single custom pass-through op whose input and output
+// tensors share the blockwise quantization settings in `spec`.
+std::string BuildBlockwiseFunctionIoModel(const FunctionIoModelSpec& spec) {
+  ModelT model;
+  model.version = 3;
+  model.buffers.push_back(std::make_unique<BufferT>());
+  const uint32_t scales_buf_idx =
+      AddBuffer(model, EncodeFloat16(ResolveScalesValues(spec.scales_shape,
+                                                         spec.scales_values)));
+  model.operator_codes.push_back(MakeOpCode(
+      BuiltinOperator_CUSTOM, /*version=*/1, "test.blockwise_identity"));
+
+  auto subgraph = std::make_unique<SubGraphT>();
+  subgraph->name = "main";
+  subgraph->tensors.push_back(MakeTensor("scales", TensorType_FLOAT16,
+                                         spec.scales_shape, scales_buf_idx));
+
+  auto make_io_tensor = [&](std::string name) {
+    auto tensor = MakeTensor(std::move(name), TensorType_INT4,
+                             spec.tensor_shape, /*buffer=*/0, spec.has_rank);
+    tensor->shape_signature = spec.tensor_shape_signature;
+    tensor->quantization = MakeBlockwiseQuant(
+        /*scales_idx=*/0, /*zero_points_idx=*/-1, spec.block_size,
+        spec.block_shape);
+    return tensor;
+  };
+  subgraph->tensors.push_back(make_io_tensor("arg0"));
+  subgraph->tensors.push_back(make_io_tensor("out0"));
+
+  auto op = std::make_unique<OperatorT>();
+  op->opcode_index = 0;
+  op->inputs = {1};
+  op->outputs = {2};
+  subgraph->operators.push_back(std::move(op));
+  subgraph->inputs = {1};
+  subgraph->outputs = {2};
+  model.subgraphs.push_back(std::move(subgraph));
+  return SerializeModel(model);
+}
+
+struct ImportResult {
+  mlir::OwningOpRef<mlir::ModuleOp> module;
+  absl::Status status;
+};
+
+// Imports `flatbuffer` into MLIR and runs `mlir::verify` on success, returning
+// the captured diagnostics status alongside the owning module.
+ImportResult ImportBlockwiseModel(const std::string& flatbuffer,
+                                  mlir::MLIRContext& context,
+                                  bool use_external_constant = false) {
+  mlir::TFL::DiagnosticStatusHandler diag_handler(&context);
+  mlir::OwningOpRef<mlir::ModuleOp> module =
+      FlatBufferToMlir(flatbuffer, &context, mlir::UnknownLoc::get(&context),
+                       use_external_constant);
+  if (module && mlir::failed(mlir::verify(*module))) {
+    return {nullptr, diag_handler.ConsumeStatus()};
+  }
+  return {std::move(module), diag_handler.ConsumeStatus()};
+}
+
+struct BlockwiseTypeParts {
+  mlir::RankedTensorType ranked_type = nullptr;
+  mlir::TFL::BlockwiseQuantType quant_type = nullptr;
+};
+
+BlockwiseTypeParts ExtractBlockwiseType(mlir::Type type) {
+  if (!type) return {};
+  auto ranked = mlir::dyn_cast<mlir::RankedTensorType>(type);
+  if (!ranked) return {};
+  return {ranked, mlir::dyn_cast<mlir::TFL::BlockwiseQuantType>(
+                      ranked.getElementType())};
+}
+
+std::vector<float> ExtractFloatValues(mlir::ElementsAttr attr) {
+  std::vector<float> result;
+  for (const llvm::APFloat& val : attr.getValues<llvm::APFloat>()) {
+    result.push_back(val.convertToFloat());
+  }
+  return result;
+}
+
+std::vector<int64_t> ExtractIntValues(mlir::ElementsAttr attr) {
+  std::vector<int64_t> result;
+  for (const llvm::APInt& val : attr.getValues<llvm::APInt>()) {
+    result.push_back(val.getSExtValue());
+  }
+  return result;
+}
+
+mlir::FunctionType GetMainFunctionType(mlir::ModuleOp module) {
+  mlir::func::FuncOp main_fn = module.lookupSymbol<mlir::func::FuncOp>("main");
+  return main_fn ? main_fn.getFunctionType() : nullptr;
+}
+
+// Finds the sole op of type `OpT` in `@main`, or returns nullptr if zero or
+// more than one match exists.
+template <typename OpT>
+OpT FindSingleOp(mlir::ModuleOp module) {
+  mlir::func::FuncOp main_fn = module.lookupSymbol<mlir::func::FuncOp>("main");
+  if (!main_fn) return nullptr;
+  OpT found = nullptr;
+  int count = 0;
+  main_fn.walk([&](OpT op) {
+    found = op;
+    ++count;
+  });
+  return count == 1 ? found : nullptr;
+}
+
+template <typename OpT>
+BlockwiseTypeParts FindSingleOpBlockwiseType(mlir::ModuleOp module) {
+  OpT op = FindSingleOp<OpT>(module);
+  return op ? ExtractBlockwiseType(op.getResult().getType())
+            : BlockwiseTypeParts{};
+}
+
+struct BlockwiseShapeCase {
+  std::string name;
+  BlockwiseConstModelSpec spec;
+  std::vector<int64_t> expected_tensor_shape;
+  std::vector<int64_t> expected_block_shape;
+  std::vector<int64_t> expected_scales_shape;
+  bool expected_unsigned = false;
+};
+
+class FlatBufferImportBlockwiseShapeTest
+    : public ::testing::TestWithParam<BlockwiseShapeCase> {};
+
+TEST_P(FlatBufferImportBlockwiseShapeTest, ImportsExpectedBlockwiseType) {
+  const BlockwiseShapeCase& param = GetParam();
+  mlir::MLIRContext context;
+  ImportResult imported =
+      ImportBlockwiseModel(BuildBlockwiseConstModel(param.spec), context);
+  ASSERT_NE(imported.module.get(), nullptr) << imported.status;
+
+  BlockwiseTypeParts parts =
+      FindSingleOpBlockwiseType<mlir::TFL::QConstOp>(*imported.module);
+  ASSERT_NE(parts.quant_type, nullptr);
+  if (!param.expected_tensor_shape.empty()) {
+    EXPECT_THAT(parts.ranked_type.getShape(),
+                ElementsAreArray(param.expected_tensor_shape));
+  }
+  if (param.expected_unsigned) {
+    EXPECT_TRUE(parts.quant_type.getStorageType().isUnsignedInteger(4));
+  } else {
+    EXPECT_TRUE(parts.quant_type.getStorageType().isSignlessInteger(4));
+  }
+  EXPECT_THAT(parts.quant_type.getBlockShape(),
+              ElementsAreArray(param.expected_block_shape));
+  EXPECT_THAT(parts.quant_type.getScales().getShapedType().getShape(),
+              ElementsAreArray(param.expected_scales_shape));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    BlockwiseShapes, FlatBufferImportBlockwiseShapeTest,
+    ::testing::Values(
+        BlockwiseShapeCase{
+            .name = "Uint4Storage",
+            .spec = {.weight_shape = {2, 128},
+                     .weight_type = TensorType_UINT4,
+                     .scales_shape = {2, 2},
+                     .block_size = 64},
+            .expected_block_shape = {1, 64},
+            .expected_scales_shape = {2, 2},
+            .expected_unsigned = true,
+        },
+        BlockwiseShapeCase{
+            .name = "ShapeSignatureAlignedWithScales",
+            .spec = {.weight_shape = {2, 128},
+                     .weight_shape_signature = {4, 128},
+                     .weight_type = TensorType_INT4,
+                     .scales_shape = {4, 2},
+                     .block_size = 64},
+            .expected_tensor_shape = {4, 128},
+            .expected_block_shape = {1, 64},
+            .expected_scales_shape = {4, 2},
+        },
+        BlockwiseShapeCase{
+            .name = "PrecedenceOverStaleAffineFields",
+            .spec = {.weight_shape = {2, 128},
+                     .weight_type = TensorType_INT4,
+                     .scales_shape = {2, 2},
+                     .block_size = 64,
+                     .add_stale_affine_params = true},
+            .expected_block_shape = {1, 64},
+            .expected_scales_shape = {2, 2},
+        }),
+    [](const ::testing::TestParamInfo<BlockwiseShapeCase>& info) {
+      return info.param.name;
+    });
+
+TEST(FlatBufferImportBlockwiseTest, ImportsV1BlockwiseInt4Constant) {
+  mlir::MLIRContext context;
+  ImportResult imported = ImportBlockwiseModel(
+      BuildBlockwiseConstModel({.weight_shape = {2, 128},
+                                .weight_type = TensorType_INT4,
+                                .scales_shape = {2, 2},
+                                .scales_values = {0.5f, 1.0f, 1.5f, 2.0f},
+                                .block_size = 64,
+                                .use_fully_connected = true}),
+      context);
+  ASSERT_NE(imported.module.get(), nullptr) << imported.status;
+
+  BlockwiseTypeParts parts =
+      FindSingleOpBlockwiseType<mlir::TFL::QConstOp>(*imported.module);
+  ASSERT_NE(parts.quant_type, nullptr);
+  EXPECT_THAT(parts.ranked_type.getShape(), ElementsAre(2, 128));
+  EXPECT_TRUE(parts.quant_type.getStorageType().isSignlessInteger(4));
+  EXPECT_TRUE(parts.quant_type.getExpressedType().isF32());
+  EXPECT_THAT(parts.quant_type.getBlockShape(), ElementsAre(1, 64));
+  EXPECT_TRUE(parts.quant_type.getScales().getElementType().isF16());
+  EXPECT_THAT(parts.quant_type.getScales().getShapedType().getShape(),
+              ElementsAre(2, 2));
+  EXPECT_THAT(ExtractFloatValues(parts.quant_type.getScales()),
+              Pointwise(FloatNear(1e-3f), {0.5f, 1.0f, 1.5f, 2.0f}));
+  EXPECT_EQ(parts.quant_type.getZeroPoints(), nullptr);
+}
+
+TEST(FlatBufferImportBlockwiseTest,
+     ImportsV1BlockwiseInt2ConstantWithZeroPoints) {
+  mlir::MLIRContext context;
+  ImportResult imported = ImportBlockwiseModel(
+      BuildBlockwiseConstModel({.weight_shape = {2, 64},
+                                .weight_type = TensorType_INT2,
+                                .scales_shape = {2, 1},
+                                .scales_values = {0.25f, 0.75f},
+                                .zero_points_shape = {1, 1},
+                                .zero_points_values = {-1},
+                                .block_size = 64}),
+      context);
+  ASSERT_NE(imported.module.get(), nullptr) << imported.status;
+
+  BlockwiseTypeParts parts =
+      FindSingleOpBlockwiseType<mlir::TFL::QConstOp>(*imported.module);
+  ASSERT_NE(parts.quant_type, nullptr);
+  EXPECT_TRUE(parts.quant_type.getStorageType().isSignlessInteger(2));
+  EXPECT_THAT(parts.quant_type.getBlockShape(), ElementsAre(1, 64));
+  EXPECT_TRUE(parts.quant_type.getScales().getElementType().isF16());
+  EXPECT_THAT(ExtractFloatValues(parts.quant_type.getScales()),
+              Pointwise(FloatNear(1e-3f), {0.25f, 0.75f}));
+  ASSERT_NE(parts.quant_type.getZeroPoints(), nullptr);
+  EXPECT_THAT(parts.quant_type.getZeroPoints().getShapedType().getShape(),
+              ElementsAre(1, 1));
+  EXPECT_THAT(ExtractIntValues(parts.quant_type.getZeroPoints()),
+              ElementsAre(-1));
+}
+
+TEST(FlatBufferImportBlockwiseTest,
+     ImportsV1Flattened1DScalesWithFullZeroPoints) {
+  mlir::MLIRContext context;
+  ImportResult imported = ImportBlockwiseModel(
+      BuildBlockwiseConstModel({.weight_shape = {2, 128},
+                                .weight_type = TensorType_INT4,
+                                .scales_shape = {4},
+                                .scales_values = {0.25f, 0.5f, 1.0f, 1.5f},
+                                .zero_points_shape = {4},
+                                .zero_points_values = {-2, -1, 0, 1},
+                                .block_size = 64}),
+      context);
+  ASSERT_NE(imported.module.get(), nullptr) << imported.status;
+
+  BlockwiseTypeParts parts =
+      FindSingleOpBlockwiseType<mlir::TFL::QConstOp>(*imported.module);
+  ASSERT_NE(parts.quant_type, nullptr);
+  EXPECT_THAT(parts.quant_type.getBlockShape(), ElementsAre(1, 64));
+  EXPECT_THAT(parts.quant_type.getScales().getShapedType().getShape(),
+              ElementsAre(2, 2));
+  EXPECT_THAT(ExtractFloatValues(parts.quant_type.getScales()),
+              Pointwise(FloatNear(1e-3f), {0.25f, 0.5f, 1.0f, 1.5f}));
+  ASSERT_NE(parts.quant_type.getZeroPoints(), nullptr);
+  EXPECT_THAT(parts.quant_type.getZeroPoints().getShapedType().getShape(),
+              ElementsAre(2, 2));
+  EXPECT_THAT(ExtractIntValues(parts.quant_type.getZeroPoints()),
+              ElementsAre(-2, -1, 0, 1));
+}
+
+TEST(FlatBufferImportBlockwiseTest, ImportsV1BlockwiseFunctionIoAndOpOutput) {
+  mlir::MLIRContext context;
+  ImportResult imported = ImportBlockwiseModel(
+      BuildBlockwiseFunctionIoModel({.tensor_shape = {2, 64},
+                                     .scales_shape = {2, 1},
+                                     .scales_values = {0.5f, 1.0f},
+                                     .block_size = 64}),
+      context);
+  ASSERT_NE(imported.module.get(), nullptr) << imported.status;
+
+  mlir::FunctionType func_type = GetMainFunctionType(*imported.module);
+  ASSERT_NE(func_type, nullptr);
+  ASSERT_EQ(func_type.getNumInputs(), 1);
+  ASSERT_EQ(func_type.getNumResults(), 1);
+
+  BlockwiseTypeParts in_parts = ExtractBlockwiseType(func_type.getInput(0));
+  ASSERT_NE(in_parts.quant_type, nullptr);
+  EXPECT_THAT(in_parts.quant_type.getBlockShape(), ElementsAre(1, 64));
+
+  BlockwiseTypeParts out_parts = ExtractBlockwiseType(func_type.getResult(0));
+  ASSERT_NE(out_parts.quant_type, nullptr);
+  EXPECT_THAT(out_parts.quant_type.getBlockShape(), ElementsAre(1, 64));
+}
+
+TEST(FlatBufferImportBlockwiseTest,
+     ImportsV1NonConstantFromShapeSignatureWithEmptyShape) {
+  mlir::MLIRContext context;
+  ImportResult imported = ImportBlockwiseModel(
+      BuildBlockwiseFunctionIoModel({.tensor_shape = {},
+                                     .tensor_shape_signature = {2, 128},
+                                     .has_rank = false,
+                                     .scales_shape = {2, 2},
+                                     .block_size = 64}),
+      context);
+  ASSERT_NE(imported.module.get(), nullptr) << imported.status;
+
+  mlir::FunctionType func_type = GetMainFunctionType(*imported.module);
+  ASSERT_NE(func_type, nullptr);
+  ASSERT_EQ(func_type.getNumInputs(), 1);
+  BlockwiseTypeParts in_parts = ExtractBlockwiseType(func_type.getInput(0));
+  ASSERT_NE(in_parts.quant_type, nullptr);
+  EXPECT_THAT(in_parts.ranked_type.getShape(), ElementsAre(2, 128));
+  EXPECT_THAT(in_parts.quant_type.getBlockShape(), ElementsAre(1, 64));
+}
+
+TEST(FlatBufferImportBlockwiseTest, ImportsV2BlockwiseDynamicFunctionIo) {
+  mlir::MLIRContext context;
+  ImportResult imported = ImportBlockwiseModel(
+      BuildBlockwiseFunctionIoModel({.tensor_shape = {1, -1},
+                                     .scales_shape = {1, 2},
+                                     .block_size = 0,
+                                     .block_shape = {1, 64}}),
+      context);
+  ASSERT_NE(imported.module.get(), nullptr) << imported.status;
+
+  mlir::FunctionType func_type = GetMainFunctionType(*imported.module);
+  ASSERT_NE(func_type, nullptr);
+  ASSERT_EQ(func_type.getNumInputs(), 1);
+  BlockwiseTypeParts in_parts = ExtractBlockwiseType(func_type.getInput(0));
+  ASSERT_NE(in_parts.quant_type, nullptr);
+  EXPECT_THAT(in_parts.ranked_type.getShape(),
+              ElementsAre(1, mlir::ShapedType::kDynamic));
+  EXPECT_THAT(in_parts.quant_type.getBlockShape(), ElementsAre(1, 64));
+}
+
+TEST(FlatBufferImportBlockwiseTest, ImportsV1BlockwiseExternalConstant) {
+  mlir::MLIRContext context;
+  ImportResult imported = ImportBlockwiseModel(
+      BuildBlockwiseConstModel({.weight_shape = {2, 128},
+                                .weight_type = TensorType_INT4,
+                                .scales_shape = {2, 2},
+                                .block_size = 64}),
+      context, /*use_external_constant=*/true);
+  ASSERT_NE(imported.module.get(), nullptr) << imported.status;
+
+  BlockwiseTypeParts parts =
+      FindSingleOpBlockwiseType<mlir::TFL::ExternalConstOp>(*imported.module);
+  ASSERT_NE(parts.quant_type, nullptr);
+  EXPECT_THAT(parts.quant_type.getBlockShape(), ElementsAre(1, 64));
+}
+
+TEST(FlatBufferImportBlockwiseTest, ImportsV1BlockwiseExternalBufferConstant) {
+  mlir::MLIRContext context;
+  ImportResult imported = ImportBlockwiseModel(
+      BuildBlockwiseConstModel({.weight_shape = {2, 128},
+                                .weight_type = TensorType_INT4,
+                                .scales_shape = {2, 2},
+                                .scales_values = {0.5f, 1.0f, 1.5f, 2.0f},
+                                .block_size = 64,
+                                .use_external_buffer = true}),
+      context);
+  ASSERT_NE(imported.module.get(), nullptr) << imported.status;
+
+  mlir::TFL::ExternalConstOp ext_const =
+      FindSingleOp<mlir::TFL::ExternalConstOp>(*imported.module);
+  ASSERT_NE(ext_const, nullptr);
+  ASSERT_TRUE(ext_const.getExternalBuffer().has_value());
+  EXPECT_EQ(ext_const.getExternalBuffer()->getGroupName().getValue(),
+            "weights.bin");
+  BlockwiseTypeParts parts =
+      ExtractBlockwiseType(ext_const.getResult().getType());
+  ASSERT_NE(parts.quant_type, nullptr);
+  EXPECT_THAT(parts.quant_type.getBlockShape(), ElementsAre(1, 64));
+}
+
+TEST(FlatBufferImportBlockwiseTest,
+     ImportsV1BlockwiseDirectConstantSubgraphOutput) {
+  mlir::MLIRContext context;
+  ImportResult imported = ImportBlockwiseModel(
+      BuildBlockwiseConstModel({.weight_shape = {2, 64},
+                                .weight_type = TensorType_INT4,
+                                .scales_shape = {2, 1},
+                                .scales_values = {0.5f, 1.0f},
+                                .block_size = 64,
+                                .direct_subgraph_output = true}),
+      context);
+  ASSERT_NE(imported.module.get(), nullptr) << imported.status;
+
+  BlockwiseTypeParts parts =
+      FindSingleOpBlockwiseType<mlir::TFL::QConstOp>(*imported.module);
+  ASSERT_NE(parts.quant_type, nullptr);
+  EXPECT_THAT(parts.quant_type.getBlockShape(), ElementsAre(1, 64));
+}
+
+struct BlockwiseRejectCase {
+  std::string name;
+  BlockwiseConstModelSpec spec;
+  std::string expected_error;
+};
+
+class FlatBufferImportBlockwiseRejectTest
+    : public ::testing::TestWithParam<BlockwiseRejectCase> {};
+
+TEST_P(FlatBufferImportBlockwiseRejectTest, RejectsInvalidModel) {
+  const BlockwiseRejectCase& param = GetParam();
+  mlir::MLIRContext context;
+  ImportResult imported =
+      ImportBlockwiseModel(BuildBlockwiseConstModel(param.spec), context);
+  EXPECT_EQ(imported.module.get(), nullptr);
+  EXPECT_THAT(imported.status, StatusIs(absl::StatusCode::kUnknown,
+                                        HasSubstr(param.expected_error)));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    InvalidBlockwiseModels, FlatBufferImportBlockwiseRejectTest,
+    ::testing::Values(
+        BlockwiseRejectCase{
+            .name = "ZeroBlockSize",
+            .spec = {.weight_shape = {2, 128},
+                     .scales_shape = {2, 2},
+                     .block_size = 0},
+            .expected_error = "positive block_size",
+        },
+        BlockwiseRejectCase{
+            .name = "BlockwiseVariableTensor",
+            .spec = {.weight_shape = {2, 128},
+                     .weight_type = TensorType_INT8,
+                     .scales_shape = {2, 2},
+                     .block_size = 64,
+                     .is_variable = true},
+            .expected_error = "requires subgraph context",
+        },
+        BlockwiseRejectCase{
+            .name = "SparseV1Constant",
+            .spec = {.weight_shape = {2, 128},
+                     .weight_type = TensorType_INT8,
+                     .scales_shape = {2, 2},
+                     .block_size = 64,
+                     .is_sparse = true},
+            .expected_error = "requires subgraph context",
+        },
+        BlockwiseRejectCase{
+            .name = "ShapeSignatureRankMismatch",
+            .spec = {.weight_shape = {2, 128},
+                     .weight_shape_signature = {4, 64, 1},
+                     .scales_shape = {2, 2},
+                     .block_size = 64},
+            .expected_error = "scales rank (2) must match tensor rank (3)",
+        }),
+    [](const ::testing::TestParamInfo<BlockwiseRejectCase>& info) {
+      return info.param.name;
+    });
+
+TEST(FlatBufferImportBlockwiseTest, RejectsV1DynamicFunctionInput) {
+  mlir::MLIRContext context;
+  ImportResult imported = ImportBlockwiseModel(
+      BuildBlockwiseFunctionIoModel({.tensor_shape = {1, 128},
+                                     .tensor_shape_signature = {1, -1},
+                                     .scales_shape = {1, 2},
+                                     .block_size = 64}),
+      context);
+  EXPECT_EQ(imported.module.get(), nullptr);
+  EXPECT_THAT(imported.status,
+              StatusIs(absl::StatusCode::kUnknown,
+                       HasSubstr("requires positive tensor and scales")));
+}
+
+TEST(FlatBufferImportBlockwiseTest, RejectsUnrankedBlockwiseFunctionInput) {
+  mlir::MLIRContext context;
+  ImportResult imported = ImportBlockwiseModel(
+      BuildBlockwiseFunctionIoModel({.tensor_shape = {},
+                                     .tensor_shape_signature = {},
+                                     .has_rank = false,
+                                     .scales_shape = {2, 2},
+                                     .block_size = 64}),
+      context);
+  EXPECT_EQ(imported.module.get(), nullptr);
+  EXPECT_THAT(imported.status, StatusIs(absl::StatusCode::kUnknown,
+                                        HasSubstr("must be ranked")));
 }
 
 }  // namespace
