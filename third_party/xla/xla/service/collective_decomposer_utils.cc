@@ -17,6 +17,8 @@ limitations under the License.
 
 #include <functional>
 #include <limits>
+#include <memory>
+#include <utility>
 
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -36,11 +38,16 @@ CreateStartIndicesForCollectiveDecomposition(
     absl::Span<const ReplicaGroup> replica_groups, const Shape &shard_shape,
     int64_t shard_dimension, HloComputation *computation,
     std::function<void(Shape &)> update_layout) {
-  HloInstruction *zero = computation->AddInstruction(
-      HloInstruction::CreateConstant(LiteralUtil::Zero(U32)));
-  if (update_layout) {
-    update_layout(*zero->mutable_shape());
-  }
+  auto add_with_layout = [&](std::unique_ptr<HloInstruction> instruction) {
+    HloInstruction* added = computation->AddInstruction(std::move(instruction));
+    if (update_layout) {
+      update_layout(*added->mutable_shape());
+    }
+    return added;
+  };
+
+  HloInstruction* zero =
+      add_with_layout(HloInstruction::CreateConstant(LiteralUtil::Zero(U32)));
   std::vector<HloInstruction *> start_indices(shard_shape.dimensions().size(),
                                               zero);
   const Shape &scalar_shape = zero->shape();
@@ -48,25 +55,24 @@ CreateStartIndicesForCollectiveDecomposition(
   auto create_flattened_id = [&](HloInstruction *replica_index) {
     if (replica_index == zero) {
       // special case for 0 * num_partitions + partition_id
-      return computation->AddInstruction(HloInstruction::CreatePartitionId());
+      return add_with_layout(HloInstruction::CreatePartitionId());
     }
     const HloModuleConfig &config = computation->parent()->config();
-    HloInstruction *partition_count =
-        computation->AddInstruction(HloInstruction::CreateConstant(
+    HloInstruction* partition_count =
+        add_with_layout(HloInstruction::CreateConstant(
             LiteralUtil::CreateR0<uint32_t>(config.num_partitions())));
     HloInstruction *mul = computation->AddInstruction(
         HloInstruction::CreateBinary(scalar_shape, HloOpcode::kMultiply,
                                      replica_index, partition_count));
     return computation->AddInstruction(HloInstruction::CreateBinary(
         scalar_shape, HloOpcode::kAdd, mul,
-        computation->AddInstruction(HloInstruction::CreatePartitionId())));
+        add_with_layout(HloInstruction::CreatePartitionId())));
   };
 
   HloInstruction *participant_id;
   switch (group_mode) {
     case CollectiveOpGroupMode::COLLECTIVE_OP_GROUP_MODE_CROSS_REPLICA:
-      participant_id =
-          computation->AddInstruction(HloInstruction::CreateReplicaId());
+      participant_id = add_with_layout(HloInstruction::CreateReplicaId());
       break;
     case CollectiveOpGroupMode::
         COLLECTIVE_OP_GROUP_MODE_CROSS_REPLICA_AND_PARTITION:
@@ -80,16 +86,14 @@ CreateStartIndicesForCollectiveDecomposition(
       // replica_id) and then accounting for partition_id:
       //    replica_index = map replica_id to index using the replica_groups.
       //    index = replica_index * num_partitions + partition_id;
-      participant_id =
-          computation->AddInstruction(HloInstruction::CreateReplicaId());
+      participant_id = add_with_layout(HloInstruction::CreateReplicaId());
       break;
     case CollectiveOpGroupMode::COLLECTIVE_OP_GROUP_MODE_CROSS_PARTITION:
-      participant_id =
-          computation->AddInstruction(HloInstruction::CreatePartitionId());
+      participant_id = add_with_layout(HloInstruction::CreatePartitionId());
       break;
     case CollectiveOpGroupMode::COLLECTIVE_OP_GROUP_MODE_FLATTENED_ID:
       participant_id = create_flattened_id(
-          computation->AddInstruction(HloInstruction::CreateReplicaId()));
+          add_with_layout(HloInstruction::CreateReplicaId()));
       break;
     default: {
       return absl::InvalidArgumentError(
@@ -139,18 +143,10 @@ CreateStartIndicesForCollectiveDecomposition(
 
     // create a u32 constant table of index values and use dynamic-slice to
     // index into it.
-    HloInstruction *table =
-        computation->AddInstruction(HloInstruction::CreateConstant(
-            LiteralUtil::CreateR1<uint32_t>(index_values)));
-    if (update_layout) {
-      update_layout(*table->mutable_shape());
-    }
-    HloInstruction *ds =
-        computation->AddInstruction(HloInstruction::CreateDynamicSlice(
-            ShapeUtil::MakeShape(U32, {1}), table, {participant_id}, {1}));
-    if (update_layout) {
-      update_layout(*ds->mutable_shape());
-    }
+    HloInstruction* table = add_with_layout(HloInstruction::CreateConstant(
+        LiteralUtil::CreateR1<uint32_t>(index_values)));
+    HloInstruction* ds = add_with_layout(HloInstruction::CreateDynamicSlice(
+        ShapeUtil::MakeShape(U32, {1}), table, {participant_id}, {1}));
     index = computation->AddInstruction(
         HloInstruction::CreateReshape(scalar_shape, ds));
   }
@@ -163,7 +159,7 @@ CreateStartIndicesForCollectiveDecomposition(
   }
 
   // scale index by the shard size, which is the size of the shard_dimension.
-  HloInstruction *scale = computation->AddInstruction(
+  HloInstruction* scale = add_with_layout(
       HloInstruction::CreateConstant(LiteralUtil::CreateR0<uint32_t>(
           shard_shape.dimensions(shard_dimension))));
   index = computation->AddInstruction(HloInstruction::CreateBinary(

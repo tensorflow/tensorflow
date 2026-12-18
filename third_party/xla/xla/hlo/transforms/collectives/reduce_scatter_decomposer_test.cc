@@ -240,6 +240,57 @@ ENTRY main {
           /*shard_size=*/2, /*shard_dimension=*/1);
 }
 
+TEST_F(ReduceScatterDecomposerTest, FlattenedIdUpdatesAllIndexLayouts) {
+  absl::string_view hlo_string = R"(
+HloModule m
+
+sum {
+  a = f32[] parameter(0)
+  b = f32[] parameter(1)
+  ROOT add.2 = f32[] add(a, b)
+}
+
+ENTRY main {
+  p0 = f32[8] parameter(0)
+  ROOT rs = f32[4] reduce-scatter(p0), replica_groups={{0, 1}}, channel_id=1, dimensions={0}, to_apply=sum, use_global_device_ids=true
+}
+)";
+  ASSERT_OK_AND_ASSIGN(
+      auto module, ParseAndReturnVerifiedModule(hlo_string, /*replica_count=*/1,
+                                                /*num_partitions=*/2));
+  int layout_updates = 0;
+  ASSERT_OK_AND_ASSIGN(
+      bool changed,
+      ReduceScatterDecomposer(/*update_layout=*/[&](Shape& shape) {
+        shape.mutable_layout()->set_memory_space(1);
+        ++layout_updates;
+      }).Run(module.get()));
+  ASSERT_TRUE(changed);
+  EXPECT_EQ(layout_updates, 5);
+
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  const HloInstruction* index = root->operand(1);
+  ASSERT_THAT(
+      root,
+      op::DynamicSlice(
+          op::AllReduce(op::Parameter(0)),
+          op::Multiply(
+              op::Add(op::Multiply(
+                          op::ReplicaId(),
+                          op::Constant(LiteralUtil::CreateR0<uint32_t>(2))),
+                      op::PartitionId()),
+              op::Constant(LiteralUtil::CreateR0<uint32_t>(4)))));
+  const HloInstruction* flattened_id = index->operand(0);
+  const HloInstruction* scaled_replica = flattened_id->operand(0);
+  EXPECT_EQ(index->shape().layout().memory_space(), 1);
+  EXPECT_EQ(index->operand(1)->shape().layout().memory_space(), 1);
+  EXPECT_EQ(flattened_id->shape().layout().memory_space(), 1);
+  EXPECT_EQ(flattened_id->operand(1)->shape().layout().memory_space(), 1);
+  EXPECT_EQ(scaled_replica->shape().layout().memory_space(), 1);
+  EXPECT_EQ(scaled_replica->operand(0)->shape().layout().memory_space(), 1);
+  EXPECT_EQ(scaled_replica->operand(1)->shape().layout().memory_space(), 1);
+}
+
 TEST_F(ReduceScatterDecomposerTest, NoChange) {
   absl::string_view hlo_string = R"(
 HloModule m
