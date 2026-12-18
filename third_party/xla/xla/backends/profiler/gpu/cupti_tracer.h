@@ -122,6 +122,11 @@ class CuptiTracer {
   static std::vector<CUpti_driver_api_trace_cbid_enum>
   CreateDefaultCallbackIds();
 
+  // Creates CUPTI callback IDs of CUDA graph node updates. They run for every
+  // updated command buffer node, so they are not in the default set.
+  static std::vector<CUpti_driver_api_trace_cbid_enum>
+  CreateCudaGraphNodeUpdateCallbackIds();
+
   // Control threads could periodically call this function to flush the
   // collected events to the collector. Note that this function will lock the
   // per-thread data mutex and may impact the performance.

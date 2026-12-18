@@ -13,6 +13,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include "absl/types/span.h"
+#include "third_party/gpus/cuda/extras/CUPTI/include/cupti_driver_cbid.h"
 #include "xla/backends/profiler/gpu/cuda_version_variants.h"
 
 namespace xla {
@@ -21,6 +23,11 @@ namespace cuda_versions {
 
 const CbidCategoryMap& GetExtraCallbackIdCategories12030(int /*cuda_version*/) {
   return EmptyCallbackIdCategories();
+}
+
+absl::Span<const CUpti_driver_api_trace_cbid>
+GetGraphNodeUpdateCallbackIds12030(int /*cuda_version*/) {
+  return {};
 }
 
 }  // namespace cuda_versions

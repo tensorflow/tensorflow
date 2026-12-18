@@ -96,6 +96,17 @@ absl::Status UpdateCuptiTracerOptionsFromProfilerOptions(
                        }
                      }));
 
+  ABSL_RETURN_IF_ERROR(SetValue<bool>(
+      profile_options, "gpu_enable_cupti_graph_updates_trace", input_keys,
+      [&](bool value) {
+        // An empty list already enables all driver API callbacks.
+        if (value && !tracer_options.cbids_selected.empty()) {
+          auto cbids = CuptiTracer::CreateCudaGraphNodeUpdateCallbackIds();
+          tracer_options.cbids_selected.insert(
+              tracer_options.cbids_selected.end(), cbids.begin(), cbids.end());
+        }
+      }));
+
   ABSL_RETURN_IF_ERROR(SetValue<std::string>(
       profile_options, "gpu_pm_sample_counters", input_keys,
       [&](const std::string& value) {

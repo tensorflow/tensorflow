@@ -656,6 +656,7 @@ void SetCuMemHostUnregisterEventUponApiExit(
 struct GraphResourceCreationInfo {
   uint32_t graph_id = 0;
   uint32_t orig_graph_id = 0;
+  bool graph_created = false;
   absl::flat_hash_map<uint64_t, uint64_t> node_id_map = {};
 };
 
@@ -724,7 +725,8 @@ using PerThreadCallbackAnnotationsAndEvents =
     tsl::profiler::PerThread<GuardedCallbackAnnotationsAndEvents>;
 
 // Currently used for cuGraphInstantiate*, cuGraphLaunch*, cuGraphCreate,
-// cuGraphClone.
+// cuGraphClone, cuGraphDestroy, cuGraphExecDestroy, cuDeviceGraphMemTrim,
+// cuStreamBeginCaptureToGraph and cuStreamEndCapture.
 void SetCudaGraphEventUponApiExit(
     CuptiTracerEvent& event, CuptiInterface* cupti_interface,
     uint32_t device_id, CUpti_CallbackId cbid, const CUpti_CallbackData* cbdata,
@@ -732,8 +734,12 @@ void SetCudaGraphEventUponApiExit(
     GuardedCallbackAnnotationsAndEvents& guarded_annotations_and_events,
     CuptiTracer* tracer) {
   GraphResourceCreationInfo& graph_id_info = GetGraphResourceCreationInfo();
-  uint32_t graph_id = graph_id_info.graph_id;
-  uint32_t orig_graph_id = graph_id_info.orig_graph_id;
+  // Calls that do not create a graph, like cuGraphDestroy, would otherwise get
+  // the ids of the last graph created on this thread.
+  uint32_t graph_id = graph_id_info.graph_created ? graph_id_info.graph_id : 0;
+  uint32_t orig_graph_id =
+      graph_id_info.graph_created ? graph_id_info.orig_graph_id : 0;
+  graph_id_info.graph_created = false;
   if (cbid == CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch ||
       cbid == CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch_ptsz) {
     graph_id = 0;
@@ -786,8 +792,10 @@ void SetCudaGraphEventUponApiExit(
               << " name=" << cbdata->functionName;
       guarded_annotations_and_events.Push(*tracer, std::move(current_event));
     }
-    graph_id_info.node_id_map.clear();
   }
+  // Nodes created during stream capture or instantiation would otherwise be
+  // attributed to the next CUDA graph node call on this thread.
+  graph_id_info.node_id_map.clear();
 
   event.type = CuptiTracerEventType::CudaGraph;
   event.source = CuptiTracerEventSource::DriverCallback;
@@ -805,7 +813,8 @@ void SetCudaGraphEventUponApiExit(
           << " name=" << cbdata->functionName;
 }
 
-// Currently used for all CUPTI_DRIVER_TRACE_CBID_cuGraphAdd*.
+// Currently used for all CUPTI_DRIVER_TRACE_CBID_cuGraphAdd*,
+// cuGraphConditionalHandleCreate and CUDA graph node updates.
 void SetCudaGraphNodeEventUponApiExit(CuptiTracerEvent& event,
                                       CuptiInterface* cupti_interface,
                                       uint32_t device_id, CUpti_CallbackId cbid,
@@ -823,17 +832,20 @@ void SetCudaGraphNodeEventUponApiExit(CuptiTracerEvent& event,
   event.context_id = cbdata->contextUid;
   event.correlation_id = cbdata->correlationId;
   event.cuda_graph_info.cbid = cbid;
-  event.graph_id = graph_id_info.graph_id;
   // TODO(rahulnayar): Re-enable this check once the bug is fixed.
   // DCHECK_EQ(graph_id_info.node_id_map.size(), 1);
-  event.cuda_graph_info.orig_graph_id = graph_id_info.orig_graph_id;
+  // Calls that do not add a node, like cuGraphExecNodeSetParams, would
+  // otherwise get the ids of the last graph created on this thread.
   if (!graph_id_info.node_id_map.empty()) {
+    event.graph_id = graph_id_info.graph_id;
+    event.cuda_graph_info.orig_graph_id = graph_id_info.orig_graph_id;
     event.graph_node_id = graph_id_info.node_id_map.begin()->first;
     event.cuda_graph_info.orig_graph_node_id =
         graph_id_info.node_id_map.begin()->second;
   }
   VLOG(3) << "Observed CudaGraphNode API exit."
           << " name=" << cbdata->functionName;
+  graph_id_info.graph_created = false;
   graph_id_info.node_id_map.clear();
 }
 
@@ -853,6 +865,47 @@ void SetGenericEventUponApiExit(CuptiTracerEvent& event, uint32_t device_id,
   event.generic_info.cbid = cbid;
   VLOG(3) << "Observed generic API exit."
           << " name=" << cbdata->functionName;
+}
+
+// Records the stream of cuEventRecord, cuStreamWaitEvent, cuStreamSynchronize
+// and cuLaunchHostFunc, which order work across streams and the host.
+void SetStreamEventUponApiExit(CuptiTracerEvent& event,
+                               CuptiInterface* cupti_interface,
+                               uint32_t device_id, CUpti_CallbackId cbid,
+                               const CUpti_CallbackData* cbdata,
+                               uint64_t start_time, uint64_t end_time) {
+  SetGenericEventUponApiExit(event, device_id, cbid, cbdata, start_time,
+                             end_time);
+  CUstream stream = nullptr;
+  switch (cbid) {
+    case CUPTI_DRIVER_TRACE_CBID_cuEventRecord:
+      stream = static_cast<const cuEventRecord_params*>(cbdata->functionParams)
+                   ->hStream;
+      break;
+    case CUPTI_DRIVER_TRACE_CBID_cuStreamWaitEvent:
+      stream =
+          static_cast<const cuStreamWaitEvent_params*>(cbdata->functionParams)
+              ->hStream;
+      break;
+    case CUPTI_DRIVER_TRACE_CBID_cuStreamSynchronize:
+      stream =
+          static_cast<const cuStreamSynchronize_params*>(cbdata->functionParams)
+              ->hStream;
+      break;
+    case CUPTI_DRIVER_TRACE_CBID_cuLaunchHostFunc:
+      stream =
+          static_cast<const cuLaunchHostFunc_params*>(cbdata->functionParams)
+              ->hStream;
+      break;
+    default:
+      return;
+  }
+  uint32_t stream_id = 0;
+  if (cupti_interface->GetStreamIdEx(/*context=*/nullptr, stream,
+                                     /*per_thread_stream=*/0,
+                                     &stream_id) == CUPTI_SUCCESS) {
+    event.stream_id = stream_id;
+  }
 }
 
 // CUDA 11.0 callbacks are handled by the switch below. Later callbacks are
@@ -989,10 +1042,13 @@ void SetCallbackEventUponApiExit(
       SetCuMemsetEventUponApiExit(event, device_id, cbid, cbdata, start_tsc,
                                   end_tsc);
       break;
+    case CUPTI_DRIVER_TRACE_CBID_cuStreamEndCapture:     // 497
     case CUPTI_DRIVER_TRACE_CBID_cuGraphCreate:          // 501
     case CUPTI_DRIVER_TRACE_CBID_cuGraphInstantiate:     // 513
     case CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch:          // 514
     case CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch_ptsz:     // 515
+    case CUPTI_DRIVER_TRACE_CBID_cuGraphExecDestroy:     // 516
+    case CUPTI_DRIVER_TRACE_CBID_cuGraphDestroy:         // 517
     case CUPTI_DRIVER_TRACE_CBID_cuGraphClone:           // 523
     case CUPTI_DRIVER_TRACE_CBID_cuGraphInstantiate_v2:  // 578
       SetCudaGraphEventUponApiExit(event, cupti_interface, device_id, cbid,
@@ -1005,8 +1061,16 @@ void SetCallbackEventUponApiExit(
     case CUPTI_DRIVER_TRACE_CBID_cuGraphAddChildGraphNode:  // 525
     case CUPTI_DRIVER_TRACE_CBID_cuGraphAddEmptyNode:       // 526
     case CUPTI_DRIVER_TRACE_CBID_cuGraphAddHostNode:        // 530
+    case CUPTI_DRIVER_TRACE_CBID_cuGraphKernelNodeSetAttribute:  // 571
       SetCudaGraphNodeEventUponApiExit(event, cupti_interface, device_id, cbid,
                                        cbdata, start_tsc, end_tsc);
+      break;
+    case CUPTI_DRIVER_TRACE_CBID_cuEventRecord:        // 119
+    case CUPTI_DRIVER_TRACE_CBID_cuStreamSynchronize:  // 126
+    case CUPTI_DRIVER_TRACE_CBID_cuStreamWaitEvent:    // 295
+    case CUPTI_DRIVER_TRACE_CBID_cuLaunchHostFunc:     // 527
+      SetStreamEventUponApiExit(event, cupti_interface, device_id, cbid, cbdata,
+                                start_tsc, end_tsc);
       break;
     default:
       SetGenericEventUponApiExit(event, device_id, cbid, cbdata, start_tsc,
@@ -1522,10 +1586,13 @@ CuptiTracer::CreateDefaultCallbackIds() {
       CUPTI_DRIVER_TRACE_CBID_cuMemsetD2D16_v2,    // 253
       CUPTI_DRIVER_TRACE_CBID_cuMemsetD2D32_v2,    // 254
       /* SetCudaGraphEventUponApiExit() */
+      CUPTI_DRIVER_TRACE_CBID_cuStreamEndCapture,     // 497
       CUPTI_DRIVER_TRACE_CBID_cuGraphCreate,          // 501
       CUPTI_DRIVER_TRACE_CBID_cuGraphInstantiate,     // 513
       CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch,          // 514
       CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch_ptsz,     // 515
+      CUPTI_DRIVER_TRACE_CBID_cuGraphExecDestroy,     // 516
+      CUPTI_DRIVER_TRACE_CBID_cuGraphDestroy,         // 517
       CUPTI_DRIVER_TRACE_CBID_cuGraphClone,           // 523
       CUPTI_DRIVER_TRACE_CBID_cuGraphInstantiate_v2,  // 578
       /* SetCudaGraphNodeEventUponApiExit() */
@@ -1535,20 +1602,76 @@ CuptiTracer::CreateDefaultCallbackIds() {
       CUPTI_DRIVER_TRACE_CBID_cuGraphAddChildGraphNode,  // 525
       CUPTI_DRIVER_TRACE_CBID_cuGraphAddEmptyNode,       // 526
       CUPTI_DRIVER_TRACE_CBID_cuGraphAddHostNode,        // 530
+      /* SetStreamEventUponApiExit() */
+      CUPTI_DRIVER_TRACE_CBID_cuEventRecord,        // 119
+      CUPTI_DRIVER_TRACE_CBID_cuStreamSynchronize,  // 126
+      CUPTI_DRIVER_TRACE_CBID_cuStreamWaitEvent,    // 295
+      CUPTI_DRIVER_TRACE_CBID_cuLaunchHostFunc,     // 527
+      /* Other driver APIs that StreamExecutor calls. Context switches, polling
+         and attribute queries are not traced: they run around every call or
+         in loops and would use up the callback event budget. CUDA graph node
+         updates are only traced on request, see
+         CreateCudaGraphNodeUpdateCallbackIds(). */
+      CUPTI_DRIVER_TRACE_CBID_cuCtxSynchronize,            // 17
+      CUPTI_DRIVER_TRACE_CBID_cuModuleLoadData,            // 19
+      CUPTI_DRIVER_TRACE_CBID_cuModuleLoadDataEx,          // 20
+      CUPTI_DRIVER_TRACE_CBID_cuModuleUnload,              // 22
+      CUPTI_DRIVER_TRACE_CBID_cuModuleGetFunction,         // 23
+      CUPTI_DRIVER_TRACE_CBID_cuEventCreate,               // 118
+      CUPTI_DRIVER_TRACE_CBID_cuEventSynchronize,          // 121
+      CUPTI_DRIVER_TRACE_CBID_cuStreamCreate,              // 124
+      CUPTI_DRIVER_TRACE_CBID_cuCtxSetLimit,               // 136
+      CUPTI_DRIVER_TRACE_CBID_cuModuleGetGlobal_v2,        // 241
+      CUPTI_DRIVER_TRACE_CBID_cuCtxEnablePeerAccess,       // 313
+      CUPTI_DRIVER_TRACE_CBID_cuEventDestroy_v2,           // 325
+      CUPTI_DRIVER_TRACE_CBID_cuStreamDestroy_v2,          // 326
+      CUPTI_DRIVER_TRACE_CBID_cuLinkComplete,              // 365
+      CUPTI_DRIVER_TRACE_CBID_cuLinkDestroy,               // 366
+      CUPTI_DRIVER_TRACE_CBID_cuStreamCreateWithPriority,  // 367
+      CUPTI_DRIVER_TRACE_CBID_cuLinkCreate_v2,             // 381
+      CUPTI_DRIVER_TRACE_CBID_cuLinkAddData_v2,            // 382
+      /* Virtual memory management, see also CbidCategory::kVmm. These calls
+         are expensive, so they are traced to find them on hot paths. Calls
+         on a thread without a current CUDA context are not recorded. */
+      CUPTI_DRIVER_TRACE_CBID_cuMemAddressReserve,             // 547
+      CUPTI_DRIVER_TRACE_CBID_cuMemAddressFree,                // 548
+      CUPTI_DRIVER_TRACE_CBID_cuMemCreate,                     // 549
+      CUPTI_DRIVER_TRACE_CBID_cuMemRelease,                    // 550
+      CUPTI_DRIVER_TRACE_CBID_cuMemMap,                        // 551
+      CUPTI_DRIVER_TRACE_CBID_cuMemUnmap,                      // 552
+      CUPTI_DRIVER_TRACE_CBID_cuMemSetAccess,                  // 553
+      CUPTI_DRIVER_TRACE_CBID_cuMemExportToShareableHandle,    // 554
+      CUPTI_DRIVER_TRACE_CBID_cuMemImportFromShareableHandle,  // 555
+      CUPTI_DRIVER_TRACE_CBID_cuMemRetainAllocationHandle,     // 565
   };
 
   // Adding default Callback cbids according to the CUDA version, considering
   // both compilation and runtime/driver version.
+  absl::Span<const CUpti_driver_api_trace_cbid> graph_node_updates =
+      cuda_versions::GetGraphNodeUpdateCallbackIds12030();
   for (const auto& id_categories :
        {cuda_versions::GetExtraCallbackIdCategories12030(),
         cuda_versions::GetExtraCallbackIdCategories12000()}) {
     for (const auto& [cbid, category] : id_categories) {
-      if (category != cuda_versions::CbidCategory::kNone) {
+      if (category != cuda_versions::CbidCategory::kNone &&
+          !absl::c_linear_search(graph_node_updates, cbid)) {
         cbids.push_back(cbid);
       }
     }
   }
 
+  return cbids;
+}
+
+/*static*/ std::vector<CUpti_driver_api_trace_cbid_enum>
+CuptiTracer::CreateCudaGraphNodeUpdateCallbackIds() {
+  std::vector<CUpti_driver_api_trace_cbid_enum> cbids = {
+      CUPTI_DRIVER_TRACE_CBID_cuGraphKernelNodeSetAttribute,  // 571
+  };
+  absl::Span<const CUpti_driver_api_trace_cbid> graph_node_updates =
+      cuda_versions::GetGraphNodeUpdateCallbackIds12030();
+  cbids.insert(cbids.end(), graph_node_updates.begin(),
+               graph_node_updates.end());
   return cbids;
 }
 
@@ -1986,17 +2109,20 @@ absl::Status CuptiTracer::HandleResourceCallback(
     case CUPTI_CBID_RESOURCE_GRAPH_CREATED:
       cupti_interface_->GetGraphId(graph_data->graph, &graph_id_info.graph_id);
       graph_id_info.orig_graph_id = 0;
+      graph_id_info.graph_created = true;
       break;
     case CUPTI_CBID_RESOURCE_GRAPH_CLONED:
       cupti_interface_->GetGraphId(graph_data->graph, &graph_id_info.graph_id);
       cupti_interface_->GetGraphId(graph_data->originalGraph,
                                    &graph_id_info.orig_graph_id);
+      graph_id_info.graph_created = true;
       break;
     case CUPTI_CBID_RESOURCE_GRAPHEXEC_CREATED:
       cupti_interface_->GetGraphExecId(graph_data->graphExec,
                                        &graph_id_info.graph_id);
       cupti_interface_->GetGraphId(graph_data->graph,
                                    &graph_id_info.orig_graph_id);
+      graph_id_info.graph_created = true;
       break;
     case CUPTI_CBID_RESOURCE_GRAPHNODE_CREATED:
       cupti_interface_->GetGraphNodeId(created_graph_node, &graph_node_id);

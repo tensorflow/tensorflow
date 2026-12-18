@@ -160,7 +160,11 @@ cc_library(
 
 xla_cc_test(
     name = "cuda_version_variants_test",
-    srcs = ["cuda_version_variants_test.cc"],
+    srcs = ["cuda_version_variants_test.cc"] + if_cuda_newer_than(
+        "12_3",
+        ["cuda_version_variants_12030_newer_test.cc"],
+        ["cuda_version_variants_12030_older_test.cc"],
+    ),
     tags = [
         "cuda-only",
         "gpu",
@@ -310,6 +314,7 @@ xla_test(
         ":cupti_error_manager",
         ":cupti_interface",
         ":cupti_tracer",
+        ":cupti_tracer_options_utils",
         ":cupti_wrapper",
         ":mock_cupti",
         "//xla/stream_executor/cuda:cuda_graph_annotation_registry",
@@ -325,6 +330,7 @@ xla_test(
         "@local_config_cuda//cuda:cuda_headers",
         "@local_config_cuda//cuda:cupti_headers",
         "@tsl//tsl/profiler/lib:scoped_annotation",
+        "@tsl//tsl/profiler/protobuf:profiler_options_proto_cc",
         "@tsl//tsl/profiler/protobuf:xplane_proto_cc",
     ],
 )

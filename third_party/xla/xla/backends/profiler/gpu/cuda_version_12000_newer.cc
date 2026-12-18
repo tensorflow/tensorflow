@@ -49,6 +49,8 @@ const CbidCategoryMap& GetExtraCallbackIdCategories12000() {
        CbidCategory::kGraphNode},
       {CUPTI_DRIVER_TRACE_CBID_cuGraphAddKernelNode_v2 /* 689 */,
        CbidCategory::kGraphNode},
+      {CUPTI_DRIVER_TRACE_CBID_cuDeviceGraphMemTrim /* 640 */,
+       CbidCategory::kGraph},
   });
   return *kCbidCategoryMap;
 }

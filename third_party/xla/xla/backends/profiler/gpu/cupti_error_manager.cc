@@ -425,6 +425,7 @@ CUptiResult CuptiErrorManager::GetStreamIdEx(CUcontext context, CUstream stream,
   IGNORE_CALL_IF_DISABLED;
   CUptiResult error =
       interface_->GetStreamIdEx(context, stream, per_thread_stream, stream_id);
+  ALLOW_ERROR(error, CUPTI_ERROR_INVALID_STREAM);
   LOG_AND_DISABLE_IF_ERROR(error);
   return error;
 }

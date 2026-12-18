@@ -248,6 +248,12 @@ class PerDeviceCollector {
       xevent.AddStatValue(
           *plane->GetOrCreateStatMetadata(GetStatTypeStr(StatType::kDeviceId)),
           event.device_id);
+      // Matches the id of the device stream line.
+      if (event.stream_id != CuptiTracerEvent::kInvalidStreamId) {
+        xevent.AddStatValue(
+            *plane->GetOrCreateStatMetadata(GetStatTypeStr(StatType::kStream)),
+            event.stream_id);
+      }
     }
     if (event.correlation_id != CuptiTracerEvent::kInvalidCorrelationId) {
       xevent.AddStatValue(*plane->GetOrCreateStatMetadata(

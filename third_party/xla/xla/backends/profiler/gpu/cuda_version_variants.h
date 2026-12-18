@@ -37,6 +37,8 @@ enum CbidCategory {
   kKernel,
   kGraph,
   kGraphNode,
+  // Virtual memory management, including multicast objects.
+  kVmm,
 };
 
 using CbidCategoryMap =
@@ -58,6 +60,11 @@ const CbidCategoryMap& GetExtraCallbackIdCategories12000();
 // Accept an explicit runtime/driver version to test compatibility boundaries.
 const CbidCategoryMap& GetExtraCallbackIdCategories12030(
     int cuda_version = GetSafeCudaVersion());
+
+// CUDA graph node updates of GetExtraCallbackIdCategories12030(). They run for
+// every updated command buffer node, so they are only traced on request.
+absl::Span<const CUpti_driver_api_trace_cbid>
+GetGraphNodeUpdateCallbackIds12030(int cuda_version = GetSafeCudaVersion());
 
 // Resource CBIDs impacted only before/after 12.0.
 absl::Span<const CUpti_CallbackIdResource> GetCudaGraphTracingResourceCbids();
