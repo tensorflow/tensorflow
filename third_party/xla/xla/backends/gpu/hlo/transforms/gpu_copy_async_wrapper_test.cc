@@ -16,11 +16,11 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/gpu_copy_async_wrapper.h"
 
 #include <cstdint>
-#include <memory>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/status/status_matchers.h"
+#include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
@@ -189,6 +189,23 @@ TEST_F(GpuCopyAsyncWrapperTest, DoesNotWrapLayoutChangingCopy) {
     ; CHECK:   ROOT {{.*}} = f32[128,128]{1,0} copy(
   )"),
               absl_testing::IsOkAndHolds(true));
+}
+
+TEST_F(GpuCopyAsyncWrapperTest, LeavesOrderingOnlyCopyForRemoval) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
+    ENTRY main {
+      p0 = f32[1024] parameter(0)
+      copy = f32[1024] copy(p0)
+      ROOT result = f32[1024] negate(p0), control-predecessors={copy}
+    })"));
+  SetAsyncCopyMinBytes(module.get(), /*min_bytes=*/1024);
+
+  GpuCopyAsyncWrapper wrapper;
+  EXPECT_THAT(wrapper.Run(module.get()), absl_testing::IsOkAndHolds(false));
+  const HloInstruction* result =
+      module->entry_computation()->root_instruction();
+  ASSERT_EQ(result->control_predecessors().size(), 1);
+  EXPECT_EQ(result->control_predecessors()[0]->opcode(), HloOpcode::kCopy);
 }
 
 TEST_F(GpuCopyAsyncWrapperTest, PreservesControlDependencies) {

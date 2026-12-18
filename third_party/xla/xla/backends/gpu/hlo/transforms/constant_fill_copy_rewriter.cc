@@ -18,11 +18,15 @@ limitations under the License.
 #include <cstdint>
 
 #include "absl/algorithm/container.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/log/log.h"
 #include "absl/status/status_macros.h"
+#include "absl/status/statusor.h"
+#include "absl/strings/string_view.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instruction_utils.h"
+#include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/utils/hlo_query.h"
 #include "xla/service/decision.h"
@@ -34,16 +38,25 @@ namespace {
 // Splitting small fills can cost more in launches than it saves in memory.
 constexpr int64_t kMinFillBytes = 1024 * 1024;
 
-// Returns the instruction that ultimately consumes `user`'s value, looking
-// through the same single-user bitcast and copy that the rewrite looks through.
-const HloInstruction* Consumer(const HloInstruction* user) {
+// Look through the same single-user bitcast and copy as the rewrite.
+bool HasNoOtherConsumer(const HloInstruction* user,
+                        const HloInstruction* consumer) {
   if (user->opcode() == HloOpcode::kBitcast && user->user_count() == 1) {
     user = user->users()[0];
   }
-  if (user->opcode() == HloOpcode::kCopy && user->user_count() == 1) {
-    user = user->users()[0];
+  if (user->opcode() == HloOpcode::kCopy) {
+    // Even an ordering-only copy reads the fill before its control successors.
+    // Fusing a sibling copy into the fill would force its buffer live then too.
+    for (const HloInstruction* successor : user->control_successors()) {
+      if (successor != consumer) {
+        return false;
+      }
+    }
+    if (user->user_count() == 1) {
+      user = user->users()[0];
+    }
   }
-  return user;
+  return user == consumer;
 }
 
 bool IsConstantOrIotaFillBody(const HloComputation& computation) {
@@ -56,12 +69,21 @@ bool IsConstantOrIotaFillBody(const HloComputation& computation) {
          hlo_query::IsBroadcastOfScalarConstant(*root);
 }
 
+bool ConsumesCopyDirectlyOrViaBitcasts(const HloInstruction& succ,
+                                       const HloInstruction& copy) {
+  return absl::c_any_of(succ.operands(), [&](const HloInstruction* operand) {
+    while (operand->opcode() == HloOpcode::kBitcast) {
+      operand = operand->operand(0);
+    }
+    return operand == &copy;
+  });
+}
+
 Decision CanReplaceCopyWithFill(const HloInstruction& copy) {
   const HloInstruction* source = copy.operand(0);
   if (!copy.shape().IsArray() || copy.shape() != source->shape() ||
-      copy.HasControlDependencies() || copy.has_sharding() || copy.IsDead()) {
-    return Decision::Forbid(
-        "Copy changes layout, has ordering or sharding, or is dead");
+      copy.has_sharding() || copy.IsDead()) {
+    return Decision::Forbid("Copy changes layout, has sharding, or is dead");
   }
   const HloInstruction* fill = source;
   if (source->opcode() == HloOpcode::kBitcast) {
@@ -87,15 +109,32 @@ Decision CanReplaceCopyWithFill(const HloInstruction& copy) {
   if (ShapeUtil::ByteSizeOfElements(copy.shape()) < kMinFillBytes) {
     return Decision::Forbid("Fill is too small to split");
   }
-  // When every use of the fill reaches the copy's consumer, all of those
-  // buffers are live there anyway. A separate fill would only add a launch and
-  // free the scheduler to pull it away from the consumer, so leave the copy for
-  // CopyFusion to fold into the fill.
+  // A control edge to a consumer of the copy's buffer adds no ordering
+  // beyond the data dependency, even if bitcasts intervene.
+  if (copy.HasControlDependencies()) {
+    if (copy.control_successors().empty()) {
+      return Decision::Forbid(
+          "Control predecessors alone cannot force the copy to run early");
+    }
+    if (absl::c_all_of(copy.control_successors(),
+                       [&](const HloInstruction* succ) {
+                         return ConsumesCopyDirectlyOrViaBitcasts(*succ, copy);
+                       })) {
+      return Decision::Forbid(
+          "All control successors consume the copy directly or through "
+          "bitcasts, so a new fill would still have to run before them");
+    }
+    // A separate control successor can force the copy to run early, and
+    // CopyFusion cannot fold copies with control dependencies.
+    return Decision::Allow();
+  }
+  // Leave copies for CopyFusion only if no other use forces the fill early.
   if (copy.user_count() == 1 &&
       absl::c_all_of(fill->users(), [&](const HloInstruction* user) {
-        return Consumer(user) == copy.users()[0];
+        return HasNoOtherConsumer(user, copy.users()[0]);
       })) {
-    return Decision::Forbid("All uses of the fill feed the same consumer");
+    return Decision::Forbid(
+        "Leave copies with a shared data consumer for CopyFusion");
   }
   return Decision::Allow();
 }
@@ -111,9 +150,8 @@ absl::StatusOr<bool> ConstantFillCopyRewriter::RunImpl(
     return false;
   }
   bool changed = false;
-  // Each decision sees the replacements made so far: once the copies feeding
-  // other consumers have their own fills, the remaining copies of a fill that
-  // all feed one consumer stay with it.
+  // Each decision sees the replacements and ordering constraints left by
+  // earlier rewrites.
   for (HloInstruction* copy : entry->MakeInstructionPostOrder()) {
     if (copy->opcode() != HloOpcode::kCopy) {
       continue;
@@ -128,21 +166,28 @@ absl::StatusOr<bool> ConstantFillCopyRewriter::RunImpl(
     HloInstruction* fill = source->opcode() == HloOpcode::kBitcast
                                ? source->mutable_operand(0)
                                : source;
+    const bool keep_copy = !copy->control_successors().empty();
     HloInstruction* replacement = source;
-    if (fill->user_count() > 1) {
-      // Other uses keep the original fill alive, so the copy gets a fill of its
-      // own: still a separate writable value, but one that no longer pins the
-      // original's buffer until this consumer runs.
+    if (keep_copy || fill->user_count() > 1) {
+      // The retained copy or another user still needs the original fill.
       replacement = entry->AddInstruction(fill->Clone("rematerialized"));
+      if (keep_copy) {
+        // The copy may have to read the fill before an in-place update.
+        // Keep that ordering and order the new fill after the copy so its
+        // consumers still follow all of the copy's control predecessors.
+        ABSL_RETURN_IF_ERROR(copy->AddControlDependencyTo(replacement));
+      }
       if (source != fill) {
         replacement = entry->AddInstruction(
             HloInstruction::CreateBitcast(copy->shape(), replacement));
       }
     }
-    // Otherwise the copy is the fill's only use and the fill stands in for it
-    // directly. Either way the original fill keeps a user, so its fusion body
-    // is never orphaned.
-    ABSL_RETURN_IF_ERROR(entry->ReplaceInstruction(copy, replacement));
+    if (keep_copy) {
+      // Control successors do not keep the copy's destination buffer live.
+      ABSL_RETURN_IF_ERROR(copy->ReplaceAllUsesWith(replacement));
+    } else {
+      ABSL_RETURN_IF_ERROR(entry->ReplaceInstruction(copy, replacement));
+    }
     changed = true;
   }
   return changed;

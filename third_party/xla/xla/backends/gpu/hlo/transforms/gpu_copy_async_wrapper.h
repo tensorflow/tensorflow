@@ -30,6 +30,7 @@ namespace xla::gpu {
 //
 // The pass is disabled when `xla_gpu_async_copy_min_bytes` is -1. Otherwise, a
 // copy is eligible when:
+//   - Its result has a data user or is the computation root.
 //   - Both source and destination reside in device memory (no host memory
 //     space annotation), i.e. the copy is a true D2D transfer.
 //   - Source and destination layouts are identical, so the copy is a plain

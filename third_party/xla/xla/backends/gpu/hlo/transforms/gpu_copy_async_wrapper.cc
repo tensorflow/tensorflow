@@ -48,7 +48,9 @@ bool HasHostMemorySpace(const Shape& shape) {
 
 // Returns true if `instr` is eligible for async D2D wrapping.
 bool IsEligibleD2DCopy(const HloInstruction* instr, int64_t min_copy_bytes) {
-  if (instr->opcode() != HloOpcode::kCopy) {
+  // Keep copies used only for ordering eligible for post-scheduling copy
+  // removal, which cannot eliminate copy-start/copy-done pairs.
+  if (instr->opcode() != HloOpcode::kCopy || instr->IsDead()) {
     return false;
   }
   const Shape& shape = instr->shape();

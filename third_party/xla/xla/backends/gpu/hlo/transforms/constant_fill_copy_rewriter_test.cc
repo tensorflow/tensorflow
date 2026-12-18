@@ -20,6 +20,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/strings/str_replace.h"
 #include "absl/strings/string_view.h"
@@ -27,6 +28,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/copy_fusion.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_schedule.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
@@ -34,7 +36,6 @@ limitations under the License.
 #include "xla/service/buffer_value.h"
 #include "xla/shape_util.h"
 #include "xla/stream_executor/gpu_device_info_for_tests.h"
-#include "xla/tsl/platform/status_matchers.h"
 
 namespace xla::gpu {
 namespace {
@@ -57,7 +58,38 @@ ENTRY main {
 constexpr absl::string_view kRootCopy =
     "ROOT copy = f32[512,512]{1,0} copy(fill)";
 
-using ConstantFillCopyRewriterTest = HloHardwareIndependentTestBase;
+class ConstantFillCopyRewriterTest : public HloHardwareIndependentTestBase {
+ protected:
+  void ExpectLowerScheduledPeak(absl::string_view hlo) {
+    ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo));
+    const auto device = TestGpuDeviceInfo::RTXA6000DeviceInfo();
+    GpuAliasInfo alias_info(device);
+    auto size = [](const BufferValue& buffer) {
+      return ShapeUtil::ByteSizeOf(buffer.shape(), /*pointer_size=*/8);
+    };
+    // Include CopyFusion in both schedules. Without the rewrite it may
+    // allocate a sibling's buffer as early as the original fill.
+    auto baseline = module->Clone();
+    ASSERT_OK(RunHloPass(CopyFusion(device), baseline.get()).status());
+    int64_t baseline_peak;
+    ASSERT_OK_AND_ASSIGN(
+        auto baseline_schedule,
+        ScheduleModule(baseline.get(), &alias_info, size, {}, &baseline_peak));
+    ASSERT_OK(baseline_schedule.Verify());
+
+    ASSERT_OK_AND_ASSIGN(bool changed,
+                         RunHloPass(ConstantFillCopyRewriter(), module.get()));
+    ASSERT_TRUE(changed);
+    ASSERT_OK_AND_ASSIGN(changed, RunHloPass(CopyFusion(device), module.get()));
+    EXPECT_FALSE(changed);
+    int64_t peak;
+    ASSERT_OK_AND_ASSIGN(
+        auto schedule,
+        ScheduleModule(module.get(), &alias_info, size, {}, &peak));
+    ASSERT_OK(schedule.Verify());
+    EXPECT_LT(peak, baseline_peak);
+  }
+};
 
 // Checks that `fill` is a fresh zero-operand fill equivalent to `original`.
 void ExpectRematerializedFill(const HloInstruction* fill,
@@ -105,6 +137,51 @@ TEST_F(ConstantFillCopyRewriterTest, RematerializesFillForItsOwnConsumer) {
   EXPECT_EQ(module->computation_count(), 3);
 
   // The following pipeline pass must leave the independent fills intact.
+  const auto device = TestGpuDeviceInfo::RTXA6000DeviceInfo();
+  CopyFusion copy_fusion(device);
+  ASSERT_OK_AND_ASSIGN(changed, RunHloPass(&copy_fusion, module.get()));
+  EXPECT_FALSE(changed);
+}
+
+TEST_F(ConstantFillCopyRewriterTest, PreservesCopyOrderingForLateConsumers) {
+  std::string hlo = absl::StrReplaceAll(kHlo, {{kRootCopy, R"(
+  other = f32[] constant(2)
+  copy = f32[512,512]{1,0} copy(fill), control-predecessors={predecessor, other}
+  early = f32[512,512]{1,0} negate(fill), control-predecessors={copy}
+  late = f32[512,512]{1,0} add(early, copy)
+  view = f32[262144]{0} bitcast(copy)
+  ROOT result = (f32[512,512]{1,0}, f32[262144]{0}) tuple(late, view),
+      control-predecessors={copy})"}});
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo));
+  HloComputation* entry = module->entry_computation();
+  const HloInstruction* fill = entry->GetInstructionWithName("fill");
+  const HloInstruction* copy = entry->GetInstructionWithName("copy");
+  const HloInstruction* early = entry->GetInstructionWithName("early");
+  ConstantFillCopyRewriter pass;
+  ASSERT_OK_AND_ASSIGN(bool changed, RunHloPass(&pass, module.get()));
+  ASSERT_TRUE(changed);
+
+  ASSERT_EQ(entry->GetInstructionWithName("copy"), copy);
+  EXPECT_EQ(copy->operand(0), fill);
+  EXPECT_EQ(copy->user_count(), 0);
+  EXPECT_THAT(copy->control_predecessors(),
+              ::testing::UnorderedElementsAre(
+                  entry->GetInstructionWithName("predecessor"),
+                  entry->GetInstructionWithName("other")));
+  EXPECT_THAT(early->control_predecessors(), ::testing::ElementsAre(copy));
+  // The result already depends on the copy through the bitcast, but the
+  // separate control edge to early still justifies splitting the fill.
+  const HloInstruction* result = entry->root_instruction();
+  EXPECT_THAT(result->control_predecessors(), ::testing::ElementsAre(copy));
+  ASSERT_EQ(result->operand(1)->opcode(), HloOpcode::kBitcast);
+  const HloInstruction* replacement = result->operand(1)->operand(0);
+  ExpectRematerializedFill(replacement, fill);
+  EXPECT_EQ(entry->GetInstructionWithName("late")->operand(1), replacement);
+  EXPECT_THAT(replacement->control_predecessors(),
+              ::testing::ElementsAre(copy));
+
+  ASSERT_OK_AND_ASSIGN(changed, RunHloPass(&pass, module.get()));
+  EXPECT_FALSE(changed);
   const auto device = TestGpuDeviceInfo::RTXA6000DeviceInfo();
   CopyFusion copy_fusion(device);
   ASSERT_OK_AND_ASSIGN(changed, RunHloPass(&copy_fusion, module.get()));
@@ -174,6 +251,44 @@ TEST_F(ConstantFillCopyRewriterTest,
   ASSERT_EQ(late->operand(2)->opcode(), HloOpcode::kGetTupleElement);
   EXPECT_EQ(late->operand(1)->operand(0), late->operand(2)->operand(0));
   EXPECT_TRUE(late->operand(1)->operand(0)->IsMultiOutputFusion());
+}
+
+TEST_F(ConstantFillCopyRewriterTest, SplitsSiblingCopyInEitherVisitOrder) {
+  // The tuple order determines which copy the rewriter visits first.
+  const std::string hlo = absl::StrReplaceAll(kHlo, {{kRootCopy, R"(
+  plain = f32[512,512]{1,0} copy(fill)
+  ordered = f32[512,512]{1,0} copy(fill)
+  scalar = f32[] negate(predecessor), control-predecessors={ordered}
+  ROOT out = (f32[512,512]{1,0}, f32[512,512]{1,0}, f32[], f32[512,512]{1,0})
+      tuple(plain, ordered, scalar, fill))"}});
+  for (int plain_index : {0, 1}) {
+    SCOPED_TRACE(plain_index);
+    const std::string input =
+        plain_index == 0
+            ? hlo
+            : absl::StrReplaceAll(hlo, {{"plain, ordered", "ordered, plain"}});
+    ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(input));
+    HloComputation* entry = module->entry_computation();
+    const HloInstruction* out = entry->root_instruction();
+    ConstantFillCopyRewriter pass;
+    ASSERT_OK_AND_ASSIGN(bool changed, RunHloPass(&pass, module.get()));
+    ASSERT_TRUE(changed);
+    ExpectRematerializedFill(out->operand(plain_index), out->operand(3));
+    ExpectRematerializedFill(out->operand(1 - plain_index), out->operand(3));
+    EXPECT_NE(out->operand(0), out->operand(1));
+    const HloInstruction* ordered = entry->GetInstructionWithName("ordered");
+    ASSERT_NE(ordered, nullptr);
+    EXPECT_EQ(ordered->user_count(), 0);
+    EXPECT_THAT(out->operand(2)->control_predecessors(),
+                ::testing::ElementsAre(ordered));
+
+    ASSERT_OK_AND_ASSIGN(changed, RunHloPass(&pass, module.get()));
+    EXPECT_FALSE(changed);
+    const auto device = TestGpuDeviceInfo::RTXA6000DeviceInfo();
+    CopyFusion copy_fusion(device);
+    ASSERT_OK_AND_ASSIGN(changed, RunHloPass(&copy_fusion, module.get()));
+    EXPECT_FALSE(changed);
+  }
 }
 
 TEST_F(ConstantFillCopyRewriterTest, LooksThroughBitcastLikeCopyFusion) {
@@ -283,6 +398,52 @@ ENTRY main {
   ASSERT_OK(schedule.Verify());
   // The original 1 MiB fill no longer needs to span the 4 MiB middle buffer.
   EXPECT_LT(peak, baseline_peak);
+}
+
+TEST_F(ConstantFillCopyRewriterTest, ReducesPeakWithEarlyControlSuccessor) {
+  // The copy must read the fill before the in-place update. Its data is only
+  // needed after the 4 MiB intermediate has been consumed.
+  std::string hlo = absl::StrReplaceAll(kHlo, {{kRootCopy, R"(
+  update = f32[1,512]{1,0} parameter(0)
+  zero = s32[] constant(0)
+  copy = f32[512,512]{1,0} copy(fill)
+  early = f32[512,512]{1,0} dynamic-update-slice(fill, update, zero, zero),
+      control-predecessors={copy}
+  row = f32[1,512]{1,0} slice(early), slice={[0:1], [0:512]}
+  vector = f32[512]{0} reshape(row)
+  middle = f32[2048,512]{1,0} broadcast(vector), dimensions={1}
+  late_update = f32[1,512]{1,0} slice(middle), slice={[0:1], [0:512]}
+  ROOT late = f32[512,512]{1,0}
+      dynamic-update-slice(copy, late_update, zero, zero))"}});
+  ExpectLowerScheduledPeak(hlo);
+}
+
+TEST_F(ConstantFillCopyRewriterTest, ReducesPeakWithSharedLateConsumer) {
+  // The copy must precede the large intermediate even though both the fill
+  // and the copy feed the same late tuple.
+  std::string hlo = absl::StrReplaceAll(kHlo, {{kRootCopy, R"(
+  bitcast = f32[262144]{0} bitcast(fill)
+  copy = f32[262144]{0} copy(bitcast)
+  middle = f32[1048576]{0} broadcast(predecessor), dimensions={},
+      control-predecessors={copy}
+  first = f32[1]{0} slice(middle), slice={[0:1]}
+  ROOT late = (f32[1]{0}, f32[512,512]{1,0}, f32[262144]{0})
+      tuple(first, fill, copy))"}});
+  ExpectLowerScheduledPeak(hlo);
+}
+
+TEST_F(ConstantFillCopyRewriterTest, SplitsSiblingOfOrderingOnlyCopy) {
+  // Fusing plain into fill would keep both outputs live across middle.
+  std::string hlo = absl::StrReplaceAll(kHlo, {{kRootCopy, R"(
+  view = f32[262144]{0} bitcast(fill)
+  ordered = f32[262144]{0} copy(view)
+  middle = f32[1048576]{0} broadcast(predecessor), dimensions={},
+      control-predecessors={ordered}
+  first = f32[1]{0} slice(middle), slice={[0:1]}
+  plain = f32[512,512]{1,0} copy(fill)
+  ROOT result = (f32[1]{0}, f32[512,512]{1,0}, f32[512,512]{1,0})
+      tuple(first, fill, plain))"}});
+  ExpectLowerScheduledPeak(hlo);
 }
 
 TEST_F(ConstantFillCopyRewriterTest, ReducesScheduledPeakMemoryForIotaFill) {
@@ -412,8 +573,20 @@ INSTANTIATE_TEST_SUITE_P(
                       {"512,512", "1,262144"},
                       {"dimensions={}", "dimensions={0}"}}},
         RejectedCopy{
-            "CopyControlDependency",
+            "CopyWithOnlyControlPredecessor",
             {{"copy(fill)", "copy(fill), control-predecessors={predecessor}"}}},
+        RejectedCopy{"ControlSuccessorUsesCopy", {{kRootCopy, R"(
+  copy = f32[512,512]{1,0} copy(fill)
+  early = f32[512,512]{1,0} negate(fill)
+  ROOT late = f32[512,512]{1,0} add(early, copy),
+      control-predecessors={copy})"}}},
+        RejectedCopy{"ControlSuccessorUsesCopyThroughBitcasts", {{kRootCopy, R"(
+  copy = f32[512,512]{1,0} copy(fill)
+  flat = f32[262144]{0} bitcast(copy)
+  view = f32[512,512]{1,0} bitcast(flat)
+  early = f32[512,512]{1,0} negate(fill)
+  ROOT late = f32[512,512]{1,0} add(early, view),
+      control-predecessors={copy})"}}},
         RejectedCopy{"FillControlDependency",
                      {{"calls=fill_body",
                        "calls=fill_body, control-predecessors={predecessor}"}}},
@@ -436,6 +609,11 @@ INSTANTIATE_TEST_SUITE_P(
   copy0 = f32[512,512]{1,0} copy(fill)
   copy1 = f32[512,512]{1,0} copy(fill)
   ROOT result = (f32[512,512]{1,0}, f32[512,512]{1,0}) tuple(copy0, copy1))"}}},
+        RejectedCopy{"SiblingOrderedOnlyBeforeSharedConsumer", {{kRootCopy, R"(
+  ordered = f32[512,512]{1,0} copy(fill)
+  plain = f32[512,512]{1,0} copy(fill)
+  ROOT result = (f32[512,512]{1,0}, f32[512,512]{1,0}, f32[512,512]{1,0})
+      tuple(plain, fill, ordered), control-predecessors={ordered})"}}},
         RejectedCopy{"SharedBitcast", {{kRootCopy, R"(
   bitcast = f32[512,512]{1,0} bitcast(fill)
   copy = f32[512,512]{1,0} copy(bitcast)
