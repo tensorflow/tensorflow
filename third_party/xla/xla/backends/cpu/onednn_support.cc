@@ -27,11 +27,11 @@ limitations under the License.
 #include "oneapi/dnnl/dnnl.hpp"  // NOLINT: for DNNL_MAX_NDIMS
 #include "oneapi/dnnl/dnnl_graph.hpp"
 #include "xla/backends/cpu/codegen/target_machine_features.h"
+#include "xla/backends/cpu/libraries/onednn/onednn_util.h"
 #include "xla/backends/cpu/runtime/dot_dims.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/layout_util.h"
-#include "xla/service/cpu/onednn_util.h"
 #include "xla/shape.h"
 #include "xla/util.h"
 #include "xla/xla_data.pb.h"

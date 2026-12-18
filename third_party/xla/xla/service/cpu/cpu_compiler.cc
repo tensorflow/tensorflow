@@ -76,11 +76,15 @@ limitations under the License.
 #include "xla/backends/cpu/codegen/kernel_api_ir_builder.h"
 #include "xla/backends/cpu/codegen/target_machine_features.h"
 #include "xla/backends/cpu/constant_allocation.h"
+#include "xla/backends/cpu/core/backend_config.pb.h"
+#include "xla/backends/cpu/core/cpu_options.h"
+#include "xla/backends/cpu/core/metrics.h"
 #include "xla/backends/cpu/custom_fusion_configs.h"
 #include "xla/backends/cpu/export_hlo.h"
 #include "xla/backends/cpu/runtime/function_library.h"
 #include "xla/backends/cpu/runtime/thunk.h"
 #include "xla/backends/cpu/target_machine_options.h"
+#include "xla/backends/cpu/thunk_emitter/thunk_emitter.h"
 #include "xla/backends/cpu/transforms/collectives/all_reduce_combiner.h"
 #include "xla/backends/cpu/transforms/conv_canonicalization.h"
 #include "xla/backends/cpu/transforms/cpu_instruction_fusion.h"
@@ -189,18 +193,14 @@ limitations under the License.
 #include "xla/service/call_graph.h"
 #include "xla/service/compiled_module.h"
 #include "xla/service/compiler.h"
-#include "xla/service/cpu/backend_config.pb.h"
 #include "xla/service/cpu/cpu_aot_compilation_result.h"
 #include "xla/service/cpu/cpu_aot_loader.h"
 #include "xla/service/cpu/cpu_executable.h"
 #include "xla/service/cpu/cpu_float_support.h"
-#include "xla/service/cpu/cpu_options.h"
 #include "xla/service/cpu/dot_op_emitter.h"
 #include "xla/service/cpu/executable.pb.h"
 #include "xla/service/cpu/function_library_loader.h"
-#include "xla/service/cpu/metrics.h"
 #include "xla/service/cpu/orc_function_library_loader.h"
-#include "xla/service/cpu/thunk_emitter.h"
 #include "xla/service/cpu_gpu_shape_verifier.h"
 #include "xla/service/dump.h"
 #include "xla/service/dynamic_dimension_inference.h"
@@ -242,10 +242,10 @@ limitations under the License.
 #endif
 
 #ifdef XLA_ONEDNN
+#include "xla/backends/cpu/libraries/onednn/onednn_float_support.h"
 #include "xla/backends/cpu/transforms/onednn_contraction_rewriter.h"
 #include "xla/backends/cpu/transforms/onednn_ops_rewriter.h"
 #include "xla/hlo/transforms/simplifiers/simplify_fp_conversions.h"
-#include "xla/service/cpu/onednn_float_support.h"
 #endif  // XLA_ONEDNN
 
 namespace xla {

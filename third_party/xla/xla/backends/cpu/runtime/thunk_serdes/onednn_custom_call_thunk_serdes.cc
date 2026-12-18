@@ -27,12 +27,12 @@ limitations under the License.
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
+#include "xla/backends/cpu/libraries/onednn/onednn_config.pb.h"
 #include "xla/backends/cpu/runtime/onednn/onednn_op_thunk.h"
 #include "xla/backends/cpu/runtime/thunk.h"
 #include "xla/backends/cpu/runtime/thunk.pb.h"
 #include "xla/backends/cpu/runtime/thunk_proto_serdes_utils.h"
 #include "xla/service/buffer_allocation.h"
-#include "xla/service/cpu/onednn_config.pb.h"
 
 namespace xla::cpu {
 namespace {

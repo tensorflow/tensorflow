@@ -38,7 +38,6 @@ limitations under the License.
 #include "xla/core/autotuner/config_assigner.h"
 #include "xla/core/autotuner/profiler.h"
 #include "xla/hlo/ir/hlo_instruction.h"
-#include "xla/service/cpu/backend_config.pb.h"
 #include "xla/util.h"
 #include "xla/xla_data.pb.h"
 

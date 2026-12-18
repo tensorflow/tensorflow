@@ -24,11 +24,11 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "xla/backends/cpu/codegen/target_machine_features.h"
+#include "xla/backends/cpu/hlo/analysis/cost_model/parallel_cost_model.h"  // IWYU pragma: export
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/pass/hlo_pass_interface.h"
-#include "xla/service/cpu/parallel_cost_model.h"  // IWYU pragma: export
 #include "xla/service/hlo_cost_analysis.h"
 
 namespace xla::cpu {

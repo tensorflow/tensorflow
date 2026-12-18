@@ -32,14 +32,14 @@ limitations under the License.
 #include "absl/strings/substitute.h"
 #include "xla/backends/cpu/codegen/target_machine_features.h"
 #include "xla/backends/cpu/codegen/target_machine_test_base.h"
+#include "xla/backends/cpu/core/backend_config.pb.h"
+#include "xla/backends/cpu/core/cpu_options.h"
 #include "xla/codegen/intrinsic/cpp/cpp_gen_intrinsics.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/testlib/test.h"
-#include "xla/service/cpu/backend_config.pb.h"
 #include "xla/service/cpu/cpu_executable.h"
-#include "xla/service/cpu/cpu_options.h"
 #include "xla/service/hlo_cost_analysis.h"
 
 namespace xla {

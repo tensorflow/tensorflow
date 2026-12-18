@@ -131,7 +131,6 @@ cc_library(
         "//xla/pjrt:utils",
         "//xla/service:shaped_buffer",
         "//xla/service/cpu:cpu_executable",
-        "//xla/service/cpu:cpu_xfeed",
         "//xla/stream_executor:device_address",
         "//xla/tsl/concurrency:async_value",
         "//xla/tsl/concurrency:ref_count",
@@ -194,6 +193,7 @@ cc_library(
         "//xla/backends/cpu/runtime:thunk_executor",
         "//xla/backends/cpu/runtime:xfeed_manager",
         "//xla/backends/cpu/runtime/thunk_serdes:all_thunk_serdes",  # buildcleaner: keep
+        "//xla/backends/cpu/runtime/transfer_manager:cpu_xfeed",
         "//xla/client:executable_build_options",
         "//xla/hlo/builder:xla_computation",
         "//xla/hlo/ir:hlo",
@@ -247,7 +247,6 @@ cc_library(
         "//xla/service/cpu:cpu_compiler_pure",
         "//xla/service/cpu:cpu_executable",
         "//xla/service/cpu:cpu_executable_run_options",
-        "//xla/service/cpu:cpu_xfeed",
         "//xla/service/llvm_ir:llvm_command_line_options",
         "//xla/stream_executor:device_address",
         "//xla/tsl/concurrency:async_value",

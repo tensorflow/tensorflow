@@ -22,9 +22,9 @@ limitations under the License.
 #include <vector>
 
 #include "absl/status/statusor.h"
+#include "xla/backends/cpu/libraries/onednn/onednn_config.pb.h"
 #include "xla/backends/cpu/runtime/thunk.h"
 #include "xla/service/buffer_allocation.h"
-#include "xla/service/cpu/onednn_config.pb.h"
 #include "xla/shape.h"
 #include "xla/tsl/concurrency/async_value_ref.h"
 

@@ -38,6 +38,9 @@ limitations under the License.
 namespace xla {
 namespace {
 
+using ::testing::ElementsAre;
+using ::testing::IsEmpty;
+
 class TileTest : public HloHardwareIndependentTestBase {
  public:
   TileTest() { RegisterSymbolicExprStorage(&mlir_context_); }
@@ -355,6 +358,65 @@ TEST_F(TileTest, MultiTileVarIdsDerivedFromTilingSpace) {
   OpTile single_tile = multi_tile.CloneWithNewDims({spatial_1});
   EXPECT_FALSE(single_tile.is_multi_tile());
   EXPECT_THAT(single_tile.GetMultiTileVarIds(), ::testing::IsEmpty());
+}
+
+TEST_F(TileTest, IndexTensorRTVarIdsDerivedFromTilingSpace) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+    HloModule m
+    ENTRY e {
+      ROOT indices = s32[16,1] parameter(0)
+    }
+  )hlo"));
+  const HloInstruction* indices =
+      module->entry_computation()->root_instruction();
+
+  // rt_0 is a non-index RTVar; rt_1 and rt_2 are index-tensor RTVars.
+  std::unique_ptr<TilingSpace> space =
+      GetFakeTilingSpace(/*num_dims=*/2, /*num_rt_vars=*/1);
+  space->AppendRTVar(
+      nullptr, /*operand_id=*/1, indices, /*upper_bound=*/10,
+      TilingSpace::RTVarInfo::IndexVectorSlice{/*dim=*/1, /*index=*/0});
+  space->AppendRTVar(
+      nullptr, /*operand_id=*/2, indices, /*upper_bound=*/10,
+      TilingSpace::RTVarInfo::IndexVectorSlice{/*dim=*/1, /*index=*/0});
+
+  SymbolicExpr tid1 = CreateDimExpr(1, &mlir_context_);
+  SymbolicExpr ts1 = CreateSymbolExpr(1, /*num_dims=*/2, &mlir_context_);
+  SymbolicExpr rt0 = CreateSymbolExpr(2, /*num_dims=*/2, &mlir_context_);
+  SymbolicExpr rt1 = CreateSymbolExpr(3, /*num_dims=*/2, &mlir_context_);
+  SymbolicExpr rt2 = CreateSymbolExpr(4, /*num_dims=*/2, &mlir_context_);
+  SymbolicExpr c1 = CreateSymbolicConstant(1, &mlir_context_);
+  SymbolicExpr c4 = CreateSymbolicConstant(4, &mlir_context_);
+  SymbolicExpr c16 = CreateSymbolicConstant(16, &mlir_context_);
+
+  // Flat variable IDs: tid_0=0, tid_1=1, ts_0=2, ts_1=3,
+  // rt_0=4 (non-index), rt_1=5, rt_2=6.
+  constexpr VariableID kRt1Id = 5;
+  constexpr VariableID kRt2Id = 6;
+
+  DimTile spatial_0{rt0 + rt2, c4, c1, c16};
+  DimTile spatial_1{rt1 + tid1 * ts1, ts1, c1, c16};
+  DimTile non_index_only{rt0, c4, c1, c16};
+  EXPECT_TRUE(spatial_0.DependsOnVariable(kRt2Id));
+  EXPECT_FALSE(non_index_only.DependsOnVariable(kRt1Id));
+
+  // Reference rt_2 before rt_1 (and repeat rt_1) to verify rt_vars_ ordering,
+  // deduplication, and exclusion of non-index rt_0.
+  OpTile multi_tile{*space, {spatial_0, spatial_1, spatial_1}};
+  EXPECT_TRUE(multi_tile.HasIndexTensorRTVars());
+  EXPECT_THAT(multi_tile.GetIndexTensorRTVarIds(), ElementsAre(kRt1Id, kRt2Id));
+
+  OpTile single_tile = multi_tile.CloneWithNewDims({non_index_only});
+  EXPECT_FALSE(single_tile.HasIndexTensorRTVars());
+  EXPECT_THAT(single_tile.GetIndexTensorRTVarIds(), IsEmpty());
+
+  // Index-tensor RTVars only in replica_ids_ or constraints_ are ignored.
+  OpTile non_dim_only{*space, /*dim_tiles=*/{non_index_only},
+                      /*replica_ids=*/{spatial_0}};
+  non_dim_only.AddConstraint(rt1, Interval{0, 10});
+  EXPECT_FALSE(non_dim_only.HasIndexTensorRTVars());
+  EXPECT_THAT(non_dim_only.GetIndexTensorRTVarIds(), IsEmpty());
 }
 }  // namespace
 }  // namespace xla
