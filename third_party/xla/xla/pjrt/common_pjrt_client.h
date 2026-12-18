@@ -982,7 +982,8 @@ class CommonPjRtClient : public PjRtClient {
   PjRtRawClientRef absl_nonnull raw_client_;
   std::unique_ptr<AsyncWorkRunner> owned_async_work_runner_;
   AsyncWorkRunner* async_work_runner_ = nullptr;
-  std::unique_ptr<HostMemoryAllocator> host_memory_allocator_;
+  std::unique_ptr<HostMemoryAllocator> owned_host_memory_allocator_;
+  HostMemoryAllocator* host_memory_allocator_;
   std::vector<std::unique_ptr<AsyncWorkRunner>> linearize_work_runners_;
   std::unique_ptr<LinearizeThrottler> linearize_throttler_;
 

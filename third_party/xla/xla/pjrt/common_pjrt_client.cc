@@ -713,7 +713,7 @@ bool CommonPjRtClient::BufferFromHostBufferSupportsZeroCopy(
 }
 
 HostMemoryAllocator* CommonPjRtClient::GetHostMemoryAllocator() const {
-  return host_memory_allocator_.get();
+  return host_memory_allocator_;
 }
 
 absl::Status CommonPjRtClient::DmaMap(void* data, size_t buffer_size) {
@@ -7117,30 +7117,19 @@ std::unique_ptr<AsyncWorkRunner> MaybeWrapAsyncWorkRunner(
   return std::make_unique<CApiAsyncWorkRunner>(runner);
 }
 
-std::unique_ptr<HostMemoryAllocator> MaybeWrapHostMemoryAllocator(
-    PjRtRawClientInterface* raw_client) {
-  if (raw_client == nullptr) {
-    return nullptr;
-  }
-  PjRtHostMemoryAllocatorInterface* alloc =
-      raw_client->GetHostMemoryAllocator();
-  if (alloc == nullptr) {
-    return nullptr;
-  }
-  class CApiHostMemoryAllocator : public HostMemoryAllocator {
-   public:
-    explicit CApiHostMemoryAllocator(PjRtHostMemoryAllocatorInterface* a)
-        : alloc_(a) {}
-    absl_nullable OwnedPtr Allocate(size_t size,
-                                    const AllocateOptions& options) override {
-      return alloc_->Allocate(size, options);
-    }
+class CApiHostMemoryAllocator final : public HostMemoryAllocator {
+ public:
+  explicit CApiHostMemoryAllocator(PjRtHostMemoryAllocatorInterface* alloc)
+      : alloc_(alloc) {}
 
-   private:
-    PjRtHostMemoryAllocatorInterface* alloc_;
-  };
-  return std::make_unique<CApiHostMemoryAllocator>(alloc);
-}
+  absl_nullable OwnedPtr Allocate(size_t size,
+                                  const AllocateOptions& options) override {
+    return alloc_->Allocate(size, options);
+  }
+
+ private:
+  PjRtHostMemoryAllocatorInterface* alloc_;
+};
 
 }  // namespace
 
@@ -7171,14 +7160,23 @@ CommonPjRtClient::CommonPjRtClient(
                          raw_client_->async_work_runner() != nullptr
                      ? raw_client_->async_work_runner()->AsAsyncWorkRunner()
                      : nullptr)),
-      host_memory_allocator_(MaybeWrapHostMemoryAllocator(raw_client_.get())),
-      linearize_throttler_(throttler_options.has_value()
-                               ? std::make_unique<LinearizeThrottler>(
-                                     GetHostMemoryAllocator(),
-                                     async_work_runner(), *throttler_options)
-                               : nullptr) {
+      host_memory_allocator_(nullptr) {
   CHECK(topology_) << " topology is required.";
   CHECK(raw_client_ != nullptr) << "raw_client is required.";
+  if (PjRtHostMemoryAllocatorInterface* alloc =
+          raw_client_->GetHostMemoryAllocator();
+      alloc != nullptr) {
+    host_memory_allocator_ = alloc->AsHostMemoryAllocator();
+    if (host_memory_allocator_ == nullptr) {
+      owned_host_memory_allocator_ =
+          std::make_unique<CApiHostMemoryAllocator>(alloc);
+      host_memory_allocator_ = owned_host_memory_allocator_.get();
+    }
+  }
+  if (throttler_options.has_value()) {
+    linearize_throttler_ = std::make_unique<LinearizeThrottler>(
+        host_memory_allocator_, async_work_runner(), *throttler_options);
+  }
   auto set_bool_attr_from_plugin_attrs = [&](absl::string_view key, bool& out) {
     if (!plugin_attributes_) {
       return;

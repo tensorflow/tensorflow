@@ -38,6 +38,7 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "benchmark/benchmark.h"  // IWYU pragma: keep
+#include "xla/backends/cpu/target_machine_options.h"
 #include "xla/future.h"
 #include "xla/hlo/builder/xla_computation.h"
 #include "xla/hlo/ir/hlo_module.h"
@@ -50,10 +51,13 @@ limitations under the License.
 #include "xla/pjrt/c/pjrt_c_api_raw_client.h"
 #include "xla/pjrt/c/pjrt_c_api_status_utils.h"
 #include "xla/pjrt/device_event.h"
+#include "xla/pjrt/host_memory_allocator.h"
 #include "xla/pjrt/host_memory_spaces.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/pjrt_executable.h"
 #include "xla/pjrt/plugin/xla_cpu/cpu_client_options.h"
+#include "xla/pjrt/plugin/xla_cpu/cpu_topology.h"
+#include "xla/pjrt/plugin/xla_cpu/cpu_topology_description.h"
 #include "xla/pjrt/plugin/xla_cpu/xla_cpu_pjrt_client.h"
 #include "xla/pjrt/raw_buffer.h"
 #include "xla/pjrt/raw_pjrt_client.h"
@@ -1182,6 +1186,100 @@ TEST(CommonPjRtClientTest, SwapMemorySpaceRejectsMakeUndonatable) {
   EXPECT_THAT(absl::down_cast<CommonPjRtClient*>(client.get())
                   ->MakeUndonatable(std::move(swap_buf)),
               StatusIs(absl::StatusCode::kUnimplemented));
+}
+
+std::unique_ptr<CommonPjRtClient> MakeClientWithHostAllocator(
+    PJRT_HostMemoryAllocator* allocator) {
+  struct RawClient : PJRT_RawClient {
+    PJRT_HostMemoryAllocator* allocator = nullptr;
+  };
+  static const PJRT_RawClient_FunctionTable kVtable = []() {
+    PJRT_RawClient_FunctionTable table = {};
+    table.struct_size = PJRT_RawClient_FunctionTable_STRUCT_SIZE;
+    table.instance_size = sizeof(RawClient);
+    table.destroy =
+        +[](PJRT_RawClient* client) { delete static_cast<RawClient*>(client); };
+    table.quiesce = +[](PJRT_RawClient*) {};
+    table.get_async_work_runner =
+        +[](const PJRT_RawClient*) -> PJRT_AsyncWorkRunner* { return nullptr; };
+    table.get_host_memory_allocator =
+        +[](const PJRT_RawClient* client) -> PJRT_HostMemoryAllocator* {
+      return static_cast<const RawClient*>(client)->allocator;
+    };
+    return table;
+  }();
+  auto raw_client = std::make_unique<RawClient>();
+  raw_client->vtable = &kVtable;
+  raw_client->allocator = allocator;
+  PJRT_RawClient* c_raw_client = raw_client.release();
+  return std::make_unique<CommonPjRtClient>(
+      /*platform_id=*/0, /*platform_name=*/"test", /*platform_version=*/"0",
+      /*process_index=*/0,
+      std::make_shared<CpuTopologyDescription>(
+          /*platform_id=*/0, /*platform_name=*/"test",
+          /*platform_version=*/"0",
+          CpuTopology(/*cpu_devices=*/{}, cpu::TargetMachineOptions())),
+      PjRtRawClientRef(static_cast<PjRtRawClientInterface*>(c_raw_client)),
+      /*kv_store=*/nullptr);
+}
+
+TEST(CommonPjRtClientTest,
+     GetHostMemoryAllocatorReturnsUnderlyingInProcessAllocator) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetXlaPjrtCpuClient({}));
+  auto* common_client = absl::down_cast<CommonPjRtClient*>(client.get());
+  PjRtHostMemoryAllocatorInterface* raw_allocator =
+      common_client->raw_client()->GetHostMemoryAllocator();
+  ASSERT_NE(raw_allocator, nullptr);
+  HostMemoryAllocator* underlying = raw_allocator->AsHostMemoryAllocator();
+  ASSERT_NE(underlying, nullptr);
+  EXPECT_EQ(client->GetHostMemoryAllocator(), underlying);
+}
+
+TEST(CommonPjRtClientTest, GetHostMemoryAllocatorWrapsForeignCApiAllocator) {
+  struct ForeignAllocator : PJRT_HostMemoryAllocator {
+    size_t allocated_size = 0;
+    int delete_count = 0;
+  };
+  static constexpr PJRT_HostMemoryAllocator_FunctionTable kAllocVtable = {
+      /*struct_size=*/PJRT_HostMemoryAllocator_FunctionTable_STRUCT_SIZE,
+      /*instance_size=*/sizeof(ForeignAllocator),
+      /*extension_start=*/nullptr,
+      /*destroy=*/+[](PJRT_HostMemoryAllocator*) {},
+      /*allocate=*/
+      +[](PJRT_HostMemoryAllocator* alloc, size_t size,
+          const PJRT_HostMemoryAllocateOptions*,
+          void (** out_deleter)(void* ptr, void* arg),
+          void** out_deleter_arg) -> void* {
+        auto* self = static_cast<ForeignAllocator*>(alloc);
+        self->allocated_size = size;
+        *out_deleter = +[](void* ptr, void* arg) {
+          ++static_cast<ForeignAllocator*>(arg)->delete_count;
+          delete[] static_cast<uint8_t*>(ptr);
+        };
+        *out_deleter_arg = self;
+        return new uint8_t[size];
+      },
+  };
+  ForeignAllocator foreign_alloc;
+  foreign_alloc.vtable = &kAllocVtable;
+
+  std::unique_ptr<CommonPjRtClient> client =
+      MakeClientWithHostAllocator(&foreign_alloc);
+  HostMemoryAllocator* allocator = client->GetHostMemoryAllocator();
+  ASSERT_NE(allocator, nullptr);
+  {
+    HostMemoryAllocator::OwnedPtr ptr = allocator->Allocate(16);
+    ASSERT_NE(ptr, nullptr);
+    EXPECT_EQ(foreign_alloc.allocated_size, 16);
+  }
+  EXPECT_EQ(foreign_alloc.delete_count, 1);
+}
+
+TEST(CommonPjRtClientTest, GetHostMemoryAllocatorReturnsNullWhenAbsent) {
+  std::unique_ptr<CommonPjRtClient> client =
+      MakeClientWithHostAllocator(/*allocator=*/nullptr);
+  EXPECT_EQ(client->GetHostMemoryAllocator(), nullptr);
 }
 
 absl::StatusOr<std::unique_ptr<CommonPjRtClient>> MakeMultiDeviceCpuClient(
