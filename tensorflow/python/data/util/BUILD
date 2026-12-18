@@ -93,6 +93,7 @@ py_test(
 py_library(
     name = "structure",
     srcs = ["structure.py"],
+    lazy_imports = True,
     strict_deps = True,
     type_checking = False,
     deps = [
