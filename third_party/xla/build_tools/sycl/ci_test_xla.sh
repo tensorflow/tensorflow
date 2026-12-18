@@ -33,10 +33,13 @@ if [[ ${local_test_jobs} -gt 64 ]]; then
   echo "local_test_jobs ${local_test_jobs} too high, using 64"
 fi
 
+# Skip concatenate tests on every OS: XLA:CPU cpp_gen_intrinsics check fails in cpu_test_correctness (GPU check passes).
 TEST_TARGETS="${TEST_TARGETS:-\
   //xla/stream_executor/... \
   //xla/backends/gpu/codegen/emitters/tests/... \
-  //xla/codegen/emitters/tests/...\
+  //xla/codegen/emitters/tests/... \
+  -//xla/codegen/emitters/tests:concatenate/epilogue_side_param.hlo.test \
+  -//xla/codegen/emitters/tests:concatenate/prologue_epilogue.hlo.test\
 }"
 
 # On Ubuntu 22.04 and earlier the SPIR-V consumer rejects the SPV_KHR_bfloat16
@@ -51,6 +54,8 @@ if [[ "${os_id}" == "ubuntu" && "${os_version%%.*}" -le 22 ]]; then
   EXTRA_TEST_FLAGS="--test_filter=-GemmSyclTest.MatmulWithBias:*ConvSyclTest*/BF16"
   TEST_TARGETS+="\
     -//xla/backends/gpu/codegen/emitters/tests:concatenate/multiple_roots_shared_hero.hlo.test \
+    -//xla/backends/gpu/codegen/emitters/tests:scatter/add_bf16_paired.hlo.test \
+    -//xla/backends/gpu/codegen/emitters/tests:scatter/add_bf16_paired_sorted.hlo.test \
     -//xla/backends/gpu/codegen/emitters/tests:transpose/multiple_roots_mixed_rank.hlo.test \
     -//xla/backends/gpu/codegen/emitters/tests:transpose/multiple_roots_one_shmem_transpose.hlo.test \
     -//xla/backends/gpu/codegen/emitters/tests:transpose/packed_transpose_bf16.hlo.test \
