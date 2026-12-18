@@ -2676,6 +2676,41 @@ absl::Status ValidateSliceMemorySpaces(absl::string_view op_name,
   return absl::OkStatus();
 }
 
+// Returns true if `shape` is dynamic or carries a dynamic shape metadata
+// prefix (which `Layout::Equal` does not compare).
+bool HasDynamicShapeOrMetadataPrefix(const Shape& shape) {
+  return shape.is_dynamic() ||
+         (shape.has_layout() &&
+          shape.layout().dynamic_shape_metadata_prefix_bytes() != 0);
+}
+
+// Validates that `src_shape` and `dst_shape` are static without dynamic shape
+// metadata prefixes and have the same on-device layout, ignoring the layout's
+// memory space (since PJRT tracks memory space separately, e.g. GPU host
+// buffers carry `Layout::kHostMemorySpace`).
+absl::Status ValidateSliceLayouts(absl::string_view op_name,
+                                  const Shape& src_shape,
+                                  const Shape& dst_shape) {
+  if (HasDynamicShapeOrMetadataPrefix(src_shape) ||
+      HasDynamicShapeOrMetadataPrefix(dst_shape)) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "%s does not support dynamic shapes or dynamic shape metadata prefixes "
+        "(src: %s, dst: %s).",
+        op_name, src_shape.ToString(/*print_layout=*/true),
+        dst_shape.ToString(/*print_layout=*/true)));
+  }
+  if (src_shape.IsArray() != dst_shape.IsArray() ||
+      !LayoutUtil::LayoutsInShapesEqual(src_shape, dst_shape,
+                                        Layout::Equal().IgnoreMemorySpace())) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "%s requires source and destination shapes to have the same layout "
+        "ignoring memory space (src: %s, dst: %s).",
+        op_name, src_shape.ToString(/*print_layout=*/true),
+        dst_shape.ToString(/*print_layout=*/true)));
+  }
+  return absl::OkStatus();
+}
+
 // Validates raw buffer pointers, memory spaces, `gather` bounds against the
 // strided buffer, and compact buffer capacity for a slice transfer.
 absl::Status ValidateSliceTransfer(absl::string_view op_name,
@@ -6192,6 +6227,8 @@ absl::StatusOr<std::unique_ptr<PjRtBuffer>> CommonPjRtBufferImpl::CopySlice(
                    client()->MakeDefaultShapeForMemorySpace(
                        dst_memory_space, dst_shape,
                        dst_shape.has_layout() ? &dst_shape.layout() : nullptr));
+  ABSL_RETURN_IF_ERROR(ValidateSliceLayouts("CopySlice", on_device_shape(),
+                                       new_on_device_shape));
   ABSL_ASSIGN_OR_RETURN(
       const int64_t dst_bytes,
       client()->GetOnDeviceBytesCount(dst_memory_space, new_on_device_shape));
@@ -6241,6 +6278,8 @@ absl::StatusOr<std::unique_ptr<PjRtBuffer>> CommonPjRtBufferImpl::UpdateSlice(
   }
   ABSL_RETURN_IF_ERROR(ValidateSliceMemorySpaces(
       "UpdateSlice", common_slice->memory_space(), memory_space()));
+  ABSL_RETURN_IF_ERROR(ValidateSliceLayouts(
+      "UpdateSlice", common_slice->on_device_shape(), on_device_shape()));
   ABSL_ASSIGN_OR_RETURN(const size_t dst_bytes, GetOnDeviceSizeInBytes());
   ABSL_RETURN_IF_ERROR(gather.ValidateBounds(static_cast<int64_t>(dst_bytes)));
   ABSL_ASSIGN_OR_RETURN(const size_t slice_bytes,

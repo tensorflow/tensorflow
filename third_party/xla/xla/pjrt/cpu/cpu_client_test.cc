@@ -2680,6 +2680,68 @@ TEST(PjRtCpuClientTest,
       StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("same client")));
 }
 
+TEST(PjRtCpuClientTest, CopySliceWithMismatchedLayoutReturnsInvalidArgument) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetPjRtCpuClient(CpuClientOptions()));
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * pinned_space,
+      client->addressable_devices().front()->memory_space_by_kind(
+          PinnedHostMemorySpace::kKind));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> buffer,
+      client->CreateUninitializedBuffer(
+          ShapeUtil::MakeShapeWithDenseLayout(S32, {2, 2}, {1, 0}),
+          pinned_space));
+  StridedGather::Spec spec = {
+      .element_size = 4 * sizeof(int32_t),
+      .counts = {1},
+      .src_byte_offset = 0,
+      .src_byte_size = 4 * sizeof(int32_t),
+      .src_byte_strides = {4 * sizeof(int32_t)},
+  };
+  Shape col_major_shape =
+      ShapeUtil::MakeShapeWithDenseLayout(S32, {2, 2}, {0, 1});
+
+  EXPECT_THAT(
+      buffer->CopySlice(StridedGather(spec), col_major_shape, pinned_space),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("same layout")));
+}
+
+TEST(PjRtCpuClientTest, CopySliceWithDynamicShapeReturnsInvalidArgument) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetPjRtCpuClient(CpuClientOptions()));
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * pinned_space,
+      client->addressable_devices().front()->memory_space_by_kind(
+          PinnedHostMemorySpace::kKind));
+  // Both shapes occupy 16 bytes on CPU (s32[<=3] adds a 4-byte size suffix).
+  Shape static_shape = ShapeUtil::MakeShape(S32, {4});
+  Shape dynamic_shape =
+      ShapeUtil::MakeShape(S32, {3}, /*dynamic_dimensions=*/{true});
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> static_buffer,
+      client->CreateUninitializedBuffer(static_shape, pinned_space));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> dynamic_buffer,
+      client->CreateUninitializedBuffer(dynamic_shape, pinned_space));
+  StridedGather::Spec spec = {
+      .element_size = 4 * sizeof(int32_t),
+      .counts = {1},
+      .src_byte_offset = 0,
+      .src_byte_size = 4 * sizeof(int32_t),
+      .src_byte_strides = {4 * sizeof(int32_t)},
+  };
+
+  EXPECT_THAT(
+      static_buffer->CopySlice(StridedGather(spec), dynamic_shape,
+                               pinned_space),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("dynamic shape")));
+  EXPECT_THAT(
+      dynamic_buffer->CopySlice(StridedGather(spec), static_shape,
+                                pinned_space),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("dynamic shape")));
+}
+
 TEST(PjRtCpuClientTest, PjRtBufferUpdateSliceSingleChunk) {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
                        GetPjRtCpuClient(CpuClientOptions()));
@@ -3087,6 +3149,71 @@ TEST(PjRtCpuClientTest, PjRtBufferUpdateSliceRejectsCrossClientSlice) {
       target_buffer->UpdateSlice(StridedGather(spec), other_slice.get()),
       StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("same client")));
   EXPECT_FALSE(target_buffer->IsDeleted());
+}
+
+TEST(PjRtCpuClientTest, UpdateSliceWithMismatchedLayoutReturnsInvalidArgument) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetPjRtCpuClient(CpuClientOptions()));
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * pinned_space,
+      client->addressable_devices().front()->memory_space_by_kind(
+          PinnedHostMemorySpace::kKind));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> target_buffer,
+      client->CreateUninitializedBuffer(
+          ShapeUtil::MakeShapeWithDenseLayout(S32, {2, 2}, {1, 0}),
+          pinned_space));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> col_major_slice,
+      client->CreateUninitializedBuffer(
+          ShapeUtil::MakeShapeWithDenseLayout(S32, {2, 2}, {0, 1}),
+          pinned_space));
+  StridedGather::Spec spec = {
+      .element_size = 4 * sizeof(int32_t),
+      .counts = {1},
+      .src_byte_offset = 0,
+      .src_byte_size = 4 * sizeof(int32_t),
+      .src_byte_strides = {4 * sizeof(int32_t)},
+  };
+
+  EXPECT_THAT(
+      target_buffer->UpdateSlice(StridedGather(spec), col_major_slice.get()),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("same layout")));
+  EXPECT_FALSE(target_buffer->IsDeleted());
+}
+
+TEST(PjRtCpuClientTest, UpdateSliceWithDynamicShapeReturnsInvalidArgument) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetPjRtCpuClient(CpuClientOptions()));
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * pinned_space,
+      client->addressable_devices().front()->memory_space_by_kind(
+          PinnedHostMemorySpace::kKind));
+  // Both shapes occupy 16 bytes on CPU (s32[<=3] adds a 4-byte size suffix).
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> static_buffer,
+                       client->CreateUninitializedBuffer(
+                           ShapeUtil::MakeShape(S32, {4}), pinned_space));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> dynamic_buffer,
+      client->CreateUninitializedBuffer(
+          ShapeUtil::MakeShape(S32, {3}, /*dynamic_dimensions=*/{true}),
+          pinned_space));
+  StridedGather::Spec spec = {
+      .element_size = 4 * sizeof(int32_t),
+      .counts = {1},
+      .src_byte_offset = 0,
+      .src_byte_size = 4 * sizeof(int32_t),
+      .src_byte_strides = {4 * sizeof(int32_t)},
+  };
+
+  EXPECT_THAT(
+      static_buffer->UpdateSlice(StridedGather(spec), dynamic_buffer.get()),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("dynamic shape")));
+  EXPECT_FALSE(static_buffer->IsDeleted());
+  EXPECT_THAT(
+      dynamic_buffer->UpdateSlice(StridedGather(spec), static_buffer.get()),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("dynamic shape")));
+  EXPECT_FALSE(dynamic_buffer->IsDeleted());
 }
 
 class PjRtCpuCrossMemorySliceTest

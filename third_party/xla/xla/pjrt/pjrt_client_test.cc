@@ -122,6 +122,9 @@ void RegisterTestClientFactory(
 
 namespace {
 
+using ::absl_testing::StatusIs;
+using ::testing::HasSubstr;
+
 std::unique_ptr<PjRtLoadedExecutable> MakeIncrementProgram(
     PjRtClient* client, bool alias, int device, bool tuplize_arg = false) {
   Shape shape = ShapeUtil::MakeShape(S32, {4});
@@ -1957,9 +1960,9 @@ TEST(PjRtClientTest, SwapMemorySpaceCopySliceAndUpdateSlice) {
     GTEST_SKIP() << "Client does not support swap memory space.";
   }
 
-  // Use 128-element chunks (granule multiples) so these 1D S32 shapes have
-  // unpadded physical byte layouts (T(512)/T(256) on TPU) matching CPU and GPU.
-  constexpr int64_t kTileElems = 128;
+  // Use 1024-element chunks so both 1D S32 shapes share the same unpadded
+  // physical layout (T(1024) on TPU, untiled on CPU and GPU).
+  constexpr int64_t kTileElems = 1024;
   constexpr int64_t kTotalElems = 4 * kTileElems;
   constexpr int64_t kSliceElems = 2 * kTileElems;
   std::vector<int32_t> src_values(kTotalElems);
@@ -1968,7 +1971,7 @@ TEST(PjRtClientTest, SwapMemorySpaceCopySliceAndUpdateSlice) {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> swap_buf,
                        client->BufferFromHostLiteral(src_literal, *swap_space));
 
-  // Gather tiles 0 ([0..128)) and 2 ([256..384)) with a 2-tile stride.
+  // Gather tiles 0 and 2 with a 2-tile stride.
   constexpr int64_t kTileBytes = kTileElems * sizeof(int32_t);
   constexpr int64_t kTotalBytes = kTotalElems * sizeof(int32_t);
   StridedGather gather(StridedGather::Spec{
@@ -1992,7 +1995,7 @@ TEST(PjRtClientTest, SwapMemorySpaceCopySliceAndUpdateSlice) {
 
   // Scatter an updated 2-tile slice back into tiles 0 and 2 via `UpdateSlice`.
   std::vector<int32_t> patch_values(kSliceElems);
-  std::iota(patch_values.begin(), patch_values.end(), 1000);
+  std::iota(patch_values.begin(), patch_values.end(), 10000);
   Literal patch_literal = LiteralUtil::CreateR1<int32_t>(patch_values);
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<PjRtBuffer> patch_buf,
@@ -2029,9 +2032,9 @@ TEST_P(PjRtClientSwapCrossMemorySliceTest, CopySlice) {
     GTEST_SKIP() << "Client does not support required memory spaces.";
   }
 
-  // Use 128-element chunks (granule multiples) so these 1D S32 shapes have
-  // unpadded physical byte layouts (T(512)/T(256) on TPU) matching CPU and GPU.
-  constexpr int64_t kTileElems = 128;
+  // Use 1024-element chunks so both 1D S32 shapes share the same unpadded
+  // physical layout (T(1024) on TPU, untiled on CPU and GPU).
+  constexpr int64_t kTileElems = 1024;
   constexpr int64_t kTotalElems = 4 * kTileElems;
   constexpr int64_t kSliceElems = 2 * kTileElems;
   constexpr int64_t kTileBytes = kTileElems * sizeof(int32_t);
@@ -2076,7 +2079,7 @@ TEST_P(PjRtClientSwapCrossMemorySliceTest, UpdateSlice) {
     GTEST_SKIP() << "Client does not support required memory spaces.";
   }
 
-  constexpr int64_t kTileElems = 128;
+  constexpr int64_t kTileElems = 1024;
   constexpr int64_t kTotalElems = 4 * kTileElems;
   constexpr int64_t kSliceElems = 2 * kTileElems;
   constexpr int64_t kTileBytes = kTileElems * sizeof(int32_t);
@@ -2084,7 +2087,7 @@ TEST_P(PjRtClientSwapCrossMemorySliceTest, UpdateSlice) {
   std::iota(target_values.begin(), target_values.end(), 0);
   Literal target_literal = LiteralUtil::CreateR1<int32_t>(target_values);
   std::vector<int32_t> patch_values(kSliceElems);
-  std::iota(patch_values.begin(), patch_values.end(), 1000);
+  std::iota(patch_values.begin(), patch_values.end(), 10000);
   Literal patch_literal = LiteralUtil::CreateR1<int32_t>(patch_values);
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<PjRtBuffer> target_buf,
@@ -2279,6 +2282,89 @@ INSTANTIATE_TEST_SUITE_P(
     [](const ::testing::TestParamInfo<PrefixDynamicLayoutTestCase>& info) {
       return info.param.name;
     });
+
+TEST(PjRtClientTest, CopySliceWithDynamicMetadataPrefixReturnsInvalidArgument) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client, GetClient());
+  if (!IsTpuId(client->platform_id())) {
+    GTEST_SKIP() << "Requires TPU client for prefix dynamic shapes.";
+  }
+  ASSERT_FALSE(client->addressable_devices().empty());
+  ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * pinned_space,
+                       client->addressable_devices()[0]->memory_space_by_kind(
+                           PinnedHostMemorySpace::kKind));
+  // Both static shapes occupy 8192 bytes and share layout {1,0:T(8,128)},
+  // differing only in the 4096-byte dynamic shape metadata prefix.
+  Shape unprefixed_shape = MakePrefixDynamicTestShape(
+      /*dynamic_dim0=*/false, 16, {1, 0}, /*prefix_bytes=*/0, Tile({8, 128}));
+  Shape prefixed_shape = MakePrefixDynamicTestShape(
+      /*dynamic_dim0=*/false, 8, {1, 0}, /*prefix_bytes=*/4096, Tile({8, 128}));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> unprefixed_buf,
+      client->CreateUninitializedBuffer(unprefixed_shape, pinned_space));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> prefixed_buf,
+      client->CreateUninitializedBuffer(prefixed_shape, pinned_space));
+  constexpr int64_t kBufferBytes = 16 * 128 * sizeof(float);
+  StridedGather::Spec spec = {
+      .element_size = kBufferBytes,
+      .counts = {1},
+      .src_byte_offset = 0,
+      .src_byte_size = kBufferBytes,
+      .src_byte_strides = {kBufferBytes},
+  };
+
+  EXPECT_THAT(unprefixed_buf->CopySlice(StridedGather(spec), prefixed_shape,
+                                        pinned_space),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("dynamic shape metadata prefix")));
+  EXPECT_THAT(prefixed_buf->CopySlice(StridedGather(spec), unprefixed_shape,
+                                      pinned_space),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("dynamic shape metadata prefix")));
+}
+
+TEST(PjRtClientTest,
+     UpdateSliceWithDynamicMetadataPrefixReturnsInvalidArgument) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client, GetClient());
+  if (!IsTpuId(client->platform_id())) {
+    GTEST_SKIP() << "Requires TPU client for prefix dynamic shapes.";
+  }
+  ASSERT_FALSE(client->addressable_devices().empty());
+  ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * pinned_space,
+                       client->addressable_devices()[0]->memory_space_by_kind(
+                           PinnedHostMemorySpace::kKind));
+  // Both static shapes occupy 8192 bytes and share layout {1,0:T(8,128)},
+  // differing only in the 4096-byte dynamic shape metadata prefix.
+  Shape unprefixed_shape = MakePrefixDynamicTestShape(
+      /*dynamic_dim0=*/false, 16, {1, 0}, /*prefix_bytes=*/0, Tile({8, 128}));
+  Shape prefixed_shape = MakePrefixDynamicTestShape(
+      /*dynamic_dim0=*/false, 8, {1, 0}, /*prefix_bytes=*/4096, Tile({8, 128}));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> unprefixed_buf,
+      client->CreateUninitializedBuffer(unprefixed_shape, pinned_space));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> prefixed_buf,
+      client->CreateUninitializedBuffer(prefixed_shape, pinned_space));
+  constexpr int64_t kBufferBytes = 16 * 128 * sizeof(float);
+  StridedGather::Spec spec = {
+      .element_size = kBufferBytes,
+      .counts = {1},
+      .src_byte_offset = 0,
+      .src_byte_size = kBufferBytes,
+      .src_byte_strides = {kBufferBytes},
+  };
+
+  EXPECT_THAT(
+      unprefixed_buf->UpdateSlice(StridedGather(spec), prefixed_buf.get()),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("dynamic shape metadata prefix")));
+  EXPECT_FALSE(unprefixed_buf->IsDeleted());
+  EXPECT_THAT(
+      prefixed_buf->UpdateSlice(StridedGather(spec), unprefixed_buf.get()),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("dynamic shape metadata prefix")));
+  EXPECT_FALSE(prefixed_buf->IsDeleted());
+}
 
 }  // namespace
 }  // namespace xla
