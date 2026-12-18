@@ -177,6 +177,24 @@ def LowerPdlWaitPass : Pass<"xla-gpu-lower-pdl-wait", "mlir::ModuleOp"> {
   ];
 }
 
+def LowerShuffleReducePass
+    : Pass<"xla-gpu-lower-shuffle-reduce", "mlir::func::FuncOp"> {
+  let summary = "Lowers xla_gpu.shuffle_reduce to gpu.shuffle ops.";
+
+  let dependentDialects = [
+    "mlir::LLVM::LLVMDialect",
+    "mlir::arith::ArithDialect",
+    "mlir::complex::ComplexDialect",
+    "mlir::gpu::GPUDialect",
+    "xla::XlaDialect",
+  ];
+
+  let options = [
+    Option<"warp_size_", "warp_size", "int64_t", /*default=*/"32",
+           "Warp size.">,
+  ];
+}
+
 def PromoteShuffleToDPPPass
     : Pass<"xla-gpu-promote-shuffle-to-dpp", "mlir::ModuleOp"> {
   let summary = "Promotes gpu.shuffle down to DPP/swizzle on AMD GPUs.";

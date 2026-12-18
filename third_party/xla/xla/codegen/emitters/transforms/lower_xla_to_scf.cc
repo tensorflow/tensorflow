@@ -12,27 +12,15 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
-#include <cstdint>
 #include <utility>
 
 #include "llvm/ADT/SmallVector.h"
-#include "llvm/Support/LogicalResult.h"
-#include "mlir/Dialect/Arith/IR/Arith.h"
-#include "mlir/Dialect/Complex/IR/Complex.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
-#include "mlir/Dialect/GPU/IR/GPUDialect.h"
-#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
-#include "mlir/Dialect/LLVMIR/LLVMTypes.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/Builders.h"
-#include "mlir/IR/BuiltinAttributes.h"
-#include "mlir/IR/BuiltinOps.h"
-#include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/IRMapping.h"
-#include "mlir/IR/ImplicitLocOpBuilder.h"
 #include "mlir/IR/Location.h"
-#include "mlir/IR/OpDefinition.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/IR/Value.h"
 #include "mlir/IR/ValueRange.h"
@@ -40,12 +28,10 @@ limitations under the License.
 #include "mlir/Support/LLVM.h"
 #include "mlir/Support/LogicalResult.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
-#include "xla/backends/gpu/codegen/emitters/ir/xla_gpu_ops.h"
 #include "xla/codegen/emitters/elemental_hlo_to_mlir.h"
 #include "xla/codegen/emitters/ir/xla_ops.h"
 #include "xla/codegen/emitters/transforms/passes.h"
 #include "xla/hlo/analysis/indexing_map.h"
-#include "xla/util.h"
 
 namespace xla {
 namespace emitters {
@@ -66,9 +52,7 @@ using mlir::ValueRange;
 using mlir::scf::IfOp;
 
 struct RewritePredicatedInsert : mlir::OpRewritePattern<PredicatedInsertOp> {
-  RewritePredicatedInsert(mlir::MLIRContext* context,
-                          const LowerXlaToScfPassOptions& options)
-      : OpRewritePattern(context) {}
+  using OpRewritePattern::OpRewritePattern;
 
   mlir::LogicalResult matchAndRewrite(
       PredicatedInsertOp op, mlir::PatternRewriter& rewriter) const override {
@@ -89,9 +73,7 @@ struct RewritePredicatedInsert : mlir::OpRewritePattern<PredicatedInsertOp> {
 };
 
 struct RewritePredicatedExtract : mlir::OpRewritePattern<PredicatedExtractOp> {
-  RewritePredicatedExtract(mlir::MLIRContext* context,
-                           const LowerXlaToScfPassOptions& options)
-      : OpRewritePattern(context) {}
+  using OpRewritePattern::OpRewritePattern;
 
   mlir::LogicalResult matchAndRewrite(
       PredicatedExtractOp op, mlir::PatternRewriter& rewriter) const override {
@@ -106,98 +88,6 @@ struct RewritePredicatedExtract : mlir::OpRewritePattern<PredicatedExtractOp> {
         [&](mlir::OpBuilder& b, mlir::Location loc) {
           mlir::scf::YieldOp::create(b, loc, op.getFallback());
         });
-    return success();
-  }
-};
-
-struct RewriteShuffleReduce : mlir::OpRewritePattern<gpu::ShuffleReduceOp> {
-  const int64_t warp_size;
-
-  RewriteShuffleReduce(mlir::MLIRContext* context,
-                       const LowerXlaToScfPassOptions& options)
-      : OpRewritePattern(context), warp_size(options.warp_size) {}
-
-  mlir::LogicalResult matchAndRewrite(
-      gpu::ShuffleReduceOp op, mlir::PatternRewriter& rewriter) const override {
-    int max_distance =
-        mlir::cast<mlir::IntegerAttr>(op->getAttr("max_distance")).getInt();
-    // TODO(jreiffers): Do this in a verifier.
-    if (max_distance & (max_distance - 1) || max_distance >= warp_size) {
-      return op->emitOpError("max_distance must be a power of 2 < warp_size_");
-    }
-
-    ImplicitLocOpBuilder b(op.getLoc(), rewriter);
-    ValueRange values = op.getOperands();
-    for (int distance = max_distance; distance > 0; distance /= 2) {
-      namespace ml = mlir::LLVM;
-      auto shuffle_32 = [&](Value v) {
-        return mlir::gpu::ShuffleOp::create(b, v, distance, warp_size,
-                                            mlir::gpu::ShuffleMode::DOWN)
-            .getShuffleResult();
-      };
-
-      auto shuffle_int_or_float = [&](Value value) {
-        auto ty = value.getType();
-        int bit_width = ty.getIntOrFloatBitWidth();
-        if (bit_width == 32) {
-          return shuffle_32(value);
-        }
-        int n_shuffles = CeilOfRatio(bit_width, 32);
-        auto int_ty = b.getIntegerType(bit_width);
-        auto padded_int_ty = b.getIntegerType(n_shuffles * 32);
-        value = mlir::arith::BitcastOp::create(b, int_ty, value);
-        value = mlir::arith::ExtUIOp::create(b, padded_int_ty, value);
-        if (n_shuffles > 1) {
-          // Don't generate vectors if the size is 1.
-          auto vector_type = ml::getVectorType(b.getI32Type(), n_shuffles);
-          value = ml::BitcastOp::create(b, vector_type, value);
-          Value result_vec = ml::UndefOp::create(b, vector_type);
-          for (int i = 0; i < n_shuffles; ++i) {
-            auto idx = mlir::arith::ConstantIntOp::create(b, i, 32);
-            result_vec = ml::InsertElementOp::create(
-                b, result_vec,
-                shuffle_32(ml::ExtractElementOp::create(b, value, idx)), idx);
-          }
-          value = ml::BitcastOp::create(b, padded_int_ty, result_vec);
-        } else {
-          value = shuffle_32(value);
-        }
-        value = mlir::arith::TruncIOp::create(b, int_ty, value);
-        value = ml::BitcastOp::create(b, ty, value);
-        return value;
-      };
-
-      auto shuffle = [&](Value value) -> Value {
-        if (mlir::isa<mlir::ComplexType>(value.getType())) {
-          return mlir::complex::CreateOp::create(
-              b, value.getType(),
-              shuffle_int_or_float(mlir::complex::ReOp::create(b, value)),
-              shuffle_int_or_float(mlir::complex::ImOp::create(b, value)));
-        }
-        if (value.getType().isUnsignedInteger()) {
-          auto ty = value.getType();
-          auto signless_ty = b.getIntegerType(ty.getIntOrFloatBitWidth());
-          value = mlir::UnrealizedConversionCastOp::create(
-                      b, mlir::TypeRange{signless_ty}, value)
-                      .getResult(0);
-          value = shuffle_int_or_float(value);
-          value = mlir::UnrealizedConversionCastOp::create(
-                      b, mlir::TypeRange{ty}, value)
-                      .getResult(0);
-          return value;
-        }
-        return shuffle_int_or_float(value);
-      };
-
-      SmallVector<Value> args = values;
-      for (auto value : values) {
-        args.push_back(shuffle(value));
-      }
-      values = PureCallOp::create(b, op.getResultTypes(),
-                                  op.getCombinerAttr().getAttr(), args)
-                   .getResults();
-    }
-    rewriter.replaceOp(op, values);
     return success();
   }
 };
@@ -253,24 +143,15 @@ struct RewriteXlaLoop : mlir::OpRewritePattern<LoopOp> {
 class LowerXlaToScfPass
     : public impl::LowerXlaToScfPassBase<LowerXlaToScfPass> {
  public:
-  LowerXlaToScfPass() : options_() {}
-
-  explicit LowerXlaToScfPass(const LowerXlaToScfPassOptions& options)
-      : options_(options) {}
-
   void runOnOperation() override {
     auto* ctx = &getContext();
     mlir::RewritePatternSet patterns(ctx);
-    patterns.add<RewritePredicatedInsert, RewritePredicatedExtract,
-                 RewriteShuffleReduce>(ctx, options_);
+    patterns.add<RewritePredicatedInsert, RewritePredicatedExtract>(ctx);
     if (mlir::failed(
             mlir::applyPatternsGreedily(getOperation(), std::move(patterns)))) {
       signalPassFailure();
     }
   }
-
- private:
-  const LowerXlaToScfPassOptions options_;
 };
 
 class LowerXlaLoopsToScfPass

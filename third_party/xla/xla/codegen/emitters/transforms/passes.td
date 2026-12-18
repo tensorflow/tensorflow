@@ -109,13 +109,9 @@ def LowerXlaToScfPass :
   let summary = "Lowers xla to SCF.";
 
   let dependentDialects = [
-    "mlir::LLVM::LLVMDialect", "mlir::scf::SCFDialect",
+    "mlir::scf::SCFDialect",
     "mlir::tensor::TensorDialect",
     "xla::XlaDialect",
-  ];
-
-  let options = [
-    Option<"warp_size", "warp_size", "int64_t", /*default=*/"32", "Warp size.">,
   ];
 }
 

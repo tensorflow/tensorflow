@@ -760,10 +760,11 @@ void AddLoopTransformationPasses(mlir::OpPassManager& pm,
                                  const se::DeviceDescription& device,
                                  int max_unroll_factor) {
   pm.addNestedPass<FuncOp>(createLowerXlaSharedPass());
-  emitters::LowerXlaToScfPassOptions lower_xla_to_scf_options;
-  lower_xla_to_scf_options.warp_size = device.threads_per_warp();
+  pm.addNestedPass<FuncOp>(emitters::createLowerXlaToScfPass());
+  LowerShuffleReducePassOptions lower_shuffle_reduce_options;
+  lower_shuffle_reduce_options.warp_size_ = device.threads_per_warp();
   pm.addNestedPass<FuncOp>(
-      emitters::createLowerXlaToScfPass(lower_xla_to_scf_options));
+      createLowerShuffleReducePass(lower_shuffle_reduce_options));
   pm.addPass(mlir::createInlinerPass({}, [&](mlir::OpPassManager& pm) {
     // CSE after inlining because inlining can introduce duplicates.
     pm.addPass(mlir::createCSEPass());

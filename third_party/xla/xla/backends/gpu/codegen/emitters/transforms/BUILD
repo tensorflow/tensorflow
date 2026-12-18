@@ -74,6 +74,7 @@ cc_library(
         "convert_index_type.cc",
         "insert_pdl_ops.cc",
         "lower_pdl_ops.cc",
+        "lower_shuffle_reduce.cc",
         "lower_tensors.cc",
         "lower_xla_shared.cc",
         "optimize_loops.cc",
