@@ -15,6 +15,7 @@ limitations under the License.
 #ifndef TENSORFLOW_CORE_KERNELS_COLLECTIVE_NCCL_H_
 #define TENSORFLOW_CORE_KERNELS_COLLECTIVE_NCCL_H_
 
+#include "absl/status/status.h"
 #include "tensorflow/core/framework/collective.h"
 
 namespace tensorflow {

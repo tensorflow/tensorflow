@@ -15,10 +15,11 @@ limitations under the License.
 
 #include "tensorflow/core/kernels/bias_op.h"
 
-#include <random>
+#include <cstdint>
 
 #include "tensorflow/core/common_runtime/kernel_benchmark_testlib.h"
 #include "tensorflow/core/framework/tensor.h"
+#include "tensorflow/core/framework/types.pb.h"
 #include "tensorflow/core/platform/test.h"
 #include "tensorflow/core/platform/test_benchmark.h"
 
