@@ -2378,6 +2378,22 @@ LogicalResult BlockwiseDequantizeOp::verify() {
 LogicalResult DequantizeOp::verify() {
   auto input_type = mlir::dyn_cast<RankedTensorType>(getInput().getType());
   if (!input_type) return success();
+  // A per-axis quantized input needs one scale and one zero point for each
+  // element along its quantized dimension. A dynamic dimension is not checked.
+  if (auto per_axis_type = mlir::dyn_cast<quant::UniformQuantizedPerAxisType>(
+          input_type.getElementType())) {
+    const int64_t quantized_dimension = per_axis_type.getQuantizedDimension();
+    const int64_t num_scales =
+        static_cast<int64_t>(per_axis_type.getScales().size());
+    if (quantized_dimension < 0 ||
+        quantized_dimension >= input_type.getRank() ||
+        (!input_type.isDynamicDim(quantized_dimension) &&
+         input_type.getDimSize(quantized_dimension) != num_scales)) {
+      return emitOpError("expects ")
+             << num_scales << " scales and zero points to match dimension "
+             << quantized_dimension << " of input " << input_type;
+    }
+  }
   auto blockwise_type =
       mlir::dyn_cast<BlockwiseQuantType>(input_type.getElementType());
   if (!blockwise_type) return success();
