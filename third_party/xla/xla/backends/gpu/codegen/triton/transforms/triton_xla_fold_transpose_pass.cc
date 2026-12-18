@@ -38,6 +38,7 @@ limitations under the License.
 #include "mlir/Support/LLVM.h"
 #include "mlir/Support/LogicalResult.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
+#include "xla/backends/gpu/codegen/triton/lowering_util.h"
 #include "xla/backends/gpu/codegen/triton/transforms/passes.h"
 #include "xla/codegen/xtile/ir/xtile_ops.h"
 #include "xla/util.h"
@@ -92,19 +93,8 @@ LogicalResult PushTransposeThroughExtractTile(TransOp op,
   SmallVector<unsigned> reduced_dims =
       to_vector(extract.getReducedDimensions());
   absl::c_sort(reduced_dims);
-
-  // Compute the set of not-reduced dimensions.
-  size_t dst_rank = extract.getType().getRank();
-  SmallVector<unsigned> retained_dims;
-  retained_dims.reserve(dst_rank);
-  for (auto [i, dim] : llvm::enumerate(reduced_dims)) {
-    for (unsigned j = retained_dims.size() + i; j < dim; ++j) {
-      retained_dims.push_back(j);
-    }
-  }
-  while (retained_dims.size() < dst_rank) {
-    retained_dims.push_back(retained_dims.size() + reduced_dims.size());
-  }
+  SmallVector<unsigned> retained_dims = ::xla::gpu::triton::GetRetainedDims(
+      reduced_dims, extract.getType().getRank());
 
   // Compute the permutation of source dimensions.
   size_t src_rank = extract.getSource().getType().getRank();
