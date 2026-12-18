@@ -846,7 +846,7 @@ TEST_F(RaggedTensorFromVariantKernelTest,
   RaggedTensorVariant component(shared_values, {shared_splits});
   std::vector<Variant> batch(2048, Variant(component));
 
-  BuildDecodeRaggedTensorGraph<uint8, int32>(
+  BuildDecodeRaggedTensorGraph<uint8_t, int32>(
       /*input_ragged_rank=*/1, /*output_ragged_rank=*/2, TensorShape({2048}),
       batch);
   const absl::Status status = RunOpKernel();
