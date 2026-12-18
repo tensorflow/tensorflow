@@ -16,11 +16,15 @@ limitations under the License.
 #ifndef TENSORFLOW_TSL_PLATFORM_ML_DTYPES_H_
 #define TENSORFLOW_TSL_PLATFORM_ML_DTYPES_H_
 
+#include "ml_dtypes/include/complex_types.h"  // from @ml_dtypes_py
 #include "ml_dtypes/include/float8.h"  // from @ml_dtypes_py
 #include "ml_dtypes/include/intn.h"  // from @ml_dtypes_py
 #include "ml_dtypes/include/mxfloat.h"  // from @ml_dtypes_py
 
 namespace tsl {
+using bcomplex32 = ::ml_dtypes::bcomplex32;
+using complex32 = ::ml_dtypes::complex32;
+
 using float4_e2m1fn = ::ml_dtypes::float4_e2m1fn;
 using float8_e3m4 = ::ml_dtypes::float8_e3m4;
 using float8_e4m3 = ::ml_dtypes::float8_e4m3;
