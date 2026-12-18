@@ -412,8 +412,7 @@ auto BlasLt::RegularMatmulPlan::GetAlgorithms(size_t max_algorithm_count,
   SE_HIPBLAS_RETURN_IF_ERROR(hipblasLtMatmulPreferenceCreate(&hip_preference));
 
   // Wrap hipblas handle immediately, so it is cleaned up if an error occurs.
-  Owned<hipblasLtMatmulPreference_t> preference(
-      hip_preference, hipblasLtMatmulPreferenceDestroy);
+  Owned<hipblasLtMatmulPreference_t> preference(hip_preference);
 
   ABSL_RETURN_IF_ERROR(SetAttr<uint64_t>(hip_preference,
                                     HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,

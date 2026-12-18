@@ -19,6 +19,7 @@ limitations under the License.
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -45,9 +46,25 @@ namespace stream_executor {
 namespace rocm {
 
 class BlasLt : public gpu::BlasLt {
+  struct HandleDeleter {
+    void operator()(hipblasLtHandle_t handle) const {
+      hipblasLtDestroy(handle);
+    }
+    void operator()(hipblasLtMatrixLayout_t handle) const {
+      hipblasLtMatrixLayoutDestroy(handle);
+    }
+    void operator()(hipblasLtMatmulDesc_t handle) const {
+      hipblasLtMatmulDescDestroy(handle);
+    }
+    void operator()(hipblasLtMatmulPreference_t handle) const {
+      hipblasLtMatmulPreferenceDestroy(handle);
+    }
+    template <typename T>
+    void operator()(T*) const = delete;
+  };
+
   template <typename T>
-  using Owned =
-      std::unique_ptr<std::remove_pointer_t<T>, hipblasStatus_t (*)(T)>;
+  using Owned = std::unique_ptr<std::remove_pointer_t<T>, HandleDeleter>;
 
  public:
   struct MatrixLayout {
@@ -58,7 +75,7 @@ class BlasLt : public gpu::BlasLt {
 
    private:
     MatrixLayout(hipblasLtMatrixLayout_t handle, hipDataType datatype)
-        : handle_(handle, hipblasLtMatrixLayoutDestroy), datatype_(datatype) {}
+        : handle_(handle), datatype_(datatype) {}
 
     Owned<hipblasLtMatrixLayout_t> handle_;
     hipDataType datatype_;
@@ -84,7 +101,7 @@ class BlasLt : public gpu::BlasLt {
    private:
     MatmulDesc(hipblasLtMatmulDesc_t handle, hipblasComputeType_t compute_type,
                hipDataType datatype, bool bias_epilogue)
-        : handle_(handle, hipblasLtMatmulDescDestroy),
+        : handle_(handle),
           compute_type_(compute_type),
           datatype_(datatype),
           has_bias_epilogue_(bias_epilogue) {}
@@ -253,8 +270,7 @@ class BlasLt : public gpu::BlasLt {
     gpu::GemmConfig cfg_;
   };  // class RocBlasGemmPlan
 
-  explicit BlasLt(StreamExecutor* executor)
-      : executor_(executor), handle_(nullptr, hipblasLtDestroy) {}
+  explicit BlasLt(StreamExecutor* executor) : executor_(executor) {}
 
   absl::Status Init() override;
 
