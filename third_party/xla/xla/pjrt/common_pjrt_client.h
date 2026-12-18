@@ -1407,6 +1407,11 @@ class CommonPjRtRawBufferImpl : public PjRtRawBuffer {
     return std::nullopt;
   }
 
+  // Records any lazily created allocation event for this buffer on the calling
+  // thread before deferring a transfer, so the deferred transfer does not pick
+  // up a false dependency on work enqueued in the meantime.
+  virtual void MaterializeAllocationEvent() {}
+
   void ScheduleCopyTo(
       PjRtDeviceEventRefVector transfer_dependency_events,
       PjRtRawBufferRef dst_raw_buffer,

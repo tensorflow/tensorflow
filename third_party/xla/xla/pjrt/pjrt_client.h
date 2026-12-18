@@ -1428,7 +1428,9 @@ class PjRtBuffer {
   // shape metadata prefixes, and the destination buffer's layout must match
   // this buffer's layout (ignoring layout memory space); otherwise fails with
   // INVALID_ARGUMENT. Unsupported memory-space combinations fail with
-  // UNIMPLEMENTED.
+  // UNIMPLEMENTED. Backends may impose alignment requirements on slice
+  // offsets, strides, sizes, and host pointers, failing with INVALID_ARGUMENT
+  // synchronously or via the returned buffer's ready future.
   virtual absl::StatusOr<std::unique_ptr<PjRtBuffer>> CopySlice(
       const StridedGather& gather, const xla::Shape& dst_shape,
       PjRtMemorySpace* dst_memory_space) {
@@ -1443,7 +1445,10 @@ class PjRtBuffer {
   // match this buffer's layout (ignoring layout memory space); otherwise fails
   // with INVALID_ARGUMENT. The original buffer will be donated, and underlying
   // device memory will be handed over to the new buffer. Unsupported
-  // memory-space combinations fail with UNIMPLEMENTED.
+  // memory-space combinations fail with UNIMPLEMENTED. Backends may impose
+  // alignment requirements on slice offsets, strides, sizes, and host
+  // pointers, failing with INVALID_ARGUMENT synchronously or via the returned
+  // buffer's ready future.
   virtual absl::StatusOr<std::unique_ptr<PjRtBuffer>> UpdateSlice(
       const StridedGather& gather, PjRtBuffer* slice) {
     return absl::UnimplementedError("UpdateSlice is not supported.");

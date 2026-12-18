@@ -25,6 +25,7 @@ limitations under the License.
 
 #include "absl/container/inlined_vector.h"
 #include "absl/functional/any_invocable.h"
+#include "absl/functional/function_ref.h"
 #include "absl/log/check.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
@@ -361,6 +362,18 @@ absl::Status SwapRawBuffer::CopyToSwapSync(SwapRawBuffer& dst,
     CopyChunksToChunks(*storage_, slice_offset_ + src_offset, *dst.storage_,
                        dst.slice_offset_ + dst_offset, size);
   }
+  return absl::OkStatus();
+}
+
+absl::Status SwapRawBuffer::ForEachChunk(
+    int64_t offset, int64_t size,
+    absl::FunctionRef<void(absl::Span<uint8_t>, int64_t)> fn) {
+  ABSL_RETURN_IF_ERROR(ValidateSlice(offset, size));
+  ForEachChunkSpan(
+      *storage_, slice_offset_ + offset, size,
+      [fn](uint8_t* chunk_ptr, int64_t rel_offset, int64_t copy_bytes) {
+        fn(absl::Span<uint8_t>(chunk_ptr, copy_bytes), rel_offset);
+      });
   return absl::OkStatus();
 }
 

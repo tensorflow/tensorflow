@@ -465,20 +465,36 @@ absl::StatusOr<PjRtDeviceEventRef> CopyStreamExecutorChunksAndReturnEvent(
     client->SetEventAsError(device_event, status);
   };
 
-  // `run_transfer` may be deferred until `dependencies` are ready, so record
-  // the allocation event now.
-  client->MaterializeAllocationEvent(*self);
   if (device_buffer.IsAvailable()) {
+    // `run_transfer` may be deferred until `dependencies` are ready, so record
+    // the allocation event now.
+    client->MaterializeAllocationEvent(*self);
     ExecuteWhenReady(PjRtDeviceEventSpan(dependencies),
                      client->async_work_runner(), std::move(run_transfer));
   } else {
-    device_buffer.AndThen([client, buf = tsl::FormRef(self),
-                           dependencies = std::move(dependencies),
-                           run_transfer = std::move(run_transfer)]() mutable {
-      client->MaterializeAllocationEvent(*buf);
-      ExecuteWhenReady(PjRtDeviceEventSpan(dependencies),
-                       client->async_work_runner(), std::move(run_transfer));
-    });
+    // Wait on `dependencies` before `device_buffer`: a failed execution leaves
+    // delayed output memory unconstructed and reports the error only through
+    // its definition event, so waiting on `device_buffer` first would hang.
+    ExecuteWhenReady(
+        PjRtDeviceEventSpan(dependencies), client->async_work_runner(),
+        [client, device_event, buf = tsl::FormRef(self),
+         dependencies = dependencies,
+         run_transfer = std::move(run_transfer)]() mutable {
+          if (absl::Status dep_status = GetErrors(dependencies);
+              !dep_status.ok()) {
+            client->SetEventAsError(device_event, dep_status);
+            return;
+          }
+          if (buf->device_buffer().IsAvailable()) {
+            run_transfer();
+            return;
+          }
+          buf->device_buffer().AndThen(
+              [client, buf, run_transfer = std::move(run_transfer)]() mutable {
+                client->MaterializeAllocationEvent(*buf);
+                client->async_work_runner()->Execute(std::move(run_transfer));
+              });
+        });
   }
   return PjRtDeviceEventRef(std::move(device_event));
 }

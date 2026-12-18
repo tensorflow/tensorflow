@@ -24,6 +24,7 @@ limitations under the License.
 
 #include "absl/base/attributes.h"
 #include "absl/functional/any_invocable.h"
+#include "absl/functional/function_ref.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
@@ -123,6 +124,13 @@ class SwapRawBuffer : public CommonPjRtRawBufferImpl {
   // this buffer into `[dst_offset, dst_offset + size)` of `dst`.
   absl::Status CopyToSwapSync(SwapRawBuffer& dst, int64_t src_offset,
                               int64_t dst_offset, int64_t size) const;
+
+  // Invokes `fn(chunk, rel_offset)` for each contiguous underlying chunk
+  // sub-range covering `[offset, offset + size)`. Returns an error if the range
+  // is out of bounds.
+  absl::Status ForEachChunk(
+      int64_t offset, int64_t size,
+      absl::FunctionRef<void(absl::Span<uint8_t>, int64_t)> fn);
 
   absl::StatusOr<PjRtRawBufferRef> Slice(int64_t offset, int64_t size) override;
 
