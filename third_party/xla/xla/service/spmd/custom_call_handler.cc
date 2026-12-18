@@ -1346,6 +1346,9 @@ absl::StatusOr<HloInstruction*> SpmdPartitioningVisitor::EmitWrapOnLocalShard(
       << "Wrap amounts must be non-negative in SPMD wrap op";
   const int64_t full_pre_wrap_size = pre_wrap_shape.dimensions(dim);
   const int64_t shard_size = local_input->shape().dimensions(dim);
+  TF_RET_CHECK(left_amount <= full_pre_wrap_size &&
+               right_amount <= full_pre_wrap_size)
+      << "Wrap amounts must not exceed operand dimension size in SPMD wrap op";
   TF_RET_CHECK(left_amount <=
                    std::numeric_limits<int64_t>::max() - full_pre_wrap_size &&
                right_amount <= std::numeric_limits<int64_t>::max() -
@@ -1357,14 +1360,10 @@ absl::StatusOr<HloInstruction*> SpmdPartitioningVisitor::EmitWrapOnLocalShard(
 
   const int64_t post_wrap_size =
       full_pre_wrap_size + left_amount + right_amount;
-  int64_t post_wrap_shard_size =
-      CeilOfRatio(post_wrap_size, participating_shards);
   Shape post_wrap_shape = pre_wrap_shape;
   post_wrap_shape.set_dimensions(dim, post_wrap_size);
-  TF_RET_CHECK(
-      post_wrap_shard_size ==
-      MakePartitionedShape(post_wrap_shape, element_sharding).dimensions(dim))
-      << "SPMD wrap op output shard size does not match output sharding";
+  const int64_t post_wrap_shard_size =
+      MakePartitionedShape(post_wrap_shape, element_sharding).dimensions(dim);
   int64_t max_start_index =
       (post_wrap_shard_size - shard_size) * (participating_shards - 1);
   const int64_t active_output_shards =
@@ -1384,6 +1383,90 @@ absl::StatusOr<HloInstruction*> SpmdPartitioningVisitor::EmitWrapOnLocalShard(
     right_halo_amount = std::max(
         right_halo_amount,
         post_wrap_size - (last_active_shard + 1) * shard_size - left_amount);
+  }
+  // The super shard below only reaches the adjacent operand shards, the last of
+  // which may be partial, and lays the result out over the shards that hold
+  // operand data.
+  const int64_t last_shard_size =
+      full_pre_wrap_size - (participating_shards - 1) * shard_size;
+  const bool fits_super_shard =
+      post_wrap_shard_size ==
+          CeilOfRatio(post_wrap_size, participating_shards) &&
+      left_amount <= last_shard_size && right_halo_amount <= last_shard_size;
+  if (!fits_super_shard) {
+    HloInstruction* partition_id = MakePartitioningState().partition_id;
+    HloInstruction* shard_ordinal =
+        MakeTiledPartitionOrdinals(element_sharding, partition_id, &b_)[dim];
+    // Returns the result shard of an array that holds the first `size` operand
+    // elements from result index `start` on, preceded by the last `wrap_low`
+    // and followed by the first `wrap_high` of them. Its other elements are
+    // unspecified. Compact halo exchange brings the elements to the result
+    // shards from any number of shards away.
+    auto place_operand = [&](int64_t start, int64_t size, int64_t wrap_low = 0,
+                             int64_t wrap_high = 0) {
+      Shape base_shape = pre_wrap_shape;
+      base_shape.set_dimensions(dim, size);
+      // Result shard i starts at operand index
+      // `i * post_wrap_shard_size - start`.
+      const int64_t growth = post_wrap_shard_size - shard_size;
+      return ExchangeHaloCompact(
+          local_input, base_shape,
+          OffsetCalculation(
+              MultiplyAddDivideOffsetCalculation(-growth, start, 1)),
+          OffsetCalculation(
+              MultiplyAddDivideOffsetCalculation(growth, growth - start, 1)),
+          /*pad_value=*/nullptr, dim, element_sharding, shard_ordinal,
+          collective_ops_creator_, next_channel_id_, &b_, wrap_low, wrap_high);
+    };
+    if (full_pre_wrap_size % shard_size == 0) {
+      return place_operand(left_amount, full_pre_wrap_size, left_amount,
+                           right_amount);
+    }
+    // The halo exchange cannot wrap around a partial last shard, so the wrapped
+    // array is assembled from three copies of the operand that start at result
+    // indices `left_amount - full_pre_wrap_size`, `left_amount` and
+    // `left_amount + full_pre_wrap_size`.
+    HloInstruction* result = place_operand(left_amount, full_pre_wrap_size);
+
+    // The index along `dim` that the elements of the result shard have in the
+    // wrapped array.
+    HloInstruction* shard_start = MakePartitionOffsets(
+        post_wrap_shape, element_sharding, partition_id, &b_, {dim})[dim];
+    const PrimitiveType index_type = shard_start->shape().element_type();
+    const Shape index_shape =
+        ShapeUtil::ChangeElementType(result->shape(), index_type);
+    HloInstruction* result_index =
+        b_.AddInstruction(HloInstruction::CreateBinary(
+            index_shape, HloOpcode::kAdd,
+            b_.AddInstruction(HloInstruction::CreateIota(index_shape, dim)),
+            b_.AddInstruction(HloInstruction::CreateBroadcast(
+                index_shape, shard_start, {}))));
+    // Takes the elements below result index `limit` from `below` and the
+    // others from `rest`.
+    auto select_below = [&](int64_t limit, HloInstruction* below,
+                            HloInstruction* rest) {
+      HloInstruction* is_below =
+          b_.AddInstruction(HloInstruction::CreateCompare(
+              ShapeUtil::ChangeElementType(index_shape, PRED), result_index,
+              b_.AddInstruction(HloInstruction::CreateBroadcast(
+                  index_shape, CreateR0WithType(index_type, limit, &b_), {})),
+              Comparison::Direction::kLt));
+      return b_.AddInstruction(HloInstruction::CreateTernary(
+          rest->shape(), HloOpcode::kSelect, is_below, below, rest));
+    };
+    if (left_amount > 0) {
+      result = select_below(
+          left_amount,
+          place_operand(left_amount - full_pre_wrap_size, full_pre_wrap_size),
+          result);
+    }
+    if (right_amount > 0) {
+      // Only the first `right_amount` elements of this copy are in the result.
+      result = select_below(
+          left_amount + full_pre_wrap_size, result,
+          place_operand(left_amount + full_pre_wrap_size, right_amount));
+    }
+    return result;
   }
   ABSL_ASSIGN_OR_RETURN(
       auto super_shard_and_offset,

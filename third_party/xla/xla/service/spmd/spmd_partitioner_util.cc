@@ -1468,9 +1468,18 @@ HloInstruction* ExchangeHaloCompact(
     HloInstruction* pad_value, int64_t dim, const HloSharding& sharding,
     HloInstruction* shard_ordinal,
     const SPMDCollectiveOpsCreator& collective_ops_creator,
-    int64_t* next_channel_id, SpmdBuilder* b) {
+    int64_t* next_channel_id, SpmdBuilder* b, int64_t wrap_low,
+    int64_t wrap_high) {
   int64_t input_shard_size = hlo->shape().dimensions(dim);
   int64_t shard_count = sharding.dimension(dim);
+  const int64_t base_size = base_shape.dimensions(dim);
+  const bool wrap = wrap_low > 0 || wrap_high > 0;
+  CHECK_GE(wrap_low, 0);
+  CHECK_GE(wrap_high, 0);
+  CHECK_LE(wrap_low, base_size);
+  CHECK_LE(wrap_high, base_size);
+  // The halos of a wrap are contiguous only if no shard has padding.
+  CHECK(!wrap || base_size % input_shard_size == 0);
   auto grouped =
       hlo_sharding_util::GroupShardingOnAllDimsExcept(sharding, {dim});
   auto g_creator = GetPerGroupCollectiveOpsCreator(collective_ops_creator,
@@ -1501,6 +1510,9 @@ HloInstruction* ExchangeHaloCompact(
     const int64_t limit =
         (i + 1) * input_shard_size + right_halo_size_function.Calculate(i);
     max_window_size = std::max(max_window_size, limit - start);
+    // The halo that follows left padding has to start at a shard boundary.
+    CHECK(start >= -wrap_low || limit <= -wrap_low ||
+          wrap_low % input_shard_size == 0);
     while (next_start < limit) {
       Halo& halo = halos[i].emplace_back();
       halo.my_index = i;
@@ -1510,10 +1522,10 @@ HloInstruction* ExchangeHaloCompact(
         halo.start += input_shard_size;
       }
       int64_t size = limit - next_start;
-      if (next_start < 0 || next_start >= base_shape.dimensions(dim)) {
-        if (next_start < 0) {
-          // Left padding bounded by offset zero.
-          size = std::min(size, 0 - next_start);
+      if (next_start < -wrap_low || next_start >= base_size + wrap_high) {
+        if (next_start < -wrap_low) {
+          // Left padding bounded by the start of the wrapped base.
+          size = std::min(size, -wrap_low - next_start);
         }
         VLOG(3) << "Halo for shard i " << i << ": pad, size " << size;
         halo.limit = halo.start + size;
@@ -1522,8 +1534,13 @@ HloInstruction* ExchangeHaloCompact(
         continue;
       }
       size = std::min(input_shard_size - halo.start, size);
+      if (next_start >= base_size) {
+        // Right wrap bounded by its end.
+        size = std::min(size, base_size + wrap_high - next_start);
+      }
       halo.limit = halo.start + size;
-      int64_t shard = next_start / input_shard_size;
+      // The elements of a wrap are at the other end of the base.
+      int64_t shard = (next_start + base_size) % base_size / input_shard_size;
       halo.halo_at_shard = shard;
       // To be assigned.
       halo.cp_idx = kSelfShard;
@@ -1592,6 +1609,21 @@ HloInstruction* ExchangeHaloCompact(
                                  halos[b.first][b.second].halo_offset;
                         });
   }
+  // A wrap sends the ends of the base to far shards in narrow halos, which the
+  // order above puts ahead of the wide halos of the same src. The halos of a
+  // wrap are therefore grouped widest first.
+  std::vector<Halo*> widest_first_halos;
+  if (wrap) {
+    for (const auto& dst_halos : src_to_dst) {
+      for (const auto& [shard, halo_idx] : dst_halos) {
+        widest_first_halos.push_back(&halos[shard][halo_idx]);
+      }
+    }
+    src_to_dst.clear();
+    absl::c_stable_sort(widest_first_halos, [](const Halo* a, const Halo* b) {
+      return a->limit - a->start > b->limit - b->start;
+    });
+  }
 
   // Build collective permutes with distinct src/dst values.
   // A list of [<cp, offset_in_shard>].
@@ -1626,6 +1658,27 @@ HloInstruction* ExchangeHaloCompact(
       limit = std::max(limit, halo.limit);
       next_dst_idx[i] += 1;
     }
+    std::vector<bool> src_seen(shard_count, false);
+    std::vector<Halo*> delayed_halos;
+    for (Halo* halo : widest_first_halos) {
+      // Delay this halo if there is src or dst collision, or if it widens the
+      // range by more than half of its size.
+      const int64_t widening = std::max(limit, halo->limit) -
+                               std::min(start, halo->start) - (limit - start);
+      if (src_seen[halo->halo_at_shard] || dst_seen[halo->my_index] ||
+          (!source_target_pairs.empty() &&
+           2 * widening > halo->limit - halo->start)) {
+        delayed_halos.push_back(halo);
+        continue;
+      }
+      halo->cp_idx = cps.size();
+      src_seen[halo->halo_at_shard] = true;
+      dst_seen[halo->my_index] = true;
+      source_target_pairs.emplace_back(halo->halo_at_shard, halo->my_index);
+      start = std::min(start, halo->start);
+      limit = std::max(limit, halo->limit);
+    }
+    widest_first_halos = std::move(delayed_halos);
     if (source_target_pairs.empty()) {
       break;
     }
@@ -1820,8 +1873,7 @@ HloInstruction* ExchangeHaloCompact(
                             right_halo_size_function.Calculate(i) +
                             input_shard_size;
     int64_t high_padding = right_halo_size_function.Calculate(i) +
-                           input_shard_size * (i + 1) -
-                           base_shape.dimensions(dim);
+                           input_shard_size * (i + 1) - base_size - wrap_high;
     if (high_padding > 0) {
       non_padding_limits[i] -= high_padding;
     }

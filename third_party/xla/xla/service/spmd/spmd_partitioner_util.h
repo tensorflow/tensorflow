@@ -422,6 +422,10 @@ std::optional<HloInstruction*> ExchangeHalo(
 // size is small. It tries to reuse the same collective permute to do as many
 // disjoint communications as possible. It also includes data masking. pad_value
 // can be nullptr, which means the value in padding regions doesn't matter.
+// The wrap_low elements before the base are its last elements and the wrap_high
+// elements past the base are its first elements, rather than padding. A wrap
+// requires that the shard size divides the base size along dim, and wrap_low
+// as well if a shard has padding before the wrap.
 HloInstruction* ExchangeHaloCompact(
     HloInstruction* hlo, const Shape& base_shape,
     const OffsetCalculation& left_halo_size_function,
@@ -429,7 +433,8 @@ HloInstruction* ExchangeHaloCompact(
     HloInstruction* pad_value, int64_t dim, const HloSharding& sharding,
     HloInstruction* shard_ordinal,
     const SPMDCollectiveOpsCreator& collective_ops_creator,
-    int64_t* next_channel_id, SpmdBuilder* b);
+    int64_t* next_channel_id, SpmdBuilder* b, int64_t wrap_low = 0,
+    int64_t wrap_high = 0);
 
 // Exchanges halos and performs pad/dynamic-slice on the concatenated data such
 // that the result starts with the first needed element on each shard. It also
