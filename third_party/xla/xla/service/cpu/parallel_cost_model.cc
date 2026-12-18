@@ -613,17 +613,21 @@ class DefaultCostModel final : public ParallelCostModel {
   }
 
   int64_t MaxIntrinsicVectorWidth(absl::string_view base_name,
-                                  PrimitiveType type) const {
-    const std::string key =
-        absl::StrCat(base_name, type == F64 ? ".f64" : ".f32");
+                                  PrimitiveType type, int arity = 1) const {
+    const absl::string_view suffix = type == F64 ? ".f64" : ".f32";
+    std::string key(base_name);
+    for (int i = 0; i < arity; ++i) {
+      absl::StrAppend(&key, suffix);
+    }
     const auto it = intrinsic_widths_.max_vector_width.find(key);
     return it == intrinsic_widths_.max_vector_width.end() ? 0 : it->second;
   }
 
   double IntrinsicCycles(absl::string_view base_name, PrimitiveType type,
-                         const IntrinsicCycleCosts& costs) const {
+                         const IntrinsicCycleCosts& costs,
+                         int arity = 1) const {
     const PrimitiveType cty = FloatComputeType(type);
-    const int64_t width = MaxIntrinsicVectorWidth(base_name, cty);
+    const int64_t width = MaxIntrinsicVectorWidth(base_name, cty, arity);
     if (width >= 2) {
       const double vec_cycles = cty == F64 ? costs.f64_vec : costs.f32_vec;
       return vec_cycles / static_cast<double>(width);
@@ -902,7 +906,14 @@ class DefaultCostModel final : public ParallelCostModel {
         if (is_complex) {
           return fty == F64 ? 120.0 : 75.0;
         }
-        return (fty == F64 ? 65.0 : 30.0) + SubF32ConvertOverhead(ty);
+        // YnnPow computes double-double log2/exp2 with an FP divide and
+        // branchless IEEE 754-2008 special-case handling (~182-208 cycles per
+        // f32 vector and ~222-260 cycles per f64 vector on Zen 2/Skylake).
+        return IntrinsicCycles("xla.pow", ty,
+                               {/*f32_vec=*/200.0, /*f64_vec=*/240.0,
+                                /*f32_libm=*/30.0, /*f64_libm=*/65.0},
+                               /*arity=*/2) +
+               SubF32ConvertOverhead(ty);
 
       case HloOpcode::kDivide:
         if (is_complex) {

@@ -19,6 +19,7 @@ limitations under the License.
 #include <functional>
 #include <initializer_list>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -78,6 +79,32 @@ class ParallelTaskAssignmentTest : public cpu::TargetMachineTestBase {
     return cpu::ParallelTaskAssigner(max_parallelism, shape_size_func_,
                                      features)
         .Run(module);
+  }
+
+  // Parses `hlo`, runs ParallelTaskAssigner, and returns the partition count
+  // assigned to the entry root (1 if unchanged). Uses
+  // `target_machine_features_` when `features` is null.
+  absl::StatusOr<int64_t> AssignedPartitions(
+      absl::string_view hlo, int64_t max_parallelism,
+      const cpu::TargetMachineFeatures* features = nullptr,
+      std::optional<int32_t> prefer_vector_width = std::nullopt) {
+    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloModule> module,
+                     ParseAndReturnVerifiedModule(hlo));
+    if (prefer_vector_width.has_value()) {
+      module->mutable_config()
+          .mutable_debug_options()
+          .set_xla_cpu_prefer_vector_width(*prefer_vector_width);
+    }
+    ABSL_ASSIGN_OR_RETURN(
+        bool changed,
+        RunParallelTaskAssigner(
+            module.get(), max_parallelism,
+            features != nullptr ? features : target_machine_features_.get()));
+    if (!changed) {
+      return 1;
+    }
+    return GetAssignedPartitions(
+        module->entry_computation()->root_instruction());
   }
 
   const HloCostAnalysis::ShapeSizeFunction shape_size_func_ =
@@ -458,19 +485,6 @@ TEST_F(ParallelTaskAssignmentTest, VectorWidthControlsComputeParallelism) {
     }
   )hlo";
 
-  auto run_with_target = [&](const cpu::TargetMachineFeatures* features,
-                             int32_t prefer_bits) -> absl::StatusOr<int64_t> {
-    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloModule> m,
-                     ParseAndReturnVerifiedModule(hlo_string));
-    m->mutable_config().mutable_debug_options().set_xla_cpu_prefer_vector_width(
-        prefer_bits);
-    ABSL_ASSIGN_OR_RETURN(
-        bool changed,
-        RunParallelTaskAssigner(m.get(), /*max_parallelism=*/64, features));
-    EXPECT_TRUE(changed);
-    return GetAssignedPartitions(m->entry_computation()->root_instruction());
-  };
-
   cpu::TargetMachineFeatures scalar_features(/*target_machine=*/nullptr);
   std::unique_ptr<cpu::TargetMachineFeatures> neon_features =
       CreateTargetMachineFeatures("aarch64-unknown-linux-gnu", "neoverse-v2",
@@ -479,17 +493,26 @@ TEST_F(ParallelTaskAssignmentTest, VectorWidthControlsComputeParallelism) {
       CreateTargetMachineFeatures("x86_64-unknown-linux-gnu", "sapphirerapids",
                                   "");
 
-  ASSERT_OK_AND_ASSIGN(int64_t scalar_tasks,
-                       run_with_target(&scalar_features, 256));
-  ASSERT_OK_AND_ASSIGN(int64_t neon_tasks,
-                       run_with_target(neon_features.get(), 256));
-  ASSERT_OK_AND_ASSIGN(int64_t avx2_tasks,
-                       run_with_target(spr_features.get(), 256));
-  ASSERT_OK_AND_ASSIGN(int64_t avx512_tasks,
-                       run_with_target(spr_features.get(), 512));
+  ASSERT_OK_AND_ASSIGN(
+      int64_t scalar_tasks,
+      AssignedPartitions(hlo_string, /*max_parallelism=*/64, &scalar_features,
+                         /*prefer_vector_width=*/256));
+  ASSERT_OK_AND_ASSIGN(
+      int64_t neon_tasks,
+      AssignedPartitions(hlo_string, /*max_parallelism=*/64,
+                         neon_features.get(), /*prefer_vector_width=*/256));
+  ASSERT_OK_AND_ASSIGN(
+      int64_t avx2_tasks,
+      AssignedPartitions(hlo_string, /*max_parallelism=*/64, spr_features.get(),
+                         /*prefer_vector_width=*/256));
+  ASSERT_OK_AND_ASSIGN(
+      int64_t avx512_tasks,
+      AssignedPartitions(hlo_string, /*max_parallelism=*/64, spr_features.get(),
+                         /*prefer_vector_width=*/512));
   EXPECT_GT(scalar_tasks, neon_tasks);
   EXPECT_GT(neon_tasks, avx2_tasks);
   EXPECT_GT(avx2_tasks, avx512_tasks);
+  EXPECT_GT(avx512_tasks, 1);
 }
 
 TEST_F(ParallelTaskAssignmentTest, SmallAddAndSmallGatherStaySingleThreaded) {
@@ -651,17 +674,7 @@ TEST_F(ParallelTaskAssignmentTest, VectorizedExp2UsesFewerTasksThanScalarLog2) {
       }
     )hlo",
                                        op, dtype, size);
-    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloModule> module,
-                     ParseAndReturnVerifiedModule(hlo));
-    ABSL_ASSIGN_OR_RETURN(bool changed,
-                     RunParallelTaskAssigner(module.get(),
-                                             /*max_parallelism=*/32,
-                                             target_machine_features_.get()));
-    if (!changed) {
-      return 1;
-    }
-    return GetAssignedPartitions(
-        module->entry_computation()->root_instruction());
+    return AssignedPartitions(hlo, /*max_parallelism=*/32);
   };
 
   for (const auto& [dtype, size] :
@@ -674,6 +687,74 @@ TEST_F(ParallelTaskAssignmentTest, VectorizedExp2UsesFewerTasksThanScalarLog2) {
       EXPECT_LT(exp2_tasks, log2_tasks) << dtype;
     } else {
       EXPECT_EQ(exp2_tasks, log2_tasks) << dtype;
+    }
+  }
+}
+
+TEST_F(ParallelTaskAssignmentTest, VectorizedPowerScalesWithIntrinsicWidth) {
+  constexpr absl::string_view kPowHlo = R"hlo(
+    HloModule m
+    fused_pow {
+      x = $0[$1] parameter(0)
+      y = $0[$1] parameter(1)
+      ROOT out = $0[$1] power(x, y)
+    }
+    ENTRY main {
+      x = $0[$1] parameter(0)
+      y = $0[$1] parameter(1)
+      ROOT out = $0[$1] fusion(x, y), kind=kLoop, calls=fused_pow
+    }
+  )hlo";
+
+  cpu::TargetMachineFeatures scalar_features(/*target_machine=*/nullptr);
+  std::unique_ptr<cpu::TargetMachineFeatures> neon_features =
+      CreateTargetMachineFeatures("aarch64-unknown-linux-gnu", "neoverse-v2",
+                                  "");
+  std::unique_ptr<cpu::TargetMachineFeatures> spr_features =
+      CreateTargetMachineFeatures("x86_64-unknown-linux-gnu", "sapphirerapids",
+                                  "");
+
+  struct Case {
+    absl::string_view dtype;
+    int64_t scalar_vs_avx2_size;
+    int64_t width_scale_size;
+  };
+  for (const Case& tc :
+       {Case{"f32", 65536, 131072}, Case{"f64", 2048, 98304}}) {
+    const std::string scalar_cmp_hlo =
+        absl::Substitute(kPowHlo, tc.dtype, tc.scalar_vs_avx2_size);
+    const std::string width_scale_hlo =
+        absl::Substitute(kPowHlo, tc.dtype, tc.width_scale_size);
+    ASSERT_OK_AND_ASSIGN(
+        int64_t scalar_tasks,
+        AssignedPartitions(scalar_cmp_hlo, /*max_parallelism=*/32,
+                           &scalar_features, /*prefer_vector_width=*/256));
+    ASSERT_OK_AND_ASSIGN(
+        int64_t avx2_cmp_tasks,
+        AssignedPartitions(scalar_cmp_hlo, /*max_parallelism=*/32,
+                           target_machine_features_.get(),
+                           /*prefer_vector_width=*/256));
+    ASSERT_OK_AND_ASSIGN(
+        int64_t neon_tasks,
+        AssignedPartitions(width_scale_hlo, /*max_parallelism=*/64,
+                           neon_features.get(), /*prefer_vector_width=*/256));
+    ASSERT_OK_AND_ASSIGN(
+        int64_t avx2_tasks,
+        AssignedPartitions(width_scale_hlo, /*max_parallelism=*/64,
+                           spr_features.get(), /*prefer_vector_width=*/256));
+    ASSERT_OK_AND_ASSIGN(
+        int64_t avx512_tasks,
+        AssignedPartitions(width_scale_hlo, /*max_parallelism=*/64,
+                           spr_features.get(), /*prefer_vector_width=*/512));
+    if (codegen::AreCppGenIntrinsicsAvailable()) {
+      EXPECT_LT(avx2_cmp_tasks, scalar_tasks) << tc.dtype;
+      EXPECT_GT(neon_tasks, avx2_tasks) << tc.dtype;
+      EXPECT_GT(avx2_tasks, avx512_tasks) << tc.dtype;
+      EXPECT_GT(avx512_tasks, 1) << tc.dtype;
+    } else {
+      EXPECT_EQ(avx2_cmp_tasks, scalar_tasks) << tc.dtype;
+      EXPECT_EQ(neon_tasks, avx2_tasks) << tc.dtype;
+      EXPECT_EQ(avx2_tasks, avx512_tasks) << tc.dtype;
     }
   }
 }
@@ -1616,21 +1697,9 @@ std::string MakeR1ScatterFusionHlo(absl::string_view type, int64_t num_bins,
 
 TEST_F(ParallelTaskAssignmentTest,
        ScatterDefaultPolicyPreservesDeterminismAndCapsCpuCost) {
-  auto tasks_for = [&](absl::string_view hlo, int64_t max_parallelism = 64,
-                       const cpu::TargetMachineFeatures* tmf =
-                           nullptr) -> absl::StatusOr<int64_t> {
-    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloModule> module,
-                     ParseAndReturnVerifiedModule(hlo));
-    ABSL_ASSIGN_OR_RETURN(
-        bool changed,
-        RunParallelTaskAssigner(
-            module.get(), max_parallelism,
-            tmf != nullptr ? tmf : target_machine_features_.get()));
-    if (!changed) {
-      return int64_t{1};
-    }
-    return GetAssignedPartitions(
-        module->entry_computation()->root_instruction());
+  auto tasks_for = [this](absl::string_view hlo, int64_t max_parallelism = 64,
+                          const cpu::TargetMachineFeatures* tmf = nullptr) {
+    return AssignedPartitions(hlo, max_parallelism, tmf);
   };
 
   // All non unique floating point, complex, and overwrite scatters stay at 1
@@ -1782,18 +1851,8 @@ TEST_F(ParallelTaskAssignmentTest,
 
 TEST_F(ParallelTaskAssignmentTest,
        ScatterSlicesVariadicFusedComputeAndWhileBody) {
-  auto tasks_for = [&](absl::string_view hlo) -> absl::StatusOr<int64_t> {
-    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloModule> module,
-                     ParseAndReturnVerifiedModule(hlo));
-    ABSL_ASSIGN_OR_RETURN(bool changed,
-                     RunParallelTaskAssigner(module.get(),
-                                             /*max_parallelism=*/64,
-                                             target_machine_features_.get()));
-    if (!changed) {
-      return int64_t{1};
-    }
-    return GetAssignedPartitions(
-        module->entry_computation()->root_instruction());
+  auto tasks_for = [this](absl::string_view hlo) {
+    return AssignedPartitions(hlo, /*max_parallelism=*/64);
   };
 
   // Contiguous slice add: non unique stays at 1 workgroup (vectorized add beats
