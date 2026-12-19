@@ -57,8 +57,8 @@ struct ReduceEigenImpl {
   }
 };
 
-// Specialization for BF16 Reducer to fix accuracy.
-// TODO: All BF16 reducers should have specializations to fix accuracy.
+// Specialization for BF16/FP16 reducers to fix accuracy.
+// TODO: All BF16/FP16 reducers should have specializations to fix accuracy.
 #define CASTING_SPECIALIZATION(Reducer, ScalarType, IntermediateType)        \
   template <typename Device, typename OUT_T, typename IN_T,                  \
             typename ReductionAxes>                                          \
@@ -78,6 +78,7 @@ struct ReduceEigenImpl {
   };
 
 CASTING_SPECIALIZATION(Eigen::internal::SumReducer, bfloat16, float);
+CASTING_SPECIALIZATION(Eigen::internal::SumReducer, Eigen::half, float);
 #undef CASTING_SPECIALIZATION
 
 template <typename Device, typename OUT_T, typename IN_T,
