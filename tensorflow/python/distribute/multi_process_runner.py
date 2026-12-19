@@ -18,16 +18,17 @@ import collections
 import contextlib
 import json
 import os
+import queue
 import signal
 import sys
 import threading
 import time
+import types
+from typing import NoReturn
 import unittest
 import weakref
 
 from absl import logging
-import six
-from six.moves import queue as Queue
 
 from tensorflow.python import tf2
 from tensorflow.python.compat import v2_compat
@@ -36,6 +37,7 @@ from tensorflow.python.distribute import multi_process_lib
 from tensorflow.python.eager import context
 from tensorflow.python.framework import test_util
 from tensorflow.python.util.tf_export import tf_export
+
 
 multiprocessing = multi_process_lib.multiprocessing
 
@@ -59,6 +61,21 @@ try:
   tblib.pickling_support.install()
 except ImportError:
   pass
+
+
+def _reraise(
+    exc_info: tuple[
+        type[BaseException], BaseException, types.TracebackType | None
+    ],
+) -> NoReturn:
+  """Reraises an exception tuple captured via sys.exc_info()."""
+  _, exc_value, exc_tb = exc_info
+  try:
+    if exc_value.__traceback__ is not exc_tb:
+      raise exc_value.with_traceback(exc_tb)
+    raise exc_value
+  finally:
+    del exc_info, exc_value, exc_tb
 
 
 # _ProcessStatusInfo contains process status information. When is_successful
@@ -475,7 +492,7 @@ class MultiProcessRunner(object):
     while True:
       try:
         list_to_return.append(queue_to_convert.get(block=False))
-      except Queue.Empty:
+      except queue.Empty:
         break
     return list_to_return
 
@@ -574,7 +591,7 @@ class MultiProcessRunner(object):
       if not process_status.is_successful:
         process_status.exc_info[1].mpr_result = self._get_mpr_result(
             process_statuses)
-        six.reraise(*process_status.exc_info)
+        _reraise(process_status.exc_info)
 
   def join(self, timeout=_DEFAULT_TIMEOUT_SEC):
     """Joins all the processes with timeout.
@@ -797,7 +814,7 @@ class _ProcFunc(object):
           # queue.
           self._resources.parent_to_sub_queue.put(message)
           time.sleep(1)
-      except Queue.Empty:
+      except queue.Empty:
         time.sleep(0.1)
     self._resources.process_status_queue.put(
         _ProcessStatusInfo(
@@ -875,7 +892,7 @@ class _ProcFunc(object):
       # timeout. Raising an error in the subprocess produces stack trace in
       # the log, but the program continues running.
       if not info.is_successful:
-        six.reraise(*info.exc_info)
+        _reraise(info.exc_info)
 
       self._close_streaming()
 
@@ -1089,7 +1106,7 @@ class MultiProcessPoolRunner(object):
     for process_status in process_statuses:
       assert isinstance(process_status, _ProcessStatusInfo)
       if not process_status.is_successful:
-        six.reraise(*process_status.exc_info)
+        _reraise(process_status.exc_info)
       if process_status.return_value is not None:
         return_values.append(process_status.return_value)
 
