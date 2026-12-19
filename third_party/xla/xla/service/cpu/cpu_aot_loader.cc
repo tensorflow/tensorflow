@@ -101,6 +101,9 @@ CpuAotLoader::LoadAotCompilationResult(
                     expected_triple.getArchName(), host_triple.getArchName());
   }
 
+  ABSL_RETURN_IF_ERROR(
+      ValidateSanitizerOptionsForHost(aot_result_proto.sanitizer_options()));
+
   const llvm::StringMap<bool> host_machine_features =
       llvm::sys::getHostCPUFeatures();
   const std::vector<std::string> compile_machine_features =

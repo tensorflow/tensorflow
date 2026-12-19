@@ -66,7 +66,41 @@ using ::testing::Contains;
 using ::testing::HasSubstr;
 using ::testing::Not;
 
-using CpuAotCompilerTest = HloTestBaseLegacy;
+class CpuAotCompilerTest : public HloTestBaseLegacy {
+ protected:
+  absl::StatusOr<std::string> CompileScalarAddAot(bool sanitize_memory,
+                                                  int track_origins = 0) {
+    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloModule> module,
+                     ParseAndReturnVerifiedModule(R"(
+      ENTRY main {
+        p = s32[] parameter(0)
+        ROOT add = s32[] add(p, p)
+      })"));
+    CpuAotCompilationOptions aot_options(
+        kTargetTripleForHost, kTargetCpuForHost, /*features=*/"",
+        /*entry_point_name=*/"entry",
+        CpuAotCompilationOptions::RelocationModel::BigPic);
+    aot_options.set_sanitize_memory(sanitize_memory);
+    aot_options.set_sanitize_memory_track_origins(track_origins);
+    ABSL_ASSIGN_OR_RETURN(std::vector<std::unique_ptr<CompiledModule>> aot_results,
+                     backend().compiler()->CompileAheadOfTime(std::move(module),
+                                                              aot_options));
+    if (aot_results.size() != 1) {
+      return absl::InternalError(
+          absl::StrCat("Expected 1 AOT result, got ", aot_results.size()));
+    }
+    return aot_results[0]->SerializeAsString();
+  }
+
+  absl::StatusOr<Literal> ExecuteScalarAdd(
+      std::unique_ptr<Executable> executable, int32_t input_value) {
+    std::unique_ptr<OpaqueExecutable> wrapped =
+        test_runner_as_hlo_runner().WrapExecutable(std::move(executable));
+    Literal input = LiteralUtil::CreateR0<int32_t>(input_value);
+    return test_runner_as_hlo_runner().ExecuteWithExecutable(wrapped.get(),
+                                                             {&input});
+  }
+};
 
 // Whether this build can compile for `triple`. OSS builds only link the LLVM
 // backend for the host's architecture, unless they cross-compile.
@@ -720,41 +754,100 @@ ENTRY main {
 }
 
 TEST_F(CpuAotCompilerTest, ExecuteUninstrumentedAotUnderMsan) {
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
-                       ParseAndReturnVerifiedModule(R"(
-    ENTRY main {
-      p = s32[] parameter(0)
-      ROOT add = s32[] add(p, p)
-    })"));
-  CpuAotCompilationOptions aot_options(
-      kTargetTripleForHost, kTargetCpuForHost, /*features=*/"",
-      /*entry_point_name=*/"entry",
-      CpuAotCompilationOptions::RelocationModel::BigPic);
-  aot_options.set_sanitize_memory(false);
-
-  Compiler* compiler = backend().compiler();
-  ASSERT_OK_AND_ASSIGN(
-      std::vector<std::unique_ptr<CompiledModule>> aot_results,
-      compiler->CompileAheadOfTime(std::move(module), aot_options));
-  ASSERT_EQ(aot_results.size(), 1);
   ASSERT_OK_AND_ASSIGN(std::string serialized,
-                       aot_results[0]->SerializeAsString());
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<CompiledModule> loaded,
-                       compiler->LoadAotCompilationResult(serialized));
+                       CompileScalarAddAot(/*sanitize_memory=*/false));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<CompiledModule> loaded,
+      backend().compiler()->LoadAotCompilationResult(serialized));
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<Executable> executable,
                        std::move(*loaded).LoadExecutable());
   auto* cpu_executable = absl::down_cast<CpuExecutable*>(executable.get());
   ASSERT_NE(cpu_executable->function_library(), nullptr);
   EXPECT_FALSE(cpu_executable->function_library()->is_msan_instrumented());
 
-  std::unique_ptr<OpaqueExecutable> wrapped =
-      test_runner_as_hlo_runner().WrapExecutable(std::move(executable));
-  Literal input = LiteralUtil::CreateR0<int32_t>(21);
   ASSERT_OK_AND_ASSIGN(Literal result,
-                       test_runner_as_hlo_runner().ExecuteWithExecutable(
-                           wrapped.get(), {&input}));
+                       ExecuteScalarAdd(std::move(executable), 21));
   EXPECT_EQ(result, LiteralUtil::CreateR0<int32_t>(42));
 }
+
+class CpuAotMsanLoadTest : public CpuAotCompilerTest,
+                           public ::testing::WithParamInterface<int> {};
+
+TEST_P(CpuAotMsanLoadTest, RejectsIncompatibleMsanAotArtifactsOnLoad) {
+  if (llvm::Triple(kTargetTripleForHost).isRISCV()) {
+    GTEST_SKIP() << "MSan is not supported on riscv64.";
+  }
+
+  class DummyFunctionLibrary : public FunctionLibrary {
+   public:
+    absl::StatusOr<void*> ResolveFunction(TypeId, absl::string_view) final {
+      return absl::UnimplementedError("unused");
+    }
+  };
+
+  const int track_origins = GetParam();
+  ASSERT_OK_AND_ASSIGN(
+      std::string serialized,
+      CompileScalarAddAot(/*sanitize_memory=*/true, track_origins));
+
+  // Loading with a null FunctionLibrary (used by AOT codegen to inspect
+  // constants) must still succeed regardless of host MSan configuration.
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<CpuAotCompilationResult> metadata_only,
+      CpuAotCompilationResult::FromString(serialized, nullptr));
+  EXPECT_OK(std::move(*metadata_only).LoadExecutable());
+
+  // Also exercise CpuAotCompilationResult::LoadExecutable directly (bypassing
+  // CpuAotLoader, as XlaCompiledCpuFunctionThunks does).
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<CpuAotCompilationResult> direct,
+      CpuAotCompilationResult::FromString(
+          serialized, std::make_unique<DummyFunctionLibrary>()));
+
+  absl::StatusOr<std::unique_ptr<CompiledModule>> loaded =
+      backend().compiler()->LoadAotCompilationResult(serialized);
+  if (!IrCompiler::HostMsanEnabled()) {
+    EXPECT_THAT(loaded, StatusIs(absl::StatusCode::kFailedPrecondition,
+                                 HasSubstr("without MemorySanitizer")));
+    EXPECT_THAT(std::move(*direct).LoadExecutable(),
+                StatusIs(absl::StatusCode::kFailedPrecondition,
+                         HasSubstr("without MemorySanitizer")));
+    return;
+  }
+  if (IrCompiler::HostMsanTrackOrigins() == 0 && track_origins > 0) {
+    const std::string expected_substr =
+        absl::StrCat("msan_track_origins=", track_origins);
+    EXPECT_THAT(loaded, StatusIs(absl::StatusCode::kFailedPrecondition,
+                                 HasSubstr(expected_substr)));
+    EXPECT_THAT(std::move(*direct).LoadExecutable(),
+                StatusIs(absl::StatusCode::kFailedPrecondition,
+                         HasSubstr(expected_substr)));
+    return;
+  }
+
+  EXPECT_OK(std::move(*direct).LoadExecutable());
+
+  ASSERT_OK(loaded);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<Executable> executable,
+                       std::move(**loaded).LoadExecutable());
+  auto* cpu_executable = absl::down_cast<CpuExecutable*>(executable.get());
+  ASSERT_NE(cpu_executable->function_library(), nullptr);
+  EXPECT_TRUE(cpu_executable->function_library()->is_msan_instrumented());
+  ASSERT_TRUE(cpu_executable->sanitizer_options().has_value());
+  EXPECT_TRUE(cpu_executable->sanitizer_options()->msan_enabled());
+  EXPECT_EQ(cpu_executable->sanitizer_options()->msan_track_origins(),
+            track_origins);
+
+  ASSERT_OK_AND_ASSIGN(Literal result,
+                       ExecuteScalarAdd(std::move(executable), 21));
+  EXPECT_EQ(result, LiteralUtil::CreateR0<int32_t>(42));
+}
+
+INSTANTIATE_TEST_SUITE_P(MsanTrackOrigins, CpuAotMsanLoadTest,
+                         ::testing::Values(0, 1, 2),
+                         [](const ::testing::TestParamInfo<int>& info) {
+                           return absl::StrCat("TrackOrigins", info.param);
+                         });
 
 }  // namespace
 }  // namespace cpu

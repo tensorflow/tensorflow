@@ -23,6 +23,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
@@ -99,6 +100,22 @@ class CpuAotCompilationOptions : public AotCompilationOptions {
 };
 
 void StripPayloadFromLiteralProto(HloProto& proto);
+
+struct HostSanitizerOptions {
+  bool msan_enabled = false;
+  int msan_track_origins = 0;
+};
+
+// Validates that an AOT artifact's sanitizer options are compatible with the
+// host process. Returns InvalidArgumentError for negative msan_track_origins
+// values, and FailedPreconditionError if loading the artifact's object code
+// would fail to link or crash due to incompatible MSan settings.
+absl::Status ValidateSanitizerOptionsForHost(
+    const CompilationResultProto::SanitizerOptions& sanitizer_options);
+// Overload taking explicit host sanitizer settings for testing.
+absl::Status ValidateSanitizerOptionsForHost(
+    const CompilationResultProto::SanitizerOptions& sanitizer_options,
+    const HostSanitizerOptions& host_options);
 
 // This class represents the result of a CPU AOT compilation.
 class CpuAotCompilationResult : public CompiledModule {

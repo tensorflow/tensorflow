@@ -18,23 +18,29 @@ limitations under the License.
 #include "xla/service/cpu/cpu_aot_loader.h"
 
 #include <memory>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/status/status.h"
+#include "absl/status/status_macros.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/string_view.h"
 #include "xla/backends/cpu/runtime/function_library.h"
 #include "xla/backends/cpu/target_machine_options.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/parser/hlo_parser.h"
+#include "xla/service/cpu/cpu_aot_compilation_result.h"
 #include "xla/service/cpu/executable.pb.h"
 #include "xla/service/cpu/function_library_loader.h"
 
 namespace xla::cpu {
 namespace {
 
+using ::absl_testing::IsOk;
 using ::absl_testing::StatusIs;
 using ::testing::HasSubstr;
 
@@ -90,12 +96,11 @@ TEST(CpuAotLoaderTest, GetCompiledSymbolsFromProtoRejectsUnknownType) {
                        HasSubstr("Unknown function type id")));
 }
 
-TEST(CpuAotLoaderTest, LoadAotCompilationResultRejectsNullFunctionLibrary) {
-  ASSERT_OK_AND_ASSIGN(
+absl::StatusOr<CompilationResultProto> MakeMinimalAotResultProto() {
+  ABSL_ASSIGN_OR_RETURN(
       std::unique_ptr<HloModule> module,
       ParseAndReturnUnverifiedModule(
           "HloModule test\nENTRY main {\n  ROOT c = f32[] constant(0)\n}"));
-
   CompilationResultProto aot_result_proto;
   *aot_result_proto.mutable_hlo_module()->mutable_hlo_module() =
       module->ToProto();
@@ -103,6 +108,12 @@ TEST(CpuAotLoaderTest, LoadAotCompilationResultRejectsNullFunctionLibrary) {
       module->config().ToProto();
   *aot_result_proto.mutable_target_machine_options() =
       TargetMachineOptions().ToProto();
+  return aot_result_proto;
+}
+
+TEST(CpuAotLoaderTest, LoadAotCompilationResultRejectsNullFunctionLibrary) {
+  ASSERT_OK_AND_ASSIGN(CompilationResultProto aot_result_proto,
+                       MakeMinimalAotResultProto());
 
   EXPECT_THAT(
       CpuAotLoader::LoadAotCompilationResult(
@@ -112,6 +123,122 @@ TEST(CpuAotLoaderTest, LoadAotCompilationResultRejectsNullFunctionLibrary) {
             return nullptr;
           }),
       StatusIs(absl::StatusCode::kInternal, HasSubstr("null FunctionLibrary")));
+}
+
+struct SanitizerCompatCase {
+  std::string name;
+  bool artifact_msan;
+  int artifact_track_origins;
+  bool host_msan;
+  int host_track_origins;
+  absl::StatusCode expected_code;
+  std::string expected_substr;
+};
+
+class ValidateSanitizerOptionsForHostTest
+    : public ::testing::TestWithParam<SanitizerCompatCase> {};
+
+TEST_P(ValidateSanitizerOptionsForHostTest, ChecksCompatibility) {
+  const SanitizerCompatCase& tc = GetParam();
+  CompilationResultProto::SanitizerOptions opts;
+  opts.set_msan_enabled(tc.artifact_msan);
+  opts.set_msan_track_origins(tc.artifact_track_origins);
+  absl::Status status = ValidateSanitizerOptionsForHost(
+      opts, {.msan_enabled = tc.host_msan,
+             .msan_track_origins = tc.host_track_origins});
+  if (tc.expected_code == absl::StatusCode::kOk) {
+    EXPECT_THAT(status, IsOk());
+  } else {
+    EXPECT_THAT(status,
+                StatusIs(tc.expected_code, HasSubstr(tc.expected_substr)));
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    SanitizerCompatMatrix, ValidateSanitizerOptionsForHostTest,
+    ::testing::ValuesIn<SanitizerCompatCase>({
+        // Uninstrumented artifacts are compatible with all hosts.
+        {"UninstrumentedOnNonMsanHost", false, 0, false, 0,
+         absl::StatusCode::kOk, ""},
+        {"UninstrumentedOnMsanHost", false, 0, true, 0, absl::StatusCode::kOk,
+         ""},
+        {"UninstrumentedOnMsanOriginsHost", false, 0, true, 2,
+         absl::StatusCode::kOk, ""},
+        // Non-MSan host rejects MSan artifacts (including track_origins > 0).
+        {"Msan0OnNonMsanHost", true, 0, false, 0,
+         absl::StatusCode::kFailedPrecondition, "without MemorySanitizer"},
+        {"Msan2OnNonMsanHost", true, 2, false, 0,
+         absl::StatusCode::kFailedPrecondition, "without MemorySanitizer"},
+        {"TrackOriginsOnlyOnNonMsanHost", false, 1, false, 0,
+         absl::StatusCode::kFailedPrecondition, "without MemorySanitizer"},
+        // Plain MSan host (track_origins=0) accepts 0 and rejects > 0.
+        {"Msan0OnMsan0Host", true, 0, true, 0, absl::StatusCode::kOk, ""},
+        {"Msan1OnMsan0Host", true, 1, true, 0,
+         absl::StatusCode::kFailedPrecondition, "msan_track_origins=1"},
+        {"Msan2OnMsan0Host", true, 2, true, 0,
+         absl::StatusCode::kFailedPrecondition, "msan_track_origins=2"},
+        {"Msan3OnMsan0Host", true, 3, true, 0,
+         absl::StatusCode::kFailedPrecondition, "msan_track_origins=3"},
+        {"TrackOriginsOnlyOnMsan0Host", false, 1, true, 0,
+         absl::StatusCode::kFailedPrecondition, "msan_track_origins=1"},
+        // MSan host with origin tracking accepts any non-negative level.
+        {"Msan0OnMsan2Host", true, 0, true, 2, absl::StatusCode::kOk, ""},
+        {"Msan1OnMsan2Host", true, 1, true, 2, absl::StatusCode::kOk, ""},
+        {"TrackOriginsOnlyOnMsan2Host", false, 1, true, 2,
+         absl::StatusCode::kOk, ""},
+        {"Msan2OnMsan1Host", true, 2, true, 1, absl::StatusCode::kOk, ""},
+        {"Msan2OnMsan2Host", true, 2, true, 2, absl::StatusCode::kOk, ""},
+        // Values > 2 are accepted for forward compatibility.
+        {"Msan3OnMsan2Host", true, 3, true, 2, absl::StatusCode::kOk, ""},
+        // Negative track_origins is always invalid regardless of msan_enabled.
+        {"NegativeOriginsMsanOnMsan2Host", true, -1, true, 2,
+         absl::StatusCode::kInvalidArgument, "non-negative"},
+        {"NegativeOriginsUninstrumentedOnNonMsanHost", false, -1, false, 0,
+         absl::StatusCode::kInvalidArgument, "non-negative"},
+        {"NegativeOriginsUninstrumentedOnMsan0Host", false, -1, true, 0,
+         absl::StatusCode::kInvalidArgument, "non-negative"},
+    }),
+    [](const ::testing::TestParamInfo<SanitizerCompatCase>& info) {
+      return info.param.name;
+    });
+
+TEST(CpuAotLoaderTest, RejectsInvalidSanitizerOptionsBeforeLoadingFunctions) {
+  ASSERT_OK_AND_ASSIGN(CompilationResultProto aot_result_proto,
+                       MakeMinimalAotResultProto());
+  aot_result_proto.mutable_sanitizer_options()->set_msan_track_origins(-1);
+
+  bool loader_called = false;
+  EXPECT_THAT(
+      CpuAotLoader::LoadAotCompilationResult(
+          aot_result_proto,
+          [&](const CompilationResultProto&)
+              -> absl::StatusOr<std::unique_ptr<FunctionLibrary>> {
+            loader_called = true;
+            return nullptr;
+          }),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("non-negative")));
+  EXPECT_FALSE(loader_called);
+}
+
+TEST(CpuAotLoaderTest, LoadExecutableRejectsInvalidSanitizerOptionsDirectly) {
+  class DummyFunctionLibrary : public FunctionLibrary {
+   public:
+    absl::StatusOr<void*> ResolveFunction(TypeId, absl::string_view) final {
+      return absl::UnimplementedError("unused");
+    }
+  };
+
+  ASSERT_OK_AND_ASSIGN(CompilationResultProto aot_result_proto,
+                       MakeMinimalAotResultProto());
+  aot_result_proto.mutable_sanitizer_options()->set_msan_track_origins(-1);
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<CpuAotCompilationResult> result,
+      CpuAotCompilationResult::FromProto(
+          aot_result_proto, std::make_unique<DummyFunctionLibrary>()));
+  EXPECT_THAT(
+      std::move(*result).LoadExecutable(),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("non-negative")));
 }
 
 }  // namespace
