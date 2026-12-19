@@ -71,14 +71,14 @@ class CheckNumericsGpuTest(test.TestCase):
     size = 2**20 + 3
     for dtype in [np.float16, np.float32, np.float64]:
       x = np.ones(size, dtype=dtype)
-      with self.subTest(dtype=dtype, case="finite"), test_util.use_gpu():
+      with self.subTest(dtype=dtype, case="finite"), test_util.force_gpu():
         self.assertAllEqual(x, self.evaluate(array_ops.check_numerics(x, "v1")))
         self.assertAllEqual(x,
                             self.evaluate(array_ops.check_numerics_v2(x, "v2")))
 
       x = np.ones(size, dtype=dtype)
       x[size - 1] = np.nan
-      with self.subTest(dtype=dtype, case="nan"), test_util.use_gpu():
+      with self.subTest(dtype=dtype, case="nan"), test_util.force_gpu():
         with self.assertRaisesRegex(errors.InvalidArgumentError,
                                     "v1 : Tensor had NaN values"):
           self.evaluate(array_ops.check_numerics(x, "v1"))
@@ -90,7 +90,7 @@ class CheckNumericsGpuTest(test.TestCase):
       x[8191] = -np.inf
       x[size // 2] = np.inf
       x[size - 1] = np.nan
-      with self.subTest(dtype=dtype, case="all"), test_util.use_gpu():
+      with self.subTest(dtype=dtype, case="all"), test_util.force_gpu():
         with self.assertRaisesRegex(errors.InvalidArgumentError,
                                     "v1 : Tensor had Inf and NaN values"):
           self.evaluate(array_ops.check_numerics(x, "v1"))
@@ -105,7 +105,7 @@ class CheckNumericsGpuTest(test.TestCase):
     for dtype in [np.float16, np.float32, np.float64]:
       for size in (0, 1):
         x = np.ones(size, dtype=dtype)
-        with self.subTest(dtype=dtype, size=size), test_util.use_gpu():
+        with self.subTest(dtype=dtype, size=size), test_util.force_gpu():
           self.assertAllEqual(x,
                               self.evaluate(array_ops.check_numerics(x, "v1")))
           self.assertAllEqual(
@@ -113,7 +113,7 @@ class CheckNumericsGpuTest(test.TestCase):
 
       for value, v2_name in ((-np.inf, "-Inf"), (np.inf, r"\+Inf")):
         x = np.array([value], dtype=dtype)
-        with self.subTest(dtype=dtype, value=value), test_util.use_gpu():
+        with self.subTest(dtype=dtype, value=value), test_util.force_gpu():
           with self.assertRaisesRegex(errors.InvalidArgumentError,
                                       "v1 : Tensor had Inf values"):
             self.evaluate(array_ops.check_numerics(x, "v1"))
