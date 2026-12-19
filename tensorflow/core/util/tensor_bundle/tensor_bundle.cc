@@ -16,11 +16,13 @@ limitations under the License.
 #include "tensorflow/core/util/tensor_bundle/tensor_bundle.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <utility>
 
 #include "absl/base/call_once.h"
@@ -1015,10 +1017,17 @@ absl::Status BundleReader::GetValue(const BundleEntryProto& entry,
   const TensorShape stored_shape(entry.shape());
   TF_RETURN_IF_ERROR(ValidateVariableLengthEntrySize(
       entry, stored_shape.num_elements(), key()));
+  if (entry.offset() < 0 ||
+      entry.offset() > (std::numeric_limits<int64_t>::max)() - entry.size()) {
+    return absl::DataLossError(
+        absl::StrCat("Invalid offset in bundle entry: key ", key(), "; offset ",
+                     entry.offset(), "; size ", entry.size()));
+  }
 
+  std::optional<Tensor> owned_ret;
   Tensor* ret = val;
   if (val->NumElements() == 0) {
-    ret = new Tensor(entry.dtype(), stored_shape);
+    ret = &owned_ret.emplace(entry.dtype(), stored_shape);
   } else if (val->NumElements() != stored_shape.num_elements()) {
     return absl::DataLossError(
         absl::StrCat("Invalid element count in bundle entry: key ", key(),
@@ -1051,25 +1060,30 @@ absl::Status BundleReader::GetValue(const BundleEntryProto& entry,
 
   if (DataTypeCanUseMemcpy(entry.dtype())) {
     char* backing_buffer = const_cast<char*>((ret->tensor_data().data()));
-    size_t unused_bytes_read;
+    auto short_read_error = [&entry, this](size_t actual, int64_t expected) {
+      return absl::DataLossError(absl::StrCat(
+          "Read ", actual, " bytes instead of ", expected,
+          " for tensor in shard ", entry.shard_id(), " of ", prefix_));
+    };
     if (entry.size() > kBufferSize || enable_multi_threading_for_testing_) {
-      absl::string_view sp;
       if (!enable_multi_threading_for_testing_ &&
           entry.size() < kLargeTensorThreshold) {
+        absl::string_view sp;
         TF_RETURN_IF_ERROR(buffered_file->file()->Read(
             entry.offset(), sp, absl::MakeSpan(backing_buffer, entry.size())));
+        if (sp.size() != static_cast<size_t>(entry.size())) {
+          return short_read_error(sp.size(), entry.size());
+        }
         if (sp.data() != backing_buffer) {
           memmove(backing_buffer, sp.data(), entry.size());
         }
-      } else {
+      } else if (entry.size() > 0) {
         int64_t section_size = kMinSectionSize;
-        int64_t thread_pool_size =
-            (entry.size() + kMinSectionSize - 1) / kMinSectionSize;
+        int64_t thread_pool_size = 1 + (entry.size() - 1) / kMinSectionSize;
         if (thread_pool_size > kMaxFileReadThreads ||
             enable_multi_threading_for_testing_) {
-          thread_pool_size = kMaxFileReadThreads;
-          section_size =
-              (entry.size() + kMaxFileReadThreads - 1) / kMaxFileReadThreads;
+          section_size = 1 + (entry.size() - 1) / kMaxFileReadThreads;
+          thread_pool_size = 1 + (entry.size() - 1) / section_size;
         }
 
         std::vector<absl::Status> statuses(thread_pool_size);
@@ -1078,9 +1092,8 @@ absl::Status BundleReader::GetValue(const BundleEntryProto& entry,
 
         for (int i = 0; i < thread_pool_size; ++i) {
           reader_pool->Schedule([&, i]() {
-            int64_t offset = i * section_size;
-            int64_t size = i == thread_pool_size - 1 ? entry.size() - offset
-                                                     : section_size;
+            const int64_t offset = static_cast<int64_t>(i) * section_size;
+            const int64_t size = std::min(section_size, entry.size() - offset);
             std::unique_ptr<RandomAccessFile> section_reader = nullptr;
             absl::string_view sp;
             if (auto file_status = env_->NewRandomAccessFile(
@@ -1095,10 +1108,17 @@ absl::Status BundleReader::GetValue(const BundleEntryProto& entry,
             auto status = section_reader->Read(
                 entry.offset() + offset, sp,
                 absl::MakeSpan(backing_buffer_current_pos, size));
+            if (!status.ok()) {
+              statuses[i] = std::move(status);
+              return;
+            }
+            if (sp.size() != static_cast<size_t>(size)) {
+              statuses[i] = short_read_error(sp.size(), size);
+              return;
+            }
             if (sp.data() != backing_buffer_current_pos) {
               memmove(backing_buffer_current_pos, sp.data(), size);
             }
-            statuses[i] = std::move(status);
           });
         }
         reader_pool = nullptr;  // Wait for reads to finish
@@ -1108,8 +1128,12 @@ absl::Status BundleReader::GetValue(const BundleEntryProto& entry,
         }
       }
     } else {
-      TF_RETURN_IF_ERROR(buffered_file->ReadNBytes(entry.size(), backing_buffer,
-                                                   &unused_bytes_read));
+      size_t bytes_read = 0;
+      TF_RETURN_IF_ERROR(
+          buffered_file->ReadNBytes(entry.size(), backing_buffer, &bytes_read));
+      if (bytes_read != static_cast<size_t>(entry.size())) {
+        return short_read_error(bytes_read, entry.size());
+      }
     }
     // Note that we compute the checksum *before* byte-swapping. The checksum
     // should be on the bytes in the order they appear in the file.
@@ -1144,8 +1168,9 @@ absl::Status BundleReader::GetValue(const BundleEntryProto& entry,
         " vs. calculated on the restored bytes ", actual_crc32c));
   }
 
-  *val = *ret;
-  if (ret != val) delete ret;
+  if (owned_ret.has_value()) {
+    *val = std::move(*owned_ret);
+  }
   return absl::OkStatus();
 }
 
