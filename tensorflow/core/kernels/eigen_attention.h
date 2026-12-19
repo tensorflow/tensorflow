@@ -52,6 +52,25 @@ enum ExtractGlimpsesNoiseMode {
 namespace {
 
 template <typename Index>
+EIGEN_DEVICE_FUNC Index ClampGlimpseOffset(float coord, Index input_dim,
+                                           Index glimpse_dim) {
+  if (input_dim <= 0 || glimpse_dim <= 0) {
+    return input_dim > 0 ? input_dim : Index{0};
+  }
+  const double coord_d = static_cast<double>(coord);
+  const double min_offset = -static_cast<double>(glimpse_dim);
+  const double max_offset = static_cast<double>(input_dim);
+  // Treat NaN and out-of-range offsets as completely non-overlapping.
+  if (!(coord_d > min_offset)) {
+    return -glimpse_dim;
+  }
+  if (coord_d >= max_offset) {
+    return input_dim;
+  }
+  return static_cast<Index>(coord_d);
+}
+
+template <typename Index>
 struct GlimpseExtractionOp {
   GlimpseExtractionOp(const Index width, const Index height,
                       const std::vector<IndexPair<float> >& offsets,
@@ -141,8 +160,8 @@ struct GlimpseExtractionOp {
         }
       }
 
-      const Index offset_x = (Index)x;
-      const Index offset_y = (Index)y;
+      const Index offset_x = ClampGlimpseOffset(x, input_width, width_);
+      const Index offset_y = ClampGlimpseOffset(y, input_height, height_);
       Index glimpse_width = width_;
       Index glimpse_height = height_;
       bool partial_overlap = false;
@@ -156,7 +175,7 @@ struct GlimpseExtractionOp {
         slice_extent[1] = glimpse_width;
         base_offset[1] = width_ - glimpse_width;
         partial_overlap = true;
-      } else if (offset_x + width_ >= input_width) {
+      } else if (offset_x >= input_width - width_) {
         glimpse_width = (std::max<Index>)(0, input_width - offset_x);
         slice_extent[1] = glimpse_width;
         partial_overlap = true;
@@ -167,7 +186,7 @@ struct GlimpseExtractionOp {
         slice_extent[2] = glimpse_height;
         base_offset[2] = height_ - glimpse_height;
         partial_overlap = true;
-      } else if (offset_y + height_ >= input_height) {
+      } else if (offset_y >= input_height - height_) {
         glimpse_height = (std::max<Index>)(0, input_height - offset_y);
         slice_extent[2] = glimpse_height;
         partial_overlap = true;
