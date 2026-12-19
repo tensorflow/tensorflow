@@ -84,6 +84,7 @@ xla_cc_test(
         "//xla/hlo/parser:hlo_parser",
         "//xla/mlir/utils:error_util",
         "//xla/mlir_hlo",
+        "//xla/service:hlo_proto_cc",
         "//xla/service:hlo_verifier",
         "//xla/service/spmd/shardy:constants",
         "//xla/service/spmd/shardy:utils",
