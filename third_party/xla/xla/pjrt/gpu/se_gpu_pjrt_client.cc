@@ -2410,10 +2410,18 @@ std::unique_ptr<PjRtClient> MakeStreamExecutorGpuClient(
       raw_client->GetHostMemoryAllocator() != nullptr) {
     throttler_options.emplace();
   }
-  auto result = std::make_unique<CommonPjRtClient>(
-      tsl::Fingerprint64(platform_name), platform_name, platform_version,
-      process_index, std::move(topology), std::move(raw_client),
-      std::move(kv_store), std::move(attrs), throttler_options);
+  PjRtPlatformId platform_id = tsl::Fingerprint64(platform_name);
+  auto result = std::make_unique<CommonPjRtClient>(CommonPjRtClientArgs{
+      .platform_id = platform_id,
+      .platform_name = std::move(platform_name),
+      .platform_version = std::move(platform_version),
+      .process_index = process_index,
+      .topology = std::move(topology),
+      .raw_client = std::move(raw_client),
+      .kv_store = std::move(kv_store),
+      .plugin_attributes = std::move(attrs),
+      .throttler_options = std::move(throttler_options),
+  });
   std::vector<std::unique_ptr<PjRtDevice>> devices_copy;
   devices_copy.reserve(devices.size());
   std::vector<std::unique_ptr<PjRtMemorySpace>> memory_spaces;

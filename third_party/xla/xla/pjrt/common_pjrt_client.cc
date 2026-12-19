@@ -7519,25 +7519,17 @@ class CApiHostMemoryAllocator final : public HostMemoryAllocator {
 
 }  // namespace
 
-CommonPjRtClient::CommonPjRtClient(
-    PjRtPlatformId platform_id, std::string platform_name,
-    std::string platform_version, int process_index,
-    std::shared_ptr<const xla::PjRtTopologyDescription> topology,
-    PjRtRawClientRef absl_nonnull raw_client,
-    std::shared_ptr<KeyValueStoreInterface> kv_store,
-    std::optional<PjRtPluginAttributes> plugin_attributes,
-    std::optional<LinearizeThrottler::Options> throttler_options,
-    std::optional<TiledLinearizer::ParallelismOptions> tiled_linearizer_options)
+CommonPjRtClient::CommonPjRtClient(CommonPjRtClientArgs args)
     : PjRtClient(std::make_unique<CommonHostMemoryForDeviceManager>(this)),
-      tiled_linearizer_options_(std::move(tiled_linearizer_options)),
-      platform_id_(platform_id),
-      platform_name_(std::move(platform_name)),
-      platform_version_(std::move(platform_version)),
-      topology_(std::move(topology)),
-      process_index_(process_index),
-      plugin_attributes_(std::move(plugin_attributes)),
-      kv_store_(std::move(kv_store)),
-      raw_client_(std::move(raw_client)),
+      tiled_linearizer_options_(std::move(args.tiled_linearizer_options)),
+      platform_id_(args.platform_id),
+      platform_name_(std::move(args.platform_name)),
+      platform_version_(std::move(args.platform_version)),
+      topology_(std::move(args.topology)),
+      process_index_(args.process_index),
+      plugin_attributes_(std::move(args.plugin_attributes)),
+      kv_store_(std::move(args.kv_store)),
+      raw_client_(std::move(args.raw_client)),
       owned_async_work_runner_(MaybeWrapAsyncWorkRunner(raw_client_.get())),
       async_work_runner_(
           owned_async_work_runner_ != nullptr
@@ -7559,9 +7551,9 @@ CommonPjRtClient::CommonPjRtClient(
       host_memory_allocator_ = owned_host_memory_allocator_.get();
     }
   }
-  if (throttler_options.has_value()) {
+  if (args.throttler_options.has_value()) {
     linearize_throttler_ = std::make_unique<LinearizeThrottler>(
-        host_memory_allocator_, async_work_runner(), *throttler_options);
+        host_memory_allocator_, async_work_runner(), *args.throttler_options);
   }
   auto set_bool_attr_from_plugin_attrs = [&](absl::string_view key, bool& out) {
     if (!plugin_attributes_) {

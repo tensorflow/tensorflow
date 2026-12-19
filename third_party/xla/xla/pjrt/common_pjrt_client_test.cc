@@ -1212,15 +1212,19 @@ std::unique_ptr<CommonPjRtClient> MakeClientWithHostAllocator(
   raw_client->vtable = &kVtable;
   raw_client->allocator = allocator;
   PJRT_RawClient* c_raw_client = raw_client.release();
-  return std::make_unique<CommonPjRtClient>(
-      /*platform_id=*/0, /*platform_name=*/"test", /*platform_version=*/"0",
-      /*process_index=*/0,
-      std::make_shared<CpuTopologyDescription>(
+  return std::make_unique<CommonPjRtClient>(CommonPjRtClientArgs{
+      .platform_id = 0,
+      .platform_name = "test",
+      .platform_version = "0",
+      .process_index = 0,
+      .topology = std::make_shared<CpuTopologyDescription>(
           /*platform_id=*/0, /*platform_name=*/"test",
           /*platform_version=*/"0",
           CpuTopology(/*cpu_devices=*/{}, cpu::TargetMachineOptions())),
-      PjRtRawClientRef(static_cast<PjRtRawClientInterface*>(c_raw_client)),
-      /*kv_store=*/nullptr);
+      .raw_client =
+          PjRtRawClientRef(static_cast<PjRtRawClientInterface*>(c_raw_client)),
+      .kv_store = nullptr,
+  });
 }
 
 TEST(CommonPjRtClientTest,

@@ -573,11 +573,16 @@ PjRtPluginAttributes GetDefaultCpuPluginAttributes() {
 std::unique_ptr<CommonPjRtClient> CreatePjRtCpuClient(
     std::unique_ptr<PjRtCpuRawClient> raw_client,
     std::shared_ptr<const CpuTopologyDescription> topology, int process_id) {
-  auto client = std::make_unique<CommonPjRtClient>(
-      xla::CpuPlatformId(), std::string(xla::CpuPlatformName()),
-      std::string(xla::CpuPlatformVersion()), process_id, topology,
-      std::move(raw_client), /*kv_store=*/nullptr,
-      GetDefaultCpuPluginAttributes());
+  auto client = std::make_unique<CommonPjRtClient>(CommonPjRtClientArgs{
+      .platform_id = xla::CpuPlatformId(),
+      .platform_name = std::string(xla::CpuPlatformName()),
+      .platform_version = std::string(xla::CpuPlatformVersion()),
+      .process_index = process_id,
+      .topology = topology,
+      .raw_client = std::move(raw_client),
+      .kv_store = nullptr,
+      .plugin_attributes = GetDefaultCpuPluginAttributes(),
+  });
 
   std::vector<std::unique_ptr<PjRtDevice>> generic_devices;
   generic_devices.reserve(topology->cpu_topology().number_of_devices());
