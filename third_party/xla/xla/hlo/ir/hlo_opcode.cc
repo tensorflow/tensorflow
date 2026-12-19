@@ -103,6 +103,7 @@ CallContext GetInstructionCallContext(HloOpcode opcode) {
     case HloOpcode::kSort:
     case HloOpcode::kFusion:
     case HloOpcode::kCustomCall:
+    case HloOpcode::kConvolution:
       return CallContext::kEmbedded;
     default:
       return CallContext::kNone;

@@ -10217,6 +10217,25 @@ ENTRY main {
   EXPECT_EQ(static_cast<const uint8_t*>(result.untyped_data())[0], 1);
 }
 
+TEST_F(HloEvaluatorTest, BlockQuantizedConvolutionReturnsUnimplemented) {
+  constexpr absl::string_view kHlo = R"(
+HloModule block_quant_eval
+%scale_fn (amax: bf16[]) -> bf16[] {
+  ROOT %amax = bf16[] parameter(0)
+}
+ENTRY %main {
+  %lhs = bf16[2,16] constant({...})
+  %rhs = f8e4m3fn[16,2] constant({...})
+  ROOT %conv = f32[2,2] convolution(%lhs, %rhs),
+    dim_labels=bf_io->bf,
+    block_scaling_config={lhs={block_sizes=1x16 quantization_config={scales_type=f8e8m0fnu values_type=f8e4m3fn scale_fn=%scale_fn}}}
+})";
+  ASSERT_OK_AND_ASSIGN(m_, ParseAndReturnVerifiedModule(kHlo));
+  EXPECT_THAT(Evaluate(),
+              absl_testing::StatusIs(absl::StatusCode::kUnimplemented,
+                                     ::testing::HasSubstr("block scaled")));
+}
+
 //===----------------------------------------------------------------------===//
 // Perfrormance benchmarks below.
 //===----------------------------------------------------------------------===//

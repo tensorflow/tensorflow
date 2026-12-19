@@ -2142,7 +2142,9 @@ class HloConvolutionInstruction : public HloInstruction {
       const PrecisionConfig& precision_config,
       const SparsityConfig& sparsity_config,
       const BlockScalingConfig& block_scaling_config,
-      ConvolutionKind convolution_kind = CONVOLUTION_KIND_UNSET);
+      ConvolutionKind convolution_kind = CONVOLUTION_KIND_UNSET,
+      absl::Span<HloComputation* const> called_computations = {});
+  ~HloConvolutionInstruction() override { ClearCalledComputations(); }
   const Window& window() const override { return window_; }
   void set_window(const Window& window) override { window_ = window; }
   const ConvolutionDimensionNumbers& convolution_dimension_numbers() const {

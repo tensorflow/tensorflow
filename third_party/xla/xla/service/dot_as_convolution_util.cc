@@ -21,7 +21,9 @@ limitations under the License.
 #include <vector>
 
 #include "absl/status/status_macros.h"
+#include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/service/shape_inference.h"
 #include "xla/status_macros.h"
@@ -195,7 +197,9 @@ CreateShardedConvForDotGeneralConvolution(
       /*feature_group_count=*/conv.feature_group_count(),
       /*batch_group_count=*/conv.batch_group_count(), window, conv_dnums,
       conv.precision_config(), conv.sparsity_config(),
-      conv.block_scaling_config());
+      conv.block_scaling_config(),
+      Cast<HloConvolutionInstruction>(&conv)->convolution_kind(),
+      conv.called_computations());
 }
 
 DotConvolutionDimsInfo ParseDotGeneralFromDot(const HloInstruction* dot) {

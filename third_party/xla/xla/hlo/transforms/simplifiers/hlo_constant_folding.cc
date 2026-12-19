@@ -40,6 +40,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/pass/hlo_pass_registry.h"
+#include "xla/hlo/utils/hlo_query.h"
 #include "xla/layout.h"
 #include "xla/layout_util.h"
 #include "xla/literal.h"
@@ -301,6 +302,12 @@ bool IsFoldable(
       }
       if (!CanFoldTiledBitcast(instruction->operand(0)->shape(),
                                instruction->shape())) {
+        return false;
+      }
+      break;
+    }
+    case HloOpcode::kConvolution: {
+      if (hlo_query::IsScaledConvolution(*instruction)) {
         return false;
       }
       break;

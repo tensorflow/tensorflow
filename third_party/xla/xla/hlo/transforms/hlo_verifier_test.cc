@@ -1407,6 +1407,315 @@ ENTRY entry_computation {
   EXPECT_OK(verifier().Run(module.get()).status());
 }
 
+TEST_F(HloVerifierTest, ConvBlockQuantizationConfigValid) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnUnverifiedModule(R"(
+HloModule module
+%scale_fn (amax: bf16[]) -> bf16[] {
+  ROOT %amax = bf16[] parameter(0)
+}
+ENTRY entry_computation {
+  lhs = bf16[64,256] parameter(0)
+  rhs = f8e4m3fn[256,64] parameter(1)
+  ROOT conv = f32[64,64] convolution(lhs, rhs),
+    dim_labels=bf_io->bf,
+    block_scaling_config={lhs={strides=0x128 steps=0x8 block_sizes=1x16 quantization_config={scales_type=f8e8m0fnu values_type=f8e4m3fn scale_fn=%scale_fn}}}
+})"));
+  EXPECT_OK(verifier().Run(module.get()).status());
+}
+
+TEST_F(HloVerifierTest, ConvBlockQuantizationConfigValidF32ScaleFn) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnUnverifiedModule(R"(
+HloModule module
+%scale_fn (amax: bf16[]) -> f32[] {
+  %amax = bf16[] parameter(0)
+  ROOT %amax_f32 = f32[] convert(%amax)
+}
+ENTRY entry_computation {
+  lhs = bf16[64,256] parameter(0)
+  rhs = f8e4m3fn[256,64] parameter(1)
+  ROOT conv = f32[64,64] convolution(lhs, rhs),
+    dim_labels=bf_io->bf,
+    block_scaling_config={lhs={block_sizes=1x256 quantization_config={scales_type=f32 values_type=f8e4m3fn scale_fn=%scale_fn}}}
+})"));
+  EXPECT_OK(verifier().Run(module.get()).status());
+}
+
+TEST_F(HloVerifierTest, ConvBlockQuantizationConfigRejectsScaleIdx) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnUnverifiedModule(R"(
+HloModule module
+%scale_fn (amax: bf16[]) -> bf16[] {
+  ROOT %amax = bf16[] parameter(0)
+}
+ENTRY entry_computation {
+  lhs = bf16[64,256] parameter(0)
+  rhs = f8e4m3fn[256,64] parameter(1)
+  scale = f8e8m0fnu[64,16] parameter(2)
+  ROOT conv = f32[64,64] convolution(lhs, rhs, scale),
+    dim_labels=bf_io->bf,
+    block_scaling_config={lhs={scale_idx=2 strides=0x128 steps=0x8 block_sizes=1x16 quantization_config={scales_type=f8e8m0fnu values_type=f8e4m3fn scale_fn=%scale_fn}}}
+})"));
+  EXPECT_THAT(verifier().Run(module.get()).status(),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("scale_idx for lhs must not be set")));
+}
+
+TEST_F(HloVerifierTest, ConvBlockQuantizationConfigMissingScaleFn) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnUnverifiedModule(R"(
+HloModule module
+ENTRY entry_computation {
+  lhs = bf16[64,256] parameter(0)
+  rhs = f8e4m3fn[256,64] parameter(1)
+  ROOT conv = f32[64,64] convolution(lhs, rhs),
+    dim_labels=bf_io->bf,
+    block_scaling_config={lhs={strides=0x128 steps=0x8 block_sizes=1x16 quantization_config={scales_type=f8e8m0fnu values_type=f8e4m3fn}}}
+})"));
+  EXPECT_THAT(verifier().Run(module.get()).status(),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("requires scale_fn")));
+}
+
+TEST_F(HloVerifierTest, ConvBlockQuantizationConfigTwoSidedMissingOneScaleFn) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnUnverifiedModule(R"(
+HloModule module
+%scale_fn (amax: bf16[]) -> bf16[] {
+  ROOT %amax = bf16[] parameter(0)
+}
+ENTRY entry_computation {
+  lhs = bf16[64,256] parameter(0)
+  rhs = bf16[256,64] parameter(1)
+  ROOT conv = f32[64,64] convolution(lhs, rhs),
+    dim_labels=bf_io->bf,
+    block_scaling_config={lhs={block_sizes=1x256 quantization_config={scales_type=f8e8m0fnu values_type=f8e4m3fn scale_fn=%scale_fn}} rhs={block_sizes=256x1 quantization_config={scales_type=f8e8m0fnu values_type=f8e4m3fn}}}
+})"));
+  EXPECT_THAT(verifier().Run(module.get()).status(),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("requires scale_fn")));
+}
+
+TEST_F(HloVerifierTest, ConvBlockQuantizationConfigRejectsZeroIdx) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnUnverifiedModule(R"(
+HloModule module
+%scale_fn (amax: bf16[]) -> bf16[] {
+  ROOT %amax = bf16[] parameter(0)
+}
+ENTRY entry_computation {
+  lhs = bf16[64,256] parameter(0)
+  rhs = f8e4m3fn[256,64] parameter(1)
+  zero = bf16[64,1] parameter(2)
+  ROOT conv = f32[64,64] convolution(lhs, rhs, zero),
+    dim_labels=bf_io->bf,
+    block_scaling_config={lhs={zero_idx=2 block_sizes=1x256 quantization_config={scales_type=f8e8m0fnu values_type=f8e4m3fn scale_fn=%scale_fn}}}
+})"));
+  EXPECT_THAT(verifier().Run(module.get()).status(),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("zero_idx for lhs is not supported")));
+}
+
+TEST_F(HloVerifierTest, ConvBlockQuantizationConfigRejectsInvalidBlockSizes) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnUnverifiedModule(R"(
+HloModule module
+%scale_fn (amax: bf16[]) -> bf16[] {
+  ROOT %amax = bf16[] parameter(0)
+}
+ENTRY entry_computation {
+  lhs = bf16[64,256] parameter(0)
+  rhs = f8e4m3fn[256,64] parameter(1)
+  ROOT conv = f32[64,64] convolution(lhs, rhs),
+    dim_labels=bf_io->bf,
+    block_scaling_config={lhs={block_sizes=1x100 quantization_config={scales_type=f8e8m0fnu values_type=f8e4m3fn scale_fn=%scale_fn}}}
+})"));
+  EXPECT_THAT(
+      verifier().Run(module.get()).status(),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("evenly divide")));
+}
+
+TEST_F(HloVerifierTest, ConvBlockQuantizationConfigRejectsNonArrayTypes) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnUnverifiedModule(R"(
+HloModule module
+%scale_fn (amax: bf16[]) -> bf16[] {
+  ROOT %amax = bf16[] parameter(0)
+}
+ENTRY entry_computation {
+  lhs = bf16[64,256] parameter(0)
+  rhs = f8e4m3fn[256,64] parameter(1)
+  ROOT conv = f32[64,64] convolution(lhs, rhs),
+    dim_labels=bf_io->bf,
+    block_scaling_config={lhs={block_sizes=1x256 quantization_config={scales_type=token values_type=f8e4m3fn scale_fn=%scale_fn}}}
+})"));
+  EXPECT_THAT(verifier().Run(module.get()).status(),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("valid array scales_type and values_type")));
+}
+
+TEST_F(HloVerifierTest,
+       ConvBlockQuantizationConfigRejectsUnreferencedCalledComputation) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnUnverifiedModule(R"(
+HloModule module
+%scale_fn (amax: bf16[]) -> bf16[] {
+  ROOT %amax = bf16[] parameter(0)
+}
+%extra_fn (amax: bf16[]) -> bf16[] {
+  %amax = bf16[] parameter(0)
+  %two = bf16[] constant(2.0)
+  ROOT %out = bf16[] multiply(%amax, %two)
+}
+ENTRY entry_computation {
+  lhs = bf16[64,256] parameter(0)
+  rhs = bf16[256,64] parameter(1)
+  ROOT conv = f32[64,64] convolution(lhs, rhs),
+    dim_labels=bf_io->bf,
+    block_scaling_config={lhs={block_sizes=1x256 quantization_config={scales_type=f8e8m0fnu values_type=f8e4m3fn scale_fn=%scale_fn}} rhs={block_sizes=256x1 quantization_config={scales_type=f8e8m0fnu values_type=f8e4m3fn scale_fn=%extra_fn}}}
+})"));
+  HloInstruction* conv = module->entry_computation()->root_instruction();
+  BlockScalingConfig scaling_config = conv->block_scaling_config();
+  scaling_config.clear_rhs();
+  conv->set_block_scaling_config(scaling_config);
+  EXPECT_THAT(verifier().Run(module.get()).status(),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("called_computations on convolution to be "
+                                 "referenced by quantization_config")));
+}
+
+TEST_F(HloVerifierTest, DotBlockQuantizationConfigRejected) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnUnverifiedModule(R"(
+HloModule module
+ENTRY entry_computation {
+  lhs = bf16[64,256] parameter(0)
+  rhs = f8e4m3fn[256,64] parameter(1)
+  ROOT dot = f32[64,64] dot(lhs, rhs),
+    lhs_contracting_dims={1}, rhs_contracting_dims={0}
+})"));
+  HloInstruction* dot = module->entry_computation()->root_instruction();
+  BlockScalingConfig config;
+  config.mutable_lhs()->add_block_sizes(1);
+  config.mutable_lhs()->add_block_sizes(256);
+  config.mutable_lhs()->mutable_quantization_config()->set_scales_type(
+      F8E8M0FNU);
+  config.mutable_lhs()->mutable_quantization_config()->set_values_type(
+      F8E4M3FN);
+  config.mutable_lhs()->mutable_quantization_config()->set_computation_idx(0);
+  dot->set_block_scaling_config(config);
+  EXPECT_THAT(verifier().Run(module.get()).status(),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("only supported on convolution")));
+}
+
+TEST_F(HloVerifierTest,
+       ConvBlockQuantizationConfigF32ScaleFnWrongReturnMentionsF32) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnUnverifiedModule(R"(
+HloModule module
+%scale_fn (amax: bf16[]) -> f16[] {
+  %amax = bf16[] parameter(0)
+  ROOT %out = f16[] convert(%amax)
+}
+ENTRY entry_computation {
+  lhs = bf16[64,256] parameter(0)
+  rhs = f8e4m3fn[256,64] parameter(1)
+  ROOT conv = f32[64,64] convolution(lhs, rhs),
+    dim_labels=bf_io->bf,
+    block_scaling_config={lhs={block_sizes=1x256 quantization_config={scales_type=f32 values_type=f8e4m3fn scale_fn=%scale_fn}}}
+})"));
+  EXPECT_THAT(verifier().Run(module.get()).status(),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("bf16[] or f32[] scalar")));
+}
+
+TEST_F(HloVerifierTest, ConvBlockScalingMissingScaleIdxAndQuantizationConfig) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnUnverifiedModule(R"(
+HloModule module
+ENTRY entry_computation {
+  lhs = bf16[64,256] parameter(0)
+  rhs = f8e4m3fn[256,64] parameter(1)
+  ROOT conv = f32[64,64] convolution(lhs, rhs),
+    dim_labels=bf_io->bf,
+    block_scaling_config={lhs={block_sizes=1x256}}
+})"));
+  EXPECT_THAT(verifier().Run(module.get()).status(),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("requires scale_idx or quantization_config")));
+}
+
+TEST_F(HloVerifierTest,
+       ConvBlockQuantizationConfigRejectsDynamicDimWithBlockSizeGt1) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnUnverifiedModule(R"(
+HloModule module
+%scale_fn (amax: bf16[]) -> bf16[] {
+  ROOT %amax = bf16[] parameter(0)
+}
+ENTRY entry_computation {
+  lhs = bf16[64,<=256] parameter(0)
+  rhs = f8e4m3fn[256,64] parameter(1)
+  ROOT conv = f32[64,64] convolution(lhs, rhs),
+    dim_labels=bf_io->bf,
+    block_scaling_config={lhs={block_sizes=1x256 quantization_config={scales_type=f8e8m0fnu values_type=f8e4m3fn scale_fn=%scale_fn}}}
+})"));
+  EXPECT_THAT(verifier().Run(module.get()).status(),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("static when > 1")));
+}
+
+TEST_F(HloVerifierTest, ConvBlockQuantizationConfigThreadNameMismatch) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnUnverifiedModule(R"(
+HloModule module
+%scale_fn (amax: bf16[]) -> bf16[] {
+  ROOT %amax = bf16[] parameter(0)
+}, execution_thread="host"
+ENTRY entry_computation {
+  lhs = bf16[64,256] parameter(0)
+  rhs = f8e4m3fn[256,64] parameter(1)
+  ROOT conv = f32[64,64] convolution(lhs, rhs),
+    dim_labels=bf_io->bf,
+    block_scaling_config={lhs={block_sizes=1x256 quantization_config={scales_type=f8e8m0fnu values_type=f8e4m3fn scale_fn=%scale_fn}}}
+})"));
+  HloVerifierOpts opts;
+  opts.verify_call_nested_computation_thread_name = true;
+  HloVerifier thread_verifier(std::move(opts));
+  EXPECT_THAT(thread_verifier.Run(module.get()).status(),
+              StatusIs(absl::StatusCode::kInternal, HasSubstr("thread name")));
+}
+
+TEST_F(HloVerifierTest, ConvBlockQuantizationConfigComputationIdxOutOfBounds) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnUnverifiedModule(R"(
+HloModule module
+%scale_fn (amax: bf16[]) -> bf16[] {
+  ROOT %amax = bf16[] parameter(0)
+}
+ENTRY entry_computation {
+  lhs = bf16[64,256] parameter(0)
+  rhs = f8e4m3fn[256,64] parameter(1)
+  ROOT conv = f32[64,64] convolution(lhs, rhs),
+    dim_labels=bf_io->bf,
+    block_scaling_config={lhs={strides=0x128 steps=0x8 block_sizes=1x16 quantization_config={scales_type=f8e8m0fnu values_type=f8e4m3fn scale_fn=%scale_fn}}}
+})"));
+  HloInstruction* conv = module->entry_computation()->root_instruction();
+  BlockScalingConfig scaling_config = conv->block_scaling_config();
+  scaling_config.mutable_lhs()
+      ->mutable_quantization_config()
+      ->set_computation_idx(1);
+  conv->set_block_scaling_config(scaling_config);
+  EXPECT_THAT(verifier().Run(module.get()).status(),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("computation_idx 1")));
+}
+
+TEST_F(HloVerifierTest, ConvBlockQuantizationConfigWrongScaleFnSignature) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnUnverifiedModule(R"(
+HloModule module
+%scale_fn (amax: f32[]) -> f32[] {
+  ROOT %amax = f32[] parameter(0)
+}
+ENTRY entry_computation {
+  lhs = bf16[64,256] parameter(0)
+  rhs = f8e4m3fn[256,64] parameter(1)
+  ROOT conv = f32[64,64] convolution(lhs, rhs),
+    dim_labels=bf_io->bf,
+    block_scaling_config={lhs={strides=0x128 steps=0x8 block_sizes=1x16 quantization_config={scales_type=f8e8m0fnu values_type=f8e4m3fn scale_fn=%scale_fn}}}
+})"));
+  EXPECT_THAT(verifier().Run(module.get()).status(),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("must take one bf16[] scalar")));
+}
+
 static const char* const kAddWithLayoutChangeHlo = R"(
    HloModule AddWithLayoutChange
     ENTRY AddWithLayoutChange {

@@ -451,6 +451,7 @@ class InstructionVerifier : public DfsHloVisitorWithDefault {
   absl::Status HandleTranspose(HloInstruction* transpose) override;
   absl::Status HandleAllReduce(HloInstruction* crs) override;
   absl::Status HandleReshape(HloInstruction* hlo) override;
+  absl::Status HandleConvolution(HloInstruction* hlo) override;
   absl::Status HandleCustomCall(HloInstruction* hlo) override;
   absl::Status HandleScatter(HloInstruction* scatter) override;
   absl::Status Preprocess(HloInstruction* instruction) override;

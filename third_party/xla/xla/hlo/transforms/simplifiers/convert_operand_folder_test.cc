@@ -301,5 +301,28 @@ TEST_F(ConvertOperandFoldingTest, FoldedWithDSAndGather) {
                                op::Constant())));
 }
 
+TEST_F(ConvertOperandFoldingTest,
+       DoesNotFoldConvertIntoBlockQuantizedConvolutionOperand) {
+  constexpr absl::string_view kHlo = R"(
+  HloModule module
+  %scale_fn (amax: f32[]) -> f32[] {
+    ROOT %amax = f32[] parameter(0)
+  }
+  ENTRY main {
+    p0 = bf16[16,256] parameter(0)
+    c0 = f32[16,256] convert(p0)
+    p1 = f8e4m3fn[256,16] parameter(1)
+    ROOT conv = f32[16,16] convolution(c0, p1),
+      dim_labels=bf_io->bf,
+      block_scaling_config={lhs={block_sizes=1x256 quantization_config={scales_type=f32 values_type=f8e4m3fn scale_fn=%scale_fn}}}
+  })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(bool folded, ConvertOperandFolding().Run(module.get()));
+  EXPECT_FALSE(folded);
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              op::Convolution(op::Convert(op::Parameter(0)), op::Parameter(1)));
+}
+
 }  // namespace
 }  // namespace xla

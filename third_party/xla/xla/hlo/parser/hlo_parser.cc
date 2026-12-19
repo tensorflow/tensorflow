@@ -306,9 +306,17 @@ class HloParserImpl : public HloParser {
   ParseCollectiveDeviceListBaseOnly();
   bool ParseSparsityConfig(SparsityConfig* result);
   bool ParseTensorSparsityConfig(SparsityConfig::TensorSparsityConfig* result);
-  bool ParseBlockScalingConfig(BlockScalingConfig* result);
+  struct ParsedBlockScalingConfig {
+    BlockScalingConfig config;
+    std::vector<HloComputation*> called_computations;
+  };
+  bool ParseBlockScalingConfig(ParsedBlockScalingConfig* result);
   bool ParseTensorBlockScalingConfig(
-      BlockScalingConfig::TensorBlockScalingConfig* result);
+      BlockScalingConfig::TensorBlockScalingConfig* result,
+      std::vector<HloComputation*>* called_computations);
+  bool ParseBlockQuantizationConfig(
+      BlockScalingConfig::BlockQuantizationConfig* result,
+      std::vector<HloComputation*>* called_computations);
 
  private:
   // Types of attributes.
@@ -2786,7 +2794,7 @@ HloInstruction* HloParserImpl::CreateInstruction(  // NOLINT
       optional<SparsityConfig> parsed_sparsity_config;
       attrs["sparsity_config"] = {/*required=*/false, AttrTy::kSparsityConfig,
                                   &parsed_sparsity_config};
-      optional<BlockScalingConfig> parsed_block_scaling_config;
+      optional<ParsedBlockScalingConfig> parsed_block_scaling_config;
       attrs["block_scaling_config"] = {/*required=*/false,
                                        AttrTy::kBlockScalingConfig,
                                        &parsed_block_scaling_config};
@@ -2820,8 +2828,13 @@ HloInstruction* HloParserImpl::CreateInstruction(  // NOLINT
       }
       SparsityConfig sparsity_config =
           parsed_sparsity_config.value_or(SparsityConfig());
-      BlockScalingConfig block_scaling_config =
-          parsed_block_scaling_config.value_or(BlockScalingConfig());
+      BlockScalingConfig block_scaling_config;
+      std::vector<HloComputation*> conv_called_computations;
+      if (parsed_block_scaling_config.has_value()) {
+        block_scaling_config = parsed_block_scaling_config->config;
+        conv_called_computations =
+            std::move(parsed_block_scaling_config->called_computations);
+      }
       if (!maybe_infer_shape([&] {
             return ShapeInference::InferConvolveShape(
                 operands[0]->shape(), operands[1]->shape(),
@@ -2834,7 +2847,8 @@ HloInstruction* HloParserImpl::CreateInstruction(  // NOLINT
       return builder->AddInstruction(HloInstruction::CreateConvolve(
           *shape, operands, feature_group_count.value(),
           batch_group_count.value(), *window, *dnums, precision_config,
-          sparsity_config, block_scaling_config, kind));
+          sparsity_config, block_scaling_config, kind,
+          conv_called_computations));
     }
     case HloOpcode::kFft: {
       optional<FftType> fft_type;
@@ -3743,7 +3757,7 @@ HloInstruction* HloParserImpl::CreateInstruction(  // NOLINT
       optional<SparsityConfig> parsed_sparsity_config;
       attrs["sparsity_config"] = {/*required=*/false, AttrTy::kSparsityConfig,
                                   &parsed_sparsity_config};
-      optional<BlockScalingConfig> parsed_block_scaling_config;
+      optional<ParsedBlockScalingConfig> parsed_block_scaling_config;
       attrs["block_scaling_config"] = {/*required=*/false,
                                        AttrTy::kBlockScalingConfig,
                                        &parsed_block_scaling_config};
@@ -3789,8 +3803,19 @@ HloInstruction* HloParserImpl::CreateInstruction(  // NOLINT
         precision_config.set_algorithm(*algorithm);
       }
       SparsityConfig sp = parsed_sparsity_config.value_or(SparsityConfig());
-      BlockScalingConfig bs =
-          parsed_block_scaling_config.value_or(BlockScalingConfig());
+      BlockScalingConfig bs;
+      if (parsed_block_scaling_config.has_value()) {
+        if (!parsed_block_scaling_config->called_computations.empty() ||
+            parsed_block_scaling_config->config.lhs()
+                .has_quantization_config() ||
+            parsed_block_scaling_config->config.rhs()
+                .has_quantization_config()) {
+          Error(lexer_.GetLoc(),
+                "quantization_config is only supported on convolution");
+          return nullptr;
+        }
+        bs = parsed_block_scaling_config->config;
+      }
       if (!maybe_infer_shape([&] {
             return ShapeInference::InferDotOpShape(
                 operands[0]->shape(), operands[1]->shape(), dnum,
@@ -6596,12 +6621,12 @@ bool HloParserImpl::ParseAttributeHelper(
         return true;
       }
       case AttrTy::kBlockScalingConfig: {
-        BlockScalingConfig result;
+        ParsedBlockScalingConfig result;
         if (!ParseBlockScalingConfig(&result)) {
           return false;
         }
-        static_cast<optional<BlockScalingConfig>*>(attr_out_ptr)
-            ->emplace(result);
+        static_cast<optional<ParsedBlockScalingConfig>*>(attr_out_ptr)
+            ->emplace(std::move(result));
         return true;
       }
     }
@@ -7828,7 +7853,7 @@ bool HloParserImpl::ParseTensorSparsityConfig(
                     "expects '}' at the end of TensorSparsityConfig");
 }
 
-bool HloParserImpl::ParseBlockScalingConfig(BlockScalingConfig* result) {
+bool HloParserImpl::ParseBlockScalingConfig(ParsedBlockScalingConfig* result) {
   VLOG(kDebugLevel) << "ParseBlockScalingConfig";
   if (!ParseToken(TokKind::kLbrace,
                   "expected '{' to start BlockScalingConfig")) {
@@ -7843,13 +7868,11 @@ bool HloParserImpl::ParseBlockScalingConfig(BlockScalingConfig* result) {
         return false;
       }
       if (attribute == "lhs" || attribute == "rhs") {
-        BlockScalingConfig::TensorBlockScalingConfig* tensor_config;
-        if (attribute == "lhs") {
-          tensor_config = result->mutable_lhs();
-        } else {
-          tensor_config = result->mutable_rhs();
-        }
-        if (!ParseTensorBlockScalingConfig(tensor_config)) {
+        BlockScalingConfig::TensorBlockScalingConfig* tensor_config =
+            attribute == "lhs" ? result->config.mutable_lhs()
+                               : result->config.mutable_rhs();
+        if (!ParseTensorBlockScalingConfig(tensor_config,
+                                           &result->called_computations)) {
           return false;
         }
       } else {
@@ -7862,9 +7885,11 @@ bool HloParserImpl::ParseBlockScalingConfig(BlockScalingConfig* result) {
 }
 
 bool HloParserImpl::ParseTensorBlockScalingConfig(
-    BlockScalingConfig::TensorBlockScalingConfig* result) {
+    BlockScalingConfig::TensorBlockScalingConfig* result,
+    std::vector<HloComputation*>* called_computations) {
   VLOG(kDebugLevel) << "ParseTensorBlockScalingConfig";
   CHECK(result != nullptr);
+  CHECK(called_computations != nullptr);
   if (!ParseToken(TokKind::kLbrace,
                   "expected '{' to start TensorBlockScalingConfig")) {
     return false;
@@ -7894,24 +7919,29 @@ bool HloParserImpl::ParseTensorBlockScalingConfig(
         if (!ParseDxD("strides", &strides)) {
           return Error(lexer_.GetLoc(), "expects strides in form NxMxK");
         }
-        for (int64_t s : strides) {
-          result->add_strides(s);
+        for (int64_t stride : strides) {
+          result->add_strides(stride);
         }
       } else if (attribute == "steps") {
         std::vector<int64_t> steps;
         if (!ParseDxD("steps", &steps)) {
           return Error(lexer_.GetLoc(), "expects steps in form NxMxK");
         }
-        for (int64_t s : steps) {
-          result->add_steps(s);
+        for (int64_t step : steps) {
+          result->add_steps(step);
         }
       } else if (attribute == "block_sizes") {
         std::vector<int64_t> block_sizes;
         if (!ParseDxD("block_sizes", &block_sizes)) {
           return Error(lexer_.GetLoc(), "expects block_sizes in form NxMxK");
         }
-        for (int64_t b : block_sizes) {
-          result->add_block_sizes(b);
+        for (int64_t block_size : block_sizes) {
+          result->add_block_sizes(block_size);
+        }
+      } else if (attribute == "quantization_config") {
+        if (!ParseBlockQuantizationConfig(result->mutable_quantization_config(),
+                                          called_computations)) {
+          return false;
         }
       } else if (attribute == "scale_subdimensions") {
         std::vector<std::vector<int64_t>> scale_subdimensions;
@@ -7931,6 +7961,60 @@ bool HloParserImpl::ParseTensorBlockScalingConfig(
   }
   return ParseToken(TokKind::kRbrace,
                     "expects '}' at the end of TensorBlockScalingConfig");
+}
+
+bool HloParserImpl::ParseBlockQuantizationConfig(
+    BlockScalingConfig::BlockQuantizationConfig* result,
+    std::vector<HloComputation*>* called_computations) {
+  VLOG(kDebugLevel) << "ParseBlockQuantizationConfig";
+  CHECK(result != nullptr);
+  CHECK(called_computations != nullptr);
+  if (!ParseToken(TokKind::kLbrace,
+                  "expected '{' to start BlockQuantizationConfig")) {
+    return false;
+  }
+  if (lexer_.GetKind() == TokKind::kRbrace) {
+    // empty
+  } else {
+    do {
+      std::string attribute;
+      if (!ParseAttributeName(&attribute)) {
+        return false;
+      }
+      if (attribute == "scales_type") {
+        PrimitiveType scales_type;
+        if (!ParsePrimitiveType(&scales_type)) {
+          return Error(lexer_.GetLoc(), "expects PrimitiveType");
+        }
+        result->set_scales_type(scales_type);
+      } else if (attribute == "values_type") {
+        PrimitiveType values_type;
+        if (!ParsePrimitiveType(&values_type)) {
+          return Error(lexer_.GetLoc(), "expects PrimitiveType");
+        }
+        result->set_values_type(values_type);
+      } else if (attribute == "scale_fn") {
+        if (result->has_computation_idx()) {
+          return Error(lexer_.GetLoc(), "duplicate scale_fn attribute");
+        }
+        HloComputation* scale_computation = nullptr;
+        if (!ParseComputationName(&scale_computation)) {
+          return false;
+        }
+        auto it = absl::c_find(*called_computations, scale_computation);
+        int32_t computation_idx =
+            static_cast<int32_t>(it - called_computations->begin());
+        if (it == called_computations->end()) {
+          called_computations->push_back(scale_computation);
+        }
+        result->set_computation_idx(computation_idx);
+      } else {
+        return Error(lexer_.GetLoc(), "unknown attribute");
+      }
+    } while (lexer_.GetKind() != TokKind::kRbrace);
+  }
+  return ParseToken(TokKind::kRbrace,
+                    "expects '}' at the end of BlockQuantizationConfig");
 }
 
 bool HloParserImpl::ParseDxD(const std::string& name,

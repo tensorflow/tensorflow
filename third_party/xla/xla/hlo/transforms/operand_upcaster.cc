@@ -56,6 +56,11 @@ absl::StatusOr<std::optional<Shape>> MaybeInferShape(
 }  // namespace
 
 bool OperandUpcaster::InstructionMatchesPattern(HloInstruction* instruction) {
+  if (instruction->opcode() == HloOpcode::kConvolution &&
+      (instruction->block_scaling_config().lhs().has_quantization_config() ||
+       instruction->block_scaling_config().rhs().has_quantization_config())) {
+    return false;
+  }
   auto status_or_inferred_shape = MaybeInferShape(instruction);
   if (!status_or_inferred_shape.ok() ||
       !status_or_inferred_shape->has_value()) {

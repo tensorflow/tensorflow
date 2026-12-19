@@ -7822,6 +7822,153 @@ ENTRY BlockScalingConfig {
   EXPECT_EQ(config_after.DebugString(), config_before.DebugString());
 }
 
+TEST_F(HloParserTest, ConvBlockScalingQuantizationConfig_RoundTrip) {
+  const char* const hlo_string = R"(
+HloModule BlockQuantizationConfigModule
+
+%scale_fn (amax: bf16[]) -> bf16[] {
+  ROOT %amax = bf16[] parameter(0)
+}
+
+ENTRY %main {
+  %input = bf16[16,256] parameter(0)
+  %filter = bf16[256,16] parameter(1)
+  ROOT %convolution = f32[16,16] convolution(%input, %filter),
+    dim_labels=bf_io->bf,
+    block_scaling_config={lhs={strides=0x128 steps=0x8 block_sizes=1x16 quantization_config={scales_type=f8e8m0fnu values_type=f8e4m3fn scale_fn=%scale_fn}} rhs={strides=128x0 steps=8x0 block_sizes=16x1 quantization_config={scales_type=f8e8m0fnu values_type=f8e4m3fn scale_fn=%scale_fn}}}
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  auto* conv_before = module->entry_computation()->root_instruction();
+  // Both lhs and rhs share %scale_fn, so called_computations is deduplicated.
+  EXPECT_EQ(conv_before->called_computations().size(), 1);
+  EXPECT_EQ(conv_before->block_scaling_config()
+                .lhs()
+                .quantization_config()
+                .scales_type(),
+            F8E8M0FNU);
+  EXPECT_EQ(conv_before->block_scaling_config()
+                .lhs()
+                .quantization_config()
+                .values_type(),
+            F8E4M3FN);
+  EXPECT_EQ(conv_before->block_scaling_config()
+                .lhs()
+                .quantization_config()
+                .computation_idx(),
+            0);
+  EXPECT_EQ(conv_before->block_scaling_config()
+                .rhs()
+                .quantization_config()
+                .computation_idx(),
+            0);
+
+  std::string printed = module->ToString();
+  EXPECT_THAT(printed, ::testing::HasSubstr("scale_fn=%scale_fn"));
+  EXPECT_THAT(printed,
+              ::testing::Not(::testing::HasSubstr("called_computations=")));
+  ASSERT_OK_AND_ASSIGN(auto parsed_module,
+                       ParseAndReturnVerifiedModule(printed));
+  auto* conv_after = parsed_module->entry_computation()->root_instruction();
+  EXPECT_EQ(conv_after->block_scaling_config().DebugString(),
+            conv_before->block_scaling_config().DebugString());
+  EXPECT_EQ(conv_after->called_computations().size(), 1);
+
+  ASSERT_OK_AND_ASSIGN(
+      auto from_proto,
+      HloModule::CreateFromProto(module->ToProto(), module->config()));
+  auto* conv_proto = from_proto->entry_computation()->root_instruction();
+  EXPECT_EQ(conv_proto->block_scaling_config().DebugString(),
+            conv_before->block_scaling_config().DebugString());
+  EXPECT_EQ(conv_proto->called_computations().size(), 1);
+}
+
+TEST_F(HloParserTest, ConvBlockScalingQuantizationConfig_DistinctScaleFns) {
+  const char* const hlo_string = R"(
+HloModule DistinctScaleFnsModule
+
+%lhs_scale_fn (amax: bf16[]) -> bf16[] {
+  ROOT %amax = bf16[] parameter(0)
+}
+
+%rhs_scale_fn (amax: bf16[]) -> bf16[] {
+  %amax = bf16[] parameter(0)
+  %two = bf16[] constant(2.0)
+  ROOT %scaled = bf16[] multiply(%amax, %two)
+}
+
+ENTRY %main {
+  %input = bf16[16,256] parameter(0)
+  %filter = bf16[256,16] parameter(1)
+  ROOT %convolution = f32[16,16] convolution(%input, %filter),
+    dim_labels=bf_io->bf,
+    block_scaling_config={lhs={block_sizes=1x256 quantization_config={scales_type=f8e8m0fnu values_type=f8e4m3fn scale_fn=%lhs_scale_fn}} rhs={block_sizes=256x1 quantization_config={scales_type=f8e8m0fnu values_type=f8e4m3fn scale_fn=%rhs_scale_fn}}}
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  const HloInstruction* conv = module->entry_computation()->root_instruction();
+  ASSERT_EQ(conv->called_computations().size(), 2);
+  EXPECT_EQ(conv->block_scaling_config()
+                .lhs()
+                .quantization_config()
+                .computation_idx(),
+            0);
+  EXPECT_EQ(conv->block_scaling_config()
+                .rhs()
+                .quantization_config()
+                .computation_idx(),
+            1);
+  ASSERT_OK_AND_ASSIGN(auto roundtrip,
+                       ParseAndReturnVerifiedModule(module->ToString()));
+  EXPECT_EQ(roundtrip->entry_computation()
+                ->root_instruction()
+                ->called_computations()
+                .size(),
+            2);
+}
+
+TEST_F(HloParserTest, DotRejectsBlockQuantizationConfig) {
+  const char* const hlo_string = R"(
+HloModule DotQuantModule
+%scale_fn (amax: bf16[]) -> bf16[] {
+  ROOT %amax = bf16[] parameter(0)
+}
+ENTRY %main {
+  %lhs = bf16[16,256] parameter(0)
+  %rhs = f8e4m3fn[256,16] parameter(1)
+  ROOT %dot = f32[16,16] dot(%lhs, %rhs),
+    lhs_contracting_dims={1}, rhs_contracting_dims={0},
+    block_scaling_config={lhs={block_sizes=1x256 quantization_config={scales_type=f8e8m0fnu values_type=f8e4m3fn scale_fn=%scale_fn}}}
+}
+)";
+  EXPECT_THAT(
+      ParseAndReturnUnverifiedModule(hlo_string),
+      absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                             HasSubstr("only supported on convolution")));
+}
+
+TEST_F(HloParserTest, ConvBlockScalingQuantizationConfig_DuplicateScaleFn) {
+  const char* const hlo_string = R"(
+HloModule DuplicateScaleFnModule
+%scale_a (amax: bf16[]) -> bf16[] {
+  ROOT %amax = bf16[] parameter(0)
+}
+%scale_b (amax: bf16[]) -> bf16[] {
+  ROOT %amax = bf16[] parameter(0)
+}
+ENTRY %main {
+  %input = bf16[16,256] parameter(0)
+  %filter = f8e4m3fn[256,16] parameter(1)
+  ROOT %conv = f32[16,16] convolution(%input, %filter),
+    dim_labels=bf_io->bf,
+    block_scaling_config={lhs={block_sizes=1x256 quantization_config={scales_type=f8e8m0fnu values_type=f8e4m3fn scale_fn=%scale_a scale_fn=%scale_b}}}
+}
+)";
+  EXPECT_THAT(ParseAndReturnUnverifiedModule(hlo_string),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                                     HasSubstr("duplicate scale_fn")));
+}
+
 TEST_F(HloParserTest, DotBlockScalingAndSparsityConfig_RoundTrip) {
   const char* const hlo_string = R"(
 HloModule DotBlockScalingConfigModule

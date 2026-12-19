@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/hlo/transforms/simplifiers/convert_operand_folder.h"
 
+#include <cstdint>
 #include <optional>
 
 #include "absl/status/status_macros.h"
@@ -92,6 +93,20 @@ HloInstruction* EffectiveOperand(HloInstruction* hlo) {
   }
 }
 
+bool IsQuantizedConvOperand(const HloInstruction& instruction,
+                            int64_t operand_index) {
+  if (instruction.opcode() != HloOpcode::kConvolution) {
+    return false;
+  }
+  if (operand_index == 0) {
+    return instruction.block_scaling_config().lhs().has_quantization_config();
+  }
+  if (operand_index == 1) {
+    return instruction.block_scaling_config().rhs().has_quantization_config();
+  }
+  return false;
+}
+
 }  // namespace
 
 bool ConvertOperandFolding::InstructionMatchesPattern(
@@ -101,9 +116,13 @@ bool ConvertOperandFolding::InstructionMatchesPattern(
     return false;
   }
   std::optional<PrimitiveType> lhs_upcast =
-      UpcastSourceType(instruction->operand(0));
+      IsQuantizedConvOperand(*instruction, 0)
+          ? std::nullopt
+          : UpcastSourceType(instruction->operand(0));
   std::optional<PrimitiveType> rhs_upcast =
-      UpcastSourceType(instruction->operand(1));
+      IsQuantizedConvOperand(*instruction, 1)
+          ? std::nullopt
+          : UpcastSourceType(instruction->operand(1));
   bool has_upcast = lhs_upcast.has_value() || rhs_upcast.has_value();
   for (int i = 2; !has_upcast && i < instruction->operand_count(); ++i) {
     has_upcast = UpcastSourceType(instruction->operand(i)).has_value();
@@ -120,6 +139,9 @@ bool ConvertOperandFolding::InstructionMatchesPattern(
 absl::StatusOr<HloInstruction*> ConvertOperandFolding::ExpandInstruction(
     HloInstruction* instruction) {
   for (int i = 0; i < instruction->operand_count(); ++i) {
+    if (IsQuantizedConvOperand(*instruction, i)) {
+      continue;
+    }
     auto* operand = instruction->mutable_operand(i);
     if (UpcastSourceType(operand).has_value()) {
       ABSL_RETURN_IF_ERROR(instruction->ReplaceOperandWithDifferentShape(

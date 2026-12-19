@@ -3660,7 +3660,8 @@ HloConvolutionInstruction::HloConvolutionInstruction(
     const PrecisionConfig& precision_config,
     const SparsityConfig& sparsity_config,
     const BlockScalingConfig& block_scaling_config,
-    ConvolutionKind convolution_kind)
+    ConvolutionKind convolution_kind,
+    absl::Span<HloComputation* const> called_computations)
     : HloInstruction(HloOpcode::kConvolution, shape),
       feature_group_count_(feature_group_count),
       batch_group_count_(batch_group_count),
@@ -3678,6 +3679,9 @@ HloConvolutionInstruction::HloConvolutionInstruction(
   }
   for (HloInstruction* operand : operands) {
     AppendOperand(operand);
+  }
+  for (HloComputation* computation : called_computations) {
+    AppendComputation(computation);
   }
 }
 
@@ -3746,9 +3750,10 @@ void HloConvolutionInstruction::PrintExtraAttributesImpl(
     });
   }
   if (block_scaling_config_.has_lhs() || block_scaling_config_.has_rhs()) {
-    printer.Next([this](Printer* printer) {
+    printer.Next([this, &options](Printer* printer) {
       printer->Append("block_scaling_config={");
-      printer->Append(BlockScalingConfigToString(block_scaling_config_));
+      PrintBlockScalingConfig(printer, block_scaling_config_,
+                              called_computations(), options);
       printer->Append("}");
     });
   }
@@ -3767,6 +3772,10 @@ bool HloConvolutionInstruction::IdenticalSlowPath(
     return false;
   }
   if (convolution_kind_ != casted_other.convolution_kind_) {
+    return false;
+  }
+  if (!absl::c_equal(called_computations(), other.called_computations(),
+                     eq_computations)) {
     return false;
   }
   return protobuf_util::HaveSameSerialization(window(),
@@ -3789,7 +3798,7 @@ HloConvolutionInstruction::CloneWithNewOperandsImpl(
   return std::make_unique<HloConvolutionInstruction>(
       shape, new_operands, feature_group_count_, batch_group_count_, window(),
       convolution_dimension_numbers_, precision_config_, sparsity_config_,
-      block_scaling_config_, convolution_kind_);
+      block_scaling_config_, convolution_kind_, called_computations());
 }
 
 HloReduceWindowInstruction::HloReduceWindowInstruction(

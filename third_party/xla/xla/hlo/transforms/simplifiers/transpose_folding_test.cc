@@ -786,6 +786,34 @@ ENTRY entry_computation {
                               op::Parameter(2)));
 }
 
+TEST_F(TransposeFoldingTest,
+       DoNotFoldTransposeIntoTwoOperandBlockQuantizedConv) {
+  constexpr absl::string_view kHloString = R"(
+HloModule DoNotFoldTransposeIntoTwoOperandBlockQuantizedConv
+
+%scale_fn (amax: bf16[]) -> bf16[] {
+  ROOT %amax = bf16[] parameter(0)
+}
+
+ENTRY entry_computation {
+  input = bf16[256,16] parameter(0)
+  input_t = bf16[16,256] transpose(input), dimensions={1,0}
+  filter = f8e4m3fn[256,16] parameter(1)
+  ROOT conv = f32[16,16] convolution(input_t, filter),
+      dim_labels=bf_io->bf,
+      block_scaling_config={lhs={block_sizes=1x256 quantization_config={scales_type=f8e8m0fnu values_type=f8e4m3fn scale_fn=%scale_fn}}}
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHloString));
+
+  EXPECT_THAT(TransposeFolding().Run(module.get()),
+              absl_testing::IsOkAndHolds(false));
+  EXPECT_THAT(
+      module->entry_computation()->root_instruction(),
+      op::Convolution(op::Transpose(op::Parameter(0)), op::Parameter(1)));
+}
+
 TEST_F(TransposeFoldingTest, FoldConvActivationsTransposeKeepsSparsity) {
   constexpr absl::string_view kHloString = R"(
 HloModule FoldConvActivationsTransposeKeepsSparsity

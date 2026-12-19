@@ -147,6 +147,13 @@ absl::StatusOr<bool> HloElementTypeConverter::RunImpl(
         continue;
       }
 
+      // Skip convolutions with embedded scale computations (block quantized
+      // convolutions) so their operand types stay aligned with scale_fn.
+      if (opcode == HloOpcode::kConvolution &&
+          !hlo->called_computations().empty()) {
+        continue;
+      }
+
       // These are ops with embedded computations where it suffices to convert
       // the embedded computations instead of converting the ops themselves.
       if (opcode == HloOpcode::kWhile || opcode == HloOpcode::kCall ||

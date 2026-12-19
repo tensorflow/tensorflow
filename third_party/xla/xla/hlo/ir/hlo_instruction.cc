@@ -29,6 +29,7 @@ limitations under the License.
 
 #include "absl/algorithm/container.h"
 #include "absl/base/no_destructor.h"
+#include "absl/base/nullability.h"
 #include "absl/base/optimization.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
@@ -1061,13 +1062,13 @@ absl::StatusOr<std::unique_ptr<HloInstruction>> HloInstruction::CreateFromProto(
       PrecisionConfig precision_config = proto.precision_config();
       precision_config.mutable_operand_precision()->Resize(
           proto.operand_ids_size(), PrecisionConfig::DEFAULT);
-      instruction =
-          CreateConvolve(shape, all_operands(),
-                         std::max<int64_t>(proto.feature_group_count(), 1),
-                         std::max<int64_t>(proto.batch_group_count(), 1),
-                         proto.window(), proto.convolution_dimension_numbers(),
-                         precision_config, proto.sparsity_config(),
-                         proto.block_scaling_config(), proto.conv_kind());
+      instruction = CreateConvolve(
+          shape, all_operands(),
+          std::max<int64_t>(proto.feature_group_count(), 1),
+          std::max<int64_t>(proto.batch_group_count(), 1), proto.window(),
+          proto.convolution_dimension_numbers(), precision_config,
+          proto.sparsity_config(), proto.block_scaling_config(),
+          proto.conv_kind(), all_computations());
       break;
     }
     case HloOpcode::kReduceWindow:
@@ -1744,11 +1745,12 @@ HloInstruction::CreateRngBitGenerator(const Shape& shape, HloInstruction* state,
     const PrecisionConfig& precision_config,
     const SparsityConfig& sparsity_config,
     const BlockScalingConfig& block_scaling_config,
-    ConvolutionKind convolution_kind) {
+    ConvolutionKind convolution_kind,
+    absl::Span<HloComputation* const> called_computations) {
   return std::make_unique<HloConvolutionInstruction>(
       shape, operands, feature_group_count, batch_group_count, window,
       dimension_numbers, precision_config, sparsity_config,
-      block_scaling_config, convolution_kind);
+      block_scaling_config, convolution_kind, called_computations);
 }
 
 /* static */ std::unique_ptr<HloInstruction> HloInstruction::CreateFft(
@@ -4609,6 +4611,8 @@ void HloInstruction::PrintExtraAttributes(
                             options);
         });
       }
+    } else if (opcode() == HloOpcode::kConvolution) {
+      // Scale computations are printed inline inside block_scaling_config.
     } else if (!called_computations().empty()) {
       printer.Next([this, &options](Printer* printer) {
         printer->Append("calls=");
@@ -4689,6 +4693,7 @@ void HloInstruction::PrintExtraAttributes(
         }
         break;
       case HloOpcode::kCustomCall:
+      case HloOpcode::kConvolution:
         if (!called_computations().empty()) {
           printer.Next([this, &new_options](Printer* printer) {
             printer->Append("called_computations={\n");
@@ -5882,43 +5887,120 @@ std::string SparsityConfigToString(const SparsityConfig& sparsity_config) {
 
 std::string BlockScalingConfigToString(
     const BlockScalingConfig& block_scaling_config) {
-  auto format_side =
-      [](absl::string_view name,
-         const BlockScalingConfig::TensorBlockScalingConfig& config) {
-        std::string str = StrCat(name, "={scale_idx=", config.scale_idx());
-        if (config.has_zero_idx()) {
-          StrAppend(&str, " zero_idx=", config.zero_idx());
+  StringPrinter printer;
+  PrintBlockScalingConfig(&printer, block_scaling_config,
+                          /*called_computations=*/{},
+                          HloPrintOptions::Canonical());
+  return std::move(printer).ToString();
+}
+
+void PrintBlockScalingConfig(
+    Printer* absl_nonnull printer,
+    const BlockScalingConfig& block_scaling_config,
+    absl::Span<HloComputation* const> called_computations,
+    const HloPrintOptions& options) {
+  auto print_side =
+      [&](absl::string_view side_name,
+          const BlockScalingConfig::TensorBlockScalingConfig& side_config) {
+        printer->Append(side_name);
+        printer->Append("={");
+        bool is_first_field = true;
+        auto append_separator = [&]() {
+          if (!is_first_field) {
+            printer->Append(" ");
+          }
+          is_first_field = false;
+        };
+        if (side_config.has_scale_idx()) {
+          append_separator();
+          AppendCat(printer, "scale_idx=", side_config.scale_idx());
         }
-        if (!config.strides().empty()) {
-          StrAppend(&str, " strides=", StrJoin(config.strides(), "x"));
+        if (side_config.has_zero_idx()) {
+          append_separator();
+          AppendCat(printer, "zero_idx=", side_config.zero_idx());
         }
-        if (!config.steps().empty()) {
-          StrAppend(&str, " steps=", StrJoin(config.steps(), "x"));
+        if (!side_config.strides().empty()) {
+          append_separator();
+          AppendCat(printer, "strides=", StrJoin(side_config.strides(), "x"));
         }
-        if (!config.block_sizes().empty()) {
-          StrAppend(&str, " block_sizes=", StrJoin(config.block_sizes(), "x"));
+        if (!side_config.steps().empty()) {
+          append_separator();
+          AppendCat(printer, "steps=", StrJoin(side_config.steps(), "x"));
         }
-        if (!config.scale_subdimensions().empty()) {
-          StrAppend(
-              &str, " scale_subdimensions={",
-              StrJoin(config.scale_subdimensions(), ",",
+        if (!side_config.block_sizes().empty()) {
+          append_separator();
+          AppendCat(printer,
+                    "block_sizes=", StrJoin(side_config.block_sizes(), "x"));
+        }
+        if (!side_config.scale_subdimensions().empty()) {
+          append_separator();
+          AppendCat(
+              printer, "scale_subdimensions={",
+              StrJoin(side_config.scale_subdimensions(), ",",
                       [](std::string* out,
                          const BlockScalingConfig::ScaleSubdimensions& s) {
                         StrAppend(out, "{", StrJoin(s.dimensions(), ","), "}");
                       }),
               "}");
         }
-        StrAppend(&str, "}");
-        return str;
+        if (side_config.has_quantization_config()) {
+          const BlockScalingConfig::BlockQuantizationConfig& quant_config =
+              side_config.quantization_config();
+          append_separator();
+          printer->Append("quantization_config={");
+          bool is_first_quant_field = true;
+          auto append_quant_separator = [&]() {
+            if (!is_first_quant_field) {
+              printer->Append(" ");
+            }
+            is_first_quant_field = false;
+          };
+          if (quant_config.scales_type() != PRIMITIVE_TYPE_INVALID) {
+            append_quant_separator();
+            AppendCat(printer, "scales_type=",
+                      primitive_util::LowercasePrimitiveTypeName(
+                          quant_config.scales_type()));
+          }
+          if (quant_config.values_type() != PRIMITIVE_TYPE_INVALID) {
+            append_quant_separator();
+            AppendCat(printer, "values_type=",
+                      primitive_util::LowercasePrimitiveTypeName(
+                          quant_config.values_type()));
+          }
+          if (quant_config.has_computation_idx() &&
+              options.print_subcomputation_mode() !=
+                  HloPrintOptions::PrintSubcomputationMode::kOff) {
+            const int32_t computation_idx = quant_config.computation_idx();
+            if (options.print_subcomputation_mode() ==
+                    HloPrintOptions::PrintSubcomputationMode::kNameOnly &&
+                computation_idx >= 0 &&
+                computation_idx <
+                    static_cast<int32_t>(called_computations.size())) {
+              append_quant_separator();
+              printer->Append("scale_fn=");
+              PrintNameInternal(printer,
+                                called_computations[computation_idx]->name(),
+                                options);
+            } else {
+              append_quant_separator();
+              AppendCat(printer, "computation_idx=", computation_idx);
+            }
+          }
+          printer->Append("}");
+        }
+        printer->Append("}");
       };
-  std::vector<std::string> result;
+  bool is_first_side = true;
   if (block_scaling_config.has_lhs()) {
-    result.push_back(format_side("lhs", block_scaling_config.lhs()));
+    print_side("lhs", block_scaling_config.lhs());
+    is_first_side = false;
   }
   if (block_scaling_config.has_rhs()) {
-    result.push_back(format_side("rhs", block_scaling_config.rhs()));
+    if (!is_first_side) {
+      printer->Append(" ");
+    }
+    print_side("rhs", block_scaling_config.rhs());
   }
-  return StrJoin(result, " ");
 }
 
 std::string ConvolutionDimensionNumbersToString(

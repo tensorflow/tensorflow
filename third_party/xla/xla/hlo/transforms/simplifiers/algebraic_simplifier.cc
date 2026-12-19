@@ -61,6 +61,7 @@ limitations under the License.
 #include "xla/hlo/transforms/expanders/scatter_simplifier.h"
 #include "xla/hlo/transforms/simplifiers/conv_operand_swapper.h"
 #include "xla/hlo/utils/hlo_invariants.h"
+#include "xla/hlo/utils/hlo_query.h"
 #include "xla/hlo/utils/hlo_sharding_util.h"
 #include "xla/layout.h"
 #include "xla/layout_util.h"
@@ -5193,6 +5194,9 @@ absl::Status AlgebraicSimplifierVisitor::TryToReorderConvAddMultiply(
                  m::Broadcast(&broadcast, m::Constant(&constant).WithShape(
                                               m::Shape().WithRank(1)))
                      .WithOneUser()))) {
+    return absl::OkStatus();
+  }
+  if (hlo_query::IsScaledConvolution(*convolution)) {
     return absl::OkStatus();
   }
   const ConvolutionDimensionNumbers& dnums =
@@ -11286,14 +11290,21 @@ absl::StatusOr<bool> AlgebraicSimplifierVisitor::SimplifyConvToMultiply(
 
 absl::Status AlgebraicSimplifierVisitor::HandleConvolution(
     HloInstruction* convolution) {
-  if (options_.enable_scalar_multiply_reduction()) {
-    ABSL_RETURN_IF_ERROR(ScalarMultiplyReduction(convolution));
-  }
-
   // Zero-sized input or filter.
   if (ShapeUtil::IsZeroElementArray(convolution->operand(0)->shape()) ||
       ShapeUtil::IsZeroElementArray(convolution->operand(1)->shape())) {
     return ReplaceInstruction(convolution, MakeScalarLike(convolution, 0));
+  }
+
+  // Do not hoist scalar multipliers, fold pads, or rewrite block scaled
+  // convolutions into dot or multiply, as those transforms do not preserve
+  // block_scaling_config or scale_fn semantics.
+  if (hlo_query::IsScaledConvolution(*convolution)) {
+    return absl::OkStatus();
+  }
+
+  if (options_.enable_scalar_multiply_reduction()) {
+    ABSL_RETURN_IF_ERROR(ScalarMultiplyReduction(convolution));
   }
 
   // Try to merge padding/dilation of the input with the convolution's window.

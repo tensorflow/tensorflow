@@ -31,6 +31,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
+#include "xla/hlo/utils/hlo_query.h"
 #include "xla/status_macros.h"
 #include "xla/tsl/platform/errors.h"
 #include "xla/tsl/platform/statusor.h"
@@ -54,8 +55,14 @@ TransposeFolding::OperandIndices CanFoldOperandsIntoConvolution(
             sparsity_config.lhs().idx() == index) ||
            (sparsity_config.has_rhs() && sparsity_config.rhs().idx() == index);
   };
-  // Extra operands, such as block scales, may need to be transformed with the
-  // lhs or rhs. Only sparsity metadata can be preserved unchanged here.
+  // Do not fold transposes into block scaled convolutions (including 2 operand
+  // block quantized convolutions): permuting dimension numbers would invalidate
+  // block_sizes, strides, and steps.
+  if (hlo_query::IsScaledConvolution(convolution)) {
+    return {};
+  }
+
+  // Only sparsity metadata extra operands can be preserved unchanged here.
   for (int64_t i = 2; i < convolution.operand_count(); ++i) {
     if (!is_sparsity_metadata(i)) {
       return {};

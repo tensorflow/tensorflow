@@ -9639,5 +9639,32 @@ ENTRY main {
 
   EXPECT_NE(neg1_slice.index(), p0_slice.index());
 }
+
+TEST_F(BufferAssignmentTest, BlockQuantizedConvolutionWithCalledComputation) {
+  constexpr absl::string_view kHlo = R"hlo(
+    HloModule BlockQuantizedConvolution
+    %scale_fn (amax: bf16[]) -> bf16[] {
+      ROOT %amax = bf16[] parameter(0)
+    }
+    ENTRY main {
+      p0 = bf16[16,256] parameter(0)
+      p1 = f8e4m3fn[256,16] parameter(1)
+      ROOT conv = f32[16,16] convolution(p0, p1),
+        dim_labels=bf_io->bf,
+        block_scaling_config={lhs={block_sizes=1x256 quantization_config={scales_type=f8e8m0fnu values_type=f8e4m3fn scale_fn=%scale_fn}}}
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  std::unique_ptr<BufferAssignment> assignment =
+      RunBufferAssignment(module.get());
+  const HloInstruction* conv = module->entry_computation()->root_instruction();
+  EXPECT_OK(assignment->GetUniqueTopLevelSlice(conv));
+  const HloInstruction* scale_root =
+      conv->called_computations()[0]->root_instruction();
+  ASSERT_OK_AND_ASSIGN(BufferAllocation::Slice scale_slice,
+                       assignment->GetUniqueTopLevelSlice(scale_root));
+  EXPECT_TRUE(scale_slice.allocation()->is_thread_local());
+}
 }  // namespace
 }  // namespace xla

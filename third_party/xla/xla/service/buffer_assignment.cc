@@ -594,6 +594,7 @@ absl::Status GatherComputationsByAllocationType(
             worklist.push_back(std::make_pair(subcomputation, is_thread_local));
             break;
           case HloOpcode::kCustomCall:
+          case HloOpcode::kConvolution:
           case HloOpcode::kAllReduce:
           case HloOpcode::kReduceScatter:
           case HloOpcode::kCollectiveReduce:

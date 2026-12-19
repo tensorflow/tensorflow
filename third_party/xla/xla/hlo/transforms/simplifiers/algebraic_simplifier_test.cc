@@ -17472,6 +17472,110 @@ TEST_F(AlgebraicSimplifierTest,
   EXPECT_THAT(zero1, op::Metadata(OpMetadata{}));
 }
 
+TEST_F(AlgebraicSimplifierTest,
+       DoNotSimplifyOrFoldPadIntoBlockQuantizedConvolution) {
+  constexpr absl::string_view kModuleStr = R"(
+    HloModule block_quant_conv
+
+    %scale_fn (amax: bf16[]) -> bf16[] {
+      ROOT %amax = bf16[] parameter(0)
+    }
+
+    ENTRY main {
+      p0 = bf16[16,256]{1,0} parameter(0)
+      p1 = f8e4m3fn[256,16]{1,0} parameter(1)
+      ROOT conv = f32[16,16]{1,0} convolution(p0, p1),
+        dim_labels=bf_io->bf,
+        block_scaling_config={lhs={block_sizes=1x256 quantization_config={scales_type=f8e8m0fnu values_type=f8e4m3fn scale_fn=%scale_fn}}}
+    }
+  )";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kModuleStr));
+  AlgebraicSimplifierOptions options = default_options_;
+  options.set_is_layout_sensitive(true);
+  options.set_enable_conv_simplification(true);
+  EXPECT_THAT(AlgebraicSimplifier(options).Run(module.get()),
+              absl_testing::IsOkAndHolds(false));
+  EXPECT_EQ(module->entry_computation()->root_instruction()->opcode(),
+            HloOpcode::kConvolution);
+}
+
+TEST_F(AlgebraicSimplifierTest,
+       DoNotFoldPadOrHoistScalarIntoBlockQuantizedConvolution) {
+  constexpr absl::string_view kModuleStr = R"(
+    HloModule block_quant_conv_pad_and_scalar
+
+    %scale_fn (amax: bf16[]) -> bf16[] {
+      ROOT %amax = bf16[] parameter(0)
+    }
+
+    ENTRY main {
+      p0 = bf16[2,4,256]{2,1,0} parameter(0)
+      c2 = bf16[] constant(2.0)
+      b2 = bf16[2,4,256]{2,1,0} broadcast(c2), dimensions={}
+      scaled = bf16[2,4,256]{2,1,0} multiply(p0, b2)
+      zero = bf16[] constant(0.0)
+      padded = bf16[2,6,256]{2,1,0} pad(scaled, zero), padding=0_0x1_1x0_0
+      filter = f8e4m3fn[1,256,16]{2,1,0} constant({...})
+      conv = f32[2,6,16]{2,1,0} convolution(padded, filter),
+        window={size=1}, dim_labels=b0f_0io->b0f,
+        block_scaling_config={lhs={block_sizes=1x1x256 quantization_config={scales_type=f8e8m0fnu values_type=f8e4m3fn scale_fn=%scale_fn}}}
+      bias = f32[2,6,16]{2,1,0} parameter(1)
+      added = f32[2,6,16]{2,1,0} add(conv, bias)
+      c3 = f32[16]{0} constant({...})
+      b3 = f32[2,6,16]{2,1,0} broadcast(c3), dimensions={2}
+      ROOT out = f32[2,6,16]{2,1,0} multiply(added, b3)
+    }
+  )";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kModuleStr));
+  AlgebraicSimplifierOptions options = default_options_;
+  options.set_is_layout_sensitive(true);
+  options.set_enable_conv_simplification(true);
+  options.set_enable_scalar_multiply_reduction(true);
+  options.set_enable_conv_add_multiply_reorder(true);
+  EXPECT_THAT(AlgebraicSimplifier(options).Run(module.get()),
+              absl_testing::IsOkAndHolds(false));
+  const HloInstruction* conv =
+      module->entry_computation()->GetInstructionWithName("conv");
+  ASSERT_NE(conv, nullptr);
+  EXPECT_EQ(conv->operand(0)->opcode(), HloOpcode::kPad);
+  EXPECT_EQ(conv->operand(0)->operand(0)->opcode(), HloOpcode::kMultiply);
+  EXPECT_EQ(conv->operand(1)->opcode(), HloOpcode::kConstant);
+}
+
+TEST_F(AlgebraicSimplifierTest, DoNotHoistScalarIntoBlockQuantizedConvolution) {
+  constexpr absl::string_view kModuleStr = R"(
+    HloModule block_quant_conv_scalar_hoist
+
+    %scale_fn (amax: bf16[]) -> bf16[] {
+      ROOT %amax = bf16[] parameter(0)
+    }
+
+    ENTRY main {
+      p0 = bf16[2,4,256]{2,1,0} parameter(0)
+      c2 = bf16[] constant(2.0)
+      b2 = bf16[2,4,256]{2,1,0} broadcast(c2), dimensions={}
+      scaled = bf16[2,4,256]{2,1,0} multiply(p0, b2)
+      filter = f8e4m3fn[1,256,16]{2,1,0} parameter(1)
+      ROOT conv = f32[2,4,16]{2,1,0} convolution(scaled, filter),
+        window={size=1}, dim_labels=b0f_0io->b0f,
+        block_scaling_config={lhs={block_sizes=1x1x256 quantization_config={scales_type=f8e8m0fnu values_type=f8e4m3fn scale_fn=%scale_fn}}}
+    }
+  )";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kModuleStr));
+  AlgebraicSimplifierOptions options = default_options_;
+  options.set_is_layout_sensitive(true);
+  options.set_enable_conv_simplification(true);
+  options.set_enable_scalar_multiply_reduction(true);
+  EXPECT_THAT(AlgebraicSimplifier(options).Run(module.get()),
+              absl_testing::IsOkAndHolds(false));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  EXPECT_EQ(root->opcode(), HloOpcode::kConvolution);
+  EXPECT_EQ(root->operand(0)->opcode(), HloOpcode::kMultiply);
+}
+
 TEST_F(AlgebraicSimplifierTest, NonBitcastDegenerateTranspose) {
   // Reshape in logical dimensions, layouts require a physical transpose.
   constexpr absl::string_view kHlo = R"(

@@ -256,6 +256,119 @@ TEST_F(HloInstructionTest, DotBlockScalingAndSparsityToString) {
       R"(%dot = bf16[64,64]{1,0} dot(%lhs, %rhs, %lhs_scale, %lhs_indices), lhs_contracting_dims={1}, rhs_contracting_dims={0}, sparsity_config={lhs={sparsity=2x4 dimension=1 stride=1 idx=3}}, block_scaling_config={lhs={scale_idx=2 strides=1x32 steps=1x1}})");
 }
 
+TEST_F(HloInstructionTest, BlockScalingConfigToStringWithQuantizationConfig) {
+  BlockScalingConfig config;
+  config.mutable_lhs()->add_strides(0);
+  config.mutable_lhs()->add_strides(128);
+  config.mutable_lhs()->add_steps(0);
+  config.mutable_lhs()->add_steps(8);
+  config.mutable_lhs()->add_block_sizes(1);
+  config.mutable_lhs()->add_block_sizes(16);
+  config.mutable_lhs()->mutable_quantization_config()->set_scales_type(
+      F8E8M0FNU);
+  config.mutable_lhs()->mutable_quantization_config()->set_values_type(
+      F8E4M3FN);
+  config.mutable_lhs()->mutable_quantization_config()->set_computation_idx(0);
+  EXPECT_EQ(BlockScalingConfigToString(config),
+            "lhs={strides=0x128 steps=0x8 block_sizes=1x16 "
+            "quantization_config={scales_type=f8e8m0fnu values_type=f8e4m3fn "
+            "computation_idx=0}}");
+}
+
+TEST_F(HloInstructionTest,
+       BlockQuantizedConvolutionCanonicalFingerprintCloneAndIdentical) {
+  constexpr absl::string_view kHloA = R"(
+HloModule m_a
+%scale_alpha (amax: bf16[]) -> bf16[] {
+  ROOT %amax = bf16[] parameter(0)
+}
+ENTRY %main {
+  %input = bf16[16,256] parameter(0)
+  %filter = f8e4m3fn[256,16] parameter(1)
+  ROOT %conv = f32[16,16] convolution(%input, %filter),
+    dim_labels=bf_io->bf,
+    block_scaling_config={lhs={block_sizes=1x256 quantization_config={scales_type=f8e8m0fnu values_type=f8e4m3fn scale_fn=%scale_alpha}}}
+})";
+  constexpr absl::string_view kHloB = R"(
+HloModule m_b
+%scale_beta (amax: bf16[]) -> bf16[] {
+  ROOT %amax = bf16[] parameter(0)
+}
+ENTRY %main {
+  %input = bf16[16,256] parameter(0)
+  %filter = f8e4m3fn[256,16] parameter(1)
+  ROOT %conv = f32[16,16] convolution(%input, %filter),
+    dim_labels=bf_io->bf,
+    block_scaling_config={lhs={block_sizes=1x256 quantization_config={scales_type=f8e8m0fnu values_type=f8e4m3fn scale_fn=%scale_beta}}}
+})";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module_a,
+                       ParseAndReturnVerifiedModule(kHloA));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module_b,
+                       ParseAndReturnVerifiedModule(kHloB));
+
+  // Canonical() on the entry computation / convolution and module Fingerprint()
+  // must ignore scale_fn computation names.
+  EXPECT_EQ(
+      module_a->entry_computation()->ToString(HloPrintOptions::Canonical()),
+      module_b->entry_computation()->ToString(HloPrintOptions::Canonical()));
+  EXPECT_EQ(module_a->ToString(HloPrintOptions::Fingerprint()),
+            module_b->ToString(HloPrintOptions::Fingerprint()));
+
+  const HloInstruction* conv_a =
+      module_a->entry_computation()->root_instruction();
+  const HloInstruction* conv_b =
+      module_b->entry_computation()->root_instruction();
+  EXPECT_TRUE(conv_a->Identical(
+      *conv_b,
+      [](const HloInstruction* a, const HloInstruction* b) {
+        return ShapeUtil::Equal(a->shape(), b->shape());
+      },
+      [](const HloComputation* a, const HloComputation* b) {
+        return a->Equal(*b, /*is_layout_sensitive=*/true);
+      }));
+
+  // Different scale_fn bodies make Identical() return false.
+  constexpr absl::string_view kHloC = R"(
+HloModule m_c
+%scale_gamma (amax: bf16[]) -> bf16[] {
+  %amax = bf16[] parameter(0)
+  %two = bf16[] constant(2.0)
+  ROOT %out = bf16[] multiply(%amax, %two)
+}
+ENTRY %main {
+  %input = bf16[16,256] parameter(0)
+  %filter = f8e4m3fn[256,16] parameter(1)
+  ROOT %conv = f32[16,16] convolution(%input, %filter),
+    dim_labels=bf_io->bf,
+    block_scaling_config={lhs={block_sizes=1x256 quantization_config={scales_type=f8e8m0fnu values_type=f8e4m3fn scale_fn=%scale_gamma}}}
+})";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module_c,
+                       ParseAndReturnVerifiedModule(kHloC));
+  const HloInstruction* conv_c =
+      module_c->entry_computation()->root_instruction();
+  EXPECT_FALSE(conv_a->Identical(
+      *conv_c,
+      [](const HloInstruction* a, const HloInstruction* b) {
+        return ShapeUtil::Equal(a->shape(), b->shape());
+      },
+      [](const HloComputation* a, const HloComputation* b) {
+        return a->Equal(*b, /*is_layout_sensitive=*/true);
+      }));
+
+  // Cloning preserves and remaps called_computations into the cloned module.
+  std::unique_ptr<HloModule> cloned = module_a->Clone();
+  const HloInstruction* cloned_conv =
+      cloned->entry_computation()->root_instruction();
+  ASSERT_EQ(cloned_conv->called_computations().size(), 1);
+  EXPECT_EQ(cloned_conv->called_computations()[0]->parent(), cloned.get());
+  EXPECT_NE(cloned_conv->called_computations()[0],
+            conv_a->called_computations()[0]);
+
+  // RemoveUnusedComputations retains the convolution's scale_fn.
+  ASSERT_OK(cloned->RemoveUnusedComputations());
+  EXPECT_EQ(cloned->computation_count(), 2);
+}
+
 TEST_F(HloInstructionTest, GetStackTraceStringFromStackFrameId) {
   auto module = CreateNewVerifiedModule();
   HloComputation::Builder builder("main");

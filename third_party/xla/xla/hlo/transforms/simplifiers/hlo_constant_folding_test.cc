@@ -1963,5 +1963,38 @@ TEST_F(HloConstantFoldingTest, NestedCallWhereOriginalCallerIsFolded) {
   EXPECT_THAT(RunFileCheck(module->ToString(), hlo_string), IsOkAndHolds(true));
 }
 
+TEST_F(HloConstantFoldingTest, DoesNotFoldBlockQuantizedConvolution) {
+  constexpr absl::string_view kHlo = R"(
+    HloModule const_fold_block_quant_conv
+    %scale_fn (amax: bf16[]) -> bf16[] {
+      ROOT %amax = bf16[] parameter(0)
+    }
+    ENTRY %main {
+      %lhs = bf16[2,16] constant({...})
+      %rhs = f8e4m3fn[16,2] constant({...})
+      ROOT %conv = f32[2,2] convolution(%lhs, %rhs),
+        dim_labels=bf_io->bf,
+        block_scaling_config={lhs={block_sizes=1x16 quantization_config={scales_type=f8e8m0fnu values_type=f8e4m3fn scale_fn=%scale_fn}}}
+    })";
+  {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnVerifiedModule(kHlo));
+    HloConstantFolding constant_folding;
+    EXPECT_THAT(RunHloPass(&constant_folding, module.get()),
+                IsOkAndHolds(false));
+    EXPECT_EQ(module->entry_computation()->root_instruction()->opcode(),
+              HloOpcode::kConvolution);
+  }
+  {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         ParseAndReturnVerifiedModule(kHlo));
+    HloConstantFolding constant_folding(LateFoldingOptions());
+    EXPECT_THAT(RunHloPass(&constant_folding, module.get()),
+                IsOkAndHolds(false));
+    EXPECT_EQ(module->entry_computation()->root_instruction()->opcode(),
+              HloOpcode::kConvolution);
+  }
+}
+
 }  // namespace
 }  // namespace xla

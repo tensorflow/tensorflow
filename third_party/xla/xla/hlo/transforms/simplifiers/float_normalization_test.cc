@@ -1155,5 +1155,38 @@ TEST_F(FloatNormalizationTest, ConvertCalledComputationsDeterministicOrder) {
             "convert.8");
 }
 
+TEST_F(FloatNormalizationTest, SkipsBlockQuantizedConvolution) {
+  constexpr absl::string_view kHlo = R"(
+    HloModule block_quant_conv
+    %scale_fn (amax: bf16[]) -> bf16[] {
+      %amax = bf16[] parameter(0)
+      %two = bf16[] constant(2.0)
+      ROOT %scaled = bf16[] multiply(%amax, %two)
+    }
+    ENTRY main {
+      p0 = bf16[16,256] parameter(0)
+      p1 = f8e4m3fn[256,16] parameter(1)
+      %mapped = bf16[16,256] map(p0), dimensions={0,1}, to_apply=%scale_fn
+      %conv = f32[16,16] convolution(p0, p1),
+        dim_labels=bf_io->bf,
+        block_scaling_config={lhs={block_sizes=1x256 quantization_config={scales_type=f8e8m0fnu values_type=f8e4m3fn scale_fn=%scale_fn}}}
+      ROOT %out = (f32[16,16], bf16[16,256]) tuple(%conv, %mapped)
+    })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  FloatSupport bf16_support(BF16, F32);
+  FloatNormalization normalization(&bf16_support);
+  ASSERT_OK(normalization.Run(module.get()).status());
+  const HloInstruction* conv =
+      module->entry_computation()->GetInstructionWithName("conv");
+  ASSERT_NE(conv, nullptr);
+  EXPECT_EQ(conv->operand(0)->shape().element_type(), BF16);
+  const HloComputation* conv_scale_fn = conv->called_computations()[0];
+  EXPECT_EQ(conv_scale_fn->parameter_instruction(0)->shape().element_type(),
+            BF16);
+  EXPECT_EQ(conv_scale_fn->root_instruction()->shape().element_type(), BF16);
+  EXPECT_EQ(conv_scale_fn->root_instruction()->opcode(), HloOpcode::kMultiply);
+  EXPECT_OK(verifier().Run(module.get()).status());
+}
 }  // namespace
 }  // namespace xla

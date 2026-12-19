@@ -94,6 +94,8 @@ TEST_F(HloOpcodeTestP, EmbeddedCallContext) {
             GetInstructionCallContext(HloOpcode::kFusion));
   EXPECT_EQ(CallContext::kEmbedded,
             GetInstructionCallContext(HloOpcode::kCustomCall));
+  EXPECT_EQ(CallContext::kEmbedded,
+            GetInstructionCallContext(HloOpcode::kConvolution));
 }
 INSTANTIATE_TEST_SUITE_P(HloOpcodeTestSuite, HloOpcodeTestP,
                          testing::ValuesIn(GetAllCodes()));

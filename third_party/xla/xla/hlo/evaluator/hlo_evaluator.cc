@@ -67,6 +67,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instruction_utils.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_opcode.h"
+#include "xla/hlo/utils/hlo_query.h"
 #include "xla/index_util.h"
 #include "xla/layout.h"
 #include "xla/layout_util.h"
@@ -7112,6 +7113,11 @@ absl::Status EvaluateScaledDotSlowPathWithLiterals(
 }  // namespace
 
 absl::Status HloEvaluator::HandleConvolution(const HloInstruction* conv) {
+  if (hlo_query::IsScaledConvolution(*conv)) {
+    return Unimplemented(
+        "Evaluating block scaled convolutions is not supported: %s",
+        conv->ToString());
+  }
   auto lhs = conv->operand(0);
   auto rhs = conv->operand(1);
   const auto& window = conv->window();

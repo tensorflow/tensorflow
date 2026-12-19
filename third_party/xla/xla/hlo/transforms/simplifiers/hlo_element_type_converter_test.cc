@@ -15,10 +15,14 @@ limitations under the License.
 
 #include "xla/hlo/transforms/simplifiers/hlo_element_type_converter.h"
 
+#include <memory>
 #include <string>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/strings/string_view.h"
+#include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/hlo/utils/hlo_matchers.h"
 #include "xla/xla_data.pb.h"
@@ -193,6 +197,33 @@ TEST_F(HloElementTypeConverterTest, BitcastConvertIsUnmodified) {
   HloElementTypeConverter converter(BF16, F32);
   TF_ASSERT_OK_AND_ASSIGN(bool converted, RunHloPass(&converter, module.get()));
   EXPECT_FALSE(converted);
+}
+
+TEST_F(HloElementTypeConverterTest,
+       BlockQuantizedConvolutionWithCalledComputationSkipped) {
+  constexpr absl::string_view kHloString = R"(
+  HloModule test
+
+  %scale_fn (amax: bf16[]) -> bf16[] {
+    %amax = bf16[] parameter(0)
+    %two = bf16[] constant(2.0)
+    ROOT %scaled = bf16[] multiply(%amax, %two)
+  }
+
+  ENTRY test {
+    p0 = bf16[16,256] parameter(0)
+    p1 = f8e4m3fn[256,16] parameter(1)
+    ROOT conv = f32[16,16] convolution(p0, p1),
+      dim_labels=bf_io->bf,
+      block_scaling_config={lhs={block_sizes=1x256 quantization_config={scales_type=f8e8m0fnu values_type=f8e4m3fn scale_fn=%scale_fn}}}
+  })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHloString));
+  HloElementTypeConverter converter(BF16, F32);
+  ASSERT_OK(RunHloPass(&converter, module.get()).status());
+  const HloInstruction* conv = module->entry_computation()->root_instruction();
+  EXPECT_EQ(conv->operand(0)->shape().element_type(), BF16);
+  EXPECT_EQ(conv->called_computations().size(), 1);
 }
 
 }  // namespace

@@ -118,6 +118,33 @@ INSTANTIATE_TEST_SUITE_P(NoUpcast, OperandUpcasterTest,
                          ::testing::Values(std::make_tuple(F32, F32, BF16),
                                            std::make_tuple(S32, S32, U32)));
 
+using OperandUpcasterConvTest = HloHardwareIndependentTestBase;
+
+TEST_F(OperandUpcasterConvTest, SkipsBlockQuantizedConvolution) {
+  constexpr absl::string_view kHlo = R"(
+  HloModule module
+  %scale_fn (amax: bf16[]) -> bf16[] {
+    ROOT %amax = bf16[] parameter(0)
+  }
+  ENTRY main {
+    p0 = bf16[16,256] parameter(0)
+    p1 = bf16[256,16] parameter(1)
+    ROOT conv = f32[16,16] convolution(p0, p1),
+      dim_labels=bf_io->bf,
+      block_scaling_config={lhs={block_sizes=1x256 quantization_config={scales_type=f8e8m0fnu values_type=f8e4m3fn scale_fn=%scale_fn}}}
+  })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(bool upcasted, OperandUpcaster().Run(module.get()));
+  EXPECT_FALSE(upcasted);
+  EXPECT_EQ(module->entry_computation()
+                ->root_instruction()
+                ->operand(0)
+                ->shape()
+                .element_type(),
+            BF16);
+}
+
 }  // namespace
 
 }  // namespace xla
