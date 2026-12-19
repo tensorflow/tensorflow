@@ -1419,6 +1419,11 @@ class MaxPoolingNoMaskV2Op<GPUDevice, T> : public OpKernel {
     OP_REQUIRES_OK(context, context->GetAttr("data_format", &data_format));
     OP_REQUIRES(context, FormatFromString(data_format, &data_format_),
                 absl::InvalidArgumentError("Invalid data format"));
+    OP_REQUIRES(context,
+                data_format_ == FORMAT_NHWC || data_format_ == FORMAT_NCHW,
+                absl::InvalidArgumentError(absl::StrCat(
+                    "MaxPoolingNoMaskV2Op only supports NHWC or NCHW. Got: ",
+                    data_format)));
     if (context->num_inputs() == 1) {
       OP_REQUIRES_OK(context, context->GetAttr("ksize", &ksize_));
       OP_REQUIRES(context, ksize_.size() == 4,
