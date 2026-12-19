@@ -467,11 +467,11 @@ TEST_F(DebugIOUtilsTest, PublishTensorConcurrentlyToPartiallyOverlappingPaths) {
   }
 
   mutex mu;
-  std::vector<std::string> dump_roots TF_GUARDED_BY(mu);
-  std::vector<std::string> dump_file_paths TF_GUARDED_BY(mu);
+  std::vector<std::string> dump_roots /* TF_GUARDED_BY(mu) */;
+  std::vector<std::string> dump_file_paths /* TF_GUARDED_BY(mu) */;
 
-  int dump_count TF_GUARDED_BY(mu) = 0;
-  int done_count TF_GUARDED_BY(mu) = 0;
+  int dump_count /* TF_GUARDED_BY(mu) */ = 0;
+  int done_count /* TF_GUARDED_BY(mu) */ = 0;
   absl::Notification all_done;
 
   auto fn = [this, &dump_count, &done_count, &mu, &dump_root_base, &dump_roots,
