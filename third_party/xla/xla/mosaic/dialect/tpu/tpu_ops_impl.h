@@ -2596,6 +2596,53 @@ struct OpVerifiers : private DialectBindings {
     return success();
   }
 
+  template <typename TopKOpT>
+  static LogicalResult verifyTopKOp(TopKOpT op) {
+    VectorType in_ty = op.getInput().getType();
+    VectorType val_ty = op.getValues().getType();
+    VectorType idx_ty = op.getIndices().getType();
+    if (val_ty.getElementType() != in_ty.getElementType()) {
+      return op.emitOpError(
+          "Values result element type must match input element type");
+    }
+
+    // SameOperandsAndResultRank checks the following:
+    CHECK_EQ(in_ty.getRank(), val_ty.getRank());
+    CHECK_EQ(in_ty.getRank(), idx_ty.getRank());
+
+    const ArrayRef<int64_t> in_shape = in_ty.getShape();
+    const ArrayRef<int64_t> val_shape = val_ty.getShape();
+    const ArrayRef<int64_t> idx_shape = idx_ty.getShape();
+    const int64_t axis = op.getAxis();
+    if (axis < 0 || axis >= in_ty.getRank()) {
+      return op.emitOpError("Axis must be in [0, ")
+             << in_ty.getRank() << "), but got " << axis;
+    }
+    if (val_shape != idx_shape) {
+      return op.emitOpError("Values and indices result shapes must match");
+    }
+    const int64_t k = val_shape[axis];
+    if (k <= 0 || k > in_shape[axis]) {
+      return op.emitOpError("Top-k size must be in [1, ")
+             << in_shape[axis] << "], but got " << k;
+    }
+    for (int64_t i = 0; i < in_ty.getRank(); ++i) {
+      if (i != axis && val_shape[i] != in_shape[i]) {
+        return op.emitOpError("Expected output dimension ")
+               << i << " to have size " << in_shape[i] << ", but got "
+               << val_shape[i];
+      }
+    }
+    const int64_t max_index = in_shape[axis] - 1;
+    const unsigned idx_bitwidth = idx_ty.getElementTypeBitWidth();
+    if (static_cast<uint64_t>(max_index) > llvm::maxUIntN(idx_bitwidth)) {
+      return op.emitOpError("Reduction dimension size ")
+             << in_shape[axis] << " is too large for " << idx_bitwidth
+             << "-bit unsigned indices";
+    }
+    return success();
+  }
+
   template <typename ReduceOpT>
   static LogicalResult verifyReduceOp(ReduceOpT op) {
     VectorType input_type = op.getInput().getType();

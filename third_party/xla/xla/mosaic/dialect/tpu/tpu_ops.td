@@ -192,6 +192,35 @@ def TPU_SortOp : TPU_Op<"sort", [Pure]> {
   let hasVerifier = 1;
 }
 
+def TPU_TopKOp : TPU_Op<"top_k", [Pure, SameOperandsAndResultRank]> {
+  let summary = "Finds the top-k (or bottom-k) values and indices along an axis.";
+  let description = [{
+    Finds the `k` largest (when `largest` is true) or smallest (when `largest`
+    is false) elements and their indices along `axis` of `input`, where `k` is
+    determined by the output dimension size along `axis`.
+
+    Output `indices` are interpreted as unsigned integers. Each slice along
+    `axis` must contain at least `k` elements distinct from `-inf` (when
+    `largest` is true) or `+inf` (when `largest` is false); otherwise duplicate
+    or out-of-bounds indices may be returned. When `is_stable` is false, the
+    relative order of equal elements and NaN handling are unspecified.
+  }];
+  let arguments = (ins
+    AnyVectorOfNonZeroRank:$input,
+    I32Attr:$axis,
+    DefaultValuedAttr<BoolAttr, "true">:$largest,
+    DefaultValuedAttr<BoolAttr, "false">:$is_stable
+  );
+  let results = (outs
+    AnyVectorOfNonZeroRank:$values,
+    VectorOfNonZeroRankOf<[I16, I32]>:$indices
+  );
+  let assemblyFormat = [{
+    $input prop-dict attr-dict `:` type($input) `->` `(` type($values) `,` type($indices) `)`
+  }];
+  let hasVerifier = 1;
+}
+
 def TPU_StoreOp : TPU_Op<"store", [DefaultMemWrite, AttrSizedOperandSegments]> {
   let arguments = (ins
     TPU_Vreg:$valueToStore,

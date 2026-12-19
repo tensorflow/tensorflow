@@ -2584,6 +2584,99 @@ TEST_F(TpuOpsVerificationTest, ReduceIndexOpNonReducedDimMismatch) {
                                     "size 200, but got 300")));
 }
 
+TEST_F(TpuOpsVerificationTest, TopKOpVerificationWorks) {
+  Value input = ConstantF32Vector(/*shape=*/{16, 300}, /*values=*/{1.0f});
+  auto top_k = Create<TopKOp>(
+      /*values=*/VectorType::get({16, 8}, builder().getF32Type()),
+      /*indices=*/VectorType::get({16, 8}, builder().getI32Type()),
+      /*input=*/input,
+      /*axis=*/builder().getI32IntegerAttr(1),
+      /*largest=*/builder().getBoolAttr(true),
+      /*is_stable=*/builder().getBoolAttr(false));
+  ASSERT_OK(VerifyOp(top_k));
+
+  Value input_1d = ConstantF32Vector(/*shape=*/{200}, /*values=*/{1.0f});
+  auto top_k_1d = Create<TopKOp>(
+      /*values=*/VectorType::get({8}, builder().getF32Type()),
+      /*indices=*/VectorType::get({8}, builder().getI32Type()),
+      /*input=*/input_1d,
+      /*axis=*/builder().getI32IntegerAttr(0),
+      /*largest=*/builder().getBoolAttr(false),
+      /*is_stable=*/builder().getBoolAttr(true));
+  ASSERT_OK(VerifyOp(top_k_1d));
+
+  Value input_bf16 = ConstantBF16Vector(/*shape=*/{16, 300}, /*value=*/1.0f);
+  auto top_k_bf16 = Create<TopKOp>(
+      /*values=*/VectorType::get({16, 8}, builder().getBF16Type()),
+      /*indices=*/VectorType::get({16, 8}, builder().getI32Type()),
+      /*input=*/input_bf16,
+      /*axis=*/builder().getI32IntegerAttr(1),
+      /*largest=*/builder().getBoolAttr(true),
+      /*is_stable=*/builder().getBoolAttr(false));
+  ASSERT_OK(VerifyOp(top_k_bf16));
+
+  Value input_i32 = ConstantI32Vector(/*shape=*/{16, 300}, /*values=*/{1});
+  auto top_k_i32 = Create<TopKOp>(
+      /*values=*/VectorType::get({16, 8}, builder().getI32Type()),
+      /*indices=*/VectorType::get({16, 8}, builder().getI32Type()),
+      /*input=*/input_i32,
+      /*axis=*/builder().getI32IntegerAttr(1),
+      /*largest=*/builder().getBoolAttr(true),
+      /*is_stable=*/builder().getBoolAttr(false));
+  ASSERT_OK(VerifyOp(top_k_i32));
+}
+
+TEST_F(TpuOpsVerificationTest, TopKOpInvalidCases) {
+  Value input = ConstantF32Vector(/*shape=*/{16, 300}, /*values=*/{1.0f});
+  EXPECT_THAT(VerifyOp(Create<TopKOp>(
+                  VectorType::get({16, 8}, builder().getBF16Type()),
+                  VectorType::get({16, 8}, builder().getI32Type()), input,
+                  builder().getI32IntegerAttr(1), builder().getBoolAttr(true),
+                  builder().getBoolAttr(false))),
+              StatusIs(_, HasSubstr("Values result element type must match")));
+  EXPECT_THAT(VerifyOp(Create<TopKOp>(
+                  VectorType::get({16, 8}, builder().getF32Type()),
+                  VectorType::get({16, 8}, builder().getI32Type()), input,
+                  builder().getI32IntegerAttr(-1), builder().getBoolAttr(true),
+                  builder().getBoolAttr(false))),
+              StatusIs(_, HasSubstr("Axis must be in [0, 2)")));
+  EXPECT_THAT(VerifyOp(Create<TopKOp>(
+                  VectorType::get({16, 8}, builder().getF32Type()),
+                  VectorType::get({16, 8}, builder().getI32Type()), input,
+                  builder().getI32IntegerAttr(2), builder().getBoolAttr(true),
+                  builder().getBoolAttr(false))),
+              StatusIs(_, HasSubstr("Axis must be in [0, 2)")));
+  EXPECT_THAT(
+      VerifyOp(Create<TopKOp>(VectorType::get({16, 8}, builder().getF32Type()),
+                              VectorType::get({16, 4}, builder().getI32Type()),
+                              input, builder().getI32IntegerAttr(1),
+                              builder().getBoolAttr(true),
+                              builder().getBoolAttr(false))),
+      StatusIs(_, HasSubstr("Values and indices result shapes must match")));
+  EXPECT_THAT(VerifyOp(Create<TopKOp>(
+                  VectorType::get({16, 301}, builder().getF32Type()),
+                  VectorType::get({16, 301}, builder().getI32Type()), input,
+                  builder().getI32IntegerAttr(1), builder().getBoolAttr(true),
+                  builder().getBoolAttr(false))),
+              StatusIs(_, HasSubstr("Top-k size must be in [1, 300]")));
+  EXPECT_THAT(
+      VerifyOp(Create<TopKOp>(VectorType::get({8, 8}, builder().getF32Type()),
+                              VectorType::get({8, 8}, builder().getI32Type()),
+                              input, builder().getI32IntegerAttr(1),
+                              builder().getBoolAttr(true),
+                              builder().getBoolAttr(false))),
+      StatusIs(_, HasSubstr("Expected output dimension 0 to have size 16")));
+
+  Value big_bf16 = ConstantBF16Vector(/*shape=*/{16, 65537}, /*value=*/1.0f);
+  EXPECT_THAT(
+      VerifyOp(Create<TopKOp>(VectorType::get({16, 8}, builder().getBF16Type()),
+                              VectorType::get({16, 8}, builder().getI16Type()),
+                              big_bf16, builder().getI32IntegerAttr(1),
+                              builder().getBoolAttr(true),
+                              builder().getBoolAttr(false))),
+      StatusIs(_, HasSubstr("is too large for 16-bit unsigned indices")));
+}
+
 TEST_F(TpuOpsVerificationTest, ReduceOpInvalidDim) {
   Value input = ConstantF32Vector(/*shape=*/{100, 200}, /*values=*/{1.0f});
   auto reduce = Create<ReduceOp>(
