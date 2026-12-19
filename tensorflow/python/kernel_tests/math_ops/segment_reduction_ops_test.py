@@ -782,6 +782,192 @@ class UnsortedSegmentTest(SegmentReductionHelper, parameterized.TestCase):
           )
       )
 
+  @parameterized.parameters(
+      (dtypes_lib.bfloat16, 512),
+      (dtypes_lib.bfloat16, 1024),
+      (dtypes_lib.bfloat16, 4096),
+      (dtypes_lib.float16, 4096),
+      (dtypes_lib.float16, 8192),
+  )
+  @test_util.run_in_graph_and_eager_modes
+  def testUnsortedSegmentReducedPrecisionLargeSegments(self, dtype, n):
+    """Verifies sum, mean, and sqrt_n do not saturate on large segments."""
+    base_1d = np.tile(np.array([0.0, 1.0], dtype=np.float32), n // 2)
+    base_1d = np.concatenate([base_1d, np.array([7.0], dtype=np.float32)])
+    ids_np = np.zeros(n + 1, dtype=np.int32)
+    ids_np[-1] = -1  # Dropped negative segment ID.
+    expected_sum_val = float(n // 2)
+    expected_mean_val = 0.5
+    expected_sqrtn_val = expected_sum_val / np.sqrt(float(n))
+    gpu_options = [False] + ([True] if test.is_gpu_available() else [])
+
+    for inner_shape in [(), (4,)]:
+      data_np = (
+          np.broadcast_to(base_1d[:, None], (n + 1,) + inner_shape).copy()
+          if inner_shape
+          else base_1d
+      )
+      expected_sum = np.zeros((2,) + inner_shape, dtype=np.float32)
+      expected_mean = np.zeros((2,) + inner_shape, dtype=np.float32)
+      expected_sqrtn = np.zeros((2,) + inner_shape, dtype=np.float32)
+      expected_sum[0] = expected_sum_val
+      expected_mean[0] = expected_mean_val
+      expected_sqrtn[0] = expected_sqrtn_val
+      for use_gpu in gpu_options:
+        device_name = "/device:GPU:0" if use_gpu else "/device:CPU:0"
+        with (
+            self.session(use_gpu=use_gpu, force_gpu=use_gpu),
+            ops.device(device_name),
+        ):
+          data = constant_op.constant(data_np, dtype=dtype)
+          ids = constant_op.constant(ids_np, dtype=dtypes_lib.int32)
+          sum_val = self.evaluate(
+              math_ops.unsorted_segment_sum(data, ids, num_segments=2)
+          )
+          mean_val = self.evaluate(
+              math_ops.unsorted_segment_mean(data, ids, num_segments=2)
+          )
+          sqrtn_val = self.evaluate(
+              math_ops.unsorted_segment_sqrt_n(data, ids, num_segments=2)
+          )
+          self.assertEqual(sum_val.dtype, dtype.as_numpy_dtype)
+          self.assertEqual(mean_val.dtype, dtype.as_numpy_dtype)
+          self.assertEqual(sqrtn_val.dtype, dtype.as_numpy_dtype)
+          self.assertAllCloseAccordingToType(expected_sum, sum_val)
+          self.assertAllCloseAccordingToType(expected_mean, mean_val)
+          self.assertAllCloseAccordingToType(expected_sqrtn, sqrtn_val)
+
+  @parameterized.parameters(dtypes_lib.int32, dtypes_lib.int64)
+  @test_util.run_in_graph_and_eager_modes
+  def testUnsortedSegmentMeanFloat16LargeCount(self, index_dtype):
+    """Keeps float16 segment counts above 65504 finite during scaling."""
+    n = 70000
+    ids_np = np.zeros(n, dtype=index_dtype.as_numpy_dtype)
+    cases = [
+        (
+            np.tile(np.array([0.0, 1.0], dtype=np.float16), n // 2),
+            0.5,
+            35000.0 / np.sqrt(float(n)),
+        ),
+        (
+            np.ones(n, dtype=np.float16),
+            1.0,
+            np.sqrt(float(n)),
+        ),
+    ]
+    gpu_options = [False] + ([True] if test.is_gpu_available() else [])
+
+    for data_np, expected_mean_val, expected_sqrtn_val in cases:
+      expected_sqrtn = np.array([expected_sqrtn_val], dtype=np.float32)
+      for use_gpu in gpu_options:
+        device_name = "/device:GPU:0" if use_gpu else "/device:CPU:0"
+        with (
+            self.session(use_gpu=use_gpu, force_gpu=use_gpu),
+            ops.device(device_name),
+        ):
+          data = constant_op.constant(data_np, dtype=dtypes_lib.float16)
+          ids = constant_op.constant(ids_np, dtype=index_dtype)
+          mean_val = self.evaluate(
+              math_ops.unsorted_segment_mean(data, ids, num_segments=1)
+          )
+          sqrtn_val = self.evaluate(
+              math_ops.unsorted_segment_sqrt_n(data, ids, num_segments=1)
+          )
+          self.assertEqual(mean_val.dtype, np.float16)
+          self.assertEqual(sqrtn_val.dtype, np.float16)
+          self.assertAllClose(
+              mean_val, [expected_mean_val], rtol=1e-2, atol=1e-2
+          )
+          self.assertAllClose(sqrtn_val, expected_sqrtn, rtol=1e-2, atol=1e-2)
+
+  @parameterized.parameters(dtypes_lib.complex64, dtypes_lib.complex128)
+  @test_util.run_in_graph_and_eager_modes
+  def testUnsortedSegmentMeanAndSqrtNComplex(self, dtype):
+    """Verifies unsorted_segment_mean and sqrt_n support complex dtypes."""
+    data_np = np.array([1 + 2j, 3 + 4j, 5 + 6j, 9 + 9j])
+    ids_np = np.array([0, 0, 1, -1], dtype=np.int32)
+    expected_mean = np.array([2 + 3j, 5 + 6j, 0 + 0j])
+    expected_sqrtn = np.array([(4 + 6j) / np.sqrt(2.0), 5 + 6j, 0 + 0j])
+    gpu_options = [False] + (
+        [True] if test.is_gpu_available(cuda_only=True) else []
+    )
+
+    for use_gpu in gpu_options:
+      device_name = "/device:GPU:0" if use_gpu else "/device:CPU:0"
+      with (
+          self.session(use_gpu=use_gpu, force_gpu=use_gpu),
+          ops.device(device_name),
+      ):
+        data = constant_op.constant(data_np, dtype=dtype)
+        ids = constant_op.constant(ids_np, dtype=dtypes_lib.int32)
+        mean_val = self.evaluate(
+            math_ops.unsorted_segment_mean(data, ids, num_segments=3)
+        )
+        sqrtn_val = self.evaluate(
+            math_ops.unsorted_segment_sqrt_n(data, ids, num_segments=3)
+        )
+        self.assertEqual(mean_val.dtype, dtype.as_numpy_dtype)
+        self.assertEqual(sqrtn_val.dtype, dtype.as_numpy_dtype)
+        self.assertAllCloseAccordingToType(expected_mean, mean_val)
+        self.assertAllCloseAccordingToType(expected_sqrtn, sqrtn_val)
+
+  @parameterized.parameters(
+      (dtypes_lib.bfloat16, 32768),
+      (dtypes_lib.float16, 32768),
+      (dtypes_lib.bfloat16, 65536),
+      (dtypes_lib.float16, 65536),
+  )
+  @test_util.run_in_graph_and_eager_modes
+  def testUnsortedSegmentReducedPrecisionInt16Ids(self, dtype, n):
+    """Verifies int16 segment_ids with >= 32768 entries do not return zero."""
+    base_1d = np.tile(np.array([0.0, 1.0], dtype=np.float32), n // 2)
+    ids_np = np.zeros(n, dtype=np.int16)
+    expected_sum_val = float(n // 2)
+    for inner_shape in [(), (4,)]:
+      data_np = (
+          np.broadcast_to(base_1d[:, None], (n,) + inner_shape).copy()
+          if inner_shape
+          else base_1d
+      )
+      expected = np.zeros((2,) + inner_shape, dtype=np.float32)
+      expected[0] = expected_sum_val
+      with self.session(use_gpu=False), ops.device("/device:CPU:0"):
+        data = constant_op.constant(data_np, dtype=dtype)
+        ids = constant_op.constant(ids_np, dtype=dtypes_lib.int16)
+        out = self.evaluate(
+            math_ops.unsorted_segment_sum(data, ids, num_segments=2)
+        )
+        self.assertEqual(out.dtype, dtype.as_numpy_dtype)
+        self.assertAllCloseAccordingToType(expected, out)
+
+  @parameterized.parameters(dtypes_lib.bfloat16, dtypes_lib.float16)
+  @test_util.run_in_graph_and_eager_modes
+  def testUnsortedSegmentReducedPrecisionEmptyAndAllNegative(self, dtype):
+    """Verifies empty inputs and all-negative IDs fill output with zeros."""
+    cases = [
+        (np.zeros((0, 4), dtype=np.float32), np.zeros((0,), dtype=np.int32)),
+        (
+            np.ones((3, 4), dtype=np.float32),
+            np.array([-1, -1, -1], dtype=np.int32),
+        ),
+    ]
+    expected = np.zeros((2, 4), dtype=dtype.as_numpy_dtype)
+    gpu_options = [False] + ([True] if test.is_gpu_available() else [])
+    for data_np, ids_np in cases:
+      for use_gpu in gpu_options:
+        device_name = "/device:GPU:0" if use_gpu else "/device:CPU:0"
+        with (
+            self.session(use_gpu=use_gpu, force_gpu=use_gpu),
+            ops.device(device_name),
+        ):
+          data = constant_op.constant(data_np, dtype=dtype)
+          ids = constant_op.constant(ids_np, dtype=dtypes_lib.int32)
+          out = self.evaluate(
+              math_ops.unsorted_segment_sum(data, ids, num_segments=2)
+          )
+          self.assertEqual(out.dtype, dtype.as_numpy_dtype)
+          self.assertAllEqual(expected, out)
+
 
 class SparseSegmentReductionHelper(SegmentReductionHelper):
 

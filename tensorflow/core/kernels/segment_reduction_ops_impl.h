@@ -349,6 +349,26 @@ class SegmentReductionGPUOp : public AsyncOpKernel {
 
 namespace functor {
 
+template <typename T>
+struct SumOp;
+
+template <typename ReductionF, typename T>
+struct UnsortedSegmentReduceType {
+  using type = T;
+};
+
+// Accumulate reduced-precision sums in float32 to avoid saturation, matching
+// SparseSegmentReductionOp and ReduceType in segment_reduction_ops_gpu.cu.h.
+template <>
+struct UnsortedSegmentReduceType<SumOp<Eigen::half>, Eigen::half> {
+  using type = float;
+};
+
+template <>
+struct UnsortedSegmentReduceType<SumOp<bfloat16>, bfloat16> {
+  using type = float;
+};
+
 // The ReductionFunctor implementation for CPU.
 template <typename T, typename Index, typename InitialValueF,
           typename ReductionF>
@@ -358,8 +378,8 @@ struct UnsortedSegmentFunctor<CPUDevice, T, Index, InitialValueF, ReductionF> {
                   typename TTypes<T, 2>::ConstTensor data,
                   typename TTypes<T, 2>::Tensor output) {
     auto cpu_device = ctx->eigen_cpu_device();
-    output.device(cpu_device) = output.constant(InitialValueF()());
     if (data.size() == 0) {
+      output.device(cpu_device) = output.constant(InitialValueF()());
       return;
     }
 
@@ -369,21 +389,13 @@ struct UnsortedSegmentFunctor<CPUDevice, T, Index, InitialValueF, ReductionF> {
     const int64_t inner_dim = data.dimension(1);
     const T* data_ptr = data.data();
     T* out_ptr = output.data();
-    ReductionF reduction;
 
     const bool is_inner_dim_1d = inner_dim == 1;
 
     // `num_real_segment` counts the rows actually reduced from input,
-    // the rows with negative segment index will be excluded.
-    // It will be used for cost model.
+    // excluding rows with negative segment indices.
+    // It gates the empty-reduction early return and feeds the cost model.
     int64_t num_real_segment = N;
-    // `num_reductions` counts the rows actually reduced in output,
-    // the rows only filled with InitialValueF() will be excluded.
-    int64_t num_reductions = 0;
-    // `row_counter` records how many input rows will be reduced in each
-    // output row, the row only fills with InitialValueF() will keep 0.
-    // Length of non-zero elements is `num_reductions`.
-    std::vector<Index> row_counter(num_segments, 0);
 
     for (int64_t i = 0; i < N; ++i) {
       Index j = internal::SubtleMustCopy(segment_ids(i));
@@ -395,12 +407,13 @@ struct UnsortedSegmentFunctor<CPUDevice, T, Index, InitialValueF, ReductionF> {
                   errors::InvalidArgument(
                       "segment_ids", SliceDebugString(segment_ids_shape, i),
                       " = ", j, " is out of range [0, ", num_segments, ")"));
-      if (row_counter[j] == 0) num_reductions++;
-      row_counter[j]++;
     }
 
     // Nothing to reduce. All output values equal to `InitialValueF()`.
-    if (num_reductions == 0) return;
+    if (num_real_segment == 0) {
+      output.device(cpu_device) = output.constant(InitialValueF()());
+      return;
+    }
 
     // Parallelize by `num_segments`. It's simple, efficient and safe
     // (no data dependency):
@@ -412,26 +425,8 @@ struct UnsortedSegmentFunctor<CPUDevice, T, Index, InitialValueF, ReductionF> {
     //   | b1 |  | 1 |
     //   | a1 |  | 0 |
     //
-    // TODO(intel-tf): Balance workload in `row_counter` to make parallelism
-    //                 more efficient.
-    auto reductionWorker = [&](int64_t begin, int64_t end) -> void {
-      for (int64_t i = 0; i < N; i++) {
-        Index j = internal::SubtleMustCopy(segment_ids(i));
-        // If `j` is in work scope of this worker, do the reduction.
-        if (j >= begin && j < end) {
-          reduction(data.template chip<0>(i), output.template chip<0>(j));
-        }
-      }
-    };
-    auto reductionWorker1D = [&](int64_t begin, int64_t end) -> void {
-      for (int64_t i = 0; i < N; i++) {
-        Index j = internal::SubtleMustCopy(segment_ids(i));
-        // If `j` is in work scope of this worker, do the reduction.
-        if (j >= begin && j < end) {
-          reduction(data_ptr[i], out_ptr[j]);
-        }
-      }
-    };
+    // TODO(intel-tf): Track per-segment row counts to balance workload and make
+    //                 parallelism more efficient.
     // Reduction functors includes Sum, Max, Min, etc. Simply consider it
     // will cost 5 cycles per operation.
     const int64_t kAverTaskSize = num_real_segment / num_segments;
@@ -439,10 +434,74 @@ struct UnsortedSegmentFunctor<CPUDevice, T, Index, InitialValueF, ReductionF> {
     const int64_t input_bytes = sizeof(T) * inner_dim * kAverTaskSize;
     const int64_t output_bytes = sizeof(T) * inner_dim * kAverTaskSize;
     const Eigen::TensorOpCost cost(input_bytes, output_bytes, compute_cycles);
-    if (is_inner_dim_1d) {
-      cpu_device.parallelFor(num_segments, cost, reductionWorker1D);
+
+    using Treduce = typename UnsortedSegmentReduceType<ReductionF, T>::type;
+    if constexpr (!std::is_same_v<Treduce, T>) {
+      Tensor acc;
+      OP_REQUIRES_OK(ctx, ctx->allocate_temp(
+                              DataTypeToEnum<Treduce>::value,
+                              TensorShape({num_segments, inner_dim}), &acc));
+      auto acc_matrix = acc.matrix<Treduce>();
+      Treduce* acc_ptr = acc_matrix.data();
+      const Treduce init_val = static_cast<Treduce>(InitialValueF()());
+      if (is_inner_dim_1d) {
+        auto accWorker1D = [&](int64_t begin, int64_t end) -> void {
+          std::fill(acc_ptr + begin, acc_ptr + end, init_val);
+          for (int64_t i = 0; i < N; i++) {
+            Index j = internal::SubtleMustCopy(segment_ids(i));
+            if (j >= begin && j < end) {
+              acc_ptr[j] += static_cast<Treduce>(data_ptr[i]);
+            }
+          }
+          for (int64_t j = begin; j < end; ++j) {
+            out_ptr[j] = static_cast<T>(acc_ptr[j]);
+          }
+        };
+        cpu_device.parallelFor(num_segments, cost, accWorker1D);
+      } else {
+        auto accWorker = [&](int64_t begin, int64_t end) -> void {
+          std::fill(acc_ptr + begin * inner_dim, acc_ptr + end * inner_dim,
+                    init_val);
+          for (int64_t i = 0; i < N; i++) {
+            Index j = internal::SubtleMustCopy(segment_ids(i));
+            if (j >= begin && j < end) {
+              acc_matrix.template chip<0>(j) +=
+                  data.template chip<0>(i).template cast<Treduce>();
+            }
+          }
+          for (int64_t j = begin; j < end; ++j) {
+            output.template chip<0>(j) =
+                acc_matrix.template chip<0>(j).template cast<T>();
+          }
+        };
+        cpu_device.parallelFor(num_segments, cost, accWorker);
+      }
     } else {
-      cpu_device.parallelFor(num_segments, cost, reductionWorker);
+      output.device(cpu_device) = output.constant(InitialValueF()());
+      ReductionF reduction;
+      auto reductionWorker = [&](int64_t begin, int64_t end) -> void {
+        for (int64_t i = 0; i < N; i++) {
+          Index j = internal::SubtleMustCopy(segment_ids(i));
+          // If `j` is in work scope of this worker, do the reduction.
+          if (j >= begin && j < end) {
+            reduction(data.template chip<0>(i), output.template chip<0>(j));
+          }
+        }
+      };
+      auto reductionWorker1D = [&](int64_t begin, int64_t end) -> void {
+        for (int64_t i = 0; i < N; i++) {
+          Index j = internal::SubtleMustCopy(segment_ids(i));
+          // If `j` is in work scope of this worker, do the reduction.
+          if (j >= begin && j < end) {
+            reduction(data_ptr[i], out_ptr[j]);
+          }
+        }
+      };
+      if (is_inner_dim_1d) {
+        cpu_device.parallelFor(num_segments, cost, reductionWorker1D);
+      } else {
+        cpu_device.parallelFor(num_segments, cost, reductionWorker);
+      }
     }
   }
 };
@@ -539,8 +598,8 @@ class UnsortedSegmentReductionOp : public OpKernel {
     // Use kint32max for every index type. Although an int64 index could
     // represent 2^31, that value is not representable as a signed int32 and
     // would wrap if any downstream code performs 32-bit indexing; a uniform
-    // bound avoids that edge case. Nothing practical is lost, since the CPU
-    // functor already allocates std::vector<Index> row_counter(num_segments).
+    // bound avoids that edge case. Nothing practical is lost, since non-empty
+    // output tensors already scale with num_segments.
     const int64_t kMaxSegments =
         static_cast<int64_t>(std::numeric_limits<int32_t>::max());
     OP_REQUIRES(context, num_segments_val <= kMaxSegments,

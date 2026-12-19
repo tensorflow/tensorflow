@@ -4715,12 +4715,24 @@ def _unsorted_segment_N(data, segment_ids, num_segments):
       IDs.
 
   Returns:
-    A `Tensor` with the number of segment entries with 0-entries set to 1.
+    A `Tensor` with the number of segment entries with 0-entries set to 1. For
+    `float16` and `bfloat16` inputs, returns `float32` counts so accumulation
+    avoids 16-bit saturation (exact up to 2^24) and counts above 65504 stay
+    finite. For complex inputs, returns `data.dtype.real_dtype` counts.
   """
   num_segments = ops.convert_to_tensor(num_segments)
   # bincount doesn't support negative indices so we use unsorted_segment_sum
   segment_ids_shape = array_ops.shape_internal(segment_ids)
-  ones_tensor = array_ops.ones(segment_ids_shape, dtype=data.dtype)
+  base_dtype = data.dtype.base_dtype
+  if base_dtype in (dtypes.float16, dtypes.bfloat16):
+    # Use float32 rather than int32 (host-memory-only Fill on GPU) or
+    # data.dtype (16-bit saturation and loss of finiteness above 65504).
+    count_dtype = dtypes.float32
+  elif base_dtype.is_complex:
+    count_dtype = base_dtype.real_dtype
+  else:
+    count_dtype = base_dtype
+  ones_tensor = array_ops.ones(segment_ids_shape, dtype=count_dtype)
   n = gen_math_ops.unsorted_segment_sum(ones_tensor, segment_ids, num_segments)
   # add dimensions for all non-reduced axes
   broadcastable_shape = array_ops.concat(
@@ -4784,7 +4796,17 @@ def unsorted_segment_mean(data, segment_ids, num_segments, name=None):
     data = ops.convert_to_tensor(data)
     segment_ids = ops.convert_to_tensor(segment_ids)
     N = _unsorted_segment_N(data, segment_ids, num_segments)
+    base_dtype = data.dtype.base_dtype
+    if base_dtype == dtypes.float16:
+      summed = gen_math_ops.unsorted_segment_sum(
+          cast(data, dtypes.float32), segment_ids, num_segments
+      )
+      return cast(summed / N, base_dtype)
     summed = gen_math_ops.unsorted_segment_sum(data, segment_ids, num_segments)
+    if base_dtype == dtypes.bfloat16:
+      return cast(cast(summed, dtypes.float32) / N, base_dtype)
+    if base_dtype.is_complex:
+      return summed / cast(N, base_dtype)
     return summed / N
 
 
@@ -4842,8 +4864,21 @@ def unsorted_segment_sqrt_n(data, segment_ids, num_segments, name=None):
     data = ops.convert_to_tensor(data)
     segment_ids = ops.convert_to_tensor(segment_ids)
     N = _unsorted_segment_N(data, segment_ids, num_segments)
+    base_dtype = data.dtype.base_dtype
+    if base_dtype == dtypes.float16:
+      summed = gen_math_ops.unsorted_segment_sum(
+          cast(data, dtypes.float32), segment_ids, num_segments
+      )
+      return cast(summed / gen_math_ops.sqrt(N), base_dtype)
     summed = gen_math_ops.unsorted_segment_sum(data, segment_ids, num_segments)
-    return summed / gen_math_ops.sqrt(N)
+    if base_dtype == dtypes.bfloat16:
+      return cast(
+          cast(summed, dtypes.float32) / gen_math_ops.sqrt(N), base_dtype
+      )
+    sqrt_n = gen_math_ops.sqrt(N)
+    if base_dtype.is_complex:
+      sqrt_n = cast(sqrt_n, base_dtype)
+    return summed / sqrt_n
 
 
 @tf_export(v1=["sparse.segment_sum", "sparse_segment_sum"])
