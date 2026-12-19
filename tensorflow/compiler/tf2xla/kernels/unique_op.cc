@@ -15,12 +15,15 @@ limitations under the License.
 
 #include <sys/types.h>
 
+#include <array>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <utility>
 #include <vector>
 
+#include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
 #include "tensorflow/compiler/tf2xla/type_util.h"
@@ -32,6 +35,7 @@ limitations under the License.
 #include "xla/hlo/builder/lib/constants.h"
 #include "xla/hlo/builder/xla_builder.h"
 #include "xla/hlo/builder/xla_computation.h"
+#include "xla/primitive_util.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/util.h"
@@ -40,6 +44,7 @@ limitations under the License.
 #include "tensorflow/core/framework/op_requires.h"
 #include "tensorflow/core/framework/types.pb.h"
 #include "tensorflow/core/platform/errors.h"
+#include "tensorflow/core/util/overflow.h"
 
 namespace tensorflow {
 namespace {
@@ -141,36 +146,97 @@ class UniqueOpBase : public XlaOpKernel {
     return xla::GetTupleElement(xla::While(cond, body, init), 3);
   }
 
-  void CompileWithAxis(XlaOpKernelContext* ctx, int64_t axis) {
+  void CompileWithAxis(XlaOpKernelContext* ctx, int64_t axis,
+                       bool require_rank_one = false) {
     xla::XlaOp input = ctx->Input(0);
     absl::StatusOr<xla::Shape> input_shape_or = ctx->builder()->GetShape(input);
     OP_REQUIRES_OK(ctx, input_shape_or.status());
     auto input_shape = input_shape_or.value();
+    const bool emit_counts = ctx->num_outputs() > 2;
+    if (emit_counts) {
+      OP_REQUIRES(
+          ctx, !input_shape.is_dynamic(),
+          absl::UnimplementedError(
+              "UniqueWithCounts does not support inputs with dynamic shapes."));
+    }
+    if (require_rank_one) {
+      OP_REQUIRES(ctx, input_shape.dimensions().size() == 1,
+                  absl::InvalidArgumentError("unique expects a 1D vector."));
+    }
     axis = axis < 0 ? axis + input_shape.dimensions().size() : axis;
     OP_REQUIRES(ctx, 0 <= axis && axis < input_shape.dimensions().size(),
                 errors::InvalidArgument("axis has to be between [0, ",
                                         input_shape.dimensions().size(), ")"));
-    auto aux = MoveAxis(input, axis, 0, input_shape);
-    auto aux_shape = ctx->builder()->GetShape(aux).value();
-    int64_t leading_size = aux_shape.dimensions(0);
-    int64_t product = 1;
-    for (int64_t i = 1; i < aux_shape.dimensions().size(); ++i) {
-      product *= aux_shape.dimensions(i);
-    }
-    aux = xla::Reshape(aux, {leading_size, product});
+    const int64_t leading_size = input_shape.dimensions(axis);
     if (leading_size == 0) {
-      auto result_data = xla::Reshape(aux, aux_shape.dimensions());
-      result_data = MoveAxis(result_data, 0, axis, aux_shape);
-      ctx->SetOutput(0, result_data);
-      ctx->SetOutput(1, xla::Iota(ctx->builder(), xla::S32, leading_size));
+      auto empty_idx = xla::Iota(ctx->builder(), idx_type_, 0);
+      ctx->SetOutput(0, input);
+      ctx->SetOutput(1, empty_idx);
+      if (emit_counts) {
+        ctx->SetOutput(2, empty_idx);
+      }
       return;
     }
+    OP_REQUIRES(ctx, leading_size <= std::numeric_limits<int32_t>::max(),
+                absl::InvalidArgumentError(
+                    "Unique axis dimension must be at most int32 max."));
+    // With an empty inner dimension, every slice along `axis` is equal, so
+    // return one empty slice directly with static shapes instead of taking the
+    // sort and dynamic-dimension path. A dynamic `axis` may have runtime size
+    // 0, so it stays on the general path.
+    bool has_zero_inner_dim = false;
+    for (int64_t i = 0; i < input_shape.dimensions().size(); ++i) {
+      if (i != axis && input_shape.dimensions(i) == 0) {
+        has_zero_inner_dim = true;
+        break;
+      }
+    }
+    if (has_zero_inner_dim && !input_shape.is_dynamic_dimension(axis)) {
+      ctx->SetOutput(0, xla::SliceInDim(input, 0, 1, 1, axis));
+      ctx->SetOutput(1, xla::Broadcast(xla::Zero(ctx->builder(), idx_type_),
+                                       {leading_size}));
+      if (emit_counts) {
+        auto count = xla::ConvertElementType(
+            xla::ConstantR1<int32_t>(ctx->builder(),
+                                     {static_cast<int32_t>(leading_size)}),
+            idx_type_);
+        ctx->SetOutput(2, count);
+      }
+      return;
+    }
+    int64_t product = 1;
+    if (has_zero_inner_dim) {
+      product = 0;
+    } else {
+      for (int64_t i = 0; i < input_shape.dimensions().size(); ++i) {
+        if (i == axis) continue;
+        product = MultiplyWithoutOverflow(product, input_shape.dimensions(i));
+        OP_REQUIRES(ctx, product >= 0,
+                    absl::InvalidArgumentError(
+                        "Unique inner dimensions exceed int64 max."));
+      }
+    }
+    // Each column and the trailing iota need two int parameter numbers in
+    // CreateScalarComparisonComputation (2 * product + 1 <= INT_MAX).
+    OP_REQUIRES(ctx, product <= std::numeric_limits<int>::max() / 2,
+                absl::InvalidArgumentError(
+                    "Unique has too many sort comparator parameters."));
+    auto aux = MoveAxis(input, axis, 0, input_shape);
+    absl::StatusOr<xla::Shape> aux_shape = ctx->builder()->GetShape(aux);
+    OP_REQUIRES(ctx, aux_shape.ok(), aux_shape.status());
+    aux = xla::Reshape(aux, {leading_size, product});
     std::vector<xla::XlaOp> sort_keys;
     sort_keys.reserve(product + 1);
     std::vector<xla::PrimitiveType> sort_types;
     sort_types.reserve(product + 1);
+    xla::XlaOp sort_source = aux;
+    if (product > 0 &&
+        xla::primitive_util::HasNegativeZero(input_shape.element_type())) {
+      xla::XlaOp zeros = xla::ZerosLike(aux);
+      sort_source = xla::Select(xla::Eq(aux, zeros), zeros, aux);
+    }
     for (int64_t i = 0; i < product; ++i) {
-      xla::XlaOp slice = xla::SliceInDim(aux, i, i + 1, 1, 1);
+      xla::XlaOp slice = xla::SliceInDim(sort_source, i, i + 1, 1, 1);
       sort_keys.push_back(xla::Reshape(slice, {leading_size}));
       sort_types.push_back(input_shape.element_type());
     }
@@ -226,14 +292,20 @@ class UniqueOpBase : public XlaOpKernel {
     auto dynamic_size = xla::ReduceAll(
         mask, xla::Zero(ctx->builder(), xla::S32),
         xla::CreateScalarAddComputation(xla::S32, ctx->builder()));
+    std::vector<xla::XlaOp> mask_sort_ops = {mask, perm_sort};
+    std::vector<xla::PrimitiveType> mask_sort_types = {xla::S32, xla::S32};
+    if (emit_counts) {
+      mask_sort_ops.push_back(iota);
+      mask_sort_types.push_back(xla::S32);
+    }
     auto mask_sort = xla::Sort(
-        {mask, perm_sort},
-        xla::CreateScalarGtComputation({xla::S32, xla::S32}, ctx->builder()), 0,
+        mask_sort_ops,
+        xla::CreateScalarGtComputation(mask_sort_types, ctx->builder()), 0,
         /*is_stable=*/true);
     auto mask_permute = xla::GetTupleElement(mask_sort, 1);
     permuted = xla::Gather(aux, mask_permute, gather_dim_numbers, {1, product});
-    auto result_data = xla::Reshape(permuted, aux_shape.dimensions());
-    result_data = MoveAxis(result_data, 0, axis, aux_shape);
+    auto result_data = xla::Reshape(permuted, aux_shape->dimensions());
+    result_data = MoveAxis(result_data, 0, axis, *aux_shape);
     result_data = xla::SetDimensionSize(result_data, dynamic_size, axis);
     ctx->SetOutput(0, result_data);
     auto imask = CumSumR1(ctx, mask, leading_size);
@@ -245,6 +317,24 @@ class UniqueOpBase : public XlaOpKernel {
         1);
     idx = xla::ConvertElementType(idx, idx_type_);
     ctx->SetOutput(1, idx);
+    if (emit_counts) {
+      // After sorting by first-occurrence index, `mask` marks the start of each
+      // contiguous duplicate run; differences between consecutive starts give
+      // the count of each unique entry.
+      auto run_starts = xla::GetTupleElement(mask_sort, 2);
+      auto size_s32 = xla::ConstantR0<int32_t>(
+          ctx->builder(), static_cast<int32_t>(leading_size));
+      auto clamped_starts =
+          xla::Select(xla::Lt(iota, dynamic_size), run_starts,
+                      xla::Broadcast(size_s32, {leading_size}));
+      auto next_starts = xla::PadInDim(
+          xla::SliceInDim(clamped_starts, 1, leading_size, 1, 0), size_s32,
+          /*dimno=*/0, /*pad_lo=*/0, /*pad_hi=*/1);
+      auto counts = xla::Sub(next_starts, clamped_starts);
+      counts = xla::ConvertElementType(counts, idx_type_);
+      counts = xla::SetDimensionSize(counts, dynamic_size, 0);
+      ctx->SetOutput(2, counts);
+    }
   }
 
  private:
@@ -256,11 +346,19 @@ class UniqueOp : public UniqueOpBase {
   explicit UniqueOp(OpKernelConstruction* ctx) : UniqueOpBase(ctx) {}
 
   void Compile(XlaOpKernelContext* ctx) override {
-    CompileWithAxis(ctx, /*axis=*/0);
+    CompileWithAxis(ctx, /*axis=*/0, /*require_rank_one=*/true);
   }
 };
 
+constexpr std::array<DataType, 13> kUniqueWithCountsTypes = {
+    DT_UINT8, DT_UINT16, DT_UINT32, DT_UINT64, DT_INT8,     DT_INT16, DT_INT32,
+    DT_INT64, DT_HALF,   DT_FLOAT,  DT_DOUBLE, DT_BFLOAT16, DT_BOOL,
+};
+
 REGISTER_XLA_OP(Name("Unique"), UniqueOp);
+REGISTER_XLA_OP(
+    Name("UniqueWithCounts").TypeConstraint("T", kUniqueWithCountsTypes),
+    UniqueOp);
 
 class UniqueV2Op : public UniqueOpBase {
  public:
@@ -273,16 +371,22 @@ class UniqueV2Op : public UniqueOpBase {
         ctx, axises.size() <= 1,
         xla::InvalidArgument("Only single axis unique op is supported"));
     int64_t axis;
+    bool require_rank_one = false;
     if (axises.empty()) {
       axis = 0;
+      require_rank_one = true;
     } else {
       axis = axises.front();
     }
-    CompileWithAxis(ctx, /*axis=*/axis);
+    CompileWithAxis(ctx, /*axis=*/axis, require_rank_one);
   }
 };
 
 REGISTER_XLA_OP(Name("UniqueV2").CompileTimeConstantInput("axis"), UniqueV2Op);
+REGISTER_XLA_OP(Name("UniqueWithCountsV2")
+                    .CompileTimeConstantInput("axis")
+                    .TypeConstraint("T", kUniqueWithCountsTypes),
+                UniqueV2Op);
 
 }  // namespace
 }  // namespace tensorflow
