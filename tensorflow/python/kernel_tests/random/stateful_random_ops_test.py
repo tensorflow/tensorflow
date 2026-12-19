@@ -627,6 +627,12 @@ class StatefulRandomOpsTest(test.TestCase, parameterized.TestCase):
                                              "Unsupported algorithm id"):
       gen_stateful_random_ops.rng_read_and_skip(
           gen.state.handle, alg=123, delta=10)
+    oversized_state = variables.Variable([0] * 16, dtype=dtypes.int64)
+    with self.assertRaisesWithPredicateMatch(
+        errors.InvalidArgumentError,
+        "RNG state size must be at most"):
+      gen_stateful_random_ops.rng_read_and_skip(
+          oversized_state.handle, alg=random.RNG_ALG_PHILOX, delta=1)
     var = variables.Variable([0, 0], dtype=dtypes.int32)
     with self.assertRaisesWithPredicateMatch(
         errors.InvalidArgumentError,
