@@ -1406,4 +1406,39 @@ absl::Status EmitReduceComputation(mlir::ImplicitLocOpBuilder& b,
   return absl::OkStatus();
 }
 
+mlir::Value EmitterContext::GetBuffer(BufferKind kind, int64_t index) const {
+  return buffers_.Get(kind, index);
+}
+
+KernelBuffers::KernelBuffers(xtile::EntryFuncOp fn, int64_t num_inputs)
+    : fn_(fn), num_inputs_(num_inputs) {
+  CHECK(fn) << "KernelBuffers requires a non-null entry function";
+  CHECK_GE(num_inputs, 0) << "num_inputs must be non-negative";
+  CHECK_LE(num_inputs, static_cast<int64_t>(fn.getInputOutputBuffers().size()))
+      << "num_inputs exceeds the entry function's input/output buffers";
+}
+
+int64_t KernelBuffers::num_outputs() const {
+  xtile::EntryFuncOp fn = fn_;
+  return static_cast<int64_t>(fn.getInputOutputBuffers().size()) - num_inputs_;
+}
+
+mlir::Value KernelBuffers::Get(BufferKind kind, int64_t index) const {
+  xtile::EntryFuncOp fn = fn_;
+  llvm::ArrayRef<mlir::BlockArgument> io_buffers = fn.getInputOutputBuffers();
+  auto select_buffers = [&]() -> llvm::ArrayRef<mlir::BlockArgument> {
+    switch (kind) {
+      case BufferKind::kInput:
+        return io_buffers.take_front(num_inputs_);
+      case BufferKind::kOutput:
+        return io_buffers.drop_front(num_inputs_);
+    }
+    LOG(FATAL) << "Unexpected BufferKind: " << static_cast<int>(kind);
+  };
+  llvm::ArrayRef<mlir::BlockArgument> buffers = select_buffers();
+  CHECK_GE(index, 0);
+  CHECK_LT(index, static_cast<int64_t>(buffers.size()));
+  return buffers[index];
+}
+
 }  // namespace xla::xtile

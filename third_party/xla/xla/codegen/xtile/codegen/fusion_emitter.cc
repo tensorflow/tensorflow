@@ -948,7 +948,7 @@ mlir::Value ResolveBufferArgument(EmitterContext& emitter_ctx,
     hlo = fusion.operand(hlo->parameter_number());
   }
   int64_t arg_idx = fusion.operand_index(hlo);
-  return emitter_ctx.entry_func().getArgument(arg_idx);
+  return emitter_ctx.GetBuffer(BufferKind::kInput, arg_idx);
 }
 
 // Applies a 1-D boolean row-mask (over `mask_dim`) to `operand`, zeroing out
@@ -2729,10 +2729,10 @@ EmitTiledHloInstructionImpl(EmitterContext& emitter_ctx,
   if (fusion.IsUserOf(hlo)) {
     ABSL_ASSIGN_OR_RETURN(TileInfo tile_info,
                      TileInfo::Construct(emitter_ctx, tiled_hlo));
+    Value param_arg =
+        emitter_ctx.GetBuffer(BufferKind::kInput, fusion.operand_index(hlo));
     ABSL_ASSIGN_OR_RETURN(TensorValue parameter,
-                     EmitParameterExtract(b, tile_info,
-                                          emitter_ctx.entry_func().getArgument(
-                                              fusion.operand_index(hlo))));
+                     EmitParameterExtract(b, tile_info, param_arg));
 
     Type loaded_element_type = getElementTypeOrSelf(parameter.getType());
     ABSL_ASSIGN_OR_RETURN(Type expected_element_type,
@@ -2936,14 +2936,12 @@ absl::Status EmitTiledScans(EmitterContext& emitter_ctx) {
 
 // Emits the tiles of one program id: computes the tile offsets from
 // `schedule`, emits the fused computation and inserts the root tiles into
-// `output_buffers`.
-absl::Status EmitTilesForProgramId(ImplicitLocOpBuilder& b,
-                                   const HloFusionInstruction& fusion,
-                                   const TiledHloComputation& tiled_computation,
-                                   const Schedule& schedule,
-                                   xtile::EntryFuncOp fn,
-                                   ValueRange output_buffers, Value program_id,
-                                   MLIRContext* mlir_context, bool is_cpu) {
+// `buffers`.
+absl::Status EmitTilesForProgramId(
+    ImplicitLocOpBuilder& b, const HloFusionInstruction& fusion,
+    const TiledHloComputation& tiled_computation, const Schedule& schedule,
+    xtile::EntryFuncOp fn, const KernelBuffers& buffers, Value program_id,
+    MLIRContext* mlir_context, bool is_cpu) {
   const int64_t num_tiles_per_pid = schedule.GetNumTilesPerPid();
   SymbolicExpr count_expr =
       num_tiles_per_pid > 1
@@ -2956,26 +2954,28 @@ absl::Status EmitTilesForProgramId(ImplicitLocOpBuilder& b,
       static_cast<int32_t>(num_tiles_per_pid),
       [&](Value tile_id) -> absl::Status {
         EmitterContext emitter_ctx{
-            b,        &fusion, program_id,        tile_id,
-            schedule, fn,      tiled_computation, is_cpu};
+            b,  &fusion,           program_id, tile_id, schedule,
+            fn, tiled_computation, buffers,    is_cpu};
         int64_t num_stored = 0;
         ABSL_RETURN_IF_ERROR(EmitTile(
             emitter_ctx,
             [&](const TiledHloInstruction& root, int64_t output_index,
                 int64_t result_index, TensorValue value,
                 const TileInfo& tile_info) -> absl::Status {
-              TF_RET_CHECK(result_index < output_buffers.size());
-              ABSL_ASSIGN_OR_RETURN(RootInsertTarget target,
-                               EmitRootInsertTarget(
-                                   emitter_ctx, *root.hlo(), output_index,
-                                   tile_info, output_buffers[result_index]));
+              TF_RET_CHECK(result_index < buffers.num_outputs());
+              Value output_buffer =
+                  emitter_ctx.GetBuffer(BufferKind::kOutput, result_index);
+              ABSL_ASSIGN_OR_RETURN(
+                  RootInsertTarget target,
+                  EmitRootInsertTarget(emitter_ctx, *root.hlo(), output_index,
+                                       tile_info, output_buffer));
               xtile::InsertTileOp::create(
                   b, value, target.buffer, target.offsets,
                   tile_info.padded_tile_sizes(), tile_info.tile_strides());
               ++num_stored;
               return absl::OkStatus();
             }));
-        TF_RET_CHECK(num_stored == static_cast<int64_t>(output_buffers.size()));
+        TF_RET_CHECK(num_stored == buffers.num_outputs());
         return absl::OkStatus();
       });
 }
@@ -3003,10 +3003,10 @@ absl::Status EmitGeneric(ImplicitLocOpBuilder& b,
                                                 schedule, program_id);
 
   const HloComputation* computation = fusion.fused_instructions_computation();
-  ABSL_RETURN_IF_ERROR(EmitTilesForProgramId(
-      b, fusion, tiled_computation, schedule, fn,
-      fn.getInputOutputBuffers().drop_front(computation->num_parameters()),
-      program_id, mlir_context, is_cpu));
+  KernelBuffers buffers(fn, computation->num_parameters());
+  ABSL_RETURN_IF_ERROR(EmitTilesForProgramId(b, fusion, tiled_computation, schedule,
+                                        fn, buffers, program_id, mlir_context,
+                                        is_cpu));
   b.setInsertionPointToEnd(&fn.front());
   b.create<xtile::EntryFuncReturnOp>();
   return absl::OkStatus();

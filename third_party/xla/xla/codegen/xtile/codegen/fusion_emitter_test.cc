@@ -22,6 +22,7 @@ limitations under the License.
 #include <gtest/gtest.h>
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
+#include "absl/strings/string_view.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Utils/StaticValueUtils.h"
@@ -35,6 +36,7 @@ limitations under the License.
 #include "mlir/Support/LogicalResult.h"
 #include "xla/codegen/emitters/ir/xla_dialect.h"
 #include "xla/codegen/emitters/ir/xla_ops.h"
+#include "xla/codegen/xtile/codegen/emitter_helpers.h"
 #include "xla/codegen/xtile/ir/xtile_dialect.h"
 #include "xla/codegen/xtile/ir/xtile_ops.h"
 #include "xla/hlo/analysis/indexing_map.h"
@@ -124,6 +126,81 @@ INSTANTIATE_TEST_SUITE_P(
         {"BodyError", CountKind::kDynamic, 3, LoopKind::kFor, true, true},
     }),
     [](const auto& info) { return info.param.name; });
+
+constexpr absl::string_view kFourBufferEntryFunc = R"mlir(
+  xtile.entry_func @f(%in0: memref<4xf32>, %in1: memref<4xf32>,
+                      %out0: memref<4xf32>, %out1: memref<4xf32>,
+                      %pid: index) {
+    xtile.return
+  }
+)mlir";
+
+mlir::OwningOpRef<mlir::ModuleOp> ParseFourBufferEntryFunc(
+    mlir::MLIRContext& ctx) {
+  ctx.loadDialect<xtile::XTileDialect>();
+  return mlir::parseSourceString<mlir::ModuleOp>(kFourBufferEntryFunc, &ctx);
+}
+
+struct KernelBuffersGetCase {
+  std::string name;
+  BufferKind kind;
+  int64_t index;
+  int64_t expected_arg_pos;
+};
+
+class KernelBuffersGetTest
+    : public ::testing::TestWithParam<KernelBuffersGetCase> {};
+
+TEST_P(KernelBuffersGetTest, ReturnsExpectedEntryArg) {
+  const KernelBuffersGetCase& tc = GetParam();
+  mlir::MLIRContext ctx;
+  mlir::OwningOpRef<mlir::ModuleOp> mod = ParseFourBufferEntryFunc(ctx);
+  ASSERT_TRUE(mod);
+  auto fn = *mod->getOps<xtile::EntryFuncOp>().begin();
+  constexpr int64_t kNumInputs = 2;
+  KernelBuffers buffers(fn, kNumInputs);
+  EXPECT_EQ(buffers.num_outputs(), 2);
+  EXPECT_EQ(buffers.Get(tc.kind, tc.index),
+            fn.getInputOutputBuffers()[tc.expected_arg_pos]);
+}
+
+INSTANTIATE_TEST_SUITE_P(KernelBuffersGetTests, KernelBuffersGetTest,
+                         testing::ValuesIn<KernelBuffersGetCase>({
+                             {.name = "Input0",
+                              .kind = BufferKind::kInput,
+                              .index = 0,
+                              .expected_arg_pos = 0},
+                             {.name = "Input1",
+                              .kind = BufferKind::kInput,
+                              .index = 1,
+                              .expected_arg_pos = 1},
+                             {.name = "Output0",
+                              .kind = BufferKind::kOutput,
+                              .index = 0,
+                              .expected_arg_pos = 2},
+                             {.name = "Output1",
+                              .kind = BufferKind::kOutput,
+                              .index = 1,
+                              .expected_arg_pos = 3},
+                         }),
+                         [](const auto& info) { return info.param.name; });
+
+TEST(KernelBuffersDeathTest, RejectsInvalidArgsAndIndices) {
+  mlir::MLIRContext ctx;
+  mlir::OwningOpRef<mlir::ModuleOp> mod = ParseFourBufferEntryFunc(ctx);
+  ASSERT_TRUE(mod);
+  auto fn = *mod->getOps<xtile::EntryFuncOp>().begin();
+  constexpr int64_t kNumInputs = 2;
+  KernelBuffers buffers(fn, kNumInputs);
+  EXPECT_DEATH(buffers.Get(BufferKind::kInput, kNumInputs),
+               HasSubstr("index < static_cast<int64_t>(buffers.size())"));
+  EXPECT_DEATH(buffers.Get(BufferKind::kOutput, 2),
+               HasSubstr("index < static_cast<int64_t>(buffers.size())"));
+  EXPECT_DEATH(buffers.Get(BufferKind::kInput, -1), HasSubstr("index >= 0"));
+  EXPECT_DEATH(KernelBuffers(fn, 5), HasSubstr("num_inputs exceeds"));
+  EXPECT_DEATH(KernelBuffers(xtile::EntryFuncOp{}, 0),
+               HasSubstr("non-null entry function"));
+}
 
 }  // namespace
 }  // namespace xla::xtile

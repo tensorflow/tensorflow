@@ -21,6 +21,7 @@ limitations under the License.
 #include <optional>
 #include <utility>
 
+#include "absl/base/attributes.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
@@ -95,6 +96,9 @@ class ScopedSequentialDimBinding {
   TiledDimId dim_id_;
 };
 
+enum class BufferKind;
+class KernelBuffers;
+
 // Convenience class for holding the emitted values.
 class EmitterContext {
  public:
@@ -103,6 +107,7 @@ class EmitterContext {
                  mlir::Value tid, Schedule schedule,
                  xtile::EntryFuncOp entry_func,
                  const TiledHloComputation& tiled_computation,
+                 const KernelBuffers& buffers ABSL_ATTRIBUTE_LIFETIME_BOUND,
                  bool is_cpu = false)
       : b_(b),
         pid_(pid),
@@ -111,7 +116,8 @@ class EmitterContext {
         fusion_(fusion),
         entry_func_(entry_func),
         tiled_computation_(tiled_computation),
-        is_cpu_(is_cpu) {}
+        is_cpu_(is_cpu),
+        buffers_(buffers) {}
 
   mlir::ImplicitLocOpBuilder& b() { return b_; }
   mlir::Value pid() const { return pid_; }
@@ -213,6 +219,8 @@ class EmitterContext {
   mlir::scf::ForOp open_scan_loop() const { return open_scan_loop_; }
   mlir::ValueRange open_scan_carries() const { return open_scan_carries_; }
 
+  mlir::Value GetBuffer(BufferKind kind, int64_t index) const;
+
  private:
   mlir::ImplicitLocOpBuilder& b_;
   mlir::Value pid_;
@@ -229,6 +237,7 @@ class EmitterContext {
   std::optional<ScopedSequentialDimBinding> open_scan_binding_;
   mlir::scf::ForOp open_scan_loop_;
   llvm::SmallVector<mlir::Value> open_scan_carries_;
+  const KernelBuffers& buffers_;
 };
 
 // Constructs and holds information needed to construct a tile. This information
@@ -588,6 +597,34 @@ struct CollectiveEntrySpec {
   int32_t num_scratch_buffers = 0;
   bool has_signal_and_rank = false;
   int64_t world_size = 0;
+};
+
+// Which kind of buffer a kernel accesses.
+enum class BufferKind { kInput, kOutput };
+
+// Looks up kernel input and output memrefs from an xtile entry function.
+// Example: 3 inputs, 2 outputs -> Get(kInput, 1) returns arg 1;
+// Get(kOutput, 0) returns arg 3.
+class KernelBuffers {
+ public:
+  // `fn` must be non-null. CHECK-fails unless
+  // `0 <= num_inputs <= fn.getInputOutputBuffers().size()`.
+  explicit KernelBuffers(xtile::EntryFuncOp fn, int64_t num_inputs);
+
+  KernelBuffers(const KernelBuffers&) = delete;
+  KernelBuffers& operator=(const KernelBuffers&) = delete;
+  KernelBuffers(KernelBuffers&&) = default;
+  KernelBuffers& operator=(KernelBuffers&&) = default;
+
+  int64_t num_outputs() const;
+
+  // Returns the `kind` buffer at `index`. CHECK-fails if `index` is out of
+  // range for `kind`.
+  mlir::Value Get(BufferKind kind, int64_t index) const;
+
+ private:
+  xtile::EntryFuncOp fn_;
+  int64_t num_inputs_ = 0;
 };
 
 // Returns the I/O memref argument types (`[inputs..., outputs...]`) for
