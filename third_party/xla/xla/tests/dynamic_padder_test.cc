@@ -970,6 +970,36 @@ ENTRY main {
             .is_dynamic_dimension(0));
 }
 
+TEST_F(DynamicPadderTest, CombineDynamicDimsUsesClosedFormGatherNoSort) {
+  const std::string hlo_text = R"hlo(
+HloModule CombineDynamicDimsNoSort
+ENTRY main {
+  p0 = f32[4,5,6] parameter(0)
+  d0 = s32[] parameter(1)
+  d1 = s32[] parameter(2)
+  d2 = s32[] parameter(3)
+  dyn0 = f32[<=4,5,6] set-dimension-size(p0, d0), dimensions={0}
+  dyn1 = f32[<=4,<=5,6] set-dimension-size(dyn0, d1), dimensions={1}
+  dyn2 = f32[<=4,<=5,<=6] set-dimension-size(dyn1, d2), dimensions={2}
+  ROOT r = f32[<=120] reshape(dyn2)
+})hlo";
+  module_ = GetHloModule(hlo_text);
+  ASSERT_OK(RunPadder().status());
+  bool found_gather = false;
+  int clamp_count = 0;
+  for (const HloInstruction* inst :
+       module_->entry_computation()->instructions()) {
+    EXPECT_NE(inst->opcode(), HloOpcode::kSort);
+    if (inst->opcode() == HloOpcode::kGather) {
+      found_gather = true;
+    } else if (inst->opcode() == HloOpcode::kClamp) {
+      ++clamp_count;
+    }
+  }
+  EXPECT_TRUE(found_gather);
+  EXPECT_EQ(clamp_count, 2);
+}
+
 TEST_F(DynamicPadderTest, ConcatToPad) {
   const std::string hlo_text = R"(
 HloModule ConcatToPad
@@ -2078,6 +2108,53 @@ ENTRY main {
 
   Literal expected = LiteralUtil::CreateR0<int32_t>(136);
   EXPECT_EQ(result, expected);
+}
+
+TEST_F(ExecutionTest, CombineDynamicDimsZeroAndOversizeRuntimeSize) {
+  const std::string hlo_text = R"hlo(
+HloModule CombineDynamicDimsEdgeCases
+
+update_s32 (lhs: s32[], rhs: s32[]) -> s32[] {
+  lhs = s32[] parameter(0)
+  rhs = s32[] parameter(1)
+  ROOT add = s32[] add(lhs, rhs)
+}
+
+ENTRY main {
+  p0 = s32[2,3,4] parameter(0)
+  d1 = s32[] parameter(1)
+  d2 = s32[] parameter(2)
+  dyn1 = s32[2,<=3,4] set-dimension-size(p0, d1), dimensions={1}
+  dyn2 = s32[2,<=3,<=4] set-dimension-size(dyn1, d2), dimensions={2}
+  reshaped = s32[<=24] reshape(dyn2)
+  init = s32[] constant(0)
+  ROOT reduce = s32[] reduce(reshaped, init), dimensions={0}, to_apply=update_s32
+})hlo";
+  Literal operand = LiteralUtil::CreateR3<int32_t>(
+      {{{1, 1, 0, 0}, {1, 1, 0, 0}, {1, 1, 0, 0}},
+       {{1, 1, 0, 0}, {1, 1, 0, 0}, {1, 1, 0, 0}}});
+  Literal zero = LiteralUtil::CreateR0<int32_t>(0);
+  Literal two = LiteralUtil::CreateR0<int32_t>(2);
+  Literal oversize = LiteralUtil::CreateR0<int32_t>(100);
+
+  // Runtime shape [2, 0, 2] -> empty output, sum = 0 (exercises d_i == 0).
+  {
+    auto module = GetHloModule(hlo_text);
+    ASSERT_OK_AND_ASSIGN(
+        Literal result,
+        PadAndExecute(std::move(module), {&operand, &zero, &two}));
+    EXPECT_EQ(result, LiteralUtil::CreateR0<int32_t>(0));
+  }
+
+  // Oversize runtime dim (d1 = 100 > bound 3) is clamped to [1, 3], keeping
+  // all gather indices in bounds and sampling only the live (k < 2) columns.
+  {
+    auto module = GetHloModule(hlo_text);
+    ASSERT_OK_AND_ASSIGN(
+        Literal result,
+        PadAndExecute(std::move(module), {&operand, &oversize, &two}));
+    EXPECT_EQ(result, LiteralUtil::CreateR0<int32_t>(24));
+  }
 }
 
 TEST_F(ExecutionTest, WhileLoopStack) {

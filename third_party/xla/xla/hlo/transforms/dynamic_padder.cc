@@ -654,6 +654,28 @@ absl::StatusOr<bool> RewriteDynamicReshapeSplitInput(
   return true;
 }
 
+// Computes `acc += coord * stride` element-wise on 1D S32 vectors (skipping
+// the multiply when `stride == 1` and the add when `acc == nullptr`).
+HloInstruction* AddScaledCoordinate(HloInstruction* reshape,
+                                    HloInstruction* acc, HloInstruction* coord,
+                                    int64_t stride) {
+  HloInstruction* term = coord;
+  if (stride != 1) {
+    HloInstruction* stride_scalar =
+        reshape->AddInstruction(HloInstruction::CreateConstant(
+            LiteralUtil::CreateR0<int32_t>(static_cast<int32_t>(stride))));
+    HloInstruction* stride_vec = reshape->AddInstruction(
+        HloInstruction::CreateBroadcast(coord->shape(), stride_scalar, {}));
+    term = reshape->AddInstruction(HloInstruction::CreateBinary(
+        coord->shape(), HloOpcode::kMultiply, coord, stride_vec));
+  }
+  if (acc == nullptr) {
+    return term;
+  }
+  return reshape->AddInstruction(
+      HloInstruction::CreateBinary(coord->shape(), HloOpcode::kAdd, acc, term));
+}
+
 // RewriteDynamicReshapeCombineInput is similar to
 // RewriteDynamicReshapeSplitInput, in a reshape if multiple dimensions are
 // combined into one dimension, we need to rewrite the output.
@@ -687,94 +709,108 @@ absl::StatusOr<bool> RewriteDynamicReshapeSplitInput(
 // We need to rewrite the reshape such that it produces:
 // [a,b,c,d,P,P]
 //
-// The way we do this is by a 4-steps sort-gather algorithm:
+// The way we do this is by computing the gather source indices in closed form:
 //
-// 1.First we use the input shape to generate a binary 0-1 masking, which masks
-// out the padded area of the output:
-//  [1,1,0,1,1,0]
-//
-// 2.We then generate an iota mask using the output shape:
-//  [0,1,2,3,4,5]
-//
-// 3.Stable sort the iota mask using the binary mask as key:
-//  key  [1,1,0,1,1,0]
-//  value[0,1,2,3,4,5]
-//     | Sort by key
-//     v
-//  key  [1,1,1,1,0,0]
-//  value[0,1,3,4,2,5]
-//
-// 4.Gather the original output [a,b,P,c,d,P] using the sorted iota mask:
-//      original output       gather indices
-//       [a,b,P,c,d,P]         [0,1,3,4,2,5]
-//            |                    |
-//          Gather ----------------+
-//            |
-//       [a,b,c,d,P,P]
+// For each output slot `k` in `[0, out_bound)`, unravel `k` into logical
+// coordinates using runtime dim sizes (div/mod), then re-flatten using padded
+// static strides so gather skips over interior padding gaps:
+//   input:       [[a, b, P], [c, d, P]]  (padded [2, 3], runtime [2, 2])
+//   reshaped:    [a, b, P, c, d, P]
+//   To compute `gather_indices[k]` (e.g. `k = 2`):
+//     1. Unravel using runtime sizes:     (2 / 2, 2 % 2) = (1, 0).
+//     2. Re-flatten using padded strides: 1 * 3 + 0 = 3.
+//     3. Gather looks up reshaped[3] = c.
+//   gather_indices: [0, 1, 3, 4, 3, 4]  (outermost coord clamped to [0, B_0-1])
+//   Gather(reshaped, gather_indices) -> [a, b, c, d, P, P]
 //
 absl::StatusOr<bool> RewriteDynamicReshapeCombineInput(
     HloInstruction* reshape, absl::Span<const int64_t> input_dims,
     int64_t output_dim, absl::Span<HloInstruction*> input_dynamic_dims,
     DynamicDimensionInference* dynamic_dimension_inference) {
-  // Rewrite dynamic reshape into reshape followed by a sort, all padded
-  // data will be moved to the end.
-  HloInstruction* zero = reshape->AddInstruction(
-      HloInstruction::CreateConstant(LiteralUtil::Zero(S32)));
-  HloInstruction* one = reshape->AddInstruction(
-      HloInstruction::CreateConstant(LiteralUtil::One(S32)));
   const Shape output_shape = reshape->shape();
   const Shape input_shape = reshape->operand(0)->shape();
-  const Shape mask_output_shape =
-      ShapeUtil::MakeShape(xla::S32, {output_shape.dimensions(output_dim)});
-
-  // Step 1.
-  // Generate binary mask.
-  HloInstruction* output_shape_binary_mask =
-      GenerateBinaryMask(reshape, output_dim, input_dims, input_dynamic_dims,
-                         one, zero, /*split_input=*/false);
-  if (output_shape_binary_mask == nullptr) {
+  if (output_shape.dimensions(output_dim) == 0) {
+    VLOG(2) << "No need to rewrite";
+    return false;
+  }
+  bool need_rewrite = false;
+  for (int64_t i = 1; i < input_dims.size(); ++i) {
+    if (input_dynamic_dims[input_dims[i]] != nullptr) {
+      need_rewrite = true;
+      break;
+    }
+  }
+  if (!need_rewrite) {
     VLOG(2) << "No need to rewrite";
     return false;
   }
 
-  // Step 2.
-  // Generate an iota with output shape.
-  HloInstruction* iota =
-      reshape->AddInstruction(HloInstruction::CreateIota(mask_output_shape, 0));
+  const Shape index_shape =
+      ShapeUtil::MakeShape(xla::S32, {output_shape.dimensions(output_dim)});
+  const Shape scalar_s32_shape = ShapeUtil::MakeShape(xla::S32, {});
+  HloInstruction* one = reshape->AddInstruction(
+      HloInstruction::CreateConstant(LiteralUtil::One(S32)));
 
-  // Step 3.
-  // Stable sort the iota mask using the binary mask as key and iota as value:
+  // Step 1: Start with output slot indices `[0, 1, ..., out_bound - 1]`.
+  HloInstruction* remaining_idx =
+      reshape->AddInstruction(HloInstruction::CreateIota(index_shape, 0));
 
-  // Build computation for sort, key is the mask, value is the iota.
-  HloComputation::Builder comp_builder("compare");
-  HloInstruction* lhs_key =
-      comp_builder.AddInstruction(HloInstruction::CreateParameter(
-          0, ShapeUtil::MakeScalarShape(S32), "lhs_key"));
-  HloInstruction* rhs_key =
-      comp_builder.AddInstruction(HloInstruction::CreateParameter(
-          1, ShapeUtil::MakeScalarShape(S32), "rhs_key"));
+  // Step 2: Unravel inner dims (`input_dims.size() - 1 .. 1`) using runtime
+  // sizes and accumulate into `gather_indices` using padded static strides.
+  HloInstruction* gather_indices = nullptr;
+  int64_t stride = 1;
+  for (int64_t i = static_cast<int64_t>(input_dims.size()) - 1; i >= 1; --i) {
+    const int64_t dim = input_dims[i];
+    const int64_t bound = input_shape.dimensions(dim);
+    if (bound == 1) {
+      continue;
+    }
+    HloInstruction* bound_scalar =
+        reshape->AddInstruction(HloInstruction::CreateConstant(
+            LiteralUtil::CreateR0<int32_t>(static_cast<int32_t>(bound))));
+    HloInstruction* dim_scalar = bound_scalar;
+    if (input_dynamic_dims[dim] != nullptr) {
+      // Clamp to [1, bound] so a 0-sized dynamic dim never divides by zero and
+      // an oversize runtime size cannot overflow or index out of bounds.
+      dim_scalar = reshape->AddInstruction(HloInstruction::CreateTernary(
+          scalar_s32_shape, HloOpcode::kClamp, one, input_dynamic_dims[dim],
+          bound_scalar));
+    }
+    HloInstruction* dim_vec = reshape->AddInstruction(
+        HloInstruction::CreateBroadcast(index_shape, dim_scalar, {}));
+    HloInstruction* quotient =
+        reshape->AddInstruction(HloInstruction::CreateBinary(
+            index_shape, HloOpcode::kDivide, remaining_idx, dim_vec));
+    HloInstruction* product =
+        reshape->AddInstruction(HloInstruction::CreateBinary(
+            index_shape, HloOpcode::kMultiply, quotient, dim_vec));
+    HloInstruction* remainder =
+        reshape->AddInstruction(HloInstruction::CreateBinary(
+            index_shape, HloOpcode::kSubtract, remaining_idx, product));
+    remaining_idx = quotient;
+    gather_indices =
+        AddScaledCoordinate(reshape, gather_indices, remainder, stride);
+    stride *= bound;
+  }
 
-  // Values for lhs and rhs
-  comp_builder.AddInstruction(HloInstruction::CreateParameter(
-      2, ShapeUtil::MakeScalarShape(S32), "lhs_value"));
-  comp_builder.AddInstruction(HloInstruction::CreateParameter(
-      3, ShapeUtil::MakeScalarShape(S32), "rhs_value"));
-  comp_builder.AddInstruction(
-      HloInstruction::CreateCompare(ShapeUtil::MakeShape(PRED, {}), lhs_key,
-                                    rhs_key, ComparisonDirection::kGt));
-  HloComputation* compare =
-      reshape->GetModule()->AddEmbeddedComputation(comp_builder.Build());
+  // Step 3: Clamp outermost coord to `[0, bound_0 - 1]` so padding slots stay
+  // in bounds, then add with the final padded stride.
+  const int64_t bound_0 = input_shape.dimensions(input_dims[0]);
+  if (bound_0 > 1) {
+    HloInstruction* max_coord_0_scalar =
+        reshape->AddInstruction(HloInstruction::CreateConstant(
+            LiteralUtil::CreateR0<int32_t>(static_cast<int32_t>(bound_0 - 1))));
+    HloInstruction* max_coord_0 = reshape->AddInstruction(
+        HloInstruction::CreateBroadcast(index_shape, max_coord_0_scalar, {}));
+    HloInstruction* coord_0 =
+        reshape->AddInstruction(HloInstruction::CreateBinary(
+            index_shape, HloOpcode::kMinimum, remaining_idx, max_coord_0));
+    gather_indices =
+        AddScaledCoordinate(reshape, gather_indices, coord_0, stride);
+  }
+  TF_RET_CHECK(gather_indices != nullptr);
 
-  // Use mask_reshaped as key, sort reshaped data as value.
-  HloInstruction* sort = reshape->AddInstruction(HloInstruction::CreateSort(
-      ShapeUtil::MakeTupleShape({mask_output_shape, mask_output_shape}), 0,
-      {output_shape_binary_mask, iota}, compare,
-      /*is_stable=*/true));
-
-  HloInstruction* gather_indices = reshape->AddInstruction(
-      HloInstruction::CreateGetTupleElement(mask_output_shape, sort, 1));
-
-  // Step 4.Gather the original output using the sorted iota mask:
+  // Step 4. Gather the original output using the closed-form gather indices:
 
   GatherDimensionNumbers gather_dim_numbers;
   // Use gather to rearrange the output dim dimension.
@@ -795,7 +831,7 @@ absl::StatusOr<bool> RewriteDynamicReshapeCombineInput(
           reshape->shape().dimensions(output_dim))));
 
   // Temporarily removes dynamic dimension of the reshape before we send it to
-  // the sort -- we want padded area to also participate in the gather.
+  // the gather -- we want padded area to also participate in the gather.
   Shape reshape_static_shape = reshape->shape();
   reshape_static_shape.set_dynamic_dimension(output_dim, false);
   HloInstruction* reshape_static =
@@ -806,7 +842,7 @@ absl::StatusOr<bool> RewriteDynamicReshapeCombineInput(
   gather_slice_sizes[output_dim] = 1;
   HloInstruction* gather = reshape->AddInstruction(HloInstruction::CreateGather(
       output_shape, reshape_static, gather_indices, gather_dim_numbers,
-      gather_slice_sizes, true));
+      gather_slice_sizes, /*indices_are_sorted=*/false));
 
   // Forward dynamic size to the newly created gather.
   HloInstruction* output_dynamic_size =
