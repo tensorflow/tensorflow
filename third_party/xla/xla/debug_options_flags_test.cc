@@ -441,6 +441,69 @@ TEST(DebugOptions, CollectiveKernelsFlagNoDuplicates) {
               ElementsAre(DebugOptions::COLLECTIVE_KERNEL_ALL_REDUCE));
 }
 
+TEST(DebugOptions,
+     AllReduceOneShotKernelFlagFalseAfterClearingCollectiveKernels) {
+  DebugOptions opts = DefaultDebugOptionsIgnoringFlags();
+  ASSERT_THAT(opts.xla_gpu_experimental_use_collective_kernels(),
+              ElementsAre(DebugOptions::COLLECTIVE_KERNEL_ALL_REDUCE));
+  std::vector<tsl::Flag> flags;
+  MakeDebugOptionsFlags(&flags, &opts);
+  std::vector<std::string> flag_args = {
+      "--xla_gpu_experimental_use_collective_kernels=",
+      "--xla_gpu_unsupported_use_all_reduce_one_shot_kernel=false"};
+  EXPECT_TRUE(tsl::Flags::Parse(flag_args, flags));
+  EXPECT_THAT(flag_args, IsEmpty());
+  EXPECT_THAT(opts.xla_gpu_experimental_use_collective_kernels(), IsEmpty());
+}
+
+TEST(DebugOptions, AllReduceOneShotKernelFlagFalseRepeatedIsIdempotent) {
+  DebugOptions opts = DefaultDebugOptionsIgnoringFlags();
+  std::vector<tsl::Flag> flags;
+  MakeDebugOptionsFlags(&flags, &opts);
+  std::vector<std::string> flag_args = {
+      "--xla_gpu_unsupported_use_all_reduce_one_shot_kernel=false",
+      "--xla_gpu_unsupported_use_all_reduce_one_shot_kernel=false"};
+  EXPECT_TRUE(tsl::Flags::Parse(flag_args, flags));
+  EXPECT_THAT(flag_args, IsEmpty());
+  EXPECT_THAT(opts.xla_gpu_experimental_use_collective_kernels(), IsEmpty());
+}
+
+TEST(DebugOptions, AllReduceOneShotKernelFlagToggleAndIdempotentEnable) {
+  DebugOptions opts = DefaultDebugOptionsIgnoringFlags();
+  std::vector<tsl::Flag> flags;
+  MakeDebugOptionsFlags(&flags, &opts);
+  {
+    std::vector<std::string> flag_args = {
+        "--xla_gpu_unsupported_use_all_reduce_one_shot_kernel=false"};
+    EXPECT_TRUE(tsl::Flags::Parse(flag_args, flags));
+    EXPECT_THAT(flag_args, IsEmpty());
+    EXPECT_THAT(opts.xla_gpu_experimental_use_collective_kernels(), IsEmpty());
+  }
+  {
+    std::vector<std::string> flag_args = {
+        "--xla_gpu_unsupported_use_all_reduce_one_shot_kernel=true",
+        "--xla_gpu_unsupported_use_all_reduce_one_shot_kernel=true"};
+    EXPECT_TRUE(tsl::Flags::Parse(flag_args, flags));
+    EXPECT_THAT(flag_args, IsEmpty());
+    EXPECT_THAT(opts.xla_gpu_experimental_use_collective_kernels(),
+                ElementsAre(DebugOptions::COLLECTIVE_KERNEL_ALL_REDUCE));
+  }
+}
+
+TEST(DebugOptions, AllReduceOneShotKernelFlagFalsePreservesOtherKernels) {
+  DebugOptions opts;
+  std::vector<tsl::Flag> flags;
+  MakeDebugOptionsFlags(&flags, &opts);
+  std::vector<std::string> flag_args = {
+      "--xla_gpu_experimental_use_collective_kernels=ALL_REDUCE,ALL_GATHER",
+      "--xla_gpu_unsupported_use_all_reduce_one_shot_kernel=false",
+      "--xla_gpu_unsupported_use_all_reduce_one_shot_kernel=false"};
+  EXPECT_TRUE(tsl::Flags::Parse(flag_args, flags));
+  EXPECT_THAT(flag_args, IsEmpty());
+  EXPECT_THAT(opts.xla_gpu_experimental_use_collective_kernels(),
+              ElementsAre(DebugOptions::COLLECTIVE_KERNEL_ALL_GATHER));
+}
+
 // -------------------------------------------------------------------------
 // xla_gpu_hlo_custom_call_allowlist flag/proto tests
 // (feature: XLA:GPU custom-call AOT allowlist enforcement).

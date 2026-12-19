@@ -3875,17 +3875,13 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
           auto* ops =
               debug_options
                   ->mutable_xla_gpu_experimental_use_collective_kernels();
-          const bool already_present =
-              absl::c_find(*ops,
-                           static_cast<int>(
-                               DebugOptions::COLLECTIVE_KERNEL_ALL_REDUCE)) !=
-              ops->end();
-          if (value && !already_present) {
+          auto it = absl::c_find(
+              *ops,
+              static_cast<int>(DebugOptions::COLLECTIVE_KERNEL_ALL_REDUCE));
+          if (value && it == ops->end()) {
             ops->Add(DebugOptions::COLLECTIVE_KERNEL_ALL_REDUCE);
-          } else if (!value) {
-            ops->erase(absl::c_find(
-                *ops,
-                static_cast<int>(DebugOptions::COLLECTIVE_KERNEL_ALL_REDUCE)));
+          } else if (!value && it != ops->end()) {
+            ops->erase(it);
           }
           return true;
         },
