@@ -469,9 +469,12 @@ struct google_floor_fmod {
   EIGEN_DEVICE_FUNC EIGEN_STRONG_INLINE T operator()(const T& x,
                                                      const T& y) const {
     // EIGEN_STATIC_ASSERT(NUMERIC_TYPE_MUST_BE_REAL);
-    T trunc_mod = scalar_fmod_op<T>()(x, y);
-    return trunc_mod != T(0) && (y < T(0) != trunc_mod < T(0)) ? trunc_mod + y
-                                                               : trunc_mod;
+    const T trunc_mod = scalar_fmod_op<T>()(x, y);
+    if (trunc_mod == T(0)) {
+      // Match Python/NumPy: a zero remainder takes the divisor's sign.
+      return numext::copysign(T(0), y);
+    }
+    return (y < T(0) != trunc_mod < T(0)) ? trunc_mod + y : trunc_mod;
   }
 };
 

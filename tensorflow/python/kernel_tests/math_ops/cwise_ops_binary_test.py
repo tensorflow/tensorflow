@@ -1069,6 +1069,57 @@ class BinaryOpTest(test.TestCase):
 
       self.assertAllClose(self.evaluate(math_ops.mod(x, y)), expected)
 
+  def testFloorModZeroRemainderSign(self):
+    # GPU float FloorMod uses the MLIR-generated kernel in gpu_op_floor_mod.cc;
+    # keep this regression test pinned to CPU until that lowering is updated.
+    dividends = np.array(
+        [0.0, -0.0, 0.0, -0.0, 4.0, -4.0, 4.0, -4.0, 0.0, -0.0, 5.0, -5.0],
+        dtype=np.float32,
+    )
+    divisors = np.array(
+        [
+            2.0,
+            2.0,
+            -2.0,
+            -2.0,
+            -2.0,
+            2.0,
+            2.0,
+            -2.0,
+            -np.inf,
+            np.inf,
+            -2.0,
+            2.0,
+        ],
+        dtype=np.float32,
+    )
+    nan_dividends = np.array([1.0, 1.0, np.nan, 0.0, np.inf], dtype=np.float32)
+    nan_divisors = np.array([0.0, -0.0, -2.0, np.nan, 2.0], dtype=np.float32)
+    bfloat16 = dtypes_lib.bfloat16.as_numpy_dtype
+    for dtype in (bfloat16, np.float16, np.float32, np.float64):
+      x = dividends.astype(dtype)
+      y = divisors.astype(dtype)
+      if dtype == bfloat16:
+        expected = np.mod(dividends, divisors)
+      else:
+        expected = np.mod(x, y)
+      with test_util.force_cpu():
+        actual = self.evaluate(math_ops.floormod(x, y))
+        nan_actual = self.evaluate(
+            math_ops.floormod(
+                nan_dividends.astype(dtype), nan_divisors.astype(dtype)
+            )
+        )
+      actual_cmp = actual.astype(np.float32) if dtype == bfloat16 else actual
+      self.assertAllEqual(actual_cmp, expected)
+      self.assertAllEqual(np.signbit(actual_cmp), np.signbit(expected))
+      self.assertAllEqual(
+          np.isnan(
+              nan_actual.astype(np.float32) if dtype == bfloat16 else nan_actual
+          ),
+          np.ones_like(nan_dividends, dtype=bool),
+      )
+
 
 class ComparisonOpTest(test.TestCase):
 
