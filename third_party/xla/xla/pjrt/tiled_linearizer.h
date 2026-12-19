@@ -47,7 +47,7 @@ class TiledLinearizer {
 
   // Returns a cached multi-chunk TransposePlan with contiguous
   // `~target_chunk_bytes` device chunks, or nullptr to fall back to the
-  // unchunked path. Supports static tiled and untiled array layouts with
+  // unchunked path. Supports tiled and untiled array layouts with
   // power-of-two element bit widths from 1 through 128 bits (including
   // sub-byte packing/unpacking when rows are byte-aligned). When
   // `split_wide_elements_into_32bit_planes` is true (TPU), 64-bit and `C128`

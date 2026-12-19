@@ -116,6 +116,10 @@ class SwapRawBuffer : public CommonPjRtRawBufferImpl {
   // across the underlying chunks.
   absl::Status CopyFromHostSync(const void* src, int64_t offset, int64_t size);
 
+  // Synchronously zeroes `[offset, offset + size)` across the underlying
+  // chunks.
+  absl::Status ZeroSync(int64_t offset, int64_t size);
+
   // Synchronously copies `size` bytes from `[offset, offset + size)` across the
   // underlying chunks into `dst`.
   absl::Status CopyToHostSync(void* dst, int64_t offset, int64_t size) const;

@@ -26,6 +26,7 @@ limitations under the License.
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/algorithm/container.h"
 #include "absl/base/casts.h"
 #include "absl/log/check.h"
 #include "absl/status/statusor.h"
@@ -270,18 +271,25 @@ TEST_P(TiledLinearizerRoundTripTest, LinearizeDelinearizeAndChunked) {
   ASSERT_OK(
       ShapeUtil::UnpackedByteStrides(host_shape, absl::MakeSpan(strides)));
 
+  const int64_t prefix_bytes = dev_layout.dynamic_shape_metadata_prefix_bytes();
+  std::vector<uint32_t> dyn_sizes;
+  if (dev_shape.is_dynamic() || prefix_bytes > 0) {
+    dyn_sizes.assign(dev_shape.dimensions().begin(),
+                     dev_shape.dimensions().end());
+  }
   const int64_t dev_size = ShapeUtil::ArraySize(dev_shape);
+  const int64_t total_size = prefix_bytes + dev_size;
   std::vector<uint32_t> dev_words(
-      CeilOfRatio<int64_t>(dev_size, sizeof(uint32_t)), 0xaaaaaaaaU);
+      CeilOfRatio<int64_t>(total_size, sizeof(uint32_t)), 0xaaaaaaaaU);
   auto dev_bytes =
-      absl::MakeSpan(reinterpret_cast<uint8_t*>(dev_words.data()), dev_size);
+      absl::MakeSpan(reinterpret_cast<uint8_t*>(dev_words.data()), total_size);
   ASSERT_OK(TiledLinearizer::LinearizeUsingTransposeInto(
       dev_bytes, src.untyped_data(), host_shape, strides, dev_layout,
-      /*set_padding_to_nan=*/false, /*dynamic_sizes=*/{},
+      /*set_padding_to_nan=*/false, dyn_sizes,
       TiledLinearizer::ParallelismOptions{}));
   ASSERT_OK_AND_ASSIGN(Literal roundtrip, Literal::Make(host_shape));
   ASSERT_OK(TiledLinearizer::Delinearize(
-      host_shape, dev_bytes, dev_layout, &roundtrip,
+      host_shape, dev_bytes.subspan(prefix_bytes), dev_layout, &roundtrip,
       TiledLinearizer::ParallelismOptions{}));
   const PrimitiveType type = dev_shape.element_type();
   if (type == F64 || type == C128) {
@@ -305,10 +313,19 @@ TEST_P(TiledLinearizerRoundTripTest, LinearizeDelinearizeAndChunked) {
           dev_shape, kTargetChunkBytes, kAlign, kAlign,
           /*split_wide_elements_into_32bit_planes=*/true);
   const int64_t bit_width = primitive_util::BitWidth(type);
-  if (dev_size > kTargetChunkBytes &&
-      (dev_shape.dimensions().size() == 1 || bit_width > 32)) {
+  Shape untail_padded_shape = dev_shape;
+  untail_padded_shape.mutable_layout()->set_tail_padding_alignment_in_elements(
+      1);
+  const int64_t untail_padded_size = ShapeUtil::ArraySize(untail_padded_shape);
+  if (untail_padded_size > kTargetChunkBytes && prefix_bytes % kAlign == 0 &&
+      (dev_shape.dimensions().size() == 1 || bit_width > 32 ||
+       prefix_bytes > 0 ||
+       dev_layout.tail_padding_alignment_in_elements() > 1)) {
     ASSERT_NE(h2d_plan, nullptr);
     ASSERT_NE(d2h_plan, nullptr);
+  } else if (prefix_bytes % kAlign != 0) {
+    EXPECT_EQ(h2d_plan, nullptr);
+    EXPECT_NE(d2h_plan, nullptr);
   }
   if (h2d_plan != nullptr && d2h_plan != nullptr) {
     const int num_planes = h2d_plan->NumChunkPlanes();
@@ -321,6 +338,19 @@ TEST_P(TiledLinearizerRoundTripTest, LinearizeDelinearizeAndChunked) {
     }
     std::vector<uint32_t> chunked_words(dev_words.size(), 0xccccccccU);
     auto* chunked_bytes = reinterpret_cast<uint8_t*>(chunked_words.data());
+    if (prefix_bytes > 0) {
+      std::memset(chunked_bytes, 0, prefix_bytes);
+      absl::c_copy(dyn_sizes, chunked_words.data());
+    }
+    const int last_chunk = h2d_plan->Parallelism() - 1;
+    const int64_t tiled_bytes =
+        num_planes * (h2d_plan->OutputChunkOffsetBytes(last_chunk) +
+                      h2d_plan->OutputChunkSizeBytes(last_chunk));
+    EXPECT_EQ(tiled_bytes, untail_padded_size);
+    if (dev_size > tiled_bytes) {
+      std::memset(chunked_bytes + prefix_bytes + tiled_bytes, 0,
+                  dev_size - tiled_bytes);
+    }
     for (int i = 0; i < h2d_plan->Parallelism(); ++i) {
       const int64_t csize = h2d_plan->OutputChunkSizeBytes(i);
       const int64_t coff = h2d_plan->OutputChunkOffsetBytes(i);
@@ -330,10 +360,10 @@ TEST_P(TiledLinearizerRoundTripTest, LinearizeDelinearizeAndChunked) {
                              /*output_is_global=*/false);
       for (int p = 0; p < num_planes; ++p) {
         std::copy_n(slot.data() + p * csize, csize,
-                    chunked_bytes + p * plane_stride + coff);
+                    chunked_bytes + prefix_bytes + p * plane_stride + coff);
       }
     }
-    EXPECT_EQ(absl::MakeConstSpan(chunked_bytes, dev_size),
+    EXPECT_EQ(absl::MakeConstSpan(chunked_bytes, total_size),
               absl::MakeConstSpan(dev_bytes));
     ASSERT_OK_AND_ASSIGN(Literal chunked_rt, Literal::Make(host_shape));
     for (int i = 0; i < d2h_plan->Parallelism(); ++i) {
@@ -341,8 +371,8 @@ TEST_P(TiledLinearizerRoundTripTest, LinearizeDelinearizeAndChunked) {
       const int64_t coff = d2h_plan->InputChunkOffsetBytes(i);
       std::vector<uint8_t> slot(num_planes * csize);
       for (int p = 0; p < num_planes; ++p) {
-        std::copy_n(chunked_bytes + p * plane_stride + coff, csize,
-                    slot.data() + p * csize);
+        std::copy_n(chunked_bytes + prefix_bytes + p * plane_stride + coff,
+                    csize, slot.data() + p * csize);
       }
       d2h_plan->ExecuteChunk(i, slot.data(), chunked_rt.untyped_data(),
                              /*input_is_global=*/false,
@@ -377,6 +407,78 @@ INSTANTIATE_TEST_SUITE_P(
                       "c64[2,17,130]{2,1,0:T(8,128)}",
                       "f64[2,17,130]{2,1,0:T(8,128)}",
                       "c128[2,17,130]{2,1,0:T(8,128)}"));
+
+INSTANTIATE_TEST_SUITE_P(
+    DynamicAndTailPadding, TiledLinearizerRoundTripTest,
+    ::testing::Values("bf16[<=4,17,130]{2,1,0:T(8,128)(2,1)L(16384)M(64)}",
+                      "bf16[<=4,17,130]{2,1,0:T(8,128)(2,1)L(16384)M(32)}",
+                      "f64[<=4,17,130]{2,1,0:T(8,128)M(64)}"));
+
+TEST(TiledLinearizerTest, ChunkedDynamicAndTailPaddingEdgeCases) {
+  constexpr int64_t kTargetChunkBytes = 4096;
+  // Unaligned tail padding (tail_pad_bytes = 256 B % 512 != 0): rejected on
+  // H2D, accepted on D2H (which does not read tail padding).
+  {
+    ASSERT_OK_AND_ASSIGN(
+        Shape dev_shape,
+        ParseShape("bf16[4,17,130]{2,1,0:T(8,128)(2,1)L(24704)}"));
+    Shape host_shape = ShapeUtil::MakeShapeWithDescendingLayout(
+        dev_shape.element_type(), dev_shape.dimensions());
+    EXPECT_EQ(TiledLinearizer::CreateChunkedTransposePlan(
+                  /*is_h2d=*/true, host_shape, std::nullopt, dev_shape,
+                  kTargetChunkBytes, /*offset_alignment=*/64,
+                  /*size_alignment=*/512,
+                  /*split_wide_elements_into_32bit_planes=*/true),
+              nullptr);
+    EXPECT_NE(TiledLinearizer::CreateChunkedTransposePlan(
+                  /*is_h2d=*/false, host_shape, std::nullopt, dev_shape,
+                  kTargetChunkBytes, /*offset_alignment=*/64,
+                  /*size_alignment=*/512,
+                  /*split_wide_elements_into_32bit_planes=*/true),
+              nullptr);
+  }
+  // Multi-plane shape with non-dividing tail padding is rejected.
+  {
+    ASSERT_OK_AND_ASSIGN(Shape dev_shape,
+                         ParseShape("f64[4,17,130]{2,1,0:T(8,128)L(16384)}"));
+    Shape host_shape = ShapeUtil::MakeShapeWithDescendingLayout(
+        dev_shape.element_type(), dev_shape.dimensions());
+    EXPECT_EQ(TiledLinearizer::CreateChunkedTransposePlan(
+                  /*is_h2d=*/true, host_shape, std::nullopt, dev_shape,
+                  kTargetChunkBytes, /*offset_alignment=*/64,
+                  /*size_alignment=*/64,
+                  /*split_wide_elements_into_32bit_planes=*/true),
+              nullptr);
+  }
+  // Shrunk F64 shape with bounded host byte strides round-trips cleanly.
+  {
+    ASSERT_OK_AND_ASSIGN(
+        Shape dev_shape,
+        ParseShape("f64[1,4,65,257]{3,1,2,0:T(4,128)M(1024)}"));
+    Shape bounded_host =
+        ShapeUtil::MakeShapeWithDescendingLayout(F64, {4, 4, 65, 257});
+    Shape runtime_host =
+        ShapeUtil::MakeShapeWithDescendingLayout(F64, {1, 4, 65, 257});
+    ASSERT_OK_AND_ASSIGN(Literal bounded_src, MakeFakeLiteral(bounded_host));
+    std::vector<int64_t> strides(4);
+    ASSERT_OK(ShapeUtil::ByteStrides(bounded_host, absl::MakeSpan(strides)));
+    const int64_t prefix_bytes = 1024;
+    const int64_t dev_size = ShapeUtil::ArraySize(dev_shape);
+    std::vector<uint8_t> dev_bytes(prefix_bytes + dev_size, 0xaa);
+    ASSERT_OK(TiledLinearizer::LinearizeUsingTransposeInto(
+        absl::MakeSpan(dev_bytes), bounded_src.untyped_data(), runtime_host,
+        strides, dev_shape.layout(), /*set_padding_to_nan=*/false,
+        {1, 4, 65, 257}, TiledLinearizer::ParallelismOptions{}));
+    ASSERT_OK_AND_ASSIGN(Literal roundtrip, Literal::Make(runtime_host));
+    ASSERT_OK(TiledLinearizer::Delinearize(
+        runtime_host, absl::MakeConstSpan(dev_bytes).subspan(prefix_bytes),
+        dev_shape.layout(), &roundtrip, TiledLinearizer::ParallelismOptions{}));
+    Literal expected = bounded_src.Slice({0, 0, 0, 0}, {1, 4, 65, 257});
+    EXPECT_OK(literal_comparison::Near(expected, roundtrip, ErrorSpec(1e-12),
+                                       /*detailed_message=*/false,
+                                       /*miscompare_callback=*/nullptr));
+  }
+}
 
 template <typename T, bool kDelinearize, int kMode>
 void BM_TiledLinearizer_Wide(::testing::benchmark::State& state) {

@@ -237,6 +237,52 @@ int64_t DeviceChunkSizeBytes(const TransposePlan& plan, bool is_h2d,
                 : plan.InputChunkSizeBytes(chunk_id);
 }
 
+// Writes the zero-padded dynamic-shape metadata prefix (`dynamic_sizes` as
+// little-endian uint32s followed by zero bytes up to `prefix_bytes`) to `dst`.
+void WriteMetadataPrefix(uint8_t* dst, size_t prefix_bytes,
+                         absl::Span<const uint32_t> dynamic_sizes) {
+  CHECK_GE(prefix_bytes, dynamic_sizes.size() * sizeof(uint32_t));
+  std::memset(dst, 0, prefix_bytes);
+  std::memcpy(dst, dynamic_sizes.data(),
+              dynamic_sizes.size() * sizeof(uint32_t));
+}
+
+// TPU stores bounded dynamic tensors packed to their runtime `dynamic_sizes`
+// rather than their static bounds (e.g., `f64[<=8, 129, 257]` with
+// `dynamic_sizes = {6, 129, 257}` is laid out on device as `f64[6, 129, 257]`,
+// placing its second 32-bit plane right after the 6-slice first plane, and
+// shrinking a 2nd-minor dim below 8 changes its compact tile). When
+// `dynamic_sizes` is smaller than `device_shape.dimensions()`, returns that
+// static runtime shape with updated tiling via `UpdateLayoutForDynamicShapes`
+// (preserving `dynamic_shape_metadata_prefix_bytes` across
+// `clear_dynamic_dimensions()`); otherwise returns `std::nullopt`.
+absl::StatusOr<std::optional<Shape>> ResolveRuntimeDeviceShape(
+    const CommonPjRtClient& client, const Shape& device_shape,
+    absl::Span<const uint32_t> dynamic_sizes, PjRtMemorySpace* memory_space) {
+  if (dynamic_sizes.empty() ||
+      absl::c_equal(dynamic_sizes, device_shape.dimensions())) {
+    return std::nullopt;
+  }
+  const int64_t prefix_bytes =
+      device_shape.has_layout()
+          ? device_shape.layout().dynamic_shape_metadata_prefix_bytes()
+          : 0;
+  Shape runtime_shape = device_shape;
+  for (int i = 0; i < dynamic_sizes.size(); ++i) {
+    runtime_shape.set_dimensions(i, dynamic_sizes[i]);
+  }
+  runtime_shape.clear_dynamic_dimensions();
+  ABSL_ASSIGN_OR_RETURN(runtime_shape,
+                   client.UpdateLayoutForDynamicShapes(
+                       memory_space != nullptr ? memory_space->kind_id() : 0,
+                       std::move(runtime_shape)));
+  if (prefix_bytes > 0 && runtime_shape.has_layout()) {
+    runtime_shape.mutable_layout()->set_dynamic_shape_metadata_prefix_bytes(
+        prefix_bytes);
+  }
+  return runtime_shape;
+}
+
 // Pipelines multi-chunk host<->staging transposes and staging<->device DMAs
 // across at most `kMaxStages` staging buffer slots:
 //   - H2D: Stage 1 transposes `host_ptr_ -> slot`; Stage 2 DMAs `slot ->
@@ -256,7 +302,9 @@ class PipelinedChunkedTransfer {
   PipelinedChunkedTransfer(
       AsyncWorkRunner* runner, std::shared_ptr<TransposePlan> plan,
       HostPtr host_ptr, int total_chunks, int num_stages, size_t slot_bytes,
-      uint64_t context_id, tsl::AsyncValueRef<PjRtStagingBuffer> staging_buf,
+      int64_t prefix_bytes, size_t tail_pad_bytes,
+      absl::InlinedVector<uint32_t, 4> dynamic_sizes, uint64_t context_id,
+      tsl::AsyncValueRef<PjRtStagingBuffer> staging_buf,
       PjRtRawBufferRef raw_buffer, PjRtDeviceEventPromiseRef dma_promise,
       absl::AnyInvocable<void(const absl::Status&) &&> on_host_done)
       : runner_(runner),
@@ -267,14 +315,20 @@ class PipelinedChunkedTransfer {
         slot_bytes_(slot_bytes),
         num_planes_(plan_->NumChunkPlanes()),
         plane_stride_(plan_->ChunkPlaneStrideBytes()),
+        prefix_bytes_(prefix_bytes),
+        tail_pad_bytes_(tail_pad_bytes),
+        dynamic_sizes_(std::move(dynamic_sizes)),
         context_id_(context_id),
         context_(tsl::ContextKind::kThread),
         staging_buf_(std::move(staging_buf)),
         raw_buffer_(std::move(raw_buffer)),
         dma_promise_(std::move(dma_promise)),
         on_host_done_(std::move(on_host_done)),
-        next_chunk_(num_stages),
-        in_flight_stages_(num_stages) {}
+        next_chunk_(num_stages - 1),
+        in_flight_stages_(num_stages) {
+    DCHECK_GE(prefix_bytes_, 0);
+    DCHECK(is_h2d_ || (prefix_bytes_ == 0 && tail_pad_bytes_ == 0));
+  }
 
   void Start(std::shared_ptr<PipelinedChunkedTransfer> self, int num_stages) {
     if (const absl::Status* error = staging_buf_.GetErrorIfPresent()) {
@@ -285,11 +339,13 @@ class PipelinedChunkedTransfer {
     for (int s = 0; s < num_stages; ++s) {
       uint8_t* slot = nullptr;
       if (base_ptr != nullptr) {
-        slot = exact_slots ? base_ptr + num_planes_ * DeviceChunkOffsetBytes(
-                                                          *plan_, is_h2d_, s)
-                           : base_ptr + s * slot_bytes_;
+        slot = base_ptr + (s > 0 ? prefix_bytes_ : 0) +
+               (exact_slots
+                    ? num_planes_ * DeviceChunkOffsetBytes(*plan_, is_h2d_, s)
+                    : s * slot_bytes_);
       }
-      IssueChunk(self, s, slot);
+      // Run the last chunk on the final slot, which holds `tail_pad_bytes_`.
+      IssueChunk(self, s == num_stages - 1 ? total_chunks_ - 1 : s, slot);
     }
   }
 
@@ -356,7 +412,7 @@ class PipelinedChunkedTransfer {
     {
       absl::MutexLock lock(mu_);
       status_.Update(chunk_status);
-      if (status_.ok() && next_chunk_ < total_chunks_) {
+      if (status_.ok() && next_chunk_ < total_chunks_ - 1) {
         next = next_chunk_++;
       } else if (--in_flight_stages_ > 0) {
         return;
@@ -386,18 +442,34 @@ class PipelinedChunkedTransfer {
       CHECK_LE(num_planes_ * bytes, slot_bytes_);
       const size_t per_plane_offset =
           DeviceChunkOffsetBytes(*plan_, is_h2d_, chunk_id);
+      const size_t chunk_prefix = chunk_id == 0 ? prefix_bytes_ : 0;
+      const size_t chunk_tail_pad =
+          chunk_id == total_chunks_ - 1 ? tail_pad_bytes_ : 0;
+      auto plane_offset = [&](int p) -> size_t {
+        return prefix_bytes_ + p * plane_stride_ + per_plane_offset;
+      };
       if (auto* const swap = raw_buffer_->down_cast<SwapRawBuffer>();
           swap != nullptr) {
+        if (chunk_prefix > 0) {
+          const size_t sizes_bytes = dynamic_sizes_.size() * sizeof(uint32_t);
+          absl::Status status =
+              swap->CopyFromHostSync(dynamic_sizes_.data(), 0, sizes_bytes);
+          if (status.ok()) {
+            status = swap->ZeroSync(sizes_bytes, chunk_prefix - sizes_bytes);
+          }
+          if (!status.ok()) {
+            return CompleteStage2Chunk(std::move(self), slot, status);
+          }
+        }
         for (int p = 0; p < num_planes_; ++p) {
-          if (absl::Status status = swap->ValidateSlice(
-                  p * plane_stride_ + per_plane_offset, bytes);
+          if (absl::Status status = swap->ValidateSlice(plane_offset(p), bytes);
               !status.ok()) {
             return CompleteStage2Chunk(std::move(self), slot, status);
           }
         }
         std::unique_ptr<uint8_t[]> scratch;
         std::optional<absl::Span<uint8_t>> direct =
-            num_planes_ == 1 ? swap->GetContiguousSpan(per_plane_offset, bytes)
+            num_planes_ == 1 ? swap->GetContiguousSpan(plane_offset(0), bytes)
                              : std::nullopt;
         uint8_t* device_ptr = nullptr;
         if (direct.has_value()) {
@@ -409,8 +481,7 @@ class PipelinedChunkedTransfer {
           if (!is_h2d_) {
             for (int p = 0; p < num_planes_; ++p) {
               if (absl::Status status = swap->CopyToHostSync(
-                      device_ptr + p * bytes,
-                      p * plane_stride_ + per_plane_offset, bytes);
+                      device_ptr + p * bytes, plane_offset(p), bytes);
                   !status.ok()) {
                 return CompleteStage2Chunk(std::move(self), slot, status);
               }
@@ -424,11 +495,17 @@ class PipelinedChunkedTransfer {
           if (!direct.has_value()) {
             for (int p = 0; p < num_planes_; ++p) {
               if (absl::Status status = swap->CopyFromHostSync(
-                      device_ptr + p * bytes,
-                      p * plane_stride_ + per_plane_offset, bytes);
+                      device_ptr + p * bytes, plane_offset(p), bytes);
                   !status.ok()) {
                 return CompleteStage2Chunk(std::move(self), slot, status);
               }
+            }
+          }
+          if (chunk_tail_pad > 0) {
+            if (absl::Status status = swap->ZeroSync(
+                    plane_offset(num_planes_ - 1) + bytes, chunk_tail_pad);
+                !status.ok()) {
+              return CompleteStage2Chunk(std::move(self), slot, status);
             }
           }
         } else {
@@ -440,9 +517,16 @@ class PipelinedChunkedTransfer {
         return CompleteStage2Chunk(std::move(self), slot, absl::OkStatus());
       }
       if (is_h2d_) {
-        plan_->ExecuteChunk(chunk_id, std::get<const void*>(host_ptr_), slot,
-                            /*input_is_global=*/true,
+        if (chunk_prefix > 0) {
+          WriteMetadataPrefix(slot, chunk_prefix, dynamic_sizes_);
+        }
+        plan_->ExecuteChunk(chunk_id, std::get<const void*>(host_ptr_),
+                            slot + chunk_prefix, /*input_is_global=*/true,
                             /*output_is_global=*/false);
+        if (chunk_tail_pad > 0) {
+          std::memset(slot + chunk_prefix + num_planes_ * bytes, 0,
+                      chunk_tail_pad);
+        }
       }
       // TODO(phawkins): Issue a single strided DMA across planes once
       // PjRtRawBuffer supports strided transfers.
@@ -450,13 +534,16 @@ class PipelinedChunkedTransfer {
       absl::InlinedVector<PjRtDeviceEventPtr, 4> event_ptrs;
       absl::Status submit_status;
       for (int p = 0; p < num_planes_; ++p) {
-        uint8_t* ptr = slot + p * bytes;
-        const size_t offset = p * plane_stride_ + per_plane_offset;
+        const size_t p_prefix = p == 0 ? chunk_prefix : 0;
+        const size_t p_tail = p == num_planes_ - 1 ? chunk_tail_pad : 0;
+        uint8_t* ptr = slot + chunk_prefix - p_prefix + p * bytes;
+        const size_t offset = plane_offset(p) - p_prefix;
+        const size_t dma_bytes = bytes + p_prefix + p_tail;
         absl::StatusOr<PjRtDeviceEventRef> ev =
             is_h2d_ ? raw_buffer_->CopyRawHostToDeviceAndReturnEvent(
-                          ptr, offset, bytes)
+                          ptr, offset, dma_bytes)
                     : raw_buffer_->CopyRawDeviceToHostAndReturnEvent(
-                          ptr, offset, bytes);
+                          ptr, offset, dma_bytes);
         if (!ev.ok()) {
           submit_status = ev.status();
           break;
@@ -509,6 +596,9 @@ class PipelinedChunkedTransfer {
   const size_t slot_bytes_;
   const int num_planes_;
   const int64_t plane_stride_;
+  const int64_t prefix_bytes_;
+  const size_t tail_pad_bytes_;
+  const absl::InlinedVector<uint32_t, 4> dynamic_sizes_;
   const uint64_t context_id_;
   const tsl::Context context_;
 
@@ -534,7 +624,8 @@ void RunPipelinedChunkedTransfer(
     const Shape& device_shape, PjRtRawBufferRef raw_buffer,
     PipelinedChunkedTransfer::HostPtr host_ptr, bool sync, uint64_t context_id,
     PjRtDeviceEventPromiseRef dma_promise,
-    absl::AnyInvocable<void(const absl::Status&) &&> on_host_done) {
+    absl::AnyInvocable<void(const absl::Status&) &&> on_host_done,
+    absl::Span<const uint32_t> dynamic_sizes = {}) {
   const bool is_h2d = std::holds_alternative<const void*>(host_ptr);
   const int total_chunks = plan->Parallelism();
   const int num_stages =
@@ -544,9 +635,20 @@ void RunPipelinedChunkedTransfer(
       num_planes * (is_h2d ? plan->MaxOutputChunkSizeBytes()
                            : plan->MaxInputChunkSizeBytes());
   const size_t total_device_bytes = ShapeUtil::ArraySize(device_shape);
+  const int64_t prefix_bytes =
+      (is_h2d && !dynamic_sizes.empty())
+          ? device_shape.layout().dynamic_shape_metadata_prefix_bytes()
+          : 0;
+  const int last_chunk = total_chunks - 1;
+  const size_t tiled_bytes =
+      num_planes * (DeviceChunkOffsetBytes(*plan, is_h2d, last_chunk) +
+                    DeviceChunkSizeBytes(*plan, is_h2d, last_chunk));
+  CHECK_GE(total_device_bytes, tiled_bytes);
+  const size_t tail_pad_bytes = is_h2d ? total_device_bytes - tiled_bytes : 0;
   // Record total linearized/delinearized bytes up front when the chunked
   // transfer is scheduled.
-  client->raw_client()->RecordLinearizeBytes(is_h2d, total_device_bytes);
+  client->raw_client()->RecordLinearizeBytes(
+      is_h2d, prefix_bytes + tiled_bytes + tail_pad_bytes);
 
   LinearizeThrottler::StagingReservation staging;
   if (raw_buffer->down_cast<SwapRawBuffer>() != nullptr) {
@@ -554,9 +656,11 @@ void RunPipelinedChunkedTransfer(
         PjRtStagingBuffer::Create(absl::Span<uint8_t>(), []() {}));
   } else {
     const size_t staging_bytes =
-        total_chunks <= PipelinedChunkedTransfer::kMaxStages
-            ? total_device_bytes
-            : num_stages * slot_bytes;
+        prefix_bytes +
+        (total_chunks <= PipelinedChunkedTransfer::kMaxStages
+             ? tiled_bytes
+             : num_stages * slot_bytes) +
+        tail_pad_bytes;
     if (is_h2d) {
       absl::StatusOr<LinearizeThrottler::StagingReservation> reservation =
           client->AllocateLinearizeDest(sync, staging_bytes, raw_buffer);
@@ -577,14 +681,18 @@ void RunPipelinedChunkedTransfer(
   runner->ExecuteWhenReady(
       {std::move(staging_ready)},
       [runner, plan = std::move(plan), host_ptr, total_chunks, num_stages,
-       slot_bytes, context_id, staging = std::move(staging),
+       slot_bytes, prefix_bytes, tail_pad_bytes,
+       dynamic_sizes = absl::InlinedVector<uint32_t, 4>(dynamic_sizes.begin(),
+                                                        dynamic_sizes.end()),
+       context_id, staging = std::move(staging),
        raw_buffer = std::move(raw_buffer), dma_promise = std::move(dma_promise),
        on_host_done = std::move(on_host_done)]() mutable {
         absl::StatusOr<tsl::AsyncValueRef<PjRtStagingBuffer>> staging_buf =
             std::move(staging).Allocate();
         auto transfer = std::make_shared<PipelinedChunkedTransfer>(
             runner, std::move(plan), host_ptr, total_chunks, num_stages,
-            slot_bytes, context_id,
+            slot_bytes, prefix_bytes, tail_pad_bytes, std::move(dynamic_sizes),
+            context_id,
             staging_buf.ok()
                 ? *std::move(staging_buf)
                 : tsl::MakeErrorAsyncValueRef(staging_buf.status()),
@@ -942,6 +1050,58 @@ AsyncWorkRunner* CommonPjRtClient::GetLinearizeWorkRunner(
   return async_work_runner();
 }
 
+// Validates `dynamic_sizes` against `device_shape` and `metadata_size` before
+// H2D linearization: requires `dynamic_sizes` to be empty when
+// `metadata_size == 0`, and otherwise checks rank, metadata capacity, exact
+// match on static dims, upper bounds on dynamic dims, and INT32_MAX range.
+static absl::Status ValidateDynamicSizes(
+    const Shape& device_shape, absl::Span<const uint32_t> dynamic_sizes,
+    int64_t metadata_size) {
+  if (metadata_size == 0) {
+    if (!dynamic_sizes.empty()) {
+      return absl::InvalidArgumentError(
+          "dynamic_sizes must be empty when metadata is not required");
+    }
+    return absl::OkStatus();
+  }
+  absl::Span<const int64_t> dims = device_shape.dimensions();
+  if (dynamic_sizes.size() != dims.size()) {
+    return absl::InvalidArgumentError(
+        absl::StrFormat("dynamic_sizes size (%d) must match device_shape "
+                        "dimensions size (%d) "
+                        "when metadata is required",
+                        dynamic_sizes.size(), dims.size()));
+  }
+  if (metadata_size < 0 || static_cast<size_t>(metadata_size) <
+                               dynamic_sizes.size() * sizeof(int32_t)) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "Metadata size (%d) is too small for %d dynamic dimension sizes",
+        metadata_size, dynamic_sizes.size()));
+  }
+  for (int i = 0; i < dims.size(); ++i) {
+    if (!device_shape.is_dynamic_dimension(i)) {
+      if (dynamic_sizes[i] != dims[i]) {
+        return absl::InvalidArgumentError(absl::StrFormat(
+            "Dynamic size %u of static dimension %d does not match its "
+            "dimension size %d",
+            dynamic_sizes[i], i, dims[i]));
+      }
+    } else if (dynamic_sizes[i] > dims[i]) {
+      return absl::InvalidArgumentError(
+          absl::StrFormat("Dynamic size %u of dimension %d exceeds its "
+                          "bound %d",
+                          dynamic_sizes[i], i, dims[i]));
+    }
+    if (dynamic_sizes[i] >
+        static_cast<uint32_t>(std::numeric_limits<int32_t>::max())) {
+      return absl::InvalidArgumentError(
+          absl::StrFormat("Dynamic size %u of dimension %d exceeds INT32_MAX",
+                          dynamic_sizes[i], i));
+    }
+  }
+  return absl::OkStatus();
+}
+
 absl::Status CommonPjRtClient::Linearize(
     absl::Span<uint8_t> dest, const void* data,
     absl::Span<const int64_t> byte_strides, const Shape& device_shape,
@@ -955,73 +1115,69 @@ absl::Status CommonPjRtClient::Linearize(
   const bool use_tiled_linearizer =
       tiled_linearizer_options_.has_value() && IsTpuId(platform_id()) &&
       (memory_space == nullptr ||
-       memory_space->kind_id() != UnpinnedHostMemorySpace::kKindId);
+       memory_space->kind_id() != UnpinnedHostMemorySpace::kKindId) &&
+      (dynamic_sizes.empty() || layout_kind == PjRtDynamicShapeKind::kPrefix);
 
   absl::Span<const int64_t> dims = device_shape.dimensions();
   // TiledLinearizer treats an empty `dynamic_sizes` with no `memory_space`
   // (e.g. `ToDeviceLayout`) as array-only linearization without prefix bytes.
-  const bool expect_metadata =
-      requirements.metadata_size > 0 &&
-      !(use_tiled_linearizer && memory_space == nullptr &&
-        dynamic_sizes.empty());
-
-  if (expect_metadata) {
-    if (dynamic_sizes.size() != dims.size()) {
-      return absl::InvalidArgumentError(
-          absl::StrFormat("dynamic_sizes size (%d) must match device_shape "
-                          "dimensions size (%d) "
-                          "when metadata is required",
-                          dynamic_sizes.size(), dims.size()));
-    }
-    if (static_cast<size_t>(requirements.metadata_size) <
-        dynamic_sizes.size() * sizeof(int32_t)) {
-      return absl::InvalidArgumentError(absl::StrFormat(
-          "Metadata size (%d) is too small for %d dynamic dimension sizes",
-          requirements.metadata_size, dynamic_sizes.size()));
-    }
-    for (int i = 0; i < dims.size(); ++i) {
-      if (!device_shape.is_dynamic_dimension(i)) {
-        if (dynamic_sizes[i] != dims[i]) {
-          return absl::InvalidArgumentError(absl::StrFormat(
-              "Dynamic size %u of static dimension %d does not match its "
-              "dimension size %d",
-              dynamic_sizes[i], i, dims[i]));
-        }
-      } else if (dynamic_sizes[i] > dims[i]) {
-        // A size above the bound would make the transpose below write out of
-        // bounds of the array region.
-        return absl::InvalidArgumentError(
-            absl::StrFormat("Dynamic size %u of dimension %d exceeds its "
-                            "bound %d",
-                            dynamic_sizes[i], i, dims[i]));
-      }
-      if (dynamic_sizes[i] >
-          static_cast<uint32_t>(std::numeric_limits<int32_t>::max())) {
-        return absl::InvalidArgumentError(
-            absl::StrFormat("Dynamic size %u of dimension %d exceeds INT32_MAX",
-                            dynamic_sizes[i], i));
-      }
-    }
-  } else if (!dynamic_sizes.empty()) {
-    return absl::InvalidArgumentError(
-        "dynamic_sizes must be empty when metadata is not required");
-  }
+  const int64_t metadata_size =
+      (use_tiled_linearizer && memory_space == nullptr && dynamic_sizes.empty())
+          ? 0
+          : requirements.metadata_size;
+  ABSL_RETURN_IF_ERROR(
+      ValidateDynamicSizes(device_shape, dynamic_sizes, metadata_size));
 
   if (use_tiled_linearizer) {
     tsl::profiler::TraceMe traceme("XlaLinearize");
-    Shape host_shape = ShapeUtil::MakeShape(device_shape.element_type(),
-                                            device_shape.dimensions());
+    ABSL_ASSIGN_OR_RETURN(std::optional<Shape> shrunk_shape,
+                     ResolveRuntimeDeviceShape(*this, device_shape,
+                                               dynamic_sizes, memory_space));
+    const Shape& runtime_shape = shrunk_shape ? *shrunk_shape : device_shape;
+    if (ShapeUtil::IsZeroElementArray(runtime_shape)) {
+      if (metadata_size > 0) {
+        if (dest.size() < static_cast<size_t>(metadata_size)) {
+          return absl::InvalidArgumentError(absl::StrFormat(
+              "Destination buffer size (%d) is too small for metadata (%d)",
+              dest.size(), metadata_size));
+        }
+        WriteMetadataPrefix(dest.data(), metadata_size, dynamic_sizes);
+      }
+      if (dest.size() > static_cast<size_t>(metadata_size)) {
+        // TODO(phawkins): Stop zero-filling the unused bounded tail once TPU
+        // dynamic programs don't read unwritten memory past the shrunk runtime
+        // extent (e.g., 4 KiB metadata loads and pipelined 1D copies).
+        std::fill(dest.begin() + metadata_size, dest.end(), 0);
+      }
+      raw_client()->RecordLinearizeBytes(/*is_h2d=*/true, dest.size());
+      return absl::OkStatus();
+    }
     absl::InlinedVector<int64_t, 4> strides;
-    if (byte_strides.empty() && !device_shape.dimensions().empty()) {
-      strides.resize(device_shape.dimensions().size());
-      ABSL_RETURN_IF_ERROR(
-          ShapeUtil::ByteStrides(host_shape, absl::MakeSpan(strides)));
+    if (byte_strides.empty() && !dims.empty()) {
+      // Default host strides follow the bounded `device_shape`, while
+      // `host_shape` below uses the shrunk `runtime_shape` extents.
+      strides.resize(dims.size());
+      ABSL_RETURN_IF_ERROR(ShapeUtil::ByteStrides(
+          ShapeUtil::MakeShape(device_shape.element_type(), dims),
+          absl::MakeSpan(strides)));
       byte_strides = strides;
     }
+    Shape host_shape = ShapeUtil::MakeShape(runtime_shape.element_type(),
+                                            runtime_shape.dimensions());
+    const size_t runtime_bytes =
+        metadata_size + ShapeUtil::ArraySize(runtime_shape);
+    absl::Span<uint8_t> runtime_dest =
+        dest.first(std::min(dest.size(), runtime_bytes));
     ABSL_RETURN_IF_ERROR(TiledLinearizer::LinearizeUsingTransposeInto(
-        dest, data, host_shape, byte_strides, device_shape.layout(),
+        runtime_dest, data, host_shape, byte_strides, runtime_shape.layout(),
         /*set_padding_to_nan=*/false, dynamic_sizes,
         *tiled_linearizer_options_));
+    if (dest.size() > runtime_dest.size()) {
+      // TODO(phawkins): Stop zero-filling the unused bounded tail once TPU
+      // dynamic programs don't read unwritten memory past the shrunk runtime
+      // extent.
+      std::fill(dest.begin() + runtime_dest.size(), dest.end(), 0);
+    }
     raw_client()->RecordLinearizeBytes(/*is_h2d=*/true, dest.size());
     return absl::OkStatus();
   }
@@ -1668,22 +1824,36 @@ absl::StatusOr<PjRtDeviceEventRef> CommonPjRtClient::LinearizeIntoImpl(
                                           tsl::profiler::ContextType::kPjRt);
 
   tsl::AsyncValueRef<PjRtStagingBuffer> linearized;
-  if (raw_buffer->GetHostPointer() == nullptr &&
+  const bool zero_copy =
+      raw_buffer->GetHostPointer() == nullptr &&
       host_buffer_semantics != HostBufferSemantics::kImmutableOnlyDuringCall &&
       dynamic_sizes.empty() &&
       ShouldPerformZeroCopyLinearize(data, device_shape, type, dims,
-                                     byte_strides, memory_space)) {
+                                     byte_strides, memory_space);
+  std::shared_ptr<TransposePlan> chunked_plan;
+  std::optional<Shape> shrunk_shape;
+  const bool is_prefix_kind = GetDynamicShapeKind(memory_space->kind_id()) ==
+                              PjRtDynamicShapeKind::kPrefix;
+  if (!zero_copy && (dynamic_sizes.empty() || is_prefix_kind) &&
+      !GetInPlaceHostSpan(raw_buffer, raw_buffer->GetOnDeviceSizeInBytes())
+           .has_value()) {
+    if (is_prefix_kind) {
+      ABSL_RETURN_IF_ERROR(ValidateDynamicSizes(
+          device_shape, dynamic_sizes,
+          device_shape.layout().dynamic_shape_metadata_prefix_bytes()));
+    }
+    ABSL_ASSIGN_OR_RETURN(shrunk_shape,
+                     ResolveRuntimeDeviceShape(*this, device_shape,
+                                               dynamic_sizes, memory_space));
+    const Shape& runtime_shape = shrunk_shape ? *shrunk_shape : device_shape;
+    chunked_plan = CreateChunkedTransposePlan(
+        /*is_h2d=*/true, ShapeUtil::MakeShape(type, runtime_shape.dimensions()),
+        byte_strides, runtime_shape);
+  }
+  if (zero_copy) {
     linearized = CreateStagingForZeroCopyLinearize(
         data, device_shape, memory_space, std::move(on_done_with_host_buffer));
-  } else if (std::shared_ptr<TransposePlan> plan =
-                 (dynamic_sizes.empty() &&
-                  !GetInPlaceHostSpan(raw_buffer,
-                                      raw_buffer->GetOnDeviceSizeInBytes())
-                       .has_value())
-                     ? CreateChunkedTransposePlan(
-                           /*is_h2d=*/true, ShapeUtil::MakeShape(type, dims),
-                           byte_strides, device_shape)
-                     : nullptr) {
+  } else if (chunked_plan != nullptr) {
     PjRtDeviceEventPromiseRef copy_event_promise;
     PjRtDeviceEventRef copy_event;
     ABSL_ASSIGN_OR_RETURN(
@@ -1692,18 +1862,23 @@ absl::StatusOr<PjRtDeviceEventRef> CommonPjRtClient::LinearizeIntoImpl(
     const bool sync =
         host_buffer_semantics == HostBufferSemantics::kImmutableOnlyDuringCall;
     auto host_read_done = tsl::MakeUnconstructedAsyncValueRef<bool>();
-    RunPipelinedChunkedTransfer(this, std::move(plan), device_shape, raw_buffer,
-                                data, sync, producer.GetContextId(),
-                                std::move(copy_event_promise),
-                                [host_read_done = host_read_done.CopyRef(),
-                                 on_done = std::move(on_done_with_host_buffer)](
-                                    const absl::Status& status) mutable {
-                                  if (on_done) {
-                                    std::move(on_done)();
-                                  }
-                                  status.ok() ? host_read_done.emplace(true)
-                                              : host_read_done.SetError(status);
-                                });
+    RunPipelinedChunkedTransfer(
+        this, std::move(chunked_plan),
+        // TODO(phawkins): Pass `shrunk_shape` instead of the bounded
+        // `device_shape` once TPU dynamic programs don't read unwritten memory
+        // past the shrunk runtime extent.
+        device_shape, raw_buffer, data, sync, producer.GetContextId(),
+        std::move(copy_event_promise),
+        [host_read_done = host_read_done.CopyRef(),
+         on_done = std::move(on_done_with_host_buffer)](
+            const absl::Status& status) mutable {
+          if (on_done) {
+            std::move(on_done)();
+          }
+          status.ok() ? host_read_done.emplace(true)
+                      : host_read_done.SetError(status);
+        },
+        dynamic_sizes);
     if (sync) {
       tsl::BlockUntilReady(host_read_done.GetAsyncValue());
       if (const absl::Status* err = host_read_done.GetErrorIfPresent()) {
@@ -1717,6 +1892,9 @@ absl::StatusOr<PjRtDeviceEventRef> CommonPjRtClient::LinearizeIntoImpl(
         AllocateLinearizeDest(
             /*sync=*/host_buffer_semantics ==
                 HostBufferSemantics::kImmutableOnlyDuringCall,
+            // TODO(phawkins): Pass `shrunk_shape` instead of the bounded
+            // `device_shape` once TPU dynamic programs don't read unwritten
+            // memory past the shrunk runtime extent.
             device_shape, byte_strides.value_or(absl::Span<const int64_t>()),
             raw_buffer));
     // Linearize tiny transfers inline in the caller when staging credit is
@@ -6919,11 +7097,10 @@ Future<> CommonPjRtBufferImpl::ToLiteralImpl(
                       raw_buffer->GetHostPointer() == nullptr
                           ? common_client->CreateChunkedTransposePlan(
                                 /*is_h2d=*/false, literal->shape(),
-                                /*host_byte_strides=*/std::nullopt,
-                                device_shape)
+                                /*host_byte_strides=*/std::nullopt, shape)
                           : nullptr) {
                 RunPipelinedChunkedTransfer(
-                    common_client, std::move(plan), device_shape,
+                    common_client, std::move(plan), shape,
                     std::move(raw_buffer), literal->untyped_data(),
                     /*sync=*/false, context_id, std::move(device_promise),
                     [promise = std::move(promise)](

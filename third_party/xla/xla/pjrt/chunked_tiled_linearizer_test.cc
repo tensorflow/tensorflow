@@ -115,13 +115,13 @@ TEST(ChunkedTiledLinearizerTest,
             nullptr);
 }
 
-TEST(ChunkedTiledLinearizerTest, UntiledDynamicShapeReturnsNull) {
-  Shape host_shape = ShapeUtil::MakeShape(F32, {16, 16});
+TEST(ChunkedTiledLinearizerTest, UntiledDynamicShapeSupported) {
+  Shape host_shape = ShapeUtil::MakeShape(F32, {64, 64});
   Shape dynamic_device =
-      ShapeUtil::MakeShapeWithDenseLayout(F32, {16, 16}, {0, 1});
+      ShapeUtil::MakeShapeWithDenseLayout(F32, {64, 64}, {0, 1});
   dynamic_device.set_dynamic_dimension(0, true);
 
-  EXPECT_EQ(TiledLinearizer::CreateChunkedTransposePlan(
+  EXPECT_NE(TiledLinearizer::CreateChunkedTransposePlan(
                 /*is_h2d=*/true, host_shape, /*host_byte_strides=*/std::nullopt,
                 dynamic_device, kSmallTargetChunkBytes),
             nullptr);

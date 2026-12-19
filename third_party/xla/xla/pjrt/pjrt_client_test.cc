@@ -1346,8 +1346,8 @@ TEST(PjRtClientTest, ChunkedLinearizeAndDelinearizeRoundTrip) {
   }
   EXPECT_GE(partial_tile_cases, 4);
 
-  // 4. Fallback conditions: <= 2 MiB tensor, dynamic shape, rank-1 shape with
-  // 2D tile, non-128 minor tile, and invalid sub-tiles / layout fields (plus
+  // 4. Fallback conditions: <= 2 MiB tensor, unaligned metadata prefix, rank-1
+  // shape with 2D tile, non-128 minor tile, and invalid layout fields (plus
   // unaligned sublane dim accepted on H2D).
   auto make_bf16_tiled = [&](const Shape& logical,
                              const Layout* layout = nullptr) {
@@ -1382,14 +1382,19 @@ TEST(PjRtClientTest, ChunkedLinearizeAndDelinearizeRoundTrip) {
     return common_client->CreateChunkedTransposePlan(
         /*is_h2d=*/true, host_shape, /*host_byte_strides=*/std::nullopt, s);
   };
-  EXPECT_EQ(
+  EXPECT_NE(
       plan_for_device_shape([](Shape& s) { s.set_dynamic_dimension(0, true); }),
       nullptr);
+  EXPECT_NE(plan_for_device_shape([](Shape& s) {
+              s.mutable_layout()->set_dynamic_shape_metadata_prefix_bytes(1024);
+            }),
+            nullptr);
+  // Unaligned prefix falls back cleanly to nullptr.
   EXPECT_EQ(plan_for_device_shape([](Shape& s) {
               s.mutable_layout()->set_dynamic_shape_metadata_prefix_bytes(32);
             }),
             nullptr);
-  EXPECT_EQ(plan_for_device_shape([](Shape& s) {
+  EXPECT_NE(plan_for_device_shape([](Shape& s) {
               s.mutable_layout()->set_tail_padding_alignment_in_elements(256);
             }),
             nullptr);
@@ -1549,6 +1554,263 @@ TEST(PjRtClientTest, ChunkedMultiPlaneRoundTrip) {
         EXPECT_TRUE(LiteralTestUtil::Equal(wide_src, *swap_dst));
       }
     }
+  }
+}
+
+TEST(PjRtClientTest, ChunkedDynamicShapeRoundTrip) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client, GetClient());
+  auto* common_client = dynamic_cast<CommonPjRtClient*>(client.get());
+  if (common_client == nullptr || !IsTpuId(common_client->platform_id())) {
+    GTEST_SKIP() << "Requires TPU CommonPjRtClient.";
+  }
+  ASSERT_FALSE(client->addressable_devices().empty());
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * memory_space,
+      client->addressable_devices()[0]->default_memory_space());
+  const int64_t prev_chunk_bytes =
+      common_client->chunked_transfer_target_bytes();
+  common_client->set_chunked_transfer_target_bytes(2LL << 20);
+  absl::Cleanup restore_chunk_bytes = [&] {
+    common_client->set_chunked_transfer_target_bytes(prev_chunk_bytes);
+  };
+
+  // Shrunk major and non-major dynamic dims across single-plane and
+  // multi-plane types.
+  for (PrimitiveType type : {F32, BF16, C128}) {
+    for (int dyn_dim : {0, 1}) {
+      SCOPED_TRACE(PrimitiveType_Name(type));
+      SCOPED_TRACE(dyn_dim);
+      Shape dyn_shape = ShapeUtil::MakeShape(type, {16, 16, 65, 257});
+      dyn_shape.set_dynamic_dimension(dyn_dim, true);
+      ASSERT_OK_AND_ASSIGN(Shape dyn_device_shape,
+                           common_client->MakeDefaultShapeForMemorySpace(
+                               memory_space, dyn_shape, /*layout=*/nullptr));
+      EXPECT_NE(common_client->CreateChunkedTransposePlan(
+                    /*is_h2d=*/true,
+                    ShapeUtil::MakeShape(type, dyn_shape.dimensions()),
+                    /*host_byte_strides=*/std::nullopt, dyn_device_shape),
+                nullptr);
+      ASSERT_OK_AND_ASSIGN(Literal dyn_src, MakeFakeLiteral(dyn_shape));
+      dyn_src.SetDynamicSize(dyn_dim, 10);
+      ASSERT_OK_AND_ASSIGN(
+          std::unique_ptr<PjRtBuffer> dyn_buf,
+          client->BufferFromHostLiteral(dyn_src, memory_space));
+      ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> dyn_dst,
+                           dyn_buf->ToLiteralSync());
+      if (type == C128) {
+        EXPECT_TRUE(LiteralTestUtil::Near(dyn_src.ToStatic(), *dyn_dst,
+                                          ErrorSpec(1e-12)));
+      } else {
+        EXPECT_TRUE(LiteralTestUtil::Equal(dyn_src.ToStatic(), *dyn_dst));
+      }
+    }
+  }
+  // Shrunk 2nd-minor dynamic dimension to 3 (changes compact tile from
+  // T(8,128) to T(4,128) on TPU while staying >2 MiB for chunked transfer).
+  {
+    Shape dyn_2d = ShapeUtil::MakeShape(F32, {16, 262145});
+    dyn_2d.set_dynamic_dimension(0, true);
+    ASSERT_OK_AND_ASSIGN(Literal dyn_src, MakeFakeLiteral(dyn_2d));
+    dyn_src.SetDynamicSize(0, 3);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> dyn_buf,
+                         client->BufferFromHostLiteral(dyn_src, memory_space));
+    ASSERT_OK_AND_ASSIGN(Shape logical_shape,
+                         dyn_buf->logical_on_device_shape());
+    EXPECT_NE(logical_shape.layout().tiles(),
+              dyn_buf->on_device_shape().layout().tiles());
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> dyn_dst,
+                         dyn_buf->ToLiteralSync());
+    EXPECT_TRUE(LiteralTestUtil::Equal(dyn_src.ToStatic(), *dyn_dst));
+  }
+  for (int64_t dyn_size : {1, 0}) {
+    Shape shrunk_f64 = ShapeUtil::MakeShape(F64, {4, 4, 65, 257});
+    shrunk_f64.set_dynamic_dimension(0, true);
+    ASSERT_OK_AND_ASSIGN(Literal dyn_src, MakeFakeLiteral(shrunk_f64));
+    dyn_src.SetDynamicSize(0, dyn_size);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> dyn_buf,
+                         client->BufferFromHostLiteral(dyn_src, memory_space));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> dyn_dst,
+                         dyn_buf->ToLiteralSync());
+    EXPECT_TRUE(
+        LiteralTestUtil::Near(dyn_src.ToStatic(), *dyn_dst, ErrorSpec(1e-12)));
+  }
+  // Verify TPU compacted multi-plane dynamic layout across H2D -> Execute ->
+  // D2H on a >2 MiB shrunk F64 tensor.
+  {
+    constexpr absl::string_view kProgram = R"(
+      HloModule dynamic_f64_add
+      ENTRY main {
+        p0 = f64[<=8, 129, 257] parameter(0)
+        ROOT out = f64[<=8, 129, 257] add(p0, p0)
+      })";
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
+                         ParseAndReturnUnverifiedModule(kProgram, {}));
+    XlaComputation xla_computation(hlo_module->ToProto());
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtLoadedExecutable> executable,
+                         client->CompileAndLoad(xla_computation, {}));
+    Shape dyn_f64 = ShapeUtil::MakeShape(F64, {8, 129, 257});
+    dyn_f64.set_dynamic_dimension(0, true);
+    ASSERT_OK_AND_ASSIGN(Literal dyn_src, MakeFakeLiteral(dyn_f64));
+    dyn_src.SetDynamicSize(0, 6);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> dyn_buf,
+                         client->BufferFromHostLiteral(dyn_src, memory_space));
+    ASSERT_OK_AND_ASSIGN(
+        std::vector<std::vector<std::unique_ptr<PjRtBuffer>>> outputs,
+        executable->Execute({{dyn_buf.get()}}, /*options=*/{}));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> dyn_dst,
+                         outputs[0][0]->ToLiteralSync());
+    Literal expected = dyn_src.ToStatic();
+    for (double& v : expected.data<double>()) {
+      v += v;
+    }
+    EXPECT_TRUE(LiteralTestUtil::Near(expected, *dyn_dst, ErrorSpec(1e-12)));
+  }
+  if (absl::StatusOr<PjRtMemorySpace*> swap_space =
+          client->addressable_devices()[0]->memory_space_by_kind(
+              SwapMemorySpace::kKind);
+      swap_space.ok()) {
+    Shape swap_dyn_shape = ShapeUtil::MakeShape(F32, {16, 16, 65, 257});
+    swap_dyn_shape.set_dynamic_dimension(0, true);
+    ASSERT_OK_AND_ASSIGN(Literal swap_dyn_src, MakeFakeLiteral(swap_dyn_shape));
+    swap_dyn_src.SetDynamicSize(0, 10);
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<PjRtBuffer> swap_dyn_buf,
+        client->BufferFromHostLiteral(swap_dyn_src, *swap_space));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> swap_dyn_dst,
+                         swap_dyn_buf->ToLiteralSync());
+    EXPECT_TRUE(LiteralTestUtil::Equal(swap_dyn_src.ToStatic(), *swap_dyn_dst));
+  }
+}
+
+TEST(PjRtClientTest, ShrunkDynamicShapeZeroFillsBoundedTail) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client, GetClient());
+  auto* common_client = dynamic_cast<CommonPjRtClient*>(client.get());
+  if (common_client == nullptr || !IsTpuId(common_client->platform_id())) {
+    GTEST_SKIP() << "Requires TPU CommonPjRtClient.";
+  }
+  ASSERT_FALSE(client->addressable_devices().empty());
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * memory_space,
+      client->addressable_devices()[0]->default_memory_space());
+  const int64_t prev_chunk_bytes =
+      common_client->chunked_transfer_target_bytes();
+  common_client->set_chunked_transfer_target_bytes(4096);
+  absl::Cleanup restore_chunk_bytes = [&] {
+    common_client->set_chunked_transfer_target_bytes(prev_chunk_bytes);
+  };
+
+  Shape dyn_shape = ShapeUtil::MakeShape(F32, {48, 128});
+  dyn_shape.set_dynamic_dimension(0, true);
+  ASSERT_OK_AND_ASSIGN(Shape dev_shape,
+                       common_client->MakeDefaultShapeForMemorySpace(
+                           memory_space, dyn_shape, /*layout=*/nullptr));
+  const int64_t prefix_bytes =
+      dev_shape.layout().dynamic_shape_metadata_prefix_bytes();
+  const size_t total_bytes = prefix_bytes + ShapeUtil::ArraySize(dev_shape);
+  ASSERT_OK_AND_ASSIGN(Literal src, MakeFakeLiteral(dyn_shape));
+  struct alignas(64) Aligned64 {
+    uint8_t bytes[64];
+  };
+  for (uint32_t dyn_size : {0u, 3u, 17u}) {
+    SCOPED_TRACE(dyn_size);
+    Shape runtime_shape = dev_shape;
+    runtime_shape.set_dimensions(0, dyn_size);
+    runtime_shape.clear_dynamic_dimensions();
+    ASSERT_OK_AND_ASSIGN(
+        runtime_shape, common_client->UpdateLayoutForDynamicShapes(
+                           memory_space->kind_id(), std::move(runtime_shape)));
+    const size_t runtime_bytes =
+        prefix_bytes + ShapeUtil::ArraySize(runtime_shape);
+    ASSERT_LT(runtime_bytes, total_bytes);
+
+    std::vector<Aligned64> storage((total_bytes + sizeof(Aligned64) - 1) /
+                                   sizeof(Aligned64));
+    absl::Span<uint8_t> dest(storage[0].bytes, total_bytes);
+    absl::c_fill(dest, 0xAB);
+    ASSERT_OK(common_client->Linearize(dest, src.untyped_data(),
+                                       /*byte_strides=*/{}, dev_shape,
+                                       {dyn_size, 128u}, memory_space));
+    EXPECT_TRUE(absl::c_all_of(dest.subspan(runtime_bytes),
+                               [](uint8_t b) { return b == 0; }));
+
+    src.SetDynamicSize(0, dyn_size);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> buf,
+                         client->BufferFromHostLiteral(src, memory_space));
+    std::vector<uint8_t> tail(total_bytes - runtime_bytes, 0xAB);
+    ASSERT_OK(
+        buf->CopyRawToHost(tail.data(), runtime_bytes, tail.size()).Await());
+    EXPECT_TRUE(absl::c_all_of(tail, [](uint8_t b) { return b == 0; }));
+  }
+}
+
+TEST(PjRtClientTest, ChunkedTailPaddingRoundTrip) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client, GetClient());
+  auto* common_client = dynamic_cast<CommonPjRtClient*>(client.get());
+  if (common_client == nullptr || !IsTpuId(common_client->platform_id())) {
+    GTEST_SKIP() << "Requires TPU CommonPjRtClient.";
+  }
+  ASSERT_FALSE(client->addressable_devices().empty());
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * memory_space,
+      client->addressable_devices()[0]->default_memory_space());
+  const int64_t prev_chunk_bytes =
+      common_client->chunked_transfer_target_bytes();
+  common_client->set_chunked_transfer_target_bytes(2LL << 20);
+  absl::Cleanup restore_chunk_bytes = [&] {
+    common_client->set_chunked_transfer_target_bytes(prev_chunk_bytes);
+  };
+
+  // 9 MiB tiled (5 chunks, > kMaxStages) padded to 10 MiB (> 8 MiB swap
+  // slab), exercising tail-padding zeroing on both HBM and multi-slab swap.
+  Shape tail_shape = ShapeUtil::MakeShape(BF16, {6, 16, 128, 257});
+  ASSERT_OK_AND_ASSIGN(Shape default_device_shape,
+                       common_client->MakeDefaultShapeForMemorySpace(
+                           memory_space, tail_shape, /*layout=*/nullptr));
+  Layout tail_layout = default_device_shape.layout();
+  tail_layout.set_tail_padding_alignment_in_elements(1024 * 1024);
+  ASSERT_OK_AND_ASSIGN(Literal tail_src, MakeFakeLiteral(tail_shape));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> tail_buf,
+      client->BufferFromHostBuffer(
+          tail_src.untyped_data(), tail_shape.element_type(),
+          tail_shape.dimensions(), /*byte_strides=*/std::nullopt,
+          PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall,
+          /*on_done_with_host_buffer=*/nullptr, memory_space, &tail_layout));
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> tail_dst,
+                       tail_buf->ToLiteralSync());
+  EXPECT_TRUE(LiteralTestUtil::Equal(tail_src, *tail_dst));
+  Shape untail_shape = tail_buf->on_device_shape();
+  untail_shape.mutable_layout()->set_tail_padding_alignment_in_elements(1);
+  const int64_t tiled_bytes = ShapeUtil::ArraySize(untail_shape);
+  const int64_t padded_bytes =
+      ShapeUtil::ArraySize(tail_buf->on_device_shape());
+  ASSERT_GT(padded_bytes, tiled_bytes);
+  std::vector<uint8_t> tail_bytes(padded_bytes - tiled_bytes, 0xAB);
+  ASSERT_OK(
+      tail_buf->CopyRawToHost(tail_bytes.data(), tiled_bytes, tail_bytes.size())
+          .Await());
+  EXPECT_TRUE(absl::c_all_of(tail_bytes, [](uint8_t b) { return b == 0; }));
+
+  if (absl::StatusOr<PjRtMemorySpace*> swap_space =
+          client->addressable_devices()[0]->memory_space_by_kind(
+              SwapMemorySpace::kKind);
+      swap_space.ok()) {
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<PjRtBuffer> swap_tail_buf,
+        client->BufferFromHostBuffer(
+            tail_src.untyped_data(), tail_shape.element_type(),
+            tail_shape.dimensions(), /*byte_strides=*/std::nullopt,
+            PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall,
+            /*on_done_with_host_buffer=*/nullptr, *swap_space, &tail_layout));
+    ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> swap_tail_dst,
+                         swap_tail_buf->ToLiteralSync());
+    EXPECT_TRUE(LiteralTestUtil::Equal(tail_src, *swap_tail_dst));
+    std::fill(tail_bytes.begin(), tail_bytes.end(), 0xAB);
+    ASSERT_OK(
+        swap_tail_buf
+            ->CopyRawToHost(tail_bytes.data(), tiled_bytes, tail_bytes.size())
+            .Await());
+    EXPECT_TRUE(absl::c_all_of(tail_bytes, [](uint8_t b) { return b == 0; }));
   }
 }
 

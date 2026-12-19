@@ -343,6 +343,17 @@ absl::Status SwapRawBuffer::CopyFromHostSync(const void* src, int64_t offset,
   return absl::OkStatus();
 }
 
+absl::Status SwapRawBuffer::ZeroSync(int64_t offset, int64_t size) {
+  ABSL_RETURN_IF_ERROR(ValidateSlice(offset, size));
+  if (size > 0) {
+    ForEachChunkSpan(*storage_, slice_offset_ + offset, size,
+                     [](uint8_t* chunk_ptr, int64_t, int64_t span_bytes) {
+                       std::memset(chunk_ptr, 0, span_bytes);
+                     });
+  }
+  return absl::OkStatus();
+}
+
 absl::Status SwapRawBuffer::CopyToHostSync(void* dst, int64_t offset,
                                            int64_t size) const {
   ABSL_RETURN_IF_ERROR(ValidateSlice(offset, size));
