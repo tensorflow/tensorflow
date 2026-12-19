@@ -1116,6 +1116,16 @@ def expand_dims(a, axis):
 @np_utils.np_doc('squeeze')
 def squeeze(a, axis=None):
   a = asarray(a)
+  if (
+      axis is not None
+      and isinstance(axis, (list, tuple, range))
+      and len(axis) == 0
+  ):
+    # NumPy treats an empty `axis` as "no axes to squeeze" and returns the
+    # input unchanged. `tf.squeeze` instead interprets an empty sequence as
+    # `axis=None` (its default `axis=[]` removes every size-1 dimension),
+    # so an empty sequence cannot be forwarded to it.
+    return a
   return array_ops.squeeze(a, axis)
 
 
