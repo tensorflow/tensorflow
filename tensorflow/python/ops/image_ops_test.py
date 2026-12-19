@@ -6237,6 +6237,38 @@ class NonMaxSuppressionPaddedTest(test_util.TensorFlowTestCase,
       boxes = constant_op.constant(boxes_np)
       image_ops.non_max_suppression_padded(boxes, scores, max_output_size)
 
+  @parameterized.parameters(
+      itertools.product(
+          [dtypes.float16, dtypes.bfloat16, dtypes.float64],
+          [float("-inf"), 0.4],
+          [False, True],
+      )
+  )
+  @test_util.xla_allow_fallback(
+      "non_max_suppression with dynamic output shape unsupported.")
+  def testNonFloat32BoxesAndScores(self, dtype, score_threshold,
+                                   pad_to_max_output_size):
+    boxes_np = [[0, 0, 1, 1], [0, 0.1, 1, 1.1], [0, -0.1, 1, 0.9],
+                [0, 10, 1, 11], [0, 10.1, 1, 11.1], [0, 100, 1, 101]]
+    scores_np = [0.9, 0.75, 0.6, 0.95, 0.5, 0.3]
+    boxes = constant_op.constant(boxes_np, dtype=dtype)
+    scores = constant_op.constant(scores_np, dtype=dtype)
+    selected_indices, num_valid = image_ops.non_max_suppression_padded(
+        boxes,
+        scores,
+        max_output_size=5,
+        iou_threshold=0.5,
+        score_threshold=score_threshold,
+        pad_to_max_output_size=pad_to_max_output_size)
+    # The box with score 0.3 is only kept without the score threshold.
+    expected = [3, 0, 5] if score_threshold == float("-inf") else [3, 0]
+    if pad_to_max_output_size:
+      expected += [0] * (5 - len(expected))
+    self.assertAllEqual(expected, self.evaluate(selected_indices))
+    self.assertEqual(
+        3 if score_threshold == float("-inf") else 2,
+        self.evaluate(num_valid))
+
 
 class NonMaxSuppressionWithOverlapsTest(test_util.TensorFlowTestCase):
 
