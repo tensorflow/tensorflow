@@ -3629,6 +3629,7 @@ py_library(
         ":image_ops",
         ":image_ops_gen",
         ":math_ops",
+        ":numerics",
         "//tensorflow/python/eager:backprop",
         "//tensorflow/python/eager:context",
         "//tensorflow/python/eager:def_function",
