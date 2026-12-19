@@ -5859,6 +5859,25 @@ class CombinedNonMaxSuppressionTest(test_util.TensorFlowTestCase):
     )
     self.assertAllClose(valid_detections, [6])
 
+  def testDimensionsAboveInt32Max(self):
+    # The kernel stores these sizes in int. A batch size of 2**31 used to
+    # abort the process, and larger sizes were silently wrapped, e.g. a batch
+    # size of 2**32 + 3 was treated as 3.
+    for boxes_shape, scores_shape, message in [
+        ([2**31, 0, 1, 4], [2**31, 0, 1], "scores dimensions"),
+        ([2**32 + 3, 0, 1, 4], [2**32 + 3, 0, 1], "scores dimensions"),
+        ([1, 0, 1, 4], [1, 0, 2**32], "scores dimensions"),
+        ([1, 2**32 + 5, 0, 4], [1, 5, 0], "number of boxes"),
+    ]:
+      with self.assertRaisesRegex(errors.InvalidArgumentError,
+                                  message + r" must be less than 2\*\*31"):
+        self.evaluate(
+            image_ops.combined_non_max_suppression(
+                boxes=array_ops.zeros(boxes_shape),
+                scores=array_ops.zeros(scores_shape),
+                max_output_size_per_class=1,
+                max_total_size=1))
+
 
 class NonMaxSuppressionTest(test_util.TensorFlowTestCase):
 
