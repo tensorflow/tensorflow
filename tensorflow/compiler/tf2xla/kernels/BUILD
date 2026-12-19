@@ -67,6 +67,7 @@ cc_library(
         ":bias_ops",
         ":binary_ops",
         ":bincount_op",
+        ":boundary_pad_op",
         ":broadcast_to_op",
         ":bucketize_op",
         ":case_op",
@@ -1522,6 +1523,27 @@ tf_kernel_library(
         "@com_google_absl//absl/status",
         "@xla//xla:xla_data_proto_cc",
         "@xla//xla/hlo/builder:xla_builder",
+        "@xla//xla/hlo/builder/lib:constants",
+    ],
+)
+
+tf_kernel_library(
+    name = "boundary_pad_op",
+    srcs = ["boundary_pad_op.cc"],
+    deps = [
+        "//tensorflow/compiler/tf2xla:common",
+        "//tensorflow/compiler/tf2xla:xla_compiler",
+        "//tensorflow/compiler/tf2xla:xla_helpers",
+        "//tensorflow/compiler/tf2xla:xla_op_registry",
+        "//tensorflow/core:framework",
+        "//tensorflow/core/platform:errors",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@xla//xla:literal",
+        "@xla//xla:shape_util",
+        "@xla//xla/hlo/builder:xla_builder",
+        "@xla//xla/hlo/builder/lib:arithmetic",
         "@xla//xla/hlo/builder/lib:constants",
     ],
 )
