@@ -182,17 +182,26 @@ XLA_MAKE_BINARY(Xdivy, XdivyImpl(lhs, rhs, broadcast_helper));
 
 // Implementation of FloorMod. Pseudo-code:
 // T trunc_mod = std::fmod(x, y);
+// if (trunc_mod == 0 && is_floating) return copysign(0, y);
 // return trunc_mod != 0 && (y < 0 != trunc_mod < 0) ? trunc_mod + y
 //                                                   : trunc_mod;
 static xla::XlaOp FloorModImpl(xla::XlaBuilder* b, DataType dtype, xla::XlaOp x,
                                xla::XlaOp y, const BCast& broadcast_helper) {
   std::tie(x, y) = XlaBinaryOp::Broadcast(x, y, broadcast_helper);
-  auto zero = XlaHelpers::Zero(b, dtype);
-  auto trunc_mod = xla::Rem(x, y);
-  auto trunc_mod_not_zero = xla::Ne(trunc_mod, zero);
-  auto do_plus = xla::And(xla::Ne(xla::Lt(trunc_mod, zero), xla::Lt(y, zero)),
-                          trunc_mod_not_zero);
-  return xla::Select(do_plus, xla::Add(trunc_mod, y), trunc_mod);
+  const auto zero = XlaHelpers::Zero(b, dtype);
+  const auto trunc_mod = xla::Rem(x, y);
+  const auto y_is_neg = xla::Lt(y, zero);
+  const auto trunc_mod_not_zero = xla::Ne(trunc_mod, zero);
+  const auto do_plus =
+      xla::And(xla::Ne(xla::Lt(trunc_mod, zero), y_is_neg), trunc_mod_not_zero);
+  auto result = xla::Select(do_plus, xla::Add(trunc_mod, y), trunc_mod);
+  if (DataTypeIsFloating(dtype)) {
+    const auto zeros = xla::ZerosLike(y);
+    const auto signed_zero = xla::Select(y_is_neg, xla::Neg(zeros), zeros);
+    // xla::Ne is unordered for floats, so NaN remainders stay unchanged.
+    result = xla::Select(trunc_mod_not_zero, result, signed_zero);
+  }
+  return result;
 }
 XLA_MAKE_BINARY(FloorMod,
                 FloorModImpl(b, input_type(0), lhs, rhs, broadcast_helper));
