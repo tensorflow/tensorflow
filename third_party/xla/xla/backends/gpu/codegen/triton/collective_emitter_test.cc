@@ -14,6 +14,7 @@ limitations under the License.
 
 #include "xla/backends/gpu/codegen/triton/collective_emitter.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -74,7 +75,7 @@ limitations under the License.
 #include "xla/hlo/utils/hlo_query.h"
 #include "xla/primitive_util.h"
 #include "xla/runtime/object_pool.h"
-#include "xla/service/buffer_assignment.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/service/hlo_creation_utils.h"
 #include "xla/service/hlo_verifier.h"
@@ -97,6 +98,8 @@ using ::absl_testing::StatusIs;
 using ::testing::AllOf;
 using ::testing::ElementsAre;
 using ::testing::ElementsAreArray;
+using ::testing::HasSubstr;
+using ::testing::IsEmpty;
 using ::tsl::proto_testing::EqualsProto;
 using ::xla::xtile::BlockLevelFusionConfig;
 
@@ -108,16 +111,6 @@ MATCHER_P(HasOpcode, expected_opcode, "") {
 }
 MATCHER_P(HasNumOperands, expected_operands, "") {
   return arg != nullptr && arg->operand_count() == expected_operands;
-}
-
-std::vector<Shape> UnmanagedShapes(
-    const std::vector<emitters::KernelArgument>& args) {
-  std::vector<Shape> shapes;
-  shapes.reserve(args.size());
-  for (const emitters::KernelArgument& arg : args) {
-    shapes.push_back(arg.shape());
-  }
-  return shapes;
 }
 
 struct ModuleWithFusion {
@@ -317,6 +310,32 @@ class CollectiveEmitterTest : public CollectiveBlockLevelConfigTest {
     result->emitter = absl::WrapUnique(triton_emitter);
     return result;
   }
+
+  absl::StatusOr<std::vector<Shape>> TrailingUnmanagedShapes(
+      const HloFusionInstruction* fusion) const {
+    HloFusionAnalysis analysis =
+        HloFusionAnalysis::Create(*fusion, device_info_);
+    ABSL_ASSIGN_OR_RETURN(
+        CollectiveLaunchInfo info,
+        BuildCollectiveLaunchInfo(fusion, analysis, gpu_topology_.get()));
+    BufferAllocation alloc(/*index=*/0, /*size=*/1024, /*color=*/0);
+    ABSL_ASSIGN_OR_RETURN(emitters::KernelArguments kargs,
+                     info.BuildKernelArguments(
+                         [&](const HloInstruction&, const ShapeIndex&) {
+                           return BufferAllocation::Slice(&alloc, 0, 256);
+                         },
+                         GetDefaultBufferAlignment()));
+    const size_t num_io = fusion->operand_count() +
+                          ShapeUtil::GetLeafShapes(fusion->shape()).size();
+    std::vector<Shape> shapes;
+    for (size_t i = num_io; i < kargs.args().size(); ++i) {
+      TF_RET_CHECK(kargs.args()[i].kind() ==
+                   emitters::KernelArgument::Kind::kUnmanaged)
+          << "Expected unmanaged argument at index " << i;
+      shapes.push_back(kargs.args()[i].shape());
+    }
+    return shapes;
+  }
 };
 
 struct AllReduceBlockLevelConfigTestCase {
@@ -410,18 +429,15 @@ TEST_F(CollectiveEmitterTest, AllReduceBlockLevelConfigNoReplicaGroups) {
   EXPECT_THAT(block_level_config, StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
-TEST_F(CollectiveEmitterTest, AllReduceGetCollectiveUnmanagedKernelArguments) {
+TEST_F(CollectiveEmitterTest, AllReduceUnmanagedKernelArguments) {
   ASSERT_OK_AND_ASSIGN(
       const auto module_with_fusion,
       BuildModuleWithFusion(GetModuleStr(ShapeUtil::MakeShape(F32, {65536}),
                                          "{0,1}", HloOpcode::kAllReduce)));
-  ASSERT_OK_AND_ASSIGN(
-      const auto unmanaged_arguments,
-      GetCollectiveUnmanagedKernelArguments(module_with_fusion.FusionInstr()));
-  EXPECT_THAT(UnmanagedShapes(unmanaged_arguments),
-              ElementsAre(ShapeUtil::MakeShape(U64, {2}),
-                          ShapeUtil::MakeShape(U64, {2}),
-                          ShapeUtil::MakeShape(S32, {})));
+  EXPECT_THAT(TrailingUnmanagedShapes(module_with_fusion.FusionInstr()),
+              IsOkAndHolds(ElementsAre(ShapeUtil::MakeShape(U64, {2}),
+                                       ShapeUtil::MakeShape(U64, {2}),
+                                       ShapeUtil::MakeShape(S32, {}))));
 }
 
 TEST_F(CollectiveEmitterTest, AllReduceWithTritonGetLaunchConfig) {
@@ -644,16 +660,13 @@ TEST_P(AllGatherUnmanagedKernelArgumentsTest, ReturnsExpectedShapes) {
                        BuildModuleWithFusion(GetModuleStr(
                            ShapeUtil::MakeShape(F32, {32768}), "{0,1}",
                            HloOpcode::kAllGather, strategy)));
-  ASSERT_OK_AND_ASSIGN(
-      const auto unmanaged_arguments,
-      GetCollectiveUnmanagedKernelArguments(module_with_fusion.FusionInstr()));
   std::vector<Shape> expected_shapes = {ShapeUtil::MakeShape(U64, {2})};
   if (strategy == CollectiveBackendConfig::KERNEL_STRATEGY_TRITON_ONE_SHOT) {
     expected_shapes.push_back(ShapeUtil::MakeShape(U64, {2}));
   }
   expected_shapes.push_back(ShapeUtil::MakeShape(S32, {}));
-  EXPECT_THAT(UnmanagedShapes(unmanaged_arguments),
-              ElementsAreArray(expected_shapes));
+  EXPECT_THAT(TrailingUnmanagedShapes(module_with_fusion.FusionInstr()),
+              IsOkAndHolds(ElementsAreArray(expected_shapes)));
 }
 
 INSTANTIATE_TEST_SUITE_P(
@@ -726,7 +739,7 @@ TEST_F(CollectiveBlockLevelConfigTest, AllToAllBlockLevelConfig) {
   EXPECT_THAT(block_level_config.output_tiles(0).sizes(), ElementsAre(2048));
 }
 
-TEST_F(CollectiveEmitterTest, AllToAllGetCollectiveUnmanagedKernelArguments) {
+TEST_F(CollectiveEmitterTest, AllToAllUnmanagedKernelArguments) {
   constexpr absl::string_view kAllToAllHloStr = R"(
     HloModule test
     ENTRY test_computation {
@@ -737,13 +750,10 @@ TEST_F(CollectiveEmitterTest, AllToAllGetCollectiveUnmanagedKernelArguments) {
   )";
   ASSERT_OK_AND_ASSIGN(ModuleWithFusion module_with_fusion,
                        BuildModuleWithFusion(kAllToAllHloStr));
-  ASSERT_OK_AND_ASSIGN(
-      const auto unmanaged_arguments,
-      GetCollectiveUnmanagedKernelArguments(module_with_fusion.FusionInstr()));
-  EXPECT_THAT(UnmanagedShapes(unmanaged_arguments),
-              ElementsAre(ShapeUtil::MakeShape(U64, {2}),
-                          ShapeUtil::MakeShape(U64, {2}),
-                          ShapeUtil::MakeShape(S32, {})));
+  EXPECT_THAT(TrailingUnmanagedShapes(module_with_fusion.FusionInstr()),
+              IsOkAndHolds(ElementsAre(ShapeUtil::MakeShape(U64, {2}),
+                                       ShapeUtil::MakeShape(U64, {2}),
+                                       ShapeUtil::MakeShape(S32, {}))));
 }
 
 TEST_F(CollectiveBlockLevelConfigTest,
@@ -820,19 +830,15 @@ TEST_F(CollectiveBlockLevelConfigTest, ReduceScatterBlockLevelConfig) {
   EXPECT_THAT(block_level_config.output_tiles(0).sizes(), ElementsAre(2048));
 }
 
-TEST_F(CollectiveEmitterTest,
-       ReduceScatterGetCollectiveUnmanagedKernelArguments) {
+TEST_F(CollectiveEmitterTest, ReduceScatterUnmanagedKernelArguments) {
   ASSERT_OK_AND_ASSIGN(
       ModuleWithFusion module_with_fusion,
       BuildModuleWithFusion(GetModuleStr(ShapeUtil::MakeShape(F32, {65536}),
                                          "{0,1}", HloOpcode::kReduceScatter)));
-  ASSERT_OK_AND_ASSIGN(
-      const auto unmanaged_arguments,
-      GetCollectiveUnmanagedKernelArguments(module_with_fusion.FusionInstr()));
-  EXPECT_THAT(UnmanagedShapes(unmanaged_arguments),
-              ElementsAre(ShapeUtil::MakeShape(U64, {2}),
-                          ShapeUtil::MakeShape(U64, {2}),
-                          ShapeUtil::MakeShape(S32, {})));
+  EXPECT_THAT(TrailingUnmanagedShapes(module_with_fusion.FusionInstr()),
+              IsOkAndHolds(ElementsAre(ShapeUtil::MakeShape(U64, {2}),
+                                       ShapeUtil::MakeShape(U64, {2}),
+                                       ShapeUtil::MakeShape(S32, {}))));
 }
 
 constexpr absl::string_view kVariadicReduceScatterModuleStr = R"(
@@ -1032,18 +1038,14 @@ TEST_F(CollectiveBlockLevelConfigTest,
   EXPECT_THAT(block_level_config.output_tiles(1).sizes(), ElementsAre(1, 1));
 }
 
-TEST_F(CollectiveEmitterTest,
-       VariadicReduceScatterGetCollectiveUnmanagedKernelArguments) {
+TEST_F(CollectiveEmitterTest, VariadicReduceScatterUnmanagedKernelArguments) {
   ASSERT_OK_AND_ASSIGN(ModuleWithFusion module_with_fusion,
                        BuildModuleWithFusion(kVariadicReduceScatterModuleStr));
-  ASSERT_OK_AND_ASSIGN(
-      const auto unmanaged_arguments,
-      GetCollectiveUnmanagedKernelArguments(module_with_fusion.FusionInstr()));
-  EXPECT_THAT(UnmanagedShapes(unmanaged_arguments),
-              ElementsAre(ShapeUtil::MakeShape(U64, {2}),
-                          ShapeUtil::MakeShape(U64, {2}),
-                          ShapeUtil::MakeShape(U64, {2}),
-                          ShapeUtil::MakeShape(S32, {})));
+  EXPECT_THAT(
+      TrailingUnmanagedShapes(module_with_fusion.FusionInstr()),
+      IsOkAndHolds(ElementsAre(
+          ShapeUtil::MakeShape(U64, {2}), ShapeUtil::MakeShape(U64, {2}),
+          ShapeUtil::MakeShape(U64, {2}), ShapeUtil::MakeShape(S32, {}))));
 }
 
 GpuTopology MakeGpuTopology(int32_t num_partitions,
@@ -1379,6 +1381,8 @@ struct PeerTableAlignmentTestCase {
 };
 
 void VerifyPeerPointerTableAttrs(const HloFusionInstruction* fusion,
+                                 const se::DeviceDescription& device_info,
+                                 const GpuTopology& gpu_topology,
                                  int64_t output_bytes,
                                  absl::Span<const unsigned> table_indices,
                                  const PeerTableAlignmentTestCase& tc) {
@@ -1392,10 +1396,13 @@ void VerifyPeerPointerTableAttrs(const HloFusionInstruction* fusion,
     }
     return BufferAllocation::Slice(&alloc, 0, 262144);
   };
+  HloFusionAnalysis analysis = HloFusionAnalysis::Create(*fusion, device_info);
   ASSERT_OK_AND_ASSIGN(
-      emitters::KernelArguments kernel_args,
-      CreateCollectiveKernelArguments(slice_provider,
-                                      GetDefaultBufferAlignment(), *fusion));
+      CollectiveLaunchInfo launch_info,
+      BuildCollectiveLaunchInfo(fusion, analysis, &gpu_topology));
+  ASSERT_OK_AND_ASSIGN(emitters::KernelArguments kernel_args,
+                       launch_info.BuildKernelArguments(
+                           slice_provider, GetDefaultBufferAlignment()));
   // For two-shot all-gather (`table_indices.front() == 1u`), result arguments
   // are replaced with peer-pointer tables via
   // `KernelArguments(std::move(args))`, which does not retain HLO
@@ -1424,7 +1431,7 @@ class PeerPointerTableAlignmentTest
       public ::testing::WithParamInterface<PeerTableAlignmentTestCase> {};
 
 TEST_P(PeerPointerTableAlignmentTest,
-       CreateCollectiveKernelArgumentsMarksPeerPointerTables) {
+       BuildKernelArgumentsMarksPeerPointerTables) {
   const PeerTableAlignmentTestCase& tc = GetParam();
   const std::string hlo = absl::StrFormat(
       R"(
@@ -1453,7 +1460,8 @@ TEST_P(PeerPointerTableAlignmentTest,
   const auto* fusion = Cast<HloFusionInstruction>(
       module->entry_computation()->root_instruction());
   ASSERT_NO_FATAL_FAILURE(VerifyPeerPointerTableAttrs(
-      fusion, /*output_bytes=*/262144, /*table_indices=*/{2u, 3u}, tc));
+      fusion, device_info_, *gpu_topology_, /*output_bytes=*/262144,
+      /*table_indices=*/{2u, 3u}, tc));
 }
 
 TEST_P(PeerPointerTableAlignmentTest, MarksTwoShotAllGatherOutputPeerTables) {
@@ -1482,9 +1490,10 @@ TEST_P(PeerPointerTableAlignmentTest, MarksTwoShotAllGatherOutputPeerTables) {
                        ParseAndReturnVerifiedModule(hlo, tc.num_devices));
   const auto* fusion = Cast<HloFusionInstruction>(
       module->entry_computation()->root_instruction());
-  ASSERT_NO_FATAL_FAILURE(VerifyPeerPointerTableAttrs(
-      fusion, /*output_bytes=*/262144 * tc.num_devices,
-      /*table_indices=*/{1u, 2u}, tc));
+  ASSERT_NO_FATAL_FAILURE(
+      VerifyPeerPointerTableAttrs(fusion, device_info_, *gpu_topology_,
+                                  /*output_bytes=*/262144 * tc.num_devices,
+                                  /*table_indices=*/{1u, 2u}, tc));
 }
 
 INSTANTIATE_TEST_SUITE_P(
@@ -1523,8 +1532,9 @@ TEST_F(CollectiveEmitterTest, MarksVariadicTwoShotAllGatherOutputPeerTables) {
   const auto* fusion = Cast<HloFusionInstruction>(
       module->entry_computation()->root_instruction());
 
-  ASSERT_OK_AND_ASSIGN(xtile::CollectiveEntrySpec spec,
-                       BuildCollectiveEntrySpec(*fusion));
+  ASSERT_OK_AND_ASSIGN(CollectiveCodegenInfo codegen_info,
+                       BuildCollectiveCodegenInfo(*fusion));
+  const xtile::CollectiveEntrySpec& spec = codegen_info.entry_spec;
   EXPECT_EQ(spec.world_size, 2);
   EXPECT_EQ(spec.num_scratch_buffers, 0);
   EXPECT_THAT(spec.peer_table_results, ElementsAre(true, true));
@@ -1541,10 +1551,13 @@ TEST_F(CollectiveEmitterTest, MarksVariadicTwoShotAllGatherOutputPeerTables) {
     }
     return BufferAllocation::Slice(&alloc, instr.parameter_number() * 256, 256);
   };
+  HloFusionAnalysis analysis = HloFusionAnalysis::Create(*fusion, device_info_);
   ASSERT_OK_AND_ASSIGN(
-      emitters::KernelArguments kernel_args,
-      CreateCollectiveKernelArguments(slice_provider,
-                                      GetDefaultBufferAlignment(), *fusion));
+      CollectiveLaunchInfo launch_info,
+      BuildCollectiveLaunchInfo(fusion, analysis, gpu_topology_.get()));
+  ASSERT_OK_AND_ASSIGN(emitters::KernelArguments kernel_args,
+                       launch_info.BuildKernelArguments(
+                           slice_provider, GetDefaultBufferAlignment()));
   ASSERT_EQ(kernel_args.args().size(), 6);
 
   llvm::LLVMContext llvm_ctx;
@@ -1559,6 +1572,106 @@ TEST_F(CollectiveEmitterTest, MarksVariadicTwoShotAllGatherOutputPeerTables) {
     EXPECT_EQ(fn->getParamAlign(idx), llvm::MaybeAlign(16));
     EXPECT_TRUE(fn->hasParamAttribute(idx, llvm::Attribute::NoAlias));
     EXPECT_TRUE(fn->hasParamAttribute(idx, llvm::Attribute::ReadOnly));
+  }
+}
+
+TEST_F(CollectiveEmitterTest, BuildCollectiveLaunchInfoRejectsInvalidFusions) {
+  auto build_status = [&](absl::string_view hlo) -> absl::Status {
+    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloModule> mod,
+                     ParseAndReturnVerifiedModule(hlo, /*replica_count=*/2));
+    const auto* fusion = Cast<HloFusionInstruction>(
+        mod->entry_computation()->root_instruction());
+    HloFusionAnalysis analysis =
+        HloFusionAnalysis::Create(*fusion, device_info_);
+    return BuildCollectiveLaunchInfo(fusion, analysis, gpu_topology_.get())
+        .status();
+  };
+  constexpr absl::string_view kNoCollectiveHeroHlo = R"(
+    HloModule m
+    f { p0 = f32[64] parameter(0) ROOT a = f32[64] add(p0, p0) }
+    ENTRY e { p0 = f32[64] parameter(0)
+              ROOT f = f32[64] fusion(p0), kind=kCustom, calls=f,
+                backend_config={"fusion_backend_config":{"kind":"__triton_collective"}} }
+  )";
+  EXPECT_THAT(build_status(kNoCollectiveHeroHlo),
+              StatusIs(absl::StatusCode::kInternal,
+                       HasSubstr("Expected exactly one hero")));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> no_hero_mod,
+      ParseAndReturnVerifiedModule(kNoCollectiveHeroHlo, /*replica_count=*/2));
+  EXPECT_THAT(
+      BuildCollectiveCodegenInfo(*Cast<HloFusionInstruction>(
+          no_hero_mod->entry_computation()->root_instruction())),
+      StatusIs(absl::StatusCode::kInternal, HasSubstr("collective hero")));
+
+  constexpr absl::string_view kNonCollectiveKindWithCollectiveHlo = R"(
+    HloModule m
+    add { a = f32[] parameter(0) b = f32[] parameter(1) ROOT s = f32[] add(a, b) }
+    f { p0 = f32[64] parameter(0)
+        ar = f32[64] all-reduce(p0), replica_groups={{0,1}}, to_apply=add
+        ROOT n = f32[64] negate(ar) }
+    ENTRY e { p0 = f32[64] parameter(0)
+              ROOT f = f32[64] fusion(p0), kind=kLoop, calls=f }
+  )";
+  EXPECT_THAT(build_status(kNonCollectiveKindWithCollectiveHlo),
+              StatusIs(absl::StatusCode::kInternal,
+                       HasSubstr(kTritonCollectiveFusionKind)));
+}
+
+TEST_F(CollectiveEmitterTest, BuildCollectiveLaunchInfoPopulatesFields) {
+  constexpr absl::string_view kAllReduceHlo = R"(
+    HloModule m
+    add { a = f32[] parameter(0) b = f32[] parameter(1) ROOT s = f32[] add(a, b) }
+    f { p0 = f32[64] parameter(0)
+        ROOT ar = f32[64] all-reduce(p0), channel_id=1, replica_groups={{0,1}},
+          use_global_device_ids=true, to_apply=add }
+    ENTRY e { p0 = f32[64] parameter(0)
+              ROOT f = f32[64] fusion(p0), kind=kCustom, calls=f,
+                backend_config={"fusion_backend_config":{"kind":"__triton_collective"}} }
+  )";
+  constexpr absl::string_view kAllToAllHlo = R"(
+    HloModule m
+    f { p0 = f32[64] parameter(0)
+        ROOT a2a = f32[64] all-to-all(p0), replica_groups={{0,1}},
+          dimensions={0} }
+    ENTRY e { p0 = f32[64] parameter(0)
+              ROOT f = f32[64] fusion(p0), kind=kCustom, calls=f,
+                backend_config={"fusion_backend_config":{"kind":"__triton_collective"}} }
+  )";
+  struct Case {
+    absl::string_view name;
+    absl::string_view hlo;
+    CollectiveOpGroupMode expected_mode;
+  };
+  for (const Case& tc :
+       {Case{"AllReduce", kAllReduceHlo, COLLECTIVE_OP_GROUP_MODE_FLATTENED_ID},
+        Case{"AllToAll", kAllToAllHlo,
+             COLLECTIVE_OP_GROUP_MODE_CROSS_REPLICA}}) {
+    SCOPED_TRACE(tc.name);
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<HloModule> mod,
+        ParseAndReturnVerifiedModule(tc.hlo, /*replica_count=*/2));
+    const auto* fusion = Cast<HloFusionInstruction>(
+        mod->entry_computation()->root_instruction());
+    HloFusionAnalysis analysis =
+        HloFusionAnalysis::Create(*fusion, device_info_);
+    ASSERT_OK_AND_ASSIGN(
+        CollectiveLaunchInfo info,
+        BuildCollectiveLaunchInfo(fusion, analysis, gpu_topology_.get()));
+    EXPECT_EQ(info.fusion(), fusion);
+    EXPECT_EQ(info.gpu_topology(), gpu_topology_.get());
+    EXPECT_EQ(info.codegen().entry_spec.world_size, 2);
+    EXPECT_EQ(info.codegen().entry_spec.num_scratch_buffers, 1);
+    EXPECT_TRUE(info.codegen().entry_spec.has_signal_and_rank);
+    EXPECT_THAT(info.codegen().entry_spec.peer_table_results, IsEmpty());
+    EXPECT_EQ(info.collective_config().group_mode, tc.expected_mode);
+    EXPECT_THAT(info.collective_config().operand_element_type,
+                ElementsAre(F32));
+    ASSERT_EQ(info.collective_config().replica_groups.size(), 1);
+    EXPECT_THAT(info.collective_config().replica_groups[0].replica_ids(),
+                ElementsAre(0, 1));
+    EXPECT_EQ(info.symmetric_memory_type(),
+              SymmetricMemoryType::kLoadStoreAccessible);
   }
 }
 

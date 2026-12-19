@@ -67,6 +67,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/all_reduce.h"
 #include "xla/backends/gpu/runtime/all_to_all.h"
 #include "xla/backends/gpu/runtime/collective_params.h"
+#include "xla/backends/gpu/runtime/collective_thunk.h"
 #include "xla/backends/gpu/runtime/gpu_constants.h"
 #include "xla/backends/gpu/runtime/reduce_scatter.h"
 #include "xla/codegen/emitters/ir/xla_ops.h"
@@ -84,6 +85,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/transforms/simplifiers/tuple_simplifier.h"
 #include "xla/hlo/translate/mhlo_to_hlo/attribute_exporter.h"
+#include "xla/hlo/utils/hlo_traversal.h"
 #include "xla/mlir/utils/type_util.h"
 #include "xla/service/buffer_assignment.h"
 #include "xla/service/device_assignment.h"
@@ -2077,6 +2079,26 @@ bool RequiresScratchDataBuffers(const HloInstruction& inst) {
   return !IsTritonTwoShotAllGather(inst);
 }
 
+absl::StatusOr<xtile::CollectiveEntrySpec> BuildCollectiveEntrySpec(
+    const HloFusionInstruction& fusion) {
+  const HloComputation* hlo_computation =
+      fusion.fused_instructions_computation();
+  const HloInstruction* collective = GetCollectiveHero(hlo_computation);
+  TF_RET_CHECK(collective != nullptr)
+      << "Collective fusion requires a collective hero instruction.";
+  xtile::CollectiveEntrySpec spec;
+  if (RequiresSymmetricOutputBuffers(*collective)) {
+    spec.peer_table_results.assign(
+        ShapeUtil::GetLeafShapes(fusion.shape()).size(), true);
+  }
+  spec.num_scratch_buffers = RequiresScratchDataBuffers(*collective)
+                                 ? hlo_computation->num_parameters()
+                                 : 0;
+  spec.has_signal_and_rank = true;
+  spec.world_size = collective->device_list()->num_devices_per_group();
+  return spec;
+}
+
 }  // namespace
 
 const HloInstruction* GetCollectiveHero(const HloComputation* computation) {
@@ -2177,38 +2199,69 @@ absl::Status TrySetGpuBackendConfigForCollective(
   return absl::OkStatus();
 }
 
-absl::StatusOr<std::vector<emitters::KernelArgument>>
-GetCollectiveUnmanagedKernelArguments(const HloFusionInstruction* fusion) {
-  if (GetCollectiveHero(fusion->fused_instructions_computation()) == nullptr) {
-    return std::vector<emitters::KernelArgument>();
-  }
-  ABSL_ASSIGN_OR_RETURN(xtile::CollectiveEntrySpec spec,
-                   BuildCollectiveEntrySpec(*fusion));
-  // [scratch tables..., signal table, rank]
-  std::vector<emitters::KernelArgument> unmanaged_arguments(
-      spec.num_scratch_buffers + 1,
-      CreatePeerPointerTableArgument(spec.world_size));
-  unmanaged_arguments.emplace_back(ShapeUtil::MakeShape(S32, {}));
-  return unmanaged_arguments;
+absl::StatusOr<CollectiveCodegenInfo> BuildCollectiveCodegenInfo(
+    const HloFusionInstruction& fusion) {
+  ABSL_ASSIGN_OR_RETURN(xtile::CollectiveEntrySpec entry_spec,
+                   BuildCollectiveEntrySpec(fusion));
+  return CollectiveCodegenInfo{std::move(entry_spec)};
 }
 
-absl::StatusOr<emitters::KernelArguments> CreateCollectiveKernelArguments(
+absl::StatusOr<CollectiveLaunchInfo> BuildCollectiveLaunchInfo(
+    const HloFusionInstruction* absl_nonnull fusion,
+    const HloFusionAnalysis& analysis,
+    const GpuTopology* absl_nonnull gpu_topology) {
+  TF_RET_CHECK(analysis.fusion_backend_config().kind() ==
+               kTritonCollectiveFusionKind)
+      << "BuildCollectiveLaunchInfo requires " << kTritonCollectiveFusionKind
+      << ", got: " << analysis.fusion_backend_config().kind();
+  TF_RET_CHECK(
+      analysis.fusion_backend_config().block_level_fusion_config().num_ctas() <=
+      1)
+      << "Cluster launch is not supported for collective Triton fusions.";
+  TF_RET_CHECK(analysis.fusion_heroes().size() == 1)
+      << "BuildCollectiveLaunchInfo: Expected exactly one hero in a collective "
+         "fusion. Found: "
+      << analysis.fusion_heroes().size() << " for: " << fusion->ToString();
+  ABSL_ASSIGN_OR_RETURN(CollectiveCodegenInfo codegen,
+                   BuildCollectiveCodegenInfo(*fusion));
+  const HloInstructionAdaptor collective_hero = analysis.fusion_hero(0);
+  TF_RET_CHECK(&collective_hero.instruction() ==
+               GetCollectiveHero(fusion->fused_instructions_computation()))
+      << "BuildCollectiveLaunchInfo: fusion hero must be the collective hero: "
+      << collective_hero.instruction().ToString();
+  std::optional<bool> use_global_device_ids;
+  if (collective_hero.opcode() != HloOpcode::kAllToAll) {
+    use_global_device_ids = collective_hero.use_global_device_ids();
+  }
+  CollectiveConfig collective_config = GetCollectiveConfig(
+      &collective_hero.instruction(), use_global_device_ids);
+  ABSL_ASSIGN_OR_RETURN(SymmetricMemoryType symmetric_memory_type,
+                   GetSymmetricMemoryType(*gpu_topology, *fusion));
+  return CollectiveLaunchInfo(std::move(codegen), std::move(collective_config),
+                              symmetric_memory_type, fusion, gpu_topology);
+}
+
+absl::StatusOr<emitters::KernelArguments>
+CollectiveLaunchInfo::BuildKernelArguments(
     emitters::KernelArguments::SliceProvider slice_provider,
-    const emitters::KernelArguments::BufferAlignment& buffer_alignment,
-    const HloFusionInstruction& fusion) {
-  ABSL_ASSIGN_OR_RETURN(xtile::CollectiveEntrySpec spec,
-                   BuildCollectiveEntrySpec(fusion));
-  ABSL_ASSIGN_OR_RETURN(std::vector<emitters::KernelArgument> unmanaged_arguments,
-                   GetCollectiveUnmanagedKernelArguments(&fusion));
-  ABSL_ASSIGN_OR_RETURN(
-      emitters::KernelArguments kernel_args,
-      emitters::KernelArguments::Create(slice_provider, buffer_alignment,
-                                        &fusion, unmanaged_arguments));
+    const emitters::KernelArguments::BufferAlignment& buffer_alignment) const {
+  const xtile::CollectiveEntrySpec& spec = codegen_.entry_spec;
+  TF_RET_CHECK(spec.has_signal_and_rank)
+      << "Collective kernel arguments require signal and rank entries.";
+  // [scratch tables..., signal table, rank]
+  std::vector<emitters::KernelArgument> unmanaged;
+  unmanaged.reserve(spec.num_scratch_buffers + 2);
+  unmanaged.assign(spec.num_scratch_buffers + 1,
+                   CreatePeerPointerTableArgument(spec.world_size));
+  unmanaged.emplace_back(ShapeUtil::MakeShape(S32, {}));
+  ABSL_ASSIGN_OR_RETURN(emitters::KernelArguments kernel_args,
+                   emitters::KernelArguments::Create(
+                       slice_provider, buffer_alignment, fusion_, unmanaged));
   if (spec.peer_table_results.empty()) {
     return kernel_args;
   }
   const std::vector<ShapeUtil::IndexedShape> leaf_shapes =
-      ShapeUtil::GetLeafShapes(fusion.shape());
+      ShapeUtil::GetLeafShapes(fusion_->shape());
   TF_RET_CHECK(spec.peer_table_results.size() == leaf_shapes.size());
   std::vector<emitters::KernelArgument> args = kernel_args.args();
   for (const auto& [i, leaf] : llvm::enumerate(leaf_shapes)) {
@@ -2221,36 +2274,23 @@ absl::StatusOr<emitters::KernelArguments> CreateCollectiveKernelArguments(
   return emitters::KernelArguments(std::move(args));
 }
 
-absl::StatusOr<emitters::KernelArguments> CreateCollectiveKernelArguments(
+absl::StatusOr<emitters::KernelArguments>
+CollectiveLaunchInfo::BuildKernelArguments(
     const BufferAssignment& buffer_assignment,
-    const emitters::KernelArguments::BufferAlignment& buffer_alignment,
-    const HloFusionInstruction& fusion) {
-  return CreateCollectiveKernelArguments(
+    const emitters::KernelArguments::BufferAlignment& buffer_alignment) const {
+  return BuildKernelArguments(
       [&buffer_assignment](const HloInstruction& instruction,
                            const ShapeIndex& index) {
         return buffer_assignment.GetUniqueSlice(&instruction, index);
       },
-      buffer_alignment, fusion);
+      buffer_alignment);
 }
 
-absl::StatusOr<xtile::CollectiveEntrySpec> BuildCollectiveEntrySpec(
-    const HloFusionInstruction& fusion) {
-  const HloComputation* hlo_computation =
-      fusion.fused_instructions_computation();
-  const HloInstruction* collective = GetCollectiveHero(hlo_computation);
-  TF_RET_CHECK(collective != nullptr)
-      << "Collective fusion requires a collective hero instruction.";
-  xtile::CollectiveEntrySpec spec;
-  if (RequiresSymmetricOutputBuffers(*collective)) {
-    spec.peer_table_results.assign(
-        ShapeUtil::GetLeafShapes(fusion.shape()).size(), true);
-  }
-  spec.num_scratch_buffers = RequiresScratchDataBuffers(*collective)
-                                 ? hlo_computation->num_parameters()
-                                 : 0;
-  spec.has_signal_and_rank = true;
-  spec.world_size = collective->device_list()->num_devices_per_group();
-  return spec;
+absl::StatusOr<CollectiveKernelSpec> CollectiveLaunchInfo::BuildKernelSpec(
+    const LaunchDimensions& launch_dimensions) const {
+  return CreateCollectiveKernelSpec(*gpu_topology_, fusion_, launch_dimensions,
+                                    symmetric_memory_type_,
+                                    /*device_assignment=*/nullptr);
 }
 
 mlir::LogicalResult RewriteAllReduce(mlir::stablehlo::AllReduceOp op,

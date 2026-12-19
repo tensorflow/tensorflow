@@ -23,6 +23,7 @@ limitations under the License.
 #include <vector>
 
 #include "absl/algorithm/container.h"
+#include "absl/base/nullability.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
@@ -71,8 +72,8 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/utils/hlo_traversal.h"
+#include "xla/service/buffer_assignment.h"
 #include "xla/shape.h"
-#include "xla/status_macros.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/launch_dim.h"
 #include "xla/util.h"
@@ -85,50 +86,20 @@ namespace {
 
 using ::xla::xtile::BlockLevelParameters;
 
-absl::StatusOr<TritonFusion::EmitThunk> EmitCollectiveFusion(
-    Thunk::ThunkInfo info, const HloFusionAnalysis& analysis,
-    ThunkEmitterContext& thunk_emitter_context,
-    const HloFusionInstruction& fusion) {
-  VLOG(5) << "EmitCollectiveFusion: " << info.profile_annotation;
-  TF_RET_CHECK(
-      analysis.fusion_backend_config().block_level_fusion_config().num_ctas() <=
-      1)
-      << "Cluster launch is not supported for collective Triton fusions.";
-  TF_RET_CHECK(analysis.fusion_heroes().size() == 1)
-      << "EmitCollectiveFusion: Expected exactly one hero in a collective "
-         "fusion. Found: "
-      << analysis.fusion_heroes().size() << " for: " << fusion.ToString();
-
-  const HloInstructionAdaptor collective_hero = analysis.fusion_hero(0);
-
-  std::optional<bool> use_global_device_ids;
-  if (collective_hero.opcode() != HloOpcode::kAllToAll) {
-    use_global_device_ids = collective_hero.use_global_device_ids();
-  }
-
-  CollectiveConfig config = GetCollectiveConfig(&collective_hero.instruction(),
-                                                use_global_device_ids);
-  const HloFusionInstruction* fusion_instr = &fusion;
-  std::vector<CollectiveThunk::Buffer> buffers;
-  ABSL_ASSIGN_OR_RETURN(buffers, GetCollectiveBuffers(
-                                thunk_emitter_context.buffer_assignment(),
-                                fusion_instr, Thunk::Kind::kCollectiveKernel,
-                                /*has_dynamic_root=*/false));
-
-  const GpuTopology& gpu_topology = thunk_emitter_context.gpu_topology();
-  ABSL_ASSIGN_OR_RETURN(const SymmetricMemoryType symmetric_memory_type,
-                   GetSymmetricMemoryType(gpu_topology, *fusion_instr));
-  int devices_in_process = gpu_topology.num_devices_per_process();
-  TritonFusion::EmitThunk make_thunk =
-      [info = std::move(info), buffers = std::move(buffers), config,
-       fusion_instr, symmetric_memory_type, devices_in_process,
-       &gpu_topology](const KernelReuseCache::Kernel& result) mutable
-      -> absl::StatusOr<ThunkSequence> {
-    ABSL_ASSIGN_OR_RETURN(CollectiveKernelSpec kernel_spec,
-                     CreateCollectiveKernelSpec(gpu_topology, fusion_instr,
-                                                result.spec.launch_dimensions(),
-                                                symmetric_memory_type,
-                                                /*device_assignment=*/nullptr));
+// Returns a callback that wraps a compiled collective kernel in a thunk.
+TritonFusion::EmitThunk MakeCollectiveThunk(
+    Thunk::ThunkInfo info, CollectiveLaunchInfo collective_info,
+    std::vector<CollectiveThunk::Buffer> buffers) {
+  VLOG(5) << "MakeCollectiveThunk: " << info.profile_annotation;
+  const int devices_in_process =
+      collective_info.gpu_topology()->num_devices_per_process();
+  return [info = std::move(info), buffers = std::move(buffers),
+          collective_info = std::move(collective_info),
+          devices_in_process](const KernelReuseCache::Kernel& result) mutable
+             -> absl::StatusOr<ThunkSequence> {
+    ABSL_ASSIGN_OR_RETURN(
+        CollectiveKernelSpec kernel_spec,
+        collective_info.BuildKernelSpec(result.spec.launch_dimensions()));
     // `CollectiveKernelThunk` owns its cubin, so we have to copy it out of the
     // shared buffer here.
     std::optional<std::vector<uint8_t>> cubin;
@@ -136,12 +107,12 @@ absl::StatusOr<TritonFusion::EmitThunk> EmitCollectiveFusion(
       cubin = *result.binary;
     }
     return ThunkSequence::Of<CollectiveKernelThunk>(
-        std::move(info), config, std::move(kernel_spec), std::move(buffers),
+        std::move(info), std::move(collective_info).collective_config(),
+        std::move(kernel_spec), std::move(buffers),
         /*is_collective_kernel_enabled=*/true, result.spec.name(),
         result.spec.launch_dimensions(), devices_in_process,
         result.spec.shmem_bytes(), std::move(cubin), result.spec.use_pdl());
   };
-  return make_thunk;
 }
 }  // namespace
 
@@ -206,43 +177,54 @@ AsyncThunkSequence TritonFusion::Emit(
   Thunk::ThunkInfo thunk_info = Thunk::ThunkInfo::WithProfileAnnotation(
       &fusion, thunk_emitter_context.GetNextThunkId());
   VLOG(5) << "TritonFusion::Emit: " << thunk_info.profile_annotation;
-  EmitThunk emit_thunk;
   if (analysis_.fusion_backend_config().kind() == kTritonCollectiveFusionKind) {
-    ABSL_ASSIGN_OR_RETURN(emit_thunk,
-                     EmitCollectiveFusion(std::move(thunk_info), analysis_,
-                                          thunk_emitter_context, fusion));
-  } else {
-    emit_thunk =
-        [thunk_info = std::move(thunk_info),
-         devices_in_process =
-             thunk_emitter_context.gpu_topology().num_devices_per_process()](
-            KernelReuseCache::Kernel result) -> absl::StatusOr<ThunkSequence> {
-      ABSL_ASSIGN_OR_RETURN(CustomKernel custom_kernel,
-                       kernel::CreateSharedCubinCustomKernel(
-                           result.spec, std::move(result.binary)));
-      return ThunkSequence::Of<CustomKernelThunk>(
-          thunk_info, std::move(custom_kernel), result.spec.kernel_arguments(),
-          devices_in_process, result.spec.use_pdl(), std::vector<int64_t>{},
-          std::move(result.spec.tma_metadata()));
-    };
+    ABSL_ASSIGN_OR_RETURN(
+        CollectiveLaunchInfo collective_info,
+        BuildCollectiveLaunchInfo(&fusion, analysis_,
+                                  &thunk_emitter_context.gpu_topology()));
+    ABSL_ASSIGN_OR_RETURN(
+        std::vector<CollectiveThunk::Buffer> buffers,
+        GetCollectiveBuffers(thunk_emitter_context.buffer_assignment(),
+                             collective_info.fusion(),
+                             Thunk::Kind::kCollectiveKernel,
+                             /*has_dynamic_root=*/false));
+    xla::Future<KernelReuseCache::Kernel> kernel =
+        EmitKernel(thunk_emitter_context, fusion, &collective_info);
+    return kernel.Map(MakeCollectiveThunk(
+        std::move(thunk_info), std::move(collective_info), std::move(buffers)));
   }
-  return EmitKernel(thunk_emitter_context, fusion).Map(std::move(emit_thunk));
+  EmitThunk emit_thunk =
+      [thunk_info = std::move(thunk_info),
+       devices_in_process =
+           thunk_emitter_context.gpu_topology().num_devices_per_process()](
+          KernelReuseCache::Kernel result) -> absl::StatusOr<ThunkSequence> {
+    ABSL_ASSIGN_OR_RETURN(CustomKernel custom_kernel,
+                     kernel::CreateSharedCubinCustomKernel(
+                         result.spec, std::move(result.binary)));
+    return ThunkSequence::Of<CustomKernelThunk>(
+        thunk_info, std::move(custom_kernel), result.spec.kernel_arguments(),
+        devices_in_process, result.spec.use_pdl(), std::vector<int64_t>{},
+        std::move(result.spec.tma_metadata()));
+  };
+  return EmitKernel(thunk_emitter_context, fusion, /*collective_info=*/nullptr)
+      .Map(std::move(emit_thunk));
 }
 
 xla::Future<KernelReuseCache::Kernel> TritonFusion::EmitKernel(
     ThunkEmitterContext& thunk_emitter_context,
-    const HloFusionInstruction& fusion) const {
+    const HloFusionInstruction& fusion,
+    const CollectiveLaunchInfo* absl_nullable collective_info) const {
   std::string suggested_kernel_name = std::string(fusion.name());
   VLOG(3) << fusion.ToString();
+  const BufferAssignment& buffer_assignment =
+      thunk_emitter_context.buffer_assignment();
   ABSL_ASSIGN_OR_RETURN(
       emitters::KernelArguments kernel_arguments,
-      analysis_.fusion_backend_config().kind() == kTritonCollectiveFusionKind
-          ? CreateCollectiveKernelArguments(
-                thunk_emitter_context.buffer_assignment(),
-                GetDefaultBufferAlignment(), fusion)
+      collective_info != nullptr
+          ? collective_info->BuildKernelArguments(buffer_assignment,
+                                                  GetDefaultBufferAlignment())
           : emitters::KernelArguments::Create(
-                thunk_emitter_context.buffer_assignment(),
-                GetDefaultBufferAlignment(), &fusion));
+                buffer_assignment, GetDefaultBufferAlignment(), &fusion));
 
   const HloComputation* hlo_computation =
       fusion.fused_instructions_computation();

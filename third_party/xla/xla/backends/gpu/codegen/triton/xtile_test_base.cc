@@ -119,7 +119,9 @@ XTileTestBase::CreateXTileIrAndFileCheck(
     if (auto backend_config = fusion->backend_config<GpuBackendConfig>();
         backend_config.ok() && backend_config->fusion_backend_config().kind() ==
                                    kTritonCollectiveFusionKind) {
-      ABSL_ASSIGN_OR_RETURN(collective_spec, BuildCollectiveEntrySpec(*fusion));
+      ABSL_ASSIGN_OR_RETURN(CollectiveCodegenInfo collective_info,
+                       BuildCollectiveCodegenInfo(*fusion));
+      collective_spec = std::move(collective_info.entry_spec);
     }
   }
   ABSL_ASSIGN_OR_RETURN(

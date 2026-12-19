@@ -17,6 +17,7 @@ limitations under the License.
 #define XLA_BACKENDS_GPU_CODEGEN_TRITON_COLLECTIVE_EMITTER_H_
 
 #include <cstdint>
+#include <utility>
 #include <vector>
 
 #include "absl/base/nullability.h"
@@ -28,7 +29,9 @@ limitations under the License.
 #include "stablehlo/dialect/StablehloOps.h"
 #include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/core/launch_dimensions.h"
+#include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/backends/gpu/runtime/collective_params.h"
+#include "xla/backends/gpu/runtime/collective_thunk.h"
 #include "xla/codegen/emitters/kernel_arguments.h"
 #include "xla/codegen/xtile/codegen/emitter_helpers.h"
 #include "xla/codegen/xtile/ir/xtile_ops.h"
@@ -56,10 +59,96 @@ GetCollectiveBlockLevelFusionConfig(
     const GpuTopology& gpu_topology, const HloFusionInstruction* fusion_instr,
     const DeviceAssignment* device_assignment = nullptr);
 
+// Codegen info for a collective fusion.
+// Example: 2 GPUs, 1-shot all-reduce -> entry_spec has 1 scratch slot.
+// TODO(b/579307586): Add the peer-op graph here for peer-op fusions.
+struct CollectiveCodegenInfo {
+  xtile::CollectiveEntrySpec entry_spec;
+};
+
+// Launch info for a collective fusion, built by `BuildCollectiveLaunchInfo`.
+// Example: 2 GPUs, 1-shot all-reduce:
+//  - BuildKernelArguments: buffer args plus scratch/signal tables and rank.
+//  - BuildKernelSpec: signal and scratch allocations for the launch.
+//  - `fusion` and `gpu_topology` passed to the builder must outlive this
+//    object.
+class CollectiveLaunchInfo {
+ public:
+  const CollectiveCodegenInfo& codegen() const { return codegen_; }
+  const CollectiveConfig& collective_config() const& {
+    return collective_config_;
+  }
+  CollectiveConfig&& collective_config() && {
+    return std::move(collective_config_);
+  }
+  SymmetricMemoryType symmetric_memory_type() const {
+    return symmetric_memory_type_;
+  }
+  const HloFusionInstruction* absl_nonnull fusion() const { return fusion_; }
+  const GpuTopology* absl_nonnull gpu_topology() const { return gpu_topology_; }
+
+  // Builds kernel arguments for this collective fusion, including trailing
+  // unmanaged scratch/signal tables, rank, and peer-pointer-table flags.
+  //  - The `SliceProvider` overload resolves managed buffer slices via the
+  //    supplied callback.
+  //  - The `BufferAssignment` overload resolves slices with
+  //    `buffer_assignment.GetUniqueSlice`.
+  absl::StatusOr<emitters::KernelArguments> BuildKernelArguments(
+      emitters::KernelArguments::SliceProvider slice_provider,
+      const emitters::KernelArguments::BufferAlignment& buffer_alignment) const;
+  absl::StatusOr<emitters::KernelArguments> BuildKernelArguments(
+      const BufferAssignment& buffer_assignment,
+      const emitters::KernelArguments::BufferAlignment& buffer_alignment) const;
+
+  // Builds the `CollectiveKernelSpec` (signal and scratch allocations) for
+  // `launch_dimensions`, passing `nullptr` for `DeviceAssignment`.
+  absl::StatusOr<CollectiveKernelSpec> BuildKernelSpec(
+      const LaunchDimensions& launch_dimensions) const;
+
+ private:
+  friend absl::StatusOr<CollectiveLaunchInfo> BuildCollectiveLaunchInfo(
+      const HloFusionInstruction* absl_nonnull fusion,
+      const HloFusionAnalysis& analysis,
+      const GpuTopology* absl_nonnull gpu_topology);
+
+  CollectiveLaunchInfo(CollectiveCodegenInfo codegen,
+                       CollectiveConfig collective_config,
+                       SymmetricMemoryType symmetric_memory_type,
+                       const HloFusionInstruction* absl_nonnull fusion,
+                       const GpuTopology* absl_nonnull gpu_topology)
+      : codegen_(std::move(codegen)),
+        collective_config_(std::move(collective_config)),
+        symmetric_memory_type_(symmetric_memory_type),
+        fusion_(fusion),
+        gpu_topology_(gpu_topology) {}
+
+  CollectiveCodegenInfo codegen_;
+  CollectiveConfig collective_config_;
+  SymmetricMemoryType symmetric_memory_type_;
+  const HloFusionInstruction* absl_nonnull fusion_;
+  const GpuTopology* absl_nonnull gpu_topology_;
+};
+
 // Returns true if `fusion` contains @all_to_all custom calls and no collective
 // hero. Returns an error if both a collective and @all_to_all custom calls
 // appear in the same fusion.
 absl::StatusOr<bool> IsPeerOpsFusion(const HloFusionInstruction& fusion);
+
+// Builds the codegen-only metadata for a collective `fusion`.
+// Returns an error if `fusion` has no collective hero.
+absl::StatusOr<CollectiveCodegenInfo> BuildCollectiveCodegenInfo(
+    const HloFusionInstruction& fusion);
+
+// Builds the full launch metadata for a collective `fusion` described by
+// `analysis` and targeting `gpu_topology`.
+//  - Returns an error if `analysis` is not a collective Triton fusion, uses
+//    `num_ctas > 1`, does not have a single collective fusion hero, or if
+//    `fusion` has no collective hero.
+//  - `fusion` and `gpu_topology` must outlive the returned object.
+absl::StatusOr<CollectiveLaunchInfo> BuildCollectiveLaunchInfo(
+    const HloFusionInstruction* absl_nonnull fusion,
+    const HloFusionAnalysis& analysis,
+    const GpuTopology* absl_nonnull gpu_topology);
 
 // Sets the BlockLevelFusionConfig for a collective op inside the
 // GpuBackendConfig for the fusion instruction.
@@ -67,26 +156,6 @@ absl::StatusOr<bool> IsPeerOpsFusion(const HloFusionInstruction& fusion);
 absl::Status TrySetGpuBackendConfigForCollective(
     const GpuTopology& gpu_topology, HloFusionInstruction* fusion_instr,
     const DeviceAssignment* device_assignment = nullptr);
-
-// Builds the collective entry function signature spec for `fusion`.
-absl::StatusOr<xla::xtile::CollectiveEntrySpec> BuildCollectiveEntrySpec(
-    const HloFusionInstruction& fusion);
-
-// Returns the unmanaged kernel arguments (`[scratch..., signal, rank]`) for a
-// collective `fusion`.
-absl::StatusOr<std::vector<emitters::KernelArgument>>
-GetCollectiveUnmanagedKernelArguments(const HloFusionInstruction* fusion);
-
-// Creates KernelArguments for a collective fusion, including unmanaged metadata
-// arguments and peer-pointer-table attributes.
-absl::StatusOr<emitters::KernelArguments> CreateCollectiveKernelArguments(
-    emitters::KernelArguments::SliceProvider slice_provider,
-    const emitters::KernelArguments::BufferAlignment& buffer_alignment,
-    const HloFusionInstruction& fusion);
-absl::StatusOr<emitters::KernelArguments> CreateCollectiveKernelArguments(
-    const BufferAssignment& buffer_assignment,
-    const emitters::KernelArguments::BufferAlignment& buffer_alignment,
-    const HloFusionInstruction& fusion);
 
 // Rewrites stablehlo all-reduce op to a triton implementation.
 mlir::LogicalResult RewriteAllReduce(mlir::stablehlo::AllReduceOp op,

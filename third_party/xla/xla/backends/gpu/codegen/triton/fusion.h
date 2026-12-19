@@ -18,6 +18,7 @@ limitations under the License.
 #include <memory>
 #include <optional>
 
+#include "absl/base/nullability.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
@@ -36,6 +37,8 @@ limitations under the License.
 #include "xla/stream_executor/launch_dim.h"
 
 namespace xla::gpu {
+
+class CollectiveLaunchInfo;
 
 class TritonFusion : public FusionInterface {
  public:
@@ -77,10 +80,13 @@ class TritonFusion : public FusionInterface {
       BorrowedMlirContext borrowed_context, KernelCompiler* compiler) const;
 
  private:
-  // Compiles (or fetches from cache) the Triton kernel for `fusion`.
+  // Compiles (or fetches from cache) the Triton kernel for `fusion`. If
+  // `collective_info` is non-null, builds collective kernel arguments from it;
+  // otherwise builds standard kernel arguments.
   xla::Future<KernelReuseCache::Kernel> EmitKernel(
       ThunkEmitterContext& thunk_emitter_context,
-      const HloFusionInstruction& fusion) const;
+      const HloFusionInstruction& fusion,
+      const CollectiveLaunchInfo* absl_nullable collective_info) const;
 
   const HloFusionAnalysis& analysis_;
 };

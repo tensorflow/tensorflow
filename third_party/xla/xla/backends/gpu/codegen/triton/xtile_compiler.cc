@@ -441,7 +441,9 @@ absl::StatusOr<TritonKernelSource> CreateTritonModule(
 
   xtile::CollectiveEntrySpec collective_spec;
   if (fusion_kind == kTritonCollectiveFusionKind) {
-    ABSL_ASSIGN_OR_RETURN(collective_spec, BuildCollectiveEntrySpec(fusion));
+    ABSL_ASSIGN_OR_RETURN(CollectiveCodegenInfo info,
+                     BuildCollectiveCodegenInfo(fusion));
+    collective_spec = std::move(info.entry_spec);
   }
 
   ABSL_RETURN_IF_ERROR(ValidateComplexUseInTritonFusion(*hlo_computation));

@@ -16,6 +16,7 @@ limitations under the License.
 #include <optional>
 #include <string>
 
+#include "absl/base/nullability.h"
 #include "absl/status/status.h"
 #include "absl/strings/string_view.h"
 #include "llvm/TargetParser/Triple.h"
@@ -55,7 +56,8 @@ xla::Future<TritonWrapperResult> TritonFusion::GenerateTritonKernelAndWrapper(
 
 xla::Future<KernelReuseCache::Kernel> TritonFusion::EmitKernel(
     ThunkEmitterContext& thunk_emitter_context,
-    const HloFusionInstruction& fusion) const {
+    const HloFusionInstruction& fusion,
+    const CollectiveLaunchInfo* absl_nullable collective_info) const {
   return absl::UnimplementedError("XLA was built without Triton support.");
 }
 
