@@ -28,6 +28,7 @@ limitations under the License.
 #include "xla/stream_executor/cuda/ptx_compiler_support.h"
 #include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/statusor.h"
+#include "xla/tsl/platform/test.h"
 #include "tsl/platform/cuda_root_path.h"
 #include "tsl/platform/path.h"
 #include "tsl/platform/platform.h"
@@ -91,11 +92,14 @@ TEST(AssembleCompilationProviderTest,
 
 TEST(AssembleCompilationProviderTest,
      OffersSubprocessCompilationIfLibraryCompilationIsDisabled) {
-  std::string cuda_dir;
-  if (!tsl::io::GetTestWorkspaceDir(&cuda_dir)) {
+  if (!tsl::io::GetTestWorkspaceDir(nullptr)) {
     GTEST_SKIP() << "No test workspace directory found which means we can't "
                     "run this test. Was this called in a Bazel environment?";
   }
+  // Mock bin/{ptxas,nvlink} binaries live in this package so their relative
+  // $ORIGIN RPATHs resolve dynamic runtimes such as libc++.
+  std::string cuda_dir =
+      tsl::io::JoinPath(tsl::testing::XlaSrcRoot(), "stream_executor", "cuda");
 
   CompilationProviderOptions options{
       CompilationProviderOptions::NvJitLinkMode::kDisabled,

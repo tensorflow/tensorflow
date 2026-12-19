@@ -68,7 +68,6 @@ load(
     ":build_defs.bzl",
     "embeddable_cuda_library",
     "generate_compiled_cuda_architectures_header",
-    "stage_in_bin_subdirectory",
 )
 
 package(
@@ -2584,35 +2583,35 @@ cc_library(
     ],
 )
 
+# Build each mock CUDA tool directly at bin/<tool> rather than symlinking a
+# single binary to a different runfiles depth, so Bazel computes matching
+# $ORIGIN RPATHs and stages dynamic runtime dependencies (e.g. libc++).
 cc_binary(
-    name = "dummy_cuda_binary",
+    name = "bin/ptxas",
     testonly = True,
     srcs = ["dummy_cuda_binary.cc"],
     deps = ["@com_google_absl//absl/strings"],
 )
 
-stage_in_bin_subdirectory(
-    name = "ptxas",
+cc_binary(
+    name = "bin/nvlink",
     testonly = True,
-    data = [":dummy_cuda_binary"],
+    srcs = ["dummy_cuda_binary.cc"],
+    deps = ["@com_google_absl//absl/strings"],
 )
 
-stage_in_bin_subdirectory(
-    name = "nvlink",
+cc_binary(
+    name = "bin/fatbinary",
     testonly = True,
-    data = [":dummy_cuda_binary"],
+    srcs = ["dummy_cuda_binary.cc"],
+    deps = ["@com_google_absl//absl/strings"],
 )
 
-stage_in_bin_subdirectory(
-    name = "fatbinary",
+cc_binary(
+    name = "bin/nvdisasm",
     testonly = True,
-    data = [":dummy_cuda_binary"],
-)
-
-stage_in_bin_subdirectory(
-    name = "nvdisasm",
-    testonly = True,
-    data = [":dummy_cuda_binary"],
+    srcs = ["dummy_cuda_binary.cc"],
+    deps = ["@com_google_absl//absl/strings"],
 )
 
 xla_cc_test(
@@ -2639,10 +2638,10 @@ xla_cc_test(
     name = "subprocess_compilation_test",
     srcs = ["subprocess_compilation_test.cc"],
     data = [
-        ":fatbinary",
-        ":nvdisasm",
-        ":nvlink",
-        ":ptxas",
+        ":bin/fatbinary",
+        ":bin/nvdisasm",
+        ":bin/nvlink",
+        ":bin/ptxas",
     ],
     tags = [
         "cuda-only",
@@ -2652,6 +2651,7 @@ xla_cc_test(
         ":subprocess_compilation",
         "//xla/stream_executor:semantic_version",
         "//xla/tsl/platform:statusor",
+        "//xla/tsl/platform:test",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_matchers",  # build_cleaner: keep
         "@com_google_googletest//:gtest_main",
@@ -3073,8 +3073,8 @@ xla_cc_test(
     name = "assemble_compilation_provider_test",
     srcs = ["assemble_compilation_provider_test.cc"],
     data = [
-        ":nvlink",
-        ":ptxas",
+        ":bin/nvlink",
+        ":bin/ptxas",
     ],
     tags = [
         "cuda-only",
@@ -3089,6 +3089,7 @@ xla_cc_test(
         ":ptx_compiler_support",
         "//xla/tsl/platform:env",
         "//xla/tsl/platform:statusor",
+        "//xla/tsl/platform:test",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_matchers",  # build_cleaner: keep
         "@com_google_googletest//:gtest_main",
