@@ -16,6 +16,7 @@ limitations under the License.
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -65,6 +66,7 @@ namespace {
 
 using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
+using ::testing::AnyOf;
 using ::testing::Eq;
 
 class ArraySliceTest : public testing::Test {
@@ -129,9 +131,11 @@ TEST_P(ArraySliceParameterizedTest, CopySlice) {
   ASSERT_OK_AND_ASSIGN(
       std::vector<xla::ifrt::ArrayRef> sliced,
       client_->CopyArraySlices(absl::MakeSpan(&array, 1),
-                               absl::MakeSpan(&param.index_domain, 1)));
+                               absl::MakeSpan(&param.index_domain, 1),
+                               /*memory_kind=*/std::nullopt));
   ASSERT_EQ(sliced.size(), 1);
   EXPECT_EQ(sliced[0]->shape(), param.index_domain.shape());
+  EXPECT_EQ(sliced[0]->sharding().memory_kind(), memory_kind);
 
   ASSERT_OK_AND_ASSIGN(const std::vector<IndexDomain> actual_index_domains,
                        sliced[0]->sharding().IndexDomains(
@@ -298,6 +302,222 @@ INSTANTIATE_TEST_SUITE_P(
                           memory_kind.value());
     }));
 
+struct CrossMemoryKindTestParam {
+  MemoryKind src_memory_kind;
+  MemoryKind dst_memory_kind;
+};
+
+class ArraySliceCrossMemoryKindTest
+    : public ArraySliceTest,
+      public testing::WithParamInterface<CrossMemoryKindTestParam> {};
+
+TEST_P(ArraySliceCrossMemoryKindTest, CopySlice) {
+  const CrossMemoryKindTestParam& param = GetParam();
+  // Use tile- and DMA-granule-aligned S32 dimensions so the slice is strided
+  // across multiple chunks.
+  ASSERT_OK_AND_ASSIGN(
+      const xla::Literal literal,
+      test_util::CreateIotaLiteral(xla::PrimitiveType::S32, {64, 256}));
+  Device* const device = client_->addressable_devices()[0];
+  const ShardingRef src_sharding =
+      SingleDeviceSharding::Create(device, param.src_memory_kind);
+  ASSERT_OK_AND_ASSIGN(
+      ArrayRef array,
+      test_util::MakeArrayFromLiteral(client_.get(), literal, src_sharding));
+
+  const IndexDomain index_domain(Index({16, 128}), Shape({32, 128}));
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<ArrayRef> sliced,
+      client_->CopyArraySlices(absl::MakeSpan(&array, 1),
+                               absl::MakeSpan(&index_domain, 1),
+                               param.dst_memory_kind));
+  ASSERT_EQ(sliced.size(), 1);
+  EXPECT_EQ(sliced[0]->shape(), index_domain.shape());
+  EXPECT_EQ(sliced[0]->sharding().memory_kind(), param.dst_memory_kind);
+  EXPECT_FALSE(array->IsDeleted());
+
+  const xla::Literal expected = literal.Slice({16, 128}, {48, 256});
+  EXPECT_THAT(test_util::CopyArrayToLiteral(sliced[0]),
+              IsOkAndHolds(Eq(std::cref(expected))));
+}
+
+TEST_P(ArraySliceCrossMemoryKindTest, UpdateSlice) {
+  const CrossMemoryKindTestParam& param = GetParam();
+  // Use tile- and DMA-granule-aligned S32 dimensions so the slice is strided
+  // across multiple chunks.
+  ASSERT_OK_AND_ASSIGN(
+      const xla::Literal target_literal,
+      test_util::CreateIotaLiteral(xla::PrimitiveType::S32, {64, 256}));
+  ASSERT_OK_AND_ASSIGN(const xla::Literal slice_literal,
+                       test_util::CreateIotaLiteral(xla::PrimitiveType::S32,
+                                                    {32, 128}, /*start=*/3));
+  Device* const device = client_->addressable_devices()[0];
+  const ShardingRef target_sharding =
+      SingleDeviceSharding::Create(device, param.dst_memory_kind);
+  const ShardingRef slice_sharding =
+      SingleDeviceSharding::Create(device, param.src_memory_kind);
+
+  ASSERT_OK_AND_ASSIGN(ArrayRef target,
+                       test_util::MakeArrayFromLiteral(
+                           client_.get(), target_literal, target_sharding));
+  ASSERT_OK_AND_ASSIGN(ArrayRef slice,
+                       test_util::MakeArrayFromLiteral(
+                           client_.get(), slice_literal, slice_sharding));
+
+  const Index origin({16, 128});
+  ASSERT_OK_AND_ASSIGN(std::vector<ArrayRef> updated,
+                       client_->UpdateArraySlices(absl::MakeSpan(&target, 1),
+                                                  absl::MakeSpan(&slice, 1),
+                                                  absl::MakeSpan(&origin, 1)));
+  ASSERT_EQ(updated.size(), 1);
+  EXPECT_EQ(updated[0]->sharding().memory_kind(), param.dst_memory_kind);
+  EXPECT_TRUE(target->IsDeleted());
+  EXPECT_FALSE(slice->IsDeleted());
+
+  xla::Literal expected = target_literal.Clone();
+  ASSERT_OK(expected.CopySliceFrom(
+      slice_literal, /*src_base=*/Index::Zeros(2).elements(),
+      /*dest_base=*/origin.elements(),
+      /*copy_size=*/slice_literal.shape().dimensions()));
+  EXPECT_THAT(test_util::CopyArrayToLiteral(updated[0]),
+              IsOkAndHolds(Eq(std::cref(expected))));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    ArraySliceCrossMemoryKindTest, ArraySliceCrossMemoryKindTest,
+    testing::Values(CrossMemoryKindTestParam{
+                        /*src_memory_kind=*/MemoryKind("pinned_host"),
+                        /*dst_memory_kind=*/MemoryKind("device"),
+                    },
+                    CrossMemoryKindTestParam{
+                        /*src_memory_kind=*/MemoryKind("device"),
+                        /*dst_memory_kind=*/MemoryKind("pinned_host"),
+                    },
+                    CrossMemoryKindTestParam{
+                        /*src_memory_kind=*/MemoryKind("swap"),
+                        /*dst_memory_kind=*/MemoryKind("device"),
+                    },
+                    CrossMemoryKindTestParam{
+                        /*src_memory_kind=*/MemoryKind("device"),
+                        /*dst_memory_kind=*/MemoryKind("swap"),
+                    },
+                    CrossMemoryKindTestParam{
+                        /*src_memory_kind=*/MemoryKind("pinned_host"),
+                        /*dst_memory_kind=*/MemoryKind("swap"),
+                    },
+                    CrossMemoryKindTestParam{
+                        /*src_memory_kind=*/MemoryKind("swap"),
+                        /*dst_memory_kind=*/MemoryKind("pinned_host"),
+                    }),
+    [](const testing::TestParamInfo<CrossMemoryKindTestParam>& info) {
+      return absl::StrCat(info.param.src_memory_kind.value(), "_to_",
+                          info.param.dst_memory_kind.value());
+    });
+
+TEST_F(ArraySliceTest, CopySliceCrossMemoryKindMultiDevice) {
+  if (client_->addressable_devices().size() < 2) {
+    GTEST_SKIP() << "Insufficient devices for the test case";
+  }
+  ASSERT_OK_AND_ASSIGN(
+      const xla::Literal literal,
+      test_util::CreateIotaLiteral(xla::PrimitiveType::S32, {64, 256}));
+  ASSERT_OK_AND_ASSIGN(const ShardingRef src_sharding,
+                       MakeSharding(HloShardingSpec::Create(
+                                        2, xla::HloSharding::IotaTile({2, 1})),
+                                    MemoryKind("pinned_host")));
+  ASSERT_OK_AND_ASSIGN(
+      ArrayRef array,
+      test_util::MakeArrayFromLiteral(client_.get(), literal, src_sharding));
+
+  const IndexDomain index_domain(Index({16, 0}), Shape({32, 128}));
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<ArrayRef> sliced,
+      client_->CopyArraySlices(absl::MakeSpan(&array, 1),
+                               absl::MakeSpan(&index_domain, 1),
+                               MemoryKind("device")));
+  ASSERT_EQ(sliced.size(), 1);
+  EXPECT_EQ(sliced[0]->shape(), index_domain.shape());
+  EXPECT_EQ(sliced[0]->sharding().memory_kind(), MemoryKind("device"));
+  EXPECT_EQ(*sliced[0]->sharding().devices(), *src_sharding->devices());
+
+  const xla::Literal expected = literal.Slice({16, 0}, {48, 128});
+  EXPECT_THAT(test_util::CopyArrayToLiteral(sliced[0]),
+              IsOkAndHolds(Eq(std::cref(expected))));
+}
+
+TEST_F(ArraySliceTest, UpdateSliceCrossMemoryKindMultiDeviceSubset) {
+  if (client_->addressable_devices().size() < 2) {
+    GTEST_SKIP() << "Insufficient devices for the test case";
+  }
+  ASSERT_OK_AND_ASSIGN(
+      const xla::Literal target_literal,
+      test_util::CreateIotaLiteral(xla::PrimitiveType::S32, {64, 256}));
+  ASSERT_OK_AND_ASSIGN(const xla::Literal slice_literal,
+                       test_util::CreateIotaLiteral(xla::PrimitiveType::S32,
+                                                    {16, 128}, /*start=*/3));
+  ASSERT_OK_AND_ASSIGN(const ShardingRef target_sharding,
+                       MakeSharding(HloShardingSpec::Create(
+                                        2, xla::HloSharding::IotaTile({2, 1})),
+                                    MemoryKind("device")));
+  const ShardingRef slice_sharding = SingleDeviceSharding::Create(
+      client_->addressable_devices()[0], MemoryKind("pinned_host"));
+  ASSERT_OK_AND_ASSIGN(ArrayRef target,
+                       test_util::MakeArrayFromLiteral(
+                           client_.get(), target_literal, target_sharding));
+  ASSERT_OK_AND_ASSIGN(ArrayRef slice,
+                       test_util::MakeArrayFromLiteral(
+                           client_.get(), slice_literal, slice_sharding));
+
+  const Index origin({16, 0});
+  ASSERT_OK_AND_ASSIGN(std::vector<ArrayRef> updated,
+                       client_->UpdateArraySlices(absl::MakeSpan(&target, 1),
+                                                  absl::MakeSpan(&slice, 1),
+                                                  absl::MakeSpan(&origin, 1)));
+  ASSERT_EQ(updated.size(), 1);
+  EXPECT_EQ(updated[0]->sharding().memory_kind(), MemoryKind("device"));
+  EXPECT_TRUE(target->IsDeleted());
+  EXPECT_FALSE(slice->IsDeleted());
+
+  xla::Literal expected = target_literal.Clone();
+  ASSERT_OK(expected.CopySliceFrom(
+      slice_literal, /*src_base=*/Index::Zeros(2).elements(),
+      /*dest_base=*/origin.elements(),
+      /*copy_size=*/slice_literal.shape().dimensions()));
+  EXPECT_THAT(test_util::CopyArrayToLiteral(updated[0]),
+              IsOkAndHolds(Eq(std::cref(expected))));
+}
+
+TEST_F(ArraySliceTest, CopySliceRejectsIncompatibleMemoryKindLayout) {
+  Device* const device = client_->addressable_devices()[0];
+  ASSERT_OK_AND_ASSIGN(
+      std::shared_ptr<const xla::PjRtLayout> pinned_layout,
+      client_->GetDefaultPjRtLayout(DType(DType::kS32), {32, 128}, device,
+                                    MemoryKind("pinned_host")));
+  ASSERT_OK_AND_ASSIGN(
+      std::shared_ptr<const xla::PjRtLayout> unpinned_layout,
+      client_->GetDefaultPjRtLayout(DType(DType::kS32), {32, 128}, device,
+                                    MemoryKind("unpinned_host")));
+  if (*pinned_layout == *unpinned_layout) {
+    GTEST_SKIP()
+        << "pinned_host and unpinned_host share the same default layout";
+  }
+
+  ASSERT_OK_AND_ASSIGN(
+      const xla::Literal literal,
+      test_util::CreateIotaLiteral(xla::PrimitiveType::S32, {32, 128}));
+  const ShardingRef sharding =
+      SingleDeviceSharding::Create(device, MemoryKind("pinned_host"));
+  ASSERT_OK_AND_ASSIGN(ArrayRef array, test_util::MakeArrayFromLiteral(
+                                           client_.get(), literal, sharding));
+
+  const IndexDomain domain(Index({0, 0}), Shape({16, 128}));
+  EXPECT_THAT(client_->CopyArraySlices(absl::MakeSpan(&array, 1),
+                                       absl::MakeSpan(&domain, 1),
+                                       MemoryKind("unpinned_host")),
+              AnyOf(StatusIs(absl::StatusCode::kInvalidArgument),
+                    StatusIs(absl::StatusCode::kUnimplemented)));
+}
+
 TEST_F(ArraySliceTest, CopySliceBatchMultipleArrays) {
   ASSERT_OK_AND_ASSIGN(
       const xla::Literal literal0,
@@ -324,7 +544,8 @@ TEST_F(ArraySliceTest, CopySliceBatchMultipleArrays) {
 
   ASSERT_OK_AND_ASSIGN(std::vector<xla::ifrt::ArrayRef> sliced,
                        client_->CopyArraySlices(absl::MakeSpan(arrays),
-                                                absl::MakeSpan(index_domains)));
+                                                absl::MakeSpan(index_domains),
+                                                /*memory_kind=*/std::nullopt));
   ASSERT_EQ(sliced.size(), 2);
 
   const xla::Literal expected0 = literal0.Slice({8, 0}, {16, 128});
@@ -355,7 +576,8 @@ TEST_F(ArraySliceTest, CopySliceInvalidArguments) {
         IndexDomain(Shape({16, 128})),
     };
     EXPECT_THAT(client_->CopyArraySlices(absl::MakeSpan(&array, 1),
-                                         absl::MakeSpan(domains)),
+                                         absl::MakeSpan(domains),
+                                         /*memory_kind=*/std::nullopt),
                 StatusIs(absl::StatusCode::kInvalidArgument));
   }
 
@@ -363,7 +585,8 @@ TEST_F(ArraySliceTest, CopySliceInvalidArguments) {
   {
     IndexDomain domain(Shape({16}));
     EXPECT_THAT(client_->CopyArraySlices(absl::MakeSpan(&array, 1),
-                                         absl::MakeSpan(&domain, 1)),
+                                         absl::MakeSpan(&domain, 1),
+                                         /*memory_kind=*/std::nullopt),
                 StatusIs(absl::StatusCode::kInvalidArgument));
   }
 
@@ -371,7 +594,8 @@ TEST_F(ArraySliceTest, CopySliceInvalidArguments) {
   {
     IndexDomain domain(Index({24, 0}), Shape({16, 128}));
     EXPECT_THAT(client_->CopyArraySlices(absl::MakeSpan(&array, 1),
-                                         absl::MakeSpan(&domain, 1)),
+                                         absl::MakeSpan(&domain, 1),
+                                         /*memory_kind=*/std::nullopt),
                 StatusIs(absl::StatusCode::kInvalidArgument));
   }
 
@@ -407,7 +631,8 @@ TEST_F(ArraySliceTest, CopySliceInvalidArguments) {
 
       IndexDomain disjoint_domain(Index({16, 0}), Shape({16, 256}));
       EXPECT_THAT(client_->CopyArraySlices(absl::MakeSpan(&disjoint_array, 1),
-                                           absl::MakeSpan(&disjoint_domain, 1)),
+                                           absl::MakeSpan(&disjoint_domain, 1),
+                                           /*memory_kind=*/std::nullopt),
                   StatusIs(absl::StatusCode::kInvalidArgument));
     }
 
@@ -430,7 +655,8 @@ TEST_F(ArraySliceTest, CopySliceInvalidArguments) {
 
       IndexDomain domain(Index({8, 0}), Shape({32, 128}));
       EXPECT_THAT(client_->CopyArraySlices(absl::MakeSpan(&array, 1),
-                                           absl::MakeSpan(&domain, 1)),
+                                           absl::MakeSpan(&domain, 1),
+                                           /*memory_kind=*/std::nullopt),
                   StatusIs(absl::StatusCode::kInvalidArgument));
     }
   }
@@ -661,11 +887,13 @@ TEST_F(ArraySliceTest, CopySliceAfterPoisonedInputSucceedsForHealthyArray) {
 
   ASSERT_OK_AND_ASSIGN(std::vector<xla::ifrt::ArrayRef> sliced_poisoned,
                        client_->CopyArraySlices(absl::MakeSpan(poisoned_arrays),
-                                                absl::MakeSpan(&domain, 1)));
+                                                absl::MakeSpan(&domain, 1),
+                                                /*memory_kind=*/std::nullopt));
   ASSERT_OK_AND_ASSIGN(
       std::vector<xla::ifrt::ArrayRef> sliced_healthy,
       client_->CopyArraySlices(absl::MakeSpan(&healthy_array, 1),
-                               absl::MakeSpan(&domain, 1)));
+                               absl::MakeSpan(&domain, 1),
+                               /*memory_kind=*/std::nullopt));
 
   EXPECT_THAT(sliced_poisoned[0]->GetReadyFuture().Await(),
               StatusIs(absl::StatusCode::kInternal));

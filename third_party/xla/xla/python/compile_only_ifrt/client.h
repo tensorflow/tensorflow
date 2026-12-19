@@ -289,7 +289,8 @@ class CompileOnlyIfRtClient final
 
   absl::StatusOr<std::vector<xla::ifrt::ArrayRef>> CopyArraySlices(
       absl::Span<const xla::ifrt::ArrayRef> arrays,
-      absl::Span<const xla::ifrt::IndexDomain> index_domains) override {
+      absl::Span<const xla::ifrt::IndexDomain> index_domains,
+      std::optional<xla::ifrt::MemoryKind> memory_kind) override {
     return Unimplemented(
         "CopyArraySlices not available with compile-only client.");
   }

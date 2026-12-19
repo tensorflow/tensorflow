@@ -201,8 +201,9 @@ MockClient::MockClient(std::unique_ptr<xla::ifrt::Client> delegated)
       });
   ON_CALL(*this, CopyArraySlices)
       .WillByDefault([this](absl::Span<const ArrayRef> arrays,
-                            absl::Span<const IndexDomain> index_domains) {
-        return delegated_->CopyArraySlices(arrays, index_domains);
+                            absl::Span<const IndexDomain> index_domains,
+                            std::optional<MemoryKind> memory_kind) {
+        return delegated_->CopyArraySlices(arrays, index_domains, memory_kind);
       });
   ON_CALL(*this, UpdateArraySlices)
       .WillByDefault([this](absl::Span<ArrayRef> arrays,

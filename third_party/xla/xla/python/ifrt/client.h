@@ -387,21 +387,29 @@ class Client : public RTTIExtends<Client, RTTIRoot> {
   // For each `i`, `index_domains[i]` must be within the bounds of
   // `arrays[i]->shape()` and intersect with at least one shard of `arrays[i]`,
   // and all intersecting shards must have the same sliced shard shape. The
-  // output array has the same dtype, memory kind, and layout as `arrays[i]`,
-  // shape `index_domains[i].shape()`, and a sharding formed by the shards of
-  // `arrays[i]` that intersect with `index_domains[i]` (with non-intersecting
-  // shards omitted).
+  // output array has the same dtype and layout as `arrays[i]`, shape
+  // `index_domains[i].shape()`, memory kind `*memory_kind` if specified or
+  // `arrays[i]->sharding().memory_kind()` otherwise, and a sharding formed by
+  // the shards of `arrays[i]` that intersect with `index_domains[i]` (with
+  // non-intersecting shards omitted). If `memory_kind` is specified,
+  // `arrays[i]`'s layout must be valid for `*memory_kind`. Implementations may
+  // fail with `UNIMPLEMENTED` (synchronously or via the returned array's ready
+  // future) for unsupported memory-kind combinations.
   virtual absl::StatusOr<std::vector<ArrayRef>> CopyArraySlices(
       absl::Span<const ArrayRef> arrays,
-      absl::Span<const IndexDomain> index_domains) = 0;
+      absl::Span<const IndexDomain> index_domains,
+      std::optional<MemoryKind> memory_kind) = 0;
 
   // Updates a slice of each array in `arrays` with the corresponding array in
   // `slices` at the specified `origin` in `origins`.
   //
   // For each `i`, the slice region `IndexDomain(origins[i],
   // slices[i]->shape())` must be within the bounds of `arrays[i]->shape()`, and
-  // `slices[i]` must have the same dtype, memory kind, layout, and sharding on
-  // the slice region as a slice copied from `arrays[i]` at that region.
+  // `slices[i]` must have the same dtype, layout, and sharding on the slice
+  // region (except possibly memory kind) as a slice copied from `arrays[i]` at
+  // that region. Implementations may fail with `UNIMPLEMENTED` (synchronously
+  // or via the returned array's ready future) for unsupported memory-kind
+  // combinations.
   //
   // `arrays` are updated in place and the original arrays in `arrays` are
   // deleted (equivalent to `ArrayCopySemantics::kDonateInput`). `slices` are

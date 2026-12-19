@@ -273,7 +273,8 @@ class PjRtClient final : public RTTIExtends<PjRtClient, PjRtCompatibleClient> {
 
   absl::StatusOr<std::vector<xla::ifrt::ArrayRef>> CopyArraySlices(
       absl::Span<const ArrayRef> arrays,
-      absl::Span<const IndexDomain> index_domains) override;
+      absl::Span<const IndexDomain> index_domains,
+      std::optional<MemoryKind> memory_kind) override;
 
   absl::StatusOr<std::vector<xla::ifrt::ArrayRef>> UpdateArraySlices(
       absl::Span<ArrayRef> arrays, absl::Span<const ArrayRef> slices,

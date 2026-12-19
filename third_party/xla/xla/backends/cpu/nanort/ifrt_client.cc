@@ -1614,7 +1614,8 @@ absl::StatusOr<std::vector<xla::ifrt::ArrayRef>> NanoIfrtClient::ReshardArrays(
 absl::StatusOr<std::vector<xla::ifrt::ArrayRef>>
 NanoIfrtClient::CopyArraySlices(
     absl::Span<const xla::ifrt::ArrayRef> arrays,
-    absl::Span<const xla::ifrt::IndexDomain> index_domains) {
+    absl::Span<const xla::ifrt::IndexDomain> index_domains,
+    std::optional<xla::ifrt::MemoryKind> memory_kind) {
   return absl::UnimplementedError("CopyArraySlices is not implemented.");
 }
 

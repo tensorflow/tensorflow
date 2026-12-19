@@ -191,7 +191,8 @@ class NanoIfrtClient
 
   absl::StatusOr<std::vector<xla::ifrt::ArrayRef>> CopyArraySlices(
       absl::Span<const xla::ifrt::ArrayRef> arrays,
-      absl::Span<const xla::ifrt::IndexDomain> index_domains) override;
+      absl::Span<const xla::ifrt::IndexDomain> index_domains,
+      std::optional<xla::ifrt::MemoryKind> memory_kind) override;
 
   absl::StatusOr<std::vector<xla::ifrt::ArrayRef>> UpdateArraySlices(
       absl::Span<xla::ifrt::ArrayRef> arrays,

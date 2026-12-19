@@ -2064,7 +2064,8 @@ absl::StatusOr<std::vector<xla::ifrt::ArrayRef>> PjRtClient::ReshardArrays(
 
 absl::StatusOr<std::vector<xla::ifrt::ArrayRef>> PjRtClient::CopyArraySlices(
     absl::Span<const ArrayRef> arrays,
-    absl::Span<const IndexDomain> index_domains) {
+    absl::Span<const IndexDomain> index_domains,
+    std::optional<MemoryKind> memory_kind) {
   return Unimplemented("CopyArraySlices not available with pjrt-ifrt client.");
 }
 
