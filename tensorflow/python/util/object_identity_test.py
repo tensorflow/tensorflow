@@ -96,6 +96,37 @@ class ObjectIdentitySetTest(test.TestCase):
     set1.clear()
     self.assertLen(set1, 0)
 
+  def testIntersection(self):
+    a = object()
+    b = object()
+    c = object()
+    set1 = object_identity.ObjectIdentitySet([a, b])
+    set2 = object_identity.ObjectIdentitySet([b, c])
+    inter = set1.intersection(set2)
+    self.assertIsInstance(inter, object_identity.ObjectIdentitySet)
+    self.assertIn(b, inter)
+    self.assertNotIn(a, inter)
+    self.assertNotIn(c, inter)
+    self.assertEqual(list(inter), [b])
+
+  def testSubsetSuperset(self):
+    a = object()
+    b = object()
+    c = object()
+    sub = object_identity.ObjectIdentitySet([a])
+    sup = object_identity.ObjectIdentitySet([a, b])
+    other = object_identity.ObjectIdentitySet([b, c])
+    self.assertLessEqual(sub, sup)
+    self.assertGreaterEqual(sup, sub)
+    self.assertFalse(sup <= sub)
+    self.assertFalse(sub <= other)
+    # Test comparisons with standard Python sets
+    self.assertLessEqual(sub, set([a, b]))
+    self.assertGreaterEqual(sup, set([a]))
+    self.assertFalse(sup <= set([a]))
+    self.assertLessEqual(set([a]), sup)
+    self.assertGreaterEqual(set([a, b]), sub)
+
 
 if __name__ == '__main__':
   test.main()

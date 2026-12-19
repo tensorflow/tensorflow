@@ -183,17 +183,17 @@ class ObjectIdentitySet(collections_abc.MutableSet):
     self._storage = set(self._wrap_key(obj) for obj in list(*args))
 
   def __le__(self, other: Set[Any]) -> bool:
-    if not isinstance(other, Set):
+    if not isinstance(other, collections_abc.Set):
       return NotImplemented
     if len(self) > len(other):
       return False
-    for item in self._storage:
+    for item in self:
       if item not in other:
         return False
     return True
 
   def __ge__(self, other: Set[Any]) -> bool:
-    if not isinstance(other, Set):
+    if not isinstance(other, collections_abc.Set):
       return NotImplemented
     if len(self) < len(other):
       return False
@@ -227,7 +227,8 @@ class ObjectIdentitySet(collections_abc.MutableSet):
     self._storage.clear()
 
   def intersection(self, items):
-    return self._storage.intersection([self._wrap_key(item) for item in items])
+    return ObjectIdentitySet._from_storage(
+        self._storage.intersection([self._wrap_key(item) for item in items]))
 
   def difference(self, items):
     return ObjectIdentitySet._from_storage(
