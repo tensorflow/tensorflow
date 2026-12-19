@@ -20,12 +20,11 @@ This is currently under development and the API is subject to change.
 import collections
 import contextlib
 import os
+import queue
 import re
 import threading
 import time
 import weakref
-
-from six.moves import queue
 
 from tensorflow.python.distribute.coordinator import coordinator_context
 from tensorflow.python.distribute.coordinator import metric_utils

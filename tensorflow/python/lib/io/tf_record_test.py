@@ -20,8 +20,6 @@ import random
 import string
 import zlib
 
-import six
-
 from tensorflow.python.framework import errors_impl
 from tensorflow.python.lib.io import tf_record
 from tensorflow.python.platform import test
@@ -359,7 +357,7 @@ class TFRecordWriterZlibTest(TFCompressionTestCase):
     output = b""
     for c in buff:
       if isinstance(c, int):
-        c = six.int2byte(c)
+        c = bytes([c])
       output += compressor.compress(c)
       output += compressor.flush(zlib.Z_FULL_FLUSH)
 
