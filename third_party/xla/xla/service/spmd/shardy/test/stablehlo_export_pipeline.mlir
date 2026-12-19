@@ -1131,3 +1131,64 @@ func.func @reshard_open_replicated_not_erased(
   return %1 : tensor<8x8xf32>
 }
 
+// -----
+
+sdy.mesh @mesh_5 = <["i"=2, "j"=2]>
+sdy.mesh @size_one_mesh = <["data"=1]>
+sdy.mesh @size_one_multi_axis_mesh = <["replica"=1, "data"=1]>
+
+// CHECK-NOT: sdy.mesh
+
+// CHECK-LABEL: func @size_one_mesh_in_partially_manual_computation(
+// CHECK-V2-SAME: %arg0: tensor<4x4xf32> {mhlo.sharding = "{devices=[2,1,2]<=[4] last_tile_dim_replicate}"})
+// CHECK-V2-SAME: -> (tensor<4x4xf32> {mhlo.sharding = "{devices=[2,1,2]<=[4] last_tile_dim_replicate}"}) {
+// CHECK-V3-SAME: %arg0: tensor<4x4xf32> {mhlo.sharding = "{mesh['i'=2,'j'=2], [{'i'}, {}]}"})
+// CHECK-V3-SAME: -> (tensor<4x4xf32> {mhlo.sharding = "{mesh['i'=2,'j'=2], [{'i'}, {}]}"}) {
+func.func @size_one_mesh_in_partially_manual_computation(
+    %arg0: tensor<4x4xf32> {sdy.sharding = #sdy.sharding<@mesh_5, [{"i"}, {}]>})
+    -> (tensor<4x4xf32> {sdy.sharding = #sdy.sharding<@mesh_5, [{"i"}, {}]>}) {
+  // CHECK-V2-NEXT: %[[COPY_0:.*]] = mhlo.copy %arg0 {mhlo.sharding = "{devices=[2,1,2]<=[4] last_tile_dim_replicate}"} : tensor<4x4xf32>
+  // CHECK-V2-NEXT: %[[FULL_TO_SHARD:.*]] = stablehlo.custom_call @SPMDFullToShardShape(%[[COPY_0]]) {mhlo.sharding = "{devices=[1,1,2,2]<=[4] last_tile_dims={manual, replicated}}"} : (tensor<4x4xf32>) -> tensor<2x4xf32>
+  // CHECK-V2-NEXT: %[[CALL:.*]] = call @xla.sdy.inlinable_manual_computation_body(%[[FULL_TO_SHARD]]) {mhlo.sharding = "{devices=[1,1,2,2]<=[4] last_tile_dims={manual, replicated}}"} : (tensor<2x4xf32>) -> tensor<2x4xf32>
+  // CHECK-V2-NEXT: %[[COPY_1:.*]] = mhlo.copy %[[CALL]] {mhlo.sharding = "{devices=[1,1,2,2]<=[4] last_tile_dims={manual, replicated}}"} : tensor<2x4xf32>
+  // CHECK-V2-NEXT: %[[SHARD_TO_FULL:.*]] = stablehlo.custom_call @SPMDShardToFullShape(%[[COPY_1]]) {mhlo.sharding = "{devices=[2,1,2]<=[4] last_tile_dim_replicate}"} : (tensor<2x4xf32>) -> tensor<4x4xf32>
+  // CHECK-V3-NEXT: %[[COPY_0:.*]] = mhlo.copy %arg0 {mhlo.sharding = "{mesh['i'=2,'j'=2], [{'i'}, {}]}"} : tensor<4x4xf32>
+  // CHECK-V3-NEXT: %[[FULL_TO_SHARD:.*]] = stablehlo.custom_call @SPMDFullToShardShape(%[[COPY_0]]) {mhlo.sharding = "{mesh['i'=2,'j'=2], [{}, {}], manual={'i'}}"} : (tensor<4x4xf32>) -> tensor<2x4xf32>
+  // CHECK-V3-NEXT: %[[CALL:.*]] = call @xla.sdy.inlinable_manual_computation_body(%[[FULL_TO_SHARD]]) {mhlo.sharding = "{mesh['i'=2,'j'=2], [{}, {}], manual={'i'}}"} : (tensor<2x4xf32>) -> tensor<2x4xf32>
+  // CHECK-V3-NEXT: %[[COPY_1:.*]] = mhlo.copy %[[CALL]] {mhlo.sharding = "{mesh['i'=2,'j'=2], [{}, {}], manual={'i'}}"} : tensor<2x4xf32>
+  // CHECK-V3-NEXT: %[[SHARD_TO_FULL:.*]] = stablehlo.custom_call @SPMDShardToFullShape(%[[COPY_1]]) {mhlo.sharding = "{mesh['i'=2,'j'=2], [{'i'}, {}]}"} : (tensor<2x4xf32>) -> tensor<4x4xf32>
+  // CHECK-NEXT: return %[[SHARD_TO_FULL]] : tensor<4x4xf32>
+  %0 = sdy.manual_computation(%arg0) in_shardings=[<@mesh_5, [{"i"}, {}]>] out_shardings=[<@mesh_5, [{"i"}, {}]>] manual_axes={"i"} (%arg1: tensor<2x4xf32>) {
+    %1 = func.call @size_one_mesh_callee(%arg1) {sdy.sharding = #sdy.sharding_per_value<[<@size_one_multi_axis_mesh, [{"data"}, {}]>]>} : (tensor<2x4xf32>) -> tensor<2x4xf32>
+    sdy.return %1 : tensor<2x4xf32>
+  } : (tensor<4x4xf32>) -> tensor<4x4xf32>
+  return %0 : tensor<4x4xf32>
+}
+
+// CHECK-LABEL: func private @size_one_mesh_callee(
+// CHECK-V2-SAME: %arg0: tensor<2x4xf32> {mhlo.sharding = "{devices=[1,1,2,2]<=[4] last_tile_dims={manual, replicated}}"})
+// CHECK-V2-SAME: -> (tensor<2x4xf32> {mhlo.sharding = "{devices=[1,1,2,2]<=[4] last_tile_dims={manual, replicated}}"}) {
+// CHECK-V3-SAME: %arg0: tensor<2x4xf32> {mhlo.sharding = "{mesh['i'=2,'j'=2], [{}, {}], manual={'i'}}"})
+// CHECK-V3-SAME: -> (tensor<2x4xf32> {mhlo.sharding = "{mesh['i'=2,'j'=2], [{}, {}], manual={'i'}}"}) {
+// CHECK-V2-NEXT: %[[ADD:.*]] = stablehlo.add %arg0, %arg0 {mhlo.sharding = "{devices=[1,1,2,2]<=[4] last_tile_dims={manual, replicated}}"} : tensor<2x4xf32>
+// CHECK-V2-NEXT: %[[MUL:.*]] = stablehlo.multiply %[[ADD]], %[[ADD]] {mhlo.sharding = "{devices=[1,1,2,2]<=[4] last_tile_dims={manual, replicated}}"} : tensor<2x4xf32>
+// CHECK-V3-NEXT: %[[ADD:.*]] = stablehlo.add %arg0, %arg0 {mhlo.sharding = "{mesh['i'=2,'j'=2], [{}, {}], manual={'i'}}"} : tensor<2x4xf32>
+// CHECK-V3-NEXT: %[[MUL:.*]] = stablehlo.multiply %[[ADD]], %[[ADD]] {mhlo.sharding = "{mesh['i'=2,'j'=2], [{}, {}], manual={'i'}}"} : tensor<2x4xf32>
+// CHECK-NEXT: return %[[MUL]] : tensor<2x4xf32>
+func.func private @size_one_mesh_callee(
+    %arg0: tensor<2x4xf32> {sdy.sharding = #sdy.sharding<@size_one_multi_axis_mesh, [{"data"}, {}]>})
+    -> (tensor<2x4xf32> {sdy.sharding = #sdy.sharding<@size_one_mesh, [{"data"}, {}]>}) {
+  %0 = stablehlo.add %arg0, %arg0 {sdy.sharding = #sdy.sharding_per_value<[<@size_one_mesh, [{"data"}, {}]>]>} : tensor<2x4xf32>
+  %1 = stablehlo.multiply %0, %0 {sdy.sharding = #sdy.sharding_per_value<[<@size_one_multi_axis_mesh, [{"replica"}, {"data"}]>]>} : tensor<2x4xf32>
+  return %1 : tensor<2x4xf32>
+}
+
+// CHECK-LABEL: func private @xla.sdy.inlinable_manual_computation_body(
+// CHECK-V2-SAME: %arg0: tensor<2x4xf32> {mhlo.sharding = "{devices=[1,1,2,2]<=[4] last_tile_dims={manual, replicated}}"})
+// CHECK-V2-SAME: -> (tensor<2x4xf32> {mhlo.sharding = "{devices=[1,1,2,2]<=[4] last_tile_dims={manual, replicated}}"}) {
+// CHECK-V3-SAME: %arg0: tensor<2x4xf32> {mhlo.sharding = "{mesh['i'=2,'j'=2], [{}, {}], manual={'i'}}"})
+// CHECK-V3-SAME: -> (tensor<2x4xf32> {mhlo.sharding = "{mesh['i'=2,'j'=2], [{}, {}], manual={'i'}}"}) {
+// CHECK-V2-NEXT: %[[CALL:.*]] = call @size_one_mesh_callee(%arg0) {mhlo.sharding = "{devices=[1,1,2,2]<=[4] last_tile_dims={manual, replicated}}"} : (tensor<2x4xf32>) -> tensor<2x4xf32>
+// CHECK-V3-NEXT: %[[CALL:.*]] = call @size_one_mesh_callee(%arg0) {mhlo.sharding = "{mesh['i'=2,'j'=2], [{}, {}], manual={'i'}}"} : (tensor<2x4xf32>) -> tensor<2x4xf32>
+// CHECK-NEXT: return %[[CALL]] : tensor<2x4xf32>
+

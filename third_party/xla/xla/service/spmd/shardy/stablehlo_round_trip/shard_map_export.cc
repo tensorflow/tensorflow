@@ -185,15 +185,34 @@ void setFullyClosedShardingsIfMissing(Operation* op, Attribute meshOrRef) {
   }
 }
 
-void setOpManualAxes(Operation* op, ManualAxesAttr manualAxes,
-                     Attribute meshOrRef) {
+// Returns true if `sharding` is missing or uses a different mesh, verifying
+// that any other mesh has size 1 (including empty and single-device meshes).
+bool shouldReplaceWithManualMesh(TensorShardingAttr sharding,
+                                 Attribute meshOrRef,
+                                 const mlir::SymbolTable& symbolTable) {
   // TODO(b/415378067). Polish how we handle shardings with different meshes.
+  if (!sharding) {
+    return true;
+  }
+  if (sharding.getMeshOrRef() == meshOrRef) {
+    return false;
+  }
+  MeshAttr otherMesh = sharding.getMesh(symbolTable);
+  CHECK(otherMesh);
+  if (otherMesh == sdy::getMeshOrLookup(symbolTable, meshOrRef)) {
+    return false;
+  }
+  CHECK_EQ(otherMesh.getTotalSize(), 1);
+  return true;
+}
+
+void setOpManualAxes(Operation* op, ManualAxesAttr manualAxes,
+                     Attribute meshOrRef,
+                     const mlir::SymbolTable& symbolTable) {
   bool hasOtherMesh = false;
   for (TensorShardingAttr opSharding : sdy::getShardings(op)) {
-    if (opSharding.getMeshOrRef() != meshOrRef) {
+    if (shouldReplaceWithManualMesh(opSharding, meshOrRef, symbolTable)) {
       hasOtherMesh = true;
-      MeshAttr otherMesh = opSharding.getMesh(op);
-      CHECK(otherMesh.getAxes().empty() || otherMesh.isSingleDevice());
     }
   }
   if (hasOtherMesh) {
@@ -225,7 +244,7 @@ mlir::WalkResult setManualAxes(
     return mlir::WalkResult::skip();
   }
   if (!mlir::isa<FuncOp, mlir::func::ReturnOp>(op)) {
-    setOpManualAxes(op, manualAxes, meshOrRef);
+    setOpManualAxes(op, manualAxes, meshOrRef, symbolTable);
   }
   if (CallOp callOp = mlir::dyn_cast<CallOp>(op)) {
     FuncOp funcOp = symbolTable.lookup<FuncOp>(callOp.getCallee());
@@ -243,7 +262,9 @@ void setFuncManualAxesRecursively(
   auto setDefaultShardingAndManualAxes = [&](ArrayRef<mlir::Type> types) {
     return [&, types](mlir::NamedAttrList& attrs, int64_t index) {
       bool changed = false;
-      if (!attrs.get(kShardingAttr)) {
+      auto sharding =
+          mlir::dyn_cast_or_null<TensorShardingAttr>(attrs.get(kShardingAttr));
+      if (shouldReplaceWithManualMesh(sharding, meshOrRef, symbolTable)) {
         attrs.set(kShardingAttr,
                   TensorShardingAttr::getFullyReplicated(
                       funcOp->getContext(),
