@@ -16,6 +16,7 @@ limitations under the License.
 #include "tensorflow/core/util/tensor_bundle/tensor_bundle.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
@@ -33,9 +34,21 @@ limitations under the License.
 #undef DeleteFile
 #endif  // _WIN32
 
+#include "absl/base/thread_annotations.h"
 #include "absl/status/status.h"
+#include "absl/strings/match.h"
+#include "absl/strings/str_cat.h"
+#include "absl/strings/string_view.h"
+#include "absl/synchronization/mutex.h"
+#include "absl/types/span.h"
+#include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/errors.h"
+#include "xla/tsl/platform/file_system.h"
+#include "xla/tsl/platform/ram_file_system.h"
 #include "tensorflow/core/framework/tensor.pb.h"
+#include "tensorflow/core/framework/tensor_shape.h"
+#include "tensorflow/core/framework/tensor_shape.pb.h"
+#include "tensorflow/core/framework/tensor_slice.h"
 #include "tensorflow/core/framework/tensor_testutil.h"
 #include "tensorflow/core/framework/tensor_util.h"
 #include "tensorflow/core/framework/types.pb.h"
@@ -44,11 +57,15 @@ limitations under the License.
 #include "tensorflow/core/framework/versions.pb.h"
 #include "tensorflow/core/lib/core/status_test_util.h"
 #include "tensorflow/core/lib/core/threadpool.h"
+#include "tensorflow/core/lib/io/iterator.h"
 #include "tensorflow/core/lib/io/path.h"
+#include "tensorflow/core/lib/io/table.h"
 #include "tensorflow/core/lib/io/table_builder.h"
+#include "tensorflow/core/lib/io/table_options.h"
 #include "tensorflow/core/lib/strings/str_util.h"
 #include "tensorflow/core/lib/strings/strcat.h"
 #include "tensorflow/core/platform/env.h"
+#include "tensorflow/core/platform/file_system.h"
 #include "tensorflow/core/platform/test.h"
 #include "tensorflow/core/platform/test_benchmark.h"
 #include "tensorflow/core/platform/tstring.h"
@@ -2327,6 +2344,665 @@ TEST(TensorBundleTest, LargeVariableLoadingTest) {
     Expect<float>(&reader, "foo_002", Constant_100x100<float>(2));
     Expect<float>(&reader, "foo_003", Constant_100x100<float>(3));
   }
+}
+
+namespace {
+
+struct RecordedRead {
+  uint64_t offset;
+  size_t size;
+};
+
+enum class ReadInterceptionMode {
+  kPassThrough,
+  kReturnError,
+  kReturnShortOk,
+};
+
+class InterceptingRandomAccessFile : public RandomAccessFile {
+ public:
+  using RandomAccessFile::Read;
+
+  InterceptingRandomAccessFile(std::unique_ptr<RandomAccessFile> underlying,
+                               uint64_t min_fail_offset,
+                               ReadInterceptionMode mode,
+                               absl::Status error_status, absl::Mutex* mu,
+                               std::vector<RecordedRead>* reads)
+      : underlying_(std::move(underlying)),
+        min_fail_offset_(min_fail_offset),
+        mode_(mode),
+        error_status_(std::move(error_status)),
+        mu_(mu),
+        reads_(reads) {}
+
+  absl::Status Read(uint64_t offset, absl::string_view& result,
+                    absl::Span<char> scratch) const override {
+    {
+      absl::MutexLock lock(*mu_);
+      reads_->push_back({offset, scratch.size()});
+    }
+    if (offset >= min_fail_offset_) {
+      if (mode_ == ReadInterceptionMode::kReturnError) {
+        result = absl::string_view();
+        return error_status_;
+      }
+      if (mode_ == ReadInterceptionMode::kReturnShortOk) {
+        // Keep data() non-null for InputBuffer::FillBuffer's memmove while
+        // avoiding bugprone-string-constructor on the two-argument ("", 0)
+        // form.
+        result = "";
+        return absl::OkStatus();
+      }
+    }
+    return underlying_->Read(offset, result, scratch);
+  }
+
+ private:
+  std::unique_ptr<RandomAccessFile> underlying_;
+  uint64_t min_fail_offset_;
+  ReadInterceptionMode mode_;
+  absl::Status error_status_;
+  absl::Mutex* mu_;
+  std::vector<RecordedRead>* reads_;
+};
+
+class InterceptingRamFileSystem : public tsl::RamFileSystem {
+ public:
+  void InterceptPath(std::string fname, uint64_t min_fail_offset = 0,
+                     absl::Status error_status = absl::OkStatus()) {
+    absl::MutexLock lock(mu_);
+    intercept_path_ = std::move(fname);
+    min_fail_offset_ = min_fail_offset;
+    mode_ = error_status.ok() ? ReadInterceptionMode::kPassThrough
+                              : ReadInterceptionMode::kReturnError;
+    error_status_ = std::move(error_status);
+    reads_.clear();
+  }
+
+  void InterceptPathWithShortOkRead(std::string fname,
+                                    uint64_t min_fail_offset = 0) {
+    absl::MutexLock lock(mu_);
+    intercept_path_ = std::move(fname);
+    min_fail_offset_ = min_fail_offset;
+    mode_ = ReadInterceptionMode::kReturnShortOk;
+    error_status_ = absl::OkStatus();
+    reads_.clear();
+  }
+
+  std::vector<RecordedRead> TakeReads() {
+    absl::MutexLock lock(mu_);
+    std::vector<RecordedRead> out;
+    out.swap(reads_);
+    return out;
+  }
+
+  absl::Status NewRandomAccessFile(
+      const std::string& fname,
+      std::unique_ptr<RandomAccessFile>* result) override {
+    std::unique_ptr<RandomAccessFile> file;
+    TF_RETURN_IF_ERROR(tsl::RamFileSystem::NewRandomAccessFile(fname, &file));
+    absl::MutexLock lock(mu_);
+    if (!intercept_path_.empty() && fname == intercept_path_) {
+      *result = std::make_unique<InterceptingRandomAccessFile>(
+          std::move(file), min_fail_offset_, mode_, error_status_, &mu_,
+          &reads_);
+    } else {
+      *result = std::move(file);
+    }
+    return absl::OkStatus();
+  }
+
+ private:
+  absl::Mutex mu_;
+  std::string intercept_path_ ABSL_GUARDED_BY(mu_);
+  uint64_t min_fail_offset_ ABSL_GUARDED_BY(mu_) = 0;
+  ReadInterceptionMode mode_ ABSL_GUARDED_BY(mu_) =
+      ReadInterceptionMode::kPassThrough;
+  absl::Status error_status_ ABSL_GUARDED_BY(mu_);
+  std::vector<RecordedRead> reads_ ABSL_GUARDED_BY(mu_);
+};
+
+class SingleFileSystemEnv : public EnvWrapper {
+ public:
+  SingleFileSystemEnv(Env* target, FileSystem* fs)
+      : EnvWrapper(target), fs_(fs) {}
+
+  absl::Status GetFileSystemForFile(absl::string_view fname,
+                                    FileSystem** result) override {
+    *result = fs_;
+    return absl::OkStatus();
+  }
+
+ private:
+  FileSystem* fs_;
+};
+
+// Writes a single-tensor bundle to Env::Default() and copies its index and
+// single data shard into dst_env so tests can intercept RamFileSystem reads.
+absl::Status WriteSingleTensorBundleToEnv(const std::string& name,
+                                          const Tensor& tensor, Env* dst_env,
+                                          const std::string& dst_prefix) {
+  Env* src_env = Env::Default();
+  const std::string src_prefix = Prefix(name);
+  {
+    BundleWriter writer(src_env, src_prefix);
+    TF_RETURN_IF_ERROR(writer.Add("key", tensor));
+    TF_RETURN_IF_ERROR(writer.Finish());
+  }
+  std::string contents;
+  TF_RETURN_IF_ERROR(
+      ReadFileToString(src_env, MetaFilename(src_prefix), &contents));
+  TF_RETURN_IF_ERROR(
+      WriteStringToFile(dst_env, MetaFilename(dst_prefix), contents));
+  TF_RETURN_IF_ERROR(
+      ReadFileToString(src_env, DataFilename(src_prefix, 0, 1), &contents));
+  return WriteStringToFile(dst_env, DataFilename(dst_prefix, 0, 1), contents);
+}
+
+}  // namespace
+
+TEST(TensorBundleTest, MultiThreadedRestoreEmptyAndSmallTensors) {
+  const std::vector<int64_t> sizes = {0,  1,  2,  7,  8,  9, 15,
+                                      16, 17, 24, 55, 56, 57};
+  for (int64_t size : sizes) {
+    Tensor expected(DT_UINT8, TensorShape({size}));
+    auto flat = expected.flat<uint8_t>();
+    for (int64_t j = 0; j < size; ++j) {
+      flat(j) = static_cast<uint8_t>((j * 31 + 7) & 0xff);
+    }
+
+    InterceptingRamFileSystem fs;
+    SingleFileSystemEnv env(Env::Default(), &fs);
+    const std::string name = absl::StrCat("mt_small_", size);
+    const std::string prefix = absl::StrCat("ram://", name);
+    TF_ASSERT_OK(WriteSingleTensorBundleToEnv(name, expected, &env, prefix));
+    fs.InterceptPath(DataFilename(prefix, 0, 1));
+
+    BundleReader reader(&env, prefix,
+                        /*enable_multi_threading_for_testing=*/true);
+    TF_ASSERT_OK(reader.status());
+    Expect<uint8_t>(&reader, "key", expected);
+
+    const std::vector<RecordedRead> reads = fs.TakeReads();
+    if (size == 0) {
+      EXPECT_TRUE(reads.empty());
+    } else {
+      EXPECT_LE(reads.size(), 8u) << "size=" << size;
+      if (size > 1) {
+        EXPECT_GT(reads.size(), 1u) << "size=" << size;
+      }
+    }
+    const size_t total_size = static_cast<size_t>(size);
+    std::vector<int> byte_counts(total_size, 0);
+    for (const RecordedRead& read : reads) {
+      EXPECT_GT(read.size, 0u) << "size=" << size;
+      ASSERT_LE(read.offset, total_size) << "size=" << size;
+      ASSERT_LE(read.size, total_size - read.offset) << "size=" << size;
+      for (size_t k = 0; k < read.size; ++k) {
+        ++byte_counts[read.offset + k];
+      }
+    }
+    EXPECT_EQ(byte_counts, std::vector<int>(total_size, 1)) << "size=" << size;
+  }
+}
+
+TEST(TensorBundleTest, MultiThreadedRestoreTruncatedAndFailedReads) {
+  {
+    Env* env = Env::Default();
+    const std::string prefix = Prefix("mt_truncated_shard");
+    {
+      BundleWriter writer(env, prefix);
+      TF_ASSERT_OK(writer.Add("key", Constant_2x3<float>(2.0f)));
+      TF_ASSERT_OK(writer.Finish());
+    }
+    const std::string datafile = DataFilename(prefix, 0, 1);
+    std::string data;
+    TF_ASSERT_OK(ReadFileToString(env, datafile, &data));
+    ASSERT_FALSE(data.empty());
+    TF_ASSERT_OK(WriteStringToFile(
+        env, datafile, absl::string_view(data).substr(0, data.size() - 1)));
+
+    BundleReader reader(env, prefix,
+                        /*enable_multi_threading_for_testing=*/true);
+    TF_ASSERT_OK(reader.status());
+    Tensor val(DT_FLOAT, TensorShape({2, 3}));
+    const absl::Status status = reader.Lookup("key", &val);
+    EXPECT_TRUE(absl::IsOutOfRange(status)) << status;
+  }
+
+  {
+    InterceptingRamFileSystem fs;
+    SingleFileSystemEnv env(Env::Default(), &fs);
+    const std::string prefix = "ram://mt_failed_read_all";
+    TF_ASSERT_OK(WriteSingleTensorBundleToEnv(
+        "mt_failed_read_all", Constant_2x3<float>(3.0f), &env, prefix));
+    fs.InterceptPath(DataFilename(prefix, 0, 1), /*min_fail_offset=*/0,
+                     absl::DataLossError("injected read error"));
+
+    BundleReader reader(&env, prefix,
+                        /*enable_multi_threading_for_testing=*/true);
+    TF_ASSERT_OK(reader.status());
+    Tensor val(DT_FLOAT, TensorShape({2, 3}));
+    const absl::Status status = reader.Lookup("key", &val);
+    EXPECT_TRUE(absl::IsDataLoss(status)) << status;
+    EXPECT_TRUE(absl::StrContains(status.message(), "injected read error"))
+        << status;
+  }
+
+  {
+    InterceptingRamFileSystem fs;
+    SingleFileSystemEnv env(Env::Default(), &fs);
+    const std::string prefix = "ram://mt_failed_read_later_section";
+    TF_ASSERT_OK(WriteSingleTensorBundleToEnv("mt_failed_read_later_section",
+                                              Constant_2x3<float>(4.0f), &env,
+                                              prefix));
+    fs.InterceptPath(DataFilename(prefix, 0, 1), /*min_fail_offset=*/6,
+                     absl::OutOfRangeError("injected short read"));
+
+    BundleReader reader(&env, prefix,
+                        /*enable_multi_threading_for_testing=*/true);
+    TF_ASSERT_OK(reader.status());
+    Tensor val(DT_FLOAT, TensorShape({2, 3}));
+    const absl::Status status = reader.Lookup("key", &val);
+    EXPECT_TRUE(absl::IsOutOfRange(status)) << status;
+    EXPECT_TRUE(absl::StrContains(status.message(), "injected short read"))
+        << status;
+  }
+
+  {
+    InterceptingRamFileSystem fs;
+    SingleFileSystemEnv env(Env::Default(), &fs);
+    const std::string prefix = "ram://mt_short_ok_read";
+    TF_ASSERT_OK(WriteSingleTensorBundleToEnv(
+        "mt_short_ok_read", Constant_2x3<float>(5.0f), &env, prefix));
+    fs.InterceptPathWithShortOkRead(DataFilename(prefix, 0, 1),
+                                    /*min_fail_offset=*/6);
+
+    BundleReader reader(&env, prefix,
+                        /*enable_multi_threading_for_testing=*/true);
+    TF_ASSERT_OK(reader.status());
+    Tensor val(DT_FLOAT, TensorShape({2, 3}));
+    const absl::Status status = reader.Lookup("key", &val);
+    EXPECT_TRUE(absl::IsDataLoss(status)) << status;
+    EXPECT_TRUE(absl::StrContains(status.message(), "Read 0 bytes instead of"))
+        << status;
+
+    Tensor empty_val;
+    const absl::Status empty_status = reader.Lookup("key", &empty_val);
+    EXPECT_TRUE(absl::IsDataLoss(empty_status)) << empty_status;
+    EXPECT_TRUE(
+        absl::StrContains(empty_status.message(), "Read 0 bytes instead of"))
+        << empty_status;
+    EXPECT_EQ(empty_val.NumElements(), 0);
+  }
+}
+
+TEST(TensorBundleTest, DirectReadRejectsShortOkRead) {
+  InterceptingRamFileSystem fs;
+  SingleFileSystemEnv env(Env::Default(), &fs);
+  const std::string prefix = "ram://st_short_ok_read";
+  Tensor large(DT_UINT8, TensorShape({(1 << 20) + 1}));
+  large.flat<uint8_t>().setConstant(7);
+  TF_ASSERT_OK(
+      WriteSingleTensorBundleToEnv("st_short_ok_read", large, &env, prefix));
+  fs.InterceptPathWithShortOkRead(DataFilename(prefix, 0, 1));
+
+  BundleReader reader(&env, prefix);
+  TF_ASSERT_OK(reader.status());
+  Tensor val(DT_UINT8, TensorShape({(1 << 20) + 1}));
+  const absl::Status status = reader.Lookup("key", &val);
+  EXPECT_TRUE(absl::IsDataLoss(status)) << status;
+  EXPECT_TRUE(absl::StrContains(status.message(), "Read 0 bytes instead of"))
+      << status;
+  const std::vector<RecordedRead> reads = fs.TakeReads();
+  ASSERT_EQ(reads.size(), 1u);
+  EXPECT_EQ(reads[0].offset, 0u);
+  EXPECT_EQ(reads[0].size, (size_t{1} << 20) + 1);
+
+  Tensor empty_val;
+  const absl::Status empty_status = reader.Lookup("key", &empty_val);
+  EXPECT_TRUE(absl::IsDataLoss(empty_status)) << empty_status;
+  EXPECT_TRUE(
+      absl::StrContains(empty_status.message(), "Read 0 bytes instead of"))
+      << empty_status;
+  EXPECT_EQ(empty_val.NumElements(), 0);
+}
+
+TEST(TensorBundleTest, BufferedReadRejectsShortOkRead) {
+  InterceptingRamFileSystem fs;
+  SingleFileSystemEnv env(Env::Default(), &fs);
+  const std::string prefix = "ram://buffered_short_ok";
+  Tensor val = Constant_2x3<float>(5.0f);
+  TF_ASSERT_OK(
+      WriteSingleTensorBundleToEnv("buffered_short_ok", val, &env, prefix));
+  fs.InterceptPathWithShortOkRead(DataFilename(prefix, 0, 1));
+
+  BundleReader reader(&env, prefix);
+  TF_ASSERT_OK(reader.status());
+  const absl::Status status = reader.Lookup("key", &val);
+  EXPECT_TRUE(absl::IsDataLoss(status)) << status;
+  EXPECT_TRUE(absl::StrContains(status.message(), "Read 0 bytes instead of"))
+      << status;
+
+  Tensor empty_val;
+  const absl::Status empty_status = reader.Lookup("key", &empty_val);
+  EXPECT_TRUE(absl::IsDataLoss(empty_status)) << empty_status;
+  EXPECT_TRUE(
+      absl::StrContains(empty_status.message(), "Read 0 bytes instead of"))
+      << empty_status;
+  EXPECT_EQ(empty_val.NumElements(), 0);
+}
+
+TEST(TensorBundleTest, MultiThreadedRestoreRejectsInvalidOffset) {
+  struct Case {
+    const char* name;
+    int64_t offset;
+  };
+  const Case cases[] = {
+      {"negative", -1},
+      {"max", (std::numeric_limits<int64_t>::max)()},
+      {"above_limit", (std::numeric_limits<int64_t>::max)() - 23},
+  };
+  for (const Case& c : cases) {
+    SCOPED_TRACE(c.name);
+    const std::string prefix =
+        Prefix(absl::StrCat("mt_invalid_offset_", c.name));
+    {
+      BundleWriter writer(Env::Default(), prefix);
+      TF_ASSERT_OK(writer.Add("key", Constant_2x3<float>(1.0f)));
+      TF_ASSERT_OK(writer.Finish());
+    }
+    TF_ASSERT_OK(RewriteEntry(prefix, "key", [&](BundleEntryProto* entry) {
+      entry->set_offset(c.offset);
+    }));
+
+    BundleReader reader(Env::Default(), prefix,
+                        /*enable_multi_threading_for_testing=*/true);
+    TF_ASSERT_OK(reader.status());
+    Tensor val;
+    const absl::Status status = reader.Lookup("key", &val);
+    EXPECT_TRUE(absl::IsDataLoss(status)) << status;
+    EXPECT_TRUE(absl::StrContains(status.message(), "Invalid offset"))
+        << status;
+    EXPECT_EQ(val.NumElements(), 0);
+  }
+
+  {
+    const std::string name = "mt_max_valid_offset";
+    const std::string prefix = absl::StrCat("ram://", name);
+    InterceptingRamFileSystem fs;
+    SingleFileSystemEnv env(Env::Default(), &fs);
+    TF_ASSERT_OK(WriteSingleTensorBundleToEnv(name, Constant_2x3<float>(1.0f),
+                                              &env, prefix));
+    TF_ASSERT_OK(RewriteEntry(Prefix(name), "key", [](BundleEntryProto* entry) {
+      entry->set_offset((std::numeric_limits<int64_t>::max)() - 24);
+    }));
+    std::string meta;
+    TF_ASSERT_OK(
+        ReadFileToString(Env::Default(), MetaFilename(Prefix(name)), &meta));
+    TF_ASSERT_OK(WriteStringToFile(&env, MetaFilename(prefix), meta));
+    fs.InterceptPath(DataFilename(prefix, 0, 1));
+
+    BundleReader reader(&env, prefix,
+                        /*enable_multi_threading_for_testing=*/true);
+    TF_ASSERT_OK(reader.status());
+    Tensor val;
+    const absl::Status status = reader.Lookup("key", &val);
+    EXPECT_TRUE(absl::IsOutOfRange(status)) << status;
+    EXPECT_FALSE(fs.TakeReads().empty());
+    EXPECT_EQ(val.NumElements(), 0);
+  }
+}
+
+TEST(TensorBundleTest, MergeBundlesPartitionedSlicesSucceeds) {
+  Env* env = Env::Default();
+  const TensorShape full_shape({4, 3});
+  const TensorSlice first_slice = TensorSlice::ParseOrDie("0,2:-");
+  const TensorSlice second_slice = TensorSlice::ParseOrDie("2,2:-");
+  const std::string prefix0 = Prefix("merge_slices_valid_0");
+  const std::string prefix1 = Prefix("merge_slices_valid_1");
+  const std::string merged = Prefix("merge_slices_valid_merged");
+
+  {
+    BundleWriter writer(env, prefix0);
+    TF_ASSERT_OK(writer.AddSlice("part_var", full_shape, first_slice,
+                                 Constant<float>(1.0f, TensorShape({2, 3}))));
+    TF_ASSERT_OK(writer.Finish());
+  }
+  {
+    BundleWriter writer(env, prefix1);
+    TF_ASSERT_OK(writer.AddSlice("part_var", full_shape, second_slice,
+                                 Constant<float>(2.0f, TensorShape({2, 3}))));
+    TF_ASSERT_OK(writer.Finish());
+  }
+
+  TF_ASSERT_OK(MergeBundles(env, {prefix0, prefix1}, merged));
+
+  BundleReader reader(env, merged);
+  TF_ASSERT_OK(reader.status());
+  std::vector<TensorSlice> slices;
+  TF_ASSERT_OK(reader.LookupTensorSlices("part_var", &slices));
+  ASSERT_EQ(slices.size(), 2u);
+  const std::string a = slices[0].DebugString();
+  const std::string b = slices[1].DebugString();
+  const std::string first = first_slice.DebugString();
+  const std::string second = second_slice.DebugString();
+  EXPECT_TRUE((a == first && b == second) || (a == second && b == first));
+
+  Tensor expected(DT_FLOAT, full_shape);
+  auto flat = expected.flat<float>();
+  for (int i = 0; i < 6; ++i) {
+    flat(i) = 1.0f;
+  }
+  for (int i = 6; i < 12; ++i) {
+    flat(i) = 2.0f;
+  }
+  Expect<float>(&reader, "part_var", expected);
+}
+
+TEST(TensorBundleTest, MergeBundlesRejectsInvalidShapes) {
+  Env* env = Env::Default();
+  struct ShapeCase {
+    const char* name;
+    std::function<void(TensorShapeProto*)> populate;
+  };
+  const ShapeCase cases[] = {
+      {"negative_dim",
+       [](TensorShapeProto* shape) {
+         shape->Clear();
+         shape->add_dim()->set_size(-1);
+       }},
+      {"rank_exceeds_limit",
+       [](TensorShapeProto* shape) {
+         shape->Clear();
+         for (int i = 0; i <= TensorShape::MaxDimensions(); ++i) {
+           shape->add_dim()->set_size(1);
+         }
+       }},
+      {"element_count_exceeds_int64",
+       [](TensorShapeProto* shape) {
+         shape->Clear();
+         shape->add_dim()->set_size(int64_t{1} << 40);
+         shape->add_dim()->set_size(int64_t{1} << 40);
+       }},
+      {"zero_dim_with_excessive_product",
+       [](TensorShapeProto* shape) {
+         shape->Clear();
+         shape->add_dim()->set_size(0);
+         shape->add_dim()->set_size(int64_t{1} << 40);
+         shape->add_dim()->set_size(int64_t{1} << 40);
+       }},
+  };
+
+  for (const ShapeCase& c : cases) {
+    SCOPED_TRACE(c.name);
+    const std::string src =
+        Prefix(absl::StrCat("merge_bad_shape_src_", c.name));
+    const std::string dst =
+        Prefix(absl::StrCat("merge_bad_shape_dst_", c.name));
+    {
+      BundleWriter writer(env, src);
+      TF_ASSERT_OK(writer.Add("tensor", Constant_2x3<float>(1.0f)));
+      TF_ASSERT_OK(writer.Finish());
+    }
+    TF_ASSERT_OK(RewriteEntry(src, "tensor", [&](BundleEntryProto* entry) {
+      c.populate(entry->mutable_shape());
+    }));
+
+    const absl::Status status = MergeBundles(env, {src}, dst);
+    EXPECT_TRUE(absl::IsInvalidArgument(status)) << status;
+    EXPECT_TRUE(absl::StrContains(status.message(), "Invalid tensor shape"))
+        << status;
+    EXPECT_FALSE(env->FileExists(MetaFilename(dst)).ok());
+  }
+
+  // Also reject an invalid shape on a duplicate sliced metadata entry without
+  // crashing when comparing against the existing entry.
+  {
+    const TensorShape full_shape({4});
+    const std::string prefix0 = Prefix("merge_bad_sliced_shape_0");
+    const std::string prefix1 = Prefix("merge_bad_sliced_shape_1");
+    const std::string merged = Prefix("merge_bad_sliced_shape_merged");
+    {
+      BundleWriter writer(env, prefix0);
+      TF_ASSERT_OK(writer.AddSlice("part_var", full_shape,
+                                   TensorSlice::ParseOrDie("0,2"),
+                                   test::AsTensor<float>({1.0f, 2.0f})));
+      TF_ASSERT_OK(writer.Finish());
+    }
+    {
+      BundleWriter writer(env, prefix1);
+      TF_ASSERT_OK(writer.AddSlice("part_var", full_shape,
+                                   TensorSlice::ParseOrDie("2,2"),
+                                   test::AsTensor<float>({3.0f, 4.0f})));
+      TF_ASSERT_OK(writer.Finish());
+    }
+    TF_ASSERT_OK(RewriteEntry(prefix1, "part_var", [](BundleEntryProto* entry) {
+      entry->mutable_shape()->Clear();
+      entry->mutable_shape()->add_dim()->set_size(-2);
+    }));
+
+    const absl::Status status = MergeBundles(env, {prefix0, prefix1}, merged);
+    EXPECT_TRUE(absl::IsInvalidArgument(status)) << status;
+    EXPECT_TRUE(absl::StrContains(status.message(), "Invalid tensor shape"))
+        << status;
+    EXPECT_FALSE(env->FileExists(MetaFilename(merged)).ok());
+  }
+}
+
+TEST(TensorBundleTest, MergeBundlesRejectsConflictingSlicedDtype) {
+  Env* env = Env::Default();
+  const TensorShape full_shape({4});
+  const std::string prefix0 = Prefix("merge_conflict_dtype_0");
+  const std::string prefix1 = Prefix("merge_conflict_dtype_1");
+  const std::string merged = Prefix("merge_conflict_dtype_merged");
+
+  {
+    BundleWriter writer(env, prefix0);
+    TF_ASSERT_OK(writer.AddSlice("part_var", full_shape,
+                                 TensorSlice::ParseOrDie("0,2"),
+                                 test::AsTensor<float>({1.0f, 2.0f})));
+    TF_ASSERT_OK(writer.Finish());
+  }
+  {
+    BundleWriter writer(env, prefix1);
+    TF_ASSERT_OK(writer.AddSlice("part_var", full_shape,
+                                 TensorSlice::ParseOrDie("2,2"),
+                                 test::AsTensor<int32_t>({3, 4})));
+    TF_ASSERT_OK(writer.Finish());
+  }
+
+  const absl::Status status = MergeBundles(env, {prefix0, prefix1}, merged);
+  EXPECT_TRUE(absl::IsInvalidArgument(status)) << status;
+  EXPECT_TRUE(absl::StrContains(status.message(), "Conflicting dtype"))
+      << status;
+  EXPECT_FALSE(env->FileExists(MetaFilename(merged)).ok());
+}
+
+TEST(TensorBundleTest, MergeBundlesRejectsConflictingSlicedShape) {
+  Env* env = Env::Default();
+  const std::string prefix0 = Prefix("merge_conflict_shape_0");
+  const std::string prefix1 = Prefix("merge_conflict_shape_1");
+  const std::string merged = Prefix("merge_conflict_shape_merged");
+
+  {
+    BundleWriter writer(env, prefix0);
+    TF_ASSERT_OK(writer.AddSlice("part_var", TensorShape({4}),
+                                 TensorSlice::ParseOrDie("0,2"),
+                                 test::AsTensor<float>({1.0f, 2.0f})));
+    TF_ASSERT_OK(writer.Finish());
+  }
+  {
+    BundleWriter writer(env, prefix1);
+    TF_ASSERT_OK(writer.AddSlice("part_var", TensorShape({6}),
+                                 TensorSlice::ParseOrDie("2,2"),
+                                 test::AsTensor<float>({3.0f, 4.0f})));
+    TF_ASSERT_OK(writer.Finish());
+  }
+
+  const absl::Status status = MergeBundles(env, {prefix0, prefix1}, merged);
+  EXPECT_TRUE(absl::IsInvalidArgument(status)) << status;
+  EXPECT_TRUE(absl::StrContains(status.message(), "Conflicting shape"))
+      << status;
+  EXPECT_FALSE(env->FileExists(MetaFilename(merged)).ok());
+}
+
+TEST(TensorBundleTest, MergeBundlesPropagatesMetadataIteratorError) {
+  Env* env = Env::Default();
+  const std::string src = Prefix("merge_iter_error_src");
+  const std::string dst = Prefix("merge_iter_error_dst");
+  {
+    BundleWriter writer(env, src);
+    TF_ASSERT_OK(writer.Add("a", Constant<float>(1.0f, {1})));
+    TF_ASSERT_OK(writer.Add("b", Constant<float>(2.0f, {1})));
+    TF_ASSERT_OK(writer.Finish());
+  }
+
+  // Rewrite the .index table with explicit block flushes so the header, "a",
+  // and "b" each occupy their own data block, and record the start offset of
+  // the last data block so only that block's checksum fails mid-iteration.
+  const std::string src_meta = MetaFilename(src);
+  const std::string tmp_meta = absl::StrCat(src_meta, ".tmp");
+  uint64_t last_block_offset = 0;
+  {
+    uint64_t file_size = 0;
+    TF_ASSERT_OK(env->GetFileSize(src_meta, &file_size));
+    std::unique_ptr<RandomAccessFile> in_file;
+    TF_ASSERT_OK(env->NewRandomAccessFile(src_meta, &in_file));
+    table::Table* table = nullptr;
+    TF_ASSERT_OK(
+        table::Table::Open(table::Options(), in_file.get(), file_size, &table));
+    std::unique_ptr<table::Table> table_deleter(table);
+    std::unique_ptr<table::Iterator> iter(table->NewIterator());
+
+    std::unique_ptr<WritableFile> out_file;
+    TF_ASSERT_OK(env->NewWritableFile(tmp_meta, &out_file));
+    table::TableBuilder builder(table::Options(), out_file.get());
+    int block_count = 0;
+    for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+      last_block_offset = builder.FileSize();
+      builder.Add(iter->key(), iter->value());
+      builder.Flush();
+      ++block_count;
+    }
+    TF_ASSERT_OK(builder.Finish());
+    TF_ASSERT_OK(out_file->Close());
+    ASSERT_GE(block_count, 3);
+  }
+  TF_ASSERT_OK(env->RenameFile(tmp_meta, src_meta));
+
+  std::string index_bytes;
+  TF_ASSERT_OK(ReadFileToString(env, src_meta, &index_bytes));
+  ASSERT_GT(last_block_offset, 0u);
+  ASSERT_LT(last_block_offset, index_bytes.size());
+  index_bytes[last_block_offset] ^= 0xff;
+  TF_ASSERT_OK(WriteStringToFile(env, src_meta, index_bytes));
+
+  const absl::Status status = MergeBundles(env, {src}, dst);
+  EXPECT_TRUE(absl::IsDataLoss(status)) << status;
+  EXPECT_TRUE(absl::StrContains(status.message(), "checksum")) << status;
+  EXPECT_TRUE(env->FileExists(src_meta).ok());
+  EXPECT_FALSE(env->FileExists(MetaFilename(dst)).ok());
 }
 
 absl::Status CreateFile(Env* env, const std::string& fname) {
