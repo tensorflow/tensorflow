@@ -16,6 +16,8 @@ limitations under the License.
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -53,6 +55,7 @@ limitations under the License.
 #include "tensorflow/core/profiler/lib/traceme.h"
 #include "tensorflow/core/profiler/lib/traceme_encode.h"
 #include "tensorflow/core/protobuf/error_codes.pb.h"
+#include "tensorflow/core/util/env_var.h"
 #include "tsl/platform/context.h"
 #include "tsl/platform/mutex.h"
 
@@ -80,6 +83,24 @@ constexpr char kStatus[] = "status";
 constexpr char kSizeSuffix[] = ".size";
 constexpr char kCodeSuffix[] = ".code";
 constexpr char kErrorMessageSuffix[] = ".error_message";
+
+constexpr int64_t kDefaultStarvationWarningThresholdUs = 10000000;
+constexpr char kStarvationWarningThresholdEnv[] =
+    "TF_DATA_PREFETCH_STARVATION_THRESHOLD_US";
+
+// A non-positive threshold disables starvation warnings.
+int64_t GetStarvationWarningThresholdUs() {
+  int64_t threshold_us = kDefaultStarvationWarningThresholdUs;
+  absl::Status status =
+      ReadInt64FromEnvVar(kStarvationWarningThresholdEnv,
+                          kDefaultStarvationWarningThresholdUs, &threshold_us);
+  if (!status.ok()) {
+    LOG(WARNING) << "Ignoring invalid " << kStarvationWarningThresholdEnv
+                 << ": " << status;
+    return kDefaultStarvationWarningThresholdUs;
+  }
+  return threshold_us;
+}
 
 }  // namespace
 
@@ -175,6 +196,7 @@ class PrefetchDatasetOp::Dataset : public DatasetBase {
           mu_(std::make_shared<mutex>()),
           cond_var_(std::make_shared<condition_variable>()),
           buffer_size_min_(params.dataset->buffer_size_min_),
+          starvation_warning_threshold_us_(GetStarvationWarningThresholdUs()),
           legacy_autotune_(params.dataset->legacy_autotune_),
           // If `legacy_autotune_`, initialize the `buffer_size_` value to be 0
           // to avoid the created node to be collected as tunable nodes in the
@@ -227,14 +249,41 @@ class PrefetchDatasetOp::Dataset : public DatasetBase {
         TF_RETURN_IF_ERROR(EnsureThreadsStarted(ctx));
         // Wait until the next element in the buffer has been produced, or
         // we are shutting down or cancelled.
+        int64_t wait_start_us = 0;
+        int64_t next_warning_deadline_us = 0;
         while (buffer_.empty() && !prefetch_thread_finished_ && !cancelled_ &&
                buffer_limit() != 0) {
+          if (wait_start_us == 0) {
+            wait_start_us = EnvTime::NowMicros();
+            next_warning_deadline_us =
+                wait_start_us + starvation_warning_threshold_us_;
+          }
           if (legacy_autotune_) {
             auto_tuner_->RecordEmpty();
             buffer_size_->value = auto_tuner_->buffer_limit();
           }
           RecordStop(ctx);
-          cond_var_->wait(l);
+          if (starvation_warning_threshold_us_ > 0) {
+            int64_t remaining_us = std::max<int64_t>(
+                0, next_warning_deadline_us - EnvTime::NowMicros());
+            std::cv_status status = cond_var_->wait_for(
+                l, std::chrono::microseconds(remaining_us));
+            if (status == std::cv_status::timeout && buffer_.empty() &&
+                !prefetch_thread_finished_ && !cancelled_) {
+              int64_t wait_time_us = EnvTime::NowMicros() - wait_start_us;
+              if (wait_time_us > starvation_warning_threshold_us_) {
+                LOG_EVERY_N_SEC(WARNING, 10)
+                    << "SEVERE STARVATION: Consumer waited "
+                    << (wait_time_us / 1000000.0)
+                    << " seconds for input because '" << dataset()->node_name()
+                    << "' buffer was empty.";
+                next_warning_deadline_us =
+                    EnvTime::NowMicros() + starvation_warning_threshold_us_;
+              }
+            }
+          } else {
+            cond_var_->wait(l);
+          }
           RecordStart(ctx);
         }
 
@@ -470,22 +519,11 @@ class PrefetchDatasetOp::Dataset : public DatasetBase {
       if (s.ok()) {
         uint64_t buffer_element_id = buffer_.front().uid;
 
-        // 1. Calculate the exact time this element sat in the buffer
+        // Residence time is a profiling signal, not evidence of starvation.
         int64_t residence_time_us =
             EnvTime::NowMicros() - buffer_.front().created_us;
-
-        // 2. Record it to our Histogram
         metrics::RecordTFDataPrefetchResidenceTime(dataset()->node_name(),
                                                    residence_time_us);
-
-        // 3. Log extreme severity outliers (e.g., > 10 seconds)
-        if (residence_time_us > 10000000) {
-          LOG_EVERY_N_SEC(WARNING, 10)
-              << "SEVERE STARVATION: Element UID " << buffer_element_id
-              << " in buffer '" << dataset()->node_name()
-              << "' sat unconsumed for " << (residence_time_us / 1000000.0)
-              << " seconds!";
-        }
 
         tsl::profiler::TraceMe traceme(
             [&] {
@@ -687,6 +725,7 @@ class PrefetchDatasetOp::Dataset : public DatasetBase {
     std::unique_ptr<IteratorBase> input_impl_ TF_GUARDED_BY(input_mu_);
     const std::shared_ptr<condition_variable> cond_var_;
     const int64_t buffer_size_min_;
+    const int64_t starvation_warning_threshold_us_;
     std::unique_ptr<PrefetchAutotuner> auto_tuner_ TF_GUARDED_BY(*mu_);
     std::deque<BufferElement> buffer_ TF_GUARDED_BY(*mu_);
     bool cancelled_ TF_GUARDED_BY(*mu_) = false;
