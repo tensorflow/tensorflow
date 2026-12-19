@@ -26,6 +26,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "google/protobuf/any.pb.h"
 #include "absl/algorithm/container.h"
 #include "absl/base/attributes.h"
 #include "absl/container/flat_hash_map.h"
@@ -57,6 +58,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/pgle_accuracy_checker.h"
 #include "xla/backends/gpu/hlo/transforms/scheduling_instruction_annotator.h"
 #include "xla/backends/gpu/hlo/utils/flag_utils.h"
+#include "xla/backends/profiler/gpu/gpu_kernel_launch.pb.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_input_output_alias_config.h"
@@ -289,6 +291,8 @@ HloInstructionSequence PostprocessorToScheduleSyncCollectives(
   return result;
 }
 
+}  // namespace
+
 // Returns the costs in `profile` that apply to the module whose fingerprint
 // before scheduling is `fingerprint`, named by instruction name alone.
 //
@@ -320,6 +324,10 @@ ProfiledInstructionsProto FilterWithFingerprint(
     auto* new_cost = result.add_costs();
     new_cost->set_cost_us(cost.cost_us());
     new_cost->set_name(new_cost_name);
+    if (cost.has_platform_specific_info()) {
+      *new_cost->mutable_platform_specific_info() =
+          cost.platform_specific_info();
+    }
   }
 
   if (!merge_remat_clones) {
@@ -346,12 +354,19 @@ ProfiledInstructionsProto FilterWithFingerprint(
   struct Data {
     double accumulated_cost = 0.0;
     int64_t count = 0;
+    // The first platform-specific info of the instruction or its clones, which
+    // launch the same kernels.
+    const google::protobuf::Any* platform_specific_info = nullptr;
   };
   absl::flat_hash_map<absl::string_view, Data> costs;
   for (const auto& cost : result.costs()) {
     Data& data = costs[strip_remat_suffix(cost.name())];
     data.accumulated_cost += cost.cost_us();
     data.count++;
+    if (cost.has_platform_specific_info() &&
+        data.platform_specific_info == nullptr) {
+      data.platform_specific_info = &cost.platform_specific_info();
+    }
   }
 
   tensorflow::profiler::ProfiledInstructionsProto merged_result;
@@ -360,9 +375,21 @@ ProfiledInstructionsProto FilterWithFingerprint(
     double average = data.accumulated_cost / data.count;
     new_cost->set_cost_us(average);
     new_cost->set_name(name);
+    if (data.platform_specific_info != nullptr) {
+      *new_cost->mutable_platform_specific_info() =
+          *data.platform_specific_info;
+    }
   }
 
   return merged_result;
+}
+
+namespace {
+
+// Keep GpuInstructionKernelsProto linked so TextFormat can parse expanded
+// `google.protobuf.Any` payloads in PGLE textprotos.
+void EnsurePgleAnyDescriptorsRegistered() {
+  static_cast<void>(profiler::GpuInstructionKernelsProto::descriptor());
 }
 
 std::optional<ProfiledInstructionsProto> ProfileFromConfig(
@@ -379,6 +406,7 @@ std::optional<ProfiledInstructionsProto> ProfileFromConfig(
   }
   LOG(INFO) << "Not a binary proto, attempt to parse it as a text proto.";
   profile.Clear();
+  EnsurePgleAnyDescriptorsRegistered();
   if (tsl::protobuf::TextFormat::ParseFromString(
           std::string(from_config),  // NOLINT copybara XLA Linux ARM64 breaks
                                      // without this explicit conversion.
@@ -397,6 +425,9 @@ std::optional<ProfiledInstructionsProto> ProfileFromPath(
   tsl::Env* env = tsl::Env::Default();
   if (env->FileExists(path).ok()) {
     ProfiledInstructionsProto profile;
+    if (as_text) {
+      EnsurePgleAnyDescriptorsRegistered();
+    }
     absl::Status s = as_text ? tsl::ReadTextProto(env, path, &profile)
                              : tsl::ReadBinaryProto(env, path, &profile);
     if (s.ok()) {
