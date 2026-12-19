@@ -247,8 +247,8 @@ TEST_P(ArrayImplWithHostBufferSemanticsTest,
   // used by the runtime once `host_buffer_hold` has been released.
   if (semantics == Client::HostBufferSemantics::kImmutableZeroCopy) {
     // `host_buffer_hold` is released only when the `Array` is destroyed
-    // if the runtime implements `kZeroCopy`. A deadlock will occur if we keep
-    // the `Array` instance.
+    // if the runtime implements `kImmutableZeroCopy`. A deadlock will occur if
+    // we keep the `Array` instance.
     array.reset();
 
     // `done_with_host_buffer` is very likely to have been called after
@@ -386,21 +386,25 @@ TEST(ArrayImplTest, MakeArrayFromHostBufferImmutableUntilTransferCompletes) {
   Shape shape({2, 3});
   auto data = std::make_unique<std::vector<float>>(6);
   absl::c_iota(*data, 0);
+  const float* data_ptr = data->data();
   Device* device = client->addressable_devices().at(0);
   ShardingRef sharding = SingleDeviceSharding::Create(device, MemoryKind());
+  auto done_with_host_buffer = std::make_shared<absl::Notification>();
 
   TF_ASSERT_OK_AND_ASSIGN(
       auto array,
       client->MakeArrayFromHostBuffer(
-          data->data(), dtype, shape,
+          data_ptr, dtype, shape,
           /*byte_strides=*/std::nullopt, sharding, /*layout=*/nullptr,
           Client::HostBufferSemantics::kImmutableUntilTransferCompletes,
-          /*host_buffer_hold=*/nullptr));
+          MakeSharedCleanup(
+              [data = std::move(data), done_with_host_buffer]() mutable {
+                data.reset();
+                done_with_host_buffer->Notify();
+              })));
 
-  // Once the `Array` has become ready, the host buffer is not accessed.
+  done_with_host_buffer->WaitForNotification();
   TF_ASSERT_OK(array->GetReadyFuture().Await());
-  data = nullptr;
-  // There should be no use-after-free.
 }
 
 TEST(ArrayImplTest, MakeArrayFromHostBufferZeroCopy) {
@@ -410,25 +414,26 @@ TEST(ArrayImplTest, MakeArrayFromHostBufferZeroCopy) {
   Shape shape({2, 3});
   auto data = std::make_unique<std::vector<float>>(6);
   absl::c_iota(*data, 0);
+  const float* data_ptr = data->data();
   Device* device = client->addressable_devices().at(0);
   ShardingRef sharding = SingleDeviceSharding::Create(device, MemoryKind());
+  auto done_with_host_buffer = std::make_shared<absl::Notification>();
 
   TF_ASSERT_OK_AND_ASSIGN(
       auto array,
       client->MakeArrayFromHostBuffer(
-          data->data(), dtype, shape,
+          data_ptr, dtype, shape,
           /*byte_strides=*/std::nullopt, sharding,
           /*layout=*/nullptr, Client::HostBufferSemantics::kImmutableZeroCopy,
-          /*host_buffer_hold=*/nullptr));
+          MakeSharedCleanup(
+              [data = std::move(data), done_with_host_buffer]() mutable {
+                data.reset();
+                done_with_host_buffer->Notify();
+              })));
 
-  // The `Array` may alias the host buffer, but once the transfer is done and
-  // the `Array` is destroyed, the host buffer is not accessed. This test would
-  // pass trivially on the implementations that downgrade `kZeroCopy`, if
-  // `MakeArrayFromHostBufferImmutableUntilTransferCompletes` already passes.
   TF_ASSERT_OK(array->GetReadyFuture().Await());
   array.reset();
-  data = nullptr;
-  // There should be no use-after-free.
+  done_with_host_buffer->WaitForNotification();
 }
 
 TEST(ArrayImplTest, MakeArrayFromHostBufferDefaultLayout) {
@@ -604,26 +609,30 @@ TEST(ArrayImplTest, MakeArrayFromHostBufferReplicated) {
   Shape shape({2, 3});
   auto data = std::make_unique<std::vector<float>>(6);
   absl::c_iota(*data, 0);
+  const float* data_ptr = data->data();
   absl::Span<Device* const> devices = client->addressable_devices();
   TF_ASSERT_OK_AND_ASSIGN(DeviceListRef device_list,
                           client->MakeDeviceList(devices));
   ShardingRef sharding = ConcreteEvenSharding::Create(
       std::move(device_list), MemoryKind(), shape,
       /*shard_shape=*/shape, /*is_fully_replicated=*/true);
+  auto done_with_host_buffer = std::make_shared<absl::Notification>();
 
   TF_ASSERT_OK_AND_ASSIGN(
       auto array,
       client->MakeArrayFromHostBuffer(
-          data->data(), dtype, shape,
+          data_ptr, dtype, shape,
           /*byte_strides=*/std::nullopt, sharding,
           /*layout=*/nullptr,
           Client::HostBufferSemantics::kImmutableUntilTransferCompletes,
-          /*host_buffer_hold=*/nullptr));
+          MakeSharedCleanup(
+              [data = std::move(data), done_with_host_buffer]() mutable {
+                data.reset();
+                done_with_host_buffer->Notify();
+              })));
 
-  // Once the `Array` has become ready, the host buffer is not accessed.
   TF_ASSERT_OK(array->GetReadyFuture().Await());
-  data = nullptr;
-  // There should be no use-after-free.
+  done_with_host_buffer->WaitForNotification();
 
   TF_ASSERT_OK_AND_ASSIGN(auto single_device_arrays,
                           array->DisassembleIntoSingleDeviceArrays(

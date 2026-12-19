@@ -109,19 +109,34 @@ class Client : public RTTIExtends<Client, RTTIRoot> {
   // `MakeArrayFromHostBuffer` returns while the runtime completes transfers to
   // devices. The caller promises not to mutate or free `data` until the
   // transfer completes, at which point the runtime releases `host_buffer_hold`.
-  // It is also correct to wait (directly or indirectly) for the `Array`'s ready
-  // event. The runtime does not promise a certain ordering between releasing
-  // `host_buffer_hold` and the `Array`'s ready event.
+  // Waiting on the `Array`'s ready event is not sufficient: the runtime does
+  // not promise a certain ordering between releasing `host_buffer_hold` and the
+  // `Array`'s ready event, and may still read `data` after the ready event
+  // resolves (e.g., on errors, after `Array::Delete()`, or with zero-copy /
+  // reconnecting network transports). If `host_buffer_hold` is null, the caller
+  // promises that `data` remains valid and immutable for the lifetime of the
+  // `Client` (e.g., static storage).
 
-  // kZeroCopy:
+  // kImmutableZeroCopy / kMutableZeroCopy:
   // The `Array` may alias `data` internally and the runtime may use the `data`
-  // contents as long as the buffer is alive. The caller promises to keep `data`
-  // alive and not to mutate its contents as long as the buffer is alive; to
-  // notify the caller that the buffer may be freed, the runtime releases
-  // `host_buffer_hold` when the `Array` is freed. The implementation is free to
-  // make a copy and downgrade the semantics to
-  // `kImmutableUntilTransferCompletes`. Many non-CPU runtimes will make a copy
-  // by default.
+  // contents as long as the underlying buffer is used by the runtime (which may
+  // outlive `Array` destruction while in-flight async operations still
+  // reference it). Waiting on the `Array`'s ready event is not sufficient for
+  // the same reasons as `kImmutableUntilTransferCompletes`.
+  // * Under `kImmutableZeroCopy`, the runtime promises not to mutate `data`.
+  //   The caller promises not to mutate or free `data` until `host_buffer_hold`
+  //   is released; if `host_buffer_hold` is null, the caller promises that
+  //   `data` remains valid and immutable for the lifetime of the `Client`
+  //   (e.g., static storage).
+  // * Under `kMutableZeroCopy`, `data` must point to writable memory and the
+  //   runtime may mutate `data` (e.g., for donated/aliased buffers). The caller
+  //   promises not to read, mutate, or free `data` until `host_buffer_hold` is
+  //   released; if `host_buffer_hold` is null, the caller promises that `data`
+  //   remains valid, writable memory that the caller neither accesses nor frees
+  //   for the lifetime of the `Client`.
+  // The implementation is free to make a copy and downgrade the semantics to
+  // `kImmutableUntilTransferCompletes` or `kImmutableOnlyDuringCall`. Many
+  // non-CPU runtimes will downgrade by default.
   using HostBufferSemantics = ::xla::PjRtClient::HostBufferSemantics;
 
   // Creates a new array from a host buffer.
@@ -179,10 +194,12 @@ class Client : public RTTIExtends<Client, RTTIRoot> {
     // `MakeSharedCleanup` in `cleanup.h` to wrap a zero-argument cleanup
     // callback when needed.
     //
-    // If a host buffer is used with zero-copy semantics, the host buffer data
-    // should not be accessed by the user until `hold` is released; the data
-    // may be read by the runtime throughout the life of the array created with
-    // the host buffer, and it may even be mutated.
+    // Caller access and lifetime obligations for `data` (including why waiting
+    // on `Array::GetReadyFuture()` is insufficient and what storage is required
+    // when `hold` is null) follow the `HostBufferSemantics` passed to the
+    // consuming API (e.g., `MakeArraysFromHostBufferShards`). In
+    // `MakeArraysFromHostBufferShards`, each `HostBuffer`'s `hold` governs the
+    // lifetime of its corresponding `data` buffer.
     std::shared_ptr<const void> hold;
   };
 
