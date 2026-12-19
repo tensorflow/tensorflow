@@ -1053,11 +1053,7 @@ OperatorProperty GetOperatorProperty(OpVariant op_variant, int number_of_bits) {
       property.inputs = {{0, tensor_property_default}};
       property.outputs = {{0, tensor_property_default}};
       property.version = 2;
-      property.restrict_same_input_output_scale = [](TensorType type) {
-        // Only eight bit tensors can have the non same scale and zero point.
-        if (type == TensorType_UINT8 || type == TensorType_INT8) return false;
-        return true;
-      };
+      property.quantize_input_as_activations = true;
       break;
     case BuiltinOperator_TANH: {
       property.inputs = {{0, tensor_property_default}};
