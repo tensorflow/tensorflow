@@ -78,7 +78,7 @@ class SparseSoftmaxXentWithLogitsOp : public OpKernel {
                     "Must have at least one class, but got logits shape ",
                     logits.shape().DebugString())));
 
-    if (std::is_same<Device, GPUDevice>::value) {
+    if (std::is_same_v<Device, GPUDevice>) {
       OP_REQUIRES(
           context, !OpDeterminismRequired(),
           absl::UnimplementedError(
@@ -100,7 +100,7 @@ class SparseSoftmaxXentWithLogitsOp : public OpKernel {
                                 {0}, 1, logits.shape(), &back_out));
 
     if (logits.dim_size(0) > 0) {
-      if (std::is_same<Device, CPUDevice>::value) {
+      if (std::is_same_v<Device, CPUDevice>) {
         OP_REQUIRES_OK(
             context, CheckInvalidLabelIndex<Index>(labels, logits.dim_size(1)));
       }
