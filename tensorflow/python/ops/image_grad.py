@@ -14,6 +14,8 @@
 # ==============================================================================
 """Contains Gradient functions for image ops."""
 
+from typing import Any
+
 from tensorflow.python.framework import dtypes
 from tensorflow.python.framework import ops
 from tensorflow.python.ops import array_ops
@@ -457,3 +459,258 @@ def _RGBToHSVGrad(op: ops.Operation, grad):
 
   gradient_input = math_ops.add(math_ops.add(dv_drgb, ds_drgb), dh_drgb)
   return gradient_input
+
+
+def _GatherOrderedRgb(
+    masks: tuple[Any, Any, Any, Any, Any, Any], tensor: Any
+) -> tuple[Any, Any, Any]:
+  """Gathers `(max, mid, min)` channel slices using `masks`."""
+  max_r, max_g, _, min_r, min_g, _ = masks
+  tr = tensor[..., 0]
+  tg = tensor[..., 1]
+  tb = tensor[..., 2]
+  t_max = array_ops.where_v2(max_r, tr, array_ops.where_v2(max_g, tg, tb))
+  t_min = array_ops.where_v2(min_r, tr, array_ops.where_v2(min_g, tg, tb))
+  t_mid = array_ops.where_v2(
+      max_r | min_r, array_ops.where_v2(max_g | min_g, tb, tg), tr
+  )
+  return t_max, t_mid, t_min
+
+
+def _OrderRgbChannels(
+    images: Any,
+) -> tuple[tuple[Any, Any, Any, Any, Any, Any], Any, Any, Any]:
+  """Partitions RGB channels into disjoint `(max, mid, min)` masks and values.
+
+  Ties are broken deterministically with `R > G > B` for max and `B < G < R`
+  for min so the assignment is always a permutation of the three channels.
+
+  Args:
+    images: Float32 tensor with last dimension 3.
+
+  Returns:
+    A tuple `(masks, v_max, v_mid, v_min)` where `masks` is
+    `(max_r, max_g, max_b, min_r, min_g, min_b)`.
+  """
+  r = images[..., 0]
+  g = images[..., 1]
+  b = images[..., 2]
+  max_r = (r >= g) & (r >= b)
+  max_g = (~max_r) & (g >= b)
+  max_b = (~max_r) & (~max_g)
+  min_b = (b <= r) & (b <= g)
+  min_g = (~min_b) & (g <= r)
+  min_r = (~min_b) & (~min_g)
+  masks = (max_r, max_g, max_b, min_r, min_g, min_b)
+  v_max, v_mid, v_min = _GatherOrderedRgb(masks, images)
+  return masks, v_max, v_mid, v_min
+
+
+def _ScatterOrderedRgb(
+    masks: tuple[Any, Any, Any, Any, Any, Any],
+    w_max: Any,
+    w_mid: Any,
+    w_min: Any,
+) -> Any:
+  """Scatters `(max, mid, min)` channel gradients back into `(R, G, B)`."""
+  max_r, max_g, max_b, min_r, min_g, min_b = masks
+  gr = array_ops.where_v2(max_r, w_max, array_ops.where_v2(min_r, w_min, w_mid))
+  gg = array_ops.where_v2(max_g, w_max, array_ops.where_v2(min_g, w_min, w_mid))
+  gb = array_ops.where_v2(max_b, w_max, array_ops.where_v2(min_b, w_min, w_mid))
+  return array_ops_stack.stack([gr, gg, gb], axis=-1)
+
+
+@ops.RegisterGradient("AdjustHue")
+def _AdjustHueGrad(op: ops.Operation, grad: Any) -> tuple[Any, Any]:
+  """The derivatives for `tf.image.adjust_hue`.
+
+  Inside each input and output hue sector, the op keeps `v_max` and `v_min`
+  unchanged (permuted to the output sector) and sets the middle output channel
+  to `alpha * v_max + sigma * v_mid + (1 - alpha - sigma) * v_min`, where
+  `sigma` is +1 when input and output sectors have the same parity and -1
+  otherwise, `sigma_out` is +1 for even output sectors and -1 for odd, and
+  `alpha = 0.5 * (1 - sigma) + sigma_out * (d_frac - carry)` from the centered
+  fractional shift `d_frac` of `6 * delta` in `[-0.5, 0.5]` and signed sector
+  carry `carry` in `{-1, 0, 1}`. Evaluating this directly keeps backward
+  weights bounded without dividing by chroma or value.
+
+  This follows the CPU kernel when `v_max <= 0` and still rotates hue; the GPU
+  and XLA forward kernels instead zero saturation and output
+  `(v_max, v_max, v_max)` for non-positive-value pixels.
+
+  Args:
+    op: The `AdjustHue` `Operation`.
+    grad: Gradient with respect to the output of `AdjustHue`.
+
+  Returns:
+    Gradients with respect to `images` and `delta`.
+  """
+  images = op.inputs[0]
+  delta = op.inputs[1]
+  images_f32 = math_ops.cast(images, dtypes.float32)
+  grad_f32 = math_ops.cast(grad, dtypes.float32)
+  delta_f32 = math_ops.cast(delta, dtypes.float32)
+
+  masks, v_max, v_mid, v_min = _OrderRgbChannels(images_f32)
+  max_r, max_g, max_b, min_r, min_g, min_b = masks
+  chroma = v_max - v_min
+  in_even = (max_r & min_b) | (max_g & min_r) | (max_b & min_g)
+  c_in = array_ops.where_v2(
+      max_r,
+      array_ops.where_v2(min_b, 0.0, 5.0),
+      array_ops.where_v2(
+          max_g,
+          array_ops.where_v2(min_b, 1.0, 2.0),
+          array_ops.where_v2(min_r, 3.0, 4.0),
+      ),
+  )
+
+  scaled_delta = 6.0 * delta_f32
+  d_floor = math_ops.floor(scaled_delta)
+  d_int = d_floor + array_ops.where_v2(scaled_delta - d_floor > 0.5, 1.0, 0.0)
+  d_frac = scaled_delta - d_int
+  backwards = d_frac < 0.0
+  dist_to_edge = array_ops.where_v2(
+      math_ops.equal(in_even, backwards), v_mid - v_min, v_max - v_mid
+  )
+  step = d_frac * chroma
+  carry = (chroma > 0.0) & array_ops.where_v2(
+      backwards,
+      -step > dist_to_edge,
+      (d_frac > 0.0) & (step >= dist_to_edge),
+  )
+  carry_f = math_ops.cast(carry, dtypes.float32) * array_ops.where_v2(
+      backwards, -1.0, 1.0
+  )
+  c_out_raw = c_in + math_ops.floormod(d_int, 6.0) + carry_f
+  c_out = array_ops.where_v2(
+      c_out_raw < 0.0,
+      c_out_raw + 6.0,
+      array_ops.where_v2(c_out_raw >= 6.0, c_out_raw - 6.0, c_out_raw),
+  )
+
+  s0 = math_ops.equal(c_out, 0.0)
+  s1 = math_ops.equal(c_out, 1.0)
+  s2 = math_ops.equal(c_out, 2.0)
+  s3 = math_ops.equal(c_out, 3.0)
+  s4 = math_ops.equal(c_out, 4.0)
+  s5 = math_ops.equal(c_out, 5.0)
+
+  gr = grad_f32[..., 0]
+  gg = grad_f32[..., 1]
+  gb = grad_f32[..., 2]
+  g_max_out = array_ops.where_v2(
+      s0 | s5, gr, array_ops.where_v2(s1 | s2, gg, gb)
+  )
+  g_min_out = array_ops.where_v2(
+      s2 | s3, gr, array_ops.where_v2(s4 | s5, gg, gb)
+  )
+  g_mid_out = array_ops.where_v2(
+      s1 | s4, gr, array_ops.where_v2(s0 | s3, gg, gb)
+  )
+
+  out_even = s0 | s2 | s4
+  sigma_out = array_ops.where_v2(out_even, 1.0, -1.0)
+  sigma = array_ops.where_v2(math_ops.equal(in_even, out_even), 1.0, -1.0)
+  base = 0.5 * (1.0 - sigma)
+  offset = sigma_out * carry_f
+  residual = sigma_out * d_frac
+  alpha = (base - offset) + residual
+  beta = (base + offset) - residual
+
+  alpha_gt1 = alpha > 1.0
+  w_max = (
+      g_max_out + array_ops.where_v2(alpha_gt1, g_mid_out, 0.0)
+  ) + array_ops.where_v2(alpha_gt1, alpha - 1.0, alpha) * g_mid_out
+  w_mid = sigma * g_mid_out
+  beta_gt1 = beta > 1.0
+  w_min = (
+      g_min_out + array_ops.where_v2(beta_gt1, g_mid_out, 0.0)
+  ) + array_ops.where_v2(beta_gt1, beta - 1.0, beta) * g_mid_out
+  grad_images = _ScatterOrderedRgb(masks, w_max, w_mid, w_min)
+  grad_delta = 6.0 * math_ops.reduce_sum(g_mid_out * sigma_out * chroma)
+  return math_ops.cast(grad_images, images.dtype), grad_delta
+
+
+@ops.RegisterGradient("AdjustSaturation")
+def _AdjustSaturationGrad(op: ops.Operation, grad: Any) -> tuple[Any, Any]:
+  """The derivatives for `tf.image.adjust_saturation`.
+
+  In ordered channel form `(v_max, v_mid, v_min)` with `chroma = v_max - v_min`,
+  the forward op simplifies to:
+  - `(v_max, v_max, v_max)` when `v_max <= 0` or `scale <= 0`;
+  - `scale * x + (1 - scale) * v_max` when `v_max > 0`, `scale > 0`, and
+    `scale * chroma <= v_max` (including positive gray pixels, where
+    `grad_scale` is 0);
+  - `(v_max, v_max * (v_mid - v_min) / chroma, 0)` when `v_max > 0`,
+    `chroma > 0`, and `scale * chroma > v_max`.
+
+  Clamp endpoints use the zero subgradient for `scale`.
+
+  Args:
+    op: The `AdjustSaturation` `Operation`.
+    grad: Gradient with respect to the output of `AdjustSaturation`.
+
+  Returns:
+    Gradients with respect to `images` and `scale`.
+  """
+  images = op.inputs[0]
+  scale = op.inputs[1]
+  images_f32 = math_ops.cast(images, dtypes.float32)
+  grad_f32 = math_ops.cast(grad, dtypes.float32)
+  scale_f32 = math_ops.cast(scale, dtypes.float32)
+
+  masks, v_max, v_mid, v_min = _OrderRgbChannels(images_f32)
+  g_max, g_mid, g_min = _GatherOrderedRgb(masks, grad_f32)
+  chroma = v_max - v_min
+  value_positive = v_max > 0.0
+  colored = value_positive & (chroma > 0.0)
+  c_colored = array_ops.where_v2(colored, chroma, 1.0)
+  limit = v_max / c_colored
+  clamped_high = colored & (scale_f32 > limit)
+  in_range = value_positive & (scale_f32 > 0.0) & ~clamped_high
+  scale_live = in_range & colored & (scale_f32 < limit)
+
+  active_scale = array_ops.where_v2(in_range, scale_f32, 0.0)
+  mix = array_ops.where_v2(clamped_high, 0.0, 1.0 - active_scale)
+  mid_term = mix * g_mid
+  min_term = mix * g_min
+  cancel = math_ops.not_equal(mid_term < 0.0, min_term < 0.0)
+  first = array_ops.where_v2(cancel, min_term, g_max)
+  last = array_ops.where_v2(cancel, g_max, min_term)
+  w_max_in = (first + mid_term) + last
+  w_mid_in = active_scale * g_mid
+  w_min_in = active_scale * g_min
+
+  u_mid = (v_mid - v_min) / c_colored
+  v_over_c = array_ops.where_v2(clamped_high, limit, 0.0)
+  m_over_c = array_ops.where_v2(clamped_high, v_min / c_colored, 0.0)
+  w_max_high = g_max - g_mid * m_over_c * u_mid
+  w_mid_high = g_mid * v_over_c
+  mid_diff = v_max - v_mid
+  mid_gap_ratio = mid_diff / c_colored
+  w_min_high = -w_mid_high * mid_gap_ratio
+
+  w_max = array_ops.where_v2(clamped_high, w_max_high, w_max_in)
+  w_mid = array_ops.where_v2(
+      in_range, w_mid_in, array_ops.where_v2(clamped_high, w_mid_high, 0.0)
+  )
+  w_min = array_ops.where_v2(
+      in_range, w_min_in, array_ops.where_v2(clamped_high, w_min_high, 0.0)
+  )
+  grad_images = _ScatterOrderedRgb(masks, w_max, w_mid, w_min)
+  g_mid_s = array_ops.where_v2(scale_live, g_mid, 0.0)
+  g_min_s = array_ops.where_v2(scale_live, g_min, 0.0)
+  safe_max = 0.25 * float(dtypes.float32.max)
+  mid_large = math_ops.maximum(mid_diff, 1.0)
+  c_large = math_ops.maximum(c_colored, 1.0)
+  mid_risk = (mid_diff > 1.0) & (math_ops.abs(g_mid_s) > safe_max / mid_large)
+  min_risk = math_ops.abs(g_min_s) > safe_max / c_large
+  large = colored & (chroma > 1.0) & (mid_risk | min_risk)
+  factor = array_ops.where_v2(large, chroma, 1.0)
+  mid_gap = array_ops.where_v2(large, mid_gap_ratio, mid_diff)
+  min_gap = array_ops.where_v2(large, 1.0, chroma)
+  grad_scale = -math_ops.reduce_sum(
+      (g_mid_s * mid_gap + g_min_s * min_gap) * factor
+  )
+  return math_ops.cast(grad_images, images.dtype), grad_scale
