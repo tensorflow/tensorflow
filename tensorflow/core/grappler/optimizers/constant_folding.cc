@@ -3804,28 +3804,23 @@ bool ConstantFolding::PartialConcatConstFolding(GraphDef* optimized_graph,
     return false;
   }
 
-  // We search for consecutive runs of constant inputs in the range
-  // [begin:end[ and push then down into child nodes.
+  // Scan [begin, end) in a single pass for maximal consecutive runs of at least
+  // two constant inputs. Leave the node untouched if any data or axis input is
+  // absent from the node map.
   std::vector<std::pair<int, int>> constant_input_runs;
-  int first = begin;
-  int last = begin;
-  while (last < end) {
-    while (first < end && !IsReallyConstant(*node_map_->GetNode(
-                              NodeName(node->input(first))))) {
-      ++first;
+  int run_start = begin;
+  for (int i = begin; i < end; ++i) {
+    const NodeDef* input_node = node_map_->GetNode(node->input(i));
+    if (input_node == nullptr) return false;
+    if (!IsReallyConstant(*input_node)) {
+      if (i - run_start > 1) {
+        constant_input_runs.emplace_back(run_start, i);
+      }
+      run_start = i + 1;
     }
-    // Invariant: node[first] is constant || first >= end.
-    last = first + 1;
-    while (last < end &&
-           IsReallyConstant(*node_map_->GetNode(NodeName(node->input(last))))) {
-      ++last;
-    }
-    // Invariant: node[last] is not constant || last >= end
-    // Discard intervals shorter than 2 elements.
-    if (first < end && (last - first) > 1) {
-      constant_input_runs.emplace_back(first, last);
-    }
-    first = last;
+  }
+  if (end - run_start > 1) {
+    constant_input_runs.emplace_back(run_start, end);
   }
 
   // Skip if all inputs are constant, and let constant folding take over.
@@ -3834,6 +3829,7 @@ bool ConstantFolding::PartialConcatConstFolding(GraphDef* optimized_graph,
                                       constant_input_runs[0].second == end)) {
     return false;
   }
+  if (node_map_->GetNode(node->input(axis_arg)) == nullptr) return false;
   std::set<int> inputs_to_delete;
   for (auto interval : constant_input_runs) {
     // Push the constant inputs in the interval to a child node than can be
