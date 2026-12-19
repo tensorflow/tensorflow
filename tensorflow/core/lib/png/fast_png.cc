@@ -37,8 +37,8 @@ namespace {
 // rejects.
 constexpr int kMaxFastPngDim = 1000000;
 // Bound total raw image bytes at 256 MiB so multi-hundred-megabyte buffers fall
-// back to streaming libpng instead of overflowing fpnge's single 31-bit IDAT
-// chunk length or allocating a large contiguous staging buffer.
+// back to streaming libpng instead of allocating a large contiguous staging
+// buffer.
 constexpr size_t kMaxRawImageBytes = 256ULL << 20;
 constexpr size_t kMaxThreadLocalScratchBytes = 8ULL << 20;
 
@@ -65,11 +65,12 @@ uint8_t* GetThreadLocalScratch(size_t alloc_size) {
 }
 
 // zlib levels fpnge stands in for; nullopt falls back to libpng.
-// - Level 0 requests uncompressed Z_NO_COMPRESSION block
+// - Level 0 emits uncompressed deflate stored blocks (Z_NO_COMPRESSION).
 // - Levels 7+ explicitly trade ~100x CPU for ~6% smaller LZ77 output
 //   (58.1 ms vs 0.20 ms on 720p RGB).
 constexpr std::optional<int> ToFpngeLevel(int zlib_level) {
   switch (zlib_level) {
+    case 0:
     case 1:
     case 2:
     case 3:
@@ -84,7 +85,7 @@ constexpr std::optional<int> ToFpngeLevel(int zlib_level) {
       return std::nullopt;
   }
 }
-static_assert(!ToFpngeLevel(0) && !ToFpngeLevel(7) && !ToFpngeLevel(-2));
+static_assert(ToFpngeLevel(0) == 0 && !ToFpngeLevel(7) && !ToFpngeLevel(-2));
 static_assert(FPNGE_COMPRESS_LEVEL_DEFAULT != 0 &&
               FPNGE_COMPRESS_LEVEL_BEST != 0);
 
@@ -92,28 +93,34 @@ template <typename T>
 bool EncodeWithFpnge(const void* image, int width, int height, int row_bytes,
                      int num_channels, int channel_bits, int compression,
                      T* png_string) {
-  // 8-bit only: fpnge copies 16-bit channels in big-endian order without
-  // byte-swapping host-endian uint16_t inputs.
   const std::optional<int> fpnge_level = ToFpngeLevel(compression);
-  if (image == nullptr || png_string == nullptr || channel_bits != 8 ||
-      num_channels < 1 || num_channels > 4 || width <= 0 || height <= 0 ||
-      width > kMaxFastPngDim || height > kMaxFastPngDim || !fpnge_level ||
-      row_bytes < 0) {
+  if (image == nullptr || png_string == nullptr ||
+      (channel_bits != 8 && channel_bits != 16) || num_channels < 1 ||
+      num_channels > 4 || width <= 0 || height <= 0 || width > kMaxFastPngDim ||
+      height > kMaxFastPngDim || !fpnge_level || row_bytes < 0) {
     return false;
   }
+  const size_t bytes_per_channel = static_cast<size_t>(channel_bits / 8);
   const size_t w = static_cast<size_t>(width);
   const size_t h = static_cast<size_t>(height);
   const size_t c = static_cast<size_t>(num_channels);
   const size_t stride = static_cast<size_t>(row_bytes);
-  if (stride < w * c || w * h * c > kMaxRawImageBytes) {
+  const uint64_t row_data_bytes =
+      static_cast<uint64_t>(w) * c * bytes_per_channel;
+  if (stride < row_data_bytes || row_data_bytes * h > kMaxRawImageBytes) {
     return false;
   }
 
   FPNGEOptions options;
   FPNGEFillOptions(&options, *fpnge_level, FPNGE_CICP_NONE);
+  // WriteImageToBuffer takes 16-bit samples in host byte order.
+  options.byte_order = FPNGE_ENDIAN_NATIVE;
 
   const size_t alloc_size =
-      FPNGEOutputAllocSize(/*bytes_per_channel=*/1, c, w, h);
+      FPNGEOutputAllocSize(bytes_per_channel, c, w, h, &options);
+  if (alloc_size == 0) {
+    return false;
+  }
   // Reuse thread-local uninitialized scratch <= 8 MiB and copy exact
   // encoded_size (~0.02 ms/MB) to avoid zero-filling alloc_size or retaining
   // ~2x raw-pixel capacity (+1.1 GiB across a 256-frame 720p batch) in output
@@ -128,7 +135,7 @@ bool EncodeWithFpnge(const void* image, int width, int height, int row_bytes,
   }
 
   const size_t encoded_size = FPNGEEncode(
-      /*bytes_per_channel=*/1, c, image, w, stride, h, dest, &options);
+      bytes_per_channel, c, image, w, stride, h, dest, alloc_size, &options);
   if (encoded_size == 0 || encoded_size > alloc_size) {
     return false;
   }

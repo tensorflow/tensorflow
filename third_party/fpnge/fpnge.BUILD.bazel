@@ -13,4 +13,5 @@ cc_library(
         "-mpclmul",
     ],
     includes = ["."],
+    textual_hdrs = ["fpnge.cc"],
 )
