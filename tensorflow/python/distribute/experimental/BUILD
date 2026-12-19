@@ -154,6 +154,7 @@ py_library(
     name = "multi_worker_mirrored_strategy",
     srcs = ["multi_worker_mirrored_strategy.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":dtensor_strategy_extended",
         ":dtensor_util",

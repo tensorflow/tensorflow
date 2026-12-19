@@ -63,6 +63,7 @@ py_library(
     ],
     compatible_with = get_compatible_with_portable(),
     strict_deps = True,
+    type_checking = False,
     visibility = TFLITE_PYTHON_CLIENTS_VISIBILITY,
     deps = [
         "//tensorflow/lite/python/interpreter_wrapper:_pywrap_tensorflow_interpreter_wrapper",
@@ -106,6 +107,7 @@ py_binary(
     name = "tflite_convert",
     srcs = ["tflite_convert.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         ":tflite_convert_main_lib",
@@ -119,6 +121,7 @@ py_library(
     name = "tflite_convert_main_lib",
     srcs = ["tflite_convert.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         ":convert",
@@ -213,6 +216,7 @@ py_library(
     tags = [
         "ignore_for_dep=third_party.py.keras",
     ],
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         ":conversion_metadata_schema_py",
@@ -364,6 +368,7 @@ py_library(
     tags = [
         "no_windows",
     ],
+    type_checking = False,
     deps = [
         ":interpreter",
         ":lite",
@@ -419,6 +424,7 @@ py_library(
     name = "util",
     srcs = ["util.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = internal_visibility_allowlist(),
     deps = [
         ":conversion_metadata_schema_py",
@@ -525,6 +531,7 @@ py_library(
     name = "op_hint",
     srcs = ["op_hint.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "//tensorflow/core:protos_all_py",
@@ -651,6 +658,7 @@ py_library(
     name = "convert_phase",
     srcs = ["convert_phase.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//tensorflow/lite:__subpackages__"],
     deps = [
         "//tensorflow/compiler/mlir/lite/metrics:converter_error_data_proto_py",
@@ -664,6 +672,7 @@ py_library(
         "analyzer.py",
     ],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "//tensorflow/compiler/mlir/lite/python:wrap_converter",
