@@ -20,7 +20,6 @@ limitations under the License.
 #include <memory>
 #include <set>
 #include <string>
-#include <tuple>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -31,7 +30,6 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
-#include "absl/strings/substitute.h"
 #include "absl/types/span.h"
 #include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -392,124 +390,6 @@ TEST_F(OpcodeFusionTest, Broadcast_Negate) {
       module.get(),
       {HloOpcode::kNegate, HloOpcode::kBroadcast, HloOpcode::kParameter});
 }
-
-struct TrigonometricFusionCase {
-  absl::string_view name;
-  absl::string_view hlo_template;
-  std::vector<std::multiset<HloOpcode>> consumer_opcodes;
-  bool expect_trig_fused;
-};
-
-class TrigonometricOpcodeFusionTest
-    : public OpcodeFusionTest,
-      public ::testing::WithParamInterface<
-          std::tuple<HloOpcode, TrigonometricFusionCase>> {};
-
-TEST_P(TrigonometricOpcodeFusionTest, FusionDecision) {
-  const auto& [opcode, test_case] = GetParam();
-  ASSERT_OK_AND_ASSIGN(auto module,
-                       ParseAndReturnVerifiedModule(absl::Substitute(
-                           test_case.hlo_template, HloOpcodeString(opcode))));
-
-  ASSERT_TRUE(RunFusion(module.get()));
-  HloInstruction* root = module->entry_computation()->root_instruction();
-  std::vector<const HloInstruction*> fusions;
-  if (root->opcode() == HloOpcode::kTuple) {
-    fusions.assign(root->operands().begin(), root->operands().end());
-  } else {
-    fusions.push_back(root);
-  }
-
-  ASSERT_EQ(fusions.size(), test_case.consumer_opcodes.size());
-  for (int i = 0; i < static_cast<int>(fusions.size()); ++i) {
-    ASSERT_THAT(fusions[i], op::Fusion());
-    EXPECT_EQ(fusions[i]->fusion_kind(), HloInstruction::FusionKind::kLoop);
-    std::multiset<HloOpcode> expected = test_case.consumer_opcodes[i];
-    if (test_case.expect_trig_fused) {
-      expected.insert(opcode);
-    }
-    std::multiset<HloOpcode> actual;
-    for (const HloInstruction* hlo : fusions[i]->fused_instructions()) {
-      actual.insert(hlo->opcode());
-    }
-    EXPECT_EQ(actual, expected);
-  }
-  EXPECT_EQ(absl::c_any_of(module->entry_computation()->instructions(),
-                           [&](const HloInstruction* hlo) {
-                             return hlo->opcode() == opcode;
-                           }),
-            !test_case.expect_trig_fused);
-}
-
-INSTANTIATE_TEST_SUITE_P(
-    RealTrigonometric, TrigonometricOpcodeFusionTest,
-    ::testing::Combine(::testing::Values(HloOpcode::kCos, HloOpcode::kSin,
-                                         HloOpcode::kTan),
-                       ::testing::Values(
-                           TrigonometricFusionCase{
-                               "NotFusedIntoBroadcast",
-                               R"(
-HloModule module
-ENTRY main {
-  %x = f32[64] parameter(0)
-  %a = f32[8,64] parameter(1)
-  %trig = f32[64] $0(%x)
-  %broadcast = f32[8,64] broadcast(%trig), dimensions={1}
-  ROOT %multiply = f32[8,64] multiply(%broadcast, %a)
-})",
-                               {{HloOpcode::kMultiply, HloOpcode::kBroadcast,
-                                 HloOpcode::kParameter, HloOpcode::kParameter}},
-                               /*expect_trig_fused=*/false},
-                           TrigonometricFusionCase{
-                               "EffectiveScalarFusedIntoBroadcast",
-                               R"(
-HloModule module
-ENTRY main {
-  %x = f32[1] parameter(0)
-  %a = f32[8,1] parameter(1)
-  %trig = f32[1] $0(%x)
-  %broadcast = f32[8,1] broadcast(%trig), dimensions={1}
-  ROOT %multiply = f32[8,1] multiply(%broadcast, %a)
-})",
-                               {{HloOpcode::kMultiply, HloOpcode::kBroadcast,
-                                 HloOpcode::kParameter, HloOpcode::kParameter}},
-                               /*expect_trig_fused=*/true},
-                           TrigonometricFusionCase{
-                               "FusedIntoDynamicSliceInput",
-                               R"(
-HloModule module
-ENTRY main {
-  %x = f32[64] parameter(0)
-  %start = s32[] parameter(1)
-  %trig = f32[64] $0(%x)
-  ROOT %slice = f32[4] dynamic-slice(%trig, %start), dynamic_slice_sizes={4}
-})",
-                               {{HloOpcode::kDynamicSlice,
-                                 HloOpcode::kParameter, HloOpcode::kParameter}},
-                               /*expect_trig_fused=*/true},
-                           TrigonometricFusionCase{
-                               "DuplicatedIntoTwoNonReusingConsumers",
-                               R"(
-HloModule module
-ENTRY main {
-  %x = f32[64] parameter(0)
-  %a = f32[64] parameter(1)
-  %b = f32[64] parameter(2)
-  %trig = f32[64] $0(%x)
-  %add = f32[64] add(%trig, %a)
-  %multiply = f32[64] multiply(%trig, %b)
-  ROOT %out = (f32[64], f32[64]) tuple(%add, %multiply)
-})",
-                               {{HloOpcode::kAdd, HloOpcode::kParameter,
-                                 HloOpcode::kParameter},
-                                {HloOpcode::kMultiply, HloOpcode::kParameter,
-                                 HloOpcode::kParameter}},
-                               /*expect_trig_fused=*/true})),
-    [](const ::testing::TestParamInfo<
-        std::tuple<HloOpcode, TrigonometricFusionCase>>& info) {
-      return absl::StrCat(std::get<1>(info.param).name, "_",
-                          HloOpcodeString(std::get<0>(info.param)));
-    });
 
 TEST_F(OpcodeFusionTest, DynamicSlice_Negate) {
   HloComputation::Builder builder(TestName());

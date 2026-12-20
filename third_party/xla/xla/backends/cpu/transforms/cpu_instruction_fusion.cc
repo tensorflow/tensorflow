@@ -501,19 +501,6 @@ FusionDecision CpuInstructionFusion::ShouldFuse(HloInstruction* consumer,
     return FusionDecision::Forbid("Fusion is not profitable.");
   }
 
-  // Real trigonometric instructions stay out of IsExpensive so multi-consumer
-  // duplication remains allowed, but a reusing consumer would evaluate them
-  // once per reuse. Effective scalars are exempt because they are loop
-  // invariant.
-  if (HloPredicateIsOp<HloOpcode::kCos, HloOpcode::kSin, HloOpcode::kTan>(
-          producer) &&
-      !ShapeUtil::IsEffectiveScalar(producer->shape()) &&
-      ReusesOperandElements(consumer, operand_index)) {
-    return FusionDecision::Forbid(
-        "Fusion would repeat a trigonometric function for each reuse of its "
-        "result.");
-  }
-
   RETURN_IF_NOT_FUSIBLE(InstructionFusion::ShouldFuse(consumer, operand_index));
 
   // Keep the number of distinct operands of a loop fusion within a budget.
