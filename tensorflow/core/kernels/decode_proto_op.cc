@@ -29,6 +29,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
@@ -61,6 +62,14 @@ using ::tensorflow::protobuf::internal::WireFormatLite;
 using ::tensorflow::protobuf::io::CodedInputStream;
 
 const bool kFailOnDecodeError = true;
+
+absl::Status ValidateSerializedProtoSize(size_t size) {
+  if (size > std::numeric_limits<int>::max()) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "Serialized proto is too large for int: ", size));
+  }
+  return absl::OkStatus();
+}
 
 // Used to store the default value of a protocol message field, casted to the
 // type of the output tensor.
@@ -832,6 +841,7 @@ class DecodeProtoOp : public OpKernel {
   // Copy a serialized message to binary, e.g. to handle text proto inputs.
   void ReserializeMessage(OpKernelContext* ctx, const tstring& buf,
                           tstring* binary_buf) {
+    OP_REQUIRES_OK(ctx, ValidateSerializedProtoSize(buf.size()));
     // Handle text protos by translating them to binary.
     std::unique_ptr<Message> message(message_prototype_->New());
     OP_REQUIRES(ctx, message,
@@ -857,8 +867,9 @@ class DecodeProtoOp : public OpKernel {
                    Tensor* sizes_tensor, std::vector<int32_t>* max_sizes) {
     int field_count = fields_.size();
 
+    OP_REQUIRES_OK(ctx, ValidateSerializedProtoSize(buf.size()));
     CodedInputStream input(reinterpret_cast<const uint8_t*>(buf.c_str()),
-                           buf.size());
+                           static_cast<int>(buf.size()));
 
     std::vector<int32_t> field_sizes(field_count, 0);
     std::vector<CountCollector> counters;
@@ -954,8 +965,9 @@ class DecodeProtoOp : public OpKernel {
       }
 
       // Fill in output tensors from the wire.
+      OP_REQUIRES_OK(ctx, ValidateSerializedProtoSize(buf.size()));
       CodedInputStream input(reinterpret_cast<const uint8_t*>(buf.c_str()),
-                             buf.size());
+                             static_cast<int>(buf.size()));
       absl::Status st = Collect(&input, absl::MakeSpan(collectors));
       if (st.ok() && !input.ConsumedEntireMessage()) {
         st = absl::DataLossError(

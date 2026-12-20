@@ -13,14 +13,18 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include <cstddef>
 #include <string>
 
+#include <gmock/gmock.h>
+#include "absl/status/status.h"
 #include "tensorflow/core/framework/fake_input.h"
 #include "tensorflow/core/framework/node_def_builder.h"
 #include "tensorflow/core/framework/tensor.h"
 #include "tensorflow/core/framework/tensor_testutil.h"
 #include "tensorflow/core/kernels/ops_testutil.h"
 #include "tensorflow/core/platform/test.h"
+#include "tensorflow/core/platform/tstring.h"
 
 namespace tensorflow {
 namespace {
@@ -28,18 +32,21 @@ namespace {
 class DecodeProtoOpTest : public OpsTestBase {
  protected:
   void Init(const std::string& message_type, const std::string& field,
-            DataType dtype) {
+            DataType dtype, bool sanitize = false) {
     TF_ASSERT_OK(NodeDefBuilder("op", "DecodeProtoV2")
                      .Input(FakeInput(DT_STRING))
                      .Attr("message_type", message_type)
                      .Attr("field_names", {field})
                      .Attr("output_types", {dtype})
+                     .Attr("sanitize", sanitize)
                      .Finalize(node_def()));
     TF_ASSERT_OK(InitOp());
   }
 };
 
 using std::string_literals::operator""s;
+
+constexpr char kTensorProtoDoubleValTag = 0x31;
 
 TEST_F(DecodeProtoOpTest, NonRepeatedPackedFieldLastValueWins) {
   // tensorflow.TensorShapeProto has `bool unknown_rank = 3`. Tag 0x18 is that
@@ -85,6 +92,43 @@ TEST_F(DecodeProtoOpTest, RepeatedPackedFieldEmptyAtEnd) {
                                    test::AsTensor<int32_t>({2}, {1, 1}));
   test::ExpectTensorEqual<int64_t>(*GetOutput(1),
                                    test::AsTensor<int64_t>({1, 2}, {1, 2}));
+}
+
+TEST_F(DecodeProtoOpTest, SerializedProtoLargerThanIntMaxIsRejected) {
+  if (sizeof(size_t) < 8) {
+    GTEST_SKIP() << "view length requires 64-bit size_t";
+  }
+  Init("tensorflow.TensorProto", "double_val", DT_DOUBLE);
+  // Use a view so the test needs only one byte of backing storage. Tag 0x31 is
+  // TensorProto.double_val (fixed64); without the length check, the narrowed
+  // length makes CodedInputStream copy with a negative size.
+  tstring serialized;
+  serialized.assign_as_view(&kTensorProtoDoubleValTag, (size_t{1} << 31) + 1);
+  AddInputFromArray<tstring>(TensorShape({}), {serialized});
+
+  const absl::Status status = RunOpKernel();
+  EXPECT_TRUE(absl::IsInvalidArgument(status)) << status;
+  EXPECT_THAT(status.message(),
+              ::testing::HasSubstr(
+                  "Serialized proto is too large for int: 2147483649"));
+}
+
+TEST_F(DecodeProtoOpTest,
+       SanitizedSerializedProtoLargerThanIntMaxIsRejected) {
+  if (sizeof(size_t) < 8) {
+    GTEST_SKIP() << "view length requires 64-bit size_t";
+  }
+  Init("tensorflow.TensorProto", "double_val", DT_DOUBLE,
+       /*sanitize=*/true);
+  tstring serialized;
+  serialized.assign_as_view(&kTensorProtoDoubleValTag, (size_t{1} << 31) + 1);
+  AddInputFromArray<tstring>(TensorShape({}), {serialized});
+
+  const absl::Status status = RunOpKernel();
+  EXPECT_TRUE(absl::IsInvalidArgument(status)) << status;
+  EXPECT_THAT(status.message(),
+              ::testing::HasSubstr(
+                  "Serialized proto is too large for int: 2147483649"));
 }
 
 }  // namespace
