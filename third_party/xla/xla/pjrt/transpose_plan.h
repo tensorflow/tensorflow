@@ -101,9 +101,10 @@ struct Loop {
   // Number of parallel threads to use for this loop.
   int64_t parallelism = -1;
 
-  // Chunk-partitioning alignment granularity for this loop (1 unless aligned
-  // to a cache line, ef57 float pair, or sub-byte byte boundary).
-  int64_t inc = 1;
+  // Minimum step size (in iterations) when partitioning this loop across chunks
+  // (1 unless constrained by cache-line, ef57 pair, sub-byte, or
+  // `chunk_alignment_bytes` boundaries).
+  int64_t chunk_step = 1;
 
   // Is this loop which should remain contiguous to ensure the requested
   // chunk contiguity?
@@ -129,6 +130,7 @@ struct PlanOptions {
   int num_threads = 1;
   ChunkContiguity chunk_contiguity = ChunkContiguity::kNone;
   bool chunk_leading_dim_as_planes = false;
+  int64_t chunk_alignment_bytes = 1;
   std::optional<uint8_t> tile_padding;
 };
 

@@ -416,27 +416,6 @@ INSTANTIATE_TEST_SUITE_P(
 
 TEST(TiledLinearizerTest, ChunkedDynamicAndTailPaddingEdgeCases) {
   constexpr int64_t kTargetChunkBytes = 4096;
-  // Unaligned tail padding (tail_pad_bytes = 256 B % 512 != 0): rejected on
-  // H2D, accepted on D2H (which does not read tail padding).
-  {
-    ASSERT_OK_AND_ASSIGN(
-        Shape dev_shape,
-        ParseShape("bf16[4,17,130]{2,1,0:T(8,128)(2,1)L(24704)}"));
-    Shape host_shape = ShapeUtil::MakeShapeWithDescendingLayout(
-        dev_shape.element_type(), dev_shape.dimensions());
-    EXPECT_EQ(TiledLinearizer::CreateChunkedTransposePlan(
-                  /*is_h2d=*/true, host_shape, std::nullopt, dev_shape,
-                  kTargetChunkBytes, /*offset_alignment=*/64,
-                  /*size_alignment=*/512,
-                  /*split_wide_elements_into_32bit_planes=*/true),
-              nullptr);
-    EXPECT_NE(TiledLinearizer::CreateChunkedTransposePlan(
-                  /*is_h2d=*/false, host_shape, std::nullopt, dev_shape,
-                  kTargetChunkBytes, /*offset_alignment=*/64,
-                  /*size_alignment=*/512,
-                  /*split_wide_elements_into_32bit_planes=*/true),
-              nullptr);
-  }
   // Multi-plane shape with non-dividing tail padding is rejected.
   {
     ASSERT_OK_AND_ASSIGN(Shape dev_shape,

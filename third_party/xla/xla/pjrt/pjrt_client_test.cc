@@ -1476,13 +1476,20 @@ TEST(PjRtClientTest, ChunkedLinearizeAndDelinearizeRoundTrip) {
                   /*host_byte_strides=*/std::nullopt, aligned_dma_device),
               nullptr);
     Shape unaligned_dma_host = ShapeUtil::MakeShape(BF16, {2, 15, 126, 257});
-    Shape unaligned_dma_device = make_bf16_tiled(unaligned_dma_host);
+    Shape unaligned_dma_device =
+        make_bf16_tiled(unaligned_dma_host, &unaligned_dma_host.layout());
     unaligned_dma_device.mutable_layout()->mutable_tiles()->assign(
         {Tile({2, 128}), Tile({2, 1})});
-    EXPECT_EQ(common_client->CreateChunkedTransposePlan(
-                  /*is_h2d=*/true, unaligned_dma_host,
-                  /*host_byte_strides=*/std::nullopt, unaligned_dma_device),
-              nullptr);
+    std::shared_ptr<TransposePlan> aligned_split_plan =
+        common_client->CreateChunkedTransposePlan(
+            /*is_h2d=*/true, unaligned_dma_host,
+            /*host_byte_strides=*/std::nullopt, unaligned_dma_device);
+    ASSERT_NE(aligned_split_plan, nullptr);
+    EXPECT_EQ(aligned_split_plan->Parallelism(), 2);
+    for (int c = 0; c < aligned_split_plan->Parallelism(); ++c) {
+      EXPECT_EQ(aligned_split_plan->OutputChunkOffsetBytes(c) % 1024, 0);
+      EXPECT_EQ(aligned_split_plan->OutputChunkSizeBytes(c) % 1024, 0);
+    }
   }
 
   ASSERT_OK_AND_ASSIGN(Literal src_literal, MakeFakeLiteral(host_shape));

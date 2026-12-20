@@ -327,7 +327,7 @@ class PipelinedChunkedTransfer {
         next_chunk_(num_stages - 1),
         in_flight_stages_(num_stages) {
     DCHECK_GE(prefix_bytes_, 0);
-    DCHECK(is_h2d_ || (prefix_bytes_ == 0 && tail_pad_bytes_ == 0));
+    DCHECK(is_h2d_ || prefix_bytes_ == 0);
   }
 
   void Start(std::shared_ptr<PipelinedChunkedTransfer> self, int num_stages) {
@@ -644,7 +644,7 @@ void RunPipelinedChunkedTransfer(
       num_planes * (DeviceChunkOffsetBytes(*plan, is_h2d, last_chunk) +
                     DeviceChunkSizeBytes(*plan, is_h2d, last_chunk));
   CHECK_GE(total_device_bytes, tiled_bytes);
-  const size_t tail_pad_bytes = is_h2d ? total_device_bytes - tiled_bytes : 0;
+  const size_t tail_pad_bytes = total_device_bytes - tiled_bytes;
   // Record total linearized/delinearized bytes up front when the chunked
   // transfer is scheduled.
   client->raw_client()->RecordLinearizeBytes(

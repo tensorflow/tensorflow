@@ -2088,6 +2088,7 @@ struct Planner {
   int num_chunk_planes = 1;
   int64_t chunk_plane_stride_bytes = 0;
   int plane_a_dim = -1;
+  int64_t chunk_alignment_bytes = 1;
   std::optional<uint8_t> tile_padding;
 
   // Padded input and output sizes in number of elements, accounting for tiling
@@ -2417,9 +2418,10 @@ static absl::Status CheckLoopGroupInvariants(
 
 std::string Loop::ToString() const {
   return absl::StrFormat(
-      "g%d[unit=%d,inc=%d,is_plane=%d,lda=%d,ldb=%d,parallelism=%d,"
+      "g%d[unit=%d,chunk_step=%d,is_plane=%d,lda=%d,ldb=%d,parallelism=%d,"
       "contiguity=%d]",
-      group_id, unit_size, inc, is_plane, lda, ldb, parallelism, contiguity);
+      group_id, unit_size, chunk_step, is_plane, lda, ldb, parallelism,
+      contiguity);
 }
 
 // Builds the naive (pre-`OptimizePlan`) `Plan` tree for a single chunk from its
@@ -2939,6 +2941,24 @@ absl::StatusOr<FlattenedPlan> BuildTransposePlan(const PlanOptions& o) {
     return InvalidArgument("num_threads argument must be >= 1, got: %d",
                            o.num_threads);
   }
+  constexpr int64_t kMaxChunkAlignmentBytes = 32 * 1024;
+  if (o.chunk_alignment_bytes < 1 ||
+      o.chunk_alignment_bytes > kMaxChunkAlignmentBytes) {
+    return InvalidArgument("chunk_alignment_bytes out of range, got: %d",
+                           o.chunk_alignment_bytes);
+  }
+  if (o.chunk_alignment_bytes > 1 &&
+      o.chunk_contiguity == ChunkContiguity::kNone) {
+    return InvalidArgument(
+        "chunk_alignment_bytes > 1 requires chunk_contiguity != kNone");
+  }
+  if (o.chunk_alignment_bytes > 1 &&
+      o.chunk_contiguity == ChunkContiguity::kInput &&
+      o.input_striding.has_value()) {
+    return InvalidArgument(
+        "chunk_alignment_bytes > 1 with kInput cannot be combined with "
+        "input_striding");
+  }
   int ndim = o.dims.size();
   if (o.chunk_leading_dim_as_planes) {
     if (ndim == 0) {
@@ -3100,6 +3120,7 @@ absl::StatusOr<FlattenedPlan> BuildTransposePlan(const PlanOptions& o) {
   }
   plan.transformation = transformation;
   plan.chunk_contiguity = o.chunk_contiguity;
+  plan.chunk_alignment_bytes = o.chunk_alignment_bytes;
   plan.tile_padding = o.tile_padding;
 
   auto validate_subbyte = [&](const char* op_name, const char* bits_name,
@@ -3252,14 +3273,14 @@ void PartitionLoops(int num_chunks, absl::Span<const Loop> loop_order,
 
       DCHECK(CanParallelizeLoop(base_loop, loop_order, group_bounds));
       const int64_t iterations = extents[i];
-      const int64_t blocks = CeilOfRatio(iterations, base_loop.inc);
+      const int64_t blocks = CeilOfRatio(iterations, base_loop.chunk_step);
       const int64_t blocks_per_task =
           CeilOfRatio<int64_t>(blocks, base_loop.parallelism);
 
-      const int64_t start =
-          std::min(iterations, task_id * blocks_per_task * base_loop.inc);
-      const int64_t end =
-          std::min(iterations, (task_id + 1) * blocks_per_task * base_loop.inc);
+      const int64_t start = std::min(
+          iterations, task_id * blocks_per_task * base_loop.chunk_step);
+      const int64_t end = std::min(
+          iterations, (task_id + 1) * blocks_per_task * base_loop.chunk_step);
       const int64_t count = end - start;
       const int g = base_loop.group_id;
       DCHECK_EQ(chunk_bounds[chunk_id][g], group_bounds[g]);
@@ -3487,9 +3508,9 @@ absl::Status Planner::Initialize() {
     num_chunks_requested = 1;
   }
 
-  // Set chunk-partitioning alignment (`Loop::inc`) on the stride-1 axes: keep
-  // sub-byte chunks byte-aligned, ef57 chunks float-pair-aligned, and 2D
-  // transpose chunks aligned to 64-byte cache lines
+  // Set chunk-partitioning granularity (`Loop::chunk_step`) on the stride-1
+  // axes: keep sub-byte chunks byte-aligned, ef57 chunks float-pair-aligned,
+  // and 2D transpose chunks aligned to 64-byte cache lines
   // (`kMaxOuterBlockSizeBytes`). Kernel selection itself is deferred to
   // `OptimizePlan` below.
   const int input_elements_per_byte =
@@ -3514,19 +3535,37 @@ absl::Status Planner::Initialize() {
   const int input_align = element_alignment(/*for_output=*/false);
   const int output_align = element_alignment(/*for_output=*/true);
   if (loop_a_idx >= 0 && loop_a_idx == loop_b_idx) {
-    loop_order[loop_a_idx].inc = std::max(input_align, output_align);
+    loop_order[loop_a_idx].chunk_step = std::max(input_align, output_align);
   } else {
     const int64_t cacheline_elems =
         std::max<int64_t>(1, kMaxOuterBlockSizeBytes / elem_size_in_bytes);
     auto align_axis = [&](Loop& l, int64_t align) {
       const int64_t trip = MaxValidTripCount(l, loop_order, group_bounds);
-      l.inc = RoundUpTo<int64_t>(std::min(trip, cacheline_elems), align);
+      l.chunk_step = RoundUpTo<int64_t>(std::min(trip, cacheline_elems), align);
     };
     if (loop_b_idx >= 0) {
       align_axis(loop_order[loop_b_idx], output_align);
     }
     if (loop_a_idx >= 0) {
       align_axis(loop_order[loop_a_idx], input_align);
+    }
+  }
+  if (chunk_alignment_bytes > 1) {
+    const bool out_contig = chunk_contiguity == ChunkContiguity::kOutput;
+    const int64_t align_units =
+        chunk_alignment_bytes *
+        (out_contig ? output_elements_per_byte : input_elements_per_byte);
+    for (Loop& l : loop_order) {
+      const int64_t stride = out_contig ? l.ldb : l.lda;
+      if (!l.is_plane && stride > 0) {
+        // Every interior chunk boundary sits at `k * l.chunk_step`, advancing
+        // the contiguous buffer by `k * l.chunk_step * stride` units; make
+        // `l.chunk_step` a multiple of `align_units / gcd(stride, align_units)`
+        // so that product is always divisible by `align_units`.
+        const int64_t step_align = align_units / std::gcd(stride, align_units);
+        l.chunk_step = std::min(LoopExtent(l, loop_order, group_bounds),
+                                std::lcm(l.chunk_step, step_align));
+      }
     }
   }
 
@@ -3938,19 +3977,19 @@ int Planner::ChooseParallelizationStrategy() {
                : MaxValidTripCount(loop, loop_order, group_bounds);
   };
   auto loop_iterations = [&](const Loop& loop) {
-    return CeilOfRatio<int64_t>(loop_size(loop), loop.inc);
+    return CeilOfRatio<int64_t>(loop_size(loop), loop.chunk_step);
   };
 
   // Estimate the number of bytes each iteration of each loop processes.
   absl::InlinedVector<int64_t, 4> work_in_bytes(loop_order.size());
   int64_t acc = elem_size_in_bytes;
   for (const Loop& l : loop_order) {
-    acc *= l.inc;
+    acc *= l.chunk_step;
   }
   auto work_it = work_in_bytes.rbegin();
   for (auto it = loop_order.rbegin(); it != loop_order.rend(); ++it) {
     *work_it++ = acc;
-    acc = (acc / it->inc) * loop_size(*it);
+    acc = (acc / it->chunk_step) * loop_size(*it);
   }
   VLOG(7) << "Per-loop iteration work in bytes: "
           << absl::StrJoin(work_in_bytes, ",");
@@ -4351,7 +4390,7 @@ bool CacheBlockLoops(std::vector<Loop>& loops,
     outer.unit_size *= factor;
     outer.lda *= factor;
     outer.ldb *= factor;
-    outer.inc = 1;
+    outer.chunk_step = 1;
     dst.push_back(outer);
     dst.push_back(orig);
   };

@@ -169,6 +169,14 @@ class TransposePlan {
     // full-buffer `Execute()` is not supported.
     bool chunk_leading_dim_as_planes = false;
 
+    // Required byte alignment (1 to 32 KiB, inclusive) for chunk boundaries on
+    // the contiguous side. Requires `chunk_contiguity != kNone`, and no
+    // `input_striding` when `chunk_contiguity == kInput`. When `> 1`, every
+    // chunk's start offset (and every non-final chunk's byte size) is
+    // guaranteed to be a multiple of `chunk_alignment_bytes`; the final chunk's
+    // byte size is also a multiple whenever the total contiguous plane size is.
+    int64_t chunk_alignment_bytes = 1;
+
     // If set, fills every padding byte in the tiled output buffer with this
     // value. When `dest_bits_per_element` is set, the low
     // `dest_bits_per_element` bits are repeated for each padded sub-byte
@@ -314,6 +322,7 @@ struct TransposePlanCacheKey {
   int num_threads;
   TransposePlan::ChunkContiguity chunk_contiguity;
   bool chunk_leading_dim_as_planes;
+  int64_t chunk_alignment_bytes;
   std::optional<uint8_t> tile_padding;
 
   bool operator==(const TransposePlanCacheKey& other) const = default;

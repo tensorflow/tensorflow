@@ -117,6 +117,7 @@ TiledLinearizer::CreateChunkedTransposePlan(
   TransposePlan::Options options;
   options.elem_size_in_bytes = elem_byte_width;
   options.chunk_leading_dim_as_planes = has_planes;
+  options.chunk_alignment_bytes = size_alignment;
   if (has_planes && (element_type == F64 || element_type == C128)) {
     options.transformation = is_h2d ? TransposePlan::Transformation::kF64ToEf57
                                     : TransposePlan::Transformation::kEf57ToF64;
@@ -203,17 +204,6 @@ TiledLinearizer::CreateChunkedTransposePlan(
     return nullptr;
   }
   std::shared_ptr<TransposePlan> plan = *std::move(cached);
-  if (offset_alignment > 1 || size_alignment > 1) {
-    for (int i = 0; i < plan->Parallelism(); ++i) {
-      const int64_t offset = is_h2d ? plan->OutputChunkOffsetBytes(i)
-                                    : plan->InputChunkOffsetBytes(i);
-      const int64_t size =
-          is_h2d ? plan->OutputChunkSizeBytes(i) : plan->InputChunkSizeBytes(i);
-      if (offset % offset_alignment != 0 || size % size_alignment != 0) {
-        return nullptr;
-      }
-    }
-  }
   const int last_chunk = plan->Parallelism() - 1;
   const int64_t tiled_bytes =
       plan->NumChunkPlanes() *
@@ -223,10 +213,8 @@ TiledLinearizer::CreateChunkedTransposePlan(
                : plan->InputChunkSizeBytes(last_chunk)));
   const int64_t tail_pad_bytes = total_device_bytes - tiled_bytes;
   CHECK_GE(tail_pad_bytes, 0);
-  // Multi-plane layouts pack planes back-to-back without inter-plane padding,
-  // and on H2D `tail_pad_bytes` is appended to the last chunk's DMA.
-  if (tail_pad_bytes > 0 &&
-      (has_planes || (is_h2d && tail_pad_bytes % size_alignment != 0))) {
+  // Multi-plane layouts pack planes back-to-back without inter-plane padding.
+  if (has_planes && tail_pad_bytes > 0) {
     return nullptr;
   }
   return plan;
