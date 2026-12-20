@@ -17,10 +17,13 @@ limitations under the License.
 
 #include <sys/stat.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -29,6 +32,9 @@ limitations under the License.
 #include "absl/algorithm/container.h"
 #include "absl/base/const_init.h"
 #include "absl/base/thread_annotations.h"
+#include "absl/container/btree_map.h"
+#include "absl/container/flat_hash_map.h"
+#include "absl/container/inlined_vector.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/statusor.h"
@@ -38,6 +44,7 @@ limitations under the License.
 #include "absl/types/span.h"
 #include "xla/runtime/buffer_use.h"
 #include "xla/runtime/resource_use.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/util.h"
 
 namespace xla {
@@ -52,16 +59,80 @@ static auto EdgePredicate(ExecutionGraph::NodeId id) {
   return [id](const ExecutionGraph::NodeEdge& edge) { return edge.id == id; };
 }
 
-// If any of the resource uses requires execution edge, we return kExecution
-// edge kind, otherwise we return kScheduling edge kind.
-static auto EdgeKind(absl::Span<const ResourceUse> resource_uses) {
-  auto requires_execution_edge = [](const ResourceUse& resource_use) {
-    auto kind = resource_use.resource()->kind();
-    return ExecutionGraph::NodeEdge::KindOf(kind) == kExecution;
-  };
-  return absl::c_any_of(resource_uses, requires_execution_edge) ? kExecution
-                                                                : kScheduling;
+namespace {
+
+// The latest uses of a resource or of a part of a buffer allocation: the last
+// operation that wrote it and the operations that read it since.
+struct LatestUses {
+  std::optional<ExecutionGraph::NodeId> writer;
+  absl::InlinedVector<ExecutionGraph::NodeId, 4> readers;
+};
+
+// Latest uses of one buffer allocation. The entry at key k describes the points
+// in [k, next key); points below the first key are unused.
+using AllocationUses = absl::btree_map<uint64_t, LatestUses>;
+
+// Half-open range of points `[begin, end)` covered by a slice in its
+// allocation.
+struct PointRange {
+  uint64_t begin;
+  uint64_t end;
+};
+
+// Returns the half-open range of points that `slice` covers in its allocation.
+// Point 2 * i + 1 stands for byte i and point 2 * i for the boundary before it:
+// a non-empty slice covers its bytes and the boundaries between them, an empty
+// slice covers the boundary at its offset. Two slices of one allocation then
+// conflict by the rule of `BufferUse::ReadWriteSet::HasConflicts`
+// (`a.OverlapsWith(b) || a == b`) iff their ranges intersect.
+// Requires `slice.offset() >= 0`, `slice.size() >= 0`, and
+// `slice.offset() <= std::numeric_limits<int64_t>::max() - slice.size()`.
+PointRange SlicePointRange(const BufferAllocation::Slice& slice) {
+  const uint64_t begin = 2 * static_cast<uint64_t>(slice.offset());
+  if (slice.empty()) {
+    return {begin, begin + 1};
+  }
+  return {begin + 1, begin + 2 * static_cast<uint64_t>(slice.size())};
 }
+
+// Makes `pos` a key of `ranges`, with the uses of the range that it splits, and
+// returns its entry.
+AllocationUses::iterator SplitAt(AllocationUses& ranges, uint64_t pos) {
+  AllocationUses::iterator it = ranges.lower_bound(pos);
+  if (it != ranges.end() && it->first == pos) {
+    return it;
+  }
+  // Copy before inserting because btree insertion invalidates references.
+  LatestUses inherited =
+      it == ranges.begin() ? LatestUses{} : std::prev(it)->second;
+  return ranges.emplace_hint(it, pos, std::move(inherited));
+}
+
+// Appends to `in_edges` an edge of `kind` from every operation in `uses` that
+// a read (or, if `is_write`, a write) by `node` conflicts with, then records
+// that access in `uses`. May append duplicates and edges from `node` itself.
+void RecordUse(LatestUses& uses, ExecutionGraph::NodeId node, bool is_write,
+               ExecutionGraph::NodeEdge::Kind kind,
+               std::vector<ExecutionGraph::NodeEdge>& in_edges) {
+  if (uses.writer.has_value()) {
+    in_edges.push_back(ExecutionGraph::NodeEdge{kind, *uses.writer});
+  }
+  if (is_write) {
+    for (ExecutionGraph::NodeId reader : uses.readers) {
+      in_edges.push_back(ExecutionGraph::NodeEdge{kind, reader});
+    }
+    uses.writer = node;
+    uses.readers.clear();
+  } else {
+    // The uses of one operation are processed back to back, so a node that
+    // already reads this is the last reader.
+    if (uses.readers.empty() || uses.readers.back() != node) {
+      uses.readers.push_back(node);
+    }
+  }
+}
+
+}  // namespace
 
 ExecutionGraph::ExecutionGraph(NodesEdges nodes_in_edges,
                                NodesEdges nodes_out_edges,
@@ -112,37 +183,71 @@ absl::StatusOr<ExecutionGraph> ExecutionGraph::Create(
 
   std::vector<NodeDefBuilder> builders(operations.size());
 
-  std::vector<BufferUse::ReadWriteSet> buffer_rwsets(operations.size());
-  std::vector<ResourceUse::ReadWriteSet> resource_rwsets(operations.size());
-
-  // TODO(ezhulenev): This is very inefficient O(N^2) complexity algorithm
-  // that will create a lot of redundant edges. We can do much better by
-  // stopping traversal once we prove that we already have dependencies on the
-  // most recent updates that touch the whole buffer slice.
+  // For every resource and every part of every buffer allocation, the latest
+  // writer and the readers since that write. An operation gets edges only from
+  // these: any other operation it conflicts with precedes one of them through
+  // edges of at least the same kind, so the transitive reduction below gives
+  // the same graph as an edge for every conflicting pair would.
+  absl::flat_hash_map<BufferAllocation::Index, AllocationUses>
+      latest_buffer_uses;
+  absl::flat_hash_map<const Resource*, LatestUses> latest_resource_uses;
 
   for (NodeId i = 0; i < operations.size(); ++i) {
     VLOG(2) << "Processing operation " << i << " " << operations[i]->ToString();
     builders[i].id = i;
 
     const Operation* op = operations[i];
-    buffer_rwsets[i].AddAll(op->BufferUses());
-    resource_rwsets[i].AddAll(op->ResourceUses());
+    std::vector<NodeEdge>& in_edges = builders[i].in_edges;
 
-    for (NodeId j = 0; j < i; ++j) {
-      if (buffer_rwsets[j].HasConflicts(buffer_rwsets[i])) {
-        // If we have buffer conflicts we must add an execution edge to
-        // guarantee that we don't have data races at run time.
-        builders[j].out_edges.push_back(NodeEdge{kExecution, i});
-        builders[i].in_edges.push_back(NodeEdge{kExecution, j});
-
-      } else if (resource_rwsets[j].HasConflicts(resource_rwsets[i])) {
-        // If we have resource conflicts, we must check resources that are
-        // accessed by both nodes to find out what kind of edge we need to add.
-        auto kind = EdgeKind(resource_rwsets[j].Conflicts(resource_rwsets[i]));
-        builders[j].out_edges.push_back(NodeEdge{kind, i});
-        builders[i].in_edges.push_back(NodeEdge{kind, j});
-        VLOG(2) << "Added edge " << j << " -> " << i << " " << kind;
+    // If we have buffer conflicts we must add an execution edge to guarantee
+    // that we don't have data races at run time.
+    for (const BufferUse& use : op->BufferUses()) {
+      const BufferAllocation::Slice& slice = use.slice();
+      if (slice.allocation() == nullptr || slice.offset() < 0 ||
+          slice.size() < 0 ||
+          slice.offset() > std::numeric_limits<int64_t>::max() - slice.size()) {
+        return InvalidArgument("Invalid buffer slice %s", slice.ToString());
       }
+      AllocationUses& ranges = latest_buffer_uses[slice.index()];
+      const auto [begin, end] = SlicePointRange(slice);
+      const bool is_write = use.access() == BufferUse::MemoryAccess::kWrite;
+      SplitAt(ranges, end);
+      const auto first = SplitAt(ranges, begin);
+      auto last = first;
+      for (; last->first < end; ++last) {
+        RecordUse(last->second, i, is_write, kExecution, in_edges);
+      }
+      if (is_write) {
+        // The entries of the written range are now equal; keep the first.
+        ranges.erase(std::next(first), last);
+      }
+    }
+
+    // Resource conflicts need the kind of edge that the resource asks for.
+    for (const ResourceUse& use : op->ResourceUses()) {
+      if (use.resource() == nullptr) {
+        continue;
+      }
+      const bool is_write = use.access() == ResourceUse::kWrite;
+      const NodeEdge::Kind kind = NodeEdge::KindOf(use.resource()->kind());
+      RecordUse(latest_resource_uses[use.resource().get()], i, is_write, kind,
+                in_edges);
+    }
+
+    // Drop edges from the operation itself and keep one edge per predecessor,
+    // the strongest, sorted by node id.
+    std::erase_if(in_edges, EdgePredicate(i));
+    absl::c_sort(in_edges, [](const NodeEdge& a, const NodeEdge& b) {
+      return a.id != b.id ? a.id < b.id : a.kind > b.kind;
+    });
+    in_edges.erase(std::unique(in_edges.begin(), in_edges.end(),
+                               [](const NodeEdge& a, const NodeEdge& b) {
+                                 return a.id == b.id;
+                               }),
+                   in_edges.end());
+    for (const NodeEdge& edge : in_edges) {
+      builders[edge.id].out_edges.push_back(NodeEdge{edge.kind, i});
+      VLOG(2) << "Added edge " << edge.id << " -> " << i << " " << edge.kind;
     }
   }
 
