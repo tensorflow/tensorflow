@@ -368,6 +368,10 @@ common:tpu --define=framework_shared_object=true
 common:tpu --copt=-DLIBTPU_ON_GCE
 common:tpu --define=enable_mlir_bridge=true
 
+# ROCm-specific config, kept in its own file to keep this one focused on
+# cross-backend options.
+try-import %workspace%/tensorflow/tools/ci_build/linux/rocm/rocm.bazelrc
+
 common:sycl --config=clang_local
 common:sycl --crosstool_top=@local_config_sycl//crosstool:toolchain
 common:sycl --define=using_sycl=true
@@ -749,10 +753,6 @@ try-import %workspace%/.tf_configure.bazelrc
 
 # Load rc file with user-specific options.
 try-import %workspace%/.bazelrc.user
-
-# ROCm-specific config, kept in its own file to keep this one focused on
-# cross-backend options.
-try-import %workspace%/tensorflow/tools/ci_build/linux/rocm/rocm.bazelrc
 
 # Here are bazelrc configs for release builds
 # Build TensorFlow v2.
