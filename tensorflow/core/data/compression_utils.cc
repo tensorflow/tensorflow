@@ -227,10 +227,11 @@ absl::Status UncompressElement(const CompressedElement& compressed,
       out->emplace_back(metadata.dtype(), shape);
       TensorBuffer* buffer = DMAHelper::buffer(&out->back());
       if (buffer && num_elements > 0) {
-        if (metadata.uncompressed_bytes(0) > buffer->size()) {
+        if (metadata.uncompressed_bytes(0) != buffer->size()) {
           return absl::InvalidArgumentError(absl::StrCat(
               "uncompressed_bytes (", metadata.uncompressed_bytes(0),
-              ") exceeds allocated buffer size (", buffer->size(), ")"));
+              ") does not match allocated buffer size (", buffer->size(),
+              ")"));
         }
         iov.Add(buffer->data(), metadata.uncompressed_bytes(0));
       }
