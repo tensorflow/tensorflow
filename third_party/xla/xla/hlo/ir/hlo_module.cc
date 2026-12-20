@@ -234,12 +234,11 @@ HloComputation* HloModule::AddEntryComputationWithLayouts(
 }
 
 absl::Status HloModule::RemoveEmbeddedComputation(HloComputation* to_remove) {
-  auto it =
-      absl::c_find_if(computations_, [to_remove](const auto& computation) {
-        return computation.get() == to_remove;
-      });
-  TF_RET_CHECK(it != computations_.end());
-  return RemoveEmbeddedComputation(it);
+  TF_RET_CHECK(to_remove != nullptr);
+  const int32_t idx = to_remove->index_in_module_;
+  TF_RET_CHECK(idx >= 0 && static_cast<size_t>(idx) < computations_.size() &&
+               computations_[idx].get() == to_remove);
+  return RemoveEmbeddedComputation(computations_.begin() + idx);
 }
 
 absl::Status HloModule::RemoveEmbeddedComputation(
@@ -252,6 +251,7 @@ absl::Status HloModule::RemoveEmbeddedComputation(
   topological_sort_.RemoveNode(computation.get());
 
   to_be_deleted_computations_.push_back(std::move(*to_remove));
+  to_be_deleted_computations_.back()->index_in_module_ = -1;
   to_be_deleted_computations_.back()->ClearCalledComputations();
   // Moving a unique_ptr from computations_ to to_be_deleted_computations_ will
   // morally reset() the unique_ptr in computations_.
