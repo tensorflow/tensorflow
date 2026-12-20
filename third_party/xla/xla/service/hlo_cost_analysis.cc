@@ -1753,13 +1753,18 @@ HloCostAnalysis::ProcessSubcomputation(HloComputation* computation) {
 
   ScopedTraversalState scoped_state(this);
 
-  // Reserve flat_hash_map buckets for existing plus new entries (visit_state_
-  // is keyed by unique_id(), not indexed by ID).
+  // Only reserve when capacity is actually insufficient; calling reserve()
+  // unconditionally after erasing `computation`'s entries above forces Swiss
+  // table rehashes when tombstones lowered `growth_left`.
   const size_t target_size =
       hlo_properties_.size() + computation->instruction_count();
-  ReserveVisitStates(static_cast<int>(
-      std::min<size_t>(target_size, std::numeric_limits<int>::max())));
-  hlo_properties_.reserve(target_size);
+  if (VisitStateCapacity() < target_size) {
+    ReserveVisitStates(static_cast<int>(
+        std::min<size_t>(target_size, std::numeric_limits<int>::max())));
+  }
+  if (hlo_properties_.capacity() < target_size) {
+    hlo_properties_.reserve(target_size);
+  }
 
   ABSL_RETURN_IF_ERROR(computation->Accept(this));
   Properties result = properties_sum_;
