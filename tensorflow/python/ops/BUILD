@@ -1845,7 +1845,9 @@ py_library(
         ":image_ops_gen",
         ":math_ops",
         "//tensorflow/python/framework:dtypes",
+        "//tensorflow/python/framework:indexed_slices",
         "//tensorflow/python/framework:ops",
+        "//tensorflow/python/framework:tensor",
     ],
 )
 
@@ -3611,6 +3613,7 @@ cuda_py_strict_test(
     srcs = ["image_grad_test.py"],
     main = "image_grad_test.py",
     shard_count = 5,
+    xla_enabled = True,
     deps = [
         ":image_grad_test_base",
         "//tensorflow/python/platform:client_testlib",
@@ -3636,6 +3639,7 @@ py_library(
         "//tensorflow/python/framework:constant_op",
         "//tensorflow/python/framework:dtypes",
         "//tensorflow/python/framework:errors",
+        "//tensorflow/python/framework:tensor_spec",
         "//tensorflow/python/framework:test_lib",
         "//tensorflow/python/platform:client_testlib",
         "//third_party/py/numpy",
