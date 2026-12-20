@@ -37,6 +37,7 @@ cc_library(
     hdrs = ["buffer_use.h"],
     deps = [
         "//xla:shape_util",
+        "//xla/service:buffer_allocation",
         "//xla/service:buffer_assignment",
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/types:span",
@@ -50,7 +51,7 @@ xla_cc_test(
         ":buffer_use",
         "//xla:shape_util",
         "//xla:xla_data_proto_cc",
-        "//xla/service:buffer_assignment",
+        "//xla/service:buffer_allocation",
         "@com_google_absl//absl/strings",
         "@com_google_googletest//:gtest",
         "@com_google_googletest//:gtest_main",

@@ -112,7 +112,10 @@ class BufferUse {
    public:
     ReadWriteSet();
 
-    void Add(BufferUse use);
+    // Adds the slice of `use` as a read or as a write, depending on its access.
+    void Add(const BufferUse& use);
+    // Adds the slice of `use` as a read (`AddRead`) or as a write (`AddWrite`),
+    // regardless of its access.
     void AddRead(const BufferUse& use);
     void AddWrite(const BufferUse& use);
 
@@ -124,8 +127,8 @@ class BufferUse {
     bool HasConflicts(const ReadWriteSet& other) const;
 
    private:
-    std::vector<BufferUse> read_;
-    std::vector<BufferUse> write_;
+    std::vector<BufferAllocation::Slice> read_;
+    std::vector<BufferAllocation::Slice> write_;
   };
 
   bool operator==(const BufferUse& other) const {

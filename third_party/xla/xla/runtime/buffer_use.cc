@@ -15,17 +15,28 @@ limitations under the License.
 
 #include "xla/runtime/buffer_use.h"
 
-#include <vector>
-
 #include "absl/algorithm/container.h"
 #include "absl/types/span.h"
-#include "xla/service/buffer_assignment.h"
+#include "xla/service/buffer_allocation.h"
 
 namespace xla {
 
+namespace {
+
+// Returns true if `slice` conflicts with one of `slices`: it overlaps it, or
+// both are the same zero-size slice.
+bool ConflictsWithAny(absl::Span<const BufferAllocation::Slice> slices,
+                      const BufferAllocation::Slice& slice) {
+  return absl::c_any_of(slices, [&](const BufferAllocation::Slice& other) {
+    return other.OverlapsWith(slice) || other == slice;
+  });
+}
+
+}  // namespace
+
 BufferUse::ReadWriteSet::ReadWriteSet() = default;
 
-void BufferUse::ReadWriteSet::Add(BufferUse use) {
+void BufferUse::ReadWriteSet::Add(const BufferUse& use) {
   switch (use.access()) {
     case BufferUse::MemoryAccess::kRead:
       AddRead(use);
@@ -37,11 +48,11 @@ void BufferUse::ReadWriteSet::Add(BufferUse use) {
 }
 
 void BufferUse::ReadWriteSet::AddRead(const BufferUse& use) {
-  read_.push_back(use);
+  read_.push_back(use.slice());
 }
 
 void BufferUse::ReadWriteSet::AddWrite(const BufferUse& use) {
-  write_.push_back(use);
+  write_.push_back(use.slice());
 }
 
 void BufferUse::ReadWriteSet::AddAll(absl::Span<const BufferUse> uses) {
@@ -51,26 +62,22 @@ void BufferUse::ReadWriteSet::AddAll(absl::Span<const BufferUse> uses) {
 }
 
 bool BufferUse::ReadWriteSet::HasConflicts(const BufferUse& use) const {
-  // Returns true if `use` overlaps with any of the slices in set.
-  auto overlaps = [](const std::vector<BufferUse>& set, const BufferUse& use) {
-    return absl::c_any_of(set, [&](const BufferUse& other) {
-      return other.slice_.OverlapsWith(use.slice()) ||
-             other.slice_ == use.slice_;
-    });
-  };
-
+  const BufferAllocation::Slice& slice = use.slice();
   return use.access() == MemoryAccess::kWrite
-             ? overlaps(write_, use) || overlaps(read_, use)
-             : overlaps(write_, use);
+             ? ConflictsWithAny(write_, slice) || ConflictsWithAny(read_, slice)
+             : ConflictsWithAny(write_, slice);
 }
 
 bool BufferUse::ReadWriteSet::HasConflicts(const ReadWriteSet& other) const {
-  return absl::c_any_of(
-             other.read_,
-             [&](const BufferUse& other) { return HasConflicts(other); }) ||
-         absl::c_any_of(other.write_, [&](const BufferUse& other) {
-           return HasConflicts(other);
-         });
+  return absl::c_any_of(other.read_,
+                        [&](const BufferAllocation::Slice& slice) {
+                          return ConflictsWithAny(write_, slice);
+                        }) ||
+         absl::c_any_of(other.write_,
+                        [&](const BufferAllocation::Slice& slice) {
+                          return ConflictsWithAny(write_, slice) ||
+                                 ConflictsWithAny(read_, slice);
+                        });
 }
 
 }  // namespace xla

@@ -17,7 +17,7 @@ limitations under the License.
 
 #include <gtest/gtest.h>
 #include "absl/strings/str_cat.h"
-#include "xla/service/buffer_assignment.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/xla_data.pb.h"
@@ -105,6 +105,54 @@ TEST(BufferUseTest, ReadWriteSet) {
 
   rwset.Add(BufferUse::Read(slice1, slice_shape));
   EXPECT_TRUE(rwset.HasConflicts({BufferUse::Write(slice2, slice_shape)}));
+}
+
+TEST(BufferUseTest, ReadWriteSetConflictsWithSet) {
+  BufferAllocation alloc(/*index=*/0, /*size=*/32, /*color=*/0);
+  Shape shape = ShapeUtil::MakeShape(U8, {0});
+  BufferAllocation::Slice range(&alloc, /*offset=*/4, /*size=*/8);
+  BufferAllocation::Slice disjoint(&alloc, /*offset=*/12, /*size=*/8);
+
+  BufferUse::ReadWriteSet read_range;
+  read_range.Add(BufferUse::Read(range, shape));
+  BufferUse::ReadWriteSet write_range;
+  write_range.Add(BufferUse::Write(range, shape));
+  BufferUse::ReadWriteSet write_disjoint;
+  write_disjoint.Add(BufferUse::Write(disjoint, shape));
+
+  EXPECT_FALSE(read_range.HasConflicts(read_range));
+  EXPECT_TRUE(read_range.HasConflicts(write_range));
+  EXPECT_TRUE(write_range.HasConflicts(read_range));
+  EXPECT_TRUE(write_range.HasConflicts(write_range));
+  EXPECT_FALSE(write_range.HasConflicts(write_disjoint));
+}
+
+TEST(BufferUseTest, ReadWriteSetZeroSizeSlices) {
+  BufferAllocation alloc(/*index=*/0, /*size=*/32, /*color=*/0);
+  Shape shape = ShapeUtil::MakeShape(U8, {0});
+  BufferAllocation::Slice range(&alloc, /*offset=*/4, /*size=*/8);
+  BufferAllocation::Slice at_start(&alloc, /*offset=*/4, /*size=*/0);
+  BufferAllocation::Slice inside(&alloc, /*offset=*/8, /*size=*/0);
+  BufferAllocation::Slice at_end(&alloc, /*offset=*/12, /*size=*/0);
+
+  BufferUse::ReadWriteSet write_range;
+  write_range.Add(BufferUse::Write(range, shape));
+  BufferUse::ReadWriteSet write_start;
+  write_start.Add(BufferUse::Write(at_start, shape));
+  BufferUse::ReadWriteSet read_start;
+  read_start.Add(BufferUse::Read(at_start, shape));
+  BufferUse::ReadWriteSet write_inside;
+  write_inside.Add(BufferUse::Write(inside, shape));
+  BufferUse::ReadWriteSet write_end;
+  write_end.Add(BufferUse::Write(at_end, shape));
+
+  EXPECT_TRUE(write_start.HasConflicts(write_start));
+  EXPECT_TRUE(write_start.HasConflicts(read_start));
+  EXPECT_FALSE(read_start.HasConflicts(read_start));
+  EXPECT_FALSE(write_start.HasConflicts(write_end));
+  EXPECT_FALSE(write_range.HasConflicts(write_start));
+  EXPECT_FALSE(write_range.HasConflicts(write_end));
+  EXPECT_TRUE(write_range.HasConflicts(write_inside));
 }
 
 }  // namespace
