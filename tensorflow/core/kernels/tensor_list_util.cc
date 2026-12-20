@@ -59,6 +59,13 @@ absl::Status TensorListBinaryAdd(
     const Tensor& b_tensor = b.tensors()[i];
     Tensor out_tensor;
     TF_RETURN_IF_ERROR(binary_add_func(c, a_tensor, b_tensor, &out_tensor));
+    if (out_tensor.dtype() != DT_INVALID &&
+        !out->element_shape.IsCompatibleWith(out_tensor.shape())) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Tried to add tensors with incompatible shape at list index ", i,
+          ". Item element shape: ", out_tensor.shape().DebugString(),
+          " list shape: ", out->element_shape.DebugString()));
+    }
     out->tensors().push_back(out_tensor);
   }
   return absl::OkStatus();
