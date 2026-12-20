@@ -846,6 +846,33 @@ TEST(ExecutionGraphTest, RandomOperationsMatchBruteForceOracle) {
   }
 }
 
+// Uses more than two 1024-node blocks of the transitive reduction.
+TEST(ExecutionGraphTest,
+     RandomOperationsAcrossMultipleBlocksMatchBruteForceOracle) {
+  constexpr int kNumOps = 2100;
+  constexpr int64_t kAllocSize = 192;
+  std::mt19937 rng(42);
+
+  std::vector<BufferAllocation> allocations;
+  allocations.emplace_back(/*index=*/0, kAllocSize, /*color=*/0);
+  allocations.emplace_back(/*index=*/1, kAllocSize, /*color=*/0);
+  constexpr Resource::Kind kKinds[] = {
+      Resource::Kind::kLaunchOrder,
+      Resource::Kind::kToken,
+      Resource::Kind::kLaunchOrder,
+      Resource::Kind::kCollectiveCommunicator,
+  };
+  std::vector<std::shared_ptr<Resource>> resources;
+  resources.reserve(48);
+  for (int i = 0; i < 48; ++i) {
+    resources.push_back(Resource::Create(kKinds[i % 4]));
+  }
+
+  ASSERT_NO_FATAL_FAILURE(ExpectMatchesBruteForceOracle(
+      MakeRandomOperations(rng, kNumOps, allocations, resources,
+                           /*max_buffer_uses=*/1, /*max_resource_uses=*/1)));
+}
+
 // A chain: operation i reads a slice shared by all operations, writes its own
 // slice and reads the slice of operation i - 1.
 void BM_CreateExecutionGraph(benchmark::State& state) {

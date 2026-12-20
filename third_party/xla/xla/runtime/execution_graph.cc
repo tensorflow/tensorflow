@@ -18,6 +18,7 @@ limitations under the License.
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <bitset>
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
@@ -410,100 +411,62 @@ std::string ExecutionGraph::ToString() const {
   return out;
 }
 
-namespace {
-
-// A state of a DFS traversal for transitive reduction.
-class TransitiveReductionDfsState {
- public:
-  void PushToStack(ExecutionGraph::NodeEdge edge) {
-    if (!visited_[edge.id]) {
-      stack_.push_back(edge);
-      visited_[edge.id] = true;
-    }
-  }
-
-  void PushToStack(absl::Span<const ExecutionGraph::NodeEdge> edges) {
-    for (const ExecutionGraph::NodeEdge& edge : edges) {
-      PushToStack(edge);
-    }
-  }
-
-  ExecutionGraph::NodeEdge PopFromStack() {
-    ExecutionGraph::NodeEdge edge = stack_.back();
-    stack_.pop_back();
-    return edge;
-  }
-
-  bool Empty() const { return stack_.empty(); }
-
-  void Visited(ExecutionGraph::NodeId id) { visited_[id] = true; }
-  size_t NumVisited() const { return absl::c_count(visited_, true); }
-
-  void Clear(size_t num_nodes) {
-    stack_.clear();
-    visited_.assign(num_nodes, false);
-  }
-
- private:
-  std::vector<ExecutionGraph::NodeEdge> stack_;
-  std::vector<bool> visited_;
-};
-
-}  // namespace
-
 int64_t ExecutionGraph::RunTransitiveReductionAndUpdatePriorities(
     absl::Span<NodeDefBuilder> builders) {
-  int64_t num_erased_edges = 0;
+  constexpr int64_t kBlockSize = 1024;
+  using Mask = std::bitset<kBlockSize>;
 
-  // Keep workspace for DFS traversal between iterations.
-  TransitiveReductionDfsState state;
-
-  // For each node we do a DFS traversal and delete redundant edges that
-  // connect source node with the node reachable via DFS. We do traversal in
-  // reverse order as we end up traversing fewer edges this way.
-  for (int64_t i = builders.size() - 1; i >= 0; --i) {
-    NodeDefBuilder& source_node = builders[i];
-
-    // Clear DFS state from previous iteration.
-    state.Clear(builders.size());
-
-    // We do two passes over out-edges, kExecution edges then kScheduling edges:
-    // 1) Every node reachable via a kExecution edge gets its direct edge
-    //    source_node->node removed (whether it's kExecution or kScheduling).
-    // 2) Every previously unvisited node reachable via a kScheduling edge gets
-    //    its direct kScheduling edge source_node->node removed.
-    for (NodeEdge::Kind pass_kind : {kExecution, kScheduling}) {
-      DCHECK(state.Empty()) << "Stack must be empty at the start of the DFS";
-      // Make a copy of out edges to avoid invalidating iterators.
-      for (NodeEdge out_edge : std::vector<NodeEdge>(source_node.out_edges)) {
-        if (out_edge.kind != pass_kind) {
-          continue;
-        }
-
-        // Initialize state with nodes reachable via `out_edge`. We mark
-        // immediate out nodes as visited to correctly compute node priority
-        // below.
-        NodeDefBuilder& out_node = builders[out_edge.id];
-        state.Visited(out_edge.id);
-        state.PushToStack(out_node.out_edges);
-
-        // Do a round of DFS traversal and delete redundant edges from the
-        // `source_node` to the nodes reachable via DFS.
-        while (!state.Empty()) {
-          NodeEdge node_edge = state.PopFromStack();
-          NodeDefBuilder& node = builders[node_edge.id];
-          num_erased_edges += EraseEdge(source_node, node, pass_kind);
-
-          // Keep following nodes reachable via `node` out edges.
-          state.PushToStack(node.out_edges);
-        }
-      }
-    }
-
-    // Set node priority to the number of visited nodes in the DFS traversal.
-    source_node.priority = state.NumVisited();
+  const int64_t num_nodes = static_cast<int64_t>(builders.size());
+  for (NodeDefBuilder& builder : builders) {
+    builder.priority = 0;
   }
 
+  // `reachable[i]` holds the nodes of the current block that node i reaches.
+  // Node ids are a topological order, so it follows from the masks of the
+  // successors of i. Working on one block of 1024 nodes at a time keeps memory
+  // at 128 bytes per node.
+  std::vector<Mask> reachable(num_nodes);
+  std::vector<std::pair<NodeId, NodeId>> redundant_edges;
+
+  for (int64_t block_begin = 0; block_begin < num_nodes;
+       block_begin += kBlockSize) {
+    const int64_t block_end = std::min(block_begin + kBlockSize, num_nodes);
+    for (int64_t i = block_end - 1; i >= 0; --i) {
+      Mask successors;
+      Mask via_execution;
+      Mask via_scheduling;
+      // An edge i -> n is redundant if n is also reachable through another
+      // out-edge of i. A scheduling out-edge can't replace an execution edge
+      // because its target does not wait for node i to finish. Out-edges are
+      // sorted by id and a node only reaches higher ids, so the out-edges
+      // before i -> n are the only ones that can reach n.
+      for (const NodeEdge& edge : builders[i].out_edges) {
+        if (edge.id >= block_end) {
+          break;
+        }
+        if (edge.id >= block_begin) {
+          const int64_t bit = edge.id - block_begin;
+          if (via_execution.test(bit) ||
+              (edge.kind == kScheduling && via_scheduling.test(bit))) {
+            redundant_edges.emplace_back(static_cast<NodeId>(i), edge.id);
+          }
+          successors.set(bit);
+        }
+        if (edge.kind == kExecution) {
+          via_execution |= reachable[edge.id];
+        } else {
+          via_scheduling |= reachable[edge.id];
+        }
+      }
+      reachable[i] = successors | via_execution | via_scheduling;
+      builders[i].priority += static_cast<int64_t>(reachable[i].count());
+    }
+  }
+
+  int64_t num_erased_edges = 0;
+  for (const auto& [from, to] : redundant_edges) {
+    num_erased_edges += EraseEdge(builders[from], builders[to], kExecution);
+  }
   return num_erased_edges;
 }
 
