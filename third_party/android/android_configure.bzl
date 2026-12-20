@@ -68,7 +68,7 @@ def _android_autoconf_impl(repository_ctx):
     ndk_home = repository_ctx.os.environ.get(_ANDROID_NDK_HOME)
     ndk_api_level = repository_ctx.os.environ.get(_ANDROID_NDK_API_LEVEL)
     ndk_version_str = repository_ctx.os.environ.get(_ANDROID_NDK_VERSION)
-    ndk_version = int(ndk_version_str) if ndk_version_str else 0
+    ndk_version = int(ndk_version_str.split(".")[0]) if ndk_version_str else 0
 
     sdk_rule = ""
     if all([sdk_home, sdk_api_level, build_tools_version]):
