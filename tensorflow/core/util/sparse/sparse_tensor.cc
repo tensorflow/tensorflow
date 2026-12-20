@@ -50,14 +50,14 @@ absl::Status GetDimsFromIx(const Tensor& ix, int* result) {
     return absl::InvalidArgumentError(absl::StrCat(
         "vals must be a vec, but got: ", vals.shape().DebugString()));
   }
+  int dims = 0;
+  TF_RETURN_IF_ERROR(GetDimsFromIx(ix, &dims));
   if (ix.shape().dim_size(0) != vals.shape().dim_size(0)) {
     return absl::InvalidArgumentError(absl::StrCat(
         "indices and values rows (indexing "
         "dimension) must match. (indices = ",
         ix.shape().dim_size(0), ", values = ", vals.shape().dim_size(0), ")"));
   }
-  int dims = 0;
-  TF_RETURN_IF_ERROR(GetDimsFromIx(ix, &dims));
   if (order.size() != dims) {
     return absl::InvalidArgumentError(
         "Order length must be SparseTensor rank.");

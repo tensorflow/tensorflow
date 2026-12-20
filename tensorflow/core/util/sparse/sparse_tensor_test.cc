@@ -21,6 +21,7 @@ limitations under the License.
 #include <string>
 #include <vector>
 
+#include <gmock/gmock.h>
 #include "absl/container/inlined_vector.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
@@ -40,6 +41,8 @@ limitations under the License.
 namespace tensorflow {
 namespace sparse {
 namespace {
+
+using ::testing::HasSubstr;
 
 Eigen::Tensor<int64_t, 2, Eigen::RowMajor, Eigen::DenseIndex>
 GetSimpleIndexTensor(int N, const int NDIM) {
@@ -123,6 +126,39 @@ TEST(SparseTensorTest, SparseTensorInvalidIndicesShape) {
                                  &result)
                 .code(),
             error::INVALID_ARGUMENT);
+}
+
+TEST(SparseTensorTest, SparseTensorScalarIndicesRejectedBeforeRowCheck) {
+  // A scalar indices tensor has no dimension 0. Build the rank-0 shape so that
+  // its first inline dim slot retains a stale value (15435), rather than the
+  // uninitialized value a freshly default-constructed shape would carry. The
+  // row-count check must not run before indices are known to be a matrix,
+  // otherwise it reads that stale slot and reports it in the error.
+  TensorShape scalar_shape({15435});
+  scalar_shape.RemoveDim(0);
+  ASSERT_EQ(scalar_shape.dims(), 0);
+
+  Tensor ix(DT_INT64, scalar_shape);
+  Tensor vals(DT_INT64, TensorShape({5}));
+  SparseTensor result;
+
+  absl::Status status = SparseTensor::Create(
+      ix, vals, TensorShape({10, 10, 10}), {0, 1, 2}, &result);
+  EXPECT_TRUE(absl::IsInvalidArgument(status)) << status;
+  EXPECT_THAT(status.message(),
+              HasSubstr("indices must be a matrix, but got: []"));
+}
+
+TEST(SparseTensorTest, SparseTensorMatrixIndicesRowMismatchStillRejected) {
+  int N = 5;
+  Tensor ix(DT_INT64, TensorShape({N, 3}));
+  Tensor vals(DT_STRING, TensorShape({N - 1}));
+  SparseTensor result;
+
+  absl::Status status = SparseTensor::Create(
+      ix, vals, TensorShape({10, 10, 10}), {0, 1, 2}, &result);
+  EXPECT_TRUE(absl::IsInvalidArgument(status)) << status;
+  EXPECT_THAT(status.message(), HasSubstr("indices and values rows"));
 }
 
 TEST(SparseTensorTest, SparseTensorInvalidValues) {

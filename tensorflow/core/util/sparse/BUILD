@@ -122,6 +122,7 @@ tf_cc_test(
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/strings",
+        "@com_google_googletest//:gtest",
         "@eigen_archive//:eigen3",
         "@xla//xla/tsl/platform:test_main",
         "@xla//xla/tsl/protobuf:error_codes_proto_impl_cc",

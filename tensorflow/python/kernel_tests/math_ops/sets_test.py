@@ -17,10 +17,12 @@
 from absl.testing import parameterized
 import numpy as np
 
+from tensorflow.python.eager import def_function
 from tensorflow.python.framework import constant_op
 from tensorflow.python.framework import dtypes
 from tensorflow.python.framework import errors_impl
 from tensorflow.python.framework import sparse_tensor as sparse_tensor_lib
+from tensorflow.python.framework import tensor_spec
 from tensorflow.python.framework import test_util
 from tensorflow.python.ops import array_ops
 from tensorflow.python.ops import gen_set_ops
@@ -1416,6 +1418,48 @@ class SetOpsTest(test_util.TensorFlowTestCase, parameterized.TestCase):
               set_shape=invalid_shape,
               validate_indices=True,
               name=""))
+
+  @test_util.run_in_graph_and_eager_modes
+  def test_set_size_scalar_indices(self):
+    # A fixed-signature model accepts client tensors of unknown rank. A client
+    # that sends rank-0 set_indices must be rejected as not being a matrix;
+    # SetSize must not read dim_size(0) from the scalar TensorShape first. A
+    # scalar shape is REP16, so the stale slot is at most 65535 and the 2**16
+    # values length cannot match it: a pre-check row-count comparison fails.
+    @def_function.function(input_signature=[
+        tensor_spec.TensorSpec(None, dtypes.int64),
+        tensor_spec.TensorSpec(None, dtypes.int64),
+        tensor_spec.TensorSpec(None, dtypes.int64),
+    ])
+    def serve(indices, values, dense_shape):
+      return sets.set_size(
+          sparse_tensor_lib.SparseTensor(indices, values, dense_shape))
+
+    dense_shape = constant_op.constant([2, 2], dtypes.int64)
+    self.assertAllEqual([0, 0],
+                        self.evaluate(
+                            serve(
+                                array_ops.zeros([0, 2], dtypes.int64),
+                                array_ops.zeros([0], dtypes.int64),
+                                dense_shape)))
+    self.assertAllEqual([1, 0],
+                        self.evaluate(
+                            serve(
+                                constant_op.constant([[0, 0]], dtypes.int64),
+                                constant_op.constant([1], dtypes.int64),
+                                dense_shape)))
+
+    with self.assertRaisesRegex(
+        (ValueError, errors_impl.InvalidArgumentError),
+        r"indices must be a matrix, but got: \[\]"
+    ):
+      self.evaluate(
+          serve(
+              constant_op.constant(5, dtypes.int64),
+              array_ops.zeros([1 << 16], dtypes.int64),
+              dense_shape,
+          )
+      )
 
 
 if __name__ == "__main__":
