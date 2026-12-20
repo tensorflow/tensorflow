@@ -88,7 +88,7 @@ class TilingSpace {
     // Unique ID for the dimension within the tiling space.
     TiledDimId id;
 
-    // Size of the dimension.
+    // Size of the dimension (non-negative, >= 0).
     int64_t dimension_size;
 
     // Type of the dimension.
@@ -108,7 +108,8 @@ class TilingSpace {
     // The ordered list of dimensions is [a,b,c,d,e].
     int64_t dim_position;
 
-    // Tile size for the dimension.
+    // Tile size for the dimension. Strictly positive (> 0) once set by
+    // `AssignTileSizes`, even when `dimension_size` is 0.
     std::optional<int64_t> tile_size;
 
     // If this dimension is partitioned across peers, the associated `kReplica`
@@ -218,7 +219,8 @@ class TilingSpace {
 
   // Assigns tile sizes to the dimensions and checks if the constraints derived
   // from the operations are satisfied. That does NOT include backend-specific
-  // constraints.
+  // constraints. Rejects non-positive tile sizes (`<= 0`), so on success every
+  // dimension has `tile_size > 0` (even when `dimension_size` is 0).
   absl::Status AssignTileSizes(absl::Span<const int64_t> tile_sizes);
 
   // Expands `tile_sizes` (which omits `kReplica` dimensions, matching

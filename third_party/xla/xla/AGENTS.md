@@ -78,6 +78,10 @@ and `docs/contributing.md`):
     *   **Prefer `TF_RET_CHECK`**:
         *   Located in `xla/status_macros.h`.
         *   Use strict internal invariant checks inside functions returning `absl::Status` / `StatusOr`.
+        *   Limit `TF_RET_CHECK` to unverified internal invariants; return an
+            explicit status (such as `absl::InvalidArgumentError`) for invalid
+            inputs or expected failures. Inside internal helpers, do not repeat
+            preconditions already enforced by callers or owning types.
         *   Example:
             ```cpp
             #include "xla/status_macros.h"
@@ -226,7 +230,9 @@ and `docs/contributing.md`):
         (`ShapeUtil::IsZeroElementArray(shape)`), rank-0 scalars, tuple/token
         shapes, sub-byte element types (`s4`, `u4`, `s2`, `u2`), and
         `DynamicSlice` start-index clamping
-        (`[0, max(0, operand_dim - slice_dim)]`).
+        (`[0, max(0, operand_dim - slice_dim)]`). Only check cases that can
+        reach the current pass or component; skip checks for cases already
+        excluded by an earlier pass, verifier, or documented contract.
 
 9.  **Namespaces**:
     *   Prefer `xla::gpu` over nested namespaces.
