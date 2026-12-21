@@ -4370,7 +4370,7 @@ TEST_F(TilePropagationTest,
   )")));
 }
 
-TEST_F(TilePropagationTest, ReduceWindowNestedWindowDimsIsRejected) {
+TEST_F(TilePropagationTest, ReduceWindowNestedWindowDimsPropagates) {
   HloInstruction* fusion = ParseAndGetRoot(R"hlo(
     HloModule m
     add {
@@ -4398,14 +4398,22 @@ TEST_F(TilePropagationTest, ReduceWindowNestedWindowDimsIsRejected) {
   ASSERT_OK_AND_ASSIGN(Tiles rw1_operands,
                        PropagateTileToInput(*tiling_space, *rw1,
                                             tiling_space->tiled_roots()[0], 0));
-  EXPECT_THAT(
-      PropagateTileToInput(*tiling_space, *rw0, rw1_operands[0], 0),
-      StatusIs(absl::StatusCode::kUnimplemented,
-               HasSubstr("Nested multi-tile propagation is not supported for "
-                         "reduce-window")));
+  EXPECT_THAT(PropagateTileToInput(*tiling_space, *rw0, rw1_operands[0], 0),
+              IsOkAndHolds(MatchToString(R"(
+    0) (tid_0, tid_1, tid_2)
+         -> offsets [tid_0 * ts_0 + tid_1 + tid_2]
+            sizes [ts_0]
+            strides [1]
+            upper bounds [16]
+    1) (tid_0, tid_1, tid_2)
+         -> offsets []
+            sizes []
+            strides []
+            upper bounds []
+  )")));
 }
 
-TEST_F(TilePropagationTest, ReduceWindowWithIndexTensorRTVarIsRejected) {
+TEST_F(TilePropagationTest, ReduceWindowWithIndexTensorRTVarPropagates) {
   HloInstruction* root = ParseAndGetRoot(R"hlo(
     HloModule m
     add {
@@ -4435,13 +4443,21 @@ TEST_F(TilePropagationTest, ReduceWindowWithIndexTensorRTVarIsRejected) {
   // D = 2 (tid_0 parallel, tid_1 window), so rt_0 is symbol index 2.
   dim_tiles[0].offset =
       CreateSymbolExpr(/*symbol_id=*/2, /*num_dims=*/2, &mlir_context_);
-  EXPECT_THAT(
-      PropagateTileToInput(*tiling_space, *root,
-                           output_tile.CloneWithNewDims(std::move(dim_tiles)),
-                           0),
-      StatusIs(absl::StatusCode::kUnimplemented,
-               HasSubstr("Nested multi-tile propagation is not supported for "
-                         "reduce-window")));
+  EXPECT_THAT(PropagateTileToInput(
+                  *tiling_space, *root,
+                  output_tile.CloneWithNewDims(std::move(dim_tiles)), 0),
+              IsOkAndHolds(MatchToString(R"(
+    0) (tid_0, tid_1){rt_0}
+         -> offsets [tid_1 + rt_0]
+            sizes [ts_0]
+            strides [1]
+            upper bounds [16]
+    1) (tid_0, tid_1){rt_0}
+         -> offsets []
+            sizes []
+            strides []
+            upper bounds []
+  )")));
 }
 
 TEST_F(TilePropagationTest, ReduceWindowVariadicIsRejected) {
