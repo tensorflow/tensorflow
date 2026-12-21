@@ -16,6 +16,7 @@ limitations under the License.
 #ifndef XLA_CODEGEN_XTILE_PHASED_KERNEL_PLAN_H_
 #define XLA_CODEGEN_XTILE_PHASED_KERNEL_PLAN_H_
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -29,6 +30,7 @@ limitations under the License.
 #include "mlir/IR/MLIRContext.h"
 #include "xla/codegen/xtile/ir/xtile_attrs.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
+#include "xla/hlo/analysis/tiling/scheduling.h"
 #include "xla/hlo/analysis/tiling/tiled_hlo.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
@@ -320,6 +322,27 @@ struct ComputePhase {
   //  - Derived from max_bytes_in_flight / largest tile bytes.
   int32_t unroll_factor = 1;
   std::vector<int32_t> node_ids;
+  // Which tiles in its group each block handles. Populated by
+  // BuildPhasedKernelPlan; left default-initialized (null expressions,
+  // max_count 0) by SchedulePhases.
+  BlockTiles block_tiles;
+  // Per-node tile schedules aligned with `node_ids` (`schedules[i]` is for
+  // `node_ids[i]`). Populated by BuildPhasedKernelPlan; empty when returned by
+  // SchedulePhases.
+  std::vector<Schedule> schedules;
+
+  // Tile indices processed per loop step.
+  // Example: 3 batched outputs, unroll_factor = 6 -> 2; unroll_factor = 4 -> 1.
+  //  - 1 means normal; > 1 unrolls so up to `unroll_factor` loads stay in
+  //    flight before storing.
+  //  - Rounds down and never returns less than 1.
+  int32_t tiles_per_step() const {
+    if (node_ids.empty()) {
+      return 1;
+    }
+    return std::max<int32_t>(
+        1, unroll_factor / static_cast<int32_t>(node_ids.size()));
+  }
 };
 struct ComputeStep {
   std::vector<ComputePhase> phases;
@@ -380,11 +403,16 @@ struct PhasedKernelPlanOptions {
 //  - `graph` and `tiling` must come from BuildPeerOpGraph and TilePeerOpGraph.
 //  - Merges every edge's barrier into one setting used at every boundary
 //    (barriers of different kinds share one signal area today).
-//  - Passes on SchedulePhases and ResolveEdgeBarrier errors.
+//  - Passes on SchedulePhases, ResolveEdgeBarrier, GetBlockTiles, and
+//    GetScheduleForNumPids errors.
 //  - With `options.batch_output_phases`, merges eligible output phases after
 //    barriers are picked, so barrier choice never sees a merged phase.
-//  - Sets `unroll_factor` on every phase (sends and outputs alike) from
-//    `options.max_bytes_in_flight`.
+//  - Sets `unroll_factor` (from `options.max_bytes_in_flight`), `block_tiles`,
+//    and `schedules` (aligned with `node_ids`) on every phase (sends and
+//    outputs alike).
+//  - The `mlir::MLIRContext` backing `tiling` must outlive the returned
+//    PhasedKernelPlan (`block_tiles` and `schedules` hold `SymbolicExpr`s
+//    allocated in that context).
 absl::StatusOr<PhasedKernelPlan> BuildPhasedKernelPlan(
     const PeerOpGraph& graph, const PeerOpTiling& tiling,
     const PhasedKernelPlanOptions& options);

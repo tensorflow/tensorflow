@@ -48,6 +48,7 @@ limitations under the License.
 #include "xla/hlo/analysis/interval.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/analysis/symbolic_map.h"
+#include "xla/hlo/analysis/tiling/scheduling.h"
 #include "xla/hlo/analysis/tiling/tile.h"
 #include "xla/hlo/analysis/tiling/tiled_hlo.h"
 #include "xla/hlo/analysis/tiling/tiling_space.h"
@@ -63,6 +64,7 @@ limitations under the License.
 #include "xla/service/hlo_module_config.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
+#include "xla/status_macros.h"
 #include "xla/util.h"
 #include "xla/xla_data.pb.h"
 
@@ -1072,6 +1074,36 @@ void PlanStagePhases(const PeerOpGraph& graph, const PeerOpTiling& tiling,
   }
 }
 
+// Fills per-phase block tiles and per-node tile schedules.
+// Example: batched 2-output phase -> 1 BlockTiles and 2 schedules (one per
+// output node).
+absl::Status PopulatePhasePlans(const PeerOpTiling& tiling,
+                                ComputeStep& stage) {
+  for (ComputePhase& phase : stage.phases) {
+    const BlockRangeScheduleOptions range_opts{
+        .num_pids = phase.schedule.num_blocks,
+        .num_groups = phase.schedule.num_groups,
+        .start_block = phase.schedule.start_block,
+        .group_dim = phase.schedule.group_dim};
+    mlir::MLIRContext* ctx =
+        tiling.nodes[phase.node_ids.front()].tiled.GetMLIRContext();
+    ABSL_ASSIGN_OR_RETURN(
+        phase.block_tiles,
+        GetBlockTiles(range_opts, phase.schedule.tiles_per_group, ctx));
+    phase.schedules.reserve(phase.node_ids.size());
+    for (int32_t id : phase.node_ids) {
+      ABSL_ASSIGN_OR_RETURN(
+          Schedule schedule,
+          GetScheduleForNumPids(tiling.nodes[id].tiled, range_opts));
+      TF_RET_CHECK(schedule.num_tiles == phase.schedule.num_tiles())
+          << "phase schedule tile count mismatch for node " << id << ": "
+          << schedule.num_tiles << " vs " << phase.schedule.num_tiles();
+      phase.schedules.push_back(std::move(schedule));
+    }
+  }
+  return absl::OkStatus();
+}
+
 }  // namespace
 
 absl::StatusOr<std::vector<ComputeStep>> SchedulePhases(
@@ -1116,6 +1148,7 @@ absl::StatusOr<PhasedKernelPlan> BuildPhasedKernelPlan(
   PhasedKernelPlan plan{.grid_size = grid_size};
   for (int32_t s = 0; s < graph.num_stages; ++s) {
     PlanStagePhases(graph, tiling, options, compute_steps[s]);
+    ABSL_RETURN_IF_ERROR(PopulatePhasePlans(tiling, compute_steps[s]));
     plan.steps.push_back(std::move(compute_steps[s]));
     if (s + 1 < graph.num_stages) {
       plan.steps.push_back(barrier);

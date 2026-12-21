@@ -42,6 +42,7 @@ limitations under the License.
 #include "mlir/IR/MLIRContext.h"
 #include "xla/codegen/xtile/ir/xtile_attrs.h"
 #include "xla/codegen/xtile/peer_ops.h"
+#include "xla/hlo/analysis/tiling/scheduling.h"
 #include "xla/hlo/analysis/tiling/tiled_hlo.h"
 #include "xla/hlo/analysis/tiling/tiling_space.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
@@ -2044,6 +2045,11 @@ struct ExpectedPhase {
   std::optional<PeerSchedule> schedule;
   int32_t unroll_factor = 1;
   std::vector<int32_t> node_ids;
+  std::optional<int32_t> max_count;
+  std::optional<int32_t> tiles_per_step;
+  std::optional<std::vector<size_t>> expected_schedule_ranks;
+  std::optional<std::vector<int64_t>> expected_first;
+  std::optional<std::vector<int64_t>> expected_count;
 };
 
 struct OutputPhasePlanCase {
@@ -2070,6 +2076,16 @@ TEST_P(OutputPhaseBatchAndUnrollTest, PlansOutputPhases) {
               {.max_num_blocks = tc.max_num_blocks,
                .batch_output_phases = tc.batch_output_phases,
                .max_bytes_in_flight = tc.max_bytes_in_flight}));
+  for (const PhasedKernelStep& plan_step : plan.steps) {
+    if (const auto* compute = std::get_if<ComputeStep>(&plan_step)) {
+      for (const ComputePhase& p : compute->phases) {
+        EXPECT_EQ(p.schedules.size(), p.node_ids.size());
+        EXPECT_TRUE(p.block_tiles.first);
+        EXPECT_TRUE(p.block_tiles.count);
+        EXPECT_GT(p.block_tiles.max_count, 0);
+      }
+    }
+  }
   // Stage 1 is at index 2 (stage 0, barrier, stage 1, ...).
   constexpr size_t kStage1StepIndex = 2;
   ASSERT_GT(plan.steps.size(), kStage1StepIndex);
@@ -2079,16 +2095,54 @@ TEST_P(OutputPhaseBatchAndUnrollTest, PlansOutputPhases) {
   ASSERT_EQ(step.phases.size(), tc.expected_phases.size());
   for (size_t i = 0; i < tc.expected_phases.size(); ++i) {
     SCOPED_TRACE(absl::StrCat("phase ", i));
-    if (tc.expected_phases[i].schedule.has_value()) {
-      const PeerSchedule& sched = *tc.expected_phases[i].schedule;
-      EXPECT_THAT(
-          step.phases[i].schedule,
-          FieldsAre(sched.num_blocks, sched.num_groups, sched.start_block,
-                    sched.group_dim, sched.tiles_per_group));
+    const ComputePhase& phase = step.phases[i];
+    const ExpectedPhase& expected = tc.expected_phases[i];
+    if (expected.schedule.has_value()) {
+      const PeerSchedule& sched = *expected.schedule;
+      EXPECT_THAT(phase.schedule, FieldsAre(sched.num_blocks, sched.num_groups,
+                                            sched.start_block, sched.group_dim,
+                                            sched.tiles_per_group));
     }
-    EXPECT_EQ(step.phases[i].unroll_factor,
-              tc.expected_phases[i].unroll_factor);
-    EXPECT_EQ(step.phases[i].node_ids, tc.expected_phases[i].node_ids);
+    EXPECT_EQ(phase.unroll_factor, expected.unroll_factor);
+    EXPECT_EQ(phase.node_ids, expected.node_ids);
+    if (expected.max_count.has_value()) {
+      EXPECT_EQ(phase.block_tiles.max_count, *expected.max_count);
+    }
+    if (expected.tiles_per_step.has_value()) {
+      EXPECT_EQ(phase.tiles_per_step(), *expected.tiles_per_step);
+    }
+    if (expected.expected_first.has_value()) {
+      ASSERT_TRUE(phase.block_tiles.first);
+      ASSERT_TRUE(phase.block_tiles.count);
+      std::vector<int64_t> firsts;
+      std::vector<int64_t> counts;
+      for (int64_t pid = 0; pid < phase.schedule.num_blocks; ++pid) {
+        firsts.push_back(phase.block_tiles.first.Evaluate({pid}));
+        counts.push_back(phase.block_tiles.count.Evaluate({pid}));
+      }
+      EXPECT_EQ(firsts, *expected.expected_first);
+      ASSERT_TRUE(expected.expected_count.has_value());
+      EXPECT_EQ(counts, *expected.expected_count);
+      ASSERT_TRUE(expected.expected_schedule_ranks.has_value());
+      ASSERT_EQ(phase.schedules.size(),
+                expected.expected_schedule_ranks->size());
+      for (size_t j = 0; j < phase.schedules.size(); ++j) {
+        SCOPED_TRACE(absl::StrCat("schedule ", j));
+        const xla::Schedule& sched = phase.schedules[j];
+        EXPECT_EQ(sched.num_pids, phase.schedule.num_blocks);
+        EXPECT_EQ(sched.num_tiles, phase.schedule.num_tiles());
+        EXPECT_EQ(sched.num_tiles_per_pid, phase.block_tiles.max_count);
+        EXPECT_EQ(sched.dim_id_to_pid_expr.size(),
+                  (*expected.expected_schedule_ranks)[j]);
+        ASSERT_TRUE(sched.first_tile_in_group_expr);
+        ASSERT_TRUE(sched.num_tiles_for_pid_expr);
+        for (int64_t pid = 0; pid < phase.schedule.num_blocks; ++pid) {
+          EXPECT_EQ(sched.first_tile_in_group_expr.Evaluate({pid}),
+                    firsts[pid]);
+          EXPECT_EQ(sched.num_tiles_for_pid_expr.Evaluate({pid}), counts[pid]);
+        }
+      }
+    }
   }
 }
 
@@ -2145,7 +2199,13 @@ INSTANTIATE_TEST_SUITE_P(
          .out_tiles = {{32}, {4}, {4, 8}},
          .max_num_blocks = 4,
          .expected_phases = {
-             {.schedule = Schedule(4, 2, 1, 2), .node_ids = {3, 5}},
+             {.schedule = Schedule(4, 2, 1, 2),
+              .node_ids = {3, 5},
+              .max_count = 1,
+              .tiles_per_step = 1,
+              .expected_schedule_ranks = {{1, 2}},
+              .expected_first = {{1, 0, 1, 0}},
+              .expected_count = {{1, 1, 1, 1}}},
              {.schedule = Schedule(4, 2, 0, 1), .node_ids = {1}}}},
         {.name = "SkipsDifferentStartBlock",
          .hlo = PeerHlo(kThreeExchangeOutputsHlo, 2),
@@ -2202,7 +2262,10 @@ INSTANTIATE_TEST_SUITE_P(
          .out_tiles = {{4}},
          .batch_output_phases = false,
          .max_bytes_in_flight = 112,
-         .expected_phases = {{.unroll_factor = 4, .node_ids = {1}}}},
+         .expected_phases = {{.unroll_factor = 4,
+                              .node_ids = {1},
+                              .max_count = 16,
+                              .tiles_per_step = 4}}},
         {.name = "UnrollFactorCappedByTilesPerBlockWithoutRounding",
          .hlo = PeerHlo(R"(
            ENTRY f {
@@ -2220,12 +2283,18 @@ INSTANTIATE_TEST_SUITE_P(
          .hlo = PeerHlo(kThreeExchangeOutputsHlo, 2),
          .out_tiles = {{16}, {4}, {4, 8}},
          .max_bytes_in_flight = 256,
-         .expected_phases = {{.unroll_factor = 2, .node_ids = {1, 3, 5}}}},
+         .expected_phases = {{.unroll_factor = 2,
+                              .node_ids = {1, 3, 5},
+                              .max_count = 2,
+                              .tiles_per_step = 1}}},
         {.name = "UnrollFactorCapCountsEveryNodeInBatch",
          .hlo = PeerHlo(kThreeExchangeOutputsHlo, 2),
          .out_tiles = {{16}, {4}, {4, 8}},
          .max_bytes_in_flight = 1024,
-         .expected_phases = {{.unroll_factor = 6, .node_ids = {1, 3, 5}}}},
+         .expected_phases = {{.unroll_factor = 6,
+                              .node_ids = {1, 3, 5},
+                              .max_count = 2,
+                              .tiles_per_step = 2}}},
         {.name = "UnrollFactorClampsToOneWhenTileExceedsBudget",
          .hlo = PeerHlo(kExchange64Hlo, 2, "ROOT r0 = f32[128] bitcast(ld)"),
          .out_tiles = {{4}},
@@ -2257,6 +2326,18 @@ TEST_F(PhasedKernelPlanTest, RejectsNonPositiveMaxBytesInFlight) {
               StatusIs(absl::StatusCode::kInvalidArgument));
   EXPECT_THAT(PlanHlo(hlo, {{4}}, {.max_bytes_in_flight = -1}),
               StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST_F(PhasedKernelPlanTest, ComputePhaseTilesPerStep) {
+  EXPECT_EQ((ComputePhase{.unroll_factor = 4}).tiles_per_step(), 1);
+  EXPECT_EQ(
+      (ComputePhase{.unroll_factor = 0, .node_ids = {0}}).tiles_per_step(), 1);
+  EXPECT_EQ((ComputePhase{.unroll_factor = 4, .node_ids = {0, 1, 2}})
+                .tiles_per_step(),
+            1);
+  EXPECT_EQ((ComputePhase{.unroll_factor = 8, .node_ids = {0, 1, 2}})
+                .tiles_per_step(),
+            2);
 }
 
 }  // namespace
