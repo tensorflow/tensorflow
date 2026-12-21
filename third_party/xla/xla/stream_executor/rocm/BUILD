@@ -1590,7 +1590,6 @@ rocm_library(
         "//xla/stream_executor:kernel_symbol_registry",
         "//xla/stream_executor/gpu:gpu_kernel_registry",
         "//xla/stream_executor/gpu:topk_kernel",
-        "//xla/tsl/lib/math:math_util",
         "@com_google_absl//absl/base",
         "@local_config_rocm//rocm:rocm_headers",  # buildcleaner: keep (hip headers needed by hipcc in OSS ROCm builds)
     ],

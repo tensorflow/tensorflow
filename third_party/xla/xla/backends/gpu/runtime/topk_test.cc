@@ -20,6 +20,7 @@ limitations under the License.
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -406,6 +407,227 @@ TEST_P(TopKKernelLargeOffsetTest, LargeBatchOffsetDoesNotOverflowUint32) {
 }
 
 INSTANTIATE_TEST_SUITE_P(TopKLargeOffsetTests, TopKKernelLargeOffsetTest,
+                         Values(Order::kTotal, Order::kPartial),
+                         [](const auto& info) {
+                           return info.param == Order::kTotal ? "Total"
+                                                              : "Partial";
+                         });
+
+namespace {
+
+uint16_t Bf16ToBits(bfloat16 x) {
+  uint16_t bits = 0;
+  std::memcpy(&bits, &x, sizeof(bits));
+  return bits;
+}
+
+bfloat16 BitsToBf16(uint16_t bits) {
+  bfloat16 x;
+  std::memcpy(&x, &bits, sizeof(x));
+  return x;
+}
+
+}  // namespace
+
+// Verifies BF16 with `n < 65535` (dispatched with `uint16_t` indices), `k < K`,
+// `output_indices` tie-breaking (`~idx`), and special floats (`NaN`, `±0.0`,
+// `±Inf`) across both `Order::kTotal` (32-bit packed `Descending`) and
+// `Order::kPartial` (4-byte `absl::bit_cast<uint32_t>` shuffle).
+using TopKKernelBf16Uint16Test = ::testing::TestWithParam<Order>;
+
+TEST_P(TopKKernelBf16Uint16Test, SpecialValuesAndTies) {
+  using ::testing::ElementsAreArray;
+  const Order order = GetParam();
+
+  ASSERT_OK_AND_ASSIGN(std::string canonical_name,
+                       PlatformUtil::CanonicalPlatformName("gpu"));
+  std::string name = absl::AsciiStrToUpper(canonical_name);
+  if (name == "SYCL") {
+    GTEST_SKIP() << "No specialization exists for SYCL/oneAPI backend.";
+  }
+  ASSERT_OK_AND_ASSIGN(se::Platform * platform,
+                       se::PlatformManager::PlatformWithName(name));
+  ASSERT_OK_AND_ASSIGN(se::StreamExecutor * executor,
+                       platform->ExecutorForDevice(0));
+  ASSERT_OK_AND_ASSIGN(auto stream, executor->CreateStream());
+
+  // `kN < 65535` selects `uint16_t` indices; `kK = 12 < K = 16` exercises
+  // `MergeTopKs` output bounds.
+  constexpr size_t kN = 4099;
+  constexpr size_t kK = 12;
+  constexpr size_t kBatchSize = 2;
+
+  const bfloat16 kPosInf = bfloat16(std::numeric_limits<float>::infinity());
+  const bfloat16 kNegInf = bfloat16(-std::numeric_limits<float>::infinity());
+  const bfloat16 kPosZero = BitsToBf16(0x0000u);
+  const bfloat16 kNegZero = BitsToBf16(0x8000u);
+  const bfloat16 kPosNan = BitsToBf16(0x7fc0u);
+  const bfloat16 kNegNan = BitsToBf16(0xffc0u);
+
+  std::vector<bfloat16> source(kBatchSize * kN, kNegInf);
+
+  // Batch 0: ties across distinct warps and tail + `±Inf` + `±0.0`.
+  // `-0.0` is placed at smaller indices than `+0.0` so total order (`+0.0 >
+  // -0.0`) and partial order (`+0.0 == -0.0`, smaller index wins) diverge.
+  source[100] = kPosInf;
+  source[2048] = kPosInf;
+  source[17] = bfloat16(5.0f);
+  source[1025] = bfloat16(5.0f);
+  source[4097] = bfloat16(5.0f);
+  source[3000] = bfloat16(1.0f);
+  source[50] = kNegZero;
+  source[200] = kPosZero;
+  source[350] = kNegZero;
+  source[500] = kPosZero;
+  source[777] = bfloat16(-2.0f);
+  // Remaining slots (starting at index 0) hold `-Inf`.
+
+  // Batch 1: for `Order::kTotal`, verify full IEEE total order including
+  // `+qNaN > +Inf > ... > +0.0 > -0.0 > ... > -Inf > -qNaN` with ties; for
+  // `Order::kPartial`, verify finite/`±Inf`/`±0.0` ties with distinct indices.
+  bfloat16* row1 = source.data() + kN;
+  if (order == Order::kTotal) {
+    std::fill(row1, row1 + kN, kNegNan);
+    row1[4098] = kPosNan;
+    row1[33] = kPosNan;
+    row1[512] = kPosInf;
+    row1[1024] = bfloat16(3.0f);
+    row1[64] = bfloat16(3.0f);
+    row1[2000] = kPosZero;
+    row1[10] = kNegZero;
+    row1[888] = bfloat16(-3.0f);
+    row1[99] = bfloat16(-3.0f);
+    row1[1500] = kNegInf;
+    row1[300] = kNegInf;
+    // Remaining slots (starting at index 0) hold `-qNaN`.
+  } else {
+    row1[4098] = kPosInf;
+    row1[33] = kPosInf;
+    row1[1024] = bfloat16(3.0f);
+    row1[64] = bfloat16(3.0f);
+    row1[512] = bfloat16(3.0f);
+    row1[10] = kNegZero;
+    row1[2000] = kPosZero;
+    row1[99] = bfloat16(-1.0f);
+    row1[888] = bfloat16(-1.0f);
+    row1[1500] = bfloat16(-4.0f);
+    row1[300] = bfloat16(-8.0f);
+    // Remaining slots (starting at index 0) hold `-Inf`.
+  }
+
+  std::vector<bfloat16> got_vals(kBatchSize * kK);
+  std::vector<uint32_t> got_idxs(kBatchSize * kK);
+
+  se::DeviceAddress<bfloat16> input_buffer =
+      executor->AllocateArray<bfloat16>(kBatchSize * kN, 0);
+  se::DeviceAddress<bfloat16> output_values =
+      executor->AllocateArray<bfloat16>(kBatchSize * kK, 0);
+  se::DeviceAddress<uint32_t> output_indices =
+      executor->AllocateArray<uint32_t>(kBatchSize * kK, 0);
+  absl::Cleanup cleanup = [&] {
+    (void)stream->BlockHostUntilDone();
+    if (!input_buffer.is_null()) {
+      executor->Deallocate(&input_buffer);
+    }
+    if (!output_values.is_null()) {
+      executor->Deallocate(&output_values);
+    }
+    if (!output_indices.is_null()) {
+      executor->Deallocate(&output_indices);
+    }
+  };
+  ASSERT_FALSE(input_buffer.is_null());
+  ASSERT_FALSE(output_values.is_null());
+  ASSERT_FALSE(output_indices.is_null());
+
+  ASSERT_OK(stream->Memcpy(&input_buffer, source.data(),
+                           source.size() * sizeof(bfloat16)));
+  ASSERT_OK(
+      stream->MemZero(&output_values, kBatchSize * kK * sizeof(bfloat16)));
+  ASSERT_OK(
+      stream->MemZero(&output_indices, kBatchSize * kK * sizeof(uint32_t)));
+
+  ASSERT_OK_AND_ASSIGN(auto desc, platform->DescriptionForDevice(0));
+  ASSERT_OK_AND_ASSIGN(
+      auto custom_kernel,
+      GetTopKKernel("topk", PrimitiveType::BF16, kN, kK, kBatchSize,
+                    platform->Name(), desc->threads_per_warp(), order));
+  ASSERT_OK_AND_ASSIGN(
+      auto kernel, executor->LoadKernel(custom_kernel.kernel_loader_spec()));
+
+  stream_executor::KernelArgsDeviceAddressArray arr(
+      std::vector<se::DeviceAddressBase>(
+          {input_buffer, output_values, output_indices}),
+      custom_kernel.shared_memory_bytes());
+  ASSERT_OK(kernel->Launch(custom_kernel.thread_dims(),
+                           custom_kernel.block_dims(), stream.get(), arr));
+
+  ASSERT_OK(stream->Memcpy(got_vals.data(), output_values,
+                           got_vals.size() * sizeof(bfloat16)));
+  ASSERT_OK(stream->Memcpy(got_idxs.data(), output_indices,
+                           got_idxs.size() * sizeof(uint32_t)));
+  ASSERT_OK(stream->BlockHostUntilDone());
+
+  auto to_bits = [](const std::vector<bfloat16>& vals, size_t offset) {
+    std::vector<uint16_t> bits(kK);
+    for (size_t i = 0; i < kK; ++i) {
+      bits[i] = Bf16ToBits(vals[offset + i]);
+    }
+    return bits;
+  };
+
+  std::vector<uint16_t> exp0_bits;
+  std::vector<uint32_t> exp0_idxs;
+  if (order == Order::kTotal) {
+    exp0_bits = {Bf16ToBits(kPosInf),         Bf16ToBits(kPosInf),
+                 Bf16ToBits(bfloat16(5.0f)),  Bf16ToBits(bfloat16(5.0f)),
+                 Bf16ToBits(bfloat16(5.0f)),  Bf16ToBits(bfloat16(1.0f)),
+                 Bf16ToBits(kPosZero),        Bf16ToBits(kPosZero),
+                 Bf16ToBits(kNegZero),        Bf16ToBits(kNegZero),
+                 Bf16ToBits(bfloat16(-2.0f)), Bf16ToBits(kNegInf)};
+    exp0_idxs = {100u, 2048u, 17u, 1025u, 4097u, 3000u,
+                 200u, 500u,  50u, 350u,  777u,  0u};
+  } else {
+    exp0_bits = {Bf16ToBits(kPosInf),         Bf16ToBits(kPosInf),
+                 Bf16ToBits(bfloat16(5.0f)),  Bf16ToBits(bfloat16(5.0f)),
+                 Bf16ToBits(bfloat16(5.0f)),  Bf16ToBits(bfloat16(1.0f)),
+                 Bf16ToBits(kNegZero),        Bf16ToBits(kPosZero),
+                 Bf16ToBits(kNegZero),        Bf16ToBits(kPosZero),
+                 Bf16ToBits(bfloat16(-2.0f)), Bf16ToBits(kNegInf)};
+    exp0_idxs = {100u, 2048u, 17u,  1025u, 4097u, 3000u,
+                 50u,  200u,  350u, 500u,  777u,  0u};
+  }
+  EXPECT_THAT(to_bits(got_vals, 0), ElementsAreArray(exp0_bits));
+  EXPECT_THAT(std::vector<uint32_t>(got_idxs.begin(), got_idxs.begin() + kK),
+              ElementsAreArray(exp0_idxs));
+
+  std::vector<uint16_t> exp1_bits;
+  std::vector<uint32_t> exp1_idxs;
+  if (order == Order::kTotal) {
+    exp1_bits = {Bf16ToBits(kPosNan),         Bf16ToBits(kPosNan),
+                 Bf16ToBits(kPosInf),         Bf16ToBits(bfloat16(3.0f)),
+                 Bf16ToBits(bfloat16(3.0f)),  Bf16ToBits(kPosZero),
+                 Bf16ToBits(kNegZero),        Bf16ToBits(bfloat16(-3.0f)),
+                 Bf16ToBits(bfloat16(-3.0f)), Bf16ToBits(kNegInf),
+                 Bf16ToBits(kNegInf),         Bf16ToBits(kNegNan)};
+    exp1_idxs = {33u, 4098u, 512u, 64u,  1024u, 2000u,
+                 10u, 99u,   888u, 300u, 1500u, 0u};
+  } else {
+    exp1_bits = {Bf16ToBits(kPosInf),         Bf16ToBits(kPosInf),
+                 Bf16ToBits(bfloat16(3.0f)),  Bf16ToBits(bfloat16(3.0f)),
+                 Bf16ToBits(bfloat16(3.0f)),  Bf16ToBits(kNegZero),
+                 Bf16ToBits(kPosZero),        Bf16ToBits(bfloat16(-1.0f)),
+                 Bf16ToBits(bfloat16(-1.0f)), Bf16ToBits(bfloat16(-4.0f)),
+                 Bf16ToBits(bfloat16(-8.0f)), Bf16ToBits(kNegInf)};
+    exp1_idxs = {33u,   4098u, 64u,  512u,  1024u, 10u,
+                 2000u, 99u,   888u, 1500u, 300u,  0u};
+  }
+  EXPECT_THAT(to_bits(got_vals, kK), ElementsAreArray(exp1_bits));
+  EXPECT_THAT(std::vector<uint32_t>(got_idxs.begin() + kK, got_idxs.end()),
+              ElementsAreArray(exp1_idxs));
+}
+
+INSTANTIATE_TEST_SUITE_P(TopKBf16Uint16Tests, TopKKernelBf16Uint16Test,
                          Values(Order::kTotal, Order::kPartial),
                          [](const auto& info) {
                            return info.param == Order::kTotal ? "Total"

@@ -29,7 +29,6 @@ limitations under the License.
 #include "xla/stream_executor/cuda/cuda_platform_id.h"
 #include "xla/stream_executor/gpu/gpu_kernel_registry.h"
 #include "xla/stream_executor/gpu/topk_kernel.h"
-#include "xla/tsl/lib/math/math_util.h"
 #include "xla/types.h"
 
 #define WAVEFRONT_SIZE 32
@@ -38,30 +37,43 @@ namespace stream_executor::cuda {
 
 enum class ShflType { kSync, kUp, kDown, kXor };
 
+template <ShflType Type>
+__device__ __forceinline__ uint32_t GpuShuffleWord(uint32_t val, uint32_t idx,
+                                                   uint32_t allmsk) {
+  if constexpr (Type == ShflType::kSync) {
+    return __shfl_sync(allmsk, val, idx);
+  } else if constexpr (Type == ShflType::kUp) {
+    return __shfl_up_sync(allmsk, val, idx);
+  } else if constexpr (Type == ShflType::kDown) {
+    return __shfl_down_sync(allmsk, val, idx);
+  } else {
+    return __shfl_xor_sync(allmsk, val, idx);
+  }
+}
+
 template <ShflType Type, class NT>
 __device__ __forceinline__ NT GpuShuffle(NT val, uint32_t idx,
                                          uint32_t allmsk = 0xffffffffu) {
-  constexpr uint32_t SZ =
-      tsl::MathUtil::CeilOfRatio(sizeof(NT), sizeof(uint32_t));
-  union S {
-    NT v;
-    uint32_t d[SZ];
-  };
-  S in{val}, res{};
-
-#pragma unroll
-  for (uint32_t i = 0; i < SZ; i++) {
-    if constexpr (Type == ShflType::kSync) {
-      res.d[i] = __shfl_sync(allmsk, in.d[i], idx);
-    } else if constexpr (Type == ShflType::kUp) {
-      res.d[i] = __shfl_up_sync(allmsk, in.d[i], idx);
-    } else if constexpr (Type == ShflType::kDown) {
-      res.d[i] = __shfl_down_sync(allmsk, in.d[i], idx);
-    } else if constexpr (Type == ShflType::kXor) {
-      res.d[i] = __shfl_xor_sync(allmsk, in.d[i], idx);
-    }
+  static_assert(sizeof(NT) == 1 || sizeof(NT) == 2 || sizeof(NT) == 4 ||
+                sizeof(NT) == 8);
+  if constexpr (sizeof(NT) == 8) {
+    uint64_t u = absl::bit_cast<uint64_t>(val);
+    uint32_t lo = GpuShuffleWord<Type>(static_cast<uint32_t>(u), idx, allmsk);
+    uint32_t hi =
+        GpuShuffleWord<Type>(static_cast<uint32_t>(u >> 32), idx, allmsk);
+    return absl::bit_cast<NT>((static_cast<uint64_t>(hi) << 32) | lo);
+  } else if constexpr (sizeof(NT) == 4) {
+    return absl::bit_cast<NT>(
+        GpuShuffleWord<Type>(absl::bit_cast<uint32_t>(val), idx, allmsk));
+  } else if constexpr (sizeof(NT) == 2) {
+    uint32_t u = static_cast<uint32_t>(absl::bit_cast<uint16_t>(val));
+    return absl::bit_cast<NT>(
+        static_cast<uint16_t>(GpuShuffleWord<Type>(u, idx, allmsk)));
+  } else {
+    uint32_t u = static_cast<uint32_t>(absl::bit_cast<uint8_t>(val));
+    return absl::bit_cast<NT>(
+        static_cast<uint8_t>(GpuShuffleWord<Type>(u, idx, allmsk)));
   }
-  return res.v;
 }
 
 // Converts IEEE 754 floating-point keys (32-bit float and 16-bit bfloat16)
@@ -128,42 +140,79 @@ struct OrderedTraits<xla::half> {
 
 }  // namespace details
 
-// Default implementation for KV holder. Useful for testing while adding support
-// for a new type, but generally bitpacking those values is more efficient. See
-// implementations below.
+// Bitpacked total-order KV holder: packs `{OrderedKey, ~idx}` into a single
+// `uint32_t` (when <= 32 bits, e.g. bf16/f16 + uint16_t) or `uint64_t` so
+// `cmp` lowers to a single unsigned integer comparison with zero struct
+// padding and register-clean warp shuffles.
 template <typename T, typename V>
 struct Descending {
   using OrderedKey = typename details::OrderedTraits<T>::Type;
+  static_assert(std::is_unsigned_v<OrderedKey> && std::is_unsigned_v<V> &&
+                sizeof(OrderedKey) + sizeof(V) <= sizeof(uint64_t));
+  static constexpr bool kFits32 =
+      sizeof(OrderedKey) + sizeof(V) <= sizeof(uint32_t);
+  using Packed = std::conditional_t<kFits32, uint32_t, uint64_t>;
+  static constexpr int kIdxBits = static_cast<int>(sizeof(V) * 8);
+
   struct KVT {
-    OrderedKey key;
-    V idx;
+    Packed packed;
   };
 
-  static __device__ __forceinline__ OrderedKey ToOrdered(T x) {
-    return details::OrderedTraits<T>::ToOrdered(x);
+  static __device__ __forceinline__ KVT Make(T x, V idx) {
+    OrderedKey ok = details::OrderedTraits<T>::ToOrdered(x);
+    Packed inv_idx = static_cast<Packed>(static_cast<V>(~idx));
+    return {(static_cast<Packed>(ok) << kIdxBits) | inv_idx};
   }
-  static __device__ __forceinline__ T FromOrdered(OrderedKey x) {
-    return details::OrderedTraits<T>::FromOrdered(x);
+  static __device__ __forceinline__ T Key(const KVT& kv) {
+    return details::OrderedTraits<T>::FromOrdered(
+        static_cast<OrderedKey>(kv.packed >> kIdxBits));
+  }
+  static __device__ __forceinline__ uint32_t Idx(const KVT& kv) {
+    return static_cast<uint32_t>(static_cast<V>(~kv.packed));
   }
 
   __device__ __forceinline__ static bool cmp(const KVT& lhs, const KVT& rhs) {
-    return lhs.key == rhs.key ? lhs.idx < rhs.idx : lhs.key > rhs.key;
+    return lhs.packed > rhs.packed;
+  }
+
+  static __device__ __forceinline__ KVT ShflDown(const KVT& kv,
+                                                 uint32_t offset) {
+    return {GpuShuffle<ShflType::kDown>(kv.packed, offset)};
   }
 };
 
 template <typename T, typename V>
 struct PartialOrderDescending {
-  using OrderedKey = T;
+  // Avoid 2-byte struct padding when pairing a 4-byte key with a 2-byte index.
+  using IdxT =
+      std::conditional_t<(sizeof(T) >= 4 && sizeof(V) < 4), uint32_t, V>;
   struct KVT {
-    OrderedKey key;
-    V idx;
+    T key;
+    IdxT idx;
   };
 
-  static __device__ __forceinline__ OrderedKey ToOrdered(T x) { return x; }
-  static __device__ __forceinline__ T FromOrdered(OrderedKey x) { return x; }
+  static __device__ __forceinline__ KVT Make(T x, V idx) {
+    return {x, static_cast<IdxT>(idx)};
+  }
+  static __device__ __forceinline__ T Key(const KVT& kv) { return kv.key; }
+  static __device__ __forceinline__ uint32_t Idx(const KVT& kv) {
+    return static_cast<uint32_t>(kv.idx);
+  }
 
   __device__ __forceinline__ static bool cmp(const KVT& lhs, const KVT& rhs) {
     return lhs.key == rhs.key ? lhs.idx < rhs.idx : lhs.key > rhs.key;
+  }
+
+  static __device__ __forceinline__ KVT ShflDown(const KVT& kv,
+                                                 uint32_t offset) {
+    if constexpr (sizeof(KVT) == sizeof(uint32_t) &&
+                  sizeof(T) + sizeof(IdxT) == sizeof(uint32_t)) {
+      return absl::bit_cast<KVT>(
+          GpuShuffle<ShflType::kDown>(absl::bit_cast<uint32_t>(kv), offset));
+    } else {
+      return {GpuShuffle<ShflType::kDown>(kv.key, offset),
+              GpuShuffle<ShflType::kDown>(kv.idx, offset)};
+    }
   }
 };
 
@@ -255,13 +304,13 @@ struct TopK {
     KVT tmp[K];
     // TODO(doak): Use bitonic sort.
 #pragma unroll
-    for (int i = 0; i < K; i++) {
-      tmp[i] = {Trait::ToOrdered(key[Idx(i)]), VT(Idx(i))};
+    for (int i = 0; i < static_cast<int>(K); i++) {
+      tmp[i] = Trait::Make(key[Idx(i)], VT(Idx(i)));
     }
 #pragma unroll
-    for (int i = 0; i < K; i++) {
+    for (int i = 0; i < static_cast<int>(K); i++) {
 #pragma unroll
-      for (int j = i + 1; j < K; j++) {
+      for (int j = i + 1; j < static_cast<int>(K); j++) {
         KVT ti = tmp[i];
         KVT tj = tmp[j];
         bool res = Trait::cmp(ti, tj);
@@ -272,7 +321,7 @@ struct TopK {
     constexpr uint32_t WarpSize = WAVEFRONT_SIZE;
 
     for (int idx = K; idx < n; idx++) {
-      KVT kv{Trait::ToOrdered(key[Idx(idx)]), VT(Idx(idx))};
+      KVT kv = Trait::Make(key[Idx(idx)], VT(Idx(idx)));
       Push(tmp, kv);
     }
     Reduce(tmp, WarpSize);
@@ -282,7 +331,7 @@ struct TopK {
     }
     int warp_id = threadIdx.x / WarpSize;
 #pragma unroll
-    for (int i = 0; i < K; i++) {
+    for (int i = 0; i < static_cast<int>(K); i++) {
       buffer_[i * WarpSize + warp_id] = tmp[i];
     }
   }
@@ -300,16 +349,19 @@ struct TopK {
     }
     KVT tmp[K];
 #pragma unroll
-    for (int i = 0; i < K; i++) {
+    for (int i = 0; i < static_cast<int>(K); i++) {
       tmp[i] = buffer_[i * WarpSize + threadIdx.x];
     }
     Reduce(tmp, blockDim.x / WarpSize);
     if (threadIdx.x != 0) {
       return;
     }
-    for (int i = 0; i < num_outputs_; ++i) {
-      keys[i] = Trait::FromOrdered(tmp[i].key);
-      idxs[i] = tmp[i].idx;
+#pragma unroll
+    for (int i = 0; i < static_cast<int>(K); ++i) {
+      if (i < num_outputs_) {
+        keys[i] = Trait::Key(tmp[i]);
+        idxs[i] = Trait::Idx(tmp[i]);
+      }
     }
   }
 
@@ -321,8 +373,8 @@ struct TopK {
     int lane_id = threadIdx.x % WarpSize;
     for (int offset = num_lanes / 2; offset > 0; offset /= 2) {
 #pragma unroll
-      for (int i = 0; i < K; i++) {
-        KVT kv = GpuShuffle<ShflType::kDown>(tmp[i], offset);
+      for (int i = 0; i < static_cast<int>(K); i++) {
+        KVT kv = Trait::ShflDown(tmp[i], offset);
         if (lane_id >= offset) {
           continue;
         }
@@ -362,7 +414,7 @@ struct TopK {
 // This shared memory buffer needs to be declared outside of the templated
 // Run(), as otherwise it would generate name conflicts from the multiple
 // instantiations of Run() from the multiple monomorphizations of Run().
-extern __device__ __shared__ int shmem[];
+extern __device__ __shared__ uint64_t shmem[];
 
 template <size_t K, typename KT, typename VT>
 __launch_bounds__(stream_executor::gpu::kTopKMaxThreadsPerBlock, 1) __global__
