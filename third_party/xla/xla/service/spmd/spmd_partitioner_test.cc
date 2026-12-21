@@ -19098,6 +19098,78 @@ ENTRY entry {
                         _, op::Select(_, op::Parameter(0), _), _)));
 }
 
+TEST_P(SpmdPartitioningTest, SliceSingleShardDoesNotReuseOperandReshardCache) {
+  absl::string_view hlo_string = R"(
+HloModule module
+
+ENTRY entry {
+  %p0 = f32[4,8] parameter(0), sharding={devices=[4,1]<=[4]}
+  %replicated = f32[4,8] copy(%p0), sharding={replicated}
+  %slice = f32[1,8] slice(%p0), slice={[0:1], [0:8]}, sharding={replicated}
+  ROOT %tuple = (f32[4,8], f32[1,8]) tuple(%replicated, %slice),
+    sharding={{replicated}, {replicated}}
+})";
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       PartitionComputation(hlo_string, /*num_devices=*/4));
+  const auto root = module->entry_computation()->root_instruction();
+  EXPECT_THAT(
+      root,
+      op::Tuple(AllOf(op::Shape("f32[4,8]"),
+                      op::Copy(op::AllGather(op::Parameter(0)))),
+                AllOf(op::Shape("f32[1,8]"),
+                      op::AllReduce(op::Select(_, op::Parameter(0), _)))));
+}
+
+TEST_P(SpmdPartitioningTest, SliceSingleShardDoesNotPoisonOperandReshardCache) {
+  absl::string_view hlo_string = R"(
+HloModule module
+
+ENTRY entry {
+  %p0 = f32[4,8] parameter(0), sharding={devices=[4,1]<=[4]}
+  %slice = f32[1,8] slice(%p0), slice={[0:1], [0:8]}, sharding={replicated}
+  %replicated = f32[4,8] copy(%p0), sharding={replicated}
+  ROOT %tuple = (f32[1,8], f32[4,8]) tuple(%slice, %replicated),
+    sharding={{replicated}, {replicated}}
+})";
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       PartitionComputation(hlo_string, /*num_devices=*/4));
+  const auto root = module->entry_computation()->root_instruction();
+  EXPECT_THAT(
+      root, op::Tuple(AllOf(op::Shape("f32[1,8]"),
+                            op::AllReduce(op::Select(_, op::Parameter(0), _))),
+                      AllOf(op::Shape("f32[4,8]"),
+                            op::Copy(op::AllGather(op::Parameter(0))))));
+}
+
+TEST_P(SpmdPartitioningTest,
+       SliceUpdatePieceSourceDoesNotShareOperandReshardCacheWithEnzymeOpt) {
+  absl::string_view hlo_string = R"(
+HloModule module
+
+ENTRY entry {
+  %operand = f32[1,4,4] parameter(1), sharding={devices=[1,2,1]<=[2]}
+  %replicated = f32[1,4,4] copy(%operand), sharding={replicated}
+  %slice = f32[1,2,4] slice(%operand), slice={[0:1], [0:2], [0:4]},
+    sharding={devices=[1,2,1]<=[2]}
+  %reshape = f32[2,4] reshape(%slice), sharding={replicated}
+  %input = f32[4,4] parameter(0), sharding={devices=[2,1]<=[2]}
+  %constant.0 = s32[] constant(0)
+  %constant.1 = s32[] constant(0)
+  %dus = f32[4,4] dynamic-update-slice(%input, %reshape, %constant.0, %constant.1),
+    sharding={devices=[2,1]<=[2]}
+  ROOT %tuple = (f32[1,4,4], f32[4,4]) tuple(%replicated, %dus),
+    sharding={{replicated}, {devices=[2,1]<=[2]}}
+})";
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       PartitionComputation(hlo_string, /*num_devices=*/2,
+                                            SpmdPartitionerOptions(),
+                                            /*enable_enzyme_opt=*/true));
+  const auto root = module->entry_computation()->root_instruction();
+  EXPECT_THAT(root, op::Tuple(AllOf(op::Shape("f32[1,4,4]"),
+                                    op::Copy(op::AllGather(op::Parameter(1)))),
+                              AllOf(op::Shape("f32[2,4]"), op::Select())));
+}
+
 TEST_P(SpmdPartitioningTest, GatherParallelDimRedistributionOperand) {
   absl::string_view hlo_string = R"(
 HloModule module
