@@ -3309,6 +3309,23 @@ xla_cc_test(
 )
 
 cc_library(
+    name = "collective_config",
+    srcs = ["collective_config.cc"],
+    hdrs = ["collective_config.h"],
+    compatible_with = get_compatible_with_portable(),
+    deps = [
+        ":collective_thunk_proto_cc",
+        "//xla:xla_data_proto_cc",
+        "//xla/hlo/ir:collective_op_group_mode",
+        "//xla/hlo/ir:hlo",
+        "//xla/service:collective_ops_utils",
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/status:statusor",
+    ],
+)
+
+cc_library(
     name = "collective_params",
     srcs = ["collective_params.cc"],
     hdrs = ["collective_params.h"],
@@ -3449,6 +3466,7 @@ cc_library(
         ":annotation",
         ":buffer_allocations",
         ":collective_clique_requests",
+        ":collective_config",
         ":collective_execution",
         ":collective_params",
         ":collective_thunk_proto_cc",

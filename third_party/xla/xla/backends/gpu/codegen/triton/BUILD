@@ -52,6 +52,7 @@ cc_library(
         "@com_google_absl//absl/strings:string_view",
         "@triton//:triton_version",
     ],
+    alwayslink = True,
 )
 
 cc_library(
@@ -64,6 +65,7 @@ cc_library(
     deps = [
         "@com_google_absl//absl/strings:string_view",
     ],
+    alwayslink = True,
 )
 
 cc_library(
@@ -153,6 +155,7 @@ cc_library(
         "@llvm-project//mlir:Support",
         "@tsl//tsl/platform:protobuf",
     ],
+    alwayslink = True,
 )
 
 cc_library(
@@ -183,6 +186,7 @@ cc_library(
         "@com_google_absl//absl/strings:string_view",
         "@llvm-project//llvm:TargetParser",
     ],
+    alwayslink = True,
 )
 
 cc_library(
@@ -493,6 +497,7 @@ cc_library(
         "@tsl//tsl/platform",
         "@tsl//tsl/platform:path",
     ],
+    alwayslink = True,
 )
 
 cc_library(
@@ -521,6 +526,7 @@ cc_library(
         "@llvm-project//mlir:IR",
         "@llvm-project//mlir:Pass",
     ],
+    alwayslink = True,
 )
 
 cc_library(
@@ -933,8 +939,8 @@ cc_library(
         "//xla/backends/gpu/runtime:all_gather",
         "//xla/backends/gpu/runtime:all_reduce",
         "//xla/backends/gpu/runtime:all_to_all",
+        "//xla/backends/gpu/runtime:collective_config",
         "//xla/backends/gpu/runtime:collective_params",
-        "//xla/backends/gpu/runtime:collective_thunk",
         "//xla/backends/gpu/runtime:gpu_constants",
         "//xla/backends/gpu/runtime:reduce_scatter",
         "//xla/codegen/emitters:kernel_arguments",

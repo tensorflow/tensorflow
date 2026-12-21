@@ -33,6 +33,7 @@ limitations under the License.
 #include "xla/backends/gpu/collectives/gpu_communicator.h"
 #include "xla/backends/gpu/runtime/buffer_allocations.h"
 #include "xla/backends/gpu/runtime/collective_clique_requests.h"
+#include "xla/backends/gpu/runtime/collective_config.h"
 #include "xla/backends/gpu/runtime/collective_params.h"
 #include "xla/backends/gpu/runtime/collective_thunk.pb.h"
 #include "xla/backends/gpu/runtime/command.h"
@@ -55,23 +56,6 @@ limitations under the License.
 #include "xla/xla_data.pb.h"
 
 namespace xla::gpu {
-
-struct CollectiveConfig {
-  // Returns if the collective communication operation is degenerate because all
-  // the groups formed by the operation are singleton.
-  bool IsDegenerate(int64_t replica_count, int64_t partition_count) const;
-
-  std::vector<PrimitiveType> operand_element_type;
-  std::vector<ReplicaGroup> replica_groups;
-  CollectiveOpGroupMode group_mode = COLLECTIVE_OP_GROUP_MODE_CROSS_REPLICA;
-  bool use_symmetric_buffer = false;
-
-  CollectiveConfigProto ToProto() const;
-  static CollectiveConfig FromProto(const CollectiveConfigProto& proto);
-};
-
-CollectiveConfig GetCollectiveConfig(const HloInstruction* hlo,
-                                     std::optional<bool> use_global_device_ids);
 
 // Wrap GpuCliqueKey into a unique struct to guarantee we do not accidentally
 // try to run multiple unrelated rendezvous for a same key.
