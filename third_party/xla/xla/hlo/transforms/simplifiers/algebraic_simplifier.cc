@@ -9263,7 +9263,7 @@ absl::Status AlgebraicSimplifierVisitor::HandleReduce(HloInstruction* hlo) {
             m::AddAnyOrder(m::Parameter(0), m::Parameter(1)))) {
     ABSL_RETURN_IF_ERROR(reduce->ReplaceOperandWith(0, negate_arg));
     auto users = reduce->users();
-    auto* negated_reduce = arg->AddInstruction(HloInstruction::CreateUnary(
+    auto* negated_reduce = reduce->AddInstruction(HloInstruction::CreateUnary(
         reduce->shape(), HloOpcode::kNegate, reduce));
     MarkAsChanged();
     return reduce->ReplaceUsesWith(users, negated_reduce);

@@ -1764,6 +1764,41 @@ TEST_F(AlgebraicSimplifierTest, ReduceOfNegate) {
       GmockMatch(m::Negate(m::Reduce(m::Parameter(0), m::ConstantScalar(0)))));
 }
 
+TEST_F(AlgebraicSimplifierTest, ReduceOfNegateDerivesShardingFromReduce) {
+  static constexpr absl::string_view kHlo = R"(
+    HloModule m
+    add_f32 {
+      p0 = f32[] parameter(0)
+      p1 = f32[] parameter(1)
+      ROOT r = f32[] add(p0, p1)
+    }
+    ENTRY test {
+      p = f32[4,8,6] parameter(0), sharding={devices=[2,1,1]<=[2]}
+      n = negate(p)$N
+      ROOT r = f32[4,8] reduce(n, f32[] constant(0)), dimensions={2}, to_apply=add_f32$R
+    })";
+  static constexpr absl::string_view kExpected[] = {"{devices=[2,1]<=[2]}",
+                                                    "{replicated}", ""};
+  for (absl::string_view expected : kExpected) {
+    // Shard negate only when reduce is unsharded to cover both dropping
+    // reduce's sharding and copying negate's sharding.
+    const absl::string_view negate_attr =
+        expected.empty() ? ", sharding={devices=[2,1,1]<=[2]}" : "";
+    const std::string reduce_attr =
+        expected.empty() ? "" : absl::StrCat(", sharding=", expected);
+    ASSERT_OK_AND_ASSIGN(
+        auto m,
+        RunAndCheckHloRewrite(kHlo, AlgebraicSimplifier(default_options_),
+                              /*expect_change=*/true,
+                              {{"$N", negate_attr}, {"$R", reduce_attr}}));
+    EXPECT_THAT(
+        m->entry_computation()->root_instruction(),
+        AllOf(GmockMatch(
+                  m::Negate(m::Reduce(m::Parameter(0), m::ConstantScalar(0)))),
+              expected.empty() ? op::NoSharding() : op::Sharding(expected)));
+  }
+}
+
 TEST_F(AlgebraicSimplifierTest, ReduceBroadcastOfScalar) {
   // Test Reduce(Broadcast(x), a, Max)
   constexpr absl::string_view kModuleStrForMax = R"(
