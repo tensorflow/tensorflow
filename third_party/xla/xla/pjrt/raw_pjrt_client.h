@@ -70,6 +70,12 @@ class PjRtEventTracker {
                            absl::string_view debug_info,
                            const Future<>& future) = 0;
 
+  // Replaces the description of a previously tracked `device_event`. Ignored if
+  // `device_event` is already available.
+  virtual void SetEventDescription(PJRT_Memory* memory_space,
+                                   PjRtDeviceEventPtr device_event,
+                                   absl::string_view description) = 0;
+
   virtual void AppendDescriptionToEvent(
       PJRT_Memory* memory_space, PjRtDeviceEventPtr device_event,
       absl::string_view description,

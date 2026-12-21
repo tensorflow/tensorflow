@@ -5872,6 +5872,20 @@ static std::optional<std::string> GetCurrentCopyDebugInfo(
   return std::nullopt;
 }
 
+// Formats the initial tracked event description for a copy handle, attaching
+// `debug_info` when present.
+static std::string FormatCopyHandleEvent(
+    const CommonPjRtClient& client, absl::string_view handle_name,
+    const std::optional<std::string>& debug_info) {
+  if (!client.event_tracking_enabled()) {
+    return "";
+  }
+  if (debug_info.has_value()) {
+    return absl::StrCat(handle_name, " Op:", *debug_info);
+  }
+  return std::string(handle_name);
+}
+
 static uint64_t NextCopyTransferId() {
   static std::atomic<uint64_t> start_transfer_id = []() {
     absl::BitGen bits;
@@ -5891,14 +5905,13 @@ static void RecordCopyTransferEvents(
   const uint64_t transfer_id = NextCopyTransferId();
   const std::string op_suffix =
       absl::StrCat(" Op:", GetCurrentCopyDebugInfo(client).value_or(""));
-  client.AppendDescriptionToEvent(
+  client.SetEventDescription(
       dst_memory_space, dst_definition_event_promise.event(),
-      absl::StrCat(" CrossDeviceSink: ", transfer_id, op_suffix),
-      /*waiters=*/{});
-  client.AppendDescriptionToEvent(
-      src_memory_space, src_usage_event_promise.event(),
-      absl::StrCat(" CrossDeviceSrc: ", transfer_id, op_suffix),
-      /*waiters=*/{});
+      absl::StrCat("CopyToMemorySpace CrossDeviceSink: ", transfer_id,
+                   op_suffix));
+  client.SetEventDescription(src_memory_space, src_usage_event_promise.event(),
+                             absl::StrCat("CopyToMemorySpace CrossDeviceSrc: ",
+                                          transfer_id, op_suffix));
 }
 
 // Allocates `dst_raw_buffer` if null, or validates its byte size when reusing a
@@ -6688,17 +6701,17 @@ CommonPjRtClient::CreateCopyDestination(
           "Cannot donate immutable buffer to CreateCopyDestination");
     }
   }
+  const std::optional<std::string> debug_info = GetCurrentCopyDebugInfo(*this);
   tsl::AsyncValueRef<bool> allocation_event =
       dst_raw_buffer == nullptr
-          ? CreateAllocationEventForTransfers(memory_space,
-                                              GetCurrentCopyDebugInfo(*this))
+          ? CreateAllocationEventForTransfers(memory_space, debug_info)
           : tsl::AsyncValueRef<bool>();
   PjRtDeviceEventPromiseRef definition_event_promise;
   std::unique_ptr<PjRtBuffer> dst_buffer;
   ABSL_RETURN_IF_ERROR(AllocateCopyDestinationBuffer(
       this, memory_space, on_device_shape,
-      event_tracking_enabled() ? "CopyToMemorySpace" : "", allocation_event,
-      definition_event_promise, dst_raw_buffer, dst_buffer));
+      FormatCopyHandleEvent(*this, "CopyDestination", debug_info),
+      allocation_event, definition_event_promise, dst_raw_buffer, dst_buffer));
   return std::make_pair(std::move(dst_buffer),
                         CopyDestination(std::move(on_device_shape),
                                         memory_space, std::move(dst_raw_buffer),
@@ -6728,8 +6741,8 @@ CommonPjRtClient::CreateCopyDestination(
     return InvalidArgument(
         "Cannot donate immutable buffer to CreateCopyDestination");
   }
-  const absl::string_view event_desc =
-      event_tracking_enabled() ? "CopyToMemorySpace" : "";
+  const std::string event_desc = FormatCopyHandleEvent(
+      *this, "CopyDestination", GetCurrentCopyDebugInfo(*this));
   PjRtDeviceEventPromiseRef definition_event_promise;
   std::unique_ptr<PjRtBuffer> dst_buffer;
   if (dst_raw_buffer != nullptr) {
@@ -6769,7 +6782,8 @@ CommonPjRtBufferImpl::CreateCopySource() {
   PjRtDeviceEventPromiseRef src_usage_event_promise;
   ABSL_RETURN_IF_ERROR(AcquireCopySourceBuffer(
       this, client(),
-      client()->event_tracking_enabled() ? "CopyToMemorySpace" : "",
+      FormatCopyHandleEvent(*client(), "CopySource",
+                            GetCurrentCopyDebugInfo(*client())),
       src_raw_buffer, definition_events, src_usage_event_promise));
   return CommonPjRtClient::CopySource(
       on_device_shape_, memory_space(), std::move(src_raw_buffer),

@@ -822,6 +822,18 @@ class CommonPjRtClient : public PjRtClient {
 
   absl::Mutex& gang_scheduler() const { return gang_scheduler_mu_; }
 
+  // Replaces the description of a previously tracked `device_event` when event
+  // tracking is enabled. Ignored if `device_event` is already available.
+  void SetEventDescription(PjRtMemorySpace* memory_space,
+                           PjRtDeviceEventPtr device_event,
+                           absl::string_view description) {
+    CHECK(device_event);
+    if (event_tracker()) {
+      event_tracker()->SetEventDescription(memory_space->ToCApiPtr(),
+                                           device_event, description);
+    }
+  }
+
   void AppendDescriptionToEvent(PjRtMemorySpace* memory_space,
                                 PjRtDeviceEventPtr device_event,
                                 absl::string_view description,
