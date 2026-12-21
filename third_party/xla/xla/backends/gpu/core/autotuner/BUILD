@@ -142,6 +142,7 @@ xla_test(
         "//xla:xla_proto_cc",
         "//xla/backends/gpu:nvptx_compiler_impl",
         "//xla/backends/gpu/codegen/emitters:mlir_kernel_emitter",
+        "//xla/backends/gpu/codegen/triton:triton_version",
         "//xla/backends/gpu/core:backend_configs_proto_cc",
         "//xla/backends/gpu/hlo/analysis:hlo_fusion_analysis",
         "//xla/codegen/xtile:xtile_config_proto_cc",

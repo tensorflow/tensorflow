@@ -310,7 +310,10 @@ bool BlockLevelEmitterBackend::IsSupported(const HloInstruction& instr) {
 }
 
 std::string BlockLevelEmitterBackend::version() const {
-  return std::string(GetTritonVersion());
+  return absl::StrCat(
+      GetTritonVersion(), ":same_shape_mof=",
+      debug_options()
+          .xla_gpu_experimental_enable_same_shape_multi_output_fusion());
 }
 
 }  // namespace xla::gpu
