@@ -193,14 +193,17 @@ TfLiteStatus EvalWithTypes(TfLiteContext* context, TfLiteNode* node) {
                                           data->num_offset_dims, &batch_index,
                                           &offset_index));
 
-    Index<IndexType> starting_index_vector =
+    Index<IndexType> starting_index_vector;
+    TF_LITE_ENSURE_OK(
+        context,
         ReadIndexVector(start_indices, start_indices_shape, batch_index,
-                        data->index_vector_dim);
+                        data->index_vector_dim, &starting_index_vector));
 
     Index<IndexType> final_starting_index;
-    ScatterIndex(starting_index_vector, data->start_index_map,
-                 data->num_start_index_map, operand_rank,
-                 &final_starting_index);
+    TF_LITE_ENSURE_OK(context,
+                      ScatterIndex(starting_index_vector, data->start_index_map,
+                                   data->num_start_index_map, operand_rank,
+                                   &final_starting_index));
 
     TF_LITE_ENSURE_OK(
         context,
@@ -208,11 +211,15 @@ TfLiteStatus EvalWithTypes(TfLiteContext* context, TfLiteNode* node) {
                           data->num_slice_sizes, &final_starting_index));
 
     Index<IndexType> full_offset_index;
-    ExpandDims(offset_index, data->collapsed_slice_dims,
-               data->num_collapsed_slice_dims, &full_offset_index);
+    TF_LITE_ENSURE_OK(
+        context,
+        ExpandDims(offset_index, data->collapsed_slice_dims,
+                   data->num_collapsed_slice_dims, &full_offset_index));
 
-    Index<IndexType> operand_lookup_index =
-        AddIndices(final_starting_index, full_offset_index);
+    Index<IndexType> operand_lookup_index;
+    TF_LITE_ENSURE_OK(context,
+                      AddIndices(final_starting_index, full_offset_index,
+                                 &operand_lookup_index));
 
     const DataType* operand_data = GetTensorData<DataType>(operand);
     IndexType flat_operand_index =

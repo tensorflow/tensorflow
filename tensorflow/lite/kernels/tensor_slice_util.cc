@@ -25,10 +25,21 @@ namespace ops {
 namespace builtin {
 
 template <typename IndexType>
-Index<IndexType> ReadIndexVector(const TfLiteTensor* indices_tensor,
-                                 const RuntimeShape& tensor_shape,
-                                 const Index<IndexType>& other_indices,
-                                 int64_t dim_to_read) {
+TfLiteStatus ReadIndexVector(const TfLiteTensor* indices_tensor,
+                             const RuntimeShape& tensor_shape,
+                             const Index<IndexType>& other_indices,
+                             int64_t dim_to_read, Index<IndexType>* result) {
+  if (result == nullptr) {
+    return kTfLiteError;
+  }
+  // `dim_to_read` is used below to index `tensor_shape` and the index built
+  // from it, and every other dimension of the shape consumes one entry of
+  // `other_indices`.
+  if (dim_to_read < 0 || dim_to_read >= tensor_shape.DimensionsCount() ||
+      other_indices.size() < tensor_shape.DimensionsCount() - 1) {
+    return kTfLiteError;
+  }
+
   Index<IndexType> index;
   index.reserve(tensor_shape.DimensionsCount());
   int shift = 0;
@@ -41,8 +52,8 @@ Index<IndexType> ReadIndexVector(const TfLiteTensor* indices_tensor,
     }
   }
   int64_t index_vector_size = tensor_shape.Dims(dim_to_read);
-  Index<IndexType> result;
-  result.reserve(index_vector_size);
+  result->clear();
+  result->reserve(index_vector_size);
   for (IndexType index_vector_idx = 0; index_vector_idx < index_vector_size;
        ++index_vector_idx) {
     index[dim_to_read] = index_vector_idx;
@@ -50,20 +61,22 @@ Index<IndexType> ReadIndexVector(const TfLiteTensor* indices_tensor,
     IndexType flat_index = TensorIndexToFlat(
         index.data(), tensor_shape.DimensionsCount(), tensor_shape);
     const IndexType* tensor_data = GetTensorData<IndexType>(indices_tensor);
-    result.push_back(tensor_data[flat_index]);
+    result->push_back(tensor_data[flat_index]);
   }
-  return result;
+  return kTfLiteOk;
 }
 
-template Index<int32_t> ReadIndexVector(const TfLiteTensor* indices_tensor,
-                                        const RuntimeShape& tensor_shape,
-                                        const Index<int32_t>& other_indices,
-                                        int64_t dim_to_read);
+template TfLiteStatus ReadIndexVector(const TfLiteTensor* indices_tensor,
+                                      const RuntimeShape& tensor_shape,
+                                      const Index<int32_t>& other_indices,
+                                      int64_t dim_to_read,
+                                      Index<int32_t>* result);
 
-template Index<int64_t> ReadIndexVector(const TfLiteTensor* indices_tensor,
-                                        const RuntimeShape& tensor_shape,
-                                        const Index<int64_t>& other_indices,
-                                        int64_t dim_to_read);
+template TfLiteStatus ReadIndexVector(const TfLiteTensor* indices_tensor,
+                                      const RuntimeShape& tensor_shape,
+                                      const Index<int64_t>& other_indices,
+                                      int64_t dim_to_read,
+                                      Index<int64_t>* result);
 
 }  // namespace builtin
 }  // namespace ops

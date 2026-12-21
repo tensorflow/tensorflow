@@ -62,6 +62,16 @@ TEST(TensorSliceUtil, ScatterIndexHandlesOutOfBoundIndices) {
   EXPECT_THAT(status, kTfLiteError);
 }
 
+TEST(TensorSliceUtil, ScatterIndexHandlesIndexShorterThanScatterDims) {
+  Index<int64_t> index = {3};
+  std::vector<int64_t> scatter_dims = {0, 1, 2};
+  Index<int64_t> result;
+  TfLiteStatus status =
+      ScatterIndex(index, scatter_dims.data(), scatter_dims.size(), 3, &result);
+
+  EXPECT_THAT(status, kTfLiteError);
+}
+
 TEST(TensorSliceUtil, ScatterIndex) {
   Index<int64_t> index = {3, 5};
   std::vector<int64_t> scatter_dims = {1, 0};
@@ -85,10 +95,29 @@ TEST(TensorSliceUtil, TensorIndexToFlat) {
   EXPECT_EQ(TensorIndexToFlat(index.data(), index.size(), shape), 14);
 }
 
+TEST(TensorSliceUtil, AddIndicesHandlesNullPtr) {
+  Index<int64_t> index1 = {1, 2, 3};
+  Index<int64_t> index2 = {2, 7, 5};
+  Index<int64_t>* result = nullptr;
+
+  EXPECT_THAT(AddIndices(index1, index2, result), kTfLiteError);
+}
+
+TEST(TensorSliceUtil, AddIndicesHandlesMismatchedRanks) {
+  Index<int64_t> index1 = {1, 2, 3};
+  Index<int64_t> index2 = {2, 7};
+  Index<int64_t> result;
+
+  EXPECT_THAT(AddIndices(index1, index2, &result), kTfLiteError);
+}
+
 TEST(TensorSliceUtil, AddIndices) {
   Index<int64_t> index1 = {1, 2, 3};
   Index<int64_t> index2 = {2, 7, 5};
-  EXPECT_THAT(AddIndices(index1, index2), ElementsAreArray({3, 9, 8}));
+  Index<int64_t> result;
+
+  ASSERT_THAT(AddIndices(index1, index2, &result), kTfLiteOk);
+  EXPECT_THAT(result, ElementsAreArray({3, 9, 8}));
 }
 
 TEST(TensorSliceUtil, ExpandDimsHandlesEmptyIndex) {
@@ -109,6 +138,40 @@ TEST(TensorSliceUtil, ExpandDims) {
   EXPECT_THAT(result, ElementsAreArray({0, 2, 0, 4}));
 }
 
+TEST(TensorSliceUtil, ReadIndexVectorHandlesShortOtherIndices) {
+  TfLiteTensor tensor;
+  tensor.type = kTfLiteInt64;
+  std::vector<int64_t> tensor_data = {0, 2, 1, 0, 2, 1, 0, 1, 1, 0, 0, 9};
+  TfLitePtrUnion ptr_union;
+  ptr_union.i64 = tensor_data.data();
+  tensor.data = ptr_union;
+
+  RuntimeShape shape = {2, 3, 2};
+  Index<int64_t> other_indices = {1};
+  Index<int64_t> result;
+
+  EXPECT_THAT(ReadIndexVector(&tensor, shape, other_indices,
+                              /*dim_to_read=*/1, &result),
+              kTfLiteError);
+}
+
+TEST(TensorSliceUtil, ReadIndexVectorHandlesOutOfBoundDimToRead) {
+  TfLiteTensor tensor;
+  tensor.type = kTfLiteInt64;
+  std::vector<int64_t> tensor_data = {0, 2, 1, 0, 2, 1, 0, 1, 1, 0, 0, 9};
+  TfLitePtrUnion ptr_union;
+  ptr_union.i64 = tensor_data.data();
+  tensor.data = ptr_union;
+
+  RuntimeShape shape = {2, 3, 2};
+  Index<int64_t> other_indices = {1, 1};
+  Index<int64_t> result;
+
+  EXPECT_THAT(ReadIndexVector(&tensor, shape, other_indices,
+                              /*dim_to_read=*/3, &result),
+              kTfLiteError);
+}
+
 TEST(TensorSliceUtil, ReadIndexVector) {
   TfLiteTensor tensor;
   tensor.type = kTfLiteInt64;
@@ -124,8 +187,12 @@ TEST(TensorSliceUtil, ReadIndexVector) {
   RuntimeShape shape = {2, 3, 2};
   Index<int64_t> other_indices = {1, 1};
   int64_t dim_to_read = 1;
-  EXPECT_THAT(ReadIndexVector(&tensor, shape, other_indices, dim_to_read),
-              ElementsAreArray({1, 0, 9}));
+  Index<int64_t> result;
+
+  ASSERT_THAT(
+      ReadIndexVector(&tensor, shape, other_indices, dim_to_read, &result),
+      kTfLiteOk);
+  EXPECT_THAT(result, ElementsAreArray({1, 0, 9}));
 }
 
 }  // namespace

@@ -44,11 +44,17 @@ inline bool ArrayContains(const int64_t* array, int size, int64_t value) {
 // For `index`={s0, s1}, `scatter_dims`=[1, 0], returns {s2,s1,0}.
 // Result has same size as rank of input. All the result dimensions not in
 // `scatter_dims` get the value 0.
+// `index` must hold at least one entry per scatter dimension.
 template <typename IndexType>
 TfLiteStatus ScatterIndex(const Index<IndexType>& index,
                           const int64_t* scatter_dims, int num_scatter_dims,
                           int64_t to_rank, Index<IndexType>* result) {
   if (result == nullptr) {
+    return kTfLiteError;
+  }
+  // The loop below reads one entry of `index` per scatter dimension, so a
+  // shorter `index` would be read past its end.
+  if (num_scatter_dims > index.size()) {
     return kTfLiteError;
   }
 
@@ -77,15 +83,21 @@ IndexType TensorIndexToFlat(const IndexType* index, const int64_t dims,
   return flat_index;
 }
 
+// Adds two indices element-wise. Both indices must span the same number of
+// dimensions.
 template <typename IndexType>
-Index<IndexType> AddIndices(const Index<IndexType>& index1,
-                            const Index<IndexType>& index2) {
-  Index<IndexType> result;
-  result.reserve(index1.size());
-  for (int64_t dim = 0; dim < index1.size(); ++dim) {
-    result.push_back(index1[dim] + index2[dim]);
+TfLiteStatus AddIndices(const Index<IndexType>& index1,
+                        const Index<IndexType>& index2,
+                        Index<IndexType>* result) {
+  if (result == nullptr || index1.size() != index2.size()) {
+    return kTfLiteError;
   }
-  return result;
+  result->clear();
+  result->reserve(index1.size());
+  for (int64_t dim = 0; dim < index1.size(); ++dim) {
+    result->push_back(index1[dim] + index2[dim]);
+  }
+  return kTfLiteOk;
 }
 
 // Creates a new Index with the number of dimensions increased with respect to
@@ -114,11 +126,13 @@ TfLiteStatus ExpandDims(const Index<IndexType>& index,
 // Reads one array from a given tensor.
 // Example: `other_indices`=[j, l, m], `dim_to_read`= 2
 // The resulting read array is: [j, l, :, m]
+// `dim_to_read` must be a dimension of `tensor_shape` and `other_indices` must
+// hold one entry per remaining dimension.
 template <typename IndexType>
-Index<IndexType> ReadIndexVector(const TfLiteTensor* indices_tensor,
-                                 const RuntimeShape& tensor_shape,
-                                 const Index<IndexType>& other_indices,
-                                 int64_t dim_to_read);
+TfLiteStatus ReadIndexVector(const TfLiteTensor* indices_tensor,
+                             const RuntimeShape& tensor_shape,
+                             const Index<IndexType>& other_indices,
+                             int64_t dim_to_read, Index<IndexType>* result);
 
 }  // namespace builtin
 }  // namespace ops

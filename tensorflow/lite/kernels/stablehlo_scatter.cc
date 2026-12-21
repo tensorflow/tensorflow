@@ -249,9 +249,10 @@ TfLiteStatus EvalWithTypes(TfLiteContext* context, TfLiteNode* node) {
         GatherIndex(update_index, update_scatter_dims);
 
     // Read the index_vector_dim dimension with the other dimension indices set.
-    Index<IndexType> start_index =
-        ReadIndexVector(scatter_indices, scatter_indices_shape,
-                        update_scatter_index, data->index_vector_dim);
+    Index<IndexType> start_index;
+    TF_LITE_ENSURE_STATUS(ReadIndexVector(
+        scatter_indices, scatter_indices_shape, update_scatter_index,
+        data->index_vector_dim, &start_index));
 
     Index<IndexType> full_start_index;
     TF_LITE_ENSURE_STATUS(ScatterIndex(
@@ -269,8 +270,9 @@ TfLiteStatus EvalWithTypes(TfLiteContext* context, TfLiteNode* node) {
                                      data->num_inserted_window_dims,
                                      &full_window_index));
 
-    Index<IndexType> result_index =
-        AddIndices(full_start_index, full_window_index);
+    Index<IndexType> result_index;
+    TF_LITE_ENSURE_STATUS(
+        AddIndices(full_start_index, full_window_index, &result_index));
 
     // The spec says, this behaviour is implementation-dependent. We follow the
     // reference interpreter where it ignores the updates that target out of
