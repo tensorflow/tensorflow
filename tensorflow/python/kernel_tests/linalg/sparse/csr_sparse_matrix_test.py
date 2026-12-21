@@ -255,6 +255,50 @@ class CSRSparseMatrixTest(test.TestCase):
           )
       )
 
+  @test_util.run_in_graph_and_eager_modes
+  def testSparseMatrixSparseMatMulMismatchedRanks(self) -> None:
+    # Both operands must have matching rank (either both 2 or both 3).
+    cases = [
+        ("rank2_a_rank3_b", (1, 2), (2, 2, 1000), (0, 0, 999), False, False),
+        ("rank3_a_rank2_b", (2, 1, 2), (2, 2), (1, 1), False, False),
+        (
+            "rank2_a_rank3_b_transposed",
+            (2, 1),
+            (5, 2, 1000),
+            (0, 0, 999),
+            True,
+            True,
+        ),
+        ("rank3_a_rank2_b_transposed", (2, 2, 1), (3, 2), (2, 0), True, True),
+    ]
+    for name, a_shape, b_shape, b_idx, trans_a, trans_b in cases:
+      with self.subTest(name=name):
+        a_dense = np.zeros(a_shape, dtype=np.float32)
+        a_dense[(0,) * len(a_shape)] = 1.0
+        b_dense = np.zeros(b_shape, dtype=np.float32)
+        b_dense[b_idx] = 1.0
+        a_sm = sparse_csr_matrix_ops.dense_to_csr_sparse_matrix(
+            dense_input=a_dense,
+            indices=np.zeros((1, len(a_shape)), dtype=np.int64),
+        )
+        b_sm = sparse_csr_matrix_ops.dense_to_csr_sparse_matrix(
+            dense_input=b_dense,
+            indices=np.array([b_idx], dtype=np.int64),
+        )
+        with self.assertRaisesRegex(
+            (ValueError, errors.InvalidArgumentError),
+            "Ranks of a and b must match",
+        ):
+          self.evaluate(
+              sparse_csr_matrix_ops.sparse_matrix_sparse_mat_mul(
+                  a=a_sm,
+                  b=b_sm,
+                  type=dtypes.float32,
+                  transpose_a=trans_a,
+                  transpose_b=trans_b,
+              )
+          )
+
 
 class SparseMatrixMatmulTest(test.TestCase):
 
