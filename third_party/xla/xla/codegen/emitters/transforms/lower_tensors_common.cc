@@ -986,6 +986,12 @@ void EmitDirectScalarStore(Operation* op,
           ? arith::BitcastOp::create(b, llvm_type, scalar_value)
           : UnrealizedConversionCastOp::create(b, llvm_type, scalar_value)
                 .getResult(0);
+  // Unpacked types narrower than a byte (such as i1 or 6-bit floats) occupy
+  // a full byte per element in memory, so zero-extend to i8 before storing.
+  if (auto int_type = mlir::dyn_cast<mlir::IntegerType>(llvm_type);
+      int_type && int_type.getWidth() < 8) {
+    scalar_value = arith::ExtUIOp::create(b, b.getI8Type(), scalar_value);
+  }
   auto store_op = ml::StoreOp::create(b, scalar_value, gep);
   CopyAliasAttrs(op, store_op);
 }

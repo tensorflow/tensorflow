@@ -22,6 +22,7 @@ limitations under the License.
 #include <gtest/gtest.h>
 #include "absl/status/status.h"
 #include "absl/strings/string_view.h"
+#include "absl/strings/substitute.h"
 #include "absl/types/span.h"
 #include "xla/literal.h"
 #include "xla/literal_util.h"
@@ -509,6 +510,36 @@ ENTRY main {
       const Literal result,
       Execute(std::move(module), {&p0, &p1}, /*run_hlo_passes=*/false));
   EXPECT_EQ(result, LiteralUtil::CreateR1<float>({-1.0f, 2.0f, -3.0f, 4.0f}));
+}
+
+TEST_F(CpuEdgeCasesTest, F6Multiply) {
+  constexpr absl::string_view kHloTemplate = R"(
+HloModule m
+
+ENTRY main {
+  x = $0[4] parameter(0)
+  y = $0[4] parameter(1)
+  ROOT m = $0[4] multiply(x, y)
+}
+)";
+  const Literal x_f32 = LiteralUtil::CreateR1<float>({0.5f, -2.0f, 1.5f, 2.5f});
+  const Literal y_f32 = LiteralUtil::CreateR1<float>({0.5f, -2.0f, 2.0f, 2.5f});
+  // 2.5 * 2.5 = 6.25 rounds to 6 in both types.
+  const Literal expected_f32 =
+      LiteralUtil::CreateR1<float>({0.25f, 4.0f, 3.0f, 6.0f});
+  for (const auto& [type, type_name] :
+       {std::pair{F6E2M3FN, "f6e2m3fn"}, std::pair{F6E3M2FN, "f6e3m2fn"}}) {
+    SCOPED_TRACE(type_name);
+    ASSERT_OK_AND_ASSIGN(auto module,
+                         ParseAndReturnVerifiedModule(
+                             absl::Substitute(kHloTemplate, type_name)));
+    ASSERT_OK_AND_ASSIGN(const Literal x, x_f32.Convert(type));
+    ASSERT_OK_AND_ASSIGN(const Literal y, y_f32.Convert(type));
+    ASSERT_OK_AND_ASSIGN(const Literal expected, expected_f32.Convert(type));
+    ASSERT_OK_AND_ASSIGN(const Literal result,
+                         Execute(std::move(module), {&x, &y}));
+    EXPECT_EQ(result, expected);
+  }
 }
 
 }  // namespace

@@ -211,6 +211,38 @@ module {
 // -----
 
 module {
+  func.func @f16_to_f6e2m3(%arg0: f16) -> f6E2M3FN {
+    %ret = arith.truncf %arg0 : f16 to f6E2M3FN
+    return %ret : f6E2M3FN
+  }
+}
+
+// CHECK-LABEL: @f16_to_f6e2m3
+// CHECK-NOT: arith.truncf
+// CHECK: arith.bitcast {{.*}} : i6 to f6E2M3FN
+// CHECK-NO-F8-LABEL: @f16_to_f6e2m3
+// CHECK-NO-F8-NOT: arith.truncf
+// CHECK-NO-F8: return
+
+// -----
+
+module {
+  func.func @f16_to_f6e3m2(%arg0: f16) -> f6E3M2FN {
+    %ret = arith.truncf %arg0 : f16 to f6E3M2FN
+    return %ret : f6E3M2FN
+  }
+}
+
+// CHECK-LABEL: @f16_to_f6e3m2
+// CHECK-NOT: arith.truncf
+// CHECK: arith.bitcast {{.*}} : i6 to f6E3M2FN
+// CHECK-NO-F8-LABEL: @f16_to_f6e3m2
+// CHECK-NO-F8-NOT: arith.truncf
+// CHECK-NO-F8: return
+
+// -----
+
+module {
   func.func @f4_abs(%arg0: f4E2M1FN) -> f4E2M1FN {
     %ret = math.absf %arg0 : f4E2M1FN
     return %ret : f4E2M1FN

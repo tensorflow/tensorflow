@@ -325,9 +325,10 @@ Value EmitFloatConversion(Value value, mlir::FloatType to_ty,
   Val to_zero;
 
   // MX float types have neither infinities nor NaNs.
-  if (llvm::isa<mlir::Float4E2M1FNType>(to_ty)) {
+  if (llvm::isa<mlir::Float4E2M1FNType, mlir::Float6E2M3FNType,
+                mlir::Float6E3M2FNType>(to_ty)) {
     to_zero = cst_bits(llvm::APFloat::getZero(to_ty.getFloatSemantics()));
-    to_nan = to_zero | 0x8;
+    to_nan = to_zero | (1ULL << (to_ty.getWidth() - 1));
     to_inf = cst_bits(llvm::APFloat::getLargest(to_ty.getFloatSemantics()));
   } else if (!to_has_zero) {
     to_nan = cst_bits(llvm::APFloat::getNaN(to_ty.getFloatSemantics()));

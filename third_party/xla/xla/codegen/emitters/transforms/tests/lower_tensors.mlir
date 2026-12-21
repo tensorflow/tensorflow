@@ -1767,3 +1767,19 @@ func.func @get_destination_buffer_through_atomic_store(
 // CHECK:         %[[GEP:.*]] = llvm.getelementptr inbounds %[[ARG0]][0, %{{.*}}] : (!llvm.ptr, i64) -> !llvm.ptr, !llvm.array<8 x f32>
 // CHECK:         llvm.store %{{.*}}, %[[GEP]] : f32, !llvm.ptr
 // CHECK:         return
+
+// -----
+
+func.func @f6_store(%arg: tensor<10xf6E2M3FN>, %v: f6E2M3FN, %i: index)
+    -> tensor<10xf6E2M3FN> {
+  %r = tensor.insert %v into %arg[%i] : tensor<10xf6E2M3FN>
+  return %r : tensor<10xf6E2M3FN>
+}
+
+// CHECK-LABEL: @f6_store(
+// CHECK-SAME:      %[[ARG0:.*]]: !llvm.ptr, %[[ARG1:.*]]: f6E2M3FN, %[[ARG2:.*]]: index) {
+// CHECK:         %[[GEP:.*]] = llvm.getelementptr inbounds %[[ARG0]][0, %{{.*}}] : (!llvm.ptr, i64) -> !llvm.ptr, !llvm.array<10 x i6>
+// CHECK:         %[[BITS:.*]] = arith.bitcast %[[ARG1]] : f6E2M3FN to i6
+// CHECK:         %[[EXT:.*]] = arith.extui %[[BITS]] : i6 to i8
+// CHECK:         llvm.store %[[EXT]], %[[GEP]] : i8, !llvm.ptr
+// CHECK:         return
