@@ -938,15 +938,16 @@ absl::StatusOr<BarrierStep> ResolveKernelBarrier(
   std::optional<BarrierStep> resolved;
   for (size_t e = 0; e < graph.edges.size(); ++e) {
     const PeerOpEdge& edge = graph.edges[e];
-    const int32_t from_stage = graph.nodes[edge.from].stage;
-    const int32_t to_stage = graph.nodes[edge.to].stage;
+    const ComputePhase& producer_phase =
+        stages[graph.nodes[edge.from].stage].phases[phase_of_node[edge.from]];
+    const ComputePhase& consumer_phase =
+        stages[graph.nodes[edge.to].stage].phases[phase_of_node[edge.to]];
     ABSL_ASSIGN_OR_RETURN(
         BarrierStep edge_barrier,
-        ResolveEdgeBarrier(
-            stages[from_stage].phases[phase_of_node[edge.from]].schedule,
-            stages[to_stage].phases[phase_of_node[edge.to]].schedule,
-            tiling.edge_needs[e], CompareTileOrder(graph, tiling, e),
-            graph.world_size, grid_size));
+        ResolveEdgeBarrier(producer_phase.schedule, consumer_phase.schedule,
+                           tiling.edge_needs[e],
+                           CompareTileOrder(graph, tiling, e), graph.world_size,
+                           grid_size));
     if (!resolved.has_value()) {
       resolved = edge_barrier;
       continue;
@@ -963,21 +964,6 @@ absl::StatusOr<BarrierStep> ResolveKernelBarrier(
   }
   CHECK(resolved.has_value()) << "peer-op graph has no edges";
   return *resolved;
-}
-
-// Which phase each node is in, indexed by node id.
-// Example: stage 0 phases {node 0}, {node 1} -> phase_of_node = {0, 1, ...}.
-std::vector<size_t> PhaseOfNode(absl::Span<const ComputeStep> stages,
-                                size_t num_nodes) {
-  std::vector<size_t> phase_of_node(num_nodes, 0);
-  for (const ComputeStep& stage : stages) {
-    for (size_t p = 0; p < stage.phases.size(); ++p) {
-      for (int32_t id : stage.phases[p].node_ids) {
-        phase_of_node[id] = p;
-      }
-    }
-  }
-  return phase_of_node;
 }
 
 // True if `phase` writes fusion outputs.
@@ -1079,6 +1065,41 @@ void PlanStagePhases(const PeerOpGraph& graph, const PeerOpTiling& tiling,
   }
 }
 
+// Stages from BuildStages, plus where each node ended up.
+struct BuiltStages {
+  std::vector<ComputeStep> stages;
+  // Index of the phase that holds each node, within its stage.
+  std::vector<size_t> phase_of_node;
+};
+
+// Groups nodes into stages (one phase per node), records each node's phase
+// index, and assigns blocks per stage.
+// Example: 2 stages of 1 node each -> 2 stages, phase_of_node = {0, 0}.
+//  - Returns InvalidArgumentError if max_num_blocks is not in [1, INT32_MAX];
+//    also passes on AssignStageBlocks errors.
+absl::StatusOr<BuiltStages> BuildStages(const PeerOpGraph& graph,
+                                        const PeerOpTiling& tiling,
+                                        int64_t max_num_blocks) {
+  if (max_num_blocks <= 0 || max_num_blocks > kMaxInt32) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "max_num_blocks must be in [1, INT32_MAX], got %d.", max_num_blocks));
+  }
+  BuiltStages built{
+      .stages = std::vector<ComputeStep>(graph.num_stages),
+      .phase_of_node = std::vector<size_t>(graph.nodes.size(), 0)};
+  for (int32_t id = 0; id < static_cast<int32_t>(graph.nodes.size()); ++id) {
+    std::vector<ComputePhase>& phases =
+        built.stages[graph.nodes[id].stage].phases;
+    built.phase_of_node[id] = phases.size();
+    phases.push_back({.node_ids = {id}});
+  }
+  for (ComputeStep& stage : built.stages) {
+    ABSL_RETURN_IF_ERROR(
+        AssignStageBlocks(tiling, graph.world_size, max_num_blocks, stage));
+  }
+  return built;
+}
+
 // Fills per-phase block tiles and per-node tile schedules.
 // Example: batched 2-output phase -> 1 BlockTiles and 2 schedules (one per
 // output node).
@@ -1114,19 +1135,9 @@ absl::Status PopulatePhasePlans(const PeerOpTiling& tiling,
 absl::StatusOr<std::vector<ComputeStep>> SchedulePhases(
     const PeerOpGraph& graph, const PeerOpTiling& tiling,
     int64_t max_num_blocks) {
-  if (max_num_blocks <= 0 || max_num_blocks > kMaxInt32) {
-    return absl::InvalidArgumentError(absl::StrFormat(
-        "max_num_blocks must be in [1, INT32_MAX], got %d.", max_num_blocks));
-  }
-  std::vector<ComputeStep> stages(graph.num_stages);
-  for (int32_t id = 0; id < static_cast<int32_t>(graph.nodes.size()); ++id) {
-    stages[graph.nodes[id].stage].phases.push_back({.node_ids = {id}});
-  }
-  for (ComputeStep& stage : stages) {
-    ABSL_RETURN_IF_ERROR(
-        AssignStageBlocks(tiling, graph.world_size, max_num_blocks, stage));
-  }
-  return stages;
+  ABSL_ASSIGN_OR_RETURN(BuiltStages built,
+                   BuildStages(graph, tiling, max_num_blocks));
+  return std::move(built.stages);
 }
 
 absl::StatusOr<PhasedKernelPlan> BuildPhasedKernelPlan(
@@ -1137,24 +1148,22 @@ absl::StatusOr<PhasedKernelPlan> BuildPhasedKernelPlan(
         absl::StrFormat("max_bytes_in_flight must be > 0, got %d.",
                         options.max_bytes_in_flight));
   }
-  ABSL_ASSIGN_OR_RETURN(std::vector<ComputeStep> compute_steps,
-                   SchedulePhases(graph, tiling, options.max_num_blocks));
+  ABSL_ASSIGN_OR_RETURN(BuiltStages built,
+                   BuildStages(graph, tiling, options.max_num_blocks));
   int64_t grid_size = 0;
-  for (const ComputeStep& stage : compute_steps) {
+  for (const ComputeStep& stage : built.stages) {
     for (const ComputePhase& phase : stage.phases) {
       grid_size = std::max<int64_t>(grid_size, phase.schedule.num_blocks);
     }
   }
-  const std::vector<size_t> phase_of_node =
-      PhaseOfNode(compute_steps, graph.nodes.size());
   ABSL_ASSIGN_OR_RETURN(BarrierStep barrier,
-                   ResolveKernelBarrier(graph, tiling, compute_steps,
-                                        phase_of_node, grid_size));
+                   ResolveKernelBarrier(graph, tiling, built.stages,
+                                        built.phase_of_node, grid_size));
   PhasedKernelPlan plan{.grid_size = grid_size};
   for (int32_t s = 0; s < graph.num_stages; ++s) {
-    PlanStagePhases(graph, tiling, options, compute_steps[s]);
-    ABSL_RETURN_IF_ERROR(PopulatePhasePlans(tiling, compute_steps[s]));
-    plan.steps.push_back(std::move(compute_steps[s]));
+    PlanStagePhases(graph, tiling, options, built.stages[s]);
+    ABSL_RETURN_IF_ERROR(PopulatePhasePlans(tiling, built.stages[s]));
+    plan.steps.push_back(std::move(built.stages[s]));
     if (s + 1 < graph.num_stages) {
       plan.steps.push_back(barrier);
     }

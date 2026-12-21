@@ -2038,6 +2038,19 @@ INSTANTIATE_TEST_SUITE_P(
                         "ROOT out = f32[128] reshape(rev)"),
          .out_tiles = {{16}},
          .expected_error = "No valid barrier mode"},
+        {.name = "RejectsMismatchedStartBlockInSecondPhase",
+         .hlo = PeerHlo(R"(
+           ENTRY f {
+             p0 = f32[2,32] parameter(0)
+             x0 = f32[2,32] custom-call(p0), custom_call_target="%1$s", backend_config=%2$s
+             x1 = f32[2,32] custom-call(p0), custom_call_target="%1$s", backend_config=%2$s
+             n0 = f32[2,32] negate(x0)
+             a0 = f32[2,32] add(x0, x1)
+             ROOT t = (f32[2,32], f32[2,32]) tuple(n0, a0)
+           })",
+                        2),
+         .out_tiles = {{1, 32}, {1, 32}},
+         .expected_error = "No valid barrier mode"},
     }),
     [](const auto& info) { return info.param.name; });
 
