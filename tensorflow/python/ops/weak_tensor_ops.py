@@ -185,7 +185,7 @@ def weak_tensor_binary_op_wrapper(op, y_arg_name=None, special_handling=None):
           # If promtion is not successful, rely on tf.constant to handle the
           # conversion.
           return op(**bound_kwargs)
-        # Only need to explicity call convert_or_cast for Tensor/WeakTensor
+        # Only need to explicitly call convert_or_cast for Tensor/WeakTensor
         # inputs. Other types are automatically converted to the specified
         # dtype in tf.constant.
         if isinstance(x, core.Tensor):
