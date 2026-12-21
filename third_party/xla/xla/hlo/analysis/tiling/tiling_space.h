@@ -432,12 +432,6 @@ class TilingSpace {
 // Otherwise, return the shape itself.
 const Shape& GetFirstShape(const HloInstruction* instr, int64_t index = 0);
 
-// Returns true if `hlo` is a tuple-producing instruction whose output `k`
-// depends only on operand `k`, with the same tile mapping for every `k`.
-//
-// Currently multi-operand all-gather and reduce-scatter qualify.
-bool HasIndependentOutputs(const HloInstruction& hlo);
-
 // Returns true if `hlo` is a tuple-producing instruction whose outputs are
 // computed together from all operands, so that all of them have to be tiled
 // with the same tile.

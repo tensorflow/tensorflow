@@ -28,14 +28,18 @@ limitations under the License.
 #include "absl/types/source_location.h"
 #include "absl/types/span.h"
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/MathExtras.h"
+#include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
+#include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/utils/hlo_traversal.h"
 #include "xla/shape.h"
 #include "xla/xla.pb.h"
+#include "xla/xla_data.pb.h"
 
 namespace xla {
 
@@ -61,6 +65,83 @@ bool IsSameShapeMultiOutputFusion(const HloFusionInstruction& fusion,
   return absl::c_all_of(
       absl::MakeSpan(root_shape.tuple_shapes()).subspan(1),
       [&](const Shape& shape) { return eq(first_subshape, shape); });
+}
+
+bool HasIndependentOutputs(const HloInstruction& hlo) {
+  return HloPredicateIsOp<HloOpcode::kAllGather, HloOpcode::kReduceScatter>(
+             &hlo) &&
+         hlo.operand_count() > 1;
+}
+
+llvm::SmallVector<SequentialDimension, 4> GetSequentialDimensions(
+    const HloInstruction& hlo) {
+  llvm::SmallVector<SequentialDimension, 4> result;
+  switch (hlo.opcode()) {
+    case HloOpcode::kDot:
+    case HloOpcode::kScaledDot: {
+      const Shape& lhs_shape = hlo.operand(0)->shape();
+      const DotDimensionNumbers& dim_numbers = hlo.dot_dimension_numbers();
+      const int64_t output_rank = hlo.shape().dimensions().size();
+      for (auto [index, contracting_dim_id] :
+           llvm::enumerate(dim_numbers.lhs_contracting_dimensions())) {
+        result.push_back({output_rank + static_cast<int64_t>(index),
+                          lhs_shape.dimensions(contracting_dim_id)});
+      }
+      break;
+    }
+    case HloOpcode::kReduce: {
+      const auto* reduce = Cast<HloReduceInstruction>(&hlo);
+      const Shape& input_shape = reduce->operand(0)->shape();
+      const Shape& output_shape = reduce->shape().IsTuple()
+                                      ? reduce->shape().tuple_shapes(0)
+                                      : reduce->shape();
+      const int64_t output_rank = output_shape.dimensions().size();
+      for (auto [index, reduction_dim_id] :
+           llvm::enumerate(reduce->dimensions())) {
+        result.push_back({output_rank + static_cast<int64_t>(index),
+                          input_shape.dimensions(reduction_dim_id)});
+      }
+      break;
+    }
+    case HloOpcode::kRaggedDot: {
+      const auto* ragged_dot = Cast<HloRaggedDotInstruction>(&hlo);
+      const RaggedDotDimensionNumbers& ragged_dims =
+          ragged_dot->ragged_dot_dimension_numbers();
+      const DotDimensionNumbers& dot_dims = ragged_dims.dot_dimension_numbers();
+      const int64_t lhs_ragged_dim = ragged_dims.lhs_ragged_dimensions(0);
+      const Shape& lhs_shape = hlo.operand(0)->shape();
+      const int64_t output_rank = hlo.shape().dimensions().size();
+
+      if (absl::c_linear_search(dot_dims.lhs_batch_dimensions(),
+                                lhs_ragged_dim)) {
+        // kRaggedBatch: only contracting dimensions are sequential.
+        for (auto [index, lhs_k_dim] :
+             llvm::enumerate(dot_dims.lhs_contracting_dimensions())) {
+          result.push_back({output_rank + static_cast<int64_t>(index),
+                            lhs_shape.dimensions(lhs_k_dim)});
+        }
+      } else if (!absl::c_linear_search(dot_dims.lhs_contracting_dimensions(),
+                                        lhs_ragged_dim)) {
+        // kRaggedNonContracting: outer group loop G followed by K contracting
+        // dimension(s).
+        const int64_t group_size = hlo.operand(1)->shape().dimensions(
+            ragged_dims.rhs_group_dimensions(0));
+        result.push_back({output_rank, group_size});
+        for (auto [index, lhs_k_dim] :
+             llvm::enumerate(dot_dims.lhs_contracting_dimensions())) {
+          result.push_back({output_rank + 1 + static_cast<int64_t>(index),
+                            lhs_shape.dimensions(lhs_k_dim)});
+        }
+      } else {
+        // kRaggedContracting: ragged contracting dimension M is sequential.
+        result.push_back({output_rank, lhs_shape.dimensions(lhs_ragged_dim)});
+      }
+      break;
+    }
+    default:
+      break;
+  }
+  return result;
 }
 
 llvm::SmallVector<int64_t> GetPaddedTileSizes(

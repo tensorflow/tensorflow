@@ -39,6 +39,7 @@ limitations under the License.
 #include "xla/hlo/analysis/symbolic_map_serialization.h"
 #include "xla/hlo/analysis/tiling/constraint_expression.h"
 #include "xla/hlo/analysis/tiling/tile.h"
+#include "xla/hlo/analysis/tiling/tiling_util.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/testlib/filecheck.h"

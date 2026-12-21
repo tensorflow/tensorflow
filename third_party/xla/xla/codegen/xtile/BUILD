@@ -113,6 +113,44 @@ xla_cc_test(
 )
 
 cc_library(
+    name = "tiling_config_verifier",
+    srcs = ["tiling_config_verifier.cc"],
+    hdrs = ["tiling_config_verifier.h"],
+    compatible_with = get_compatible_with_portable(),
+    deps = [
+        ":anchor_ref",
+        ":xtile_config_proto_cc",
+        "//xla:shape_util",
+        "//xla/hlo/analysis/tiling:tiling_util",
+        "//xla/hlo/ir:hlo",
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/strings",
+        "@llvm-project//llvm:Support",
+    ],
+)
+
+xla_cc_test(
+    name = "tiling_config_verifier_test",
+    srcs = ["tiling_config_verifier_test.cc"],
+    deps = [
+        ":tiling_config_verifier",
+        ":xtile_config_proto_cc",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/testlib:hlo_hardware_independent_test_base",
+        "//xla/hlo/testlib:verified_hlo_module",
+        "//xla/tsl/platform:test",
+        "//xla/tsl/util/proto:parse_text_proto",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
     name = "peer_ops",
     hdrs = ["peer_ops.h"],
     compatible_with = get_compatible_with_portable(),

@@ -179,12 +179,6 @@ int64_t GetResultDimensionOffset(const HloInstruction& hlo,
   return offset;
 }
 
-bool HasIndependentOutputs(const HloInstruction& hlo) {
-  return HloPredicateIsOp<HloOpcode::kAllGather, HloOpcode::kReduceScatter>(
-             &hlo) &&
-         hlo.operand_count() > 1;
-}
-
 bool HasUniformOutputTiles(const HloInstruction& hlo) {
   return HloPredicateIsOp<HloOpcode::kReduce, HloOpcode::kScatter>(&hlo) &&
          hlo.shape().IsTuple();
@@ -328,25 +322,16 @@ absl::Status TilingSpace::ProcessInstruction(const HloInstruction& hlo) {
 
 // Add dot contraction dimensions in the order of contracting dimensions.
 void TilingSpace::ProcessDotLike(const HloInstruction& hlo) {
-  const Shape& lhs_shape = hlo.operand(0)->shape();
-  const DotDimensionNumbers& dim_numbers = hlo.dot_dimension_numbers();
-  int64_t output_rank = hlo.shape().dimensions().size();
-  for (auto [index, contracting_dim_id] :
-       llvm::enumerate(dim_numbers.lhs_contracting_dimensions())) {
-    AppendDimension(&hlo, output_rank + index,
-                    lhs_shape.dimensions(contracting_dim_id),
+  for (const SequentialDimension& dim : GetSequentialDimensions(hlo)) {
+    AppendDimension(&hlo, dim.dim_position, dim.dimension_size,
                     DimensionSemantics::kSequential);
   }
 }
 
 // Add reduction dimensions.
 void TilingSpace::ProcessReduce(const HloInstruction& hlo) {
-  auto reduce = Cast<HloReduceInstruction>(&hlo);
-  const Shape& input_shape = reduce->operand(0)->shape();
-  int64_t output_rank = GetFirstShape(reduce).dimensions().size();
-  for (auto [index, reduction_dim_id] : llvm::enumerate(reduce->dimensions())) {
-    AppendDimension(&hlo, output_rank + index,
-                    input_shape.dimensions(reduction_dim_id),
+  for (const SequentialDimension& dim : GetSequentialDimensions(hlo)) {
+    AppendDimension(&hlo, dim.dim_position, dim.dimension_size,
                     DimensionSemantics::kSequential);
   }
 }
@@ -416,6 +401,11 @@ absl::Status TilingSpace::AddReplicaDimensions(const HloInstruction& hlo,
 //     per-iteration load vs. an explicit prefix-sum loop) is decided by the
 //     emitter based on the ragged-dot variant; see EmitRaggedDot.
 void TilingSpace::ProcessRaggedDot(const HloInstruction& hlo) {
+  for (const SequentialDimension& dim : GetSequentialDimensions(hlo)) {
+    AppendDimension(&hlo, dim.dim_position, dim.dimension_size,
+                    DimensionSemantics::kSequential);
+  }
+
   const auto* ragged_dot = Cast<HloRaggedDotInstruction>(&hlo);
   const RaggedDotDimensionNumbers& ragged_dims =
       ragged_dot->ragged_dot_dimension_numbers();
@@ -432,42 +422,11 @@ void TilingSpace::ProcessRaggedDot(const HloInstruction& hlo) {
   const bool is_contracting =
       absl::c_count(dot_dims.lhs_contracting_dimensions(), lhs_ragged_dim) > 0;
 
-  const int64_t output_rank =
-      static_cast<int64_t>(hlo.shape().dimensions().size());
-
   if (is_batch) {
-    // kRaggedBatch: output [B_total, M, N] — all kParallel (from root).
-    // K contracting → kSequential.  Identical to ProcessDotLike.
-    for (auto [index, lhs_k_dim] :
-         llvm::enumerate(dot_dims.lhs_contracting_dimensions())) {
-      AppendDimension(
-          &hlo,
-          /*dim_position=*/output_rank + static_cast<int64_t>(index),
-          lhs_shape.dimensions(lhs_k_dim), DimensionSemantics::kSequential);
-    }
     return;  // No RTVar needed — computation = regular batched dot.
   }
 
   if (!is_contracting) {
-    // kRaggedNonContracting — G is not in the output; it runs as a sequential
-    // outer loop. Register G as kSequential outer loop (dim_position =
-    // output_rank + 0). G = RHS size along the group dimension (works for both
-    // non-batched [G] and batched [B, G] group_sizes tensors).
-    const int64_t G =
-        hlo.operand(1)->shape().dimensions(ragged_dims.rhs_group_dimensions(0));
-    AppendDimension(&hlo, /*dim_position=*/output_rank, G,
-                    DimensionSemantics::kSequential);
-
-    // Register K contracting dimension(s) as kSequential (dim_position =
-    // output_rank + 1 + i).
-    for (auto [index, lhs_k_dim] :
-         llvm::enumerate(dot_dims.lhs_contracting_dimensions())) {
-      AppendDimension(
-          &hlo,
-          /*dim_position=*/output_rank + 1 + static_cast<int64_t>(index),
-          lhs_shape.dimensions(lhs_k_dim), DimensionSemantics::kSequential);
-    }
-
     // group_size[g]: array RTVar — at emit time load group_sizes[g_loop_iv].
     // The emitter uses this to mask the M dimension: offs_m < group_size_g.
     // last_m is NOT registered here; it is a loop-carried iter_arg maintained
@@ -476,12 +435,6 @@ void TilingSpace::ProcessRaggedDot(const HloInstruction& hlo) {
                 /*upper_bound=*/M_total);
     return;
   }
-
-  // kRaggedContracting: G is kParallel (output dim 0, from grid).
-  // Grid = G × K × N.
-  // M sequential (inner accumulation); start_m computed as prefix sum.
-  AppendDimension(&hlo, /*dim_position=*/output_rank, M_total,
-                  DimensionSemantics::kSequential);
 
   // group_size[g]: RTVar bounding the M sequential loop per group.
   // Keyed at operand_id=2.  Materialized by the emitter as a load of

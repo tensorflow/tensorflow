@@ -41,6 +41,40 @@ bool IsSameShapeMultiOutputFusion(absl::Span<const HloInstructionAdaptor> roots,
 bool IsSameShapeMultiOutputFusion(const HloFusionInstruction& fusion,
                                   Shape::Equal eq);
 
+// Returns true if `hlo` is a tuple-producing instruction whose output `k`
+// depends only on operand `k`, with the same tile mapping for every `k`.
+//
+// Currently multi-operand all-gather and reduce-scatter qualify.
+bool HasIndependentOutputs(const HloInstruction& hlo);
+
+// A sequential loop dimension introduced by an HLO instruction (e.g. a dot
+// contracting dimension, a reduce dimension, or a ragged-dot group/contracting
+// dimension).
+struct SequentialDimension {
+  // Position in the HLO instruction's ordered dimension list:
+  // [parallel output dims..., sequential dims...].
+  int64_t dim_position;
+  // Size of the sequential dimension (non-negative).
+  int64_t dimension_size;
+
+  bool operator==(const SequentialDimension& other) const {
+    return dim_position == other.dim_position &&
+           dimension_size == other.dimension_size;
+  }
+  bool operator!=(const SequentialDimension& other) const {
+    return !(*this == other);
+  }
+};
+
+// Returns the sequential loop dimensions introduced by `hlo` in op order
+// (contracting dimensions for dot/scaled-dot, reduction dimensions for reduce,
+// and group and/or contracting dimensions for ragged-dot).
+//
+// Note: `kScan` is not included because `TilingSpace::ProcessScan` converts an
+// existing output dimension to sequential rather than introducing a new one.
+llvm::SmallVector<SequentialDimension, 4> GetSequentialDimensions(
+    const HloInstruction& hlo);
+
 // Triton requires that all block dimensions are a power of 2.
 // TODO(b/353484968): Delete this function once we have constraints to only
 // propagate tile sizes that are a power of 2.
