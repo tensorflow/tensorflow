@@ -1,7 +1,7 @@
 -r requirements_common.txt
 
 # Dependencies only required for Mac
-certifi ~= 2023.7.22
+certifi >= 2026.10.18
 
 # Install build related dependencies
 twine ~= 3.6.0

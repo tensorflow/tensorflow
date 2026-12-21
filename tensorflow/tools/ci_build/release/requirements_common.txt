@@ -15,7 +15,7 @@ protobuf ~= 3.20.3  # NOTE: Earliest version for Python 3.10
 six ~= 1.16.0
 termcolor ~= 2.1.1
 typing_extensions ~= 4.8.0
-wheel ~= 0.41.2
+wheel ~= 0.46.2
 wrapt ~= 1.14.1
 
 # We need to pin the gast dependency exactly
