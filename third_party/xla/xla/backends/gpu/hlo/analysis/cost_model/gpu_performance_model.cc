@@ -156,13 +156,16 @@ absl::Duration GpuPerformanceModel::EstimateRunTimeForFusionImpl(
   CoalescingAnalysis coalescing_analysis = CoalescingAnalysis::Create(
       producer, consumer, fusion_operands, fusion_analysis);
 
+  const float producer_utilization_by_consumer =
+      GetOperandUtilization(cost_analysis, consumer, producer);
   absl::Duration read_time;
   int64_t bytes_read = 0;
   for (const auto* operand : fusion_operands) {
     int64_t operand_size = cost_analysis->GetShapeSize(operand->shape());
 
     int64_t n_bytes_total = GetSharedOperandBytesAccessed(
-        cost_analysis, producer, consumer, operand);
+        cost_analysis, producer, consumer, operand,
+        producer_utilization_by_consumer, operand_size);
     int64_t n_bytes_net = std::min(operand_size, n_bytes_total);
     bytes_read += n_bytes_total;
 

@@ -233,6 +233,12 @@ class GpuPerformanceModelBase {
   static int64_t GetSharedOperandBytesAccessed(
       const GpuHloCostAnalysis* cost_analysis, const HloInstruction* producer,
       const HloInstruction* consumer, const HloInstruction* operand);
+  // Same as above, reusing precomputed `producer_utilization_by_consumer` and
+  // `operand_size` when iterating over all operands of a fused pair.
+  static int64_t GetSharedOperandBytesAccessed(
+      const GpuHloCostAnalysis* cost_analysis, const HloInstruction* producer,
+      const HloInstruction* consumer, const HloInstruction* operand,
+      float producer_utilization_by_consumer, int64_t operand_size);
 
   // Estimate read time of n_bytes_total bytes from global memory on a
   // given GPU.
