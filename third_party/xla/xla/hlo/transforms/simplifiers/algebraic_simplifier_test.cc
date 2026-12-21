@@ -17724,5 +17724,186 @@ ENTRY e {
               GmockMatch(m::Bitcast(m::Parameter(0))));
 }
 
+TEST_F(AlgebraicSimplifierTest, FoldNoOpDynamicUpdateSliceOfDynamicSlice) {
+  constexpr absl::string_view kHlo = R"hlo(
+    HloModule m
+
+    ENTRY test {
+      xs = f32[32,128] parameter(0)
+      i0 = s32[] parameter(1)
+      i1 = s32[] parameter(2)
+      ds = f32[1,128] dynamic-slice(xs, i0, i1), dynamic_slice_sizes={1,128}
+      ROOT dus = f32[32,128] dynamic-update-slice(xs, ds, i0, i1)
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  AlgebraicSimplifier simplifier(default_options_);
+  ASSERT_THAT(simplifier.Run(module.get()), absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              GmockMatch(m::Parameter(0)));
+}
+
+TEST_F(AlgebraicSimplifierTest,
+       FoldNoOpDynamicUpdateSliceOfDynamicSliceConstantIndices) {
+  constexpr absl::string_view kHlo = R"hlo(
+    HloModule m
+
+    ENTRY test {
+      xs = f32[32,128] parameter(0)
+      c3 = s32[] constant(3)
+      c0 = s32[] constant(0)
+      ds = f32[1,128] dynamic-slice(xs, c3, c0), dynamic_slice_sizes={1,128}
+      ROOT dus = f32[32,128] dynamic-update-slice(xs, ds, c3, c0)
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  AlgebraicSimplifier simplifier(default_options_);
+  ASSERT_THAT(simplifier.Run(module.get()), absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              GmockMatch(m::Parameter(0)));
+}
+
+TEST_F(AlgebraicSimplifierTest,
+       FoldNoOpDynamicUpdateSliceOfDynamicSliceClampedConstants) {
+  constexpr absl::string_view kHlo = R"hlo(
+    HloModule m
+
+    ENTRY test {
+      xs = f32[8,32,128] parameter(0)
+      i0 = s32[] parameter(1)
+      c_neg = s32[] constant(-5)
+      c0 = s32[] constant(0)
+      c_oob1 = s32[] constant(150)
+      c_oob2 = s32[] constant(200)
+      ds = f32[2,4,16] dynamic-slice(xs, i0, c_neg, c_oob1), dynamic_slice_sizes={2,4,16}
+      ROOT dus = f32[8,32,128] dynamic-update-slice(xs, ds, i0, c0, c_oob2)
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  AlgebraicSimplifier simplifier(default_options_);
+  ASSERT_THAT(simplifier.Run(module.get()), absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              GmockMatch(m::Parameter(0)));
+}
+
+TEST_F(AlgebraicSimplifierTest,
+       NoFoldDynamicUpdateSliceOfDynamicSliceMismatchedIndices) {
+  constexpr absl::string_view kHlo = R"hlo(
+    HloModule m
+
+    ENTRY test {
+      xs = f32[32,128] parameter(0)
+      i0 = s32[] parameter(1)
+      j0 = s32[] parameter(2)
+      c0 = s32[] constant(0)
+      ds = f32[1,128] dynamic-slice(xs, i0, c0), dynamic_slice_sizes={1,128}
+      ROOT dus = f32[32,128] dynamic-update-slice(xs, ds, j0, c0)
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  AlgebraicSimplifier simplifier(default_options_);
+  EXPECT_THAT(simplifier.Run(module.get()), absl_testing::IsOkAndHolds(false));
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              GmockMatch(m::DynamicUpdateSlice()));
+}
+
+TEST_F(AlgebraicSimplifierTest,
+       NoFoldDynamicUpdateSliceOfDynamicSliceDifferentBase) {
+  constexpr absl::string_view kHlo = R"hlo(
+    HloModule m
+
+    ENTRY test {
+      xs = f32[32,128] parameter(0)
+      ys = f32[32,128] parameter(1)
+      i0 = s32[] parameter(2)
+      c0 = s32[] constant(0)
+      ds = f32[1,128] dynamic-slice(ys, i0, c0), dynamic_slice_sizes={1,128}
+      ROOT dus = f32[32,128] dynamic-update-slice(xs, ds, i0, c0)
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  AlgebraicSimplifier simplifier(default_options_);
+  EXPECT_THAT(simplifier.Run(module.get()), absl_testing::IsOkAndHolds(false));
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              GmockMatch(m::DynamicUpdateSlice()));
+}
+
+TEST_F(AlgebraicSimplifierTest,
+       NoFoldDynamicUpdateSliceOfDynamicSliceDynamicShape) {
+  constexpr absl::string_view kHlo = R"hlo(
+    HloModule m
+
+    ENTRY test {
+      xs = f32[<=32,128] parameter(0)
+      i0 = s32[] parameter(1)
+      c0 = s32[] constant(0)
+      ds = f32[1,128] dynamic-slice(xs, i0, c0), dynamic_slice_sizes={1,128}
+      ROOT dus = f32[<=32,128] dynamic-update-slice(xs, ds, i0, c0)
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  AlgebraicSimplifier simplifier(default_options_);
+  EXPECT_THAT(simplifier.Run(module.get()), absl_testing::IsOkAndHolds(false));
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              GmockMatch(m::DynamicUpdateSlice()));
+}
+
+TEST_F(AlgebraicSimplifierTest, NoFoldDynamicUpdateSliceOfStridedSlice) {
+  constexpr absl::string_view kHlo = R"hlo(
+    HloModule m
+
+    ENTRY test {
+      xs = f32[8] parameter(0)
+      c0 = s32[] constant(0)
+      s = f32[4] slice(xs), slice={[0:8:2]}
+      ROOT dus = f32[8] dynamic-update-slice(xs, s, c0)
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  AlgebraicSimplifier simplifier(default_options_);
+  EXPECT_THAT(simplifier.Run(module.get()), absl_testing::IsOkAndHolds(false));
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              GmockMatch(m::DynamicUpdateSlice()));
+}
+
+TEST_F(AlgebraicSimplifierTest,
+       NoFoldDynamicUpdateSliceOfSliceMismatchedStart) {
+  constexpr absl::string_view kHlo = R"hlo(
+    HloModule m
+
+    ENTRY test {
+      xs = f32[8] parameter(0)
+      c0 = s32[] constant(0)
+      s = f32[4] slice(xs), slice={[1:5]}
+      ROOT dus = f32[8] dynamic-update-slice(xs, s, c0)
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  AlgebraicSimplifier simplifier(default_options_);
+  EXPECT_THAT(simplifier.Run(module.get()), absl_testing::IsOkAndHolds(false));
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              GmockMatch(m::DynamicUpdateSlice()));
+}
+
+TEST_F(AlgebraicSimplifierTest,
+       NoFoldDynamicUpdateSliceOfDynamicSliceMixedPrecision) {
+  constexpr absl::string_view kHlo = R"hlo(
+    HloModule m
+
+    ENTRY test {
+      xs = f32[32,128] parameter(0)
+      i0 = s32[] parameter(1)
+      c0 = s32[] constant(0)
+      ds = bf16[1,128] dynamic-slice(xs, i0, c0), dynamic_slice_sizes={1,128}
+      ROOT dus = f32[32,128] dynamic-update-slice(xs, ds, i0, c0)
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  AlgebraicSimplifier simplifier(default_options_);
+  EXPECT_THAT(simplifier.Run(module.get()), absl_testing::IsOkAndHolds(false));
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              GmockMatch(m::DynamicUpdateSlice()));
+}
+
 }  // namespace
 }  // namespace xla

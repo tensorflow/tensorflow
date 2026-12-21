@@ -8485,6 +8485,92 @@ absl::Status AlgebraicSimplifierVisitor::HandleDynamicSlice(
   return absl::OkStatus();
 }
 
+namespace {
+
+// Returns true if `dynamic_update_slice` writes a slice of its base tensor back
+// to the exact same position on static array shapes.
+bool IsNoOpDynamicUpdateSliceOfSlice(
+    const HloInstruction* dynamic_update_slice) {
+  const HloInstruction* base = dynamic_update_slice->operand(0);
+  const HloInstruction* update = dynamic_update_slice->operand(1);
+  const bool is_dynamic_slice = update->opcode() == HloOpcode::kDynamicSlice;
+  // Also match static slices: HandleDynamicSlice converts constant dynamic
+  // slices to `slice` before this visitor runs.
+  const bool is_unstrided_slice =
+      hlo_instruction_utils::IsUnstridedSlice(update);
+  if (!is_dynamic_slice && !is_unstrided_slice) {
+    return false;
+  }
+  if (update->operand(0) != base) {
+    return false;
+  }
+  if (!base->shape().is_static() || base->shape().IsBuffer()) {
+    return false;
+  }
+  if (!ShapeUtil::SameElementType(base->shape(), update->shape())) {
+    return false;
+  }
+  if (update->HasControlDependencies()) {
+    return false;
+  }
+
+  const int64_t rank = base->shape().dimensions().size();
+  auto has_scalar_indices = [rank](absl::Span<HloInstruction* const> indices) {
+    if (static_cast<int64_t>(indices.size()) != rank) {
+      return false;
+    }
+    return rank == 0 || ShapeUtil::IsScalar(indices[0]->shape());
+  };
+
+  absl::Span<HloInstruction* const> write_indices =
+      Cast<HloDynamicUpdateSliceInstruction>(dynamic_update_slice)
+          ->index_operands();
+  if (!has_scalar_indices(write_indices)) {
+    return false;
+  }
+  absl::Span<HloInstruction* const> read_indices;
+  if (is_dynamic_slice) {
+    read_indices = Cast<HloDynamicSliceInstruction>(update)->index_operands();
+    if (!has_scalar_indices(read_indices)) {
+      return false;
+    }
+  }
+
+  auto get_clamped_constant = [](const HloInstruction* index,
+                                 int64_t max_start) -> std::optional<int64_t> {
+    if (!Match(index, m::ConstantScalar())) {
+      return std::nullopt;
+    }
+    std::optional<int64_t> value = index->literal().GetFirstInteger();
+    if (!value.has_value()) {
+      return std::nullopt;
+    }
+    return std::clamp<int64_t>(*value, 0, max_start);
+  };
+
+  for (int64_t dim = 0; dim < rank; ++dim) {
+    const int64_t max_start =
+        base->shape().dimensions(dim) - update->shape().dimensions(dim);
+    if (max_start == 0) {
+      continue;
+    }
+    if (is_dynamic_slice && write_indices[dim] == read_indices[dim]) {
+      continue;
+    }
+    std::optional<int64_t> write_start =
+        get_clamped_constant(write_indices[dim], max_start);
+    std::optional<int64_t> read_start =
+        is_dynamic_slice ? get_clamped_constant(read_indices[dim], max_start)
+                         : std::optional<int64_t>(update->slice_starts(dim));
+    if (!write_start.has_value() || write_start != read_start) {
+      return false;
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
 absl::Status AlgebraicSimplifierVisitor::HandleDynamicUpdateSlice(
     HloInstruction* dynamic_update_slice) {
   // Skip optimizations for async dynamic update slices
@@ -8597,6 +8683,12 @@ absl::Status AlgebraicSimplifierVisitor::HandleDynamicUpdateSlice(
   // equal to dus_update.
   if (SameShape(dynamic_update_slice, dus_update)) {
     return ReplaceInstruction(dynamic_update_slice, dus_update);
+  }
+
+  // Fold dynamic_update_slice(xs, dynamic_slice(xs, i...), i...) -> xs.
+  if (IsNoOpDynamicUpdateSliceOfSlice(dynamic_update_slice) &&
+      ReplaceInstructionIfCompatible(dynamic_update_slice, updated)) {
+    return absl::OkStatus();
   }
 
   // Rewriting dynamic_update_slice(pad(x), y) to concat(x, y) if y overwrites
