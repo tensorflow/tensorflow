@@ -124,6 +124,7 @@ struct HloRunnerConfig {
   int32_t num_repeats = 1;
   int32_t num_repeats_with_profiler = 1;
   bool recreate_profiler_session_between_repeats = false;
+  std::string rotate_buffers_between_repeats = "no";
   std::string execution_options_path = "";
   int64_t gpu_client_initialization_timeout_sec = 300;
   float gpu_client_mem_fraction = xla::GpuAllocatorConfig{}.memory_fraction;
@@ -223,6 +224,13 @@ RunningOptionsFromFlags(const HloRunnerConfig& opts) {
       static_cast<size_t>(opts.num_repeats_with_profiler);
   out.recreate_profiler_session_between_repeats =
       opts.recreate_profiler_session_between_repeats;
+  if (!FunctionalHloRunner::AbslParseFlag(opts.rotate_buffers_between_repeats,
+                                          &out.rotate_buffers_between_repeats,
+                                          &error)) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Invalid --rotate_buffers_between_repeats specified. ",
+                     error, " Got: ", opts.rotate_buffers_between_repeats));
+  }
   out.log_input_output_mode =
       opts.log_output ? FunctionalHloRunner::LogOutputMode::kLogOutput
                       : FunctionalHloRunner::LogOutputMode::kNotLogOutput;
@@ -646,6 +654,11 @@ int main(int argc, char** argv) {
                 &opts.recreate_profiler_session_between_repeats,
                 "Whether to recreate the profiler session between repeats when "
                 "profiling more than one repeat."),
+      tsl::Flag("rotate_buffers_between_repeats",
+                &opts.rotate_buffers_between_repeats,
+                "Rotate device buffers between repeats: 'no' (default), "
+                "'input_output' (alternate 2 live I/O buffer sets), or "
+                "'input_output_and_temp' (also rotate the temp buffer)."),
       tsl::Flag("execution_options_path", &opts.execution_options_path,
                 "A path to a protobuf text file which stores the "
                 "ExecutionOptions message for this HLO module."),

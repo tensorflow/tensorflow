@@ -59,6 +59,7 @@ limitations under the License.
 #include "xla/layout.h"
 #include "xla/literal.h"
 #include "xla/literal_util.h"
+#include "xla/pjrt/compiled_memory_stats.h"
 #include "xla/pjrt/distributed/in_memory_key_value_store.h"
 #include "xla/pjrt/distributed/key_value_store_interface.h"
 #include "xla/pjrt/gpu/allocator_config.h"
@@ -3143,6 +3144,204 @@ TEST_F(FunctionalHloRunnerTest,
   ASSERT_EQ(results.at(dev1_id).size(), 2);
   EXPECT_EQ(results.at(dev0_id)[0], results.at(dev1_id)[0]);
   EXPECT_EQ(results.at(dev0_id)[1], results.at(dev1_id)[1]);
+}
+
+constexpr absl::string_view kDoubleStablehlo = R"mlir(
+  module {
+    func.func @main(%arg0: tensor<4xf32>) -> tensor<4xf32> {
+      %0 = stablehlo.add %arg0, %arg0 : tensor<4xf32>
+      func.return %0 : tensor<4xf32>
+    }
+  }
+)mlir";
+
+class RotateBuffersTestExecutable : public NoOpExecutingLoadedExecutable {
+ public:
+  RotateBuffersTestExecutable(
+      PjRtLoadedExecutable* inner, std::vector<PjRtBuffer*>* recorded_arg0_ptrs,
+      std::optional<CompiledMemoryStats> memory_stats = std::nullopt)
+      : NoOpExecutingLoadedExecutable(inner),
+        real_inner_(inner),
+        recorded_arg0_ptrs_(recorded_arg0_ptrs),
+        memory_stats_(std::move(memory_stats)) {}
+
+  MOCK_METHOD(void, OnExecute, (), (const));
+
+  absl::StatusOr<CompiledMemoryStats> GetCompiledMemoryStats() const override {
+    if (memory_stats_.has_value()) {
+      return *memory_stats_;
+    }
+    return real_inner_->GetCompiledMemoryStats();
+  }
+
+  absl::StatusOr<std::vector<std::vector<std::unique_ptr<PjRtBuffer>>>> Execute(
+      absl::Span<const std::vector<PjRtBuffer*>> argument_handles,
+      const ExecuteOptions& options,
+      std::optional<std::vector<Future<>>>& returned_futures) const override {
+    CHECK(!argument_handles.empty() && !argument_handles[0].empty());
+    recorded_arg0_ptrs_->push_back(argument_handles[0][0]);
+    if (memory_stats_.has_value()) {
+      OnExecute();
+      return NoOpExecutingLoadedExecutable::Execute(argument_handles, options,
+                                                    returned_futures);
+    }
+    return real_inner_->Execute(argument_handles, options, returned_futures);
+  }
+
+ private:
+  PjRtLoadedExecutable* real_inner_;
+  std::vector<PjRtBuffer*>* recorded_arg0_ptrs_;
+  std::optional<CompiledMemoryStats> memory_stats_;
+};
+
+struct RotateBuffersRunResult {
+  std::vector<PjRtBuffer*> arg0_ptrs;
+  std::vector<size_t> prep_steps;
+  std::vector<float> output;
+};
+
+absl::StatusOr<RotateBuffersRunResult> RunRotateBuffersTest(
+    absl::string_view stablehlo_module,
+    FunctionalHloRunner::RunningOptions options,
+    std::optional<CompiledMemoryStats> mock_memory_stats = std::nullopt) {
+  ABSL_ASSIGN_OR_RETURN(std::unique_ptr<PjRtClient> real_client,
+                   CreateHostClient(/*cpu_device_count=*/1));
+  ABSL_ASSIGN_OR_RETURN(std::unique_ptr<PjRtLoadedExecutable> executable,
+                   CompileStablehloModule(*real_client, stablehlo_module));
+
+  RotateBuffersRunResult out;
+  const int dev0_id =
+      executable->addressable_devices()[0]->global_device_id().value();
+  FunctionalHloRunner::PerDeviceLiteralVecType arguments;
+  arguments[dev0_id].push_back(
+      LiteralUtil::CreateR1<float>({1.0f, 2.0f, 3.0f, 4.0f}));
+  options.after_arguments_ready_callback = [&](size_t step) {
+    out.prep_steps.push_back(step);
+    return absl::OkStatus();
+  };
+
+  if (mock_memory_stats.has_value()) {
+    const int64_t temp_size_in_bytes = mock_memory_stats->temp_size_in_bytes;
+    RotateBuffersTestExecutable wrapped_exec(executable.get(), &out.arg0_ptrs,
+                                             std::move(*mock_memory_stats));
+    HostLiteralMockPjRtClient mock_client;
+    EXPECT_CALL(mock_client, BufferFromHostLiteral)
+        .Times(2)
+        .WillRepeatedly(
+            [](const LiteralSlice&, PjRtMemorySpace*, const Layout*) {
+              return std::make_unique<FakeReadyFuturePjRtBuffer>(
+                  Future<>(absl::OkStatus()));
+            });
+    ::testing::InSequence seq;
+    for (int i = 0; i < options.num_repeats; ++i) {
+      EXPECT_CALL(
+          mock_client,
+          CreateUninitializedBuffer(
+              ShapeUtil::MakeShape(U8, {temp_size_in_bytes}), ::testing::_))
+          .WillOnce([](const Shape&, PjRtMemorySpace*) {
+            return std::make_unique<FakeReadyFuturePjRtBuffer>(
+                Future<>(absl::OkStatus()));
+          });
+      EXPECT_CALL(wrapped_exec, OnExecute());
+    }
+    options.module_output_mode =
+        FunctionalHloRunner::ModuleOutputMode::kNotReturnOutputs;
+    ABSL_RETURN_IF_ERROR(
+        FunctionalHloRunner::Run(mock_client, &wrapped_exec, arguments, options)
+            .status());
+    return out;
+  }
+
+  RotateBuffersTestExecutable wrapped_exec(executable.get(), &out.arg0_ptrs);
+  ABSL_ASSIGN_OR_RETURN(FunctionalHloRunner::PerDeviceLiteralVecType results,
+                   FunctionalHloRunner::Run(*real_client, &wrapped_exec,
+                                            arguments, options));
+  CHECK_EQ(results.at(dev0_id).size(), 1);
+  absl::Span<const float> data = results.at(dev0_id)[0].data<float>();
+  out.output.assign(data.begin(), data.end());
+  return out;
+}
+
+TEST_F(FunctionalHloRunnerTest,
+       RotateBuffersBetweenRepeatsAlternatesTwoLiveBufferSets) {
+  FunctionalHloRunner::RunningOptions options;
+  options.num_repeats = 4;
+  options.rotate_buffers_between_repeats =
+      FunctionalHloRunner::RotateBuffersMode::kInputOutput;
+
+  ASSERT_OK_AND_ASSIGN(RotateBuffersRunResult result,
+                       RunRotateBuffersTest(kDoubleStablehlo, options));
+
+  EXPECT_THAT(result.prep_steps, ElementsAre(0, 1));
+  ASSERT_THAT(result.arg0_ptrs, SizeIs(4));
+  EXPECT_NE(result.arg0_ptrs[0], result.arg0_ptrs[1]);
+  EXPECT_EQ(result.arg0_ptrs[2], result.arg0_ptrs[0]);
+  EXPECT_EQ(result.arg0_ptrs[3], result.arg0_ptrs[1]);
+  EXPECT_THAT(result.output, ElementsAre(2.0f, 4.0f, 6.0f, 8.0f));
+}
+
+TEST_F(FunctionalHloRunnerTest,
+       RotateBuffersBetweenRepeatsPreservesPerSlotAliasing) {
+  constexpr absl::string_view kAliasedIncrementStablehlo = R"mlir(
+    module {
+      func.func @main(%arg0: tensor<4xf32> {tf.aliasing_output = 0 : i32})
+          -> tensor<4xf32> {
+        %c1 = stablehlo.constant dense<1.0> : tensor<4xf32>
+        %0 = stablehlo.add %arg0, %c1 : tensor<4xf32>
+        func.return %0 : tensor<4xf32>
+      }
+    }
+  )mlir";
+  FunctionalHloRunner::RunningOptions options;
+  options.num_repeats = 3;
+  options.rotate_buffers_between_repeats =
+      FunctionalHloRunner::RotateBuffersMode::kInputOutput;
+
+  ASSERT_OK_AND_ASSIGN(
+      RotateBuffersRunResult result,
+      RunRotateBuffersTest(kAliasedIncrementStablehlo, options));
+
+  ASSERT_THAT(result.arg0_ptrs, SizeIs(3));
+  EXPECT_NE(result.arg0_ptrs[0], result.arg0_ptrs[1]);
+  EXPECT_NE(result.arg0_ptrs[1], result.arg0_ptrs[2]);
+  EXPECT_THAT(result.output, ElementsAre(3.0f, 4.0f, 5.0f, 6.0f));
+}
+
+TEST_F(FunctionalHloRunnerTest,
+       RotateBuffersBetweenRepeatsInputOutputAndTempMode) {
+  FunctionalHloRunner::RunningOptions options;
+  options.num_repeats = 3;
+  options.rotate_buffers_between_repeats =
+      FunctionalHloRunner::RotateBuffersMode::kInputOutputAndTemp;
+  CompiledMemoryStats stats;
+  stats.temp_size_in_bytes = 256;
+
+  ASSERT_OK_AND_ASSIGN(RotateBuffersRunResult result,
+                       RunRotateBuffersTest(kDoubleStablehlo, options, stats));
+
+  ASSERT_THAT(result.arg0_ptrs, SizeIs(3));
+  EXPECT_NE(result.arg0_ptrs[0], result.arg0_ptrs[1]);
+  EXPECT_EQ(result.arg0_ptrs[2], result.arg0_ptrs[0]);
+}
+
+TEST_F(FunctionalHloRunnerTest,
+       RotateBuffersBetweenRepeatsSkipsUnusedSlotForSingleRepeatAndRecreate) {
+  FunctionalHloRunner::RunningOptions options;
+  options.rotate_buffers_between_repeats =
+      FunctionalHloRunner::RotateBuffersMode::kInputOutput;
+  options.num_repeats = 1;
+  ASSERT_OK_AND_ASSIGN(RotateBuffersRunResult single_result,
+                       RunRotateBuffersTest(kDoubleStablehlo, options));
+  EXPECT_THAT(single_result.prep_steps, ElementsAre(0));
+
+  options.num_repeats = 3;
+  options.recreate_buffers_between_repeats = true;
+  ASSERT_OK_AND_ASSIGN(RotateBuffersRunResult recreate_result,
+                       RunRotateBuffersTest(kDoubleStablehlo, options));
+  EXPECT_THAT(recreate_result.prep_steps, ElementsAre(0, 1, 2));
+  ASSERT_THAT(recreate_result.arg0_ptrs, SizeIs(3));
+  EXPECT_NE(recreate_result.arg0_ptrs[0], recreate_result.arg0_ptrs[1]);
+  EXPECT_NE(recreate_result.arg0_ptrs[1], recreate_result.arg0_ptrs[2]);
 }
 
 }  // namespace

@@ -134,6 +134,22 @@ bool AbslParseFlag(absl::string_view text, ModuleOutputMode* output_mode,
                    std::string* error);
 std::string AbslUnparseFlag(ModuleOutputMode output_mode);
 
+enum class RotateBuffersMode {
+  // Do not rotate buffers between repeats.
+  kNo,
+  // Pre-allocate 2 live sets of input/output buffers and alternate between them
+  // on each repeat so every repeat sees distinct device addresses.
+  kInputOutput,
+  // Same as kInputOutput, and also ping-pong a dummy buffer matching the
+  // executable's temp allocation size between repeats so the temp buffer
+  // address rotates as well.
+  kInputOutputAndTemp,
+};
+
+bool AbslParseFlag(absl::string_view text, RotateBuffersMode* mode,
+                   std::string* error);
+std::string AbslUnparseFlag(RotateBuffersMode mode);
+
 // The options controlling the preprocessing of the HLO before it's compiled
 // and executed.
 struct PreprocessingOptions {
@@ -245,6 +261,9 @@ struct RunningOptions {
   // If true, we recreate the buffers between repeats to reset of effect of
   // buffer donation.
   bool recreate_buffers_between_repeats = false;
+  // Controls whether to rotate input/output (and optionally temp) device buffer
+  // addresses between repeats.
+  RotateBuffersMode rotate_buffers_between_repeats = RotateBuffersMode::kNo;
   // This indicates whether we log the inputs and outputs to stderr.
   LogOutputMode log_input_output_mode = LogOutputMode::kNotLogOutput;
   const MultiSliceConfig* multi_slice_config = nullptr;
