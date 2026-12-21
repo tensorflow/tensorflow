@@ -341,18 +341,15 @@ TEST_F(GpuCopyTest, UseDynamicMemcpyIntegrationTest) {
                        CHECK-NOT: define {{.*}}@
 
                        CHECK: define {{.*}}@
-                       CHECK: getelementptr
-                       CHECK-NEXT: load
+                       CHECK: load
                        CHECK-NEXT: icmp
                        CHECK-NEXT: zext
-                       CHECK-NEXT: getelementptr
                        CHECK-NEXT: store
                        CHECK-NEXT: ret
 
                        CHECK-NOT: define {{.*}}@
                        CHECK: define {{.*}}@
-                       CHECK: getelementptr
-                       CHECK-NEXT: load
+                       CHECK: load
                        CHECK-NEXT: add
                        CHECK-NEXT: store
                        CHECK-NEXT: ret

@@ -60,8 +60,7 @@ func.func @extract_workgroup_id(%call_frame: !xla_cpu.call_frame) -> (index, ind
 // CHECK: %[[CALL_FRAME_PTR:.+]] = builtin.unrealized_conversion_cast %[[CALL_FRAME]] : !xla_cpu.call_frame to !llvm.ptr
 // CHECK: %[[WORKGROUP_GEP:.+]] = llvm.getelementptr inbounds %[[CALL_FRAME_PTR]][0, 1] : (!llvm.ptr) -> !llvm.ptr, !llvm.struct<"XLA_CPU_KernelCallFrame", (ptr, ptr, i64, ptr)>
 // CHECK: %[[WORKGROUP_PTR:.+]] = llvm.load %[[WORKGROUP_GEP]] : !llvm.ptr -> !llvm.ptr
-// CHECK: %[[WORKGROUP_X_GEP:.+]] = llvm.getelementptr inbounds %[[WORKGROUP_PTR]][0, 0] : (!llvm.ptr) -> !llvm.ptr, !llvm.struct<"kernel_dim3", (i64, i64, i64)>
-// CHECK: %[[WORKGROUP_X:.+]] = llvm.load %[[WORKGROUP_X_GEP]] : !llvm.ptr -> i64
+// CHECK: %[[WORKGROUP_X:.+]] = llvm.load %[[WORKGROUP_PTR]] : !llvm.ptr -> i64
 // CHECK: %[[WORKGROUP_X_IDX:.+]] = builtin.unrealized_conversion_cast %[[WORKGROUP_X]] : i64 to index
 // CHECK: %[[WORKGROUP_Y_GEP:.+]] = llvm.getelementptr inbounds %[[WORKGROUP_PTR]][0, 1] : (!llvm.ptr) -> !llvm.ptr, !llvm.struct<"kernel_dim3", (i64, i64, i64)>
 // CHECK: %[[WORKGROUP_Y:.+]] = llvm.load %[[WORKGROUP_Y_GEP]] : !llvm.ptr -> i64
@@ -88,8 +87,7 @@ func.func @load_memref(%call_frame: !xla_cpu.call_frame) -> memref<2x4xi32> {
 // CHECK-DAG:  %[[CALLFRAME_PTR:.*]] = builtin.unrealized_conversion_cast %[[CALLFRAME]] : !xla_cpu.call_frame to !llvm.ptr
 // CHECK-DAG:  %[[ARGS_GEP:.*]] = llvm.getelementptr inbounds %[[CALLFRAME_PTR]][0, 3] : (!llvm.ptr) -> !llvm.ptr, !llvm.struct<"XLA_CPU_KernelCallFrame", (ptr, ptr, i64, ptr)>
 // CHECK-DAG:  %[[ARGS_PTR:.*]] = llvm.load %[[ARGS_GEP]] : !llvm.ptr -> !llvm.ptr
-// CHECK-DAG:  %[[INPUT_GEP:.*]] = llvm.getelementptr inbounds %[[ARGS_PTR]][0, 0] : (!llvm.ptr) -> !llvm.ptr, !llvm.struct<"XLA_CPU_KernelArg", (ptr, i64)>
-// CHECK-DAG:  %[[INPUT_PTR:.*]] = llvm.load %[[INPUT_GEP]] : !llvm.ptr -> !llvm.ptr
+// CHECK-DAG:  %[[INPUT_PTR:.*]] = llvm.load %[[ARGS_PTR]] : !llvm.ptr -> !llvm.ptr
 // CHECK-DAG:  %[[INSERT_0:.*]] = llvm.insertvalue %[[INPUT_PTR]], %[[INIT]][0] : !llvm.struct<(ptr, ptr, i64, array<2 x i64>, array<2 x i64>)>
 // CHECK-DAG:  %[[INSERT_1:.*]] = llvm.insertvalue %[[INPUT_PTR]], %[[INSERT_0]][1] : !llvm.struct<(ptr, ptr, i64, array<2 x i64>, array<2 x i64>)>
 // CHECK-DAG:  %[[INSERT_2:.*]] = llvm.insertvalue %[[C_0]], %[[INSERT_1]][2] : !llvm.struct<(ptr, ptr, i64, array<2 x i64>, array<2 x i64>)>
@@ -123,16 +121,14 @@ func.func private @wrap_entry(
 // CHECK-DAG:    %[[RETURN_PTR:.+]] = llvm.mlir.zero
 // CHECK-DAG:    %[[TENSOR_GEP:.+]] = llvm.getelementptr inbounds %[[CALL_FRAME]][0, 3]
 // CHECK-DAG:    %[[TENSOR_PTR:.+]] = llvm.load %[[TENSOR_GEP]] : !llvm.ptr -> !llvm.ptr
-// CHECK-DAG:    %[[TENSOR_0_GEP:.+]] = llvm.getelementptr inbounds %[[TENSOR_PTR]][0, 0]
-// CHECK-DAG:    %[[TENSOR_0_PTR:.+]] = llvm.load %[[TENSOR_0_GEP]] dereferenceable<bytes = 8>
+// CHECK-DAG:    %[[TENSOR_0_PTR:.+]] = llvm.load %[[TENSOR_PTR]] dereferenceable<bytes = 8>
 // CHECK-DAG:    %[[TENSOR_0:.+]] = builtin.unrealized_conversion_cast %[[TENSOR_0_PTR]]
 // CHECK-DAG:    %[[TENSOR_1_GEP:.+]] = llvm.getelementptr inbounds %[[TENSOR_PTR]][1, 0]
 // CHECK-DAG:    %[[TENSOR_1_PTR:.+]] = llvm.load %[[TENSOR_1_GEP]] dereferenceable<bytes = 1008>
 // CHECK-DAG:    %[[TENSOR_1:.+]] = builtin.unrealized_conversion_cast %[[TENSOR_1_PTR]]
 // CHECK-DAG:    %[[WORKGROUP_IDS_GEP:.+]] = llvm.getelementptr inbounds %[[CALL_FRAME]][0, 1]
 // CHECK-DAG:    %[[WORK_IDS_PTR:.+]] = llvm.load %[[WORKGROUP_IDS_GEP]]
-// CHECK-DAG:    %[[WORK_ID_0_GEP:.+]] = llvm.getelementptr inbounds %[[WORK_IDS_PTR]][0, 0]
-// CHECK-DAG:    %[[WORK_ID_0_PTR:.+]] = llvm.load %[[WORK_ID_0_GEP]] : !llvm.ptr -> i64
+// CHECK-DAG:    %[[WORK_ID_0_PTR:.+]] = llvm.load %[[WORK_IDS_PTR]] : !llvm.ptr -> i64
 // CHECK-DAG:    %[[WORK_ID_0:.+]] = builtin.unrealized_conversion_cast %[[WORK_ID_0_PTR]]
 // CHECK-DAG:    %[[WORK_ID_1_GEP:.+]] = llvm.getelementptr inbounds %[[WORK_IDS_PTR]][0, 1]
 // CHECK-DAG:    %[[WORK_ID_1_PTR:.+]] = llvm.load %[[WORK_ID_1_GEP]] : !llvm.ptr -> i64
