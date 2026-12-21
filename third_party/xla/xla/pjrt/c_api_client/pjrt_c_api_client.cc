@@ -3459,10 +3459,13 @@ PjRtCApiLoadedExecutable::GetCommonExecuteArgs(
       options.use_major_to_minor_data_layout_for_callbacks;
   args.options->multi_slice_config = nullptr;
   if (options.multi_slice_config != nullptr) {
-    args.options->multi_slice_config =
-        absl::down_cast<const pjrt::PjRtCApiMultiSliceConfig*>(
-            options.multi_slice_config)
-            ->get();
+    const auto* c_api_config =
+        options.multi_slice_config->down_cast<pjrt::PjRtCApiMultiSliceConfig>();
+    if (c_api_config == nullptr) {
+      return absl::InvalidArgumentError(
+          "PjRtCApiClient only supports PjRtCApiMultiSliceConfig.");
+    }
+    args.options->multi_slice_config = c_api_config->get();
   }
   for (auto i : options.non_donatable_input_indices) {
     non_donatable_input_indices_storage.push_back(i);

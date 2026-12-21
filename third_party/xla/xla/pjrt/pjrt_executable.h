@@ -349,7 +349,7 @@ struct ExecuteOptions {
   // Set multi_slice_config when the computation spans multiple slices. The
   // config should match what was used during compilation to generate this
   // executable.
-  const MultiSliceConfig* multi_slice_config = nullptr;
+  const MultiSliceConfigInterface* multi_slice_config = nullptr;
 
   // The send/recv callbacks for PjRt execution. The first level span is for
   // multi-device parallel execution, the second level vector contains the
