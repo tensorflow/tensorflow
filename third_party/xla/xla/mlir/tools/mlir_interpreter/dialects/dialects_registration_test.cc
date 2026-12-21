@@ -23,6 +23,7 @@ limitations under the License.
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
+#include "mlir/Dialect/Vector/IR/VectorOps.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/OwningOpRef.h"
@@ -114,6 +115,43 @@ TEST(DialectsRegistrationTest,
 
   EXPECT_THAT(RunInterpreter(symbols, entry, {}, std::move(options)),
               IsOkAndHolds(ElementsAre(Eq(InterpreterValue{int32_t{12}}))));
+}
+
+TEST(DialectsRegistrationTest, VectorVScaleRespectsIndexBitWidth) {
+  OpRegistry registry;
+  registry.Register("func.return", NoOpTerminator);
+  RegisterVectorOps(registry);
+
+  MLIRContext context(MLIRContext::Threading::DISABLED);
+  context.loadDialect<func::FuncDialect, vector::VectorDialect>();
+  constexpr llvm::StringRef kMlir = R"mlir(
+    func.func @main() -> index {
+      %v = vector.vscale
+      func.return %v : index
+    }
+  )mlir";
+  OwningOpRef<ModuleOp> module = parseSourceString<ModuleOp>(kMlir, &context);
+  ASSERT_TRUE(module);
+
+  SymbolTable symbols(*module);
+  auto entry = module->lookupSymbol<func::FuncOp>("main");
+  ASSERT_TRUE(entry);
+
+  auto make_options = [&registry](IndexBitWidth width) {
+    InterpreterOptions options;
+    options.index_bitwidth = width;
+    options.op_lookup = [&registry](llvm::StringRef name) {
+      return registry.GetFunction(name);
+    };
+    return options;
+  };
+
+  EXPECT_THAT(
+      RunInterpreter(symbols, entry, {}, make_options(IndexBitWidth::k32)),
+      IsOkAndHolds(ElementsAre(Eq(InterpreterValue{int32_t{1}}))));
+  EXPECT_THAT(
+      RunInterpreter(symbols, entry, {}, make_options(IndexBitWidth::k64)),
+      IsOkAndHolds(ElementsAre(Eq(InterpreterValue{int64_t{1}}))));
 }
 
 }  // namespace

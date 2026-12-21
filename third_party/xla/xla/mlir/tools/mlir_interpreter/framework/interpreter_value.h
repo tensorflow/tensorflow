@@ -23,6 +23,7 @@ limitations under the License.
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <variant>
 
 #include "llvm/ADT/ArrayRef.h"
@@ -36,6 +37,11 @@ limitations under the License.
 
 namespace mlir {
 namespace interpreter {
+
+enum class IndexBitWidth : int {
+  k32 = 32,
+  k64 = 64,
+};
 
 struct InterpreterValue;
 
@@ -100,9 +106,11 @@ struct InterpreterValue {
 
   // Creates a tensor with the given element type and shape. `element_type` may
   // be a vector type, in which case the shape only specifies the non-vector
-  // dimensions.
-  static InterpreterValue MakeTensor(mlir::Type element_type,
-                                     SmallVector<int64_t> shape);
+  // dimensions. `index_bitwidth` controls the C++ storage width for `index`
+  // elements.
+  static InterpreterValue MakeTensor(
+      mlir::Type element_type, SmallVector<int64_t> shape,
+      IndexBitWidth index_bitwidth = IndexBitWidth::k64);
 
   // Returns the underlying tensor's view. Must be a tensor.
   BufferView& View();
@@ -187,9 +195,11 @@ T InterpreterValueCast(InterpreterValue v) {
 }
 
 // Calls functor with a value of the C++ type corresponding to the given `Type`,
-// (or its element type).
+// (or its element type). `index_bitwidth` controls whether `index` maps to
+// `int32_t` or `int64_t`.
 template <class Fn>
-auto DispatchScalarType(mlir::Type ty, Fn&& functor) {
+auto DispatchScalarType(mlir::Type ty, IndexBitWidth index_bitwidth,
+                        Fn&& functor) {
   ty = getElementTypeOrSelf(ty);
   if (ty.isF32()) {
     return functor(float{});
@@ -197,10 +207,16 @@ auto DispatchScalarType(mlir::Type ty, Fn&& functor) {
   if (ty.isF64()) {
     return functor(double{});
   }
+  if (ty.isIndex()) {
+    if (index_bitwidth == IndexBitWidth::k32) {
+      return functor(int32_t{});
+    }
+    return functor(int64_t{});
+  }
   if (ty.isUnsignedInteger(64)) {
     return functor(uint64_t{});
   }
-  if (ty.isInteger(64) || ty.isIndex()) {
+  if (ty.isInteger(64)) {
     return functor(int64_t{});
   }
   if (ty.isUnsignedInteger(32)) {
@@ -235,6 +251,13 @@ auto DispatchScalarType(mlir::Type ty, Fn&& functor) {
 
   llvm::errs() << "DispatchScalarType unimplemented for " << ty << "\n";
   llvm_unreachable("unimplemented");
+}
+
+// Overload defaulting to 64-bit `index`. Prefer the `IndexBitWidth` overload
+// or `InterpreterState::DispatchScalarType` for new code.
+template <class Fn>
+auto DispatchScalarType(mlir::Type ty, Fn&& functor) {
+  return DispatchScalarType(ty, IndexBitWidth::k64, std::forward<Fn>(functor));
 }
 
 }  // namespace interpreter

@@ -31,12 +31,30 @@ xla_cc_test(
 )
 
 xla_cc_test(
+    name = "index_bitwidth_test",
+    srcs = ["index_bitwidth_test.cc"],
+    deps = [
+        "//xla/mlir/tools/mlir_interpreter/framework",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_googletest//:gtest_main",
+        "@llvm-project//llvm:Support",
+        "@llvm-project//mlir:FuncDialect",
+        "@llvm-project//mlir:IR",
+        "@llvm-project//mlir:Parser",
+        "@llvm-project//mlir:Support",
+    ],
+)
+
+xla_cc_test(
     name = "interpreter_value_test",
     srcs = ["interpreter_value_test.cc"],
     deps = [
         "//xla/mlir/tools/mlir_interpreter/framework",
         "@com_google_googletest//:gtest_main",
         "@llvm-project//llvm:Support",
+        "@llvm-project//mlir:IR",
         "@tsl//tsl/platform",
     ],
 )

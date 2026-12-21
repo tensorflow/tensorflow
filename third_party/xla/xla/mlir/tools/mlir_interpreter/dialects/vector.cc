@@ -775,7 +775,9 @@ InterpreterValue TypeCast(InterpreterState&, vector::TypeCastOp,
   return vector;
 }
 
-uint64_t VScale(InterpreterState&, vector::VectorScaleOp) { return 1; }
+InterpreterValue VScale(InterpreterState& state, vector::VectorScaleOp) {
+  return state.MakeIndex(1);
+}
 
 }  // namespace
 

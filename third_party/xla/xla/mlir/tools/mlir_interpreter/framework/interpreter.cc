@@ -16,10 +16,12 @@ limitations under the License.
 #include "xla/mlir/tools/mlir_interpreter/framework/interpreter.h"
 
 #include <cassert>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <utility>
+#include <variant>
 
 #include "absl/log/check.h"
 #include "absl/status/status.h"
@@ -33,17 +35,134 @@ limitations under the License.
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/raw_ostream.h"
 #include "mlir/Dialect/Bufferization/IR/BufferizableOpInterface.h"
+#include "mlir/IR/BuiltinTypeInterfaces.h"
+#include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/OpDefinition.h"
 #include "mlir/IR/Operation.h"
 #include "mlir/IR/Region.h"
 #include "mlir/IR/SymbolTable.h"
+#include "mlir/IR/Types.h"
+#include "mlir/IR/Value.h"
 #include "mlir/Support/DebugStringHelper.h"
 #include "mlir/Support/LLVM.h"
 #include "xla/mlir/tools/mlir_interpreter/framework/interpreter_value.h"
 #include "xla/mlir/tools/mlir_interpreter/framework/registration.h"
+#include "xla/mlir/tools/mlir_interpreter/framework/tensor_or_memref.h"
 
 namespace mlir {
 namespace interpreter {
+namespace {
+
+bool ContainsIndexType(mlir::Type ty) {
+  if (auto tuple_ty = mlir::dyn_cast<TupleType>(ty)) {
+    return llvm::any_of(tuple_ty.getTypes(), ContainsIndexType);
+  }
+  while (auto shaped = mlir::dyn_cast<ShapedType>(ty)) {
+    ty = shaped.getElementType();
+  }
+  return ty.isIndex();
+}
+
+absl::Status VerifyMatchingIndexStorageWidthImpl(mlir::Type ty,
+                                                 const InterpreterValue& iv,
+                                                 IndexBitWidth index_bitwidth,
+                                                 absl::string_view origin) {
+  // OpaqueHandle carries external memref handles whose storage lives outside
+  // Buffer/BufferView.
+  if (iv.IsOpaqueHandle() && mlir::isa<BaseMemRefType>(ty)) {
+    return absl::OkStatus();
+  }
+
+  if (auto tuple_ty = mlir::dyn_cast<TupleType>(ty)) {
+    const auto* tuple = std::get_if<Tuple>(&iv.storage);
+    if (tuple == nullptr) {
+      if (ContainsIndexType(tuple_ty)) {
+        return absl::InternalError(
+            absl::StrCat("index value storage width mismatch for ", origin,
+                         ": expected tuple of size ",
+                         tuple_ty.getTypes().size(), ", got ", iv.ToString()));
+      }
+      return absl::OkStatus();
+    }
+    if (tuple->values.size() != tuple_ty.getTypes().size()) {
+      if (ContainsIndexType(tuple_ty)) {
+        return absl::InternalError(absl::StrCat(
+            "index value storage width mismatch for ", origin,
+            ": expected tuple of size ", tuple_ty.getTypes().size(),
+            ", got tuple of size ", tuple->values.size()));
+      }
+      return absl::OkStatus();
+    }
+    for (auto [elem_ty, elem_iv] :
+         llvm::zip(tuple_ty.getTypes(), tuple->values)) {
+      if (elem_iv == nullptr) {
+        if (ContainsIndexType(elem_ty)) {
+          return absl::InternalError(
+              absl::StrCat("index value storage width mismatch for ", origin,
+                           ": expected non-null tuple element for ",
+                           mlir::debugString(elem_ty)));
+        }
+        continue;
+      }
+      if (absl::Status status = VerifyMatchingIndexStorageWidthImpl(
+              elem_ty, *elem_iv, index_bitwidth, origin);
+          !status.ok()) {
+        return status;
+      }
+    }
+    return absl::OkStatus();
+  }
+
+  mlir::Type elem_ty = ty;
+  bool is_shaped = false;
+  while (auto shaped = mlir::dyn_cast<ShapedType>(elem_ty)) {
+    is_shaped = true;
+    elem_ty = shaped.getElementType();
+  }
+  if (!elem_ty.isIndex()) {
+    return absl::OkStatus();
+  }
+
+  const bool is_32bit = index_bitwidth == IndexBitWidth::k32;
+  bool matches = false;
+  if (is_32bit) {
+    matches = is_shaped
+                  ? std::holds_alternative<TensorOrMemref<int32_t>>(iv.storage)
+                  : std::holds_alternative<int32_t>(iv.storage);
+  } else {
+    matches = is_shaped
+                  ? std::holds_alternative<TensorOrMemref<int64_t>>(iv.storage)
+                  : std::holds_alternative<int64_t>(iv.storage);
+  }
+  if (!matches) {
+    return absl::InternalError(absl::StrCat(
+        "index value storage width mismatch for ", origin, ": expected ",
+        is_32bit ? "32-bit" : "64-bit",
+        is_shaped ? " tensor/memref" : " scalar", ", got ", iv.ToString()));
+  }
+  return absl::OkStatus();
+}
+
+absl::Status VerifyMatchingIndexStorageWidth(Value v,
+                                             const InterpreterValue& iv,
+                                             IndexBitWidth index_bitwidth) {
+  mlir::Operation* defining_op = v.getDefiningOp();
+  // Empty Tuples represent unused placeholder entry block arguments.
+  if (defining_op == nullptr && v.use_empty()) {
+    if (const auto* tuple = std::get_if<Tuple>(&iv.storage);
+        tuple != nullptr && tuple->values.empty()) {
+      return absl::OkStatus();
+    }
+  }
+  absl::string_view origin =
+      defining_op != nullptr
+          ? absl::string_view(defining_op->getName().getStringRef())
+          : absl::string_view("block argument");
+  return VerifyMatchingIndexStorageWidthImpl(v.getType(), iv, index_bitwidth,
+                                             origin);
+}
+
+}  // namespace
 
 SmallVector<InterpreterValue> Interpret(InterpreterState& state,
                                         Operation& op) {
@@ -95,6 +214,9 @@ SmallVector<InterpreterValue> Interpret(InterpreterState& state, Region& region,
   for (auto [value, interpreter_value] :
        llvm::zip(block.getArguments(), bbargs)) {
     scope.Set(value, interpreter_value);
+    if (state.HasFailure()) {
+      return {};
+    }
   }
 
   std::optional<SmallVector<InterpreterValue>> block_results;
@@ -114,6 +236,9 @@ SmallVector<InterpreterValue> Interpret(InterpreterState& state, Region& region,
       }
       for (auto [v, iv] : llvm::zip(op.getResults(), results)) {
         scope.Set(v, iv);
+        if (state.HasFailure()) {
+          return {};
+        }
       }
     }
   }
@@ -145,6 +270,16 @@ void InterpreterState::AddFailure(const absl::Status& status) {
 
 void InterpreterState::AddFailure(llvm::StringRef failure) {
   AddFailure(absl::UnknownError(failure));
+}
+
+void InterpreterScope::Set(Value v, InterpreterValue iv) {
+  if (absl::Status status = VerifyMatchingIndexStorageWidth(
+          v, iv, state_.GetOptions().index_bitwidth);
+      !status.ok()) {
+    state_.AddFailure(std::move(status));
+    return;
+  }
+  values_[v] = std::move(iv);
 }
 
 void InterpreterScope::Verify() const {

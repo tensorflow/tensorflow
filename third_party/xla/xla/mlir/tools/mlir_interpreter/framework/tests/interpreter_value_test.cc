@@ -17,12 +17,17 @@ limitations under the License.
 
 #include <complex>
 #include <cstdint>
+#include <memory>
 #include <optional>
+#include <type_traits>
+#include <utility>
 #include <variant>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "llvm/ADT/ArrayRef.h"
+#include "mlir/IR/BuiltinTypes.h"
+#include "mlir/IR/MLIRContext.h"
 #include "xla/mlir/tools/mlir_interpreter/framework/tensor_or_memref.h"
 #include "tsl/platform/platform.h"
 
@@ -257,6 +262,58 @@ TEST(InterpreterValueTest, OpaqueHandle) {
       std::nullopt);
   EXPECT_EQ(InterpreterValueDynCast<int64_t>(h1), std::nullopt);
   EXPECT_EQ(InterpreterValueDynCast<uint64_t>(h1), std::nullopt);
+}
+
+TEST(InterpreterValueTest, TupleToStringHandlesNullElement) {
+  Tuple t;
+  t.values.push_back(nullptr);
+  t.values.push_back(std::make_shared<InterpreterValue>(int32_t{7}));
+  EXPECT_EQ(InterpreterValue{std::move(t)}.ToString(), "(<null>, i32: 7)");
+}
+
+TEST(InterpreterValueTest, DispatchScalarTypeRespectsIndexBitWidth) {
+  MLIRContext context(MLIRContext::Threading::DISABLED);
+  IndexType index_ty = IndexType::get(&context);
+  IntegerType i64_ty = IntegerType::get(&context, 64);
+  VectorType vec_index_ty = VectorType::get({4}, index_ty);
+
+  auto is_int32 = [](auto dummy) {
+    return std::is_same_v<decltype(dummy), int32_t>;
+  };
+  auto is_int64 = [](auto dummy) {
+    return std::is_same_v<decltype(dummy), int64_t>;
+  };
+
+  EXPECT_TRUE(DispatchScalarType(index_ty, IndexBitWidth::k32, is_int32));
+  EXPECT_TRUE(DispatchScalarType(index_ty, IndexBitWidth::k64, is_int64));
+  EXPECT_TRUE(DispatchScalarType(index_ty, is_int64));
+  EXPECT_TRUE(DispatchScalarType(vec_index_ty, IndexBitWidth::k32, is_int32));
+  EXPECT_TRUE(DispatchScalarType(i64_ty, IndexBitWidth::k32, is_int64));
+}
+
+TEST(InterpreterValueTest, MakeTensorRespectsIndexBitWidth) {
+  MLIRContext context(MLIRContext::Threading::DISABLED);
+  IndexType index_ty = IndexType::get(&context);
+  VectorType vec_index_ty = VectorType::get({4}, index_ty);
+
+  InterpreterValue t32 =
+      InterpreterValue::MakeTensor(index_ty, {2, 3}, IndexBitWidth::k32);
+  EXPECT_TRUE(std::holds_alternative<TensorOrMemref<int32_t>>(t32.storage));
+  EXPECT_THAT(t32.View().sizes, ElementsAre(2, 3));
+
+  InterpreterValue t64 =
+      InterpreterValue::MakeTensor(index_ty, {2}, IndexBitWidth::k64);
+  EXPECT_TRUE(std::holds_alternative<TensorOrMemref<int64_t>>(t64.storage));
+
+  InterpreterValue t_default = InterpreterValue::MakeTensor(index_ty, {2});
+  EXPECT_TRUE(
+      std::holds_alternative<TensorOrMemref<int64_t>>(t_default.storage));
+
+  InterpreterValue vec_t32 =
+      InterpreterValue::MakeTensor(vec_index_ty, {2}, IndexBitWidth::k32);
+  EXPECT_TRUE(std::holds_alternative<TensorOrMemref<int32_t>>(vec_t32.storage));
+  EXPECT_THAT(vec_t32.View().sizes, ElementsAre(2, 4));
+  EXPECT_EQ(vec_t32.View().num_vector_dims, 1);
 }
 
 TEST(InterpreterValueDeathTest, OpaqueHandleUnsupportedOps) {

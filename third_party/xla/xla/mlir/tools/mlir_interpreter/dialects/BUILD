@@ -141,6 +141,7 @@ xla_cc_test(
         "@llvm-project//mlir:IR",
         "@llvm-project//mlir:Parser",
         "@llvm-project//mlir:SCFDialect",
+        "@llvm-project//mlir:VectorDialect",
     ],
 )
 

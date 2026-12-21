@@ -116,7 +116,11 @@ struct InterpreterValuePrinter {
         os << ", ";
       }
       first = false;
-      v->Print(os);
+      if (v == nullptr) {
+        os << "<null>";
+      } else {
+        v->Print(os);
+      }
     }
     os << ")";
   }
@@ -276,18 +280,20 @@ InterpreterValue InterpreterValue::TypedAlike(
 }
 
 InterpreterValue InterpreterValue::MakeTensor(mlir::Type element_type,
-                                              SmallVector<int64_t> shape) {
+                                              SmallVector<int64_t> shape,
+                                              IndexBitWidth index_bitwidth) {
   auto vector_ty = llvm::dyn_cast<VectorType>(element_type);
   if (vector_ty) {
     llvm::copy(vector_ty.getShape(), std::back_inserter(shape));
   }
-  return DispatchScalarType(element_type, [&](auto dummy) -> InterpreterValue {
-    auto tensor = TensorOrMemref<decltype(dummy)>::Empty(shape);
-    if (vector_ty) {
-      tensor.view.num_vector_dims = vector_ty.getRank();
-    }
-    return {tensor};
-  });
+  return DispatchScalarType(
+      element_type, index_bitwidth, [&](auto dummy) -> InterpreterValue {
+        auto tensor = TensorOrMemref<decltype(dummy)>::Empty(shape);
+        if (vector_ty) {
+          tensor.view.num_vector_dims = vector_ty.getRank();
+        }
+        return {tensor};
+      });
 }
 
 BufferView& InterpreterValue::View() {
