@@ -82,25 +82,43 @@ _TAGS_TO_DOCUMENTATION_MAP = {
     "requires-gpu-intel": "Test requires Intel GPU to execute",
     "requires-gpu-nvidia": "Test requires NVIDIA GPU to execute",
     "requires-gpu-nvidia:2": "Test needs 2 NVIDIA GPUs to run",
+    # The requires-gpu-sm*-only tags are being decommissioned and will be
+    # removed in a follow-up after all usage is migrated.
     "requires-gpu-sm60-only": "Requires exactly sm60.",
     "requires-gpu-sm70-only": "Requires exactly sm70.",
     "requires-gpu-sm80": (
-        "Test requires NVIDIA GPU with compute capability >= 8.0 (sm80 or"
-        " newer)"
+        "Requires exactly sm80 at Google; OSS CI and xla_test still treat"
+        " this as >= sm80."
     ),
     "requires-gpu-sm80-only": "Requires exactly sm80.",
     "requires-gpu-sm90": (
-        "Test requires NVIDIA GPU with compute capability >= 9.0 (sm90 or"
-        " newer)"
+        "Requires exactly sm90 at Google; OSS CI and xla_test still treat"
+        " this as >= sm90."
     ),
     "requires-gpu-sm90:2": (
-        "Test needs 2 NVIDIA GPUs with compute capability >= 9.0 (sm90 or"
-        " newer) to run"
+        "Requires 2 sm90 GPUs (exact sm90 at Google; OSS CI and xla_test still"
+        " treat this as >= sm90)."
     ),
     "requires-gpu-sm90-only": "Requires exactly sm90.",
+    "requires-gpu-sm100": (
+        "Requires exactly sm100 at Google; OSS CI and xla_test still treat"
+        " this as >= sm100."
+    ),
     "requires-gpu-sm100-only": "Requires exactly sm100.",
+    "requires-gpu-sm103": (
+        "Requires exactly sm103 at Google; OSS CI and xla_test still treat"
+        " this as >= sm103."
+    ),
     "requires-gpu-sm103-only": "Requires exactly sm103.",
+    "requires-gpu-sm107": (
+        "Requires exactly sm107 at Google; OSS CI and xla_test still treat"
+        " this as >= sm107."
+    ),
     "requires-gpu-sm107-only": "Requires exactly sm107.",
+    "requires-gpu-sm120": (
+        "Requires exactly sm120 at Google; OSS CI and xla_test still treat"
+        " this as >= sm120."
+    ),
     "requires-gpu-sm120-only": "Requires exactly sm120.",
     "full": (
         "Test requires a full GPU, not a partitioned one. No effect in OSS."
