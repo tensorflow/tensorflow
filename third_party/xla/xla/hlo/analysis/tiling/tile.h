@@ -115,12 +115,12 @@ struct DimTile {
   //                      strides [1, 1]
   //                      upper bounds [2, 17]
   //
-  // then for to the `input` instruction we will get a stricter upper bound
+  // then for the `input` instruction we will get a stricter upper bound
   //
   // (tid0, tid1)[ts1] -> offsets [17 * tid0 + tid1 * ts1]
   //                      sizes [ts1]
   //                      strides [1]
-  //                      upper bounds [17 * tid0]
+  //                      upper bounds [17 * (tid0 + 1)]
   SymbolicExpr upper_bound;
 
   // Simplify expressions inside the DimTile using the actual dimension and
