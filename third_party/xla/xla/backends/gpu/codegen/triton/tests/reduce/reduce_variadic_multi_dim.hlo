@@ -44,6 +44,7 @@ ENTRY main {
 }
 
 // CHECK: %[[FOR:.*]]:2 = scf.for
-// CHECK: %[[R2:.*]]:2 = "tt.reduce"(%[[FOR]]#0, %[[FOR]]#1) <{axis = 2 : i32}>
-// CHECK: "tt.reduce"(%[[R2]]#0, %[[R2]]#1) <{axis = 1 : i32}>
+// CHECK: %[[RESHAPE0:.*]] = tt.reshape %[[FOR]]#0 : tensor<4x4x16xf32> -> tensor<4x64xf32>
+// CHECK: %[[RESHAPE1:.*]] = tt.reshape %[[FOR]]#1 : tensor<4x4x16xi32> -> tensor<4x64xi32>
+// CHECK: "tt.reduce"(%[[RESHAPE0]], %[[RESHAPE1]]) <{axis = 1 : i32}>
 // CHECK-COUNT-2: xtile.insert

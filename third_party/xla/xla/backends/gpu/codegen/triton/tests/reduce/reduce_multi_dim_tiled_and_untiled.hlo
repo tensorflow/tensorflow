@@ -36,4 +36,6 @@ ENTRY main {
 // CHECK:         %[[ACC:.*]] = scf.for {{.*}} = %[[C0]] to %[[C3]]
 // CHECK:           scf.for {{.*}} = %[[C0]] to %[[C2]]
 // CHECK:             xtile.extract %arg0[%[[C0]],
-// CHECK:         "tt.reduce"(%[[ACC]])
+// CHECK:         %[[TRANS:.*]] = tt.trans %[[ACC]] {order = array<i32: 1, 3, 0, 2, 4>} : tensor<8x8x4x16x8xf32> -> tensor<8x16x8x4x8xf32>
+// CHECK:         %[[RESHAPE:.*]] = tt.reshape %[[TRANS]] : tensor<8x16x8x4x8xf32> -> tensor<8x16x256xf32>
+// CHECK:         "tt.reduce"(%[[RESHAPE]]) <{axis = 2 : i32}>

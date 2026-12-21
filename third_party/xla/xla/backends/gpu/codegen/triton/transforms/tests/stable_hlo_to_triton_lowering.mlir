@@ -122,15 +122,92 @@ func.func @reduce_to_scalar_followed_by_extract(%arg0: tensor<16xf32>) -> f32 {
 // CHECK: func @reduce_over_multiple_dimensions(%[[ARG0:.*]]: tensor<16x8x4xf32>) -> tensor<4xf32>
 func.func @reduce_over_multiple_dimensions(%arg0: tensor<16x8x4xf32>) -> tensor<4xf32> {
   %0 = stablehlo.constant dense<0.000000e+00> : tensor<f32>
-  // CHECK: %[[REDUCE1:.*]] = "tt.reduce"(%[[ARG0]]) <{axis = 1 : i32}>
-  // CHECK: %[[REDUCE0:.*]] = "tt.reduce"(%[[REDUCE1]]) <{axis = 0 : i32}>
+  // CHECK-NOT: tt.trans
+  // CHECK: %[[RESHAPE:.*]] = tt.reshape %[[ARG0]] :
+  // CHECK-SAME: tensor<16x8x4xf32> -> tensor<128x4xf32>
+  // CHECK: %[[REDUCE:.*]] = "tt.reduce"(%[[RESHAPE]]) <{axis = 0 : i32}>
+  // CHECK-NOT: "tt.reduce"
   %1 = "stablehlo.reduce"(%arg0, %0) ({
   ^bb0(%arg1: tensor<f32>, %arg2: tensor<f32>):
     %add = arith.addf %arg1, %arg2 : tensor<f32>
     stablehlo.return %add : tensor<f32>
   }) {dimensions = array<i64: 0, 1>} : (tensor<16x8x4xf32>, tensor<f32>) -> tensor<4xf32>
-  // CHECK: return %[[REDUCE0]] : tensor<4xf32>
+  // CHECK: return %[[REDUCE]] : tensor<4xf32>
   return %1 : tensor<4xf32>
+}
+
+// CHECK: func @reduce_over_non_contiguous_dimensions(
+// CHECK-SAME: %[[ARG0:.*]]: tensor<2x8x4x16xf32>) -> tensor<8x16xf32>
+func.func @reduce_over_non_contiguous_dimensions(
+    %arg0: tensor<2x8x4x16xf32>) -> tensor<8x16xf32> {
+  %0 = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+  // CHECK: %[[TRANS:.*]] = tt.trans %[[ARG0]]
+  // CHECK-SAME: {order = array<i32: 1, 3, 0, 2>} :
+  // CHECK-SAME: tensor<2x8x4x16xf32> -> tensor<8x16x2x4xf32>
+  // CHECK: %[[RESHAPE:.*]] = tt.reshape %[[TRANS]] :
+  // CHECK-SAME: tensor<8x16x2x4xf32> -> tensor<8x16x8xf32>
+  // CHECK: %[[REDUCE:.*]] = "tt.reduce"(%[[RESHAPE]]) <{axis = 2 : i32}>
+  // CHECK-NOT: "tt.reduce"
+  %1 = "stablehlo.reduce"(%arg0, %0) ({
+  ^bb0(%arg1: tensor<f32>, %arg2: tensor<f32>):
+    %add = arith.addf %arg1, %arg2 : tensor<f32>
+    stablehlo.return %add : tensor<f32>
+  }) {dimensions = array<i64: 0, 2>} :
+    (tensor<2x8x4x16xf32>, tensor<f32>) -> tensor<8x16xf32>
+  // CHECK: return %[[REDUCE]] : tensor<8x16xf32>
+  return %1 : tensor<8x16xf32>
+}
+
+// CHECK: func @reduce_all_dimensions_to_scalar(
+// CHECK-SAME: %[[ARG0:.*]]: tensor<16x8xf32>) -> f32
+func.func @reduce_all_dimensions_to_scalar(%arg0: tensor<16x8xf32>) -> f32 {
+  %0 = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+  // CHECK-NOT: tt.trans
+  // CHECK: %[[RESHAPE:.*]] = tt.reshape %[[ARG0]] :
+  // CHECK-SAME: tensor<16x8xf32> -> tensor<128xf32>
+  // CHECK: %[[REDUCE:.*]] = "tt.reduce"(%[[RESHAPE]]) <{axis = 0 : i32}>
+  // CHECK-NOT: "tt.reduce"
+  %1 = "stablehlo.reduce"(%arg0, %0) ({
+  ^bb0(%arg1: tensor<f32>, %arg2: tensor<f32>):
+    %add = arith.addf %arg1, %arg2 : tensor<f32>
+    stablehlo.return %add : tensor<f32>
+  }) {dimensions = array<i64: 0, 1>} :
+    (tensor<16x8xf32>, tensor<f32>) -> tensor<f32>
+  %extract = tensor.extract %1[] : tensor<f32>
+  // CHECK: return %[[REDUCE]] : f32
+  return %extract : f32
+}
+
+// CHECK: func @reduce_variadic_over_non_contiguous_dimensions(
+// CHECK-SAME: %[[ARG0:.*]]: tensor<2x8x4xf32>,
+// CHECK-SAME: %[[ARG1:.*]]: tensor<2x8x4xi32>) ->
+// CHECK-SAME: (tensor<8xf32>, tensor<8xi32>)
+func.func @reduce_variadic_over_non_contiguous_dimensions(
+    %arg0: tensor<2x8x4xf32>,
+    %arg1: tensor<2x8x4xi32>) -> (tensor<8xf32>, tensor<8xi32>) {
+  %0 = stablehlo.constant dense<0.000000e+00> : tensor<f32>
+  %1 = stablehlo.constant dense<0> : tensor<i32>
+  // CHECK: %[[TRANS0:.*]] = tt.trans %[[ARG0]] {order = array<i32: 1, 0, 2>} :
+  // CHECK-SAME: tensor<2x8x4xf32> -> tensor<8x2x4xf32>
+  // CHECK: %[[RESHAPE0:.*]] = tt.reshape %[[TRANS0]] :
+  // CHECK-SAME: tensor<8x2x4xf32> -> tensor<8x8xf32>
+  // CHECK: %[[TRANS1:.*]] = tt.trans %[[ARG1]] {order = array<i32: 1, 0, 2>} :
+  // CHECK-SAME: tensor<2x8x4xi32> -> tensor<8x2x4xi32>
+  // CHECK: %[[RESHAPE1:.*]] = tt.reshape %[[TRANS1]] :
+  // CHECK-SAME: tensor<8x2x4xi32> -> tensor<8x8xi32>
+  // CHECK: %[[REDUCE:.*]]:2 = "tt.reduce"(%[[RESHAPE0]], %[[RESHAPE1]])
+  // CHECK-SAME: <{axis = 1 : i32}>
+  // CHECK-NOT: "tt.reduce"
+  %2:2 = "stablehlo.reduce"(%arg0, %arg1, %0, %1) ({
+  ^bb0(%lhs0: tensor<f32>, %lhs1: tensor<i32>,
+       %rhs0: tensor<f32>, %rhs1: tensor<i32>):
+    %add0 = arith.addf %lhs0, %rhs0 : tensor<f32>
+    %add1 = arith.addi %lhs1, %rhs1 : tensor<i32>
+    stablehlo.return %add0, %add1 : tensor<f32>, tensor<i32>
+  }) {dimensions = array<i64: 0, 2>} :
+    (tensor<2x8x4xf32>, tensor<2x8x4xi32>, tensor<f32>, tensor<i32>)
+    -> (tensor<8xf32>, tensor<8xi32>)
+  return %2#0, %2#1 : tensor<8xf32>, tensor<8xi32>
 }
 
 // CHECK: func @reduce_with_multiple_inputs(%[[ARG0:.*]]: tensor<16x8xf32>, %[[ARG1:.*]]: tensor<16x8xf32>) -> tensor<8xf32>

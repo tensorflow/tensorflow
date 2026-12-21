@@ -35,5 +35,6 @@ ENTRY main {
 // CHECK:      %[[INPUT:.*]] = xtile.extract {{.*}} -> tensor<2x16x256xf32>
 // CHECK:      %[[EXP:.*]] = tt.extern_elementwise %[[INPUT]]
 // CHECK:      %[[MASKED:.*]] = xtile.mask %[[EXP]] bounds [2, 16, 151]
-// CHECK:      "tt.reduce"(%[[MASKED]]) <{axis = 2 : i32}>
-// CHECK:      "tt.reduce"({{.*}}) <{axis = 0 : i32}>
+// CHECK:      %[[TRANS:.*]] = tt.trans %[[MASKED]] {order = array<i32: 1, 0, 2>} : tensor<2x16x256xf32> -> tensor<16x2x256xf32>
+// CHECK:      %[[RESHAPE:.*]] = tt.reshape %[[TRANS]] : tensor<16x2x256xf32> -> tensor<16x512xf32>
+// CHECK:      "tt.reduce"(%[[RESHAPE]]) <{axis = 1 : i32}>
