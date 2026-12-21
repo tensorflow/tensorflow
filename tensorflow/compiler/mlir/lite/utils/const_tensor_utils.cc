@@ -478,13 +478,6 @@ StatusOr<mlir::TensorType> GetTensorType(const TensorT& tensor, Builder builder,
   return UnrankedTensorType::get(elem_type);
 }
 
-bool IsBlockwiseQuantizedWithBlockShape(const TensorT& tensor) {
-  if (tensor.quantization == nullptr) return false;
-  const auto* blockwise =
-      tensor.quantization->details.AsBlockwiseQuantization();
-  return blockwise != nullptr && !blockwise->block_shape.empty();
-}
-
 bool HasBlockwiseQuantization(const TensorT& tensor) {
   return tensor.quantization != nullptr &&
          tensor.quantization->details.type ==
