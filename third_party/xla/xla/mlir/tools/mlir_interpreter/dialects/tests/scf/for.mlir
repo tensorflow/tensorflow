@@ -93,3 +93,108 @@ func.func @int16() -> memref<4xi16> {
 // CHECK-LABEL: int16
 // CHECK-NEXT: Results
 // CHECK-NEXT{LITERAL}: <4xi16>: [0, 1, 2, 3]
+
+func.func @zero_trip() -> (i32, i32) {
+  %c4 = arith.constant 4 : i32
+  %c2 = arith.constant 2 : i32
+  %c1 = arith.constant 1 : i32
+  %init = arith.constant 99 : i32
+  %eq = scf.for %i = %c4 to %c4 step %c1 iter_args(%acc = %init) -> (i32) : i32 {
+    %next = arith.addi %acc, %i : i32
+    scf.yield %next : i32
+  }
+  %gt = scf.for %i = %c4 to %c2 step %c1 iter_args(%acc = %init) -> (i32) : i32 {
+    %next = arith.addi %acc, %i : i32
+    scf.yield %next : i32
+  }
+  return %eq, %gt : i32, i32
+}
+
+// CHECK-LABEL: @zero_trip
+// CHECK-NEXT: Results
+// CHECK-NEXT{LITERAL}: i32: 99
+// CHECK-NEXT{LITERAL}: i32: 99
+
+func.func @negative_bounds() -> i32 {
+  %lb = arith.constant -3 : i32
+  %ub = arith.constant 2 : i32
+  %step = arith.constant 2 : i32
+  %init = arith.constant 0 : i32
+  // IV values: -3, -1, 1 -> sum = -3.
+  %sum = scf.for %i = %lb to %ub step %step iter_args(%acc = %init) -> (i32) : i32 {
+    %next = arith.addi %acc, %i : i32
+    scf.yield %next : i32
+  }
+  return %sum : i32
+}
+
+// CHECK-LABEL: @negative_bounds
+// CHECK-NEXT: Results
+// CHECK-NEXT{LITERAL}: i32: -3
+
+func.func @unsigned_crossing_sign_bit() -> (i32, i64) {
+  %lb = arith.constant 2147483646 : i32
+  %ub = arith.constant -2147483646 : i32
+  %step = arith.constant 1 : i32
+  %c0 = arith.constant 0 : i32
+  %c1 = arith.constant 1 : i32
+  %c0_i64 = arith.constant 0 : i64
+  // Unsigned range [0x7ffffffe, 0x80000002): 4 iterations,
+  // sum = 2147483646 + 2147483647 + 2147483648 + 2147483649 = 8589934590.
+  %count, %sum = scf.for unsigned %i = %lb to %ub step %step
+      iter_args(%n = %c0, %acc = %c0_i64) -> (i32, i64) : i32 {
+    %next_n = arith.addi %n, %c1 : i32
+    %i64 = arith.extui %i : i32 to i64
+    %next_acc = arith.addi %acc, %i64 : i64
+    scf.yield %next_n, %next_acc : i32, i64
+  }
+  return %count, %sum : i32, i64
+}
+
+// CHECK-LABEL: @unsigned_crossing_sign_bit
+// CHECK-NEXT: Results
+// CHECK-NEXT{LITERAL}: i32: 4
+// CHECK-NEXT{LITERAL}: i64: 8589934590
+
+func.func @signed_max_boundary() -> (i32, i64) {
+  %lb = arith.constant 2147483645 : i32
+  %ub = arith.constant 2147483647 : i32
+  %step = arith.constant 1 : i32
+  %c0 = arith.constant 0 : i32
+  %c1 = arith.constant 1 : i32
+  %c0_i64 = arith.constant 0 : i64
+  // Signed range [INT32_MAX - 2, INT32_MAX): 2147483645 + 2147483646.
+  %count, %sum = scf.for %i = %lb to %ub step %step
+      iter_args(%n = %c0, %acc = %c0_i64) -> (i32, i64) : i32 {
+    %next_n = arith.addi %n, %c1 : i32
+    %i64 = arith.extsi %i : i32 to i64
+    %next_acc = arith.addi %acc, %i64 : i64
+    scf.yield %next_n, %next_acc : i32, i64
+  }
+  return %count, %sum : i32, i64
+}
+
+// CHECK-LABEL: @signed_max_boundary
+// CHECK-NEXT: Results
+// CHECK-NEXT{LITERAL}: i32: 2
+// CHECK-NEXT{LITERAL}: i64: 4294967291
+
+func.func @unsigned_i1() -> i32 {
+  %lb = arith.constant false
+  %ub = arith.constant true
+  %step = arith.constant true
+  %init = arith.constant 10 : i32
+  %one = arith.constant 1 : i32
+  // Half-open unsigned [0, 1) step 1 executes once with %i == false.
+  %res = scf.for unsigned %i = %lb to %ub step %step iter_args(%acc = %init) -> (i32) : i1 {
+    %iv = arith.extui %i : i1 to i32
+    %next = arith.addi %acc, %one : i32
+    %sum = arith.addi %next, %iv : i32
+    scf.yield %sum : i32
+  }
+  return %res : i32
+}
+
+// CHECK-LABEL: @unsigned_i1
+// CHECK-NEXT: Results
+// CHECK-NEXT{LITERAL}: i32: 11
