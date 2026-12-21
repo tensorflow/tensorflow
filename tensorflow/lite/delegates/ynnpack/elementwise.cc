@@ -24,6 +24,7 @@ limitations under the License.
 #include "tensorflow/lite/core/c/builtin_op_data.h"
 #include "tensorflow/lite/core/c/common.h"
 #include "tensorflow/lite/delegates/ynnpack/utils.h"
+#include "tensorflow/lite/delegates/ynnpack/ynnpack_delegate.h"
 
 namespace tflite {
 namespace ynnpack {
@@ -38,8 +39,13 @@ TfLiteStatus IsUnaryOpSupported(const TfLiteRegistration* registration,
   TF_LITE_ENSURE_EQ(context, node->inputs->size, 1);
   TF_LITE_ENSURE_EQ(context, node->outputs->size, 1);
 
-  const TfLiteTensor& input = context->tensors[node->inputs->data[0]];
-  const TfLiteTensor& output = context->tensors[node->outputs->data[0]];
+  const int input_idx = node->inputs->data[0];
+  const int output_idx = node->outputs->data[0];
+  TF_LITE_ENSURE(context, input_idx >= 0);
+  TF_LITE_ENSURE(context, output_idx >= 0);
+
+  const TfLiteTensor& input = context->tensors[input_idx];
+  const TfLiteTensor& output = context->tensors[output_idx];
 
   TF_LITE_ENSURE(context, IsTensorSupported(input));
   TF_LITE_ENSURE(context, IsTensorSupported(output));
@@ -63,14 +69,19 @@ TfLiteStatus IsUnaryOpSupported(const TfLiteRegistration* registration,
   }
 
   if (op == ynn_unary_convert) {
-    // Reject constant inputs to allow TFLite caching optimization.
-    TF_LITE_ENSURE_MSG(context, !IsConstant(input, options.static_shape),
+    // Reject constant inputs (including PersistentRo) to allow TFLite caching
+    // optimization.
+    TF_LITE_ENSURE_MSG(context, !IsConstant(input, /*allow_prepare=*/true),
                        "Constant input for convert is not supported");
     // YNNPACK convert to integer uses rounding, but TFLite Cast expects
     // truncation. Reject all float-to-integer conversions.
-    if ((input.type == kTfLiteFloat32 || input.type == kTfLiteFloat16) &&
-        (output.type == kTfLiteInt32 || output.type == kTfLiteInt8 ||
-         output.type == kTfLiteUInt8 || output.type == kTfLiteInt16)) {
+    const bool is_float_input =
+        input.type == kTfLiteFloat32 || input.type == kTfLiteFloat16 ||
+        input.type == kTfLiteBFloat16 || input.type == kTfLiteFloat64;
+    const bool is_int_output =
+        output.type == kTfLiteInt32 || output.type == kTfLiteInt8 ||
+        output.type == kTfLiteUInt8 || output.type == kTfLiteInt16;
+    if (is_float_input && is_int_output) {
       TF_LITE_ENSURE_MSG(context, false,
                          "Float to integer conversion is not supported");
     }
@@ -94,14 +105,38 @@ TfLiteStatus IsUnaryOpSupported(const TfLiteRegistration* registration,
 TfLiteStatus DefineUnaryNode(TfLiteContext* context, ynn_subgraph_t subgraph,
                              TensorToValueIdMap& tensor_to_value_id,
                              const NodeInfo& node) {
+  if (node.builtin_code == kTfLiteBuiltinCast ||
+      node.builtin_code == kTfLiteBuiltinStablehloConvert) {
+    // TFLite CAST and StableHLO Convert ignore quantization parameters and
+    // convert raw stored values, so bypass DefineDecomposedUnaryNode's
+    // dequantize/quantize steps.
+    TF_LITE_ENSURE_EQ(context, node.inputs.size(), 1);
+    TF_LITE_ENSURE_EQ(context, node.outputs.size(), 1);
+    TF_LITE_ENSURE_EQ(context, node.activation, kTfLiteActNone);
+    uint32_t input_val_id = GetOrCreateValueId(
+        context, subgraph, tensor_to_value_id, node.inputs[0]);
+    TF_LITE_ENSURE(context, input_val_id != YNN_INVALID_VALUE_ID);
+    uint32_t output_val_id = GetOrCreateValueId(
+        context, subgraph, tensor_to_value_id, node.outputs[0]);
+    TF_LITE_ENSURE(context, output_val_id != YNN_INVALID_VALUE_ID);
+    TF_LITE_ENSURE_YNN_STATUS(ynn_define_unary(
+        subgraph, ynn_unary_convert, input_val_id, &output_val_id, 0));
+    return kTfLiteOk;
+  }
+
   return DefineDecomposedUnaryNode(
       context, subgraph, tensor_to_value_id, node,
       [context, subgraph, &node](uint32_t input_id,
                                  uint32_t& output_id) -> TfLiteStatus {
         ynn_unary_operator op = GetYnnUnaryOperator(node.builtin_code);
         if (op != ynn_unary_invalid) {
-          TF_LITE_ENSURE_YNN_STATUS(
-              ynn_define_unary(subgraph, op, input_id, &output_id, 0));
+          if (op == ynn_unary_convert && output_id == YNN_INVALID_VALUE_ID) {
+            TF_LITE_ENSURE_YNN_STATUS(ynn_define_convert(
+                subgraph, input_id, ynn_type_fp32, &output_id, 0));
+          } else {
+            TF_LITE_ENSURE_YNN_STATUS(
+                ynn_define_unary(subgraph, op, input_id, &output_id, 0));
+          }
           return kTfLiteOk;
         }
 

@@ -870,5 +870,133 @@ TEST(CastOpModel, CastConstInputCachingWorks) {
               ElementsAreArray({11, 21, 31, 41, 51, 61}));
 }
 
+TEST(CastOpModel, CastInt8ToFloat) {
+  CastOpModel m({TensorType_INT8, {4}}, {TensorType_FLOAT32, {4}});
+  m.PopulateTensor<int8_t>(m.input(), {-4, 0, 4, 127});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.ExtractVector<float>(m.output()),
+              Pointwise(FloatingPointEq(), {-4.f, 0.f, 4.f, 127.f}));
+}
+
+TEST(CastOpModel, CastQuantizedInt8ToFloat) {
+  CastOpModel m({TensorType_INT8,
+                 {4},
+                 /*min=*/0,
+                 /*max=*/0,
+                 /*scale=*/0.25f,
+                 /*zero_point=*/2},
+                {TensorType_FLOAT32, {4}});
+  m.PopulateTensor<int8_t>(m.input(), {-4, 0, 4, 12});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.ExtractVector<float>(m.output()),
+              Pointwise(FloatingPointEq(), {-4.f, 0.f, 4.f, 12.f}));
+}
+
+TEST(CastOpModel, CastQuantizedUInt8ToFloat) {
+  CastOpModel m({TensorType_UINT8,
+                 {4},
+                 /*min=*/0,
+                 /*max=*/0,
+                 /*scale=*/0.5f,
+                 /*zero_point=*/10},
+                {TensorType_FLOAT32, {4}});
+  m.PopulateTensor<uint8_t>(m.input(), {0, 10, 20, 40});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.ExtractVector<float>(m.output()),
+              Pointwise(FloatingPointEq(), {0.f, 10.f, 20.f, 40.f}));
+}
+
+TEST(CastOpModel, CastInt32ToQuantizedInt8) {
+  CastOpModel m({TensorType_INT32, {4}}, {TensorType_INT8,
+                                          {4},
+                                          /*min=*/0,
+                                          /*max=*/0,
+                                          /*scale=*/0.25f,
+                                          /*zero_point=*/2});
+  m.PopulateTensor<int32_t>(m.input(), {-4, 0, 4, 12});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.ExtractVector<int8_t>(m.output()),
+              ElementsAreArray({-4, 0, 4, 12}));
+}
+
+TEST(CastOpModel, CastQuantizedInt8ToQuantizedInt8) {
+  CastOpModel m({TensorType_INT8,
+                 {4},
+                 /*min=*/0,
+                 /*max=*/0,
+                 /*scale=*/0.25f,
+                 /*zero_point=*/2},
+                {TensorType_INT8,
+                 {4},
+                 /*min=*/0,
+                 /*max=*/0,
+                 /*scale=*/0.5f,
+                 /*zero_point=*/-3});
+  m.PopulateTensor<int8_t>(m.input(), {-4, 0, 4, 12});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.ExtractVector<int8_t>(m.output()),
+              ElementsAreArray({-4, 0, 4, 12}));
+}
+
+TEST(CastOpModel, CastBFloat16ToInt32) {
+  CastOpModel m({TensorType_BFLOAT16, {4}}, {TensorType_INT32, {4}});
+  m.PopulateTensor<Eigen::bfloat16>(m.input(),
+                                    {static_cast<Eigen::bfloat16>(-1.75f),
+                                     static_cast<Eigen::bfloat16>(-0.75f),
+                                     static_cast<Eigen::bfloat16>(0.75f),
+                                     static_cast<Eigen::bfloat16>(1.75f)});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.ExtractVector<int32_t>(m.output()),
+              ElementsAreArray({-1, 0, 0, 1}));
+}
+
+TEST(CastOpModel, CastBFloat16ToInt8) {
+  CastOpModel m({TensorType_BFLOAT16, {4}}, {TensorType_INT8, {4}});
+  m.PopulateTensor<Eigen::bfloat16>(m.input(),
+                                    {static_cast<Eigen::bfloat16>(-1.75f),
+                                     static_cast<Eigen::bfloat16>(-0.75f),
+                                     static_cast<Eigen::bfloat16>(0.75f),
+                                     static_cast<Eigen::bfloat16>(1.75f)});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.ExtractVector<int8_t>(m.output()),
+              ElementsAreArray({-1, 0, 0, 1}));
+}
+
+TEST(CastOpModel, CastBFloat16ToUInt8) {
+  CastOpModel m({TensorType_BFLOAT16, {4}}, {TensorType_UINT8, {4}});
+  m.PopulateTensor<Eigen::bfloat16>(
+      m.input(),
+      {static_cast<Eigen::bfloat16>(0.75f), static_cast<Eigen::bfloat16>(1.75f),
+       static_cast<Eigen::bfloat16>(2.75f),
+       static_cast<Eigen::bfloat16>(3.75f)});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.ExtractVector<uint8_t>(m.output()),
+              ElementsAreArray({0, 1, 2, 3}));
+}
+
+TEST(CastOpModel, CastFloat64ToInt32) {
+  CastOpModel m({TensorType_FLOAT64, {4}}, {TensorType_INT32, {4}});
+  m.PopulateTensor<double>(m.input(), {-1.75, -0.75, 0.75, 1.75});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.ExtractVector<int32_t>(m.output()),
+              ElementsAreArray({-1, 0, 0, 1}));
+}
+
+TEST(CastOpModel, CastFloat64ToInt8) {
+  CastOpModel m({TensorType_FLOAT64, {4}}, {TensorType_INT8, {4}});
+  m.PopulateTensor<double>(m.input(), {-1.75, -0.75, 0.75, 1.75});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.ExtractVector<int8_t>(m.output()),
+              ElementsAreArray({-1, 0, 0, 1}));
+}
+
+TEST(CastOpModel, CastFloat64ToUInt8) {
+  CastOpModel m({TensorType_FLOAT64, {4}}, {TensorType_UINT8, {4}});
+  m.PopulateTensor<double>(m.input(), {0.75, 1.75, 2.75, 3.75});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.ExtractVector<uint8_t>(m.output()),
+              ElementsAreArray({0, 1, 2, 3}));
+}
+
 }  // namespace
 }  // namespace tflite
