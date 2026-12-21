@@ -1358,6 +1358,8 @@ OpRegistrationSrcInfo = provider(
     },
 )
 
+_OP_REG_SRCS_ATTR_ASPECTS = ["deps", "implementation_deps"]
+
 def _collect_op_reg_srcs_aspect_impl(_target, ctx):
     """Aspect implementation function for collect_op_reg_srcs_aspect.
 
@@ -1375,8 +1377,8 @@ def _collect_op_reg_srcs_aspect_impl(_target, ctx):
             for src in ctx.rule.files.srcs
             if src.path.endswith("_op.cc") or src.path.endswith("_ops.cc")
         ]
-    if hasattr(ctx.rule.attr, "deps"):
-        for dep in ctx.rule.attr.deps:
+    for attr in _OP_REG_SRCS_ATTR_ASPECTS:
+        for dep in getattr(ctx.rule.attr, attr, []):
             if OpRegistrationSrcInfo in dep:
                 transitive.append(dep[OpRegistrationSrcInfo].srcs)
     if not direct and not transitive:
@@ -1384,7 +1386,7 @@ def _collect_op_reg_srcs_aspect_impl(_target, ctx):
     return [OpRegistrationSrcInfo(srcs = depset(direct = direct, transitive = transitive))]
 
 collect_op_reg_srcs_aspect = aspect(
-    attr_aspects = ["deps"],
+    attr_aspects = _OP_REG_SRCS_ATTR_ASPECTS,
     required_providers = [CcInfo],
     implementation = _collect_op_reg_srcs_aspect_impl,
 )
@@ -2280,23 +2282,19 @@ CollectedDepsInfo = provider("CollectedDepsInfo", fields = ["tf_collected_deps"]
 # target and return a struct with one field called 'tf_collected_deps'.
 # tf_collected_deps will be the union of the deps of the current target
 # and the tf_collected_deps of the dependencies of this target.
+_COLLECT_DEPS_ATTR_ASPECTS = ["deps", "implementation_deps", "data", "roots"]
+
 def _collect_deps_aspect_impl(target, ctx):
     direct, transitive = [], []
-    all_deps = []
-    if hasattr(ctx.rule.attr, "deps"):
-        all_deps += ctx.rule.attr.deps
-    if hasattr(ctx.rule.attr, "data"):
-        all_deps += ctx.rule.attr.data
-    if hasattr(ctx.rule.attr, "roots"):
-        all_deps += ctx.rule.attr.roots
-    for dep in all_deps:
-        direct.append(dep.label)
-        if CollectedDepsInfo in dep:
-            transitive.append(dep[CollectedDepsInfo].tf_collected_deps)
+    for attr in _COLLECT_DEPS_ATTR_ASPECTS:
+        for dep in getattr(ctx.rule.attr, attr, []):
+            direct.append(dep.label)
+            if CollectedDepsInfo in dep:
+                transitive.append(dep[CollectedDepsInfo].tf_collected_deps)
     return CollectedDepsInfo(tf_collected_deps = depset(direct = direct, transitive = transitive))
 
 collect_deps_aspect = aspect(
-    attr_aspects = ["deps", "data", "roots"],
+    attr_aspects = _COLLECT_DEPS_ATTR_ASPECTS,
     implementation = _collect_deps_aspect_impl,
 )
 
