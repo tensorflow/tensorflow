@@ -1462,11 +1462,6 @@ absl::StatusOr<Tiles> PropagateTileToInputForReduceWindowOp(
     const TilingSpace& tiling_space,
     const HloReduceWindowInstruction& reduce_window,
     const OpTile& output_tile) {
-  if (output_tile.HasWindowDims() || output_tile.HasIndexTensorRTVars()) {
-    return absl::UnimplementedError(absl::StrCat(
-        "Nested multi-tile propagation is not supported for reduce-window in ",
-        reduce_window.ToString()));
-  }
   if (reduce_window.input_count() != 1) {
     return absl::UnimplementedError(
         absl::StrCat("Variadic reduce-window is not supported in ",

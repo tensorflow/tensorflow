@@ -2017,7 +2017,7 @@ TEST_P(TileAnalysisTest, VariadicReduceIsTiledOncePerConcatenateRegion) {
   }
 }
 
-TEST_P(TileAnalysisTest, ReduceWindowKeepsProducersInRootRegion) {
+TEST_P(TileAnalysisTest, ReduceWindowCreatesRegionForInputs) {
   ASSERT_OK_AND_ASSIGN(const TiledHloComputation tiled_computation,
                        ParseAndTile(R"hlo(
     add {
@@ -2040,16 +2040,86 @@ TEST_P(TileAnalysisTest, ReduceWindowKeepsProducersInRootRegion) {
     })hlo",
                                     {4, 8}));
 
-  EXPECT_TRUE(tiled_computation.roots()[0]->hlo_regions().empty());
+  EXPECT_EQ(tiled_computation.roots()[0]->hlo_regions().size(), 1);
   EXPECT_THAT(RunFileCheck(tiled_computation.ToString(), R"(
     CHECK: Tiled HLO:
-    CHECK:   arg0.tile_0 = parameter(0)  offsets [tid_0 * 8 + tid_2 * 2 - 1, tid_1 * 8 + tid_3] sizes [4, 8] strides [2, 1] upper bounds [15, 11]
-    CHECK:   exp0.tile_0 = exponential(arg0.tile_0)  offsets [tid_0 * 8 + tid_2 * 2 - 1, tid_1 * 8 + tid_3] sizes [4, 8] strides [2, 1] upper bounds [15, 11]
     CHECK:   c0.tile_0 = constant()  offsets [] sizes [] strides [] upper bounds []
     CHECK:   rw.tile_0 = reduce-window(exp0.tile_0, c0.tile_0)  offsets [tid_0 * 4, tid_1 * 8] sizes [4, 8] strides [1, 1] upper bounds [7, 11]
-    CHECK-NOT: region #0
+    CHECK:     region #0 {
+    CHECK:       arg0.tile_0 = parameter(0)  offsets [tid_0 * 8 + tid_2 * 2 - 1, tid_1 * 8 + tid_3] sizes [4, 8] strides [2, 1] upper bounds [15, 11]
+    CHECK:       exp0.tile_0 = exponential(arg0.tile_0)  offsets [tid_0 * 8 + tid_2 * 2 - 1, tid_1 * 8 + tid_3] sizes [4, 8] strides [2, 1] upper bounds [15, 11]
+    CHECK:     }
   )"),
               IsOkAndHolds(true));
+}
+
+TEST_P(TileAnalysisTest, ReduceWindowHoistsWindowInvariantProducer) {
+  ASSERT_OK_AND_ASSIGN(const TiledHloComputation tiled_computation,
+                       ParseAndTile(R"hlo(
+    add_fn {
+      lhs = f32[] parameter(0)
+      rhs = f32[] parameter(1)
+      ROOT sum = f32[] add(lhs, rhs)
+    }
+
+    f {
+      p0 = f32[16,10] parameter(0)
+      bias = f32[10] parameter(1)
+      bcast = f32[16,10] broadcast(bias), dimensions={1}
+      add0 = f32[16,10] add(p0, bcast)
+      c0 = f32[] constant(0)
+      ROOT rw = f32[14,10] reduce-window(add0, c0),
+        window={size=3x1 stride=1x1}, to_apply=add_fn
+    }
+
+    ENTRY e {
+      arg0 = f32[16,10] parameter(0)
+      arg1 = f32[10] parameter(1)
+      ROOT fusion = f32[14,10] fusion(arg0, arg1), kind=kCustom, calls=f
+    })hlo",
+                                    {4, 8}));
+
+  EXPECT_EQ(tiled_computation.roots()[0]->hlo_regions().size(), 1);
+  EXPECT_THAT(RunFileCheck(tiled_computation.ToString(), R"(
+    CHECK: Tiled HLO:
+    CHECK:   arg1.tile_0 = parameter(1)
+    CHECK:   c0.tile_0 = constant()
+    CHECK:   rw.tile_0 = reduce-window(add0.tile_0, c0.tile_0)
+    CHECK:     region #0 {
+    CHECK:       arg0.tile_0 = parameter(0)
+    CHECK:       bcast.tile_0 = broadcast(arg1.tile_0)
+    CHECK:       add0.tile_0 = add(arg0.tile_0, bcast.tile_0)
+    CHECK:     }
+  )"),
+              IsOkAndHolds(true));
+}
+
+TEST_P(TileAnalysisTest, SizeOneReduceWindowDoesNotCreateRegion) {
+  ASSERT_OK_AND_ASSIGN(const TiledHloComputation tiled_computation,
+                       ParseAndTile(R"hlo(
+    add {
+      lhs = f32[] parameter(0)
+      rhs = f32[] parameter(1)
+      ROOT sum = f32[] add(lhs, rhs)
+    }
+
+    f {
+      p0 = f32[8,4] parameter(0)
+      exp0 = f32[8,4] exponential(p0)
+      c0 = f32[] constant(0)
+      ROOT rw = f32[4,4] reduce-window(exp0, c0),
+        window={size=1x1 stride=2x1}, to_apply=add
+    }
+
+    ENTRY e {
+      arg0 = f32[8,4] parameter(0)
+      ROOT fusion = f32[4,4] fusion(arg0), kind=kCustom, calls=f
+    })hlo",
+                                    {2, 4}));
+
+  EXPECT_TRUE(tiled_computation.roots()[0]->hlo_regions().empty());
+  EXPECT_THAT(InstructionNames(tiled_computation.tiled_root_region()),
+              ElementsAre("arg0", "exp0", "c0", "rw"));
 }
 
 TEST_F(TiledHloTest, ConcatenateParallelDimConstraints) {
@@ -2807,5 +2877,94 @@ TEST_F(TiledHloTest, MultiUseGatherHasDistinctSourceRegions) {
   ASSERT_EQ(g1->hlo_regions().size(), 1);
 }
 
+TEST_F(TileAnalysisTestBase, GatherOfReduceWindowOfGatherProducesCombinedTile) {
+  ASSERT_OK_AND_ASSIGN(const TiledHloComputation tiled, ParseAndTile(R"hlo(
+    HloModule m
+    add {
+      lhs = f32[] parameter(0)
+      rhs = f32[] parameter(1)
+      ROOT sum = f32[] add(lhs, rhs)
+    }
+    f {
+      src = f32[100,64] parameter(0)
+      idx_inner = s32[50,1] parameter(1)
+      idx_outer = s32[16,1] parameter(2)
+      init = f32[] constant(0)
+      g_inner = f32[50,64] gather(src, idx_inner),
+        offset_dims={1}, collapsed_slice_dims={0}, start_index_map={0},
+        index_vector_dim=1, slice_sizes={1,64}
+      rw = f32[48,62] reduce-window(g_inner, init), window={size=3x3},
+        to_apply=add
+      ROOT g_outer = f32[16,62] gather(rw, idx_outer),
+        offset_dims={1}, collapsed_slice_dims={0}, start_index_map={0},
+        index_vector_dim=1, slice_sizes={1,62}
+    }
+    ENTRY e {
+      src = f32[100,64] parameter(0)
+      idx_inner = s32[50,1] parameter(1)
+      idx_outer = s32[16,1] parameter(2)
+      ROOT fusion = f32[16,62] fusion(src, idx_inner, idx_outer), kind=kCustom,
+        calls=f
+    })hlo",
+                                                                     {4, 8}));
+  const HloInstruction* fusion =
+      module_->entry_computation()->root_instruction();
+
+  const TiledHloInstruction* src_tiled =
+      FindTiledInstruction(tiled.instructions(), fusion->operand(0));
+  const TiledHloInstruction* idx_inner_tiled =
+      FindTiledInstruction(tiled.instructions(), fusion->operand(1));
+  ASSERT_NE(src_tiled, nullptr);
+  EXPECT_TRUE(src_tiled->tile().HasWindowDims());
+  EXPECT_TRUE(src_tiled->tile().HasIndexTensorRTVars());
+  ASSERT_NE(idx_inner_tiled, nullptr);
+  EXPECT_TRUE(idx_inner_tiled->tile().HasWindowDims());
+  EXPECT_TRUE(idx_inner_tiled->tile().HasIndexTensorRTVars());
+}
+
+TEST_F(TileAnalysisTestBase, NestedReduceWindowProducesMultipleWindowDims) {
+  ASSERT_OK_AND_ASSIGN(const TiledHloComputation tiled, ParseAndTile(R"hlo(
+    HloModule m
+    add {
+      lhs = f32[] parameter(0)
+      rhs = f32[] parameter(1)
+      ROOT sum = f32[] add(lhs, rhs)
+    }
+    f {
+      src = f32[64,32] parameter(0)
+      init = f32[] constant(0)
+      rw1 = f32[62,32] reduce-window(src, init), window={size=3x1},
+        to_apply=add
+      ROOT rw2 = f32[60,30] reduce-window(rw1, init), window={size=3x3},
+        to_apply=add
+    }
+    ENTRY e {
+      src = f32[64,32] parameter(0)
+      ROOT fusion = f32[60,30] fusion(src), kind=kCustom, calls=f
+    })hlo",
+                                                                     {4, 8}));
+  const HloInstruction* fusion =
+      module_->entry_computation()->root_instruction();
+
+  const TiledHloInstruction* rw2 = tiled.roots()[0];
+  ASSERT_EQ(rw2->hlo_regions().size(), 1);
+  const TiledHloInstruction* rw1 = rw2->operand(0);
+  ASSERT_EQ(rw1->hlo_regions().size(), 1);
+  const TiledHloInstruction* src_tiled = rw1->operand(0);
+
+  EXPECT_EQ(rw1->operand(1), rw2->operand(1));
+  EXPECT_THAT(tiled.instructions(), ElementsAre(rw2->operand(1), rw2));
+  EXPECT_THAT(rw2->hlo_regions()[0].instructions(), ElementsAre(rw1));
+  EXPECT_THAT(rw1->hlo_regions()[0].instructions(), ElementsAre(src_tiled));
+
+  EXPECT_EQ(src_tiled->hlo(), fusion->operand(0));
+  EXPECT_THAT(src_tiled->tile(), MatchString(R"(
+    (tid_0, tid_1, tid_2, tid_3, tid_4)
+      -> offsets [tid_0 * 4 + tid_2 + tid_4, tid_1 * 8 + tid_3]
+         sizes [4, 8]
+         strides [1, 1]
+         upper bounds [64, 32]
+  )"));
+}
 }  // namespace
 }  // namespace xla
