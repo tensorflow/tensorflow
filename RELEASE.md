@@ -1,3 +1,11 @@
+# Release 2.22.1
+
+## TensorFlow
+
+### Bug Fixes and Other Changes
+
+* **XLA GPU Compiler (`AlgebraicSimplifierVisitor::HandleReduceWindow`):** Preserves element-type conversions and scalar constants during `cumsum` `ReduceWindow` simplification, fixing an XLA GPU `CHECK` failure when compiling models such as KerasHub's `DiffusionGemmaBlockDiffusionLM` ([#131345](https://github.com/tensorflow/tensorflow/issues/131345), [#131447](https://github.com/tensorflow/tensorflow/pull/131447)).
+
 # Release 2.22.0
 
 ## TensorFlow
