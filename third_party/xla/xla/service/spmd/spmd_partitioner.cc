@@ -4334,19 +4334,35 @@ absl::Status SpmdPartitioningVisitor::HandleReshape(HloInstruction* hlo) {
           hlo_sharding_util::ReshapeSharding(out_shape, in_shape, sharding)) {
     insert_sharding_pair(std::move(*in_sharding), sharding);
   }
+  const bool enable_enzyme_comms_opt =
+      module_->config().debug_options().xla_enable_enzyme_comms_opt();
   if (std::optional<HloSharding> out_sharding =
           hlo_sharding_util::ReshapeSharding(in_shape, out_shape,
                                              operand_sharding)) {
-    if (std::optional<HloSharding> in_sharding =
-            hlo_sharding_util::ReshapeSharding(out_shape, in_shape,
-                                               *out_sharding)) {
+    if (enable_enzyme_comms_opt &&
+        operand_sharding.NumTiles() == out_sharding->NumTiles()) {
+      // Keeping `operand_sharding` avoids a round-trip reverse reshape that
+      // can pick a different size-1 dimension and trigger a redundant reshard.
+      insert_sharding_pair(operand_sharding, std::move(*out_sharding));
+    } else if (std::optional<HloSharding> in_sharding =
+                   hlo_sharding_util::ReshapeSharding(out_shape, in_shape,
+                                                      *out_sharding)) {
       // `in_sharding` and `operand_sharding` may be different.
       insert_sharding_pair(std::move(*in_sharding), std::move(*out_sharding));
     }
   }
 
   if (!sharding_pairs.empty()) {
-    const auto& [in_sharding, out_sharding] = sharding_pairs[0];
+    // Prefer a zero-reshard pair when the reverse-inferred pair requires
+    // resharding the input (e.g., ambiguous size-1 dimensions).
+    int64_t chosen_idx = 0;
+    if (enable_enzyme_comms_opt && sharding_pairs.size() == 2 &&
+        sharding_pairs[0].first != operand_sharding &&
+        sharding_pairs[1].first == operand_sharding &&
+        sharding_pairs[1].second == sharding) {
+      chosen_idx = 1;
+    }
+    const auto& [in_sharding, out_sharding] = sharding_pairs[chosen_idx];
     PartitionedHlo reshard_input = operand.Reshard(in_sharding);
     HloInstruction* reshape = b_.AddInstruction(hlo->CloneWithNewOperands(
         MakePartitionedShape(hlo->shape(), out_sharding),
@@ -4357,7 +4373,7 @@ absl::Status SpmdPartitioningVisitor::HandleReshape(HloInstruction* hlo) {
             .Reshard(sharding);
     SetPartitionedHlo(hlo, reshard_reshape.hlo());
 
-    if (sharding_pairs.size() == 2 &&
+    if (chosen_idx == 0 && sharding_pairs.size() == 2 &&
         sharding_pairs[1].first == operand_sharding &&
         sharding_pairs[1].second != sharding) {
       // The first pair is used above. We add a reshard cache with the second

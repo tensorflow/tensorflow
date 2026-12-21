@@ -8253,6 +8253,157 @@ ENTRY %reshape {
   EXPECT_THAT(module->entry_computation()->root_instruction(), reshard_reshape);
 }
 
+TEST_P(SpmdPartitioningTest, ReshapeDropLeadingSizeOneDimNoCollective) {
+  absl::string_view hlo_string = R"hlo(
+HloModule module
+
+ENTRY entry {
+  %param0 = f32[1,1,72] parameter(0), sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  ROOT %reshape = f32[1,72] reshape(%param0),
+    sharding={devices=[2,2]<=[2,2]T(1,0)}
+})hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       PartitionAndCheckValues(hlo_string, /*num_devices=*/4,
+                                               /*reference_module=*/"",
+                                               /*enable_enzyme_opt=*/true));
+  VLOG(1) << module->ToString();
+
+  EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllToAll), 0);
+  EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllGather), 0);
+  EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kCollectivePermute), 0);
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              AllOf(op::Reshape(op::Parameter(0)), op::Shape("f32[1,36]")));
+
+  // Without `xla_enable_enzyme_comms_opt`, preserve the default partitioning.
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> default_module,
+                       PartitionComputation(hlo_string, /*num_devices=*/4,
+                                            SpmdPartitionerOptions(),
+                                            /*enable_enzyme_opt=*/false));
+  EXPECT_GT(NumOfInstructions(default_module.get(), HloOpcode::kAllToAll), 0);
+}
+
+TEST_P(SpmdPartitioningTest, ReshapeDropSizeOneDimPartialReplication) {
+  absl::string_view hlo_string = R"hlo(
+HloModule module
+
+ENTRY entry {
+  %param0 = f32[1,1,72] parameter(0),
+    sharding={devices=[1,2,2,2]<=[2,2,2]T(1,0,2) last_tile_dim_replicate}
+  ROOT %reshape = f32[1,72] reshape(%param0),
+    sharding={devices=[2,2,2]<=[2,2,2]T(1,0,2) last_tile_dim_replicate}
+})hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       PartitionAndCheckValues(hlo_string, /*num_devices=*/8,
+                                               /*reference_module=*/"",
+                                               /*enable_enzyme_opt=*/true));
+  VLOG(1) << module->ToString();
+
+  EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllToAll), 0);
+  EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllGather), 0);
+  EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kCollectivePermute), 0);
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              AllOf(op::Reshape(op::Parameter(0)), op::Shape("f32[1,36]")));
+}
+
+TEST_P(SpmdPartitioningTest, ReshapeDropTrailingSizeOneDimNonDivisible) {
+  absl::string_view hlo_string = R"hlo(
+HloModule module
+
+ENTRY entry {
+  %param0 = f32[5,1,1] parameter(0), sharding={devices=[2,1,2]<=[4]}
+  ROOT %reshape = f32[5,1] reshape(%param0), sharding={devices=[2,2]<=[4]}
+})hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       PartitionAndCheckValues(hlo_string, /*num_devices=*/4,
+                                               /*reference_module=*/"",
+                                               /*enable_enzyme_opt=*/true));
+  VLOG(1) << module->ToString();
+
+  EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllToAll), 0);
+  EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllGather), 0);
+  EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kCollectivePermute), 0);
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              AllOf(op::Reshape(op::Parameter(0)), op::Shape("f32[3,1]")));
+}
+
+TEST_P(SpmdPartitioningTest, ReshapeDropSizeOneDimManualSubgroup) {
+  absl::string_view hlo_string = R"hlo(
+HloModule module
+
+ENTRY entry {
+  %param0 = f32[1,1,72] parameter(0),
+    sharding={devices=[1,2,2,2]<=[2,2,2]T(1,0,2) last_tile_dims={manual}}
+  ROOT %reshape = f32[1,72] reshape(%param0),
+    sharding={devices=[2,2,2]<=[2,2,2]T(1,0,2) last_tile_dims={manual}}
+})hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       PartitionComputation(hlo_string, /*num_devices=*/8,
+                                            SpmdPartitionerOptions(),
+                                            /*enable_enzyme_opt=*/true));
+  VLOG(1) << module->ToString();
+
+  EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllToAll), 0);
+  EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllGather), 0);
+  EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kCollectivePermute), 0);
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              AllOf(op::Reshape(op::Parameter(0)), op::Shape("f32[1,36]")));
+}
+
+TEST_P(SpmdPartitioningTest, ReshapeDropSizeOneDimMismatchedDeviceOrder) {
+  absl::string_view hlo_string = R"hlo(
+HloModule module
+
+ENTRY entry {
+  %param0 = f32[1,1,72] parameter(0), sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  ROOT %reshape = f32[1,72] reshape(%param0), sharding={devices=[2,2]<=[4]}
+})hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       PartitionComputation(hlo_string, /*num_devices=*/4,
+                                            SpmdPartitionerOptions(),
+                                            /*enable_enzyme_opt=*/true));
+  VLOG(1) << module->ToString();
+
+  // Different device orders still require cross-device communication.
+  int64_t total_collectives =
+      NumOfInstructions(module.get(), HloOpcode::kAllToAll) +
+      NumOfInstructions(module.get(), HloOpcode::kAllGather) +
+      NumOfInstructions(module.get(), HloOpcode::kCollectivePermute);
+  EXPECT_GT(total_collectives, 0);
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              op::Shape("f32[1,36]"));
+}
+
+TEST_P(SpmdPartitioningTest, ReshapeDropSizeOneDimForwardOnlyNoInputReshard) {
+  absl::string_view hlo_string = R"hlo(
+HloModule module
+
+ENTRY entry {
+  %param0 = f32[1,1,72] parameter(0), sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  ROOT %reshape = f32[1,2,36] reshape(%param0), sharding={devices=[1,1,4]<=[4]}
+})hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       PartitionComputation(hlo_string, /*num_devices=*/4,
+                                            SpmdPartitionerOptions(),
+                                            /*enable_enzyme_opt=*/true));
+  VLOG(1) << module->ToString();
+
+  // The local reshape should consume parameter(0) directly without a redundant
+  // input reshard before the output reshard.
+  HloInstruction* local_reshape =
+      FindInstruction(module.get(), HloOpcode::kReshape);
+  ASSERT_NE(local_reshape, nullptr);
+  EXPECT_THAT(local_reshape,
+              AllOf(op::Reshape(op::Parameter(0)), op::Shape("f32[1,1,36]")));
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              op::Shape("f32[1,2,9]"));
+}
+
 TEST_P(SpmdPartitioningTest, ReshapeWithSpecialCache1) {
   absl::string_view hlo_string = R"(
 HloModule module
