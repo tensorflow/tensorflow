@@ -40,6 +40,7 @@ package_group(
         # copybara:uncomment "//learning/serving/...",
         # copybara:uncomment "//smartass/brain/...",
         # copybara:uncomment "//quality/webanswers/servo2/...",
+        # copybara:uncomment "//waymo/ml/deploy/...",
     ],
 )
 

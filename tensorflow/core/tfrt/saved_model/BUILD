@@ -44,6 +44,7 @@ package_group(
         "//tensorflow/core/tfrt/saved_model/utils/...",
         "//third_party/neptune/runtime/...",
         "//smartass/brain/inference/...",
+        # copybara:uncomment "//waymo/ml/deploy/...",
     ],
 )
 
