@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/hlo/transforms/copy_insertion.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -208,6 +209,56 @@ bool IsWhileLoopCopyDisabled(const HloInstruction* instruction,
 //        \   /
 //        Tuple
 //
+bool IsCopyableScalar(const Shape& shape) {
+  return shape.IsArrayExcludingBuffer() && ShapeUtil::IsScalar(shape);
+}
+
+// Deep copies only subtrees with a copyable array leaf marked true, returning
+// untouched tuples directly so empty-tuple async slots are not split.
+HloInstruction* DeepCopySelectedSubtrees(
+    HloInstruction* instruction, const ShapeTree<bool>& indices_to_copy,
+    ShapeTree<HloInstruction*>* copies_added = nullptr) {
+  ShapeTree<bool> has_copy(indices_to_copy.shape(), false);
+  for (const auto& [leaf_idx, should_copy] : indices_to_copy.leaves()) {
+    if (!should_copy ||
+        !ShapeUtil::GetSubshape(indices_to_copy.shape(), leaf_idx)
+             .IsArrayExcludingBuffer()) {
+      continue;
+    }
+    for (size_t len = 0; len <= leaf_idx.size(); ++len) {
+      *has_copy.mutable_element(
+          ShapeIndex(leaf_idx.begin(), leaf_idx.begin() + len)) = true;
+    }
+  }
+  HloComputation* comp = instruction->parent();
+  ShapeIndex idx;
+  auto recurse = [&](auto& self, HloInstruction* curr) -> HloInstruction* {
+    if (!has_copy.element(idx)) {
+      return curr;
+    }
+    if (curr->shape().IsTuple()) {
+      std::vector<HloInstruction*> elems;
+      for (int64_t i = 0; i < ShapeUtil::TupleElementCount(curr->shape());
+           ++i) {
+        idx.push_back(i);
+        elems.push_back(self(
+            self,
+            comp->AddInstruction(HloInstruction::CreateGetTupleElement(
+                ShapeUtil::GetTupleElementShape(curr->shape(), i), curr, i))));
+        idx.pop_back();
+      }
+      return comp->AddInstruction(HloInstruction::CreateTuple(elems));
+    }
+    HloInstruction* copy = comp->AddInstruction(
+        HloInstruction::CreateUnary(curr->shape(), HloOpcode::kCopy, curr));
+    if (copies_added != nullptr) {
+      *copies_added->mutable_element(idx) = copy;
+    }
+    return copy;
+  };
+  return recurse(recurse, instruction);
+}
+
 absl::StatusOr<std::pair<HloInstruction*, HloInstruction*>>
 DeepCopyAndAddControlEdges(HloInstruction* from, HloInstruction* to,
                            const ShapeTree<bool>& indices_to_copy) {
@@ -217,14 +268,12 @@ DeepCopyAndAddControlEdges(HloInstruction* from, HloInstruction* to,
   // false) have nullptr at that index.
   ShapeTree<HloInstruction*> from_copy_tree(from->shape(),
                                             /*init_value=*/nullptr);
-  ABSL_ASSIGN_OR_RETURN(HloInstruction * from_deep_copy,
-                   from->parent()->DeepCopyInstruction(from, &indices_to_copy,
-                                                       &from_copy_tree));
+  HloInstruction* from_deep_copy =
+      DeepCopySelectedSubtrees(from, indices_to_copy, &from_copy_tree);
 
   ShapeTree<HloInstruction*> to_copy_tree(to->shape(), /*init_value=*/nullptr);
-  ABSL_ASSIGN_OR_RETURN(
-      HloInstruction * to_deep_copy,
-      to->parent()->DeepCopyInstruction(to, &indices_to_copy, &to_copy_tree));
+  HloInstruction* to_deep_copy =
+      DeepCopySelectedSubtrees(to, indices_to_copy, &to_copy_tree);
 
   // Add control edges between the respective kCopy instructions.
   for (const auto& pair : from_copy_tree) {
@@ -447,92 +496,146 @@ bool IsAsyncOperationStateDefinition(const HloInstruction* instruction) {
          instruction->opcode() == HloOpcode::kAsyncUpdate;
 }
 
-bool IsAsyncPipelinedWhileTupleIndex(const HloInstruction* while_instr,
-                                     const ShapeIndex& index) {
-  if (!frontend::HasDisableWhileLoopCopiesAttr(while_instr) || index.empty()) {
-    return false;
-  }
-  int64_t tuple_idx = index[0];
+bool IsAsyncOperationStateConsumer(const HloInstruction* instruction) {
+  return HloDataflowAnalysis::IsAsynchronousOperationDone(
+             instruction->opcode()) ||
+         instruction->opcode() == HloOpcode::kAsyncUpdate;
+}
 
-  // 1. Check while init operand
-  const HloInstruction* while_init = while_instr->operand(0);
-  if (while_init->opcode() == HloOpcode::kTuple &&
-      tuple_idx < while_init->operand_count()) {
-    const HloInstruction* init_elem = while_init->operand(tuple_idx);
-    while (init_elem->opcode() == HloOpcode::kBitcast) {
-      init_elem = init_elem->operand(0);
-    }
-    if (IsAsyncOperationStateDefinition(init_elem)) {
-      return true;
-    }
-  }
+bool IsAsyncPassthrough(const HloInstruction* instruction) {
+  return instruction->opcode() == HloOpcode::kOptimizationBarrier ||
+         instruction->opcode() == HloOpcode::kCopy ||
+         instruction->opcode() == HloOpcode::kAddDependency ||
+         instruction->opcode() == HloOpcode::kBitcast ||
+         instruction->IsAllowedAsyncIntermediaryCustomCall();
+}
 
-  // 2. Check while body
-  HloComputation* while_body = while_instr->while_body();
-  if (while_body != nullptr) {
-    // Check root instruction of while body
-    const HloInstruction* root = while_body->root_instruction();
-    if (root != nullptr && root->opcode() == HloOpcode::kTuple &&
-        tuple_idx < root->operand_count()) {
-      const HloInstruction* root_elem = root->operand(tuple_idx);
-      while (root_elem->opcode() == HloOpcode::kBitcast) {
-        root_elem = root_elem->operand(0);
+bool HasValidRevIndex(const Shape& shape, const ShapeIndex& rev_idx) {
+  return ShapeUtil::IndexIsValid(shape,
+                                 ShapeIndex(rev_idx.rbegin(), rev_idx.rend()));
+}
+
+// Walks backward through allowed async intermediaries to collect reaching async
+// start/update ops at `(root, idx)`, skipping `skip_body`. Walking the graph
+// directly avoids treating completed `all-reduce-done` values (which forward
+// `all-reduce-start`'s HloValue) as in-flight async ops.
+std::vector<HloInstruction*> CollectAsyncProducers(
+    HloInstruction* root, const ShapeIndex& idx,
+    const HloComputation* skip_body) {
+  std::vector<std::pair<HloInstruction*, ShapeIndex>> work = {
+      {root, ShapeIndex(idx.rbegin(), idx.rend())}};
+  absl::flat_hash_set<std::pair<const HloInstruction*, ShapeIndex>> visited;
+  std::vector<HloInstruction*> defs;
+  auto push_while = [&](HloInstruction* w, const ShapeIndex& cur_idx) {
+    work.emplace_back(w->mutable_operand(0), cur_idx);
+    if (w->while_body() != nullptr && w->while_body() != skip_body) {
+      work.emplace_back(w->while_body()->root_instruction(), cur_idx);
+    }
+  };
+  for (size_t i = 0; i < work.size(); ++i) {
+    auto [cur, cur_idx] = work[i];
+    if (cur == nullptr || !visited.emplace(cur, cur_idx).second) {
+      continue;
+    }
+    if (cur_idx.empty() && IsAsyncOperationStateDefinition(cur)) {
+      if (!absl::c_linear_search(defs, cur)) {
+        defs.push_back(cur);
       }
-      if (IsAsyncOperationStateDefinition(root_elem)) {
-        return true;
-      }
+      continue;
     }
-
-    // Check while body parameter users
-    if (while_body->num_parameters() > 0) {
-      const HloInstruction* while_param = while_body->parameter_instruction(0);
-      for (const HloInstruction* user : while_param->users()) {
-        if (user->opcode() == HloOpcode::kGetTupleElement &&
-            user->tuple_index() == tuple_idx) {
-          for (const HloInstruction* gte_user : user->users()) {
-            if (HloDataflowAnalysis::IsAsynchronousOperationDone(
-                    gte_user->opcode()) ||
-                gte_user->opcode() == HloOpcode::kAsyncUpdate) {
-              return true;
-            }
-            if (gte_user->opcode() == HloOpcode::kGetTupleElement) {
-              for (const HloInstruction* sub_user : gte_user->users()) {
-                if (HloDataflowAnalysis::IsAsynchronousOperationDone(
-                        sub_user->opcode()) ||
-                    sub_user->opcode() == HloOpcode::kAsyncUpdate) {
-                  return true;
-                }
-              }
+    switch (cur->opcode()) {
+      case HloOpcode::kTuple:
+        if (!cur_idx.empty() && cur_idx.back() < cur->operand_count()) {
+          int64_t slot = cur_idx.back();
+          cur_idx.pop_back();
+          work.emplace_back(cur->mutable_operand(slot), std::move(cur_idx));
+        }
+        break;
+      case HloOpcode::kGetTupleElement:
+        cur_idx.push_back(cur->tuple_index());
+        work.emplace_back(cur->mutable_operand(0), std::move(cur_idx));
+        break;
+      case HloOpcode::kWhile:
+        push_while(cur, cur_idx);
+        break;
+      case HloOpcode::kConditional:
+        for (HloComputation* b : cur->branch_computations()) {
+          work.emplace_back(b->root_instruction(), cur_idx);
+        }
+        break;
+      case HloOpcode::kCall:
+        work.emplace_back(cur->to_apply()->root_instruction(),
+                          std::move(cur_idx));
+        break;
+      case HloOpcode::kParameter: {
+        HloComputation* comp = cur->parent();
+        auto callers = comp->caller_instructions();
+        HloInstruction* caller =
+            callers.size() == 1 ? callers.front() : nullptr;
+        if (caller == nullptr) {
+          break;
+        }
+        if (caller->opcode() == HloOpcode::kWhile) {
+          push_while(caller, cur_idx);
+        } else if (caller->opcode() == HloOpcode::kCall) {
+          work.emplace_back(caller->mutable_operand(cur->parameter_number()),
+                            std::move(cur_idx));
+        } else if (caller->opcode() == HloOpcode::kConditional) {
+          for (int j = 0; j < caller->branch_count(); ++j) {
+            if (caller->branch_computation(j) == comp) {
+              work.emplace_back(caller->mutable_operand(j + 1), cur_idx);
             }
           }
         }
+        break;
       }
+      default:
+        if (IsAsyncPassthrough(cur) && cur->operand_count() > 0 &&
+            HasValidRevIndex(cur->operand(0)->shape(), cur_idx)) {
+          work.emplace_back(cur->mutable_operand(0), std::move(cur_idx));
+        }
+        break;
     }
   }
+  return defs;
+}
 
-  // 3. Check while instruction users
-  for (const HloInstruction* user : while_instr->users()) {
-    if (user->opcode() == HloOpcode::kGetTupleElement &&
-        user->tuple_index() == tuple_idx) {
-      for (const HloInstruction* gte_user : user->users()) {
-        if (HloDataflowAnalysis::IsAsynchronousOperationDone(
-                gte_user->opcode()) ||
-            gte_user->opcode() == HloOpcode::kAsyncUpdate) {
+// Walks forward through allowed async intermediaries in the same computation to
+// check if `(root, idx)` feeds operand 0 of an async done/update op.
+bool HasAsyncConsumer(const HloInstruction* root, const ShapeIndex& idx) {
+  std::vector<std::pair<const HloInstruction*, ShapeIndex>> work = {
+      {root, ShapeIndex(idx.rbegin(), idx.rend())}};
+  absl::flat_hash_set<std::pair<const HloInstruction*, ShapeIndex>> visited;
+  for (size_t i = 0; i < work.size(); ++i) {
+    auto [cur, cur_idx] = work[i];
+    if (cur == nullptr || !visited.emplace(cur, cur_idx).second) {
+      continue;
+    }
+    for (const HloInstruction* user : cur->users()) {
+      if (user->opcode() == HloOpcode::kTuple) {
+        for (int64_t k = 0; k < user->operand_count(); ++k) {
+          if (user->operand(k) == cur) {
+            ShapeIndex next = cur_idx;
+            next.push_back(k);
+            work.emplace_back(user, std::move(next));
+          }
+        }
+      } else if (user->operand_count() > 0 && user->operand(0) == cur) {
+        if (user->opcode() == HloOpcode::kGetTupleElement && !cur_idx.empty() &&
+            user->tuple_index() == cur_idx.back()) {
+          ShapeIndex next = cur_idx;
+          next.pop_back();
+          work.emplace_back(user, std::move(next));
+        } else if (cur_idx.empty() && IsAsyncOperationStateConsumer(user)) {
           return true;
-        }
-        if (gte_user->opcode() == HloOpcode::kGetTupleElement) {
-          for (const HloInstruction* sub_user : gte_user->users()) {
-            if (HloDataflowAnalysis::IsAsynchronousOperationDone(
-                    sub_user->opcode()) ||
-                sub_user->opcode() == HloOpcode::kAsyncUpdate) {
-              return true;
-            }
-          }
+        } else if (user->opcode() != HloOpcode::kWhile &&
+                   IsAsyncPassthrough(user) &&
+                   HasValidRevIndex(user->shape(), cur_idx)) {
+          work.emplace_back(user, cur_idx);
         }
       }
     }
   }
-
   return false;
 }
 
@@ -591,6 +694,7 @@ bool IsDisjointInPlaceWhileTupleIndex(const HloInstruction* while_instr,
     root_elem = root_elem->operand(0);
   }
 
+  bool saw_dus = false;
   const HloInstruction* curr = root_elem;
   while (curr != nullptr && curr != single_reader && curr != param_gte) {
     const HloInstruction* next = nullptr;
@@ -599,6 +703,7 @@ bool IsDisjointInPlaceWhileTupleIndex(const HloInstruction* while_instr,
           !frontend::HasDisjointReadWriteRegionsAttr(while_instr)) {
         return false;
       }
+      saw_dus = true;
       next = curr->operand(0);
     } else if (curr->IsAsynchronous() &&
                curr->async_wrapped_opcode() == HloOpcode::kDynamicUpdateSlice) {
@@ -616,6 +721,7 @@ bool IsDisjointInPlaceWhileTupleIndex(const HloInstruction* while_instr,
           !frontend::HasDisjointReadWriteRegionsAttr(while_instr)) {
         return false;
       }
+      saw_dus = true;
       next = async_start->operand(0);
     } else if (is_transparent_wrapper(curr)) {
       next = curr->operand(0);
@@ -627,94 +733,251 @@ bool IsDisjointInPlaceWhileTupleIndex(const HloInstruction* while_instr,
     }
     curr = next;
   }
-  return curr == single_reader || curr == param_gte;
+  return saw_dus && (curr == single_reader || curr == param_gte);
 }
 
-// Only such a while makes AddCopiesForWhile read HloBuffers.
+struct PrologueOperandCopies {
+  std::vector<std::pair<HloInstruction*, int64_t>> order;
+  absl::flat_hash_map<std::pair<HloInstruction*, int64_t>, ShapeTree<bool>>
+      indices;
+};
+
+// Maps a modified scalar subindex `sub` inside reaching prologue async ops back
+// to `(operand_number, op_sub)` so copies happen before the start op.
+void RecordPrologueScalarCopy(const HloComputation* skip_body,
+                              std::vector<HloInstruction*> work,
+                              const ShapeIndex& sub,
+                              PrologueOperandCopies& copies) {
+  if (sub.empty()) {
+    return;
+  }
+  absl::flat_hash_set<const HloInstruction*> visited;
+  for (size_t wi = 0; wi < work.size(); ++wi) {
+    HloInstruction* s = work[wi];
+    if (!visited.insert(s).second || s->operand_count() == 0) {
+      continue;
+    }
+    int64_t op_num = -1;
+    int64_t prefix = 1;
+    const HloOpcode opc = s->opcode();
+    if (opc == HloOpcode::kCopyStart && sub[0] == 1) {
+      op_num = 0;
+    } else if (sub[0] == 0 && opc == HloOpcode::kAsyncUpdate &&
+               sub.size() >= 2) {
+      const Shape& prev = s->operand(0)->shape();
+      if (!prev.IsTuple() || ShapeUtil::TupleElementCount(prev) < 1 ||
+          !prev.tuple_shapes(0).IsTuple()) {
+        continue;
+      }
+      const int64_t prev_bound =
+          ShapeUtil::TupleElementCount(prev.tuple_shapes(0));
+      if (sub[1] >= prev_bound) {
+        op_num = 1 + sub[1] - prev_bound;
+        prefix = 2;
+      } else {
+        auto prev_defs =
+            CollectAsyncProducers(s->mutable_operand(0), {}, skip_body);
+        work.insert(work.end(), prev_defs.begin(), prev_defs.end());
+        continue;
+      }
+    } else if (sub[0] == 0 &&
+               (opc == HloOpcode::kSend ||
+                ((opc == HloOpcode::kAllGatherStart ||
+                  opc == HloOpcode::kCollectivePermuteStart) &&
+                 (s->operand_count() == 1 ||
+                  (opc == HloOpcode::kCollectivePermuteStart &&
+                   Cast<HloCollectivePermuteInstruction>(s)->inplace()))))) {
+      op_num = 0;
+    } else if (sub[0] == 0 && sub.size() >= 2 &&
+               (opc == HloOpcode::kAsyncStart ||
+                opc == HloOpcode::kAllGatherStart ||
+                opc == HloOpcode::kCollectivePermuteStart)) {
+      op_num = sub[1];
+      prefix = 2;
+    }
+    if (op_num < 0 || op_num >= s->operand_count()) {
+      continue;
+    }
+    ShapeIndex op_sub(sub.begin() + prefix, sub.end());
+    const Shape& op_shape = s->operand(op_num)->shape();
+    if (!ShapeUtil::IndexIsValid(op_shape, op_sub) ||
+        !IsCopyableScalar(ShapeUtil::GetSubshape(op_shape, op_sub))) {
+      continue;
+    }
+    auto [it, inserted] =
+        copies.indices.try_emplace({s, op_num}, op_shape, false);
+    if (inserted) {
+      copies.order.emplace_back(s, op_num);
+    }
+    *it->second.mutable_element(op_sub) = true;
+  }
+}
+
+struct DisabledWhileCopyPlan {
+  ShapeTree<bool> init_indices_to_copy;
+  ShapeTree<bool> body_indices_to_copy;
+  PrologueOperandCopies prologue_copies;
+};
+
+// Only such whiles make AddCopiesForWhile read HloBuffers.
 // LINT.IfChange(disabled_copies_prescan)
-bool HasWhileWithDisabledCopies(const HloModule& module) {
-  for (const HloComputation* computation : module.computations()) {
-    for (const HloInstruction* instruction : computation->instructions()) {
+std::vector<HloInstruction*> CollectWhilesWithDisabledCopies(
+    const HloModule& module) {
+  std::vector<HloInstruction*> whiles;
+  for (HloComputation* computation : module.computations()) {
+    for (HloInstruction* instruction : computation->instructions()) {
       if (instruction->opcode() == HloOpcode::kWhile &&
           frontend::HasDisableWhileLoopCopiesAttr(instruction)) {
-        return true;
+        whiles.push_back(instruction);
       }
     }
   }
-  return false;
+  return whiles;
 }
 // LINT.ThenChange(:disabled_copies_buffer_reads)
 
-// `alias_analysis` is only consulted for a while annotated with
-// xla_disable_while_loop_copies and may be null otherwise.
+// Computes copy masks and prologue scalar copies on the unmutated graph.
+DisabledWhileCopyPlan PlanCopiesForDisabledWhile(
+    const HloDataflowAnalysis& dataflow, const HloAliasAnalysis* alias_analysis,
+    HloInstruction* xla_while) {
+  DisabledWhileCopyPlan plan{ShapeTree<bool>(xla_while->shape()),
+                             ShapeTree<bool>(xla_while->shape()),
+                             {}};
+  IndicesToCopyForWhile(dataflow, xla_while, &plan.init_indices_to_copy);
+  plan.body_indices_to_copy = plan.init_indices_to_copy;
+
+  HloInstruction* while_init = xla_while->mutable_operand(0);
+  HloComputation* while_body = xla_while->while_body();
+  ShapeTree<bool> is_async_pipelined(xla_while->shape(), false);
+  absl::flat_hash_set<const HloBuffer*> modified_async_buffers;
+  ShapeUtil::ForEachSubshape(
+      xla_while->shape(), [&](const Shape& subshape, const ShapeIndex& p) {
+        if ((!subshape.IsTuple() && !subshape.IsArrayExcludingBuffer()) ||
+            is_async_pipelined.element(p)) {
+          return;
+        }
+        auto init_defs = CollectAsyncProducers(while_init, p, while_body);
+        const bool is_async =
+            !init_defs.empty() ||
+            (while_body != nullptr &&
+             (!CollectAsyncProducers(while_body->root_instruction(), p, nullptr)
+                   .empty() ||
+              (while_body->num_parameters() > 0 &&
+               HasAsyncConsumer(while_body->parameter_instruction(0), p)))) ||
+            HasAsyncConsumer(xla_while, p);
+        if (!is_async) {
+          return;
+        }
+        ShapeUtil::ForEachSubshape(subshape, [&](const Shape& leaf,
+                                                 const ShapeIndex& sub) {
+          ShapeIndex full = p;
+          full.insert(full.end(), sub.begin(), sub.end());
+          *is_async_pipelined.mutable_element(full) = true;
+          *plan.body_indices_to_copy.mutable_element(full) = false;
+          // Keep scalar init copies only for pure non-async placeholders;
+          // live async handles (including mixed phis) stay uncopied before
+          // `*-done`.
+          if (IsCopyableScalar(leaf) && init_defs.empty()) {
+            return;
+          }
+          if (leaf.IsArrayExcludingBuffer()) {
+            const auto& iv = dataflow.GetValueSet(while_init, full).values();
+            const auto& wv = dataflow.GetValueSet(xla_while, full).values();
+            if (!(iv.size() == 1 && wv.size() == 1 && iv[0] == wv[0])) {
+              if (!init_defs.empty() && IsCopyableScalar(leaf)) {
+                RecordPrologueScalarCopy(while_body, init_defs, sub,
+                                         plan.prologue_copies);
+              }
+              for (const HloBuffer* b :
+                   alias_analysis->ComputeBuffersAt(while_init, full)) {
+                modified_async_buffers.insert(b);
+              }
+            }
+          }
+          *plan.init_indices_to_copy.mutable_element(full) = false;
+        });
+      });
+
+  for (auto& [index, copy_body] : plan.body_indices_to_copy) {
+    if (is_async_pipelined.element(index)) {
+      continue;
+    }
+    if (IsDisjointInPlaceWhileTupleIndex(xla_while, index)) {
+      copy_body = false;
+      *plan.init_indices_to_copy.mutable_element(index) = false;
+    } else if (IsCopyableScalar(
+                   ShapeUtil::GetSubshape(xla_while->shape(), index))) {
+      copy_body = false;
+    }
+  }
+  if (while_init->shape().IsTuple()) {
+    absl::flat_hash_set<const HloBuffer*> seen_buffers;
+    ShapeUtil::ForEachSubshape(
+        while_init->shape(),
+        [&](const Shape& subshape, const ShapeIndex& index) {
+          if (!subshape.IsArrayExcludingBuffer() || index.empty() ||
+              plan.init_indices_to_copy.element(index) ||
+              is_async_pipelined.element(index)) {
+            return;
+          }
+          const bool is_disjoint =
+              IsDisjointInPlaceWhileTupleIndex(xla_while, index);
+          for (const HloBuffer* buffer :
+               alias_analysis->ComputeBuffersAt(while_init, index)) {
+            if (!seen_buffers.insert(buffer).second ||
+                (!is_disjoint && modified_async_buffers.contains(buffer))) {
+              *plan.init_indices_to_copy.mutable_element(index) = true;
+              break;
+            }
+          }
+        });
+  }
+  return plan;
+}
+
 absl::Status AddCopiesForWhile(const HloDataflowAnalysis& dataflow,
-                               const HloAliasAnalysis* alias_analysis,
-                               HloInstruction* xla_while) {
+                               HloInstruction* xla_while,
+                               const DisabledWhileCopyPlan* disabled_plan) {
   VLOG(2) << "Adding copies for kWhile instruction " << xla_while->name();
   TF_RET_CHECK(xla_while->opcode() == HloOpcode::kWhile);
 
+  ShapeTree<bool> init_indices_to_copy(xla_while->shape());
   ShapeTree<bool> indices_to_copy(xla_while->shape());
-  IndicesToCopyForWhile(dataflow, xla_while, &indices_to_copy);
-
   // LINT.IfChange(disabled_copies_buffer_reads)
   if (frontend::HasDisableWhileLoopCopiesAttr(xla_while)) {
-    VLOG(2) << "While loop copy insertion partially disabled via frontend "
-               "attribute for "
-            << xla_while->name();
-    TF_RET_CHECK(alias_analysis != nullptr);
+    TF_RET_CHECK(disabled_plan != nullptr);
     // LINT.ThenChange(:disabled_copies_prescan)
-    // Clear copy requirement for scalars, async pipelined, and disjoint
-    // in-place tuple indices.
-    for (auto& pair : indices_to_copy) {
-      const Shape& subshape =
-          ShapeUtil::GetSubshape(xla_while->shape(), pair.first);
-      if (ShapeUtil::IsScalar(subshape) ||
-          IsAsyncPipelinedWhileTupleIndex(xla_while, pair.first) ||
-          IsDisjointInPlaceWhileTupleIndex(xla_while, pair.first)) {
-        pair.second = false;
-      }
+    init_indices_to_copy = disabled_plan->init_indices_to_copy;
+    indices_to_copy = disabled_plan->body_indices_to_copy;
+    for (const auto& [start_op, operand_number] :
+         disabled_plan->prologue_copies.order) {
+      HloInstruction* op = start_op->mutable_operand(operand_number);
+      HloInstruction* op_copy = DeepCopySelectedSubtrees(
+          op, disabled_plan->prologue_copies.indices.at(
+                  {start_op, operand_number}));
+      ABSL_RETURN_IF_ERROR(start_op->ReplaceOperandWith(operand_number, op_copy));
     }
-    // Deep copy any duplicate buffers in while_init outside the loop.
-    HloInstruction* while_init = xla_while->mutable_operand(0);
-    if (while_init->shape().IsTuple()) {
-      ShapeTree<bool> init_indices_to_copy(while_init->shape(), false);
-      absl::flat_hash_set<const HloBuffer*> seen_buffers;
-      bool need_copy = false;
-      ShapeUtil::ForEachSubshape(
-          while_init->shape(),
-          [&](const Shape& subshape, const ShapeIndex& index) {
-            if (!subshape.IsArray() || index.empty() ||
-                IsAsyncPipelinedWhileTupleIndex(xla_while, {index[0]})) {
-              return;
-            }
-            std::vector<const HloBuffer*> buffers =
-                alias_analysis->ComputeBuffersAt(while_init, index);
-            for (const HloBuffer* buffer : buffers) {
-              if (!seen_buffers.insert(buffer).second) {
-                *init_indices_to_copy.mutable_element(index) = true;
-                need_copy = true;
-                break;
-              }
-            }
-          });
-      if (need_copy) {
-        ABSL_ASSIGN_OR_RETURN(HloInstruction * while_init_copy,
-                         xla_while->parent()->DeepCopyInstruction(
-                             while_init, &init_indices_to_copy));
-        ABSL_RETURN_IF_ERROR(while_init->ReplaceUseWith(xla_while, while_init_copy));
-      }
-    }
+  } else {
+    IndicesToCopyForWhile(dataflow, xla_while, &indices_to_copy);
+    init_indices_to_copy = indices_to_copy;
   }
 
-  bool any_copies = false;
-  for (const auto& pair : indices_to_copy) {
-    if (pair.second) {
-      any_copies = true;
-      break;
-    }
+  // Deep copy init (returns while_init unchanged when no copyable leaf is set).
+  HloInstruction* while_init = xla_while->mutable_operand(0);
+  HloInstruction* while_init_copy =
+      DeepCopySelectedSubtrees(while_init, init_indices_to_copy);
+  if (while_init_copy != while_init) {
+    ABSL_RETURN_IF_ERROR(while_init->ReplaceUseWith(xla_while, while_init_copy));
   }
+
+  bool any_copies =
+      absl::c_any_of(indices_to_copy.leaves(), [&](const auto& p) {
+        return p.second &&
+               ShapeUtil::GetSubshape(indices_to_copy.shape(), p.first)
+                   .IsArrayExcludingBuffer();
+      });
   if (!any_copies) {
-    VLOG(2) << "No copies necessary for kWhile instruction "
+    VLOG(2) << "No body copies necessary for kWhile instruction "
             << xla_while->name();
     return absl::OkStatus();
   }
@@ -725,13 +988,6 @@ absl::Status AddCopiesForWhile(const HloDataflowAnalysis& dataflow,
       VLOG(2) << "  " << pair.first;
     }
   }
-
-  // Deep copy init.
-  HloInstruction* while_init = xla_while->mutable_operand(0);
-  ABSL_ASSIGN_OR_RETURN(
-      HloInstruction * while_init_copy,
-      xla_while->parent()->DeepCopyInstruction(while_init, &indices_to_copy));
-  ABSL_RETURN_IF_ERROR(while_init->ReplaceUseWith(xla_while, while_init_copy));
 
   // Deep copy the parameter and the root. Extend a control edge from the copy
   // of the parameter value to the corresponding copy value of the root.
@@ -1488,10 +1744,19 @@ absl::Status CopyInsertion::AddCopiesToResolveInterference(
   std::unique_ptr<HloAliasAnalysis> alias_analysis;
   std::unique_ptr<HloDataflowAnalysis> owned_dataflow;
   const HloDataflowAnalysis* dataflow = nullptr;
-  if (HasWhileWithDisabledCopies(*module)) {
+  absl::flat_hash_map<const HloInstruction*, DisabledWhileCopyPlan>
+      disabled_while_plans;
+  std::vector<HloInstruction*> disabled_whiles =
+      CollectWhilesWithDisabledCopies(*module);
+  if (!disabled_whiles.empty()) {
     ABSL_ASSIGN_OR_RETURN(alias_analysis,
                      HloAliasAnalysis::Run(module, alias_info_));
     dataflow = &alias_analysis->dataflow_analysis();
+    for (HloInstruction* xla_while : disabled_whiles) {
+      disabled_while_plans.emplace(
+          xla_while, PlanCopiesForDisabledWhile(*dataflow, alias_analysis.get(),
+                                                xla_while));
+    }
   } else {
     ABSL_ASSIGN_OR_RETURN(owned_dataflow,
                      HloDataflowAnalysis::Run(*module, /*ssa_form=*/true,
@@ -1506,8 +1771,10 @@ absl::Status CopyInsertion::AddCopiesToResolveInterference(
     for (HloInstruction* instruction :
          computation->MakeInstructionPostOrder()) {
       if (instruction->opcode() == HloOpcode::kWhile) {
-        ABSL_RETURN_IF_ERROR(
-            AddCopiesForWhile(*dataflow, alias_analysis.get(), instruction));
+        auto it = disabled_while_plans.find(instruction);
+        ABSL_RETURN_IF_ERROR(AddCopiesForWhile(
+            *dataflow, instruction,
+            it != disabled_while_plans.end() ? &it->second : nullptr));
       } else if (instruction->opcode() == HloOpcode::kConditional) {
         ABSL_RETURN_IF_ERROR(AddCopiesForConditional(*dataflow, instruction));
       } else if (IsNonCopyable(instruction)) {
@@ -1655,8 +1922,10 @@ CopyInsertion::ComputeSpecialCaseCopies(
   HloInstructionMap<ShapeTree<bool>> instructions_to_copy;
   auto add_index_to_copy = [&instructions_to_copy, &call_graph](
                                HloInstruction* instruction,
-                               const ShapeIndex& index) {
-    if (IsWhileLoopCopyDisabled(instruction, call_graph)) {
+                               const ShapeIndex& index,
+                               bool allow_in_disabled_while = false) {
+    if (!allow_in_disabled_while &&
+        IsWhileLoopCopyDisabled(instruction, call_graph)) {
       return;
     }
     // Buffers are non-copyable and needed copies are added to transition
@@ -1701,7 +1970,9 @@ CopyInsertion::ComputeSpecialCaseCopies(
       VLOG(2) << "Value " << value->ToShortString()
               << " is read only, but its buffer contains more than one value. "
                  "Copying.";
-      add_index_to_copy(value->defining_instruction(), value->defining_index());
+      // Always copy read only values, even inside a copy disabled while loop.
+      add_index_to_copy(value->defining_instruction(), value->defining_index(),
+                        /*allow_in_disabled_while=*/true);
     }
 
     for (const HloValue* value2 : buffer.values()) {
