@@ -58,6 +58,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
+#include "xla/hlo/utils/hlo_invariants.h"
 #include "xla/hlo/utils/hlo_traversal.h"
 #include "xla/hlo/utils/reduction_kind_utils.h"
 #include "xla/primitive_util.h"
@@ -144,6 +145,23 @@ bool IsTwoShotCollective(const HloInstruction& hlo) {
              gpu::CollectiveBackendConfig::KERNEL_STRATEGY_TRITON_TWO_SHOT;
 }
 
+SymbolicExpr RebindSymbolicExpr(SymbolicExpr expr,
+                                mlir::MLIRContext* target_context) {
+  if (!expr) {
+    return expr;
+  }
+  switch (expr.GetType()) {
+    case SymbolicExprType::kConstant:
+      return CreateSymbolicConstant(expr.GetValue(), target_context);
+    case SymbolicExprType::kVariable:
+      return CreateSymbolicVariable(expr.GetValue(), target_context);
+    default:
+      return CreateSymbolicBinaryOp(
+          expr.GetType(), RebindSymbolicExpr(expr.GetLHS(), target_context),
+          RebindSymbolicExpr(expr.GetRHS(), target_context), target_context);
+  }
+}
+
 }  // namespace
 
 int64_t GetResultDimensionOffset(const HloInstruction& hlo,
@@ -168,7 +186,8 @@ bool HasIndependentOutputs(const HloInstruction& hlo) {
 }
 
 bool HasUniformOutputTiles(const HloInstruction& hlo) {
-  return hlo.opcode() == HloOpcode::kReduce && hlo.shape().IsTuple();
+  return HloPredicateIsOp<HloOpcode::kReduce, HloOpcode::kScatter>(&hlo) &&
+         hlo.shape().IsTuple();
 }
 
 llvm::DenseMap<SymbolicExpr, SymbolicExpr> GetTileSizeReplacementMap(
@@ -278,6 +297,8 @@ absl::Status TilingSpace::ProcessInstruction(const HloInstruction& hlo) {
       break;
     case HloOpcode::kGather:
       return ProcessGather(hlo);
+    case HloOpcode::kScatter:
+      return ProcessScatter(hlo);
     case HloOpcode::kGetTupleElement:
       ProcessGetTupleElement(hlo);
       break;
@@ -556,6 +577,35 @@ absl::Status TilingSpace::ProcessGather(const HloInstruction& hlo) {
   return absl::OkStatus();
 }
 
+absl::Status TilingSpace::ProcessScatter(const HloInstruction& hlo) {
+  const auto* scatter = Cast<HloScatterInstruction>(&hlo);
+  const int64_t num_operands = scatter->scatter_operand_count();
+  const ScatterDimensionNumbers& dnums = scatter->scatter_dimension_numbers();
+  if (!IsSimplifiedScatter(scatter) || !dnums.input_batching_dims().empty() ||
+      !dnums.scatter_indices_batching_dims().empty()) {
+    return absl::UnimplementedError(absl::StrCat(
+        "Only simplified scatter without batching dimensions is supported in ",
+        scatter->ToString()));
+  }
+  if (dnums.scatter_dims_to_operand_dims().empty()) {
+    return absl::UnimplementedError(absl::StrCat(
+        "Scatter with empty scatter_dims_to_operand_dims is not supported in ",
+        scatter->ToString()));
+  }
+  const Shape& operand_shape = scatter->scatter_operands()[0]->shape();
+  const Shape& updates_shape = scatter->scatter_updates()[0]->shape();
+  for (auto [idx, scattered_dim] :
+       llvm::enumerate(dnums.scatter_dims_to_operand_dims())) {
+    int64_t slice_size = updates_shape.dimensions(1 + scattered_dim);
+    AppendRTVar(
+        &hlo, /*operand_id=*/num_operands, scatter->scatter_indices(),
+        operand_shape.dimensions(scattered_dim) - slice_size,
+        RTVarInfo::IndexVectorSlice{/*dim=*/1,
+                                    /*index=*/static_cast<int64_t>(idx)});
+  }
+  return absl::OkStatus();
+}
+
 const Shape& GetFirstShape(const HloInstruction* instr, int64_t index) {
   return instr->shape().IsTuple()
              ? ShapeUtil::GetSubshape(instr->shape(), {index})
@@ -733,13 +783,18 @@ absl::Status TilingSpace::InitializeDimensions(
     const HloInstruction& root_hlo = root.instruction();
     if (!root_shape.IsArray() && root.opcode() != HloOpcode::kReduce &&
         root.opcode() != HloOpcode::kReduceWindow &&
-        root.opcode() != HloOpcode::kScan) {
+        root.opcode() != HloOpcode::kScan &&
+        root.opcode() != HloOpcode::kScatter) {
       return absl::InvalidArgumentError(
           absl::StrCat("Unsupported root shape ", root_shape.ToString(),
                        " for root ", root_hlo.ToString()));
     }
 
-    const Shape& shape = GetFirstShape(&root_hlo);
+    const Shape& shape = root.opcode() == HloOpcode::kScatter
+                             ? Cast<HloScatterInstruction>(&root_hlo)
+                                   ->scatter_updates()[0]
+                                   ->shape()
+                             : GetFirstShape(&root_hlo);
     for (auto [index, dim] : llvm::enumerate(shape.dimensions())) {
       DimensionSemantics dim_type = DimensionSemantics::kParallel;
       if (root.opcode() == HloOpcode::kScan) {
@@ -747,6 +802,8 @@ absl::Status TilingSpace::InitializeDimensions(
         if (index == scan->scan_dimension()) {
           dim_type = DimensionSemantics::kSequential;
         }
+      } else if (root.opcode() == HloOpcode::kScatter && index == 0) {
+        dim_type = DimensionSemantics::kSequential;
       }
       AppendDimension(&root_hlo, index, dim, dim_type);
     }
@@ -804,6 +861,16 @@ absl::StatusOr<std::unique_ptr<TilingSpace>> TilingSpace::Create(
   TF_RET_CHECK(module) << "Fusion has no module";
   const DebugOptions& debug_options = module->config().debug_options();
 
+  if (roots.size() > 1) {
+    for (const HloInstructionAdaptor& root : roots) {
+      if (root.opcode() == HloOpcode::kScatter) {
+        return absl::UnimplementedError(absl::StrCat(
+            "Scatter is only supported as the sole fusion root in ",
+            root.instruction().ToString()));
+      }
+    }
+  }
+
   if (roots.size() == 1 || HasInstructionWithIndependentOutputs(fusion)) {
     ABSL_RETURN_IF_ERROR(tiling_space->InitializeDimensions(roots));
   } else if (
@@ -821,6 +888,12 @@ absl::StatusOr<std::unique_ptr<TilingSpace>> TilingSpace::Create(
   // Iterator in reversed post-order (use-before-def).
   auto post_order = fusion.MakeInstructionPostOrder();
   for (auto it = post_order.rbegin(); it != post_order.rend(); ++it) {
+    if (it->opcode() == HloOpcode::kScatter &&
+        &it->instruction() != &roots[0].instruction()) {
+      return absl::UnimplementedError(
+          absl::StrCat("Scatter is only supported as the sole fusion root in ",
+                       it->instruction().ToString()));
+    }
     ABSL_RETURN_IF_ERROR(tiling_space->ProcessInstruction(it->instruction()));
     if (HloInstruction::IsOpElementwise(it->opcode())) {
       tiling_space->ProcessElementwise(*it);
@@ -830,14 +903,46 @@ absl::StatusOr<std::unique_ptr<TilingSpace>> TilingSpace::Create(
   // Second pass: Create the root tiles now that
   // `tiling_space->num_dimensions()` is known.
   for (const HloInstructionAdaptor& root : roots) {
-    absl::Span<const int64_t> dims =
-        GetFirstShape(&root.instruction()).dimensions();
     llvm::SmallVector<DimTile> dim_tiles;
-    dim_tiles.reserve(dims.size());
-    for (auto [index, dim] : llvm::enumerate(dims)) {
-      const DimensionInfo& dim_info =
-          tiling_space->GetDimensionInfo(root.instruction(), index);
-      dim_tiles.push_back(tiling_space->GetDefaultRootDimTile(dim_info, dim));
+    if (root.opcode() == HloOpcode::kScatter) {
+      const auto* scatter = Cast<HloScatterInstruction>(&root.instruction());
+      const ScatterDimensionNumbers& dnums =
+          scatter->scatter_dimension_numbers();
+      const Shape& operand_shape = scatter->scatter_operands()[0]->shape();
+      const Shape& updates_shape = scatter->scatter_updates()[0]->shape();
+      dim_tiles.reserve(operand_shape.dimensions().size());
+      for (int64_t op_dim = 0; op_dim < operand_shape.dimensions().size();
+           ++op_dim) {
+        const DimensionInfo& dim_info =
+            tiling_space->GetDimensionInfo(root.instruction(), 1 + op_dim);
+        dim_tiles.push_back(tiling_space->GetDefaultRootDimTile(
+            dim_info, updates_shape.dimensions(1 + op_dim)));
+      }
+      absl::Span<const RTVarInfo* const> rt_var_infos =
+          tiling_space->GetRTVarInfos(root.instruction(),
+                                      scatter->scatter_operand_count());
+      TF_RET_CHECK(rt_var_infos.size() ==
+                   dnums.scatter_dims_to_operand_dims_size());
+      for (auto [idx, scattered_dim] :
+           llvm::enumerate(dnums.scatter_dims_to_operand_dims())) {
+        const int64_t rt_sym_idx =
+            tiling_space->num_dimensions() + rt_var_infos[idx]->id;
+        SymbolicExpr rt_offset =
+            CreateSymbolExpr(rt_sym_idx, tiling_space->num_dimensions(), ctx);
+        dim_tiles[scattered_dim].offset =
+            rt_offset + dim_tiles[scattered_dim].offset;
+        dim_tiles[scattered_dim].upper_bound =
+            dim_tiles[scattered_dim].upper_bound + rt_offset;
+      }
+    } else {
+      absl::Span<const int64_t> dims =
+          GetFirstShape(&root.instruction()).dimensions();
+      dim_tiles.reserve(dims.size());
+      for (auto [index, dim] : llvm::enumerate(dims)) {
+        const DimensionInfo& dim_info =
+            tiling_space->GetDimensionInfo(root.instruction(), index);
+        dim_tiles.push_back(tiling_space->GetDefaultRootDimTile(dim_info, dim));
+      }
     }
     OpTile root_tile{*tiling_space, std::move(dim_tiles)};
     const Shape& root_shape = root.shape();
@@ -899,14 +1004,17 @@ std::unique_ptr<TilingSpace> TilingSpace::Clone(
           root_tile.CloneWithNewTilingSpace(*cloned));
       continue;
     }
-    // A symbolic root tile is the default one built by Create, whose size is
-    // the symbol of its dimension.
+    // Rebind each symbolic root dim tile's expressions into `target_context`
+    // directly so expressions referencing runtime variables (e.g. scatter root
+    // tiles) preserve their offsets and upper bounds.
     llvm::SmallVector<DimTile> dim_tiles;
     dim_tiles.reserve(root_tile.dim_tiles().size());
     for (const DimTile& dim_tile : root_tile.dim_tiles()) {
-      dim_tiles.push_back(cloned->GetDefaultRootDimTile(
-          cloned->dimensions_[dim_tile.size.GetValue() - num_dimensions()],
-          dim_tile.upper_bound.GetValue()));
+      dim_tiles.push_back(
+          DimTile{RebindSymbolicExpr(dim_tile.offset, target_context),
+                  RebindSymbolicExpr(dim_tile.size, target_context),
+                  RebindSymbolicExpr(dim_tile.stride, target_context),
+                  RebindSymbolicExpr(dim_tile.upper_bound, target_context)});
     }
     cloned->tiled_roots_.push_back(OpTile{*cloned, std::move(dim_tiles)});
   }

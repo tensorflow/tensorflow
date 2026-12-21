@@ -57,6 +57,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_opcode.h"
+#include "xla/hlo/utils/hlo_invariants.h"
 #include "xla/literal_util.h"
 #include "xla/permutation_util.h"
 #include "xla/primitive_util.h"
@@ -897,6 +898,50 @@ absl::StatusOr<Tiles> PropagateTileToInputForGatherOp(
   OpTile operand_tile =
       output_tile.CloneWithNewDims(std::move(operand_dim_tiles));
   return Tiles{std::move(operand_tile), std::move(indices_tile)};
+}
+
+absl::StatusOr<Tiles> PropagateTileToInputForScatterOp(
+    const TilingSpace& tiling_space, const HloScatterInstruction& scatter,
+    const OpTile& output_tile) {
+  const int64_t num_operands = scatter.scatter_operand_count();
+  const ScatterDimensionNumbers& dnums = scatter.scatter_dimension_numbers();
+  if (!IsSimplifiedScatter(&scatter) || !dnums.input_batching_dims().empty() ||
+      !dnums.scatter_indices_batching_dims().empty()) {
+    return absl::UnimplementedError(absl::StrCat(
+        "Only simplified scatter without batching dimensions is supported in ",
+        scatter.ToString()));
+  }
+  if (dnums.scatter_dims_to_operand_dims().empty()) {
+    return absl::UnimplementedError(absl::StrCat(
+        "Scatter with empty scatter_dims_to_operand_dims is not supported in ",
+        scatter.ToString()));
+  }
+  const Shape& updates_shape = scatter.scatter_updates()[0]->shape();
+  const Shape& indices_shape = scatter.scatter_indices()->shape();
+  MLIRContext* ctx = output_tile.mlir_context();
+
+  // `scatter_updates` (`[N, U_0, ..., U_{R-1}]`): reconstruct tiles directly
+  // from the scatter's updates dimensions in `tiling_space`.
+  SmallVector<DimTile> updates_dim_tiles;
+  updates_dim_tiles.reserve(updates_shape.dimensions().size());
+  for (int64_t u_dim = 0; u_dim < updates_shape.dimensions().size(); ++u_dim) {
+    updates_dim_tiles.push_back(
+        GetDimTile(tiling_space.GetDimensionInfo(scatter, u_dim),
+                   tiling_space.num_dimensions(), ctx));
+  }
+
+  // `scatter_indices` (shape `[N, K]`): `[batch_dim_tile, full(K)]`.
+  OpTile indices_tile = output_tile.CloneWithNewDims(
+      {updates_dim_tiles[0], GetFullDimTile(indices_shape.dimensions(1), ctx)});
+  OpTile updates_tile =
+      output_tile.CloneWithNewDims(std::move(updates_dim_tiles));
+
+  Tiles operand_tiles;
+  operand_tiles.reserve(2 * num_operands + 1);
+  operand_tiles.assign(num_operands, output_tile);
+  operand_tiles.push_back(std::move(indices_tile));
+  operand_tiles.append(num_operands, updates_tile);
+  return operand_tiles;
 }
 
 absl::StatusOr<Tiles> PropagateTileToInputForPadOp(const HloPadInstruction& pad,
@@ -2217,6 +2262,10 @@ absl::StatusOr<Tiles> PropagateTileToInput(TilingSpace& tiling_space,
   if (hlo.opcode() == HloOpcode::kGather) {
     return PropagateTileToInputForGatherOp(
         tiling_space, *Cast<HloGatherInstruction>(&hlo), output_tile);
+  }
+  if (hlo.opcode() == HloOpcode::kScatter) {
+    return PropagateTileToInputForScatterOp(
+        tiling_space, *Cast<HloScatterInstruction>(&hlo), output_tile);
   }
   if (hlo.opcode() == HloOpcode::kDot) {
     return PropagateTileToInputForDotOp(tiling_space, hlo, output_tile);

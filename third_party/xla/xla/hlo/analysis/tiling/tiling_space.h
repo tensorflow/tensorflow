@@ -348,6 +348,7 @@ class TilingSpace {
   absl::Status ProcessScan(const HloInstruction& hlo);
   void ProcessDynamicIndex(const HloInstruction& hlo);
   absl::Status ProcessGather(const HloInstruction& hlo);
+  absl::Status ProcessScatter(const HloInstruction& hlo);
   void ProcessGetTupleElement(const HloInstruction& hlo);
   // Propagates dimensions to the operands of an elementwise instruction, also
   // across the producer-consumer fusion boundary, so that a scan in the
@@ -441,7 +442,7 @@ bool HasIndependentOutputs(const HloInstruction& hlo);
 // computed together from all operands, so that all of them have to be tiled
 // with the same tile.
 //
-// Currently variadic reduce qualifies.
+// Currently variadic reduce and variadic scatter qualify.
 bool HasUniformOutputTiles(const HloInstruction& hlo);
 
 // Returns the position of the first dimension of result `result_index` in the

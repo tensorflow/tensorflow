@@ -4295,6 +4295,107 @@ TEST_F(TilePropagationTest,
   EXPECT_FALSE(bcast_operands[0].HasWindowDims());
 }
 
+TEST_F(TilePropagationTest, CanPropagateTileThroughScatterOp) {
+  HloInstruction* root = ParseAndGetRoot(R"hlo(
+    HloModule m
+    add_fn {
+      lhs = f32[] parameter(0)
+      rhs = f32[] parameter(1)
+      ROOT sum = f32[] add(lhs, rhs)
+    }
+    ENTRY e {
+      operand = f32[200,64] parameter(0)
+      indices = s32[16,1] parameter(1)
+      updates = f32[16,1,64] parameter(2)
+      ROOT scatter = f32[200,64] scatter(operand, indices, updates),
+        update_window_dims={1,2}, inserted_window_dims={},
+        scatter_dims_to_operand_dims={0}, index_vector_dim=1, to_apply=add_fn
+    }
+  )hlo");
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
+                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK(tiling_space->AssignTileSizes({4, 1, 32}));
+  EXPECT_THAT(PropagateTileToInput(*tiling_space, *root,
+                                   tiling_space->tiled_roots()[0], 0),
+              IsOkAndHolds(MatchToString(R"(
+    0) (tid_0, tid_1, tid_2){rt_0}
+         -> offsets [rt_0, tid_2 * 32]
+            sizes [1, 32]
+            strides [1, 1]
+            upper bounds [rt_0 + 1, 64]
+    1) (tid_0, tid_1, tid_2){rt_0}
+         -> offsets [tid_0 * 4, 0]
+            sizes [4, 1]
+            strides [1, 1]
+            upper bounds [16, 1]
+    2) (tid_0, tid_1, tid_2){rt_0}
+         -> offsets [tid_0 * 4, 0, tid_2 * 32]
+            sizes [4, 1, 32]
+            strides [1, 1, 1]
+            upper bounds [16, 1, 64]
+  )")));
+}
+
+TEST_F(TilePropagationTest, CanPropagateTileThroughVariadicScatterOp) {
+  HloInstruction* root = ParseAndGetRoot(R"hlo(
+    HloModule m
+    add_pair {
+      a0 = f32[] parameter(0)
+      a1 = s32[] parameter(1)
+      b0 = f32[] parameter(2)
+      b1 = s32[] parameter(3)
+      sum0 = f32[] add(a0, b0)
+      sum1 = s32[] add(a1, b1)
+      ROOT pair = (f32[], s32[]) tuple(sum0, sum1)
+    }
+    ENTRY e {
+      op0 = f32[200,64] parameter(0)
+      op1 = s32[200,64] parameter(1)
+      indices = s32[16,1] parameter(2)
+      upd0 = f32[16,1,64] parameter(3)
+      upd1 = s32[16,1,64] parameter(4)
+      ROOT scatter = (f32[200,64], s32[200,64]) scatter(
+          op0, op1, indices, upd0, upd1),
+        update_window_dims={1,2}, inserted_window_dims={},
+        scatter_dims_to_operand_dims={0}, index_vector_dim=1, to_apply=add_pair
+    }
+  )hlo");
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
+                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK(tiling_space->AssignTileSizes({4, 1, 32}));
+  EXPECT_THAT(
+      PropagateTilesToInputs(*tiling_space, *root, tiling_space->tiled_roots()),
+      IsOkAndHolds(MatchToString(R"(
+    0) (tid_0, tid_1, tid_2){rt_0}
+         -> offsets [rt_0, tid_2 * 32]
+            sizes [1, 32]
+            strides [1, 1]
+            upper bounds [rt_0 + 1, 64]
+    1) (tid_0, tid_1, tid_2){rt_0}
+         -> offsets [rt_0, tid_2 * 32]
+            sizes [1, 32]
+            strides [1, 1]
+            upper bounds [rt_0 + 1, 64]
+    2) (tid_0, tid_1, tid_2){rt_0}
+         -> offsets [tid_0 * 4, 0]
+            sizes [4, 1]
+            strides [1, 1]
+            upper bounds [16, 1]
+    3) (tid_0, tid_1, tid_2){rt_0}
+         -> offsets [tid_0 * 4, 0, tid_2 * 32]
+            sizes [4, 1, 32]
+            strides [1, 1, 1]
+            upper bounds [16, 1, 64]
+    4) (tid_0, tid_1, tid_2){rt_0}
+         -> offsets [tid_0 * 4, 0, tid_2 * 32]
+            sizes [4, 1, 32]
+            strides [1, 1, 1]
+            upper bounds [16, 1, 64]
+  )")));
+}
+
 TEST_F(TilePropagationTest,
        CanPropagateSizeOneOutputTileThroughDilatedReduceWindow) {
   HloInstruction* root = ParseAndGetRoot(R"hlo(

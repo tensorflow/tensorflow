@@ -115,6 +115,9 @@ TiledHloInstruction::runtime_variables() const {
     }
   } else if (hlo_->opcode() == HloOpcode::kGather) {
     runtime_variables.push_back(operands_[1]);
+  } else if (hlo_->opcode() == HloOpcode::kScatter) {
+    runtime_variables.push_back(
+        operands_[Cast<HloScatterInstruction>(hlo_)->scatter_operand_count()]);
   }
   return runtime_variables;
 }
@@ -395,13 +398,13 @@ llvm::SmallVector<VariableID, 2> GetLoopDimIds(
   return loop_dim_ids;
 }
 
-llvm::SmallVector<VariableID, 2> GetGatherIndexTensorVarIds(
-    const TiledHloInstruction& tiled_hlo) {
+llvm::SmallVector<VariableID, 2> GetIndexTensorVarIds(
+    const TiledHloInstruction& tiled_hlo, int64_t operand_id) {
   const TilingSpace& tiling_space = tiled_hlo.tile().tiling_space();
   const int64_t num_dims = tiling_space.num_dimensions();
   llvm::SmallVector<VariableID, 2> rt_var_ids;
   for (const TilingSpace::RTVarInfo* rt_var_info :
-       tiling_space.GetRTVarInfos(*tiled_hlo.hlo(), /*operand_id=*/1)) {
+       tiling_space.GetRTVarInfos(*tiled_hlo.hlo(), operand_id)) {
     if (rt_var_info->is_index_tensor()) {
       rt_var_ids.push_back(2 * num_dims + rt_var_info->id);
     }
@@ -478,7 +481,7 @@ RegionSchema GetRegionSchema(const TiledHloInstruction& tiled_hlo) {
     }
     case HloOpcode::kGather: {
       llvm::SmallVector<VariableID, 2> rt_var_ids =
-          GetGatherIndexTensorVarIds(tiled_hlo);
+          GetIndexTensorVarIds(tiled_hlo, /*operand_id=*/1);
       if (!rt_var_ids.empty()) {
         return RegionSchema{/*region_roots=*/{{0}},
                             /*operand_ids=*/{1},
@@ -504,6 +507,16 @@ RegionSchema GetRegionSchema(const TiledHloInstruction& tiled_hlo) {
                             /*loop_dim_ids=*/std::move(loop_dim_ids)};
       }
       break;
+    }
+    case HloOpcode::kScatter: {
+      const auto* scatter = Cast<HloScatterInstruction>(tiled_hlo.hlo());
+      llvm::SmallVector<VariableID, 2> loop_dim_ids = GetLoopDimIds(tiled_hlo);
+      llvm::append_range(
+          loop_dim_ids,
+          GetIndexTensorVarIds(tiled_hlo, scatter->scatter_operand_count()));
+      return RegionSchema{/*region_roots=*/{iota(0, num_operands)},
+                          /*operand_ids=*/{},
+                          /*loop_dim_ids=*/std::move(loop_dim_ids)};
     }
     case HloOpcode::kScan: {
       if (IsScanLoopRequired(tiled_hlo)) {

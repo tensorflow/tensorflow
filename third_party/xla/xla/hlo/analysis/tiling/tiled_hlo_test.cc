@@ -2966,5 +2966,135 @@ TEST_F(TileAnalysisTestBase, NestedReduceWindowProducesMultipleWindowDims) {
          upper bounds [64, 32]
   )"));
 }
+
+TEST_F(TileAnalysisTestBase,
+       SimplifiedScatterCreatesRegionForAllThreeOperands) {
+  ASSERT_OK_AND_ASSIGN(const TiledHloComputation tiled,
+                       ParseAndTile(R"hlo(
+    HloModule m
+    add_fn {
+      lhs = f32[] parameter(0)
+      rhs = f32[] parameter(1)
+      ROOT sum = f32[] add(lhs, rhs)
+    }
+    f {
+      operand = f32[200,64] parameter(0)
+      indices = s32[16,1] parameter(1)
+      updates = f32[16,1,64] parameter(2)
+      ROOT s = f32[200,64] scatter(operand, indices, updates),
+        update_window_dims={1,2}, inserted_window_dims={},
+        scatter_dims_to_operand_dims={0}, index_vector_dim=1, to_apply=add_fn
+    }
+    ENTRY e {
+      arg0 = f32[200,64] parameter(0)
+      arg1 = s32[16,1] parameter(1)
+      arg2 = f32[16,1,64] parameter(2)
+      ROOT fusion = f32[200,64] fusion(arg0, arg1, arg2), kind=kCustom, calls=f
+    })hlo",
+                                    {4, 1, 32}));
+  EXPECT_THAT(RunFileCheck(tiled.ToString(), R"(
+    CHECK:      Tiled HLO:
+    CHECK-NEXT:   s.tile_0 = scatter(arg0.tile_0, arg1.tile_0, arg2.tile_0) offsets [rt_0, tid_2 * 32] sizes [1, 32] strides [1, 1] upper bounds [rt_0 + 1, 64]
+    CHECK-NEXT:   region #0 {
+    CHECK-NEXT:     arg0.tile_0 = parameter(0) offsets [rt_0, tid_2 * 32] sizes [1, 32] strides [1, 1] upper bounds [rt_0 + 1, 64]
+    CHECK-NEXT:     arg1.tile_0 = parameter(1) offsets [tid_0 * 4, 0] sizes [4, 1] strides [1, 1] upper bounds [16, 1]
+    CHECK-NEXT:     arg2.tile_0 = parameter(2) offsets [tid_0 * 4, 0, tid_2 * 32] sizes [4, 1, 32] strides [1, 1, 1] upper bounds [16, 1, 64]
+    CHECK-NEXT:   }
+    CHECK-NOT:    region #1
+  )"),
+              IsOkAndHolds(true));
+}
+
+TEST_F(TileAnalysisTestBase, VariadicScatterCreatesRegionForAllOperands) {
+  ASSERT_OK_AND_ASSIGN(const TiledHloComputation tiled,
+                       ParseAndTile(R"hlo(
+    HloModule m
+    add_pair {
+      a0 = f32[] parameter(0)
+      a1 = s32[] parameter(1)
+      b0 = f32[] parameter(2)
+      b1 = s32[] parameter(3)
+      sum0 = f32[] add(a0, b0)
+      sum1 = s32[] add(a1, b1)
+      ROOT pair = (f32[], s32[]) tuple(sum0, sum1)
+    }
+    f {
+      op0 = f32[200,64] parameter(0)
+      op1 = s32[200,64] parameter(1)
+      indices = s32[16,1] parameter(2)
+      upd0 = f32[16,1,64] parameter(3)
+      upd1 = s32[16,1,64] parameter(4)
+      ROOT s = (f32[200,64], s32[200,64]) scatter(
+          op0, op1, indices, upd0, upd1),
+        update_window_dims={1,2}, inserted_window_dims={},
+        scatter_dims_to_operand_dims={0}, index_vector_dim=1, to_apply=add_pair
+    }
+    ENTRY e {
+      arg0 = f32[200,64] parameter(0)
+      arg1 = s32[200,64] parameter(1)
+      arg2 = s32[16,1] parameter(2)
+      arg3 = f32[16,1,64] parameter(3)
+      arg4 = s32[16,1,64] parameter(4)
+      ROOT fusion = (f32[200,64], s32[200,64]) fusion(
+          arg0, arg1, arg2, arg3, arg4), kind=kCustom, calls=f
+    })hlo",
+                                    {4, 1, 32}));
+  EXPECT_THAT(RunFileCheck(tiled.ToString(), R"(
+    CHECK:      Tiled HLO:
+    CHECK-NEXT:   s.tile_0 = scatter(arg0.tile_0, arg1.tile_0, arg2.tile_0, arg3.tile_0, arg4.tile_0)
+    CHECK-NEXT:     #0 offsets [rt_0, tid_2 * 32] sizes [1, 32] strides [1, 1] upper bounds [rt_0 + 1, 64]
+    CHECK-NEXT:     #1 offsets [rt_0, tid_2 * 32] sizes [1, 32] strides [1, 1] upper bounds [rt_0 + 1, 64]
+    CHECK-NEXT:   region #0 {
+    CHECK-NEXT:     arg0.tile_0 = parameter(0) offsets [rt_0, tid_2 * 32] sizes [1, 32] strides [1, 1] upper bounds [rt_0 + 1, 64]
+    CHECK-NEXT:     arg1.tile_0 = parameter(1) offsets [rt_0, tid_2 * 32] sizes [1, 32] strides [1, 1] upper bounds [rt_0 + 1, 64]
+    CHECK-NEXT:     arg2.tile_0 = parameter(2) offsets [tid_0 * 4, 0] sizes [4, 1] strides [1, 1] upper bounds [16, 1]
+    CHECK-NEXT:     arg3.tile_0 = parameter(3) offsets [tid_0 * 4, 0, tid_2 * 32] sizes [4, 1, 32] strides [1, 1, 1] upper bounds [16, 1, 64]
+    CHECK-NEXT:     arg4.tile_0 = parameter(4) offsets [tid_0 * 4, 0, tid_2 * 32] sizes [4, 1, 32] strides [1, 1, 1] upper bounds [16, 1, 64]
+    CHECK-NEXT:   }
+    CHECK-NOT:    region #1
+  )"),
+              IsOkAndHolds(true));
+  EXPECT_THAT(tiled.roots()[0]->runtime_variables(),
+              ElementsAre(tiled.roots()[0]->operand(2)));
+}
+
+TEST_F(TileAnalysisTestBase, ScatterKeepsOperandProducerInsideRegion) {
+  ASSERT_OK_AND_ASSIGN(const TiledHloComputation tiled,
+                       ParseAndTile(R"hlo(
+    HloModule m
+    add_fn {
+      lhs = f32[] parameter(0)
+      rhs = f32[] parameter(1)
+      ROOT sum = f32[] add(lhs, rhs)
+    }
+    f {
+      p0 = f32[200,64] parameter(0)
+      operand = f32[200,64] negate(p0)
+      indices = s32[16,1] parameter(1)
+      updates = f32[16,1,64] parameter(2)
+      ROOT s = f32[200,64] scatter(operand, indices, updates),
+        update_window_dims={1,2}, inserted_window_dims={},
+        scatter_dims_to_operand_dims={0}, index_vector_dim=1, to_apply=add_fn
+    }
+    ENTRY e {
+      arg0 = f32[200,64] parameter(0)
+      arg1 = s32[16,1] parameter(1)
+      arg2 = f32[16,1,64] parameter(2)
+      ROOT fusion = f32[200,64] fusion(arg0, arg1, arg2), kind=kCustom, calls=f
+    })hlo",
+                                    {4, 1, 32}));
+  EXPECT_THAT(RunFileCheck(tiled.ToString(), R"(
+    CHECK:      Tiled HLO:
+    CHECK-NEXT:   s.tile_0 = scatter(operand.tile_0, arg1.tile_0, arg2.tile_0)
+    CHECK-NEXT:   region #0 {
+    CHECK-NEXT:     arg0.tile_0 = parameter(0) offsets [rt_0, tid_2 * 32] sizes [1, 32] strides [1, 1] upper bounds [rt_0 + 1, 64]
+    CHECK-NEXT:     operand.tile_0 = negate(arg0.tile_0) offsets [rt_0, tid_2 * 32] sizes [1, 32] strides [1, 1] upper bounds [rt_0 + 1, 64]
+    CHECK-NEXT:     arg1.tile_0 = parameter(1) offsets [tid_0 * 4, 0] sizes [4, 1] strides [1, 1] upper bounds [16, 1]
+    CHECK-NEXT:     arg2.tile_0 = parameter(2) offsets [tid_0 * 4, 0, tid_2 * 32] sizes [4, 1, 32] strides [1, 1, 1] upper bounds [16, 1, 64]
+    CHECK-NEXT:   }
+    CHECK-NOT:    region #1
+  )"),
+              IsOkAndHolds(true));
+}
 }  // namespace
 }  // namespace xla

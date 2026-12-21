@@ -2385,5 +2385,208 @@ TEST_F(TilingSpaceTest, MultiTileRTVarsClone) {
   EXPECT_TRUE((*cloned_rt1)->is_index_tensor());
   EXPECT_EQ((*cloned_rt1)->index_vector_slice->index, 1);
 }
+
+TEST_F(TilingSpaceTest, ScatterUsesSequentialBatchDimAndParallelWindowDims) {
+  ASSERT_OK_AND_ASSIGN(auto tiling_space, CreateTilingSpace(R"hlo(
+    HloModule m
+    add_fn {
+      lhs = f32[] parameter(0)
+      rhs = f32[] parameter(1)
+      ROOT sum = f32[] add(lhs, rhs)
+    }
+    ENTRY e {
+      operand = f32[200,64] parameter(0)
+      indices = s32[16,1] parameter(1)
+      updates = f32[16,1,64] parameter(2)
+      ROOT scatter = f32[200,64] scatter(operand, indices, updates),
+        update_window_dims={1,2}, inserted_window_dims={},
+        scatter_dims_to_operand_dims={0}, index_vector_dim=1, to_apply=add_fn
+    }
+  )hlo"));
+  EXPECT_THAT(RunFileCheck(tiling_space->ToString(), R"(
+    CHECK:      Dimensions:
+    CHECK-NEXT:   0 type: sequential size: 16 dim ID:0
+    CHECK-NEXT:   1 type: parallel size: 1 dim ID:1
+    CHECK-NEXT:   2 type: parallel size: 64 dim ID:2
+    CHECK-NEXT: Runtime variables:
+    CHECK-NEXT:   0 bounds: [0, 199] hlo: %indices = s32[16,1]{1,0} parameter(1)
+    CHECK-NEXT: Root tiles:
+    CHECK-NEXT:   0 root tile:  offsets [rt_0 + tid_1 * ts_1, tid_2 * ts_2] sizes [ts_1, ts_2] strides [1, 1] upper bounds [rt_0 + 1, 64]
+    CHECK-NOT:    1 root tile:
+  )"),
+              IsOkAndHolds(true));
+  EXPECT_TRUE(tiling_space->rt_vars()[0].is_index_tensor());
+}
+
+TEST_F(TilingSpaceTest, ScatterWithMultipleIndexDims) {
+  HloInstruction* root = ParseAndGetRoot(R"hlo(
+    HloModule m
+    add_fn {
+      lhs = f32[] parameter(0)
+      rhs = f32[] parameter(1)
+      ROOT sum = f32[] add(lhs, rhs)
+    }
+    ENTRY e {
+      operand = f32[200,100,64] parameter(0)
+      indices = s32[16,2] parameter(1)
+      updates = f32[16,1,1,64] parameter(2)
+      ROOT scatter = f32[200,100,64] scatter(operand, indices, updates),
+        update_window_dims={1,2,3}, inserted_window_dims={},
+        scatter_dims_to_operand_dims={0,1}, index_vector_dim=1, to_apply=add_fn
+    }
+  )hlo");
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
+  ASSERT_OK_AND_ASSIGN(auto tiling_space,
+                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  EXPECT_THAT(RunFileCheck(tiling_space->ToString(), R"(
+    CHECK:      Dimensions:
+    CHECK-NEXT:   0 type: sequential size: 16 dim ID:0
+    CHECK-NEXT:   1 type: parallel size: 1 dim ID:1
+    CHECK-NEXT:   2 type: parallel size: 1 dim ID:2
+    CHECK-NEXT:   3 type: parallel size: 64 dim ID:3
+    CHECK-NEXT: Runtime variables:
+    CHECK-NEXT:   0 bounds: [0, 199] hlo: %indices = s32[16,2]{1,0} parameter(1)
+    CHECK-NEXT:   1 bounds: [0, 99] hlo: %indices = s32[16,2]{1,0} parameter(1)
+    CHECK-NEXT: Root tiles:
+    CHECK-NEXT:   0 root tile:  offsets [rt_0 + tid_1 * ts_1, rt_1 + tid_2 * ts_2, tid_3 * ts_3] sizes [ts_1, ts_2, ts_3] strides [1, 1, 1] upper bounds [rt_0 + 1, rt_1 + 1, 64]
+    CHECK-NOT:    1 root tile:
+  )"),
+              IsOkAndHolds(true));
+  auto rt_vars = tiling_space->GetRTVarInfos(*root, /*operand_id=*/1);
+  ASSERT_EQ(rt_vars.size(), 2);
+  EXPECT_TRUE(rt_vars[0]->is_index_tensor());
+  EXPECT_EQ(rt_vars[0]->index_vector_slice->index, 0);
+  EXPECT_TRUE(rt_vars[1]->is_index_tensor());
+  EXPECT_EQ(rt_vars[1]->index_vector_slice->index, 1);
+}
+
+TEST_F(TilingSpaceTest, ScatterWithEmptyScatterDimsIsRejected) {
+  EXPECT_THAT(CreateTilingSpace(R"hlo(
+    HloModule m
+    add_fn {
+      lhs = f32[] parameter(0)
+      rhs = f32[] parameter(1)
+      ROOT sum = f32[] add(lhs, rhs)
+    }
+    ENTRY e {
+      operand = f32[32] parameter(0)
+      indices = s32[2008,0] parameter(1)
+      updates = f32[2008,32] parameter(2)
+      ROOT scatter = f32[32] scatter(operand, indices, updates),
+        update_window_dims={1}, inserted_window_dims={},
+        scatter_dims_to_operand_dims={}, index_vector_dim=1, to_apply=add_fn
+    }
+  )hlo"),
+              StatusIs(absl::StatusCode::kUnimplemented,
+                       HasSubstr("empty scatter_dims_to_operand_dims")));
+}
+
+TEST_F(TilingSpaceTest,
+       VariadicScatterUsesSequentialBatchDimAndParallelWindowDims) {
+  HloInstruction* root = ParseAndGetRoot(R"hlo(
+    HloModule m
+    add_pair {
+      a0 = f32[] parameter(0)
+      a1 = s32[] parameter(1)
+      b0 = f32[] parameter(2)
+      b1 = s32[] parameter(3)
+      sum0 = f32[] add(a0, b0)
+      sum1 = s32[] add(a1, b1)
+      ROOT pair = (f32[], s32[]) tuple(sum0, sum1)
+    }
+    ENTRY e {
+      op0 = f32[200,64] parameter(0)
+      op1 = s32[200,64] parameter(1)
+      indices = s32[16,1] parameter(2)
+      upd0 = f32[16,1,64] parameter(3)
+      upd1 = s32[16,1,64] parameter(4)
+      ROOT scatter = (f32[200,64], s32[200,64]) scatter(
+          op0, op1, indices, upd0, upd1),
+        update_window_dims={1,2}, inserted_window_dims={},
+        scatter_dims_to_operand_dims={0}, index_vector_dim=1, to_apply=add_pair
+    }
+  )hlo");
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
+  ASSERT_OK_AND_ASSIGN(auto tiling_space,
+                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  EXPECT_THAT(RunFileCheck(tiling_space->ToString(), R"(
+    CHECK:      Dimensions:
+    CHECK-NEXT:   0 type: sequential size: 16 dim ID:0
+    CHECK-NEXT:   1 type: parallel size: 1 dim ID:1
+    CHECK-NEXT:   2 type: parallel size: 64 dim ID:2
+    CHECK-NEXT: Runtime variables:
+    CHECK-NEXT:   0 bounds: [0, 199] hlo: %indices = s32[16,1]{1,0} parameter(2)
+    CHECK-NEXT: Root tiles:
+    CHECK-NEXT:   0 root tile:  offsets [rt_0 + tid_1 * ts_1, tid_2 * ts_2] sizes [ts_1, ts_2] strides [1, 1] upper bounds [rt_0 + 1, 64]
+    CHECK-NEXT:   1 root tile:  offsets [rt_0 + tid_1 * ts_1, tid_2 * ts_2] sizes [ts_1, ts_2] strides [1, 1] upper bounds [rt_0 + 1, 64]
+    CHECK-NOT:    2 root tile:
+  )"),
+              IsOkAndHolds(true));
+  EXPECT_EQ(tiling_space->GetRTVarInfos(*root, /*operand_id=*/2).size(), 1);
+  EXPECT_TRUE(tiling_space->rt_vars()[0].is_index_tensor());
+}
+
+TEST_F(TilingSpaceTest, ScatterClonePreservesRtOffsetAndUpperBound) {
+  ASSERT_OK_AND_ASSIGN(auto tiling_space, CreateTilingSpace(R"hlo(
+    HloModule m
+    add_fn {
+      lhs = f32[] parameter(0)
+      rhs = f32[] parameter(1)
+      ROOT sum = f32[] add(lhs, rhs)
+    }
+    ENTRY e {
+      operand = f32[200,64] parameter(0)
+      indices = s32[16,1] parameter(1)
+      updates = f32[16,1,64] parameter(2)
+      ROOT scatter = f32[200,64] scatter(operand, indices, updates),
+        update_window_dims={1,2}, inserted_window_dims={},
+        scatter_dims_to_operand_dims={0}, index_vector_dim=1, to_apply=add_fn
+    }
+  )hlo"));
+  mlir::MLIRContext target_context;
+  std::unique_ptr<TilingSpace> cloned = tiling_space->Clone(&target_context);
+  EXPECT_THAT(RunFileCheck(cloned->ToString(), R"(
+    CHECK:      Root tiles:
+    CHECK-NEXT:   0 root tile:  offsets [rt_0 + tid_1 * ts_1, tid_2 * ts_2] sizes [ts_1, ts_2] strides [1, 1] upper bounds [rt_0 + 1, 64]
+    CHECK-NOT:    1 root tile:
+  )"),
+              IsOkAndHolds(true));
+  EXPECT_EQ(cloned->tiled_roots()[0].dim_tiles()[0].offset.GetContext(),
+            &target_context);
+  EXPECT_EQ(cloned->tiled_roots()[0].dim_tiles()[0].upper_bound.GetContext(),
+            &target_context);
+}
+
+TEST_F(TilingSpaceTest, NonRootScatterIsRejected) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"hlo(
+    HloModule m
+    add_fn {
+      lhs = f32[] parameter(0)
+      rhs = f32[] parameter(1)
+      ROOT sum = f32[] add(lhs, rhs)
+    }
+    f {
+      operand = f32[200,64] parameter(0)
+      indices = s32[16,1] parameter(1)
+      updates = f32[16,1,64] parameter(2)
+      s = f32[200,64] scatter(operand, indices, updates),
+        update_window_dims={1,2}, inserted_window_dims={},
+        scatter_dims_to_operand_dims={0}, index_vector_dim=1, to_apply=add_fn
+      ROOT neg = f32[200,64] negate(s)
+    }
+    ENTRY e {
+      arg0 = f32[200,64] parameter(0)
+      arg1 = s32[16,1] parameter(1)
+      arg2 = f32[16,1,64] parameter(2)
+      ROOT fusion = f32[200,64] fusion(arg0, arg1, arg2), kind=kCustom, calls=f
+    }
+  )hlo"));
+  const HloInstruction* fusion =
+      module->entry_computation()->root_instruction();
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
+  EXPECT_THAT(TilingSpace::Create(*fusion_adaptor, &mlir_context_),
+              StatusIs(absl::StatusCode::kUnimplemented,
+                       HasSubstr("sole fusion root")));
+}
 }  // namespace
 }  // namespace xla
