@@ -1641,6 +1641,138 @@ TEST_F(TilePropagationTest, CanNotPropagateToInputsOfPadOpWithInteriorPadding) {
               StatusIs(absl::StatusCode::kUnimplemented));
 }
 
+TEST_F(TilePropagationTest,
+       CanPropagateToInputsOfPadOpWithNegativeEdgePadding) {
+  HloInstruction* root = ParseAndGetRoot(R"(
+    HloModule m
+    ENTRY e {
+      p0 = f32[10,10] parameter(0)
+      p1 = f32[] parameter(1)
+      ROOT pad = f32[8,7] pad(p0, p1), padding=-2_0x1_-4
+    }
+  )");
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
+                          &mlir_context_));
+  EXPECT_THAT(PropagateTileToInput(
+                  *tiling_space, *root,
+                  GetTestTile(*tiling_space, root->shape().dimensions()),
+                  /*output_index=*/0),
+              IsOkAndHolds(MatchToString(R"(
+    0) (tid_0, tid_1)
+      -> offsets [tid_0 * ts_0 + 2, tid_1 * ts_1 - 1]
+         sizes [ts_0, ts_1]
+         strides [1, 2]
+         upper bounds [10, 6]
+    1) (tid_0, tid_1)
+      -> offsets [] sizes [] strides [] upper bounds []
+  )")));
+}
+
+TEST_F(TilePropagationTest,
+       PadOpWithNegativeHighPaddingClampsSymbolicUpperBound) {
+  HloInstruction* root = ParseAndGetRoot(R"(
+    HloModule m
+    ENTRY e {
+      p0 = f32[10] parameter(0)
+      p1 = f32[] parameter(1)
+      ROOT pad = f32[7] pad(p0, p1), padding=1_-4
+    }
+  )");
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
+                          &mlir_context_));
+  OpTile output_tile = GetTestTile(*tiling_space, root->shape().dimensions());
+  SmallVector<DimTile> dim_tiles(output_tile.dim_tiles().begin(),
+                                 output_tile.dim_tiles().end());
+  dim_tiles[0].upper_bound = CreateDimExpr(0, &mlir_context_) * 10;
+  OpTile symbolic_ub_tile = output_tile.CloneWithNewDims(std::move(dim_tiles));
+
+  EXPECT_THAT(PropagateTileToInput(*tiling_space, *root, symbolic_ub_tile,
+                                   /*output_index=*/0),
+              IsOkAndHolds(MatchToString(R"(
+    0) (tid_0)
+      -> offsets [tid_0 * ts_0 - 1]
+         sizes [ts_0]
+         strides [1]
+         upper bounds [max(min(tid_0 * 10 - 1, 6), 0)]
+    1) (tid_0)
+      -> offsets [] sizes [] strides [] upper bounds []
+  )")));
+}
+
+TEST_F(TilePropagationTest, PadOpPreservesTighterConsumerUpperBound) {
+  HloInstruction* root = ParseAndGetRoot(R"(
+    HloModule m
+    ENTRY e {
+      p0 = f32[10,10] parameter(0)
+      p1 = f32[] parameter(1)
+      ROOT pad = f32[16,14] pad(p0, p1), padding=4_2x4_0
+    }
+  )");
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
+                          &mlir_context_));
+  OpTile output_tile = GetTestTile(*tiling_space, root->shape().dimensions());
+  SmallVector<DimTile> dim_tiles(output_tile.dim_tiles().begin(),
+                                 output_tile.dim_tiles().end());
+  // Dim 0: upper bound 8 - low_pad 4 = 4 (< operand_dim 10).
+  dim_tiles[0].upper_bound = CreateSymbolicConstant(8, &mlir_context_);
+  // Dim 1: upper bound 2 - low_pad 4 = -2 -> clamped to 0.
+  dim_tiles[1].upper_bound = CreateSymbolicConstant(2, &mlir_context_);
+  OpTile tighter_tile = output_tile.CloneWithNewDims(std::move(dim_tiles));
+
+  EXPECT_THAT(PropagateTileToInput(*tiling_space, *root, tighter_tile,
+                                   /*output_index=*/0),
+              IsOkAndHolds(MatchToString(R"(
+    0) (tid_0, tid_1)
+      -> offsets [tid_0 * ts_0 - 4, tid_1 * ts_1 - 4]
+         sizes [ts_0, ts_1]
+         strides [1, 2]
+         upper bounds [4, 0]
+    1) (tid_0, tid_1)
+      -> offsets [] sizes [] strides [] upper bounds []
+  )")));
+}
+
+TEST_F(TilePropagationTest, PadOpCanonicalizesChainedOffsets) {
+  HloInstruction* fusion = ParseAndGetRoot(R"(
+    HloModule m
+    f {
+      p0 = f32[8] parameter(0)
+      c0 = f32[] constant(0)
+      pad1 = f32[10] pad(p0, c0), padding=2_0
+      ROOT pad2 = f32[13] pad(pad1, c0), padding=3_0
+    }
+    ENTRY e {
+      p0 = f32[8] parameter(0)
+      ROOT fusion = f32[13] fusion(p0), kind=kCustom, calls=f
+    }
+  )");
+  const HloComputation* fused = fusion->fused_instructions_computation();
+  const HloInstruction* pad2 = fused->root_instruction();
+  const HloInstruction* pad1 = pad2->operand(0);
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
+                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(Tiles pad2_operands,
+                       PropagateTileToInput(*tiling_space, *pad2,
+                                            tiling_space->tiled_roots()[0], 0));
+  EXPECT_THAT(PropagateTileToInput(*tiling_space, *pad1, pad2_operands[0], 0),
+              IsOkAndHolds(MatchToString(R"(
+    0) (tid_0)
+      -> offsets [tid_0 * ts_0 - 5]
+         sizes [ts_0]
+         strides [1]
+         upper bounds [8]
+    1) (tid_0)
+      -> offsets [] sizes [] strides [] upper bounds []
+  )")));
+}
+
 TEST_F(TilePropagationTest, CanPropagateToInputsOfTransposeOp) {
   HloInstruction* root = ParseAndGetRoot(R"(
     HloModule m
@@ -4453,6 +4585,70 @@ TEST_F(TilePropagationTest,
       PropagateTileToInput(*tiling_space, *rev, cat_operands[0], 0));
   EXPECT_OK(PropagateTileToInput(*tiling_space, *reshape, rev_operands[0], 0));
 }
+
+struct CollectiveNegativeOffsetCase {
+  std::string name;
+  absl::string_view hlo;
+};
+
+class CollectivesRejectNegativeOffsetTest
+    : public TilePropagationTest,
+      public ::testing::WithParamInterface<CollectiveNegativeOffsetCase> {};
+
+TEST_P(CollectivesRejectNegativeOffsetTest, RejectsNegativeOffset) {
+  HloInstruction* root = ParseAndGetRoot(GetParam().hlo);
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
+                          &mlir_context_));
+  ASSERT_OK(tiling_space->AssignTileSizes({4}));
+  OpTile output_tile = tiling_space->tiled_roots()[0];
+  SmallVector<DimTile> dim_tiles(output_tile.dim_tiles().begin(),
+                                 output_tile.dim_tiles().end());
+  dim_tiles[0].offset = (dim_tiles[0].offset - 4).Canonicalize();
+  OpTile negative_tile = output_tile.CloneWithNewDims(std::move(dim_tiles));
+  EXPECT_THAT(PropagateTileToInput(*tiling_space, *root, negative_tile, 0),
+              StatusIs(absl::StatusCode::kUnimplemented,
+                       HasSubstr("Negative output tile offset")));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    Collectives, CollectivesRejectNegativeOffsetTest,
+    ::testing::Values(CollectiveNegativeOffsetCase{"AllGather",
+                                                   R"(
+              HloModule m
+              ENTRY e {
+                p0 = f32[8] parameter(0)
+                ROOT ag = f32[16] all-gather(p0), dimensions={0},
+                    replica_groups={{0,1}}
+              }
+            )"},
+                      CollectiveNegativeOffsetCase{"AllToAll",
+                                                   R"(
+              HloModule m
+              ENTRY e {
+                p0 = f32[16] parameter(0)
+                ROOT a2a = f32[16] all-to-all(p0), dimensions={0},
+                    replica_groups={{0,1}}
+              }
+            )"},
+                      CollectiveNegativeOffsetCase{"ReduceScatter",
+                                                   R"(
+              HloModule m
+              add {
+                a = f32[] parameter(0)
+                b = f32[] parameter(1)
+                ROOT sum = f32[] add(a, b)
+              }
+              ENTRY e {
+                p0 = f32[16] parameter(0)
+                ROOT rs = f32[8] reduce-scatter(p0), dimensions={0},
+                    replica_groups={{0,1}}, to_apply=add
+              }
+            )"}),
+    [](const ::testing::TestParamInfo<CollectiveNegativeOffsetCase>& info) {
+      return info.param.name;
+    });
 
 }  // namespace
 }  // namespace xla
