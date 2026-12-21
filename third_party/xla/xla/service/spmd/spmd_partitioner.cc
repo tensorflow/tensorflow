@@ -3379,25 +3379,21 @@ absl::Status SpmdPartitioningVisitor::HandleConcatenate(HloInstruction* hlo) {
                                               {hlo->concatenate_dimension()});
 }
 
-absl::StatusOr<std::pair<HloInstruction*, PartitionedHlo>> HandleSliceHelper(
+absl::StatusOr<std::optional<PartitionedHlo>> HandleSliceHelper(
     const Shape& shape, absl::Span<const int64_t> slice_starts,
     absl::Span<const int64_t> slice_limits,
     absl::Span<const int64_t> slice_strides, const HloSharding& result_sharding,
     const PartitionedHlo& poperand, const HloSharding& sharding,
     SpmdBuilder* b) {
   if (sharding.IsReplicatedOrSingleDevice()) {
-    // As the return type is a StatusOr<pair>, the pair type is not
-    // autodeduced without the explicit pair
-    return std::pair<HloInstruction*, PartitionedHlo>(
-        nullptr, PartitionedHlo(nullptr, shape, poperand.state()));
+    return std::nullopt;
   }
 
   auto reshard_operand =
       ReshardDataForSlicing(slice_strides, slice_starts, slice_limits,
                             poperand.Reshard(sharding), sharding, b);
   if (!reshard_operand.has_value()) {
-    return std::pair<HloInstruction*, PartitionedHlo>(
-        nullptr, PartitionedHlo(nullptr, shape, poperand.state()));
+    return std::nullopt;
   }
   TF_RET_CHECK(!reshard_operand->dynamic_slice_index_on_output.has_value());
 
@@ -3406,31 +3402,39 @@ absl::StatusOr<std::pair<HloInstruction*, PartitionedHlo>> HandleSliceHelper(
   final_operand->set_sharding(sharding);
 
   CHECK_NE(reshard_operand->sharded_input, nullptr);
-  return std::pair(reshard_operand->sharded_input,
-                   PartitionedHlo(final_operand, shape, poperand.state())
-                       .Reshard(result_sharding));
+  if (final_operand != reshard_operand->sharded_input) {
+    return PartitionedHlo(final_operand, shape, poperand.state())
+        .Reshard(result_sharding);
+  }
+  // Use a temporary reshard cache so resharding does not reuse or overwrite
+  // entries for `reshard_operand->sharded_input`, which may have a different
+  // base shape.
+  PartitionedHlo::ReshardCache tmp_cache;
+  PartitionedHlo::PartitioningState slice_state = poperand.state();
+  slice_state.reshard_cache = &tmp_cache;
+  PartitionedHlo resharded = PartitionedHlo(final_operand, shape, slice_state)
+                                 .Reshard(result_sharding);
+  resharded.set_state(poperand.state());
+  if (resharded.hlo() == reshard_operand->sharded_input) {
+    // Create a copy so that subsequent reshards will not share the resharding
+    // cache with `reshard_operand->sharded_input`.
+    HloInstruction* copy = b->AddInstruction(HloInstruction::CreateUnary(
+        resharded.hlo()->shape(), HloOpcode::kCopy, resharded.hlo()));
+    copy->set_sharding(resharded.sharding());
+    return PartitionedHlo(copy, shape, poperand.state());
+  }
+  return resharded;
 }
 
 absl::StatusOr<HloInstruction*> HandleSliceHelper(
     HloInstruction* hlo, const PartitionedHlo& poperand,
     const HloSharding& sharding, SpmdBuilder* b) {
-  ABSL_ASSIGN_OR_RETURN(auto final_partitioned_hlo_pair,
+  ABSL_ASSIGN_OR_RETURN(std::optional<PartitionedHlo> final_partitioned_hlo,
                    HandleSliceHelper(hlo->shape(), hlo->slice_starts(),
                                      hlo->slice_limits(), hlo->slice_strides(),
                                      hlo->sharding(), poperand, sharding, b));
-
-  auto reshard_operand_sharded_input = final_partitioned_hlo_pair.first;
-  auto final_operand = final_partitioned_hlo_pair.second.hlo();
-  if (!reshard_operand_sharded_input) {
-    return nullptr;
-  }
-
-  if (final_operand != reshard_operand_sharded_input) {
-    return final_operand;
-  }
-  // Create a copy so that it will not share the resharding cache.
-  return b->AddInstruction(HloInstruction::CreateUnary(
-      final_operand->shape(), HloOpcode::kCopy, final_operand));
+  return final_partitioned_hlo.has_value() ? final_partitioned_hlo->hlo()
+                                           : nullptr;
 }
 
 absl::Status SpmdPartitioningVisitor::HandleSlice(HloInstruction* hlo) {
@@ -5823,21 +5827,20 @@ absl::StatusOr<PartitionedHlo> SliceUpdatePieceSource(
   ABSL_ASSIGN_OR_RETURN(Shape new_shape, ShapeInference::InferSliceShape(
                                         source_shape, slice_starts,
                                         slice_limits, slice_strides));
-  std::pair<HloInstruction*, PartitionedHlo> final_operand{nullptr,
-                                                           replacement};
+  std::optional<PartitionedHlo> final_operand;
   if (operand_sharding.NumTiles() > result_sharding.NumTiles()) {
     ABSL_ASSIGN_OR_RETURN(
         final_operand,
         HandleSliceHelper(new_shape, slice_starts, slice_limits, slice_strides,
                           result_sharding, replacement, operand_sharding, b));
   }
-  if (final_operand.first == nullptr) {
+  if (!final_operand.has_value()) {
     ABSL_ASSIGN_OR_RETURN(
         final_operand,
         HandleSliceHelper(new_shape, slice_starts, slice_limits, slice_strides,
                           result_sharding, replacement, result_sharding, b));
   }
-  if (final_operand.first == nullptr) {
+  if (!final_operand.has_value()) {
     HloInstruction* sliced = b->AddInstruction(
         HloInstruction::CreateSlice(new_shape, replacement.Replicate().hlo(),
                                     slice_starts, slice_limits, slice_strides));
@@ -5845,7 +5848,7 @@ absl::StatusOr<PartitionedHlo> SliceUpdatePieceSource(
     return PartitionedHlo(sliced, new_shape, replacement.state())
         .Reshard(result_sharding);
   }
-  return final_operand.second;
+  return *final_operand;
 }
 
 // Builds the ops that compute a narrow dynamic-update-slice update on the
@@ -6111,7 +6114,7 @@ class NarrowBoundaryLocalizer {
                           std::vector<int64_t>(rank, 1), local_sharding_,
                           AsPartitioned(window, pre_halo_shape),
                           local_sharding_, visitor_.builder()));
-    return sliced.first == nullptr ? nullptr : sliced.second.hlo();
+    return sliced.has_value() ? sliced->hlo() : nullptr;
   }
 
   absl::StatusOr<HloInstruction*> LocalizeNode(const HloInstruction* node,

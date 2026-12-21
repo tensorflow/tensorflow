@@ -2777,6 +2777,10 @@ EmitTiledHloInstructionImpl(EmitterContext& emitter_ctx,
     return emitter_ctx.TiledHloToTensorValue(*tiled_hlo.operand(0),
                                              hlo->tuple_index());
   }
+  if (!tiled_hlo.hlo_regions().empty()) {
+    return absl::UnimplementedError(absl::StrCat(
+        "Unsupported operation with nested regions ", hlo->ToString()));
+  }
   std::vector<Value> operands;
   operands.reserve(hlo->operands().size());
   for (const TiledHloInstruction* operand : tiled_hlo.operands()) {

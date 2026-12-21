@@ -13,9 +13,9 @@ To update to a new commit:
 
 load("//third_party:repo.bzl", "tf_http_archive", "tf_mirror_urls")
 
-# Vendored from mori tag: xla-pin-20261126
-_MORI_COMMIT = "92f6bfeeb03dd28f62685a25fed4e298da332267"
-_MORI_SHA256 = "c0085a7c93449a2c113b2c80b4d8ffc18ab4f284c2d00b32d8c24e6c3f682e48"
+# Vendored from mori tag: xla-pin-20261221
+_MORI_COMMIT = "2616cf0521a483a50fd305c36e9037a6f8a7f018"
+_MORI_SHA256 = "90c87a9f601ef527bb9a16fb20223e9c5ec4625827b14f6888f42068c5a72919"
 
 def xla_repo():
     """Registers @roc_mori, fetched from GitHub and overlaid with our BUILD files."""

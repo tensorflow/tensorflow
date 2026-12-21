@@ -377,15 +377,16 @@ bool IsScanLoopRequired(const TiledHloInstruction& tiled_hlo) {
          *dim_info.tile_size < dim_info.dimension_size;
 }
 
-// Returns the variable IDs of the sequential dimensions of `tiled_hlo` whose
-// tile does not cover the whole dimension, i.e. those iterated by a loop in the
-// emitted code.
+// Returns the variable IDs of the sequential or window dimensions of
+// `tiled_hlo` whose tile does not cover the whole dimension, i.e. those
+// iterated by a loop or window region in the emitted code.
 llvm::SmallVector<VariableID, 2> GetLoopDimIds(
     const TiledHloInstruction& tiled_hlo) {
   const TilingSpace& tiling_space = tiled_hlo.tile().tiling_space();
   llvm::SmallVector<VariableID, 2> loop_dim_ids;
   for (const TilingSpace::DimensionInfo& dim : tiling_space.dimensions()) {
-    if (dim.type == TilingSpace::DimensionSemantics::kSequential &&
+    if ((dim.type == TilingSpace::DimensionSemantics::kSequential ||
+         dim.type == TilingSpace::DimensionSemantics::kWindowIndex) &&
         dim.hlo == tiled_hlo.hlo() &&
         (!dim.tile_size.has_value() || *dim.tile_size < dim.dimension_size)) {
       loop_dim_ids.push_back(dim.id.value());
@@ -491,6 +492,16 @@ RegionSchema GetRegionSchema(const TiledHloInstruction& tiled_hlo) {
         return RegionSchema{/*region_roots=*/{iota(0, num_inputs)},
                             /*operand_ids=*/{iota(num_inputs, num_operands)},
                             /*loop_dim_ids=*/GetLoopDimIds(tiled_hlo)};
+      }
+      break;
+    }
+    case HloOpcode::kReduceWindow: {
+      llvm::SmallVector<VariableID, 2> loop_dim_ids = GetLoopDimIds(tiled_hlo);
+      if (!loop_dim_ids.empty()) {
+        int64_t num_inputs = num_operands / 2;
+        return RegionSchema{/*region_roots=*/{iota(0, num_inputs)},
+                            /*operand_ids=*/{iota(num_inputs, num_operands)},
+                            /*loop_dim_ids=*/std::move(loop_dim_ids)};
       }
       break;
     }

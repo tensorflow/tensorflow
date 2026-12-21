@@ -71,6 +71,7 @@ cc_library(
             _IBV_SHIM_SRC,
         ],
     ) + [
+        "memory/l2_flush_code_objects.hpp",
         ":mori_ibv_shim_objs",
     ],
     # Hide the GCC 8 std::filesystem code (libstdc++fs.a and inline members):
