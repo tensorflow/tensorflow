@@ -1415,7 +1415,8 @@ class MoeExpertsDelegateKernel::Impl {
       for (size_t k = 0; k < m; ++k) {
         const float coeff = ReadMoeScale(hidden_rot_q1, q1_row + k);
         const float* tmp_blk = tmp + k * d;
-        TFLITE_XNNPACK_MOE_VECTORIZE_LOOP
+        // Let Clang auto-vectorize this elementwise loop. Forcing it can fail
+        // under ThinLTO when cold code would need runtime alias checks.
         for (size_t j = 0; j < d; ++j) {
           out_blk[j] += coeff * tmp_blk[j];
         }
