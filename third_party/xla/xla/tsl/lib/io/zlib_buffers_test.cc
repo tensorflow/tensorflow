@@ -15,6 +15,7 @@ limitations under the License.
 
 #include <zlib.h>
 
+#include "absl/strings/cord.h"
 #include "absl/strings/match.h"
 #include "xla/tsl/lib/core/status_test_util.h"
 #include "xla/tsl/lib/io/random_inputstream.h"
@@ -217,6 +218,28 @@ void WriteCompressedFile(Env* env, const std::string& fname, int input_buf_size,
   TF_ASSERT_OK(file_writer->Flush());
   TF_ASSERT_OK(file_writer->Close());
 }
+
+#if defined(TF_CORD_SUPPORT)
+TEST(ZlibInputStream, ReadNBytesCordPreservesEmbeddedNuls) {
+  Env* env = Env::Default();
+  std::string fname;
+  ASSERT_TRUE(env->LocalTempFilename(&fname));
+
+  const std::string data("abc\0def", 7);
+  const auto options = CompressionOptions::DEFAULT();
+  ASSERT_NO_FATAL_FAILURE(
+      WriteCompressedFile(env, fname, 100, 100, options, data));
+
+  std::unique_ptr<RandomAccessFile> file_reader;
+  TF_ASSERT_OK(env->NewRandomAccessFile(fname, &file_reader));
+  RandomAccessInputStream input_stream(file_reader.get());
+  ZlibInputStream in(&input_stream, 100, 100, options);
+
+  absl::Cord result;
+  TF_ASSERT_OK(in.ReadNBytes(data.size(), &result));
+  EXPECT_EQ(std::string(result), data);
+}
+#endif  // defined(TF_CORD_SUPPORT)
 
 void TestTell(CompressionOptions input_options,
               CompressionOptions output_options) {
