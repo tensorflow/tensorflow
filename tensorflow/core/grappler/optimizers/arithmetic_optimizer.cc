@@ -20,6 +20,7 @@ limitations under the License.
 #include <cstdint>
 #include <deque>
 #include <limits>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -2521,37 +2522,80 @@ class FoldConjugateIntoTranspose : public ArithmeticOptimizerStage {
   ~FoldConjugateIntoTranspose() override = default;
 
   bool IsSupported(const NodeDef* node) const override {
-    return IsConj(*node) || IsTranspose(*node) || IsConjugateTranspose(*node);
+    if (node == nullptr) return false;
+    const int expected_data_inputs = ExpectedDataInputCount(*node);
+    return expected_data_inputs > 0 &&
+           HasValidInputLayout(*node, expected_data_inputs);
   }
 
   absl::Status TrySimplify(NodeDef* node,
                            std::string* simplified_node_name) override {
-    const NodeScopeAndName matmul = ParseNodeScopeAndName(node->name());
-    const std::string optimized_node_name = OptimizedNodeName(matmul);
-    if (ctx().node_map->NodeExists(optimized_node_name))
-      return absl::OkStatus();
+    if (NodePosition(node->input(0)) != 0) return absl::OkStatus();
 
-    NodeDef* input;
+    NodeDef* input = nullptr;
     TF_RETURN_IF_ERROR(GetInputNode(node->input(0), &input));
 
-    const NodeDef* transpose_op = node->op() == "Conj" ? input : node;
-    const NodeDef* conj_op = node->op() == "Conj" ? node : input;
-
-    if ((IsTranspose(*transpose_op) || IsConjugateTranspose(*transpose_op)) &&
-        IsConj(*conj_op)) {
-      NodeDef* new_op = AddCopyNode(optimized_node_name, transpose_op);
-
-      // Flip the type of transpose op to absorb the conjugation.
-      new_op->set_op(transpose_op->op() == "Transpose" ? "ConjugateTranspose"
-                                                       : "Transpose");
-      new_op->set_input(0, input->input(0));
-      ctx().node_map->UpdateInput(new_op->name(), node->name(),
-                                  input->input(0));
-      ForwardControlDependencies(new_op, {node, input});
-      *simplified_node_name = new_op->name();
+    const bool node_is_conj = IsConj(*node);
+    if (node_is_conj == IsConj(*input) || !IsSupported(input)) {
+      return absl::OkStatus();
     }
 
+    const NodeScopeAndName scope_and_name = ParseNodeScopeAndName(node->name());
+    const std::string optimized_node_name = OptimizedNodeName(scope_and_name);
+    if (ctx().node_map->NodeExists(optimized_node_name)) {
+      return absl::OkStatus();
+    }
+
+    for (const NodeDef* consumer : ctx().node_map->GetOutputs(node->name())) {
+      for (const std::string& edge : consumer->input()) {
+        int pos = 0;
+        if (ParseNodeNameAsStringPiece(edge, &pos) == node->name() && pos > 0) {
+          return absl::OkStatus();
+        }
+      }
+    }
+
+    const NodeDef* transpose_op = node_is_conj ? input : node;
+    NodeDef* new_op = AddCopyNode(optimized_node_name, transpose_op);
+
+    // Flip the type of transpose op to absorb the conjugation.
+    new_op->set_op(IsTranspose(*transpose_op) ? "ConjugateTranspose"
+                                              : "Transpose");
+    new_op->set_input(0, input->input(0));
+    ctx().node_map->UpdateInput(new_op->name(), node->name(), input->input(0));
+    ForwardControlDependencies(new_op, {node, input});
+    *simplified_node_name = new_op->name();
+
     return absl::OkStatus();
+  }
+
+ private:
+  static int ExpectedDataInputCount(const NodeDef& node) {
+    if (IsConj(node)) return 1;
+    if (IsTranspose(node) || IsConjugateTranspose(node)) return 2;
+    return 0;
+  }
+
+  // Returns true if `node` has `expected_data_inputs` non-empty regular inputs
+  // followed only by non-empty control inputs.
+  static bool HasValidInputLayout(const NodeDef& node,
+                                  int expected_data_inputs) {
+    if (node.input_size() < expected_data_inputs) return false;
+    for (int i = 0; i < expected_data_inputs; ++i) {
+      const std::string& input_name = node.input(i);
+      if (IsControlInput(input_name) ||
+          NodeNameAsStringPiece(input_name).empty()) {
+        return false;
+      }
+    }
+    for (int i = expected_data_inputs; i < node.input_size(); ++i) {
+      const std::string& input_name = node.input(i);
+      if (!IsControlInput(input_name) ||
+          NodeNameAsStringPiece(input_name).empty()) {
+        return false;
+      }
+    }
+    return true;
   }
 };
 
