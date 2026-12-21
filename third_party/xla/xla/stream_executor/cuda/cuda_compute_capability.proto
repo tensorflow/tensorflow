@@ -31,5 +31,11 @@ message CudaComputeCapabilityProto {
     FAMILY_COMPATIBLE_FEATURES = 3;
   }
 
+  // Compilation target feature extension (for example, 'a' or 'f'). Intended
+  // for compilation targets (TargetCudaComputeCapability, such as
+  // GpuTargetConfigProto.target_compute_capability or
+  // GpuExecutableProto.gpu_compute_capability).
+  // TODO(b/592571332): Ignore this field when deserializing physical device
+  // identity (DeviceCudaComputeCapability) once the migration completes.
   FeatureExtension feature_extension = 3;
 }

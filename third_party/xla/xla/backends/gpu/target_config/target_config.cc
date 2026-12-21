@@ -32,11 +32,17 @@ limitations under the License.
 #include "google/protobuf/text_format.h"
 #include "xla/backends/gpu/target_config/embed_gpu_specs.h"
 #include "xla/status_macros.h"
+#include "xla/stream_executor/cuda/cuda_compute_capability.h"
+#include "xla/stream_executor/cuda/cuda_compute_capability.pb.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/device_description.pb.h"
 #include "xla/stream_executor/dnn.h"
+#include "xla/stream_executor/gpu_compute_capability.h"
 #include "xla/stream_executor/platform.h"
+#include "xla/stream_executor/rocm/rocm_compute_capability.h"
 #include "xla/stream_executor/semantic_version.h"
+#include "xla/stream_executor/sycl/oneapi_compute_capability.h"
+#include "xla/stream_executor/target_gpu_compute_capability.h"
 #include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/statusor.h"
 #include "xla/xla.pb.h"
@@ -177,6 +183,9 @@ absl::StatusOr<stream_executor::GpuTargetConfigProto> GetGpuTargetConfig(
 GpuTargetConfig::GpuTargetConfig(se::StreamExecutor* s)
     : device_description(
           s->GetDeviceDescription().DeviceSpecificFieldsCleared()),
+      target_compute_capability(
+          se::TargetGpuComputeCapability::DefaultForDevice(
+              device_description.gpu_compute_capability())),
       platform_name(s->GetPlatform()->Name()),
       device_description_str(s->GetDeviceDescription().name()) {}
 
@@ -194,6 +203,66 @@ absl::StatusOr<GpuTargetConfig> GpuTargetConfig::FromProto(
   GpuTargetConfig target_config;
   ABSL_ASSIGN_OR_RETURN(target_config.device_description,
                    se::DeviceDescription::FromProto(proto.gpu_device_info()));
+  if (proto.has_target_compute_capability()) {
+    ABSL_ASSIGN_OR_RETURN(target_config.target_compute_capability,
+                     se::TargetGpuComputeCapability::FromProto(
+                         proto.target_compute_capability()));
+    if (proto.gpu_device_info().compute_capability_case() ==
+        se::GpuDeviceInfoProto::COMPUTE_CAPABILITY_NOT_SET) {
+      return absl::InvalidArgumentError(
+          "GpuTargetConfigProto has target_compute_capability set, but "
+          "gpu_device_info has no compute capability set.");
+    }
+    const se::DeviceGpuComputeCapability& device_cc =
+        target_config.device_description.gpu_compute_capability();
+    if (const se::TargetCudaComputeCapability* target_cuda =
+            target_config.target_compute_capability.cuda_compute_capability()) {
+      const se::DeviceCudaComputeCapability* device_cuda =
+          device_cc.cuda_compute_capability();
+      if (device_cuda == nullptr) {
+        return absl::InvalidArgumentError(
+            "GpuTargetConfigProto has CUDA target_compute_capability but "
+            "non-CUDA gpu_device_info.");
+      }
+      if (!target_cuda->CanRunSassOn(*device_cuda)) {
+        return absl::InvalidArgumentError(absl::StrCat(
+            "Target CUDA compute capability ", target_cuda->ToString(),
+            " cannot run SASS on device CUDA compute capability ",
+            device_cuda->major, ".", device_cuda->minor, "."));
+      }
+    } else if (const se::RocmComputeCapability* target_rocm =
+                   target_config.target_compute_capability
+                       .rocm_compute_capability()) {
+      const se::RocmComputeCapability* device_rocm =
+          device_cc.rocm_compute_capability();
+      if (device_rocm == nullptr || *target_rocm != *device_rocm) {
+        return absl::InvalidArgumentError(
+            "GpuTargetConfigProto ROCm target_compute_capability does not "
+            "match gpu_device_info.");
+      }
+    } else if (const se::OneAPIComputeCapability* target_oneapi =
+                   target_config.target_compute_capability
+                       .oneapi_compute_capability()) {
+      const se::OneAPIComputeCapability* device_oneapi =
+          device_cc.oneapi_compute_capability();
+      if (device_oneapi == nullptr || *target_oneapi != *device_oneapi) {
+        return absl::InvalidArgumentError(
+            "GpuTargetConfigProto oneAPI target_compute_capability does not "
+            "match gpu_device_info.");
+      }
+    }
+  } else if (proto.gpu_device_info().has_cuda_compute_capability()) {
+    // 6-month backward-compatibility fallback for protos serialized before
+    // target_compute_capability (field 9) existed (b/592571332).
+    ABSL_ASSIGN_OR_RETURN(se::TargetCudaComputeCapability target_cuda,
+                     se::TargetCudaComputeCapability::FromProto(
+                         proto.gpu_device_info().cuda_compute_capability()));
+    target_config.target_compute_capability = target_cuda;
+  } else {
+    target_config.target_compute_capability =
+        se::TargetGpuComputeCapability::DefaultForDevice(
+            target_config.device_description.gpu_compute_capability());
+  }
   target_config.platform_name = proto.platform_name();
   target_config.device_description_str = proto.device_description_str();
   // Fall back to device_description_str for legacy protos that omit
@@ -220,6 +289,23 @@ absl::StatusOr<GpuTargetConfig> GpuTargetConfig::FromProto(
 se::GpuTargetConfigProto GpuTargetConfig::ToProto() const {
   se::GpuTargetConfigProto proto;
   *proto.mutable_gpu_device_info() = device_description.ToProto();
+  // TODO(b/592571332): Emit target_compute_capability once downstream topology
+  // tests tolerate field 9, and stop dual-writing feature_extension onto
+  // gpu_device_info.cuda_compute_capability >= 14 days after that lands.
+  if (const se::TargetCudaComputeCapability* target_cuda =
+          target_compute_capability.cuda_compute_capability();
+      target_cuda != nullptr &&
+      proto.gpu_device_info().has_cuda_compute_capability()) {
+    const se::CudaComputeCapabilityProto& device_cuda =
+        proto.gpu_device_info().cuda_compute_capability();
+    if (se::TargetCudaComputeCapability::IsValid(
+            device_cuda.major(), device_cuda.minor(),
+            target_cuda->feature_extension())) {
+      proto.mutable_gpu_device_info()
+          ->mutable_cuda_compute_capability()
+          ->set_feature_extension(target_cuda->ToProto().feature_extension());
+    }
+  }
   proto.set_platform_name(platform_name);
   se::RuntimeVersionProto runtime_version_proto;
   runtime_version_proto.set_major(

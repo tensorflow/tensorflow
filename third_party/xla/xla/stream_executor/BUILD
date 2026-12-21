@@ -52,6 +52,7 @@ tf_proto_library(
     srcs = ["device_description.proto"],
     make_default_target_header_only = True,
     deps = [
+        ":gpu_compute_capability_proto",
         "//xla:autotune_results_proto",
         "//xla/stream_executor/cuda:cuda_compute_capability_proto",
         "//xla/stream_executor/rocm:rocm_compute_capability_proto",
