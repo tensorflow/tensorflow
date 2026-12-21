@@ -40,6 +40,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/analysis/reduction_utils.h"
 #include "xla/backends/gpu/runtime/gpu_constants.h"
 #include "xla/codegen/hlo_fusion_spec.h"
+#include "xla/codegen/hlo_fusion_utils.h"
 #include "xla/codegen/ir_emission_utils.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
@@ -723,18 +724,51 @@ HloInstructionAdaptor FindNonTrivialHero(const HloInstructionAdaptor& instr) {
 
   // Try a bit harder to find a transpose or concat hero. The shared memory
   // transpose and concat emitters also work if there are elementwise ops with
-  // more than 1 operand on the path between root and the root op.
-  auto is_transpose = [](const HloInstruction& node) {
-    return GetDescriptionForTiledTransposeEmitter(node).has_value();
+  // more than 1 operand on the path between root and the root op. Search for
+  // both in a single traversal, keeping transpose precedence over concatenate.
+  std::optional<HloInstructionAdaptor> transpose_hero;
+  std::optional<HloInstructionAdaptor> concat_hero;
+  bool multiple_transposes = false;
+  bool multiple_concats = false;
+  auto record_candidate = [](std::optional<HloInstructionAdaptor>& slot,
+                             bool& multiple, HloInstructionAdaptor node) {
+    if (slot.has_value()) {
+      multiple = true;
+      slot = std::nullopt;
+    } else if (!multiple) {
+      slot = node;
+    }
   };
-  if (auto transpose = FindHero(hero, std::move(is_transpose))) {
-    return *transpose;
+  HloBfsConsumersFirstTraversal(
+      {hero}, hero.parent(), [&](HloInstructionAdaptor node) {
+        const HloInstruction& hlo = node.instruction();
+        if (GetDescriptionForTiledTransposeEmitter(hlo).has_value()) {
+          record_candidate(transpose_hero, multiple_transposes, node);
+          return (multiple_transposes && multiple_concats)
+                     ? TraversalResult::kInterrupt
+                     : TraversalResult::kSkip;
+        }
+        if (hlo.opcode() == HloOpcode::kConcatenate) {
+          record_candidate(concat_hero, multiple_concats, node);
+          return (multiple_transposes && multiple_concats)
+                     ? TraversalResult::kInterrupt
+                     : TraversalResult::kSkip;
+        }
+        if (!IsIntermediate(&hlo, /*allowed_operand_count=*/3)) {
+          return TraversalResult::kSkip;
+        }
+        return TraversalResult::kAdvance;
+      });
+  auto is_valid_hero = [](const std::optional<HloInstructionAdaptor>& cand) {
+    return cand.has_value() &&
+           !HloBfsAnyOf(cand->GetUsers(), cand->parent(), IsNonTrivialHeroUser,
+                        /*visit_operands=*/false);
+  };
+  if (is_valid_hero(transpose_hero)) {
+    return *transpose_hero;
   }
-  auto is_concatenate = [](const HloInstruction& node) {
-    return node.opcode() == HloOpcode::kConcatenate;
-  };
-  if (auto concatenate = FindHero(hero, std::move(is_concatenate))) {
-    return *concatenate;
+  if (is_valid_hero(concat_hero)) {
+    return *concat_hero;
   }
   if (hero.opcode() != HloOpcode::kReduce) {
     return instr;

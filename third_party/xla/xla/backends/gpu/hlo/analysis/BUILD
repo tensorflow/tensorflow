@@ -150,6 +150,7 @@ cc_library(
         "//xla/backends/gpu/core:backend_configs_proto_cc",
         "//xla/backends/gpu/runtime:gpu_constants",
         "//xla/codegen:hlo_fusion_spec",
+        "//xla/codegen:hlo_fusion_utils",
         "//xla/codegen:ir_emission_utils",
         "//xla/codegen/xtile:xtile_config_proto_cc",
         "//xla/hlo/ir:hlo",
