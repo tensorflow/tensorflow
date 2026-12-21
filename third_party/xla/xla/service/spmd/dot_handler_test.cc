@@ -1644,6 +1644,232 @@ ENTRY main {
   }
 }
 
+TEST_P(DotHandlerTest,
+       WindowedDotGeneralMoveUsersReduceUsesIdentityInsideLoop) {
+  auto find_loop_accumulator_init =
+      [](const HloInstruction* while_inst) -> const HloInstruction* {
+    const HloInstruction* init_tuple = while_inst->operand(0);
+    for (int64_t i = init_tuple->operand_count() - 1; i >= 0; --i) {
+      if (init_tuple->operand(i)->opcode() == HloOpcode::kBroadcast) {
+        return init_tuple->operand(i)->operand(0);
+      }
+    }
+    return nullptr;
+  };
+  // TODO(samginzburg):
+  // MoveUsersIntoWindowedDotGeneralLoopOnNonContractingDimensions currently
+  // reuses the outer non identity reduction init for every inner kReduce and
+  // uneven padding kSelect mask, and sinks non associative reductions such as
+  // subtract into the while loop. If these characterization expectations fail,
+  // that bug may now be fixed.
+  constexpr absl::string_view kTodoMsg =
+      "TODO(samginzburg): characterization test pinning pre fix behavior; "
+      "inner kReduce and kSelect should use the algebraic reduction identity "
+      "and non associative subtract should remain outside the loop.";
+
+  {
+    SCOPED_TRACE("add_non_identity_init_bidirectional_4dev");
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule test
+sum {
+  a = f32[] parameter(0)
+  b = f32[] parameter(1)
+  ROOT r = f32[] add(a, b)
+}
+ENTRY entry {
+  lhs = f32[16,8] parameter(0), sharding={devices=[4,1]<=[4]}
+  rhs = f32[8,16] parameter(1), sharding={devices=[1,4]<=[4]}
+  dot = f32[16,16] dot(lhs, rhs), lhs_contracting_dims={1},
+    rhs_contracting_dims={0}, sharding={devices=[4,1]<=[4]}
+  init = f32[] constant(5)
+  ROOT out = f32[16] reduce(dot, init), dimensions={1}, to_apply=sum,
+    sharding={devices=[4]<=[4]}
+})hlo";
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<HloModule> module,
+        PartitionComputation(
+            kHlo, /*num_partitions=*/4,
+            /*max_windowed_einsum_iteration=*/32,
+            /*threshold_for_windowed_einsum_mib=*/0,
+            /*disable_ag_rewrite_for_multiple_consumers=*/false,
+            /*total_bytes_windowed_einsum_threshold=*/std::nullopt,
+            /*bidirectional_windowed_einsum=*/true));
+    const HloInstruction* while_inst =
+        FindInstruction(module.get(), HloOpcode::kWhile);
+    ASSERT_NE(while_inst, nullptr);
+    const HloInstruction* acc_init = find_loop_accumulator_init(while_inst);
+    ASSERT_NE(acc_init, nullptr);
+    ASSERT_EQ(acc_init->opcode(), HloOpcode::kConstant);
+    EXPECT_EQ(acc_init->literal(), LiteralUtil::CreateR0<float>(5.0f));
+    int64_t reduce_count = 0;
+    for (const HloInstruction* inst :
+         while_inst->while_body()->instructions()) {
+      if (inst->opcode() == HloOpcode::kReduce) {
+        ++reduce_count;
+        EXPECT_THAT(inst->operand(1), op::GetTupleElement(op::Parameter(0)))
+            << kTodoMsg;
+      }
+    }
+    EXPECT_GT(reduce_count, 0);
+  }
+
+  {
+    SCOPED_TRACE("mul_non_identity_init_and_uneven_mask");
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule test
+prod {
+  a = f32[] parameter(0)
+  b = f32[] parameter(1)
+  ROOT r = f32[] multiply(a, b)
+}
+ENTRY entry {
+  lhs = f32[8,4] parameter(0), sharding={devices=[2,1]<=[2]}
+  rhs = f32[4,7] parameter(1), sharding={devices=[1,2]<=[2]}
+  dot = f32[8,7] dot(lhs, rhs), lhs_contracting_dims={1},
+    rhs_contracting_dims={0}, sharding={devices=[2,1]<=[2]}
+  init = f32[] constant(2)
+  ROOT out = f32[8] reduce(dot, init), dimensions={1}, to_apply=prod,
+    sharding={devices=[2]<=[2]}
+})hlo";
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<HloModule> module,
+        PartitionComputation(kHlo, /*num_partitions=*/2,
+                             /*max_windowed_einsum_iteration=*/32,
+                             /*threshold_for_windowed_einsum_mib=*/0));
+    const HloInstruction* while_inst =
+        FindInstruction(module.get(), HloOpcode::kWhile);
+    ASSERT_NE(while_inst, nullptr);
+    const HloInstruction* acc_init = find_loop_accumulator_init(while_inst);
+    ASSERT_NE(acc_init, nullptr);
+    ASSERT_EQ(acc_init->opcode(), HloOpcode::kConstant);
+    EXPECT_EQ(acc_init->literal(), LiteralUtil::CreateR0<float>(2.0f));
+    int64_t reduce_count = 0;
+    int64_t select_count = 0;
+    for (const HloInstruction* inst :
+         while_inst->while_body()->instructions()) {
+      if (inst->opcode() == HloOpcode::kReduce) {
+        ++reduce_count;
+        EXPECT_THAT(inst->operand(1), op::GetTupleElement(op::Parameter(0)))
+            << kTodoMsg;
+      }
+      if (inst->opcode() == HloOpcode::kSelect) {
+        ++select_count;
+        EXPECT_THAT(inst->operand(2),
+                    op::Broadcast(op::GetTupleElement(op::Parameter(0))))
+            << kTodoMsg;
+      }
+    }
+    EXPECT_GT(reduce_count, 0);
+    EXPECT_GT(select_count, 0);
+  }
+
+  {
+    SCOPED_TRACE("dynamic_scalar_init_param");
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule test
+sum {
+  a = f32[] parameter(0)
+  b = f32[] parameter(1)
+  ROOT r = f32[] add(a, b)
+}
+ENTRY entry {
+  lhs = f32[8,4] parameter(0), sharding={devices=[2,1]<=[2]}
+  rhs = f32[4,8] parameter(1), sharding={devices=[1,2]<=[2]}
+  init = f32[] parameter(2), sharding={replicated}
+  dot = f32[8,8] dot(lhs, rhs), lhs_contracting_dims={1},
+    rhs_contracting_dims={0}, sharding={devices=[2,1]<=[2]}
+  ROOT out = f32[8] reduce(dot, init), dimensions={1}, to_apply=sum,
+    sharding={devices=[2]<=[2]}
+})hlo";
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<HloModule> module,
+        PartitionComputation(kHlo, /*num_partitions=*/2,
+                             /*max_windowed_einsum_iteration=*/32,
+                             /*threshold_for_windowed_einsum_mib=*/0));
+    const HloInstruction* while_inst =
+        FindInstruction(module.get(), HloOpcode::kWhile);
+    ASSERT_NE(while_inst, nullptr);
+    const HloInstruction* acc_init = find_loop_accumulator_init(while_inst);
+    ASSERT_NE(acc_init, nullptr);
+    EXPECT_THAT(acc_init, op::Parameter(2));
+    int64_t reduce_count = 0;
+    for (const HloInstruction* inst :
+         while_inst->while_body()->instructions()) {
+      if (inst->opcode() == HloOpcode::kReduce) {
+        ++reduce_count;
+        EXPECT_THAT(inst->operand(1), op::GetTupleElement(op::Parameter(0)))
+            << kTodoMsg;
+      }
+    }
+    EXPECT_GT(reduce_count, 0);
+  }
+
+  {
+    SCOPED_TRACE("non_associative_subtract_stays_outside_loop");
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule test
+sub {
+  a = f32[] parameter(0)
+  b = f32[] parameter(1)
+  ROOT r = f32[] subtract(a, b)
+}
+ENTRY entry {
+  lhs = f32[8,4] parameter(0), sharding={devices=[2,1]<=[2]}
+  rhs = f32[4,8] parameter(1), sharding={devices=[1,2]<=[2]}
+  dot = f32[8,8] dot(lhs, rhs), lhs_contracting_dims={1},
+    rhs_contracting_dims={0}, sharding={devices=[2,1]<=[2]}
+  init = f32[] constant(5)
+  ROOT out = f32[8] reduce(dot, init), dimensions={1}, to_apply=sub,
+    sharding={devices=[2]<=[2]}
+})hlo";
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<HloModule> module,
+        PartitionComputation(kHlo, /*num_partitions=*/2,
+                             /*max_windowed_einsum_iteration=*/32,
+                             /*threshold_for_windowed_einsum_mib=*/0));
+    EXPECT_THAT(module->entry_computation()->root_instruction(),
+                op::GetTupleElement(op::While()))
+        << kTodoMsg;
+  }
+
+  {
+    SCOPED_TRACE("non_windowed_reduce_keeps_non_identity_init");
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule test
+sum {
+  a = f32[] parameter(0)
+  b = f32[] parameter(1)
+  ROOT r = f32[] add(a, b)
+}
+ENTRY entry {
+  lhs = f32[2,8,4] parameter(0), sharding={devices=[1,2,1]<=[2]}
+  rhs = f32[4,8] parameter(1), sharding={devices=[1,2]<=[2]}
+  dot = f32[2,8,8] dot(lhs, rhs), lhs_contracting_dims={2},
+    rhs_contracting_dims={0}, sharding={devices=[1,2,1]<=[2]}
+  init = f32[] constant(5)
+  ROOT out = f32[8,8] reduce(dot, init), dimensions={0}, to_apply=sum,
+    sharding={devices=[2,1]<=[2]}
+})hlo";
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<HloModule> module,
+        PartitionComputation(kHlo, /*num_partitions=*/2,
+                             /*max_windowed_einsum_iteration=*/32,
+                             /*threshold_for_windowed_einsum_mib=*/0));
+    const HloInstruction* while_inst =
+        FindInstruction(module.get(), HloOpcode::kWhile);
+    ASSERT_NE(while_inst, nullptr);
+    int64_t reduce_count = 0;
+    for (const HloInstruction* inst :
+         while_inst->while_body()->instructions()) {
+      if (inst->opcode() == HloOpcode::kReduce) {
+        ++reduce_count;
+        EXPECT_THAT(inst->operand(1), op::GetTupleElement(op::Parameter(0)));
+      }
+    }
+    EXPECT_GT(reduce_count, 0);
+  }
+}
+
 std::string TestParamToString(
     const ::testing::TestParamInfo<ShardingFormatPicker::ShardingType>& data) {
   switch (data.param) {
