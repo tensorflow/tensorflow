@@ -107,7 +107,7 @@ def _CreateShapeFromNumpy(ndarray):  # pylint: disable=invalid-name
 
   # Set the shape's layout based on the ordering of ndarray.
   # Numpy arrays come in two orders: Fortran (column-major) and C (row-major).
-  if _np.isfortran(ndarray):
+  if _np.asarray(ndarray).flags.fnc:
     # Column-major layout. This corresponds to a "dimension order is
     # minor-to-major" layout in XLA.
     layout = range(ndarray.ndim)
