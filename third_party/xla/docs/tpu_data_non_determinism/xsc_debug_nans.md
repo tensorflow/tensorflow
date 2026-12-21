@@ -1,9 +1,8 @@
 # Debugging NaNs with XSC
 
-Tracing of NaNs and Infs[^1] is a feature supported by [XLA SDC
-Checker (XSC),](./xsc.md) which optionally
-checks HLO outputs (and optionally inputs) for NaNs/Infs and reports these as a
-special kind of Silent Data Corruption (SDC) event.
+Tracing of NaNs and Infs[^1] is a feature supported by XLA SDC Checker (XSC),
+which optionally checks HLO outputs (and optionally inputs) for NaNs/Infs and
+reports these as a special kind of Silent Data Corruption (SDC) event.
 
 The debugging workflow involves re-running the program (or a reproducible
 snippet) with extra XSC flags set, and then manually analyzing reported SDC
@@ -62,7 +61,8 @@ programmatic reason for the NaNs. For example, only the first event could be
 worth investigating and the following ones could be propagating from the
 original.
 
-**TIP:** [Fine-level filtering](./xsc.md#fine-level-hlo-filtering)
+**TIP:**
+[Fine-level filtering](./xsc_debug_nondeterminism.md#fine-level-hlo-filtering)
 can help eliminate false positives by ignoring certain HLOs with regex matching.
 
 ## Configurations to track NaN/Infs
@@ -97,6 +97,7 @@ which failed to properly remove padding, but it will NOT be reported since it
 has NaN/Infs in both input and output.
 
 **Important notes:**
+
 *   Collective ops require extra attention since they tend to propagate
     NaNs/Infs from a single core to all cores in the relevant replica group.
 *   All async HLOs are always reported if they have NaN/Infs since currently we
@@ -125,8 +126,8 @@ XSC flag:
 --xla_tpu_sdc_checker_extra_filter=...
 ```
 
-Learn more about [filtering in the XSC
-documentation](./xsc.md#fine-level-hlo-filtering).
+Learn more about
+[filtering in the XSC documentation](./xsc_debug_nondeterminism.md#fine-level-hlo-filtering).
 
 ## Flags reference
 
@@ -143,10 +144,26 @@ documentation](./xsc.md#fine-level-hlo-filtering).
     for HLOs which have NaN/Infs in the output but NOT in inputs
 *   `--xla_tpu_sdc_checker_poison_padding=true`: if true, pads the output
     buffers with NaNs
-*   `-xla_tpu_sdc_checker_poison_padding_value`: pad the output buffers with the
-    provided values
-*   `---xla_tpu_sdc_checker_extra_filter`: excludes HLOs that match the regex
-    from instrumentation
+*   `--xla_tpu_sdc_checker_poison_padding_value`: pad the output buffers with
+    the provided values
+*   `--xla_tpu_sdc_checker_extra_filter`: filters instrumented HLOs using
+    `;`-separated `+` (allowlist, optional prefix) and `-` (denylist) rules (for
+    example, `-<regex>;*` to exclude matching HLOs)
+
+## Debug event information
+
+<!-- disableFinding(LINK_RELATIVE_G3DOC) -->
+
+When a
+[debug callback is registered](../tpu_on_device_debugging/debug_callback.md),
+the XSC reports the events noted in:
+[Detected NaNs and Infs (SDC_NAN_INF)](../tpu_on_device_debugging/debug_callback.md#detected-nans-and-infs-sdc_nan_inf)
+
+To receive `SDC_NAN_INF` callbacks, enable silent reporting with
+`--xla_tpu_sdc_check_halt_on_detection=false` and
+`--xla_tpu_sdc_checker_enable_sdc_event_callbacks=true` (in addition to
+`--xla_tpu_enable_sdc_checker=true` and
+`--xla_tpu_sdc_checker_enable_nan_checking=true`).
 
 [^1]: In the IEEE754 standard, inf (infinity values) are numeric data type
     values that exceed the maximum (or minimum) representable value, and NaN
