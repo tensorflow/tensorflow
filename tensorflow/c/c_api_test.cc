@@ -1648,6 +1648,32 @@ TEST(CAPI, TestFromProto) {
   TF_DeleteBuffer(t_buffer);
 }
 
+TEST(CAPI, TestFromProtoEmpty) {
+  Tensor t_cc(DT_FLOAT, TensorShape({0}));
+  tensorflow::TensorProto t_proto;
+  ASSERT_TRUE(t_cc.AsProtoField(&t_proto));
+
+  TF_Buffer* t_buffer = TF_NewBuffer();
+  TF_CHECK_OK(MessageToBuffer(t_proto, t_buffer));
+
+  int64_t dims[] = {0};
+  TF_Tensor* t_c = TF_AllocateTensor(TF_FLOAT, dims, 1, 0);
+  ASSERT_NE(t_c, nullptr);
+
+  TF_Status* status = TF_NewStatus();
+  TF_TensorFromProto(t_buffer, t_c, status);
+  EXPECT_EQ(TF_OK, TF_GetCode(status)) << TF_Message(status);
+  EXPECT_EQ(0, TF_TensorElementCount(t_c));
+  EXPECT_EQ(size_t{0}, TF_TensorByteSize(t_c));
+  EXPECT_NE(nullptr, TF_TensorData(t_c));
+  EXPECT_EQ(nullptr, TF_TensorMaybeMove(t_c));
+  EXPECT_TRUE(TF_TensorIsAligned(t_c));
+
+  TF_DeleteStatus(status);
+  TF_DeleteTensor(t_c);
+  TF_DeleteBuffer(t_buffer);
+}
+
 REGISTER_OP("TestOpWithNoGradient")
     .Input("x: T")
     .Output("y: T")
