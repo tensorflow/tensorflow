@@ -3803,6 +3803,75 @@ TEST_F(LatencyHidingSchedulerTest,
       PositionInVector(entry_sequence, FindInstruction(module.get(), "a_end")));
 }
 
+// `s_deep` ends a deep chain and needs the large `d_big`, while the shallow
+// `b_hi` releases `b_big`. Scheduling bottom-up over the memory limit,
+// depth-based memory pressure reduction picks `s_deep` first and keeps `b_hi`
+// live across `d_big`; picking `b_hi` first has the lower peak.
+constexpr absl::string_view kDeepAndShallowBranchesHlo = R"hlo(
+  HloModule deep_and_shallow_branches, is_scheduled=true
+  ENTRY main {
+    p0 = u8[] parameter(0)
+    p1 = u8[1]{0} parameter(1)
+    cp = u8[1]{0} collective-permute(p1), source_target_pairs={{0,1}}
+    d1 = u8[1]{0} negate(cp)
+    d2 = u8[1]{0} negate(d1)
+    d_scalar = u8[] reshape(d2)
+    d_big = u8[200]{0} broadcast(d_scalar), dimensions={}
+    s_deep = u8[1]{0} slice(d_big), slice={[0:1]}
+    b_big = u8[110]{0} broadcast(p0), dimensions={}
+    b_hi = u8[100]{0} slice(b_big), slice={[0:100]}
+    ROOT out = (u8[100]{0}, u8[1]{0}) tuple(b_hi, s_deep)
+  }
+)hlo";
+
+TEST_F(LatencyHidingSchedulerTest, RerunFallsBackWithoutDepthReduction) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseHloText(kDeepAndShallowBranchesHlo));
+  SchedulerConfig cfg = GetDefaultSchedConfig();
+  cfg.memory_limit = 100;
+  cfg.rerun = 1;
+  cfg.depth_based_memory_pressure_reduction = true;
+  AsyncCollectiveCreator::CollectiveCreatorConfig async_cfg{
+      /*convert_all_reduce=*/HloPredicateTrue,
+      /*convert_all_gather=*/HloPredicateTrue,
+      /*convert_collective_broadcast=*/HloPredicateTrue,
+      /*convert_collective_permute=*/HloPredicateTrue};
+  ASSERT_OK(AsyncCollectiveCreator(std::move(async_cfg)).Run(module.get()));
+  AliasInfo alias_info;
+  auto scheduling_context = std::make_shared<const SchedulingContext>(
+      module.get(), std::make_unique<ApproximateLatencyEstimator>(),
+      std::make_unique<AsyncTracker>(cfg), &alias_info, ShapeSizeBytes);
+  auto scheduler_core =
+      std::make_unique<DefaultSchedulerCore>(scheduling_context, cfg);
+  const DefaultSchedulerCore* core_ptr = scheduler_core.get();
+  LatencyHidingScheduler scheduler(scheduling_context,
+                                   std::move(scheduler_core));
+  ASSERT_OK(scheduler.Run(module.get()));
+  // The retry picks `b_hi` first bottom-up, so `s_deep` runs before `b_big`.
+  const std::vector<HloInstruction*>& entry_sequence =
+      module->schedule().sequence(module->entry_computation()).instructions();
+  EXPECT_LT(
+      PositionInVector(entry_sequence, FindInstruction(module.get(), "s_deep")),
+      PositionInVector(entry_sequence, FindInstruction(module.get(), "b_big")));
+  EXPECT_TRUE(core_ptr->GetDepthBasedMemoryPressureReduction());
+}
+
+TEST_F(LatencyHidingSchedulerTest,
+       RerunSkipsNoDepthFallbackWhenWithinMemoryLimit) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseHloText(kDeepAndShallowBranchesHlo));
+  SchedulerConfig cfg = GetDefaultSchedConfig();
+  cfg.memory_limit = 400;
+  cfg.rerun = 1;
+  cfg.depth_based_memory_pressure_reduction = true;
+  std::vector<std::vector<std::string>> input_schedules;
+  ASSERT_OK(RunScheduler(module.get(), cfg,
+                         std::make_unique<ApproximateLatencyEstimator>(),
+                         std::make_unique<InputScheduleRecordingAsyncTracker>(
+                             cfg, &input_schedules)));
+  EXPECT_EQ(input_schedules.size(), 1);
+}
+
 TEST_F(LatencyHidingSchedulerTest, MultipleAsyncDoneOperationsDoNotCreateLoop) {
   absl::string_view hlo_string = R"(
 HloModule multiple_async_done_scheduler_test, is_scheduled=true

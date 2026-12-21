@@ -98,6 +98,11 @@ class SchedulerCore {
   virtual void SetMemoryLimit(uint64_t new_limit) = 0;
   virtual uint64_t GetMemoryLimit() = 0;
   virtual int64_t GetRerunTimes() = 0;
+  // Whether the scheduler prefers deeper nodes to reduce memory pressure when
+  // over the memory limit. Scheduler cores without that policy keep the
+  // defaults.
+  virtual bool GetDepthBasedMemoryPressureReduction() const { return false; }
+  virtual void SetDepthBasedMemoryPressureReduction(bool enabled) {}
 
   // Set a graph processing hook that will run before scheduling a computation.
   // Heuristics can use this to set scheduling preferences to the scheduling
