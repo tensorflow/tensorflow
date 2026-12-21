@@ -115,6 +115,12 @@ class GpuComputeCapability {
       compute_capability_;
 };
 
+// Temporary alias while compilation target callers migrate to
+// TargetGpuComputeCapability (b/592571332). Once targets migrate,
+// GpuComputeCapability will be renamed to DeviceGpuComputeCapability (with a
+// reverse `using GpuComputeCapability` alias during device caller cleanup).
+using DeviceGpuComputeCapability = GpuComputeCapability;
+
 }  // namespace stream_executor
 
 #endif  // XLA_STREAM_EXECUTOR_GPU_COMPUTE_CAPABILITY_H_

@@ -115,6 +115,43 @@ xla_cc_test(
 )
 
 cc_library(
+    name = "target_gpu_compute_capability",
+    srcs = ["target_gpu_compute_capability.cc"],
+    hdrs = ["target_gpu_compute_capability.h"],
+    visibility = internal_visibility([
+        "//third_party/py/jax:__subpackages__",
+        ":friends",
+    ]),
+    deps = [
+        ":gpu_compute_capability",
+        ":gpu_compute_capability_proto_cc",
+        "//xla/stream_executor/cuda:cuda_compute_capability",
+        "//xla/stream_executor/rocm:rocm_compute_capability",
+        "//xla/stream_executor/sycl:oneapi_compute_capability",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+    ],
+)
+
+xla_cc_test(
+    name = "target_gpu_compute_capability_test",
+    srcs = ["target_gpu_compute_capability_test.cc"],
+    deps = [
+        ":gpu_compute_capability",
+        ":gpu_compute_capability_proto_cc",
+        ":target_gpu_compute_capability",
+        "//xla/stream_executor/cuda:cuda_compute_capability",
+        "//xla/stream_executor/rocm:rocm_compute_capability",
+        "//xla/stream_executor/sycl:oneapi_compute_capability",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/strings",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
+cc_library(
     name = "device_description",
     srcs = ["device_description.cc"],
     hdrs = ["device_description.h"],
