@@ -160,6 +160,9 @@ class NodeMapInternal {
   // to be explicitly added by the AddOutput method.
   void AddNode(const std::string& node_name, NodeDefT* node) {
     DCHECK(node != nullptr);
+    if (node == nullptr) {
+      return;
+    }
     auto ret = nodes_.emplace(node_name, node);
     DCHECK(ret.second)
         << "Pair (" << node_name << "," << node
@@ -167,8 +170,15 @@ class NodeMapInternal {
   }
 
   void RemoveNode(const std::string& name) {
-    nodes_.erase(NodeName(name));
-    outputs_.erase(NodeName(name));
+    if (nodes_.erase(name) > 0) {
+      outputs_.erase(name);
+      return;
+    }
+    const absl::string_view node_name = NodeNameAsStringPiece(name);
+    if (node_name != name) {
+      nodes_.erase(node_name);
+    }
+    outputs_.erase(node_name);
   }
 
   NodeDefT* GetNode(const std::string& name) const {
@@ -187,15 +197,25 @@ class NodeMapInternal {
   }
 
   void AddOutput(const std::string& node_name, const std::string& output_name) {
-    auto output_node = nodes_[NodeName(output_name)];
-    DCHECK(output_node) << "Output node " << output_name
-                        << " is missing in NodeMap.";
+    NodeDefT* output_node = FindNode(output_name);
+    if (output_node == nullptr) {
+      LOG_EVERY_N_SEC(WARNING, 60)
+          << "Output node " << output_name << " is missing in NodeMap.";
+      return;
+    }
     outputs_[node_name].insert(output_node);
   }
 
   void RemoveOutput(const std::string& node_name,
                     const std::string& output_name) {
-    outputs_[node_name].erase(nodes_[NodeName(output_name)]);
+    NodeDefT* output_node = FindNode(output_name);
+    if (output_node == nullptr) {
+      return;
+    }
+    auto it = outputs_.find(node_name);
+    if (it != outputs_.end()) {
+      it->second.erase(output_node);
+    }
   }
 
   void UpdateInput(const std::string& node_name,
@@ -206,9 +226,16 @@ class NodeMapInternal {
   }
 
   void RemoveInputs(const std::string& node_name) {
-    auto node = nodes_[node_name];
+    auto node_it = nodes_.find(node_name);
+    if (node_it == nodes_.end()) {
+      return;
+    }
+    NodeDefT* node = node_it->second;
     for (const auto& input : node->input()) {
-      RemoveOutput(NodeName(input), node->name());
+      auto outputs_it = outputs_.find(NodeNameAsStringPiece(input));
+      if (outputs_it != outputs_.end()) {
+        outputs_it->second.erase(node);
+      }
     }
   }
 
@@ -219,12 +246,45 @@ class NodeMapInternal {
   void UpdateOutput(const std::string& node_name,
                     const std::string& old_output_name,
                     const std::string& new_output_name) {
-    absl::flat_hash_set<NodeDef*>& outputs = outputs_[node_name];
-    outputs.erase(nodes_[NodeName(old_output_name)]);
-    outputs.insert(nodes_[NodeName(new_output_name)]);
+    NodeDefT* old_output = FindNode(old_output_name);
+    NodeDefT* new_output = FindNode(new_output_name);
+    if (new_output != nullptr) {
+      absl::flat_hash_set<NodeDefT*>& outputs = outputs_[node_name];
+      if (old_output != nullptr) {
+        outputs.erase(old_output);
+      }
+      outputs.insert(new_output);
+      return;
+    }
+    LOG_EVERY_N_SEC(WARNING, 60)
+        << "Output node " << new_output_name << " is missing in NodeMap.";
+    if (old_output != nullptr) {
+      auto it = outputs_.find(node_name);
+      if (it != outputs_.end()) {
+        it->second.erase(old_output);
+      }
+    }
   }
 
  private:
+  // Looks up a node by exact raw name first, falling back to the stripped node
+  // name for tensor-spec callers (e.g. "foo:0").
+  NodeDefT* FindNode(const std::string& name) const {
+    auto it = nodes_.find(name);
+    if (it != nodes_.end()) {
+      return it->second;
+    }
+    const absl::string_view node_name = NodeNameAsStringPiece(name);
+    if (node_name != name) {
+      it = nodes_.find(node_name);
+      if (it != nodes_.end()) {
+        return it->second;
+      }
+    }
+    VLOG(1) << "Node could not be found: " << name;
+    return nullptr;
+  }
+
   // Helper method to get the NodeDef pointer of i-th node in a graph.
   inline NodeDefT* GetNodeDefFromGraph(GraphDefT* graph, int64_t i) const;
 

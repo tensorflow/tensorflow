@@ -19,11 +19,13 @@ limitations under the License.
 
 #include <limits>
 #include <memory>
+#include <string>
 
 #include "absl/strings/match.h"
 #include "absl/strings/substitute.h"
 #include "absl/synchronization/notification.h"
 #include "tensorflow/cc/ops/standard_ops.h"
+#include "tensorflow/core/framework/graph.pb.h"
 #include "tensorflow/core/framework/node_def.pb.h"
 #include "tensorflow/core/framework/tensor_testutil.h"
 #include "tensorflow/core/graph/benchmark_testlib.h"
@@ -688,6 +690,313 @@ TEST(SetTensorValueTest, Quantized) {
                              /*error_msg=*/"");
   TestSetTensorValue<qint32>(DT_QINT32, kMaxInt, /*success=*/true,
                              /*error_msg=*/"");
+}
+
+TEST_F(UtilsTest, NodeMapMutatorsHandleMissingAndSpecialNames) {
+  GraphDef graph;
+  NodeDef* src = graph.add_node();
+  src->set_name("src");
+  src->set_op("Placeholder");
+
+  NodeDef* src2 = graph.add_node();
+  src2->set_name("src2");
+  src2->set_op("Placeholder");
+
+  NodeDef* dst = graph.add_node();
+  dst->set_name("dst");
+  dst->set_op("Identity");
+  dst->add_input("src");
+
+  NodeDef* extra = graph.add_node();
+  extra->set_name("extra");
+  extra->set_op("Identity");
+
+  NodeDef* colon_node = graph.add_node();
+  colon_node->set_name("colon_node:0");
+  colon_node->set_op("Identity");
+
+  NodeDef* ctrl_node = graph.add_node();
+  ctrl_node->set_name("^ctrl");
+  ctrl_node->set_op("Identity");
+
+  NodeMap node_map(&graph);
+  EXPECT_EQ(node_map.GetOutputs("src").size(), 1);
+  EXPECT_EQ(node_map.GetOutputs("src").count(dst), 1);
+
+  // (a) Missing bare and colon-suffixed names are ignored with no null entries.
+  node_map.AddOutput("src", "absent");
+  node_map.AddOutput("src", "absent:0");
+  EXPECT_FALSE(node_map.NodeExists("absent"));
+  EXPECT_EQ(node_map.GetOutputs("src").size(), 1);
+  EXPECT_EQ(node_map.GetOutputs("src").count(nullptr), 0);
+
+  node_map.RemoveOutput("src", "absent_remove");
+  node_map.RemoveOutput("src", "absent_remove:0");
+  node_map.RemoveOutput("absent_src", "dst");
+  EXPECT_FALSE(node_map.NodeExists("absent_remove"));
+  EXPECT_EQ(node_map.GetOutputs("src").size(), 1);
+  EXPECT_TRUE(node_map.GetOutputs("absent_src").empty());
+
+  node_map.UpdateOutput("src", "absent_old", "absent_new");
+  EXPECT_FALSE(node_map.NodeExists("absent_old"));
+  EXPECT_FALSE(node_map.NodeExists("absent_new"));
+  EXPECT_EQ(node_map.GetOutputs("src").size(), 1);
+  EXPECT_EQ(node_map.GetOutputs("src").count(nullptr), 0);
+
+  // Partial missing UpdateOutput: remove existing old output without inserting
+  // a null replacement, then insert an existing replacement with a missing old.
+  node_map.UpdateOutput("src", "dst", "absent_replacement");
+  EXPECT_FALSE(node_map.NodeExists("absent_replacement"));
+  EXPECT_TRUE(node_map.GetOutputs("src").empty());
+  EXPECT_EQ(node_map.GetOutputs("src").count(nullptr), 0);
+  node_map.UpdateOutput("src", "absent_old2", "dst");
+  EXPECT_FALSE(node_map.NodeExists("absent_old2"));
+  EXPECT_EQ(node_map.GetOutputs("src").size(), 1);
+  EXPECT_EQ(node_map.GetOutputs("src").count(dst), 1);
+
+  // UpdateOutput with an absent source key: no-op for missing new_output,
+  // inserts when new_output exists.
+  node_map.UpdateOutput("absent_src", "dst", "absent_new");
+  EXPECT_TRUE(node_map.GetOutputs("absent_src").empty());
+  node_map.UpdateOutput("absent_src", "dst", "extra");
+  EXPECT_EQ(node_map.GetOutputs("absent_src").size(), 1);
+  EXPECT_EQ(node_map.GetOutputs("absent_src").count(extra), 1);
+  node_map.RemoveOutputs("absent_src");
+
+  node_map.RemoveInputs("absent_inputs");
+  EXPECT_FALSE(node_map.NodeExists("absent_inputs"));
+
+  // (b) Existing colon-named and caret-named nodes are resolved by exact name
+  // across AddOutput, RemoveOutput, UpdateInput, UpdateOutput, RemoveInputs,
+  // and RemoveNode.
+  node_map.AddOutput("src", "colon_node:0");
+  node_map.AddOutput("src", "^ctrl");
+  EXPECT_EQ(node_map.GetOutputs("src").size(), 3);
+  EXPECT_EQ(node_map.GetOutputs("src").count(colon_node), 1);
+  EXPECT_EQ(node_map.GetOutputs("src").count(ctrl_node), 1);
+  EXPECT_EQ(node_map.GetOutputs("src").count(nullptr), 0);
+  EXPECT_EQ(node_map.GetOutputsOrderedByNodeName("src").size(), 3);
+
+  node_map.RemoveOutput("src", "colon_node:0");
+  node_map.RemoveOutput("src", "^ctrl");
+  EXPECT_EQ(node_map.GetOutputs("src").size(), 1);
+  EXPECT_EQ(node_map.GetOutputs("src").count(colon_node), 0);
+  EXPECT_EQ(node_map.GetOutputs("src").count(ctrl_node), 0);
+
+  node_map.AddOutput("src", "colon_node:0");
+  node_map.AddOutput("src", "^ctrl");
+  node_map.UpdateInput("colon_node:0", "src", "src2");
+  node_map.UpdateInput("^ctrl", "src", "src2");
+  EXPECT_EQ(node_map.GetOutputs("src").size(), 1);
+  EXPECT_EQ(node_map.GetOutputs("src").count(dst), 1);
+  EXPECT_EQ(node_map.GetOutputs("src2").size(), 2);
+  EXPECT_EQ(node_map.GetOutputs("src2").count(colon_node), 1);
+  EXPECT_EQ(node_map.GetOutputs("src2").count(ctrl_node), 1);
+
+  node_map.UpdateOutput("src2", "colon_node:0", "extra");
+  EXPECT_EQ(node_map.GetOutputs("src2").size(), 2);
+  EXPECT_EQ(node_map.GetOutputs("src2").count(colon_node), 0);
+  EXPECT_EQ(node_map.GetOutputs("src2").count(extra), 1);
+  node_map.UpdateOutput("src2", "extra", "colon_node:0");
+  EXPECT_EQ(node_map.GetOutputs("src2").count(colon_node), 1);
+
+  colon_node->add_input("src2");
+  node_map.RemoveInputs("colon_node:0");
+  EXPECT_EQ(node_map.GetOutputs("src2").size(), 1);
+  EXPECT_EQ(node_map.GetOutputs("src2").count(colon_node), 0);
+
+  node_map.UpdateOutput("src2", "^ctrl", "extra");
+  EXPECT_EQ(node_map.GetOutputs("src2").size(), 1);
+  EXPECT_EQ(node_map.GetOutputs("src2").count(ctrl_node), 0);
+  EXPECT_EQ(node_map.GetOutputs("src2").count(extra), 1);
+  node_map.UpdateOutput("src2", "extra", "^ctrl");
+  EXPECT_EQ(node_map.GetOutputs("src2").size(), 1);
+  EXPECT_EQ(node_map.GetOutputs("src2").count(ctrl_node), 1);
+
+  ctrl_node->add_input("src2");
+  node_map.RemoveInputs("^ctrl");
+  EXPECT_TRUE(node_map.GetOutputs("src2").empty());
+
+  node_map.AddOutput("colon_node:0", "extra");
+  node_map.AddOutput("^ctrl", "extra");
+  node_map.RemoveNode("colon_node:0");
+  node_map.RemoveNode("^ctrl");
+  EXPECT_TRUE(node_map.GetOutputs("colon_node:0").empty());
+  EXPECT_TRUE(node_map.GetOutputs("^ctrl").empty());
+  node_map.AddOutput("src", "colon_node:0");
+  node_map.AddOutput("src", "^ctrl");
+  EXPECT_EQ(node_map.GetOutputs("src").size(), 1);
+  EXPECT_EQ(node_map.GetOutputs("src").count(dst), 1);
+
+  // (d) Tensor-spec fallback: "dst:0" resolves to "dst" when only "dst" exists.
+  node_map.RemoveOutput("src", "dst:0");
+  EXPECT_TRUE(node_map.GetOutputs("src").empty());
+  node_map.AddOutput("src", "dst:0");
+  EXPECT_EQ(node_map.GetOutputs("src").size(), 1);
+  EXPECT_EQ(node_map.GetOutputs("src").count(dst), 1);
+  node_map.UpdateOutput("src", "dst:0", "extra");
+  EXPECT_EQ(node_map.GetOutputs("src").size(), 1);
+  EXPECT_EQ(node_map.GetOutputs("src").count(extra), 1);
+  node_map.UpdateOutput("src", "extra", "dst:0");
+  EXPECT_EQ(node_map.GetOutputs("src").size(), 1);
+  EXPECT_EQ(node_map.GetOutputs("src").count(dst), 1);
+  node_map.AddOutput("dst", "extra");
+  node_map.RemoveNode("dst:0");
+  EXPECT_FALSE(node_map.NodeExists("dst"));
+  EXPECT_TRUE(node_map.GetOutputs("dst").empty());
+}
+
+TEST_F(UtilsTest, NodeMapExactMatchLeavesBareNodeUntouched) {
+  GraphDef graph;
+  NodeDef* src = graph.add_node();
+  src->set_name("src");
+  src->set_op("Placeholder");
+
+  NodeDef* foo = graph.add_node();
+  foo->set_name("foo");
+  foo->set_op("Identity");
+  foo->add_input("src");
+
+  NodeDef* foo0 = graph.add_node();
+  foo0->set_name("foo:0");
+  foo0->set_op("Identity");
+
+  NodeDef* foo_out = graph.add_node();
+  foo_out->set_name("foo_out");
+  foo_out->set_op("Identity");
+  foo_out->add_input("foo");
+
+  NodeDef* dst = graph.add_node();
+  dst->set_name("dst");
+  dst->set_op("Identity");
+
+  NodeMap node_map(&graph);
+  EXPECT_EQ(node_map.GetOutputs("src").size(), 1);
+  EXPECT_EQ(node_map.GetOutputs("src").count(foo), 1);
+  EXPECT_EQ(node_map.GetOutputs("foo").count(foo_out), 1);
+
+  // Mutators for "foo:0" target foo0 and leave foo untouched.
+  node_map.AddOutput("src", "foo:0");
+  EXPECT_EQ(node_map.GetOutputs("src").size(), 2);
+  EXPECT_EQ(node_map.GetOutputs("src").count(foo), 1);
+  EXPECT_EQ(node_map.GetOutputs("src").count(foo0), 1);
+
+  node_map.RemoveOutput("src", "foo:0");
+  EXPECT_EQ(node_map.GetOutputs("src").size(), 1);
+  EXPECT_EQ(node_map.GetOutputs("src").count(foo), 1);
+  EXPECT_EQ(node_map.GetOutputs("src").count(foo0), 0);
+
+  node_map.AddOutput("src", "foo:0");
+  node_map.UpdateOutput("src", "foo:0", "dst");
+  EXPECT_EQ(node_map.GetOutputs("src").size(), 2);
+  EXPECT_EQ(node_map.GetOutputs("src").count(foo), 1);
+  EXPECT_EQ(node_map.GetOutputs("src").count(dst), 1);
+  EXPECT_EQ(node_map.GetOutputs("src").count(foo0), 0);
+
+  // RemoveNode("foo:0") erases foo:0 without disturbing foo or its fanouts.
+  node_map.AddOutput("foo:0", "dst");
+  node_map.RemoveNode("foo:0");
+  EXPECT_TRUE(node_map.NodeExists("foo"));
+  EXPECT_EQ(node_map.GetNode("foo"), foo);
+  EXPECT_EQ(node_map.GetOutputs("foo").size(), 1);
+  EXPECT_EQ(node_map.GetOutputs("foo").count(foo_out), 1);
+  EXPECT_TRUE(node_map.GetOutputs("foo:0").empty());
+}
+
+TEST(UtilsDeathTest, NodeMapAddNullNode) {
+  GraphDef graph;
+  NodeMap node_map(&graph);
+  EXPECT_DEBUG_DEATH(node_map.AddNode("null_node", nullptr), "node != nullptr");
+  EXPECT_FALSE(node_map.NodeExists("null_node"));
+}
+
+TEST_F(UtilsTest, ImmutableNodeMapMutatorsIgnoreMissingNames) {
+  GraphDef graph;
+  NodeDef* src = graph.add_node();
+  src->set_name("src");
+  src->set_op("Placeholder");
+
+  NodeDef* dst = graph.add_node();
+  dst->set_name("dst");
+  dst->set_op("Identity");
+  dst->add_input("src");
+
+  NodeDef* extra = graph.add_node();
+  extra->set_name("extra");
+  extra->set_op("Identity");
+
+  ImmutableNodeMap node_map(&graph);
+  node_map.AddOutput("src", "absent");
+  node_map.RemoveOutput("src", "absent_remove");
+  node_map.UpdateOutput("src", "absent_old", "absent_new");
+  node_map.RemoveInputs("absent_inputs");
+
+  EXPECT_FALSE(node_map.NodeExists("absent"));
+  EXPECT_FALSE(node_map.NodeExists("absent_remove"));
+  EXPECT_FALSE(node_map.NodeExists("absent_old"));
+  EXPECT_FALSE(node_map.NodeExists("absent_new"));
+  EXPECT_FALSE(node_map.NodeExists("absent_inputs"));
+  EXPECT_EQ(node_map.GetOutputs("src").size(), 1);
+  EXPECT_EQ(node_map.GetOutputs("src").count(dst), 1);
+  EXPECT_EQ(node_map.GetOutputs("src").count(nullptr), 0);
+
+  // Verify valid UpdateOutput and missing-source UpdateOutput on
+  // ImmutableNodeMap.
+  node_map.UpdateOutput("src", "dst", "extra");
+  EXPECT_EQ(node_map.GetOutputs("src").size(), 1);
+  EXPECT_EQ(node_map.GetOutputs("src").count(extra), 1);
+
+  node_map.UpdateOutput("absent_src", "dst", "absent_new");
+  EXPECT_TRUE(node_map.GetOutputs("absent_src").empty());
+  node_map.UpdateOutput("absent_src", "dst", "extra");
+  EXPECT_EQ(node_map.GetOutputs("absent_src").size(), 1);
+  EXPECT_EQ(node_map.GetOutputs("absent_src").count(extra), 1);
+}
+
+TEST_F(UtilsTest, NodeMapMutatorsWithExistingNodes) {
+  GraphDef graph;
+  NodeDef* a = graph.add_node();
+  a->set_name("a");
+  a->set_op("Placeholder");
+
+  NodeDef* b = graph.add_node();
+  b->set_name("b");
+  b->set_op("Placeholder");
+
+  NodeDef* c = graph.add_node();
+  c->set_name("c");
+  c->set_op("Identity");
+  c->add_input("a");
+
+  NodeDef* d = graph.add_node();
+  d->set_name("d");
+  d->set_op("Identity");
+
+  NodeMap node_map(&graph);
+  EXPECT_EQ(node_map.GetOutputs("a").size(), 1);
+  EXPECT_EQ(node_map.GetOutputs("a").count(c), 1);
+
+  node_map.AddOutput("a", "d");
+  EXPECT_EQ(node_map.GetOutputs("a").size(), 2);
+  EXPECT_EQ(node_map.GetOutputs("a").count(d), 1);
+
+  node_map.RemoveOutput("a", "d");
+  EXPECT_EQ(node_map.GetOutputs("a").size(), 1);
+  EXPECT_EQ(node_map.GetOutputs("a").count(d), 0);
+
+  node_map.UpdateOutput("a", "c", "d");
+  EXPECT_EQ(node_map.GetOutputs("a").size(), 1);
+  EXPECT_EQ(node_map.GetOutputs("a").count(d), 1);
+
+  node_map.UpdateInput("d", "a", "b");
+  EXPECT_TRUE(node_map.GetOutputs("a").empty());
+  EXPECT_EQ(node_map.GetOutputs("b").size(), 1);
+  EXPECT_EQ(node_map.GetOutputs("b").count(d), 1);
+
+  node_map.AddOutput("a", "c");
+  EXPECT_EQ(node_map.GetOutputs("a").size(), 1);
+  node_map.RemoveInputs("c");
+  EXPECT_TRUE(node_map.GetOutputs("a").empty());
 }
 
 void BM_NodeMapConstruct(::testing::benchmark::State& state) {

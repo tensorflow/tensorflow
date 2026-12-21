@@ -15,9 +15,13 @@ limitations under the License.
 
 #include "tensorflow/core/grappler/optimizers/dependency_optimizer.h"
 
+#include <string>
+
 #include "absl/strings/match.h"
 #include "tensorflow/cc/ops/standard_ops.h"
+#include "xla/tsl/lib/core/status_test_util.h"
 #include "tensorflow/core/framework/full_type.pb.h"
+#include "tensorflow/core/framework/graph.pb.h"
 #include "tensorflow/core/framework/node_def.pb.h"
 #include "tensorflow/core/framework/tensor_testutil.h"
 #include "tensorflow/core/framework/types.pb.h"
@@ -28,7 +32,6 @@ limitations under the License.
 #include "tensorflow/core/grappler/utils.h"
 #include "tensorflow/core/grappler/utils/grappler_test.h"
 #include "tensorflow/core/grappler/utils/topological_sort.h"
-#include "tensorflow/core/lib/core/status_test_util.h"
 #include "tensorflow/core/platform/test.h"
 
 namespace tensorflow {
@@ -1024,6 +1027,178 @@ TEST_F(DependencyOptimizerTest, GroupCrossHostControlDeps) {
     }
   }
   EXPECT_EQ(tasks.size(), 4);
+}
+
+TEST_F(DependencyOptimizerTest, ConvertUnusedColonNamedNodePlaceholderInput) {
+  GrapplerItem item;
+  NodeDef* src = item.graph.add_node();
+  src->set_name("src");
+  src->set_op("Placeholder");
+
+  NodeDef* out = item.graph.add_node();
+  out->set_name("out");
+  out->set_op("Placeholder");
+
+  NodeDef* unused = item.graph.add_node();
+  unused->set_name("unused:0");
+  unused->set_op("Add");
+  unused->add_input("src");
+  unused->add_input("absent_input");
+
+  item.fetch.push_back("out");
+
+  DependencyOptimizer optimizer;
+  GraphDef output;
+  TF_ASSERT_OK(optimizer.Optimize(nullptr, item, &output));
+  EXPECT_EQ(output.node_size(), 3);
+
+  bool found_noop = false;
+  bool found_src = false;
+  bool found_out = false;
+  for (const NodeDef& node : output.node()) {
+    if (node.name() == "unused:0") {
+      EXPECT_EQ(node.op(), "NoOp");
+      ASSERT_EQ(node.input_size(), 2);
+      EXPECT_EQ(node.input(0), "^src");
+      EXPECT_EQ(node.input(1), "absent_input");
+      found_noop = true;
+    } else if (node.name() == "src") {
+      EXPECT_EQ(node.op(), "Placeholder");
+      found_src = true;
+    } else if (node.name() == "out") {
+      EXPECT_EQ(node.op(), "Placeholder");
+      found_out = true;
+    }
+  }
+  EXPECT_TRUE(found_noop);
+  EXPECT_TRUE(found_src);
+  EXPECT_TRUE(found_out);
+}
+
+TEST_F(DependencyOptimizerTest, ConvertUnusedColonNamedNodeConstInput) {
+  GrapplerItem item;
+  NodeDef* src = item.graph.add_node();
+  src->set_name("src");
+  src->set_op("Const");
+
+  NodeDef* out = item.graph.add_node();
+  out->set_name("out");
+  out->set_op("Identity");
+  out->add_input("src");
+
+  NodeDef* unused = item.graph.add_node();
+  unused->set_name("unused:0");
+  unused->set_op("Add");
+  unused->add_input("src");
+  unused->add_input("absent_input");
+
+  item.fetch.push_back("out");
+
+  DependencyOptimizer optimizer;
+  GraphDef output;
+  TF_ASSERT_OK(optimizer.Optimize(nullptr, item, &output));
+  EXPECT_EQ(output.node_size(), 3);
+
+  bool found_noop = false;
+  bool found_src = false;
+  bool found_out = false;
+  for (const NodeDef& node : output.node()) {
+    if (node.name() == "unused:0") {
+      EXPECT_EQ(node.op(), "NoOp");
+      ASSERT_EQ(node.input_size(), 1);
+      EXPECT_EQ(node.input(0), "absent_input");
+      found_noop = true;
+    } else if (node.name() == "src") {
+      EXPECT_EQ(node.op(), "Const");
+      found_src = true;
+    } else if (node.name() == "out") {
+      EXPECT_EQ(node.op(), "Identity");
+      found_out = true;
+    }
+  }
+  EXPECT_TRUE(found_noop);
+  EXPECT_TRUE(found_src);
+  EXPECT_TRUE(found_out);
+}
+
+TEST_F(DependencyOptimizerTest, BypassIdentityIntoColonNamedNode) {
+  GrapplerItem item;
+  NodeDef* c = item.graph.add_node();
+  c->set_name("c");
+  c->set_op("Const");
+
+  NodeDef* id = item.graph.add_node();
+  id->set_name("id");
+  id->set_op("Identity");
+  id->add_input("c");
+
+  NodeDef* sink = item.graph.add_node();
+  sink->set_name("sink:0");
+  sink->set_op("Assert");
+  sink->add_input("id");
+
+  // The fetch sets fetch_nodes_known_ so "id" can be deleted; "sink:0" is
+  // preserved because Assert is stateful (NodeName("sink:0") is "sink").
+  item.fetch.push_back("sink:0");
+
+  DependencyOptimizer optimizer;
+  GraphDef output;
+  TF_ASSERT_OK(optimizer.Optimize(nullptr, item, &output));
+  ASSERT_EQ(output.node_size(), 2);
+
+  bool found_c = false;
+  bool found_sink = false;
+  for (const NodeDef& node : output.node()) {
+    if (node.name() == "c") {
+      EXPECT_EQ(node.op(), "Const");
+      found_c = true;
+    } else if (node.name() == "sink:0") {
+      EXPECT_EQ(node.op(), "Assert");
+      ASSERT_EQ(node.input_size(), 1);
+      EXPECT_EQ(node.input(0), "c");
+      found_sink = true;
+    }
+  }
+  EXPECT_TRUE(found_c);
+  EXPECT_TRUE(found_sink);
+}
+
+TEST_F(DependencyOptimizerTest, PruneUnusedColonNamedNode) {
+  GrapplerItem item;
+  NodeDef* src = item.graph.add_node();
+  src->set_name("src");
+  src->set_op("Placeholder");
+
+  NodeDef* out = item.graph.add_node();
+  out->set_name("out");
+  out->set_op("Identity");
+  out->add_input("src");
+
+  NodeDef* unused = item.graph.add_node();
+  unused->set_name("unused:0");
+  unused->set_op("Identity");
+  unused->add_input("src");
+
+  item.fetch.push_back("out");
+
+  DependencyOptimizer optimizer;
+  GraphDef output;
+  TF_ASSERT_OK(optimizer.Optimize(nullptr, item, &output));
+  EXPECT_EQ(output.node_size(), 2);
+
+  bool found_src = false;
+  bool found_out = false;
+  for (const NodeDef& node : output.node()) {
+    if (node.name() == "src") {
+      EXPECT_EQ(node.op(), "Placeholder");
+      found_src = true;
+    } else if (node.name() == "out") {
+      EXPECT_EQ(node.op(), "Identity");
+      found_out = true;
+    }
+  }
+  EXPECT_TRUE(found_src);
+  EXPECT_TRUE(found_out);
 }
 
 }  // namespace
