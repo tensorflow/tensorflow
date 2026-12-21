@@ -728,6 +728,29 @@ ENTRY entry {
   EXPECT_EQ(analysis_.BytesTransferred(*cps), 4096 * 4);
 }
 
+TEST_F(GpuHloCostAnalysisTest, CombinedCollectivePermute) {
+  absl::string_view hlo_string = R"(
+HloModule m, num_partitions=2
+
+ENTRY entry {
+  p0 = f32[4096] parameter(0)
+  p1 = f32[2048] parameter(1)
+  cp = (f32[4096], f32[2048]) collective-permute(p0, p1),
+      source_target_pairs={{0,1},{1,0}}
+  cps = ((f32[4096], f32[2048]), (f32[4096], f32[2048]), u32[])
+      collective-permute-start(p0, p1), source_target_pairs={{0,1},{1,0}}
+  cpd = (f32[4096], f32[2048]) collective-permute-done(cps)
+  ROOT r = ((f32[4096], f32[2048]), (f32[4096], f32[2048])) tuple(cp, cpd)
+})";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  ASSERT_IS_OK(module->entry_computation()->Accept(&analysis_));
+  constexpr int64_t kExpectedBytes = (4096 + 2048) * 4;
+  EXPECT_EQ(analysis_.BytesTransferred(*FindInstruction(module.get(), "cp")),
+            kExpectedBytes);
+  EXPECT_EQ(analysis_.BytesTransferred(*FindInstruction(module.get(), "cps")),
+            kExpectedBytes);
+}
+
 TEST_F(GpuHloCostAnalysisTest, AsyncAllReduce) {
   absl::string_view hlo_string = R"(
 HloModule m

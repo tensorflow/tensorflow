@@ -698,15 +698,20 @@ absl::Status GpuHloCostAnalysis::HandleAllToAll(const HloInstruction* hlo) {
 
 absl::Status GpuHloCostAnalysis::HandleCollectivePermute(
     const HloInstruction* hlo) {
+  const auto* cp = Cast<HloCollectivePermuteInstruction>(hlo);
   current_properties_[kCollBytesTransferred] +=
-      ShapeUtil::ByteSizeOf(hlo->operand(0)->shape());
+      ShapeSize(cp->inplace() ? cp->operand(0)->shape() : cp->shape(),
+                options_.shape_size);
   return absl::OkStatus();
 }
 
 absl::Status GpuHloCostAnalysis::HandleCollectivePermuteStart(
     const HloInstruction* hlo) {
+  const auto* cp = Cast<HloCollectivePermuteInstruction>(hlo);
   current_properties_[kCollBytesTransferred] +=
-      ShapeUtil::ByteSizeOf(hlo->operand(0)->shape());
+      ShapeSize(cp->inplace() ? cp->operand(0)->shape()
+                              : ShapeUtil::GetTupleElementShape(cp->shape(), 1),
+                options_.shape_size);
   return absl::OkStatus();
 }
 
