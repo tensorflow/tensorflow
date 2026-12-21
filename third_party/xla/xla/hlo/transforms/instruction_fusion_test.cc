@@ -25,6 +25,7 @@ limitations under the License.
 #include <gtest/gtest.h>
 #include "absl/log/check.h"
 #include "absl/status/status_matchers.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/strings/substitute.h"
 #include "xla/hlo/analysis/alias_info.h"
@@ -36,7 +37,10 @@ limitations under the License.
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/hlo/transforms/copy_insertion.h"
 #include "xla/hlo/utils/hlo_matchers.h"
+#include "xla/service/hlo_module_config.h"
+#include "xla/shape.h"
 #include "xla/shape_util.h"
+#include "xla/tsl/platform/test_benchmark.h"
 #include "xla/xla_data.pb.h"
 
 namespace xla {
@@ -1466,9 +1470,10 @@ class MultiOutputCycleFusion : public InstructionFusion {
   using FusionHook = void (*)(HloComputation*, HloInstruction*);
 
   explicit MultiOutputCycleFusion(const AliasInfo* alias_info,
-                                  FusionHook after_fuse = nullptr)
+                                  FusionHook after_fuse = nullptr,
+                                  bool may_duplicate = true)
       : InstructionFusion(InstructionFusion::IsExpensive, alias_info,
-                          /*may_duplicate=*/true),
+                          may_duplicate),
         after_fuse_(after_fuse) {}
 
   const std::vector<FusionRecord>& performed_fusions() const {
@@ -1739,6 +1744,68 @@ TEST_F(InstructionFusionTest, MultiOutputCycleCheckDiamondPropagation) {
   EXPECT_THAT(EntryInstruction(*module, "w1"), op::Negate(op::Floor()));
   EXPECT_THAT(EntryInstruction(*module, "z"), op::Add(op::Add(), op::Floor()));
 }
+
+// Benchmarks MultiOutputFusionCreatesCycle on a deep chain of N layers where
+// each layer has a shared producer (prod) feeding both a side output (side) and
+// a binary consumer (cons = add(prod, other)) that feeds the next layer.
+// Because prod does not reach other (which has a predecessor), every layer runs
+// the cycle-check DFS over prod's forward cone: O(N^2) node visits when walking
+// past cons, vs. O(N) when pruned at cons's topological level.
+void BM_MultiOutputFusionCycleCheckDeepChain(benchmark::State& state) {
+  const int num_layers = state.range(0);
+  const Shape shape = ShapeUtil::MakeShape(F32, {4});
+  AliasInfo alias_info;
+  std::unique_ptr<HloModule> module;
+  std::unique_ptr<MultiOutputCycleFusion> fusion;
+
+  for (auto s : state) {
+    state.PauseTiming();
+    {
+      fusion.reset();
+      HloModuleConfig config;
+      module = std::make_unique<HloModule>(
+          "BM_MultiOutputFusionCycleCheckDeepChain", config);
+      HloComputation::Builder builder("entry");
+      HloInstruction* p0 = builder.AddInstruction(
+          HloInstruction::CreateParameter(0, shape, "p0"));
+      HloInstruction* p1 = builder.AddInstruction(
+          HloInstruction::CreateParameter(1, shape, "p1"));
+
+      std::vector<HloInstruction*> root_elements;
+      root_elements.reserve(num_layers + 1);
+      HloInstruction* prev = p0;
+      for (int i = 0; i < num_layers; ++i) {
+        HloInstruction* prod = builder.AddInstruction(
+            HloInstruction::CreateUnary(shape, HloOpcode::kAbs, prev));
+        HloInstruction* side = builder.AddInstruction(
+            HloInstruction::CreateUnary(shape, HloOpcode::kNegate, prod));
+        HloInstruction* other = builder.AddInstruction(
+            HloInstruction::CreateUnary(shape, HloOpcode::kExp, p1));
+        HloInstruction* cons = builder.AddInstruction(
+            HloInstruction::CreateBinary(shape, HloOpcode::kAdd, prod, other));
+        root_elements.push_back(side);
+        prev = cons;
+      }
+      root_elements.push_back(prev);
+      builder.AddInstruction(HloInstruction::CreateTuple(root_elements));
+      module->AddEntryComputation(builder.Build());
+
+      fusion = std::make_unique<MultiOutputCycleFusion>(
+          &alias_info, /*after_fuse=*/nullptr, /*may_duplicate=*/false);
+    }
+    state.ResumeTiming();
+    absl::StatusOr<bool> changed = fusion->Run(module.get());
+    CHECK_OK(changed.status());
+    CHECK(*changed);
+    benchmark::DoNotOptimize(*changed);
+  }
+}
+
+BENCHMARK(BM_MultiOutputFusionCycleCheckDeepChain)
+    ->Arg(256)
+    ->Arg(512)
+    ->Arg(1024)
+    ->Arg(2048);
 
 }  // namespace
 
