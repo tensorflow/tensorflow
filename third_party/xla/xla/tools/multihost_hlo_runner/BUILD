@@ -267,6 +267,8 @@ cc_library(
         "@com_google_absl//absl/types:span",
         "@llvm-project//mlir:FuncExtensions",
         "@llvm-project//mlir:IR",
+        "@tsl//tsl/profiler/lib:traceme",
+        "@tsl//tsl/profiler/lib:traceme_encode",
     ],
 )
 
@@ -348,6 +350,7 @@ xla_test(
         "//xla/tsl/platform:statusor",
         "//xla/tsl/platform:subprocess",
         "//xla/tsl/platform:test",
+        "//xla/tsl/profiler/utils:group_events",
         "//xla/tsl/testing:temporary_directory",
         "//xla/tsl/util:command_line_flags",
         "@com_google_absl//absl/base:core_headers",
@@ -368,6 +371,7 @@ xla_test(
         "@tsl//tsl/platform",
         "@tsl//tsl/platform:path",
         "@tsl//tsl/platform:protobuf",
+        "@tsl//tsl/profiler/protobuf:xplane_proto_cc",
     ] + if_cuda([
         "//xla/tsl/cuda:nvml",  # buildcleaner: keep
     ]),

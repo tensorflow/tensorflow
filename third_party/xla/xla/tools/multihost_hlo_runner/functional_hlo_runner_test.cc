@@ -99,6 +99,7 @@ limitations under the License.
 #include "xla/tsl/platform/subprocess.h"
 #include "xla/tsl/platform/test.h"
 #include "xla/tsl/platform/threadpool.h"
+#include "xla/tsl/profiler/utils/group_events.h"
 #include "xla/tsl/testing/temporary_directory.h"
 #include "xla/tsl/util/command_line_flags.h"
 #include "xla/xla.pb.h"
@@ -106,20 +107,25 @@ limitations under the License.
 #include "tsl/platform/path.h"
 #include "tsl/platform/platform.h"
 #include "tsl/platform/protobuf.h"
+#include "tsl/profiler/protobuf/xplane.pb.h"
 
 namespace xla {
 namespace {
 
+using ::testing::_;
 using ::testing::AllOf;
 using ::testing::Each;
 using ::testing::ElementsAre;
 using ::testing::Eq;
+using ::testing::Field;
 using ::testing::HasSubstr;
 using ::testing::IsEmpty;
 using ::testing::Lt;
 using ::testing::Not;
+using ::testing::Pair;
 using ::testing::Property;
 using ::testing::SizeIs;
+using ::testing::UnorderedElementsAre;
 using HloModuleAndArguments = ::xla::FunctionalHloRunner::HloModuleAndArguments;
 
 constexpr absl::string_view kStablehloModuleStr = R"mlir(
@@ -451,6 +457,43 @@ TEST_F(FunctionalHloRunnerTest,
     EXPECT_NE(profiler->GetXSpace(), nullptr);
     EXPECT_GT(profiler->GetXSpace()->planes_size(), 0);
   }
+}
+
+TEST_F(FunctionalHloRunnerTest, MultiRepeatProfilingEmitsStepMarkers) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<xla::PjRtClient> client,
+                       GetPjRtClient());
+  std::string profile_dump_path =
+      tsl::io::JoinPath(testing::TempDir(), "multi_repeat_xspace.pb");
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HLORunnerProfiler> profiler,
+      HLORunnerProfiler::Create(profile_dump_path, /*keep_xspace=*/true));
+  FunctionalHloRunner::RunningOptions running_options;
+  running_options.profiler = profiler.get();
+  running_options.num_repeats = 3;
+  running_options.num_repeats_with_profiler = 2;
+  running_options.recreate_buffers_between_repeats = false;
+  running_options.recreate_profiler_session_between_repeats = false;
+
+  ASSERT_THAT(FunctionalHloRunner::LoadAndRunAndDump(
+                  *client, /*preproc_options=*/{}, /*raw_compile_options=*/{},
+                  running_options, {GetHloPath("single_device.hlo")},
+                  InputFormat::kText),
+              absl_testing::IsOk());
+  ASSERT_NE(profiler->GetXSpace(), nullptr);
+
+  tensorflow::profiler::XSpace xspace = *profiler->GetXSpace();
+  tsl::profiler::EventForest event_forest;
+  tsl::profiler::GroupTfEvents(&xspace, &event_forest);
+
+  // GPU device_tracer is not linked in this test target, so verify host
+  // step-marker grouping directly on the collected XSpace.
+  EXPECT_THAT(
+      event_forest.GetGroupMetadataMap(),
+      UnorderedElementsAre(
+          Pair(_, Field(&tsl::profiler::GroupMetadata::name, "TraceContext 1")),
+          Pair(_,
+               Field(&tsl::profiler::GroupMetadata::name, "TraceContext 2"))));
 }
 
 TEST_F(FunctionalHloRunnerTest, Sharded2Devices) {

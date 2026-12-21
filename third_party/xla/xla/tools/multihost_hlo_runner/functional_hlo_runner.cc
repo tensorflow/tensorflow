@@ -99,6 +99,8 @@ limitations under the License.
 #include "xla/util.h"
 #include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
+#include "tsl/profiler/lib/traceme.h"
+#include "tsl/profiler/lib/traceme_encode.h"
 
 namespace xla {
 namespace FunctionalHloRunner {
@@ -730,6 +732,12 @@ absl::StatusOr<PerDeviceLiteralVecType> RunInternal(
           ABSL_RETURN_IF_ERROR(execute_once());
         }
       } else {
+        // Group each repeat's host and device events as a profiled step
+        // (no-op when inactive; also works with externally attached profilers).
+        tsl::profiler::TraceMe trace_me([repeat] {
+          return tsl::profiler::TraceMeEncode(
+              "TraceContext", {{"step_num", repeat}, {"_r", 1}});
+        });
         ABSL_RETURN_IF_ERROR(execute_once());
       }
       // Close any active profiler session before recreating argument buffers on
