@@ -84,8 +84,8 @@ ENTRY entry_computation {
       GetFusionEmitter(PreBufferAssignmentFusionInfo{analysis});
   auto triton_fusion = dynamic_cast<TritonFusion*>(emitter.get());
   ASSERT_NE(triton_fusion, nullptr);
-  std::optional<TritonFusion::LaunchConfig> launch_config =
-      TritonFusion::GetLaunchConfig(&analysis);
+  ASSERT_OK_AND_ASSIGN(std::optional<TritonFusion::LaunchConfig> launch_config,
+                       TritonFusion::GetLaunchConfig(&analysis));
   ASSERT_NE(launch_config, std::nullopt);
   EXPECT_EQ(launch_config->launch_dimensions.num_blocks(),
             /*ceil(125 / 4)=*/32);
@@ -124,8 +124,9 @@ ENTRY entry_computation {
     auto* root = module->entry_computation()->root_instruction();
     HloFusionAnalysis analysis = HloFusionAnalysis::Create(*root, device_info);
 
-    std::optional<TritonFusion::LaunchConfig> launch_config =
-        TritonFusion::GetLaunchConfig(&analysis);
+    ASSERT_OK_AND_ASSIGN(
+        std::optional<TritonFusion::LaunchConfig> launch_config,
+        TritonFusion::GetLaunchConfig(&analysis));
     ASSERT_NE(launch_config, std::nullopt);
     // The output has ceil(125 / 4) * ceil(127 / 127) = 32 tiles.
     EXPECT_EQ(launch_config->launch_dimensions.num_blocks(), expected_blocks);
@@ -172,8 +173,8 @@ ENTRY entry_computation {
   auto* root = module->entry_computation()->root_instruction();
   HloFusionAnalysis analysis = HloFusionAnalysis::Create(*root, device_info);
 
-  std::optional<TritonFusion::LaunchConfig> launch_config =
-      TritonFusion::GetLaunchConfig(&analysis);
+  ASSERT_OK_AND_ASSIGN(std::optional<TritonFusion::LaunchConfig> launch_config,
+                       TritonFusion::GetLaunchConfig(&analysis));
   ASSERT_NE(launch_config, std::nullopt);
   EXPECT_EQ(launch_config->launch_dimensions.num_blocks(),
             /*ceil(10 / 4)=*/3);
@@ -215,8 +216,8 @@ ENTRY entry_computation {
   auto* root = module->entry_computation()->root_instruction();
   HloFusionAnalysis analysis = HloFusionAnalysis::Create(*root, device_info);
 
-  std::optional<TritonFusion::LaunchConfig> launch_config =
-      TritonFusion::GetLaunchConfig(&analysis);
+  ASSERT_OK_AND_ASSIGN(std::optional<TritonFusion::LaunchConfig> launch_config,
+                       TritonFusion::GetLaunchConfig(&analysis));
   ASSERT_NE(launch_config, std::nullopt);
   EXPECT_EQ(launch_config->launch_dimensions.num_blocks(),
             /*ceil(8 / 2) * ceil(6 / 4)=*/8);
@@ -269,8 +270,8 @@ ENTRY entry_computation {
   auto* root = module->entry_computation()->root_instruction();
   HloFusionAnalysis analysis = HloFusionAnalysis::Create(*root, device_info);
 
-  std::optional<TritonFusion::LaunchConfig> launch_config =
-      TritonFusion::GetLaunchConfig(&analysis);
+  ASSERT_OK_AND_ASSIGN(std::optional<TritonFusion::LaunchConfig> launch_config,
+                       TritonFusion::GetLaunchConfig(&analysis));
   ASSERT_NE(launch_config, std::nullopt);
   EXPECT_EQ(launch_config->launch_dimensions.num_blocks(),
             /*ceil(6 / 4)=*/2);
@@ -309,6 +310,9 @@ ENTRY entry_computation {
                                                    {"sizes":["4"]}],
                                    "num_warps":"4"}}}
 })"));
+  module->mutable_config()
+      .mutable_debug_options()
+      .set_xla_gpu_experimental_enable_same_shape_multi_output_fusion(true);
 
   stream_executor::DeviceDescription device_info =
       TestGpuDeviceInfo::RTXA6000DeviceInfo();
@@ -316,8 +320,8 @@ ENTRY entry_computation {
   auto* root = module->entry_computation()->root_instruction();
   HloFusionAnalysis analysis = HloFusionAnalysis::Create(*root, device_info);
 
-  std::optional<TritonFusion::LaunchConfig> launch_config =
-      TritonFusion::GetLaunchConfig(&analysis);
+  ASSERT_OK_AND_ASSIGN(std::optional<TritonFusion::LaunchConfig> launch_config,
+                       TritonFusion::GetLaunchConfig(&analysis));
   ASSERT_NE(launch_config, std::nullopt);
   EXPECT_EQ(launch_config->launch_dimensions.num_blocks(),
             /*ceil(6 / 4)=*/2);
@@ -352,7 +356,9 @@ ENTRY entry_computation {
       GetFusionEmitter(PreBufferAssignmentFusionInfo{analysis});
   auto triton_fusion_emitter = dynamic_cast<TritonFusion*>(emitter.get());
   ASSERT_NE(triton_fusion_emitter, nullptr);
-  EXPECT_EQ(TritonFusion::GetLaunchConfig(&analysis), std::nullopt);
+  ASSERT_OK_AND_ASSIGN(std::optional<TritonFusion::LaunchConfig> launch_config,
+                       TritonFusion::GetLaunchConfig(&analysis));
+  EXPECT_EQ(launch_config, std::nullopt);
 
   // Ensure that the emitter fails gracefully when the launch config is not set.
   llvm::LLVMContext llvm_ctx;
@@ -397,8 +403,9 @@ ENTRY entry_computation {
   auto triton_fusion = dynamic_cast<TritonFusion*>(emitter.get());
 
   ASSERT_NE(triton_fusion, nullptr);
-  std::optional<TritonFusion::LaunchConfig> launch_config =
-      TritonFusion::GetLaunchConfig(&analysis, se::ThreadDim(32, 2, 1));
+  ASSERT_OK_AND_ASSIGN(
+      std::optional<TritonFusion::LaunchConfig> launch_config,
+      TritonFusion::GetLaunchConfig(&analysis, se::ThreadDim(32, 2, 1)));
   ASSERT_NE(launch_config, std::nullopt);
   EXPECT_EQ(launch_config->launch_dimensions.num_blocks(),
             /*ceil(125 / 4)=*/32);
@@ -433,8 +440,8 @@ ENTRY entry_computation {
   auto* root = module->entry_computation()->root_instruction();
   HloFusionAnalysis analysis = HloFusionAnalysis::Create(*root, device_info);
 
-  std::optional<TritonFusion::LaunchConfig> launch_config =
-      TritonFusion::GetLaunchConfig(&analysis);
+  ASSERT_OK_AND_ASSIGN(std::optional<TritonFusion::LaunchConfig> launch_config,
+                       TritonFusion::GetLaunchConfig(&analysis));
   ASSERT_NE(launch_config, std::nullopt);
   // 2 logical cluster tiles * 2 CTAs per cluster = 4 physical CTAs.
   EXPECT_EQ(launch_config->launch_dimensions.num_blocks(), 4);
@@ -497,6 +504,154 @@ ENTRY entry_computation {
           absl::StatusCode::kInternal,
           HasSubstr("Cluster launch is not supported for collective Triton "
                     "fusions.")));
+}
+
+TEST_F(TritonFusionTest, LaunchConfigUsesPaddedTileSizes) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
+    triton_computation {
+      param_0 = f32[125,127] parameter(0)
+      ROOT abs = f32[125,127] abs(param_0)
+    }
+
+    ENTRY entry_computation {
+      param_0 = f32[125,127] parameter(0)
+      ROOT fusion = f32[125,127] fusion(param_0), kind=kCustom,
+        calls=triton_computation,
+        backend_config={"fusion_backend_config":{
+          "kind":"__triton",
+          "block_level_fusion_config":{"output_tiles":[{"sizes":["5","127"]}],
+                                       "num_warps":"4",
+                                       "num_ctas":"1",
+                                       "num_stages":"1"}}}
+    })"));
+
+  stream_executor::DeviceDescription device_info =
+      TestGpuDeviceInfo::RTXA6000DeviceInfo();
+  auto* root = module->entry_computation()->root_instruction();
+  HloFusionAnalysis analysis = HloFusionAnalysis::Create(*root, device_info);
+
+  ASSERT_OK_AND_ASSIGN(std::optional<TritonFusion::LaunchConfig> launch_config,
+                       TritonFusion::GetLaunchConfig(&analysis));
+  ASSERT_NE(launch_config, std::nullopt);
+  // Tile sizes [5, 127] pad to [8, 128]: ceil(125 / 8) * ceil(127 / 128) = 16
+  // (whereas unpadded ceil(125 / 5) would be 25).
+  EXPECT_EQ(launch_config->launch_dimensions.num_blocks(), 16);
+  EXPECT_THAT(launch_config->block_level_parameters.output_tile_sizes,
+              ElementsAre(ElementsAre(5, 127)));
+}
+
+TEST_F(TritonFusionTest, LaunchConfigCombinesPaddingTilesPerPidAndMultiCta) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
+    triton_computation {
+      param_0 = bf16[100] parameter(0)
+      ROOT abs = bf16[100] abs(param_0)
+    }
+
+    ENTRY entry_computation {
+      param_0 = bf16[100] parameter(0)
+      ROOT fusion = bf16[100] fusion(param_0), kind=kCustom,
+        calls=triton_computation,
+        backend_config={"fusion_backend_config":{
+          "kind":"__triton",
+          "block_level_fusion_config":{"output_tiles":[{"sizes":["3"]}],
+                                       "num_warps":"4",
+                                       "num_ctas":"2",
+                                       "num_stages":"1",
+                                       "num_tiles_per_pid":"3"}}}
+    })"));
+
+  stream_executor::DeviceDescription device_info =
+      TestGpuDeviceInfo::B200SXMDeviceInfo();
+  auto* root = module->entry_computation()->root_instruction();
+  HloFusionAnalysis analysis = HloFusionAnalysis::Create(*root, device_info);
+
+  ASSERT_OK_AND_ASSIGN(std::optional<TritonFusion::LaunchConfig> launch_config,
+                       TritonFusion::GetLaunchConfig(&analysis));
+  ASSERT_NE(launch_config, std::nullopt);
+  // Tile size 3 pads to 4: ceil(100 / 4) = 25 tiles, ceil(25 / 3) = 9 PIDs,
+  // 9 * 2 CTAs per cluster = 18 physical blocks.
+  EXPECT_EQ(launch_config->launch_dimensions.num_blocks(), 18);
+  EXPECT_EQ(launch_config->launch_dimensions.cluster_dims(),
+            se::ClusterDim(2, 1, 1));
+}
+
+TEST_F(TritonFusionTest,
+       LaunchConfigForVariadicCollectiveWithDifferingTileCounts) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
+    f {
+      param_0 = f32[4,4096] parameter(0)
+      param_1 = pred[2] parameter(1)
+      ag = (f32[8,4096], pred[4]) all-gather(param_0, param_1),
+        dimensions={0}, replica_groups={{0,1}}
+      gte0 = f32[8,4096] get-tuple-element(ag), index=0
+      gte1 = pred[4] get-tuple-element(ag), index=1
+      ROOT tuple = (f32[8,4096], pred[4]) tuple(gte0, gte1)
+    }
+
+    ENTRY entry_computation {
+      param_0 = f32[4,4096] parameter(0)
+      param_1 = pred[2] parameter(1)
+      ROOT fusion = (f32[8,4096], pred[4]) fusion(param_0, param_1),
+        kind=kCustom, calls=f,
+        backend_config={"fusion_backend_config":{
+          "kind":"__triton_collective",
+          "block_level_fusion_config":{"output_tiles":[{"sizes":["1","2048"]},
+                                                       {"sizes":["1"]}],
+                                       "num_warps":"4",
+                                       "num_ctas":"1",
+                                       "num_stages":"1",
+                                       "num_tiles_per_pid":"3"}}}
+    })"));
+
+  stream_executor::DeviceDescription device_info =
+      TestGpuDeviceInfo::RTXA6000DeviceInfo();
+  auto* root = module->entry_computation()->root_instruction();
+  HloFusionAnalysis analysis = HloFusionAnalysis::Create(*root, device_info);
+
+  ASSERT_OK_AND_ASSIGN(std::optional<TritonFusion::LaunchConfig> launch_config,
+                       TritonFusion::GetLaunchConfig(&analysis));
+  ASSERT_NE(launch_config, std::nullopt);
+  // Output 0 has 8 tiles per peer (16 total), output 1 has 2 per peer (4
+  // total). The schedule produces 2 * max(8, 2) = 16 tiles -> ceil(16 / 3) = 6.
+  EXPECT_EQ(launch_config->launch_dimensions.num_blocks(), 6);
+}
+
+TEST_F(TritonFusionTest,
+       LaunchConfigReturnsErrorForUnsupportedHeterogeneousMultiRoot) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
+    triton_computation {
+      p0 = f32[16,16] parameter(0)
+      p1 = f32[32,32] parameter(1)
+      a0 = f32[16,16] abs(p0)
+      a1 = f32[32,32] abs(p1)
+      ROOT tuple = (f32[16,16], f32[32,32]) tuple(a0, a1)
+    }
+
+    ENTRY entry_computation {
+      p0 = f32[16,16] parameter(0)
+      p1 = f32[32,32] parameter(1)
+      ROOT fusion = (f32[16,16], f32[32,32]) fusion(p0, p1), kind=kCustom,
+        calls=triton_computation,
+        backend_config={"fusion_backend_config":{
+          "kind":"__triton",
+          "block_level_fusion_config":{"output_tiles":[{"sizes":["16","16"]},
+                                                       {"sizes":["16","16"]}],
+                                       "num_warps":"4",
+                                       "num_ctas":"1",
+                                       "num_stages":"1"}}}
+    })"));
+  module->mutable_config()
+      .mutable_debug_options()
+      .set_xla_gpu_experimental_enable_same_shape_multi_output_fusion(true);
+
+  stream_executor::DeviceDescription device_info =
+      TestGpuDeviceInfo::RTXA6000DeviceInfo();
+  auto* root = module->entry_computation()->root_instruction();
+  HloFusionAnalysis analysis = HloFusionAnalysis::Create(*root, device_info);
+
+  EXPECT_THAT(TritonFusion::GetLaunchConfig(&analysis),
+              absl_testing::StatusIs(absl::StatusCode::kUnimplemented,
+                                     HasSubstr("multiple roots")));
 }
 
 }  // namespace

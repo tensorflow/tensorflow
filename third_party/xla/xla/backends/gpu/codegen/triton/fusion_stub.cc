@@ -18,6 +18,7 @@ limitations under the License.
 
 #include "absl/base/nullability.h"
 #include "absl/status/status.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "llvm/TargetParser/Triple.h"
 #include "xla/backends/gpu/codegen/kernel_compiler.h"
@@ -40,7 +41,8 @@ AsyncThunkSequence TritonFusion::Emit(
   return absl::UnimplementedError("XLA was built without Triton support.");
 }
 
-std::optional<TritonFusion::LaunchConfig> TritonFusion::GetLaunchConfig(
+absl::StatusOr<std::optional<TritonFusion::LaunchConfig>>
+TritonFusion::GetLaunchConfig(
     const HloFusionAnalysis* analysis,
     std::optional<se::ThreadDim> thread_dims_override) {
   return std::nullopt;

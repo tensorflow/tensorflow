@@ -14,7 +14,6 @@ limitations under the License.
 ==============================================================================*/
 #include "xla/backends/gpu/codegen/triton/fusion.h"
 
-#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -28,12 +27,10 @@ limitations under the License.
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
-#include "absl/types/span.h"
-#include "llvm/ADT/STLExtras.h"
-#include "llvm/ADT/SmallBitVector.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/Metadata.h"
@@ -41,6 +38,7 @@ limitations under the License.
 #include "llvm/Support/Casting.h"
 #include "llvm/TargetParser/Triple.h"
 #include "mlir/IR/BuiltinAttributes.h"
+#include "mlir/IR/MLIRContext.h"
 #include "mlir/Support/LLVM.h"
 #include "xla/backends/gpu/codegen/fusion_emitter.h"
 #include "xla/backends/gpu/codegen/gpu_kernel_spec.h"
@@ -65,15 +63,19 @@ limitations under the License.
 #include "xla/codegen/emitters/kernel_arguments.h"
 #include "xla/codegen/llvm_kernel_source.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
+#include "xla/codegen/xtile/tiling_from_block_parameters.h"
 #include "xla/frontend_attributes.h"
 #include "xla/future.h"
-#include "xla/hlo/ir/hlo_casting_utils.h"
+#include "xla/hlo/analysis/tiling/scheduling.h"
+#include "xla/hlo/analysis/tiling/tiled_hlo.h"
+#include "xla/hlo/analysis/tiling/tiling_space.h"
+#include "xla/hlo/analysis/tiling/tiling_util.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
+#include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/utils/hlo_traversal.h"
 #include "xla/service/buffer_assignment.h"
-#include "xla/shape.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/launch_dim.h"
 #include "xla/util.h"
@@ -313,10 +315,11 @@ xla::Future<KernelReuseCache::Kernel> TritonFusion::EmitKernel(
               analysis->fusion_backend_config()
                   .block_level_fusion_config()
                   .is_warp_specialization_allowed()) {
-            launch_config =
-                GetLaunchConfig(analysis, triton_wrapper_result.thread_dims);
+            ABSL_ASSIGN_OR_RETURN(
+                launch_config,
+                GetLaunchConfig(analysis, triton_wrapper_result.thread_dims));
           } else {
-            launch_config = GetLaunchConfig(analysis);
+            ABSL_ASSIGN_OR_RETURN(launch_config, GetLaunchConfig(analysis));
           }
           // This check should be enforced by `GenerateTritonKernelWrapper`.
           CHECK(launch_config.has_value());
@@ -366,57 +369,40 @@ xla::Future<KernelReuseCache::Kernel> TritonFusion::EmitKernel(
 }
 
 namespace {
-// Returns the scan dimensions for the fusion roots of shape `dimensions`.
-// `TilingSpace` tracks the same, but needs an MLIR context.
-llvm::SmallBitVector GetScanDimensions(const HloFusionAnalysis& analysis,
-                                       absl::Span<const int64_t> dimensions) {
-  llvm::SmallBitVector scan_dimensions(dimensions.size());
-  // Same-shape roots share their tiling, so collect the scans of all of them.
-  HloBfsConsumersFirstTraversal(
-      analysis.fusion_roots(), analysis.fusion(),
-      [&](HloInstructionAdaptor node) {
-        if (node.opcode() == HloOpcode::kScan) {
-          const auto* scan = Cast<HloScanInstruction>(&node.instruction());
-          if (scan->shape().IsTuple() &&
-              scan->shape().tuple_shapes(0).dimensions() == dimensions) {
-            scan_dimensions.set(scan->scan_dimension());
-          }
-          return TraversalResult::kSkip;
-        }
-        if ((node.opcode() == HloOpcode::kGetTupleElement ||
-             HloInstruction::IsOpElementwise(node.opcode())) &&
-            node.shape().IsArray() && node.shape().dimensions() == dimensions) {
-          return TraversalResult::kAdvance;
-        }
-        return TraversalResult::kSkip;
-      });
-  return scan_dimensions;
-}
-
-// Returns the number of tiles of a root with shape `dimensions`. Each block of
-// a scan fusion processes the whole scan dimension, so `tile_sizes` only cover
-// the other dimensions.
-int64_t GetNumberOfTiles(const HloFusionAnalysis& analysis,
-                         absl::Span<const int64_t> dimensions,
-                         absl::Span<const int64_t> tile_sizes) {
-  llvm::SmallBitVector scan_dimensions =
-      GetScanDimensions(analysis, dimensions);
-  llvm::SmallVector<int64_t> parallel_dimensions;
-  for (auto [index, dim_size] : llvm::enumerate(dimensions)) {
-    if (!scan_dimensions.test(index)) {
-      parallel_dimensions.push_back(dim_size);
-    }
-  }
-  int64_t num_tiles = 1;
-  for (auto [dim_size, dim_tile_size] :
-       llvm::zip(parallel_dimensions, tile_sizes)) {
-    num_tiles *= (dim_size + dim_tile_size - 1) / dim_tile_size;
-  }
-  return num_tiles;
+// Computes the number of program IDs from the tiling schedule using padded tile
+// sizes, matching `TileAndEmitXTileModule` and `EmitXTileModule`.
+absl::StatusOr<int64_t> GetNumPids(
+    const HloFusionAnalysis& analysis,
+    const BlockLevelParameters& block_level_parameters) {
+  mlir::MLIRContext mlir_context(mlir::MLIRContext::Threading::DISABLED);
+  ABSL_ASSIGN_OR_RETURN(std::unique_ptr<TilingSpace> tiling_space,
+                   TilingSpace::Create(analysis.fusion(), &mlir_context));
+  const bool enable_same_shape_multi_output_fusion =
+      analysis.fusion_root(0)
+          .instruction()
+          .GetModule()
+          ->config()
+          .debug_options()
+          .xla_gpu_experimental_enable_same_shape_multi_output_fusion();
+  ABSL_ASSIGN_OR_RETURN(llvm::SmallVector<int64_t> tile_sizes,
+                   xtile::GetTilingSpaceConcreteSizes(
+                       *tiling_space, block_level_parameters,
+                       enable_same_shape_multi_output_fusion));
+  ABSL_RETURN_IF_ERROR(
+      tiling_space->AssignTileSizes(GetPaddedTileSizes(tile_sizes)));
+  ABSL_ASSIGN_OR_RETURN(
+      TiledHloComputation tiled_computation,
+      TiledHloComputation::Tile(analysis.fusion(), std::move(tiling_space)));
+  tiled_computation.Simplify();
+  ABSL_ASSIGN_OR_RETURN(
+      Schedule schedule,
+      GetSchedule(tiled_computation, block_level_parameters.num_tiles_per_pid));
+  return schedule.num_pids;
 }
 }  // namespace
 
-std::optional<TritonFusion::LaunchConfig> TritonFusion::GetLaunchConfig(
+absl::StatusOr<std::optional<TritonFusion::LaunchConfig>>
+TritonFusion::GetLaunchConfig(
     const HloFusionAnalysis* analysis,
     std::optional<se::ThreadDim> thread_dims_override) {
   if (!analysis->fusion_backend_config().has_block_level_fusion_config()) {
@@ -427,38 +413,8 @@ std::optional<TritonFusion::LaunchConfig> TritonFusion::GetLaunchConfig(
       BlockLevelParameters::FromBlockLevelFusionConfig(
           analysis->fusion_backend_config().block_level_fusion_config());
 
-  CHECK_EQ(analysis->fusion_root_count(),
-           block_level_parameters.output_tile_sizes.size());
-  // `TilingSpace` tiles a tuple-shaped root over its first output. The other
-  // outputs have the same tiles (variadic reduce) or are not tiled (scan
-  // carries), so the first output gives the number of tiles.
-  // TODO(b/597047041): Compute the number of tiles in `codegen/tiling`.
-  auto root_dimensions = [&](int64_t i) {
-    const Shape& shape = analysis->fusion_root(i).shape();
-    return (shape.IsTuple() ? shape.tuple_shapes(0) : shape).dimensions();
-  };
-  int64_t num_tiles =
-      GetNumberOfTiles(*analysis, root_dimensions(0),
-                       block_level_parameters.output_tile_sizes[0]);
-  for (int64_t i = 1; i < analysis->fusion_root_count(); ++i) {
-    int64_t root_tiles =
-        GetNumberOfTiles(*analysis, root_dimensions(i),
-                         block_level_parameters.output_tile_sizes[i]);
-    if (analysis->fusion_backend_config().kind() ==
-        kTritonCollectiveFusionKind) {
-      // Variadic collective fusion: each output has its own tile size, and
-      // smaller outputs are padded with masked-out tiles to match the largest
-      // output's tile count. So the launch grid is the max across outputs.
-      num_tiles = std::max(num_tiles, root_tiles);
-    } else {
-      // We expect all roots to have the same number of tiles. Otherwise we
-      // cannot codegen it.
-      CHECK_EQ(root_tiles, num_tiles);
-    }
-  }
-
-  int64_t num_blocks =
-      CeilOfRatio<int64_t>(num_tiles, block_level_parameters.num_tiles_per_pid);
+  ABSL_ASSIGN_OR_RETURN(int64_t num_blocks,
+                   GetNumPids(*analysis, block_level_parameters));
 
   LaunchConfig launch_config;
   std::optional<se::ClusterDim> cluster_dims;
@@ -483,7 +439,7 @@ std::optional<TritonFusion::LaunchConfig> TritonFusion::GetLaunchConfig(
       LaunchDimensions{se::BlockDim(num_blocks), thread_dims, cluster_dims};
 
   launch_config.block_level_parameters = std::move(block_level_parameters);
-  return launch_config;
+  return std::optional<LaunchConfig>(std::move(launch_config));
 }
 
 }  // namespace gpu

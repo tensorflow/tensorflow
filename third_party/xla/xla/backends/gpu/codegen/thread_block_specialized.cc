@@ -456,12 +456,15 @@ NestedKernelSpec BuildNestedKernelSpecImpl(
 
   if (analysis.emitter_fusion_kind() ==
       HloFusionAnalysis::EmitterFusionKind::kTriton) {
-    std::optional<TritonFusion::LaunchConfig> launch_config =
+    absl::StatusOr<std::optional<TritonFusion::LaunchConfig>> launch_config =
         TritonFusion::GetLaunchConfig(&analysis);
-    CHECK(launch_config.has_value())
+    CHECK_OK(launch_config)
         << "Failed to get launch config for nested Triton fusion: "
         << analysis.fusion().ToString();
-    spec.launch_dims = launch_config->launch_dimensions;
+    CHECK(launch_config->has_value())
+        << "Failed to get launch config for nested Triton fusion: "
+        << analysis.fusion().ToString();
+    spec.launch_dims = (*launch_config)->launch_dimensions;
     spec.kind = NestedKernelSpec::Kind::kLeaf;
     return spec;
   }
@@ -821,8 +824,8 @@ ThreadBlockSpecializedFusion::CreateAndLowerMLIRModule(
 
     if (nested_analysis.emitter_fusion_kind() ==
         HloFusionAnalysis::EmitterFusionKind::kTriton) {
-      std::optional<TritonFusion::LaunchConfig> launch_config =
-          TritonFusion::GetLaunchConfig(&nested_analysis);
+      ABSL_ASSIGN_OR_RETURN(std::optional<TritonFusion::LaunchConfig> launch_config,
+                       TritonFusion::GetLaunchConfig(&nested_analysis));
       TF_RET_CHECK(launch_config.has_value());
 
       ABSL_ASSIGN_OR_RETURN(

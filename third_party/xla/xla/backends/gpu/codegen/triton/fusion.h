@@ -57,8 +57,9 @@ class TritonFusion : public FusionInterface {
       KernelReuseCache::Kernel)>;
 
   // Returns the launch config for Triton fusions that have a block level fusion
-  // config.
-  // Not supported for MatMul fusions yet.
+  // config, or `std::nullopt` when `block_level_fusion_config` is missing
+  // (e.g., MatMul fusions, which are not supported yet). Returns an error
+  // status if tiling or scheduling fails.
   //
   // If `thread_dims_override` is provided, it is used instead of the thread
   // dimensions calculated in the function.
@@ -66,7 +67,7 @@ class TritonFusion : public FusionInterface {
   // compilation, but there are use-cases where we want to call the function
   // without compiling, e.g. during cost modelling. In that case, the function
   // calculates the values.
-  static std::optional<LaunchConfig> GetLaunchConfig(
+  static absl::StatusOr<std::optional<LaunchConfig>> GetLaunchConfig(
       const HloFusionAnalysis* analysis,
       std::optional<se::ThreadDim> thread_dims_override = std::nullopt);
 

@@ -25,6 +25,7 @@ limitations under the License.
 #include "absl/algorithm/container.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
+#include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
@@ -112,17 +113,23 @@ std::optional<LaunchDimensions> GetLaunchDimensions(
     launch_dims = ThreadBlockSpecializedFusion(analysis).launch_dimensions();
   } else if (analysis.emitter_fusion_kind() ==
              HloFusionAnalysis::EmitterFusionKind::kTriton) {
-    std::optional<TritonFusion::LaunchConfig> launch_config =
+    absl::StatusOr<std::optional<TritonFusion::LaunchConfig>> launch_config =
         TritonFusion::GetLaunchConfig(&analysis);
-    if (!launch_config.has_value()) {
+    if (!launch_config.ok()) {
+      VLOG(2) << "Failed to compute launch config for Triton fusion: "
+              << launch_config.status();
       return std::nullopt;
     }
-    if (launch_config->block_level_parameters.is_tma_allowed ||
-        launch_config->block_level_parameters.is_warp_specialization_allowed ||
-        launch_config->launch_dimensions.cluster_dims().has_value()) {
+    if (!launch_config->has_value()) {
       return std::nullopt;
     }
-    launch_dims = launch_config->launch_dimensions;
+    const TritonFusion::LaunchConfig& config = **launch_config;
+    if (config.block_level_parameters.is_tma_allowed ||
+        config.block_level_parameters.is_warp_specialization_allowed ||
+        config.launch_dimensions.cluster_dims().has_value()) {
+      return std::nullopt;
+    }
+    launch_dims = config.launch_dimensions;
   } else if (std::unique_ptr<MlirKernelEmitter> emitter =
                  ThreadBlockSpecializedFusion::CreateNativeNestedEmitter(
                      analysis)) {

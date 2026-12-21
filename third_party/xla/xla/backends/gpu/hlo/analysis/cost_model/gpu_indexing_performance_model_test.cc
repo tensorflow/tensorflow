@@ -28,7 +28,9 @@ limitations under the License.
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/log/check.h"
+#include "absl/status/status.h"
 #include "absl/status/status_macros.h"
+#include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
@@ -193,6 +195,28 @@ ENTRY e {
       indexing_cost_model_.EstimateRunTimeForTriton(root, &custom_params));
 
   EXPECT_NE(result_with_custom.exec_time, result_default.exec_time);
+}
+
+TEST_F(GpuIndexingPerformanceModelTest,
+       EstimateRunTimeForTritonWithoutBlockLevelConfigReturnsInvalidArgument) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
+HloModule m
+
+triton_fusion {
+  p0 = f32[128] parameter(0)
+  ROOT neg = f32[128] negate(p0)
+}
+
+ENTRY e {
+  p0 = f32[128] parameter(0)
+  ROOT fusion = f32[128] fusion(p0), kind=kCustom, calls=triton_fusion,
+    backend_config={"fusion_backend_config": {"kind": "__triton"}}
+}
+)"));
+
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  EXPECT_THAT(indexing_cost_model_.EstimateRunTimeForTriton(root, nullptr),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
 TEST_F(GpuIndexingPerformanceModelTest, TritonGemmComputeBoundBf16NumStages1) {

@@ -25,6 +25,7 @@ limitations under the License.
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/time/time.h"
@@ -179,9 +180,13 @@ LaunchDimensions GpuPerformanceModelBase::EstimateFusionLaunchDimensions(
   // launch dimensions only for SoftMax fusions.
   if (const auto* triton_emitter =
           dynamic_cast<const TritonFusion*>(emitter.get())) {
-    if (std::optional<TritonFusion::LaunchConfig> launch_config =
-            TritonFusion::GetLaunchConfig(&fusion_analysis)) {
-      return launch_config->launch_dimensions;
+    absl::StatusOr<std::optional<TritonFusion::LaunchConfig>> launch_config =
+        TritonFusion::GetLaunchConfig(&fusion_analysis);
+    if (!launch_config.ok()) {
+      VLOG(2) << "Failed to compute launch config for Triton fusion: "
+              << launch_config.status();
+    } else if (launch_config->has_value()) {
+      return (*launch_config)->launch_dimensions;
     }
   }
 
