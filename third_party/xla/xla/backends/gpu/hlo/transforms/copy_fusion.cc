@@ -119,6 +119,7 @@ bool IsEligibleFusionForCopyFusion(
 
 bool IsEligibleBitcast(const HloInstruction& instr) {
   return HloPredicateIsOp<HloOpcode::kBitcast>(&instr) &&
+         !instr.HasControlDependencies() &&
          hlo_instruction_utils::KeepsBitwidth(instr);
 }
 
@@ -205,28 +206,32 @@ absl::Status FoldCopiesIntoFusion(HloInstruction* fusion,
       CollectRootElements(fusion);
   tuple_elements.reserve(tuple_elements.size() + copies.size());
   for (const ResolvedCopy& cand : copies) {
-    HloInstruction* clone_operand = cand.source;
+    HloInstruction* fused_copy = fused_comp->AddInstruction(
+        cand.copy->CloneWithNewOperands(cand.source->shape(), {cand.source}));
     if (cand.bitcast != nullptr) {
-      clone_operand =
-          fused_comp->AddInstruction(cand.bitcast->CloneWithNewOperands(
-              cand.bitcast->shape(), {clone_operand}));
+      // `cand.copy` may have a sharding sized for `cand.bitcast->shape()`,
+      // which can be incompatible with `cand.source->shape()`.
+      fused_copy->clear_sharding();
     }
-    clone_operand = fused_comp->AddInstruction(
-        cand.copy->CloneWithNewOperands(cand.copy->shape(), {clone_operand}));
-    tuple_elements.push_back(clone_operand);
+    tuple_elements.push_back(fused_copy);
   }
   return ReplaceFusionRootWithTuple(fusion, tuple_elements);
 }
 
-absl::Status ReplaceCopiesWithGtes(HloInstruction* fusion,
-                                   int64_t first_output_idx,
-                                   absl::Span<HloInstruction* const> copies) {
+absl::Status ReplaceCopiesWithFusionOutputs(
+    HloInstruction* fusion, int64_t first_output_idx,
+    absl::Span<const ResolvedCopy> copies) {
   HloComputation* parent = fusion->parent();
   for (size_t i = 0; i < copies.size(); ++i) {
-    HloInstruction* gte =
+    const ResolvedCopy& cand = copies[i];
+    HloInstruction* replacement =
         parent->AddInstruction(HloInstruction::CreateGetTupleElement(
             fusion, first_output_idx + static_cast<int64_t>(i)));
-    ABSL_RETURN_IF_ERROR(parent->ReplaceInstruction(copies[i], gte));
+    if (cand.bitcast != nullptr) {
+      replacement = parent->AddInstruction(
+          HloInstruction::CreateBitcast(cand.bitcast->shape(), replacement));
+    }
+    ABSL_RETURN_IF_ERROR(parent->ReplaceInstruction(cand.copy, replacement));
   }
   return absl::OkStatus();
 }
@@ -298,7 +303,7 @@ absl::Status ApplyFusionRewrite(const FusionRewrite& rewrite) {
     ABSL_RETURN_IF_ERROR(
         hlo->ReplaceAllUsesWithDifferentShape(rewrite.other_users, gte0));
   }
-  return ReplaceCopiesWithGtes(hlo, old_outputs, rewrite.copies);
+  return ReplaceCopiesWithFusionOutputs(hlo, old_outputs, resolved);
 }
 
 absl::Status ApplyCopyFusions(absl::Span<const FusionRewrite> rewrites) {
