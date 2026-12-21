@@ -3234,6 +3234,8 @@ absl::Status HloEvaluator::HandleGather(const HloInstruction* gather) {
     SetEvaluatedLiteralFor(gather, std::move(result));
     return absl::OkStatus();
   }
+  const bool unsigned_indices = primitive_util::IsUnsignedIntegralType(
+      start_indices.shape().element_type());
 
   auto gather_inner_loop_body =
       [&](absl::Span<const int64_t> output_window_index,
@@ -3255,12 +3257,19 @@ absl::Status HloEvaluator::HandleGather(const HloInstruction* gather) {
       int64_t output_dim_size =
           output_dim == -1 ? 1 : shape.dimensions(output_dim);
       // Clamp the gather index so that the gather region fits in the operand.
-      // input_index_clamped[i] = clamp(input_gather_index[i], 0,
-      //                                       operand_shape.dimensions(i) -
-      //                                       output_dim_size);
+      // For unsigned start indices (notably `u64` values >= 2^63, which
+      // `GetIntegralAsS64` returns as negative `int64_t` bit patterns), compare
+      // in `uint64_t` so out-of-bounds values clamp to `max_start_index`
+      // instead of 0.
+      const int64_t max_start_index =
+          operand_shape.dimensions(i) - output_dim_size;
       input_index_clamped[i] =
-          std::min(operand_shape.dimensions(i) - output_dim_size,
-                   std::max(int64_t{0}, input_gather_index[i]));
+          unsigned_indices
+              ? static_cast<int64_t>(std::min<uint64_t>(
+                    static_cast<uint64_t>(input_gather_index[i]),
+                    static_cast<uint64_t>(max_start_index)))
+              : std::min(max_start_index,
+                         std::max(int64_t{0}, input_gather_index[i]));
     }
     for (int i = 0, e = input_index.size(); i < e; i++) {
       input_index[i] = input_index_clamped[i] + input_window_index[i];

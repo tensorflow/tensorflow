@@ -5847,6 +5847,50 @@ ENTRY main {
   EXPECT_TRUE(LiteralTestUtil::Equal(operand, result));
 }
 
+TEST_F(HloEvaluatorTest, EvaluateGatherUnsigned64BitIndicesClampToUpperBound) {
+  constexpr absl::string_view kHloText = R"hlo(
+HloModule gather_u64
+
+ENTRY main {
+  operand = s32[3,2] parameter(0)
+  indices = u64[8] parameter(1)
+  ROOT gather = s32[8,2] gather(operand, indices),
+      offset_dims={1},
+      collapsed_slice_dims={0},
+      start_index_map={0},
+      index_vector_dim=1,
+      slice_sizes={1,2}
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(m_, ParseAndReturnVerifiedModule(kHloText));
+
+  const Literal operand =
+      LiteralUtil::CreateR2<int32_t>({{10, 11}, {20, 21}, {30, 31}});
+  const Literal start_indices = LiteralUtil::CreateR1<uint64_t>({
+      0,
+      1,
+      2,
+      3,
+      std::numeric_limits<uint32_t>::max(),
+      static_cast<uint64_t>(std::numeric_limits<int64_t>::max()),
+      uint64_t{1} << 63,
+      std::numeric_limits<uint64_t>::max(),
+  });
+  const Literal expected = LiteralUtil::CreateR2<int32_t>({
+      {10, 11},
+      {20, 21},
+      {30, 31},
+      {30, 31},
+      {30, 31},
+      {30, 31},
+      {30, 31},
+      {30, 31},
+  });
+
+  ASSERT_OK_AND_ASSIGN(Literal result, Evaluate({&operand, &start_indices}));
+  EXPECT_TRUE(LiteralTestUtil::Equal(expected, result));
+}
+
 TEST_F(HloEvaluatorTest, EvaluateScatter_TensorFlowScatterV1_Update) {
   const char* hlo_text = R"(
 HloModule TensorFlowScatterV1
