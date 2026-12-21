@@ -47,6 +47,7 @@ using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
 using ::testing::ElementsAre;
 using ::testing::Eq;
+using ::testing::HasSubstr;
 using ::testing::IsEmpty;
 
 constexpr llvm::StringRef kAddMlir = R"mlir(
@@ -175,7 +176,8 @@ TEST_F(RegionListenerTest, NormalExitPassesTerminatorResultsToLeaveRegion) {
 TEST_F(RegionListenerTest, NestedOpFailureStillPairsLeaveRegionInLifoOrder) {
   RecordingListener listener;
   EXPECT_THAT(Run(kNestedCallMlir, MakeOptions(listener)),
-              StatusIs(absl::StatusCode::kInvalidArgument));
+              StatusIs(absl::StatusCode::kUnimplemented,
+                       HasSubstr("unsupported op: arith.subi")));
   // arith.subi is unsupported inside @callee.
   EXPECT_THAT(listener.events(), ElementsAre("enter:main", "op:func.call",
                                              "enter:callee", "leave", "leave"));
@@ -187,10 +189,77 @@ TEST_F(RegionListenerTest, MaxStepsExhaustionStillCallsLeaveRegion) {
   InterpreterOptions options = MakeOptions(listener);
   options.max_steps = 1;
   EXPECT_THAT(Run(kAddMlir, std::move(options)),
-              StatusIs(absl::StatusCode::kInvalidArgument));
+              StatusIs(absl::StatusCode::kResourceExhausted,
+                       HasSubstr("maximum number of steps exceeded")));
+  EXPECT_THAT(listener.events(),
+              ElementsAre("enter:main", "op:arith.addi", "leave"));
+  EXPECT_THAT(listener.leave_results(), ElementsAre(IsEmpty()));
+}
+
+TEST_F(RegionListenerTest,
+       MaxStepsExhaustionBeforeUnsupportedOpInNestedRegionUnwindsBoth) {
+  RecordingListener listener;
+  InterpreterOptions options = MakeOptions(listener);
+  options.max_steps = 1;
+  EXPECT_THAT(Run(kNestedCallMlir, std::move(options)),
+              StatusIs(absl::StatusCode::kResourceExhausted,
+                       HasSubstr("maximum number of steps exceeded")));
+  EXPECT_THAT(listener.events(), ElementsAre("enter:main", "op:func.call",
+                                             "enter:callee", "leave", "leave"));
+  EXPECT_THAT(listener.leave_results(), ElementsAre(IsEmpty(), IsEmpty()));
+}
+
+TEST_F(RegionListenerTest, MaxStepsExactBudgetSucceeds) {
+  // kAddMlir contains exactly 2 ops (arith.addi and func.return).
+  RecordingListener listener;
+  InterpreterOptions options = MakeOptions(listener);
+  options.max_steps = 2;
+  EXPECT_THAT(Run(kAddMlir, std::move(options)),
+              IsOkAndHolds(ElementsAre(Eq(InterpreterValue{int32_t{7}}))));
   EXPECT_THAT(listener.events(), ElementsAre("enter:main", "op:arith.addi",
                                              "op:func.return", "leave"));
+}
+
+class NonPositiveMaxStepsTest : public RegionListenerTest,
+                                public testing::WithParamInterface<int64_t> {};
+
+TEST_P(NonPositiveMaxStepsTest, ExecutesZeroOpsAndCallsLeaveRegion) {
+  RecordingListener listener;
+  InterpreterOptions options = MakeOptions(listener);
+  options.max_steps = GetParam();
+  EXPECT_THAT(Run(kAddMlir, std::move(options)),
+              StatusIs(absl::StatusCode::kResourceExhausted,
+                       HasSubstr("maximum number of steps exceeded")));
+  EXPECT_THAT(listener.events(), ElementsAre("enter:main", "leave"));
   EXPECT_THAT(listener.leave_results(), ElementsAre(IsEmpty()));
+}
+
+INSTANTIATE_TEST_SUITE_P(ZeroAndNegative, NonPositiveMaxStepsTest,
+                         testing::Values(0, -1),
+                         [](const testing::TestParamInfo<int64_t>& info) {
+                           return info.param == 0 ? "Zero" : "Negative";
+                         });
+
+TEST_F(RegionListenerTest, AddFailurePreservesFirstStatusAndInvokesHandler) {
+  std::vector<std::string> messages;
+  InterpreterOptions options;
+  options.error_handler = [&](llvm::StringRef message) {
+    messages.push_back(message.str());
+  };
+  options.op_lookup = [](llvm::StringRef) -> InterpreterFunction {
+    return [](MutableArrayRef<InterpreterValue>, mlir::Operation*,
+              InterpreterState& state) -> SmallVector<InterpreterValue> {
+      state.AddFailure(absl::OutOfRangeError("first failure"));
+      state.AddFailure(absl::InternalError("second failure"));
+      state.AddFailure("third untyped failure");
+      return {};
+    };
+  };
+
+  EXPECT_THAT(Run(kAddMlir, std::move(options)),
+              StatusIs(absl::StatusCode::kOutOfRange, "first failure"));
+  EXPECT_THAT(messages, ElementsAre("first failure", "second failure",
+                                    "third untyped failure"));
 }
 
 TEST_F(RegionListenerTest, FailureInEnterRegionSkipsOpsAndCallsLeaveRegion) {
@@ -208,6 +277,8 @@ TEST_F(RegionListenerTest, FailureInEnterRegionSkipsOpsAndCallsLeaveRegion) {
       Interpret(state, entry.getBody(),
                 {InterpreterValue{int32_t{3}}, InterpreterValue{int32_t{4}}});
   EXPECT_TRUE(state.HasFailure());
+  EXPECT_THAT(state.GetFailure(),
+              StatusIs(absl::StatusCode::kUnknown, "enter region failed"));
   EXPECT_THAT(results, IsEmpty());
   EXPECT_THAT(listener.events(), ElementsAre("enter:main", "leave"));
   EXPECT_THAT(listener.leave_results(), ElementsAre(IsEmpty()));

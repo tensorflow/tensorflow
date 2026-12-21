@@ -24,6 +24,8 @@ limitations under the License.
 #include <optional>
 #include <utility>
 
+#include "absl/base/attributes.h"
+#include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/SmallVector.h"
@@ -95,17 +97,25 @@ class InterpreterState {
                    InterpreterOptions options);
 
   void Step() {
-    if (remaining_steps_ == 0) {
-      AddFailure("maximum number of steps exceeded");
+    if (remaining_steps_ <= 0) {
+      AddFailure(
+          absl::ResourceExhaustedError("maximum number of steps exceeded"));
       return;
     }
     --remaining_steps_;
   }
+  // Records a failure status. Requires `!status.ok()`. Preserves the first
+  // recorded failure across unwinds, while invoking `options_.error_handler` on
+  // every call. The deprecated string overload records `absl::UnknownError`.
+  // `GetFailure()` returns `absl::OkStatus()` if no failure has occurred.
+  void AddFailure(const absl::Status& status);
+  ABSL_DEPRECATED("Use AddFailure(const absl::Status&) instead.")
   void AddFailure(llvm::StringRef failure);
-  bool HasFailure() const { return failed_; }
+  bool HasFailure() const { return !failure_status_.ok(); }
+  const absl::Status& GetFailure() const { return failure_status_; }
   void CheckSuccess(LogicalResult result, llvm::StringRef failure) {
     if (!result.succeeded()) {
-      AddFailure(failure);
+      AddFailure(absl::UnknownError(failure));
     }
   }
 
@@ -116,7 +126,7 @@ class InterpreterState {
  private:
   const mlir::SymbolTable& symbols_;
   InterpreterScope* top_scope_ = nullptr;
-  bool failed_ = false;
+  absl::Status failure_status_;
   InterpreterOptions options_;
   int64_t remaining_steps_ = std::numeric_limits<int64_t>::max();
 

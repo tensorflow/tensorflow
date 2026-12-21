@@ -44,6 +44,7 @@ namespace {
 
 using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
+using ::testing::AllOf;
 using ::testing::ElementsAre;
 using ::testing::Eq;
 using ::testing::HasSubstr;
@@ -150,7 +151,8 @@ TEST_F(OpLookupTest, CustomOpLookupOverridesGlobalAndDispatchesUnregisteredOp) {
     recorded_error = failure.str();
   };
   EXPECT_THAT(Run(kAddSubMlir, 3, 2, std::move(default_options)),
-              StatusIs(absl::StatusCode::kInvalidArgument));
+              StatusIs(absl::StatusCode::kUnimplemented,
+                       HasSubstr("unsupported op: arith.subi")));
   EXPECT_THAT(recorded_error, HasSubstr("unsupported op: arith.subi"));
 }
 
@@ -167,8 +169,12 @@ TEST_F(OpLookupTest, ReturningNullptrFailsWithoutGlobalFallbackOrBeforeOp) {
   };
 
   EXPECT_THAT(Run(kAddMlir, 1, 2, std::move(options)),
-              StatusIs(absl::StatusCode::kInvalidArgument));
-  EXPECT_THAT(recorded_error, HasSubstr("unsupported op: arith.addi"));
+              StatusIs(absl::StatusCode::kUnimplemented,
+                       AllOf(HasSubstr("unsupported op: arith.addi\n"),
+                             HasSubstr("arith.addi %arg0, %arg1 : i32"))));
+  EXPECT_THAT(recorded_error,
+              AllOf(HasSubstr("unsupported op: arith.addi\n"),
+                    HasSubstr("arith.addi %arg0, %arg1 : i32")));
   EXPECT_FALSE(listener.called);
 }
 
@@ -182,8 +188,84 @@ TEST_F(OpLookupTest, NullOpLookupPreservesDefaultGlobalRegistryBehavior) {
     recorded_error = failure.str();
   };
   EXPECT_THAT(Run(kAddSubMlir, 3, 4, std::move(options)),
-              StatusIs(absl::StatusCode::kInvalidArgument));
+              StatusIs(absl::StatusCode::kUnimplemented,
+                       HasSubstr("unsupported op: arith.subi")));
   EXPECT_THAT(recorded_error, HasSubstr("unsupported op: arith.subi"));
+}
+
+TEST_F(OpLookupTest, TypedHandlerTypeConversionFailureReturnsInternalError) {
+  OpRegistry registry;
+  registry.Register(
+      +[](InterpreterState&, arith::AddIOp, OpaqueHandle,
+          OpaqueHandle) -> InterpreterValue { return InterpreterValue{0}; });
+
+  InterpreterOptions options;
+  options.error_handler = [](llvm::StringRef) {};
+  options.op_lookup = [&registry](llvm::StringRef name) {
+    return registry.GetFunction(name);
+  };
+
+  EXPECT_THAT(Run(kAddMlir, 1, 2, std::move(options)),
+              StatusIs(absl::StatusCode::kInternal,
+                       HasSubstr("Unable to convert argument")));
+}
+
+TEST_F(OpLookupTest, TypedHandlerOpCastFailureReturnsInternalError) {
+  OpRegistry registry;
+  registry.Register(
+      +[](InterpreterState&, arith::SubIOp, int32_t,
+          int32_t) -> InterpreterValue { return InterpreterValue{0}; });
+  registry.RegisterAlias("arith.addi", "arith.subi");
+
+  InterpreterOptions options;
+  options.error_handler = [](llvm::StringRef) {};
+  options.op_lookup = [&registry](llvm::StringRef name) {
+    return registry.GetFunction(name);
+  };
+
+  EXPECT_THAT(Run(kAddMlir, 1, 2, std::move(options)),
+              StatusIs(absl::StatusCode::kInternal,
+                       HasSubstr("failed to cast op 'arith.addi'")));
+}
+
+TEST_F(OpLookupTest, TypedHandlerOperandCountMismatchReturnsInternalError) {
+  OpRegistry registry;
+  registry.Register(
+      +[](InterpreterState&, arith::AddIOp, int32_t) -> InterpreterValue {
+        return InterpreterValue{0};
+      });
+
+  InterpreterOptions options;
+  options.error_handler = [](llvm::StringRef) {};
+  options.op_lookup = [&registry](llvm::StringRef name) {
+    return registry.GetFunction(name);
+  };
+
+  EXPECT_THAT(Run(kAddMlir, 1, 2, std::move(options)),
+              StatusIs(absl::StatusCode::kInternal,
+                       HasSubstr("Op handler did not use all arguments")));
+}
+
+TEST_F(OpLookupTest,
+       TypedHandlerVariadicOperandCountMismatchReturnsInternalError) {
+  constexpr llvm::StringRef kVoidReturnMlir = R"mlir(
+    func.func @main(%arg0: i32, %arg1: i32) {
+      func.return
+    }
+  )mlir";
+  OpRegistry registry;
+  registry.Register(+[](InterpreterState&, func::ReturnOp, int32_t) {});
+
+  InterpreterOptions options;
+  options.error_handler = [](llvm::StringRef) {};
+  options.op_lookup = [&registry](llvm::StringRef name) {
+    return registry.GetFunction(name);
+  };
+
+  EXPECT_THAT(
+      Run(kVoidReturnMlir, 1, 2, std::move(options)),
+      StatusIs(absl::StatusCode::kInternal,
+               HasSubstr("Expected a single argument for the operand")));
 }
 
 }  // namespace

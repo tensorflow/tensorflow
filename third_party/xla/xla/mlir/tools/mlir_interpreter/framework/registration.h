@@ -22,6 +22,7 @@ limitations under the License.
 #include <type_traits>
 #include <utility>
 
+#include "absl/status/status.h"
 #include "absl/strings/str_cat.h"
 #include "llvm/ADT/Sequence.h"
 #include "llvm/ADT/SmallVector.h"
@@ -78,15 +79,16 @@ auto TypedInterpreterOpConvertArg(MutableArrayRef<InterpreterValue> args,
 
   if constexpr (single || optional) {
     if (args.size() != 1) {
-      state.AddFailure("Expected a single argument for the operand");
+      state.AddFailure(
+          absl::InternalError("Expected a single argument for the operand"));
       return ArgT{};
     }
   }
 
   auto fail = [&]() {
-    state.AddFailure(absl::StrCat("Unable to convert argument (variant index ",
-                                  args[0].storage.index(), ") to ",
-                                  llvm::getTypeName<ArgT>().str()));
+    state.AddFailure(absl::InternalError(absl::StrCat(
+        "Unable to convert argument (variant index ", args[0].storage.index(),
+        ") to ", llvm::getTypeName<ArgT>().str())));
     return ArgT{};
   };
 
@@ -200,9 +202,9 @@ class OpRegistry {
              InterpreterState& state) -> SmallVector<InterpreterValue> {
           auto cast = llvm::dyn_cast<Op>(op);
           if (!cast) {
-            state.AddFailure(absl::StrCat(
+            state.AddFailure(absl::InternalError(absl::StrCat(
                 "failed to cast op '", op->getName().getStringRef().str(),
-                "' to expected type (", llvm::getTypeName<Op>().str(), ")"));
+                "' to expected type (", llvm::getTypeName<Op>().str(), ")")));
             return {};
           }
           int64_t used_args = 0;
@@ -210,7 +212,8 @@ class OpRegistry {
             used_args += cast.getODSOperandIndexAndLength(i).second;
           }
           if (args.size() != used_args) {
-            state.AddFailure("Op handler did not use all arguments");
+            state.AddFailure(
+                absl::InternalError("Op handler did not use all arguments"));
             return {};
           }
 

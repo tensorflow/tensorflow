@@ -21,6 +21,7 @@ limitations under the License.
 #include <optional>
 #include <utility>
 
+#include "absl/log/check.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
@@ -36,6 +37,7 @@ limitations under the License.
 #include "mlir/IR/Operation.h"
 #include "mlir/IR/Region.h"
 #include "mlir/IR/SymbolTable.h"
+#include "mlir/Support/DebugStringHelper.h"
 #include "mlir/Support/LLVM.h"
 #include "xla/mlir/tools/mlir_interpreter/framework/interpreter_value.h"
 #include "xla/mlir/tools/mlir_interpreter/framework/registration.h"
@@ -45,15 +47,17 @@ namespace interpreter {
 
 SmallVector<InterpreterValue> Interpret(InterpreterState& state,
                                         Operation& op) {
+  state.Step();
+  if (state.HasFailure()) {
+    return {};
+  }
   llvm::StringRef op_name = op.getName().getStringRef();
   auto fn = state.GetOptions().op_lookup ? state.GetOptions().op_lookup(op_name)
                                          : detail::GetFunction(op_name);
   if (!fn) {
-    llvm::errs() << "Unsupported op: " << op_name << "\n";
-    op.print(llvm::errs());
-    llvm::errs() << "\n";
-    state.AddFailure(absl::StrCat(
-        "unsupported op: ", absl::string_view(op_name.data(), op_name.size())));
+    state.AddFailure(absl::UnimplementedError(
+        absl::StrCat("unsupported op: ", absl::string_view(op_name), "\n",
+                     mlir::debugString(op))));
     return {};
   }
   SmallVector<InterpreterValue> operands;
@@ -70,7 +74,6 @@ SmallVector<InterpreterValue> Interpret(InterpreterState& state,
     llvm::errs() << "Encountered failure while executing " << op << "\n";
   }
   state.GetOptions().listener->AfterOp(results);
-  state.Step();
   return results;
 }
 
@@ -134,16 +137,21 @@ InterpreterState::InterpreterState(const mlir::SymbolTable& symbols,
   }
 }
 
+void InterpreterState::AddFailure(const absl::Status& status) {
+  CHECK(!status.ok()) << "AddFailure requires a non-OK status";
+  failure_status_.Update(status);
+  options_.error_handler(status.message());
+}
+
 void InterpreterState::AddFailure(llvm::StringRef failure) {
-  failed_ = true;
-  options_.error_handler(failure);
+  AddFailure(absl::UnknownError(failure));
 }
 
 void InterpreterScope::Verify() const {
   for (auto& [_, value] : values_) {
     if (value.IsTensor() && value.GetBuffer() &&
         !value.GetBuffer()->GetFailure().empty()) {
-      state_.AddFailure(value.GetBuffer()->GetFailure());
+      state_.AddFailure(absl::UnknownError(value.GetBuffer()->GetFailure()));
       break;
     }
   }
@@ -160,7 +168,7 @@ absl::StatusOr<SmallVector<InterpreterValue>> RunInterpreter(
   InterpreterState state{symbols, std::move(options)};
   auto results = Interpret(state, function.getBody(), args);
   if (state.HasFailure()) {
-    return absl::InvalidArgumentError("Interpreter failed, check error logs");
+    return state.GetFailure();
   }
   return results;
 }
