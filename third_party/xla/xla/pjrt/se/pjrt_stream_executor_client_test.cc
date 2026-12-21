@@ -24,6 +24,7 @@ limitations under the License.
 #include <numeric>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -60,6 +61,7 @@ limitations under the License.
 #include "xla/parse_flags_from_env.h"
 #include "xla/pjrt/abstract_tracked_device_buffer.h"
 #include "xla/pjrt/common_pjrt_client.h"
+#include "xla/pjrt/device_event.h"
 #include "xla/pjrt/host_memory_allocator.h"
 #include "xla/pjrt/linearize_throttler.h"
 #include "xla/pjrt/pjrt_client.h"
@@ -69,6 +71,7 @@ limitations under the License.
 #include "xla/pjrt/plugin/xla_cpu/cpu_topology_description.h"
 #include "xla/pjrt/proto/compile_options.pb.h"
 #include "xla/pjrt/raw_buffer.h"
+#include "xla/pjrt/raw_pjrt_client.h"
 #include "xla/pjrt/se/local_device_state.h"
 #include "xla/pjrt/se/stream_executor_executable.h"
 #include "xla/pjrt/se/stream_executor_platform_id_mapping.h"
@@ -160,6 +163,7 @@ namespace {
 using ::absl_testing::StatusIs;
 using ::testing::ElementsAre;
 using ::testing::HasSubstr;
+using ::testing::Optional;
 using ::tsl::proto_testing::EqualsProto;
 
 std::shared_ptr<const xla::PjRtTopologyDescription>
@@ -1439,6 +1443,149 @@ TEST(PjRtStreamExecutorClientTest,
                                                        /*transfer_size=*/-1),
               StatusIs(absl::StatusCode::kInvalidArgument));
   EXPECT_THAT(dst, ElementsAre(0, 0, 0));
+}
+
+TEST(PjRtStreamExecutorClientTest,
+     DelayedSlicedDeviceRawBufferCopyRawDeviceToHostWaitsForFulfillment) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<CommonPjRtClient> client, GetClient());
+  PjRtMemorySpace* memory_space = client->memory_spaces()[0];
+  ASSERT_OK_AND_ASSIGN(
+      PjRtRawBufferRef backing_raw,
+      MakeRawBufferWithValues(*client, memory_space, {10, 20, 30, 40}));
+
+  PjRtRawBufferRef channel_raw;
+  PjRtFulfillAliasRawBufferCallbackRef fulfill_cb;
+  ASSERT_OK_AND_ASSIGN(std::tie(channel_raw, fulfill_cb),
+                       client->raw_client()->CreateRawBufferChannel(
+                           memory_space->ToCApiPtr(), 4 * sizeof(int32_t)));
+  ASSERT_OK_AND_ASSIGN(
+      PjRtRawBufferRef slice,
+      channel_raw->Slice(sizeof(int32_t), 2 * sizeof(int32_t)));
+
+  std::vector<int32_t> dst(2, 0);
+  Future<> read_future =
+      slice->CopyRawDeviceToHost(dst.data(), /*offset=*/0, 2 * sizeof(int32_t));
+  EXPECT_FALSE(read_future.IsReady());
+
+  ASSERT_OK(PjRtFulfillAliasRawBufferCallbackInterface::FulfillBuffer(
+      std::move(fulfill_cb), std::move(backing_raw)));
+  EXPECT_OK(read_future.Await());
+  EXPECT_THAT(dst, ElementsAre(20, 30));
+}
+
+TEST(PjRtStreamExecutorClientTest,
+     DelayedSlicedDeviceRawBufferCopyRawHostToDeviceWaitsForFulfillment) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<CommonPjRtClient> client, GetClient());
+  PjRtMemorySpace* memory_space = client->memory_spaces()[0];
+  ASSERT_OK_AND_ASSIGN(
+      PjRtRawBufferRef backing_raw,
+      MakeRawBufferWithValues(*client, memory_space, {10, 20, 30, 40}));
+
+  PjRtRawBufferRef channel_raw;
+  PjRtFulfillAliasRawBufferCallbackRef fulfill_cb;
+  ASSERT_OK_AND_ASSIGN(std::tie(channel_raw, fulfill_cb),
+                       client->raw_client()->CreateRawBufferChannel(
+                           memory_space->ToCApiPtr(), 4 * sizeof(int32_t)));
+  ASSERT_OK_AND_ASSIGN(
+      PjRtRawBufferRef slice,
+      channel_raw->Slice(sizeof(int32_t), 2 * sizeof(int32_t)));
+
+  std::vector<int32_t> src = {77, 88};
+  Future<> write_future =
+      slice->CopyRawHostToDevice(src.data(), /*offset=*/0, 2 * sizeof(int32_t));
+  EXPECT_FALSE(write_future.IsReady());
+
+  ASSERT_OK(PjRtFulfillAliasRawBufferCallbackInterface::FulfillBuffer(
+      std::move(fulfill_cb), backing_raw));
+  EXPECT_OK(write_future.Await());
+
+  std::vector<int32_t> parent_read(4, 0);
+  EXPECT_OK(backing_raw
+                ->CopyRawDeviceToHost(parent_read.data(), /*offset=*/0,
+                                      4 * sizeof(int32_t))
+                .Await());
+  EXPECT_THAT(parent_read, ElementsAre(10, 77, 88, 40));
+}
+
+TEST(PjRtStreamExecutorClientTest,
+     DelayedSlicedDeviceRawBufferCopyRawPropagatesChannelError) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<CommonPjRtClient> client, GetClient());
+  PjRtMemorySpace* memory_space = client->memory_spaces()[0];
+
+  PjRtRawBufferRef channel_raw;
+  PjRtFulfillAliasRawBufferCallbackRef fulfill_cb;
+  ASSERT_OK_AND_ASSIGN(std::tie(channel_raw, fulfill_cb),
+                       client->raw_client()->CreateRawBufferChannel(
+                           memory_space->ToCApiPtr(), 4 * sizeof(int32_t)));
+  ASSERT_OK_AND_ASSIGN(
+      PjRtRawBufferRef slice,
+      channel_raw->Slice(sizeof(int32_t), 2 * sizeof(int32_t)));
+
+  std::vector<int32_t> pending_dst(2, 0);
+  Future<> pending_d2h = slice->CopyRawDeviceToHost(
+      pending_dst.data(), /*offset=*/0, 2 * sizeof(int32_t));
+  std::vector<int32_t> pending_src = {1, 2};
+  Future<> pending_h2d = slice->CopyRawHostToDevice(
+      pending_src.data(), /*offset=*/0, 2 * sizeof(int32_t));
+  EXPECT_FALSE(pending_d2h.IsReady());
+  EXPECT_FALSE(pending_h2d.IsReady());
+
+  PjRtFulfillAliasRawBufferCallbackInterface::FulfillError(
+      std::move(fulfill_cb), absl::InternalError("channel failed"));
+
+  EXPECT_THAT(pending_d2h.Await(), StatusIs(absl::StatusCode::kInternal,
+                                            HasSubstr("channel failed")));
+  EXPECT_THAT(pending_h2d.Await(), StatusIs(absl::StatusCode::kInternal,
+                                            HasSubstr("channel failed")));
+}
+
+TEST(PjRtStreamExecutorClientTest,
+     DelayedSlicedDeviceRawBufferCopyRawPropagatesDependencyError) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<CommonPjRtClient> client, GetClient());
+  PjRtMemorySpace* memory_space = client->memory_spaces()[0];
+
+  // Leave the channel unfulfilled to mirror a failed execution whose delayed
+  // output allocation is never constructed.
+  PjRtRawBufferRef channel_raw;
+  PjRtFulfillAliasRawBufferCallbackRef fulfill_cb;
+  ASSERT_OK_AND_ASSIGN(std::tie(channel_raw, fulfill_cb),
+                       client->raw_client()->CreateRawBufferChannel(
+                           memory_space->ToCApiPtr(), 4 * sizeof(int32_t)));
+  ASSERT_OK_AND_ASSIGN(
+      PjRtRawBufferRef slice,
+      channel_raw->Slice(sizeof(int32_t), 2 * sizeof(int32_t)));
+
+  PjRtDeviceEventPromiseRef dep_promise;
+  PjRtDeviceEventRef dep_event;
+  ASSERT_OK_AND_ASSIGN(
+      std::tie(dep_promise, dep_event),
+      client->CreateLinkedEventPromise(memory_space, "test_dep"));
+
+  std::vector<int32_t> buf(2, 0);
+  ASSERT_OK_AND_ASSIGN(
+      PjRtDeviceEventRef d2h_event,
+      slice->CopyRawDeviceToHostAndReturnEvent(
+          buf.data(), /*offset=*/0, 2 * sizeof(int32_t), {dep_event}));
+  ASSERT_OK_AND_ASSIGN(
+      PjRtDeviceEventRef h2d_event,
+      slice->CopyRawHostToDeviceAndReturnEvent(
+          buf.data(), /*offset=*/0, 2 * sizeof(int32_t), {dep_event}));
+
+  dep_promise.SetError(absl::InternalError("exec failed"));
+
+  tsl::BlockUntilReady(d2h_event.async_value());
+  tsl::BlockUntilReady(h2d_event.async_value());
+  EXPECT_THAT(d2h_event.GetErrorIfPresent(),
+              Optional(StatusIs(absl::StatusCode::kInternal,
+                                HasSubstr("exec failed"))));
+  EXPECT_THAT(h2d_event.GetErrorIfPresent(),
+              Optional(StatusIs(absl::StatusCode::kInternal,
+                                HasSubstr("exec failed"))));
+
+  // Clean up the channel after verifying neither transfer waited on it, since
+  // RawSEDeviceMemory::CreateSlice holds a ref to the parent in AndThen.
+  PjRtFulfillAliasRawBufferCallbackInterface::FulfillError(
+      std::move(fulfill_cb), absl::CancelledError("test teardown"));
 }
 
 }  // namespace
