@@ -2567,5 +2567,245 @@ TEST_F(TiledHloTest,
   EXPECT_THAT(tilings.candidates, IsSupersetOf(tilings.accepted));
 }
 
+const TiledHloInstruction* FindTiledInstruction(
+    absl::Span<const TiledHloInstruction* const> instructions,
+    const HloInstruction* hlo) {
+  for (const TiledHloInstruction* instr : instructions) {
+    if (instr->hlo() == hlo) {
+      return instr;
+    }
+    for (const TiledHloRegion& nested : instr->hlo_regions()) {
+      if (const TiledHloInstruction* found =
+              FindTiledInstruction(nested.instructions(), hlo)) {
+        return found;
+      }
+    }
+  }
+  return nullptr;
+}
+
+TEST_F(TiledHloTest, GatherCreatesRegionForDataAndHoistsIndexInvariantBias) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+    HloModule m
+    f {
+      p0 = f32[64,200] parameter(0)
+      bias = f32[64] parameter(1)
+      indices = s32[16,1] parameter(2)
+      tr = f32[200,64] transpose(p0), dimensions={1,0}
+      bcast = f32[200,64] broadcast(bias), dimensions={1}
+      add = f32[200,64] add(tr, bcast)
+      ROOT g = f32[16,64] gather(add, indices),
+        offset_dims={1}, collapsed_slice_dims={0}, start_index_map={0},
+        index_vector_dim=1, slice_sizes={1,64}
+    }
+    ENTRY e {
+      p0 = f32[64,200] parameter(0)
+      bias = f32[64] parameter(1)
+      indices = s32[16,1] parameter(2)
+      ROOT fusion = f32[16,64] fusion(p0, bias, indices), kind=kCustom, calls=f
+    })hlo"));
+  HloInstruction* fusion = module->entry_computation()->root_instruction();
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
+  ASSERT_OK_AND_ASSIGN(auto tiling_space,
+                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK(tiling_space->AssignTileSizes({4, 32}));
+  ASSERT_OK_AND_ASSIGN(
+      TiledHloComputation tiled,
+      TiledHloComputation::Tile(*fusion_adaptor, std::move(tiling_space)));
+  tiled.SortInstructionsPostOrder();
+
+  const TiledHloInstruction* gather_tiled = tiled.roots()[0];
+  ASSERT_EQ(gather_tiled->hlo_regions().size(), 1);
+  // `bias` and `indices` are in the root region; `p0` is inside gather's
+  // region #0 and carries the index-tensor RTVar.
+  bool found_bias_in_root = false;
+  bool found_indices_in_root = false;
+  for (const TiledHloInstruction* instr : tiled.instructions()) {
+    if (instr->hlo() == fusion->operand(1)) {
+      found_bias_in_root = true;
+      EXPECT_FALSE(instr->tile().HasIndexTensorRTVars());
+    } else if (instr->hlo() == fusion->operand(2)) {
+      found_indices_in_root = true;
+      EXPECT_FALSE(instr->tile().HasIndexTensorRTVars());
+    }
+    EXPECT_NE(instr->hlo(), fusion->operand(0));
+  }
+  EXPECT_TRUE(found_bias_in_root);
+  EXPECT_TRUE(found_indices_in_root);
+
+  const TiledHloInstruction* p0_tiled = FindTiledInstruction(
+      gather_tiled->hlo_regions()[0].instructions(), fusion->operand(0));
+  ASSERT_NE(p0_tiled, nullptr);
+  EXPECT_TRUE(p0_tiled->tile().HasIndexTensorRTVars());
+}
+
+TEST_F(TiledHloTest, ChainedGatherNestsRegionsForInnerGatherAndSource) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+    HloModule m
+    f {
+      src = f32[200,64] parameter(0)
+      idx_inner = s32[50,1] parameter(1)
+      idx_outer = s32[16,1] parameter(2)
+      g_inner = f32[50,64] gather(src, idx_inner),
+        offset_dims={1}, collapsed_slice_dims={0}, start_index_map={0},
+        index_vector_dim=1, slice_sizes={1,64}
+      ROOT g_outer = f32[16,64] gather(g_inner, idx_outer),
+        offset_dims={1}, collapsed_slice_dims={0}, start_index_map={0},
+        index_vector_dim=1, slice_sizes={1,64}
+    }
+    ENTRY e {
+      src = f32[200,64] parameter(0)
+      idx_inner = s32[50,1] parameter(1)
+      idx_outer = s32[16,1] parameter(2)
+      ROOT fusion = f32[16,64] fusion(src, idx_inner, idx_outer), kind=kCustom,
+        calls=f
+    })hlo"));
+  HloInstruction* fusion = module->entry_computation()->root_instruction();
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
+  ASSERT_OK_AND_ASSIGN(auto tiling_space,
+                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK(tiling_space->AssignTileSizes({4, 32}));
+  ASSERT_OK_AND_ASSIGN(
+      TiledHloComputation tiled,
+      TiledHloComputation::Tile(*fusion_adaptor, std::move(tiling_space)));
+  tiled.SortInstructionsPostOrder();
+
+  const TiledHloInstruction* g_outer = tiled.roots()[0];
+  ASSERT_EQ(g_outer->hlo_regions().size(), 1);
+  EXPECT_EQ(g_outer->operand(1)->hlo(), fusion->operand(2));
+  EXPECT_FALSE(g_outer->operand(1)->tile().HasIndexTensorRTVars());
+
+  const TiledHloInstruction* g_inner = g_outer->operand(0);
+  ASSERT_EQ(g_inner->hlo_regions().size(), 1);
+  EXPECT_EQ(g_inner->operand(1)->hlo(), fusion->operand(1));
+  EXPECT_TRUE(g_inner->operand(1)->tile().HasIndexTensorRTVars());
+
+  const TiledHloInstruction* src_tiled = g_inner->operand(0);
+  EXPECT_EQ(src_tiled->hlo(), fusion->operand(0));
+  EXPECT_TRUE(src_tiled->tile().HasIndexTensorRTVars());
+}
+
+TEST_F(TiledHloTest, ChainedGatherOnOffsetDimPropagatesBothRuntimeVars) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+    HloModule m
+    f {
+      src = f32[100,64] parameter(0)
+      idx_inner = s32[50,1] parameter(1)
+      idx_outer = s32[16,1] parameter(2)
+      g_inner = f32[50,64] gather(src, idx_inner),
+        offset_dims={1}, collapsed_slice_dims={0}, start_index_map={0},
+        index_vector_dim=1, slice_sizes={1,64}
+      ROOT g_outer = f32[50,16] gather(g_inner, idx_outer),
+        offset_dims={0}, collapsed_slice_dims={1}, start_index_map={1},
+        index_vector_dim=1, slice_sizes={50,1}
+    }
+    ENTRY e {
+      src = f32[100,64] parameter(0)
+      idx_inner = s32[50,1] parameter(1)
+      idx_outer = s32[16,1] parameter(2)
+      ROOT fusion = f32[50,16] fusion(src, idx_inner, idx_outer), kind=kCustom,
+        calls=f
+    })hlo"));
+  HloInstruction* fusion = module->entry_computation()->root_instruction();
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
+  ASSERT_OK_AND_ASSIGN(auto tiling_space,
+                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK(tiling_space->AssignTileSizes({8, 4}));
+  ASSERT_OK_AND_ASSIGN(
+      TiledHloComputation tiled,
+      TiledHloComputation::Tile(*fusion_adaptor, std::move(tiling_space)));
+  tiled.SortInstructionsPostOrder();
+
+  const TiledHloInstruction* src_tiled =
+      FindTiledInstruction(tiled.instructions(), fusion->operand(0));
+  ASSERT_NE(src_tiled, nullptr);
+  EXPECT_EQ(src_tiled->tile().GetIndexTensorRTVarIds().size(), 2);
+}
+
+TEST_F(TiledHloTest, GatherOperandNotHoistedAboveLoopIndexTensor) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+    HloModule m
+    add_fn {
+      lhs = f32[] parameter(0)
+      rhs = f32[] parameter(1)
+      ROOT add = f32[] add(lhs, rhs)
+    }
+    f {
+      src = f32[200,64] parameter(0)
+      indices = s32[16,1] parameter(1)
+      g = f32[16,64] gather(src, indices),
+        offset_dims={1}, collapsed_slice_dims={0}, start_index_map={0},
+        index_vector_dim=1, slice_sizes={1,64}
+      c0 = f32[] constant(0)
+      ROOT r = f32[64] reduce(g, c0), dimensions={0}, to_apply=add_fn
+    }
+    ENTRY e {
+      src = f32[200,64] parameter(0)
+      indices = s32[16,1] parameter(1)
+      ROOT fusion = f32[64] fusion(src, indices), kind=kCustom, calls=f
+    })hlo"));
+  HloInstruction* fusion = module->entry_computation()->root_instruction();
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
+  ASSERT_OK_AND_ASSIGN(auto tiling_space,
+                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK(tiling_space->AssignTileSizes({32, 4}));
+  ASSERT_OK_AND_ASSIGN(
+      TiledHloComputation tiled,
+      TiledHloComputation::Tile(*fusion_adaptor, std::move(tiling_space)));
+
+  const TiledHloInstruction* reduce_tiled = tiled.roots()[0];
+  ASSERT_EQ(reduce_tiled->hlo_regions().size(), 1);
+  // `src` must stay nested inside gather's region (inside reduce's loop
+  // region), not hoisted to the root region above `indices`.
+  for (const TiledHloInstruction* instr : tiled.instructions()) {
+    EXPECT_NE(instr->hlo(), fusion->operand(0));
+  }
+  const TiledHloInstruction* src_tiled = FindTiledInstruction(
+      reduce_tiled->hlo_regions()[0].instructions(), fusion->operand(0));
+  ASSERT_NE(src_tiled, nullptr);
+  EXPECT_TRUE(src_tiled->tile().HasIndexTensorRTVars());
+}
+
+TEST_F(TiledHloTest, MultiUseGatherHasDistinctSourceRegions) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+    HloModule m
+    f {
+      src = f32[200,64] parameter(0)
+      indices = s32[16,1] parameter(1)
+      g = f32[16,64] gather(src, indices),
+        offset_dims={1}, collapsed_slice_dims={0}, start_index_map={0},
+        index_vector_dim=1, slice_sizes={1,64}
+      slice0 = f32[8,64] slice(g), slice={[0:8], [0:64]}
+      slice1 = f32[8,64] slice(g), slice={[8:16], [0:64]}
+      ROOT add = f32[8,64] add(slice0, slice1)
+    }
+    ENTRY e {
+      src = f32[200,64] parameter(0)
+      indices = s32[16,1] parameter(1)
+      ROOT fusion = f32[8,64] fusion(src, indices), kind=kCustom, calls=f
+    })hlo"));
+  HloInstruction* fusion = module->entry_computation()->root_instruction();
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
+  ASSERT_OK_AND_ASSIGN(auto tiling_space,
+                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK(tiling_space->AssignTileSizes({4, 32}));
+  ASSERT_OK_AND_ASSIGN(
+      TiledHloComputation tiled,
+      TiledHloComputation::Tile(*fusion_adaptor, std::move(tiling_space)));
+
+  const TiledHloInstruction* add_tiled = tiled.roots()[0];
+  const TiledHloInstruction* g0 = add_tiled->operand(0)->operand(0);
+  const TiledHloInstruction* g1 = add_tiled->operand(1)->operand(0);
+  ASSERT_NE(g0->operand(1), g1->operand(1));
+  EXPECT_NE(g0->operand(0), g1->operand(0));
+  ASSERT_EQ(g0->hlo_regions().size(), 1);
+  ASSERT_EQ(g1->hlo_regions().size(), 1);
+}
+
 }  // namespace
 }  // namespace xla

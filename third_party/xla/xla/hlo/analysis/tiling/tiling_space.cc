@@ -550,7 +550,9 @@ absl::Status TilingSpace::ProcessGather(const HloInstruction& hlo) {
   int64_t slice_size = gather->gather_slice_sizes()[indexed_dim];
   const Shape& operand_shape = gather->operand(0)->shape();
   AppendRTVar(&hlo, /*operand_id=*/1, gather->operand(1),
-              operand_shape.dimensions(indexed_dim) - slice_size);
+              operand_shape.dimensions(indexed_dim) - slice_size,
+              RTVarInfo::IndexVectorSlice{/*dim=*/dnums.index_vector_dim(),
+                                          /*index=*/0});
   return absl::OkStatus();
 }
 

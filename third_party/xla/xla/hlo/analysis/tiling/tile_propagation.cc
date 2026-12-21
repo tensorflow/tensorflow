@@ -175,8 +175,7 @@ Tiles PropagateTileToInputForBroadcastOp(const HloBroadcastInstruction& bcast,
   dim_tiles.reserve(bcast.operand(0)->shape().dimensions().size());
   for (auto broadcast_dim : bcast.dimensions()) {
     dim_tiles.push_back(output_tile.dim_tiles()[broadcast_dim]);
-  };
-
+  }
   return {output_tile.CloneWithNewDims(std::move(dim_tiles))};
 }
 
@@ -794,19 +793,13 @@ Tiles PropagateTileToInputForDynamicUpdateSliceOp(
 // Propagates `output_tile` to the operands of `gather(operand, start_indices)`.
 //
 // How tiling works for `gather`:
-//   - `Tile` and `xtile.extract` represent a single contiguous block load with
-//     one scalar offset per `operand` dimension (not a vector of pointers).
-//     Therefore, every batch dimension in `output_tile` must have tile size 1,
-//     so that each output tile loads from a single slice of `operand`. Since a
-//     size-1 tile selects a single index (`offset`), its stride does not affect
-//     which slice is read and is normalized to 1.
-//   - We also require `start_index_map` to have size 1 (only one `operand`
+//   - We require `start_index_map` to have size 1 (only one `operand`
 //     dimension has a dynamic start offset, so the coordinate vector along
 //     `index_vector_dim` has length 1) and no batching dims.
 //   - Under these conditions, each output tile maps to:
-//     1. `start_indices` (`operand(1)`): size-1 tiles on all batch dimensions
-//        and on `index_vector_dim`. This narrows `start_indices` to a
-//        1-element tile whose scalar value defines runtime variable `rt_0`.
+//     1. `start_indices` (`operand(1)`): the simplified batch dimension tiles
+//        from `output_tile` (which may have tile size > 1) and a size-1 tile
+//        on `index_vector_dim`. This tile defines runtime variable `rt_0`.
 //     2. `operand` (`operand(0)`): size-1 tiles on `collapsed_slice_dims` and
 //        the `offset_dims` tiles from `output_tile` on all other dimensions,
 //        with the single indexed dimension's offset and upper bound shifted by
@@ -821,7 +814,7 @@ absl::StatusOr<Tiles> PropagateTileToInputForGatherOp(
   // and `XTile` only allows rank-0 `tensor.extract` without `stablehlo.slice`).
   // TODO(b/576975649) Supporting `operand_batching_dims` /
   // `start_indices_batching_dims` would be a follow-up in `ProcessGather` and
-  // below (forwarding the size-1 batch tiles to `operand` as well).
+  // below.
   if (dnums.start_index_map_size() != 1 ||
       !dnums.operand_batching_dims().empty() ||
       !dnums.start_indices_batching_dims().empty()) {
@@ -830,7 +823,7 @@ absl::StatusOr<Tiles> PropagateTileToInputForGatherOp(
   }
   const Shape& indices_shape = gather.operand(1)->shape();
   // Sub-byte element types cannot be extracted at dynamic offsets, and unsigned
-  // index types fail MLIR verification in `EmitClampedRTVar` before
+  // index types fail MLIR verification before
   // `LegalizeUnsignedIntegersAsSignlessPass`.
   if (primitive_util::IsSubByteNonPredType(gather.shape().element_type()) ||
       !primitive_util::IsSignedIntegralType(indices_shape.element_type()) ||
@@ -854,11 +847,6 @@ absl::StatusOr<Tiles> PropagateTileToInputForGatherOp(
     }
     DimTile batch_tile = output_tile.dim_tiles()[out_dim];
     batch_tile.Simplify(tiling_space, output_tile.constraints());
-    if (!tiling_space.IsSymbolic() && !batch_tile.size.IsConstantValue(1)) {
-      return absl::UnimplementedError(absl::StrCat(
-          "Gather batch dimension ", out_dim,
-          " must have tile size 1, got size=", batch_tile.size.ToString()));
-    }
     batch_dim_tiles.push_back(std::move(batch_tile));
   }
   SmallVector<DimTile> indices_dim_tiles;
@@ -880,9 +868,9 @@ absl::StatusOr<Tiles> PropagateTileToInputForGatherOp(
     return absl::InternalError(absl::StrCat(
         "Runtime variable not found for gather ", gather.ToString()));
   }
+  const int64_t rt_sym_idx = tiling_space.num_dimensions() + (*rt_var_info)->id;
   SymbolicExpr rt_offset =
-      CreateSymbolExpr(tiling_space.num_dimensions() + (*rt_var_info)->id,
-                       tiling_space.num_dimensions(), ctx);
+      CreateSymbolExpr(rt_sym_idx, tiling_space.num_dimensions(), ctx);
 
   const Shape& operand_shape = gather.operand(0)->shape();
   int64_t indexed_dim = dnums.start_index_map(0);
@@ -2325,6 +2313,11 @@ absl::StatusOr<Tiles> PropagateTileToOutput(TilingSpace& tiling_space,
           << "  input_tile: " << input_tile.ToString() << "\n"
           << "  input_index: " << input_index;
   VLOG(2) << "tiling_space: " << tiling_space.ToString();
+  if (input_tile.HasWindowDims() || input_tile.HasIndexTensorRTVars()) {
+    return absl::UnimplementedError(absl::StrCat(
+        "Propagating multi-tile tiles to outputs is not supported for ",
+        HloOpcodeString(hlo.opcode())));
+  }
   if (HloInstruction::IsOpElementwise(hlo.opcode()) ||
       hlo.opcode() == HloOpcode::kMap) {
     return PropagateTileToOutputForCwiseOp(hlo, input_tile, input_index);
