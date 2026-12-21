@@ -42,7 +42,7 @@ InterpreterValue ToMemref(InterpreterState&, bufferization::ToBufferOp,
 }
 
 InterpreterValue AllocTensor(
-    InterpreterState&, bufferization::AllocTensorOp alloc,
+    InterpreterState& state, bufferization::AllocTensorOp alloc,
     ArrayRef<int64_t> dynamic_sizes, std::optional<InterpreterValue> copy,
     const std::optional<InterpreterValue>& /*sizeHint*/) {
   auto ty = mlir::cast<mlir::ShapedType>(alloc->getResultTypes().front());
@@ -51,7 +51,7 @@ InterpreterValue AllocTensor(
   if (copy) {
     return copy->Clone();
   }
-  return InterpreterValue::MakeTensor(ty.getElementType(), shape);
+  return state.MakeTensor(ty.getElementType(), shape);
 }
 
 InterpreterValue Clone(InterpreterState& state, bufferization::CloneOp,

@@ -66,8 +66,7 @@ InterpreterValue Alloc(InterpreterState& state, memref::AllocOp alloc,
                        ArrayRef<int64_t> dynamic_sizes) {
   auto ty = cast<ShapedType>(alloc->getResultTypes().front());
   auto shape = ReplaceDynamicVals(ty.getShape(), dynamic_sizes);
-  auto result =
-      InterpreterValue::MakeTensor(ty.getElementType(), std::move(shape));
+  auto result = state.MakeTensor(ty.getElementType(), std::move(shape));
   if (auto* stats = state.GetOptions().stats) {
     stats->heap_size += result.GetBuffer()->GetByteSize();
     stats->peak_heap_size = std::max(stats->peak_heap_size, stats->heap_size);
@@ -77,12 +76,11 @@ InterpreterValue Alloc(InterpreterState& state, memref::AllocOp alloc,
   return result;
 }
 
-InterpreterValue AllocA(InterpreterState&, memref::AllocaOp alloc,
+InterpreterValue AllocA(InterpreterState& state, memref::AllocaOp alloc,
                         ArrayRef<int64_t> dynamic_sizes) {
   auto ty = cast<ShapedType>(alloc->getResultTypes().front());
   auto shape = ReplaceDynamicVals(ty.getShape(), dynamic_sizes);
-  auto result =
-      InterpreterValue::MakeTensor(ty.getElementType(), std::move(shape));
+  auto result = state.MakeTensor(ty.getElementType(), std::move(shape));
   result.GetBuffer()->SetIsAlloca();
   result.GetBuffer()->SetAllocatedBy(alloc);
   return result;
@@ -216,22 +214,11 @@ InterpreterValue GetGlobal(InterpreterState& state,
 
   auto value = global.getConstantInitValue();
   assert(value && "mutable globals are not implemented");
-
-  auto ty = cast<ShapedType>(get_global->getResultTypes()[0]);
-  return DispatchScalarType(ty, [&](auto dummy) -> InterpreterValue {
-    auto values = value.getValues<decltype(dummy)>();
-    auto result = TensorOrMemref<decltype(dummy)>::Empty(ty.getShape());
-    auto value_it = values.begin();
-    for (const auto& index : result.view.Indices()) {
-      result.at(index) = *value_it;
-      ++value_it;
-    }
-    return {result};
-  });
+  return ElementsAttrToTensor(state, value);
 }
 
-int64_t Dim(InterpreterState& state, memref::DimOp,
-            const InterpreterValue& memref, int64_t dim) {
+InterpreterValue Dim(InterpreterState& state, memref::DimOp,
+                     const InterpreterValue& memref, int64_t dim) {
   return DimImpl(memref, dim, state);
 }
 

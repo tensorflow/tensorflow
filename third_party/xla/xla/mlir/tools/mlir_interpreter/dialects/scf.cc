@@ -18,6 +18,7 @@ limitations under the License.
 #include <cassert>   // NOLINT
 #include <cstdint>   // NOLINT
 #include <iterator>  // NOLINT
+#include <limits>
 #include <memory>    // NOLINT
 #include <utility>   // NOLINT
 
@@ -59,7 +60,7 @@ llvm::SmallVector<InterpreterValue> For(InterpreterState& state, scf::ForOp op,
   auto& region = op->getRegion(0);
   for (; lb < ub; lb += step) {
     SmallVector<InterpreterValue> inputs;
-    DispatchScalarType(op.getLowerBound().getType(), [&](auto dummy) {
+    state.DispatchScalarType(op.getLowerBound().getType(), [&](auto dummy) {
       inputs.push_back(InterpreterValue{static_cast<decltype(dummy)>(lb)});
     });
     llvm::copy(results, std::back_inserter(inputs));
@@ -90,14 +91,38 @@ llvm::SmallVector<InterpreterValue> ForAll(
   auto lbs = ReplaceDynamicVals(op.getStaticLowerBound(), dynamic_lower_bounds);
   auto ubs = ReplaceDynamicVals(op.getStaticUpperBound(), dynamic_upper_bounds);
   auto steps = ReplaceDynamicVals(op.getStaticStep(), dynamic_steps);
+  // Static bounds/steps come from 64-bit MLIR attributes and must be narrowed
+  // to 32-bit index semantics before computing `iter_sizes`.
+  if (state.GetOptions().index_bitwidth == IndexBitWidth::k32) {
+    auto narrow = [](SmallVector<int64_t>& vals) {
+      for (int64_t& val : vals) {
+        val = static_cast<int32_t>(val);
+      }
+    };
+    narrow(lbs);
+    narrow(ubs);
+    narrow(steps);
+  }
 
   SmallVector<int64_t> iter_sizes;
   for (auto [lb, ub, step] : llvm::zip(lbs, ubs, steps)) {
-    if (step == 0) {
+    if (step <= 0) {
       state.AddFailure("invalid step");
       return {};
     }
-    iter_sizes.push_back((ub - lb + (step - 1)) / step);
+    if (ub <= lb) {
+      iter_sizes.push_back(0);
+      continue;
+    }
+    const uint64_t count =
+        (static_cast<uint64_t>(ub) - static_cast<uint64_t>(lb) - 1) /
+            static_cast<uint64_t>(step) +
+        1;
+    if (count > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+      state.AddFailure("scf.forall trip count overflows int64_t");
+      return {};
+    }
+    iter_sizes.push_back(static_cast<int64_t>(count));
   }
 
   // Make a fake buffer view to abuse its index iterator.
@@ -105,7 +130,10 @@ llvm::SmallVector<InterpreterValue> ForAll(
   for (const auto& indices : view.Indices()) {
     SmallVector<InterpreterValue> args;
     for (auto [i, lb, step] : llvm::zip(indices, lbs, steps)) {
-      args.push_back(InterpreterValue{i * step + lb});
+      const int64_t iv = static_cast<int64_t>(static_cast<uint64_t>(lb) +
+                                              static_cast<uint64_t>(i) *
+                                                  static_cast<uint64_t>(step));
+      args.push_back(state.MakeIndex(iv));
     }
     llvm::copy(outs, std::back_inserter(args));
 
@@ -159,7 +187,7 @@ llvm::SmallVector<InterpreterValue> Parallel(InterpreterState& state,
   for (const auto& indices : iter.Indices()) {
     SmallVector<InterpreterValue> iter_args;
     for (auto [i, lb, step] : llvm::zip(indices, lbs, steps)) {
-      iter_args.push_back(InterpreterValue{i * step + lb});
+      iter_args.push_back(state.MakeIndex(i * step + lb));
     }
 
     // Execute the region. It has no results.

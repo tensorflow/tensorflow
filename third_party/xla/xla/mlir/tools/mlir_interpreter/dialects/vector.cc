@@ -111,8 +111,9 @@ combiner_t<T> GetCombiner(vector::CombiningKind kind) {
   llvm_unreachable("unknown combining kind");
 }
 
-InterpreterValue GetNeutralElement(vector::CombiningKind kind, mlir::Type ty) {
-  return DispatchScalarType(ty, [&](auto dummy) -> InterpreterValue {
+InterpreterValue GetNeutralElement(const InterpreterState& state,
+                                   vector::CombiningKind kind, mlir::Type ty) {
+  return state.DispatchScalarType(ty, [&](auto dummy) -> InterpreterValue {
     using T = decltype(dummy);
     switch (kind) {
       case vector::CombiningKind::AND:
@@ -152,7 +153,7 @@ SmallVector<IntType> ExtractVector(ArrayAttr array_attr) {
       [](IntegerAttr attr) { return static_cast<IntType>(attr.getInt()); }));
 }
 
-InterpreterValue Bitcast(InterpreterState&, vector::BitCastOp op,
+InterpreterValue Bitcast(InterpreterState& state, vector::BitCastOp op,
                          const InterpreterValue& vector) {
   ShapedType ty = cast<ShapedType>(op->getResultTypes()[0]);
   auto flattened = vector.CoerceLayout({});
@@ -160,7 +161,7 @@ InterpreterValue Bitcast(InterpreterState&, vector::BitCastOp op,
   auto view = flattened.View();
   view.sizes = llvm::to_vector(ty.getShape());
   view.strides = BufferView::GetDefaultStrides(view.sizes);
-  return DispatchScalarType(ty, [&](auto dummy) -> InterpreterValue {
+  return state.DispatchScalarType(ty, [&](auto dummy) -> InterpreterValue {
     // TODO(jreiffers): i1 semantics are currently broken (both here and
     // upstream).
     using T = decltype(dummy);
@@ -227,7 +228,8 @@ InterpreterValue ConstantMask(InterpreterState&, vector::ConstantMaskOp mask) {
 }
 
 // TODO(jreiffers): Support masked contractions.
-InterpreterValue Contract(InterpreterState&, vector::ContractionOp contraction,
+InterpreterValue Contract(InterpreterState& state,
+                          vector::ContractionOp contraction,
                           const InterpreterValue& lhs,
                           const InterpreterValue& rhs,
                           const InterpreterValue& acc) {
@@ -237,7 +239,7 @@ InterpreterValue Contract(InterpreterState&, vector::ContractionOp contraction,
   auto result_ty = contraction->getResultTypes()[0];
   auto shaped_ty = mlir::dyn_cast<ShapedType>(result_ty);
   auto result =
-      DispatchScalarType(result_ty, [&](auto dummy) -> InterpreterValue {
+      state.DispatchScalarType(result_ty, [&](auto dummy) -> InterpreterValue {
         using T = decltype(dummy);
         using TT = TensorOrMemref<T>;
         const auto& lhs_t = std::get<TT>(lhs.storage);
@@ -307,12 +309,12 @@ InterpreterValue ExtractSlice(InterpreterState& state,
   return out;
 }
 
-InterpreterValue FusedMultiplyAdd(InterpreterState&, vector::FMAOp op,
+InterpreterValue FusedMultiplyAdd(InterpreterState& state, vector::FMAOp op,
                                   const InterpreterValue& lhs,
                                   const InterpreterValue& rhs,
                                   const InterpreterValue& acc) {
   auto out = acc.Clone();
-  DispatchScalarType(op->getResultTypes()[0], [&](auto dummy) {
+  state.DispatchScalarType(op->getResultTypes()[0], [&](auto dummy) {
     using TT = TensorOrMemref<decltype(dummy)>;
     const auto& lhs_t = std::get<TT>(lhs.storage);
     const auto& rhs_t = std::get<TT>(rhs.storage);
@@ -458,41 +460,43 @@ InterpreterValue ReductionImpl(InterpreterState& state,
       result_shape.push_back(size);
     }
   }
-  return DispatchScalarType(element_type, [&](auto dummy) -> InterpreterValue {
-    using T = decltype(dummy);
-    using TT = TensorOrMemref<T>;
+  return state.DispatchScalarType(
+      element_type, [&](auto dummy) -> InterpreterValue {
+        using T = decltype(dummy);
+        using TT = TensorOrMemref<T>;
 
-    auto combiner = *GetCombiner<T>(kind);
+        auto combiner = *GetCombiner<T>(kind);
 
-    TT result = acc ? std::get<TT>((kept_dims.empty() ? acc->AsUnitTensor()
-                                                      : acc->Clone())
-                                       .storage)
-                    : TensorOrMemref<T>::Empty(result_shape);
+        TT result = acc ? std::get<TT>((kept_dims.empty() ? acc->AsUnitTensor()
+                                                          : acc->Clone())
+                                           .storage)
+                        : TensorOrMemref<T>::Empty(result_shape);
 
-    for (const auto& result_index : result.view.Indices()) {
-      auto src = std::get<TT>(v.storage);
-      for (auto [dim, index] :
-           llvm::reverse(llvm::zip(kept_dims, result_index))) {
-        state.CheckSuccess(src.view.Slice(dim, index), "index out of bounds");
-      }
+        for (const auto& result_index : result.view.Indices()) {
+          auto src = std::get<TT>(v.storage);
+          for (auto [dim, index] :
+               llvm::reverse(llvm::zip(kept_dims, result_index))) {
+            state.CheckSuccess(src.view.Slice(dim, index),
+                               "index out of bounds");
+          }
 
-      T& item = result.at(result_index);
-      bool first = acc == nullptr;
-      for (const auto& src_index : src.view.Indices()) {
-        if (first) {
-          item = src.at(src_index);
-          first = false;
-        } else {
-          item = combiner(item, src.at(src_index));
+          T& item = result.at(result_index);
+          bool first = acc == nullptr;
+          for (const auto& src_index : src.view.Indices()) {
+            if (first) {
+              item = src.at(src_index);
+              first = false;
+            } else {
+              item = combiner(item, src.at(src_index));
+            }
+          }
         }
-      }
-    }
 
-    if (kept_dims.empty()) {
-      return {result.at({})};
-    }
-    return {result};
-  });
+        if (kept_dims.empty()) {
+          return {result.at({})};
+        }
+        return {result};
+      });
 }
 
 InterpreterValue MultiReduction(InterpreterState& state,
@@ -505,13 +509,13 @@ InterpreterValue MultiReduction(InterpreterState& state,
                         element_ty)};
 }
 
-InterpreterValue OuterProduct(InterpreterState&,
+InterpreterValue OuterProduct(InterpreterState& state,
                               vector::OuterProductOp outer_product,
                               const InterpreterValue& lhs,
                               const InterpreterValue& rhs,
                               std::optional<InterpreterValue> acc) {
   ShapedType ty = cast<ShapedType>(outer_product->getResultTypes()[0]);
-  return DispatchScalarType(ty, [&](auto dummy) -> InterpreterValue {
+  return state.DispatchScalarType(ty, [&](auto dummy) -> InterpreterValue {
     using T = decltype(dummy);
     using TT = TensorOrMemref<T>;
     const TT& lhs_t = std::get<TT>(lhs.storage);
@@ -553,7 +557,7 @@ InterpreterValue Reduction(InterpreterState& state,
       state.AddFailure("mask shape should match argument shape");
       return {};
     }
-    auto neutral = GetNeutralElement(reduction.getKind(), ty);
+    auto neutral = GetNeutralElement(state, reduction.getKind(), ty);
     for (const auto& idx : arg.View().Indices()) {
       if (!mask->GetMask().at(idx)) {
         arg.InsertElement(idx, neutral);

@@ -28,9 +28,10 @@ namespace mlir {
 namespace interpreter {
 namespace {
 
-InterpreterValue Constant(InterpreterState&, complex::ConstantOp constant) {
+InterpreterValue Constant(InterpreterState& state,
+                          complex::ConstantOp constant) {
   auto ty = constant->getResultTypes()[0];
-  return DispatchScalarType(ty, [&](auto dummy) -> InterpreterValue {
+  return state.DispatchScalarType(ty, [&](auto dummy) -> InterpreterValue {
     if constexpr (is_complex_v<decltype(dummy)>) {
       using T = typename decltype(dummy)::value_type;
       auto values =

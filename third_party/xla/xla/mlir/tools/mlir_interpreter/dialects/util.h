@@ -20,6 +20,7 @@ limitations under the License.
 
 #include "mlir/IR/AffineExpr.h"
 #include "mlir/IR/AffineMap.h"
+#include "mlir/IR/BuiltinAttributeInterfaces.h"
 #include "mlir/IR/Operation.h"
 #include "mlir/IR/ValueRange.h"
 #include "mlir/Interfaces/ViewLikeInterface.h"
@@ -64,8 +65,8 @@ InterpreterValue GetInitOperand(mlir::ValueRange values, int64_t index,
 // semantics.
 InterpreterValue TransposeImpl(const InterpreterValue& in,
                                ArrayRef<int64_t> permutation);
-int64_t DimImpl(const InterpreterValue& in, int64_t index,
-                InterpreterState& state);
+InterpreterValue DimImpl(const InterpreterValue& in, int64_t index,
+                         InterpreterState& state);
 
 // Terminator that just returns its args.
 llvm::SmallVector<InterpreterValue> NoOpTerminator(
@@ -78,6 +79,16 @@ llvm::SmallVector<int64_t> EvalAffineMap(AffineMap map, ArrayRef<int64_t> dims,
                                          ArrayRef<int64_t> symbols);
 llvm::SmallVector<int64_t> EvalAffineMap(AffineMap map,
                                          ArrayRef<int64_t> operands);
+
+// Converts `attr` to a tensor/vector InterpreterValue, narrowing MLIR's 64-bit
+// `index` storage when `state` is configured for 32-bit `index`.
+InterpreterValue ElementsAttrToTensor(const InterpreterState& state,
+                                      ElementsAttr attr);
+
+// Boxes `values` as `index` InterpreterValues according to `state`'s configured
+// index bitwidth.
+SmallVector<InterpreterValue> PackIndexValues(const InterpreterState& state,
+                                              ArrayRef<int64_t> values);
 
 }  // namespace interpreter
 }  // namespace mlir

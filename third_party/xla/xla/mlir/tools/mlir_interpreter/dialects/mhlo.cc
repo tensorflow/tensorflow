@@ -64,15 +64,17 @@ InterpreterValue GetTupleElement(InterpreterState&, mhlo::GetTupleElementOp get,
   return *std::get<Tuple>(tuple.storage).values[get.getIndex()];
 }
 
-InterpreterValue BitcastConvert(InterpreterState&, mhlo::BitcastConvertOp op,
+InterpreterValue BitcastConvert(InterpreterState& state,
+                                mhlo::BitcastConvertOp op,
                                 const InterpreterValue& in) {
   ShapedType ty = cast<ShapedType>(op->getResultTypes()[0]);
-  auto result = DispatchScalarType(ty, [&](auto dummy) -> InterpreterValue {
-    TensorOrMemref<decltype(dummy)> result;
-    result.view = {};
-    result.buffer = in.Clone().GetBuffer();
-    return {result};
-  });
+  auto result =
+      state.DispatchScalarType(ty, [&](auto dummy) -> InterpreterValue {
+        TensorOrMemref<decltype(dummy)> result;
+        result.view = {};
+        result.buffer = in.Clone().GetBuffer();
+        return {result};
+      });
   auto& out_view = result.View();
   out_view.strides = BufferView::GetDefaultStrides(ty.getShape());
   out_view.sizes = llvm::to_vector(ty.getShape());
@@ -212,38 +214,9 @@ InterpreterValue Slice(InterpreterState&, mhlo::SliceOp slice,
   return result;
 }
 
-llvm::SmallVector<InterpreterValue> Constant(InterpreterState&,
+llvm::SmallVector<InterpreterValue> Constant(InterpreterState& state,
                                              mhlo::ConstantOp constant) {
-  auto ty = mlir::cast<ShapedType>(constant->getResultTypes()[0]);
-  return {DispatchScalarType(ty, [&](auto dummy) -> InterpreterValue {
-    if (ty.getElementType().isUnsignedInteger()) {
-      if constexpr (!std::is_same_v<decltype(dummy), bool> &&
-                    std::is_integral_v<decltype(dummy)>) {
-        auto values =
-            constant.getValue()
-                .getValues<
-                    typename std::make_unsigned<decltype(dummy)>::type>();
-        auto result = TensorOrMemref<decltype(dummy)>::Empty(ty.getShape());
-        auto value_it = values.begin();
-        for (const auto& index : result.view.Indices()) {
-          result.at(index) = *value_it;
-          ++value_it;
-        }
-        return {result};
-      } else {
-        llvm_unreachable("invalid input");
-      }
-    } else {
-      auto values = constant.getValue().getValues<decltype(dummy)>();
-      auto result = TensorOrMemref<decltype(dummy)>::Empty(ty.getShape());
-      auto value_it = values.begin();
-      for (const auto& index : result.view.Indices()) {
-        result.at(index) = *value_it;
-        ++value_it;
-      }
-      return {result};
-    }
-  })};
+  return {ElementsAttrToTensor(state, constant.getValue())};
 }
 
 InterpreterValue Pad(InterpreterState&, mhlo::PadOp pad, InterpreterValue arg,
@@ -505,10 +478,10 @@ InterpreterValue Transpose(InterpreterState&, mhlo::TransposeOp transpose,
   return TransposeImpl(tensor, llvm::to_vector(permutation));
 }
 
-InterpreterValue Iota(InterpreterState&, mhlo::IotaOp iota) {
+InterpreterValue Iota(InterpreterState& state, mhlo::IotaOp iota) {
   auto dim = iota.getIotaDimension();
   auto ty = mlir::cast<ShapedType>(iota->getResultTypes()[0]);
-  return DispatchScalarType(ty, [&](auto dummy) -> InterpreterValue {
+  return state.DispatchScalarType(ty, [&](auto dummy) -> InterpreterValue {
     auto result = TensorOrMemref<decltype(dummy)>::Empty({ty.getShape()[dim]});
     for (const auto& index : result.view.Indices()) {
       result.at(index) = index[0];
@@ -533,12 +506,12 @@ struct Caster {
   }
 };
 
-InterpreterValue Convert(InterpreterState&, mhlo::ConvertOp op,
+InterpreterValue Convert(InterpreterState& state, mhlo::ConvertOp op,
                          InterpreterValue in) {
-  return DispatchScalarType(op->getResultTypes()[0],
-                            [&](auto dummy) -> InterpreterValue {
-                              return ApplyCwiseMap<Caster<decltype(dummy)>>(in);
-                            });
+  return state.DispatchScalarType(
+      op->getResultTypes()[0], [&](auto dummy) -> InterpreterValue {
+        return ApplyCwiseMap<Caster<decltype(dummy)>>(in);
+      });
 }
 
 llvm::SmallVector<InterpreterValue> While(
@@ -674,7 +647,8 @@ SmallVector<InterpreterValue> Case(InterpreterState& state, mhlo::CaseOp op,
   return Interpret(state, op->getRegion(index), {});
 }
 
-InterpreterValue DotGeneralImpl(InterpreterValue& lhs, InterpreterValue& rhs,
+InterpreterValue DotGeneralImpl(const InterpreterState& state,
+                                InterpreterValue& lhs, InterpreterValue& rhs,
                                 ArrayRef<int64_t> lhs_contracting,
                                 ArrayRef<int64_t> rhs_contracting,
                                 ArrayRef<int64_t> lhs_batch,
@@ -753,7 +727,7 @@ InterpreterValue DotGeneralImpl(InterpreterValue& lhs, InterpreterValue& rhs,
 
   apply_contract = [&](int64_t dim) {
     if (dim >= lhs_contracting.size()) {
-      DispatchScalarType(element_ty, [&](auto dummy) {
+      state.DispatchScalarType(element_ty, [&](auto dummy) {
         using T = TensorOrMemref<decltype(dummy)>;
         std::get<T>(output.storage).at(output_index) +=
             std::get<T>(lhs.storage).at(lhs_index) *
@@ -779,7 +753,7 @@ InterpreterValue Dot(InterpreterState& state, mhlo::DotOp op,
   auto result = lhs.TypedAlike(ty.getShape());
 
   if (lhs.View().num_dimensions() == 1 && rhs.View().num_dimensions() == 1) {
-    DispatchScalarType(ty, [&](auto dummy) {
+    state.DispatchScalarType(ty, [&](auto dummy) {
       using T = decltype(dummy);
       using TT = TensorOrMemref<T>;
       auto lhs_tensor = std::get<TT>(lhs.storage);
@@ -793,7 +767,7 @@ InterpreterValue Dot(InterpreterState& state, mhlo::DotOp op,
     });
   } else if (lhs.View().num_dimensions() == 2 &&
              rhs.View().num_dimensions() == 1) {
-    DispatchScalarType(ty, [&](auto dummy) {
+    state.DispatchScalarType(ty, [&](auto dummy) {
       using TT = TensorOrMemref<decltype(dummy)>;
       auto lhs_tensor = std::get<TT>(lhs.storage);
       auto rhs_tensor = std::get<TT>(rhs.storage);
@@ -806,7 +780,7 @@ InterpreterValue Dot(InterpreterState& state, mhlo::DotOp op,
     });
   } else if (lhs.View().num_dimensions() == 2 &&
              rhs.View().num_dimensions() == 2) {
-    DispatchScalarType(ty, [&](auto dummy) {
+    state.DispatchScalarType(ty, [&](auto dummy) {
       using TT = TensorOrMemref<decltype(dummy)>;
       auto lhs_tensor = std::get<TT>(lhs.storage);
       auto rhs_tensor = std::get<TT>(rhs.storage);
@@ -827,11 +801,11 @@ InterpreterValue Dot(InterpreterState& state, mhlo::DotOp op,
   return result;
 }
 
-InterpreterValue DotGeneral(InterpreterState&, mhlo::DotGeneralOp op,
+InterpreterValue DotGeneral(InterpreterState& state, mhlo::DotGeneralOp op,
                             InterpreterValue lhs, InterpreterValue rhs) {
   const auto& dims = op.getDotDimensionNumbers();
   return DotGeneralImpl(
-      lhs, rhs, dims.getLhsContractingDimensions(),
+      state, lhs, rhs, dims.getLhsContractingDimensions(),
       dims.getRhsContractingDimensions(), dims.getLhsBatchingDimensions(),
       dims.getRhsBatchingDimensions(),
       mlir::cast<ShapedType>(op->getResultTypes()[0]).getElementType());

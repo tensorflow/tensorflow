@@ -17,12 +17,14 @@ limitations under the License.
 
 #include <cassert>
 #include <cstdint>
+#include <type_traits>
 
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/MathExtras.h"
 #include "mlir/IR/AffineExpr.h"
+#include "mlir/IR/BuiltinAttributeInterfaces.h"
 #include "mlir/IR/BuiltinTypeInterfaces.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/Operation.h"
@@ -31,6 +33,7 @@ limitations under the License.
 #include "mlir/Support/LLVM.h"
 #include "xla/mlir/tools/mlir_interpreter/framework/interpreter.h"
 #include "xla/mlir/tools/mlir_interpreter/framework/interpreter_value.h"
+#include "xla/mlir/tools/mlir_interpreter/framework/tensor_or_memref.h"
 
 namespace mlir {
 namespace interpreter {
@@ -40,7 +43,7 @@ SmallVector<int64_t> ReplaceDynamicVals(llvm::ArrayRef<int64_t> static_vals,
   llvm::SmallVector<int64_t> out;
   for (int64_t val : static_vals) {
     if (ShapedType::isDynamic(val)) {
-      out.push_back(std::get<int64_t>(args.front().storage));
+      out.push_back(args.front().AsInt());
       args = args.drop_front(1);
     } else {
       out.push_back(val);
@@ -119,13 +122,13 @@ InterpreterValue TransposeImpl(const InterpreterValue& in,
   return out;
 }
 
-int64_t DimImpl(const InterpreterValue& in, int64_t index,
-                InterpreterState& state) {
+InterpreterValue DimImpl(const InterpreterValue& in, int64_t index,
+                         InterpreterState& state) {
   if (index < 0 || index >= in.View().num_dimensions()) {
     state.AddFailure("dimension index out of bounds");
-    return 0;
+    return {};
   }
-  return in.View().sizes[index];
+  return state.MakeIndex(in.View().sizes[index]);
 }
 
 llvm::SmallVector<InterpreterValue> NoOpTerminator(
@@ -174,6 +177,37 @@ llvm::SmallVector<int64_t> EvalAffineMap(AffineMap map,
                                          ArrayRef<int64_t> operands) {
   return EvalAffineMap(map, operands.take_front(map.getNumDims()),
                        operands.drop_front(map.getNumDims()));
+}
+
+InterpreterValue ElementsAttrToTensor(const InterpreterState& state,
+                                      ElementsAttr attr) {
+  ShapedType ty = attr.getShapedType();
+  return state.DispatchScalarType(ty, [&](auto dummy) -> InterpreterValue {
+    using T = decltype(dummy);
+    auto result = TensorOrMemref<T>::Empty(ty.getShape());
+    result.view.is_vector = isa<VectorType>(ty);
+    auto fill = [&](auto values) {
+      auto value_it = values.begin();
+      for (const auto& index : result.view.Indices()) {
+        result.at(index) = static_cast<T>(*value_it);
+        ++value_it;
+      }
+    };
+    if constexpr (std::is_same_v<T, int32_t>) {
+      if (ty.getElementType().isIndex()) {
+        fill(attr.getValues<int64_t>());
+        return {result};
+      }
+    }
+    fill(attr.getValues<T>());
+    return {result};
+  });
+}
+
+SmallVector<InterpreterValue> PackIndexValues(const InterpreterState& state,
+                                              ArrayRef<int64_t> values) {
+  return llvm::to_vector(llvm::map_range(
+      values, [&](int64_t value) { return state.MakeIndex(value); }));
 }
 
 }  // namespace interpreter

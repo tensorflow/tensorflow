@@ -32,7 +32,7 @@ namespace {
 
 llvm::SmallVector<InterpreterValue> UnrealizedConversionCast(
     MutableArrayRef<InterpreterValue> args, mlir::Operation* op,
-    InterpreterState&) {
+    InterpreterState& state) {
   auto result_ty = op->getResultTypes()[0];
   auto operand_ty = op->getOperandTypes()[0];
   if (result_ty == operand_ty) {
@@ -42,12 +42,13 @@ llvm::SmallVector<InterpreterValue> UnrealizedConversionCast(
   if (auto r = llvm::dyn_cast<ShapedType>(result_ty)) {
     if (auto o = llvm::dyn_cast<ShapedType>(operand_ty)) {
       if (verifyCompatibleShapes({o, r}).succeeded()) {
-        return {DispatchScalarType(r, [&](auto dummy) -> InterpreterValue {
-          TensorOrMemref<decltype(dummy)> result;
-          result.view = args[0].View();
-          result.buffer = args[0].GetBuffer();
-          return {result};
-        })};
+        return {
+            state.DispatchScalarType(r, [&](auto dummy) -> InterpreterValue {
+              TensorOrMemref<decltype(dummy)> result;
+              result.view = args[0].View();
+              result.buffer = args[0].GetBuffer();
+              return {result};
+            })};
       }
     }
   }

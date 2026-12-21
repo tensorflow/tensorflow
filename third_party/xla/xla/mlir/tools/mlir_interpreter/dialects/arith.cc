@@ -21,12 +21,14 @@ limitations under the License.
 #include "llvm/Support/ErrorHandling.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/IR/Builders.h"
+#include "mlir/IR/BuiltinAttributeInterfaces.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypeInterfaces.h"
 #include "mlir/IR/Types.h"
 #include "mlir/Support/LLVM.h"
 #include "xla/mlir/tools/mlir_interpreter/dialects/comparators.h"
 #include "xla/mlir/tools/mlir_interpreter/dialects/cwise_math.h"
+#include "xla/mlir/tools/mlir_interpreter/dialects/util.h"
 #include "xla/mlir/tools/mlir_interpreter/framework/interpreter.h"
 #include "xla/mlir/tools/mlir_interpreter/framework/interpreter_value.h"
 #include "xla/mlir/tools/mlir_interpreter/framework/interpreter_value_util.h"
@@ -37,20 +39,21 @@ namespace mlir {
 namespace interpreter {
 namespace {
 
-InterpreterValue Bitcast(InterpreterState&, arith::BitcastOp op,
+InterpreterValue Bitcast(InterpreterState& state, arith::BitcastOp op,
                          const InterpreterValue& in) {
   Type ty = op->getResultTypes()[0];
   auto shaped_ty = dyn_cast<ShapedType>(ty);
-  auto result = DispatchScalarType(ty, [&](auto dummy) -> InterpreterValue {
-    TensorOrMemref<decltype(dummy)> result;
-    result.view = {};
-    if (shaped_ty) {
-      result.buffer = in.Clone().GetBuffer();
-    } else {
-      result.buffer = in.AsUnitTensor().GetBuffer();
-    }
-    return {result};
-  });
+  auto result =
+      state.DispatchScalarType(ty, [&](auto dummy) -> InterpreterValue {
+        TensorOrMemref<decltype(dummy)> result;
+        result.view = {};
+        if (shaped_ty) {
+          result.buffer = in.Clone().GetBuffer();
+        } else {
+          result.buffer = in.AsUnitTensor().GetBuffer();
+        }
+        return {result};
+      });
   if (!shaped_ty) {
     return result.ExtractElement({});
   }
@@ -60,41 +63,30 @@ InterpreterValue Bitcast(InterpreterState&, arith::BitcastOp op,
   return result;
 }
 
-InterpreterValue Constant(InterpreterState&, arith::ConstantOp constant) {
-  auto ty = constant->getResultTypes()[0];
-  auto shaped_ty = dyn_cast<ShapedType>(ty);
-  auto elem_ty = shaped_ty ? shaped_ty.getElementType() : ty;
-  return DispatchScalarType(elem_ty, [&](auto dummy) -> InterpreterValue {
-    using T = decltype(dummy);
-    if (shaped_ty) {
-      auto values = cast<DenseElementsAttr>(constant.getValue()).getValues<T>();
-      auto result = TensorOrMemref<T>::Empty(shaped_ty.getShape());
-      auto value_it = values.begin();
-      result.view.is_vector = isa<VectorType>(shaped_ty);
-      for (const auto& index : result.view.Indices(true)) {
-        result.at(index) = *value_it;
-        ++value_it;
-      }
-      return {result};
-    }
+InterpreterValue Constant(InterpreterState& state, arith::ConstantOp constant) {
+  auto value = constant.getValue();
+  if (auto elements = dyn_cast<ElementsAttr>(value)) {
+    return ElementsAttrToTensor(state, elements);
+  }
+  return state.DispatchScalarType(
+      constant->getResultTypes()[0], [&](auto dummy) -> InterpreterValue {
+        using T = decltype(dummy);
+        if (auto integer = mlir::dyn_cast<IntegerAttr>(value)) {
+          return {static_cast<T>(integer.getInt())};
+        }
+        if (auto float_value = mlir::dyn_cast<FloatAttr>(value)) {
+          return {static_cast<T>(float_value.getValueAsDouble())};
+        }
 
-    auto value = constant.getValue();
-    if (auto integer = mlir::dyn_cast<IntegerAttr>(value)) {
-      return {static_cast<T>(integer.getInt())};
-    }
-    if (auto float_value = mlir::dyn_cast<FloatAttr>(value)) {
-      return {static_cast<T>(float_value.getValueAsDouble())};
-    }
-
-    llvm_unreachable("unsupported constant type");
-  });
+        llvm_unreachable("unsupported constant type");
+      });
 }
 
 template <typename Op>
-InterpreterValue IntCast(InterpreterState&, Op op,
+InterpreterValue IntCast(InterpreterState& state, Op op,
                          const InterpreterValue& arg) {
   if (arg.IsTensor()) {
-    return DispatchScalarType(
+    return state.DispatchScalarType(
         op->getResultTypes()[0], [&](auto dummy) -> InterpreterValue {
           auto result = TensorOrMemref<decltype(dummy)>::EmptyLike(arg.View());
           for (const auto& index : result.view.Indices()) {
@@ -105,17 +97,17 @@ InterpreterValue IntCast(InterpreterState&, Op op,
         });
   }
 
-  return DispatchScalarType(
+  return state.DispatchScalarType(
       op->getResultTypes()[0], [&](auto dummy) -> InterpreterValue {
         return {static_cast<decltype(dummy)>(arg.AsInt())};
       });
 }
 
 template <typename Op>
-InterpreterValue FloatCast(InterpreterState&, Op op,
+InterpreterValue FloatCast(InterpreterState& state, Op op,
                            const InterpreterValue& arg) {
   if (arg.IsTensor()) {
-    return DispatchScalarType(
+    return state.DispatchScalarType(
         op->getResultTypes()[0], [&](auto dummy) -> InterpreterValue {
           auto result = TensorOrMemref<decltype(dummy)>::EmptyLike(arg.View());
           for (const auto& index : result.view.Indices()) {
@@ -126,7 +118,7 @@ InterpreterValue FloatCast(InterpreterState&, Op op,
         });
   }
 
-  return DispatchScalarType(
+  return state.DispatchScalarType(
       op->getResultTypes()[0], [&](auto dummy) -> InterpreterValue {
         return {static_cast<decltype(dummy)>(arg.AsDouble())};
       });
@@ -134,10 +126,10 @@ InterpreterValue FloatCast(InterpreterState&, Op op,
 
 llvm::SmallVector<InterpreterValue> UiToFP(
     MutableArrayRef<InterpreterValue> args, mlir::Operation* op,
-    InterpreterState&) {
+    InterpreterState& state) {
   if (args[0].IsTensor()) {
     auto ty = mlir::cast<ShapedType>(op->getResultTypes()[0]);
-    return {DispatchScalarType(
+    return {state.DispatchScalarType(
         ty.getElementType(), [&](auto dummy) -> InterpreterValue {
           auto result =
               TensorOrMemref<decltype(dummy)>::EmptyLike(args[0].View());
@@ -149,7 +141,7 @@ llvm::SmallVector<InterpreterValue> UiToFP(
         })};
   }
 
-  return {DispatchScalarType(
+  return {state.DispatchScalarType(
       op->getResultTypes()[0], [&](auto dummy) -> InterpreterValue {
         return {static_cast<decltype(dummy)>(args[0].AsUInt())};
       })};
@@ -259,9 +251,9 @@ struct ExtFFunctor : CwiseFloat {
   }
 };
 
-InterpreterValue ExtF(InterpreterState&, arith::ExtFOp op,
+InterpreterValue ExtF(InterpreterState& state, arith::ExtFOp op,
                       const InterpreterValue& in) {
-  return DispatchScalarType(
+  return state.DispatchScalarType(
       op->getResultTypes()[0], [&](auto dummy) -> InterpreterValue {
         return ApplyCwiseMap<ExtFFunctor<decltype(dummy)>>(in);
       });

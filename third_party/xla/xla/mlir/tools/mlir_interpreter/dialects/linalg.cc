@@ -219,10 +219,10 @@ llvm::SmallVector<InterpreterValue> Fill(InterpreterState&, linalg::FillOp op,
   return {std::move(output)};
 }
 
-int64_t Index(InterpreterState& state, linalg::IndexOp index) {
-  return state.GetTopScope()
-      ->GetSideChannel<IterationIndexSideChannel>()
-      ->GetIndices()[index.getDim()];
+InterpreterValue Index(InterpreterState& state, linalg::IndexOp index) {
+  return state.MakeIndex(state.GetTopScope()
+                             ->GetSideChannel<IterationIndexSideChannel>()
+                             ->GetIndices()[index.getDim()]);
 }
 
 SmallVector<InterpreterValue> Matmul(InterpreterState& state,
@@ -237,7 +237,7 @@ SmallVector<InterpreterValue> Matmul(InterpreterState& state,
   const auto& rhs = inputs[1];
   auto ty = matmul.getOutputs()[0].getType();
   auto result = isa<TensorType>(ty) ? init.Clone() : init;
-  DispatchScalarType(ty, [&](auto dummy) {
+  state.DispatchScalarType(ty, [&](auto dummy) {
     using TT = TensorOrMemref<decltype(dummy)>;
     auto lhs_tensor = std::get<TT>(lhs.storage);
     auto rhs_tensor = std::get<TT>(rhs.storage);
@@ -271,7 +271,7 @@ SmallVector<InterpreterValue> Transpose(InterpreterState&,
   return {};
 }
 
-SmallVector<InterpreterValue> Dot(InterpreterState&, linalg::DotOp op,
+SmallVector<InterpreterValue> Dot(InterpreterState& state, linalg::DotOp op,
                                   ArrayRef<InterpreterValue> inputs,
                                   InterpreterValue acc) {
   const auto& lhs = inputs[0];
@@ -279,7 +279,7 @@ SmallVector<InterpreterValue> Dot(InterpreterState&, linalg::DotOp op,
   if (mlir::isa<TensorType>(op.getOutputs()[0].getType())) {
     acc = acc.Clone();
   }
-  DispatchScalarType(op.getOutputs()[0].getType(), [&](auto dummy) {
+  state.DispatchScalarType(op.getOutputs()[0].getType(), [&](auto dummy) {
     using TT = TensorOrMemref<decltype(dummy)>;
     auto lhs_tensor = std::get<TT>(lhs.storage);
     auto rhs_tensor = std::get<TT>(rhs.storage);
@@ -295,7 +295,8 @@ SmallVector<InterpreterValue> Dot(InterpreterState&, linalg::DotOp op,
   return {std::move(acc)};
 }
 
-SmallVector<InterpreterValue> Vecmat(InterpreterState&, linalg::VecmatOp op,
+SmallVector<InterpreterValue> Vecmat(InterpreterState& state,
+                                     linalg::VecmatOp op,
                                      ArrayRef<InterpreterValue> inputs,
                                      InterpreterValue acc) {
   const auto& lhs = inputs[0];
@@ -303,7 +304,7 @@ SmallVector<InterpreterValue> Vecmat(InterpreterState&, linalg::VecmatOp op,
   if (mlir::isa<TensorType>(op.getOutputs()[0].getType())) {
     acc = acc.Clone();
   }
-  DispatchScalarType(op.getOutputs()[0].getType(), [&](auto dummy) {
+  state.DispatchScalarType(op.getOutputs()[0].getType(), [&](auto dummy) {
     using TT = TensorOrMemref<decltype(dummy)>;
     auto lhs_tensor = std::get<TT>(lhs.storage);
     auto rhs_tensor = std::get<TT>(rhs.storage);

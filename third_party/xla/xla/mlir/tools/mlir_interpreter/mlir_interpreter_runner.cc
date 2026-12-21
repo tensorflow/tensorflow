@@ -36,6 +36,7 @@ limitations under the License.
 #include "mlir/Support/LogicalResult.h"
 #include "mlir/Tools/ParseUtilities.h"
 #include "xla/mlir/tools/mlir_interpreter/framework/interpreter.h"
+#include "xla/mlir/tools/mlir_interpreter/framework/interpreter_value.h"
 #include "xla/mlir_hlo/mhlo/IR/register.h"
 #include "xla/mlir_hlo/mhlo/transforms/passes.h"
 
@@ -46,6 +47,14 @@ struct Options {
   llvm::cl::opt<bool> run_all_functions{
       "run-all", llvm::cl::desc("Run all functions in the module"),
       llvm::cl::init(false)};
+  llvm::cl::opt<mlir::interpreter::IndexBitWidth> index_bitwidth{
+      "index-bitwidth",
+      llvm::cl::desc("Bitwidth of the MLIR index type (32 or 64)"),
+      llvm::cl::values(clEnumValN(mlir::interpreter::IndexBitWidth::k32, "32",
+                                  "32-bit index"),
+                       clEnumValN(mlir::interpreter::IndexBitWidth::k64, "64",
+                                  "64-bit index")),
+      llvm::cl::init(mlir::interpreter::IndexBitWidth::k64)};
 };
 
 static mlir::OwningOpRef<mlir::Operation *> ParseMlirInput(
@@ -63,8 +72,9 @@ static mlir::OwningOpRef<mlir::Operation *> ParseMlirInput(
                                       /*insertImplicitModule=*/true);
 }
 
-static mlir::LogicalResult Run(mlir::ModuleOp module,
-                               mlir::func::FuncOp function) {
+static mlir::LogicalResult Run(
+    mlir::ModuleOp module, mlir::func::FuncOp function,
+    mlir::interpreter::IndexBitWidth index_bitwidth) {
   llvm::outs() << "@" << function.getName().str() << "()\n";
   if (function.getBody().getBlocks().front().getNumArguments() > 0) {
     llvm::errs() << "Function arguments are not supported.";
@@ -72,8 +82,8 @@ static mlir::LogicalResult Run(mlir::ModuleOp module,
   }
 
   mlir::SymbolTable symbol_table{module};
-  auto results =
-      mlir::interpreter::RunInterpreter(symbol_table, function, {}, {});
+  auto results = mlir::interpreter::RunInterpreter(
+      symbol_table, function, {}, {.index_bitwidth = index_bitwidth});
   if (!results.ok()) {
     llvm::errs() << "Interpreter failed\n";
     return mlir::failure();
@@ -119,7 +129,8 @@ int main(int argc, char *argv[]) {
     bool all_succeeded = true;
     module.walk([&](mlir::func::FuncOp function) {
       if (!function.isPrivate()) {
-        all_succeeded &= Run(module, function).succeeded();
+        all_succeeded &=
+            Run(module, function, options.index_bitwidth).succeeded();
       }
     });
     if (!all_succeeded) {
@@ -131,7 +142,9 @@ int main(int argc, char *argv[]) {
       llvm::errs() << "no main function found.\n";
       return 1;
     }
-    if (!Run(module, llvm::cast<mlir::func::FuncOp>(main)).succeeded()) {
+    if (!Run(module, llvm::cast<mlir::func::FuncOp>(main),
+             options.index_bitwidth)
+             .succeeded()) {
       return 1;
     }
   }
