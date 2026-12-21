@@ -785,6 +785,25 @@ TEST_F(CopyFusionTest, CopyFusionSkipsBitcastWithControlDependency) {
   EXPECT_FALSE(changed);
 }
 
+TEST_F(CopyFusionTest, CopyFusionSkipsRootBitcast) {
+  set_verifier_layout_sensitive(true);
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(
+                                        absl::StrCat(kModulePrefix, R"hlo(
+    fused_computation {
+      p0 = f32[16,32]{1,0} parameter(0)
+      ROOT neg = f32[16,32]{1,0} negate(p0)
+    }
+
+    ENTRY main {
+      p0 = f32[16,32]{1,0} parameter(0)
+      fusion = f32[16,32]{1,0} fusion(p0), kind=kLoop, calls=fused_computation
+      ROOT bitcast = s32[16,32]{1,0} bitcast(fusion)
+      copy = s32[16,32]{1,0} copy(bitcast)
+    })hlo")));
+  ASSERT_OK_AND_ASSIGN(bool changed, cf_.Run(module.get()));
+  EXPECT_FALSE(changed);
+}
+
 TEST_F(CopyFusionTest, CopyFusionBitcastConvertDifferentBitwidthIsNotFused) {
   ASSERT_OK_AND_ASSIGN(
       auto module, ParseAndReturnVerifiedModule(absl::StrCat(kModulePrefix, R"(
@@ -799,6 +818,79 @@ TEST_F(CopyFusionTest, CopyFusionBitcastConvertDifferentBitwidthIsNotFused) {
       bitcast = s8[16,32,4]{2,1,0} bitcast(fusion)
       copy = s8[16,32,4]{2,1,0} copy(bitcast)
       ROOT t = (f32[16,32]{1,0}, s8[16,32,4]{2,1,0}) tuple(fusion, copy)
+    })")));
+  ASSERT_OK_AND_ASSIGN(bool changed, cf_.Run(module.get()));
+  EXPECT_FALSE(changed);
+}
+
+TEST_F(CopyFusionTest, CopyFusionSkipsMofWithWholeTupleUser) {
+  ASSERT_OK_AND_ASSIGN(
+      auto module, ParseAndReturnVerifiedModule(absl::StrCat(kModulePrefix, R"(
+    fused_computation {
+      p0 = f32[16,32]{1,0} parameter(0)
+      neg.0 = f32[16,32]{1,0} negate(p0)
+      neg.1 = f32[16,32]{1,0} negate(neg.0)
+      ROOT tuple = (f32[16,32]{1,0}, f32[16,32]{1,0}) tuple(neg.0, neg.1)
+    }
+
+    ENTRY entry {
+      p0 = f32[16,32]{1,0} parameter(0)
+      fusion = (f32[16,32]{1,0}, f32[16,32]{1,0}) fusion(p0), kind=kLoop, calls=fused_computation
+      gte.0 = f32[16,32]{1,0} get-tuple-element(fusion), index=0
+      copy.0 = f32[16,32]{1,0} copy(gte.0)
+      ROOT root = ((f32[16,32]{1,0}, f32[16,32]{1,0}), f32[16,32]{1,0}) tuple(fusion, copy.0)
+    })")));
+  ASSERT_OK_AND_ASSIGN(bool changed, cf_.Run(module.get()));
+  EXPECT_FALSE(changed);
+}
+
+TEST_F(CopyFusionTest, CopyFusionSkipsRootFusion) {
+  ASSERT_OK_AND_ASSIGN(
+      auto module, ParseAndReturnVerifiedModule(absl::StrCat(kModulePrefix, R"(
+    fused_computation {
+      p0 = f32[16,32]{1,0} parameter(0)
+      ROOT neg = f32[16,32]{1,0} negate(p0)
+    }
+
+    ENTRY entry {
+      p0 = f32[16,32]{1,0} parameter(0)
+      ROOT fusion = f32[16,32]{1,0} fusion(p0), kind=kLoop, calls=fused_computation
+      copy = f32[16,32]{1,0} copy(fusion)
+    })")));
+  ASSERT_OK_AND_ASSIGN(bool changed, cf_.Run(module.get()));
+  EXPECT_FALSE(changed);
+}
+
+TEST_F(CopyFusionTest, CopyFusionSkipsFusionWithOutputToOperandAliasing) {
+  ASSERT_OK_AND_ASSIGN(
+      auto module, ParseAndReturnVerifiedModule(absl::StrCat(kModulePrefix, R"(
+    fused_computation {
+      p0 = f32[16,32]{1,0} parameter(0)
+      ROOT neg = f32[16,32]{1,0} negate(p0)
+    }
+
+    ENTRY entry {
+      p0 = f32[16,32]{1,0} parameter(0)
+      fusion = f32[16,32]{1,0} fusion(p0), kind=kLoop, output_to_operand_aliasing={{}: (0, {})}, calls=fused_computation
+      copy = f32[16,32]{1,0} copy(fusion)
+      ROOT root = (f32[16,32]{1,0}, f32[16,32]{1,0}) tuple(fusion, copy)
+    })")));
+  ASSERT_OK_AND_ASSIGN(bool changed, cf_.Run(module.get()));
+  EXPECT_FALSE(changed);
+}
+
+TEST_F(CopyFusionTest, CopyFusionSkipsNonMofTupleFusion) {
+  ASSERT_OK_AND_ASSIGN(
+      auto module, ParseAndReturnVerifiedModule(absl::StrCat(kModulePrefix, R"(
+    fused_computation {
+      ROOT p0 = (f32[16,32]{1,0}, f32[16,32]{1,0}) parameter(0)
+    }
+
+    ENTRY entry {
+      p0 = (f32[16,32]{1,0}, f32[16,32]{1,0}) parameter(0)
+      fusion = (f32[16,32]{1,0}, f32[16,32]{1,0}) fusion(p0), kind=kLoop, calls=fused_computation
+      gte = f32[16,32]{1,0} get-tuple-element(fusion), index=0
+      ROOT copy = f32[16,32]{1,0} copy(gte)
     })")));
   ASSERT_OK_AND_ASSIGN(bool changed, cf_.Run(module.get()));
   EXPECT_FALSE(changed);

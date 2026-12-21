@@ -91,6 +91,28 @@ bool OnlyElementwiseOpsReachableFromParams(
 bool IsEligibleFusionForCopyFusion(
     const HloFusionInstruction& fusion,
     const se::DeviceDescription& device_description) {
+  // Widening the fusion into a larger tuple would change the computation's
+  // root shape.
+  if (fusion.IsRoot()) {
+    return false;
+  }
+  // Adding tuple outputs (or wrapping a non-tuple root in a tuple) would
+  // invalidate output-to-operand aliasing shape indices.
+  if (!fusion.output_to_operand_aliasing().empty()) {
+    return false;
+  }
+  if (fusion.shape().IsTuple()) {
+    // Widening a tuple output requires a kTuple root we can append to.
+    if (!fusion.IsMultiOutputFusion()) {
+      return false;
+    }
+    // Any non-GTE user (e.g. a tuple or copy of the whole fusion) expects the
+    // original tuple arity.
+    if (!absl::c_all_of(fusion.users(),
+                        HloPredicateIsOp<HloOpcode::kGetTupleElement>)) {
+      return false;
+    }
+  }
   if (fusion.IsCustomFusion()) {
     return false;
   }
@@ -119,7 +141,7 @@ bool IsEligibleFusionForCopyFusion(
 
 bool IsEligibleBitcast(const HloInstruction& instr) {
   return HloPredicateIsOp<HloOpcode::kBitcast>(&instr) &&
-         !instr.HasControlDependencies() &&
+         !instr.HasControlDependencies() && !instr.IsRoot() &&
          hlo_instruction_utils::KeepsBitwidth(instr);
 }
 
