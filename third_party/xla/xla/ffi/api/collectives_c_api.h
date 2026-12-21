@@ -49,7 +49,7 @@ extern "C" {
 // compatibility code may be removed on or after 2027-06-01.
 #define XLA_FFI_Extension_Collectives 129
 #define XLA_FFI_Extension_Collectives_MajorVersion 0
-#define XLA_FFI_Extension_Collectives_MinorVersion 3
+#define XLA_FFI_Extension_Collectives_MinorVersion 4
 
 // Mirrors `xla::CollectiveOpGroupMode`.
 typedef enum XLA_FFI_CollectiveGroupMode {
@@ -80,7 +80,9 @@ typedef struct XLA_FFI_Communicator XLA_FFI_Communicator;
 
 typedef struct XLA_FFI_Communicator_Request_Args {
   size_t struct_size;
-  XLA_FFI_InternalExtension* extension_start;
+  // Unused padding kept for 0.x ABI layout; remove on or after 2027-06-01 in
+  // the next major version bump.
+  void* extension_start;
 
   XLA_FFI_CollectiveGroupMode group_mode;
   const XLA_FFI_ReplicaGroup* groups;
@@ -99,7 +101,9 @@ typedef XLA_FFI_Error* XLA_FFI_Communicator_Request(
 
 typedef struct XLA_FFI_Communicator_Get_Args {
   size_t struct_size;
-  XLA_FFI_InternalExtension* extension_start;
+  // Unused padding kept for 0.x ABI layout; remove on or after 2027-06-01 in
+  // the next major version bump.
+  void* extension_start;
 
   XLA_FFI_CollectiveGroupMode group_mode;
   const XLA_FFI_ReplicaGroup* groups;
@@ -141,7 +145,9 @@ typedef struct XLA_FFI_CollectiveMemoryRegion {
 
 typedef struct XLA_FFI_Window_Request_Args {
   size_t struct_size;
-  XLA_FFI_InternalExtension* extension_start;
+  // Unused padding kept for 0.x ABI layout; remove on or after 2027-06-01 in
+  // the next major version bump.
+  void* extension_start;
 
   XLA_FFI_CollectiveGroupMode group_mode;
   const XLA_FFI_ReplicaGroup* groups;
@@ -163,7 +169,9 @@ typedef XLA_FFI_Error* XLA_FFI_Window_Request(
 
 typedef struct XLA_FFI_Window_Get_Args {
   size_t struct_size;
-  XLA_FFI_InternalExtension* extension_start;
+  // Unused padding kept for 0.x ABI layout; remove on or after 2027-06-01 in
+  // the next major version bump.
+  void* extension_start;
 
   XLA_FFI_CollectiveGroupMode group_mode;
   const XLA_FFI_ReplicaGroup* groups;

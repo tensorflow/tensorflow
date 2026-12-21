@@ -46,7 +46,6 @@ typedef enum XLA_FFI_SourceFormat {
 
 typedef struct XLA_FFI_KernelSpec {
   size_t struct_size;
-  XLA_FFI_InternalExtension* extension_start;
 
   XLA_FFI_ByteSpan name;
   const void* data;
@@ -91,7 +90,6 @@ typedef struct XLA_FFI_KernelArgs {
 
 typedef struct XLA_FFI_KernelLaunchParams {
   size_t struct_size;
-  XLA_FFI_InternalExtension* extension_start;
 
   XLA_FFI_LaunchDims launch_dims;
   uint32_t shared_mem_bytes;

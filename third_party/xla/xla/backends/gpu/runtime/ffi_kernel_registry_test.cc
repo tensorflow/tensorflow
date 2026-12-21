@@ -444,7 +444,6 @@ TEST(FfiKernelRegistryCachedTest, PerDeviceCacheSkipsOrChecksBytesOnFallback) {
 
   // Missing or undersized result out-struct is rejected.
   XLA_FFI_KernelSpec spec = {XLA_FFI_KernelSpec_STRUCT_SIZE,
-                             nullptr,
                              {"k", 1},
                              kBytesA,
                              sizeof(kBytesA),

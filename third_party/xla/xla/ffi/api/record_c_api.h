@@ -44,7 +44,7 @@ extern "C" {
 //==============================================================================
 #define XLA_FFI_Extension_Record 128
 #define XLA_FFI_Extension_Record_MajorVersion 0
-#define XLA_FFI_Extension_Record_MinorVersion 7
+#define XLA_FFI_Extension_Record_MinorVersion 8
 
 //===----------------------------------------------------------------------===//
 // Command Buffer Recording API (FFI Record)
@@ -67,7 +67,6 @@ typedef enum XLA_FFI_RecordAction {
 // The kernel to launch from a record command.
 typedef struct XLA_FFI_RecordKernel {
   size_t struct_size;
-  XLA_FFI_InternalExtension* extension_start;
 
   // A kernel registered through the KernelRegistry extension. Must belong to
   // the currently executing XLA executable, which owns it until destruction.

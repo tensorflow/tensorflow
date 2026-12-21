@@ -45,7 +45,7 @@ extern "C" {
 //==============================================================================
 #define XLA_FFI_Extension_KernelRegistry 130
 #define XLA_FFI_Extension_KernelRegistry_MajorVersion 0
-#define XLA_FFI_Extension_KernelRegistry_MinorVersion 6
+#define XLA_FFI_Extension_KernelRegistry_MinorVersion 7
 
 //===----------------------------------------------------------------------===//
 // Kernel Registry Extension API
@@ -74,7 +74,6 @@ typedef uint32_t XLA_FFI_KernelFeatures;
 // effects performed after `register_kernel` returns.
 struct XLA_FFI_KernelRegistry_Register_Result {
   size_t struct_size;
-  XLA_FFI_InternalExtension* extension_start;
 
   const XLA_FFI_Kernel* kernel;
   int32_t already_loaded;
@@ -96,7 +95,6 @@ XLA_FFI_DEFINE_STRUCT_TRAITS(XLA_FFI_KernelRegistry_Register_Result,
 // unsupported.
 struct XLA_FFI_KernelRegistry_Register_Args {
   size_t struct_size;
-  XLA_FFI_InternalExtension* extension_start;
 
   XLA_FFI_KernelRegistryState* state;
   const XLA_FFI_KernelSpec* kernel_spec;
@@ -138,7 +136,6 @@ typedef XLA_FFI_Error* XLA_FFI_KernelRegistry_Register(
 // execution stream.
 struct XLA_FFI_KernelRegistry_Launch_Args {
   size_t struct_size;
-  XLA_FFI_InternalExtension* extension_start;
 
   XLA_FFI_KernelRegistryState* state;
   const XLA_FFI_Kernel* kernel;

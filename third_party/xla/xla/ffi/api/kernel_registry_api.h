@@ -121,7 +121,6 @@ class KernelRegistryBase {
     }
     XLA_FFI_KernelSpec kernel_spec = {
         XLA_FFI_KernelSpec_STRUCT_SIZE,
-        /*extension_start=*/nullptr,
         XLA_FFI_ByteSpan{name.data(), name.size()},
         data,
         size,
@@ -175,7 +174,6 @@ class KernelRegistryBase {
                                 static_cast<int64_t>(raw_args.size())};
     XLA_FFI_KernelLaunchParams launch_params = {
         XLA_FFI_KernelLaunchParams_STRUCT_SIZE,
-        /*extension_start=*/nullptr,
         launch_dims,
         shared_mem_bytes,
         &ffi_args,

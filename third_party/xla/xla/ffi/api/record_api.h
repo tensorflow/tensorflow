@@ -152,7 +152,6 @@ class RecordContextBase {
     }
     XLA_FFI_RecordKernel record_kernel = {
         XLA_FFI_RecordKernel_STRUCT_SIZE,
-        /*extension_start=*/nullptr,
         kernel,
     };
     std::vector<XLA_FFI_KernelArg> raw_args = ConvertKernelArgs(args);
@@ -160,7 +159,6 @@ class RecordContextBase {
                                 static_cast<int64_t>(raw_args.size())};
     XLA_FFI_KernelLaunchParams launch_params = {
         XLA_FFI_KernelLaunchParams_STRUCT_SIZE,
-        /*extension_start=*/nullptr,
         launch_dims,
         shared_mem_bytes,
         &ffi_args,

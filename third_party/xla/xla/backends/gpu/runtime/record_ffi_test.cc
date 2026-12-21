@@ -439,7 +439,6 @@ TEST(RecordFfiTest, KernelLaunchRejectsInvalidRecordKernel) {
   XLA_FFI_KernelArgs empty_args = {nullptr, 0};
   XLA_FFI_KernelLaunchParams launch_params = {
       XLA_FFI_KernelLaunchParams_STRUCT_SIZE,
-      /*extension_start=*/nullptr,
       /*launch_dims=*/{{1, 1, 1}, {1, 1, 1}},
       /*shared_mem_bytes=*/0,
       &empty_args,
@@ -448,7 +447,6 @@ TEST(RecordFfiTest, KernelLaunchRejectsInvalidRecordKernel) {
 
   XLA_FFI_RecordKernel valid_kernel = {
       XLA_FFI_RecordKernel_STRUCT_SIZE,
-      /*extension_start=*/nullptr,
       registered.kernel,
   };
   EXPECT_THAT(
@@ -468,7 +466,6 @@ TEST(RecordFfiTest, KernelLaunchRejectsInvalidRecordKernel) {
 
   XLA_FFI_RecordKernel null_kernel = {
       XLA_FFI_RecordKernel_STRUCT_SIZE,
-      /*extension_start=*/nullptr,
       /*kernel=*/nullptr,
   };
   EXPECT_THAT(
