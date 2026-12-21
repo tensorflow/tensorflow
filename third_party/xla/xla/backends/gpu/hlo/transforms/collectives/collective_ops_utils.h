@@ -227,7 +227,7 @@ absl::StatusOr<llvm::SmallVector<int64_t>> GetCollectiveOutputTile(
 // `instr` (see GetCollectiveOutputTile). Each output is tiled independently
 // using `num_blocks / num_devices` programs per rank; for variadic collectives,
 // smaller outputs get padded with masked-out blocks by
-// `GetIndexWiseVariadicSchedule`.
+// `GetIndependentOutputsSchedule`.
 absl::StatusOr<std::vector<llvm::SmallVector<int64_t>>>
 GetCollectiveOutputTiles(const HloInstruction& instr, int64_t collective_dim,
                          int64_t num_devices, int32_t num_blocks);

@@ -435,7 +435,7 @@ const Shape& GetFirstShape(const HloInstruction* instr, int64_t index = 0);
 // depends only on operand `k`, with the same tile mapping for every `k`.
 //
 // Currently multi-operand all-gather and reduce-scatter qualify.
-bool IsIndexWiseVariadic(const HloInstruction& hlo);
+bool HasIndependentOutputs(const HloInstruction& hlo);
 
 // Returns true if `hlo` is a tuple-producing instruction whose outputs are
 // computed together from all operands, so that all of them have to be tiled
@@ -445,9 +445,9 @@ bool IsIndexWiseVariadic(const HloInstruction& hlo);
 bool HasUniformOutputTiles(const HloInstruction& hlo);
 
 // Returns the position of the first dimension of result `result_index` in the
-// ordered list of dimensions of `hlo`. For an index-wise variadic instruction
-// the dimensions of all results are laid out back to back: result k starts at
-// the sum of the ranks of results 0..k-1.
+// ordered list of dimensions of `hlo`. For an instruction with independent
+// outputs, the dimensions of all results are laid out back to back: result k
+// starts at the sum of the ranks of results 0..k-1.
 int64_t GetResultDimensionOffset(const HloInstruction& hlo,
                                  int64_t result_index);
 

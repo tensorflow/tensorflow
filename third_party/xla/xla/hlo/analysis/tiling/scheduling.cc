@@ -281,10 +281,10 @@ llvm::SmallVector<int64_t> GetParallelDimensionsPermutation(
   return {};
 }
 
-// What the scheduler needs to know about the index-wise variadic instructions
-// of a computation.
-struct IndexWiseVariadicInfo {
-  // The index-wise variadic instructions, in any region of the computation.
+// What the scheduler needs to know about instructions with independent outputs
+// in a computation.
+struct IndependentOutputsInfo {
+  // Instructions with independent outputs, in any region of the computation.
   llvm::SmallVector<const TiledHloInstruction*, 2> instructions;
   // Maps each all-gather dimension ID to how many tiles each peer owns along
   // that dimension.
@@ -299,29 +299,29 @@ struct IndexWiseVariadicInfo {
   int64_t num_peers = 1;
 };
 
-// Collects the index-wise variadic instructions of `region` and its nested
+// Collects instructions with independent outputs in `region` and its nested
 // regions.
-void CollectIndexWiseVariadic(
+void CollectIndependentOutputInstructions(
     const TiledHloRegion& region,
     llvm::SmallVectorImpl<const TiledHloInstruction*>& result) {
   for (const TiledHloInstruction* instruction : region.instructions()) {
-    if (IsIndexWiseVariadic(*instruction->hlo())) {
+    if (HasIndependentOutputs(*instruction->hlo())) {
       result.push_back(instruction);
     }
     for (const TiledHloRegion& nested : instruction->hlo_regions()) {
-      CollectIndexWiseVariadic(nested, result);
+      CollectIndependentOutputInstructions(nested, result);
     }
   }
 }
 
-// Finds the index-wise variadic instructions of the computation and, for the
+// Finds instructions with independent outputs in the computation and, for the
 // operand tiles that carry a replica id, derives which parallel tile dimension
 // carries the peer index and how many tiles per peer it spans.
-absl::StatusOr<IndexWiseVariadicInfo> BuildIndexWiseVariadicInfo(
+absl::StatusOr<IndependentOutputsInfo> BuildIndependentOutputsInfo(
     const TiledHloComputation& tiled_computation) {
-  IndexWiseVariadicInfo info;
-  CollectIndexWiseVariadic(tiled_computation.tiled_root_region(),
-                           info.instructions);
+  IndependentOutputsInfo info;
+  CollectIndependentOutputInstructions(tiled_computation.tiled_root_region(),
+                                       info.instructions);
   if (info.instructions.empty()) {
     return info;
   }
@@ -430,9 +430,9 @@ struct RootDims {
   int64_t num_tiles = 1;
 };
 
-absl::StatusOr<llvm::SmallVector<RootDims, 2>> BuildRootsForIndexWiseVariadic(
+absl::StatusOr<llvm::SmallVector<RootDims, 2>> BuildRootsForIndependentOutputs(
     const TiledHloComputation& tiled_computation,
-    const IndexWiseVariadicInfo& info) {
+    const IndependentOutputsInfo& info) {
   const TilingSpace& tiling_space = tiled_computation.tiling_space();
   // Group the parallel dimensions by the root (output) that defines them.
   llvm::SmallVector<RootDims, 2> roots;
@@ -483,9 +483,9 @@ absl::StatusOr<llvm::SmallVector<RootDims, 2>> BuildRootsForIndexWiseVariadic(
 }
 
 // TODO(b/579307586): Remove once variadic collectives use StagedKernelPlan.
-absl::StatusOr<Schedule> BuildIndexWiseVariadicSchedule(
+absl::StatusOr<Schedule> BuildIndependentOutputsSchedule(
     mlir::MLIRContext* ctx, const TilingSpace& tiling_space,
-    const IndexWiseVariadicInfo& info, llvm::ArrayRef<RootDims> roots,
+    const IndependentOutputsInfo& info, llvm::ArrayRef<RootDims> roots,
     int64_t max_tiles, SymbolicExpr global_tile_id) {
   Schedule schedule;
   SymbolicExpr peer = global_tile_id.floorDiv(max_tiles);
@@ -541,7 +541,7 @@ absl::StatusOr<Schedule> BuildIndexWiseVariadicSchedule(
   return schedule;
 }
 
-// Schedules a computation that contains index-wise variadic instructions.
+// Schedules a computation that contains instructions with independent outputs.
 //
 // All roots are "zipped": one program handles tile `i` of every root, so
 // that each variadic instruction is executed once per program for all of
@@ -551,13 +551,13 @@ absl::StatusOr<Schedule> BuildIndexWiseVariadicSchedule(
 // parallel dimensions and any intra-peer tiles along the peer dimension
 // itself. Roots with fewer tiles than the largest root are padded: their
 // padded tiles are mapped out of bounds so that the emitter masks them.
-absl::StatusOr<Schedule> GetIndexWiseVariadicSchedule(
+absl::StatusOr<Schedule> GetIndependentOutputsSchedule(
     const TiledHloComputation& tiled_computation,
-    const IndexWiseVariadicInfo& info, SymbolicExpr global_tile_id) {
+    const IndependentOutputsInfo& info, SymbolicExpr global_tile_id) {
   mlir::MLIRContext* ctx = tiled_computation.GetMLIRContext();
   using Roots = llvm::SmallVector<RootDims, 2>;
   ABSL_ASSIGN_OR_RETURN(Roots roots,
-                   BuildRootsForIndexWiseVariadic(tiled_computation, info));
+                   BuildRootsForIndependentOutputs(tiled_computation, info));
 
   // Find the maximum number of tiles across all roots.
   int64_t max_tiles = 1;
@@ -565,8 +565,9 @@ absl::StatusOr<Schedule> GetIndexWiseVariadicSchedule(
     max_tiles = std::max(max_tiles, root.num_tiles);
   }
   // Now build the scheduled rooted on the output with the max number of tiles.
-  return BuildIndexWiseVariadicSchedule(ctx, tiled_computation.tiling_space(),
-                                        info, roots, max_tiles, global_tile_id);
+  return BuildIndependentOutputsSchedule(ctx, tiled_computation.tiling_space(),
+                                         info, roots, max_tiles,
+                                         global_tile_id);
 }
 
 }  // namespace
@@ -692,8 +693,8 @@ absl::StatusOr<Schedule> GetScheduleForTileId(
     const TiledHloComputation& tiled_computation, SymbolicExpr global_tile_id,
     int32_t num_groups, int64_t group_dim, bool use_dot_permutation) {
   mlir::MLIRContext* ctx = tiled_computation.GetMLIRContext();
-  ABSL_ASSIGN_OR_RETURN(IndexWiseVariadicInfo variadic_info,
-                   BuildIndexWiseVariadicInfo(tiled_computation));
+  ABSL_ASSIGN_OR_RETURN(IndependentOutputsInfo independent_outputs_info,
+                   BuildIndependentOutputsInfo(tiled_computation));
 
   // Compute the block counts for each replica and parallel dimension.
   // Replica dimensions are placed outermost so each contiguous group of
@@ -714,15 +715,15 @@ absl::StatusOr<Schedule> GetScheduleForTileId(
     }
   }
 
-  // TODO(b/579307586): Remove with the index-wise variadic branch.
+  // TODO(b/579307586): Remove with the independent-outputs branch.
   if (num_groups > 1 &&
-      (!variadic_info.instructions.empty() || !dim_ids.empty())) {
+      (!independent_outputs_info.instructions.empty() || !dim_ids.empty())) {
     return absl::UnimplementedError(
         "Block groups are not supported on collective instructions.");
   }
-  if (!variadic_info.instructions.empty()) {
-    return GetIndexWiseVariadicSchedule(tiled_computation, variadic_info,
-                                        global_tile_id);
+  if (!independent_outputs_info.instructions.empty()) {
+    return GetIndependentOutputsSchedule(
+        tiled_computation, independent_outputs_info, global_tile_id);
   }
 
   ABSL_RETURN_IF_ERROR(

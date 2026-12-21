@@ -57,8 +57,8 @@ absl::StatusOr<llvm::SmallVector<int64_t>> GetParallelTileSizes(
   }
 
   // If the tiling space has one set of parallel dimensions per root (e.g.
-  // index-wise variadic fusions such as a variadic all-gather, see
-  // TilingSpace::Create), the per-root tile sizes are concatenated in root
+  // fusions with independent-output instructions such as a variadic all-gather,
+  // see TilingSpace::Create), the per-root tile sizes are concatenated in root
   // order.
   if (tiling_space.HasPerOutputTiles()) {
     llvm::SmallVector<int64_t> parallel_tile_sizes;

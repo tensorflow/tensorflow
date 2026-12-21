@@ -2268,7 +2268,7 @@ absl::StatusOr<Tiles> PropagateTileToInput(TilingSpace& tiling_space,
 absl::StatusOr<Tiles> PropagateTilesToInputs(
     TilingSpace& tiling_space, const HloInstruction& hlo,
     absl::Span<const OpTile> output_tiles) {
-  if (IsIndexWiseVariadic(hlo)) {
+  if (HasIndependentOutputs(hlo)) {
     if (output_tiles.size() != hlo.operand_count()) {
       return absl::InvalidArgumentError(
           absl::StrCat("Expected one tile per output of ", hlo.ToString(),

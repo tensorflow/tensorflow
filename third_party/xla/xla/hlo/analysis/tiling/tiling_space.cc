@@ -91,10 +91,10 @@ std::string FormatConstraints(
                        });
 }
 
-bool HasIndexWiseVariadic(const HloFusionAdaptor& fusion) {
+bool HasInstructionWithIndependentOutputs(const HloFusionAdaptor& fusion) {
   return absl::c_any_of(fusion.MakeInstructionPostOrder(),
                         [](const HloInstructionAdaptor& instr) {
-                          return IsIndexWiseVariadic(instr.instruction());
+                          return HasIndependentOutputs(instr.instruction());
                         });
 }
 
@@ -151,7 +151,7 @@ int64_t GetResultDimensionOffset(const HloInstruction& hlo,
   if (!hlo.shape().IsTuple()) {
     return result_index * hlo.shape().dimensions().size();
   }
-  if (!IsIndexWiseVariadic(hlo)) {
+  if (!HasIndependentOutputs(hlo)) {
     return 0;
   }
   int64_t offset = 0;
@@ -161,7 +161,7 @@ int64_t GetResultDimensionOffset(const HloInstruction& hlo,
   return offset;
 }
 
-bool IsIndexWiseVariadic(const HloInstruction& hlo) {
+bool HasIndependentOutputs(const HloInstruction& hlo) {
   return HloPredicateIsOp<HloOpcode::kAllGather, HloOpcode::kReduceScatter>(
              &hlo) &&
          hlo.operand_count() > 1;
@@ -655,12 +655,12 @@ absl::Span<const TilingSpace::RTVarInfo* const> TilingSpace::GetRTVarInfos(
 }
 
 bool TilingSpace::HasPerOutputTiles(const HloInstructionAdaptor& hlo) const {
-  return IsIndexWiseVariadic(hlo.instruction());
+  return HasIndependentOutputs(hlo.instruction());
 }
 
 bool TilingSpace::HasPerOutputTiles() const {
   return absl::c_any_of(hlo_to_dimension_, [](const auto& kv) {
-    return IsIndexWiseVariadic(*kv.first.first);
+    return HasIndependentOutputs(*kv.first.first);
   });
 }
 
@@ -804,7 +804,7 @@ absl::StatusOr<std::unique_ptr<TilingSpace>> TilingSpace::Create(
   TF_RET_CHECK(module) << "Fusion has no module";
   const DebugOptions& debug_options = module->config().debug_options();
 
-  if (roots.size() == 1 || HasIndexWiseVariadic(fusion)) {
+  if (roots.size() == 1 || HasInstructionWithIndependentOutputs(fusion)) {
     ABSL_RETURN_IF_ERROR(tiling_space->InitializeDimensions(roots));
   } else if (
       IsSameShapeMultiOutputFusion(roots, Shape::Equal().IgnoreElementType()) &&

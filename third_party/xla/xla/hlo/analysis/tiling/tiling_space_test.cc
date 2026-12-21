@@ -452,7 +452,7 @@ TEST_F(TilingSpaceTest, TwoOutputsEqualShapesParallelDims) {
       StatusIs(absl::StatusCode::kUnimplemented, HasSubstr("multiple roots")));
 }
 
-TEST_F(TilingSpaceTest, IsIndexWiseVariadic) {
+TEST_F(TilingSpaceTest, HasIndependentOutputs) {
   ParseAndGetRoot(R"(
     HloModule m
     add {
@@ -495,22 +495,22 @@ TEST_F(TilingSpaceTest, IsIndexWiseVariadic) {
   )");
   HloComputation* entry = module_->entry_computation();
   EXPECT_TRUE(
-      IsIndexWiseVariadic(*entry->GetInstructionWithName("variadic_ag")));
+      HasIndependentOutputs(*entry->GetInstructionWithName("variadic_ag")));
   EXPECT_FALSE(
-      IsIndexWiseVariadic(*entry->GetInstructionWithName("single_ag")));
+      HasIndependentOutputs(*entry->GetInstructionWithName("single_ag")));
   EXPECT_TRUE(
-      IsIndexWiseVariadic(*entry->GetInstructionWithName("variadic_rs")));
+      HasIndependentOutputs(*entry->GetInstructionWithName("variadic_rs")));
   EXPECT_FALSE(
-      IsIndexWiseVariadic(*entry->GetInstructionWithName("single_rs")));
+      HasIndependentOutputs(*entry->GetInstructionWithName("single_rs")));
   EXPECT_FALSE(
-      IsIndexWiseVariadic(*entry->GetInstructionWithName("variadic_reduce")));
-  EXPECT_FALSE(IsIndexWiseVariadic(*entry->GetInstructionWithName("gte")));
-  EXPECT_FALSE(IsIndexWiseVariadic(*entry->GetInstructionWithName("gte_rs")));
-  EXPECT_FALSE(IsIndexWiseVariadic(*entry->root_instruction()));
+      HasIndependentOutputs(*entry->GetInstructionWithName("variadic_reduce")));
+  EXPECT_FALSE(HasIndependentOutputs(*entry->GetInstructionWithName("gte")));
+  EXPECT_FALSE(HasIndependentOutputs(*entry->GetInstructionWithName("gte_rs")));
+  EXPECT_FALSE(HasIndependentOutputs(*entry->root_instruction()));
 }
 
-// An index-wise variadic instruction must be decomposed into GTEs + a tuple
-// root; a bare tuple-producing variadic root is rejected.
+// An instruction with independent outputs must be decomposed into GTEs + a
+// tuple root; a bare tuple-producing variadic root is rejected.
 TEST_F(TilingSpaceTest, BareVariadicAllGatherRootIsRejected) {
   HloInstruction* root = ParseAndGetRoot(R"(
     HloModule m
@@ -534,9 +534,9 @@ TEST_F(TilingSpaceTest, BareVariadicAllGatherRootIsRejected) {
                        HasSubstr("Unsupported root shape")));
 }
 
-// A tuple-shaped index-wise variadic instruction consumed through GTE roots
-// gets independent tile dimensions for every output even though their shapes
-// differ. The dimensions of the outputs are laid out back to back in the
+// A tuple-shaped instruction with independent outputs consumed through GTE
+// roots gets independent tile dimensions for every output even though their
+// shapes differ. The dimensions of the outputs are laid out back to back in the
 // ordered dimension list of the instruction. The peer coupling between the
 // outputs is recovered later by the scheduler.
 TEST_F(TilingSpaceTest, VariadicAllGatherGetsPerOutputDimensions) {
