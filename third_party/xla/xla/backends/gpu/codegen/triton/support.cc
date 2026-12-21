@@ -34,6 +34,7 @@ limitations under the License.
 #include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/codegen/xtile/codegen/emitter_helpers.h"
+#include "xla/hlo/analysis/tiling/tiling_util.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
@@ -45,6 +46,7 @@ limitations under the License.
 #include "xla/shape_util.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
 
 namespace xla {
@@ -954,17 +956,27 @@ CodegenDecision IsTritonSupportedInstructionImpl(
     return IsTritonSupportedConcatenate(*concat);
   }
 
-  // Special handling for the kPad instruction. Right now we only support "high"
-  // padding. "Interior" and "low" padding are not supported.
+  // Special handling for the kPad instruction. High edge padding is always
+  // supported; low edge padding requires
+  // xla_experimental_tiling_options=low_padding (or all); interior padding is
+  // not supported.
   if (instr.opcode() == HloOpcode::kPad) {
     auto pad = Cast<HloPadInstruction>(&instr);
+    bool allow_low_padding = IsExperimentalTilingOptionEnabled(
+        instr, DebugOptions::EXPERIMENTAL_TILING_OPTION_LOW_PADDING);
     bool no_op = true;
     for (const auto& dim_config : pad->padding_config().dimensions()) {
-      if (dim_config.edge_padding_low() != 0 ||
-          dim_config.interior_padding() != 0) {
-        return CodegenDecision::Forbid("Only high padding is supported.");
+      if (dim_config.interior_padding() != 0) {
+        return CodegenDecision::Forbid(
+            "Only low and high edge padding are supported.");
       }
-      no_op = no_op && dim_config.edge_padding_high() == 0;
+      if (!allow_low_padding && dim_config.edge_padding_low() != 0) {
+        return CodegenDecision::Forbid(
+            "Low padding requires "
+            "xla_experimental_tiling_options=low_padding.");
+      }
+      no_op = no_op && dim_config.edge_padding_low() == 0 &&
+              dim_config.edge_padding_high() == 0;
     }
     if (no_op) {
       return CodegenDecision::Forbid("No-op pad ops are not allowed.");

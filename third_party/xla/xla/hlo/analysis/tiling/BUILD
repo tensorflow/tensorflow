@@ -51,6 +51,7 @@ cc_library(
     hdrs = ["tiling_util.h"],
     deps = [
         "//xla:shape_util",
+        "//xla:xla_proto_cc",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/utils:hlo_traversal",
         "@com_google_absl//absl/algorithm:container",

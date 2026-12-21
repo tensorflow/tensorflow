@@ -29,6 +29,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/utils/hlo_traversal.h"
 #include "xla/shape.h"
+#include "xla/xla.pb.h"
 
 namespace xla {
 
@@ -62,6 +63,11 @@ absl::StatusOr<llvm::SmallVector<int64_t>> GetCheckedPaddedTileSizes(
     const HloInstruction& op, absl::Span<const int64_t> tile_sizes,
     int64_t max_tile_elements,
     absl::SourceLocation loc = absl::SourceLocation::current());
+
+// Returns true if `option` (or `EXPERIMENTAL_TILING_OPTION_ALL`) is enabled in
+// `instr`'s module debug options.
+bool IsExperimentalTilingOptionEnabled(
+    const HloInstruction& instr, DebugOptions::ExperimentalTilingOption option);
 
 }  // namespace xla
 

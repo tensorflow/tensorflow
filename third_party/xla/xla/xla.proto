@@ -170,6 +170,8 @@ message DebugOptions {
   enum ExperimentalTilingOption {
     EXPERIMENTAL_TILING_OPTION_UNSPECIFIED = 0;
     EXPERIMENTAL_TILING_OPTION_ALL = 1;
+    // Enables low padding support in Triton/XTile codegen.
+    EXPERIMENTAL_TILING_OPTION_LOW_PADDING = 2;
   }
 
   //--------------------------------------------------------------------------//

@@ -887,3 +887,51 @@ module {
 // CHECK-TDM:         tt.load
 // CHECK-TDM:         tt.make_tensor_descriptor
 // CHECK-TDM:         tt.descriptor_store
+
+// -----
+
+// TMA stores do not support negative coordinates, so TMA must be declined for
+// triton_xla.insert when any offset can be negative (TMA loads still allow it).
+#indexing_map_neg_store = #xla.indexing_map<"(pid) -> (pid * 32 - 16), domain: pid in [0, 1]">
+module {
+  func.func @tma_store_declined_for_negative_offset(
+      %arg0: !tt.ptr<bf16>, %arg1: !tt.ptr<bf16>) {
+    %0 = tt.get_program_id x : i32
+    %1 = arith.index_cast %0 : i32 to index
+    %2 = xla.apply_indexing #indexing_map_neg_store(%1)
+    %extracted_tile = triton_xla.extract from %arg0
+        as memref<64x64xbf16, #xtile.layout<[1, 0]>>
+        [%2, 0] [32, 64] [1, 1] : tensor<32x64xbf16>
+    triton_xla.insert %extracted_tile into %arg1
+        as memref<64x64xbf16, #xtile.layout<[1, 0]>>
+        [%2, 0] [32, 64] [1, 1] : tensor<32x64xbf16>
+    func.return
+  }
+}
+
+// CHECK-TMA-LABEL: tt.func @tma_store_declined_for_negative_offset
+// CHECK-TMA:         tt.descriptor_load
+// CHECK-TMA-NOT:     tt.descriptor_store
+// CHECK-TMA:         tt.store
+
+// -----
+
+// TMA stores must also be declined when an offset's range is unknown (negative
+// coordinates cannot be ruled out), while TMA loads still allow it.
+module {
+  func.func @tma_store_declined_for_unknown_offset_range(
+      %arg0: !tt.ptr<bf16>, %arg1: !tt.ptr<bf16>, %offset: index) {
+    %extracted_tile = triton_xla.extract from %arg0
+        as memref<64x64xbf16, #xtile.layout<[1, 0]>>
+        [%offset, 0] [32, 64] [1, 1] : tensor<32x64xbf16>
+    triton_xla.insert %extracted_tile into %arg1
+        as memref<64x64xbf16, #xtile.layout<[1, 0]>>
+        [%offset, 0] [32, 64] [1, 1] : tensor<32x64xbf16>
+    func.return
+  }
+}
+
+// CHECK-TMA-LABEL: tt.func @tma_store_declined_for_unknown_offset_range
+// CHECK-TMA:         tt.descriptor_load
+// CHECK-TMA-NOT:     tt.descriptor_store
+// CHECK-TMA:         tt.store

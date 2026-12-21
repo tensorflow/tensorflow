@@ -1,0 +1,44 @@
+// RUN: fusion_to_triton --xla_experimental_tiling_options=low_padding %s | FileCheck %s
+// RUN: triton_test_correctness --xla_experimental_tiling_options=low_padding %s
+
+fusion {
+  param_0 = f32[9]{0} parameter(0)
+  c42 = f32[] constant(42)
+  pad = f32[17]{0} pad(param_0, c42), padding=5_3
+  ROOT slice = f32[6]{0} slice(pad), slice={[1:17:3]}
+}
+// CHECK-DAG: #[[$IN_MAP:.*]] = #xla.indexing_map<"(pid) -> (pid * 12 - 4), domain: pid in [0, 1]">
+// CHECK-DAG: #[[$OUT_MAP:.*]] = #xla.indexing_map<"(pid) -> (pid * 4), domain: pid in [0, 1]">
+// CHECK: xtile.entry_func @{{.*}}(%[[IN:.*]]: memref<9xf32>, %[[OUT:.*]]: memref<6xf32>, %[[PID:[^:]*]]: index
+// CHECK-DAG: %[[PAD_VALUE:.*]] = arith.constant dense<4.200000e+01> : tensor<4xf32>
+// CHECK-DAG: %[[C9:.*]] = arith.constant 9 : i32
+// CHECK-DAG: %[[C0:.*]] = arith.constant 0 : i32
+// CHECK-DAG: %[[STRIDE3:.*]] = arith.constant dense<3> : tensor<4xi32>
+// CHECK: %[[IN_OFFSET:.*]] = xla.apply_indexing #[[$IN_MAP]](%[[PID]])
+// CHECK: %[[EXTRACT:.*]] = xtile.extract %[[IN]][%[[IN_OFFSET]]] [4] [3] : memref<9xf32> -> tensor<4xf32>
+// CHECK: %[[IOTA:.*]] = tt.make_range {end = 4 : i32, start = 0 : i32} : tensor<4xi32>
+// CHECK: %[[SCALED:.*]] = arith.muli %[[IOTA]], %[[STRIDE3]] : tensor<4xi32>
+// CHECK: %[[IN_OFFSET_I32:.*]] = arith.index_cast %[[IN_OFFSET]] : index to i32
+// CHECK: %[[LOW_THRESH:.*]] = arith.subi %[[C0]], %[[IN_OFFSET_I32]] : i32
+// CHECK: %[[LOW_SPLAT:.*]] = tt.splat %[[LOW_THRESH]] : i32 -> tensor<4xi32>
+// CHECK: %[[LOW_CMP:.*]] = arith.cmpi sge, %[[SCALED]], %[[LOW_SPLAT]] : tensor<4xi32>
+// CHECK: %[[HIGH_THRESH:.*]] = arith.subi %[[C9]], %[[IN_OFFSET_I32]] : i32
+// CHECK: %[[HIGH_SPLAT:.*]] = tt.splat %[[HIGH_THRESH]] : i32 -> tensor<4xi32>
+// CHECK: %[[HIGH_CMP:.*]] = arith.cmpi slt, %[[SCALED]], %[[HIGH_SPLAT]] : tensor<4xi32>
+// CHECK: %[[MASK:.*]] = arith.andi %[[LOW_CMP]], %[[HIGH_CMP]] : tensor<4xi1>
+// CHECK: %[[SELECT:.*]] = arith.select %[[MASK]], %[[EXTRACT]], %[[PAD_VALUE]] : tensor<4xi1>, tensor<4xf32>
+// CHECK: %[[OUT_OFFSET:.*]] = xla.apply_indexing #[[$OUT_MAP]](%[[PID]])
+// CHECK: xtile.insert %[[SELECT]] into %[[OUT]][%[[OUT_OFFSET]]] [4] [1] : tensor<4xf32> -> memref<6xf32>
+
+ENTRY main {
+  param_0 = f32[9]{0} parameter(0)
+  ROOT triton_fusion = f32[6]{0} fusion(param_0), kind=kCustom,
+    calls=fusion, backend_config={
+      "fusion_backend_config":{
+        "kind":"__triton_nested_gemm_fusion",
+        "block_level_fusion_config":{
+          "output_tiles":[{"sizes":["4"]}],
+          "num_warps":"1",
+          "num_ctas":"1",
+          "num_stages":"1"}}}
+}

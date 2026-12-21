@@ -100,6 +100,7 @@ limitations under the License.
 #include "xla/tsl/framework/mlir/status_scoped_diagnostic_handler.h"
 #include "xla/tsl/platform/logging.h"
 #include "xla/util.h"
+#include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
 
 namespace xla::xtile {
@@ -1990,9 +1991,12 @@ absl::StatusOr<TensorValue> EmitPad(EmitterContext& emitter_ctx,
 
   // Compute tile offsets and strides.
   ABSL_ASSIGN_OR_RETURN(TileInfo tile_info,
-                   TileInfo::Construct(emitter_ctx, tiled_pad));
+                   TileInfo::Construct(emitter_ctx, *tiled_operand));
   SmallVector<Value, 3> tile_offsets = tile_info.offsets();
   ArrayRef<int64_t> tile_strides = tile_info.tile_strides();
+
+  bool allow_low_padding = IsExperimentalTilingOptionEnabled(
+      *tiled_pad.hlo(), DebugOptions::EXPERIMENTAL_TILING_OPTION_LOW_PADDING);
 
   // Compute mask.
   Value mask;
@@ -2001,7 +2005,7 @@ absl::StatusOr<TensorValue> EmitPad(EmitterContext& emitter_ctx,
                      tiled_pad.hlo()->padding_config().dimensions()))) {
     auto [pad_input_dim_size, tile_size, tile_offset, tile_stride, dim_config] =
         sizes;
-    if (dim_config.edge_padding_low() != 0) {
+    if (!allow_low_padding && dim_config.edge_padding_low() != 0) {
       return absl::InvalidArgumentError(absl::StrCat(
           "Low padding is not supported but got edge_padding_low: ",
           dim_config.edge_padding_low()));
@@ -2012,14 +2016,16 @@ absl::StatusOr<TensorValue> EmitPad(EmitterContext& emitter_ctx,
           dim_config.interior_padding()));
     }
 
-    if (dim_config.edge_padding_high() == 0) {
+    bool check_low = dim_config.edge_padding_low() > 0;
+    bool check_high = dim_config.edge_padding_high() > 0;
+    if (!check_low && !check_high) {
       // Skip unpadded dimensions.
       continue;
     }
 
-    TensorValue cmp_1d = EmitDimBoundsMask(
-        b, pad_input_dim_size, tile_size, tile_stride, tile_offset,
-        /*check_low=*/false, /*check_high=*/true);
+    TensorValue cmp_1d =
+        EmitDimBoundsMask(b, pad_input_dim_size, tile_size, tile_stride,
+                          tile_offset, check_low, check_high);
     TensorValue cmp = xtile::BroadcastInDims(b, cmp_1d, tile_sizes,
                                              {static_cast<int64_t>(dim_index)});
     mask = mask ? stablehlo::AndOp::create(b, mask, cmp) : cmp;

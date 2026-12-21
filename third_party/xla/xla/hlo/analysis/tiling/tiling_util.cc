@@ -32,8 +32,10 @@ limitations under the License.
 #include "llvm/Support/MathExtras.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
+#include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/utils/hlo_traversal.h"
 #include "xla/shape.h"
+#include "xla/xla.pb.h"
 
 namespace xla {
 
@@ -106,6 +108,21 @@ absl::StatusOr<llvm::SmallVector<int64_t>> GetCheckedPaddedTileSizes(
     product *= dim;
   }
   return padded;
+}
+
+bool IsExperimentalTilingOptionEnabled(
+    const HloInstruction& instr,
+    DebugOptions::ExperimentalTilingOption option) {
+  const HloModule* module = instr.GetModule();
+  if (module == nullptr) {
+    return false;
+  }
+  return absl::c_any_of(
+      module->config().debug_options().xla_experimental_tiling_options(),
+      [option](int enabled) {
+        return enabled == DebugOptions::EXPERIMENTAL_TILING_OPTION_ALL ||
+               enabled == option;
+      });
 }
 
 }  // namespace xla

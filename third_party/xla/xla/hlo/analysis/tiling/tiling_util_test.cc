@@ -164,5 +164,35 @@ TEST_F(TilingUtilTest, GetCheckedPaddedTileSizes) {
       "(tile {32,64}, shape f32[64,64])");
 }
 
+TEST_F(TilingUtilTest, IsExperimentalTilingOptionEnabled) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(R"(
+    HloModule m
+    ENTRY entry {
+      ROOT p0 = f32[64] parameter(0)
+    }
+  )"));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  EXPECT_FALSE(IsExperimentalTilingOptionEnabled(
+      *root, DebugOptions::EXPERIMENTAL_TILING_OPTION_LOW_PADDING));
+
+  module->mutable_config()
+      .mutable_debug_options()
+      .add_xla_experimental_tiling_options(
+          DebugOptions::EXPERIMENTAL_TILING_OPTION_LOW_PADDING);
+  EXPECT_TRUE(IsExperimentalTilingOptionEnabled(
+      *root, DebugOptions::EXPERIMENTAL_TILING_OPTION_LOW_PADDING));
+
+  module->mutable_config()
+      .mutable_debug_options()
+      .clear_xla_experimental_tiling_options();
+  module->mutable_config()
+      .mutable_debug_options()
+      .add_xla_experimental_tiling_options(
+          DebugOptions::EXPERIMENTAL_TILING_OPTION_ALL);
+  EXPECT_TRUE(IsExperimentalTilingOptionEnabled(
+      *root, DebugOptions::EXPERIMENTAL_TILING_OPTION_LOW_PADDING));
+}
+
 }  // namespace
 }  // namespace xla

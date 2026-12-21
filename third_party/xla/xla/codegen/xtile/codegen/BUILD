@@ -102,6 +102,7 @@ cc_library(
         "//xla:status_macros",
         "//xla:util",
         "//xla:xla_data_proto_cc",
+        "//xla:xla_proto_cc",
         "//xla/backends/gpu/core:backend_configs_proto_cc",
         "//xla/codegen/emitters/ir:xla",
         "//xla/codegen/xtile:xtile_config_proto_cc",

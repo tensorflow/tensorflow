@@ -1,0 +1,36 @@
+// RUN: fusion_to_triton --xla_experimental_tiling_options=low_padding %s | FileCheck %s
+// RUN: triton_test_correctness --xla_experimental_tiling_options=low_padding %s
+
+fusion {
+  param_0 = f32[17]{0} parameter(0)
+  c1 = f32[] constant(1)
+  ROOT pad = f32[54]{0} pad(param_0, c1), padding=37_0
+}
+// CHECK-DAG: #[[$IN_MAP:.*]] = #xla.indexing_map<"(pid) -> (pid * 32 - 37), domain: pid in [0, 1]">
+// CHECK-DAG: #[[$OUT_MAP:.*]] = #xla.indexing_map<"(pid) -> (pid * 32), domain: pid in [0, 1]">
+// CHECK: xtile.entry_func @{{.*}}(%[[IN:.*]]: memref<17xf32>, %[[OUT:.*]]: memref<54xf32>, %[[PID:[^:]*]]: index
+// CHECK-DAG: %[[PAD_VALUE:.*]] = arith.constant dense<1.000000e+00> : tensor<32xf32>
+// CHECK-DAG: %[[C0:.*]] = arith.constant 0 : i32
+// CHECK: %[[IN_OFFSET:.*]] = xla.apply_indexing #[[$IN_MAP]](%[[PID]])
+// CHECK: %[[EXTRACT:.*]] = xtile.extract %[[IN]][%[[IN_OFFSET]]] [32] [1] : memref<17xf32> -> tensor<32xf32>
+// CHECK: %[[IOTA:.*]] = tt.make_range {end = 32 : i32, start = 0 : i32} : tensor<32xi32>
+// CHECK: %[[IN_OFFSET_I32:.*]] = arith.index_cast %[[IN_OFFSET]] : index to i32
+// CHECK: %[[THRESHOLD:.*]] = arith.subi %[[C0]], %[[IN_OFFSET_I32]] : i32
+// CHECK: %[[THRESHOLD_SPLAT:.*]] = tt.splat %[[THRESHOLD]] : i32 -> tensor<32xi32>
+// CHECK: %[[MASK:.*]] = arith.cmpi sge, %[[IOTA]], %[[THRESHOLD_SPLAT]] : tensor<32xi32>
+// CHECK: %[[SELECT:.*]] = arith.select %[[MASK]], %[[EXTRACT]], %[[PAD_VALUE]] : tensor<32xi1>, tensor<32xf32>
+// CHECK: %[[OUT_OFFSET:.*]] = xla.apply_indexing #[[$OUT_MAP]](%[[PID]])
+// CHECK: xtile.insert %[[SELECT]] into %[[OUT]][%[[OUT_OFFSET]]] [32] [1] : tensor<32xf32> -> memref<54xf32>
+
+ENTRY main {
+  param_0 = f32[17]{0} parameter(0)
+  ROOT triton_fusion = f32[54]{0} fusion(param_0), kind=kCustom,
+    calls=fusion, backend_config={
+      "fusion_backend_config":{
+        "kind":"__triton_nested_gemm_fusion",
+        "block_level_fusion_config":{
+          "output_tiles":[{"sizes":["32"]}],
+          "num_warps":"1",
+          "num_ctas":"1",
+          "num_stages":"1"}}}
+}

@@ -465,6 +465,25 @@ ENTRY triton_computation {
   RunSupportTest(std::move(ti), /*output_tile_sizes=*/{4}, cc);
 }
 
+TEST_P(PadTest, IsTritonSupportedLowPadWhenEnabled) {
+  auto [data_type, opcode, cc] = GetParam();
+  const std::string kHloTestTemplate = R"(
+ENTRY triton_computation {
+  p0 = $0[4] parameter(0)
+  p1 = $0[] parameter(1)
+  ROOT pad = $0[8] $1(p0, p1), padding=4_0_0
+})";
+  ASSERT_OK_AND_ASSIGN(
+      TestedInstruction ti,
+      ParseTemplateAndGetInstruction(kHloTestTemplate, data_type, opcode));
+  ti.Module()
+      ->mutable_config()
+      .mutable_debug_options()
+      .add_xla_experimental_tiling_options(
+          DebugOptions::EXPERIMENTAL_TILING_OPTION_LOW_PADDING);
+  RunSupportTest(std::move(ti), /*output_tile_sizes=*/{4}, cc);
+}
+
 constexpr std::array kTestedOpsPad = {HloOpcode::kPad};
 
 INSTANTIATE_TEST_SUITE_P(PadTestSuite, PadTest,
@@ -486,6 +505,53 @@ ENTRY main {
   auto decision = IsTritonSupportedInstruction(
       *pad, se::GpuComputeCapability(se::CudaComputeCapability::Ampere()));
   EXPECT_TRUE(decision) << decision.Explain();
+}
+
+TEST_F(HloHardwareIndependentTestBase, NoOpPadIsForbidden) {
+  const std::string kHlo = R"(
+HloModule NoOpPad
+
+ENTRY main {
+  p0 = f32[4] parameter(0)
+  p1 = f32[] parameter(1)
+  ROOT pad = f32[4] pad(p0, p1), padding=0_0_0
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  const HloInstruction* pad = module->entry_computation()->root_instruction();
+  CodegenDecision decision = IsTritonSupportedInstruction(
+      *pad, se::GpuComputeCapability(se::CudaComputeCapability::Ampere()));
+  EXPECT_FALSE(decision);
+  EXPECT_THAT(decision.Explain(), HasSubstr("No-op pad ops are not allowed."));
+}
+
+TEST_F(HloHardwareIndependentTestBase, LowPadIsAllowedWhenEnabled) {
+  const std::string kHlo = R"(
+HloModule LowPad
+
+ENTRY main {
+  p0 = f32[4] parameter(0)
+  p1 = f32[] parameter(1)
+  ROOT pad = f32[8] pad(p0, p1), padding=4_0_0
+}
+)";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  const HloInstruction* pad = module->entry_computation()->root_instruction();
+  se::GpuComputeCapability cc(se::CudaComputeCapability::Ampere());
+
+  CodegenDecision disabled_decision = IsTritonSupportedInstruction(*pad, cc);
+  EXPECT_FALSE(disabled_decision);
+  EXPECT_THAT(disabled_decision.Explain(),
+              HasSubstr("xla_experimental_tiling_options=low_padding"));
+
+  module->mutable_config()
+      .mutable_debug_options()
+      .add_xla_experimental_tiling_options(
+          DebugOptions::EXPERIMENTAL_TILING_OPTION_LOW_PADDING);
+  CodegenDecision enabled_decision = IsTritonSupportedInstruction(*pad, cc);
+  EXPECT_TRUE(enabled_decision) << enabled_decision.Explain();
 }
 
 TEST_F(HloHardwareIndependentTestBase, PadInsideGenericTritonFusionIsAllowed) {
