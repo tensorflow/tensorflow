@@ -48,6 +48,10 @@ class ForwardingHloPass : public HloPassInterface {
   absl::string_view name() const override { return pass_->name(); }
   bool IsPassPipeline() const override { return pass_->IsPassPipeline(); }
 
+  void SetLayoutUpdater(LayoutUpdater layout_updater) override {
+    pass_->SetLayoutUpdater(std::move(layout_updater));
+  }
+
   absl::Status RunOnChangedComputations(
       HloModule* module, RunState* run_state,
       const absl::flat_hash_set<absl::string_view>& execution_threads)

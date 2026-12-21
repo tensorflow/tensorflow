@@ -57,6 +57,7 @@ class HloPassFix : public Pass {
       HloModule* module, RunState* outer_run_state,
       const absl::flat_hash_set<absl::string_view>& execution_threads)
       override {
+    HloPassInterface::ScopedLayoutUpdater layout_updater_guard(this, module);
     RunState run_state;
     run_state.changed_last_iteration = outer_run_state->changed_last_iteration;
     ABSL_RETURN_IF_ERROR(RunToFixPoint(module, &run_state, execution_threads));

@@ -17,7 +17,9 @@ limitations under the License.
 #define XLA_HLO_PASS_HLO_PASS_INTERFACE_H_
 
 #include <cstdint>
-#include <string>
+#include <functional>
+#include <optional>
+#include <utility>
 
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/log.h"
@@ -29,9 +31,6 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
-#include "xla/status_macros.h"
-#include "xla/tsl/platform/statusor.h"
-#include "xla/types.h"
 #include "xla/util.h"
 
 namespace xla {
@@ -41,6 +40,8 @@ namespace xla {
 // directly; it should extend HloModulePass.
 class HloPassInterface {
  public:
+  using LayoutUpdater = std::function<void(Shape*)>;
+
   // Struct that holds states of pass runs across multiple iterations.
   struct RunState {
     // The current iteration number.
@@ -102,6 +103,21 @@ class HloPassInterface {
 
   virtual bool IsPassPipeline() const { return false; }
 
+  // Sets a backend-specific callback for updating modified shapes during Run()
+  // and dynamically propagates it to any nested passes or pipelines executed on
+  // the same module within Run(). Passing nullptr explicitly resets to the
+  // default subbyte packing behavior for this pass/pipeline and its dynamic
+  // scope, overriding any enclosing pipeline's updater. If never called, this
+  // pass or pipeline inherits the active updater of its enclosing scope (or
+  // uses default subbyte packing at the top level). When both an enclosing and
+  // inner pass/pipeline call SetLayoutUpdater, the innermost explicit setting
+  // wins. Note that HloModulePass subclasses overriding UpdateLayout(Shape*)
+  // virtually take precedence over this callback for themselves unless they
+  // delegate to HloModulePass::UpdateLayout.
+  virtual void SetLayoutUpdater(LayoutUpdater layout_updater) {
+    layout_updater_ = std::move(layout_updater);
+  }
+
   // If an HloPassMetadata has previously been created, it adds a (key, value)
   // pair metric if none was already set or updates the existing value.
   // If an HloPassMetadata doesn't exist, it simply returns.
@@ -116,21 +132,49 @@ class HloPassInterface {
   }
 
  protected:
+  // RAII guard that binds the effective LayoutUpdater onto `module` and the
+  // current thread's active pass binding for the duration of a pass execution
+  // (Run or RunOnChangedComputations).
+  class ScopedLayoutUpdater {
+   public:
+    ScopedLayoutUpdater(const HloPassInterface* pass, HloModule* module);
+    ~ScopedLayoutUpdater();
+
+    ScopedLayoutUpdater(const ScopedLayoutUpdater&) = delete;
+    ScopedLayoutUpdater& operator=(const ScopedLayoutUpdater&) = delete;
+
+   private:
+    HloModule* module_;
+    const LayoutUpdater* prev_module_updater_;
+    const HloPassInterface* prev_pass_;
+    const LayoutUpdater* prev_pass_updater_;
+  };
+
+  const LayoutUpdater* EffectiveLayoutUpdater() const;
+
   virtual absl::StatusOr<bool> RunImpl(
       HloModule* module,
       const absl::flat_hash_set<absl::string_view>& execution_threads) = 0;
+
+ private:
+  std::optional<LayoutUpdater> layout_updater_;
 };
 
 // Base class for passes which are module-scoped.
 class HloModulePass : public HloPassInterface {
  public:
-  // Update the layout of a Shape to one that is supported by a given backend.
-  // One can call this function after modifying the Shape in case that modifying
-  // the Shape requires changes to the layout for the given Backend.
+  // Updates the backend layout after a shape change.
   //
-  // TODO(b/129084868): Make this Backend dependent instead of requiring
-  // deriving from the pass and overriding this function.
+  // This pass inherits an updater only while it is the innermost pass running
+  // on the calling thread. A nested Run() on the same module establishes its
+  // own binding, but calling UpdateLayout() directly on a worker thread uses
+  // this pass's explicit updater or the default subbyte packing.
   virtual void UpdateLayout(Shape* shape) {
+    if (const LayoutUpdater* updater = EffectiveLayoutUpdater();
+        updater != nullptr && *updater) {
+      (*updater)(shape);
+      return;
+    }
     // CPU/GPU backends require shapes of subbyte types to be packed.
     ShapeUtil::UpdateElementSizeInBits(shape, /*pack_subbyte_types=*/true);
   }

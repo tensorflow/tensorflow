@@ -19,6 +19,7 @@ limitations under the License.
 #include <algorithm>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "absl/container/flat_hash_set.h"
@@ -88,6 +89,14 @@ class HloPassPipeline : public HloPassInterface {
   }
 
   bool IsPassPipeline() const override { return true; }
+
+  // Configures a backend-specific layout updater for this pipeline and any
+  // passes or nested pipelines executed within its Run() scope (unless
+  // overridden by a closer pass or pipeline).
+  void SetLayoutUpdater(LayoutUpdater layout_updater) override {
+    CHECK(!run_called_) << "SetLayoutUpdater cannot be called after Run";
+    HloPassInterface::SetLayoutUpdater(std::move(layout_updater));
+  }
 
   // Return size of passes_.
   int PassesSize() { return passes_.size(); }

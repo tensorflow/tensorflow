@@ -31,6 +31,17 @@ namespace xla {
 
 namespace {
 
+struct ActivePassLayoutUpdater {
+  const HloPassInterface* pass = nullptr;
+  const HloPassInterface::LayoutUpdater* updater = nullptr;
+};
+
+// Tracks the active pass-to-updater binding on the current thread so
+// HloModulePass::UpdateLayout(Shape*) can read the module-scoped effective
+// updater without mutating HloPassInterface (allowing stateless passes to run
+// concurrently on distinct HloModule instances).
+constinit thread_local ActivePassLayoutUpdater g_active_pass_layout_updater;
+
 bool ShouldRunPass(HloModule* module, absl::string_view pass_name,
                    bool is_pipeline) {
   const DebugOptions& debug_options = module->config().debug_options();
@@ -53,6 +64,32 @@ bool ShouldRunPass(HloModule* module, absl::string_view pass_name,
 
 }  // namespace
 
+HloPassInterface::ScopedLayoutUpdater::ScopedLayoutUpdater(
+    const HloPassInterface* pass, HloModule* module)
+    : module_(module),
+      prev_module_updater_(module->active_layout_updater_),
+      prev_pass_(g_active_pass_layout_updater.pass),
+      prev_pass_updater_(g_active_pass_layout_updater.updater) {
+  const LayoutUpdater* effective_updater = pass->layout_updater_.has_value()
+                                               ? &*pass->layout_updater_
+                                               : prev_module_updater_;
+  module_->active_layout_updater_ = effective_updater;
+  g_active_pass_layout_updater = {pass, effective_updater};
+}
+
+HloPassInterface::ScopedLayoutUpdater::~ScopedLayoutUpdater() {
+  module_->active_layout_updater_ = prev_module_updater_;
+  g_active_pass_layout_updater = {prev_pass_, prev_pass_updater_};
+}
+
+const HloPassInterface::LayoutUpdater*
+HloPassInterface::EffectiveLayoutUpdater() const {
+  if (g_active_pass_layout_updater.pass == this) {
+    return g_active_pass_layout_updater.updater;
+  }
+  return layout_updater_.has_value() ? &*layout_updater_ : nullptr;
+}
+
 absl::StatusOr<bool> HloPassInterface::Run(
     HloModule* module,
     const absl::flat_hash_set<absl::string_view>& execution_threads) {
@@ -60,6 +97,7 @@ absl::StatusOr<bool> HloPassInterface::Run(
     return false;
   }
 
+  ScopedLayoutUpdater layout_updater_guard(this, module);
   auto* env = tsl::Env::Default();
   std::unique_ptr<tsl::ThreadNote> thread_note;
   thread_note = env->AddThreadNote(absl::StrCat("Running HLO pass on module ",

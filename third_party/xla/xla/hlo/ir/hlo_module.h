@@ -1014,6 +1014,7 @@ class HloModule {
 
  private:
   friend class HloComputation;
+  friend class HloPassInterface;
 
   HloComputation* AddComputationInternal(
       std::unique_ptr<HloComputation> computation, bool is_entry,
@@ -1129,6 +1130,11 @@ class HloModule {
   // Per-pass-name invocation counter for the xla_disable_hlo_passes runtime
   // gate. Transient (not serialized).
   absl::flat_hash_map<std::string, int64_t> pass_occurrence_counts_;
+
+  // Non-owning pointer to the active layout updater callback for the currently
+  // executing HloPassInterface::Run() scope, or nullptr if none is active.
+  // Transient (not serialized, not copied on Clone()).
+  const std::function<void(Shape*)>* active_layout_updater_ = nullptr;
 
   // Optional compilation profile handle.
   int64_t profile_version_ = 0;

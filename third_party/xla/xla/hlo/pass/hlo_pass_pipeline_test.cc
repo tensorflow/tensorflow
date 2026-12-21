@@ -15,8 +15,11 @@ limitations under the License.
 
 #include "xla/hlo/pass/hlo_pass_pipeline.h"
 
+#include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -24,25 +27,37 @@ limitations under the License.
 #include "absl/algorithm/container.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
+#include "absl/synchronization/barrier.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/parser/hlo_parser.h"
+#include "xla/hlo/pass/hlo_pass_fix.h"
 #include "xla/hlo/pass/hlo_pass_interface.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/hlo/testlib/test_helpers.h"
+#include "xla/layout.h"
 #include "xla/service/hlo.pb.h"
+#include "xla/shape.h"
+#include "xla/shape_util.h"
 #include "xla/tsl/lib/core/status_test_util.h"
-#include "xla/tsl/platform/statusor.h"
+#include "xla/tsl/platform/env.h"
+#include "xla/tsl/platform/threadpool.h"
 #include "xla/util.h"
+#include "xla/xla_data.pb.h"
 
 namespace xla {
 namespace {
 
+using ::absl_testing::IsOkAndHolds;
+using ::absl_testing::StatusIs;
 using ::testing::ElementsAre;
+using ::testing::HasSubstr;
+using ::testing::IsEmpty;
 using ::testing::SizeIs;
 using ::testing::StrEq;
 
@@ -794,6 +809,479 @@ TEST_F(HloPassPipelineTest, DisableByPassIdNested) {
 
   ASSERT_OK(pipeline.Run(module.get()).status());
   EXPECT_THAT(run_log, ElementsAre("pa", "sc", "pd"));
+}
+
+// A module pass that calls UpdateLayout() on a target Shape during RunImpl().
+class LayoutUpdatingPass : public HloModulePass {
+ public:
+  LayoutUpdatingPass(absl::string_view name, Shape* shape, int changes = 0)
+      : name_(name), shape_(shape), remaining_changes_(changes) {}
+
+  absl::string_view name() const override { return name_; }
+
+ protected:
+  absl::StatusOr<bool> RunImpl(
+      HloModule* /*module*/,
+      const absl::flat_hash_set<absl::string_view>& /*execution_threads*/)
+      override {
+    UpdateLayout(shape_);
+    return remaining_changes_-- > 0;
+  }
+
+ private:
+  std::string name_;
+  Shape* shape_;
+  int remaining_changes_;
+};
+
+// A subclass that overrides UpdateLayout() virtually.
+class CustomVirtualLayoutUpdatingPass : public LayoutUpdatingPass {
+ public:
+  CustomVirtualLayoutUpdatingPass(absl::string_view name, Shape* shape)
+      : LayoutUpdatingPass(name, shape) {}
+
+  void UpdateLayout(Shape* shape) override {
+    shape->mutable_layout()->clear_tiles();
+    *shape->mutable_layout()->add_tiles() = Tile{{2, 128}};
+  }
+};
+
+// A module pass that executes a callback during RunImpl(), allowing tests to
+// invoke nested passes or pipelines dynamically inside another pass.
+class CallbackModulePass : public HloModulePass {
+ public:
+  using Callback = std::function<absl::StatusOr<bool>(
+      HloModule*, const absl::flat_hash_set<absl::string_view>&,
+      CallbackModulePass*)>;
+
+  CallbackModulePass(absl::string_view name, Callback callback)
+      : name_(name), callback_(std::move(callback)) {}
+
+  absl::string_view name() const override { return name_; }
+
+ protected:
+  absl::StatusOr<bool> RunImpl(HloModule* module,
+                               const absl::flat_hash_set<absl::string_view>&
+                                   execution_threads) override {
+    return callback_(module, execution_threads, this);
+  }
+
+ private:
+  std::string name_;
+  Callback callback_;
+};
+
+// Replaces `shape`'s tiles with a single (sublane_tile, 128) tile.
+void SetSublaneTile(int64_t sublane_tile, Shape* shape) {
+  shape->mutable_layout()->clear_tiles();
+  *shape->mutable_layout()->add_tiles() = Tile{{sublane_tile, 128}};
+}
+
+TEST_F(HloPassPipelineTest, ModulePassSetLayoutUpdaterOverridesDefault) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kSimpleModule));
+  Shape run_shape = ShapeUtil::MakeShapeWithDenseLayout(S4, {8, 128}, {1, 0});
+  Shape direct_shape =
+      ShapeUtil::MakeShapeWithDenseLayout(S4, {8, 128}, {1, 0});
+
+  LayoutUpdatingPass pass("custom-pass", &run_shape);
+  pass.SetLayoutUpdater([](Shape* s) { SetSublaneTile(8, s); });
+
+  pass.UpdateLayout(&direct_shape);
+  EXPECT_THAT(direct_shape.layout().tiles(), ElementsAre(Tile{{8, 128}}));
+  EXPECT_EQ(direct_shape.layout().element_size_in_bits(), 0);
+
+  EXPECT_THAT(pass.Run(module.get()), IsOkAndHolds(false));
+  EXPECT_THAT(run_shape.layout().tiles(), ElementsAre(Tile{{8, 128}}));
+  EXPECT_EQ(run_shape.layout().element_size_in_bits(), 0);
+}
+
+TEST_F(HloPassPipelineTest, PipelinePropagatesLayoutUpdaterToPassesAndPassFix) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kSimpleModule));
+  Shape before_shape =
+      ShapeUtil::MakeShapeWithDenseLayout(F32, {8, 128}, {1, 0});
+  Shape before_sub_shape =
+      ShapeUtil::MakeShapeWithDenseLayout(F32, {8, 128}, {1, 0});
+  Shape after_shape =
+      ShapeUtil::MakeShapeWithDenseLayout(F32, {8, 128}, {1, 0});
+  Shape fix_shape = ShapeUtil::MakeShapeWithDenseLayout(F32, {8, 128}, {1, 0});
+  int fix_updates = 0;
+
+  HloPassPipeline pipeline(TestName());
+  pipeline.AddPass<LayoutUpdatingPass>("before", &before_shape);
+  pipeline.AddPass<HloPassPipeline>("before-sub")
+      .AddPass<LayoutUpdatingPass>("before-sub-leaf", &before_sub_shape);
+  pipeline.SetLayoutUpdater([&](Shape* s) {
+    if (s == &fix_shape) {
+      ++fix_updates;
+    }
+    SetSublaneTile(4, s);
+  });
+  pipeline.AddPass<LayoutUpdatingPass>("after", &after_shape);
+  pipeline.AddPass<HloPassFix<LayoutUpdatingPass>>("fix", &fix_shape,
+                                                   /*changes=*/2);
+
+  EXPECT_THAT(pipeline.Run(module.get()), IsOkAndHolds(true));
+  EXPECT_EQ(fix_updates, 3);  // Two changes and the final unchanged iteration.
+  EXPECT_THAT(before_shape.layout().tiles(), ElementsAre(Tile{{4, 128}}));
+  EXPECT_THAT(before_sub_shape.layout().tiles(), ElementsAre(Tile{{4, 128}}));
+  EXPECT_THAT(after_shape.layout().tiles(), ElementsAre(Tile{{4, 128}}));
+  EXPECT_THAT(fix_shape.layout().tiles(), ElementsAre(Tile{{4, 128}}));
+}
+
+TEST_F(HloPassPipelineTest,
+       NestedPipelineSetNullLayoutUpdaterResetsToDefaultSubbytePacking) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kSimpleModule));
+  Shape s4_shape = ShapeUtil::MakeShapeWithDenseLayout(S4, {8, 128}, {1, 0});
+  s4_shape.mutable_layout()->set_element_size_in_bits(0);
+
+  HloPassPipeline outer(TestName());
+  outer.SetLayoutUpdater([](Shape* s) { SetSublaneTile(8, s); });
+  HloPassPipeline& reset_sub = outer.AddPass<HloPassPipeline>("reset");
+  reset_sub.SetLayoutUpdater(nullptr);
+  reset_sub.AddPass<LayoutUpdatingPass>("reset-leaf", &s4_shape);
+
+  EXPECT_THAT(outer.Run(module.get()), IsOkAndHolds(false));
+  EXPECT_THAT(s4_shape.layout().tiles(), IsEmpty());
+  EXPECT_EQ(s4_shape.layout().element_size_in_bits(), 4);
+}
+
+// An explicit layout updater on an inner pass or sub-pipeline wins over the
+// enclosing pipeline's updater regardless of AddPass/SetLayoutUpdater order.
+TEST_F(HloPassPipelineTest,
+       InnerExplicitLayoutUpdaterTakesPrecedenceOverOuterPipeline) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kSimpleModule));
+  Shape leaf_before_shape =
+      ShapeUtil::MakeShapeWithDenseLayout(F32, {8, 128}, {1, 0});
+  Shape leaf_after_shape =
+      ShapeUtil::MakeShapeWithDenseLayout(F32, {8, 128}, {1, 0});
+  Shape sub_leaf_shape =
+      ShapeUtil::MakeShapeWithDenseLayout(F32, {8, 128}, {1, 0});
+  Shape reset_leaf_shape =
+      ShapeUtil::MakeShapeWithDenseLayout(S4, {8, 128}, {1, 0});
+  reset_leaf_shape.mutable_layout()->set_element_size_in_bits(0);
+  Shape inherited_shape =
+      ShapeUtil::MakeShapeWithDenseLayout(F32, {8, 128}, {1, 0});
+
+  auto leaf_before =
+      std::make_unique<LayoutUpdatingPass>("preset-before", &leaf_before_shape);
+  leaf_before->SetLayoutUpdater([](Shape* s) { SetSublaneTile(4, s); });
+  auto leaf_after =
+      std::make_unique<LayoutUpdatingPass>("preset-after", &leaf_after_shape);
+  leaf_after->SetLayoutUpdater([](Shape* s) { SetSublaneTile(4, s); });
+  auto sub = std::make_unique<HloPassPipeline>("preset-sub");
+  sub->AddPass<LayoutUpdatingPass>("preset-sub-leaf", &sub_leaf_shape);
+  sub->SetLayoutUpdater([](Shape* s) { SetSublaneTile(2, s); });
+  auto reset_leaf =
+      std::make_unique<LayoutUpdatingPass>("preset-reset", &reset_leaf_shape);
+  reset_leaf->SetLayoutUpdater(nullptr);
+
+  HloPassPipeline pipeline(TestName());
+  pipeline.AddPass(std::move(leaf_before));
+  pipeline.SetLayoutUpdater([](Shape* s) { SetSublaneTile(8, s); });
+  pipeline.AddPass(std::move(leaf_after));
+  pipeline.AddPass(std::move(sub));
+  pipeline.AddPass(std::move(reset_leaf));
+  pipeline.AddPass<LayoutUpdatingPass>("inherited-leaf", &inherited_shape);
+
+  EXPECT_THAT(pipeline.Run(module.get()), IsOkAndHolds(false));
+  EXPECT_THAT(leaf_before_shape.layout().tiles(), ElementsAre(Tile{{4, 128}}));
+  EXPECT_THAT(leaf_after_shape.layout().tiles(), ElementsAre(Tile{{4, 128}}));
+  EXPECT_THAT(sub_leaf_shape.layout().tiles(), ElementsAre(Tile{{2, 128}}));
+  EXPECT_THAT(reset_leaf_shape.layout().tiles(), IsEmpty());
+  EXPECT_EQ(reset_leaf_shape.layout().element_size_in_bits(), 4);
+  EXPECT_THAT(inherited_shape.layout().tiles(), ElementsAre(Tile{{8, 128}}));
+}
+
+TEST_F(HloPassPipelineTest,
+       VirtualUpdateLayoutOverrideTakesPrecedenceOverLayoutUpdater) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kSimpleModule));
+  Shape shape = ShapeUtil::MakeShapeWithDenseLayout(F32, {8, 128}, {1, 0});
+
+  HloPassPipeline outer(TestName());
+  outer.SetLayoutUpdater([](Shape* s) { SetSublaneTile(8, s); });
+  outer.AddPass<HloPassPipeline>("sub")
+      .AddPass<CustomVirtualLayoutUpdatingPass>("virtual-leaf", &shape);
+
+  EXPECT_THAT(outer.Run(module.get()), IsOkAndHolds(false));
+  EXPECT_THAT(shape.layout().tiles(), ElementsAre(Tile{{2, 128}}));
+}
+
+TEST_F(HloPassPipelineTest,
+       PassesAndPipelinesRunInsideAnotherPassInheritLayoutUpdater) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kSimpleModule));
+  Shape inner_pass_shape =
+      ShapeUtil::MakeShapeWithDenseLayout(F32, {8, 128}, {1, 0});
+  Shape inner_pipeline_shape =
+      ShapeUtil::MakeShapeWithDenseLayout(F32, {8, 128}, {1, 0});
+
+  HloPassPipeline outer(TestName());
+  outer.SetLayoutUpdater([](Shape* s) { SetSublaneTile(8, s); });
+  outer.AddPass<CallbackModulePass>(
+      "outer-pass",
+      [&](HloModule* m,
+          const absl::flat_hash_set<absl::string_view>& execution_threads,
+          CallbackModulePass*) -> absl::StatusOr<bool> {
+        LayoutUpdatingPass inner_pass("inner-pass", &inner_pass_shape);
+        absl::StatusOr<bool> pass_changed =
+            inner_pass.Run(m, execution_threads);
+        if (!pass_changed.ok()) {
+          return pass_changed.status();
+        }
+        HloPassPipeline inner_pipeline("inner-pipeline");
+        inner_pipeline.AddPass<LayoutUpdatingPass>("inner-pipeline-leaf",
+                                                   &inner_pipeline_shape);
+        absl::StatusOr<bool> pipeline_changed =
+            inner_pipeline.Run(m, execution_threads);
+        if (!pipeline_changed.ok()) {
+          return pipeline_changed.status();
+        }
+        return *pass_changed || *pipeline_changed;
+      });
+
+  EXPECT_THAT(outer.Run(module.get()), IsOkAndHolds(false));
+  EXPECT_THAT(inner_pass_shape.layout().tiles(), ElementsAre(Tile{{8, 128}}));
+  EXPECT_THAT(inner_pipeline_shape.layout().tiles(),
+              ElementsAre(Tile{{8, 128}}));
+}
+
+TEST_F(HloPassPipelineTest,
+       StandalonePassPropagatesLayoutUpdaterToNestedPassAndRestoresOnExit) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kSimpleModule));
+  Shape inner_pass_shape =
+      ShapeUtil::MakeShapeWithDenseLayout(F32, {8, 128}, {1, 0});
+  Shape after_shape = ShapeUtil::MakeShapeWithDenseLayout(S4, {8, 128}, {1, 0});
+  after_shape.mutable_layout()->set_element_size_in_bits(0);
+
+  CallbackModulePass outer_pass(
+      "standalone-outer",
+      [&](HloModule* m,
+          const absl::flat_hash_set<absl::string_view>& execution_threads,
+          CallbackModulePass*) -> absl::StatusOr<bool> {
+        LayoutUpdatingPass inner_pass("inner-pass", &inner_pass_shape);
+        return inner_pass.Run(m, execution_threads);
+      });
+  outer_pass.SetLayoutUpdater([](Shape* s) { SetSublaneTile(4, s); });
+
+  EXPECT_THAT(outer_pass.Run(module.get()), IsOkAndHolds(false));
+  EXPECT_THAT(inner_pass_shape.layout().tiles(), ElementsAre(Tile{{4, 128}}));
+
+  // Verify the module's active layout updater was restored after Run() exited.
+  LayoutUpdatingPass after_pass("after-pass", &after_shape);
+  EXPECT_THAT(after_pass.Run(module.get()), IsOkAndHolds(false));
+  EXPECT_THAT(after_shape.layout().tiles(), IsEmpty());
+  EXPECT_EQ(after_shape.layout().element_size_in_bits(), 4);
+}
+
+TEST_F(HloPassPipelineTest,
+       NestedPassAndPipelineOverridesRestoreOuterLayoutUpdater) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kSimpleModule));
+  Shape reset_shape = ShapeUtil::MakeShapeWithDenseLayout(S4, {8, 128}, {1, 0});
+  reset_shape.mutable_layout()->set_element_size_in_bits(0);
+  Shape override_shape =
+      ShapeUtil::MakeShapeWithDenseLayout(F32, {8, 128}, {1, 0});
+  Shape restored_self_shape =
+      ShapeUtil::MakeShapeWithDenseLayout(F32, {8, 128}, {1, 0});
+  Shape restored_inner_shape =
+      ShapeUtil::MakeShapeWithDenseLayout(F32, {8, 128}, {1, 0});
+  Shape sibling_shape =
+      ShapeUtil::MakeShapeWithDenseLayout(F32, {8, 128}, {1, 0});
+
+  HloPassPipeline outer(TestName());
+  outer.SetLayoutUpdater([](Shape* s) { SetSublaneTile(8, s); });
+  outer.AddPass<CallbackModulePass>(
+      "outer-pass",
+      [&](HloModule* m,
+          const absl::flat_hash_set<absl::string_view>& execution_threads,
+          CallbackModulePass* self) -> absl::StatusOr<bool> {
+        HloPassPipeline reset_pipeline("reset-inner");
+        reset_pipeline.SetLayoutUpdater(nullptr);
+        reset_pipeline.AddPass<LayoutUpdatingPass>("reset-leaf", &reset_shape);
+        absl::StatusOr<bool> status = reset_pipeline.Run(m, execution_threads);
+        if (!status.ok()) {
+          return status.status();
+        }
+
+        LayoutUpdatingPass override_pass("override-inner", &override_shape);
+        override_pass.SetLayoutUpdater([](Shape* s) { SetSublaneTile(4, s); });
+        status = override_pass.Run(m, execution_threads);
+        if (!status.ok()) {
+          return status.status();
+        }
+
+        self->UpdateLayout(&restored_self_shape);
+        LayoutUpdatingPass restored_pass("restored-inner",
+                                         &restored_inner_shape);
+        return restored_pass.Run(m, execution_threads);
+      });
+  outer.AddPass<LayoutUpdatingPass>("sibling", &sibling_shape);
+
+  EXPECT_THAT(outer.Run(module.get()), IsOkAndHolds(false));
+  EXPECT_THAT(reset_shape.layout().tiles(), IsEmpty());
+  EXPECT_EQ(reset_shape.layout().element_size_in_bits(), 4);
+  EXPECT_THAT(override_shape.layout().tiles(), ElementsAre(Tile{{4, 128}}));
+  EXPECT_THAT(restored_self_shape.layout().tiles(),
+              ElementsAre(Tile{{8, 128}}));
+  EXPECT_THAT(restored_inner_shape.layout().tiles(),
+              ElementsAre(Tile{{8, 128}}));
+  EXPECT_THAT(sibling_shape.layout().tiles(), ElementsAre(Tile{{8, 128}}));
+}
+
+TEST_F(HloPassPipelineTest, LayoutUpdaterRestoredOnError) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kSimpleModule));
+  Shape after_shape = ShapeUtil::MakeShapeWithDenseLayout(S4, {8, 128}, {1, 0});
+  after_shape.mutable_layout()->set_element_size_in_bits(0);
+
+  HloPassPipeline outer(TestName());
+  outer.SetLayoutUpdater([](Shape* s) { SetSublaneTile(8, s); });
+  outer.AddPass<CallbackModulePass>(
+      "failing-pass",
+      [](HloModule*, const absl::flat_hash_set<absl::string_view>&,
+         CallbackModulePass*) -> absl::StatusOr<bool> {
+        return absl::InternalError("boom");
+      });
+
+  EXPECT_THAT(outer.Run(module.get()),
+              StatusIs(absl::StatusCode::kInternal, HasSubstr("boom")));
+
+  LayoutUpdatingPass after_pass("after-pass", &after_shape);
+  EXPECT_THAT(after_pass.Run(module.get()), IsOkAndHolds(false));
+  EXPECT_THAT(after_shape.layout().tiles(), IsEmpty());
+  EXPECT_EQ(after_shape.layout().element_size_in_bits(), 4);
+}
+
+TEST_F(HloPassPipelineTest,
+       HloPassFixRunOnChangedComputationsBindsLayoutUpdater) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kSimpleModule));
+  Shape inherited_shape =
+      ShapeUtil::MakeShapeWithDenseLayout(F32, {8, 128}, {1, 0});
+  Shape override_inner_shape =
+      ShapeUtil::MakeShapeWithDenseLayout(F32, {8, 128}, {1, 0});
+
+  HloPassPipeline outer(TestName());
+  outer.SetLayoutUpdater([](Shape* s) { SetSublaneTile(8, s); });
+  outer.AddPass<CallbackModulePass>(
+      "invoke-run-on-changed",
+      [&](HloModule* m,
+          const absl::flat_hash_set<absl::string_view>& execution_threads,
+          CallbackModulePass*) -> absl::StatusOr<bool> {
+        HloPassInterface::RunState run_state(m);
+        HloPassFix<LayoutUpdatingPass> inherited_fix("inherited-fix",
+                                                     &inherited_shape);
+        absl::Status status = inherited_fix.RunOnChangedComputations(
+            m, &run_state, execution_threads);
+        if (!status.ok()) {
+          return status;
+        }
+
+        HloPassInterface::RunState override_run_state(m);
+        HloPassFix<CallbackModulePass> override_fix(
+            "override-fix",
+            [&](HloModule* inner_m,
+                const absl::flat_hash_set<absl::string_view>& inner_threads,
+                CallbackModulePass*) -> absl::StatusOr<bool> {
+              LayoutUpdatingPass inner_leaf("inner-leaf",
+                                            &override_inner_shape);
+              return inner_leaf.Run(inner_m, inner_threads);
+            });
+        override_fix.SetLayoutUpdater([](Shape* s) { SetSublaneTile(4, s); });
+        status = override_fix.RunOnChangedComputations(m, &override_run_state,
+                                                       execution_threads);
+        if (!status.ok()) {
+          return status;
+        }
+        return false;
+      });
+
+  EXPECT_THAT(outer.Run(module.get()), IsOkAndHolds(false));
+  EXPECT_THAT(inherited_shape.layout().tiles(), ElementsAre(Tile{{8, 128}}));
+  EXPECT_THAT(override_inner_shape.layout().tiles(),
+              ElementsAre(Tile{{4, 128}}));
+}
+
+TEST_F(HloPassPipelineTest, ClonedModuleDoesNotInheritActiveLayoutUpdater) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kSimpleModule));
+  Shape clone_shape = ShapeUtil::MakeShapeWithDenseLayout(S4, {8, 128}, {1, 0});
+  clone_shape.mutable_layout()->set_element_size_in_bits(0);
+  Shape restored_self_shape =
+      ShapeUtil::MakeShapeWithDenseLayout(F32, {8, 128}, {1, 0});
+
+  HloPassPipeline outer(TestName());
+  outer.SetLayoutUpdater([](Shape* s) { SetSublaneTile(8, s); });
+  outer.AddPass<CallbackModulePass>(
+      "cross-module-pass",
+      [&](HloModule* m,
+          const absl::flat_hash_set<absl::string_view>& execution_threads,
+          CallbackModulePass* self) -> absl::StatusOr<bool> {
+        std::unique_ptr<HloModule> clone = m->Clone();
+        LayoutUpdatingPass inner_pass("clone-pass", &clone_shape);
+        absl::StatusOr<bool> changed =
+            inner_pass.Run(clone.get(), execution_threads);
+        self->UpdateLayout(&restored_self_shape);
+        return changed;
+      });
+
+  EXPECT_THAT(outer.Run(module.get()), IsOkAndHolds(false));
+  EXPECT_THAT(clone_shape.layout().tiles(), IsEmpty());
+  EXPECT_EQ(clone_shape.layout().element_size_in_bits(), 4);
+  EXPECT_THAT(restored_self_shape.layout().tiles(),
+              ElementsAre(Tile{{8, 128}}));
+}
+
+TEST_F(HloPassPipelineTest,
+       ConcurrentRunOnSharedStatelessPassIsolatesLayoutUpdaterPerThread) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module1,
+                       ParseAndReturnVerifiedModule(kSimpleModule));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module2,
+                       ParseAndReturnVerifiedModule(kSimpleModule));
+  Shape shape1 = ShapeUtil::MakeShapeWithDenseLayout(F32, {8, 128}, {1, 0});
+  Shape shape2 = shape1;
+  auto both_active = std::make_unique<absl::Barrier>(2);
+  auto both_updated = std::make_unique<absl::Barrier>(2);
+  CallbackModulePass shared_pass(
+      "shared-stateless",
+      [&](HloModule* m, const absl::flat_hash_set<absl::string_view>&,
+          CallbackModulePass* self) -> absl::StatusOr<bool> {
+        // Keep both bindings active until both threads have read their updater.
+        both_active->Block();
+        self->UpdateLayout(m == module1.get() ? &shape1 : &shape2);
+        both_updated->Block();
+        return false;
+      });
+
+  auto run_worker = [&](HloModule* module, int64_t tile) {
+    CallbackModulePass caller(
+        "caller",
+        [&](HloModule* m,
+            const absl::flat_hash_set<absl::string_view>& execution_threads,
+            CallbackModulePass*) {
+          return shared_pass.Run(m, execution_threads);
+        });
+    caller.SetLayoutUpdater([tile](Shape* s) { SetSublaneTile(tile, s); });
+    return caller.Run(module);
+  };
+
+  absl::StatusOr<bool> result1;
+  absl::StatusOr<bool> result2;
+  {
+    tsl::thread::ThreadPool pool(tsl::Env::Default(), "layout-updater", 2);
+    pool.Schedule([&] { result1 = run_worker(module1.get(), 8); });
+    pool.Schedule([&] { result2 = run_worker(module2.get(), 4); });
+  }
+  EXPECT_THAT(result1, IsOkAndHolds(false));
+  EXPECT_THAT(result2, IsOkAndHolds(false));
+  EXPECT_THAT(shape1.layout().tiles(), ElementsAre(Tile{{8, 128}}));
+  EXPECT_THAT(shape2.layout().tiles(), ElementsAre(Tile{{4, 128}}));
 }
 
 }  // namespace
