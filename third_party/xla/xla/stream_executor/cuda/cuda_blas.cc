@@ -182,7 +182,7 @@ class ScopedCublasMathMode {
   bool ok_;                // Whether the change was successful.
 };
 
-static const char *const kCublasNotInitializedExplanation =
+static const char* const kCublasNotInitializedExplanation =
     "Failure to initialize cublas may be due to OOM (cublas needs some free "
     "memory when you initialize it, and your deep-learning framework may have "
     "preallocated more than its fair share), or may be because this binary was "
@@ -212,7 +212,7 @@ bool CUDABlas::Init() {
   return true;
 }
 
-CUDABlas::CUDABlas(StreamExecutor *parent)
+CUDABlas::CUDABlas(StreamExecutor* parent)
     : parent_(CHECK_NOTNULL(parent)),
       blas_(nullptr)
 #if CUDA_VERSION >= 11000
@@ -229,7 +229,7 @@ CUDABlas::~CUDABlas() {
   }
 }
 
-bool CUDABlas::SetStream(Stream *stream) {
+bool CUDABlas::SetStream(Stream* stream) {
   CHECK(blas_ != nullptr);
   std::unique_ptr<ActivateContext> activation = parent_->Activate();
 
@@ -365,7 +365,7 @@ struct CUDADataType<std::complex<uint8_t>> {
 }  // namespace
 
 template <typename FuncT, typename... Args>
-absl::Status CUDABlas::DoBlasInternalImpl(FuncT cublas_func, Stream *stream,
+absl::Status CUDABlas::DoBlasInternalImpl(FuncT cublas_func, Stream* stream,
                                           bool pointer_mode_host,
                                           cublasMath_t math_type,
                                           Args... args) {
@@ -378,7 +378,7 @@ absl::Status CUDABlas::DoBlasInternalImpl(FuncT cublas_func, Stream *stream,
 
   // Set workspace to a user-owned buffer, otherwise cuBlas will use its own
   // memory pool, and it's not compatible with CUDA graphs.
-  if (auto *workspace = GetWorkspace();
+  if (auto* workspace = GetWorkspace();
       workspace && workspace->opaque() && workspace->size() > 0) {
     cublasStatus_t ret =
         cublasSetWorkspace(blas_, workspace->opaque(), workspace->size());
@@ -416,36 +416,38 @@ absl::Status CUDABlas::DoBlasInternalImpl(FuncT cublas_func, Stream *stream,
 // cublas_func may be overloaded, so we need to figure out which one we really
 // need to call based on the args. One way to do it is to wrap it in lambda.
 #define AS_LAMBDA(func)                                            \
-  [](auto &&...args) -> decltype(func(                             \
+  [](auto&&... args) -> decltype(func(                             \
                          std::forward<decltype(args)>(args)...)) { \
     return func(std::forward<decltype(args)>(args)...);            \
   }
 
 bool CUDABlas::DoBlasScal(Stream* stream, uint64_t elem_count, float alpha,
                           DeviceAddress<float>* x, int incx) {
-  return DoBlasInternal(AS_LAMBDA(cublasSscal), stream,
-                        true /* = pointer_mode_host */, elem_count, &alpha,
-                        GpuMemoryMutable(x), incx);
+  return DoBlasInternal(
+      AS_LAMBDA(cublasSscal_64), stream, true /* = pointer_mode_host */,
+      static_cast<int64_t>(elem_count), &alpha, GpuMemoryMutable(x), incx);
 }
 
 bool CUDABlas::DoBlasScal(Stream* stream, uint64_t elem_count, double alpha,
                           DeviceAddress<double>* x, int incx) {
-  return DoBlasInternal(AS_LAMBDA(cublasDscal), stream,
-                        true /* = pointer_mode_host */, elem_count, &alpha,
-                        GpuMemoryMutable(x), incx);
+  return DoBlasInternal(
+      AS_LAMBDA(cublasDscal_64), stream, true /* = pointer_mode_host */,
+      static_cast<int64_t>(elem_count), &alpha, GpuMemoryMutable(x), incx);
 }
 
 bool CUDABlas::DoBlasScal(Stream* stream, uint64_t elem_count, float alpha,
                           DeviceAddress<std::complex<float>>* x, int incx) {
-  return DoBlasInternal(AS_LAMBDA(cublasCsscal), stream,
-                        true /* = pointer_mode_host */, elem_count, &alpha,
+  return DoBlasInternal(AS_LAMBDA(cublasCsscal_64), stream,
+                        true /* = pointer_mode_host */,
+                        static_cast<int64_t>(elem_count), &alpha,
                         CUDAComplex(GpuMemoryMutable(x)), incx);
 }
 
 bool CUDABlas::DoBlasScal(Stream* stream, uint64_t elem_count, double alpha,
                           DeviceAddress<std::complex<double>>* x, int incx) {
-  return DoBlasInternal(AS_LAMBDA(cublasZdscal), stream,
-                        true /* = pointer_mode_host */, elem_count, &alpha,
+  return DoBlasInternal(AS_LAMBDA(cublasZdscal_64), stream,
+                        true /* = pointer_mode_host */,
+                        static_cast<int64_t>(elem_count), &alpha,
                         CUDAComplex(GpuMemoryMutable(x)), incx);
 }
 
@@ -453,20 +455,20 @@ bool CUDABlas::DoBlasScal(Stream* stream, uint64_t elem_count,
                           std::complex<float> alpha,
                           DeviceAddress<std::complex<float>>* x, int incx) {
   auto cb_alpha = CUDAComplexValue(alpha);
-  return DoBlasInternal(AS_LAMBDA(cublasCscal), stream,
-                        true /* = pointer_mode_host */, elem_count,
-                        CUDAComplex(&cb_alpha),
-                        CUDAComplex(GpuMemoryMutable(x)), incx);
+  return DoBlasInternal(
+      AS_LAMBDA(cublasCscal_64), stream, true /* = pointer_mode_host */,
+      static_cast<int64_t>(elem_count), CUDAComplex(&cb_alpha),
+      CUDAComplex(GpuMemoryMutable(x)), incx);
 }
 
 bool CUDABlas::DoBlasScal(Stream* stream, uint64_t elem_count,
                           std::complex<double> alpha,
                           DeviceAddress<std::complex<double>>* x, int incx) {
   auto cb_alpha = CUDAComplexValue(alpha);
-  return DoBlasInternal(AS_LAMBDA(cublasZscal), stream,
-                        true /* = pointer_mode_host */, elem_count,
-                        CUDAComplex(&cb_alpha),
-                        CUDAComplex(GpuMemoryMutable(x)), incx);
+  return DoBlasInternal(
+      AS_LAMBDA(cublasZscal_64), stream, true /* = pointer_mode_host */,
+      static_cast<int64_t>(elem_count), CUDAComplex(&cb_alpha),
+      CUDAComplex(GpuMemoryMutable(x)), incx);
 }
 
 bool CUDABlas::DoBlasGemv(Stream* stream, blas::Transpose trans, uint64_t m,
@@ -617,9 +619,9 @@ absl::Status CUDABlas::DoBlasGemm(Stream* stream, blas::Transpose transa,
           ldc);
     case dnn::kComplexFloat: {
       cuComplex cb_alpha =
-          CUDAComplexValue(*static_cast<const std::complex<float> *>(alpha));
+          CUDAComplexValue(*static_cast<const std::complex<float>*>(alpha));
       cuComplex cb_beta =
-          CUDAComplexValue(*static_cast<const std::complex<float> *>(beta));
+          CUDAComplexValue(*static_cast<const std::complex<float>*>(beta));
       return DoBlasInternalImpl(
           AS_LAMBDA(cublasCgemm), stream, true /* = pointer_mode_host */,
           math_type, AsCublasOperation(transa), AsCublasOperation(transb), m, n,
@@ -629,9 +631,9 @@ absl::Status CUDABlas::DoBlasGemm(Stream* stream, blas::Transpose transa,
     }
     case dnn::kComplexDouble: {
       cuDoubleComplex cb_alpha =
-          CUDAComplexValue(*static_cast<const std::complex<double> *>(alpha));
+          CUDAComplexValue(*static_cast<const std::complex<double>*>(alpha));
       cuDoubleComplex cb_beta =
-          CUDAComplexValue(*static_cast<const std::complex<double> *>(beta));
+          CUDAComplexValue(*static_cast<const std::complex<double>*>(beta));
       return DoBlasInternalImpl(
           AS_LAMBDA(cublasZgemm), stream, true /* = pointer_mode_host */,
           math_type, AsCublasOperation(transa), AsCublasOperation(transb), m, n,
@@ -704,8 +706,8 @@ static absl::StatusOr<cublasMath_t> GetMathTypeForGemmEx(
 }
 
 static absl::Status PopulateProfileFromTimer(
-    EventBasedTimer *timer, blas::AlgorithmType algorithm,
-    blas::ProfileResult *output_profile_result) {
+    EventBasedTimer* timer, blas::AlgorithmType algorithm,
+    blas::ProfileResult* output_profile_result) {
   if (output_profile_result) {
     ABSL_ASSIGN_OR_RETURN(absl::Duration duration, timer->GetElapsedDuration());
     output_profile_result->set_is_valid(true);
@@ -776,14 +778,14 @@ absl::Status CUDABlas::DoBlasGemmStridedBatchedWithAlgorithm(
   if (cuda_in_type == CUDA_R_16BF &&
       !stream->GetCudaComputeCapability().IsAtLeast(7)) {
     for (int batch = 0; batch < batch_count; ++batch) {
-      const auto *a_matrix = reinterpret_cast<const __nv_bfloat16 *>(
-          static_cast<const Eigen::bfloat16 *>(a.opaque()) + batch * stride_a);
-      const auto *b_matrix = reinterpret_cast<const __nv_bfloat16 *>(
-          static_cast<const Eigen::bfloat16 *>(b.opaque()) + batch * stride_b);
+      const auto* a_matrix = reinterpret_cast<const __nv_bfloat16*>(
+          static_cast<const Eigen::bfloat16*>(a.opaque()) + batch * stride_a);
+      const auto* b_matrix = reinterpret_cast<const __nv_bfloat16*>(
+          static_cast<const Eigen::bfloat16*>(b.opaque()) + batch * stride_b);
 
       if (AsCudaDataType(type_c) == CUDA_R_16BF) {
-        auto *c_matrix = reinterpret_cast<__nv_bfloat16 *>(
-            static_cast<Eigen::bfloat16 *>(c->opaque()) + batch * stride_c);
+        auto* c_matrix = reinterpret_cast<__nv_bfloat16*>(
+            static_cast<Eigen::bfloat16*>(c->opaque()) + batch * stride_c);
         ABSL_RETURN_IF_ERROR(DoBlasInternalImpl(
             AS_LAMBDA(cublasGemmEx), stream, /*pointer_mode_host=*/true,
             math_type, AsCublasOperation(transa), AsCublasOperation(transb), m,
@@ -793,7 +795,7 @@ absl::Status CUDABlas::DoBlasGemmStridedBatchedWithAlgorithm(
             AsCublasComputeType(computation_type),
             static_cast<cublasGemmAlgo_t>(algorithm)));
       } else if (AsCudaDataType(type_c) == CUDA_R_32F) {
-        auto *c_matrix = static_cast<float *>(c->opaque()) + batch * stride_c;
+        auto* c_matrix = static_cast<float*>(c->opaque()) + batch * stride_c;
         ABSL_RETURN_IF_ERROR(DoBlasInternalImpl(
             AS_LAMBDA(cublasGemmEx), stream, /*pointer_mode_host=*/true,
             math_type, AsCublasOperation(transa), AsCublasOperation(transb), m,
@@ -827,9 +829,9 @@ absl::Status CUDABlas::DoBlasGemmStridedBatchedWithAlgorithm(
 }
 
 bool CUDABlas::GetBlasGemmAlgorithms(
-    Stream *stream, const gpu::MatrixDescriptor &,
-    const gpu::MatrixDescriptor &, gpu::OutputMatrixDescriptor *, const void *,
-    const void *, std::vector<blas::AlgorithmType> *out_algorithms) {
+    Stream* stream, const gpu::MatrixDescriptor&, const gpu::MatrixDescriptor&,
+    gpu::OutputMatrixDescriptor*, const void*, const void*,
+    std::vector<blas::AlgorithmType>* out_algorithms) {
   // cublasGemmAlgo_t (and the function that accepts this type, cublasGemmEx)
   // were first introduced in CUDA 8.
   //
@@ -925,16 +927,16 @@ absl::Status CUDABlas::DoBlasGemmBatchedInternal(
     const DeviceAddressSlice<T>& b_ptrs_to_wrappers, int ldb, Scalar beta,
     const DeviceAddressSlice<T>& c_ptrs_to_wrappers, int ldc, int batch_count,
     const EngineOptions& engine_options, ScratchAllocator* scratch_allocator) {
-  std::vector<T *> a_raw_ptrs, b_raw_ptrs, c_raw_ptrs;
+  std::vector<T*> a_raw_ptrs, b_raw_ptrs, c_raw_ptrs;
   for (int i = 0; i < batch_count; ++i) {
-    a_raw_ptrs.push_back(static_cast<T *>(a_ptrs_to_wrappers[i]->opaque()));
-    b_raw_ptrs.push_back(static_cast<T *>(b_ptrs_to_wrappers[i]->opaque()));
-    c_raw_ptrs.push_back(static_cast<T *>(c_ptrs_to_wrappers[i]->opaque()));
+    a_raw_ptrs.push_back(static_cast<T*>(a_ptrs_to_wrappers[i]->opaque()));
+    b_raw_ptrs.push_back(static_cast<T*>(b_ptrs_to_wrappers[i]->opaque()));
+    c_raw_ptrs.push_back(static_cast<T*>(c_ptrs_to_wrappers[i]->opaque()));
   }
 
   typedef typename HalfAsFloat<typename CUDAComplexT<T>::type>::type CUDA_T;
 
-  const size_t size = batch_count * sizeof(CUDA_T *);
+  const size_t size = batch_count * sizeof(CUDA_T*);
 
   if (scratch_allocator == nullptr) {
     return absl::InternalError("scratch_allocator is null");
@@ -988,12 +990,12 @@ absl::Status CUDABlas::DoBlasGemmBatchedInternal(
       algo = CUBLAS_GEMM_DFALT;
     }
     cudaDataType_t compute_type = is_16bit ? CUDA_R_32F : data_type;
-    const void **a_void_ptrs = reinterpret_cast<const void **>(
-        const_cast<const CUDA_T **>(GpuMemory(a)));
-    const void **b_void_ptrs = reinterpret_cast<const void **>(
-        const_cast<const CUDA_T **>(GpuMemory(b)));
-    void **c_void_ptrs =
-        reinterpret_cast<void **>(const_cast<CUDA_T **>(GpuMemory(c)));
+    const void** a_void_ptrs = reinterpret_cast<const void**>(
+        const_cast<const CUDA_T**>(GpuMemory(a)));
+    const void** b_void_ptrs = reinterpret_cast<const void**>(
+        const_cast<const CUDA_T**>(GpuMemory(b)));
+    void** c_void_ptrs =
+        reinterpret_cast<void**>(const_cast<CUDA_T**>(GpuMemory(c)));
     return DoBlasInternalImpl(
         AS_LAMBDA(cublasGemmBatchedEx), stream, true /* = pointer_mode_host */,
         math_type, AsCublasOperation(transa), AsCublasOperation(transb), m, n,
@@ -1179,14 +1181,12 @@ absl::Status CUDABlas::DoBlasGemmStridedBatched(
       }
       // Fall back to a loop.
       for (int batch = 0; batch < batch_count; ++batch) {
-        const auto *a_matrix = reinterpret_cast<const __nv_bfloat16 *>(
-            static_cast<const Eigen::bfloat16 *>(a.opaque()) +
-            batch * stride_a);
-        const auto *b_matrix = reinterpret_cast<const __nv_bfloat16 *>(
-            static_cast<const Eigen::bfloat16 *>(b.opaque()) +
-            batch * stride_b);
-        auto *c_matrix = reinterpret_cast<__nv_bfloat16 *>(
-            static_cast<Eigen::bfloat16 *>(c->opaque()) + batch * stride_c);
+        const auto* a_matrix = reinterpret_cast<const __nv_bfloat16*>(
+            static_cast<const Eigen::bfloat16*>(a.opaque()) + batch * stride_a);
+        const auto* b_matrix = reinterpret_cast<const __nv_bfloat16*>(
+            static_cast<const Eigen::bfloat16*>(b.opaque()) + batch * stride_b);
+        auto* c_matrix = reinterpret_cast<__nv_bfloat16*>(
+            static_cast<Eigen::bfloat16*>(c->opaque()) + batch * stride_c);
         ABSL_RETURN_IF_ERROR(DoBlasInternalImpl(
             AS_LAMBDA(cublasSgemmEx), stream, true /* = pointer_mode_host */,
             CUBLAS_DEFAULT_MATH, AsCublasOperation(transa),
@@ -1213,12 +1213,12 @@ absl::Status CUDABlas::DoBlasGemmStridedBatched(
       }
       // SM < 5.0. Fall back to a loop.
       for (int batch = 0; batch < batch_count; ++batch) {
-        const auto *a_matrix = reinterpret_cast<const __half *>(
-            static_cast<const Eigen::half *>(a.opaque()) + batch * stride_a);
-        const auto *b_matrix = reinterpret_cast<const __half *>(
-            static_cast<const Eigen::half *>(b.opaque()) + batch * stride_b);
-        auto *c_matrix = reinterpret_cast<__half *>(
-            static_cast<Eigen::half *>(c->opaque()) + batch * stride_c);
+        const auto* a_matrix = reinterpret_cast<const __half*>(
+            static_cast<const Eigen::half*>(a.opaque()) + batch * stride_a);
+        const auto* b_matrix = reinterpret_cast<const __half*>(
+            static_cast<const Eigen::half*>(b.opaque()) + batch * stride_b);
+        auto* c_matrix = reinterpret_cast<__half*>(
+            static_cast<Eigen::half*>(c->opaque()) + batch * stride_c);
         ABSL_RETURN_IF_ERROR(DoBlasInternalImpl(
             AS_LAMBDA(cublasSgemmEx), stream, true /* = pointer_mode_host */,
             CUBLAS_DEFAULT_MATH, AsCublasOperation(transa),
@@ -1250,9 +1250,9 @@ absl::Status CUDABlas::DoBlasGemmStridedBatched(
           ldc, stride_c, batch_count);
     case dnn::kComplexFloat: {
       cuComplex cb_alpha =
-          CUDAComplexValue(*static_cast<const std::complex<float> *>(alpha));
+          CUDAComplexValue(*static_cast<const std::complex<float>*>(alpha));
       cuComplex cb_beta =
-          CUDAComplexValue(*static_cast<const std::complex<float> *>(beta));
+          CUDAComplexValue(*static_cast<const std::complex<float>*>(beta));
       return DoBlasInternalImpl(
           AS_LAMBDA(cublasCgemmStridedBatched), stream,
           true /* = pointer_mode_host */, math_type, AsCublasOperation(transa),
@@ -1264,9 +1264,9 @@ absl::Status CUDABlas::DoBlasGemmStridedBatched(
     }
     case dnn::kComplexDouble: {
       cuDoubleComplex cb_alpha =
-          CUDAComplexValue(*static_cast<const std::complex<double> *>(alpha));
+          CUDAComplexValue(*static_cast<const std::complex<double>*>(alpha));
       cuDoubleComplex cb_beta =
-          CUDAComplexValue(*static_cast<const std::complex<double> *>(beta));
+          CUDAComplexValue(*static_cast<const std::complex<double>*>(beta));
       return DoBlasInternalImpl(
           AS_LAMBDA(cublasZgemmStridedBatched), stream,
           true /* = pointer_mode_host */, math_type, AsCublasOperation(transa),
@@ -1394,7 +1394,7 @@ bool CUDABlas::DoBlasTrsmBatched(Stream* stream, blas::Side side,
       reinterpret_cast<double2**>(GpuMemoryMutable(bs)), ldb, batch_count);
 }
 
-absl::Status CUDABlas::GetVersion(std::string *version) {
+absl::Status CUDABlas::GetVersion(std::string* version) {
   absl::MutexLock lock(mu_);
 
   int v;
@@ -1420,8 +1420,8 @@ void initialize_cublas() {
   absl::Status status =
       PluginRegistry::Instance()->RegisterFactory<PluginRegistry::BlasFactory>(
           kCudaPlatformId, "cuBLAS",
-          [](::stream_executor::StreamExecutor *parent) -> blas::BlasSupport * {
-            CUDABlas *blas = new CUDABlas(parent);
+          [](::stream_executor::StreamExecutor* parent) -> blas::BlasSupport* {
+            CUDABlas* blas = new CUDABlas(parent);
             if (!blas->Init()) {
               // Note: Init() will log a more specific error.
               delete blas;
