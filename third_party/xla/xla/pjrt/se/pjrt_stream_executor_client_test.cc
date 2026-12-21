@@ -42,6 +42,7 @@ limitations under the License.
 #include "absl/synchronization/mutex.h"
 #include "absl/synchronization/notification.h"
 #include "absl/time/time.h"
+#include "absl/types/span.h"
 #include "riegeli/base/any.h"
 #include "riegeli/bytes/reader.h"
 #include "riegeli/bytes/string_reader.h"
@@ -67,6 +68,7 @@ limitations under the License.
 #include "xla/pjrt/plugin/xla_cpu/cpu_topology.h"
 #include "xla/pjrt/plugin/xla_cpu/cpu_topology_description.h"
 #include "xla/pjrt/proto/compile_options.pb.h"
+#include "xla/pjrt/raw_buffer.h"
 #include "xla/pjrt/se/local_device_state.h"
 #include "xla/pjrt/se/stream_executor_executable.h"
 #include "xla/pjrt/se/stream_executor_platform_id_mapping.h"
@@ -156,6 +158,7 @@ STREAM_EXECUTOR_REGISTER_MODULE_INITIALIZER(
 namespace {
 
 using ::absl_testing::StatusIs;
+using ::testing::ElementsAre;
 using ::testing::HasSubstr;
 using ::tsl::proto_testing::EqualsProto;
 
@@ -1312,6 +1315,131 @@ INSTANTIATE_TEST_SUITE_P(
         ReadyD2dStreamSplitCase{1, 1.0, 0}, ReadyD2dStreamSplitCase{4, -0.5, 0},
         ReadyD2dStreamSplitCase{4, std::numeric_limits<double>::quiet_NaN(),
                                 0}));
+
+absl::StatusOr<PjRtRawBufferRef> MakeRawBufferWithValues(
+    CommonPjRtClient& client, PjRtMemorySpace* memory_space,
+    absl::Span<const int32_t> values) {
+  const int64_t num_elements = values.size();
+  ABSL_ASSIGN_OR_RETURN(
+      std::unique_ptr<PjRtBuffer> buffer,
+      client.BufferFromHostBuffer(
+          values.data(), S32, {num_elements}, /*byte_strides=*/std::nullopt,
+          PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall,
+          /*on_done_with_host_buffer=*/nullptr, memory_space,
+          /*device_layout=*/nullptr));
+  ABSL_RETURN_IF_ERROR(buffer->GetReadyFuture().Await());
+  return PjRtRawBuffer::CreateRawAliasOfBuffer(buffer.get());
+}
+
+TEST(PjRtStreamExecutorClientTest,
+     SlicedDeviceRawBufferCopyRawDeviceToHostReadsSlice) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<CommonPjRtClient> client, GetClient());
+  PjRtMemorySpace* memory_space = client->memory_spaces()[0];
+  ASSERT_OK_AND_ASSIGN(
+      PjRtRawBufferRef raw_buffer,
+      MakeRawBufferWithValues(*client, memory_space, {10, 20, 30, 40}));
+  ASSERT_OK_AND_ASSIGN(PjRtRawBufferRef slice,
+                       raw_buffer->Slice(sizeof(int32_t), 2 * sizeof(int32_t)));
+
+  std::vector<int32_t> slice_read(2, 0);
+  EXPECT_OK(slice
+                ->CopyRawDeviceToHost(slice_read.data(), /*offset=*/0,
+                                      2 * sizeof(int32_t))
+                .Await());
+
+  EXPECT_THAT(slice_read, ElementsAre(20, 30));
+}
+
+TEST(PjRtStreamExecutorClientTest,
+     SlicedDeviceRawBufferCopyRawHostToDeviceWritesOnlySubslice) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<CommonPjRtClient> client, GetClient());
+  PjRtMemorySpace* memory_space = client->memory_spaces()[0];
+  ASSERT_OK_AND_ASSIGN(
+      PjRtRawBufferRef raw_buffer,
+      MakeRawBufferWithValues(*client, memory_space, {10, 20, 30, 40}));
+  ASSERT_OK_AND_ASSIGN(PjRtRawBufferRef slice,
+                       raw_buffer->Slice(sizeof(int32_t), 2 * sizeof(int32_t)));
+
+  int32_t replacement = 99;
+  EXPECT_OK(slice
+                ->CopyRawHostToDevice(&replacement, /*offset=*/sizeof(int32_t),
+                                      sizeof(int32_t))
+                .Await());
+
+  std::vector<int32_t> parent_read(4, 0);
+  EXPECT_OK(raw_buffer
+                ->CopyRawDeviceToHost(parent_read.data(), /*offset=*/0,
+                                      4 * sizeof(int32_t))
+                .Await());
+  EXPECT_THAT(parent_read, ElementsAre(10, 20, 99, 40));
+}
+
+TEST(PjRtStreamExecutorClientTest,
+     SlicedDeviceRawBufferCopyRawHostToDeviceRejectsOutOfBounds) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<CommonPjRtClient> client, GetClient());
+  PjRtMemorySpace* memory_space = client->memory_spaces()[0];
+  ASSERT_OK_AND_ASSIGN(
+      PjRtRawBufferRef raw_buffer,
+      MakeRawBufferWithValues(*client, memory_space, {10, 20, 30, 40}));
+  constexpr int64_t kSliceSize = 2 * sizeof(int32_t);
+  ASSERT_OK_AND_ASSIGN(PjRtRawBufferRef slice,
+                       raw_buffer->Slice(sizeof(int32_t), kSliceSize));
+
+  std::vector<int32_t> payload = {100, 200, 300};
+  EXPECT_THAT(slice->CopyRawHostToDeviceAndReturnEvent(
+                  payload.data(), /*offset=*/sizeof(int32_t), kSliceSize),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(slice->CopyRawHostToDeviceAndReturnEvent(
+                  payload.data(), /*offset=*/0, 3 * sizeof(int32_t)),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(slice->CopyRawHostToDeviceAndReturnEvent(
+                  payload.data(), /*offset=*/kSliceSize, sizeof(int32_t)),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(slice->CopyRawHostToDeviceAndReturnEvent(
+                  payload.data(), /*offset=*/-1, sizeof(int32_t)),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(slice->CopyRawHostToDeviceAndReturnEvent(
+                  payload.data(), /*offset=*/0, /*transfer_size=*/-1),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  std::vector<int32_t> parent_read(4, 0);
+  EXPECT_OK(raw_buffer
+                ->CopyRawDeviceToHost(parent_read.data(), /*offset=*/0,
+                                      4 * sizeof(int32_t))
+                .Await());
+  EXPECT_THAT(parent_read, ElementsAre(10, 20, 30, 40));
+}
+
+TEST(PjRtStreamExecutorClientTest,
+     SlicedDeviceRawBufferCopyRawDeviceToHostRejectsOutOfBounds) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<CommonPjRtClient> client, GetClient());
+  PjRtMemorySpace* memory_space = client->memory_spaces()[0];
+  ASSERT_OK_AND_ASSIGN(
+      PjRtRawBufferRef raw_buffer,
+      client->AllocateRawBuffer(memory_space, 4 * sizeof(int32_t),
+                                /*retry_on_oom=*/false, {}));
+  constexpr int64_t kSliceSize = 2 * sizeof(int32_t);
+  ASSERT_OK_AND_ASSIGN(PjRtRawBufferRef slice,
+                       raw_buffer->Slice(sizeof(int32_t), kSliceSize));
+
+  std::vector<int32_t> dst(3, 0);
+  EXPECT_THAT(slice->CopyRawDeviceToHostAndReturnEvent(
+                  dst.data(), /*offset=*/sizeof(int32_t), kSliceSize),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(slice->CopyRawDeviceToHostAndReturnEvent(dst.data(), /*offset=*/0,
+                                                       3 * sizeof(int32_t)),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(slice->CopyRawDeviceToHostAndReturnEvent(
+                  dst.data(), /*offset=*/kSliceSize, sizeof(int32_t)),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(slice->CopyRawDeviceToHostAndReturnEvent(
+                  dst.data(), /*offset=*/-1, sizeof(int32_t)),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(slice->CopyRawDeviceToHostAndReturnEvent(dst.data(), /*offset=*/0,
+                                                       /*transfer_size=*/-1),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(dst, ElementsAre(0, 0, 0));
+}
 
 }  // namespace
 }  // namespace xla

@@ -174,8 +174,8 @@ absl::StatusOr<PjRtDeviceEventRef>
 PjRtStreamExecutorRawBuffer::CopyRawHostToDeviceAndReturnEvent(
     const void* src, int64_t offset, int64_t transfer_size,
     PjRtDeviceEventRefVector dependencies) {
+  ABSL_RETURN_IF_ERROR(ValidateSlice(offset, transfer_size));
   if (client_->IsOnCpu(memory_space_)) {
-    ABSL_RETURN_IF_ERROR(ValidateSlice(offset, transfer_size));
     return CopyHostMemoryAndReturnEvent(
         client_, tsl::FormRef(this), device_buffer_, std::move(dependencies),
         [src, offset, transfer_size](void* host_ptr) {
@@ -201,10 +201,6 @@ PjRtStreamExecutorRawBuffer::CopyRawHostToDeviceAndReturnEvent(
       return;
     }
 
-    se::DeviceAddressBase sub_buffer = buf->device_buffer_->mem();
-    if (transfer_size < sub_buffer.size()) {
-      sub_buffer = sub_buffer.GetByteSlice(offset, transfer_size);
-    }
     std::shared_ptr<void> staging_buffer;
     auto status = [&]() -> absl::Status {
       if (transfer_size > 0 &&
@@ -239,6 +235,10 @@ PjRtStreamExecutorRawBuffer::CopyRawHostToDeviceAndReturnEvent(
       }
       ABSL_RETURN_IF_ERROR(client->WaitForAllocation(stream, *buf));
       if (transfer_size > 0) {
+        se::DeviceAddressBase sub_buffer = buf->device_buffer_->mem();
+        if (offset != 0 || transfer_size != sub_buffer.size()) {
+          sub_buffer = sub_buffer.GetByteSlice(offset, transfer_size);
+        }
         const void* copy_src = staging_buffer ? staging_buffer.get() : src;
         ABSL_RETURN_IF_ERROR(stream->Memcpy(&sub_buffer, copy_src, transfer_size));
       }
@@ -270,8 +270,8 @@ absl::StatusOr<PjRtDeviceEventRef>
 PjRtStreamExecutorRawBuffer::CopyRawDeviceToHostAndReturnEvent(
     void* dst, int64_t offset, int64_t transfer_size,
     PjRtDeviceEventRefVector dependencies) {
+  ABSL_RETURN_IF_ERROR(ValidateSlice(offset, transfer_size));
   if (client_->IsOnCpu(memory_space_)) {
-    ABSL_RETURN_IF_ERROR(ValidateSlice(offset, transfer_size));
     return CopyHostMemoryAndReturnEvent(
         client_, tsl::FormRef(this), device_buffer_, std::move(dependencies),
         [dst, offset, transfer_size](void* host_ptr) {
@@ -297,14 +297,14 @@ PjRtStreamExecutorRawBuffer::CopyRawDeviceToHostAndReturnEvent(
       return;
     }
 
-    se::DeviceAddressBase sub_buffer = buf->device_buffer_->mem();
-    if (transfer_size < sub_buffer.size()) {
-      sub_buffer = sub_buffer.GetByteSlice(offset, transfer_size);
-    }
     std::shared_ptr<void> staging_buffer;
     auto status = [&]() -> absl::Status {
       ABSL_RETURN_IF_ERROR(client->WaitForAllocation(stream, *buf));
       if (transfer_size > 0) {
+        se::DeviceAddressBase sub_buffer = buf->device_buffer_->mem();
+        if (offset != 0 || transfer_size != sub_buffer.size()) {
+          sub_buffer = sub_buffer.GetByteSlice(offset, transfer_size);
+        }
         if (client->ShouldStageHostToDeviceTransfers(dst, transfer_size)) {
           if (client->GetHostMemoryAllocator() == nullptr) {
             return absl::InvalidArgumentError(
@@ -644,7 +644,8 @@ PjRtStreamExecutorRawBuffer::CopyChunksFromDeviceToHostAndReturnEvent(
 absl::Status PjRtStreamExecutorRawBuffer::ValidateSlice(int64_t offset,
                                                         int64_t slice_size) {
   size_t buffer_size = GetOnDeviceSizeInBytes();
-  if (offset < 0 || offset > buffer_size || buffer_size - offset < slice_size) {
+  if (offset < 0 || slice_size < 0 || offset > buffer_size ||
+      buffer_size - offset < slice_size) {
     return InvalidArgument(
         "Invalid slicing of buffer size %lld with "
         "invalid offset %lld, slice size %lld",
