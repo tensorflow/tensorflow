@@ -16,9 +16,8 @@ limitations under the License.
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
 
 // clang-format erroneously puts the Bufferization header above.
-#include <algorithm>  // NOLINT
-#include <cstdint>    // NOLINT
-#include <optional>   // NOLINT
+#include <cstdint>   // NOLINT
+#include <optional>  // NOLINT
 
 #include "mlir/IR/BuiltinTypeInterfaces.h"
 #include "mlir/Support/LLVM.h"
@@ -54,18 +53,7 @@ InterpreterValue AllocTensor(
   return state.MakeTensor(ty.getElementType(), shape);
 }
 
-InterpreterValue Clone(InterpreterState& state, bufferization::CloneOp,
-                       const InterpreterValue& in) {
-  if (auto* stats = state.GetOptions().stats) {
-    stats->heap_size += in.GetBuffer()->GetByteSize();
-    stats->peak_heap_size = std::max(stats->peak_heap_size, stats->heap_size);
-    ++stats->num_allocations;
-  }
-  return in.Clone();
-}
-
 REGISTER_MLIR_INTERPRETER_OP(AllocTensor);
-REGISTER_MLIR_INTERPRETER_OP(Clone);
 REGISTER_MLIR_INTERPRETER_OP(ToMemref);
 REGISTER_MLIR_INTERPRETER_OP(ToTensor);
 
