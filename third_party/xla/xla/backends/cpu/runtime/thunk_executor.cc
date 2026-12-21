@@ -205,8 +205,8 @@ absl::StatusOr<ThunkExecutor> ThunkExecutor::Create(
 }
 
 ThunkExecutor::ExecuteState::Node::Node(const NodeDef& node_def)
-    : counter(node_def.in_edges.size()),
-      out_edges(node_def.out_edges),
+    : counter(node_def.in_edges().size()),
+      out_edges(node_def.out_edges()),
       is_sink(node_def.is_sink()) {}
 
 ThunkExecutor::ExecuteState::ExecuteState(ThunkExecutor* executor)
@@ -696,8 +696,8 @@ std::string ThunkExecutor::ToString() const {
   // Collect names of `in_edges`.
   std::vector<std::vector<std::string>> in_edges(num_thunks_);
   for (const auto& node_def : execution_graph_.nodes_defs()) {
-    for (NodeEdge in_edge : node_def.in_edges) {
-      in_edges[node_def.id].push_back(
+    for (NodeEdge in_edge : node_def.in_edges()) {
+      in_edges[node_def.id()].push_back(
           thunk_sequence_[in_edge.id]->info().op_name);
     }
   }

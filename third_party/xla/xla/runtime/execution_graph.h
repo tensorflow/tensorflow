@@ -166,36 +166,41 @@ class ExecutionGraph {
   // NodeDef defines a dependency-based execution order for all operations.
   class NodeDef {
    public:
-    NodeDef() = default;
     NodeDef(NodeId id, absl::Span<const NodeEdge> in_edges,
             absl::Span<const NodeEdge> out_edges, int64_t priority)
-        : id(id),
-          in_edges(in_edges),
-          out_edges(out_edges),
-          priority(priority),
+        : id_(id),
+          in_edges_(in_edges),
+          out_edges_(out_edges),
+          priority_(priority),
           is_sink_(IsSink(out_edges)) {}
+    NodeDef(const NodeDef&) = default;
+    NodeDef& operator=(const NodeDef&) = default;
 
-    NodeId id = kInvalidNodeId;
-
-    absl::Span<const NodeEdge> in_edges;
-    absl::Span<const NodeEdge> out_edges;
-    bool is_sink() const { return is_sink_; }
+    NodeId id() const { return id_; }
+    absl::Span<const NodeEdge> in_edges() const { return in_edges_; }
+    absl::Span<const NodeEdge> out_edges() const { return out_edges_; }
 
     // When doing the transitive reduction, we assign a priority to each node
     // based on the number of nodes that are reachable from the given node. The
     // assumption is that by executing nodes with higher priority first we will
     // unlock more nodes for execution.
-    int64_t priority = 0;
+    int64_t priority() const { return priority_; }
+
+    bool is_sink() const { return is_sink_; }
 
    private:
-    bool IsSink(absl::Span<const NodeEdge> out_edges) const {
+    static bool IsSink(absl::Span<const NodeEdge> out_edges) {
       // A node is a sink if it has no outgoing `kExecution` edges.
       return absl::c_none_of(out_edges, [](NodeEdge edge) {
         return edge.kind == NodeEdge::Kind::kExecution;
       });
     }
 
-    bool is_sink_ = true;
+    NodeId id_;
+    absl::Span<const NodeEdge> in_edges_;
+    absl::Span<const NodeEdge> out_edges_;
+    int64_t priority_;
+    bool is_sink_;
   };
 
   class Renderer {
@@ -255,20 +260,20 @@ class ExecutionGraph {
 
   // Returns in-edges for a given node id.
   absl::Span<const NodeEdge> in_edges(NodeId id) const {
-    DCHECK_EQ(id, nodes_defs_[id].id);
-    return nodes_defs_[id].in_edges;
+    DCHECK_EQ(id, nodes_defs_[id].id());
+    return nodes_defs_[id].in_edges();
   }
 
   // Returns out-edges for a given node id.
   absl::Span<const NodeEdge> out_edges(NodeId id) const {
-    DCHECK_EQ(id, nodes_defs_[id].id);
-    return nodes_defs_[id].out_edges;
+    DCHECK_EQ(id, nodes_defs_[id].id());
+    return nodes_defs_[id].out_edges();
   }
 
   // Returns priority for a given node id.
   int64_t priority(NodeId id) const {
-    DCHECK_EQ(id, nodes_defs_[id].id);
-    return nodes_defs_[id].priority;
+    DCHECK_EQ(id, nodes_defs_[id].id());
+    return nodes_defs_[id].priority();
   }
 
   bool is_sequential() const { return is_sequential_; }

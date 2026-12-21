@@ -67,8 +67,8 @@ namespace {
 
 using ::testing::AllOf;
 using ::testing::ElementsAre;
-using ::testing::Field;
 using ::testing::IsEmpty;
+using ::testing::Property;
 using ::testing::UnorderedElementsAre;
 
 MATCHER_P(HasEdgeTo, node_id, "") { return arg.id == node_id; }
@@ -248,7 +248,7 @@ TEST_F(CommandBufferCmdEmitterTest,
   const auto& defs = graph->nodes_defs();
   auto has_edge = [&](absl::string_view from, absl::string_view to) {
     return absl::c_any_of(
-        defs[ids[std::string(from)]].out_edges,
+        defs[ids[std::string(from)]].out_edges(),
         [&](const auto& edge) { return edge.id == ids[std::string(to)]; });
   };
 
@@ -321,7 +321,7 @@ TEST_F(CommandBufferCmdEmitterTest, LhsPreservesLocalityDagAndSameDomainFifo) {
         continue;
       }
       visited[current] = true;
-      for (const auto& edge : defs[current].out_edges) {
+      for (const auto& edge : defs[current].out_edges()) {
         worklist.push_back(edge.id);
       }
     }
@@ -428,7 +428,7 @@ TEST_F(CommandBufferCmdEmitterTest,
         continue;
       }
       visited[current] = true;
-      for (const auto& edge : defs[current].out_edges) {
+      for (const auto& edge : defs[current].out_edges()) {
         worklist.push_back(edge.id);
       }
     }
@@ -497,7 +497,7 @@ TEST_F(CommandBufferCmdEmitterTest,
         continue;
       }
       visited[current] = true;
-      for (const auto& edge : defs[current].out_edges) {
+      for (const auto& edge : defs[current].out_edges()) {
         worklist.push_back(edge.id);
       }
     }
@@ -713,12 +713,10 @@ TEST_F(CommandBufferCmdEmitterTest,
     EXPECT_EQ(node_id["c"], 2);
     EXPECT_EQ(node_id["d"], 3);
 
-    EXPECT_EQ(
-        commands.execution_graph()->nodes_defs()[node_id["a"]].out_edges[0].id,
-        node_id["c"]);
-    EXPECT_EQ(
-        commands.execution_graph()->nodes_defs()[node_id["b"]].out_edges[0].id,
-        node_id["d"]);
+    EXPECT_EQ(commands.execution_graph()->out_edges(node_id["a"])[0].id,
+              node_id["c"]);
+    EXPECT_EQ(commands.execution_graph()->out_edges(node_id["b"])[0].id,
+              node_id["d"]);
   }
 }
 
@@ -761,12 +759,10 @@ TEST_F(CommandBufferCmdEmitterTest, ConcurrentRegionsExecutesOutOfOrder) {
   EXPECT_EQ(node_id["c"], 1);
   EXPECT_EQ(node_id["d"], 3);
 
-  EXPECT_EQ(
-      commands.execution_graph()->nodes_defs()[node_id["a"]].out_edges[0].id,
-      node_id["b"]);
-  EXPECT_EQ(
-      commands.execution_graph()->nodes_defs()[node_id["c"]].out_edges[0].id,
-      node_id["d"]);
+  EXPECT_EQ(commands.execution_graph()->out_edges(node_id["a"])[0].id,
+            node_id["b"]);
+  EXPECT_EQ(commands.execution_graph()->out_edges(node_id["c"])[0].id,
+            node_id["d"]);
 }
 
 TEST_F(CommandBufferCmdEmitterTest,
@@ -807,14 +803,14 @@ TEST_F(CommandBufferCmdEmitterTest,
   EXPECT_FALSE(commands.execution_graph()->is_sequential());
   auto node_id = NamesToNodeIds(commands);
   EXPECT_THAT(
-      commands.execution_graph()->nodes_defs()[node_id["a"]].out_edges,
+      commands.execution_graph()->out_edges(node_id["a"]),
       UnorderedElementsAre(HasEdgeTo(node_id["c"]), HasEdgeTo(node_id["d"])));
   EXPECT_THAT(
-      commands.execution_graph()->nodes_defs()[node_id["b"]].out_edges,
+      commands.execution_graph()->out_edges(node_id["b"]),
       UnorderedElementsAre(HasEdgeTo(node_id["c"]), HasEdgeTo(node_id["d"])));
-  EXPECT_THAT(commands.execution_graph()->nodes_defs()[node_id["c"]].out_edges,
+  EXPECT_THAT(commands.execution_graph()->out_edges(node_id["c"]),
               UnorderedElementsAre(HasEdgeTo(node_id["e"])));
-  EXPECT_THAT(commands.execution_graph()->nodes_defs()[node_id["d"]].out_edges,
+  EXPECT_THAT(commands.execution_graph()->out_edges(node_id["d"]),
               UnorderedElementsAre(HasEdgeTo(node_id["e"])));
 }
 
@@ -856,10 +852,10 @@ TEST_F(CommandBufferCmdEmitterTest,
   EXPECT_FALSE(commands.execution_graph()->is_sequential());
   auto node_id = NamesToNodeIds(commands);
   EXPECT_THAT(
-      commands.execution_graph()->nodes_defs()[node_id["b"]].out_edges,
+      commands.execution_graph()->out_edges(node_id["b"]),
       UnorderedElementsAre(HasEdgeTo(node_id["d"]), HasEdgeTo(node_id["e"])));
   EXPECT_THAT(
-      commands.execution_graph()->nodes_defs()[node_id["c"]].out_edges,
+      commands.execution_graph()->out_edges(node_id["c"]),
       UnorderedElementsAre(HasEdgeTo(node_id["d"]), HasEdgeTo(node_id["e"])));
 }
 
@@ -900,12 +896,9 @@ TEST_F(CommandBufferCmdEmitterTest, ConcurrentRegionsScheduleHasLaneAffinity) {
   EXPECT_EQ(node_id["e"], 2);
 
   // Nade e depends on a only and should be scheduled on the same lane as a.
-  EXPECT_EQ(
-      commands.execution_graph()->nodes_defs()[node_id["a"]].out_edges.size(),
-      1);
-  EXPECT_EQ(
-      commands.execution_graph()->nodes_defs()[node_id["a"]].out_edges[0].id,
-      node_id["e"]);
+  EXPECT_EQ(commands.execution_graph()->out_edges(node_id["a"]).size(), 1);
+  EXPECT_EQ(commands.execution_graph()->out_edges(node_id["a"])[0].id,
+            node_id["e"]);
 }
 
 TEST_F(CommandBufferCmdEmitterTest, ConvertsConditionalThunkToCommand) {
@@ -1168,10 +1161,12 @@ TEST_F(CommandBufferCmdEmitterTest, ConcurrentRegionsWithEmptyThunkAtStart) {
   EXPECT_EQ(node_id.count("real_kernel"), 1);
   EXPECT_EQ(node_id["real_kernel"], 0);
   ASSERT_TRUE(commands.execution_graph().has_value());
-  EXPECT_THAT(commands.execution_graph()->nodes_defs(),
-              ElementsAre(AllOf(
-                  Field(&ExecutionGraph::NodeDef::in_edges, IsEmpty()),
-                  Field(&ExecutionGraph::NodeDef::out_edges, IsEmpty()))));
+  EXPECT_THAT(
+      commands.execution_graph()->nodes_defs(),
+      ElementsAre(AllOf(
+          Property("in_edges", &ExecutionGraph::NodeDef::in_edges, IsEmpty()),
+          Property("out_edges", &ExecutionGraph::NodeDef::out_edges,
+                   IsEmpty()))));
 }
 
 TEST_F(CommandBufferCmdEmitterTest, ConcurrentRegionsNestedThunksMultiple) {
@@ -1212,9 +1207,8 @@ TEST_F(CommandBufferCmdEmitterTest, ConcurrentRegionsNestedThunksMultiple) {
 
   // "k3" (first command of successor seq_thunk_2) should depend on "k2"
   // (last command of predecessor seq_thunk_1).
-  EXPECT_THAT(
-      commands.execution_graph()->nodes_defs()[name_to_ids["k2"]].out_edges,
-      UnorderedElementsAre(HasEdgeTo(name_to_ids["k3"])));
+  EXPECT_THAT(commands.execution_graph()->out_edges(name_to_ids["k2"]),
+              UnorderedElementsAre(HasEdgeTo(name_to_ids["k3"])));
 }
 
 TEST_F(CommandBufferCmdEmitterTest,
@@ -1273,10 +1267,10 @@ TEST_F(CommandBufferCmdEmitterTest,
   ASSERT_NE(name_to_ids.find("real_e"), name_to_ids.end());
   ASSERT_NE(name_to_ids.find("real_f"), name_to_ids.end());
 
-  EXPECT_THAT(nodes[name_to_ids["real_a"]].out_edges,
+  EXPECT_THAT(nodes[name_to_ids["real_a"]].out_edges(),
               UnorderedElementsAre(HasEdgeTo(name_to_ids["real_e"]),
                                    HasEdgeTo(name_to_ids["real_f"])));
-  EXPECT_THAT(nodes[name_to_ids["real_b"]].out_edges,
+  EXPECT_THAT(nodes[name_to_ids["real_b"]].out_edges(),
               UnorderedElementsAre(HasEdgeTo(name_to_ids["real_e"]),
                                    HasEdgeTo(name_to_ids["real_f"])));
 }
@@ -1319,9 +1313,9 @@ TEST_F(CommandBufferCmdEmitterTest,
   // Since k1, k2, and k3 have no data conflicts, they are scheduled as:
   // Lane 0: k1 -> k3
   // Lane 1: k2
-  EXPECT_THAT(nodes[name_to_ids["k1"]].out_edges,
+  EXPECT_THAT(nodes[name_to_ids["k1"]].out_edges(),
               UnorderedElementsAre(HasEdgeTo(name_to_ids["k3"])));
-  EXPECT_THAT(nodes[name_to_ids["k2"]].out_edges, IsEmpty());
+  EXPECT_THAT(nodes[name_to_ids["k2"]].out_edges(), IsEmpty());
 }
 
 TEST_F(CommandBufferCmdEmitterTest, ConcurrentRegionsForwardDependencies) {
@@ -1365,12 +1359,12 @@ TEST_F(CommandBufferCmdEmitterTest, ConcurrentRegionsForwardDependencies) {
   // Since a, b, c, and d have no data conflicts, they are scheduled as:
   // Lane 0: a -> c
   // Lane 1: b -> d
-  EXPECT_THAT(nodes[name_to_ids["a"]].out_edges,
+  EXPECT_THAT(nodes[name_to_ids["a"]].out_edges(),
               UnorderedElementsAre(HasEdgeTo(name_to_ids["c"])));
-  EXPECT_THAT(nodes[name_to_ids["b"]].out_edges,
+  EXPECT_THAT(nodes[name_to_ids["b"]].out_edges(),
               UnorderedElementsAre(HasEdgeTo(name_to_ids["d"])));
-  EXPECT_THAT(nodes[name_to_ids["c"]].out_edges, IsEmpty());
-  EXPECT_THAT(nodes[name_to_ids["d"]].out_edges, IsEmpty());
+  EXPECT_THAT(nodes[name_to_ids["c"]].out_edges(), IsEmpty());
+  EXPECT_THAT(nodes[name_to_ids["d"]].out_edges(), IsEmpty());
 }
 
 class AsyncCommandBufferCmdEmitterTest : public CommandBufferCmdEmitterTest {
@@ -1413,7 +1407,7 @@ class AsyncCommandBufferCmdEmitterTest : public CommandBufferCmdEmitterTest {
       if (!reachable[i]) {
         continue;
       }
-      for (const auto& edge : graph->nodes_defs()[i].out_edges) {
+      for (const auto& edge : graph->nodes_defs()[i].out_edges()) {
         reachable[edge.id] = true;
       }
     }

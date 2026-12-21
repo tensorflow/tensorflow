@@ -161,7 +161,7 @@ class ThunkExecutor {
    private:
     struct Compare {
       bool operator()(NodeId a, NodeId b) const {
-        return nodes_defs[a].priority < nodes_defs[b].priority;
+        return nodes_defs[a].priority() < nodes_defs[b].priority();
       }
       absl::Span<const NodeDef> nodes_defs;
     };

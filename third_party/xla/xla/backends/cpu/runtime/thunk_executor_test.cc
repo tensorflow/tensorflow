@@ -400,9 +400,11 @@ TEST(ThunkExecutorTest, LifoReadyQueueTest) {
 }
 
 TEST(ThunkExecutorTest, PriorityReadyQueueTest) {
-  std::vector<ThunkExecutor::NodeDef> nodes_defs(16);
-  for (size_t i = 0; i < nodes_defs.size(); ++i) {
-    nodes_defs[i].priority = i;
+  std::vector<ThunkExecutor::NodeDef> nodes_defs;
+  nodes_defs.reserve(16);
+  for (size_t i = 0; i < 16; ++i) {
+    nodes_defs.push_back(ThunkExecutor::NodeDef(
+        /*id=*/i, /*in_edges=*/{}, /*out_edges=*/{}, /*priority=*/i));
   }
 
   ThunkExecutor::PriorityReadyQueue queue(nodes_defs, {});
@@ -976,9 +978,11 @@ static void BM_FifoReadyQueuePushPopHalf(benchmark::State& state) {
 }
 
 static void BM_PriorityReadyQueuePushPop(benchmark::State& state) {
-  std::vector<ThunkExecutor::NodeDef> nodes_defs(16);
-  for (size_t i = 0; i < nodes_defs.size(); ++i) {
-    nodes_defs[i].priority = i;
+  std::vector<ThunkExecutor::NodeDef> nodes_defs;
+  nodes_defs.reserve(16);
+  for (size_t i = 0; i < 16; ++i) {
+    nodes_defs.push_back(ThunkExecutor::NodeDef(
+        /*id=*/i, /*in_edges=*/{}, /*out_edges=*/{}, /*priority=*/i));
   }
 
   std::default_random_engine rng;
@@ -998,9 +1002,11 @@ static void BM_PriorityReadyQueuePushPop(benchmark::State& state) {
 }
 
 static void BM_PriorityReadyQueuePushPopHalf(benchmark::State& state) {
-  std::vector<ThunkExecutor::NodeDef> nodes_defs(16);
-  for (size_t i = 0; i < nodes_defs.size(); ++i) {
-    nodes_defs[i].priority = i;
+  std::vector<ThunkExecutor::NodeDef> nodes_defs;
+  nodes_defs.reserve(16);
+  for (size_t i = 0; i < 16; ++i) {
+    nodes_defs.push_back(ThunkExecutor::NodeDef(
+        /*id=*/i, /*in_edges=*/{}, /*out_edges=*/{}, /*priority=*/i));
   }
 
   std::default_random_engine rng;

@@ -145,7 +145,7 @@ ExecutionGraph::ExecutionGraph(NodesEdges nodes_in_edges,
   // Identify source and sink nodes in the execution graph.
   for (NodeId i = 0; i < nodes_defs_.size(); ++i) {
     // Mark nodes with empty in-edges as source nodes.
-    if (nodes_defs_[i].in_edges.empty()) {
+    if (nodes_defs_[i].in_edges().empty()) {
       source_.push_back(i);
     }
 
@@ -159,7 +159,7 @@ ExecutionGraph::ExecutionGraph(NodesEdges nodes_in_edges,
   // completion of the previous node.
   for (NodeId i = 1; i < nodes_defs_.size() && is_sequential_; ++i) {
     is_sequential_ &=
-        absl::c_any_of(nodes_defs_[i].in_edges, [i](const NodeEdge& edge) {
+        absl::c_any_of(nodes_defs_[i].in_edges(), [i](const NodeEdge& edge) {
           return edge.id == i - 1 && edge.kind == kExecution;
         });
   }
@@ -302,14 +302,13 @@ ExecutionGraph::CreateNodeDefs(std::vector<NodeDefBuilder> builders) {
     auto inserted_out_edges = nodes_out_edges.insert(
         nodes_out_edges.end(), b.out_edges.begin(), b.out_edges.end());
 
-    nodes_defs.push_back(NodeDef{
+    nodes_defs.emplace_back(
         b.id,
         num_in_edges ? absl::MakeConstSpan(&*inserted_in_edges, num_in_edges)
                      : absl::Span<const NodeEdge>(),
         num_out_edges ? absl::MakeConstSpan(&*inserted_out_edges, num_out_edges)
                       : absl::Span<const NodeEdge>(),
-        b.priority,
-    });
+        b.priority);
   }
 
   return std::make_tuple(std::move(nodes_in_edges), std::move(nodes_out_edges),
@@ -404,8 +403,8 @@ std::string ExecutionGraph::ToString() const {
   for (NodeId i = 0; i < nodes_defs_.size(); ++i) {
     const NodeDef& def = nodes_defs_[i];
     absl::StrAppendFormat(&out, "node %d (priority=%d): in=[%s] out=[%s]\n", i,
-                          def.priority, edges_to_string(def.in_edges),
-                          edges_to_string(def.out_edges));
+                          def.priority(), edges_to_string(def.in_edges()),
+                          edges_to_string(def.out_edges()));
   }
 
   return out;
