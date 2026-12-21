@@ -17,12 +17,13 @@ limitations under the License.
 #include <string>
 
 #include "absl/status/status.h"
+#include "pybind11/attr.h"
 #include "pybind11/pybind11.h"
 #include "tensorflow/core/util/events_writer.h"
 
 namespace py = pybind11;
 
-PYBIND11_MODULE(_pywrap_events_writer, m) {
+PYBIND11_MODULE(_pywrap_events_writer, m, pybind11::mod_gil_not_used()) {
   py::class_<absl::Status>(m, "Status", py::module_local())
       .def("ok", &absl::Status::ok)
       .def("message", [](const absl::Status& s) {
@@ -50,3 +51,4 @@ PYBIND11_MODULE(_pywrap_events_writer, m) {
                  obj.attr("SerializeToString")().cast<std::string>());
            });
 }
+
