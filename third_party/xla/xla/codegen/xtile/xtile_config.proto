@@ -56,8 +56,9 @@ message TilingConfig {
   // Explicit tile sizes anchored at a specific instruction in the fusion.
   message Anchor {
     // Instruction selector within the fusion computation:
-    // "root[@i]", "param.<k>", "<opcode>[.<k>]", or "%<name>".
-    // `@i` is the index of the tuple. E.g. "root@1" is a second output.
+    // "root[@i]", "param.<n>[@i]", "<opcode>[.<k>][@i]", or "%<name>[@i]".
+    // `@i` is the tuple output index (e.g. "root@1" is the second output).
+    // See ResolveAnchorRef in anchor_ref.h for the exact contract.
     string instruction = 1;
 
     // Output tile sizes in shape order.
