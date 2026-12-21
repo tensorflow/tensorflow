@@ -4625,6 +4625,11 @@ def TFL_QuantizeOp: TFL_Op<"quantize", [
 
 def TFL_DensifyOp: TFL_Op<"densify", [
     Pure,
+    PredOpTrait<"input and output must have same shape",
+      CPred<"llvm::cast<ShapedType>($_op.getOperand(0).getType()).hasRank() == "
+            "llvm::cast<ShapedType>($_op.getResult(0).getType()).hasRank() && "
+            "llvm::cast<ShapedType>($_op.getOperand(0).getType()).getShape() == "
+            "llvm::cast<ShapedType>($_op.getResult(0).getType()).getShape()">>,
     PredOpTrait<"input and output must have same element type",
       TFL_TCresVTEtIsSameAsOp<0, 0>>]> {
   let summary = "Densify operator";

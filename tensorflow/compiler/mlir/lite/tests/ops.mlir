@@ -2902,6 +2902,39 @@ func.func @testDensify(%arg0: tensor<? x f32>) -> tensor<? x f32> {
 
 // -----
 
+// CHECK-LABEL: testDensifyUnranked
+func.func @testDensifyUnranked(%arg0: tensor<*xf32>) -> tensor<*xf32> {
+  // CHECK: "tfl.densify"(%arg0) : (tensor<*xf32>) -> tensor<*xf32>
+  %0 = "tfl.densify"(%arg0): (tensor<*xf32>) -> tensor<*xf32>
+  func.return %0 : tensor<*xf32>
+}
+
+// -----
+
+func.func @testDensifyShapeMismatch(%arg0: tensor<2xf32>) -> tensor<4xf32> {
+  // expected-error @+1 {{'tfl.densify' op failed to verify that input and output must have same shape}}
+  %0 = "tfl.densify"(%arg0): (tensor<2xf32>) -> tensor<4xf32>
+  func.return %0 : tensor<4xf32>
+}
+
+// -----
+
+func.func @testDensifyStaticToDynamicShape(%arg0: tensor<2xf32>) -> tensor<?xf32> {
+  // expected-error @+1 {{'tfl.densify' op failed to verify that input and output must have same shape}}
+  %0 = "tfl.densify"(%arg0): (tensor<2xf32>) -> tensor<?xf32>
+  func.return %0 : tensor<?xf32>
+}
+
+// -----
+
+func.func @testDensifyStaticToUnrankedShape(%arg0: tensor<2xf32>) -> tensor<*xf32> {
+  // expected-error @+1 {{'tfl.densify' op failed to verify that input and output must have same shape}}
+  %0 = "tfl.densify"(%arg0): (tensor<2xf32>) -> tensor<*xf32>
+  func.return %0 : tensor<*xf32>
+}
+
+// -----
+
 func.func @WhileOp_cond(%arg0: tensor<*xi32>, %arg1: tensor<*xf32>) -> tensor<i1> {
   %cst = arith.constant dense<0> : tensor<i32> loc("Const")
   %0 = "tfl.greater"(%arg0, %cst) : (tensor<*xi32>, tensor<i32>) -> tensor<i1>
