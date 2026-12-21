@@ -2522,6 +2522,13 @@ CommonPjRtClient::CreateAliasBuffer(const Shape& shape,
         xla::CommonPjRtBuffer::ScopedHold hold =
             common_buffer->GetBufferWithHold(
                 xla::CommonPjRtBuffer::ScopedHold::kDonation);
+        if (!hold.ok()) {
+          absl::Status status = hold.status();
+          definition_event_promise.SetError(status);
+          PjRtFulfillAliasRawBufferCallbackInterface::FulfillError(
+              std::move(buffer_promise), status);
+          return status;
+        }
         auto device_event_or = hold.buffer()->GetDefinitionEvent(memory_space);
         if (!device_event_or.ok()) {
           auto status = device_event_or.status();
@@ -2663,6 +2670,13 @@ CommonPjRtClient::BufferFromHostBuffer(
   ABSL_ASSIGN_OR_RETURN(
       std::tie(definition_event_promise, definition_event),
       CreateLinkedEventPromise(memory_space, "BufferFromHostBuffer"));
+  absl::StatusOr<std::unique_ptr<PjRtBuffer>> output_buffer =
+      DefineBuffer(shared_device_shape, memory_space, raw_buffer,
+                   {std::move(definition_event)});
+  if (!output_buffer.ok()) {
+    definition_event_promise.SetError(output_buffer.status());
+    return output_buffer.status();
+  }
   auto events = hold.buffer()->GetAsyncValueDefinitionAndUsageDeviceEvents();
   hold.ConfirmDonation();
 
@@ -2682,10 +2696,7 @@ CommonPjRtClient::BufferFromHostBuffer(
           definition_event_promise.SetError(definition_event.status());
         }
       });
-  ABSL_ASSIGN_OR_RETURN(std::unique_ptr<PjRtBuffer> output_buffer,
-                   DefineBuffer(shared_device_shape, memory_space, raw_buffer,
-                                {std::move(definition_event)}));
-  return output_buffer;
+  return *std::move(output_buffer);
 }
 
 absl::StatusOr<int64_t> CommonPjRtClient::GetOnDeviceBytesCount(
@@ -6842,15 +6853,16 @@ CommonPjRtBufferImpl::DirectCopyToMemorySpace(PjRtBuffer* donated_dst) {
     PjRtRawBufferRef raw_buffer = hold.buffer()->raw_buffer();
     PjRtDeviceEventRefVector definition_events =
         hold.buffer()->GetAsyncValueDefinitionAndUsageDeviceEvents();
-    hold.ConfirmDonation();
-
     absl::InlinedVector<PjRtDeviceEventRef, 2> inlined_events;
     ConsumeEvents(std::move(definition_events), [&](PjRtDeviceEventRef&& ev) {
       inlined_events.push_back(std::move(ev));
     });
-    return client()->DefineBuffer(on_device_shape_, dst_memory_space,
-                                  std::move(raw_buffer),
-                                  std::move(inlined_events));
+    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<PjRtBuffer> dst_buffer,
+                     client()->DefineBuffer(on_device_shape_, dst_memory_space,
+                                            std::move(raw_buffer),
+                                            std::move(inlined_events)));
+    hold.ConfirmDonation();
+    return dst_buffer;
   }
 
   ABSL_ASSIGN_OR_RETURN(CommonPjRtClient::CopySource src, CreateCopySource());
@@ -7261,15 +7273,35 @@ CommonPjRtBufferImpl::AcquireExternalReference() {
     return absl::UnimplementedError(
         "AcquireExternalReference is not supported for swap memory space.");
   }
-  ScopedHold hold = GetBufferWithHold(ScopedHold::kExternalReference);
+  // Snapshot `raw_buffer` and `definition_events` under `mu_` because
+  // `ReleaseBuffer()` does not wait for `kExternalReference` holds.
+  ScopedHold hold(this, ScopedHold::kExternalReference);
+  PjRtRawBufferRef raw_buffer;
+  absl::InlinedVector<PjRtDeviceEventRef, 2> definition_events;
+  {
+    absl::MutexLock lock(mu_);
+
+    WaitForOutstandingDonationHold();
+    AcquireHoldLocked(&hold);
+    if (hold.ok()) {
+      raw_buffer = hold.buffer()->raw_buffer();
+      absl::Span<const PjRtDeviceEventRef> events =
+          hold.buffer()->definition_events();
+      definition_events.assign(events.begin(), events.end());
+    }
+  }
   ABSL_RETURN_IF_ERROR(hold.status());
 
   class ScopedHoldAsExternalReference : public ExternalReference {
    public:
-    explicit ScopedHoldAsExternalReference(ScopedHold hold,
-                                           PjRtRawBufferRef raw_buffer)
+    ScopedHoldAsExternalReference(
+        ScopedHold hold, PjRtRawBufferRef raw_buffer,
+        absl::InlinedVector<PjRtDeviceEventRef, 2> definition_events,
+        PjRtMemorySpace* memory_space)
         : external_reference_(std::move(hold)),
-          raw_buffer_(std::move(raw_buffer)) {
+          raw_buffer_(std::move(raw_buffer)),
+          definition_events_(std::move(definition_events)),
+          memory_space_(memory_space) {
       CHECK(external_reference_.type() == ScopedHold::kExternalReference);
       if (!raw_buffer_) {
         data_ptr_ = nullptr;
@@ -7279,8 +7311,16 @@ CommonPjRtBufferImpl::AcquireExternalReference() {
     }
 
     absl::Status WaitUntilBufferReadyOnStream(std::intptr_t stream) override {
-      return external_reference_.buffer()->WaitUntilBufferReadyOnStream(
-          raw_buffer_->memory_space(), stream);
+      auto* client =
+          absl::down_cast<CommonPjRtClient*>(memory_space_->client());
+      for (const PjRtDeviceEventRef& event : definition_events_) {
+        if (!event) {
+          continue;
+        }
+        ABSL_RETURN_IF_ERROR(client->raw_client()->WaitOnStream(
+            memory_space_->devices()[0]->local_device_id(), event, stream));
+      }
+      return absl::OkStatus();
     }
 
     ~ScopedHoldAsExternalReference() override = default;
@@ -7288,12 +7328,14 @@ CommonPjRtBufferImpl::AcquireExternalReference() {
    private:
     ScopedHold external_reference_;
     PjRtRawBufferRef raw_buffer_;
+    absl::InlinedVector<PjRtDeviceEventRef, 2> definition_events_;
+    PjRtMemorySpace* memory_space_;
   };
 
-  auto raw_buffer = hold.buffer()->raw_buffer();
   return std::unique_ptr<ExternalReference>(
-      std::make_unique<ScopedHoldAsExternalReference>(std::move(hold),
-                                                      std::move(raw_buffer)));
+      std::make_unique<ScopedHoldAsExternalReference>(
+          std::move(hold), std::move(raw_buffer), std::move(definition_events),
+          memory_space_));
 }
 
 Future<> CommonPjRtBufferImpl::CopyRawToHost(void* dst, int64_t offset,

@@ -1825,5 +1825,111 @@ TEST(ToAsyncExecutableForTypeTest, MatchTransfersOwnership) {
   }
 }
 
+TEST(CommonPjRtClientTest, CreateAliasBufferFulfillRejectsDeletedBuffer) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetXlaPjrtCpuClient(CpuClientOptions{}));
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * memory_space,
+      client->addressable_devices()[0]->default_memory_space());
+  Literal literal = LiteralUtil::CreateR1<int32_t>({1, 2, 3, 4});
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> buffer,
+                       client->BufferFromHostLiteral(literal, memory_space));
+  ASSERT_OK_AND_ASSIGN(
+      (auto [alias, fulfill]),
+      client->CreateAliasBuffer(buffer->on_device_shape(), memory_space));
+  buffer->Delete();
+
+  EXPECT_THAT(std::move(fulfill)(buffer.get()),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(alias->GetReadyFuture().Await(),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST(CommonPjRtClientTest,
+     CreateAliasBufferFulfillRejectsBufferWithExternalReference) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetXlaPjrtCpuClient(CpuClientOptions{}));
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * memory_space,
+      client->addressable_devices()[0]->default_memory_space());
+  Literal literal = LiteralUtil::CreateR1<int32_t>({1, 2, 3, 4});
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> buffer,
+                       client->BufferFromHostLiteral(literal, memory_space));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer::ExternalReference> ext_ref,
+                       buffer->AcquireExternalReference());
+  ASSERT_OK_AND_ASSIGN(
+      (auto [alias, fulfill]),
+      client->CreateAliasBuffer(buffer->on_device_shape(), memory_space));
+
+  EXPECT_THAT(std::move(fulfill)(buffer.get()),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(alias->GetReadyFuture().Await(),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_FALSE(buffer->IsDeleted());
+}
+
+TEST(CommonPjRtClientTest,
+     ExternalReferenceWaitUntilBufferReadyOnStreamAfterDelete) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetXlaPjrtCpuClient(CpuClientOptions{}));
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * memory_space,
+      client->addressable_devices()[0]->default_memory_space());
+  Literal literal = LiteralUtil::CreateR1<int32_t>({1, 2, 3, 4});
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> buffer,
+                       client->BufferFromHostLiteral(literal, memory_space));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer::ExternalReference> ext_ref,
+                       buffer->AcquireExternalReference());
+  buffer->Delete();
+
+  // CPU returns UNIMPLEMENTED from WaitOnStream once the snapshotted definition
+  // event is reached, without dereferencing the deleted tracked buffer.
+  EXPECT_THAT(ext_ref->WaitUntilBufferReadyOnStream(/*stream=*/0),
+              StatusIs(absl::StatusCode::kUnimplemented));
+}
+
+TEST(CommonPjRtClientTest,
+     ExternalReferenceWaitUntilBufferReadyOnStreamSkipsEmptyEvent) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetXlaPjrtCpuClient(CpuClientOptions{}));
+  auto* common_client = absl::down_cast<CommonPjRtClient*>(client.get());
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * memory_space,
+      client->addressable_devices()[0]->default_memory_space());
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> buffer,
+      common_client->DefineBuffer(
+          std::make_shared<const Shape>(ShapeUtil::MakeShape(S32, {4})),
+          memory_space, /*raw_buffer=*/{}, {PjRtDeviceEventRef()}));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer::ExternalReference> ext_ref,
+                       buffer->AcquireExternalReference());
+
+  EXPECT_OK(ext_ref->WaitUntilBufferReadyOnStream(/*stream=*/0));
+}
+
+TEST(CommonPjRtClientTest,
+     ExternalReferenceWaitUntilBufferReadyOnStreamWithoutRawBuffer) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetXlaPjrtCpuClient(CpuClientOptions{}));
+  auto* common_client = absl::down_cast<CommonPjRtClient*>(client.get());
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * memory_space,
+      client->addressable_devices()[0]->default_memory_space());
+  ASSERT_OK_AND_ASSIGN(PjRtDeviceEventRef event,
+                       common_client->CreateDeviceEvent(
+                           memory_space, Future<>(absl::OkStatus())));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> buffer,
+      common_client->DefineBuffer(
+          std::make_shared<const Shape>(ShapeUtil::MakeShape(S32, {4})),
+          memory_space, /*raw_buffer=*/{}, {std::move(event)}));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer::ExternalReference> ext_ref,
+                       buffer->AcquireExternalReference());
+
+  EXPECT_EQ(ext_ref->OpaqueDeviceMemoryDataPointer(), nullptr);
+  EXPECT_THAT(ext_ref->WaitUntilBufferReadyOnStream(/*stream=*/0),
+              StatusIs(absl::StatusCode::kUnimplemented));
+}
+
 }  // namespace
 }  // namespace xla

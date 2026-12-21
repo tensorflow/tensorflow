@@ -43,6 +43,7 @@ limitations under the License.
 
 namespace xla {
 
+class CommonPjRtBufferImpl;
 class CommonPjRtClient;
 
 class AbstractTrackedDeviceBuffer {
@@ -269,6 +270,7 @@ class CommonPjRtBuffer : public PjRtBuffer {
 
    private:
     friend class CommonPjRtBuffer;
+    friend class CommonPjRtBufferImpl;
 
     // Acquires the unique ownership of the buffer. Called by parent_ to
     // initialize the donation hold.
