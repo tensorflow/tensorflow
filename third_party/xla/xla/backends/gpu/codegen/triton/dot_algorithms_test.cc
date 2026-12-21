@@ -2198,5 +2198,149 @@ INSTANTIATE_TEST_SUITE_P(
             Values(Backend::kTriton, Backend::kBlas)),
     AlgorithmAndBackendTestParamToString);
 
+TEST_F(TritonAlgorithmTest, Tf32PrecisionForExactOperands) {
+  if (!GpuComputeComp().IsCuda() ||
+      !GetCudaComputeCapability().IsAtLeast(8, 0)) {
+    GTEST_SKIP() << "TF32 Triton precision test requires CUDA >= 8.0.";
+  }
+
+  constexpr int kM = 128;
+  constexpr int kK = 16;
+  constexpr int kN = 128;
+  // Both-exact operands incur only f32 accumulation rounding (no TF32 input
+  // truncation loss); mixed f32 x exact rounds only one operand via RNA
+  // (worst-case ~2^-11 + 16 * 2^-23 ~= 4.90e-4, vs. ~9.78e-4 if truncated).
+  constexpr double kExactOperandMaxRelError = 1e-5;
+  constexpr double kMixedOperandMaxRelError = 5e-4;
+  constexpr absl::string_view kNoRoundingPtxPattern = R"(
+CHECK: .visible .entry
+CHECK-NOT: cvt.rna.tf32.f32
+)";
+  constexpr absl::string_view kRoundingPtxPattern = R"(
+CHECK: cvt.rna.tf32.f32
+)";
+
+  struct Case {
+    absl::string_view name;
+    absl::string_view lhs_hlo_type;
+    absl::string_view rhs_hlo_type;
+    PrimitiveType lhs_type;
+    PrimitiveType rhs_type;
+    double max_rel_error;
+    bool expect_tf32_rounding;
+  };
+  const std::vector<Case> cases = {
+      {"bf16_x_bf16", "bf16", "bf16", BF16, BF16, kExactOperandMaxRelError,
+       false},
+      {"f16_x_f16", "f16", "f16", F16, F16, kExactOperandMaxRelError, false},
+      {"s8_x_s8", "s8", "s8", S8, S8, kExactOperandMaxRelError, false},
+      {"pred_x_bf16", "pred", "bf16", PRED, BF16, kExactOperandMaxRelError,
+       false},
+      {"f32_x_bf16", "f32", "bf16", F32, BF16, kMixedOperandMaxRelError, true},
+      {"f32_x_s8", "f32", "s8", F32, S8, kMixedOperandMaxRelError, true},
+  };
+
+  auto make_positive_literal = [](int rows, int cols, PrimitiveType type,
+                                  int seed) -> absl::StatusOr<Literal> {
+    if (type == PRED) {
+      Array2D<bool> arr(rows, cols);
+      for (int r = 0; r < rows; ++r) {
+        for (int c = 0; c < cols; ++c) {
+          arr(r, c) = ((r + c + seed) % 2) == 0;
+        }
+      }
+      return LiteralUtil::CreateR2FromArray2D(arr);
+    }
+    if (type == S8) {
+      Array2D<int8_t> arr(rows, cols);
+      for (int r = 0; r < rows; ++r) {
+        for (int c = 0; c < cols; ++c) {
+          arr(r, c) = static_cast<int8_t>(1 + ((r * 7 + c * 13 + seed) % 100));
+        }
+      }
+      return LiteralUtil::CreateR2FromArray2D(arr);
+    }
+    Array2D<float> arr(rows, cols);
+    arr.FillRandom(0.5f, 1.5f, seed);
+    for (int r = 0; r < rows; ++r) {
+      for (int c = 0; c < cols; ++c) {
+        arr(r, c) = std::abs(arr(r, c)) + 0.5f;
+      }
+    }
+    Literal lit = LiteralUtil::CreateR2FromArray2D(arr);
+    if (type != F32) {
+      return lit.Convert(type);
+    }
+    return lit;
+  };
+
+  using ::testing::Each;
+  for (const Case& tc : cases) {
+    SCOPED_TRACE(tc.name);
+    std::string lhs_def =
+        tc.lhs_type == F32
+            ? ""
+            : absl::StrFormat("  lhs = f32[%d,%d] convert(p0)\n", kM, kK);
+    std::string rhs_def =
+        tc.rhs_type == F32
+            ? ""
+            : absl::StrFormat("  rhs = f32[%d,%d] convert(p1)\n", kK, kN);
+    std::string hlo_text = absl::StrFormat(
+        R"(HloModule tf32_exact_%s
+ENTRY main {
+  p0 = %s[%d,%d] parameter(0)
+  p1 = %s[%d,%d] parameter(1)
+%s%s  ROOT dot = f32[%d,%d] dot(%s, %s),
+    lhs_contracting_dims={1}, rhs_contracting_dims={0},
+    algorithm=dot_tf32_tf32_f32
+}
+)",
+        tc.name, tc.lhs_hlo_type, kM, kK, tc.rhs_hlo_type, kK, kN, lhs_def,
+        rhs_def, kM, kN, tc.lhs_type == F32 ? "p0" : "lhs",
+        tc.rhs_type == F32 ? "p1" : "rhs");
+
+    HloModuleConfig config = GetModuleConfigForTest();
+    DebugOptions debug_options = config.debug_options();
+    debug_options.set_xla_gpu_enable_triton_gemm(true);
+    debug_options.set_xla_gpu_cublas_fallback(false);
+    config.set_debug_options(debug_options);
+
+    ASSERT_OK_AND_ASSIGN(auto module_and_executable,
+                         GetOptimizedModuleForExecutable(hlo_text, config));
+    ASSERT_OK_AND_ASSIGN(
+        bool is_triton,
+        RunFileCheck(module_and_executable.first->ToString(),
+                     "CHECK: {{__triton_gemm|__triton_nested_gemm_fusion}}"));
+    ASSERT_TRUE(is_triton) << module_and_executable.first->ToString();
+
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> ptx_module,
+                         ParseAndReturnVerifiedModule(hlo_text, config));
+    CompileAndOptionallyVerifyPtx(
+        std::move(ptx_module),
+        tc.expect_tf32_rounding ? kRoundingPtxPattern : kNoRoundingPtxPattern);
+
+    ASSERT_OK_AND_ASSIGN(Literal x,
+                         make_positive_literal(kM, kK, tc.lhs_type, 42));
+    ASSERT_OK_AND_ASSIGN(Literal y,
+                         make_positive_literal(kK, kN, tc.rhs_type, 43));
+    ASSERT_OK_AND_ASSIGN(Literal x64, x.Convert(F64));
+    ASSERT_OK_AND_ASSIGN(Literal y64, y.Convert(F64));
+    std::vector<double> ref(kM * kN, 0.0);
+    for (int m = 0; m < kM; ++m) {
+      for (int n = 0; n < kN; ++n) {
+        for (int k = 0; k < kK; ++k) {
+          ref[m * kN + n] += x64.Get<double>({m, k}) * y64.Get<double>({k, n});
+        }
+      }
+    }
+
+    ASSERT_OK_AND_ASSIGN(Literal result,
+                         test_runner().ExecuteWithExecutable(
+                             module_and_executable.second.get(), {&x, &y}));
+    EXPECT_THAT(llvm::zip(result.data<float>(), ref),
+                Each(RelativeDifferenceIsWithin(tc.max_rel_error)));
+  }
+}
+
 }  // namespace
 }  // namespace xla::gpu
