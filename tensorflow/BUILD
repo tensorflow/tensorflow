@@ -259,16 +259,17 @@ config_setting(
     visibility = ["//visibility:public"],
 )
 
+# The public :android group forwards to these settings in cross-package selects.
 config_setting(
     name = "android_platform",
     constraint_values = ["@platforms//os:android"],
-    visibility = ["//visibility:private"],
+    visibility = ["//visibility:public"],
 )
 
 config_setting(
     name = "android_legacy_crosstool",
     values = {"crosstool_top": "//external:android/crosstool"},
-    visibility = ["//visibility:private"],
+    visibility = ["//visibility:public"],
 )
 
 # Keep matching Android builds that still specify only the legacy toolchain.
