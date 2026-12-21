@@ -98,6 +98,18 @@ bool HasIndexWiseVariadic(const HloFusionAdaptor& fusion) {
                         });
 }
 
+bool IsTiledDimension(TilingSpace::DimensionSemantics type) {
+  switch (type) {
+    case TilingSpace::DimensionSemantics::kParallel:
+    case TilingSpace::DimensionSemantics::kSequential:
+      return true;
+    case TilingSpace::DimensionSemantics::kReplica:
+    case TilingSpace::DimensionSemantics::kWindowIndex:
+      return false;
+  }
+  LOG(FATAL) << "Unexpected DimensionSemantics: " << static_cast<int>(type);
+}
+
 // Returns true if a valid tiling has to cover the full size of `dim` with one
 // tile.
 bool RequiresFullDimensionTile(const TilingSpace::DimensionInfo& dim) {
@@ -191,6 +203,8 @@ std::string TilingSpace::DimensionInfo::ToString() const {
     type_str = "parallel";
   } else if (type == DimensionSemantics::kReplica) {
     type_str = "replica";
+  } else if (type == DimensionSemantics::kWindowIndex) {
+    type_str = "window";
   }
   ss << id << " type: " << type_str << " size: " << dimension_size;
   if (tile_size.has_value()) {
@@ -228,19 +242,6 @@ void TilingSpace::AppendRTVar(
       index_vector_slice,
   });
   hlo_to_rt_var_[std::make_pair(hlo, operand_id)].push_back(&rt_vars_.back());
-}
-
-void TilingSpace::AppendMultiTileVar(const HloInstruction* hlo,
-                                     int64_t var_position,
-                                     int64_t upper_bound) {
-  multi_tile_vars_.push_back(MultiTileVarInfo{
-      static_cast<int64_t>(multi_tile_vars_.size()),
-      Interval{0, upper_bound},
-      hlo,
-      var_position,
-  });
-  hlo_to_multi_tile_var_[std::make_pair(hlo, var_position)] =
-      &multi_tile_vars_.back();
 }
 
 absl::Status TilingSpace::ProcessInstruction(const HloInstruction& hlo) {
@@ -522,10 +523,12 @@ void TilingSpace::ProcessDynamicIndex(const HloInstruction& hlo) {
 
 void TilingSpace::ProcessReduceWindow(const HloInstruction& hlo) {
   const auto* reduce_window = Cast<HloReduceWindowInstruction>(&hlo);
+  const int64_t output_rank = GetFirstShape(reduce_window).dimensions().size();
   for (const auto& [dim, window_dim] :
        llvm::enumerate(reduce_window->window().dimensions())) {
     if (window_dim.size() > 1) {
-      AppendMultiTileVar(&hlo, dim, window_dim.size() - 1);
+      AppendDimension(&hlo, output_rank + dim, window_dim.size(),
+                      DimensionSemantics::kWindowIndex);
     }
   }
 }
@@ -602,13 +605,6 @@ std::string TilingSpace::ToString() const {
          << " hlo: " << HloPtrToString(rt_var.hlo) << "\n";
     }
   }
-  if (!multi_tile_vars_.empty()) {
-    ss << "Multi-tile variables:\n";
-    for (const auto& mt_var : multi_tile_vars_) {
-      ss << "mt_" << mt_var.id << " bounds: " << mt_var.bounds
-         << " hlo: " << HloPtrToString(mt_var.hlo) << "\n";
-    }
-  }
   ss << "Root tiles:\n";
   for (const auto& [index, tile] : llvm::enumerate(tiled_roots_)) {
     ss << index << " root tile: " << tile.ToString(/*print_variables=*/false)
@@ -656,16 +652,6 @@ absl::Span<const TilingSpace::RTVarInfo* const> TilingSpace::GetRTVarInfos(
   return it->second;
 }
 
-std::optional<const TilingSpace::MultiTileVarInfo*>
-TilingSpace::GetMultiTileVarInfo(const HloInstruction& hlo,
-                                 int64_t var_position) const {
-  auto it = hlo_to_multi_tile_var_.find(std::make_pair(&hlo, var_position));
-  if (it == hlo_to_multi_tile_var_.end()) {
-    return std::nullopt;
-  }
-  return it->second;
-}
-
 bool TilingSpace::HasPerOutputTiles(const HloInstructionAdaptor& hlo) const {
   return IsIndexWiseVariadic(hlo.instruction());
 }
@@ -682,13 +668,13 @@ llvm::SmallVector<int64_t, 4> TilingSpace::ExpandTileSizes(
   full_tile_sizes.reserve(dimensions_.size());
   size_t tile_size_index = 0;
   for (const DimensionInfo& dim : dimensions_) {
-    if (dim.type == DimensionSemantics::kReplica) {
+    if (!IsTiledDimension(dim.type)) {
       full_tile_sizes.push_back(1);
     } else {
       CHECK_LT(tile_size_index, tile_sizes.size())
           << "Too few tile sizes provided for TilingSpace: got "
           << tile_sizes.size() << " ([" << absl::StrJoin(tile_sizes, ", ")
-          << "]), expected one per non-replica dimension.\n"
+          << "]), expected one per tiled dimension.\n"
           << ToString();
       full_tile_sizes.push_back(tile_sizes[tile_size_index++]);
     }
@@ -696,7 +682,7 @@ llvm::SmallVector<int64_t, 4> TilingSpace::ExpandTileSizes(
   CHECK_EQ(tile_size_index, tile_sizes.size())
       << "Too many tile sizes provided for TilingSpace: got "
       << tile_sizes.size() << " ([" << absl::StrJoin(tile_sizes, ", ")
-      << "]), expected " << tile_size_index << " non-replica dimensions.\n"
+      << "]), expected " << tile_size_index << " tiled dimensions.\n"
       << ToString();
   return full_tile_sizes;
 }
@@ -904,16 +890,6 @@ std::unique_ptr<TilingSpace> TilingSpace::Clone(
     }
   }
 
-  cloned->multi_tile_vars_ = multi_tile_vars_;
-  cloned->hlo_to_multi_tile_var_.reserve(hlo_to_multi_tile_var_.size());
-  // Populating an unordered map from another unordered map is order-independent
-  // since keys are unique and elements are only accessed via direct lookups.
-  // NOLINTNEXTLINE
-  for (const auto& [key, mt_var_ptr] : hlo_to_multi_tile_var_) {
-    cloned->hlo_to_multi_tile_var_[key] =
-        &cloned->multi_tile_vars_[mt_var_ptr->id];
-  }
-
   cloned->tiled_roots_.reserve(tiled_roots_.size());
   for (const auto& root_tile : tiled_roots_) {
     if (!rebind) {
@@ -1010,12 +986,9 @@ void TilingSpace::InitSimplificationIndexing() {
     // initialize their bounds to [tile_size, tile_size] for completeness.
     range_vars_indexing_.push_back(IndexingMap::Variable{tile_size, tile_size});
   }
-  rt_vars_indexing_.reserve(rt_vars_.size() + multi_tile_vars_.size());
+  rt_vars_indexing_.reserve(rt_vars_.size());
   for (const RTVarInfo& rt_var : rt_vars_) {
     rt_vars_indexing_.push_back(IndexingMap::Variable{rt_var.bounds});
-  }
-  for (const MultiTileVarInfo& mt_var : multi_tile_vars_) {
-    rt_vars_indexing_.push_back(IndexingMap::Variable{mt_var.bounds});
   }
 }
 
@@ -1032,13 +1005,12 @@ TilingSpace::SimplificationResult TilingSpace::SimplifyExpressions(
   }
   CHECK_EQ(dimensions_.size(), dim_vars_indexing_.size());
   CHECK_EQ(dimensions_.size(), range_vars_indexing_.size());
-  CHECK_EQ(rt_vars_indexing_.size(), rt_vars_.size() + multi_tile_vars_.size());
+  CHECK_EQ(rt_vars_indexing_.size(), rt_vars_.size());
   // TODO(b/565301234): add constraints from tiling space? They don't seem to
   // be used in the current implementation.
-  SymbolicMap map = SymbolicMap::Get(
-      mlir_context(), dimensions_.size(),
-      dimensions_.size() + rt_vars_.size() + multi_tile_vars_.size(),
-      expressions);
+  SymbolicMap map =
+      SymbolicMap::Get(mlir_context(), dimensions_.size(),
+                       dimensions_.size() + rt_vars_.size(), expressions);
   IndexingMap indexing_map(
       map, dim_vars_indexing_, range_vars_indexing_, rt_vars_indexing_,
       absl::MakeConstSpan(constraints.data(), constraints.size()));
@@ -1148,7 +1120,7 @@ TilingSpace::GetCandidateTilings(
   }
   std::vector<llvm::SmallVector<int64_t, 4>> candidates = {{}};
   for (const DimensionInfo& dim : dimensions_) {
-    if (dim.type == DimensionSemantics::kReplica) {
+    if (!IsTiledDimension(dim.type)) {
       continue;
     }
     ABSL_ASSIGN_OR_RETURN(std::vector<int64_t> possible_tile_sizes,

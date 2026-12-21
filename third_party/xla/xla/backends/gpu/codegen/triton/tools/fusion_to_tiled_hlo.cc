@@ -78,11 +78,13 @@ absl::Status AssignTileSizesIfAvailable(
     std::optional<llvm::SmallVector<int64_t>> explicit_tile_sizes,
     std::unique_ptr<TilingSpace>& tiling_space) {
   if (explicit_tile_sizes.has_value()) {
-    if (explicit_tile_sizes->size() != tiling_space->num_dimensions()) {
+    const int64_t num_tiled_dims = tiling_space->num_parallel_dimensions() +
+                                   tiling_space->num_sequential_dimensions();
+    if (explicit_tile_sizes->size() != num_tiled_dims) {
       return absl::InvalidArgumentError(absl::StrCat(
           "Number of explicit tile sizes (", explicit_tile_sizes->size(),
-          ") does not match number of dimensions in TilingSpace (",
-          tiling_space->num_dimensions(), ")."));
+          ") does not match number of tiled dimensions in TilingSpace (",
+          num_tiled_dims, ")."));
     }
     return tiling_space->AssignTileSizes(*explicit_tile_sizes);
   }

@@ -97,9 +97,11 @@ int64_t EvaluateSymbolicCost(
   // The first `num_dims` are dimensions (we can default to 0 as they are not
   // used in tile size expressions).
   // The next `num_dims` are symbols representing the tile sizes.
+  llvm::SmallVector<int64_t, 4> expanded_tile_sizes =
+      space.ExpandTileSizes(candidate_tile_sizes);
   std::vector<int64_t> var_values(2 * num_dims, 0);
   for (int i = 0; i < num_dims; ++i) {
-    var_values[num_dims + i] = candidate_tile_sizes[i];
+    var_values[num_dims + i] = expanded_tile_sizes[i];
   }
 
   int64_t per_tile_cost = 0;
@@ -177,7 +179,7 @@ int64_t EvaluateSymbolicCost(
   int64_t num_output_tiles = 1;
   for (auto [index, dim] : llvm::enumerate(space.dimensions())) {
     if (dim.type == TilingSpace::DimensionSemantics::kParallel) {
-      int64_t val = candidate_tile_sizes[index];
+      int64_t val = expanded_tile_sizes[index];
       num_output_tiles *= CeilOfRatio(dim.dimension_size, val);
     }
   }

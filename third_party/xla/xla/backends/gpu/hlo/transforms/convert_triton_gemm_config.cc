@@ -237,17 +237,17 @@ absl::StatusOr<BlockLevelParameters> FindBlockLevelParameters(
   do {
     ABSL_ASSIGN_OR_RETURN(std::unique_ptr<TilingSpace> ts,
                      TilingSpace::Create(fusion_adaptor, mlir_context));
-    llvm::SmallVector<int64_t> tile_sizes(ts->num_dimensions(), 1);
+    llvm::SmallVector<int64_t> tile_sizes;
+    tile_sizes.reserve(ts->num_dimensions());
     for (const DimensionInfo& dim : ts->dimensions()) {
       if (dim.type == DimensionSemantics::kParallel) {
         if (dim.dim_position >= parallel_tile_sizes.size()) {
           return absl::InternalError(
               "Parallel dimension position out of bounds");
         }
-        tile_sizes[dim.id.value()] = parallel_tile_sizes[dim.dim_position];
-      } else if (dim.type == DimensionSemantics::kSequential &&
-                 dim.hlo == dot) {
-        tile_sizes[dim.id.value()] = config.block_k;
+        tile_sizes.push_back(parallel_tile_sizes[dim.dim_position]);
+      } else if (dim.type == DimensionSemantics::kSequential) {
+        tile_sizes.push_back(dim.hlo == dot ? config.block_k : 1);
       }
     }
     absl::Status assign_status = ts->AssignTileSizes(tile_sizes);

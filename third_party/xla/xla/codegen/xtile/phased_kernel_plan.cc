@@ -254,6 +254,11 @@ absl::StatusOr<TiledHloComputation> TilePeerSubgraph(
         << "peer-op subgraph rooted at " << root->name()
         << " has a replica dim; peer-op fusions should never contain the "
            "replica dim, which is deprecated";
+    if (dim.type == TilingSpace::DimensionSemantics::kWindowIndex) {
+      return absl::UnimplementedError(
+          absl::StrCat("peer-op subgraph rooted at ", root->name(),
+                       " has an unsupported window dim"));
+    }
     if (dim.type == TilingSpace::DimensionSemantics::kSequential &&
         dim.hlo->opcode() == HloOpcode::kReduce) {
       const auto* reduce = Cast<HloReduceInstruction>(dim.hlo);

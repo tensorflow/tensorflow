@@ -76,13 +76,12 @@ class TilingSpace;
 //
 // Expressions for offset, size, stride and upper bound are SymbolicExpr
 // functions over variables defined by TilingSpace. For a TilingSpace with
-// D = num_dimensions() (all parallel, sequential, and replica dimensions in
-// TilingSpace::dimensions() order), R = num_rt_vars(), and
-// M = num_multi_tile_vars(), the flat variable IDs are laid out as:
+// D = num_dimensions() (all parallel, sequential, replica, and window
+// dimensions in TilingSpace::dimensions() order) and R = num_rt_vars(), the
+// flat variable IDs are laid out as:
 //   - [0, D)                   dimensions: tile IDs (tid_0 .. tid_{D-1})
 //   - [D, 2*D)                 symbols:    tile sizes (ts_0 .. ts_{D-1})
 //   - [2*D, 2*D + R)           symbols:    runtime variables (rt_0 .. rt_{R-1})
-//   - [2*D + R, 2*D + R + M)   symbols:    multi-tile vars (mt_0 .. mt_{M-1})
 //
 // After TilingSpace::AssignTileSizes, tile-size symbols are replaced with
 // constants.
@@ -200,12 +199,11 @@ class OpTile {
   int64_t num_dim_tiles() const { return dim_tiles_.size(); }
   int64_t num_replica_ids() const { return replica_ids_.size(); }
 
-  // Returns the canonical ordered list of flat VariableIDs for direct
-  // multi-tile variables (`2*D + R + mt_id`) referenced by this tile (including
-  // `dim_tiles_`, `replica_ids_`, and `constraints_`) in `multi_tile_vars_`
-  // order.
-  llvm::SmallVector<VariableID> GetMultiTileVarIds() const;
-  bool is_multi_tile() const;
+  // Returns the canonical ordered list of flat VariableIDs for `kWindowIndex`
+  // dimensions (`dim.id.value()`) referenced by this tile (including
+  // `dim_tiles_`, `replica_ids_`, and `constraints_`) in `dimensions_` order.
+  llvm::SmallVector<VariableID> GetWindowDimIds() const;
+  bool HasWindowDims() const;
 
   // Returns the canonical ordered list of flat VariableIDs for index-tensor
   // RTVars (`2*D + rt_id`) referenced by `dim_tiles_` in `rt_vars_` order.

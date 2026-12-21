@@ -2043,8 +2043,8 @@ TEST_P(TileAnalysisTest, ReduceWindowKeepsProducersInRootRegion) {
   EXPECT_TRUE(tiled_computation.roots()[0]->hlo_regions().empty());
   EXPECT_THAT(RunFileCheck(tiled_computation.ToString(), R"(
     CHECK: Tiled HLO:
-    CHECK:   arg0.tile_0 = parameter(0)  offsets [tid_0 * 8 + mt_0 * 2 - 1, tid_1 * 8 + mt_1] sizes [4, 8] strides [2, 1] upper bounds [15, 11]
-    CHECK:   exp0.tile_0 = exponential(arg0.tile_0)  offsets [tid_0 * 8 + mt_0 * 2 - 1, tid_1 * 8 + mt_1] sizes [4, 8] strides [2, 1] upper bounds [15, 11]
+    CHECK:   arg0.tile_0 = parameter(0)  offsets [tid_0 * 8 + tid_2 * 2 - 1, tid_1 * 8 + tid_3] sizes [4, 8] strides [2, 1] upper bounds [15, 11]
+    CHECK:   exp0.tile_0 = exponential(arg0.tile_0)  offsets [tid_0 * 8 + tid_2 * 2 - 1, tid_1 * 8 + tid_3] sizes [4, 8] strides [2, 1] upper bounds [15, 11]
     CHECK:   c0.tile_0 = constant()  offsets [] sizes [] strides [] upper bounds []
     CHECK:   rw.tile_0 = reduce-window(exp0.tile_0, c0.tile_0)  offsets [tid_0 * 4, tid_1 * 8] sizes [4, 8] strides [1, 1] upper bounds [7, 11]
     CHECK-NOT: region #0
