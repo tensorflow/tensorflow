@@ -742,15 +742,22 @@ TEST(OpVersionTest, VersioningSelectTest) {
 
 TEST(OpVersionTest, VersioningSelectV2Test) {
   OpSignature fake_op_sig = {};
+  // The inputs are the condition, which is bool, x and y.
   fake_op_sig.op = BuiltinOperator_SELECT_V2;
   fake_op_sig.inputs = CreateOpSignatureTensorSpecs(
-      std::vector<TfLiteType>{kTfLiteUInt32, kTfLiteUInt32, kTfLiteUInt32}, 5);
+      std::vector<TfLiteType>{kTfLiteBool, kTfLiteUInt32, kTfLiteUInt32}, 5);
   fake_op_sig.outputs = CreateOpSignatureTensorSpecs(kTfLiteUInt32);
   EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 2);
   fake_op_sig = {};
   fake_op_sig.op = BuiltinOperator_SELECT_V2;
   fake_op_sig.inputs = CreateOpSignatureTensorSpecs(
-      std::vector<TfLiteType>{kTfLiteInt32, kTfLiteInt32, kTfLiteInt32}, 5);
+      std::vector<TfLiteType>{kTfLiteBool, kTfLiteInt32, kTfLiteInt32}, 5);
+  fake_op_sig.outputs = CreateOpSignatureTensorSpecs(kTfLiteInt32);
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 1);
+  // A signature without the value inputs gets version 1.
+  fake_op_sig = {};
+  fake_op_sig.op = BuiltinOperator_SELECT_V2;
+  fake_op_sig.inputs = CreateOpSignatureTensorSpecs(kTfLiteBool);
   EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 1);
 }
 
