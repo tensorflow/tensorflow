@@ -17,10 +17,14 @@ limitations under the License.
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
+#include <tuple>
 #include <utility>
+#include <variant>
 #include <vector>
 
+#include "absl/base/nullability.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/functional/function_ref.h"
@@ -42,12 +46,19 @@ limitations under the License.
 #include "xla/codegen/emitters/kernel_arguments.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_module.h"
+#include "xla/service/dump.h"
 #include "xla/status_macros.h"
+#include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/device_description.pb.h"
 #include "xla/tsl/concurrency/future.h"
+#include "xla/tsl/lib/strings/proto_serialization.h"
 #include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/file_system.h"
 #include "xla/tsl/platform/logging.h"
+#include "xla/tsl/platform/sha256.h"
 #include "xla/tsl/util/sorted_range.h"
+#include "xla/xla.pb.h"
 
 namespace xla::gpu {
 namespace {
@@ -77,6 +88,37 @@ absl::Status SetFileContent(absl::string_view path, absl::string_view content) {
   ABSL_RETURN_IF_ERROR(file->Close());
 
   return env->RenameFile(tmppath, std::string(path));
+}
+
+std::string ComputeFingerprint(
+    const HloComputation* fused_computation,
+    const emitters::KernelArguments& kernel_arguments,
+    absl::string_view discriminator) {
+  std::string fingerprint = emitters::GetComputationFingerprint(
+      fused_computation, kernel_arguments.args(), discriminator);
+  VLOG(4) << "Fingerprint: ";
+  XLA_VLOG_LINES(4, fingerprint);
+  return fingerprint;
+}
+
+tsl::Future<KernelReuseCache::Kernel> ToKernelFuture(
+    tsl::Future<KernelReuseCache::Entry> entry_future,
+    emitters::KernelArguments kernel_arguments) {
+  return std::move(entry_future)
+      .Map([kernel_arguments = std::move(kernel_arguments)](
+               const KernelReuseCache::Entry& entry) mutable {
+        return KernelReuseCache::Kernel{
+            GpuKernelSpec{
+                entry.kernel_name,
+                entry.launch_dimensions,
+                std::move(kernel_arguments),
+                entry.shmem_bytes,
+                entry.use_pdl,
+                entry.tma_metadata,
+            },
+            entry.binary,
+        };
+      });
 }
 }  // namespace
 
@@ -182,11 +224,9 @@ KernelReuseCache::GetWithStatus(
     const emitters::KernelArguments& kernel_arguments,
     absl::string_view discriminator,
     absl::FunctionRef<tsl::Future<KernelReuseCache::Entry>()> generator) {
-  std::string fingerprint = emitters::GetComputationFingerprint(
-      fused_computation, kernel_arguments.args(), discriminator);
-  VLOG(4) << "Fingerprint: ";
-  XLA_VLOG_LINES(4, fingerprint);
-  return GetWithStatus(std::move(fingerprint), kernel_arguments, generator);
+  return GetWithStatus(
+      ComputeFingerprint(fused_computation, kernel_arguments, discriminator),
+      kernel_arguments, generator);
 }
 
 std::pair<tsl::Future<KernelReuseCache::Kernel>, bool>
@@ -205,21 +245,139 @@ KernelReuseCache::GetWithStatus(
     it = cache_.insert({std::move(fingerprint), generator()}).first;
   }
 
-  return {it->second.Map(
-              [kernel_arguments](const KernelReuseCache::Entry& entry) mutable {
-                return KernelReuseCache::Kernel{
-                    GpuKernelSpec{
-                        entry.kernel_name,
-                        entry.launch_dimensions,
-                        std::move(kernel_arguments),
-                        entry.shmem_bytes,
-                        entry.use_pdl,
-                        entry.tma_metadata,
-                    },
-                    entry.binary,
-                };
-              }),
-          cached};
+  return {ToKernelFuture(it->second, kernel_arguments), cached};
+}
+
+SharedKernelCache::SharedKernelCache(int64_t max_entries)
+    : max_entries_(max_entries) {
+  CHECK_GT(max_entries_, 0);
+}
+
+namespace {
+
+bool CanUseSharedKernelCache(const HloModule& module) {
+  const DebugOptions& debug_options = module.config().debug_options();
+  // Disk cache requires per-module Load()/Export(), which SharedKernelCache
+  // does not support.
+  if (!debug_options.xla_gpu_kernel_cache_file().empty()) {
+    return false;
+  }
+  // PTX/LLVM file overrides match on module->name() and read mutable files from
+  // disk, so reusing kernels across modules would skip or leak overrides.
+  if (!debug_options.xla_gpu_ptx_file().empty() ||
+      !debug_options.xla_gpu_llvm_ir_file().empty()) {
+    return false;
+  }
+  // Shared cache hits skip MLIR/LLVM/PTX compilation and would omit those
+  // kernels from per-module dumps. `xla_gpu_dump_llvmir` is checked separately
+  // because it can dump to TEST_UNDECLARED_OUTPUTS_DIR without --xla_dump_to.
+  return !DumpingEnabledForHloModule(module) &&
+         !debug_options.xla_gpu_dump_llvmir();
+}
+
+}  // namespace
+
+std::optional<KernelCacheView> SharedKernelCache::MakeView(
+    const HloModule& module,
+    const stream_executor::DeviceDescription& device_description) {
+  if (!CanUseSharedKernelCache(module)) {
+    return std::nullopt;
+  }
+  stream_executor::GpuDeviceInfoProto device_proto =
+      device_description.ToProto();
+  // Clear per-host topology/slot fields so identical GPUs in different PCI/NUMA
+  // slots share compiled kernels.
+  device_proto.clear_pci_bus_id();
+  device_proto.clear_numa_node();
+  device_proto.clear_device_interconnect_info();
+
+  std::string device_bytes;
+  std::string options_bytes;
+  if (!tsl::SerializeToStringDeterministic(device_proto, &device_bytes) ||
+      !tsl::SerializeToStringDeterministic(module.config().debug_options(),
+                                           &options_bytes)) {
+    LOG(WARNING) << "Disabling shared kernel cache: failed to serialize "
+                    "compilation key deterministically.";
+    return std::nullopt;
+  }
+  // Length-prefix `device_bytes` so ("ab", "c") differs from ("a", "bc").
+  return KernelCacheView(
+      this, tsl::SHA256::Hash(absl::StrCat(device_bytes.size(), ":",
+                                           device_bytes, options_bytes)));
+}
+
+std::pair<tsl::Future<KernelReuseCache::Kernel>, bool>
+SharedKernelCache::GetWithStatus(
+    const KeyPrefix& key_prefix, std::string fingerprint,
+    const emitters::KernelArguments& kernel_arguments,
+    absl::FunctionRef<tsl::Future<KernelReuseCache::Entry>()> generator) {
+  std::pair<KeyPrefix, std::string> key{key_prefix, std::move(fingerprint)};
+  tsl::Future<KernelReuseCache::Entry> hit;
+  tsl::Promise<KernelReuseCache::Entry> promise;
+  tsl::Future<KernelReuseCache::Entry> future;
+  {
+    // Declare `evicted` before `lock` so old entries are destroyed after `m_`
+    // is released and before `generator()` runs.
+    EntryMap evicted;
+    absl::MutexLock lock(m_);
+    auto it = entries_.find(key);
+    if (it != entries_.end() &&
+        (!it->second.IsKnownReady() || it->second.Await().ok())) {
+      hit = it->second;
+    } else {
+      if (it == entries_.end() &&
+          static_cast<int64_t>(entries_.size()) >= max_entries_) {
+        evicted.swap(entries_);
+      }
+      std::tie(promise, future) = tsl::MakePromise<KernelReuseCache::Entry>();
+      entries_.insert_or_assign(std::move(key), future);
+    }
+  }
+  if (hit.IsValid()) {
+    return {ToKernelFuture(std::move(hit), kernel_arguments), true};
+  }
+
+  generator().OnReady(
+      [promise = std::move(promise)](
+          const absl::StatusOr<KernelReuseCache::Entry>& entry) mutable {
+        promise.Set(entry);
+      });
+  return {ToKernelFuture(std::move(future), kernel_arguments), false};
+}
+
+KernelCacheView::KernelCacheView(KernelReuseCache* absl_nonnull cache)
+    : target_(cache) {
+  CHECK(cache != nullptr);
+}
+
+KernelCacheView::KernelCacheView(SharedKernelCache* absl_nonnull cache,
+                                 SharedKernelCache::KeyPrefix key_prefix)
+    : target_(SharedTarget{cache, key_prefix}) {
+  CHECK(cache != nullptr);
+}
+
+std::pair<tsl::Future<KernelReuseCache::Kernel>, bool>
+KernelCacheView::GetWithStatus(
+    const HloComputation* fused_computation,
+    const emitters::KernelArguments& kernel_arguments,
+    absl::string_view discriminator,
+    absl::FunctionRef<tsl::Future<KernelReuseCache::Entry>()> generator) {
+  return GetWithStatus(
+      ComputeFingerprint(fused_computation, kernel_arguments, discriminator),
+      kernel_arguments, generator);
+}
+
+std::pair<tsl::Future<KernelReuseCache::Kernel>, bool>
+KernelCacheView::GetWithStatus(
+    std::string fingerprint, const emitters::KernelArguments& kernel_arguments,
+    absl::FunctionRef<tsl::Future<KernelReuseCache::Entry>()> generator) {
+  if (auto* local_cache = std::get_if<KernelReuseCache*>(&target_)) {
+    return (*local_cache)
+        ->GetWithStatus(std::move(fingerprint), kernel_arguments, generator);
+  }
+  const auto& shared = std::get<SharedTarget>(target_);
+  return shared.cache->GetWithStatus(shared.key_prefix, std::move(fingerprint),
+                                     kernel_arguments, generator);
 }
 
 }  // namespace xla::gpu
