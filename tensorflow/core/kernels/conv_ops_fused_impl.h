@@ -455,6 +455,7 @@ struct LaunchFusedConv2DOp<GPUDevice, T> {
     }
 
     const bool compute_in_nhwc = DataTypeToEnum<T>::value == DT_HALF &&
+                                 params.data_format == FORMAT_NHWC &&
                                  stream->GetCudaComputeCapability().IsAtLeast(
                                      se::CudaComputeCapability::kVolta);
     if (!compute_in_nhwc && params.data_format == FORMAT_NHWC) {

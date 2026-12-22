@@ -27,6 +27,7 @@ limitations under the License.
 #include "tensorflow/core/framework/fake_input.h"
 #include "tensorflow/core/framework/kernel_shape_util.h"
 #include "tensorflow/core/framework/tensor.h"
+#include "tensorflow/core/framework/tensor_testutil.h"
 #include "tensorflow/core/kernels/conv_ops_gpu.h"
 #include "tensorflow/core/kernels/ops_testutil.h"
 #include "tensorflow/core/kernels/ops_util.h"
@@ -619,14 +620,15 @@ class FusedConv2DOpTest : public OpsTestBase {
   }
 
   // Run unfused convolution with bias and optional activation. For every data
-  // type the input tensor is in NHWC format and the input filter is in HWIO
+  // type the input tensor is in `data_format` and the input filter is in HWIO
   // format. This function converts int8 input data to float and converts float
   // result back to int8 in the case of int8 data type.
   void RunConv2DWithBiasAndActivation(
       Tensor input_data, Tensor filter_data, Tensor bias_data,
       std::optional<std::string> activation_type, const std::string& padding,
       const std::vector<int>& explicit_paddings, Tensor* output,
-      bool allow_gpu_device = false, int stride = 1) {
+      bool allow_gpu_device = false, int stride = 1,
+      TensorFormat data_format = FORMAT_NHWC) {
     Scope root = tensorflow::Scope::NewRootScope();
 
     if (kIsInt8) {
@@ -635,16 +637,22 @@ class FusedConv2DOpTest : public OpsTestBase {
       bias_data = Cast<T, float>(bias_data);
     }
 
+    const std::string format = ToString(data_format);
+    const std::vector<int> strides =
+        data_format == FORMAT_NCHW ? std::vector<int>{1, 1, stride, stride}
+                                   : std::vector<int>{1, stride, stride, 1};
     ops::Conv2D conv = ops::Conv2D(
         root.WithOpName("conv"),
         ops::Const(root.WithOpName("input"), Input::Initializer(input_data)),
         ops::Const(root.WithOpName("filter"), Input::Initializer(filter_data)),
-        {1, stride, stride, 1}, padding,
-        ops::Conv2D::Attrs().ExplicitPaddings(explicit_paddings));
+        strides, padding,
+        ops::Conv2D::Attrs().DataFormat(format).ExplicitPaddings(
+            explicit_paddings));
 
     ops::BiasAdd with_bias = ops::BiasAdd(
         root.WithOpName("with_bias"), conv,
-        ops::Const(root.WithOpName("bias"), Input::Initializer(bias_data)));
+        ops::Const(root.WithOpName("bias"), Input::Initializer(bias_data)),
+        ops::BiasAdd::Attrs().DataFormat(format));
 
     if (activation_type.has_value()) {
       if (*activation_type == "Relu") {
@@ -749,7 +757,8 @@ class FusedConv2DOpTest : public OpsTestBase {
                         const std::string& padding,
                         const std::vector<int>& explicit_paddings,
                         Tensor* output, bool allow_gpu_device = false,
-                        int stride = 1) {
+                        int stride = 1,
+                        TensorFormat data_format = FORMAT_NHWC) {
     Scope root = tensorflow::Scope::NewRootScope();
 
     DataType dtype = DataTypeToEnum<T>::v();
@@ -762,9 +771,9 @@ class FusedConv2DOpTest : public OpsTestBase {
     DataType dtype_args =
         has_float_bias ? DataTypeToEnum<float>::v() : DataTypeToEnum<T>::v();
 
-    const int n = GetTensorDim(input_data, FORMAT_NHWC, 'N');
-    const int h = GetTensorDim(input_data, FORMAT_NHWC, 'H');
-    const int w = GetTensorDim(input_data, FORMAT_NHWC, 'W');
+    const int n = GetTensorDim(input_data, data_format, 'N');
+    const int h = GetTensorDim(input_data, data_format, 'H');
+    const int w = GetTensorDim(input_data, data_format, 'W');
     const int kh = GetFilterDim(filter_data, FORMAT_HWIO, 'H');
     const int kw = GetFilterDim(filter_data, FORMAT_HWIO, 'W');
     const int ic = GetFilterDim(filter_data, FORMAT_HWIO, 'I');
@@ -772,6 +781,7 @@ class FusedConv2DOpTest : public OpsTestBase {
     const int v = (kIsInt8 && allow_gpu_device && has_gpu_device) ? 4 : 1;
 
     if (v > 1) {
+      ASSERT_EQ(data_format, FORMAT_NHWC);
       {
         TensorShape shape;
         TF_EXPECT_OK(
@@ -844,7 +854,8 @@ class FusedConv2DOpTest : public OpsTestBase {
       TF_EXPECT_OK(
           ShapeFromFormatWithStatus(FORMAT_NCHW_VECT_C, n, oh, ow, oc, &shape));
       side_input = Tensor(dtype, shape);
-      side_input.flat<T>() = side_input.flat<T>().setConstant(0);
+      side_input.flat<T>() =
+          side_input.flat<T>().setConstant(static_cast<T>(0));
     }
 
     Tensor conv_input_scale(DT_FLOAT, {1});
@@ -871,6 +882,10 @@ class FusedConv2DOpTest : public OpsTestBase {
       host_args.emplace_back(arg4.name(), 0, DT_FLOAT);
     }
 
+    const TensorFormat op_format = v > 1 ? FORMAT_NCHW_VECT_C : data_format;
+    const std::vector<int> strides =
+        op_format == FORMAT_NHWC ? std::vector<int>{1, stride, stride, 1}
+                                 : std::vector<int>{1, 1, stride, stride};
     NodeDef fused_conv2d;
     TF_EXPECT_OK(NodeDefBuilder("fused_conv", "_FusedConv2D")
                      .Input({input.name(), 0, dtype})
@@ -881,8 +896,8 @@ class FusedConv2DOpTest : public OpsTestBase {
                      .Attr("num_host_args", num_host_args)
                      .Attr("T", dtype)
                      .Attr("TArgs", args_dtypes)
-                     .Attr("data_format", v > 1 ? "NCHW_VECT_C" : "NHWC")
-                     .Attr("strides", {1, stride, stride, 1})
+                     .Attr("data_format", ToString(op_format))
+                     .Attr("strides", strides)
                      .Attr("padding", padding)
                      .Attr("explicit_paddings", explicit_paddings)
                      .Attr("fused_ops", fused_ops)
@@ -1383,6 +1398,58 @@ INSTANTIATE_TYPED_TEST_SUITE_P(Test, FusedConv2DWithBiasOpTest,
 using FusedBatchNormDataTypes = ::testing::Types<float>;
 INSTANTIATE_TYPED_TEST_SUITE_P(Test, FusedConv2DWithBatchNormOpTest,
                                FusedBatchNormDataTypes);
+
+class FusedConv2DHalfOpTest : public FusedConv2DOpTest<Eigen::half> {
+ protected:
+  void VerifyConv2DWithBiasAndRelu(TensorFormat data_format) {
+    if (!HasGpuDevice()) {
+      GTEST_SKIP() << "_FusedConv2D supports half only on GPU.";
+    }
+
+    constexpr int kBatch = 2;
+    constexpr int kHeight = 4;
+    constexpr int kWidth = 7;
+    constexpr int kInDepth = 3;
+    constexpr int kOutDepth = 5;
+    constexpr int kFilterSize = 3;
+
+    // Small integers keep sums exact in float16. 5 doesn't divide any input
+    // dim and 7 doesn't divide any filter dim, so values vary along every axis.
+    TensorShape input_shape;
+    TF_ASSERT_OK(ShapeFromFormatWithStatus(data_format, kBatch, kHeight, kWidth,
+                                           kInDepth, &input_shape));
+    Tensor input_data(DT_HALF, input_shape);
+    test::FillFn<Eigen::half>(&input_data,
+                              [](int i) { return Eigen::half(i % 5 - 2); });
+    Tensor filter_data(DT_HALF,
+                       {kFilterSize, kFilterSize, kInDepth, kOutDepth});
+    test::FillFn<Eigen::half>(&filter_data,
+                              [](int i) { return Eigen::half(i % 7 - 3); });
+    Tensor bias_data(DT_HALF, {kOutDepth});
+    test::FillFn<Eigen::half>(&bias_data,
+                              [](int i) { return Eigen::half(i - 2); });
+
+    Tensor conv_2d;
+    RunConv2DWithBiasAndActivation(input_data, filter_data, bias_data, "Relu",
+                                   "SAME", /*explicit_paddings=*/{}, &conv_2d,
+                                   /*allow_gpu_device=*/true, /*stride=*/2,
+                                   data_format);
+    Tensor fused_conv_2d;
+    RunFusedConv2DOp(input_data, filter_data, {bias_data}, {"BiasAdd", "Relu"},
+                     "SAME", /*explicit_paddings=*/{}, &fused_conv_2d,
+                     /*allow_gpu_device=*/true, /*stride=*/2, data_format);
+
+    test::ExpectClose(conv_2d, fused_conv_2d, /*atol=*/0.25, /*rtol=*/0.0);
+  }
+};
+
+TEST_F(FusedConv2DHalfOpTest, SpatialConvolutionAndReluNhwc) {
+  VerifyConv2DWithBiasAndRelu(FORMAT_NHWC);
+}
+
+TEST_F(FusedConv2DHalfOpTest, SpatialConvolutionAndReluNchw) {
+  VerifyConv2DWithBiasAndRelu(FORMAT_NCHW);
+}
 
 #endif  // TENSORFLOW_USE_ROCM
 }  // namespace tensorflow
