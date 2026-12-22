@@ -1068,6 +1068,44 @@ bool InferUnspecifiedDimsFromShardGroup(
   return changed;
 }
 
+std::optional<HloSharding> InferBroadcastShardingFromOperand(
+    const HloInstruction& broadcast) {
+  const HloInstruction* op = broadcast.operand(0);
+  if (!IsSpatiallyPartitioned(op) || !op->sharding().IsTiled() ||
+      op->sharding().UseNamedShardingLeaf()) {
+    return std::nullopt;
+  }
+  // The output is tiled along the broadcast dimensions the same way as the
+  // operand while the new dimensions remain non-tiled.
+  std::vector<int64_t> target_tile_assignment_dimensions;
+  target_tile_assignment_dimensions.reserve(
+      broadcast.shape().dimensions().size() + op->sharding().num_dimensions() -
+      op->sharding().TiledDataRank());
+  const auto& dimensions = broadcast.dimensions();
+  for (int64_t i = 0; i < broadcast.shape().dimensions().size(); ++i) {
+    auto it = absl::c_find(dimensions, i);
+    if (it == dimensions.end()) {
+      target_tile_assignment_dimensions.push_back(1);
+    } else {
+      const int64_t source_dim = std::distance(dimensions.begin(), it);
+      target_tile_assignment_dimensions.push_back(
+          op->sharding().dimension(source_dim));
+    }
+  }
+  for (int64_t i = op->sharding().TiledDataRank();
+       i < op->sharding().num_dimensions(); ++i) {
+    target_tile_assignment_dimensions.push_back(op->sharding().dimension(i));
+  }
+  TileAssignment new_tile_assignment = op->sharding().tile_assignment().Reshape(
+      target_tile_assignment_dimensions);
+  return op->sharding().ReplicateOnLastTileDim()
+             ? HloSharding::PartialTile(new_tile_assignment,
+                                        op->sharding().metadata())
+             : HloSharding::Subgroup(new_tile_assignment,
+                                     op->sharding().subgroup_types(),
+                                     op->sharding().metadata());
+}
+
 }  // namespace
 
 bool InferDotShardingFromOperands(
@@ -1736,6 +1774,28 @@ std::optional<HloSharding> ShardingPropagation::GetShardingFromUser(
       return reduce_window->sharding();
     }
     case HloOpcode::kReshape: {
+      if (is_spmd && instruction.opcode() == HloOpcode::kBroadcast &&
+          instruction.GetModule() != nullptr &&
+          instruction.GetModule()
+              ->config()
+              .debug_options()
+              .xla_enable_enzyme_comms_opt() &&
+          !user.sharding().IsReplicatedOrSingleDevice() &&
+          !user.sharding().IsManual()) {
+        // When backward reshape propagation is ambiguous across size-1 dims
+        // (e.g. [2,1,72] -> [2,1,1,72]), prefer the broadcast operand's
+        // forward sharding if it reshapes directly to `user.sharding()`.
+        if (std::optional<HloSharding> bcast_sharding =
+                InferBroadcastShardingFromOperand(instruction);
+            bcast_sharding.has_value() &&
+            bcast_sharding->NumTiles() == user.sharding().NumTiles() &&
+            hlo_sharding_util::ReshapeSharding(instruction.shape(),
+                                               user.shape(), *bcast_sharding) ==
+                user.sharding()) {
+          bcast_sharding->metadata() = user.sharding().metadata();
+          return bcast_sharding;
+        }
+      }
       return hlo_sharding_util::PropagateShardingThroughReshape(
           user.shape(), instruction.shape(), user.sharding());
     }
@@ -2295,41 +2355,13 @@ bool ShardingPropagation::InferShardingFromOperands(
       if (aggressiveness < 3) {
         return false;
       }
-      const HloInstruction* op = instruction->operand(0);
-      if (!IsSpatiallyPartitioned(op) || op->sharding().IsReplicated()) {
+      std::optional<HloSharding> new_sharding =
+          InferBroadcastShardingFromOperand(*instruction);
+      if (!new_sharding.has_value()) {
         return false;
       }
-      // The output will be tiled along the broadcasted dimension the same way
-      // as the input for the broadcast while the other dimensions are kept
-      // non-tiled.
-      std::vector<int64_t> target_tile_assignment_dimensions;
-      const auto& dimensions = instruction->dimensions();
-      for (int64_t i = 0; i < instruction->shape().dimensions().size(); ++i) {
-        auto it = absl::c_find(dimensions, i);
-        if (it == dimensions.end()) {
-          target_tile_assignment_dimensions.push_back(1);
-        } else {
-          const int64_t source_dim = std::distance(dimensions.begin(), it);
-          target_tile_assignment_dimensions.push_back(
-              op->sharding().dimension(source_dim));
-        }
-      }
-      for (int64_t i = op->sharding().TiledDataRank();
-           i < op->sharding().num_dimensions(); ++i) {
-        target_tile_assignment_dimensions.push_back(
-            op->sharding().dimension(i));
-      }
-      auto new_tile_assignment = op->sharding().tile_assignment().Reshape(
-          target_tile_assignment_dimensions);
-      HloSharding new_sharding =
-          op->sharding().ReplicateOnLastTileDim()
-              ? HloSharding::PartialTile(new_tile_assignment,
-                                         op->sharding().metadata())
-              : HloSharding::Subgroup(new_tile_assignment,
-                                      op->sharding().subgroup_types(),
-                                      op->sharding().metadata());
       return MaybeImproveInstructionSharding(
-          std::move(new_sharding), instruction, may_combine_partial_sharding,
+          *std::move(new_sharding), instruction, may_combine_partial_sharding,
           /*allow_aggressive_resharding=*/ComputeNonRootUsers(instruction) ==
               1);
     }
