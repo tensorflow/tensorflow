@@ -1016,5 +1016,40 @@ module {
   EXPECT_THAT(zp_vals, ElementsAre(-0.5f, -0.5f, -0.5f, -0.5f));
 }
 
+TEST_F(PreserveRegionPipelineTest, ResourceVariablesF16AndBf16) {
+  llvm::SmallString<0> flatbuffer = Convert(R"mlir(
+module {
+  func.func @main(%arg0: tensor<2xf16>, %arg1: tensor<2xbf16>) -> (tensor<2xf16>, tensor<2xbf16>) {
+    %h0 = "tfl.var_handle"() <{container = "c", shared_name = "v_f16"}> : () -> tensor<!tfl.resource<tensor<2xf16>>>
+    %h1 = "tfl.var_handle"() <{container = "c", shared_name = "v_bf16"}> : () -> tensor<!tfl.resource<tensor<2xbf16>>>
+    "tfl.assign_variable"(%h0, %arg0) : (tensor<!tfl.resource<tensor<2xf16>>>, tensor<2xf16>) -> ()
+    "tfl.assign_variable"(%h1, %arg1) : (tensor<!tfl.resource<tensor<2xbf16>>>, tensor<2xbf16>) -> ()
+    %r0 = "tfl.read_variable"(%h0) : (tensor<!tfl.resource<tensor<2xf16>>>) -> tensor<2xf16>
+    %r1 = "tfl.read_variable"(%h1) : (tensor<!tfl.resource<tensor<2xbf16>>>) -> tensor<2xbf16>
+    return %r0, %r1 : tensor<2xf16>, tensor<2xbf16>
+  }
+}
+)mlir");
+  ASSERT_FALSE(flatbuffer.empty());
+  const tflite::Model* model = tflite::GetModel(flatbuffer.data());
+  EXPECT_THAT(Ops(model), ElementsAre(tflite::BuiltinOperator_VAR_HANDLE,
+                                      tflite::BuiltinOperator_VAR_HANDLE,
+                                      tflite::BuiltinOperator_ASSIGN_VARIABLE,
+                                      tflite::BuiltinOperator_ASSIGN_VARIABLE,
+                                      tflite::BuiltinOperator_READ_VARIABLE,
+                                      tflite::BuiltinOperator_READ_VARIABLE));
+  const tflite::SubGraph* subgraph = model->subgraphs()->Get(0);
+  const tflite::Operator* assign_f16 = subgraph->operators()->Get(2);
+  const tflite::Operator* assign_bf16 = subgraph->operators()->Get(3);
+  const tflite::Operator* read_f16 = subgraph->operators()->Get(4);
+  const tflite::Operator* read_bf16 = subgraph->operators()->Get(5);
+  EXPECT_EQ(Input(model, assign_f16, 1)->type(), tflite::TensorType_FLOAT16);
+  EXPECT_EQ(Input(model, assign_bf16, 1)->type(), tflite::TensorType_BFLOAT16);
+  EXPECT_EQ(subgraph->tensors()->Get(read_f16->outputs()->Get(0))->type(),
+            tflite::TensorType_FLOAT16);
+  EXPECT_EQ(subgraph->tensors()->Get(read_bf16->outputs()->Get(0))->type(),
+            tflite::TensorType_BFLOAT16);
+}
+
 }  // namespace
 }  // namespace mlir::TFL

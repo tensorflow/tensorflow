@@ -5862,7 +5862,7 @@ this value or a subsequent newer value of the variable.
 
   let arguments = (ins
     TFL_ResourceTensor:$resource_id,
-    TFL_TensorOf<[F32, F64, I1, UI8, I8, QI8, QUI8, I32, I64, QI16, Complex<F<32>>, Complex<F<64>>]>:$value
+    TFL_TensorOf<[F32, F16, BF16, F64, I1, UI8, I8, QI8, QUI8, I32, I64, QI16, Complex<F<32>>, Complex<F<64>>]>:$value
   );
 
   let results = (outs);
@@ -5879,7 +5879,7 @@ Read variable data identified by 'resource_id'.
     TFL_ResourceTensor:$resource_id
   );
 
-  let results = (outs TFL_TensorOf<[F32, F64, I1, UI8, I8, QI8, QUI8, I32, I64, QI16, Complex<F<32>>, Complex<F<64>>]>:$result);
+  let results = (outs TFL_TensorOf<[F32, F16, BF16, F64, I1, UI8, I8, QI8, QUI8, I32, I64, QI16, Complex<F<32>>, Complex<F<64>>]>:$result);
 }
 
 def TFL_Conv3DOp : TFL_Op<"conv_3d", [
