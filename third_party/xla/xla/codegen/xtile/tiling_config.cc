@@ -19,6 +19,7 @@ limitations under the License.
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "absl/algorithm/container.h"
@@ -30,6 +31,7 @@ limitations under the License.
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/strings/strip.h"
+#include "absl/types/span.h"
 #include "llvm/ADT/SmallVector.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
 #include "xla/hlo/analysis/tiling/tiling_util.h"
@@ -351,6 +353,26 @@ absl::Status VerifyTilingConfig(const HloComputation& fusion,
         "num_tiles_per_pid, or group_size");
   }
   return VerifyTilingConfig(fusion, config.tiling());
+}
+
+absl::Status TilingConfigBuilder::AddAnchor(
+    AnchorRef ref, absl::Span<const int64_t> parallel,
+    absl::Span<const int64_t> sequential) {
+  ABSL_ASSIGN_OR_RETURN(std::string name, FormatAnchorRef(*fusion_body_, ref));
+  if (!sequential.empty() && ref.output_index.value_or(0) != 0) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        name, ": specify sequential tile sizes on tuple output @0"));
+  }
+  TilingConfig::Anchor* anchor = config_.add_anchors();
+  anchor->set_instruction(std::move(name));
+  anchor->mutable_parallel()->Add(parallel.begin(), parallel.end());
+  anchor->mutable_sequential()->Add(sequential.begin(), sequential.end());
+  return absl::OkStatus();
+}
+
+absl::StatusOr<TilingConfig> TilingConfigBuilder::Build() const {
+  ABSL_RETURN_IF_ERROR(VerifyTilingConfig(*fusion_body_, config_));
+  return config_;
 }
 
 }  // namespace xla::xtile

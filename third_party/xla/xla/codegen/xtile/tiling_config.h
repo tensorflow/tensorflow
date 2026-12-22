@@ -20,9 +20,12 @@ limitations under the License.
 #include <optional>
 #include <string>
 
+#include "absl/base/attributes.h"
+#include "absl/base/nullability.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "absl/types/span.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -57,6 +60,37 @@ absl::Status VerifyTilingConfig(const HloComputation& fusion,
 // Rejects mixed formats. Leaves legacy-only configs to their consumers.
 absl::Status VerifyTilingConfig(const HloComputation& fusion,
                                 const BlockLevelFusionConfig& config);
+
+// Builds a tiling config from instructions rather than HLO names. The fusion
+// body must outlive the builder and remain unchanged while building the config.
+class TilingConfigBuilder {
+ public:
+  explicit TilingConfigBuilder(const HloComputation* absl_nonnull fusion_body
+                                   ABSL_ATTRIBUTE_LIFETIME_BOUND)
+      : fusion_body_(fusion_body) {}
+
+  // Not copyable or movable.
+  TilingConfigBuilder(const TilingConfigBuilder&) = delete;
+  TilingConfigBuilder& operator=(const TilingConfigBuilder&) = delete;
+
+  // Adds an anchor in canonical form. For tuple instructions, specify loop
+  // sizes on output zero only. An invalid reference leaves the builder
+  // unchanged.
+  absl::Status AddAnchor(AnchorRef ref, absl::Span<const int64_t> parallel,
+                         absl::Span<const int64_t> sequential = {});
+
+  void set_num_tiles_per_pid(int32_t value) {
+    config_.set_num_tiles_per_pid(value);
+  }
+  void set_group_size(int32_t value) { config_.set_group_size(value); }
+
+  // Checks the tile sizes and the complete set of anchors before returning it.
+  absl::StatusOr<TilingConfig> Build() const;
+
+ private:
+  const HloComputation* absl_nonnull fusion_body_;
+  TilingConfig config_;
+};
 
 }  // namespace xla::xtile
 

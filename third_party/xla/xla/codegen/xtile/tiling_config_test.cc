@@ -31,6 +31,7 @@ limitations under the License.
 #include "xla/hlo/testlib/verified_hlo_module.h"
 #include "xla/tsl/platform/test.h"
 #include "xla/tsl/util/proto/parse_text_proto.h"
+#include "xla/tsl/util/proto/proto_matchers.h"
 
 namespace xla::xtile {
 namespace {
@@ -39,10 +40,12 @@ using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
 using ::testing::FieldsAre;
 using ::testing::HasSubstr;
+using ::tsl::proto_testing::EqualsProto;
 using ::tsl::proto_testing::ParseTextProtoOrDie;
 
 using AnchorRefTest = HloHardwareIndependentTestBase;
 using TilingConfigVerifierTest = HloHardwareIndependentTestBase;
+using TilingConfigBuilderTest = HloHardwareIndependentTestBase;
 
 constexpr absl::string_view kNegate = R"hlo(
   ENTRY main {
@@ -1190,5 +1193,110 @@ TEST_F(TilingConfigVerifierTest,
                        HasSubstr("expected 2 parallel sizes")));
 }
 
+TEST_F(TilingConfigBuilderTest, RoundTripsTupleOutputAndLoopAnchors) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+    add {
+      x = f32[] parameter(0)
+      y = f32[] parameter(1)
+      ROOT sum = f32[] add(x, y)
+    }
+    ENTRY main {
+      p = f32[64,128] parameter(0)
+      zero = f32[] constant(0)
+      rows = f32[64] reduce(p, zero), dimensions={1}, to_apply=add
+      cols = f32[128] reduce(p, zero), dimensions={0}, to_apply=add
+      ROOT outputs = (f32[64], f32[128]) tuple(rows, cols)
+    }
+  )hlo"));
+  const HloComputation& body = *module->entry_computation();
+  const HloInstruction* root = body.root_instruction();
+  TilingConfigBuilder builder(&body);
+  ASSERT_OK(builder.AddAnchor({root, 1}, {16}));
+  ASSERT_OK(builder.AddAnchor({root->operand(0)}, {}, {32}));
+  ASSERT_OK(builder.AddAnchor({root->operand(1)}, {}, {8}));
+  builder.set_num_tiles_per_pid(2);
+  builder.set_group_size(4);
+
+  ASSERT_OK_AND_ASSIGN(TilingConfig config, builder.Build());
+  ASSERT_THAT(config, EqualsProto(R"pb(
+                anchors { instruction: "root@1" parallel: 16 }
+                anchors { instruction: "reduce.0" sequential: 32 }
+                anchors { instruction: "reduce.1" sequential: 8 }
+                num_tiles_per_pid: 2
+                group_size: 4
+              )pb"));
+  EXPECT_THAT(ResolveAnchorRef(body, config.anchors(0).instruction()),
+              IsOkAndHolds(FieldsAre(root, 1)));
+  EXPECT_THAT(ResolveAnchorRef(body, config.anchors(1).instruction()),
+              IsOkAndHolds(FieldsAre(root->operand(0), std::nullopt)));
+  EXPECT_THAT(ResolveAnchorRef(body, config.anchors(2).instruction()),
+              IsOkAndHolds(FieldsAre(root->operand(1), std::nullopt)));
+}
+
+TEST_F(TilingConfigBuilderTest, InvalidReferenceDoesNotAddAnAnchor) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+    ENTRY main {
+      p = f32[64] parameter(0)
+      ROOT n = f32[64] negate(p)
+    }
+  )hlo"));
+  const HloComputation& body = *module->entry_computation();
+  TilingConfigBuilder builder(&body);
+  EXPECT_THAT(builder.AddAnchor({body.root_instruction(), 1}, {8}),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("cannot specify an output_index")));
+  ASSERT_OK(builder.AddAnchor({body.parameter_instruction(0)}, {8}));
+  EXPECT_THAT(builder.Build(), IsOkAndHolds(EqualsProto(R"pb(
+                anchors { instruction: "param.0" parallel: 8 }
+              )pb")));
+}
+
+TEST_F(TilingConfigBuilderTest, RequiresSequentialSizesOnTupleOutputZero) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+    sum {
+      x = f32[] parameter(0)
+      y = f32[] parameter(1)
+      z = f32[] parameter(2)
+      w = f32[] parameter(3)
+      a = f32[] add(x, z)
+      b = f32[] add(y, w)
+      ROOT pair = (f32[], f32[]) tuple(a, b)
+    }
+    ENTRY main {
+      p = f32[8,16] parameter(0)
+      zero = f32[] constant(0)
+      ROOT r = (f32[8], f32[8]) reduce(p, p, zero, zero),
+          dimensions={1}, to_apply=sum
+    }
+  )hlo"));
+  const HloComputation& body = *module->entry_computation();
+  const HloInstruction* root = body.root_instruction();
+  TilingConfigBuilder builder(&body);
+  EXPECT_THAT(builder.AddAnchor({root, 1}, {}, {8}),
+              StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("@0")));
+  ASSERT_OK(builder.AddAnchor({root, 0}, {4}, {8}));
+  EXPECT_THAT(builder.Build(), IsOkAndHolds(EqualsProto(R"pb(
+                anchors { instruction: "root@0" parallel: 4 sequential: 8 }
+              )pb")));
+}
+
+TEST_F(TilingConfigBuilderTest, BuildRejectsMultipleSizingAnchors) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+    ENTRY main {
+      p = f32[64] parameter(0)
+      ROOT n = f32[64] negate(p)
+    }
+  )hlo"));
+  const HloComputation& body = *module->entry_computation();
+  TilingConfigBuilder builder(&body);
+  ASSERT_OK(builder.AddAnchor({body.root_instruction()}, {8}));
+  ASSERT_OK(builder.AddAnchor({body.parameter_instruction(0)}, {8}));
+  EXPECT_THAT(builder.Build(), StatusIs(absl::StatusCode::kInvalidArgument,
+                                        HasSubstr("one sizing anchor")));
+}
 }  // namespace
 }  // namespace xla::xtile
