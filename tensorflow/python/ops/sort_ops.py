@@ -17,6 +17,7 @@
 import numpy as np
 
 from tensorflow.python.framework import constant_op
+from tensorflow.python.framework import dtypes
 from tensorflow.python.framework import ops as framework_ops
 from tensorflow.python.framework import tensor_util
 from tensorflow.python.ops import array_ops
@@ -150,6 +151,45 @@ def argsort(values, axis=-1, direction='ASCENDING', stable=False, name=None):
     return _sort_or_argsort(values, axis, direction, return_argsort=True)
 
 
+_NEG_ZERO_BITCAST_SPECS = {
+    dtypes.bfloat16: (dtypes.int16, dtypes.int16, -0x8000),
+    dtypes.float16: (dtypes.int16, dtypes.int16, -0x8000),
+    dtypes.float32: (dtypes.int32, dtypes.int64, -0x80000000),
+    dtypes.float64: (dtypes.int64, dtypes.int64, -0x8000000000000000),
+}
+
+
+def _canonicalize_negative_zero(values):
+  """Replaces -0.0 with +0.0 without flushing subnormals under DAZ/FTZ."""
+  spec = _NEG_ZERO_BITCAST_SPECS.get(values.dtype)
+  if spec is None:
+    return values
+  bitcast_dtype, compare_dtype, neg_zero_bits = spec
+  # Compare signed integer bit patterns instead of floating-point equality so
+  # XLA CPU FTZ/DAZ cannot flush nonzero subnormals to +0.0, XLA cannot fold
+  # away `+ 0.0`, and TFLite builtin Equal (I16/I64) stays compatible. Widen
+  # float32 int32 bits to int64 before Equal to avoid TF's int32 HostMemory
+  # kernel on non-XLA GPU (b/25387198). Flatten unknown ranks and rank > 4 so
+  # SelectV2 handles rank > 8 and TFLite broadcast limits while preserving
+  # DTensor sharding for ranks 1..4.
+  original_shape = values.shape
+  need_reshape = original_shape.ndims is None or original_shape.ndims > 4
+  flat = array_ops.reshape(values, [-1]) if need_reshape else values
+  bits = array_ops.bitcast(flat, bitcast_dtype)
+  if compare_dtype != bitcast_dtype:
+    bits = math_ops.cast(bits, compare_dtype)
+  neg_zero = constant_op.constant(neg_zero_bits, dtype=compare_dtype)
+  pos_zero = constant_op.constant(0.0, dtype=values.dtype)
+  canonical = array_ops.where_v2(
+      math_ops.equal(bits, neg_zero), pos_zero, flat
+  )
+  if not need_reshape:
+    return canonical
+  result = array_ops.reshape(canonical, array_ops.shape(values))
+  result.set_shape(original_shape)
+  return result
+
+
 def _sort_or_argsort(values, axis, direction, return_argsort):
   """Internal sort/argsort implementation.
 
@@ -179,6 +219,11 @@ def _sort_or_argsort(values, axis, direction, return_argsort):
   axis_static = int(axis_static)  # Avoids NumPy casting error
 
   values = framework_ops.convert_to_tensor(values, name='values')
+
+  if return_argsort and values.dtype.is_floating:
+    # Canonicalize -0.0 to +0.0 so backends using total-order comparisons
+    # (e.g. XLA TopKV2) treat +0.0 and -0.0 as equal keys for stable argsort.
+    values = _canonicalize_negative_zero(values)
 
   return _SORT_IMPL[direction](values, axis_static, return_argsort)
 

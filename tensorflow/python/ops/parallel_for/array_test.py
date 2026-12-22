@@ -25,6 +25,7 @@ from tensorflow.python.ops import math_ops
 from tensorflow.python.ops import nn
 from tensorflow.python.ops import random_ops
 from tensorflow.python.ops import resource_variable_ops
+from tensorflow.python.ops import sort_ops
 from tensorflow.python.ops import tensor_array_grad  # pylint: disable=unused-import
 from tensorflow.python.ops import variables
 from tensorflow.python.ops.parallel_for import control_flow_ops as pfor_control_flow_ops
@@ -443,6 +444,43 @@ class ArrayTest(PForTestCase):
       return nn.top_k(x1, k=2)
 
     self._test_loop_fn(loop_fn, 3)
+
+  def test_bitcast(self):
+    x = random_ops.random_uniform([3, 2, 4])
+    u = constant_op.constant(
+        [[0, 0, 0x80, 0x3F], [0, 0, 0, 0x80], [0, 0, 0, 0]], dtype=dtypes.uint8
+    )
+
+    def loop_fn(i):
+      x1 = array_ops.gather(x, i)
+      u1 = array_ops.gather(u, i)
+      return (
+          array_ops.bitcast(x1, dtypes.int32),
+          array_ops.bitcast(x1, dtypes.uint8),
+          array_ops.bitcast(u1, dtypes.float32),
+      )
+
+    self._test_loop_fn(loop_fn, 3)
+
+  def test_argsort(self):
+    x = constant_op.constant(
+        [[0.0, -0.0, 1.0, -1.0], [-0.0, 0.0, -1.0, 1.0]], dtype=dtypes.float32
+    )
+    res_1d = pfor_control_flow_ops.vectorized_map(
+        sort_ops.argsort, x, fallback_to_while_loop=False
+    )
+    self.assertAllEqual(res_1d, [[3, 0, 1, 2], [2, 0, 1, 3]])
+    x_2d = array_ops_stack.stack([x, x])
+    res_2d = pfor_control_flow_ops.vectorized_map(
+        sort_ops.argsort, x_2d, fallback_to_while_loop=False
+    )
+    self.assertAllEqual(
+        res_2d,
+        [
+            [[3, 0, 1, 2], [2, 0, 1, 3]],
+            [[3, 0, 1, 2], [2, 0, 1, 3]],
+        ],
+    )
 
   def test_conjugate_transpose(self):
     x = math_ops.complex(
