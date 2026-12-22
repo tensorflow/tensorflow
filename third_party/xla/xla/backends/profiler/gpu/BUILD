@@ -27,6 +27,7 @@ load(
     "if_google",
     "internal_visibility",
 )
+load("//xla/tsl/platform:build_config.bzl", "tf_proto_library")
 load("//xla/tsl/platform:rules_cc.bzl", "cc_library")
 load("//xla/tsl/platform/default:cuda_build_defs.bzl", "if_cuda_is_configured", "if_cuda_newer_than")
 
@@ -1146,5 +1147,37 @@ cc_library(
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/strings",
         "@local_config_cuda//cuda:cuda_headers",
+    ],
+)
+
+tf_proto_library(
+    name = "gpu_kernel_launch_proto",
+    srcs = ["gpu_kernel_launch.proto"],
+    make_default_target_header_only = True,
+)
+
+cc_library(
+    name = "kernel_details_parser",
+    srcs = ["kernel_details_parser.cc"],
+    hdrs = ["kernel_details_parser.h"],
+    deps = [
+        ":gpu_kernel_launch_proto_cc",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/functional:function_ref",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+    ],
+)
+
+xla_cc_test(
+    name = "kernel_details_parser_test",
+    srcs = ["kernel_details_parser_test.cc"],
+    deps = [
+        ":gpu_kernel_launch_proto_cc",
+        ":kernel_details_parser",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+        "@com_google_googletest//:gtest_main",
     ],
 )
