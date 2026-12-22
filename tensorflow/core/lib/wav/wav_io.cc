@@ -171,6 +171,17 @@ absl::Status EncodeAudioAsS16LEWav(const float* audio, size_t sample_rate,
         absl::StrCat("num_channels must be in (0, 2^16), got: ", num_channels));
   }
 
+  // Guard against integer overflow when computing audio buffer sizes from
+  // caller-supplied dimensions. num_frames is caller-controlled and
+  // num_frames * num_channels * kBytesPerSample must not wrap size_t before
+  // the file_size uint32 range check below can run.
+  if (num_frames > std::numeric_limits<size_t>::max() / num_channels /
+                        kBytesPerSample) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Audio dimensions too large: ", num_frames, " frames x ",
+                     num_channels, " channels"));
+  }
+
   const size_t bytes_per_second = sample_rate * kBytesPerSample * num_channels;
   const size_t num_samples = num_frames * num_channels;
   const size_t data_size = num_samples * kBytesPerSample;
@@ -318,7 +329,8 @@ absl::Status DecodeLin16WaveAsFloatVector(const std::string& wav_string,
   }
   if (format_chunk_size == 18) {
     // Skip over this unused section.
-    offset += 2;
+    TF_RETURN_IF_ERROR(
+        IncrementOffset(offset, 2, wav_string.size(), &offset));
   }
 
   bool was_data_found = false;
@@ -354,7 +366,8 @@ absl::Status DecodeLin16WaveAsFloatVector(const std::string& wav_string,
         (*float_values)[i] = Int16SampleToFloat(single_channel_value);
       }
     } else {
-      offset += chunk_size;
+      TF_RETURN_IF_ERROR(
+          IncrementOffset(offset, chunk_size, wav_string.size(), &offset));
     }
   }
   if (!was_data_found) {
