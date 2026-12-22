@@ -19,6 +19,7 @@ limitations under the License.
 #include <stdbool.h>
 
 #include <cassert>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <type_traits>
@@ -60,8 +61,10 @@ absl::StatusOr<mlir::quant::QuantizedType> GetCalibratedQuantizedType(
 //
 // Returns `InvalidArgumentError` if `HasBlockwiseQuantization(tensor)` is true
 // and `get_storage` is false (callers must resolve `!tfl.blockwise_quant` with
-// subgraph context via `GetBlockwiseQuantizedType`), or if
-// `tensor.variant_tensors` has more than one entry.
+// subgraph context via `GetBlockwiseQuantizedType`), if
+// `tensor.variant_tensors` has more than one entry, or if any dimension of the
+// selected shape (or of a ranked nested variant tensor shape) is less than
+// `-1`.
 absl::StatusOr<mlir::TensorType> GetTensorType(const tflite::TensorT& tensor,
                                                mlir::Builder builder,
                                                bool is_constant = false,
@@ -107,6 +110,15 @@ absl::StatusOr<mlir::Type> GetBlockwiseQuantizedType(
     mlir::Builder builder, mlir::Type storage_type,
     const std::vector<std::unique_ptr<tflite::TensorT>>& subgraph_tensors,
     TensorBufferResolver get_tensor_buffer);
+
+// Returns the packed byte size of a statically shaped integer or floating-point
+// tensor (rounding up for sub-byte widths >= 2; `i1` uses 1 byte per element to
+// match TFLite FlatBuffer `TensorType_BOOL` encoding). Returns
+// `InvalidArgumentError` if `tensor_type` is dynamic, uses any other element
+// type, or overflows `int64_t` element counts, `uint64_t` bit counts, or
+// `size_t` bytes.
+absl::StatusOr<size_t> GetCheckedTensorSizeInBytes(
+    mlir::RankedTensorType tensor_type);
 
 // Gets a constant splat for the given value of type. Requires value to be of
 // type static shaped RankedTensorType. `unique_index` is used to get the unique
