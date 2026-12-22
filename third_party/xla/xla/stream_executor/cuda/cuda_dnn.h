@@ -25,6 +25,7 @@ limitations under the License.
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "absl/status/status.h"
@@ -56,8 +57,10 @@ using DeviceAddressSlice = absl::Span<const DeviceAddress<T>* const>;
 
 class CudnnGraph : public dnn::DnnGraph {
  public:
-  explicit CudnnGraph(cudnn_frontend::graph::Graph&& graph)
-      : graph_(std::move(graph)) {}
+  // `score_mod` is only needed for FMHA graphs with a custom score modifier.
+  explicit CudnnGraph(cudnn_frontend::graph::Graph&& graph,
+                      std::unique_ptr<ScoreModFunc> score_mod = nullptr)
+      : score_mod_(std::move(score_mod)), graph_(std::move(graph)) {}
   // Prepares a graph and checks whether it is generally supported.
   absl::Status Prepare(dnn::DnnSupport*,
                        const DeviceDescription& gpu_device_info,
@@ -86,6 +89,7 @@ class CudnnGraph : public dnn::DnnGraph {
       bool do_update) override;
 
  private:
+  std::unique_ptr<ScoreModFunc> score_mod_;
   cudnn_frontend::graph::Graph graph_;
   // Set by Prepare() from EngineOptions::force_tensor_ir, and consulted by
   // Build() (which isn't itself passed EngineOptions) to decide whether the
@@ -701,7 +705,7 @@ class CudnnSupport : public dnn::DnnSupport {
 };
 
 absl::StatusOr<CudnnGraph> GetCudnnFlashAttentionOperationGraph(
-    dnn::DnnSupport* dnn_support, const DeviceDescription& gpu_device_info,
+    const DeviceDescription& gpu_device_info,
     const dnn::MatmulTensorDescriptor& q_descriptor,
     const dnn::MatmulTensorDescriptor& k_descriptor,
     const dnn::MatmulTensorDescriptor& v_descriptor,
@@ -712,10 +716,10 @@ absl::StatusOr<CudnnGraph> GetCudnnFlashAttentionOperationGraph(
     std::optional<dnn::TensorDescriptor> page_table_v_descriptor, double scale,
     bool use_dropout, std::optional<double> dropout_rate,
     dnn::FMHAMaskKind mask_type, int sliding_window_length,
-    int max_seg_per_batch, ScoreModFunc* score_mod);
+    int max_seg_per_batch, std::unique_ptr<ScoreModFunc> score_mod);
 
 absl::StatusOr<CudnnGraph> GetCudnnFlashAttentionF8OperationGraph(
-    dnn::DnnSupport* dnn_support, const DeviceDescription& gpu_device_info,
+    const DeviceDescription& gpu_device_info,
     const dnn::MatmulTensorDescriptor& q_descriptor,
     const dnn::MatmulTensorDescriptor& k_descriptor,
     const dnn::MatmulTensorDescriptor& v_descriptor,
@@ -724,7 +728,7 @@ absl::StatusOr<CudnnGraph> GetCudnnFlashAttentionF8OperationGraph(
     dnn::FMHAMaskKind mask_type);
 
 absl::StatusOr<CudnnGraph> GetCudnnFlashAttentionBackwardOperationGraph(
-    dnn::DnnSupport* dnn_support, const DeviceDescription& gpu_device_info,
+    const DeviceDescription& gpu_device_info,
     const dnn::MatmulTensorDescriptor& q_desc,
     const dnn::MatmulTensorDescriptor& k_desc,
     const dnn::MatmulTensorDescriptor& p_desc,
@@ -738,10 +742,10 @@ absl::StatusOr<CudnnGraph> GetCudnnFlashAttentionBackwardOperationGraph(
     double scale, bool use_dropout, bool use_bias,
     const dnn::FMHAMaskKind mask_type, bool force_deterministic,
     const int sliding_window_length, const int max_seg_per_batch,
-    ScoreModFunc* score_mod);
+    std::unique_ptr<ScoreModFunc> score_mod);
 
 absl::StatusOr<CudnnGraph> GetCudnnFlashAttentionBackwardF8OperationGraph(
-    dnn::DnnSupport* dnn_support, const DeviceDescription& gpu_device_info,
+    const DeviceDescription& gpu_device_info,
     const dnn::MatmulTensorDescriptor& q_desc,
     const dnn::MatmulTensorDescriptor& k_desc,
     const dnn::MatmulTensorDescriptor& p_desc,
@@ -752,7 +756,7 @@ absl::StatusOr<CudnnGraph> GetCudnnFlashAttentionBackwardF8OperationGraph(
     dnn::FMHAMaskKind mask_type);
 
 absl::StatusOr<CudnnGraph> GetCudnnBlockScaledDotOperationGraph(
-    dnn::DnnSupport* dnn_support, const DeviceDescription& gpu_device_info,
+    const DeviceDescription& gpu_device_info,
     const dnn::TensorDescriptor& lhs_data,
     const dnn::TensorDescriptor& lhs_scale,
     const dnn::TensorDescriptor& rhs_data,

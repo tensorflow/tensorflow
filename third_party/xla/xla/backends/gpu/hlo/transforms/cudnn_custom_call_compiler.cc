@@ -16,8 +16,10 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/cudnn_custom_call_compiler.h"
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
@@ -49,6 +51,7 @@ limitations under the License.
 #include "xla/stream_executor/cuda/cudnn_sdpa_score_mod.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/dnn.h"
+#include "xla/stream_executor/engine_options.h"
 #include "xla/stream_executor/stream_executor.h"
 #include "xla/tsl/protobuf/dnn.pb.h"
 #include "xla/util.h"
@@ -122,7 +125,6 @@ absl::StatusOr<MatmulTensorDescriptor> MatmulTensorDescriptorFor(
 }
 
 absl::StatusOr<se::gpu::CudnnGraph> BuildGraphForCustomCallToForwardFMHA(
-    se::dnn::DnnSupport* dnn_support,
     const se::DeviceDescription& gpu_device_info,
     HloCustomCallInstruction* custom_call) {
   ABSL_ASSIGN_OR_RETURN(const xla::gpu::CudnnfMHAKind kind,
@@ -201,28 +203,26 @@ absl::StatusOr<se::gpu::CudnnGraph> BuildGraphForCustomCallToForwardFMHA(
 
   auto computations = custom_call->called_computations();
   const HloComputation* score_mod_fwd_comp = nullptr;
-  std::optional<stream_executor::gpu::ScoreModFunc> score_mod;
+  std::unique_ptr<stream_executor::gpu::ScoreModFunc> score_mod;
   TF_RET_CHECK(computations.size() <= 1);
   if (computations.size() == 1) {
     score_mod_fwd_comp = computations[0];
-    score_mod.emplace(
-        stream_executor::gpu::ScoreModFunc(score_mod_fwd_comp, nullptr));
+    score_mod = std::make_unique<stream_executor::gpu::ScoreModFunc>(
+        score_mod_fwd_comp, nullptr);
     input_index += score_mod_fwd_comp->num_parameters() - 1;
   }
-  auto score_mod_ptr = score_mod.has_value() ? &score_mod.value() : nullptr;
   TF_RET_CHECK(input_index == custom_call->operand_count());
   ABSL_ASSIGN_OR_RETURN(
       se::gpu::CudnnGraph graph,
       se::gpu::GetCudnnFlashAttentionOperationGraph(
-          dnn_support, gpu_device_info, q, k, v, output, bias, activation,
-          page_table_k, page_table_v, static_cast<float>(config.fmha_scale()),
+          gpu_device_info, q, k, v, output, bias, activation, page_table_k,
+          page_table_v, static_cast<float>(config.fmha_scale()),
           dropout_rate > 0.0, dropout_rate, dnn_mask_type,
-          sliding_window_length, max_seg_per_batch, score_mod_ptr));
+          sliding_window_length, max_seg_per_batch, std::move(score_mod)));
   return graph;
 }
 
 absl::StatusOr<se::gpu::CudnnGraph> BuildGraphForCustomCallToForwardFMHAF8(
-    se::dnn::DnnSupport* dnn_support,
     const se::DeviceDescription& gpu_device_info,
     HloCustomCallInstruction* custom_call) {
   ABSL_ASSIGN_OR_RETURN(const auto gpu_config,
@@ -259,16 +259,14 @@ absl::StatusOr<se::gpu::CudnnGraph> BuildGraphForCustomCallToForwardFMHAF8(
     ABSL_ASSIGN_OR_RETURN(activation, TensorDescriptorFor(ShapeUtil::GetSubshape(
                                      custom_call->shape(), {3})));
   }
-  ABSL_ASSIGN_OR_RETURN(
-      se::gpu::CudnnGraph graph,
-      se::gpu::GetCudnnFlashAttentionF8OperationGraph(
-          dnn_support, gpu_device_info, q, k, v, output, activation,
-          static_cast<float>(config.fmha_scale()), dnn_mask_type));
+  ABSL_ASSIGN_OR_RETURN(se::gpu::CudnnGraph graph,
+                   se::gpu::GetCudnnFlashAttentionF8OperationGraph(
+                       gpu_device_info, q, k, v, output, activation,
+                       static_cast<float>(config.fmha_scale()), dnn_mask_type));
   return graph;
 }
 
 absl::StatusOr<se::gpu::CudnnGraph> BuildGraphForCustomCallToBackwardFMHA(
-    se::dnn::DnnSupport* dnn_support,
     const se::DeviceDescription& gpu_device_info,
     HloCustomCallInstruction* custom_call) {
   ABSL_ASSIGN_OR_RETURN(auto gpu_config,
@@ -377,7 +375,7 @@ absl::StatusOr<se::gpu::CudnnGraph> BuildGraphForCustomCallToBackwardFMHA(
   auto computations = custom_call->called_computations();
   const HloComputation* score_mod_fwd_comp = nullptr;
   const HloComputation* score_mod_bwd_comp = nullptr;
-  std::optional<stream_executor::gpu::ScoreModFunc> score_mod;
+  std::unique_ptr<stream_executor::gpu::ScoreModFunc> score_mod;
   TF_RET_CHECK(computations.size() <= 1);
   if (computations.size() == 1) {
     score_mod_bwd_comp = computations[0];
@@ -388,26 +386,23 @@ absl::StatusOr<se::gpu::CudnnGraph> BuildGraphForCustomCallToBackwardFMHA(
       return absl::InternalError("Can't find fmha fwd custom call.");
     }
     score_mod_fwd_comp = fwd_custom_call->called_computations()[0];
-    score_mod.emplace(score_mod_fwd_comp, score_mod_bwd_comp);
+    score_mod = std::make_unique<stream_executor::gpu::ScoreModFunc>(
+        score_mod_fwd_comp, score_mod_bwd_comp);
     input_index += score_mod_fwd_comp->num_parameters() - 1;
   }
-  stream_executor::gpu::ScoreModFunc* score_mod_ptr =
-      score_mod.has_value() ? &score_mod.value() : nullptr;
   TF_RET_CHECK(input_index == custom_call->operand_count());
 
   ABSL_ASSIGN_OR_RETURN(
       se::gpu::CudnnGraph graph,
       se::gpu::GetCudnnFlashAttentionBackwardOperationGraph(
-          dnn_support, gpu_device_info, q, k, p, v, d_output, dq, dk, dv, bias,
-          dbias, dropout_rate, config.seed(), config.fmha_scale(),
-          dropout_rate > 0.0, bias.has_value(), dnn_mask_type,
-          force_deterministic, sliding_window_length, max_seg_per_batch,
-          score_mod_ptr));
+          gpu_device_info, q, k, p, v, d_output, dq, dk, dv, bias, dbias,
+          dropout_rate, config.seed(), config.fmha_scale(), dropout_rate > 0.0,
+          bias.has_value(), dnn_mask_type, force_deterministic,
+          sliding_window_length, max_seg_per_batch, std::move(score_mod)));
   return graph;
 }
 
 absl::StatusOr<se::gpu::CudnnGraph> BuildGraphForCustomCallToBackwardFMHAF8(
-    se::dnn::DnnSupport* dnn_support,
     const se::DeviceDescription& gpu_device_info,
     HloCustomCallInstruction* custom_call) {
   ABSL_ASSIGN_OR_RETURN(auto gpu_config,
@@ -464,13 +459,12 @@ absl::StatusOr<se::gpu::CudnnGraph> BuildGraphForCustomCallToBackwardFMHAF8(
                    GetDNNFmhaMaskKindFromCudnnFmhaMaskKind(cudnn_mask_type));
   ABSL_ASSIGN_OR_RETURN(se::gpu::CudnnGraph graph,
                    se::gpu::GetCudnnFlashAttentionBackwardF8OperationGraph(
-                       dnn_support, gpu_device_info, q, k, p, v, d_output, dq,
-                       dk, dv, config.fmha_scale(), dnn_mask_type));
+                       gpu_device_info, q, k, p, v, d_output, dq, dk, dv,
+                       config.fmha_scale(), dnn_mask_type));
   return graph;
 }
 
 absl::StatusOr<se::gpu::CudnnGraph> BuildGraphForCustomCallToBlockScaledDot(
-    se::dnn::DnnSupport* dnn_support,
     const se::DeviceDescription& gpu_device_info,
     HloCustomCallInstruction* custom_call) {
   const bool has_global_scale = custom_call->operand_count() == 5;
@@ -510,37 +504,51 @@ absl::StatusOr<se::gpu::CudnnGraph> BuildGraphForCustomCallToBlockScaledDot(
                              ? BlockScalingRewriter::kBlockSizeMXFP8
                              : BlockScalingRewriter::kBlockSizeNVFP4;
 
-  ABSL_ASSIGN_OR_RETURN(
-      se::gpu::CudnnGraph graph,
-      se::gpu::GetCudnnBlockScaledDotOperationGraph(
-          dnn_support, gpu_device_info, lhs_data, lhs_scale, rhs_data,
-          rhs_scale, result_type, block_size, has_global_scale));
+  ABSL_ASSIGN_OR_RETURN(se::gpu::CudnnGraph graph,
+                   se::gpu::GetCudnnBlockScaledDotOperationGraph(
+                       gpu_device_info, lhs_data, lhs_scale, rhs_data,
+                       rhs_scale, result_type, block_size, has_global_scale));
   return graph;
+}
+
+absl::StatusOr<se::gpu::CudnnGraph> BuildOperationGraphForCustomCall(
+    const se::DeviceDescription& gpu_device_info,
+    HloCustomCallInstruction* custom_call) {
+  if (IsFwdCustomCallTofMHA(*custom_call)) {
+    return BuildGraphForCustomCallToForwardFMHA(gpu_device_info, custom_call);
+  }
+  if (IsFwdCustomCallTofMHAF8(*custom_call)) {
+    return BuildGraphForCustomCallToForwardFMHAF8(gpu_device_info, custom_call);
+  }
+  if (IsBwdCustomCallTofMHA(*custom_call)) {
+    return BuildGraphForCustomCallToBackwardFMHA(gpu_device_info, custom_call);
+  }
+  if (IsBwdCustomCallTofMHAF8(*custom_call)) {
+    return BuildGraphForCustomCallToBackwardFMHAF8(gpu_device_info,
+                                                   custom_call);
+  }
+  TF_RET_CHECK(IsCustomCallToBlockScaledDot(*custom_call));
+  return BuildGraphForCustomCallToBlockScaledDot(gpu_device_info, custom_call);
 }
 
 absl::StatusOr<se::gpu::CudnnGraph> HloCustomCallToCuDnnGraph(
     se::dnn::DnnSupport* dnn_support,
     const se::DeviceDescription& gpu_device_info,
     HloCustomCallInstruction* custom_call) {
-  if (IsFwdCustomCallTofMHA(*custom_call)) {
-    return BuildGraphForCustomCallToForwardFMHA(dnn_support, gpu_device_info,
-                                                custom_call);
-  }
-  if (IsFwdCustomCallTofMHAF8(*custom_call)) {
-    return BuildGraphForCustomCallToForwardFMHAF8(dnn_support, gpu_device_info,
-                                                  custom_call);
-  }
-  if (IsBwdCustomCallTofMHA(*custom_call)) {
-    return BuildGraphForCustomCallToBackwardFMHA(dnn_support, gpu_device_info,
-                                                 custom_call);
-  }
-  if (IsBwdCustomCallTofMHAF8(*custom_call)) {
-    return BuildGraphForCustomCallToBackwardFMHAF8(dnn_support, gpu_device_info,
-                                                   custom_call);
-  }
-  TF_RET_CHECK(IsCustomCallToBlockScaledDot(*custom_call));
-  return BuildGraphForCustomCallToBlockScaledDot(dnn_support, gpu_device_info,
-                                                 custom_call);
+  ABSL_ASSIGN_OR_RETURN(
+      se::gpu::CudnnGraph graph,
+      BuildOperationGraphForCustomCall(gpu_device_info, custom_call));
+  const bool require_determinism =
+      IsBwdCustomCallTofMHA(*custom_call) &&
+      RequireDeterminism(custom_call->GetModule()->config());
+  ABSL_RETURN_IF_ERROR(
+      graph.Prepare(dnn_support, gpu_device_info,
+                    se::EngineOptions{require_determinism,
+                                      /*allow_tf32=*/true,
+                                      /*require_command_buffer=*/false}));
+  ABSL_RETURN_IF_ERROR(
+      graph.Build(dnn_support, gpu_device_info, /*plan_id=*/std::nullopt));
+  return graph;
 }
 
 class CuDnnCustomCallVisitor : public DfsHloRewriteVisitor {

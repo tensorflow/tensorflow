@@ -29,6 +29,7 @@ limitations under the License.
 #include "xla/stream_executor/cuda/cuda_dnn.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/dnn.h"
+#include "xla/stream_executor/engine_options.h"
 #include "xla/stream_executor/platform.h"
 #include "xla/stream_executor/platform_manager.h"
 #include "xla/stream_executor/stream_executor.h"
@@ -91,13 +92,21 @@ absl::StatusOr<int64_t> PackedBackwardWorkspaceSize(StreamExecutor* executor,
   ABSL_ASSIGN_OR_RETURN(
       CudnnGraph graph,
       GetCudnnFlashAttentionBackwardOperationGraph(
-          executor->AsDnn(), executor->GetDeviceDescription(), q, k, p, v,
-          d_output, dq, dk, dv, /*bias_descriptor=*/std::nullopt,
+          executor->GetDeviceDescription(), q, k, p, v, d_output, dq, dk, dv,
+          /*bias_descriptor=*/std::nullopt,
           /*dbias_descriptor=*/std::nullopt, /*dropout_rate=*/std::nullopt,
           /*seed=*/std::nullopt, /*scale=*/0.1, /*use_dropout=*/false,
           /*use_bias=*/false, dnn::FMHAMaskKind::NO_MASK,
           /*force_deterministic=*/false, /*sliding_window_length=*/0,
           max_seg_per_batch, /*score_mod=*/nullptr));
+  ABSL_RETURN_IF_ERROR(
+      graph.Prepare(executor->AsDnn(), executor->GetDeviceDescription(),
+                    EngineOptions{/*require_determinism=*/false,
+                                  /*allow_tf32=*/true,
+                                  /*require_command_buffer=*/false}));
+  ABSL_RETURN_IF_ERROR(graph.Build(executor->AsDnn(),
+                              executor->GetDeviceDescription(),
+                              /*plan_id=*/std::nullopt));
   return graph.Graph().get_workspace_size();
 }
 
