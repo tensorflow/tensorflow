@@ -23,19 +23,31 @@ limitations under the License.
 #include "xla/codegen/xtile/block_level_parameters.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
 #include "xla/hlo/analysis/tiling/tiling_space.h"
+#include "xla/hlo/ir/hlo_computation.h"
 
 namespace xla::xtile {
 
-// Returns concrete tiles sizes tiling space dimensions - in the order of
-// dimensions in the tiling space.
-// Sizes are returned "as is", i.e. they are not rounded up to the next power
-// of 2. Returns InvalidArgumentError if any configured tile size is
-// non-positive (a zero-sized sequential dimension without an explicit config
-// still falls back to its dimension size).
+// Returns concrete tile sizes for the dimensions of `tiling_space`, in
+// tiling space order. Sizes are returned "as is", i.e. they are not rounded
+// up to the next power of 2. Returns InvalidArgumentError if any configured
+// tile size is non-positive (a zero-sized sequential dimension without an
+// explicit config still falls back to its dimension size).
+//
+// Returns an `InvalidArgument` error if `block_level_parameters.tiling` is
+// set; use the `TilingConfig` overload instead.
 absl::StatusOr<llvm::SmallVector<int64_t>> GetTilingSpaceConcreteSizes(
     const ::xla::TilingSpace& tiling_space,
     const xla::xtile::BlockLevelParameters& block_level_parameters,
     bool enable_same_shape_multi_output_fusion);
+
+// Returns concrete tile sizes for the dimensions of `tiling_space`, in
+// tiling space order, extracted from `tiling_config` (not rounded up to the
+// next power of 2).
+//
+// Requires that `tiling_space` was created from `fusion_body`.
+absl::StatusOr<llvm::SmallVector<int64_t>> GetTilingSpaceConcreteSizes(
+    const ::xla::TilingSpace& tiling_space, const TilingConfig& tiling_config,
+    const HloComputation& fusion_body);
 
 }  // namespace xla::xtile
 
