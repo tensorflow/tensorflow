@@ -873,3 +873,37 @@ func.func private @equivalent_mesh_callee(
     -> (tensor<2x9xf32> {sdy.sharding = #sdy.sharding<mesh<["dp"=2, "tp"=3]>, [{}, {"tp"}]>}) {
   return %arg0 : tensor<2x9xf32>
 }
+
+// -----
+sdy.mesh @mesh = <["dp"=2, "tp"=3]>
+sdy.mesh @size_one_mesh = <["data"=1]>
+sdy.mesh @single_device_0 = <[], device_ids=[0]>
+
+// CHECK-LABEL: func @multi_result_op_mixed_mesh_in_manual_computation
+func.func @multi_result_op_mixed_mesh_in_manual_computation(
+    %arg0: tensor<4x9xf32> {sdy.sharding = #sdy.sharding<@mesh, [{"dp"}, {"tp"}]>})
+    -> (tensor<4x9xf32>, tensor<10xf32>, tensor<14x11xf32>) {
+  // CHECK: call @xla.sdy.inlinable_manual_computation_body(
+  %0:3 = sdy.manual_computation(%arg0)
+      in_shardings=[<@mesh, [{"dp"}, {"tp"}]>]
+      out_shardings=[<@mesh, [{"dp"}, {"tp"}]>, <@mesh, [{"dp"}]>, <@mesh, [{"dp"}, {}]>]
+      manual_axes={"dp"} (%arg1: tensor<2x9xf32>) {
+    %1:3 = func.call @mixed_mesh_callee(%arg1) {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"tp"}]>, <@size_one_mesh, [{"data"}]>, <@single_device_0, []>]>} : (tensor<2x9xf32>) -> (tensor<2x9xf32>, tensor<5xf32>, tensor<7x11xf32>)
+    sdy.return %1#0, %1#1, %1#2 : tensor<2x9xf32>, tensor<5xf32>, tensor<7x11xf32>
+  } : (tensor<4x9xf32>) -> (tensor<4x9xf32>, tensor<10xf32>, tensor<14x11xf32>)
+  return %0#0, %0#1, %0#2 : tensor<4x9xf32>, tensor<10xf32>, tensor<14x11xf32>
+}
+
+// CHECK-LABEL: func private @mixed_mesh_callee(
+// CHECK-SAME:    -> (tensor<2x9xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"tp"}]>, xla.sdy.manual_axes = #sdy<manual_axes{"dp"}>}, tensor<5xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}]>, xla.sdy.manual_axes = #sdy<manual_axes{"dp"}>}, tensor<7x11xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {}]>, xla.sdy.manual_axes = #sdy<manual_axes{"dp"}>})
+func.func private @mixed_mesh_callee(%arg0: tensor<2x9xf32>)
+    -> (tensor<2x9xf32> {sdy.sharding = #sdy.sharding<@mesh, [{}, {"tp"}]>},
+        tensor<5xf32> {sdy.sharding = #sdy.sharding<@size_one_mesh, [{"data"}]>},
+        tensor<7x11xf32> {sdy.sharding = #sdy.sharding<@single_device_0, []>}) {
+  %0:3 = stablehlo.custom_call @sdy_testonly(%arg0) : (tensor<2x9xf32>) -> (tensor<2x9xf32>, tensor<5xf32>, tensor<7x11xf32>)
+  return %0#0, %0#1, %0#2 : tensor<2x9xf32>, tensor<5xf32>, tensor<7x11xf32>
+}
+
+// CHECK-LABEL: func private @xla.sdy.inlinable_manual_computation_body(
+// CHECK-NEXT:    %[[CALL:.*]]:3 = call @mixed_mesh_callee(%arg0) {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"tp"}]>, <@mesh, [{}]>, <@mesh, [{}, {}]>]>, xla.sdy.manual_axes = #sdy<manual_axes{"dp"}>} : (tensor<2x9xf32>) -> (tensor<2x9xf32>, tensor<5xf32>, tensor<7x11xf32>)
+// CHECK-NEXT:    return %[[CALL]]#0, %[[CALL]]#1, %[[CALL]]#2 : tensor<2x9xf32>, tensor<5xf32>, tensor<7x11xf32>
