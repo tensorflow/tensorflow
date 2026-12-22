@@ -29219,6 +29219,203 @@ ENTRY e {
   EXPECT_OK(PartitionComputation(kValidManual, /*num_devices=*/2));
 }
 
+TEST_P(SpmdPartitioningTest,
+       BroadcastOfDegenerateReshapePreservesShardedUnitDims) {
+  // Dropping a trailing sharded size-1 dim and immediately broadcasting back
+  // into a sharded size-1 dim requires zero communication under enzyme opt,
+  // while leaving default behavior unchanged when the flag is off.
+  {
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule m
+ENTRY e {
+  %p = f32[1,35,1] parameter(0), sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  %r = f32[35] reshape(%p), sharding={devices=[2,2]<=[2,2]T(1,0) last_tile_dim_replicate}
+  ROOT %b = f32[2,35,1] broadcast(%r), dimensions={1}, sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+}
+)hlo";
+    ASSERT_OK_AND_ASSIGN(auto module,
+                         PartitionAndCheckValues(kHlo, /*num_devices=*/4,
+                                                 /*reference_module=*/"",
+                                                 /*enable_enzyme_opt=*/true));
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllReduce), 0);
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllGather), 0);
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllToAll), 0);
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kCollectivePermute),
+              0);
+
+    ASSERT_OK_AND_ASSIGN(
+        auto default_module,
+        PartitionComputation(kHlo, /*num_devices=*/4, SpmdPartitionerOptions(),
+                             /*enable_enzyme_opt=*/false));
+    EXPECT_EQ(NumOfInstructions(default_module.get(), HloOpcode::kAllReduce),
+              1);
+  }
+  // Dropping leading sharded size-1 dims ([1,1,72] -> [72] -> [2,1,72]).
+  {
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule m
+ENTRY e {
+  %p = f32[1,1,72] parameter(0), sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  %r = f32[72] reshape(%p), sharding={devices=[2,2]<=[4] last_tile_dim_replicate}
+  ROOT %b = f32[2,1,72] broadcast(%r), dimensions={2}, sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+}
+)hlo";
+    ASSERT_OK_AND_ASSIGN(auto module,
+                         PartitionAndCheckValues(kHlo, /*num_devices=*/4,
+                                                 /*reference_module=*/"",
+                                                 /*enable_enzyme_opt=*/true));
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllReduce), 0);
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllGather), 0);
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllToAll), 0);
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kCollectivePermute),
+              0);
+  }
+  // Scalar reshape dropping all sharded size-1 dims ([1,1,1] -> [] -> [2,1,1]).
+  {
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule m
+ENTRY e {
+  %p = f32[1,1,1] parameter(0), sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  %r = f32[] reshape(%p), sharding={replicated}
+  ROOT %b = f32[2,1,1] broadcast(%r), dimensions={}, sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+}
+)hlo";
+    ASSERT_OK_AND_ASSIGN(auto module,
+                         PartitionAndCheckValues(kHlo, /*num_devices=*/4,
+                                                 /*reference_module=*/"",
+                                                 /*enable_enzyme_opt=*/true));
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllReduce), 0);
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllGather), 0);
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllToAll), 0);
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kCollectivePermute),
+              0);
+  }
+  // Multi-user reshape: broadcast bypasses the intermediate all-reduce while
+  // the other user keeps it.
+  {
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule m
+ENTRY e {
+  %p = f32[1,35,1] parameter(0), sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  %r = f32[35] reshape(%p), sharding={devices=[2,2]<=[2,2]T(1,0) last_tile_dim_replicate}
+  %u = f32[35] negate(%r), sharding={devices=[2,2]<=[2,2]T(1,0) last_tile_dim_replicate}
+  %b = f32[2,35,1] broadcast(%r), dimensions={1}, sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  ROOT %t = (f32[35], f32[2,35,1]) tuple(%u, %b), sharding={{devices=[2,2]<=[2,2]T(1,0) last_tile_dim_replicate}, {devices=[1,2,2]<=[2,2]T(1,0)}}
+}
+)hlo";
+    ASSERT_OK_AND_ASSIGN(
+        auto module,
+        PartitionComputation(kHlo, /*num_devices=*/4, SpmdPartitionerOptions(),
+                             /*enable_enzyme_opt=*/true));
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllReduce), 1);
+    const HloInstruction* root =
+        module->entry_computation()->root_instruction();
+    EXPECT_THAT(root->operand(1), op::Broadcast(op::Reshape(op::Parameter(0))));
+  }
+  // Negative case: output size-1 dim is replicated (all devices in-bounds), so
+  // replication via all-reduce is still required.
+  {
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule m
+ENTRY e {
+  %p = f32[1,35,1] parameter(0), sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  %r = f32[35] reshape(%p), sharding={devices=[2,2]<=[2,2]T(1,0) last_tile_dim_replicate}
+  ROOT %b = f32[2,35,1] broadcast(%r), dimensions={1}, sharding={devices=[1,2,1,2]<=[2,2]T(1,0) last_tile_dim_replicate}
+}
+)hlo";
+    ASSERT_OK_AND_ASSIGN(
+        auto module,
+        PartitionComputation(kHlo, /*num_devices=*/4, SpmdPartitionerOptions(),
+                             /*enable_enzyme_opt=*/true));
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllReduce), 1);
+  }
+  // Negative case: output dim 2 has size > 1 (not a unit dim), so all devices
+  // are in-bounds and all-reduce is still required.
+  {
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule m
+ENTRY e {
+  %p = f32[1,35,1] parameter(0), sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  %r = f32[35] reshape(%p), sharding={devices=[2,2]<=[2,2]T(1,0) last_tile_dim_replicate}
+  ROOT %b = f32[2,35,4] broadcast(%r), dimensions={1}, sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+}
+)hlo";
+    ASSERT_OK_AND_ASSIGN(
+        auto module,
+        PartitionComputation(kHlo, /*num_devices=*/4, SpmdPartitionerOptions(),
+                             /*enable_enzyme_opt=*/true));
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllReduce), 1);
+  }
+}
+
+TEST_P(SpmdPartitioningTest,
+       NarrowBoundaryLocalizerLocalizesReshapedUnitScalar) {
+  // Single-shard DUS update using a pad whose scalar pad value is reshaped from
+  // a [1,1,1] slice of a sharded tensor on the same shard requires zero
+  // all-reduces and zero collective-permutes for the scalar.
+  {
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule m
+ENTRY e {
+  %p0 = f32[9,48,84] parameter(0), sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  %base = f32[10,36,72] parameter(1), sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  %c0 = s32[] constant(0), sharding={replicated}
+  %c35 = s32[] constant(35), sharding={replicated}
+  %sl0 = f32[8,1,1] slice(%p0), slice={[1:9], [41:42], [6:7]}, sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  %sl1 = f32[1,1,1] slice(%p0), slice={[0:1], [41:42], [6:7]}, sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  %r = f32[] reshape(%sl1), sharding={replicated}
+  %pad = f32[10,1,1] pad(%sl0, %r), padding=0_2x0_0x0_0, sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  ROOT %dus = f32[10,36,72] dynamic-update-slice(%base, %pad, %c0, %c35, %c0),
+    sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+}
+)hlo";
+    ASSERT_OK_AND_ASSIGN(auto module,
+                         PartitionAndCheckValues(kHlo, /*num_devices=*/4,
+                                                 /*reference_module=*/"",
+                                                 /*enable_enzyme_opt=*/true));
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllReduce), 0);
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllGather), 0);
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllToAll), 0);
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kCollectivePermute),
+              0);
+
+    ASSERT_OK_AND_ASSIGN(
+        auto default_module,
+        PartitionComputation(kHlo, /*num_devices=*/4, SpmdPartitionerOptions(),
+                             /*enable_enzyme_opt=*/false));
+    EXPECT_GE(NumOfInstructions(default_module.get(), HloOpcode::kAllReduce),
+              1);
+  }
+  // When the [1,1,1] slice lives on a different shard than the update shard,
+  // localization uses a point-to-point collective-permute instead of an
+  // all-reduce, and produces exact numerical results on every device.
+  {
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule m
+ENTRY e {
+  %p0 = f32[9,48,84] parameter(0), sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  %base = f32[10,36,72] parameter(1), sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  %c0 = s32[] constant(0), sharding={replicated}
+  %c35 = s32[] constant(35), sharding={replicated}
+  %sl1 = f32[1,1,1] slice(%p0), slice={[0:1], [5:6], [50:51]}, sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  %r = f32[] reshape(%sl1), sharding={replicated}
+  %b = f32[10,1,1] broadcast(%r), dimensions={}, sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  ROOT %dus = f32[10,36,72] dynamic-update-slice(%base, %b, %c0, %c35, %c0),
+    sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+}
+)hlo";
+    ASSERT_OK_AND_ASSIGN(auto module,
+                         PartitionAndCheckValues(kHlo, /*num_devices=*/4,
+                                                 /*reference_module=*/"",
+                                                 /*enable_enzyme_opt=*/true));
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllReduce), 0);
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllGather), 0);
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllToAll), 0);
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kCollectivePermute),
+              1);
+  }
+}
+
 }  // namespace
 }  // namespace spmd
 }  // namespace xla
