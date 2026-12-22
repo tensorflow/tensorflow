@@ -16,6 +16,7 @@ limitations under the License.
 
 #include <cstddef>
 #include <new>
+#include <utility>
 #include <vector>
 
 // clang-format off
