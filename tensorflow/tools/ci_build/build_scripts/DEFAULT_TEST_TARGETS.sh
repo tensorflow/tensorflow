@@ -19,5 +19,4 @@ DEFAULT_BAZEL_TARGETS="//tensorflow/... \
 -//tensorflow/compiler/tf2tensorrt/... \
 -//tensorflow/core/tpu/... \
 -//tensorflow/go/... \
--//tensorflow/java/... \
 -//tensorflow/tools/toolchains/..."

@@ -113,7 +113,6 @@ EOF
 
 @test "Java library generated license includes all dependencies' licenses" {
   do_external_licenses_check \
-    "//tensorflow/java:libtensorflow_jni.so" \
     "//tensorflow/tools/lib_package:jnilicenses_generate"
 }
 
