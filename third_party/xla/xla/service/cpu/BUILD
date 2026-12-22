@@ -704,13 +704,11 @@ cc_library(
         "//xla/backends/cpu/runtime:function_library",
         "//xla/service:compiled_module",
         "//xla/service:executable",
-        "//xla/service:hlo_module_config",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@llvm-project//llvm:Support",
-        "@llvm-project//llvm:Target",
         "@llvm-project//llvm:TargetParser",
     ],
 )

@@ -1281,8 +1281,8 @@ absl::StatusOr<std::unique_ptr<HloModule>> CpuCompiler::RunHloPasses(
     ABSL_ASSIGN_OR_RETURN(
         jit_target_machine,
         IrCompiler::InferTargetMachine(
-            CompilerTargetOptions(config),
-            IrCompiler::GetCodeGenOptLevel(config), target_machine_options,
+            llvm::TargetOptions(), IrCompiler::GetCodeGenOptLevel(config),
+            target_machine_options,
             /*msan_enabled=*/IrCompiler::HostMsanEnabled()));
   }
 
@@ -1795,7 +1795,7 @@ absl::StatusOr<std::unique_ptr<Executable>> CpuCompiler::RunBackend(
     ir_compiler_options.code_model = llvm::CodeModel::Small;
   }
 
-  auto ir_compiler = IrCompiler::Create(CompilerTargetOptions(module->config()),
+  auto ir_compiler = IrCompiler::Create(llvm::TargetOptions(),
                                         std::move(ir_compiler_options), {});
 
   llvm::PICLevel::Level pic_level =
@@ -1876,8 +1876,7 @@ CpuCompiler::CompileAheadOfTime(std::unique_ptr<HloModule> hlo_module,
   }
   llvm::CodeGenOptLevel opt_level =
       IrCompiler::GetCodeGenOptLevel(hlo_module->config());
-  llvm::TargetOptions target_options =
-      CompilerTargetOptions(hlo_module->config());
+  llvm::TargetOptions target_options;
   std::string features = options.features();
   if (options.sanitize_memory()) {
     IrCompiler::AdjustTargetOptionsForMsan(target_options);

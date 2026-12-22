@@ -20,16 +20,12 @@ limitations under the License.
 #include <string>
 
 #include "absl/status/statusor.h"
-#include "llvm/Target/TargetOptions.h"
 #include "xla/service/compiled_module.h"
 #include "xla/service/cpu/executable.pb.h"
 #include "xla/service/cpu/function_library_loader.h"
 #include "xla/service/executable.h"
-#include "xla/service/hlo_module_config.h"
 
 namespace xla::cpu {
-
-llvm::TargetOptions CompilerTargetOptions(const HloModuleConfig& module_config);
 
 class CpuAotLoader {
  public:
