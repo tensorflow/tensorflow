@@ -12,3 +12,4 @@
    declareConvergentMma(mma.getOperation(), intrinsic, rewriter);
  }
  
+

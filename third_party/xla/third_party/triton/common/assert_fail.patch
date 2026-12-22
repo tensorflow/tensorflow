@@ -1,6 +1,6 @@
---- a/python/triton/experimental/gsan/src/GSanLibrary.cu
-+++ b/python/triton/experimental/gsan/src/GSanLibrary.cu
-@@ -7,11 +7,12 @@ extern "C" GSAN_DEVICE void __assertfail(const char *assertion,
+--- a/python/triton/experimental/gsan/src/GSanTargetNVIDIA.cuh
++++ b/python/triton/experimental/gsan/src/GSanTargetNVIDIA.cuh
+@@ -10,11 +10,12 @@ extern "C" GSAN_DEVICE void __assertfail(const char *assertion,
                                           const char *function,
                                           __SIZE_TYPE__ charSize);
  
@@ -17,5 +17,6 @@
 +// }
  
  namespace gsan {
+ namespace {
  
 

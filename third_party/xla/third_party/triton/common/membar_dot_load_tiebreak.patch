@@ -16,7 +16,7 @@ each CFG node's pre-op gap in `placeBarriers` (`Pass.cpp`) and use
 
 --- a/include/triton/Analysis/Membar/CFGBuilder.h
 +++ b/include/triton/Analysis/Membar/CFGBuilder.h
-@@ -123,6 +123,8 @@ template <typename Facts> struct Node {
+@@ -125,6 +125,8 @@ template <typename Facts> struct Node {
    SmallVector<Edge, 2> next;
    // Index of the first CFG node for op, shared across warp roles.
    unsigned insertionPointId = 0;
@@ -118,8 +118,8 @@ each CFG node's pre-op gap in `placeBarriers` (`Pass.cpp`) and use
  template <typename Facts>
  FailureOr<llvm::BitVector>
  placeRequired(FunctionOpInterface function, const MembarCFG<Facts> &cfg,
-@@ -133,9 +202,20 @@ LogicalResult placeBarriers(ModuleAllocation &moduleAllocation,
-       auto cfg = builder.build(*body, /*expandWarpRoles=*/false);
+@@ -231,10 +300,21 @@ LogicalResult placeBarriers(ModuleAllocation &moduleAllocation,
+       }
        // A shared callee occurs once per role graph. The first role chooses
        // its notification modes. Later roles see the emitted modes as fixed.
 -      for (auto &node : cfg.nodes)
@@ -128,6 +128,7 @@ each CFG node's pre-op gap in `placeBarriers` (`Pass.cpp`) and use
 +      for (auto &node : cfg.nodes) {
          if (distributable.erase(node.op))
            node.effects.arrivalMode = ArrivalMode::Either;
+-      auto releaseArrivals = findReleaseArrivals(cfg);
 +        if (node.insertionCost == 0)
 +          continue;
 +        Block *block = node.op->getBlock();
@@ -137,13 +138,14 @@ each CFG node's pre-op gap in `placeBarriers` (`Pass.cpp`) and use
 +        }
 +        node.tieBreakPenalty = liveLocalLoadBytes.lookup(node.op);
 +      }
++      auto releaseArrivals = findReleaseArrivals(cfg);
        auto [required, optional] =
            discoverDemands(cfg, allocation, sharedFilter);
-       auto sites = placeRequired(function, cfg, required, ACTIONS);
+       auto sites = placeRequired(function, cfg, required, actions);
 
 --- a/lib/Analysis/Membar/Solver.cpp
 +++ b/lib/Analysis/Membar/Solver.cpp
-@@ -20,7 +20,8 @@ template <typename Facts> struct CutSolver {
+@@ -40,7 +40,8 @@ template <typename Facts> struct CutSolver {
    ArrayRef<SyncKind> actions;
  
    std::optional<CutSolution> choose(ArrayRef<Demand> required, bool reverseTies,
@@ -153,7 +155,7 @@ each CFG node's pre-op gap in `placeBarriers` (`Pass.cpp`) and use
  
    void refine(ArrayRef<Demand> required, CutSolution &best,
                SmallVectorImpl<SiteList> &rows, ArrayRef<Score> costs) const;
-@@ -37,6 +38,19 @@ template <typename Facts> struct CutSolver {
+@@ -57,6 +58,19 @@ template <typename Facts> struct CutSolver {
                 : 0;
    }
  
@@ -173,7 +175,7 @@ each CFG node's pre-op gap in `placeBarriers` (`Pass.cpp`) and use
    auto score(const CutSolution &cut) const {
      uint64_t multiWarpCost = 0;
      for (unsigned site : cut.sites.set_bits())
-@@ -44,6 +58,11 @@ template <typename Facts> struct CutSolver {
+@@ -64,6 +78,11 @@ template <typename Facts> struct CutSolver {
                                    actions[site % actions.size()]);
      return std::pair(cut.cost, multiWarpCost);
    }
@@ -185,7 +187,7 @@ each CFG node's pre-op gap in `placeBarriers` (`Pass.cpp`) and use
  };
  
  // Collect reachable sinks when requested. Otherwise keep the first uncovered
-@@ -180,9 +199,9 @@ CutSolver<Facts>::search(const llvm::BitVector &selected,
+@@ -215,9 +234,9 @@ CutSolver<Facts>::search(const llvm::BitVector &selected,
  }
  
  template <typename Facts>
@@ -198,7 +200,7 @@ each CFG node's pre-op gap in `placeBarriers` (`Pass.cpp`) and use
    SmallVector<unsigned> slack, order;
    for (const Node<Facts> &node : cfg.nodes)
      slack.append(actions.size(), node.insertionCost);
-@@ -191,25 +210,35 @@ CutSolver<Facts>::choose(ArrayRef<Demand> required, bool reverseTies,
+@@ -226,25 +245,35 @@ CutSolver<Facts>::choose(ArrayRef<Demand> required, bool reverseTies,
    auto cost = [&](unsigned site) {
      return cfg.nodes[site / actions.size()].insertionCost;
    };
@@ -238,7 +240,7 @@ each CFG node's pre-op gap in `placeBarriers` (`Pass.cpp`) and use
      unsigned siteCost = cost(site);
      if (loopSlack[site] > charge && llvm::all_of(*cut, [&](unsigned id) {
            return (coverage(actions[id % actions.size()]) &
-@@ -217,7 +246,8 @@ CutSolver<Facts>::choose(ArrayRef<Demand> required, bool reverseTies,
+@@ -252,7 +281,8 @@ CutSolver<Facts>::choose(ArrayRef<Demand> required, bool reverseTies,
                   cost(id) == siteCost;
          }))
        site = *llvm::min_element(*cut, [&](unsigned a, unsigned b) {
@@ -248,7 +250,7 @@ each CFG node's pre-op gap in `placeBarriers` (`Pass.cpp`) and use
        });
      unsigned depth = cfg.nodes[site / actions.size()].loopDepth;
      for (unsigned id : *cut) {
-@@ -446,13 +476,30 @@ std::optional<CutSolution> solveMembarCut(const MembarCFG<Facts> &cfg,
+@@ -480,13 +510,30 @@ std::optional<CutSolution> solveMembarCut(const MembarCFG<Facts> &cfg,
      return std::tuple(origin(a), a.sink) < std::tuple(origin(b), b.sink);
    });
    CutSolver<Facts> solver{cfg, actions};
@@ -281,7 +283,7 @@ each CFG node's pre-op gap in `placeBarriers` (`Pass.cpp`) and use
  
    SmallVector<Score> costs;
    costs.reserve(best->sites.size());
-@@ -460,24 +507,35 @@ std::optional<CutSolution> solveMembarCut(const MembarCFG<Facts> &cfg,
+@@ -494,24 +541,35 @@ std::optional<CutSolution> solveMembarCut(const MembarCFG<Facts> &cfg,
      for (SyncKind action : actions)
        costs.emplace_back(node.insertionCost, solver.regionCost(node, action));
  
@@ -328,7 +330,7 @@ each CFG node's pre-op gap in `placeBarriers` (`Pass.cpp`) and use
 
 --- a/unittest/Analysis/MembarCutTest.cpp
 +++ b/unittest/Analysis/MembarCutTest.cpp
-@@ -672,4 +672,92 @@ TEST(MembarCut, BranchBypassesOnlyLegalInsertionPoint) {
+@@ -717,4 +717,92 @@ TEST(MembarCut, BranchBypassesOnlyLegalInsertionPoint) {
    checkPlacements(cfg, demand, [](const llvm::BitVector &) { return false; });
  }
  

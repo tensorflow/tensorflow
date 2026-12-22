@@ -1,0 +1,94 @@
+Updates warp-specialized PTX basic block layout checks in
+`tritongpu_to_ptx.mlir` after LLVM r644409 (integrated in cl/1015659422)
+disabled `MachineBlockPlacement` in NVPTX, so `llc` preserves the LLVM IR block
+order (worker partition before default partition). Remove once Triton
+integrates LLVM >= r644409.
+
+--- a/test/Conversion/tritongpu_to_ptx.mlir
++++ b/test/Conversion/tritongpu_to_ptx.mlir
+@@ -18,13 +18,13 @@
+ // RUN: cat %t/tcgen05-layouts.mlir %t/tcgen05-cta.mlir | %{tmem_ptx} | FileCheck %s --check-prefix=FENCE
+ // RUN: cat %t/tcgen05-layouts.mlir %t/tcgen05-handoff.mlir | %{tmem_ptx} > %t/handoff4.ptx
+ // RUN: cat %t/tcgen05-layouts.mlir %t/tcgen05-handoff.mlir | sed 's/num_warps(4)/num_warps(8)/; /!producer =/s/#blocked4/#blocked8/' | %{tmem_ptx} > %t/handoff8.ptx
+-// RUN: FileCheck %s --check-prefixes=PRODUCER,WARPS4 < %t/handoff4.ptx
+-// RUN: FileCheck %s --check-prefixes=PRODUCER,WARPS8 < %t/handoff8.ptx
+-// RUN: FileCheck %s --check-prefix=CONSUMER < %t/handoff4.ptx
+-// RUN: FileCheck %s --check-prefix=CONSUMER < %t/handoff8.ptx
++// RUN: FileCheck %s --check-prefix=PRODUCER < %t/handoff4.ptx
++// RUN: FileCheck %s --check-prefix=PRODUCER < %t/handoff8.ptx
++// RUN: FileCheck %s --check-prefixes=CONSUMER,WARPS4 < %t/handoff4.ptx
++// RUN: FileCheck %s --check-prefixes=CONSUMER,WARPS8 < %t/handoff8.ptx
+ // RUN: cat %t/tcgen05-layouts.mlir %t/tcgen05-handoff.mlir | sed '/ttng.tc_gen5_fence/d' | %{tmem_ptx} > %t/auto-handoff.ptx
+-// RUN: FileCheck %s --check-prefixes=PRODUCER,WARPS4 < %t/auto-handoff.ptx
+-// RUN: FileCheck %s --check-prefix=CONSUMER < %t/auto-handoff.ptx
++// RUN: FileCheck %s --check-prefix=PRODUCER < %t/auto-handoff.ptx
++// RUN: FileCheck %s --check-prefixes=CONSUMER,WARPS4 < %t/auto-handoff.ptx
+ 
+ // DEFINE: %{mma_inputs} = cat %t/tcgen05-layouts.mlir %t/tcgen05-mma-layouts.mlir
+ // RUN: %{mma_inputs} %t/tcgen05-acc-reuse.mlir | %{tmem_ptx} | FileCheck %s --check-prefix=REUSE
+@@ -121,8 +121,6 @@
+   // Use register-only producers so no global load forces a warp barrier.
+   // Check each partition independently of its position in the PTX.
+   // PRODUCER-LABEL: .entry tcgen05_fence_handoff(
+-  // WARPS4: mbarrier.init.{{.*}}, 4;
+-  // WARPS8: mbarrier.init.{{.*}}, 8;
+   // PRODUCER: tcgen05.st.sync.aligned
+   // PRODUCER: tcgen05.wait::st.sync.aligned
+   // PRODUCER: tcgen05.fence::before_thread_sync
+@@ -132,6 +130,8 @@
+   // PRODUCER-NOT: bar.warp.sync
+   // PRODUCER: mbarrier.arrive.
+   // CONSUMER-LABEL: .entry tcgen05_fence_handoff(
++  // WARPS4: mbarrier.init.{{.*}}, 4;
++  // WARPS8: mbarrier.init.{{.*}}, 8;
+   // CONSUMER: mbarrier.try_wait.parity
+   // CONSUMER: tcgen05.fence::after_thread_sync
+   // CONSUMER-NOT: tcgen05.fence
+@@ -322,7 +322,12 @@
+ !result = !ttg.memdesc<128x64xf32, #row_major, #ttg.shared_memory, mutable>
+ module attributes {ttg.target = "cuda:100", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
+   // LAUNCH-LABEL: .entry tcgen05_mma_launch(
+-  // LAUNCH: bra [[WORKER:\$L__BB[0-9]+_[0-9]+]];
++  // LAUNCH: bra [[DEFAULT:\$L__BB[0-9]+_[0-9]+]];
++  // LAUNCH: barrier.sync 1;
++  // LAUNCH-NOT: tcgen05.ld.sync.aligned
++  // LAUNCH: tcgen05.fence::after_thread_sync
++  // LAUNCH: tcgen05.ld.sync.aligned
++  // LAUNCH: [[DEFAULT]]:
+   // LAUNCH: tcgen05.commit.
+   // LAUNCH: mbarrier.try_wait.parity
+   // LAUNCH: tcgen05.fence::after_thread_sync
+@@ -330,11 +335,6 @@
+   // LAUNCH: tcgen05.fence::before_thread_sync
+   // LAUNCH: barrier.sync 1;
+   // LAUNCH: tcgen05.ld.sync.aligned
+-  // LAUNCH: [[WORKER]]:
+-  // LAUNCH: barrier.sync 1;
+-  // LAUNCH-NOT: tcgen05.ld.sync.aligned
+-  // LAUNCH: tcgen05.fence::after_thread_sync
+-  // LAUNCH: tcgen05.ld.sync.aligned
+   tt.func public @tcgen05_mma_launch(%a: !a, %b: !b, %dst: !out, %result: !result) {
+     %zero = arith.constant 0 : i32
+     %true = arith.constant true
+@@ -365,7 +365,12 @@
+ // returning, and the default warps must acquire it after the join.
+ module attributes {ttg.target = "cuda:100", "ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32} {
+   // JOIN-LABEL: .entry tcgen05_mma_join(
++  // JOIN: bra [[DEFAULT:\$L__BB[0-9]+_[0-9]+]];
++  // JOIN: barrier.sync 1;
+   // JOIN: bra [[WORKER:\$L__BB[0-9]+_[0-9]+]];
++  // JOIN: [[WORKER_JOIN:\$L__BB[0-9]+_[0-9]+]]:
++  // JOIN-NEXT: barrier.sync 1;
++  // JOIN: [[DEFAULT]]:
+   // JOIN: barrier.sync 1;
+   // JOIN: tcgen05.fence::after_thread_sync
+   // JOIN-NOT: barrier.sync 1;
+@@ -377,7 +382,7 @@
+   // JOIN: tcgen05.fence::after_thread_sync
+   // JOIN-NOT: barrier.sync 1;
+   // JOIN: tcgen05.fence::before_thread_sync
+-  // JOIN: barrier.sync 1;
++  // JOIN: bra.uni [[WORKER_JOIN]];
+   tt.func public @tcgen05_mma_join(%a: !a, %b: !b, %dst: !out) {
+     %acc = ttng.tmem_alloc : () -> !acc
+     %done = ttg.local_alloc : () -> !bar

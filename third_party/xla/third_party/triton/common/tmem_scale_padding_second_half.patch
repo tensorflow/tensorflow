@@ -21,7 +21,7 @@ XLA.
 
 --- a/lib/Dialect/TritonNvidiaGPU/IR/TensorMemoryUtils.cpp
 +++ b/lib/Dialect/TritonNvidiaGPU/IR/TensorMemoryUtils.cpp
-@@ -226,6 +226,21 @@ lowerTMemLdSt(const LinearLayout &cvt, int maxnreg, int bitwidth,
+@@ -244,6 +244,21 @@ lowerTMemLdSt(const LinearLayout &cvt, int maxnreg, int bitwidth,
        auto row = reps.getBasis(kLane, 4, kRow);
        auto col = reps.getBasis(kLane, 4, kCol);
        secondHalfOffset = (row << 16) | col;

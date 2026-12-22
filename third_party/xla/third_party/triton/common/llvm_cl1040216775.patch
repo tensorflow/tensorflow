@@ -83,7 +83,7 @@
 
 --- a/third_party/amd/backend/compiler.py
 +++ b/third_party/amd/backend/compiler.py
-@@ -739,13 +739,13 @@ class HIPBackend(BaseBackend):
+@@ -792,13 +792,13 @@ class HIPBackend(BaseBackend):
          # LLVM-IR (MLIR) -> LLVM-IR (LLVM)
          llvm.init_targets()
          context = llvm.context()

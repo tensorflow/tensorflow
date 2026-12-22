@@ -5,7 +5,7 @@ diff --git b/BUILD b/BUILD
 new file mode 100644
 --- /dev/null
 +++ b/BUILD
-@@ -0,0 +1,1315 @@
+@@ -0,0 +1,1316 @@
 +# This package imports OpenAI's Triton (https://github.com/triton-lang/triton).
 +
 +# copybara:uncomment load("@rules:copybara.bzl", "copybara_config_test")
@@ -871,6 +871,7 @@ new file mode 100644
 +    ]),
 +    hdrs = glob([
 +        "include/triton/Conversion/TritonGPUToLLVM/*.h",
++        "include/triton/Conversion/TritonInstrumentToLLVM/*.h",
 +        "lib/Conversion/TritonGPUToLLVM/*.h",
 +    ]),
 +    copts = select({
@@ -1326,7 +1327,7 @@ diff --git b/python/BUILD b/python/BUILD
 new file mode 100644
 --- /dev/null
 +++ b/python/BUILD
-@@ -0,0 +1,262 @@
+@@ -0,0 +1,274 @@
 +# NOTE: Do not depend on any targets from this directory,
 +# but use //third_party/py/triton instead.
 +
@@ -1373,6 +1374,16 @@ new file mode 100644
 +)
 +
 +cc_library(
++    name = "gsan_headers",
++    hdrs = [
++        "triton/experimental/gsan/src/Compat.h",
++        "triton/experimental/gsan/src/GSan.h",
++    ],
++    includes = [".."],
++    visibility = ["@triton//:__subpackages__"],
++)
++
++cc_library(
 +    name = "gsan",
 +    srcs = [
 +        "triton/experimental/gsan/src/gsan_profile.cc",
@@ -1380,15 +1391,16 @@ new file mode 100644
 +    ],
 +    hdrs = [
 +        "triton/experimental/gsan/src/AllocationProfile.h",
-+        "triton/experimental/gsan/src/Compat.h",
-+        "triton/experimental/gsan/src/GSan.h",
 +        "triton/experimental/gsan/src/TMA.cuh",
 +    ],
 +    copts = ["-fexceptions"],
 +    features = ["-use_header_modules"],
 +    includes = [".."],
 +    visibility = ["@triton//:__subpackages__"],
-+    deps = ["//third_party/nanobind"],
++    deps = [
++        ":gsan_headers",
++        "//third_party/nanobind",
++    ],
 +)
 +
 +pybind_extension(
@@ -1427,6 +1439,7 @@ new file mode 100644
 +    hdrs = [
 +        "triton/experimental/gsan/src/Compat.h",
 +        "triton/experimental/gsan/src/GSan.h",
++        "triton/experimental/gsan/src/GSanTargetNVIDIA.cuh",
 +        "triton/experimental/gsan/src/Hash.cuh",
 +        "triton/experimental/gsan/src/TMA.cuh",
 +    ],
@@ -1594,7 +1607,7 @@ diff --git b/python/test/BUILD b/python/test/BUILD
 new file mode 100644
 --- /dev/null
 +++ b/python/test/BUILD
-@@ -0,0 +1,224 @@
+@@ -0,0 +1,226 @@
 +load("//third_party/py/pytest:pytest_defs.bzl", "pytest_test")
 +load(
 +    "//third_party/py/triton/google:triton_test.bzl",
@@ -1617,6 +1630,8 @@ new file mode 100644
 +]
 +
 +_multi_test_srcs = _conftest + [
++    "gsan/conftest.py",
++    "gsan/gsan_helpers.py",
 +    "gsan/test_gsan.py",
 +    "gsan/test_gsan_failures.py",
 +    "unit/language/print_helper.py",
@@ -2128,7 +2143,7 @@ diff --git b/third_party/amd/BUILD b/third_party/amd/BUILD
 new file mode 100644
 --- /dev/null
 +++ b/third_party/amd/BUILD
-@@ -0,0 +1,397 @@
+@@ -0,0 +1,398 @@
 +load("@rules_cc//cc:cc_library.bzl", "cc_library")
 +load("@llvm-project//mlir:tblgen.bzl", "gentbl_cc_library", "td_library")
 +
@@ -2374,6 +2389,7 @@ new file mode 100644
 +        "@triton//:TritonDialects",
 +        "@triton//:TritonGPUToLLVM",
 +        "@triton//:TritonTools",
++        "@triton//python:gsan_headers",
 +    ],
 +)
 +

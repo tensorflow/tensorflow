@@ -3,7 +3,7 @@ memdesc_reshape encoding inference.
 
 --- a/lib/Dialect/TritonGPU/IR/Ops.cpp
 +++ b/lib/Dialect/TritonGPU/IR/Ops.cpp
-@@ -619,8 +619,10 @@ static LogicalResult inferMemDescReshapeOpEncoding(ArrayRef<int64_t> srcShape,
+@@ -627,8 +627,10 @@ static LogicalResult inferMemDescReshapeOpEncoding(ArrayRef<int64_t> srcShape,
              mmaEncoding.getTransposed(), mmaEncoding.getElementBitWidth(),
              mmaEncoding.getPadding(), CGALayout);
          auto srcLL = toLinearLayout(srcShape, srcEnc);
