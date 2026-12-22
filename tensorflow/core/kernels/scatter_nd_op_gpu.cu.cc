@@ -107,7 +107,9 @@ __global__ void ScatterNdOpKernel(
 
   for (Eigen::DenseIndex index :
        GpuGridRangeX<Eigen::DenseIndex>(num_indices)) {
-    Eigen::DenseIndex i = 0;
+    // Accumulate the linear output offset in int64_t regardless of Index width
+    // so large leading-dimension products cannot truncate on 32-bit platforms.
+    int64_t i = 0;
     bool out_of_bounds = false;
 #pragma unroll
     for (int dim = 0; dim < IXDIM; ++dim) {
@@ -117,8 +119,8 @@ __global__ void ScatterNdOpKernel(
       if (!FastBoundsCheck(ix_d, output_shape_prefix[dim])) {
         out_of_bounds = true;
       } else {
-        i += static_cast<Eigen::DenseIndex>(ix_d) * batch_strides[dim] *
-             slice_size;
+        i += static_cast<int64_t>(ix_d) * batch_strides[dim] *
+             static_cast<int64_t>(slice_size);
       }
     }
     if (!out_of_bounds) {

@@ -919,6 +919,30 @@ absl::Status PrepareAndValidateInputs(const TensorShape& params_shape,
   // slices at a time.
   Index total_nd = params_shape.dims();
 
+  // Check that the product of the leading ("batch") dimensions --
+  // params_shape[0, *slice_dim) -- fits in Index. This product determines
+  // the per-dimension strides ScatterNdFunctor uses to compute the
+  // accumulated linear output offset. Unlike slice_size below, previously only
+  // dim_size(0) was validated in isolation, so a shape such as
+  // [1, 46342, 46341] with 3-D indices passed validation while overflowing
+  // int32 index accumulation in the functor.
+  int64_t batch_volume_big = 1;
+  for (int64_t i = 0; i < *slice_dim && i < total_nd; ++i) {
+    const int64_t dim_size = params_shape.dim_size(i);
+    if (dim_size == 0) {
+      batch_volume_big = 0;
+      break;
+    }
+    if (batch_volume_big > std::numeric_limits<Index>::max() / dim_size) {
+      return errors::InvalidArgument(
+          "Product of the leading (batch) dimensions of params_shape=",
+          params_shape.DebugString(), " is too large for ",
+          DataTypeString(DataTypeToEnum<Index>::v()),
+          " indexing: exceeds ", std::numeric_limits<Index>::max());
+    }
+    batch_volume_big *= dim_size;
+  }
+
   int64_t slice_size_big = 1;
   for (int64_t i = *slice_dim; i < total_nd; ++i) {
     slice_size_big *= params_shape.dim_size(i);

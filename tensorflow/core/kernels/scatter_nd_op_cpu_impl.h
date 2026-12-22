@@ -22,6 +22,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <atomic>
+#include <cstdint>
 #include <type_traits>
 
 #include "unsupported/Eigen/CXX11/Tensor"  // from @eigen_archive
@@ -168,7 +169,10 @@ struct ScatterNdFunctor<CPUDevice, T, Index, OP, IXDIM> {
 
     const Eigen::DenseIndex batch_size = Tindices.dimension(0);
 
-    Eigen::DenseIndex batch_strides[IXDIM];
+    // Compute strides and accumulated linear offsets in int64_t regardless of
+    // Index width so leading-dimension products exceeding INT32_MAX cannot
+    // truncate to a negative offset and trigger an out-of-bounds access.
+    int64_t batch_strides[IXDIM];
     if (IXDIM > 0) {
       batch_strides[IXDIM - 1] = 1;
     }
@@ -184,12 +188,12 @@ struct ScatterNdFunctor<CPUDevice, T, Index, OP, IXDIM> {
       const Eigen::DenseIndex update_stride = is_scalar_update ? 0 : 1;
       for (Eigen::DenseIndex loc = 0; loc < batch_size;
            ++loc, update_data += update_stride) {
-        Eigen::DenseIndex i = 0;
+        int64_t i = 0;
         bool out_of_bounds = false;
         for (int dim = 0; dim < IXDIM; ++dim) {
           const Index ix_d = internal::SubtleMustCopy(Tindices(loc, dim));
           out_of_bounds |= !FastBoundsCheck(ix_d, output_shape_prefix[dim]);
-          i += ix_d * batch_strides[dim];
+          i += static_cast<int64_t>(ix_d) * batch_strides[dim];
         }
         if (TF_PREDICT_FALSE(out_of_bounds)) {
           error_loc = loc;
@@ -199,12 +203,12 @@ struct ScatterNdFunctor<CPUDevice, T, Index, OP, IXDIM> {
       }
     } else {
       for (Eigen::DenseIndex loc = 0; loc < batch_size; ++loc) {
-        Eigen::DenseIndex i = 0;
+        int64_t i = 0;
         bool out_of_bounds = false;
         for (int dim = 0; dim < IXDIM; ++dim) {
           const Index ix_d = internal::SubtleMustCopy(Tindices(loc, dim));
           out_of_bounds |= !FastBoundsCheck(ix_d, output_shape_prefix[dim]);
-          i += ix_d * batch_strides[dim];
+          i += static_cast<int64_t>(ix_d) * batch_strides[dim];
         }
         if (TF_PREDICT_FALSE(out_of_bounds)) {
           error_loc = loc;

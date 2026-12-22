@@ -555,6 +555,22 @@ TEST_F(ScatterNdOpTest, Error_IndexOutOfRange) {
       << s;
 }
 
+TEST_F(ScatterNdOpTest, Error_BatchDimensionProductOverflowsIndex) {
+  MakeOp(DT_FLOAT, DT_INT32);
+
+  // Each individual leading dimension fits in int32, and dim_size(0) == 1,
+  // but 46342 * 46341 = 2,147,534,622 > INT32_MAX. This must be rejected
+  // during validation before allocating output storage or entering the functor.
+  AddInputFromArray<int32_t>(TensorShape({1, 3}), {0, 0, 0});
+  AddInputFromArray<float>(TensorShape({1}), {1});
+  AddInputFromArray<int32_t>(TensorShape({3}), {1, 46342, 46341});
+  absl::Status s = RunOpKernel();
+  EXPECT_FALSE(s.ok());
+  EXPECT_TRUE(absl::StrContains(s.ToString(),
+                                "Product of the leading (batch) dimensions"))
+      << s;
+}
+
 class ScatterNdOpErrorOnBadIndicesTest : public OpsTestBase {
  protected:
   void MakeOp(DataType variable_type, DataType index_type) {
