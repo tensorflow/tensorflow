@@ -77,6 +77,7 @@ limitations under the License.
 #include "xla/backends/gpu/codegen/triton/fusion.h"
 #include "xla/backends/gpu/codegen/triton/triton_kernel_source.h"
 #include "xla/backends/gpu/codegen/triton/xtile_compiler.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/backends/gpu/runtime/custom_kernel_thunk.h"
@@ -90,6 +91,7 @@ limitations under the License.
 #include "xla/codegen/emitters/kernel_arguments.h"
 #include "xla/codegen/llvm_kernel_source.h"
 #include "xla/codegen/mlir_kernel_source.h"
+#include "xla/codegen/xtile/block_level_parameters.h"
 #include "xla/future.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/analysis/interval.h"
@@ -824,21 +826,23 @@ ThreadBlockSpecializedFusion::CreateAndLowerMLIRModule(
 
     if (nested_analysis.emitter_fusion_kind() ==
         HloFusionAnalysis::EmitterFusionKind::kTriton) {
-      ABSL_ASSIGN_OR_RETURN(std::optional<TritonFusion::LaunchConfig> launch_config,
-                       TritonFusion::GetLaunchConfig(&nested_analysis));
-      TF_RET_CHECK(launch_config.has_value());
+      TF_RET_CHECK(nested_analysis.fusion_backend_config()
+                       .has_block_level_fusion_config());
+      xtile::BlockLevelParameters block_level_parameters =
+          xtile::BlockLevelParameters::FromBlockLevelFusionConfig(
+              nested_analysis.fusion_backend_config()
+                  .block_level_fusion_config());
 
       ABSL_ASSIGN_OR_RETURN(
           TritonKernelSource triton_source,
           CreateTritonModule(nested_fn_name, *leaf_spec.fusion, device_info_,
-                             launch_config->block_level_parameters,
-                             mlir_context));
+                             block_level_parameters, mlir_context));
       ABSL_ASSIGN_OR_RETURN(
           triton_source,
-          LowerTritonToLlvmDialect(
-              nested_fn_name, *fusion.GetModule(), device_info_,
-              launch_config->block_level_parameters, std::move(triton_source),
-              mlir_context, /*is_xla_fusion=*/true));
+          LowerTritonToLlvmDialect(nested_fn_name, *fusion.GetModule(),
+                                   device_info_, block_level_parameters,
+                                   std::move(triton_source), mlir_context,
+                                   /*is_xla_fusion=*/true));
       nested_module = std::move(triton_source).TakeModule();
     } else {
       std::unique_ptr<MlirKernelEmitter> nested_emitter =
