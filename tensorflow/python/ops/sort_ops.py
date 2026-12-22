@@ -152,10 +152,14 @@ def argsort(values, axis=-1, direction='ASCENDING', stable=False, name=None):
 
 
 _NEG_ZERO_BITCAST_SPECS = {
-    dtypes.bfloat16: (dtypes.int16, dtypes.int16, -0x8000),
-    dtypes.float16: (dtypes.int16, dtypes.int16, -0x8000),
-    dtypes.float32: (dtypes.int32, dtypes.int64, -0x80000000),
-    dtypes.float64: (dtypes.int64, dtypes.int64, -0x8000000000000000),
+    dtypes.bfloat16: (dtypes.int16, dtypes.int16, np.int16(-0x8000)),
+    dtypes.float16: (dtypes.int16, dtypes.int16, np.int16(-0x8000)),
+    dtypes.float32: (dtypes.int32, dtypes.int64, np.int64(-0x80000000)),
+    dtypes.float64: (
+        dtypes.int64,
+        dtypes.int64,
+        np.int64(-0x8000000000000000),
+    ),
 }
 
 
