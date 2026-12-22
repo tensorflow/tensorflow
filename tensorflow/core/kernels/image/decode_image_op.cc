@@ -883,6 +883,15 @@ class DecodeImageV2Op : public OpKernel {
     OP_REQUIRES(
         context, width > 0 && height > 0,
         absl::InvalidArgumentError("Invalid image dimensions in JXL header"));
+    // Verify that width and height are not too large (matching DecodePng):
+    // check individual dimensions before multiplying to avoid overflow.
+    OP_REQUIRES(
+        context,
+        width < (1LL << 27) && height < (1LL << 27) &&
+            static_cast<int64_t>(width) * static_cast<int64_t>(height) <
+                (1LL << 29),
+        absl::InvalidArgumentError(absl::StrCat(
+            "JXL size too large for int: ", width, " by ", height)));
     OP_REQUIRES(context, channels == 1 || channels == 3 || channels == 4,
                 absl::InvalidArgumentError(absl::StrCat(
                     "JXL only supports 1, 3, or 4 channels, got ", channels)));

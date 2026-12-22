@@ -161,6 +161,18 @@ class DecodeImageOpTest(test.TestCase):
     ):
       self.evaluate(image_ops.decode_image(data))
 
+  @test_util.run_in_graph_and_eager_modes
+  def testOversizedJxlDimensions(self):
+    # Minimal JXL headers from #131097 declaring huge dimensions:
+    # - 129 x 1,073,171,732 (exceeds single-dimension bound)
+    # - 262,119 x 524,238 (exceeds total-pixel bound)
+    for hex_data in ("ff0a0084279aeeff", "ff0a34ffff03c7f82ce490"):
+      data = bytes.fromhex(hex_data)
+      with self.assertRaisesRegex(
+          errors_impl.InvalidArgumentError, "JXL size too large for int"
+      ):
+        self.evaluate(image_ops.decode_image(data))
+
 
 if __name__ == "__main__":
   test.main()
