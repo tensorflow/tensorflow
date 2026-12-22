@@ -13,15 +13,17 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#ifndef XLA_CODEGEN_XTILE_ANCHOR_REF_H_
-#define XLA_CODEGEN_XTILE_ANCHOR_REF_H_
+#ifndef XLA_CODEGEN_XTILE_TILING_CONFIG_H_
+#define XLA_CODEGEN_XTILE_TILING_CONFIG_H_
 
 #include <cstdint>
 #include <optional>
 #include <string>
 
+#include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "xla/codegen/xtile/xtile_config.pb.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 
@@ -47,6 +49,15 @@ absl::StatusOr<AnchorRef> ResolveAnchorRef(const HloComputation& computation,
 absl::StatusOr<std::string> FormatAnchorRef(const HloComputation& computation,
                                             AnchorRef anchor);
 
+// Checks anchor references and tile sizes against the fusion body. Tiling
+// analysis separately checks whether the tiles can propagate through the body.
+absl::Status VerifyTilingConfig(const HloComputation& fusion,
+                                const TilingConfig& config);
+
+// Rejects mixed formats. Leaves legacy-only configs to their consumers.
+absl::Status VerifyTilingConfig(const HloComputation& fusion,
+                                const BlockLevelFusionConfig& config);
+
 }  // namespace xla::xtile
 
-#endif  // XLA_CODEGEN_XTILE_ANCHOR_REF_H_
+#endif  // XLA_CODEGEN_XTILE_TILING_CONFIG_H_
