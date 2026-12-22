@@ -302,6 +302,7 @@ limitations under the License.
 #include "xla/pjrt/distributed/key_value_store_interface.h"
 #include "xla/service/buffer_assignment.h"
 #include "xla/service/buffer_value.h"
+#include "xla/service/collective_ops_utils.h"
 #include "xla/service/collective_utils.h"
 #include "xla/service/compilation_stats.h"
 #include "xla/service/compiled_module.h"
@@ -1198,7 +1199,9 @@ absl::Status RunCollectiveOptimizationPasses(
   collectives_pipeline.AddPass<LegalizeCollectiveDomain>();
   collectives_pipeline.AddPass<RaggedAllToAllCanonicalizer>();
 
-  if (debug_options.xla_gpu_unsupported_enable_ragged_all_to_all_decomposer()) {
+  const RaggedAllToAllImplSelection ragged_impl =
+      ResolveRaggedAllToAllImpl(debug_options);
+  if (ragged_impl.reference_decomposer) {
     collectives_pipeline.AddPass<RaggedAllToAllDecomposer>();
   }
 
@@ -1214,9 +1217,7 @@ absl::Status RunCollectiveOptimizationPasses(
   // `fast_interconnect_slice_size` can be 0 if the slice size is 0 and the
   // override flag is not set. In this case, we should not run the
   // RaggedAllToAllMultiHostDecomposer.
-  if (debug_options
-          .xla_gpu_unsupported_enable_ragged_all_to_all_multi_host_decomposer() &&  // NOLINT
-      fast_interconnect_slice_size > 0) {
+  if (ragged_impl.multi_host_decomposer && fast_interconnect_slice_size > 0) {
     collectives_pipeline.AddPass<RaggedAllToAllMultiHostDecomposer>(
         fast_interconnect_slice_size);
   }

@@ -26,6 +26,7 @@ limitations under the License.
 #include <vector>
 
 #include "absl/algorithm/container.h"
+#include "absl/base/call_once.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
@@ -53,6 +54,7 @@ limitations under the License.
 #include "xla/side_effect_util.h"
 #include "xla/status_macros.h"
 #include "xla/util.h"
+#include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
 
 namespace xla {
@@ -923,8 +925,183 @@ void ClearCollectiveGroupKey(HloInstruction& instruction) {
 // Collective execution utilities.
 //===----------------------------------------------------------------------===//
 
+namespace {
+
+std::vector<std::string> DeprecatedRaggedAllToAllFlags(
+    const DebugOptions& opts) {
+  std::vector<std::string> flags;
+  if (!opts.xla_gpu_unsupported_use_ragged_all_to_all_one_shot_kernel()) {
+    flags.push_back(
+        "xla_gpu_unsupported_use_ragged_all_to_all_one_shot_kernel");
+  }
+  if (!opts.xla_gpu_experimental_ragged_all_to_all_use_barrier_with_nccl()) {
+    flags.push_back(
+        "xla_gpu_experimental_ragged_all_to_all_use_barrier_with_nccl");
+  }
+  if (opts.xla_gpu_experimental_ragged_all_to_all_use_device_kernel()) {
+    flags.push_back("xla_gpu_experimental_ragged_all_to_all_use_device_kernel");
+  }
+  if (opts.xla_gpu_allow_ragged_all_to_all_nccl_send_recv_fallback()) {
+    flags.push_back("xla_gpu_allow_ragged_all_to_all_nccl_send_recv_fallback");
+  }
+  if (opts.xla_gpu_unsupported_enable_ragged_all_to_all_decomposer()) {
+    flags.push_back("xla_gpu_unsupported_enable_ragged_all_to_all_decomposer");
+  }
+  if (!opts.xla_gpu_unsupported_enable_ragged_all_to_all_multi_host_decomposer()) {  // NOLINT(whitespace/line_length)
+    flags.push_back(
+        "xla_gpu_unsupported_enable_ragged_all_to_all_multi_host_decomposer");
+  }
+  if (opts.xla_gpu_enable_gxl_ragged_all_to_all()) {
+    flags.push_back("xla_gpu_enable_gxl_ragged_all_to_all");
+  }
+  return flags;
+}
+
+void WarnDeprecatedRaggedAllToAllFlags(absl::Span<const std::string> flags,
+                                       bool honored,
+                                       bool disabled_multi_host_decomposer) {
+  std::string message = absl::StrCat(
+      "Deprecated ragged-all-to-all flag(s) ", absl::StrJoin(flags, ", "),
+      honored ? " are still honored. "
+              : " are ignored because xla_gpu_ragged_all_to_all_impl is set. ",
+      "They will be removed in July 2027. "
+      "Use --xla_gpu_ragged_all_to_all_impl=one_shot|device_kernel|"
+      "nccl_fallback|gxl|reference_decomposer.");
+  if (disabled_multi_host_decomposer) {
+    absl::StrAppend(&message,
+                    " The multi-host decomposer is disabled so the device "
+                    "kernel carries inter-slice traffic with GIN.");
+  }
+  static absl::once_flag honored_once;
+  static absl::once_flag overridden_once;
+  absl::once_flag& once = honored ? honored_once : overridden_once;
+  absl::call_once(once, [message] { LOG(WARNING) << message; });
+}
+
+void WarnDeprecatedRaggedAllToAllMode(const DebugOptions& opts) {
+  const DebugOptions::CollectivesMode mode =
+      opts.xla_gpu_ragged_all_to_all_mode();
+  if (mode != DebugOptions::COLLECTIVES_SYMMETRIC_MEMORY &&
+      mode != DebugOptions::COLLECTIVES_PEER_MEMORY) {
+    return;
+  }
+  static absl::once_flag once;
+  absl::call_once(once, [] {
+    LOG(WARNING)
+        << "Deprecated flag xla_gpu_ragged_all_to_all_mode is still honored "
+           "until July 2027. Use --xla_gpu_ragged_all_to_all_impl to select "
+           "the ragged-all-to-all implementation.";
+  });
+}
+
+void ApplyRaggedAllToAllImpl(RaggedAllToAllImplSelection& selection) {
+  switch (selection.impl) {
+    case DebugOptions::RAGGED_ALL_TO_ALL_IMPL_DEVICE_KERNEL:
+      selection.one_shot_kernel = false;
+      selection.barrier_with_nccl = false;
+      selection.use_device_kernel = true;
+      selection.allow_nccl_fallback = false;
+      selection.reference_decomposer = false;
+      selection.multi_host_decomposer = false;
+      selection.force_symmetric_buffer = true;
+      selection.enable_gxl = false;
+      break;
+    case DebugOptions::RAGGED_ALL_TO_ALL_IMPL_NCCL_FALLBACK:
+      selection.one_shot_kernel = false;
+      selection.barrier_with_nccl = false;
+      selection.use_device_kernel = false;
+      selection.allow_nccl_fallback = true;
+      selection.reference_decomposer = false;
+      selection.multi_host_decomposer = true;
+      selection.force_symmetric_buffer = false;
+      selection.enable_gxl = false;
+      break;
+    case DebugOptions::RAGGED_ALL_TO_ALL_IMPL_REFERENCE_DECOMPOSER:
+      selection.one_shot_kernel = false;
+      selection.barrier_with_nccl = false;
+      selection.use_device_kernel = false;
+      selection.allow_nccl_fallback = false;
+      selection.reference_decomposer = true;
+      selection.multi_host_decomposer = false;
+      selection.force_symmetric_buffer = false;
+      selection.enable_gxl = false;
+      break;
+    case DebugOptions::RAGGED_ALL_TO_ALL_IMPL_GXL:
+      selection.one_shot_kernel = false;
+      selection.barrier_with_nccl = false;
+      selection.use_device_kernel = false;
+      selection.allow_nccl_fallback = false;
+      selection.reference_decomposer = false;
+      selection.multi_host_decomposer = false;
+      selection.force_symmetric_buffer = false;
+      selection.enable_gxl = true;
+      break;
+    case DebugOptions::RAGGED_ALL_TO_ALL_IMPL_ONE_SHOT:
+    default:
+      selection.one_shot_kernel = true;
+      selection.barrier_with_nccl = true;
+      selection.use_device_kernel = false;
+      selection.allow_nccl_fallback = false;
+      selection.reference_decomposer = false;
+      selection.multi_host_decomposer = true;
+      selection.force_symmetric_buffer = false;
+      selection.enable_gxl = false;
+      break;
+  }
+}
+
+}  // namespace
+
+RaggedAllToAllImplSelection ResolveRaggedAllToAllImpl(
+    const DebugOptions& opts) {
+  RaggedAllToAllImplSelection selection;
+  selection.impl = opts.xla_gpu_ragged_all_to_all_impl();
+  selection.enable_gxl = opts.xla_gpu_enable_gxl_ragged_all_to_all();
+  selection.collectives_mode = opts.xla_gpu_ragged_all_to_all_mode();
+  WarnDeprecatedRaggedAllToAllMode(opts);
+
+  const std::vector<std::string> deprecated_flags =
+      DeprecatedRaggedAllToAllFlags(opts);
+  const bool legacy = !deprecated_flags.empty();
+  const bool impl_is_one_shot =
+      selection.impl == DebugOptions::RAGGED_ALL_TO_ALL_IMPL_ONE_SHOT;
+
+  if (legacy && impl_is_one_shot) {
+    selection.legacy_flags_honored = true;
+    selection.one_shot_kernel =
+        opts.xla_gpu_unsupported_use_ragged_all_to_all_one_shot_kernel();
+    selection.barrier_with_nccl =
+        opts.xla_gpu_experimental_ragged_all_to_all_use_barrier_with_nccl();
+    selection.use_device_kernel =
+        opts.xla_gpu_experimental_ragged_all_to_all_use_device_kernel();
+    selection.allow_nccl_fallback =
+        opts.xla_gpu_allow_ragged_all_to_all_nccl_send_recv_fallback();
+    selection.reference_decomposer =
+        opts.xla_gpu_unsupported_enable_ragged_all_to_all_decomposer();
+    selection.multi_host_decomposer =
+        opts.xla_gpu_unsupported_enable_ragged_all_to_all_multi_host_decomposer();  // NOLINT(whitespace/line_length)
+    selection.force_symmetric_buffer = false;
+    const bool disable_multi_host_decomposer =
+        selection.use_device_kernel && selection.multi_host_decomposer;
+    if (disable_multi_host_decomposer) {
+      selection.multi_host_decomposer = false;
+    }
+    WarnDeprecatedRaggedAllToAllFlags(deprecated_flags, /*honored=*/true,
+                                      disable_multi_host_decomposer);
+    return selection;
+  }
+
+  if (legacy) {
+    WarnDeprecatedRaggedAllToAllFlags(deprecated_flags, /*honored=*/false,
+                                      /*disabled_multi_host_decomposer=*/false);
+  }
+  ApplyRaggedAllToAllImpl(selection);
+  return selection;
+}
+
 bool IsOneShotRaggedAllToAllWithNcclEnabled(const DebugOptions& opts) {
-  return opts.xla_gpu_experimental_ragged_all_to_all_use_barrier_with_nccl();
+  const RaggedAllToAllImplSelection selection = ResolveRaggedAllToAllImpl(opts);
+  return selection.one_shot_kernel && selection.barrier_with_nccl;
 }
 
 std::optional<DebugOptions::CollectiveOpType> GetCollectiveOpType(

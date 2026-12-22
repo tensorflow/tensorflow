@@ -69,6 +69,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/primitive_util.h"
 #include "xla/service/buffer_allocation.h"
+#include "xla/service/collective_ops_utils.h"
 #include "xla/service/rendezvous.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
@@ -194,40 +195,22 @@ RaggedAllToAllConfig GetRaggedAllToAllConfig(
   config.num_row_elements =
       ShapeUtil::ElementsIn(instr->shape()) / instr->shape().dimensions(0);
 
-  config.one_shot_kernel_enabled =
-      instr->GetModule()
-          ->config()
-          .debug_options()
-          .xla_gpu_unsupported_use_ragged_all_to_all_one_shot_kernel();
+  const DebugOptions& debug_options =
+      instr->GetModule()->config().debug_options();
+  const RaggedAllToAllImplSelection selection =
+      ResolveRaggedAllToAllImpl(debug_options);
+  config.one_shot_kernel_enabled = selection.one_shot_kernel;
   config.use_multi_gpu_barrier_with_nccl_in_one_shot_kernel =
-      instr->GetModule()
-          ->config()
-          .debug_options()
-          .xla_gpu_experimental_ragged_all_to_all_use_barrier_with_nccl();
-  config.use_device_kernel =
-      instr->GetModule()
-          ->config()
-          .debug_options()
-          .xla_gpu_experimental_ragged_all_to_all_use_device_kernel();
+      selection.barrier_with_nccl;
+  config.use_device_kernel = selection.use_device_kernel;
   config.fabric_cost_weight =
-      instr->GetModule()
-          ->config()
-          .debug_options()
-          .xla_gpu_experimental_ragged_all_to_all_fabric_cost_weight();
-  config.allow_fallback_to_nccl =
-      instr->GetModule()
-          ->config()
-          .debug_options()
-          .xla_gpu_allow_ragged_all_to_all_nccl_send_recv_fallback();
-  config.enable_gxl = instr->GetModule()
-                          ->config()
-                          .debug_options()
-                          .xla_gpu_enable_gxl_ragged_all_to_all();
-
-  config.collectives_mode = instr->GetModule()
-                                ->config()
-                                .debug_options()
-                                .xla_gpu_ragged_all_to_all_mode();
+      debug_options.xla_gpu_experimental_ragged_all_to_all_fabric_cost_weight();
+  config.allow_fallback_to_nccl = selection.allow_nccl_fallback;
+  config.enable_gxl = selection.enable_gxl;
+  config.collectives_mode = selection.collectives_mode;
+  if (selection.force_symmetric_buffer) {
+    config.config.use_symmetric_buffer = true;
+  }
 
   int64_t fast_interconnect_slice_size_override =
       instr->GetModule()
@@ -1333,15 +1316,15 @@ absl::Status RaggedAllToAllThunk::RunCollective(const ExecuteParams& params,
   if (!config_.allow_fallback_to_nccl) {
     return InvalidArgument(
         "RaggedAllToAll fallback to NCCL is not allowed. This is likely "
-        "unintentional and caused by a misconfiguration or bug. On MNNVL "
-        "systems (e.g., GB200/GB300), make sure to enable "
-        "`xla_gpu_experimental_ragged_all_to_all_use_barrier_with_nccl`. "
-        "When cross-host communication over network is required, make sure "
-        "that either the RaggedAllToAllMultiHostDecomposer pass is enabled or "
-        "the device kernel "
-        "(`xla_gpu_experimental_ragged_all_to_all_use_device_kernel`) is used. "
-        "If NCCL fallback is intentional, please set "
-        "`xla_gpu_allow_ragged_all_to_all_nccl_send_recv_fallback` to true.");
+        "unintentional and caused by a misconfiguration or bug. Select the "
+        "implementation with `xla_gpu_ragged_all_to_all_impl`: one_shot "
+        "(default; one-shot kernel, NCCL barrier, and the multi-host "
+        "decomposer), device_kernel (LSA locally and GIN remotely; the "
+        "multi-host decomposer is not run), or nccl_fallback when host NCCL "
+        "Send/Recv is intentional. On MNNVL systems (e.g., GB200/GB300), "
+        "one_shot needs the NCCL barrier. Cross-host traffic needs one_shot "
+        "or device_kernel. Deprecated per-kernel flags are still honored "
+        "only when impl is one_shot.");
   }
 
   // Get buffer allocs to load sizes and offsets of ragged tensors from device
@@ -1411,6 +1394,10 @@ absl::Status RaggedAllToAllThunk::PrepareCollective(
     ABSL_RETURN_IF_ERROR(
         params.collective_memory_requests->RequestSymmetricAllocation(
             clique_key, input_buf.source_buffer.slice.index()));
+    const Buffer& output_buf = buffers()[1];
+    ABSL_RETURN_IF_ERROR(
+        params.collective_memory_requests->RequestSymmetricAllocationSlice(
+            clique_key, output_buf.destination_buffer.slice));
 
     ABSL_RETURN_IF_ERROR(device_groups().status());
     CollectiveCliqueRequests::CliqueRequirements gin_reqs;

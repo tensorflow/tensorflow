@@ -233,12 +233,15 @@ bool RequiresCollectiveInput(const HloUse& use, const DebugOptions& option) {
     return true;
   }
 
-  // Handle one-shot RaggedAllToAll with NCCL enabled: operand 1 (the output
-  // buffer) requires collective memory.
-  if (IsOneShotRaggedAllToAllWithNcclEnabled(option) &&
-      IsRaggedAllToAllOrAsyncStartRaggedAllToAll(user) &&
-      use.operand_number == 1) {
-    return true;
+  if (IsRaggedAllToAllOrAsyncStartRaggedAllToAll(user) &&
+      (use.operand_number == 0 || use.operand_number == 1)) {
+    const RaggedAllToAllImplSelection selection =
+        ResolveRaggedAllToAllImpl(option);
+    if (selection.force_symmetric_buffer ||
+        (use.operand_number == 1 && selection.one_shot_kernel &&
+         selection.barrier_with_nccl)) {
+      return true;
+    }
   }
 
   // Check custom calls and dynamic-slice fusions with memory-space annotations.
@@ -264,10 +267,13 @@ bool RequiresCollectiveOutput(const HloValue& value,
     return true;
   }
 
-  // Handle one-shot RaggedAllToAll with NCCL enabled.
-  if (IsOneShotRaggedAllToAllWithNcclEnabled(option) &&
-      IsRaggedAllToAllOrAsyncDoneRaggedAllToAll(def)) {
-    return true;
+  if (IsRaggedAllToAllOrAsyncDoneRaggedAllToAll(def)) {
+    const RaggedAllToAllImplSelection selection =
+        ResolveRaggedAllToAllImpl(option);
+    if (selection.force_symmetric_buffer ||
+        (selection.one_shot_kernel && selection.barrier_with_nccl)) {
+      return true;
+    }
   }
 
   // Check custom calls and dynamic-slice fusions with memory-space annotations.

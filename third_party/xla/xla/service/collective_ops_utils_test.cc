@@ -33,6 +33,7 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "xla/array2d.h"
+#include "xla/debug_options_flags.h"
 #include "xla/hlo/ir/collective_op_group_mode.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -1603,5 +1604,193 @@ TEST(CollectiveOpsUtilsTest, ParseAndSerializeAsyncCollectiveConfig) {
   auto status3 = ParseAsyncCollectiveConfig(json_str3).status();
   EXPECT_FALSE(status3.ok());
 }
+
+namespace {
+
+DebugOptions HistoricalRaggedAllToAllDefaults() {
+  DebugOptions opts;
+  opts.set_xla_gpu_ragged_all_to_all_impl(
+      DebugOptions::RAGGED_ALL_TO_ALL_IMPL_ONE_SHOT);
+  opts.set_xla_gpu_unsupported_use_ragged_all_to_all_one_shot_kernel(true);
+  opts.set_xla_gpu_experimental_ragged_all_to_all_use_barrier_with_nccl(true);
+  opts.set_xla_gpu_experimental_ragged_all_to_all_use_device_kernel(false);
+  opts.set_xla_gpu_allow_ragged_all_to_all_nccl_send_recv_fallback(false);
+  opts.set_xla_gpu_unsupported_enable_ragged_all_to_all_decomposer(false);
+  opts.set_xla_gpu_unsupported_enable_ragged_all_to_all_multi_host_decomposer(
+      true);
+  opts.set_xla_gpu_enable_gxl_ragged_all_to_all(false);
+  opts.set_xla_gpu_ragged_all_to_all_mode(
+      DebugOptions::COLLECTIVES_PRIVATE_MEMORY);
+  return opts;
+}
+
+TEST(ResolveRaggedAllToAllImplTest, DefaultIsOneShotBundle) {
+  const RaggedAllToAllImplSelection selection =
+      ResolveRaggedAllToAllImpl(HistoricalRaggedAllToAllDefaults());
+  EXPECT_EQ(selection.impl, DebugOptions::RAGGED_ALL_TO_ALL_IMPL_ONE_SHOT);
+  EXPECT_FALSE(selection.legacy_flags_honored);
+  EXPECT_TRUE(selection.one_shot_kernel);
+  EXPECT_TRUE(selection.barrier_with_nccl);
+  EXPECT_FALSE(selection.use_device_kernel);
+  EXPECT_FALSE(selection.allow_nccl_fallback);
+  EXPECT_FALSE(selection.reference_decomposer);
+  EXPECT_TRUE(selection.multi_host_decomposer);
+  EXPECT_FALSE(selection.enable_gxl);
+  EXPECT_FALSE(selection.force_symmetric_buffer);
+  EXPECT_TRUE(IsOneShotRaggedAllToAllWithNcclEnabled(
+      HistoricalRaggedAllToAllDefaults()));
+}
+
+TEST(ResolveRaggedAllToAllImplTest, ProductionDefaultMatchesOneShotBundle) {
+  const DebugOptions opts = DefaultDebugOptionsIgnoringFlags();
+  const RaggedAllToAllImplSelection selection = ResolveRaggedAllToAllImpl(opts);
+  EXPECT_EQ(selection.impl, DebugOptions::RAGGED_ALL_TO_ALL_IMPL_ONE_SHOT);
+  EXPECT_FALSE(selection.legacy_flags_honored);
+  EXPECT_TRUE(selection.one_shot_kernel);
+  EXPECT_TRUE(selection.barrier_with_nccl);
+  EXPECT_FALSE(selection.use_device_kernel);
+  EXPECT_FALSE(selection.allow_nccl_fallback);
+  EXPECT_TRUE(selection.multi_host_decomposer);
+  EXPECT_FALSE(selection.enable_gxl);
+  EXPECT_TRUE(IsOneShotRaggedAllToAllWithNcclEnabled(opts));
+}
+
+TEST(ResolveRaggedAllToAllImplTest, DeviceKernelIsOptInAndSkipsDecomposer) {
+  DebugOptions opts = HistoricalRaggedAllToAllDefaults();
+  opts.set_xla_gpu_ragged_all_to_all_impl(
+      DebugOptions::RAGGED_ALL_TO_ALL_IMPL_DEVICE_KERNEL);
+  opts.set_xla_gpu_enable_gxl_ragged_all_to_all(true);
+  const RaggedAllToAllImplSelection selection = ResolveRaggedAllToAllImpl(opts);
+  EXPECT_FALSE(selection.legacy_flags_honored);
+  EXPECT_FALSE(selection.one_shot_kernel);
+  EXPECT_FALSE(selection.barrier_with_nccl);
+  EXPECT_TRUE(selection.use_device_kernel);
+  EXPECT_FALSE(selection.allow_nccl_fallback);
+  EXPECT_FALSE(selection.reference_decomposer);
+  EXPECT_FALSE(selection.multi_host_decomposer);
+  EXPECT_TRUE(selection.force_symmetric_buffer);
+  EXPECT_FALSE(selection.enable_gxl);
+  EXPECT_FALSE(IsOneShotRaggedAllToAllWithNcclEnabled(opts));
+}
+
+TEST(ResolveRaggedAllToAllImplTest, NcclFallbackIsOptIn) {
+  DebugOptions opts = HistoricalRaggedAllToAllDefaults();
+  opts.set_xla_gpu_ragged_all_to_all_impl(
+      DebugOptions::RAGGED_ALL_TO_ALL_IMPL_NCCL_FALLBACK);
+  opts.set_xla_gpu_ragged_all_to_all_mode(
+      DebugOptions::COLLECTIVES_SYMMETRIC_MEMORY);
+  opts.set_xla_gpu_unsupported_enable_ragged_all_to_all_multi_host_decomposer(
+      false);
+  const RaggedAllToAllImplSelection selection = ResolveRaggedAllToAllImpl(opts);
+  EXPECT_FALSE(selection.legacy_flags_honored);
+  EXPECT_FALSE(selection.one_shot_kernel);
+  EXPECT_FALSE(selection.use_device_kernel);
+  EXPECT_TRUE(selection.allow_nccl_fallback);
+  EXPECT_TRUE(selection.multi_host_decomposer);
+  EXPECT_FALSE(selection.force_symmetric_buffer);
+  EXPECT_FALSE(selection.enable_gxl);
+  EXPECT_EQ(selection.collectives_mode,
+            DebugOptions::COLLECTIVES_SYMMETRIC_MEMORY);
+}
+
+TEST(ResolveRaggedAllToAllImplTest, ReferenceDecomposer) {
+  DebugOptions opts = HistoricalRaggedAllToAllDefaults();
+  opts.set_xla_gpu_ragged_all_to_all_impl(
+      DebugOptions::RAGGED_ALL_TO_ALL_IMPL_REFERENCE_DECOMPOSER);
+  const RaggedAllToAllImplSelection selection = ResolveRaggedAllToAllImpl(opts);
+  EXPECT_TRUE(selection.reference_decomposer);
+  EXPECT_FALSE(selection.one_shot_kernel);
+  EXPECT_FALSE(selection.use_device_kernel);
+  EXPECT_FALSE(selection.allow_nccl_fallback);
+  EXPECT_FALSE(selection.multi_host_decomposer);
+}
+
+TEST(ResolveRaggedAllToAllImplTest, LegacyDeviceKernelDisablesDecomposer) {
+  DebugOptions opts = HistoricalRaggedAllToAllDefaults();
+  opts.set_xla_gpu_experimental_ragged_all_to_all_use_device_kernel(true);
+  const RaggedAllToAllImplSelection selection = ResolveRaggedAllToAllImpl(opts);
+  EXPECT_TRUE(selection.legacy_flags_honored);
+  EXPECT_TRUE(selection.one_shot_kernel);
+  EXPECT_TRUE(selection.barrier_with_nccl);
+  EXPECT_TRUE(selection.use_device_kernel);
+  EXPECT_FALSE(selection.allow_nccl_fallback);
+  EXPECT_FALSE(selection.multi_host_decomposer);
+  EXPECT_FALSE(selection.force_symmetric_buffer);
+}
+
+TEST(ResolveRaggedAllToAllImplTest, LegacyNcclFallbackStaysOptIn) {
+  DebugOptions opts = HistoricalRaggedAllToAllDefaults();
+  opts.set_xla_gpu_unsupported_use_ragged_all_to_all_one_shot_kernel(false);
+  opts.set_xla_gpu_allow_ragged_all_to_all_nccl_send_recv_fallback(true);
+  const RaggedAllToAllImplSelection selection = ResolveRaggedAllToAllImpl(opts);
+  EXPECT_TRUE(selection.legacy_flags_honored);
+  EXPECT_FALSE(selection.one_shot_kernel);
+  EXPECT_TRUE(selection.allow_nccl_fallback);
+  EXPECT_FALSE(selection.use_device_kernel);
+}
+
+TEST(ResolveRaggedAllToAllImplTest, ExplicitImplOverridesLegacyFlags) {
+  DebugOptions opts = HistoricalRaggedAllToAllDefaults();
+  opts.set_xla_gpu_ragged_all_to_all_impl(
+      DebugOptions::RAGGED_ALL_TO_ALL_IMPL_DEVICE_KERNEL);
+  opts.set_xla_gpu_unsupported_use_ragged_all_to_all_one_shot_kernel(false);
+  opts.set_xla_gpu_allow_ragged_all_to_all_nccl_send_recv_fallback(true);
+  opts.set_xla_gpu_unsupported_enable_ragged_all_to_all_multi_host_decomposer(
+      true);
+  const RaggedAllToAllImplSelection selection = ResolveRaggedAllToAllImpl(opts);
+  EXPECT_FALSE(selection.legacy_flags_honored);
+  EXPECT_TRUE(selection.use_device_kernel);
+  EXPECT_FALSE(selection.one_shot_kernel);
+  EXPECT_FALSE(selection.allow_nccl_fallback);
+  EXPECT_FALSE(selection.multi_host_decomposer);
+  EXPECT_TRUE(selection.force_symmetric_buffer);
+}
+
+TEST(ResolveRaggedAllToAllImplTest, LegacyGxlFlagHonoredWhenImplIsOneShot) {
+  DebugOptions opts = HistoricalRaggedAllToAllDefaults();
+  opts.set_xla_gpu_enable_gxl_ragged_all_to_all(true);
+  const RaggedAllToAllImplSelection selection = ResolveRaggedAllToAllImpl(opts);
+  EXPECT_TRUE(selection.legacy_flags_honored);
+  EXPECT_TRUE(selection.one_shot_kernel);
+  EXPECT_TRUE(selection.multi_host_decomposer);
+  EXPECT_TRUE(selection.enable_gxl);
+  EXPECT_FALSE(selection.use_device_kernel);
+}
+
+TEST(ResolveRaggedAllToAllImplTest, GxlImplRequiresCommunicatorPath) {
+  DebugOptions opts = HistoricalRaggedAllToAllDefaults();
+  opts.set_xla_gpu_ragged_all_to_all_impl(
+      DebugOptions::RAGGED_ALL_TO_ALL_IMPL_GXL);
+  const RaggedAllToAllImplSelection selection = ResolveRaggedAllToAllImpl(opts);
+  EXPECT_FALSE(selection.legacy_flags_honored);
+  EXPECT_TRUE(selection.enable_gxl);
+  EXPECT_FALSE(selection.one_shot_kernel);
+  EXPECT_FALSE(selection.barrier_with_nccl);
+  EXPECT_FALSE(selection.use_device_kernel);
+  EXPECT_FALSE(selection.allow_nccl_fallback);
+  EXPECT_FALSE(selection.reference_decomposer);
+  EXPECT_FALSE(selection.multi_host_decomposer);
+  EXPECT_FALSE(selection.force_symmetric_buffer);
+}
+
+TEST(ResolveRaggedAllToAllImplTest, ModeIsDeprecatedAndStillHonored) {
+  DebugOptions opts = HistoricalRaggedAllToAllDefaults();
+  opts.set_xla_gpu_ragged_all_to_all_mode(
+      DebugOptions::COLLECTIVES_PEER_MEMORY);
+  const RaggedAllToAllImplSelection one_shot = ResolveRaggedAllToAllImpl(opts);
+  EXPECT_FALSE(one_shot.legacy_flags_honored);
+  EXPECT_TRUE(one_shot.one_shot_kernel);
+  EXPECT_EQ(one_shot.collectives_mode, DebugOptions::COLLECTIVES_PEER_MEMORY);
+
+  opts.set_xla_gpu_ragged_all_to_all_impl(
+      DebugOptions::RAGGED_ALL_TO_ALL_IMPL_DEVICE_KERNEL);
+  const RaggedAllToAllImplSelection device_kernel =
+      ResolveRaggedAllToAllImpl(opts);
+  EXPECT_TRUE(device_kernel.use_device_kernel);
+  EXPECT_EQ(device_kernel.collectives_mode,
+            DebugOptions::COLLECTIVES_PEER_MEMORY);
+}
+
+}  // namespace
 
 }  // namespace xla

@@ -459,6 +459,34 @@ message DebugOptions {
     COLLECTIVES_PEER_MEMORY = 3;
   }
 
+  // Implementation of ragged-all-to-all. The default is the one-shot kernel
+  // and the passes that go with it. The device kernel, the NCCL fallback, and
+  // GXL are opt-in.
+  enum RaggedAllToAllImpl {
+    // One-shot kernel, NCCL barrier for the symmetric-memory variant, and the
+    // multi-host decomposer. NCCL Send/Recv is not used.
+    RAGGED_ALL_TO_ALL_IMPL_ONE_SHOT = 0;
+
+    // NCCL device kernel (LSA for local peers, GIN for remote peers). The
+    // multi-host decomposer is not run, so it cannot rewrite inter-slice
+    // traffic before GIN sees it.
+    RAGGED_ALL_TO_ALL_IMPL_DEVICE_KERNEL = 1;
+
+    // Host-driven NCCL Send/Recv (or Put/Signal when symmetric memory is
+    // selected). Opt-in; not a silent fallback from the other implementations.
+    // The multi-host decomposer stays enabled.
+    RAGGED_ALL_TO_ALL_IMPL_NCCL_FALLBACK = 2;
+
+    // Debug only. HLO rewrite to a dense all-to-all plus dynamic-update-slice.
+    // Zero-pads to the full operand shape.
+    RAGGED_ALL_TO_ALL_IMPL_REFERENCE_DECOMPOSER = 3;
+
+    // GXL vendor backend, for testing. Requires a GxlCommunicator; a missing
+    // communicator is an error. The multi-host decomposer is not run, because
+    // GXL provides a GIN-like interface where NCCL GIN is unavailable.
+    RAGGED_ALL_TO_ALL_IMPL_GXL = 4;
+  }
+
   // Command buffer scheduling mode.
   //
   // SERIALIZE: Serialize all commands in a command buffer.
@@ -1453,9 +1481,16 @@ message DebugOptions {
   // Paths to files with ptx code.
   repeated string xla_gpu_ptx_file = 127;
 
-  // Memory mode for the ragged-all-to-all operation. In symmetric mode,
+  // Deprecated: use xla_gpu_ragged_all_to_all_impl. Still honored until July
+  // 2027. Memory mode for the ragged-all-to-all operation. In symmetric mode,
   // the put/signal path is used. See CollectivesMode for details.
   optional CollectivesMode xla_gpu_ragged_all_to_all_mode = 482;
+
+  // Selects the ragged-all-to-all implementation. Default is one_shot.
+  // device_kernel, nccl_fallback, and gxl are opt-in. When this is left at
+  // one_shot, deprecated per-kernel flags that differ from their historical
+  // defaults are still honored. Any other value overrides those flags.
+  optional RaggedAllToAllImpl xla_gpu_ragged_all_to_all_impl = 604;
 
   // Size threshold (in bytes) for the GPU reduce-scatter combiner.
   optional int64 xla_gpu_reduce_scatter_combine_threshold_bytes = 213;
@@ -1543,9 +1578,13 @@ message DebugOptions {
   // Internal testing flag to switch AllReduceDecomposer on or off.
   optional bool xla_gpu_unsupported_enable_all_reduce_decomposer = 384;
 
+  // Deprecated: use xla_gpu_ragged_all_to_all_impl=reference_decomposer.
   // Internal testing flag to switch RaggedAllToAllDecomposer on or off.
   optional bool xla_gpu_unsupported_enable_ragged_all_to_all_decomposer = 350;
 
+  // Deprecated: chosen by xla_gpu_ragged_all_to_all_impl. Off for
+  // device_kernel and gxl so inter-slice traffic stays on GIN. On for
+  // one_shot and nccl_fallback.
   // Internal testing flag to switch RaggedAllToAllMultiHostDecomposer on or
   // off.
   optional bool
@@ -1569,6 +1608,7 @@ message DebugOptions {
   optional bool xla_gpu_unsupported_use_all_reduce_one_shot_kernel = 387
       [deprecated = true];
 
+  // Deprecated: use xla_gpu_ragged_all_to_all_impl=one_shot.
   // Internal testing flag to enable one-shot kernel for single-host
   // ragged-all-to-all operations.
   optional bool xla_gpu_unsupported_use_ragged_all_to_all_one_shot_kernel = 375;
@@ -1965,23 +2005,33 @@ message DebugOptions {
   // We need this to enable triton scaled dot emitter for testing.
   optional bool xla_gpu_experimental_scaled_dot_with_triton = 410;
 
+  // Deprecated: the one_shot implementation enables this for the
+  // symmetric-memory variant.
   // If true, use MultiGpuBarrierWithNcclKernel in one-shot RaggedAllToAll
   // thunk.
   optional bool xla_gpu_experimental_ragged_all_to_all_use_barrier_with_nccl =
       462;
 
+  // Deprecated for ragged-all-to-all: use xla_gpu_ragged_all_to_all_impl=gxl.
   // If true, enable the GXL (GPU Collective Library) backend for collectives.
+  // For ragged-all-to-all, this flag is honored only while
+  // xla_gpu_ragged_all_to_all_impl is left at its default (one_shot); any
+  // other impl value ignores it.
   optional bool xla_gpu_enable_gxl_ragged_all_to_all = 513;
 
   // Scratch buffer size (in bytes) for GXL collectives.
   optional int64 xla_gpu_gxl_scratch_size_bytes = 514;
 
+  // Deprecated: use xla_gpu_ragged_all_to_all_impl=device_kernel.
   // If true, use the device-initiated (NCCL GIN + LSA) kernel for
-  // ragged-all-to-all. Requires NCCL >= 2.29.
+  // ragged-all-to-all. Requires NCCL >= 2.29. Selecting the device kernel
+  // disables the multi-host decomposer so inter-slice traffic stays on GIN.
   optional bool xla_gpu_experimental_ragged_all_to_all_use_device_kernel = 521;
 
+  // Deprecated: use xla_gpu_ragged_all_to_all_impl=nccl_fallback.
   // If true, allow fallback to NCCL (Send/Recv or Put/Signal) path for
-  // ragged-all-to-all.
+  // ragged-all-to-all. Opt-in; the other implementations do not fall through
+  // to this path.
   optional bool xla_gpu_allow_ragged_all_to_all_nccl_send_recv_fallback = 532;
 
   // Minimum transfer size (in bytes) for a device-to-device copy to be
@@ -2211,7 +2261,7 @@ message DebugOptions {
   // updated in place, or an operand of a custom call, dot or convolution).
   optional bool xla_gpu_experimental_while_loop_sink_broadcast_constants = 601;
 
-  // Next id: 604
+  // Next id: 605
 
   // Extra options to pass to the compilation backend (e.g. LLVM); specific
   // interpretation of these values is left to the backend.

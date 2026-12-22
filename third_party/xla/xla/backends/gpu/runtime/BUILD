@@ -2728,6 +2728,7 @@ cc_library(
         "//xla/core/collectives:symmetric_memory",
         "//xla/hlo/ir:hlo",
         "//xla/service:buffer_allocation",
+        "//xla/service:collective_ops_utils",
         "//xla/service:rendezvous",
         "//xla/stream_executor:command_buffer",
         "//xla/stream_executor:device_address",

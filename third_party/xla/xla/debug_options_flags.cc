@@ -588,6 +588,8 @@ DebugOptions DefaultDebugOptionsIgnoringFlags() {
   opts.set_xla_gpu_experimental_ragged_all_to_all_use_barrier_with_nccl(true);
   opts.set_xla_gpu_ragged_all_to_all_mode(
       DebugOptions::COLLECTIVES_PRIVATE_MEMORY);
+  opts.set_xla_gpu_ragged_all_to_all_impl(
+      DebugOptions::RAGGED_ALL_TO_ALL_IMPL_ONE_SHOT);
   opts.set_xla_gpu_experimental_ragged_all_to_all_use_device_kernel(false);
   opts.set_xla_gpu_experimental_ragged_all_to_all_fabric_cost_weight(0.22f);
   opts.set_xla_gpu_allow_ragged_all_to_all_nccl_send_recv_fallback(false);
@@ -1018,6 +1020,20 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
           return false;
         }
         debug_options->set_xla_gpu_experimental_temp_buffer_mode(mode);
+        return true;
+      };
+
+  auto setter_for_xla_gpu_ragged_all_to_all_impl =
+      [debug_options](const std::string& value) {
+        std::string upper = absl::AsciiStrToUpper(value);
+        if (!absl::StartsWith(upper, "RAGGED_ALL_TO_ALL_IMPL_")) {
+          upper = absl::StrCat("RAGGED_ALL_TO_ALL_IMPL_", upper);
+        }
+        DebugOptions::RaggedAllToAllImpl impl;
+        if (!DebugOptions::RaggedAllToAllImpl_Parse(upper, &impl)) {
+          return false;
+        }
+        debug_options->set_xla_gpu_ragged_all_to_all_impl(impl);
         return true;
       };
 
@@ -3846,6 +3862,8 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
                 set_xla_gpu_unsupported_enable_ragged_all_to_all_decomposer),
         debug_options
             ->xla_gpu_unsupported_enable_ragged_all_to_all_decomposer(),
+        "DEPRECATED: use "
+        "--xla_gpu_ragged_all_to_all_impl=reference_decomposer. "
         "Internal: Enable the RaggedAllToAllDecomposer, an experimental pass "
         "that rewrites ragged-all-to-all as a dense all-to-all operation."));
     flag_list->push_back(tsl::Flag(
@@ -3855,9 +3873,11 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
                 set_xla_gpu_unsupported_enable_ragged_all_to_all_multi_host_decomposer),  // NOLINT(whitespace/line_length)
         debug_options
             ->xla_gpu_unsupported_enable_ragged_all_to_all_multi_host_decomposer(),  // NOLINT(whitespace/line_length)
-        "Internal: Enable the RaggedAllToAllMultiHostDecomposer, an "
-        "experimental pass to decompose ragged-all-to-all operation in "
-        "intra-host and inter-host parts."));
+        "DEPRECATED: chosen by --xla_gpu_ragged_all_to_all_impl. Off for "
+        "device_kernel and gxl, so inter-slice traffic stays on GIN. On for "
+        "one_shot and nccl_fallback. Internal: Enable the "
+        "RaggedAllToAllMultiHostDecomposer, an experimental pass to decompose "
+        "ragged-all-to-all operation in intra-host and inter-host parts."));
     flag_list->push_back(tsl::Flag(
         "xla_gpu_unsupported_override_fast_interconnect_slice_size",
         int64_setter_for(
@@ -3897,6 +3917,7 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
                 set_xla_gpu_unsupported_use_ragged_all_to_all_one_shot_kernel),
         debug_options
             ->xla_gpu_unsupported_use_ragged_all_to_all_one_shot_kernel(),
+        "DEPRECATED: use --xla_gpu_ragged_all_to_all_impl=one_shot. "
         "Internal: Enable the one-shot kernel for single-host "
         "ragged-all-to-all operations."));
     flag_list->push_back(tsl::Flag(
@@ -4056,21 +4077,41 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
                 set_xla_gpu_experimental_ragged_all_to_all_use_barrier_with_nccl),  // NOLINT(whitespace/line_length)
         debug_options
             ->xla_gpu_experimental_ragged_all_to_all_use_barrier_with_nccl(),
-        "If true, use the MultiGpuBarrierWithNcclKernel in one-shot "
-        "RaggedAllToAll thunk."));
+        "DEPRECATED: the one_shot implementation enables this for the "
+        "symmetric-memory variant. If true, use the "
+        "MultiGpuBarrierWithNcclKernel in one-shot RaggedAllToAll thunk."));
     flag_list->push_back(
         tsl::Flag("xla_gpu_ragged_all_to_all_mode",
                   collectives_mode_setter_for(
                       &DebugOptions::set_xla_gpu_ragged_all_to_all_mode),
                   absl::StrCat(debug_options->xla_gpu_ragged_all_to_all_mode()),
-                  "Deprecated, symmetric is the same as --xla_gpu_use_"
-                  "symmetric_memory_for_collectives=raggedalltoall."));
+                  "DEPRECATED: use --xla_gpu_ragged_all_to_all_impl. Still "
+                  "honored until July 2027. Memory mode for ragged-all-to-all: "
+                  "private, symmetric, peer. In symmetric mode, the put/signal "
+                  "path is used. See CollectivesMode for details."));
+    flag_list->push_back(tsl::Flag(
+        "xla_gpu_ragged_all_to_all_impl",
+        setter_for_xla_gpu_ragged_all_to_all_impl,
+        DebugOptions::RaggedAllToAllImpl_Name(
+            debug_options->xla_gpu_ragged_all_to_all_impl()),
+        "Ragged-all-to-all implementation: one_shot (default; one-shot kernel, "
+        "NCCL barrier, multi-host decomposer), device_kernel (opt-in; LSA "
+        "local and GIN remote, multi-host decomposer off), nccl_fallback "
+        "(opt-in host NCCL Send/Recv, multi-host decomposer on), gxl "
+        "(testing; requires a GXL communicator, multi-host decomposer off), or "
+        "reference_decomposer (debug HLO rewrite). Deprecated per-kernel flags "
+        "are still honored when impl is one_shot."));
     flag_list->push_back(
         tsl::Flag("xla_gpu_enable_gxl_ragged_all_to_all",
                   bool_setter_for(
                       &DebugOptions::set_xla_gpu_enable_gxl_ragged_all_to_all),
                   debug_options->xla_gpu_enable_gxl_ragged_all_to_all(),
-                  "If true, enable the GXL library for NCCL collectives."));
+                  "DEPRECATED for ragged-all-to-all: use "
+                  "--xla_gpu_ragged_all_to_all_impl=gxl. If true, enable the "
+                  "GXL library for NCCL collectives. For ragged-all-to-all, "
+                  "this flag is honored only when "
+                  "--xla_gpu_ragged_all_to_all_impl is left at its default "
+                  "(one_shot); any other impl value ignores it."));
     flag_list->push_back(tsl::Flag(
         "xla_gpu_gxl_scratch_size_bytes",
         int64_setter_for(&DebugOptions::set_xla_gpu_gxl_scratch_size_bytes),
@@ -4131,8 +4172,10 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
                 set_xla_gpu_experimental_ragged_all_to_all_use_device_kernel),
         debug_options
             ->xla_gpu_experimental_ragged_all_to_all_use_device_kernel(),
+        "DEPRECATED: use --xla_gpu_ragged_all_to_all_impl=device_kernel. "
         "If true, use the device-initiated (NCCL GIN + LSA) kernel for "
-        "ragged-all-to-all. Requires NCCL >= 2.29."));
+        "ragged-all-to-all. Requires NCCL >= 2.29. Disables the multi-host "
+        "decomposer so inter-slice traffic stays on GIN."));
     flag_list->push_back(tsl::Flag(
         "xla_gpu_allow_ragged_all_to_all_nccl_send_recv_fallback",
         bool_setter_for(
@@ -4140,8 +4183,9 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
                 set_xla_gpu_allow_ragged_all_to_all_nccl_send_recv_fallback),
         debug_options
             ->xla_gpu_allow_ragged_all_to_all_nccl_send_recv_fallback(),
+        "DEPRECATED: use --xla_gpu_ragged_all_to_all_impl=nccl_fallback. "
         "If true, allow fallback to NCCL Send/Recv path for "
-        "ragged-all-to-all."));
+        "ragged-all-to-all. Opt-in."));
     flag_list->push_back(tsl::Flag(
         "xla_gpu_experimental_ragged_all_to_all_fabric_cost_weight",
         float_setter_for(

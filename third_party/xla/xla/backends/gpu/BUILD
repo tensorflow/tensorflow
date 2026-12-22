@@ -319,6 +319,7 @@ cc_library(
         "//xla/pjrt/distributed:key_value_store_interface",
         "//xla/service:buffer_assignment",
         "//xla/service:buffer_value",
+        "//xla/service:collective_ops_utils",
         "//xla/service:collective_utils",
         "//xla/service:compilation_stats",
         "//xla/service:compiled_module",

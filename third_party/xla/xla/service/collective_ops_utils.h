@@ -264,6 +264,24 @@ inline constexpr absl::string_view kNopCustomCallTarget = "AllocateBuffer";
 inline constexpr absl::string_view kNopReturnTokenCustomCallTarget =
     "NopReturnToken";
 
+struct RaggedAllToAllImplSelection {
+  DebugOptions::RaggedAllToAllImpl impl =
+      DebugOptions::RAGGED_ALL_TO_ALL_IMPL_ONE_SHOT;
+  bool legacy_flags_honored = false;
+  bool one_shot_kernel = true;
+  bool barrier_with_nccl = true;
+  bool use_device_kernel = false;
+  bool allow_nccl_fallback = false;
+  bool reference_decomposer = false;
+  bool multi_host_decomposer = true;
+  bool enable_gxl = false;
+  bool force_symmetric_buffer = false;
+  DebugOptions::CollectivesMode collectives_mode =
+      DebugOptions::COLLECTIVES_PRIVATE_MEMORY;
+};
+
+RaggedAllToAllImplSelection ResolveRaggedAllToAllImpl(const DebugOptions& opts);
+
 // Returns true if the one-shot RaggedAllToAll with NCCL feature is enabled.
 bool IsOneShotRaggedAllToAllWithNcclEnabled(const DebugOptions& opts);
 
