@@ -660,7 +660,7 @@ class MklPoolingOpBase : public OpKernel {
         const Tensor& range_input = MklGetInput(context, index);
         Tensor* range_output = nullptr;
         AllocateOutputSetMklShape(context, index, &range_output, {},
-                                  output_mkl_shape, native_format_);
+                                  MklDnnShape(), native_format_);
         OP_REQUIRES_OK(context, context->status());
         range_output->scalar<float>()() = range_input.scalar<float>()();
       }
