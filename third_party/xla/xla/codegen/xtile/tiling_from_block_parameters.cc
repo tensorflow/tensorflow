@@ -25,6 +25,7 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
 #include "absl/types/span.h"
 #include "llvm/ADT/ArrayRef.h"
@@ -132,10 +133,17 @@ absl::StatusOr<llvm::SmallVector<int64_t>> GetTilingSpaceConcreteSizes(
   int sequential_dim_count = 0;
   for (const xla::TilingSpace::DimensionInfo& dim : tiling_space.dimensions()) {
     switch (dim.type) {
-      case DimensionSemantics::kParallel:
-        tile_sizes.push_back(parallel_tile_sizes[parallel_dim_count]);
+      case DimensionSemantics::kParallel: {
+        const int64_t tile_size = parallel_tile_sizes[parallel_dim_count];
+        if (tile_size <= 0) {
+          return absl::InvalidArgumentError(absl::StrCat(
+              "Output tile size for parallel dimension ", parallel_dim_count,
+              " must be positive, got ", tile_size, "."));
+        }
+        tile_sizes.push_back(tile_size);
         parallel_dim_count++;
         break;
+      }
       case DimensionSemantics::kReplica:
       case DimensionSemantics::kWindowIndex:
         break;
@@ -148,7 +156,13 @@ absl::StatusOr<llvm::SmallVector<int64_t>> GetTilingSpaceConcreteSizes(
                 "config.",
                 dim.hlo->name());
           }
-          tile_sizes.push_back(sequential_tile_sizes[sequential_dim_count]);
+          const int64_t tile_size = sequential_tile_sizes[sequential_dim_count];
+          if (tile_size <= 0) {
+            return absl::InvalidArgumentError(absl::StrCat(
+                "Sequential tile size for dimension ", sequential_dim_count,
+                " must be positive, got ", tile_size, "."));
+          }
+          tile_sizes.push_back(tile_size);
           sequential_dim_count++;
           break;
         }
@@ -171,7 +185,14 @@ absl::StatusOr<llvm::SmallVector<int64_t>> GetTilingSpaceConcreteSizes(
                 "config sizes of size %d.",
                 config_dim_idx, config.sizes_size());
           }
-          tile_sizes.push_back(config.sizes(config_dim_idx));
+          const int64_t tile_size = config.sizes(config_dim_idx);
+          if (tile_size <= 0) {
+            return absl::InvalidArgumentError(
+                absl::StrCat("Sequential tile size for instruction ",
+                             dim.hlo->name(), " dimension ", config_dim_idx,
+                             " must be positive, got ", tile_size, "."));
+          }
+          tile_sizes.push_back(tile_size);
           break;
         }
         VLOG(1) << "No backend_config set for HLO instruction of dimension "

@@ -29,7 +29,9 @@ namespace xla::xtile {
 // Returns concrete tiles sizes tiling space dimensions - in the order of
 // dimensions in the tiling space.
 // Sizes are returned "as is", i.e. they are not rounded up to the next power
-// of 2.
+// of 2. Returns InvalidArgumentError if any configured tile size is
+// non-positive (a zero-sized sequential dimension without an explicit config
+// still falls back to its dimension size).
 absl::StatusOr<llvm::SmallVector<int64_t>> GetTilingSpaceConcreteSizes(
     const ::xla::TilingSpace& tiling_space,
     const xla::xtile::BlockLevelParameters& block_level_parameters,
