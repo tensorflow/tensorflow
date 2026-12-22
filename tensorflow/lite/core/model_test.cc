@@ -815,6 +815,56 @@ TEST(BasicFlatBufferModel, TestBuildFromModel) {
   ASSERT_NE(interpreter, nullptr);
 }
 
+TEST(BasicFlatBufferModel, TestBuildFromModelWithUnnamedMetadata) {
+  flatbuffers::FlatBufferBuilder builder;
+  std::vector<flatbuffers::Offset<Buffer>> buffers = {
+      CreateBufferDirect(builder)};
+  std::vector<flatbuffers::Offset<SubGraph>> subgraphs = {
+      CreateSubGraphDirect(builder)};
+  std::vector<flatbuffers::Offset<Metadata>> metadata = {
+      CreateMetadata(builder)};
+  auto model_offset = CreateModelDirect(
+      builder, TFLITE_SCHEMA_VERSION, /*operator_codes=*/nullptr, &subgraphs,
+      /*description=*/nullptr, &buffers, /*metadata_buffer=*/nullptr,
+      &metadata);
+  FinishModelBuffer(builder, model_offset);
+
+  flatbuffers::Verifier verifier(builder.GetBufferPointer(), builder.GetSize());
+  ASSERT_TRUE(VerifyModelBuffer(verifier));
+  const Model* model_fb = ::tflite::GetModel(builder.GetBufferPointer());
+
+  EXPECT_FALSE(FlatBufferModel::CheckBufferOutsideModel(model_fb));
+  auto model = FlatBufferModel::BuildFromModel(model_fb);
+  ASSERT_TRUE(model);
+  EXPECT_EQ(model->GetMinimumRuntime(), "");
+  EXPECT_TRUE(model->ReadAllMetadata().empty());
+}
+
+TEST(BasicFlatBufferModel, TestCheckBufferOutsideModelSkipsUnnamedMetadata) {
+  flatbuffers::FlatBufferBuilder builder;
+  std::vector<flatbuffers::Offset<Buffer>> buffers = {
+      CreateBufferDirect(builder)};
+  std::vector<flatbuffers::Offset<SubGraph>> subgraphs = {
+      CreateSubGraphDirect(builder)};
+  std::vector<flatbuffers::Offset<Metadata>> metadata = {
+      CreateMetadata(builder),
+      CreateMetadataDirect(builder, "buffer_location")};
+  auto model_offset = CreateModelDirect(
+      builder, TFLITE_SCHEMA_VERSION, /*operator_codes=*/nullptr, &subgraphs,
+      /*description=*/nullptr, &buffers, /*metadata_buffer=*/nullptr,
+      &metadata);
+  FinishModelBuffer(builder, model_offset);
+
+  flatbuffers::Verifier verifier(builder.GetBufferPointer(), builder.GetSize());
+  ASSERT_TRUE(VerifyModelBuffer(verifier));
+  const Model* model_fb = ::tflite::GetModel(builder.GetBufferPointer());
+
+  EXPECT_TRUE(FlatBufferModel::CheckBufferOutsideModel(model_fb));
+  TestErrorReporter reporter;
+  EXPECT_FALSE(FlatBufferModel::BuildFromModel(model_fb, &reporter));
+  EXPECT_EQ(reporter.num_calls(), 1);
+}
+
 // Test that loading model directly from an Allocation works.
 TEST(BasicFlatBufferModel, TestBuildFromAllocation) {
   TestErrorReporter reporter;
