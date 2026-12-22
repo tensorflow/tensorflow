@@ -472,23 +472,29 @@ class LowPrecisionScanAccumulationTest(test.TestCase, parameterized.TestCase):
     x_low = constant_op.constant(x, dtype=dtype)
 
     with test_util.force_gpu():
-      tf_out = op(x_low, axis=axis, exclusive=exclusive, reverse=reverse)
-      self.assertEqual(tf_out.dtype, dtype)
-      expected = math_ops.cast(
-          op(
-              math_ops.cast(x_low, dtypes.float32),
-              axis=axis,
-              exclusive=exclusive,
-              reverse=reverse,
-          ),
-          dtype,
+      tf_out_tensor = op(x_low, axis=axis, exclusive=exclusive, reverse=reverse)
+      self.assertEqual(tf_out_tensor.dtype, dtype)
+      tf_out = self.evaluate(math_ops.cast(tf_out_tensor, dtypes.float32))
+      expected = self.evaluate(
+          math_ops.cast(
+              math_ops.cast(
+                  op(
+                      math_ops.cast(x_low, dtypes.float32),
+                      axis=axis,
+                      exclusive=exclusive,
+                      reverse=reverse,
+                  ),
+                  dtype,
+              ),
+              dtypes.float32,
+          )
       )
     # Parallel CUB BlockScan in float32 can differ from sequential float32 by
     # ~1 ULP of the 16-bit output type at rounding boundaries.
     tol = 1e-2 if dtype == dtypes.bfloat16 else 2e-3
     self.assertAllClose(
-        math_ops.cast(tf_out, dtypes.float32),
-        math_ops.cast(expected, dtypes.float32),
+        tf_out,
+        expected,
         rtol=tol,
         atol=tol,
     )
