@@ -36,6 +36,7 @@ def repo(name):
             "//third_party/llvm:repo_metadata.patch",
             "//third_party/llvm:toolchains.patch",
             "//third_party/llvm:run_lit.patch",
+            "//third_party/llvm:tblgen_test_runfiles.patch",
         ],
         link_files = {"//third_party/llvm:run_lit.sh": "mlir/run_lit.sh"},
     )

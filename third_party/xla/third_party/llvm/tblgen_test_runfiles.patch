@@ -1,0 +1,31 @@
+# Copyright 2026 The OpenXLA Authors. All Rights Reserved.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+# ==============================================================================
+# gentbl_test builds tblgen (e.g. mlir-tblgen) in the target configuration
+# (cfg = "target"), where dynamic runtime libraries such as hermetic
+# libc++_hermetic.so.X are linked and provided via DefaultInfo.default_runfiles.
+# Without merging tblgen's default_runfiles, those shared libraries are missing
+# from the test runfiles tree and execution fails with exit code 127.
+# TODO: Upstream to llvm-project and remove this patch once integrated.
+diff --git a/utils/bazel/llvm-project-overlay/mlir/tblgen.bzl b/utils/bazel/llvm-project-overlay/mlir/tblgen.bzl
+--- a/utils/bazel/llvm-project-overlay/mlir/tblgen.bzl
++++ b/utils/bazel/llvm-project-overlay/mlir/tblgen.bzl
+@@ -272,6 +272,7 @@ def _gentbl_test_impl(ctx):
+             ctx.attr.deps,
+         ),
+     )
++    runfiles = runfiles.merge(ctx.attr.tblgen[DefaultInfo].default_runfiles)
+     for src in ctx.attr.td_srcs:
+         runfiles = runfiles.merge(src[DefaultInfo].default_runfiles)
+     for dep in ctx.attr.deps:

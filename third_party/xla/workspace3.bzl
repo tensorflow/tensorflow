@@ -74,10 +74,10 @@ def workspace():
     # Details: https://github.com/google-ml-infra/rules_ml_toolchain
     tf_http_archive(
         name = "rules_ml_toolchain",
-        sha256 = "a0948920e697c3fbefc71f0617f616d352378d87aa0e46f9993143903553cefd",
-        strip_prefix = "rules_ml_toolchain-649d262a915d6e80be217a75a9543ecf380cd62b",
+        sha256 = "80f09787b609cef30873071d2ce3cb42f315b787171a357f5a5d5b69ef41a56b",
+        strip_prefix = "rules_ml_toolchain-65d0c32ff5a6c4258147400fd3e12da2cd819032",
         urls = tf_mirror_urls(
-            "https://github.com/google-ml-infra/rules_ml_toolchain/archive/649d262a915d6e80be217a75a9543ecf380cd62b.tar.gz",
+            "https://github.com/yuriivcs/rules_ml_toolchain/archive/65d0c32ff5a6c4258147400fd3e12da2cd819032.tar.gz",
         ),
     )
 
