@@ -598,6 +598,13 @@ alias(
     visibility = ["//visibility:public"],
 )
 
+alias(
+    name = "linux_google",
+    # This should never point to a set `config_setting` in OSS.
+    actual = if_google("//tools/cc_target_os:linux-google", ":google"),
+    visibility = ["//visibility:public"],
+)
+
 bzl_library(
     name = "tsl_bzl",
     srcs = ["tsl.bzl"],

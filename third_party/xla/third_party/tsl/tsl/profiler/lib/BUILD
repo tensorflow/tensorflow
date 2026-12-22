@@ -1,4 +1,4 @@
-load("@xla//xla/tsl:tsl.bzl", "if_not_android", "internal_visibility", "nvtx_headers")
+load("@xla//xla/tsl:tsl.bzl", "if_google", "if_not_android", "internal_visibility", "nvtx_headers")
 load("@xla//xla/tsl:tsl.default.bzl", "filegroup", "get_compatible_with_portable")
 load("@xla//xla/tsl/platform:build_config.bzl", "tsl_cc_test")
 load("@xla//xla/tsl/platform:build_config_root.bzl", "if_static")
@@ -392,6 +392,17 @@ cc_library(
     visibility = ["//visibility:public"],
 )
 
+alias(
+    name = "nvtx_utils_linux_google",
+    actual = if_google(
+        select({
+            "@xla//xla/tsl:linux_google": ":nvtx_utils_impl",
+            "//conditions:default": ":nvtx_utils_external",
+        }),
+        ":nvtx_utils_impl",
+    ),
+)
+
 cc_library(
     name = "nvtx_utils",
     hdrs = ["nvtx_utils.h"],
@@ -401,7 +412,7 @@ cc_library(
         "@xla//xla/tsl:libtpu_on_gce": [":nvtx_utils_external"],
         # Place holder for internal dependencies
         "@xla//xla/tsl:chromiumos": [":nvtx_utils_external"],
-        "//conditions:default": [":nvtx_utils_impl"],
+        "//conditions:default": [":nvtx_utils_linux_google"],
     }),
 )
 
