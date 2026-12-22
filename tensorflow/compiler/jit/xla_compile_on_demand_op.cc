@@ -316,8 +316,15 @@ void XlaCompileOnDemandOp::Compute(OpKernelContext* ctx) {
     OP_REQUIRES_OK(ctx, status);
 
     // Locks are acquired again when populating the `ctx` outputs.
-    OP_REQUIRES_OK(
-        ctx, Run(variable_args, result, xla_device_compiler, executable, ctx));
+    auto run = [&]() {
+      OP_REQUIRES_OK(ctx, Run(variable_args, result, xla_device_compiler,
+                              executable, ctx));
+    };
+    if (result->collective_info.has_value()) {
+      run();
+    } else {
+      RunLegacyXlaLaunch(platform_info_.device_type(), ctx->device(), run);
+    }
   }
 }
 

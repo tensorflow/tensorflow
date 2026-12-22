@@ -28,6 +28,7 @@ limitations under the License.
 #include "absl/base/nullability.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
+#include "absl/functional/function_ref.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
@@ -57,6 +58,10 @@ struct ThreadPoolDevice;
 }  // namespace Eigen
 
 namespace tensorflow {
+
+// Runs a legacy XLA:GPU launch in a dedicated thread per device if needed.
+void RunLegacyXlaLaunch(const DeviceType& device_type, const DeviceBase* device,
+                        absl::FunctionRef<void()> fn);
 
 // Creates a list of updated resource variables.
 absl::StatusOr<std::vector<VariableInfo>> GatherVariableInfo(
