@@ -39,6 +39,8 @@ limitations under the License.
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "third_party/gloop/util/gtl/c_memcmp.h"
+#include "third_party/gloop/util/gtl/c_memcpy.h"
 #include "xla/backends/gpu/libraries/cub/cub_sort_planner.h"
 #include "xla/backends/gpu/libraries/cub/cub_sort_policy.h"
 #include "xla/backends/gpu/libraries/cub/cub_sort_test_utils.h"
@@ -1051,12 +1053,12 @@ TEST_F(CubSortThunkEmitterTest, OnesweepMultiPortionExecuteAndCapture) {
   const int64_t full_copies = num_items / kPatternLen;
   const int64_t tail_len = num_items % kPatternLen;
   for (int64_t c = 0; c < full_copies; ++c) {
-    std::memcpy(input_keys.data() + c * kPatternLen, pattern.data(),
-                kPatternLen);
+    gtl::c_memcpy(absl::MakeSpan(input_keys).subspan(c * kPatternLen), pattern,
+                  kPatternLen);
   }
   if (tail_len > 0) {
-    std::memcpy(input_keys.data() + full_copies * kPatternLen, pattern.data(),
-                tail_len);
+    gtl::c_memcpy(absl::MakeSpan(input_keys).subspan(full_copies * kPatternLen),
+                  pattern, tail_len);
   }
   for (int v = 0; v < 256; ++v) {
     expected_counts[v] = pattern_counts[v] * full_copies;
@@ -1091,8 +1093,8 @@ TEST_F(CubSortThunkEmitterTest, OnesweepMultiPortionExecuteAndCapture) {
       while (remaining > 0) {
         const int64_t chunk =
             std::min<int64_t>(remaining, expected_chunk.size());
-        if (std::memcmp(actual_keys.data() + pos, expected_chunk.data(),
-                        chunk) != 0) {
+        if (gtl::c_memcmp(absl::MakeConstSpan(actual_keys).subspan(pos),
+                          expected_chunk, chunk) != 0) {
           for (int64_t j = 0; j < chunk; ++j) {
             ASSERT_EQ(actual_keys[pos + j], expected_byte)
                 << "mismatch at index " << (pos + j);
@@ -1148,7 +1150,7 @@ TEST_F(CubSortThunkEmitterTest, OnesweepMultiPortionExecuteAndCapture) {
   // Verify input buffer was not mutated.
   ASSERT_OK(stream_->Memcpy(actual_keys.data(), *d_keys_in, num_items));
   ASSERT_OK(stream_->BlockHostUntilDone());
-  EXPECT_EQ(std::memcmp(actual_keys.data(), input_keys.data(), num_items), 0);
+  EXPECT_EQ(gtl::c_memcmp(actual_keys, input_keys, num_items), 0);
 }
 
 TEST_F(CubSortThunkEmitterTest, SegmentedMultiPassExecuteAndCapture) {
