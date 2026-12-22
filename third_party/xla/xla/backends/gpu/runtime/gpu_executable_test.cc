@@ -1865,6 +1865,11 @@ TEST_F(GpuExecutableTest, LogsErrorForNonIotaStaticDeviceAssignment) {
       EXPECT_CALL(stream, GetRocmComputeCapability())
           .WillRepeatedly(Return(*rocm_cc));
     }
+    if (const se::OneAPIComputeCapability* oneapi_cc =
+            compute_capability.oneapi_compute_capability()) {
+      EXPECT_CALL(stream, GetOneAPIComputeCapability())
+          .WillRepeatedly(Return(*oneapi_cc));
+    }
 
     FakeDeviceAddressAllocator allocator(platform);
     ExecutableRunOptions exec_run_options;
@@ -3172,6 +3177,11 @@ TEST_F(GpuExecutableTest,
           compute_capability.rocm_compute_capability()) {
     EXPECT_CALL(stream, GetRocmComputeCapability())
         .WillRepeatedly(Return(*rocm_cc));
+  }
+  if (const se::OneAPIComputeCapability* oneapi_cc =
+          compute_capability.oneapi_compute_capability()) {
+    EXPECT_CALL(stream, GetOneAPIComputeCapability())
+        .WillRepeatedly(Return(*oneapi_cc));
   }
 
   DeviceAssignment device_assn(/*replica_count=*/1, /*computation_count=*/1);
