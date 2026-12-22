@@ -714,11 +714,59 @@ class FusedMatMulOp : public OpKernel {
     }
 
     if (a.NumElements() == 0 && b.NumElements() == 0) {
-      // If a has shape [x, 0] and b has shape [0, y], the
-      // output shape is [x, y] where x and y are non-zero, so we fill
-      // the output with zeros.
-      functor::SetZeroFunctor<Device, T> f;
-      f(ctx->eigen_device<Device>(), out->flat<T>());
+      // If a has shape [x, 0] and b has shape [0, y], the matmul result is 0,
+      // so we still need to apply the fused bias and activation.
+      BiasAddArgs<T> bias_add_args;
+      if (BiasAddArgs<T>::IsSupported(fused_computation_)) {
+        if (fused_computation_ == FusedComputationType::kBiasAddWithLeakyRelu) {
+          OP_REQUIRES_OK(
+              ctx, InitBiasAddArgs(ctx, &bias_add_args,
+                                   &fused_computation_args_.leakyrelu_alpha));
+        } else {
+          OP_REQUIRES_OK(ctx, InitBiasAddArgs(ctx, &bias_add_args));
+        }
+      } else {
+        OP_REQUIRES_OK(ctx, absl::InternalError(
+                                "Fusion type is not supported for empty "
+                                "contraction dimension"));
+      }
+
+      const Eigen::Index m = out->dim_size(0);
+      const Eigen::Index n = out->dim_size(1);
+      Eigen::TensorMap<Eigen::Tensor<const T, 2, Eigen::RowMajor>> bias_mat(
+          bias_add_args.bias_add_data, 1, n);
+      auto broadcast_bias =
+          bias_mat.broadcast(Eigen::array<Eigen::Index, 2>{m, 1});
+      auto out_mat = out->matrix<T>();
+      auto& d = ctx->eigen_device<Device>();
+
+      switch (fused_computation_) {
+        case FusedComputationType::kBiasAdd:
+          out_mat.device(d) = Identity::apply(broadcast_bias);
+          break;
+        case FusedComputationType::kBiasAddWithRelu:
+          out_mat.device(d) = Relu::apply(broadcast_bias);
+          break;
+        case FusedComputationType::kBiasAddWithRelu6:
+          out_mat.device(d) = Relu6::apply(broadcast_bias);
+          break;
+        case FusedComputationType::kBiasAddWithTanh:
+          out_mat.device(d) = Tanh::apply(broadcast_bias);
+          break;
+        case FusedComputationType::kBiasAddWithSigmoid:
+          out_mat.device(d) = Sigmoid::apply(broadcast_bias);
+          break;
+        case FusedComputationType::kBiasAddWithElu:
+          out_mat.device(d) = Elu::apply(broadcast_bias);
+          break;
+        case FusedComputationType::kBiasAddWithLeakyRelu:
+          out_mat.device(d) =
+              LeakyRelu::apply(broadcast_bias, bias_add_args.leakyrelu_alpha);
+          break;
+        default:
+          OP_REQUIRES_OK(ctx,
+                         absl::InternalError("Fusion type is not supported"));
+      }
       return;
     }
 

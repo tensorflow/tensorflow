@@ -508,6 +508,12 @@ TEST_F(FusedMatMulBf16PrecisionTest, AccumulatesInFloat32) {
   }
 }
 
+TYPED_TEST(FusedMatMulOpTest, EmptyContractionDimension) {
+  this->VerifyBiasAdd(4, 0, 3, /*transpose_a=*/false, /*transpose_b=*/false);
+  this->VerifyBiasAddWithRelu(4, 0, 3, /*transpose_a=*/false,
+                              /*transpose_b=*/false);
+}
+
 //----------------------------------------------------------------------------//
 // Performance benchmarks are below.                                          //
 //----------------------------------------------------------------------------//

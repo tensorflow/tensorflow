@@ -150,14 +150,8 @@ class MklFusedMatMulOp : public MklDnnMatMulOpBase<T2, Tbias, Toutput> {
         EigenThreadPoolFromTfContext(ctx);
     tsl::OneDnnThreadPool eigen_tp(eigen_interface, ThreadPoolUseCallerThread(),
                                    st ? 1 : -1);
-    MklDnnMatMulFwdPrimitive<float, T1, T2, Tbias, Toutput>* matmul_prim =
-        MklDnnMatMulFwdPrimitiveFactory<float, T1, T2, Tbias, Toutput>::Get(
-            matmul_params, 0);
-
     // Allocate output tensor.
     Tensor* dst_tensor = nullptr;
-    std::shared_ptr<dnnl::inner_product_forward::primitive_desc> matmul_pd =
-        matmul_prim->GetPrimitiveDesc();
 
     // The output shape of MatMul is same both for MKL and TF version.
     // They are all NC format, no matter what's the format of input.
@@ -227,7 +221,55 @@ class MklFusedMatMulOp : public MklDnnMatMulOpBase<T2, Tbias, Toutput> {
       return;
     }
 
+    // oneDNN inner_product_forward does not support ic (k) == 0. When the
+    // contraction dimension is empty, matmul contributes 0, so compute
+    // activation(bias [+ addend]) directly for non-quantized ops.
+    if (k == 0 && !std::is_same<T2, qint8>::value) {
+      const Tbias* bias_ptr = bias_tensor.flat<Tbias>().data();
+      Toutput* dst_ptr = dst_tensor->flat<Toutput>().data();
+      const string post_op = (fused_ops_.size() == 2) ? fused_ops_[1] : "";
+      auto apply_post_op = [&](float val) -> float {
+        if (post_op == "Relu") {
+          return val > 0.0f ? val : 0.0f;
+        } else if (post_op == "Relu6") {
+          return val < 0.0f ? 0.0f : (val > 6.0f ? 6.0f : val);
+        } else if (post_op == "LeakyRelu") {
+          return val >= 0.0f ? val : val * leakyrelu_alpha_;
+        } else if (post_op == "Elu") {
+          return val >= 0.0f ? val : std::expm1(val);
+        } else if (post_op == "Tanh") {
+          return std::tanh(val);
+        } else if (post_op == "Sigmoid") {
+          return 1.0f / (1.0f + std::exp(-val));
+        } else if (post_op == "GeluApproximate") {
+          const float inner =
+              0.7978845608f * (val + 0.044715f * val * val * val);
+          return 0.5f * val * (1.0f + std::tanh(inner));
+        } else if (post_op == "GeluExact") {
+          return 0.5f * val * (1.0f + std::erf(val * 0.7071067811865475f));
+        }
+        return val;
+      };
+      for (int64_t b_idx = 0; b_idx < batch; ++b_idx) {
+        Toutput* row = dst_ptr + b_idx * channel;
+        for (int64_t c_idx = 0; c_idx < channel; ++c_idx) {
+          float val = static_cast<float>(bias_ptr[c_idx]);
+          if (fuse_add_) {
+            val += static_cast<float>(row[c_idx]);
+          }
+          row[c_idx] = static_cast<Toutput>(apply_post_op(val));
+        }
+      }
+      return;
+    }
+
     try {
+      MklDnnMatMulFwdPrimitive<float, T1, T2, Tbias, Toutput>* matmul_prim =
+          MklDnnMatMulFwdPrimitiveFactory<float, T1, T2, Tbias, Toutput>::Get(
+              matmul_params, 0);
+      std::shared_ptr<dnnl::inner_product_forward::primitive_desc> matmul_pd =
+          matmul_prim->GetPrimitiveDesc();
+
       // Prepare the input and output for primitive.
       T1* src_data = const_cast<T1*>(src_tensor.flat<T1>().data());
       T2* weight_data = const_cast<T2*>(weight_tensor.flat<T2>().data());
