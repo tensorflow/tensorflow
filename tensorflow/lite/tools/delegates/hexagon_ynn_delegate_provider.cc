@@ -42,6 +42,8 @@ class HexagonYnnDelegateProvider : public DelegateProvider {
                              ToolParam::Create<int32_t>(0));
     default_params_.AddParam("hexagon_ynn_force_fp16",
                              ToolParam::Create<bool>(false));
+    default_params_.AddParam("hexagon_ynn_defer_prepare",
+                             ToolParam::Create<bool>(false));
 #endif
   }
 
@@ -78,7 +80,11 @@ std::vector<Flag> HexagonYnnDelegateProvider::CreateFlags(
           "set, or defaults to 4)."),
       CreateFlag<bool>(
           "hexagon_ynn_force_fp16", params,
-          "Force FP16 inference for FP32 subgraphs on the XNNPACK backend.")};
+          "Force FP16 inference for FP32 subgraphs on the XNNPACK backend."),
+      CreateFlag<bool>(
+          "hexagon_ynn_defer_prepare", params,
+          "Defer DSP graph preparation until AllocateTensors() runs on an "
+          "active subgraph (for multi-signature models with static shapes).")};
   return flags;
 #else
   return {};
@@ -97,6 +103,8 @@ void HexagonYnnDelegateProvider::LogParams(const ToolParams& params,
                  "HexagonYnn DSP threads", verbose);
   LOG_TOOL_PARAM(params, bool, "hexagon_ynn_force_fp16",
                  "HexagonYnn force FP16", verbose);
+  LOG_TOOL_PARAM(params, bool, "hexagon_ynn_defer_prepare",
+                 "HexagonYnn defer prepare", verbose);
 #endif
 }
 
@@ -135,6 +143,7 @@ TfLiteDelegatePtr HexagonYnnDelegateProvider::CreateTfLiteDelegate(
       options.num_threads = dsp_threads;
     }
     options.force_fp16 = params.Get<bool>("hexagon_ynn_force_fp16");
+    options.defer_prepare = params.Get<bool>("hexagon_ynn_defer_prepare");
 
     TfLiteHexagonYnnInit(
         params.Get<std::string>("hexagon_ynn_lib_path").c_str());
