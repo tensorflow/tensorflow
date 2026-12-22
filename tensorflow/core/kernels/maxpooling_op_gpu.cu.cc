@@ -101,6 +101,13 @@ __global__ void MaxPoolForwardNCHW(
         }
       }
     }
+    // No element is selected if all of them are lowest(), -inf or NaN, so use
+    // the first element of the window.
+    if (maxidx == -1 && hstart < hend && wstart < wend) {
+      const int idx = c * height * width + hstart * width + wstart;
+      maxidx = include_batch_in_index ? idx + offset : idx;
+      maxval = bottom_data_n[idx];
+    }
     top_data[index] = maxval;
     if (mask != nullptr) {
       mask[index] = maxidx;
@@ -179,6 +186,13 @@ __global__ void MaxPoolForwardNHWC(
         }
       }
     }
+    // No element is selected if all of them are lowest(), -inf or NaN, so use
+    // the first element of the window.
+    if (maxidx == -1 && hstart < hend && wstart < wend) {
+      const int idx = (hstart * width + wstart) * channels + c;
+      maxidx = include_batch_in_index ? idx + offset : idx;
+      maxval = bottom_data_n[idx];
+    }
     top_data[index] = maxval;
     if (mask != nullptr) {
       mask[index] = maxidx;
@@ -217,7 +231,8 @@ __global__ void MaxPoolBackward(const int nthreads,
     const int offset =
         include_batch_in_index ? 0 : (index / top_offset) * bottom_offset;
     const int64_t write_index = offset + mask[index];
-    if (write_index >= 0 && write_index < input_size) {
+    // A negative index would otherwise point into the previous batch.
+    if (mask[index] >= 0 && write_index >= 0 && write_index < input_size) {
       GpuAtomicAdd(bottom_diff + write_index, top_diff[index]);
     }
   }
