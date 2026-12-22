@@ -813,6 +813,17 @@ CodegenDecision IsTritonSupportedScaledDot(
         "Scaled dot is only supported on CUDA and ROCm.");
   }
   CHECK_GE(dot.operand_count(), 4);
+  const DotDimensionNumbers& dnums = dot.dot_dimension_numbers();
+  int64_t lhs_rank = dot.operand(0)->shape().dimensions().size();
+  int64_t rhs_rank = dot.operand(1)->shape().dimensions().size();
+  if (lhs_rank <= dnums.lhs_batch_dimensions_size() +
+                      dnums.lhs_contracting_dimensions_size() ||
+      rhs_rank <= dnums.rhs_batch_dimensions_size() +
+                      dnums.rhs_contracting_dimensions_size()) {
+    return CodegenDecision::Forbid(
+        "Scaled dot requires at least one non-contracting dimension on both "
+        "operands in Triton.");
+  }
   PrimitiveType lhs_type = dot.operand(0)->shape().element_type();
   PrimitiveType rhs_type = dot.operand(1)->shape().element_type();
   std::vector<PrimitiveType> supported_types = {F8E4M3FN, F4E2M1FN, F8E5M2,

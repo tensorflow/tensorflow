@@ -43,6 +43,7 @@ limitations under the License.
 #include "xla/backends/gpu/codegen/triton/xtile_compiler.h"
 #include "xla/backends/gpu/target_lowering/target_constants.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
+#include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/parser/hlo_parser.h"
@@ -3003,6 +3004,40 @@ TEST_F(HloHardwareIndependentTestBase, ScaledDotBlock16IsRejectedOnBlackwell) {
             *dot, se::GpuComputeCapability(se::CudaComputeCapability::Hopper()))
             .IsAllowed())
         << hlo;
+  }
+}
+
+TEST_F(HloHardwareIndependentTestBase,
+       ScaledDotRequiresAtLeastOneNonContractingDimension) {
+  constexpr absl::string_view kCases[] = {
+      R"hlo(
+        ENTRY e {
+          lhs = f8e4m3fn[3,128] parameter(0)
+          rhs = f8e4m3fn[3,128,64] parameter(1)
+          lhs_scale = f8e8m0fnu[3,4] parameter(2)
+          rhs_scale = f8e8m0fnu[3,4,64] parameter(3)
+          ROOT dot = f32[3,64] scaled-dot(lhs, rhs, lhs_scale, rhs_scale),
+              lhs_batch_dims={0}, rhs_batch_dims={0},
+              lhs_contracting_dims={1}, rhs_contracting_dims={1}
+        })hlo",
+      R"hlo(
+        ENTRY e {
+          lhs = f8e4m3fn[64,128] parameter(0)
+          rhs = f8e4m3fn[128] parameter(1)
+          lhs_scale = f8e8m0fnu[64,4] parameter(2)
+          rhs_scale = f8e8m0fnu[4] parameter(3)
+          ROOT dot = f32[64] scaled-dot(lhs, rhs, lhs_scale, rhs_scale),
+              lhs_contracting_dims={1}, rhs_contracting_dims={0}
+        })hlo",
+  };
+  se::GpuComputeCapability hopper(se::CudaComputeCapability::Hopper());
+  for (absl::string_view hlo : kCases) {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                         ParseAndReturnVerifiedModule(hlo));
+    const HloInstruction* dot = module->entry_computation()->root_instruction();
+    CodegenDecision decision = IsTritonSupportedInstruction(*dot, hopper);
+    EXPECT_TRUE(decision.IsForbidden()) << hlo;
+    EXPECT_THAT(decision.Explain(), HasSubstr("non-contracting dimension"));
   }
 }
 
