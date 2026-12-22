@@ -4691,8 +4691,9 @@ def reduced_shape(input_shape, axes):
   input_rank = array_ops.size(input_shape, out_type=axes.dtype)  # 4
   axes = (axes + input_rank) % input_rank
   axes_shape = array_ops.shape(axes)  # [2]
+  # DynamicStitch requires int32 indices, even when the shape is int64.
   return gen_data_flow_ops.dynamic_stitch(  # [2, 1, 1, 7]
-      [range(input_rank), axes],  # [0, 1, 2, 3]  # [1, 2]
+      [range(cast(input_rank, dtypes.int32)), cast(axes, dtypes.int32)],
       [
           input_shape,  # [2, 3, 5, 7]
           array_ops.ones(axes_shape, dtype=input_shape.dtype),

@@ -20,11 +20,14 @@ import numbers
 from absl.testing import parameterized
 import numpy as np
 
+from tensorflow.python.eager import backprop
+from tensorflow.python.eager import def_function
 from tensorflow.python.framework import constant_op
 from tensorflow.python.framework import dtypes
 from tensorflow.python.framework import errors
 from tensorflow.python.framework import ops
 from tensorflow.python.framework import tensor_shape
+from tensorflow.python.framework import tensor_spec
 from tensorflow.python.framework import test_util
 from tensorflow.python.ops import array_ops
 from tensorflow.python.ops import gradient_checker
@@ -92,6 +95,15 @@ class ReducedShapeTest(test.TestCase):
       self._check([10, 10, 10], [-1, -1], [10, 10, 1])
       self._check([10, 10, 10], [-1, 0], [1, 10, 1])
       self._check([10, 10, 10], [-3], [1, 10, 10])
+
+  @test_util.run_deprecated_v1
+  def testDynamicInt64ShapeAndAxes(self):
+    shape = array_ops.placeholder(dtypes.int64, shape=[2])
+    axes = constant_op.constant([-1], dtype=dtypes.int64)
+    output = math_ops.reduced_shape(shape, axes)
+    self.assertEqual(output.dtype, dtypes.int64)
+    with self.cached_session() as sess:
+      self.assertAllEqual(sess.run(output, {shape: [2**32, 3]}), [2**32, 1])
 
 
 class ReductionUnknownShape(test.TestCase):
@@ -240,7 +252,7 @@ class BaseReductionTest(test.TestCase):
     self._compareGradient(x, [0, 1, 2, 3], rtol=rtol, atol=atol)
 
 
-class SumReductionTest(BaseReductionTest):
+class SumReductionTest(BaseReductionTest, parameterized.TestCase):
 
   def _tf_reduce(self, x, reduction_axes, keepdims):
     return math_ops.reduce_sum(x, reduction_axes, keepdims)
@@ -465,6 +477,21 @@ class SumReductionTest(BaseReductionTest):
     ]:
       x = self._makeIncremental([2, 3, 4, 2], dtype)
       self._compareGradientAxes(x)
+
+  @parameterized.named_parameters(
+      ("_int32", dtypes.int32), ("_int64", dtypes.int64)
+  )
+  def testGradientWithDynamicInputShape(self, axis_dtype):
+    @def_function.function(
+        input_signature=[tensor_spec.TensorSpec([None, 2], dtypes.float32)]
+    )
+    def grad(x):
+      with backprop.GradientTape() as tape:
+        tape.watch(x)
+        y = math_ops.reduce_sum(x, axis=constant_op.constant([1], axis_dtype))
+      return tape.gradient(y, x)
+
+    self.assertAllEqual(grad(array_ops.ones([3, 2])), np.ones([3, 2]))
 
   @test_util.run_deprecated_v1
   def testHighRank(self):
