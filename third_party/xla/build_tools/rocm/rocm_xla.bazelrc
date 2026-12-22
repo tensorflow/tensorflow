@@ -83,6 +83,7 @@ build:tsan --copt -fno-omit-frame-pointer
 build:tsan --copt -O1
 build:tsan --run_under=//build_tools/rocm:sanitizer_wrapper
 build:tsan --@rules_ml_toolchain//common:dynamic_sanitizer_runtime
+build:tsan --@rules_ml_toolchain//common:sanitizers_compile_ignorelist=//build_tools/rocm:compile_ignorelist.txt
 
 build:asan --run_under=//build_tools/rocm:sanitizer_wrapper
 build:asan --@rules_ml_toolchain//common:dynamic_sanitizer_runtime

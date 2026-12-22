@@ -1,0 +1,35 @@
+# Clang -fsanitize-ignorelist for ROCm TSan CI (`build:tsan` in rocm_xla.bazelrc).
+#
+# Excludes third-party libraries that are pure compression/serialization/parsing
+# without cross-thread synchronization of their own, so instrumenting their
+# non-atomic accesses buys little race coverage while adding shadow-memory
+# (TSan) overhead on every test invocation. XLA's own GPU runtime/orchestration
+# code (streams, PjRt, thunks, collectives) -- the actual target of TSan -- is
+# unaffected.
+#
+# Deliberately NOT included, because they implement or are used for concurrent
+# execution/synchronization where we want TSan plain-access race detection
+# enabled: abseil-cpp, grpc, c-ares, curl, boringssl, or-tools, llvm-project,
+# eigen, eigen_archive, protobuf, re2, highway, highwayhash, libxml2.
+#
+# Wired in via rules_ml_toolchain's shared
+# @rules_ml_toolchain//common:sanitizers_compile_ignorelist flag (see
+# rocm_xla.bazelrc) -- that plumbing makes this a real cc_toolchain
+# `compiler_files` input, so it's available under remote execution and not
+# just locally.
+
+[thread]
+# Scoped explicitly to [thread] (TSan) so ASan coverage on parsers and
+# decompressors is never silently disabled if build:asan ever enables this file.
+# Anchored to the top-level external repo directory (both relative and absolute
+# compiler paths) so similarly named subpackages in other repos (e.g.
+# external/riegeli+/riegeli/{zlib,snappy}/*) are not matched.
+# Globs match both Bzlmod (e.g. "zlib+", "jsoncpp+") and WORKSPACE repo names.
+src:external/zlib*/*
+src:*/external/zlib*/*
+src:external/snappy*/*
+src:*/external/snappy*/*
+src:external/jsoncpp*/*
+src:*/external/jsoncpp*/*
+src:external/flatbuffers*/*
+src:*/external/flatbuffers*/*

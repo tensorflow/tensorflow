@@ -27,6 +27,7 @@ exports_files([
     "asan_ignore_list.txt",
     "lsan_ignore_list.txt",
     "tsan_ignore_list.txt",
+    "compile_ignorelist.txt",
 ])
 
 # Sanitizer wrapper using rules_ml_toolchain macro
