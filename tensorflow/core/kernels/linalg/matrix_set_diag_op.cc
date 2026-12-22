@@ -129,7 +129,8 @@ class MatrixSetDiagOp : public OpKernel {
             lower_diag_index, " > ", upper_diag_index)));
 
     // Check if diag size is consistent with input.
-    const Eigen::Index num_diags = upper_diag_index - lower_diag_index + 1;
+    const Eigen::Index num_diags =
+        static_cast<Eigen::Index>(upper_diag_index) - lower_diag_index + 1;
 
     // Before accessing diag_shape.dim_size(input_rank - 2), we must ensure
     // the diagonal tensor actually has that dimension. Accessing a dimension
@@ -157,7 +158,7 @@ class MatrixSetDiagOp : public OpKernel {
     if (num_diags > 1) {
       OP_REQUIRES_OK(context, expected_diag_shape.AddDimWithStatus(num_diags));
     }
-    const int32_t max_diag_len =
+    const Eigen::Index max_diag_len =
         std::min(num_rows + std::min(upper_diag_index, 0),
                  num_cols - std::max(lower_diag_index, 0));
     OP_REQUIRES_OK(context, expected_diag_shape.AddDimWithStatus(max_diag_len));
@@ -248,7 +249,7 @@ struct MatrixSetDiag<CPUDevice, T> {
       for (Eigen::Index batch = begin; batch < end; ++batch) {
         for (Eigen::Index m = 0; m < num_diags; ++m) {
           const Eigen::Index diag_index = upper_diag_index - m;
-          int diag_len, content_offset;
+          Eigen::Index diag_len, content_offset;
           std::tie(diag_len, content_offset) = ComputeDiagLenAndContentOffset(
               diag_index, max_diag_len, num_rows, num_cols,
               left_align_superdiagonal, left_align_subdiagonal);

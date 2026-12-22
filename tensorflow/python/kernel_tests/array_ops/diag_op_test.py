@@ -18,11 +18,14 @@ import itertools
 import numpy as np
 
 from tensorflow.core.protobuf import config_pb2
+from tensorflow.python.eager import context
 from tensorflow.python.eager import def_function
+from tensorflow.python.framework import config as config_lib
 from tensorflow.python.framework import constant_op
 from tensorflow.python.framework import dtypes as dtypes_lib
 from tensorflow.python.framework import errors
 from tensorflow.python.framework import ops
+from tensorflow.python.framework import tensor as tensor_lib
 from tensorflow.python.framework import tensor_spec
 from tensorflow.python.framework import test_util
 from tensorflow.python.ops import array_ops
@@ -579,6 +582,97 @@ class MatrixDiagTest(test.TestCase):
               x.get_shape().as_list(), y,
               y.get_shape().as_list())
           self.assertLess(error, 1e-4)
+
+  @test_util.disable_xla(
+      "Test targets MatrixDiag kernels directly; avoid XLA compilation."
+  )
+  def testMatrixDiagNumDiagsAndMaxDiagLenInt64(self) -> None:
+    device_scopes = [test_util.force_cpu]
+    if config_lib.list_logical_devices("GPU"):
+      device_scopes.append(test_util.force_gpu)
+    for device_scope in device_scopes:
+      with context.eager_mode(), device_scope():
+        empty_wide = array_ops.zeros(
+            constant_op.constant([0, 1, 2**31], dtype=dtypes_lib.int64),
+            dtype=dtypes_lib.bool,
+        )
+        k_max = constant_op.constant([0, 2**31 - 1], dtype=dtypes_lib.int32)
+        out = array_ops.matrix_diag_part(empty_wide, k=k_max)
+        self.assertEqual(tuple(out.shape), (0, 2**31, 1))
+        set_wide = array_ops.matrix_set_diag(empty_wide, out, k=k_max)
+        self.assertEqual(tuple(set_wide.shape), (0, 1, 2**31))
+        valid_diag = array_ops.matrix_diag(out, k=k_max)
+        self.assertEqual(tuple(valid_diag.shape), (0, 1, 1))
+
+        empty_diag = array_ops.zeros([0, 1], dtype=dtypes_lib.bool)
+        k_full = constant_op.constant(
+            [-(2**31), 2**31 - 1], dtype=dtypes_lib.int32
+        )
+        with self.assertRaisesRegex(
+            errors.InvalidArgumentError, "does not match"
+        ):
+          array_ops.matrix_diag(empty_diag, k=k_full)
+
+        for dim in (2**31, 2**32):
+          empty_mat = array_ops.zeros(
+              constant_op.constant([0, dim, dim], dtype=dtypes_lib.int64),
+              dtype=dtypes_lib.bool,
+          )
+          part = array_ops.matrix_diag_part(empty_mat)
+          self.assertEqual(tuple(part.shape), (0, dim))
+          set_out = array_ops.matrix_set_diag(empty_mat, part)
+          self.assertEqual(tuple(set_out.shape), (0, dim, dim))
+
+        for dim, k_range, expected_shape in (
+            (2**60, 0, (0, 2**60)),
+            (2**32, [0, 2**31 - 1], (0, 2**31, 2**32)),
+        ):
+          empty_mat = array_ops.zeros(
+              constant_op.constant([0, dim, dim], dtype=dtypes_lib.int64),
+              dtype=dtypes_lib.bool,
+          )
+          k_val = constant_op.constant(k_range, dtype=dtypes_lib.int32)
+          part = array_ops.matrix_diag_part(empty_mat, k=k_val)
+          self.assertEqual(tuple(part.shape), expected_shape)
+
+        empty_vec = array_ops.zeros(
+            constant_op.constant([0, 2**32], dtype=dtypes_lib.int64),
+            dtype=dtypes_lib.bool,
+        )
+        self.assertEqual(
+            tuple(array_ops.matrix_diag(empty_vec).shape), (0, 2**32, 2**32)
+        )
+
+  @test_util.disable_xla(
+      "Test targets CPU MatrixDiag kernels directly; avoid large XLA"
+      " compilation."
+  )
+  def testMatrixDiagWideAndFullBandCpu(self) -> None:
+    try:
+      with context.eager_mode(), test_util.force_cpu():
+        seed = constant_op.constant([[False], [True]], dtype=dtypes_lib.bool)
+        paddings = constant_op.constant(
+            [[2**31 - 1, 0], [0, 0]], dtype=dtypes_lib.int64
+        )
+        diag = array_ops.pad(seed, paddings)
+        k_wide = constant_op.constant([-1, 2**31 - 1], dtype=dtypes_lib.int32)
+        out = array_ops.matrix_diag(diag, k=k_wide, num_rows=2, num_cols=1)
+        self.assertAllEqual(self.evaluate(out), [[False], [True]])
+        del diag
+
+        wide_shape = constant_op.constant([1, 2**31], dtype=dtypes_lib.int64)
+        part = array_ops.matrix_diag_part(
+            array_ops.ones(wide_shape, dtype=dtypes_lib.bool)
+        )
+        self.assertAllEqual(self.evaluate(part), [True])
+
+        updated = array_ops.matrix_set_diag(
+            array_ops.zeros(wide_shape, dtype=dtypes_lib.bool),
+            array_ops.ones([1], dtype=dtypes_lib.bool),
+        )
+        self.assertTrue(self.evaluate(updated[0, 0]))
+    except errors.ResourceExhaustedError:
+      self.skipTest("Insufficient host memory for large tensor test.")
 
 
 class MatrixSetDiagTest(test.TestCase):
@@ -1280,6 +1374,408 @@ class DiagGradPartOpTest(test.TestCase):
           num_cols=2**62,
           padding_value=0.0,
       )
+
+
+class MatrixDiagLargeTensorGpuTest(test.TestCase):
+
+  def _requireGpu(self) -> None:
+    if not config_lib.list_logical_devices("GPU"):
+      self.skipTest("GPU is required for this test.")
+
+  @test_util.disable_xla(
+      "Test targets MatrixSetDiag GPU kernel directly; avoid large XLA"
+      " compilation."
+  )
+  def testMatrixSetDiagInPlaceLargeMatrixGpu(self) -> None:
+    self._requireGpu()
+    # Exercise 64-bit flat indexing for matrices with more than 2**31 - 1
+    # elements (46342 * 46342 = 2,147,580,964; about 2 GiB as bool).
+    size = 46342
+
+    @def_function.function
+    def _run(
+        fill_val: tensor_lib.Tensor, diag_val: tensor_lib.Tensor
+    ) -> tuple[tensor_lib.Tensor, tensor_lib.Tensor, tensor_lib.Tensor]:
+      mat = array_ops.fill([size, size], fill_val)
+      diag = array_ops.fill([size], diag_val)
+      out = array_ops.matrix_set_diag(mat, diag)
+      return out[0, 0], out[size - 1, size - 1], out[size - 1, size - 2]
+
+    try:
+      with test_util.force_gpu():
+        first_diag, last_diag, off_diag = self.evaluate(
+            _run(
+                constant_op.constant(False, dtype=dtypes_lib.bool),
+                constant_op.constant(True, dtype=dtypes_lib.bool),
+            )
+        )
+    except errors.ResourceExhaustedError:
+      self.skipTest("Insufficient GPU memory for large tensor test.")
+    self.assertTrue(first_diag)
+    self.assertTrue(last_diag)
+    self.assertFalse(off_diag)
+
+  @test_util.disable_xla(
+      "Test targets MatrixSetDiag GPU kernel directly; avoid large XLA"
+      " compilation."
+  )
+  def testMatrixSetDiagOutOfPlaceLargeMatrixGpu(self) -> None:
+    self._requireGpu()
+    # Exercise 64-bit launch count and indexing on the out-of-place path
+    # (about 4 GiB total as bool).
+    size = 46342
+
+    @def_function.function
+    def _run(fill_val: tensor_lib.Tensor, diag_val: tensor_lib.Tensor) -> tuple[
+        tensor_lib.Tensor,
+        tensor_lib.Tensor,
+        tensor_lib.Tensor,
+        tensor_lib.Tensor,
+    ]:
+      mat = array_ops.fill([size, size], fill_val)
+      diag = array_ops.fill([size], diag_val)
+      out = array_ops.matrix_set_diag(mat, diag)
+      # Keep mat alive until after matrix_set_diag runs so output is allocated
+      # out-of-place rather than forwarding the input buffer.
+      with ops.control_dependencies([out]):
+        orig_last = mat[size - 1, size - 1]
+      return (
+          out[0, 0],
+          out[size - 1, size - 1],
+          out[size - 1, size - 2],
+          orig_last,
+      )
+
+    try:
+      with test_util.force_gpu():
+        first_diag, last_diag, off_diag, orig_last = self.evaluate(
+            _run(
+                constant_op.constant(False, dtype=dtypes_lib.bool),
+                constant_op.constant(True, dtype=dtypes_lib.bool),
+            )
+        )
+    except errors.ResourceExhaustedError:
+      self.skipTest("Insufficient GPU memory for large tensor test.")
+    self.assertTrue(first_diag)
+    self.assertTrue(last_diag)
+    self.assertFalse(off_diag)
+    self.assertFalse(orig_last)
+
+  @test_util.disable_xla(
+      "Test targets MatrixSetDiag GPU kernel directly; avoid large XLA"
+      " compilation."
+  )
+  def testMatrixSetDiagInPlaceLargeBatchedBandGpu(self) -> None:
+    self._requireGpu()
+    # Exercise 64-bit in-place launch count when diagonal band elements exceed
+    # 2**31 - 1 (1076 * 1999 * 1000 = 2,150,924,000; about 4 GiB peak).
+    batch_size = 1076
+    size = 1000
+    k = (-(size - 1), size - 1)
+    num_diags = 2 * size - 1
+
+    @def_function.function
+    def _run(
+        fill_val: tensor_lib.Tensor, diag_val: tensor_lib.Tensor
+    ) -> tuple[tensor_lib.Tensor, tensor_lib.Tensor]:
+      diag = array_ops.concat(
+          [
+              array_ops.fill([batch_size - 1, num_diags, size], fill_val),
+              array_ops.fill([1, num_diags, size], diag_val),
+          ],
+          axis=0,
+      )
+      with ops.control_dependencies([diag]):
+        mat = array_ops.fill([batch_size, size, size], fill_val)
+      out = array_ops.matrix_set_diag(mat, diag, k=k, align="RIGHT_LEFT")
+      return out[0, 0, 0], out[batch_size - 1, size - 1, size - 1]
+
+    try:
+      with test_util.force_gpu():
+        first_val, last_val = self.evaluate(
+            _run(
+                constant_op.constant(False, dtype=dtypes_lib.bool),
+                constant_op.constant(True, dtype=dtypes_lib.bool),
+            )
+        )
+    except errors.ResourceExhaustedError:
+      self.skipTest("Insufficient GPU memory for large tensor test.")
+    self.assertFalse(first_val)
+    self.assertTrue(last_val)
+
+  @test_util.disable_xla(
+      "Test targets MatrixSetDiag GPU kernel directly; avoid large XLA"
+      " compilation."
+  )
+  def testMatrixSetDiagOutOfPlaceLargeBatchedBandGpu(self) -> None:
+    self._requireGpu()
+    # Exercise 64-bit diagonal read offset on the out-of-place path when matrix
+    # elements stay below 2**31 - 1 but band elements exceed 2**31 - 1
+    # (about 4 GiB total as bool).
+    batch_size = 1076
+    size = 1000
+    k = (-(size - 1), size - 1)
+    num_diags = 2 * size - 1
+
+    @def_function.function
+    def _run(
+        fill_val: tensor_lib.Tensor, diag_val: tensor_lib.Tensor
+    ) -> tuple[tensor_lib.Tensor, tensor_lib.Tensor, tensor_lib.Tensor]:
+      diag = array_ops.concat(
+          [
+              array_ops.fill([batch_size - 1, num_diags, size], fill_val),
+              array_ops.fill([1, num_diags, size], diag_val),
+          ],
+          axis=0,
+      )
+      with ops.control_dependencies([diag]):
+        mat = array_ops.fill([batch_size, size, size], fill_val)
+      out = array_ops.matrix_set_diag(mat, diag, k=k, align="RIGHT_LEFT")
+      with ops.control_dependencies([out]):
+        orig_last = mat[batch_size - 1, size - 1, 0]
+      return (
+          out[0, 0, 0],
+          out[batch_size - 1, size - 1, 0],
+          orig_last,
+      )
+
+    try:
+      with test_util.force_gpu():
+        first_val, last_batch_sub, orig_last = self.evaluate(
+            _run(
+                constant_op.constant(False, dtype=dtypes_lib.bool),
+                constant_op.constant(True, dtype=dtypes_lib.bool),
+            )
+        )
+    except errors.ResourceExhaustedError:
+      self.skipTest("Insufficient GPU memory for large tensor test.")
+    self.assertFalse(first_val)
+    self.assertTrue(last_batch_sub)
+    self.assertFalse(orig_last)
+
+  @test_util.disable_xla(
+      "Test targets MatrixDiag GPU kernel directly; avoid large XLA"
+      " compilation."
+  )
+  def testMatrixDiagLargeMatrixGpu(self) -> None:
+    self._requireGpu()
+    # Exercise 64-bit launch count for MatrixDiag output exceeding 2**31 - 1
+    # elements (about 2 GiB as bool).
+    size = 46342
+
+    @def_function.function
+    def _run(
+        diag_val: tensor_lib.Tensor,
+    ) -> tuple[tensor_lib.Tensor, tensor_lib.Tensor, tensor_lib.Tensor]:
+      diag = array_ops.fill([size], diag_val)
+      out = array_ops.matrix_diag(diag)
+      return out[0, 0], out[size - 1, size - 1], out[size - 1, size - 2]
+
+    try:
+      with test_util.force_gpu():
+        first_diag, last_diag, off_diag = self.evaluate(
+            _run(constant_op.constant(True, dtype=dtypes_lib.bool))
+        )
+    except errors.ResourceExhaustedError:
+      self.skipTest("Insufficient GPU memory for large tensor test.")
+    self.assertTrue(first_diag)
+    self.assertTrue(last_diag)
+    self.assertFalse(off_diag)
+
+  @test_util.disable_xla(
+      "Test targets MatrixDiag GPU kernel directly; avoid large XLA"
+      " compilation."
+  )
+  def testMatrixDiagLargeBatchedBandGpu(self) -> None:
+    self._requireGpu()
+    # Exercise 64-bit diagonal tensor read offset across batches when output
+    # elements stay below 2**31 - 1 (about 4 GiB peak as bool).
+    batch_size = 1076
+    size = 1000
+    k = (-(size - 1), size - 1)
+    num_diags = 2 * size - 1
+
+    @def_function.function
+    def _run(
+        pad_val: tensor_lib.Tensor, diag_val: tensor_lib.Tensor
+    ) -> tuple[tensor_lib.Tensor, tensor_lib.Tensor, tensor_lib.Tensor]:
+      diag = array_ops.concat(
+          [
+              array_ops.fill([batch_size - 1, num_diags, size], pad_val),
+              array_ops.fill([1, num_diags, size], diag_val),
+          ],
+          axis=0,
+      )
+      out = array_ops.matrix_diag(
+          diag, k=k, num_rows=size, num_cols=size, align="RIGHT_LEFT"
+      )
+      return (
+          out[0, 0, 0],
+          out[batch_size - 1, 0, 0],
+          out[batch_size - 1, size - 1, 0],
+      )
+
+    try:
+      with test_util.force_gpu():
+        first_val, last_batch_main, last_batch_sub = self.evaluate(
+            _run(
+                constant_op.constant(False, dtype=dtypes_lib.bool),
+                constant_op.constant(True, dtype=dtypes_lib.bool),
+            )
+        )
+    except errors.ResourceExhaustedError:
+      self.skipTest("Insufficient GPU memory for large tensor test.")
+    self.assertFalse(first_val)
+    self.assertTrue(last_batch_main)
+    self.assertTrue(last_batch_sub)
+
+  @test_util.disable_xla(
+      "Test targets MatrixDiag GPU kernel directly; avoid large XLA"
+      " compilation."
+  )
+  def testMatrixDiagLargeFullBandSingleBatchGpu(self) -> None:
+    self._requireGpu()
+    # Exercise 64-bit per-diagonal offset inside a single batch where
+    # diag_index_in_input * max_diag_len exceeds 2**31 - 1 (about 4 GiB peak).
+    size = 32769
+    k = (-(size - 1), size - 1)
+    num_diags = 2 * size - 1
+
+    @def_function.function
+    def _run(
+        pad_val: tensor_lib.Tensor, diag_val: tensor_lib.Tensor
+    ) -> tuple[tensor_lib.Tensor, tensor_lib.Tensor, tensor_lib.Tensor]:
+      diag = array_ops.concat(
+          [
+              array_ops.fill([num_diags - 1, size], pad_val),
+              array_ops.fill([1, size], diag_val),
+          ],
+          axis=0,
+      )
+      out = array_ops.matrix_diag(
+          diag, k=k, num_rows=size, num_cols=size, align="RIGHT_LEFT"
+      )
+      return out[0, 0], out[size - 1, 0], out[0, size - 1]
+
+    try:
+      with test_util.force_gpu():
+        main_corner, bottom_left, top_right = self.evaluate(
+            _run(
+                constant_op.constant(False, dtype=dtypes_lib.bool),
+                constant_op.constant(True, dtype=dtypes_lib.bool),
+            )
+        )
+    except errors.ResourceExhaustedError:
+      self.skipTest("Insufficient GPU memory for large tensor test.")
+    self.assertFalse(main_corner)
+    self.assertTrue(bottom_left)
+    self.assertFalse(top_right)
+
+  @test_util.disable_xla(
+      "Test targets MatrixDiagPart GPU kernel directly; avoid large XLA"
+      " compilation."
+  )
+  def testMatrixDiagPartLargeBatchedBandGpu(self) -> None:
+    self._requireGpu()
+    # Exercise 64-bit launch count and output offset for MatrixDiagPart when
+    # extracted band elements exceed 2**31 - 1 (about 3 GiB total as bool).
+    batch_size = 1076
+    size = 1000
+    k = (-(size - 1), size - 1)
+
+    @def_function.function
+    def _run(
+        input_val: tensor_lib.Tensor,
+    ) -> tuple[
+        tensor_lib.Tensor,
+        tensor_lib.Tensor,
+        tensor_lib.Tensor,
+        tensor_lib.Tensor,
+    ]:
+      mat = array_ops.fill([batch_size, size, size], input_val)
+      out = array_ops.matrix_diag_part(mat, k=k, align="RIGHT_LEFT")
+      return (
+          out[0, 0, size - 1],
+          out[batch_size - 1, size - 1, 0],
+          out[batch_size - 1, 2 * size - 2, 0],
+          out[batch_size - 1, 0, 0],
+      )
+
+    try:
+      with test_util.force_gpu():
+        top_super, last_batch_main, last_batch_sub, top_super_pad = (
+            self.evaluate(
+                _run(constant_op.constant(True, dtype=dtypes_lib.bool))
+            )
+        )
+    except errors.ResourceExhaustedError:
+      self.skipTest("Insufficient GPU memory for large tensor test.")
+    self.assertTrue(top_super)
+    self.assertTrue(last_batch_main)
+    self.assertTrue(last_batch_sub)
+    self.assertFalse(top_super_pad)
+
+  @test_util.disable_xla(
+      "Test targets MatrixDiagPart GPU kernel directly; avoid large XLA"
+      " compilation."
+  )
+  def testMatrixDiagPartLargeMatrixGpu(self) -> None:
+    self._requireGpu()
+    # Preservation coverage for the rewritten 64-bit input offset on matrices
+    # exceeding 2**31 - 1 elements (about 2 GiB as bool); passes pre-fix.
+    size = 46342
+
+    @def_function.function
+    def _run(
+        input_val: tensor_lib.Tensor,
+    ) -> tuple[tensor_lib.Tensor, tensor_lib.Tensor]:
+      mat = array_ops.fill([size, size], input_val)
+      out = array_ops.matrix_diag_part(mat)
+      return out[0], out[size - 1]
+
+    try:
+      with test_util.force_gpu():
+        first_diag, last_diag = self.evaluate(
+            _run(constant_op.constant(True, dtype=dtypes_lib.bool))
+        )
+    except errors.ResourceExhaustedError:
+      self.skipTest("Insufficient GPU memory for large tensor test.")
+    self.assertTrue(first_diag)
+    self.assertTrue(last_diag)
+
+  @test_util.disable_xla(
+      "Test targets MatrixDiagPart GPU kernel directly; avoid large XLA"
+      " compilation."
+  )
+  def testMatrixDiagPartFullInt32BandRangeGpu(self) -> None:
+    self._requireGpu()
+    try:
+      with context.eager_mode(), test_util.force_gpu():
+        mat = array_ops.pad(
+            array_ops.ones([1, 1], dtype=dtypes_lib.bool),
+            constant_op.constant(
+                [[0, 0], [2**31 - 1, 0]], dtype=dtypes_lib.int64
+            ),
+        )
+        k = constant_op.constant([0, 2**31 - 1], dtype=dtypes_lib.int32)
+        out = array_ops.matrix_diag_part(mat, k=k)
+        self.assertEqual(tuple(out.shape), (2**31, 1))
+        self.assertTrue(self.evaluate(out[0, 0]))
+        self.assertFalse(self.evaluate(out[1, 0]))
+        self.assertFalse(self.evaluate(out[2**31 - 1, 0]))
+    except errors.ResourceExhaustedError:
+      self.skipTest("Insufficient GPU memory for large tensor test.")
+
+  @test_util.disable_xla(
+      "Test targets MatrixDiag GPU kernel directly; avoid XLA compilation."
+  )
+  def testEmptyOffsetDiagonalGpu(self) -> None:
+    self._requireGpu()
+    with context.eager_mode(), test_util.force_gpu():
+      diag = constant_op.constant([], dtype=dtypes_lib.float32)
+      for k in (-1, 1):
+        out = array_ops.matrix_diag(diag, k=k, padding_value=7.0)
+        self.assertAllEqual(self.evaluate(out), [[7.0]])
 
 
 if __name__ == "__main__":
