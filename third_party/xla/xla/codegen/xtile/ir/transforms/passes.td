@@ -76,3 +76,19 @@ def LegalizeI1StoragePass
     "xla::xtile::XTileDialect",
   ];
 }
+
+def LowerBatchPass : Pass<"xtile-lower-batch", "mlir::ModuleOp"> {
+  let summary = "Lowers xtile.batch regions by vectorizing ops across the batch dimension.";
+  let description = [{
+    Lowers `xtile.batch` regions innermost-first by prepending the batch
+    dimension to dependent operations inside the body and lifting batched
+    `xtile.extract` / `xtile.gather` ops into `xtile.gather`.
+  }];
+  let dependentDialects = [
+    "mlir::arith::ArithDialect",
+    "mlir::stablehlo::StablehloDialect",
+    "mlir::tensor::TensorDialect",
+    "xla::XlaDialect",
+    "xla::xtile::XTileDialect",
+  ];
+}

@@ -765,6 +765,7 @@ absl::Status LowerXTileToTriton(
     // Disable verifier because the Triton code may be invalid due to the
     // unsupported types.
     pm.enableVerifier(/*enabled=*/false);
+    pm.addPass(xtile::createLowerBatchPass());
     pm.addPass(mlir::triton::xla::createTensorLowerToTritonPass());
     pm.addPass(xtile::createStablehloLowerToArithPass());
     pm.addPass(mlir::triton::xla::createArithFP8ConversionToTritonPass());

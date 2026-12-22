@@ -682,16 +682,62 @@ def MaskOp : XTile_Op<"mask",
 }
 
 def YieldOp : XTile_Op<"yield", [Pure, ReturnLike, Terminator,
-                                   HasParent<"ScanOp">]> {
+                                   ParentOneOf<["BatchOp", "ScanOp"]>]> {
   let summary = "Yield values from an xtile region";
   let description = [{
     This operation yields values from an xtile region, such as the body of
-    an xtile.scan operation. It can yield values of any type, including
-    scalars and tensors.
+    an xtile.batch or xtile.scan operation. It can yield values of any type,
+    including scalars and tensors.
   }];
 
   let arguments = (ins Variadic<AnyType>:$results);
   let assemblyFormat = "attr-dict ($results^ `:` type($results))?";
+}
+
+def BatchOp : XTile_Op<"batch", [RecursiveMemoryEffects, SingleBlock]> {
+  let summary = "Execute a tiled region across a 1D batch of lanes.";
+  let description = [{
+    Evaluates `body` independently for each lane `k` in `[0, size)` and stacks
+    the yielded values along a new leading dimension of static padded extent
+    `B >= size`. Lanes `k` in `[size, B)` are padding lanes.
+
+    Each tensor in `inputs` must have static leading dimension `B`. The entry
+    block of `body` takes `1 + len(inputs)` arguments: an `index` induction
+    variable `k` followed by slice `k` of each input along dimension 0 (the
+    element scalar when the input has rank 1, or a tensor with rank reduced by 1
+    otherwise). Values captured from enclosing scopes are shared across all
+    lanes.
+
+    The region must end with `xtile.yield` returning one value per result; each
+    result has leading dimension `B` followed by the corresponding yielded
+    shape (yielding either a scalar `T` or `tensor<T>` produces `tensor<BxT>`).
+
+    Example:
+    ```mlir
+    %0 = xtile.batch(%idx) size = 4 : (tensor<4xi32>) -> tensor<4x1x32xf32> {
+    ^bb0(%iv: index, %i: i32):
+      ...
+      xtile.yield %val : tensor<1x32xf32>
+    }
+    ```
+  }];
+
+  let arguments = (ins
+    Variadic<AnyRankedTensor>:$inputs,
+    I64Attr:$size
+  );
+
+  let results = (outs Variadic<AnyRankedTensor>:$results);
+
+  let regions = (region SizedRegion<1>:$body);
+
+  let assemblyFormat = [{
+    `(` $inputs `)` `size` `=` $size attr-dict
+    `:` functional-type($inputs, $results)
+    $body
+  }];
+
+  let hasVerifier = 1;
 }
 
 def ScanOp : XTile_Op<"scan", [Pure, AttrSizedOperandSegments, AttrSizedResultSegments]> {

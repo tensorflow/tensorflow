@@ -668,6 +668,114 @@ mlir::OpFoldResult MaskOp::fold(FoldAdaptor) {
   return {};
 }
 
+namespace {
+
+mlir::Type DropLeadingDim(mlir::RankedTensorType type) {
+  if (type.getRank() == 1) {
+    return type.getElementType();
+  }
+  return mlir::RankedTensorType::get(type.getShape().drop_front(1),
+                                     type.getElementType());
+}
+
+}  // namespace
+
+mlir::LogicalResult BatchOp::verify() {
+  const int64_t size = getSize();
+  if (size <= 0) {
+    return emitOpError() << "size must be positive, got " << size;
+  }
+  if (getResults().empty()) {
+    return emitOpError() << "expects at least one result";
+  }
+  auto first_result_type =
+      mlir::cast<mlir::RankedTensorType>(getResults().front().getType());
+  if (first_result_type.getRank() < 1 || first_result_type.isDynamicDim(0)) {
+    return emitOpError()
+           << "result #0 must have a static leading batch dimension, got "
+           << first_result_type;
+  }
+  const int64_t padded_size = first_result_type.getDimSize(0);
+  if (size > padded_size) {
+    return emitOpError() << "size (" << size
+                         << ") exceeds padded leading batch dimension ("
+                         << padded_size << ")";
+  }
+  for (auto [idx, input] : llvm::enumerate(getInputs())) {
+    auto input_type = mlir::cast<mlir::RankedTensorType>(input.getType());
+    if (input_type.getElementType().isIndex()) {
+      return emitOpError() << "input #" << idx
+                           << " cannot have index element type";
+    }
+    if (input_type.getRank() < 1 || input_type.isDynamicDim(0) ||
+        input_type.getDimSize(0) != padded_size) {
+      return emitOpError() << "input #" << idx << " type " << input_type
+                           << " must have leading dimension " << padded_size;
+    }
+  }
+  for (auto [idx, result] : llvm::enumerate(getResults())) {
+    auto result_type = mlir::cast<mlir::RankedTensorType>(result.getType());
+    if (result_type.getElementType().isIndex()) {
+      return emitOpError() << "result #" << idx
+                           << " cannot have index element type";
+    }
+    if (result_type.getRank() < 1 || result_type.isDynamicDim(0) ||
+        result_type.getDimSize(0) != padded_size) {
+      return emitOpError() << "result #" << idx << " type " << result_type
+                           << " must have leading dimension " << padded_size;
+    }
+  }
+  if (!llvm::hasSingleElement(getBody())) {
+    return emitOpError() << "body must have exactly one block";
+  }
+  mlir::Block& block = getBody().front();
+  const size_t expected_args = 1 + getInputs().size();
+  if (block.getNumArguments() != expected_args) {
+    return emitOpError() << "body expects " << expected_args
+                         << " arguments (index plus inputs), got "
+                         << block.getNumArguments();
+  }
+  if (!block.getArgument(0).getType().isIndex()) {
+    return emitOpError() << "body argument #0 must have type index, got "
+                         << block.getArgument(0).getType();
+  }
+  for (auto [idx, input] : llvm::enumerate(getInputs())) {
+    mlir::Type expected_type =
+        DropLeadingDim(mlir::cast<mlir::RankedTensorType>(input.getType()));
+    mlir::Type actual_type = block.getArgument(1 + idx).getType();
+    if (actual_type != expected_type) {
+      return emitOpError() << "body argument #" << (1 + idx) << " has type "
+                           << actual_type << ", expected " << expected_type;
+    }
+  }
+  if (!block.mightHaveTerminator()) {
+    return emitOpError() << "body must terminate with xtile.yield";
+  }
+  auto yield_op = mlir::dyn_cast<YieldOp>(block.getTerminator());
+  if (!yield_op) {
+    return emitOpError() << "body must terminate with xtile.yield";
+  }
+  if (yield_op.getResults().size() != getResults().size()) {
+    return emitOpError() << "yields " << yield_op.getResults().size()
+                         << " values, expected " << getResults().size();
+  }
+  for (auto [idx, yielded] : llvm::enumerate(yield_op.getResults())) {
+    auto result_type =
+        mlir::cast<mlir::RankedTensorType>(getResults()[idx].getType());
+    mlir::Type expected_type = DropLeadingDim(result_type);
+    bool is_scalar_tensor_match =
+        result_type.getRank() == 1 &&
+        yielded.getType() ==
+            mlir::RankedTensorType::get({}, result_type.getElementType());
+    if (yielded.getType() != expected_type && !is_scalar_tensor_match) {
+      return emitOpError() << "yielded value #" << idx << " has type "
+                           << yielded.getType() << ", expected "
+                           << expected_type;
+    }
+  }
+  return mlir::success();
+}
+
 mlir::LogicalResult ScanOp::verify() {
   mlir::ValueRange inputs = getInputs();
   if (getInits().size() != inputs.size() ||
