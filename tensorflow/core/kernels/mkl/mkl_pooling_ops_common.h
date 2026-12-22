@@ -20,6 +20,7 @@ limitations under the License.
 
 #include <memory>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "dnnl.hpp"
@@ -649,7 +650,21 @@ class MklPoolingOpBase : public OpKernel {
     AllocateOutputSetMklShape(context, kOutputIndex, output_tensor,
                               output_tf_shape, output_mkl_shape,
                               native_format_);
+    OP_REQUIRES_OK(context, context->status());
     DCHECK(output_tensor);
+
+    // Empty quantized pools still return the input quantization range.
+    if constexpr (std::is_same<T, qint8>::value ||
+                  std::is_same<T, quint8>::value) {
+      for (int index = 1; index <= 2; ++index) {
+        const Tensor& range_input = MklGetInput(context, index);
+        Tensor* range_output = nullptr;
+        AllocateOutputSetMklShape(context, index, &range_output, {},
+                                  output_mkl_shape, native_format_);
+        OP_REQUIRES_OK(context, context->status());
+        range_output->scalar<float>()() = range_input.scalar<float>()();
+      }
+    }
   }
 
   // Checks to make sure that the memory we need to allocate
