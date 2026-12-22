@@ -295,7 +295,7 @@ diff -ruN --strip-trailing-cr a/llvm/lib/Target/Xtensa/XtensaRegisterInfo.h b/ll
 diff -ruN --strip-trailing-cr a/llvm/lib/Transforms/Vectorize/SLPVectorizer.cpp b/llvm/lib/Transforms/Vectorize/SLPVectorizer.cpp
 --- a/llvm/lib/Transforms/Vectorize/SLPVectorizer.cpp
 +++ b/llvm/lib/Transforms/Vectorize/SLPVectorizer.cpp
-@@ -16357,35 +16357,72 @@
+@@ -16515,35 +16515,72 @@
                       ArrayRef<std::optional<TTI::ShuffleKind>> ShuffleKinds,
                       unsigned NumParts) {
      assert(VL.size() > NumParts && "Unexpected scalarized shuffle.");
@@ -389,7 +389,7 @@ diff -ruN --strip-trailing-cr a/llvm/lib/Transforms/Vectorize/SLPVectorizer.cpp 
      };
      InstructionCost Cost = 0;
  
-@@ -16395,23 +16432,14 @@
+@@ -16553,23 +16590,14 @@
      for (unsigned Part : seq<unsigned>(NumParts)) {
        if (!ShuffleKinds[Part])
          continue;
@@ -417,7 +417,7 @@ diff -ruN --strip-trailing-cr a/llvm/lib/Transforms/Vectorize/SLPVectorizer.cpp 
        if (!RegShuffleKind) {
          if (*ShuffleKinds[Part] != TTI::SK_PermuteSingleSrc ||
              !ShuffleVectorInst::isIdentityMask(
-@@ -16422,22 +16450,24 @@
+@@ -16580,22 +16608,24 @@
                MaskSlice);
          continue;
        }
@@ -814,6 +814,139 @@ diff -ruN --strip-trailing-cr a/llvm/test/Transforms/PhaseOrdering/X86/hsub.ll b
  ; SSE2-NEXT:    [[HSUBE:%.*]] = insertelement <16 x i16> [[HSUBC1]], i16 [[BCD]], i64 14
  ; SSE2-NEXT:    [[HSUBF:%.*]] = insertelement <16 x i16> [[HSUBE]], i16 [[BEF]], i64 15
  ; SSE2-NEXT:    [[RESULT:%.*]] = shufflevector <16 x i16> [[HSUBF]], <16 x i16> poison, <16 x i32> <i32 15, i32 14, i32 poison, i32 12, i32 11, i32 10, i32 9, i32 8, i32 7, i32 6, i32 5, i32 4, i32 3, i32 2, i32 poison, i32 0>
+diff -ruN --strip-trailing-cr a/llvm/test/Transforms/SLPVectorizer/NVPTX/extract-subvector-cost.ll b/llvm/test/Transforms/SLPVectorizer/NVPTX/extract-subvector-cost.ll
+--- a/llvm/test/Transforms/SLPVectorizer/NVPTX/extract-subvector-cost.ll
++++ b/llvm/test/Transforms/SLPVectorizer/NVPTX/extract-subvector-cost.ll
+@@ -6,45 +6,28 @@
+ ; SM100-LABEL: define void @add_v8f32(
+ ; SM100-SAME: ptr noalias [[P0:%.*]], ptr noalias [[P1:%.*]], ptr noalias [[OUT:%.*]]) #[[ATTR0:[0-9]+]] {
+ ; SM100-NEXT:    [[V0:%.*]] = load <8 x float>, ptr [[P0]], align 16
+-; SM100-NEXT:    [[A0:%.*]] = extractelement <8 x float> [[V0]], i64 0
+-; SM100-NEXT:    [[B0:%.*]] = load float, ptr [[P1]], align 16
+-; SM100-NEXT:    [[R0:%.*]] = fadd float [[B0]], [[A0]]
+-; SM100-NEXT:    [[A1:%.*]] = extractelement <8 x float> [[V0]], i64 1
+-; SM100-NEXT:    [[Q1:%.*]] = getelementptr inbounds nuw i8, ptr [[P1]], i64 4
+-; SM100-NEXT:    [[B1:%.*]] = load float, ptr [[Q1]], align 4
+-; SM100-NEXT:    [[R1:%.*]] = fadd float [[B1]], [[A1]]
+-; SM100-NEXT:    [[A2:%.*]] = extractelement <8 x float> [[V0]], i64 2
++; SM100-NEXT:    [[TMP1:%.*]] = load <2 x float>, ptr [[P1]], align 16
++; SM100-NEXT:    [[TMP2:%.*]] = shufflevector <8 x float> [[V0]], <8 x float> poison, <2 x i32> <i32 0, i32 1>
++; SM100-NEXT:    [[TMP3:%.*]] = fadd <2 x float> [[TMP1]], [[TMP2]]
+ ; SM100-NEXT:    [[Q2:%.*]] = getelementptr inbounds nuw i8, ptr [[P1]], i64 8
+-; SM100-NEXT:    [[B2:%.*]] = load float, ptr [[Q2]], align 8
+-; SM100-NEXT:    [[R2:%.*]] = fadd float [[B2]], [[A2]]
+-; SM100-NEXT:    [[A3:%.*]] = extractelement <8 x float> [[V0]], i64 3
+-; SM100-NEXT:    [[Q3:%.*]] = getelementptr inbounds nuw i8, ptr [[P1]], i64 12
+-; SM100-NEXT:    [[B3:%.*]] = load float, ptr [[Q3]], align 4
+-; SM100-NEXT:    [[R3:%.*]] = fadd float [[B3]], [[A3]]
+-; SM100-NEXT:    [[A4:%.*]] = extractelement <8 x float> [[V0]], i64 4
++; SM100-NEXT:    [[TMP4:%.*]] = load <2 x float>, ptr [[Q2]], align 8
++; SM100-NEXT:    [[TMP5:%.*]] = shufflevector <8 x float> [[V0]], <8 x float> poison, <2 x i32> <i32 2, i32 3>
++; SM100-NEXT:    [[TMP6:%.*]] = fadd <2 x float> [[TMP4]], [[TMP5]]
+ ; SM100-NEXT:    [[Q4:%.*]] = getelementptr inbounds nuw i8, ptr [[P1]], i64 16
+-; SM100-NEXT:    [[B4:%.*]] = load float, ptr [[Q4]], align 16
+-; SM100-NEXT:    [[R4:%.*]] = fadd float [[B4]], [[A4]]
+-; SM100-NEXT:    [[A5:%.*]] = extractelement <8 x float> [[V0]], i64 5
+-; SM100-NEXT:    [[Q5:%.*]] = getelementptr inbounds nuw i8, ptr [[P1]], i64 20
+-; SM100-NEXT:    [[B5:%.*]] = load float, ptr [[Q5]], align 4
+-; SM100-NEXT:    [[R5:%.*]] = fadd float [[B5]], [[A5]]
+-; SM100-NEXT:    [[A6:%.*]] = extractelement <8 x float> [[V0]], i64 6
++; SM100-NEXT:    [[TMP7:%.*]] = load <2 x float>, ptr [[Q4]], align 16
++; SM100-NEXT:    [[TMP8:%.*]] = shufflevector <8 x float> [[V0]], <8 x float> poison, <2 x i32> <i32 4, i32 5>
++; SM100-NEXT:    [[TMP9:%.*]] = fadd <2 x float> [[TMP7]], [[TMP8]]
+ ; SM100-NEXT:    [[Q6:%.*]] = getelementptr inbounds nuw i8, ptr [[P1]], i64 24
+-; SM100-NEXT:    [[B6:%.*]] = load float, ptr [[Q6]], align 8
+-; SM100-NEXT:    [[R6:%.*]] = fadd float [[B6]], [[A6]]
+-; SM100-NEXT:    [[A7:%.*]] = extractelement <8 x float> [[V0]], i64 7
+-; SM100-NEXT:    [[Q7:%.*]] = getelementptr inbounds nuw i8, ptr [[P1]], i64 28
+-; SM100-NEXT:    [[B7:%.*]] = load float, ptr [[Q7]], align 4
+-; SM100-NEXT:    [[R7:%.*]] = fadd float [[B7]], [[A7]]
+-; SM100-NEXT:    [[I0:%.*]] = insertelement <8 x float> poison, float [[R0]], i64 0
+-; SM100-NEXT:    [[I1:%.*]] = insertelement <8 x float> [[I0]], float [[R1]], i64 1
+-; SM100-NEXT:    [[I2:%.*]] = insertelement <8 x float> [[I1]], float [[R2]], i64 2
+-; SM100-NEXT:    [[I3:%.*]] = insertelement <8 x float> [[I2]], float [[R3]], i64 3
+-; SM100-NEXT:    [[I4:%.*]] = insertelement <8 x float> [[I3]], float [[R4]], i64 4
+-; SM100-NEXT:    [[I5:%.*]] = insertelement <8 x float> [[I4]], float [[R5]], i64 5
+-; SM100-NEXT:    [[I6:%.*]] = insertelement <8 x float> [[I5]], float [[R6]], i64 6
+-; SM100-NEXT:    [[I73:%.*]] = insertelement <8 x float> [[I6]], float [[R7]], i64 7
++; SM100-NEXT:    [[TMP10:%.*]] = load <2 x float>, ptr [[Q6]], align 8
++; SM100-NEXT:    [[TMP11:%.*]] = shufflevector <8 x float> [[V0]], <8 x float> poison, <2 x i32> <i32 6, i32 7>
++; SM100-NEXT:    [[TMP12:%.*]] = fadd <2 x float> [[TMP10]], [[TMP11]]
++; SM100-NEXT:    [[TMP13:%.*]] = shufflevector <2 x float> [[TMP3]], <2 x float> poison, <8 x i32> <i32 0, i32 1, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison>
++; SM100-NEXT:    [[TMP14:%.*]] = shufflevector <2 x float> [[TMP6]], <2 x float> poison, <8 x i32> <i32 0, i32 1, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison>
++; SM100-NEXT:    [[I31:%.*]] = shufflevector <8 x float> [[TMP13]], <8 x float> [[TMP14]], <8 x i32> <i32 0, i32 1, i32 8, i32 9, i32 4, i32 5, i32 6, i32 7>
++; SM100-NEXT:    [[TMP15:%.*]] = shufflevector <2 x float> [[TMP9]], <2 x float> poison, <8 x i32> <i32 0, i32 1, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison>
++; SM100-NEXT:    [[I52:%.*]] = shufflevector <8 x float> [[I31]], <8 x float> [[TMP15]], <8 x i32> <i32 0, i32 1, i32 2, i32 3, i32 8, i32 9, i32 6, i32 7>
++; SM100-NEXT:    [[TMP16:%.*]] = shufflevector <2 x float> [[TMP12]], <2 x float> poison, <8 x i32> <i32 0, i32 1, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison>
++; SM100-NEXT:    [[I73:%.*]] = shufflevector <8 x float> [[I52]], <8 x float> [[TMP16]], <8 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 8, i32 9>
+ ; SM100-NEXT:    store <8 x float> [[I73]], ptr [[OUT]], align 32
+ ; SM100-NEXT:    ret void
+ ;
+@@ -104,45 +87,28 @@
+ ; CHECK-LABEL: define void @add_v8f16(
+ ; CHECK-SAME: ptr noalias [[P0:%.*]], ptr noalias [[P1:%.*]], ptr noalias [[OUT:%.*]]) #[[ATTR0:[0-9]+]] {
+ ; CHECK-NEXT:    [[V0:%.*]] = load <8 x half>, ptr [[P0]], align 16
+-; CHECK-NEXT:    [[A0:%.*]] = extractelement <8 x half> [[V0]], i64 0
+-; CHECK-NEXT:    [[B0:%.*]] = load half, ptr [[P1]], align 16
+-; CHECK-NEXT:    [[R0:%.*]] = fadd half [[B0]], [[A0]]
+-; CHECK-NEXT:    [[A1:%.*]] = extractelement <8 x half> [[V0]], i64 1
+-; CHECK-NEXT:    [[Q1:%.*]] = getelementptr inbounds nuw i8, ptr [[P1]], i64 2
+-; CHECK-NEXT:    [[B1:%.*]] = load half, ptr [[Q1]], align 2
+-; CHECK-NEXT:    [[R1:%.*]] = fadd half [[B1]], [[A1]]
+-; CHECK-NEXT:    [[A2:%.*]] = extractelement <8 x half> [[V0]], i64 2
++; CHECK-NEXT:    [[TMP1:%.*]] = load <2 x half>, ptr [[P1]], align 16
++; CHECK-NEXT:    [[TMP2:%.*]] = shufflevector <8 x half> [[V0]], <8 x half> poison, <2 x i32> <i32 0, i32 1>
++; CHECK-NEXT:    [[TMP3:%.*]] = fadd <2 x half> [[TMP1]], [[TMP2]]
+ ; CHECK-NEXT:    [[Q2:%.*]] = getelementptr inbounds nuw i8, ptr [[P1]], i64 4
+-; CHECK-NEXT:    [[B2:%.*]] = load half, ptr [[Q2]], align 4
+-; CHECK-NEXT:    [[R2:%.*]] = fadd half [[B2]], [[A2]]
+-; CHECK-NEXT:    [[A3:%.*]] = extractelement <8 x half> [[V0]], i64 3
+-; CHECK-NEXT:    [[Q3:%.*]] = getelementptr inbounds nuw i8, ptr [[P1]], i64 6
+-; CHECK-NEXT:    [[B3:%.*]] = load half, ptr [[Q3]], align 2
+-; CHECK-NEXT:    [[R3:%.*]] = fadd half [[B3]], [[A3]]
+-; CHECK-NEXT:    [[A4:%.*]] = extractelement <8 x half> [[V0]], i64 4
++; CHECK-NEXT:    [[TMP4:%.*]] = load <2 x half>, ptr [[Q2]], align 4
++; CHECK-NEXT:    [[TMP5:%.*]] = shufflevector <8 x half> [[V0]], <8 x half> poison, <2 x i32> <i32 2, i32 3>
++; CHECK-NEXT:    [[TMP6:%.*]] = fadd <2 x half> [[TMP4]], [[TMP5]]
+ ; CHECK-NEXT:    [[Q4:%.*]] = getelementptr inbounds nuw i8, ptr [[P1]], i64 8
+-; CHECK-NEXT:    [[B4:%.*]] = load half, ptr [[Q4]], align 8
+-; CHECK-NEXT:    [[R4:%.*]] = fadd half [[B4]], [[A4]]
+-; CHECK-NEXT:    [[A5:%.*]] = extractelement <8 x half> [[V0]], i64 5
+-; CHECK-NEXT:    [[Q5:%.*]] = getelementptr inbounds nuw i8, ptr [[P1]], i64 10
+-; CHECK-NEXT:    [[B5:%.*]] = load half, ptr [[Q5]], align 2
+-; CHECK-NEXT:    [[R5:%.*]] = fadd half [[B5]], [[A5]]
+-; CHECK-NEXT:    [[A6:%.*]] = extractelement <8 x half> [[V0]], i64 6
++; CHECK-NEXT:    [[TMP7:%.*]] = load <2 x half>, ptr [[Q4]], align 8
++; CHECK-NEXT:    [[TMP8:%.*]] = shufflevector <8 x half> [[V0]], <8 x half> poison, <2 x i32> <i32 4, i32 5>
++; CHECK-NEXT:    [[TMP9:%.*]] = fadd <2 x half> [[TMP7]], [[TMP8]]
+ ; CHECK-NEXT:    [[Q6:%.*]] = getelementptr inbounds nuw i8, ptr [[P1]], i64 12
+-; CHECK-NEXT:    [[B6:%.*]] = load half, ptr [[Q6]], align 4
+-; CHECK-NEXT:    [[R6:%.*]] = fadd half [[B6]], [[A6]]
+-; CHECK-NEXT:    [[A7:%.*]] = extractelement <8 x half> [[V0]], i64 7
+-; CHECK-NEXT:    [[Q7:%.*]] = getelementptr inbounds nuw i8, ptr [[P1]], i64 14
+-; CHECK-NEXT:    [[B7:%.*]] = load half, ptr [[Q7]], align 2
+-; CHECK-NEXT:    [[R7:%.*]] = fadd half [[B7]], [[A7]]
+-; CHECK-NEXT:    [[I0:%.*]] = insertelement <8 x half> poison, half [[R0]], i64 0
+-; CHECK-NEXT:    [[I1:%.*]] = insertelement <8 x half> [[I0]], half [[R1]], i64 1
+-; CHECK-NEXT:    [[I2:%.*]] = insertelement <8 x half> [[I1]], half [[R2]], i64 2
+-; CHECK-NEXT:    [[I3:%.*]] = insertelement <8 x half> [[I2]], half [[R3]], i64 3
+-; CHECK-NEXT:    [[I4:%.*]] = insertelement <8 x half> [[I3]], half [[R4]], i64 4
+-; CHECK-NEXT:    [[I5:%.*]] = insertelement <8 x half> [[I4]], half [[R5]], i64 5
+-; CHECK-NEXT:    [[I6:%.*]] = insertelement <8 x half> [[I5]], half [[R6]], i64 6
+-; CHECK-NEXT:    [[I73:%.*]] = insertelement <8 x half> [[I6]], half [[R7]], i64 7
++; CHECK-NEXT:    [[TMP10:%.*]] = load <2 x half>, ptr [[Q6]], align 4
++; CHECK-NEXT:    [[TMP11:%.*]] = shufflevector <8 x half> [[V0]], <8 x half> poison, <2 x i32> <i32 6, i32 7>
++; CHECK-NEXT:    [[TMP12:%.*]] = fadd <2 x half> [[TMP10]], [[TMP11]]
++; CHECK-NEXT:    [[TMP13:%.*]] = shufflevector <2 x half> [[TMP3]], <2 x half> poison, <8 x i32> <i32 0, i32 1, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison>
++; CHECK-NEXT:    [[TMP14:%.*]] = shufflevector <2 x half> [[TMP6]], <2 x half> poison, <8 x i32> <i32 0, i32 1, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison>
++; CHECK-NEXT:    [[I31:%.*]] = shufflevector <8 x half> [[TMP13]], <8 x half> [[TMP14]], <8 x i32> <i32 0, i32 1, i32 8, i32 9, i32 4, i32 5, i32 6, i32 7>
++; CHECK-NEXT:    [[TMP15:%.*]] = shufflevector <2 x half> [[TMP9]], <2 x half> poison, <8 x i32> <i32 0, i32 1, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison>
++; CHECK-NEXT:    [[I52:%.*]] = shufflevector <8 x half> [[I31]], <8 x half> [[TMP15]], <8 x i32> <i32 0, i32 1, i32 2, i32 3, i32 8, i32 9, i32 6, i32 7>
++; CHECK-NEXT:    [[TMP16:%.*]] = shufflevector <2 x half> [[TMP12]], <2 x half> poison, <8 x i32> <i32 0, i32 1, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison, i32 poison>
++; CHECK-NEXT:    [[I73:%.*]] = shufflevector <8 x half> [[I52]], <8 x half> [[TMP16]], <8 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 8, i32 9>
+ ; CHECK-NEXT:    store <8 x half> [[I73]], ptr [[OUT]], align 16
+ ; CHECK-NEXT:    ret void
+ ;
 diff -ruN --strip-trailing-cr a/llvm/test/Transforms/SLPVectorizer/RISCV/math-function.ll b/llvm/test/Transforms/SLPVectorizer/RISCV/math-function.ll
 --- a/llvm/test/Transforms/SLPVectorizer/RISCV/math-function.ll
 +++ b/llvm/test/Transforms/SLPVectorizer/RISCV/math-function.ll

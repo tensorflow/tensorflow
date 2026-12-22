@@ -1,0 +1,325 @@
+diff --git a/shardy/dialect/sdy/ir/canonicalization.cc b/shardy/dialect/sdy/ir/canonicalization.cc
+index 94dc6201..bd5a1e4a 100644
+--- a/shardy/dialect/sdy/ir/canonicalization.cc
++++ b/shardy/dialect/sdy/ir/canonicalization.cc
+@@ -766,41 +766,6 @@ class CollectiveOfIotaPattern : public OpRewritePattern<CollectiveOpTy> {
+   }
+ };
+ 
+-bool hasUnreducedAxes(TensorShardingAttr sharding) {
+-  return sharding && !sharding.getUnreducedAxes().empty();
+-}
+-
+-// Folds a collective op into a single-use sdy.constant in the same region by
+-// updating the constant sharding, when neither sharding has unreduced axes.
+-template <typename CollectiveOpTy>
+-class CollectiveOfConstantPattern : public OpRewritePattern<CollectiveOpTy> {
+- public:
+-  using OpRewritePattern<CollectiveOpTy>::OpRewritePattern;
+-
+-  LogicalResult matchAndRewrite(CollectiveOpTy collectiveOp,
+-                                PatternRewriter& rewriter) const override {
+-    auto constOp =
+-        collectiveOp.getTensor().template getDefiningOp<ConstantOp>();
+-    if (!constOp || !constOp->hasOneUse()) {
+-      return failure();
+-    }
+-    if (constOp->getParentRegion() != collectiveOp->getParentRegion()) {
+-      return failure();
+-    }
+-
+-    TensorShardingAttr outSharding = collectiveOp.getOutSharding();
+-    TensorShardingAttr inSharding = getSharding(constOp.getResult());
+-    if (hasUnreducedAxes(outSharding) || hasUnreducedAxes(inSharding)) {
+-      return failure();
+-    }
+-
+-    rewriter.modifyOpInPlace(
+-        constOp, [&]() { setSharding(constOp.getResult(), outSharding); });
+-    rewriter.replaceOp(collectiveOp, constOp.getResult());
+-    return success();
+-  }
+-};
+-
+ }  // namespace
+ 
+ void ManualComputationOp::getCanonicalizationPatterns(
+@@ -822,8 +787,6 @@ void AllGatherOp::getCanonicalizationPatterns(RewritePatternSet& results,
+       StringRef(kCollectiveLabel), context);
+   results.addWithLabel<CollectiveOfIotaPattern<AllGatherOp>>(
+       StringRef(kIotaCollectiveLabel), context);
+-  results.addWithLabel<CollectiveOfConstantPattern<AllGatherOp>>(
+-      StringRef(kConstantCollectiveLabel), context);
+ }
+ 
+ void AllSliceOp::getCanonicalizationPatterns(RewritePatternSet& results,
+@@ -832,8 +795,6 @@ void AllSliceOp::getCanonicalizationPatterns(RewritePatternSet& results,
+       StringRef(kCollectiveLabel), context);
+   results.addWithLabel<CollectiveOfIotaPattern<AllSliceOp>>(
+       StringRef(kIotaCollectiveLabel), context);
+-  results.addWithLabel<CollectiveOfConstantPattern<AllSliceOp>>(
+-      StringRef(kConstantCollectiveLabel), context);
+ }
+ 
+ void AllReduceOp::getCanonicalizationPatterns(RewritePatternSet& results,
+@@ -848,8 +809,6 @@ void AllToAllOp::getCanonicalizationPatterns(RewritePatternSet& results,
+       StringRef(kCollectiveLabel), context);
+   results.addWithLabel<CollectiveOfIotaPattern<AllToAllOp>>(
+       StringRef(kIotaCollectiveLabel), context);
+-  results.addWithLabel<CollectiveOfConstantPattern<AllToAllOp>>(
+-      StringRef(kConstantCollectiveLabel), context);
+ }
+ 
+ void CollectivePermuteOp::getCanonicalizationPatterns(
+@@ -858,8 +817,6 @@ void CollectivePermuteOp::getCanonicalizationPatterns(
+       StringRef(kCollectiveLabel), context);
+   results.addWithLabel<CollectiveOfIotaPattern<CollectivePermuteOp>>(
+       StringRef(kIotaCollectiveLabel), context);
+-  results.addWithLabel<CollectiveOfConstantPattern<CollectivePermuteOp>>(
+-      StringRef(kConstantCollectiveLabel), context);
+ }
+ 
+ void ReduceScatterOp::getCanonicalizationPatterns(RewritePatternSet& results,
+diff --git a/shardy/dialect/sdy/ir/constants.h b/shardy/dialect/sdy/ir/constants.h
+index 11b02b8b..163e4abe 100644
+--- a/shardy/dialect/sdy/ir/constants.h
++++ b/shardy/dialect/sdy/ir/constants.h
+@@ -80,7 +80,6 @@ inline constexpr int kStartAtZ = 'z' - 'i';  // 17
+ inline const std::string kReshardLabel = "sdy-reshard";
+ inline const std::string kCollectiveLabel = "sdy-collective";
+ inline const std::string kIotaCollectiveLabel = "sdy-iota-collective";
+-inline const std::string kConstantCollectiveLabel = "sdy-constant-collective";
+ 
+ // Symbol name for the empty mesh.
+ inline const std::string kEmptyMeshSymbol = "empty_mesh";
+diff --git a/shardy/dialect/sdy/ir/test/collective_canonicalization.mlir b/shardy/dialect/sdy/ir/test/collective_canonicalization.mlir
+index bbe82b81..1765c748 100644
+--- a/shardy/dialect/sdy/ir/test/collective_canonicalization.mlir
++++ b/shardy/dialect/sdy/ir/test/collective_canonicalization.mlir
+@@ -532,111 +532,6 @@ func.func @all_gather_of_iota_multiple_uses_not_folded() -> (tensor<8x8xi32>, te
+   return %0, %1 : tensor<8x8xi32>, tensor<8x8xi32>
+ }
+ 
+-// CHECK-LABEL: func @all_gather_of_constant
+-func.func @all_gather_of_constant() -> tensor<8x8xi32> {
+-  // CHECK-NEXT: %[[CST:.*]] = sdy.constant {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {}]>]>} dense<1> : tensor<8x8xi32>
+-  // CHECK-NEXT: return %[[CST]] : tensor<8x8xi32>
+-  %0 = sdy.constant {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {}]>]>} dense<1> : tensor<8x8xi32>
+-  %1 = sdy.all_gather [{"x"}, {}] %0 out_sharding=<@mesh, [{}, {}]> : tensor<8x8xi32>
+-  return %1 : tensor<8x8xi32>
+-}
+-
+-// CHECK-LABEL: func @all_slice_of_constant
+-func.func @all_slice_of_constant() -> tensor<8x8xi32> {
+-  // CHECK-NEXT: %[[CST:.*]] = sdy.constant {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {}]>]>} dense<1> : tensor<8x8xi32>
+-  // CHECK-NEXT: return %[[CST]] : tensor<8x8xi32>
+-  %0 = sdy.constant {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {}]>]>} dense<1> : tensor<8x8xi32>
+-  %1 = sdy.all_slice [{"x"}, {}] %0 out_sharding=<@mesh, [{"x"}, {}]> : tensor<8x8xi32>
+-  return %1 : tensor<8x8xi32>
+-}
+-
+-// CHECK-LABEL: func @all_slice_of_unannotated_constant
+-func.func @all_slice_of_unannotated_constant() -> tensor<8x8xi32> {
+-  // CHECK-NEXT: %[[CST:.*]] = sdy.constant {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {}]>]>} dense<1> : tensor<8x8xi32>
+-  // CHECK-NEXT: return %[[CST]] : tensor<8x8xi32>
+-  %0 = sdy.constant dense<1> : tensor<8x8xi32>
+-  %1 = sdy.all_slice [{"x"}, {}] %0 out_sharding=<@mesh, [{"x"}, {}]> : tensor<8x8xi32>
+-  return %1 : tensor<8x8xi32>
+-}
+-
+-// CHECK-LABEL: func @all_to_all_of_constant
+-func.func @all_to_all_of_constant() -> tensor<8x8xi32> {
+-  // CHECK-NEXT: %[[CST:.*]] = sdy.constant {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {}]>]>} dense<1> : tensor<8x8xi32>
+-  // CHECK-NEXT: return %[[CST]] : tensor<8x8xi32>
+-  %0 = sdy.constant {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {"x"}]>]>} dense<1> : tensor<8x8xi32>
+-  %1 = sdy.all_to_all [{"x"}: 1->0] %0 out_sharding=<@mesh, [{"x"}, {}]> : tensor<8x8xi32>
+-  return %1 : tensor<8x8xi32>
+-}
+-
+-// CHECK-LABEL: func @collective_permute_of_constant
+-func.func @collective_permute_of_constant() -> tensor<8x8xi32> {
+-  // CHECK-NEXT: %[[CST:.*]] = sdy.constant {sdy.sharding = #sdy.sharding_per_value<[<@mesh_non_iota, [{"x"}, {}]>]>} dense<1> : tensor<8x8xi32>
+-  // CHECK-NEXT: return %[[CST]] : tensor<8x8xi32>
+-  %0 = sdy.constant {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {}]>]>} dense<1> : tensor<8x8xi32>
+-  %1 = sdy.collective_permute %0 out_sharding=<@mesh_non_iota, [{"x"}, {}]> : tensor<8x8xi32>
+-  return %1 : tensor<8x8xi32>
+-}
+-
+-// CHECK-LABEL: func @all_gather_of_constant_multiple_uses_not_folded
+-func.func @all_gather_of_constant_multiple_uses_not_folded() -> (tensor<8x8xi32>, tensor<8x8xi32>) {
+-  // CHECK-NEXT: %[[CST:.*]] = sdy.constant {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {}]>]>} dense<1> : tensor<8x8xi32>
+-  // CHECK-NEXT: %[[AG:.*]] = sdy.all_gather [{"x"}, {}] %[[CST]] out_sharding=<@mesh, [{}, {}]> : tensor<8x8xi32>
+-  // CHECK-NEXT: return %[[CST]], %[[AG]] : tensor<8x8xi32>, tensor<8x8xi32>
+-  %0 = sdy.constant {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {}]>]>} dense<1> : tensor<8x8xi32>
+-  %1 = sdy.all_gather [{"x"}, {}] %0 out_sharding=<@mesh, [{}, {}]> : tensor<8x8xi32>
+-  return %0, %1 : tensor<8x8xi32>, tensor<8x8xi32>
+-}
+-
+-// CHECK-LABEL: func @all_gather_of_constant_cross_region_not_folded
+-func.func @all_gather_of_constant_cross_region_not_folded(%pred: tensor<i1>, %arg1: tensor<8x8xi32>) -> tensor<8x8xi32> {
+-  // CHECK-NEXT: %[[CST:.*]] = sdy.constant {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {}]>]>} dense<1> : tensor<8x8xi32>
+-  // CHECK-NEXT: %[[IF:.*]] = "stablehlo.if"(%arg0) ({
+-  // CHECK-NEXT:   %[[AG:.*]] = sdy.all_gather [{"x"}, {}] %[[CST]] out_sharding=<@mesh, [{}, {}]> : tensor<8x8xi32>
+-  // CHECK-NEXT:   stablehlo.return %[[AG]] : tensor<8x8xi32>
+-  // CHECK-NEXT: }, {
+-  // CHECK-NEXT:   stablehlo.return %arg1 : tensor<8x8xi32>
+-  // CHECK-NEXT: }) : (tensor<i1>) -> tensor<8x8xi32>
+-  // CHECK-NEXT: return %[[IF]] : tensor<8x8xi32>
+-  %0 = sdy.constant {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {}]>]>} dense<1> : tensor<8x8xi32>
+-  %1 = "stablehlo.if"(%pred) ({
+-    %2 = sdy.all_gather [{"x"}, {}] %0 out_sharding=<@mesh, [{}, {}]> : tensor<8x8xi32>
+-    stablehlo.return %2 : tensor<8x8xi32>
+-  }, {
+-    stablehlo.return %arg1 : tensor<8x8xi32>
+-  }) : (tensor<i1>) -> tensor<8x8xi32>
+-  return %1 : tensor<8x8xi32>
+-}
+-
+-// CHECK-LABEL: func @all_gather_of_stablehlo_constant_not_folded
+-func.func @all_gather_of_stablehlo_constant_not_folded() -> tensor<8x8xi32> {
+-  // CHECK-NEXT: %[[CST:.*]] = stablehlo.constant {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {}]>]>} dense<1> : tensor<8x8xi32>
+-  // CHECK-NEXT: %[[AG:.*]] = sdy.all_gather [{"x"}, {}] %[[CST]] out_sharding=<@mesh, [{}, {}]> : tensor<8x8xi32>
+-  // CHECK-NEXT: return %[[AG]] : tensor<8x8xi32>
+-  %0 = stablehlo.constant {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {}]>]>} dense<1> : tensor<8x8xi32>
+-  %1 = sdy.all_gather [{"x"}, {}] %0 out_sharding=<@mesh, [{}, {}]> : tensor<8x8xi32>
+-  return %1 : tensor<8x8xi32>
+-}
+-
+-// CHECK-LABEL: func @all_gather_of_constant_unreduced_input_not_folded
+-func.func @all_gather_of_constant_unreduced_input_not_folded() -> tensor<8x8xi32> {
+-  // CHECK-NEXT: %[[CST:.*]] = sdy.constant {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {}], unreduced={"y"}>]>} dense<1> : tensor<8x8xi32>
+-  // CHECK-NEXT: %[[AG:.*]] = sdy.all_gather [{"x"}, {}] %[[CST]] out_sharding=<@mesh, [{}, {}]> : tensor<8x8xi32>
+-  // CHECK-NEXT: return %[[AG]] : tensor<8x8xi32>
+-  %0 = sdy.constant {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{"x"}, {}], unreduced={"y"}>]>} dense<1> : tensor<8x8xi32>
+-  %1 = sdy.all_gather [{"x"}, {}] %0 out_sharding=<@mesh, [{}, {}]> : tensor<8x8xi32>
+-  return %1 : tensor<8x8xi32>
+-}
+-
+-// CHECK-LABEL: func @all_slice_of_constant_unreduced_output_not_folded
+-func.func @all_slice_of_constant_unreduced_output_not_folded() -> tensor<8x8xi32> {
+-  // CHECK-NEXT: %[[CST:.*]] = sdy.constant {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {}]>]>} dense<1> : tensor<8x8xi32>
+-  // CHECK-NEXT: %[[AS:.*]] = sdy.all_slice [{"x"}, {}] %[[CST]] out_sharding=<@mesh, [{"x"}, {}], unreduced={"y"}> : tensor<8x8xi32>
+-  // CHECK-NEXT: return %[[AS]] : tensor<8x8xi32>
+-  %0 = sdy.constant {sdy.sharding = #sdy.sharding_per_value<[<@mesh, [{}, {}]>]>} dense<1> : tensor<8x8xi32>
+-  %1 = sdy.all_slice [{"x"}, {}] %0 out_sharding=<@mesh, [{"x"}, {}], unreduced={"y"}> : tensor<8x8xi32>
+-  return %1 : tensor<8x8xi32>
+-}
+-
+ // CHECK-LABEL: func @all_slice_of_all_gather_different_mesh_device_ids
+ func.func @all_slice_of_all_gather_different_mesh_device_ids(%arg0 : tensor<16x2xf32> {sdy.sharding=#sdy.sharding<@mesh, [{"x", "y"}, {}]>}) -> tensor<16x2xf32> {
+   // CHECK-NEXT: %[[AG:.*]] = sdy.all_gather [{"x", "y"}, {}] %arg0 out_sharding=<@mesh, [{}, {}]> : tensor<16x2xf32>
+diff --git a/shardy/dialect/sdy/transforms/export/BUILD b/shardy/dialect/sdy/transforms/export/BUILD
+index 5af93de0..8bfe1ede 100644
+--- a/shardy/dialect/sdy/transforms/export/BUILD
++++ b/shardy/dialect/sdy/transforms/export/BUILD
+@@ -188,7 +188,6 @@ cc_test(
+     srcs = ["export_pipeline_test.cc"],
+     deps = [
+         ":passes",
+-        "//shardy/dialect/sdy/ir:dialect",
+         "//shardy/dialect/sdy/ir:testing_utils",
+         "//shardy/dialect/sdy/transforms/common:partitioner_stage",
+         "//shardy/dialect/sdy/transforms/common:propagation_options",
+diff --git a/shardy/dialect/sdy/transforms/export/export_pipeline.cc b/shardy/dialect/sdy/transforms/export/export_pipeline.cc
+index e208599b..9eae58d2 100644
+--- a/shardy/dialect/sdy/transforms/export/export_pipeline.cc
++++ b/shardy/dialect/sdy/transforms/export/export_pipeline.cc
+@@ -93,12 +93,10 @@ void runShardyPartitioner(OpPassManager& pm, int& dumpIndex,
+   // by potentially fusing with preceding all-reduces, which are inserted
+   // during InsertExplicitReshards pass.
+   SmallVector<std::string> collectiveLabels = {kCollectiveLabel};
+-  // Only fold collectives on iota and constant when Shardy generates
+-  // device-local code, so GSPMD still sees explicit collectives (e.g., for
+-  // scatter/gather partitioning).
++  // Only fold collectives on iota when Shardy generates device-local code,
++  // as GSPMD requires the explicit collective for scatter/gather partitioning.
+   if (shardyGeneratesDeviceCode) {
+     collectiveLabels.push_back(kIotaCollectiveLabel);
+-    collectiveLabels.push_back(kConstantCollectiveLabel);
+   }
+   addCanonicalizerPass(pm, collectiveLabels);
+ 
+diff --git a/shardy/dialect/sdy/transforms/export/export_pipeline_test.cc b/shardy/dialect/sdy/transforms/export/export_pipeline_test.cc
+index 2350a911..e850aa2f 100644
+--- a/shardy/dialect/sdy/transforms/export/export_pipeline_test.cc
++++ b/shardy/dialect/sdy/transforms/export/export_pipeline_test.cc
+@@ -15,15 +15,12 @@ limitations under the License.
+ 
+ #include <string>
+ 
+-#include "llvm/ADT/StringRef.h"
+ #include "llvm/Support/raw_ostream.h"
+ #include "mlir/IR/BuiltinOps.h"
+ #include "mlir/Pass/PassManager.h"
+-#include "shardy/dialect/sdy/ir/constants.h"
+ #include "shardy/dialect/sdy/ir/testing_utils.h"
+ #include "shardy/dialect/sdy/transforms/common/partitioner_stage.h"
+ #include "shardy/dialect/sdy/transforms/common/propagation_options.h"
+-#include "shardy/dialect/sdy/transforms/export/partitioner_pipeline.h"
+ #include "shardy/dialect/sdy/transforms/export/passes.h"
+ #include "shardy/dialect/sdy/transforms/propagation/passes.h"
+ #include <gmock/gmock.h>
+@@ -134,43 +131,6 @@ TEST_F(ExportPipelineTest,
+   }
+ }
+ 
+-TEST_F(ExportPipelineTest, ConstantCollectiveLabelGating) {
+-  auto countExport = [&](PartitionerStage stage,
+-                         bool explicitCollectives = false,
+-                         bool perInstruction = false) {
+-    PassManager pm(&context, ModuleOp::getOperationName());
+-    ExportOptions options;
+-    options.partitionerStage = stage;
+-    options.enableInsertExplicitCollectives = explicitCollectives;
+-    options.enablePerInstructionPartitioning = perInstruction;
+-    addExportPipeline(pm, options);
+-    return llvm::StringRef(getTextualPipeline(pm))
+-        .count(kConstantCollectiveLabel);
+-  };
+-  auto countPartitioner = [&](PartitionerStage stage, bool deviceCode) {
+-    PassManager pm(&context, ModuleOp::getOperationName());
+-    PartitionerPipelineOptions options;
+-    options.stage = stage;
+-    options.shardyGeneratesDeviceCode = deviceCode;
+-    addPartitionerPipeline(pm, options);
+-    return llvm::StringRef(getTextualPipeline(pm))
+-        .count(kConstantCollectiveLabel);
+-  };
+-
+-  using Stage = PartitionerStage;
+-  EXPECT_EQ(countExport(Stage::kConvertGlobalToLocal), 2u);
+-  EXPECT_EQ(countExport(Stage::kUnspecified, /*explicitCollectives=*/true), 0u);
+-  EXPECT_EQ(countExport(Stage::kOptimizeCollectives), 0u);
+-  EXPECT_EQ(countExport(Stage::kConvertGlobalToLocal,
+-                        /*explicitCollectives=*/false,
+-                        /*perInstruction=*/true),
+-            0u);
+-  EXPECT_EQ(countPartitioner(Stage::kConvertGlobalToLocal, /*deviceCode=*/true),
+-            1u);
+-  EXPECT_EQ(
+-      countPartitioner(Stage::kConvertGlobalToLocal, /*deviceCode=*/false), 0u);
+-}
+-
+ }  // namespace
+ }  // namespace sdy
+ }  // namespace mlir
+diff --git a/shardy/dialect/sdy/transforms/export/partitioner_pipeline.cc b/shardy/dialect/sdy/transforms/export/partitioner_pipeline.cc
+index 8ab566c0..b0df0cd4 100644
+--- a/shardy/dialect/sdy/transforms/export/partitioner_pipeline.cc
++++ b/shardy/dialect/sdy/transforms/export/partitioner_pipeline.cc
+@@ -68,12 +68,11 @@ void addPartitionerPipeline(OpPassManager& pm,
+     // all-reduces into reduce-scatters, fold back-to-back all-to-alls, and
+     // remove no-op collectives, which ConvertGlobalToLocal requires.
+     SmallVector<std::string> collectiveLabels = {kCollectiveLabel};
+-    // Only fold collectives on iota and constant when Shardy generates
+-    // device-local code, so GSPMD still sees explicit collectives (e.g., for
+-    // scatter/gather partitioning).
++    // Only fold collectives on iota when Shardy generates device-local code,
++    // as GSPMD requires the explicit collective for scatter/gather
++    // partitioning.
+     if (options.shardyGeneratesDeviceCode) {
+       collectiveLabels.push_back(kIotaCollectiveLabel);
+-      collectiveLabels.push_back(kConstantCollectiveLabel);
+     }
+     addCanonicalizerPass(pm, collectiveLabels);
+   }
