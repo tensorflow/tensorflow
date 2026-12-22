@@ -172,7 +172,7 @@ struct ScatterNdFunctor<CPUDevice, T, Index, OP, IXDIM> {
     // Compute strides and accumulated linear offsets in int64_t regardless of
     // Index width so leading-dimension products exceeding INT32_MAX cannot
     // truncate to a negative offset and trigger an out-of-bounds access.
-    int64_t batch_strides[IXDIM];
+    int64_t batch_strides[IXDIM > 0 ? IXDIM : 1];
     if (IXDIM > 0) {
       batch_strides[IXDIM - 1] = 1;
     }
