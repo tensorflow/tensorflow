@@ -476,6 +476,138 @@ def ExtractTileOp : XTile_Op<"extract", [TiledBufferInterface]> {
   let hasVerifier = 1;
 }
 
+def GatherOp : XTile_Op<"gather"> {
+  let summary = "Gather a batch of tiles from a memref.";
+  let description = [{
+    Batched version of `xtile.extract`. Reads a tensor of shape
+    `[batch_shape..., tile_shape...]` from `source`, where `tile_shape` has the
+    same rank as `source` and `batch_shape` is a non-empty list of leading batch
+    dimensions:
+
+    ```
+    result shape: [ b[0] .. b[W-1], b[W] .. b[B-1] | t[0] .. t[R-1] ]
+                    |<- window ->|                   |<tile_shape>|
+                    |<------ batch_shape ------->|   (rank = source)
+                    masked where b[k] >= batch_bounds[k];
+                    index_batch_dims may index any b[k] in [0, B)
+    ```
+
+    Each batch coordinate `b` extracts one tile of shape `tile_shape` with
+    intra-tile stride `strides[d]` along each `source` dimension `d`. A batch
+    axis varies the tile's starting offset in two ways, which may be combined
+    on the same op (for example, `reduce-window(gather(src, idx))`):
+
+    - **Index tensors (`offsets`, `index_batch_dims`):** `offsets` has one
+      entry per `source` dimension `d`: either a scalar `index` (broadcast over
+      all batch positions) or a ranked signless integer tensor (interpreted as
+      signed). `index_batch_dims` concatenates, in ascending order of `d`, the
+      batch axes in `[0, B)` indexed by each tensor `offsets[d]` (scalar `index`
+      entries consume 0 items). For example, if `offsets[0]` has rank 2 and
+      `offsets[1]` has rank 1, `index_batch_dims = [a, b, c]` maps `offsets[0]`
+      to batch axes `(a, b)` and `offsets[1]` to batch axis `c`. Different
+      `offsets[d]` may reference the same batch axis, and may also reference a
+      window axis.
+
+    - **Affine window steps (`window_dims`, `window_steps`):** Leading batch
+      axes `w` in `[0, W)` (`W = len(window_dims)`) add `b[w] * window_steps[w]`
+      to `source` dimension `window_dims[w]`. Multiple window axes may target
+      the same `source` dimension (for example, nested `reduce-window`).
+
+    Together, for each `source` dimension `d`, batch coordinate `b`, and
+    intra-tile position `pos_d` in `[0, tile_shape[d])`, the `source` index is:
+      `offsets[d](b) + pos_d * strides[d] + sum_{w : window_dims[w] == d} b[w] * window_steps[w]`
+
+    **Masking:** `batch_shape` may be padded (for example, to a power of two);
+    `batch_bounds[k]` gives the logical extent along batch axis `k`. Unlike
+    `xtile.extract` (where out-of-bounds values are unspecified), lanes with
+    `b[k] >= batch_bounds[k]` or with any `source` coordinate outside
+    `[0, source_shape[d])` do not read memory and return zero.
+
+    Example 1 (index-tensor gather: batch axis 0 indexes `source` dim 0):
+    ```mlir
+    %0 = xtile.gather %src[%idx, %off : tensor<4xi32>, index] <
+      strides = [1, 1],
+      batch_bounds = [4],
+      index_batch_dims = [0]
+    > : memref<200x64xf32> -> tensor<4x1x32xf32>
+    ```
+
+    Example 2 (1D windowed extract with `%off = 0`: window size 3 padded to 4,
+    intra-tile stride 2, window step 1; 2D windows add two leading batch axes):
+    ```
+    source idx:  0  1  2  3  4  5  6  7  8
+    b=0:        [0     2     4     6]       <- strides = [2] (intra-tile step)
+    b=1:           [1     3     5     7]    <- shifted by window_steps = [1]
+    b=2:              [2     4     6     8]
+    b=3:        [0     0     0     0]       <- b >= batch_bounds (3), masked
+    ```
+    ```mlir
+    %1 = xtile.gather %src[%off : index] <
+      strides = [2],
+      batch_bounds = [3],
+      window_dims = [0],
+      window_steps = [1]
+    > : memref<9xf32> -> tensor<4x4xf32>
+    ```
+
+    Example 3 (combined: batch axis 0 steps `source` dim 1, batch axis 1
+    indexes `source` dim 0):
+    ```mlir
+    %2 = xtile.gather %src[%idx, %off : tensor<4xi32>, index] <
+      strides = [1, 1],
+      batch_bounds = [3, 4],
+      index_batch_dims = [1],
+      window_dims = [1],
+      window_steps = [1]
+    > : memref<100x64xf32> -> tensor<4x4x1x8xf32>
+    ```
+  }];
+
+  let arguments = (ins
+    // Source buffer to read slices from.
+    AnyMemRef:$source,
+    // One offset per dimension of `source`: either a scalar `index` or a
+    // positive-rank signless integer tensor (interpreted as signed) of per-tile
+    // offsets.
+    Variadic<AnyTypeOf<[Index, AnyRankedTensor]>>:$offsets,
+    // Intra-tile stride along each dimension of `source`.
+    DenseI64ArrayAttr:$strides,
+    // Logical (unpadded) extent along each batch axis; lanes with
+    // `b[k] >= batch_bounds[k]` are masked to zero.
+    DenseI64ArrayAttr:$batch_bounds,
+    // Flattened list of batch axes in `[0, rank(batch_shape))` indexed by
+    // tensor-valued `offsets`, concatenated in ascending order of `source` dim
+    // `d` by `rank(offsets[d])` (0 entries for scalar `index`). Entries within
+    // a single tensor offset must be strictly ascending; different offsets may
+    // share or reorder batch axes.
+    DefaultValuedAttr<DenseI64ArrayAttr, "{}">:$index_batch_dims,
+    // For each leading window axis `w` in `[0, len(window_dims))`, the `source`
+    // dimension `d` that it steps (`+ b[w] * window_steps[w]`).
+    DefaultValuedAttr<DenseI64ArrayAttr, "{}">:$window_dims,
+    // Per-step offset increment along `window_dims[w]` for each leading window
+    // axis `w`.
+    DefaultValuedAttr<DenseI64ArrayAttr, "{}">:$window_steps
+  );
+
+  let results = (outs AnyRankedTensor:$result);
+
+  let assemblyFormat = [{
+    $source `[` $offsets `:` type($offsets) `]` prop-dict attr-dict
+    `:` type($source) `->` type($result)
+  }];
+
+  let extraClassDeclaration = [{
+    llvm::ArrayRef<int64_t> getBatchShape() {
+      return getType().getShape().drop_back(getSource().getType().getRank());
+    }
+    llvm::ArrayRef<int64_t> getTileShape() {
+      return getType().getShape().take_back(getSource().getType().getRank());
+    }
+  }];
+
+  let hasVerifier = 1;
+}
+
 def InsertTileOp : XTile_Op<"insert", [TiledBufferInterface]> {
   let summary = "Insert a tile into a memref.";
   let description = [{

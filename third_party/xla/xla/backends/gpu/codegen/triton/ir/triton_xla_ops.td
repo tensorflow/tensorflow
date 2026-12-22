@@ -81,6 +81,10 @@ def TTXLA_ExtractOp : TTXLA_OpWithOffsetSizesAndStrides<"extract", [
     to extract. Shape and minor-to-major layout specify the layout of the source
     pointer.
 
+    Out-of-bounds elements (including those addressed by negative coordinates)
+    are zero-filled across all lowering paths (pointer-tensor `tt.load`, TMA,
+    and TDM).
+
     Assembly format:
       from %src as memref<...> [%offsets] [%sizes] [%strides] : tensor_type
 

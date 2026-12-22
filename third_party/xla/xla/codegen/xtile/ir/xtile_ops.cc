@@ -31,6 +31,7 @@ limitations under the License.
 #include "mlir/IR/Block.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributes.h"
+#include "mlir/IR/BuiltinTypeInterfaces.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/OpImplementation.h"
 #include "mlir/IR/OperationSupport.h"
@@ -467,6 +468,151 @@ mlir::TypedValue<mlir::RankedTensorType> ExtractTileOp::getTile() {
 
 // This is the function ODS expects you to implement
 mlir::LogicalResult ExtractTileOp::verify() { return VerifyBufferOp(*this); }
+
+namespace {
+
+mlir::LogicalResult VerifyGatherHeader(GatherOp op) {
+  mlir::MemRefType source_type = op.getSource().getType();
+  mlir::RankedTensorType result_type = op.getResult().getType();
+  if (!source_type.hasStaticShape()) {
+    return op.emitOpError()
+           << "source must have static shape, got " << source_type;
+  }
+  int64_t source_rank = source_type.getRank();
+
+  if (source_type.getElementType() != result_type.getElementType()) {
+    return op.emitOpError()
+           << "source element type: " << source_type.getElementType()
+           << " does not match element type of result: "
+           << result_type.getElementType();
+  }
+  if (static_cast<int64_t>(op.getOffsets().size()) != source_rank) {
+    return op.emitOpError()
+           << "expected " << source_rank << " offset operands, got "
+           << op.getOffsets().size();
+  }
+  if (result_type.getRank() <= source_rank) {
+    return op.emitOpError()
+           << "result rank (" << result_type.getRank()
+           << ") must be greater than source rank (" << source_rank << ")";
+  }
+  if (static_cast<int64_t>(op.getStrides().size()) != source_rank) {
+    return op.emitOpError()
+           << "strides size: " << op.getStrides().size()
+           << " does not match rank of source: " << source_rank;
+  }
+
+  llvm::ArrayRef<int64_t> batch_shape = op.getBatchShape();
+  llvm::ArrayRef<int64_t> batch_bounds = op.getBatchBounds();
+  if (batch_bounds.size() != batch_shape.size()) {
+    return op.emitOpError()
+           << "batch_bounds size (" << batch_bounds.size()
+           << ") must match batch_shape size (" << batch_shape.size() << ")";
+  }
+  for (auto [k, dim_ub] :
+       llvm::enumerate(llvm::zip(batch_shape, batch_bounds))) {
+    auto [batch_size, batch_ub] = dim_ub;
+    if (batch_size <= 0) {
+      return op.emitOpError()
+             << "batch_shape[" << k << "] must be positive, got " << batch_size;
+    }
+    if (batch_ub < 0 || batch_ub > batch_size) {
+      return op.emitOpError() << "batch_bounds[" << k << "] (" << batch_ub
+                              << ") must be in [0, " << batch_size << "]";
+    }
+  }
+  for (auto [d, tile_size] : llvm::enumerate(op.getTileShape())) {
+    if (mlir::ShapedType::isDynamic(tile_size) || tile_size <= 0) {
+      return op.emitOpError()
+             << "tile_shape[" << d
+             << "] must be a positive static dimension, got " << tile_size;
+    }
+  }
+  return mlir::success();
+}
+
+mlir::LogicalResult VerifyGatherOffsets(GatherOp op) {
+  if (mlir::failed(VerifyGatherHeader(op))) {
+    return mlir::failure();
+  }
+  int64_t source_rank = op.getSource().getType().getRank();
+  llvm::ArrayRef<int64_t> batch_shape = op.getBatchShape();
+  llvm::ArrayRef<int64_t> index_batch_dims = op.getIndexBatchDims();
+  int64_t cursor = 0;
+  for (int64_t d = 0; d < source_rank; ++d) {
+    mlir::Type offset_type = op.getOffsets()[d].getType();
+    if (offset_type.isIndex()) {
+      continue;
+    }
+    auto tensor_type = mlir::dyn_cast<mlir::RankedTensorType>(offset_type);
+    if (!tensor_type || !tensor_type.getElementType().isSignlessInteger()) {
+      return op.emitOpError()
+             << "offset #" << d << " must be an index or an integer tensor";
+    }
+    int64_t rank = tensor_type.getRank();
+    if (rank == 0) {
+      return op.emitOpError()
+             << "offset #" << d << " must have rank >= 1; use a scalar index";
+    }
+    if (cursor + rank > static_cast<int64_t>(index_batch_dims.size())) {
+      return op.emitOpError()
+             << "index_batch_dims has too few entries for offset #" << d;
+    }
+    for (int64_t j = 0; j < rank; ++j) {
+      int64_t batch_axis = index_batch_dims[cursor + j];
+      if (batch_axis < 0 ||
+          batch_axis >= static_cast<int64_t>(batch_shape.size())) {
+        return op.emitOpError()
+               << "index_batch_dims entry " << batch_axis << " out of range";
+      }
+      if (j > 0 && batch_axis <= index_batch_dims[cursor + j - 1]) {
+        return op.emitOpError() << "index_batch_dims for offset #" << d
+                                << " must be strictly ascending";
+      }
+      if (tensor_type.getDimSize(j) != batch_shape[batch_axis]) {
+        return op.emitOpError()
+               << "offset #" << d << " dim " << j << " ("
+               << tensor_type.getDimSize(j) << ") does not match batch_shape["
+               << batch_axis << "] (" << batch_shape[batch_axis] << ")";
+      }
+    }
+    cursor += rank;
+  }
+  if (cursor != static_cast<int64_t>(index_batch_dims.size())) {
+    return op.emitOpError() << "sum of tensor offset ranks (" << cursor
+                            << ") does not match index_batch_dims size ("
+                            << index_batch_dims.size() << ")";
+  }
+  return mlir::success();
+}
+
+}  // namespace
+
+mlir::LogicalResult GatherOp::verify() {
+  if (mlir::failed(VerifyGatherOffsets(*this))) {
+    return mlir::failure();
+  }
+  llvm::ArrayRef<int64_t> window_dims = getWindowDims();
+  llvm::ArrayRef<int64_t> window_steps = getWindowSteps();
+  if (window_dims.size() != window_steps.size()) {
+    return emitOpError() << "window_dims size (" << window_dims.size()
+                         << ") must match window_steps size ("
+                         << window_steps.size() << ")";
+  }
+  if (window_dims.size() > getBatchShape().size()) {
+    return emitOpError() << "window_dims size (" << window_dims.size()
+                         << ") exceeds batch_shape size ("
+                         << getBatchShape().size() << ")";
+  }
+  int64_t source_rank = getSource().getType().getRank();
+  for (auto [k, dim] : llvm::enumerate(window_dims)) {
+    if (dim < 0 || dim >= source_rank) {
+      return emitOpError() << "window_dims[" << k << "] (" << dim
+                           << ") out of range [0, " << source_rank << ")";
+    }
+  }
+  return mlir::success();
+}
 
 mlir::TypedValue<mlir::MemRefType> InsertTileOp::getBuffer() {
   return getDestination();
