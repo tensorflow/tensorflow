@@ -262,59 +262,34 @@ config_setting(
 # Config setting for determining if we are building for Android.
 config_setting(
     name = "android",
-    constraint_values = if_google(
-        ["@platforms//os:android"],
-        [],
-    ),
-    values = if_oss(
-        {"crosstool_top": "//external:android/crosstool"},
-        {},
-    ),
+    constraint_values = ["@platforms//os:android"],
     visibility = ["//visibility:public"],
 )
 
 config_setting(
     name = "android_x86",
-    constraint_values =
-        [
-            "@platforms//cpu:x86_32",
-            "@platforms//os:android",
-        ],
-    values = dict(
-        if_oss(
-            {"crosstool_top": "//external:android/crosstool"},
-        ),
-    ),
+    constraint_values = [
+        "@platforms//cpu:x86_32",
+        "@platforms//os:android",
+    ],
     visibility = ["//visibility:public"],
 )
 
 config_setting(
     name = "android_x86_64",
-    constraint_values =
-        [
-            "@platforms//cpu:x86_64",
-            "@platforms//os:android",
-        ],
-    values = dict(
-        if_oss(
-            {"crosstool_top": "//external:android/crosstool"},
-        ),
-    ),
+    constraint_values = [
+        "@platforms//cpu:x86_64",
+        "@platforms//os:android",
+    ],
     visibility = ["//visibility:public"],
 )
 
 config_setting(
     name = "android_armeabi",
-    constraint_values =
-        [
-            "@platforms//cpu:armv6-m",
-            "@platforms//os:android",
-        ],
-    values = dict(
-        if_oss(
-            {"crosstool_top": "//external:android/crosstool"},
-        ),
-    ),
+    constraint_values = [
+        "@platforms//cpu:armv6-m",
+        "@platforms//os:android",
+    ],
     visibility = ["//visibility:public"],
 )
 
@@ -376,45 +351,28 @@ config_setting(
 
 config_setting(
     name = "android_arm",
-    constraint_values =
-        [
-            "@platforms//cpu:armv7",
-            "@platforms//os:android",
-        ],
-    values = dict(
-        if_oss(
-            {"crosstool_top": "//external:android/crosstool"},
-        ),
-    ),
+    constraint_values = [
+        "@platforms//cpu:armv7",
+        "@platforms//os:android",
+    ],
     visibility = ["//visibility:public"],
 )
 
 config_setting(
     name = "android_arm64",
-    constraint_values =
-        [
-            "@platforms//cpu:aarch64",
-            "@platforms//os:android",
-        ],
-    values = dict(
-        if_oss(
-            {"crosstool_top": "//external:android/crosstool"},
-        ),
-    ),
+    constraint_values = [
+        "@platforms//cpu:aarch64",
+        "@platforms//os:android",
+    ],
     visibility = ["//visibility:public"],
 )
 
 config_setting(
     name = "android_mips64",
-    constraint_values =
-        [
-            "@platforms//cpu:mips64",
-            "@platforms//os:android",
-        ],
-    values = if_oss(
-        {"crosstool_top": "//external:android/crosstool"},
-        {},
-    ),
+    constraint_values = [
+        "@platforms//cpu:mips64",
+        "@platforms//os:android",
+    ],
     visibility = ["//visibility:public"],
 )
 
