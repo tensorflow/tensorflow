@@ -140,27 +140,45 @@ class HloLinker {
   }
 
   // Pushes dependencies of `principal` onto stack_ if they are stubs
-  // that need to be linked.
+  // that need to be linked (including stubs called inside non-stub
+  // subcomputations such as non-split `kCall`, `kWhile`, `kConditional`, or
+  // `kAsyncStart`).
   void PushDependencies(const HloComputation* principal) {
     VLOG(6) << "Processing callees:";
-    std::vector<HloInstruction*> post_order_instrs =
-        principal->MakeInstructionPostOrder();
-    for (const HloInstruction* caller : post_order_instrs) {
-      if (caller->opcode() != HloOpcode::kCall) {
+    absl::flat_hash_set<const HloComputation*> visited;
+    std::vector<const HloComputation*> worklist = {principal};
+    while (!worklist.empty()) {
+      const HloComputation* current = worklist.back();
+      worklist.pop_back();
+      // Avoid rescanning shared non-stub subcomputations reachable via multiple
+      // paths (e.g., diamonds).
+      if (!visited.insert(current).second) {
         continue;
       }
-      HloComputation* callee = caller->to_apply();
-
-      // If callee is a stub it will be in the linking manifest.
-      // Non-stub callees within the same source module are handled
-      // automatically by CloneInContext.
-      if (auto it = linking_manifest_.stub_links.find(callee);
-          it != linking_manifest_.stub_links.end()) {
-        // Only push if its principal hasn't been mapped yet.
-        if (clone_context_.FindComputation(callee) == nullptr) {
-          const HloComputation* callee_principal = it->second;
-          stack_.push({callee_principal, callee, false});
+      std::vector<const HloComputation*> to_visit;
+      for (const HloInstruction* inst : current->MakeInstructionPostOrder()) {
+        if (inst->opcode() == HloOpcode::kCall) {
+          HloComputation* callee = inst->to_apply();
+          // If callee is a stub it will be in the linking manifest.
+          // Non-stub callees within the same source module are handled
+          // automatically by CloneInContext.
+          if (auto it = linking_manifest_.stub_links.find(callee);
+              it != linking_manifest_.stub_links.end()) {
+            // Only push if its principal hasn't been mapped yet.
+            if (clone_context_.FindComputation(callee) == nullptr) {
+              const HloComputation* callee_principal = it->second;
+              stack_.push({callee_principal, callee, false});
+            }
+            continue;
+          }
         }
+        for (const HloComputation* subcomputation :
+             inst->called_computations()) {
+          to_visit.push_back(subcomputation);
+        }
+      }
+      for (auto it = to_visit.rbegin(); it != to_visit.rend(); ++it) {
+        worklist.push_back(*it);
       }
     }
   }

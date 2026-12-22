@@ -16,12 +16,22 @@ limitations under the License.
 #include "xla/tsl/distributed_runtime/rpc/grpc_util.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <memory>
+#include <string>
 #include <vector>
 
 #include "absl/status/status.h"
+#include "grpc/grpc_security_constants.h"
+#include "grpcpp/generic/generic_stub.h"
 #include "grpcpp/grpcpp.h"
+#include "grpcpp/security/credentials.h"
+#include "xla/tsl/distributed_runtime/rpc/grpc_state.h"
 #include "xla/tsl/distributed_runtime/rpc/test_request.pb.h"
+#include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/errors.h"
 #include "xla/tsl/platform/test.h"
 #include "xla/tsl/platform/test_benchmark.h"
@@ -113,6 +123,207 @@ TEST(GrpcProto, UnparseToString) {
   TestRequest parsed;
   ASSERT_TRUE(parsed.ParseFromString(ToString(buf)));
   ASSERT_THAT(parsed, EqualsProto(proto));
+}
+
+TEST(GrpcProto, UnparseByteBufferRejectsUninitialized) {
+  ::grpc::ByteBuffer empty;
+  ::grpc::ByteBuffer dst;
+  EXPECT_FALSE(empty.Valid());
+  ::grpc::Status status = GrpcMaybeUnparseProto(empty, &dst);
+  EXPECT_EQ(status.error_code(), ::grpc::StatusCode::INTERNAL);
+}
+
+TEST(GrpcProto, UnparseByteBufferEmptySerializedProto) {
+  // A default/empty proto serializes to a valid zero-length ByteBuffer
+  // (distinct from an uninitialized ByteBuffer where Valid() is false).
+  TestRequest empty_proto;
+  ::grpc::ByteBuffer src;
+  ASSERT_TRUE(GrpcMaybeUnparseProto(empty_proto, &src).ok());
+  ASSERT_TRUE(src.Valid());
+  EXPECT_EQ(src.Length(), 0);
+
+  ::grpc::ByteBuffer dst;
+  ASSERT_TRUE(GrpcMaybeUnparseProto(src, &dst).ok());
+  ASSERT_TRUE(dst.Valid());
+  EXPECT_EQ(dst.Length(), 0);
+
+  TestRequest parsed;
+  ASSERT_TRUE(GrpcMaybeParseProto(&dst, &parsed));
+  EXPECT_THAT(parsed, EqualsProto(empty_proto));
+}
+
+TEST(GrpcProto, UnparseByteBufferZeroCopyAndRoundTrip) {
+  // Use a multi-MiB proto so gRPC allocates heap-backed ref-counted slices
+  // (larger than GRPC_SLICE_INLINED_SIZE) instead of inlining payload bytes.
+  const TestRequest proto = MakeProto(4 << 20);
+  ::grpc::ByteBuffer src;
+  ASSERT_TRUE(GrpcMaybeUnparseProto(proto, &src).ok());
+  ASSERT_TRUE(src.Valid());
+
+  std::vector<::grpc::Slice> src_slices;
+  ASSERT_TRUE(src.Dump(&src_slices).ok());
+  ASSERT_FALSE(src_slices.empty());
+  std::vector<const uint8_t*> src_ptrs;
+  src_ptrs.reserve(src_slices.size());
+  for (const auto& slice : src_slices) {
+    src_ptrs.push_back(slice.begin());
+  }
+
+  // Shallow-copy concurrently from multiple threads to verify thread-safe
+  // slice ref-counting (including under TSAN) and zero payload byte copying.
+  constexpr int kNumCopies = 8;
+  std::vector<::grpc::ByteBuffer> copies(kNumCopies);
+  std::vector<std::unique_ptr<Thread>> threads;
+  threads.reserve(kNumCopies);
+  for (int i = 0; i < kNumCopies; ++i) {
+    threads.emplace_back(Env::Default()->StartThread(
+        ThreadOptions{}, "copy_byte_buffer", [&src, &dst = copies[i]]() {
+          ::grpc::Status s = GrpcMaybeUnparseProto(src, &dst);
+          EXPECT_TRUE(s.ok()) << s.error_message();
+        }));
+  }
+  threads.clear();
+
+  for (int i = 0; i < kNumCopies; ++i) {
+    ASSERT_TRUE(copies[i].Valid());
+    EXPECT_EQ(copies[i].Length(), src.Length());
+    std::vector<::grpc::Slice> dst_slices;
+    ASSERT_TRUE(copies[i].Dump(&dst_slices).ok());
+    ASSERT_EQ(dst_slices.size(), src_slices.size());
+    int heap_slices = 0;
+    for (size_t s = 0; s < dst_slices.size(); ++s) {
+      EXPECT_EQ(dst_slices[s].size(), src_slices[s].size());
+      // Heap-backed slices share identical backing addresses (zero copy).
+      if (dst_slices[s].size() > 64) {
+        ++heap_slices;
+        EXPECT_EQ(dst_slices[s].begin(), src_ptrs[s]);
+      }
+    }
+    EXPECT_GT(heap_slices, 0);
+  }
+
+  // Self-assignment must succeed without leaking or corrupting the buffer.
+  ASSERT_TRUE(GrpcMaybeUnparseProto(copies[0], &copies[0]).ok());
+  ASSERT_TRUE(copies[0].Valid());
+
+  // Destroying the original ByteBuffer leaves all shallow copies valid because
+  // gRPC ref-counts each underlying slice.
+  src_slices.clear();
+  src.Clear();
+  EXPECT_FALSE(src.Valid());
+
+  TestRequest parsed;
+  ASSERT_TRUE(GrpcMaybeParseProto(&copies[0], &parsed));
+  ASSERT_EQ(parsed.data_size(), proto.data_size());
+  EXPECT_EQ(parsed.ByteSizeLong(), proto.ByteSizeLong());
+  EXPECT_EQ(parsed.data(0), proto.data(0));
+  EXPECT_EQ(parsed.data(parsed.data_size() - 1),
+            proto.data(proto.data_size() - 1));
+}
+
+class ScopedEnvVar {
+ public:
+  ScopedEnvVar(const char* name, const char* value) : name_(name) {
+    const char* old = std::getenv(name);
+    if (old != nullptr) {
+      had_old_ = true;
+      old_value_ = old;
+    }
+    tsl::setenv(name, value, /*overwrite=*/1);
+  }
+  ~ScopedEnvVar() {
+    if (had_old_) {
+      tsl::setenv(name_.c_str(), old_value_.c_str(), /*overwrite=*/1);
+    } else {
+      tsl::unsetenv(name_.c_str());
+    }
+  }
+
+ private:
+  std::string name_;
+  bool had_old_ = false;
+  std::string old_value_;
+};
+
+TEST(RPCStateTest, InvalidFailFastInvokesDoneOnceWithoutStartingCall) {
+  ScopedEnvVar invalid_fail_fast("GRPC_FAIL_FAST", "invalid_value");
+  auto channel = ::grpc::CreateChannel(
+      "127.0.0.1:1", ::grpc::experimental::LocalCredentials(LOCAL_TCP));
+  ::grpc::GenericStub stub(channel);
+  ::grpc::CompletionQueue cq;
+
+  // Verify both the protobuf::Message and pre-serialized ByteBuffer ctors.
+  {
+    TestRequest req;
+    req.add_data("hello");
+    auto resp = std::make_unique<TestRequest>();
+    absl::Status got_status;
+    std::atomic<int> calls{0};
+    new RPCState<TestRequest>(
+        &stub, &cq, "/test.Service/Call", req, resp.get(),
+        [&](const absl::Status& s) {
+          // Free response inside done so ASAN catches any write after callback.
+          resp.reset();
+          got_status = s;
+          calls.fetch_add(1, std::memory_order_relaxed);
+        },
+        /*call_opts=*/nullptr, /*threadpool=*/nullptr);
+    EXPECT_EQ(calls.load(std::memory_order_relaxed), 1);
+    EXPECT_EQ(got_status.code(), absl::StatusCode::kInvalidArgument);
+  }
+  {
+    TestRequest req;
+    req.add_data("hello");
+    ::grpc::ByteBuffer req_buf;
+    ASSERT_TRUE(GrpcMaybeUnparseProto(req, &req_buf).ok());
+    auto resp = std::make_unique<TestRequest>();
+    absl::Status got_status;
+    std::atomic<int> calls{0};
+    new RPCState<TestRequest>(
+        &stub, &cq, "/test.Service/Call", req_buf, resp.get(),
+        [&](const absl::Status& s) {
+          resp.reset();
+          got_status = s;
+          calls.fetch_add(1, std::memory_order_relaxed);
+        },
+        /*call_opts=*/nullptr, /*threadpool=*/nullptr);
+    EXPECT_EQ(calls.load(std::memory_order_relaxed), 1);
+    EXPECT_EQ(got_status.code(), absl::StatusCode::kInvalidArgument);
+  }
+
+  // Confirm no RPC tag was ever started on the completion queue.
+  cq.Shutdown();
+  void* tag = nullptr;
+  bool ok = false;
+  EXPECT_FALSE(cq.Next(&tag, &ok));
+}
+
+TEST(RPCStateTest, UninitializedByteBufferInvokesDoneOnceWithInternalError) {
+  auto channel = ::grpc::CreateChannel(
+      "127.0.0.1:1", ::grpc::experimental::LocalCredentials(LOCAL_TCP));
+  ::grpc::GenericStub stub(channel);
+  ::grpc::CompletionQueue cq;
+
+  ::grpc::ByteBuffer uninitialized;
+  ASSERT_FALSE(uninitialized.Valid());
+  auto resp = std::make_unique<TestRequest>();
+  absl::Status got_status;
+  std::atomic<int> calls{0};
+  new RPCState<TestRequest>(
+      &stub, &cq, "/test.Service/Call", uninitialized, resp.get(),
+      [&](const absl::Status& s) {
+        resp.reset();
+        got_status = s;
+        calls.fetch_add(1, std::memory_order_relaxed);
+      },
+      /*call_opts=*/nullptr, /*threadpool=*/nullptr);
+  EXPECT_EQ(calls.load(std::memory_order_relaxed), 1);
+  EXPECT_EQ(got_status.code(), absl::StatusCode::kInternal);
+
+  cq.Shutdown();
+  void* tag = nullptr;
+  bool ok = false;
+  EXPECT_FALSE(cq.Next(&tag, &ok));
 }
 
 TEST(GrpcProto, Parse) {

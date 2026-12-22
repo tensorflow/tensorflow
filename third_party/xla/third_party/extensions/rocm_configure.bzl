@@ -19,12 +19,19 @@ load("@rules_ml_toolchain//gpu/rocm:hipcc_configure.bzl", "hipcc_configure")
 load("//third_party/gpus:rocm_configure.bzl", "rocm_configure")
 
 def _rocm_configure_ext_impl(mctx):
+    # The ROCm distribution (@rocm_hermetic_dist) and config_rocm_hipcc come
+    # from rules_ml_toolchain's rocm_hermetic_download_ext.
     rocm_configure(
         name = "local_config_rocm",
+        rocm_dist = "@rocm_hermetic_dist//:rocm_root",
     )
+
+    # TODO: remove once JAX takes config_rocm_hipcc from rules_ml_toolchain.
+    # JAX still uses this repo and override_repo()s rules_ml_toolchain's with
+    # it; XLA itself does not use it.
     hipcc_configure(
         name = "config_rocm_hipcc",
-        rocm_dist = "@local_config_rocm//rocm:toolchain_data",
+        rocm_dist = "@rocm_hermetic_dist//:rocm_root",
     )
     return mctx.extension_metadata(reproducible = True)
 

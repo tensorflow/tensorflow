@@ -19,6 +19,7 @@ limitations under the License.
 
 #include "tensorflow/core/kernels/image/crop_and_resize_op.h"
 
+#include <cmath>
 #include <functional>
 #include <string>
 
@@ -51,6 +52,22 @@ namespace {
 typedef Eigen::ThreadPoolDevice CPUDevice;
 typedef Eigen::GpuDevice GPUDevice;
 using Callback = std::function<void()>;
+
+// Returns the largest float <= `max_index` (for `max_index >= 0`), so that
+// floorf/ceilf/roundf of any in-bounds coordinate stays in [0, max_index].
+inline float MaxCoordinate(int max_index) {
+  float max_coord = static_cast<float>(max_index);
+  if (static_cast<double>(max_coord) > static_cast<double>(max_index)) {
+    max_coord = std::nextafter(max_coord, 0.0f);
+  }
+  return max_coord;
+}
+
+// Returns true if `coord` lies within [0, max_coord]. Written as an inclusive
+// range check so that NaN coordinates evaluate to false.
+inline bool IsCoordinateInBounds(float coord, float max_coord) {
+  return coord >= 0.0f && coord <= max_coord;
+}
 
 static inline absl::Status ParseAndCheckBoxSizes(const Tensor& boxes,
                                                  const Tensor& box_index,
@@ -242,6 +259,9 @@ struct CropAndResize<CPUDevice, T> {
       return false;
     }
 
+    const float max_y = MaxCoordinate(image_height - 1);
+    const float max_x = MaxCoordinate(image_width - 1);
+
     // Sharding across boxes.
     auto CropAndResizePerBox = [&](int64_t start_box, int64_t limit_box) {
       for (int b = start_box; b < limit_box; ++b) {
@@ -267,7 +287,7 @@ struct CropAndResize<CPUDevice, T> {
           const float in_y = (crop_height > 1)
                                  ? y1 * (image_height - 1) + y * height_scale
                                  : 0.5 * (y1 + y2) * (image_height - 1);
-          if (in_y < 0 || in_y > image_height - 1) {
+          if (!IsCoordinateInBounds(in_y, max_y)) {
             for (int x = 0; x < crop_width; ++x) {
               for (int d = 0; d < depth; ++d) {
                 crops(b, y, x, d) = extrapolation_value;
@@ -284,7 +304,7 @@ struct CropAndResize<CPUDevice, T> {
               const float in_x = (crop_width > 1)
                                      ? x1 * (image_width - 1) + x * width_scale
                                      : 0.5 * (x1 + x2) * (image_width - 1);
-              if (in_x < 0 || in_x > image_width - 1) {
+              if (!IsCoordinateInBounds(in_x, max_x)) {
                 for (int d = 0; d < depth; ++d) {
                   crops(b, y, x, d) = extrapolation_value;
                 }
@@ -310,18 +330,18 @@ struct CropAndResize<CPUDevice, T> {
               }
             }
           } else {  // method == "nearest"
+            const int closest_y_index = std::roundf(in_y);
             for (int x = 0; x < crop_width; ++x) {
               const float in_x = (crop_width > 1)
                                      ? x1 * (image_width - 1) + x * width_scale
                                      : 0.5 * (x1 + x2) * (image_width - 1);
-              if (in_x < 0 || in_x > image_width - 1) {
+              if (!IsCoordinateInBounds(in_x, max_x)) {
                 for (int d = 0; d < depth; ++d) {
                   crops(b, y, x, d) = extrapolation_value;
                 }
                 continue;
               }
               const int closest_x_index = roundf(in_x);
-              const int closest_y_index = roundf(in_y);
               for (int d = 0; d < depth; ++d) {
                 crops(b, y, x, d) = static_cast<float>(
                     image(b_in, closest_y_index, closest_x_index, d));
@@ -482,6 +502,8 @@ struct CropAndResizeBackpropImage<CPUDevice, T> {
     const int depth = grads.dimension(3);
 
     grads_image.setZero();
+    const float max_y = MaxCoordinate(image_height - 1);
+    const float max_x = MaxCoordinate(image_width - 1);
 
     auto CropAndResizeBackImgPerBox = [&](int64_t start_box,
                                           int64_t limit_box) {
@@ -515,7 +537,7 @@ struct CropAndResizeBackpropImage<CPUDevice, T> {
 
         for (int y = 0; y < crop_height; ++y) {
           const float in_y = y_base + y * y_scale_factor;
-          if (!(in_y >= 0 && in_y <= image_height - 1)) {
+          if (!IsCoordinateInBounds(in_y, max_y)) {
             continue;
           }
           const int top_y_index = floorf(in_y);
@@ -524,7 +546,7 @@ struct CropAndResizeBackpropImage<CPUDevice, T> {
 
           for (int x = 0; x < crop_width; ++x) {
             const float in_x = x_base + x * x_scale_factor;
-            if (!(in_x >= 0 && in_x <= image_width - 1)) {
+            if (!IsCoordinateInBounds(in_x, max_x)) {
               continue;
             }
 
@@ -704,6 +726,8 @@ struct CropAndResizeBackpropBoxes<CPUDevice, T> {
     const int depth = grads.dimension(3);
 
     grads_boxes.setZero();
+    const float max_y = MaxCoordinate(image_height - 1);
+    const float max_x = MaxCoordinate(image_width - 1);
 
     for (int b = 0; b < num_boxes; ++b) {
       const float y1 = boxes(b, 0);
@@ -740,7 +764,7 @@ struct CropAndResizeBackpropBoxes<CPUDevice, T> {
 
       for (int y = 0; y < crop_height; ++y) {
         const float in_y = y_base + y * y_scale_factor;
-        if (!(in_y >= 0 && in_y <= image_height - 1)) {
+        if (!IsCoordinateInBounds(in_y, max_y)) {
           continue;
         }
         const int top_y_index = floorf(in_y);
@@ -749,7 +773,7 @@ struct CropAndResizeBackpropBoxes<CPUDevice, T> {
 
         for (int x = 0; x < crop_width; ++x) {
           const float in_x = x_base + x * x_scale_factor;
-          if (!(in_x >= 0 && in_x <= image_width - 1)) {
+          if (!IsCoordinateInBounds(in_x, max_x)) {
             continue;
           }
           const int left_x_index = floorf(in_x);

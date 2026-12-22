@@ -51,6 +51,18 @@ bool GrpcMaybeParseProto(::grpc::ByteBuffer* src, protobuf::Message* dst) {
   return ::grpc::Status::OK;
 }
 
+::grpc::Status GrpcMaybeUnparseProto(const ::grpc::ByteBuffer& src,
+                                     ::grpc::ByteBuffer* dst) {
+  if (!src.Valid()) {
+    return ::grpc::Status(::grpc::StatusCode::INTERNAL,
+                          "Cannot send uninitialized grpc::ByteBuffer");
+  }
+  if (dst != &src) {
+    *dst = src;
+  }
+  return ::grpc::Status::OK;
+}
+
 // GrpcMaybeParseProto simply copies bytes into the string.
 bool GrpcMaybeParseProto(grpc::ByteBuffer* src, std::string* dst) {
   dst->clear();
