@@ -149,7 +149,7 @@ class _AugmentedGraphView(graph_view.ObjectGraphView):
 
   def _breadth_first_traversal(self):
     """Returns all trackable objects in the SavedObjectGraph."""
-    # This method is overriden to merge all equivalent constant tensors and
+    # This method is overridden to merge all equivalent constant tensors and
     # Assets in the object graph.
 
     trackable_objects, _ = (
