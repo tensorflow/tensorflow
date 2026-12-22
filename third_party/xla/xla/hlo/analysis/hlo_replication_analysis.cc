@@ -536,23 +536,8 @@ bool HloReplicationAnalysis::ComputeHloReplicationOnComputation(
     } else if (inst->opcode() == HloOpcode::kCall ||
                inst->opcode() == HloOpcode::kFusion) {
       visits_computations = true;
-      auto called = inst->called_computations().front();
-      // If the called computation has several call sites, conservatively mark
-      // everything inside as not-replicated, since we can't reason about
-      // context sensitivity.
-      if (called->caller_instructions().size() > 1) {
-        changed |= ComputeHloReplicationOnComputation(
-            called,
-            /*mark_everything_not_replicated=*/true);
-      } else {
-        for (int64_t i = 0; i < inst->operand_count(); ++i) {
-          changed |= PropagateReplication(inst->operand(i),
-                                          called->parameter_instruction(i));
-        }
-        changed |= ComputeHloReplicationOnComputation(
-            called, mark_everything_not_replicated);
-      }
-      changed |= PropagateReplication(called->root_instruction(), inst);
+      changed |= ComputeHloReplicationOnCallOrFusion(
+          inst, mark_everything_not_replicated);
     } else if (inst->opcode() == HloOpcode::kConditional) {
       visits_computations = true;
       // Propagate inputs' shape trees to the called computations' parameters.
@@ -632,6 +617,29 @@ bool HloReplicationAnalysis::ComputeHloReplicationOnComputation(
   state.visited = true;
   visiting_computation_ = outer_computation;
   visiting_all_instructions_ = outer_evaluates_all;
+  return changed;
+}
+
+bool HloReplicationAnalysis::ComputeHloReplicationOnCallOrFusion(
+    const HloInstruction* inst, bool mark_everything_not_replicated) {
+  bool changed = false;
+  const HloComputation* called = inst->called_computations().front();
+  // If the called computation has several call sites, conservatively mark
+  // everything inside as not-replicated, since we can't reason about
+  // context sensitivity.
+  if (called->caller_instructions().size() > 1) {
+    changed |= ComputeHloReplicationOnComputation(
+        called,
+        /*mark_everything_not_replicated=*/true);
+  } else {
+    for (int64_t i = 0; i < inst->operand_count(); ++i) {
+      changed |= PropagateReplication(inst->operand(i),
+                                      called->parameter_instruction(i));
+    }
+    changed |= ComputeHloReplicationOnComputation(
+        called, mark_everything_not_replicated);
+  }
+  changed |= PropagateReplication(called->root_instruction(), inst);
   return changed;
 }
 

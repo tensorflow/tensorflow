@@ -233,6 +233,11 @@ class HloReplicationAnalysis {
   bool ComputeHloReplicationOnComputation(const HloComputation* computation,
                                           bool mark_everything_not_replicated);
 
+  // Computes hlo_replication_ for a call or fusion instruction and its called
+  // computation. Returns whether hlo_replication_ changed.
+  bool ComputeHloReplicationOnCallOrFusion(const HloInstruction* inst,
+                                           bool mark_everything_not_replicated);
+
   // Records that the replication of `inst` changed: its users, and the callers
   // of its computation if it is the root, have to be evaluated again.
   void OnReplicationChanged(const HloInstruction* inst);
