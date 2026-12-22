@@ -17,10 +17,14 @@ limitations under the License.
 
 #include "tensorflow/core/kernels/sdca_internal.h"
 
+#include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <numeric>
 #include <random>
 
+#include "absl/status/status.h"
+#include "absl/strings/str_cat.h"
 #include "unsupported/Eigen/CXX11/Tensor"  // from @eigen_archive
 #include "tensorflow/core/lib/gtl/flatset.h"
 #include "tensorflow/core/lib/math/math_util.h"
@@ -124,6 +128,17 @@ absl::Status ModelWeights::Initialize(OpKernelContext* const context) {
         "out_delta_dense_weights and dense_weights must have the same length, "
         "got ",
         dense_weights_outputs.size(), " and ", dense_weights_inputs.size()));
+
+  for (int i = 0; i < sparse_weights_inputs.size(); ++i) {
+    if (sparse_indices_inputs[i].NumElements() !=
+        sparse_weights_inputs[i].NumElements()) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("sparse_indices and sparse_weights at index ", i,
+                       " must have the same number of elements, got ",
+                       sparse_indices_inputs[i].NumElements(), " and ",
+                       sparse_weights_inputs[i].NumElements()));
+    }
+  }
 
   for (int i = 0; i < sparse_weights_inputs.size(); ++i) {
     Tensor* delta_t;
@@ -358,11 +373,24 @@ absl::Status Examples::Initialize(OpKernelContext* const context,
   if (num_sparse_features_with_values > 0) {
     TF_RETURN_IF_ERROR(context->input_list("sparse_feature_values",
                                            &sparse_feature_values_inputs));
-    if (sparse_feature_values_inputs.size() != num_sparse_features_with_values)
+    if (sparse_feature_values_inputs.size() !=
+        num_sparse_features_with_values) {
       return absl::InvalidArgumentError(
           absl::StrCat("Expected ", num_sparse_features_with_values,
                        " tensors in sparse_feature_values but got ",
                        sparse_feature_values_inputs.size()));
+    }
+    for (int i = 0;
+         i < num_sparse_features_with_values && i < num_sparse_features; ++i) {
+      if (sparse_feature_values_inputs[i].NumElements() !=
+          sparse_example_indices_inputs[i].NumElements()) {
+        return absl::InvalidArgumentError(absl::StrCat(
+            "sparse_feature_values and sparse_example_indices at index ", i,
+            " must have the same number of elements, got ",
+            sparse_feature_values_inputs[i].NumElements(), " and ",
+            sparse_example_indices_inputs[i].NumElements()));
+      }
+    }
   }
 
   const Tensor* example_weights_t;
@@ -389,11 +417,38 @@ absl::Status Examples::Initialize(OpKernelContext* const context,
   OpInputList dense_features_inputs;
   TF_RETURN_IF_ERROR(
       context->input_list("dense_features", &dense_features_inputs));
+  if (dense_features_inputs.size() != num_dense_features ||
+      weights.dense_weights().size() !=
+          static_cast<size_t>(num_dense_features)) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Expected ", num_dense_features,
+                     " tensors in dense_features matching dense_weights (",
+                     weights.dense_weights().size(), "), but got ",
+                     dense_features_inputs.size()));
+  }
   for (int i = 0; i < dense_features_inputs.size(); ++i) {
     if (!TensorShapeUtils::IsMatrix(dense_features_inputs[i].shape())) {
       return absl::InvalidArgumentError(absl::StrCat(
           "Dense features at index ", i, " must be rank 2 but is rank ",
           dense_features_inputs[i].dims()));
+    }
+    if (dense_features_inputs[i].dim_size(0) != num_examples) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Dense features at index ", i, " must have ",
+                       num_examples, " rows to match example_weights, but got ",
+                       dense_features_inputs[i].dim_size(0)));
+    }
+    const int64_t num_cols = dense_features_inputs[i].dim_size(1);
+    const int64_t num_weights =
+        weights.dense_weights()[i].deltas().dimension(1);
+    if (num_cols == 0 || num_cols > num_weights) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "More dense features than we have parameters for: ", num_cols));
+    }
+    if (num_cols < num_weights) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Dense features at index ", i, " must have ", num_weights,
+          " columns to match dense_weights, but got ", num_cols));
     }
   }
 
@@ -489,13 +544,13 @@ absl::Status Examples::CreateSparseFeatureRepresentation(
         } else {
           // Add a Tensor that has size 0.
           sparse_features->indices.reset(
-              new UnalignedInt64Vector(&(feature_indices(0)), 0));
+              new UnalignedInt64Vector(feature_indices.data(), 0));
           // If values exist for this feature group.
           if (sparse_feature_values_inputs.size() > i) {
             auto feature_weights =
                 sparse_feature_values_inputs[i].flat<float>();
             sparse_features->values.reset(
-                new UnalignedFloatVector(&(feature_weights(0)), 0));
+                new UnalignedFloatVector(feature_weights.data(), 0));
           }
         }
       }
