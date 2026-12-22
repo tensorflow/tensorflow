@@ -15,6 +15,8 @@ limitations under the License.
 
 #include "tensorflow/core/kernels/pooling_ops_common.h"
 
+#include <cstdint>
+#include <limits>
 #include <vector>
 
 #include "tensorflow/core/common_runtime/device.h"
@@ -139,11 +141,25 @@ PoolParameters::PoolParameters(OpKernelContext* context,
                   tensor_in_shape.dims(), " ", data_format)));
 
   this->data_format = data_format;
-  depth = GetTensorDim(tensor_in_shape, data_format, 'C') *
-          (data_format == FORMAT_NCHW_VECT_C ? 4 : 1);
-  tensor_in_cols = GetTensorDim(tensor_in_shape, data_format, 'W');
-  tensor_in_rows = GetTensorDim(tensor_in_shape, data_format, 'H');
-  tensor_in_batch = GetTensorDim(tensor_in_shape, data_format, 'N');
+  // The input dimensions are stored as `int`. Reject inputs whose dimensions
+  // do not fit instead of silently truncating them. This can only happen for
+  // empty inputs, or for inputs with more than INT32_MAX elements.
+  constexpr int64_t kMaxDim = std::numeric_limits<int>::max();
+  const int64_t depth_multiplier = data_format == FORMAT_NCHW_VECT_C ? 4 : 1;
+  const int64_t in_channels = GetTensorDim(tensor_in_shape, data_format, 'C');
+  const int64_t in_cols = GetTensorDim(tensor_in_shape, data_format, 'W');
+  const int64_t in_rows = GetTensorDim(tensor_in_shape, data_format, 'H');
+  const int64_t in_batch = GetTensorDim(tensor_in_shape, data_format, 'N');
+  OP_REQUIRES(context,
+              in_channels <= kMaxDim / depth_multiplier && in_cols <= kMaxDim &&
+                  in_rows <= kMaxDim && in_batch <= kMaxDim,
+              absl::InvalidArgumentError(absl::StrCat(
+                  "Pooling input shape ", tensor_in_shape.DebugString(),
+                  " has a dimension that is out of range for an int32")));
+  depth = static_cast<int>(in_channels * depth_multiplier);
+  tensor_in_cols = static_cast<int>(in_cols);
+  tensor_in_rows = static_cast<int>(in_rows);
+  tensor_in_batch = static_cast<int>(in_batch);
   window_rows = GetTensorDim(ksize, data_format, 'H');
   window_cols = GetTensorDim(ksize, data_format, 'W');
   depth_window = GetTensorDim(ksize, data_format, 'C');
