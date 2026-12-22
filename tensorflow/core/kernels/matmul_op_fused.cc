@@ -742,7 +742,7 @@ class FusedMatMulOp : public OpKernel {
 
       switch (fused_computation_) {
         case FusedComputationType::kBiasAdd:
-          out_mat.device(d) = Identity::apply(broadcast_bias);
+          out_mat.device(d) = broadcast_bias;
           break;
         case FusedComputationType::kBiasAddWithRelu:
           out_mat.device(d) = Relu::apply(broadcast_bias);

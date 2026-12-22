@@ -227,7 +227,8 @@ class MklFusedMatMulOp : public MklDnnMatMulOpBase<T2, Tbias, Toutput> {
     if (k == 0 && !std::is_same<T2, qint8>::value) {
       const Tbias* bias_ptr = bias_tensor.flat<Tbias>().data();
       Toutput* dst_ptr = dst_tensor->flat<Toutput>().data();
-      const string post_op = (fused_ops_.size() == 2) ? fused_ops_[1] : "";
+      const string post_op =
+          (fused_ops_.size() >= 2) ? fused_ops_.back() : "";
       auto apply_post_op = [&](float val) -> float {
         if (post_op == "Relu") {
           return val > 0.0f ? val : 0.0f;
