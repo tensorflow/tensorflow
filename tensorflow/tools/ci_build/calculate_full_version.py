@@ -41,7 +41,7 @@ if __name__ == "__main__":
     tensorflow_version_suffix = "-dev{}".format(time.strftime("%Y%m%d"))
 
   print(
-      '"{wheel_version}{tensorflow_version_suffix}"'.format(
+      "{wheel_version}{tensorflow_version_suffix}".format(
           wheel_version=args.wheel_version,
           tensorflow_version_suffix=tensorflow_version_suffix,
       )
