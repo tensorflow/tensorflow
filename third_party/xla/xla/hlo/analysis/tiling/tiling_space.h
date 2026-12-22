@@ -25,6 +25,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/base/nullability.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/functional/function_ref.h"
 #include "absl/status/status.h"
@@ -170,8 +171,15 @@ class TilingSpace {
     bool is_index_tensor() const;
   };
 
+  // `anchor` must be null for multi-root fusions with independent outputs, and
+  // otherwise null or a root in `fusion.GetRoots()` (not a `kTuple`
+  // instruction; for `kTuple` roots, pass the unwrapped operand
+  // `tuple->operand(i)`).
+  // TODO(b/599284276): Use `anchor` to seed the tiling space instead of only
+  // validating it.
   static absl::StatusOr<std::unique_ptr<TilingSpace>> Create(
-      const HloFusionAdaptor& fusion, mlir::MLIRContext* ctx);
+      const HloFusionAdaptor& fusion, mlir::MLIRContext* ctx,
+      const HloInstruction* absl_nullable anchor = nullptr);
 
   // Creates an independent deep copy of the TilingSpace, with all internal
   // pointer maps and root tiles re-bound to the new instance.

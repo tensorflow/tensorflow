@@ -2589,5 +2589,208 @@ TEST_F(TilingSpaceTest, NonRootScatterIsRejected) {
               StatusIs(absl::StatusCode::kUnimplemented,
                        HasSubstr("sole fusion root")));
 }
+
+TEST_F(TilingSpaceTest, ExplicitAnchorSingleRootMatchesDefault) {
+  HloInstruction* fusion = ParseAndGetRoot(R"hlo(
+    HloModule m
+    f {
+      p0 = f32[1000,10] parameter(0)
+      ROOT a0 = f32[1000,10] exponential(p0)
+    }
+    ENTRY e {
+      p0 = f32[1000,10] parameter(0)
+      ROOT fusion = f32[1000,10] fusion(p0), kind=kLoop, calls=f
+    }
+  )hlo");
+  const HloInstruction* root = fusion->fused_expression_root();
+  std::unique_ptr<HloFusionAdaptor> fusion_adaptor =
+      HloFusionAdaptor::ForInstruction(fusion);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> default_space,
+                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> anchored_space,
+      TilingSpace::Create(*fusion_adaptor, &mlir_context_, root));
+  EXPECT_EQ(anchored_space->ToString(), default_space->ToString());
+}
+
+TEST_F(TilingSpaceTest, ExplicitAnchorVariadicReduceRootMatchesDefault) {
+  HloInstruction* fusion = ParseAndGetRoot(R"hlo(
+    HloModule m
+    add_pair {
+      acc0 = f32[] parameter(0)
+      acc1 = s32[] parameter(1)
+      x0 = f32[] parameter(2)
+      x1 = s32[] parameter(3)
+      sum0 = f32[] add(acc0, x0)
+      sum1 = s32[] add(acc1, x1)
+      ROOT res = (f32[], s32[]) tuple(sum0, sum1)
+    }
+    f {
+      p0 = f32[256,10] parameter(0)
+      p1 = s32[256,10] parameter(1)
+      c0 = f32[] constant(0)
+      c1 = s32[] constant(0)
+      ROOT reduce = (f32[10], s32[10]) reduce(p0, p1, c0, c1),
+        dimensions={0}, to_apply=add_pair
+    }
+    ENTRY e {
+      p0 = f32[256,10] parameter(0)
+      p1 = s32[256,10] parameter(1)
+      ROOT fusion = (f32[10], s32[10]) fusion(p0, p1), kind=kLoop, calls=f
+    }
+  )hlo");
+  const HloInstruction* root = fusion->fused_expression_root();
+  ASSERT_TRUE(root->shape().IsTuple());
+  std::unique_ptr<HloFusionAdaptor> fusion_adaptor =
+      HloFusionAdaptor::ForInstruction(fusion);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> default_space,
+                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> anchored_space,
+      TilingSpace::Create(*fusion_adaptor, &mlir_context_, root));
+  EXPECT_EQ(anchored_space->ToString(), default_space->ToString());
+}
+
+TEST_F(TilingSpaceSameShapeMultiOutputTest,
+       ExplicitAnchorSameShapeMultiOutputMatchesDefault) {
+  HloInstruction* fusion = ParseAndGetRoot(R"hlo(
+    HloModule m
+    f {
+      p0 = f32[10,8] parameter(0)
+      p1 = f32[10,8] parameter(1)
+      add = f32[10,8] add(p0, p1)
+      mul = f32[10,8] multiply(p0, p1)
+      ROOT t = (f32[10,8], f32[10,8]) tuple(add, mul)
+    }
+    ENTRY e {
+      p0 = f32[10,8] parameter(0)
+      p1 = f32[10,8] parameter(1)
+      ROOT fusion = (f32[10,8], f32[10,8]) fusion(p0, p1), kind=kLoop, calls=f
+    }
+  )hlo");
+  const HloInstruction* tuple_root = fusion->fused_expression_root();
+  const HloInstruction* root0 = tuple_root->operand(0);
+  const HloInstruction* root1 = tuple_root->operand(1);
+  std::unique_ptr<HloFusionAdaptor> fusion_adaptor =
+      HloFusionAdaptor::ForInstruction(fusion);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> default_space,
+                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  for (const HloInstruction* anchor : {root0, root1}) {
+    SCOPED_TRACE(anchor->name());
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<TilingSpace> anchored_space,
+        TilingSpace::Create(*fusion_adaptor, &mlir_context_, anchor));
+    EXPECT_EQ(anchored_space->ToString(), default_space->ToString());
+  }
+}
+
+TEST_F(TilingSpaceTest, ExplicitAnchorRejectsMultiRootIndependentOutputs) {
+  HloInstruction* fusion = ParseAndGetRoot(R"hlo(
+    HloModule m
+    f {
+      p0 = f32[2,16] parameter(0)
+      p1 = s32[2,4] parameter(1)
+      ag = (f32[8,16], s32[8,4]) all-gather(p0, p1),
+        replica_groups={{0,1,2,3}}, dimensions={0}
+      gte0 = f32[8,16] get-tuple-element(ag), index=0
+      gte1 = s32[8,4] get-tuple-element(ag), index=1
+      ROOT t = (f32[8,16], s32[8,4]) tuple(gte0, gte1)
+    }
+    ENTRY e {
+      p0 = f32[2,16] parameter(0)
+      p1 = s32[2,4] parameter(1)
+      ROOT fusion = (f32[8,16], s32[8,4]) fusion(p0, p1), kind=kCustom, calls=f
+    }
+  )hlo");
+  HloComputation* body = fusion->fused_instructions_computation();
+  const HloInstruction* tuple_root = body->root_instruction();
+  const HloInstruction* gte0 = tuple_root->operand(0);
+  const HloInstruction* ag = body->GetInstructionWithName("ag");
+  std::unique_ptr<HloFusionAdaptor> fusion_adaptor =
+      HloFusionAdaptor::ForInstruction(fusion);
+
+  for (const HloInstruction* anchor : {gte0, tuple_root, ag}) {
+    SCOPED_TRACE(anchor->name());
+    EXPECT_THAT(TilingSpace::Create(*fusion_adaptor, &mlir_context_, anchor),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("independent outputs")));
+  }
+}
+
+TEST_F(TilingSpaceTest, ExplicitAnchorRejectsInvalidAnchors) {
+  HloInstruction* entry_root = ParseAndGetRoot(R"hlo(
+    HloModule m
+    f {
+      p0 = f32[10,8] parameter(0)
+      p1 = f32[10,8] parameter(1)
+      add = f32[10,8] add(p0, p1)
+      neg = f32[10,8] negate(add)
+      sl = f32[10,4] slice(add), slice={[0:10], [0:4]}
+      ROOT t = (f32[10,8], f32[10,4]) tuple(neg, sl)
+    }
+    ENTRY e {
+      p0 = f32[10,8] parameter(0)
+      p1 = f32[10,8] parameter(1)
+      outside = f32[10,8] exponential(p0)
+      fusion = (f32[10,8], f32[10,4]) fusion(p0, p1), kind=kLoop, calls=f
+      ROOT out = ((f32[10,8], f32[10,4]), f32[10,8]) tuple(fusion, outside)
+    }
+  )hlo");
+  HloInstruction* fusion = entry_root->mutable_operand(0);
+  const HloInstruction* outside = entry_root->operand(1);
+  HloComputation* body = fusion->fused_instructions_computation();
+  const HloInstruction* tuple_root = body->root_instruction();
+  const HloInstruction* internal_add = body->GetInstructionWithName("add");
+  const HloInstruction* root0 = tuple_root->operand(0);
+
+  std::unique_ptr<HloFusionAdaptor> fusion_adaptor =
+      HloFusionAdaptor::ForInstruction(fusion);
+
+  EXPECT_THAT(TilingSpace::Create(*fusion_adaptor, &mlir_context_, tuple_root),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("cannot be a tuple instruction")));
+  EXPECT_THAT(
+      TilingSpace::Create(*fusion_adaptor, &mlir_context_, internal_add),
+      StatusIs(absl::StatusCode::kUnimplemented, HasSubstr("Non-root anchor")));
+  EXPECT_THAT(TilingSpace::Create(*fusion_adaptor, &mlir_context_, outside),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("not in the fusion")));
+  EXPECT_THAT(
+      TilingSpace::Create(*fusion_adaptor, &mlir_context_, root0),
+      StatusIs(absl::StatusCode::kUnimplemented, HasSubstr("multiple roots")));
+}
+
+TEST_F(TilingSpaceTest, ExplicitAnchorAcceptsSubgraphBoundaryRoot) {
+  HloInstruction* fusion = ParseAndGetRoot(R"hlo(
+    HloModule m
+    f {
+      p0 = f32[8,16] parameter(0)
+      neg = f32[8,16] negate(p0)
+      ROOT exp = f32[8,16] exponential(neg)
+    }
+    ENTRY e {
+      p0 = f32[8,16] parameter(0)
+      ROOT fusion = f32[8,16] fusion(p0), kind=kLoop, calls=f
+    }
+  )hlo");
+  HloComputation* body = fusion->fused_instructions_computation();
+  const HloInstruction* neg = body->GetInstructionWithName("neg");
+  const HloInstruction* exp = body->GetInstructionWithName("exp");
+
+  std::unique_ptr<HloFusionAdaptor> subgraph =
+      HloFusionAdaptor::ForSubgraph(/*roots=*/{neg}, /*boundary=*/{neg});
+  // Boundary roots are listed in GetRoots() but not in ContainsInstruction().
+  ASSERT_FALSE(subgraph->ContainsInstruction(neg));
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> default_space,
+                       TilingSpace::Create(*subgraph, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> anchored_space,
+                       TilingSpace::Create(*subgraph, &mlir_context_, neg));
+  EXPECT_EQ(anchored_space->ToString(), default_space->ToString());
+
+  EXPECT_THAT(TilingSpace::Create(*subgraph, &mlir_context_, exp),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("not in the fusion")));
+}
 }  // namespace
 }  // namespace xla

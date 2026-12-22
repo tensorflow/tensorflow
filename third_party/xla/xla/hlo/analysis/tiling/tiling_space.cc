@@ -26,6 +26,7 @@ limitations under the License.
 #include <vector>
 
 #include "absl/algorithm/container.h"
+#include "absl/base/nullability.h"
 #include "absl/functional/function_ref.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
@@ -97,6 +98,43 @@ bool HasInstructionWithIndependentOutputs(const HloFusionAdaptor& fusion) {
                         [](const HloInstructionAdaptor& instr) {
                           return HasIndependentOutputs(instr.instruction());
                         });
+}
+
+absl::Status ValidateAnchor(const HloFusionAdaptor& fusion,
+                            absl::Span<const HloInstructionAdaptor> roots,
+                            bool has_independent_outputs,
+                            const HloInstruction* absl_nullable anchor) {
+  if (anchor == nullptr) {
+    return absl::OkStatus();
+  }
+  if (has_independent_outputs) {
+    return absl::InvalidArgumentError(
+        "Multi-root fusions with independent outputs cannot use a single "
+        "anchor; pass nullptr instead.");
+  }
+  if (anchor->opcode() == HloOpcode::kTuple) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "Anchor ", anchor->name(),
+        " cannot be a tuple instruction; pass the unwrapped tuple operand "
+        "(tuple->operand(i)) instead."));
+  }
+  // Check fusion roots before ContainsInstruction because HloSubgraphFusion
+  // can list a boundary instruction as a root without marking it as contained
+  // in the fusion.
+  const bool is_root =
+      absl::c_any_of(roots, [anchor](const HloInstructionAdaptor& root) {
+        return &root.instruction() == anchor;
+      });
+  if (is_root) {
+    return absl::OkStatus();
+  }
+  if (!fusion.ContainsInstruction(anchor)) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Anchor ", anchor->name(), " is not in the fusion."));
+  }
+  // TODO(b/599284276): Support internal anchor seeding.
+  return absl::UnimplementedError(absl::StrCat(
+      "Non-root anchor ", anchor->name(), " is not supported yet."));
 }
 
 bool IsTiledDimension(TilingSpace::DimensionSemantics type) {
@@ -800,7 +838,8 @@ absl::Status TilingSpace::InitializeDimensionsForSameShapeMultiOutputFusion(
 }
 
 absl::StatusOr<std::unique_ptr<TilingSpace>> TilingSpace::Create(
-    const HloFusionAdaptor& fusion, mlir::MLIRContext* ctx) {
+    const HloFusionAdaptor& fusion, mlir::MLIRContext* ctx,
+    const HloInstruction* absl_nullable anchor) {
   RegisterSymbolicExprStorage(ctx);
   auto tiling_space = std::make_unique<TilingSpace>();
   tiling_space->mlir_context_ = ctx;
@@ -824,7 +863,13 @@ absl::StatusOr<std::unique_ptr<TilingSpace>> TilingSpace::Create(
     }
   }
 
-  if (roots.size() == 1 || HasInstructionWithIndependentOutputs(fusion)) {
+  const bool has_independent_outputs =
+      roots.size() > 1 && HasInstructionWithIndependentOutputs(fusion);
+
+  ABSL_RETURN_IF_ERROR(
+      ValidateAnchor(fusion, roots, has_independent_outputs, anchor));
+
+  if (roots.size() == 1 || has_independent_outputs) {
     ABSL_RETURN_IF_ERROR(tiling_space->InitializeDimensions(roots));
   } else if (
       IsSameShapeMultiOutputFusion(roots, Shape::Equal().IgnoreElementType()) &&
