@@ -1214,6 +1214,7 @@ cc_library(
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
         "@cudnn_frontend_archive//:cudnn_frontend",
         "@local_config_cuda//cuda:cudnn_header",
         "@tsl//tsl/platform:tensor_float_32_utils",

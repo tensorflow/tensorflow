@@ -36,6 +36,7 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
+#include "absl/types/span.h"
 #include "third_party/cudnn_frontend/include/cudnn_frontend.h"
 #include "third_party/cudnn_frontend/include/cudnn_frontend/graph_interface.h"
 #include "third_party/cudnn_frontend/include/cudnn_frontend/graph_properties.h"
@@ -493,25 +494,25 @@ class ConvDimensionAdapter {
 
     ConvolutionDimensionNumbers dnums_for_layout =
         RestoreDimNumber(DynCast<HloConvolutionInstruction>(maybe_conv));
-
-    // make sure input/kernel/output has the same layout
-    TF_RET_CHECK(dnums_for_layout.input_batch_dimension() ==
-                     dnums_for_layout.kernel_output_feature_dimension() &&
-                 dnums_for_layout.kernel_output_feature_dimension() ==
-                     dnums_for_layout.output_batch_dimension());
-    TF_RET_CHECK(dnums_for_layout.input_feature_dimension() ==
-                     dnums_for_layout.kernel_input_feature_dimension() &&
-                 dnums_for_layout.kernel_input_feature_dimension() ==
-                     dnums_for_layout.output_feature_dimension());
-    for (auto i = 0; i < dnums_for_layout.input_spatial_dimensions_size();
-         ++i) {
-      TF_RET_CHECK(dnums_for_layout.input_spatial_dimensions(i) ==
-                       dnums_for_layout.kernel_spatial_dimensions(i) &&
-                   dnums_for_layout.kernel_spatial_dimensions(i) ==
-                       dnums_for_layout.output_spatial_dimensions(i));
+    ConvDimensionAdapter adapter{*maybe_conv, convolution_kind,
+                                 dnums_for_layout};
+    // A fusion parameter becomes one cuDNN tensor, so it must not be used with
+    // two different sets of dimension numbers.
+    for (int i : {0, 1}) {
+      if (adapter.OperandDimNumbers(i) == adapter.OutputDimNumbers()) {
+        continue;
+      }
+      const HloInstruction* operand = adapter.UnwrappedOperand(i);
+      if (operand->opcode() != HloOpcode::kParameter ||
+          operand->user_count() != 1 ||
+          // user_count() counts an instruction used for both operands once.
+          adapter.UnwrappedOperand(0) == adapter.UnwrappedOperand(1)) {
+        return absl::UnimplementedError(
+            "Convolution operand must be an unshared parameter when its "
+            "dimension numbers differ from the output's.");
+      }
     }
-    return ConvDimensionAdapter{*maybe_conv, convolution_kind,
-                                dnums_for_layout};
+    return adapter;
   }
 
   int64_t HloDimToCudnnDim(int64_t hlo_dim) const {
@@ -602,42 +603,82 @@ class ConvDimensionAdapter {
 
       return std::nullopt;
     }
+
+    const DimNumbers dnums = DimNumbersOf(hlo);
+
     // Placeholder FP32 data type here, it is not used.
     auto desc = se::dnn::TensorDescriptor::For(
         se::dnn::DataType::kFloat, hlo.shape().dimensions(),
         hlo.shape().layout().minor_to_major());
-    // Logical layout and physical layout should be the same after layout
-    // assignment.
     std::vector<int64_t> logical_dims = desc.dimensions();
     std::vector<int64_t> logical_strides = desc.GetLogicalStrides();
-    // We shouldn't need to know if this hlo is LHS, RHS or Output,
-    // they should have same layout after layout assignment. Use input dums
-    // here.
     CudnnTensorLayout result;
-    result.sizes.push_back(logical_dims[dums_.input_batch_dimension()]);
-    result.sizes.push_back(logical_dims[dums_.input_feature_dimension()]);
-    result.strides.push_back(logical_strides[dums_.input_batch_dimension()]);
-    result.strides.push_back(logical_strides[dums_.input_feature_dimension()]);
+    result.sizes.push_back(logical_dims[dnums.batch]);
+    result.sizes.push_back(logical_dims[dnums.feature]);
+    result.strides.push_back(logical_strides[dnums.batch]);
+    result.strides.push_back(logical_strides[dnums.feature]);
     // cuDNN frontend expects tensor rank to be at least 4 (2 spatial dims).
     // Prepend dummy spatial dimensions (e.g. H=1 for 1D convs) so 1D convs
     // are represented as (N, C, 1, W).
-    while (result.sizes.size() + dums_.input_spatial_dimensions_size() < 4) {
+    while (result.sizes.size() + dnums.spatial.size() < 4) {
       result.sizes.push_back(1);
       int64_t dummy_stride = 1;
-      if (dums_.input_spatial_dimensions_size() > 0) {
-        dummy_stride = logical_strides[dums_.input_spatial_dimensions(0)];
+      if (!dnums.spatial.empty()) {
+        dummy_stride = logical_strides[dnums.spatial[0]];
       }
       result.strides.push_back(dummy_stride);
     }
-    for (auto i = 0; i < dums_.input_spatial_dimensions_size(); ++i) {
-      result.sizes.push_back(logical_dims[dums_.input_spatial_dimensions(i)]);
-      result.strides.push_back(
-          logical_strides[dums_.input_spatial_dimensions(i)]);
+    for (int64_t spatial_dim : dnums.spatial) {
+      result.sizes.push_back(logical_dims[spatial_dim]);
+      result.strides.push_back(logical_strides[spatial_dim]);
     }
     return result;
   }
 
  private:
+  // For the kernel, batch is the output feature and feature the input feature.
+  struct DimNumbers {
+    int64_t batch;
+    int64_t feature;
+    absl::Span<const int64_t> spatial;
+    bool operator==(const DimNumbers&) const = default;
+  };
+
+  DimNumbers OperandDimNumbers(int i) const {
+    if (i == 0) {
+      return {dums_.input_batch_dimension(), dums_.input_feature_dimension(),
+              dums_.input_spatial_dimensions()};
+    }
+    return {dums_.kernel_output_feature_dimension(),
+            dums_.kernel_input_feature_dimension(),
+            dums_.kernel_spatial_dimensions()};
+  }
+
+  DimNumbers OutputDimNumbers() const {
+    return {dums_.output_batch_dimension(), dums_.output_feature_dimension(),
+            dums_.output_spatial_dimensions()};
+  }
+
+  const HloInstruction* UnwrappedOperand(int i) const {
+    const HloInstruction* operand = conv_.operand(i);
+    if (operand->opcode() == HloOpcode::kConvert &&
+        operand->user_count() == 1) {
+      return operand->operand(0);
+    }
+    return operand;
+  }
+
+  // The input and the kernel have their own dimension numbers; every other
+  // tensor has the shape of the convolution output.
+  DimNumbers DimNumbersOf(const HloInstruction& hlo) const {
+    for (int i : {0, 1}) {
+      if (&hlo == UnwrappedOperand(i)) {
+        return OperandDimNumbers(i);
+      }
+    }
+    return OutputDimNumbers();
+  }
+
   ConvolutionDimensionNumbers dums_;
 };
 
@@ -1028,8 +1069,6 @@ absl::StatusOr<se::gpu::CudnnGraph> HloFusionToCuDnnGraph(
   if (conv_adapter.has_value()) {
     for (const HloInstruction* parameter :
          computation.parameter_instructions()) {
-      // for now, we assume all parameters have same layout even if they are not
-      // inputs to conv, for example, bias add after conv.
       const std::optional<CudnnTensorLayout> dims =
           conv_adapter->DimensionsAndStrides(*parameter);
       VLOG(3) << "parameter: " << parameter->ToString() << "\n";
