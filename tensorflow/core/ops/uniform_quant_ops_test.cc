@@ -184,6 +184,52 @@ TEST(UniformQuantizedOpsTest,
 }
 
 TEST(UniformQuantizedOpsTest,
+     UniformQuantizedConvolutionShapeInferenceScaleRankCompatibility) {
+  ShapeInferenceTestOp op("UniformQuantizedConvolution");
+  TF_ASSERT_OK(NodeDefBuilder("test", "UniformQuantizedConvolution")
+                   .Input(FakeInput(DT_QINT8))
+                   .Input(FakeInput(DT_QINT8))
+                   .Input(FakeInput(DT_FLOAT))
+                   .Input(FakeInput(DT_INT32))
+                   .Input(FakeInput(DT_FLOAT))
+                   .Input(FakeInput(DT_INT32))
+                   .Input(FakeInput(DT_FLOAT))
+                   .Input(FakeInput(DT_INT32))
+                   .Attr("Tin", DT_QINT8)
+                   .Attr("Tout", DT_QINT32)
+                   .Attr("rhs_quantization_axis", 0)
+                   .Attr("output_quantization_axis", 1)
+                   .Attr("lhs_quantization_min_val", kInt8Min)
+                   .Attr("lhs_quantization_max_val", kInt8Max)
+                   .Attr("rhs_quantization_min_val", kInt8Min)
+                   .Attr("rhs_quantization_max_val", kInt8Max)
+                   .Attr("output_quantization_min_val", kInt32Min)
+                   .Attr("output_quantization_max_val", kInt32Max)
+                   .Attr("padding", "VALID")
+                   .Finalize(&op.node_def));
+
+  // Per-tensor rhs paired with per-channel output is rejected.
+  INFER_ERROR("Shapes must be equal rank", op,
+              "[2,3,40,50];[6,3,4,5];[];[];[];[];[6];[6]");
+  INFER_ERROR("Shapes must be equal rank", op,
+              "[2,3,40,50];[6,3,4,5];[];[];[];[];[?];[?]");
+  INFER_ERROR("Shapes must be equal rank", op,
+              "[2,3,40,50];[6,3,4,5];[];[];[];?;[6];[6]");
+  INFER_ERROR("Shapes must be equal rank", op,
+              "[2,3,40,50];[6,3,4,5];[];[];[];[];?;[6]");
+  INFER_ERROR("Shapes must be equal rank", op,
+              "[2,3,40,50];[6,3,4,5];[];[];?;[];[6];[6]");
+  INFER_ERROR("Dimension 0 in both shapes must be equal", op,
+              "[2,3,40,50];[6,3,4,5];[];[];[12];?;[6];[6]");
+
+  // Unknown-rank or unknown-dim scales remain compatible with per-channel
+  // output or per-channel rhs.
+  INFER_OK(op, "[2,3,40,50];[6,3,4,5];[];[];?;?;[6];[6]", "[2,6,37,46]");
+  INFER_OK(op, "[2,3,40,50];[6,3,4,5];[];[];[?];[?];[6];[6]", "[2,6,37,46]");
+  INFER_OK(op, "[2,3,40,50];[6,3,4,5];[];[];[6];[6];?;?", "[2,6,37,46]");
+}
+
+TEST(UniformQuantizedOpsTest,
      UniformQuantizedConvolutionHybridShapeInferencePerChannel) {
   ShapeInferenceTestOp op("UniformQuantizedConvolutionHybrid");
   TF_ASSERT_OK(NodeDefBuilder("test", "UniformQuantizedConvolutionHybrid")

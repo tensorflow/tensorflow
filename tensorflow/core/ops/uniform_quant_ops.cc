@@ -221,11 +221,20 @@ absl::Status ConvolutionShapeCommon(shape_inference::InferenceContext* context,
     TF_RETURN_IF_ERROR(ScalesZeroPointsShapeValid(context, output_feature,
                                                   params.output_scales,
                                                   params.output_zero_points));
+    // When output is per-channel (rank > 0), rhs must also be per-channel with
+    // matching shape. Merging ShapeHandles validates both rank and dimension
+    // compatibility without indexing into a rank-0 rhs shape.
     if (shape_inference::InferenceContext::Rank(params.output_scales) > 0) {
-      DimensionHandle scales_merged;
-      TF_RETURN_IF_ERROR(context->Merge(context->Dim(params.rhs_scales, 0),
-                                        context->Dim(params.output_scales, 0),
+      ShapeHandle scales_merged;
+      TF_RETURN_IF_ERROR(context->Merge(params.rhs_scales, params.output_scales,
                                         &scales_merged));
+    }
+    if (shape_inference::InferenceContext::Rank(params.output_zero_points) >
+        0) {
+      ShapeHandle zero_points_merged;
+      TF_RETURN_IF_ERROR(context->Merge(params.rhs_zero_points,
+                                        params.output_zero_points,
+                                        &zero_points_merged));
     }
   }
 
