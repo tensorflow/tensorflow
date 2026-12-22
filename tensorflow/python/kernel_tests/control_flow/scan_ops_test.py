@@ -359,15 +359,14 @@ class LowPrecisionScanAccumulationTest(test.TestCase, parameterized.TestCase):
 
   bfloat16 and float16 keep only ~8 / ~10 mantissa bits, so accumulating a long
   sequence directly in the 16-bit type rounds the running total at every step
-  and drifts far from the exact result. The CPU kernel now accumulates in
-  float32 and casts the result back, so on CPU the output must equal the
-  float32 accumulation reference for every axis / flag combination. See #115731.
+  and drifts far from the exact result. Both the CPU kernel (see #115731) and
+  the GPU kernel (see #118192) now accumulate in float32 and cast the result
+  back to the input dtype.
 
-  The equality only holds on CPU. The float32 upcast lives in the CPU branch of
-  ScanOp::Compute; the GPU kernel still accumulates in the 16-bit type (with a
-  hierarchical CUB block scan), so it is left untouched and produces a different
-  rounding. Pin the device to CPU so this assertion measures the code path under
-  test on every platform, including the GPU test target.
+  On CPU, the output matches sequential float32 accumulation bit-for-bit
+  (assertAllEqual). On GPU, the hierarchical CUB BlockScan runs in float32 with
+  a different tree reduction order than sequential CPU, so assertAllClose is
+  used with a tight tolerance covering float32 rounding at 16-bit boundaries.
   """
 
   @parameterized.parameters(
@@ -389,6 +388,25 @@ class LowPrecisionScanAccumulationTest(test.TestCase, parameterized.TestCase):
     exact = np.cumsum(x)
     relative_error = np.linalg.norm(got - exact) / np.linalg.norm(exact)
     self.assertLess(relative_error, 1e-2)
+
+  @parameterized.parameters(
+      (dtypes.bfloat16, 4e-3),
+      (dtypes.float16, 5e-4),
+  )
+  def testLowPrecisionAccuracyVsExactGpu(self, dtype, max_rel_err):
+    # Regression for #118192: on GPU the bfloat16/float16 CUB scan now
+    # accumulates in float32, matching CPU and XLA accuracy.
+    if not test_util.is_gpu_available():
+      self.skipTest("GPU not available")
+    rng = np.random.RandomState(0)
+    x = rng.randn(10000).astype(np.float64)
+    x_low = constant_op.constant(x, dtype=dtype)
+
+    with test_util.force_gpu():
+      got = self.evaluate(math_ops.cast(math_ops.cumsum(x_low), dtypes.float64))
+    exact = np.cumsum(x)
+    relative_error = np.linalg.norm(got - exact) / np.linalg.norm(exact)
+    self.assertLess(relative_error, max_rel_err)
 
   @parameterized.parameters(*[
       (op_name, dtype, axis, exclusive, reverse)
@@ -432,6 +450,103 @@ class LowPrecisionScanAccumulationTest(test.TestCase, parameterized.TestCase):
           dtype,
       )
     self.assertAllEqual(tf_out, expected)
+
+  @parameterized.parameters(*[
+      (op_name, dtype, axis, exclusive, reverse)
+      for op_name in ("cumsum", "cumprod", "cumulative_logsumexp")
+      for dtype in (dtypes.bfloat16, dtypes.float16)
+      for axis in (0, 1, -1)
+      for exclusive in (False, True)
+      for reverse in (False, True)
+  ])
+  def testLowPrecisionAccumulatesInFloat32Gpu(
+      self, op_name, dtype, axis, exclusive, reverse
+  ):
+    if not test_util.is_gpu_available():
+      self.skipTest("GPU not available")
+    op = getattr(math_ops, op_name)
+    rng = np.random.RandomState(0)
+    x = rng.randn(100, 50).astype(np.float32)
+    if op_name == "cumprod":
+      x = 1.0 + 0.05 * x
+    x_low = constant_op.constant(x, dtype=dtype)
+
+    with test_util.force_gpu():
+      tf_out = op(x_low, axis=axis, exclusive=exclusive, reverse=reverse)
+      self.assertEqual(tf_out.dtype, dtype)
+      expected = math_ops.cast(
+          op(
+              math_ops.cast(x_low, dtypes.float32),
+              axis=axis,
+              exclusive=exclusive,
+              reverse=reverse,
+          ),
+          dtype,
+      )
+    # Parallel CUB BlockScan in float32 can differ from sequential float32 by
+    # ~1 ULP of the 16-bit output type at rounding boundaries.
+    tol = 1e-2 if dtype == dtypes.bfloat16 else 2e-3
+    self.assertAllClose(
+        math_ops.cast(tf_out, dtypes.float32),
+        math_ops.cast(expected, dtypes.float32),
+        rtol=tol,
+        atol=tol,
+    )
+
+  def testSmallIncrementNoSaturationGpu(self):
+    if not test_util.is_gpu_available():
+      self.skipTest("GPU not available")
+    x = constant_op.constant([0.001] * 50000, dtype=dtypes.bfloat16)
+    with test_util.force_gpu():
+      got = self.evaluate(math_ops.cast(math_ops.cumsum(x), dtypes.float32))
+      expected = self.evaluate(
+          math_ops.cumsum(math_ops.cast(x, dtypes.float32))
+      )
+    self.assertAllClose(got[-1], expected[-1], rtol=1e-2, atol=1e-2)
+
+  def testBf16CumprodMatchesFloat32Gpu(self):
+    if not test_util.is_gpu_available():
+      self.skipTest("GPU not available")
+    rng = np.random.RandomState(0)
+    x = (1.0 + 0.05 * rng.randn(200)).astype(np.float32)
+    x_bf16 = constant_op.constant(x, dtype=dtypes.bfloat16)
+    with test_util.force_gpu():
+      got = self.evaluate(
+          math_ops.cast(math_ops.cumprod(x_bf16), dtypes.float64)
+      )
+      exact = np.cumprod(
+          self.evaluate(math_ops.cast(x_bf16, dtypes.float64))
+      )
+    relative_error = np.linalg.norm(got - exact) / np.linalg.norm(exact)
+    self.assertLess(relative_error, 1e-2)
+
+  @parameterized.parameters(
+      (dtypes.bfloat16,),
+      (dtypes.float16,),
+  )
+  def testCumulativeLogSumExpSpecialValuesGpu(self, dtype):
+    if not test_util.is_gpu_available():
+      self.skipTest("GPU not available")
+    x = constant_op.constant(
+        [-np.inf, -np.inf, 0.0, 0.0, 0.0, -np.inf], dtype=dtype
+    )
+    with test_util.force_gpu():
+      got_inc = self.evaluate(
+          math_ops.cast(
+              math_ops.cumulative_logsumexp(x, exclusive=False), dtypes.float32
+          )
+      )
+      got_exc = self.evaluate(
+          math_ops.cast(
+              math_ops.cumulative_logsumexp(x, exclusive=True), dtypes.float32
+          )
+      )
+    self.assertFalse(np.any(np.isnan(got_inc)))
+    self.assertFalse(np.any(np.isnan(got_exc)))
+    self.assertEqual(got_exc[0], -np.inf)
+    self.assertEqual(got_exc[1], -np.inf)
+    self.assertEqual(got_exc[2], -np.inf)
+    self.assertAllClose(got_exc[3:], [0.0, np.log(2.0), np.log(3.0)], atol=1e-2)
 
 
 if __name__ == "__main__":
