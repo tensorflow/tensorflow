@@ -288,6 +288,24 @@ func.func @signed_clamp_of_floordiv(%arg0: index, %arg1: index) -> index {
 // CHECK-LABEL: @signed_clamp_of_floordiv
 // CHECK-NOT:   xla.apply_indexing
 // CHECK-NOT:   affine.apply
+// CHECK-NOT:   arith.floordivsi
+// CHECK:       arith.divui
+// CHECK:       %[[MAX:.*]] = arith.maxsi
+// CHECK:       %[[MIN:.*]] = arith.minui %[[MAX]]
+// CHECK-NEXT:  return %[[MIN]]
+
+// -----
+
+func.func @signed_clamp_of_unsimplifiable_floordiv(%arg0: index, %arg1: index) -> index {
+  %0 = xla.apply_indexing
+    #xla.indexing_map<
+      "(d0, d1) -> (min(max((-d1 - d0 * 5 + 35) floordiv 3, 0), 8)),"
+      "domain: d0 in [0, 7], d1 in [0, 10]">(%arg0, %arg1)
+  return %0 : index
+}
+// CHECK-LABEL: @signed_clamp_of_unsimplifiable_floordiv
+// CHECK-NOT:   xla.apply_indexing
+// CHECK-NOT:   affine.apply
 // CHECK:       %[[DIV:.*]] = arith.floordivsi
 // CHECK:       %[[MAX:.*]] = arith.maxsi %[[DIV]]
 // CHECK:       %[[MIN:.*]] = arith.minui %[[MAX]]

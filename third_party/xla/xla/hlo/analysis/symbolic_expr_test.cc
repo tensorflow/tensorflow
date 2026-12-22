@@ -392,6 +392,15 @@ TEST_F(SymbolicExprTest, Canonicalization_MinMax) {
   EXPECT_EQ((v0.min(v0 - 1)).Canonicalize().ToString(), "v0 - 1");
   EXPECT_EQ((v0.min(v1) + v0.min(v1)).Canonicalize().ToString(),
             "min(v0, v1) * 2");
+
+  constexpr int64_t kMin = std::numeric_limits<int64_t>::min();
+  constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+  EXPECT_EQ(((v0 - 2).min(v0 + kMax)).Canonicalize(), (v0 - 2).Canonicalize());
+  EXPECT_EQ(((v0 - 2).max(v0 + kMax)).Canonicalize(),
+            (v0 + kMax).Canonicalize());
+  EXPECT_EQ(((v0 + kMin).min(v0 + 1)).Canonicalize(),
+            (v0 + kMin).Canonicalize());
+  EXPECT_EQ(((v0 + kMin).max(v0 + 1)).Canonicalize(), (v0 + 1).Canonicalize());
 }
 
 TEST_F(SymbolicExprTest, Canonicalization_DivMod) {
@@ -667,6 +676,70 @@ TEST_F(SymbolicExprTest, SharedDagTraversalsAreLinearInUniqueNodes) {
   }
   EXPECT_TRUE(even_dag.IsMultipleOf(6));
   EXPECT_FALSE(even_dag.IsMultipleOf(5));
+}
+
+TEST_F(SymbolicExprTest, CanonicalizeProductOfSymbolicSumsStaysFactored) {
+  // Mirrors symbolic reshape expand-then-collapse tile sizes: product of R
+  // three-term symbolic sums would expand into 3^R monomials if distributed.
+  constexpr int kRank = 24;
+  SymbolicExpr prod = CreateSymbolicConstant(1, &ctx);
+  std::vector<int64_t> values(2 * kRank);
+  int64_t expected = 1;
+  for (int i = 0; i < kRank; ++i) {
+    SymbolicExpr u = CreateSymbolicVariable(2 * i, &ctx);
+    SymbolicExpr o = CreateSymbolicVariable(2 * i + 1, &ctx);
+    prod = prod * (u - o + 1);
+    values[2 * i] = i + 3;
+    values[2 * i + 1] = i + 1;
+    expected *= 3;
+  }
+
+  SymbolicExpr canonical = prod.Canonicalize();
+  EXPECT_EQ(canonical, canonical.Canonicalize());
+  EXPECT_EQ(canonical.Evaluate(values), expected);
+
+  int64_t unique_nodes = 0;
+  canonical.Walk([&](SymbolicExpr) { ++unique_nodes; });
+  EXPECT_LT(unique_nodes, 10 * kRank);
+}
+
+TEST_F(SymbolicExprTest, SharedDagCanonicalizationIsLinearInUniqueNodes) {
+  SymbolicExpr add_dag = v0;
+  for (int i = 0; i < 50; ++i) {
+    add_dag = add_dag + add_dag;
+  }
+  EXPECT_EQ(add_dag.Canonicalize(), v0 * (int64_t{1} << 50));
+
+  // Depth-40 min/max chain exercises O(1) constant-diff canonicalization.
+  SymbolicExpr mm = v0;
+  for (int i = 1; i <= 40; ++i) {
+    mm = (mm - 1).min(100 + i * 8).max(0);
+  }
+  SymbolicExpr mm_canon = mm.Canonicalize();
+  EXPECT_EQ(mm_canon, mm_canon.Canonicalize());
+  EXPECT_EQ(mm_canon.Evaluate({50}), 10);
+}
+
+TEST_F(SymbolicExprTest, HighRankMixedRadixCanonicalizationAndNegation) {
+  constexpr int kRank = 48;
+  SymbolicExpr sum = CreateSymbolicConstant(0, &ctx);
+  SymbolicExpr neg_sum = CreateSymbolicConstant(0, &ctx);
+  SymbolicExpr rem = v0;
+  for (int i = 0; i < kRank; ++i) {
+    int64_t stride = int64_t{1} << (kRank - 1 - i);
+    sum = sum + (rem / stride) * stride;
+    neg_sum = neg_sum + (rem / stride) * -stride;
+    rem = rem % stride;
+  }
+  EXPECT_EQ(sum.Canonicalize(), v0);
+  EXPECT_EQ((-sum).Canonicalize(), v0 * -1);
+  // Keep `sum * -1` and `sum * -2` uncanonicalized inside an outer `kAdd` so
+  // `CollectAdditiveDagTerms` propagates negative weights and
+  // `CanonicalizeWeightedTerms` collapses negative-coefficient `div`/`mod`
+  // pairs directly (unlike `-sum`, which canonicalizes `sum` first).
+  EXPECT_EQ((sum * -1 + v1).Canonicalize(), (v0 * -1 + v1).Canonicalize());
+  EXPECT_EQ((sum * -2 + v1).Canonicalize(), (v0 * -2 + v1).Canonicalize());
+  EXPECT_EQ(neg_sum.Canonicalize(), v0 * -1);
 }
 
 }  // namespace

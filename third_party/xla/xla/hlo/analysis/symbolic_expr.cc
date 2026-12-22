@@ -16,8 +16,10 @@ limitations under the License.
 #include "xla/hlo/analysis/symbolic_expr.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <cmath>
+#include <compare>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -46,11 +48,91 @@ limitations under the License.
 #include "xla/hlo/analysis/symbolic_map_serialization.h"
 
 namespace xla {
+
+class SymbolicExprStorage : public mlir::StorageUniquer::BaseStorage {
+ public:
+  using KeyTy =
+      std::tuple<SymbolicExprType, int64_t, SymbolicExpr, SymbolicExpr>;
+
+  static SymbolicExprStorage* construct(
+      mlir::StorageUniquer::StorageAllocator& allocator, const KeyTy& key) {
+    SymbolicExprStorage* storage = allocator.allocate<SymbolicExprStorage>();
+    SymbolicExprType type = std::get<0>(key);
+    if (type == SymbolicExprType::kConstant ||
+        type == SymbolicExprType::kVariable) {
+      return new (storage) SymbolicExprStorage(type, std::get<1>(key));
+    }
+    return new (storage)
+        SymbolicExprStorage(type, std::get<2>(key), std::get<3>(key));
+  }
+
+  bool operator==(const KeyTy& key) const {
+    SymbolicExprType key_type = std::get<0>(key);
+    if (type_ != key_type) {
+      return false;
+    }
+
+    // Based on the type, compare the relevant fields.
+    if (key_type == SymbolicExprType::kConstant ||
+        key_type == SymbolicExprType::kVariable) {
+      return value_ == std::get<1>(key);
+    }
+    return lhs_ == std::get<2>(key) && rhs_ == std::get<3>(key);
+  }
+
+  bool IsCanonical() const {
+    return is_canonical_.load(std::memory_order_relaxed);
+  }
+  void MarkCanonical() const {
+    is_canonical_.store(true, std::memory_order_relaxed);
+  }
+
+ protected:
+  friend class SymbolicExpr;
+  friend SymbolicExpr GetOrCreateSymbolicExpr(SymbolicExprType type,
+                                              int64_t value, SymbolicExpr lhs,
+                                              SymbolicExpr rhs,
+                                              mlir::MLIRContext* mlir_context);
+
+  SymbolicExprType type_;
+  // Packed into alignment padding after `type_`; safe across concurrent readers
+  // because canonicalization is deterministic and storage is immutable.
+  mutable std::atomic<bool> is_canonical_{false};
+  int64_t value_ = 0;
+  SymbolicExpr lhs_;
+  SymbolicExpr rhs_;
+  mlir::MLIRContext* mlir_context_ = nullptr;
+
+ private:
+  SymbolicExprStorage(SymbolicExprType type, int64_t value)
+      : type_(type), is_canonical_(true), value_(value) {}
+  SymbolicExprStorage(SymbolicExprType type, SymbolicExpr lhs, SymbolicExpr rhs)
+      : type_(type), is_canonical_(false), lhs_(lhs), rhs_(rhs) {}
+};
+
 namespace {
 
-using ExprCache = llvm::SmallDenseMap<SymbolicExpr, SymbolicExpr, 16>;
+using CanonicalizeCache = SymbolicExpr::CanonicalizeCache;
+using DivisorCache = llvm::SmallDenseMap<SymbolicExpr, uint64_t, 16>;
 
+SymbolicExpr CanonicalizeImpl(SymbolicExpr expr, CanonicalizeCache& cache);
+SymbolicExpr CanonicalizeFloorDiv(SymbolicExpr lhs, SymbolicExpr rhs,
+                                  CanonicalizeCache& cache);
+SymbolicExpr CanonicalizeCeilDiv(SymbolicExpr lhs, SymbolicExpr rhs,
+                                 CanonicalizeCache& cache);
+SymbolicExpr CanonicalizeMod(SymbolicExpr lhs, SymbolicExpr rhs,
+                             CanonicalizeCache& cache);
+uint64_t GetLargestKnownDivisorImpl(SymbolicExpr expr, DivisorCache& cache);
 uint64_t GetLargestKnownDivisor(SymbolicExpr expr);
+
+inline bool IsCanonical(SymbolicExpr expr) {
+  return expr.GetImpl()->IsCanonical();
+}
+
+inline SymbolicExpr MarkCanonical(SymbolicExpr expr) {
+  expr.GetImpl()->MarkCanonical();
+  return expr;
+}
 
 int64_t EvaluateBinaryOp(SymbolicExprType type, int64_t lhs_value,
                          int64_t rhs_value) {
@@ -171,7 +253,7 @@ std::optional<int64_t> SafeEvaluateImpl(
 
 template <typename LookupFn>
 SymbolicExpr ReplaceImpl(SymbolicExpr current, const LookupFn& lookup,
-                         ExprCache& cache) {
+                         SymbolicExpr::ReplaceCache& cache) {
   if (std::optional<SymbolicExpr> direct = lookup(current)) {
     return *direct;
   }
@@ -261,28 +343,312 @@ uint64_t SafeAbs(int64_t n) {
 
 // Returns {BASE, COEFF}, where expr is equivalent to BASE * COEFF.
 std::pair<SymbolicExpr, int64_t> GetBaseAndCoeff(SymbolicExpr expr) {
-  if (expr.GetType() == SymbolicExprType::kMul) {
-    SymbolicExpr lhs = expr.GetLHS();
-    SymbolicExpr rhs = expr.GetRHS();
-
-    if (rhs.GetType() == SymbolicExprType::kConstant) {
-      auto [base, coeff] = GetBaseAndCoeff(lhs);
-      return {base, coeff * rhs.GetValue()};
-    }
+  int64_t coeff = 1;
+  while (expr.GetType() == SymbolicExprType::kMul &&
+         expr.GetRHS().GetType() == SymbolicExprType::kConstant) {
+    coeff *= expr.GetRHS().GetValue();
+    expr = expr.GetLHS();
   }
-  return {expr, 1};
+  return {expr, coeff};
 }
 
-// Helper function to recursively extract terms from an Add expression.
-void ExtractTerms(SymbolicExpr expr,
-                  llvm::SmallVector<std::pair<SymbolicExpr, int64_t>>& terms) {
-  if (expr.GetType() == SymbolicExprType::kAdd) {
-    ExtractTerms(expr.GetLHS(), terms);
-    ExtractTerms(expr.GetRHS(), terms);
-  } else {
-    auto [base, coeff] = GetBaseAndCoeff(expr);
-    terms.push_back({base, coeff});
+// Extracts summands from an already-canonical expression iteratively.
+void ExtractCanonicalTerms(
+    SymbolicExpr expr,
+    llvm::SmallVectorImpl<std::pair<SymbolicExpr, int64_t>>& terms) {
+  llvm::SmallVector<SymbolicExpr, 16> stack = {expr};
+  while (!stack.empty()) {
+    SymbolicExpr cur = stack.pop_back_val();
+    if (cur.GetType() == SymbolicExprType::kAdd) {
+      stack.push_back(cur.GetRHS());
+      stack.push_back(cur.GetLHS());
+    } else {
+      terms.push_back(GetBaseAndCoeff(cur));
+    }
   }
+}
+
+// Extracts flat summand expressions from a canonical sum in sorted order.
+void ExtractCanonicalSummands(SymbolicExpr expr,
+                              llvm::SmallVectorImpl<SymbolicExpr>& summands) {
+  size_t start = summands.size();
+  while (expr.GetType() == SymbolicExprType::kAdd) {
+    summands.push_back(expr.GetRHS());
+    expr = expr.GetLHS();
+  }
+  summands.push_back(expr);
+  std::reverse(summands.begin() + start, summands.end());
+}
+
+// Scales a canonical non-constant, non-kAdd, non-(X * C) expression by `coeff`.
+SymbolicExpr ScaleCanonicalAtom(SymbolicExpr base, int64_t coeff,
+                                mlir::MLIRContext* ctx) {
+  if (coeff == 0) {
+    return CreateSymbolicConstant(0, ctx);
+  }
+  if (coeff == 1) {
+    return base;
+  }
+  return MarkCanonical(CreateSymbolicBinaryOp(
+      SymbolicExprType::kMul, base, CreateSymbolicConstant(coeff, ctx), ctx));
+}
+
+// Assembles a left-deep kAdd from already-sorted, distinct, non-zero canonical
+// summands (with no remaining combinable div/mod pairs), marking each prefix
+// canonical.
+SymbolicExpr BuildSortedCanonicalSum(absl::Span<const SymbolicExpr> sorted,
+                                     mlir::MLIRContext* ctx) {
+  if (sorted.empty()) {
+    return CreateSymbolicConstant(0, ctx);
+  }
+  SymbolicExpr result = sorted[0];
+  for (size_t i = 1; i < sorted.size(); ++i) {
+    result = MarkCanonical(
+        CreateSymbolicBinaryOp(SymbolicExprType::kAdd, result, sorted[i], ctx));
+  }
+  return result;
+}
+
+SymbolicExpr SortAndBuildCanonicalSum(
+    llvm::SmallVectorImpl<SymbolicExpr>& exprs, mlir::MLIRContext* ctx) {
+  if (exprs.empty()) {
+    return CreateSymbolicConstant(0, ctx);
+  }
+  absl::c_sort(exprs);
+  return BuildSortedCanonicalSum(exprs, ctx);
+}
+
+// Collects unique non-kAdd leaves and their net integer weights from an
+// additive DAG in O(V_add) time, folding shared kAdd and (kAdd * C) nodes
+// without unfolding diamonds.
+void CollectAdditiveDagTerms(
+    SymbolicExpr root,
+    llvm::SmallVectorImpl<std::pair<SymbolicExpr, int64_t>>& out_terms) {
+  auto is_additive = [](SymbolicExpr e) {
+    return e.GetType() == SymbolicExprType::kAdd ||
+           (e.GetType() == SymbolicExprType::kMul &&
+            e.GetRHS().GetType() == SymbolicExprType::kConstant &&
+            e.GetLHS().GetType() == SymbolicExprType::kAdd);
+  };
+
+  llvm::SmallVector<std::pair<SymbolicExpr, bool>, 32> stack;
+  llvm::DenseSet<SymbolicExpr> visited;
+  llvm::SmallVector<SymbolicExpr, 32> postorder;
+  stack.push_back({root, false});
+  while (!stack.empty()) {
+    auto [node, expanded] = stack.pop_back_val();
+    if (expanded) {
+      postorder.push_back(node);
+      continue;
+    }
+    if (!visited.insert(node).second) {
+      continue;
+    }
+    stack.push_back({node, true});
+    if (node.GetType() == SymbolicExprType::kAdd) {
+      if (is_additive(node.GetRHS())) {
+        stack.push_back({node.GetRHS(), false});
+      }
+      if (is_additive(node.GetLHS())) {
+        stack.push_back({node.GetLHS(), false});
+      }
+    } else {
+      stack.push_back({node.GetLHS(), false});
+    }
+  }
+
+  llvm::DenseMap<SymbolicExpr, int64_t> node_weights;
+  node_weights[root] = 1;
+  llvm::DenseMap<SymbolicExpr, int64_t> leaf_weights;
+  llvm::SmallVector<SymbolicExpr, 32> leaf_order;
+
+  auto propagate = [&](SymbolicExpr child, int64_t delta) {
+    if (delta == 0) {
+      return;
+    }
+    if (is_additive(child)) {
+      node_weights[child] += delta;
+      return;
+    }
+    auto [base, coeff] = GetBaseAndCoeff(child);
+    auto [it, inserted] = leaf_weights.try_emplace(base, 0);
+    if (inserted) {
+      leaf_order.push_back(base);
+    }
+    it->second += delta * coeff;
+  };
+
+  for (auto it = postorder.rbegin(); it != postorder.rend(); ++it) {
+    SymbolicExpr node = *it;
+    int64_t w = node_weights.lookup(node);
+    if (w == 0) {
+      continue;
+    }
+    if (node.GetType() == SymbolicExprType::kAdd) {
+      propagate(node.GetLHS(), w);
+      propagate(node.GetRHS(), w);
+    } else {
+      propagate(node.GetLHS(), w * node.GetRHS().GetValue());
+    }
+  }
+
+  out_terms.reserve(out_terms.size() + leaf_order.size());
+  for (SymbolicExpr base : leaf_order) {
+    int64_t w = leaf_weights.lookup(base);
+    if (w != 0) {
+      out_terms.push_back({base, w});
+    }
+  }
+}
+
+// Canonicalizes a list of (canonical_expr, coeff) terms into a canonical sum,
+// collapsing all `(X floordiv C) * (C * Y) + (X mod C) * Y => X * Y` chains
+// in place via a hash-indexed worklist in O(M log M) time.
+SymbolicExpr CanonicalizeWeightedTerms(
+    absl::Span<const std::pair<SymbolicExpr, int64_t>> weighted_terms,
+    mlir::MLIRContext* ctx, CanonicalizeCache& cache) {
+  llvm::DenseMap<SymbolicExpr, int64_t> term_map;
+  llvm::SmallVector<SymbolicExpr, 16> base_order;
+  int64_t const_val = 0;
+
+  auto add_atom = [&](SymbolicExpr base, int64_t delta) {
+    if (delta == 0) {
+      return;
+    }
+    if (base.GetType() == SymbolicExprType::kConstant) {
+      const_val += base.GetValue() * delta;
+      return;
+    }
+    auto [it, inserted] = term_map.try_emplace(base, 0);
+    if (inserted) {
+      base_order.push_back(base);
+    }
+    it->second += delta;
+  };
+
+  llvm::SmallVector<std::pair<SymbolicExpr, int64_t>, 16> sub_terms;
+  auto add_canonical_expr = [&](SymbolicExpr canonical_expr, int64_t weight) {
+    if (weight == 0) {
+      return;
+    }
+    sub_terms.clear();
+    ExtractCanonicalTerms(canonical_expr, sub_terms);
+    for (const auto& [sub_base, sub_coeff] : sub_terms) {
+      add_atom(sub_base, sub_coeff * weight);
+    }
+  };
+
+  for (const auto& [expr, weight] : weighted_terms) {
+    add_canonical_expr(expr, weight);
+  }
+
+  // Collapse `(X floordiv C) * (C * Y) + (X mod C) * Y => X * Y` to fixpoint.
+  llvm::DenseMap<SymbolicExpr, SymbolicExpr> div_to_mod;
+  llvm::DenseMap<SymbolicExpr, llvm::SmallVector<SymbolicExpr, 1>> mod_to_divs;
+  llvm::SmallVector<SymbolicExpr, 16> worklist;
+
+  auto maybe_register_div = [&](SymbolicExpr base) {
+    if (base.GetType() != SymbolicExprType::kFloorDiv ||
+        base.GetRHS().GetType() != SymbolicExprType::kConstant) {
+      return;
+    }
+    int64_t c = base.GetRHS().GetValue();
+    if (c <= 0) {
+      return;
+    }
+    auto [it, inserted] = div_to_mod.try_emplace(base);
+    if (!inserted) {
+      return;
+    }
+    // Note: `CanonicalizeMod` may grow caches, not `div_to_mod`.
+    SymbolicExpr mod_expr =
+        MarkCanonical(CanonicalizeMod(base.GetLHS(), base.GetRHS(), cache));
+    if (mod_expr.GetType() == SymbolicExprType::kConstant) {
+      return;
+    }
+    it->second = mod_expr;
+    mod_to_divs[mod_expr].push_back(base);
+    worklist.push_back(base);
+  };
+
+  for (SymbolicExpr base : base_order) {
+    if (term_map.lookup(base) != 0) {
+      maybe_register_div(base);
+    }
+  }
+
+  for (size_t head = 0; head < worklist.size(); ++head) {
+    SymbolicExpr div_base = worklist[head];
+    auto div_it = term_map.find(div_base);
+    if (div_it == term_map.end() || div_it->second == 0) {
+      continue;
+    }
+    int64_t c = div_base.GetRHS().GetValue();
+    if (div_it->second % c != 0) {
+      continue;
+    }
+    int64_t y = div_it->second / c;
+    SymbolicExpr mod_expr = div_to_mod.lookup(div_base);
+    if (!mod_expr) {
+      continue;
+    }
+    auto mod_it = term_map.find(mod_expr);
+    if (mod_it == term_map.end() || mod_it->second != y) {
+      continue;
+    }
+
+    // Consume both terms and insert the collapsed `X * Y` terms directly.
+    div_it->second = 0;
+    mod_it->second = 0;
+    sub_terms.clear();
+    ExtractCanonicalTerms(div_base.GetLHS(), sub_terms);
+    for (const auto& [sub_base, sub_coeff] : sub_terms) {
+      add_atom(sub_base, sub_coeff * y);
+      if (sub_base.GetType() != SymbolicExprType::kConstant) {
+        if (auto div_entry = div_to_mod.find(sub_base);
+            div_entry != div_to_mod.end()) {
+          if (div_entry->second) {
+            worklist.push_back(sub_base);
+          }
+        } else {
+          maybe_register_div(sub_base);
+        }
+        if (auto waiters = mod_to_divs.find(sub_base);
+            waiters != mod_to_divs.end()) {
+          worklist.append(waiters->second.begin(), waiters->second.end());
+        }
+      }
+    }
+  }
+
+  llvm::SmallVector<SymbolicExpr, 16> exprs;
+  exprs.reserve(base_order.size() + 1);
+  for (SymbolicExpr base : base_order) {
+    int64_t coeff = term_map.lookup(base);
+    if (coeff != 0) {
+      exprs.push_back(ScaleCanonicalAtom(base, coeff, ctx));
+    }
+  }
+  if (const_val != 0) {
+    exprs.push_back(CreateSymbolicConstant(const_val, ctx));
+  }
+  return SortAndBuildCanonicalSum(exprs, ctx);
+}
+
+SymbolicExpr CanonicalizeAddExpr(SymbolicExpr expr, CanonicalizeCache& cache) {
+  mlir::MLIRContext* ctx = expr.GetContext();
+  llvm::SmallVector<std::pair<SymbolicExpr, int64_t>, 16> raw_terms;
+  CollectAdditiveDagTerms(expr, raw_terms);
+  for (auto& [base, coeff] : raw_terms) {
+    base = CanonicalizeImpl(base, cache);
+  }
+  return CanonicalizeWeightedTerms(raw_terms, ctx, cache);
+}
+
+SymbolicExpr CanonicalizeAdd(SymbolicExpr lhs, SymbolicExpr rhs,
+                             CanonicalizeCache& cache) {
+  std::pair<SymbolicExpr, int64_t> pair[2] = {{lhs, 1}, {rhs, 1}};
+  return CanonicalizeWeightedTerms(pair, lhs.GetContext(), cache);
 }
 
 // Helper to simplify multiplication when the RHS is a constant.
@@ -310,502 +676,434 @@ SymbolicExpr TrySimplifyMulByConstantRHS(SymbolicExpr lhs, SymbolicExpr rhs) {
   return SymbolicExpr();
 }
 
-class SymbolicExprCanonicalizer {
- public:
-  SymbolicExpr Canonicalize(SymbolicExpr expr) {
-    if (!expr || !expr.IsBinaryOp()) {
-      return expr;
-    }
-    if (auto it = cache_.find(expr); it != cache_.end()) {
-      return it->second;
-    }
+// Multiplies canonical `lhs` and `rhs`. Distribution over `kAdd` is restricted
+// to constant multipliers (keeping linear combinations flat without expanding
+// products of symbolic sums into exponentially many monomials).
+SymbolicExpr CanonicalizeMul(SymbolicExpr lhs, SymbolicExpr rhs) {
+  mlir::MLIRContext* ctx = lhs.GetContext();
 
-    SymbolicExprType type = expr.GetType();
-    SymbolicExpr lhs = Canonicalize(expr.GetLHS());
-    SymbolicExpr rhs = Canonicalize(expr.GetRHS());
-
-    // If both sides are constants, we can evaluate the expression.
-    if (lhs.GetType() == SymbolicExprType::kConstant &&
-        rhs.GetType() == SymbolicExprType::kConstant) {
-      SymbolicExpr result = CreateSymbolicConstant(
-          EvaluateBinaryOp(type, lhs.GetValue(), rhs.GetValue()),
-          expr.GetContext());
-      cache_[expr] = result;
-      return result;
+  if (rhs.GetType() == SymbolicExprType::kConstant) {
+    int64_t rhs_val = rhs.GetValue();
+    if (rhs_val == 0) {
+      return rhs;
     }
-
-    // Assure constants are on the RHS for commutative operations.
-    switch (type) {
-      case SymbolicExprType::kAdd:
-      case SymbolicExprType::kMul:
-      case SymbolicExprType::kMin:
-      case SymbolicExprType::kMax:
-        if (rhs < lhs) {
-          std::swap(lhs, rhs);
+    if (rhs_val == 1) {
+      return lhs;
+    }
+    if (lhs.GetType() == SymbolicExprType::kMul &&
+        lhs.GetRHS().GetType() == SymbolicExprType::kConstant) {
+      return ScaleCanonicalAtom(lhs.GetLHS(), lhs.GetRHS().GetValue() * rhs_val,
+                                ctx);
+    }
+    if (lhs.GetType() == SymbolicExprType::kAdd) {
+      // Scale all canonical terms of `lhs` in a single pass.
+      llvm::SmallVector<std::pair<SymbolicExpr, int64_t>, 16> terms;
+      ExtractCanonicalTerms(lhs, terms);
+      llvm::SmallVector<SymbolicExpr, 16> scaled_exprs;
+      scaled_exprs.reserve(terms.size());
+      for (const auto& [base, coeff] : terms) {
+        if (base.GetType() == SymbolicExprType::kConstant) {
+          int64_t val = base.GetValue() * coeff * rhs_val;
+          if (val != 0) {
+            scaled_exprs.push_back(CreateSymbolicConstant(val, ctx));
+          }
+        } else {
+          int64_t prod = coeff * rhs_val;
+          if (prod != 0) {
+            scaled_exprs.push_back(ScaleCanonicalAtom(base, prod, ctx));
+          }
         }
-        break;
-      default:
-        break;
+      }
+      return SortAndBuildCanonicalSum(scaled_exprs, ctx);
+    }
+    return ScaleCanonicalAtom(lhs, rhs_val, ctx);
+  }
+
+  // Neither operand is a constant: flatten associative kMul factors, sort
+  // non-constant factors, and pull any combined constant to the right.
+  llvm::SmallVector<SymbolicExpr, 8> factors;
+  int64_t const_coeff = 1;
+  auto collect_factors = [&](SymbolicExpr root) {
+    llvm::SmallVector<SymbolicExpr, 8> stack = {root};
+    while (!stack.empty()) {
+      SymbolicExpr cur = stack.pop_back_val();
+      if (cur.GetType() == SymbolicExprType::kMul) {
+        stack.push_back(cur.GetRHS());
+        stack.push_back(cur.GetLHS());
+      } else if (cur.GetType() == SymbolicExprType::kConstant) {
+        const_coeff *= cur.GetValue();
+      } else {
+        factors.push_back(cur);
+      }
+    }
+  };
+  collect_factors(lhs);
+  collect_factors(rhs);
+  if (const_coeff == 0) {
+    return CreateSymbolicConstant(0, ctx);
+  }
+  absl::c_sort(factors);
+  SymbolicExpr prod = factors[0];
+  for (size_t i = 1; i < factors.size(); ++i) {
+    prod = MarkCanonical(
+        CreateSymbolicBinaryOp(SymbolicExprType::kMul, prod, factors[i], ctx));
+  }
+  if (const_coeff != 1) {
+    prod = MarkCanonical(
+        CreateSymbolicBinaryOp(SymbolicExprType::kMul, prod,
+                               CreateSymbolicConstant(const_coeff, ctx), ctx));
+  }
+  return prod;
+}
+
+// Compares the constant offsets of canonical `lhs` and `rhs` in O(1) when they
+// share the same non-constant base (and returns `std::nullopt` otherwise).
+// Because every canonical sum places its unique non-zero constant on the
+// outermost RHS, stripping that constant exposes the unique canonical
+// non-constant part directly without constructing `lhs - rhs` or overflowing
+// when `lhs_c` and `rhs_c` span more than `INT64_MAX`.
+std::optional<std::strong_ordering> CompareConstOffsets(SymbolicExpr lhs,
+                                                        SymbolicExpr rhs) {
+  auto split_const = [](SymbolicExpr e) -> std::pair<SymbolicExpr, int64_t> {
+    if (e.GetType() == SymbolicExprType::kConstant) {
+      return {SymbolicExpr(), e.GetValue()};
+    }
+    if (e.GetType() == SymbolicExprType::kAdd &&
+        e.GetRHS().GetType() == SymbolicExprType::kConstant) {
+      return {e.GetLHS(), e.GetRHS().GetValue()};
+    }
+    return {e, 0};
+  };
+  auto [lhs_base, lhs_c] = split_const(lhs);
+  auto [rhs_base, rhs_c] = split_const(rhs);
+  if (lhs_base != rhs_base) {
+    return std::nullopt;
+  }
+  return lhs_c <=> rhs_c;
+}
+
+SymbolicExpr CanonicalizeMin(SymbolicExpr lhs, SymbolicExpr rhs) {
+  mlir::MLIRContext* ctx = lhs.GetContext();
+  if (auto cmp = CompareConstOffsets(lhs, rhs)) {  // min(X, X + k) = X
+    return (*cmp <= 0) ? lhs : rhs;
+  }
+
+  return MarkCanonical(
+      CreateSymbolicBinaryOp(SymbolicExprType::kMin, lhs, rhs, ctx));
+}
+
+SymbolicExpr CanonicalizeMax(SymbolicExpr lhs, SymbolicExpr rhs) {
+  mlir::MLIRContext* ctx = lhs.GetContext();
+  if (auto cmp = CompareConstOffsets(lhs, rhs)) {  // max(X, X + k) = X + k
+    return (*cmp >= 0) ? lhs : rhs;
+  }
+
+  return MarkCanonical(
+      CreateSymbolicBinaryOp(SymbolicExprType::kMax, lhs, rhs, ctx));
+}
+
+// Helper function to simplify (A * C1) op C2 using GCD.
+SymbolicExpr TrySimplifyDivModByGCD(SymbolicExprType op_type, SymbolicExpr lhs,
+                                    int64_t divisor, CanonicalizeCache& cache) {
+  if (lhs.GetType() != SymbolicExprType::kMul) {
+    return SymbolicExpr();
+  }
+  SymbolicExpr mul_lhs = lhs.GetLHS();
+  SymbolicExpr mul_rhs = lhs.GetRHS();
+
+  // mul_lhs can't be a constant because lhs is already canonicalized
+  // and constants are on the RHS.
+  if (mul_rhs.GetType() != SymbolicExprType::kConstant) {
+    return SymbolicExpr();
+  }
+
+  int64_t mul_rhs_val = mul_rhs.GetValue();
+  int64_t gcd = std::gcd(std::abs(mul_rhs_val), std::abs(divisor));
+
+  if (gcd <= 1) {  // common is never 0 because divisor is non-zero
+    return SymbolicExpr();
+  }
+
+  mlir::MLIRContext* ctx = lhs.GetContext();
+  SymbolicExpr new_lhs = ScaleCanonicalAtom(mul_lhs, mul_rhs_val / gcd, ctx);
+  SymbolicExpr new_rhs = CreateSymbolicConstant(divisor / gcd, ctx);
+
+  switch (op_type) {
+    case SymbolicExprType::kFloorDiv:
+      return CanonicalizeFloorDiv(new_lhs, new_rhs, cache);
+    case SymbolicExprType::kCeilDiv:
+      return CanonicalizeCeilDiv(new_lhs, new_rhs, cache);
+    case SymbolicExprType::kMod: {
+      // (A * C1) mod C2 = ((A * (C1 / g)) mod (C2 / g)) * g
+      SymbolicExpr inner = CanonicalizeMod(new_lhs, new_rhs, cache);
+      return CanonicalizeMul(inner, CreateSymbolicConstant(gcd, ctx));
+    }
+    default:
+      LOG(FATAL) << "Unsupported op_type in TrySimplifyDivModByGCD";
+  }
+}
+
+SymbolicExpr CanonicalizeFloorDiv(SymbolicExpr lhs, SymbolicExpr rhs,
+                                  CanonicalizeCache& cache) {
+  mlir::MLIRContext* ctx = lhs.GetContext();
+
+  if (lhs.GetType() == SymbolicExprType::kConstant && lhs.GetValue() == 0) {
+    return lhs;  // 0 floordiv X => 0
+  }
+
+  if (rhs.GetType() == SymbolicExprType::kConstant) {
+    int64_t divisor = rhs.GetValue();
+    CHECK_NE(divisor, 0) << "Division by zero";
+    if (divisor == 1) {
+      return lhs;
+    }
+    if (divisor == -1) {
+      return CanonicalizeMul(lhs, CreateSymbolicConstant(-1, ctx));
+    }
+    if (lhs.GetType() == SymbolicExprType::kConstant) {
+      return CreateSymbolicConstant(
+          llvm::divideFloorSigned(lhs.GetValue(), divisor), ctx);
     }
 
-    SymbolicExpr result;
-    switch (type) {
-      case SymbolicExprType::kAdd:
-        result = CanonicalizeAdd(lhs, rhs);
-        break;
-      case SymbolicExprType::kMul:
-        result = CanonicalizeMul(lhs, rhs);
-        break;
-      case SymbolicExprType::kMin:
-        result = CanonicalizeMin(lhs, rhs);
-        break;
-      case SymbolicExprType::kMax:
-        result = CanonicalizeMax(lhs, rhs);
-        break;
-      case SymbolicExprType::kFloorDiv:
-        result = CanonicalizeFloorDiv(lhs, rhs);
-        break;
-      case SymbolicExprType::kCeilDiv:
-        result = CanonicalizeCeilDiv(lhs, rhs);
-        break;
-      case SymbolicExprType::kMod:
-        result = CanonicalizeMod(lhs, rhs);
-        break;
-      default:
-        LOG(FATAL) << "Canonicalize not implemented for this expression type.";
+    SymbolicExpr gcd_simplified = TrySimplifyDivModByGCD(
+        SymbolicExprType::kFloorDiv, lhs, divisor, cache);
+    if (gcd_simplified) {
+      return gcd_simplified;
     }
 
-    cache_[expr] = result;
-    if (result != expr && result.IsBinaryOp()) {
-      cache_[result] = result;
+    // `(X + c) / D`, for constant `c` can be rewritten as `X / D + c / D` when
+    // adding the maximum possible remainder of `X / D` to `c` doesn't push the
+    // result over the next multiple of D, i.e. `|X % D| + |c % D| < |D|`.
+    // The absolute value of remainder of |X % D| is bounded by
+    // |D - GCD(X, D)|, so we check |c % D| < GCD(X, D).
+    if (lhs.GetType() == SymbolicExprType::kAdd &&
+        lhs.GetRHS().GetType() == SymbolicExprType::kConstant) {
+      int64_t const_val = lhs.GetRHS().GetValue();
+      SymbolicExpr other = lhs.GetLHS();
+      if (uint64_t const_d = GetLargestKnownDivisor(other); const_d > 1) {
+        uint64_t g = std::gcd(const_d, SafeAbs(divisor));
+        int64_t c_div = llvm::divideFloorSigned(const_val, divisor);
+        uint64_t rem =
+            static_cast<uint64_t>(const_val) -
+            static_cast<uint64_t>(c_div) * static_cast<uint64_t>(divisor);
+        if ((divisor > 0 ? rem : -rem) < g) {
+          SymbolicExpr q = CanonicalizeFloorDiv(other, rhs, cache);
+          return CanonicalizeAdd(q, CreateSymbolicConstant(c_div, ctx), cache);
+        }
+      }
     }
+
+    // Extract all summands whose constant factor is divisible by `divisor` in
+    // a single pass.
+    if (lhs.GetType() == SymbolicExprType::kAdd) {
+      llvm::SmallVector<SymbolicExpr, 16> summands;
+      ExtractCanonicalSummands(lhs, summands);
+      llvm::SmallVector<std::pair<SymbolicExpr, int64_t>, 16> quot_terms;
+      llvm::SmallVector<SymbolicExpr, 16> rem_summands;
+      for (SymbolicExpr term : summands) {
+        if (term.GetType() == SymbolicExprType::kMul &&
+            term.GetRHS().GetType() == SymbolicExprType::kConstant &&
+            term.GetRHS().GetValue() % divisor == 0) {
+          quot_terms.push_back(
+              {term.GetLHS(), term.GetRHS().GetValue() / divisor});
+        } else if (term.GetType() == SymbolicExprType::kConstant &&
+                   term.GetValue() % divisor == 0) {
+          quot_terms.push_back(
+              {CreateSymbolicConstant(1, ctx), term.GetValue() / divisor});
+        } else {
+          rem_summands.push_back(term);
+        }
+      }
+      if (!quot_terms.empty()) {
+        if (!rem_summands.empty()) {
+          SymbolicExpr rem = BuildSortedCanonicalSum(rem_summands, ctx);
+          quot_terms.push_back({CanonicalizeFloorDiv(rem, rhs, cache), 1});
+        }
+        return CanonicalizeWeightedTerms(quot_terms, ctx, cache);
+      }
+    }
+  }
+
+  return MarkCanonical(
+      CreateSymbolicBinaryOp(SymbolicExprType::kFloorDiv, lhs, rhs, ctx));
+}
+
+SymbolicExpr CanonicalizeCeilDiv(SymbolicExpr lhs, SymbolicExpr rhs,
+                                 CanonicalizeCache& cache) {
+  mlir::MLIRContext* ctx = lhs.GetContext();
+
+  if (lhs.GetType() == SymbolicExprType::kConstant && lhs.GetValue() == 0) {
+    return lhs;  // 0 ceildiv X => 0
+  }
+
+  if (rhs.GetType() == SymbolicExprType::kConstant) {
+    int64_t divisor = rhs.GetValue();
+    CHECK_NE(divisor, 0) << "Division by zero";
+    if (divisor == 1) {
+      return lhs;
+    }
+    if (divisor == -1) {
+      return CanonicalizeMul(lhs, CreateSymbolicConstant(-1, ctx));
+    }
+    if (lhs.GetType() == SymbolicExprType::kConstant) {
+      return CreateSymbolicConstant(
+          llvm::divideCeilSigned(lhs.GetValue(), divisor), ctx);
+    }
+
+    SymbolicExpr gcd_simplified =
+        TrySimplifyDivModByGCD(SymbolicExprType::kCeilDiv, lhs, divisor, cache);
+    if (gcd_simplified) {
+      return gcd_simplified;
+    }
+
+    if (divisor > 0) {
+      SymbolicExpr shifted =
+          CanonicalizeAdd(lhs, CreateSymbolicConstant(divisor - 1, ctx), cache);
+      return CanonicalizeFloorDiv(shifted, rhs, cache);
+    }
+    SymbolicExpr pos_div =
+        CanonicalizeFloorDiv(lhs, CreateSymbolicConstant(-divisor, ctx), cache);
+    return CanonicalizeMul(pos_div, CreateSymbolicConstant(-1, ctx));
+  }
+
+  return MarkCanonical(
+      CreateSymbolicBinaryOp(SymbolicExprType::kCeilDiv, lhs, rhs, ctx));
+}
+
+SymbolicExpr CanonicalizeMod(SymbolicExpr lhs, SymbolicExpr rhs,
+                             CanonicalizeCache& cache) {
+  mlir::MLIRContext* ctx = lhs.GetContext();
+
+  if (lhs.GetType() == SymbolicExprType::kConstant && lhs.GetValue() == 0) {
+    return lhs;  // 0 mod X => 0
+  }
+
+  if (lhs == rhs) {
+    return CreateSymbolicConstant(0, ctx);  // X mod X => 0
+  }
+
+  if (rhs.GetType() == SymbolicExprType::kConstant) {
+    int64_t divisor = rhs.GetValue();
+    CHECK_NE(divisor, 0) << "Modulo by zero";
+
+    if (divisor == 1 || divisor == -1) {
+      return CreateSymbolicConstant(0, ctx);
+    }
+    if (lhs.GetType() == SymbolicExprType::kConstant) {
+      return CreateSymbolicConstant(
+          EvaluateBinaryOp(SymbolicExprType::kMod, lhs.GetValue(), divisor),
+          ctx);
+    }
+
+    // Unwrap nested `(x % a) % b` to `x % b` whenever `a % b == 0`.
+    while (lhs.GetType() == SymbolicExprType::kMod &&
+           lhs.GetRHS().GetType() == SymbolicExprType::kConstant &&
+           lhs.GetRHS().GetValue() % divisor == 0) {
+      lhs = lhs.GetLHS();
+    }
+
+    uint64_t abs_div = SafeAbs(divisor);
+    DivisorCache divisor_cache;
+    if (GetLargestKnownDivisorImpl(lhs, divisor_cache) % abs_div == 0) {
+      return CreateSymbolicConstant(0, ctx);
+    }
+
+    if (SymbolicExpr gcd_simplified = TrySimplifyDivModByGCD(
+            SymbolicExprType::kMod, lhs, divisor, cache)) {
+      return gcd_simplified;
+    }
+
+    // Drop all summands that are multiples of `divisor` in a single pass.
+    if (lhs.GetType() == SymbolicExprType::kAdd) {
+      llvm::SmallVector<SymbolicExpr, 16> summands;
+      ExtractCanonicalSummands(lhs, summands);
+      llvm::SmallVector<SymbolicExpr, 16> kept;
+      for (SymbolicExpr term : summands) {
+        if (GetLargestKnownDivisorImpl(term, divisor_cache) % abs_div != 0) {
+          kept.push_back(term);
+        }
+      }
+      if (kept.size() != summands.size()) {
+        if (kept.empty()) {
+          return CreateSymbolicConstant(0, ctx);
+        }
+        SymbolicExpr rem = BuildSortedCanonicalSum(kept, ctx);
+        return CanonicalizeMod(rem, rhs, cache);
+      }
+    }
+  }
+
+  return MarkCanonical(
+      CreateSymbolicBinaryOp(SymbolicExprType::kMod, lhs, rhs, ctx));
+}
+
+SymbolicExpr CanonicalizeImpl(SymbolicExpr expr, CanonicalizeCache& cache) {
+  if (!expr || IsCanonical(expr)) {
+    return expr;
+  }
+  if (auto it = cache.find(expr); it != cache.end()) {
+    return it->second;
+  }
+
+  SymbolicExprType type = expr.GetType();
+  SymbolicExpr result;
+  if (type == SymbolicExprType::kAdd) {
+    result = MarkCanonical(CanonicalizeAddExpr(expr, cache));
+    cache[expr] = result;
     return result;
   }
 
- private:
-  // Pass to construct exprs by combining:
-  //   (X floordiv C) * C * Y + (X % C) * Y => X * Y
-  bool ConstructExprsCombiningFloorDivAndMod(
-      llvm::DenseMap<SymbolicExpr, int64_t>& term_map,
-      llvm::SmallVector<SymbolicExpr>& exprs, mlir::MLIRContext* ctx) {
-    bool changed = false;
+  SymbolicExpr lhs = CanonicalizeImpl(expr.GetLHS(), cache);
+  SymbolicExpr rhs = CanonicalizeImpl(expr.GetRHS(), cache);
 
-    // We are looking for two terms in the sum that conceptually represent:
-    // 1. A floor division: `(X floordiv C) * (C * Y)`
-    // 2. A modulo:         `(X mod C) * Y`
-    // If we find both, we can replace them with a single term: `X * Y`.
-    for (auto& [base, value] : term_map) {
-      if (value == 0 || base.GetType() != SymbolicExprType::kFloorDiv) {
-        continue;
-      }
-
-      SymbolicExpr rhs = base.GetRHS();
-      if (rhs.GetType() == SymbolicExprType::kConstant) {
-        int64_t C = rhs.GetValue();
-        int64_t Y_times_C = value;
-
-        // Ensure C is positive (valid divisor for the identity used) and that
-        // the coefficient is cleanly divisible by C (so we can extract the
-        // factor Y). The identity (X // C) * C + (X % C) == X only holds
-        // for the current Evaluate implementation when C > 0.
-        if (C > 0 && Y_times_C % C == 0) {
-          int64_t Y = Y_times_C / C;
-
-          // Construct the expected modulo term `(X mod C)` to look for.
-          SymbolicExpr mod_expr = Canonicalize(base.GetLHS() % rhs);
-
-          auto it = term_map.find(mod_expr);
-          if (it != term_map.end()) {
-            if (it->second == Y) {
-              SymbolicExpr X = base.GetLHS();
-
-              // "Erase" both terms by zeroing their coefficients.
-              value = 0;
-              it->second = 0;
-
-              // Emit the cleanly collapsed algebraic result `X * Y`.
-              exprs.push_back(Canonicalize(X * Y));
-              changed = true;
-            }
-          }
-        }
-      }
-    }
-
-    for (const auto& [term, coeff] : term_map) {
-      if (coeff != 0) {
-        exprs.push_back(Canonicalize(term * coeff));
-      }
-    }
-
-    return changed;
+  if (lhs.GetType() == SymbolicExprType::kConstant &&
+      rhs.GetType() == SymbolicExprType::kConstant) {
+    result = CreateSymbolicConstant(
+        EvaluateBinaryOp(type, lhs.GetValue(), rhs.GetValue()),
+        expr.GetContext());
+    cache[expr] = result;
+    return result;
   }
 
-  SymbolicExpr CanonicalizeAdd(SymbolicExpr lhs, SymbolicExpr rhs) {
-    mlir::MLIRContext* ctx = lhs.GetContext();
-
-    // Flattening and term collection
-    llvm::SmallVector<std::pair<SymbolicExpr, int64_t>> terms;
-    ExtractTerms(lhs, terms);
-    ExtractTerms(rhs, terms);
-
-    absl::c_sort(
-        terms, [](const auto& a, const auto& b) { return a.first < b.first; });
-
-    llvm::DenseMap<SymbolicExpr, int64_t> term_map;
-    int64_t const_val = 0;
-
-    for (int i = 0; i < terms.size(); ++i) {
-      SymbolicExpr current_base = terms[i].first;
-      int64_t current_coeff = terms[i].second;
-
-      while (i + 1 < terms.size() && terms[i + 1].first == current_base) {
-        current_coeff += terms[i + 1].second;
-        i++;
+  // Ensure constants are on the RHS for commutative operations.
+  switch (type) {
+    case SymbolicExprType::kMul:
+    case SymbolicExprType::kMin:
+    case SymbolicExprType::kMax:
+      if (rhs < lhs) {
+        std::swap(lhs, rhs);
       }
-
-      if (current_coeff == 0) {
-        continue;
-      }
-
-      if (current_base.GetType() == SymbolicExprType::kConstant) {
-        const_val += current_base.GetValue() * current_coeff;
-      } else {
-        term_map[current_base] += current_coeff;
-      }
-    }
-
-    llvm::SmallVector<SymbolicExpr> exprs;
-
-    bool changed = ConstructExprsCombiningFloorDivAndMod(term_map, exprs, ctx);
-
-    // Add the combined constant term as an expression
-    if (const_val != 0) {
-      exprs.push_back(CreateSymbolicConstant(const_val, ctx));
-    }
-    if (exprs.empty()) {
-      return CreateSymbolicConstant(0, ctx);
-    }
-    // Sort all terms, including the constant
-    absl::c_sort(exprs);
-
-    SymbolicExpr result = exprs[0];
-    for (size_t i = 1; i < exprs.size(); ++i) {
-      result =
-          CreateSymbolicBinaryOp(SymbolicExprType::kAdd, result, exprs[i], ctx);
-    }
-    return changed ? Canonicalize(result) : result;
+      break;
+    default:
+      break;
   }
 
-  SymbolicExpr CanonicalizeMul(SymbolicExpr lhs, SymbolicExpr rhs) {
-    mlir::MLIRContext* ctx = lhs.GetContext();
-
-    if (rhs.GetType() == SymbolicExprType::kConstant) {
-      // Try constant folding, neutral element simplification, and
-      // associativity.
-      SymbolicExpr simplified = TrySimplifyMulByConstantRHS(lhs, rhs);
-      if (simplified) {
-        if (simplified.GetType() == SymbolicExprType::kConstant ||
-            simplified == lhs) {
-          return simplified;
-        }
-        return Canonicalize(simplified);
-      }
-    }
-
-    // Associativity: (X * C) * Y => (X * Y) * C
-    if (lhs.GetType() == SymbolicExprType::kMul &&
-        lhs.GetRHS().GetType() == SymbolicExprType::kConstant) {
-      return Canonicalize(lhs.GetLHS() * rhs * lhs.GetRHS());
-    }
-
-    // Distribute Mul over Add: (A + B) * C => (A * C) + (B * C)
-    if (lhs.GetType() == SymbolicExprType::kAdd) {
-      return Canonicalize((lhs.GetLHS() * rhs) + (lhs.GetRHS() * rhs));
-    }
-    if (rhs.GetType() == SymbolicExprType::kAdd) {
-      return Canonicalize((lhs * rhs.GetLHS()) + (lhs * rhs.GetRHS()));
-    }
-
-    return CreateSymbolicBinaryOp(SymbolicExprType::kMul, lhs, rhs, ctx);
+  switch (type) {
+    case SymbolicExprType::kMul:
+      result = CanonicalizeMul(lhs, rhs);
+      break;
+    case SymbolicExprType::kMin:
+      result = CanonicalizeMin(lhs, rhs);
+      break;
+    case SymbolicExprType::kMax:
+      result = CanonicalizeMax(lhs, rhs);
+      break;
+    case SymbolicExprType::kFloorDiv:
+      result = CanonicalizeFloorDiv(lhs, rhs, cache);
+      break;
+    case SymbolicExprType::kCeilDiv:
+      result = CanonicalizeCeilDiv(lhs, rhs, cache);
+      break;
+    case SymbolicExprType::kMod:
+      result = CanonicalizeMod(lhs, rhs, cache);
+      break;
+    default:
+      LOG(FATAL) << "Canonicalize not implemented for this expression type.";
   }
-
-  std::optional<int64_t> SubtractAndGetConstDiff(SymbolicExpr lhs,
-                                                 SymbolicExpr rhs) {
-    if (lhs == rhs) {
-      return 0;
-    }
-    // Both lhs and rhs are already canonical. If only one of them is a
-    // constant, their difference cannot simplify to a constant.
-    if ((lhs.GetType() == SymbolicExprType::kConstant) !=
-        (rhs.GetType() == SymbolicExprType::kConstant)) {
-      return std::nullopt;
-    }
-    // Avoid `lhs - rhs`, since `operator-()` invokes an uncached
-    // Canonicalize().
-    SymbolicExpr diff = Canonicalize(lhs + rhs * -1);
-    if (diff.GetType() == SymbolicExprType::kConstant) {
-      return diff.GetValue();
-    }
-    return std::nullopt;
-  }
-
-  SymbolicExpr CanonicalizeMin(SymbolicExpr lhs, SymbolicExpr rhs) {
-    mlir::MLIRContext* ctx = lhs.GetContext();
-    if (auto diff = SubtractAndGetConstDiff(lhs, rhs)) {  // min(X, X + k) = X
-      return (diff.value() <= 0) ? lhs : rhs;
-    }
-
-    return CreateSymbolicBinaryOp(SymbolicExprType::kMin, lhs, rhs, ctx);
-  }
-
-  SymbolicExpr CanonicalizeMax(SymbolicExpr lhs, SymbolicExpr rhs) {
-    mlir::MLIRContext* ctx = lhs.GetContext();
-    if (auto diff =
-            SubtractAndGetConstDiff(lhs, rhs)) {  // max(X, X + k) = X + k
-      return (diff.value() >= 0) ? lhs : rhs;
-    }
-
-    return CreateSymbolicBinaryOp(SymbolicExprType::kMax, lhs, rhs, ctx);
-  }
-
-  // Helper function to simplify (A * C1) op C2 using GCD.
-  SymbolicExpr TrySimplifyDivModByGCD(SymbolicExprType op_type,
-                                      SymbolicExpr lhs, int64_t divisor) {
-    if (lhs.GetType() != SymbolicExprType::kMul) {
-      return SymbolicExpr();
-    }
-    SymbolicExpr mul_lhs = lhs.GetLHS();
-    SymbolicExpr mul_rhs = lhs.GetRHS();
-
-    // mul_lhs can't be a constant because lhs is already canonicalized
-    // and constants are on the RHS.
-    if (mul_rhs.GetType() != SymbolicExprType::kConstant) {
-      return SymbolicExpr();
-    }
-
-    int64_t mul_rhs_val = mul_rhs.GetValue();
-    int64_t gcd = std::gcd(std::abs(mul_rhs_val), std::abs(divisor));
-
-    if (gcd <= 1) {  // common is never 0 because divisor is non-zero
-      return SymbolicExpr();
-    }
-
-    SymbolicExpr new_lhs = mul_lhs * (mul_rhs_val / gcd);
-    int64_t new_divisor = divisor / gcd;
-
-    switch (op_type) {
-      case SymbolicExprType::kFloorDiv: {
-        return Canonicalize(new_lhs / new_divisor);
-      }
-      case SymbolicExprType::kCeilDiv: {
-        return Canonicalize(new_lhs.ceilDiv(new_divisor));
-      }
-      case SymbolicExprType::kMod: {
-        // (A * C1) mod C2 = ((A * (C1 / g)) mod (C2 / g)) * g
-        return Canonicalize((new_lhs % new_divisor) * gcd);
-      }
-      default: {
-        LOG(FATAL) << "Unsupported op_type in TrySimplifyDivModByGCD";
-      }
-    }
-  }
-
-  // Simplifies (A + B) mod C = B mod C if A is a multiple of C.
-  SymbolicExpr SimplifyModAddOperand(SymbolicExpr a, SymbolicExpr b,
-                                     int64_t div) {
-    if (a.IsMultipleOf(div)) {
-      return Canonicalize(b % div);
-    }
-    if (b.IsMultipleOf(div)) {
-      return Canonicalize(a % div);
-    }
-    return SymbolicExpr();  // Cannot simplify
-  }
-
-  // Simplifies (A + B) floordiv C = (A / C) + (B floordiv C) if A is a multiple
-  // of C.
-  SymbolicExpr SimplifyFloorDivAddOperand(SymbolicExpr a, SymbolicExpr b,
-                                          int64_t div) {
-    int64_t a_coeff;
-    SymbolicExpr remaining_expr;
-
-    if (a.GetType() == SymbolicExprType::kMul &&
-        a.GetRHS().GetType() == SymbolicExprType::kConstant) {
-      a_coeff = a.GetRHS().GetValue();
-      remaining_expr = a.GetLHS();
-    } else if (a.GetType() == SymbolicExprType::kConstant) {
-      a_coeff = a.GetValue();
-      remaining_expr = CreateSymbolicConstant(1, a.GetContext());
-    } else {
-      return SymbolicExpr();  // Cannot simplify
-    }
-
-    if (a_coeff % div != 0) {
-      return SymbolicExpr();  // Cannot simplify
-    }
-    return Canonicalize(remaining_expr * (a_coeff / div) + b / div);
-  }
-
-  SymbolicExpr CanonicalizeFloorDiv(SymbolicExpr lhs, SymbolicExpr rhs) {
-    mlir::MLIRContext* ctx = lhs.GetContext();
-
-    if (lhs.GetType() == SymbolicExprType::kConstant && lhs.GetValue() == 0) {
-      return lhs;  // 0 floordiv X => 0
-    }
-
-    if (rhs.GetType() == SymbolicExprType::kConstant) {
-      int64_t divisor = rhs.GetValue();
-      CHECK_NE(divisor, 0) << "Division by zero";
-      if (divisor == 1) {
-        return lhs;
-      }
-      if (divisor == -1) {
-        // Avoid `-lhs`, since `operator-()` invokes an uncached Canonicalize().
-        return Canonicalize(lhs * -1);
-      }
-
-      SymbolicExpr gcd_simplified =
-          TrySimplifyDivModByGCD(SymbolicExprType::kFloorDiv, lhs, divisor);
-      if (gcd_simplified) {
-        return gcd_simplified;
-      }
-
-      // `(X + c) / D`, for constant `c` can be rewritten as `X / D + c / D`
-      // when adding the maximum possible remainder of `X / D` to `c` doesn't
-      // push the result over the next multiple of D, i.e.
-      // `|X % D| + |c % D| < |D|`.
-      // The absolute value of remainder of |X % D| is bounded by |D -
-      // GCD(X, D)|.
-      // Therefore we check that |c % D| < GCD(X, D).
-      if (lhs.GetType() == SymbolicExprType::kAdd &&
-          (lhs.GetRHS().GetType() == SymbolicExprType::kConstant ||
-           lhs.GetLHS().GetType() == SymbolicExprType::kConstant)) {
-        int64_t const_val = 0;
-        SymbolicExpr other = lhs;
-        if (lhs.GetRHS().GetType() == SymbolicExprType::kConstant) {
-          const_val = lhs.GetRHS().GetValue();
-          other = lhs.GetLHS();
-        } else {
-          const_val = lhs.GetLHS().GetValue();
-          other = lhs.GetRHS();
-        }
-        if (uint64_t const_d = GetLargestKnownDivisor(other); const_d > 1) {
-          int64_t g = std::gcd(const_d, std::abs(divisor));
-          int64_t c_div = llvm::divideFloorSigned(const_val, divisor);
-          int64_t rem = const_val - c_div * divisor;
-          if (std::abs(rem) < g) {
-            return Canonicalize(other.floorDiv(divisor) +
-                                CreateSymbolicConstant(c_div, ctx));
-          }
-        }
-      }
-
-      // Distributivity for (A + C1) floordiv C2 where C1 % C2 == 0
-      if (lhs.GetType() == SymbolicExprType::kAdd) {
-        SymbolicExpr add_lhs = lhs.GetLHS();
-        SymbolicExpr add_rhs = lhs.GetRHS();
-
-        if (auto simplified =
-                SimplifyFloorDivAddOperand(add_lhs, add_rhs, divisor)) {
-          return simplified;
-        }
-        if (auto simplified =
-                SimplifyFloorDivAddOperand(add_rhs, add_lhs, divisor)) {
-          return simplified;
-        }
-      }
-    }
-
-    return CreateSymbolicBinaryOp(SymbolicExprType::kFloorDiv, lhs, rhs, ctx);
-  }
-
-  SymbolicExpr CanonicalizeCeilDiv(SymbolicExpr lhs, SymbolicExpr rhs) {
-    mlir::MLIRContext* ctx = lhs.GetContext();
-
-    if (lhs.GetType() == SymbolicExprType::kConstant && lhs.GetValue() == 0) {
-      return lhs;  // 0 ceildiv X => 0
-    }
-
-    if (rhs.GetType() == SymbolicExprType::kConstant) {
-      int64_t divisor = rhs.GetValue();
-      CHECK_NE(divisor, 0) << "Division by zero";
-      if (divisor == 1) {
-        return lhs;
-      }
-      if (divisor == -1) {
-        // Avoid `-lhs`, since `operator-()` invokes an uncached Canonicalize().
-        return Canonicalize(lhs * -1);
-      }
-
-      SymbolicExpr gcd_simplified =
-          TrySimplifyDivModByGCD(SymbolicExprType::kCeilDiv, lhs, divisor);
-      if (gcd_simplified) {
-        return gcd_simplified;
-      }
-
-      if (divisor > 0) {
-        return Canonicalize((lhs + (divisor - 1)).floorDiv(rhs));
-      }
-      // Avoid unary `-`, since `operator-()` invokes an uncached
-      // Canonicalize().
-      return Canonicalize(lhs.floorDiv(-divisor) * -1);
-    }
-
-    return CreateSymbolicBinaryOp(SymbolicExprType::kCeilDiv, lhs, rhs, ctx);
-  }
-
-  SymbolicExpr CanonicalizeMod(SymbolicExpr lhs, SymbolicExpr rhs) {
-    mlir::MLIRContext* ctx = lhs.GetContext();
-
-    if (lhs.GetType() == SymbolicExprType::kConstant && lhs.GetValue() == 0) {
-      return lhs;  // 0 mod X => 0
-    }
-
-    if (lhs == rhs) {
-      return CreateSymbolicConstant(0, ctx);  // X mod X => 0
-    }
-
-    if (rhs.GetType() == SymbolicExprType::kConstant) {
-      int64_t divisor = rhs.GetValue();
-      CHECK_NE(divisor, 0) << "Modulo by zero";
-
-      if (divisor == 1 || divisor == -1) {
-        return CreateSymbolicConstant(0, ctx);
-      }
-
-      if (lhs.IsMultipleOf(divisor)) {
-        return CreateSymbolicConstant(0, ctx);
-      }
-
-      if (SymbolicExpr gcd_simplified =
-              TrySimplifyDivModByGCD(SymbolicExprType::kMod, lhs, divisor)) {
-        return gcd_simplified;
-      }
-
-      // Rewrite `(x % a) % b` to `x % b` if `a % b == 0`.
-      if (lhs.GetType() == SymbolicExprType::kMod &&
-          lhs.GetRHS().GetType() == SymbolicExprType::kConstant) {
-        int64_t inner_divisor = lhs.GetRHS().GetValue();
-        if (inner_divisor % divisor == 0) {
-          return Canonicalize(lhs.GetLHS() % divisor);
-        }
-      }
-
-      // Distributivity for (A + C1) mod C2 where C1 % C2 == 0
-      if (lhs.GetType() == SymbolicExprType::kAdd) {
-        if (auto simplified =
-                SimplifyModAddOperand(lhs.GetLHS(), lhs.GetRHS(), divisor)) {
-          return simplified;
-        }
-      }
-    }
-
-    return CreateSymbolicBinaryOp(SymbolicExprType::kMod, lhs, rhs, ctx);
-  }
-
-  ExprCache cache_;
-};
+  MarkCanonical(result);
+  cache[expr] = result;
+  return result;
+}
 
 uint64_t GetLargestKnownDivisorImpl(
     SymbolicExpr expr, llvm::SmallDenseMap<SymbolicExpr, uint64_t, 16>& cache) {
@@ -822,7 +1120,6 @@ uint64_t GetLargestKnownDivisorImpl(
   }
 
   uint64_t lhs_largest = GetLargestKnownDivisorImpl(expr.GetLHS(), cache);
-  uint64_t rhs_largest = GetLargestKnownDivisorImpl(expr.GetRHS(), cache);
   uint64_t result = 1;
   switch (expr.GetType()) {
     case SymbolicExprType::kAdd:
@@ -832,10 +1129,13 @@ uint64_t GetLargestKnownDivisorImpl(
       // This is not necessarily correct. For example, (x + 2*x) is clearly
       // multiple of 3. But this can be solved by canonicalizing the expression
       // first.
-      result = std::gcd(lhs_largest, rhs_largest);
+      if (lhs_largest != 1) {
+        result = std::gcd(lhs_largest,
+                          GetLargestKnownDivisorImpl(expr.GetRHS(), cache));
+      }
       break;
     case SymbolicExprType::kMul:
-      result = lhs_largest * rhs_largest;
+      result = lhs_largest * GetLargestKnownDivisorImpl(expr.GetRHS(), cache);
       break;
     case SymbolicExprType::kFloorDiv:
     case SymbolicExprType::kCeilDiv: {
@@ -865,57 +1165,6 @@ uint64_t GetLargestKnownDivisor(SymbolicExpr expr) {
 }
 
 }  // namespace
-
-class SymbolicExprStorage : public mlir::StorageUniquer::BaseStorage {
- public:
-  using KeyTy =
-      std::tuple<SymbolicExprType, int64_t, SymbolicExpr, SymbolicExpr>;
-
-  static SymbolicExprStorage* construct(
-      mlir::StorageUniquer::StorageAllocator& allocator, const KeyTy& key) {
-    SymbolicExprStorage* storage = allocator.allocate<SymbolicExprStorage>();
-    SymbolicExprType type = std::get<0>(key);
-    if (type == SymbolicExprType::kConstant ||
-        type == SymbolicExprType::kVariable) {
-      return new (storage) SymbolicExprStorage(type, std::get<1>(key));
-    }
-    return new (storage)
-        SymbolicExprStorage(type, std::get<2>(key), std::get<3>(key));
-  }
-
-  bool operator==(const KeyTy& key) const {
-    SymbolicExprType key_type = std::get<0>(key);
-    if (type_ != key_type) {
-      return false;
-    }
-
-    // Based on the type, compare the relevant fields.
-    if (key_type == SymbolicExprType::kConstant ||
-        key_type == SymbolicExprType::kVariable) {
-      return value_ == std::get<1>(key);
-    }
-    return lhs_ == std::get<2>(key) && rhs_ == std::get<3>(key);
-  }
-
- protected:
-  friend class SymbolicExpr;
-  friend SymbolicExpr GetOrCreateSymbolicExpr(SymbolicExprType type,
-                                              int64_t value, SymbolicExpr lhs,
-                                              SymbolicExpr rhs,
-                                              mlir::MLIRContext* mlir_context);
-
-  SymbolicExprType type_;
-  int64_t value_ = 0;
-  SymbolicExpr lhs_;
-  SymbolicExpr rhs_;
-  mlir::MLIRContext* mlir_context_ = nullptr;
-
- private:
-  SymbolicExprStorage(SymbolicExprType type, int64_t value)
-      : type_(type), value_(value) {}
-  SymbolicExprStorage(SymbolicExprType type, SymbolicExpr lhs, SymbolicExpr rhs)
-      : type_(type), lhs_(lhs), rhs_(rhs) {}
-};
 
 mlir::MLIRContext* SymbolicExpr::GetContext() const {
   return impl_->mlir_context_;
@@ -1134,10 +1383,15 @@ void SymbolicExpr::GetUsedVariables(llvm::DenseSet<VariableID>& used_vars,
 }
 
 SymbolicExpr SymbolicExpr::Canonicalize() const {
-  if (!*this || !IsBinaryOp()) {
+  if (!*this || IsCanonical(*this)) {
     return *this;
   }
-  return SymbolicExprCanonicalizer().Canonicalize(*this);
+  CanonicalizeCache cache;
+  return CanonicalizeImpl(*this, cache);
+}
+
+SymbolicExpr SymbolicExpr::Canonicalize(CanonicalizeCache& cache) const {
+  return CanonicalizeImpl(*this, cache);
 }
 
 SymbolicExpr SymbolicExpr::operator+(int64_t v) const {

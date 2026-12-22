@@ -55,6 +55,7 @@ class SymbolicExpr {
  public:
   using ImplType = SymbolicExprStorage;
   using EvaluateCache = llvm::SmallDenseMap<SymbolicExpr, int64_t, 16>;
+  using CanonicalizeCache = llvm::SmallDenseMap<SymbolicExpr, SymbolicExpr, 16>;
   using ReplaceCache = llvm::SmallDenseMap<SymbolicExpr, SymbolicExpr, 16>;
   using VisitedSet = llvm::SmallDenseSet<SymbolicExpr, 16>;
 
@@ -111,6 +112,7 @@ class SymbolicExpr {
       ReplaceCache& cache) const;
 
   SymbolicExpr Canonicalize() const;
+  SymbolicExpr Canonicalize(CanonicalizeCache& cache) const;
 
   /// Sparse replace method. Replace `expr` by `replacement` and return the
   /// modified expression tree.
