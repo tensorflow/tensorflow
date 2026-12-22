@@ -115,6 +115,8 @@ struct PointerAttribute {
 // `cuPointerGetAttribute` or `cuPointerGetAttributes`. When you add a new query
 // to stream executor, please also add the attribute here.
 constexpr PointerAttribute kPointerAttributes[] = {
+    // Queried by `IsDirectlyAccessible` in cuda_stream.cc.
+    {"AccessFlags", CU_POINTER_ATTRIBUTE_ACCESS_FLAGS, sizeof(unsigned int)},
     // Queried by `IsFabricMemory` in cuda_stream.cc. The documentation doesn't
     // mention the type of the result, and all CUmemAllocationHandleType values
     // fit into 32 bits. But the driver writes a 64-bit value, so querying the
