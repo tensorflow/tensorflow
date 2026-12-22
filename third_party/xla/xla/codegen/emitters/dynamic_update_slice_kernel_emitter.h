@@ -29,7 +29,6 @@ limitations under the License.
 #include "xla/codegen/emitters/kernel_arguments.h"
 #include "xla/codegen/hlo_fusion_spec.h"
 #include "xla/codegen/kernel_emitter.h"
-#include "xla/codegen/kernel_spec.h"
 #include "xla/codegen/mlir_kernel_source.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/ir/hlo_instructions.h"
@@ -74,7 +73,6 @@ class DynamicUpdateSliceKernelEmitter final
  private:
   IndexingMap ComputeWorkItemIdToInputIndexing(
       mlir::MLIRContext* mlir_context) const;
-  absl::StatusOr<KernelSpec> GetKernelSpec() const;
 
   absl::Status EmitEntryFunction(
       const emitters::PartitionedComputations& computations,
