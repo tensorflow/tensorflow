@@ -21,6 +21,7 @@ limitations under the License.
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -117,6 +118,42 @@ void truncateLimitedIntegerAPInt(llvm::SmallVector<mlir::APInt>& values) {
       val = val.trunc(bw);
     }
     break;
+  }
+}
+
+absl::Status ValidateTFLiteShape(llvm::ArrayRef<int32_t> shape) {
+  for (size_t dim = 0; dim < shape.size(); ++dim) {
+    if (shape[dim] < kTFLiteDynamicSize) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Tensor shape dimension must be >= ", kTFLiteDynamicSize,
+                       ", got ", shape[dim], " at axis ", dim, "."));
+    }
+  }
+  return absl::OkStatus();
+}
+
+bool IsSupportedBlockwiseParamType(tflite::TensorType type) {
+  switch (type) {
+    case tflite::TensorType_FLOAT16:
+    case tflite::TensorType_BFLOAT16:
+    case tflite::TensorType_FLOAT32:
+    case tflite::TensorType_FLOAT64:
+    case tflite::TensorType_FLOAT8_E4M3FN:
+    case tflite::TensorType_FLOAT8_E5M2:
+    case tflite::TensorType_INT2:
+    case tflite::TensorType_INT4:
+    case tflite::TensorType_UINT4:
+    case tflite::TensorType_INT8:
+    case tflite::TensorType_UINT8:
+    case tflite::TensorType_INT16:
+    case tflite::TensorType_UINT16:
+    case tflite::TensorType_INT32:
+    case tflite::TensorType_UINT32:
+    case tflite::TensorType_INT64:
+    case tflite::TensorType_UINT64:
+      return true;
+    default:
+      return false;
   }
 }
 
@@ -424,9 +461,17 @@ StatusOr<mlir::TensorType> GetTensorType(const TensorT& tensor, Builder builder,
           "Have more than one nested type in `variant_tensors`.");
     }
     for (const auto& nested_tensor : tensor.variant_tensors) {
+      if (nested_tensor == nullptr) {
+        return absl::InvalidArgumentError(
+            "Null nested tensor in `variant_tensors`.");
+      }
       mlir::Type nested_elem_type =
           ConvertElementTypeToTfType(nested_tensor->type, builder);
       if (nested_tensor->has_rank) {
+        if (absl::Status status = ValidateTFLiteShape(nested_tensor->shape);
+            !status.ok()) {
+          return status;
+        }
         llvm::SmallVector<int64_t> shape(nested_tensor->shape.begin(),
                                          nested_tensor->shape.end());
         tensor_types.push_back(
@@ -464,12 +509,19 @@ StatusOr<mlir::TensorType> GetTensorType(const TensorT& tensor, Builder builder,
   }
 
   if (!tensor.shape_signature.empty()) {
+    if (absl::Status status = ValidateTFLiteShape(tensor.shape_signature);
+        !status.ok()) {
+      return status;
+    }
     llvm::SmallVector<int64_t, 4> shape(tensor.shape_signature.begin(),
                                         tensor.shape_signature.end());
     return mlir::TFL::GetTypeFromTFLiteShape(shape, elem_type);
   }
 
   if (!tensor.shape.empty()) {
+    if (absl::Status status = ValidateTFLiteShape(tensor.shape); !status.ok()) {
+      return status;
+    }
     llvm::SmallVector<int64_t, 4> shape(tensor.shape.begin(),
                                         tensor.shape.end());
     return mlir::TFL::GetTypeFromTFLiteShape(shape, elem_type);
@@ -482,6 +534,43 @@ bool HasBlockwiseQuantization(const TensorT& tensor) {
   return tensor.quantization != nullptr &&
          tensor.quantization->details.type ==
              tflite::QuantizationDetails_BlockwiseQuantization;
+}
+
+StatusOr<size_t> GetCheckedTensorSizeInBytes(
+    mlir::RankedTensorType tensor_type) {
+  const mlir::Type elem_type = tensor_type.getElementType();
+  if (!mlir::isa<mlir::FloatType, mlir::IntegerType>(elem_type)) {
+    return absl::InvalidArgumentError(
+        "Checked tensor size requires an integer or floating-point element "
+        "type.");
+  }
+  if (!tensor_type.hasStaticShape()) {
+    return absl::InvalidArgumentError(
+        "Checked tensor size requires a statically shaped tensor.");
+  }
+  std::optional<int64_t> num_elements_opt =
+      mlir::ShapedType::tryGetNumElements(tensor_type.getShape());
+  if (!num_elements_opt.has_value()) {
+    return absl::InvalidArgumentError("Tensor element count overflows int64.");
+  }
+  const uint64_t num_elements = static_cast<uint64_t>(*num_elements_opt);
+  uint64_t expected_bytes = 0;
+  if (elem_type.isInteger(1)) {
+    expected_bytes = num_elements;
+  } else {
+    const uint64_t bit_width = elem_type.getIntOrFloatBitWidth();
+    bool overflowed = false;
+    const uint64_t total_bits =
+        llvm::SaturatingMultiply(num_elements, bit_width, &overflowed);
+    if (overflowed) {
+      return absl::InvalidArgumentError("Tensor bit size overflows uint64.");
+    }
+    expected_bytes = llvm::divideCeil(total_bits, uint64_t{CHAR_BIT});
+  }
+  if (expected_bytes > std::numeric_limits<size_t>::max()) {
+    return absl::InvalidArgumentError("Tensor byte size overflows size_t.");
+  }
+  return static_cast<size_t>(expected_bytes);
 }
 
 StatusOr<llvm::SmallVector<int64_t>> ResolveBlockwiseShape(
@@ -547,6 +636,29 @@ StatusOr<mlir::Type> GetBlockwiseQuantizedType(
                        " tensor index ", index, "."));
     }
     const TensorT& params_tensor = *subgraph_tensors[index];
+    if (params_tensor.sparsity != nullptr) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Blockwise quantization ", name, " tensor cannot be sparse."));
+    }
+    if (params_tensor.is_variable) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Blockwise quantization ", name, " tensor cannot be a variable."));
+    }
+    if (const auto* quant = params_tensor.quantization.get();
+        quant != nullptr &&
+        (!quant->scale.empty() || !quant->zero_point.empty() ||
+         quant->details.type != tflite::QuantizationDetails_NONE)) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Blockwise quantization ", name, " tensor cannot be quantized."));
+    }
+    // Allowlist numeric non-bool FlatBuffer element types handled by
+    // ConvertElementType before calling GetTensorType so TF-dialect types
+    // (without TensorFlowDialect loaded), booleans, complex types, and
+    // out-of-range enum bytes all fail with InvalidArgumentError.
+    if (!IsSupportedBlockwiseParamType(params_tensor.type)) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Blockwise quantization ", name, " have an unsupported type."));
+    }
     TF_ASSIGN_OR_RETURN(mlir::TensorType type,
                         GetTensorType(params_tensor, builder,
                                       /*is_constant=*/true));
@@ -556,20 +668,29 @@ StatusOr<mlir::Type> GetBlockwiseQuantizedType(
           "Blockwise quantization ", name, " must be statically shaped."));
     }
     TF_ASSIGN_OR_RETURN(llvm::ArrayRef<uint8_t> data, get_tensor_buffer(index));
+    TF_ASSIGN_OR_RETURN(size_t expected_bytes,
+                        GetCheckedTensorSizeInBytes(ranked_type));
+    if (data.size() != expected_bytes) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Blockwise quantization ", name, " buffer size (",
+                       data.size(), " bytes) does not match expected size (",
+                       expected_bytes, " bytes)."));
+    }
     if (mlir::isa<mlir::FloatType>(ranked_type.getElementType())) {
       return ConvertFloatBuffer(ranked_type, data);
     }
-    if (mlir::isa<mlir::IntegerType>(ranked_type.getElementType())) {
-      return ConvertIntBuffer(ranked_type, data);
-    }
-    return absl::InvalidArgumentError(absl::StrCat(
-        "Blockwise quantization ", name, " have an unsupported type."));
+    return ConvertIntBuffer(ranked_type, data);
   };
 
   TF_ASSIGN_OR_RETURN(ElementsAttr scales,
                       read_params(blockwise->scales, "scales"));
   ElementsAttr zero_points;
-  // A negative index means that the zero point is 0 everywhere.
+  if (blockwise->zero_points < -1) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "Blockwise quantization refers to an invalid zero points tensor index ",
+        blockwise->zero_points, "."));
+  }
+  // -1 means that the zero point is 0 everywhere.
   if (blockwise->zero_points >= 0) {
     TF_ASSIGN_OR_RETURN(zero_points,
                         read_params(blockwise->zero_points, "zero points"));
