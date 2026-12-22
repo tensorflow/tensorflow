@@ -1087,24 +1087,6 @@ BufferAllocation* BufferAssignment::NewEmptyAllocation(
   return allocation;
 }
 
-absl::StatusOr<BufferAllocation*> BufferAssignment::AddPersistentAllocation(
-    int64_t size, std::vector<uint8_t> initial_data) {
-  TF_RET_CHECK(size > 0) << "Persistent allocation size must be positive";
-  TF_RET_CHECK(initial_data.empty() ||
-               static_cast<int64_t>(initial_data.size()) == size)
-      << "Initial data has " << initial_data.size() << " bytes, expected "
-      << size;
-  BufferAllocation* allocation =
-      NewEmptyAllocation(size, Layout::kDefaultMemorySpace);
-  allocation->set_persistent(true);
-  allocation->set_initial_data(std::move(initial_data));
-  stats_.persistent_allocation_count++;
-  stats_.persistent_allocation_bytes += size;
-  stats_.total_allocation_count++;
-  stats_.total_allocation_bytes += size;
-  return allocation;
-}
-
 absl::StatusOr<BufferAllocation*> BufferAssignment::NewAllocation(
     const HloBuffer& buffer, int64_t size, int64_t offset) {
   ABSL_ASSIGN_OR_RETURN(auto color, buffer.color());

@@ -1527,72 +1527,40 @@ TEST_F(BufferAssignmentTest, PersistentAllocationToFromProto) {
       RunBufferAssignmentWithSequentialOrdering(module.get());
   const int64_t num_allocations = assignment->Allocations().size();
   const int64_t total_bytes = assignment->GetStats().total_allocation_bytes;
-  AliasInfo alias_info;
-  EXPECT_THAT(assignment->StatsString(&alias_info),
-              HasSubstr("total fragmentation:         0B (0.00%)"));
   const BufferAssignmentProto base_proto = assignment->ToProto();
   ASSERT_OK_AND_ASSIGN(const int64_t base_peak, ComputePeakMemory(base_proto));
   const int64_t base_indefinite =
       ComputeIndefiniteAllocationsInBytes(base_proto, /*memory_color=*/0);
 
-  ASSERT_OK_AND_ASSIGN(
-      BufferAllocation * persistent,
-      assignment->AddPersistentAllocation(/*size=*/4, {9, 8, 7, 6}));
-  EXPECT_EQ(persistent->index(), num_allocations);
-  EXPECT_EQ(persistent->color(), Layout::kDefaultMemorySpace);
-  EXPECT_FALSE(persistent->is_reusable());
-  EXPECT_FALSE(persistent->IsPreallocatedTempBuffer());
-  EXPECT_EQ(assignment->GetStats().persistent_allocation_count, 1);
-  EXPECT_EQ(assignment->GetStats().persistent_allocation_bytes, 4);
-  EXPECT_EQ(assignment->GetStats().total_allocation_bytes, total_bytes + 4);
-  // Persistent state buffers have no HLO LogicalBuffers and must not be
-  // counted as heap fragmentation, while both peak and indefinite memory must
-  // include them.
-  EXPECT_THAT(assignment->StatsString(&alias_info),
-              HasSubstr("total fragmentation:         0B (0.00%)"));
-  const BufferAssignmentProto proto = assignment->ToProto();
+  BufferAssignmentProto proto = base_proto;
+  BufferAllocationProto* persistent_proto = proto.add_buffer_allocations();
+  persistent_proto->set_index(num_allocations);
+  persistent_proto->set_size(4);
+  persistent_proto->set_color(Layout::kDefaultMemorySpace);
+  persistent_proto->set_is_persistent(true);
+  persistent_proto->set_initial_data("\x09\x08\x07\x06", 4);
+
   EXPECT_THAT(ComputePeakMemory(proto),
               absl_testing::IsOkAndHolds(base_peak + 4));
   EXPECT_EQ(ComputeIndefiniteAllocationsInBytes(proto, /*memory_color=*/0),
             base_indefinite + 4);
 
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<BufferAssignment> from_proto,
-                       ConvertToProtoAndBack(assignment.get(), module.get()));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<BufferAssignment> from_proto,
+      BufferAssignment::FromProto(proto, module.get(), &BufferSizeBytes,
+                                  &alias_info_));
   ASSERT_EQ(from_proto->Allocations().size(), num_allocations + 1);
   const BufferAllocation& restored = from_proto->Allocations().back();
+  EXPECT_EQ(restored.index(), num_allocations);
+  EXPECT_EQ(restored.color(), Layout::kDefaultMemorySpace);
   EXPECT_TRUE(restored.is_persistent());
+  EXPECT_FALSE(restored.is_reusable());
+  EXPECT_FALSE(restored.IsPreallocatedTempBuffer());
   EXPECT_THAT(restored.initial_data(), ElementsAre(9, 8, 7, 6));
   EXPECT_EQ(from_proto->GetStats().persistent_allocation_count, 1);
   EXPECT_EQ(from_proto->GetStats().persistent_allocation_bytes, 4);
   EXPECT_EQ(from_proto->GetStats().total_allocation_bytes, total_bytes + 4);
-}
-
-TEST_F(BufferAssignmentTest, PersistentAllocationRejectsInvalidArguments) {
-  constexpr absl::string_view kHlo = R"hlo(
-    HloModule PersistentAllocationRejectsInvalidArguments
-    ENTRY main {
-      ROOT p0 = f32[4]{0} parameter(0)
-    }
-  )hlo";
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
-                       ParseAndReturnVerifiedModule(kHlo));
-  std::unique_ptr<BufferAssignment> assignment =
-      RunBufferAssignment(module.get());
-  const int64_t num_allocations = assignment->Allocations().size();
-
-  EXPECT_THAT(assignment->AddPersistentAllocation(/*size=*/0),
-              absl_testing::StatusIs(
-                  absl::StatusCode::kInternal,
-                  HasSubstr("Persistent allocation size must be positive")));
-  EXPECT_THAT(assignment->AddPersistentAllocation(/*size=*/-4),
-              absl_testing::StatusIs(
-                  absl::StatusCode::kInternal,
-                  HasSubstr("Persistent allocation size must be positive")));
-  EXPECT_THAT(assignment->AddPersistentAllocation(/*size=*/4, {1, 2}),
-              absl_testing::StatusIs(absl::StatusCode::kInternal,
-                                     HasSubstr("Initial data has 2 bytes")));
-  EXPECT_EQ(assignment->Allocations().size(), num_allocations);
-  EXPECT_EQ(assignment->GetStats().persistent_allocation_count, 0);
+  EXPECT_THAT(restored.ToProto(), EqualsProto(*persistent_proto));
 }
 
 TEST_F(BufferAssignmentTest, FromProtoRejectsInvalidPersistentAllocation) {
@@ -1607,11 +1575,13 @@ TEST_F(BufferAssignmentTest, FromProtoRejectsInvalidPersistentAllocation) {
                        ParseAndReturnVerifiedModule(kHlo));
   std::unique_ptr<BufferAssignment> assignment =
       RunBufferAssignment(module.get());
-  ASSERT_OK_AND_ASSIGN(
-      BufferAllocation * persistent,
-      assignment->AddPersistentAllocation(/*size=*/4, {1, 2, 3, 4}));
-  ASSERT_NE(persistent, nullptr);
-  const BufferAssignmentProto valid_proto = assignment->ToProto();
+  BufferAssignmentProto valid_proto = assignment->ToProto();
+  BufferAllocationProto* persistent = valid_proto.add_buffer_allocations();
+  persistent->set_index(assignment->Allocations().size());
+  persistent->set_size(4);
+  persistent->set_color(Layout::kDefaultMemorySpace);
+  persistent->set_is_persistent(true);
+  persistent->set_initial_data("\x01\x02\x03\x04", 4);
   auto from_proto = [&](const BufferAssignmentProto& proto) {
     return BufferAssignment::FromProto(proto, module.get(), &BufferSizeBytes,
                                        &alias_info_);

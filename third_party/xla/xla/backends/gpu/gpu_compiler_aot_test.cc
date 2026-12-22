@@ -31,9 +31,11 @@ limitations under the License.
 #include "mlir/IR/Builders.h"  // from @llvm-project
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/MLIRContext.h"
+#include "riegeli/bytes/string_reader.h"
 #include "riegeli/bytes/string_writer.h"
 #include "xla/backends/gpu/codegen/triton/support.h"
 #include "xla/backends/gpu/runtime/gpu_executable.h"
+#include "xla/backends/gpu/runtime/thunk.pb.h"
 #include "xla/backends/gpu/tests/hlo_pjrt_gpu_test_base.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/literal.h"
@@ -42,10 +44,12 @@ limitations under the License.
 #include "xla/service/compiled_module.h"
 #include "xla/service/compiler.h"
 #include "xla/service/executable.h"
+#include "xla/service/gpu/gpu_executable.pb.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/service/hlo_runner_interface.h"
 #include "xla/tests/literal_test_util.h"
 #include "xla/util/split_proto/split_executable_and_options_writer.h"
+#include "xla/util/split_proto/split_proto_reader.h"
 #include "xla/xla.pb.h"
 
 namespace xla {
@@ -268,9 +272,14 @@ TEST_F(GpuAotCompilationTest, ExportAndLoadExecutableWithRngGetAndUpdateState) {
   constexpr absl::string_view kHlo = R"hlo(
     HloModule RngAotTest
 
+    async_rng {
+      ROOT s = u64[2]{0} rng-get-and-update-state(), delta=65536
+    }
+
     ENTRY main {
       first = u64[2]{0} rng-get-and-update-state(), delta=131072
-      second = u64[2]{0} rng-get-and-update-state(), delta=65536
+      second = u64[2]{0} call(), to_apply=async_rng,
+        frontend_attributes={_xla_stream_annotation="1",inlineable="false"}
       ROOT tuple = (u64[2]{0}, u64[2]{0}) tuple(first, second)
     }
   )hlo";
@@ -286,6 +295,30 @@ TEST_F(GpuAotCompilationTest, ExportAndLoadExecutableWithRngGetAndUpdateState) {
       compiler()->CompileAheadOfTime(std::move(module), aot_options));
   ASSERT_OK_AND_ASSIGN(std::string serialized_aot_result,
                        aot_results[0]->SerializeAsString());
+
+  // Verify the AOT result emits RngGetAndUpdateStateThunkProto (both at top
+  // level and inside the annotated AsyncStartThunk) with no device binary.
+  GpuExecutableProto gpu_exec_proto;
+  ASSERT_OK(ReadSplitProto(
+      std::make_unique<riegeli::StringReader<>>(serialized_aot_result),
+      gpu_exec_proto));
+  EXPECT_THAT(gpu_exec_proto.binary(), IsEmpty());
+  int top_level_rng_thunks = 0;
+  int async_rng_thunks = 0;
+  for (const ThunkProto& thunk : gpu_exec_proto.thunks()) {
+    if (thunk.has_rng_get_and_update_state_thunk()) {
+      ++top_level_rng_thunks;
+    } else if (thunk.has_async_start_thunk()) {
+      for (const ThunkProto& inner :
+           thunk.async_start_thunk().thunks().thunks()) {
+        if (inner.has_rng_get_and_update_state_thunk()) {
+          ++async_rng_thunks;
+        }
+      }
+    }
+  }
+  EXPECT_EQ(top_level_rng_thunks, 1);
+  EXPECT_EQ(async_rng_thunks, 1);
 
   ExecutableAndOptionsProto proto;
   *proto.mutable_serialized_executable() = std::move(serialized_aot_result);
@@ -303,38 +336,42 @@ TEST_F(GpuAotCompilationTest, ExportAndLoadExecutableWithRngGetAndUpdateState) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<OpaqueExecutable> executable,
       test_runner().DeserializeExecutable(serialized_split_proto));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<OpaqueExecutable> other_executable,
+      test_runner().DeserializeExecutable(serialized_split_proto));
 
   constexpr uint64_t kInit = 0x7012395ULL;
   constexpr uint64_t kDeltaFirst = 131072ULL;
   constexpr uint64_t kDeltaSecond = 65536ULL;
+  auto expect_run = [](Literal& result, uint64_t base) {
+    std::vector<Literal> outputs = result.DecomposeTuple();
+    ASSERT_EQ(outputs.size(), 2);
+    EXPECT_EQ(outputs[0].Get<uint64_t>({1}), 0ULL);
+    EXPECT_EQ(outputs[1].Get<uint64_t>({1}), 0ULL);
+    if (outputs[0].Get<uint64_t>({0}) == base) {
+      EXPECT_EQ(outputs[1].Get<uint64_t>({0}), base + kDeltaFirst);
+    } else {
+      EXPECT_EQ(outputs[1].Get<uint64_t>({0}), base);
+      EXPECT_EQ(outputs[0].Get<uint64_t>({0}), base + kDeltaSecond);
+    }
+  };
 
   ASSERT_OK_AND_ASSIGN(Literal result1,
                        test_runner().ExecuteWithExecutable(
                            executable.get(), absl::Span<const Literal>{}));
-  std::vector<Literal> outputs1 = result1.DecomposeTuple();
-  ASSERT_EQ(outputs1.size(), 2);
-  const bool first_ran_first = outputs1[0].Get<uint64_t>({0}) == kInit;
-  if (first_ran_first) {
-    EXPECT_EQ(outputs1[0].Get<uint64_t>({0}), kInit);
-    EXPECT_EQ(outputs1[1].Get<uint64_t>({0}), kInit + kDeltaFirst);
-  } else {
-    EXPECT_EQ(outputs1[1].Get<uint64_t>({0}), kInit);
-    EXPECT_EQ(outputs1[0].Get<uint64_t>({0}), kInit + kDeltaSecond);
-  }
+  expect_run(result1, kInit);
 
   ASSERT_OK_AND_ASSIGN(Literal result2,
                        test_runner().ExecuteWithExecutable(
                            executable.get(), absl::Span<const Literal>{}));
-  std::vector<Literal> outputs2 = result2.DecomposeTuple();
-  ASSERT_EQ(outputs2.size(), 2);
-  const uint64_t run2_start = kInit + kDeltaFirst + kDeltaSecond;
-  if (first_ran_first) {
-    EXPECT_EQ(outputs2[0].Get<uint64_t>({0}), run2_start);
-    EXPECT_EQ(outputs2[1].Get<uint64_t>({0}), run2_start + kDeltaFirst);
-  } else {
-    EXPECT_EQ(outputs2[1].Get<uint64_t>({0}), run2_start);
-    EXPECT_EQ(outputs2[0].Get<uint64_t>({0}), run2_start + kDeltaSecond);
-  }
+  expect_run(result2, kInit + kDeltaFirst + kDeltaSecond);
+
+  // A separately deserialized executable maintains its own RngState.
+  ASSERT_OK_AND_ASSIGN(
+      Literal other_result,
+      test_runner().ExecuteWithExecutable(other_executable.get(),
+                                          absl::Span<const Literal>{}));
+  expect_run(other_result, kInit);
 }
 
 }  // namespace gpu

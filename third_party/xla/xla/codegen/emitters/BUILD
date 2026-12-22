@@ -324,7 +324,6 @@ cc_library(
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings:string_view",
-        "@com_google_absl//absl/types:span",
         "@llvm-project//llvm:Support",
         "@llvm-project//mlir:DLTIDialect",
         "@llvm-project//mlir:FuncDialect",
@@ -338,7 +337,6 @@ xla_cc_test(
     srcs = ["kernel_api_builder_test.cc"],
     deps = [
         ":kernel_api_builder",
-        ":kernel_arguments",
         "//xla:shape_util",
         "//xla:xla_data_proto_cc",
         "//xla/codegen:kernel_spec",

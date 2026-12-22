@@ -41,6 +41,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/collective_thunk.h"
 #include "xla/backends/gpu/runtime/gpu_executable.h"
 #include "xla/backends/gpu/runtime/host_send_recv_thunk.h"
+#include "xla/backends/gpu/runtime/rng_get_and_update_state_thunk.h"
 #include "xla/backends/gpu/runtime/sequential_thunk.h"
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/thunk_emitter/execution_stream_assignment.h"
@@ -325,7 +326,7 @@ class ThunkEmitter {
 
   absl::StatusOr<ThunkSequence> EmitRngSeed(const HloInstruction* instr);
 
-  Future<ThunkSequence> EmitRngGetAndUpdateState(
+  absl::StatusOr<ThunkSequence> EmitRngGetAndUpdateState(
       const HloRngGetAndUpdateStateInstruction* instr);
 
   Future<ThunkSequence> EmitSliceToDynamic(
@@ -364,6 +365,11 @@ class ThunkEmitter {
 
   // Completion events shared by host-transfer send/recv start and done thunks.
   std::shared_ptr<HostSendRecvAsyncEvents> send_recv_events_;
+
+  // Host counter shared by all RngGetAndUpdateStateThunk instances emitted for
+  // the executable. Created lazily on the first rng-get-and-update-state op
+  // during synchronous HLO traversal.
+  std::shared_ptr<RngState> rng_state_;
 
   // Maps async-start instructions to their AsyncExecution so that the
   // corresponding async-done can emit an AsyncDoneThunk sharing the same

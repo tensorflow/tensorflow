@@ -80,7 +80,6 @@ limitations under the License.
 #include "xla/backends/gpu/codegen/kernels/ptx_custom_kernel.h"
 #include "xla/backends/gpu/codegen/pad_to_static.h"
 #include "xla/backends/gpu/codegen/pdl_utils.h"
-#include "xla/backends/gpu/codegen/rng_get_and_update_state.h"
 #include "xla/backends/gpu/codegen/slice_to_dynamic.h"
 #include "xla/backends/gpu/codegen/sort.h"
 #include "xla/backends/gpu/codegen/triton/triton_kernel_source.h"
@@ -143,6 +142,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/ragged_all_to_all_thunk.h"
 #include "xla/backends/gpu/runtime/recv_thunk.h"
 #include "xla/backends/gpu/runtime/replica_id_thunk.h"
+#include "xla/backends/gpu/runtime/rng_get_and_update_state_thunk.h"
 #include "xla/backends/gpu/runtime/rng_seed_thunk.h"
 #include "xla/backends/gpu/runtime/send_thunk.h"
 #include "xla/backends/gpu/runtime/sequential_thunk.h"
@@ -2137,9 +2137,22 @@ Future<ThunkSequence> ThunkEmitter::EmitCall(const HloInstruction* instr) {
   return EmitHloComputation(computation);
 }
 
-Future<ThunkSequence> ThunkEmitter::EmitRngGetAndUpdateState(
+absl::StatusOr<ThunkSequence> ThunkEmitter::EmitRngGetAndUpdateState(
     const HloRngGetAndUpdateStateInstruction* instr) {
-  return gpu::EmitRngGetAndUpdateState(instr, thunk_emitter_context_);
+  ABSL_ASSIGN_OR_RETURN(BufferAllocation::Slice result_slice,
+                   GetAllocationSlice(instr, {}));
+  std::shared_ptr<RngState> rng_state = rng_state_;
+  if (rng_state == nullptr) {
+    rng_state = std::make_shared<RngState>(
+        thunk_emitter_context_->gpu_topology().num_devices_per_host());
+  }
+  ABSL_ASSIGN_OR_RETURN(std::unique_ptr<RngGetAndUpdateStateThunk> thunk,
+                   RngGetAndUpdateStateThunk::Create(
+                       Thunk::ThunkInfo::WithProfileAnnotation(
+                           instr, thunk_emitter_context_->GetNextThunkId()),
+                       result_slice, instr->delta(), rng_state));
+  rng_state_ = std::move(rng_state);
+  return ThunkSequence::Of(std::move(thunk));
 }
 
 Future<ThunkSequence> ThunkEmitter::EmitSort(const HloSortInstruction* sort) {
@@ -3262,21 +3275,6 @@ absl::StatusOr<CompileModuleResults> CompileModuleToThunks(
                    RunBufferAssignment(hlo_module, gpu_topology, alias_info,
                                        std::move(buffer_size_bytes_function)));
 
-  std::optional<BufferAllocation::Slice> rng_state_slice;
-  if (absl::c_any_of(
-          hlo_module->computations(), [](const HloComputation* computation) {
-            return absl::c_any_of(
-                computation->instructions(), [](const HloInstruction* instr) {
-                  return instr->opcode() == HloOpcode::kRngGetAndUpdateState;
-                });
-          })) {
-    ABSL_ASSIGN_OR_RETURN(BufferAllocation * rng_state_allocation,
-                     results.buffer_assignment->AddPersistentAllocation(
-                         kRngStateSizeBytes, RngStateInitialBytes()));
-    rng_state_slice = BufferAllocation::Slice(
-        rng_state_allocation, /*offset=*/0, rng_state_allocation->size(), U64);
-  }
-
   ABSL_ASSIGN_OR_RETURN(results.output_info,
                    GetOutputInfo(*hlo_module, *results.buffer_assignment));
 
@@ -3296,7 +3294,7 @@ absl::StatusOr<CompileModuleResults> CompileModuleToThunks(
       results.execution_stream_assignment.get(), platform_id->ToName(),
       gpu_topology, borrowed_context->get(), llvm::Triple(target_triple),
       data_layout, compiler, std::move(cpu_target_machine_options),
-      mlir_context_pool, rng_state_slice);
+      mlir_context_pool);
   ThunkEmitter thunk_emitter(&thunk_emitter_context, &llvm_options_lock);
 
   const DebugOptions& options = hlo_module->config().debug_options();

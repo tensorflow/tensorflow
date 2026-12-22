@@ -460,19 +460,6 @@ class BufferAssignment {
   BufferAllocation* NewEmptyAllocation(int64_t size,
                                        LogicalBuffer::Color color);
 
-  // Creates and appends an executable scoped persistent BufferAllocation of
-  // `size` bytes in the default memory space, initialized with `initial_data`
-  // (or zero initialized when empty). Because `allocations_` is a
-  // `std::vector`, every call to `AddPersistentAllocation` must complete before
-  // retaining any `BufferAllocation*` or `BufferAllocation::Slice` from
-  // `Allocations()` or an earlier `AddPersistentAllocation` call.
-  //
-  // REQUIRES:
-  // - `size > 0`
-  // - `initial_data.empty() || initial_data.size() == size`
-  absl::StatusOr<BufferAllocation*> AddPersistentAllocation(
-      int64_t size, std::vector<uint8_t> initial_data = {});
-
   int64_t HloBufferSize(const HloBuffer& buffer) {
     DCHECK_GE(buffer.id(), 0);
     DCHECK_LT(static_cast<size_t>(buffer.id()), cached_buffer_sizes_.size());
