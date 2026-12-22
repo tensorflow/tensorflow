@@ -123,6 +123,12 @@ bool GrpcMaybeParseProto(::grpc::ByteBuffer* src, protobuf::Message* dst);
 ::grpc::Status GrpcMaybeUnparseProto(const std::string& src,
                                      ::grpc::ByteBuffer* dst);
 
+// Shallow-copy pre-serialized ByteBuffer src into *dst via gRPC's ref-counted
+// slice sharing (no payload bytes are copied or re-serialized). Returns an
+// INTERNAL status if src is not initialized.
+::grpc::Status GrpcMaybeUnparseProto(const ::grpc::ByteBuffer& src,
+                                     ::grpc::ByteBuffer* dst);
+
 // Copy grpc buffer src to string *dst.
 bool GrpcMaybeParseProto(::grpc::ByteBuffer* src, std::string* dst);
 

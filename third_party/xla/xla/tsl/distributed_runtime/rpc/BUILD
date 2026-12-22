@@ -73,8 +73,10 @@ tsl_cc_test(
         "no_mac",
     ],
     deps = [
+        ":grpc_state",
         ":grpc_util",
         ":test_request_proto_cc_impl",
+        "//xla/tsl/platform:env",
         "//xla/tsl/platform:errors",
         "//xla/tsl/platform:test",
         "//xla/tsl/platform:test_benchmark",
@@ -82,6 +84,7 @@ tsl_cc_test(
         "//xla/tsl/util/proto:proto_matchers",
         "@com_google_absl//absl/status",
         "@grpc//:grpc++",
+        "@grpc//:grpc_security_base",
     ],
 )
 
@@ -153,8 +156,11 @@ cc_library(
         "//xla/tsl/platform:env",
         "//xla/tsl/platform:errors",
         "//xla/tsl/util:env_var",
+        "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
         "@grpc//:grpc++",
         "@tsl//tsl/platform:strcat",
     ],
