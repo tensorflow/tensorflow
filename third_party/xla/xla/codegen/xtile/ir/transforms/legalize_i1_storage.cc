@@ -167,6 +167,32 @@ mlir::LogicalResult RewriteExtractTileOp(ExtractTileOp op,
   return mlir::success();
 }
 
+mlir::LogicalResult RewriteGatherOp(GatherOp op,
+                                    mlir::PatternRewriter& rewriter) {
+  mlir::RankedTensorType result_type = op.getType();
+  if (!result_type.getElementType().isInteger(1)) {
+    return rewriter.notifyMatchFailure(op, "not an i1 gather");
+  }
+  auto cast_op =
+      op.getSource().getDefiningOp<mlir::UnrealizedConversionCastOp>();
+  if (!cast_op || cast_op.getInputs().size() != 1) {
+    return rewriter.notifyMatchFailure(op,
+                                       "source is not an i8 -> i1 memref cast");
+  }
+
+  mlir::Location loc = op.getLoc();
+  mlir::Value i8_source = cast_op.getInputs().front();
+  mlir::RankedTensorType i8_tensor_type =
+      result_type.clone(MemoryStorageType(result_type.getElementType()));
+  auto loaded_i8 = GatherOp::create(
+      rewriter, loc, i8_tensor_type, i8_source, op.getOffsets(),
+      op.getStridesAttr(), op.getBatchBoundsAttr(), op.getIndexBatchDimsAttr(),
+      op.getWindowDimsAttr(), op.getWindowStepsAttr());
+  rewriter.replaceOp(op, UnpackFromMemoryStorage(rewriter, loc, loaded_i8,
+                                                 result_type.getElementType()));
+  return mlir::success();
+}
+
 mlir::LogicalResult RewriteInsertTileOp(InsertTileOp op,
                                         mlir::PatternRewriter& rewriter) {
   mlir::RankedTensorType source_type = op.getSource().getType();
@@ -205,6 +231,9 @@ std::optional<llvm::StringRef> UnlegalizedI1Reason(mlir::Operation* op) {
   if (mlir::isa<ExtractTileOp>(op)) {
     return "failed to legalize i1 tile extract";
   }
+  if (mlir::isa<GatherOp>(op)) {
+    return "failed to legalize i1 gather";
+  }
   return "failed to legalize i1 tile insert";
 }
 
@@ -226,6 +255,7 @@ struct LegalizeI1StoragePass
     patterns.add(RewriteSelectBufferOp);
     patterns.add(RewriteReinterpretCastOp);
     patterns.add(RewriteExtractTileOp);
+    patterns.add(RewriteGatherOp);
     patterns.add(RewriteInsertTileOp);
     if (mlir::failed(
             mlir::applyPatternsGreedily(getOperation(), std::move(patterns)))) {

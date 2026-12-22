@@ -86,3 +86,34 @@ module {
     xtile.return
   }
 }
+
+// -----
+
+module {
+  // CHECK-LABEL: xtile.entry_func @gather_e8m0(
+  // CHECK-SAME: %[[SRC:[^:]+]]: memref<16x8xi8, #xtile.layout<[1, 0]>>,
+  // CHECK-SAME: %[[IDX:[^:]+]]: memref<4xi32>,
+  // CHECK-SAME: %[[DST:[^:]+]]: memref<4x1x4xi8, #xtile.layout<[2, 1, 0]>>,
+  xtile.entry_func @gather_e8m0(
+      %src: memref<16x8xf8E8M0FNU, #xtile.layout<[1, 0]>>,
+      %idx: memref<4xi32>,
+      %dst: memref<4x1x4xf8E8M0FNU, #xtile.layout<[2, 1, 0]>>,
+      %tile_id: index) {
+    %c0 = arith.constant 0 : index
+    // CHECK: %[[TIDX:.*]] = xtile.extract %[[IDX]]
+    // CHECK: %[[G:.*]] = xtile.gather %[[SRC]][%[[TIDX]], %{{.*}} : tensor<4xi32>, index]
+    // CHECK-SAME: <strides = [1, 1], batch_bounds = [4], index_batch_dims = [0]>
+    // CHECK-SAME: : memref<16x8xi8, #xtile.layout<[1, 0]>> -> tensor<4x1x4xi8>
+    // CHECK: xtile.insert %[[G]] into %[[DST]]
+    %tidx = xtile.extract %idx[%c0] [4] [1] : memref<4xi32> -> tensor<4xi32>
+    %g = xtile.gather %src[%tidx, %c0 : tensor<4xi32>, index] <
+      strides = [1, 1],
+      batch_bounds = [4],
+      index_batch_dims = [0]
+    > : memref<16x8xf8E8M0FNU, #xtile.layout<[1, 0]>> -> tensor<4x1x4xf8E8M0FNU>
+    xtile.insert %g into %dst[%c0, %c0, %c0] [4, 1, 4] [1, 1, 1]
+      : tensor<4x1x4xf8E8M0FNU>
+      -> memref<4x1x4xf8E8M0FNU, #xtile.layout<[2, 1, 0]>>
+    xtile.return
+  }
+}

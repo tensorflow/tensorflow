@@ -785,3 +785,375 @@ xtile.entry_func @phase_overlapping_barriers(%s: memref<2xi64>, %r: index, %p: i
   ^bb0(%lp: index):
     xtile.barrier %s, %r, %e, %lp <barrier_mode = pairwise_symmetric, signal_stride = 2, barrier_index = 1> : memref<2xi64> } // expected-error {{incompatible barrier mode or signal_stride in entry function}}
   xtile.return }
+
+// -----
+
+func.func @gather_indirect(
+    %src: memref<200x64xf32>, %idx: tensor<4xi32>, %off: index)
+    -> tensor<4x1x32xf32> {
+  %0 = xtile.gather %src[%idx, %off : tensor<4xi32>, index] <
+    strides = [1, 1],
+    batch_bounds = [4],
+    index_batch_dims = [0]
+  > : memref<200x64xf32> -> tensor<4x1x32xf32>
+  return %0 : tensor<4x1x32xf32>
+}
+
+// -----
+
+func.func @gather_windowed(
+    %src: memref<16x16xf32>, %off0: index, %off1: index)
+    -> tensor<4x4x8x8xf32> {
+  %0 = xtile.gather %src[%off0, %off1 : index, index] <
+    strides = [2, 2],
+    batch_bounds = [3, 3],
+    window_dims = [0, 1],
+    window_steps = [1, 1]
+  > : memref<16x16xf32> -> tensor<4x4x8x8xf32>
+  return %0 : tensor<4x4x8x8xf32>
+}
+
+// -----
+
+func.func @gather_combined_window_and_index(
+    %src: memref<100x64xf32>, %idx: tensor<4xi32>, %off: index)
+    -> tensor<4x4x1x8xf32> {
+  %0 = xtile.gather %src[%idx, %off : tensor<4xi32>, index] <
+    strides = [1, 1],
+    batch_bounds = [3, 4],
+    index_batch_dims = [1],
+    window_dims = [1],
+    window_steps = [1]
+  > : memref<100x64xf32> -> tensor<4x4x1x8xf32>
+  return %0 : tensor<4x4x1x8xf32>
+}
+
+// -----
+
+func.func @gather_bad_result_shape(
+    %src: memref<200x64xf32>, %idx: tensor<4xi32>, %off: index)
+    -> tensor<4x32xf32> {
+  // expected-error@+1 {{result rank (2) must be greater than source rank (2)}}
+  %0 = xtile.gather %src[%idx, %off : tensor<4xi32>, index] <
+    strides = [1, 1],
+    batch_bounds = [4],
+    index_batch_dims = [0]
+  > : memref<200x64xf32> -> tensor<4x32xf32>
+  return %0 : tensor<4x32xf32>
+}
+
+// -----
+
+func.func @gather_bad_offset_shape(
+    %src: memref<200x64xf32>, %idx: tensor<8xi32>, %off: index)
+    -> tensor<4x1x32xf32> {
+  // expected-error@+1 {{offset #0 dim 0 (8) does not match batch_shape[0] (4)}}
+  %0 = xtile.gather %src[%idx, %off : tensor<8xi32>, index] <
+    strides = [1, 1],
+    batch_bounds = [4],
+    index_batch_dims = [0]
+  > : memref<200x64xf32> -> tensor<4x1x32xf32>
+  return %0 : tensor<4x1x32xf32>
+}
+
+// -----
+
+func.func @gather_bad_window_dim(
+    %src: memref<16x16xf32>, %off0: index, %off1: index)
+    -> tensor<4x8x8xf32> {
+  // expected-error@+1 {{window_dims[0] (2) out of range [0, 2)}}
+  %0 = xtile.gather %src[%off0, %off1 : index, index] <
+    strides = [1, 1],
+    batch_bounds = [3],
+    window_dims = [2],
+    window_steps = [1]
+  > : memref<16x16xf32> -> tensor<4x8x8xf32>
+  return %0 : tensor<4x8x8xf32>
+}
+
+// -----
+
+func.func @gather_shared_batch_axis(
+    %src: memref<16x16xf32>, %idx0: tensor<4xi32>, %idx1: tensor<4xi32>)
+    -> tensor<4x1x1xf32> {
+  %0 = xtile.gather %src[%idx0, %idx1 : tensor<4xi32>, tensor<4xi32>] <
+    strides = [1, 1],
+    batch_bounds = [4],
+    index_batch_dims = [0, 0]
+  > : memref<16x16xf32> -> tensor<4x1x1xf32>
+  return %0 : tensor<4x1x1xf32>
+}
+
+// -----
+
+func.func @gather_unsorted_offset_batch_dims(
+    %src: memref<16xf32>, %idx: tensor<4x8xi32>) -> tensor<8x4x1xf32> {
+  // expected-error@+1 {{index_batch_dims for offset #0 must be strictly ascending}}
+  %0 = xtile.gather %src[%idx : tensor<4x8xi32>] <
+    strides = [1],
+    batch_bounds = [8, 4],
+    index_batch_dims = [1, 0]
+  > : memref<16xf32> -> tensor<8x4x1xf32>
+  return %0 : tensor<8x4x1xf32>
+}
+
+// -----
+
+func.func @gather_duplicate_offset_batch_dims(
+    %src: memref<16xf32>, %idx: tensor<4x4xi32>) -> tensor<4x1xf32> {
+  // expected-error@+1 {{index_batch_dims for offset #0 must be strictly ascending}}
+  %0 = xtile.gather %src[%idx : tensor<4x4xi32>] <
+    strides = [1],
+    batch_bounds = [4],
+    index_batch_dims = [0, 0]
+  > : memref<16xf32> -> tensor<4x1xf32>
+  return %0 : tensor<4x1xf32>
+}
+
+// -----
+
+func.func @gather_dynamic_tile_dim(
+    %src: memref<16xf32>, %off: index) -> tensor<4x?xf32> {
+  // expected-error@+1 {{tile_shape[0] must be a positive static dimension}}
+  %0 = xtile.gather %src[%off : index] <
+    strides = [1],
+    batch_bounds = [3],
+    window_dims = [0],
+    window_steps = [1]
+  > : memref<16xf32> -> tensor<4x?xf32>
+  return %0 : tensor<4x?xf32>
+}
+
+// -----
+
+func.func @gather_zero_tile_dim(
+    %src: memref<16xf32>, %off: index) -> tensor<4x0xf32> {
+  // expected-error@+1 {{tile_shape[0] must be a positive static dimension}}
+  %0 = xtile.gather %src[%off : index] <
+    strides = [1],
+    batch_bounds = [3],
+    window_dims = [0],
+    window_steps = [1]
+  > : memref<16xf32> -> tensor<4x0xf32>
+  return %0 : tensor<4x0xf32>
+}
+
+// -----
+
+func.func @gather_dynamic_source_dim(
+    %src: memref<?xf32>, %off: index) -> tensor<4x4xf32> {
+  // expected-error@+1 {{source must have static shape, got 'memref<?xf32>'}}
+  %0 = xtile.gather %src[%off : index] <
+    strides = [1],
+    batch_bounds = [3],
+    window_dims = [0],
+    window_steps = [1]
+  > : memref<?xf32> -> tensor<4x4xf32>
+  return %0 : tensor<4x4xf32>
+}
+
+// -----
+
+func.func @gather_rank0_tensor_offset(
+    %src: memref<16xf32>, %idx: tensor<i32>) -> tensor<4x4xf32> {
+  // expected-error@+1 {{offset #0 must have rank >= 1; use a scalar index}}
+  %0 = xtile.gather %src[%idx : tensor<i32>] <
+    strides = [1],
+    batch_bounds = [3],
+    window_dims = [0],
+    window_steps = [1]
+  > : memref<16xf32> -> tensor<4x4xf32>
+  return %0 : tensor<4x4xf32>
+}
+
+// -----
+
+func.func @gather_element_type_mismatch(
+    %src: memref<16xf32>, %off: index) -> tensor<4x4xf16> {
+  // expected-error@+1 {{source element type: 'f32' does not match element type of result: 'f16'}}
+  %0 = xtile.gather %src[%off : index] <
+    strides = [1],
+    batch_bounds = [3],
+    window_dims = [0],
+    window_steps = [1]
+  > : memref<16xf32> -> tensor<4x4xf16>
+  return %0 : tensor<4x4xf16>
+}
+
+// -----
+
+func.func @gather_wrong_offset_count(
+    %src: memref<16x16xf32>, %off: index) -> tensor<4x4x4xf32> {
+  // expected-error@+1 {{expected 2 offset operands, got 1}}
+  %0 = xtile.gather %src[%off : index] <
+    strides = [1, 1],
+    batch_bounds = [3],
+    window_dims = [0],
+    window_steps = [1]
+  > : memref<16x16xf32> -> tensor<4x4x4xf32>
+  return %0 : tensor<4x4x4xf32>
+}
+
+// -----
+
+func.func @gather_wrong_strides_size(
+    %src: memref<16x16xf32>, %off: index) -> tensor<4x4x4xf32> {
+  // expected-error@+1 {{strides size: 1 does not match rank of source: 2}}
+  %0 = xtile.gather %src[%off, %off : index, index] <
+    strides = [1],
+    batch_bounds = [3],
+    window_dims = [0],
+    window_steps = [1]
+  > : memref<16x16xf32> -> tensor<4x4x4xf32>
+  return %0 : tensor<4x4x4xf32>
+}
+
+// -----
+
+func.func @gather_wrong_batch_bounds_size(
+    %src: memref<16xf32>, %off: index) -> tensor<4x4xf32> {
+  // expected-error@+1 {{batch_bounds size (2) must match batch_shape size (1)}}
+  %0 = xtile.gather %src[%off : index] <
+    strides = [1],
+    batch_bounds = [3, 1],
+    window_dims = [0],
+    window_steps = [1]
+  > : memref<16xf32> -> tensor<4x4xf32>
+  return %0 : tensor<4x4xf32>
+}
+
+// -----
+
+func.func @gather_zero_batch_dim(
+    %src: memref<16xf32>, %off: index) -> tensor<0x4xf32> {
+  // expected-error@+1 {{batch_shape[0] must be positive, got 0}}
+  %0 = xtile.gather %src[%off : index] <
+    strides = [1],
+    batch_bounds = [0],
+    window_dims = [0],
+    window_steps = [1]
+  > : memref<16xf32> -> tensor<0x4xf32>
+  return %0 : tensor<0x4xf32>
+}
+
+// -----
+
+func.func @gather_dynamic_batch_dim(
+    %src: memref<16xf32>, %off: index) -> tensor<?x4xf32> {
+  // expected-error@+1 {{batch_shape[0] must be positive}}
+  %0 = xtile.gather %src[%off : index] <
+    strides = [1],
+    batch_bounds = [1],
+    window_dims = [0],
+    window_steps = [1]
+  > : memref<16xf32> -> tensor<?x4xf32>
+  return %0 : tensor<?x4xf32>
+}
+
+// -----
+
+func.func @gather_batch_bound_too_large(
+    %src: memref<16xf32>, %off: index) -> tensor<4x4xf32> {
+  // expected-error@+1 {{batch_bounds[0] (5) must be in [0, 4]}}
+  %0 = xtile.gather %src[%off : index] <
+    strides = [1],
+    batch_bounds = [5],
+    window_dims = [0],
+    window_steps = [1]
+  > : memref<16xf32> -> tensor<4x4xf32>
+  return %0 : tensor<4x4xf32>
+}
+
+// -----
+
+func.func @gather_batch_bound_negative(
+    %src: memref<16xf32>, %off: index) -> tensor<4x4xf32> {
+  // expected-error@+1 {{batch_bounds[0] (-1) must be in [0, 4]}}
+  %0 = xtile.gather %src[%off : index] <
+    strides = [1],
+    batch_bounds = [-1],
+    window_dims = [0],
+    window_steps = [1]
+  > : memref<16xf32> -> tensor<4x4xf32>
+  return %0 : tensor<4x4xf32>
+}
+
+// -----
+
+func.func @gather_non_integer_tensor_offset(
+    %src: memref<16xf32>, %idx: tensor<4xf32>) -> tensor<4x1xf32> {
+  // expected-error@+1 {{offset #0 must be an index or an integer tensor}}
+  %0 = xtile.gather %src[%idx : tensor<4xf32>] <
+    strides = [1],
+    batch_bounds = [4],
+    index_batch_dims = [0]
+  > : memref<16xf32> -> tensor<4x1xf32>
+  return %0 : tensor<4x1xf32>
+}
+
+// -----
+
+func.func @gather_too_few_index_batch_dims(
+    %src: memref<16xf32>, %idx: tensor<4xi32>) -> tensor<4x1xf32> {
+  // expected-error@+1 {{index_batch_dims has too few entries for offset #0}}
+  %0 = xtile.gather %src[%idx : tensor<4xi32>] <
+    strides = [1],
+    batch_bounds = [4],
+    index_batch_dims = []
+  > : memref<16xf32> -> tensor<4x1xf32>
+  return %0 : tensor<4x1xf32>
+}
+
+// -----
+
+func.func @gather_index_batch_dim_out_of_range(
+    %src: memref<16xf32>, %idx: tensor<4xi32>) -> tensor<4x1xf32> {
+  // expected-error@+1 {{index_batch_dims entry 1 out of range}}
+  %0 = xtile.gather %src[%idx : tensor<4xi32>] <
+    strides = [1],
+    batch_bounds = [4],
+    index_batch_dims = [1]
+  > : memref<16xf32> -> tensor<4x1xf32>
+  return %0 : tensor<4x1xf32>
+}
+
+// -----
+
+func.func @gather_too_many_index_batch_dims(
+    %src: memref<16xf32>, %idx: tensor<4xi32>) -> tensor<4x1xf32> {
+  // expected-error@+1 {{sum of tensor offset ranks (1) does not match index_batch_dims size (2)}}
+  %0 = xtile.gather %src[%idx : tensor<4xi32>] <
+    strides = [1],
+    batch_bounds = [4],
+    index_batch_dims = [0, 0]
+  > : memref<16xf32> -> tensor<4x1xf32>
+  return %0 : tensor<4x1xf32>
+}
+
+// -----
+
+func.func @gather_window_steps_size_mismatch(
+    %src: memref<16xf32>, %off: index) -> tensor<4x4xf32> {
+  // expected-error@+1 {{window_dims size (1) must match window_steps size (0)}}
+  %0 = xtile.gather %src[%off : index] <
+    strides = [1],
+    batch_bounds = [3],
+    window_dims = [0],
+    window_steps = []
+  > : memref<16xf32> -> tensor<4x4xf32>
+  return %0 : tensor<4x4xf32>
+}
+
+// -----
+
+func.func @gather_excess_window_dims(
+    %src: memref<16x16xf32>, %off: index) -> tensor<4x4x4xf32> {
+  // expected-error@+1 {{window_dims size (2) exceeds batch_shape size (1)}}
+  %0 = xtile.gather %src[%off, %off : index, index] <
+    strides = [1, 1],
+    batch_bounds = [3],
+    window_dims = [0, 1],
+    window_steps = [1, 1]
+  > : memref<16x16xf32> -> tensor<4x4x4xf32>
+  return %0 : tensor<4x4x4xf32>
+}
