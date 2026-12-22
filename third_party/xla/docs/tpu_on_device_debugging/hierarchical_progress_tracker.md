@@ -1,5 +1,6 @@
 <!-- disableFinding("hang") -->
 <!-- disableFinding("hung") -->
+<!-- disableFinding(LINK_RELATIVE_G3DOC) -->
 
 # Debugging hangs: Hierarchical program progress tracker
 
@@ -13,8 +14,8 @@ be accessed directly.
 The TPU program consists of HLOs or kernels executed in some order based on
 control flow of the top program level (TLP). Major HLO level control flow
 primitives are
-[conditional](https://openxla.org/xla/operation_semantics#conditional) and
-[while](https://openxla.org/xla/operation_semantics#while) HLOs.
+[conditional](../operation_semantics.md#conditional) and
+[while](../operation_semantics.md#while) HLOs.
 
 Technically, actual control flow on each of the cores (the program is executed
 on) does not have to match exactly (though control flow differences must comply

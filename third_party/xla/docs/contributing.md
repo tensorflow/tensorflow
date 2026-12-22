@@ -107,7 +107,7 @@ the XLA runner could load and execute the program. That means that there should
 be no pointers to `HloInstruction` or to other parts of the compiler or the
 `StreamExecutor`.
 
-##### GPU Compatibility Window {#gpu-compatibility-window}
+##### GPU Compatibility Window
 
 XLA:GPU guarantees 6 months of backward compatibility (runtimes must execute
 programs compiled up to 6 months earlier) and 2 weeks of forward compatibility

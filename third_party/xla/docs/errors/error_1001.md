@@ -40,7 +40,7 @@ and
 These errors are typically caused by an internal compiler bug or by a
 custom kernel exceeding its allocation limit.
 
-## Usable Limits {#usable-limits}
+## Usable Limits
 
 Different TPU hardware have different Vmem sizes. In addition, different
 hardware may reserve different amounts of Vmem for various activities, thereby
@@ -74,7 +74,7 @@ Ran out of memory in memory space vmem while allocating on stack for %my-custom-
 ```
 
 -   **Custom kernel scoped Vmem OOM**: If the error points to a custom kernel →
-    Jump to [Retune the Kernel](#retune_the_kernel).
+    Jump to [Retune the Kernel](#retune-the-kernel).
 -   **Non-kernel Vmem issues**: If the Vmem OOM occurs due to a
     non-custom-kernel op, it is likely an internal compiler bug.
     [Please file a bug report on XLA](https://github.com/openxla/xla) with an

@@ -102,6 +102,8 @@ instance during TPU program execution.
 
 ![XSC report with silent reporting enabled, an SDC event is logged for all-reduce.3 and following operations sum.3 and all-reduce.10 are logged without errors](./images/xsc_silent_reporting.png)
 
+<a id="fine_level_hlo_filtering"></a>
+
 ### Fine-level HLO filtering
 
 By default, all HLOs are included in instrumentation. Filtering for certain HLOs

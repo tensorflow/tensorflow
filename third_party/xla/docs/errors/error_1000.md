@@ -1,3 +1,5 @@
+<!-- disableFinding(LINK_RELATIVE_G3DOC) -->
+
 # Error code: E1000
 
 **Category:** Compile Time: HBM OOM
@@ -47,14 +49,14 @@ OOM below best describes your error:
 -   **"TC Hbm usage: X, SC Hbm usage Y":** If the error explicitly breaks down
     HBM usage, the aggregate TensorCore (TC) + SparseCore (SC) usage exceeds the
     HBM limit. → Jump to
-    [Scenario 1. Balance TC and SC HBM usage](#scenario_1_balance_tc_and_sc_hbm_usage).
+    [Scenario 1. Balance TC and SC HBM usage](#scenario-1-balance-tc-and-sc-hbm-usage).
 -   **"Ran out of memory in memory space HBM"**: Check the logs for an
     enumeration of the largest allocations on HBM.
     -   In case one or more unexpectedly large tensors (e.g. > 50% of HBM limit)
         are present → Jump to
-        [Scenario 2. Out of memory due to unexpectedly large allocations](#scenario_2_out_of_memory_due_to_unexpectedly_large_allocations).
+        [Scenario 2. Out of memory due to unexpectedly large allocations](#scenario-2-out-of-memory-due-to-unexpectedly-large-allocations).
     -   If no unexpectedly large tensors are present in the logs → Jump to
-        [Scenario 3. Out of memory due to aggregate allocations](#scenario_3_out_of_memory_due_to_aggregate_allocations).
+        [Scenario 3. Out of memory due to aggregate allocations](#scenario-3-out-of-memory-due-to-aggregate-allocations).
 
 ---
 
@@ -84,7 +86,7 @@ the HBM limit. Compare the two values to identify the bottleneck:
         for more ideas.
 -   **High TensorCore usage**
     -   Proceed to
-        [Scenario 2](#scenario_2_out_of_memory_due_to_unexpectedly_large_allocations).
+        [Scenario 2](#scenario-2-out-of-memory-due-to-unexpectedly-large-allocations).
 -   **Balanced**
     -   If neither is individually excessive but the sum is too high, you are at
         the chip's capacity. You must try lowering usage of both components.
@@ -252,7 +254,7 @@ since it can adversely affect performance.
 
 #### Scenario 3.F Use advanced profiling tools
 
-[Debug OOM errors with XProf](https://openxla.org/xla/oom_debugging.md) provides
+[Debug OOM errors with XProf](../oom_debugging.md) provides
 a tutorial on using the
 [XProf Memory Viewer](https://openxla.org/xprof/memory_viewer) to visualize the
 compiler's view of HBM usage.

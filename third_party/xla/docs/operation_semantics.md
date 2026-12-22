@@ -861,7 +861,7 @@ For example, if `operand` is a scalar `f32` with value `2.0f`, and
 `f32[2, 3]` and all the values in the result will be `2.0f`.
 
 For StableHLO information see
-[StableHLO - broadcast](https://openxla.org/stablehlo/spec#broadcast).
+[StableHLO - broadcast_in_dim](https://openxla.org/stablehlo/spec#broadcast_in_dim).
 
 ### BroadcastInDim
 
@@ -1858,9 +1858,9 @@ batch_group_count, precision_config, preferred_element_type)`**
 
 Increasing levels of controls are available for `Conv`:
 
--   [ConvWithGeneralPadding](#ConvWithGeneralPadding)
--   [ConvWithGeneralDimensions](#ConvWithGeneralDimensions)
--   [ConvGeneral](#ConvGeneral)
+-   [ConvWithGeneralPadding](#convwithgeneralpadding)
+-   [ConvWithGeneralDimensions](#convwithgeneraldimensions)
+-   [ConvGeneral](#convgeneral)
 -   [ConvGeneralDilated](#convgeneraldilated)
 
 Let n be the number of spatial dimensions. The `lhs` argument is an
@@ -2328,7 +2328,7 @@ allows for some hardware backends to instead accumulate in a different type and
 convert to the preferred output type.
 
 For StableHLO information see
-[StableHLO - dot](https://openxla.org/stablehlo/spec#dot).
+[StableHLO - dot_general](https://openxla.org/stablehlo/spec#dot_general).
 
 ### DotGeneral
 

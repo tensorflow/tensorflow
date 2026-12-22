@@ -300,6 +300,8 @@ time hlo-opt --passes=reduce-window-rewriter,scatter_simplifier
 --xla_reduce_window_rewrite_base_length=128 input.hlo
 ```
 
+<a id="hlo_opt_convert_hlo_module_formats"></a>
+
 ## [`hlo-opt`] Convert HLO Module Formats
 
 ```

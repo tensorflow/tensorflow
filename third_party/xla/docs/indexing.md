@@ -23,7 +23,7 @@ XLA uses several bespoke solutions to reason about coalescing, operand
 utilization, and tiling schemes (more details below). The goal of indexing
 analysis is providing a reusable component for such use cases. Indexing analysis
 is built on
-[XLA's custom `SymbolicExpr` and `SymbolicMap`](./symbolic_expressions.md)
+[XLA's custom `SymbolicExpr` and `SymbolicMap`](./symbolic_expression.md)
 infrastructure and adds HLO semantics.
 
 ### Coalescing
@@ -128,7 +128,7 @@ approximately.
 ## Implementation
 
 To minimize recomputation, we need a framework for symbolic computation. This is
-implemented as [`SymbolicExpr` and `SymbolicMap`](./symbolic_expr.md).
+implemented as [`SymbolicExpr` and `SymbolicMap`](./symbolic_expression.md).
 
 *Note: Previously, `mlir::AffineMap` was used for symbolic computation.*
 
@@ -708,7 +708,7 @@ A bitcast op can be represented as a
 Therefore, its indexing maps are just a composition of indexing maps for this
 sequence.
 
-### [Concatenate](https://openxla.org/xla/operation_semantics#concatenate)
+### [Concatenate](https://openxla.org/xla/operation_semantics#concatindim_concatenate)
 
 Output-to-input mapping for concat is defined for all inputs, but with
 non-overlapping domains, i.e. only one of the inputs will be used at a time.

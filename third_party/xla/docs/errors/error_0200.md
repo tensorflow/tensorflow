@@ -35,10 +35,10 @@ signatures described below.
 
 -   **"observed errors are: [Hardware/Network/Power]"**: This indicates a
     physical infrastructure failure. → Jump to
-    [Scenario 1: Infrastructure failures (hardware/newtwork/power)](#scenario_1_infrastructure_failures_hardwarenetworkpower)
+    [Scenario 1: Infrastructure failures (hardware/network/power)](#scenario-1-infrastructure-failures-hardwarenetworkpower)
 -   **"observed errors are: [User]"**: This indicates a hardware constraint
     violation. → Jump to
-    [Scenario 2: Hardware constraint violations](#scenario_2_hardware_constraint_violations)
+    [Scenario 2: Hardware constraint violations](#scenario-2-hardware-constraint-violations)
 -   The error message contains specific details such as the following keywords:
 
     `BoundsCheck`, `scheckne`, `scheckeq`, `schecklt`, `scheckge`,
@@ -46,7 +46,7 @@ signatures described below.
 
     This indicates that a compiler-generated assertion in the compiled program
     failed during execution. → Jump to
-    [Scenario 3: XLA compiler-generated assertion failures](#scenario_3_xla_compiler-generated_assertion_failures)
+    [Scenario 3: XLA compiler-generated assertion failures](#scenario-3-xla-compiler-generated-assertion-failures)
 
 ### Scenario 1: Infrastructure failures (hardware/network/power)
 
@@ -76,6 +76,8 @@ this is rarely caused by high-level user code.
 -   **File an XLA bug:** This is likely a compiler bug, the compiler should
     never emit instructions that violate hardware specs.
     [Please file a bug report](https://github.com/openxla/xla).
+
+<a id="scenario_3_xla_compiler_generated_assertion_failures"></a>
 
 ### Scenario 3: XLA compiler-generated assertion failures
 

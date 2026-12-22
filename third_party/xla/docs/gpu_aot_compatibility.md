@@ -11,7 +11,7 @@ The contract applies exclusively to the XLA:GPU backend
 CPU and TPU AOT executables use different serialization mechanisms and are out
 of scope.
 
-## Compatibility windows {#compatibility}
+## Compatibility windows
 
 XLA:GPU provides two compatibility windows:
 
@@ -28,7 +28,7 @@ XLA:GPU provides two compatibility windows:
 Every proto message and field transitively reachable from `GpuExecutableProto`
 is part of this contract.
 
-## Change triage: is my change safe? {#change-triage}
+## Change triage: is my change safe?
 
 Follow this decision sequence to determine whether your change requires a staged
 rollout:
@@ -72,7 +72,7 @@ rollout:
     correctness, or new HLO opcode into the serialized artifact?**
 
     **Yes:** Violates **forward compatibility** if released immediately. Follow
-    the [staged rollout](#staged-rollout).
+    the [staged rollout](#staged-rollout-for-breaking-changes).
 
     **No:** Proceed to step 5.
 
@@ -111,7 +111,7 @@ rollout:
 | Alter load-time thunk pass or toggle runtime-read flag default | Depends | Backward compatibility | Allowed only if correct for every artifact emitted in the last 6 months. |
 <!-- mdformat on -->
 
-## Staged rollout for breaking changes {#staged-rollout}
+## Staged rollout for breaking changes
 
 When introducing a new serialization construct, land it in three phases so that
 both compatibility windows are satisfied:

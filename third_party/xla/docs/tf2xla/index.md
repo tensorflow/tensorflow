@@ -1,3 +1,5 @@
+<!-- disableFinding(LINK_RELATIVE_G3DOC) -->
+
 # XLA: Optimizing Compiler for Machine Learning
 
 [OpenXLA](https://openxla.org) is a domain-specific compiler for linear
@@ -157,7 +159,7 @@ After the dumping is performed, you can find the following files in
 `/tmp/generated`:
 
 -   `module_XXXX.*_optimizations.txt` Generated
-    [XLA programs](./operation_semantics.md), one per each compiled cluster.
+    [XLA programs](../operation_semantics.md), one per each compiled cluster.
     Attaching those when submitting XLA bug reports is extremely helpful!
 
 -   `module_XXXX.ir-*.ll` Generated files in
@@ -199,7 +201,6 @@ and iteratively running it on generated programs.
 ## Further reading
 
 -   [OpenXLA Documentation](https://openxla.org) OpenXLA Documentation
--   [Known Issues](./known_issues.md) List of known issues with XLA+TF
 -   [XLA - TensorFlow, Compiled](https://developers.googleblog.com/2017/03/xla-tensorflow-compiled.html):
     Read on Google Developers Blog
 -   Check out the

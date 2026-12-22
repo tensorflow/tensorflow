@@ -457,13 +457,15 @@ all participants; one or more cores haven't arrived.
 
 1.  If the report lists **outlier hosts**: those hosts haven't reached the
     collective. Check their system logs for errors (see [Straggler / mismatched
-    host](#straggler-host)).
+    host](#straggler-mismatched-host)).
 2.  If **all cores** are at the same collective (no outliers): this suggests a
     network-level issue between hosts. Check host syslog for ICI errors and
     contact [Cloud Support](https://cloud.google.com/support).
 3.  Verify your topology and partition counts match your TPU configuration.
 
-### Straggler / mismatched host {#straggler-host}
+<a id="straggler-mismatched-host"></a>
+
+### Straggler / mismatched host
 
 **Pattern:** `pc_outlier` (`[A2]`), `run_id_behind` (`[A3]`), `program_mismatch`
 (`[A1]`), or `collective_timeout` (`[B1]`) with `Suspect:` hosts listed
