@@ -140,6 +140,11 @@ BatchFunctionFallbackKernelBase::BatchFunctionFallbackKernelBase(
                                  &enable_priority_aware_batch_scheduler_));
   }
 
+  if (c->HasAttr("enable_priority_task_queue")) {
+    OP_REQUIRES_OK(c, c->GetAttr("enable_priority_task_queue",
+                                 &enable_priority_task_queue_));
+  }
+
   if (c->HasAttr("enable_priority_aware_batch_scheduler_resplit")) {
     OP_REQUIRES_OK(c,
                    c->GetAttr("enable_priority_aware_batch_scheduler_resplit",

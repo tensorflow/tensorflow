@@ -140,9 +140,10 @@ class BatchFunctionTestState : public SharedBatchFunctionTestState {
  public:
   // Init test fixture with a batch kernel instance. The caller guarantees that
   // the device pointer is valid throughout the life of this class.
-  absl::Status Init(Device *device, bool enable_low_priority_queue,
+  absl::Status Init(Device* device, bool enable_low_priority_queue,
                     absl::string_view mixed_priority_policy,
-                    int64_t expected_batch_size) {
+                    int64_t expected_batch_size,
+                    bool enable_priority_task_queue = false) {
     // Override the per-test/per-op device with a given device so that it can
     // be shared between ops.
     device_ = device;
@@ -151,19 +152,20 @@ class BatchFunctionTestState : public SharedBatchFunctionTestState {
     TF_ASSIGN_OR_RETURN(
         NodeDefBuilder builder,
         CreateBatchFunctionBuilder({4, 8}, 8, "PAD_UP", expected_output_shape));
-    TF_RETURN_IF_ERROR(builder
-                           .Attr("low_priority_max_batch_size",
-                                 enable_low_priority_queue ? 8 : 0)
-                           .Attr("low_priority_batch_timeout_micros",
-                                 enable_low_priority_queue ? 2000000 : 0)
-                           .Attr("low_priority_allowed_batch_sizes",
-                                 enable_low_priority_queue
-                                     ? std::vector<int>{4, 8}
-                                     : std::vector<int>())
-                           .Attr("low_priority_max_enqueued_batches",
-                                 enable_low_priority_queue ? 2 : 0)
-                           .Attr("mixed_priority_policy", mixed_priority_policy)
-                           .Finalize(node_def()));
+    TF_RETURN_IF_ERROR(
+        builder
+            .Attr("low_priority_max_batch_size",
+                  enable_low_priority_queue ? 8 : 0)
+            .Attr("low_priority_batch_timeout_micros",
+                  enable_low_priority_queue ? 2000000 : 0)
+            .Attr("low_priority_allowed_batch_sizes",
+                  enable_low_priority_queue ? std::vector<int>{4, 8}
+                                            : std::vector<int>())
+            .Attr("low_priority_max_enqueued_batches",
+                  enable_low_priority_queue ? 2 : 0)
+            .Attr("mixed_priority_policy", mixed_priority_policy)
+            .Attr("enable_priority_task_queue", enable_priority_task_queue)
+            .Finalize(node_def()));
 
     return OpsTestBase::InitOp();
   }
@@ -577,6 +579,55 @@ TEST_F(BatchFunctionTest, LowPriorityBatchPaddedToLowPriorityAllowedBatchSize) {
     blocking_counter.Wait();
   }
 }
+TEST_F(BatchFunctionTest, PriorityTaskQueuePreservesPriorityIsolation) {
+  SessionMetadata session_metadata;
+  session_metadata.set_name("test_model_ptq_isolation");
+  session_metadata.set_version(123);
+
+  tsl::BlockingCounter blocking_counter(8);
+  // 4 critical-plus and 4 sheddable requests with `enable_priority_task_queue`
+  // and `priority_isolation` fall back to the legacy queue and get batched
+  // separately into [4, 2] tensors rather than merged into [8, 2].
+  for (int i = 0; i < 4; ++i) {
+    Env::Default()->SchedClosure([&]() {
+      tsl::criticality::ScopedCriticality scoped_criticality(
+          tsl::criticality::Criticality::kCriticalPlus);
+      BatchFunctionTestState test_state;
+      test_state.set_session_metadata(session_metadata);
+      TF_ASSERT_OK(test_state.Init(cpu_device_.get(),
+                                   /*enable_low_priority_queue=*/true,
+                                   serving::kPriorityIsolationAttrValue,
+                                   /*expected_batch_size=*/4,
+                                   /*enable_priority_task_queue=*/true));
+      test_state.AddInputFromList<int64_t>(TensorShape({1, 2}), {123, 456});
+      TF_EXPECT_OK(test_state.RunOpKernel());
+      test::ExpectTensorEqual<int64_t>(
+          *test_state.GetOutput(0),
+          test::AsTensor<int64_t>({123, 456}, TensorShape({1, 2})));
+      blocking_counter.DecrementCount();
+    });
+  }
+  for (int i = 0; i < 4; ++i) {
+    Env::Default()->SchedClosure([&]() {
+      tsl::criticality::ScopedCriticality scoped_criticality(
+          tsl::criticality::Criticality::kSheddable);
+      BatchFunctionTestState test_state;
+      test_state.set_session_metadata(session_metadata);
+      TF_ASSERT_OK(test_state.Init(cpu_device_.get(),
+                                   /*enable_low_priority_queue=*/true,
+                                   serving::kPriorityIsolationAttrValue,
+                                   /*expected_batch_size=*/4,
+                                   /*enable_priority_task_queue=*/true));
+      test_state.AddInputFromList<int64_t>(TensorShape({1, 2}), {234, 567});
+      TF_EXPECT_OK(test_state.RunOpKernel());
+      test::ExpectTensorEqual<int64_t>(
+          *test_state.GetOutput(0),
+          test::AsTensor<int64_t>({234, 567}, TensorShape({1, 2})));
+      blocking_counter.DecrementCount();
+    });
+  }
+  blocking_counter.Wait();
+}
 #endif
 
 class BatchFunctionKernelParallelWarmupTestState
@@ -745,6 +796,50 @@ INSTANTIATE_TEST_SUITE_P(BatchFunctionKernelPaddingTestSuite,
                          BatchFunctionKernelPaddingTest,
                          ::testing::Values("PAD_UP", "BATCH_DOWN",
                                            "MINIMIZE_TPU_COST_PER_REQUEST"));
+
+struct PriorityTaskQueueTestParam {
+  std::string name;
+  bool enable_priority_aware_batch_scheduler;
+  bool enable_priority_task_queue;
+};
+
+class BatchFunctionKernelPriorityTaskQueueTest
+    : public SharedBatchFunctionTestState,
+      public ::testing::WithParamInterface<PriorityTaskQueueTestParam> {};
+
+TEST_P(BatchFunctionKernelPriorityTaskQueueTest, ExecutesBatch) {
+  const PriorityTaskQueueTestParam& param = GetParam();
+  SessionMetadata session_metadata;
+  session_metadata.set_name(absl::StrCat("priority_queue_model_", param.name));
+  session_metadata.set_version(1);
+  set_session_metadata(session_metadata);
+
+  TF_ASSERT_OK_AND_ASSIGN(
+      NodeDefBuilder builder,
+      CreateBatchFunctionBuilder(/*allowed_batch_sizes=*/{1},
+                                 /*max_batch_size=*/1, "PAD_UP",
+                                 TensorShape({1, 2})));
+  builder.Attr("enable_priority_aware_batch_scheduler",
+               param.enable_priority_aware_batch_scheduler);
+  builder.Attr("enable_priority_task_queue", param.enable_priority_task_queue);
+  builder.Attr("shared_name",
+               absl::StrCat("priority_queue_shared_", param.name));
+  TF_ASSERT_OK(builder.Finalize(node_def()));
+  TF_ASSERT_OK(InitOp());
+
+  AddInputFromList<int64_t>(TensorShape({1, 2}), {7, 8});
+  TF_ASSERT_OK(RunOpKernel());
+  test::ExpectTensorEqual<int64_t>(
+      *GetOutput(0), test::AsTensor<int64_t>({7, 8}, TensorShape({1, 2})));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    BatchFunctionKernelPriorityTaskQueueTestSuite,
+    BatchFunctionKernelPriorityTaskQueueTest,
+    ::testing::Values(
+        PriorityTaskQueueTestParam{"PriorityAwareOnly", true, false},
+        PriorityTaskQueueTestParam{"PriorityTaskQueueOnly", false, true},
+        PriorityTaskQueueTestParam{"BothEnabled", true, true}));
 
 }  // namespace
 }  // namespace tensorflow

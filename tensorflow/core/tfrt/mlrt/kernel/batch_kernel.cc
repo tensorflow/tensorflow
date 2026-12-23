@@ -292,39 +292,28 @@ class MlrtBatchResource : public tensorflow::serving::BatchResourceBase {
                              bool enable_large_batch_splitting,
                              bool disable_padding,
                              std::unique_ptr<MlrtBatchResource>* resource) {
-    BatcherT::Options batcher_options;
-    batcher_options.num_batch_threads = options.num_batch_threads;
-    batcher_options.num_warmup_batch_threads = options.num_warmup_batch_threads;
-    if (options.mixed_priority_batching_policy ==
-        serving::MixedPriorityBatchingPolicy::kPriorityMerge) {
-      batcher_options.use_global_scheduler = true;
-      batcher_options.rank_queues = true;
-    }
-    if (options.enable_priority_aware_batch_scheduler) {
-      batcher_options.use_global_scheduler = true;
-      batcher_options.rank_queues = true;
-    }
+    BatcherT::QueueOptions queue_options = GetBatcherQueueOptions(
+        options.num_batch_threads, options.max_batch_size,
+        options.batch_timeout_micros, options.max_enqueued_batches,
+        options.allowed_batch_sizes, enable_large_batch_splitting,
+        disable_padding,
+        /* batch_padding_policy= */ options.batch_padding_policy,
+        options.low_priority_max_batch_size,
+        options.low_priority_batch_timeout_micros,
+        options.low_priority_max_enqueued_batches,
+        options.low_priority_allowed_batch_sizes,
+        options.mixed_priority_batching_policy,
+        ShouldEnablePriorityTaskQueue(options),
+        options.enable_priority_aware_batch_scheduler_resplit,
+        options.enable_batching_task_lazy_cancellation,
+        options.per_criticality_batch_timeout_micros);
+    BatcherT::Options batcher_options = GetBatcherOptions(options);
     std::shared_ptr<BatcherT> batcher;
     TF_RETURN_IF_ERROR(BatcherT::Create(batcher_options, &batcher));
 
-    resource->reset(new MlrtBatchResource(
-        function, std::move(batcher),
-        GetBatcherQueueOptions(
-            options.num_batch_threads, options.max_batch_size,
-            options.batch_timeout_micros, options.max_enqueued_batches,
-            options.allowed_batch_sizes, enable_large_batch_splitting,
-            disable_padding,
-            /* batch_padding_policy= */ options.batch_padding_policy,
-            options.low_priority_max_batch_size,
-            options.low_priority_batch_timeout_micros,
-            options.low_priority_max_enqueued_batches,
-            options.low_priority_allowed_batch_sizes,
-            options.mixed_priority_batching_policy,
-            options.enable_priority_aware_batch_scheduler,
-            options.enable_priority_aware_batch_scheduler_resplit,
-            options.enable_batching_task_lazy_cancellation,
-            options.per_criticality_batch_timeout_micros),
-        options.allowed_batch_sizes));
+    resource->reset(new MlrtBatchResource(function, std::move(batcher),
+                                          queue_options,
+                                          options.allowed_batch_sizes));
     return absl::OkStatus();
   }
 
@@ -629,6 +618,7 @@ REGISTER_OP(kMlrtBatchFunctionName)
     .Attr("enable_priority_aware_batch_scheduler_resplit: bool = false")
     .Attr("enable_batching_task_lazy_cancellation: bool = false")
     .Attr("num_warmup_batch_threads: int = 0")
+    .Attr("enable_priority_task_queue: bool = false")
     .Attr("per_criticality_batch_timeout_micros: list(int) = []")
     // An opaque function handle, which is an int64_t, for passing the batch
     // function.

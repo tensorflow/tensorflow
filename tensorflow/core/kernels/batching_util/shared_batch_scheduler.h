@@ -218,7 +218,7 @@ class SharedBatchScheduler
     // Must be positive, or else invalid argument error will be returned at
     // queue creation time.
     //
-    // If `enable_priority_aware_batch_scheduler` is true, this field is not
+    // If `enable_priority_task_queue` is true, this field is not
     // enforced, since batches are only constructed by batch threads; queue size
     // is controlled by `PriorityAwareSchedulerOptions` instead.
     size_t max_enqueued_batches = 10;
@@ -245,7 +245,7 @@ class SharedBatchScheduler
     // on when the queue splits the task:
     // - When the task is scheduled: Schedule() returns the error, and the
     //   caller keeps the task.
-    // - When a batch is formed (if `enable_priority_aware_batch_scheduler` is
+    // - When a batch is formed (if `enable_priority_task_queue` is
     //   true, or when a low priority task is merged into the open batch with
     //   the kPriorityMerge policy): the queue fails the task, i.e. finishes it
     //   with the error. If the function took the task nevertheless, the queue
@@ -276,7 +276,7 @@ class SharedBatchScheduler
     // If true, the padding will not be appended.
     //
     // Setting `disable_padding` to true is not supported when
-    // `enable_priority_aware_batch_scheduler` is true; `AddQueue` logs a
+    // `enable_priority_task_queue` is true; `AddQueue` logs a
     // warning and overrides it to false.
     bool disable_padding = false;
 
@@ -319,7 +319,7 @@ class SharedBatchScheduler
 
     // A policy that determines the mixed priority batching behavior. It is
     // effective only when enable_priority_queue is true.
-    // When `enable_priority_aware_batch_scheduler` is true, this option is
+    // When `enable_priority_task_queue` is true, this option is
     // ignored
     // -- batches are formed with as many requests as possible up to
     // `max_execution_batch_size`, with tasks of any priority, based on
@@ -327,18 +327,18 @@ class SharedBatchScheduler
     MixedPriorityBatchingPolicy mixed_priority_batching_policy =
         MixedPriorityBatchingPolicy::kLowPriorityPaddingWithMaxBatchSize;
 
-    // If true, use priority aware scheduler.
-    // This enables the scheduler to support multiple priority levels based on
+    // If true, use `PriorityTaskQueue` for this queue.
+    // This enables the queue to support multiple priority levels based on
     // request criticality, with higher-criticality tasks prioritized over
     // lower-criticality ones when forming batches. This differs from
     // `enable_priority_queue`, which only supports two levels of priority (high
     // and low) and defines policies for mixing tasks of different priorities in
     // batches.
-    bool enable_priority_aware_batch_scheduler = false;
+    bool enable_priority_task_queue = false;
 
     // Options for priority aware scheduler.
-    // Used iff `enable_priority_aware_batch_scheduler` is true.
-    // If `enable_priority_aware_batch_scheduler` is true, this struct controls
+    // Used iff `enable_priority_task_queue` is true.
+    // If `enable_priority_task_queue` is true, this struct controls
     // the size of the queue.
     struct PriorityAwareSchedulerOptions {
       // The maximum sum of task sizes to enqueue.
@@ -456,7 +456,7 @@ void FinishTaskOfFailedSplit(
 }
 
 // A priority queue of tasks, designed to be used with
-// SharedBatchScheduler when `enable_priority_aware_batch_scheduler` is true.
+// SharedBatchScheduler when `enable_priority_task_queue` is true.
 // Tasks are stored in a priority queue ordered by criticality, latency
 // priority, admission order, and arrival time. When forming a batch, tasks are
 // drawn based on their priority: higher criticality tasks first, then higher
@@ -973,7 +973,7 @@ class Queue {
   size_t SchedulingCapacity() const;
 
   // Returns a snapshot of the per-criticality priority queue state, or nullopt
-  // when `enable_priority_aware_batch_scheduler` is false (in which case there
+  // when `enable_priority_task_queue` is false (in which case there
   // is no priority-aware queue to report on). See PriorityQueueState in
   // batch_scheduler.h.
   std::optional<PriorityQueueState> GetPriorityQueueState() const;
@@ -1324,10 +1324,10 @@ absl::Status SharedBatchScheduler<TaskType>::AddQueue(
     // that may break such models.
     rewrite_options.max_enqueued_batches = 1;
   }
-  if (rewrite_options.enable_priority_aware_batch_scheduler &&
+  if (rewrite_options.enable_priority_task_queue &&
       rewrite_options.disable_padding) {
     LOG(WARNING) << "disable_padding is not supported when "
-                    "enable_priority_aware_batch_scheduler is true; overriding "
+                    "enable_priority_task_queue is true; overriding "
                     "disable_padding to false.";
     rewrite_options.disable_padding = false;
   }
@@ -1373,7 +1373,7 @@ absl::Status SharedBatchScheduler<TaskType>::AddQueueAfterRewritingOptions(
         options.max_execution_batch_size);
   }
 
-  if (options.enable_priority_aware_batch_scheduler) {
+  if (options.enable_priority_task_queue) {
     const auto& criticality_timeouts = options.priority_aware_scheduler_options
                                            .criticality_batch_timeout_micros;
     for (const auto& [criticality, timeout] : criticality_timeouts) {
@@ -1400,16 +1400,16 @@ absl::Status SharedBatchScheduler<TaskType>::AddQueueAfterRewritingOptions(
         MixedPriorityBatchingPolicy::kLowPriorityPaddingWithMaxBatchSize) {
       LOG(WARNING)
           << "Mixed priority batching policy is not supported when "
-             "enable_priority_aware_batch_scheduler is true. Priority aware "
-             "batch scheduler's default behavior of padding with low priority "
-             "tasks up to the max batch size will be used. User set policy: "
+             "enable_priority_task_queue is true. PriorityTaskQueue's default "
+             "behavior of padding with low priority tasks up to the max batch "
+             "size will be used. User set policy: "
           << GetMixedPriorityBatchingPolicyString(
                  options.mixed_priority_batching_policy)
                  .value_or("unknown");
     }
     if (options.priority_aware_scheduler_options.max_queue_depth == 0) {
       return absl::InvalidArgumentError(
-          "If enable_priority_aware_batch_scheduler is true, "
+          "If enable_priority_task_queue is true, "
           "max_queue_depth must be positive.");
     }
   }
@@ -1860,7 +1860,7 @@ absl::Status Queue<TaskType>::Schedule(std::unique_ptr<TaskType>* task) {
           num_batch_notifications = output_tasks.size();
         }
       }
-    } else if (options_.enable_priority_aware_batch_scheduler) {
+    } else if (options_.enable_priority_task_queue) {
       if ((*task)->size() > options_.input_batch_size_limit) {
         return absl::InvalidArgumentError(absl::StrFormat(
             "Task size %d is larger than maximum input batch size %d",
@@ -1907,7 +1907,7 @@ template <typename TaskType>
 size_t Queue<TaskType>::NumEnqueuedTasks() const {
   size_t num_enqueued_tasks = 0;
   mutex_lock l(mu_);
-  if (options_.enable_priority_aware_batch_scheduler) {
+  if (options_.enable_priority_task_queue) {
     return tasks_priority_queue_.num_tasks() + warmup_tasks_.size();
   }
   for (const auto& batch : GetBatches()) {
@@ -1920,7 +1920,7 @@ size_t Queue<TaskType>::NumEnqueuedTasks() const {
 template <typename TaskType>
 std::optional<PriorityQueueState> Queue<TaskType>::GetPriorityQueueState()
     const {
-  if (!options_.enable_priority_aware_batch_scheduler) {
+  if (!options_.enable_priority_task_queue) {
     return std::nullopt;
   }
   PriorityQueueState state;
@@ -1945,7 +1945,7 @@ size_t Queue<TaskType>::SchedulingCapacity() const {
 
 template <typename TaskType>
 size_t Queue<TaskType>::SchedulingCapacityInternal() const {
-  if (options_.enable_priority_aware_batch_scheduler) {
+  if (options_.enable_priority_task_queue) {
     size_t depth = tasks_priority_queue_.size();
     if (depth >= tasks_priority_queue_.max_queue_depth()) return 0;
     return tasks_priority_queue_.max_queue_depth() - depth;
@@ -2067,7 +2067,7 @@ Queue<TaskType>::ScheduleBatch(bool* is_warmup_batch) {
       }
     }
 
-    if (options_.enable_priority_aware_batch_scheduler) {
+    if (options_.enable_priority_task_queue) {
       batch_to_schedule = tasks_priority_queue_.ScheduleBatch();
     } else {
       std::deque<std::unique_ptr<Batch<TaskType>>>& batches = GetBatches();
@@ -2244,7 +2244,7 @@ void Queue<TaskType>::CloseAndWaitUntilEmpty() {
 
 template <typename TaskType>
 bool Queue<TaskType>::IsEmptyInternal() const {
-  if (options_.enable_priority_aware_batch_scheduler) {
+  if (options_.enable_priority_task_queue) {
     return num_batches_being_processed_ == 0 && tasks_priority_queue_.empty() &&
            warmup_tasks_.empty();
   }
@@ -2304,7 +2304,7 @@ Queue<TaskType>::PeekBatchPriorityImpl() const {
         warmup_tasks_.front().start_time_micros);
   }
 
-  if (options_.enable_priority_aware_batch_scheduler) {
+  if (options_.enable_priority_task_queue) {
     if (!tasks_priority_queue_.IsSchedulable()) {
       return std::nullopt;
     }
