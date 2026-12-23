@@ -73,11 +73,11 @@ class TilingConfigBuilder {
   TilingConfigBuilder(const TilingConfigBuilder&) = delete;
   TilingConfigBuilder& operator=(const TilingConfigBuilder&) = delete;
 
-  // Adds an anchor in canonical form. For tuple instructions, specify loop
+  // Adds an anchor in canonical form. For tuple instructions, specify extra
   // sizes on output zero only. An invalid reference leaves the builder
   // unchanged.
-  absl::Status AddAnchor(AnchorRef ref, absl::Span<const int64_t> parallel,
-                         absl::Span<const int64_t> sequential = {});
+  absl::Status AddAnchor(AnchorRef ref, absl::Span<const int64_t> output,
+                         absl::Span<const int64_t> extra = {});
 
   void set_num_tiles_per_pid(int32_t value) {
     config_.set_num_tiles_per_pid(value);

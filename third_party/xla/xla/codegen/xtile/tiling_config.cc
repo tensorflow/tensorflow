@@ -161,49 +161,51 @@ absl::Status ValidateOutput(const HloInstruction& instruction,
   return absl::OkStatus();
 }
 
-absl::Status VerifyParallelSizes(const TilingConfig::Anchor& anchor,
-                                 const Shape& output) {
-  if (anchor.parallel_size() != static_cast<int>(output.dimensions().size())) {
+absl::Status VerifyOutputSizes(const TilingConfig::Anchor& anchor,
+                               const Shape& output) {
+  if (anchor.output_size() != static_cast<int>(output.dimensions().size())) {
     return absl::InvalidArgumentError(
         absl::StrCat(anchor.instruction(), ": expected ",
-                     output.dimensions().size(), " parallel sizes for ",
-                     output.ToString(), ", got ", anchor.parallel_size()));
+                     output.dimensions().size(), " output sizes for ",
+                     output.ToString(), ", got ", anchor.output_size()));
   }
-  for (int i = 0; i < anchor.parallel_size(); ++i) {
-    if (anchor.parallel(i) <= 0) {
+  for (int i = 0; i < anchor.output_size(); ++i) {
+    if (anchor.output(i) <= 0) {
       return absl::InvalidArgumentError(
-          absl::StrCat(anchor.instruction(), ": parallel size for dimension ",
-                       i, " must be positive, got ", anchor.parallel(i)));
+          absl::StrCat(anchor.instruction(), ": output size for dimension ", i,
+                       " must be positive, got ", anchor.output(i)));
     }
   }
   return absl::OkStatus();
 }
 
-bool HasParallelDimensions(const Shape& shape) {
+bool HasOutputDimensions(const Shape& shape) {
   if (shape.IsArray()) {
     return !shape.dimensions().empty();
   }
   if (shape.IsTuple()) {
-    return absl::c_any_of(shape.tuple_shapes(), HasParallelDimensions);
+    return absl::c_any_of(shape.tuple_shapes(), HasOutputDimensions);
   }
   return false;
 }
 
-absl::Status VerifySequentialSizes(const TilingConfig::Anchor& anchor,
-                                   const HloInstruction& instruction) {
-  llvm::SmallVector<SequentialDimension, 4> sequential_dims =
+absl::Status VerifyExtraSizes(const TilingConfig::Anchor& anchor,
+                              const HloInstruction& instruction) {
+  // GetSequentialDimensions returns only non-output dimensions introduced by
+  // `instruction` (excluding e.g. `scan`'s sequential output dimension).
+  llvm::SmallVector<SequentialDimension, 4> extra_dims =
       GetSequentialDimensions(instruction);
-  if (anchor.sequential_size() != static_cast<int>(sequential_dims.size())) {
+  if (anchor.extra_size() != static_cast<int>(extra_dims.size())) {
     return absl::InvalidArgumentError(
-        absl::StrCat(anchor.instruction(), ": expected ",
-                     sequential_dims.size(), " sequential sizes for ",
-                     instruction.name(), ", got ", anchor.sequential_size()));
+        absl::StrCat(anchor.instruction(), ": expected ", extra_dims.size(),
+                     " extra sizes for ", instruction.name(), ", got ",
+                     anchor.extra_size()));
   }
-  for (int i = 0; i < anchor.sequential_size(); ++i) {
-    if (anchor.sequential(i) <= 0) {
+  for (int i = 0; i < anchor.extra_size(); ++i) {
+    if (anchor.extra(i) <= 0) {
       return absl::InvalidArgumentError(
-          absl::StrCat(anchor.instruction(), ": sequential size for loop ", i,
-                       " must be positive, got ", anchor.sequential(i)));
+          absl::StrCat(anchor.instruction(), ": extra size for dimension ", i,
+                       " must be positive, got ", anchor.extra(i)));
     }
   }
   return absl::OkStatus();
@@ -271,7 +273,7 @@ absl::Status VerifyTilingConfig(const HloComputation& fusion,
                      [](const HloInstruction* instruction) {
                        return HasIndependentOutputs(*instruction);
                      });
-  absl::flat_hash_set<const HloInstruction*> sequential_instructions;
+  absl::flat_hash_set<const HloInstruction*> instructions_with_extra_sizes;
   absl::flat_hash_set<int64_t> tiled_outputs;
   int sizing_anchors = 0;
   for (const TilingConfig::Anchor& anchor : config.anchors()) {
@@ -281,51 +283,51 @@ absl::Status VerifyTilingConfig(const HloComputation& fusion,
     const Shape& output = ref.output_index.has_value()
                               ? shape.tuple_shapes(*ref.output_index)
                               : shape;
-    if (!anchor.sequential().empty()) {
-      if (!sequential_instructions.insert(ref.instruction).second) {
-        return absl::InvalidArgumentError(absl::StrCat(
-            anchor.instruction(), ": multiple sequential anchors for ",
-            ref.instruction->name()));
+    if (!anchor.extra().empty()) {
+      if (!instructions_with_extra_sizes.insert(ref.instruction).second) {
+        return absl::InvalidArgumentError(
+            absl::StrCat(anchor.instruction(), ": multiple extra anchors for ",
+                         ref.instruction->name()));
       }
-      ABSL_RETURN_IF_ERROR(VerifySequentialSizes(anchor, *ref.instruction));
+      ABSL_RETURN_IF_ERROR(VerifyExtraSizes(anchor, *ref.instruction));
     }
-    if (anchor.parallel().empty()) {
-      if (anchor.sequential().empty()) {
+    if (anchor.output().empty()) {
+      if (anchor.extra().empty()) {
         return absl::InvalidArgumentError(absl::StrCat(
-            anchor.instruction(), ": expected parallel or sequential sizes"));
+            anchor.instruction(), ": expected output or extra sizes"));
       }
       continue;
     }
-    ABSL_RETURN_IF_ERROR(VerifyParallelSizes(anchor, output));
+    ABSL_RETURN_IF_ERROR(VerifyOutputSizes(anchor, output));
     ++sizing_anchors;
     if (per_output) {
       if (ref.instruction != root) {
         return absl::InvalidArgumentError(absl::StrCat(
             anchor.instruction(),
-            ": expected one parallel anchor per collective root output, got "
+            ": expected one output anchor per collective root output, got "
             "non-root instruction ",
             ref.instruction->name()));
       }
       if (!tiled_outputs.insert(*ref.output_index).second) {
         return absl::InvalidArgumentError(absl::StrCat(
             anchor.instruction(),
-            ": expected one parallel anchor per collective root output, got "
+            ": expected one output anchor per collective root output, got "
             "duplicate output ",
             *ref.output_index));
       }
     }
   }
-  const bool has_parallel_output = HasParallelDimensions(root->shape());
+  const bool has_output_dims = HasOutputDimensions(root->shape());
   if (per_output) {
     if (sizing_anchors !=
         static_cast<int>(root->shape().tuple_shapes().size())) {
       return absl::InvalidArgumentError(absl::StrCat(
           root->name(),
-          ": expected one parallel anchor per collective root output, got ",
+          ": expected one output anchor per collective root output, got ",
           sizing_anchors, " for ", root->shape().tuple_shapes().size(),
           " outputs"));
     }
-  } else if (has_parallel_output) {
+  } else if (has_output_dims) {
     if (sizing_anchors != 1) {
       return absl::InvalidArgumentError(absl::StrCat(
           fusion.name(), ": expected exactly one sizing anchor, got ",
@@ -334,7 +336,7 @@ absl::Status VerifyTilingConfig(const HloComputation& fusion,
   } else if (sizing_anchors != 0) {
     return absl::InvalidArgumentError(absl::StrCat(
         fusion.name(),
-        ": expected no parallel sizing anchors for scalar root, got ",
+        ": expected no output sizing anchors for scalar root, got ",
         sizing_anchors));
   }
   return absl::OkStatus();
@@ -355,18 +357,18 @@ absl::Status VerifyTilingConfig(const HloComputation& fusion,
   return VerifyTilingConfig(fusion, config.tiling());
 }
 
-absl::Status TilingConfigBuilder::AddAnchor(
-    AnchorRef ref, absl::Span<const int64_t> parallel,
-    absl::Span<const int64_t> sequential) {
+absl::Status TilingConfigBuilder::AddAnchor(AnchorRef ref,
+                                            absl::Span<const int64_t> output,
+                                            absl::Span<const int64_t> extra) {
   ABSL_ASSIGN_OR_RETURN(std::string name, FormatAnchorRef(*fusion_body_, ref));
-  if (!sequential.empty() && ref.output_index.value_or(0) != 0) {
-    return absl::InvalidArgumentError(absl::StrCat(
-        name, ": specify sequential tile sizes on tuple output @0"));
+  if (!extra.empty() && ref.output_index.value_or(0) != 0) {
+    return absl::InvalidArgumentError(
+        absl::StrCat(name, ": specify extra tile sizes on tuple output @0"));
   }
   TilingConfig::Anchor* anchor = config_.add_anchors();
   anchor->set_instruction(std::move(name));
-  anchor->mutable_parallel()->Add(parallel.begin(), parallel.end());
-  anchor->mutable_sequential()->Add(sequential.begin(), sequential.end());
+  anchor->mutable_output()->Add(output.begin(), output.end());
+  anchor->mutable_extra()->Add(extra.begin(), extra.end());
   return absl::OkStatus();
 }
 

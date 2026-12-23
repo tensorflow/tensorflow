@@ -326,7 +326,7 @@ TEST_F(TilingConfigVerifierTest, AcceptsRootAndParameterTiles) {
   TilingConfig config = ParseTextProtoOrDie(R"pb(
     anchors {
       instruction: "root"
-      parallel: [ 4, 8 ]
+      output: [ 4, 8 ]
     }
   )pb");
   EXPECT_OK(VerifyTilingConfig(fusion, config));
@@ -334,7 +334,7 @@ TEST_F(TilingConfigVerifierTest, AcceptsRootAndParameterTiles) {
   EXPECT_OK(VerifyTilingConfig(fusion, config));
 }
 
-TEST_F(TilingConfigVerifierTest, ChecksParallelSizesAgainstSelectedOutput) {
+TEST_F(TilingConfigVerifierTest, ChecksOutputSizesAgainstSelectedOutput) {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
                        ParseAndReturnVerifiedModule(R"hlo(
     ENTRY main {
@@ -345,10 +345,10 @@ TEST_F(TilingConfigVerifierTest, ChecksParallelSizesAgainstSelectedOutput) {
   )hlo"));
   const HloComputation& fusion = *module->entry_computation();
   TilingConfig config = ParseTextProtoOrDie(R"pb(
-    anchors { instruction: "root@1" parallel: 4 }
+    anchors { instruction: "root@1" output: 4 }
   )pb");
   EXPECT_OK(VerifyTilingConfig(fusion, config));
-  config.mutable_anchors(0)->add_parallel(8);
+  config.mutable_anchors(0)->add_output(8);
   EXPECT_THAT(VerifyTilingConfig(fusion, config),
               StatusIs(absl::StatusCode::kInvalidArgument,
                        HasSubstr("root@1: expected 1")));
@@ -360,13 +360,13 @@ TEST_F(TilingConfigVerifierTest, RejectsNonPositiveSizes) {
   TilingConfig config = ParseTextProtoOrDie(R"pb(
     anchors {
       instruction: "root"
-      parallel: [ 4, 0 ]
+      output: [ 4, 0 ]
     }
   )pb");
   EXPECT_THAT(
       VerifyTilingConfig(*module->entry_computation(), config),
       StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("dimension 1")));
-  config.mutable_anchors(0)->set_parallel(1, -2);
+  config.mutable_anchors(0)->set_output(1, -2);
   EXPECT_THAT(
       VerifyTilingConfig(*module->entry_computation(), config),
       StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("dimension 1")));
@@ -382,11 +382,11 @@ TEST_F(TilingConfigVerifierTest, RequiresExactlyOneSizingAnchor) {
   TilingConfig config = ParseTextProtoOrDie(R"pb(
     anchors {
       instruction: "root"
-      parallel: [ 4, 8 ]
+      output: [ 4, 8 ]
     }
     anchors {
       instruction: "param.0"
-      parallel: [ 4, 8 ]
+      output: [ 4, 8 ]
     }
   )pb");
   EXPECT_THAT(
@@ -413,19 +413,18 @@ TEST_F(TilingConfigVerifierTest, AcceptsIndexedLoopOnlyReferences) {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
                        ParseAndReturnVerifiedModule(kTwoReduces));
   TilingConfig config = ParseTextProtoOrDie(R"pb(
-    anchors { instruction: "root" parallel: 4 }
-    anchors { instruction: "reduce.0" sequential: 8 }
-    anchors { instruction: "reduce.1" sequential: 8 }
+    anchors { instruction: "root" output: 4 }
+    anchors { instruction: "reduce.0" extra: 8 }
+    anchors { instruction: "reduce.1" extra: 8 }
   )pb");
   EXPECT_OK(VerifyTilingConfig(*module->entry_computation(), config));
 }
 
-TEST_F(TilingConfigVerifierTest,
-       RejectsSequentialOnlyAnchorOnNonScalarReduction) {
+TEST_F(TilingConfigVerifierTest, RejectsExtraOnlyAnchorOnNonScalarReduction) {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
                        ParseAndReturnVerifiedModule(kTwoReduces));
   TilingConfig config = ParseTextProtoOrDie(R"pb(
-    anchors { instruction: "reduce.0" sequential: 8 }
+    anchors { instruction: "reduce.0" extra: 8 }
   )pb");
   EXPECT_THAT(
       VerifyTilingConfig(*module->entry_computation(), config),
@@ -436,9 +435,9 @@ TEST_F(TilingConfigVerifierTest, RejectsAmbiguousLoopOnlyReference) {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
                        ParseAndReturnVerifiedModule(kTwoReduces));
   TilingConfig config = ParseTextProtoOrDie(R"pb(
-    anchors { instruction: "root" parallel: 4 }
-    anchors { instruction: "reduce.0" sequential: 8 }
-    anchors { instruction: "reduce" sequential: 8 }
+    anchors { instruction: "root" output: 4 }
+    anchors { instruction: "reduce.0" extra: 8 }
+    anchors { instruction: "reduce" extra: 8 }
   )pb");
   EXPECT_THAT(
       VerifyTilingConfig(*module->entry_computation(), config),
@@ -449,9 +448,9 @@ TEST_F(TilingConfigVerifierTest, RejectsUnresolvableLoopOnlyReference) {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
                        ParseAndReturnVerifiedModule(kTwoReduces));
   TilingConfig config = ParseTextProtoOrDie(R"pb(
-    anchors { instruction: "root" parallel: 4 }
-    anchors { instruction: "reduce.0" sequential: 8 }
-    anchors { instruction: "reduce.2" sequential: 8 }
+    anchors { instruction: "root" output: 4 }
+    anchors { instruction: "reduce.0" extra: 8 }
+    anchors { instruction: "reduce.2" extra: 8 }
   )pb");
   EXPECT_THAT(VerifyTilingConfig(*module->entry_computation(), config),
               StatusIs(absl::StatusCode::kInvalidArgument,
@@ -477,37 +476,36 @@ TEST_F(TilingConfigVerifierTest, ScalarReductionAcceptsEmptyConfig) {
   EXPECT_OK(VerifyTilingConfig(*module->entry_computation(), TilingConfig()));
 }
 
-TEST_F(TilingConfigVerifierTest, ScalarReductionAcceptsSequentialOnlySizes) {
+TEST_F(TilingConfigVerifierTest, ScalarReductionAcceptsExtraOnlySizes) {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
                        ParseAndReturnVerifiedModule(kScalarReduce));
   TilingConfig config = ParseTextProtoOrDie(R"pb(
-    anchors { instruction: "root" sequential: 4 }
+    anchors { instruction: "root" extra: 4 }
   )pb");
   EXPECT_OK(VerifyTilingConfig(*module->entry_computation(), config));
 }
 
-TEST_F(TilingConfigVerifierTest,
-       RejectsAdditionalSequentialAnchorOnNonSequentialOp) {
+TEST_F(TilingConfigVerifierTest, RejectsSecondExtraAnchorOnOpWithoutExtraDims) {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
                        ParseAndReturnVerifiedModule(kScalarReduce));
   TilingConfig config = ParseTextProtoOrDie(R"pb(
-    anchors { instruction: "root" sequential: 4 }
-    anchors { instruction: "constant" sequential: 4 }
+    anchors { instruction: "root" extra: 4 }
+    anchors { instruction: "constant" extra: 4 }
   )pb");
   EXPECT_THAT(VerifyTilingConfig(*module->entry_computation(), config),
               StatusIs(absl::StatusCode::kInvalidArgument,
-                       HasSubstr("expected 0 sequential sizes")));
+                       HasSubstr("expected 0 extra sizes")));
 }
 
-TEST_F(TilingConfigVerifierTest, RejectsSequentialOnlyNonReductionAnchor) {
+TEST_F(TilingConfigVerifierTest, RejectsExtraOnlyNonReductionAnchor) {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
                        ParseAndReturnVerifiedModule(kScalarReduce));
   TilingConfig config = ParseTextProtoOrDie(R"pb(
-    anchors { instruction: "constant" sequential: 4 }
+    anchors { instruction: "constant" extra: 4 }
   )pb");
   EXPECT_THAT(VerifyTilingConfig(*module->entry_computation(), config),
               StatusIs(absl::StatusCode::kInvalidArgument,
-                       HasSubstr("expected 0 sequential sizes")));
+                       HasSubstr("expected 0 extra sizes")));
 }
 
 TEST_F(TilingConfigVerifierTest, RejectsAnchorWithoutAnyTileSizes) {
@@ -518,18 +516,18 @@ TEST_F(TilingConfigVerifierTest, RejectsAnchorWithoutAnyTileSizes) {
   )pb");
   EXPECT_THAT(VerifyTilingConfig(*module->entry_computation(), config),
               StatusIs(absl::StatusCode::kInvalidArgument,
-                       HasSubstr("parallel or sequential")));
+                       HasSubstr("output or extra")));
 }
 
-TEST_F(TilingConfigVerifierTest, RejectsParallelAnchorOnScalarRoot) {
+TEST_F(TilingConfigVerifierTest, RejectsOutputAnchorOnScalarRoot) {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
                        ParseAndReturnVerifiedModule(kScalarReduce));
   TilingConfig config = ParseTextProtoOrDie(R"pb(
-    anchors { instruction: "param.0" parallel: 4 }
+    anchors { instruction: "param.0" output: 4 }
   )pb");
   EXPECT_THAT(VerifyTilingConfig(*module->entry_computation(), config),
               StatusIs(absl::StatusCode::kInvalidArgument,
-                       HasSubstr("no parallel sizing anchors")));
+                       HasSubstr("no output sizing anchors")));
 }
 
 TEST_F(TilingConfigVerifierTest,
@@ -551,8 +549,8 @@ TEST_F(TilingConfigVerifierTest,
     }
   )hlo"));
   TilingConfig config = ParseTextProtoOrDie(R"pb(
-    anchors { instruction: "reduce.0" sequential: 4 }
-    anchors { instruction: "reduce.1" sequential: 8 }
+    anchors { instruction: "reduce.0" extra: 4 }
+    anchors { instruction: "reduce.1" extra: 8 }
   )pb");
   EXPECT_OK(VerifyTilingConfig(*module->entry_computation(), config));
 }
@@ -572,13 +570,13 @@ TEST_F(TilingConfigVerifierTest, AcceptsAllScalarNonReductionFusion) {
   )pb");
   EXPECT_THAT(VerifyTilingConfig(fusion, empty_anchor),
               StatusIs(absl::StatusCode::kInvalidArgument,
-                       HasSubstr("parallel or sequential")));
-  TilingConfig bogus_parallel = ParseTextProtoOrDie(R"pb(
-    anchors { instruction: "root" parallel: 1 }
+                       HasSubstr("output or extra")));
+  TilingConfig bogus_output = ParseTextProtoOrDie(R"pb(
+    anchors { instruction: "root" output: 1 }
   )pb");
-  EXPECT_THAT(VerifyTilingConfig(fusion, bogus_parallel),
+  EXPECT_THAT(VerifyTilingConfig(fusion, bogus_output),
               StatusIs(absl::StatusCode::kInvalidArgument,
-                       HasSubstr("expected 0 parallel sizes")));
+                       HasSubstr("expected 0 output sizes")));
 
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> tuple_module,
                        ParseAndReturnVerifiedModule(R"hlo(
@@ -604,7 +602,7 @@ TEST_F(TilingConfigVerifierTest, AcceptsAllScalarNonReductionFusion) {
       VerifyTilingConfig(mixed_fusion, TilingConfig()),
       StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("exactly one")));
   TilingConfig mixed_anchor = ParseTextProtoOrDie(R"pb(
-    anchors { instruction: "root@1" parallel: 4 }
+    anchors { instruction: "root@1" output: 4 }
   )pb");
   EXPECT_OK(VerifyTilingConfig(mixed_fusion, mixed_anchor));
 }
@@ -627,33 +625,33 @@ TEST_F(TilingConfigVerifierTest, RejectsLoneScalarReduceInNonScalarFusion) {
   )hlo"));
   const HloComputation& fusion = *module->entry_computation();
   TilingConfig lone_reduce = ParseTextProtoOrDie(R"pb(
-    anchors { instruction: "reduce" sequential: 4 }
+    anchors { instruction: "reduce" extra: 4 }
   )pb");
   EXPECT_THAT(
       VerifyTilingConfig(fusion, lone_reduce),
       StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("exactly one")));
 
   TilingConfig with_root_tile = ParseTextProtoOrDie(R"pb(
-    anchors { instruction: "root" parallel: 4 }
-    anchors { instruction: "reduce" sequential: 4 }
+    anchors { instruction: "root" output: 4 }
+    anchors { instruction: "reduce" extra: 4 }
   )pb");
   EXPECT_OK(VerifyTilingConfig(fusion, with_root_tile));
 }
 
-TEST_F(TilingConfigVerifierTest, ChecksSequentialSizeCounts) {
+TEST_F(TilingConfigVerifierTest, ChecksExtraSizeCounts) {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> negate_module,
                        ParseAndReturnVerifiedModule(kNegate));
-  TilingConfig negate_seq = ParseTextProtoOrDie(R"pb(
+  TilingConfig negate_extra = ParseTextProtoOrDie(R"pb(
     anchors {
       instruction: "root"
-      parallel: [ 4, 8 ]
-      sequential: 4
+      output: [ 4, 8 ]
+      extra: 4
     }
   )pb");
   EXPECT_THAT(
-      VerifyTilingConfig(*negate_module->entry_computation(), negate_seq),
+      VerifyTilingConfig(*negate_module->entry_computation(), negate_extra),
       StatusIs(absl::StatusCode::kInvalidArgument,
-               HasSubstr("expected 0 sequential sizes")));
+               HasSubstr("expected 0 extra sizes")));
 
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> reduce_module,
                        ParseAndReturnVerifiedModule(R"hlo(
@@ -671,14 +669,14 @@ TEST_F(TilingConfigVerifierTest, ChecksSequentialSizeCounts) {
   TilingConfig reduce_wrong_count = ParseTextProtoOrDie(R"pb(
     anchors {
       instruction: "root"
-      parallel: 4
-      sequential: [ 4, 8 ]
+      output: 4
+      extra: [ 4, 8 ]
     }
   )pb");
   EXPECT_THAT(VerifyTilingConfig(*reduce_module->entry_computation(),
                                  reduce_wrong_count),
               StatusIs(absl::StatusCode::kInvalidArgument,
-                       HasSubstr("expected 1 sequential sizes")));
+                       HasSubstr("expected 1 extra sizes")));
 
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> dot_module,
                        ParseAndReturnVerifiedModule(R"hlo(
@@ -692,14 +690,14 @@ TEST_F(TilingConfigVerifierTest, ChecksSequentialSizeCounts) {
   TilingConfig dot_config = ParseTextProtoOrDie(R"pb(
     anchors {
       instruction: "root"
-      parallel: [ 4, 16 ]
-      sequential: 8
+      output: [ 4, 16 ]
+      extra: 8
     }
   )pb");
   EXPECT_THAT(VerifyTilingConfig(*dot_module->entry_computation(), dot_config),
               StatusIs(absl::StatusCode::kInvalidArgument,
-                       HasSubstr("expected 2 sequential sizes")));
-  dot_config.mutable_anchors(0)->add_sequential(16);
+                       HasSubstr("expected 2 extra sizes")));
+  dot_config.mutable_anchors(0)->add_extra(16);
   EXPECT_OK(VerifyTilingConfig(*dot_module->entry_computation(), dot_config));
 
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> ragged_dot_module,
@@ -716,20 +714,20 @@ TEST_F(TilingConfigVerifierTest, ChecksSequentialSizeCounts) {
   TilingConfig ragged_config = ParseTextProtoOrDie(R"pb(
     anchors {
       instruction: "root"
-      parallel: [ 32, 32 ]
-      sequential: 1
+      output: [ 32, 32 ]
+      extra: 1
     }
   )pb");
   EXPECT_THAT(VerifyTilingConfig(*ragged_dot_module->entry_computation(),
                                  ragged_config),
               StatusIs(absl::StatusCode::kInvalidArgument,
-                       HasSubstr("expected 2 sequential sizes")));
-  ragged_config.mutable_anchors(0)->add_sequential(32);
+                       HasSubstr("expected 2 extra sizes")));
+  ragged_config.mutable_anchors(0)->add_extra(32);
   EXPECT_OK(VerifyTilingConfig(*ragged_dot_module->entry_computation(),
                                ragged_config));
 }
 
-TEST_F(TilingConfigVerifierTest, SequentialSizesBelongToTheInstruction) {
+TEST_F(TilingConfigVerifierTest, ExtraSizesBelongToTheInstruction) {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
                        ParseAndReturnVerifiedModule(R"hlo(
     sum {
@@ -750,17 +748,17 @@ TEST_F(TilingConfigVerifierTest, SequentialSizesBelongToTheInstruction) {
   )hlo"));
   const HloComputation& fusion = *module->entry_computation();
   TilingConfig config = ParseTextProtoOrDie(R"pb(
-    anchors { instruction: "root@0" parallel: 4 sequential: 8 }
-    anchors { instruction: "reduce@1" sequential: 8 }
+    anchors { instruction: "root@0" output: 4 extra: 8 }
+    anchors { instruction: "reduce@1" extra: 8 }
   )pb");
   EXPECT_THAT(VerifyTilingConfig(fusion, config),
               StatusIs(absl::StatusCode::kInvalidArgument,
-                       HasSubstr("multiple sequential")));
-  config.mutable_anchors(0)->clear_sequential();
+                       HasSubstr("multiple extra")));
+  config.mutable_anchors(0)->clear_extra();
   EXPECT_OK(VerifyTilingConfig(fusion, config));
 }
 
-TEST_F(TilingConfigVerifierTest, RejectsNonPositiveSequentialSizes) {
+TEST_F(TilingConfigVerifierTest, RejectsNonPositiveExtraSizes) {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> scalar_module,
                        ParseAndReturnVerifiedModule(R"hlo(
     sum {
@@ -776,15 +774,15 @@ TEST_F(TilingConfigVerifierTest, RejectsNonPositiveSequentialSizes) {
   )hlo"));
   const HloComputation& scalar_fusion = *scalar_module->entry_computation();
   TilingConfig scalar_config = ParseTextProtoOrDie(R"pb(
-    anchors { instruction: "root" sequential: 0 }
+    anchors { instruction: "root" extra: 0 }
   )pb");
   EXPECT_THAT(
       VerifyTilingConfig(scalar_fusion, scalar_config),
-      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("loop 0")));
-  scalar_config.mutable_anchors(0)->set_sequential(0, -4);
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("dimension 0")));
+  scalar_config.mutable_anchors(0)->set_extra(0, -4);
   EXPECT_THAT(
       VerifyTilingConfig(scalar_fusion, scalar_config),
-      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("loop 0")));
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("dimension 0")));
 
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> non_scalar_module,
                        ParseAndReturnVerifiedModule(R"hlo(
@@ -804,17 +802,17 @@ TEST_F(TilingConfigVerifierTest, RejectsNonPositiveSequentialSizes) {
   TilingConfig non_scalar_config = ParseTextProtoOrDie(R"pb(
     anchors {
       instruction: "root"
-      parallel: 2
-      sequential: [ 4, 0 ]
+      output: 2
+      extra: [ 4, 0 ]
     }
   )pb");
   EXPECT_THAT(
       VerifyTilingConfig(non_scalar_fusion, non_scalar_config),
-      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("loop 1")));
-  non_scalar_config.mutable_anchors(0)->set_sequential(1, -2);
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("dimension 1")));
+  non_scalar_config.mutable_anchors(0)->set_extra(1, -2);
   EXPECT_THAT(
       VerifyTilingConfig(non_scalar_fusion, non_scalar_config),
-      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("loop 1")));
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("dimension 1")));
 }
 
 constexpr absl::string_view kVariadicAllGather = R"hlo(
@@ -836,24 +834,24 @@ TEST_F(TilingConfigVerifierTest, AcceptsAllGatherTilePerOutput) {
   TilingConfig config = ParseTextProtoOrDie(R"pb(
     anchors {
       instruction: "root@0"
-      parallel: [ 4, 8 ]
+      output: [ 4, 8 ]
     }
-    anchors { instruction: "root@1" parallel: 2 }
+    anchors { instruction: "root@1" output: 2 }
   )pb");
   EXPECT_OK(VerifyTilingConfig(*module->entry_computation(), config));
 }
 
 TEST_F(TilingConfigVerifierTest,
-       RejectsNonRootParallelAnchorForVariadicAllGather) {
+       RejectsNonRootOutputAnchorForVariadicAllGather) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<VerifiedHloModule> module,
       ParseAndReturnVerifiedModule(kVariadicAllGather, /*replica_count=*/2));
   TilingConfig config = ParseTextProtoOrDie(R"pb(
     anchors {
       instruction: "root@0"
-      parallel: [ 4, 8 ]
+      output: [ 4, 8 ]
     }
-    anchors { instruction: "param.1" parallel: 2 }
+    anchors { instruction: "param.1" output: 2 }
   )pb");
   EXPECT_THAT(VerifyTilingConfig(*module->entry_computation(), config),
               StatusIs(absl::StatusCode::kInvalidArgument,
@@ -868,11 +866,11 @@ TEST_F(TilingConfigVerifierTest,
   TilingConfig config = ParseTextProtoOrDie(R"pb(
     anchors {
       instruction: "root@0"
-      parallel: [ 4, 8 ]
+      output: [ 4, 8 ]
     }
     anchors {
       instruction: "root@0"
-      parallel: [ 4, 8 ]
+      output: [ 4, 8 ]
     }
   )pb");
   EXPECT_THAT(VerifyTilingConfig(*module->entry_computation(), config),
@@ -887,7 +885,7 @@ TEST_F(TilingConfigVerifierTest, RejectsMissingRootOutputForVariadicAllGather) {
   TilingConfig config = ParseTextProtoOrDie(R"pb(
     anchors {
       instruction: "root@0"
-      parallel: [ 4, 8 ]
+      output: [ 4, 8 ]
     }
   )pb");
   EXPECT_THAT(VerifyTilingConfig(*module->entry_computation(), config),
@@ -917,9 +915,9 @@ TEST_F(TilingConfigVerifierTest, AcceptsReduceScatterTilePerOutput) {
   TilingConfig config = ParseTextProtoOrDie(R"pb(
     anchors {
       instruction: "root@0"
-      parallel: [ 4, 8 ]
+      output: [ 4, 8 ]
     }
-    anchors { instruction: "root@1" parallel: 2 }
+    anchors { instruction: "root@1" output: 2 }
   )pb");
   EXPECT_OK(VerifyTilingConfig(*module->entry_computation(), config));
 }
@@ -936,7 +934,7 @@ TEST_F(TilingConfigVerifierTest, AcceptsSingleOutputAllGather) {
   TilingConfig config = ParseTextProtoOrDie(R"pb(
     anchors {
       instruction: "root"
-      parallel: [ 4, 8 ]
+      output: [ 4, 8 ]
     }
   )pb");
   EXPECT_OK(VerifyTilingConfig(*module->entry_computation(), config));
@@ -956,9 +954,9 @@ TEST_F(TilingConfigVerifierTest, RejectsBareVariadicAllGatherRoot) {
   TilingConfig config = ParseTextProtoOrDie(R"pb(
     anchors {
       instruction: "root@0"
-      parallel: [ 4, 8 ]
+      output: [ 4, 8 ]
     }
-    anchors { instruction: "root@1" parallel: 2 }
+    anchors { instruction: "root@1" output: 2 }
   )pb");
   EXPECT_THAT(VerifyTilingConfig(*module->entry_computation(), config),
               StatusIs(absl::StatusCode::kInvalidArgument,
@@ -991,7 +989,7 @@ TEST_F(TilingConfigVerifierTest,
                                                     /*replica_count=*/2));
   const HloComputation& fusion = *module->entry_computation();
   TilingConfig lone_reduce = ParseTextProtoOrDie(R"pb(
-    anchors { instruction: "reduce" sequential: 2 }
+    anchors { instruction: "reduce" extra: 2 }
   )pb");
   EXPECT_THAT(VerifyTilingConfig(fusion, lone_reduce),
               StatusIs(absl::StatusCode::kInvalidArgument,
@@ -1000,10 +998,10 @@ TEST_F(TilingConfigVerifierTest,
   TilingConfig with_root_tiles = ParseTextProtoOrDie(R"pb(
     anchors {
       instruction: "root@0"
-      parallel: [ 4, 8 ]
+      output: [ 4, 8 ]
     }
-    anchors { instruction: "root@1" parallel: 2 }
-    anchors { instruction: "reduce" sequential: 2 }
+    anchors { instruction: "root@1" output: 2 }
+    anchors { instruction: "reduce" extra: 2 }
   )pb");
   EXPECT_OK(VerifyTilingConfig(fusion, with_root_tiles));
 }
@@ -1024,7 +1022,7 @@ TEST_F(TilingConfigVerifierTest, AcceptsValidTilingInBlockLevelFusionConfig) {
     tiling {
       anchors {
         instruction: "root"
-        parallel: [ 4, 8 ]
+        output: [ 4, 8 ]
       }
     }
   )pb");
@@ -1039,7 +1037,7 @@ TEST_F(TilingConfigVerifierTest, RejectsTilingCombinedWithOutputTiles) {
     tiling {
       anchors {
         instruction: "root"
-        parallel: [ 4, 8 ]
+        output: [ 4, 8 ]
       }
     }
   )pb");
@@ -1056,7 +1054,7 @@ TEST_F(TilingConfigVerifierTest, RejectsTilingCombinedWithSequentialTileSizes) {
     tiling {
       anchors {
         instruction: "root"
-        parallel: [ 4, 8 ]
+        output: [ 4, 8 ]
       }
     }
   )pb");
@@ -1073,7 +1071,7 @@ TEST_F(TilingConfigVerifierTest, RejectsTilingCombinedWithNumTilesPerPid) {
     tiling {
       anchors {
         instruction: "root"
-        parallel: [ 4, 8 ]
+        output: [ 4, 8 ]
       }
     }
   )pb");
@@ -1090,7 +1088,7 @@ TEST_F(TilingConfigVerifierTest, RejectsTilingCombinedWithGroupSize) {
     tiling {
       anchors {
         instruction: "root"
-        parallel: [ 4, 8 ]
+        output: [ 4, 8 ]
       }
     }
   )pb");
@@ -1129,14 +1127,13 @@ TEST_F(TilingConfigVerifierTest,
   TilingConfig config = ParseTextProtoOrDie(R"pb(
     anchors {
       instruction: "root@0"
-      parallel: [ 4, 8 ]
+      output: [ 4, 8 ]
     }
   )pb");
   EXPECT_OK(VerifyTilingConfig(*module->entry_computation(), config));
 }
 
-TEST_F(TilingConfigVerifierTest,
-       ScanUsesFullRankOutputTilesAndNoSequentialSizes) {
+TEST_F(TilingConfigVerifierTest, ScanUsesFullRankOutputTilesAndNoExtraSizes) {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
                        ParseAndReturnVerifiedModule(R"hlo(
     add {
@@ -1157,40 +1154,40 @@ TEST_F(TilingConfigVerifierTest,
   TilingConfig config = ParseTextProtoOrDie(R"pb(
     anchors {
       instruction: "root"
-      parallel: [ 1, 8 ]
+      output: [ 1, 8 ]
     }
   )pb");
   EXPECT_OK(VerifyTilingConfig(fusion, config));
   config.mutable_anchors(0)->set_instruction("scan@0");
   EXPECT_OK(VerifyTilingConfig(fusion, config));
 
-  TilingConfig with_sequential = ParseTextProtoOrDie(R"pb(
+  TilingConfig with_extra = ParseTextProtoOrDie(R"pb(
     anchors {
       instruction: "root"
-      parallel: [ 1, 8 ]
+      output: [ 1, 8 ]
     }
     anchors {
       instruction: "scan@0"
-      sequential: [ 8 ]
+      extra: [ 8 ]
     }
   )pb");
-  EXPECT_THAT(VerifyTilingConfig(fusion, with_sequential),
+  EXPECT_THAT(VerifyTilingConfig(fusion, with_extra),
               StatusIs(absl::StatusCode::kInvalidArgument,
-                       HasSubstr("expected 0 sequential sizes")));
+                       HasSubstr("expected 0 extra sizes")));
 
-  TilingConfig truncated_parallel = ParseTextProtoOrDie(R"pb(
+  TilingConfig truncated_output = ParseTextProtoOrDie(R"pb(
     anchors {
       instruction: "root"
-      parallel: [ 1 ]
+      output: [ 1 ]
     }
   )pb");
-  EXPECT_THAT(VerifyTilingConfig(fusion, truncated_parallel),
+  EXPECT_THAT(VerifyTilingConfig(fusion, truncated_output),
               StatusIs(absl::StatusCode::kInvalidArgument,
-                       HasSubstr("expected 2 parallel sizes")));
-  truncated_parallel.mutable_anchors(0)->set_instruction("scan@0");
-  EXPECT_THAT(VerifyTilingConfig(fusion, truncated_parallel),
+                       HasSubstr("expected 2 output sizes")));
+  truncated_output.mutable_anchors(0)->set_instruction("scan@0");
+  EXPECT_THAT(VerifyTilingConfig(fusion, truncated_output),
               StatusIs(absl::StatusCode::kInvalidArgument,
-                       HasSubstr("expected 2 parallel sizes")));
+                       HasSubstr("expected 2 output sizes")));
 }
 
 TEST_F(TilingConfigBuilderTest, RoundTripsTupleOutputAndLoopAnchors) {
@@ -1220,9 +1217,9 @@ TEST_F(TilingConfigBuilderTest, RoundTripsTupleOutputAndLoopAnchors) {
 
   ASSERT_OK_AND_ASSIGN(TilingConfig config, builder.Build());
   ASSERT_THAT(config, EqualsProto(R"pb(
-                anchors { instruction: "root@1" parallel: 16 }
-                anchors { instruction: "reduce.0" sequential: 32 }
-                anchors { instruction: "reduce.1" sequential: 8 }
+                anchors { instruction: "root@1" output: 16 }
+                anchors { instruction: "reduce.0" extra: 32 }
+                anchors { instruction: "reduce.1" extra: 8 }
                 num_tiles_per_pid: 2
                 group_size: 4
               )pb"));
@@ -1249,11 +1246,11 @@ TEST_F(TilingConfigBuilderTest, InvalidReferenceDoesNotAddAnAnchor) {
                        HasSubstr("cannot specify an output_index")));
   ASSERT_OK(builder.AddAnchor({body.parameter_instruction(0)}, {8}));
   EXPECT_THAT(builder.Build(), IsOkAndHolds(EqualsProto(R"pb(
-                anchors { instruction: "param.0" parallel: 8 }
+                anchors { instruction: "param.0" output: 8 }
               )pb")));
 }
 
-TEST_F(TilingConfigBuilderTest, RequiresSequentialSizesOnTupleOutputZero) {
+TEST_F(TilingConfigBuilderTest, RequiresExtraSizesOnTupleOutputZero) {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
                        ParseAndReturnVerifiedModule(R"hlo(
     sum {
@@ -1279,7 +1276,7 @@ TEST_F(TilingConfigBuilderTest, RequiresSequentialSizesOnTupleOutputZero) {
               StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("@0")));
   ASSERT_OK(builder.AddAnchor({root, 0}, {4}, {8}));
   EXPECT_THAT(builder.Build(), IsOkAndHolds(EqualsProto(R"pb(
-                anchors { instruction: "root@0" parallel: 4 sequential: 8 }
+                anchors { instruction: "root@0" output: 4 extra: 8 }
               )pb")));
 }
 

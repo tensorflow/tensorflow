@@ -236,12 +236,12 @@ absl::StatusOr<llvm::SmallVector<int64_t>> GetTilingSpaceConcreteSizes(
   };
   llvm::SmallVector<SizingAnchor, 2> sizing_anchors;
   absl::flat_hash_map<const HloInstruction*, const TilingConfig::Anchor*>
-      sequential_anchors;
+      extra_anchors;
 
   for (const TilingConfig::Anchor& anchor : tiling_config.anchors()) {
     ABSL_ASSIGN_OR_RETURN(AnchorRef ref,
                      ResolveAnchorRef(fusion_body, anchor.instruction()));
-    if (!anchor.parallel().empty()) {
+    if (!anchor.output().empty()) {
       // TODO(b/599284276): Allow non-root sizing anchors once TilingSpace
       // supports internal anchor seeding.
       if (!IsSupportedSizingAnchor(*fusion_body.root_instruction(), ref)) {
@@ -254,8 +254,8 @@ absl::StatusOr<llvm::SmallVector<int64_t>> GetTilingSpaceConcreteSizes(
       sizing_anchors.push_back(
           SizingAnchor{ref.output_index.value_or(0), &anchor});
     }
-    if (!anchor.sequential().empty()) {
-      sequential_anchors[ref.instruction] = &anchor;
+    if (!anchor.extra().empty()) {
+      extra_anchors[ref.instruction] = &anchor;
     }
   }
 
@@ -263,15 +263,15 @@ absl::StatusOr<llvm::SmallVector<int64_t>> GetTilingSpaceConcreteSizes(
                [](const SizingAnchor& lhs, const SizingAnchor& rhs) {
                  return lhs.output_index < rhs.output_index;
                });
-  llvm::SmallVector<int64_t> parallel_tile_sizes;
+  llvm::SmallVector<int64_t> output_tile_sizes;
   for (const SizingAnchor& entry : sizing_anchors) {
-    parallel_tile_sizes.append(entry.anchor->parallel().begin(),
-                               entry.anchor->parallel().end());
+    output_tile_sizes.append(entry.anchor->output().begin(),
+                             entry.anchor->output().end());
   }
 
-  // Scan keeps full-rank output tile sizes in `parallel` and has no
-  // `sequential` entry, while TilingSpace marks its scan output dimension as
-  // kSequential with hlo pointing to the scan instruction.
+  // Scan keeps full-rank output tile sizes in `output` and has no `extra`
+  // entry, while TilingSpace marks its scan output dimension as kSequential
+  // with hlo pointing to the scan instruction.
   auto is_output_tile_dim = [](const ::xla::TilingSpace::DimensionInfo& dim) {
     return dim.type == DimensionSemantics::kParallel ||
            (dim.type == DimensionSemantics::kSequential &&
@@ -281,12 +281,12 @@ absl::StatusOr<llvm::SmallVector<int64_t>> GetTilingSpaceConcreteSizes(
   const llvm::SmallVector<::xla::TilingSpace::DimensionInfo, 4> dims =
       tiling_space.dimensions();
   const int64_t num_output_dims = absl::c_count_if(dims, is_output_tile_dim);
-  if (num_output_dims != static_cast<int64_t>(parallel_tile_sizes.size())) {
+  if (num_output_dims != static_cast<int64_t>(output_tile_sizes.size())) {
     return Internal(
         "Number of output tile dimensions in the tiling space (%d) does not "
-        "match the number of parallel tile sizes (%d) from sizing anchor(s) "
+        "match the number of output tile sizes (%d) from sizing anchor(s) "
         "[%s].",
-        num_output_dims, parallel_tile_sizes.size(),
+        num_output_dims, output_tile_sizes.size(),
         absl::StrJoin(sizing_anchors, ", ",
                       [](std::string* out, const SizingAnchor& entry) {
                         absl::StrAppend(out, entry.anchor->instruction());
@@ -295,34 +295,34 @@ absl::StatusOr<llvm::SmallVector<int64_t>> GetTilingSpaceConcreteSizes(
 
   llvm::SmallVector<int64_t> tile_sizes;
   tile_sizes.reserve(dims.size());
-  size_t parallel_idx = 0;
+  size_t output_idx = 0;
   for (const ::xla::TilingSpace::DimensionInfo& dim : dims) {
     switch (dim.type) {
       case DimensionSemantics::kParallel:
-        tile_sizes.push_back(parallel_tile_sizes[parallel_idx++]);
+        tile_sizes.push_back(output_tile_sizes[output_idx++]);
         continue;
       case DimensionSemantics::kReplica:
       case DimensionSemantics::kWindowIndex:
         continue;
       case DimensionSemantics::kSequential: {
         if (is_output_tile_dim(dim)) {
-          tile_sizes.push_back(parallel_tile_sizes[parallel_idx++]);
+          tile_sizes.push_back(output_tile_sizes[output_idx++]);
           continue;
         }
-        auto it = sequential_anchors.find(dim.hlo);
-        if (it == sequential_anchors.end()) {
+        auto it = extra_anchors.find(dim.hlo);
+        if (it == extra_anchors.end()) {
           tile_sizes.push_back(dim.dimension_size);
           continue;
         }
         const int64_t output_rank =
             static_cast<int64_t>(GetFirstShape(dim.hlo).dimensions().size());
-        const int64_t seq_idx = dim.dim_position - output_rank;
+        const int64_t extra_idx = dim.dim_position - output_rank;
         const TilingConfig::Anchor& anchor = *it->second;
-        TF_RET_CHECK(seq_idx >= 0 && seq_idx < anchor.sequential_size())
-            << "Sequential dimension index " << seq_idx
+        TF_RET_CHECK(extra_idx >= 0 && extra_idx < anchor.extra_size())
+            << "Extra dimension index " << extra_idx
             << " is out of bounds for anchor '" << anchor.instruction()
-            << "' with " << anchor.sequential_size() << " sequential sizes.";
-        tile_sizes.push_back(anchor.sequential(seq_idx));
+            << "' with " << anchor.extra_size() << " extra sizes.";
+        tile_sizes.push_back(anchor.extra(extra_idx));
         continue;
       }
     }

@@ -63,11 +63,15 @@ message TilingConfig {
 
     // Output tile sizes in shape order.
     // Either full rank of strictly positive sizes, or empty.
-    repeated int64 parallel = 2;
+    repeated int64 output = 2;
 
-    // Tile sizes of sequential loops introduced by this instruction, in op
-    // order. Omitted when not tiled.
-    repeated int64 sequential = 3;
+    // Tile sizes of non-output dimensions introduced by this instruction, in op
+    // order (dot/scaled-dot contracting, reduce, and ragged-dot
+    // group/contracting dimensions; excludes untiled window/replica
+    // dimensions). Either all strictly positive sizes, or empty when not tiled.
+    // See GetSequentialDimensions in hlo/analysis/tiling/tiling_util.h for the
+    // exact op order.
+    repeated int64 extra = 3;
   }
 
   repeated Anchor anchors = 1;
