@@ -1560,6 +1560,7 @@ tf_py_strict_test(
         "//tensorflow/python/ops:array_ops_gen",
         "//tensorflow/python/ops:cond",
         "//tensorflow/python/ops:control_flow_switch_case",
+        "//tensorflow/python/ops:io_ops",
         "//tensorflow/python/ops:math_ops",
         "//tensorflow/python/ops:resource_variable_ops",
         "//tensorflow/python/ops:resource_variable_ops_gen",
