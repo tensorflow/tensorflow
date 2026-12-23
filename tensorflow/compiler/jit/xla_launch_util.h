@@ -70,10 +70,6 @@ std::vector<const Tensor*> InputsFromContext(OpKernelContext* ctx);
 absl::StatusOr<std::vector<int>> GetConstantInputIndicesFromContext(
     OpKernelContext* ctx);
 
-absl::Status SetOutputForConstant(
-    OpKernelContext* ctx, bool requires_copy_to_device,
-    const XlaCompiler::CompilationResult* compilation_result, int output_num);
-
 // Converts input tensors and variables which are parameters of the
 // XlaComputation into PjRtBuffers to be fed as input to the
 // PjRtLoadedExecutable.

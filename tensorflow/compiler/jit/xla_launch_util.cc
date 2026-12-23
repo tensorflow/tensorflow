@@ -80,7 +80,6 @@ limitations under the License.
 #include "tensorflow/core/common_runtime/composite_device.h"
 #include "tensorflow/core/common_runtime/dma_helper.h"
 #include "tensorflow/core/common_runtime/gpu/gpu_serving_device_selector.h"
-#include "tensorflow/core/common_runtime/gpu_device_context.h"
 #include "tensorflow/core/framework/allocator.h"
 #include "tensorflow/core/framework/device_base.h"
 #include "tensorflow/core/framework/op_kernel.h"
@@ -314,50 +313,6 @@ static absl::StatusOr<Tensor> GetOrCreateTensorForOutput(
   return output_tensor;
 }
 
-// Sets output `output_num` for `ctx` provided it is known at a compile time.
-absl::Status SetOutputForConstant(
-    OpKernelContext* ctx, bool requires_copy_to_device,
-    const XlaCompiler::CompilationResult* compilation_result, int output_num) {
-  CHECK(compilation_result->outputs[output_num].is_constant);
-  const Tensor& const_tensor =
-      compilation_result->outputs[output_num].constant_value;
-  Tensor* output_tensor;
-  if (requires_copy_to_device && const_tensor.TotalBytes() > 0) {
-    // Copy host -> device. (Empty tensors don't have backing buffers.)
-    // Manually allocate memory so we can allocate as much memory as the device
-    // requires (as given by GetByteSizeRequirement). This avoids
-    // XlaTransferManager having to reallocate the device buffer later if
-    // XlaTransferManager is used.
-    VLOG(1) << "Constant output tensor on device";
-
-    TF_RETURN_IF_ERROR(
-        ctx->allocate_output(output_num, const_tensor.shape(), &output_tensor));
-    Device* device = dynamic_cast<Device*>(ctx->device());
-    if (device == nullptr) {
-      return absl::InternalError("DeviceBase was not a Device.");
-    }
-    ctx->op_device_context()->CopyCPUTensorToDevice(
-        &const_tensor, device, output_tensor,
-        [&](absl::Status status) { CHECK_OK(status); });
-
-    if (device->device_type() == DEVICE_GPU) {
-      // The GPUDeviceContext enqueues the host->device transfer in a
-      // separate stream from the main compute stream. We must ensure the
-      // compute stream is synchronized with the host->device transfer
-      // stream now otherwise we will create a race condition.
-      auto* gpu_device_context =
-          static_cast<GPUDeviceContext*>(ctx->op_device_context());
-      TF_RETURN_IF_ERROR(gpu_device_context->stream()->WaitFor(
-          gpu_device_context->host_to_device_stream()));
-    }
-  } else {
-    // No copy required.
-    ctx->set_output(output_num, const_tensor);
-    output_tensor = ctx->mutable_output(output_num);
-  }
-  return absl::OkStatus();
-}
-
 static absl::StatusOr<Var*> GetOrCreateResourceVar(
     OpKernelContext* ctx, const ResourceHandle& handle,
     const XlaCompiler::ResourceUpdate& write) {
@@ -479,11 +434,9 @@ absl::Status XlaComputationLaunchContext::PopulateOutputs(
     VLOG(2) << "Populating output for retval " << i << " shape "
             << shape.DebugString() << " type " << DataTypeString(type);
 
-    if (compilation_result->outputs[i].is_constant) {
-      TF_RETURN_IF_ERROR(SetOutputForConstant(
-          ctx, /*requires_copy_to_device=*/stream != nullptr,
-          compilation_result, i));
-    } else if (type == DT_RESOURCE) {
+    TF_RET_CHECK(!compilation_result->outputs[i].is_constant)
+        << "XlaCompiler::CompileGraph no longer produces constant outputs.";
+    if (type == DT_RESOURCE) {
       int input_index =
           compilation_result->outputs[i].input_index - missing_ctx_input_prefix;
       TF_RET_CHECK(input_index >= 0 && input_index < ctx->num_inputs())
@@ -807,11 +760,9 @@ absl::Status PopulateCtxOutputsFromPjRtExecutableOutputs(
           "is not implemented");
     }
 
-    if (compilation_result.outputs[i].is_constant) {
-      bool requires_copy_to_device = GetDeviceType(ctx) != DEVICE_CPU;
-      TF_RETURN_IF_ERROR(SetOutputForConstant(ctx, requires_copy_to_device,
-                                              &compilation_result, i));
-    } else if (type == DT_RESOURCE) {
+    TF_RET_CHECK(!compilation_result.outputs[i].is_constant)
+        << "XlaCompiler::CompileGraph no longer produces constant outputs.";
+    if (type == DT_RESOURCE) {
       int input_index = compilation_result.outputs[i].input_index -
                         num_missing_prefix_ctx_inputs;
       TF_RET_CHECK(input_index >= 0 && input_index < ctx->num_inputs())
