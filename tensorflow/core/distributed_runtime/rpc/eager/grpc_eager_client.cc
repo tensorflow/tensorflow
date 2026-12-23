@@ -25,12 +25,17 @@ limitations under the License.
 #include <vector>
 
 #include "grpcpp/generic/generic_stub.h"
+#include "grpcpp/support/byte_buffer.h"
+#include "grpcpp/support/status.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/synchronization/notification.h"
 #include "xla/tsl/distributed_runtime/call_options.h"
+#include "xla/tsl/distributed_runtime/rpc/grpc_util.h"
 #include "tensorflow/core/distributed_runtime/call_options.h"
+#include "tensorflow/core/distributed_runtime/eager/eager_client.h"
 #include "tensorflow/core/distributed_runtime/rpc/eager/grpc_eager_service.h"
 #include "tensorflow/core/distributed_runtime/rpc/grpc_client_cq_tag.h"
 #include "tensorflow/core/distributed_runtime/rpc/grpc_state.h"
@@ -123,6 +128,29 @@ class GrpcEagerClientThread : public core::RefCounted {
  private:
   ::grpc::CompletionQueue completion_queue_;
   std::unique_ptr<Thread> thread_;
+};
+
+class GrpcSerializedEnqueueRequest final : public SerializedEnqueueRequest {
+ public:
+  GrpcSerializedEnqueueRequest(uint64_t context_id, ::grpc::ByteBuffer* buffer)
+      : context_id_(context_id) {
+    buffer_.Swap(buffer);
+  }
+
+  uint64_t context_id() const override { return context_id_; }
+  size_t serialized_byte_size() const override { return buffer_.Length(); }
+  const void* TypeTag() const override { return StaticTypeTag(); }
+
+  static const void* StaticTypeTag() {
+    static const char kTag = 0;
+    return &kTag;
+  }
+
+  const ::grpc::ByteBuffer& buffer() const { return buffer_; }
+
+ private:
+  const uint64_t context_id_;
+  ::grpc::ByteBuffer buffer_;
 };
 
 class GrpcEagerClient : public EagerClient {
@@ -262,6 +290,36 @@ class GrpcEagerClient : public EagerClient {
       n.WaitForNotification();
       done_wrapped(status);
     }
+  }
+
+  absl::StatusOr<std::shared_ptr<const SerializedEnqueueRequest>>
+  SerializeEnqueueRequest(const EnqueueRequest& request) const override {
+    ::grpc::ByteBuffer buffer;
+    ::grpc::Status status = tsl::GrpcMaybeUnparseProto(request, &buffer);
+    if (!status.ok()) {
+      return FromGrpcStatus(status);
+    }
+    return std::make_shared<GrpcSerializedEnqueueRequest>(request.context_id(),
+                                                          &buffer);
+  }
+
+  void EnqueueSerializedAsync(CallOptions* call_opts,
+                              const SerializedEnqueueRequest& request,
+                              EnqueueResponse* response,
+                              StatusCallback done) override {
+    if (request.TypeTag() != GrpcSerializedEnqueueRequest::StaticTypeTag()) {
+      done(absl::InvalidArgumentError(
+          "SerializedEnqueueRequest was not created by GrpcEagerClient."));
+      return;
+    }
+    const auto& grpc_request =
+        static_cast<const GrpcSerializedEnqueueRequest&>(request);
+    StatusCallback done_wrapped = callback_wrapper(std::move(done));
+    new RPCState<protobuf::Message>(
+        &stub_, cq_, "/tensorflow.eager.EagerService/Enqueue",
+        grpc_request.buffer(), response, std::move(done_wrapped), call_opts,
+        /*threadpool=*/nullptr, /*max_retries=*/0, /*fail_fast=*/true,
+        &target_);
   }
 
  private:

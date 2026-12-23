@@ -15,15 +15,26 @@ limitations under the License.
 
 #include "tensorflow/core/common_runtime/eager/context.h"
 
+#include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <functional>
+#include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include <gmock/gmock.h>
+#include "absl/base/thread_annotations.h"
+#include "absl/log/check.h"
 #include "absl/status/status.h"
+#include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
+#include "absl/synchronization/mutex.h"
 #include "absl/synchronization/notification.h"
+#include "absl/time/time.h"
 #include "absl/types/span.h"
 #include "tensorflow/c/eager/abstract_tensor_handle.h"
 #include "tensorflow/c/eager/immediate_execution_context.h"
@@ -35,8 +46,10 @@ limitations under the License.
 #include "tensorflow/core/common_runtime/composite_device.h"
 #include "tensorflow/core/common_runtime/device_mgr.h"
 #include "tensorflow/core/common_runtime/eager/context_distributed_manager.h"
+#include "tensorflow/core/distributed_runtime/eager/eager_client.h"
 #include "tensorflow/core/framework/allocator.h"
 #include "tensorflow/core/framework/function.h"
+#include "tensorflow/core/framework/function.pb.h"
 #include "tensorflow/core/framework/tensor.h"
 #include "tensorflow/core/framework/tensor_testutil.h"
 #include "tensorflow/core/framework/types.h"
@@ -45,6 +58,8 @@ limitations under the License.
 #include "tensorflow/core/platform/status.h"
 #include "tensorflow/core/platform/test.h"
 #include "tensorflow/core/platform/types.h"
+#include "tensorflow/core/protobuf/config.pb.h"
+#include "tensorflow/core/protobuf/eager_service.pb.h"
 #include "tensorflow/core/public/session_options.h"
 #include "tsl/platform/refcount.h"
 
@@ -669,6 +684,795 @@ TEST_F(EagerContextTest, CheckRemoteAliveReleasesWorker) {
   EXPECT_FALSE(is_alive);
   EXPECT_EQ(worker_cache.release_count(), 2);
 }
+#endif  // !IS_MOBILE_PLATFORM
+
+#if !defined(IS_MOBILE_PLATFORM)
+
+class ScopedEnvVar {
+ public:
+  ScopedEnvVar(const char* name, const char* value) : name_(name) {
+    const char* old = std::getenv(name);
+    if (old != nullptr) {
+      had_old_ = true;
+      old_value_ = old;
+    }
+    tsl::setenv(name, value, /*overwrite=*/1);
+  }
+  ~ScopedEnvVar() {
+    if (had_old_) {
+      tsl::setenv(name_.c_str(), old_value_.c_str(), /*overwrite=*/1);
+    } else {
+      tsl::unsetenv(name_.c_str());
+    }
+  }
+
+ private:
+  std::string name_;
+  bool had_old_ = false;
+  std::string old_value_;
+};
+
+class FakeSerializedEnqueueRequest final
+    : public eager::SerializedEnqueueRequest {
+ public:
+  explicit FakeSerializedEnqueueRequest(const eager::EnqueueRequest& request)
+      : context_id_(request.context_id()),
+        bytes_(request.SerializeAsString()) {}
+
+  uint64_t context_id() const override { return context_id_; }
+  size_t serialized_byte_size() const override { return bytes_.size(); }
+  const void* TypeTag() const override {
+    static const char kTag = 0;
+    return &kTag;
+  }
+  const std::string& bytes() const { return bytes_; }
+
+ private:
+  uint64_t context_id_;
+  std::string bytes_;
+};
+
+struct BroadcastTracker {
+  bool supports_preserialization = true;
+  bool allow_streaming = false;
+  bool hold_streaming_callbacks = false;
+  absl::Status serialize_status = absl::OkStatus();
+  std::string fail_get_client_target;
+  std::map<std::string, absl::Status> rpc_error_by_target;
+
+  // Optional custom gate called inside StartAsyncRpc for a target. When set,
+  // `dispatch_hook(target, complete)` owns calling `complete()`.
+  std::function<void(const std::string& target, std::function<void()> complete)>
+      dispatch_hook;
+
+  mutable absl::Mutex mu;
+  int serialize_calls ABSL_GUARDED_BY(mu) = 0;
+  int serialized_unary_calls ABSL_GUARDED_BY(mu) = 0;
+  int raw_unary_calls ABSL_GUARDED_BY(mu) = 0;
+  int serialized_streaming_calls ABSL_GUARDED_BY(mu) = 0;
+  int raw_streaming_calls ABSL_GUARDED_BY(mu) = 0;
+  int in_flight ABSL_GUARDED_BY(mu) = 0;
+  int peak_in_flight ABSL_GUARDED_BY(mu) = 0;
+  int completed_calls ABSL_GUARDED_BY(mu) = 0;
+  std::map<std::string, std::vector<std::string>> registered_fns
+      ABSL_GUARDED_BY(mu);
+  std::map<std::string, std::vector<std::string>> removed_fns
+      ABSL_GUARDED_BY(mu);
+  std::vector<std::function<void()>> deferred_streaming_callbacks
+      ABSL_GUARDED_BY(mu);
+
+  void RecordPayloadLocked(const std::string& target,
+                           const eager::EnqueueRequest& req)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mu) {
+    for (const auto& item : req.queue()) {
+      if (item.has_register_function()) {
+        registered_fns[target].push_back(
+            item.register_function().function_def().signature().name());
+      } else if (item.has_remove_function()) {
+        removed_fns[target].push_back(item.remove_function().function_name());
+      }
+    }
+  }
+
+  absl::Status StatusForTarget(const std::string& target) const {
+    auto it = rpc_error_by_target.find(target);
+    if (it != rpc_error_by_target.end()) {
+      return it->second;
+    }
+    return absl::OkStatus();
+  }
+};
+
+class RecordingEagerClient final : public eager::EagerClient {
+ public:
+  RecordingEagerClient(std::string target,
+                       std::shared_ptr<BroadcastTracker> tracker)
+      : target_(std::move(target)), tracker_(std::move(tracker)) {}
+
+  void CreateContextAsync(const eager::CreateContextRequest* request,
+                          eager::CreateContextResponse* response,
+                          StatusCallback done) override {
+    done(absl::OkStatus());
+  }
+  void CreateContextAsync(const eager::CreateContextRequest* request,
+                          eager::CreateContextResponse* response,
+                          StatusCallback done, int64_t init_timeout_in_ms,
+                          int retries) override {
+    done(absl::OkStatus());
+  }
+  void UpdateContextAsync(const eager::UpdateContextRequest* request,
+                          eager::UpdateContextResponse* response,
+                          StatusCallback done) override {
+    done(absl::OkStatus());
+  }
+  void WaitQueueDoneAsync(const eager::WaitQueueDoneRequest* request,
+                          eager::WaitQueueDoneResponse* response,
+                          StatusCallback done) override {
+    done(absl::OkStatus());
+  }
+  void KeepAliveAsync(const eager::KeepAliveRequest* request,
+                      eager::KeepAliveResponse* response,
+                      StatusCallback done) override {
+    done(absl::OkStatus());
+  }
+  void CloseContextAsync(const eager::CloseContextRequest* request,
+                         eager::CloseContextResponse* response,
+                         StatusCallback done) override {
+    done(absl::OkStatus());
+  }
+  void RunComponentFunctionAsync(
+      CallOptions* call_opts, const eager::RunComponentFunctionRequest* request,
+      eager::RunComponentFunctionResponse* response,
+      StatusCallback done) override {
+    done(absl::OkStatus());
+  }
+
+  void EnqueueAsync(CallOptions* call_opts, const eager::EnqueueRequest* req,
+                    eager::EnqueueResponse* response,
+                    StatusCallback done) override {
+    eager::EnqueueRequest copy = *req;
+    DispatchUnary(/*is_serialized=*/false, std::move(copy), std::move(done));
+  }
+
+  void StreamingEnqueueAsync(bool enable_streaming_enqueue,
+                             CallOptions* call_opts,
+                             const eager::EnqueueRequest* req,
+                             eager::EnqueueResponse* response,
+                             StatusCallback done) override {
+    eager::EnqueueRequest copy = *req;
+    if (enable_streaming_enqueue && allow_multiple_pending_requests()) {
+      DispatchStreaming(/*is_serialized=*/false, std::move(copy),
+                        std::move(done));
+    } else {
+      absl::Notification n;
+      absl::Status status;
+      DispatchUnary(/*is_serialized=*/false, std::move(copy),
+                    [&](const absl::Status& s) {
+                      status = s;
+                      n.Notify();
+                    });
+      n.WaitForNotification();
+      done(status);
+    }
+  }
+
+  absl::StatusOr<std::shared_ptr<const eager::SerializedEnqueueRequest>>
+  SerializeEnqueueRequest(const eager::EnqueueRequest& request) const override {
+    if (!tracker_->supports_preserialization) {
+      return nullptr;
+    }
+    {
+      absl::MutexLock lock(tracker_->mu);
+      ++tracker_->serialize_calls;
+    }
+    if (!tracker_->serialize_status.ok()) {
+      return tracker_->serialize_status;
+    }
+    return std::make_shared<FakeSerializedEnqueueRequest>(request);
+  }
+
+  void EnqueueSerializedAsync(CallOptions* call_opts,
+                              const eager::SerializedEnqueueRequest& request,
+                              eager::EnqueueResponse* response,
+                              StatusCallback done) override {
+    const auto& fake =
+        static_cast<const FakeSerializedEnqueueRequest&>(request);
+    eager::EnqueueRequest parsed;
+    CHECK(parsed.ParseFromString(fake.bytes()));
+    DispatchUnary(/*is_serialized=*/true, std::move(parsed), std::move(done));
+  }
+
+  bool allow_multiple_pending_requests() const override {
+    return tracker_->allow_streaming;
+  }
+
+ private:
+  void DispatchUnary(bool is_serialized, eager::EnqueueRequest parsed,
+                     StatusCallback done) {
+    {
+      absl::MutexLock lock(tracker_->mu);
+      if (is_serialized) {
+        ++tracker_->serialized_unary_calls;
+      } else {
+        ++tracker_->raw_unary_calls;
+      }
+      ++tracker_->in_flight;
+      if (tracker_->in_flight > tracker_->peak_in_flight) {
+        tracker_->peak_in_flight = tracker_->in_flight;
+      }
+      tracker_->RecordPayloadLocked(target_, parsed);
+    }
+
+    auto status = tracker_->StatusForTarget(target_);
+    auto complete = [tracker = tracker_, done = std::move(done), status]() {
+      {
+        absl::MutexLock lock(tracker->mu);
+        --tracker->in_flight;
+        ++tracker->completed_calls;
+      }
+      done(status);
+    };
+
+    if (tracker_->dispatch_hook) {
+      tracker_->dispatch_hook(target_, std::move(complete));
+    } else {
+      complete();
+    }
+  }
+
+  void DispatchStreaming(bool is_serialized, eager::EnqueueRequest parsed,
+                         StatusCallback done) {
+    auto status = tracker_->StatusForTarget(target_);
+    bool defer = tracker_->hold_streaming_callbacks;
+    {
+      absl::MutexLock lock(tracker_->mu);
+      if (is_serialized) {
+        ++tracker_->serialized_streaming_calls;
+      } else {
+        ++tracker_->raw_streaming_calls;
+      }
+      tracker_->RecordPayloadLocked(target_, parsed);
+      if (defer) {
+        tracker_->deferred_streaming_callbacks.push_back(
+            [done = std::move(done), status]() { done(status); });
+        return;
+      }
+    }
+    done(status);
+  }
+
+  std::string target_;
+  std::shared_ptr<BroadcastTracker> tracker_;
+};
+
+class RecordingEagerClientCache final : public eager::EagerClientCache {
+ public:
+  explicit RecordingEagerClientCache(std::shared_ptr<BroadcastTracker> tracker)
+      : tracker_(std::move(tracker)) {}
+
+  absl::Status GetClient(
+      const std::string& target,
+      core::RefCountPtr<eager::EagerClient>* client) override {
+    {
+      absl::MutexLock lock(tracker_->mu);
+      if (!tracker_->fail_get_client_target.empty() &&
+          target == tracker_->fail_get_client_target) {
+        return absl::NotFoundError(absl::StrCat("Unknown target: ", target));
+      }
+    }
+    absl::MutexLock lock(mu_);
+    auto& entry = clients_[target];
+    if (entry == nullptr) {
+      entry = core::RefCountPtr<eager::EagerClient>(
+          new RecordingEagerClient(target, tracker_));
+    }
+    client->reset(entry.get());
+    entry->Ref();
+    return absl::OkStatus();
+  }
+
+ private:
+  std::shared_ptr<BroadcastTracker> tracker_;
+  absl::Mutex mu_;
+  std::map<std::string, core::RefCountPtr<eager::EagerClient>> clients_
+      ABSL_GUARDED_BY(mu_);
+};
+
+std::vector<std::string> MakeWorkerTargets(int count, int start_index = 0) {
+  std::vector<std::string> targets;
+  targets.reserve(count);
+  for (int i = 0; i < count; ++i) {
+    targets.push_back(
+        absl::StrCat("/job:worker/replica:0/task:", start_index + i));
+  }
+  return targets;
+}
+
+FunctionDef MakeSimpleFunction(const std::string& name, int extra_nodes = 0) {
+  FunctionDef fdef =
+      FDH::Define(name, {"x: float"}, {"y: float"}, {},
+                  {{{"y"}, "Identity", {"x"}, {{"T", DT_FLOAT}}}});
+  for (int i = 0; i < extra_nodes; ++i) {
+    NodeDef* node = fdef.add_node_def();
+    node->set_name(absl::StrCat("pad_", i));
+    node->set_op("Identity");
+    node->add_input("x");
+    (*node->mutable_attr())["T"].set_type(DT_FLOAT);
+  }
+  return fdef;
+}
+
+SessionOptions MakeSessionOptions(bool disable_streaming_enqueue) {
+  SessionOptions opts;
+  opts.config.mutable_experimental()
+      ->set_disable_eager_executor_streaming_enqueue(disable_streaming_enqueue);
+  return opts;
+}
+
+TEST_F(EagerContextTest, RemoteRegisterSerializesOnceWithBoundedSlidingWindow) {
+  ScopedEnvVar max_conc("TF_EAGER_REMOTE_FUNCTION_MAX_CONCURRENCY", "4");
+  constexpr int kNumWorkers = 16;
+  const std::vector<std::string> targets = MakeWorkerTargets(kNumWorkers);
+
+  auto tracker = std::make_shared<BroadcastTracker>();
+  absl::Notification slow_worker_started;
+  absl::Notification first_wave_full;
+  absl::Mutex fast_mu;
+  int fast_completed = 0;
+  absl::Mutex wave_mu;
+  std::function<void()> slow_complete;
+  int started_count = 0;
+  bool wave_notified = false;
+  auto notify_wave_full = [&]() {
+    bool should_notify = false;
+    {
+      absl::MutexLock lock(wave_mu);
+      if (!wave_notified) {
+        wave_notified = true;
+        should_notify = true;
+      }
+    }
+    if (should_notify) {
+      first_wave_full.Notify();
+    }
+  };
+
+  // Hold worker 0 until manually released. Hold workers 1..3 behind a gate
+  // until all 4 slots in the concurrency window are simultaneously active, then
+  // unblock them deterministically so peak_in_flight == 4 without timing flakes
+  // while verifying workers 4..15 all complete despite worker 0 staying
+  // stalled.
+  tracker->dispatch_hook = [&](const std::string& target,
+                               std::function<void()> complete) {
+    bool is_full = false;
+    if (target == targets[0]) {
+      {
+        absl::MutexLock lock(wave_mu);
+        ++started_count;
+        is_full = (started_count == 4);
+        slow_complete = std::move(complete);
+      }
+      if (is_full) {
+        notify_wave_full();
+      }
+      slow_worker_started.Notify();
+      return;
+    }
+    {
+      absl::MutexLock lock(wave_mu);
+      ++started_count;
+      is_full = (started_count == 4);
+    }
+    if (is_full) {
+      notify_wave_full();
+    }
+    tsl::Env::Default()->SchedClosure([&, complete = std::move(complete)]() {
+      first_wave_full.WaitForNotification();
+      complete();
+      absl::MutexLock lock(fast_mu);
+      ++fast_completed;
+    });
+  };
+
+  InitContext(MakeSessionOptions(/*disable_streaming_enqueue=*/true),
+              DEVICE_PLACEMENT_EXPLICIT);
+  TF_ASSERT_OK(context()->InitializeRemoteMaster(
+      /*server=*/nullptr, /*worker_env=*/nullptr, /*worker_session=*/nullptr,
+      std::make_unique<RecordingEagerClientCache>(tracker),
+      std::make_unique<DynamicDeviceMgr>(), targets, /*context_id=*/42,
+      /*r=*/nullptr, device_manager_.get(), /*keep_alive_secs=*/60,
+      /*cluster_flr=*/nullptr, /*remote_mgr=*/nullptr));
+
+  absl::Notification register_done;
+  absl::Status register_status;
+  std::unique_ptr<Thread> caller(
+      tsl::Env::Default()->StartThread(ThreadOptions(), "register_fn", [&]() {
+        register_status = context()->AddFunctionDef(
+            MakeSimpleFunction("save_fn_large", /*extra_nodes=*/256));
+        register_done.Notify();
+      }));
+
+  // Declared AFTER `caller` so stack unwinding on an early ASSERT_* failure
+  // unblocks both gates before `caller`'s destructor joins `"register_fn"`.
+  struct UnblockGuard {
+    std::function<void()> notify_wave;
+    absl::Mutex& mu;
+    std::function<void()>& slow_cb;
+    ~UnblockGuard() {
+      notify_wave();
+      std::function<void()> cb;
+      {
+        absl::MutexLock lock(mu);
+        cb = std::move(slow_cb);
+      }
+      if (cb) {
+        tsl::Env::Default()->SchedClosure(std::move(cb));
+      }
+    }
+  } unblock_guard{notify_wave_full, wave_mu, slow_complete};
+
+  // Wait for slow worker 0 to start, AND verify all 15 other workers finish
+  // while worker 0 is STILL blocked (true sliding window, not barrier).
+  slow_worker_started.WaitForNotification();
+  {
+    absl::MutexLock lock(fast_mu);
+    auto all_fast_done = [&]() { return fast_completed == kNumWorkers - 1; };
+    ASSERT_TRUE(fast_mu.AwaitWithTimeout(absl::Condition(&all_fast_done),
+                                         absl::Seconds(10)));
+  }
+  // Caller MUST still wait for slow worker 0 before returning.
+  EXPECT_FALSE(register_done.HasBeenNotified());
+
+  // Release slow worker 0; registration completes cleanly.
+  {
+    std::function<void()> cb;
+    {
+      absl::MutexLock lock(wave_mu);
+      ASSERT_TRUE(slow_complete != nullptr);
+      cb = std::move(slow_complete);
+    }
+    tsl::Env::Default()->SchedClosure(std::move(cb));
+  }
+  register_done.WaitForNotification();
+  caller.reset();
+
+  TF_EXPECT_OK(register_status);
+  {
+    absl::MutexLock lock(tracker->mu);
+    EXPECT_EQ(tracker->serialize_calls, 1);
+    EXPECT_EQ(tracker->serialized_unary_calls, kNumWorkers);
+    EXPECT_EQ(tracker->raw_unary_calls, 0);
+    EXPECT_EQ(tracker->completed_calls, kNumWorkers);
+    EXPECT_EQ(tracker->in_flight, 0);
+    EXPECT_EQ(tracker->peak_in_flight, 4);
+    for (const std::string& target : targets) {
+      ASSERT_EQ(tracker->registered_fns[target].size(), 1);
+      EXPECT_EQ(tracker->registered_fns[target][0], "save_fn_large");
+    }
+  }
+  context()->WaitForAndCloseRemoteContexts();
+}
+
+TEST_F(EagerContextTest, RemoteRegisterSerialFallbackWhenMaxConcurrencyOne) {
+  ScopedEnvVar max_conc("TF_EAGER_REMOTE_FUNCTION_MAX_CONCURRENCY", "1");
+  constexpr int kNumWorkers = 6;
+  const std::vector<std::string> targets = MakeWorkerTargets(kNumWorkers);
+
+  auto tracker = std::make_shared<BroadcastTracker>();
+  tracker->dispatch_hook = [&](const std::string&,
+                               std::function<void()> complete) {
+    tsl::Env::Default()->SchedClosure(std::move(complete));
+  };
+
+  InitContext(MakeSessionOptions(/*disable_streaming_enqueue=*/true),
+              DEVICE_PLACEMENT_EXPLICIT);
+  TF_ASSERT_OK(context()->InitializeRemoteMaster(
+      nullptr, nullptr, nullptr,
+      std::make_unique<RecordingEagerClientCache>(tracker),
+      std::make_unique<DynamicDeviceMgr>(), targets, /*context_id=*/43, nullptr,
+      device_manager_.get(), /*keep_alive_secs=*/60, nullptr, nullptr));
+
+  TF_ASSERT_OK(context()->AddFunctionDef(MakeSimpleFunction("serial_fn")));
+  {
+    absl::MutexLock lock(tracker->mu);
+    EXPECT_EQ(tracker->serialize_calls, 1);
+    EXPECT_EQ(tracker->serialized_unary_calls, kNumWorkers);
+    EXPECT_EQ(tracker->peak_in_flight, 1);
+  }
+  context()->WaitForAndCloseRemoteContexts();
+}
+
+TEST_F(EagerContextTest, RemoteRegisterClampsInvalidMaxConcurrency) {
+  const std::vector<std::string> targets = MakeWorkerTargets(4);
+  auto tracker = std::make_shared<BroadcastTracker>();
+  tracker->dispatch_hook = [&](const std::string&,
+                               std::function<void()> complete) {
+    tsl::Env::Default()->SchedClosure(std::move(complete));
+  };
+
+  InitContext(MakeSessionOptions(/*disable_streaming_enqueue=*/true),
+              DEVICE_PLACEMENT_EXPLICIT);
+  TF_ASSERT_OK(context()->InitializeRemoteMaster(
+      nullptr, nullptr, nullptr,
+      std::make_unique<RecordingEagerClientCache>(tracker),
+      std::make_unique<DynamicDeviceMgr>(), targets, /*context_id=*/44, nullptr,
+      device_manager_.get(), /*keep_alive_secs=*/60, nullptr, nullptr));
+
+  {
+    ScopedEnvVar zero_conc("TF_EAGER_REMOTE_FUNCTION_MAX_CONCURRENCY", "0");
+    TF_ASSERT_OK(context()->AddFunctionDef(MakeSimpleFunction("clamped_zero")));
+    absl::MutexLock lock(tracker->mu);
+    EXPECT_EQ(tracker->peak_in_flight, 1);
+    EXPECT_EQ(tracker->serialized_unary_calls, 4);
+  }
+  {
+    ScopedEnvVar neg_conc("TF_EAGER_REMOTE_FUNCTION_MAX_CONCURRENCY", "-5");
+    TF_ASSERT_OK(context()->AddFunctionDef(MakeSimpleFunction("clamped_neg")));
+    absl::MutexLock lock(tracker->mu);
+    EXPECT_EQ(tracker->peak_in_flight, 1);
+    EXPECT_EQ(tracker->serialized_unary_calls, 8);
+  }
+  {
+    // Non-numeric values warn and fall back to the default window (32), so all
+    // 4 workers can enter in flight concurrently.
+    absl::Mutex gate_mu;
+    int started = 0;
+    absl::Notification all_four_started;
+    tracker->dispatch_hook = [&](const std::string&,
+                                 std::function<void()> complete) {
+      bool notify = false;
+      {
+        absl::MutexLock lock(gate_mu);
+        ++started;
+        notify = (started == 4);
+      }
+      if (notify) {
+        all_four_started.Notify();
+      }
+      tsl::Env::Default()->SchedClosure(
+          [&all_four_started, complete = std::move(complete)]() {
+            all_four_started.WaitForNotification();
+            complete();
+          });
+    };
+    ScopedEnvVar bad_conc("TF_EAGER_REMOTE_FUNCTION_MAX_CONCURRENCY",
+                          "not_a_number");
+    TF_ASSERT_OK(context()->AddFunctionDef(MakeSimpleFunction("bad_env_fn")));
+    absl::MutexLock lock(tracker->mu);
+    EXPECT_EQ(tracker->serialized_unary_calls, 12);
+    EXPECT_EQ(tracker->peak_in_flight, 4);
+  }
+  context()->WaitForAndCloseRemoteContexts();
+}
+
+TEST_F(EagerContextTest, RemoteRegisterFallbackWithoutPreSerialization) {
+  ScopedEnvVar max_conc("TF_EAGER_REMOTE_FUNCTION_MAX_CONCURRENCY", "3");
+  constexpr int kNumWorkers = 8;
+  const std::vector<std::string> targets = MakeWorkerTargets(kNumWorkers);
+
+  auto tracker = std::make_shared<BroadcastTracker>();
+  tracker->supports_preserialization = false;
+  absl::Mutex gate_mu;
+  int started = 0;
+  absl::Notification wave_full;
+  tracker->dispatch_hook = [&](const std::string&,
+                               std::function<void()> complete) {
+    bool notify = false;
+    {
+      absl::MutexLock lock(gate_mu);
+      ++started;
+      notify = (started == 3);
+    }
+    if (notify) {
+      wave_full.Notify();
+    }
+    tsl::Env::Default()->SchedClosure(
+        [&wave_full, complete = std::move(complete)]() {
+          wave_full.WaitForNotification();
+          complete();
+        });
+  };
+
+  InitContext(MakeSessionOptions(/*disable_streaming_enqueue=*/true),
+              DEVICE_PLACEMENT_EXPLICIT);
+  TF_ASSERT_OK(context()->InitializeRemoteMaster(
+      nullptr, nullptr, nullptr,
+      std::make_unique<RecordingEagerClientCache>(tracker),
+      std::make_unique<DynamicDeviceMgr>(), targets, /*context_id=*/45, nullptr,
+      device_manager_.get(), /*keep_alive_secs=*/60, nullptr, nullptr));
+
+  TF_ASSERT_OK(context()->AddFunctionDef(MakeSimpleFunction("raw_fn")));
+  {
+    absl::MutexLock lock(tracker->mu);
+    EXPECT_EQ(tracker->serialize_calls, 0);
+    EXPECT_EQ(tracker->serialized_unary_calls, 0);
+    EXPECT_EQ(tracker->raw_unary_calls, kNumWorkers);
+    EXPECT_EQ(tracker->peak_in_flight, 3);
+    EXPECT_EQ(tracker->completed_calls, kNumWorkers);
+  }
+  context()->WaitForAndCloseRemoteContexts();
+}
+
+TEST_F(EagerContextTest, RemoteRegisterStreamingRemainsFireAndForget) {
+  constexpr int kNumWorkers = 6;
+  const std::vector<std::string> targets = MakeWorkerTargets(kNumWorkers);
+
+  auto tracker = std::make_shared<BroadcastTracker>();
+  tracker->allow_streaming = true;
+  tracker->hold_streaming_callbacks = true;
+
+  InitContext(MakeSessionOptions(/*disable_streaming_enqueue=*/false),
+              DEVICE_PLACEMENT_EXPLICIT);
+  TF_ASSERT_OK(context()->InitializeRemoteMaster(
+      nullptr, nullptr, nullptr,
+      std::make_unique<RecordingEagerClientCache>(tracker),
+      std::make_unique<DynamicDeviceMgr>(), targets, /*context_id=*/46, nullptr,
+      device_manager_.get(), /*keep_alive_secs=*/60, nullptr, nullptr));
+
+  // Must return immediately without waiting for deferred streaming callbacks.
+  TF_ASSERT_OK(context()->AddFunctionDef(MakeSimpleFunction("streamed_fn")));
+
+  std::vector<std::function<void()>> pending;
+  {
+    absl::MutexLock lock(tracker->mu);
+    EXPECT_EQ(tracker->serialize_calls, 0);
+    EXPECT_EQ(tracker->raw_streaming_calls, kNumWorkers);
+    EXPECT_EQ(tracker->serialized_unary_calls, 0);
+    ASSERT_EQ(tracker->deferred_streaming_callbacks.size(), kNumWorkers);
+    pending.swap(tracker->deferred_streaming_callbacks);
+  }
+  // Fire deferred callbacks after AddFunctionDef has returned to prove no UAF.
+  for (auto& cb : pending) {
+    cb();
+  }
+  context()->WaitForAndCloseRemoteContexts();
+}
+
+TEST_F(EagerContextTest, RemoteRegisterHandlesWorkerErrorsWithoutHanging) {
+  ScopedEnvVar max_conc("TF_EAGER_REMOTE_FUNCTION_MAX_CONCURRENCY", "4");
+  constexpr int kNumWorkers = 10;
+  const std::vector<std::string> targets = MakeWorkerTargets(kNumWorkers);
+
+  auto tracker = std::make_shared<BroadcastTracker>();
+  for (int i = 0; i < kNumWorkers; i += 2) {
+    tracker->rpc_error_by_target[targets[i]] =
+        absl::UnavailableError(absl::StrCat("worker ", i, " disconnected"));
+  }
+  tracker->dispatch_hook = [&](const std::string&,
+                               std::function<void()> complete) {
+    tsl::Env::Default()->SchedClosure(std::move(complete));
+  };
+
+  InitContext(MakeSessionOptions(/*disable_streaming_enqueue=*/true),
+              DEVICE_PLACEMENT_EXPLICIT);
+  TF_ASSERT_OK(context()->InitializeRemoteMaster(
+      nullptr, nullptr, nullptr,
+      std::make_unique<RecordingEagerClientCache>(tracker),
+      std::make_unique<DynamicDeviceMgr>(), targets, /*context_id=*/47, nullptr,
+      device_manager_.get(), /*keep_alive_secs=*/60, nullptr, nullptr));
+
+  // Legacy behavior: per-worker RPC failures are logged and swallowed.
+  TF_EXPECT_OK(context()->AddFunctionDef(MakeSimpleFunction("err_fn")));
+  {
+    absl::MutexLock lock(tracker->mu);
+    EXPECT_EQ(tracker->serialize_calls, 1);
+    EXPECT_EQ(tracker->completed_calls, kNumWorkers);
+    EXPECT_EQ(tracker->in_flight, 0);
+  }
+  context()->WaitForAndCloseRemoteContexts();
+}
+
+TEST_F(EagerContextTest, RemoteRegisterAbortsBeforeRpcOnGetClientFailure) {
+  const std::vector<std::string> targets = MakeWorkerTargets(8);
+  auto tracker = std::make_shared<BroadcastTracker>();
+  tracker->fail_get_client_target = targets[4];
+
+  InitContext(MakeSessionOptions(/*disable_streaming_enqueue=*/true),
+              DEVICE_PLACEMENT_EXPLICIT);
+  TF_ASSERT_OK(context()->InitializeRemoteMaster(
+      nullptr, nullptr, nullptr,
+      std::make_unique<RecordingEagerClientCache>(tracker),
+      std::make_unique<DynamicDeviceMgr>(), targets, /*context_id=*/48, nullptr,
+      device_manager_.get(), /*keep_alive_secs=*/60, nullptr, nullptr));
+
+  absl::Status s = context()->AddFunctionDef(MakeSimpleFunction("bad_client"));
+  EXPECT_EQ(s.code(), absl::StatusCode::kNotFound);
+  {
+    absl::MutexLock lock(tracker->mu);
+    EXPECT_EQ(tracker->serialize_calls, 0);
+    EXPECT_EQ(tracker->serialized_unary_calls, 0);
+    EXPECT_EQ(tracker->raw_unary_calls, 0);
+    EXPECT_EQ(tracker->in_flight, 0);
+  }
+  {
+    absl::MutexLock lock(tracker->mu);
+    tracker->fail_get_client_target.clear();
+  }
+  context()->WaitForAndCloseRemoteContexts();
+}
+
+TEST_F(EagerContextTest, RemoteRegisterSerializationErrorSkipsBroadcast) {
+  const std::vector<std::string> targets = MakeWorkerTargets(4);
+  auto tracker = std::make_shared<BroadcastTracker>();
+  tracker->serialize_status =
+      absl::InternalError("synthetic message > 2 GiB serialization failure");
+
+  InitContext(MakeSessionOptions(/*disable_streaming_enqueue=*/true),
+              DEVICE_PLACEMENT_EXPLICIT);
+  TF_ASSERT_OK(context()->InitializeRemoteMaster(
+      nullptr, nullptr, nullptr,
+      std::make_unique<RecordingEagerClientCache>(tracker),
+      std::make_unique<DynamicDeviceMgr>(), targets, /*context_id=*/49, nullptr,
+      device_manager_.get(), /*keep_alive_secs=*/60, nullptr, nullptr));
+
+  TF_EXPECT_OK(context()->AddFunctionDef(MakeSimpleFunction("too_big_fn")));
+  {
+    absl::MutexLock lock(tracker->mu);
+    EXPECT_EQ(tracker->serialize_calls, 1);
+    EXPECT_EQ(tracker->serialized_unary_calls, 0);
+    EXPECT_EQ(tracker->raw_unary_calls, 0);
+  }
+  context()->WaitForAndCloseRemoteContexts();
+}
+
+TEST_F(EagerContextTest,
+       UpdateRemoteMasterAndRemoveFunctionSerializeOncePerFunction) {
+  ScopedEnvVar max_conc("TF_EAGER_REMOTE_FUNCTION_MAX_CONCURRENCY", "2");
+  auto tracker = std::make_shared<BroadcastTracker>();
+  tracker->dispatch_hook = [&](const std::string&,
+                               std::function<void()> complete) {
+    tsl::Env::Default()->SchedClosure(std::move(complete));
+  };
+
+  InitContext(MakeSessionOptions(/*disable_streaming_enqueue=*/true),
+              DEVICE_PLACEMENT_EXPLICIT);
+  // Start with no remote contexts; adding local functions issues 0 RPCs.
+  TF_ASSERT_OK(context()->InitializeRemoteMaster(
+      nullptr, nullptr, nullptr,
+      std::make_unique<RecordingEagerClientCache>(tracker),
+      std::make_unique<DynamicDeviceMgr>(), /*remote_contexts=*/{},
+      /*context_id=*/50, nullptr, device_manager_.get(),
+      /*keep_alive_secs=*/60, nullptr, nullptr));
+  TF_ASSERT_OK(context()->AddFunctionDef(MakeSimpleFunction("fn_a")));
+  TF_ASSERT_OK(context()->AddFunctionDef(MakeSimpleFunction("fn_b")));
+  {
+    absl::MutexLock lock(tracker->mu);
+    EXPECT_EQ(tracker->serialize_calls, 0);
+    EXPECT_EQ(tracker->serialized_unary_calls, 0);
+  }
+
+  // Add 6 new workers via UpdateRemoteMaster -> triggers
+  // RegisterExistingFunctionsOnRemoteWorkers; each function is serialized ONCE.
+  const std::vector<std::string> added = MakeWorkerTargets(6);
+  TF_ASSERT_OK(context()->UpdateRemoteMaster(
+      /*context_id=*/50, std::make_unique<RecordingEagerClientCache>(tracker),
+      added, /*remove_remote_contexts=*/{}));
+  {
+    absl::MutexLock lock(tracker->mu);
+    EXPECT_EQ(tracker->serialize_calls, 2);
+    EXPECT_EQ(tracker->serialized_unary_calls, 12);
+    EXPECT_LE(tracker->peak_in_flight, 2);
+    for (const std::string& target : added) {
+      std::set<std::string> got(tracker->registered_fns[target].begin(),
+                                tracker->registered_fns[target].end());
+      EXPECT_EQ(got, (std::set<std::string>{"fn_a", "fn_b"}));
+    }
+  }
+
+  // Remove one function -> serialized ONCE and broadcast to all 6 workers.
+  TF_ASSERT_OK(context()->RemoveFunction("fn_a"));
+  {
+    absl::MutexLock lock(tracker->mu);
+    EXPECT_EQ(tracker->serialize_calls, 3);
+    EXPECT_EQ(tracker->serialized_unary_calls, 18);
+    for (const std::string& target : added) {
+      ASSERT_EQ(tracker->removed_fns[target].size(), 1);
+      EXPECT_EQ(tracker->removed_fns[target][0], "fn_a");
+    }
+  }
+  context()->WaitForAndCloseRemoteContexts();
+}
+
 #endif  // !IS_MOBILE_PLATFORM
 
 }  // namespace

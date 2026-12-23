@@ -16,7 +16,9 @@ limitations under the License.
 #include "tensorflow/core/common_runtime/eager/context.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <string>
 #include <thread>
@@ -67,9 +69,16 @@ limitations under the License.
 #include "tensorflow/core/util/device_name_utils.h"
 #include "tsl/platform/refcount.h"
 #if !defined(IS_MOBILE_PLATFORM)
+#include "absl/base/thread_annotations.h"
+#include "absl/log/check.h"
+#include "absl/log/log.h"
+#include "absl/status/statusor.h"
+#include "absl/strings/string_view.h"
+#include "absl/synchronization/mutex.h"
 #include "tensorflow/core/distributed_runtime/cluster_function_library_runtime.h"
 #include "tensorflow/core/distributed_runtime/collective_param_resolver_distributed.h"
 #include "tensorflow/core/distributed_runtime/device_resolver_distributed.h"
+#include "tensorflow/core/distributed_runtime/eager/eager_client.h"
 #include "tensorflow/core/distributed_runtime/rpc_collective_executor_mgr.h"
 #include "tensorflow/core/distributed_runtime/session_mgr.h"
 #endif  // !IS_MOBILE_PLATFORM
@@ -106,6 +115,177 @@ bool ReadBoolFromEnvVar(absl::string_view env_var_name, bool default_val) {
 auto* eager_context_created =
     monitoring::Gauge<bool, 0>::New("/tensorflow/core/eager_context_created",
                                     "True if an eager context was created.");
+
+#if !defined(IS_MOBILE_PLATFORM)
+// Default upper bound on concurrent in-flight unary Enqueue RPCs issued when
+// broadcasting function registration or removal requests across remote workers.
+// Default 32 follows Little's law: ~25 concurrent RPCs keep a 100 Gbps egress
+// link busy during ~300-500 ms worker-side parsing of ~200 MB functions.
+// Overridable via TF_EAGER_REMOTE_FUNCTION_MAX_CONCURRENCY (values < 1 clamp
+// to 1; setting 1 restores one-at-a-time serial unary dispatch).
+constexpr int64_t kDefaultRemoteFunctionMaxConcurrency = 32;
+
+int GetRemoteFunctionMaxConcurrency() {
+  int64_t max_concurrency = kDefaultRemoteFunctionMaxConcurrency;
+  absl::Status status = tsl::ReadInt64FromEnvVar(
+      "TF_EAGER_REMOTE_FUNCTION_MAX_CONCURRENCY",
+      kDefaultRemoteFunctionMaxConcurrency, &max_concurrency);
+  if (!status.ok()) {
+    LOG(WARNING) << "Invalid TF_EAGER_REMOTE_FUNCTION_MAX_CONCURRENCY value; "
+                    "using default "
+                 << kDefaultRemoteFunctionMaxConcurrency << ": "
+                 << status.message();
+    return static_cast<int>(kDefaultRemoteFunctionMaxConcurrency);
+  }
+  if (max_concurrency < 1) {
+    LOG(WARNING) << "TF_EAGER_REMOTE_FUNCTION_MAX_CONCURRENCY must be >= 1; "
+                    "clamping "
+                 << max_concurrency << " to 1.";
+    return 1;
+  }
+  if (max_concurrency > std::numeric_limits<int>::max()) {
+    return std::numeric_limits<int>::max();
+  }
+  return static_cast<int>(max_concurrency);
+}
+
+// Broadcasts one EnqueueRequest (function registration or removal) to every
+// client in `clients`.
+//
+// In streaming mode (`enable_streaming_enqueue &&
+// client->allow_multiple_pending_requests()`), requests keep using ordered,
+// fire-and-forget `StreamingEnqueueAsync`. In non-streaming mode, when the
+// transport supports `SerializeEnqueueRequest`, the request is serialized once
+// into a shared ref-counted wire buffer and unary `EnqueueSerializedAsync` RPCs
+// are dispatched concurrently across a bounded sliding window of
+// `max_concurrency` in-flight workers and awaited before returning. Per-worker
+// RPC failures are logged and not propagated, preserving legacy behavior for
+// disconnected workers.
+void BroadcastEnqueueRequestToClients(
+    const std::vector<core::RefCountPtr<eager::EagerClient>>& clients,
+    bool enable_streaming_enqueue, int max_concurrency,
+    std::shared_ptr<eager::EnqueueRequest> request,
+    absl::string_view action_description, absl::string_view function_name) {
+  if (clients.empty()) {
+    return;
+  }
+
+  bool has_streaming_client = false;
+  eager::EagerClient* first_unary_client = nullptr;
+  for (const auto& client : clients) {
+    DCHECK(client != nullptr);
+    if (enable_streaming_enqueue && client->allow_multiple_pending_requests()) {
+      has_streaming_client = true;
+    } else if (first_unary_client == nullptr) {
+      first_unary_client = client.get();
+    }
+  }
+
+  // All clients come from a single EagerClientCache so they share one concrete
+  // transport type; pre-serialize once using the first unary client only when
+  // at least one target takes the non-streaming unary path.
+  std::shared_ptr<const eager::SerializedEnqueueRequest> serialized;
+  if (first_unary_client != nullptr) {
+    absl::StatusOr<std::shared_ptr<const eager::SerializedEnqueueRequest>>
+        serialized_request =
+            first_unary_client->SerializeEnqueueRequest(*request);
+    if (!serialized_request.ok()) {
+      LOG(ERROR) << "Failed to " << action_description << " '" << function_name
+                 << "' (" << request->ByteSizeLong()
+                 << " bytes) remotely due to "
+                 << serialized_request.status().message();
+      return;
+    }
+    serialized = std::move(*serialized_request);
+    if (serialized != nullptr) {
+      VLOG(2) << "Broadcasting pre-serialized request to " << action_description
+              << " '" << function_name << "' ("
+              << serialized->serialized_byte_size() << " bytes) to "
+              << clients.size() << " remote worker(s).";
+      if (!has_streaming_client) {
+        // Drop the unserialized protobuf before starting writes so the
+        // coordinator does not hold both the proto tree and wire buffer.
+        request.reset();
+      }
+    }
+  }
+
+  // Keep synchronization state heap-allocated via shared_ptr so completion-
+  // queue callbacks finishing concurrently with caller wakeup cannot touch
+  // destroyed stack state.
+  struct BroadcastState {
+    absl::Mutex mu;
+    int in_flight ABSL_GUARDED_BY(mu) = 0;
+    int pending ABSL_GUARDED_BY(mu) = 0;
+  };
+  auto state = std::make_shared<BroadcastState>();
+
+  auto log_failure =
+      [action = std::string(action_description)](const absl::Status& status) {
+        if (!status.ok()) {
+          LOG(ERROR) << "Failed to " << action << " remotely due to "
+                     << status.message()
+                     << "\nThis could happen if the remote target has been "
+                        "disconnected from the client.";
+        }
+      };
+
+  for (const auto& client : clients) {
+    const bool use_streaming =
+        enable_streaming_enqueue && client->allow_multiple_pending_requests();
+    if (use_streaming) {
+      auto response = std::make_shared<eager::EnqueueResponse>();
+      client->StreamingEnqueueAsync(
+          /*enable_streaming_enqueue=*/true, /*call_opts=*/nullptr,
+          request.get(), response.get(),
+          [request, response, log_failure](const absl::Status& status) {
+            log_failure(status);
+          });
+      continue;
+    }
+
+    // Reserve a concurrency slot and release `state->mu` BEFORE issuing the
+    // RPC so synchronous/inline callbacks (e.g. FakeEagerClient) cannot
+    // self-deadlock.
+    {
+      absl::MutexLock lock(state->mu);
+      auto has_slot = [&state, max_concurrency]()
+                          ABSL_NO_THREAD_SAFETY_ANALYSIS {
+                            return state->in_flight < max_concurrency;
+                          };
+      state->mu.Await(absl::Condition(&has_slot));
+      ++state->in_flight;
+      ++state->pending;
+    }
+
+    auto response = std::make_shared<eager::EnqueueResponse>();
+    auto on_done = [request, serialized, response, state,
+                    log_failure](const absl::Status& status) mutable {
+      log_failure(status);
+      response.reset();
+      request.reset();
+      serialized.reset();
+      absl::MutexLock lock(state->mu);
+      --state->in_flight;
+      --state->pending;
+    };
+    if (serialized != nullptr) {
+      client->EnqueueSerializedAsync(/*call_opts=*/nullptr, *serialized,
+                                     response.get(), std::move(on_done));
+    } else {
+      client->EnqueueAsync(/*call_opts=*/nullptr, request.get(), response.get(),
+                           std::move(on_done));
+    }
+  }
+
+  // Wait for all non-streaming unary RPCs to complete before returning.
+  absl::MutexLock lock(state->mu);
+  auto all_done = [&state]() ABSL_NO_THREAD_SAFETY_ANALYSIS {
+    return state->pending == 0;
+  };
+  state->mu.Await(absl::Condition(&all_done));
+}
+#endif  // !IS_MOBILE_PLATFORM
 
 }  // namespace
 
@@ -874,7 +1054,21 @@ absl::Status EagerContext::MaybeRegisterFunctionRemotely(
   // Only client context can register function on remote worker context.
   if (!remote_device_manager_.Owned()) return absl::OkStatus();
 #if !defined(IS_MOBILE_PLATFORM)
-  std::shared_ptr<eager::EnqueueRequest> request(new eager::EnqueueRequest);
+  auto remote_contexts = GetRemoteContexts();
+  if (remote_contexts.empty()) {
+    return absl::OkStatus();
+  }
+  // Resolve all clients before cloning/serializing the request or starting any
+  // RPC so an early GetClient failure leaves zero RPCs in flight.
+  std::vector<core::RefCountPtr<eager::EagerClient>> clients;
+  clients.reserve(remote_contexts.size());
+  for (const auto& target : remote_contexts) {
+    core::RefCountPtr<eager::EagerClient> eager_client;
+    TF_RETURN_IF_ERROR(GetClient(target, &eager_client));
+    clients.push_back(std::move(eager_client));
+  }
+
+  auto request = std::make_shared<eager::EnqueueRequest>();
   request->set_context_id(GetContextId());
 
   eager::RegisterFunctionOp* register_function =
@@ -884,25 +1078,10 @@ absl::Status EagerContext::MaybeRegisterFunctionRemotely(
       *OpRegistry::Global(),
       register_function->mutable_function_def()->mutable_node_def());
 
-  auto remote_contexts = GetRemoteContexts();
-  for (const auto& target : remote_contexts) {
-    core::RefCountPtr<eager::EagerClient> eager_client;
-    TF_RETURN_IF_ERROR(GetClient(target, &eager_client));
-
-    eager::EnqueueResponse* response = new eager::EnqueueResponse();
-    eager_client->StreamingEnqueueAsync(
-        this->Executor().StreamingEnqueue(),
-        /*call_opts=*/nullptr, request.get(), response,
-        [request, response](const absl::Status& status) {
-          if (!status.ok()) {
-            LOG(ERROR) << "Failed to register function remotely due to "
-                       << status.message()
-                       << "\nThis could happen if the remote target has been "
-                          "disconnected from the client.";
-          }
-          delete response;
-        });
-  }
+  BroadcastEnqueueRequestToClients(clients, this->Executor().StreamingEnqueue(),
+                                   GetRemoteFunctionMaxConcurrency(),
+                                   std::move(request), "register function",
+                                   fdef.signature().name());
 #endif  // !IS_MOBILE_PLATFORM
   return absl::OkStatus();
 }
@@ -915,6 +1094,18 @@ absl::Status EagerContext::MaybeRemoveFunctionRemotely(
   }
 
 #if !defined(IS_MOBILE_PLATFORM)
+  auto remote_contexts = GetRemoteContexts();
+  if (remote_contexts.empty()) {
+    return absl::OkStatus();
+  }
+  std::vector<core::RefCountPtr<eager::EagerClient>> clients;
+  clients.reserve(remote_contexts.size());
+  for (const auto& target : remote_contexts) {
+    core::RefCountPtr<eager::EagerClient> eager_client;
+    TF_RETURN_IF_ERROR(GetClient(target, &eager_client));
+    clients.push_back(std::move(eager_client));
+  }
+
   auto request = std::make_shared<eager::EnqueueRequest>();
   request->set_context_id(GetContextId());
 
@@ -922,24 +1113,10 @@ absl::Status EagerContext::MaybeRemoveFunctionRemotely(
       request->add_queue()->mutable_remove_function();
   *remove_function->mutable_function_name() = function_name;
 
-  auto remote_contexts = GetRemoteContexts();
-  for (const auto& target : remote_contexts) {
-    core::RefCountPtr<eager::EagerClient> eager_client;
-    TF_RETURN_IF_ERROR(GetClient(target, &eager_client));
-
-    auto response = std::make_shared<eager::EnqueueResponse>();
-    eager_client->StreamingEnqueueAsync(
-        this->Executor().StreamingEnqueue(),
-        /*call_opts=*/nullptr, request.get(), response.get(),
-        [request, response](const absl::Status& status) {
-          if (!status.ok()) {
-            LOG(ERROR) << "Failed to remove function remotely due to "
-                       << status.message()
-                       << "\nThis could happen if the remote target has been "
-                          "disconnected from the client.";
-          }
-        });
-  }
+  BroadcastEnqueueRequestToClients(clients, this->Executor().StreamingEnqueue(),
+                                   GetRemoteFunctionMaxConcurrency(),
+                                   std::move(request), "remove function",
+                                   function_name);
 #endif  // !IS_MOBILE_PLATFORM
   return absl::OkStatus();
 }
@@ -947,43 +1124,46 @@ absl::Status EagerContext::MaybeRemoveFunctionRemotely(
 absl::Status EagerContext::RegisterExistingFunctionsOnRemoteWorkers(
     const std::vector<std::string>& remote_workers) {
 #if !defined(IS_MOBILE_PLATFORM)
-  // Register multiple functions on selected remote workers.
-  uint64_t context_id = GetContextId();
-  FunctionDefLibrary function_defs = func_lib_def_.ToProto();
-  std::vector<std::shared_ptr<eager::EnqueueRequest>> requests(
-      function_defs.function_size());
-  for (int i = 0; i < function_defs.function_size(); i++) {
-    requests[i] = std::make_shared<eager::EnqueueRequest>();
-    requests[i]->set_context_id(context_id);
-    eager::RegisterFunctionOp* register_function =
-        requests[i]->add_queue()->mutable_register_function();
-    *register_function->mutable_function_def() =
-        std::move(*function_defs.mutable_function(i));
-    StripDefaultAttributes(
-        *OpRegistry::Global(),
-        register_function->mutable_function_def()->mutable_node_def());
+  if (remote_workers.empty()) {
+    return absl::OkStatus();
   }
-
-  for (auto& remote_worker : remote_workers) {
+  std::vector<core::RefCountPtr<eager::EagerClient>> clients;
+  clients.reserve(remote_workers.size());
+  for (const auto& remote_worker : remote_workers) {
     core::RefCountPtr<eager::EagerClient> eager_client;
     absl::Status s = GetClient(remote_worker, &eager_client);
     if (!s.ok()) {
       continue;
     }
-    for (int i = 0; i < requests.size(); i++) {
-      auto response = std::make_shared<eager::EnqueueResponse>();
-      eager_client->StreamingEnqueueAsync(
-          this->Executor().StreamingEnqueue(),
-          /*call_opts=*/nullptr, requests[i].get(), response.get(),
-          [request = requests[i], response](const absl::Status& s) {
-            if (!s.ok()) {
-              LOG(ERROR) << "Failed to register function remotely due to "
-                         << s.message()
-                         << "\nThis could happen if the remote target has been "
-                            "disconnected from the client.";
-            }
-          });
-    }
+    clients.push_back(std::move(eager_client));
+  }
+  if (clients.empty()) {
+    return absl::OkStatus();
+  }
+
+  // `func_lib_def_.ToProto()` materializes all M FunctionDefs. Moving and
+  // broadcasting one at a time avoids keeping M EnqueueRequest wrappers alive
+  // concurrently and replaces M * N redundant serializations with M on the
+  // non-streaming unary path.
+  const uint64_t context_id = GetContextId();
+  const bool enable_streaming_enqueue = this->Executor().StreamingEnqueue();
+  const int max_concurrency = GetRemoteFunctionMaxConcurrency();
+  FunctionDefLibrary function_defs = func_lib_def_.ToProto();
+  for (int i = 0; i < function_defs.function_size(); ++i) {
+    auto request = std::make_shared<eager::EnqueueRequest>();
+    request->set_context_id(context_id);
+    eager::RegisterFunctionOp* register_function =
+        request->add_queue()->mutable_register_function();
+    *register_function->mutable_function_def() =
+        std::move(*function_defs.mutable_function(i));
+    StripDefaultAttributes(
+        *OpRegistry::Global(),
+        register_function->mutable_function_def()->mutable_node_def());
+    const std::string function_name =
+        register_function->function_def().signature().name();
+    BroadcastEnqueueRequestToClients(clients, enable_streaming_enqueue,
+                                     max_concurrency, std::move(request),
+                                     "register function", function_name);
   }
 #endif  // !IS_MOBILE_PLATFORM
   return absl::OkStatus();

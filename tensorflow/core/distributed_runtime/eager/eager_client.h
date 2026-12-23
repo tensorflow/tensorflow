@@ -16,8 +16,12 @@ limitations under the License.
 #ifndef TENSORFLOW_CORE_DISTRIBUTED_RUNTIME_EAGER_EAGER_CLIENT_H_
 #define TENSORFLOW_CORE_DISTRIBUTED_RUNTIME_EAGER_EAGER_CLIENT_H_
 
+#include <cstddef>
 #include <cstdint>
+#include <memory>
 
+#include "absl/status/status.h"
+#include "absl/status/statusor.h"
 #include "tensorflow/core/distributed_runtime/call_options.h"
 #include "tensorflow/core/platform/refcount.h"
 #include "tensorflow/core/platform/status.h"
@@ -25,6 +29,21 @@ limitations under the License.
 
 namespace tensorflow {
 namespace eager {
+
+// An immutable, transport-encoded EnqueueRequest that can be shared across
+// concurrent requests to multiple remote workers without re-serializing or
+// deep-copying the wire payload bytes. Once created, instances are thread-safe
+// for concurrent reads.
+class SerializedEnqueueRequest {
+ public:
+  virtual ~SerializedEnqueueRequest() = default;
+
+  virtual uint64_t context_id() const = 0;
+  virtual size_t serialized_byte_size() const = 0;
+  // Returns a pointer unique per binary identifying the concrete implementation
+  // so clients can validate ownership without RTTI.
+  virtual const void* TypeTag() const = 0;
+};
 
 // This is a base class that can be implemented by a variety of
 // transports (e.g. gRPC which for each of the client methods makes an RPC).
@@ -79,6 +98,27 @@ class EagerClient : public core::RefCounted {
                                      const EnqueueRequest* request,
                                      EnqueueResponse* response,
                                      StatusCallback done) = 0;
+
+  // Optionally serializes `request` once into a transport-specific payload
+  // that can be reused across concurrent calls to `EnqueueSerializedAsync` on
+  // compatible clients. Returns nullptr when pre-serialization is not supported
+  // by this transport.
+  virtual absl::StatusOr<std::shared_ptr<const SerializedEnqueueRequest>>
+  SerializeEnqueueRequest(const EnqueueRequest& request) const {
+    return nullptr;
+  }
+
+  // Unary enqueue using a pre-serialized request produced by
+  // `SerializeEnqueueRequest`. Implementations retain any underlying byte
+  // buffer references needed until completion, so callers may drop their
+  // reference to `request` once this method returns.
+  virtual void EnqueueSerializedAsync(CallOptions* call_opts,
+                                      const SerializedEnqueueRequest& request,
+                                      EnqueueResponse* response,
+                                      StatusCallback done) {
+    done(absl::UnimplementedError(
+        "EnqueueSerializedAsync is not supported by this EagerClient."));
+  }
 
   virtual bool allow_multiple_pending_requests() const = 0;
 };
