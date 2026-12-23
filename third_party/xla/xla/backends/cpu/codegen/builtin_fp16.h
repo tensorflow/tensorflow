@@ -43,4 +43,16 @@ extern "C" float __gnu_h2f_ieee(XlaF16ABIType);
 // Converts an F64 value to a F16.
 extern "C" XlaF16ABIType __truncdfhf2(double);
 
+namespace xla::cpu {
+
+// Converts between F32 and F16 using XlaF16ABIType. Unlike the weak
+// `__gnu_f2h_ieee` / `__gnu_h2f_ieee` symbols above, these live in our own
+// namespace so compiler-rt's GPR-ABI `__gnu_*` definitions cannot preempt them,
+// and registering them for `__truncsfhf2` / `__extendhfsf2` doesn't override
+// the toolchain's symbols process-wide.
+XlaF16ABIType BuiltinF32ToF16(float float_value);
+float BuiltinF16ToF32(XlaF16ABIType hf);
+
+}  // namespace xla::cpu
+
 #endif  // XLA_BACKENDS_CPU_CODEGEN_BUILTIN_FP16_H_

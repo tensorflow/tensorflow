@@ -30,6 +30,11 @@ TEST(BuiltinSymbolsTest, FindBuiltinSymbol) {
             reinterpret_cast<void*>(static_cast<double (*)(double)>(exp)));
   EXPECT_NE(FindBuiltinSymbol("memcpy"), nullptr);
   EXPECT_NE(FindBuiltinSymbol("__truncsfbf2"), nullptr);
+#if defined(__APPLE__) || defined(__s390x__) || defined(__powerpc__) || \
+    defined(__linux__)
+  EXPECT_NE(FindBuiltinSymbol("__truncsfhf2"), nullptr);
+  EXPECT_NE(FindBuiltinSymbol("__extendhfsf2"), nullptr);
+#endif
   EXPECT_EQ(FindBuiltinSymbol(kMsanEmutlsGetAddressBridgeSymbolName),
             reinterpret_cast<void*>(__xla_cpu_runtime_emutls_get_address));
   EXPECT_EQ(FindBuiltinSymbol("_expf"), nullptr);

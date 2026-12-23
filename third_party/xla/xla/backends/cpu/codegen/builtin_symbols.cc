@@ -201,11 +201,12 @@ Registry CreateRegistry() {
 #if defined(__APPLE__) || defined(__s390x__)
   registry["__truncsfhf2"] = SymbolAddress(__truncsfhf2);
   registry["__extendhfsf2"] = SymbolAddress(__extendhfsf2);
-#elif defined(__powerpc__)
-  // LLVM lowers F16 conversions on PowerPC to these libcalls, which use the
-  // same uint16_t ABI as __gnu_f2h_ieee and __gnu_h2f_ieee.
-  registry["__truncsfhf2"] = SymbolAddress(__gnu_f2h_ieee);
-  registry["__extendhfsf2"] = SymbolAddress(__gnu_h2f_ieee);
+#elif defined(__powerpc__) || defined(__linux__)
+  // PowerPC and x86-64 without F16C lower f16 conversions to these libcalls.
+  // Use namespaced helpers to avoid missing symbols in libgcc < 12 and
+  // compiler-rt preempting weak __gnu_* symbols with an integer-register ABI.
+  registry["__truncsfhf2"] = SymbolAddress(BuiltinF32ToF16);
+  registry["__extendhfsf2"] = SymbolAddress(BuiltinF16ToF32);
 #endif
 
 #ifdef __APPLE__
