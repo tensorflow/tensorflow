@@ -255,6 +255,14 @@ void Autotuner::LogConfigProfiles(
     absl::Span<const ConfigRunner::ConfigProfile> profiles,
     absl::Span<const ConfigRunner::ConfigProfile> compilation_failures) const {
   for (const auto& profile : profiles) {
+    if (profile.failure.has_value() &&
+        profile.failure->kind == ConfigRunner::FailureKind::kExecutionFailed) {
+      // Candidates may fail to compile, but one that compiled should also run.
+      LOG_EVERY_N_SEC(WARNING, 60)
+          << profile.config.codegen_backend->name() << " candidate for "
+          << instr.name() << " compiled but failed to run and was discarded ("
+          << COUNTER << " so far): " << profile.failure->message;
+    }
     VLOG(2) << profile.ToString(/*verbose=*/VLOG_IS_ON(3));
   }
   for (const auto& result : compilation_failures) {
