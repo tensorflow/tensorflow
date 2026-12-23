@@ -147,4 +147,7 @@ tf_proto_library(
     srcs = ["profiled_instructions.proto"],
     make_default_target_header_only = True,
     visibility = internal_visibility([":friends"]),
+    # copybara:uncomment_begin(google-only)
+    # deps = ["//google/protobuf:any"],
+    # copybara:uncomment_end
 )
