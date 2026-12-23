@@ -16,14 +16,12 @@ limitations under the License.
 #ifndef XLA_PJRT_PLUGIN_XLA_CPU_CPU_CLIENT_OPTIONS_H_
 #define XLA_PJRT_PLUGIN_XLA_CPU_CPU_CLIENT_OPTIONS_H_
 
-#include <cstddef>
 #include <functional>
 #include <memory>
 #include <optional>
 
-#include "absl/status/statusor.h"
 #include "xla/backends/cpu/collectives/cpu_collectives.h"
-#include "xla/pjrt/plugin/xla_cpu/cpu_memory.h"
+#include "xla/pjrt/host_memory_allocator.h"
 #include "xla/pjrt/plugin/xla_cpu/cpu_topology_description.h"
 #include "xla/service/hlo_module_config.h"
 
@@ -59,12 +57,14 @@ struct CpuClientOptions {
   // compilation, and allows users to set custom flags.
   std::function<void(HloModuleConfig&)> customize_hlo_module_config;
 
-  // If defined this function will be called by PjRtClient to allocate memory
-  // for constructed PjRtBuffers and a temporary allocation passed to XLA:CPU
-  // executable.
-  std::function<absl::StatusOr<std::unique_ptr<CpuMemory>>(size_t size_bytes,
-                                                           size_t alignment)>
-      allocator;
+  // Optional factory for the host memory allocator returned by
+  // `PjRtClient::GetHostMemoryAllocator()` and used to allocate memory for
+  // constructed PjRtBuffers (across all CPU memory spaces, including swap) and
+  // temporary allocations passed to XLA:CPU executables. Because CPU memory
+  // does not require DMA mapping, `Options::map_fn` and `Options::unmap_fn` are
+  // left unset. If unset or if the factory returns nullptr, the default CPU
+  // allocator is used.
+  HostMemoryAllocator::Factory host_memory_allocator_factory;
 
   // Maximum number of threads to use for any one transpose. We will use the
   // the lesser of this number and the thread pool size. 1 = no threading.

@@ -39,7 +39,8 @@ class HostMemoryAllocator {
     // Minimum alignment of the allocated memory.
     size_t alignment = tsl::Allocator::kAllocatorAlignment;
 
-    // Functions for mapping and unmapping the allocated memory.
+    // Functions for mapping and unmapping the allocated memory. May be unset
+    // when the platform does not require DMA mapping.
     absl::AnyInvocable<absl::Status(std::optional<LocalDeviceId>, void*,
                                     size_t)>
         map_fn;

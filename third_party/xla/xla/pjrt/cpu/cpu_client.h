@@ -102,7 +102,7 @@ absl::StatusOr<tsl::RCReference<PjRtCpuExecutable>> CompileCpuExecutable(
 class PjRtCpuRawClient : public PjRtRawClient {
  public:
   explicit PjRtCpuRawClient(
-      std::shared_ptr<CpuDeviceMemory::Allocator> allocator,
+      std::unique_ptr<HostMemoryAllocator> host_memory_allocator,
       std::shared_ptr<cpu::CpuCollectives> collectives, size_t num_threads,
       bool asynchronous, int max_transpose_threads,
       std::function<void(HloModuleConfig&)> customize_hlo_module_config,
@@ -275,13 +275,15 @@ class PjRtCpuRawClient : public PjRtRawClient {
 
   std::vector<std::unique_ptr<LocalDeviceState>> local_device_states_;
 
-  // A memory allocator used to allocate host memory for PjRtBuffers, and
-  // temporary allocations passed to XLA:CPU executable.
-  std::shared_ptr<CpuDeviceMemory::Allocator> allocator_;
-  // Adapter exposing `allocator_` through `HostMemoryAllocator` for swap
-  // memory space chunk allocations.
+  // Host memory allocator returned by `GetHostMemoryAllocator()` and used for
+  // swap memory space chunk allocations (and backing `allocator_` when
+  // customized).
   std::unique_ptr<HostMemoryAllocator> host_memory_allocator_;
   PjRtHostMemoryAllocatorRef c_host_memory_allocator_;
+  // A memory allocator used to allocate host memory for PjRtBuffers, and
+  // temporary allocations passed to XLA:CPU executable. Declared after
+  // `host_memory_allocator_` so it is destroyed first when referencing it.
+  std::shared_ptr<CpuDeviceMemory::Allocator> allocator_;
 
   std::shared_ptr<cpu::CpuCollectives> collectives_;
 

@@ -49,19 +49,13 @@ xla_cc_test(
 )
 
 cc_library(
-    name = "cpu_memory",
-    hdrs = ["cpu_memory.h"],
-)
-
-cc_library(
     name = "cpu_client_options",
     hdrs = ["cpu_client_options.h"],
     deps = [
-        ":cpu_memory",
         ":cpu_topology_description",
         "//xla/backends/cpu/collectives:cpu_collectives",
+        "//xla/pjrt:host_memory_allocator",
         "//xla/service:hlo_module_config",
-        "@com_google_absl//absl/status:statusor",
     ],
 )
 

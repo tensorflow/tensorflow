@@ -164,8 +164,10 @@ CpuRawBuffer::CopyRawHostToDeviceAndReturnEvent(
   ABSL_RETURN_IF_ERROR(ValidateSlice(offset, transfer_size));
 
   if (dependencies.empty()) {
-    std::memcpy(static_cast<uint8_t*>(GetHostPointer()) + offset, src,
-                transfer_size);
+    if (transfer_size > 0) {
+      std::memcpy(static_cast<uint8_t*>(GetHostPointer()) + offset, src,
+                  transfer_size);
+    }
     return PjRtDeviceEventRef(tsl::MakeAvailableAsyncValueRef<CpuEvent>());
   }
 
@@ -178,8 +180,10 @@ CpuRawBuffer::CopyRawHostToDeviceAndReturnEvent(
       event.SetError(dep_status);
       return;
     }
-    std::memcpy(static_cast<uint8_t*>(buf->GetHostPointer()) + offset, src,
-                transfer_size);
+    if (transfer_size > 0) {
+      std::memcpy(static_cast<uint8_t*>(buf->GetHostPointer()) + offset, src,
+                  transfer_size);
+    }
     event.SetStateConcrete();
   };
 
@@ -195,8 +199,10 @@ CpuRawBuffer::CopyRawDeviceToHostAndReturnEvent(
   ABSL_RETURN_IF_ERROR(ValidateSlice(offset, transfer_size));
 
   if (dependencies.empty()) {
-    std::memcpy(dst, static_cast<uint8_t*>(GetHostPointer()) + offset,
-                transfer_size);
+    if (transfer_size > 0) {
+      std::memcpy(dst, static_cast<uint8_t*>(GetHostPointer()) + offset,
+                  transfer_size);
+    }
     return PjRtDeviceEventRef(tsl::MakeAvailableAsyncValueRef<CpuEvent>());
   }
 
@@ -209,8 +215,10 @@ CpuRawBuffer::CopyRawDeviceToHostAndReturnEvent(
       event.SetError(dep_status);
       return;
     }
-    std::memcpy(dst, static_cast<uint8_t*>(buf->GetHostPointer()) + offset,
-                transfer_size);
+    if (transfer_size > 0) {
+      std::memcpy(dst, static_cast<uint8_t*>(buf->GetHostPointer()) + offset,
+                  transfer_size);
+    }
     event.SetStateConcrete();
   };
 

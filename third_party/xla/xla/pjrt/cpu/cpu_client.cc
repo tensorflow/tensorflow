@@ -93,7 +93,6 @@ limitations under the License.
 #include "xla/pjrt/plugin/xla_cpu/cpu_client_options.h"
 #include "xla/pjrt/plugin/xla_cpu/cpu_device_description.h"
 #include "xla/pjrt/plugin/xla_cpu/cpu_execute_options.h"
-#include "xla/pjrt/plugin/xla_cpu/cpu_memory.h"
 #include "xla/pjrt/plugin/xla_cpu/cpu_topology.h"
 #include "xla/pjrt/plugin/xla_cpu/cpu_topology_description.h"
 #include "xla/pjrt/proto/compile_options.pb.h"
@@ -200,40 +199,41 @@ std::optional<int32_t> GetCpuDeviceOrdinal(
   return std::nullopt;
 }
 
-// A custom memory allocator function passed via the CPU client options.
-using CustomAllocatorFn =
-    std::function<absl::StatusOr<std::unique_ptr<CpuMemory>>(size_t size_bytes,
-                                                             size_t alignment)>;
-
-// A custom raw memory that wraps a CpuMemory allocated by the user.
+// A custom raw memory that wraps a `HostMemoryAllocator::OwnedPtr`.
 class CustomMemory final : public CpuDeviceMemory::RawMemory {
  public:
-  explicit CustomMemory(std::unique_ptr<CpuMemory> mem)
-      : mem_(std::move(mem)) {}
+  CustomMemory(HostMemoryAllocator::OwnedPtr mem, size_t size_bytes)
+      : mem_(std::move(mem)), size_bytes_(size_bytes) {}
 
-  void* base() const final { return mem_->base(); }
-  size_t size_bytes() const final { return mem_->size_bytes(); }
+  void* base() const final { return mem_.get(); }
+  size_t size_bytes() const final { return size_bytes_; }
 
  private:
-  std::unique_ptr<CpuMemory> mem_;
+  HostMemoryAllocator::OwnedPtr mem_;
+  size_t size_bytes_;
 };
 
-// A custom raw memory allocator that wraps an allocation function passed via
-// the client options.
+// A custom raw memory allocator that wraps a `HostMemoryAllocator`.
 class CustomAllocator final : public CpuDeviceMemory::Allocator {
  public:
-  explicit CustomAllocator(CustomAllocatorFn allocator_fn)
-      : allocator_fn_(std::move(allocator_fn)) {}
+  explicit CustomAllocator(HostMemoryAllocator* allocator)
+      : allocator_(allocator) {}
 
   absl::StatusOr<std::unique_ptr<CpuDeviceMemory::RawMemory>> Allocate(
       size_t size_bytes, size_t alignment) const final {
-    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<CpuMemory> mem,
-                     allocator_fn_(size_bytes, alignment));
-    return std::make_unique<CustomMemory>(std::move(mem));
+    CHECK_LE(alignment, cpu::MinAlign());
+    HostMemoryAllocator::OwnedPtr mem = allocator_->Allocate(size_bytes);
+    if (size_bytes > 0 && mem == nullptr) {
+      return ResourceExhausted(
+          "Failed to allocate a %d-byte buffer from the custom host memory "
+          "allocator.",
+          size_bytes);
+    }
+    return std::make_unique<CustomMemory>(std::move(mem), size_bytes);
   }
 
  private:
-  CustomAllocatorFn allocator_fn_;
+  HostMemoryAllocator* const allocator_;
 };
 
 void UpdateResultLayoutMemorySpaces(
@@ -374,10 +374,6 @@ absl::StatusOr<std::unique_ptr<PjRtClient>> GetPjRtCpuClient(
   int cpu_device_count = options.cpu_device_count.value_or(CpuDeviceCount());
   size_t num_threads = std::max(DefaultThreadPoolSize(), cpu_device_count);
 
-  std::unique_ptr<CpuDeviceMemory::Allocator> allocator =
-      options.allocator ? std::make_unique<CustomAllocator>(options.allocator)
-                        : CpuDeviceMemory::MakeDefaultAllocator();
-
   std::unique_ptr<CpuTopologyDescription> topology = nullptr;
   if (!options.topology) {
     std::vector<CpuTopology::CpuDevice> cpu_topology_devices;
@@ -401,9 +397,16 @@ absl::StatusOr<std::unique_ptr<PjRtClient>> GetPjRtCpuClient(
     }
   }
 
+  std::unique_ptr<HostMemoryAllocator> host_memory_allocator;
+  if (options.host_memory_allocator_factory != nullptr) {
+    ABSL_ASSIGN_OR_RETURN(
+        host_memory_allocator,
+        options.host_memory_allocator_factory({.alignment = cpu::MinAlign()}));
+  }
+
   auto raw_client = std::make_unique<PjRtCpuRawClient>(
-      std::move(allocator), std::move(options.collectives), num_threads,
-      options.asynchronous, options.max_transpose_threads,
+      std::move(host_memory_allocator), std::move(options.collectives),
+      num_threads, options.asynchronous, options.max_transpose_threads,
       std::move(options.customize_hlo_module_config), cpu_device_count,
       options.max_inflight_computations_per_device, options.intra_op_device);
 
@@ -505,7 +508,7 @@ class CpuHostMemoryAllocator final : public HostMemoryAllocator {
 }  // namespace
 
 PjRtCpuRawClient::PjRtCpuRawClient(
-    std::shared_ptr<CpuDeviceMemory::Allocator> allocator,
+    std::unique_ptr<HostMemoryAllocator> host_memory_allocator,
     std::shared_ptr<cpu::CpuCollectives> collectives, size_t num_threads,
     bool asynchronous, int max_transpose_threads,
     std::function<void(HloModuleConfig&)> customize_hlo_module_config,
@@ -513,11 +516,7 @@ PjRtCpuRawClient::PjRtCpuRawClient(
     const Eigen::ThreadPoolDevice* intra_op_device)
     : local_device_states_(
           MakeLocalDeviceStates(cpu_device_count, max_inflight_computations)),
-      allocator_(std::move(allocator)),
-      host_memory_allocator_(
-          std::make_unique<CpuHostMemoryAllocator>(allocator_)),
-      c_host_memory_allocator_(
-          WrapHostMemoryAllocator(host_memory_allocator_.get())),
+      host_memory_allocator_(std::move(host_memory_allocator)),
       collectives_(std::move(collectives)),
       asynchronous_(asynchronous),
       max_transpose_threads_(max_transpose_threads),
@@ -532,6 +531,16 @@ PjRtCpuRawClient::PjRtCpuRawClient(
       async_work_runner_(std::make_unique<ThreadPoolAsyncWorkRunner>(
           tsl::Env::Default(), "XLAPjRtCpuClient", num_threads,
           GetThreadOptions())) {
+  if (host_memory_allocator_ != nullptr) {
+    allocator_ =
+        std::make_shared<CustomAllocator>(host_memory_allocator_.get());
+  } else {
+    allocator_ = CpuDeviceMemory::MakeDefaultAllocator();
+    host_memory_allocator_ =
+        std::make_unique<CpuHostMemoryAllocator>(allocator_);
+  }
+  c_host_memory_allocator_ =
+      WrapHostMemoryAllocator(host_memory_allocator_.get());
   c_async_work_runner_ = WrapAsyncWorkRunner(async_work_runner_.get());
   if (intraop_device_ == nullptr) {
     eigen_intraop_pool_ = std::make_unique<tsl::thread::ThreadPool>(
@@ -1377,8 +1386,10 @@ struct BufferAllocAndCopy {
         return;
       }
       CHECK(src_buffers[i].IsConcrete());
-      std::memcpy(dst_buffers[i]->untyped_data(),
-                  src_buffers[i]->untyped_data(), allocation_sizes[i]);
+      if (allocation_sizes[i] > 0) {
+        std::memcpy(dst_buffers[i]->untyped_data(),
+                    src_buffers[i]->untyped_data(), allocation_sizes[i]);
+      }
     }
   }
 };

@@ -22,6 +22,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <functional>
@@ -47,6 +48,7 @@ limitations under the License.
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/Parser/Parser.h"
+#include "xla/backends/cpu/alignment.h"
 #include "xla/backends/cpu/collectives/in_process_collectives.h"
 #include "xla/ffi/ffi.h"
 #include "xla/future.h"
@@ -59,6 +61,7 @@ limitations under the License.
 #include "xla/mlir_hlo/mhlo/IR/hlo_ops.h"
 #include "xla/pjrt/common_pjrt_client.h"
 #include "xla/pjrt/cpu/cpu_client.h"
+#include "xla/pjrt/host_memory_allocator.h"
 #include "xla/pjrt/host_memory_spaces.h"
 #include "xla/pjrt/host_to_device_transfer_manager.h"
 #include "xla/pjrt/maybe_owning_mlir_module.h"
@@ -66,7 +69,6 @@ limitations under the License.
 #include "xla/pjrt/pjrt_executable.h"
 #include "xla/pjrt/plugin/xla_cpu/cpu_client_options.h"
 #include "xla/pjrt/plugin/xla_cpu/cpu_execute_options.h"
-#include "xla/pjrt/plugin/xla_cpu/cpu_memory.h"
 #include "xla/pjrt/plugin/xla_cpu/cpu_topology.h"
 #include "xla/pjrt/plugin/xla_cpu/xla_cpu_pjrt_client.h"
 #include "xla/pjrt/raw_buffer.h"
@@ -2061,39 +2063,87 @@ TEST(PjRtCpuClientTest, SubByteLiteralToBufferRoundtrip) {
   EXPECT_TRUE(LiteralTestUtil::Equal(literal, literal_result));
 }
 
-TEST(PjRtCpuClientTest, CustomAllocator) {
-  alignas(64) std::array<float, 4> data;
+class FixedHostMemoryAllocator final : public HostMemoryAllocator {
+ public:
+  FixedHostMemoryAllocator(void* data, size_t capacity,
+                           absl::Notification* freed = nullptr)
+      : data_(static_cast<uint8_t*>(data)),
+        capacity_(capacity),
+        freed_(freed) {}
 
-  class CustomMemory : public CpuMemory {
-   public:
-    CustomMemory(void* base, size_t size_bytes)
-        : base_(base), size_bytes_(size_bytes) {}
+  OwnedPtr Allocate(size_t size, const AllocateOptions& options) override {
+    if (size == 0 || size > capacity_) {
+      return nullptr;
+    }
+    return OwnedPtr(data_,
+                    Deleter{
+                        .deleter = [](void*, void* arg) {
+                          if (arg != nullptr) {
+                            static_cast<absl::Notification*>(arg)->Notify();
+                          }
+                        },
+                        .arg = freed_,
+                    });
+  }
 
-    void* base() const final { return base_; }
-    size_t size_bytes() const final { return size_bytes_; }
+ private:
+  uint8_t* const data_;
+  const size_t capacity_;
+  absl::Notification* const freed_;
+};
 
-   private:
-    void* base_;
-    size_t size_bytes_;
-  };
-
+TEST(PjRtCpuClientTest, CustomHostMemoryAllocator) {
+  alignas(cpu::MinAlign()) std::array<int32_t, 4> data = {};
+  absl::Notification freed;
+  HostMemoryAllocator* custom_allocator = nullptr;
   CpuClientOptions options;
-  options.allocator = [&](size_t size_bytes, size_t alignment) {
-    return std::make_unique<CustomMemory>(&data, sizeof(data));
-  };
+  options.host_memory_allocator_factory =
+      [&](HostMemoryAllocator::Options allocator_options) {
+        EXPECT_EQ(allocator_options.alignment, cpu::MinAlign());
+        EXPECT_EQ(allocator_options.map_fn, nullptr);
+        EXPECT_EQ(allocator_options.unmap_fn, nullptr);
+        auto allocator = std::make_unique<FixedHostMemoryAllocator>(
+            data.data(), sizeof(data), &freed);
+        custom_allocator = allocator.get();
+        return allocator;
+      };
 
-  TF_ASSERT_OK_AND_ASSIGN(auto client, GetPjRtCpuClient(options));
-  xla::Shape shape = xla::ShapeUtil::MakeShape(F32, {4});
-  TF_ASSERT_OK_AND_ASSIGN(auto literal, xla::MakeFakeLiteral(shape));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetXlaPjrtCpuClient(std::move(options)));
+  EXPECT_EQ(client->GetHostMemoryAllocator(), custom_allocator);
 
-  TF_ASSERT_OK_AND_ASSIGN(
-      auto buffer,
+  Literal literal = LiteralUtil::CreateR1<int32_t>({1, 2, 3, 4});
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> buffer,
       client->BufferFromHostLiteral(literal, client->memory_spaces()[0]));
-  TF_ASSERT_OK_AND_ASSIGN(auto received_literal, buffer->ToLiteral().Await());
+  ASSERT_OK(buffer->GetReadyFuture().Await());
+  EXPECT_THAT(data, ElementsAre(1, 2, 3, 4));
+  EXPECT_FALSE(freed.HasBeenNotified());
 
-  // Check that buffer was constructed in the data array provided by the custom
-  // allocator.
-  EXPECT_THAT(data, ElementsAreArray(literal.data<float>()));
+  buffer.reset();
+  client.reset();
+  EXPECT_TRUE(freed.HasBeenNotified());
+}
+
+TEST(PjRtCpuClientTest, CustomHostMemoryAllocatorReturnsNull) {
+  CpuClientOptions options;
+  options.host_memory_allocator_factory =
+      [](HostMemoryAllocator::Options allocator_options) {
+        return std::make_unique<FixedHostMemoryAllocator>(nullptr, 0);
+      };
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetXlaPjrtCpuClient(std::move(options)));
+  PjRtMemorySpace* memory_space = client->memory_spaces()[0];
+  EXPECT_THAT(client->CreateUninitializedBuffer(ShapeUtil::MakeShape(S32, {4}),
+                                                memory_space),
+              StatusIs(absl::StatusCode::kResourceExhausted,
+                       HasSubstr("custom host memory allocator")));
+
+  Literal empty = LiteralUtil::CreateR1<int32_t>({});
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> empty_buffer,
+                       client->BufferFromHostLiteral(empty, memory_space));
+  EXPECT_OK(empty_buffer->ToLiteral().Await());
 }
 
 TEST(PjRtCpuClientTest, SerializeYnnFusions) {
