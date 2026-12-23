@@ -139,9 +139,16 @@ class BufferAllocation {
 
   // Whether this allocation is an executable scoped persistent buffer that is
   // allocated once per device, optionally initialized from initial_data(), and
-  // preserved across executions.
-  bool is_persistent() const { return is_persistent_; }
-  absl::Span<const uint8_t> initial_data() const { return initial_data_; }
+  // preserved across executions. Deprecated: retained only for GPU AOT backward
+  // compatibility.
+  [[deprecated("Retained only for GPU AOT backward compatibility.")]]
+  bool is_persistent() const {
+    return is_persistent_;
+  }
+  [[deprecated("Retained only for GPU AOT backward compatibility.")]]
+  absl::Span<const uint8_t> initial_data() const {
+    return initial_data_;
+  }
 
   // If this allocation holds a Buffer from a parameter of the entry
   // computation, this methods returns the parameter number. CHECKs otherwise.
@@ -320,8 +327,12 @@ class BufferAllocation {
 
   void set_constant(bool is_constant) { is_constant_ = is_constant; }
 
-  void set_persistent(bool is_persistent) { is_persistent_ = is_persistent; }
+  [[deprecated("Retained only for GPU AOT backward compatibility.")]]
+  void set_persistent(bool is_persistent) {
+    is_persistent_ = is_persistent;
+  }
 
+  [[deprecated("Retained only for GPU AOT backward compatibility.")]]
   void set_initial_data(std::vector<uint8_t> initial_data) {
     initial_data_ = std::move(initial_data);
   }
@@ -377,10 +388,12 @@ class BufferAllocation {
   bool is_constant_ : 1;
 
   // See comment on the is_persistent() accessor.
+  [[deprecated("Retained only for GPU AOT backward compatibility.")]]
   bool is_persistent_ : 1;
 
   // Optional initial bytes copied into a persistent allocation on first device
   // initialization; empty implies zero initialization.
+  [[deprecated("Retained only for GPU AOT backward compatibility.")]]
   std::vector<uint8_t> initial_data_;
 
   // If this buffer is for an entry computation parameter, which subshape of the

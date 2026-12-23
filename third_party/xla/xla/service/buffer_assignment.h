@@ -373,7 +373,9 @@ class BufferAssignment {
     int64_t parameter_allocation_bytes = 0;
     int64_t constant_allocation_count = 0;
     int64_t constant_allocation_bytes = 0;
+    [[deprecated("Retained only for GPU AOT backward compatibility.")]]
     int64_t persistent_allocation_count = 0;
+    [[deprecated("Retained only for GPU AOT backward compatibility.")]]
     int64_t persistent_allocation_bytes = 0;
     int64_t maybe_live_out_allocation_count = 0;
     int64_t maybe_live_out_allocation_bytes = 0;

@@ -747,8 +747,9 @@ message BufferAllocationProto {
   bool is_tuple = 11;
   bool is_entry_computation_parameter = 5;
   bool is_constant = 12;
-  bool is_persistent = 14;
-  bytes initial_data = 15;
+  // Deprecated: retained only for GPU AOT backward compatibility.
+  bool is_persistent = 14 [deprecated = true];
+  bytes initial_data = 15 [deprecated = true];
   int64 parameter_number = 6;
   repeated int64 parameter_shape_index = 10;
   bool is_parameter_aliased_with_output = 13;
