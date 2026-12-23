@@ -92,6 +92,7 @@ limitations under the License.
 #include "xla/codegen/llvm_kernel_source.h"
 #include "xla/codegen/mlir_kernel_source.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
+#include "xla/codegen/xtile/tiling_from_block_parameters.h"
 #include "xla/future.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/analysis/interval.h"
@@ -828,10 +829,11 @@ ThreadBlockSpecializedFusion::CreateAndLowerMLIRModule(
         HloFusionAnalysis::EmitterFusionKind::kTriton) {
       TF_RET_CHECK(nested_analysis.fusion_backend_config()
                        .has_block_level_fusion_config());
-      xtile::BlockLevelParameters block_level_parameters =
-          xtile::BlockLevelParameters::FromBlockLevelFusionConfig(
-              nested_analysis.fusion_backend_config()
-                  .block_level_fusion_config());
+      ABSL_ASSIGN_OR_RETURN(xtile::BlockLevelParameters block_level_parameters,
+                       xtile::ParseAndVerifyBlockLevelParameters(
+                           *leaf_spec.fusion->fused_instructions_computation(),
+                           nested_analysis.fusion_backend_config()
+                               .block_level_fusion_config()));
 
       ABSL_ASSIGN_OR_RETURN(
           TritonKernelSource triton_source,

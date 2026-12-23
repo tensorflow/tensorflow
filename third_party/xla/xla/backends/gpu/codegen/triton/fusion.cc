@@ -62,10 +62,12 @@ limitations under the License.
 #include "xla/codegen/llvm_kernel_source.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
 #include "xla/codegen/xtile/tiling_from_block_parameters.h"
+#include "xla/codegen/xtile/xtile_config.pb.h"
 #include "xla/frontend_attributes.h"
 #include "xla/future.h"
 #include "xla/hlo/analysis/tiling/scheduling.h"
 #include "xla/hlo/analysis/tiling/tiled_hlo.h"
+#include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
@@ -179,9 +181,11 @@ absl::StatusOr<TritonCompilation> StartTritonCompilation(
         fusion.ToString()));
   }
 
-  BlockLevelParameters block_level_parameters =
-      BlockLevelParameters::FromBlockLevelFusionConfig(
-          analysis.fusion_backend_config().block_level_fusion_config());
+  ABSL_ASSIGN_OR_RETURN(
+      BlockLevelParameters block_level_parameters,
+      xtile::ParseAndVerifyBlockLevelParameters(
+          *fusion.fused_instructions_computation(),
+          analysis.fusion_backend_config().block_level_fusion_config()));
   int64_t num_pids = 0;
   ABSL_ASSIGN_OR_RETURN(TritonKernelSource kernel_source,
                    CreateTritonModule(impl_fn_name, fusion, device_info,
@@ -426,7 +430,8 @@ absl::StatusOr<int64_t> GetNumPids(
   tiled_computation.Simplify();
   ABSL_ASSIGN_OR_RETURN(
       Schedule schedule,
-      GetSchedule(tiled_computation, block_level_parameters.num_tiles_per_pid));
+      GetSchedule(tiled_computation,
+                  block_level_parameters.effective_num_tiles_per_pid()));
   return schedule.num_pids;
 }
 }  // namespace
@@ -439,9 +444,23 @@ TritonFusion::GetLaunchConfig(
     // MatMul is not yet supported.
     return std::nullopt;
   }
-  BlockLevelParameters block_level_parameters =
-      BlockLevelParameters::FromBlockLevelFusionConfig(
-          analysis->fusion_backend_config().block_level_fusion_config());
+  const xtile::BlockLevelFusionConfig& block_config =
+      analysis->fusion_backend_config().block_level_fusion_config();
+  BlockLevelParameters block_level_parameters;
+  if (block_config.has_tiling()) {
+    const HloComputation* fusion_body =
+        analysis->fusion().SingleFusionComputation();
+    if (fusion_body == nullptr) {
+      return Unimplemented(
+          "TilingConfig is only supported for single fusion computations.");
+    }
+    ABSL_ASSIGN_OR_RETURN(
+        block_level_parameters,
+        xtile::ParseAndVerifyBlockLevelParameters(*fusion_body, block_config));
+  } else {
+    block_level_parameters =
+        BlockLevelParameters::FromBlockLevelFusionConfig(block_config);
+  }
 
   ABSL_ASSIGN_OR_RETURN(int64_t num_pids,
                    GetNumPids(*analysis, block_level_parameters));

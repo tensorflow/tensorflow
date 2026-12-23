@@ -53,9 +53,16 @@ absl::StatusOr<llvm::SmallVector<int64_t>> GetTilingSpaceConcreteSizes(
     const ::xla::TilingSpace& tiling_space, const TilingConfig& tiling_config,
     const HloComputation& fusion_body);
 
-// Creates a tiling space for `fusion`, assigns tile sizes from
-// `block_level_parameters` padded to the next power of 2, and tiles `fusion`.
-// `mlir_context` must outlive the returned `TiledHloComputation`.
+// Verifies `config` against `fusion_body` (rejecting mixed legacy and
+// `TilingConfig` fields) and converts the proto to `BlockLevelParameters`.
+absl::StatusOr<BlockLevelParameters> ParseAndVerifyBlockLevelParameters(
+    const HloComputation& fusion_body, const BlockLevelFusionConfig& config);
+
+// Creates a `TilingSpace` for `fusion`, extracts and pads concrete tile sizes
+// from `block_level_parameters`, and tiles `fusion`. Uses `TilingConfig` when
+// `block_level_parameters.tiling` is set (requiring
+// `--xla_experimental_tiling_options=new_config`) and the legacy path
+// otherwise. `mlir_context` must outlive the returned `TiledHloComputation`.
 absl::StatusOr<TiledHloComputation> TileFusionFromBlockParameters(
     const HloFusionAdaptor& fusion,
     const BlockLevelParameters& block_level_parameters,

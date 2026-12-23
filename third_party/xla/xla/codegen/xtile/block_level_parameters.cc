@@ -28,8 +28,11 @@ BlockLevelParameters BlockLevelParameters::FromBlockLevelFusionConfig(
   BlockLevelParameters result;
   if (config.has_tiling()) {
     result.tiling = config.tiling();
+    result.num_tiles_per_pid = std::max(1, config.tiling().num_tiles_per_pid());
+    result.group_size = std::max(1, config.tiling().group_size());
   } else {
     result.num_tiles_per_pid = std::max(1, config.num_tiles_per_pid());
+    result.group_size = std::max(1, config.group_size());
     result.output_tile_sizes.reserve(config.output_tiles_size());
     for (const auto& tile : config.output_tiles()) {
       result.output_tile_sizes.push_back(
@@ -64,6 +67,9 @@ BlockLevelFusionConfig BlockLevelParameters::ToBlockLevelFusionConfig() const {
                                                 sequential_tile_sizes.end());
     if (num_tiles_per_pid > 1) {
       config.set_num_tiles_per_pid(num_tiles_per_pid);
+    }
+    if (group_size > 1) {
+      config.set_group_size(group_size);
     }
   }
   config.set_num_warps(num_warps);

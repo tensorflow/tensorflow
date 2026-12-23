@@ -1027,5 +1027,48 @@ TEST_F(HloTraversalTest, ForSubgraphForEachSkipsTuples) {
   EXPECT_THAT(visited, ElementsAre("neg"));
 }
 
+TEST_F(HloTraversalTest, SingleFusionComputation) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"hlo(
+    producer_comp {
+      p0 = f32[8] parameter(0)
+      ROOT add = f32[8] add(p0, p0)
+    }
+
+    consumer_comp {
+      p0 = f32[8] parameter(0)
+      ROOT mul = f32[8] multiply(p0, p0)
+    }
+
+    ENTRY entry {
+      p0 = f32[8] parameter(0)
+      producer = f32[8] fusion(p0), kind=kLoop, calls=producer_comp
+      consumer = f32[8] fusion(producer), kind=kLoop, calls=consumer_comp
+      ROOT neg = f32[8] negate(consumer)
+    })hlo"));
+
+  HloComputation* entry = module->entry_computation();
+  const HloComputation* producer_comp =
+      module->GetComputationWithName("producer_comp");
+  const HloInstruction* producer = entry->GetInstructionWithName("producer");
+  const HloInstruction* consumer = entry->GetInstructionWithName("consumer");
+  const HloInstruction* neg = entry->GetInstructionWithName("neg");
+
+  EXPECT_EQ(
+      HloFusionAdaptor::ForInstruction(producer)->SingleFusionComputation(),
+      producer->fused_instructions_computation());
+  EXPECT_EQ(HloFusionAdaptor::ForComputation(producer_comp)
+                ->SingleFusionComputation(),
+            producer_comp);
+  EXPECT_EQ(HloFusionAdaptor::ForProducerConsumer(producer, consumer)
+                ->SingleFusionComputation(),
+            nullptr);
+  EXPECT_EQ(
+      HloFusionAdaptor::ForSubgraph({producer_comp->root_instruction()}, {})
+          ->SingleFusionComputation(),
+      nullptr);
+  EXPECT_EQ(HloFusionAdaptor::ForInstruction(neg)->SingleFusionComputation(),
+            nullptr);
+}
+
 }  // namespace
 }  // namespace xla

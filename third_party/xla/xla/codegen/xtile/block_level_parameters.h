@@ -16,6 +16,7 @@ limitations under the License.
 #ifndef XLA_CODEGEN_XTILE_BLOCK_LEVEL_PARAMETERS_H_
 #define XLA_CODEGEN_XTILE_BLOCK_LEVEL_PARAMETERS_H_
 
+#include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -38,6 +39,7 @@ struct BlockLevelParameters {
   bool is_tma_allowed = false;
   bool is_warp_specialization_allowed = false;
   int num_tiles_per_pid = 1;
+  int group_size = 1;
   int waves_per_eu = 0;
   int mfma_size = 0;
   int kpack = 1;
@@ -47,10 +49,21 @@ struct BlockLevelParameters {
   std::vector<int64_t> sequential_tile_sizes;
 
   // Anchor-based tiling configuration. When set, supersedes the legacy tiling
-  // fields (`output_tile_sizes`, `sequential_tile_sizes`, and
-  // `num_tiles_per_pid`) during proto serialization and deserialization.
+  // fields (`output_tile_sizes`, `sequential_tile_sizes`, `num_tiles_per_pid`,
+  // and `group_size`). Use `effective_num_tiles_per_pid()` and
+  // `effective_group_size()` to read those values consistently across both
+  // representations.
   // TODO(b/538986250): Remove legacy fields once migration completes.
   std::optional<TilingConfig> tiling;
+
+  int effective_num_tiles_per_pid() const {
+    return std::max(1, tiling.has_value() ? tiling->num_tiles_per_pid()
+                                          : num_tiles_per_pid);
+  }
+
+  int effective_group_size() const {
+    return std::max(1, tiling.has_value() ? tiling->group_size() : group_size);
+  }
 
   // Returns a BlockLevelParameters struct from a BlockLevelFusionConfig proto.
   static BlockLevelParameters FromBlockLevelFusionConfig(

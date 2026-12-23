@@ -332,6 +332,7 @@ cc_library(
         "//xla/codegen/emitters:kernel_arguments",
         "//xla/codegen/emitters/ir:xla",
         "//xla/codegen/xtile:block_level_parameters",
+        "//xla/codegen/xtile:tiling_from_block_parameters",
         "//xla/hlo/analysis:indexing_analysis",
         "//xla/hlo/analysis:interval",
         "//xla/hlo/analysis:symbolic_map",

@@ -42,6 +42,7 @@ xla_cc_binary(
         "//xla/backends/gpu/core:backend_configs_proto_cc",
         "//xla/backends/gpu/target_config",
         "//xla/codegen/xtile:block_level_parameters",
+        "//xla/codegen/xtile:tiling_from_block_parameters",
         "//xla/hlo/ir:hlo",
         "//xla/stream_executor:device_description",
         "//xla/stream_executor:gpu_device_info_for_tests",

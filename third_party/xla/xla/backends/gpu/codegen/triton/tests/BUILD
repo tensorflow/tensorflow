@@ -81,6 +81,7 @@ deviceless_tests = [
     "reduce/reduce_minor_extra_out.hlo",
     "reduce/reduce_to_scalar_extra_out.hlo",
     "slice/slice_extra_out_padding.hlo",
+    "tiling_config/variadic_collective.hlo",
 ]
 
 lit_test_suite(
@@ -144,6 +145,7 @@ xla_cc_test(
         "//xla/backends/gpu/core:backend_configs_proto_cc",
         "//xla/backends/gpu/target_lowering:target_constants",
         "//xla/codegen/xtile:block_level_parameters",
+        "//xla/codegen/xtile:tiling_from_block_parameters",
         "//xla/hlo/analysis:symbolic_map",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/testlib:filecheck",

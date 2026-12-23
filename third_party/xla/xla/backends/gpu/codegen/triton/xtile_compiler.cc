@@ -358,7 +358,8 @@ absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> TileAndEmitXTileModule(
   return xtile::EmitXTileModule(
       fn_name, fusion, tiled_computation, mlir_context, collective_spec,
       std::make_optional(device_info.gpu_compute_capability()),
-      block_level_parameters.num_tiles_per_pid, /*is_cpu=*/false, num_pids);
+      block_level_parameters.effective_num_tiles_per_pid(), /*is_cpu=*/false,
+      num_pids, block_level_parameters.effective_group_size());
 }
 
 absl::StatusOr<TritonKernelSource> ParseTritonModule(

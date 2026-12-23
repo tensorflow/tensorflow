@@ -172,6 +172,8 @@ message DebugOptions {
     EXPERIMENTAL_TILING_OPTION_ALL = 1;
     // Enables low padding support in Triton/XTile codegen.
     EXPERIMENTAL_TILING_OPTION_LOW_PADDING = 2;
+    // Enables reading anchor-based TilingConfig in tiled emitters.
+    EXPERIMENTAL_TILING_OPTION_NEW_CONFIG = 3;
   }
 
   //--------------------------------------------------------------------------//

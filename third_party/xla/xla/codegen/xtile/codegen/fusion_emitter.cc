@@ -72,7 +72,6 @@ limitations under the License.
 #include "xla/codegen/xtile/ir/transforms/passes.h"
 #include "xla/codegen/xtile/ir/xtile_attrs.h"
 #include "xla/codegen/xtile/ir/xtile_ops.h"
-#include "xla/codegen/xtile/xtile_config.pb.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/analysis/indexing_map_serialization.h"  // IWYU pragma: keep
 #include "xla/hlo/analysis/interval.h"
@@ -2995,7 +2994,8 @@ absl::Status EmitGeneric(ImplicitLocOpBuilder& b,
                          const HloFusionInstruction& fusion,
                          const TiledHloComputation& tiled_computation,
                          const Schedule& schedule, xtile::EntryFuncOp fn,
-                         MLIRContext* mlir_context, bool is_cpu) {
+                         MLIRContext* mlir_context, bool is_cpu,
+                         int64_t group_size) {
   if (VLOG_IS_ON(6)) {
     VLOG(6) << "Emitting XTile IR for fusion\n"
             << ExtractInstructionIntoNewModule(fusion)->ToString();
@@ -3010,8 +3010,8 @@ absl::Status EmitGeneric(ImplicitLocOpBuilder& b,
                 "xla.range", b.getIndexArrayAttr({0, schedule.num_pids - 1}));
   // Remap before EmitterContext is constructed, so that all
   // EvaluateTilingParameters calls yield the reordered tile coordinates.
-  program_id = ApplyGroupSizeProgramIdRemapping(b, fusion, tiled_computation,
-                                                schedule, program_id);
+  program_id = ApplyGroupSizeProgramIdRemapping(
+      b, fusion, tiled_computation, schedule, program_id, group_size);
 
   const HloComputation* computation = fusion.fused_instructions_computation();
   KernelBuffers buffers(fn, computation->num_parameters());
@@ -3168,9 +3168,9 @@ std::optional<GridShape> GetRaggedContractingGrid(
 }  // namespace
 
 // Applies the Triton GROUP_SIZE L2 swizzle to the program id of ragged-dot
-// fusions that set BlockLevelFusionConfig.group_size > 1. The swizzle walks
-// `group_size` consecutive rows of the schedule's tile grid per column, so the
-// column operand block stays hot in L2 across a group:
+// fusions when `group_size > 1`. The swizzle walks `group_size` consecutive
+// rows of the schedule's tile grid per column, so the column operand block
+// stays hot in L2 across a group:
 //
 //   width     = group_size * n_tiles
 //   first_row = (pid // width) * group_size
@@ -3187,26 +3187,13 @@ std::optional<GridShape> GetRaggedContractingGrid(
 Value ApplyGroupSizeProgramIdRemapping(
     ImplicitLocOpBuilder& b, const HloFusionInstruction& fusion,
     const TiledHloComputation& tiled_computation, const Schedule& schedule,
-    Value program_id) {
+    Value program_id, int64_t group_size) {
   // The tiles of a program are consecutive in the schedule, so permuting
   // program ids would reorder whole runs of tiles rather than single tiles.
   // One tile per program also makes the swizzle a permutation of the program
   // ids, which the `xla.range` below relies on.
-  if (schedule.GetNumTilesPerPid() != 1 ||
+  if (group_size <= 1 || schedule.GetNumTilesPerPid() != 1 ||
       schedule.num_pids != schedule.num_tiles) {
-    return program_id;
-  }
-
-  // Read group_size from the fusion backend config.
-  auto gpu_config = fusion.backend_config<xla::gpu::GpuBackendConfig>();
-  if (!gpu_config.ok() ||
-      !gpu_config->fusion_backend_config().has_block_level_fusion_config()) {
-    return program_id;
-  }
-  const int64_t group_size = gpu_config->fusion_backend_config()
-                                 .block_level_fusion_config()
-                                 .group_size();
-  if (group_size <= 1) {
     return program_id;
   }
 
@@ -3427,15 +3414,16 @@ absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> EmitXTileModule(
     const ::xla::TiledHloComputation& tiled_computation,
     MLIRContext& mlir_context, const CollectiveEntrySpec& collective_spec,
     const std::optional<GpuComputeCapability>& gpu_cc, int num_tiles_per_pid,
-    bool is_cpu, int64_t* absl_nullable num_pids) {
-  VLOG(8) << "num_tiles_per_pid: " << num_tiles_per_pid;
+    bool is_cpu, int64_t* absl_nullable num_pids, int64_t group_size) {
+  VLOG(8) << "num_tiles_per_pid: " << num_tiles_per_pid
+          << ", group_size: " << group_size;
   return EmitXTileModuleWithBody(
       fn_name, fusion, mlir_context, collective_spec, gpu_cc,
       [&](ImplicitLocOpBuilder& b, xtile::EntryFuncOp fn) -> absl::Status {
         ABSL_ASSIGN_OR_RETURN(auto schedule,
                          GetSchedule(tiled_computation, num_tiles_per_pid));
         ABSL_RETURN_IF_ERROR(EmitGeneric(b, fusion, tiled_computation, schedule, fn,
-                                    &mlir_context, is_cpu));
+                                    &mlir_context, is_cpu, group_size));
         if (num_pids != nullptr) {
           *num_pids = schedule.num_pids;
         }

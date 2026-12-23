@@ -32,6 +32,7 @@ limitations under the License.
 #include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/target_config/target_config.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
+#include "xla/codegen/xtile/tiling_from_block_parameters.h"
 #include "xla/debug_options_flags.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
@@ -67,9 +68,10 @@ absl::Status RealMain(absl::string_view input_file) {
     return absl::InvalidArgumentError(
         "Fusion backend config must have block_level_fusion_config.");
   }
-  BlockLevelParameters block_level_parameters =
-      BlockLevelParameters::FromBlockLevelFusionConfig(
-          backend_config.block_level_fusion_config());
+  ABSL_ASSIGN_OR_RETURN(BlockLevelParameters block_level_parameters,
+                   xtile::ParseAndVerifyBlockLevelParameters(
+                       *fusion_instr->fused_instructions_computation(),
+                       backend_config.block_level_fusion_config()));
 
   stream_executor::DeviceDescription device_info =
       TestGpuDeviceInfo::RTXA6000DeviceInfo();

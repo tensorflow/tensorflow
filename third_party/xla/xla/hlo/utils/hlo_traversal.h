@@ -22,6 +22,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/base/nullability.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
@@ -81,6 +82,10 @@ class HloFusionAdaptor {
   bool ContainsInstruction(HloInstructionAdaptor instruction) const;
   bool ContainsInstruction(const HloInstruction* instruction) const;
   absl::InlinedVector<HloInstructionAdaptor, 2> GetRoots() const;
+  // Returns the fusion computation if this adaptor wraps a single full fusion
+  // computation (`HloComputationFusion`), or nullptr for producer-consumer,
+  // subgraph, or single-instruction adaptors.
+  const HloComputation* absl_nullable SingleFusionComputation() const;
   absl::InlinedVector<const HloInstruction*, 2> GetParameters() const;
   // Returns the instructions in post order. For a producer-consumer adaptor,
   // matches the order of `HloComputation::MakeInstructionPostOrder()` on the

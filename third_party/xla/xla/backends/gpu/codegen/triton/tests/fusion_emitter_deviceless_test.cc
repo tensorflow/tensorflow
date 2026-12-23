@@ -38,6 +38,7 @@ limitations under the License.
 #include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/target_lowering/target_constants.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
+#include "xla/codegen/xtile/tiling_from_block_parameters.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instructions.h"
@@ -946,5 +947,195 @@ ENTRY entry_computation {
   EXPECT_EQ(num_pids, 9);
 }
 
+class TilingConfigParityTest : public TritonEmitterDevicelessTest {
+ protected:
+  struct EmittedIr {
+    std::string mlir;
+    std::string llvm;
+  };
+
+  absl::StatusOr<EmittedIr> EmitTritonMlirAndLlvm(absl::string_view hlo_text,
+                                                  bool enable_new_config) {
+    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<VerifiedHloModule> hlo_module,
+                     ParseAndReturnVerifiedModule(hlo_text));
+    if (enable_new_config) {
+      hlo_module->mutable_config()
+          .mutable_debug_options()
+          .add_xla_experimental_tiling_options(
+              DebugOptions::EXPERIMENTAL_TILING_OPTION_NEW_CONFIG);
+    }
+    const auto& fusion = *Cast<HloFusionInstruction>(
+        hlo_module->entry_computation()->root_instruction());
+    ABSL_ASSIGN_OR_RETURN(GpuBackendConfig backend_config,
+                     fusion.backend_config<GpuBackendConfig>());
+    ABSL_ASSIGN_OR_RETURN(BlockLevelParameters block_level_parameters,
+                     xtile::ParseAndVerifyBlockLevelParameters(
+                         *fusion.fused_instructions_computation(),
+                         backend_config.fusion_backend_config()
+                             .block_level_fusion_config()));
+
+    const se::DeviceDescription dev_info =
+        TestGpuDeviceInfo::RTXA6000DeviceInfo();
+    const llvm::Triple triple(nvptx::TargetTriple());
+    const std::string data_layout = nvptx::DataLayout();
+
+    mlir::MLIRContext mlir_context;
+    RegisterSymbolicExprStorage(&mlir_context);
+    ABSL_ASSIGN_OR_RETURN(TritonKernelSource triton_source,
+                     CreateTritonModule("test_fn", fusion, dev_info,
+                                        block_level_parameters, mlir_context));
+
+    mlir::MLIRContext wrapper_mlir_context;
+    RegisterSymbolicExprStorage(&wrapper_mlir_context);
+    ABSL_ASSIGN_OR_RETURN(
+        TritonWrapperResult wrapper_result,
+        TritonWrapper("test_fn", fusion, dev_info.gpu_compute_capability(),
+                      dev_info, block_level_parameters, triple, data_layout,
+                      wrapper_mlir_context));
+    return EmittedIr{triton_source.ToString(),
+                     wrapper_result.kernel_source.ToString()};
+  }
+
+  // Substitutes `legacy_config` and `tiling_config` into `$0` of
+  // `hlo_template`, emits MLIR and LLVM IR for both, verifies they match, and
+  // returns the emitted IR for the new `tiling` config.
+  absl::StatusOr<EmittedIr> EmitAndVerifyParityWithLegacy(
+      absl::string_view hlo_template, absl::string_view legacy_config,
+      absl::string_view tiling_config) {
+    ABSL_ASSIGN_OR_RETURN(
+        EmittedIr legacy,
+        EmitTritonMlirAndLlvm(absl::Substitute(hlo_template, legacy_config),
+                              /*enable_new_config=*/false));
+    ABSL_ASSIGN_OR_RETURN(
+        EmittedIr tiling,
+        EmitTritonMlirAndLlvm(absl::Substitute(hlo_template, tiling_config),
+                              /*enable_new_config=*/true));
+    EXPECT_EQ(tiling.mlir, legacy.mlir);
+    EXPECT_EQ(tiling.llvm, legacy.llvm);
+    return tiling;
+  }
+};
+
+TEST_F(TilingConfigParityTest, RootAnchoredMatchesLegacyMlirAndLlvmIr) {
+  constexpr absl::string_view kHloTemplate = R"hlo(
+fusion_body {
+  p0 = f16[64,128] parameter(0)
+  p1 = f16[128,256] parameter(1)
+  ROOT dot = f32[64,256] dot(p0, p1),
+    lhs_contracting_dims={1}, rhs_contracting_dims={0}
+}
+
+ENTRY entry {
+  p0 = f16[64,128] parameter(0)
+  p1 = f16[128,256] parameter(1)
+  ROOT fusion = f32[64,256] fusion(p0, p1), kind=kCustom, calls=fusion_body,
+    backend_config={"fusion_backend_config":{
+      "kind":"__triton",
+      "block_level_fusion_config":{
+        $0,
+        "num_warps":"4",
+        "num_ctas":"1",
+        "num_stages":"1"}}}
+}
+)hlo";
+
+  constexpr absl::string_view kLegacyConfig = R"json(
+    "output_tiles":[{"sizes":["32","64"]}],
+    "sequential_tile_sizes":["32"])json";
+  constexpr absl::string_view kTilingConfig = R"json(
+    "tiling":{
+      "anchors":[{
+        "instruction":"root",
+        "output":["32","64"],
+        "extra":["32"]}]})json";
+
+  EXPECT_OK(EmitAndVerifyParityWithLegacy(kHloTemplate, kLegacyConfig,
+                                          kTilingConfig));
+}
+
+TEST_F(TilingConfigParityTest, NumTilesPerPidMatchesLegacyMlirAndLlvmIr) {
+  constexpr absl::string_view kHloTemplate = R"hlo(
+fusion_body {
+  p0 = f32[128,64] parameter(0)
+  ROOT abs = f32[128,64] abs(p0)
+}
+
+ENTRY entry {
+  p0 = f32[128,64] parameter(0)
+  ROOT fusion = f32[128,64] fusion(p0), kind=kCustom, calls=fusion_body,
+    backend_config={"fusion_backend_config":{
+      "kind":"__triton",
+      "block_level_fusion_config":{
+        $0,
+        "num_warps":"4",
+        "num_ctas":"1",
+        "num_stages":"1"}}}
+}
+)hlo";
+
+  constexpr absl::string_view kLegacyConfig = R"json(
+    "output_tiles":[{"sizes":["16","64"]}],
+    "num_tiles_per_pid":"2")json";
+  constexpr absl::string_view kTilingConfig = R"json(
+    "tiling":{
+      "anchors":[{"instruction":"root","output":["16","64"]}],
+      "num_tiles_per_pid":"2"})json";
+
+  ASSERT_OK_AND_ASSIGN(EmittedIr tiling,
+                       EmitAndVerifyParityWithLegacy(
+                           kHloTemplate, kLegacyConfig, kTilingConfig));
+  EXPECT_THAT(tiling.mlir, HasSubstr("scf.for"));
+}
+
+TEST_F(TilingConfigParityTest, GroupSizeMatchesLegacyMlirAndLlvmIr) {
+  constexpr absl::string_view kHloTemplate = R"hlo(
+fusion_body {
+  lhs = f32[480,256] parameter(0)
+  rhs = f32[4,256,96] parameter(1)
+  gs = s32[4] parameter(2)
+  ROOT rd = f32[480,96] ragged-dot(lhs, rhs, gs),
+    lhs_contracting_dims={1}, rhs_contracting_dims={1},
+    lhs_ragged_dims={0}, rhs_group_dims={0}
+}
+
+ENTRY entry {
+  p0 = f32[480,256] parameter(0)
+  p1 = f32[4,256,96] parameter(1)
+  p2 = s32[4] parameter(2)
+  ROOT fusion = f32[480,96] fusion(p0, p1, p2), kind=kCustom, calls=fusion_body,
+    backend_config={"fusion_backend_config":{
+      "kind":"__triton",
+      "block_level_fusion_config":{
+        $0,
+        "num_warps":"4",
+        "num_ctas":"1",
+        "num_stages":"1"}}}
+}
+)hlo";
+
+  constexpr absl::string_view kLegacyConfig = R"json(
+    "output_tiles":[{"sizes":["32","32"]}],
+    "sequential_tile_sizes":["1","32"],
+    "group_size":2)json";
+  constexpr absl::string_view kTilingConfigTemplate = R"json(
+    "tiling":{
+      "anchors":[{
+        "instruction":"root",
+        "output":["32","32"],
+        "extra":["1","32"]}],
+      "group_size":$0})json";
+
+  ASSERT_OK_AND_ASSIGN(EmittedIr tiling,
+                       EmitAndVerifyParityWithLegacy(
+                           kHloTemplate, kLegacyConfig,
+                           absl::Substitute(kTilingConfigTemplate, 2)));
+  ASSERT_OK_AND_ASSIGN(
+      EmittedIr group_size_1,
+      EmitTritonMlirAndLlvm(
+          absl::Substitute(kHloTemplate,
+                           absl::Substitute(kTilingConfigTemplate, 1)),
+          /*enable_new_config=*/true));
+  EXPECT_NE(tiling.mlir, group_size_1.mlir);
+}
 }  // namespace
 }  // namespace xla::gpu

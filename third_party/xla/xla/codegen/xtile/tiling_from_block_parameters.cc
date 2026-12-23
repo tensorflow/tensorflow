@@ -47,6 +47,7 @@ limitations under the License.
 #include "xla/hlo/utils/hlo_traversal.h"
 #include "xla/status_macros.h"
 #include "xla/util.h"
+#include "xla/xla.pb.h"
 
 namespace xla::xtile {
 
@@ -118,7 +119,42 @@ bool IsSupportedSizingAnchor(const HloInstruction& root, AnchorRef ref) {
          absl::c_linear_search(root.operands(), ref.instruction);
 }
 
+// Returns the unique sizing anchor instruction for `tiling_config` (unwrapping
+// `kTuple` anchors to the selected operand), or nullptr for scalar roots or
+// multi-anchor configs such as variadic collectives.
+absl::StatusOr<const HloInstruction* absl_nullable> ResolveSizingAnchor(
+    const HloComputation& fusion_body, const TilingConfig& tiling_config) {
+  const TilingConfig::Anchor* sizing_anchor = nullptr;
+  for (const TilingConfig::Anchor& anchor : tiling_config.anchors()) {
+    if (anchor.output().empty()) {
+      continue;
+    }
+    if (sizing_anchor != nullptr) {
+      // Multiple sizing anchors (for example, per-output variadic collectives)
+      // do not have a single anchor instruction.
+      return nullptr;
+    }
+    sizing_anchor = &anchor;
+  }
+  if (sizing_anchor == nullptr) {
+    // Scalar root with no output dimensions.
+    return nullptr;
+  }
+  ABSL_ASSIGN_OR_RETURN(AnchorRef ref,
+                   ResolveAnchorRef(fusion_body, sizing_anchor->instruction()));
+  if (ref.instruction->opcode() == HloOpcode::kTuple) {
+    return ref.instruction->operand(*ref.output_index);
+  }
+  return ref.instruction;
+}
+
 }  // namespace
+
+absl::StatusOr<BlockLevelParameters> ParseAndVerifyBlockLevelParameters(
+    const HloComputation& fusion_body, const BlockLevelFusionConfig& config) {
+  ABSL_RETURN_IF_ERROR(VerifyTilingConfig(fusion_body, config));
+  return BlockLevelParameters::FromBlockLevelFusionConfig(config);
+}
 
 absl::StatusOr<llvm::SmallVector<int64_t>> GetTilingSpaceConcreteSizes(
     const ::xla::TilingSpace& tiling_space,
@@ -311,6 +347,12 @@ absl::StatusOr<llvm::SmallVector<int64_t>> GetTilingSpaceConcreteSizes(
       case DimensionSemantics::kWindowIndex:
         continue;
       case DimensionSemantics::kSequential: {
+        if (dim.hlo->has_backend_config()) {
+          return InvalidArgument(
+              "Instruction %s has a backend config, which cannot be combined "
+              "with TilingConfig.",
+              dim.hlo->name());
+        }
         if (is_output_tile_dim(dim)) {
           tile_sizes.push_back(output_tile_sizes[output_idx++]);
           continue;
@@ -342,12 +384,40 @@ absl::StatusOr<TiledHloComputation> TileFusionFromBlockParameters(
     const BlockLevelParameters& block_level_parameters,
     bool enable_same_shape_multi_output_fusion,
     mlir::MLIRContext* absl_nonnull mlir_context) {
-  ABSL_ASSIGN_OR_RETURN(std::unique_ptr<TilingSpace> tiling_space,
-                   TilingSpace::Create(fusion, mlir_context));
-  ABSL_ASSIGN_OR_RETURN(
-      llvm::SmallVector<int64_t> tile_sizes,
-      GetTilingSpaceConcreteSizes(*tiling_space, block_level_parameters,
-                                  enable_same_shape_multi_output_fusion));
+  std::unique_ptr<TilingSpace> tiling_space;
+  llvm::SmallVector<int64_t> tile_sizes;
+  if (block_level_parameters.tiling.has_value()) {
+    const HloComputation* fusion_body = fusion.SingleFusionComputation();
+    if (fusion_body == nullptr) {
+      return Unimplemented(
+          "TilingConfig is only supported for single fusion computations.");
+    }
+    // TODO(b/538986250): Remove this flag gate once TilingConfig migration
+    // completes.
+    if (!IsExperimentalTilingOptionEnabled(
+            *fusion_body->root_instruction(),
+            DebugOptions::EXPERIMENTAL_TILING_OPTION_NEW_CONFIG)) {
+      return absl::InvalidArgumentError(
+          "TilingConfig requires "
+          "--xla_experimental_tiling_options=new_config.");
+    }
+    ABSL_RETURN_IF_ERROR(
+        VerifyTilingConfig(*fusion_body, *block_level_parameters.tiling));
+    ABSL_ASSIGN_OR_RETURN(
+        const HloInstruction* anchor,
+        ResolveSizingAnchor(*fusion_body, *block_level_parameters.tiling));
+    ABSL_ASSIGN_OR_RETURN(tiling_space,
+                     TilingSpace::Create(fusion, mlir_context, anchor));
+    ABSL_ASSIGN_OR_RETURN(
+        tile_sizes,
+        GetTilingSpaceConcreteSizes(
+            *tiling_space, *block_level_parameters.tiling, *fusion_body));
+  } else {
+    ABSL_ASSIGN_OR_RETURN(tiling_space, TilingSpace::Create(fusion, mlir_context));
+    ABSL_ASSIGN_OR_RETURN(tile_sizes, GetTilingSpaceConcreteSizes(
+                                     *tiling_space, block_level_parameters,
+                                     enable_same_shape_multi_output_fusion));
+  }
   ABSL_RETURN_IF_ERROR(
       tiling_space->AssignTileSizes(GetPaddedTileSizes(tile_sizes)));
   return TiledHloComputation::Tile(fusion, std::move(tiling_space));

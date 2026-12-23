@@ -51,13 +51,16 @@ namespace xla::xtile {
 // gpu_cc: When set, used check for supported data types (e.g. FNUZ on ROCm),
 // Omit otherwise.
 // is_cpu: Whether the target backend is CPU.
-// If non-null, `num_pids` receives the number of program IDs in the schedule.
+// num_pids: If non-null, receives the number of program IDs in the schedule.
+// group_size: Group size for L2 program ID remapping in ragged-dot fusions.
+// Values <= 1 disable remapping.
 absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> EmitXTileModule(
     absl::string_view fn_name, const HloFusionInstruction& fusion,
     const ::xla::TiledHloComputation& tiled_computation,
     mlir::MLIRContext& mlir_context, const CollectiveEntrySpec& collective_spec,
     const std::optional<stream_executor::GpuComputeCapability>& gpu_cc,
-    int num_tiles_per_pid, bool is_cpu, int64_t* absl_nullable num_pids);
+    int num_tiles_per_pid, bool is_cpu, int64_t* absl_nullable num_pids,
+    int64_t group_size = 1);
 
 // Emits the instructions of one tiled HLO region and returns the tensors for
 // `roots`. Example: neg(p0) region -> extracts p0, negates it, returns [neg].
@@ -90,7 +93,8 @@ absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> EmitXTileModuleWithBody(
 mlir::Value ApplyGroupSizeProgramIdRemapping(
     mlir::ImplicitLocOpBuilder& b, const HloFusionInstruction& fusion,
     const ::xla::TiledHloComputation& tiled_computation,
-    const ::xla::Schedule& schedule, mlir::Value program_id);
+    const ::xla::Schedule& schedule, mlir::Value program_id,
+    int64_t group_size);
 
 // Evaluates a single-dimension symbolic expression of block id `pid` in
 // `[0, num_pids)`. Returns constant 0 directly when `expr` is constant 0.

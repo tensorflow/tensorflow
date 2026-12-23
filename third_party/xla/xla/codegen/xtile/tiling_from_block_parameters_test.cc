@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include <gmock/gmock.h>
@@ -42,11 +43,13 @@ limitations under the License.
 #include "xla/status_macros.h"
 #include "xla/tsl/platform/test.h"
 #include "xla/tsl/util/proto/parse_text_proto.h"
+#include "xla/tsl/util/proto/proto_matchers.h"
 #include "xla/xla.pb.h"
 
 namespace xla::xtile {
 namespace {
 
+using ::absl_testing::IsOk;
 using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
 using ::testing::ElementsAre;
@@ -55,6 +58,7 @@ using ::testing::HasSubstr;
 using ::testing::IsEmpty;
 using ::testing::Not;
 using ::testing::Optional;
+using ::tsl::proto_testing::EqualsProto;
 using ::tsl::proto_testing::ParseTextProtoOrDie;
 
 class GetTileTilingSpaceConcreteSizesTest
@@ -781,15 +785,14 @@ ENTRY entry {
 }
 
 TEST_F(GetTileTilingSpaceConcreteSizesTest,
-       TilingConfigDotIgnoresLegacyInstructionBackendConfig) {
+       TilingConfigDotWithAndWithoutExtra) {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
                        ParseAndReturnVerifiedModule(R"hlo(
 f {
   p0 = f32[64,128] parameter(0)
   p1 = f32[128,256] parameter(1)
   ROOT dot = f32[64,256] dot(p0, p1),
-    lhs_contracting_dims={1}, rhs_contracting_dims={0},
-    backend_config={sizes:[11]}
+    lhs_contracting_dims={1}, rhs_contracting_dims={0}
 }
 
 ENTRY entry {
@@ -818,6 +821,86 @@ ENTRY entry {
   )pb");
   EXPECT_THAT(ComputeConcreteTileSizesFromConfig(root, without_extra),
               IsOkAndHolds(ElementsAre(3, 8, 128)));
+}
+
+TEST_F(GetTileTilingSpaceConcreteSizesTest,
+       TilingConfigRejectsSequentialInstructionBackendConfig) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+f {
+  p0 = f32[64,256] parameter(0)
+  p1 = f32[256,256] parameter(1)
+  ROOT dot = f32[64,256] dot(p0, p1),
+    lhs_contracting_dims={1}, rhs_contracting_dims={0},
+    backend_config={sizes:[32]}
+}
+
+ENTRY entry {
+  param_0 = f32[64,256] parameter(0)
+  param_1 = f32[256,256] parameter(1)
+  ROOT fusion = f32[64,256] fusion(param_0, param_1), kind=kCustom, calls=f
+}
+)hlo"));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+
+  TilingConfig without_extra = ParseTextProtoOrDie(R"pb(
+    anchors {
+      instruction: "root"
+      output: [ 3, 8 ]
+    }
+  )pb");
+  EXPECT_THAT(ComputeConcreteTileSizesFromConfig(root, without_extra),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("has a backend config")));
+
+  TilingConfig with_extra = ParseTextProtoOrDie(R"pb(
+    anchors {
+      instruction: "root"
+      output: [ 3, 8 ]
+      extra: [ 17 ]
+    }
+  )pb");
+  EXPECT_THAT(ComputeConcreteTileSizesFromConfig(root, with_extra),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("has a backend config")));
+}
+
+TEST_F(GetTileTilingSpaceConcreteSizesTest,
+       TilingConfigRejectsScanInstructionBackendConfig) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+add {
+  p0 = f32[64] parameter(0)
+  p1 = f32[64] parameter(1)
+  a = f32[64] add(p0, p1)
+  ROOT t = (f32[64], f32[64]) tuple(a, a)
+}
+
+f {
+  p0 = f32[64,1024] parameter(0)
+  init = f32[64] parameter(1)
+  scan = (f32[64,1024], f32[64]) scan(p0, init), dimensions={1},
+    num_carries=1, is_associative=true, to_apply=add,
+    backend_config={sizes:[256]}
+  ROOT gte = f32[64,1024] get-tuple-element(scan), index=0
+}
+
+ENTRY entry {
+  p0 = f32[64,1024] parameter(0)
+  init = f32[64] parameter(1)
+  ROOT fusion = f32[64,1024] fusion(p0, init), kind=kCustom, calls=f
+}
+)hlo"));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  TilingConfig config = ParseTextProtoOrDie(R"pb(
+    anchors {
+      instruction: "root"
+      output: [ 1, 8 ]
+    }
+  )pb");
+  EXPECT_THAT(ComputeConcreteTileSizesFromConfig(root, config),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("has a backend config")));
 }
 
 TEST_F(GetTileTilingSpaceConcreteSizesTest,
@@ -1350,6 +1433,437 @@ ENTRY entry {
       StatusIs(absl::StatusCode::kInvalidArgument,
                HasSubstr("Output tile size for parallel dimension 0 must be "
                          "positive, got 0.")));
+}
+
+TEST_F(GetTileTilingSpaceConcreteSizesTest,
+       ParseAndVerifyBlockLevelParametersLegacyAndTilingAndMixed) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+f {
+  p0 = f32[64,128] parameter(0)
+  ROOT neg = f32[64,128] negate(p0)
+}
+
+ENTRY entry {
+  p0 = f32[64,128] parameter(0)
+  ROOT fusion = f32[64,128] fusion(p0), kind=kCustom, calls=f
+}
+)hlo"));
+  const HloComputation& fusion_body = *module->entry_computation()
+                                           ->root_instruction()
+                                           ->fused_instructions_computation();
+
+  BlockLevelFusionConfig legacy_proto = ParseTextProtoOrDie(R"pb(
+    output_tiles { sizes: [ 4, 8 ] }
+    num_warps: 4
+    num_ctas: 1
+    num_stages: 1
+  )pb");
+  ASSERT_OK_AND_ASSIGN(
+      BlockLevelParameters legacy_params,
+      ParseAndVerifyBlockLevelParameters(fusion_body, legacy_proto));
+  EXPECT_EQ(legacy_params.tiling, std::nullopt);
+  EXPECT_THAT(legacy_params.output_tile_sizes, ElementsAre(ElementsAre(4, 8)));
+
+  BlockLevelFusionConfig mixed_proto = ParseTextProtoOrDie(R"pb(
+    output_tiles { sizes: [ 4, 8 ] }
+    tiling {
+      anchors {
+        instruction: "root"
+        output: [ 4, 8 ]
+      }
+    }
+    num_warps: 4
+    num_ctas: 1
+    num_stages: 1
+  )pb");
+  EXPECT_THAT(ParseAndVerifyBlockLevelParameters(fusion_body, mixed_proto),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Cannot combine tiling")));
+
+  BlockLevelFusionConfig tiling_proto = ParseTextProtoOrDie(R"pb(
+    tiling {
+      anchors {
+        instruction: "root"
+        output: [ 4, 8 ]
+      }
+      num_tiles_per_pid: 2
+    }
+    num_warps: 4
+    num_ctas: 1
+    num_stages: 1
+  )pb");
+  ASSERT_OK_AND_ASSIGN(
+      BlockLevelParameters tiling_params,
+      ParseAndVerifyBlockLevelParameters(fusion_body, tiling_proto));
+  EXPECT_THAT(tiling_params.tiling,
+              Optional(EqualsProto(tiling_proto.tiling())));
+  EXPECT_EQ(tiling_params.num_tiles_per_pid, 2);
+}
+
+TEST_F(GetTileTilingSpaceConcreteSizesTest,
+       TileFusionFromBlockParametersRequiresNewConfigFlag) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+f {
+  p0 = f32[64,128] parameter(0)
+  ROOT neg = f32[64,128] negate(p0)
+}
+
+ENTRY entry {
+  p0 = f32[64,128] parameter(0)
+  ROOT fusion = f32[64,128] fusion(p0), kind=kCustom, calls=f
+}
+)hlo"));
+  const HloInstruction* fusion =
+      module->entry_computation()->root_instruction();
+  std::unique_ptr<HloFusionAdaptor> adaptor =
+      HloFusionAdaptor::ForInstruction(fusion);
+
+  BlockLevelParameters tiling_params;
+  tiling_params.tiling = ParseTextProtoOrDie(R"pb(
+    anchors {
+      instruction: "root"
+      output: [ 4, 8 ]
+    }
+  )pb");
+  EXPECT_THAT(
+      TileFusionFromBlockParameters(
+          *adaptor, tiling_params,
+          /*enable_same_shape_multi_output_fusion=*/false, &mlir_context_),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("xla_experimental_tiling_options=new_config")));
+
+  // Legacy path still succeeds when new_config is off.
+  BlockLevelParameters legacy_params;
+  legacy_params.output_tile_sizes = {{4, 8}};
+  EXPECT_THAT(
+      TileFusionFromBlockParameters(
+          *adaptor, legacy_params,
+          /*enable_same_shape_multi_output_fusion=*/false, &mlir_context_),
+      IsOk());
+}
+
+TEST_F(GetTileTilingSpaceConcreteSizesTest,
+       TileFusionFromBlockParametersTilingConfigSingleRootAndLegacy) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+f {
+  p0 = f32[64,128] parameter(0)
+  ROOT neg = f32[64,128] negate(p0)
+}
+
+ENTRY entry {
+  p0 = f32[64,128] parameter(0)
+  ROOT fusion = f32[64,128] fusion(p0), kind=kCustom, calls=f
+}
+)hlo"));
+  module->mutable_config()
+      .mutable_debug_options()
+      .add_xla_experimental_tiling_options(
+          DebugOptions::EXPERIMENTAL_TILING_OPTION_NEW_CONFIG);
+  const HloInstruction* fusion =
+      module->entry_computation()->root_instruction();
+  std::unique_ptr<HloFusionAdaptor> adaptor =
+      HloFusionAdaptor::ForInstruction(fusion);
+
+  BlockLevelParameters tiling_params;
+  tiling_params.tiling = ParseTextProtoOrDie(R"pb(
+    anchors {
+      instruction: "root"
+      output: [ 3, 8 ]
+    }
+  )pb");
+  ASSERT_OK_AND_ASSIGN(
+      TiledHloComputation tiled_new,
+      TileFusionFromBlockParameters(
+          *adaptor, tiling_params,
+          /*enable_same_shape_multi_output_fusion=*/false, &mlir_context_));
+  EXPECT_THAT(tiled_new.roots()[0]->tile().GetStaticTileSizes(),
+              IsOkAndHolds(ElementsAre(4, 8)));
+
+  // Legacy path stays unchanged when new_config is enabled.
+  BlockLevelParameters legacy_params;
+  legacy_params.output_tile_sizes = {{3, 8}};
+  ASSERT_OK_AND_ASSIGN(
+      TiledHloComputation tiled_legacy,
+      TileFusionFromBlockParameters(
+          *adaptor, legacy_params,
+          /*enable_same_shape_multi_output_fusion=*/false, &mlir_context_));
+  EXPECT_THAT(tiled_legacy.roots()[0]->tile().GetStaticTileSizes(),
+              IsOkAndHolds(ElementsAre(4, 8)));
+}
+
+TEST_F(GetTileTilingSpaceConcreteSizesTest,
+       TileFusionFromBlockParametersTilingConfigScalarRoot) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+add_fn {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT sum = f32[] add(lhs, rhs)
+}
+
+f {
+  p0 = f32[16] parameter(0)
+  c0 = f32[] constant(0)
+  add = f32[16] add(p0, p0)
+  ROOT r = f32[] reduce(add, c0), dimensions={0}, to_apply=add_fn
+}
+
+ENTRY entry {
+  p0 = f32[16] parameter(0)
+  ROOT fusion = f32[] fusion(p0), kind=kCustom, calls=f
+}
+)hlo"));
+  module->mutable_config()
+      .mutable_debug_options()
+      .add_xla_experimental_tiling_options(
+          DebugOptions::EXPERIMENTAL_TILING_OPTION_NEW_CONFIG);
+  const HloInstruction* fusion =
+      module->entry_computation()->root_instruction();
+  std::unique_ptr<HloFusionAdaptor> adaptor =
+      HloFusionAdaptor::ForInstruction(fusion);
+
+  BlockLevelParameters empty_tiling_params;
+  empty_tiling_params.tiling = TilingConfig();
+  ASSERT_OK_AND_ASSIGN(
+      TiledHloComputation tiled,
+      TileFusionFromBlockParameters(
+          *adaptor, empty_tiling_params,
+          /*enable_same_shape_multi_output_fusion=*/false, &mlir_context_));
+  EXPECT_THAT(tiled.roots()[0]->tile().GetStaticTileSizes(),
+              IsOkAndHolds(IsEmpty()));
+
+  // Direct C++ caller passing an inner sizing anchor on a scalar root fails
+  // verification with InvalidArgument before anchor validation.
+  BlockLevelParameters invalid_params;
+  invalid_params.tiling = ParseTextProtoOrDie(R"pb(
+    anchors {
+      instruction: "add"
+      output: [ 4 ]
+    }
+  )pb");
+  EXPECT_THAT(
+      TileFusionFromBlockParameters(
+          *adaptor, invalid_params,
+          /*enable_same_shape_multi_output_fusion=*/false, &mlir_context_),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("scalar root")));
+}
+
+TEST_F(GetTileTilingSpaceConcreteSizesWithSameShapeMultiOutputTest,
+       TileFusionFromBlockParametersTilingConfigSameShapeMultiOutput) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+f {
+  p0 = f32[64,128] parameter(0)
+  p1 = f32[64,128] parameter(1)
+  add = f32[64,128] add(p0, p1)
+  mul = f32[64,128] multiply(p0, p1)
+  ROOT t = (f32[64,128], f32[64,128]) tuple(add, mul)
+}
+
+ENTRY entry {
+  p0 = f32[64,128] parameter(0)
+  p1 = f32[64,128] parameter(1)
+  ROOT fusion = (f32[64,128], f32[64,128]) fusion(p0, p1),
+    kind=kCustom, calls=f
+}
+)hlo"));
+  module->mutable_config()
+      .mutable_debug_options()
+      .add_xla_experimental_tiling_options(
+          DebugOptions::EXPERIMENTAL_TILING_OPTION_NEW_CONFIG);
+  const HloInstruction* fusion =
+      module->entry_computation()->root_instruction();
+  std::unique_ptr<HloFusionAdaptor> adaptor =
+      HloFusionAdaptor::ForInstruction(fusion);
+
+  BlockLevelParameters params;
+  params.tiling = ParseTextProtoOrDie(R"pb(
+    anchors {
+      instruction: "root@1"
+      output: [ 4, 32 ]
+    }
+  )pb");
+  ASSERT_OK_AND_ASSIGN(
+      TiledHloComputation tiled,
+      TileFusionFromBlockParameters(
+          *adaptor, params,
+          /*enable_same_shape_multi_output_fusion=*/true, &mlir_context_));
+  ASSERT_EQ(tiled.roots().size(), 2);
+  EXPECT_THAT(tiled.roots()[0]->tile().GetStaticTileSizes(),
+              IsOkAndHolds(ElementsAre(4, 32)));
+  EXPECT_THAT(tiled.roots()[1]->tile().GetStaticTileSizes(),
+              IsOkAndHolds(ElementsAre(4, 32)));
+}
+
+TEST_F(GetTileTilingSpaceConcreteSizesTest,
+       TileFusionFromBlockParametersTilingConfigVariadicCollective) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+f {
+  p0 = f32[2,16] parameter(0)
+  p1 = s32[2,4] parameter(1)
+  ag = (f32[8,16], s32[8,4]) all-gather(p0, p1),
+    replica_groups={{0,1,2,3}}, dimensions={0},
+    backend_config={"collective_backend_config":{"kernel_strategy":"KERNEL_STRATEGY_TRITON_TWO_SHOT"}}
+  gte0 = f32[8,16] get-tuple-element(ag), index=0
+  gte1 = s32[8,4] get-tuple-element(ag), index=1
+  ROOT t = (f32[8,16], s32[8,4]) tuple(gte0, gte1)
+}
+
+ENTRY entry {
+  p0 = f32[2,16] parameter(0)
+  p1 = s32[2,4] parameter(1)
+  ROOT fusion = (f32[8,16], s32[8,4]) fusion(p0, p1), kind=kCustom, calls=f
+}
+)hlo"));
+  module->mutable_config()
+      .mutable_debug_options()
+      .add_xla_experimental_tiling_options(
+          DebugOptions::EXPERIMENTAL_TILING_OPTION_NEW_CONFIG);
+  const HloInstruction* fusion =
+      module->entry_computation()->root_instruction();
+  std::unique_ptr<HloFusionAdaptor> adaptor =
+      HloFusionAdaptor::ForInstruction(fusion);
+
+  BlockLevelParameters params;
+  params.tiling = ParseTextProtoOrDie(R"pb(
+    anchors {
+      instruction: "root@0"
+      output: [ 2, 8 ]
+    }
+    anchors {
+      instruction: "root@1"
+      output: [ 2, 4 ]
+    }
+  )pb");
+  ASSERT_OK_AND_ASSIGN(
+      TiledHloComputation tiled,
+      TileFusionFromBlockParameters(
+          *adaptor, params,
+          /*enable_same_shape_multi_output_fusion=*/false, &mlir_context_));
+  ASSERT_EQ(tiled.roots().size(), 2);
+  EXPECT_THAT(tiled.roots()[0]->tile().GetStaticTileSizes(),
+              IsOkAndHolds(ElementsAre(2, 8)));
+  EXPECT_THAT(tiled.roots()[1]->tile().GetStaticTileSizes(),
+              IsOkAndHolds(ElementsAre(2, 4)));
+}
+
+TEST_F(GetTileTilingSpaceConcreteSizesTest,
+       TileFusionFromBlockParametersTilingConfigVariadicReduceRoot) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+add_pair {
+  acc0 = f32[] parameter(0)
+  acc1 = s32[] parameter(1)
+  x0 = f32[] parameter(2)
+  x1 = s32[] parameter(3)
+  sum0 = f32[] add(acc0, x0)
+  sum1 = s32[] add(acc1, x1)
+  ROOT pair = (f32[], s32[]) tuple(sum0, sum1)
+}
+
+f {
+  p0 = f32[64,128] parameter(0)
+  p1 = s32[64,128] parameter(1)
+  c0 = f32[] constant(0)
+  c1 = s32[] constant(0)
+  ROOT reduce = (f32[64], s32[64]) reduce(p0, p1, c0, c1),
+    dimensions={1}, to_apply=add_pair
+}
+
+ENTRY entry {
+  p0 = f32[64,128] parameter(0)
+  p1 = s32[64,128] parameter(1)
+  ROOT fusion = (f32[64], s32[64]) fusion(p0, p1), kind=kCustom, calls=f
+}
+)hlo"));
+  module->mutable_config()
+      .mutable_debug_options()
+      .add_xla_experimental_tiling_options(
+          DebugOptions::EXPERIMENTAL_TILING_OPTION_NEW_CONFIG);
+  const HloInstruction* fusion =
+      module->entry_computation()->root_instruction();
+  std::unique_ptr<HloFusionAdaptor> adaptor =
+      HloFusionAdaptor::ForInstruction(fusion);
+
+  BlockLevelParameters params;
+  params.tiling = ParseTextProtoOrDie(R"pb(
+    anchors {
+      instruction: "root@0"
+      output: [ 16 ]
+      extra: [ 32 ]
+    }
+  )pb");
+  ASSERT_OK_AND_ASSIGN(
+      TiledHloComputation tiled,
+      TileFusionFromBlockParameters(
+          *adaptor, params,
+          /*enable_same_shape_multi_output_fusion=*/false, &mlir_context_));
+  EXPECT_THAT(tiled.roots()[0]->tile().GetStaticTileSizes(),
+              IsOkAndHolds(ElementsAre(16)));
+  EXPECT_THAT(
+      tiled.tiling_space().dimensions(),
+      ElementsAre(Field(&TilingSpace::DimensionInfo::tile_size, Optional(16)),
+                  Field(&TilingSpace::DimensionInfo::tile_size, Optional(32))));
+}
+
+TEST_F(GetTileTilingSpaceConcreteSizesTest,
+       TileFusionFromBlockParametersRejectsNonSingleFusionAdaptor) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+producer_comp {
+  p0 = f32[64,128] parameter(0)
+  ROOT add = f32[64,128] add(p0, p0)
+}
+
+consumer_comp {
+  p0 = f32[64,128] parameter(0)
+  ROOT neg = f32[64,128] negate(p0)
+}
+
+ENTRY entry {
+  p0 = f32[64,128] parameter(0)
+  producer = f32[64,128] fusion(p0), kind=kCustom, calls=producer_comp
+  ROOT consumer = f32[64,128] fusion(producer), kind=kCustom,
+    calls=consumer_comp
+}
+)hlo"));
+  module->mutable_config()
+      .mutable_debug_options()
+      .add_xla_experimental_tiling_options(
+          DebugOptions::EXPERIMENTAL_TILING_OPTION_NEW_CONFIG);
+  const HloInstruction* consumer =
+      module->entry_computation()->root_instruction();
+  const HloInstruction* producer = consumer->operand(0);
+
+  BlockLevelParameters params;
+  params.tiling = ParseTextProtoOrDie(R"pb(
+    anchors {
+      instruction: "root"
+      output: [ 4, 8 ]
+    }
+  )pb");
+
+  std::unique_ptr<HloFusionAdaptor> producer_consumer =
+      HloFusionAdaptor::ForProducerConsumer(producer, consumer);
+  EXPECT_THAT(
+      TileFusionFromBlockParameters(
+          *producer_consumer, params,
+          /*enable_same_shape_multi_output_fusion=*/false, &mlir_context_),
+      StatusIs(absl::StatusCode::kUnimplemented,
+               HasSubstr("single fusion computations")));
+
+  std::unique_ptr<HloFusionAdaptor> subgraph =
+      HloFusionAdaptor::ForSubgraph({consumer->fused_expression_root()}, {});
+  EXPECT_THAT(
+      TileFusionFromBlockParameters(
+          *subgraph, params,
+          /*enable_same_shape_multi_output_fusion=*/false, &mlir_context_),
+      StatusIs(absl::StatusCode::kUnimplemented,
+               HasSubstr("single fusion computations")));
 }
 
 }  // namespace

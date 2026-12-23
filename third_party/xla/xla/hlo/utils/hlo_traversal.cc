@@ -26,6 +26,7 @@ limitations under the License.
 #include <vector>
 
 #include "absl/algorithm/container.h"
+#include "absl/base/nullability.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/log/check.h"
@@ -132,6 +133,11 @@ class HloFusionInstructionAdaptor {
       const = 0;
   // Returns the adapted instruction.
   virtual const HloInstruction& FusionInstruction() const = 0;
+  // Returns the wrapped fusion computation if this adaptor represents a single
+  // full fusion computation, or nullptr otherwise.
+  virtual const HloComputation* absl_nullable SingleComputation() const {
+    return nullptr;
+  }
   // Returns the single instruction or the instructions of the computations, in
   // post order.
   virtual absl::InlinedVector<HloInstructionAdaptor, 2>
@@ -243,6 +249,10 @@ class HloComputationFusion : public HloFusionInstructionAdaptor {
 
   const HloInstruction& FusionInstruction() const override {
     return *computation_->FusionInstruction();
+  }
+
+  const HloComputation* absl_nullable SingleComputation() const override {
+    return computation_;
   }
 
   absl::InlinedVector<HloInstructionAdaptor, 2> MakeInstructionPostOrder()
@@ -456,6 +466,13 @@ bool HloFusionAdaptor::ContainsInstruction(
   return absl::c_any_of(fusion_instructions_, [&](const auto& adaptor) {
     return adaptor->ContainsInstruction(instruction);
   });
+}
+
+const HloComputation* absl_nullable HloFusionAdaptor::SingleFusionComputation()
+    const {
+  return fusion_instructions_.size() == 1
+             ? fusion_instructions_[0]->SingleComputation()
+             : nullptr;
 }
 
 absl::InlinedVector<HloInstructionAdaptor, 2> HloFusionAdaptor::GetRoots()
