@@ -2144,7 +2144,9 @@ cc_library(
         "//tensorflow/core:lib",
         "//tensorflow/core:lib_internal",
         "//tensorflow/core:protos_all_cc",
+        "//tensorflow/core/framework:device_attributes_proto_cc",
         "@com_google_absl//absl/base",
+        "@com_google_absl//absl/status",
     ] + if_mkl([":mkl_cpu_allocator"]) + if_mkl_ml([
         "@xla//xla/tsl/mkl:intel_binary_blob",
     ]),
