@@ -4445,6 +4445,40 @@ TEST(SharedBatchSchedulerNonPriorityAwareTest,
   EXPECT_FALSE(queue->GetPriorityQueueState().has_value());
 }
 
+// Tests that Schedule() notifies the scheduler when a task closes a batch,
+// although the batch that the task opens is not schedulable yet.
+TEST(SharedBatchSchedulerNonPriorityAwareTest,
+     ScheduleNotifiesWhenTaskClosesBatch) {
+  test_util::FakeClockEnv env(Env::Default());
+  QueueOptions queue_options;
+  queue_options.input_batch_size_limit = 3;
+  queue_options.max_execution_batch_size = 3;
+  queue_options.batch_timeout_micros = 100;
+  queue_options.max_enqueued_batches = 10;
+  int schedulable_notifications = 0;
+  internal::Queue<FakeTask> queue(
+      queue_options, &env, /*enable_warmup_queue=*/false,
+      [](std::unique_ptr<Batch<FakeTask>>) {},
+      [&schedulable_notifications] { ++schedulable_notifications; }, [] {});
+
+  // The open batch is neither full nor timed out.
+  auto task_1 = std::make_unique<FakeTask>(2);
+  TF_ASSERT_OK(queue.Schedule(&task_1));
+  EXPECT_EQ(schedulable_notifications, 0);
+
+  // The second task does not fit into the open batch: it closes that batch and
+  // opens another one, which is neither full nor timed out.
+  auto task_2 = std::make_unique<FakeTask>(2);
+  TF_ASSERT_OK(queue.Schedule(&task_2));
+  EXPECT_EQ(schedulable_notifications, 1);
+
+  // Empty the queue, as its destructor expects.
+  env.AdvanceByMicroseconds(100);
+  while (std::unique_ptr<Batch<FakeTask>> batch = queue.ScheduleBatch()) {
+    queue.ProcessBatch(std::move(batch), /*padding_task=*/{});
+  }
+}
+
 TEST_P(SharedBatchSchedulerPriorityAwareTest,
        EvictionOfMultipleTasksSameCriticality) {
   // Use a thread pool of 1 to control execution order.
