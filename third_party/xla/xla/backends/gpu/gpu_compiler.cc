@@ -2930,7 +2930,7 @@ GpuCompiler::CompileToBackendResult(
             gpu_topology, alias_info.get(),
             std::move(buffer_size_bytes_function), llvm_options_lock,
             &kernel_compiler, std::move(cpu_target_machine_options),
-            &mlir_context_pool_));
+            &mlir_context_pool_, /*kernel_cache=*/std::nullopt));
 
     backend_result.binary = std::move(compile_module_results.constants_binary);
   }

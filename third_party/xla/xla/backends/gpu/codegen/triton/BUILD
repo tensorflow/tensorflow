@@ -238,6 +238,7 @@ xla_cc_test(
         "//xla/backends/gpu/hlo/analysis:hlo_fusion_analysis",
         "//xla/backends/gpu/target_config",
         "//xla/backends/gpu/target_lowering:target_constants",
+        "//xla/backends/gpu/thunk_emitter:kernel_reuse_cache",
         "//xla/backends/gpu/thunk_emitter:thunk_emitter_context",
         "//xla/core:mlir_context_pool",
         "//xla/hlo/ir:hlo",

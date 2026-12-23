@@ -41,6 +41,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/transforms/call_inliner.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/service/buffer_assignment.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/service/llvm_ir/llvm_util.h"
@@ -59,6 +60,14 @@ using InstructionToHostExecuteAsyncEvents =
 // name uniquer.
 class ThunkEmitterContext {
  public:
+  // Creates a context whose emitters look up kernels in kernel_cache.
+  //
+  // Example:
+  //
+  //   KernelCacheView(&local)          -> reuse within this module only
+  //   shared.MakeView(module, device)  -> reuse across modules
+  //
+  // The cache behind kernel_cache must outlive this context.
   ThunkEmitterContext(
       const HloModule* hlo_module, const BufferAssignment* buffer_assignment,
       const ExecutionStreamAssignment* execution_stream_assignment,
@@ -66,13 +75,14 @@ class ThunkEmitterContext {
       mlir::MLIRContext* mlir_context, llvm::Triple target_triple,
       std::string data_layout, KernelCompiler* compiler,
       xla::cpu::TargetMachineOptions cpu_target_machine_options,
-      MlirContextPool* pool)
+      MlirContextPool* pool, KernelCacheView kernel_cache)
       : hlo_module_(hlo_module),
         buffer_assignment_(buffer_assignment),
         execution_stream_assignment_(execution_stream_assignment),
         platform_name_(platform_name),
         gpu_topology_(gpu_topology),
         mlir_context_(mlir_context),
+        kernel_cache_(std::move(kernel_cache)),
         data_layout_(std::move(data_layout)),
         target_triple_(std::move(target_triple)),
         compiler_(compiler),
@@ -130,7 +140,7 @@ class ThunkEmitterContext {
     return hlo_module_->config().debug_options();
   }
 
-  KernelReuseCache& kernel_cache() { return kernel_cache_; }
+  KernelCacheView& kernel_cache() { return kernel_cache_; }
 
   InstructionToHostExecuteAsyncEvents&
   instruction_to_host_execute_async_events() {
@@ -173,7 +183,7 @@ class ThunkEmitterContext {
   mlir::MLIRContext* mlir_context_;
   NameUniquer name_uniquer_;
   std::vector<GpuExecutable::ConstantInfo> constants_;
-  KernelReuseCache kernel_cache_;
+  KernelCacheView kernel_cache_;
   std::unique_ptr<InlinedModule> inlined_module_;
   const std::string data_layout_;
   llvm::Triple target_triple_;

@@ -57,6 +57,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/target_config/target_config.h"
+#include "xla/backends/gpu/thunk_emitter/kernel_reuse_cache.h"
 #include "xla/backends/gpu/thunk_emitter/thunk_emitter_context.h"
 #include "xla/codegen/emitters/computation_partitioner.h"
 #include "xla/codegen/emitters/kernel_arguments.h"
@@ -749,11 +750,13 @@ absl::StatusOr<int> CountCompiledKernelsOnMI300(HloModule& module) {
   std::unique_ptr<mlir::MLIRContext> mlir_context = CreateMlirContext();
   MlirContextPool mlir_context_pool([]() { return CreateMlirContext(); });
   CountingKernelCompiler kernel_compiler;
+  KernelReuseCache kernel_cache;
   ThunkEmitterContext thunk_emitter_context(
       &module, assignment.get(), /*execution_stream_assignment=*/nullptr,
       /*platform_name=*/"ROCM", gpu_topology, mlir_context.get(),
       llvm::Triple("amdgcn-amd-amdhsa"), /*data_layout=*/"", &kernel_compiler,
-      xla::cpu::TargetMachineOptions{}, &mlir_context_pool);
+      xla::cpu::TargetMachineOptions{}, &mlir_context_pool,
+      KernelCacheView(&kernel_cache));
   MlirKernelFusion emitter(std::make_unique<DummyCopyEmitter>());
   for (const HloInstruction* instruction :
        module.entry_computation()->instructions()) {

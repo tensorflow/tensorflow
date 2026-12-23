@@ -45,6 +45,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/sequential_thunk.h"
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/thunk_emitter/execution_stream_assignment.h"
+#include "xla/backends/gpu/thunk_emitter/kernel_reuse_cache.h"
 #include "xla/backends/gpu/thunk_emitter/thunk_emitter_context.h"
 #include "xla/codegen/llvm_kernel_source.h"
 #include "xla/core/mlir_context_pool.h"
@@ -428,9 +429,19 @@ struct CompileModuleResults {
   std::string module_name;
 };
 
-absl::Status LoadCache(ThunkEmitterContext& thunk_emitter_context,
+absl::Status LoadCache(KernelReuseCache& kernel_cache,
+                       ThunkEmitterContext& thunk_emitter_context,
                        absl::string_view cache_file_path);
 
+// Compiles hlo_module to thunks, reusing kernels from kernel_cache if given.
+//
+// Example:
+//
+//   kernel_cache = std::nullopt                  -> reuse within this module
+//   kernel_cache = shared.MakeView(mod, device)  -> reuse across modules
+//   xla_gpu_kernel_cache_file is set             -> disk cache wins
+//
+// The cache behind kernel_cache must outlive this call.
 absl::StatusOr<CompileModuleResults> CompileModuleToThunks(
     const HloModule* hlo_module, llvm::LLVMContext* llvm_context,
     const std::string& target_triple, const std::string& data_layout,
@@ -440,7 +451,8 @@ absl::StatusOr<CompileModuleResults> CompileModuleToThunks(
     llvm_ir::LLVMCommandLineOptionsReleasableLock& llvm_options_lock,
     KernelCompiler* compiler,
     xla::cpu::TargetMachineOptions cpu_target_machine_options,
-    MlirContextPool* mlir_context_pool);
+    MlirContextPool* mlir_context_pool,
+    std::optional<KernelCacheView> kernel_cache);
 
 }  // namespace xla::gpu
 

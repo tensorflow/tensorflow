@@ -18,6 +18,7 @@ limitations under the License.
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -39,15 +40,18 @@ limitations under the License.
 #include "xla/backends/gpu/codegen/cubin_custom_kernel_compiler.h"
 #include "xla/backends/gpu/codegen/emitters/mlir_kernel_emitter.h"
 #include "xla/backends/gpu/codegen/gpu_kernel_spec.h"
+#include "xla/backends/gpu/codegen/kernels/custom_kernel.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
 #include "xla/backends/gpu/libraries/cub/cub_support_utils.h"
 #include "xla/backends/gpu/libraries/native_custom_call_thunks/native_custom_call_emitter_context.h"
 #include "xla/backends/gpu/libraries/native_custom_call_thunks/native_custom_call_handler_registry.h"
 #include "xla/backends/gpu/runtime/custom_call_thunk.h"
+#include "xla/backends/gpu/runtime/custom_kernel_thunk.h"
 #include "xla/backends/gpu/runtime/sequential_thunk.h"
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/target_config/target_config.h"
 #include "xla/backends/gpu/target_lowering/target_constants.h"
+#include "xla/backends/gpu/thunk_emitter/kernel_reuse_cache.h"
 #include "xla/core/mlir_context_pool.h"
 #include "xla/ffi/ffi.h"
 #include "xla/ffi/ffi_registry.h"
@@ -62,6 +66,7 @@ limitations under the License.
 #include "xla/stream_executor/cuda/cuda_platform_id.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/device_description.pb.h"
+#include "xla/stream_executor/kernel_spec.h"
 #include "xla/stream_executor/rocm/rocm_platform_id.h"
 #include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/threadpool.h"
@@ -139,7 +144,8 @@ ENTRY main {
 // compile the emitted LLVM modules. The module's debug options are read at the
 // time of the call.
 absl::StatusOr<CompileModuleResults> CompileToThunks(
-    HloModule* module, LlvmIrCompiler llvm_compiler) {
+    HloModule* module, LlvmIrCompiler llvm_compiler,
+    std::optional<KernelCacheView> kernel_cache) {
   ABSL_ASSIGN_OR_RETURN(
       GpuTopology gpu_topology,
       GetGpuTopologyForPlatform("nvidia_h100", /*num_partitions=*/1,
@@ -165,7 +171,14 @@ absl::StatusOr<CompileModuleResults> CompileToThunks(
       module, &llvm_context, nvptx::TargetTriple(), nvptx::DataLayout(),
       se::cuda::kCudaPlatformId, gpu_topology, &alias_info,
       std::move(buffer_size_bytes_function), llvm_options_lock,
-      &kernel_compiler, xla::cpu::TargetMachineOptions{}, &mlir_context_pool);
+      &kernel_compiler, xla::cpu::TargetMachineOptions{}, &mlir_context_pool,
+      std::move(kernel_cache));
+}
+
+absl::StatusOr<CompileModuleResults> CompileToThunks(
+    HloModule* module, LlvmIrCompiler llvm_compiler) {
+  return CompileToThunks(module, std::move(llvm_compiler),
+                         /*kernel_cache=*/std::nullopt);
 }
 
 using CompileModuleToLlvmIrTest = HloHardwareIndependentTestBase;
@@ -427,7 +440,7 @@ ENTRY main {
             amdgpu::DataLayout(), se::rocm::kROCmPlatformId, rocm_topology,
             &alias_info, buffer_size_bytes_function, llvm_options_lock,
             &kernel_compiler, xla::cpu::TargetMachineOptions{},
-            &mlir_context_pool));
+            &mlir_context_pool, /*kernel_cache=*/std::nullopt));
     EXPECT_EQ(native_handler_calls.load(std::memory_order_seq_cst), 0);
     EXPECT_THAT(collect_custom_call_targets(results),
                 ElementsAre(kCubDeviceRadixSortKeysTarget,
@@ -462,7 +475,7 @@ ENTRY main {
             nvptx::DataLayout(), se::cuda::kCudaPlatformId, cuda_topology,
             &alias_info, buffer_size_bytes_function, llvm_options_lock,
             &kernel_compiler, xla::cpu::TargetMachineOptions{},
-            &mlir_context_pool));
+            &mlir_context_pool, /*kernel_cache=*/std::nullopt));
     if (registered_test_native_handlers) {
       EXPECT_EQ(native_handler_calls.load(std::memory_order_seq_cst), 2);
     }
@@ -567,6 +580,114 @@ TEST_F(CompileModuleToLlvmIrTest,
 
   ASSERT_OK(CompileToThunks(module.get(), std::move(llvm_compiler)));
   EXPECT_EQ(compile_calls.load(std::memory_order_seq_cst), 2);
+}
+
+TEST_F(CompileModuleToLlvmIrTest,
+       SharedCacheReusesCompiledKernelsAcrossCompiles) {
+  constexpr absl::string_view kScheduledNegateHlo = R"hlo(
+    HloModule test, is_scheduled=true
+
+    fused_comp {
+      p0 = f32[4] parameter(0)
+      ROOT neg = f32[4] negate(p0)
+    }
+
+    ENTRY main {
+      p0 = f32[4] parameter(0)
+      ROOT fusion = f32[4] fusion(p0), kind=kLoop, calls=fused_comp
+    }
+  )hlo";
+
+  ASSERT_OK_AND_ASSIGN(
+      GpuTopology gpu_topology,
+      GetGpuTopologyForPlatform("nvidia_h100", /*num_partitions=*/1,
+                                /*num_hosts_per_partition=*/1,
+                                /*num_devices_per_host=*/1));
+  const se::DeviceDescription& device =
+      gpu_topology.gpu_target_config().device_description;
+  SharedKernelCache shared_cache(/*max_entries=*/16);
+  std::atomic<int> compile_calls = 0;
+  auto llvm_compiler =
+      [&compile_calls](
+          llvm::Module&, absl::optional_ref<const GpuKernelSpec>,
+          absl::string_view, const se::DeviceDescription&,
+          const DebugOptions&) -> absl::StatusOr<std::vector<uint8_t>> {
+    const uint8_t tag = static_cast<uint8_t>(
+        compile_calls.fetch_add(1, std::memory_order_seq_cst) + 1);
+    return std::vector<uint8_t>{tag};
+  };
+  auto compile_module = [&](int opt_level, std::string disk_cache_file,
+                            std::optional<KernelCacheView> override_view)
+      -> absl::StatusOr<CompileModuleResults> {
+    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<VerifiedHloModule> module,
+                     ParseAndReturnVerifiedModule(kScheduledNegateHlo));
+    module->mutable_config()
+        .mutable_debug_options()
+        .set_xla_backend_optimization_level(opt_level);
+    std::optional<KernelCacheView> view =
+        override_view.has_value() ? override_view
+                                  : shared_cache.MakeView(*module, device);
+    if (!disk_cache_file.empty()) {
+      module->mutable_config()
+          .mutable_debug_options()
+          .set_xla_gpu_kernel_cache_file(disk_cache_file);
+    }
+    return CompileToThunks(module.get(), llvm_compiler, std::move(view));
+  };
+  auto collect_cubins = [](const CompileModuleResults& results) {
+    std::vector<std::vector<uint8_t>> cubins;
+    for (const std::unique_ptr<Thunk>& thunk : results.executable->thunks()) {
+      if (thunk->kind() == Thunk::kCustomKernel) {
+        std::optional<se::CudaCubinInMemory> cubin =
+            static_cast<const CustomKernelThunk*>(thunk.get())
+                ->custom_kernel()
+                .kernel_loader_spec()
+                .cuda_cubin_in_memory();
+        if (cubin.has_value()) {
+          cubins.emplace_back(cubin->cubin_bytes.begin(),
+                              cubin->cubin_bytes.end());
+        }
+      }
+    }
+    return cubins;
+  };
+
+  ASSERT_OK_AND_ASSIGN(
+      CompileModuleResults first_results,
+      compile_module(/*opt_level=*/2, /*disk_cache_file=*/"", std::nullopt));
+  EXPECT_EQ(compile_calls.load(std::memory_order_seq_cst), 1);
+  EXPECT_THAT(collect_cubins(first_results), ElementsAre(ElementsAre(1)));
+
+  ASSERT_OK_AND_ASSIGN(
+      CompileModuleResults second_results,
+      compile_module(/*opt_level=*/2, /*disk_cache_file=*/"", std::nullopt));
+  EXPECT_EQ(compile_calls.load(std::memory_order_seq_cst), 1);
+  EXPECT_THAT(collect_cubins(second_results), ElementsAre(ElementsAre(1)));
+
+  ASSERT_OK_AND_ASSIGN(
+      CompileModuleResults third_results,
+      compile_module(/*opt_level=*/0, /*disk_cache_file=*/"", std::nullopt));
+  EXPECT_EQ(compile_calls.load(std::memory_order_seq_cst), 2);
+  EXPECT_THAT(collect_cubins(third_results), ElementsAre(ElementsAre(2)));
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> base_module,
+                       ParseAndReturnVerifiedModule(kScheduledNegateHlo));
+  base_module->mutable_config()
+      .mutable_debug_options()
+      .set_xla_backend_optimization_level(2);
+  std::optional<KernelCacheView> explicit_view =
+      shared_cache.MakeView(*base_module, device);
+  ASSERT_TRUE(explicit_view.has_value());
+
+  std::string disk_cache_file;
+  ASSERT_TRUE(tsl::Env::Default()->LocalTempFilename(&disk_cache_file));
+  tsl::Env::Default()->DeleteFile(disk_cache_file).IgnoreError();
+  ASSERT_OK_AND_ASSIGN(
+      CompileModuleResults disk_cache_results,
+      compile_module(/*opt_level=*/2, disk_cache_file, explicit_view));
+  tsl::Env::Default()->DeleteFile(disk_cache_file).IgnoreError();
+  EXPECT_EQ(compile_calls.load(std::memory_order_seq_cst), 3);
+  EXPECT_THAT(collect_cubins(disk_cache_results), ElementsAre(ElementsAre(3)));
 }
 }  // namespace
 }  // namespace xla::gpu

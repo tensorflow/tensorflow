@@ -3166,7 +3166,8 @@ absl::Status SaveCache(const KernelReuseCache& kernel_cache,
 
 }  // namespace
 
-absl::Status LoadCache(ThunkEmitterContext& thunk_emitter_context,
+absl::Status LoadCache(KernelReuseCache& kernel_cache,
+                       ThunkEmitterContext& thunk_emitter_context,
                        absl::string_view cache_file_path) {
   tsl::profiler::TraceMe traceme("LoadCache");
   CHECK(!cache_file_path.empty());
@@ -3186,7 +3187,7 @@ absl::Status LoadCache(ThunkEmitterContext& thunk_emitter_context,
       TF_RET_CHECK(thunk_emitter_context.GetSanitizedUniqueName(name) == name)
           << "Failed registering " << name << "in NameUniquer.";
     }
-    ABSL_RETURN_IF_ERROR(thunk_emitter_context.kernel_cache().Load(proto));
+    ABSL_RETURN_IF_ERROR(kernel_cache.Load(proto));
   } else {
     VLOG(1) << "Compilation cache file does not exist: " << resolved_path;
   }
@@ -3263,7 +3264,8 @@ absl::StatusOr<CompileModuleResults> CompileModuleToThunks(
     llvm_ir::LLVMCommandLineOptionsReleasableLock& llvm_options_lock,
     KernelCompiler* compiler,
     xla::cpu::TargetMachineOptions cpu_target_machine_options,
-    MlirContextPool* mlir_context_pool) {
+    MlirContextPool* mlir_context_pool,
+    std::optional<KernelCacheView> kernel_cache) {
   tsl::profiler::TraceMe traceme("CompileModuleToThunks");
   const se::DeviceDescription& device_desc =
       gpu_topology.gpu_target_config().device_description;
@@ -3289,12 +3291,17 @@ absl::StatusOr<CompileModuleResults> CompileModuleToThunks(
 
   ABSL_ASSIGN_OR_RETURN(BorrowedMlirContext borrowed_context,
                    mlir_context_pool->GetOrCreate());
+  std::optional<KernelReuseCache> local_kernel_cache;
+  KernelCacheView kernel_cache_view =
+      (!use_cache && kernel_cache.has_value())
+          ? std::move(*kernel_cache)
+          : KernelCacheView(&local_kernel_cache.emplace());
   ThunkEmitterContext thunk_emitter_context(
       hlo_module, results.buffer_assignment.get(),
       results.execution_stream_assignment.get(), platform_id->ToName(),
       gpu_topology, borrowed_context->get(), llvm::Triple(target_triple),
       data_layout, compiler, std::move(cpu_target_machine_options),
-      mlir_context_pool);
+      mlir_context_pool, std::move(kernel_cache_view));
   ThunkEmitter thunk_emitter(&thunk_emitter_context, &llvm_options_lock);
 
   const DebugOptions& options = hlo_module->config().debug_options();
@@ -3302,8 +3309,8 @@ absl::StatusOr<CompileModuleResults> CompileModuleToThunks(
   uint64_t start_usecs = tsl::Env::Default()->NowMicros();
 
   if (use_cache) {
-    ABSL_RETURN_IF_ERROR(
-        LoadCache(thunk_emitter_context, options.xla_gpu_kernel_cache_file()));
+    ABSL_RETURN_IF_ERROR(LoadCache(*local_kernel_cache, thunk_emitter_context,
+                              options.xla_gpu_kernel_cache_file()));
   }
   XLA_SCOPED_LOGGING_TIMER(absl::StrCat(
       "GpuCompiler::RunBackend - IR emission for ", hlo_module->name()));
@@ -3339,8 +3346,8 @@ absl::StatusOr<CompileModuleResults> CompileModuleToThunks(
 
   results.constants = std::move(thunk_emitter_context.constants());
   if (use_cache) {
-    ABSL_RETURN_IF_ERROR(SaveCache(thunk_emitter_context.kernel_cache(),
-                              options.xla_gpu_kernel_cache_file()));
+    ABSL_RETURN_IF_ERROR(
+        SaveCache(*local_kernel_cache, options.xla_gpu_kernel_cache_file()));
   }
 
   return results;

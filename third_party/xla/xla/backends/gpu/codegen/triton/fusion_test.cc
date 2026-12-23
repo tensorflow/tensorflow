@@ -33,6 +33,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/backends/gpu/target_config/target_config.h"
 #include "xla/backends/gpu/target_lowering/target_constants.h"
+#include "xla/backends/gpu/thunk_emitter/kernel_reuse_cache.h"
 #include "xla/backends/gpu/thunk_emitter/thunk_emitter_context.h"
 #include "xla/core/mlir_context_pool.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
@@ -487,13 +488,14 @@ ENTRY entry_computation {
       /*platform_version=*/"", /*num_partitions=*/1,
       /*num_hosts_per_partition=*/1, /*num_devices_per_host=*/1,
       std::move(target_config));
+  KernelReuseCache kernel_cache;
   ThunkEmitterContext thunk_emitter_context(
       module.get(), /*buffer_assignment=*/nullptr,
       /*execution_stream_assignment=*/nullptr, /*platform_name=*/"CUDA",
       gpu_topology, /*mlir_context=*/nullptr,
       llvm::Triple(nvptx::TargetTriple()), nvptx::DataLayout(),
       /*compiler=*/nullptr, xla::cpu::TargetMachineOptions{},
-      /*pool=*/nullptr);
+      /*pool=*/nullptr, KernelCacheView(&kernel_cache));
 
   EXPECT_THAT(
       triton_fusion
