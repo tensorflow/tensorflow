@@ -1627,6 +1627,166 @@ ENTRY %main (va: f32[4], vb: f32[4], p: s32[]) -> (f32[4], f32[4], f32[4], ()) {
   EXPECT_EQ(CountCopies(*module->GetComputationWithName("BM1")), 0);
 }
 
+TEST_F(WhileCopyInsertionTest,
+       DisableWhileLoopCopiesDoesNotCopyColoringHintAsyncOperandSibling) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule ColoringHintAsyncOperandSibling
+%ds (b: f32[8,8], r: s32[], c: s32[]) -> f32[4,4] {
+  %b = f32[8,8] parameter(0)
+  %r = s32[] parameter(1)
+  %c = s32[] parameter(2)
+  ROOT %out = f32[4,4] dynamic-slice(%b, %r, %c), dynamic_slice_sizes={4,4}
+}
+%Body (s: (s32[], f32[8,8], ((f32[8,8], s32[], s32[]), f32[4,4], s32[]), ((f32[8,8], s32[], s32[]), f32[4,4], s32[]), f32[4,4])) ->
+      (s32[], f32[8,8], ((f32[8,8], s32[], s32[]), f32[4,4], s32[]), ((f32[8,8], s32[], s32[]), f32[4,4], s32[]), f32[4,4]) {
+  %s = (s32[], f32[8,8], ((f32[8,8], s32[], s32[]), f32[4,4], s32[]), ((f32[8,8], s32[], s32[]), f32[4,4], s32[]), f32[4,4]) parameter(0)
+  %i = s32[] get-tuple-element(%s), index=0
+  %buf = f32[8,8] get-tuple-element(%s), index=1
+  %tok0 = ((f32[8,8], s32[], s32[]), f32[4,4], s32[]) get-tuple-element(%s), index=2
+  %tok1 = ((f32[8,8], s32[], s32[]), f32[4,4], s32[]) get-tuple-element(%s), index=3
+  %acc = f32[4,4] get-tuple-element(%s), index=4
+  %slice0 = f32[4,4] async-done(%tok0)
+  %slice1 = f32[4,4] async-done(%tok1)
+  %sum_slice = f32[4,4] add(%slice0, %slice1)
+  %next_acc = f32[4,4] add(%acc, %sum_slice)
+  %one = s32[] constant(1)
+  %zero = s32[] constant(0)
+  %next_i = s32[] add(%i, %one)
+  %hint0 = f32[8,8] custom-call(%buf), custom_call_target="tpu_custom_call",
+      frontend_attributes={xla_coloring_hint="true"}
+  %hint1 = f32[8,8] custom-call(%buf), custom_call_target="tpu_custom_call",
+      frontend_attributes={xla_coloring_hint="true"}
+  %next_tok0 = ((f32[8,8], s32[], s32[]), f32[4,4], s32[]) async-start(%hint0, %next_i, %zero), calls=%ds
+  %next_tok1 = ((f32[8,8], s32[], s32[]), f32[4,4], s32[]) async-start(%hint1, %next_i, %zero), calls=%ds
+  ROOT %out = (s32[], f32[8,8], ((f32[8,8], s32[], s32[]), f32[4,4], s32[]), ((f32[8,8], s32[], s32[]), f32[4,4], s32[]), f32[4,4])
+      tuple(%next_i, %buf, %next_tok0, %next_tok1, %next_acc)
+}
+%Cond (s: (s32[], f32[8,8], ((f32[8,8], s32[], s32[]), f32[4,4], s32[]), ((f32[8,8], s32[], s32[]), f32[4,4], s32[]), f32[4,4])) -> pred[] {
+  %s = (s32[], f32[8,8], ((f32[8,8], s32[], s32[]), f32[4,4], s32[]), ((f32[8,8], s32[], s32[]), f32[4,4], s32[]), f32[4,4]) parameter(0)
+  %i = s32[] get-tuple-element(%s), index=0
+  %lim = s32[] constant(4)
+  ROOT %cmp = pred[] compare(%i, %lim), direction=LT
+}
+ENTRY %main (entry_buf: f32[8,8], acc0: f32[4,4]) -> (f32[8,8], f32[4,4], s32[]) {
+  %entry_buf = f32[8,8] parameter(0)
+  %src = f32[8,8] add(%entry_buf, %entry_buf)
+  %acc0 = f32[4,4] parameter(1)
+  %c0 = s32[] constant(0)
+  %init_hint = f32[8,8] custom-call(%src), custom_call_target="tpu_custom_call",
+      frontend_attributes={xla_coloring_hint="true"}
+  %prologue0 = ((f32[8,8], s32[], s32[]), f32[4,4], s32[]) async-start(%src, %c0, %c0), calls=%ds
+  %prologue1 = ((f32[8,8], s32[], s32[]), f32[4,4], s32[]) async-start(%init_hint, %c0, %c0), calls=%ds
+  %init = (s32[], f32[8,8], ((f32[8,8], s32[], s32[]), f32[4,4], s32[]), ((f32[8,8], s32[], s32[]), f32[4,4], s32[]), f32[4,4])
+      tuple(%c0, %src, %prologue0, %prologue1, %acc0)
+  %w = (s32[], f32[8,8], ((f32[8,8], s32[], s32[]), f32[4,4], s32[]), ((f32[8,8], s32[], s32[]), f32[4,4], s32[]), f32[4,4])
+      while(%init), condition=%Cond, body=%Body,
+      frontend_attributes={xla_disable_while_loop_copies="true"}
+  %out_buf = f32[8,8] get-tuple-element(%w), index=1
+  %out_tok0 = ((f32[8,8], s32[], s32[]), f32[4,4], s32[]) get-tuple-element(%w), index=2
+  %out_tok1 = ((f32[8,8], s32[], s32[]), f32[4,4], s32[]) get-tuple-element(%w), index=3
+  %last_slice0 = f32[4,4] async-done(%out_tok0)
+  %last_slice1 = f32[4,4] async-done(%out_tok1)
+  %last_sum = f32[4,4] add(%last_slice0, %last_slice1)
+  %out_acc = f32[4,4] get-tuple-element(%w), index=4
+  %sum = f32[4,4] add(%out_acc, %last_sum)
+  ROOT %res = (f32[8,8], f32[4,4], s32[]) tuple(%out_buf, %sum, %c0)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  CopyInsertion copy_insertion(&alias_info_);
+  ASSERT_OK(copy_insertion.Run(module.get()).status());
+  ASSERT_OK(verifier().Run(module.get()).status());
+  ASSERT_OK_AND_ASSIGN(auto aa,
+                       HloAliasAnalysis::Run(module.get(), &alias_info_));
+  auto buf_id = [&](absl::string_view name, ShapeIndex idx = {}) {
+    const HloInstruction* inst = FindInstruction(module.get(), name);
+    CHECK_NE(inst, nullptr) << "Instruction not found: " << name;
+    return aa->GetUniqueBufferAt(inst, idx).id();
+  };
+  const HloInstruction* src = FindInstruction(module.get(), "src");
+  ASSERT_NE(src, nullptr);
+  // Loop invariant non scalar tensor %src wrapped by read only coloring hints
+  // must not be copied at init.
+  EXPECT_EQ(buf_id("src"), buf_id("w", {1}));
+  for (const HloInstruction* instr :
+       module->entry_computation()->instructions()) {
+    if (instr->opcode() == HloOpcode::kCopy) {
+      EXPECT_FALSE(ShapeUtil::Equal(instr->shape(), src->shape()))
+          << "Unexpected full tensor copy of %src: " << instr->ToString();
+    }
+  }
+  // Modified scalar %c0 still stays isolated from the loop counter slot.
+  EXPECT_NE(buf_id("c0"), buf_id("w", {0}));
+}
+
+TEST_F(WhileCopyInsertionTest,
+       DisableWhileLoopCopiesIsolatesModifiedNonScalarAsyncOperandSibling) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule ModifiedNonScalarAsyncOperandSibling
+%ds (b: f32[8,8], r: s32[], c: s32[]) -> f32[4,4] {
+  %b = f32[8,8] parameter(0)
+  %r = s32[] parameter(1)
+  %c = s32[] parameter(2)
+  ROOT %out = f32[4,4] dynamic-slice(%b, %r, %c), dynamic_slice_sizes={4,4}
+}
+%Body (s: (s32[], f32[8,8], ((f32[8,8], s32[], s32[]), f32[4,4], s32[]), f32[4,4])) ->
+      (s32[], f32[8,8], ((f32[8,8], s32[], s32[]), f32[4,4], s32[]), f32[4,4]) {
+  %s = (s32[], f32[8,8], ((f32[8,8], s32[], s32[]), f32[4,4], s32[]), f32[4,4]) parameter(0)
+  %i = s32[] get-tuple-element(%s), index=0
+  %buf = f32[8,8] get-tuple-element(%s), index=1
+  %tok = ((f32[8,8], s32[], s32[]), f32[4,4], s32[]) get-tuple-element(%s), index=2
+  %acc = f32[4,4] get-tuple-element(%s), index=3
+  %slice = f32[4,4] async-done(%tok)
+  %next_acc = f32[4,4] add(%acc, %slice)
+  %one = s32[] constant(1)
+  %zero = s32[] constant(0)
+  %next_i = s32[] add(%i, %one)
+  %modified_buf = f32[8,8] add(%buf, %buf)
+  %next_tok = ((f32[8,8], s32[], s32[]), f32[4,4], s32[]) async-start(%modified_buf, %next_i, %zero), calls=%ds
+  ROOT %out = (s32[], f32[8,8], ((f32[8,8], s32[], s32[]), f32[4,4], s32[]), f32[4,4])
+      tuple(%next_i, %buf, %next_tok, %next_acc)
+}
+%Cond (s: (s32[], f32[8,8], ((f32[8,8], s32[], s32[]), f32[4,4], s32[]), f32[4,4])) -> pred[] {
+  %s = (s32[], f32[8,8], ((f32[8,8], s32[], s32[]), f32[4,4], s32[]), f32[4,4]) parameter(0)
+  %i = s32[] get-tuple-element(%s), index=0
+  %lim = s32[] constant(4)
+  ROOT %cmp = pred[] compare(%i, %lim), direction=LT
+}
+ENTRY %main (entry_buf: f32[8,8], acc0: f32[4,4]) -> (f32[8,8], f32[4,4], s32[]) {
+  %entry_buf = f32[8,8] parameter(0)
+  %src = f32[8,8] add(%entry_buf, %entry_buf)
+  %acc0 = f32[4,4] parameter(1)
+  %c0 = s32[] constant(0)
+  %prologue = ((f32[8,8], s32[], s32[]), f32[4,4], s32[]) async-start(%src, %c0, %c0), calls=%ds
+  %init = (s32[], f32[8,8], ((f32[8,8], s32[], s32[]), f32[4,4], s32[]), f32[4,4])
+      tuple(%c0, %src, %prologue, %acc0)
+  %w = (s32[], f32[8,8], ((f32[8,8], s32[], s32[]), f32[4,4], s32[]), f32[4,4])
+      while(%init), condition=%Cond, body=%Body,
+      frontend_attributes={xla_disable_while_loop_copies="true"}
+  %out_buf = f32[8,8] get-tuple-element(%w), index=1
+  %out_tok = ((f32[8,8], s32[], s32[]), f32[4,4], s32[]) get-tuple-element(%w), index=2
+  %last_slice = f32[4,4] async-done(%out_tok)
+  %out_acc = f32[4,4] get-tuple-element(%w), index=3
+  %sum = f32[4,4] add(%out_acc, %last_slice)
+  ROOT %res = (f32[8,8], f32[4,4], s32[]) tuple(%out_buf, %sum, %c0)
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  CopyInsertion copy_insertion(&alias_info_);
+  ASSERT_OK(copy_insertion.Run(module.get()).status());
+  ASSERT_OK(verifier().Run(module.get()).status());
+  ASSERT_OK_AND_ASSIGN(auto aa,
+                       HloAliasAnalysis::Run(module.get(), &alias_info_));
+  auto buf_id = [&](absl::string_view name, ShapeIndex idx = {}) {
+    const HloInstruction* inst = FindInstruction(module.get(), name);
+    CHECK_NE(inst, nullptr) << "Instruction not found: " << name;
+    return aa->GetUniqueBufferAt(inst, idx).id();
+  };
+  // %w{1} is loop invariant %src, while %modified_buf is computed in %Body and
+  // carried in %w{2,0,0}; they must not share the same HloBuffer.
+  EXPECT_NE(buf_id("w", {1}), buf_id("modified_buf"));
+}
+
 // Tests Copy Insertion when a while feeds another while
 //                         PARAMETER
 //                        |        |
