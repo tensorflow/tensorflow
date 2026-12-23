@@ -1101,6 +1101,283 @@ ENTRY temp {
   EXPECT_EQ(1610612736, fusion_analysis.bytes_accessed(*fusion_root));
 }
 
+TEST_F(FusionCostAnalysis, FusionPadThenSliceSingleLevelOverlap) {
+  absl::string_view hlo_text = R"(
+HloModule pad_slice_single_level
+
+fused {
+  p0 = bf16[1024,256]{1,0} parameter(0)
+  c = bf16[] constant(0)
+  padded = bf16[1280,256]{1,0} pad(p0, c), padding=256_0x0_0
+  ROOT sliced = bf16[288,256]{1,0} slice(padded), slice={[0:288], [0:256]}
+}
+
+ENTRY main {
+  p0 = bf16[1024,256]{1,0} parameter(0)
+  ROOT result = bf16[288,256]{1,0} fusion(p0), kind=kLoop, calls=fused
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_text));
+  HloCostAnalysis analysis;
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_IS_OK(root->Accept(&analysis));
+  EXPECT_EQ(analysis.operand_bytes_accessed(*root, 0), 32 * 256 * 2);
+}
+
+TEST_F(FusionCostAnalysis, FusionPadThenSliceDisjointOverlap) {
+  absl::string_view hlo_text = R"(
+HloModule pad_slice_disjoint
+
+fused {
+  p0 = bf16[1024,256]{1,0} parameter(0)
+  c = bf16[] constant(0)
+  padded = bf16[1312,256]{1,0} pad(p0, c), padding=288_0x0_0
+  ROOT sliced = bf16[288,256]{1,0} slice(padded), slice={[0:288], [0:256]}
+}
+
+ENTRY main {
+  p0 = bf16[1024,256]{1,0} parameter(0)
+  ROOT result = bf16[288,256]{1,0} fusion(p0), kind=kLoop, calls=fused
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_text));
+  HloCostAnalysis analysis;
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_IS_OK(root->Accept(&analysis));
+  EXPECT_EQ(analysis.operand_bytes_accessed(*root, 0), 0);
+}
+
+TEST_F(FusionCostAnalysis, FusionPadThenSliceNestedFusion) {
+  absl::string_view hlo_text = R"(
+HloModule pad_slice_nested
+
+nested_loop {
+  p0 = bf16[1024,256]{1,0} parameter(0)
+  c = bf16[] constant(0)
+  padded = bf16[1280,256]{1,0} pad(p0, c), padding=256_0x0_0
+  ROOT sliced = bf16[288,256]{1,0} slice(padded), slice={[0:288], [0:256]}
+}
+
+outer_fusion {
+  p0 = bf16[1024,256]{1,0} parameter(0)
+  nested = bf16[288,256]{1,0} fusion(p0), kind=kLoop, calls=nested_loop
+  ROOT res = bf16[288,256]{1,0} negate(nested)
+}
+
+ENTRY main {
+  p0 = bf16[1024,256]{1,0} parameter(0)
+  ROOT result = bf16[288,256]{1,0} fusion(p0), kind=kOutput, calls=outer_fusion
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_text));
+  HloCostAnalysis analysis;
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_IS_OK(root->Accept(&analysis));
+  EXPECT_EQ(analysis.operand_bytes_accessed(*root, 0), 32 * 256 * 2);
+}
+
+TEST_F(FusionCostAnalysis, FusionPadThenSlice2DWindow) {
+  absl::string_view hlo_text = R"(
+HloModule pad_slice_2d
+
+fused {
+  p0 = bf16[1024,256]{1,0} parameter(0)
+  c = bf16[] constant(0)
+  padded = bf16[1034,276]{1,0} pad(p0, c), padding=10_0x20_0
+  ROOT sliced = bf16[42,84]{1,0} slice(padded), slice={[0:42], [0:84]}
+}
+
+ENTRY main {
+  p0 = bf16[1024,256]{1,0} parameter(0)
+  ROOT result = bf16[42,84]{1,0} fusion(p0), kind=kLoop, calls=fused
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_text));
+  HloCostAnalysis analysis;
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_IS_OK(root->Accept(&analysis));
+  EXPECT_EQ(analysis.operand_bytes_accessed(*root, 0), 32 * 64 * 2);
+}
+
+TEST_F(FusionCostAnalysis, FusionPadThenSliceWithStride) {
+  absl::string_view hlo_text = R"(
+HloModule pad_slice_strided
+
+fused {
+  p0 = bf16[1024,256]{1,0} parameter(0)
+  c = bf16[] constant(0)
+  padded = bf16[1034,256]{1,0} pad(p0, c), padding=10_0x0_0
+  ROOT sliced = bf16[37,64]{1,0} slice(padded), slice={[0:74:2], [0:256:4]}
+}
+
+ENTRY main {
+  p0 = bf16[1024,256]{1,0} parameter(0)
+  ROOT result = bf16[37,64]{1,0} fusion(p0), kind=kLoop, calls=fused
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_text));
+  HloCostAnalysis analysis;
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_IS_OK(root->Accept(&analysis));
+  // Dim 0 overlap [10, 74) has length 64 with stride 2 -> 32;
+  // dim 1 overlap [0, 256) with stride 4 -> 64.
+  EXPECT_EQ(analysis.operand_bytes_accessed(*root, 0), 32 * 64 * 2);
+}
+
+TEST_F(FusionCostAnalysis, FusionPadThenSliceWithInteriorPadding) {
+  absl::string_view hlo_text = R"(
+HloModule pad_slice_interior
+
+fused {
+  p0 = bf16[100,256]{1,0} parameter(0)
+  c = bf16[] constant(0)
+  padded = bf16[302,256]{1,0} pad(p0, c), padding=4_0_2x0_0_0
+  ROOT sliced = bf16[34,256]{1,0} slice(padded), slice={[0:34], [0:256]}
+}
+
+ENTRY main {
+  p0 = bf16[100,256]{1,0} parameter(0)
+  ROOT result = bf16[34,256]{1,0} fusion(p0), kind=kLoop, calls=fused
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_text));
+  HloCostAnalysis analysis;
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_IS_OK(root->Accept(&analysis));
+  // Dim 0 overlap [4, 34) has length 30 with interior padding 2 ->
+  // CeilOfRatio(30, 3) = 10 input rows.
+  EXPECT_EQ(analysis.operand_bytes_accessed(*root, 0), 10 * 256 * 2);
+}
+
+TEST_F(FusionCostAnalysis, FusionPadThenSliceWithNegativeEdgePadding) {
+  absl::string_view hlo_text = R"(
+HloModule pad_slice_negative_edge
+
+fused {
+  p0 = bf16[100,256]{1,0} parameter(0)
+  c = bf16[] constant(0)
+  padded = bf16[120,256]{1,0} pad(p0, c), padding=-10_30x0_0
+  ROOT sliced = bf16[40,256]{1,0} slice(padded), slice={[80:120], [0:256]}
+}
+
+ENTRY main {
+  p0 = bf16[100,256]{1,0} parameter(0)
+  ROOT result = bf16[40,256]{1,0} fusion(p0), kind=kLoop, calls=fused
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_text));
+  HloCostAnalysis analysis;
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_IS_OK(root->Accept(&analysis));
+  // Interior maps to [-10, 90); slice [80, 120) overlaps [80, 90) -> 10 rows.
+  EXPECT_EQ(analysis.operand_bytes_accessed(*root, 0), 10 * 256 * 2);
+}
+
+TEST_F(FusionCostAnalysis, FusionPadMultipleSliceUsers) {
+  absl::string_view hlo_text = R"(
+HloModule pad_multiple_slices
+
+fused {
+  p0 = bf16[1024,256]{1,0} parameter(0)
+  c = bf16[] constant(0)
+  padded = bf16[1280,256]{1,0} pad(p0, c), padding=256_0x0_0
+  slice0 = bf16[288,256]{1,0} slice(padded), slice={[0:288], [0:256]}
+  slice1 = bf16[64,256]{1,0} slice(padded), slice={[288:352], [0:256]}
+  ROOT out = (bf16[288,256]{1,0}, bf16[64,256]{1,0}) tuple(slice0, slice1)
+}
+
+ENTRY main {
+  p0 = bf16[1024,256]{1,0} parameter(0)
+  ROOT result = (bf16[288,256]{1,0}, bf16[64,256]{1,0}) fusion(p0),
+      kind=kLoop, calls=fused
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_text));
+  HloCostAnalysis analysis;
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_IS_OK(root->Accept(&analysis));
+  EXPECT_EQ(analysis.operand_bytes_accessed(*root, 0), (32 + 64) * 256 * 2);
+}
+
+TEST_F(FusionCostAnalysis, FusionPadMixedSliceAndNonSliceUsers) {
+  absl::string_view hlo_text = R"(
+HloModule pad_mixed_users
+
+fused {
+  p0 = bf16[1024,256]{1,0} parameter(0)
+  c = bf16[] constant(0)
+  padded = bf16[1280,256]{1,0} pad(p0, c), padding=256_0x0_0
+  s0 = bf16[288,256]{1,0} slice(padded), slice={[0:288], [0:256]}
+  neg = bf16[1280,256]{1,0} negate(padded)
+  ROOT out = (bf16[288,256]{1,0}, bf16[1280,256]{1,0}) tuple(s0, neg)
+}
+
+ENTRY main {
+  p0 = bf16[1024,256]{1,0} parameter(0)
+  ROOT result = (bf16[288,256]{1,0}, bf16[1280,256]{1,0}) fusion(p0),
+      kind=kLoop, calls=fused
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_text));
+  HloCostAnalysis analysis;
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_IS_OK(root->Accept(&analysis));
+  EXPECT_EQ(analysis.operand_bytes_accessed(*root, 0), 1024 * 256 * 2);
+}
+
+TEST_F(FusionCostAnalysis,
+       FusionPadThenDynamicSliceFallsBackToFullInputAndCountsPaddingValue) {
+  absl::string_view ds_hlo = R"(
+HloModule pad_dynamic_slice
+
+fused {
+  p0 = bf16[1024,256]{1,0} parameter(0)
+  p1 = bf16[] parameter(1)
+  idx = s32[] parameter(2)
+  z = s32[] constant(0)
+  padded = bf16[1280,256]{1,0} pad(p0, p1), padding=256_0x0_0
+  ROOT ds = bf16[64,256]{1,0} dynamic-slice(padded, idx, z),
+      dynamic_slice_sizes={64,256}
+}
+
+ENTRY main {
+  p0 = bf16[1024,256]{1,0} parameter(0)
+  p1 = bf16[] parameter(1)
+  idx = s32[] parameter(2)
+  ROOT result = bf16[64,256]{1,0} fusion(p0, p1, idx), kind=kLoop, calls=fused
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(ds_hlo));
+  HloCostAnalysis analysis;
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_IS_OK(root->Accept(&analysis));
+  EXPECT_EQ(analysis.operand_bytes_accessed(*root, 0), 1024 * 256 * 2);
+  EXPECT_EQ(analysis.operand_bytes_accessed(*root, 1), 2);
+}
+
+TEST_F(FusionCostAnalysis, FusionPadNonSliceUserReadsFullInput) {
+  absl::string_view full_hlo = R"(
+HloModule pad_non_slice_user
+
+fused {
+  p0 = bf16[1024,256]{1,0} parameter(0)
+  c = bf16[] constant(0)
+  padded = bf16[1280,256]{1,0} pad(p0, c), padding=256_0x0_0
+  ROOT out = bf16[1280,256]{1,0} negate(padded)
+}
+
+ENTRY main {
+  p0 = bf16[1024,256]{1,0} parameter(0)
+  ROOT result = bf16[1280,256]{1,0} fusion(p0), kind=kLoop, calls=fused
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(full_hlo));
+  HloCostAnalysis analysis;
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_IS_OK(root->Accept(&analysis));
+  EXPECT_EQ(analysis.operand_bytes_accessed(*root, 0), 1024 * 256 * 2);
+}
+
 TEST_F(FusionCostAnalysis, LoopFusionTupleOutput) {
   Shape r2f32 = ShapeUtil::MakeShape(F32, {2, 2});
 
