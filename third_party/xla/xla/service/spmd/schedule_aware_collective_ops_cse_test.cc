@@ -19,8 +19,10 @@ limitations under the License.
 #include <memory>
 #include <utility>
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/status/status_macros.h"
+#include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -36,6 +38,8 @@ limitations under the License.
 namespace xla {
 namespace spmd {
 namespace {
+
+using ::absl_testing::IsOkAndHolds;
 
 class CollectiveOpsCseTest : public HloHardwareIndependentTestBase {
  public:
@@ -534,6 +538,216 @@ ENTRY entry {
   EXPECT_EQ(add->opcode(), HloOpcode::kAdd);
   EXPECT_EQ(add->operand(1)->opcode(), HloOpcode::kAllToAll);
   EXPECT_EQ(add->operand(1)->channel_id(), 0);
+}
+
+TEST_F(CollectiveOpsCseTest, SimpleCseDynamicUpdateSliceAllReduce) {
+  absl::string_view hlo_string = R"(
+HloModule module
+or_comp {
+  lhs = pred[] parameter(0)
+  rhs = pred[] parameter(1)
+  ROOT or = pred[] or(lhs, rhs)
+}
+// CHECK-LABEL: ENTRY %entry
+// CHECK: %[[DUS:.*]] = pred[6]{0} dynamic-update-slice(
+// CHECK: %[[AR1:.*]] = pred[6]{0} all-reduce(%[[DUS]]), channel_id=80,
+// CHECK-SAME: to_apply=%or_comp
+// CHECK: ROOT %tuple = (pred[6]{0}, pred[6]{0}) tuple(%[[AR1]], %[[AR1]])
+ENTRY entry {
+  zero = pred[] constant(false)
+  bcast = pred[6]{0} broadcast(zero), dimensions={}
+  update = pred[3]{0} parameter(0)
+  idx = s32[] parameter(1)
+  dus = pred[6]{0} dynamic-update-slice(bcast, update, idx)
+  ar1 = pred[6]{0} all-reduce(dus), replica_groups={{0,1}},
+    channel_id=80, use_global_device_ids=true, to_apply=or_comp
+  ar2 = pred[6]{0} all-reduce(dus), replica_groups={{0,1}},
+    channel_id=90, use_global_device_ids=true, to_apply=or_comp
+  ROOT tuple = (pred[6]{0}, pred[6]{0}) tuple(ar1, ar2)
+})";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  ScheduleAwareCollectiveOpsCSE pass(/*distance_threshold=*/100,
+                                     /*for_replicas=*/false);
+  EXPECT_THAT(pass.Run(module.get()), IsOkAndHolds(true));
+  EXPECT_THAT(RunFileCheck(module->ToString(), hlo_string), IsOkAndHolds(true));
+}
+
+TEST_F(CollectiveOpsCseTest,
+       NoCseDynamicUpdateSliceAllReduceDifferentToApplyComputations) {
+  absl::string_view hlo_string = R"(
+HloModule module
+or_comp_1 {
+  lhs = pred[] parameter(0)
+  rhs = pred[] parameter(1)
+  ROOT or = pred[] or(lhs, rhs)
+}
+or_comp_2 {
+  lhs = pred[] parameter(0)
+  rhs = pred[] parameter(1)
+  ROOT or = pred[] or(lhs, rhs)
+}
+ENTRY entry {
+  zero = pred[] constant(false)
+  bcast = pred[6]{0} broadcast(zero), dimensions={}
+  update = pred[3]{0} parameter(0)
+  idx = s32[] parameter(1)
+  dus = pred[6]{0} dynamic-update-slice(bcast, update, idx)
+  ar1 = pred[6]{0} all-reduce(dus), replica_groups={{0,1}},
+    channel_id=80, use_global_device_ids=true, to_apply=or_comp_1
+  ar2 = pred[6]{0} all-reduce(dus), replica_groups={{0,1}},
+    channel_id=90, use_global_device_ids=true, to_apply=or_comp_2
+  ROOT tuple = (pred[6]{0}, pred[6]{0}) tuple(ar1, ar2)
+})";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  ScheduleAwareCollectiveOpsCSE pass(/*distance_threshold=*/100,
+                                     /*for_replicas=*/false);
+  EXPECT_THAT(pass.Run(module.get()), IsOkAndHolds(false));
+}
+
+TEST_F(CollectiveOpsCseTest, NoCseAllReduceDifferentToApplyComputations) {
+  absl::string_view hlo_string = R"(
+HloModule module
+or_comp_1 {
+  lhs = pred[] parameter(0)
+  rhs = pred[] parameter(1)
+  ROOT or = pred[] or(lhs, rhs)
+}
+or_comp_2 {
+  lhs = pred[] parameter(0)
+  rhs = pred[] parameter(1)
+  ROOT or = pred[] or(lhs, rhs)
+}
+ENTRY entry {
+  param0 = pred[6]{0} parameter(0)
+  ar1 = pred[6]{0} all-reduce(param0), replica_groups={{0,1}},
+    channel_id=80, use_global_device_ids=true, to_apply=or_comp_1
+  ar2 = pred[6]{0} all-reduce(param0), replica_groups={{0,1}},
+    channel_id=90, use_global_device_ids=true, to_apply=or_comp_2
+  ROOT tuple = (pred[6]{0}, pred[6]{0}) tuple(ar1, ar2)
+})";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  ScheduleAwareCollectiveOpsCSE pass(/*distance_threshold=*/100,
+                                     /*for_replicas=*/false);
+  EXPECT_THAT(pass.Run(module.get()), IsOkAndHolds(false));
+}
+
+TEST_F(CollectiveOpsCseTest, NoCseAllReduceDifferentReductionOps) {
+  absl::string_view hlo_string = R"(
+HloModule module
+or_comp {
+  lhs = pred[] parameter(0)
+  rhs = pred[] parameter(1)
+  ROOT or = pred[] or(lhs, rhs)
+}
+and_comp {
+  lhs = pred[] parameter(0)
+  rhs = pred[] parameter(1)
+  ROOT and = pred[] and(lhs, rhs)
+}
+ENTRY entry {
+  param0 = pred[6]{0} parameter(0)
+  ar1 = pred[6]{0} all-reduce(param0), replica_groups={{0,1}},
+    channel_id=80, use_global_device_ids=true, to_apply=or_comp
+  ar2 = pred[6]{0} all-reduce(param0), replica_groups={{0,1}},
+    channel_id=90, use_global_device_ids=true, to_apply=and_comp
+  ROOT tuple = (pred[6]{0}, pred[6]{0}) tuple(ar1, ar2)
+})";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  ScheduleAwareCollectiveOpsCSE pass(/*distance_threshold=*/100,
+                                     /*for_replicas=*/false);
+  // TODO(b/567069441): Currently passes because general array-shaped
+  // all-reduce ops are skipped; remove once ScheduleAwareCollectiveOpsCSE
+  // handles them and exercises `to_apply` inequality here.
+  EXPECT_THAT(pass.Run(module.get()), IsOkAndHolds(false));
+}
+
+TEST_F(CollectiveOpsCseTest, DistantAllReduceRespectsDistanceThreshold) {
+  absl::string_view hlo_string = R"(
+HloModule module
+add_comp {
+  lhs = s32[] parameter(0)
+  rhs = s32[] parameter(1)
+  ROOT add = s32[] add(lhs, rhs)
+}
+ENTRY entry {
+  param0 = s32[2,8]{1,0} parameter(0)
+  ar0 = s32[2,8]{1,0} all-reduce(param0), replica_groups={{0,1}},
+    channel_id=1, use_global_device_ids=true, to_apply=add_comp
+  chain0 = s32[2,8]{1,0} negate(ar0)
+  chain1 = s32[2,8]{1,0} negate(chain0)
+  chain2 = s32[2,8]{1,0} negate(chain1)
+  chain3 = s32[2,8]{1,0} negate(chain2)
+  chain4 = s32[2,8]{1,0} negate(chain3)
+  chain5 = s32[2,8]{1,0} negate(chain4)
+  ar1 = s32[2,8]{1,0} all-reduce(param0), replica_groups={{0,1}},
+    channel_id=2, use_global_device_ids=true, to_apply=add_comp
+  ROOT add = s32[2,8]{1,0} add(chain5, ar1)
+})";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  ScheduleAwareCollectiveOpsCSE pass(/*distance_threshold=*/1,
+                                     /*for_replicas=*/false);
+  // TODO(b/567069441): Currently passes because general array-shaped
+  // all-reduce ops are skipped; remove once ScheduleAwareCollectiveOpsCSE
+  // handles them and enforces `distance_threshold` here.
+  EXPECT_THAT(pass.Run(module.get()), IsOkAndHolds(false));
+}
+
+TEST_F(CollectiveOpsCseTest, NoCseWithControlDependencies) {
+  absl::string_view hlo_string = R"(
+HloModule module
+add_comp {
+  lhs = s32[] parameter(0)
+  rhs = s32[] parameter(1)
+  ROOT add = s32[] add(lhs, rhs)
+}
+ENTRY entry {
+  param0 = s32[2,8]{1,0} parameter(0)
+  param1 = s32[2,8]{1,0} parameter(1)
+  ar0 = s32[2,8]{1,0} all-reduce(param0), replica_groups={{0,1}},
+    channel_id=1, use_global_device_ids=true, to_apply=add_comp
+  ar1 = s32[2,8]{1,0} all-reduce(param1), replica_groups={{0,1}},
+    channel_id=2, use_global_device_ids=true, to_apply=add_comp,
+    control-predecessors={ar0}
+  ar2 = s32[2,8]{1,0} all-reduce(param0), replica_groups={{0,1}},
+    channel_id=3, use_global_device_ids=true, to_apply=add_comp,
+    control-predecessors={ar1}
+  ROOT tuple = (s32[2,8]{1,0}, s32[2,8]{1,0}, s32[2,8]{1,0}) tuple(ar0, ar1, ar2)
+})";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  ScheduleAwareCollectiveOpsCSE pass(/*distance_threshold=*/100,
+                                     /*for_replicas=*/false);
+  // TODO(b/567069441): Currently passes because general array-shaped
+  // all-reduce ops are skipped; remove once ScheduleAwareCollectiveOpsCSE
+  // handles them and guards against control dependencies here.
+  EXPECT_THAT(pass.Run(module.get()), IsOkAndHolds(false));
+}
+
+TEST_F(CollectiveOpsCseTest, CseAllGatherWithControlDependencies) {
+  absl::string_view hlo_string = R"(
+HloModule module
+// CHECK-LABEL: ENTRY %entry
+// CHECK: %[[AG0:.*]] = s32[2,8]{1,0} all-gather(%param0), channel_id=1,
+// CHECK: %[[AG1:.*]] = s32[2,8]{1,0} all-gather(%param1), channel_id=2,
+// CHECK-SAME: control-predecessors={%[[AG0]]}
+// CHECK: ROOT %tuple = (s32[2,8]{1,0}, s32[2,8]{1,0}, s32[2,8]{1,0}) tuple(%[[AG0]], %[[AG1]], %[[AG0]])
+ENTRY entry {
+  param0 = s32[1,8]{1,0} parameter(0)
+  param1 = s32[1,8]{1,0} parameter(1)
+  ag0 = s32[2,8]{1,0} all-gather(param0), replica_groups={{0,1}},
+    dimensions={0}, channel_id=1, use_global_device_ids=true
+  ag1 = s32[2,8]{1,0} all-gather(param1), replica_groups={{0,1}},
+    dimensions={0}, channel_id=2, use_global_device_ids=true,
+    control-predecessors={ag0}
+  ag2 = s32[2,8]{1,0} all-gather(param0), replica_groups={{0,1}},
+    dimensions={0}, channel_id=3, use_global_device_ids=true,
+    control-predecessors={ag1}
+  ROOT tuple = (s32[2,8]{1,0}, s32[2,8]{1,0}, s32[2,8]{1,0}) tuple(ag0, ag1, ag2)
+})";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
+  ScheduleAwareCollectiveOpsCSE pass(/*distance_threshold=*/100,
+                                     /*for_replicas=*/false);
+  EXPECT_THAT(pass.Run(module.get()), IsOkAndHolds(true));
+  EXPECT_THAT(RunFileCheck(module->ToString(), hlo_string), IsOkAndHolds(true));
 }
 
 }  // namespace
