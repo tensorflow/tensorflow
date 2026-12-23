@@ -41,7 +41,6 @@ py_library(
     type_checking = False,
     deps = [
         "@pypi//google_pasta",
-        "@six_archive//:six",  # buildcleaner: keep
     ],
 )
 
@@ -66,7 +65,6 @@ py_binary(
     type_checking = False,
     deps = [
         ":tf_upgrade_lib",
-        "@six_archive//:six",
     ],
 )
 
@@ -196,7 +194,6 @@ py_test(
         ":ast_edits",
         ":tf_upgrade_v2_lib",
         # copybara:uncomment "//third_party/py/google/protobuf:use_fast_cpp_protos",
-        "@six_archive//:six",
         # copybara:uncomment "//third_party/py/tensorflow:tensorflow_compat_v1_estimator",
         # copybara:uncomment "//third_party/py/tensorflow:tensorflow_compat_v2_estimator",
         "//tensorflow:tensorflow_py",
