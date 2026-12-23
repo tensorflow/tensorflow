@@ -88,9 +88,10 @@ std::string GroupsJson(int64_t w, absl::string_view mode) {
 
 // Fills %1$s with the @all_to_all target name and %2$s with a config for one
 // group of GPUs 0..w-1. Example: PeerHlo(kHlo, 2) for an exchange on 2 GPUs.
-std::string PeerHlo(const absl::FormatSpec<std::string, std::string>& hlo,
-                    int64_t w) {
-  return absl::StrFormat(hlo, std::string(kXTileAllToAllCustomCallTarget),
+std::string PeerHlo(absl::string_view hlo, int64_t w) {
+  auto fmt = absl::ParsedFormat<'s', 's'>::New(hlo);
+  CHECK(fmt != nullptr) << hlo;
+  return absl::StrFormat(*fmt, std::string(kXTileAllToAllCustomCallTarget),
                          GroupsJson(w, "CROSS_REPLICA"));
 }
 
@@ -278,6 +279,9 @@ TEST_F(PhasedKernelPlanTest, BuildsGraphForDiamondAndTwoStageChain) {
   ASSERT_EQ(graph.exchanges.size(), 2);
   EXPECT_EQ(graph.exchanges[0]->name(), "x0");
   EXPECT_EQ(graph.exchanges[1]->name(), "x1");
+  EXPECT_EQ(graph.exchange_index.size(), 2);
+  EXPECT_EQ(graph.exchange_index.at(graph.exchanges[0]), 0);
+  EXPECT_EQ(graph.exchange_index.at(graph.exchanges[1]), 1);
   EXPECT_EQ(graph.groups.group_mode(), COLLECTIVE_OP_GROUP_MODE_CROSS_REPLICA);
   ASSERT_EQ(graph.groups.device_list().replica_groups_size(), 1);
   EXPECT_THAT(graph.groups.device_list().replica_groups(0).replica_ids(),
@@ -2352,6 +2356,377 @@ TEST_F(PhasedKernelPlanTest, ComputePhaseTilesPerStep) {
                 .tiles_per_step(),
             2);
 }
+
+constexpr absl::string_view kConsecutiveParamsHlo = R"(
+  ENTRY f {
+    p0 = f32[2,8] parameter(0)
+    p1 = f32[2,8] parameter(1)
+    ld0 = f32[2,8] custom-call(p0), custom_call_target="%1$s", backend_config=%2$s
+    ld1 = f32[2,8] custom-call(p1), custom_call_target="%1$s", backend_config=%2$s
+    ROOT t = (f32[2,8], f32[2,8]) tuple(ld0, ld1)
+  })";
+
+constexpr absl::string_view kNonConsecutiveParamsHlo = R"(
+  ENTRY f {
+    p0 = f32[2,8] parameter(0)
+    p1 = f32[2,8] parameter(1)
+    p2 = f32[2,8] parameter(2)
+    ld0 = f32[2,8] custom-call(p0), custom_call_target="%1$s", backend_config=%2$s
+    ld1 = f32[2,8] custom-call(p2), custom_call_target="%1$s", backend_config=%2$s
+    ROOT t = (f32[2,8], f32[2,8], f32[2,8]) tuple(ld0, ld1, p1)
+  })";
+
+constexpr absl::string_view kParamVsNonParamHlo = R"(
+  ENTRY f {
+    p0 = f32[2,8] parameter(0)
+    p1 = f32[2,8] parameter(1)
+    n1 = f32[2,8] negate(p1)
+    ld0 = f32[2,8] custom-call(p0), custom_call_target="%1$s", backend_config=%2$s
+    ld1 = f32[2,8] custom-call(n1), custom_call_target="%1$s", backend_config=%2$s
+    ROOT t = (f32[2,8], f32[2,8]) tuple(ld0, ld1)
+  })";
+
+constexpr absl::string_view kSharedParamHlo = R"(
+  ENTRY f {
+    p0 = f32[2,8] parameter(0)
+    n0 = f32[2,8] negate(p0)
+    ld0 = f32[2,8] custom-call(n0), custom_call_target="%1$s", backend_config=%2$s
+    ld1 = f32[2,8] custom-call(n0), custom_call_target="%1$s", backend_config=%2$s
+    ROOT t = (f32[2,8], f32[2,8]) tuple(ld0, ld1)
+  })";
+
+constexpr absl::string_view kOutputIndexGapHlo = R"(
+  ENTRY f {
+    p0 = f32[2,8] parameter(0)
+    ld0 = f32[2,8] custom-call(p0), custom_call_target="%1$s", backend_config=%2$s
+    ld1 = f32[2,8] custom-call(p0), custom_call_target="%1$s", backend_config=%2$s
+    out0 = f32[16] bitcast(ld0)
+    mid = f32[16] negate(out0)
+    out1 = f32[16] bitcast(ld1)
+    ROOT t = (f32[16], f32[16], f32[16]) tuple(out0, mid, out1)
+  })";
+
+constexpr absl::string_view kSharedConstantHlo = R"(
+  ENTRY f {
+    c0 = f32[] constant(0)
+    b = f32[2,8] broadcast(c0), dimensions={}
+    ld0 = f32[2,8] custom-call(b), custom_call_target="%1$s", backend_config=%2$s
+    ld1 = f32[2,8] custom-call(b), custom_call_target="%1$s", backend_config=%2$s
+    ROOT t = (f32[2,8], f32[2,8]) tuple(ld0, ld1)
+  })";
+
+constexpr absl::string_view kSharedSideEffectOpHlo = R"(
+  ENTRY f {
+    c0 = f32[] constant(0)
+    c1 = f32[] constant(1)
+    r = f32[2,8] rng(c0, c1), distribution=rng_uniform
+    ld0 = f32[2,8] custom-call(r), custom_call_target="%1$s", backend_config=%2$s
+    ld1 = f32[2,8] custom-call(r), custom_call_target="%1$s", backend_config=%2$s
+    ROOT t = (f32[2,8], f32[2,8]) tuple(ld0, ld1)
+  })";
+
+constexpr absl::string_view kPureNonAllToAllCustomCallHlo = R"(
+  ENTRY f {
+    p0 = f32[2,8] parameter(0)
+    p1 = f32[2,8] parameter(1)
+    cc0 = f32[2,8] custom-call(p0), custom_call_target="pure_op"
+    cc1 = f32[2,8] custom-call(p1), custom_call_target="pure_op"
+    ld0 = f32[2,8] custom-call(cc0), custom_call_target="%1$s", backend_config=%2$s
+    ld1 = f32[2,8] custom-call(cc1), custom_call_target="%1$s", backend_config=%2$s
+    ROOT t = (f32[2,8], f32[2,8]) tuple(ld0, ld1)
+  })";
+
+constexpr absl::string_view kConsistentParamMappingHlo = R"(
+  ENTRY f {
+    p0 = f32[2,8] parameter(0)
+    p1 = f32[2,8] parameter(1)
+    a0 = f32[2,8] add(p0, p0)
+    a1 = f32[2,8] add(p1, p1)
+    ld0 = f32[2,8] custom-call(a0), custom_call_target="%1$s", backend_config=%2$s
+    ld1 = f32[2,8] custom-call(a1), custom_call_target="%1$s", backend_config=%2$s
+    ROOT t = (f32[2,8], f32[2,8]) tuple(ld0, ld1)
+  })";
+
+constexpr absl::string_view kOverlappingParamsHlo = R"(
+  ENTRY f {
+    p0 = f32[2,8] parameter(0)
+    p1 = f32[2,8] parameter(1)
+    p2 = f32[2,8] parameter(2)
+    a0 = f32[2,8] add(p0, p1)
+    a1 = f32[2,8] add(p1, p2)
+    ld0 = f32[2,8] custom-call(a0), custom_call_target="%1$s", backend_config=%2$s
+    ld1 = f32[2,8] custom-call(a1), custom_call_target="%1$s", backend_config=%2$s
+    ROOT t = (f32[2,8], f32[2,8]) tuple(ld0, ld1)
+  })";
+
+constexpr absl::string_view kInconsistentParamMappingHlo = R"(
+  ENTRY f {
+    p0 = f32[2,8] parameter(0)
+    p1 = f32[2,8] parameter(1)
+    p2 = f32[2,8] parameter(2)
+    a0 = f32[2,8] add(p0, p0)
+    a1 = f32[2,8] add(p1, p2)
+    ld0 = f32[2,8] custom-call(a0), custom_call_target="%1$s", backend_config=%2$s
+    ld1 = f32[2,8] custom-call(a1), custom_call_target="%1$s", backend_config=%2$s
+    ROOT t = (f32[2,8], f32[2,8]) tuple(ld0, ld1)
+  })";
+
+constexpr absl::string_view kReduceComputationsHlo = R"(
+  add0 { a = f32[] parameter(0) b = f32[] parameter(1) ROOT s = f32[] add(a, b) }
+  add1 { a = f32[] parameter(0) b = f32[] parameter(1) ROOT s = f32[] add(a, b) }
+  mul0 { a = f32[] parameter(0) b = f32[] parameter(1) ROOT m = f32[] multiply(a, b) }
+  ENTRY f {
+    p0 = f32[2,8,4] parameter(0)
+    p1 = f32[2,8,4] parameter(1)
+    p2 = f32[2,8,4] parameter(2)
+    z = f32[] constant(0)
+    r0 = f32[2,8] reduce(p0, z), dimensions={2}, to_apply=add0
+    r1 = f32[2,8] reduce(p1, z), dimensions={2}, to_apply=add1
+    r2 = f32[2,8] reduce(p2, z), dimensions={2}, to_apply=mul0
+    ld0 = f32[2,8] custom-call(r0), custom_call_target="%1$s", backend_config=%2$s
+    ld1 = f32[2,8] custom-call(r1), custom_call_target="%1$s", backend_config=%2$s
+    ld2 = f32[2,8] custom-call(r2), custom_call_target="%1$s", backend_config=%2$s
+    ROOT t = (f32[2,8], f32[2,8], f32[2,8]) tuple(ld0, ld1, ld2)
+  })";
+
+constexpr absl::string_view kDifferentParamShapesHlo = R"(
+  ENTRY f {
+    p0 = f32[2,4,2] parameter(0)
+    p1 = f32[2,2,4] parameter(1)
+    b0 = f32[2,8] bitcast(p0)
+    b1 = f32[2,8] bitcast(p1)
+    ld0 = f32[2,8] custom-call(b0), custom_call_target="%1$s", backend_config=%2$s
+    ld1 = f32[2,8] custom-call(b1), custom_call_target="%1$s", backend_config=%2$s
+    ROOT t = (f32[2,8], f32[2,8]) tuple(ld0, ld1)
+  })";
+
+constexpr absl::string_view kOutputIsAllToAllHlo = R"(
+  ENTRY f {
+    p0 = f32[2,8] parameter(0)
+    ld0 = f32[2,8] custom-call(p0), custom_call_target="%1$s", backend_config=%2$s
+    ld1 = f32[2,8] custom-call(p0), custom_call_target="%1$s", backend_config=%2$s
+    ROOT t = (f32[2,8], f32[2,8]) tuple(ld0, ld1)
+  })";
+
+constexpr absl::string_view kSameExchangeIndexHlo = R"(
+  ENTRY f {
+    p0 = f32[2,8] parameter(0)
+    ld0 = f32[2,8] custom-call(p0), custom_call_target="%1$s", backend_config=%2$s
+    out0 = f32[16] bitcast(ld0)
+    out1 = f32[16] bitcast(ld0)
+    ROOT t = (f32[16], f32[16]) tuple(out0, out1)
+  })";
+
+constexpr absl::string_view kNonAllToAllCustomCallHlo = R"(
+  ENTRY f {
+    p0 = f32[2,8] parameter(0)
+    ld0 = f32[2,8] custom-call(p0), custom_call_target="%1$s", backend_config=%2$s
+    cc = f32[2,8] custom-call(ld0), custom_call_target="other"
+    out0 = f32[16] bitcast(ld0)
+    out1 = f32[16] bitcast(cc)
+    ROOT t = (f32[16], f32[16]) tuple(out0, out1)
+  })";
+
+constexpr absl::string_view kDifferentExchangeShapesHlo = R"(
+  ENTRY f {
+    p0 = f32[2,8] parameter(0)
+    p1 = f32[2,4,2] parameter(1)
+    ld0 = f32[2,8] custom-call(p0), custom_call_target="%1$s", backend_config=%2$s
+    ld1 = f32[2,4,2] custom-call(p1), custom_call_target="%1$s", backend_config=%2$s
+    out0 = f32[16] bitcast(ld0)
+    out1 = f32[16] bitcast(ld1)
+    ROOT t = (f32[16], f32[16]) tuple(out0, out1)
+  })";
+
+constexpr absl::string_view kChainedExchangesInterleaveHlo = R"(
+  ENTRY f {
+    p0 = f32[2,8] parameter(0)
+    p1 = f32[2,8] parameter(1)
+    ld0 = f32[2,8] custom-call(p0), custom_call_target="%1$s", backend_config=%2$s
+    ld1 = f32[2,8] custom-call(p1), custom_call_target="%1$s", backend_config=%2$s
+    x0 = f32[2,8] custom-call(ld0), custom_call_target="%1$s", backend_config=%2$s
+    x1 = f32[2,8] custom-call(ld1), custom_call_target="%1$s", backend_config=%2$s
+    out0 = f32[16] bitcast(x0)
+    out1 = f32[16] bitcast(x1)
+    ROOT t = (f32[16], f32[16]) tuple(out0, out1)
+  })";
+
+constexpr absl::string_view kChainedSendStopsAtReceivedDataHlo = R"(
+  ENTRY f {
+    p0 = f32[2,8] parameter(0)
+    ld0 = f32[2,8] custom-call(p0), custom_call_target="%1$s", backend_config=%2$s
+    ld1 = f32[2,8] custom-call(p0), custom_call_target="%1$s", backend_config=%2$s
+    x0 = f32[2,8] custom-call(ld0), custom_call_target="%1$s", backend_config=%2$s
+    x1 = f32[2,8] custom-call(ld1), custom_call_target="%1$s", backend_config=%2$s
+    ROOT t = (f32[2,8], f32[2,8], f32[2,8], f32[2,8]) tuple(ld0, ld1, x0, x1)
+  })";
+
+constexpr absl::string_view kStageChainHlo = R"(
+  ENTRY f {
+    p0 = f32[2,8] parameter(0)
+    ld0 = f32[2,8] custom-call(p0), custom_call_target="%1$s", backend_config=%2$s
+    x0 = f32[2,8] custom-call(ld0), custom_call_target="%1$s", backend_config=%2$s
+    x1 = f32[2,8] custom-call(x0), custom_call_target="%1$s", backend_config=%2$s
+    ROOT t = (f32[2,8], f32[2,8]) tuple(ld0, x1)
+  })";
+
+absl::StatusOr<int32_t> FindNode(const PeerOpGraph& g, absl::string_view name,
+                                 bool sends) {
+  auto it = absl::c_find_if(g.nodes, [&](const PeerOpNode& n) {
+    return n.root->name() == name && n.sends() == sends;
+  });
+  if (it == g.nodes.end()) {
+    return absl::NotFoundError(absl::StrCat("node not found: ", name));
+  }
+  return static_cast<int32_t>(it - g.nodes.begin());
+}
+
+// Whether the first and second node send or write a fusion output.
+enum class NodeKind { kBothSend, kBothWriteOutput, kOutputThenSend };
+
+// The two nodes passed to AreConsecutiveOpsMergeable, found by the name of
+// the instruction each node writes.
+// Example: first = "ld0", second = "ld1", kind = kBothSend picks the nodes
+// that send ld0 and ld1.
+struct MergeCase {
+  std::string name;
+  absl::string_view hlo;
+  std::string first;
+  std::string second;
+  NodeKind kind;
+  bool mergeable;
+};
+
+class ConsecutiveOpsMergeableTest
+    : public PhasedKernelPlanTest,
+      public testing::WithParamInterface<MergeCase> {};
+
+TEST_P(ConsecutiveOpsMergeableTest, ChecksMergeability) {
+  const MergeCase& tc = GetParam();
+  ASSERT_OK_AND_ASSIGN(const HloFusionInstruction* f,
+                       ParseFusionBody(PeerHlo(tc.hlo, 2)));
+  ASSERT_OK_AND_ASSIGN(PeerOpGraph g, BuildPeerOpGraph(*f));
+  const bool first_sends = tc.kind == NodeKind::kBothSend;
+  const bool second_sends = tc.kind != NodeKind::kBothWriteOutput;
+  ASSERT_OK_AND_ASSIGN(int32_t first_id, FindNode(g, tc.first, first_sends));
+  ASSERT_OK_AND_ASSIGN(int32_t second_id, FindNode(g, tc.second, second_sends));
+  EXPECT_EQ(
+      AreConsecutiveOpsMergeable(g, g.nodes[first_id], g.nodes[second_id]),
+      tc.mergeable);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    ConsecutiveOpsMergeableTests, ConsecutiveOpsMergeableTest,
+    testing::ValuesIn<MergeCase>({
+        {"ConsecutiveParams", kConsecutiveParamsHlo, "ld0", "ld1",
+         NodeKind::kBothSend, true},
+        {"NonConsecutiveParams", kNonConsecutiveParamsHlo, "ld0", "ld1",
+         NodeKind::kBothSend, false},
+        {"ParamVsNonParam", kParamVsNonParamHlo, "ld0", "ld1",
+         NodeKind::kBothSend, false},
+        {"SharedParam", kSharedParamHlo, "ld0", "ld1", NodeKind::kBothSend,
+         false},
+        {"OutputIndexGap", kOutputIndexGapHlo, "out0", "out1",
+         NodeKind::kBothWriteOutput, false},
+        {"SharedConstant", kSharedConstantHlo, "ld0", "ld1",
+         NodeKind::kBothSend, true},
+        {"SharedSideEffectOp", kSharedSideEffectOpHlo, "ld0", "ld1",
+         NodeKind::kBothSend, false},
+        {"PureNonAllToAllCustomCall", kPureNonAllToAllCustomCallHlo, "ld0",
+         "ld1", NodeKind::kBothSend, true},
+        {"ConsistentParamMapping", kConsistentParamMappingHlo, "ld0", "ld1",
+         NodeKind::kBothSend, true},
+        {"OverlappingParams", kOverlappingParamsHlo, "ld0", "ld1",
+         NodeKind::kBothSend, true},
+        {"InconsistentParamMapping", kInconsistentParamMappingHlo, "ld0", "ld1",
+         NodeKind::kBothSend, false},
+        {"IdenticalReduceComputations", kReduceComputationsHlo, "ld0", "ld1",
+         NodeKind::kBothSend, true},
+        {"DifferentReduceComputations", kReduceComputationsHlo, "ld1", "ld2",
+         NodeKind::kBothSend, false},
+        {"DifferentParamShapes", kDifferentParamShapesHlo, "ld0", "ld1",
+         NodeKind::kBothSend, false},
+        {"OutputIsAllToAll", kOutputIsAllToAllHlo, "ld0", "ld1",
+         NodeKind::kBothWriteOutput, true},
+        {"SameExchangeIndex", kSameExchangeIndexHlo, "out0", "out1",
+         NodeKind::kBothWriteOutput, false},
+        {"NonAllToAllCustomCall", kNonAllToAllCustomCallHlo, "out0", "out1",
+         NodeKind::kBothWriteOutput, false},
+        {"DifferentExchangeShapes", kDifferentExchangeShapesHlo, "out0", "out1",
+         NodeKind::kBothWriteOutput, false},
+        {"ChainedExchangesInterleave", kChainedExchangesInterleaveHlo, "ld0",
+         "ld1", NodeKind::kBothSend, false},
+        {"ChainedSendStopsAtReceivedData", kChainedSendStopsAtReceivedDataHlo,
+         "x0", "x1", NodeKind::kBothSend, true},
+        {"DifferentStages", kStageChainHlo, "x0", "x1", NodeKind::kBothSend,
+         false},
+        {"OutputVsSendSameStage", kStageChainHlo, "ld0", "x0",
+         NodeKind::kOutputThenSend, false},
+    }),
+    [](const auto& info) { return info.param.name; });
+
+constexpr absl::string_view kSoleReaderHlo = R"(
+  ENTRY f {
+    p0 = f32[2,8] parameter(0)
+    ld0 = f32[2,8] custom-call(p0), custom_call_target="%1$s", backend_config=%2$s
+    ROOT out0 = f32[16] bitcast(ld0)
+  })";
+
+constexpr absl::string_view kReaderWithSecondExchangeHlo = R"(
+  ENTRY f {
+    p0 = f32[2,8] parameter(0)
+    p1 = f32[2,8] parameter(1)
+    ld0 = f32[2,8] custom-call(p0), custom_call_target="%1$s", backend_config=%2$s
+    ld1 = f32[2,8] custom-call(p1), custom_call_target="%1$s", backend_config=%2$s
+    ROOT out0 = f32[2,8] add(ld0, ld1)
+  })";
+
+constexpr absl::string_view kTwoReadersHlo = R"(
+  ENTRY f {
+    p0 = f32[2,8] parameter(0)
+    ld0 = f32[2,8] custom-call(p0), custom_call_target="%1$s", backend_config=%2$s
+    out0 = f32[2,8] negate(ld0)
+    out1 = f32[2,8] abs(ld0)
+    ROOT t = (f32[2,8], f32[2,8]) tuple(out0, out1)
+  })";
+
+// Picks the node passed to OnlyReader by instruction name and whether it sends.
+struct OnlyReaderCase {
+  std::string name;
+  absl::string_view hlo;
+  std::string node;
+  bool node_sends;
+  std::optional<std::string> expected_reader;
+};
+
+class OnlyReaderTest : public PhasedKernelPlanTest,
+                       public testing::WithParamInterface<OnlyReaderCase> {};
+
+TEST_P(OnlyReaderTest, FindsSoleReader) {
+  const OnlyReaderCase& tc = GetParam();
+  ASSERT_OK_AND_ASSIGN(const HloFusionInstruction* f,
+                       ParseFusionBody(PeerHlo(tc.hlo, 2)));
+  ASSERT_OK_AND_ASSIGN(PeerOpGraph g, BuildPeerOpGraph(*f));
+  ASSERT_OK_AND_ASSIGN(int32_t node_id, FindNode(g, tc.node, tc.node_sends));
+  if (tc.expected_reader.has_value()) {
+    ASSERT_OK_AND_ASSIGN(int32_t expected_id,
+                         FindNode(g, *tc.expected_reader, /*sends=*/false));
+    EXPECT_EQ(OnlyReader(g, node_id), expected_id);
+  } else {
+    EXPECT_EQ(OnlyReader(g, node_id), std::nullopt);
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    OnlyReaderTests, OnlyReaderTest,
+    testing::ValuesIn<OnlyReaderCase>({
+        {"OutputNodeHasNoReader", kSoleReaderHlo, "out0", false, std::nullopt},
+        {"SoleReaderFound", kSoleReaderHlo, "ld0", true, "out0"},
+        {"ReaderWithSecondExchangeReturnsNullopt", kReaderWithSecondExchangeHlo,
+         "ld0", true, std::nullopt},
+        {"TwoReadersReturnsNullopt", kTwoReadersHlo, "ld0", true, std::nullopt},
+    }),
+    [](const auto& info) { return info.param.name; });
 
 }  // namespace
 }  // namespace xla::xtile

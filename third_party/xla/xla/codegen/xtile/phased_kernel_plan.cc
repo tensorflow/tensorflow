@@ -148,6 +148,7 @@ absl::Status AddSendNode(
   graph.groups = std::move(config);
   graph.world_size = static_cast<int32_t>(w);
   sender_of[op] = static_cast<int32_t>(graph.nodes.size());
+  graph.exchange_index[op] = static_cast<int64_t>(graph.exchanges.size());
   graph.exchanges.push_back(op);
   graph.nodes.push_back({.root = op});
   return absl::OkStatus();
@@ -447,6 +448,92 @@ void CountNodeTiles(const Shape& shape, int32_t world_size,
 }
 
 }  // namespace
+
+bool AreConsecutiveOpsMergeable(const PeerOpGraph& graph, const PeerOpNode& a,
+                                const PeerOpNode& b) {
+  if (a.stage != b.stage || a.sends() != b.sends() ||
+      (!a.sends() && *b.output_index != *a.output_index + 1)) {
+    return false;
+  }
+  llvm::DenseMap<const HloInstruction*, const HloInstruction*> a_to_b;
+  auto matches = [&](auto&& self, const HloInstruction* in_a,
+                     const HloInstruction* in_b) -> bool {
+    // Record the pair before checking operands. If any operand check fails, the
+    // whole function returns false, so a pair recorded here is never used after
+    // a failure.
+    auto [it, inserted] = a_to_b.try_emplace(in_a, in_b);
+    if (!inserted) {
+      return it->second == in_b;
+    }
+    if (in_a->opcode() == HloOpcode::kParameter) {
+      return in_b->opcode() == HloOpcode::kParameter &&
+             ShapeUtil::Equal(in_a->shape(), in_b->shape()) &&
+             in_b->parameter_number() == in_a->parameter_number() + 1;
+    }
+    if (IsXTileAllToAll(in_a)) {
+      if (!IsXTileAllToAll(in_b)) {
+        return false;
+      }
+      auto it_a = graph.exchange_index.find(in_a);
+      auto it_b = graph.exchange_index.find(in_b);
+      CHECK(it_a != graph.exchange_index.end() &&
+            it_b != graph.exchange_index.end())
+          << "every @all_to_all in the graph must have an exchange index";
+      if (!ShapeUtil::Equal(in_a->shape(), in_b->shape()) ||
+          it_b->second != it_a->second + 1) {
+        return false;
+      }
+      // If this @all_to_all is what the node sends, also compare the data being
+      // sent. Otherwise the node only reads the received result, which another
+      // node produced, so stop here.
+      if (a.sends() && in_a == a.root) {
+        return self(self, in_a->operand(0), in_b->operand(0));
+      }
+      return true;
+    }
+    // Reject any op with side effects, such as rng. If a and b shared one, the
+    // loop would run it once per iteration and get a new value each time.
+    // Checking only a is enough: if only b has side effects, the ops differ and
+    // Identical below returns false.
+    if (in_a->HasSideEffect()) {
+      return false;
+    }
+    // Identical returns true right away when both sides are the same op, and
+    // skips the operand check. Check the operands here so a shared op that
+    // reads a parameter is still rejected.
+    if (in_a == in_b) {
+      return absl::c_all_of(in_a->operands(), [&](const HloInstruction* op) {
+        return self(self, op, op);
+      });
+    }
+    return in_a->Identical(
+        *in_b,
+        [&](const HloInstruction* op_a, const HloInstruction* op_b) {
+          return self(self, op_a, op_b);
+        },
+        [](const HloComputation* lhs, const HloComputation* rhs) {
+          return lhs->Equal(*rhs, /*is_layout_sensitive=*/true);
+        });
+  };
+  return matches(matches, a.root, b.root);
+}
+
+std::optional<int32_t> OnlyReader(const PeerOpGraph& graph, int32_t send) {
+  std::optional<int32_t> reader;
+  for (const PeerOpEdge& edge : graph.edges) {
+    if (edge.from != send) {
+      continue;
+    }
+    if (reader.has_value()) {
+      return std::nullopt;
+    }
+    reader = edge.to;
+  }
+  if (!reader.has_value() || graph.incoming_edges[*reader].size() != 1) {
+    return std::nullopt;
+  }
+  return reader;
+}
 
 absl::StatusOr<PeerOpGraph> BuildPeerOpGraph(
     const HloFusionInstruction& fusion) {

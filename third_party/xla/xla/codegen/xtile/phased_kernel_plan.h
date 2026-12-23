@@ -26,6 +26,7 @@ limitations under the License.
 #include "absl/base/nullability.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
 #include "mlir/IR/MLIRContext.h"
 #include "xla/codegen/xtile/ir/xtile_attrs.h"
@@ -302,6 +303,8 @@ struct PeerOpEdge {
 //  - output_node_ids[i]: index into `nodes` of the node writing fusion
 //    output `i`.
 //  - exchanges: every @all_to_all op, in post-order.
+//  - exchange_index: position of each @all_to_all in `exchanges`. In Example
+//    2 above, `exchange_index[x1] = 0` and `exchange_index[x2] = 1`.
 //  - world_size: the number of GPUs that exchange data, which is dim 0 of every
 //    @all_to_all.
 //  - groups: replica groups and group mode shared by every @all_to_all in the
@@ -315,6 +318,7 @@ struct PeerOpGraph {
   std::vector<llvm::SmallVector<size_t, 2>> incoming_edges;
   std::vector<int32_t> output_node_ids;
   std::vector<const HloInstruction*> exchanges;
+  llvm::DenseMap<const HloInstruction*, int64_t> exchange_index;
   AllToAllConfig groups;
 };
 
@@ -629,6 +633,44 @@ struct ComputeStep {
 absl::StatusOr<std::vector<ComputeStep>> SchedulePhases(
     const PeerOpGraph& graph, const PeerOpTiling& tiling,
     int64_t max_num_blocks);
+
+// Returns true if node `b` can share node `a`'s code in one loop.
+//
+// When several nodes do the same work on different data, the planner emits
+// the code once and runs it in a loop: iteration 0 does a's work, iteration 1
+// does b's work. Iteration 1 finds its data by adding 1 to every index that a
+// uses: parameter number, output number, and @all_to_all position in
+// `graph.exchange_index`. So b's indices must each be exactly a's index plus 1.
+//
+// Example:
+//
+//   a: out0 = bitcast(x0)             a reads @all_to_all 0
+//   b: out1 = bitcast(x1)  -> true    b reads @all_to_all 1, one past a's 0
+//   b: out1 = bitcast(x2)  -> false   b reads @all_to_all 2, not 1
+//
+//  - a and b may both use the same constant, because it has the same value
+//    in every iteration.
+//  - a and b may not read the same parameter, because iteration 1 would read
+//    the next parameter instead.
+//  - When a reads a received @all_to_all result, the check stops there. The
+//    caller checks separately that the nodes sending x0 and x1 also share a
+//    loop.
+//  - `graph` must come from BuildPeerOpGraph so every @all_to_all is in
+//    `graph.exchange_index`.
+//
+// TODO(b/579307586): Support non-consecutive index steps or lookup tables.
+bool AreConsecutiveOpsMergeable(const PeerOpGraph& graph, const PeerOpNode& a,
+                                const PeerOpNode& b);
+
+// Returns the node that reads the data sent by send node `send`, if it is the
+// only reader and reads no other @all_to_all. Otherwise std::nullopt.
+// Example, for the send node of ld0:
+//
+//   readers of ld0               result
+//   bitcast(ld0)                 the bitcast node
+//   add(ld0, ld1)                nullopt: add also reads ld1
+//   bitcast(ld0), negate(ld0)    nullopt: two readers
+std::optional<int32_t> OnlyReader(const PeerOpGraph& graph, int32_t send);
 
 using PhasedKernelStep = std::variant<ComputeStep, BarrierStep>;
 
