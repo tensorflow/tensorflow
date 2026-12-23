@@ -1238,7 +1238,8 @@ absl::StatusOr<DeviceAssignment> CommonPjRtClient::GetDefaultDeviceAssignment(
 
 absl::StatusOr<DeviceAssignment> CommonPjRtClient::GetDefaultDeviceAssignment(
     int num_replicas, std::optional<int> num_replicas_per_slice,
-    int num_partitions, const MultiSliceConfig* multi_slice_config) const {
+    int num_partitions,
+    const MultiSliceConfigInterface* multi_slice_config) const {
   ABSL_ASSIGN_OR_RETURN(auto* topology, GetTopologyDescription());
   return topology->GetDefaultDeviceAssignment(
       process_index(), num_replicas, num_replicas_per_slice, num_partitions,
@@ -1455,7 +1456,7 @@ absl::Status CommonPjRtClient::ResolveAddressableDevices(
     std::vector<PjRtDevice*>& addressable_devices,
     std::shared_ptr<DeviceAssignment>& device_assignment,
     const LoadOptions& load_options) {
-  const MultiSliceConfig* multi_slice_config =
+  const MultiSliceConfigInterface* multi_slice_config =
       load_options.multi_slice_config != nullptr
           ? load_options.multi_slice_config
           : compile_options.multi_slice_config.get();

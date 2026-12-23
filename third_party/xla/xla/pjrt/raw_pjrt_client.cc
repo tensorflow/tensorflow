@@ -1117,12 +1117,7 @@ const PJRT_RawClient_FunctionTable PjRtRawClient::kRawClientVtable = {
         }
         if (c_options->multi_slice_config != nullptr) {
           load_options.multi_slice_config =
-              MultiSliceConfigInterface::FromC(c_options->multi_slice_config)
-                  ->down_cast<MultiSliceConfig>();
-          if (load_options.multi_slice_config == nullptr) {
-            return pjrt::StatusToPjRtError(absl::UnimplementedError(
-                "Foreign PJRT_MultiSlice_Config is not yet supported."));
-          }
+              MultiSliceConfigInterface::FromC(c_options->multi_slice_config);
         }
       }
       auto result =

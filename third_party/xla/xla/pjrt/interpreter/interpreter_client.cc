@@ -439,7 +439,8 @@ absl::StatusOr<DeviceAssignment> InterpreterClient::GetDefaultDeviceAssignment(
 
 absl::StatusOr<DeviceAssignment> InterpreterClient::GetDefaultDeviceAssignment(
     int num_replicas, std::optional<int> num_replicas_per_slice,
-    int num_partitions, const MultiSliceConfig* multi_slice_config) const {
+    int num_partitions,
+    const MultiSliceConfigInterface* multi_slice_config) const {
   return topology_->GetDefaultDeviceAssignment(
       /*process_index=*/0, num_replicas, num_replicas_per_slice, num_partitions,
       multi_slice_config);

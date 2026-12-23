@@ -207,6 +207,15 @@ void MultiSliceConfigInterface::DropRef() const {
   tsl::NoCfiCall(vtable->dec_ref, this);
 }
 
+bool MultiSliceConfigInterface::IsUnique() const {
+  if (vtable->struct_size >=
+          PJRT_STRUCT_SIZE(PJRT_MultiSlice_Config_FunctionTable, is_unique) &&
+      vtable->is_unique != nullptr) {
+    return tsl::NoCfiCall(vtable->is_unique, this);
+  }
+  return false;
+}
+
 int32_t MultiSliceConfigInterface::NumSlices() const {
   if (const auto* cpp = down_cast<MultiSliceConfig>()) {
     return cpp->NumSlices();
@@ -257,6 +266,10 @@ const PJRT_MultiSlice_Config_FunctionTable
         /*dec_ref=*/
         +[](const PJRT_MultiSlice_Config* config) {
           static_cast<const MultiSliceConfig*>(config)->DropRef();
+        },
+        /*is_unique=*/
+        +[](const PJRT_MultiSlice_Config* config) {
+          return static_cast<const MultiSliceConfig*>(config)->IsUnique();
         },
 };
 

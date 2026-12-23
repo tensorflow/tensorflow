@@ -202,7 +202,7 @@ absl::StatusOr<DeviceAssignment>
 CpuTopologyDescription::GetDefaultDeviceAssignment(
     int process_index, int num_replicas,
     std::optional<int> num_replicas_per_slice, int num_partitions,
-    const MultiSliceConfig* multi_slice_config) const {
+    const MultiSliceConfigInterface* multi_slice_config) const {
   if (num_replicas_per_slice.has_value() || multi_slice_config) {
     return absl::UnimplementedError(
         "Multi-slice GetDefaultDeviceAssignment is not supported.");

@@ -172,7 +172,7 @@ class StreamExecutorGpuTopologyDescription : public PjRtTopologyDescription {
   absl::StatusOr<DeviceAssignment> GetDefaultDeviceAssignment(
       int process_index, int num_replicas,
       std::optional<int> num_replicas_per_slice, int num_partitions,
-      const MultiSliceConfig* multi_slice_config) const override;
+      const MultiSliceConfigInterface* multi_slice_config) const override;
 
   absl::StatusOr<int> GetMemorySpaceKindForShape(
       const xla::Shape& shape) const override;

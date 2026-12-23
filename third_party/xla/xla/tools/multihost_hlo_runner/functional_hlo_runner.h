@@ -266,7 +266,7 @@ struct RunningOptions {
   RotateBuffersMode rotate_buffers_between_repeats = RotateBuffersMode::kNo;
   // This indicates whether we log the inputs and outputs to stderr.
   LogOutputMode log_input_output_mode = LogOutputMode::kNotLogOutput;
-  const MultiSliceConfig* multi_slice_config = nullptr;
+  const MultiSliceConfigInterface* multi_slice_config = nullptr;
   bool multipass_profiling = false;
   ProfilerInterface* profiler = nullptr;
   // If not null, profiles will be stored for this run, one per repeat.

@@ -78,6 +78,7 @@ class MultiSliceConfigInterface : public PJRT_MultiSlice_Config {
  public:
   void AddRef() const;
   void DropRef() const;
+  bool IsUnique() const;
 
   static MultiSliceConfigInterface* FromC(PJRT_MultiSlice_Config* c_config) {
     return static_cast<MultiSliceConfigInterface*>(c_config);
@@ -115,6 +116,7 @@ class MultiSliceConfig : public MultiSliceConfigInterface,
  public:
   using tsl::ReferenceCounted<MultiSliceConfig>::AddRef;
   using tsl::ReferenceCounted<MultiSliceConfig>::DropRef;
+  using tsl::ReferenceCounted<MultiSliceConfig>::IsUnique;
 
   MultiSliceConfig();
   virtual ~MultiSliceConfig();
@@ -164,7 +166,7 @@ const T* MultiSliceConfigInterface::down_cast() const {
   return dynamic_cast<const T*>(cpp_config);
 }
 
-using MultiSliceConfigRef = tsl::RCReference<const MultiSliceConfig>;
+using MultiSliceConfigRef = tsl::RCReference<const MultiSliceConfigInterface>;
 
 struct CompileOptions {
   // The layouts of the arguments that the computation should expect.
@@ -199,7 +201,7 @@ struct CompileOptions {
     multi_slice_config = std::move(config);
   }
 
-  const MultiSliceConfig* get_multi_slice_config() const {
+  const MultiSliceConfigInterface* get_multi_slice_config() const {
     return multi_slice_config.get();
   }
 
@@ -252,7 +254,7 @@ struct LoadOptions {
 
   // multi_slice_config to associate with the executable during load of a multi
   // slice operation.
-  const MultiSliceConfig* multi_slice_config = nullptr;
+  const MultiSliceConfigInterface* multi_slice_config = nullptr;
 };
 
 class ExecuteContext {

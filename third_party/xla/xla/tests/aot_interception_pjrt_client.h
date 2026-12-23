@@ -159,7 +159,7 @@ class AOTInterceptionPjrtClient : public PjRtClient {
   absl::StatusOr<DeviceAssignment> GetDefaultDeviceAssignment(
       int num_replicas, std::optional<int> num_replicas_per_slice,
       int num_partitions,
-      const MultiSliceConfig* multi_slice_config) const override;
+      const MultiSliceConfigInterface* multi_slice_config) const override;
 
   absl::StatusOr<PjRtExecutableRef> DeserializeExecutable(
       absl::string_view serialized,

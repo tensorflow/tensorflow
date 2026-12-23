@@ -2451,13 +2451,8 @@ PJRT_Error* PJRT_LoadedExecutable_Execute(
   if (args->options->struct_size >=
           PJRT_STRUCT_SIZE(PJRT_ExecuteOptions, multi_slice_config) &&
       args->options->multi_slice_config != nullptr) {
-    options.multi_slice_config =
-        xla::MultiSliceConfigInterface::FromC(args->options->multi_slice_config)
-            ->down_cast<xla::MultiSliceConfig>();
-    if (options.multi_slice_config == nullptr) {
-      return StatusToPjRtError(absl::UnimplementedError(
-          "Foreign PJRT_MultiSlice_Config is not yet supported."));
-    }
+    options.multi_slice_config = xla::MultiSliceConfigInterface::FromC(
+        args->options->multi_slice_config);
   }
   options.use_major_to_minor_data_layout_for_callbacks = true;
   if (args->options->struct_size >=
@@ -2759,14 +2754,8 @@ PJRT_Error* PJRT_Executable_DeserializeAndLoad(
       }
 
       if (args->load_options->multi_slice_config != nullptr) {
-        load_options.multi_slice_config =
-            xla::MultiSliceConfigInterface::FromC(
-                args->load_options->multi_slice_config)
-                ->down_cast<xla::MultiSliceConfig>();
-        if (load_options.multi_slice_config == nullptr) {
-          return StatusToPjRtError(absl::UnimplementedError(
-              "Foreign PJRT_MultiSlice_Config is not yet supported."));
-        }
+        load_options.multi_slice_config = xla::MultiSliceConfigInterface::FromC(
+            args->load_options->multi_slice_config);
       }
     }
   }

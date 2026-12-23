@@ -120,23 +120,26 @@ absl::StatusOr<xla::MultiSliceConfigRef> DiscoverSlicesFromClient(
 // Returns the incarnation ID for the given MultiSliceConfig.
 absl::StatusOr<int64_t> GetIncarnationId(
     const pjrt::PjRtCApiMultiSliceConfig& config);
-absl::StatusOr<int64_t> GetIncarnationId(const xla::MultiSliceConfig& config);
+absl::StatusOr<int64_t> GetIncarnationId(
+    const xla::MultiSliceConfigInterface& config);
 
 // Returns the local host ID for the given MultiSliceConfig.
 absl::StatusOr<int32_t> GetLocalHostId(
     const pjrt::PjRtCApiMultiSliceConfig& config);
-absl::StatusOr<int32_t> GetLocalHostId(const xla::MultiSliceConfig& config);
+absl::StatusOr<int32_t> GetLocalHostId(
+    const xla::MultiSliceConfigInterface& config);
 
 // Returns the number of hosts for the given MultiSliceConfig.
 absl::StatusOr<int32_t> GetNumHosts(
     const pjrt::PjRtCApiMultiSliceConfig& config);
-absl::StatusOr<int32_t> GetNumHosts(const xla::MultiSliceConfig& config);
+absl::StatusOr<int32_t> GetNumHosts(
+    const xla::MultiSliceConfigInterface& config);
 
 // Executes a global barrier across slices for the given MultiSliceConfig.
 absl::Status GlobalBarrier(const pjrt::PjRtCApiMultiSliceConfig& config,
                            absl::string_view barrier_id,
                            absl::Duration timeout);
-absl::Status GlobalBarrier(const xla::MultiSliceConfig& config,
+absl::Status GlobalBarrier(const xla::MultiSliceConfigInterface& config,
                            absl::string_view barrier_id,
                            absl::Duration timeout);
 

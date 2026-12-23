@@ -198,8 +198,11 @@ TEST(MultiSliceConfigInterfaceTest, CApiRefCountingAndDownCast) {
   EXPECT_THAT(iface->GetSliceLocalDeviceId(0),
               absl_testing::StatusIs(absl::StatusCode::kUnimplemented));
 
+  EXPECT_TRUE(iface->IsUnique());
   iface->AddRef();
+  EXPECT_FALSE(iface->IsUnique());
   iface->DropRef();
+  EXPECT_TRUE(iface->IsUnique());
   EXPECT_FALSE(destroyed);
   iface->DropRef();
   EXPECT_TRUE(destroyed);
@@ -207,7 +210,8 @@ TEST(MultiSliceConfigInterfaceTest, CApiRefCountingAndDownCast) {
 
 TEST(MultiSliceConfigInterfaceTest, ForeignVtableDownCastReturnsNull) {
   static const PJRT_MultiSlice_Config_FunctionTable kForeignVtable = {
-      /*struct_size=*/PJRT_MultiSlice_Config_FunctionTable_STRUCT_SIZE,
+      /*struct_size=*/PJRT_STRUCT_SIZE(PJRT_MultiSlice_Config_FunctionTable,
+                                       dec_ref),
       /*extension_start=*/nullptr,
       /*instance_struct_size=*/PJRT_MultiSlice_Config_STRUCT_SIZE,
       /*inc_ref=*/+[](const PJRT_MultiSlice_Config*) {},
@@ -217,6 +221,7 @@ TEST(MultiSliceConfigInterfaceTest, ForeignVtableDownCastReturnsNull) {
   const MultiSliceConfigInterface* iface =
       MultiSliceConfigInterface::FromC(&foreign);
   EXPECT_EQ(iface->down_cast<MultiSliceConfig>(), nullptr);
+  EXPECT_FALSE(iface->IsUnique());
   EXPECT_THAT(iface->GetSliceLocalDeviceId(0),
               absl_testing::StatusIs(absl::StatusCode::kUnimplemented));
 }

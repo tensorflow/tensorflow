@@ -118,7 +118,7 @@ PJRT_DEFINE_STRUCT_TRAITS(PJRT_Extension_Base, next);
 // Changes include:
 // * Adding a new field to the PJRT_Api or argument structs
 // * Renaming a method or argument (doesn't affect ABI)
-#define PJRT_API_MINOR 122
+#define PJRT_API_MINOR 123
 
 // The plugin should set the major_version and minor_version of
 // PJRT_Api.pjrt_api_version to be the `PJRT_API_MAJOR` and `PJRT_API_MINOR` in
@@ -2040,8 +2040,9 @@ struct PJRT_MultiSlice_Config_FunctionTable {
   size_t instance_struct_size; /* = PJRT_MultiSlice_Config_STRUCT_SIZE; */
   void (*inc_ref)(const struct PJRT_MultiSlice_Config* config);
   void (*dec_ref)(const struct PJRT_MultiSlice_Config* config);
+  bool (*is_unique)(const struct PJRT_MultiSlice_Config* config);
 };
-PJRT_DEFINE_STRUCT_TRAITS(PJRT_MultiSlice_Config_FunctionTable, dec_ref);
+PJRT_DEFINE_STRUCT_TRAITS(PJRT_MultiSlice_Config_FunctionTable, is_unique);
 
 struct PJRT_MultiSlice_Config {
   const struct PJRT_MultiSlice_Config_FunctionTable* vtable;

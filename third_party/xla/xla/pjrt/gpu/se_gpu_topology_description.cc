@@ -35,6 +35,7 @@ limitations under the License.
 #include "xla/pjrt/pjrt_compiler.h"
 #include "xla/pjrt/pjrt_device_description.h"
 #include "xla/pjrt/pjrt_device_dimensions.h"
+#include "xla/pjrt/pjrt_executable.h"
 #include "xla/pjrt/pjrt_topology_description_registry.h"
 #include "xla/pjrt/proto/topology_description.pb.h"
 #include "xla/pjrt/se/pjrt_stream_executor_device_description.h"
@@ -359,7 +360,7 @@ absl::StatusOr<DeviceAssignment>
 StreamExecutorGpuTopologyDescription::GetDefaultDeviceAssignment(
     int process_index, int num_replicas,
     std::optional<int> num_replicas_per_slice, int num_partitions,
-    const MultiSliceConfig* multi_slice_config) const {
+    const MultiSliceConfigInterface* multi_slice_config) const {
   if (num_replicas_per_slice.has_value() || multi_slice_config) {
     return absl::UnimplementedError(
         "Multi-slice GetDefaultDeviceAssignment is not supported.");

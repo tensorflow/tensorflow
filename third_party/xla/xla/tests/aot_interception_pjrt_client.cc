@@ -685,7 +685,8 @@ AOTInterceptionPjrtClient::GetDefaultDeviceAssignment(
 absl::StatusOr<DeviceAssignment>
 AOTInterceptionPjrtClient::GetDefaultDeviceAssignment(
     int num_replicas, std::optional<int> num_replicas_per_slice,
-    int num_partitions, const MultiSliceConfig* multi_slice_config) const {
+    int num_partitions,
+    const MultiSliceConfigInterface* multi_slice_config) const {
   return inner_client_->GetDefaultDeviceAssignment(
       num_replicas, num_replicas_per_slice, num_partitions, multi_slice_config);
 }

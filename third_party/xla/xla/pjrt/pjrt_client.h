@@ -638,7 +638,8 @@ class PjRtClient {
   // TODO(zhangqiaorjc): Convert this to pure virtual and push down.
   virtual absl::StatusOr<DeviceAssignment> GetDefaultDeviceAssignment(
       int num_replicas, std::optional<int> num_replicas_per_slice,
-      int num_partitions, const MultiSliceConfig* multi_slice_config) const {
+      int num_partitions,
+      const MultiSliceConfigInterface* multi_slice_config) const {
     return absl::UnimplementedError(
         "Multi slice device assignment is not supported.");
   }

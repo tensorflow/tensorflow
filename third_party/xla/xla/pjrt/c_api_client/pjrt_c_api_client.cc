@@ -888,8 +888,9 @@ PjRtCApiClient::LoadSerializedExecutable(absl::string_view serialized,
         load_options.computation_origin->size();
   }
   if (load_options.multi_slice_config != nullptr) {
-    auto* c_api_config = dynamic_cast<const pjrt::PjRtCApiMultiSliceConfig*>(
-        load_options.multi_slice_config);
+    const auto* c_api_config =
+        load_options.multi_slice_config
+            ->down_cast<pjrt::PjRtCApiMultiSliceConfig>();
     if (c_api_config == nullptr) {
       return absl::InvalidArgumentError(
           "PjRtCApiClient only supports PjRtCApiMultiSliceConfig.");

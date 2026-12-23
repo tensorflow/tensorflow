@@ -1,5 +1,9 @@
 # PJRT C API changelog
 
+## 0.123
+
+*   Added `is_unique` to `PJRT_MultiSlice_Config_FunctionTable`.
+
 ## 0.122
 
 *   Added `PJRT_MultiSlice_Config_FunctionTable*` to `PJRT_MultiSlice_Config`.

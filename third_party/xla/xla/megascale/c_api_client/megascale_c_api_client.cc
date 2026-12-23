@@ -938,9 +938,9 @@ absl::StatusOr<int64_t> GetIncarnationId(
   return args.incarnation_id;
 }
 
-absl::StatusOr<int64_t> GetIncarnationId(const xla::MultiSliceConfig& config) {
-  const auto* capi_config =
-      dynamic_cast<const pjrt::PjRtCApiMultiSliceConfig*>(&config);
+absl::StatusOr<int64_t> GetIncarnationId(
+    const xla::MultiSliceConfigInterface& config) {
+  const auto* capi_config = config.down_cast<pjrt::PjRtCApiMultiSliceConfig>();
   if (capi_config != nullptr) {
     return GetIncarnationId(*capi_config);
   }
@@ -971,9 +971,9 @@ absl::StatusOr<int32_t> GetLocalHostId(
   return args.host_id;
 }
 
-absl::StatusOr<int32_t> GetLocalHostId(const xla::MultiSliceConfig& config) {
-  const auto* capi_config =
-      dynamic_cast<const pjrt::PjRtCApiMultiSliceConfig*>(&config);
+absl::StatusOr<int32_t> GetLocalHostId(
+    const xla::MultiSliceConfigInterface& config) {
+  const auto* capi_config = config.down_cast<pjrt::PjRtCApiMultiSliceConfig>();
   if (capi_config != nullptr) {
     return GetLocalHostId(*capi_config);
   }
@@ -1004,9 +1004,9 @@ absl::StatusOr<int32_t> GetNumHosts(
   return args.num_hosts;
 }
 
-absl::StatusOr<int32_t> GetNumHosts(const xla::MultiSliceConfig& config) {
-  const auto* capi_config =
-      dynamic_cast<const pjrt::PjRtCApiMultiSliceConfig*>(&config);
+absl::StatusOr<int32_t> GetNumHosts(
+    const xla::MultiSliceConfigInterface& config) {
+  const auto* capi_config = config.down_cast<pjrt::PjRtCApiMultiSliceConfig>();
   if (capi_config != nullptr) {
     return GetNumHosts(*capi_config);
   }
@@ -1037,11 +1037,10 @@ absl::Status GlobalBarrier(const pjrt::PjRtCApiMultiSliceConfig& config,
   return absl::OkStatus();
 }
 
-absl::Status GlobalBarrier(const xla::MultiSliceConfig& config,
+absl::Status GlobalBarrier(const xla::MultiSliceConfigInterface& config,
                            absl::string_view barrier_id,
                            absl::Duration timeout) {
-  const auto* capi_config =
-      dynamic_cast<const pjrt::PjRtCApiMultiSliceConfig*>(&config);
+  const auto* capi_config = config.down_cast<pjrt::PjRtCApiMultiSliceConfig>();
   if (capi_config != nullptr) {
     return GlobalBarrier(*capi_config, barrier_id, timeout);
   }
