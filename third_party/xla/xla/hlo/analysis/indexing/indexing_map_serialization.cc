@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "xla/hlo/analysis/indexing_map_serialization.h"
+#include "xla/hlo/analysis/indexing/indexing_map_serialization.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -39,11 +39,11 @@ limitations under the License.
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/Support/LLVM.h"
-#include "xla/hlo/analysis/indexing_map.h"
+#include "xla/hlo/analysis/indexing/indexing_map.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr.h"
+#include "xla/hlo/analysis/indexing/symbolic_map.h"
+#include "xla/hlo/analysis/indexing/symbolic_map_serialization.h"
 #include "xla/hlo/analysis/interval.h"
-#include "xla/hlo/analysis/symbolic_expr.h"
-#include "xla/hlo/analysis/symbolic_map.h"
-#include "xla/hlo/analysis/symbolic_map_serialization.h"
 
 namespace xla {
 namespace {

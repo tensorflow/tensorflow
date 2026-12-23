@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "xla/hlo/analysis/indexing_analysis.h"
+#include "xla/hlo/analysis/indexing/indexing_analysis.h"
 
 #include <utility>
 #include <vector>
@@ -29,10 +29,10 @@ limitations under the License.
 #include "mlir/IR/OwningOpRef.h"
 #include "mlir/IR/Visitors.h"
 #include "stablehlo/dialect/StablehloOps.h"
-#include "xla/hlo/analysis/indexing_map.h"
-#include "xla/hlo/analysis/indexing_map_serialization.h"
-#include "xla/hlo/analysis/indexing_test_utils.h"
-#include "xla/hlo/analysis/stablehlo_indexing_analysis.h"
+#include "xla/hlo/analysis/indexing/indexing_map.h"
+#include "xla/hlo/analysis/indexing/indexing_map_serialization.h"
+#include "xla/hlo/analysis/indexing/indexing_test_utils.h"
+#include "xla/hlo/analysis/indexing/stablehlo_indexing_analysis.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/translate/stablehlo.h"
 #include "xla/hlo/utils/hlo_traversal.h"

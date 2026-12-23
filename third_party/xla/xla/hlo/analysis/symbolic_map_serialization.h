@@ -16,76 +16,9 @@ limitations under the License.
 #ifndef XLA_HLO_ANALYSIS_SYMBOLIC_MAP_SERIALIZATION_H_
 #define XLA_HLO_ANALYSIS_SYMBOLIC_MAP_SERIALIZATION_H_
 
-#include <cstdint>
-#include <optional>
-#include <string>
-
-#include "absl/strings/string_view.h"
-#include "absl/types/span.h"
-#include "llvm/ADT/ArrayRef.h"
-#include "llvm/ADT/DenseMap.h"
-#include "llvm/ADT/StringRef.h"
-#include "llvm/Support/raw_ostream.h"
-#include "mlir/IR/MLIRContext.h"
-#include "xla/hlo/analysis/symbolic_expr.h"
-#include "xla/hlo/analysis/symbolic_map.h"
-
-namespace xla {
-
-// Returns string representation of binary functions like `max`, `min`,
-// `floordiv`, etc.
-std::string GetBinaryOpString(SymbolicExprType type);
-
-// Prints symbolic expression to stream. If num_dims is provided, then the first
-// num_dims variables are dimensions, and the rest are symbols. If var_names is
-// provided, then variable names are taken from it.
-void Print(SymbolicExpr expr, llvm::raw_ostream& os,
-           std::optional<int64_t> num_dims = std::nullopt);
-void Print(SymbolicExpr expr, llvm::raw_ostream& os,
-           absl::Span<const std::string> var_names);
-
-// Prints symbolic map to stream.
-void Print(const SymbolicMap& map, llvm::raw_ostream& os);
-
-// Parses symbolic map from string.
-SymbolicMap ParseSymbolicMap(absl::string_view serialized_symbolic_map,
-                             mlir::MLIRContext* mlir_context);
-
-// Parses a symbolic map from `map_str`. Advances `map_str` past the
-// parsed map. Returns the parsed map or null if parsing failed.
-SymbolicMap ParseSymbolicMapAndAdvance(absl::string_view* map_str,
-                                       mlir::MLIRContext* mlir_context);
-
-// Parse a symbolic expression from `expr_str`. `num_dims` specifies the
-// number of dimension variables. It is used to determine a variable index from
-// a symbol id. For example, if `num_dims` is 2, 's0' parses to variable index
-// 2, 's1' to 3, etc.
-SymbolicExpr ParseSymbolicExpr(absl::string_view expr_str,
-                               mlir::MLIRContext* mlir_context,
-                               std::optional<int64_t> num_dims = std::nullopt);
-// Parses a list of symbolic expressions from a list of string representations.
-// `dim_var_names` and `symbol_var_names` are used to resolve variable names to
-// symbolic expressions. Returns true if parsing was successful.
-bool ParseSymbolicExprs(llvm::ArrayRef<std::string> dim_var_names,
-                        llvm::ArrayRef<std::string> symbol_var_names,
-                        llvm::ArrayRef<std::string> expr_strs,
-                        mlir::MLIRContext* mlir_context,
-                        llvm::SmallVectorImpl<SymbolicExpr>& symbolic_exprs);
-
-// Parses a symbolic expression from `expr_str`. Advances `expr_str` past the
-// parsed expression. Returns the parsed expression or null if parsing failed.
-SymbolicExpr ParseSymbolicExprAndAdvance(
-    absl::string_view* expr_str, mlir::MLIRContext* mlir_context,
-    std::optional<int64_t> num_dims = std::nullopt);
-// Uses `variable_map` to resolve variable names to symbolic expressions. If a
-// variable name is found in the map, the corresponding SymbolicExpr is used.
-SymbolicExpr ParseSymbolicExpr(
-    absl::string_view expr_str, mlir::MLIRContext* mlir_context,
-    const llvm::DenseMap<llvm::StringRef, SymbolicExpr>& variable_map);
-SymbolicExpr ParseSymbolicExprAndAdvance(
-    absl::string_view* expr_str, mlir::MLIRContext* mlir_context,
-    const llvm::DenseMap<llvm::StringRef, SymbolicExpr>& variable_map);
-
-}  // namespace xla
+// IWYU pragma: private, include "xla/hlo/analysis/indexing/symbolic_map_serialization.h"
+// IWYU pragma: begin_exports
+#include "xla/hlo/analysis/indexing/symbolic_map_serialization.h"  // INLINER_FORWARD_TO
+// IWYU pragma: end_exports
 
 #endif  // XLA_HLO_ANALYSIS_SYMBOLIC_MAP_SERIALIZATION_H_

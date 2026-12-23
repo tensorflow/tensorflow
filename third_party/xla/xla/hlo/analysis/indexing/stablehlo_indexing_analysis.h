@@ -13,8 +13,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#ifndef XLA_HLO_ANALYSIS_STABLEHLO_INDEXING_ANALYSIS_H_
-#define XLA_HLO_ANALYSIS_STABLEHLO_INDEXING_ANALYSIS_H_
+#ifndef XLA_HLO_ANALYSIS_INDEXING_STABLEHLO_INDEXING_ANALYSIS_H_
+#define XLA_HLO_ANALYSIS_INDEXING_STABLEHLO_INDEXING_ANALYSIS_H_
 
 #include "mlir/IR/Operation.h"
 
@@ -26,4 +26,4 @@ HloInstructionIndexing ComputeOutputToInputIndexing(mlir::Operation* op,
 
 }  // namespace xla
 
-#endif  // XLA_HLO_ANALYSIS_STABLEHLO_INDEXING_ANALYSIS_H_
+#endif  // XLA_HLO_ANALYSIS_INDEXING_STABLEHLO_INDEXING_ANALYSIS_H_

@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "xla/hlo/analysis/stablehlo_indexing_analysis.h"
+#include "xla/hlo/analysis/indexing/stablehlo_indexing_analysis.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -33,12 +33,12 @@ limitations under the License.
 #include "mlir/IR/Value.h"
 #include "mlir/Support/LLVM.h"
 #include "stablehlo/dialect/StablehloOps.h"  // IWYU pragma: keep
-#include "xla/hlo/analysis/indexing_analysis.h"
-#include "xla/hlo/analysis/indexing_analysis_utils.h"
-#include "xla/hlo/analysis/indexing_map.h"
+#include "xla/hlo/analysis/indexing/indexing_analysis.h"
+#include "xla/hlo/analysis/indexing/indexing_analysis_utils.h"
+#include "xla/hlo/analysis/indexing/indexing_map.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr.h"
+#include "xla/hlo/analysis/indexing/symbolic_map.h"
 #include "xla/hlo/analysis/interval.h"
-#include "xla/hlo/analysis/symbolic_expr.h"
-#include "xla/hlo/analysis/symbolic_map.h"
 #include "xla/layout_util.h"
 #include "xla/mlir_hlo/mhlo/IR/hlo_ops.h"  // IWYU pragma: keep
 #include "xla/permutation_util.h"

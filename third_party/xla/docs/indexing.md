@@ -983,7 +983,7 @@ d2 in [0, 124]
 
 where `s0` refers to the innermost dimension of the input.
 
-For more examples see [indexing_analysis_test.cc](https://github.com/openxla/xla/blob/main/xla/hlo/analysis/indexing_analysis_test.cc).
+For more examples see [indexing_analysis_test.cc](https://github.com/openxla/xla/blob/main/xla/hlo/analysis/indexing/indexing_analysis_test.cc).
 
 ## Indexing Map simplification
 
@@ -1027,4 +1027,4 @@ Indexing map simplification also simplifies the constraints.
 3.  Symbolic expressions in the constraints are optimized as the indexing
     symbolic map above.
 
-For more examples see [indexing_map_test.cc](https://github.com/openxla/xla/blob/main/xla/hlo/analysis/indexing_map_test.cc).
+For more examples see [indexing_map_test.cc](https://github.com/openxla/xla/blob/main/xla/hlo/analysis/indexing/indexing_map_test.cc).

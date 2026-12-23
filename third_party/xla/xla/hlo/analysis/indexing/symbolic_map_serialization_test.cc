@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "xla/hlo/analysis/symbolic_map_serialization.h"
+#include "xla/hlo/analysis/indexing/symbolic_map_serialization.h"
 
 #include <string>
 
@@ -26,9 +26,9 @@ limitations under the License.
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/StringRef.h"
 #include "mlir/IR/MLIRContext.h"
-#include "xla/hlo/analysis/indexing_test_utils.h"
-#include "xla/hlo/analysis/symbolic_expr.h"
-#include "xla/hlo/analysis/symbolic_map.h"
+#include "xla/hlo/analysis/indexing/indexing_test_utils.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr.h"
+#include "xla/hlo/analysis/indexing/symbolic_map.h"
 
 namespace xla {
 namespace {
