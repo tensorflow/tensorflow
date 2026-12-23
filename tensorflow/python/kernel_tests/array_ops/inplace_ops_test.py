@@ -21,6 +21,7 @@ from tensorflow.python.framework import errors
 from tensorflow.python.framework import ops
 from tensorflow.python.framework import test_util
 from tensorflow.python.ops import array_ops
+from tensorflow.python.ops import gen_array_ops
 from tensorflow.python.ops import inplace_ops
 from tensorflow.python.platform import test as test_lib
 
@@ -174,6 +175,25 @@ class InplaceOpsTest(test_util.TensorFlowTestCase):
         errors.InvalidArgumentError, "i and x shape doesn't match"
     ):
       _ = self.evaluate(inplace_ops.inplace_update([[1.0]], [0, 1], [[10]]))
+
+  def testScalarInputs(self):
+    ops_under_test = [
+        gen_array_ops.inplace_update,
+        gen_array_ops.inplace_add,
+        gen_array_ops.inplace_sub,
+    ]
+    for op in ops_under_test:
+      for num_indices in [1, 4]:
+        with self.assertRaisesRegex(
+            errors.InvalidArgumentError, "x must be at least a vector"
+        ):
+          self.evaluate(
+              op(
+                  x=array_ops.zeros([], dtypes.int64),
+                  i=array_ops.zeros([num_indices], dtypes.int32),
+                  v=array_ops.ones([], dtypes.int64),
+              )
+          )
 
   def testEmpty(self):
     for dtype in [
