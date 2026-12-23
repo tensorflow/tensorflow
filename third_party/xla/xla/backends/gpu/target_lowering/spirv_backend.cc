@@ -145,6 +145,35 @@ void ExpandSubByteBitReverse(llvm::Module* module) {
   }
 }
 
+// Emitters create globals in address space 0. Move such globals to SPIR-V
+// CrossWorkgroup address space. Existing users keep seeing an addrspace-0
+// pointer via an addrspacecast constant expression which InferAddressSpaces
+// will fold away later.
+void MoveGlobalsToCrossWorkgroup(llvm::Module* module) {
+  llvm::SmallVector<llvm::GlobalVariable*> globals;
+  for (llvm::GlobalVariable& global : module->globals()) {
+    if (global.getAddressSpace() == kSpirvLlvmDefaultAddressSpace &&
+        !global.getName().starts_with("llvm.")) {
+      globals.push_back(&global);
+    }
+  }
+  for (llvm::GlobalVariable* old_global : globals) {
+    auto* new_global = new llvm::GlobalVariable(
+        *module, old_global->getValueType(), old_global->isConstant(),
+        old_global->getLinkage(),
+        old_global->hasInitializer() ? old_global->getInitializer() : nullptr,
+        "", old_global, old_global->getThreadLocalMode(),
+        kSpirvLlvmCrossWorkgroupAddressSpace,
+        old_global->isExternallyInitialized());
+    new_global->copyAttributesFrom(old_global);
+    new_global->copyMetadata(old_global, 0);
+    new_global->takeName(old_global);
+    old_global->replaceAllUsesWith(llvm::ConstantExpr::getAddrSpaceCast(
+        new_global, old_global->getType()));
+    old_global->eraseFromParent();
+  }
+}
+
 }  // namespace
 
 std::vector<std::string> SPIRVExtensionsEnumToString(
@@ -269,6 +298,8 @@ absl::StatusOr<std::string> CompileToSPIRV(
       static_cast<llvm::SPIRVTargetMachine*>(target_machine.get());
   const_cast<llvm::SPIRVSubtarget*>(sub_target->getSubtargetImpl())
       ->initAvailableExtensions(common_spirv_extensions);
+
+  MoveGlobalsToCrossWorkgroup(module);
 
   ABSL_RETURN_IF_ERROR(LinkAndOptimizeModule(
       module, gpu_version, debug_options, "", SPIRVTargetModuleLinker,

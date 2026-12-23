@@ -90,5 +90,33 @@ entry:
       CompileToSPIRV(module.get(), TestComputeCapability(), DebugOptions()));
 }
 
+TEST(SpirvBackendTest, MovesDefaultAddressSpaceGlobalsToCrossWorkgroup) {
+  llvm::LLVMContext context;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<llvm::Module> module,
+                       ParseLlvmIr(R"(
+@global_cst_0 = private constant [4 x float]
+    [float 1.0, float 2.0, float 3.0, float 4.0], align 64
+
+define spir_kernel void @read_constant(i64 %index, ptr %out) {
+entry:
+  %ptr = getelementptr inbounds [4 x float], ptr @global_cst_0, i64 0,
+                                                 i64 %index
+  %value = load float, ptr %ptr, align 4
+  store float %value, ptr %out, align 4
+  ret void
+}
+)",
+                                   context));
+
+  EXPECT_OK(
+      CompileToSPIRV(module.get(), TestComputeCapability(), DebugOptions()));
+
+  llvm::GlobalVariable* global =
+      module->getGlobalVariable("global_cst_0", /*AllowInternal=*/true);
+  ASSERT_NE(global, nullptr);
+  EXPECT_EQ(global->getAddressSpace(), 1);
+  EXPECT_TRUE(global->isConstant());
+}
+
 }  // namespace
 }  // namespace xla::gpu::spirv
