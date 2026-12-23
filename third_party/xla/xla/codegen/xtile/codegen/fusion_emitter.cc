@@ -72,6 +72,7 @@ limitations under the License.
 #include "xla/codegen/xtile/ir/transforms/passes.h"
 #include "xla/codegen/xtile/ir/xtile_attrs.h"
 #include "xla/codegen/xtile/ir/xtile_ops.h"
+#include "xla/core/collectives/reduction_kind.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/analysis/indexing_map_serialization.h"  // IWYU pragma: keep
 #include "xla/hlo/analysis/interval.h"
@@ -89,6 +90,8 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_print_options.h"
 #include "xla/hlo/translate/hlo_to_mhlo/attribute_importer.h"
+#include "xla/hlo/utils/reduction_kind_utils.h"
+#include "xla/literal.h"
 #include "xla/permutation_util.h"
 #include "xla/primitive_util.h"
 #include "xla/service/llvm_ir/llvm_util.h"
@@ -2720,6 +2723,36 @@ absl::StatusOr<EmittedResults> EmitReduce(
              : EmitReduceWithRegion(emitter_ctx, tiled_hlo);
 }
 
+// Returns `parent`'s already-emitted `operand_index` when `parent` has no
+// nested region, or emits its single nested region rooted at that operand.
+absl::StatusOr<TensorValue> EmitOperandOrSingleRegion(
+    EmitterContext& emitter_ctx, const TiledHloInstruction& parent,
+    int64_t operand_index) {
+  if (parent.hlo_regions().empty()) {
+    return emitter_ctx.TiledHloToTensorValue(*parent.operand(operand_index));
+  }
+  TF_RET_CHECK(parent.hlo_regions().size() == 1);
+  ABSL_ASSIGN_OR_RETURN(
+      std::vector<TensorValue> region_results,
+      EmitTiledComputation(emitter_ctx, parent.hlo_regions().front(),
+                           {parent.operand(operand_index)}));
+  TF_RET_CHECK(region_results.size() == 1);
+  return region_results.front();
+}
+
+// Yields `inner_value` out of nested `batch_ops` from innermost to outermost,
+// restoring the insertion point right after the outermost `BatchOp`.
+TensorValue UnwindBatchOps(ImplicitLocOpBuilder& b,
+                           ArrayRef<xtile::BatchOp> batch_ops,
+                           TensorValue inner_value) {
+  for (xtile::BatchOp batch_op : llvm::reverse(batch_ops)) {
+    xtile::YieldOp::create(b, ValueRange{inner_value});
+    b.setInsertionPointAfter(batch_op);
+    inner_value = mlir::cast<TensorValue>(batch_op.getResult(0));
+  }
+  return inner_value;
+}
+
 // Emits a tiled gather by reading the operand directly for unbatched (scalar)
 // indices or nesting `xtile.batch` over the index-tensor batch dimensions,
 // emitting the producer region inside the innermost body, and restoring the
@@ -2782,11 +2815,11 @@ absl::StatusOr<TensorValue> EmitGather(
   TensorValue src;
   if (tiled_gather.hlo_regions().empty()) {
     TF_RET_CHECK(num_batch == 0);
-    src = emitter_ctx.TiledHloToTensorValue(*tiled_gather.operand(0));
+    ABSL_ASSIGN_OR_RETURN(src, EmitOperandOrSingleRegion(emitter_ctx, tiled_gather,
+                                                    /*operand_index=*/0));
     TF_RET_CHECK(src.getType() == src_type);
   } else {
     TF_RET_CHECK(num_batch > 0);
-    TF_RET_CHECK(tiled_gather.hlo_regions().size() == 1);
     TensorValue idx_tensor =
         emitter_ctx.TiledHloToTensorValue(*tiled_gather.operand(1));
     Type idx_elem_type = idx_tensor.getType().getElementType();
@@ -2825,19 +2858,11 @@ absl::StatusOr<TensorValue> EmitGather(
           ScopedMapBinding<ScalarRTVarMap> rt_binding,
           emitter_ctx.BindScalarRTVarScoped(
               rt_info->id + space.num_dimensions(), cur_idx, rt_info->bounds));
-      ABSL_ASSIGN_OR_RETURN(
-          std::vector<TensorValue> region_results,
-          EmitTiledComputation(emitter_ctx, tiled_gather.hlo_regions().front(),
-                               {tiled_gather.operand(0)}));
-      TF_RET_CHECK(region_results.size() == 1);
-      src = region_results.front();
+      ABSL_ASSIGN_OR_RETURN(src, EmitOperandOrSingleRegion(emitter_ctx, tiled_gather,
+                                                      /*operand_index=*/0));
       TF_RET_CHECK(src.getType() == src_type);
     }
-    for (xtile::BatchOp batch_op : llvm::reverse(batch_ops)) {
-      xtile::YieldOp::create(b, mlir::ValueRange{src});
-      b.setInsertionPointAfter(batch_op);
-      src = mlir::cast<TensorValue>(batch_op.getResult(0));
-    }
+    src = UnwindBatchOps(b, batch_ops, src);
   }
 
   // `src` has shape `[padded_batch_dims..., src_padded_shape...]`. Drop
@@ -2892,6 +2917,262 @@ absl::StatusOr<TensorValue> EmitGather(
   return cur;
 }
 
+Value CombineMask(ImplicitLocOpBuilder& b, Value existing, Value new_mask) {
+  return existing ? arith::AndIOp::create(b, existing, new_mask).getResult()
+                  : new_mask;
+}
+
+bool IsNeutralInitValue(const HloComputation& to_apply,
+                        const HloInstruction& init_hlo) {
+  if (!init_hlo.IsConstant() ||
+      !ShapeUtil::IsEffectiveScalar(init_hlo.shape())) {
+    return false;
+  }
+  std::optional<ReductionKind> kind = MatchReductionComputation(&to_apply);
+  if (!kind.has_value()) {
+    return false;
+  }
+  std::optional<Literal> identity =
+      GetReductionIdentity(*kind, init_hlo.shape().element_type());
+  return identity.has_value() && init_hlo.literal() == *identity;
+}
+
+// Masks padded non-power-of-two window batch positions and out-of-bounds
+// padded input coordinates with `init_value` right before reduction so fused
+// elementwise producers (e.g. exp(0) = 1) cannot pollute the result.
+absl::StatusOr<TensorValue> MaskReduceWindowInput(
+    EmitterContext& emitter_ctx, const HloReduceWindowInstruction& rw,
+    const OpTile& output_tile, ArrayRef<int64_t> batch_counts,
+    TensorValue input, TensorValue init_value) {
+  ImplicitLocOpBuilder& b = emitter_ctx.b();
+  ArrayRef<int64_t> input_shape = input.getType().getShape();
+  const int64_t num_batch = batch_counts.size();
+  const int64_t output_rank = output_tile.num_dim_tiles();
+  Type i32_type = b.getI32Type();
+
+  Value combined_mask;
+  // Mask padded window batch positions (when window size is not a power of 2).
+  for (int64_t k = 0; k < num_batch; ++k) {
+    int64_t b_size = input_shape[k];
+    if (batch_counts[k] < b_size) {
+      Value ub_const = CreateConst(b, i32_type, batch_counts[k], {b_size});
+      TensorValue valid_1d = mlir::cast<TensorValue>(
+          arith::CmpIOp::create(b, arith::CmpIPredicate::slt,
+                                Iota(b, static_cast<int32_t>(b_size)), ub_const)
+              .getResult());
+      TensorValue valid = xtile::BroadcastInDims(b, valid_1d, input_shape, {k});
+      combined_mask = CombineMask(b, combined_mask, valid);
+    }
+  }
+
+  ABSL_ASSIGN_OR_RETURN(SmallVector<int64_t> out_strides,
+                   output_tile.GetStaticTileStrides());
+  auto add_axis_offset = [&](Value coord, int64_t axis, int64_t step,
+                             Type coord_elem_type) {
+    int64_t axis_size = input_shape[axis];
+    if (axis_size <= 1) {
+      return coord;
+    }
+    // Emit `Iota` in `i32` before casting because `LowerIotaToMakeRange` only
+    // accepts signless `i32`.
+    TensorValue range = mlir::cast<TensorValue>(
+        Cast(b, Iota(b, static_cast<int32_t>(axis_size)), coord_elem_type));
+    if (step != 1) {
+      range = mlir::cast<TensorValue>(
+          arith::MulIOp::create(
+              b, range, CreateConst(b, coord_elem_type, step, {axis_size}))
+              .getResult());
+    }
+    TensorValue bcast = xtile::BroadcastInDims(b, range, input_shape, {axis});
+    return arith::AddIOp::create(b, coord, bcast).getResult();
+  };
+
+  constexpr Interval kI32Range{std::numeric_limits<int32_t>::min(),
+                               std::numeric_limits<int32_t>::max()};
+  int64_t next_batch = 0;
+  for (int64_t d = 0; d < output_rank; ++d) {
+    const WindowDimension& window_dim = rw.window().dimensions(d);
+    std::optional<int64_t> this_batch =
+        window_dim.size() > 1 ? std::optional<int64_t>(next_batch++)
+                              : std::nullopt;
+    if (window_dim.padding_low() == 0 && window_dim.padding_high() == 0) {
+      continue;
+    }
+    const int64_t in_dim_size = rw.inputs()[0]->shape().dimensions(d);
+    const int64_t low_valid =
+        window_dim.padding_low() < 0 ? -window_dim.padding_low() : 0;
+    const int64_t high_valid =
+        window_dim.padding_high() < 0
+            ? std::max<int64_t>(0, in_dim_size + window_dim.padding_high())
+            : in_dim_size;
+
+    SymbolicExpr base_expr =
+        (output_tile.dim_tiles()[d].offset * window_dim.stride() -
+         window_dim.padding_low())
+            .Canonicalize();
+    ABSL_ASSIGN_OR_RETURN(SmallVector<Value> base_vals,
+                     emitter_ctx.EvaluateTilingParameters(
+                         {base_expr}, output_tile.constraints()));
+
+    int64_t spatial_size = input_shape[num_batch + d];
+    int64_t w_size = this_batch.has_value() ? input_shape[*this_batch] : 1;
+    Interval step_interval = Interval{out_strides[d], out_strides[d]} *
+                             Interval{window_dim.stride(), window_dim.stride()};
+    Interval spatial_offset = Interval{0, spatial_size - 1} * step_interval;
+    Interval window_offset =
+        Interval{0, w_size - 1} *
+        Interval{window_dim.window_dilation(), window_dim.window_dilation()};
+    std::optional<Interval> base_range = GetRange(base_vals[0]);
+    bool fits_in_i32 =
+        base_range.has_value() && base_range->IsFeasible() &&
+        kI32Range.Contains(low_valid) && kI32Range.Contains(high_valid) &&
+        kI32Range.Contains(*base_range) &&
+        (spatial_size <= 1 || (kI32Range.Contains(step_interval) &&
+                               kI32Range.Contains(spatial_offset))) &&
+        (w_size <= 1 || (kI32Range.Contains(window_dim.window_dilation()) &&
+                         kI32Range.Contains(window_offset))) &&
+        kI32Range.Contains(*base_range + spatial_offset) &&
+        kI32Range.Contains(*base_range + spatial_offset + window_offset);
+    Type coord_elem_type = fits_in_i32 ? i32_type : b.getI64Type();
+
+    Value coord =
+        xtile::Splat(b, Cast(b, base_vals[0], coord_elem_type), input_shape);
+    coord =
+        add_axis_offset(coord, num_batch + d,
+                        out_strides[d] * window_dim.stride(), coord_elem_type);
+    if (this_batch.has_value()) {
+      coord = add_axis_offset(coord, *this_batch, window_dim.window_dilation(),
+                              coord_elem_type);
+    }
+
+    Value ge_low = arith::CmpIOp::create(
+        b, arith::CmpIPredicate::sge, coord,
+        CreateConst(b, coord_elem_type, low_valid, input_shape));
+    Value lt_high = arith::CmpIOp::create(
+        b, arith::CmpIPredicate::slt, coord,
+        CreateConst(b, coord_elem_type, high_valid, input_shape));
+    combined_mask = CombineMask(b, combined_mask,
+                                arith::AndIOp::create(b, ge_low, lt_high));
+  }
+
+  if (!combined_mask) {
+    return input;
+  }
+  TensorValue init_bcast = xtile::Splat(b, init_value, input_shape);
+  return mlir::cast<TensorValue>(
+      arith::SelectOp::create(b, combined_mask, input, init_bcast).getResult());
+}
+
+// Emits a tiled single-input reduce-window by nesting one inputless
+// `xtile.batch` per window dimension with `size > 1`, emitting the producer
+// region inside the innermost body, masking padded batch/coordinate positions,
+// and reducing across the leading window axes.
+absl::StatusOr<TensorValue> EmitReduceWindow(
+    EmitterContext& emitter_ctx, const TiledHloInstruction& tiled_rw) {
+  const auto* rw = xla::Cast<HloReduceWindowInstruction>(tiled_rw.hlo());
+  if (!IsExperimentalTilingOptionEnabled(
+          *rw, DebugOptions::EXPERIMENTAL_TILING_OPTION_REDUCE_WINDOW)) {
+    return absl::UnimplementedError(
+        "Reduce-window codegen requires "
+        "xla_experimental_tiling_options=reduce_window.");
+  }
+  auto& b = emitter_ctx.b();
+  TF_RET_CHECK(rw->input_count() == 1);
+  if (!CombinerResultsUseAccumulatorAndInput(*rw->to_apply())) {
+    return absl::InvalidArgumentError(
+        "Reduce-window combiner must depend on both accumulator and input.");
+  }
+
+  const OpTile& input_tile = tiled_rw.operand(0)->tile();
+  const OpTile& output_tile = tiled_rw.tile();
+  const TilingSpace& space = output_tile.tiling_space();
+  const int64_t output_rank = output_tile.num_dim_tiles();
+  SmallVector<const TilingSpace::DimensionInfo*> win_dims;
+  SmallVector<int64_t> batch_counts;
+  for (int64_t d = 0; d < output_rank; ++d) {
+    if (rw->window().dimensions(d).size() > 1) {
+      const TilingSpace::DimensionInfo& dim_info =
+          space.GetDimensionInfo(*rw, output_rank + d);
+      win_dims.push_back(&dim_info);
+      batch_counts.push_back(dim_info.dimension_size);
+    }
+  }
+  SmallVector<int64_t> padded_batch_dims = GetPaddedTileSizes(batch_counts);
+  const int64_t num_batch = win_dims.size();
+  // Padded non-power-of-two batch lanes are filled with `init_value` and
+  // reduced alongside real elements before `CombineReduceResultsWithInitValues`
+  // applies `init_value` again, so only a constant neutral `init_value` is
+  // sound when batch padding is present.
+  if (batch_counts != padded_batch_dims &&
+      !IsNeutralInitValue(*rw->to_apply(), *rw->init_values()[0])) {
+    return absl::UnimplementedError(
+        "Reduce-window with non-power-of-two window size requires a constant "
+        "neutral init value for the combiner.");
+  }
+
+  ABSL_ASSIGN_OR_RETURN(SmallVector<int64_t> input_logical_shape,
+                   input_tile.GetStaticTileSizes());
+  SmallVector<int64_t> input_padded_shape =
+      GetPaddedTileSizes(input_logical_shape);
+  ABSL_ASSIGN_OR_RETURN(
+      Type input_elem_type,
+      PrimitiveTypeToMlirType(b, rw->inputs()[0]->shape().element_type()));
+  auto inner_input_type =
+      mlir::RankedTensorType::get(input_padded_shape, input_elem_type);
+
+  SmallVector<xtile::BatchOp> batch_ops;
+  batch_ops.reserve(num_batch);
+  TensorValue input;
+  {
+    std::vector<ScopedMapBinding<SequentialDimValueMap>> iv_bindings;
+    iv_bindings.reserve(num_batch);
+    for (int64_t k = 0; k < num_batch; ++k) {
+      SmallVector<int64_t> res_shape(padded_batch_dims.begin() + k,
+                                     padded_batch_dims.end());
+      llvm::append_range(res_shape, input_padded_shape);
+      auto res_type = mlir::RankedTensorType::get(res_shape, input_elem_type);
+      auto batch_op = xtile::BatchOp::create(
+          b, mlir::TypeRange{res_type}, mlir::ValueRange{}, batch_counts[k]);
+      mlir::Block* body = b.createBlock(&batch_op.getBody(), {},
+                                        {b.getIndexType()}, {b.getLoc()});
+      b.setInsertionPointToStart(body);
+      ABSL_ASSIGN_OR_RETURN(ScopedMapBinding<SequentialDimValueMap> binding,
+                       emitter_ctx.MapSymbolIdToSequentialDimValueScoped(
+                           win_dims[k]->id, body->getArgument(0),
+                           Interval{0, win_dims[k]->dimension_size - 1}));
+      iv_bindings.push_back(std::move(binding));
+      batch_ops.push_back(batch_op);
+    }
+    ABSL_ASSIGN_OR_RETURN(input, EmitOperandOrSingleRegion(emitter_ctx, tiled_rw,
+                                                      /*operand_index=*/0));
+    TF_RET_CHECK(input.getType() == inner_input_type);
+  }
+  input = UnwindBatchOps(b, batch_ops, input);
+
+  TensorValue init_value =
+      emitter_ctx.TiledHloToTensorValue(*tiled_rw.operand(1));
+  ABSL_ASSIGN_OR_RETURN(
+      input, MaskReduceWindowInput(emitter_ctx, *rw, output_tile, batch_counts,
+                                   input, init_value));
+
+  SmallVector<int64_t> reduce_dims;
+  if (num_batch == 0) {
+    // All window dimensions have size 1: expand a unit leading axis and reduce
+    // it with `init_value`.
+    SmallVector<int64_t> expanded_shape = {1};
+    llvm::append_range(expanded_shape, input.getType().getShape());
+    input = ReshapeTo(b, input, expanded_shape);
+    reduce_dims.push_back(0);
+  } else {
+    reduce_dims.resize(num_batch);
+    absl::c_iota(reduce_dims, 0);
+  }
+  stablehlo::ReduceOp reduction = stablehlo::ReduceOp::create(
+      b, {input}, {init_value}, b.getDenseI64ArrayAttr(reduce_dims));
+  ABSL_RETURN_IF_ERROR(EmitReduceComputation(b, rw->to_apply(), reduction));
+  return mlir::cast<TensorValue>(reduction.getResult(0));
+}
+
 absl::StatusOr<std::variant<TensorValue, EmittedResults>>
 EmitTiledHloInstructionImpl(EmitterContext& emitter_ctx,
                             const TiledHloInstruction& tiled_hlo) {
@@ -2937,6 +3218,9 @@ EmitTiledHloInstructionImpl(EmitterContext& emitter_ctx,
   }
   if (hlo->opcode() == HloOpcode::kGather) {
     return EmitGather(emitter_ctx, tiled_hlo);
+  }
+  if (hlo->opcode() == HloOpcode::kReduceWindow) {
+    return EmitReduceWindow(emitter_ctx, tiled_hlo);
   }
   if (hlo->opcode() == HloOpcode::kRaggedDot) {
     return EmitRaggedDot(emitter_ctx, tiled_hlo);

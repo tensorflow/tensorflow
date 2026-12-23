@@ -176,6 +176,8 @@ message DebugOptions {
     EXPERIMENTAL_TILING_OPTION_NEW_CONFIG = 3;
     // Enables gather support in Triton/XTile codegen.
     EXPERIMENTAL_TILING_OPTION_GATHER = 4;
+    // Enables reduce-window support in Triton/XTile codegen.
+    EXPERIMENTAL_TILING_OPTION_REDUCE_WINDOW = 5;
   }
 
   //--------------------------------------------------------------------------//

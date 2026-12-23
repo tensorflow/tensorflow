@@ -1,0 +1,44 @@
+// RUN: fusion_to_triton %s 2>&1 | FileCheck %s --check-prefixes=CHECK-ERROR
+// RUN: fusion_to_triton --xla_experimental_tiling_options=reduce_window %s | FileCheck %s
+
+// CHECK-ERROR: Reduce-window codegen requires xla_experimental_tiling_options=reduce_window.
+
+add_fn {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT sum = f32[] add(lhs, rhs)
+}
+
+fusion {
+  p0 = f32[10,16]{1,0} parameter(0)
+  bias = f32[10]{0} parameter(1)
+  tr = f32[16,10]{1,0} transpose(p0), dimensions={1,0}
+  bcast = f32[16,10]{1,0} broadcast(bias), dimensions={1}
+  add = f32[16,10]{1,0} add(tr, bcast)
+  init = f32[] constant(0)
+  ROOT rw = f32[14,10]{1,0} reduce-window(add, init),
+    window={size=3x1 stride=1x1}, to_apply=add_fn
+}
+// CHECK: xtile.entry_func @triton_fn(%[[P0:[^:]+]]: memref<10x16xf32>, %[[BIAS:[^:]+]]: memref<10xf32>, %[[OUT:[^:]+]]: memref<14x10xf32>
+// CHECK: %[[BIAS_TILE:.*]] = xtile.extract %[[BIAS]]{{.*}} -> tensor<8xf32>
+// CHECK: %[[SRC:.*]] = xtile.gather %[[P0]]{{.*}}strides = [1, 1], batch_bounds = [3], window_dims = [1], window_steps = [1]> : memref<10x16xf32> -> tensor<4x8x4xf32>
+// CHECK: %[[TR:.*]] = tt.trans %[[SRC]] {order = array<i32: 0, 2, 1>} : tensor<4x8x4xf32> -> tensor<4x4x8xf32>
+// CHECK: %[[BCAST:.*]] = tt.broadcast {{.*}} : tensor<1x1x8xf32> -> tensor<4x4x8xf32>
+// CHECK: %[[ADD:.*]] = arith.addf %[[TR]], %[[BCAST]] : tensor<4x4x8xf32>
+// CHECK: %[[MASKED:.*]] = arith.select {{.*}}, %[[ADD]], {{.*}} : tensor<4x4x8xi1>, tensor<4x4x8xf32>
+// CHECK: %[[RED:.*]] = "tt.reduce"(%[[MASKED]]) <{axis = 0 : i32}>
+// CHECK: xtile.insert {{.*}} into %[[OUT]]{{.*}} : tensor<4x8xf32> -> memref<14x10xf32>
+
+ENTRY main {
+  p0 = f32[10,16]{1,0} parameter(0)
+  bias = f32[10]{0} parameter(1)
+  ROOT triton_fusion = f32[14,10]{1,0} fusion(p0, bias), kind=kCustom,
+    calls=fusion, backend_config={
+      "fusion_backend_config":{
+        "kind":"__triton",
+        "block_level_fusion_config":{
+          "output_tiles":[{"sizes":["4","8"]}],
+          "num_warps":"4",
+          "num_ctas":"1",
+          "num_stages":"1"}}}
+}

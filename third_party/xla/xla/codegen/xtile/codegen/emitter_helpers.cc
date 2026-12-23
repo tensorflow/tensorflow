@@ -507,7 +507,8 @@ absl::StatusOr<SmallVector<Value>> EmitterContext::EvaluateTilingParameters(
       case TilingSpace::DimensionSemantics::kReplica:
         dim_replacements[dim] = schedule_.GetPidExpr(dim);
         break;
-      case TilingSpace::DimensionSemantics::kSequential: {
+      case TilingSpace::DimensionSemantics::kSequential:
+      case TilingSpace::DimensionSemantics::kWindowIndex: {
         dim_replacements[dim] =
             CreateSymbolExpr(symbol_count++, dim_values.size(), mlir_context);
         auto [value, range] = GetSequentialDimValue(TiledDimId(dim));
