@@ -384,7 +384,7 @@ class ASBSBatch : public Batch<TaskType> {
         traceme_context_id_(traceme_context_id),
         is_warmup_(is_warmup) {}
 
-  ~ASBSBatch() override {}
+  ~ASBSBatch() override = default;
 
   ASBSQueue<TaskType>* queue() const { return queue_; }
 
