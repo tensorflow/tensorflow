@@ -3,6 +3,8 @@
 `rocm_configure` depends on the following environment variables:
 
   * `TF_NEED_ROCM`: Whether to enable building with ROCm.
+  * `ROCM_PATH`: The local ROCm installation path, used as the install path
+    of the ROCm toolkit.
   * `TF_SYSROOT`: The sysroot to use when compiling.
   * `TF_ROCM_AMDGPU_TARGETS`: The AMDGPU targets.
   * `TF_ROCM_CUSTOM_RPATHS`: Colon-separated directories added as rpaths to
@@ -10,13 +12,12 @@
   * `TF_ROCM_RBE_DOCKER_IMAGE`: Docker image to be used in rbe worker to execute the action
   * `TF_ROCM_RBE_SINGLE_GPU_POOL`: The name of the rbe pool used to execute single gpu tests
   * `TF_ROCM_RBE_MULTI_GPU_POOL`: The name of the rbe pool used to execute multi gpu tests
+
+The ROCm distribution itself is not set up here: it comes from the `rocm_dist`
+attribute, by default `@rocm_hermetic_dist` from rules_ml_toolchain, which
+downloads it from `ML_TOOLCHAIN_HIPCC_ROCM_DISTRO_URL` or symlinks `ROCM_PATH`.
 """
 
-load(
-    "//third_party/gpus/rocm:rocm_redist.bzl",
-    "create_rocm_distro",
-    "rocm_redist",
-)
 load(
     "//third_party/remote_config:common.bzl",
     "config_repo_label",
@@ -41,14 +42,10 @@ _TF_ROCM_CONFIG_REPO = "TF_ROCM_CONFIG_REPO"
 _TF_ROCM_CUSTOM_RPATHS = "TF_ROCM_CUSTOM_RPATHS"
 _GCC_HOST_COMPILER_PREFIX = "GCC_HOST_COMPILER_PREFIX"
 _DISTRIBUTION_PATH = "rocm/rocm_dist"
-_ROCM_DISTRO_VERSION = "ROCM_DISTRO_VERSION"
-_ROCM_DISTRO_URL = "ROCM_DISTRO_URL"
-_ROCM_DISTRO_HASH = "ROCM_DISTRO_HASH"
-_ROCM_DISTRO_LINKS = "ROCM_DISTRO_LINKS"
 _TMPDIR = "TMPDIR"
 
-# Default hermetic ROCm redistributable version
-_DEFAULT_ROCM_DISTRO_VERSION = "rocm_latest_multiarch"
+# The ROCm distribution set up by rules_ml_toolchain.
+_DEFAULT_ROCM_DIST = "@rocm_hermetic_dist//:rocm_root"
 
 _TF_ROCM_RBE_DOCKER_IMAGE = "TF_ROCM_RBE_DOCKER_IMAGE"
 _TF_ROCM_RBE_POOL = "TF_ROCM_RBE_POOL"
@@ -66,67 +63,6 @@ def auto_configure_fail(msg):
     red = "\033[0;31m"
     no_color = "\033[0m"
     fail("\n%sROCm Configuration Error:%s %s\n" % (red, no_color, msg))
-
-# ROCm download helper functions
-
-def _get_file_name(url):
-    """Extracts filename from URL."""
-    last_slash_index = url.rfind("/")
-    return url[last_slash_index + 1:]
-
-def _download_package(repository_ctx, pkg):
-    """Downloads and extracts a ROCm package.
-
-    Args:
-        repository_ctx: The repository context.
-        pkg: Package dict with 'url', 'sha256', and optional 'sub_package'.
-    """
-    file_name = _get_file_name(pkg["url"])
-    repository_ctx.report_progress("Downloading and extracting {}, expected hash is {}".format(pkg["url"], pkg["sha256"]))
-    repository_ctx.download_and_extract(
-        url = pkg["url"],
-        output = _DISTRIBUTION_PATH,
-        sha256 = pkg["sha256"],
-        type = "zip" if pkg["url"].endswith(".whl") else "",
-    )
-
-    if pkg.get("sub_package", None):
-        repository_ctx.report_progress("Extracting {}".format(pkg["sub_package"]))
-        repository_ctx.extract(
-            archive = "{}/{}".format(_DISTRIBUTION_PATH, pkg["sub_package"]),
-            output = _DISTRIBUTION_PATH,
-        )
-
-    repository_ctx.delete(file_name)
-
-def _setup_rocm_distro_dir_impl(repository_ctx, rocm_distro):
-    """Downloads and sets up a ROCm distribution.
-
-    Args:
-        repository_ctx: The repository context.
-        rocm_distro: ROCm distribution struct from rocm_redist.
-
-    Returns:
-        ROCm config struct from _get_rocm_config.
-    """
-    repository_ctx.file("rocm/.index")
-    for pkg in rocm_distro.packages:
-        _download_package(repository_ctx, pkg)
-
-    for entry in rocm_distro.required_softlinks:
-        repository_ctx.symlink(
-            "{}/{}".format(_DISTRIBUTION_PATH, entry.target),
-            "{}/{}".format(_DISTRIBUTION_PATH, entry.link),
-        )
-
-    bash_bin = get_bash_bin(repository_ctx)
-
-    # Canonical path helper
-    def _canonical_path(p):
-        parts = [x for x in p.split("/") if x != ""]
-        return "/".join(parts) if parts else ""
-
-    return _get_rocm_config(repository_ctx, bash_bin, _canonical_path("{}/{}".format(_DISTRIBUTION_PATH, rocm_distro.rocm_root)), "")
 
 def verify_build_defines(params):
     """Verify all variables that crosstool/BUILD.rocm.tpl expects are substituted.
@@ -320,42 +256,28 @@ def _remove_root_dir(path, root_dir):
     return path
 
 def _setup_rocm_distro_dir(repository_ctx):
-    """Sets up the rocm hermetic installation directory to be used in hermetic build"""
-    bash_bin = get_bash_bin(repository_ctx)
+    """Links the ROCm distribution of the rocm_dist attribute into the repository.
 
-    # Check if ROCM_PATH is set (highest priority) - symlink instead of download
-    rocm_path = repository_ctx.os.environ.get("ROCM_PATH")
-    if rocm_path:
-        repository_ctx.report_progress("Using ROCm from ROCM_PATH: {}".format(rocm_path))
-        repository_ctx.file("rocm/.index")
+    Args:
+        repository_ctx: The repository context.
 
-        # Symlink the ROCM_PATH to rocm_dist
-        repository_ctx.symlink(rocm_path, _DISTRIBUTION_PATH)
-        return _get_rocm_config(repository_ctx, bash_bin, _DISTRIBUTION_PATH, rocm_path)
+    Returns:
+        ROCm config struct from _get_rocm_config.
+    """
 
-    # Check for custom URL-based distro (second priority)
-    rocm_distro_url = repository_ctx.os.environ.get(_ROCM_DISTRO_URL)
-    if rocm_distro_url:
-        rocm_distro_hash = repository_ctx.os.environ.get(_ROCM_DISTRO_HASH)
-        if not rocm_distro_hash:
-            fail("{} environment variable is required".format(_ROCM_DISTRO_HASH))
-        elif rocm_distro_hash == "no_hash":
-            rocm_distro_hash = ""
-        rocm_distro_links = repository_ctx.os.environ.get(_ROCM_DISTRO_LINKS, "")
-        rocm_distro = create_rocm_distro(rocm_distro_url, rocm_distro_hash, rocm_distro_links)
-        return _setup_rocm_distro_dir_impl(repository_ctx, rocm_distro)
+    # rocm_dist names a target in the distribution repository's root package,
+    # next to the rocm_dist directory that holds the distribution.
+    rocm_dist_path = repository_ctx.path(repository_ctx.attr.rocm_dist).dirname.get_child("rocm_dist")
+    if not rocm_dist_path.exists:
+        auto_configure_fail("ROCm distribution not found: {}".format(rocm_dist_path))
 
-    # Check for hermetic redistributable or use default (lowest priority)
-    rocm_distro_version = repository_ctx.os.environ.get(_ROCM_DISTRO_VERSION, _DEFAULT_ROCM_DISTRO_VERSION)
+    repository_ctx.file("rocm/.index")
+    repository_ctx.symlink(rocm_dist_path, _DISTRIBUTION_PATH)
 
-    if rocm_distro_version not in rocm_redist:
-        fail("Unknown ROCM_DISTRO_VERSION: {}. Available versions: {}".format(
-            rocm_distro_version,
-            ", ".join(rocm_redist.keys()),
-        ))
-
-    repository_ctx.report_progress("Downloading hermetic ROCm distribution: {}".format(rocm_distro_version))
-    return _setup_rocm_distro_dir_impl(repository_ctx, rocm_redist[rocm_distro_version])
+    # A local ROCm is symlinked by the distribution repository; keep its path as
+    # the install path, as a downloaded distribution has none.
+    install_path = repository_ctx.os.environ.get("ROCM_PATH", "")
+    return _get_rocm_config(repository_ctx, get_bash_bin(repository_ctx), _DISTRIBUTION_PATH, install_path)
 
 def _parse_clang_version(version_name):
     """Returns a comparable key for numeric-aware sorting of clang versions."""
@@ -578,10 +500,6 @@ _ENVIRONS = [
     _TF_ROCM_RBE_POOL,
     _TF_ROCM_RBE_SINGLE_GPU_POOL,
     _TF_ROCM_RBE_MULTI_GPU_POOL,
-    _ROCM_DISTRO_VERSION,
-    _ROCM_DISTRO_URL,
-    _ROCM_DISTRO_HASH,
-    _ROCM_DISTRO_LINKS,
     _TMPDIR,
 ]
 
@@ -591,6 +509,10 @@ remote_rocm_configure = repository_rule(
     remotable = True,
     attrs = {
         "environ": attr.string_dict(),
+        "rocm_dist": attr.label(
+            default = _DEFAULT_ROCM_DIST,
+            doc = "A target in the root package of the ROCm distribution repository.",
+        ),
         "_find_rocm_config": attr.label(
             default = Label("//third_party/gpus:find_rocm_config.py"),
         ),
@@ -601,6 +523,10 @@ rocm_configure = repository_rule(
     implementation = _rocm_autoconf_impl,
     environ = _ENVIRONS + [_TF_ROCM_CONFIG_REPO],
     attrs = {
+        "rocm_dist": attr.label(
+            default = _DEFAULT_ROCM_DIST,
+            doc = "A target in the root package of the ROCm distribution repository.",
+        ),
         "_find_rocm_config": attr.label(
             default = Label("//third_party/gpus:find_rocm_config.py"),
         ),

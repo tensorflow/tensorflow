@@ -455,14 +455,11 @@ register_toolchains("@rules_ml_toolchain//cc:linux_aarch64_linux_aarch64_cuda")
 
 ### Other local config repos
 rocm_configure = use_extension("@xla//third_party/extensions:rocm_configure.bzl", "rocm_configure_ext")
-use_repo(rocm_configure, "config_rocm_hipcc", "local_config_rocm")
+use_repo(rocm_configure, "local_config_rocm")
 
+# Sets up the ROCm distribution from ML_TOOLCHAIN_HIPCC_ROCM_DISTRO_URL/HASH or ROCM_PATH.
 rocm_hermetic = use_extension("@rules_ml_toolchain//extensions:rocm_hermetic_download.bzl", "rocm_hermetic_download_ext")
-
-override_repo(
-    rocm_hermetic,
-    config_rocm_hipcc = "config_rocm_hipcc",
-)
+use_repo(rocm_hermetic, "config_rocm_hipcc", "rocm_hermetic_dist")
 
 tensorrt_configure = use_extension("@xla//third_party/extensions:tensorrt_configure.bzl", "tensorrt_configure_ext")
 use_repo(tensorrt_configure, "local_config_tensorrt")
