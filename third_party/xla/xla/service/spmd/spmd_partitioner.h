@@ -475,6 +475,11 @@ class PartitionedHlo {
     // represents a unique way of grouping devices.
     absl::flat_hash_map<std::string, std::unique_ptr<ReshardCache>>
         groupd_caches;
+    // Cached in-group partition IDs emitted in a given SpmdBuilder for a given
+    // outer partition_id instruction.
+    absl::flat_hash_map<std::pair<const SpmdBuilder*, const HloInstruction*>,
+                        HloInstruction*>
+        in_group_partition_id_cache;
   };
   struct PartitioningState {
     PartitioningState();

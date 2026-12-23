@@ -451,6 +451,14 @@ HloInstruction* GetInGroupPartitionId(
     HloInstruction* partition_id,
     const hlo_sharding_util::DeviceGroupTileAssignment& device_groups,
     SpmdBuilder* b) {
+  if (device_groups.num_devices_per_group() == 1) {
+    return b->AddInstruction(
+        HloInstruction::CreateConstant(LiteralUtil::Zero(U32)));
+  }
+  if (device_groups.num_groups() == 1 && device_groups.has_iota() &&
+      device_groups.iota()->reshape_dims().size() == 1) {
+    return partition_id;
+  }
   std::vector<uint32_t> in_group_ids(device_groups.num_total_devices());
   for (uint32_t i = 0; i < device_groups.num_groups(); ++i) {
     for (uint32_t j = 0; j < device_groups.num_devices_per_group(); ++j) {
@@ -2604,8 +2612,6 @@ PartitionedHlo::PartitioningState CreatePerGroupPartitioningState(
   auto result = state;
   result.collective_ops_creator = GetPerGroupCollectiveOpsCreator(
       state.collective_ops_creator, device_groups);
-  result.partition_id =
-      GetInGroupPartitionId(state.partition_id, device_groups, b);
 
   std::string key;
   // If the device groups are an iota, use the iota string as the key.
@@ -2626,6 +2632,14 @@ PartitionedHlo::PartitioningState CreatePerGroupPartitioningState(
     grouped_cache = std::make_unique<PartitionedHlo::ReshardCache>();
   }
   result.reshard_cache = grouped_cache.get();
+
+  HloInstruction*& cached_partition_id =
+      grouped_cache->in_group_partition_id_cache[{b, state.partition_id}];
+  if (cached_partition_id == nullptr) {
+    cached_partition_id =
+        GetInGroupPartitionId(state.partition_id, device_groups, b);
+  }
+  result.partition_id = cached_partition_id;
   return result;
 }
 
