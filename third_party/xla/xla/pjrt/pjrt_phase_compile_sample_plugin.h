@@ -32,6 +32,7 @@ limitations under the License.
 #include "xla/pjrt/c/pjrt_c_api.h"
 #include "xla/pjrt/c/pjrt_c_api_phase_compile_extension.h"
 #include "xla/pjrt/maybe_owning_mlir_module.h"
+#include "xla/pjrt/pjrt_abi_version.h"
 #include "xla/pjrt/pjrt_compiler.h"
 #include "xla/pjrt/pjrt_executable.h"
 #include "xla/pjrt/pjrt_layout.h"
@@ -130,6 +131,8 @@ class SampleRelocatable : public xla::PjRtRelocatable {
   GetParameterOutputAliases() const override {
     return param_output_aliases_;
   }
+  absl::StatusOr<std::unique_ptr<xla::PjRtExecutableAbiVersion>> GetAbiVersion()
+      const override;
 
  private:
   std::string name_;

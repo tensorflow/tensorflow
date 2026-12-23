@@ -31,6 +31,7 @@ limitations under the License.
 #include "xla/pjrt/c/pjrt_c_api.h"
 #include "xla/pjrt/c/pjrt_c_api_phase_compile_extension.h"
 #include "xla/pjrt/maybe_owning_mlir_module.h"
+#include "xla/pjrt/pjrt_abi_version.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/pjrt_compiler.h"
 #include "xla/pjrt/pjrt_executable.h"
@@ -70,6 +71,10 @@ class PjRtCApiRelocatable : public PjRtRelocatable {
   GetOutputLayouts() const override;
   absl::StatusOr<std::vector<std::pair<int64_t, int64_t>>>
   GetParameterOutputAliases() const override;
+  absl::StatusOr<std::unique_ptr<PjRtExecutableAbiVersion>> GetAbiVersion()
+      const override {
+    return absl::UnimplementedError("GetAbiVersion is not implemented.");
+  }
 
   const PJRT_Api* pjrt_c_api() const { return c_api_; }
   PJRT_Relocatable* c_relocatable() const { return relocatable_.get(); }

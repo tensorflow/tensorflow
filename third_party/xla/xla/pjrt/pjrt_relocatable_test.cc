@@ -35,11 +35,13 @@ limitations under the License.
 #include "xla/debug_options_flags.h"
 #include "xla/layout_util.h"
 #include "xla/pjrt/maybe_owning_mlir_module.h"
+#include "xla/pjrt/pjrt_abi_version.h"
 #include "xla/pjrt/pjrt_compiler.h"
 #include "xla/pjrt/pjrt_layout.h"
 #include "xla/pjrt/pjrt_phase_compile_sample_plugin.h"
 #include "xla/pjrt/plugin/xla_cpu/cpu_topology.h"
 #include "xla/pjrt/plugin/xla_cpu/cpu_topology_description.h"
+#include "xla/pjrt/proto/pjrt_abi_version.pb.h"
 #include "xla/util.h"
 #include "xla/xla_data.pb.h"
 
@@ -131,6 +133,15 @@ TEST_F(PjRtRelocatableTest, BasicMetadataAndSingleOutput) {
 
   EXPECT_THAT(relocatable->GetParameterOutputAliases(),
               absl_testing::IsOkAndHolds(IsEmpty()));
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtExecutableAbiVersion> abi_version,
+                       relocatable->GetAbiVersion());
+  ASSERT_NE(abi_version, nullptr);
+  EXPECT_EQ(abi_version->platform_id(), CpuId());
+  ASSERT_OK_AND_ASSIGN(PjRtExecutableAbiVersionProto abi_proto,
+                       abi_version->ToProto());
+  EXPECT_EQ(abi_proto.platform(), CpuId());
+  EXPECT_EQ(abi_proto.version(), "sample_relocatable_abi_v1");
 }
 
 TEST_F(PjRtRelocatableTest, MultipleOutputsAndAliases) {
@@ -240,6 +251,22 @@ TEST_F(PjRtRelocatableTest, SerializeAndDeserializeRoundTrip) {
   for (size_t i = 0; i < orig_out_layouts.size(); ++i) {
     EXPECT_EQ(*deser_out_layouts[i], *orig_out_layouts[i]);
   }
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtExecutableAbiVersion> orig_abi_version,
+      original->GetAbiVersion());
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtExecutableAbiVersion> deser_abi_version,
+      deserialized->GetAbiVersion());
+  ASSERT_NE(orig_abi_version, nullptr);
+  ASSERT_NE(deser_abi_version, nullptr);
+  EXPECT_EQ(deser_abi_version->platform_id(), orig_abi_version->platform_id());
+  ASSERT_OK_AND_ASSIGN(PjRtExecutableAbiVersionProto orig_abi_proto,
+                       orig_abi_version->ToProto());
+  ASSERT_OK_AND_ASSIGN(PjRtExecutableAbiVersionProto deser_abi_proto,
+                       deser_abi_version->ToProto());
+  EXPECT_EQ(deser_abi_proto.platform(), orig_abi_proto.platform());
+  EXPECT_EQ(deser_abi_proto.version(), orig_abi_proto.version());
 }
 
 }  // namespace

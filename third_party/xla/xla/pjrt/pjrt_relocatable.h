@@ -24,6 +24,7 @@ limitations under the License.
 
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "xla/pjrt/pjrt_abi_version.h"
 #include "xla/pjrt/pjrt_layout.h"
 #include "xla/util.h"
 #include "xla/xla_data.pb.h"
@@ -36,9 +37,9 @@ namespace xla {
 // same purpose of the allowing one to compile a subset of a program
 // separately.
 //
-// Relocatables do not currently support ABI versioning, so users of
-// relocatables must ensure that the same compiler is producing and
-// consuming them.
+// Relocatables do not currently guarantee ABI stability across compiler
+// versions, so users of relocatables must ensure that the same compiler is
+// producing and consuming them.
 class PjRtRelocatable {
  public:
   virtual ~PjRtRelocatable() = default;
@@ -89,6 +90,10 @@ class PjRtRelocatable {
   // Returns which pairs of parameters and outputs may alias.
   virtual absl::StatusOr<std::vector<std::pair<int64_t, int64_t>>>
   GetParameterOutputAliases() const = 0;
+
+  // Returns the ABI version of this relocatable.
+  virtual absl::StatusOr<std::unique_ptr<PjRtExecutableAbiVersion>>
+  GetAbiVersion() const = 0;
 };
 
 }  // namespace xla

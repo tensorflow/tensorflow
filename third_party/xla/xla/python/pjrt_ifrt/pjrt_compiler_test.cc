@@ -34,6 +34,7 @@ limitations under the License.
 #include "xla/hlo/builder/xla_computation.h"
 #include "xla/layout.h"
 #include "xla/pjrt/maybe_owning_mlir_module.h"
+#include "xla/pjrt/pjrt_abi_version.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/pjrt_common.h"
 #include "xla/pjrt/pjrt_compiler.h"
@@ -196,6 +197,10 @@ class FakePjRtRelocatable final : public xla::PjRtRelocatable {
   absl::StatusOr<std::vector<std::pair<int64_t, int64_t>>>
   GetParameterOutputAliases() const override {
     return std::vector<std::pair<int64_t, int64_t>>{};
+  }
+  absl::StatusOr<std::unique_ptr<xla::PjRtExecutableAbiVersion>> GetAbiVersion()
+      const override {
+    return absl::UnimplementedError("GetAbiVersion is not implemented.");
   }
 };
 

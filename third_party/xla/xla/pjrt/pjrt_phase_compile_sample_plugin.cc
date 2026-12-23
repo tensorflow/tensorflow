@@ -58,13 +58,16 @@ limitations under the License.
 #include "xla/pjrt/c/pjrt_c_api_status_utils.h"
 #include "xla/pjrt/c/pjrt_c_api_wrapper_impl.h"
 #include "xla/pjrt/maybe_owning_mlir_module.h"
+#include "xla/pjrt/pjrt_abi_version.h"
 #include "xla/pjrt/pjrt_client.h"
+#include "xla/pjrt/pjrt_common.h"
 #include "xla/pjrt/pjrt_compiler.h"
 #include "xla/pjrt/pjrt_executable.h"
 #include "xla/pjrt/pjrt_layout.h"
 #include "xla/pjrt/pjrt_relocatable.h"
 #include "xla/pjrt/plugin/xla_cpu/cpu_client_options.h"
 #include "xla/pjrt/plugin/xla_cpu/xla_cpu_pjrt_client.h"
+#include "xla/pjrt/proto/pjrt_abi_version.pb.h"
 #include "xla/pjrt/proto/pjrt_partial_program.pb.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
@@ -382,6 +385,27 @@ SampleRelocatable::GetOutputLayouts() const {
     layouts.push_back(std::make_shared<const xla::PjRtLayout>(shape.layout()));
   }
   return layouts;
+}
+
+namespace {
+
+class SampleExecutableAbiVersion final : public xla::PjRtExecutableAbiVersion {
+ public:
+  absl::StatusOr<xla::PjRtExecutableAbiVersionProto> ToProto() const override {
+    xla::PjRtExecutableAbiVersionProto proto;
+    proto.set_platform(xla::CpuId());
+    proto.set_version("sample_relocatable_abi_v1");
+    return proto;
+  }
+
+  xla::PjRtPlatformId platform_id() const override { return xla::CpuId(); }
+};
+
+}  // namespace
+
+absl::StatusOr<std::unique_ptr<xla::PjRtExecutableAbiVersion>>
+SampleRelocatable::GetAbiVersion() const {
+  return std::make_unique<SampleExecutableAbiVersion>();
 }
 
 absl::Status SamplePhaseCompiler::RegisterAllPhases() {
