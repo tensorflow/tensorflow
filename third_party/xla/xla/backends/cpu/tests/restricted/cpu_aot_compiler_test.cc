@@ -38,6 +38,7 @@ limitations under the License.
 #include "xla/backends/cpu/codegen/ir_compiler.h"
 #include "xla/backends/cpu/codegen/shared_object_linker.h"
 #include "xla/backends/cpu/runtime/function_library.h"
+#include "xla/backends/cpu/runtime/shared_object_function_library.h"
 #include "xla/backends/cpu/target_machine_options.h"
 #include "xla/debug_options_flags.h"
 #include "xla/error_spec.h"
@@ -121,11 +122,24 @@ bool IsLlvmTargetAvailable(absl::string_view triple) {
              llvm::Triple(llvm::StringRef(triple)), error) != nullptr;
 }
 
+class CpuAotExecutionTest : public CpuAotCompilerTest,
+                            public ::testing::WithParamInterface<bool> {
+ protected:
+  void SetUp() override {
+    CpuAotCompilerTest::SetUp();
+    if (GetParam() && !SharedObjectFunctionLibrary::IsSupported()) {
+      GTEST_SKIP()
+          << "Shared objects are only supported on Linux x86-64 and aarch64";
+    }
+  }
+};
+
 // Separate from cpu_compiler_test.cc because we have to use HloTestBaseLegacy
 // to get the HloRunnerLegacy since HloRunnerAgnosticTestBase doesn't support
 // AOT compilation.
 // TODO(basioli): Unify this test with the gpu_compiler one.
-TEST_F(CpuAotCompilerTest, AheadOfTimeCompilation) {
+TEST_P(CpuAotExecutionTest, AheadOfTimeCompilation) {
+  const bool use_shared_object = GetParam();
   constexpr absl::string_view kHloAdd1 = R"(
 add1 {
   p = s32[] parameter(0)
@@ -162,13 +176,16 @@ ENTRY e {
       /*triple=*/kTargetTripleForHost, /*cpu_name=*/kTargetCpuForHost,
       /*features=*/"",
       /*entry_point_name=*/"entry",
-      /*relocation_model=*/CpuAotCompilationOptions::RelocationModel::BigPic);
+      /*relocation_model=*/
+      use_shared_object ? CpuAotCompilationOptions::RelocationModel::SmallPic
+                        : CpuAotCompilationOptions::RelocationModel::BigPic);
   aot_options->set_executor(stream_exec);
   aot_options->set_sanitize_memory(IrCompiler::HostMsanEnabled());
   aot_options->set_sanitize_memory_track_origins(
       IrCompiler::HostMsanTrackOrigins());
 
-  auto test = [this, &compiler, aot_options = std::move(aot_options)](
+  auto test = [this, compiler, use_shared_object,
+               aot_options = std::move(aot_options)](
                   absl::string_view test_name, absl::string_view hlo, int input,
                   int expected_result) {
     SCOPED_TRACE(test_name);
@@ -183,9 +200,26 @@ ENTRY e {
     if (IrCompiler::HostMsanEnabled()) {
       EXPECT_TRUE(absl::StrContains(serialized_aot_result, "__msan_"));
     }
-    ASSERT_OK_AND_ASSIGN(
-        std::unique_ptr<CompiledModule> aot_result,
-        compiler->LoadAotCompilationResult(serialized_aot_result));
+    std::unique_ptr<CompiledModule> aot_result;
+    if (use_shared_object) {
+      CompilationResultProto proto;
+      ASSERT_TRUE(proto.ParseFromString(serialized_aot_result));
+      ASSERT_OK_AND_ASSIGN(
+          SharedObjectProto shared_object,
+          LinkSharedObject(
+              proto.object_files(),
+              absl::AnySpan<const std::string>(proto.compiled_symbols(),
+                                               &SymbolProto::name),
+              proto.target_machine_options().triple(),
+              /*allow_msan_symbols=*/IrCompiler::HostMsanEnabled()));
+      *proto.mutable_shared_object() = std::move(shared_object);
+      ASSERT_OK_AND_ASSIGN(aot_result,
+                           CpuAotLoader::LoadAotCompilationResult(
+                               proto, LoadFunctionLibraryWithSharedObject));
+    } else {
+      ASSERT_OK_AND_ASSIGN(aot_result, compiler->LoadAotCompilationResult(
+                                           serialized_aot_result));
+    }
 
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<Executable> executable,
                          std::move(*aot_result).LoadExecutable());
@@ -207,6 +241,12 @@ ENTRY e {
   test("Test kHloAdd1", kHloAdd1, 1, 2);
   test("Test kHloAdd2", kHloAdd2, 1, 3);
 }
+
+INSTANTIATE_TEST_SUITE_P(CpuAotExecutionTestSuite, CpuAotExecutionTest,
+                         ::testing::Bool(),
+                         [](const ::testing::TestParamInfo<bool>& info) {
+                           return info.param ? "SharedObject" : "Orc";
+                         });
 
 TEST_F(CpuAotCompilerTest,
        ExportedExecutableTargetMachineOptionsMatchTheCompilationMachine) {

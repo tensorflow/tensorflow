@@ -20,6 +20,8 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/status/status.h"
+#include "absl/status/statusor.h"
+#include "xla/backends/cpu/runtime/shared_object_function_library.h"
 #include "xla/client/client_library.h"
 #include "xla/client/executable_build_options.h"
 #include "xla/client/local_client.h"
@@ -27,21 +29,36 @@ limitations under the License.
 #include "xla/executable_run_options.h"
 #include "xla/literal.h"
 #include "xla/literal_util.h"
+#include "xla/service/compiled_module.h"
+#include "xla/service/cpu/cpu_aot_loader.h"
+#include "xla/service/cpu/shared_object_function_library_loader.h"
 #include "xla/service/platform_util.h"
 #include "xla/service/shaped_buffer.h"
 #include "xla/tests/literal_test_util.h"
+#include "xla/tsl/platform/test.h"
 #include "tsl/platform/env.h"
 #include "tsl/platform/path.h"
-#include "tsl/platform/test.h"
 
 namespace xla {
 namespace xla_compile {
 namespace {
 
-TEST(XlaCompileTest, LoadCpuExecutable) {
-  std::string path =
-      tsl::io::JoinPath(tsl::testing::XlaSrcRoot(), "service",
-                        "xla_aot_compile_stablehlo_test_cpu_executable");
+class XlaCompileStablehloTest : public ::testing::TestWithParam<bool> {
+ protected:
+  void SetUp() override {
+    if (GetParam() && !cpu::SharedObjectFunctionLibrary::IsSupported()) {
+      GTEST_SKIP()
+          << "Shared objects are only supported on Linux x86-64 and aarch64";
+    }
+  }
+};
+
+TEST_P(XlaCompileStablehloTest, LoadCpuExecutable) {
+  const bool use_shared_object = GetParam();
+  std::string path = tsl::io::JoinPath(
+      tsl::testing::XlaSrcRoot(), "service",
+      use_shared_object ? "xla_aot_compile_stablehlo_test_cpu_executable_so"
+                        : "xla_aot_compile_stablehlo_test_cpu_executable");
   std::string serialized_aot_result;
   ASSERT_OK(
       tsl::ReadFileToString(tsl::Env::Default(), path, &serialized_aot_result));
@@ -60,9 +77,18 @@ TEST(XlaCompileTest, LoadCpuExecutable) {
 
   // Load from AOT result.
   ExecutableBuildOptions executable_build_options;
-
-  auto local_executable_or_status =
-      client->Load(serialized_aot_result, executable_build_options);
+  absl::StatusOr<std::unique_ptr<LocalExecutable>> local_executable_or_status;
+  if (use_shared_object) {
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<CompiledModule> aot_result,
+        cpu::CpuAotLoader::LoadAotCompilationResult(
+            serialized_aot_result, cpu::LoadFunctionLibraryWithSharedObject));
+    local_executable_or_status =
+        client->Load(std::move(aot_result), executable_build_options);
+  } else {
+    local_executable_or_status =
+        client->Load(serialized_aot_result, executable_build_options);
+  }
   if (!local_executable_or_status.ok()) {
     EXPECT_EQ(local_executable_or_status.status().code(),
               absl::StatusCode::kInvalidArgument);
@@ -101,6 +127,12 @@ TEST(XlaCompileTest, LoadCpuExecutable) {
                                             axpy_result_literal,
                                             xla::ErrorSpec(0.01f));
 }
+
+INSTANTIATE_TEST_SUITE_P(XlaCompileStablehloTestSuite, XlaCompileStablehloTest,
+                         ::testing::Bool(),
+                         [](const ::testing::TestParamInfo<bool>& info) {
+                           return info.param ? "SharedObject" : "Orc";
+                         });
 
 }  // namespace
 }  // namespace xla_compile

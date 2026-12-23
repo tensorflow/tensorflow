@@ -37,11 +37,15 @@ limitations under the License.
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "absl/types/any_span.h"
 #include "absl/types/span.h"
 #include "xla/array2d.h"
 #include "xla/backends/cpu/alignment.h"
+#include "xla/backends/cpu/codegen/ir_compiler.h"
+#include "xla/backends/cpu/codegen/shared_object_linker.h"
 #include "xla/backends/cpu/nanort/nanort_executable.h"
 #include "xla/backends/cpu/runtime/parallel_for_runner.h"
+#include "xla/backends/cpu/runtime/shared_object_function_library.h"
 #include "xla/custom_options.h"
 #include "xla/ffi/execution_context.h"
 #include "xla/ffi/ffi.h"
@@ -61,7 +65,10 @@ limitations under the License.
 #include "xla/service/computation_placer.h"
 #include "xla/service/cpu/cpu_aot_compilation_result.h"
 #include "xla/service/cpu/cpu_executable.h"
+#include "xla/service/cpu/executable.pb.h"
+#include "xla/service/cpu/function_library_loader.h"
 #include "xla/service/cpu/orc_function_library_loader.h"
+#include "xla/service/cpu/shared_object_function_library_loader.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/shape_util.h"
 #include "xla/tsl/concurrency/async_value_ref.h"
@@ -89,25 +96,59 @@ namespace {
 using Arguments = absl::InlinedVector<NanoRtExecutable::Argument, 8>;
 using Results = absl::InlinedVector<NanoRtExecutable::Result, 8>;
 
-absl::StatusOr<std::unique_ptr<NanoRtExecutable>> GetExecutable(
-    const XlaComputation& computation, bool export_executable) {
-  NanoRtClient client;
-  ABSL_ASSIGN_OR_RETURN(std::unique_ptr<NanoRtExecutable> executable,
-                   client.Compile(computation));
+enum class ExecutionMode {
+  kJit,
+  kAotOrc,
+  kAotSharedObject,
+};
 
-  if (export_executable) {
-    ABSL_ASSIGN_OR_RETURN(auto exported, client.Export(executable.get()));
-    CpuAotCompilationResult* aot_compilation_result =
-        absl::down_cast<CpuAotCompilationResult*>(exported.get());
-    return NanoRtExecutable::Create(aot_compilation_result->proto(),
-                                    LoadFunctionLibraryWithOrc,
-                                    executable->program_shape());
+absl::StatusOr<std::unique_ptr<NanoRtExecutable>> ExportAndReload(
+    NanoRtClient& client, std::unique_ptr<NanoRtExecutable> executable,
+    ExecutionMode mode) {
+  if (mode == ExecutionMode::kJit) {
+    return executable;
   }
-
-  return executable;
+  ABSL_ASSIGN_OR_RETURN(auto exported, client.Export(executable.get()));
+  CompilationResultProto proto =
+      absl::down_cast<CpuAotCompilationResult*>(exported.get())->proto();
+  FunctionLibraryLoader loader = LoadFunctionLibraryWithOrc;
+  if (mode == ExecutionMode::kAotSharedObject) {
+    ABSL_ASSIGN_OR_RETURN(
+        SharedObjectProto shared_object,
+        LinkSharedObject(proto.object_files(),
+                         absl::AnySpan<const std::string>(
+                             proto.compiled_symbols(), &SymbolProto::name),
+                         proto.target_machine_options().triple(),
+                         /*allow_msan_symbols=*/IrCompiler::HostMsanEnabled()));
+    *proto.mutable_shared_object() = std::move(shared_object);
+    loader = LoadFunctionLibraryWithSharedObject;
+  }
+  return NanoRtExecutable::Create(std::move(proto), loader,
+                                  executable->program_shape());
 }
 
-class NanoRtClientTest : public ::testing::TestWithParam<bool> {};
+absl::StatusOr<std::unique_ptr<NanoRtExecutable>> GetExecutable(
+    const XlaComputation& computation, ExecutionMode mode) {
+  NanoRtClient client([mode](HloModuleConfig& config) {
+    if (mode == ExecutionMode::kAotSharedObject) {
+      config.mutable_debug_options().set_xla_cpu_aot_emit_shared_object(true);
+    }
+  });
+  ABSL_ASSIGN_OR_RETURN(std::unique_ptr<NanoRtExecutable> executable,
+                   client.Compile(computation));
+  return ExportAndReload(client, std::move(executable), mode);
+}
+
+class NanoRtClientTest : public ::testing::TestWithParam<ExecutionMode> {
+ protected:
+  void SetUp() override {
+    if (GetParam() == ExecutionMode::kAotSharedObject &&
+        !SharedObjectFunctionLibrary::IsSupported()) {
+      GTEST_SKIP()
+          << "Shared objects are only supported on Linux x86-64 and aarch64";
+    }
+  }
+};
 
 TEST(NanoRtClientStandaloneTest, ManagedTempAlignment) {
   NanoRtExecutable::ManagedTemp<3> temp0(1);
@@ -453,31 +494,28 @@ TEST_P(NanoRtClientTest, YnnFusionUsesIntraOpThreadPool) {
   TF_ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnUnverifiedModule(hlo));
   XlaComputation computation(module->ToProto());
 
-  NanoRtClient client([](HloModuleConfig& config) {
+  const ExecutionMode mode = GetParam();
+  NanoRtClient client([mode](HloModuleConfig& config) {
     DebugOptions debug_options = config.debug_options();
     debug_options.clear_xla_cpu_experimental_ynn_fusion_type();
     debug_options.add_xla_cpu_experimental_ynn_fusion_type(
         DebugOptions::LIBRARY_FUSION_TYPE_INDIVIDUAL_DOT);
+    if (mode == ExecutionMode::kAotSharedObject) {
+      debug_options.set_xla_cpu_aot_emit_shared_object(true);
+    }
     config.set_debug_options(debug_options);
   });
   TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<NanoRtExecutable> executable,
                           client.Compile(computation));
-
-  if (GetParam()) {
-    TF_ASSERT_OK_AND_ASSIGN(auto exported, client.Export(executable.get()));
-    auto* aot_compilation_result =
-        absl::down_cast<CpuAotCompilationResult*>(exported.get());
-    TF_ASSERT_OK_AND_ASSIGN(
-        executable, NanoRtExecutable::Create(aot_compilation_result->proto(),
-                                             LoadFunctionLibraryWithOrc,
-                                             executable->program_shape()));
-  }
 
   // Make sure the dot was actually offloaded to YNNPACK, otherwise this test
   // doesn't test anything.
   auto* cpu_executable =
       absl::down_cast<CpuExecutable*>(executable->executable());
   ASSERT_TRUE(cpu_executable->has_ynn_fusions());
+
+  TF_ASSERT_OK_AND_ASSIGN(executable,
+                          ExportAndReload(client, std::move(executable), mode));
 
   Array2D<float> lhs(256, 512, 1.0f);
   Array2D<float> rhs(512, 512, 1.0f);
@@ -910,11 +948,20 @@ TEST_P(NanoRtClientTest, MsanTracksPoisonThroughKernel) {
 #endif
 }
 
-INSTANTIATE_TEST_SUITE_P(NanoRtClientTestSuite, NanoRtClientTest,
-                         ::testing::Bool(),
-                         [](const ::testing::TestParamInfo<bool>& info) {
-                           return info.param ? "EXPORT" : "NO_EXPORT";
-                         });
+INSTANTIATE_TEST_SUITE_P(
+    NanoRtClientTestSuite, NanoRtClientTest,
+    ::testing::Values(ExecutionMode::kJit, ExecutionMode::kAotOrc,
+                      ExecutionMode::kAotSharedObject),
+    [](const ::testing::TestParamInfo<ExecutionMode>& info) {
+      switch (info.param) {
+        case ExecutionMode::kJit:
+          return "NO_EXPORT";
+        case ExecutionMode::kAotOrc:
+          return "EXPORT_ORC";
+        case ExecutionMode::kAotSharedObject:
+          return "EXPORT_SHARED_OBJECT";
+      }
+    });
 
 //===----------------------------------------------------------------------===//
 // Performance benchmarks below

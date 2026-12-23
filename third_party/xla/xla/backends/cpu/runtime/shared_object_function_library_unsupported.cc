@@ -24,6 +24,8 @@ limitations under the License.
 
 namespace xla::cpu {
 
+bool SharedObjectFunctionLibrary::IsSupported() { return false; }
+
 absl::StatusOr<std::unique_ptr<SharedObjectFunctionLibrary>>
 SharedObjectFunctionLibrary::Load(absl::string_view shared_object,
                                   absl::AnySpan<const std::string> imports,

@@ -176,6 +176,15 @@ absl::Status FillImportTable(void* handle,
 
 }  // namespace
 
+bool SharedObjectFunctionLibrary::IsSupported() {
+  // Import trampolines only support 64-bit x86-64 (non-x32) and aarch64.
+#if (defined(__x86_64__) && !defined(__ILP32__)) || defined(__aarch64__)
+  return true;
+#else
+  return false;
+#endif
+}
+
 absl::StatusOr<std::unique_ptr<SharedObjectFunctionLibrary>>
 SharedObjectFunctionLibrary::Load(absl::string_view shared_object,
                                   absl::AnySpan<const std::string> imports,

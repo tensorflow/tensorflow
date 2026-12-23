@@ -35,6 +35,9 @@ namespace xla::cpu {
 // Only supported on Linux; elsewhere `Load` returns an error.
 class SharedObjectFunctionLibrary final : public FunctionLibrary {
  public:
+  // Returns whether loading shared objects is supported on this platform.
+  static bool IsSupported();
+
   // Loads `shared_object`, fills its import table from `imports` and resolves
   // all `symbols`. Fails if any import isn't a builtin symbol, or if any symbol
   // isn't exported by the shared object.

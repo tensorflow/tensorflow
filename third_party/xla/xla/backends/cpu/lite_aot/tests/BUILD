@@ -116,9 +116,22 @@ xla_cc_test(
     name = "xla_aot_function_test",
     srcs = ["xla_aot_function_test.cc"],
     data = [
+        ":add_aot",
         ":dot_aot",
         ":multiple_outputs_aot",
-    ],
+    ] + select({
+        "//xla/tsl:linux_aarch64": [
+            ":add_so_aot",
+            ":dot_so_aot",
+            ":multiple_outputs_so_aot",
+        ],
+        "//xla/tsl:linux_x86_64": [
+            ":add_so_aot",
+            ":dot_so_aot",
+            ":multiple_outputs_so_aot",
+        ],
+        "//conditions:default": [],
+    }),
     tags = [
         "not_run:arm",
     ],
@@ -128,11 +141,16 @@ xla_cc_test(
         "//xla:xla_data_proto_cc",
         "//xla/backends/cpu:alignment",
         "//xla/backends/cpu/lite_aot:xla_aot_function",
+        "//xla/backends/cpu/runtime:shared_object_function_library",
         "//xla/backends/cpu/runtime/thunk_serdes:dot_thunk_serdes",  # buildcleaner: keep
         "//xla/service/cpu:executable_proto_cc",
+        "//xla/service/cpu:shared_object_function_library_loader",
         "@com_google_absl//absl/base:config",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
         "@com_google_googletest//:gtest_main",
         "@tsl//tsl/platform",
     ],

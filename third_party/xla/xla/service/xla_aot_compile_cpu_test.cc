@@ -15,6 +15,7 @@ limitations under the License.
 
 #include <memory>
 #include <string>
+#include <utility>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -23,8 +24,11 @@ limitations under the License.
 #include "absl/log/log_entry.h"
 #include "absl/log/log_sink.h"
 #include "absl/log/log_sink_registry.h"
+#include "absl/strings/str_cat.h"
+#include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "xla/backends/cpu/codegen/ir_compiler.h"
+#include "xla/backends/cpu/runtime/shared_object_function_library.h"
 #include "xla/client/client_library.h"
 #include "xla/client/executable_build_options.h"
 #include "xla/client/local_client.h"
@@ -34,7 +38,9 @@ limitations under the License.
 #include "xla/service/cpu/cpu_aot_compilation_result.h"
 #include "xla/service/cpu/cpu_aot_loader.h"
 #include "xla/service/cpu/executable.pb.h"
+#include "xla/service/cpu/function_library_loader.h"
 #include "xla/service/cpu/orc_function_library_loader.h"
+#include "xla/service/cpu/shared_object_function_library_loader.h"
 #include "xla/service/platform_util.h"
 #include "xla/service/shaped_buffer.h"
 #include "xla/tsl/platform/env.h"
@@ -47,12 +53,34 @@ namespace {
 
 using ::testing::StartsWith;
 
-TEST(XlaCompileTest, LoadCpuExecutable) {
-  std::string path = tsl::io::JoinPath(tsl::testing::XlaSrcRoot(), "service",
-                                       "xla_aot_compile_test_cpu_executable");
+class XlaCompileTest : public ::testing::TestWithParam<bool> {
+ protected:
+  void SetUp() override {
+    if (UseSharedObject() && !cpu::SharedObjectFunctionLibrary::IsSupported()) {
+      GTEST_SKIP()
+          << "Shared objects are only supported on Linux x86-64 and aarch64";
+    }
+  }
+
+  bool UseSharedObject() const { return GetParam(); }
+
+  std::string ArtifactPath(absl::string_view base_name) const {
+    return tsl::io::JoinPath(
+        tsl::testing::XlaSrcRoot(), "service",
+        absl::StrCat(base_name, UseSharedObject() ? "_so" : ""));
+  }
+
+  cpu::FunctionLibraryLoader GetFunctionLibraryLoader() const {
+    return UseSharedObject() ? cpu::LoadFunctionLibraryWithSharedObject
+                             : cpu::LoadFunctionLibraryWithOrc;
+  }
+};
+
+TEST_P(XlaCompileTest, LoadCpuExecutable) {
   std::string serialized_aot_result;
-  ASSERT_OK(
-      tsl::ReadFileToString(tsl::Env::Default(), path, &serialized_aot_result));
+  ASSERT_OK(tsl::ReadFileToString(
+      tsl::Env::Default(), ArtifactPath("xla_aot_compile_test_cpu_executable"),
+      &serialized_aot_result));
 
   // Get a LocalClient
   ASSERT_OK_AND_ASSIGN(se::Platform * platform,
@@ -68,9 +96,20 @@ TEST(XlaCompileTest, LoadCpuExecutable) {
 
   // Load from AOT result.
   ExecutableBuildOptions executable_build_options;
-  ASSERT_OK_AND_ASSIGN(
-      std::unique_ptr<LocalExecutable> local_executable,
-      client->Load(serialized_aot_result, executable_build_options));
+  std::unique_ptr<LocalExecutable> local_executable;
+  if (UseSharedObject()) {
+    ASSERT_OK_AND_ASSIGN(
+        auto aot_result,
+        cpu::CpuAotLoader::LoadAotCompilationResult(
+            serialized_aot_result, GetFunctionLibraryLoader()));
+    ASSERT_OK_AND_ASSIGN(
+        local_executable,
+        client->Load(std::move(aot_result), executable_build_options));
+  } else {
+    ASSERT_OK_AND_ASSIGN(
+        local_executable,
+        client->Load(serialized_aot_result, executable_build_options));
+  }
 
   // Run loaded excutable.
   Literal input1 = LiteralUtil::CreateR1<double>({0.0f, 1.0f, 2.0f});
@@ -94,20 +133,20 @@ TEST(XlaCompileTest, LoadCpuExecutable) {
   EXPECT_EQ(expected, output);
 }
 
-TEST(XlaCompileTest, LoadAotResultWithDefinedTargetFeatures) {
-  std::string path = tsl::io::JoinPath(
-      tsl::testing::XlaSrcRoot(), "service",
-      "xla_aot_compile_test_cpu_executable_with_target_config");
+TEST_P(XlaCompileTest, LoadAotResultWithDefinedTargetFeatures) {
   std::string serialized_aot_result;
-  ASSERT_OK(
-      tsl::ReadFileToString(tsl::Env::Default(), path, &serialized_aot_result));
+  ASSERT_OK(tsl::ReadFileToString(
+      tsl::Env::Default(),
+      ArtifactPath("xla_aot_compile_test_cpu_executable_with_target_config"),
+      &serialized_aot_result));
 
-  ASSERT_OK_AND_ASSIGN(
-      auto result, cpu::CpuAotLoader::LoadAotCompilationResult(
-                       serialized_aot_result, cpu::LoadFunctionLibraryWithOrc));
-  const auto& opts = static_cast<cpu::CpuAotCompilationResult*>(result.get())
-                         ->proto()
-                         .target_machine_options();
+  ASSERT_OK_AND_ASSIGN(auto result,
+                       cpu::CpuAotLoader::LoadAotCompilationResult(
+                           serialized_aot_result, GetFunctionLibraryLoader()));
+  const auto& proto =
+      static_cast<cpu::CpuAotCompilationResult*>(result.get())->proto();
+  EXPECT_EQ(proto.has_shared_object(), UseSharedObject());
+  const auto& opts = proto.target_machine_options();
 
   if (cpu::IrCompiler::HostMsanEnabled()) {
     // Under msan, xla_aot_compile_cpu instruments the generated code, which
@@ -118,13 +157,12 @@ TEST(XlaCompileTest, LoadAotResultWithDefinedTargetFeatures) {
   }
 }
 
-TEST(XlaCompileTest, LoadAotResultWithTuningOptions) {
-  std::string path = tsl::io::JoinPath(
-      tsl::testing::XlaSrcRoot(), "service",
-      "xla_aot_compile_test_cpu_executable_with_target_config");
+TEST_P(XlaCompileTest, LoadAotResultWithTuningOptions) {
   std::string serialized_aot_result;
-  ASSERT_OK(
-      tsl::ReadFileToString(tsl::Env::Default(), path, &serialized_aot_result));
+  ASSERT_OK(tsl::ReadFileToString(
+      tsl::Env::Default(),
+      ArtifactPath("xla_aot_compile_test_cpu_executable_with_target_config"),
+      &serialized_aot_result));
 
   xla::cpu::CompilationResultProto proto;
   ASSERT_TRUE(proto.ParseFromString(serialized_aot_result));
@@ -155,11 +193,15 @@ TEST(XlaCompileTest, LoadAotResultWithTuningOptions) {
   absl::AddLogSink(&sink);
   auto cleanup = absl::MakeCleanup([&sink] { absl::RemoveLogSink(&sink); });
 
-  ASSERT_OK_AND_ASSIGN(auto result,
-                       cpu::CpuAotLoader::LoadAotCompilationResult(
-                           proto, cpu::LoadFunctionLibraryWithOrc));
+  ASSERT_OK_AND_ASSIGN(auto result, cpu::CpuAotLoader::LoadAotCompilationResult(
+                                        proto, GetFunctionLibraryLoader()));
   EXPECT_FALSE(sink.has_unexpected_error());
 }
+
+INSTANTIATE_TEST_SUITE_P(XlaCompileTestSuite, XlaCompileTest, ::testing::Bool(),
+                         [](const ::testing::TestParamInfo<bool>& info) {
+                           return info.param ? "SharedObject" : "Orc";
+                         });
 
 }  // namespace
 }  // namespace xla_compile

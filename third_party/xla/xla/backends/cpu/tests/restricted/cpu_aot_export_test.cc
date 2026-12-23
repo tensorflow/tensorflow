@@ -24,6 +24,7 @@ limitations under the License.
 #include "absl/base/casts.h"
 #include "absl/strings/ascii.h"
 #include "absl/strings/string_view.h"
+#include "absl/types/any_span.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/BinaryFormat/ELF.h"
@@ -32,11 +33,17 @@ limitations under the License.
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/Error.h"
 #include "llvm/Support/MemoryBufferRef.h"
+#include "xla/backends/cpu/codegen/ir_compiler.h"
+#include "xla/backends/cpu/codegen/shared_object_linker.h"
+#include "xla/backends/cpu/runtime/shared_object_function_library.h"
 #include "xla/error_spec.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/service/compiled_module.h"
 #include "xla/service/compiler.h"
 #include "xla/service/cpu/cpu_aot_compilation_result.h"
+#include "xla/service/cpu/cpu_aot_loader.h"
+#include "xla/service/cpu/executable.pb.h"
+#include "xla/service/cpu/shared_object_function_library_loader.h"
 #include "xla/service/executable.h"
 #include "xla/service/platform_util.h"
 #include "xla/stream_executor/platform.h"
@@ -47,9 +54,9 @@ limitations under the License.
 
 namespace xla::cpu {
 
-class CpuAotCompilationTest : public HloTestBaseLegacy {
+class CpuAotExportTest : public HloTestBaseLegacy {
  protected:
-  void ExportAndLoad(absl::string_view hlo_string) {
+  void ExportAndLoad(absl::string_view hlo_string, bool use_shared_object) {
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
                          ParseAndReturnVerifiedModule(hlo_string));
 
@@ -73,9 +80,27 @@ class CpuAotCompilationTest : public HloTestBaseLegacy {
     // Serialize-deserialize AOT compilation result.
     ASSERT_OK_AND_ASSIGN(std::string serialized_aot_result,
                          exported_aot_result->SerializeAsString());
-    ASSERT_OK_AND_ASSIGN(
-        std::unique_ptr<CompiledModule> loaded_aot_result,
-        compiler->LoadAotCompilationResult(serialized_aot_result));
+    std::unique_ptr<CompiledModule> loaded_aot_result;
+    if (use_shared_object) {
+      CompilationResultProto proto;
+      ASSERT_TRUE(proto.ParseFromString(serialized_aot_result));
+      ASSERT_OK_AND_ASSIGN(
+          SharedObjectProto shared_object,
+          LinkSharedObject(
+              proto.object_files(),
+              absl::AnySpan<const std::string>(proto.compiled_symbols(),
+                                               &SymbolProto::name),
+              proto.target_machine_options().triple(),
+              /*allow_msan_symbols=*/IrCompiler::HostMsanEnabled()));
+      *proto.mutable_shared_object() = std::move(shared_object);
+      ASSERT_OK_AND_ASSIGN(loaded_aot_result,
+                           CpuAotLoader::LoadAotCompilationResult(
+                               proto, LoadFunctionLibraryWithSharedObject));
+    } else {
+      ASSERT_OK_AND_ASSIGN(
+          loaded_aot_result,
+          compiler->LoadAotCompilationResult(serialized_aot_result));
+    }
 
     // Load Executable from AOT compilation result.
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<Executable> executable,
@@ -83,7 +108,27 @@ class CpuAotCompilationTest : public HloTestBaseLegacy {
   }
 };
 
-TEST_F(CpuAotCompilationTest, ExportAndLoadExecutable) {
+class CpuAotCompilationTest : public CpuAotExportTest,
+                              public ::testing::WithParamInterface<bool> {
+ protected:
+  void SetUp() override {
+    CpuAotExportTest::SetUp();
+    if (GetParam() && !SharedObjectFunctionLibrary::IsSupported()) {
+      GTEST_SKIP()
+          << "Shared objects are only supported on Linux x86-64 and aarch64";
+    }
+  }
+
+  DebugOptions GetDebugOptionsForTest() const override {
+    DebugOptions debug_options = CpuAotExportTest::GetDebugOptionsForTest();
+    if (GetParam()) {
+      debug_options.set_xla_cpu_aot_emit_shared_object(true);
+    }
+    return debug_options;
+  }
+};
+
+TEST_P(CpuAotCompilationTest, ExportAndLoadExecutable) {
   const absl::string_view hlo_string = R"(
     HloModule Test
 
@@ -92,10 +137,10 @@ TEST_F(CpuAotCompilationTest, ExportAndLoadExecutable) {
       ROOT b = f32[2, 2]{1,0} add(a, a)
     })";
 
-  ExportAndLoad(hlo_string);
+  ExportAndLoad(hlo_string, GetParam());
 }
 
-TEST_F(CpuAotCompilationTest, ExportAndLoadExecutableNoKernels) {
+TEST_P(CpuAotCompilationTest, ExportAndLoadExecutableNoKernels) {
   // Copy operation implemented in the runtime and this module does not have
   // any jit compiled kernels. We test that we still can export and load such
   // executable.
@@ -107,14 +152,19 @@ TEST_F(CpuAotCompilationTest, ExportAndLoadExecutableNoKernels) {
       ROOT b = f32[2, 2]{1,0} copy(a)
     })";
 
-  ExportAndLoad(hlo_string);
+  ExportAndLoad(hlo_string, GetParam());
 }
 
-class CpuAotPicCompilationTest : public CpuAotCompilationTest {
+INSTANTIATE_TEST_SUITE_P(CpuAotCompilationTestSuite, CpuAotCompilationTest,
+                         ::testing::Bool(),
+                         [](const ::testing::TestParamInfo<bool>& info) {
+                           return info.param ? "SharedObject" : "Orc";
+                         });
+
+class CpuAotPicCompilationTest : public CpuAotExportTest {
  protected:
   DebugOptions GetDebugOptionsForTest() const override {
-    DebugOptions debug_options =
-        CpuAotCompilationTest::GetDebugOptionsForTest();
+    DebugOptions debug_options = CpuAotExportTest::GetDebugOptionsForTest();
     debug_options.set_xla_cpu_aot_emit_shared_object(true);
     return debug_options;
   }
@@ -243,7 +293,10 @@ TEST_F(CpuAotPicCompilationTest, JitCompilePicWithExternalCalls) {
     })";
 
   EXPECT_TRUE(RunAndCompare(hlo_string, ErrorSpec{1e-4, 1e-4}));
-  ExportAndLoad(hlo_string);
+  ExportAndLoad(hlo_string, /*use_shared_object=*/false);
+  if (SharedObjectFunctionLibrary::IsSupported()) {
+    ExportAndLoad(hlo_string, /*use_shared_object=*/true);
+  }
 }
 
 }  // namespace xla::cpu
