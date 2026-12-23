@@ -25,18 +25,25 @@ limitations under the License.
 
 #include "absl/algorithm/container.h"
 #include "absl/base/casts.h"
+#include "absl/base/const_init.h"
 #include "absl/base/nullability.h"
+#include "absl/base/thread_annotations.h"
 #include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/container/inlined_vector.h"
+#include "absl/container/node_hash_map.h"
+#include "absl/functional/function_ref.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
+#include "absl/synchronization/mutex.h"
+#include "absl/synchronization/notification.h"
 #include "absl/types/span.h"
+#include "tensorflow/compiler/jit/flags.h"
 #include "tensorflow/compiler/jit/pjrt_tensor_buffer.h"
 #include "tensorflow/compiler/jit/pjrt_tensor_buffer_util.h"
 #include "tensorflow/compiler/jit/variable_info.h"
@@ -90,7 +97,9 @@ limitations under the License.
 #include "tensorflow/core/framework/tensor_shape.h"
 #include "tensorflow/core/framework/types.h"
 #include "tensorflow/core/lib/core/refcount.h"
+#include "tensorflow/core/platform/env.h"
 #include "tensorflow/core/platform/status.h"
+#include "tensorflow/core/platform/threadpool.h"
 #include "tensorflow/core/tfrt/common/async_value_tensor.h"
 
 namespace tensorflow {
@@ -1065,6 +1074,35 @@ absl::StatusOr<std::vector<std::unique_ptr<xla::PjRtBuffer>>> RunPjRtExecutable(
   }
 
   return execute_outputs;
+}
+
+void RunLegacyXlaLaunch(const DeviceType& device_type, const DeviceBase* device,
+                        absl::FunctionRef<void()> fn) {
+  if (!GetXlaOpsCommonFlags()->tf_xla_legacy_async_dispatch ||
+      (device_type != DeviceType(DEVICE_GPU) &&
+       device_type != DeviceType(DEVICE_XLA_GPU))) {
+    fn();
+    return;
+  }
+
+  // One single-thread pool per device serializes its legacy XLA launches.
+  static absl::Mutex m(absl::kConstInit);
+  static auto& pools ABSL_GUARDED_BY(m) =
+      *new absl::node_hash_map<std::string, thread::ThreadPool>();
+  thread::ThreadPool* pool;
+  {
+    absl::MutexLock l(m);
+    pool = &pools
+                .try_emplace(device->name(), Env::Default(),
+                             "xla_legacy_dispatch", /*num_threads=*/1)
+                .first->second;
+  }
+  absl::Notification finished;
+  pool->Schedule([&]() {
+    fn();
+    finished.Notify();
+  });
+  finished.WaitForNotification();
 }
 
 }  // namespace tensorflow

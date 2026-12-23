@@ -151,6 +151,11 @@ struct XlaOpsCommonFlags {
   // If true, _XlaCompile compiles the cluster asynchronously with respect to
   // the main execution. The fallback path is taken while compilation happens.
   bool tf_xla_async_compilation;
+  // If true, legacy (non-PJRT) XLA launches on a GPU or XLA_GPU device run one
+  // at a time on a per-device dispatch thread, so host threads never enqueue
+  // onto the same device stream concurrently. Clusters with collectives keep
+  // using their collective thread pool. No effect on the PJRT path.
+  bool tf_xla_legacy_async_dispatch;
 
   class PjRtForSingleDeviceCompilationRollout {
    public:

@@ -494,6 +494,77 @@ void RunInThreadPoolIfCollectivesPresent(
   }
 }
 
+// Runs a closure produced by XlaCompileOp when the PJRT device API is off.
+void RunLegacyXla(OpKernelContext* ctx, const XlaPlatformInfo& platform_info,
+                  const XlaExecutableClosure& closure,
+                  const XlaExecutableClosureStore::KeyT& key) {
+  std::shared_ptr<stream_executor::DeviceAddressAllocator> allocator =
+      GetAllocator(ctx->device(), GetStream(ctx), platform_info);
+  XlaComputationLaunchContext launch_context =
+      GetLaunchContext(platform_info, ctx, closure.client(), allocator.get());
+
+  // We're missing the must-be-constant inputs, tell `PopulateInputs`
+  // about this.  We don't actually need these inputs because they've
+  // already been baked into the compiled kernel.
+  const xla::HloInputOutputAliasConfig& input_output_alias =
+      closure.executable()->executable()->module().input_output_alias_config();
+  absl::StatusOr<std::vector<xla::ExecutionInput>> execution_inputs;
+  absl::flat_hash_map<int, const Tensor*> snapshot_ptrs;
+  {
+    tsl::profiler::TraceMe hlo_module_activity(
+        [&] {
+          return absl::StrCat(
+              "Populate Inputs (",
+              closure.compilation_result()->xla_input_shapes.size(), ")");
+        },
+        tsl::profiler::TraceMeLevel::kInfo);
+
+    for (const auto& [variable_index, variable_tensor] :
+         closure.resource_var_snapshots()) {
+      snapshot_ptrs.emplace(variable_index, variable_tensor.has_value()
+                                                ? &variable_tensor.value()
+                                                : nullptr);
+    }
+    execution_inputs = launch_context.PopulateInputs(
+        ctx, closure.compilation_result(), snapshot_ptrs,
+        /*missing_ctx_input_prefix=*/closure.num_constant_args(),
+        input_output_alias);
+    OP_REQUIRES_OK(ctx, execution_inputs.status());
+  }
+
+  xla::ExecutableRunOptions run_options;
+
+  // Host callbacks used for HLO send/recv.
+  xla::SendDeviceMemoryFunction send_function =
+      GetSendDeviceMemoryFunction(ctx, key);
+  run_options.set_send_device_memory_function(&send_function);
+  xla::RecvDeviceMemoryFunction recv_function =
+      GetRecvDeviceMemoryFunction(ctx, key);
+  run_options.set_recv_device_memory_function(&recv_function);
+
+  absl::StatusOr<xla::ExecutionOutput> execution_output =
+      RunExecutable(platform_info, launch_context, std::move(*execution_inputs),
+                    run_options, closure.executable(), ctx, allocator.get());
+  OP_REQUIRES(ctx, execution_output.ok(), execution_output.status());
+
+  tsl::profiler::TraceMe hlo_module_activity(
+      [&] {
+        return absl::StrCat("Populate Outputs (", ctx->num_outputs(), ")");
+      },
+      tsl::profiler::TraceMeLevel::kInfo);
+
+  absl::StatusOr<std::vector<VariableInfo>> variable_infos = GatherVariableInfo(
+      ctx, *closure.compilation_result(), closure.num_constant_args());
+  OP_REQUIRES_OK(ctx, variable_infos.status());
+  OP_REQUIRES_OK(ctx, LockVariables(absl::MakeSpan(*variable_infos)));
+  OP_REQUIRES_OK(
+      ctx,
+      launch_context.PopulateOutputs(
+          ctx, closure.compilation_result(), execution_output->ConsumeResult(),
+          /*missing_ctx_input_prefix=*/closure.num_constant_args(),
+          absl::MakeSpan(*variable_infos), input_output_alias, snapshot_ptrs));
+}
+
 }  // namespace
 
 XlaLocalLaunchBase::XlaLocalLaunchBase(OpKernelConstruction* ctx,
@@ -681,7 +752,15 @@ void XlaLocalLaunchBase::ComputeAsync(OpKernelContext* ctx, DoneCallback done) {
     done();
   };
 
-  RunInThreadPoolIfCollectivesPresent(*compilation_result, run_xla_cluster);
+  if (compilation_result->collective_info.has_value()) {
+    RunInThreadPoolIfCollectivesPresent(*compilation_result, run_xla_cluster);
+    return;
+  }
+
+  // run_xla_cluster calls done() after PopulateOutputs, so downstream ops
+  // still see the XLA work already enqueued on the compute stream.
+  RunLegacyXlaLaunch(platform_info_.device_type(), ctx->device(),
+                     run_xla_cluster);
 }
 
 namespace {
@@ -940,71 +1019,14 @@ void XlaRunOp::Compute(OpKernelContext* ctx) {
 
   XlaExecutableClosure closure =
       XlaExecutableClosureStore::Global()->Consume(key);
-  std::shared_ptr<stream_executor::DeviceAddressAllocator> allocator =
-      GetAllocator(ctx->device(), GetStream(ctx), platform_info_);
-  XlaComputationLaunchContext launch_context =
-      GetLaunchContext(platform_info_, ctx, closure.client(), allocator.get());
 
-  // We're missing the must-be-constant inputs, tell `PopulateInputs`
-  // about this.  We don't actually need these inputs because they've
-  // already been baked into the compiled kernel.
-  const xla::HloInputOutputAliasConfig& input_output_alias =
-      closure.executable()->executable()->module().input_output_alias_config();
-  absl::StatusOr<std::vector<xla::ExecutionInput>> execution_inputs;
-  absl::flat_hash_map<int, const Tensor*> snapshot_ptrs;
-  {
-    tsl::profiler::TraceMe hlo_module_activity(
-        [&] {
-          return absl::StrCat(
-              "Populate Inputs (",
-              closure.compilation_result()->xla_input_shapes.size(), ")");
-        },
-        tsl::profiler::TraceMeLevel::kInfo);
-
-    for (const auto& [variable_index, variable_tensor] :
-         closure.resource_var_snapshots()) {
-      snapshot_ptrs.emplace(variable_index, variable_tensor.has_value()
-                                                ? &variable_tensor.value()
-                                                : nullptr);
-    }
-    execution_inputs = launch_context.PopulateInputs(
-        ctx, closure.compilation_result(), snapshot_ptrs,
-        /*missing_ctx_input_prefix=*/closure.num_constant_args(),
-        input_output_alias);
-    OP_REQUIRES_OK(ctx, execution_inputs.status());
+  if (closure.compilation_result()->collective_info.has_value()) {
+    RunLegacyXla(ctx, platform_info_, closure, key);
+    return;
   }
 
-  xla::ExecutableRunOptions run_options;
-
-  // Host callbacks used for HLO send/recv.
-  xla::SendDeviceMemoryFunction send_function =
-      GetSendDeviceMemoryFunction(ctx, key);
-  run_options.set_send_device_memory_function(&send_function);
-  xla::RecvDeviceMemoryFunction recv_function =
-      GetRecvDeviceMemoryFunction(ctx, key);
-  run_options.set_recv_device_memory_function(&recv_function);
-
-  absl::StatusOr<xla::ExecutionOutput> execution_output = RunExecutable(
-      platform_info_, launch_context, std::move(*execution_inputs), run_options,
-      closure.executable(), ctx, allocator.get());
-  OP_REQUIRES(ctx, execution_output.ok(), execution_output.status());
-
-  tsl::profiler::TraceMe hlo_module_activity(
-      [&] {
-        return absl::StrCat("Populate Outputs (", ctx->num_outputs(), ")");
-      },
-      tsl::profiler::TraceMeLevel::kInfo);
-
-  absl::StatusOr<std::vector<VariableInfo>> variable_infos = GatherVariableInfo(
-      ctx, *closure.compilation_result(), closure.num_constant_args());
-  OP_REQUIRES_OK(ctx, variable_infos.status());
-  OP_REQUIRES_OK(ctx, LockVariables(absl::MakeSpan(*variable_infos)));
-  OP_REQUIRES_OK(
-      ctx,
-      launch_context.PopulateOutputs(
-          ctx, closure.compilation_result(), execution_output->ConsumeResult(),
-          /*missing_ctx_input_prefix=*/closure.num_constant_args(),
-          absl::MakeSpan(*variable_infos), input_output_alias, snapshot_ptrs));
+  RunLegacyXlaLaunch(platform_info_.device_type(), ctx->device(),
+                     [&] { RunLegacyXla(ctx, platform_info_, closure, key); });
 }
 
 XlaMergeOp::XlaMergeOp(OpKernelConstruction* ctx) : OpKernel(ctx) {}
