@@ -5743,6 +5743,39 @@ class TotalVariationTest(test_util.TensorFlowTestCase):
     # for each image individually and returns the correct array.
     self._test(multi, tot_var * np.array([1.0, 1.1, 1.2]))
 
+  @test_util.run_in_graph_and_eager_modes
+  def testTotalVariationNarrowAndUnsignedIntegers(self):
+    cases = [
+        (
+            [[[[0], [100], [0], [100], [0], [100], [0], [100]]]],
+            dtypes.int8,
+            [700],
+            dtypes.int64,
+        ),
+        ([[[-128], [127]]], dtypes.int8, 255, dtypes.int64),
+        ([[[-128], [127]], [[127], [-128]]], dtypes.int8, 1020, dtypes.int64),
+        ([[[-32768], [32767]]], dtypes.int16, 65535, dtypes.int64),
+        ([[[0], [255], [0], [255]]], dtypes.uint8, 765, dtypes.int64),
+        (
+            [
+                [[[0], [255]], [[255], [0]]],
+                [[[0], [100]], [[0], [100]]],
+            ],
+            dtypes.uint8,
+            [1020, 200],
+            dtypes.int64,
+        ),
+        ([[[0], [65535]]], dtypes.uint16, 65535, dtypes.int64),
+        ([[[0], [4294967295]]], dtypes.uint32, 4294967295, dtypes.int64),
+        ([[[0], [100]]], dtypes.int32, 100, dtypes.int32),
+        ([[[0.0], [100.0]]], dtypes.float32, 100.0, dtypes.float32),
+    ]
+    for data, in_dtype, expected, out_dtype in cases:
+      x = constant_op.constant(data, dtype=in_dtype)
+      y = image_ops.total_variation(x)
+      self.assertEqual(y.dtype, out_dtype)
+      self.assertAllEqual(self.evaluate(y), expected)
+
 
 class FormatTest(test_util.TensorFlowTestCase):
 

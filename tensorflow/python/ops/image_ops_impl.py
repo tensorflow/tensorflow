@@ -3542,6 +3542,18 @@ def total_variation(images, name=None):
     images = ops.convert_to_tensor(images, name='images')
     ndims = images.get_shape().ndims
 
+    if ndims not in (3, 4):
+      raise ValueError('\'images\' must be either 3 or 4-dimensional.')
+
+    if images.dtype in (
+        dtypes.int8,
+        dtypes.int16,
+        dtypes.uint8,
+        dtypes.uint16,
+        dtypes.uint32,
+    ):
+      images = math_ops.cast(images, dtypes.int64)
+
     if ndims == 3:
       # The input is a single image with shape [height, width, channels].
 
@@ -3552,7 +3564,7 @@ def total_variation(images, name=None):
 
       # Sum for all axis. (None is an alias for all axis.)
       sum_axis = None
-    elif ndims == 4:
+    else:
       # The input is a batch of images with shape:
       # [batch, height, width, channels].
 
@@ -3564,8 +3576,6 @@ def total_variation(images, name=None):
       # Only sum for the last 3 axis.
       # This results in a 1-D tensor with the total variation for each image.
       sum_axis = [1, 2, 3]
-    else:
-      raise ValueError('\'images\' must be either 3 or 4-dimensional.')
 
     # Calculate the total variation by taking the absolute value of the
     # pixel-differences and summing over the appropriate axis.
