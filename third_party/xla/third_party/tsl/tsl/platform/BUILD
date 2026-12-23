@@ -1156,6 +1156,7 @@ tsl_cc_test(
     deps = [
         ":random",
         "@com_google_googletest//:gtest_main",
+        "@xla//xla/tsl/platform:env",
         "@xla//xla/tsl/platform:test",
         "@xla//xla/tsl/platform:types",
     ],

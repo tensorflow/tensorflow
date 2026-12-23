@@ -16,8 +16,11 @@ limitations under the License.
 #include "tsl/platform/random.h"
 
 #include <cstdint>
+#include <memory>
 #include <set>
+#include <vector>
 
+#include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/test.h"
 #include "xla/tsl/platform/types.h"
 
@@ -31,6 +34,34 @@ TEST(New64Test, SanityCheck) {
     uint64_t x = New64();
     EXPECT_TRUE(values.insert(x).second) << "duplicate " << x;
   }
+}
+
+TEST(ThreadLocalNew64Test, DistinctValuesAcrossThreads) {
+  constexpr int kNumThreads = 64;
+  constexpr int kNumValuesPerThread = 1000;
+
+  std::vector<std::vector<uint64_t>> thread_values(kNumThreads);
+  {
+    std::vector<std::unique_ptr<Thread>> threads;
+    threads.reserve(kNumThreads);
+    for (int i = 0; i < kNumThreads; ++i) {
+      threads.emplace_back(Env::Default()->StartThread(
+          ThreadOptions(), "thread_local_new64_test", [&thread_values, i]() {
+            thread_values[i].reserve(kNumValuesPerThread);
+            for (int j = 0; j < kNumValuesPerThread; ++j) {
+              thread_values[i].push_back(ThreadLocalNew64());
+            }
+          }));
+    }
+  }
+
+  std::set<uint64_t> values;
+  for (const std::vector<uint64_t>& per_thread : thread_values) {
+    for (uint64_t x : per_thread) {
+      EXPECT_TRUE(values.insert(x).second) << "duplicate " << x;
+    }
+  }
+  EXPECT_EQ(values.size(), kNumThreads * kNumValuesPerThread);
 }
 
 }  // namespace

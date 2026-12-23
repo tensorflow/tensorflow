@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "tsl/platform/random.h"
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <random>
@@ -30,7 +31,12 @@ namespace random {
 namespace {
 std::mt19937_64* InitRngWithRandomSeed() {
   std::random_device device("/dev/urandom");
-  return new std::mt19937_64(device());
+  std::array<uint32_t, 8> seed_data;
+  for (uint32_t& word : seed_data) {
+    word = device();
+  }
+  std::seed_seq seq(seed_data.begin(), seed_data.end());
+  return new std::mt19937_64(seq);
 }
 std::mt19937_64 InitRngWithDefaultSeed() { return std::mt19937_64(); }
 
