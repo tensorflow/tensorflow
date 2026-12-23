@@ -43,7 +43,8 @@ absl::StatusOr<mlir::func::FuncOp> EmitKernelApi(
     mlir::ModuleOp module, const HloInstruction& hlo_instruction,
     const BufferAssignment* buffer_assignment,
     const KernelArguments::BufferAlignment& buffer_alignment,
-    absl::string_view entry_function_name);
+    absl::string_view entry_function_name,
+    KernelArguments::Options options = {});
 
 void SetIndexDataLayout(mlir::ModuleOp module,
                         const HloInstruction& hlo_instruction,
@@ -66,7 +67,8 @@ absl::StatusOr<KernelSpec> GetKernelSpec(
     absl::string_view entry_function_name,
     const HloInstruction& hlo_instruction,
     const BufferAssignment* buffer_assignment,
-    const WorkDimensions& work_dimensions);
+    const WorkDimensions& work_dimensions,
+    KernelArguments::Options options = {});
 
 }  // namespace xla::emitters
 

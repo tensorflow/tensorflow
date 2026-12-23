@@ -67,8 +67,8 @@ TEST_F(GpuLdgTest, LdgForParamRead) {
 }
 
 // Check that reading a buffer produced by a non-parameter HLO also results in
-// ld.global.nc, if that buffer isn't modified within the instruction that reads
-// it.
+// ld.global.nc when PDL is disabled and that buffer isn't modified within the
+// instruction that reads it.
 //
 // On the ROCM platform the "ptx" string is not populated for the compiled
 // executable, and hence the call to CompileAdnVerifyPtx does not do the
@@ -88,9 +88,11 @@ TEST_F(GpuLdgTest, LdgForNonParamRead) {
   std::unique_ptr<HloComputation> computation = builder.Build();
 
   auto hlo_module = CreateNewVerifiedModule();
-  // Force the native emitter to verify LLVM ld.global.nc emission.
+  // Force the native emitter and disable PDL to verify LLVM ld.global.nc
+  // emission for non-parameter reads.
   DebugOptions& debug_options =
       hlo_module->mutable_config().mutable_debug_options();
+  debug_options.set_xla_gpu_enable_pdl(false);
   debug_options.clear_xla_config_assigner_backends();
   debug_options.add_xla_config_assigner_backends(
       autotuner::Backend::NATIVE_EMITTER);
@@ -132,10 +134,14 @@ ENTRY main {
   ROOT neg = f32[32] negate(red)
 })"));
   // Allow ROOT neg to reuse reduce's temp buffer in place.
-  hlo_module->mutable_config()
-      .mutable_debug_options()
-      .set_xla_gpu_experimental_temp_buffer_mode(
-          DebugOptions::TEMPS_MAY_SHARE_OUTPUTS);
+  // Disable PDL so only in-place buffer sharing (not PDL's read-only
+  // invariance check) suppresses ld.global.nc, and allow ROOT neg to reuse
+  // reduce's temp buffer in place.
+  DebugOptions& debug_options =
+      hlo_module->mutable_config().mutable_debug_options();
+  debug_options.set_xla_gpu_enable_pdl(false);
+  debug_options.set_xla_gpu_experimental_temp_buffer_mode(
+      DebugOptions::TEMPS_MAY_SHARE_OUTPUTS);
 
   CompileAndOptionallyVerifyPtx(std::move(hlo_module), R"(
     CHECK-LABEL: .entry wrapped_negate
@@ -243,7 +249,7 @@ e {
   }
 };
 
-TEST_F(PdlLdgTest, DoNonCoherentLoadWhenPrecedentKernelHasNoPdlLaunch) {
+TEST_F(PdlLdgTest, DoCoherentLoadWhenPrecedentKernelHasNoPdlLaunch) {
   ASSERT_OK_AND_ASSIGN(auto module,
                        CreateTestModule(/*enable_pdl_launch=*/false));
   CompileAndOptionallyVerifyPtx(std::move(module),
@@ -251,8 +257,7 @@ TEST_F(PdlLdgTest, DoNonCoherentLoadWhenPrecedentKernelHasNoPdlLaunch) {
     CHECK-LABEL: .entry triton_gemm
     CHECK-NOT: griddepcontrol.launch_dependents
     CHECK-LABEL: .entry wrapped_add
-    CHECK-NOT: ld.global.b16
-    CHECK: ld.global.nc.b16
+    CHECK: ld.global.b16
     CHECK: ld.global.nc.b16
   )");
 }
@@ -268,6 +273,43 @@ TEST_F(PdlLdgTest, DoCoherentLoadWhenPrecedentKernelHasPdlLaunch) {
     CHECK: ld.global.b16
     CHECK: ld.global.nc.b16
   )");
+}
+
+TEST_F(PdlLdgTest, DoCoherentLoadWhenPrecedentIsNonGemmFusion) {
+  DebugOptions debug_options = GetDebugOptionsForTest();
+  debug_options.set_xla_gpu_enable_pdl(true);
+  HloModuleConfig config;
+  config.set_debug_options(debug_options);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"(
+HloModule m, is_scheduled=true
+
+producer_comp {
+  p0 = f16[15, 17] parameter(0)
+  ROOT neg = f16[15, 17] negate(p0)
+}
+
+add_comp {
+  a = f16[15, 17] parameter(0)
+  b = f16[15, 17] parameter(1)
+  ROOT c = f16[15, 17] add(a, b)
+}
+
+e {
+  p0 = f16[15, 17] parameter(0)
+  p1 = f16[15, 17] parameter(1)
+  producer = f16[15, 17] fusion(p0), kind=kLoop, calls=producer_comp
+  consumer = f16[15, 17] fusion(producer, p1), kind=kLoop, calls=add_comp
+  ROOT t = tuple(producer, consumer)
+})",
+                                                    config));
+  CompileAndOptionallyVerifyPtx(std::move(module),
+                                R"(
+    CHECK-LABEL: .entry consumer
+    CHECK: ld.global.b16
+    CHECK: ld.global.nc.b16
+  )",
+                                /*run_optimization_passes=*/false);
 }
 
 }  // namespace

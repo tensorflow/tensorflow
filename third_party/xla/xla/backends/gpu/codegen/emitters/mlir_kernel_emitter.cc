@@ -257,10 +257,12 @@ std::unique_ptr<mlir::MLIRContext> CreateMlirContext() {
 absl::StatusOr<MlirKernelSource> MlirKernelEmitter::Emit(
     mlir::MLIRContext* mlir_context, const HloFusionInstruction& fusion,
     const std::string& entry_function_name,
-    const BufferAssignment* buffer_assignment) const {
-  ABSL_ASSIGN_OR_RETURN(mlir::OwningOpRef<mlir::ModuleOp> module,
-                   CreateMLIRModule(*mlir_context, fusion, entry_function_name,
-                                    buffer_assignment));
+    const BufferAssignment* buffer_assignment,
+    emitters::KernelArguments::Options kernel_arguments_options) const {
+  ABSL_ASSIGN_OR_RETURN(
+      mlir::OwningOpRef<mlir::ModuleOp> module,
+      CreateMLIRModule(*mlir_context, fusion, entry_function_name,
+                       buffer_assignment, kernel_arguments_options));
   return MlirKernelSource(nullptr, std::move(module));
 }
 
@@ -419,10 +421,18 @@ AsyncThunkSequence MlirKernelFusion::Emit(
     ThunkEmitterContext& thunk_emitter_context,
     const HloFusionInstruction& fusion) const {
   VLOG(4) << "Fusion: " << fusion.fused_instructions_computation()->ToString();
+  const bool use_pdl =
+      IsPdlEnabled(fusion.GetModule()->config().debug_options(),
+                   thunk_emitter_context.gpu_compute_capability());
+  // Under PDL, CUDA can launch this kernel before a predecessor's global stores
+  // finish draining even without explicit `launch_dependents`, so non-read-only
+  // operands cannot use non-coherent (`ld.global.nc`) loads.
+  const emitters::KernelArguments::Options arg_options{
+      .require_readonly_for_invariance = use_pdl};
   ABSL_ASSIGN_OR_RETURN(emitters::KernelArguments args,
                    emitters::KernelArguments::Create(
                        thunk_emitter_context.buffer_assignment(),
-                       GetDefaultBufferAlignment(), &fusion));
+                       GetDefaultBufferAlignment(), &fusion, arg_options));
   std::string discriminator = "MlirKernelFusion";
   if (frontend::DoesPdlLaunch(fusion)) {
     absl::StrAppend(&discriminator, ",pdl_launch");
@@ -454,9 +464,6 @@ AsyncThunkSequence MlirKernelFusion::Emit(
                                kernel_name,
                                &thunk_emitter_context.buffer_assignment(),
                                **borrowed_context));
-            bool use_pdl =
-                IsPdlEnabled(fusion.GetModule()->config().debug_options(),
-                             thunk_emitter_context.gpu_compute_capability());
             GpuKernelSpec spec(kernel_name, launch_dimensions(), args,
                                /*scratch_bytes=*/std::nullopt, use_pdl);
             MlirKernelDefinition kernel_def(spec, std::move(source));
@@ -628,9 +635,16 @@ absl::StatusOr<MlirKernelSource> MlirKernelFusion::EmitMlirSource(
   mlir_context.appendDialectRegistry(MlirKernelEmitter::GetDialectRegistry());
   mlir_context.loadAllAvailableDialects();
 
+  // Under PDL, CUDA can launch this kernel before a predecessor's global stores
+  // finish draining even without explicit `launch_dependents`, so non-read-only
+  // operands cannot use non-coherent (`ld.global.nc`) loads.
+  const emitters::KernelArguments::Options arg_options{
+      .require_readonly_for_invariance =
+          IsPdlEnabled(fusion.GetModule()->config().debug_options(),
+                       device.gpu_compute_capability())};
   ABSL_ASSIGN_OR_RETURN(MlirKernelSource source,
                    emitter_->Emit(&mlir_context, fusion, entry_function_name,
-                                  buffer_assignment));
+                                  buffer_assignment, arg_options));
 
   if (frontend::DoesPdlLaunch(fusion)) {
     source.module()->setAttr(frontend::kXlaPdlLaunch,
@@ -658,14 +672,16 @@ absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>>
 MlirKernelEmitter::CreateMLIRModule(
     MLIRContext& mlir_context, const HloFusionInstruction& fusion,
     const std::string& entry_function_name,
-    const BufferAssignment* buffer_assignment) const {
+    const BufferAssignment* buffer_assignment,
+    emitters::KernelArguments::Options kernel_arguments_options) const {
   mlir::OwningOpRef<mlir::ModuleOp> module = llvm_ir::CreateMlirModuleOp(
       emitters::GetInstructionLocation(fusion, &mlir_context));
 
-  ABSL_ASSIGN_OR_RETURN(mlir::func::FuncOp entry_func,
-                   emitters::EmitKernelApi(*module, fusion, buffer_assignment,
-                                           GetDefaultBufferAlignment(),
-                                           entry_function_name));
+  ABSL_ASSIGN_OR_RETURN(
+      mlir::func::FuncOp entry_func,
+      emitters::EmitKernelApi(*module, fusion, buffer_assignment,
+                              GetDefaultBufferAlignment(), entry_function_name,
+                              kernel_arguments_options));
   SetBackendKind(&mlir_context, entry_func, BackendKind::kGpu);
 
   ABSL_RETURN_IF_ERROR(EmitMlir(module.get(), entry_func, fusion, mlir_context));

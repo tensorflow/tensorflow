@@ -186,7 +186,7 @@ absl::StatusOr<KernelArguments> KernelArguments::CreateInternal(
     SliceProvider slice_provider, const BufferAlignment& buffer_alignment,
     const HloInstruction* hlo_instruction,
     absl::Span<const KernelArgument> unmanaged_arguments,
-    absl::Span<const int32_t> interleaved_output_indices) {
+    absl::Span<const int32_t> interleaved_output_indices, Options options) {
   absl::flat_hash_set<int> no_invariant_operands =
       frontend::NonInvariantOperands(*hlo_instruction);
 
@@ -196,7 +196,10 @@ absl::StatusOr<KernelArguments> KernelArguments::CreateInternal(
     ABSL_ASSIGN_OR_RETURN(BufferAllocation::Slice slice,
                      slice_provider(*operand, {}));
     KernelArgument arg(operand->shape(), slice);
-    if (no_invariant_operands.contains(op_idx)) {
+    if (no_invariant_operands.contains(op_idx) ||
+        (options.require_readonly_for_invariance &&
+         (slice.allocation() == nullptr ||
+          !slice.allocation()->is_readonly()))) {
       arg.set_invariant(false);
     }
     operand_arguments.push_back(std::move(arg));
@@ -253,8 +256,15 @@ absl::StatusOr<KernelArguments> KernelArguments::CreateInternal(
 
 absl::StatusOr<KernelArguments> KernelArguments::Create(
     SliceProvider slice_provider, const BufferAlignment& buffer_alignment,
+    const HloInstruction* hlo_instruction, Options options) {
+  return CreateInternal(slice_provider, buffer_alignment, hlo_instruction, {},
+                        /*interleaved_output_indices=*/{}, options);
+}
+
+absl::StatusOr<KernelArguments> KernelArguments::Create(
+    SliceProvider slice_provider, const BufferAlignment& buffer_alignment,
     const HloInstruction* hlo_instruction,
-    absl::Span<const Shape> unmanaged_argument_shapes) {
+    absl::Span<const Shape> unmanaged_argument_shapes, Options options) {
   std::vector<KernelArgument> unmanaged_arguments;
   unmanaged_arguments.reserve(unmanaged_argument_shapes.size());
   for (const Shape& shape : unmanaged_argument_shapes) {
@@ -262,54 +272,54 @@ absl::StatusOr<KernelArguments> KernelArguments::Create(
   }
   return CreateInternal(slice_provider, buffer_alignment, hlo_instruction,
                         unmanaged_arguments,
-                        /*interleaved_output_indices=*/{});
+                        /*interleaved_output_indices=*/{}, options);
 }
 
 absl::StatusOr<KernelArguments> KernelArguments::Create(
     SliceProvider slice_provider, const BufferAlignment& buffer_alignment,
     const HloInstruction* hlo_instruction,
-    absl::Span<const KernelArgument> unmanaged_arguments) {
+    absl::Span<const KernelArgument> unmanaged_arguments, Options options) {
   return CreateInternal(slice_provider, buffer_alignment, hlo_instruction,
                         unmanaged_arguments,
-                        /*interleaved_output_indices=*/{});
+                        /*interleaved_output_indices=*/{}, options);
 }
 
 absl::StatusOr<KernelArguments> KernelArguments::Create(
     const BufferAssignment& buffer_assignment,
     const BufferAlignment& buffer_alignment,
-    const HloInstruction* hlo_instruction) {
+    const HloInstruction* hlo_instruction, Options options) {
   auto slice_provider = [&buffer_assignment](const HloInstruction& instruction,
                                              const ShapeIndex& index) {
     return buffer_assignment.GetUniqueSlice(&instruction, index);
   };
   return CreateInternal(slice_provider, buffer_alignment, hlo_instruction, {},
-                        /*interleaved_output_indices=*/{});
+                        /*interleaved_output_indices=*/{}, options);
 }
 
 absl::StatusOr<KernelArguments> KernelArguments::Create(
     const BufferAssignment& buffer_assignment,
     const BufferAlignment& buffer_alignment,
     const HloInstruction* hlo_instruction,
-    absl::Span<const Shape> unmanaged_argument_shapes) {
+    absl::Span<const Shape> unmanaged_argument_shapes, Options options) {
   auto slice_provider = [&buffer_assignment](const HloInstruction& instruction,
                                              const ShapeIndex& index) {
     return buffer_assignment.GetUniqueSlice(&instruction, index);
   };
   return Create(slice_provider, buffer_alignment, hlo_instruction,
-                unmanaged_argument_shapes);
+                unmanaged_argument_shapes, options);
 }
 
 absl::StatusOr<KernelArguments> KernelArguments::Create(
     const BufferAssignment& buffer_assignment,
     const BufferAlignment& buffer_alignment,
     const HloInstruction* hlo_instruction,
-    absl::Span<const int32_t> interleaved_output_indices) {
+    absl::Span<const int32_t> interleaved_output_indices, Options options) {
   auto slice_provider = [&buffer_assignment](const HloInstruction& instruction,
                                              const ShapeIndex& index) {
     return buffer_assignment.GetUniqueSlice(&instruction, index);
   };
   return CreateInternal(slice_provider, buffer_alignment, hlo_instruction, {},
-                        interleaved_output_indices);
+                        interleaved_output_indices, options);
 }
 
 absl::StatusOr<int64_t> KernelArguments::PositionOfOperand(

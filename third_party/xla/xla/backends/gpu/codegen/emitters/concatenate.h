@@ -31,6 +31,7 @@ limitations under the License.
 #include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/codegen/emitters/computation_partitioner.h"
+#include "xla/codegen/emitters/kernel_arguments.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
@@ -61,7 +62,9 @@ class ConcatenateFusion final : public MlirKernelEmitter {
   absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> CreateMLIRModule(
       mlir::MLIRContext& mlir_context, const HloFusionInstruction& fusion,
       const std::string& entry_function_name,
-      const BufferAssignment* buffer_assignment) const override;
+      const BufferAssignment* buffer_assignment,
+      emitters::KernelArguments::Options kernel_arguments_options)
+      const override;
 
   absl::Status EmitEntryFunction(
       const emitters::PartitionedComputations& computations,

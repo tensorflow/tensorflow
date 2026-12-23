@@ -1687,10 +1687,17 @@ Future<ThunkSequence> ThunkEmitter::EmitTritonCustomCall(
                                       borrowed_context->get());
   auto call_zeroed_outputs = call.zeroed_outputs;
 
+  // Under PDL, CUDA can launch this kernel before a predecessor's global stores
+  // finish draining even without explicit `launch_dependents`, so non-read-only
+  // operands cannot use non-coherent (`ld.global.nc`) loads.
+  const emitters::KernelArguments::Options arg_options{
+      .require_readonly_for_invariance =
+          IsPdlEnabled(instr->GetModule()->config().debug_options(),
+                       thunk_emitter_context_->gpu_compute_capability())};
   ABSL_ASSIGN_OR_RETURN(emitters::KernelArguments kernel_arguments,
                    emitters::KernelArguments::Create(
                        thunk_emitter_context_->buffer_assignment(),
-                       GetDefaultBufferAlignment(), instr));
+                       GetDefaultBufferAlignment(), instr, arg_options));
   std::string fingerprint = absl::StrCat(
       "(", emitters::GetArgumentFingerprint(kernel_arguments.args()), ")",
       instr->raw_backend_config_string());

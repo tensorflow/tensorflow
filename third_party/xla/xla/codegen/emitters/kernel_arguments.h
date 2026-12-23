@@ -118,6 +118,14 @@ class KernelArgument {
   friend class KernelArguments;
 };
 
+// Options controlling `KernelArguments::Create`.
+struct KernelArgumentsOptions {
+  // If true, managed operands backed by non-read-only allocations (anything
+  // other than constants and unaliased entry parameters) are marked
+  // non-invariant.
+  bool require_readonly_for_invariance = false;
+};
+
 class KernelArguments {
  public:
   struct BufferAlignment {
@@ -155,6 +163,8 @@ class KernelArguments {
       absl::FunctionRef<absl::StatusOr<BufferAllocation::Slice>(
           const HloInstruction& instruction, const ShapeIndex& index)>;
 
+  using Options = KernelArgumentsOptions;
+
   // Creates a KernelArguments object for the given HLO instruction, resolving
   // buffer slices through `slice_provider`. Argument order is the same as for
   // the `BufferAssignment` overloads below: operands in operand order, then
@@ -162,12 +172,16 @@ class KernelArguments {
   // `unmanaged_argument_shapes` (or preconfigured `unmanaged_arguments`).
   static absl::StatusOr<KernelArguments> Create(
       SliceProvider slice_provider, const BufferAlignment& buffer_alignment,
-      const HloInstruction* hlo_instruction,
-      absl::Span<const Shape> unmanaged_argument_shapes = {});
+      const HloInstruction* hlo_instruction, Options options = {});
   static absl::StatusOr<KernelArguments> Create(
       SliceProvider slice_provider, const BufferAlignment& buffer_alignment,
       const HloInstruction* hlo_instruction,
-      absl::Span<const KernelArgument> unmanaged_arguments);
+      absl::Span<const Shape> unmanaged_argument_shapes, Options options = {});
+  static absl::StatusOr<KernelArguments> Create(
+      SliceProvider slice_provider, const BufferAlignment& buffer_alignment,
+      const HloInstruction* hlo_instruction,
+      absl::Span<const KernelArgument> unmanaged_arguments,
+      Options options = {});
 
   // Creates a KernelArguments object for the given HLO instruction.
   // The unmanaged_argument_shapes are added to the end of the list of
@@ -176,12 +190,12 @@ class KernelArguments {
       const BufferAssignment& buffer_assignment,
       const BufferAlignment& buffer_alignment,
       const HloInstruction* hlo_instruction,
-      absl::Span<const Shape> unmanaged_argument_shapes);
+      absl::Span<const Shape> unmanaged_argument_shapes, Options options = {});
 
   static absl::StatusOr<KernelArguments> Create(
       const BufferAssignment& buffer_assignment,
       const BufferAlignment& buffer_alignment,
-      const HloInstruction* hlo_instruction);
+      const HloInstruction* hlo_instruction, Options options = {});
 
   // Certain kernels require output arguments to be interleaved with input
   // arguments. This function creates a KernelArguments object where the output
@@ -198,7 +212,8 @@ class KernelArguments {
       const BufferAssignment& buffer_assignment,
       const BufferAlignment& buffer_alignment,
       const HloInstruction* hlo_instruction,
-      absl::Span<const int32_t> interleaved_output_indices);
+      absl::Span<const int32_t> interleaved_output_indices,
+      Options options = {});
 
   explicit KernelArguments(std::vector<KernelArgument>&& args)
       : args_(std::move(args)) {}
@@ -301,7 +316,7 @@ class KernelArguments {
       SliceProvider slice_provider, const BufferAlignment& buffer_alignment,
       const HloInstruction* hlo_instruction,
       absl::Span<const KernelArgument> unmanaged_arguments,
-      absl::Span<const int32_t> interleaved_output_indices);
+      absl::Span<const int32_t> interleaved_output_indices, Options options);
 
   std::vector<KernelArgument> args_;
   std::optional<ArgumentPositions> positions_;

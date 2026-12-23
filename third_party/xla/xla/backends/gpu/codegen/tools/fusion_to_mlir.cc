@@ -19,6 +19,7 @@ limitations under the License.
 #include "absl/status/status_macros.h"
 #include "llvm/Support/raw_ostream.h"
 #include "xla/backends/gpu/codegen/tools/test_lib.h"
+#include "xla/codegen/emitters/kernel_arguments.h"
 #include "xla/codegen/tools/test_lib.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "tsl/platform/init_main.h"
@@ -36,7 +37,7 @@ absl::Status Run(const std::string& filename) {
       auto mlir_module,
       emitter_data->emitter->mlir_kernel_emitter()->CreateMLIRModule(
           mlir_context, *emitter_data->fusion, "main",
-          /*buffer_assignment=*/nullptr));
+          /*buffer_assignment=*/nullptr, emitters::KernelArguments::Options{}));
   llvm::outs() << *mlir_module;
   return absl::OkStatus();
 }

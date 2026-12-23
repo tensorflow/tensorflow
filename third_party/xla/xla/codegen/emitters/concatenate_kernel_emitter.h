@@ -47,7 +47,8 @@ class ConcatenateFusionKernelEmitter final
       const BufferAssignment* buffer_assignment,
       KernelArguments::BufferAlignment buffer_alignment,
       WorkDimensions work_dimensions, absl::string_view entry_function_name,
-      BackendKind backend_kind);
+      BackendKind backend_kind,
+      KernelArguments::Options kernel_arguments_options = {});
 
   absl::string_view name() const final {
     return "concatenate_fusion_kernel_emitter";
@@ -104,6 +105,7 @@ class ConcatenateFusionKernelEmitter final
   Shape largest_shape_;
   std::string entry_function_name_;
   BackendKind backend_kind_;
+  KernelArguments::Options kernel_arguments_options_;
 };
 
 }  // namespace xla::emitters

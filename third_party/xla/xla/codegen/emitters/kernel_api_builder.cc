@@ -171,7 +171,7 @@ absl::StatusOr<mlir::func::FuncOp> EmitKernelApi(
     mlir::ModuleOp module, const HloInstruction& hlo_instruction,
     const BufferAssignment* buffer_assignment,
     const KernelArguments::BufferAlignment& buffer_alignment,
-    absl::string_view entry_function_name) {
+    absl::string_view entry_function_name, KernelArguments::Options options) {
   mlir::ImplicitLocOpBuilder builder(module.getLoc(), module);
   mlir::MLIRContext* context = builder.getContext();
 
@@ -181,7 +181,7 @@ absl::StatusOr<mlir::func::FuncOp> EmitKernelApi(
   if (buffer_assignment != nullptr) {
     ABSL_ASSIGN_OR_RETURN(
         args, KernelArguments::Create(*buffer_assignment, buffer_alignment,
-                                      &hlo_instruction));
+                                      &hlo_instruction, options));
   }
   // Annotate tensors with the buffer indices. This way, the buffer propagation
   // pass can clean them up later.
@@ -405,7 +405,7 @@ absl::StatusOr<KernelSpec> GetKernelSpec(
     absl::string_view entry_function_name,
     const HloInstruction& hlo_instruction,
     const BufferAssignment* buffer_assignment,
-    const WorkDimensions& work_dimensions) {
+    const WorkDimensions& work_dimensions, KernelArguments::Options options) {
   if (buffer_assignment == nullptr) {
     return KernelSpec(entry_function_name, work_dimensions,
                       KernelSpec::Buffers(), KernelSpec::Buffers(),
@@ -437,6 +437,11 @@ absl::StatusOr<KernelSpec> GetKernelSpec(
           });
       // Allow overriding invariant attribute via frontend attribute
       if (no_invariant_operands.contains(operand_index)) {
+        invariant = false;
+      }
+      if (options.require_readonly_for_invariance &&
+          (slice.allocation() == nullptr ||
+           !slice.allocation()->is_readonly())) {
         invariant = false;
       }
       if (invariant) {

@@ -2244,7 +2244,8 @@ absl::StatusOr<CollectiveLaunchInfo> BuildCollectiveLaunchInfo(
 absl::StatusOr<emitters::KernelArguments>
 CollectiveLaunchInfo::BuildKernelArguments(
     emitters::KernelArguments::SliceProvider slice_provider,
-    const emitters::KernelArguments::BufferAlignment& buffer_alignment) const {
+    const emitters::KernelArguments::BufferAlignment& buffer_alignment,
+    emitters::KernelArguments::Options options) const {
   const xtile::CollectiveEntrySpec& spec = codegen_.entry_spec;
   TF_RET_CHECK(spec.has_signal_and_rank)
       << "Collective kernel arguments require signal and rank entries.";
@@ -2254,9 +2255,10 @@ CollectiveLaunchInfo::BuildKernelArguments(
   unmanaged.assign(spec.num_scratch_buffers + 1,
                    CreatePeerPointerTableArgument(spec.world_size));
   unmanaged.emplace_back(ShapeUtil::MakeShape(S32, {}));
-  ABSL_ASSIGN_OR_RETURN(emitters::KernelArguments kernel_args,
-                   emitters::KernelArguments::Create(
-                       slice_provider, buffer_alignment, fusion_, unmanaged));
+  ABSL_ASSIGN_OR_RETURN(
+      emitters::KernelArguments kernel_args,
+      emitters::KernelArguments::Create(slice_provider, buffer_alignment,
+                                        fusion_, unmanaged, options));
   if (spec.peer_table_results.empty()) {
     return kernel_args;
   }
@@ -2277,13 +2279,14 @@ CollectiveLaunchInfo::BuildKernelArguments(
 absl::StatusOr<emitters::KernelArguments>
 CollectiveLaunchInfo::BuildKernelArguments(
     const BufferAssignment& buffer_assignment,
-    const emitters::KernelArguments::BufferAlignment& buffer_alignment) const {
+    const emitters::KernelArguments::BufferAlignment& buffer_alignment,
+    emitters::KernelArguments::Options options) const {
   return BuildKernelArguments(
       [&buffer_assignment](const HloInstruction& instruction,
                            const ShapeIndex& index) {
         return buffer_assignment.GetUniqueSlice(&instruction, index);
       },
-      buffer_alignment);
+      buffer_alignment, options);
 }
 
 absl::StatusOr<CollectiveKernelSpec> CollectiveLaunchInfo::BuildKernelSpec(

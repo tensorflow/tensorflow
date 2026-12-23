@@ -30,6 +30,7 @@ limitations under the License.
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/OwningOpRef.h"
 #include "xla/codegen/emitters/ir/xla_ops.h"
+#include "xla/codegen/emitters/kernel_arguments.h"
 #include "xla/codegen/kernel_spec.h"
 #include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/analysis/hlo_ordering.h"
@@ -37,6 +38,7 @@ limitations under the License.
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/analysis/symbolic_map.h"
 #include "xla/hlo/ir/hlo_computation.h"
+#include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/hlo/testlib/verified_hlo_module.h"
 #include "xla/layout_util.h"
@@ -52,7 +54,6 @@ limitations under the License.
 #include "xla/service/logical_buffer.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
-#include "xla/tsl/platform/statusor.h"
 #include "xla/xla_data.pb.h"
 
 namespace xla::emitters {
@@ -180,5 +181,97 @@ TEST_F(KernelApiBuilderTest, PartiallyOverlappingSlicesSetAliasedAttribute) {
   EXPECT_NE(entry_func.getArgAttr(1, kXlaAliasedAttr), nullptr);
 }
 
+TEST_F(KernelApiBuilderTest, EmitKernelApiRequireReadOnlyForInvariance) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"(
+    e {
+      p0 = f32[4] parameter(0)
+      t = f32[4] negate(p0)
+      out = f32[4] add(p0, t)
+      ROOT res = (f32[4], f32[4]) tuple(t, out)
+    }
+  )"));
+  AliasInfo alias_info;
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<BufferAssignment> assignment,
+      BufferAssigner::Run(
+          module.get(), std::make_unique<DependencyHloOrdering>(module.get()),
+          [](const BufferValue& value) {
+            return ShapeUtil::ByteSizeOf(value.shape(), sizeof(void*));
+          },
+          &alias_info, [](LogicalBuffer::Color) { return 0; },
+          BufferAssigner::Options{}));
+  const HloInstruction* out =
+      module->entry_computation()->GetInstructionWithName("out");
+  constexpr KernelArguments::BufferAlignment kAlignment{
+      .entry_parameter_align_bytes = 16,
+      .xla_allocated_buffer_align_bytes = 256,
+      .constant_buffer_align_bytes = 64};
+
+  mlir::MLIRContext mlir_context;
+  mlir_context.loadDialect<mlir::func::FuncDialect, mlir::DLTIDialect,
+                           mlir::LLVM::LLVMDialect>();
+  mlir::OwningOpRef<mlir::ModuleOp> mlir_module =
+      llvm_ir::CreateMlirModuleOp(mlir::UnknownLoc::get(&mlir_context));
+  ASSERT_OK_AND_ASSIGN(
+      mlir::func::FuncOp entry_func,
+      EmitKernelApi(*mlir_module, *out, assignment.get(), kAlignment, "add"));
+
+  // By default both operands are invariant and unaliased.
+  EXPECT_NE(entry_func.getArgAttr(0, kXlaInvariantAttr), nullptr);
+  EXPECT_NE(entry_func.getArgAttr(1, kXlaInvariantAttr), nullptr);
+  EXPECT_EQ(entry_func.getArgAttr(1, kXlaAliasedAttr), nullptr);
+
+  // With `require_readonly_for_invariance`, arg 0 (read-only entry parameter)
+  // stays invariant; arg 1 (mutable temp) loses `xla.invariant` and gains
+  // `xla.aliased`; arg 2 (output) stays unaliased.
+  ASSERT_OK_AND_ASSIGN(
+      mlir::func::FuncOp pdl_entry_func,
+      EmitKernelApi(
+          *mlir_module, *out, assignment.get(), kAlignment, "add_pdl",
+          KernelArguments::Options{.require_readonly_for_invariance = true}));
+  EXPECT_NE(pdl_entry_func.getArgAttr(0, kXlaInvariantAttr), nullptr);
+  EXPECT_EQ(pdl_entry_func.getArgAttr(0, kXlaAliasedAttr), nullptr);
+  EXPECT_EQ(pdl_entry_func.getArgAttr(1, kXlaInvariantAttr), nullptr);
+  EXPECT_NE(pdl_entry_func.getArgAttr(1, kXlaAliasedAttr), nullptr);
+  EXPECT_EQ(pdl_entry_func.getArgAttr(2, kXlaAliasedAttr), nullptr);
+}
+
+TEST_F(KernelApiBuilderTest, GetKernelSpecRequireReadOnlyForInvariance) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"(
+    e {
+      p0 = f32[4] parameter(0)
+      t = f32[4] negate(p0)
+      out = f32[4] add(p0, t)
+      ROOT res = (f32[4], f32[4]) tuple(t, out)
+    }
+  )"));
+  AliasInfo alias_info;
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<BufferAssignment> assignment,
+      BufferAssigner::Run(
+          module.get(), std::make_unique<DependencyHloOrdering>(module.get()),
+          [](const BufferValue& value) {
+            return ShapeUtil::ByteSizeOf(value.shape(), sizeof(void*));
+          },
+          &alias_info, [](LogicalBuffer::Color) { return 0; },
+          BufferAssigner::Options{}));
+  const HloInstruction* out =
+      module->entry_computation()->GetInstructionWithName("out");
+
+  ASSERT_OK_AND_ASSIGN(
+      KernelSpec default_spec,
+      GetKernelSpec("add", *out, assignment.get(), WorkDimensions{}));
+  EXPECT_THAT(default_spec.invariant_arguments(),
+              ::testing::UnorderedElementsAre(0, 1));
+
+  ASSERT_OK_AND_ASSIGN(
+      KernelSpec pdl_spec,
+      GetKernelSpec(
+          "add_pdl", *out, assignment.get(), WorkDimensions{},
+          KernelArguments::Options{.require_readonly_for_invariance = true}));
+  EXPECT_THAT(pdl_spec.invariant_arguments(), ::testing::ElementsAre(0));
+}
 }  // namespace
 }  // namespace xla::emitters

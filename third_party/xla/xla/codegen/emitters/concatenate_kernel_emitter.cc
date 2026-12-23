@@ -90,7 +90,7 @@ ConcatenateFusionKernelEmitter::ConcatenateFusionKernelEmitter(
     const HloFusionSpec& fusion_spec, const BufferAssignment* buffer_assignment,
     KernelArguments::BufferAlignment buffer_alignment,
     WorkDimensions work_dimensions, absl::string_view entry_function_name,
-    BackendKind backend_kind)
+    BackendKind backend_kind, KernelArguments::Options kernel_arguments_options)
     : mlir_context_(mlir_context),
       fusion_(fusion),
       fusion_spec_(fusion_spec),
@@ -99,7 +99,8 @@ ConcatenateFusionKernelEmitter::ConcatenateFusionKernelEmitter(
       work_dimensions_(std::move(work_dimensions)),
       largest_shape_(GetIndexingShape(fusion_spec_)),
       entry_function_name_(entry_function_name),
-      backend_kind_(backend_kind) {}
+      backend_kind_(backend_kind),
+      kernel_arguments_options_(kernel_arguments_options) {}
 
 absl::StatusOr<ConcatenateFusionKernelEmitter::KernelDefinition>
 ConcatenateFusionKernelEmitter::EmitKernelDefinition() {
@@ -111,10 +112,10 @@ ConcatenateFusionKernelEmitter::EmitKernelDefinition() {
   bool force_64_bit = backend_kind_ == BackendKind::kCpu;
   emitters::SetIndexDataLayout(*module, fusion_, force_64_bit);
 
-  ABSL_ASSIGN_OR_RETURN(
-      mlir::func::FuncOp entry_func,
-      emitters::EmitKernelApi(*module, fusion_, buffer_assignment_,
-                              buffer_alignment_, entry_function_name_));
+  ABSL_ASSIGN_OR_RETURN(mlir::func::FuncOp entry_func,
+                   emitters::EmitKernelApi(
+                       *module, fusion_, buffer_assignment_, buffer_alignment_,
+                       entry_function_name_, kernel_arguments_options_));
   SetBackendKind(&mlir_context_, entry_func, backend_kind_);
 
   if (ShouldEmitFastCpuCopy()) {
@@ -131,9 +132,10 @@ ConcatenateFusionKernelEmitter::EmitKernelDefinition() {
         EmitEntryFunction(computations, call_targets, entry_func, fusion_));
   }
 
-  ABSL_ASSIGN_OR_RETURN(auto kernel_spec,
-                   GetKernelSpec(entry_function_name_, fusion_,
-                                 buffer_assignment_, work_dimensions_));
+  ABSL_ASSIGN_OR_RETURN(
+      auto kernel_spec,
+      GetKernelSpec(entry_function_name_, fusion_, buffer_assignment_,
+                    work_dimensions_, kernel_arguments_options_));
 
   return KernelDefinition(std::move(kernel_spec),
                           MlirKernelSource(std::move(module)));

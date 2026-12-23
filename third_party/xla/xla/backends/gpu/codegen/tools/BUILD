@@ -75,6 +75,7 @@ xla_cc_binary(
     visibility = [":codegen_tests"],
     deps = [
         ":test_lib",
+        "//xla/codegen/emitters:kernel_arguments",
         "//xla/codegen/tools:test_lib",
         "//xla/hlo/analysis:symbolic_map",
         "@com_google_absl//absl/log:check",

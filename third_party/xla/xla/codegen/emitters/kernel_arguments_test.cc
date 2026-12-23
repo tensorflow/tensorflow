@@ -900,5 +900,91 @@ TEST(BufferAlignmentTest, ForAllocationSelectsAlignmentByAllocationKind) {
   BufferAllocation temporary(/*index=*/3, /*size=*/16, /*color=*/0);
   EXPECT_EQ(kAlignment.ForAllocation(temporary), 256);
 }
+
+TEST_F(KernelArgumentsTest, RequireReadOnlyForInvariance) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"(
+    e {
+      readonly_param = f32[4] parameter(0)
+      const_val = f32[4] constant({1, 2, 3, 4})
+      aliased_param = f32[4] parameter(1)
+      temp = f32[4] negate(readonly_param)
+      in_place = f32[4] negate(temp)
+      ROOT consumer = f32[4] custom-call(
+          readonly_param, const_val, aliased_param, temp, in_place),
+        custom_call_target="test_consumer"
+    }
+  )"));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+
+  BufferAllocation readonly_param_alloc(/*index=*/0, /*size=*/16, /*color=*/0);
+  readonly_param_alloc.set_entry_computation_parameter(
+      /*parameter_number=*/0, /*param_shape_index=*/{},
+      /*parameter_aliased_with_output=*/false);
+  BufferAllocation constant_alloc(/*index=*/1, /*size=*/16, /*color=*/0);
+  constant_alloc.set_constant(true);
+  BufferAllocation aliased_param_alloc(/*index=*/2, /*size=*/16, /*color=*/0);
+  aliased_param_alloc.set_entry_computation_parameter(
+      /*parameter_number=*/1, /*param_shape_index=*/{},
+      /*parameter_aliased_with_output=*/true);
+  BufferAllocation temp_alloc(/*index=*/3, /*size=*/16, /*color=*/0);
+  BufferAllocation in_place_alloc(/*index=*/4, /*size=*/16, /*color=*/0);
+  BufferAllocation out_alloc(/*index=*/5, /*size=*/16, /*color=*/0);
+
+  auto slice_provider = [&](const HloInstruction& instr,
+                            const ShapeIndex&) -> BufferAllocation::Slice {
+    if (instr.name() == "readonly_param") {
+      return BufferAllocation::Slice(&readonly_param_alloc, 0, 16);
+    }
+    if (instr.name() == "const_val") {
+      return BufferAllocation::Slice(&constant_alloc, 0, 16);
+    }
+    if (instr.name() == "aliased_param") {
+      return BufferAllocation::Slice(&aliased_param_alloc, 0, 16);
+    }
+    if (instr.name() == "temp") {
+      return BufferAllocation::Slice(&temp_alloc, 0, 16);
+    }
+    if (instr.name() == "in_place") {
+      return BufferAllocation::Slice(&in_place_alloc, 0, 16);
+    }
+    return BufferAllocation::Slice(&out_alloc, 0, 16);
+  };
+
+  constexpr KernelArguments::Options kRequireReadOnly{
+      .require_readonly_for_invariance = true};
+  ASSERT_OK_AND_ASSIGN(
+      KernelArguments args,
+      KernelArguments::Create(slice_provider, GetDummyBufferAlignment(), root,
+                              kRequireReadOnly));
+
+  std::vector<bool> invariant_flags;
+  invariant_flags.reserve(args.args().size());
+  for (const KernelArgument& arg : args.args()) {
+    invariant_flags.push_back(arg.invariant());
+  }
+  // Operands 0 (readonly entry param) and 1 (constant) stay invariant;
+  // operands 2 (aliased param), 3 (temp), and 4 (in_place temp) become
+  // non-invariant; result argument 5 stays invariant so outputs keep `noalias`.
+  EXPECT_THAT(invariant_flags,
+              ElementsAre(true, true, false, false, false, true));
+
+  // Verify an in-place operand sharing its slice with the output is also
+  // cleared when it is an operand.
+  auto in_place_provider = [&](const HloInstruction& instr,
+                               const ShapeIndex& idx) {
+    if (&instr == root) {
+      return BufferAllocation::Slice(&in_place_alloc, 0, 16);
+    }
+    return slice_provider(instr, idx);
+  };
+  ASSERT_OK_AND_ASSIGN(
+      KernelArguments in_place_args,
+      KernelArguments::Create(in_place_provider, GetDummyBufferAlignment(),
+                              root, kRequireReadOnly));
+  ASSERT_THAT(in_place_args.args(), SizeIs(6));
+  EXPECT_FALSE(in_place_args.args()[4].invariant());
+  EXPECT_TRUE(in_place_args.args()[5].invariant());
+}
 }  // namespace
 }  // namespace xla::emitters

@@ -167,13 +167,14 @@ constexpr absl::string_view kModule = R"(
 TEST_F(MlirKernelFusionTest, CreateMlirModule) {
   auto module = ParseAndReturnVerifiedModule(kModule).value();
   DummyCopyEmitter emitter;
-  ASSERT_OK_AND_ASSIGN(auto mlir_module,
-                       emitter.CreateMLIRModule(
-                           *mlir_context_,
-                           *Cast<HloFusionInstruction>(
-                               module->entry_computation()->root_instruction()),
-                           "fusion",
-                           /*buffer_assignment=*/nullptr));
+  ASSERT_OK_AND_ASSIGN(
+      auto mlir_module,
+      emitter.CreateMLIRModule(
+          *mlir_context_,
+          *Cast<HloFusionInstruction>(
+              module->entry_computation()->root_instruction()),
+          "fusion",
+          /*buffer_assignment=*/nullptr, emitters::KernelArguments::Options{}));
 
   std::string out;
   llvm::raw_string_ostream stream(out);

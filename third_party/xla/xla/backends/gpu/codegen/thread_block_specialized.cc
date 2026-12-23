@@ -804,11 +804,20 @@ ThreadBlockSpecializedFusion::CreateAndLowerMLIRModule(
   std::vector<const NestedKernelSpec*> leaf_specs =
       CollectLeafSpecs(root_spec_);
 
+  const bool use_pdl =
+      IsPdlEnabled(fusion.GetModule()->config().debug_options(),
+                   device_info_.gpu_compute_capability());
+  // Under PDL, CUDA can launch this kernel before a predecessor's global stores
+  // finish draining even without explicit `launch_dependents`, so non-read-only
+  // operands cannot use non-coherent (`ld.global.nc`) loads.
+  const emitters::KernelArguments::Options arg_options{
+      .require_readonly_for_invariance = use_pdl};
   std::optional<emitters::KernelArguments> outer_args;
   if (buffer_assignment != nullptr) {
-    ABSL_ASSIGN_OR_RETURN(outer_args, emitters::KernelArguments::Create(
-                                     *buffer_assignment,
-                                     GetDefaultBufferAlignment(), &fusion));
+    ABSL_ASSIGN_OR_RETURN(outer_args,
+                     emitters::KernelArguments::Create(
+                         *buffer_assignment, GetDefaultBufferAlignment(),
+                         &fusion, arg_options));
   }
 
   int64_t max_shmem_bytes = 0;
@@ -908,10 +917,11 @@ ThreadBlockSpecializedFusion::CreateAndLowerMLIRModule(
   mlir::OwningOpRef<mlir::ModuleOp> launcher_module =
       llvm_ir::CreateMlirModuleOp(loc);
 
-  ABSL_ASSIGN_OR_RETURN(mlir::func::FuncOp entry_func,
-                   emitters::EmitKernelApi(
-                       *launcher_module, fusion, buffer_assignment,
-                       GetDefaultBufferAlignment(), entry_function_name));
+  ABSL_ASSIGN_OR_RETURN(
+      mlir::func::FuncOp entry_func,
+      emitters::EmitKernelApi(*launcher_module, fusion, buffer_assignment,
+                              GetDefaultBufferAlignment(), entry_function_name,
+                              arg_options));
   // Intermediate output buffers written before a block or cluster barrier and
   // read in a later phase appear in both `output_arg_indices` (from the root)
   // and a leaf's `input_arg_indices`. Mark them `xla.aliased` so
@@ -1001,10 +1011,18 @@ AsyncThunkSequence ThreadBlockSpecializedFusion::Emit(
     }
   }
 
+  const bool use_pdl =
+      IsPdlEnabled(fusion.GetModule()->config().debug_options(),
+                   thunk_emitter_context.gpu_compute_capability());
+  // Under PDL, CUDA can launch this kernel before a predecessor's global stores
+  // finish draining even without explicit `launch_dependents`, so non-read-only
+  // operands cannot use non-coherent (`ld.global.nc`) loads.
+  const emitters::KernelArguments::Options arg_options{
+      .require_readonly_for_invariance = use_pdl};
   ABSL_ASSIGN_OR_RETURN(emitters::KernelArguments args,
                    emitters::KernelArguments::Create(
                        thunk_emitter_context.buffer_assignment(),
-                       GetDefaultBufferAlignment(), &fusion));
+                       GetDefaultBufferAlignment(), &fusion, arg_options));
 
   std::string discriminator = GetSpecCacheDiscriminator(root_spec_);
   std::string fingerprint = emitters::GetComputationFingerprint(
@@ -1032,10 +1050,6 @@ AsyncThunkSequence ThreadBlockSpecializedFusion::Emit(
                 kernel_name, thunk_emitter_context.data_layout(),
                 thunk_emitter_context.target_triple(),
                 safe_module.getModuleUnlocked()));
-
-            bool use_pdl =
-                IsPdlEnabled(fusion.GetModule()->config().debug_options(),
-                             thunk_emitter_context.gpu_compute_capability());
 
             GpuKernelSpec spec{std::move(kernel_name), std::move(launch_dims),
                                args, std::nullopt, use_pdl};

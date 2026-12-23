@@ -210,3 +210,124 @@ e {
     fusion(p0, p1), kind=kCustom, calls=phased_comp,
     backend_config={"fusion_backend_config":{"kind":"__phased_block_cluster"}}
 }
+
+// -----
+
+// A consumer of a non-GEMM fusion does not get `xla.pdl_launch` on its
+// producer, yet still overlaps with it under PDL (implicit launch on CTA exit).
+// Its mutable producer input must omit `noalias` and `readonly` on SM90+, while
+// its read-only entry parameter keeps them.
+// CHECK-LABEL: define ptx_kernel void @non_gemm_producer(
+// CHECK-LABEL: define ptx_kernel void @non_gemm_consumer(
+// CHECK-SAME: ptr noalias readonly align {{[0-9]+}} dereferenceable(64) %{{.*}}, ptr noalias readonly align {{[0-9]+}} dereferenceable(64) %{{.*}}, ptr noalias align {{[0-9]+}} dereferenceable(64) %{{.*}})
+// CHECK-SM90-LABEL: define ptx_kernel void @non_gemm_producer(
+// CHECK-SM90: call void @llvm.nvvm.griddepcontrol.wait()
+// CHECK-SM90-LABEL: define ptx_kernel void @non_gemm_consumer(
+// CHECK-SM90-SAME: ptr align {{[0-9]+}} dereferenceable(64) %{{.*}}, ptr noalias readonly align {{[0-9]+}} dereferenceable(64) %{{.*}}, ptr noalias align {{[0-9]+}} dereferenceable(64) %{{.*}})
+
+HloModule m_non_gemm_pdl, is_scheduled=true
+
+producer_comp {
+  p0 = f32[16]{0} parameter(0)
+  ROOT neg = f32[16]{0} negate(p0)
+}
+
+consumer_comp {
+  p0 = f32[16]{0} parameter(0)
+  p1 = f32[16]{0} parameter(1)
+  ROOT add = f32[16]{0} add(p0, p1)
+}
+
+e {
+  p0 = f32[16]{0} parameter(0)
+  p1 = f32[16]{0} parameter(1)
+  non_gemm_producer = f32[16]{0} fusion(p0), kind=kLoop, calls=producer_comp
+  non_gemm_consumer = f32[16]{0} fusion(non_gemm_producer, p1), kind=kLoop,
+    calls=consumer_comp
+  ROOT t = (f32[16]{0}, f32[16]{0}) tuple(non_gemm_producer, non_gemm_consumer)
+}
+
+// -----
+
+// Triton kernels annotate LLVM parameter attributes through
+// `KernelArguments::Create` -> `AnnotateAttrsIfUnset` rather than
+// `EmitKernelApi`. Under PDL on SM90+, a mutable producer input must omit
+// `noalias` and `readonly` while a read-only entry parameter keeps them.
+// CHECK-LABEL: define ptx_kernel void @triton_consumer(
+// CHECK-SAME: ptr noalias readonly align {{[0-9]+}} dereferenceable(64) %{{.*}}, ptr noalias readonly align {{[0-9]+}} dereferenceable(64) %{{.*}}, ptr noalias align {{[0-9]+}} dereferenceable(64) %{{.*}})
+// CHECK-SM90-LABEL: define ptx_kernel void @triton_consumer(
+// CHECK-SM90-SAME: ptr align {{[0-9]+}} dereferenceable(64) %{{.*}}, ptr noalias readonly align {{[0-9]+}} dereferenceable(64) %{{.*}}, ptr noalias align {{[0-9]+}} dereferenceable(64) %{{.*}})
+
+HloModule m_triton_pdl, is_scheduled=true
+
+triton_producer_comp {
+  p0 = f32[4,4]{1,0} parameter(0)
+  ROOT neg = f32[4,4]{1,0} negate(p0)
+}
+
+triton_consumer_comp {
+  p0 = f32[4,4]{1,0} parameter(0)
+  p1 = f32[4,4]{1,0} parameter(1)
+  ROOT add = f32[4,4]{1,0} add(p0, p1)
+}
+
+e {
+  p0 = f32[4,4]{1,0} parameter(0)
+  p1 = f32[4,4]{1,0} parameter(1)
+  triton_producer = f32[4,4]{1,0} fusion(p0), kind=kLoop,
+    calls=triton_producer_comp
+  triton_consumer = f32[4,4]{1,0} fusion(triton_producer, p1), kind=kCustom,
+    calls=triton_consumer_comp,
+    backend_config={"fusion_backend_config":{
+      "kind":"__triton",
+      "block_level_fusion_config":{"output_tiles":[{"sizes":["4","4"]}],
+                                   "num_warps":"1",
+                                   "num_ctas":"1",
+                                   "num_stages":"1"}}}
+  ROOT t = (f32[4,4]{1,0}, f32[4,4]{1,0}) tuple(triton_producer, triton_consumer)
+}
+
+// -----
+
+// Bitonic sort stage kernels ignore operand arguments and read/write output
+// buffers directly across consecutive stages (`kIntraTileSort`, `kSingleStep`,
+// `kIntraTileMerge`). Under PDL, out-of-place key outputs and fused `iota`
+// outputs must omit `noalias` on SM90+.
+// CHECK-LABEL: define ptx_kernel void @sort__2(
+// CHECK-SAME: ptr noalias readonly align {{[0-9]+}} dereferenceable(32768) %{{.*}}, ptr noalias align {{[0-9]+}} dereferenceable(32768) %{{.*}}, ptr noalias align {{[0-9]+}} dereferenceable(32768) %{{.*}})
+// CHECK-LABEL: define ptx_kernel void @sort__1(
+// CHECK-SAME: ptr noalias readonly align {{[0-9]+}} dereferenceable(32768) %{{.*}}, ptr noalias align {{[0-9]+}} dereferenceable(32768) %{{.*}}, ptr noalias align {{[0-9]+}} dereferenceable(32768) %{{.*}})
+// CHECK-LABEL: define ptx_kernel void @sort(
+// CHECK-SAME: ptr noalias readonly align {{[0-9]+}} dereferenceable(32768) %{{.*}}, ptr noalias align {{[0-9]+}} dereferenceable(32768) %{{.*}}, ptr noalias align {{[0-9]+}} dereferenceable(32768) %{{.*}})
+// CHECK-SM90-LABEL: define ptx_kernel void @sort__2(
+// CHECK-SM90-SAME: ptr noalias readonly align {{[0-9]+}} dereferenceable(32768) %{{.*}}, ptr align {{[0-9]+}} dereferenceable(32768) %{{.*}}, ptr align {{[0-9]+}} dereferenceable(32768) %{{.*}})
+// CHECK-SM90: call void @llvm.nvvm.griddepcontrol.wait()
+// CHECK-SM90-LABEL: define ptx_kernel void @sort__1(
+// CHECK-SM90-SAME: ptr noalias readonly align {{[0-9]+}} dereferenceable(32768) %{{.*}}, ptr align {{[0-9]+}} dereferenceable(32768) %{{.*}}, ptr align {{[0-9]+}} dereferenceable(32768) %{{.*}})
+// CHECK-SM90: call void @llvm.nvvm.griddepcontrol.wait()
+// CHECK-SM90-LABEL: define ptx_kernel void @sort(
+// CHECK-SM90-SAME: ptr noalias readonly align {{[0-9]+}} dereferenceable(32768) %{{.*}}, ptr align {{[0-9]+}} dereferenceable(32768) %{{.*}}, ptr align {{[0-9]+}} dereferenceable(32768) %{{.*}})
+// CHECK-SM90: call void @llvm.nvvm.griddepcontrol.wait()
+
+HloModule m_bitonic_sort_pdl, is_scheduled=true
+
+compare {
+  p.0.lhs = s32[] parameter(0)
+  p.0.rhs = s32[] parameter(1)
+  p.1.lhs = s32[] parameter(2)
+  p.1.rhs = s32[] parameter(3)
+  ROOT lt = pred[] compare(p.0.lhs, p.0.rhs), direction=LT
+}
+
+sort_fusion_comp {
+  p0 = s32[8192]{0} parameter(0)
+  iota = s32[8192]{0} iota(), iota_dimension=0
+  ROOT sort = (s32[8192]{0}, s32[8192]{0}) sort(p0, iota),
+    dimensions={0}, is_stable=false, to_apply=compare
+}
+
+ENTRY e {
+  p0 = s32[8192]{0} parameter(0)
+  ROOT sort_fusion = (s32[8192]{0}, s32[8192]{0}) fusion(p0),
+    kind=kCustom, calls=sort_fusion_comp
+}

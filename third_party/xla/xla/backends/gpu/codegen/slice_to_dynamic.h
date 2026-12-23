@@ -24,6 +24,7 @@ limitations under the License.
 #include "xla/backends/gpu/codegen/fusion_emitter.h"
 #include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/thunk_emitter/thunk_emitter_context.h"
+#include "xla/codegen/emitters/kernel_arguments.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/service/buffer_assignment.h"
 
@@ -32,11 +33,12 @@ namespace xla::gpu {
 // Builds the MLIR module implementing a `SliceToDynamic` custom call kernel.
 // Visible for testing.
 absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>>
-CreateSliceToDynamicMlirModule(mlir::MLIRContext& mlir_context,
-                               const HloCustomCallInstruction* instr,
-                               const BufferAssignment* buffer_assignment,
-                               absl::string_view entry_function_name,
-                               const LaunchDimensions& launch_dimensions);
+CreateSliceToDynamicMlirModule(
+    mlir::MLIRContext& mlir_context, const HloCustomCallInstruction* instr,
+    const BufferAssignment* buffer_assignment,
+    absl::string_view entry_function_name,
+    const LaunchDimensions& launch_dimensions,
+    emitters::KernelArguments::Options arg_options = {});
 
 // Emits the kernel thunk for a `SliceToDynamic` custom call instruction on GPU.
 AsyncThunkSequence EmitSliceToDynamic(

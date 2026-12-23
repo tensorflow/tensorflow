@@ -337,6 +337,7 @@ xla_cc_test(
     srcs = ["kernel_api_builder_test.cc"],
     deps = [
         ":kernel_api_builder",
+        ":kernel_arguments",
         "//xla:shape_util",
         "//xla:xla_data_proto_cc",
         "//xla/codegen:kernel_spec",
@@ -358,7 +359,6 @@ xla_cc_test(
         "//xla/service:hlo_proto_cc",
         "//xla/service:logical_buffer",
         "//xla/service/llvm_ir:llvm_util",
-        "//xla/tsl/platform:statusor",
         "@com_google_googletest//:gtest_main",
         "@llvm-project//mlir:AffineDialect",
         "@llvm-project//mlir:DLTIDialect",

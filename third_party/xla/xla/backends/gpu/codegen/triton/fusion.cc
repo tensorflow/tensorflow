@@ -43,6 +43,7 @@ limitations under the License.
 #include "xla/backends/gpu/codegen/kernel_compiler.h"
 #include "xla/backends/gpu/codegen/kernels/custom_kernel.h"
 #include "xla/backends/gpu/codegen/kernels/ptx_custom_kernel.h"
+#include "xla/backends/gpu/codegen/pdl_utils.h"
 #include "xla/backends/gpu/codegen/triton/collective_emitter.h"
 #include "xla/backends/gpu/codegen/triton/triton_kernel_source.h"
 #include "xla/backends/gpu/codegen/triton/xtile_compiler.h"
@@ -268,13 +269,21 @@ xla::Future<KernelReuseCache::Kernel> TritonFusion::EmitKernel(
   VLOG(3) << fusion.ToString();
   const BufferAssignment& buffer_assignment =
       thunk_emitter_context.buffer_assignment();
+  // Under PDL, CUDA can launch this kernel before a predecessor's global stores
+  // finish draining even without explicit `launch_dependents`, so non-read-only
+  // operands cannot use non-coherent (`ld.global.nc`) loads.
+  const emitters::KernelArguments::Options arg_options{
+      .require_readonly_for_invariance =
+          IsPdlEnabled(fusion.GetModule()->config().debug_options(),
+                       thunk_emitter_context.gpu_compute_capability())};
   ABSL_ASSIGN_OR_RETURN(
       emitters::KernelArguments kernel_arguments,
       collective_info != nullptr
-          ? collective_info->BuildKernelArguments(buffer_assignment,
-                                                  GetDefaultBufferAlignment())
-          : emitters::KernelArguments::Create(
-                buffer_assignment, GetDefaultBufferAlignment(), &fusion));
+          ? collective_info->BuildKernelArguments(
+                buffer_assignment, GetDefaultBufferAlignment(), arg_options)
+          : emitters::KernelArguments::Create(buffer_assignment,
+                                              GetDefaultBufferAlignment(),
+                                              &fusion, arg_options));
 
   const HloComputation* hlo_computation =
       fusion.fused_instructions_computation();

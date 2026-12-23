@@ -54,7 +54,8 @@ class DynamicUpdateSliceKernelEmitter final
       const BufferAssignment* buffer_assignment,
       KernelArguments::BufferAlignment buffer_alignment,
       WorkDimensions work_dimensions, absl::string_view entry_function_name,
-      BackendKind backend_kind);
+      BackendKind backend_kind,
+      KernelArguments::Options kernel_arguments_options = {});
 
   absl::string_view name() const final {
     return "dynamic_update_slice_kernel_emitter";
@@ -93,6 +94,7 @@ class DynamicUpdateSliceKernelEmitter final
   WorkDimensions work_dimensions_;
   std::string entry_function_name_;
   BackendKind backend_kind_;
+  KernelArguments::Options kernel_arguments_options_;
 };
 
 }  // namespace xla::emitters

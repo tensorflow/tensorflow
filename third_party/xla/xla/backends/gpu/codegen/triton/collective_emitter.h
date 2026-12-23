@@ -95,10 +95,12 @@ class CollectiveLaunchInfo {
   //    `buffer_assignment.GetUniqueSlice`.
   absl::StatusOr<emitters::KernelArguments> BuildKernelArguments(
       emitters::KernelArguments::SliceProvider slice_provider,
-      const emitters::KernelArguments::BufferAlignment& buffer_alignment) const;
+      const emitters::KernelArguments::BufferAlignment& buffer_alignment,
+      emitters::KernelArguments::Options options = {}) const;
   absl::StatusOr<emitters::KernelArguments> BuildKernelArguments(
       const BufferAssignment& buffer_assignment,
-      const emitters::KernelArguments::BufferAlignment& buffer_alignment) const;
+      const emitters::KernelArguments::BufferAlignment& buffer_alignment,
+      emitters::KernelArguments::Options options = {}) const;
 
   // Builds the `CollectiveKernelSpec` (signal and scratch allocations) for
   // `launch_dimensions`, passing `nullptr` for `DeviceAssignment`.
