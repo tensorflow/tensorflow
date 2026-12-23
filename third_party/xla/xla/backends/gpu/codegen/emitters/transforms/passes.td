@@ -241,6 +241,27 @@ def PromoteShuffleToDPPPass
   ];
 }
 
+def SimplifyArithPass : Pass<"xla-gpu-simplify-arith", "mlir::func::FuncOp"> {
+  let summary = "Simplifies arith for GPU using XLA's range-aware simplifier.";
+
+  let description = [{
+    Runs the shared XLA arithmetic simplification patterns together with
+    GPU-specific patterns such as pushing trunc/ext pairs past `gpu.shuffle`.
+  }];
+
+  let dependentDialects = [
+    "mlir::arith::ArithDialect",
+    "mlir::func::FuncDialect",
+    "mlir::math::MathDialect",
+  ];
+
+  let options = [
+    Option<"explicit_nan_propagation_", "explicit_nan_propagation", "bool",
+           /*default=*/"false",
+           "Use explicit NaN propagation for min/max (OneAPI).">,
+  ];
+}
+
 def VirtualizeSubKernelPass
     : Pass<"xla-gpu-virtualize-sub-kernel", "mlir::ModuleOp"> {
   let summary = "Virtualizes a lowered LLVM/NVVM sub-kernel for horizontal fusion.";

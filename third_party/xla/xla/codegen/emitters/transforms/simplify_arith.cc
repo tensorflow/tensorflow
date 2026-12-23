@@ -13,21 +13,23 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include "xla/codegen/emitters/transforms/simplify_arith.h"
+
 #include <cstdint>
 #include <limits>
 #include <optional>
 #include <utility>
 
+#include "absl/functional/function_ref.h"
 #include "llvm/ADT/APInt.h"
-#include "llvm/Support/LogicalResult.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
-#include "mlir/Dialect/GPU/IR/GPUDialect.h"
 #include "mlir/Dialect/Math/IR/Math.h"
 #include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinAttributeInterfaces.h"
 #include "mlir/IR/BuiltinTypeInterfaces.h"
+#include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/IR/TypeUtilities.h"
@@ -171,11 +173,11 @@ mlir::Value FindNarrowestValueInChain(mlir::Value value) {
 //   %1 = arith.trunci %0 : i32 to i1
 //   %2 = arith.ori %1, %x
 //   %3 = arith.extui %2 : i1 to i32
-//   %4 = gpu.shuffle %3
 //
-// By swapping the trunc with the or, we get a trunc-ext-shuffle sequence, which
-// can be rewritten to shuffle-trunc-ext. If there is another copy of the
-// pattern afterwards, we can push the truncs/exts further down.
+// By swapping the trunc with the or, we expose a trunc-ext sequence that
+// backend patterns (such as GPU shuffle rewriting) can push past other ops.
+// If there is another copy of the pattern afterwards, we can push the
+// truncs/exts further down.
 template <typename Op>
 struct RewriteTruncBitExt : OpRewritePattern<Op> {
   using OpRewritePattern<Op>::OpRewritePattern;
@@ -214,33 +216,6 @@ struct RewriteTruncBitExt : OpRewritePattern<Op> {
     rewriter.replaceOpWithNewOp<mlir::arith::TruncIOp>(op, op.getType(),
                                                        new_op);
 
-    return mlir::success();
-  }
-};
-
-// Rewrites trunc-ext-shuffle to shuffle-trunc-ext. This pattern is designed to
-// work together with RewriteTruncBitExt to optimize pred reductions.
-struct RewriteTruncExtShuffle : public OpRewritePattern<mlir::gpu::ShuffleOp> {
-  using OpRewritePattern::OpRewritePattern;
-
-  LogicalResult matchAndRewrite(mlir::gpu::ShuffleOp op,
-                                PatternRewriter& rewriter) const override {
-    auto ext = op.getOperand(0).getDefiningOp<mlir::arith::ExtUIOp>();
-    if (!ext) {
-      return rewriter.notifyMatchFailure(op, "no ext");
-    }
-    auto trunc = ext.getOperand().getDefiningOp<mlir::arith::TruncIOp>();
-    if (!trunc || trunc.getOperand().getType() != ext.getType()) {
-      return rewriter.notifyMatchFailure(op, "no trunc or type mismatch");
-    }
-    rewriter.setInsertionPointAfter(op);
-    auto new_trunc = mlir::arith::TruncIOp::create(
-        rewriter, op.getLoc(), trunc.getType(), op.getResult(0));
-    auto new_ext = mlir::arith::ExtUIOp::create(
-        rewriter, op.getLoc(), ext.getType(), new_trunc.getResult());
-    rewriter.modifyOpInPlace(op,
-                             [&]() { op->setOperand(0, trunc.getOperand()); });
-    rewriter.replaceAllUsesExcept(op.getResult(0), new_ext, new_trunc);
     return mlir::success();
   }
 };
@@ -508,46 +483,56 @@ class SimplifyArithPass
   using impl::SimplifyArithPassBase<SimplifyArithPass>::SimplifyArithPassBase;
 
   void runOnOperation() override {
-    auto ctx = &getContext();
-    auto func = getOperation();
-    mlir::RewritePatternSet patterns(ctx);
-    AnnotateRanges(func);
-    // clang-format off
-    patterns.add<
-      RefineConstraints,
-      RewriteAbsIndexClamp,
-      RewriteCmpI,
-      RewriteMaxSi,
-      RewriteMinSi,
-      RewriteTruncBitExt<mlir::arith::AndIOp>,
-      RewriteTruncBitExt<mlir::arith::OrIOp>,
-      RewriteTruncExtShuffle,
-      SimplifyAtan2Pattern
-    >(ctx);
-
-    if (fast_min_max_) {
-      patterns.add<RewriteMinimumF, RewriteMaximumF>(ctx);
-    } else if (explicit_nan_propagation_) {
-      patterns.add<RewriteMinimumFWithNaNPropagation,
-                   RewriteMaximumFWithNaNPropagation>(ctx);
-    }
-
-    // clang-format on
-    if (mlir::failed(mlir::applyPatternsGreedily(func, std::move(patterns)))) {
-      signalPassFailure();
-    }
-
-    mlir::RewritePatternSet scf_patterns(ctx);
-    mlir::scf::ForOp::getCanonicalizationPatterns(scf_patterns, ctx);
-    mlir::scf::IfOp::getCanonicalizationPatterns(scf_patterns, ctx);
-    if (mlir::failed(
-            mlir::applyPatternsGreedily(func, std::move(scf_patterns)))) {
+    if (mlir::failed(SimplifyArith(
+            getOperation(),
+            SimplifyArithOptions{
+                .fast_min_max = fast_min_max_,
+                .explicit_nan_propagation = explicit_nan_propagation_,
+            }))) {
       signalPassFailure();
     }
   }
 };
 
 }  // namespace
+
+mlir::LogicalResult SimplifyArith(
+    mlir::func::FuncOp func, SimplifyArithOptions options,
+    absl::FunctionRef<void(mlir::RewritePatternSet&)>
+        populate_backend_patterns) {
+  mlir::MLIRContext* ctx = func.getContext();
+  mlir::RewritePatternSet patterns(ctx);
+  AnnotateRanges(func);
+  // clang-format off
+  patterns.add<
+    RefineConstraints,
+    RewriteAbsIndexClamp,
+    RewriteCmpI,
+    RewriteMaxSi,
+    RewriteMinSi,
+    RewriteTruncBitExt<mlir::arith::AndIOp>,
+    RewriteTruncBitExt<mlir::arith::OrIOp>,
+    SimplifyAtan2Pattern
+  >(ctx);
+  // clang-format on
+
+  if (options.fast_min_max) {
+    patterns.add<RewriteMinimumF, RewriteMaximumF>(ctx);
+  } else if (options.explicit_nan_propagation) {
+    patterns.add<RewriteMinimumFWithNaNPropagation,
+                 RewriteMaximumFWithNaNPropagation>(ctx);
+  }
+  populate_backend_patterns(patterns);
+
+  if (mlir::failed(mlir::applyPatternsGreedily(func, std::move(patterns)))) {
+    return mlir::failure();
+  }
+
+  mlir::RewritePatternSet scf_patterns(ctx);
+  mlir::scf::ForOp::getCanonicalizationPatterns(scf_patterns, ctx);
+  mlir::scf::IfOp::getCanonicalizationPatterns(scf_patterns, ctx);
+  return mlir::applyPatternsGreedily(func, std::move(scf_patterns));
+}
 
 }  // namespace emitters
 }  // namespace xla

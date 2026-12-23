@@ -822,18 +822,13 @@ void AddLoweringPasses(mlir::OpPassManager& pm,
   // simplify-affine has maximally folded expressions to work with.
   pm.addPass(mlir::createCanonicalizerPass());
   pm.addPass(mlir::createCSEPass());
-  // LLVM SPIR-V backend does not use nan-propagiting float minimum/maximum
+  // LLVM SPIR-V backend does not use nan-propagating float minimum/maximum
   // (IEEE 754-2019) semantics, so we need to use explicit NaN propagation for
-  // min/max operations on oneAPI platform. This condition is exercised only if
-  // fast_min_max is false.
-  bool use_explicit_nan_propagation =
-      device.gpu_compute_capability().IsOneAPI();
-  emitters::SimplifyArithPassOptions simplify_arith_options;
-  simplify_arith_options.fast_min_max_ = false;
+  // min/max operations on oneAPI platform.
+  SimplifyArithPassOptions simplify_arith_options;
   simplify_arith_options.explicit_nan_propagation_ =
-      use_explicit_nan_propagation;
-  pm.addNestedPass<FuncOp>(
-      emitters::createSimplifyArithPass(simplify_arith_options));
+      device.gpu_compute_capability().IsOneAPI();
+  pm.addNestedPass<FuncOp>(createSimplifyArithPass(simplify_arith_options));
   pm.addPass(emitters::createSimplifyAffinePass());
   pm.addPass(createConvertIndexTypePass());
   // simplify-affine lowers most affine.apply ops, but if it can't prove a
