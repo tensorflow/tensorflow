@@ -18,11 +18,11 @@
 load("//third_party:repo.bzl", "tf_http_archive", "tf_mirror_urls")
 
 def repo():
-    FPNGE_COMMIT = "097ebccf3d3db443d9a8f238b1deed010a82f961"
+    FPNGE_COMMIT = "731e17d30e48f6cf0661e481dd5e519a775d5ab1"
     tf_http_archive(
         name = "fpnge",
         strip_prefix = "fpnge-" + FPNGE_COMMIT,
-        sha256 = "bfbed770bd2e036ab601dc2cca2e040a9553d8d06f06ad7732824823db94db85",
+        sha256 = "369e84b3148ba0218b07a726f251ecc9af7596ccbff5d69760fa64b177c651b0",
         urls = tf_mirror_urls("https://github.com/veluca93/fpnge/archive/" + FPNGE_COMMIT + ".tar.gz"),
         build_file = "//third_party/fpnge:fpnge.BUILD.bazel",
     )
