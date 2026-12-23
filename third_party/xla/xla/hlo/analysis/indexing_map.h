@@ -78,6 +78,10 @@ class RangeEvaluator {
   // Computes the range of expression using its subexpression ranges.
   Interval ComputeExpressionRange(SymbolicExpr expr);
 
+  // Returns true if constraint intersection is enabled and the underlying map
+  // has at least one symbolic constraint.
+  bool HasConstraints() const;
+
   // Return MLIR context.
   mlir::MLIRContext* GetMLIRContext() const { return mlir_context_; }
 

@@ -19,6 +19,7 @@ limitations under the License.
 #include <cassert>
 #include <cstdint>
 #include <cstdlib>
+#include <functional>
 #include <numeric>
 #include <optional>
 #include <ostream>
@@ -116,6 +117,13 @@ class SymbolicExprSimplifier {
   }
 
  private:
+  struct DivisorSplit {
+    SymbolicExpr scaled_head;
+    int64_t factor = 1;
+    SymbolicExpr tail;
+    Interval tail_range;
+  };
+
   void ApplyConstraintUpdates(
       IndexingMap& map, absl::Span<const SymbolicExpr> to_remove,
       absl::Span<const std::pair<SymbolicExpr, Interval>> to_add);
@@ -127,6 +135,12 @@ class SymbolicExprSimplifier {
     }
     return {expr, 1};
   }
+
+  // Finds the largest factor `h > 1` dividing `divisor` such that all summands
+  // of `sum` not divisible by `h` (`tail`) lie in `[0, h - 1]`, allowing the
+  // entire non-divisible suffix to be peeled in a single step.
+  std::optional<DivisorSplit> SplitSumForDivisor(SymbolicExpr sum,
+                                                 int64_t divisor);
 
   // Simplifier for mod.
   // - Rewrites (a * 100 + ...) % 100 to (...) % 100
@@ -177,6 +191,110 @@ class SymbolicExprSimplifier {
   SymbolicExpr::CanonicalizeCache canonicalize_cache_;
   llvm::SmallDenseMap<SymbolicExpr, SymbolicExpr, 16> simplify_once_cache_;
 };
+
+std::optional<SymbolicExprSimplifier::DivisorSplit>
+SymbolicExprSimplifier::SplitSumForDivisor(SymbolicExpr sum, int64_t divisor) {
+  if (divisor <= 1 || (sum.GetType() != SymbolicExprType::kAdd &&
+                       sum.GetType() != SymbolicExprType::kMul)) {
+    return std::nullopt;
+  }
+
+  struct SummandInfo {
+    SymbolicExpr expr;
+    SymbolicExpr base;
+    int64_t mult;
+    Interval range;
+  };
+  SmallVector<SummandInfo, 16> summands;
+  SmallVector<int64_t, 16> candidate_factors;
+  int64_t shared_factor_gcd = 0;
+
+  VisitSummands(sum, [&](SymbolicExpr expr) {
+    auto [base, mult] = ExtractMultiplier(expr);
+    if (mult == 0) {
+      return;
+    }
+    Interval range = range_evaluator_->ComputeExpressionRange(expr);
+    summands.push_back({expr, base, mult, range});
+    uint64_t abs_mult =
+        mult < 0 ? -static_cast<uint64_t>(mult) : static_cast<uint64_t>(mult);
+    if (abs_mult > 1) {
+      int64_t g = static_cast<int64_t>(
+          std::gcd(abs_mult, static_cast<uint64_t>(divisor)));
+      if (g > 1) {
+        candidate_factors.push_back(g);
+        shared_factor_gcd = static_cast<int64_t>(
+            std::gcd(static_cast<uint64_t>(shared_factor_gcd),
+                     static_cast<uint64_t>(g)));
+      }
+    }
+  });
+  if (shared_factor_gcd > 1) {
+    candidate_factors.push_back(shared_factor_gcd);
+  }
+  if (candidate_factors.empty()) {
+    return std::nullopt;
+  }
+
+  // Test candidate factors from largest to smallest so a nested-stride sum
+  // peels all trailing non-divisible axes on the first check.
+  llvm::sort(candidate_factors, std::greater<int64_t>());
+  candidate_factors.erase(llvm::unique(candidate_factors),
+                          candidate_factors.end());
+
+  for (int64_t h : candidate_factors) {
+    Interval tail_range{0, 0};
+    bool has_head = false;
+    int tail_count = 0;
+    for (const SummandInfo& s : summands) {
+      if (s.mult % h == 0) {
+        has_head = true;
+      } else {
+        tail_range = tail_range + s.range;
+        ++tail_count;
+      }
+    }
+    if (!has_head) {
+      continue;
+    }
+    auto build_tail = [&]() {
+      SymbolicExpr tail;
+      for (const SummandInfo& s : summands) {
+        if (s.mult % h != 0) {
+          tail = tail ? (tail + s.expr) : s.expr;
+        }
+      }
+      return tail ? tail : zero_;
+    };
+    std::optional<SymbolicExpr> built_tail;
+    const bool in_range =
+        tail_range.IsFeasible() && Interval{0, h - 1}.Contains(tail_range);
+    // Summing individual summand ranges misses symbolic constraints on
+    // multi-term tails (e.g. tightening `d1 + d2` into `[0, h - 1]` or
+    // `[0, 0]`); refine via the canonical tail expression when constraints are
+    // present.
+    if (tail_count >= 2 && range_evaluator_->HasConstraints() &&
+        (!in_range ||
+         (tail_range != Interval{0, 0} && tail_range.Contains(0)))) {
+      built_tail = build_tail().Canonicalize(canonicalize_cache_);
+      tail_range = tail_range.Intersect(
+          range_evaluator_->ComputeExpressionRange(*built_tail));
+    }
+    if (!tail_range.IsFeasible() || !Interval{0, h - 1}.Contains(tail_range)) {
+      continue;
+    }
+    SymbolicExpr scaled_head;
+    for (const SummandInfo& s : summands) {
+      if (s.mult % h == 0) {
+        SymbolicExpr term = s.base * (s.mult / h);
+        scaled_head = scaled_head ? (scaled_head + term) : term;
+      }
+    }
+    SymbolicExpr tail = built_tail.has_value() ? *built_tail : build_tail();
+    return DivisorSplit{scaled_head, h, tail, tail_range};
+  }
+  return std::nullopt;
+}
 
 SymbolicExpr SymbolicExprSimplifier::RewriteMod(SymbolicExpr mod) {
   auto rhs = range_evaluator_->ComputeExpressionRange(mod.GetRHS());
@@ -231,31 +349,16 @@ SymbolicExpr SymbolicExprSimplifier::RewriteMod(SymbolicExpr mod) {
     new_lhs = new_lhs + rem;
   }
 
-  // Split the sum into `multiplied * multiplier_gcd + not_multiplied`.
-  auto [multiplied, multiplier_gcd, not_multiplied] = SplitSumByGcd(new_lhs);
-  if (multiplier_gcd != 1 && m % multiplier_gcd == 0) {
-    auto not_multiplied_range =
-        range_evaluator_->ComputeExpressionRange(not_multiplied);
-    if (not_multiplied_range == Interval{0, 0}) {
-      // If b is zero, we can extract the gcd of `multiplier_gcd` and the
-      // modulus from the mod.
-      int64_t multiplier_mod_gcd = std::gcd(multiplier_gcd, m);
-      if (multiplier_mod_gcd == multiplier_gcd) {
-        // Special case of the next branch where the multiplications are all
-        // * 1.
-        new_lhs = multiplied;
-      } else if (multiplier_mod_gcd > 1) {
-        new_lhs = MapSummands(multiplied, [&, multiplier_gcd = multiplier_gcd](
-                                              SymbolicExpr expr) {
-          return expr * (multiplier_gcd / multiplier_mod_gcd);
-        });
+  // Peel the largest factor `h | m` whose non-divisible tail lies in [0, h-1]:
+  // `(scaled_head * h + tail) % m == ((scaled_head % (m / h)) * h) + tail`.
+  if (m > 1) {
+    if (auto split = SplitSumForDivisor(new_lhs, m)) {
+      SymbolicExpr head_mod =
+          (split->scaled_head % (m / split->factor)) * split->factor;
+      if (split->tail_range == Interval{0, 0}) {
+        return head_mod;
       }
-      return (new_lhs % (m / multiplier_mod_gcd)) * multiplier_mod_gcd;
-    }
-    if (Interval{0, multiplier_gcd - 1}.Contains(not_multiplied_range)) {
-      // Remove everything that doesn't have a multiplier.
-      new_lhs = multiplied * multiplier_gcd;
-      return new_lhs % mod.GetRHS() + not_multiplied;
+      return head_mod + split->tail;
     }
   }
 
@@ -310,27 +413,32 @@ SymbolicExpr SymbolicExprSimplifier::SimplifySumDiv(SymbolicExpr dividend,
     return expr;
   });
 
-  // Split `new_dividend` into `multiplied * multiplier_gcd + not_multiplied`.
-  auto [multiplied, multiplier_gcd, not_multiplied] =
-      SplitSumByGcd(new_dividend);
-  int64_t multiplier_divisor_gcd = std::gcd(divisor, multiplier_gcd);
-
-  // Consider an expression like: `(x * 6 + y) / 9`. if the range of `y` is at
-  // most `[0; 3)`, we can rewrite it to `(x * 2) / 3`, since `y` can't affect
-  // the result.
-  auto no_multiplier_range =
-      range_evaluator_->ComputeExpressionRange(not_multiplied);
-  if (multiplier_divisor_gcd != 1 &&
-      Interval{0, multiplier_divisor_gcd - 1}.Contains(no_multiplier_range)) {
-    new_dividend = multiplied * (multiplier_gcd / multiplier_divisor_gcd);
-    divisor /= multiplier_divisor_gcd;
-  } else if (no_multiplier_range.IsPoint() && no_multiplier_range.lower != 0) {
-    multiplier_divisor_gcd =
-        std::gcd(no_multiplier_range.lower, multiplier_divisor_gcd);
+  // Consider `(x * 6 + y) / 9`: if `y` lies in `[0, 3)`, rewrite directly to
+  // `(x * 2) / 3`. Picking the largest valid factor `h | divisor` peels an
+  // entire non-divisible stride suffix in one step instead of one axis per
+  // outer `Simplify` round.
+  if (auto split = SplitSumForDivisor(new_dividend, divisor)) {
+    new_dividend = split->scaled_head;
+    divisor /= split->factor;
+  } else {
+    auto [multiplied, multiplier_gcd, not_multiplied] =
+        SplitSumByGcd(new_dividend);
+    int64_t multiplier_divisor_gcd = std::gcd(divisor, multiplier_gcd);
     if (multiplier_divisor_gcd != 1) {
-      new_dividend = multiplied * (multiplier_gcd / multiplier_divisor_gcd) +
-                     (no_multiplier_range.lower / multiplier_divisor_gcd);
-      divisor /= multiplier_divisor_gcd;
+      Interval no_multiplier_range = range_evaluator_->ComputeExpressionRange(
+          range_evaluator_->HasConstraints()
+              ? not_multiplied.Canonicalize(canonicalize_cache_)
+              : not_multiplied);
+      if (no_multiplier_range.IsPoint() && no_multiplier_range.lower != 0) {
+        multiplier_divisor_gcd =
+            std::gcd(no_multiplier_range.lower, multiplier_divisor_gcd);
+        if (multiplier_divisor_gcd != 1) {
+          new_dividend =
+              multiplied * (multiplier_gcd / multiplier_divisor_gcd) +
+              (no_multiplier_range.lower / multiplier_divisor_gcd);
+          divisor /= multiplier_divisor_gcd;
+        }
+      }
     }
   }
 
@@ -1141,6 +1249,10 @@ RangeEvaluator::RangeEvaluator(const IndexingMap& indexing_map,
     : mlir_context_(mlir_context),
       indexing_map_(indexing_map),
       use_constraints_(use_constraints) {}
+
+bool RangeEvaluator::HasConstraints() const {
+  return use_constraints_ && !indexing_map_.GetSymbolicConstraints().empty();
+}
 
 bool RangeEvaluator::IsAlwaysPositiveOrZero(SymbolicExpr expr) {
   return ComputeExpressionRange(expr).lower >= 0;

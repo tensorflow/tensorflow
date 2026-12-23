@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/hlo/analysis/indexing_map.h"
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -29,6 +30,7 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "llvm/ADT/MapVector.h"
+#include "llvm/ADT/SmallVector.h"
 #include "mlir/IR/MLIRContext.h"
 #include "xla/hlo/analysis/indexing_map_serialization.h"
 #include "xla/hlo/analysis/indexing_test_utils.h"
@@ -2187,6 +2189,179 @@ TEST_F(IndexingMapTest, IsSymbolConstrained) {
   // constraint that reuses `dag`.
   map.AddConstraint(dag + s1, Interval{0, 200});
   EXPECT_TRUE(map.IsSymbolConstrained(1));
+}
+
+TEST_F(IndexingMapTest, SplitSumForDivisorPeelsSuffixAndSignedCancellingTail) {
+  // `(d0 * 2^47 + d1 * 2^46 + ... + d47) // (3 * 2^45)` peels all 45 trailing
+  // dimensions in one step to `(d0 * 4 + d1 * 2 + d2) // 3`.
+  constexpr int kRank = 48;
+  std::vector<int64_t> dim_sizes(kRank, 2);
+  dim_sizes[0] = 3;
+  SymbolicExpr linear = CreateSymbolicConstant(0, &mlir_context_);
+  for (int i = 0; i < kRank; ++i) {
+    linear = linear +
+             CreateDimExpr(i, &mlir_context_) * (int64_t{1} << (kRank - 1 - i));
+  }
+  constexpr int64_t kDiv = int64_t{3} * (int64_t{1} << (kRank - 3));
+  IndexingMap suffix_map = IndexingMap::FromTensorSizes(
+      SymbolicMap::Get(&mlir_context_, kRank, 0,
+                       {linear.floorDiv(kDiv), linear % 24}),
+      /*dim_upper_bounds=*/dim_sizes, /*symbol_upper_bounds=*/{});
+  EXPECT_TRUE(suffix_map.Simplify());
+  SymbolicExpr d0 = CreateDimExpr(0, &mlir_context_);
+  SymbolicExpr d1 = CreateDimExpr(1, &mlir_context_);
+  SymbolicExpr d2 = CreateDimExpr(2, &mlir_context_);
+  EXPECT_EQ(suffix_map.GetSymbolicMap().GetResult(0),
+            (d0 * 4 + d1 * 2 + d2).floorDiv(3));
+
+  std::vector<int64_t> sample(kRank, 1);
+  sample[0] = 2;
+  EXPECT_EQ(suffix_map.GetSymbolicMap().Evaluate(sample, {}),
+            (llvm::SmallVector<int64_t>{3, 23}));
+
+  // Signed tail summands whose partial ranges exceed `[0, 5]` (or dip below 0)
+  // still split when the complete tail range cancels into `[0, 5]`:
+  // - `d1 * 2 - d2 * 2` in `[0, 4]` for `d1 in [2, 3], d2 in [1, 2]` (first
+  //   summand `[4, 6]`).
+  // - `d2 * -2 + d3 * 2` in `[0, 4]` for `d2 in [1, 2], d3 in [2, 3]` (first
+  //   summand `[-4, -2]`).
+  SymbolicExpr d3 = CreateDimExpr(3, &mlir_context_);
+  SymbolicExpr pos_first = d0 * 6 + d1 * 2 - d2 * 2;
+  SymbolicExpr neg_first = d0 * 6 - d2 * 2 + d3 * 2;
+  IndexingMap signed_tail_map(
+      SymbolicMap::Get(&mlir_context_, 4, 0,
+                       {pos_first.floorDiv(12), pos_first % 12,
+                        neg_first.floorDiv(12), neg_first % 12}),
+      {IndexingMap::Variable{0, 7}, IndexingMap::Variable{2, 3},
+       IndexingMap::Variable{1, 2}, IndexingMap::Variable{2, 3}},
+      /*range_vars=*/{}, /*rt_vars=*/{});
+  EXPECT_TRUE(signed_tail_map.Simplify());
+  EXPECT_THAT(signed_tail_map.GetSymbolicMap().GetResults(),
+              ElementsAre(d0.floorDiv(2), (d0 % 2) * 6 + d1 * 2 - d2 * 2,
+                          d0.floorDiv(2), (d0 % 2) * 6 - d2 * 2 + d3 * 2));
+}
+
+TEST_F(IndexingMapTest,
+       Simplify_DivAndModGcdFactoringForPointVariableProducts) {
+  IndexingMap pos_point = Parse(R"(
+    (d0, d1) -> ((d0 * d1) floordiv 9, (d0 * d1) mod 9),
+    domain:
+    d0 in [0, 10],
+    d1 in [6, 6]
+  )");
+  EXPECT_TRUE(pos_point.Simplify());
+  EXPECT_THAT(pos_point, MatchIndexingMap(R"(
+    (d0, d1) -> ((d0 * 2) / 3, ((d0 * 2) mod 3) * 3),
+    domain:
+    d0 in [0, 10],
+    d1 in [6, 6]
+  )"));
+
+  IndexingMap neg_point = Parse(R"(
+    (d0, d1) -> ((d0 * d1) floordiv 9, (d0 * d1) mod 12),
+    domain:
+    d0 in [0, 10],
+    d1 in [-6, -6]
+  )");
+  EXPECT_TRUE(neg_point.Simplify());
+  EXPECT_THAT(neg_point, MatchIndexingMap(R"(
+    (d0, d1) -> ((d0 * -2) / 3, (-d0 mod 2) * 6),
+    domain:
+    d0 in [0, 10],
+    d1 in [-6, -6]
+  )"));
+
+  IndexingMap preserved = Parse(R"(
+    (d0, d1) -> ((d0 * d1) floordiv 9, (d0 * d1) mod 12),
+    domain:
+    d0 in [0, 10],
+    d1 in [-6, -6]
+  )");
+  EXPECT_TRUE(
+      preserved.Simplify(IndexingMap::SimplifyPointDimensions::kPreserve));
+  EXPECT_THAT(preserved, MatchIndexingMap(R"(
+    (d0, d1) -> ((d0 * -2) / 3, (-d0 mod 2) * 6),
+    domain:
+    d0 in [0, 10],
+    d1 in [-6, -6]
+  )"));
+}
+
+TEST_F(IndexingMapTest, Simplify_DivAndModConstrainedMultiSummandTail) {
+  IndexingMap constrained_tail = Parse(R"(
+    (d0, d1, d2) -> ((d0 * 4 + d1 + d2) floordiv 8, (d0 * 4 + d1 + d2) mod 8),
+    domain:
+    d0 in [0, 10],
+    d1 in [0, 3],
+    d2 in [0, 3],
+    d1 + d2 in [0, 3]
+  )");
+  EXPECT_TRUE(constrained_tail.Simplify());
+  EXPECT_THAT(constrained_tail, MatchIndexingMap(R"(
+    (d0, d1, d2) -> (d0 / 2, (d0 mod 2) * 4 + d1 + d2),
+    domain:
+    d0 in [0, 10],
+    d1 in [0, 3],
+    d2 in [0, 3],
+    d1 + d2 in [0, 3]
+  )"));
+
+  IndexingMap shifted_tail = Parse(R"(
+    (d0, d1, d2) -> (
+      (d0 * 4 + d1 + d2 + 1) floordiv 8,
+      (d0 * 4 + d1 + d2 + 1) mod 8
+    ),
+    domain:
+    d0 in [0, 10],
+    d1 in [0, 2],
+    d2 in [0, 2],
+    d1 + d2 in [0, 2]
+  )");
+  EXPECT_TRUE(shifted_tail.Simplify());
+  EXPECT_THAT(shifted_tail, MatchIndexingMap(R"(
+    (d0, d1, d2) -> (d0 / 2, (d0 mod 2) * 4 + d1 + d2 + 1),
+    domain:
+    d0 in [0, 10],
+    d1 in [0, 2],
+    d2 in [0, 2],
+    d1 + d2 in [0, 2]
+  )"));
+
+  IndexingMap zero_tail = Parse(R"(
+    (d0, d1, d2) -> ((d0 * 4 + d1 + d2) mod 8),
+    domain:
+    d0 in [0, 10],
+    d1 in [0, 1],
+    d2 in [0, 1],
+    d1 + d2 in [0, 0]
+  )");
+  EXPECT_TRUE(zero_tail.Simplify());
+  EXPECT_THAT(zero_tail, MatchIndexingMap(R"(
+    (d0, d1, d2) -> ((d0 mod 2) * 4),
+    domain:
+    d0 in [0, 10],
+    d1 in [0, 1],
+    d2 in [0, 1],
+    d1 + d2 in [0, 0]
+  )"));
+
+  IndexingMap nonzero_point_tail = Parse(R"(
+    (d0, d1, d2) -> ((d0 * 6 + d1 + d2) floordiv 9),
+    domain:
+    d0 in [0, 10],
+    d1 in [0, 3],
+    d2 in [0, 3],
+    d1 + d2 in [3, 3]
+  )");
+  EXPECT_TRUE(nonzero_point_tail.Simplify());
+  EXPECT_THAT(nonzero_point_tail, MatchIndexingMap(R"(
+    (d0, d1, d2) -> ((d0 * 2 + 1) / 3),
+    domain:
+    d0 in [0, 10],
+    d1 in [0, 3],
+    d2 in [0, 3],
+    d1 + d2 in [3, 3]
+  )"));
 }
 
 }  // namespace
