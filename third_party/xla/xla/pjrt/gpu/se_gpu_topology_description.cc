@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/pjrt/gpu/se_gpu_topology_description.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -23,6 +24,7 @@ limitations under the License.
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
+#include "absl/log/check.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
@@ -32,6 +34,7 @@ limitations under the License.
 #include "xla/layout.h"
 #include "xla/layout_util.h"
 #include "xla/pjrt/host_memory_spaces.h"
+#include "xla/pjrt/pjrt_common.h"
 #include "xla/pjrt/pjrt_compiler.h"
 #include "xla/pjrt/pjrt_device_description.h"
 #include "xla/pjrt/pjrt_device_dimensions.h"
@@ -49,6 +52,7 @@ limitations under the License.
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/stream_executor/device_description.pb.h"
+#include "xla/stream_executor/gpu/locality_domain_memory.h"
 #include "xla/tsl/lib/strings/proto_serialization.h"
 #include "xla/util.h"
 #include "xla/xla_data.pb.h"
@@ -71,6 +75,49 @@ REGISTER_PJRT_TOPOLOGY_DESERIALIZER(
     [](const xla::PjRtTopologyDescriptionProto& proto) {
       return StreamExecutorGpuTopologyDescription::FromProto(proto);
     });
+
+StreamExecutorGpuTopologyDescription::StreamExecutorGpuTopologyDescription(
+    const PjRtPlatformId platform_id, const absl::string_view platform_name,
+    const absl::string_view platform_version,
+    std::shared_ptr<const GpuTopology> gpu_topology,
+    const absl::flat_hash_map<std::string, PjRtDeviceAttribute>& attributes,
+    std::optional<stream_executor::GpuTargetConfigProto> target_config)
+    : platform_id_(platform_id),
+      platform_name_(platform_name),
+      platform_version_(platform_version),
+      gpu_topology_(std::move(gpu_topology)),
+      attributes_(attributes),
+      target_config_(std::move(target_config)) {
+  CHECK(gpu_topology_ != nullptr);
+  memory_space_kind_ids_.push_back(
+      static_cast<int>(tsl::Fingerprint32("device")));
+  memory_space_kind_ids_.push_back(PinnedHostMemorySpace::kKindId);
+  memory_space_kind_ids_.push_back(UnpinnedHostMemorySpace::kKindId);
+  memory_space_kind_ids_.push_back(SwapMemorySpace::kKindId);
+  for (int domain = 0; domain < usable_locality_domain_count(); ++domain) {
+    absl::StatusOr<int> kind_id =
+        stream_executor::gpu::LocalityDomainMemoryKindId(domain);
+    CHECK_OK(kind_id);
+    CHECK(std::find(memory_space_kind_ids_.begin(),
+                    memory_space_kind_ids_.end(),
+                    *kind_id) == memory_space_kind_ids_.end())
+        << "PjRT memory-space kind-id collision for locality domain " << domain;
+    memory_space_kind_ids_.push_back(*kind_id);
+  }
+  attributes_["locality_domain_count"] =
+      static_cast<int64_t>(usable_locality_domain_count());
+}
+
+int StreamExecutorGpuTopologyDescription::usable_locality_domain_count() const {
+  if (platform_id_ != xla::CudaId()) {
+    return 0;
+  }
+  const int count = gpu_topology_->locality_domain_count();
+  return count > 1
+             ? std::min(count, static_cast<int>(
+                                   stream_executor::gpu::kMaxLocalityDomains))
+             : 0;
+}
 
 /*static*/ void StreamExecutorGpuTopologyDescription::SetupDeviceDescription(
     PjRtStreamExecutorDeviceDescription& description,
@@ -172,6 +219,11 @@ StreamExecutorGpuTopologyDescription::CreateDeviceDescription(
         target_config_->gpu_device_info().shared_memory_per_block_optin(),
         /*partition_index=*/0, /*fabric_uuid=*/"");
   }
+  absl::flat_hash_map<std::string, PjRtDeviceAttribute> attributes =
+      description->Attributes();
+  attributes["locality_domain_count"] =
+      static_cast<int64_t>(usable_locality_domain_count());
+  description->SetAttributes(std::move(attributes));
   return description;
 }
 
@@ -335,9 +387,22 @@ StreamExecutorGpuTopologyDescription::MakeCanonicalShapeForMemorySpace(
       shape.mutable_layout()->set_memory_space(Layout::kDefaultMemorySpace);
     }
   } else {
-    return absl::InvalidArgumentError(absl::StrCat(
-        "MakeCanonicalShapeForMemorySpace: invalid memory space kind ID: ",
-        memory_space_kind_id));
+    for (int domain = 0; domain < usable_locality_domain_count(); ++domain) {
+      ABSL_ASSIGN_OR_RETURN(
+          int domain_kind_id,
+          stream_executor::gpu::LocalityDomainMemoryKindId(domain));
+      if (memory_space_kind_id == domain_kind_id) {
+        ABSL_ASSIGN_OR_RETURN(
+            int64_t memory_space,
+            stream_executor::gpu::EncodeLocalityDomainMemorySpace(domain));
+        shape.mutable_layout()->set_memory_space(memory_space);
+        return shape;
+      }
+    }
+    return absl::InvalidArgumentError(
+        absl::StrCat("MakeCanonicalShapeForMemorySpace: invalid memory space "
+                     "kind ID: ",
+                     memory_space_kind_id));
   }
 
   return shape;
@@ -345,11 +410,7 @@ StreamExecutorGpuTopologyDescription::MakeCanonicalShapeForMemorySpace(
 
 absl::Span<const int>
 StreamExecutorGpuTopologyDescription::GetMemorySpaceKindIds() const {
-  static const int kGpuMemorySpaceKindIds[] = {
-      static_cast<int>(tsl::Fingerprint32("device")),
-      PinnedHostMemorySpace::kKindId, UnpinnedHostMemorySpace::kKindId,
-      SwapMemorySpace::kKindId};
-  return absl::MakeConstSpan(kGpuMemorySpaceKindIds);
+  return absl::MakeConstSpan(memory_space_kind_ids_);
 }
 
 bool StreamExecutorGpuTopologyDescription::IsMemorySpaceOnCpu(
@@ -443,6 +504,14 @@ StreamExecutorGpuTopologyDescription::FromProto(
   std::optional<stream_executor::GpuTargetConfigProto> target_config;
   if (gpu_topology->has_gpu_target_config()) {
     target_config = gpu_topology->gpu_target_config().ToProto();
+    const int locality_domain_count =
+        target_config->gpu_device_info().locality_domain_count();
+    if (locality_domain_count < 0 ||
+        locality_domain_count > stream_executor::gpu::kMaxLocalityDomains) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Invalid locality domain count in GPU topology: ",
+                       locality_domain_count));
+    }
     attributes.insert({"device_memory_bytes_limit",
                        target_config->gpu_device_info().device_memory_size()});
   }
@@ -468,6 +537,21 @@ StreamExecutorGpuTopologyDescription::GetMemorySpaceKindForShape(
       case Layout::kDefaultMemorySpace:
         break;
       default:
+        if (stream_executor::gpu::IsLocalityDomainMemorySpace(
+                shape.layout().memory_space())) {
+          ABSL_ASSIGN_OR_RETURN(
+              int64_t locality_domain_id,
+              stream_executor::gpu::DecodeLocalityDomainMemorySpace(
+                  shape.layout().memory_space()));
+          if (locality_domain_id >= usable_locality_domain_count()) {
+            return InvalidArgument(
+                "Locality domain %d is not available in topology with %d "
+                "domains",
+                locality_domain_id, usable_locality_domain_count());
+          }
+          return stream_executor::gpu::LocalityDomainMemoryKindId(
+              locality_domain_id);
+        }
         return InvalidArgument("Unexpected memory space %d in output layout",
                                shape.layout().memory_space());
     }

@@ -38,11 +38,13 @@ limitations under the License.
 #include "xla/pjrt/se/pjrt_stream_executor_device_description.h"
 #include "xla/runtime/process_id.h"
 #include "xla/service/gpu_topology.h"
+#include "xla/service/gpu_topology.pb.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/device_description.pb.h"
+#include "xla/stream_executor/gpu/locality_domain_memory.h"
 #include "xla/stream_executor/target_gpu_compute_capability.h"
 #include "xla/tsl/platform/statusor.h"
 #include "xla/xla_data.pb.h"
@@ -52,6 +54,7 @@ namespace {
 
 using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
+using ::testing::Contains;
 using ::testing::ElementsAre;
 using ::testing::Property;
 
@@ -355,5 +358,122 @@ TEST(StreamExecutorGpuTopologyDescriptionTest,
   EXPECT_EQ(fp_a, fp_a_no_suffix);
   EXPECT_NE(fp_a, fp_f);
 }
+
+TEST(StreamExecutorGpuTopologyDescriptionTest,
+     LocalityDomainKindsCanonicalizeAndSerialize) {
+  stream_executor::GpuTargetConfigProto target_config_proto;
+  target_config_proto.set_platform_name("CUDA");
+  target_config_proto.mutable_gpu_device_info()
+      ->mutable_cuda_compute_capability()
+      ->set_major(10);
+  target_config_proto.mutable_gpu_device_info()
+      ->mutable_cuda_compute_capability()
+      ->set_minor(0);
+  target_config_proto.mutable_gpu_device_info()->set_locality_domain_count(2);
+  ASSERT_OK_AND_ASSIGN(gpu::GpuTargetConfig target_config,
+                       gpu::GpuTargetConfig::FromProto(target_config_proto));
+  auto gpu_topology =
+      std::make_shared<GpuTopology>("test", 1, 1, 1, std::move(target_config));
+  StreamExecutorGpuTopologyDescription topology(
+      CudaId(), CudaName(), gpu_topology, {}, target_config_proto);
+
+  EXPECT_EQ(topology.usable_locality_domain_count(), 2);
+  ASSERT_OK_AND_ASSIGN(int domain0_kind_id,
+                       stream_executor::gpu::LocalityDomainMemoryKindId(0));
+  ASSERT_OK_AND_ASSIGN(int domain1_kind_id,
+                       stream_executor::gpu::LocalityDomainMemoryKindId(1));
+  EXPECT_THAT(topology.GetMemorySpaceKindIds(), Contains(domain0_kind_id));
+  EXPECT_THAT(topology.GetMemorySpaceKindIds(), Contains(domain1_kind_id));
+
+  Shape shape = ShapeUtil::MakeShape(F32, {8});
+  ASSERT_OK_AND_ASSIGN(
+      Shape domain1_shape,
+      topology.MakeCanonicalShapeForMemorySpace(domain1_kind_id, shape,
+                                                /*layout=*/nullptr));
+  ASSERT_OK_AND_ASSIGN(
+      int64_t domain1_color,
+      stream_executor::gpu::EncodeLocalityDomainMemorySpace(1));
+  EXPECT_EQ(domain1_shape.layout().memory_space(), domain1_color);
+  EXPECT_THAT(topology.GetMemorySpaceKindForShape(domain1_shape),
+              absl_testing::IsOkAndHolds(domain1_kind_id));
+
+  Shape default_shape = ShapeUtil::MakeShape(F32, {8});
+  EXPECT_THAT(
+      topology.GetMemorySpaceKindForShape(default_shape),
+      absl_testing::IsOkAndHolds(topology.GetDefaultMemorySpaceKindId()));
+
+  ASSERT_OK_AND_ASSIGN(PjRtTopologyDescriptionProto proto, topology.ToProto());
+  ASSERT_OK_AND_ASSIGN(auto restored,
+                       StreamExecutorGpuTopologyDescription::FromProto(proto));
+  EXPECT_EQ(topology, *restored);
+  EXPECT_EQ(restored->usable_locality_domain_count(), 2);
+  EXPECT_THAT(restored->GetMemorySpaceKindIds(), Contains(domain0_kind_id));
+  ASSERT_OK_AND_ASSIGN(
+      Shape restored_shape,
+      restored->MakeCanonicalShapeForMemorySpace(domain0_kind_id, shape,
+                                                 /*layout=*/nullptr));
+  EXPECT_EQ(restored_shape.layout().memory_space(),
+            stream_executor::gpu::kLocalityDomainMemorySpaceBase);
+  ASSERT_OK_AND_ASSIGN(int unavailable_kind_id,
+                       stream_executor::gpu::LocalityDomainMemoryKindId(2));
+  EXPECT_FALSE(restored
+                   ->MakeCanonicalShapeForMemorySpace(unavailable_kind_id,
+                                                      shape, /*layout=*/nullptr)
+                   .ok());
+
+  stream_executor::GpuTargetConfigProto different_target_config_proto =
+      target_config_proto;
+  different_target_config_proto.mutable_gpu_device_info()
+      ->set_locality_domain_count(3);
+  ASSERT_OK_AND_ASSIGN(
+      gpu::GpuTargetConfig different_target_config,
+      gpu::GpuTargetConfig::FromProto(different_target_config_proto));
+  auto different_gpu_topology = std::make_shared<GpuTopology>(
+      "test", 1, 1, 1, std::move(different_target_config));
+  StreamExecutorGpuTopologyDescription different_topology(
+      CudaId(), CudaName(), different_gpu_topology, {},
+      different_target_config_proto);
+  EXPECT_FALSE(topology == different_topology);
+  ASSERT_OK_AND_ASSIGN(uint64_t fingerprint, topology.Fingerprint());
+  ASSERT_OK_AND_ASSIGN(uint64_t different_fingerprint,
+                       different_topology.Fingerprint());
+  EXPECT_NE(fingerprint, different_fingerprint);
+}
+
+TEST(StreamExecutorGpuTopologyDescriptionTest,
+     RocmDoesNotExposeLocalityDomainKinds) {
+  stream_executor::GpuTargetConfigProto target_config_proto;
+  target_config_proto.set_platform_name("ROCM");
+  target_config_proto.mutable_gpu_device_info()->set_locality_domain_count(2);
+  ASSERT_OK_AND_ASSIGN(gpu::GpuTargetConfig target_config,
+                       gpu::GpuTargetConfig::FromProto(target_config_proto));
+  auto gpu_topology =
+      std::make_shared<GpuTopology>("test", 1, 1, 1, std::move(target_config));
+  StreamExecutorGpuTopologyDescription topology(
+      RocmId(), RocmName(), gpu_topology, {}, target_config_proto);
+  EXPECT_EQ(topology.usable_locality_domain_count(), 0);
+  ASSERT_OK_AND_ASSIGN(int domain0_kind_id,
+                       stream_executor::gpu::LocalityDomainMemoryKindId(0));
+  EXPECT_THAT(topology.GetMemorySpaceKindIds(),
+              ::testing::Not(Contains(domain0_kind_id)));
+}
+
+TEST(StreamExecutorGpuTopologyDescriptionTest,
+     RejectsInvalidSerializedLocalityDomainCount) {
+  for (int invalid_count :
+       {-1, static_cast<int>(stream_executor::gpu::kMaxLocalityDomains) + 1}) {
+    GpuTopologyProto gpu_topology;
+    gpu_topology.mutable_gpu_target_config()
+        ->mutable_gpu_device_info()
+        ->set_locality_domain_count(invalid_count);
+    PjRtTopologyDescriptionProto proto;
+    proto.set_platform_id(CudaId());
+    proto.set_platform_name(CudaName());
+    proto.mutable_platform_specific_topology()->PackFrom(gpu_topology);
+    EXPECT_FALSE(StreamExecutorGpuTopologyDescription::FromProto(proto).ok())
+        << "count=" << invalid_count;
+  }
+}
+
 }  // namespace
 }  // namespace xla

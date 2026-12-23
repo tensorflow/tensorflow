@@ -86,6 +86,24 @@ class StreamExecutorGpuHbmMemorySpace : public PjRtStreamExecutorMemorySpace {
   StreamExecutorGpuHbmMemorySpace(int id, PjRtDevice* device);
 };
 
+class StreamExecutorGpuLocalityDomainMemorySpace
+    : public PjRtStreamExecutorMemorySpace {
+ public:
+  static absl::StatusOr<
+      std::unique_ptr<StreamExecutorGpuLocalityDomainMemorySpace>>
+  Create(int id, PjRtDevice* device, int locality_domain_id);
+
+  int locality_domain_id() const { return locality_domain_id_; }
+
+ private:
+  StreamExecutorGpuLocalityDomainMemorySpace(int id, PjRtDevice* device,
+                                             int locality_domain_id,
+                                             absl::string_view kind,
+                                             int kind_id);
+
+  int locality_domain_id_;
+};
+
 class StreamExecutorGpuRawClient : public PjRtStreamExecutorRawClient {
  public:
   StreamExecutorGpuRawClient(

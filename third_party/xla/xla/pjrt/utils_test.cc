@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -43,6 +44,7 @@ limitations under the License.
 #include "xla/service/hlo.pb.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
+#include "xla/stream_executor/gpu/locality_domain_memory.h"
 #include "xla/tsl/platform/statusor.h"
 #include "xla/xla_data.pb.h"
 
@@ -53,7 +55,6 @@ using ::absl_testing::IsOk;
 using ::absl_testing::StatusIs;
 using ::testing::ElementsAre;
 using ::testing::HasSubstr;
-
 TEST(UtilsTest, LayoutModeToXlaShape_AutoHostMemorySpace) {
   Shape unsharded_shape = ShapeUtil::MakeShape(F32, {8});
   Shape sharded_shape = unsharded_shape;
@@ -67,7 +68,7 @@ TEST(UtilsTest, LayoutModeToXlaShape_AutoHostMemorySpace) {
     return shape;
   };
 
-  TF_ASSERT_OK_AND_ASSIGN(
+  ASSERT_OK_AND_ASSIGN(
       Shape result,
       LayoutModeToXlaShape(layout_mode, unsharded_shape, sharded_shape,
                            Layout::kHostMemorySpace, choose_compact_layout));
@@ -91,7 +92,7 @@ TEST(UtilsTest, LayoutModeToXlaShape_AutoDeviceMemorySpace) {
     return shape;
   };
 
-  TF_ASSERT_OK_AND_ASSIGN(
+  ASSERT_OK_AND_ASSIGN(
       Shape result,
       LayoutModeToXlaShape(layout_mode, unsharded_shape, sharded_shape,
                            Layout::kDefaultMemorySpace, choose_compact_layout));
@@ -347,6 +348,68 @@ BENCHMARK(BM_DetermineArgumentLayoutsLargeTuple)
     ->Arg(4000)
     ->Arg(16000)
     ->Unit(benchmark::kMillisecond);
+
+TEST(UtilsTest, LayoutModeToXlaShape_AutoLocalityDomainMemorySpace) {
+  Shape shape = ShapeUtil::MakeShape(F32, {8});
+  LayoutMode layout_mode;
+  layout_mode.mode = LayoutMode::Mode::kAuto;
+  auto choose_compact_layout = [](Shape shape) -> absl::StatusOr<Shape> {
+    *shape.mutable_layout() = LayoutUtil::MakeLayout({0});
+    return shape;
+  };
+  ASSERT_OK_AND_ASSIGN(
+      Shape result,
+      LayoutModeToXlaShape(layout_mode, shape, shape,
+                           stream_executor::gpu::kLocalityDomainMemorySpaceBase,
+                           choose_compact_layout));
+  ASSERT_TRUE(result.has_layout());
+  EXPECT_EQ(result.layout().memory_space(),
+            stream_executor::gpu::kLocalityDomainMemorySpaceBase);
+}
+
+TEST(UtilsTest, ParsesMlirLocalityDomainMemoryKinds) {
+  mlir::MLIRContext context;
+  ASSERT_OK_AND_ASSIGN(mlir::OwningOpRef<mlir::ModuleOp> module,
+                       ParseMlirModuleString(R"(
+        module {
+          func.func @main(
+              %arg0: tensor<4xf32> {
+                mhlo.memory_kind = "locality_domain:1"
+              }) -> (tensor<4xf32> {
+                mhlo.memory_kind = "locality_domain:0"
+              }) {
+            return %arg0 : tensor<4xf32>
+          }
+        })",
+                                             context));
+  ASSERT_OK_AND_ASSIGN(std::vector<MemorySpaceColor> args,
+                       GetArgMemoryKinds(*module));
+  ASSERT_OK_AND_ASSIGN(std::vector<MemorySpaceColor> outputs,
+                       GetOutputMemoryKinds(*module));
+  const MemorySpaceColor domain0 =
+      stream_executor::gpu::kLocalityDomainMemorySpaceBase;
+  EXPECT_EQ(args, std::vector<MemorySpaceColor>({domain0 + 1}));
+  EXPECT_EQ(outputs, std::vector<MemorySpaceColor>({domain0}));
+}
+
+TEST(UtilsTest, ParsesNumericLocalityDomainFrontendAttributes) {
+  XlaBuilder builder("locality_domain_memory_kind");
+  Shape shape = ShapeUtil::MakeShape(F32, {4});
+  XlaOp parameter = Parameter(&builder, 0, shape, "parameter");
+  ASSERT_OK_AND_ASSIGN(XlaComputation computation, builder.Build(parameter));
+  (*computation.mutable_proto()
+        ->mutable_frontend_attributes()
+        ->mutable_map())[std::string(kArgMemorySpacesAttr)] = "16";
+  (*computation.mutable_proto()
+        ->mutable_frontend_attributes()
+        ->mutable_map())[std::string(kOutMemorySpacesAttr)] = "17";
+  ASSERT_OK_AND_ASSIGN(std::vector<MemorySpaceColor> args,
+                       GetArgMemoryKinds(computation));
+  ASSERT_OK_AND_ASSIGN(std::vector<MemorySpaceColor> outputs,
+                       GetOutputMemoryKinds(computation));
+  EXPECT_EQ(args, std::vector<MemorySpaceColor>({16}));
+  EXPECT_EQ(outputs, std::vector<MemorySpaceColor>({17}));
+}
 
 }  // namespace
 }  // namespace xla
