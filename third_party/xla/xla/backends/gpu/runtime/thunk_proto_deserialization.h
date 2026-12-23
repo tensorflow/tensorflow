@@ -19,6 +19,7 @@ limitations under the License.
 #include <optional>
 
 #include "absl/base/nullability.h"
+#include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
@@ -30,6 +31,7 @@ limitations under the License.
 #include "xla/service/gpu_topology.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/kernel_spec.h"
+#include "xla/stream_executor/target_gpu_compute_capability.h"
 #include "xla/xla.pb.h"
 
 namespace xla::gpu {
@@ -51,7 +53,7 @@ absl::StatusOr<ThunkSequence> DeserializeThunkSequenceProto(
     const ThunkSequenceProto& thunk_sequence_proto,
     absl::Span<const BufferAllocation> buffer_allocations,
     const HloModule* absl_nullable hlo_module, absl::string_view platform_name,
-    const se::GpuComputeCapability& gpu_compute_capability,
+    const se::TargetGpuComputeCapability& target_compute_capability,
     const std::optional<GpuTopology>& gpu_topology,
     const DebugOptions& runtime_debug_options,
     const std::optional<stream_executor::KernelLoaderSpec::SymbolResolver>&
@@ -61,15 +63,19 @@ absl::StatusOr<ThunkSequence> DeserializeThunkSequenceProto(
 
 // Overload without `runtime_debug_options` for cross-repo callers (such as
 // `jaxlib/thunky/proto_to_thunks.cc`).
+// TODO(b/592571332): Migrate callers to TargetGpuComputeCapability.
 inline absl::StatusOr<ThunkSequence> DeserializeThunkSequenceProto(
     const ThunkSequenceProto& thunk_sequence_proto,
     absl::Span<const BufferAllocation> buffer_allocations,
     const HloModule* absl_nullable hlo_module, absl::string_view platform_name,
     const se::GpuComputeCapability& gpu_compute_capability,
     const std::optional<GpuTopology>& gpu_topology) {
+  ABSL_ASSIGN_OR_RETURN(
+      se::TargetGpuComputeCapability target_compute_capability,
+      se::TargetGpuComputeCapability::FromLegacy(gpu_compute_capability));
   return DeserializeThunkSequenceProto(
       thunk_sequence_proto, buffer_allocations, hlo_module, platform_name,
-      gpu_compute_capability, gpu_topology, DebugOptions());
+      target_compute_capability, gpu_topology, DebugOptions());
 }
 }  // namespace xla::gpu
 

@@ -120,6 +120,7 @@ limitations under the License.
 #include "xla/stream_executor/device_address_allocator.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/event_based_timer.h"
+#include "xla/stream_executor/gpu_compute_capability.h"
 #include "xla/stream_executor/kernel_stats.h"
 #include "xla/stream_executor/platform.h"
 #include "xla/stream_executor/platform_id.h"
@@ -128,6 +129,7 @@ limitations under the License.
 #include "xla/stream_executor/stream_executor.h"
 #include "xla/stream_executor/sycl/oneapi_compute_capability.h"
 #include "xla/stream_executor/sycl/sycl_platform_id.h"
+#include "xla/stream_executor/target_gpu_compute_capability.h"
 #include "xla/tsl/platform/env_time.h"
 #include "xla/tsl/platform/logging.h"
 #include "xla/tsl/util/sorted_range.h"
@@ -141,6 +143,23 @@ limitations under the License.
 
 namespace xla::gpu {
 namespace {
+
+bool DeviceMatchesTargetDevice(
+    const se::DeviceGpuComputeCapability& device_cc,
+    const se::TargetGpuComputeCapability& target_cc) {
+  if (const se::TargetCudaComputeCapability* target_cuda =
+          target_cc.cuda_compute_capability()) {
+    const se::DeviceCudaComputeCapability* device_cuda =
+        device_cc.cuda_compute_capability();
+    // Compare (major, minor) explicitly rather than operator== while
+    // DeviceCudaComputeCapability aliases legacy CudaComputeCapability
+    // carrying feature_extension (b/592571332).
+    return device_cuda != nullptr &&
+           device_cuda->major == target_cuda->major_version() &&
+           device_cuda->minor == target_cuda->minor_version();
+  }
+  return target_cc.device_capability() == device_cc;
+}
 
 std::optional<absl::flat_hash_map<std::string, const HloInstruction*>>
 MakeConstantsMap(HloModule* absl_nullable debug_module) {
@@ -652,10 +671,24 @@ absl::StatusOr<std::unique_ptr<GpuExecutable>> GpuExecutable::CreateImpl(
                      ShouldCollectiveUseMinimalResource(*params.debug_module));
   }
 
+  se::TargetGpuComputeCapability target_compute_capability;
+  if (params.target_compute_capability.has_value()) {
+    target_compute_capability = *params.target_compute_capability;
+  } else if (params.gpu_topology.has_value() &&
+             params.gpu_topology->has_gpu_target_config()) {
+    target_compute_capability =
+        params.gpu_topology->gpu_target_config().target_compute_capability;
+  } else {
+    ABSL_ASSIGN_OR_RETURN(target_compute_capability,
+                     se::TargetGpuComputeCapability::FromLegacy(
+                         params.device_description.gpu_compute_capability()));
+  }
+
   return std::unique_ptr<GpuExecutable>(new GpuExecutable(
       std::move(params.debug_module), std::move(params.binary),
       std::move(params.dnn_compiled_graphs),
-      std::move(params.device_description), std::move(executor),
+      std::move(params.device_description),
+      std::move(target_compute_capability), std::move(executor),
       std::move(params.module_name), std::move(params.program_shape),
       std::move(params.allocations), std::move(allocator.MutableAllocations()),
       std::move(params.alias_info), std::move(params.debug_options),
@@ -675,6 +708,7 @@ absl::StatusOr<std::unique_ptr<GpuExecutable>> GpuExecutable::CreateImpl(
 GpuExecutable::GpuExecutable(
     std::shared_ptr<HloModule> debug_module, std::vector<uint8_t> binary,
     BinaryMap dnn_compiled_graphs, se::DeviceDescription device_description,
+    se::TargetGpuComputeCapability target_compute_capability,
     std::unique_ptr<ThunkExecutor> executable, std::string module_name,
     ProgramShape program_shape, std::vector<BufferAllocation> allocations,
     std::deque<BufferAllocation> thunk_pass_allocations,
@@ -694,7 +728,7 @@ GpuExecutable::GpuExecutable(
     : HloModuleExecutable(std::move(debug_module)),
       binary_(std::move(binary)),
       dnn_compiled_graphs_(std::move(dnn_compiled_graphs)),
-      gpu_version_(device_description.gpu_compute_capability()),
+      gpu_version_(std::move(target_compute_capability)),
       locality_domain_count_(device_description.locality_domain_count()),
       ffi_kernel_registry_(
           gpu_topology.has_value() ? gpu_topology->num_devices_per_host() : 0),
@@ -767,19 +801,28 @@ absl::Status GpuExecutable::CheckCompatibilityWithServiceExecutableRunOptions(
   if (platform_id == se::rocm::kROCmPlatformId) {
     auto cc = main_stream->GetRocmComputeCapability();
     std::string stream_arch = cc.gcn_arch_name();
-    std::string gpu_exec_arch =
-        gpu_version_.rocm_compute_capability()->gcn_arch_name();
-    TF_RET_CHECK(stream_arch == gpu_exec_arch)
-        << "AMDGPU GCN ISA version mismatch; expected {" << gpu_exec_arch
-        << ", but was " << stream_arch;
+    const se::RocmComputeCapability* exec_cc =
+        gpu_version_.rocm_compute_capability();
+    TF_RET_CHECK(exec_cc != nullptr && stream_arch == exec_cc->gcn_arch_name())
+        << "AMDGPU GCN ISA version mismatch; expected {"
+        << gpu_version_.ToString() << ", but was " << stream_arch;
   } else if (platform_id == se::cuda::kCudaPlatformId) {
-    se::CudaComputeCapability cc = main_stream->GetCudaComputeCapability();
-    TF_RET_CHECK(cc == *gpu_version_.cuda_compute_capability())
+    se::DeviceCudaComputeCapability cc =
+        main_stream->GetCudaComputeCapability();
+    const se::TargetCudaComputeCapability* exec_cc =
+        gpu_version_.cuda_compute_capability();
+    // Compare (major, minor) explicitly rather than operator== while
+    // DeviceCudaComputeCapability aliases legacy CudaComputeCapability
+    // carrying feature_extension (b/592571332).
+    TF_RET_CHECK(exec_cc != nullptr && cc.major == exec_cc->major_version() &&
+                 cc.minor == exec_cc->minor_version())
         << "Compute capability mismatch; expected {" << gpu_version_.ToString()
         << "}, but was {" << cc.ToString() << "}";
   } else if (platform_id == se::sycl::kSyclPlatformId) {
     se::OneAPIComputeCapability cc = main_stream->GetOneAPIComputeCapability();
-    TF_RET_CHECK(cc == *gpu_version_.oneapi_compute_capability())
+    const se::OneAPIComputeCapability* exec_cc =
+        gpu_version_.oneapi_compute_capability();
+    TF_RET_CHECK(exec_cc != nullptr && cc == *exec_cc)
         << "Compute capability mismatch; expected {" << gpu_version_.ToString()
         << "}, but was {" << cc.ToString() << "}";
   } else {
@@ -2084,19 +2127,21 @@ absl::StatusOr<std::unique_ptr<GpuExecutable>> GpuExecutable::FromProto(
     params.dnn_compiled_graphs.emplace(key, value);
   }
 
-  ABSL_ASSIGN_OR_RETURN(
-      se::GpuComputeCapability gpu_compute_capability,
-      se::GpuComputeCapability::FromProto(proto.gpu_compute_capability()));
+  ABSL_ASSIGN_OR_RETURN(se::TargetGpuComputeCapability target_compute_capability,
+                   se::TargetGpuComputeCapability::FromProto(
+                       proto.gpu_compute_capability()));
 
-  if (gpu_compute_capability != device_description.gpu_compute_capability()) {
+  if (!DeviceMatchesTargetDevice(device_description.gpu_compute_capability(),
+                                 target_compute_capability)) {
     return absl::InvalidArgumentError(absl::StrFormat(
         "GPU compute capability of serialized executable doesn't match target "
         "device capability. (serialized: %s, target: %s)",
-        gpu_compute_capability.ToString(),
+        target_compute_capability.ToString(),
         device_description.gpu_compute_capability().ToString()));
   }
 
   params.device_description = device_description;
+  params.target_compute_capability = target_compute_capability;
 
   if (proto.has_cpu_target_machine_options()) {
     ABSL_ASSIGN_OR_RETURN(params.cpu_target_machine_options,
@@ -2118,11 +2163,11 @@ absl::StatusOr<std::unique_ptr<GpuExecutable>> GpuExecutable::FromProto(
   *thunk_sequence_proto.mutable_thunks() = proto.thunks();
   ABSL_ASSIGN_OR_RETURN(
       ThunkSequence thunk_sequence,
-      DeserializeThunkSequenceProto(thunk_sequence_proto, params.allocations,
-                                    params.debug_module.get(), platform_name,
-                                    gpu_compute_capability, params.gpu_topology,
-                                    params.debug_options, symbol_resolver,
-                                    params.cpu_target_machine_options));
+      DeserializeThunkSequenceProto(
+          thunk_sequence_proto, params.allocations, params.debug_module.get(),
+          platform_name, target_compute_capability, params.gpu_topology,
+          params.debug_options, symbol_resolver,
+          params.cpu_target_machine_options));
 
   params.executable =
       std::make_unique<ThunkExecutor>(std::move(thunk_sequence));

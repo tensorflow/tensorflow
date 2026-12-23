@@ -26,6 +26,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/thunk.pb.h"
 #include "xla/service/buffer_allocation.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/target_gpu_compute_capability.h"
 
 namespace xla::gpu {
 
@@ -36,7 +37,8 @@ absl::StatusOr<std::unique_ptr<CustomCallThunk>> DeserializeSelectKThunkProto(
     Thunk::ThunkInfo thunk_info, const SelectKThunkProto& proto,
     absl::Span<const BufferAllocation> buffer_allocations,
     absl::string_view platform_name,
-    const stream_executor::GpuComputeCapability& gpu_compute_capability);
+    const stream_executor::TargetGpuComputeCapability&
+        target_compute_capability);
 
 }  // namespace xla::gpu
 

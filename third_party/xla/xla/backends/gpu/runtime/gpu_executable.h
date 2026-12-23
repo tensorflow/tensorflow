@@ -70,6 +70,7 @@ limitations under the License.
 #include "xla/stream_executor/platform.h"
 #include "xla/stream_executor/stream.h"
 #include "xla/stream_executor/stream_executor.h"
+#include "xla/stream_executor/target_gpu_compute_capability.h"
 #include "xla/xla.pb.h"
 
 namespace xla {
@@ -147,6 +148,12 @@ class GpuExecutable : public HloModuleExecutable {
     // that build it lazily. This matches when the buffer assignment used to be
     // available through `Executable::hlo_proto()`.
     bool expose_buffer_assignment_proto = false;
+    // Target compute capability used to compile the executable. When unset,
+    // derived from `gpu_topology` (if it carries a `GpuTargetConfig`) or
+    // `device_description`.
+    // TODO(b/567074116): Remove once `gpu_topology` (with a `GpuTargetConfig`)
+    // is mandatory in `FromProto` and callers populate it instead.
+    std::optional<se::TargetGpuComputeCapability> target_compute_capability;
   };
 
   static absl::StatusOr<std::unique_ptr<GpuExecutable>> Create(Params params);
@@ -345,6 +352,7 @@ class GpuExecutable : public HloModuleExecutable {
   explicit GpuExecutable(
       std::shared_ptr<HloModule> debug_module, std::vector<uint8_t> binary,
       BinaryMap dnn_compiled_graphs, se::DeviceDescription device_description,
+      se::TargetGpuComputeCapability target_compute_capability,
       std::unique_ptr<ThunkExecutor> executable, std::string module_name,
       ProgramShape program_shape, std::vector<BufferAllocation> allocations,
       std::deque<BufferAllocation> thunk_pass_allocations,
@@ -399,8 +407,8 @@ class GpuExecutable : public HloModuleExecutable {
 
   BinaryMap dnn_compiled_graphs_;
 
-  // The GPU version for compute compatibility check.
-  se::GpuComputeCapability gpu_version_;
+  // The target compute capability for compatibility checks and serialization.
+  se::TargetGpuComputeCapability gpu_version_;
 
   // Number of usable locality domains recorded by the compile/PjRT device
   // description. Runtime provisioning also validates the executor count.

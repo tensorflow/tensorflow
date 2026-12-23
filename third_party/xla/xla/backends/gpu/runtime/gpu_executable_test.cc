@@ -120,6 +120,7 @@ limitations under the License.
 #include "xla/stream_executor/stream_executor.h"
 #include "xla/stream_executor/stream_executor_address_allocator.h"
 #include "xla/stream_executor/sycl/oneapi_compute_capability.h"
+#include "xla/stream_executor/target_gpu_compute_capability.h"
 #include "xla/tsl/lib/core/status_test_util.h"
 #include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/threadpool.h"
@@ -3313,6 +3314,147 @@ TEST_F(GpuExecutableTest,
   }
 }
 
+TEST_F(GpuExecutableTest,
+       FromProtoValidatesDeviceIdentityAcrossFeatureExtensions) {
+  auto make_cuda_device = [](se::CudaComputeCapability cc) {
+    se::DeviceDescription desc;
+    desc.set_gpu_compute_capability(se::GpuComputeCapability(cc));
+    desc.set_driver_version({12, 8, 0});
+    desc.set_runtime_version({12, 8, 0});
+    return desc;
+  };
+
+  // Serialize an executable targeting sm_100f on a legacy sm_100a device.
+  se::DeviceDescription dev_100_legacy_accel =
+      make_cuda_device(se::CudaComputeCapability::B200Accelerated());
+  se::DeviceDescription dev_100_plain =
+      make_cuda_device(se::CudaComputeCapability(10, 0));
+  se::DeviceDescription dev_103 =
+      make_cuda_device(se::CudaComputeCapability(10, 3));
+  se::DeviceDescription dev_90 =
+      make_cuda_device(se::CudaComputeCapability::Hopper());
+
+  GpuExecutable::Params params;
+  params.executable = std::make_unique<ThunkExecutor>(ThunkSequence{});
+  params.device_description = dev_100_legacy_accel;
+  params.target_compute_capability = se::TargetGpuComputeCapability(
+      se::TargetCudaComputeCapability::BlackwellFamily());
+  params.module_name = "blackwell_family_target";
+  params.enable_debug_info_manager = false;
+  SetDummyBufferAssignment(params);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<GpuExecutable> exec,
+                       GpuExecutable::Create(std::move(params)));
+  ASSERT_OK_AND_ASSIGN(GpuExecutableProto proto, exec->ToProto());
+  EXPECT_THAT(
+      se::TargetGpuComputeCapability::FromProto(proto.gpu_compute_capability()),
+      absl_testing::IsOkAndHolds(se::TargetGpuComputeCapability(
+          se::TargetCudaComputeCapability::BlackwellFamily())));
+
+  // Exact (major, minor) devices match regardless of legacy feature_extension.
+  EXPECT_THAT(GpuExecutable::FromProto(proto, dev_100_plain, "CUDA",
+                                       GetDebugOptionsFromFlags()),
+              absl_testing::IsOk());
+  EXPECT_THAT(GpuExecutable::FromProto(proto, dev_100_legacy_accel, "CUDA",
+                                       GetDebugOptionsFromFlags()),
+              absl_testing::IsOk());
+
+  // Different minor, different major, or different vendor must be rejected.
+  EXPECT_THAT(GpuExecutable::FromProto(proto, dev_103, "CUDA",
+                                       GetDebugOptionsFromFlags()),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+  EXPECT_THAT(GpuExecutable::FromProto(proto, dev_90, "CUDA",
+                                       GetDebugOptionsFromFlags()),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+
+  se::DeviceDescription rocm_dev;
+  rocm_dev.set_gpu_compute_capability(
+      se::GpuComputeCapability(se::RocmComputeCapability("gfx942")));
+  EXPECT_THAT(GpuExecutable::FromProto(proto, rocm_dev, "ROCM",
+                                       GetDebugOptionsFromFlags()),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+
+  // Verify SM 12.0 (rtx6000pro-style kNone target) loads on both 12.0 and
+  // legacy 12.0a devices, while rejecting 12.1.
+  se::DeviceDescription dev_120_legacy_accel =
+      make_cuda_device(se::CudaComputeCapability(
+          12, 0,
+          se::CudaComputeCapability::FeatureExtension::kAcceleratedFeatures));
+  se::DeviceDescription dev_120_plain =
+      make_cuda_device(se::CudaComputeCapability(12, 0));
+  se::DeviceDescription dev_121 =
+      make_cuda_device(se::CudaComputeCapability(12, 1));
+
+  GpuExecutable::Params params_120;
+  params_120.executable = std::make_unique<ThunkExecutor>(ThunkSequence{});
+  params_120.device_description = dev_120_legacy_accel;
+  params_120.target_compute_capability = se::TargetGpuComputeCapability(
+      se::TargetCudaComputeCapability::Create<12, 0>());
+  params_120.module_name = "sm120_base_target";
+  params_120.enable_debug_info_manager = false;
+  SetDummyBufferAssignment(params_120);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<GpuExecutable> exec_120,
+                       GpuExecutable::Create(std::move(params_120)));
+  ASSERT_OK_AND_ASSIGN(GpuExecutableProto proto_120, exec_120->ToProto());
+  EXPECT_THAT(GpuExecutable::FromProto(proto_120, dev_120_plain, "CUDA",
+                                       GetDebugOptionsFromFlags()),
+              absl_testing::IsOk());
+  EXPECT_THAT(GpuExecutable::FromProto(proto_120, dev_120_legacy_accel, "CUDA",
+                                       GetDebugOptionsFromFlags()),
+              absl_testing::IsOk());
+  EXPECT_THAT(GpuExecutable::FromProto(proto_120, dev_121, "CUDA",
+                                       GetDebugOptionsFromFlags()),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST_F(GpuExecutableTest, ExecuteChecksDeviceIdentityAcrossFeatureExtensions) {
+  if (!device_description().gpu_compute_capability().IsCuda()) {
+    GTEST_SKIP() << "CUDA-specific compute capability test.";
+  }
+  ASSERT_OK_AND_ASSIGN(
+      se::Platform * platform,
+      se::PlatformManager::PlatformWithId(stream_executor_platform_id()));
+
+  se::DeviceDescription dev_100;
+  dev_100.set_gpu_compute_capability(
+      se::GpuComputeCapability(se::CudaComputeCapability(10, 0)));
+
+  GpuExecutable::Params params;
+  params.module_name = "execute_cc_check";
+  params.executable = std::make_unique<ThunkExecutor>(ThunkSequence{});
+  params.device_description = dev_100;
+  params.target_compute_capability = se::TargetGpuComputeCapability(
+      se::TargetCudaComputeCapability::BlackwellFamily());
+  params.enable_debug_info_manager = false;
+  SetDummyBufferAssignment(params);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<GpuExecutable> exec,
+                       GpuExecutable::Create(std::move(params)));
+
+  auto run_on_cc = [&](se::CudaComputeCapability stream_cc) {
+    se::MockStreamExecutor executor;
+    se::MockStream stream;
+    SetUpMockStream(platform, se::GpuComputeCapability(stream_cc), executor,
+                    stream);
+    FakeDeviceAddressAllocator allocator(platform);
+    DeviceAssignment device_assn(/*replica_count=*/1, /*computation_count=*/1);
+    device_assn(0, 0) = 0;
+    ExecutableRunOptions exec_run_options;
+    exec_run_options.set_stream(&stream);
+    exec_run_options.set_allocator(&allocator);
+    exec_run_options.set_device_assignment(&device_assn);
+    exec_run_options.set_run_id(RunId(1));
+    ServiceExecutableRunOptions run_opts(exec_run_options);
+    return exec->ExecuteAsyncOnStream(&run_opts, std::vector<ExecutionInput>{});
+  };
+
+  EXPECT_THAT(run_on_cc(se::CudaComputeCapability(10, 0)),
+              absl_testing::IsOk());
+  EXPECT_THAT(run_on_cc(se::CudaComputeCapability::B200Accelerated()),
+              absl_testing::IsOk());
+  EXPECT_THAT(run_on_cc(se::CudaComputeCapability(10, 3)),
+              absl_testing::StatusIs(absl::StatusCode::kInternal));
+  EXPECT_THAT(run_on_cc(se::CudaComputeCapability::Hopper()),
+              absl_testing::StatusIs(absl::StatusCode::kInternal));
+}
 int64_t BufferSizeBytes(const BufferValue& buffer) {
   return ShapeUtil::ByteSizeOf(buffer.shape(), sizeof(void*));
 }

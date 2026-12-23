@@ -3122,7 +3122,9 @@ absl::StatusOr<std::unique_ptr<Executable>> GpuCompiler::RunBackend(
           std::move(buffer_allocations_debug_summary),
           /*gpu_topology=*/gpu_topology,
           /*expose_buffer_assignment_proto=*/embed_debug_info &&
-              options.embed_hlo_module}));
+              options.embed_hlo_module,
+          /*target_compute_capability=*/
+          gpu_topology.gpu_target_config().target_compute_capability}));
   IncrementCompiledProgramsCount();
 
   if (buffer_assignment_proto_for_upload.has_value()) {
