@@ -39,7 +39,6 @@ limitations under the License.
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
-#include "absl/synchronization/mutex.h"
 #include "absl/time/time.h"
 #include "absl/types/optional.h"
 #include "xla/tsl/platform/criticality.h"
@@ -781,22 +780,9 @@ absl::Status BatchResourceBase::RegisterInput(
   if (!session_metadata().name().empty()) {
     WarmupStateRegistry::Key key(session_metadata().name(),
                                  session_metadata().version());
-    // TODO(b/597617397): Support non-blocking warmup task isolation in
-    // AdaptiveSharedBatchScheduler and remove outstanding_batch_mu_.
-    if (adaptive_batcher_) {
-      absl::MutexLock lock(outstanding_batch_mu_);
-      if (GetGlobalWarmupStateRegistry().Lookup(key)) {
-        outstanding_batch_mu_.Await({+[](int* num_outstanding_batched_items) {
-                                       return *num_outstanding_batched_items ==
-                                              0;
-                                     },
-                                     &num_outstanding_batched_items_});
-        batch_components->is_warmup_task = true;
-      }
-      num_outstanding_batched_items_ += batch_components->size();
-    } else if (GetGlobalWarmupStateRegistry().Lookup(key)) {
-      // SharedBatchScheduler keeps warmup tasks isolated in single-task batches
-      // without blocking caller threads.
+    if (GetGlobalWarmupStateRegistry().Lookup(key)) {
+      // Both SharedBatchScheduler and AdaptiveSharedBatchScheduler keep warmup
+      // tasks isolated in single-task batches without blocking caller threads.
       batch_components->is_warmup_task = true;
     }
   }
@@ -1608,10 +1594,6 @@ void BatchResourceBase::ProcessBatch(std::unique_ptr<BatchT> batch) const {
 void BatchResourceBase::ProcessBatchCallBack(
     std::unique_ptr<Batch<BatchTask>> batch,
     std::vector<std::unique_ptr<BatchTask>> unbatched_tasks) {
-  if (adaptive_batcher_ && !session_metadata().name().empty()) {
-    absl::MutexLock lock(outstanding_batch_mu_);
-    num_outstanding_batched_items_ -= batch->size();
-  }
   if (!has_process_batch_function_) {
     ProcessBatch(std::move(batch));
   } else {

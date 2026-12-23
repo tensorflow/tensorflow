@@ -1725,8 +1725,9 @@ class BatchResourceBaseTest : public ::testing::Test {
                                 public BatchResourceBase {
    public:
     using ProcessFn = ProcessFnHolder::ProcessFn;
-    CallbackBatchResource(std::shared_ptr<BatcherT> batcher,
-                          const BatcherT::QueueOptions& queue_options,
+    template <typename Batcher>
+    CallbackBatchResource(std::shared_ptr<Batcher> batcher,
+                          const typename Batcher::QueueOptions& queue_options,
                           std::vector<int32_t> allowed_batch_sizes,
                           ProcessFn fn)
         : ProcessFnHolder{std::move(fn)},
@@ -1794,6 +1795,27 @@ class BatchResourceBaseTest : public ::testing::Test {
         !s.ok()) {
       return s;
     }
+    tsl::core::RefCountPtr<CallbackBatchResource> res(new CallbackBatchResource(
+        std::move(batcher), opts, std::move(allowed), std::move(fn)));
+    if (metadata != nullptr) res->set_session_metadata(*metadata);
+    return res;
+  }
+  static absl::StatusOr<tsl::core::RefCountPtr<CallbackBatchResource>>
+  MakeAdaptiveWarmupResource(int threads, int max_batch_size,
+                             std::vector<int32_t> allowed, bool split,
+                             CallbackBatchResource::ProcessFn fn,
+                             const SessionMetadata* metadata = nullptr) {
+    std::shared_ptr<BatchResourceBase::AdaptiveBatcherT> batcher;
+    if (absl::Status s = BatchResourceBase::AdaptiveBatcherT::Create(
+            {.num_batch_threads = threads,
+             .initial_in_flight_batches_limit = static_cast<double>(threads)},
+            &batcher);
+        !s.ok()) {
+      return s;
+    }
+    auto opts = BatchResourceBase::GetAdaptiveBatcherQueueOptions(
+        max_batch_size, /*batch_timeout_micros=*/100 * 1000 * 1000,
+        /*max_enqueued_batches=*/1, split, allowed, /*disable_padding=*/false);
     tsl::core::RefCountPtr<CallbackBatchResource> res(new CallbackBatchResource(
         std::move(batcher), opts, std::move(allowed), std::move(fn)));
     if (metadata != nullptr) res->set_session_metadata(*metadata);
@@ -1941,47 +1963,53 @@ TEST_F(BatchResourceBaseTest, PassesCorrectModelBatchStatsToSbs) {
 TEST_F(BatchResourceBaseTest, RegisterInputDoesNotBlockDuringWarmup) {
   TF_ASSERT_OK_AND_ASSIGN(auto model,
                           RegisterWarmupModel("brb_nonblocking_warmup", false));
-  absl::Notification first_started, release_first, all_done;
-  absl::Mutex mu;
-  std::vector<int64_t> observed_sizes;
-  OpKernelContext ctx1(&params_), ctx2(&params_), ctx3(&params_);
-  std::atomic<int> remaining{3};
-  auto fn = [&](const auto&, auto in, auto* out, auto done) {
-    bool first = false;
-    {
-      absl::MutexLock lock(mu);
-      first = observed_sizes.empty();
-      observed_sizes.push_back(in[0].dim_size(0));
-    }
-    if (first) {
-      first_started.Notify();
-      release_first.WaitForNotification();
-    }
-    out->push_back(in[0]);
-    done(absl::OkStatus());
-  };
-  TF_ASSERT_OK_AND_ASSIGN(
-      auto res,
-      MakeWarmupResource(1, WarmupQueueOpts(100), {}, fn, &model.metadata));
-  auto notify_first = NotifyOnExit(&release_first);
-  auto on_done = [&] {
-    if (remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-      all_done.Notify();
-    }
-  };
-  auto reg = [&](int id, OpKernelContext* c) {
-    return res->RegisterInput(id, c, "q", CreateDefaultTask, on_done);
-  };
-  TF_ASSERT_OK(reg(1, &ctx1));
-  ASSERT_TRUE(WaitFor(first_started));
-  // Both subsequent calls return immediately while the first batch is paused.
-  TF_ASSERT_OK(reg(2, &ctx2));
-  TF_ASSERT_OK(reg(3, &ctx3));
-  release_first.Notify();
-  ASSERT_TRUE(WaitFor(all_done));
-  for (auto* c : {&ctx1, &ctx2, &ctx3}) TF_EXPECT_OK(c->status());
-  absl::MutexLock lock(mu);
-  EXPECT_THAT(observed_sizes, ::testing::ElementsAre(5, 5, 5));
+  for (bool use_adaptive : {false, true}) {
+    SCOPED_TRACE(use_adaptive ? "adaptive" : "shared");
+    absl::Notification first_started, release_first, all_done;
+    absl::Mutex mu;
+    std::vector<int64_t> observed_sizes;
+    OpKernelContext ctx1(&params_), ctx2(&params_), ctx3(&params_);
+    std::atomic<int> remaining{3};
+    auto fn = [&](const auto&, auto in, auto* out, auto done) {
+      bool first = false;
+      {
+        absl::MutexLock lock(mu);
+        first = observed_sizes.empty();
+        observed_sizes.push_back(in[0].dim_size(0));
+      }
+      if (first) {
+        first_started.Notify();
+        release_first.WaitForNotification();
+      }
+      out->push_back(in[0]);
+      done(absl::OkStatus());
+    };
+    TF_ASSERT_OK_AND_ASSIGN(
+        auto res, use_adaptive
+                      ? MakeAdaptiveWarmupResource(1, 100, {}, /*split=*/false,
+                                                   fn, &model.metadata)
+                      : MakeWarmupResource(1, WarmupQueueOpts(100), {}, fn,
+                                           &model.metadata));
+    auto notify_first = NotifyOnExit(&release_first);
+    auto on_done = [&] {
+      if (remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        all_done.Notify();
+      }
+    };
+    auto reg = [&](int id, OpKernelContext* c) {
+      return res->RegisterInput(id, c, "q", CreateDefaultTask, on_done);
+    };
+    TF_ASSERT_OK(reg(1, &ctx1));
+    ASSERT_TRUE(WaitFor(first_started));
+    // Both subsequent calls return immediately while the first batch is paused.
+    TF_ASSERT_OK(reg(2, &ctx2));
+    TF_ASSERT_OK(reg(3, &ctx3));
+    release_first.Notify();
+    ASSERT_TRUE(WaitFor(all_done));
+    for (auto* c : {&ctx1, &ctx2, &ctx3}) TF_EXPECT_OK(c->status());
+    absl::MutexLock lock(mu);
+    EXPECT_THAT(observed_sizes, ::testing::ElementsAre(5, 5, 5));
+  }
 }
 
 TEST_F(BatchResourceBaseTest, RegisterWarmupInputsWithLargeBatchSplitting) {
@@ -1990,35 +2018,44 @@ TEST_F(BatchResourceBaseTest, RegisterWarmupInputsWithLargeBatchSplitting) {
   TF_ASSERT_OK_AND_ASSIGN(auto model,
                           RegisterWarmupModel("brb_large_split_warmup", true));
   const std::vector<int32_t> allowed = {2, 4};
-  absl::Mutex mu;
-  std::vector<std::pair<int, int64_t>> calls;
-  absl::Notification done;
-  auto record = [&](const auto& task, auto in, auto* out, auto batch_done) {
-    {
-      absl::MutexLock lock(mu);
-      calls.emplace_back(task.forced_warmup_batch_size, in[0].dim_size(0));
-    }
-    out->push_back(in[0]);
-    batch_done(absl::OkStatus());
-  };
-  // Size 5 exceeds max_execution_batch_size (4) but fits max_batch_size (16):
-  // dummies run once each; real task splits into [4, 1] (padded to [4, 2]).
-  auto opts = WarmupQueueOpts(16, allowed, /*split=*/true, /*threads=*/2);
-  TF_ASSERT_OK_AND_ASSIGN(
-      auto res, MakeWarmupResource(2, opts, allowed, record, &model.metadata));
-  TF_ASSERT_OK(res->RegisterWarmupInputs(
-      1, context_.get(), "q", CreateDefaultTask, [&] { done.Notify(); }));
-  ASSERT_TRUE(WaitFor(done));
-  TF_EXPECT_OK(context_->status());
-  const Tensor* out = context_->mutable_output(0);
-  ASSERT_NE(out, nullptr);
-  EXPECT_EQ(out->shape(), input_tensor_.shape());
-  EXPECT_THAT(
-      absl::MakeConstSpan(out->flat<int64_t>().data(), out->NumElements()),
-      ::testing::ElementsAreArray(input_flat.data(), input_flat.size()));
-  absl::MutexLock lock(mu);
-  EXPECT_THAT(calls, UnorderedElementsAre(Pair(2, 2), Pair(4, 4), Pair(0, 4),
-                                          Pair(0, 2)));
+  for (bool use_adaptive : {false, true}) {
+    SCOPED_TRACE(use_adaptive ? "adaptive" : "shared");
+    absl::Mutex mu;
+    std::vector<std::pair<int, int64_t>> calls;
+    absl::Notification done;
+    OpKernelContext ctx(&params_);
+    auto record = [&](const auto& task, auto in, auto* out, auto batch_done) {
+      {
+        absl::MutexLock lock(mu);
+        calls.emplace_back(task.forced_warmup_batch_size, in[0].dim_size(0));
+      }
+      out->push_back(in[0]);
+      batch_done(absl::OkStatus());
+    };
+    // Size 5 exceeds max_execution_batch_size (4) but fits max_batch_size (16):
+    // dummies run once each; real task splits into [4, 1] (padded to [4, 2]).
+    TF_ASSERT_OK_AND_ASSIGN(
+        auto res, use_adaptive
+                      ? MakeAdaptiveWarmupResource(2, 16, allowed,
+                                                   /*split=*/true, record,
+                                                   &model.metadata)
+                      : MakeWarmupResource(
+                            2, WarmupQueueOpts(16, allowed, /*split=*/true, 2),
+                            allowed, record, &model.metadata));
+    TF_ASSERT_OK(res->RegisterWarmupInputs(1, &ctx, "q", CreateDefaultTask,
+                                           [&] { done.Notify(); }));
+    ASSERT_TRUE(WaitFor(done));
+    TF_EXPECT_OK(ctx.status());
+    const Tensor* out = ctx.mutable_output(0);
+    ASSERT_NE(out, nullptr);
+    EXPECT_EQ(out->shape(), input_tensor_.shape());
+    EXPECT_THAT(
+        absl::MakeConstSpan(out->flat<int64_t>().data(), out->NumElements()),
+        ::testing::ElementsAreArray(input_flat.data(), input_flat.size()));
+    absl::MutexLock lock(mu);
+    EXPECT_THAT(calls, UnorderedElementsAre(Pair(2, 2), Pair(4, 4), Pair(0, 4),
+                                            Pair(0, 2)));
+  }
 }
 
 TEST_F(BatchResourceBaseTest, RegisterWarmupInputsDoesNotBlockRealBatchWorker) {

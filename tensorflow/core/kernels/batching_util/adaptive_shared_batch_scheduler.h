@@ -18,12 +18,16 @@ limitations under the License.
 
 #include <algorithm>
 #include <atomic>
+#include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <random>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
+#include "absl/status/status.h"
 #include "absl/types/optional.h"
 #include "tensorflow/core/kernels/batching_util/batch_scheduler.h"
 #include "tensorflow/core/kernels/batching_util/periodic_function.h"
@@ -37,7 +41,9 @@ limitations under the License.
 #include "tensorflow/core/platform/thread_annotations.h"
 #include "tensorflow/core/platform/threadpool_interface.h"
 #include "tensorflow/core/platform/types.h"
-#include "tensorflow/core/profiler/lib/connected_traceme.h"
+#include "tsl/profiler/lib/connected_traceme.h"
+#include "tsl/profiler/lib/context_types.h"
+#include "tsl/profiler/lib/traceme_encode.h"
 
 namespace tensorflow {
 namespace serving {
@@ -187,7 +193,8 @@ class AdaptiveSharedBatchScheduler
   }
 
  private:
-  // access to AddBatch, MaybeScheduleClosedBatches, RemoveQueue, GetEnv.
+  // access to AddBatch, AddWarmupBatches, MaybeScheduleClosedBatches,
+  // RemoveQueue, GetEnv.
   friend class internal::ASBSQueue<TaskType>;
 
   explicit AdaptiveSharedBatchScheduler(const Options& options);
@@ -196,7 +203,9 @@ class AdaptiveSharedBatchScheduler
   void CallbackWrapper(const internal::ASBSBatch<TaskType>* batch,
                        BatchProcessor callback, bool is_express);
 
-  // Schedules batch if in_flight_batches_limit_ is not met.
+  // Schedules batch if in_flight_batches_limit_ is not met and a batch thread
+  // is idle (in_flight_batches_ + in_flight_express_batches_ <
+  // options_.num_batch_threads).
   void MaybeScheduleNextBatch() TF_EXCLUSIVE_LOCKS_REQUIRED(mu_);
 
   // Schedules batch using FIFO policy if in_flight_batches_limit_ is not met.
@@ -213,10 +222,17 @@ class AdaptiveSharedBatchScheduler
 
   void MaybeScheduleClosedBatchesLockedFIFO() TF_EXCLUSIVE_LOCKS_REQUIRED(mu_);
 
+  // Schedules isolated single-task warmup batches when batch threads are idle.
+  void MaybeScheduleWarmupBatchesLocked() TF_EXCLUSIVE_LOCKS_REQUIRED(mu_);
+
   void MaybeAdjustInflightLimit() TF_EXCLUSIVE_LOCKS_REQUIRED(mu_);
 
   // Notifies scheduler of non-empty batch which is eligible for processing.
   void AddBatch(const internal::ASBSBatch<TaskType>* batch);
+
+  // Enqueues isolated single-task warmup batches for immediate scheduling.
+  void AddWarmupBatches(
+      const std::vector<const internal::ASBSBatch<TaskType>*>& batches);
 
   // Removes queue from scheduler.
   void RemoveQueue(const internal::ASBSQueue<TaskType>* queue);
@@ -232,6 +248,11 @@ class AdaptiveSharedBatchScheduler
   // Collection of batches added by AddBatch, ordered by age. Owned by
   // scheduler until they are released for processing.
   std::deque<const internal::ASBSBatch<TaskType>*> fifo_batches_
+      TF_GUARDED_BY(mu_);
+
+  // Isolated single-task warmup batches added by AddWarmupBatches, drained in
+  // FIFO order without merging or affecting in_flight_batches_limit_ tuning.
+  std::deque<const internal::ASBSBatch<TaskType>*> warmup_batches_
       TF_GUARDED_BY(mu_);
 
   // Unowned queues and callbacks added by AddQueue.
@@ -252,7 +273,7 @@ class AdaptiveSharedBatchScheduler
 
   // Number of regular batches currently being processed.
   int64_t in_flight_batches_ TF_GUARDED_BY(mu_) = 0;
-  // Number of express batches currently being processed.
+  // Number of express and warmup batches currently being processed.
   int64_t in_flight_express_batches_ TF_GUARDED_BY(mu_) = 0;
 
   // RNG engine and distribution.
@@ -327,6 +348,13 @@ class ASBSQueue : public BatchScheduler<TaskType> {
   // Number of size 1 tasks which could currently be scheduled without failing.
   size_t SchedulingCapacityLocked() const TF_EXCLUSIVE_LOCKS_REQUIRED(mu_);
 
+  static bool IsWarmupTask(const TaskType& task) {
+    if constexpr (std::is_base_of_v<BatchTask, TaskType>) {
+      return task.is_warmup();
+    }
+    return false;
+  }
+
   // Returns uint64 one greater than was returned by the previous call.
   // Context id is reused after std::numeric_limits<uint64>::max is exhausted.
   static uint64_t NewTraceMeContextIdForBatch();
@@ -336,6 +364,7 @@ class ASBSQueue : public BatchScheduler<TaskType> {
   // Owned by scheduler_.
   ASBSBatch<TaskType>* current_batch_ TF_GUARDED_BY(mu_) = nullptr;
   int64_t num_enqueued_batches_ TF_GUARDED_BY(mu_) = 0;
+  int64_t num_enqueued_warmup_batches_ TF_GUARDED_BY(mu_) = 0;
   int64_t num_enqueued_tasks_ TF_GUARDED_BY(mu_) = 0;
   mutable mutex mu_;
   ASBSQueue(const ASBSQueue&) = delete;
@@ -347,11 +376,13 @@ template <typename TaskType>
 class ASBSBatch : public Batch<TaskType> {
  public:
   ASBSBatch(ASBSQueue<TaskType>* queue, int64_t creation_time_micros,
-            int64_t batch_timeout_micros, uint64_t traceme_context_id)
+            int64_t batch_timeout_micros, uint64_t traceme_context_id,
+            bool is_warmup = false)
       : queue_(queue),
         creation_time_micros_(creation_time_micros),
         schedulable_time_micros_(creation_time_micros + batch_timeout_micros),
-        traceme_context_id_(traceme_context_id) {}
+        traceme_context_id_(traceme_context_id),
+        is_warmup_(is_warmup) {}
 
   ~ASBSBatch() override {}
 
@@ -363,11 +394,14 @@ class ASBSBatch : public Batch<TaskType> {
 
   uint64_t traceme_context_id() const { return traceme_context_id_; }
 
+  bool is_warmup() const { return is_warmup_; }
+
  private:
   ASBSQueue<TaskType>* queue_;
   const int64_t creation_time_micros_;
   const int64_t schedulable_time_micros_;
   const uint64_t traceme_context_id_;
+  const bool is_warmup_;
   ASBSBatch(const ASBSBatch&) = delete;
   void operator=(const ASBSBatch&) = delete;
 };
@@ -504,6 +538,16 @@ void AdaptiveSharedBatchScheduler<TaskType>::AddBatch(
 }
 
 template <typename TaskType>
+void AdaptiveSharedBatchScheduler<TaskType>::AddWarmupBatches(
+    const std::vector<const internal::ASBSBatch<TaskType>*>& batches) {
+  mutex_lock l(mu_);
+  for (const internal::ASBSBatch<TaskType>* batch : batches) {
+    warmup_batches_.push_back(batch);
+  }
+  MaybeScheduleWarmupBatchesLocked();
+}
+
+template <typename TaskType>
 void AdaptiveSharedBatchScheduler<TaskType>::RemoveQueue(
     const internal::ASBSQueue<TaskType>* queue) {
   mutex_lock l(mu_);
@@ -556,7 +600,11 @@ template <typename TaskType>
 void AdaptiveSharedBatchScheduler<TaskType>::MaybeScheduleNextBatch() {
   bool batch_empty =
       options_.fifo_scheduling ? fifo_batches_.empty() : batches_.empty();
-  if (batch_empty || in_flight_batches_ >= in_flight_batches_limit_) return;
+  if (batch_empty || in_flight_batches_ >= in_flight_batches_limit_ ||
+      in_flight_batches_ + in_flight_express_batches_ >=
+          options_.num_batch_threads) {
+    return;
+  }
   // Non-integer limit handled probabilistically.
   if (in_flight_batches_limit_ - in_flight_batches_ < 1 &&
       rand_double_(rand_engine_) >
@@ -630,13 +678,31 @@ void AdaptiveSharedBatchScheduler<
 }
 
 template <typename TaskType>
+void AdaptiveSharedBatchScheduler<
+    TaskType>::MaybeScheduleWarmupBatchesLocked() {
+  if (warmup_batches_.empty()) return;
+  int64_t available_threads = options_.num_batch_threads - in_flight_batches_ -
+                              in_flight_express_batches_;
+  while (!warmup_batches_.empty() && available_threads > 0) {
+    const internal::ASBSBatch<TaskType>* batch = warmup_batches_.front();
+    warmup_batches_.pop_front();
+    batch->queue()->ReleaseBatch(batch);
+    batch_thread_pool_->Schedule(std::bind(
+        &AdaptiveSharedBatchScheduler<TaskType>::CallbackWrapper, this, batch,
+        queues_and_callbacks_[batch->queue()], /*is_express=*/true));
+    in_flight_express_batches_++;
+    available_threads--;
+  }
+}
+
+template <typename TaskType>
 void AdaptiveSharedBatchScheduler<TaskType>::CallbackWrapper(
     const internal::ASBSBatch<TaskType>* batch,
     AdaptiveSharedBatchScheduler<TaskType>::BatchProcessor callback,
     bool is_express) {
   tsl::profiler::TraceMeConsumer trace_me(
       [&] {
-        return profiler::TraceMeEncode(
+        return tsl::profiler::TraceMeEncode(
             "ProcessBatch", {{"batch_size_before_padding", batch->size()},
                              {"_r", 2} /*root_event*/});
       },
@@ -649,6 +715,10 @@ void AdaptiveSharedBatchScheduler<TaskType>::CallbackWrapper(
   mutex_lock l(mu_);
   if (is_express) {
     in_flight_express_batches_--;
+    // Intentionally dispatch regular before warmup on express completion (and
+    // warmup before regular below) for fair alternation under mixed traffic.
+    MaybeScheduleNextBatch();
+    MaybeScheduleWarmupBatchesLocked();
     MaybeScheduleClosedBatchesLocked();
     return;
   }
@@ -658,6 +728,8 @@ void AdaptiveSharedBatchScheduler<TaskType>::CallbackWrapper(
 
   MaybeAdjustInflightLimit();
 
+  // Reversed relative to the express branch above for fair alternation.
+  MaybeScheduleWarmupBatchesLocked();
   MaybeScheduleNextBatch();
 }
 
@@ -720,7 +792,7 @@ ASBSQueue<TaskType>::~ASBSQueue() {
   for (;;) {
     {
       mutex_lock l(mu_);
-      if (num_enqueued_batches_ == 0) {
+      if (num_enqueued_batches_ == 0 && num_enqueued_warmup_batches_ == 0) {
         break;
       }
     }
@@ -743,6 +815,52 @@ absl::Status ASBSQueue<TaskType>::Schedule(std::unique_ptr<TaskType>* task) {
     return errors::InvalidArgument("Task size ", size,
                                    " is larger than max input task size ",
                                    options_.max_input_task_size.value());
+  }
+
+  if (IsWarmupTask(**task)) {
+    // Warmup tasks are trusted internal requests that bypass
+    // `max_enqueued_batches` so parallel warmup calls enqueue non-blockingly
+    // without merging with each other or with regular batches.
+    std::vector<std::unique_ptr<TaskType>> warmup_tasks;
+    if (options_.split_input_task_func != nullptr &&
+        size > static_cast<size_t>(options_.max_batch_size)) {
+      if (absl::Status status = options_.split_input_task_func(
+              task, options_.max_batch_size, options_.max_batch_size,
+              &warmup_tasks);
+          !status.ok()) {
+        return status;
+      }
+    } else {
+      warmup_tasks.push_back(std::move(*task));
+    }
+    std::vector<const ASBSBatch<TaskType>*> new_warmup_batches;
+    new_warmup_batches.reserve(warmup_tasks.size());
+    {
+      mutex_lock l(mu_);
+      const int64_t now_micros = scheduler_->GetEnv()->NowMicros();
+      for (auto& warmup_task : warmup_tasks) {
+        auto* batch = new ASBSBatch<TaskType>(
+            this, now_micros, /*batch_timeout_micros=*/0,
+            NewTraceMeContextIdForBatch(), /*is_warmup=*/true);
+        tsl::profiler::TraceMeProducer trace_me(
+            [task_size = warmup_task->size()] {
+              return tsl::profiler::TraceMeEncode(
+                  "ASBSQueue::Schedule",
+                  {{"batching_input_task_size", task_size}});
+            },
+            tsl::profiler::ContextType::kAdaptiveSharedBatchScheduler,
+            batch->traceme_context_id());
+        batch->AddTask(std::move(warmup_task));
+        batch->Close();
+        num_enqueued_warmup_batches_++;
+        num_enqueued_tasks_++;
+        new_warmup_batches.push_back(batch);
+      }
+    }
+    if (!new_warmup_batches.empty()) {
+      scheduler_->AddWarmupBatches(new_warmup_batches);
+    }
+    return absl::OkStatus();
   }
 
   std::vector<std::unique_ptr<TaskType>> tasks_to_schedule;
@@ -795,7 +913,7 @@ absl::Status ASBSQueue<TaskType>::Schedule(std::unique_ptr<TaskType>* task) {
       // TraceMeProducer.
       tsl::profiler::TraceMeProducer trace_me(
           [task_size = task->size()] {
-            return profiler::TraceMeEncode(
+            return tsl::profiler::TraceMeEncode(
                 "ASBSQueue::Schedule",
                 {{"batching_input_task_size", task_size}});
           },
@@ -829,7 +947,11 @@ absl::Status ASBSQueue<TaskType>::Schedule(std::unique_ptr<TaskType>* task) {
 template <typename TaskType>
 void ASBSQueue<TaskType>::ReleaseBatch(const ASBSBatch<TaskType>* batch) {
   mutex_lock l(mu_);
-  num_enqueued_batches_--;
+  if (batch->is_warmup()) {
+    num_enqueued_warmup_batches_--;
+  } else {
+    num_enqueued_batches_--;
+  }
   num_enqueued_tasks_ -= batch->num_tasks();
   if (batch == current_batch_) {
     current_batch_->Close();

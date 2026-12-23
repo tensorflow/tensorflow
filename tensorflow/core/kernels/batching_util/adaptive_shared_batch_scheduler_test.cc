@@ -15,10 +15,22 @@ limitations under the License.
 
 #include "tensorflow/core/kernels/batching_util/adaptive_shared_batch_scheduler.h"
 
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <utility>
+#include <vector>
+
+#include "absl/cleanup/cleanup.h"
+#include "absl/status/status.h"
+#include "absl/synchronization/mutex.h"
 #include "absl/synchronization/notification.h"
+#include "absl/time/time.h"
 #include "tensorflow/core/kernels/batching_util/fake_clock_env.h"
 #include "tensorflow/core/lib/core/status_test_util.h"
 #include "tensorflow/core/lib/gtl/cleanup.h"
+#include "tensorflow/core/platform/env.h"
 #include "tensorflow/core/platform/macros.h"
 #include "tensorflow/core/platform/test.h"
 
@@ -36,8 +48,13 @@ class FakeTask : public BatchTask {
 
   void set_size(size_t size) { size_ = size; }
 
+  bool is_warmup() const override { return is_warmup_; }
+
+  void set_is_warmup(bool is_warmup) { is_warmup_ = is_warmup; }
+
  private:
   size_t size_;
+  bool is_warmup_ = false;
 
   FakeTask(const FakeTask&) = delete;
   void operator=(const FakeTask&) = delete;
@@ -517,6 +534,333 @@ TEST(AdaptiveSharedBatchSchedulerTest, MaxTasksPerBatch) {
   while (true) {
     mutex_lock l(mu);
     if (processed_batches == 3) break;
+  }
+}
+
+constexpr int64_t kLongWarmupTimeoutMicros = 60 * 1000 * 1000;
+
+std::unique_ptr<FakeTask> MakeWarmupTask(size_t size) {
+  auto task = std::make_unique<FakeTask>(size);
+  task->set_is_warmup(true);
+  return task;
+}
+
+bool WaitFor(const absl::Notification& n) {
+  return n.WaitForNotificationWithTimeout(absl::Seconds(10));
+}
+
+auto NotifyOnExit(absl::Notification* n) {
+  return absl::MakeCleanup([n] {
+    if (!n->HasBeenNotified()) n->Notify();
+  });
+}
+
+TEST(AdaptiveSharedBatchSchedulerTest,
+     WarmupTasksBufferWithoutMergingOrBlockingRegularBatches) {
+  using Scheduler = AdaptiveSharedBatchScheduler<FakeTask>;
+  struct State {
+    absl::Notification first_running, release_first, warmups_done, regular_done;
+    absl::Mutex mu;
+    bool all_closed = true;
+    bool all_single_task = true;
+    std::vector<size_t> warmup_sizes;
+    size_t regular_size = 0;
+    int regular_num_tasks = 0;
+  };
+  for (bool fifo : {false, true}) {
+    SCOPED_TRACE(fifo ? "fifo" : "age");
+    auto state = std::make_shared<State>();
+
+    std::shared_ptr<Scheduler> scheduler;
+    Scheduler::Options opts;
+    opts.num_batch_threads = 1;
+    opts.initial_in_flight_batches_limit = 1;
+    opts.fifo_scheduling = fifo;
+    TF_ASSERT_OK(Scheduler::Create(opts, &scheduler));
+
+    Scheduler::QueueOptions queue_opts;
+    queue_opts.max_batch_size = 10;
+    queue_opts.max_enqueued_batches = 1;
+    queue_opts.batch_timeout_micros = kLongWarmupTimeoutMicros;
+    std::unique_ptr<BatchScheduler<FakeTask>> queue;
+    TF_ASSERT_OK(scheduler->AddQueue(
+        queue_opts,
+        [state](std::unique_ptr<Batch<FakeTask>> batch) {
+          const bool is_closed = batch->IsClosed();
+          if (batch->task(0).is_warmup()) {
+            size_t count = 0;
+            {
+              absl::MutexLock lock(state->mu);
+              state->all_closed &= is_closed;
+              state->all_single_task &= (batch->num_tasks() == 1);
+              state->warmup_sizes.push_back(batch->size());
+              count = state->warmup_sizes.size();
+            }
+            if (count == 1) {
+              state->first_running.Notify();
+              state->release_first.WaitForNotification();
+            } else if (count == 3) {
+              state->warmups_done.Notify();
+            }
+          } else {
+            absl::MutexLock lock(state->mu);
+            state->all_closed &= is_closed;
+            state->regular_size = batch->size();
+            state->regular_num_tasks = batch->num_tasks();
+            state->regular_done.Notify();
+          }
+        },
+        &queue));
+    auto notify_first = NotifyOnExit(&state->release_first);
+
+    auto w1 = MakeWarmupTask(1);
+    TF_ASSERT_OK(queue->Schedule(&w1));
+    ASSERT_TRUE(WaitFor(state->first_running));
+
+    // Enqueue an open regular task and two more warmup tasks while
+    // max_enqueued_batches == 1; warmups bypass capacity without underflowing
+    // regular capacity or blocking behind the open regular batch in FIFO mode.
+    TF_ASSERT_OK(ScheduleTask(8, queue.get()));
+    auto close_regular =
+        absl::MakeCleanup([&] { ScheduleTask(2, queue.get()).IgnoreError(); });
+    auto w2 = MakeWarmupTask(2);
+    auto w3 = MakeWarmupTask(3);
+    TF_ASSERT_OK(queue->Schedule(&w2));
+    TF_ASSERT_OK(queue->Schedule(&w3));
+    EXPECT_EQ(queue->NumEnqueuedTasks(), 3);
+    EXPECT_EQ(queue->SchedulingCapacity(), 2);
+
+    state->release_first.Notify();
+    ASSERT_TRUE(WaitFor(state->warmups_done));
+    {
+      absl::MutexLock lock(state->mu);
+      EXPECT_EQ(state->warmup_sizes, (std::vector<size_t>{1, 2, 3}));
+    }
+
+    // Complete the open regular batch to verify it stayed isolated and drains.
+    std::move(close_regular).Cancel();
+    TF_ASSERT_OK(ScheduleTask(2, queue.get()));
+    ASSERT_TRUE(WaitFor(state->regular_done));
+    absl::MutexLock lock(state->mu);
+    EXPECT_TRUE(state->all_closed);
+    EXPECT_TRUE(state->all_single_task);
+    EXPECT_EQ(state->regular_size, 10);
+    EXPECT_EQ(state->regular_num_tasks, 2);
+  }
+}
+
+TEST(AdaptiveSharedBatchSchedulerTest,
+     WarmupTasksSplitIntoIsolatedSingleTaskBatches) {
+  using Scheduler = AdaptiveSharedBatchScheduler<FakeTask>;
+  struct State {
+    absl::Notification warmups_done, regular_done;
+    absl::Mutex mu;
+    bool all_closed = true;
+    bool all_single_task = true;
+    std::vector<size_t> warmup_sizes;
+  };
+  auto state = std::make_shared<State>();
+
+  std::shared_ptr<Scheduler> scheduler;
+  Scheduler::Options opts;
+  opts.num_batch_threads = 1;
+  opts.initial_in_flight_batches_limit = 1;
+  TF_ASSERT_OK(Scheduler::Create(opts, &scheduler));
+
+  Scheduler::QueueOptions queue_opts;
+  queue_opts.max_batch_size = 8;
+  queue_opts.max_input_task_size = 16;
+  queue_opts.max_enqueued_batches = 1;
+  queue_opts.batch_timeout_micros = kLongWarmupTimeoutMicros;
+  queue_opts.split_input_task_func =
+      [](std::unique_ptr<FakeTask>* input_task, int first_size, int max_size,
+         std::vector<std::unique_ptr<FakeTask>>* out) {
+        EXPECT_EQ(first_size, 8);
+        EXPECT_EQ(max_size, 8);
+        const bool warmup = (*input_task)->is_warmup();
+        int remaining = static_cast<int>((*input_task)->size());
+        input_task->reset();
+        for (int chunk = first_size; remaining > 0; chunk = max_size) {
+          int sz = std::min(remaining, chunk);
+          auto sub = std::make_unique<FakeTask>(sz);
+          sub->set_is_warmup(warmup);
+          out->push_back(std::move(sub));
+          remaining -= sz;
+        }
+        return absl::OkStatus();
+      };
+  std::unique_ptr<BatchScheduler<FakeTask>> queue;
+  TF_ASSERT_OK(scheduler->AddQueue(
+      queue_opts,
+      [state](std::unique_ptr<Batch<FakeTask>> batch) {
+        if (!batch->task(0).is_warmup()) {
+          state->regular_done.Notify();
+          return;
+        }
+        absl::MutexLock lock(state->mu);
+        state->all_closed &= batch->IsClosed();
+        state->all_single_task &= (batch->num_tasks() == 1);
+        state->warmup_sizes.push_back(batch->size());
+        if (state->warmup_sizes.size() == 2) state->warmups_done.Notify();
+      },
+      &queue));
+
+  // Open a regular batch (remaining=5) first to verify warmup split still uses
+  // max_batch_size (8) and does not merge into the open regular batch.
+  TF_ASSERT_OK(ScheduleTask(3, queue.get()));
+  auto close_regular =
+      absl::MakeCleanup([&] { ScheduleTask(5, queue.get()).IgnoreError(); });
+  auto w1 = MakeWarmupTask(10);
+  TF_ASSERT_OK(queue->Schedule(&w1));
+  ASSERT_TRUE(WaitFor(state->warmups_done));
+  EXPECT_EQ(queue->SchedulingCapacity(), 5);
+  {
+    absl::MutexLock lock(state->mu);
+    EXPECT_TRUE(state->all_closed);
+    EXPECT_TRUE(state->all_single_task);
+    EXPECT_EQ(state->warmup_sizes, (std::vector<size_t>{8, 2}));
+  }
+
+  std::move(close_regular).Cancel();
+  TF_ASSERT_OK(ScheduleTask(5, queue.get()));
+  ASSERT_TRUE(WaitFor(state->regular_done));
+}
+
+TEST(AdaptiveSharedBatchSchedulerTest, DeleteQueueWaitsForQueuedWarmupBatches) {
+  using Scheduler = AdaptiveSharedBatchScheduler<FakeTask>;
+  absl::Notification w1_running, release_w1, w2_done;
+  absl::Mutex mu;
+  std::vector<size_t> warmup_sizes;
+
+  std::shared_ptr<Scheduler> scheduler;
+  Scheduler::Options opts;
+  opts.num_batch_threads = 1;
+  opts.initial_in_flight_batches_limit = 1;
+  TF_ASSERT_OK(Scheduler::Create(opts, &scheduler));
+
+  Scheduler::QueueOptions queue_opts;
+  queue_opts.max_batch_size = 10;
+  std::unique_ptr<BatchScheduler<FakeTask>> queue;
+  TF_ASSERT_OK(scheduler->AddQueue(
+      queue_opts,
+      [&](std::unique_ptr<Batch<FakeTask>> batch) {
+        EXPECT_TRUE(batch->IsClosed());
+        EXPECT_EQ(batch->num_tasks(), 1);
+        size_t count = 0;
+        {
+          absl::MutexLock lock(mu);
+          warmup_sizes.push_back(batch->size());
+          count = warmup_sizes.size();
+        }
+        if (count == 1) {
+          w1_running.Notify();
+          release_w1.WaitForNotification();
+        } else if (count == 2) {
+          w2_done.Notify();
+        }
+      },
+      &queue));
+  auto notify_w1 = NotifyOnExit(&release_w1);
+
+  auto w1 = MakeWarmupTask(1);
+  TF_ASSERT_OK(queue->Schedule(&w1));
+  ASSERT_TRUE(WaitFor(w1_running));
+
+  auto w2 = MakeWarmupTask(2);
+  TF_ASSERT_OK(queue->Schedule(&w2));
+  EXPECT_EQ(queue->NumEnqueuedTasks(), 1);
+
+  // Destroy queue while w2 is queued; ~ASBSQueue() must wait until w1 finishes
+  // and w2 has been scheduled.
+  std::unique_ptr<Thread> unblocker(
+      Env::Default()->StartThread({}, "UnblockWarmup", [&] {
+        Env::Default()->SleepForMicroseconds(10 * 1000);
+        release_w1.Notify();
+      }));
+  queue.reset();
+  EXPECT_TRUE(release_w1.HasBeenNotified());
+  unblocker.reset();
+
+  ASSERT_TRUE(WaitFor(w2_done));
+  scheduler.reset();
+  absl::MutexLock lock(mu);
+  EXPECT_EQ(warmup_sizes, (std::vector<size_t>{1, 2}));
+}
+
+TEST(AdaptiveSharedBatchSchedulerTest,
+     WarmupAndRegularBatchesDoNotOversubscribeAndAlternateFairly) {
+  using Scheduler = AdaptiveSharedBatchScheduler<FakeTask>;
+  for (bool fifo : {false, true}) {
+    SCOPED_TRACE(fifo ? "fifo" : "age");
+    absl::Notification w1_running, release_w1, r1_running, release_r1, all_done;
+    absl::Mutex mu;
+    std::vector<std::pair<bool, size_t>> order;
+
+    std::shared_ptr<Scheduler> scheduler;
+    Scheduler::Options opts;
+    opts.num_batch_threads = 1;
+    opts.initial_in_flight_batches_limit = 1;
+    opts.fifo_scheduling = fifo;
+    TF_ASSERT_OK(Scheduler::Create(opts, &scheduler));
+
+    Scheduler::QueueOptions queue_opts;
+    queue_opts.max_batch_size = 10;
+    queue_opts.max_enqueued_batches = 4;
+    queue_opts.batch_timeout_micros = 0;
+    std::unique_ptr<BatchScheduler<FakeTask>> queue;
+    TF_ASSERT_OK(scheduler->AddQueue(
+        queue_opts,
+        [&](std::unique_ptr<Batch<FakeTask>> batch) {
+          const bool warmup = batch->task(0).is_warmup();
+          const size_t sz = batch->size();
+          size_t count = 0;
+          {
+            absl::MutexLock lock(mu);
+            order.emplace_back(warmup, sz);
+            count = order.size();
+          }
+          if (count == 1) {
+            w1_running.Notify();
+            release_w1.WaitForNotification();
+          } else if (count == 2) {
+            r1_running.Notify();
+            release_r1.WaitForNotification();
+          } else if (count == 5) {
+            all_done.Notify();
+          }
+        },
+        &queue));
+    auto notify_w1 = NotifyOnExit(&release_w1);
+    auto notify_r1 = NotifyOnExit(&release_r1);
+
+    auto w1 = MakeWarmupTask(1);
+    TF_ASSERT_OK(queue->Schedule(&w1));
+    ASSERT_TRUE(WaitFor(w1_running));
+
+    // While W1 occupies the sole batch thread, R1 must stay enqueued rather
+    // than being released early to oversubscribe batch_thread_pool_.
+    TF_ASSERT_OK(ScheduleTask(10, queue.get()));
+    auto w2 = MakeWarmupTask(2);
+    TF_ASSERT_OK(queue->Schedule(&w2));
+    EXPECT_EQ(queue->NumEnqueuedTasks(), 2);
+
+    // Releasing W1 (express path) dispatches R1 before W2 for fair alternation.
+    release_w1.Notify();
+    ASSERT_TRUE(WaitFor(r1_running));
+
+    // While R1 occupies the sole batch thread, W2, R2, and W3 all stay
+    // enqueued.
+    TF_ASSERT_OK(ScheduleTask(10, queue.get()));
+    auto w3 = MakeWarmupTask(3);
+    TF_ASSERT_OK(queue->Schedule(&w3));
+    EXPECT_EQ(queue->NumEnqueuedTasks(), 3);
+
+    release_r1.Notify();
+    ASSERT_TRUE(WaitFor(all_done));
+    absl::MutexLock lock(mu);
+    EXPECT_EQ(order,
+              (std::vector<std::pair<bool, size_t>>{
+                  {true, 1}, {false, 10}, {true, 2}, {false, 10}, {true, 3}}));
   }
 }
 }  // namespace anonymous

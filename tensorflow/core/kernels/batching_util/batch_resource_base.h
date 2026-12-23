@@ -27,7 +27,6 @@ limitations under the License.
 
 #include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
-#include "absl/synchronization/blocking_counter.h"
 #include "absl/time/time.h"
 #include "xla/tsl/platform/criticality.h"
 #include "tensorflow/core/common_runtime/cost_measurement_registry.h"
@@ -446,9 +445,6 @@ class BatchResourceBase : public ResourceBase {
   std::optional<absl::Duration> GetBatchTimeout() const;
 
   SessionMetadata session_metadata_;
-
-  absl::Mutex outstanding_batch_mu_;
-  int num_outstanding_batched_items_ TF_GUARDED_BY(outstanding_batch_mu_) = 0;
 
   // True if user specified a batch processing function for this resource.
   const bool has_process_batch_function_;
