@@ -17,7 +17,9 @@ limitations under the License.
 
 #include "tensorflow/core/framework/device_base.h"
 
+#include "absl/synchronization/mutex.h"
 #include "unsupported/Eigen/CXX11/Tensor"  // from @eigen_archive
+#include "tensorflow/core/framework/types.h"
 #include "tensorflow/core/lib/core/threadpool.h"
 #include "tensorflow/core/platform/env.h"
 #include "tensorflow/core/platform/test.h"
@@ -56,6 +58,20 @@ TEST(DeviceBaseTest, CpuDevice) {
     auto d = dbase.eigen_cpu_device();
     EXPECT_EQ(d->numThreads(), 16);
   }
+}
+
+TEST(DeviceBaseTest, GetGpuComputeStreamEnqueueMutex) {
+  EXPECT_EQ(GetGpuComputeStreamEnqueueMutex(DEVICE_GPU, -1), nullptr);
+
+  absl::Mutex* gpu0_a = GetGpuComputeStreamEnqueueMutex(DEVICE_GPU, 0);
+  absl::Mutex* gpu0_b = GetGpuComputeStreamEnqueueMutex(DEVICE_GPU, 0);
+  absl::Mutex* gpu1 = GetGpuComputeStreamEnqueueMutex(DEVICE_GPU, 1);
+  absl::Mutex* xla_gpu0 = GetGpuComputeStreamEnqueueMutex("XLA_GPU", 0);
+
+  ASSERT_NE(gpu0_a, nullptr);
+  EXPECT_EQ(gpu0_a, gpu0_b);
+  EXPECT_NE(gpu0_a, gpu1);
+  EXPECT_NE(gpu0_a, xla_gpu0);
 }
 
 }  // namespace tensorflow

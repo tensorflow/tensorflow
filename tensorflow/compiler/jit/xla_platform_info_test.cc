@@ -234,6 +234,10 @@ TEST_F(XlaPlatformInfoTest,
 TEST_F(XlaPlatformInfoTest, RunWithGpuComputeStreamLockSameDeviceExcludes) {
   device_setup_.AddDevicesAndSetUp({DEVICE_GPU});
   Device* gpu = device_setup_.GetDevice(DEVICE_GPU);
+  ASSERT_NE(gpu->tensorflow_accelerator_device_info(), nullptr);
+  EXPECT_EQ(
+      gpu->tensorflow_accelerator_device_info()->compute_stream_enqueue_mu,
+      GetGpuComputeStreamEnqueueMutex(DEVICE_GPU, 0));
   XlaPlatformInfo info_a = XlaPlatformInfoFromDevice(gpu);
   XlaPlatformInfo info_b = XlaPlatformInfoFromDevice(gpu);
   EXPECT_TRUE(info_a.has_gpu_compute_stream_lock());

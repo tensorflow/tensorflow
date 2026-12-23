@@ -15,7 +15,6 @@ limitations under the License.
 
 #include "tensorflow/compiler/jit/xla_platform_info.h"
 
-#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -24,11 +23,9 @@ limitations under the License.
 #include <vector>
 
 #include "absl/algorithm/container.h"
-#include "absl/base/no_destructor.h"
 #include "absl/status/status.h"
 #include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
-#include "absl/synchronization/mutex.h"
 #include "tensorflow/compiler/jit/device_executable_persistor.h"
 #include "tensorflow/compiler/jit/flags.h"
 #include "tensorflow/compiler/jit/pjrt_device_compiler_client.h"
@@ -42,6 +39,7 @@ limitations under the License.
 #include "xla/stream_executor/platform_manager.h"
 #include "xla/tsl/framework/device_id_utils.h"
 #include "xla/tsl/framework/device_type.h"
+#include "tensorflow/core/framework/device_base.h"
 #include "tensorflow/core/framework/function.h"
 #include "tensorflow/core/framework/op_kernel.h"
 #include "tensorflow/core/framework/resource_mgr.h"
@@ -155,18 +153,6 @@ absl::Status GetCompilationDeviceTypeAndPjRtClient(
                       GetOrCreatePjRtClient(device_type, allowed_gpus));
 
   return absl::OkStatus();
-}
-
-absl::Mutex* GetComputeStreamEnqueueMutex(const std::string& device_type,
-                                          int logical_device_id) {
-  if (logical_device_id < 0) {
-    return nullptr;
-  }
-  static absl::NoDestructor<absl::Mutex> mu;
-  static absl::NoDestructor<std::map<std::pair<std::string, int>, absl::Mutex>>
-      stream_mutexes;
-  absl::MutexLock lock(*mu);
-  return &(*stream_mutexes)[{device_type, logical_device_id}];
 }
 }  // namespace
 
@@ -425,7 +411,7 @@ XlaPlatformInfo XlaPlatformInfoFromDevice(DeviceBase* device_base) {
   return XlaPlatformInfo(
       DeviceType(device_type), platform_id, xla_device_metadata,
       pjrt_device_metadata, custom_allocator,
-      GetComputeStreamEnqueueMutex(device_type, logical_device_id));
+      GetGpuComputeStreamEnqueueMutex(device_type, logical_device_id));
 }
 
 std::shared_ptr<stream_executor::DeviceAddressAllocator> GetAllocator(

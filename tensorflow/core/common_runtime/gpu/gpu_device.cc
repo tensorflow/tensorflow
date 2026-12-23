@@ -494,6 +494,8 @@ absl::Status BaseGPUDevice::Init(
   TF_RETURN_IF_ERROR(
       GpuIdManager::TfToPlatformDeviceId(tf_device_id_, &platform_device_id));
   accelerator_device_info_->gpu_id = platform_device_id.value();
+  accelerator_device_info_->compute_stream_enqueue_mu =
+      GetGpuComputeStreamEnqueueMutex(DEVICE_GPU, tf_device_id_.value());
   set_tensorflow_accelerator_device_info(accelerator_device_info_);
 
   // Whether and how the GPU device uses its own threadpool.
