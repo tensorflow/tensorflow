@@ -1728,6 +1728,59 @@ TEST_P(ShardyXLATest, ManualComputationInlineableXlaLateErasedAndRenamed) {
   EXPECT_EQ(root->to_apply()->name(), "inlineable_callee");
 }
 
+TEST_F(ShardyXLATestBase,
+       ManualComputationSharedCalleeInlineableErasedAndRenamed) {
+  const char* const hloString = R"(
+    HloModule module
+
+    xla.sdy.manual_computation_body {
+      constant.0 = f32[1] constant({0})
+      ROOT tuple.1 = () tuple()
+    }
+
+    ENTRY entry {
+      call.1 = () call(), to_apply=xla.sdy.manual_computation_body, frontend_attributes={inlineable="false"}
+      call.2 = () call(), to_apply=xla.sdy.manual_computation_body, frontend_attributes={inlineable="xla_late"}
+      ROOT tuple.2 = ((), ()) tuple(call.1, call.2)
+    })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
+  EXPECT_THAT(ShardyXLA(/*runSdyShardingPropagation=*/false).Run(module.get()),
+              IsOkAndHolds(true));
+
+  HloInstruction* call1 = FindInstruction(module.get(), "call.1");
+  HloInstruction* call2 = FindInstruction(module.get(), "call.2");
+  ASSERT_NE(call1, nullptr);
+  ASSERT_NE(call2, nullptr);
+  EXPECT_FALSE(call1->has_frontend_attributes());
+  EXPECT_FALSE(call2->has_frontend_attributes());
+  EXPECT_EQ(call1->to_apply(), call2->to_apply());
+  EXPECT_EQ(call1->to_apply()->name(), "inlineable_callee");
+}
+
+TEST_F(ShardyXLATestBase,
+       ManualComputationSharedCalleeRejectsUnexpectedInlineable) {
+  const char* const hloString = R"(
+    HloModule module
+
+    xla.sdy.manual_computation_body {
+      constant.0 = f32[1] constant({0})
+      ROOT tuple.1 = () tuple()
+    }
+
+    ENTRY entry {
+      call.1 = () call(), to_apply=xla.sdy.manual_computation_body, frontend_attributes={inlineable="false"}
+      call.2 = () call(), to_apply=xla.sdy.manual_computation_body, frontend_attributes={inlineable="true"}
+      ROOT tuple.2 = ((), ()) tuple(call.1, call.2)
+    })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
+  EXPECT_THAT(
+      ShardyXLA(/*runSdyShardingPropagation=*/false).Run(module.get()),
+      StatusIs(absl::StatusCode::kInternal,
+               HasSubstr("Unexpected inlineable attribute value: true")));
+}
+
 TEST_P(ShardyXLATest, ManualComputationCallOpWithToken) {
   const char* const hloString = R"(
     HloModule main, entry_computation_layout={(token[])->token[]}, frontend_attributes={xla.sdy.meshes={mesh = #sdy.mesh<["x"=2]>}}
