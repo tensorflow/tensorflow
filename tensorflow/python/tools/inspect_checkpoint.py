@@ -141,7 +141,8 @@ def parse_numpy_printoption(kv_str):
         v_type(v_str)
         if v_type is not bool else flags.BooleanParser().parse(v_str))
   except ValueError as e:
-    raise argparse.ArgumentTypeError(e.message)
+    raise argparse.ArgumentTypeError(
+        "'%s' is not a valid value for '%s'." % (v_str, k)) from e
   np.set_printoptions(**{k: v})
 
 

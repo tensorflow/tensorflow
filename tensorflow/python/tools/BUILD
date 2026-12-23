@@ -210,6 +210,18 @@ py_library(
     ],
 )
 
+py_test(
+    name = "inspect_checkpoint_test",
+    size = "small",
+    srcs = ["inspect_checkpoint_test.py"],
+    strict_deps = True,
+    type_checking = False,
+    deps = [
+        ":inspect_checkpoint_lib",
+        "//tensorflow/python/platform:client_testlib",
+    ],
+)
+
 py_library(
     name = "strip_unused_lib",
     srcs = ["strip_unused_lib.py"],
