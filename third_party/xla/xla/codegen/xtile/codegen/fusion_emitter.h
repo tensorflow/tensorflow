@@ -72,7 +72,7 @@ absl::StatusOr<std::vector<TensorValue>> EmitTiledComputation(
 
 // Binds sequential dims whose tile covers the full dim to 0.
 // Example: reduce over dim 0 of f32[5,3] with tile size 5 -> binds dim 0 to 0.
-absl::StatusOr<std::vector<ScopedSequentialDimBinding>>
+absl::StatusOr<std::vector<ScopedMapBinding<SequentialDimValueMap>>>
 EmitFullyTiledSequentialDimensions(
     mlir::ImplicitLocOpBuilder& b, EmitterContext& emitter_ctx,
     const ::xla::TiledHloComputation& tiled_computation);

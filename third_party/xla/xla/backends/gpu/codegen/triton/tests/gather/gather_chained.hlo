@@ -1,0 +1,35 @@
+// RUN: fusion_to_triton --xla_experimental_tiling_options=gather %s | FileCheck %s
+// RUN: triton_test_correctness --xla_experimental_tiling_options=gather %s
+
+fusion {
+  src = f32[200,64]{1,0} parameter(0)
+  idx_inner = s32[50,1]{1,0} parameter(1)
+  idx_outer = s32[16,1]{1,0} parameter(2)
+  g_inner = f32[50,64]{1,0} gather(src, idx_inner),
+    offset_dims={1}, collapsed_slice_dims={0}, start_index_map={0},
+    index_vector_dim=1, slice_sizes={1,64}
+  ROOT g_outer = f32[16,64]{1,0} gather(g_inner, idx_outer),
+    offset_dims={1}, collapsed_slice_dims={0}, start_index_map={0},
+    index_vector_dim=1, slice_sizes={1,64}
+}
+// CHECK: xtile.entry_func @triton_fn(%[[SRC:[^:]+]]: memref<200x64xf32>, %[[IDX_IN:[^:]+]]: memref<50x1xi32>, %[[IDX_OUT:[^:]+]]: memref<16x1xi32>, %[[OUT:[^:]+]]: memref<16x64xf32>
+// CHECK: %[[OUT_IDX:.*]] = xtile.extract %[[IDX_OUT]]{{.*}} -> tensor<4x1xi32>
+// CHECK: %[[IN_IDX:.*]] = xtile.gather %[[IDX_IN]]{{.*}}strides = [1, 1], batch_bounds = [4], index_batch_dims = [0]> : memref<50x1xi32> -> tensor<4x1x1xi32>
+// CHECK: %[[DATA:.*]] = xtile.gather %[[SRC]]{{.*}}strides = [1, 1], batch_bounds = [4, 1], index_batch_dims = [0, 1]> : memref<200x64xf32> -> tensor<4x1x1x32xf32>
+// CHECK: %[[RES:.*]] = tt.reshape {{.*}} -> tensor<4x32xf32>
+// CHECK: xtile.insert %[[RES]] into %[[OUT]]{{.*}} : tensor<4x32xf32> -> memref<16x64xf32>
+
+ENTRY main {
+  src = f32[200,64]{1,0} parameter(0)
+  idx_inner = s32[50,1]{1,0} parameter(1)
+  idx_outer = s32[16,1]{1,0} parameter(2)
+  ROOT triton_fusion = f32[16,64]{1,0} fusion(src, idx_inner, idx_outer),
+    kind=kCustom, calls=fusion, backend_config={
+      "fusion_backend_config":{
+        "kind":"__triton",
+        "block_level_fusion_config":{
+          "output_tiles":[{"sizes":["4","32"]}],
+          "num_warps":"4",
+          "num_ctas":"1",
+          "num_stages":"1"}}}
+}

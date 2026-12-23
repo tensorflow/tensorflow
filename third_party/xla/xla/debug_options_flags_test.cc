@@ -954,6 +954,10 @@ TEST(DebugOptions, ExperimentalTilingOptionsFlagWiring) {
   EXPECT_THAT(opts.xla_experimental_tiling_options(),
               ElementsAre(DebugOptions::EXPERIMENTAL_TILING_OPTION_NEW_CONFIG));
 
+  EXPECT_TRUE(ParseExperimentalTilingOptionsFlag("gather", opts));
+  EXPECT_THAT(opts.xla_experimental_tiling_options(),
+              ElementsAre(DebugOptions::EXPERIMENTAL_TILING_OPTION_GATHER));
+
   EXPECT_TRUE(ParseExperimentalTilingOptionsFlag("", opts));
   EXPECT_THAT(opts.xla_experimental_tiling_options(), IsEmpty());
 }

@@ -75,25 +75,33 @@ static constexpr auto kTritonDivisibilityAttr = "tt.divisibility";
 using SequentialDimValueMap =
     absl::flat_hash_map<TiledDimId, std::pair<mlir::Value, Interval>>;
 
-// Removes `dim_id` from `map` when destroyed. Mappings are scoped because the
-// mapped values, e.g. loop induction variables, do not dominate code emitted
-// outside of their loop.
-class ScopedSequentialDimBinding {
+// Maps runtime variable symbol IDs (`num_dims + rt_id`) to their scalar index
+// value and bounds while active (e.g. inside an `xtile.batch` body).
+using ScalarRTVarMap =
+    absl::flat_hash_map<int64_t, std::pair<mlir::Value, Interval>>;
+
+// Removes `key` from `map` when destroyed. Mappings are scoped because the
+// mapped values (e.g. loop induction variables or `xtile.batch` block
+// arguments) do not dominate code emitted outside of their region.
+template <typename Map>
+class ScopedMapBinding {
  public:
-  ScopedSequentialDimBinding(SequentialDimValueMap* map, TiledDimId dim_id)
-      : map_(map), dim_id_(dim_id) {}
-  ScopedSequentialDimBinding(ScopedSequentialDimBinding&& other) noexcept
-      : map_(std::exchange(other.map_, nullptr)), dim_id_(other.dim_id_) {}
-  ScopedSequentialDimBinding& operator=(ScopedSequentialDimBinding&&) = delete;
-  ~ScopedSequentialDimBinding() {
+  using Key = typename Map::key_type;
+
+  explicit ScopedMapBinding(Map* map, Key key)
+      : map_(map), key_(std::move(key)) {}
+  ScopedMapBinding(ScopedMapBinding&& other) noexcept
+      : map_(std::exchange(other.map_, nullptr)), key_(std::move(other.key_)) {}
+  ScopedMapBinding& operator=(ScopedMapBinding&&) = delete;
+  ~ScopedMapBinding() {
     if (map_ != nullptr) {
-      map_->erase(dim_id_);
+      map_->erase(key_);
     }
   }
 
  private:
-  SequentialDimValueMap* map_;
-  TiledDimId dim_id_;
+  Map* map_;
+  Key key_;
 };
 
 enum class BufferKind;
@@ -183,7 +191,7 @@ class EmitterContext {
 
   // Maps `sequential_dim_id` to `value` until the returned object is destroyed.
   // Returns an error if the dimension is already mapped.
-  absl::StatusOr<ScopedSequentialDimBinding>
+  absl::StatusOr<ScopedMapBinding<SequentialDimValueMap>>
   MapSymbolIdToSequentialDimValueScoped(TiledDimId sequential_dim_id,
                                         mlir::Value value, Interval interval) {
     if (!sequential_dim_id_to_value_
@@ -192,8 +200,21 @@ class EmitterContext {
       return absl::InternalError(absl::StrCat(
           "Sequential dimension ", sequential_dim_id, " is already bound."));
     }
-    return ScopedSequentialDimBinding(&sequential_dim_id_to_value_,
-                                      sequential_dim_id);
+    return ScopedMapBinding<SequentialDimValueMap>(&sequential_dim_id_to_value_,
+                                                   sequential_dim_id);
+  }
+
+  // Maps runtime variable symbol `rt_sym_id` (`num_dims + rt_id`) to scalar
+  // `value` and its `bounds` until the returned binding is destroyed,
+  // overriding `rt_symbol_to_tiled_hlo` in `EvaluateTilingParameters` while
+  // active. Returns an error if `rt_sym_id` is already mapped.
+  absl::StatusOr<ScopedMapBinding<ScalarRTVarMap>> BindScalarRTVarScoped(
+      int64_t rt_sym_id, mlir::Value value, Interval bounds) {
+    if (!scalar_rt_var_map_.try_emplace(rt_sym_id, value, bounds).second) {
+      return absl::InternalError(absl::StrCat("Scalar runtime variable ",
+                                              rt_sym_id, " is already bound."));
+    }
+    return ScopedMapBinding<ScalarRTVarMap>(&scalar_rt_var_map_, rt_sym_id);
   }
 
   // Evaluates tiling parameters for the given affine expressions, e.g. offsets.
@@ -206,7 +227,7 @@ class EmitterContext {
   // loop. EmitGeneric closes it by yielding `carries`; `binding` keeps the
   // induction variable bound until then.
   void SetOpenScanLoop(mlir::scf::ForOp for_op, mlir::ValueRange carries,
-                       ScopedSequentialDimBinding binding) {
+                       ScopedMapBinding<SequentialDimValueMap> binding) {
     open_scan_loop_ = for_op;
     open_scan_carries_.assign(carries.begin(), carries.end());
     open_scan_binding_.emplace(std::move(binding));
@@ -234,7 +255,8 @@ class EmitterContext {
   const TiledHloComputation& tiled_computation_;
   bool is_cpu_ = false;
   SequentialDimValueMap sequential_dim_id_to_value_;
-  std::optional<ScopedSequentialDimBinding> open_scan_binding_;
+  ScalarRTVarMap scalar_rt_var_map_;
+  std::optional<ScopedMapBinding<SequentialDimValueMap>> open_scan_binding_;
   mlir::scf::ForOp open_scan_loop_;
   llvm::SmallVector<mlir::Value> open_scan_carries_;
   const KernelBuffers& buffers_;

@@ -424,20 +424,21 @@ Value EmitClampedRTVar(mlir::ImplicitLocOpBuilder& b,
                        const Interval& bounds) {
   mlir::OpBuilder::InsertionGuard guard(b);
   b.setInsertionPointAfterValue(tensor_value);
-  Value scalar_value;
+  Value scalar_tensor = tensor_value;
   auto ranked_type = tensor_value.getType();
-  if (ranked_type.getRank() == 0) {
-    // Rank-0 tensor (scalar): extract with no indices (existing behaviour).
-    scalar_value = mlir::tensor::ExtractOp::create(b, tensor_value);
-  } else {
+  if (ranked_type.getRank() > 0) {
     // Rank-N tensor (N >= 1): the tile has been narrowed to exactly one
-    // element per dimension (e.g. group_sizes[g] with tile_G=1, or
-    // group_sizes[b, g] with tile_B=1 and tile_G=1).
-    // Extract element [0, 0, ..., 0].
-    Value zero = CreateConst(b, b.getIndexType(), 0);
-    llvm::SmallVector<mlir::Value> indices(ranked_type.getRank(), zero);
-    scalar_value = mlir::tensor::ExtractOp::create(b, tensor_value, indices);
+    // element per dimension (e.g. scalar gather `s32[1]`, `group_sizes[g]`
+    // with tile_G=1, or `group_sizes[b, g]` with tile_B=1 and tile_G=1).
+    // VerifyLegalXTileOpsPass only permits rank-0 `tensor.extract`, so reshape
+    // to rank 0 first (matching `ExtractGroupSizeScalar`).
+    CHECK_EQ(ranked_type.getNumElements(), 1);
+    auto scalar_type =
+        mlir::RankedTensorType::get({}, ranked_type.getElementType());
+    scalar_tensor =
+        mlir::stablehlo::ReshapeOp::create(b, scalar_type, tensor_value);
   }
+  Value scalar_value = mlir::tensor::ExtractOp::create(b, scalar_tensor);
   Value clamped_index =
       EmitClampedIndex(b, scalar_value, bounds.lower, bounds.upper);
   return Cast(b, clamped_index, b.getIndexType());
@@ -527,11 +528,21 @@ absl::StatusOr<SmallVector<Value>> EmitterContext::EvaluateTilingParameters(
     const auto& rt_symbol_to_tiled_hlo =
         tiled_computation_.rt_symbol_to_tiled_hlo();
     for (const int64_t symbol_id : symbol_ids) {
-      auto it = rt_symbol_to_tiled_hlo.find(symbol_id);
-      TF_RET_CHECK(it != rt_symbol_to_tiled_hlo.end());
-      const auto& [tiled_hlo, bounds] = it->second;
-      TensorValue tensor_value = TiledHloToTensorValue(*tiled_hlo);
-      symbol_values.push_back(EmitClampedRTVar(b_, tensor_value, bounds));
+      Interval bounds;
+      if (auto scalar_it = scalar_rt_var_map_.find(symbol_id);
+          scalar_it != scalar_rt_var_map_.end()) {
+        auto [scalar_value, scalar_bounds] = scalar_it->second;
+        bounds = scalar_bounds;
+        symbol_values.push_back(
+            EmitClampedIndex(b_, scalar_value, bounds.lower, bounds.upper));
+      } else {
+        auto it = rt_symbol_to_tiled_hlo.find(symbol_id);
+        TF_RET_CHECK(it != rt_symbol_to_tiled_hlo.end());
+        const auto& [tiled_hlo, rt_bounds] = it->second;
+        bounds = rt_bounds;
+        TensorValue tensor_value = TiledHloToTensorValue(*tiled_hlo);
+        symbol_values.push_back(EmitClampedRTVar(b_, tensor_value, bounds));
+      }
       symbol_replacements[symbol_id] =
           CreateSymbolExpr(symbol_count++, dim_values.size(), mlir_context);
       symbol_variables.push_back(

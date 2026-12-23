@@ -727,7 +727,7 @@ absl::StatusOr<TensorValue> EmitDot(EmitterContext& emitter_ctx,
         tiled_dot.tile().tiling_space().GetDimensionInfo(
             *tiled_dot.hlo(), sequential_dim_ids.front());
     ABSL_ASSIGN_OR_RETURN(
-        ScopedSequentialDimBinding iv_binding,
+        ScopedMapBinding<SequentialDimValueMap> iv_binding,
         emitter_ctx.MapSymbolIdToSequentialDimValueScoped(
             dim_info.id, iv, Interval{0, loop_iteration_count.front() - 1}));
 
@@ -825,7 +825,7 @@ absl::StatusOr<TensorValue> EmitScaledDot(
         tiled_scaled_dot.tile().tiling_space().GetDimensionInfo(
             *tiled_scaled_dot.hlo(), sequential_dim_ids.front());
     ABSL_ASSIGN_OR_RETURN(
-        ScopedSequentialDimBinding iv_binding,
+        ScopedMapBinding<SequentialDimValueMap> iv_binding,
         emitter_ctx.MapSymbolIdToSequentialDimValueScoped(
             dim_info.id, iv, Interval{0, loop_iteration_counts.front() - 1}));
 
@@ -1296,7 +1296,7 @@ absl::StatusOr<TensorValue> EmitRaggedDotNonContracting(
 
     // Register G sequential dim so EvaluateTilingParameters can resolve
     // RTVar offsets that depend on the G loop IV.
-    ABSL_ASSIGN_OR_RETURN(ScopedSequentialDimBinding g_iv_binding,
+    ABSL_ASSIGN_OR_RETURN(ScopedMapBinding<SequentialDimValueMap> g_iv_binding,
                      emitter_ctx.MapSymbolIdToSequentialDimValueScoped(
                          g_dim_info.id, g_iv, Interval{0, G - 1}));
 
@@ -1345,7 +1345,7 @@ absl::StatusOr<TensorValue> EmitRaggedDotNonContracting(
             mlir::cast<TensorValue>(k_for_op.getRegionIterArgs()[0]);
 
         // Register K sequential dim IV.
-        ABSL_ASSIGN_OR_RETURN(ScopedSequentialDimBinding k_iv_binding,
+        ABSL_ASSIGN_OR_RETURN(ScopedMapBinding<SequentialDimValueMap> k_iv_binding,
                          emitter_ctx.MapSymbolIdToSequentialDimValueScoped(
                              k_dim_info.id, k_iv, Interval{0, K_tiles - 1}));
 
@@ -1591,7 +1591,7 @@ absl::StatusOr<TensorValue> EmitRaggedDotContracting(
           (G_nc_iv > 0) ? (M_total + G_nc_iv - 1) / G_nc_iv : M_total;
       const int64_t m_loop_max_nc_iv = (q_max_nc_iv + BLOCK_M - 1) / BLOCK_M;
       ABSL_ASSIGN_OR_RETURN(
-          ScopedSequentialDimBinding m_iv_binding,
+          ScopedMapBinding<SequentialDimValueMap> m_iv_binding,
           emitter_ctx.MapSymbolIdToSequentialDimValueScoped(
               m_dim_info.id, m_iv,
               Interval{0, m_loop_max_nc_iv > 0 ? m_loop_max_nc_iv - 1 : 0}));
@@ -1774,7 +1774,7 @@ absl::StatusOr<TensorValue> EmitRaggedDotBatch(
     Value k_iv = k_for.getInductionVar();
     Value k_iv_i32 = Cast(b, k_iv, b.getI32Type());
 
-    ABSL_ASSIGN_OR_RETURN(ScopedSequentialDimBinding k_iv_binding,
+    ABSL_ASSIGN_OR_RETURN(ScopedMapBinding<SequentialDimValueMap> k_iv_binding,
                      emitter_ctx.MapSymbolIdToSequentialDimValueScoped(
                          k_dim_info.id, k_iv, Interval{0, K_tiles - 1}));
 
@@ -2408,7 +2408,7 @@ absl::StatusOr<std::vector<TensorValue>> EmitScan(
       Value max_tile = MakeIndex(b, loop_count - 1);
       tile_idx = arith::SubIOp::create(b, max_tile, iv);
     }
-    ABSL_ASSIGN_OR_RETURN(ScopedSequentialDimBinding iv_binding,
+    ABSL_ASSIGN_OR_RETURN(ScopedMapBinding<SequentialDimValueMap> iv_binding,
                      emitter_ctx.MapSymbolIdToSequentialDimValueScoped(
                          dim_info.id, tile_idx, Interval{0, loop_count - 1}));
 
@@ -2652,7 +2652,7 @@ absl::StatusOr<EmittedResults> EmitReduceWithRegion(
         auto body = [&]() -> absl::StatusOr<mlir::scf::ValueVector> {
           mlir::ImplicitLocOpBuilder nested_b(loc, loop_builder);
 
-          std::vector<ScopedSequentialDimBinding> iv_bindings;
+          std::vector<ScopedMapBinding<SequentialDimValueMap>> iv_bindings;
           iv_bindings.reserve(sequential_dim_ids.size());
           for (int i = 0; i < sequential_dim_ids.size(); ++i) {
             // Fully tiled dimensions were already bound to 0 by
@@ -2664,7 +2664,7 @@ absl::StatusOr<EmittedResults> EmitReduceWithRegion(
             const TilingSpace::DimensionInfo& dim_info =
                 tiled_hlo.tile().tiling_space().GetDimensionInfo(
                     *tiled_hlo.hlo(), sequential_dim_ids[i]);
-            ABSL_ASSIGN_OR_RETURN(ScopedSequentialDimBinding iv_binding,
+            ABSL_ASSIGN_OR_RETURN(ScopedMapBinding<SequentialDimValueMap> iv_binding,
                              emitter_ctx.MapSymbolIdToSequentialDimValueScoped(
                                  dim_info.id, ivs[i],
                                  Interval{0, loop_iteration_counts[i] - 1}));
@@ -2720,6 +2720,178 @@ absl::StatusOr<EmittedResults> EmitReduce(
              : EmitReduceWithRegion(emitter_ctx, tiled_hlo);
 }
 
+// Emits a tiled gather by reading the operand directly for unbatched (scalar)
+// indices or nesting `xtile.batch` over the index-tensor batch dimensions,
+// emitting the producer region inside the innermost body, and restoring the
+// gather output shape and dimension order.
+absl::StatusOr<TensorValue> EmitGather(
+    EmitterContext& emitter_ctx, const TiledHloInstruction& tiled_gather) {
+  const auto* gather = xla::Cast<HloGatherInstruction>(tiled_gather.hlo());
+  if (!IsExperimentalTilingOptionEnabled(
+          *gather, DebugOptions::EXPERIMENTAL_TILING_OPTION_GATHER)) {
+    return absl::UnimplementedError(
+        "Gather codegen requires xla_experimental_tiling_options=gather.");
+  }
+  auto& b = emitter_ctx.b();
+  const GatherDimensionNumbers& dnums = gather->gather_dimension_numbers();
+  const OpTile& src_tile = tiled_gather.operand(0)->tile();
+  const OpTile& idx_tile = tiled_gather.operand(1)->tile();
+  const TilingSpace& space = tiled_gather.tile().tiling_space();
+
+  const TilingSpace::RTVarInfo* rt_info = nullptr;
+  for (const TilingSpace::RTVarInfo* candidate :
+       space.GetRTVarInfos(*gather, /*operand_id=*/1)) {
+    if (rt_info != nullptr) {
+      return absl::UnimplementedError(
+          absl::StrCat("Multi-index gather codegen is not supported for ",
+                       gather->ToString()));
+    }
+    rt_info = candidate;
+  }
+  TF_RET_CHECK(rt_info != nullptr)
+      << "Missing RTVarInfo for gather " << gather->ToString();
+
+  ABSL_ASSIGN_OR_RETURN(SmallVector<int64_t> indices_sizes,
+                   idx_tile.GetStaticTileSizes());
+  SmallVector<int64_t> batch_dims;
+  batch_dims.reserve(indices_sizes.size());
+  for (int64_t d = 0; d < static_cast<int64_t>(indices_sizes.size()); ++d) {
+    if (rt_info->index_vector_slice.has_value() &&
+        d == rt_info->index_vector_slice->dim) {
+      if (indices_sizes[d] != 1) {
+        return absl::UnimplementedError(
+            absl::StrCat("Multi-index gather codegen is not supported for ",
+                         gather->ToString()));
+      }
+      continue;
+    }
+    batch_dims.push_back(indices_sizes[d]);
+  }
+  SmallVector<int64_t> padded_batch_dims = GetPaddedTileSizes(batch_dims);
+  const int64_t num_batch = batch_dims.size();
+
+  ABSL_ASSIGN_OR_RETURN(SmallVector<int64_t> src_logical_shape,
+                   src_tile.GetStaticTileSizes());
+  SmallVector<int64_t> src_padded_shape = GetPaddedTileSizes(src_logical_shape);
+  ABSL_ASSIGN_OR_RETURN(
+      Type src_elem_type,
+      PrimitiveTypeToMlirType(
+          b, tiled_gather.operand(0)->hlo()->shape().element_type()));
+  auto src_type = mlir::RankedTensorType::get(src_padded_shape, src_elem_type);
+
+  TensorValue src;
+  if (tiled_gather.hlo_regions().empty()) {
+    TF_RET_CHECK(num_batch == 0);
+    src = emitter_ctx.TiledHloToTensorValue(*tiled_gather.operand(0));
+    TF_RET_CHECK(src.getType() == src_type);
+  } else {
+    TF_RET_CHECK(num_batch > 0);
+    TF_RET_CHECK(tiled_gather.hlo_regions().size() == 1);
+    TensorValue idx_tensor =
+        emitter_ctx.TiledHloToTensorValue(*tiled_gather.operand(1));
+    Type idx_elem_type = idx_tensor.getType().getElementType();
+    if (idx_tensor.getType().getShape() !=
+        ArrayRef<int64_t>(padded_batch_dims)) {
+      idx_tensor = ReshapeTo(b, idx_tensor, padded_batch_dims);
+    }
+
+    SmallVector<xtile::BatchOp> batch_ops;
+    batch_ops.reserve(num_batch);
+    Value cur_idx = idx_tensor;
+    for (int64_t d = 0; d < num_batch; ++d) {
+      SmallVector<int64_t> res_shape(padded_batch_dims.begin() + d,
+                                     padded_batch_dims.end());
+      llvm::append_range(res_shape, src_padded_shape);
+      auto res_type = mlir::RankedTensorType::get(res_shape, src_elem_type);
+      auto batch_op =
+          xtile::BatchOp::create(b, mlir::TypeRange{res_type},
+                                 mlir::ValueRange{cur_idx}, batch_dims[d]);
+      Type arg_type =
+          d + 1 == num_batch
+              ? idx_elem_type
+              : mlir::RankedTensorType::get(
+                    ArrayRef<int64_t>(padded_batch_dims).drop_front(d + 1),
+                    idx_elem_type);
+      mlir::Block* body =
+          b.createBlock(&batch_op.getBody(), {}, {b.getIndexType(), arg_type},
+                        {b.getLoc(), b.getLoc()});
+      b.setInsertionPointToStart(body);
+      cur_idx = body->getArgument(1);
+      batch_ops.push_back(batch_op);
+    }
+
+    {
+      ABSL_ASSIGN_OR_RETURN(
+          ScopedMapBinding<ScalarRTVarMap> rt_binding,
+          emitter_ctx.BindScalarRTVarScoped(
+              rt_info->id + space.num_dimensions(), cur_idx, rt_info->bounds));
+      ABSL_ASSIGN_OR_RETURN(
+          std::vector<TensorValue> region_results,
+          EmitTiledComputation(emitter_ctx, tiled_gather.hlo_regions().front(),
+                               {tiled_gather.operand(0)}));
+      TF_RET_CHECK(region_results.size() == 1);
+      src = region_results.front();
+      TF_RET_CHECK(src.getType() == src_type);
+    }
+    for (xtile::BatchOp batch_op : llvm::reverse(batch_ops)) {
+      xtile::YieldOp::create(b, mlir::ValueRange{src});
+      b.setInsertionPointAfter(batch_op);
+      src = mlir::cast<TensorValue>(batch_op.getResult(0));
+    }
+  }
+
+  // `src` has shape `[padded_batch_dims..., src_padded_shape...]`. Drop
+  // `collapsed_slice_dims` (all size 1) and permute batch and offset dims into
+  // the gather output order.
+  llvm::ArrayRef<int64_t> src_shape = src.getType().getShape();
+  SmallVector<int64_t> uncollapsed_shape(src_shape.begin(),
+                                         src_shape.begin() + num_batch);
+  int64_t collapsed_idx = 0;
+  for (int64_t op_dim = 0; op_dim < src_tile.num_dim_tiles(); ++op_dim) {
+    if (collapsed_idx < dnums.collapsed_slice_dims_size() &&
+        dnums.collapsed_slice_dims(collapsed_idx) == op_dim) {
+      TF_RET_CHECK(src_shape[num_batch + op_dim] == 1);
+      ++collapsed_idx;
+      continue;
+    }
+    uncollapsed_shape.push_back(src_shape[num_batch + op_dim]);
+  }
+
+  TensorValue cur = src;
+  if (src_shape != ArrayRef<int64_t>(uncollapsed_shape)) {
+    cur = ReshapeTo(b, cur, uncollapsed_shape);
+  }
+
+  const int64_t out_rank = gather->shape().dimensions().size();
+  TF_RET_CHECK(static_cast<int64_t>(uncollapsed_shape.size()) == out_rank);
+  SmallVector<int64_t> perm;
+  perm.reserve(out_rank);
+  SmallVector<int64_t> out_shape;
+  out_shape.reserve(out_rank);
+  int64_t next_batch = 0;
+  int64_t next_offset = 0;
+  bool is_identity = true;
+  for (int64_t out_dim = 0; out_dim < out_rank; ++out_dim) {
+    int64_t src_dim = 0;
+    if (next_offset < dnums.offset_dims_size() &&
+        dnums.offset_dims(next_offset) == out_dim) {
+      src_dim = num_batch + next_offset++;
+    } else {
+      TF_RET_CHECK(next_batch < num_batch);
+      src_dim = next_batch++;
+    }
+    if (src_dim != out_dim) {
+      is_identity = false;
+    }
+    perm.push_back(src_dim);
+    out_shape.push_back(uncollapsed_shape[src_dim]);
+  }
+  if (!is_identity) {
+    cur = EmitTranspose(b, out_shape, perm, cur);
+  }
+  return cur;
+}
+
 absl::StatusOr<std::variant<TensorValue, EmittedResults>>
 EmitTiledHloInstructionImpl(EmitterContext& emitter_ctx,
                             const TiledHloInstruction& tiled_hlo) {
@@ -2762,6 +2934,9 @@ EmitTiledHloInstructionImpl(EmitterContext& emitter_ctx,
   }
   if (hlo->opcode() == HloOpcode::kReduce) {
     return EmitReduce(emitter_ctx, tiled_hlo);
+  }
+  if (hlo->opcode() == HloOpcode::kGather) {
+    return EmitGather(emitter_ctx, tiled_hlo);
   }
   if (hlo->opcode() == HloOpcode::kRaggedDot) {
     return EmitRaggedDot(emitter_ctx, tiled_hlo);
@@ -3068,11 +3243,11 @@ absl::StatusOr<std::vector<TensorValue>> EmitTiledComputation(
 // To emit p we have to have a value for the symbol dimension.
 // Thus we emit sequential dimensions at the start as we know they will be
 // trivially 0. The returned bindings must outlive the emission of the fusion.
-absl::StatusOr<std::vector<ScopedSequentialDimBinding>>
+absl::StatusOr<std::vector<ScopedMapBinding<SequentialDimValueMap>>>
 EmitFullyTiledSequentialDimensions(
     ImplicitLocOpBuilder& b, EmitterContext& emitter_ctx,
     const TiledHloComputation& tiled_computation) {
-  std::vector<ScopedSequentialDimBinding> bindings;
+  std::vector<ScopedMapBinding<SequentialDimValueMap>> bindings;
   const auto& tiling_space = tiled_computation.tiling_space();
   for (const auto& [dim_id, dim_info] :
        llvm::enumerate(tiling_space.dimensions())) {
@@ -3092,7 +3267,7 @@ EmitFullyTiledSequentialDimensions(
               << *dim_info.tile_size << " for hlo " << dim_info.hlo->name()
               << " to a new value 0";
       ABSL_ASSIGN_OR_RETURN(
-          ScopedSequentialDimBinding binding,
+          ScopedMapBinding<SequentialDimValueMap> binding,
           emitter_ctx.MapSymbolIdToSequentialDimValueScoped(
               TiledDimId(dim_id), MakeIndex(b, 0), Interval{0, 0}));
       bindings.push_back(std::move(binding));
@@ -3375,7 +3550,8 @@ absl::Status EmitTile(
       emitter_ctx.tiled_computation();
   VLOG(2) << "EmitTiledComputation: " << tiled_computation.ToString();
   ABSL_ASSIGN_OR_RETURN(
-      std::vector<ScopedSequentialDimBinding> fully_tiled_dim_bindings,
+      std::vector<ScopedMapBinding<SequentialDimValueMap>>
+          fully_tiled_dim_bindings,
       EmitFullyTiledSequentialDimensions(b, emitter_ctx, tiled_computation));
   // Emit tiled scans first to open their loop and bind its induction variable,
   // which epilogue instructions tiled along the scan dimension (e.g. an iota)
