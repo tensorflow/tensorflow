@@ -37,16 +37,16 @@ TfLiteStatus NumElements(const TensorT& tensor, uint64_t* num_elements);
 // Nudges min and max so that floating point 0 falls exactly on a quantized
 // value, returning the nudges scale and zero_point.
 void GetAsymmetricQuantizationParams(
-    float min, float max, const int quant_min, const int quant_max,
+    float min, float max, int quant_min, int quant_max,
     QuantizationParametersT* quantization_params);
 
 // Populates the single total max and min values for a tensor.
-void FillSingleMinMax(const float* const input, const uint64_t input_size,
+void FillSingleMinMax(const float* input, uint64_t input_size,
                       QuantizationParametersT* quantization_params);
 
 // LINT.IfChange(fill_per_channel_min_max)
 // Populates the max and min values for per channel quantization.
-TfLiteStatus FillPerChannelMinMax(const float* const input,
+TfLiteStatus FillPerChannelMinMax(const float* input,
                                   const std::vector<int>& dimension,
                                   int32_t channel_dim_index,
                                   QuantizationParametersT* quantization_params,
@@ -73,7 +73,7 @@ void SymmetricPerBlockQuantizeValues(
 // - output_value is the output data, the size of which equals the number of
 //   inputs.
 TfLiteStatus SymmetricPerChannelQuantization(TensorT* tensor,
-                                             const float* const input,
+                                             const float* input,
                                              int32_t channel_dim_index,
                                              std::vector<float>* output_scales,
                                              std::vector<int8_t>* output_value,
@@ -82,7 +82,7 @@ TfLiteStatus SymmetricPerChannelQuantization(TensorT* tensor,
 
 // LINT.IfChange(symmetric_per_channel_quantize_values)
 // Quantize the values given an array of scales.
-void SymmetricPerChannelQuantizeValues(const float* const input,
+void SymmetricPerChannelQuantizeValues(const float* input,
                                        const std::vector<float>& scales_inv,
                                        const std::vector<int32_t>& dimension,
                                        int32_t channel_dim_index,
@@ -120,9 +120,8 @@ TfLiteStatus GetSymmetricScalesFromMaxMin(QuantizationParametersT* quant_params,
 // Adjusts scale of weights if incompatible with bias scale and likely to
 // cause overflow.
 TfLiteStatus AdjustWeightsForBiasScale(QuantizationParametersT* quant_params,
-                                       const float* bias_data,
-                                       const size_t bias_size,
-                                       const float input_scale,
+                                       const float* bias_data, size_t bias_size,
+                                       float input_scale,
                                        ErrorReporter* error_reporter);
 
 // LINT.IfChange(symmetric_quantize_tensor_per_channel)

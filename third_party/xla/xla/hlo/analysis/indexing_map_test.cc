@@ -2055,5 +2055,139 @@ TEST_F(IndexingMapTest, ComputeResultRanges) {
               ElementsAre(Interval{0, 16}, Interval{0, 63}));
 }
 
+TEST_F(IndexingMapTest, RescaleSymbols_SkipsRTVars) {
+  SymbolicExpr d0 = CreateDimExpr(0, &mlir_context_);
+  SymbolicExpr s0 = CreateSymbolExpr(0, /*num_dims=*/1, &mlir_context_);
+  SymbolicExpr rt0 = CreateSymbolExpr(1, /*num_dims=*/1, &mlir_context_);
+  IndexingMap map(SymbolicMap::Get(&mlir_context_, 1, 2, {d0 + s0 + rt0}),
+                  {IndexingMap::Variable{0, 7}}, {IndexingMap::Variable{0, 8}},
+                  {IndexingMap::Variable{0, 8}},
+                  {{s0 % 4, Interval{0, 0}}, {rt0 % 4, Interval{0, 0}}});
+  EXPECT_TRUE(map.RescaleSymbols());
+  // TODO(majnemer): Clarify whether RTVars should also be rescaled (updating
+  // any bound runtime operand) or rename `RescaleSymbols` to
+  // `RescaleRangeVars`.
+  EXPECT_THAT(map, MatchIndexingMap(R"(
+    (d0)[s0]{rt0} -> (d0 + s0 * 4 + rt0),
+    domain:
+    d0 in [0, 7],
+    s0 in [0, 2],
+    rt0 in [0, 8],
+    rt0 mod 4 in [0, 0]
+  )"));
+}
+
+TEST_F(IndexingMapTest, RescaleSymbols_MultipleRangeVars) {
+  IndexingMap map = Parse(R"(
+    (d0)[s0, s1] -> (d0 + s0 + s1),
+    domain:
+    d0 in [0, 7],
+    s0 in [0, 8],
+    s1 in [1, 13],
+    s0 mod 4 in [0, 0],
+    s1 mod 3 in [1, 1],
+    s0 + s1 in [0, 20]
+  )");
+  EXPECT_TRUE(map.RescaleSymbols());
+  EXPECT_THAT(map, MatchIndexingMap(R"(
+    (d0)[s0, s1] -> (d0 + s0 * 4 + s1 * 3 + 1),
+    domain:
+    d0 in [0, 7],
+    s0 in [0, 2],
+    s1 in [0, 4],
+    s0 * 4 + s1 * 3 + 1 in [0, 20]
+  )"));
+}
+
+TEST_F(IndexingMapTest, RangeEvaluatorClearCache) {
+  IndexingMap map = Parse(R"(
+    (d0) -> (d0),
+    domain:
+    d0 in [0, 9]
+  )");
+  SymbolicExpr d0 = CreateDimExpr(0, &mlir_context_);
+  SymbolicExpr expr = d0 * 2;
+  RangeEvaluator evaluator(map, &mlir_context_);
+  EXPECT_EQ(evaluator.ComputeExpressionRange(expr), (Interval{0, 18}));
+
+  map.AddConstraint(d0, Interval{0, 4});
+  evaluator.ClearCache();
+  EXPECT_EQ(evaluator.ComputeExpressionRange(expr), (Interval{0, 8}));
+
+  map.AddConstraint(expr, Interval{2, 6});
+  evaluator.ClearCache();
+  EXPECT_EQ(evaluator.ComputeExpressionRange(expr), (Interval{2, 6}));
+}
+
+TEST_F(IndexingMapTest, SimplifyInvalidatesCachesAfterBoundUpdates) {
+  IndexingMap indexing_map = Parse(R"(
+    (d0) -> (d0),
+    domain:
+    d0 in [0, 100],
+    d0 * 2 in [0, 20],
+    d0 mod 16 in [0, 3],
+    (d0 + 1) mod 8 in [0, 2]
+  )");
+  EXPECT_TRUE(indexing_map.Simplify());
+  EXPECT_THAT(indexing_map, MatchIndexingMap(R"(
+    (d0) -> (d0),
+    domain:
+    d0 in [0, 1]
+  )"));
+}
+
+TEST_F(IndexingMapTest, MemoizesSharedDagSimplification) {
+  SymbolicExpr d0 = CreateDimExpr(0, &mlir_context_);
+  SymbolicExpr s0 = CreateSymbolExpr(0, /*num_dims=*/1, &mlir_context_);
+  // Two distinct moduli per level keep both diamond branches intact through
+  // `Canonicalize`, exercising `GetUsedParameters`, `RangeEvaluator`, and
+  // `SymbolicExprSimplifier` DAG memoization without unfolding 2^50 paths.
+  SymbolicExpr dag = d0 + s0;
+  for (int i = 0; i < 50; ++i) {
+    dag = (dag % (100 + i)) + (dag % (200 + i));
+  }
+  UsedParameters used = GetUsedParameters({dag}, /*num_dims=*/1);
+  EXPECT_THAT(used.dimension_ids, ElementsAre(0));
+  EXPECT_THAT(used.symbol_ids, ElementsAre(0));
+
+  IndexingMap dag_map = IndexingMap::FromTensorSizes(
+      SymbolicMap::Get(&mlir_context_, 1, 1, {dag, dag % 4096}),
+      /*dim_upper_bounds=*/{1000}, /*symbol_upper_bounds=*/{1000});
+  EXPECT_EQ(dag_map.GetRangeEvaluator().ComputeExpressionRange(dag),
+            (Interval{0, 396}));
+  EXPECT_TRUE(dag_map.Simplify());
+  EXPECT_EQ(dag_map.GetSymbolicMap().GetResult(0), dag);
+  EXPECT_EQ(dag_map.GetSymbolicMap().GetResult(1), dag);
+}
+
+TEST_F(IndexingMapTest, IsSymbolConstrained) {
+  SymbolicExpr d0 = CreateDimExpr(0, &mlir_context_);
+  SymbolicExpr s0 = CreateSymbolExpr(0, /*num_dims=*/1, &mlir_context_);
+  SymbolicExpr s1 = CreateSymbolExpr(1, /*num_dims=*/1, &mlir_context_);
+  SymbolicExpr dag = d0 + s0;
+  for (int i = 0; i < 50; ++i) {
+    dag = (dag % (100 + i)) + (dag % (200 + i));
+  }
+
+  IndexingMap map = IndexingMap::FromTensorSizes(
+      SymbolicMap::Get(&mlir_context_, 1, 2, {d0, s0, s1}),
+      /*dim_upper_bounds=*/{1000}, /*symbol_upper_bounds=*/{1000, 1000});
+  // A constraint mentioning only `d0` must not match `s0`.
+  map.AddConstraint(d0 % 2, Interval{0, 0});
+  EXPECT_FALSE(map.IsSymbolConstrained(0));
+  EXPECT_FALSE(map.IsSymbolConstrained(1));
+
+  // Exercises DAG memoization for present (`s0`) and absent (`s1`) symbols
+  // without unfolding 2^50 paths.
+  map.AddConstraint(dag, Interval{0, 100});
+  EXPECT_TRUE(map.IsSymbolConstrained(0));
+  EXPECT_FALSE(map.IsSymbolConstrained(1));
+
+  // Sharing `visited` across constraints must still find `s1` in a later
+  // constraint that reuses `dag`.
+  map.AddConstraint(dag + s1, Interval{0, 200});
+  EXPECT_TRUE(map.IsSymbolConstrained(1));
+}
+
 }  // namespace
 }  // namespace xla

@@ -28,6 +28,7 @@ limitations under the License.
 #include "absl/base/attributes.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/Hashing.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SmallVector.h"
@@ -63,6 +64,8 @@ std::ostream& operator<<(std::ostream& out, VariableKind var_type);
 class IndexingMap;
 
 // Evaluates lower and upper bounds for expressions given the domain.
+// Caches computed subexpression ranges, so the underlying IndexingMap must not
+// be mutated while this evaluator is live unless `ClearCache()` is called.
 // Not thread safe. Lifetime is tied to the owning IndexingMap's lifetime.
 class RangeEvaluator {
  public:
@@ -78,10 +81,15 @@ class RangeEvaluator {
   // Return MLIR context.
   mlir::MLIRContext* GetMLIRContext() const { return mlir_context_; }
 
+  // Invalidates cached subexpression ranges after the underlying map's domain
+  // or constraints mutate.
+  void ClearCache() { cache_.clear(); }
+
  private:
   mlir::MLIRContext* mlir_context_;
   const IndexingMap& indexing_map_;
   bool use_constraints_;
+  llvm::SmallDenseMap<SymbolicExpr, Interval, 16> cache_;
 };
 
 // Contains an symbolic map with N dimension expressions and M + K symbols:
@@ -218,7 +226,7 @@ class IndexingMap {
   // ranges.
   void AddConstraint(SymbolicExpr expr, Interval range);
   void ClearConstraints() { constraints_.clear(); }
-  void EraseConstraint(SymbolicExpr expr);
+  void EraseConstraints(absl::Span<const SymbolicExpr> to_remove);
 
   // Evaluates the constraints at a given point and returns `true` if all
   // constraints are satisfied.
@@ -258,8 +266,9 @@ class IndexingMap {
   // that were removed. If none of the symbols were removed, returns {}.
   llvm::SmallBitVector RemoveUnusedVars();
 
-  // Rescales all symbols that are sufficiently constrained through `s? mod x =
-  // [N, N]` constraints. Returns true if a rescale took place, otherwise false.
+  // Rescales all range variable symbols that are sufficiently constrained
+  // through `s? mod x = [N, N]` constraints. Runtime variables are left
+  // unchanged. Returns true if a rescale took place, otherwise false.
   bool RescaleSymbols();
 
   // Does `symbol` correspond to a range var?
