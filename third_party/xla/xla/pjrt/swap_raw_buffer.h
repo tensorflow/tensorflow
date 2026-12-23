@@ -160,16 +160,18 @@ class SwapRawBuffer : public CommonPjRtRawBufferImpl {
 
   void ScheduleCopyTo(
       PjRtDeviceEventRefVector transfer_dependency_events,
-      PjRtRawBufferRef dst_raw_buffer,
+      PjRtDeviceEventRefVector control_deps, PjRtRawBufferRef dst_raw_buffer,
       PjRtDeviceEventPromiseRef definition_event_promise,
       PjRtDeviceEventPromiseRef src_usage_event_promise,
       absl::AnyInvocable<void(absl::Status) &&> allocation_event) override;
 
   // Schedules a direct chunked copy from `src_raw_buffer` into `this` swap
-  // buffer without allocating a contiguous host bounce buffer.
+  // buffer without allocating a contiguous host bounce buffer. Errors in
+  // `transfer_dependency_events` fail the copy; errors in `control_deps` are
+  // ignored.
   void ScheduleCopyFrom(
       PjRtDeviceEventRefVector transfer_dependency_events,
-      PjRtRawBufferRef src_raw_buffer,
+      PjRtDeviceEventRefVector control_deps, PjRtRawBufferRef src_raw_buffer,
       PjRtDeviceEventPromiseRef definition_event_promise,
       PjRtDeviceEventPromiseRef src_usage_event_promise,
       absl::AnyInvocable<void(absl::Status) &&> allocation_event);

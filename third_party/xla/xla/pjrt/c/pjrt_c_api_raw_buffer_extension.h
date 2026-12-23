@@ -81,13 +81,16 @@ typedef struct PJRT_RawBuffer_FunctionTable {
                                        int64_t offset, int64_t slice_size,
                                        PJRT_RawBuffer** sliced_buffer);
   // Blocks on a list of dependencies and then copies directly into
-  // dst_raw_buffer. Must set definition_event_promise,
-  // when dst_raw_buffer is ready, allocation_event before using dst_raw_buffer
-  // and src_usage_event_promise when done using this buffer.
-  // transfer_dependency_events can be nullptr in which case the copy runs
-  // inline (no deps).
+  // dst_raw_buffer. Errors in `transfer_dependency_events` fail the copy;
+  // `control_deps` are waited on for ordering only and their errors are
+  // ignored. Must set definition_event_promise when dst_raw_buffer is ready,
+  // allocation_event before using dst_raw_buffer, and src_usage_event_promise
+  // when done using this buffer. Either `transfer_dependency_events` or
+  // `control_deps` may be nullptr (treated as empty), and non-null vectors are
+  // moved from; when both are nullptr, the copy runs inline (no deps).
   void (*schedule_copy_to)(PJRT_RawBuffer* src_buffer,
                            PJRT_DeviceEventVector* transfer_dependency_events,
+                           PJRT_DeviceEventVector* control_deps,
                            PJRT_RawBuffer* dst_buffer,
                            PJRT_DeviceEventPromise* definition_event_promise,
                            PJRT_DeviceEventPromise* src_usage_event_promise,

@@ -143,7 +143,7 @@ class PjRtRawBufferInterface : public PJRT_RawBuffer {
 
   void ScheduleCopyTo(
       PjRtDeviceEventRefVector transfer_dependency_events,
-      PjRtRawBufferRef dst_raw_buffer,
+      PjRtDeviceEventRefVector control_deps, PjRtRawBufferRef dst_raw_buffer,
       PjRtDeviceEventPromiseRef definition_event_promise,
       PjRtDeviceEventPromiseRef src_usage_event_promise,
       absl::AnyInvocable<void(absl::Status) &&> allocation_event);
@@ -156,6 +156,7 @@ class PjRtRawBufferInterface : public PJRT_RawBuffer {
       absl::AnyInvocable<void(absl::Status) &&> allocation_event);
 
   void ScheduleUpdateSlice(PjRtDeviceEventRefVector transfer_dependency_events,
+                           PjRtDeviceEventRefVector control_deps,
                            const StridedGather& gather,
                            PjRtRawBufferRef src_raw_buffer,
                            PjRtDeviceEventPromiseRef definition_event_promise,
@@ -276,12 +277,14 @@ class PjRtRawBuffer : public PjRtRawBufferInterface,
       absl::AnyInvocable<void(absl::Status) &&> allocation_event) = 0;
 
   // Blocks on a list of dependencies and then copies directly into
-  // dst_raw_buffer. Must set definition_event_promise,
-  // when dst_raw_buffer is ready, allocation_event before using dst_raw_buffer
-  // and src_usage_event_promise when done using this buffer.
+  // dst_raw_buffer. Errors in `transfer_dependency_events` fail the copy;
+  // `control_deps` are waited on for ordering only and their errors are
+  // ignored. Must set definition_event_promise when dst_raw_buffer is ready,
+  // allocation_event before using dst_raw_buffer, and src_usage_event_promise
+  // when done using this buffer.
   virtual void ScheduleCopyTo(
       PjRtDeviceEventRefVector transfer_dependency_events,
-      PjRtRawBufferRef dst_raw_buffer,
+      PjRtDeviceEventRefVector control_deps, PjRtRawBufferRef dst_raw_buffer,
       PjRtDeviceEventPromiseRef definition_event_promise,
       PjRtDeviceEventPromiseRef src_usage_event_promise,
       absl::AnyInvocable<void(absl::Status) &&> allocation_event) = 0;
@@ -299,12 +302,15 @@ class PjRtRawBuffer : public PjRtRawBufferInterface,
       absl::AnyInvocable<void(absl::Status) &&> allocation_event);
 
   // Blocks on a list of dependencies and then updates a strided slice of
-  // this buffer with the contents of src_raw_buffer. Must set
+  // this buffer with the contents of src_raw_buffer. Errors in
+  // `transfer_dependency_events` fail the update; `control_deps` are waited on
+  // for ordering only and their errors are ignored. Must set
   // definition_event_promise when this buffer is ready, and
   // src_usage_event_promise when done using src_raw_buffer.
   virtual void ScheduleUpdateSlice(
       PjRtDeviceEventRefVector transfer_dependency_events,
-      const StridedGather& gather, PjRtRawBufferRef src_raw_buffer,
+      PjRtDeviceEventRefVector control_deps, const StridedGather& gather,
+      PjRtRawBufferRef src_raw_buffer,
       PjRtDeviceEventPromiseRef definition_event_promise,
       PjRtDeviceEventPromiseRef src_usage_event_promise);
 

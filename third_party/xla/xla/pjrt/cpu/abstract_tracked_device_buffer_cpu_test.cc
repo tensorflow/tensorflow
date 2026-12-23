@@ -308,6 +308,41 @@ TEST(TrackedCpuDeviceBufferTest,
   }
 }
 
+TEST(TrackedCpuDeviceBufferTest,
+     GetPendingUsageDeviceEventsSkipsReadyAndErroredEvents) {
+  tsl::AsyncValueRef<CpuEvent> def_event =
+      MakeConstructedAsyncValueRef<CpuEvent>();
+  AbstractTrackedDeviceBuffer tracked_buffer(
+      /*raw_buffer=*/{}, {PjRtDeviceEventRef(def_event)});
+
+  tsl::AsyncValueRef<CpuEvent> ready_usage =
+      MakeConstructedAsyncValueRef<CpuEvent>();
+  tsl::AsyncValueRef<CpuEvent> error_usage =
+      MakeConstructedAsyncValueRef<CpuEvent>();
+  tsl::AsyncValueRef<CpuEvent> pending_usage =
+      MakeConstructedAsyncValueRef<CpuEvent>();
+  tracked_buffer.AddUsageEvent(PjRtDeviceEventRef(ready_usage));
+  tracked_buffer.AddUsageEvent(PjRtDeviceEventRef(error_usage));
+  tracked_buffer.AddUsageEvent(PjRtDeviceEventRef(pending_usage));
+  ready_usage.SetStateConcrete();
+  error_usage.SetError(absl::CancelledError("reader cancelled"));
+
+  PjRtDeviceEventRefVector pending =
+      tracked_buffer.GetPendingUsageDeviceEvents();
+  ASSERT_EQ(pending.size(), 1);
+  EXPECT_EQ(pending[0].async_value(), pending_usage.GetAsyncValue());
+
+  PjRtDeviceEventRefVector combined =
+      tracked_buffer.GetAsyncValueDefinitionAndUsageDeviceEvents();
+  ASSERT_EQ(combined.size(), 2);
+  EXPECT_EQ(combined[0].async_value(), def_event.GetAsyncValue());
+  EXPECT_EQ(combined[1].async_value(), pending_usage.GetAsyncValue());
+
+  def_event.SetStateConcrete();
+  pending_usage.SetStateConcrete();
+  EXPECT_TRUE(tracked_buffer.GetPendingUsageDeviceEvents().empty());
+}
+
 TEST(TrackedCpuDeviceBufferTest, PackOrCopyOobWrite) {
   Shape shape_large = ShapeUtil::MakeShape(S4, {16});
   std::vector<s4> data(16, s4(1));

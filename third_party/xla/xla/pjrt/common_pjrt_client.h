@@ -582,12 +582,14 @@ class CommonPjRtClient : public PjRtClient {
     CopyDestination(std::shared_ptr<const Shape> on_device_shape,
                     PjRtMemorySpace* memory_space, PjRtRawBufferRef raw_buffer,
                     PjRtDeviceEventRefVector dependency_events,
+                    PjRtDeviceEventRefVector control_deps,
                     PjRtDeviceEventPromiseRef definition_event_promise,
                     tsl::AsyncValueRef<bool> allocation_event)
         : on_device_shape_(std::move(on_device_shape)),
           memory_space_(memory_space),
           raw_buffer_(std::move(raw_buffer)),
           dependency_events_(std::move(dependency_events)),
+          control_deps_(std::move(control_deps)),
           definition_event_promise_(std::move(definition_event_promise)),
           allocation_event_(std::move(allocation_event)) {
       CHECK(on_device_shape_ != nullptr);
@@ -601,6 +603,7 @@ class CommonPjRtClient : public PjRtClient {
     PjRtMemorySpace* memory_space_ = nullptr;
     PjRtRawBufferRef raw_buffer_;
     PjRtDeviceEventRefVector dependency_events_;
+    PjRtDeviceEventRefVector control_deps_;
     PjRtDeviceEventPromiseRef definition_event_promise_;
     tsl::AsyncValueRef<bool> allocation_event_;
   };
@@ -667,9 +670,10 @@ class CommonPjRtClient : public PjRtClient {
   // handle; see `CopyDestination` for supported copies and dispatch ordering.
   // Requires a mutable `CommonPjRtBufferImpl` on this client; on error,
   // `donated_dst` is not consumed. A copy into the handle waits for
-  // `donated_dst`'s outstanding definition and usage events before overwriting
-  // its memory, or forwards its error without allocating memory if
-  // `donated_dst` has no backing raw buffer.
+  // `donated_dst`'s outstanding definition and usage events (ignoring errors
+  // from usage events) before overwriting its memory, or forwards its
+  // definition error without allocating memory if `donated_dst` has no backing
+  // raw buffer.
   absl::StatusOr<std::pair<std::unique_ptr<PjRtBuffer>, CopyDestination>>
   CreateCopyDestination(PjRtBuffer* donated_dst);
 
@@ -1398,28 +1402,33 @@ class CommonPjRtRawBufferImpl : public PjRtRawBuffer {
                                int64_t transfer_size) override;
 
   // Copies host `chunks` into this buffer at each chunk's `device_offset`
-  // after `dependencies` become ready, or returns `std::nullopt` if batched
-  // chunk copies are not supported. Each chunk's device range must be within
-  // bounds; device ranges may be in any order and leave gaps, but must not
-  // overlap. The caller must keep the memory referenced by `chunks` alive
-  // until the returned event completes.
+  // after `dependencies` and `control_deps` become ready, or returns
+  // `std::nullopt` if batched chunk copies are not supported. Errors in
+  // `dependencies` fail the copy; errors in `control_deps` are ignored. Each
+  // chunk's device range must be within bounds; device ranges may be in any
+  // order and leave gaps, but must not overlap. The caller must keep the memory
+  // referenced by `chunks` alive until the returned event completes.
   virtual std::optional<absl::StatusOr<PjRtDeviceEventRef>>
   CopyChunksFromHostToDeviceAndReturnEvent(
       absl::Span<const HostToDeviceChunk> chunks,
-      PjRtDeviceEventRefVector dependencies) {
+      PjRtDeviceEventRefVector dependencies,
+      PjRtDeviceEventRefVector control_deps) {
     return std::nullopt;
   }
 
   // Copies from this buffer at each chunk's `device_offset` into host `chunks`
-  // after `dependencies` become ready, or returns `std::nullopt` if batched
-  // chunk copies are not supported. Each chunk's device range must be within
-  // bounds; device ranges may be in any order, leave gaps, and overlap, while
-  // destination host ranges must not overlap. The caller must keep the memory
-  // referenced by `chunks` alive until the returned event completes.
+  // after `dependencies` and `control_deps` become ready, or returns
+  // `std::nullopt` if batched chunk copies are not supported. Errors in
+  // `dependencies` fail the copy; errors in `control_deps` are ignored. Each
+  // chunk's device range must be within bounds; device ranges may be in any
+  // order, leave gaps, and overlap, while destination host ranges must not
+  // overlap. The caller must keep the memory referenced by `chunks` alive until
+  // the returned event completes.
   virtual std::optional<absl::StatusOr<PjRtDeviceEventRef>>
   CopyChunksFromDeviceToHostAndReturnEvent(
       absl::Span<const DeviceToHostChunk> chunks,
-      PjRtDeviceEventRefVector dependencies) {
+      PjRtDeviceEventRefVector dependencies,
+      PjRtDeviceEventRefVector control_deps) {
     return std::nullopt;
   }
 
@@ -1430,7 +1439,7 @@ class CommonPjRtRawBufferImpl : public PjRtRawBuffer {
 
   void ScheduleCopyTo(
       PjRtDeviceEventRefVector transfer_dependency_events,
-      PjRtRawBufferRef dst_raw_buffer,
+      PjRtDeviceEventRefVector control_deps, PjRtRawBufferRef dst_raw_buffer,
       PjRtDeviceEventPromiseRef definition_event_promise,
       PjRtDeviceEventPromiseRef src_usage_event_promise,
       absl::AnyInvocable<void(absl::Status) &&> allocation_event) override;
@@ -1444,7 +1453,8 @@ class CommonPjRtRawBufferImpl : public PjRtRawBuffer {
 
   void ScheduleUpdateSlice(
       PjRtDeviceEventRefVector transfer_dependency_events,
-      const StridedGather& gather, PjRtRawBufferRef src_raw_buffer,
+      PjRtDeviceEventRefVector control_deps, const StridedGather& gather,
+      PjRtRawBufferRef src_raw_buffer,
       PjRtDeviceEventPromiseRef definition_event_promise,
       PjRtDeviceEventPromiseRef src_usage_event_promise) override;
 };

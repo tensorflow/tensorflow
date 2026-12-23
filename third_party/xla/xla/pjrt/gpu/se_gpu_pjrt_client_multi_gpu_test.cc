@@ -1534,15 +1534,17 @@ class CrossDeviceCopyTest : public ::testing::Test {
 
   // Schedules a copy of `src_` into `dst`, populating `dst_` and `def_event_`.
   absl::Status ScheduleCopy(PjRtRawBufferRef dst,
-                            PjRtDeviceEventRefVector dependencies) {
+                            PjRtDeviceEventRefVector dependencies,
+                            PjRtDeviceEventRefVector control_deps = {}) {
     ABSL_ASSIGN_OR_RETURN(PjRtRawBufferRef src,
                      PjRtRawBuffer::CreateRawAliasOfBuffer(src_.get()));
     ABSL_ASSIGN_OR_RETURN(auto def,
                      common_client_->CreateLinkedEventPromise(d1_memory_, ""));
     ABSL_ASSIGN_OR_RETURN(auto usage, common_client_->CreateLinkedEventPromise(
                                      src->memory_space(), ""));
-    src->ScheduleCopyTo(std::move(dependencies), dst, std::move(def.first),
-                        std::move(usage.first), /*allocation_event=*/nullptr);
+    src->ScheduleCopyTo(std::move(dependencies), std::move(control_deps), dst,
+                        std::move(def.first), std::move(usage.first),
+                        /*allocation_event=*/nullptr);
     def_event_ = std::move(def.second);
     ABSL_ASSIGN_OR_RETURN(
         dst_, common_client_->DefineBuffer(dst_shape_, d1_memory_,
@@ -1634,6 +1636,23 @@ TEST_F(CrossDeviceCopyTest, PropagatesPeerDependencyError) {
               StatusIs(absl::StatusCode::kInternal, HasSubstr("peer error")));
 }
 
+TEST_F(CrossDeviceCopyTest, WaitsOnHostForPeerControlDepAndIgnoresError) {
+  ASSERT_OK_AND_ASSIGN(PjRtRawBufferRef dst, AllocateOnD1());
+  raw_client_->MaterializeAllocationEvent(*dst);
+  ASSERT_TRUE(d1_->executor()->SynchronizeAllActivity());
+  BufferSequencingEventRef d1_event =
+      BufferSequencingEvent::Create(raw_client_->async_work_runner());
+  ASSERT_OK(ScheduleCopy(std::move(dst), /*dependencies=*/{},
+                         {PjRtDeviceEventRef(d1_event.CopyRef())}));
+  ASSERT_OK_AND_ASSIGN(
+      EventPool::Handle handle,
+      d1_->event_pool().ThenAllocateAndRecordEvent(d1_->compute_stream()));
+  d1_event->SetSequencingEvent(std::move(handle), d1_->compute_stream());
+  EXPECT_FALSE(RecordedSoon());
+  d1_event.SetError(absl::InternalError("peer reader error"));
+  ExpectCopied();
+}
+
 // Keeps one of the four copy streams on each GPU for copies that have nothing
 // left to wait on the GPU. The parameter turns host waits for copies to
 // another GPU on or off.
@@ -1698,6 +1717,28 @@ TEST_P(ReadyCopyStreamTest, OnlyReadyCopiesUseReadyStream) {
   ASSERT_TRUE(RecordedSoon());
   EXPECT_NE(CopyStream(), streams[0]);
   release->Notify();
+  ExpectCopied();
+
+  // A pending local control dependency is waited on the stream (recorded
+  // without blocking on the host) and keeps the copy off the ready stream.
+  ASSERT_OK_AND_ASSIGN(PjRtRawBufferRef control_dep_dst, AllocateReadyOnD1());
+  std::shared_ptr<absl::Notification> release_ctrl =
+      HoldStream(d0->compute_stream());
+  absl::Cleanup release_ctrl_cleanup = [release_ctrl] {
+    if (!release_ctrl->HasBeenNotified()) {
+      release_ctrl->Notify();
+    }
+  };
+  BufferSequencingEventRef pending_ctrl =
+      BufferSequencingEvent::Create(raw_client_->async_work_runner());
+  ASSERT_OK(raw_client_->AllocateAndRecordEvent(pending_ctrl, d0,
+                                                d0->compute_stream()));
+  ASSERT_OK(ScheduleCopy(std::move(control_dep_dst), /*dependencies=*/{},
+                         {PjRtDeviceEventRef(pending_ctrl.CopyRef())}));
+  ASSERT_TRUE(RecordedSoon());
+  EXPECT_NE(CopyStream(), streams[0]);
+  EXPECT_FALSE(dst_->GetReadyFuture().IsReady());
+  release_ctrl->Notify();
   ExpectCopied();
 
   // GPU 1 is still using the destination memory.

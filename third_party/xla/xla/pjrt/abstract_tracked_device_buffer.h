@@ -32,6 +32,7 @@ limitations under the License.
 #include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
 #include "xla/future.h"
+#include "xla/pjrt/c/pjrt_c_api_device_event.h"
 #include "xla/pjrt/device_event.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/raw_buffer.h"
@@ -72,18 +73,40 @@ class AbstractTrackedDeviceBuffer {
     return result;
   }
 
-  // Construct (or return) a vector of PjRtDeviceEventRef events which
-  // will become ready when this buffer is ok to mutate.
-  PjRtDeviceEventRefVector GetAsyncValueDefinitionAndUsageDeviceEvents() {
+  // Returns the non-null definition events for this buffer.
+  PjRtDeviceEventRefVector GetDefinitionDeviceEvents() const {
     PjRtDeviceEventRefVector result;
-    result.reserve(definition_events_.size() + usage_events_.size());
-    for (const auto& ev : definition_events_) {
+    result.reserve(definition_events_.size());
+    for (const PjRtDeviceEventRef& ev : definition_events_) {
       if (ev) {
         result.push_back(ev);
       }
     }
-    for (const auto& ev : usage_events_) {
-      result.push_back(ev);
+    return result;
+  }
+
+  // Returns usage events that are still pending. Already-available usage events
+  // (ready or errored) are skipped because those readers have finished and
+  // their errors must not affect subsequent writers.
+  PjRtDeviceEventRefVector GetPendingUsageDeviceEvents() const {
+    PjRtDeviceEventRefVector result;
+    for (const PjRtDeviceEventRef& ev : usage_events_) {
+      if (ev && ev.state() == PJRT_DeviceEvent_State_Unavailable) {
+        result.push_back(ev);
+      }
+    }
+    return result;
+  }
+
+  // Construct (or return) a vector of PjRtDeviceEventRef events which
+  // will become ready when this buffer is ok to mutate. Already-available usage
+  // events (ready or errored) are skipped.
+  PjRtDeviceEventRefVector GetAsyncValueDefinitionAndUsageDeviceEvents() {
+    PjRtDeviceEventRefVector result = GetDefinitionDeviceEvents();
+    for (const PjRtDeviceEventRef& ev : usage_events_) {
+      if (ev && ev.state() == PJRT_DeviceEvent_State_Unavailable) {
+        result.push_back(ev);
+      }
     }
     return result;
   }

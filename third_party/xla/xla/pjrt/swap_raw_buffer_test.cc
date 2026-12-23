@@ -393,8 +393,9 @@ TEST(SwapRawBufferTest, ScheduleCopyToCopiesBetweenSwapBuffers) {
                                           &swap_space, "def"));
   ASSERT_OK_AND_ASSIGN(auto copy_use, common_client->CreateLinkedEventPromise(
                                           &swap_space, "use"));
-  src->ScheduleCopyTo({std::move(h2d_event)}, dst, std::move(copy_def.first),
-                      std::move(copy_use.first), /*allocation_event=*/{});
+  src->ScheduleCopyTo({std::move(h2d_event)}, /*control_deps=*/{}, dst,
+                      std::move(copy_def.first), std::move(copy_use.first),
+                      /*allocation_event=*/{});
   tsl::BlockUntilReady(copy_def.second.async_value());
   tsl::BlockUntilReady(copy_use.second.async_value());
   EXPECT_FALSE(copy_def.second.async_value()->IsError());
@@ -444,8 +445,9 @@ TEST(SwapRawBufferTest, ScheduleCopyFromCopiesBetweenSwapBuffers) {
   ASSERT_OK_AND_ASSIGN(
       EventPromisePair copy_use,
       common_client->CreateLinkedEventPromise(&swap_space, "use"));
-  dst->ScheduleCopyFrom({std::move(h2d_event)}, src, std::move(copy_def.first),
-                        std::move(copy_use.first), /*allocation_event=*/{});
+  dst->ScheduleCopyFrom({std::move(h2d_event)}, /*control_deps=*/{}, src,
+                        std::move(copy_def.first), std::move(copy_use.first),
+                        /*allocation_event=*/{});
   tsl::BlockUntilReady(copy_def.second.async_value());
   tsl::BlockUntilReady(copy_use.second.async_value());
   EXPECT_FALSE(copy_def.second.async_value()->IsError());
@@ -494,8 +496,8 @@ TEST(SwapRawBufferTest, ScheduleCopyRejectsSizeMismatch) {
       common_client->CreateLinkedEventPromise(&swap_space, "to_use"));
   absl::Status to_alloc_status = absl::OkStatus();
   small_buf->ScheduleCopyTo(
-      /*transfer_dependency_events=*/{}, large_buf, std::move(to_def_promise),
-      std::move(to_use_promise),
+      /*transfer_dependency_events=*/{}, /*control_deps=*/{}, large_buf,
+      std::move(to_def_promise), std::move(to_use_promise),
       [&](absl::Status status) { to_alloc_status = std::move(status); });
   tsl::BlockUntilReady(to_def_event.async_value());
   tsl::BlockUntilReady(to_use_event.async_value());
@@ -515,8 +517,8 @@ TEST(SwapRawBufferTest, ScheduleCopyRejectsSizeMismatch) {
       common_client->CreateLinkedEventPromise(&swap_space, "from_use"));
   absl::Status from_alloc_status = absl::OkStatus();
   small_buf->ScheduleCopyFrom(
-      /*transfer_dependency_events=*/{}, large_buf, std::move(from_def_promise),
-      std::move(from_use_promise),
+      /*transfer_dependency_events=*/{}, /*control_deps=*/{}, large_buf,
+      std::move(from_def_promise), std::move(from_use_promise),
       [&](absl::Status status) { from_alloc_status = std::move(status); });
   tsl::BlockUntilReady(from_def_event.async_value());
   tsl::BlockUntilReady(from_use_event.async_value());
@@ -557,8 +559,9 @@ TEST(SwapRawBufferTest, ScheduleCopyFromCopiesIntoSwapAndPropagatesError) {
                                           &swap_space, "def"));
   ASSERT_OK_AND_ASSIGN(auto copy_use, common_client->CreateLinkedEventPromise(
                                           host_space, "use"));
-  src->ScheduleCopyTo({std::move(h2d_event)}, dst, std::move(copy_def.first),
-                      std::move(copy_use.first), /*allocation_event=*/{});
+  src->ScheduleCopyTo({std::move(h2d_event)}, /*control_deps=*/{}, dst,
+                      std::move(copy_def.first), std::move(copy_use.first),
+                      /*allocation_event=*/{});
   tsl::BlockUntilReady(copy_def.second.async_value());
   tsl::BlockUntilReady(copy_use.second.async_value());
   EXPECT_FALSE(copy_def.second.async_value()->IsError());
@@ -578,7 +581,7 @@ TEST(SwapRawBufferTest, ScheduleCopyFromCopiesIntoSwapAndPropagatesError) {
   ASSERT_OK_AND_ASSIGN(auto err_use, common_client->CreateLinkedEventPromise(
                                          host_space, "err_use"));
   err_dep.first.SetError(absl::AbortedError("source failed"));
-  src->ScheduleCopyTo({std::move(err_dep.second)}, dst,
+  src->ScheduleCopyTo({std::move(err_dep.second)}, /*control_deps=*/{}, dst,
                       std::move(err_def.first), std::move(err_use.first),
                       /*allocation_event=*/{});
   tsl::BlockUntilReady(err_def.second.async_value());
@@ -674,8 +677,9 @@ TEST(SwapRawBufferTest, ScheduleCopySliceToAndUpdateSliceSpanChunkBoundaries) {
       auto upd_def, common_client->CreateLinkedEventPromise(&swap_space, "ud"));
   ASSERT_OK_AND_ASSIGN(
       auto upd_use, common_client->CreateLinkedEventPromise(&swap_space, "uu"));
-  src->ScheduleUpdateSlice({std::move(patch_ev)}, gather, slice_buf,
-                           std::move(upd_def.first), std::move(upd_use.first));
+  src->ScheduleUpdateSlice({std::move(patch_ev)}, /*control_deps=*/{}, gather,
+                           slice_buf, std::move(upd_def.first),
+                           std::move(upd_use.first));
   tsl::BlockUntilReady(upd_def.second.async_value());
   tsl::BlockUntilReady(upd_use.second.async_value());
   EXPECT_FALSE(upd_def.second.async_value()->IsError());

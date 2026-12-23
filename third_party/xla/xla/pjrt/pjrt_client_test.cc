@@ -536,6 +536,50 @@ TEST(PjRtClientTest, CopyToDeviceWithDest) {
                                      *literal));
 }
 
+void ExpectDonatedCopyIgnoresPendingFailedReader(PjRtClient& client,
+                                                 PjRtMemorySpace* src_space,
+                                                 PjRtMemorySpace* dst_space) {
+  constexpr int64_t kNumElems = 1024;
+  const Literal src_literal =
+      LiteralUtil::CreateR1<int32_t>(std::vector<int32_t>(kNumElems, 7));
+  const Literal dst_literal =
+      LiteralUtil::CreateR1<int32_t>(std::vector<int32_t>(kNumElems, 1));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> src,
+                       client.BufferFromHostLiteral(src_literal, src_space));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> donated_dst,
+                       client.BufferFromHostLiteral(dst_literal, dst_space));
+  ASSERT_OK(src->GetReadyFuture().Await());
+  ASSERT_OK(donated_dst->GetReadyFuture().Await());
+
+  auto [dst_promise, dst_future] = MakePromise<void*>();
+  Future<> d2h_future = donated_dst->CopyRawToHostFuture(
+      std::move(dst_future), /*offset=*/0,
+      /*transfer_size=*/kNumElems * sizeof(int32_t));
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> result,
+                       src->CopyToMemorySpace(donated_dst.get()));
+  EXPECT_TRUE(donated_dst->IsDeleted());
+  EXPECT_FALSE(result->GetReadyFuture().IsReady());
+
+  dst_promise.Set(absl::CancelledError("d2h cancelled"));
+  EXPECT_THAT(d2h_future.Await(), StatusIs(absl::StatusCode::kCancelled));
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> out,
+                       result->ToLiteral().Await());
+  EXPECT_EQ(*out, src_literal);
+}
+
+TEST(PjRtClientTest, CopyToMemorySpaceDonatedDstIgnoresPendingFailedReader) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client, GetClient());
+  ASSERT_GT(client->addressable_devices().size(), 1);
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * src_space,
+      client->addressable_devices()[0]->default_memory_space());
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * dst_space,
+      client->addressable_devices()[1]->default_memory_space());
+  ExpectDonatedCopyIgnoresPendingFailedReader(*client, src_space, dst_space);
+}
+
 TEST(PjRtClientTest, CopyToDeviceAsync) {
   TF_ASSERT_OK_AND_ASSIGN(auto client, GetClient());
   ASSERT_GT(client->addressable_devices().size(), 1);
@@ -2457,6 +2501,101 @@ INSTANTIATE_TEST_SUITE_P(
         std::make_pair(SwapMemorySpace::kKind, PinnedHostMemorySpace::kKind)),
     [](const ::testing::TestParamInfo<
         PjRtClientSwapCrossMemorySliceTest::ParamType>& info) {
+      return std::string(info.param.first) + "_to_" +
+             std::string(info.param.second);
+    });
+
+absl::StatusOr<PjRtMemorySpace*> ResolveTestMemorySpace(
+    PjRtDevice* device, absl::string_view kind) {
+  if (kind == "default") {
+    return device->default_memory_space();
+  }
+  return device->memory_space_by_kind(kind);
+}
+
+class PjRtClientFailedReaderMemorySpaceTest
+    : public ::testing::TestWithParam<
+          std::pair<absl::string_view, absl::string_view>> {};
+
+TEST_P(PjRtClientFailedReaderMemorySpaceTest,
+       CopyToMemorySpaceDonatedDstIgnoresPendingFailedReader) {
+  const auto [src_kind, dst_kind] = GetParam();
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client, GetClient());
+  ASSERT_FALSE(client->addressable_devices().empty());
+  PjRtDevice* device = client->addressable_devices()[0];
+  absl::StatusOr<PjRtMemorySpace*> src_space =
+      ResolveTestMemorySpace(device, src_kind);
+  absl::StatusOr<PjRtMemorySpace*> dst_space =
+      ResolveTestMemorySpace(device, dst_kind);
+  if (!src_space.ok() || !dst_space.ok()) {
+    GTEST_SKIP() << "Client does not support required memory spaces.";
+  }
+  ExpectDonatedCopyIgnoresPendingFailedReader(*client, *src_space, *dst_space);
+}
+
+TEST_P(PjRtClientFailedReaderMemorySpaceTest,
+       UpdateSliceIgnoresPendingFailedReader) {
+  const auto [src_kind, dst_kind] = GetParam();
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client, GetClient());
+  ASSERT_FALSE(client->addressable_devices().empty());
+  PjRtDevice* device = client->addressable_devices()[0];
+  absl::StatusOr<PjRtMemorySpace*> slice_space =
+      ResolveTestMemorySpace(device, src_kind);
+  absl::StatusOr<PjRtMemorySpace*> target_space =
+      ResolveTestMemorySpace(device, dst_kind);
+  if (!slice_space.ok() || !target_space.ok()) {
+    GTEST_SKIP() << "Client does not support required memory spaces.";
+  }
+
+  constexpr int64_t kTileElems = 1024;
+  constexpr int64_t kTotalElems = 2 * kTileElems;
+  constexpr int64_t kTileBytes = kTileElems * sizeof(int32_t);
+  std::vector<int32_t> target_values(kTotalElems, 1);
+  std::vector<int32_t> patch_values(kTileElems, 42);
+  const Literal target_literal = LiteralUtil::CreateR1<int32_t>(target_values);
+  const Literal patch_literal = LiteralUtil::CreateR1<int32_t>(patch_values);
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> target_buf,
+      client->BufferFromHostLiteral(target_literal, *target_space));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> patch_buf,
+      client->BufferFromHostLiteral(patch_literal, *slice_space));
+  ASSERT_OK(target_buf->GetReadyFuture().Await());
+  ASSERT_OK(patch_buf->GetReadyFuture().Await());
+
+  auto [dst_promise, dst_future] = MakePromise<void*>();
+  Future<> d2h_future = target_buf->CopyRawToHostFuture(
+      std::move(dst_future), /*offset=*/0, /*transfer_size=*/kTileBytes);
+
+  StridedGather::Spec spec = {
+      .element_size = kTileBytes,
+      .counts = {1},
+      .src_byte_offset = kTileBytes,
+      .src_byte_size = kTotalElems * sizeof(int32_t),
+      .src_byte_strides = {kTileBytes},
+  };
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> updated_buf,
+      target_buf->UpdateSlice(StridedGather(spec), patch_buf.get()));
+  EXPECT_FALSE(updated_buf->GetReadyFuture().IsReady());
+
+  dst_promise.Set(absl::CancelledError("d2h cancelled"));
+  EXPECT_THAT(d2h_future.Await(), StatusIs(absl::StatusCode::kCancelled));
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> updated_literal,
+                       updated_buf->ToLiteral().Await());
+  std::vector<int32_t> expected = target_values;
+  std::copy_n(patch_values.begin(), kTileElems, expected.begin() + kTileElems);
+  EXPECT_EQ(updated_literal->data<int32_t>(), expected);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    MemorySpaces, PjRtClientFailedReaderMemorySpaceTest,
+    ::testing::Values(
+        std::make_pair(absl::string_view("default"), SwapMemorySpace::kKind),
+        std::make_pair(SwapMemorySpace::kKind, absl::string_view("default")),
+        std::make_pair(SwapMemorySpace::kKind, PinnedHostMemorySpace::kKind)),
+    [](const ::testing::TestParamInfo<
+        PjRtClientFailedReaderMemorySpaceTest::ParamType>& info) {
       return std::string(info.param.first) + "_to_" +
              std::string(info.param.second);
     });

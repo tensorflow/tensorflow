@@ -22,6 +22,7 @@ limitations under the License.
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -47,6 +48,7 @@ limitations under the License.
 #include "xla/layout_util.h"
 #include "xla/literal.h"
 #include "xla/literal_util.h"
+#include "xla/pjrt/abstract_tracked_device_buffer.h"
 #include "xla/pjrt/c/pjrt_c_api.h"
 #include "xla/pjrt/c/pjrt_c_api_raw_client.h"
 #include "xla/pjrt/c/pjrt_c_api_status_utils.h"
@@ -1620,6 +1622,179 @@ TEST(PjRtTwoPhaseCopyTest, DonatedDestination) {
       client->CreateCopyDestination(immutable_buf.get()),
       StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("immutable")));
   EXPECT_FALSE(immutable_buf->IsDeleted());
+}
+
+TEST(PjRtTwoPhaseCopyTest, DonatedDestinationSetErrorWaitsForPendingReader) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<CommonPjRtClient> client,
+                       MakeMultiDeviceCpuClient(1));
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace* const mem0,
+      client->addressable_devices()[0]->default_memory_space());
+  const Shape shape = ShapeUtil::MakeShape(S32, {4});
+  alignas(64) int32_t backing[4] = {1, 2, 3, 4};
+  std::atomic<bool> backing_deleted = false;
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> donated_buf,
+      client->CreateViewOfDeviceBuffer(
+          backing, shape, mem0,
+          [&] { backing_deleted.store(true, std::memory_order_release); },
+          /*stream=*/std::nullopt, /*is_mutable=*/true));
+
+  // Attach a usage event without retaining an extra raw-buffer ref so only
+  // CopyDestination::SetError keeps `backing` alive.
+  PjRtDeviceEventPromiseRef usage_promise;
+  PjRtDeviceEventRef usage_event;
+  ASSERT_OK_AND_ASSIGN(std::tie(usage_promise, usage_event),
+                       client->CreateLinkedEventPromise(mem0, "reader"));
+  auto* common_buf = absl::down_cast<CommonPjRtBuffer*>(donated_buf.get());
+  CommonPjRtBuffer::ScopedHold usage_hold =
+      common_buf->GetBufferWithHold(CommonPjRtBuffer::ScopedHold::kUsage);
+  ASSERT_TRUE(usage_hold.ok());
+  usage_hold.ConvertUsageHold(std::move(usage_event));
+
+  ASSERT_OK_AND_ASSIGN((auto [cancelled_buf, cancelled_dst]),
+                       client->CreateCopyDestination(donated_buf.get()));
+  std::move(cancelled_dst).SetError(absl::AbortedError("cancel donated"));
+  EXPECT_THAT(cancelled_buf->GetReadyFuture().Await(),
+              StatusIs(absl::StatusCode::kAborted));
+  cancelled_buf.reset();
+  donated_buf.reset();
+  EXPECT_FALSE(backing_deleted.load(std::memory_order_acquire));
+
+  usage_promise.SetError(absl::CancelledError("reader cancelled"));
+  EXPECT_TRUE(backing_deleted.load(std::memory_order_acquire));
+}
+
+TEST(PjRtTwoPhaseCopyTest, SelfDonationIgnoresPendingFailedReader) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<CommonPjRtClient> client,
+                       MakeMultiDeviceCpuClient(1));
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace* const mem0,
+      client->addressable_devices()[0]->default_memory_space());
+  const Literal literal = LiteralUtil::CreateR1<int32_t>({1, 2, 3, 4});
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> buf,
+                       client->BufferFromHostLiteral(literal, mem0));
+  ASSERT_OK(buf->GetReadyFuture().Await());
+
+  auto [dst_promise, dst_future] = MakePromise<void*>();
+  Future<> d2h_future = buf->CopyRawToHostFuture(
+      std::move(dst_future), /*offset=*/0, /*transfer_size=*/sizeof(int32_t));
+
+  ASSERT_OK_AND_ASSIGN(CommonPjRtClient::CopySource self_src,
+                       CreateCopySource(*buf));
+  ASSERT_OK_AND_ASSIGN((auto [self_dst_buf, self_dst]),
+                       client->CreateCopyDestination(buf.get()));
+  std::move(self_src).CopyTo(std::move(self_dst));
+  EXPECT_FALSE(self_dst_buf->GetReadyFuture().IsReady());
+
+  dst_promise.Set(absl::CancelledError("d2h cancelled"));
+  EXPECT_THAT(d2h_future.Await(), StatusIs(absl::StatusCode::kCancelled));
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> out,
+                       self_dst_buf->ToLiteral().Await());
+  EXPECT_EQ(*out, literal);
+}
+
+TEST(PjRtTwoPhaseCopyTest,
+     DirectSelfDonationPreservesPendingReaderAndIgnoresError) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<CommonPjRtClient> client,
+                       MakeMultiDeviceCpuClient(1));
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace* const mem0,
+      client->addressable_devices()[0]->default_memory_space());
+  const Literal initial_literal = LiteralUtil::CreateR1<int32_t>({1, 2, 3, 4});
+  const Literal src_literal = LiteralUtil::CreateR1<int32_t>({5, 6, 7, 8});
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> buf,
+                       client->BufferFromHostLiteral(initial_literal, mem0));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> src,
+                       client->BufferFromHostLiteral(src_literal, mem0));
+  ASSERT_OK(buf->GetReadyFuture().Await());
+  ASSERT_OK(src->GetReadyFuture().Await());
+
+  auto [dst_promise, dst_future] = MakePromise<void*>();
+  Future<> d2h_future = buf->CopyRawToHostFuture(
+      std::move(dst_future), /*offset=*/0, /*transfer_size=*/sizeof(int32_t));
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> self_copied,
+                       buf->CopyToMemorySpace(buf.get()));
+  EXPECT_TRUE(buf->IsDeleted());
+  // The pending reader stays a usage event rather than blocking readiness.
+  EXPECT_TRUE(self_copied->GetReadyFuture().IsReady());
+  EXPECT_OK(self_copied->GetReadyFuture().Await());
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> overwritten,
+                       src->CopyToMemorySpace(self_copied.get()));
+  EXPECT_FALSE(overwritten->GetReadyFuture().IsReady());
+
+  dst_promise.Set(absl::CancelledError("d2h cancelled"));
+  EXPECT_THAT(d2h_future.Await(), StatusIs(absl::StatusCode::kCancelled));
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> out,
+                       overwritten->ToLiteral().Await());
+  EXPECT_EQ(*out, src_literal);
+}
+
+TEST(PjRtTwoPhaseCopyTest, NullRawSourceWaitsForAndIgnoresFailedDstReader) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<CommonPjRtClient> client,
+                       MakeMultiDeviceCpuClient(1));
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace* const mem0,
+      client->addressable_devices()[0]->default_memory_space());
+  const Shape shape = ShapeUtil::MakeShape(S32, {4});
+  // Leave source definition events empty so an erroneously checked reader
+  // error would surface as CANCELLED instead of the INTERNAL fallback.
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> null_raw_src_buf,
+      client->DefineBuffer(shape, mem0, /*raw_buffer=*/{}, {}));
+  const Literal initial_literal = LiteralUtil::CreateR1<int32_t>({1, 2, 3, 4});
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> donated_buf,
+                       client->BufferFromHostLiteral(initial_literal, mem0));
+  ASSERT_OK(donated_buf->GetReadyFuture().Await());
+
+  auto [dst_promise, dst_future] = MakePromise<void*>();
+  Future<> d2h_future = donated_buf->CopyRawToHostFuture(
+      std::move(dst_future), /*offset=*/0, /*transfer_size=*/sizeof(int32_t));
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> out_buf,
+                       null_raw_src_buf->CopyToMemorySpace(donated_buf.get()));
+  EXPECT_FALSE(out_buf->GetReadyFuture().IsReady());
+
+  dst_promise.Set(absl::CancelledError("d2h cancelled"));
+  EXPECT_THAT(d2h_future.Await(), StatusIs(absl::StatusCode::kCancelled));
+  EXPECT_THAT(out_buf->GetReadyFuture().Await(),
+              StatusIs(absl::StatusCode::kInternal,
+                       HasSubstr("raw_buffer is nullptr")));
+}
+
+TEST(PjRtTwoPhaseCopyTest, CopyFromCpuDonatedDstIgnoresPendingFailedReader) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<CommonPjRtClient> client,
+                       MakeMultiDeviceCpuClient(1));
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace* const mem0,
+      client->addressable_devices()[0]->default_memory_space());
+  const Literal src_literal = LiteralUtil::CreateR1<int32_t>({5, 6, 7, 8});
+  const Literal initial_literal = LiteralUtil::CreateR1<int32_t>({1, 2, 3, 4});
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> src_buf,
+                       client->BufferFromHostLiteral(src_literal, mem0));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> donated_buf,
+                       client->BufferFromHostLiteral(initial_literal, mem0));
+  ASSERT_OK(src_buf->GetReadyFuture().Await());
+  ASSERT_OK(donated_buf->GetReadyFuture().Await());
+
+  auto [dst_promise, dst_future] = MakePromise<void*>();
+  Future<> d2h_future = donated_buf->CopyRawToHostFuture(
+      std::move(dst_future), /*offset=*/0, /*transfer_size=*/sizeof(int32_t));
+
+  auto* common_src = absl::down_cast<CommonPjRtBufferImpl*>(src_buf.get());
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> out_buf,
+      common_src->CopyFromCpuToMemorySpace(donated_buf->on_device_shape(), mem0,
+                                           donated_buf.get()));
+  EXPECT_FALSE(out_buf->GetReadyFuture().IsReady());
+
+  dst_promise.Set(absl::CancelledError("d2h cancelled"));
+  EXPECT_THAT(d2h_future.Await(), StatusIs(absl::StatusCode::kCancelled));
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> out,
+                       out_buf->ToLiteral().Await());
+  EXPECT_EQ(*out, src_literal);
 }
 
 TEST(PjRtTwoPhaseCopyTest, SourceErrorPropagationIntoMismatchedLayout) {

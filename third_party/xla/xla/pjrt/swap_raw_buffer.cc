@@ -429,15 +429,15 @@ void SwapRawBuffer::CopyTo(
     PjRtDeviceEventPromiseRef definition_event_promise,
     PjRtDeviceEventPromiseRef src_usage_event_promise,
     absl::AnyInvocable<void(absl::Status) &&> allocation_event) {
-  ScheduleCopyTo(/*transfer_dependency_events=*/{}, std::move(dst_raw_buffer),
-                 std::move(definition_event_promise),
+  ScheduleCopyTo(/*transfer_dependency_events=*/{}, /*control_deps=*/{},
+                 std::move(dst_raw_buffer), std::move(definition_event_promise),
                  std::move(src_usage_event_promise),
                  std::move(allocation_event));
 }
 
 void SwapRawBuffer::ScheduleCopyTo(
     PjRtDeviceEventRefVector transfer_dependency_events,
-    PjRtRawBufferRef dst_raw_buffer,
+    PjRtDeviceEventRefVector control_deps, PjRtRawBufferRef dst_raw_buffer,
     PjRtDeviceEventPromiseRef definition_event_promise,
     PjRtDeviceEventPromiseRef src_usage_event_promise,
     absl::AnyInvocable<void(absl::Status) &&> allocation_event) {
@@ -450,7 +450,7 @@ void SwapRawBuffer::ScheduleCopyTo(
                                                byte_size_);
       if (std::optional<absl::StatusOr<PjRtDeviceEventRef>> maybe_h2d_event =
               common_dst->CopyChunksFromHostToDeviceAndReturnEvent(
-                  chunks, transfer_dependency_events);
+                  chunks, transfer_dependency_events, control_deps);
           maybe_h2d_event.has_value()) {
         internal::SignalAllocationEventWhenReady(
             async_work_runner_, maybe_h2d_event->status(),
@@ -463,13 +463,14 @@ void SwapRawBuffer::ScheduleCopyTo(
       }
     }
   }
-  ExecuteWhenReady(
-      PjRtDeviceEventSpan(transfer_dependency_events), async_work_runner_,
+  PjRtDeviceEventSpan deps_span(transfer_dependency_events);
+  ScopedLauncher launcher(
       [src_buf = tsl::FormRef(this), dst_raw_buffer = std::move(dst_raw_buffer),
        definition_event_promise = std::move(definition_event_promise),
        src_usage_event_promise = std::move(src_usage_event_promise),
        allocation_event = std::move(allocation_event),
-       transfer_dependency_events = transfer_dependency_events]() mutable {
+       transfer_dependency_events =
+           std::move(transfer_dependency_events)]() mutable {
         auto fail = [&](absl::Status status) {
           if (allocation_event) {
             std::move(allocation_event)(status);
@@ -528,12 +529,15 @@ void SwapRawBuffer::ScheduleCopyTo(
             std::move(h2d_event), std::move(src_buf), std::move(dst_raw_buffer),
             std::move(definition_event_promise),
             std::move(src_usage_event_promise));
-      });
+      },
+      async_work_runner_);
+  launcher.AddDependency(deps_span);
+  launcher.AddDependency(control_deps);
 }
 
 void SwapRawBuffer::ScheduleCopyFrom(
     PjRtDeviceEventRefVector transfer_dependency_events,
-    PjRtRawBufferRef src_raw_buffer,
+    PjRtDeviceEventRefVector control_deps, PjRtRawBufferRef src_raw_buffer,
     PjRtDeviceEventPromiseRef definition_event_promise,
     PjRtDeviceEventPromiseRef src_usage_event_promise,
     absl::AnyInvocable<void(absl::Status) &&> allocation_event) {
@@ -546,7 +550,7 @@ void SwapRawBuffer::ScheduleCopyFrom(
                                                byte_size_);
       if (std::optional<absl::StatusOr<PjRtDeviceEventRef>> maybe_d2h_event =
               common_src->CopyChunksFromDeviceToHostAndReturnEvent(
-                  chunks, transfer_dependency_events);
+                  chunks, transfer_dependency_events, control_deps);
           maybe_d2h_event.has_value()) {
         internal::SignalAllocationEventWhenReady(
             async_work_runner_, maybe_d2h_event->status(),
@@ -559,13 +563,14 @@ void SwapRawBuffer::ScheduleCopyFrom(
       }
     }
   }
-  ExecuteWhenReady(
-      PjRtDeviceEventSpan(transfer_dependency_events), async_work_runner_,
+  PjRtDeviceEventSpan deps_span(transfer_dependency_events);
+  ScopedLauncher launcher(
       [dst_buf = tsl::FormRef(this), src_raw_buffer = std::move(src_raw_buffer),
        definition_event_promise = std::move(definition_event_promise),
        src_usage_event_promise = std::move(src_usage_event_promise),
        allocation_event = std::move(allocation_event),
-       transfer_dependency_events = transfer_dependency_events]() mutable {
+       transfer_dependency_events =
+           std::move(transfer_dependency_events)]() mutable {
         auto fail = [&](absl::Status status) {
           if (allocation_event) {
             std::move(allocation_event)(status);
@@ -624,7 +629,10 @@ void SwapRawBuffer::ScheduleCopyFrom(
             std::move(d2h_event), std::move(dst_buf), std::move(src_raw_buffer),
             std::move(src_usage_event_promise),
             std::move(definition_event_promise));
-      });
+      },
+      async_work_runner_);
+  launcher.AddDependency(deps_span);
+  launcher.AddDependency(control_deps);
 }
 
 }  // namespace xla

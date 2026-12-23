@@ -179,15 +179,43 @@ class FakeExternalDmaRawBuffer : public PjRtRawBuffer {
       absl::AnyInvocable<void(absl::Status) &&> allocation_event) override {}
   void ScheduleCopyTo(
       PjRtDeviceEventRefVector transfer_dependency_events,
-      PjRtRawBufferRef dst_raw_buffer,
+      PjRtDeviceEventRefVector control_deps, PjRtRawBufferRef dst_raw_buffer,
       PjRtDeviceEventPromiseRef definition_event_promise,
       PjRtDeviceEventPromiseRef src_usage_event_promise,
-      absl::AnyInvocable<void(absl::Status) &&> allocation_event) override {}
+      absl::AnyInvocable<void(absl::Status) &&> allocation_event) override {
+    last_deps_ = std::move(transfer_dependency_events);
+    last_control_deps_ = std::move(control_deps);
+    definition_event_promise.SetReady();
+    src_usage_event_promise.SetReady();
+  }
   PjRtDeviceEventPtr GetRawBufferAsyncValue() override { return {}; }
+
+  const PjRtDeviceEventRefVector& last_deps() const { return last_deps_; }
+  const PjRtDeviceEventRefVector& last_control_deps() const {
+    return last_control_deps_;
+  }
 
  private:
   tsl::AsyncValueRef<Access> pending_;
   int releases_ = 0;
+  PjRtDeviceEventRefVector last_deps_;
+  PjRtDeviceEventRefVector last_control_deps_;
+};
+
+class FakeDeviceEventPromise : public PjRtDeviceEventPromise {
+ public:
+  PjRtDeviceEventPtr event() const override { return {}; }
+
+  void Set(PjRtDeviceEventRef event) override {}
+
+  void SetError(absl::Status s) override {}
+
+  void SetReady() override { ready_ = true; }
+
+  bool ready() const { return ready_; }
+
+ private:
+  bool ready_ = false;
 };
 
 tsl::AsyncValueRef<PjRtRawBufferInterface::ExternalDmaAccess>
@@ -338,6 +366,57 @@ TEST(RawBufferTest, ExternalDmaAccessOlderPlugin) {
   ASSERT_TRUE(access.IsError());
   EXPECT_THAT(access.GetError(),
               absl_testing::StatusIs(absl::StatusCode::kUnimplemented));
+}
+
+TEST(RawBufferTest, ScheduleCopyToForeignVtableForwardsControlDeps) {
+  auto src = tsl::MakeRef<FakeExternalDmaRawBuffer>(/*foreign=*/true);
+  auto dst = tsl::MakeRef<FakeExternalDmaRawBuffer>(/*foreign=*/true);
+  tsl::AsyncValueRef<bool> dep = tsl::MakeAvailableAsyncValueRef<bool>(true);
+  tsl::AsyncValueRef<bool> control_dep =
+      tsl::MakeConstructedAsyncValueRef<bool>(false);
+  auto def_promise = tsl::MakeRef<FakeDeviceEventPromise>();
+  auto usage_promise = tsl::MakeRef<FakeDeviceEventPromise>();
+
+  static_cast<PjRtRawBufferInterface*>(src.get())->ScheduleCopyTo(
+      {PjRtDeviceEventRef(dep)}, {PjRtDeviceEventRef(control_dep)}, dst,
+      PjRtDeviceEventPromiseRef(def_promise),
+      PjRtDeviceEventPromiseRef(usage_promise), /*allocation_event=*/{});
+
+  ASSERT_EQ(src->last_deps().size(), 1);
+  EXPECT_EQ(src->last_deps()[0].down_cast<bool>().value(), dep.GetAsyncValue());
+  ASSERT_EQ(src->last_control_deps().size(), 1);
+  EXPECT_EQ(src->last_control_deps()[0].down_cast<bool>().value(),
+            control_dep.GetAsyncValue());
+  EXPECT_TRUE(def_promise->ready());
+  EXPECT_TRUE(usage_promise->ready());
+  control_dep.SetStateConcrete();
+}
+
+TEST(RawBufferTest, ScheduleCopyToCApiNullTransferDepsForwardsControlDeps) {
+  auto src = tsl::MakeRef<FakeExternalDmaRawBuffer>(/*foreign=*/true);
+  auto dst = tsl::MakeRef<FakeExternalDmaRawBuffer>(/*foreign=*/true);
+  tsl::AsyncValueRef<bool> control_dep =
+      tsl::MakeConstructedAsyncValueRef<bool>(false);
+  PjRtDeviceEventRefVector control_deps = {PjRtDeviceEventRef(control_dep)};
+  auto def_promise = tsl::MakeRef<FakeDeviceEventPromise>();
+  auto usage_promise = tsl::MakeRef<FakeDeviceEventPromise>();
+  def_promise->vtable->inc_ref(def_promise.get());
+  usage_promise->vtable->inc_ref(usage_promise.get());
+
+  src->vtable->schedule_copy_to(
+      src.get(), /*transfer_dependency_events=*/nullptr, &control_deps.ToC(),
+      dst.get(), def_promise.get(), usage_promise.get(),
+      /*allocation_event_callback=*/nullptr,
+      /*allocation_event_user_data=*/nullptr);
+
+  EXPECT_TRUE(control_deps.empty());
+  EXPECT_TRUE(src->last_deps().empty());
+  ASSERT_EQ(src->last_control_deps().size(), 1);
+  EXPECT_EQ(src->last_control_deps()[0].down_cast<bool>().value(),
+            control_dep.GetAsyncValue());
+  EXPECT_TRUE(def_promise->ready());
+  EXPECT_TRUE(usage_promise->ready());
+  control_dep.SetStateConcrete();
 }
 
 }  // namespace xla

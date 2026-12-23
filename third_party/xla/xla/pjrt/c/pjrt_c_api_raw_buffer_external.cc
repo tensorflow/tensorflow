@@ -242,7 +242,7 @@ void PjRtCApiRawBuffer::CopyTo(
 
 void PjRtCApiRawBuffer::ScheduleCopyTo(
     PjRtDeviceEventRefVector transfer_dependency_events,
-    PjRtRawBufferRef dst_raw_buffer,
+    PjRtDeviceEventRefVector control_deps, PjRtRawBufferRef dst_raw_buffer,
     PjRtDeviceEventPromiseRef definition_event_promise,
     PjRtDeviceEventPromiseRef src_usage_event_promise,
     absl::AnyInvocable<void(absl::Status) &&> allocation_event) {
@@ -252,9 +252,9 @@ void PjRtCApiRawBuffer::ScheduleCopyTo(
   }
 
   static_cast<PjRtRawBufferInterface*>(c_buffer_)->ScheduleCopyTo(
-      std::move(transfer_dependency_events), std::move(dst_raw_buffer),
-      std::move(definition_event_promise), std::move(src_usage_event_promise),
-      std::move(allocation_event));
+      std::move(transfer_dependency_events), std::move(control_deps),
+      std::move(dst_raw_buffer), std::move(definition_event_promise),
+      std::move(src_usage_event_promise), std::move(allocation_event));
 }
 
 PjRtDeviceEventPtr PjRtCApiRawBuffer::GetRawBufferAsyncValue() {
