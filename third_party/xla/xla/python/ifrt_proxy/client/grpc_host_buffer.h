@@ -26,7 +26,6 @@
 #include "xla/pjrt/semaphore.h"
 #include "xla/python/ifrt_proxy/client/host_buffer.h"
 #include "xla/python/ifrt_proxy/common/grpc_ifrt_service.grpc.pb.h"
-#include "xla/python/ifrt_proxy/common/ifrt_service.pb.h"
 #include "xla/tsl/concurrency/future.h"
 #include "tsl/platform/unbounded_work_queue.h"
 
@@ -38,7 +37,7 @@ class GrpcClientHostBufferStore : public ClientHostBufferStore {
  public:
   GrpcClientHostBufferStore(
       std::shared_ptr<grpc::GrpcIfrtService::StubInterface> stub,
-      IfrtProxyVersion version, uint64_t session_id);
+      uint64_t session_id);
 
   ~GrpcClientHostBufferStore() override;
 
@@ -53,7 +52,6 @@ class GrpcClientHostBufferStore : public ClientHostBufferStore {
   tsl::Future<> StoreToDisk(uint64_t handle, absl::string_view data);
 
   const std::shared_ptr<grpc::GrpcIfrtService::StubInterface> stub_;
-  const IfrtProxyVersion version_;
   const uint64_t session_id_;
 
   // Implementation note: `work_queue_` may have closures that invoke

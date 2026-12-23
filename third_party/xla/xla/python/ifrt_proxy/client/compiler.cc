@@ -211,20 +211,11 @@ Compiler::CreateExecutableFromResponse(
       response->loaded_host_callback_handles().end());
 
   std::vector<xla::ifrt::Device*> devices;
-  if (rpc_helper_->protocol_version() < protocol_version::kExecutableDevices) {
-    devices.reserve(response->addressable_device_ids_size());
-    for (const int32_t device_id : response->addressable_device_ids()) {
-      ABSL_ASSIGN_OR_RETURN(xla::ifrt::Device* const device,
-                       client_->LookupDevice(DeviceId(device_id)));
-      devices.push_back(device);
-    }
-  } else {
-    devices.reserve(response->device_ids_size());
-    for (const int32_t device_id : response->device_ids()) {
-      ABSL_ASSIGN_OR_RETURN(xla::ifrt::Device* const device,
-                       client_->LookupDevice(DeviceId(device_id)));
-      devices.push_back(device);
-    }
+  devices.reserve(response->device_ids_size());
+  for (const int32_t device_id : response->device_ids()) {
+    ABSL_ASSIGN_OR_RETURN(xla::ifrt::Device* const device,
+                     client_->LookupDevice(DeviceId(device_id)));
+    devices.push_back(device);
   }
   std::optional<DeviceListRef> device_list;
   if (!devices.empty()) {

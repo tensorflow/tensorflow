@@ -25,39 +25,7 @@ namespace protocol_version {
 enum {
   // There should not be any references to kAncient and earlier versions in the
   // code base.
-  kAncient = 15,
-
-  // kExecutableDevices adds a devices() method to Executable.
-  kExecutableDevices = 16,
-
-  // Optimize large transfers with the proxy-server and client in the same
-  // machine to by using the file system.
-  kGrpcAllowLargeTransferOptimizationViaSharedDirectory = 17,
-
-  // kLoadedExecutableGetCostAnalysis implements GetCostAnalysis in Executable.
-  kLoadedExecutableGetCostAnalysis = 18,
-
-  // kLoadedExecutableGetHumanReadableProgramText implements
-  // GetHumanReadableProgramText in Executable.
-  kLoadedExecutableGetHumanReadableProgramText = 19,
-
-  // kMpmdLoadedExecutableMethods implements MpmdLoadedExecutable methods such
-  // as GetMpmdAddressableDevices, GetMpmdCompiledMemoryStats, and
-  // GetMpmdCostAnalysis.
-  kMpmdLoadedExecutableMethods = 20,
-
-  // kExecuteResult adds a separate request/response type for Execution
-  // results to return extra information such as device time measurement.
-  kExecuteResult = 21,
-
-  // kDevicePlatformName adds a PlatformName() method to Device.
-  kDevicePlatformName = 22,
-
-  // MakeArrayFromHostBuffer supports a layout argument.
-  kMakeArrayFromHostBufferWithLayout = 23,
-
-  // kBitcastArrays adds support for `Client::BitcastArrays`.
-  kBitcastArrays = 24,
+  kAncient = 24,
 
   // kLoadedExecutableDeleteOptions adds support for
   // `LoadedExecutable::SetDeleteOptions`.
@@ -87,12 +55,12 @@ constexpr int kCurrent = kSentiel - 1;
 
 // The minimum and maximum protocol_version that the current client code
 // understands.
-inline constexpr int kClientMin = kExecutableDevices;
+inline constexpr int kClientMin = kLoadedExecutableDeleteOptions;
 inline constexpr int kClientMax = kCurrent;
 
 // The minimum and maximum protocol_version that the current server code
 // understands.
-inline constexpr int kServerMin = kExecutableDevices;
+inline constexpr int kServerMin = kLoadedExecutableDeleteOptions;
 inline constexpr int kServerMax = kCurrent;
 
 }  // namespace protocol_version

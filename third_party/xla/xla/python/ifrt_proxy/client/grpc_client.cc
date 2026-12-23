@@ -153,8 +153,7 @@ absl::StatusOr<std::unique_ptr<Client>> AttemptConnection(
   ABSL_ASSIGN_OR_RETURN(auto init_response, init_response_future.Await());
 
   auto host_buffer_store = std::make_unique<GrpcClientHostBufferStore>(
-      CreateGrpcStub(server_address), metadata.version(),
-      init_response->session_id());
+      CreateGrpcStub(server_address), init_response->session_id());
 
   rpc_helper->set_host_buffer_store(std::move(host_buffer_store));
 

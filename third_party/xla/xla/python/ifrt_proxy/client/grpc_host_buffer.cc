@@ -37,7 +37,6 @@
 #include "xla/python/ifrt_proxy/common/grpc_ifrt_service.pb.h"
 #include "xla/python/ifrt_proxy/common/prof_util.h"
 #include "xla/python/ifrt_proxy/common/transfer_util.h"
-#include "xla/python/ifrt_proxy/common/versions.h"
 #include "xla/tsl/concurrency/future.h"
 #include "xla/tsl/platform/env.h"
 #include "xla/tsl/protobuf/status.pb.h"
@@ -72,9 +71,8 @@ ScopedAcquireSemaphore(std::optional<xla::Semaphore>& semaphore) {
 
 GrpcClientHostBufferStore::GrpcClientHostBufferStore(
     std::shared_ptr<grpc::GrpcIfrtService::StubInterface> stub,
-    IfrtProxyVersion version, uint64_t session_id)
+    uint64_t session_id)
     : stub_(std::move(stub)),
-      version_(std::move(version)),
       session_id_(session_id),
       work_queue_(std::make_unique<tsl::UnboundedWorkQueue>(
           tsl::Env::Default(), "HostBufferStoreLookupsWorkQueue")) {
@@ -137,13 +135,10 @@ tsl::Future<> GrpcClientHostBufferStore::StoreToDisk(uint64_t handle,
 
 tsl::Future<> GrpcClientHostBufferStore::Store(uint64_t handle,
                                                absl::string_view data) {
-  if (version_.protocol_version() >=
-      protocol_version::kGrpcAllowLargeTransferOptimizationViaSharedDirectory) {
-    int64_t threshold = GetGlobalClientFlags()
-                            ->grpc_large_transfer_optimization_threshold_bytes;
-    if (data.size() >= threshold) {
-      return StoreToDisk(handle, data);
-    }
+  int64_t threshold =
+      GetGlobalClientFlags()->grpc_large_transfer_optimization_threshold_bytes;
+  if (data.size() >= threshold) {
+    return StoreToDisk(handle, data);
   }
 
   auto [promise, future] = tsl::MakePromise<>();

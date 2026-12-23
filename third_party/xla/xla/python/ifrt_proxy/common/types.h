@@ -22,7 +22,6 @@
 
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
-#include "xla/pjrt/pjrt_common.h"
 #include "xla/python/ifrt/array.h"
 #include "xla/python/ifrt/client.h"
 #include "xla/python/ifrt/sharding.h"
@@ -53,10 +52,6 @@ proto::SingleDeviceShardSemantics ToSingleDeviceShardSemanticsProto(
 
 absl::StatusOr<Client::HashMode> FromHashModeProto(proto::HashMode m);
 proto::HashMode ToHashModeProto(Client::HashMode m);
-
-absl::StatusOr<xla::PjRtValueType> FromVariantProto(
-    const proto::Variant& variant_proto);
-absl::StatusOr<proto::Variant> ToVariantProto(const xla::PjRtValueType& value);
 
 std::vector<int64_t> FromByteStridesProto(const proto::ByteStrides& strides);
 proto::ByteStrides ToByteStridesProto(absl::Span<const int64_t> strides);

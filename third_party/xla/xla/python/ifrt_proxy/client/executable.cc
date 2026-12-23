@@ -633,12 +633,6 @@ LoadedExecutable::GetHloModules() const {
 
 absl::StatusOr<xla::ifrt::AttributeMap> LoadedExecutable::GetCostAnalysis()
     const {
-  if (rpc_helper_->protocol_version() <
-      protocol_version::kLoadedExecutableGetCostAnalysis) {
-    return absl::UnimplementedError(
-        "LoadedExecutable::GetCostAnalysis() is unimplemented by IFRT proxy");
-  }
-
   absl::MutexLock l(cost_analysis_mu_);
   if (!cost_analysis_response_.has_value()) {
     auto req = std::make_unique<LoadedExecutableCostAnalysisRequest>();
@@ -666,13 +660,6 @@ absl::StatusOr<xla::ifrt::AttributeMap> LoadedExecutable::GetCostAnalysis()
 
 absl::StatusOr<std::string> LoadedExecutable::GetHumanReadableProgramText()
     const {
-  if (rpc_helper_->protocol_version() <
-      protocol_version::kLoadedExecutableGetHumanReadableProgramText) {
-    return absl::UnimplementedError(
-        "LoadedExecutable::GetHumanReadableProgramText() is unimplemented by "
-        "IFRT proxy");
-  }
-
   absl::MutexLock l(human_readable_program_text_mu_);
   if (!human_readable_program_text_.has_value()) {
     auto req =
@@ -755,13 +742,12 @@ LoadedExecutable::Execute(absl::Span<xla::ifrt::ArrayRef> args,
     req->mutable_execute_options()->set_fill_status(true);
   }
 
-  // Starting version 6, the server populates the status future only if it was
-  // explicitly requested via `options.fill_status`.
+  // The server populates the status future only if it was explicitly requested
+  // via `options.fill_status`.
   const bool result_needs_exec_status = req->execute_options().fill_status();
 
-  // The client generates handles if the protocol version is sufficiently newer,
-  // and we've already seen at least one response from an execute (and thus know
-  // the number of handles to generate).
+  // The client generates handles if we've already seen at least one response
+  // from an execute (and thus know the number of handles to generate).
   const bool client_generated_handles =
       output_spec_cache_->Retrieve().has_value();
 
@@ -893,9 +879,6 @@ std::optional<DeviceListRef> LoadedExecutable::devices() const {
 
 tsl::Future<> LoadedExecutable::FetchExecuteResult(
     uint64_t status_handle, std::optional<uint64_t> device_time_key) {
-  if (rpc_helper_->protocol_version() < protocol_version::kExecuteResult) {
-    return rpc_helper_->CheckFuture(status_handle);
-  }
   auto req = std::make_unique<LoadedExecutableFetchExecuteResultRequest>();
   req->set_result_status_handle(status_handle);
 

@@ -43,7 +43,6 @@
 #include "xla/python/ifrt_proxy/client/executable.h"
 #include "xla/python/ifrt_proxy/client/rpc_helper.h"
 #include "xla/python/ifrt_proxy/common/ifrt_service.pb.h"
-#include "xla/python/ifrt_proxy/common/versions.h"
 #include "xla/tsl/concurrency/future.h"
 #include "xla/tsl/concurrency/ref_count.h"
 #include "xla/tsl/platform/status_to_from_proto.h"
@@ -130,13 +129,6 @@ MpmdLoadedExecutable::~MpmdLoadedExecutable() {
 absl::StatusOr<
     absl::flat_hash_map<std::string, absl::Span<xla::ifrt::Device* const>>>
 MpmdLoadedExecutable::GetMpmdAddressableDevices() const {
-  if (rpc_helper_->protocol_version() <
-      protocol_version::kMpmdLoadedExecutableMethods) {
-    return absl::UnimplementedError(
-        "LoadedExecutable::GetMpmdAddressableDevices() is unimplemented by "
-        "IFRT proxy");
-  }
-
   if (!mpmd_addressable_devices_.ok()) {
     return mpmd_addressable_devices_.status();
   }
@@ -153,12 +145,6 @@ MpmdLoadedExecutable::GetMpmdAddressableDevices() const {
 
 absl::StatusOr<absl::flat_hash_map<std::string, xla::CompiledMemoryStats>>
 MpmdLoadedExecutable::GetMpmdCompiledMemoryStats() const {
-  if (rpc_helper_->protocol_version() <
-      protocol_version::kMpmdLoadedExecutableMethods) {
-    return absl::UnimplementedError(
-        "LoadedExecutable::GetMpmdCompiledMemoryStats() is unimplemented by "
-        "IFRT proxy");
-  }
   auto info = mpmd_metadata_future_.Await();
   if (!info.ok()) {
     return info.status();
@@ -176,12 +162,6 @@ MpmdLoadedExecutable::GetMpmdHloModules() const {
 
 absl::StatusOr<absl::flat_hash_map<std::string, xla::ifrt::AttributeMap>>
 MpmdLoadedExecutable::GetMpmdCostAnalysis() const {
-  if (rpc_helper_->protocol_version() <
-      protocol_version::kMpmdLoadedExecutableMethods) {
-    return absl::UnimplementedError(
-        "LoadedExecutable::GetMpmdCostAnalysis() is unimplemented by IFRT "
-        "proxy");
-  }
   absl::MutexLock l(mpmd_cost_analysis_mu_);
   if (!mpmd_cost_analysis_response_.has_value()) {
     auto req = std::make_unique<LoadedExecutableMpmdCostAnalysisRequest>();

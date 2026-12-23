@@ -84,10 +84,6 @@ message IfrtRequest {
         loaded_executable_cost_analysis_request = 28;
     LoadedExecutableHumanReadableProgramTextRequest
         loaded_executable_human_readable_program_text_request = 29;
-    LoadedExecutableDeleteRequest loaded_executable_delete_request = 16
-        [deprecated = true];
-    LoadedExecutableIsDeletedRequest loaded_executable_is_deleted_request = 17
-        [deprecated = true];
     LoadedExecutableDestructRequest loaded_executable_destruct_request = 18;
 
     // ===== MpmdLoadedExecutable =====
@@ -108,7 +104,7 @@ message IfrtRequest {
     HashValuesRequest hash_values_request = 36;
   }
 
-  reserved 10;
+  reserved 10, 16, 17;
 }
 
 // Next ID: 38.
@@ -157,9 +153,6 @@ message IfrtResponse {
         loaded_executable_cost_analysis_response = 28;
     LoadedExecutableHumanReadableProgramTextResponse
         loaded_executable_human_readable_program_text_response = 29;
-    LoadedExecutableDeleteResponse loaded_executable_delete_response = 16;
-    LoadedExecutableIsDeletedResponse loaded_executable_is_deleted_response =
-        17;
     LoadedExecutableDestructResponse loaded_executable_destruct_response = 18;
 
     // ===== MpmdLoadedExecutable =====
@@ -180,7 +173,7 @@ message IfrtResponse {
     HashValuesResponse hash_values_response = 36;
   }
 
-  reserved 10;
+  reserved 10, 16, 17;
 }
 
 // Metadata of an IFRT Request.
@@ -646,7 +639,7 @@ message LoadedExecutableHumanReadableProgramTextResponse {
 
 // Mirrors `LoadedExecutable::Execute`. Returns output array handles and a
 // future handle that becomes ready when the execution completes. The latter can
-// be checked by issuing `CheckFutureRequest`.
+// be checked by issuing `LoadedExecutableFetchExecuteResultRequest`.
 message LoadedExecutableExecuteRequest {
   fixed64 loaded_executable_handle = 1;
   repeated fixed64 args_handles = 2;
@@ -677,23 +670,6 @@ message LoadedExecutableFetchExecuteResultRequest {
 message LoadedExecutableFetchExecuteResultResponse {
   // Map from device types to device time in microseconds.
   map<string, double> device_time = 1;
-}
-
-// Mirrors `LoadedExecutable::Delete`. Returns a handle of a future that becomes
-// ready when the deletion completes.
-message LoadedExecutableDeleteRequest {
-  fixed64 loaded_executable_handle = 1;
-}
-message LoadedExecutableDeleteResponse {
-  fixed64 future_handle = 1;
-}
-
-// Mirrors `LoadedExecutable::IsDeleted`.
-message LoadedExecutableIsDeletedRequest {
-  fixed64 loaded_executable_handle = 1;
-}
-message LoadedExecutableIsDeletedResponse {
-  bool is_deleted = 1;
 }
 
 // Mirrors `LoadedExecutable::DeleteOptions`.

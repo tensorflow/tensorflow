@@ -56,7 +56,6 @@
 #include "xla/python/ifrt_proxy/common/ifrt_service.pb.h"
 #include "xla/python/ifrt_proxy/common/types.h"
 #include "xla/python/ifrt_proxy/common/types.pb.h"
-#include "xla/python/ifrt_proxy/common/versions.h"
 #include "xla/python/pjrt_ifrt/pjrt_layout.h"
 #include "xla/status_macros.h"
 #include "xla/tsl/concurrency/future.h"
@@ -175,11 +174,6 @@ absl::StatusOr<xla::ifrt::ArrayRef> Array::MakeArrayFromHostBuffer(
                                     rpc_helper->ifrt_serdes_version()));
   std::shared_ptr<const xla::PjRtLayout> pjrt_layout;
   if (layout != nullptr) {
-    if (rpc_helper->protocol_version() <
-        protocol_version::kMakeArrayFromHostBufferWithLayout) {
-      return absl::InvalidArgumentError(
-          "Custom layout is not supported in the current protocol version.");
-    }
     ABSL_RETURN_IF_ERROR(layout->ToProto(*req->mutable_layout(),
                                     rpc_helper->ifrt_serdes_version()));
     ABSL_ASSIGN_OR_RETURN(xla::ifrt::Shape shard_shape,
@@ -588,12 +582,6 @@ absl::StatusOr<std::vector<xla::ifrt::ArrayRef>> Array::BitcastArrays(
                                         {{"n_arrays", n_arrays}});
   });
 
-  if (rpc_helper->protocol_version() < protocol_version::kBitcastArrays) {
-    return absl::UnimplementedError(
-        absl::StrCat("BitcastArrays bitcast requires protocol version ",
-                     protocol_version::kBitcastArrays, ", but the server has ",
-                     rpc_helper->protocol_version()));
-  }
   if (arrays.size() != specs.size()) {
     return absl::InvalidArgumentError(absl::StrCat(
         "BitcastArrays requires arrays and specs to have same size, but got ",

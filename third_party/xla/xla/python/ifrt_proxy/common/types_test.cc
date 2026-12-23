@@ -15,13 +15,9 @@
 #include "xla/python/ifrt_proxy/common/types.h"
 
 #include <cstdint>
-#include <string>
 #include <vector>
 
-#include <gmock/gmock.h>
 #include <gtest/gtest.h>
-#include "absl/status/status_matchers.h"
-#include "xla/pjrt/pjrt_common.h"
 #include "xla/python/ifrt/client.h"
 #include "xla/python/ifrt_proxy/common/types.pb.h"
 #include "xla/tsl/platform/statusor.h"
@@ -31,23 +27,6 @@ namespace xla {
 namespace ifrt {
 namespace proxy {
 namespace {
-
-class VariantTest : public testing::TestWithParam<xla::PjRtValueType> {};
-
-TEST_P(VariantTest, ToFromVariantProto) {
-  const auto& variant = GetParam();
-  TF_ASSERT_OK_AND_ASSIGN(proto::Variant variant_proto,
-                          ToVariantProto(variant));
-  EXPECT_THAT(FromVariantProto(variant_proto),
-              absl_testing::IsOkAndHolds(variant));
-}
-
-INSTANTIATE_TEST_SUITE_P(
-    Variant, VariantTest,
-    testing::Values(xla::PjRtValueType(std::string("foo")),
-                    xla::PjRtValueType(static_cast<int64_t>(1234)),
-                    xla::PjRtValueType(std::vector<int64_t>{1, 2}),
-                    xla::PjRtValueType(3.14f)));
 
 class ByteStridesTest : public testing::TestWithParam<std::vector<int64_t>> {};
 

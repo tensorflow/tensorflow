@@ -1113,11 +1113,6 @@ TEST_P(IfrtBackendHandlerTest, CopyArrays) {
 }
 
 TEST_P(IfrtBackendHandlerTest, BitcastArrays) {
-  if (Version().protocol_version() < protocol_version::kBitcastArrays) {
-    GTEST_SKIP() << "BitcastArrays is not supported in protocol version "
-                 << Version().protocol_version();
-  }
-
   Shape shape1({});
   auto layout1 = std::make_shared<const xla::PjRtLayout>(
       xla::LayoutUtil::MakeDescendingLayout(0));
@@ -1823,16 +1818,12 @@ TEST_P(IfrtBackendHandlerTest, LoadedExecutableExecute) {
     if (handle == 0) {
       return absl::InternalError("Test error, future handle is 0");
     }
-    if (Version().protocol_version() >= protocol_version::kExecuteResult) {
-      auto request = NewIfrtRequest(NewOpId());
-      request->mutable_loaded_executable_fetch_execute_result_request()
-          ->set_result_status_handle(handle);
-      ABSL_ASSIGN_OR_RETURN(std::shared_ptr<IfrtResponse> response,
-                       CallBackend(std::move(request)));
-      return tsl::StatusFromProto(response->response_metadata().status());
-    } else {
-      return CheckFuture(handle);
-    }
+    auto request = NewIfrtRequest(NewOpId());
+    request->mutable_loaded_executable_fetch_execute_result_request()
+        ->set_result_status_handle(handle);
+    ABSL_ASSIGN_OR_RETURN(std::shared_ptr<IfrtResponse> response,
+                     CallBackend(std::move(request)));
+    return tsl::StatusFromProto(response->response_metadata().status());
   };
 
   EXPECT_THAT(
@@ -1846,9 +1837,8 @@ TEST_P(IfrtBackendHandlerTest, LoadedExecutableExecute) {
   EXPECT_THAT(
       check_execution_result(
           response->loaded_executable_execute_response().status_handle()),
-      absl_testing::StatusIs(
-          absl::StatusCode::kNotFound,
-          MatchesRegex("Unknown (future|result status) handle.*")));
+      absl_testing::StatusIs(absl::StatusCode::kNotFound,
+                             MatchesRegex("Unknown result status handle.*")));
 }
 
 TEST_P(IfrtBackendHandlerTest, LoadedExecutableExecuteErrorWithClientHandles) {
@@ -1913,14 +1903,10 @@ TEST_P(IfrtBackendHandlerTest, LoadedExecutableExecuteErrorWithClientHandles) {
 
   {
     const uint64_t handle = kFirstResultHandle + kNumOutputs;
-    if (Version().protocol_version() >= protocol_version::kExecuteResult) {
-      auto request = NewIfrtRequest(NewOpId());
-      request->mutable_loaded_executable_fetch_execute_result_request()
-          ->set_result_status_handle(handle);
-      EXPECT_THAT(CallBackend(std::move(request)), status_is_err);
-    } else {
-      EXPECT_THAT(CheckFuture(handle), status_is_err);
-    }
+    auto request = NewIfrtRequest(NewOpId());
+    request->mutable_loaded_executable_fetch_execute_result_request()
+        ->set_result_status_handle(handle);
+    EXPECT_THAT(CallBackend(std::move(request)), status_is_err);
   }
 
   for (int i = 0; i < kNumOutputs; ++i) {
@@ -1932,10 +1918,6 @@ TEST_P(IfrtBackendHandlerTest, LoadedExecutableDeviceTime) {
   if (tsl::kIsOpenSource) {
     GTEST_SKIP()
         << "DeviceTimeMeasurement implementation isn't available in OSS.";
-  }
-  if (Version().protocol_version() < protocol_version::kExecuteResult) {
-    GTEST_SKIP()
-        << "Device time measurement is not supported in this protocol version";
   }
 
   MockLoadedExecutable* executable;
@@ -2391,32 +2373,24 @@ TEST_P(IfrtBackendHandlerTest, CompileSuccessWithMpmdAddressableDevices) {
   mpmd_addressable_devices_map["mesh1"] = absl::MakeConstSpan(mesh1_devices);
   mpmd_addressable_devices_map["mesh2"] = absl::MakeConstSpan(mesh2_devices);
 
-  if (Version().protocol_version() >=
-      protocol_version::kMpmdLoadedExecutableMethods) {
-    EXPECT_CALL(*executable, GetMpmdAddressableDevices())
-        .WillOnce(Return(mpmd_addressable_devices_map));
-  }
+  EXPECT_CALL(*executable, GetMpmdAddressableDevices())
+      .WillOnce(Return(mpmd_addressable_devices_map));
 
   TF_ASSERT_OK_AND_ASSIGN(CompileResponse response,
                           CompileTestLoadedExecutable(std::move(executable)));
 
-  if (Version().protocol_version() >=
-      protocol_version::kMpmdLoadedExecutableMethods) {
-    EXPECT_THAT(response, Partially(EquivToProto(R"pb(
+  EXPECT_THAT(response, Partially(EquivToProto(R"pb(
+                mpmd_addressable_devices {
                   mpmd_addressable_devices {
-                    mpmd_addressable_devices {
-                      key: "mesh1"
-                      value { mpmd_addressable_device_ids: 0 }
-                    }
-                    mpmd_addressable_devices {
-                      key: "mesh2"
-                      value { mpmd_addressable_device_ids: 1 }
-                    }
+                    key: "mesh1"
+                    value { mpmd_addressable_device_ids: 0 }
                   }
-                )pb")));
-  } else {
-    EXPECT_FALSE(response.has_mpmd_addressable_devices());
-  }
+                  mpmd_addressable_devices {
+                    key: "mesh2"
+                    value { mpmd_addressable_device_ids: 1 }
+                  }
+                }
+              )pb")));
 }
 
 TEST_P(IfrtBackendHandlerTest, CancelExecution) {
@@ -2666,11 +2640,6 @@ TEST_P(IfrtBackendHandlerTest, HashValues) {
 }
 
 TEST_P(IfrtBackendHandlerTest, CompileReportsMpmdAddressableDevicesError) {
-  if (Version().protocol_version() <
-      protocol_version::kMpmdLoadedExecutableMethods) {
-    GTEST_SKIP() << "Requires protocol version "
-                 << protocol_version::kMpmdLoadedExecutableMethods;
-  }
   auto executable = std::make_unique<MockMpmdLoadedExecutable>();
 
   ON_CALL(*executable, name()).WillByDefault(Return("mpmd_exec"));

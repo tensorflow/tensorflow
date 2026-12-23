@@ -61,9 +61,9 @@ namespace ifrt {
 namespace proxy {
 namespace {
 
-IfrtProxyVersion Version(int protocol_version = protocol_version::kClientMax) {
+IfrtProxyVersion Version() {
   IfrtProxyVersion version;
-  version.set_protocol_version(protocol_version);
+  version.set_protocol_version(protocol_version::kClientMax);
   version.set_ifrt_serdes_version_number(
       SerDesVersion::current().version_number().value());
   return version;
@@ -188,24 +188,6 @@ TEST_F(MpmdLoadedExecutableTest, GetMpmdAddressableDevicesError) {
       absl_testing::StatusIs(absl::StatusCode::kInternal, "injected error"));
 }
 
-TEST_F(MpmdLoadedExecutableTest, GetMpmdAddressableDevicesVersionCheck) {
-  rpc_helper_ = std::make_shared<RpcHelper>(
-      Version(protocol_version::kMpmdLoadedExecutableMethods - 1), session_);
-  SetupConstructorExpectations(1234);
-
-  MpmdLoadedExecutable executable(
-      &client_, rpc_helper_, /*handle=*/1234, /*name=*/"mpmd_foo",
-      /*devices=*/{},
-      /*addressable_devices=*/{},
-      /*mpmd_addressable_devices=*/absl::InternalError("injected error"),
-      /*fingerprint=*/"fingerprint",
-      /*loaded_host_callbacks=*/{}, /*loaded_host_callback_handles=*/{});
-
-  EXPECT_THAT(executable.GetMpmdAddressableDevices(),
-              absl_testing::StatusIs(absl::StatusCode::kUnimplemented,
-                                     HasSubstr("GetMpmdAddressableDevices")));
-}
-
 TEST_F(MpmdLoadedExecutableTest, GetMpmdCompiledMemoryStatsSuccess) {
   IfrtResponse response;
   ASSERT_TRUE(TextFormat::ParseFromString(
@@ -256,31 +238,6 @@ TEST_F(MpmdLoadedExecutableTest, GetMpmdCompiledMemoryStatsRpcError) {
   EXPECT_THAT(executable.GetMpmdCompiledMemoryStats(),
               absl_testing::StatusIs(absl::StatusCode::kUnavailable,
                                      HasSubstr("RPC failed")));
-}
-
-TEST_F(MpmdLoadedExecutableTest, GetMpmdCompiledMemoryStatsVersionCheck) {
-  rpc_helper_ = std::make_shared<RpcHelper>(
-      Version(protocol_version::kMpmdLoadedExecutableMethods - 1), session_);
-  ExpectBaseMetadataCall(1234);
-  EXPECT_CALL(*session_, Enqueue(Pointee(Partially(EquivToProto(
-                             R"pb(loaded_executable_mpmd_metadata_request {
-                                    mpmd_loaded_executable_handle: 1234
-                                  })pb")))))
-      .WillOnce(Return(tsl::Future<ClientSession::Response>(
-          absl::UnimplementedError("Should not be called"))));
-  ExpectDestructorCall(1234);
-
-  MpmdLoadedExecutable executable(
-      &client_, rpc_helper_, /*handle=*/1234, /*name=*/"mpmd_foo",
-      /*devices=*/{},
-      /*addressable_devices=*/{}, /*mpmd_addressable_devices=*/
-      absl::flat_hash_map<std::string, std::vector<xla::ifrt::Device*>>(),
-      /*fingerprint=*/"fingerprint",
-      /*loaded_host_callbacks=*/{}, /*loaded_host_callback_handles=*/{});
-
-  EXPECT_THAT(executable.GetMpmdCompiledMemoryStats(),
-              absl_testing::StatusIs(absl::StatusCode::kUnimplemented,
-                                     HasSubstr("GetMpmdCompiledMemoryStats")));
 }
 
 TEST_F(MpmdLoadedExecutableTest, GetMpmdHloModules) {
@@ -363,30 +320,6 @@ TEST_F(MpmdLoadedExecutableTest, GetMpmdCostAnalysisRpcError) {
   EXPECT_THAT(executable.GetMpmdCostAnalysis(),
               absl_testing::StatusIs(absl::StatusCode::kUnavailable,
                                      HasSubstr("RPC failed")));
-}
-
-TEST_F(MpmdLoadedExecutableTest, GetMpmdCostAnalysisVersionCheck) {
-  rpc_helper_ = std::make_shared<RpcHelper>(
-      Version(protocol_version::kMpmdLoadedExecutableMethods - 1), session_);
-  SetupConstructorExpectations(1234);
-
-  EXPECT_CALL(*session_, Enqueue(Pointee(Partially(EquivToProto(
-                             R"pb(loaded_executable_mpmd_cost_analysis_request {
-                                    loaded_executable_handle: 1234
-                                  })pb")))))
-      .Times(0);
-
-  MpmdLoadedExecutable executable(
-      &client_, rpc_helper_, /*handle=*/1234, /*name=*/"mpmd_foo",
-      /*devices=*/{},
-      /*addressable_devices=*/{}, /*mpmd_addressable_devices=*/
-      absl::flat_hash_map<std::string, std::vector<xla::ifrt::Device*>>(),
-      /*fingerprint=*/"fingerprint",
-      /*loaded_host_callbacks=*/{}, /*loaded_host_callback_handles=*/{});
-
-  EXPECT_THAT(executable.GetMpmdCostAnalysis(),
-              absl_testing::StatusIs(absl::StatusCode::kUnimplemented,
-                                     HasSubstr("GetMpmdCostAnalysis")));
 }
 
 }  // namespace

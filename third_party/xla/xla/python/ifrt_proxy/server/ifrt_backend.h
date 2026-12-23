@@ -248,10 +248,6 @@ class IfrtBackend final : public BackendInterface {
       ArrayStore::Reservation& asr, std::unique_ptr<IfrtRequest> request);
   tsl::Future<Response> HandleLoadedExecutableFetchExecuteResultRequest(
       std::unique_ptr<IfrtRequest> request);
-  absl::StatusOr<Response> HandleLoadedExecutableDeleteRequest(
-      std::unique_ptr<IfrtRequest> request);
-  absl::StatusOr<Response> HandleLoadedExecutableIsDeletedRequest(
-      std::unique_ptr<IfrtRequest> request);
   absl::StatusOr<Response> HandleLoadedExecutableDestructRequest(
       std::unique_ptr<IfrtRequest> request);
 

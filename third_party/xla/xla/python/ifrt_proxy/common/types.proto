@@ -16,24 +16,6 @@ syntax = "proto3";
 
 package xla.ifrt.proto;
 
-// Mirrors `xla::PjRtValueType`, which is used in IFRT to model
-// polymorphic-typed values, e.g., `xla::ifrt::Executable::CostAnalysisValue`.
-//
-// Deprecated since Version 4. Use `xla::ifrt::AttributeMapProto::Value`
-// instead.
-message Variant {
-  message Int64List {
-    repeated sfixed64 values = 1;
-  }
-
-  oneof value {
-    bytes string_value = 1;
-    sfixed64 int64_value = 2;
-    Int64List int64_list = 3;
-    float float_value = 4;
-  }
-}
-
 enum ArrayCopySemantics {
   ARRAY_COPY_SEMANTICS_UNSPECIFIED = 0;
   ARRAY_COPY_SEMANTICS_ALWAYS_COPY = 1;

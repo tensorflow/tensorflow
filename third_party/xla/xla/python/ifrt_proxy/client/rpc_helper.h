@@ -171,10 +171,6 @@ class RpcHelper {
   ResponseFuture<LoadedExecutableFetchExecuteResultResponse>
   LoadedExecutableFetchExecuteResult(
       std::unique_ptr<LoadedExecutableFetchExecuteResultRequest> req);
-  ResponseFuture<LoadedExecutableDeleteResponse> LoadedExecutableDelete(
-      std::unique_ptr<LoadedExecutableDeleteRequest> req);
-  ResponseFuture<LoadedExecutableIsDeletedResponse> LoadedExecutableIsDeleted(
-      std::unique_ptr<LoadedExecutableIsDeletedRequest> req);
   ResponseFuture<LoadedExecutableDestructResponse> LoadedExecutableDestruct(
       std::unique_ptr<LoadedExecutableDestructRequest> req);
 

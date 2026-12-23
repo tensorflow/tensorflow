@@ -661,27 +661,14 @@ tsl::Future<BackendInterface::Response> IfrtBackend::ProcessInternal(
           HandleLoadedExecutableExecuteRequest(*asr, std::move(request));
       if (client_generated_status_handle != 0) {
         // Populate the handle if not already populated.
-        if (protocol_version() >= protocol_version::kExecuteResult) {
-          absl::MutexLock l(execute_results_mutex_);
-          if (result.ok()) {
-            CHECK(execute_results_.contains(client_generated_status_handle));
-          } else {
-            CHECK(execute_results_
-                      .insert({client_generated_status_handle,
-                               tsl::Future<ExecuteResult>(result.status())})
-                      .second);
-          }
+        absl::MutexLock l(execute_results_mutex_);
+        if (result.ok()) {
+          CHECK(execute_results_.contains(client_generated_status_handle));
         } else {
-          absl::MutexLock l(futures_mutex_);
-          const bool inserted = futures_
-                                    .insert({client_generated_status_handle,
-                                             tsl::Future<>(result.status())})
-                                    .second;
-          // If `HandleLoadedExecutableExecuteRequest` returned OK, verify that
-          // it already has populated status_handle.
-          if (result.ok()) {
-            CHECK(!inserted);
-          }
+          CHECK(execute_results_
+                    .insert({client_generated_status_handle,
+                             tsl::Future<ExecuteResult>(result.status())})
+                    .second);
         }
       }
       return tsl::Future<Response>(asr->ProcessResponse(std::move(result)));
@@ -689,12 +676,6 @@ tsl::Future<BackendInterface::Response> IfrtBackend::ProcessInternal(
     case IfrtRequest::RequestCase::kLoadedExecutableFetchExecuteResultRequest:
       return HandleLoadedExecutableFetchExecuteResultRequest(
           std::move(request));
-    case IfrtRequest::RequestCase::kLoadedExecutableDeleteRequest:
-      return tsl::Future<Response>(
-          HandleLoadedExecutableDeleteRequest(std::move(request)));
-    case IfrtRequest::RequestCase::kLoadedExecutableIsDeletedRequest:
-      return tsl::Future<Response>(
-          HandleLoadedExecutableIsDeletedRequest(std::move(request)));
     case IfrtRequest::RequestCase::kLoadedExecutableDestructRequest:
       return tsl::Future<Response>(
           HandleLoadedExecutableDestructRequest(std::move(request)));
@@ -1484,24 +1465,28 @@ void IfrtBackend::PopulateCompileResponse(
   } else if (fingerprint->has_value()) {
     compile_resp->set_fingerprint_value(std::move(fingerprint)->value());
   }
-  if (protocol_version() >= protocol_version::kMpmdLoadedExecutableMethods) {
-    auto* mpmd_executable = dyn_cast<MpmdLoadedExecutable>(executable.get());
-    // Only populate MPMD addressable devices for MPMD executables.
-    if (mpmd_executable != nullptr) {
-      auto mpmd_addressable_devices =
-          mpmd_executable->GetMpmdAddressableDevices();
-      if (mpmd_addressable_devices.ok()) {
-        for (const auto& [name, devices] : *mpmd_addressable_devices) {
-          auto& device_list = (*compile_resp->mutable_mpmd_addressable_devices()
-                                    ->mutable_mpmd_addressable_devices())[name];
-          for (const auto* device : devices) {
-            device_list.add_mpmd_addressable_device_ids(device->Id().value());
-          }
+  auto* mpmd_executable = dyn_cast<MpmdLoadedExecutable>(executable.get());
+  // Only populate MPMD addressable devices for MPMD executables.
+  if (mpmd_executable != nullptr) {
+    auto mpmd_addressable_devices =
+        mpmd_executable->GetMpmdAddressableDevices();
+    if (mpmd_addressable_devices.ok()) {
+      std::vector<std::pair<std::string, absl::Span<Device* const>>>
+          sorted_devices(mpmd_addressable_devices->begin(),
+                         mpmd_addressable_devices->end());
+      absl::c_sort(sorted_devices, [](const auto& a, const auto& b) {
+        return a.first < b.first;
+      });
+      for (const auto& [name, devices] : sorted_devices) {
+        auto& device_list = (*compile_resp->mutable_mpmd_addressable_devices()
+                                  ->mutable_mpmd_addressable_devices())[name];
+        for (const auto* device : devices) {
+          device_list.add_mpmd_addressable_device_ids(device->Id().value());
         }
-      } else {
-        *compile_resp->mutable_mpmd_addressable_devices_error() =
-            tsl::StatusToProto(mpmd_addressable_devices.status());
       }
+    } else {
+      *compile_resp->mutable_mpmd_addressable_devices_error() =
+          tsl::StatusToProto(mpmd_addressable_devices.status());
     }
   }
   // Register the ready future to `futures_`. Caller is expected to call
@@ -2082,25 +2067,18 @@ IfrtBackend::HandleLoadedExecutableExecuteRequest(
       }
       execute_response->set_status_handle(status_handle);
 
-      if (version_.protocol_version() >= protocol_version::kExecuteResult) {
-        // Caller is expected to call `LoadedExecutableFetchExecuteResult`
-        // exactly once to check for its status and erase it.
-        absl::MutexLock lock(execute_results_mutex_);
-        tsl::Future<ExecuteResult> future = result.status.Map<ExecuteResult>(
-            [device_time = std::move(device_time)]() mutable {
-              ExecuteResult result;
-              if (device_time != nullptr) {
-                result.device_time = device_time->GetTotalDurations();
-              }
-              return result;
-            });
-        execute_results_.insert({status_handle, std::move(future)});
-      } else {
-        // Caller is expected to call `CheckFuture` exactly once to check for
-        // its status and erase it.
-        absl::MutexLock lock(futures_mutex_);
-        futures_.insert({status_handle, std::move(result.status)});
-      }
+      // Caller is expected to call `LoadedExecutableFetchExecuteResult`
+      // exactly once to check for its status and erase it.
+      absl::MutexLock lock(execute_results_mutex_);
+      tsl::Future<ExecuteResult> future = result.status.Map<ExecuteResult>(
+          [device_time = std::move(device_time)]() mutable {
+            ExecuteResult result;
+            if (device_time != nullptr) {
+              result.device_time = device_time->GetTotalDurations();
+            }
+            return result;
+          });
+      execute_results_.insert({status_handle, std::move(future)});
     }
 
     std::vector<uint64_t> result_handles = asr.Fill(result.outputs);
@@ -2166,39 +2144,6 @@ IfrtBackend::HandleLoadedExecutableFetchExecuteResultRequest(
 
         return ifrt_resp;
       });
-}
-
-// This handler will be deleted on 2025-06-06 since the underlying IFRT API is
-// deprecated. An error is returned until then to gracefully handle old clients.
-absl::StatusOr<BackendInterface::Response>
-IfrtBackend::HandleLoadedExecutableDeleteRequest(
-    std::unique_ptr<IfrtRequest> request) {
-  tsl::Future<> future(absl::UnimplementedError(
-      "LoadedExecutable::Delete is no longer supported"));
-
-  auto ifrt_resp = NewIfrtResponse(request->request_metadata().op_id());
-  auto* del_response = ifrt_resp->mutable_loaded_executable_delete_response();
-
-  {
-    absl::MutexLock lock(futures_mutex_);
-    del_response->set_future_handle(handle_generator_.GenerateAtServer());
-    futures_.insert({del_response->future_handle(), std::move(future)});
-  }
-
-  return ifrt_resp;
-}
-
-// This handler will be deleted on 2025-06-06 since the underlying IFRT API is
-// deprecated. false is returned until then to gracefully handle old clients.
-absl::StatusOr<BackendInterface::Response>
-IfrtBackend::HandleLoadedExecutableIsDeletedRequest(
-    std::unique_ptr<IfrtRequest> request) {
-  auto ifrt_resp = NewIfrtResponse(request->request_metadata().op_id());
-  auto* is_deleted_response =
-      ifrt_resp->mutable_loaded_executable_is_deleted_response();
-  is_deleted_response->set_is_deleted(false);
-
-  return ifrt_resp;
 }
 
 absl::StatusOr<BackendInterface::Response>

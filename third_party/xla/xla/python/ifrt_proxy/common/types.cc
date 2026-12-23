@@ -15,8 +15,6 @@
 #include "xla/python/ifrt_proxy/common/types.h"
 
 #include <cstdint>
-#include <string>
-#include <variant>
 #include <vector>
 
 #include "absl/status/status.h"
@@ -24,7 +22,6 @@
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
-#include "xla/pjrt/pjrt_common.h"
 #include "xla/python/ifrt/array.h"
 #include "xla/python/ifrt/client.h"
 #include "xla/python/ifrt/sharding.h"
@@ -34,43 +31,6 @@
 namespace xla {
 namespace ifrt {
 namespace proxy {
-
-absl::StatusOr<xla::PjRtValueType> FromVariantProto(
-    const proto::Variant& variant_proto) {
-  switch (variant_proto.value_case()) {
-    case proto::Variant::kStringValue:
-      return variant_proto.string_value();
-    case proto::Variant::kInt64Value:
-      return variant_proto.int64_value();
-    case proto::Variant::kInt64List: {
-      const auto& values = variant_proto.int64_list().values();
-      return std::vector<int64_t>(values.begin(), values.end());
-    }
-    case proto::Variant::kFloatValue:
-      return variant_proto.float_value();
-    default:
-      return absl::UnimplementedError(absl::StrCat(
-          "Unknown xla.ifrt.proto.Variant case: ", variant_proto.value_case()));
-  }
-}
-
-absl::StatusOr<proto::Variant> ToVariantProto(const xla::PjRtValueType& value) {
-  proto::Variant variant;
-  if (auto* s = std::get_if<std::string>(&value)) {
-    variant.set_string_value(*s);
-  } else if (auto* i = std::get_if<int64_t>(&value)) {
-    variant.set_int64_value(*i);
-  } else if (auto* is = std::get_if<std::vector<int64_t>>(&value)) {
-    for (const int64_t i : *is) {
-      variant.mutable_int64_list()->add_values(i);
-    }
-  } else if (auto* f = std::get_if<float>(&value)) {
-    variant.set_float_value(*f);
-  } else {
-    return absl::UnimplementedError("Unknown xla::PjRtValueType type");
-  }
-  return variant;
-}
 
 proto::ArrayCopySemantics ToArrayCopySemanticsProto(ArrayCopySemantics s) {
   switch (s) {

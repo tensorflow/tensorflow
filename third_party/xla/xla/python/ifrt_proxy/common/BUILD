@@ -120,7 +120,6 @@ cc_library(
     deps = [
         ":ifrt_service_proto_cc",
         ":types_proto_cc",
-        "//xla/pjrt:pjrt_common",
         "//xla/python/ifrt",
         "//xla/python/ifrt:sharding_serdes",
         "@com_google_absl//absl/status",
@@ -137,11 +136,9 @@ ifrt_proxy_cc_test(
     deps = [
         ":types",
         ":types_proto_cc",
-        "//xla/pjrt:pjrt_common",
         "//xla/python/ifrt",
         "//xla/tsl/platform:statusor",
         "//xla/tsl/platform:test",
-        "@com_google_absl//absl/status:status_matchers",
         "@com_google_googletest//:gtest_main",
     ],
 )
