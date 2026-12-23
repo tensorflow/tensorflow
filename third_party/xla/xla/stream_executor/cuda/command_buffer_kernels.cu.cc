@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/stream_executor/cuda/command_buffer_kernels.h"
 
+#include <cstddef>
 #include <cstdint>
 
 #include "absl/status/statusor.h"
@@ -86,6 +87,26 @@ extern "C" __global__ void set_while_condition(
 
 __global__ void NoOp() {}
 
+extern "C" __global__ void update_node_params(
+    const ParamMetadata* __restrict__ metadatas, uint32_t num_metadatas,
+    const uint64_t* __restrict__ base_addresses) {
+  uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t stride = gridDim.x * blockDim.x;
+  for (; idx < num_metadatas; idx += stride) {
+    const ParamMetadata param_metadata = metadatas[idx];
+    const uint64_t patched_addr =
+        base_addresses[param_metadata.allocation_id] +
+        static_cast<uint64_t>(param_metadata.byte_offset);
+    const cudaError_t err = cudaGraphKernelNodeSetParam(
+        reinterpret_cast<cudaGraphDeviceNode_t>(param_metadata.graph_node_id),
+        static_cast<size_t>(param_metadata.param_offset), &patched_addr,
+        sizeof(patched_addr));
+    if (err != cudaSuccess) {
+      __trap();
+    }
+  }
+}
+
 }  // namespace
 
 absl::StatusOr<KernelLoaderSpec> GetSetCaseConditionKernelLoaderSpec() {
@@ -98,6 +119,10 @@ absl::StatusOr<KernelLoaderSpec> GetSetWhileConditionKernelLoaderSpec() {
 
 absl::StatusOr<KernelLoaderSpec> GetNoOpKernelLoaderSpec() {
   return FindCudaRuntimeKernel(&NoOp);
+}
+
+absl::StatusOr<KernelLoaderSpec> GetUpdateNodeParamsKernelLoaderSpec() {
+  return FindCudaRuntimeKernel(&update_node_params);
 }
 
 }  // namespace stream_executor::cuda
