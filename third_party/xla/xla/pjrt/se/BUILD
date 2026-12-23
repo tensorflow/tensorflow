@@ -359,6 +359,7 @@ xla_cc_test(
         "//xla/pjrt:common_pjrt_client",
         "//xla/pjrt:device_event",
         "//xla/pjrt:host_memory_allocator",
+        "//xla/pjrt:host_memory_spaces",
         "//xla/pjrt:linearize_throttler",
         "//xla/pjrt:pjrt_client",
         "//xla/pjrt:pjrt_compiler",

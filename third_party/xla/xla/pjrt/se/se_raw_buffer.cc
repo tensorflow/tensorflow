@@ -129,21 +129,39 @@ void ScheduleWhenDeviceBufferReady(
       });
 }
 
+void RunHostCopyAndRecordEvent(
+    xla::PjRtStreamExecutorRawClient* client,
+    const xla::PjRtStreamExecutorRawBuffer& buf,
+    const xla::BufferSequencingEventRef& device_event,
+    const xla::BufferSequencingEventRef& alloc_event,
+    absl::AnyInvocable<void(void*)> copy_fn) {
+  if (alloc_event) {
+    if (const absl::Status* error = alloc_event.GetErrorIfPresent()) {
+      client->SetEventAsError(device_event, *error);
+      return;
+    }
+  }
+  copy_fn(buf.device_buffer()->opaque());
+  std::unique_ptr<stream_executor::Stream> stream =
+      buf.local_device()->BorrowStreamFromPool();
+  absl::Status record_status = client->AllocateAndRecordEvent(
+      device_event, buf.local_device(), stream.get(),
+      "PjRtStreamExecutorRawBuffer::CopyHostMemory");
+  buf.local_device()->ReturnStreamToPool(std::move(stream));
+  if (!record_status.ok() && !device_event->IsDefined()) {
+    device_event->SetDefinedStatus(record_status);
+  }
+}
+
 absl::StatusOr<xla::PjRtDeviceEventRef> CopyHostMemoryAndReturnEvent(
     xla::PjRtStreamExecutorRawClient* client,
     tsl::RCReference<xla::PjRtStreamExecutorRawBuffer> buf,
-    const tsl::AsyncValueRef<xla::RawSEDeviceMemory>& device_buffer,
     xla::PjRtDeviceEventRefVector dependencies,
     absl::AnyInvocable<void(void*)> copy_fn) {
   xla::BufferSequencingEventRef device_event =
       xla::BufferSequencingEvent::Create(client->async_work_runner());
-  device_buffer.AndThen([client, buf = std::move(buf),
-                         dependencies = std::move(dependencies),
-                         copy_fn = std::move(copy_fn), device_event]() mutable {
-    if (buf->device_buffer().IsError()) {
-      client->SetEventAsError(device_event, buf->device_buffer().GetError());
-      return;
-    }
+  auto run_after_alloc = [client, device_event, buf,
+                          copy_fn = std::move(copy_fn)]() mutable {
     absl::StatusOr<xla::BufferSequencingEventRef> alloc_event =
         buf->device_buffer()->GetDefinitionEvent(client->async_work_runner(),
                                                  /*nullptr_if_past=*/true);
@@ -151,37 +169,25 @@ absl::StatusOr<xla::PjRtDeviceEventRef> CopyHostMemoryAndReturnEvent(
       client->SetEventAsError(device_event, alloc_event.status());
       return;
     }
-    auto run_copy = [client, device_event, buf = std::move(buf),
-                     dependencies = dependencies, alloc_event = *alloc_event,
-                     copy_fn = std::move(copy_fn)]() mutable {
-      absl::Status status = xla::GetErrors(dependencies);
-      if (status.ok() && alloc_event) {
-        if (const absl::Status* error = alloc_event.GetErrorIfPresent()) {
-          status = *error;
-        }
-      }
-      if (!status.ok()) {
-        client->SetEventAsError(device_event, status);
-        return;
-      }
-      copy_fn(buf->device_buffer()->opaque());
-      std::unique_ptr<stream_executor::Stream> stream =
-          buf->local_device()->BorrowStreamFromPool();
-      absl::Status record_status = client->AllocateAndRecordEvent(
-          device_event, buf->local_device(), stream.get(),
-          "PjRtStreamExecutorRawBuffer::CopyHostMemory");
-      buf->local_device()->ReturnStreamToPool(std::move(stream));
-      if (!record_status.ok() && !device_event->IsDefined()) {
-        device_event->SetDefinedStatus(record_status);
-      }
-    };
-    xla::ScopedLauncher launcher(std::move(run_copy),
-                                 client->async_work_runner());
-    launcher.AddDependency(dependencies);
-    if (*alloc_event) {
-      launcher.AddDependency(alloc_event->GetAsyncValue());
+    xla::BufferSequencingEventRef event = *std::move(alloc_event);
+    if (!event || event.IsAvailable()) {
+      RunHostCopyAndRecordEvent(client, *buf, device_event, event,
+                                std::move(copy_fn));
+      return;
     }
-  });
+    tsl::AsyncValue* event_av = event.GetAsyncValue();
+    xla::ScopedLauncher launcher(
+        [client, device_event = std::move(device_event), buf = std::move(buf),
+         event = std::move(event), copy_fn = std::move(copy_fn)]() mutable {
+          RunHostCopyAndRecordEvent(client, *buf, device_event, event,
+                                    std::move(copy_fn));
+        },
+        client->async_work_runner());
+    launcher.AddDependency(event_av);
+  };
+  ScheduleWhenDeviceBufferReady(client, std::move(buf), device_event,
+                                std::move(dependencies),
+                                std::move(run_after_alloc));
   return xla::PjRtDeviceEventRef(std::move(device_event));
 }
 }  // namespace
@@ -235,7 +241,7 @@ PjRtStreamExecutorRawBuffer::CopyRawHostToDeviceAndReturnEvent(
   ABSL_RETURN_IF_ERROR(ValidateSlice(offset, transfer_size));
   if (client_->IsOnCpu(memory_space_)) {
     return CopyHostMemoryAndReturnEvent(
-        client_, tsl::FormRef(this), device_buffer_, std::move(dependencies),
+        client_, tsl::FormRef(this), std::move(dependencies),
         [src, offset, transfer_size](void* host_ptr) {
           if (transfer_size > 0) {
             tsl::profiler::TraceMe trace("PinnedHost CopyRawHostToDevice");
@@ -322,7 +328,7 @@ PjRtStreamExecutorRawBuffer::CopyRawDeviceToHostAndReturnEvent(
   ABSL_RETURN_IF_ERROR(ValidateSlice(offset, transfer_size));
   if (client_->IsOnCpu(memory_space_)) {
     return CopyHostMemoryAndReturnEvent(
-        client_, tsl::FormRef(this), device_buffer_, std::move(dependencies),
+        client_, tsl::FormRef(this), std::move(dependencies),
         [dst, offset, transfer_size](void* host_ptr) {
           if (transfer_size > 0) {
             tsl::profiler::TraceMe trace("PinnedHost CopyRawDeviceToHost");
@@ -587,9 +593,8 @@ PjRtStreamExecutorRawBuffer::CopyChunksFromHostToDeviceAndReturnEvent(
     ABSL_RETURN_IF_ERROR(ValidateChunkSlices(this, chunks));
     absl::InlinedVector<HostToDeviceChunk, 8> owned_chunks(chunks.begin(),
                                                            chunks.end());
-    client_->MaterializeAllocationEvent(*this);
     return CopyHostMemoryAndReturnEvent(
-        client_, tsl::FormRef(this), device_buffer_, std::move(dependencies),
+        client_, tsl::FormRef(this), std::move(dependencies),
         [owned_chunks = std::move(owned_chunks)](void* host_ptr) {
           tsl::profiler::TraceMe trace("PinnedHost CopyChunksFromHostToDevice");
           uint8_t* dst = static_cast<uint8_t*>(host_ptr);
@@ -619,9 +624,8 @@ PjRtStreamExecutorRawBuffer::CopyChunksFromDeviceToHostAndReturnEvent(
     ABSL_RETURN_IF_ERROR(ValidateChunkSlices(this, chunks));
     absl::InlinedVector<DeviceToHostChunk, 8> owned_chunks(chunks.begin(),
                                                            chunks.end());
-    client_->MaterializeAllocationEvent(*this);
     return CopyHostMemoryAndReturnEvent(
-        client_, tsl::FormRef(this), device_buffer_, std::move(dependencies),
+        client_, tsl::FormRef(this), std::move(dependencies),
         [owned_chunks = std::move(owned_chunks)](void* host_ptr) {
           tsl::profiler::TraceMe trace("PinnedHost CopyChunksFromDeviceToHost");
           const uint8_t* src = static_cast<const uint8_t*>(host_ptr);
