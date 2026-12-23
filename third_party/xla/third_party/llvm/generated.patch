@@ -295,7 +295,7 @@ diff -ruN --strip-trailing-cr a/llvm/lib/Target/Xtensa/XtensaRegisterInfo.h b/ll
 diff -ruN --strip-trailing-cr a/llvm/lib/Transforms/Vectorize/SLPVectorizer.cpp b/llvm/lib/Transforms/Vectorize/SLPVectorizer.cpp
 --- a/llvm/lib/Transforms/Vectorize/SLPVectorizer.cpp
 +++ b/llvm/lib/Transforms/Vectorize/SLPVectorizer.cpp
-@@ -16521,35 +16521,72 @@
+@@ -16592,35 +16592,72 @@
                       ArrayRef<std::optional<TTI::ShuffleKind>> ShuffleKinds,
                       unsigned NumParts) {
      assert(VL.size() > NumParts && "Unexpected scalarized shuffle.");
@@ -389,7 +389,7 @@ diff -ruN --strip-trailing-cr a/llvm/lib/Transforms/Vectorize/SLPVectorizer.cpp 
      };
      InstructionCost Cost = 0;
  
-@@ -16559,23 +16596,14 @@
+@@ -16630,23 +16667,14 @@
      for (unsigned Part : seq<unsigned>(NumParts)) {
        if (!ShuffleKinds[Part])
          continue;
@@ -417,7 +417,7 @@ diff -ruN --strip-trailing-cr a/llvm/lib/Transforms/Vectorize/SLPVectorizer.cpp 
        if (!RegShuffleKind) {
          if (*ShuffleKinds[Part] != TTI::SK_PermuteSingleSrc ||
              !ShuffleVectorInst::isIdentityMask(
-@@ -16586,22 +16614,24 @@
+@@ -16657,22 +16685,24 @@
                MaskSlice);
          continue;
        }
