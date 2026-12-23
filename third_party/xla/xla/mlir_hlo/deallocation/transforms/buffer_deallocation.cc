@@ -69,17 +69,24 @@ limitations under the License.
 #include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/Support/LogicalResult.h"
 #include "mlir/Analysis/Liveness.h"
+#include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Bufferization/IR/AllocationOpInterface.h"
 #include "mlir/Dialect/Bufferization/IR/Bufferization.h"
 #include "mlir/Dialect/Bufferization/Transforms/BufferUtils.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/MemRef/IR/MemRef.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/IR/Block.h"
+#include "mlir/IR/BuiltinAttributeInterfaces.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/BuiltinTypeInterfaces.h"
+#include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/DialectRegistry.h"
 #include "mlir/IR/Dominance.h"
+#include "mlir/IR/Location.h"
 #include "mlir/IR/Operation.h"
 #include "mlir/IR/Region.h"
+#include "mlir/IR/Types.h"
 #include "mlir/IR/Value.h"
 #include "mlir/IR/ValueRange.h"
 #include "mlir/IR/Visitors.h"
@@ -123,7 +130,6 @@ using mlir::WalkResult;
 using mlir::bufferization::AllocationOpInterface;
 using mlir::bufferization::BufferPlacementAllocs;
 using mlir::bufferization::BufferPlacementTransformationBase;
-using mlir::bufferization::CloneOp;
 using mlir::func::FuncOp;
 using mlir::memref::DeallocOp;
 
@@ -673,7 +679,7 @@ class BufferDeallocation : public BufferPlacementTransformationBase {
   /// Builds a clone operation compatible with the given allocation value. If
   /// there is no registered AllocationOpInterface implementation for the given
   /// value (e.g. in the case of a function parameter), this method builds a
-  /// bufferization::CloneOp.
+  /// default memref.alloc + memref.copy clone sequence.
   FailureOr<Value> buildClone(Operation *op, Value alloc) {
     OpBuilder builder(op);
     auto it = aliasToAllocations.find(alloc);
@@ -688,9 +694,63 @@ class BufferDeallocation : public BufferPlacementTransformationBase {
                              << "allocations without compatible clone ops "
                                 "are not supported");
     }
-    // Build a "default" CloneOp for unknown allocation sources.
-    return mlir::bufferization::CloneOp::create(builder, alloc.getLoc(), alloc)
-        .getResult();
+    // Build a default memref.alloc + memref.copy clone for unknown allocation
+    // sources.
+    Location loc = alloc.getLoc();
+    Type type = alloc.getType();
+    Value clone;
+    if (auto unrankedType = dyn_cast<UnrankedMemRefType>(type)) {
+      Value zero = arith::ConstantIndexOp::create(builder, loc, 0);
+      Value one = arith::ConstantIndexOp::create(builder, loc, 1);
+      Value rank = memref::RankOp::create(builder, loc, alloc);
+      MemRefType shapeType =
+          MemRefType::get({ShapedType::kDynamic}, builder.getIndexType());
+      Value shape = memref::AllocaOp::create(builder, loc, shapeType, rank);
+      auto loopBody = [&](OpBuilder& b, Location bodyLoc, Value i,
+                          ValueRange args) {
+        Value acc = args.front();
+        Value dim = memref::DimOp::create(b, bodyLoc, alloc, i);
+        memref::StoreOp::create(b, bodyLoc, dim, shape, i);
+        acc = arith::MulIOp::create(b, bodyLoc, acc, dim);
+        scf::YieldOp::create(b, bodyLoc, acc);
+      };
+      Value size = scf::ForOp::create(builder, loc, zero, rank, one,
+                                      ValueRange(one), loopBody)
+                       .getResult(0);
+      MemRefLayoutAttrInterface layout;
+      MemRefType flatType =
+          MemRefType::get({ShapedType::kDynamic}, unrankedType.getElementType(),
+                          layout, unrankedType.getMemorySpace());
+      clone = memref::AllocOp::create(builder, loc, flatType, size);
+      clone =
+          memref::ReshapeOp::create(builder, loc, unrankedType, clone, shape);
+    } else if (auto memrefType = dyn_cast<MemRefType>(type)) {
+      MemRefLayoutAttrInterface layout;
+      auto allocType =
+          MemRefType::get(memrefType.getShape(), memrefType.getElementType(),
+                          layout, memrefType.getMemorySpace());
+      if (!memref::CastOp::areCastCompatible({allocType}, {memrefType})) {
+        return (LogicalResult)(op->emitError()
+                               << "allocations without compatible clone ops "
+                                  "are not supported");
+      }
+      SmallVector<Value, 4> dynamicOperands;
+      for (int i = 0; i < memrefType.getRank(); ++i) {
+        if (!memrefType.isDynamicDim(i)) continue;
+        dynamicOperands.push_back(
+            builder.createOrFold<memref::DimOp>(loc, alloc, i));
+      }
+      clone = memref::AllocOp::create(builder, loc, allocType, dynamicOperands);
+      if (memrefType != allocType) {
+        clone = memref::CastOp::create(builder, loc, memrefType, clone);
+      }
+    } else {
+      return (LogicalResult)(op->emitError()
+                             << "allocations without compatible clone ops "
+                                "are not supported");
+    }
+    memref::CopyOp::create(builder, loc, alloc, clone);
+    return clone;
   }
 
   /// The dominator info to find the appropriate start operation to move the
@@ -758,8 +818,10 @@ LogicalResult deallocateBuffers(Operation *op) {
 struct BufferDeallocationPass
     : public impl::BufferDeallocationBase<BufferDeallocationPass> {
   void getDependentDialects(DialectRegistry &registry) const override {
+    registry.insert<mlir::arith::ArithDialect>();
     registry.insert<mlir::bufferization::BufferizationDialect>();
     registry.insert<mlir::memref::MemRefDialect>();
+    registry.insert<mlir::scf::SCFDialect>();
   }
 
   void runOnOperation() override {
