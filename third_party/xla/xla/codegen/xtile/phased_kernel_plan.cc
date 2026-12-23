@@ -1100,14 +1100,18 @@ absl::Status AssignStageBlocks(const PeerOpTiling& tiling, int32_t world_size,
 //    never happen for graphs built by BuildPeerOpGraph and TilePeerOpGraph:
 //    - The graph has no edges. Every @all_to_all in such a graph has at
 //      least one reader, so there is always an edge.
-//    - Two edges need barriers that cannot be combined. If a stage's blocks
-//      per group differed from the stage before it, ResolveEdgeBarrier would
-//      already have returned an error, so every barrier has the same stride.
+//    - Two edges need barriers that cannot be combined. Each barrier's stride
+//      is its sending stage's blocks per group. A sending stage with a
+//      different count from the stage before it already fails in
+//      ResolveEdgeBarrier, so every barrier has the same stride.
 //  - Returns any InvalidArgumentError from ResolveEdgeBarrier.
 absl::StatusOr<BarrierStep> ResolveKernelBarrier(
     const PeerOpGraph& graph, const PeerOpTiling& tiling,
     absl::Span<const ComputeStep> stages,
     absl::Span<const size_t> phase_of_node, int64_t grid_size) {
+  auto node_index_in_phase = [](const ComputePhase& phase, int32_t id) {
+    return absl::c_find(phase.node_ids, id) - phase.node_ids.begin();
+  };
   std::optional<BarrierStep> resolved;
   for (size_t e = 0; e < graph.edges.size(); ++e) {
     const PeerOpEdge& edge = graph.edges[e];
@@ -1115,6 +1119,14 @@ absl::StatusOr<BarrierStep> ResolveKernelBarrier(
         stages[graph.nodes[edge.from].stage].phases[phase_of_node[edge.from]];
     const ComputePhase& consumer_phase =
         stages[graph.nodes[edge.to].stage].phases[phase_of_node[edge.to]];
+    TF_RET_CHECK(
+        producer_phase.is_loop == consumer_phase.is_loop &&
+        (!producer_phase.is_loop ||
+         (producer_phase.node_ids.size() == consumer_phase.node_ids.size() &&
+          node_index_in_phase(producer_phase, edge.from) ==
+              node_index_in_phase(consumer_phase, edge.to))))
+        << "looped phases do not line up on edge from node " << edge.from
+        << " to node " << edge.to;
     ABSL_ASSIGN_OR_RETURN(
         BarrierStep edge_barrier,
         ResolveEdgeBarrier(producer_phase.schedule, consumer_phase.schedule,
@@ -1154,7 +1166,7 @@ bool SameTileMapping(const PeerSchedule& a, const PeerSchedule& b) {
 
 // Combines output phases in one stage that share the same schedule, and moves
 // each combined phase to the front of the stage. See
-// PhasedKernelPlanOptions::batch_output_phases for an example.
+// PhasedKernelPlanOptions::phase_combining for an example.
 //  - Send phases and unmatched output phases stay in their relative order.
 void BatchOutputPhases(const PeerOpGraph& graph,
                        std::vector<ComputePhase>& phases) {
@@ -1206,8 +1218,10 @@ int64_t MaxPhaseTileBytes(const PeerOpGraph& graph, const PeerOpTiling& tiling,
 // The budget fits 128 / 16 = 8 tiles, which is within the cap of 16 tiles per
 // block times 1 node, so this returns 8.
 //  - Rounds `max_bytes_in_flight / tile_bytes` down to a power of two.
-//  - Caps the result at `MaxTilesPerBlock() * node_ids.size()`, without
-//    rounding that cap down to a power of two.
+//  - Never returns more than the number of tiles one block handles. That limit
+//    is not rounded down to a power of two.
+//    Example: out0 and out1 have 4 tiles each, shared by 4 blocks. Each block
+//    handles 2 tiles, so the result is at most 2, batched or looped.
 //  - Clamps the result to [1, INT32_MAX].
 int32_t ComputeUnrollFactor(const PeerOpGraph& graph,
                             const PeerOpTiling& tiling,
@@ -1219,9 +1233,10 @@ int32_t ComputeUnrollFactor(const PeerOpGraph& graph,
   }
   const uint64_t power_of_two =
       std::bit_floor(static_cast<uint64_t>(max_bytes_in_flight / tile_bytes));
+  const uint64_t tiles_per_block = phase.schedule.MaxTilesPerBlock();
+  // In a looped phase, tiles_per_block already counts the tiles of all nodes.
   const uint64_t total_tiles =
-      static_cast<uint64_t>(phase.schedule.MaxTilesPerBlock()) *
-      static_cast<uint64_t>(phase.node_ids.size());
+      phase.is_loop ? tiles_per_block : tiles_per_block * phase.node_ids.size();
   return static_cast<int32_t>(
       std::clamp<uint64_t>(std::min(power_of_two, total_tiles), 1, kMaxInt32));
 }
@@ -1234,13 +1249,69 @@ int32_t ComputeUnrollFactor(const PeerOpGraph& graph,
 void PlanStagePhases(const PeerOpGraph& graph, const PeerOpTiling& tiling,
                      const PhasedKernelPlanOptions& options,
                      ComputeStep& stage) {
-  if (options.batch_output_phases) {
+  if (options.phase_combining == PhaseCombining::kBatch) {
     BatchOutputPhases(graph, stage.phases);
   }
   for (ComputePhase& phase : stage.phases) {
     phase.unroll_factor =
         ComputeUnrollFactor(graph, tiling, phase, options.max_bytes_in_flight);
   }
+}
+
+// True if op_id can join prev_id's looped phase based on their own ops and
+// the send nodes that feed them.
+bool CanMergeWithUpstream(const PeerOpGraph& graph, const PeerOpTiling& tiling,
+                          absl::Span<const uint8_t> can_merge, int32_t prev_id,
+                          int32_t op_id) {
+  if (tiling.nodes[prev_id].tile_sizes != tiling.nodes[op_id].tile_sizes ||
+      !AreConsecutiveOpsMergeable(graph, graph.nodes[prev_id],
+                                  graph.nodes[op_id])) {
+    return false;
+  }
+  absl::Span<const size_t> prev_in = graph.incoming_edges[prev_id];
+  absl::Span<const size_t> cur_in = graph.incoming_edges[op_id];
+  // Checking only prev_in is enough, like the side effect check in
+  // AreConsecutiveOpsMergeable. That function already paired every @all_to_all
+  // that prev_id reads with one that op_id reads, so cur_in has the same size.
+  if (prev_in.empty()) {
+    return true;
+  }
+  if (prev_in.size() != 1) {
+    return false;
+  }
+  const int32_t prev_from = graph.edges[prev_in.front()].from;
+  const int32_t cur_from = graph.edges[cur_in.front()].from;
+  // AreConsecutiveOpsMergeable already checked that cur_from is the next
+  // exchange after prev_from, so can_merge[cur_from] means they merged.
+  return can_merge[cur_from] && OnlyReader(graph, prev_from) == prev_id &&
+         OnlyReader(graph, cur_from) == op_id;
+}
+
+// Marks each node that joins the node just before it in its stage.
+//  - Forward pass: a node joins if its code matches and its senders joined.
+//  - Backward pass: a send keeps its mark only if its sole reader joined too.
+// Example: stage 0 sends ld0, ld1 feed stage 1 sends x0, x1, which feed
+// non-matching outputs out0, out1. The backward pass unmarks x1, then ld1.
+std::vector<uint8_t> ComputeMergeFlags(
+    const PeerOpGraph& graph, const PeerOpTiling& tiling,
+    absl::Span<const llvm::SmallVector<int32_t>> stage_ops) {
+  std::vector<uint8_t> can_merge(graph.nodes.size(), 0);
+  for (int32_t s = 0; s < graph.num_stages; ++s) {
+    for (size_t i = 1; i < stage_ops[s].size(); ++i) {
+      can_merge[stage_ops[s][i]] = CanMergeWithUpstream(
+          graph, tiling, can_merge, stage_ops[s][i - 1], stage_ops[s][i]);
+    }
+  }
+  for (int32_t s = graph.num_stages - 1; s >= 0; --s) {
+    for (size_t i = 1; i < stage_ops[s].size(); ++i) {
+      const int32_t op_id = stage_ops[s][i];
+      if (can_merge[op_id] && graph.nodes[op_id].sends()) {
+        std::optional<int32_t> reader = OnlyReader(graph, op_id);
+        can_merge[op_id] = reader.has_value() && can_merge[*reader];
+      }
+    }
+  }
+  return can_merge;
 }
 
 // Stages from BuildStages, plus where each node ended up.
@@ -1250,39 +1321,54 @@ struct BuiltStages {
   std::vector<size_t> phase_of_node;
 };
 
-// Groups nodes into stages with one phase per node, records each node's phase
-// index inside its stage, and assigns blocks to every stage.
-// Example: stage 0 holds node 0 and stage 1 holds node 1, which gives 2
-// stages and `phase_of_node = {0, 0}`.
+// Groups nodes into stages, records each node's phase index inside its stage,
+// and assigns blocks to every stage.
+//  - When phase_combining is kLoop, consecutive matching nodes share a phase.
 //  - Returns InvalidArgumentError if `max_num_blocks` is outside
 //    [1, INT32_MAX].
 //  - Propagates any error from AssignStageBlocks.
 absl::StatusOr<BuiltStages> BuildStages(const PeerOpGraph& graph,
                                         const PeerOpTiling& tiling,
-                                        int64_t max_num_blocks) {
+                                        int64_t max_num_blocks,
+                                        PhaseCombining phase_combining) {
   if (max_num_blocks <= 0 || max_num_blocks > kMaxInt32) {
     return absl::InvalidArgumentError(absl::StrFormat(
         "max_num_blocks must be in [1, INT32_MAX], got %d.", max_num_blocks));
   }
+  std::vector<llvm::SmallVector<int32_t>> stage_ops(graph.num_stages);
+  for (int32_t id = 0; id < static_cast<int32_t>(graph.nodes.size()); ++id) {
+    stage_ops[graph.nodes[id].stage].push_back(id);
+  }
+  const std::vector<uint8_t> can_merge =
+      phase_combining == PhaseCombining::kLoop
+          ? ComputeMergeFlags(graph, tiling, stage_ops)
+          : std::vector<uint8_t>(graph.nodes.size(), 0);
   BuiltStages built{
       .stages = std::vector<ComputeStep>(graph.num_stages),
       .phase_of_node = std::vector<size_t>(graph.nodes.size(), 0)};
-  for (int32_t id = 0; id < static_cast<int32_t>(graph.nodes.size()); ++id) {
-    std::vector<ComputePhase>& phases =
-        built.stages[graph.nodes[id].stage].phases;
-    built.phase_of_node[id] = phases.size();
-    phases.push_back({.node_ids = {id}});
-  }
-  for (ComputeStep& stage : built.stages) {
-    ABSL_RETURN_IF_ERROR(
-        AssignStageBlocks(tiling, graph.world_size, max_num_blocks, stage));
+  for (int32_t s = 0; s < graph.num_stages; ++s) {
+    std::vector<ComputePhase>& phases = built.stages[s].phases;
+    for (int32_t op_id : stage_ops[s]) {
+      if (!can_merge[op_id]) {
+        phases.emplace_back();
+      }
+      built.phase_of_node[op_id] = phases.size() - 1;
+      phases.back().node_ids.push_back(op_id);
+    }
+    for (ComputePhase& phase : phases) {
+      phase.is_loop =
+          phase_combining == PhaseCombining::kLoop && phase.node_ids.size() > 1;
+    }
+    ABSL_RETURN_IF_ERROR(AssignStageBlocks(tiling, graph.world_size, max_num_blocks,
+                                      built.stages[s]));
   }
   return built;
 }
 
-// Fills `block_tiles` and per-node `schedules` for every phase in `stage`.
+// Fills `block_tiles` and `schedules` for every phase in `stage`.
 // Example: a batched phase holding 2 output nodes gets 1 shared `block_tiles`
-// and 2 entries in `schedules`, one per output node.
+// and 2 entries in `schedules`, one per output node. A looped phase gets 1
+// `block_tiles` and 1 Schedule built for node_ids[0] with one block per group.
 absl::Status PopulatePhasePlans(const PeerOpTiling& tiling,
                                 ComputeStep& stage) {
   for (ComputePhase& phase : stage.phases) {
@@ -1296,14 +1382,25 @@ absl::Status PopulatePhasePlans(const PeerOpTiling& tiling,
     ABSL_ASSIGN_OR_RETURN(
         phase.block_tiles,
         GetBlockTiles(range_opts, phase.schedule.tiles_per_group, ctx));
-    phase.schedules.reserve(phase.node_ids.size());
-    for (int32_t id : phase.node_ids) {
+    BlockRangeScheduleOptions sched_opts = range_opts;
+    absl::Span<const int32_t> ids = phase.node_ids;
+    if (phase.is_loop) {
+      sched_opts.num_pids = phase.schedule.num_groups;
+      sched_opts.start_block = 0;
+      ids = ids.first(1);
+    }
+    const int64_t expected_tiles =
+        phase.is_loop ? phase.schedule.num_tiles() /
+                            static_cast<int64_t>(phase.node_ids.size())
+                      : phase.schedule.num_tiles();
+    phase.schedules.reserve(ids.size());
+    for (int32_t id : ids) {
       ABSL_ASSIGN_OR_RETURN(
           Schedule schedule,
-          GetScheduleForNumPids(tiling.nodes[id].tiled, range_opts));
-      TF_RET_CHECK(schedule.num_tiles == phase.schedule.num_tiles())
+          GetScheduleForNumPids(tiling.nodes[id].tiled, sched_opts));
+      TF_RET_CHECK(schedule.num_tiles == expected_tiles)
           << "phase schedule tile count mismatch for node " << id << ": "
-          << schedule.num_tiles << " vs " << phase.schedule.num_tiles();
+          << schedule.num_tiles << " vs " << expected_tiles;
       phase.schedules.push_back(std::move(schedule));
     }
   }
@@ -1315,8 +1412,8 @@ absl::Status PopulatePhasePlans(const PeerOpTiling& tiling,
 absl::StatusOr<std::vector<ComputeStep>> SchedulePhases(
     const PeerOpGraph& graph, const PeerOpTiling& tiling,
     int64_t max_num_blocks) {
-  ABSL_ASSIGN_OR_RETURN(BuiltStages built,
-                   BuildStages(graph, tiling, max_num_blocks));
+  ABSL_ASSIGN_OR_RETURN(BuiltStages built, BuildStages(graph, tiling, max_num_blocks,
+                                                  PhaseCombining::kNone));
   return std::move(built.stages);
 }
 
@@ -1329,17 +1426,18 @@ absl::StatusOr<PhasedKernelPlan> BuildPhasedKernelPlan(
                         options.max_bytes_in_flight));
   }
   ABSL_ASSIGN_OR_RETURN(BuiltStages built,
-                   BuildStages(graph, tiling, options.max_num_blocks));
+                   BuildStages(graph, tiling, options.max_num_blocks,
+                               options.phase_combining));
   int64_t grid_size = 0;
   for (const ComputeStep& stage : built.stages) {
     for (const ComputePhase& phase : stage.phases) {
       grid_size = std::max<int64_t>(grid_size, phase.schedule.num_blocks);
     }
   }
+  PhasedKernelPlan plan{.grid_size = grid_size};
   ABSL_ASSIGN_OR_RETURN(BarrierStep barrier,
                    ResolveKernelBarrier(graph, tiling, built.stages,
-                                        built.phase_of_node, grid_size));
-  PhasedKernelPlan plan{.grid_size = grid_size};
+                                        built.phase_of_node, plan.grid_size));
   for (int32_t s = 0; s < graph.num_stages; ++s) {
     PlanStagePhases(graph, tiling, options, built.stages[s]);
     ABSL_RETURN_IF_ERROR(PopulatePhasePlans(tiling, built.stages[s]));

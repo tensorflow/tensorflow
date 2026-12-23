@@ -2074,7 +2074,7 @@ struct OutputPhasePlanCase {
   std::string hlo;
   std::vector<std::vector<int64_t>> out_tiles;
   int32_t max_num_blocks = 2;
-  bool batch_output_phases = true;
+  PhaseCombining phase_combining = PhaseCombining::kBatch;
   // Default budget below any tile size keeps batching rows at unroll_factor = 1
   // so only the dedicated unroll-factor rows exercise the unroll-factor logic.
   int64_t max_bytes_in_flight = 1;
@@ -2091,11 +2091,12 @@ TEST_P(OutputPhaseBatchAndUnrollTest, PlansOutputPhases) {
       PhasedKernelPlan plan,
       PlanHlo(tc.hlo, tc.out_tiles,
               {.max_num_blocks = tc.max_num_blocks,
-               .batch_output_phases = tc.batch_output_phases,
+               .phase_combining = tc.phase_combining,
                .max_bytes_in_flight = tc.max_bytes_in_flight}));
   for (const PhasedKernelStep& plan_step : plan.steps) {
     if (const auto* compute = std::get_if<ComputeStep>(&plan_step)) {
       for (const ComputePhase& p : compute->phases) {
+        EXPECT_FALSE(p.is_loop);
         EXPECT_EQ(p.schedules.size(), p.node_ids.size());
         EXPECT_TRUE(p.block_tiles.first);
         EXPECT_TRUE(p.block_tiles.count);
@@ -2204,7 +2205,7 @@ INSTANTIATE_TEST_SUITE_P(
         {.name = "DisabledLeavesPhasesUnbatched",
          .hlo = PeerHlo(kThreeExchangeOutputsHlo, 2),
          .out_tiles = {{16}, {8}, {8, 8}},
-         .batch_output_phases = false,
+         .phase_combining = PhaseCombining::kNone,
          .expected_phases = {
              {.node_ids = {1}}, {.node_ids = {3}}, {.node_ids = {5}}}},
         {.name = "SkipsDifferentTileCounts",
@@ -2277,7 +2278,7 @@ INSTANTIATE_TEST_SUITE_P(
         {.name = "UnrollFactorRoundsBudgetDownToPowerOfTwo",
          .hlo = PeerHlo(kExchange64Hlo, 2, "ROOT r0 = f32[128] bitcast(ld)"),
          .out_tiles = {{4}},
-         .batch_output_phases = false,
+         .phase_combining = PhaseCombining::kNone,
          .max_bytes_in_flight = 112,
          .expected_phases = {{.unroll_factor = 4,
                               .node_ids = {1},
@@ -2355,6 +2356,10 @@ TEST_F(PhasedKernelPlanTest, ComputePhaseTilesPerStep) {
   EXPECT_EQ((ComputePhase{.unroll_factor = 8, .node_ids = {0, 1, 2}})
                 .tiles_per_step(),
             2);
+  EXPECT_EQ(
+      (ComputePhase{.unroll_factor = 4, .node_ids = {0, 1, 2}, .is_loop = true})
+          .tiles_per_step(),
+      4);
 }
 
 constexpr absl::string_view kConsecutiveParamsHlo = R"(
@@ -2728,5 +2733,188 @@ INSTANTIATE_TEST_SUITE_P(
     }),
     [](const auto& info) { return info.param.name; });
 
+struct MergeSameShapeCase {
+  std::string name;
+  absl::string_view hlo;
+  std::vector<std::vector<int64_t>> out_tiles;
+  // Expected number of nodes in each phase, per stage.
+  std::vector<std::vector<size_t>> stage_node_counts;
+};
+
+class MergeSameShapeTest
+    : public PhasedKernelPlanTest,
+      public testing::WithParamInterface<MergeSameShapeCase> {};
+
+TEST_P(MergeSameShapeTest, MergesOrKeepsSeparateSameShapeOps) {
+  const MergeSameShapeCase& tc = GetParam();
+  ASSERT_OK_AND_ASSIGN(
+      PhasedKernelPlan plan,
+      PlanHlo(PeerHlo(tc.hlo, 2), tc.out_tiles,
+              {.max_num_blocks = 4, .phase_combining = PhaseCombining::kLoop}));
+  ASSERT_EQ(plan.steps.size(), tc.stage_node_counts.size() * 2 - 1);
+  for (size_t s = 0; s < tc.stage_node_counts.size(); ++s) {
+    const ComputeStep& step = std::get<ComputeStep>(plan.steps[s * 2]);
+    std::vector<size_t> counts;
+    for (const ComputePhase& p : step.phases) {
+      counts.push_back(p.node_ids.size());
+      EXPECT_EQ(p.is_loop, p.node_ids.size() > 1);
+      if (p.is_loop) {
+        EXPECT_TRUE(absl::c_is_sorted(p.node_ids));
+        ASSERT_EQ(p.schedules.size(), 1);
+        EXPECT_EQ(p.schedules[0].num_pids, p.schedule.num_groups);
+        EXPECT_EQ(
+            p.schedules[0].num_tiles,
+            p.schedule.num_tiles() / static_cast<int64_t>(p.node_ids.size()));
+        EXPECT_EQ(p.unroll_factor, p.schedule.MaxTilesPerBlock());
+      }
+    }
+    EXPECT_THAT(counts, ElementsAreArray(tc.stage_node_counts[s]))
+        << "stage " << s;
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    MergeSameShapeTests, MergeSameShapeTest,
+    testing::ValuesIn<MergeSameShapeCase>({
+        {.name = "SharedConstantMerges",
+         .hlo = kSharedConstantHlo,
+         .out_tiles = {{1, 4}, {1, 4}},
+         .stage_node_counts = {{2}, {2}}},
+        {.name = "DifferentTileSizesNotMerged",
+         .hlo = kConsecutiveParamsHlo,
+         .out_tiles = {{1, 4}, {1, 8}},
+         .stage_node_counts = {{1, 1}, {1, 1}}},
+        {.name = "DifferentSourcePhasesNotMerged",
+         .hlo = kParamVsNonParamHlo,
+         .out_tiles = {{1, 4}, {1, 4}},
+         .stage_node_counts = {{1, 1}, {1, 1}}},
+        {.name = "UnmergedGroupDoesNotBlockOtherGroup",
+         .hlo = R"(
+           ENTRY f {
+             p0 = f32[2,8] parameter(0)
+             p1 = f32[2,8] parameter(1)
+             p2 = f32[2,8] parameter(2)
+             p3 = f32[2,8] parameter(3)
+             ld0 = f32[2,8] custom-call(p0), custom_call_target="%1$s", backend_config=%2$s
+             ld1 = f32[2,8] custom-call(p1), custom_call_target="%1$s", backend_config=%2$s
+             ld2 = f32[2,8] custom-call(p2), custom_call_target="%1$s", backend_config=%2$s
+             ld3 = f32[2,8] custom-call(p3), custom_call_target="%1$s", backend_config=%2$s
+             r0 = f32[16] bitcast(ld0)
+             r1 = f32[16] bitcast(ld1)
+             n1 = f32[16] negate(r1)
+             r2 = f32[16] bitcast(ld2)
+             r3 = f32[16] bitcast(ld3)
+             ROOT t = (f32[16], f32[16], f32[16], f32[16]) tuple(r0, n1, r2, r3)
+           })",
+         .out_tiles = {{4}, {4}, {4}, {4}},
+         .stage_node_counts = {{1, 1, 2}, {1, 1, 2}}},
+        {.name = "ReadersOfTwoExchangesNotMerged",
+         .hlo = R"(
+           ENTRY f {
+             p0 = f32[2,8] parameter(0)
+             p1 = f32[2,8] parameter(1)
+             p2 = f32[2,8] parameter(2)
+             ld0 = f32[2,8] custom-call(p0), custom_call_target="%1$s", backend_config=%2$s
+             ld1 = f32[2,8] custom-call(p1), custom_call_target="%1$s", backend_config=%2$s
+             ld2 = f32[2,8] custom-call(p2), custom_call_target="%1$s", backend_config=%2$s
+             a0 = f32[2,8] add(ld0, ld1)
+             a1 = f32[2,8] add(ld1, ld2)
+             r0 = f32[16] bitcast(a0)
+             r1 = f32[16] bitcast(a1)
+             ROOT t = (f32[16], f32[16]) tuple(r0, r1)
+           })",
+         .out_tiles = {{4}, {4}},
+         .stage_node_counts = {{1, 1, 1}, {1, 1}}},
+        {.name = "OutputIsAllToAllMerges",
+         .hlo = kConsecutiveParamsHlo,
+         .out_tiles = {{1, 4}, {1, 4}},
+         .stage_node_counts = {{2}, {2}}},
+        {.name = "TransposedOutputsMerge",
+         .hlo = R"(
+           ENTRY f {
+             p0 = f32[2,8] parameter(0)
+             p1 = f32[2,8] parameter(1)
+             ld0 = f32[2,8] custom-call(p0), custom_call_target="%1$s", backend_config=%2$s
+             ld1 = f32[2,8] custom-call(p1), custom_call_target="%1$s", backend_config=%2$s
+             tr0 = f32[8,2] transpose(ld0), dimensions={1,0}
+             tr1 = f32[8,2] transpose(ld1), dimensions={1,0}
+             ROOT t = (f32[8,2], f32[8,2]) tuple(tr0, tr1)
+           })",
+         .out_tiles = {{2, 1}, {2, 1}},
+         .stage_node_counts = {{2}, {2}}},
+        {.name = "FeederWithTwoReadersNotMerged",
+         .hlo = R"(
+           ENTRY f {
+             p0 = f32[2,8] parameter(0)
+             p1 = f32[2,8] parameter(1)
+             p2 = f32[2,8] parameter(2)
+             ld0 = f32[2,8] custom-call(p0), custom_call_target="%1$s", backend_config=%2$s
+             ld1 = f32[2,8] custom-call(p1), custom_call_target="%1$s", backend_config=%2$s
+             ld2 = f32[2,8] custom-call(p2), custom_call_target="%1$s", backend_config=%2$s
+             r0 = f32[16] bitcast(ld0)
+             r1 = f32[16] bitcast(ld1)
+             r2 = f32[16] bitcast(ld2)
+             extra = f32[2,8] negate(ld1)
+             ROOT t = (f32[16], f32[16], f32[16], f32[2,8]) tuple(r0, r1, r2, extra)
+           })",
+         .out_tiles = {{4}, {4}, {4}, {1, 4}},
+         .stage_node_counts = {{1, 1, 1}, {1, 1, 1, 1}}},
+        {.name = "ThreeStagesMerge",
+         .hlo = R"(
+           ENTRY f {
+             p0 = f32[2,8] parameter(0)
+             p1 = f32[2,8] parameter(1)
+             ld0 = f32[2,8] custom-call(p0), custom_call_target="%1$s",
+               backend_config=%2$s
+             ld1 = f32[2,8] custom-call(p1), custom_call_target="%1$s",
+               backend_config=%2$s, control-predecessors={ld0}
+             x0 = f32[2,8] custom-call(ld0), custom_call_target="%1$s",
+               backend_config=%2$s, control-predecessors={ld1}
+             x1 = f32[2,8] custom-call(ld1), custom_call_target="%1$s",
+               backend_config=%2$s
+             out0 = f32[16] bitcast(x0)
+             out1 = f32[16] bitcast(x1)
+             ROOT t = (f32[16], f32[16]) tuple(out0, out1)
+           })",
+         .out_tiles = {{4}, {4}},
+         .stage_node_counts = {{2}, {2}, {2}}},
+        {.name = "ControlPredecessorUnmergeableStage1PreventsStage0Merge",
+         .hlo = R"(
+           ENTRY f {
+             p0 = f32[2,8] parameter(0)
+             p1 = f32[2,8] parameter(1)
+             ld0 = f32[2,8] custom-call(p0), custom_call_target="%1$s",
+               backend_config=%2$s
+             ld1 = f32[2,8] custom-call(p1), custom_call_target="%1$s",
+               backend_config=%2$s, control-predecessors={ld0}
+             x0 = f32[2,8] custom-call(ld0), custom_call_target="%1$s",
+               backend_config=%2$s, control-predecessors={ld1}
+             x1 = f32[2,8] custom-call(ld1), custom_call_target="%1$s",
+               backend_config=%2$s
+             n1 = f32[2,8] negate(x1)
+             r0 = f32[16] bitcast(x0)
+             r1 = f32[16] bitcast(n1)
+             ROOT t = (f32[16], f32[16]) tuple(r0, r1)
+           })",
+         .out_tiles = {{4}, {4}},
+         .stage_node_counts = {{1, 1}, {1, 1}, {1, 1}}},
+        {.name = "LoopStartsAfterSmallerOutput",
+         .hlo = R"(
+           ENTRY f {
+             p0 = f32[2,4] parameter(0)
+             p1 = f32[2,8] parameter(1)
+             p2 = f32[2,8] parameter(2)
+             ld0 = f32[2,4] custom-call(p0), custom_call_target="%1$s",
+               backend_config=%2$s
+             ld1 = f32[2,8] custom-call(p1), custom_call_target="%1$s",
+               backend_config=%2$s
+             ld2 = f32[2,8] custom-call(p2), custom_call_target="%1$s",
+               backend_config=%2$s
+             ROOT t = (f32[2,4], f32[2,8], f32[2,8]) tuple(ld0, ld1, ld2)
+           })",
+         .out_tiles = {{1, 4}, {1, 4}, {1, 4}},
+         .stage_node_counts = {{1, 2}, {1, 2}}},
+    }),
+    [](const auto& info) { return info.param.name; });
 }  // namespace
 }  // namespace xla::xtile

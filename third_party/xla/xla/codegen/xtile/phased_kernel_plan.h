@@ -71,16 +71,15 @@ limitations under the License.
 //    tiles_per_group, and start_block. Together they decide which tiles each
 //    block handles. For example, `{node 2}` in the running example below has 64
 //    tiles per slice, 64 blocks per group, and start_block = 24, so local block
-//    24 handles tile 0. It is not the same as ComputePhase::schedules, which
-//    holds one Schedule per node.
+//    24 handles tile 0. Not the same as ComputePhase::schedules.
 //  - barrier: a cross-GPU wait that makes sent tiles visible to reader blocks.
 //  - step: one entry in the final plan, either a compute stage or a barrier.
 //
 // Running example: 2 GPUs all-gather three tensors p2, p0, p1 in one fusion,
-// with 16x16 output tiles, max_num_blocks = 128, and batch_output_phases =
-// true. The default is false, so the caller has to turn it on. `out2` comes
-// first in the tuple so that its 24 tiles shift `start_block` for the two
-// larger outputs.
+// with 16x16 output tiles, max_num_blocks = 128, and phase_combining =
+// PhaseCombining::kBatch. The default is kNone, so the caller has to turn it
+// on. `out2` comes first in the tuple so that its 24 tiles shift `start_block`
+// for the two larger outputs.
 //
 //   p2 = f32[48,128], p0 = f32[128,128], p1 = f32[128,128]
 //   b2 = f32[2,48,128]  broadcast(p2), dimensions={1,2}
@@ -572,20 +571,29 @@ TileOrder CompareTileOrder(const PeerOpGraph& graph, const PeerOpTiling& tiling,
 //   step 1  barrier
 //   step 2  stage 1    phases: {add output}
 struct ComputePhase {
-  // Block and tile assignment shared by every node in this phase.
+  // Which tiles each block handles.
+  // Example: out0 and out1 have 4 tiles each, shared by 4 blocks.
+  //
+  //   batched: every block handles 1 tile of out0 and 1 tile of out1.
+  //   looped:  blocks 0 and 1 handle out0, 2 tiles each.
+  //            blocks 2 and 3 handle out1, 2 tiles each.
   PeerSchedule schedule;
   // How many tiles one block loads before storing them. 1 means no unrolling.
   // Example: `unroll_factor = 4` loads 4 tiles, then stores those 4 tiles.
   // Chosen from `max_bytes_in_flight` divided by the largest tile byte size.
   int32_t unroll_factor = 1;
   std::vector<int32_t> node_ids;
-  // Which tile indices in its group each block processes.
-  // Filled by BuildPhasedKernelPlan. Left default-constructed by
-  // SchedulePhases: null expressions and `max_count = 0`.
+  // True when this phase runs node_ids[0]'s code in a loop over all its nodes.
+  bool is_loop = false;
+  // The tile numbers each block handles. Filled by BuildPhasedKernelPlan.
+  // Example: a looped phase over out0 and out1 with 4 tiles each. Numbers 0 to
+  // 3 are the tiles of out0, and numbers 4 to 7 are the tiles of out1.
   BlockTiles block_tiles;
-  // One Schedule per entry in `node_ids`, in the same order. Each turns a block
-  // number into that node's tile coordinates. Not the same as `schedule` above.
-  // Filled by BuildPhasedKernelPlan. Left empty by SchedulePhases.
+  // Turns a block's tile numbers into positions in the output. Filled by
+  // BuildPhasedKernelPlan. Not the same as schedule above.
+  //  - Batched: one entry per node, in node_ids order.
+  //  - Looped: one entry for all nodes, because they run the same code. Its
+  //    first input is the GPU slice number, not the block number.
   std::vector<Schedule> schedules;
 
   // Number of tile indices processed in each unrolled loop step.
@@ -598,9 +606,14 @@ struct ComputePhase {
   //   3                6              2                 3 * 2 = 6
   //   3                4              1                 3 * 1 = 3
   //   3                1              1                 3 * 1 = 3
+  //   3 (is_loop)      4              4                 4
   //
-  // Rounds down and always returns at least 1.
+  // Rounds down and always returns at least 1. For a looped phase (`is_loop`),
+  // each step loads one node per tile, so returns `unroll_factor` (at least 1).
   int32_t tiles_per_step() const {
+    if (is_loop) {
+      return std::max<int32_t>(1, unroll_factor);
+    }
     if (node_ids.empty()) {
       return 1;
     }
@@ -674,6 +687,19 @@ std::optional<int32_t> OnlyReader(const PeerOpGraph& graph, int32_t send);
 
 using PhasedKernelStep = std::variant<ComputeStep, BarrierStep>;
 
+// How BuildPhasedKernelPlan combines nodes of one stage into a shared phase.
+// Example: stage 1 has out0 = bitcast(x0) and out1 = bitcast(x1):
+//
+//   kNone   {out0}, {out1}   two phases, separate code for each node
+//   kBatch  {out0, out1}     one phase, separate code for each node
+//   kLoop   {out0, out1}     one phase, out0's code run twice
+//
+//  - kBatch only combines output nodes with the same schedule.
+//  - kLoop folds consecutive nodes with the same code and tile sizes on the
+//    next inputs. Each node reads at most one @all_to_all, and its sender
+//    and sole reader must fold too.
+enum class PhaseCombining { kNone, kBatch, kLoop };
+
 // Complete kernel execution plan: compute stages separated by barriers.
 // Example: a 3-stage graph produces 5 steps:
 //   [stage 0, barrier, stage 1, barrier, stage 2].
@@ -691,15 +717,8 @@ struct PhasedKernelPlan {
 // Options controlling how BuildPhasedKernelPlan builds a PhasedKernelPlan.
 struct PhasedKernelPlanOptions {
   int32_t max_num_blocks = kMaxPeerOpBlocksPerGrid;
-  // When true, output phases in the same stage that have the exact same block
-  // and tile mapping are combined into one batched phase moved to the front of
-  // the stage.
-  // Example: `max_num_blocks = 8` on 2 GPUs caps each group at 4 blocks.
-  // Output A has 8 tiles per group, 2 per block, and outputs B and C each
-  // have 4 tiles per group, 1 per block. Because 8 and 4 are multiples of 4,
-  // all three start at block 0. B and C share the same mapping, so the stage
-  // order becomes [{B, C}, A].
-  bool batch_output_phases = false;
+  // How to combine nodes in one stage into a shared phase. See PhaseCombining.
+  PhaseCombining phase_combining = PhaseCombining::kNone;
   // Soft limit on tile bytes one block loads before storing them, based on the
   // largest tile in the phase. One tile bigger than the limit still loads.
   // Example: 128 KB budget with 16 KB tiles allows 128 / 16 = 8 tiles in
@@ -718,12 +737,12 @@ struct PhasedKernelPlanOptions {
 //  - `graph` and `tiling` must come from BuildPeerOpGraph and TilePeerOpGraph.
 //  - Every edge's barrier is merged into one BarrierStep reused at all
 //    boundaries, because all barriers share one signal buffer today.
-//  - With `options.batch_output_phases`, eligible output phases are combined
-//    after barrier selection, so barriers are always checked per node first.
+//  - With kLoop, matching nodes fold before barrier selection. With kBatch,
+//    matching output phases batch after barrier selection.
 //  - Populates `unroll_factor`, `block_tiles`, and `schedules` on every phase,
 //    both send phases and output phases.
 //  - Returns InvalidArgumentError if `options.max_bytes_in_flight <= 0`.
-//  - Propagates errors from SchedulePhases, ResolveEdgeBarrier, GetBlockTiles,
+//  - Propagates errors from stage building, ResolveEdgeBarrier, GetBlockTiles,
 //    and GetScheduleForNumPids.
 //  - The `mlir::MLIRContext` backing `tiling` must outlive the returned
 //    PhasedKernelPlan, because `block_tiles` and `schedules` hold
