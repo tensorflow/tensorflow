@@ -162,11 +162,17 @@ _CALL_OP_FUNC_ATTRS = {
 
 def _func_file_access(graph, fn_name, cache, visiting):
   """Returns `(reads_file, writes_file)` for `fn_name`."""
+  if isinstance(fn_name, bytes):
+    fn_name = fn_name.decode("utf-8")
   if fn_name in cache:
     return cache[fn_name]
   if fn_name in visiting:
     return (False, False)
-  fn = graph._get_function(fn_name)  # pylint: disable=protected-access
+  fn = None
+  cur_graph = graph
+  while cur_graph is not None and fn is None:
+    fn = cur_graph._get_function(fn_name)  # pylint: disable=protected-access
+    cur_graph = getattr(cur_graph, "outer_graph", None)
   if fn is None:
     return (False, False)
   visiting.add(fn_name)
@@ -174,7 +180,8 @@ def _func_file_access(graph, fn_name, cache, visiting):
   writes = False
   hit_cycle = False
   try:
-    for node in fn.cached_definition.node_def:
+    fdef = getattr(fn, "cached_definition", None) or fn.definition
+    for node in fdef.node_def:
       if node.op in _FILE_WRITE_OPS:
         writes = True
       elif node.op in _FILE_READ_OPS:
@@ -192,11 +199,14 @@ def _func_file_access(graph, fn_name, cache, visiting):
                 else ([attr_val.func] if attr_val.HasField("func") else ())
             )
             for sub_fn in sub_fns:
-              if sub_fn.name in visiting:
+              sub_fn_name = sub_fn.name
+              if isinstance(sub_fn_name, bytes):
+                sub_fn_name = sub_fn_name.decode("utf-8")
+              if sub_fn_name in visiting:
                 hit_cycle = True
                 continue
               sub_reads, sub_writes = _func_file_access(
-                  graph, sub_fn.name, cache, visiting
+                  graph, sub_fn_name, cache, visiting
               )
               reads = reads or sub_reads
               writes = writes or sub_writes
