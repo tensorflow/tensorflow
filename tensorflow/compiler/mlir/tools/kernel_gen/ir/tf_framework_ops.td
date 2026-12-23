@@ -160,6 +160,43 @@ def TFFramework_TFDeallocOp : TFFramework_Op<"dealloc",
 }
 
 //===----------------------------------------------------------------------===//
+// TFCloneOp
+//===----------------------------------------------------------------------===//
+def TFFramework_TFCloneOp : TFFramework_Op<"clone", [
+    MemoryEffectsOpInterface,
+    DeclareOpInterfaceMethods<AllocationOpInterface,
+      ["buildDealloc", "buildClone"]>
+  ]> {
+  let summary = "clone a buffer within the TF framework";
+  let description = [{
+    Clones the data in the input memref view into an implicitly defined output
+    view. This temporary operation is inserted during buffer deallocation and
+    simplified away during canonicalization when paired with a redundant
+    deallocation.
+  }];
+
+  let arguments = (ins Arg<AnyRankedOrUnrankedMemRef, "",
+                           [MemRead<DefaultResource>]>:$input);
+  let results = (outs Res<AnyRankedOrUnrankedMemRef, "",
+                          [MemWrite<DefaultResource>,
+                           MemAlloc<DefaultResource>]>:$output);
+
+  let builders = [
+    OpBuilder<(ins "Value":$value), [{
+      return build($_builder, $_state, value.getType(), value);
+    }]>];
+
+  let extraClassDeclaration = [{
+    Value getSource() { return getInput(); }
+    Value getTarget() { return getOutput(); }
+  }];
+
+  let assemblyFormat = "$input attr-dict `:` type($input) `to` type($output)";
+  let hasFolder = 1;
+  let hasCanonicalizer = 1;
+}
+
+//===----------------------------------------------------------------------===//
 // IsValidMemRefOp
 //===----------------------------------------------------------------------===//
 def TFFramework_IsValidMemRefOp : TFFramework_Op<"is_valid_memref", []> {

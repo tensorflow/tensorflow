@@ -43,6 +43,12 @@ func.func @dealloc(%ctx: !tf_framework.op_kernel_context,
   func.return
 }
 
+// CHECK-LABEL: func @clone
+func.func @clone(%memref : memref<?x10xf32>) -> memref<?x10xf32> {
+  %cloned = tf_framework.clone %memref : memref<?x10xf32> to memref<?x10xf32>
+  func.return %cloned : memref<?x10xf32>
+}
+
 // CHECK-LABEL: func @assert
 func.func @assert(%ctx: !tf_framework.op_kernel_context, %cond: i1) {
   tf_framework.assert %ctx, %cond, "ALREADY_EXISTS", "Or maybe not"

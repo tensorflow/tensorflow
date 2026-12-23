@@ -21,13 +21,17 @@ limitations under the License.
 
 #include "absl/status/status.h"
 #include "llvm/Support/ErrorHandling.h"
-#include "mlir/Dialect/Bufferization/IR/Bufferization.h"  // from @llvm-project
 #include "mlir/Dialect/Func/IR/FuncOps.h"  // from @llvm-project
 #include "mlir/Dialect/MemRef/IR/MemRef.h"  // from @llvm-project
 #include "mlir/IR/Builders.h"  // from @llvm-project
 #include "mlir/IR/DialectImplementation.h"  // from @llvm-project
+#include "mlir/IR/MLIRContext.h"  // from @llvm-project
+#include "mlir/IR/OpDefinition.h"  // from @llvm-project
 #include "mlir/IR/Operation.h"  // from @llvm-project
+#include "mlir/IR/PatternMatch.h"  // from @llvm-project
 #include "mlir/IR/Value.h"  // from @llvm-project
+#include "mlir/Interfaces/SideEffectInterfaces.h"  // from @llvm-project
+#include "mlir/Interfaces/ViewLikeInterface.h"  // from @llvm-project
 #include "mlir/Support/LLVM.h"  // from @llvm-project
 #include "tensorflow/compiler/mlir/tools/kernel_gen/ir/tf_status.cc.inc"
 
@@ -103,9 +107,130 @@ std::optional<Operation *> TFAllocOp::buildDealloc(OpBuilder &builder,
 }
 
 std::optional<Value> TFAllocOp::buildClone(OpBuilder &builder, Value alloc) {
-  // TODO(herhut): We should have our own clone op if one of these survives.
-  return mlir::bufferization::CloneOp::create(builder, alloc.getLoc(), alloc)
-      .getResult();
+  return TFCloneOp::create(builder, alloc.getLoc(), alloc).getResult();
+}
+
+//===----------------------------------------------------------------------===//
+// TFCloneOp
+//===----------------------------------------------------------------------===//
+
+std::optional<Operation*> TFCloneOp::buildDealloc(OpBuilder& builder,
+                                                  Value alloc) {
+  auto funcop = alloc.getParentRegion()->getParentOfType<func::FuncOp>();
+  if (!funcop || funcop.getNumArguments() == 0 ||
+      !isa<OpKernelContextType>(funcop.getArgument(0).getType())) {
+    return std::nullopt;
+  }
+  return TFDeallocOp::create(builder, alloc.getLoc(), funcop.getArgument(0),
+                             alloc)
+      .getOperation();
+}
+
+std::optional<Value> TFCloneOp::buildClone(OpBuilder& builder, Value alloc) {
+  return TFCloneOp::create(builder, alloc.getLoc(), alloc).getResult();
+}
+
+OpFoldResult TFCloneOp::fold(FoldAdaptor adaptor) {
+  return succeeded(memref::foldMemRefCast(*this)) ? getResult() : Value();
+}
+
+namespace {
+
+/// Merge the clone and its source (by converting the clone to a cast) when
+/// possible.
+struct SimplifyClones : public OpRewritePattern<TFCloneOp> {
+  using OpRewritePattern<TFCloneOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(TFCloneOp cloneOp,
+                                PatternRewriter& rewriter) const override {
+    if (cloneOp.use_empty()) {
+      rewriter.eraseOp(cloneOp);
+      return success();
+    }
+
+    Value source = cloneOp.getInput();
+    Type resultType = cloneOp.getOutput().getType();
+    if (source.getType() != resultType &&
+        !memref::CastOp::areCastCompatible({source.getType()}, {resultType})) {
+      return failure();
+    }
+
+    // Aims to find the dealloc op for the canonical source
+    // which otherwise could prevent removal of unnecessary allocs.
+    Value canonicalSource = source;
+    while (auto iface = dyn_cast_or_null<ViewLikeOpInterface>(
+               canonicalSource.getDefiningOp())) {
+      if (canonicalSource != iface.getViewDest()) {
+        break;
+      }
+      canonicalSource = iface.getViewSource();
+    }
+
+    std::optional<Operation*> maybeCloneDeallocOp =
+        memref::findDealloc(cloneOp.getOutput());
+    // Skip if either of them has > 1 deallocate operations.
+    if (!maybeCloneDeallocOp.has_value()) {
+      return failure();
+    }
+    std::optional<Operation*> maybeSourceDeallocOp =
+        memref::findDealloc(canonicalSource);
+    if (!maybeSourceDeallocOp.has_value()) {
+      return failure();
+    }
+    Operation* cloneDeallocOp = *maybeCloneDeallocOp;
+    Operation* sourceDeallocOp = *maybeSourceDeallocOp;
+
+    // If both are deallocated in the same block, their in-block lifetimes
+    // might not fully overlap, so we cannot decide which one to drop.
+    if (cloneDeallocOp && sourceDeallocOp &&
+        cloneDeallocOp->getBlock() == sourceDeallocOp->getBlock()) {
+      return failure();
+    }
+
+    Block* currentBlock = cloneOp->getBlock();
+    Operation* redundantDealloc = nullptr;
+    if (cloneDeallocOp && cloneDeallocOp->getBlock() == currentBlock) {
+      redundantDealloc = cloneDeallocOp;
+    } else if (sourceDeallocOp && sourceDeallocOp->getBlock() == currentBlock) {
+      redundantDealloc = sourceDeallocOp;
+    }
+
+    if (!redundantDealloc) {
+      return failure();
+    }
+
+    // Safety check that there are no other deallocations in between
+    // cloneOp and redundantDealloc, as otherwise we might deallocate an alias
+    // of source before the uses of the clone.
+    for (Operation* pos = cloneOp->getNextNode(); pos != redundantDealloc;
+         pos = pos->getNextNode()) {
+      if (!pos) {
+        return failure();
+      }
+      auto effectInterface = dyn_cast<MemoryEffectOpInterface>(pos);
+      if (!effectInterface) {
+        continue;
+      }
+      if (effectInterface.hasEffect<MemoryEffects::Free>()) {
+        return failure();
+      }
+    }
+
+    if (source.getType() != resultType) {
+      source = memref::CastOp::create(rewriter, cloneOp.getLoc(), resultType,
+                                      source);
+    }
+    rewriter.replaceOp(cloneOp, source);
+    rewriter.eraseOp(redundantDealloc);
+    return success();
+  }
+};
+
+}  // namespace
+
+void TFCloneOp::getCanonicalizationPatterns(RewritePatternSet& results,
+                                            MLIRContext* context) {
+  results.add<SimplifyClones>(context);
 }
 
 //===----------------------------------------------------------------------===//
@@ -121,9 +246,7 @@ std::optional<Operation *> JITExecuteOp::buildDealloc(OpBuilder &builder,
 }
 
 std::optional<Value> JITExecuteOp::buildClone(OpBuilder &builder, Value alloc) {
-  // TODO(herhut): We should have our own clone op if one of these survives.
-  return mlir::bufferization::CloneOp::create(builder, alloc.getLoc(), alloc)
-      .getResult();
+  return TFCloneOp::create(builder, alloc.getLoc(), alloc).getResult();
 }
 
 absl::StatusCode ConvertAttrToEnumValue(ErrorCode error_code) {
