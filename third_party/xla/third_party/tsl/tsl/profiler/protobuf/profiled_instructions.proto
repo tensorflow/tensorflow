@@ -17,12 +17,24 @@ syntax = "proto3";
 
 package tensorflow.profiler;
 
+import "google/protobuf/any.proto";
+
 // Next ID: 3
 message ProfiledInstructionsProto {
+  // The measured run time of one HLO instruction along with
+  // its platform-specific info.
+  // Next ID: 4
   message InstructionCost {
+    // Name of the instruction.
     string name = 1;
+    // Device time of one execution of the instruction, in microseconds.
     double cost_us = 2;
+    // Records any info related to how an instruction is
+    // run on a specific platform.
+    google.protobuf.Any platform_specific_info = 3;
   }
+  // The measured latency from instruction `source` to instruction `target`,
+  // e.g. from the start to the done of an asynchronous op.
   message Latency {
     string source = 1;
     string target = 2;

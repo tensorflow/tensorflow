@@ -16,7 +16,7 @@
 # copybara:uncomment(oss-unused) load("//devtools/clif/python:clif_build_rule.bzl", "pyclif_proto_library")
 # copybara:uncomment(oss-unused) load("//net/grpc/go/build_defs:go_grpc_library.bzl", "go_grpc_library")
 # Placeholder: load py_proto_library
-load("@xla//xla/tsl:tsl.bzl", "internal_visibility")
+load("@xla//xla/tsl:tsl.bzl", "if_google", "internal_visibility")
 load("@xla//xla/tsl/platform:build_config.bzl", "tf_proto_library")
 
 # copybara:uncomment package(default_applicable_licenses = ["//tensorflow:license"])
@@ -147,4 +147,5 @@ tf_proto_library(
     srcs = ["profiled_instructions.proto"],
     make_default_target_header_only = True,
     visibility = internal_visibility([":friends"]),
+    deps = if_google(["//google/protobuf:any"]),
 )

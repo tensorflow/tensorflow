@@ -1,0 +1,59 @@
+/* Copyright 2026 The OpenXLA Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+syntax = "proto3";
+
+package xla.profiler;
+
+// The GPU kernels that one HLO instruction launched, as recorded by the
+// profiler. Carried in the `platform_specific_info` of a
+// ProfiledInstructionsProto.InstructionCost. Empty `kernels` means the
+// instruction launched no kernels; no message means they are unknown.
+// Next ID: 2
+message GpuInstructionKernelsProto {
+  // One entry per distinct kernel and launch configuration, in the order the
+  // kernels were first launched.
+  repeated GpuKernelLaunchProto kernels = 1;
+}
+
+// A GPU kernel that an instruction launched, and its launch configuration.
+// Next ID: 8
+message GpuKernelLaunchProto {
+  // Name of the kernel as reported by the profiler.
+  string kernel_name = 1;
+  // Device time spent in this kernel per execution of the instruction, in
+  // microseconds, summed over its launches in that execution. In a profile,
+  // the mean over all executions of the instruction, with 0 for executions in
+  // which the kernel did not launch. Across profiles, a percentile of that
+  // mean over the profiles that recorded the instruction's kernels, with 0 for
+  // those in which the kernel did not launch.
+  double duration_us = 2;
+  // Thread blocks (CTAs) in the launch: grid_x * grid_y * grid_z.
+  //
+  // The SM count of the device is not recorded: consumers take it from the
+  // compilation target (`se::DeviceDescription::core_count()`). The SMs the
+  // kernel occupies are min(num_blocks, core_count). A launch with more blocks
+  // than SMs runs in waves and occupies every SM.
+  int64 num_blocks = 3;
+  // Threads per block: block_x * block_y * block_z.
+  int64 threads_per_block = 4;
+  int64 registers_per_thread = 5;
+  // Static plus dynamic shared memory per block.
+  int64 shared_memory_bytes = 6;
+  // Theoretical occupancy of one SM, in percent, as computed by the profiler
+  // from the launch configuration. 0 if unknown (e.g. the ROCm tracer does
+  // not compute it).
+  double theoretical_occupancy_pct = 7;
+}
