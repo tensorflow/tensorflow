@@ -11273,8 +11273,10 @@ absl::StatusOr<bool> AlgebraicSimplifierVisitor::SimplifyConvToMultiply(
     return false;
   }
 
-  // Don't simplify conv to multiply for sparse convs.
-  if (convolution->sparsity_config().has_rhs()) {
+  // Don't simplify sparse convs or unsupported precision algorithms.
+  if (convolution->sparsity_config().has_rhs() ||
+      !SupportedDotPrecisionConfig(convolution->precision_config(),
+                                   /*has_contracting_dim=*/false)) {
     return false;
   }
 
@@ -11346,13 +11348,32 @@ absl::StatusOr<bool> AlgebraicSimplifierVisitor::SimplifyConvToMultiply(
     }
   }
 
-  // Update shapes of the operands, if necessary.
+  // Update shapes and element types of the operands, if necessary.
+  // Keep PRED output in PRED (boolean AND/OR) to match HloEvaluator and avoid
+  // modulo 256 wraparound when widening integer operands to S8.
+  const PrimitiveType out_type = convolution_shape.element_type();
+  PrimitiveType compute_type = out_type;
+  auto widen_type = [](PrimitiveType primitive_type) {
+    if (primitive_util::IsFloatingPointType(primitive_type)) {
+      return primitive_type == F64 ? F64 : F32;
+    }
+    return primitive_type == PRED ? S8 : primitive_type;
+  };
+  if (out_type != PRED) {
+    for (const HloInstruction* operand : convolution->operands()) {
+      const PrimitiveType operand_type = operand->shape().element_type();
+      if (operand_type != compute_type ||
+          (!reduction_dimensions.empty() &&
+           primitive_util::IsFloatingPointType(compute_type))) {
+        compute_type = primitive_util::HigherPrecisionType(
+            widen_type(compute_type), widen_type(operand_type));
+      }
+    }
+  }
   if (!absl::c_is_sorted(input_permutation)) {
     ABSL_ASSIGN_OR_RETURN(input, MakeTransposeHlo(input, input_permutation));
   }
-  if (!ShapeUtil::SameElementType(input_shape, convolution_shape)) {
-    input = MakeConvertToHlo(input, convolution_shape.element_type());
-  }
+  input = AsType(input, compute_type, convolution->metadata());
 
   if (!kernel_reverse_dimensions.empty()) {
     ABSL_ASSIGN_OR_RETURN(kernel, MakeReverseHlo(kernel, kernel_reverse_dimensions));
@@ -11360,9 +11381,7 @@ absl::StatusOr<bool> AlgebraicSimplifierVisitor::SimplifyConvToMultiply(
   if (!absl::c_is_sorted(kernel_permutation)) {
     ABSL_ASSIGN_OR_RETURN(kernel, MakeTransposeHlo(kernel, kernel_permutation));
   }
-  if (!ShapeUtil::SameElementType(kernel_shape, convolution_shape)) {
-    kernel = MakeConvertToHlo(kernel, convolution_shape.element_type());
-  }
+  kernel = AsType(kernel, compute_type, convolution->metadata());
 
   // Replace convolution with reduce(input * broadcast(kernel))
   kernel = convolution->parent()->AddInstruction(
@@ -11378,12 +11397,16 @@ absl::StatusOr<bool> AlgebraicSimplifierVisitor::SimplifyConvToMultiply(
         MakeReduceHlo(
             result,
             MakeConvertToHlo(MakeR0ConstantHlo(convolution->parent(), 0),
-                             convolution_shape.element_type()),
+                             compute_type),
             reduction_dimensions, HloOpcode::kAdd));
-    ABSL_ASSIGN_OR_RETURN(result, MakeReshapeHlo(convolution_shape, sum));
+    ABSL_ASSIGN_OR_RETURN(
+        result, MakeReshapeHlo(ShapeUtil::ChangeElementType(convolution_shape,
+                                                            compute_type),
+                               sum));
   }
 
-  ABSL_RETURN_IF_ERROR(ReplaceInstruction(convolution, result));
+  ABSL_RETURN_IF_ERROR(ReplaceInstruction(
+      convolution, AsType(result, out_type, convolution->metadata())));
   return true;
 }
 

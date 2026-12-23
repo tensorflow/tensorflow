@@ -7951,8 +7951,127 @@ TEST_F(ConvTestBase, KernelConvert) {
 TEST_F(ConvTestBase, OutputConvert) {
   ExpectSimplifyMatch(
       ConvTestOptions{.output_type = F16},
-      m::Multiply(m::Convert(m::Parameter(0)),
-                  m::Broadcast(m::Reshape(m::Convert(m::Parameter(1))))));
+      m::Convert(m::Multiply(m::Parameter(0),
+                             m::Broadcast(m::Reshape(m::Parameter(1))))));
+}
+
+TEST_F(ConvTestBase, NarrowAndMixedPrecisionSimplifyConvToMultiply) {
+  struct TestCase {
+    absl::string_view name;
+    PrimitiveType out_type;
+    PrimitiveType lhs_type;
+    PrimitiveType rhs_type;
+    PrimitiveType mul_type;
+    PrimitiveType reduce_type;
+    int width = 1;
+    int feature_groups = 1;
+    absl::string_view suffix = "";
+  };
+  constexpr PrimitiveType kNone = PRIMITIVE_TYPE_INVALID;
+  constexpr absl::string_view kHi = ", operand_precision={highest,highest}";
+  static constexpr TestCase kCases[] = {
+      {"f32_f16_w1", F16, F32, F32, F32, kNone},
+      {"f32_bf16_hi_w1", BF16, F32, F32, F32, kNone, 1, 1, kHi},
+      {"bf16_f32_out_w1", F32, BF16, BF16, F32, kNone},
+      {"bf16_f16_w1", F16, BF16, BF16, F32, kNone},
+      {"f16_bf16_w1", BF16, F16, F16, F32, kNone},
+      {"e5m2_e4m3_w1", F8E4M3FN, F8E5M2, F8E5M2, F32, kNone},
+      {"e8m0_bf16_w1", F8E8M0FNU, F8E8M0FNU, BF16, F32, kNone},
+      {"f32_f4_w1", F4E2M1FN, F32, F4E2M1FN, F32, kNone},
+      {"bf16_same_w1", BF16, BF16, BF16, BF16, kNone},
+      {"e8m0_same_w1", F8E8M0FNU, F8E8M0FNU, F8E8M0FNU, F8E8M0FNU, kNone},
+      {"f64_f32_f16", F16, F64, F32, F64, kNone},
+      {"s16_bf16_w1", BF16, S16, S16, F32, kNone},
+      {"s32_s8_w1", S8, S32, S32, S32, kNone},
+      {"u8_s8_s16_w1", S16, U8, S8, S16, kNone},
+      {"pred_same_w1", PRED, PRED, PRED, PRED, kNone},
+      {"pred_u1_w1", U1, PRED, PRED, S8, kNone},
+      {"u8_pred_w1", PRED, U8, U8, PRED, kNone},
+      {"f32_bf16_hi_w4", BF16, F32, F32, F32, F32, 4, 1, kHi},
+      {"bf16_f32_out_w4", F32, BF16, BF16, F32, F32, 4},
+      {"f16_same_w4", F16, F16, F16, F32, F32, 4},
+      {"bf16_dw_w4", BF16, BF16, BF16, F32, F32, 4, 8,
+       ", feature_group_count=8"},
+      {"e4m3_same_w4", F8E4M3FN, F8E4M3FN, F8E4M3FN, F32, F32, 4},
+      {"e5m2_e4m3_w4", F8E4M3FN, F8E5M2, F8E5M2, F32, F32, 4},
+      {"e8m0_same_w4", F8E8M0FNU, F8E8M0FNU, F8E8M0FNU, F32, F32, 4},
+      {"f4_same_w4", F4E2M1FN, F4E2M1FN, F4E2M1FN, F32, F32, 4},
+      {"f64_same_w4", F64, F64, F64, F64, F64, 4},
+      {"s32_s8_w4", S8, S32, S32, S32, S32, 4},
+      {"pred_same_w4", PRED, PRED, PRED, PRED, PRED, 4},
+      {"u1_pred_w4", PRED, U1, U1, PRED, PRED, 4},
+      {"u1_pred_w256", PRED, U1, U1, PRED, PRED, 256},
+      {"alg_tf32_skip", F32, F32, F32, kNone, kNone, 4, 1,
+       ", algorithm=dot_tf32_tf32_f32"},
+      {"alg_bf16x3_skip", F32, F32, F32, kNone, kNone, 4, 1,
+       ", algorithm=dot_bf16_bf16_f32_x3"},
+      {"alg_f32_ok", F32, F32, F32, F32, F32, 4, 1,
+       ", algorithm=dot_f32_f32_f32"},
+  };
+  for (const TestCase& tc : kCases) {
+    SCOPED_TRACE(tc.name);
+    const bool should_simplify = tc.mul_type != kNone;
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<HloModule> module,
+        ParseAndReturnVerifiedModule(absl::StrCat(
+            "HloModule m\nENTRY e {\n  p0 = ",
+            primitive_util::LowercasePrimitiveTypeName(tc.lhs_type), "[2,",
+            tc.feature_groups, ",", tc.width, "] parameter(0)\n  p1 = ",
+            primitive_util::LowercasePrimitiveTypeName(tc.rhs_type), "[",
+            tc.feature_groups, ",1,", tc.width, "] parameter(1)\n  ROOT c = ",
+            primitive_util::LowercasePrimitiveTypeName(tc.out_type), "[2,",
+            tc.feature_groups, ",1] convolution(p0, p1), window={size=",
+            tc.width, "}, dim_labels=bf0_oi0->bf0", tc.suffix, "\n}")));
+    AlgebraicSimplifierOptions opts;
+    opts.set_run_to_fixed_point(false);
+    ASSERT_THAT(AlgebraicSimplifier(opts).Run(module.get()),
+                absl_testing::IsOkAndHolds(should_simplify));
+    const HloInstruction* root =
+        module->entry_computation()->root_instruction();
+    if (!should_simplify) {
+      EXPECT_THAT(root, GmockMatch(m::Convolution()));
+      continue;
+    }
+    auto expect_root = [&](auto inner, PrimitiveType inner_type) {
+      if (inner_type == tc.out_type) {
+        EXPECT_THAT(root, GmockMatch(std::move(inner)));
+      } else {
+        EXPECT_THAT(root,
+                    GmockMatch(m::Convert(inner).WithElementType(tc.out_type)));
+      }
+    };
+    auto mul = m::Multiply(m::Op(), m::Op()).WithElementType(tc.mul_type);
+    if (tc.reduce_type == kNone) {
+      expect_root(std::move(mul), tc.mul_type);
+    } else {
+      auto red = m::Reduce(mul, m::Op().WithElementType(tc.reduce_type))
+                     .WithElementType(tc.reduce_type);
+      expect_root(m::Reshape(red).WithElementType(tc.reduce_type),
+                  tc.reduce_type);
+    }
+  }
+}
+
+TEST_F(ConvTestBase, PreservesNarrowOutputConvertBeforeUpcast) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+HloModule m
+ENTRY e {
+  p0 = f32[2,1,4] parameter(0)
+  p1 = f32[1,1,4] parameter(1)
+  c = bf16[2,1,1] convolution(p0, p1), window={size=4}, dim_labels=bf0_oi0->bf0
+  ROOT u = f32[2,1,1] convert(c)
+}
+)hlo"));
+  ASSERT_THAT(
+      AlgebraicSimplifier(AlgebraicSimplifierOptions{}).Run(module.get()),
+      absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(
+      module->entry_computation()->root_instruction(),
+      GmockMatch(
+          m::Convert(m::Convert(m::Reshape(m::Reduce().WithElementType(F32)))
+                         .WithElementType(BF16))
+              .WithElementType(F32)));
 }
 
 class ConvTestTranspose : public ConvTestBase,
