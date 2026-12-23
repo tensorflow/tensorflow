@@ -133,7 +133,8 @@ class RpcHelper {
       std::unique_ptr<RemapArraysRequest> req);
   ResponseFuture<BitcastArraysResponse> BitcastArrays(
       std::unique_ptr<BitcastArraysRequest> req);
-  void ReshardArrays(std::unique_ptr<ReshardArraysRequest> req);
+  ResponseFuture<ReshardArraysResponse> ReshardArrays(
+      std::unique_ptr<ReshardArraysRequest> req);
   void DisassembleIntoSingleDeviceArrays(
       std::unique_ptr<DisassembleIntoSingleDeviceArraysRequest> req);
   ResponseFuture<CopyToHostBufferResponse> CopyToHostBuffer(

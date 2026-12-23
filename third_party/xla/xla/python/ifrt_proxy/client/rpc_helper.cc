@@ -475,7 +475,7 @@ RPC(MakeErrorArrays, make_error_arrays);
 RPC(AssembleArrayFromSingleDeviceArrays,
     assemble_array_from_single_device_arrays);
 RPC(RemapArrays, remap_arrays);
-RPC_FIRE_FORGET(ReshardArrays, reshard_arrays);
+RPC(ReshardArrays, reshard_arrays);
 RPC(BitcastArrays, bitcast_arrays);
 RPC_FIRE_FORGET(DisassembleIntoSingleDeviceArrays,
                 disassemble_into_single_device_arrays);

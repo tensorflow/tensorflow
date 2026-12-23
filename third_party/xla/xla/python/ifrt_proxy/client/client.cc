@@ -14,6 +14,7 @@
 
 #include "xla/python/ifrt_proxy/client/client.h"
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -220,7 +221,15 @@ Client::Client(std::shared_ptr<RpcHelper> rpc_helper, uint64_t session_id,
       addressable_device_ptrs_(std::move(addressable_device_ptrs)),
       all_device_ptrs_(all_device_ptrs),
       memories_(std::move(memories)),
-      default_compiler_(this, rpc_helper) {}
+      default_compiler_(this, rpc_helper) {
+  if (absl::StatusOr<bool> attr =
+          attributes_.Get<bool>("supports_reshard_arrays");
+      attr.ok()) {
+    reshard_arrays_support_.store(*attr ? ReshardArraysSupport::kSupported
+                                        : ReshardArraysSupport::kUnsupported,
+                                  std::memory_order_relaxed);
+  }
+}
 
 Client::~Client() {
   LOG(INFO) << "Client::~Client() starting.";
@@ -436,6 +445,31 @@ absl::StatusOr<std::vector<xla::ifrt::ArrayRef>> Client::ReshardArrays(
   }
   for (const auto& spec : specs) {
     ABSL_RETURN_IF_ERROR(rpc_helper_->CheckBytesDTypeVersion(spec.dtype));
+  }
+
+  const ReshardArraysSupport support =
+      reshard_arrays_support_.load(std::memory_order_relaxed);
+  if (support == ReshardArraysSupport::kUnsupported) {
+    return absl::UnimplementedError(
+        "ReshardArrays is not supported by the IFRT proxy backend.");
+  }
+  if (arrays.empty()) {
+    if (support == ReshardArraysSupport::kSupported) {
+      return std::vector<xla::ifrt::ArrayRef>();
+    }
+    auto req = std::make_unique<ReshardArraysRequest>();
+    req->set_copy_semantics(ToArrayCopySemanticsProto(semantics));
+    absl::StatusOr<std::shared_ptr<ReshardArraysResponse>> response =
+        rpc_helper_->ReshardArrays(std::move(req)).Await();
+    if (absl::IsUnimplemented(response.status())) {
+      reshard_arrays_support_.store(ReshardArraysSupport::kUnsupported,
+                                    std::memory_order_relaxed);
+      return response.status();
+    }
+    ABSL_RETURN_IF_ERROR(response.status());
+    reshard_arrays_support_.store(ReshardArraysSupport::kSupported,
+                                  std::memory_order_relaxed);
+    return std::vector<xla::ifrt::ArrayRef>();
   }
 
   auto req = std::make_unique<ReshardArraysRequest>();

@@ -56,6 +56,7 @@
 #include "xla/service/device_assignment.h"
 #include "xla/tsl/concurrency/future.h"
 #include "xla/tsl/concurrency/ref_count.h"
+#include "xla/tsl/platform/status_to_from_proto.h"
 #include "xla/tsl/platform/statusor.h"
 #include "xla/tsl/util/proto/proto_matchers.h"
 #include "tsl/platform/protobuf.h"
@@ -95,13 +96,6 @@ class ClientTest : public ::testing::TestWithParam</*protocol_version=*/int> {
   }
 
   void SetUp() override {
-    session_ = std::make_shared<MockClientSession>();
-    rpc_helper_ = std::make_shared<RpcHelper>(Version(), session_);
-
-    host_buffer_store_ = std::make_shared<MockClientHostBufferStore>();
-    rpc_helper_->set_host_buffer_store(host_buffer_store_);
-
-    InitResponse response;
     ASSERT_TRUE(tsl::protobuf::TextFormat::ParseFromString(
         R"pb(
           platform_name: "ifrt-service"
@@ -152,19 +146,32 @@ class ClientTest : public ::testing::TestWithParam</*protocol_version=*/int> {
             device_ids: [ 1 ]
           }
         )pb",
-        &response));
+        &base_init_response_));
 
-    AttributeMap::Map client_attributes(
+    ResetClientWithAttributes(
         {{"test_key", AttributeMap::StringValue("test_value")}});
+  }
+
+  void ResetClientWithAttributes(const AttributeMap::Map& client_attributes) {
+    device_ = nullptr;
+    cpu_device_ = nullptr;
+    client_.reset();
+
+    session_ = std::make_shared<MockClientSession>();
+    rpc_helper_ = std::make_shared<RpcHelper>(Version(), session_);
+    host_buffer_store_ = std::make_shared<MockClientHostBufferStore>();
+    rpc_helper_->set_host_buffer_store(host_buffer_store_);
+
+    InitResponse response = base_init_response_;
     AttributeMap(client_attributes)
         .ToProto(*response.mutable_client_attributes(),
                  rpc_helper_->ifrt_serdes_version());
-
     TF_ASSERT_OK_AND_ASSIGN(client_, Client::Create(rpc_helper_, response));
     TF_ASSERT_OK_AND_ASSIGN(device_, client_->LookupDevice(DeviceId(0)));
     TF_ASSERT_OK_AND_ASSIGN(cpu_device_, client_->LookupDevice(DeviceId(1)));
   }
 
+  InitResponse base_init_response_;
   std::shared_ptr<MockClientSession> session_;
   std::shared_ptr<RpcHelper> rpc_helper_;
   std::shared_ptr<ClientHostBufferStore> host_buffer_store_;
@@ -545,6 +552,111 @@ TEST_P(ClientTest, ReshardArraysSuccess) {
   std::shared_ptr<const xla::PjRtLayout> layout =
       reshared_arrays[0]->pjrt_layout();
   EXPECT_EQ(layout->ToString(), layout_2_->ToString());
+}
+
+TEST_P(ClientTest, ReshardArraysEmptyProbeUnsupportedCached) {
+  IfrtResponse unimplemented_response;
+  *unimplemented_response.mutable_response_metadata()->mutable_status() =
+      tsl::StatusToProto(
+          absl::UnimplementedError("ReshardArrays unimplemented"));
+  EXPECT_CALL(*session_,
+              Enqueue(IfrtRequestOfType(IfrtRequest::kReshardArraysRequest)))
+      .WillOnce(MockClientSessionReturnResponse(unimplemented_response));
+  EXPECT_CALL(*session_,
+              Enqueue(IfrtRequestOfType(IfrtRequest::kDestructArrayRequest)))
+      .WillRepeatedly(MockClientSessionReturnResponse(IfrtResponse()));
+
+  EXPECT_THAT(client_->ReshardArrays({}, {}, ArrayCopySemantics::kAlwaysCopy),
+              absl_testing::StatusIs(absl::StatusCode::kUnimplemented));
+  // Second empty probe is served from cache without an RPC.
+  EXPECT_THAT(client_->ReshardArrays({}, {}, ArrayCopySemantics::kAlwaysCopy),
+              absl_testing::StatusIs(absl::StatusCode::kUnimplemented));
+
+  // Subsequent non-empty calls also fail synchronously without an RPC.
+  std::shared_ptr<xla::ifrt::SingleDeviceSharding> sharding =
+      xla::ifrt::SingleDeviceSharding::Create(device_, xla::ifrt::MemoryKind());
+  auto array = tsl::MakeRef<Array>(client_.get(), rpc_helper_,
+                                   DType(DType::kF64), Shape({1, 2, 3}),
+                                   sharding, ArrayHandle{1234}, layout_1_);
+  std::vector<ArrayRef> arrays = {array};
+  std::vector<ArraySpec> specs = {
+      ArraySpec{array->dtype(), array->shape(), sharding, layout_2_}};
+  EXPECT_THAT(
+      client_->ReshardArrays(absl::MakeSpan(arrays), absl::MakeSpan(specs),
+                             ArrayCopySemantics::kAlwaysCopy),
+      absl_testing::StatusIs(absl::StatusCode::kUnimplemented));
+}
+
+TEST_P(ClientTest, ReshardArraysEmptyProbeSupportedCached) {
+  IfrtResponse response;
+  response.mutable_reshard_arrays_response();
+  EXPECT_CALL(*session_,
+              Enqueue(Pointee(Partially(EquivToProto(
+                  R"pb(
+                    reshard_arrays_request {
+                      copy_semantics: ARRAY_COPY_SEMANTICS_ALWAYS_COPY
+                    }
+                  )pb")))))
+      .WillOnce(MockClientSessionReturnResponse(response));
+
+  EXPECT_THAT(client_->ReshardArrays({}, {}, ArrayCopySemantics::kAlwaysCopy),
+              absl_testing::IsOkAndHolds(SizeIs(0)));
+  // Second empty probe is served from cache without an RPC.
+  EXPECT_THAT(client_->ReshardArrays({}, {}, ArrayCopySemantics::kAlwaysCopy),
+              absl_testing::IsOkAndHolds(SizeIs(0)));
+}
+
+TEST_P(ClientTest, ReshardArraysEmptyProbeTransientErrorNotCached) {
+  IfrtResponse ok_response;
+  ok_response.mutable_reshard_arrays_response();
+  EXPECT_CALL(*session_,
+              Enqueue(IfrtRequestOfType(IfrtRequest::kReshardArraysRequest)))
+      .WillOnce(Return(tsl::Future<ClientSession::Response>(
+          absl::UnavailableError("transient"))))
+      .WillOnce(MockClientSessionReturnResponse(ok_response));
+
+  EXPECT_THAT(client_->ReshardArrays({}, {}, ArrayCopySemantics::kAlwaysCopy),
+              absl_testing::StatusIs(absl::StatusCode::kUnavailable));
+  EXPECT_THAT(client_->ReshardArrays({}, {}, ArrayCopySemantics::kAlwaysCopy),
+              absl_testing::IsOkAndHolds(SizeIs(0)));
+}
+
+TEST_P(ClientTest, ReshardArraysAttributeFalseSkipsRpc) {
+  ResetClientWithAttributes(
+      {{"supports_reshard_arrays", AttributeMap::BoolValue(false)}});
+  EXPECT_CALL(*session_,
+              Enqueue(IfrtRequestOfType(IfrtRequest::kReshardArraysRequest)))
+      .Times(0);
+  EXPECT_CALL(*session_,
+              Enqueue(IfrtRequestOfType(IfrtRequest::kDestructArrayRequest)))
+      .WillRepeatedly(MockClientSessionReturnResponse(IfrtResponse()));
+
+  EXPECT_THAT(client_->ReshardArrays({}, {}, ArrayCopySemantics::kAlwaysCopy),
+              absl_testing::StatusIs(absl::StatusCode::kUnimplemented));
+
+  std::shared_ptr<xla::ifrt::SingleDeviceSharding> sharding =
+      xla::ifrt::SingleDeviceSharding::Create(device_, xla::ifrt::MemoryKind());
+  auto array = tsl::MakeRef<Array>(client_.get(), rpc_helper_,
+                                   DType(DType::kF64), Shape({1, 2, 3}),
+                                   sharding, ArrayHandle{1234}, layout_1_);
+  std::vector<ArrayRef> arrays = {array};
+  std::vector<ArraySpec> specs = {
+      ArraySpec{array->dtype(), array->shape(), sharding, layout_2_}};
+  EXPECT_THAT(
+      client_->ReshardArrays(absl::MakeSpan(arrays), absl::MakeSpan(specs),
+                             ArrayCopySemantics::kAlwaysCopy),
+      absl_testing::StatusIs(absl::StatusCode::kUnimplemented));
+}
+
+TEST_P(ClientTest, ReshardArraysAttributeTrueSkipsEmptyProbeRpc) {
+  ResetClientWithAttributes(
+      {{"supports_reshard_arrays", AttributeMap::BoolValue(true)}});
+  EXPECT_CALL(*session_,
+              Enqueue(IfrtRequestOfType(IfrtRequest::kReshardArraysRequest)))
+      .Times(0);
+
+  EXPECT_THAT(client_->ReshardArrays({}, {}, ArrayCopySemantics::kAlwaysCopy),
+              absl_testing::IsOkAndHolds(SizeIs(0)));
 }
 
 TEST_P(ClientTest, CancelExecutionSuccess) {
