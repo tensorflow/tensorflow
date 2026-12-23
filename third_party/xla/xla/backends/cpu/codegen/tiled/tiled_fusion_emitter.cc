@@ -331,29 +331,31 @@ absl::StatusOr<TiledHloComputation> GetTiledHloComputation(
 
   std::unique_ptr<HloFusionAdaptor> fusion_adaptor =
       HloFusionAdaptor::ForInstruction(&fusion);
+  const DebugOptions& debug_options =
+      fusion.GetModule()->config().debug_options();
+  if (block_level_parameters.has_value()) {
+    ABSL_ASSIGN_OR_RETURN(
+        TiledHloComputation tiled_computation,
+        xtile::TileFusionFromBlockParameters(
+            *fusion_adaptor, *block_level_parameters,
+            debug_options
+                .xla_gpu_experimental_enable_same_shape_multi_output_fusion(),
+            &context));
+    tiled_computation.Simplify();
+    tiled_computation.SortInstructionsPostOrder();
+    return tiled_computation;
+  }
+
   ABSL_ASSIGN_OR_RETURN(std::unique_ptr<TilingSpace> tiling_space,
                    TilingSpace::Create(*fusion_adaptor, &context));
   using ValidTilings = std::vector<SmallVector<int64_t, 4>>;
   ValidTilings candidates;
 
-  const DebugOptions& debug_options =
-      fusion.GetModule()->config().debug_options();
   int64_t vector_width = GetVectorWidthBits(debug_options);
 
-  const bool enable_same_shape_multi_output_fusion =
-      debug_options
-          .xla_gpu_experimental_enable_same_shape_multi_output_fusion();
   const HloInstruction* tiled_dot = FindSingleTiledDot(fusion);
-  const bool bypass_tile_filter =
-      block_level_parameters.has_value() || tiled_dot != nullptr;
-  if (block_level_parameters.has_value()) {
-    ABSL_ASSIGN_OR_RETURN(llvm::SmallVector<int64_t> tile_sizes,
-                     xtile::GetTilingSpaceConcreteSizes(
-                         *tiling_space, *block_level_parameters,
-                         enable_same_shape_multi_output_fusion));
-    candidates.push_back(
-        SmallVector<int64_t, 4>(tile_sizes.begin(), tile_sizes.end()));
-  } else if (tiled_dot != nullptr) {
+  const bool bypass_tile_filter = tiled_dot != nullptr;
+  if (tiled_dot != nullptr) {
     // Intentionally try only the dot-specific register tile sizes (falling back
     // to the loop emitter if fused ops reject them) rather than enumerating
     // generic `GetCandidateTilings()` candidates whose cost model is

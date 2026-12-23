@@ -1,0 +1,69 @@
+// RUN: fusion_to_xtile --xla_experimental_tiling_options=new_config %s | fusion_compiler_opt \
+// RUN:   --xtile-cpu-xtile-to-vector --xla-simplify-arith \
+// RUN:   | FileCheck %s --check-prefix=CHECK-VECTOR
+// RUN: fusion_to_xtile --xla_experimental_tiling_options=new_config %s | fusion_compiler_opt \
+// RUN:   --xtile-cpu-xtile-to-vector --xtile-cpu-vector-to-llvm \
+// RUN:   | FileCheck %s --check-prefix=CHECK-LLVM
+// RUN: test_correctness --xla_experimental_tiling_options=new_config --abs_error_bound=1e-4 --rel_error_bound=1e-4 %s
+
+// Softmax fusion with distinct sub-dimension sequential tile sizes:
+// reduce.0 (max) uses tile size 8 (8 iterations over dim size 64), and
+// reduce.1 (add) uses tile size 16 (4 iterations over dim size 64).
+
+// CHECK-VECTOR-LABEL: func.func @wrapped_fusion_impl
+// CHECK-VECTOR-DAG:     %[[C0:.*]] = arith.constant 0 : index
+// CHECK-VECTOR-DAG:     %[[C1:.*]] = arith.constant 1 : index
+// CHECK-VECTOR-DAG:     %[[C4:.*]] = arith.constant 4 : index
+// CHECK-VECTOR-DAG:     %[[C8:.*]] = arith.constant 8 : index
+// CHECK-VECTOR:         scf.for
+// CHECK-VECTOR:           %[[MAX_LOOP:.*]] = scf.for %{{.*}} = %[[C0]] to %[[C8]] step %[[C1]] iter_args(%{{.*}}) -> (vector<1x8xf32>)
+// CHECK-VECTOR:             vector.transfer_read %{{.*}} : memref<8x64xf32>, vector<1x8xf32>
+// CHECK-VECTOR:             arith.maximumf %{{.*}} : vector<1x8xf32>
+// CHECK-VECTOR:           vector.multi_reduction <maximumf>, %[[MAX_LOOP]], %{{.*}} [1] : vector<1x8xf32> to vector<1xf32>
+// CHECK-VECTOR:           %[[SUM_LOOP:.*]] = scf.for %{{.*}} = %[[C0]] to %[[C4]] step %[[C1]] iter_args(%{{.*}}) -> (vector<1x16xf32>)
+// CHECK-VECTOR:             vector.transfer_read %{{.*}} : memref<8x64xf32>, vector<1x16xf32>
+// CHECK-VECTOR:             arith.addf %{{.*}} : vector<1x16xf32>
+// CHECK-VECTOR:           vector.multi_reduction <add>, %[[SUM_LOOP]], %{{.*}} [1] : vector<1x16xf32> to vector<1xf32>
+// CHECK-VECTOR:           vector.transfer_write %{{.*}} : vector<1x32xf32>, memref<8x64xf32>
+
+// CHECK-LLVM-LABEL: llvm.func internal @wrapped_fusion_impl
+// CHECK-LLVM-NOT:   llvm.alloc
+
+max_fn {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT res = f32[] maximum(lhs, rhs)
+}
+
+add_fn {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT res = f32[] add(lhs, rhs)
+}
+
+fusion {
+  p0 = f32[8,64] parameter(0)
+  neg_inf = f32[] constant(-inf)
+  zero = f32[] constant(0)
+  r0 = f32[8] reduce(p0, neg_inf), dimensions={1}, to_apply=max_fn
+  b0 = f32[8,64] broadcast(r0), dimensions={0}
+  sub = f32[8,64] subtract(p0, b0)
+  exp = f32[8,64] exponential(sub)
+  r1 = f32[8] reduce(exp, zero), dimensions={1}, to_apply=add_fn
+  b1 = f32[8,64] broadcast(r1), dimensions={0}
+  ROOT div = f32[8,64] divide(exp, b1)
+}
+
+ENTRY main {
+  p0 = f32[8,64] parameter(0)
+  ROOT fusion = f32[8,64] fusion(p0), kind=kLoop, calls=fusion,
+    backend_config={
+      "fusion_backend_config":{
+        "block_level_fusion_config":{
+          "tiling":{
+            "anchors":[
+              {"instruction":"root","output":["1","32"]},
+              {"instruction":"reduce.0","extra":["8"]},
+              {"instruction":"reduce.1","extra":["16"]}]},
+          "num_ctas":"1"}}}
+}

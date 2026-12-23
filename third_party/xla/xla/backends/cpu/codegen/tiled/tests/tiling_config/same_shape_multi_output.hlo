@@ -1,0 +1,40 @@
+// RUN: fusion_to_xtile --xla_experimental_tiling_options=new_config --xla_gpu_experimental_enable_same_shape_multi_output_fusion=true %s | fusion_compiler_opt \
+// RUN:   --xtile-cpu-xtile-to-vector --xla-simplify-arith \
+// RUN:   | FileCheck %s --check-prefix=CHECK-VECTOR
+// RUN: fusion_to_xtile --xla_experimental_tiling_options=new_config --xla_gpu_experimental_enable_same_shape_multi_output_fusion=true %s | fusion_compiler_opt \
+// RUN:   --xtile-cpu-xtile-to-vector --xtile-cpu-vector-to-llvm \
+// RUN:   | FileCheck %s --check-prefix=CHECK-LLVM
+// RUN: test_correctness --xla_experimental_tiling_options=new_config --xla_gpu_experimental_enable_same_shape_multi_output_fusion=true %s
+
+// CHECK-VECTOR-LABEL: func.func @wrapped_fusion_impl
+// CHECK-VECTOR-SAME:    %[[ARG0:.*]]: memref<64xf32>, %[[ARG1:.*]]: memref<64xf32>, %[[ARG2:.*]]: memref<64xf32>, %[[ARG3:.*]]: memref<64xf32>
+// CHECK-VECTOR:         scf.for
+// CHECK-VECTOR:           %[[R0:.*]] = vector.transfer_read %[[ARG0]]{{.*}} : memref<64xf32>, vector<8xf32>
+// CHECK-VECTOR:           %[[R1:.*]] = vector.transfer_read %[[ARG1]]{{.*}} : memref<64xf32>, vector<8xf32>
+// CHECK-VECTOR:           %[[ADD:.*]] = arith.addf %[[R0]], %[[R1]] : vector<8xf32>
+// CHECK-VECTOR:           %[[MUL:.*]] = arith.mulf %[[R0]], %[[R1]] : vector<8xf32>
+// CHECK-VECTOR:           vector.transfer_write %[[ADD]], %[[ARG2]]{{.*}} : vector<8xf32>, memref<64xf32>
+// CHECK-VECTOR:           vector.transfer_write %[[MUL]], %[[ARG3]]{{.*}} : vector<8xf32>, memref<64xf32>
+
+// CHECK-LLVM-LABEL: llvm.func internal @wrapped_fusion_impl
+// CHECK-LLVM-NOT:   llvm.alloc
+
+fusion {
+  p0 = f32[64] parameter(0)
+  p1 = f32[64] parameter(1)
+  add = f32[64] add(p0, p1)
+  mul = f32[64] multiply(p0, p1)
+  ROOT tuple = (f32[64], f32[64]) tuple(add, mul)
+}
+
+ENTRY main {
+  p0 = f32[64] parameter(0)
+  p1 = f32[64] parameter(1)
+  ROOT fusion = (f32[64], f32[64]) fusion(p0, p1), kind=kLoop, calls=fusion,
+    backend_config={
+      "fusion_backend_config":{
+        "block_level_fusion_config":{
+          "tiling":{
+            "anchors":[{"instruction":"root@1","output":["8"]}]},
+          "num_ctas":"1"}}}
+}

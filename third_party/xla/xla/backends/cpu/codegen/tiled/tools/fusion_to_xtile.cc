@@ -33,6 +33,7 @@ limitations under the License.
 #include "xla/backends/cpu/core/backend_config.pb.h"
 #include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
+#include "xla/codegen/xtile/tiling_from_block_parameters.h"
 #include "xla/debug_options_flags.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
@@ -70,8 +71,11 @@ absl::Status RealMain(absl::string_view input_file) {
   auto gpu_config = fusion.backend_config<GpuBackendConfig>();
   if (gpu_config.ok() && gpu_config->has_fusion_backend_config() &&
       gpu_config->fusion_backend_config().has_block_level_fusion_config()) {
-    block_level_parameters = BlockLevelParameters::FromBlockLevelFusionConfig(
-        gpu_config->fusion_backend_config().block_level_fusion_config());
+    ABSL_ASSIGN_OR_RETURN(
+        block_level_parameters,
+        xtile::ParseAndVerifyBlockLevelParameters(
+            *fusion_instr->fused_instructions_computation(),
+            gpu_config->fusion_backend_config().block_level_fusion_config()));
     num_work_groups = block_level_parameters->num_ctas;
   }
 

@@ -58,6 +58,7 @@ limitations under the License.
 #include "xla/codegen/kernel_definition.h"
 #include "xla/codegen/mlir_kernel_source.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
+#include "xla/codegen/xtile/tiling_from_block_parameters.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
@@ -195,8 +196,11 @@ absl::StatusOr<KernelDefinition<MlirKernelSource>> EmitFusionKernel(
   auto gpu_config_or = fusion.backend_config<gpu::GpuBackendConfig>();
   if (gpu_config_or.ok() && gpu_config_or->has_fusion_backend_config() &&
       gpu_config_or->fusion_backend_config().has_block_level_fusion_config()) {
-    block_level_parameters = BlockLevelParameters::FromBlockLevelFusionConfig(
-        gpu_config_or->fusion_backend_config().block_level_fusion_config());
+    ABSL_ASSIGN_OR_RETURN(block_level_parameters,
+                     xtile::ParseAndVerifyBlockLevelParameters(
+                         *fusion.fused_instructions_computation(),
+                         gpu_config_or->fusion_backend_config()
+                             .block_level_fusion_config()));
   }
 
   if (enable_tiled_emitter || block_level_parameters.has_value()) {
@@ -207,7 +211,9 @@ absl::StatusOr<KernelDefinition<MlirKernelSource>> EmitFusionKernel(
       return std::move(*result.kernel);
     }
 
-    if (result.tiling_succeeded) {
+    if (result.tiling_succeeded ||
+        (block_level_parameters.has_value() &&
+         block_level_parameters->tiling.has_value())) {
       return result.kernel.status();
     }
 

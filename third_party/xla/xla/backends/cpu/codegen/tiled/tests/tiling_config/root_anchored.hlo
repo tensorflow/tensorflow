@@ -1,0 +1,43 @@
+// RUN: fusion_to_xtile --xla_experimental_tiling_options=new_config %s | fusion_compiler_opt \
+// RUN:   --xtile-cpu-xtile-to-vector --xla-simplify-arith \
+// RUN:   | FileCheck %s --check-prefix=CHECK-VECTOR
+// RUN: fusion_to_xtile --xla_experimental_tiling_options=new_config %s | fusion_compiler_opt \
+// RUN:   --xtile-cpu-xtile-to-vector --xtile-cpu-vector-to-llvm \
+// RUN:   | FileCheck %s --check-prefix=CHECK-LLVM
+// RUN: test_correctness --xla_experimental_tiling_options=new_config %s
+// RUN: fusion_to_xtile --xla_experimental_tiling_options= %s 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-DISABLED
+// RUN: sed 's/"tiling":/"output_tiles":[{"sizes":["1","4"]}],"tiling":/' %s > %t.mixed.hlo \
+// RUN:   && fusion_to_xtile --xla_experimental_tiling_options=new_config %t.mixed.hlo 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-MIXED
+
+// CHECK-VECTOR-LABEL: func.func @wrapped_fusion_impl
+// CHECK-VECTOR:         scf.for
+// CHECK-VECTOR:         %[[R0:.*]] = vector.transfer_read %{{.*}} : memref<32x64xf32>, vector<1x4xf32>
+// CHECK-VECTOR:         %[[R1:.*]] = vector.transfer_read %{{.*}} : memref<32x64xf32>, vector<1x4xf32>
+// CHECK-VECTOR:         %[[ADD:.*]] = arith.addf %[[R0]], %[[R1]] : vector<1x4xf32>
+// CHECK-VECTOR:         vector.transfer_write %[[ADD]], %{{.*}} : vector<1x4xf32>, memref<32x64xf32>
+
+// CHECK-LLVM-LABEL: llvm.func internal @wrapped_fusion_impl
+// CHECK-LLVM-NOT:   llvm.alloc
+
+// CHECK-DISABLED: TilingConfig requires --xla_experimental_tiling_options=new_config
+// CHECK-MIXED: Cannot combine tiling
+
+fusion {
+  p0 = f32[32,64] parameter(0)
+  p1 = f32[32,64] parameter(1)
+  ROOT add = f32[32,64] add(p0, p1)
+}
+
+ENTRY main {
+  p0 = f32[32,64] parameter(0)
+  p1 = f32[32,64] parameter(1)
+  ROOT fusion = f32[32,64] fusion(p0, p1), kind=kLoop, calls=fusion,
+    backend_config={
+      "fusion_backend_config":{
+        "block_level_fusion_config":{
+          "tiling":{
+            "anchors":[{"instruction":"root","output":["1","4"]}]},
+          "num_ctas":"1"}}}
+}

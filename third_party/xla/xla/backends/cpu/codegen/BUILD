@@ -1043,6 +1043,7 @@ cc_library(
         "//xla/codegen/emitters:type_util",
         "//xla/codegen/emitters/ir:xla",
         "//xla/codegen/xtile:block_level_parameters",
+        "//xla/codegen/xtile:tiling_from_block_parameters",
         "//xla/hlo/ir:hlo",
         "//xla/runtime:work_dimensions",
         "//xla/service:buffer_assignment",
