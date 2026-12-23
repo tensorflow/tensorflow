@@ -289,9 +289,11 @@ absl::StatusOr<GpuTargetConfig> GpuTargetConfig::FromProto(
 se::GpuTargetConfigProto GpuTargetConfig::ToProto() const {
   se::GpuTargetConfigProto proto;
   *proto.mutable_gpu_device_info() = device_description.ToProto();
-  // TODO(b/592571332): Emit target_compute_capability once downstream topology
-  // tests tolerate field 9, and stop dual-writing feature_extension onto
-  // gpu_device_info.cuda_compute_capability >= 14 days after that lands.
+  *proto.mutable_target_compute_capability() =
+      target_compute_capability.ToProto();
+  // TODO(b/592571332): Stop dual-writing feature_extension onto
+  // gpu_device_info.cuda_compute_capability >= 14 days after this lands
+  // (2-week GPU AOT forward-compatibility window).
   if (const se::TargetCudaComputeCapability* target_cuda =
           target_compute_capability.cuda_compute_capability();
       target_cuda != nullptr &&

@@ -191,10 +191,19 @@ absl::StatusOr<uint64_t> StreamExecutorGpuTopologyDescription::Fingerprint()
     device_info->set_device_memory_size(
         (device_info->device_memory_size() + kGiB / 2) / kGiB * kGiB);
   }
-  // Exclude `model_str` from the fingerprint as the rest of the proto already
-  // contains the same info and the device memory size in model str can make the
-  // fingerprint non-portable across GPUs.
+  // Exclude `model_str` and `platform_version` from the fingerprint as they
+  // duplicate fields already serialized elsewhere in the proto (and
+  // `platform_version` historically embedded CUDA feature extensions, while
+  // `model_str` embeds device memory size).
   device_info->clear_model_str();
+  device_info->clear_platform_version();
+  if (device_info->has_cuda_compute_capability()) {
+    // Target feature extension is canonicalized in
+    // `gpu_target_config.target_compute_capability`; clear the legacy
+    // dual-written field on `gpu_device_info` so stopping dual-write does not
+    // cause a second fingerprint rollover.
+    device_info->mutable_cuda_compute_capability()->clear_feature_extension();
+  }
 
   std::string result;
   if (!tsl::SerializeToStringDeterministic(proto, &result)) {

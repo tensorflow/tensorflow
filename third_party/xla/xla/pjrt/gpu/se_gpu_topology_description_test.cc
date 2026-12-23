@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/pjrt/gpu/se_gpu_topology_description.h"
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <utility>
@@ -24,6 +25,7 @@ limitations under the License.
 #include <gtest/gtest.h>
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
+#include "xla/backends/gpu/target_config/target_config.h"
 #include "xla/layout.h"
 #include "xla/layout_util.h"
 #include "xla/pjrt/host_memory_spaces.h"
@@ -38,6 +40,10 @@ limitations under the License.
 #include "xla/service/gpu_topology.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
+#include "xla/stream_executor/cuda/cuda_compute_capability.h"
+#include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/device_description.pb.h"
+#include "xla/stream_executor/target_gpu_compute_capability.h"
 #include "xla/tsl/platform/statusor.h"
 #include "xla/xla_data.pb.h"
 
@@ -317,5 +323,37 @@ TEST(StreamExecutorGpuTopologyDescriptionTest, SwapMemorySpaceProperties) {
   EXPECT_EQ(swap_shape.layout().memory_space(), Layout::kHostMemorySpace);
 }
 
+TEST(StreamExecutorGpuTopologyDescriptionTest,
+     FingerprintIgnoresPlatformVersionAndDeviceExtensionButTracksTarget) {
+  ASSERT_OK_AND_ASSIGN(stream_executor::GpuTargetConfigProto b200_proto,
+                       gpu::GetGpuTargetConfig(gpu::GpuModel::B200));
+  ASSERT_OK_AND_ASSIGN(gpu::GpuTargetConfig b200_config,
+                       gpu::GpuTargetConfig::FromProto(b200_proto));
+
+  gpu::GpuTargetConfig b200_no_suffix = b200_config;
+  b200_no_suffix.device_description.set_platform_version(
+      "Compute Capability 10.0");
+
+  gpu::GpuTargetConfig b200_family = b200_config;
+  b200_family.target_compute_capability =
+      stream_executor::TargetGpuComputeCapability(
+          stream_executor::TargetCudaComputeCapability::BlackwellFamily());
+
+  StreamExecutorGpuTopologyDescription desc_a(
+      CudaId(), CudaName(),
+      std::make_shared<GpuTopology>("b200", 1, 1, 8, b200_config));
+  StreamExecutorGpuTopologyDescription desc_a_no_suffix(
+      CudaId(), CudaName(),
+      std::make_shared<GpuTopology>("b200", 1, 1, 8, b200_no_suffix));
+  StreamExecutorGpuTopologyDescription desc_f(
+      CudaId(), CudaName(),
+      std::make_shared<GpuTopology>("b200", 1, 1, 8, b200_family));
+
+  ASSERT_OK_AND_ASSIGN(uint64_t fp_a, desc_a.Fingerprint());
+  ASSERT_OK_AND_ASSIGN(uint64_t fp_a_no_suffix, desc_a_no_suffix.Fingerprint());
+  ASSERT_OK_AND_ASSIGN(uint64_t fp_f, desc_f.Fingerprint());
+  EXPECT_EQ(fp_a, fp_a_no_suffix);
+  EXPECT_NE(fp_a, fp_f);
+}
 }  // namespace
 }  // namespace xla

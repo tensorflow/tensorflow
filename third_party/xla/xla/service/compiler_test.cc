@@ -49,6 +49,7 @@ TEST(TargetConfigTest, ExecutorConstructorFillsAllFields) {
   EXPECT_NE(target.device_description_str(), "") << target.DebugString();
   EXPECT_NE(target.platform_name(), "") << target.DebugString();
   EXPECT_EQ(target.autotune_results().version(), 0);
+  EXPECT_TRUE(target.has_target_compute_capability()) << target.DebugString();
   EXPECT_EQ(config.target_compute_capability,
             stream_executor::TargetGpuComputeCapability::DefaultForDevice(
                 config.device_description.gpu_compute_capability()));
@@ -90,7 +91,8 @@ TEST(TargetConfigTest, ProtoConstructorFillsAllFields) {
   EXPECT_EQ(target.device_description_str(), "foo") << target.DebugString();
   EXPECT_EQ(target.platform_name(), "platform") << target.DebugString();
   EXPECT_EQ(target.autotune_results().version(), 0);
-  EXPECT_TRUE(config.target_compute_capability.IsRocm());
+  EXPECT_TRUE(target.target_compute_capability().has_rocm_compute_capability())
+      << target.DebugString();
 
   EXPECT_EQ(6,
             stream_executor::GpuTargetConfigProto::descriptor()->field_count())

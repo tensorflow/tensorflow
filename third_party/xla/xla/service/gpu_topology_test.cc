@@ -78,6 +78,11 @@ TEST(GpuTopologyTest, FromProto) {
       ->set_feature_extension(
           stream_executor::CudaComputeCapabilityProto::NONE);
   gpu_topology_proto.mutable_gpu_target_config()
+      ->mutable_target_compute_capability()
+      ->mutable_cuda_compute_capability()
+      ->set_feature_extension(
+          stream_executor::CudaComputeCapabilityProto::NONE);
+  gpu_topology_proto.mutable_gpu_target_config()
       ->mutable_gpu_device_info()
       ->set_dnn_version("9.0.0");
   gpu_topology_proto.mutable_gpu_target_config()->mutable_runtime_version();

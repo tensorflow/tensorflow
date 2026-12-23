@@ -275,8 +275,12 @@ TEST(TargetConfigTest, ExplicitTargetComputeCapabilityAndDualWrite) {
           stream_executor::TargetCudaComputeCapability::BlackwellFamily()));
 
   stream_executor::GpuTargetConfigProto round_trip = config.ToProto();
-  EXPECT_FALSE(round_trip.has_target_compute_capability());
-  // Verify forward-compat dual-write onto gpu_device_info.
+  EXPECT_EQ(
+      round_trip.target_compute_capability()
+          .cuda_compute_capability()
+          .feature_extension(),
+      stream_executor::CudaComputeCapabilityProto::FAMILY_COMPATIBLE_FEATURES);
+  // Verify 2-week forward-compat dual-write onto gpu_device_info.
   EXPECT_EQ(
       round_trip.gpu_device_info()
           .cuda_compute_capability()
