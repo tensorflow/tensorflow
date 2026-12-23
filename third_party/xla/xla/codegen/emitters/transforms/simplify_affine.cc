@@ -13,11 +13,13 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 #include <algorithm>
+#include <cstdint>
 #include <limits>
 #include <utility>
 #include <vector>
 
 #include "absl/base/optimization.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/LogicalResult.h"
@@ -80,16 +82,6 @@ int Distance(ImplicitLocOpBuilder& builder, Value a) {
   return distance;
 }
 
-void CollectArgs(SymbolicExpr expr, SymbolicExprType type,
-                 llvm::SmallVector<SymbolicExpr>& ret) {
-  if (expr.GetType() == type) {
-    CollectArgs(expr.GetLHS(), type, ret);
-    CollectArgs(expr.GetRHS(), type, ret);
-    return;
-  }
-  ret.push_back(expr);
-}
-
 // Returns true if the top-level operation of `expr` can be lowered to an
 // unsigned arith op. Operands of `expr` are not checked.
 bool IsUnsignedLoweringSupported(SymbolicExpr expr,
@@ -136,23 +128,48 @@ struct ExpressionEvaluator {
 
   // Returns the distance (in basic blocks) from the insertion point to the
   // values used in the given expression.
-  int ExprDistance(SymbolicExpr e, int depth = 0) {
+  int ExprDistance(SymbolicExpr e, bool is_top_level = true) {
+    if (e.GetType() == SymbolicExprType::kConstant) {
+      // Add top-level constants last; ignore nested constants.
+      return is_top_level ? std::numeric_limits<int>::min()
+                          : std::numeric_limits<int>::max();
+    }
     if (e.GetType() == SymbolicExprType::kVariable) {
       return variable_distances[e.GetValue()];
     }
-    if (e.IsBinaryOp()) {
-      return std::min(ExprDistance(e.GetLHS(), depth + 1),
-                      ExprDistance(e.GetRHS(), depth + 1));
+    if (auto it = distance_cache.find(e); it != distance_cache.end()) {
+      return it->second;
     }
-    if (depth == 0) {
-      // Top-level constant. Always add these last.
-      return std::numeric_limits<int>::min();
+    int dist = std::min(ExprDistance(e.GetLHS(), /*is_top_level=*/false),
+                        ExprDistance(e.GetRHS(), /*is_top_level=*/false));
+    distance_cache[e] = dist;
+    return dist;
+  }
+
+  // Counts direct incoming edges (plus root uses) for every binary node
+  // reachable from `expr` in O(|V|). Interior `kAdd`/`kMul` nodes with
+  // `use_count > 1` are materialized once rather than flattened into an
+  // enclosing same-op chain.
+  void RecordRoot(SymbolicExpr expr) {
+    if (!expr.IsBinaryOp()) {
+      return;
     }
-    // Nested constant. Ignore these for distances.
-    return std::numeric_limits<int>::max();
+    llvm::SmallVector<SymbolicExpr, 16> stack = {expr};
+    while (!stack.empty()) {
+      SymbolicExpr cur = stack.pop_back_val();
+      if (++use_count[cur] == 1) {
+        if (cur.GetLHS().IsBinaryOp()) {
+          stack.push_back(cur.GetLHS());
+        }
+        if (cur.GetRHS().IsBinaryOp()) {
+          stack.push_back(cur.GetRHS());
+        }
+      }
+    }
   }
 
   Value EvaluateExpression(SymbolicExpr expr);
+  Value EvaluateExpressionUncached(SymbolicExpr expr);
 
   template <typename Op>
   Value EvaluateAddMul(SymbolicExpr expr);
@@ -161,12 +178,29 @@ struct ExpressionEvaluator {
   ValueRange operands;
   RangeEvaluator* range_evaluator;
   SmallVector<int> variable_distances;
+  llvm::SmallDenseMap<SymbolicExpr, int, 16> use_count;
+  llvm::SmallDenseMap<SymbolicExpr, int, 16> distance_cache;
+  llvm::SmallDenseMap<SymbolicExpr, Value, 16> value_cache;
 };
 
 template <typename Op>
 Value ExpressionEvaluator::EvaluateAddMul(SymbolicExpr expr) {
   llvm::SmallVector<SymbolicExpr> args;
-  CollectArgs(expr, expr.GetType(), args);
+  SymbolicExprType op_type = expr.GetType();
+  // Stop flattening at subexpressions that are already materialized or shared
+  // across multiple parents/roots so shared prefixes are reused and DAGs lower
+  // in O(|V|).
+  llvm::SmallVector<SymbolicExpr, 16> stack = {expr.GetRHS(), expr.GetLHS()};
+  while (!stack.empty()) {
+    SymbolicExpr cur = stack.pop_back_val();
+    if (cur.GetType() == op_type && !value_cache.contains(cur) &&
+        use_count.lookup(cur) <= 1) {
+      stack.push_back(cur.GetRHS());
+      stack.push_back(cur.GetLHS());
+    } else {
+      args.push_back(cur);
+    }
+  }
   // Sort the args so that the ones that are closest to the insertion point
   // are evaluated last - this improves LICM.
   llvm::stable_sort(args, [&](SymbolicExpr a, SymbolicExpr b) {
@@ -190,6 +224,15 @@ Value ExpressionEvaluator::EvaluateAddMul(SymbolicExpr expr) {
 }
 
 Value ExpressionEvaluator::EvaluateExpression(SymbolicExpr expr) {
+  if (auto it = value_cache.find(expr); it != value_cache.end()) {
+    return it->second;
+  }
+  Value result = EvaluateExpressionUncached(expr);
+  value_cache[expr] = result;
+  return result;
+}
+
+Value ExpressionEvaluator::EvaluateExpressionUncached(SymbolicExpr expr) {
   bool use_signed = range_evaluator != nullptr &&
                     !IsUnsignedLoweringSupported(expr, *range_evaluator);
   switch (expr.GetType()) {
@@ -251,13 +294,24 @@ Value ExpressionEvaluator::EvaluateExpression(SymbolicExpr expr) {
 
 // Returns true if all operations in `expr` can be lowered to unsigned arith
 // ops.
-bool IsLoweringSupported(SymbolicExpr expr, RangeEvaluator& range_evaluator) {
+bool IsLoweringSupported(SymbolicExpr expr, RangeEvaluator& range_evaluator,
+                         llvm::SmallDenseMap<SymbolicExpr, bool, 16>& cache) {
   if (!expr.IsBinaryOp()) {
     return true;
   }
-  return IsUnsignedLoweringSupported(expr, range_evaluator) &&
-         IsLoweringSupported(expr.GetLHS(), range_evaluator) &&
-         IsLoweringSupported(expr.GetRHS(), range_evaluator);
+  if (auto it = cache.find(expr); it != cache.end()) {
+    return it->second;
+  }
+  bool ok = IsUnsignedLoweringSupported(expr, range_evaluator) &&
+            IsLoweringSupported(expr.GetLHS(), range_evaluator, cache) &&
+            IsLoweringSupported(expr.GetRHS(), range_evaluator, cache);
+  cache[expr] = ok;
+  return ok;
+}
+
+bool IsLoweringSupported(SymbolicExpr expr, RangeEvaluator& range_evaluator) {
+  llvm::SmallDenseMap<SymbolicExpr, bool, 16> cache;
+  return IsLoweringSupported(expr, range_evaluator, cache);
 }
 
 // TODO: b/446856305 - Create a RewriteSymbolicApply pattern that takes a
@@ -298,8 +352,9 @@ struct RewriteAffineApply : OpRewritePattern<mlir::affine::AffineApplyOp> {
                                          "unable to lower the affine apply");
     }
     b.setInsertionPoint(op);
-    auto result = ExpressionEvaluator(b, op->getOperands())
-                      .EvaluateExpression(result_expr);
+    ExpressionEvaluator evaluator(b, op->getOperands());
+    evaluator.RecordRoot(result_expr);
+    Value result = evaluator.EvaluateExpression(result_expr);
     rewriter.replaceOp(op, result);
     return mlir::success();
   }
@@ -319,31 +374,57 @@ struct RewriteApplyIndexingOp : OpRewritePattern<ApplyIndexingOp> {
     RangeEvaluator range_evaluator = indexing_map.GetRangeEvaluator();
 
     b.setInsertionPoint(op);
-    SmallVector<Value, 4> results;
-    results.reserve(symbolic_map.GetNumResults());
-    for (unsigned i = 0; i < symbolic_map.GetNumResults(); ++i) {
+    llvm::SmallDenseMap<SymbolicExpr, bool, 16> supported_cache;
+    ExpressionEvaluator unsigned_evaluator(b, operands);
+    ExpressionEvaluator signed_evaluator(b, operands, &range_evaluator);
+    enum class ResultLowering : uint8_t { kUnsigned, kAffine, kSigned };
+    const unsigned num_results = symbolic_map.GetNumResults();
+    SmallVector<ResultLowering, 4> lowerings;
+    lowerings.reserve(num_results);
+    SmallVector<AffineMap, 4> affine_fallbacks;
+    for (unsigned i = 0; i < num_results; ++i) {
       SymbolicExpr result_expr = symbolic_map.GetResult(i);
-      if (IsLoweringSupported(result_expr, range_evaluator)) {
-        results.push_back(
-            ExpressionEvaluator(b, operands).EvaluateExpression(result_expr));
+      if (IsLoweringSupported(result_expr, range_evaluator, supported_cache)) {
+        lowerings.push_back(ResultLowering::kUnsigned);
+        unsigned_evaluator.RecordRoot(result_expr);
         continue;
       }
-      // If the expression cannot be lowered to unsigned ops, we convert it to
-      // affine.apply, since it supports more expression types.
-      // TODO: b/446856305 - Create a SymbolicApplyOp. For now, we convert the
-      // SymbolicMap back to AffineMap and fall back to AffineApplyOp.
       if (AffineMap sub_map =
               SymbolicMapToAffineMap(symbolic_map.GetSubMap({i}))) {
-        results.push_back(b.create<AffineApplyOp>(
-            sub_map, operands.take_front(symbolic_map.GetNumDims() +
-                                         symbolic_map.GetNumSymbols())));
+        lowerings.push_back(ResultLowering::kAffine);
+        affine_fallbacks.push_back(sub_map);
         continue;
       }
-      // affine.apply does not support min and max. Lower the expression to
-      // arith ops, using signed ops wherever unsigned ones are not provably
-      // correct.
-      results.push_back(ExpressionEvaluator(b, operands, &range_evaluator)
-                            .EvaluateExpression(result_expr));
+      lowerings.push_back(ResultLowering::kSigned);
+      signed_evaluator.RecordRoot(result_expr);
+    }
+
+    SmallVector<Value, 4> results;
+    results.reserve(num_results);
+    unsigned affine_idx = 0;
+    for (unsigned i = 0; i < num_results; ++i) {
+      SymbolicExpr result_expr = symbolic_map.GetResult(i);
+      switch (lowerings[i]) {
+        case ResultLowering::kUnsigned:
+          results.push_back(unsigned_evaluator.EvaluateExpression(result_expr));
+          break;
+        case ResultLowering::kAffine:
+          // If the expression cannot be lowered to unsigned ops, we convert it
+          // to affine.apply, since it supports more expression types.
+          // TODO: b/446856305 - Create a SymbolicApplyOp. For now, we convert
+          // the SymbolicMap back to AffineMap and fall back to AffineApplyOp.
+          results.push_back(AffineApplyOp::create(
+              b, affine_fallbacks[affine_idx++],
+              operands.take_front(symbolic_map.GetNumDims() +
+                                  symbolic_map.GetNumSymbols())));
+          break;
+        case ResultLowering::kSigned:
+          // affine.apply does not support min and max. Lower the expression to
+          // arith ops, using signed ops wherever unsigned ones are not provably
+          // correct.
+          results.push_back(signed_evaluator.EvaluateExpression(result_expr));
+          break;
+      }
     }
     rewriter.replaceOp(op, results);
     return mlir::success();
