@@ -60,6 +60,7 @@ class CpuUnaryIntrinsicTest
 
     std::string opcode(HloOpcodeString(spec.opcode));
     opcode[0] = absl::ascii_toupper(opcode[0]);
+    std::replace(opcode.begin(), opcode.end(), '-', '_');
 
     std::string type(PrimitiveType_Name(spec.type));
     type[0] = absl::ascii_toupper(type[0]);
@@ -177,6 +178,26 @@ IntrinsicTestSpec CpuUnaryIntrinsicTestCases[] = {
         R"(CHECK: fmul <8 x float> {{.*}}splat (float f0x3FB8AA3B)"},
 
     IntrinsicTestSpec{HloOpcode::kExp, F32, true, kTriple_android_arm, "+neon",
+                      R"(
+                      CHECK: load <4 x float>
+                      CHECK: fmul <4 x float> {{.*}}splat (float f0x3FB8AA3B)
+    )"},
+
+    IntrinsicTestSpec{HloOpcode::kExpm1, F64, true, kTriple_x86_64, "",
+                      R"(
+                      CHECK: load <2 x double>
+                      CHECK: fmul <2 x double> {{.*}}splat (double f0x3FF71547652B82FE)
+    )"},
+
+    IntrinsicTestSpec{HloOpcode::kExpm1, F64, false, kTriple_x86_64, "",
+                      R"(CHECK: call fast double @xla.expm1.f64(double)"},
+
+    IntrinsicTestSpec{
+        HloOpcode::kExpm1, F32, true, kTriple_x86_64, "+avx",
+        R"(CHECK: fmul <8 x float> {{.*}}splat (float f0x3FB8AA3B)"},
+
+    IntrinsicTestSpec{HloOpcode::kExpm1, F32, true, kTriple_android_arm,
+                      "+neon",
                       R"(
                       CHECK: load <4 x float>
                       CHECK: fmul <4 x float> {{.*}}splat (float f0x3FB8AA3B)

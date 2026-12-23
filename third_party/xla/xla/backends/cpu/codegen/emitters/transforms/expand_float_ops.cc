@@ -161,7 +161,7 @@ class ExpandFloatOpsPass
   void runOnOperation() override {
     mlir::RewritePatternSet patterns(&getContext());
     patterns.add<RewriteExtFPattern>(&getContext());
-    if (!xla::codegen::AreCppGenIntrinsicsAvailable()) {
+    if (!xla::codegen::AreYnnpackUnaryIntrinsicsAvailable()) {
       patterns.add<RewriteExpm1Pattern>(&getContext());
     }
 

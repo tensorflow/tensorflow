@@ -466,21 +466,47 @@ module {
 
 // -----
 
-// expm1 vector_16 variant is gated on CPU features (AVX512).
 func.func @expm1_f32_vector_16(%arg0: vector<16xf32>) -> vector<16xf32> {
   %ret = math.expm1 %arg0 : vector<16xf32>
   return %ret : vector<16xf32>
 }
 // CHECK-LABEL: @expm1_f32_vector_16
-// CHECK: %[[S0:.*]] = vector.extract_strided_slice %arg0 offsets = [0], sizes = [8], strides = [1] : vector<16xf32> to vector<8xf32>
-// CHECK: %[[C0:.*]] = call @xla.expm1.v8f32(%[[S0]])
-// CHECK: %[[S1:.*]] = vector.extract_strided_slice %arg0 offsets = [8], sizes = [8], strides = [1] : vector<16xf32> to vector<8xf32>
-// CHECK: %[[C1:.*]] = call @xla.expm1.v8f32(%[[S1]])
-// CHECK: return
+// CHECK-NOT: vector.extract_strided_slice
+// CHECK: %[[CALL:.*]] = call @xla.expm1.v16f32(%arg0) : (vector<16xf32>) -> vector<16xf32>
+// CHECK: return %[[CALL]]
 
-// AVX512-LABEL: @expm1_f32_vector_16
-// AVX512: %[[CALL:.*]] = call @xla.expm1.v16f32(%arg0) : (vector<16xf32>) -> vector<16xf32>
-// AVX512: return %[[CALL]]
+// -----
+
+func.func @expm1_f32_vector_2(%arg0: vector<2xf32>) -> vector<2xf32> {
+  %ret = math.expm1 %arg0 : vector<2xf32>
+  return %ret : vector<2xf32>
+}
+// CHECK-LABEL: @expm1_f32_vector_2
+// CHECK-NOT: math.expm1
+// CHECK: %[[CALL:.*]] = call @xla.expm1.v2f32(%arg0) : (vector<2xf32>) -> vector<2xf32>
+// CHECK: return %[[CALL]]
+
+// -----
+
+func.func @expm1_f64_vector_2(%arg0: vector<2xf64>) -> vector<2xf64> {
+  %ret = math.expm1 %arg0 : vector<2xf64>
+  return %ret : vector<2xf64>
+}
+// CHECK-LABEL: @expm1_f64_vector_2
+// CHECK-NOT: math.expm1
+// CHECK: %[[CALL:.*]] = call @xla.expm1.v2f64(%arg0) : (vector<2xf64>) -> vector<2xf64>
+// CHECK: return %[[CALL]]
+
+// -----
+
+func.func @expm1_f64_vector_8(%arg0: vector<8xf64>) -> vector<8xf64> {
+  %ret = math.expm1 %arg0 : vector<8xf64>
+  return %ret : vector<8xf64>
+}
+// CHECK-LABEL: @expm1_f64_vector_8
+// CHECK-NOT: vector.extract_strided_slice
+// CHECK: %[[CALL:.*]] = call @xla.expm1.v8f64(%arg0) : (vector<8xf64>) -> vector<8xf64>
+// CHECK: return %[[CALL]]
 
 // -----
 

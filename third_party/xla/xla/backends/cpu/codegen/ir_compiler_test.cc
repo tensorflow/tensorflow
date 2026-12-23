@@ -579,8 +579,8 @@ TEST(IrCompilerTest, MarksOnlyFpAddSubMulAsContractable) {
 }
 
 TEST(IrCompilerTest, DoesNotContractCppGenIntrinsics) {
-  if (!codegen::AreCppGenIntrinsicsAvailable()) {
-    GTEST_SKIP() << "CppGen intrinsics are not available.";
+  if (!codegen::AreYnnpackUnaryIntrinsicsAvailable()) {
+    GTEST_SKIP() << "YNNPACK unary CppGen intrinsics are not available.";
   }
   constexpr absl::string_view kIr = R"(
     declare <4 x float> @xla.erf.v4f32(<4 x float>)
@@ -763,8 +763,8 @@ static absl::StatusOr<std::unique_ptr<llvm::Module>> CompileIr(
 }
 
 TEST(IrCompilerTest, DataFlowSanitizerInstrumentsIntrinsics) {
-  if (!codegen::AreCppGenIntrinsicsAvailable()) {
-    GTEST_SKIP() << "CppGen intrinsics are not available.";
+  if (!codegen::AreYnnpackUnaryIntrinsicsAvailable()) {
+    GTEST_SKIP() << "YNNPACK unary CppGen intrinsics are not available.";
   }
   constexpr absl::string_view kExpIr = R"(
   declare float @xla.exp.f32(float)

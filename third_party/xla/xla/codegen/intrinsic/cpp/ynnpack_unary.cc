@@ -33,6 +33,11 @@ inline VecType VectorExp(VecType x) {
 }
 
 template <typename T, size_t N, typename VecType>
+inline VecType VectorExpm1(VecType x) {
+  return ynn::simd::expm1(ynn::simd::vec<T, N>(x)).v_;
+}
+
+template <typename T, size_t N, typename VecType>
 inline VecType VectorLog(VecType x) {
   return ynn::simd::log(ynn::simd::vec<T, N>(x)).v_;
 }
@@ -47,6 +52,9 @@ inline VecType VectorLog1p(VecType x) {
 
 Vec4f xla_exp_v4f32(Vec4f x) { return VectorExp<float, 4>(x); }
 Vec2d xla_exp_v2f64(Vec2d x) { return VectorExp<double, 2>(x); }
+
+Vec4f xla_expm1_v4f32(Vec4f x) { return VectorExpm1<float, 4>(x); }
+Vec2d xla_expm1_v2f64(Vec2d x) { return VectorExpm1<double, 2>(x); }
 
 Vec4f xla_log_v4f32(Vec4f x) { return VectorLog<float, 4>(x); }
 Vec2d xla_log_v2f64(Vec2d x) { return VectorLog<double, 2>(x); }

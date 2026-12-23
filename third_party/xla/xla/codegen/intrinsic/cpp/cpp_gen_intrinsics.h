@@ -39,9 +39,15 @@ std::unique_ptr<llvm::Module> ParseEmbeddedBitcode(
     llvm::LLVMContext& context, absl::string_view bitcode,
     absl::string_view source_name = "embedded_module");
 
-// Returns true if the C++ bitcode intrinsics were compiled and are available.
-// If the compiler does not support vector extensions, this will return false.
+// Returns true if the non-YNNPACK C++ bitcode intrinsics were compiled and are
+// available. If the compiler does not support vector extensions, this will
+// return false.
 bool AreCppGenIntrinsicsAvailable();
+
+// Returns true if the YNNPACK unary/binary C++ bitcode intrinsics were compiled
+// and are available.
+bool AreYnnpackUnaryIntrinsicsAvailable();
+bool AreYnnpackBinaryIntrinsicsAvailable();
 
 class CppGenIntrinsicLibrary;
 std::vector<CppGenIntrinsicLibrary> GetCppGenLibraries(

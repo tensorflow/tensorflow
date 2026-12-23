@@ -50,7 +50,6 @@ limitations under the License.
 #include "xla/codegen/intrinsic/cpp/atan_ll.h"
 #include "xla/codegen/intrinsic/cpp/custom_cpp_intrinsics_ll.h"
 #include "xla/codegen/intrinsic/cpp/exp2_ll.h"
-#include "xla/codegen/intrinsic/cpp/expm1_ll.h"
 #include "xla/codegen/intrinsic/cpp/trig_ll.h"
 #include "xla/codegen/intrinsic/cpp/ynnpack_unary_ll.h"
 #include "xla/codegen/intrinsic/intrinsic_compiler_lib.h"
@@ -850,8 +849,6 @@ TEST(CppGenIntrinsicsTest, ResizedKernelsMatchReferenceInAllMigratedLibraries) {
        [](double x) { return std::atan(x); }, kAtanUlps},
       {::llvm_ir::kExp2LlIr, "exp2", true,
        [](double x) { return std::exp2(x); }, 1},
-      {::llvm_ir::kExpm1LlIr, "expm1", true,
-       [](double x) { return std::expm1(x); }, 1},
       {::llvm_ir::kTrigLlIr, "sinh", false,
        [](double x) { return std::sinh(x); }, 1},
       {::llvm_ir::kTrigLlIr, "cosh", false,
@@ -862,6 +859,8 @@ TEST(CppGenIntrinsicsTest, ResizedKernelsMatchReferenceInAllMigratedLibraries) {
        [](double x) { return std::acos(x); }, 1},
       {::llvm_ir::kYnnpackUnaryLlIr, "exp", true,
        [](double x) { return std::exp(x); }, 1},
+      {::llvm_ir::kYnnpackUnaryLlIr, "expm1", true,
+       [](double x) { return std::expm1(x); }, 1},
       {::llvm_ir::kYnnpackUnaryLlIr, "log", true,
        [](double x) { return std::log(x); }, 2},
       {::llvm_ir::kYnnpackUnaryLlIr, "log1p", true,
@@ -1084,9 +1083,9 @@ TEST(CppGenIntrinsicsTest, EveryMigratedTemplateResizesToEverySupportedWidth) {
   if (!AreCppGenIntrinsicsAvailable()) {
     GTEST_SKIP();
   }
-  const absl::string_view kLibs[] = {
-      ::llvm_ir::kAtanLlIr, ::llvm_ir::kExp2LlIr, ::llvm_ir::kExpm1LlIr,
-      ::llvm_ir::kTrigLlIr, ::llvm_ir::kYnnpackUnaryLlIr};
+  const absl::string_view kLibs[] = {::llvm_ir::kAtanLlIr, ::llvm_ir::kExp2LlIr,
+                                     ::llvm_ir::kTrigLlIr,
+                                     ::llvm_ir::kYnnpackUnaryLlIr};
   for (absl::string_view bitcode : kLibs) {
     if (bitcode.empty()) {
       continue;

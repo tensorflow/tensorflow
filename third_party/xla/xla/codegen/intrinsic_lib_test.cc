@@ -62,7 +62,7 @@ std::string ToString(const llvm::VecDesc& vec_desc) {
 }
 
 TEST(IntrinsicLibTest, ExpVectorizations) {
-  if (!AreCppGenIntrinsicsAvailable()) {
+  if (!AreYnnpackUnaryIntrinsicsAvailable()) {
     GTEST_SKIP();
   }
   IntrinsicOptions options;
@@ -244,40 +244,31 @@ TEST(IntrinsicLibTest, Exp2Vectorizations) {
 }
 
 TEST(IntrinsicLibTest, Expm1Vectorizations) {
-  IntrinsicOptions options;
-  auto lib = IntrinsicFunctionLib(options);
-  std::vector<llvm::VecDesc> vec_descs = lib.Vectorizations();
-  std::vector<std::string> vec_descs_str;
-  for (const auto& vec_desc : vec_descs) {
-    if (vec_desc.getScalarFnName().starts_with("xla.expm1")) {
-      vec_descs_str.push_back(ToString(vec_desc));
-    }
+  if (!AreYnnpackUnaryIntrinsicsAvailable()) {
+    GTEST_SKIP();
   }
-
-  EXPECT_THAT(
-      vec_descs_str,
-      UnorderedElementsAre("xla.expm1.f32:xla.expm1.v4f32:4:_ZGV_LLVM_N4v",
-                           "xla.expm1.f32:xla.expm1.v8f32:8:_ZGV_LLVM_N8v",
-                           "xla.expm1.f64:xla.expm1.v4f64:4:_ZGV_LLVM_N4v"));
-
-  IntrinsicOptions options_avx512;
-  options_avx512.features = "+avx512f";
-  auto lib_avx512 = IntrinsicFunctionLib(options_avx512);
-  std::vector<llvm::VecDesc> vec_descs_512 = lib_avx512.Vectorizations();
-  std::vector<std::string> vec_descs_512_str;
-  for (const auto& vec_desc : vec_descs_512) {
-    if (vec_desc.getScalarFnName().starts_with("xla.expm1")) {
-      vec_descs_512_str.push_back(ToString(vec_desc));
+  for (absl::string_view features : {"", "+avx512f"}) {
+    IntrinsicOptions options;
+    options.features = features;
+    auto lib = IntrinsicFunctionLib(options);
+    std::vector<std::string> vec_descs_str;
+    for (const auto& vec_desc : lib.Vectorizations()) {
+      if (vec_desc.getScalarFnName().starts_with("xla.expm1")) {
+        vec_descs_str.push_back(ToString(vec_desc));
+      }
     }
-  }
 
-  EXPECT_THAT(
-      vec_descs_512_str,
-      UnorderedElementsAre("xla.expm1.f32:xla.expm1.v4f32:4:_ZGV_LLVM_N4v",
-                           "xla.expm1.f32:xla.expm1.v8f32:8:_ZGV_LLVM_N8v",
-                           "xla.expm1.f32:xla.expm1.v16f32:16:_ZGV_LLVM_N16v",
-                           "xla.expm1.f64:xla.expm1.v4f64:4:_ZGV_LLVM_N4v",
-                           "xla.expm1.f64:xla.expm1.v8f64:8:_ZGV_LLVM_N8v"));
+    EXPECT_THAT(
+        vec_descs_str,
+        UnorderedElementsAre("xla.expm1.f32:xla.expm1.v2f32:2:_ZGV_LLVM_N2v",
+                             "xla.expm1.f32:xla.expm1.v4f32:4:_ZGV_LLVM_N4v",
+                             "xla.expm1.f32:xla.expm1.v8f32:8:_ZGV_LLVM_N8v",
+                             "xla.expm1.f32:xla.expm1.v16f32:16:_ZGV_LLVM_N16v",
+                             "xla.expm1.f64:xla.expm1.v2f64:2:_ZGV_LLVM_N2v",
+                             "xla.expm1.f64:xla.expm1.v4f64:4:_ZGV_LLVM_N4v",
+                             "xla.expm1.f64:xla.expm1.v8f64:8:_ZGV_LLVM_N8v"))
+        << "features: " << features;
+  }
 }
 
 // Returns a JIT of a function `kernel` that calls the intrinsic `name` on a
@@ -351,10 +342,17 @@ void ExpectWideDefinitionsMatchScalar(absl::string_view op) {
 }
 
 TEST(IntrinsicLibTest, WideExpDefinitionsMatchScalar) {
-  if (!AreCppGenIntrinsicsAvailable()) {
+  if (!AreYnnpackUnaryIntrinsicsAvailable()) {
     GTEST_SKIP();
   }
   ExpectWideDefinitionsMatchScalar("exp");
+}
+
+TEST(IntrinsicLibTest, WideExpm1DefinitionsMatchScalar) {
+  if (!AreYnnpackUnaryIntrinsicsAvailable()) {
+    GTEST_SKIP();
+  }
+  ExpectWideDefinitionsMatchScalar("expm1");
 }
 
 TEST(IntrinsicLibTest, SinAndCosVectorizations) {
@@ -466,7 +464,7 @@ TEST(IntrinsicLibTest, AsinAndAcosVectorizations) {
 }
 
 TEST(IntrinsicLibTest, PowVectorizations) {
-  if (!AreCppGenIntrinsicsAvailable()) {
+  if (!AreYnnpackBinaryIntrinsicsAvailable()) {
     GTEST_SKIP();
   }
   auto descs_for_features = [](absl::string_view features) {
@@ -499,7 +497,7 @@ TEST(IntrinsicLibTest, PowVectorizations) {
 }
 
 TEST(IntrinsicLibTest, YnnLogAndLog1pVectorizations) {
-  if (!AreCppGenIntrinsicsAvailable()) {
+  if (!AreYnnpackUnaryIntrinsicsAvailable()) {
     GTEST_SKIP();
   }
   auto descs_for_features = [](absl::string_view features) {
