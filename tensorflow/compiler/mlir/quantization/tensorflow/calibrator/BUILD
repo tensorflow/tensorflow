@@ -104,7 +104,7 @@ py_library(
     ],
 )
 
-py_test(
+tf_py_strict_test(
     name = "calibration_algorithm_test",
     srcs = ["calibration_algorithm_test.py"],
     type_checking = True,
