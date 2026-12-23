@@ -26,14 +26,12 @@ limitations under the License.
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "xla/backends/cpu/alignment.h"
+#include "xla/backends/cpu/lite_aot/tests/aot_test_util.h"
 #include "xla/backends/cpu/lite_aot/xla_aot_function.h"
 #include "xla/service/cpu/executable.pb.h"
 #include "xla/service/cpu/function_library_loader.h"
 #include "xla/service/cpu/orc_function_library_loader.h"
 #include "xla/service/cpu/shared_object_function_library_loader.h"
-#include "xla/tsl/platform/env.h"
-#include "tsl/platform/path.h"
-#include "tsl/platform/platform.h"
 
 namespace xla::cpu {
 namespace {
@@ -41,28 +39,9 @@ namespace {
 using ::testing::IsEmpty;
 using ::testing::Not;
 
-std::string GetRootDir() {
-  std::string root_dir;
-  CHECK(tsl::io::GetTestWorkspaceDir(&root_dir));
-
-  std::string path_to_data_dir =
-      tsl::kIsOpenSource
-          ? "xla/backends/cpu/lite_aot/tests"
-          : "third_party/tensorflow/compiler/xla/backends/cpu/lite_aot/tests";
-
-  return tsl::io::JoinPath(root_dir, path_to_data_dir);
-}
-
 struct alignas(Align()) AlignedArg {
   float data[64];
 };
-
-absl::StatusOr<CompilationResultProto> ReadAotArtifact(absl::string_view name) {
-  CompilationResultProto proto;
-  ABSL_RETURN_IF_ERROR(tsl::ReadBinaryProto(
-      tsl::Env::Default(), tsl::io::JoinPath(GetRootDir(), name), &proto));
-  return proto;
-}
 
 // Executes an f32 AOT artifact on fixed inputs and returns the bytes of each
 // result.

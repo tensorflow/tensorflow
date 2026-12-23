@@ -65,6 +65,8 @@ class XlaAotFunction {
       std::vector<std::string> result_names);
 
   // Convenience overloads that load compiled object files using LLVM ORC.
+  // Require linking `:xla_aot_function`; callers linking
+  // `:xla_aot_function_no_orc` should use the overloads above.
   static absl::StatusOr<std::unique_ptr<XlaAotFunction>> Create(
       const CompilationResultProto& compilation_result);
 
