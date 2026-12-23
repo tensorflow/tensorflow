@@ -161,11 +161,21 @@ void HloRematInstructionList::InsertAfterInstructions(
       max_position_item = item;
     }
   }
+  CHECK(max_position_item != nullptr);
+  // Because multiple instructions may share the same position number, scan to
+  // the last instruction with `max_position_item->position`, then walk
+  // backwards to find the last one present in `after_instructions`.
+  while (max_position_item->next != nullptr &&
+         max_position_item->position == max_position_item->next->position) {
+    max_position_item = max_position_item->next;
+  }
+  while (!absl::c_linear_search(after_instructions, max_position_item)) {
+    max_position_item = max_position_item->prev;
+  }
   // No rematerializable instruction should be inserted at the end of the
   // computation.
-  CHECK(max_position_item != nullptr);
   CHECK(max_position_item->next != nullptr);
-  InsertBeforeInstructions(to_insert, {max_position_item->next});
+  InsertBefore(to_insert, max_position_item->next);
 }
 
 void HloRematInstructionList::InsertBefore(HloRematItem* item,

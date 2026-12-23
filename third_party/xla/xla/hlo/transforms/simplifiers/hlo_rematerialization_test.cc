@@ -48,6 +48,7 @@ limitations under the License.
 #include "xla/hlo/testlib/verified_hlo_module.h"
 #include "xla/hlo/transforms/simplifiers/hlo_dce.h"
 #include "xla/hlo/transforms/simplifiers/hlo_memory_scheduler.h"
+#include "xla/hlo/transforms/simplifiers/hlo_rematerialization_data_structures.h"
 #include "xla/hlo/transforms/simplifiers/hlo_rematerialization_test_utils.h"
 #include "xla/hlo/utils/hlo_matchers.h"
 #include "xla/layout.h"
@@ -2288,6 +2289,140 @@ ENTRY %entry {
   ASSERT_NE(late_sum, nullptr);
   EXPECT_EQ(late_sum->operand(0)->name(), "bitcast.remat");
   EXPECT_THAT(late_sum->operand(1)->name(), StartsWith("bitcast.remat"));
+}
+
+// Verifies that InsertAfterInstructions breaks ties among items sharing the
+// maximum position number by inserting after the last one in list order.
+TEST_F(RecomputeAndCompressHloRematerializationTest,
+       InsertAfterInstructionsBreaksEqualPositionTies) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+HloModule tie_break
+
+ENTRY %entry (p: f32[4]) -> f32[4] {
+  %p = f32[4]{0} parameter(0)
+  %a = f32[4]{0} negate(%p)
+  %b = f32[4]{0} negate(%a)
+  ROOT %c = f32[4]{0} negate(%b)
+}
+)hlo"));
+  HloComputation* entry = module->entry_computation();
+  HloInstruction* p_inst = entry->GetInstructionWithName("p");
+  HloInstruction* a_inst = entry->GetInstructionWithName("a");
+  HloInstruction* b_inst = entry->GetInstructionWithName("b");
+  HloInstruction* c_inst = entry->GetInstructionWithName("c");
+  ASSERT_NE(p_inst, nullptr);
+  ASSERT_NE(a_inst, nullptr);
+  ASSERT_NE(b_inst, nullptr);
+  ASSERT_NE(c_inst, nullptr);
+
+  HloRematInstructionList list(
+      HloInstructionSequence({p_inst, a_inst, b_inst, c_inst}));
+  HloRematItem* a = list.GetItem(a_inst);
+  HloRematItem* b = list.GetItem(b_inst);
+
+  auto make_item = [&](absl::string_view name) {
+    HloInstruction* inst =
+        entry->AddInstruction(HloInstruction::CreateUnary(
+                                  p_inst->shape(), HloOpcode::kNegate, p_inst),
+                              name);
+    return list.CreateItem(inst);
+  };
+  // Insert t1 and t2 before b so t1, t2, and b all share b's position number:
+  // [p(0), a(1), t1(2), t2(2), b(2), c(3)].
+  HloRematItem* t1 = make_item("t1");
+  HloRematItem* t2 = make_item("t2");
+  list.InsertBeforeInstructions(t1, {b});
+  list.InsertBeforeInstructions(t2, {b});
+
+  // t1 and t2 tie at the max position (2), with b also sharing position 2
+  // after them. Scanning forward reaches b, then walking backward lands on t2.
+  HloRematItem* after_t2 = make_item("after_t2");
+  list.InsertAfterInstructions(after_t2, {a, t1, t2});
+
+  // When b itself is in after_instructions after t1, insert after b rather
+  // than stopping at the first max-position item t1.
+  HloRematItem* after_b = make_item("after_b");
+  list.InsertAfterInstructions(after_b, {t1, b, a});
+
+  std::vector<std::string> order;
+  for (HloRematItem* item = list.first(); item != nullptr;
+       item = list.next(item)) {
+    order.push_back(std::string(item->instruction->name()));
+  }
+  EXPECT_THAT(order, ElementsAre("p", "a", "t1", "t2", "after_t2", "b",
+                                 "after_b", "c"));
+}
+
+// Verifies that CompressInstruction places the compressed copy after the latest
+// placed user of the original instruction rather than immediately after its
+// definition, avoiding overlapping live ranges across earlier placed uses.
+TEST_F(RecomputeAndCompressHloRematerializationTest,
+       CompressInstructionPlacedAfterLastPlacedUser) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+HloModule compress_place, is_scheduled=true
+
+ENTRY %entry (p: f32[8,256]{0,1}) -> f32[16] {
+  %p = f32[8,256]{0,1} parameter(0)
+  %x = f32[8,256]{0,1} add(%p, %p)
+  %mid = f32[1536]{0} custom-call(%p), custom_call_target="Mid"
+  %early_use = f32[16]{0} custom-call(%x, %mid), custom_call_target="EarlyUse"
+  %peak = f32[2048]{0} custom-call(%early_use), custom_call_target="Peak"
+  %peak_small = f32[16]{0} custom-call(%peak), custom_call_target="PeakSmall"
+  ROOT %late_use = f32[16]{0} custom-call(%x, %peak_small), custom_call_target="LateUse"
+}
+)hlo"));
+  // Model layout {0,1} as 8 KiB (padded) and compact layout {1,0} as 4 KiB.
+  auto shape_size_func = [](const Shape& shape) -> int64_t {
+    if (shape.IsArray() && shape.dimensions().size() == 2 &&
+        shape.has_layout() && shape.layout().minor_to_major(0) == 1) {
+      return ShapeUtil::ByteSizeOf(shape) / 2;
+    }
+    return ShapeUtil::ByteSizeOf(shape);
+  };
+  auto compact_shape_func = [](const Shape& shape) -> absl::StatusOr<Shape> {
+    if (shape.IsArray() && shape.dimensions().size() == 2) {
+      Shape compact = shape;
+      *compact.mutable_layout() = LayoutUtil::MakeLayout({1, 0});
+      return compact;
+    }
+    return shape;
+  };
+
+  HloCostAnalysis cost_analysis(shape_size_func);
+  HloRematerialization::RematerializationModeConfig config(
+      /*recompute=*/false, /*compress=*/true, /*host_offload=*/false);
+  HloRematerialization::Options options(
+      cost_analysis, config, /*memory_limit_bytes=*/15 * 1024,
+      /*block_size_limit=*/1, /*block_rematerialization_factor=*/1,
+      /*min_remat_size=*/0, compact_shape_func,
+      /*host_memory_offload_config=*/std::nullopt,
+      /*async_computation_parallelism=*/{},
+      HloRematerialization::RematAlgorithm::kPeakPriority);
+  HloRematerialization::RematerializationSizes sizes;
+  HloRematerialization remat(options, sizes);
+  ASSERT_OK_AND_ASSIGN(
+      bool changed,
+      remat.Run(module.get(), {HloInstruction::kMainExecutionThread}));
+  EXPECT_TRUE(changed);
+  EXPECT_OK(verifier().Run(module.get()).status());
+
+  absl::flat_hash_map<std::string, int> index_by_name;
+  int idx = 0;
+  for (const HloInstruction* inst : module->schedule()
+                                        .sequence(module->entry_computation())
+                                        .instructions()) {
+    index_by_name[std::string(inst->name())] = idx++;
+  }
+  ASSERT_TRUE(index_by_name.contains("x.remat_compressed"));
+  ASSERT_TRUE(index_by_name.contains("early_use"));
+  ASSERT_TRUE(index_by_name.contains("peak"));
+  EXPECT_GT(index_by_name["x.remat_compressed"], index_by_name["early_use"]);
+  EXPECT_LT(index_by_name["x.remat_compressed"], index_by_name["peak"]);
+  // Peak must stay <= 15 KiB (x=8K + mid=6K = 14K; placing compressed before
+  // mid would spike to 8K + 4K + 6K = 18K).
+  EXPECT_LE(sizes.after_bytes, 15 * 1024);
 }
 
 TEST_F(RecomputeAndCompressHloRematerializationTest,

@@ -1241,6 +1241,7 @@ xla_cc_test(
         ":hlo_dce",
         ":hlo_memory_scheduler",
         ":hlo_rematerialization",
+        ":hlo_rematerialization_data_structures",
         ":hlo_rematerialization_test_utils",
         "//xla:shape_util",
         "//xla:util",
