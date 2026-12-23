@@ -1603,7 +1603,7 @@ TEST(PjRtClientTest, ChunkedDynamicShapeRoundTrip) {
           std::unique_ptr<PjRtBuffer> dyn_buf,
           client->BufferFromHostLiteral(dyn_src, memory_space));
       ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> dyn_dst,
-                           dyn_buf->ToLiteralSync());
+                           dyn_buf->ToLiteral().Await());
       if (type == C128) {
         EXPECT_TRUE(LiteralTestUtil::Near(dyn_src.ToStatic(), *dyn_dst,
                                           ErrorSpec(1e-12)));
@@ -1626,7 +1626,7 @@ TEST(PjRtClientTest, ChunkedDynamicShapeRoundTrip) {
     EXPECT_NE(logical_shape.layout().tiles(),
               dyn_buf->on_device_shape().layout().tiles());
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> dyn_dst,
-                         dyn_buf->ToLiteralSync());
+                         dyn_buf->ToLiteral().Await());
     EXPECT_TRUE(LiteralTestUtil::Equal(dyn_src.ToStatic(), *dyn_dst));
   }
   for (int64_t dyn_size : {1, 0}) {
@@ -1637,7 +1637,7 @@ TEST(PjRtClientTest, ChunkedDynamicShapeRoundTrip) {
     ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> dyn_buf,
                          client->BufferFromHostLiteral(dyn_src, memory_space));
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> dyn_dst,
-                         dyn_buf->ToLiteralSync());
+                         dyn_buf->ToLiteral().Await());
     EXPECT_TRUE(
         LiteralTestUtil::Near(dyn_src.ToStatic(), *dyn_dst, ErrorSpec(1e-12)));
   }
@@ -1665,7 +1665,7 @@ TEST(PjRtClientTest, ChunkedDynamicShapeRoundTrip) {
         std::vector<std::vector<std::unique_ptr<PjRtBuffer>>> outputs,
         executable->Execute({{dyn_buf.get()}}, /*options=*/{}));
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> dyn_dst,
-                         outputs[0][0]->ToLiteralSync());
+                         outputs[0][0]->ToLiteral().Await());
     Literal expected = dyn_src.ToStatic();
     for (double& v : expected.data<double>()) {
       v += v;
@@ -1684,7 +1684,7 @@ TEST(PjRtClientTest, ChunkedDynamicShapeRoundTrip) {
         std::unique_ptr<PjRtBuffer> swap_dyn_buf,
         client->BufferFromHostLiteral(swap_dyn_src, *swap_space));
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> swap_dyn_dst,
-                         swap_dyn_buf->ToLiteralSync());
+                         swap_dyn_buf->ToLiteral().Await());
     EXPECT_TRUE(LiteralTestUtil::Equal(swap_dyn_src.ToStatic(), *swap_dyn_dst));
   }
 }
@@ -1784,7 +1784,7 @@ TEST(PjRtClientTest, ChunkedTailPaddingRoundTrip) {
           PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall,
           /*on_done_with_host_buffer=*/nullptr, memory_space, &tail_layout));
   ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> tail_dst,
-                       tail_buf->ToLiteralSync());
+                       tail_buf->ToLiteral().Await());
   EXPECT_TRUE(LiteralTestUtil::Equal(tail_src, *tail_dst));
   Shape untail_shape = tail_buf->on_device_shape();
   untail_shape.mutable_layout()->set_tail_padding_alignment_in_elements(1);
@@ -1810,7 +1810,7 @@ TEST(PjRtClientTest, ChunkedTailPaddingRoundTrip) {
             PjRtClient::HostBufferSemantics::kImmutableOnlyDuringCall,
             /*on_done_with_host_buffer=*/nullptr, *swap_space, &tail_layout));
     ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> swap_tail_dst,
-                         swap_tail_buf->ToLiteralSync());
+                         swap_tail_buf->ToLiteral().Await());
     EXPECT_TRUE(LiteralTestUtil::Equal(tail_src, *swap_tail_dst));
     std::fill(tail_bytes.begin(), tail_bytes.end(), 0xAB);
     ASSERT_OK(
