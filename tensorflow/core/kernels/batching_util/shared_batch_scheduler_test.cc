@@ -2769,7 +2769,7 @@ class SharedBatchSchedulerPriorityAwareTest
       size_t max_execution_batch_size, size_t batch_timeout_micros,
       size_t max_queue_depth, bool enable_task_resplit = false) {
     QueueOptions options;
-    options.enable_priority_aware_batch_scheduler = true;
+    options.enable_priority_task_queue = true;
     options.max_execution_batch_size = max_execution_batch_size;
     options.input_batch_size_limit = max_execution_batch_size;
     options.batch_timeout_micros = batch_timeout_micros;
@@ -5503,7 +5503,7 @@ TEST_P(SharedBatchSchedulerPriorityAwareTest,
 }
 
 // Tests that AddQueue overrides disable_padding to false when
-// enable_priority_aware_batch_scheduler is true, so batch_padding_policy is
+// enable_priority_task_queue is true, so batch_padding_policy is
 // still applied.
 TEST_P(SharedBatchSchedulerPriorityAwareTest, OverridesDisablePaddingToFalse) {
   test_util::FakeClockEnv env(Env::Default());
@@ -6023,7 +6023,7 @@ TEST(SharedBatchSchedulerPriorityAwareCriticalitylessTaskTest,
     TF_ASSERT_OK(CriticalitylessScheduler::Create(options, &scheduler));
 
     CriticalitylessScheduler::QueueOptions queue_options;
-    queue_options.enable_priority_aware_batch_scheduler = true;
+    queue_options.enable_priority_task_queue = true;
     queue_options.max_execution_batch_size = 10;
     queue_options.input_batch_size_limit = 10;
     queue_options.batch_timeout_micros = 1000 * 1000;
@@ -6289,7 +6289,7 @@ TEST(SharedBatchSchedulerWarmupTest,
                            /*input_batch_size_limit=*/10,
                            kLongWarmupTimeoutMicros, /*max_enqueued_batches=*/1,
                            /*enable_large_batch_splitting=*/false, nullptr);
-    opts.enable_priority_aware_batch_scheduler = enable_priority_aware;
+    opts.enable_priority_task_queue = enable_priority_aware;
     opts.priority_aware_scheduler_options.max_queue_depth = 10;
     internal::Queue<FakeTask> queue(
         opts, &env, /*enable_warmup_queue=*/false,

@@ -294,7 +294,7 @@ class BatchResourceBase : public ResourceBase {
       int32_t low_priority_max_enqueued_batches,
       const std::vector<int32>& low_priority_allowed_batch_sizes,
       MixedPriorityBatchingPolicy mixed_priority_batching_policy,
-      bool enable_priority_aware_batch_scheduler,
+      bool enable_priority_task_queue,
       bool enable_priority_aware_batch_scheduler_resplit,
       bool enable_batching_task_lazy_cancellation,
       const std::vector<int64_t>& per_criticality_batch_timeout_micros);

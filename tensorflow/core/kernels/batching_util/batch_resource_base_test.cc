@@ -322,7 +322,7 @@ TEST_P(BatchResourceBaseWithPriorityTest, BatchingWithMixedPriorityPolicy) {
           /*low_priority_allowed_batch_sizes=*/allowed_batch_sizes,
           /*mixed_priority_batching_policy=*/
           GetParam().mixed_priority_batching_policy,
-          /*enable_priority_aware_batch_scheduler=*/false,
+          /*enable_priority_task_queue=*/false,
           /*enable_priority_aware_batch_scheduler_resplit=*/false,
           /*enable_batching_task_lazy_cancellation=*/
           GetParam().enable_batching_task_lazy_cancellation,
@@ -408,7 +408,7 @@ TEST_F(BatchResourceBaseWithPriorityTest,
           /*low_priority_allowed_batch_sizes=*/allowed_batch_sizes,
           /*mixed_priority_batching_policy=*/
           MixedPriorityBatchingPolicy::kLowPriorityPaddingWithMaxBatchSize,
-          /*enable_priority_aware_batch_scheduler=*/true,
+          /*enable_priority_task_queue=*/true,
           /*enable_priority_aware_batch_scheduler_resplit=*/false,
           /*enable_batching_task_lazy_cancellation=*/false,
           /*per_criticality_batch_timeout_micros=*/{});
@@ -571,7 +571,7 @@ TEST(GetBatcherQueueOptionsTest,
           /*low_priority_allowed_batch_sizes=*/allowed_batch_sizes,
           /*mixed_priority_batching_policy=*/
           MixedPriorityBatchingPolicy::kLowPriorityPaddingWithMaxBatchSize,
-          /*enable_priority_aware_batch_scheduler=*/true,
+          /*enable_priority_task_queue=*/true,
           /*enable_priority_aware_batch_scheduler_resplit=*/false,
           /*enable_batching_task_lazy_cancellation=*/true,
           /*per_criticality_batch_timeout_micros=*/{});
@@ -595,7 +595,7 @@ TEST(GetBatcherQueueOptionsTest,
           /*low_priority_allowed_batch_sizes=*/allowed_batch_sizes,
           /*mixed_priority_batching_policy=*/
           MixedPriorityBatchingPolicy::kLowPriorityPaddingWithMaxBatchSize,
-          /*enable_priority_aware_batch_scheduler=*/true,
+          /*enable_priority_task_queue=*/true,
           /*enable_priority_aware_batch_scheduler_resplit=*/false,
           /*enable_batching_task_lazy_cancellation=*/false,
           /*per_criticality_batch_timeout_micros=*/{});
@@ -614,7 +614,7 @@ TEST(GetBatcherQueueOptionsTest,
           /*low_priority_allowed_batch_sizes=*/allowed_batch_sizes,
           /*mixed_priority_batching_policy=*/
           MixedPriorityBatchingPolicy::kLowPriorityPaddingWithMaxBatchSize,
-          /*enable_priority_aware_batch_scheduler=*/false,
+          /*enable_priority_task_queue=*/false,
           /*enable_priority_aware_batch_scheduler_resplit=*/false,
           /*enable_batching_task_lazy_cancellation=*/false,
           /*per_criticality_batch_timeout_micros=*/{});
@@ -954,7 +954,7 @@ TEST_F(SplitInputTaskTest, PriorityAwareSplitFailureFailsRequest) {
           /*low_priority_allowed_batch_sizes=*/{},
           /*mixed_priority_batching_policy=*/
           MixedPriorityBatchingPolicy::kLowPriorityPaddingWithMaxBatchSize,
-          /*enable_priority_aware_batch_scheduler=*/true,
+          /*enable_priority_task_queue=*/true,
           /*enable_priority_aware_batch_scheduler_resplit=*/false,
           /*enable_batching_task_lazy_cancellation=*/false,
           /*per_criticality_batch_timeout_micros=*/{});
@@ -1043,7 +1043,7 @@ TEST_F(SplitInputTaskTest, EagerSplitFailureReturnsErrorWithoutLeaking) {
           /*low_priority_allowed_batch_sizes=*/{},
           /*mixed_priority_batching_policy=*/
           MixedPriorityBatchingPolicy::kLowPriorityPaddingWithMaxBatchSize,
-          /*enable_priority_aware_batch_scheduler=*/false,
+          /*enable_priority_task_queue=*/false,
           /*enable_priority_aware_batch_scheduler_resplit=*/false,
           /*enable_batching_task_lazy_cancellation=*/false,
           /*per_criticality_batch_timeout_micros=*/{});

@@ -825,7 +825,7 @@ BatchResourceBase::GetBatcherQueueOptions(
       /*low_priority_allowed_batch_sizes=*/{},
       /*mixed_priority_batching_policy*/
       MixedPriorityBatchingPolicy::kLowPriorityPaddingWithMaxBatchSize,
-      /*enable_priority_aware_batch_scheduler=*/false,
+      /*enable_priority_task_queue=*/false,
       /*enable_priority_aware_batch_scheduler_resplit=*/false,
       /*enable_batching_task_lazy_cancellation=*/false,
       /*per_criticality_batch_timeout_micros=*/{});
@@ -842,7 +842,7 @@ BatchResourceBase::GetBatcherQueueOptions(
     int32_t low_priority_max_enqueued_batches,
     const std::vector<int32_t>& low_priority_allowed_batch_sizes,
     MixedPriorityBatchingPolicy mixed_priority_batching_policy,
-    bool enable_priority_aware_batch_scheduler,
+    bool enable_priority_task_queue,
     bool enable_priority_aware_batch_scheduler_resplit,
     bool enable_batching_task_lazy_cancellation,
     const std::vector<int64_t>& per_criticality_batch_timeout_micros) {
@@ -855,9 +855,9 @@ BatchResourceBase::GetBatcherQueueOptions(
   if (low_priority_max_batch_size > 0) {
     batcher_queue_options.enable_priority_queue = true;
   }
-  if (enable_priority_aware_batch_scheduler && disable_padding) {
+  if (enable_priority_task_queue && disable_padding) {
     LOG(WARNING) << "disable_padding is not supported when "
-                    "enable_priority_aware_batch_scheduler is true; overriding "
+                    "enable_priority_task_queue is true; overriding "
                     "disable_padding to false.";
     disable_padding = false;
   }
@@ -882,16 +882,16 @@ BatchResourceBase::GetBatcherQueueOptions(
             << absl::StrJoin(low_priority_allowed_batch_sizes, ",") << "], "
             << "mixed_priority_batching_policy="
             << static_cast<int>(mixed_priority_batching_policy) << ", "
-            << "enable_priority_aware_batch_scheduler="
-            << enable_priority_aware_batch_scheduler << ", "
+            << "enable_priority_task_queue=" << enable_priority_task_queue
+            << ", "
             << "enable_priority_aware_batch_scheduler_resplit="
             << enable_priority_aware_batch_scheduler_resplit << ", "
             << "enable_batching_task_lazy_cancellation="
             << enable_batching_task_lazy_cancellation << ", "
             << "per_criticality_batch_timeout_micros=["
             << absl::StrJoin(per_criticality_batch_timeout_micros, ",") << "]";
-  if (enable_priority_aware_batch_scheduler) {
-    batcher_queue_options.enable_priority_aware_batch_scheduler = true;
+  if (enable_priority_task_queue) {
+    batcher_queue_options.enable_priority_task_queue = true;
 
     int64_t effective_max_execution_batch_size = max_batch_size;
     if (!allowed_batch_sizes.empty()) {
