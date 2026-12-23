@@ -71,8 +71,10 @@ limitations under the License.
 namespace xla::xtile {
 namespace {
 
-// Example: cross-replica-and-partition with group {0, 1}, 2 partitions -> 2.
-//  - One id is a replica that runs one GPU per partition; other modes return 1.
+// Number of GPUs represented by one id in `config`'s replica groups.
+// Example: cross-replica-and-partition mode with 2 partitions returns 2,
+// because each replica id covers one GPU in each partition.
+//  - All other group modes list one GPU per id and return 1.
 int64_t PartitionsPerId(const AllToAllConfig& config,
                         const HloFusionInstruction& fusion) {
   return config.group_mode() ==
@@ -90,13 +92,15 @@ bool SameGroups(const AllToAllConfig& a, const AllToAllConfig& b) {
                        });
 }
 
-// Returns the config of @all_to_all `op`, or InvalidArgumentError if the op
-// can't be exchanged.
-// Example: groups of 2 GPUs, but op = f32[4,8] (4 rows, one per GPU) -> error.
-//  - op has one input with the same shape as its output, and dim 0 > 0.
-//  - The config sets group_mode and lists at least one group.
-//  - Every group has dim 0 GPUs (counting partitions in
-//    cross-replica-and-partition mode).
+// Parses and validates the AllToAllConfig of @all_to_all `op`.
+// Example: replica groups of 2 GPUs with `op = f32[4,8]` fails, because dim 0
+// has 4 destination rows instead of 2.
+//  - `op` must have one array operand with the same shape as its output and
+//    dim 0 > 0.
+//  - The config must set `group_mode` and list at least one replica group.
+//  - Each group's GPU count must equal dim 0, counting partitions in
+//    cross-replica-and-partition mode.
+//  - Returns InvalidArgumentError if any check fails.
 absl::StatusOr<AllToAllConfig> GetValidAllToAllConfig(
     const HloInstruction& op, const HloFusionInstruction& fusion) {
   absl::StatusOr<AllToAllConfig> cfg = op.backend_config<AllToAllConfig>();
@@ -121,9 +125,12 @@ absl::StatusOr<AllToAllConfig> GetValidAllToAllConfig(
   return *std::move(cfg);
 }
 
-// Adds the send node of @all_to_all `op` and records `op` as an exchange.
-// Example: x = @all_to_all(p0) on 2 GPUs -> nodes gets {root = x},
-// exchanges gets x, world_size = 2.
+// Validates @all_to_all `op`, appends its send node to `graph`, and records
+// its node index in `sender_of`.
+// Example: `x = f32[2,8] @all_to_all(p0)` on 2 GPUs sets `world_size = 2`,
+// appends `x` to `graph.exchanges`, and adds a send node with `root = x`.
+//  - Returns InvalidArgumentError if `op` has an invalid config or uses a
+//    different `world_size` or GPU group list than earlier @all_to_all ops.
 absl::Status AddSendNode(
     const HloInstruction* op, const HloFusionInstruction& fusion,
     PeerOpGraph& graph,
@@ -146,11 +153,16 @@ absl::Status AddSendNode(
   return absl::OkStatus();
 }
 
-// Walks back from node `id`'s root, stopping at every @all_to_all it reads.
-// For each one, adds an edge from that op's send node to `id`, and records the
-// node's parameters and stage.
-// Example: x2 = @all_to_all(negate(x1)). x2's send node reads x1, so it gets
-// edge {from = x1's send node, to = id}, tile_boundaries = {x1}, stage 1.
+// Walks backward from node `id`'s root to find the parameters and @all_to_all
+// results it reads, stopping at each @all_to_all.
+// Example: `x1` is a stage-0 send node and `x2 = @all_to_all(negate(x1))`.
+// Walking backward from `negate(x1)` stops at `x1`, adds an edge from `x1`'s
+// send node to `x2`'s send node, records `x1` in `tile_boundaries`, and sets
+// `x2`'s stage to 0 + 1 = 1.
+//  - For a send node, the walk starts at the @all_to_all's input operand so
+//    the node does not stop at itself.
+//  - Updates `node.stage` to one more than the highest sender stage read, and
+//    grows `graph.num_stages` if needed.
 void AddIncomingEdges(
     int32_t id, const llvm::DenseMap<const HloInstruction*, int32_t>& sender_of,
     PeerOpGraph& graph) {
@@ -181,13 +193,18 @@ void AddIncomingEdges(
   graph.num_stages = std::max(graph.num_stages, node.stage + 1);
 }
 
-// Returns true if `reduce` reduces over dim 0 (the GPU dim) of an @all_to_all
-// result. Example: x = f32[4,64] from 4 GPUs: reduce over dimensions={0} ->
-// true, dimensions={1} -> false.
-//  - `input_dim` is the reduced dim of the reduce's input.
-//  - `bounds` are the fusion's boundary @all_to_all ops in deterministic order.
-//  - Fails if the link from `reduce` back to an @all_to_all in `bounds` can't
-//    be computed.
+// Reports whether reducing `input_dim` combines values from different GPUs.
+// That happens when the reduced dim walks along dim 0, the GPU dim, of an
+// @all_to_all in `bounds`.
+// Example: 4 GPUs, `x = f32[4,64]` where dim 0 is the GPU dim:
+//
+//   reduce dimensions  result  why
+//   {0}                true    dim 0 of x depends on input dim 0
+//   {1}                false   dim 0 of x does not depend on input dim 1
+//
+//  - `bounds` lists the boundary @all_to_all ops in deterministic order.
+//  - Returns InvalidArgumentError if the indexing map from a reduce input back
+//    to a boundary @all_to_all is undefined.
 absl::StatusOr<bool> ReducesAllToAllPeerDim(
     const HloFusionAdaptor& adaptor, const HloReduceInstruction& reduce,
     int64_t input_dim, absl::Span<const HloInstruction* const> bounds,
@@ -226,15 +243,14 @@ absl::StatusOr<bool> ReducesAllToAllPeerDim(
   return false;
 }
 
-// Tiles one node, from `root` back to what it reads.
-//  - Stops at the @all_to_all results in `bounds`; fusion parameters are
-//    reached as usual.
-//  - `tile` is the output tile; sizes are rounded up to a power of two.
-//  - A reduce that reduces over the GPU dim of an @all_to_all gets tile
-//    size 1 on that dim.
-// Example: tile {16, 16} on f32[256,128] -> 16x16 tiles of `root` and of
-// everything it reads; reduce-scatter on 4 GPUs reading f32[4,64] -> loop
-// reduces 4 rows one at a time.
+// Builds a tiled HLO computation for one node, walking from `root` back to
+// fusion parameters and stopping at the @all_to_all ops in `bounds`.
+// Example: a reduce-scatter on 4 GPUs reduces `x = f32[4,64]` over dim 0.
+// Because dim 0 is the GPU dim of `x`, its loop tile size is forced to 1 so
+// each loop step reads one GPU's row.
+//  - `tile` is the output tile size for `root`. All tile sizes are rounded up
+//    to powers of two.
+//  - Returns UnimplementedError if the subgraph has a window dimension.
 absl::StatusOr<TiledHloComputation> TilePeerSubgraph(
     const HloInstruction* root, absl::Span<const HloInstruction* const> bounds,
     absl::Span<const int64_t> tile, mlir::MLIRContext* mlir_context) {
@@ -274,9 +290,9 @@ absl::StatusOr<TiledHloComputation> TilePeerSubgraph(
     }
     ++idx;
   }
-  // A loop dim can have size 0 (e.g. a reduce over f32[2,0]);
-  // GetPaddedTileSizes turns 0 into 1. The caller already checked `tile` with
-  // GetCheckedPaddedTileSizes.
+  // A reduction over a size-0 dimension produces a loop tile size of 0.
+  // GetPaddedTileSizes rounds 0 up to 1 and rounds other sizes up to powers of
+  // two. The caller already checked `tile` with GetCheckedPaddedTileSizes.
   sizes = GetPaddedTileSizes(sizes);
   ABSL_RETURN_IF_ERROR(space->AssignTileSizes(sizes));
   ABSL_ASSIGN_OR_RETURN(TiledHloComputation tiled,
@@ -303,11 +319,18 @@ void CollectBoundaryLeaves(const TiledHloRegion& region,
   }
 }
 
-// Finds the output dim whose tiles each read from a single GPU.
-// Example: 2 GPUs, out = f32[256,128] with 16x16 tiles reads
-// x = f32[2,128,128]. Rows 0-127 come from GPU 0 and rows 128-255 from GPU
-// 1, so tile row t reads GPU t / 8 -> returns dim 0.
-//  - Returns nullopt if no dim lines up like that.
+// Finds the output dimension `g` where each tile of `tiled_load` reads from
+// one GPU, with `root_shape` split into `world_size` equal GPU slices along
+// `g`.
+// Example: 2 GPUs, `out = f32[256,128]` with 16x16 tiles reads
+// `x = f32[2,128,128]`. Each GPU owns 128 rows, which is 8 tile rows.
+// Tile row `d0` reads GPU `d0 floordiv 8`, so this returns dim 0.
+//  - Returns nullopt unless all of these hold:
+//    - Offset 0 of the load uses exactly one output dim, `g`.
+//    - Dim `g` of `root_shape` splits into `world_size` equal slices of whole
+//      tiles.
+//    - That offset equals the tile index along `g` divided by the number of
+//      tiles per slice on `g`, which is 8 in the example.
 std::optional<int64_t> MatchLoadPeerDim(const TiledHloInstruction& tiled_load,
                                         const Shape& root_shape,
                                         absl::Span<const int64_t> root_tile,
@@ -321,14 +344,13 @@ std::optional<int64_t> MatchLoadPeerDim(const TiledHloInstruction& tiled_load,
   const int64_t g = *vars.begin();
   const int64_t rank = root_shape.dimensions().size();
   // TODO(b/579307586): Handle outputs where only part of the dim comes from
-  // other GPUs. Example, 2 GPUs, tile 8:
-  //   out = f32[24]: rows 0-7 from GPU 0, rows 8-15 from GPU 1, rows 16-23
-  //   from a local input.
-  //   Tile 0 reads GPU 0, tile 1 reads GPU 1, tile 2 reads only local data.
+  // other GPUs. Example: 2 GPUs, tile size 8, `out = f32[24]` where rows 0-7
+  // come from GPU 0, rows 8-15 from GPU 1, and rows 16-23 from a local input.
+  // Tile 0 reads GPU 0, tile 1 reads GPU 1, and tile 2 reads only local data.
   // Every tile reads at most one GPU, but the check below assumes each GPU
-  // owns 24 / 2 = 12 rows. 12 isn't a multiple of 8, so the reader waits for
-  // all GPUs. One fix: take each GPU's row count from the @all_to_all (8
-  // here) instead of dividing the output size.
+  // owns 24 / 2 = 12 rows. Because 12 is not a multiple of 8, the reader falls
+  // back to waiting for all GPUs. One fix is to take each GPU's row count from
+  // the @all_to_all, which is 8 here, instead of dividing the output size.
   if (g < 0 || g >= rank || root_shape.dimensions(g) % world_size != 0 ||
       (root_shape.dimensions(g) / world_size) % root_tile[g] != 0) {
     return std::nullopt;
@@ -340,9 +362,21 @@ std::optional<int64_t> MatchLoadPeerDim(const TiledHloInstruction& tiled_load,
                                             : std::nullopt;
 }
 
-// Example: out reads x split by GPU on dim 0 -> out.peer_dim = 0 and its
-// edge waits for one GPU.
-//  - Sets peer_dim on node `id` and the wait kind on each incoming edge.
+// Chooses `peer_dim` for node `id` and sets `edge_needs` on its incoming edges.
+// Example: 2 GPUs, an output reads `x0` and `x1`:
+//
+//   case                                      peer_dim  edge needs
+//   both x0 and x1 split on dim 0             0         kOnePeer, kOnePeer
+//   x0 split on dim 0, x1 split on dim 1      none      kAllPeers, kAllPeers
+//   x0 split on dim 0, x1 reduced over dim 0  none      kAllPeers, kAllPeers
+//
+//  - With more than 1 GPU, a send node always has `peer_dim = 0`, because
+//    dim 0 of an @all_to_all is the destination GPU.
+//  - An output node gets a `peer_dim` only if it has at least one incoming
+//    edge and every incoming edge reads one GPU per tile along the same output
+//    dim.
+//  - Whenever `peer_dim` stays unset, every incoming edge is set to kAllPeers
+//    because this node's blocks will not be split by GPU.
 void ClassifyIncomingEdges(const PeerOpGraph& graph, int32_t id,
                            PeerOpTiling& tiling) {
   const PeerOpNode& node = graph.nodes[id];
@@ -387,8 +421,14 @@ void ClassifyIncomingEdges(const PeerOpGraph& graph, int32_t id,
   }
 }
 
-// Example: f32[256,128], tile {16,16}, peer_dim 0, 2 GPUs -> counts {8, 8}
-// per GPU, 128 tiles in total.
+// Computes the tile count per dim inside one GPU slice, and the total tile
+// count, for `tnode`.
+// Example: `f32[256,128]`, tile [16, 16], `peer_dim = 0`, 2 GPUs.
+// Dim 0 has 256 / 2 = 128 rows per slice, which is 8 tiles. Dim 1 has
+// 128 / 16 = 8 tiles. That gives `dim_tile_counts = {8, 8}` per slice and
+// `num_tiles = 2 * 8 * 8 = 128` in total.
+//  - When `peer_dim` is unset, `dim_tile_counts` covers the whole shape and
+//    `num_tiles` is their product.
 void CountNodeTiles(const Shape& shape, int32_t world_size,
                     TiledPeerOpNode& tnode) {
   const int64_t rank = shape.dimensions().size();
@@ -428,8 +468,8 @@ absl::StatusOr<PeerOpGraph> BuildPeerOpGraph(
     }
   }
 
-  // 1. Cut at every @all_to_all (its send side) and fusion output in
-  // deterministic post-order.
+  // 1. Create a send node for every @all_to_all and an output node for every
+  // fusion output, in deterministic post-order.
   PeerOpGraph graph;
   graph.output_node_ids.resize(outputs.size());
   llvm::DenseMap<const HloInstruction*, int32_t> sender_of;
@@ -446,7 +486,8 @@ absl::StatusOr<PeerOpGraph> BuildPeerOpGraph(
     }
   }
 
-  // 2. Walk each node once, stopping at @all_to_all leaves (edges).
+  // 2. Walk backward inside each node to record its parameters, incoming edges,
+  // and stage.
   graph.incoming_edges.resize(graph.nodes.size());
   for (int32_t id = 0; id < static_cast<int32_t>(graph.nodes.size()); ++id) {
     AddIncomingEdges(id, sender_of, graph);
@@ -516,9 +557,9 @@ absl::StatusOr<PeerOpTiling> TilePeerOpGraph(
     CollectBoundaryLeaves(node_tiled[id]->tiled_root_region(),
                           node.tile_boundaries, leaves);
 
-    // The send node's tile is the tile this node loads from the exchange.
-    // Its dim 0 (the GPU dim) must be 1; that is checked when the send node
-    // is tiled.
+    // Propagate the loaded tile shape back to each sender node. Every load of
+    // the same @all_to_all must agree on one tile shape. Dim 0 is the GPU dim
+    // and must be 1, which is checked when the sender node is tiled.
     for (size_t e : graph.incoming_edges[id]) {
       const PeerOpEdge& edge = graph.edges[e];
       std::vector<int64_t>& from_tile = node_tile_sizes[edge.from];
@@ -551,8 +592,8 @@ absl::StatusOr<PeerOpTiling> TilePeerOpGraph(
   tiling.edge_needs.assign(graph.edges.size(), EdgePeerNeed::kNone);
   tiling.edge_tiled_loads = std::move(edge_tiled_loads);
 
-  // 2. For each node, decide which output dim, if any, is cut by GPU, and
-  // what each reader waits for.
+  // 2. For each node, decide which output dim is split by GPU, classify what
+  // each incoming edge waits for, and count the node's tiles.
   for (int32_t id = 0; id < static_cast<int32_t>(graph.nodes.size()); ++id) {
     ClassifyIncomingEdges(graph, id, tiling);
     CountNodeTiles(graph.nodes[id].root->shape(), graph.world_size,
@@ -588,16 +629,17 @@ absl::StatusOr<BarrierStep> ResolveEdgeBarrier(const PeerSchedule& producer,
   const bool same_work = producer.start_block == consumer.start_block &&
                          producer.tiles_per_group == consumer.tiles_per_group &&
                          tile_order == TileOrder::kSame;
-  // The sender has one group of blocks per GPU. grid_size may be a multiple
-  // of its block count: the extra blocks only pair up with each other.
+  // The sender has one group of blocks per GPU. `grid_size` may be a positive
+  // multiple of `producer_blocks`. Blocks past `producer_blocks` only wait for
+  // each other. Example: with `grid_size = 256` and 128 sender blocks, blocks
+  // 128..255 pair among themselves and never with blocks 0..127.
   const bool producer_grouped =
       producer.num_groups > 1 && producer_stride > 0 &&
       producer_blocks == int64_t{world_size} * producer_stride &&
       grid_size > 0 && grid_size % producer_blocks == 0;
-  // One producer block per group (producer_stride == 1), or one producer
-  // block in total (producer_blocks == 1):
-  //  - That block writes every tile of its group before it signals.
-  //  - So the reader can wait for just that block, whatever order it reads in.
+  // When `producer_stride == 1`, each sender group has only 1 block, so that
+  // single block writes every tile of its group before signaling. Readers can
+  // then wait on that block regardless of tile order or start block.
   if (need == EdgePeerNeed::kOnePeer && producer_grouped &&
       consumer.num_groups > 1 && consumer_blocks == producer_blocks &&
       (same_work || producer_stride == 1)) {
@@ -615,7 +657,10 @@ absl::StatusOr<BarrierStep> ResolveEdgeBarrier(const PeerSchedule& producer,
   if (need == EdgePeerNeed::kAllPeers && producer.num_groups == 1 &&
       consumer.num_groups == 1 && producer_blocks > 0 &&
       producer_blocks == consumer_blocks && grid_size >= producer_blocks &&
-      // Else each sender block would have to write every tile to every GPU.
+      // In kSymmetric, block b waits only for block b on each GPU, never for
+      // other block indices. That covers all read tiles only when 1 block wrote
+      // everything on each GPU, or when there is 1 GPU and block b reads the
+      // exact tiles it just wrote.
       (producer_blocks == 1 || (world_size == 1 && same_work))) {
     return BarrierStep{BarrierMode::kSymmetric, 0};
   }
@@ -650,23 +695,28 @@ std::optional<BarrierStep> MergeEdgeBarriers(const BarrierStep& a,
 
 namespace {
 
-// Named variables for the reader's tile position, used to write tile numbers
-// as symbolic expressions.
-// Example: reader f32[256,64], 16x16 tiles, 2 GPUs, split on dim 0:
+// Symbolic variables describing which tile a reader block is computing, used
+// to express both reader and sender tile numbers as formulas.
+// Example: reader `f32[256,64]` with 16x16 tiles on 2 GPUs, `peer_dim = 0`:
 //
-//   peer = GPU whose part holds the tile   (0-1)
-//   c0   = tile row inside that part       (0-7)
-//   c1   = tile column                     (0-3)
-//   full tile row = peer * 8 + c0
+//   variable  range  meaning
+//   peer      0..1   GPU whose slice holds the tile
+//   c0        0..7   tile row inside that GPU's slice
+//   c1        0..3   tile column
+//
+// The full output tile row is `peer * 8 + c0`, which replaces tiling dim 0
+// inside load offset formulas.
 struct ReaderVariables {
-  // One per reader tile dim: c0, c1, ...
+  // One dimension variable per reader output dim: c0, c1, and so on.
   std::vector<IndexingMap::Variable> dims;
-  // `peer` first, then one per sequential dim (a reduced dim or a dot's
-  // contracting dim).
+  // Symbol variables: `peer` first when the reader has a `peer_dim`, followed
+  // by one symbol per loop dim such as a reduction or contracting dim.
   std::vector<IndexingMap::Variable> symbols;
-  // The reader's tile coordinates.
+  // Symbolic expressions for the reader's tile coordinates inside one GPU
+  // slice.
   llvm::SmallVector<SymbolicExpr> coords;
-  // What replaces each tiling dim in a load's offset. Empty means "keep it".
+  // Replacement expression for each tiling dim when rewriting a load's offset.
+  // An empty entry keeps that tiling dim unchanged.
   llvm::SmallVector<SymbolicExpr> substitutions;
 };
 
@@ -696,9 +746,11 @@ void CheckReaderTilingInvariants(const TiledPeerOpNode& consumer_node,
   }
 }
 
-// Adds reader parallel dims 0..rank-1 in output order.
-// Example: 2 GPUs, peer_dim 0, 8 tiles/GPU -> c0 in [0,7], peer in [0,1],
-// substitutions[0] = peer * 8 + c0.
+// Populates `dims`, `coords`, and the `peer` symbol for the reader's output
+// dimensions in order.
+// Example: 2 GPUs, `peer_dim = 0`, 8 tile rows per GPU.
+// Adds dim `c0` in [0, 7] and symbol `peer` in [0, 1], and sets
+// `substitutions[0] = peer * 8 + c0` so load offsets see the full tile row.
 void AddReaderParallelDims(const TiledPeerOpNode& consumer_node,
                            int32_t world_size, mlir::MLIRContext* mlir_context,
                            ReaderVariables& vars) {
@@ -716,9 +768,11 @@ void AddReaderParallelDims(const TiledPeerOpNode& consumer_node,
   }
 }
 
-// Adds the remaining tiling dims as sequential symbols (reduced or contracting
-// dims).
-// Example: 4 reduce steps after peer -> k1 in [0,3], substitutions[d] = k1.
+// Adds one symbol per sequential loop dimension, such as a reduced dim or a
+// dot contracting dim, and maps that tiling dim to the new symbol.
+// Example: when `peer` is symbol 0 and a reduction has 4 loop steps, adds
+// symbol `k1` in [0, 3] and sets `substitutions[d] = k1`.
+//  - Returns false if any sequential dim has 0 tiles.
 bool AddReaderSequentialDims(
     const TilingSpace& tiling_space,
     absl::Span<const TilingSpace::DimensionInfo> space_dims,
@@ -727,8 +781,8 @@ bool AddReaderSequentialDims(
   for (int64_t d = consumer_rank; d < static_cast<int64_t>(space_dims.size());
        ++d) {
     const int64_t num_tiles = tiling_space.GetNumTiles(space_dims[d]);
-    // Empty ranges (e.g. a 0-sized reduce dim) make IndexingMap simplify every
-    // expression to 0 and falsely report kSame.
+    // An empty range, such as a size-0 reduce dim, causes IndexingMap to
+    // simplify every expression to 0 and falsely report kSame.
     if (num_tiles <= 0) {
       return false;
     }
@@ -741,11 +795,19 @@ bool AddReaderSequentialDims(
   return true;
 }
 
-// Gives each reader tiling dim a symbolic variable and range.
-// Example: 2 GPUs, 8 tiles/GPU on peer_dim 0, 4 reduce steps -> c0 in [0,7],
-// peer in [0,1], k1 in [0,3], substitutions = {peer * 8 + c0, k1}.
-//  - Returns nullopt if the tiling uses runtime offsets (e.g. dynamic-slice).
-//  - Returns nullopt if a reduce dim has 0 steps.
+// Builds the ReaderVariables for `consumer_node`.
+// Example: 2 GPUs, a 1-D reader output with 8 tiles per GPU slice on
+// `peer_dim = 0`, reduced in 4 loop steps. Tiling dim 0 is the output dim and
+// tiling dim 1 is the loop:
+//
+//   variable  range  used in substitutions
+//   c0        0..7   dim 0 becomes peer * 8 + c0
+//   peer      0..1   dim 0 becomes peer * 8 + c0
+//   k1        0..3   dim 1 becomes k1
+//
+//  - Returns nullopt if the tiling uses runtime offsets, such as from a
+//    dynamic-slice, because tile equality cannot be proved statically.
+//  - Returns nullopt if any sequential loop dim has 0 steps.
 std::optional<ReaderVariables> BuildReaderVariables(
     const TiledPeerOpNode& consumer_node, int32_t world_size) {
   const TilingSpace& tiling_space = consumer_node.tiled.tiling_space();
@@ -769,8 +831,8 @@ std::optional<ReaderVariables> BuildReaderVariables(
   return vars;
 }
 
-// Simplifies `expr` using the ranges of the reader's variables.
-// Example: c0 in [0,7] -> (c0 * 16) floordiv 16 becomes c0.
+// Simplifies `expr` using the known value ranges in `vars`.
+// Example: with `c0` in [0, 7], `(c0 * 16) floordiv 128` simplifies to 0.
 SymbolicExpr SimplifyWithReaderRanges(SymbolicExpr expr,
                                       const ReaderVariables& vars,
                                       mlir::MLIRContext* mlir_context) {
@@ -781,12 +843,14 @@ SymbolicExpr SimplifyWithReaderRanges(SymbolicExpr expr,
   return indexing_map.GetSymbolicMap().GetResult(0);
 }
 
-// Which sender tile a load reads, written in the reader's variables.
-// Example: sender tiles of 1x16, load offset c0 * 16 on dim 1 -> sender tile
-// coords {0, c0}.
-//  - Dim 0 is the GPU dim; it is left as 0 (the barrier handles it).
-//  - Returns nullopt if the load's rank differs, it doesn't start on a sender
-//    tile boundary, or it skips elements (stride != 1).
+// Computes which sender tile `load` reads, expressed in the reader's variables.
+// Example: sender tile size [1, 16] and load offset `c0 * 16` on dim 1.
+// Dividing the offset by 16 gives sender tile coordinates `{0, c0}`.
+//  - Dim 0 is the GPU dim and is left as 0 because the barrier matches GPUs.
+//  - Returns nullopt if `load` has a different rank than `sender_tile_sizes`.
+//  - For any dim other than 0 with `sender_tile_sizes[dim] > 1`, returns
+//    nullopt if the load stride is not 1 or the offset is not a multiple of
+//    the tile size.
 std::optional<llvm::SmallVector<SymbolicExpr>> SenderTileCoords(
     const TiledHloInstruction& load,
     absl::Span<const int64_t> sender_tile_sizes, const ReaderVariables& vars,
@@ -829,15 +893,14 @@ TileOrder CompareTileOrder(const PeerOpGraph& graph, const PeerOpTiling& tiling,
   if (tiled_loads.empty()) {
     return TileOrder::kDifferent;
   }
-  // 1. Give each reader tile dim a variable.
-  //    Example: 2 GPUs, 8 tiles per GPU -> tile = peer * 8 + c0.
+  // 1. Give each reader tiling dim a symbolic variable and range.
   std::optional<ReaderVariables> vars =
       BuildReaderVariables(consumer_node, graph.world_size);
   if (!vars.has_value()) {
     return TileOrder::kDifferent;
   }
-  // 2. Write the reader's tile number row by row (last dim fastest).
-  //    Example: 16x8 tiles -> c0 * 8 + c1.
+  // 2. Linearize the reader's tile coordinates row by row, last dim fastest.
+  //    Example: an 8x4 tile grid gives tile number `c0 * 4 + c1`.
   mlir::MLIRContext* mlir_context =
       consumer_node.tiled.tiling_space().mlir_context();
   const SymbolicExpr zero = CreateSymbolicConstant(0, mlir_context);
@@ -873,9 +936,15 @@ int64_t PhaseTileCount(const PeerOpTiling& tiling, const ComputePhase& phase) {
   return tiles;
 }
 
-// Counts blocks per group for one stage, capped at `max_blocks / groups`.
-// Example: 2 GPUs, max 128, GPU-split phases of 20 and 30 total tiles
-// (10 and 15 per GPU) -> 25 blocks per GPU.
+// Computes how many blocks each group gets in `stage`.
+// Sums each phase's tiles per group and caps the total at
+// `max_blocks / groups`.
+// Example: 2 GPUs, `max_blocks = 128` gives a cap of 128 / 2 = 64 blocks per
+// group. Two GPU-split phases with 20 and 30 total tiles have 10 and 15 tiles
+// per slice, which adds up to 25 blocks per group.
+//  - Returns UnimplementedError if `stage` mixes GPU-split and unsplit nodes.
+//  - Returns InvalidArgumentError if the result is 0, such as when
+//    `max_blocks < groups`.
 absl::StatusOr<int32_t> CountStageBlocksPerGroup(const PeerOpTiling& tiling,
                                                  int32_t groups,
                                                  int64_t max_blocks,
@@ -899,7 +968,13 @@ absl::StatusOr<int32_t> CountStageBlocksPerGroup(const PeerOpTiling& tiling,
 }
 
 // Assigns each phase in `stage` its PeerSchedule under `max_blocks`.
-// Example: 2 GPUs, 4 blocks/GPU, phases of 5 and 3 tiles/GPU -> starts 0, 1.
+// Example: `max_blocks = 8` on 2 GPUs caps each group at 4 blocks, with
+// two phases of 5 and 3 tiles per group. Phase 0 starts at block 0 and leaves
+// its extra tile on block 0. Phase 1 then starts at `(0 + 5) % 4 = 1`, so
+// blocks 1, 2, and 3 take phase 1's 3 tiles and every block ends up with 2
+// tiles.
+//  - Returns InvalidArgumentError if any phase needs more than INT32_MAX
+//    tiles per block.
 absl::Status AssignStageBlocks(const PeerOpTiling& tiling, int32_t world_size,
                                int64_t max_blocks, ComputeStep& stage) {
   const int32_t groups =
@@ -926,11 +1001,22 @@ absl::Status AssignStageBlocks(const PeerOpTiling& tiling, int32_t world_size,
   return absl::OkStatus();
 }
 
-// Every boundary uses the same barrier setting, merged from all edges.
-// Example: 2 GPUs, boundary 0 needs pairwise and boundary 1 needs
-// producer-symmetric (both stride 4) -> both boundaries use
-// producer-symmetric, which also waits for the one GPU pairwise needs.
-//  - Needed because barriers of different kinds share one signal area today.
+// Picks one BarrierStep that satisfies every edge in `graph`, reused at all
+// stage boundaries.
+// Example: 2 GPUs, edge 0 needs pairwise-symmetric with stride 4 and edge 1
+// needs producer-symmetric with stride 4. Merging them returns
+// producer-symmetric with stride 4, because waiting for all GPUs already
+// covers waiting for the single GPU that pairwise needs.
+//  - One barrier is shared across all boundaries because all barriers share
+//    one signal buffer today.
+//  - Crashes with a CHECK, instead of returning an error, in two cases that
+//    never happen for graphs built by BuildPeerOpGraph and TilePeerOpGraph:
+//    - The graph has no edges. Every @all_to_all in such a graph has at
+//      least one reader, so there is always an edge.
+//    - Two edges need barriers that cannot be combined. If a stage's blocks
+//      per group differed from the stage before it, ResolveEdgeBarrier would
+//      already have returned an error, so every barrier has the same stride.
+//  - Returns any InvalidArgumentError from ResolveEdgeBarrier.
 absl::StatusOr<BarrierStep> ResolveKernelBarrier(
     const PeerOpGraph& graph, const PeerOpTiling& tiling,
     absl::Span<const ComputeStep> stages,
@@ -972,17 +1058,17 @@ bool IsOutputPhase(const PeerOpGraph& graph, const ComputePhase& phase) {
   return !graph.nodes[phase.node_ids.front()].sends();
 }
 
-// True if a and b give the same tiles to the same blocks.
+// Returns true if `a` and `b` assign the same tiles to the same blocks.
 bool SameTileMapping(const PeerSchedule& a, const PeerSchedule& b) {
   return a.num_blocks == b.num_blocks && a.num_groups == b.num_groups &&
          a.group_dim == b.group_dim && a.tiles_per_group == b.tiles_per_group &&
          a.start_block == b.start_block;
 }
 
-// Combines output phases in one stage that share the same tile-to-block
-// mapping, and moves each batched phase to the front of the stage.
-// Example: outputs A (2 tiles/block), B (1), C (1) -> [{B, C}, A].
-//  - Output phases with no matching partner stay untouched.
+// Combines output phases in one stage that share the same schedule, and moves
+// each combined phase to the front of the stage. See
+// PhasedKernelPlanOptions::batch_output_phases for an example.
+//  - Send phases and unmatched output phases stay in their relative order.
 void BatchOutputPhases(const PeerOpGraph& graph,
                        std::vector<ComputePhase>& phases) {
   std::vector<ComputePhase> result;
@@ -1009,9 +1095,10 @@ void BatchOutputPhases(const PeerOpGraph& graph,
   phases = std::move(result);
 }
 
-// Largest tile size in bytes among the nodes in `phase`.
-// Example: two f32 nodes with tiles [8] (32 bytes) and [8, 8] (256 bytes) ->
-// 256.
+// Largest single-tile size in bytes among the nodes in `phase`.
+// Example: two f32 nodes with tile [8] of 32 bytes and tile [8, 8] of 256
+// bytes returns 256.
+//  - Clamps to INT64_MAX on overflow.
 int64_t MaxPhaseTileBytes(const PeerOpGraph& graph, const PeerOpTiling& tiling,
                           const ComputePhase& phase) {
   int64_t max_bytes = 0;
@@ -1028,10 +1115,13 @@ int64_t MaxPhaseTileBytes(const PeerOpGraph& graph, const PeerOpTiling& tiling,
 }
 
 // Picks how many tiles one block loads before storing them.
-// Example: budget 128 KB, 16 KB tiles, 16 tiles/block -> 8.
-//  - Picks the largest power of two <= max_bytes_in_flight / tile_bytes.
-//  - Caps at tiles_per_block * number of nodes (without rounding the cap down).
-//  - Returns at least 1.
+// Example: 128 KB budget, 16 KB tiles, 16 tiles per block, and 1 node.
+// The budget fits 128 / 16 = 8 tiles, which is within the cap of 16 tiles per
+// block times 1 node, so this returns 8.
+//  - Rounds `max_bytes_in_flight / tile_bytes` down to a power of two.
+//  - Caps the result at `MaxTilesPerBlock() * node_ids.size()`, without
+//    rounding that cap down to a power of two.
+//  - Clamps the result to [1, INT32_MAX].
 int32_t ComputeUnrollFactor(const PeerOpGraph& graph,
                             const PeerOpTiling& tiling,
                             const ComputePhase& phase,
@@ -1049,10 +1139,11 @@ int32_t ComputeUnrollFactor(const PeerOpGraph& graph,
       std::clamp<uint64_t>(std::min(power_of_two, total_tiles), 1, kMaxInt32));
 }
 
-// Batches output phases (if enabled) and sets each phase's unroll_factor.
-// Example: stage with outputs A and B sharing a tile mapping -> [{A, B}],
-// with unroll_factor picked from the larger tile of A and B; sends and outputs
-// alike get unroll_factor.
+// Optionally batches matching output phases in `stage` and sets
+// `unroll_factor` on every phase.
+// Example: outputs A and B share a schedule and are combined into one phase
+// `{A, B}`. Its `unroll_factor` is computed from the larger tile of A and B.
+//  - Both send phases and output phases get an `unroll_factor`.
 void PlanStagePhases(const PeerOpGraph& graph, const PeerOpTiling& tiling,
                      const PhasedKernelPlanOptions& options,
                      ComputeStep& stage) {
@@ -1072,11 +1163,13 @@ struct BuiltStages {
   std::vector<size_t> phase_of_node;
 };
 
-// Groups nodes into stages (one phase per node), records each node's phase
-// index, and assigns blocks per stage.
-// Example: 2 stages of 1 node each -> 2 stages, phase_of_node = {0, 0}.
-//  - Returns InvalidArgumentError if max_num_blocks is not in [1, INT32_MAX];
-//    also passes on AssignStageBlocks errors.
+// Groups nodes into stages with one phase per node, records each node's phase
+// index inside its stage, and assigns blocks to every stage.
+// Example: stage 0 holds node 0 and stage 1 holds node 1, which gives 2
+// stages and `phase_of_node = {0, 0}`.
+//  - Returns InvalidArgumentError if `max_num_blocks` is outside
+//    [1, INT32_MAX].
+//  - Propagates any error from AssignStageBlocks.
 absl::StatusOr<BuiltStages> BuildStages(const PeerOpGraph& graph,
                                         const PeerOpTiling& tiling,
                                         int64_t max_num_blocks) {
@@ -1100,9 +1193,9 @@ absl::StatusOr<BuiltStages> BuildStages(const PeerOpGraph& graph,
   return built;
 }
 
-// Fills per-phase block tiles and per-node tile schedules.
-// Example: batched 2-output phase -> 1 BlockTiles and 2 schedules (one per
-// output node).
+// Fills `block_tiles` and per-node `schedules` for every phase in `stage`.
+// Example: a batched phase holding 2 output nodes gets 1 shared `block_tiles`
+// and 2 entries in `schedules`, one per output node.
 absl::Status PopulatePhasePlans(const PeerOpTiling& tiling,
                                 ComputeStep& stage) {
   for (ComputePhase& phase : stage.phases) {
