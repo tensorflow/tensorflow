@@ -87,7 +87,7 @@ namespace xla {
 namespace gpu {
 
 using ::xla::xtile::BlockLevelParameters;
-using ::xla::xtile::GetTilingSpaceConcreteSizes;
+using ::xla::xtile::TileFusionFromBlockParameters;
 
 namespace {
 
@@ -1839,20 +1839,10 @@ GpuPerformanceModelWithIndexingAnalysis::EstimateRunTimeForTiledFusion(
     const BlockLevelParameters& block_level_parameters) {
   ABSL_ASSIGN_OR_RETURN(PooledOrFallbackMlirContext context,
                    BorrowMlirContextOr(mlir_context_pool_, mlir_context_));
-  ABSL_ASSIGN_OR_RETURN(std::unique_ptr<TilingSpace> tiling_space,
-                   TilingSpace::Create(fusion_adaptor, context.get()));
-
-  ABSL_ASSIGN_OR_RETURN(
-      llvm::SmallVector<int64_t> tile_sizes,
-      GetTilingSpaceConcreteSizes(*tiling_space, block_level_parameters,
-                                  enable_same_shape_multi_output_fusion_));
-  // Assign padded tile size as that what is a Triton emitter requirement.
-  ABSL_RETURN_IF_ERROR(
-      tiling_space->AssignTileSizes(GetPaddedTileSizes(tile_sizes)));
-
-  ABSL_ASSIGN_OR_RETURN(
-      TiledHloComputation tiled_hlo_computation,
-      TiledHloComputation::Tile(fusion_adaptor, std::move(tiling_space)));
+  ABSL_ASSIGN_OR_RETURN(TiledHloComputation tiled_hlo_computation,
+                   TileFusionFromBlockParameters(
+                       fusion_adaptor, block_level_parameters,
+                       enable_same_shape_multi_output_fusion_, context.get()));
   return EstimateRunTimeForTiledHloComputationImpl(
       fusion_adaptor, tiled_hlo_computation, block_level_parameters,
       *device_info_, shape_size_,

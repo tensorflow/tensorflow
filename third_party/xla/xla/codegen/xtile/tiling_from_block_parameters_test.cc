@@ -31,6 +31,7 @@ limitations under the License.
 #include "xla/codegen/xtile/block_level_parameters.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
+#include "xla/hlo/analysis/tiling/tiled_hlo.h"
 #include "xla/hlo/analysis/tiling/tiling_space.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -49,8 +50,11 @@ namespace {
 using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
 using ::testing::ElementsAre;
+using ::testing::Field;
 using ::testing::HasSubstr;
 using ::testing::IsEmpty;
+using ::testing::Not;
+using ::testing::Optional;
 using ::tsl::proto_testing::ParseTextProtoOrDie;
 
 class GetTileTilingSpaceConcreteSizesTest
@@ -88,6 +92,22 @@ class GetTileTilingSpaceConcreteSizesTest
     return GetTilingSpaceConcreteSizes(
         *tiling_space, tiling_config,
         *fusion->fused_instructions_computation());
+  }
+
+  absl::StatusOr<TiledHloComputation> TileFusion(const HloInstruction* fusion) {
+    TF_RET_CHECK(fusion->opcode() == HloOpcode::kFusion) << fusion->ToString();
+    ABSL_ASSIGN_OR_RETURN(auto backend_config,
+                     fusion->backend_config<::xla::gpu::GpuBackendConfig>());
+    BlockLevelParameters block_level_parameters =
+        BlockLevelParameters::FromBlockLevelFusionConfig(
+            backend_config.fusion_backend_config().block_level_fusion_config());
+    std::unique_ptr<HloFusionAdaptor> fusion_adaptor =
+        HloFusionAdaptor::ForInstruction(fusion);
+    return TileFusionFromBlockParameters(
+        *fusion_adaptor, block_level_parameters,
+        GetDebugOptionsForTest()
+            .xla_gpu_experimental_enable_same_shape_multi_output_fusion(),
+        &mlir_context_);
   }
 
   mlir::MLIRContext mlir_context_;
@@ -1238,6 +1258,98 @@ ENTRY entry {
   EXPECT_THAT(ComputeConcreteTileSizesFromConfig(
                   module->entry_computation()->root_instruction(), config),
               IsOkAndHolds(ElementsAre(1, 4, 16)));
+}
+
+TEST_F(GetTileTilingSpaceConcreteSizesTest,
+       TileFusionFromBlockParametersPadsTileSizesAndTilesFusion) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+f {
+  p0 = f32[64,128] parameter(0)
+  p1 = f32[128,256] parameter(1)
+  ROOT dot = f32[64,256] dot(p0, p1),
+    lhs_contracting_dims={1}, rhs_contracting_dims={0},
+    backend_config={sizes:[11]}
+}
+
+ENTRY entry {
+  param_0 = f32[64,128] parameter(0)
+  param_1 = f32[128,256] parameter(1)
+  ROOT fusion = f32[64,256] fusion(param_0, param_1),
+    kind=kCustom, calls=f,
+    backend_config={fusion_backend_config:{block_level_fusion_config:{output_tiles:[{
+      sizes:[3, 8]
+    }]}}}
+}
+)hlo"));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_OK_AND_ASSIGN(TiledHloComputation tiled_computation, TileFusion(root));
+  EXPECT_THAT(
+      tiled_computation.tiling_space().dimensions(),
+      ElementsAre(Field(&TilingSpace::DimensionInfo::tile_size, Optional(4)),
+                  Field(&TilingSpace::DimensionInfo::tile_size, Optional(8)),
+                  Field(&TilingSpace::DimensionInfo::tile_size, Optional(16))));
+  EXPECT_THAT(tiled_computation.roots(), Not(IsEmpty()));
+}
+
+TEST_F(GetTileTilingSpaceConcreteSizesTest,
+       TileFusionFromBlockParametersPadsZeroSequentialDimToOne) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+add {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT sum = f32[] add(lhs, rhs)
+}
+
+f {
+  p0 = f32[16,0] parameter(0)
+  c0 = f32[] constant(0)
+  ROOT r = f32[16] reduce(p0, c0), dimensions={1}, to_apply=add
+}
+
+ENTRY entry {
+  p0 = f32[16,0] parameter(0)
+  ROOT fusion = f32[16] fusion(p0),
+    kind=kCustom, calls=f,
+    backend_config={fusion_backend_config:{block_level_fusion_config:{
+      output_tiles:[{sizes:[4]}]
+    }}}
+}
+)hlo"));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_OK_AND_ASSIGN(TiledHloComputation tiled_computation, TileFusion(root));
+  EXPECT_THAT(
+      tiled_computation.tiling_space().dimensions(),
+      ElementsAre(Field(&TilingSpace::DimensionInfo::tile_size, Optional(4)),
+                  Field(&TilingSpace::DimensionInfo::tile_size, Optional(1))));
+  EXPECT_THAT(tiled_computation.roots(), Not(IsEmpty()));
+}
+
+TEST_F(GetTileTilingSpaceConcreteSizesTest,
+       TileFusionFromBlockParametersPropagatesInvalidTileSizeError) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+f {
+  p0 = f32[16,16] parameter(0)
+  ROOT add = f32[16,16] add(p0, p0)
+}
+
+ENTRY entry {
+  param_0 = f32[16,16] parameter(0)
+  ROOT fusion = f32[16,16] fusion(param_0),
+    kind=kCustom, calls=f,
+    backend_config={fusion_backend_config:{block_level_fusion_config:{
+      output_tiles:[{sizes:[0, 16]}]
+    }}}
+}
+)hlo"));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  EXPECT_THAT(
+      TileFusion(root),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Output tile size for parallel dimension 0 must be "
+                         "positive, got 0.")));
 }
 
 }  // namespace

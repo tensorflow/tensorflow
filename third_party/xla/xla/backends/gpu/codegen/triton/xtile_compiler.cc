@@ -108,7 +108,6 @@ limitations under the License.
 #include "xla/frontend_attributes.h"
 #include "xla/hlo/analysis/tiling/tiled_hlo.h"
 #include "xla/hlo/analysis/tiling/tiling_space.h"
-#include "xla/hlo/analysis/tiling/tiling_util.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
@@ -275,7 +274,7 @@ using ::llvm::SmallVector;
 using ::mlir::MLIRContext;
 using ::xla::gpu::ir_emitter_triton_internal::GetModuleIrString;
 using ::xla::xtile::BlockLevelParameters;
-using ::xla::xtile::GetTilingSpaceConcreteSizes;
+using ::xla::xtile::TileFusionFromBlockParameters;
 
 void LoadMlirDialectsForTriton(mlir::MLIRContext& mlir_context) {
   mlir_context.loadDialect<
@@ -335,27 +334,18 @@ absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> TileAndEmitXTileModule(
     mlir::MLIRContext& mlir_context, bool enable_same_shape_multi_output_fusion,
     int64_t* absl_nullable num_pids) {
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(&fusion);
-  ABSL_ASSIGN_OR_RETURN(std::unique_ptr<TilingSpace> tiling_space,
-                   TilingSpace::Create(*fusion_adaptor, &mlir_context));
-
   VLOG(3) << "fusion instruction: " << fusion.ToString() << "\n";
-  VLOG(3) << "tiling space: " << tiling_space->ToString();
   if (VLOG_IS_ON(4)) {
     XLA_VLOG_LINES(
         4, absl::StrCat("HLO module to reproduce:\n",
                         ExtractInstructionIntoNewModule(fusion)->ToString(
                             HloPrintOptions::ShortParsable())));
   }
-  ABSL_ASSIGN_OR_RETURN(
-      llvm::SmallVector<int64_t> tile_sizes,
-      GetTilingSpaceConcreteSizes(*tiling_space, block_level_parameters,
-                                  enable_same_shape_multi_output_fusion));
-  ABSL_RETURN_IF_ERROR(
-      tiling_space->AssignTileSizes(GetPaddedTileSizes(tile_sizes)));
-
-  ABSL_ASSIGN_OR_RETURN(
-      TiledHloComputation tiled_computation,
-      TiledHloComputation::Tile(*fusion_adaptor, std::move(tiling_space)));
+  ABSL_ASSIGN_OR_RETURN(TiledHloComputation tiled_computation,
+                   TileFusionFromBlockParameters(
+                       *fusion_adaptor, block_level_parameters,
+                       enable_same_shape_multi_output_fusion, &mlir_context));
+  VLOG(3) << "tiling space: " << tiled_computation.tiling_space().ToString();
   tiled_computation.Simplify();
   tiled_computation.SortInstructionsPostOrder();
   if (Decision constraints =

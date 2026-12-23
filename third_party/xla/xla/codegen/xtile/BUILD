@@ -52,8 +52,12 @@ cc_library(
         "//xla:status_macros",
         "//xla:util",
         "//xla/hlo/analysis/tiling:tile",
+        "//xla/hlo/analysis/tiling:tiled_hlo",
+        "//xla/hlo/analysis/tiling:tiling_util",
         "//xla/hlo/ir:hlo",
+        "//xla/hlo/utils:hlo_traversal",
         "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/base:nullability",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/status",
@@ -62,6 +66,7 @@ cc_library(
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/types:span",
         "@llvm-project//llvm:Support",
+        "@llvm-project//mlir:IR",
     ],
 )
 
@@ -77,6 +82,7 @@ xla_cc_test(
         "//xla/backends/gpu/core:backend_configs_proto_cc",
         "//xla/hlo/analysis:symbolic_map",
         "//xla/hlo/analysis/tiling:tile",
+        "//xla/hlo/analysis/tiling:tiled_hlo",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/testlib:hlo_hardware_independent_test_base",
         "//xla/hlo/testlib:verified_hlo_module",

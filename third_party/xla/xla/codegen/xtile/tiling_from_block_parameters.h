@@ -18,12 +18,16 @@ limitations under the License.
 
 #include <cstdint>
 
+#include "absl/base/nullability.h"
 #include "absl/status/statusor.h"
 #include "llvm/ADT/SmallVector.h"
+#include "mlir/IR/MLIRContext.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
+#include "xla/hlo/analysis/tiling/tiled_hlo.h"
 #include "xla/hlo/analysis/tiling/tiling_space.h"
 #include "xla/hlo/ir/hlo_computation.h"
+#include "xla/hlo/utils/hlo_traversal.h"
 
 namespace xla::xtile {
 
@@ -48,6 +52,15 @@ absl::StatusOr<llvm::SmallVector<int64_t>> GetTilingSpaceConcreteSizes(
 absl::StatusOr<llvm::SmallVector<int64_t>> GetTilingSpaceConcreteSizes(
     const ::xla::TilingSpace& tiling_space, const TilingConfig& tiling_config,
     const HloComputation& fusion_body);
+
+// Creates a tiling space for `fusion`, assigns tile sizes from
+// `block_level_parameters` padded to the next power of 2, and tiles `fusion`.
+// `mlir_context` must outlive the returned `TiledHloComputation`.
+absl::StatusOr<TiledHloComputation> TileFusionFromBlockParameters(
+    const HloFusionAdaptor& fusion,
+    const BlockLevelParameters& block_level_parameters,
+    bool enable_same_shape_multi_output_fusion,
+    mlir::MLIRContext* absl_nonnull mlir_context);
 
 }  // namespace xla::xtile
 

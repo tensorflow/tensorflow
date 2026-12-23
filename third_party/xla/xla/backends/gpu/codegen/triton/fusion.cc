@@ -30,7 +30,6 @@ limitations under the License.
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
-#include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
@@ -67,14 +66,13 @@ limitations under the License.
 #include "xla/future.h"
 #include "xla/hlo/analysis/tiling/scheduling.h"
 #include "xla/hlo/analysis/tiling/tiled_hlo.h"
-#include "xla/hlo/analysis/tiling/tiling_space.h"
-#include "xla/hlo/analysis/tiling/tiling_util.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/utils/hlo_traversal.h"
 #include "xla/service/buffer_assignment.h"
+#include "xla/status_macros.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/launch_dim.h"
 #include "xla/util.h"
@@ -412,25 +410,19 @@ namespace {
 absl::StatusOr<int64_t> GetNumPids(
     const HloFusionAnalysis& analysis,
     const BlockLevelParameters& block_level_parameters) {
-  mlir::MLIRContext mlir_context(mlir::MLIRContext::Threading::DISABLED);
-  ABSL_ASSIGN_OR_RETURN(std::unique_ptr<TilingSpace> tiling_space,
-                   TilingSpace::Create(analysis.fusion(), &mlir_context));
+  TF_RET_CHECK(analysis.fusion_root_count() > 0) << "Fusion has no roots.";
+  const HloModule* module = analysis.fusion_root(0).instruction().GetModule();
+  TF_RET_CHECK(module != nullptr) << "Fusion has no module.";
   const bool enable_same_shape_multi_output_fusion =
-      analysis.fusion_root(0)
-          .instruction()
-          .GetModule()
-          ->config()
+      module->config()
           .debug_options()
           .xla_gpu_experimental_enable_same_shape_multi_output_fusion();
-  ABSL_ASSIGN_OR_RETURN(llvm::SmallVector<int64_t> tile_sizes,
-                   xtile::GetTilingSpaceConcreteSizes(
-                       *tiling_space, block_level_parameters,
-                       enable_same_shape_multi_output_fusion));
-  ABSL_RETURN_IF_ERROR(
-      tiling_space->AssignTileSizes(GetPaddedTileSizes(tile_sizes)));
-  ABSL_ASSIGN_OR_RETURN(
-      TiledHloComputation tiled_computation,
-      TiledHloComputation::Tile(analysis.fusion(), std::move(tiling_space)));
+
+  mlir::MLIRContext mlir_context(mlir::MLIRContext::Threading::DISABLED);
+  ABSL_ASSIGN_OR_RETURN(TiledHloComputation tiled_computation,
+                   xtile::TileFusionFromBlockParameters(
+                       analysis.fusion(), block_level_parameters,
+                       enable_same_shape_multi_output_fusion, &mlir_context));
   tiled_computation.Simplify();
   ABSL_ASSIGN_OR_RETURN(
       Schedule schedule,

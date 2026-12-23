@@ -17,11 +17,13 @@ limitations under the License.
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "absl/algorithm/container.h"
+#include "absl/base/nullability.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
@@ -32,13 +34,17 @@ limitations under the License.
 #include "absl/types/span.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/SmallVector.h"
+#include "mlir/IR/MLIRContext.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
 #include "xla/codegen/xtile/tiling_config.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
+#include "xla/hlo/analysis/tiling/tiled_hlo.h"
 #include "xla/hlo/analysis/tiling/tiling_space.h"
+#include "xla/hlo/analysis/tiling/tiling_util.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
+#include "xla/hlo/utils/hlo_traversal.h"
 #include "xla/status_macros.h"
 #include "xla/util.h"
 
@@ -329,6 +335,22 @@ absl::StatusOr<llvm::SmallVector<int64_t>> GetTilingSpaceConcreteSizes(
     return Internal("Unsupported dimension type: %d", dim.type);
   }
   return tile_sizes;
+}
+
+absl::StatusOr<TiledHloComputation> TileFusionFromBlockParameters(
+    const HloFusionAdaptor& fusion,
+    const BlockLevelParameters& block_level_parameters,
+    bool enable_same_shape_multi_output_fusion,
+    mlir::MLIRContext* absl_nonnull mlir_context) {
+  ABSL_ASSIGN_OR_RETURN(std::unique_ptr<TilingSpace> tiling_space,
+                   TilingSpace::Create(fusion, mlir_context));
+  ABSL_ASSIGN_OR_RETURN(
+      llvm::SmallVector<int64_t> tile_sizes,
+      GetTilingSpaceConcreteSizes(*tiling_space, block_level_parameters,
+                                  enable_same_shape_multi_output_fusion));
+  ABSL_RETURN_IF_ERROR(
+      tiling_space->AssignTileSizes(GetPaddedTileSizes(tile_sizes)));
+  return TiledHloComputation::Tile(fusion, std::move(tiling_space));
 }
 
 }  // namespace xla::xtile

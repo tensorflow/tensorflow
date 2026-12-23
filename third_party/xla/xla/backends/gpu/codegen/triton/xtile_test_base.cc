@@ -15,7 +15,6 @@ limitations under the License.
 
 #include "xla/backends/gpu/codegen/triton/xtile_test_base.h"
 
-#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -27,7 +26,6 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
-#include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/raw_ostream.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/MLIRContext.h"
@@ -42,8 +40,6 @@ limitations under the License.
 #include "xla/codegen/xtile/codegen/fusion_emitter.h"
 #include "xla/codegen/xtile/tiling_from_block_parameters.h"
 #include "xla/hlo/analysis/tiling/tiled_hlo.h"
-#include "xla/hlo/analysis/tiling/tiling_space.h"
-#include "xla/hlo/analysis/tiling/tiling_util.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -59,7 +55,7 @@ limitations under the License.
 namespace xla::gpu {
 
 using ::xla::xtile::BlockLevelParameters;
-using ::xla::xtile::GetTilingSpaceConcreteSizes;
+using ::xla::xtile::TileFusionFromBlockParameters;
 
 absl::StatusOr<
     std::pair<mlir::OwningOpRef<mlir::ModuleOp>, std::unique_ptr<HloModule>>>
@@ -90,21 +86,15 @@ XTileTestBase::CreateXTileIrAndFileCheck(
   LoadMlirDialectsForTriton(*mlir_context());
   auto* fusion = Cast<HloFusionInstruction>(computation.FusionInstruction());
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
-  ABSL_ASSIGN_OR_RETURN(std::unique_ptr<TilingSpace> tiling_space,
-                   TilingSpace::Create(*fusion_adaptor, mlir_context()));
   ABSL_ASSIGN_OR_RETURN(
-      llvm::SmallVector<int64_t> concrete_sizes,
-      GetTilingSpaceConcreteSizes(
-          *tiling_space, block_level_parameters,
+      TiledHloComputation tiled_computation,
+      TileFusionFromBlockParameters(
+          *fusion_adaptor, block_level_parameters,
           computation.parent()
               ->config()
               .debug_options()
-              .xla_gpu_experimental_enable_same_shape_multi_output_fusion()));
-  ABSL_RETURN_IF_ERROR(
-      tiling_space->AssignTileSizes(GetPaddedTileSizes(concrete_sizes)));
-  ABSL_ASSIGN_OR_RETURN(
-      TiledHloComputation tiled_computation,
-      TiledHloComputation::Tile(*fusion_adaptor, std::move(tiling_space)));
+              .xla_gpu_experimental_enable_same_shape_multi_output_fusion(),
+          mlir_context()));
   tiled_computation.Simplify();
   tiled_computation.SortInstructionsPostOrder();
   if (Decision constraints = VerifyTritonConstraints(
