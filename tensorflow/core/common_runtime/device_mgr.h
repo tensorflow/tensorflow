@@ -152,17 +152,21 @@ class DynamicDeviceMgr : public DeviceMgr {
 
   mutable std::atomic<Device*> cpu_device_;  // memoize `HostCPU` result
 
+  friend class DynamicDeviceMgrTestPeer;
+
   class DeviceCircularBuffer {
    public:
-    DeviceCircularBuffer() : index_(0) {
-      devices_.resize(kStaleDeviceBufferSize);
-    }
+    DeviceCircularBuffer() : index_(0) {}
     void add(std::unique_ptr<Device> device) {
+      if (devices_.empty()) {
+        devices_.resize(kStaleDeviceBufferSize);
+      }
       devices_[index_] = std::move(device);
       index_ = (index_ + 1) % kStaleDeviceBufferSize;
     }
 
    private:
+    friend class DynamicDeviceMgrTestPeer;
     int index_;
     std::vector<std::unique_ptr<Device>> devices_;
   };

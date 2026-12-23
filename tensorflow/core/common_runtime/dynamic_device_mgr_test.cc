@@ -13,6 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include <cstddef>
 #include <memory>
 #include <vector>
 
@@ -22,11 +23,21 @@ limitations under the License.
 #include "tensorflow/core/framework/device_attributes.pb.h"
 #include "tensorflow/core/lib/core/status.h"
 #include "tensorflow/core/lib/strings/strcat.h"
+#include "tensorflow/core/platform/mutex.h"
 #include "tensorflow/core/platform/notification.h"
 #include "tensorflow/core/platform/status.h"
 #include "tensorflow/core/platform/test.h"
 
 namespace tensorflow {
+
+class DynamicDeviceMgrTestPeer {
+ public:
+  static size_t StaleDevicesSize(const DynamicDeviceMgr& dm) {
+    mutex_lock l(dm.devices_mu_);
+    return dm.stale_devices_.devices_.size();
+  }
+};
+
 namespace {
 
 // Return a fake device with the specified type and name.
@@ -242,6 +253,22 @@ TEST(DynamicDeviceMgrTest, HostCPU) {
   TF_CHECK_OK(dm->RemoveDevices(removed));
   EXPECT_EQ(dm->ListDevices().size(), 2);
   EXPECT_EQ(dm->HostCPU(), cpu0_ptr);
+}
+
+TEST(DynamicDeviceMgrTest, StaleDevicesBufferAllocatedLazily) {
+  std::unique_ptr<Device> d0(CreateDevice("CPU", "/device:CPU:0"));
+  std::unique_ptr<Device> d1(CreateDevice("CPU", "/device:CPU:1"));
+  Device* d1_ptr = d1.get();
+
+  std::vector<std::unique_ptr<Device>> devices;
+  devices.emplace_back(std::move(d0));
+  devices.emplace_back(std::move(d1));
+  DynamicDeviceMgr dm(std::move(devices));
+  EXPECT_EQ(DynamicDeviceMgrTestPeer::StaleDevicesSize(dm), 0);
+
+  TF_CHECK_OK(dm.RemoveDevices({d1_ptr}));
+  EXPECT_EQ(DynamicDeviceMgrTestPeer::StaleDevicesSize(dm),
+            kStaleDeviceBufferSize);
 }
 
 }  // namespace
