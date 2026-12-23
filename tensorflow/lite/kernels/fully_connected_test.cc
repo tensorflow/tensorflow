@@ -4723,5 +4723,222 @@ TEST_P(QuantizedFullyConnectedOpTest, RejectsInt64BiasWithoutInt16Input) {
       kTfLiteError);
 }
 
+class ConstHybridFullyConnectedOpModel : public SingleOpModel {
+ public:
+  ConstHybridFullyConnectedOpModel(const TensorData& input,
+                                   const TensorData& weights,
+                                   const std::vector<int8_t>& raw_weights,
+                                   const std::vector<float>& bias,
+                                   bool asymmetric_inputs,
+                                   bool const_weights = true) {
+    input_ = AddInput(input);
+    weights_ =
+        const_weights ? AddConstInput(weights, raw_weights) : AddInput(weights);
+    bias_ = AddConstInput({TensorType_FLOAT32, {static_cast<int>(bias.size())}},
+                          bias);
+    output_ = AddOutput({TensorType_FLOAT32});
+    SetBuiltinOp(BuiltinOperator_FULLY_CONNECTED,
+                 BuiltinOptions_FullyConnectedOptions,
+                 CreateFullyConnectedOptions(
+                     builder_, ActivationFunctionType_NONE,
+                     tflite::FullyConnectedOptionsWeightsFormat_DEFAULT,
+                     /*keep_num_dims=*/false, asymmetric_inputs)
+                     .Union());
+    resolver_ = std::make_unique<SingleOpResolver>(
+        BuiltinOperator_FULLY_CONNECTED,
+        ops::builtin::Register_FULLY_CONNECTED_GENERIC_OPT());
+    BuildInterpreter({GetShape(input_), GetShape(weights_), GetShape(bias_)},
+                     /*num_threads=*/1, /*allow_fp32_relax_to_fp16=*/false,
+                     /*apply_delegate=*/false);
+    if (!const_weights) {
+      PopulateTensor(weights_, raw_weights);
+    }
+  }
+
+  TfLiteStatus ResizeInputAndAllocate(const std::vector<int>& dims) {
+    TfLiteStatus status = interpreter_->ResizeInputTensor(input_, dims);
+    if (status != kTfLiteOk) {
+      return status;
+    }
+    return interpreter_->AllocateTensors();
+  }
+  TfLiteStatus ReleaseNonPersistentAndReallocate() {
+    TfLiteStatus status = interpreter_->ReleaseNonPersistentMemory();
+    if (status != kTfLiteOk) {
+      return status;
+    }
+    return interpreter_->AllocateTensors();
+  }
+  TfLiteStatus SwapConstWeightsBuffer(const std::vector<int>& dims, float scale,
+                                      const std::vector<int8_t>& raw_weights) {
+    TfLiteStatus status = interpreter_->SetTensorParametersReadOnly(
+        weights_, kTfLiteInt8, "weights", dims,
+        TfLiteQuantizationParams{scale, /*zero_point=*/0},
+        reinterpret_cast<const char*>(raw_weights.data()), raw_weights.size());
+    if (status != kTfLiteOk) {
+      return status;
+    }
+    return interpreter_->AllocateTensors();
+  }
+  const TfLiteIntArray* TemporariesArray() const {
+    return interpreter_->node_and_registration(0)->first.temporaries;
+  }
+  size_t RowSumsTempBytes() const {
+    const TfLiteIntArray* temps = TemporariesArray();
+    return interpreter_->tensor(temps->data[4])->bytes;
+  }
+  void SetInput(const std::vector<float>& f) { PopulateTensor(input_, f); }
+  void SetWeights(const std::vector<int8_t>& w) { PopulateTensor(weights_, w); }
+  std::vector<float> GetOutput() { return ExtractVector<float>(output_); }
+
+ private:
+  int input_;
+  int weights_;
+  int bias_;
+  int output_;
+};
+
+TEST(HybridFullyConnectedRowSumsCacheTest,
+     ConstantFilterPreservesOutputAcrossRePrepare) {
+  // Asymmetric float inputs (all positive -> nonzero input zero-point) depend
+  // directly on filter row sums.
+  const TensorData weights{TensorType_INT8, {3, 4},
+                           /*min=*/0,       /*max=*/0,
+                           /*scale=*/0.5f,  /*zero_point=*/0};
+  const std::vector<int8_t> raw_weights = {
+      2,   -4, 6,  8,  // row sum = 12
+      -10, 4,  -2, 6,  // row sum = -2
+      3,   5,  7,  9,  // row sum = 24
+  };
+  const std::vector<int8_t> swapped_weights = {
+      -6, -2, -4, -8,  // row sum = -20
+      10, 8,  6,  4,   // row sum = 28
+      -1, -3, -5, -7,  // row sum = -16
+  };
+  const std::vector<float> bias = {0.25f, -0.5f, 1.0f};
+  const std::vector<float> input_b1 = {1.0f, 2.0f, 3.0f, 4.0f};
+  const std::vector<float> input_b2 = {
+      1.0f, 2.0f, 3.0f, 4.0f,  // batch 0
+      2.0f, 3.0f, 4.0f, 5.0f,  // batch 1
+  };
+
+  // Fresh reference outputs for batch=1, batch=2, and swapped constant weights.
+  ConstHybridFullyConnectedOpModel ref_b1({TensorType_FLOAT32, {1, 4}}, weights,
+                                          raw_weights, bias,
+                                          /*asymmetric_inputs=*/true);
+  ref_b1.SetInput(input_b1);
+  ASSERT_EQ(ref_b1.Invoke(), kTfLiteOk);
+  const std::vector<float> expected_b1 = ref_b1.GetOutput();
+
+  ConstHybridFullyConnectedOpModel ref_b2({TensorType_FLOAT32, {2, 4}}, weights,
+                                          raw_weights, bias,
+                                          /*asymmetric_inputs=*/true);
+  ref_b2.SetInput(input_b2);
+  ASSERT_EQ(ref_b2.Invoke(), kTfLiteOk);
+  const std::vector<float> expected_b2 = ref_b2.GetOutput();
+
+  ConstHybridFullyConnectedOpModel ref_swapped({TensorType_FLOAT32, {2, 4}},
+                                               weights, swapped_weights, bias,
+                                               /*asymmetric_inputs=*/true);
+  ref_swapped.SetInput(input_b2);
+  ASSERT_EQ(ref_swapped.Invoke(), kTfLiteOk);
+  const std::vector<float> expected_swapped = ref_swapped.GetOutput();
+
+  // Start with an all-zero invoke (early return before computing row sums),
+  // then re-prepare across batch shapes, same-shape reallocation, and a swapped
+  // constant filter buffer.
+  ConstHybridFullyConnectedOpModel m({TensorType_FLOAT32, {1, 4}}, weights,
+                                     raw_weights, bias,
+                                     /*asymmetric_inputs=*/true);
+  EXPECT_EQ(m.RowSumsTempBytes(), 0);
+  const TfLiteIntArray* const initial_temporaries = m.TemporariesArray();
+
+  m.SetInput({0.0f, 0.0f, 0.0f, 0.0f});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutput(), ElementsAreArray(ArrayFloatNear(bias, 1e-6f)));
+
+  ASSERT_EQ(m.ResizeInputAndAllocate({2, 4}), kTfLiteOk);
+  EXPECT_EQ(m.TemporariesArray(), initial_temporaries);
+  EXPECT_EQ(m.RowSumsTempBytes(), 0);
+  m.SetInput(input_b2);
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutput(),
+              ElementsAreArray(ArrayFloatNear(expected_b2, 1e-6f)));
+
+  ASSERT_EQ(m.ResizeInputAndAllocate({1, 4}), kTfLiteOk);
+  EXPECT_EQ(m.TemporariesArray(), initial_temporaries);
+  m.SetInput(input_b1);
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutput(),
+              ElementsAreArray(ArrayFloatNear(expected_b1, 1e-6f)));
+
+  // Re-prepare with unchanged input dimensions to cover skip-resize path.
+  ASSERT_EQ(m.ReleaseNonPersistentAndReallocate(), kTfLiteOk);
+  EXPECT_EQ(m.TemporariesArray(), initial_temporaries);
+  m.SetInput(input_b1);
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutput(),
+              ElementsAreArray(ArrayFloatNear(expected_b1, 1e-6f)));
+
+  ASSERT_EQ(m.ResizeInputAndAllocate({2, 4}), kTfLiteOk);
+  m.SetInput(input_b2);
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutput(),
+              ElementsAreArray(ArrayFloatNear(expected_b2, 1e-6f)));
+
+  // Swapping the constant filter buffer pointer invalidates cached row sums.
+  ASSERT_EQ(m.SwapConstWeightsBuffer({3, 4}, /*scale=*/0.5f, swapped_weights),
+            kTfLiteOk);
+  m.SetInput(input_b2);
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutput(),
+              ElementsAreArray(ArrayFloatNear(expected_swapped, 1e-6f)));
+}
+
+TEST(HybridFullyConnectedRowSumsCacheTest,
+     NonConstantFilterRecomputesRowSumsAfterRePrepare) {
+  const TensorData weights{TensorType_INT8, {2, 4},
+                           /*min=*/0,       /*max=*/0,
+                           /*scale=*/0.5f,  /*zero_point=*/0};
+  const std::vector<int8_t> weights_v1 = {
+      4,  4,  4,  4,   // row sum = 16
+      -4, -4, -4, -4,  // row sum = -16
+  };
+  const std::vector<int8_t> weights_v2 = {
+      -4, -4, -4, -4,  // row sum = -16
+      8,  8,  8,  8,   // row sum = 32
+  };
+  const std::vector<float> bias = {0.0f, 0.0f};
+  const std::vector<float> input_b1 = {1.0f, 2.0f, 3.0f, 4.0f};
+  const std::vector<float> input_b2 = {
+      1.0f, 2.0f, 3.0f, 4.0f,  // batch 0
+      2.0f, 3.0f, 4.0f, 5.0f,  // batch 1
+  };
+
+  ConstHybridFullyConnectedOpModel ref_v2({TensorType_FLOAT32, {2, 4}}, weights,
+                                          weights_v2, bias,
+                                          /*asymmetric_inputs=*/true);
+  ref_v2.SetInput(input_b2);
+  ASSERT_EQ(ref_v2.Invoke(), kTfLiteOk);
+  const std::vector<float> expected_v2 = ref_v2.GetOutput();
+
+  ConstHybridFullyConnectedOpModel m({TensorType_FLOAT32, {1, 4}}, weights,
+                                     weights_v1, bias,
+                                     /*asymmetric_inputs=*/true,
+                                     /*const_weights=*/false);
+  EXPECT_EQ(m.RowSumsTempBytes(), 2 * sizeof(int32_t));
+  m.SetInput(input_b1);
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+
+  // Change input dims so AllocateTensors re-runs Prepare, and update
+  // non-constant weights.
+  ASSERT_EQ(m.ResizeInputAndAllocate({2, 4}), kTfLiteOk);
+  m.SetWeights(weights_v2);
+  m.SetInput(input_b2);
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutput(),
+              ElementsAreArray(ArrayFloatNear(expected_v2, 1e-6f)));
+}
+
 }  // namespace
 }  // namespace tflite
