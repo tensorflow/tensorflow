@@ -313,6 +313,107 @@ func.func @signed_clamp_of_unsimplifiable_floordiv(%arg0: index, %arg1: index) -
 
 // -----
 
+// Shared subexpressions across multiple indexing results are emitted once.
+func.func @shared_subexpr_across_results(%arg0: index, %arg1: index) -> (index, index) {
+  %0:2 = xla.apply_indexing
+    #xla.indexing_map<
+      "(d0, d1) -> ((d0 * 7 + d1) floordiv 5, (d0 * 7 + d1) mod 5),"
+      "domain: d0 in [0, 15], d1 in [0, 6]">(%arg0, %arg1)
+  return %0#0, %0#1 : index, index
+}
+// CHECK-LABEL: @shared_subexpr_across_results
+// CHECK:       %[[MUL:.*]] = arith.muli
+// CHECK-NOT:   arith.muli
+// CHECK:       %[[SUM:.*]] = arith.addi
+// CHECK-NOT:   arith.addi
+// CHECK:       %[[DIV:.*]] = arith.divui %[[SUM]]
+// CHECK:       %[[REM:.*]] = arith.remui %[[SUM]]
+// CHECK:       return %[[DIV]], %[[REM]]
+
+// -----
+
+// Shared interior additive prefix is emitted once when lowered after a shorter
+// user and reused inside the enclosing sum instead of flattened away.
+func.func @shared_add_prefix_after_user(
+    %arg0: index, %arg1: index, %arg2: index) -> (index, index) {
+  %0:2 = xla.apply_indexing
+    #xla.indexing_map<
+      "(d0, d1, d2) -> ((d0 + d1) floordiv 5, d0 + d1 + d2),"
+      "domain: d0 in [0, 15], d1 in [0, 15], d2 in [0, 15]">(%arg0, %arg1, %arg2)
+  return %0#0, %0#1 : index, index
+}
+// CHECK-LABEL: @shared_add_prefix_after_user(
+// CHECK-SAME:    %[[ARG0:.*]]: index, %[[ARG1:.*]]: index, %[[ARG2:.*]]: index)
+// CHECK-DAG:   %[[C5:.*]] = arith.constant 5 : index
+// CHECK:       %[[PREFIX:.*]] = arith.addi %[[ARG0]], %[[ARG1]]
+// CHECK-NEXT:  %[[DIV:.*]] = arith.divui %[[PREFIX]], %[[C5]]
+// CHECK-NEXT:  %[[TOTAL:.*]] = arith.addi %[[PREFIX]], %[[ARG2]]
+// CHECK-NEXT:  return %[[DIV]], %[[TOTAL]]
+
+// -----
+
+// Shared interior additive and multiplicative prefixes are also emitted once
+// when the longer chain is lowered before the second user (via precomputed
+// DAG-wide use counts).
+func.func @shared_add_prefix_before_user(
+    %arg0: index, %arg1: index, %arg2: index) -> (index, index) {
+  %0:2 = xla.apply_indexing
+    #xla.indexing_map<
+      "(d0, d1, d2) -> (d0 + d1 + d2, (d0 + d1) floordiv 5),"
+      "domain: d0 in [0, 15], d1 in [0, 15], d2 in [0, 15]">(%arg0, %arg1, %arg2)
+  return %0#0, %0#1 : index, index
+}
+// CHECK-LABEL: @shared_add_prefix_before_user(
+// CHECK-SAME:    %[[ARG0:.*]]: index, %[[ARG1:.*]]: index, %[[ARG2:.*]]: index)
+// CHECK-DAG:   %[[C5:.*]] = arith.constant 5 : index
+// CHECK:       %[[PREFIX:.*]] = arith.addi %[[ARG0]], %[[ARG1]]
+// CHECK-NEXT:  %[[TOTAL:.*]] = arith.addi %[[PREFIX]], %[[ARG2]]
+// CHECK-NEXT:  %[[DIV:.*]] = arith.divui %[[PREFIX]], %[[C5]]
+// CHECK-NEXT:  return %[[TOTAL]], %[[DIV]]
+
+// -----
+
+func.func @shared_mul_prefix_before_user(
+    %arg0: index, %arg1: index, %arg2: index) -> (index, index) {
+  %0:2 = xla.apply_indexing
+    #xla.indexing_map<
+      "(d0, d1, d2) -> (d0 * d1 * d2, (d0 * d1) mod 5),"
+      "domain: d0 in [0, 15], d1 in [0, 15], d2 in [0, 15]">(%arg0, %arg1, %arg2)
+  return %0#0, %0#1 : index, index
+}
+// CHECK-LABEL: @shared_mul_prefix_before_user(
+// CHECK-SAME:    %[[ARG0:.*]]: index, %[[ARG1:.*]]: index, %[[ARG2:.*]]: index)
+// CHECK-DAG:   %[[C5:.*]] = arith.constant 5 : index
+// CHECK:       %[[PREFIX:.*]] = arith.muli %[[ARG0]], %[[ARG1]]
+// CHECK-NEXT:  %[[TOTAL:.*]] = arith.muli %[[PREFIX]], %[[ARG2]]
+// CHECK-NEXT:  %[[REM:.*]] = arith.remui %[[PREFIX]], %[[C5]]
+// CHECK-NEXT:  return %[[TOTAL]], %[[REM]]
+
+// -----
+
+// Shared additive prefix within a single affine.apply result is also reused.
+func.func @shared_add_prefix_in_affine_apply(
+    %arg0: index {xla.range = [0 : index, 15 : index]},
+    %arg1: index {xla.range = [0 : index, 15 : index]},
+    %arg2: index {xla.range = [0 : index, 15 : index]}) -> index {
+  %0 = affine.apply
+    affine_map<(d0, d1, d2) -> ((d0 + d1 + d2) mod 7 + (d0 + d1) floordiv 5)>(
+      %arg0, %arg1, %arg2)
+  return %0 : index
+}
+// CHECK-LABEL: @shared_add_prefix_in_affine_apply(
+// CHECK-SAME:    %[[ARG0:[^:]+]]: index {{.*}}, %[[ARG1:[^:]+]]: index {{.*}}, %[[ARG2:[^:]+]]: index
+// CHECK-DAG:   %[[C5:.*]] = arith.constant 5 : index
+// CHECK-DAG:   %[[C7:.*]] = arith.constant 7 : index
+// CHECK:       %[[PREFIX:.*]] = arith.addi %[[ARG0]], %[[ARG1]]
+// CHECK-NEXT:  %[[TOTAL:.*]] = arith.addi %[[PREFIX]], %[[ARG2]]
+// CHECK-NEXT:  %[[REM:.*]] = arith.remui %[[TOTAL]], %[[C7]]
+// CHECK-NEXT:  %[[DIV:.*]] = arith.divui %[[PREFIX]], %[[C5]]
+// CHECK-NEXT:  %[[OUT:.*]] = arith.addi %[[REM]], %[[DIV]]
+// CHECK-NEXT:  return %[[OUT]]
+
+// -----
+
 func.func @unsafe_div(%arg0: index) -> index {
   %0 = xla.apply_indexing
     #xla.indexing_map<
