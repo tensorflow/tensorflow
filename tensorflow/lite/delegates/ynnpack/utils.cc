@@ -114,6 +114,10 @@ ynn_unary_operator GetYnnUnaryOperator(int builtin_code) {
       return ynn_unary_abs;
     case kTfLiteBuiltinCeil:
       return ynn_unary_ceil;
+    // Note: The LiteRT/TFLite converter currently lowers stablehlo.cbrt to
+    // tfl.pow(x, 1/3) rather than emitting STABLEHLO_CBRT directly.
+    case kTfLiteBuiltinStablehloCbrt:
+      return ynn_unary_cube_root;
     case kTfLiteBuiltinCos:
     case kTfLiteBuiltinStablehloCosine:
       return ynn_unary_cosine;
@@ -226,6 +230,7 @@ bool IsStablehloOp(int builtin_code) {
     case kTfLiteBuiltinStablehloMultiply:
     case kTfLiteBuiltinStablehloMaximum:
     case kTfLiteBuiltinStablehloAbs:
+    case kTfLiteBuiltinStablehloCbrt:
     case kTfLiteBuiltinStablehloCosine:
     case kTfLiteBuiltinStablehloExponential:
     case kTfLiteBuiltinStablehloFloor:

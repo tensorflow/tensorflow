@@ -3344,6 +3344,10 @@ class Subgraph {
       case kTfLiteBuiltinSin:
       case kTfLiteBuiltinSqrt:
       case kTfLiteBuiltinSquare:
+      // Note: The LiteRT/TFLite converter currently lowers stablehlo.cbrt to
+      // tfl.pow(x, 1/3) (tflite_legalize_hlo_patterns.td) rather than emitting
+      // STABLEHLO_CBRT directly; delegate it here for direct/future models.
+      case kTfLiteBuiltinStablehloCbrt:
       case kTfLiteBuiltinTanh:
         return VisitUnaryNode(subgraph, delegate, logging_context, node_index,
                               node, (BuiltinOperator)registration->builtin_code,
@@ -4820,6 +4824,7 @@ class Subgraph {
       case BuiltinOperator_SIN:
       case BuiltinOperator_SQRT:
       case BuiltinOperator_SQUARE:
+      case BuiltinOperator_STABLEHLO_CBRT:
         TF_LITE_ENSURE_STATUS(CheckTensorFloatType(
             logging_context, input_tensor, input_id, node_index));
         TF_LITE_ENSURE_STATUS(CheckTensorFloatType(
@@ -5053,6 +5058,9 @@ class Subgraph {
           break;
         case BuiltinOperator_SQUARE:
           unary_op_type = xnn_unary_square;
+          break;
+        case BuiltinOperator_STABLEHLO_CBRT:
+          unary_op_type = xnn_unary_cube_root;
           break;
         case BuiltinOperator_TANH:
           unary_op_type = xnn_unary_tanh;

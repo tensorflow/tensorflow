@@ -152,8 +152,8 @@ BuiltinOperator all_unary_ops[] = {
     BuiltinOperator_RELU6,      BuiltinOperator_RELU_N1_TO_1,
     BuiltinOperator_ROUND,      BuiltinOperator_RSQRT,
     BuiltinOperator_SIN,        BuiltinOperator_SQRT,
-    BuiltinOperator_SQUARE,     BuiltinOperator_TANH,
-    BuiltinOperator_LOGISTIC,
+    BuiltinOperator_SQUARE,     BuiltinOperator_STABLEHLO_CBRT,
+    BuiltinOperator_TANH,       BuiltinOperator_LOGISTIC,
 };
 
 INSTANTIATE_TEST_SUITE_P(
