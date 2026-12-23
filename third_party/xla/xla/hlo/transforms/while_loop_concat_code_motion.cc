@@ -1005,7 +1005,7 @@ absl::StatusOr<bool> RunOnLoop(HloInstruction* loop,
   // used by anything else.  In theory, we could handle this case more
   // cleanly, but that'd require restructuring the pass, and there's no need
   // to do it right now, so just add a bail-out to be conservative.
-  if (body->caller_instructions().size() > 1) {
+  if (body->caller_instruction_count() > 1) {
     return false;
   }
   auto param = body->parameter_instruction(0);

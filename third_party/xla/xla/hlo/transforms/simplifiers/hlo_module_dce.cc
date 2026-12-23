@@ -64,8 +64,8 @@ absl::StatusOr<bool> RunWhileDCE(
 
       // TODO(b/260601110) : Bail if any of the computations the while_op uses
       // are used by something else.
-      if (while_body_comp->caller_instructions().size() > 1 ||
-          xla_while->while_condition()->caller_instructions().size() > 1) {
+      if (while_body_comp->caller_instruction_count() > 1 ||
+          xla_while->while_condition()->caller_instruction_count() > 1) {
         VLOG(1) << "WhileDCE SKIP while: " << xla_while->ToString()
                 << " because while computations are shared.";
         continue;

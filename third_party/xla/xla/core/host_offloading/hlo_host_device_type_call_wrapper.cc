@@ -537,7 +537,7 @@ absl::StatusOr<bool> RemoveDevicePlacementAnnotationsFromHostComputations(
 // sibling callers.
 HloComputation* CloneCalledComputationIfShared(HloCallInstruction* call) {
   HloComputation* called_computation = call->called_computation();
-  if (called_computation->caller_instructions().size() > 1) {
+  if (called_computation->caller_instruction_count() > 1) {
     called_computation =
         hlo_computation_utils::CloneComputation(called_computation);
     call->set_to_apply(called_computation);

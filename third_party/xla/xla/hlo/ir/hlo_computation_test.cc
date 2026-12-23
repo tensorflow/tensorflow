@@ -1091,9 +1091,93 @@ ENTRY main {
 
   EXPECT_THAT(callee->caller_instructions(),
               ::testing::ElementsAre(detached_call, in_module_call));
+  EXPECT_EQ(callee->caller_instruction_count(), 2);
   // Clear detached_comp before module teardown so RemoveCallee runs while
   // callee is still alive.
   detached_comp.reset();
+  EXPECT_EQ(callee->caller_instruction_count(), 1);
+  EXPECT_THAT(callee->caller_instructions(),
+              ::testing::ElementsAre(in_module_call));
+}
+
+TEST_F(HLOComputationTest, CallerInstructionCount) {
+  constexpr absl::string_view kHlo = R"(
+HloModule test
+
+callee {
+  ROOT p = f32[] parameter(0)
+}
+
+other {
+  ROOT p = f32[] parameter(0)
+}
+
+helper {
+  p = f32[] parameter(0)
+  c0 = f32[] call(p), to_apply=callee
+  ROOT out = f32[] add(c0, p)
+}
+
+ENTRY main {
+  p = f32[] parameter(0)
+  p1 = pred[] parameter(1)
+  c1 = f32[] call(p), to_apply=callee
+  h = f32[] call(p), to_apply=helper
+  cond = f32[] conditional(p1, p, p), true_computation=callee,
+      false_computation=callee
+  sum0 = f32[] add(c1, h)
+  ROOT out = f32[] add(sum0, cond)
+})";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  HloComputation* callee = module->GetComputationWithName("callee");
+  HloComputation* other = module->GetComputationWithName("other");
+  HloComputation* helper = module->GetComputationWithName("helper");
+  HloComputation* main = module->entry_computation();
+  HloInstruction* p = main->parameter_instruction(0);
+  HloInstruction* c0 = helper->GetInstructionWithName("c0");
+  HloInstruction* c1 = main->GetInstructionWithName("c1");
+  HloInstruction* h = main->GetInstructionWithName("h");
+  HloInstruction* cond = main->GetInstructionWithName("cond");
+
+  // Entry computation has no callers.
+  EXPECT_EQ(main->caller_instruction_count(), 0);
+
+  // Single inline caller.
+  EXPECT_EQ(helper->caller_instruction_count(), 1);
+
+  // Multiple callers, including `cond` referencing `callee` in both branches.
+  EXPECT_EQ(callee->caller_instruction_count(), 3);
+
+  // Removing one of `cond`'s two references keeps `cond` as a live caller.
+  cond->set_branch_computation(1, other);
+  EXPECT_EQ(callee->caller_instruction_count(), 3);
+  EXPECT_EQ(other->caller_instruction_count(), 1);
+
+  // Removing callers from the map representation erases zero-count entries.
+  ASSERT_OK(c0->ReplaceAllUsesWith(helper->parameter_instruction(0)));
+  ASSERT_OK(helper->RemoveInstruction(c0));
+  EXPECT_EQ(callee->caller_instruction_count(), 2);
+
+  ASSERT_OK(c1->ReplaceAllUsesWith(p));
+  ASSERT_OK(main->RemoveInstruction(c1));
+  EXPECT_EQ(callee->caller_instruction_count(), 1);
+
+  ASSERT_OK(cond->ReplaceAllUsesWith(p));
+  ASSERT_OK(main->RemoveInstruction(cond));
+  EXPECT_EQ(callee->caller_instruction_count(), 0);
+  EXPECT_TRUE(callee->caller_instructions().empty());
+
+  // Re-adding a caller after draining the callers map works cleanly.
+  HloInstruction* c2 =
+      main->AddInstruction(HloInstruction::CreateCall(p->shape(), {p}, callee));
+  EXPECT_EQ(callee->caller_instruction_count(), 1);
+  EXPECT_THAT(callee->caller_instructions(), ::testing::ElementsAre(c2));
+
+  // Removing the sole inline caller drops the count to 0.
+  ASSERT_OK(h->ReplaceAllUsesWith(p));
+  ASSERT_OK(main->RemoveInstruction(h));
+  EXPECT_EQ(helper->caller_instruction_count(), 0);
 }
 
 std::unique_ptr<HloComputation> MakeAddChainComputation(

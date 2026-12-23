@@ -962,6 +962,10 @@ class HloComputation {
   absl::InlinedVector<HloInstruction*, 1> caller_instructions(
       std::optional<HloOpcode> caller_opcode = std::nullopt) const;
 
+  // Returns the number of distinct instructions that call this computation in
+  // O(1) time.
+  int64_t caller_instruction_count() const;
+
   // Returns the only caller with the given opcode, if there is exactly one.
   std::optional<HloInstruction*> GetUniqueCaller(HloOpcode opcode) const;
 

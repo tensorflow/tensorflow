@@ -263,7 +263,7 @@ absl::Status HloDimensionInfoPropagation::HandleGetTupleElement(
 absl::Status HloDimensionInfoPropagation::HandleCall(HloInstruction* call) {
   RETURN_IF_ALREADY_PROPAGATED(call);
   HloComputation* computation = call->called_computations()[0];
-  if (computation->caller_instructions().size() > 1) {
+  if (computation->caller_instruction_count() > 1) {
     return absl::UnimplementedError(
         "Call with multiple callers is not supported.");
   }

@@ -627,7 +627,7 @@ bool HloReplicationAnalysis::ComputeHloReplicationOnCallOrFusion(
   // If the called computation has several call sites, conservatively mark
   // everything inside as not-replicated, since we can't reason about
   // context sensitivity.
-  if (called->caller_instructions().size() > 1) {
+  if (called->caller_instruction_count() > 1) {
     changed |= ComputeHloReplicationOnComputation(
         called,
         /*mark_everything_not_replicated=*/true);

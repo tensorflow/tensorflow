@@ -51,7 +51,7 @@ absl::StatusOr<bool> CanonicalizeNonTupleConditional(
     // and it'll only get applied once.
     if (!branch->parameter_instruction(0)->shape().IsTuple() ||
         !branch->root_instruction()->shape().IsTuple()) {
-      if (branch->caller_instructions().size() > 1) {
+      if (branch->caller_instruction_count() > 1) {
         bool copy_needed = false;
         for (HloInstruction* caller : branch->caller_instructions()) {
           if (ABSL_PREDICT_FALSE(caller->opcode() != HloOpcode::kConditional)) {

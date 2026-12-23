@@ -89,7 +89,7 @@ namespace {
 // To avoid allocating a heap hash map for the common case where a computation
 // has at most one caller instruction, `callers_` stores either a direct
 // `HloInstruction*` (tagged with `kHloInstruction`) or a heap-allocated
-// `absl::flat_hash_map<const HloInstruction*, int>*` (tagged with
+// `absl::flat_hash_map<HloInstruction*, int>*` (tagged with
 // `kCallerCountHashMap`) in the pointer bits, using the lowest bit as tag.
 enum class CallersType : uint8_t {
   kHloInstruction = 0,
@@ -382,7 +382,7 @@ void HloComputation::AddCallee(HloInstruction* caller, HloComputation* callee) {
     ++(*map)[caller];
   } else if (HloInstruction* current_caller = callee->GetInlineCaller()) {
     // Convert the single instruction to a map.
-    auto* map = new absl::flat_hash_map<const HloInstruction*, int>();
+    auto* map = new absl::flat_hash_map<HloInstruction*, int>();
     (*map)[current_caller] = 1;
     ++(*map)[caller];
     callee->callers_ = reinterpret_cast<uintptr_t>(map) |
@@ -415,7 +415,11 @@ void HloComputation::RemoveCallee(HloInstruction* caller,
     CHECK(it != map->end())
         << "Attempted to remove a caller " << caller->name()
         << " that did not call the computation " << name() << ".";
+    CHECK_GT(it->second, 0);
     --it->second;
+    if (it->second == 0) {
+      map->erase(it);
+    }
     // We don't convert back to the inline representation, since this case
     // should be rare.
   }
@@ -2598,7 +2602,8 @@ bool HloComputation::HasCallerWithOpcode(
   if (const absl::flat_hash_map<HloInstruction*, int>* map = GetCallersMap()) {
     // NOLINTNEXTLINE(*-custom-deterministic-iteration-order)
     for (const auto [instr, count] : *map) {
-      if (count > 0 && absl::c_linear_search(opcodes, instr->opcode())) {
+      CHECK_GT(count, 0);
+      if (absl::c_linear_search(opcodes, instr->opcode())) {
         return true;
       }
     }
@@ -2636,11 +2641,12 @@ absl::InlinedVector<HloInstruction*, 1> HloComputation::caller_instructions(
     std::optional<HloOpcode> caller_opcode) const {
   if (const absl::flat_hash_map<HloInstruction*, int>* map = GetCallersMap()) {
     absl::InlinedVector<HloInstruction*, 1> result;
+    if (!caller_opcode.has_value()) {
+      result.reserve(map->size());
+    }
     // NOLINTNEXTLINE(*-custom-deterministic-iteration-order)
     for (const auto [instr, count] : *map) {
-      if (count == 0) {
-        continue;
-      }
+      CHECK_GT(count, 0);
       if (!caller_opcode.has_value() || instr->opcode() == *caller_opcode) {
         result.push_back(instr);
       }
@@ -2662,6 +2668,16 @@ absl::InlinedVector<HloInstruction*, 1> HloComputation::caller_instructions(
   }
 
   return {};
+}
+
+int64_t HloComputation::caller_instruction_count() const {
+  if (const absl::flat_hash_map<HloInstruction*, int>* map = GetCallersMap()) {
+    return map->size();
+  }
+  if (GetInlineCaller()) {
+    return 1;
+  }
+  return 0;
 }
 
 std::optional<HloInstruction*> HloComputation::GetUniqueCaller(

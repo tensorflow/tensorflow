@@ -304,7 +304,7 @@ absl::StatusOr<HbmUsageEstimate> EstimateHbmUsage(
           module.MakeComputationPostOrder();
       for (auto it = post_order.rbegin(); it != post_order.rend(); ++it) {
         const HloComputation* comp = *it;
-        if (comp == entry || comp->caller_instructions().empty()) {
+        if (comp == entry || comp->caller_instruction_count() == 0) {
           continue;
         }
         const bool all_callers_tracked = absl::c_all_of(

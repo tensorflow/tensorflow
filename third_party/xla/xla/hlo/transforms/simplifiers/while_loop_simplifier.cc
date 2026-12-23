@@ -1801,8 +1801,8 @@ absl::StatusOr<bool> WhileLoopSimplifier::RunImpl(
     // used by something else.  In theory, we could handle this case more
     // cleanly, but that'd require restructuring the pass, and there's no need
     // to do it right now, so just add a bail-out to be conservative.
-    if (while_op->while_body()->caller_instructions().size() > 1 ||
-        while_op->while_condition()->caller_instructions().size() > 1 ||
+    if (while_op->while_body()->caller_instruction_count() > 1 ||
+        while_op->while_condition()->caller_instruction_count() > 1 ||
         frontend::HasDisableWhileLoopDceAttr(while_op)) {
       continue;
     }

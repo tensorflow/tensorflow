@@ -238,7 +238,7 @@ absl::StatusOr<bool> UnifyAccumulatorWithInput(
       continue;
     }
     // TODO(b/260601110): Properly handle non-flat graphs.
-    if (while_instr->while_body()->caller_instructions().size() > 1) {
+    if (while_instr->while_body()->caller_instruction_count() > 1) {
       continue;
     }
     auto acc_input_pairs =

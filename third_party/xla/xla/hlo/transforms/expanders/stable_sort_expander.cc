@@ -159,7 +159,7 @@ absl::StatusOr<HloInstruction*> StableSortExpander::ExpandInstruction(
     iota_index = sort->operand_count();
   } else {
     HloComputation* compare = sort->to_apply();
-    if (compare->caller_instructions().size() > 1) {
+    if (compare->caller_instruction_count() > 1) {
       compare = sort->GetModule()->AddEmbeddedComputation(compare->Clone());
       sort->set_to_apply(compare);
     }
