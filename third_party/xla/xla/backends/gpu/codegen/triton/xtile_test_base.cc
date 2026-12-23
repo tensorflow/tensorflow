@@ -128,7 +128,8 @@ XTileTestBase::CreateXTileIrAndFileCheck(
       xtile_dialect_module,
       xtile::EmitXTileModule("xtile_dialect_fn", *fusion, tiled_computation,
                              *mlir_context(), collective_spec,
-                             /*gpu_cc=*/std::nullopt, /*num_tiles_per_pid=*/1));
+                             /*gpu_cc=*/std::nullopt, /*num_tiles_per_pid=*/1,
+                             /*is_cpu=*/false, /*num_pids=*/nullptr));
   std::string out;
   llvm::raw_string_ostream os(out);
   xtile_dialect_module->print(os);

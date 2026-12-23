@@ -13,6 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <utility>
@@ -900,6 +901,49 @@ ENTRY entry {
       absl_testing::StatusIs(
           absl::StatusCode::kResourceExhausted,
           ::testing::HasSubstr("Shared memory size limit exceeded")));
+}
+
+TEST_F(TritonEmitterDevicelessTest, CreateTritonModuleReturnsScheduleNumPids) {
+  constexpr absl::string_view kHloText = R"(
+triton_computation {
+  param_0 = bf16[100] parameter(0)
+  ROOT abs = bf16[100] abs(param_0)
+}
+
+ENTRY entry_computation {
+  param_0 = bf16[100] parameter(0)
+  ROOT fusion = bf16[100] fusion(param_0), kind=kCustom,
+    calls=triton_computation,
+    backend_config={"fusion_backend_config":{
+      "kind":"__triton",
+      "block_level_fusion_config":{"output_tiles":[{"sizes":["3"]}],
+                                   "num_warps":"4",
+                                   "num_ctas":"1",
+                                   "num_stages":"1",
+                                   "num_tiles_per_pid":"3"}}}
+})";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHloText));
+  const auto* fusion = Cast<HloFusionInstruction>(
+      module->entry_computation()->root_instruction());
+  ASSERT_OK_AND_ASSIGN(const auto gpu_backend_config,
+                       fusion->backend_config<GpuBackendConfig>());
+  const BlockLevelParameters block_level_parameters =
+      BlockLevelParameters::FromBlockLevelFusionConfig(
+          gpu_backend_config.fusion_backend_config()
+              .block_level_fusion_config());
+
+  const se::DeviceDescription dev_info =
+      TestGpuDeviceInfo::RTXA6000DeviceInfo();
+  mlir::MLIRContext mlir_context;
+  RegisterSymbolicExprStorage(&mlir_context);
+
+  // Tile size 3 pads to 4: ceil(100 / 4) = 25 tiles, ceil(25 / 3) = 9 PIDs.
+  int64_t num_pids = 0;
+  ASSERT_OK(CreateTritonModule("test_fn", *fusion, dev_info,
+                               block_level_parameters, mlir_context, &num_pids)
+                .status());
+  EXPECT_EQ(num_pids, 9);
 }
 
 }  // namespace

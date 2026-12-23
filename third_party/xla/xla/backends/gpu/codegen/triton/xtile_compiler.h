@@ -16,9 +16,11 @@ limitations under the License.
 #ifndef XLA_BACKENDS_GPU_CODEGEN_TRITON_XTILE_COMPILER_H_
 #define XLA_BACKENDS_GPU_CODEGEN_TRITON_XTILE_COMPILER_H_
 
+#include <cstdint>
 #include <ostream>
 #include <string>
 
+#include "absl/base/nullability.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
@@ -61,11 +63,12 @@ absl::StatusOr<TritonWrapperResult> TritonWrapper(
     mlir::MLIRContext& mlir_context);
 
 // Creates the initial Triton module for the given fusion.
+// If non-null, `num_pids` receives the number of program IDs in the schedule.
 absl::StatusOr<TritonKernelSource> CreateTritonModule(
     absl::string_view fn_name, const HloFusionInstruction& fusion,
     const se::DeviceDescription& device_info,
     const xla::xtile::BlockLevelParameters& block_level_parameters,
-    mlir::MLIRContext& mlir_context);
+    mlir::MLIRContext& mlir_context, int64_t* absl_nullable num_pids = nullptr);
 
 // Compiles a given Triton module to LLVM IR.
 absl::StatusOr<TritonWrapperResult> CompileTritonToLLVM(

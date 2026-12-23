@@ -27,6 +27,7 @@ limitations under the License.
 #include <vector>
 
 #include "absl/algorithm/container.h"
+#include "absl/base/nullability.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/functional/function_ref.h"
@@ -3426,15 +3427,19 @@ absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> EmitXTileModule(
     const ::xla::TiledHloComputation& tiled_computation,
     MLIRContext& mlir_context, const CollectiveEntrySpec& collective_spec,
     const std::optional<GpuComputeCapability>& gpu_cc, int num_tiles_per_pid,
-    bool is_cpu) {
+    bool is_cpu, int64_t* absl_nullable num_pids) {
   VLOG(8) << "num_tiles_per_pid: " << num_tiles_per_pid;
   return EmitXTileModuleWithBody(
       fn_name, fusion, mlir_context, collective_spec, gpu_cc,
       [&](ImplicitLocOpBuilder& b, xtile::EntryFuncOp fn) -> absl::Status {
         ABSL_ASSIGN_OR_RETURN(auto schedule,
                          GetSchedule(tiled_computation, num_tiles_per_pid));
-        return EmitGeneric(b, fusion, tiled_computation, schedule, fn,
-                           &mlir_context, is_cpu);
+        ABSL_RETURN_IF_ERROR(EmitGeneric(b, fusion, tiled_computation, schedule, fn,
+                                    &mlir_context, is_cpu));
+        if (num_pids != nullptr) {
+          *num_pids = schedule.num_pids;
+        }
+        return absl::OkStatus();
       });
 }
 

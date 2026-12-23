@@ -23,7 +23,6 @@ limitations under the License.
 
 #include "absl/algorithm/container.h"
 #include "absl/base/nullability.h"
-#include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
@@ -142,12 +141,41 @@ static void PopulateNvvmAnnotations(
   }
 }
 
-xla::Future<TritonWrapperResult> TritonFusion::GenerateTritonKernelAndWrapper(
-    const HloFusionInstruction& fusion, absl::string_view impl_fn_name,
-    const se::DeviceDescription& device_info, const llvm::Triple& target_triple,
-    const std::string& data_layout, BorrowedMlirContext borrowed_context,
-    KernelCompiler* compiler) const {
-  if (!analysis_.fusion_backend_config().has_block_level_fusion_config()) {
+namespace {
+
+LaunchDimensions BuildLaunchDimensions(
+    const se::DeviceDescription& device_info,
+    const BlockLevelParameters& block_level_parameters, int64_t num_pids,
+    std::optional<se::ThreadDim> thread_dims_override) {
+  int64_t num_blocks = num_pids;
+  std::optional<se::ClusterDim> cluster_dims;
+  if (block_level_parameters.num_ctas > 1) {
+    // Triton maps one program ID to one CTA cluster of shape (num_ctas, 1, 1),
+    // computing `pid_x = blockIdx.x / num_ctas`, so the CUDA grid dimension in
+    // blocks is `num_pids * num_ctas`.
+    num_blocks *= block_level_parameters.num_ctas;
+    cluster_dims = se::ClusterDim(block_level_parameters.num_ctas, 1, 1);
+  }
+  // TODO(b/451901200): We eventually also want to be able to predict this
+  // value without compiling so the cost model can rely on it. Currently, we
+  // need the override for auto warp specialization.
+  const se::ThreadDim thread_dims = thread_dims_override.value_or(
+      se::ThreadDim(block_level_parameters.num_warps * WarpSize(device_info)));
+  return LaunchDimensions{se::BlockDim(num_blocks), thread_dims, cluster_dims};
+}
+
+struct TritonCompilation {
+  xla::Future<TritonWrapperResult> result;
+  BlockLevelParameters parameters;
+  int64_t num_pids;
+};
+
+absl::StatusOr<TritonCompilation> StartTritonCompilation(
+    const HloFusionAnalysis& analysis, const HloFusionInstruction& fusion,
+    absl::string_view impl_fn_name, const se::DeviceDescription& device_info,
+    const llvm::Triple& target_triple, const std::string& data_layout,
+    BorrowedMlirContext borrowed_context, KernelCompiler* compiler) {
+  if (!analysis.fusion_backend_config().has_block_level_fusion_config()) {
     return absl::InvalidArgumentError(absl::StrCat(
         "Block level fusion config is required for Triton fusions: ",
         fusion.ToString()));
@@ -155,23 +183,41 @@ xla::Future<TritonWrapperResult> TritonFusion::GenerateTritonKernelAndWrapper(
 
   BlockLevelParameters block_level_parameters =
       BlockLevelParameters::FromBlockLevelFusionConfig(
-          analysis_.fusion_backend_config().block_level_fusion_config());
-  ABSL_ASSIGN_OR_RETURN(
-      TritonKernelSource kernel_source,
-      CreateTritonModule(impl_fn_name, fusion, device_info,
-                         block_level_parameters, **borrowed_context));
+          analysis.fusion_backend_config().block_level_fusion_config());
+  int64_t num_pids = 0;
+  ABSL_ASSIGN_OR_RETURN(TritonKernelSource kernel_source,
+                   CreateTritonModule(impl_fn_name, fusion, device_info,
+                                      block_level_parameters,
+                                      **borrowed_context, &num_pids));
 
   // Forward PDL launch annotation from HLO to MLIR.
   if (frontend::DoesPdlLaunch(fusion)) {
     kernel_source.module()->setAttr(
         frontend::kXlaPdlLaunch, mlir::UnitAttr::get(borrowed_context->get()));
   }
-  return compiler->CompileTritonToLlvm(
+  auto result = compiler->CompileTritonToLlvm(
       impl_fn_name, *fusion.GetModule(), device_info, block_level_parameters,
       target_triple, data_layout, std::move(kernel_source),
       std::move(borrowed_context),
       /*is_xla_fusion=*/true);
-};
+  return TritonCompilation{std::move(result), std::move(block_level_parameters),
+                           num_pids};
+}
+
+}  // namespace
+
+xla::Future<TritonWrapperResult> TritonFusion::GenerateTritonKernelAndWrapper(
+    const HloFusionInstruction& fusion, absl::string_view impl_fn_name,
+    const se::DeviceDescription& device_info, const llvm::Triple& target_triple,
+    const std::string& data_layout, BorrowedMlirContext borrowed_context,
+    KernelCompiler* compiler) const {
+  ABSL_ASSIGN_OR_RETURN(
+      auto compilation,
+      StartTritonCompilation(analysis_, fusion, impl_fn_name, device_info,
+                             target_triple, data_layout,
+                             std::move(borrowed_context), compiler));
+  return std::move(compilation.result);
+}
 
 AsyncThunkSequence TritonFusion::Emit(
     ThunkEmitterContext& thunk_emitter_context,
@@ -263,13 +309,15 @@ xla::Future<KernelReuseCache::Kernel> TritonFusion::EmitKernel(
     const std::string sanitized_kernel_name =
         thunk_emitter_context.GetSanitizedUniqueName(suggested_kernel_name);
 
-    return GenerateTritonKernelAndWrapper(
-               fusion, sanitized_kernel_name,
-               thunk_emitter_context.gpu_device_info(),
-               thunk_emitter_context.target_triple(),
-               thunk_emitter_context.data_layout(),
-               thunk_emitter_context.BorrowMlirContext(),
-               thunk_emitter_context.kernel_compiler())
+    ABSL_ASSIGN_OR_RETURN(
+        auto compilation,
+        StartTritonCompilation(analysis_, fusion, sanitized_kernel_name,
+                               thunk_emitter_context.gpu_device_info(),
+                               thunk_emitter_context.target_triple(),
+                               thunk_emitter_context.data_layout(),
+                               thunk_emitter_context.BorrowMlirContext(),
+                               thunk_emitter_context.kernel_compiler()));
+    return std::move(compilation.result)
         .Map([analysis = &analysis_,
               kernel_compiler = thunk_emitter_context.kernel_compiler(),
               &gpu_device_info = thunk_emitter_context.gpu_device_info(),
@@ -277,7 +325,8 @@ xla::Future<KernelReuseCache::Kernel> TritonFusion::EmitKernel(
               sanitized_kernel_impl_name =
                   thunk_emitter_context.GetSanitizedUniqueName(
                       sanitized_kernel_name + "_impl"),
-              fingerprint, kernel_arguments](
+              fingerprint, kernel_arguments, num_pids = compilation.num_pids,
+              parameters = std::move(compilation.parameters)](
                  TritonWrapperResult triton_wrapper_result) mutable
                  -> xla::Future<KernelReuseCache::Entry> {
           auto local_module = std::move(triton_wrapper_result.kernel_source)
@@ -287,8 +336,6 @@ xla::Future<KernelReuseCache::Kernel> TritonFusion::EmitKernel(
                            fusion->backend_config<GpuBackendConfig>());
           absl::string_view fusion_kind =
               gpu_backend_config.fusion_backend_config().kind();
-
-          LaunchDimensions launch_dimensions;
 
           // TODO(bchetioui,pifon): this list should be consolidated; why do we
           // need so many different fusion kinds?
@@ -302,28 +349,19 @@ xla::Future<KernelReuseCache::Kernel> TritonFusion::EmitKernel(
             return Internal("Unsupported fusion kind: %s", fusion_kind);
           }
 
-          std::optional<LaunchConfig> launch_config;
-          // Currently GetLaunchConfig will compute the same value as the
-          // extracted one. They are different only when warp specialization is
-          // enabled. Ideally we should always pass the thread_dims value
-          // extracted from the Triton compilation. However, we are keeping the
-          // old code path to maintain the current behavior and be safe.
+          // Warp specialization can change the number of threads at compile
+          // time.
+          std::optional<se::ThreadDim> thread_dims_override;
           if (fusion->GetModule()
                   ->config()
                   .debug_options()
                   .xla_gpu_experimental_enable_triton_warp_specialization() ||
-              analysis->fusion_backend_config()
-                  .block_level_fusion_config()
-                  .is_warp_specialization_allowed()) {
-            ABSL_ASSIGN_OR_RETURN(
-                launch_config,
-                GetLaunchConfig(analysis, triton_wrapper_result.thread_dims));
-          } else {
-            ABSL_ASSIGN_OR_RETURN(launch_config, GetLaunchConfig(analysis));
+              parameters.is_warp_specialization_allowed) {
+            thread_dims_override = triton_wrapper_result.thread_dims;
           }
-          // This check should be enforced by `GenerateTritonKernelWrapper`.
-          CHECK(launch_config.has_value());
-          launch_dimensions = std::move(launch_config->launch_dimensions);
+          LaunchDimensions launch_dimensions =
+              BuildLaunchDimensions(analysis->device_info(), parameters,
+                                    num_pids, thread_dims_override);
 
           ABSL_ASSIGN_OR_RETURN(
               llvm::Function * kernel,
@@ -413,31 +451,13 @@ TritonFusion::GetLaunchConfig(
       BlockLevelParameters::FromBlockLevelFusionConfig(
           analysis->fusion_backend_config().block_level_fusion_config());
 
-  ABSL_ASSIGN_OR_RETURN(int64_t num_blocks,
+  ABSL_ASSIGN_OR_RETURN(int64_t num_pids,
                    GetNumPids(*analysis, block_level_parameters));
 
   LaunchConfig launch_config;
-  std::optional<se::ClusterDim> cluster_dims;
-  if (block_level_parameters.num_ctas > 1) {
-    // Triton maps one program ID to one CTA cluster of shape (num_ctas, 1, 1),
-    // computing `pid_x = blockIdx.x / num_ctas`, so the CUDA grid dimension in
-    // blocks is `num_pids * num_ctas`.
-    num_blocks *= block_level_parameters.num_ctas;
-    cluster_dims = se::ClusterDim(block_level_parameters.num_ctas, 1, 1);
-  }
-  // TODO(b/451901200): We eventually also want to be able to predict this
-  // value without compiling so the cost model can rely on it. Currently, we
-  // need the override for auto warp specialization.
-  se::ThreadDim thread_dims;
-  if (thread_dims_override) {
-    thread_dims = thread_dims_override.value();
-  } else {
-    thread_dims = se::ThreadDim(block_level_parameters.num_warps *
-                                WarpSize(analysis->device_info()));
-  }
   launch_config.launch_dimensions =
-      LaunchDimensions{se::BlockDim(num_blocks), thread_dims, cluster_dims};
-
+      BuildLaunchDimensions(analysis->device_info(), block_level_parameters,
+                            num_pids, thread_dims_override);
   launch_config.block_level_parameters = std::move(block_level_parameters);
   return std::optional<LaunchConfig>(std::move(launch_config));
 }

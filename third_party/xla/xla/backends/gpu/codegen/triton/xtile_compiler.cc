@@ -23,6 +23,7 @@ limitations under the License.
 #include <vector>
 
 #include "absl/algorithm/container.h"
+#include "absl/base/nullability.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
@@ -331,8 +332,8 @@ absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> TileAndEmitXTileModule(
     const se::DeviceDescription& device_info,
     const BlockLevelParameters& block_level_parameters,
     const xtile::CollectiveEntrySpec& collective_spec,
-    mlir::MLIRContext& mlir_context,
-    bool enable_same_shape_multi_output_fusion) {
+    mlir::MLIRContext& mlir_context, bool enable_same_shape_multi_output_fusion,
+    int64_t* absl_nullable num_pids) {
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(&fusion);
   ABSL_ASSIGN_OR_RETURN(std::unique_ptr<TilingSpace> tiling_space,
                    TilingSpace::Create(*fusion_adaptor, &mlir_context));
@@ -367,7 +368,7 @@ absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> TileAndEmitXTileModule(
   return xtile::EmitXTileModule(
       fn_name, fusion, tiled_computation, mlir_context, collective_spec,
       std::make_optional(device_info.gpu_compute_capability()),
-      block_level_parameters.num_tiles_per_pid);
+      block_level_parameters.num_tiles_per_pid, /*is_cpu=*/false, num_pids);
 }
 
 absl::StatusOr<TritonKernelSource> ParseTritonModule(
@@ -399,7 +400,7 @@ absl::StatusOr<TritonKernelSource> CreateTritonModule(
     absl::string_view fn_name, const HloFusionInstruction& fusion,
     const se::DeviceDescription& device_info,
     const BlockLevelParameters& block_level_parameters,
-    MLIRContext& mlir_context) {
+    MLIRContext& mlir_context, int64_t* absl_nullable num_pids) {
   ABSL_RETURN_IF_ERROR(CheckAtLeastAmpere(device_info.gpu_compute_capability()));
 
   const DebugOptions& debug_options =
@@ -454,7 +455,7 @@ absl::StatusOr<TritonKernelSource> CreateTritonModule(
       auto triton_module,
       TileAndEmitXTileModule(
           fn_name, fusion, device_info, block_level_parameters, collective_spec,
-          mlir_context, enable_same_shape_multi_output_fusion));
+          mlir_context, enable_same_shape_multi_output_fusion, num_pids));
 
   if (DumpingEnabledForHloModule(*hlo_computation->parent()) &&
       DumpingEnabledForEmitter("triton-fusion", debug_options)) {

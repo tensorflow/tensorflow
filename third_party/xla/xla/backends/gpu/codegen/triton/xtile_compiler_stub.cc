@@ -13,8 +13,10 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include <cstdint>
 #include <string>
 
+#include "absl/base/nullability.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
@@ -53,7 +55,7 @@ absl::StatusOr<TritonKernelSource> CreateTritonModule(
     absl::string_view fn_name, const HloFusionInstruction& fusion,
     const se::DeviceDescription& device_info,
     const xla::xtile::BlockLevelParameters& block_level_parameters,
-    mlir::MLIRContext& mlir_context) {
+    mlir::MLIRContext& mlir_context, int64_t* absl_nullable num_pids) {
   return absl::UnimplementedError("XLA was built without Triton support.");
 }
 
