@@ -111,8 +111,14 @@ class LLVMCompiler : public Compiler {
     }
   }
 
+  bool HasUserHooks() const {
+    absl::MutexLock lock(hooks_m_);
+    return user_pre_optimization_hook_ != nullptr ||
+           user_post_optimization_hook_ != nullptr;
+  }
+
  private:
-  absl::Mutex hooks_m_;
+  mutable absl::Mutex hooks_m_;
   ModuleHook user_pre_optimization_hook_ ABSL_GUARDED_BY(hooks_m_);
   ModuleHook user_post_optimization_hook_ ABSL_GUARDED_BY(hooks_m_);
 };

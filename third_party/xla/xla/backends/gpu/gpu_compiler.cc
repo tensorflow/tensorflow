@@ -75,6 +75,7 @@ limitations under the License.
 #include "xla/backends/gpu/executable/dense_data_intermediate.h"
 #include "xla/backends/gpu/executable/gpu_executable.pb.h"
 #include "xla/backends/gpu/export_hlo.h"
+#include "xla/backends/gpu/gpu_aot_compilation_options.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_hlo_cost_analysis.h"
 #include "xla/backends/gpu/hlo/analysis/gpu_memory_space_assignment.h"
@@ -185,6 +186,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/runtime/thunk_executor.h"
 #include "xla/backends/gpu/target_config/target_config.h"
+#include "xla/backends/gpu/thunk_emitter/kernel_reuse_cache.h"
 #include "xla/backends/gpu/thunk_emitter/thunk_emitter.h"
 #include "xla/core/autotuner/backends.pb.h"
 #include "xla/core/autotuner/codegen_backend.h"
@@ -2848,7 +2850,7 @@ GpuCompiler::CompileToBackendResult(
     HloModule* module, llvm::LLVMContext* llvm_context,
     const GpuTopology& gpu_topology, const CompileOptions& options,
     se::StreamExecutor* absl_nullable stream_exec,
-    mlir::MLIRContext* mlir_context) {
+    mlir::MLIRContext* mlir_context, bool use_shared_kernel_cache) {
   tsl::profiler::TraceMe traceme("CompileToBackendResult");
 
   std::unique_ptr<GpuAliasInfo> alias_info =
@@ -2880,6 +2882,21 @@ GpuCompiler::CompileToBackendResult(
   ModuleStats module_stats;
   CompileModuleResults compile_module_results;
   std::atomic<int> shard_number = 0;
+
+  std::optional<KernelCacheView> shared_kernel_cache_view;
+  if (use_shared_kernel_cache && !HasUserHooks()) {
+    // Shared cache hits bypass LLVM and PTX compilation, so user IR/asm hooks
+    // would not fire for reused kernels.
+    bool has_asm_hook = false;
+    {
+      absl::MutexLock lock(user_asm_hook_m_);
+      has_asm_hook = static_cast<bool>(user_asm_hook_);
+    }
+    if (!has_asm_hook) {
+      shared_kernel_cache_view = shared_kernel_cache_.MakeView(
+          *module, gpu_topology.gpu_target_config().device_description);
+    }
+  }
 
   BackendCompileResult backend_result;
   {
@@ -2930,7 +2947,7 @@ GpuCompiler::CompileToBackendResult(
             gpu_topology, alias_info.get(),
             std::move(buffer_size_bytes_function), llvm_options_lock,
             &kernel_compiler, std::move(cpu_target_machine_options),
-            &mlir_context_pool_, /*kernel_cache=*/std::nullopt));
+            &mlir_context_pool_, std::move(shared_kernel_cache_view)));
 
     backend_result.binary = std::move(compile_module_results.constants_binary);
   }
@@ -2977,6 +2994,15 @@ GpuCompiler::CompileToBackendResult(
 absl::StatusOr<std::unique_ptr<Executable>> GpuCompiler::RunBackend(
     std::unique_ptr<HloModule> module, se::StreamExecutor* stream_exec,
     const CompileOptions& options) {
+  return RunBackendWithKernelCache(std::move(module), stream_exec, options,
+                                   /*use_shared_kernel_cache=*/false);
+}
+
+absl::StatusOr<std::unique_ptr<Executable>>
+GpuCompiler::RunBackendWithKernelCache(std::unique_ptr<HloModule> module,
+                                       se::StreamExecutor* stream_exec,
+                                       const CompileOptions& options,
+                                       bool use_shared_kernel_cache) {
   tsl::profiler::ScopedAnnotation backend_annotation{[&] {
     return absl::StrFormat("XlaCompileBackend:#module=%s,program_id=%d#",
                            module->name(), module->unique_id());
@@ -3038,7 +3064,8 @@ absl::StatusOr<std::unique_ptr<Executable>> GpuCompiler::RunBackend(
   ABSL_ASSIGN_OR_RETURN(
       CompileResultWithMetadata res,
       CompileToBackendResult(module.get(), &llvm_context, gpu_topology, options,
-                             stream_exec, borrowed_context->get()));
+                             stream_exec, borrowed_context->get(),
+                             use_shared_kernel_cache));
   ModuleStats module_stats = res.backend_result.module_stats;
 
   if (DumpingEnabledForHloModule(*module)) {
@@ -3152,6 +3179,13 @@ GpuCompiler::CompileAheadOfTime(std::unique_ptr<HloModule> hlo_module,
   // compilation.
   CHECK_EQ(options.PlatformId(), PlatformId());
 
+  bool use_shared_kernel_cache = false;
+  if (const auto* gpu_options =
+          dynamic_cast<const GpuAotCompilationOptions*>(&options);
+      gpu_options != nullptr) {
+    use_shared_kernel_cache = gpu_options->enable_shared_kernel_cache();
+  }
+
   CompileOptions compile_options;
   compile_options.device_allocator = options.device_allocator();
   compile_options.gpu_topology = options.gpu_topology();
@@ -3177,8 +3211,9 @@ GpuCompiler::CompileAheadOfTime(std::unique_ptr<HloModule> hlo_module,
   }
 
   ABSL_ASSIGN_OR_RETURN(std::unique_ptr<Executable> executable,
-                   RunBackend(std::move(optimized_hlo_module),
-                              options.executor(), compile_options));
+                   RunBackendWithKernelCache(
+                       std::move(optimized_hlo_module), options.executor(),
+                       compile_options, use_shared_kernel_cache));
 
   std::vector<std::unique_ptr<CompiledModule>> results;
   ABSL_ASSIGN_OR_RETURN(results.emplace_back(), Export(executable.get()));

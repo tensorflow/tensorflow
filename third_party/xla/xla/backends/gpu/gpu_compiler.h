@@ -37,6 +37,7 @@ limitations under the License.
 #include "xla/backends/gpu/codegen/gpu_kernel_spec.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
 #include "xla/backends/gpu/libraries/cudnn/cudnn_support_utils.h"
+#include "xla/backends/gpu/thunk_emitter/kernel_reuse_cache.h"
 #include "xla/backends/gpu/thunk_emitter/thunk_emitter.h"
 #include "xla/core/mlir_context_pool.h"
 #include "xla/hlo/analysis/alias_info.h"
@@ -210,7 +211,11 @@ class GpuCompiler : public LLVMCompiler {
       HloModule* module, llvm::LLVMContext* llvm_context,
       const GpuTopology& gpu_topology, const CompileOptions& options,
       se::StreamExecutor* absl_nullable stream_exec,
-      mlir::MLIRContext* mlir_context);
+      mlir::MLIRContext* mlir_context, bool use_shared_kernel_cache);
+
+  absl::StatusOr<std::unique_ptr<Executable>> RunBackendWithKernelCache(
+      std::unique_ptr<HloModule> module, se::StreamExecutor* stream_exec,
+      const CompileOptions& options, bool use_shared_kernel_cache);
 
   absl::StatusOr<BackendCompileResult> CompileSingleModule(
       const HloModuleConfig& module_config,
@@ -299,6 +304,8 @@ class GpuCompiler : public LLVMCompiler {
   AsmModuleHook user_asm_hook_ ABSL_GUARDED_BY(user_asm_hook_m_);
 
   MlirContextPool mlir_context_pool_;
+  // Reused across AOT compilations that opt in via GpuAotCompilationOptions.
+  SharedKernelCache shared_kernel_cache_{/*max_entries=*/4096};
 };
 
 }  // namespace gpu

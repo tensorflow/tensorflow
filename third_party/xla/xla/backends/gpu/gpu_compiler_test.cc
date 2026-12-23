@@ -13,6 +13,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include "xla/backends/gpu/gpu_compiler.h"
+
 #include <algorithm>
 #include <cstdint>
 #include <iostream>
@@ -54,10 +56,13 @@ limitations under the License.
 #include "xla/backends/gpu/executable/gpu_executable.pb.h"
 #include "xla/backends/gpu/export_hlo.h"
 #include "xla/backends/gpu/ffi/ffi.h"
+#include "xla/backends/gpu/gpu_aot_compilation_options.h"
 #include "xla/backends/gpu/runtime/async_thunk.h"
 #include "xla/backends/gpu/runtime/collective_thunk.pb.h"
+#include "xla/backends/gpu/runtime/custom_kernel_thunk.h"
 #include "xla/backends/gpu/runtime/gpu_executable.h"
 #include "xla/backends/gpu/runtime/host_execute_thunk.h"
+#include "xla/backends/gpu/runtime/kernel_thunk.h"
 #include "xla/backends/gpu/runtime/thunk.h"
 #include "xla/backends/gpu/runtime/thunk.pb.h"
 #include "xla/backends/gpu/runtime/thunk_executor.h"
@@ -94,6 +99,7 @@ limitations under the License.
 #include "xla/service/hlo_module_config.h"
 #include "xla/service/hlo_proto_util.h"
 #include "xla/service/hlo_runner_interface.h"
+#include "xla/service/llvm_compiler.h"
 #include "xla/service/llvm_ir/llvm_command_line_options.h"
 #include "xla/service/maybe_owning_device_address.h"
 #include "xla/service/pattern_matcher.h"
@@ -134,6 +140,7 @@ namespace {
 
 namespace m = ::xla::match;
 
+using ::absl_testing::IsOkAndHolds;
 using ::testing::AssertionResult;
 using ::testing::Contains;
 using ::testing::Each;
@@ -5503,6 +5510,166 @@ TEST_F(GpuCompilerTest, RunBackendConsolidatesSymmetricMemoryOptions) {
   EXPECT_EQ(permute_thunk->collectives_mode(),
             DebugOptions::COLLECTIVES_PRIVATE_MEMORY);
   EXPECT_TRUE(permute_thunk->collective_config().use_symmetric_buffer());
+}
+
+std::string ExtractFirstKernelName(const GpuExecutable& gpu_exec) {
+  std::string name;
+  for (const auto& thunk : gpu_exec.thunk_executor().thunks()) {
+    thunk->Walk([&](const Thunk* nested) {
+      if (!name.empty()) {
+        return;
+      }
+      if (nested->kind() == Thunk::kCustomKernel) {
+        name = std::string(static_cast<const CustomKernelThunk*>(nested)
+                               ->custom_kernel_name());
+      } else if (nested->kind() == Thunk::kKernel) {
+        name = static_cast<const KernelThunk*>(nested)->kernel_name();
+      }
+    });
+    if (!name.empty()) {
+      break;
+    }
+  }
+  return name;
+}
+
+class GpuKernelCacheTest : public GpuCompilerTest {
+ protected:
+  struct CompileArgs {
+    std::optional<bool> enable_cache = std::nullopt;
+    const DebugOptions* debug_options = nullptr;
+    const GpuTargetConfig* target_config = nullptr;
+  };
+
+  absl::StatusOr<std::string> CompileNegate(absl::string_view op_name,
+                                            CompileArgs args) {
+    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloModule> module,
+                     ParseAndReturnVerifiedModule(absl::Substitute(R"(
+HloModule m_$0, is_scheduled=true
+fused_comp { p0 = f32[4]{0} parameter(0) ROOT neg = f32[4]{0} negate(p0) }
+ENTRY main { p = f32[4]{0} parameter(0) ROOT $0 = f32[4]{0} fusion(p), kind=kLoop, calls=fused_comp }
+)",
+                                                                   op_name)));
+    if (args.debug_options != nullptr) {
+      module->mutable_config().set_debug_options(*args.debug_options);
+    }
+    module->mutable_config()
+        .mutable_debug_options()
+        .clear_xla_gpu_enable_command_buffer();
+    DebugOptions debug_options = module->config().debug_options();
+    const GpuTargetConfig& target = args.target_config != nullptr
+                                        ? *args.target_config
+                                        : gpu_target_config();
+    GpuAotCompilationOptions gpu_options(compiler()->PlatformId());
+    gpu_options.set_gpu_topology(GetSingleDeviceGpuTopology("", target));
+    if (args.enable_cache.has_value()) {
+      gpu_options.set_enable_shared_kernel_cache(*args.enable_cache);
+    }
+    AotCompilationOptions plain_options(compiler()->PlatformId());
+    plain_options.set_gpu_topology(GetSingleDeviceGpuTopology("", target));
+    const AotCompilationOptions& aot_options =
+        args.enable_cache.has_value()
+            ? static_cast<const AotCompilationOptions&>(gpu_options)
+            : plain_options;
+    ABSL_ASSIGN_OR_RETURN(
+        std::vector<std::unique_ptr<CompiledModule>> aot_results,
+        compiler()->CompileAheadOfTime(std::move(module), aot_options));
+    if (aot_results.size() != 1) {
+      return absl::InternalError("Expected 1 AOT result");
+    }
+    ABSL_ASSIGN_OR_RETURN(
+        std::unique_ptr<Executable> exec,
+        std::move(*aot_results[0])
+            .LoadExecutable(compiler()->PlatformId(), target.device_description,
+                            debug_options));
+    return ExtractFirstKernelName(*absl::down_cast<GpuExecutable*>(exec.get()));
+  }
+};
+
+TEST_F(GpuKernelCacheTest, ReusesKernelAcrossModulesAndRespectsDebugOptions) {
+  EXPECT_THAT(CompileNegate("first_neg", {}),
+              IsOkAndHolds(HasSubstr("first_neg")));
+  EXPECT_THAT(CompileNegate("second_neg", {}),
+              IsOkAndHolds(HasSubstr("second_neg")));
+
+  ASSERT_OK_AND_ASSIGN(std::string cached_kernel,
+                       CompileNegate("cached_neg", {.enable_cache = true}));
+  EXPECT_THAT(cached_kernel, HasSubstr("cached_neg"));
+  EXPECT_THAT(CompileNegate("default_gpu_opts_neg", {.enable_cache = false}),
+              IsOkAndHolds(HasSubstr("default_gpu_opts_neg")));
+  EXPECT_THAT(CompileNegate("reused_neg", {.enable_cache = true}),
+              IsOkAndHolds(cached_kernel));
+
+  DebugOptions unoptimized_opts = GetDebugOptionsForTest();
+  unoptimized_opts.set_xla_backend_optimization_level(0);
+  ASSERT_OK_AND_ASSIGN(
+      std::string isolated_kernel,
+      CompileNegate("isolated_neg", {.enable_cache = true,
+                                     .debug_options = &unoptimized_opts}));
+  EXPECT_NE(isolated_kernel, cached_kernel);
+
+  auto make_target = [&](auto edit) {
+    se::GpuTargetConfigProto proto = gpu_target_config().ToProto();
+    edit(proto.mutable_gpu_device_info());
+    return GpuTargetConfig::FromProto(proto);
+  };
+  ASSERT_OK_AND_ASSIGN(GpuTargetConfig same_arch,
+                       make_target([](se::GpuDeviceInfoProto* info) {
+                         info->set_pci_bus_id("0000:99:00.0");
+                         info->set_numa_node(7);
+                       }));
+  EXPECT_THAT(CompileNegate("same_arch_neg", {.enable_cache = true,
+                                              .target_config = &same_arch}),
+              IsOkAndHolds(cached_kernel));
+
+  ASSERT_OK_AND_ASSIGN(GpuTargetConfig other_arch,
+                       make_target([](se::GpuDeviceInfoProto* info) {
+                         info->set_core_count(info->core_count() + 1);
+                       }));
+  EXPECT_THAT(CompileNegate("other_arch_neg", {.enable_cache = true,
+                                               .target_config = &other_arch}),
+              IsOkAndHolds(HasSubstr("other_arch_neg")));
+}
+
+TEST_F(GpuKernelCacheTest, UserHooksBypassSharedCache) {
+  ASSERT_OK(CompileNegate("cached_neg", {.enable_cache = true}));
+
+  auto* llvm_compiler = absl::down_cast<LLVMCompiler*>(compiler());
+  auto* gpu_compiler = absl::down_cast<GpuCompiler*>(compiler());
+  auto check_hook = [&](absl::string_view name, auto install, auto remove,
+                        bool require_calls) {
+    SCOPED_TRACE(name);
+    int calls = 0;
+    absl::Cleanup cleanup = remove;
+    install([&](const auto&) { ++calls; });
+    EXPECT_THAT(CompileNegate(name, {.enable_cache = true}),
+                IsOkAndHolds(HasSubstr(name)));
+    if (require_calls) {
+      EXPECT_GT(calls, 0);
+    }
+  };
+  check_hook(
+      "pre_hooked_neg",
+      [&](auto fn) { llvm_compiler->SetPreOptimizationHook(fn); },
+      [&] { llvm_compiler->RemovePreOptimizationHook(); }, true);
+  check_hook(
+      "hooked_neg",
+      [&](auto fn) { llvm_compiler->SetPostOptimizationHook(fn); },
+      [&] { llvm_compiler->RemovePostOptimizationHook(); }, true);
+  check_hook(
+      "asm_hooked_neg", [&](auto fn) { gpu_compiler->SetAsmHook(fn); },
+      [&] { gpu_compiler->RemoveAsmHook(); },
+      device_description().gpu_compute_capability().IsCuda());
+
+  DebugOptions dump_opts = GetDebugOptionsForTest();
+  dump_opts.set_xla_gpu_dump_llvmir(true);
+  dump_opts.set_xla_dump_to(TempDir());
+  EXPECT_THAT(CompileNegate("dump_first_neg", {.enable_cache = true,
+                                               .debug_options = &dump_opts}),
+              IsOkAndHolds(HasSubstr("dump_first_neg")));
+  EXPECT_THAT(CompileNegate("dump_second_neg", {.enable_cache = true,
+                                                .debug_options = &dump_opts}),
+              IsOkAndHolds(HasSubstr("dump_second_neg")));
 }
 
 }  // namespace

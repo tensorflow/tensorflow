@@ -68,12 +68,23 @@ cc_library(
 )
 
 cc_library(
+    name = "gpu_aot_compilation_options",
+    hdrs = ["gpu_aot_compilation_options.h"],
+    compatible_with = get_compatible_with_portable(),
+    deps = [
+        "//xla/service:compiler",
+        "//xla/stream_executor:platform_id",
+    ],
+)
+
+cc_library(
     name = "gpu_compiler",
     srcs = ["gpu_compiler.cc"],
     hdrs = ["gpu_compiler.h"],
     tags = ["gpu"],
     deps = [
         ":export_hlo",
+        ":gpu_aot_compilation_options",
         "//xla:autotune_results_proto_cc",
         "//xla:shape_util",
         "//xla:status_macros",
@@ -208,6 +219,7 @@ cc_library(
         "//xla/backends/gpu/runtime:thunk_executor",
         "//xla/backends/gpu/target_config",
         "//xla/backends/gpu/thunk_emitter",
+        "//xla/backends/gpu/thunk_emitter:kernel_reuse_cache",
         "//xla/core:mlir_context_pool",
         "//xla/core/autotuner:backends_proto_cc",
         "//xla/core/autotuner:codegen_backend",
@@ -507,6 +519,8 @@ xla_test(
     shard_count = 2,
     deps = [
         ":export_hlo",
+        ":gpu_aot_compilation_options",
+        ":gpu_compiler",
         "//xla:autotune_cache_proto_cc",
         "//xla:autotune_results_proto_cc",
         "//xla:comparison_util",
@@ -525,8 +539,10 @@ xla_test(
         "//xla/backends/gpu/ffi",
         "//xla/backends/gpu/runtime:async_thunk",
         "//xla/backends/gpu/runtime:collective_thunk_proto_cc",
+        "//xla/backends/gpu/runtime:custom_kernel_thunk",
         "//xla/backends/gpu/runtime:gpu_executable",
         "//xla/backends/gpu/runtime:host_execute_thunk",
+        "//xla/backends/gpu/runtime:kernel_thunk",
         "//xla/backends/gpu/runtime:thunk",
         "//xla/backends/gpu/runtime:thunk_executor",
         "//xla/backends/gpu/runtime:thunk_proto_cc",
@@ -553,6 +569,7 @@ xla_test(
         "//xla/service:hlo_proto_cc",
         "//xla/service:hlo_proto_util",
         "//xla/service:hlo_runner_interface",
+        "//xla/service:llvm_compiler",
         "//xla/service:maybe_owning_device_address",
         "//xla/service:pattern_matcher",
         "//xla/service:xla_debug_info_manager",
