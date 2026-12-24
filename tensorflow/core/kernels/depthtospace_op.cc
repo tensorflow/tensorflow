@@ -61,7 +61,7 @@ class DepthToSpaceOp : public OpKernel {
                     "Block size should be > 1 and <= ", block_size_limit,
                     " but was: ", block_size_)));
 
-    if (std::is_same<Device, CPUDevice>::value) {
+    if (std::is_same_v<Device, CPUDevice>) {
       OP_REQUIRES(context, data_format_ == FORMAT_NHWC,
                   absl::InvalidArgumentError(absl::StrCat(
                       "Only NHWC data_format supported on CPU. Got ",
@@ -74,7 +74,7 @@ class DepthToSpaceOp : public OpKernel {
     const int dims = input.dims();
 
     // Assuming qint8 <--> NCHW_VECT_C, OIHW_VECT_I (int8x4) here.
-    constexpr bool is_int8x4 = std::is_same<T, qint8>::value;
+    constexpr bool is_int8x4 = std::is_same_v<T, qint8>;
     OP_REQUIRES(context, (is_int8x4 == (data_format_ == FORMAT_NCHW_VECT_C)),
                 absl::InvalidArgumentError(
                     "qint8 should be used with data_format NCHW_VECT_C."));
@@ -120,7 +120,7 @@ class DepthToSpaceOp : public OpKernel {
     auto Tinput = input.tensor<T, kDims>();
     auto Toutput = outputs_tensor->tensor<T, kDims>();
 
-    if (std::is_same<Device, GPUDevice>::value) {
+    if (std::is_same_v<Device, GPUDevice>) {
       if (is_int8x4) {
         // NCHW_VECT_C with 4 x qint8 can be treated as NCHW int32.
         auto Tinput_v = input.template reinterpret_last_dimension<int32_t, 4>();
