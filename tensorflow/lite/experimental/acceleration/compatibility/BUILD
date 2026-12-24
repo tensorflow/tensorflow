@@ -163,6 +163,7 @@ exports_files([
     "database.fbs",
     "gpu_compatibility.bin",
     "mldrift_compatibility.bin",
+    "mldrift_opengl_compatibility.bin",
 ])
 
 genrule(
@@ -203,6 +204,26 @@ genrule(
     tools = [":convert_binary_to_cc_source"],
 )
 
+genrule(
+    name = "mldrift_opengl_compatibility_binary",
+    srcs = ["mldrift_opengl_compatibility.bin"],
+    outs = [
+        "mldrift_opengl_compatibility_binary.h",
+        "mldrift_opengl_compatibility_binary.cc",
+    ],
+    # The array variable name must differ from the gpu_compatibility and
+    # mldrift_compatibility ones above: multiple allowlists may end up linked
+    # into the same binary.
+    cmd = """
+    $(execpath :convert_binary_to_cc_source) \
+        --input_binary_file $(execpath :mldrift_opengl_compatibility.bin) \
+        --output_header_file $(execpath :mldrift_opengl_compatibility_binary.h) \
+        --output_source_file $(execpath :mldrift_opengl_compatibility_binary.cc) \
+        --array_variable_name g_tflite_acceleration_mldrift_opengl_compatibility_binary
+    """,
+    tools = [":convert_binary_to_cc_source"],
+)
+
 cc_library(
     name = "android_info",
     srcs = ["android_info.cc"],
@@ -226,6 +247,14 @@ cc_library(
     name = "mldrift_compatibility_binary_embed",
     srcs = [":mldrift_compatibility_binary.cc"],
     hdrs = [":mldrift_compatibility_binary.h"],
+)
+
+# OpenGL-only ML Drift allowlist, kept in its own embed target so clients that
+# only target OpenGL do not link the combined OpenCL/OpenGL or TFLite GPU lists.
+cc_library(
+    name = "mldrift_opengl_compatibility_binary_embed",
+    srcs = [":mldrift_opengl_compatibility_binary.cc"],
+    hdrs = [":mldrift_opengl_compatibility_binary.h"],
 )
 
 cc_library(
