@@ -2022,6 +2022,27 @@ INSTANTIATE_TEST_SUITE_P(
                             std::vector<int32_t>{1},
                             BarrierStep{BarrierMode::kProducerSymmetric, 4},
                             std::vector<int32_t>{2}}},
+        {.name = "PromotesProducerThenPairwiseToProducerSymmetric",
+         .hlo = PeerHlo(R"(
+           ENTRY f {
+             p0 = f32[16] parameter(0)
+             r0 = f32[2,8] reshape(p0)
+             ld0 = f32[2,8] custom-call(r0), custom_call_target="%1$s", backend_config=%2$s
+             rev = f32[2,8] reverse(ld0), dimensions={0}
+             rs = f32[16] reshape(rev)
+             sl = f32[8] slice(rs), slice={[0:8]}
+             b1 = f32[2,8] broadcast(sl), dimensions={1}
+             ld1 = f32[2,8] custom-call(b1), custom_call_target="%1$s", backend_config=%2$s
+             ROOT out = f32[16] bitcast(ld1)
+           })",
+                        2),
+         .out_tiles = {{8}},
+         .expected_grid_size = 2,
+         .expected_steps = {std::vector<int32_t>{0},
+                            BarrierStep{BarrierMode::kProducerSymmetric, 1},
+                            std::vector<int32_t>{1},
+                            BarrierStep{BarrierMode::kProducerSymmetric, 1},
+                            std::vector<int32_t>{2}}},
         {.name = "MultiPhaseStagesWithMatchingRotatedStarts",
          .hlo = PeerHlo(R"(
            ENTRY f {
@@ -2916,5 +2937,27 @@ INSTANTIATE_TEST_SUITE_P(
          .stage_node_counts = {{1, 2}, {1, 2}}},
     }),
     [](const auto& info) { return info.param.name; });
+
+TEST_F(PhasedKernelPlanTest, BuildPhasedKernelPlanRejectsMismatchedTiling) {
+  const std::string hlo =
+      PeerHlo(kExchange64Hlo, 2, "ROOT r0 = f32[128] bitcast(ld)");
+  ASSERT_OK_AND_ASSIGN(const HloFusionInstruction* fusion,
+                       ParseFusionBody(hlo));
+  ASSERT_OK_AND_ASSIGN(PeerOpGraph graph, BuildPeerOpGraph(*fusion));
+  ASSERT_OK_AND_ASSIGN(
+      PeerOpTiling tiling,
+      TilePeerOpGraph(graph, {{4}}, kTestMaxTileElements, &mlir_context_));
+  const PhasedKernelPlanOptions opts;
+  PeerOpGraph empty_graph;
+  empty_graph.world_size = 2;
+  empty_graph.num_stages = 1;
+  EXPECT_THAT(BuildPhasedKernelPlan(empty_graph, PeerOpTiling{}, opts),
+              StatusIs(absl::StatusCode::kInternal, HasSubstr("graph: 0")));
+
+  ASSERT_FALSE(tiling.nodes.empty());
+  tiling.nodes.pop_back();
+  EXPECT_THAT(BuildPhasedKernelPlan(graph, tiling, opts),
+              StatusIs(absl::StatusCode::kInternal, HasSubstr("tiling: ")));
+}
 }  // namespace
 }  // namespace xla::xtile

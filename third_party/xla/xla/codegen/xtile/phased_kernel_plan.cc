@@ -1335,6 +1335,14 @@ absl::StatusOr<BuiltStages> BuildStages(const PeerOpGraph& graph,
     return absl::InvalidArgumentError(absl::StrFormat(
         "max_num_blocks must be in [1, INT32_MAX], got %d.", max_num_blocks));
   }
+  TF_RET_CHECK(!graph.nodes.empty() && graph.world_size > 0 &&
+               graph.num_stages > 0)
+      << "graph: " << graph.nodes.size()
+      << " nodes, world_size=" << graph.world_size
+      << ", num_stages=" << graph.num_stages;
+  TF_RET_CHECK(tiling.nodes.size() == graph.nodes.size())
+      << "tiling: " << tiling.nodes.size()
+      << " nodes; graph: " << graph.nodes.size() << " nodes";
   std::vector<llvm::SmallVector<int32_t>> stage_ops(graph.num_stages);
   for (int32_t id = 0; id < static_cast<int32_t>(graph.nodes.size()); ++id) {
     stage_ops[graph.nodes[id].stage].push_back(id);
@@ -1428,6 +1436,11 @@ absl::StatusOr<PhasedKernelPlan> BuildPhasedKernelPlan(
   ABSL_ASSIGN_OR_RETURN(BuiltStages built,
                    BuildStages(graph, tiling, options.max_num_blocks,
                                options.phase_combining));
+  TF_RET_CHECK(tiling.edge_needs.size() == graph.edges.size() &&
+               tiling.edge_tiled_loads.size() == graph.edges.size())
+      << "tiling: " << tiling.edge_needs.size() << " edge_needs, "
+      << tiling.edge_tiled_loads.size()
+      << " edge_tiled_loads; graph: " << graph.edges.size() << " edges";
   int64_t grid_size = 0;
   for (const ComputeStep& stage : built.stages) {
     for (const ComputePhase& phase : stage.phases) {
