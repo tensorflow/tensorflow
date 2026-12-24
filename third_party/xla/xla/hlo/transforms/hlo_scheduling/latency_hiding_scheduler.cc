@@ -32,7 +32,6 @@ limitations under the License.
 
 #include "absl/algorithm/container.h"
 #include "absl/base/optimization.h"
-#include "absl/cleanup/cleanup.h"
 #include "absl/container/btree_map.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
@@ -3760,31 +3759,6 @@ absl::StatusOr<bool> LatencyHidingScheduler::RunImpl(
         }
         if (static_cast<uint64_t>(input_usage) <= initial_memory_limit) {
           break;
-        }
-      }
-      if (static_cast<uint64_t>(best_usage) > initial_memory_limit &&
-          scheduler_core_->GetDepthBasedMemoryPressureReduction()) {
-        // Preferring the deepest node can raise the peak on wide graphs by
-        // keeping the buffers of independent branches live, so retry the same
-        // memory limits without that preference.
-        LOG(INFO)
-            << "[" << name()
-            << "] LatencyHidingScheduler memory usage: " << best_usage
-            << " bytes still exceeds initial limit: " << initial_memory_limit
-            << ". Retrying without depth-based memory pressure reduction.";
-        scheduler_core_->SetDepthBasedMemoryPressureReduction(false);
-        absl::Cleanup restore_depth_reduction = [&] {
-          scheduler_core_->SetDepthBasedMemoryPressureReduction(true);
-        };
-        uint64_t limit = initial_memory_limit;
-        for (int64_t iter = 0; iter <= scheduler_core_->GetRerunTimes();
-             iter++) {
-          ABSL_ASSIGN_OR_RETURN(int64_t usage,
-                           run_rerun(base_input_sequences, limit));
-          if (static_cast<uint64_t>(usage) <= initial_memory_limit) {
-            break;
-          }
-          limit = static_cast<uint64_t>(limit * 0.9);
         }
       }
       // Restore the trial with the lowest memory usage. Only the module
