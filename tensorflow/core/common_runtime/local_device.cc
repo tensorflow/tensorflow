@@ -116,11 +116,10 @@ LocalDevice::LocalDevice(const SessionOptions& options,
   port::InfoAboutUnusedCPUFeatures();
   LocalDevice::EigenThreadPoolInfo* tp_info;
 
-  if (OverrideGlobalThreadPoolFromEnvironment()) {
-    use_global_threadpool_ = false;
-  }
+  const bool use_global_threadpool =
+      use_global_threadpool_ && !OverrideGlobalThreadPoolFromEnvironment();
 
-  if (use_global_threadpool_) {
+  if (use_global_threadpool) {
     // All ThreadPoolDevices in the process associated with the same
     // NUMA node will share a single fixed sized threadpool for numerical
     // computations.
