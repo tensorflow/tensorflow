@@ -370,8 +370,12 @@ class AutomaticControlDependenciesTest(test.TestCase):
       self.assertLen(f_ops, 1)
       self.assertIn(w1[0], f_ops[0].control_inputs)
       self.assertIn(f_ops[0], w2[0].control_inputs)
-      self.assertEqual(self.evaluate(write_read_write(path, c1, c2)), b"first")
-      self.assertEqual(self.evaluate(io_ops.read_file(path)), b"second")
+      self.assertEqual(
+          self.evaluate(write_read_write(path, c1, c2)), b"first", msg=tag
+      )
+      self.assertEqual(
+          self.evaluate(io_ops.read_file(path)), b"second", msg=tag
+      )
 
   def testMixedVariableAndFileWriteOrderedBeforeReadFile(self):
     v1 = resource_variable_ops.ResourceVariable(0)

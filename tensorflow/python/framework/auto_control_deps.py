@@ -616,6 +616,10 @@ class AutomaticControlDependencies(object):
           if last_file_write is not None:
             op._add_control_input(last_file_write)
           file_reads_since_last_write.append(op)
+          # Include consumed file reads in control_outputs so function inlining
+          # with OutputControlSource::kControlOutputs keeps W -> R -> W order.
+          if any(output.consumers() for output in op.outputs):
+            ops_which_must_run.add(op)
 
       # Ensure ordering of collective ops
       manager_ids = collective_manager_ids_from_op(op)
