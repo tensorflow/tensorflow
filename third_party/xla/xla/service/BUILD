@@ -3122,6 +3122,7 @@ xla_cc_test(
         ":tuple_util",
         "//xla:shape_tree",
         "//xla:shape_util",
+        "//xla:xla_data_proto_cc",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/parser:hlo_parser",
         "//xla/hlo/testlib:hlo_hardware_independent_test_base",
