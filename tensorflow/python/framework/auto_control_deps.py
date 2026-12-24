@@ -458,7 +458,9 @@ class AutomaticControlDependencies(object):
 
     outer_graph = getattr(self._graph, "outer_graph", None)
     if outer_graph is not None:
-      self._graph._add_control_dependencies = outer_graph._add_control_dependencies
+      self._graph._add_control_dependencies = (
+          outer_graph._add_control_dependencies
+      )
     else:
       self._graph._add_control_dependencies = False
     self._graph.experimental_acd_manager = None
