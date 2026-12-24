@@ -595,6 +595,21 @@ class TransposeTest(test.TestCase):
       xt = array_ops.transpose(x, conjugate=True)
       self.assertAllEqual(xt, x)
 
+  def testStringTranspose(self):
+    # array_ops.transpose routes non-complex conjugate=True to Transpose;
+    # DoConjugateTranspose on DT_STRING is tested in
+    # tensorflow/core/kernels/transpose_functor_cpu_test.cc (#125665).
+    with self.cached_session(use_gpu=False):
+      scalar = constant_op.constant("hello", dtype=dtypes.string, shape=[])
+      empty_perm = constant_op.constant([], dtype=dtypes.int32)
+      self.assertAllEqual(array_ops.transpose(scalar), scalar)
+      self.assertAllEqual(
+          array_ops.transpose(scalar, perm=empty_perm, conjugate=True), scalar)
+      vec = constant_op.constant(["foo", "bar"], dtype=dtypes.string)
+      self.assertAllEqual(array_ops.transpose(vec, perm=[0]), vec)
+      empty = constant_op.constant([], dtype=dtypes.string)
+      self.assertAllEqual(array_ops.transpose(empty), empty)
+
   def _testError(self, x, p, err):
     with self.cached_session():
       with self.assertRaisesOpError(err):
