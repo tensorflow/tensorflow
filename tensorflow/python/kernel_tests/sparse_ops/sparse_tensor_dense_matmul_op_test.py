@@ -253,6 +253,179 @@ class SparseTensorDenseMatMulTest(test.TestCase):
             y = y.transpose() if adjoint_b else y
             self._testMatmul(x, y, adjoint_a, adjoint_b)
 
+  @test_util.run_in_graph_and_eager_modes
+  def testDenseTimesSparse(self):
+    real_dtypes = (
+        dtypes.float16,
+        dtypes.bfloat16,
+        dtypes.float32,
+        dtypes.float64,
+    )
+    complex_dtypes = (dtypes.complex64, dtypes.complex128)
+    a_real_vals = [[1.0, 3.0], [0.0, 5.0]]
+    a_imag_vals = [[2.0, -1.0], [4.0, 2.0]]
+    b_real_vals = [[2.0, 0.0], [1.0, 4.0]]
+    b_imag_vals = [[-1.0, 0.0], [3.0, 1.0]]
+    b_indices = np.array([[0, 0], [1, 0], [1, 1]], dtype=np.int64)
+
+    for dtype in real_dtypes + complex_dtypes:
+      if dtype in complex_dtypes:
+        a_base = math_ops.complex(
+            constant_op.constant(a_real_vals, dtype=dtype.real_dtype),
+            constant_op.constant(a_imag_vals, dtype=dtype.real_dtype),
+        )
+        b_base = math_ops.complex(
+            constant_op.constant(b_real_vals, dtype=dtype.real_dtype),
+            constant_op.constant(b_imag_vals, dtype=dtype.real_dtype),
+        )
+        b_nz_np = np.array(
+            [2.0 - 1.0j, 1.0 + 3.0j, 4.0 + 1.0j],
+            dtype=dtype.as_numpy_dtype,
+        )
+      else:
+        a_base = constant_op.constant(a_real_vals, dtype=dtype)
+        b_base = constant_op.constant(b_real_vals, dtype=dtype)
+        b_nz_np = np.array([2.0, 1.0, 4.0], dtype=dtype.as_numpy_dtype)
+
+      b_nz = constant_op.constant(b_nz_np, dtype=dtype)
+      sp_b = sparse_tensor.SparseTensor(
+          indices=b_indices, values=b_nz, dense_shape=[2, 2]
+      )
+      sp_b_val = sparse_tensor.SparseTensorValue(
+          indices=b_indices, values=b_nz_np, dense_shape=[2, 2]
+      )
+
+      tol = 1e-2 if dtype in (dtypes.float16, dtypes.bfloat16) else 1e-5
+      for adjoint_a in (False, True):
+        for adjoint_b in (False, True):
+          expected = math_ops.matmul(
+              a_base, b_base, adjoint_a=adjoint_a, adjoint_b=adjoint_b
+          )
+          for b_arg in (sp_b, sp_b_val):
+            got = sparse_ops.sparse_tensor_dense_matmul(
+                a_base, b_arg, adjoint_a=adjoint_a, adjoint_b=adjoint_b
+            )
+            self.assertEqual(got.dtype, dtype)
+            self.assertAllClose(expected, got, rtol=tol, atol=tol)
+
+  @test_util.run_in_graph_and_eager_modes
+  def testDenseTimesSparseEdgeCases(self):
+    all_dtypes = (
+        dtypes.float16,
+        dtypes.bfloat16,
+        dtypes.float32,
+        dtypes.float64,
+        dtypes.complex64,
+        dtypes.complex128,
+    )
+    empty_idx = array_ops.zeros([0, 2], dtype=dtypes.int64)
+    for dtype in all_dtypes:
+      empty_vals = constant_op.constant([], dtype=dtype)
+      sp_empty = sparse_tensor.SparseTensor(
+          indices=empty_idx, values=empty_vals, dense_shape=[2, 3]
+      )
+      a = constant_op.constant([[1.0, 2.0], [3.0, 4.0]], dtype=dtype)
+      out_empty = sparse_ops.sparse_tensor_dense_matmul(a, sp_empty)
+      self.assertAllEqual(out_empty, array_ops.zeros([2, 3], dtype=dtype))
+
+      a_zero_rows = array_ops.zeros([0, 2], dtype=dtype)
+      sp_nonempty = sparse_tensor.SparseTensor(
+          indices=[[0, 0]],
+          values=constant_op.constant([1.0], dtype=dtype),
+          dense_shape=[2, 3],
+      )
+      out_zero_rows = sparse_ops.sparse_tensor_dense_matmul(
+          a_zero_rows, sp_nonempty
+      )
+      self.assertAllEqual(out_zero_rows, array_ops.zeros([0, 3], dtype=dtype))
+
+      a_zero_inner = array_ops.zeros([2, 0], dtype=dtype)
+      sp_zero_inner = sparse_tensor.SparseTensor(
+          indices=empty_idx, values=empty_vals, dense_shape=[0, 3]
+      )
+      out_zero_inner = sparse_ops.sparse_tensor_dense_matmul(
+          a_zero_inner, sp_zero_inner
+      )
+      self.assertAllEqual(out_zero_inner, array_ops.zeros([2, 3], dtype=dtype))
+
+    for dtype in (
+        dtypes.float16,
+        dtypes.bfloat16,
+        dtypes.float32,
+        dtypes.float64,
+    ):
+      a_neg_zero = constant_op.constant([[-0.0, 0.0]], dtype=dtype)
+      sp_unit = sparse_tensor.SparseTensor(
+          indices=[[0, 0]],
+          values=constant_op.constant([1.0], dtype=dtype),
+          dense_shape=[2, 1],
+      )
+      out_neg_zero = sparse_ops.sparse_tensor_dense_matmul(a_neg_zero, sp_unit)
+      self.assertAllEqual(out_neg_zero, array_ops.zeros([1, 1], dtype=dtype))
+
+      a_special = constant_op.constant(
+          [[float("nan"), 1.0, 1.0]], dtype=dtype
+      )
+      sp_special = sparse_tensor.SparseTensor(
+          indices=[[0, 0], [1, 1], [2, 2]],
+          values=constant_op.constant(
+              [1.0, float("inf"), float("-inf")], dtype=dtype
+          ),
+          dense_shape=[3, 3],
+      )
+      out_special = sparse_ops.sparse_tensor_dense_matmul(
+          a_special, sp_special
+      )
+      self.assertAllEqual(
+          math_ops.is_nan(out_special), [[True, False, False]]
+      )
+      self.assertAllEqual(
+          out_special[:, 1:],
+          constant_op.constant([[float("inf"), float("-inf")]], dtype=dtype),
+      )
+
+    for dtype in (dtypes.complex64, dtypes.complex128):
+      a_c = math_ops.complex(
+          constant_op.constant([[1.0, float("nan")]], dtype=dtype.real_dtype),
+          constant_op.constant([[2.0, 0.0]], dtype=dtype.real_dtype),
+      )
+      sp_c = sparse_tensor.SparseTensor(
+          indices=[[0, 0], [1, 1]],
+          values=math_ops.complex(
+              constant_op.constant(
+                  [float("inf"), 1.0], dtype=dtype.real_dtype
+              ),
+              constant_op.constant([0.0, 0.0], dtype=dtype.real_dtype),
+          ),
+          dense_shape=[2, 2],
+      )
+      out_c = sparse_ops.sparse_tensor_dense_matmul(a_c, sp_c)
+      self.assertAllEqual(
+          math_ops.is_nan(math_ops.real(out_c)), [[False, True]]
+      )
+      self.assertAllEqual(
+          out_c[:, :1],
+          math_ops.complex(
+              constant_op.constant([[float("inf")]], dtype=dtype.real_dtype),
+              constant_op.constant([[float("inf")]], dtype=dtype.real_dtype),
+          ),
+      )
+
+  @test_util.run_in_graph_and_eager_modes
+  def testBothOperandsSparseRaisesTypeError(self):
+    indices = np.array([[0, 0]], dtype=np.int64)
+    values = np.array([1.0 + 2.0j], dtype=np.complex64)
+    sp_st = sparse_tensor.SparseTensor(
+        indices=indices, values=values, dense_shape=[1, 1]
+    )
+    sp_val = sparse_tensor.SparseTensorValue(
+        indices=indices, values=values, dense_shape=[1, 1]
+    )
+    for lhs in (sp_st, sp_val):
+      for rhs in (sp_st, sp_val):
+        with self.assertRaisesRegex(TypeError, "Only one of"):
+          self.evaluate(sparse_ops.sparse_tensor_dense_matmul(lhs, rhs))
+
 
 def _sparse_tensor_dense_vs_dense_matmul_benchmark_dense(x, y, adjoint_a,
                                                          adjoint_b):
