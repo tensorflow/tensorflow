@@ -25,6 +25,7 @@ from tensorflow.python.framework import dtypes
 from tensorflow.python.framework import errors
 from tensorflow.python.framework import ops
 from tensorflow.python.framework import tensor
+from tensorflow.python.framework import tensor_util
 from tensorflow.python.framework import test_util
 from tensorflow.python.ops import array_ops
 from tensorflow.python.ops import collective_ops
@@ -91,6 +92,73 @@ class FunctionTest(xla_test.XLATestCase):
         self.assertIn('_XlaRun', [n.op for n in graphs[0].node])
       else:
         self.assertNotIn('_XlaRun', [n.op for n in graphs[0].node])
+
+  def testBoundedSequentialTensorArrayWrites(self):
+    def kernel():
+      ta = tensor_array_ops.TensorArray(dtypes.int32, size=0, dynamic_size=True)
+      _, result = while_loop.while_loop(
+          lambda i, _: i < 5,
+          lambda i, arr: (i + 1, arr.write(i, i * i + 1)),
+          [constant_op.constant(0), ta])
+      return result.stack(), ta.size()
+
+    compiled = polymorphic_function.function(kernel, jit_compile=True)
+    values, original_size = compiled()
+    self.assertAllEqual(kernel()[0], values)
+    self.assertAllEqual([1, 2, 5, 10, 17], values)
+    self.assertAllEqual(polymorphic_function.function(kernel)()[1],
+                        original_size)
+    self.assertAllEqual(0, original_size)
+
+  def testTensorArrayReserveSkipsOtherWritePatterns(self):
+    for case in ('early_exit', 'sparse', 'observed_length', 'stride_two'):
+      with self.subTest(case=case):
+        @polymorphic_function.function(jit_compile=True)
+        def kernel(stop):
+          ta = tensor_array_ops.TensorArray(
+              dtypes.int32, size=0, dynamic_size=True)
+
+          def cond_fn(i, arr):
+            del arr
+            if case == 'early_exit':
+              return math_ops.logical_and(i < 5, i < stop)
+            return i < 5
+
+          def body(i, arr):
+            index = i + 1 if case == 'sparse' else i
+            value = arr.size() if case == 'observed_length' else i
+            stride = 2 if case == 'stride_two' else 1
+            return i + stride, arr.write(index, value)
+
+          return while_loop.while_loop(
+              cond_fn, body, [constant_op.constant(0), ta])[1].stack()
+
+        graph = kernel.get_concrete_function(constant_op.constant(2)).graph
+        loop, = [op for op in graph.get_operations()
+                 if op.type in ('StatelessWhile', 'While')]
+        handle, = [arg for arg in loop.inputs if arg.dtype == dtypes.variant]
+        self.assertEqual(handle.op.type, 'TensorListReserve')
+        self.assertEqual(tensor_util.constant_value(handle.op.inputs[1]), 0)
+
+  def testTensorArrayReserveWithAliasedBodyOutput(self):
+    @polymorphic_function.function(jit_compile=True)
+    def kernel():
+      empty = tensor_array_ops.TensorArray(
+          dtypes.int32, size=0, dynamic_size=True)
+
+      def body(i, arr, previous):
+        del previous
+        return i + 1, arr.write(i, i), arr
+
+      _, result, previous = while_loop.while_loop(
+          lambda i, *_: i < 3, body, [constant_op.constant(0), empty, empty])
+      return result.stack(), previous.size()
+
+    graph = kernel.get_concrete_function().graph
+    loop, = [op for op in graph.get_operations()
+             if op.type in ('StatelessWhile', 'While')]
+    first, second = [arg for arg in loop.inputs if arg.dtype == dtypes.variant]
+    self.assertIs(first, second)
 
   def testBasic(self):
     with ops.device('device:{}:0'.format(self.device)):

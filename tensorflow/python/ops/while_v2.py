@@ -276,6 +276,16 @@ def while_loop(cond,
                               len(flattened_loop_vars))
     _check_inputs_outputs_types_match(body_graph, flattened_loop_vars)
 
+    graph = ops.get_default_graph()
+    if graph.building_function and util_v1.GraphOrParentsInXlaContext(graph):
+      dynamic_slots = [
+          i for i, var in enumerate(flat_orig_loop_vars, first_loop_var_index)
+          if isinstance(var, tensor_array_ops.TensorArray) and var.dynamic_size
+      ]
+      if dynamic_slots:
+        _reserve_sequential_tensor_arrays(
+            flattened_loop_vars, dynamic_slots, cond_graph, body_graph)
+
     with ops.control_dependencies(
         list(cond_graph.function_captures.control) + list(
             body_graph.function_captures.control)):
@@ -1260,6 +1270,65 @@ def _check_shapes_compat(flat_output_tensors, flat_shape_invariants,
           f"but has shape {t.shape} after one iteration. To allow the shape to "
           "vary across iterations, use the `shape_invariants` argument of "
           "tf.while_loop to specify a less-specific shape.")
+
+
+def _reserve_sequential_tensor_arrays(loop_vars, slots, cond_graph, body_graph):
+  """Preallocates an XLA TensorArray when every slot is written exactly once."""
+  def scalar_int32(t):
+    if (isinstance(t, ops.SymbolicTensor) and t.op.type == "Const" and
+        t.dtype == dtypes.int32 and t.shape.rank == 0):
+      return int(tensor_util.MakeNdarray(t.op.get_attr("value")))
+    return None
+
+  def returned_value(t):
+    # Automatic control dependencies wrap function returns in Identity.
+    return t.op.inputs[0] if t.op.type == "Identity" else t
+
+  predicate = returned_value(cond_graph.outputs[0]).op
+  if predicate.type != "Less":
+    return
+  counter, limit = predicate.inputs
+  capacity = scalar_int32(limit)
+  if capacity is None or capacity <= 0:
+    return
+  counter_slot = next((i for i, arg in enumerate(cond_graph.inputs)
+                       if arg is counter), None)
+  if (counter_slot is None or scalar_int32(loop_vars[counter_slot]) != 0 or
+      loop_vars[counter_slot].graph is not ops.get_default_graph()):
+    return
+  increment = returned_value(body_graph.outputs[counter_slot]).op
+  body_counter = body_graph.inputs[counter_slot]
+  if (increment.type not in ("Add", "AddV2") or
+      increment.inputs[0] is not body_counter or
+      scalar_int32(increment.inputs[1]) != 1):
+    return
+
+  for slot in slots:
+    flow = loop_vars[slot]
+    if (not isinstance(flow, ops.SymbolicTensor) or
+        flow.graph is not ops.get_default_graph() or
+        flow.op.type != "TensorListReserve" or
+        scalar_int32(flow.op.inputs[1]) != 0 or
+        cond_graph.inputs[slot].consumers()):
+      continue
+    source = body_graph.inputs[slot]
+    output = body_graph.outputs[slot]
+    written = returned_value(output)
+    write = written.op
+    if (write.type != "TensorListSetItem" or
+        not write.get_attr("resize_if_index_out_of_bounds") or
+        write.inputs[0] is not source or write.inputs[1] is not body_counter or
+        source.consumers() != [write]):
+      continue
+    # The increased initial length must be unobservable inside the loop.
+    if (written.consumers() != ([] if output is written else [output.op]) or
+        (output is not written and output.consumers()) or
+        any(t is source or t is written or t is output
+            for i, t in enumerate(body_graph.outputs) if i != slot)):
+      continue
+    with ops.control_dependencies([flow]):
+      loop_vars[slot] = list_ops.tensor_list_reserve(
+          flow.op.inputs[0], capacity, flow.op.get_attr("element_dtype"))
 
 
 def _check_num_inputs_outputs(cond_graph, body_graph, num_flattened_loop_vars):
