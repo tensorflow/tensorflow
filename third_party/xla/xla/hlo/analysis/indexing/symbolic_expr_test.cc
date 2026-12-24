@@ -428,6 +428,14 @@ TEST_F(SymbolicExprTest, Canonicalization_DivMod) {
   // Pattern: (X floordiv C) * C + X mod C -> X
   EXPECT_EQ(((v0 / 16 * 16) + (v0 % 16)).Canonicalize().ToString(), "v0");
 
+  // Common-factor division and remainder (mul < divisor).
+  EXPECT_EQ(((v0 * 128) / 1024).Canonicalize().ToString(), "v0 / 8");
+  EXPECT_EQ(((v0 * 128) % 1024).Canonicalize().ToString(), "(v0 mod 8) * 128");
+
+  // Pattern: (X floordiv C) * (C * Y) + (X mod C) * Y -> X * Y (Y > 1).
+  EXPECT_EQ((((v0 / 8) * 1024) + ((v0 % 8) * 128)).Canonicalize().ToString(),
+            "v0 * 128");
+
   // Test ceilDiv with negative divisor.
   EXPECT_EQ((v0.ceilDiv(-1)).Canonicalize().ToString(), "-v0");
   EXPECT_EQ((v0.ceilDiv(-2)).Canonicalize().ToString(), "-(v0 / 2)");

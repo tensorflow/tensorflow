@@ -31,6 +31,7 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
+#include "absl/strings/substitute.h"
 #include "absl/types/span.h"
 #include "llvm/ADT/SmallVector.h"
 #include "mlir/IR/MLIRContext.h"
@@ -5087,6 +5088,97 @@ INSTANTIATE_TEST_SUITE_P(
               }
             )"}),
     [](const ::testing::TestParamInfo<CollectiveNegativeOffsetCase>& info) {
+      return info.param.name;
+    });
+
+struct SplitMergeReshapeCase {
+  std::string name;
+  int64_t tile_width;
+  int64_t split_row_length;
+  absl::string_view expected_split;
+  absl::string_view expected_merge;
+};
+
+class SplitMergeReshapeTest
+    : public TilePropagationTest,
+      public ::testing::WithParamInterface<SplitMergeReshapeCase> {};
+
+TEST_P(SplitMergeReshapeTest,
+       CanPropagateToOutputsThroughSplitAndMergeReshapes) {
+  const SplitMergeReshapeCase& test_case = GetParam();
+  const int64_t n = 32 * test_case.tile_width;
+  const int64_t num_split_rows = n / test_case.split_row_length;
+  HloInstruction* merge = ParseAndGetRoot(absl::Substitute(
+      R"hlo(
+        HloModule m
+        ENTRY e {
+          lhs = f32[128, 64] parameter(0)
+          rhs = f32[64, $0] parameter(1)
+          dot = f32[128, $0] dot(lhs, rhs),
+            lhs_contracting_dims={1}, rhs_contracting_dims={0}
+          split = f32[128, $1, $2] reshape(dot)
+          ROOT merge = f32[128, $0] reshape(split)
+        }
+      )hlo",
+      n, num_split_rows, test_case.split_row_length));
+  const HloInstruction* split = merge->operand(0);
+  const HloInstruction* dot = split->operand(0);
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*HloFusionAdaptor::ForInstruction(dot),
+                          &mlir_context_));
+  ASSERT_OK(tiling_space->AssignTileSizes({64, test_case.tile_width, 64}));
+
+  ASSERT_OK_AND_ASSIGN(
+      Tiles split_tiles,
+      PropagateTileToOutput(*tiling_space, *split,
+                            tiling_space->tiled_roots()[0], 0));
+  ASSERT_EQ(split_tiles.size(), 1);
+  EXPECT_THAT(split_tiles, MatchToString(test_case.expected_split));
+
+  EXPECT_THAT(PropagateTileToOutput(*tiling_space, *merge, split_tiles[0], 0),
+              IsOkAndHolds(MatchToString(test_case.expected_merge)));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    SplitMergeReshapes, SplitMergeReshapeTest,
+    ::testing::Values(SplitMergeReshapeCase{
+                          /*name=*/"TileWidthDivisibleBySplitRow",
+                          /*tile_width=*/64,
+                          /*split_row_length=*/16,
+                          /*expected_split=*/R"(
+              0) (tid_0, tid_1, tid_2)
+                -> offsets [tid_0 * 64, tid_1 * 4, 0]
+                   sizes [64, 4, 16]
+                   strides [1, 1, 1]
+                   upper bounds [128, tid_1 * 4 + 4, 16]
+            )",
+                          /*expected_merge=*/R"(
+              0) (tid_0, tid_1, tid_2)
+                -> offsets [tid_0 * 64, tid_1 * 64]
+                   sizes [64, 64]
+                   strides [1, 1]
+                   upper bounds [128, tid_1 * 64 + 64]
+            )"},
+                      SplitMergeReshapeCase{/*name=*/"TileWidthDividesSplitRow",
+                                            /*tile_width=*/128,
+                                            /*split_row_length=*/1024,
+                                            /*expected_split=*/R"(
+              0) (tid_0, tid_1, tid_2)
+                -> offsets [tid_0 * 64, tid_1 / 8, (tid_1 mod 8) * 128]
+                   sizes [64, 1, 128]
+                   strides [1, 1, 1]
+                   upper bounds [128, tid_1 / 8 + 1, (tid_1 mod 8) * 128 + 128]
+            )",
+                                            /*expected_merge=*/R"(
+              0) (tid_0, tid_1, tid_2)
+                -> offsets [tid_0 * 64, tid_1 * 128]
+                   sizes [64, 128]
+                   strides [1, 1]
+                   upper bounds [128, tid_1 * 128 + 128]
+            )"}),
+    [](const ::testing::TestParamInfo<SplitMergeReshapeCase>& info) {
       return info.param.name;
     });
 
