@@ -76,7 +76,7 @@ class DecodeCompressedOp : public OpKernel {
       return;
     }
     if (compression_type_ == "ZSTD") {
-      ZstdDecompressor zstd_decompressor;
+      static thread_local ZstdDecompressor zstd_decompressor;
       for (int64_t i = 0; i < bytes_flat.size(); i++) {
         OP_REQUIRES_OK(context,
                        zstd_decompressor.Decode(bytes_flat(i), output_flat(i)));
@@ -270,10 +270,11 @@ class DecodeCompressedOp : public OpKernel {
   // NOLINTEND(misc-include-cleaner)
 
   // Lazily allocates a `ZSTD_DCtx` on the first element that passes the frame
-  // header and size checks, then reuses it for later elements in the same
-  // `Compute()` call. This avoids per-element `ZSTD_createDCtx()` and
-  // `ZSTD_freeDCtx()` allocation churn while keeping `OpKernel` stateless
-  // across concurrent `Compute()` calls.
+  // header and size checks, then reuses it across `Compute()` calls on the
+  // same thread via `thread_local` storage. This avoids per-element and
+  // per-call `ZSTD_createDCtx()`/`ZSTD_freeDCtx()` allocation churn while
+  // keeping `OpKernel` stateless across concurrent `Compute()` calls. The
+  // context is freed via `ZSTD_freeDCtx()` when the thread exits.
   class ZstdDecompressor {
    public:
     ZstdDecompressor() = default;
