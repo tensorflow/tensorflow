@@ -318,7 +318,13 @@ class GraphViewInternal {
   }
 
  protected:
-  explicit GraphViewInternal(GraphDefT* graph) : graph_(graph) {}
+  explicit GraphViewInternal(GraphDefT* graph) : graph_(graph) {
+    const int num_nodes = graph_->node_size();
+    nodes_.reserve(num_nodes);
+    fanouts_.reserve(num_nodes);
+    max_regular_input_port_.reserve(num_nodes);
+    max_regular_output_port_.reserve(num_nodes);
+  }
 
   absl::Status AddUniqueNode(NodeDefT* node) {
     auto inserted = nodes_.emplace(node->name(), node);
