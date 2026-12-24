@@ -835,7 +835,20 @@ cc_library(
     deps = [
         ":platform",
         ":types",
+        "@com_google_absl//absl/strings:string_view",
         "@highwayhash//:sip_hash",
+    ],
+)
+
+tf_cc_test(
+    name = "strong_hash_test",
+    size = "small",
+    srcs = ["strong_hash_test.cc"],
+    deps = [
+        ":strong_hash",
+        "//tensorflow/core:test",
+        "//tensorflow/core:test_main",
+        "@com_google_absl//absl/strings:string_view",
     ],
 )
 

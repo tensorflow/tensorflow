@@ -6130,7 +6130,10 @@ tf_kernel_library(
         "string_to_hash_bucket_fast_op.h",
         "string_to_hash_bucket_op.h",
     ],
-    deps = STRING_DEPS,
+    deps = STRING_DEPS + [
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings:string_view",
+    ],
 )
 
 tf_kernel_library(

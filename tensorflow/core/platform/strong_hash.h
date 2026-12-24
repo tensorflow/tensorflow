@@ -16,6 +16,10 @@ limitations under the License.
 #ifndef TENSORFLOW_CORE_PLATFORM_STRONG_HASH_H_
 #define TENSORFLOW_CORE_PLATFORM_STRONG_HASH_H_
 
+#include <cstdint>
+#include <string>
+
+#include "absl/strings/string_view.h"
 #include "highwayhash/sip_hash.h"  // from @highwayhash
 #include "highwayhash/state_helpers.h"  // from @highwayhash
 #include "tensorflow/core/platform/platform.h"
@@ -38,6 +42,18 @@ inline uint64_t StrongKeyedHash(const uint64_t (&key)[2],
                                 const std::string& s) {
   return highwayhash::StringHasher<highwayhash::SipHashState>()(
       {key[0], key[1]}, s);
+}
+
+// Same hash as StrongKeyedHash, without requiring a std::string. Kept as a
+// separate name to avoid ambiguous overloads (e.g., tstring or braced
+// {ptr, len} arguments) and preserve StrongKeyedHash's function-pointer type.
+inline uint64_t StrongKeyedHashView(const uint64_t (&key)[2],
+                                    absl::string_view s) {
+  // Avoid passing nullptr to older highwayhash versions that call memcpy with
+  // length 0 on empty inputs.
+  const char* data = s.empty() ? "" : s.data();
+  return highwayhash::ComputeHash<highwayhash::SipHashState>({key[0], key[1]},
+                                                             data, s.size());
 }
 
 }  // namespace tensorflow

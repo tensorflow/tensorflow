@@ -63,6 +63,6 @@ REGISTER_KERNEL_BUILDER(Name("StringToHashBucket").Device(DEVICE_CPU),
                         LegacyStringToHashBucketOp);
 
 REGISTER_KERNEL_BUILDER(Name("StringToHashBucketStrong").Device(DEVICE_CPU),
-                        StringToKeyedHashBucketOp<StrongKeyedHash>);
+                        StringToKeyedHashBucketOp<StrongKeyedHashView>);
 
 }  // namespace tensorflow
