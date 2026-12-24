@@ -233,6 +233,26 @@ REGISTER_XLA_OP(Name("DummyDuplicateOp").Device(DEVICE_CPU_XLA_JIT),
 REGISTER_XLA_OP(Name("DummyDuplicateOp").Device(DEVICE_GPU_XLA_JIT),
                 DummyDuplicateOp);
 
+class DummyHostTransferOp : public XlaOpKernel {
+ public:
+  explicit DummyHostTransferOp(OpKernelConstruction* ctx) : XlaOpKernel(ctx) {}
+  void Compile(XlaOpKernelContext* ctx) override {
+    xla::ChannelHandle handle;
+    handle.set_handle(1);
+    handle.set_type(xla::ChannelHandle::HOST_TO_DEVICE);
+    xla::XlaOp recv = xla::RecvFromHost(
+        xla::CreateToken(ctx->builder()),
+        xla::ShapeUtil::MakeShapeWithDenseLayout(xla::S32, {2}, {0}), handle);
+    ctx->SetOutput(0, xla::Add(ctx->Input(0), xla::GetTupleElement(recv, 0)));
+  }
+};
+
+REGISTER_OP("DummyHostTransferOp")
+    .Input("input: int32")
+    .Output("output: int32");
+REGISTER_XLA_OP(Name("DummyHostTransferOp").Device(DEVICE_CPU_XLA_JIT),
+                DummyHostTransferOp);
+
 // Tests compilation and execution of an empty graph.
 TEST_F(XlaCompilerTest, EmptyReturnValues) {
   XlaCompiler compiler(DefaultOptions());
@@ -2516,6 +2536,46 @@ TEST_F(XlaCompilerTest,
   EXPECT_EQ(tanh->opcode(), xla::HloOpcode::kTanh);
   // Propagation is left to the outer GSPMD compilation.
   EXPECT_FALSE(tanh->has_sharding());
+}
+
+TEST_F(XlaCompilerTest, SetsHasHostTransfersFlag) {
+  XlaCompiler::Argument arg_desc;
+  arg_desc.kind = XlaCompiler::Argument::kParameter;
+  arg_desc.type = DT_INT32;
+  arg_desc.shape = TensorShape({2});
+  XlaCompiler compiler(DefaultOptions());
+
+  auto compile = [&](bool with_host_transfer) -> absl::StatusOr<bool> {
+    auto graph = std::make_unique<Graph>(OpRegistry::Global());
+    Node* node = nullptr;
+    TF_RETURN_IF_ERROR(NodeBuilder("arg", "_Arg")
+                           .Attr("T", DT_INT32)
+                           .Attr("index", 0)
+                           .Finalize(graph.get(), &node));
+    if (with_host_transfer) {
+      TF_RETURN_IF_ERROR(NodeBuilder("recv", "DummyHostTransferOp")
+                             .Input(node)
+                             .Finalize(graph.get(), &node));
+    }
+    Node* retval = nullptr;
+    TF_RETURN_IF_ERROR(NodeBuilder("retval", "_Retval")
+                           .Input(node)
+                           .Attr("T", DT_INT32)
+                           .Attr("index", 0)
+                           .Finalize(graph.get(), &retval));
+    FixupSourceAndSinkEdges(graph.get());
+
+    XlaCompiler::CompilationResult result;
+    TF_RETURN_IF_ERROR(compiler.CompileGraph(XlaCompiler::CompileOptions(),
+                                             "test", std::move(graph),
+                                             {arg_desc}, &result));
+    return result.has_host_transfers;
+  };
+
+  TF_ASSERT_OK_AND_ASSIGN(bool without_host_transfer, compile(false));
+  EXPECT_FALSE(without_host_transfer);
+  TF_ASSERT_OK_AND_ASSIGN(bool with_host_transfer, compile(true));
+  EXPECT_TRUE(with_host_transfer);
 }
 
 }  // namespace

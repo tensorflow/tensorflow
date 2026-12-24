@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "tensorflow/compiler/jit/xla_platform_info.h"
 
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -23,19 +24,23 @@ limitations under the License.
 #include <vector>
 
 #include "absl/algorithm/container.h"
+#include "absl/base/no_destructor.h"
 #include "absl/status/status.h"
 #include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
+#include "absl/synchronization/mutex.h"
 #include "tensorflow/compiler/jit/device_executable_persistor.h"
 #include "tensorflow/compiler/jit/flags.h"
 #include "tensorflow/compiler/jit/pjrt_device_compiler_client.h"
 #include "tensorflow/compiler/jit/xla_compile_util.h"
 #include "tensorflow/compiler/jit/xla_device_compiler_client.h"
+#include "tensorflow/compiler/tf2xla/xla_op_registry.h"
 #include "xla/client/client_library.h"
 #include "xla/client/local_client.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/service/compiler.h"
 #include "xla/stream_executor/platform_manager.h"
+#include "xla/tsl/framework/device_id_utils.h"
 #include "xla/tsl/framework/device_type.h"
 #include "tensorflow/core/framework/function.h"
 #include "tensorflow/core/framework/op_kernel.h"
@@ -150,6 +155,18 @@ absl::Status GetCompilationDeviceTypeAndPjRtClient(
                       GetOrCreatePjRtClient(device_type, allowed_gpus));
 
   return absl::OkStatus();
+}
+
+absl::Mutex* GetComputeStreamEnqueueMutex(const std::string& device_type,
+                                          int logical_device_id) {
+  if (logical_device_id < 0) {
+    return nullptr;
+  }
+  static absl::NoDestructor<absl::Mutex> mu;
+  static absl::NoDestructor<std::map<std::pair<std::string, int>, absl::Mutex>>
+      stream_mutexes;
+  absl::MutexLock lock(*mu);
+  return &(*stream_mutexes)[{device_type, logical_device_id}];
 }
 }  // namespace
 
@@ -370,16 +387,19 @@ XlaPlatformInfo XlaPlatformInfoFromDevice(DeviceBase* device_base) {
   const XlaDevice::Metadata* xla_device_metadata = nullptr;
   const PjRtBaseDevice::Metadata* pjrt_device_metadata = nullptr;
   std::shared_ptr<stream_executor::DeviceAddressAllocator> custom_allocator;
+  int logical_device_id = -1;
 
   const std::string& device_type = device_base->device_type();
   if (device_type == DEVICE_CPU) {
     platform_id = se::host::kHostPlatformId;
   } else if (device_type == DEVICE_GPU) {
-    auto device = static_cast<Device*>(device_base);
-    platform_id = device->tensorflow_accelerator_device_info()
-                      ->stream->parent()
-                      ->GetPlatform()
-                      ->id();
+    const DeviceBase::AcceleratorDeviceInfo* dev_info =
+        device_base->tensorflow_accelerator_device_info();
+    platform_id = dev_info->stream->parent()->GetPlatform()->id();
+    if (dev_info->gpu_id >= 0) {
+      logical_device_id = tsl::GetDeviceIdFromDeviceParsedName(
+          device_base->UnderlyingDevice()->parsed_name());
+    }
   } else if (XlaDevice::GetMetadataFromDevice(device_base, &xla_device_metadata)
                  .ok()) {
     // If we are on an XlaDevice, use the underlying XLA platform's allocator
@@ -394,14 +414,18 @@ XlaPlatformInfo XlaPlatformInfoFromDevice(DeviceBase* device_base) {
     platform_id = xla_device_metadata->platform()->id();
     custom_allocator =
         xla_device_metadata->client()->backend().shared_memory_allocator();
+    if (device_type == DEVICE_XLA_GPU) {
+      logical_device_id = xla_device_metadata->device_ordinal();
+    }
   } else if (auto metadata = PjRtBaseDevice::GetMetadataFromDevice(device_base);
              metadata.ok()) {
     pjrt_device_metadata = *metadata;
   }
 
-  return XlaPlatformInfo(DeviceType(device_type), platform_id,
-                         xla_device_metadata, pjrt_device_metadata,
-                         custom_allocator);
+  return XlaPlatformInfo(
+      DeviceType(device_type), platform_id, xla_device_metadata,
+      pjrt_device_metadata, custom_allocator,
+      GetComputeStreamEnqueueMutex(device_type, logical_device_id));
 }
 
 std::shared_ptr<stream_executor::DeviceAddressAllocator> GetAllocator(

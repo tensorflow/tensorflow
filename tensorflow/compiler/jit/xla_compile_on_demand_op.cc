@@ -46,6 +46,7 @@ limitations under the License.
 #include "xla/client/local_client.h"
 #include "xla/executable_run_options.h"
 #include "xla/hlo/ir/hlo_input_output_alias_config.h"
+#include "xla/hlo/ir/hlo_module.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/tf_pjrt_client.h"
 #include "xla/service/executable.h"
@@ -137,13 +138,18 @@ absl::Status XlaCompileOnDemandOp::Run(
                           p.second.has_value() ? &p.second.value() : nullptr);
   }
 
+  const xla::HloModule& module = executable->executable()->module();
   const xla::HloInputOutputAliasConfig& input_output_alias =
-      executable->executable()->module().input_output_alias_config();
-  absl::StatusOr<std::vector<xla::ExecutionInput>> execution_inputs =
-      launch_context.PopulateInputs(ctx, result, snapshot_ptrs,
-                                    /*missing_ctx_input_prefix=*/0,
-                                    input_output_alias);
-  TF_RETURN_IF_ERROR(execution_inputs.status());
+      module.input_output_alias_config();
+  const bool should_lock_stream = !result->collective_info.has_value();
+  TF_ASSIGN_OR_RETURN(
+      std::vector<xla::ExecutionInput> execution_inputs,
+      platform_info_.RunWithGpuComputeStreamLock(
+          should_lock_stream && platform_info_.UseMultipleStreams(), [&] {
+            return launch_context.PopulateInputs(ctx, result, snapshot_ptrs,
+                                                 /*missing_ctx_input_prefix=*/0,
+                                                 input_output_alias);
+          }));
 
   VLOG(2) << "Executing computation: " << name();
   xla::ExecutableRunOptions run_options;
@@ -160,19 +166,33 @@ absl::Status XlaCompileOnDemandOp::Run(
   run_options.set_intra_op_thread_pool(&ctx->eigen_cpu_device());
   run_options.set_rng_seed(GetXLARandomSeed());
 
-  absl::StatusOr<xla::ExecutionOutput> run_result =
-      executable->Run(std::move(execution_inputs).value(), run_options);
-  TF_RETURN_IF_ERROR(run_result.status());
-  xla::ExecutionOutput execution_output = std::move(run_result).value();
-  absl::StatusOr<std::vector<VariableInfo>> variable_infos =
-      GatherVariableInfo(ctx, *result, 0);
-  TF_RETURN_IF_ERROR(variable_infos.status());
-  TF_RETURN_IF_ERROR(LockVariables(absl::MakeSpan(*variable_infos)));
-  TF_RETURN_IF_ERROR(launch_context.PopulateOutputs(
-      ctx, result, execution_output.ConsumeResult(),
-      /*missing_ctx_input_prefix=*/0, absl::MakeSpan(*variable_infos),
-      input_output_alias, snapshot_ptrs));
-  return absl::OkStatus();
+  absl::StatusOr<xla::ExecutionOutput> run_result;
+  if (stream != nullptr && should_lock_stream &&
+      platform_info_.has_gpu_compute_stream_lock()) {
+    run_result = platform_info_.RunWithGpuComputeStreamLock(
+        /*should_lock=*/true, [&] {
+          return executable->RunAsync(std::move(execution_inputs), run_options);
+        });
+    absl::Status block_status = stream->BlockHostUntilDone();
+    TF_RETURN_IF_ERROR(run_result.status());
+    TF_RETURN_IF_ERROR(block_status);
+  } else {
+    run_result = executable->Run(std::move(execution_inputs), run_options);
+  }
+  TF_ASSIGN_OR_RETURN(xla::ExecutionOutput execution_output,
+                      std::move(run_result));
+  TF_ASSIGN_OR_RETURN(std::vector<VariableInfo> variable_infos,
+                      GatherVariableInfo(ctx, *result, 0));
+  TF_RETURN_IF_ERROR(LockVariables(absl::MakeSpan(variable_infos)));
+  const bool lock_outputs =
+      should_lock_stream && (platform_info_.UseMultipleStreams() ||
+                             module.result_shape().is_dynamic());
+  return platform_info_.RunWithGpuComputeStreamLock(lock_outputs, [&] {
+    return launch_context.PopulateOutputs(
+        ctx, result, execution_output.ConsumeResult(),
+        /*missing_ctx_input_prefix=*/0, absl::MakeSpan(variable_infos),
+        input_output_alias, snapshot_ptrs);
+  });
 }
 
 absl::Status XlaCompileOnDemandOp::Compile(

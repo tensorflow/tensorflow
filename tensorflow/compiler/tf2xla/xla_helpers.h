@@ -193,6 +193,10 @@ struct XlaCompilationResult {
 
   // Information of the collectives encountered during the translation.
   std::optional<CollectiveInfo> collective_info;
+
+  // Whether the compiled HLO module contains host-transfer Send/Recv ops
+  // (e.g., XlaHostCompute, XlaRecvFromHost, XlaSendToHost).
+  bool has_host_transfers = false;
 };
 
 // Resolves the device assignment based on CollectiveInfo.

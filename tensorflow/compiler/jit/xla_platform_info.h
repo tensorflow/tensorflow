@@ -19,7 +19,9 @@ limitations under the License.
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 
+#include "absl/synchronization/mutex.h"
 #include "tensorflow/compiler/jit/device_compiler.h"
 #include "tensorflow/compiler/jit/pjrt_base_device.h"
 #include "tensorflow/compiler/jit/xla_device.h"
@@ -40,12 +42,14 @@ class XlaPlatformInfo {
       const DeviceType device_type, se::Platform::Id platform_id,
       const XlaDevice::Metadata* xla_device_metadata,
       const PjRtBaseDevice::Metadata* pjrt_device_metadata,
-      std::shared_ptr<stream_executor::DeviceAddressAllocator> device_allocator)
+      std::shared_ptr<stream_executor::DeviceAddressAllocator> device_allocator,
+      absl::Mutex* gpu_compute_stream_mu = nullptr)
       : device_type_(device_type),
         platform_id_(platform_id),
         xla_device_metadata_(xla_device_metadata),
         pjrt_device_metadata_(pjrt_device_metadata),
-        device_allocator_(device_allocator) {}
+        device_allocator_(device_allocator),
+        gpu_compute_stream_mu_(gpu_compute_stream_mu) {}
 
   XlaPlatformInfo& operator=(XlaPlatformInfo&& other) = default;
 
@@ -76,6 +80,25 @@ class XlaPlatformInfo {
     return pjrt_device_metadata_;
   }
 
+  bool has_gpu_compute_stream_lock() const {
+    return gpu_compute_stream_mu_ != nullptr;
+  }
+
+  // Runs `fn` under a process-wide mutex keyed by `(device_type, logical GPU
+  // device ID)` when `should_lock` is true (no-op on non-GPU devices). Each
+  // virtual GPU (`tf_device_id`) and `XLA_GPU` device gets its own lock,
+  // matching its compute stream; sessions sharing a logical GPU share the lock.
+  //
+  // The lock is not reentrant. Callers must pass `should_lock=false` for
+  // modules with cross-device collectives or host transfers that may block on
+  // work targeting the same logical GPU, and must not acquire resource variable
+  // locks inside `fn`.
+  template <typename Fn>
+  decltype(auto) RunWithGpuComputeStreamLock(bool should_lock, Fn&& fn) const {
+    absl::MutexLockMaybe lock(should_lock ? gpu_compute_stream_mu_ : nullptr);
+    return std::forward<Fn>(fn)();
+  }
+
  private:
   DeviceType device_type_;
   se::Platform::Id platform_id_;
@@ -96,6 +119,11 @@ class XlaPlatformInfo {
   // The allocator is of unknown provenance; keep it in a shared pointer to
   // set an artificial refcount of one.
   std::shared_ptr<stream_executor::DeviceAddressAllocator> device_allocator_;
+
+  // Per-compute-stream mutex (keyed by device type and logical GPU device ID)
+  // for serializing host-side compute stream enqueueing, or nullptr on non-GPU
+  // devices. Process-lifetime; not owned.
+  absl::Mutex* gpu_compute_stream_mu_ = nullptr;
 
   XlaPlatformInfo(const XlaPlatformInfo&) = delete;
   void operator=(const XlaPlatformInfo&) = delete;

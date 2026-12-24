@@ -1530,6 +1530,18 @@ void IncreasePrecisionsToAvoidTF32(xla::HloModuleProto& module) {
   }
 }
 
+bool HasHostTransfers(const xla::HloModuleProto& module) {
+  for (const xla::HloComputationProto& computation : module.computations()) {
+    for (const xla::HloInstructionProto& instruction :
+         computation.instructions()) {
+      if (instruction.is_host_transfer()) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 }  // namespace
 
 absl::Status XlaCompiler::CompileGraph(
@@ -1733,6 +1745,7 @@ absl::Status XlaCompiler::CompileGraph(
   VLOG(2) << "XLA output shape: "
           << xla::ShapeUtil::HumanStringWithLayout(result->xla_output_shape);
   result->collective_info = context->GetCollectiveInfo();
+  result->has_host_transfers = HasHostTransfers(result->computation->proto());
   return absl::OkStatus();
 }
 

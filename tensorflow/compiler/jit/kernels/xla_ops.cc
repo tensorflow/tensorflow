@@ -61,6 +61,7 @@ limitations under the License.
 #include "xla/client/local_client.h"
 #include "xla/executable_run_options.h"
 #include "xla/hlo/ir/hlo_input_output_alias_config.h"
+#include "xla/hlo/ir/hlo_module.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/service/executable.h"
 #include "xla/stream_executor/host/host_platform_id.h"
@@ -341,7 +342,8 @@ absl::StatusOr<xla::ExecutionOutput> RunExecutable(
     const XlaComputationLaunchContext& launch_context,
     std::vector<xla::ExecutionInput> execution_inputs,
     xla::ExecutableRunOptions run_options, xla::LocalExecutable* executable,
-    OpKernelContext* ctx, stream_executor::DeviceAddressAllocator* allocator) {
+    OpKernelContext* ctx, stream_executor::DeviceAddressAllocator* allocator,
+    bool should_lock_stream) {
   VLOG(2) << "Executing Xla Computation.";
   Env* env = Env::Default();
   auto start_time = env->NowMicros();
@@ -360,7 +362,9 @@ absl::StatusOr<xla::ExecutionOutput> RunExecutable(
         executable->Run(std::move(execution_inputs), run_options);
   } else {
     execution_output =
-        executable->RunAsync(std::move(execution_inputs), run_options);
+        platform_info.RunWithGpuComputeStreamLock(should_lock_stream, [&] {
+          return executable->RunAsync(std::move(execution_inputs), run_options);
+        });
   }
 
   auto elapsed = env->NowMicros() - start_time;
@@ -637,12 +641,18 @@ void XlaLocalLaunchBase::ComputeAsync(OpKernelContext* ctx, DoneCallback done) {
       XlaComputationLaunchContext launch_context =
           GetLaunchContext(platform_info, ctx, client, allocator.get());
 
+      const xla::HloModule& module = executable->executable()->module();
       const xla::HloInputOutputAliasConfig& input_output_alias =
-          executable->executable()->module().input_output_alias_config();
+          module.input_output_alias_config();
+      const bool should_lock_stream =
+          !compilation_result->collective_info.has_value();
       absl::StatusOr<std::vector<xla::ExecutionInput>> execution_inputs =
-          launch_context.PopulateInputs(
-              ctx, compilation_result, resource_var_ptrs,
-              /*missing_ctx_input_prefix=*/0, input_output_alias);
+          platform_info.RunWithGpuComputeStreamLock(
+              should_lock_stream && platform_info.UseMultipleStreams(), [&] {
+                return launch_context.PopulateInputs(
+                    ctx, compilation_result, resource_var_ptrs,
+                    /*missing_ctx_input_prefix=*/0, input_output_alias);
+              });
       OP_REQUIRES_OK_ASYNC(ctx, execution_inputs.status(), done);
 
       xla::gpu::GpuExecutableRunOptions gpu_options;
@@ -665,17 +675,22 @@ void XlaLocalLaunchBase::ComputeAsync(OpKernelContext* ctx, DoneCallback done) {
 
       absl::StatusOr<xla::ExecutionOutput> execution_output = RunExecutable(
           platform_info, launch_context, std::move(*execution_inputs),
-          run_options, executable, ctx, allocator.get());
+          run_options, executable, ctx, allocator.get(), should_lock_stream);
       OP_REQUIRES_ASYNC(ctx, execution_output.ok(), execution_output.status(),
                         done);
 
-      OP_REQUIRES_OK_ASYNC(
-          ctx,
-          launch_context.PopulateOutputs(
-              ctx, compilation_result, execution_output->ConsumeResult(),
-              /*missing_ctx_input_prefix=*/0, absl::MakeSpan(variable_infos),
-              input_output_alias, resource_var_ptrs),
-          done);
+      xla::ExecutionOutput& output = *execution_output;
+      const bool lock_outputs =
+          should_lock_stream && (platform_info.UseMultipleStreams() ||
+                                 module.result_shape().is_dynamic());
+      absl::Status status =
+          platform_info.RunWithGpuComputeStreamLock(lock_outputs, [&] {
+            return launch_context.PopulateOutputs(
+                ctx, compilation_result, output.ConsumeResult(),
+                /*missing_ctx_input_prefix=*/0, absl::MakeSpan(variable_infos),
+                input_output_alias, resource_var_ptrs);
+          });
+      OP_REQUIRES_OK_ASYNC(ctx, status, done);
       VLOG(1) << "Done";
     }
     done();
@@ -948,8 +963,12 @@ void XlaRunOp::Compute(OpKernelContext* ctx) {
   // We're missing the must-be-constant inputs, tell `PopulateInputs`
   // about this.  We don't actually need these inputs because they've
   // already been baked into the compiled kernel.
+  const xla::HloModule& module = closure.executable()->executable()->module();
   const xla::HloInputOutputAliasConfig& input_output_alias =
-      closure.executable()->executable()->module().input_output_alias_config();
+      module.input_output_alias_config();
+  const bool should_lock_stream =
+      !closure.compilation_result()->collective_info.has_value() &&
+      !closure.compilation_result()->has_host_transfers;
   absl::StatusOr<std::vector<xla::ExecutionInput>> execution_inputs;
   absl::flat_hash_map<int, const Tensor*> snapshot_ptrs;
   {
@@ -967,10 +986,13 @@ void XlaRunOp::Compute(OpKernelContext* ctx) {
                                                 ? &variable_tensor.value()
                                                 : nullptr);
     }
-    execution_inputs = launch_context.PopulateInputs(
-        ctx, closure.compilation_result(), snapshot_ptrs,
-        /*missing_ctx_input_prefix=*/closure.num_constant_args(),
-        input_output_alias);
+    execution_inputs = platform_info_.RunWithGpuComputeStreamLock(
+        should_lock_stream && platform_info_.UseMultipleStreams(), [&] {
+          return launch_context.PopulateInputs(
+              ctx, closure.compilation_result(), snapshot_ptrs,
+              /*missing_ctx_input_prefix=*/closure.num_constant_args(),
+              input_output_alias);
+        });
     OP_REQUIRES_OK(ctx, execution_inputs.status());
   }
 
@@ -986,7 +1008,7 @@ void XlaRunOp::Compute(OpKernelContext* ctx) {
 
   absl::StatusOr<xla::ExecutionOutput> execution_output = RunExecutable(
       platform_info_, launch_context, std::move(*execution_inputs), run_options,
-      closure.executable(), ctx, allocator.get());
+      closure.executable(), ctx, allocator.get(), should_lock_stream);
   OP_REQUIRES(ctx, execution_output.ok(), execution_output.status());
 
   tsl::profiler::TraceMe hlo_module_activity(
@@ -998,13 +1020,19 @@ void XlaRunOp::Compute(OpKernelContext* ctx) {
   absl::StatusOr<std::vector<VariableInfo>> variable_infos = GatherVariableInfo(
       ctx, *closure.compilation_result(), closure.num_constant_args());
   OP_REQUIRES_OK(ctx, variable_infos.status());
-  OP_REQUIRES_OK(ctx, LockVariables(absl::MakeSpan(*variable_infos)));
+  absl::Span<VariableInfo> variables = absl::MakeSpan(*variable_infos);
+  OP_REQUIRES_OK(ctx, LockVariables(variables));
+  xla::ExecutionOutput& output = *execution_output;
+  const bool lock_outputs =
+      should_lock_stream && (platform_info_.UseMultipleStreams() ||
+                             module.result_shape().is_dynamic());
   OP_REQUIRES_OK(
-      ctx,
-      launch_context.PopulateOutputs(
-          ctx, closure.compilation_result(), execution_output->ConsumeResult(),
-          /*missing_ctx_input_prefix=*/closure.num_constant_args(),
-          absl::MakeSpan(*variable_infos), input_output_alias, snapshot_ptrs));
+      ctx, platform_info_.RunWithGpuComputeStreamLock(lock_outputs, [&] {
+        return launch_context.PopulateOutputs(
+            ctx, closure.compilation_result(), output.ConsumeResult(),
+            /*missing_ctx_input_prefix=*/closure.num_constant_args(), variables,
+            input_output_alias, snapshot_ptrs);
+      }));
 }
 
 XlaMergeOp::XlaMergeOp(OpKernelConstruction* ctx) : OpKernel(ctx) {}
