@@ -35,7 +35,7 @@ absl::Status InitDisplay(EGLDisplay* egl_display) {
   if (*egl_display == EGL_NO_DISPLAY) {
     return absl::UnavailableError("eglGetDisplay returned nullptr");
   }
-  bool is_initialized;
+  bool is_initialized = false;
   RETURN_IF_ERROR(TFLITE_GPU_CALL_EGL(eglInitialize, &is_initialized,
                                       *egl_display, nullptr, nullptr));
   if (!is_initialized) {
@@ -45,6 +45,31 @@ absl::Status InitDisplay(EGLDisplay* egl_display) {
 }
 
 }  // namespace
+
+EglEnvironment::DisplayHolder::~DisplayHolder() { Terminate(); }
+
+void EglEnvironment::DisplayHolder::Reset(EGLDisplay display, bool owned) {
+  Terminate();
+  display_ = display;
+  owned_ = owned;
+}
+
+void EglEnvironment::DisplayHolder::Terminate() {
+  // The EGL default display is a global resource, so in general
+  // it is not safe to call eglTerminate on it, since there might be other
+  // components in the current process that are still using it.
+  // But on Android, eglInitialize/eglTerminate uses reference counting,
+  // so eglTerminate won't terminate the display if there
+  // was more than one previous call to eglInitialize for it, and so on
+  // Android it is safe to terminate it.
+  if (owned_ && display_ != EGL_NO_DISPLAY) {
+#ifdef __ANDROID__
+    eglTerminate(display_);
+#endif
+  }
+  display_ = EGL_NO_DISPLAY;
+  owned_ = false;
+}
 
 absl::Status EglEnvironment::NewEglEnvironment(
     std::unique_ptr<EglEnvironment>* egl_environment) {
@@ -72,11 +97,13 @@ absl::Status EglEnvironment::Init() {
 
   // Re-use context and display if it was created on this thread.
   if (eglGetCurrentContext() != EGL_NO_CONTEXT) {
-    display_ = eglGetCurrentDisplay();
-    context_ =
-        EglContext(eglGetCurrentContext(), display_, EGL_NO_CONFIG_KHR, false);
+    display_.Reset(eglGetCurrentDisplay(), /*owned=*/false);
+    context_ = EglContext(eglGetCurrentContext(), display_.get(),
+                          EGL_NO_CONFIG_KHR, false);
   } else {
-    RETURN_IF_ERROR(InitDisplay(&display_));
+    EGLDisplay display = EGL_NO_DISPLAY;
+    RETURN_IF_ERROR(InitDisplay(&display));
+    display_.Reset(display, /*owned=*/true);
 
     absl::Status status = InitConfiglessContext();
     if (!status.ok()) {
@@ -99,13 +126,14 @@ absl::Status EglEnvironment::Init() {
 }
 
 absl::Status EglEnvironment::InitConfiglessContext() {
-  RETURN_IF_ERROR(CreateConfiglessContext(display_, EGL_NO_CONTEXT, &context_));
+  RETURN_IF_ERROR(
+      CreateConfiglessContext(display_.get(), EGL_NO_CONTEXT, &context_));
   return context_.MakeCurrentSurfaceless();
 }
 
 absl::Status EglEnvironment::InitSurfacelessContext() {
   RETURN_IF_ERROR(
-      CreateSurfacelessContext(display_, EGL_NO_CONTEXT, &context_));
+      CreateSurfacelessContext(display_.get(), EGL_NO_CONTEXT, &context_));
   RETURN_IF_ERROR(context_.MakeCurrentSurfaceless());
 
   // PowerVR support EGL_KHR_surfaceless_context, but glFenceSync crashes on
@@ -119,11 +147,12 @@ absl::Status EglEnvironment::InitSurfacelessContext() {
 }
 
 absl::Status EglEnvironment::InitPBufferContext() {
-  RETURN_IF_ERROR(CreatePBufferContext(display_, EGL_NO_CONTEXT, &context_));
-  RETURN_IF_ERROR(CreatePbufferRGBSurface(context_.config(), display_, 1, 1,
-                                          &surface_read_));
-  RETURN_IF_ERROR(CreatePbufferRGBSurface(context_.config(), display_, 1, 1,
-                                          &surface_draw_));
+  RETURN_IF_ERROR(
+      CreatePBufferContext(display_.get(), EGL_NO_CONTEXT, &context_));
+  RETURN_IF_ERROR(CreatePbufferRGBSurface(context_.config(), display_.get(), 1,
+                                          1, &surface_read_));
+  RETURN_IF_ERROR(CreatePbufferRGBSurface(context_.config(), display_.get(), 1,
+                                          1, &surface_draw_));
   return context_.MakeCurrent(surface_read_.surface(), surface_draw_.surface());
 }
 
