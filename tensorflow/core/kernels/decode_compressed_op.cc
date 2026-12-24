@@ -91,8 +91,11 @@ class DecodeCompressedOp : public OpKernel {
  private:
   // Maximum decompressed size accepted for every compression type (1 GiB).
   // Prevents attacker-controlled inputs ("decompression bombs") from causing
-  // unbounded memory growth / OOM.
-  static constexpr size_t kMaxDecompressedBytes = 1024ULL * 1024 * 1024;
+  // unbounded memory growth / OOM. Capped at `(SIZE_MAX >> 2) - 260` on 32-bit
+  // platforms so working allocations stay within `tstring`'s size
+  // representation.
+  static constexpr size_t kMaxDecompressedBytes = std::min<size_t>(
+      size_t{1} << 30, (std::numeric_limits<size_t>::max() >> 2) - 260);
 
   // NOLINTBEGIN(misc-include-cleaner): <zlib.h> gets types from <zconf.h>.
 
@@ -212,11 +215,32 @@ class DecodeCompressedOp : public OpKernel {
         return absl::DataLossError(error_string);
       }
 
-      output.resize_uninitialized(total_out);
+      if (total_out > kInflateFastHeadroom ||
+          input.size() > kInflateFastHeadroom) {
+        // Target 1.125x of the observed output size, rounded up to
+        // quarter-steps of `input.size()`, so subsequent elements in the same
+        // batch complete in one `inflate(..., Z_FINISH)` call without
+        // allocating zlib's 32 KiB window. Skip tiny elements where both input
+        // and output fit in `kInflateFastHeadroom`.
+        const uint64_t target_out = total_out + total_out / 8;
+        const uint64_t next_ratio_x4 =
+            (target_out * 4 + input.size() - 1) / input.size();
+        expansion_ratio_x4_ = static_cast<uint32_t>(std::clamp<uint64_t>(
+            next_ratio_x4, kMinExpansionRatioX4, kMaxExpansionRatioX4));
+      }
+      if (total_out > 0 && total_out < output.size() / 4) {
+        // `tstring::resize_uninitialized` only halves capacity once on shrink;
+        // reallocate to exact size when output is much smaller than allocated.
+        output = tstring(output.data(), total_out);
+      } else {
+        output.resize_uninitialized(total_out);
+      }
       return absl::OkStatus();
     }
 
    private:
+    static constexpr uint32_t kMinExpansionRatioX4 = 6;   // 1.5x
+    static constexpr uint32_t kMaxExpansionRatioX4 = 16;  // 4.0x
     // zlib's SIMD fast path (`inflate_fast_chunk_`) requires at least 260 bytes
     // of available output space (`INFLATE_FAST_MIN_OUTPUT` = 258 max match + 2
     // literals; `INFLATE_FAST_MIN_OUTPUT` is internal to zlib's private
@@ -225,20 +249,20 @@ class DecodeCompressedOp : public OpKernel {
     static constexpr size_t kInflateFastHeadroom = 260;
     static constexpr size_t kMaxOutputAllocation =
         kMaxDecompressedBytes + kInflateFastHeadroom;
+    static_assert(kMaxOutputAllocation <=
+                  (std::numeric_limits<size_t>::max() >> 2));
 
     // Returns the initial output buffer capacity (in bytes) to allocate for a
     // compressed input of `input_size` bytes.
-    static size_t InitialOutputCapacity(size_t input_size) {
+    size_t InitialOutputCapacity(size_t input_size) const {
       if (input_size >= kMaxDecompressedBytes) {
         return kMaxOutputAllocation;
       }
-      // Use 1.5x compressed size (+ SIMD headroom) rather than 2x: for 1.0x
-      // incompressible inputs where `compressed_size > uncompressed_size`, 2x
-      // would leave `final_size < capacity / 2` and trigger a shrink
-      // `realloc()` in `tstring::resize_uninitialized(final_size)`.
-      return std::min<size_t>(
-          input_size + (input_size >> 1) + kInflateFastHeadroom,
-          kMaxOutputAllocation);
+      // Cap at 4x (`kMaxExpansionRatioX4`) to bound transient allocation on
+      // transitions from compressible to incompressible elements.
+      const uint64_t scaled = (uint64_t{input_size} * expansion_ratio_x4_) / 4;
+      return static_cast<size_t>(std::min<uint64_t>(
+          scaled + kInflateFastHeadroom, kMaxOutputAllocation));
     }
 
     // Initializes `stream_` on first use, or resets it while preserving its
@@ -263,6 +287,7 @@ class DecodeCompressedOp : public OpKernel {
     }
 
     const bool is_gzip_;
+    uint32_t expansion_ratio_x4_ = kMinExpansionRatioX4;
     bool initialized_ = false;
     z_stream stream_{};
   };
