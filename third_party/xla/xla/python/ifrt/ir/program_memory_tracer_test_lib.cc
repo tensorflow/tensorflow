@@ -253,7 +253,7 @@ module {
   ASSERT_OK_AND_ASSIGN(IfrtIrProgramMemoryStats memory_stats,
                        executable->GetIfrtIrProgramMemoryStats());
   const int64_t expected_arg_bytes =
-      xla::IsTpuId(client_->platform_id()) ? 1024 : 4;
+      xla::IsTpuId(client_->platform_id()) ? 512 : 4;
   EXPECT_EQ(memory_stats.output_size_in_bytes, 5 * kGiB);
   EXPECT_EQ(memory_stats.argument_size_in_bytes, expected_arg_bytes);
   EXPECT_EQ(memory_stats.host_argument_size_in_bytes, 0);
@@ -323,7 +323,7 @@ module {
   ASSERT_OK_AND_ASSIGN(IfrtIrProgramMemoryStats memory_stats,
                        executable->GetIfrtIrProgramMemoryStats());
   const int64_t expected_arg_bytes =
-      xla::IsTpuId(client_->platform_id()) ? 1024 : 4;
+      xla::IsTpuId(client_->platform_id()) ? 512 : 4;
   EXPECT_EQ(memory_stats.output_size_in_bytes, 3 * kGiB);
   EXPECT_EQ(memory_stats.argument_size_in_bytes, expected_arg_bytes);
   EXPECT_EQ(memory_stats.host_argument_size_in_bytes, 0);
@@ -382,7 +382,7 @@ module @sin_from_offloaded_arg {
   ASSERT_OK_AND_ASSIGN(IfrtIrProgramMemoryStats memory_stats,
                        executable->GetIfrtIrProgramMemoryStats());
   const int64_t expected_bytes =
-      xla::IsTpuId(client_->platform_id()) ? 1024 : 32;
+      xla::IsTpuId(client_->platform_id()) ? 512 : 32;
   // Arrays allocated on host memory should not be counted in the device memory
   // stats.
   EXPECT_EQ(memory_stats.argument_size_in_bytes, 0);
@@ -525,20 +525,16 @@ module @sub_byte_types {
                        GetIfrtIrExecutable(source, devices));
   ASSERT_OK_AND_ASSIGN(IfrtIrProgramMemoryStats memory_stats,
                        executable->GetIfrtIrProgramMemoryStats());
-  // 1024 * 1024 * 768 * 4 bits = 384 MiB when packed on GPU; simulated TPU does
-  // not pack `f4E2M1FN` and use 1 byte/element (768 MiB) for both device and
-  // `pinned_host` memory.
-  const int64_t expected_bytes = xla::IsTpuId(client_->platform_id())
-                                     ? 768LL * 1024 * 1024
-                                     : 384LL * 1024 * 1024;
-  EXPECT_EQ(memory_stats.host_argument_size_in_bytes, expected_bytes);
-  EXPECT_EQ(memory_stats.host_output_size_in_bytes, expected_bytes);
-  EXPECT_EQ(memory_stats.argument_size_in_bytes, expected_bytes);
-  EXPECT_EQ(memory_stats.output_size_in_bytes, expected_bytes);
+  // 1024 * 1024 * 768 * 4 bits = 384 MiB when packed.
+  constexpr int64_t kExpectedBytes = 384LL * 1024 * 1024;
+  EXPECT_EQ(memory_stats.host_argument_size_in_bytes, kExpectedBytes);
+  EXPECT_EQ(memory_stats.host_output_size_in_bytes, kExpectedBytes);
+  EXPECT_EQ(memory_stats.argument_size_in_bytes, kExpectedBytes);
+  EXPECT_EQ(memory_stats.output_size_in_bytes, kExpectedBytes);
   EXPECT_EQ(
       memory_stats
           .device_to_peak_bytes_used[devices->devices().front()->Id().value()],
-      expected_bytes);
+      kExpectedBytes);
 }
 
 TEST_F(ProgramMemoryTracerTest,
@@ -627,7 +623,7 @@ module @cpu_and_device_inputs {
   ASSERT_OK_AND_ASSIGN(IfrtIrProgramMemoryStats memory_stats,
                        executable->GetIfrtIrProgramMemoryStats());
   const int64_t expected_accel_bytes =
-      xla::IsTpuId(client_->platform_id()) ? 1024 : 4;
+      xla::IsTpuId(client_->platform_id()) ? 512 : 4;
   constexpr int64_t kExpectedCpuBytes = 4;
   EXPECT_EQ(memory_stats.argument_size_in_bytes,
             expected_accel_bytes + kExpectedCpuBytes);

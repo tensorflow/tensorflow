@@ -334,13 +334,8 @@ module @add_sub attributes {
 absl::StatusOr<const LoadedExecutableRef> SimpleAddExecutable(Client* client,
                                                               bool serialize) {
   static constexpr absl::string_view kModule = R"mlir(
-module @add attributes {
-  mhlo.num_replicas = 1 : i32,
-  mhlo.num_partitions = 2 : i32
-} {
-  func.func @main(
-    %arg0: tensor<2x3xi32> {mhlo.sharding = "{devices=[2,1]<=[2]}"}
-  ) -> (tensor<2x3xi32> {mhlo.sharding = "{devices=[2,1]<=[2]}"}) {
+module @add {
+  func.func @main(%arg0: tensor<2x3xi32>) -> tensor<2x3xi32> {
     %0 = stablehlo.add %arg0, %arg0 : tensor<2x3xi32>
     return %0 : tensor<2x3xi32>
   }
