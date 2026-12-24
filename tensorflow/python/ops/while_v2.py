@@ -1298,9 +1298,12 @@ def _reserve_sequential_tensor_arrays(loop_vars, slots, cond_graph, body_graph):
     return
   increment = returned_value(body_graph.outputs[counter_slot]).op
   body_counter = body_graph.inputs[counter_slot]
-  if (increment.type not in ("Add", "AddV2") or
-      increment.inputs[0] is not body_counter or
-      scalar_int32(increment.inputs[1]) != 1):
+  if increment.type not in ("Add", "AddV2"):
+    return
+  left, right = increment.inputs
+  if right is body_counter:
+    left, right = right, left
+  if left is not body_counter or scalar_int32(right) != 1:
     return
 
   for slot in slots:

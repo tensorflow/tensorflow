@@ -94,21 +94,25 @@ class FunctionTest(xla_test.XLATestCase):
         self.assertNotIn('_XlaRun', [n.op for n in graphs[0].node])
 
   def testBoundedSequentialTensorArrayWrites(self):
-    def kernel():
-      ta = tensor_array_ops.TensorArray(dtypes.int32, size=0, dynamic_size=True)
-      _, result = while_loop.while_loop(
-          lambda i, _: i < 5,
-          lambda i, arr: (i + 1, arr.write(i, i * i + 1)),
-          [constant_op.constant(0), ta])
-      return result.stack(), ta.size()
+    for reversed_add in (False, True):
+      with self.subTest(reversed_add=reversed_add):
+        def kernel():
+          ta = tensor_array_ops.TensorArray(
+              dtypes.int32, size=0, dynamic_size=True)
+          _, result = while_loop.while_loop(
+              lambda i, _: i < 5,
+              lambda i, arr: (1 + i if reversed_add else i + 1,
+                              arr.write(i, i * i + 1)),
+              [constant_op.constant(0), ta])
+          return result.stack(), ta.size()
 
-    compiled = polymorphic_function.function(kernel, jit_compile=True)
-    values, original_size = compiled()
-    self.assertAllEqual(kernel()[0], values)
-    self.assertAllEqual([1, 2, 5, 10, 17], values)
-    self.assertAllEqual(polymorphic_function.function(kernel)()[1],
-                        original_size)
-    self.assertAllEqual(0, original_size)
+        compiled = polymorphic_function.function(kernel, jit_compile=True)
+        values, original_size = compiled()
+        self.assertAllEqual(kernel()[0], values)
+        self.assertAllEqual([1, 2, 5, 10, 17], values)
+        self.assertAllEqual(polymorphic_function.function(kernel)()[1],
+                            original_size)
+        self.assertAllEqual(0, original_size)
 
   def testTensorArrayReserveSkipsOtherWritePatterns(self):
     for case in ('early_exit', 'sparse', 'observed_length', 'stride_two'):
