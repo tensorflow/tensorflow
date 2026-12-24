@@ -13,6 +13,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+if(TFLITE_USE_SYSTEM_PACKAGES)
+  find_package(absl CONFIG QUIET)
+  if(absl_FOUND)
+    message(STATUS "Using system Abseil (absl::*) via find_package(CONFIG)")
+    return()
+  endif()
+endif()
+
 # grpc uses find_package in CONFIG mode for this package, so override the
 # system installation and build from source instead.
 include(abseil-cpp)
