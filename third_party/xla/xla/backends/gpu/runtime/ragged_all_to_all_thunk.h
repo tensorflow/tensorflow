@@ -125,7 +125,9 @@ enum class RaggedAllToAllKernelStrategy {
 struct RaggedAllToAllStreamState {
   int device_ordinal = 0;
   RankId rank = RankId(0);
-  std::optional<int64_t> lsa_size;
+  // Whether all ranks in `clique_key` belong to the same LSA domain (or fast
+  // interconnect slice when overridden), or nullopt if unknown or not queried.
+  std::optional<bool> is_single_lsa_domain;
   GpuCliqueKey clique_key{{}, 0};
 
   // Kernel strategy selected during Initialize.
@@ -310,7 +312,7 @@ class RaggedAllToAllThunk : public CollectiveThunk {
   bool is_local(int device_count) const;
 
   // Selects the kernel strategy for the given device state. Must be called
-  // after `state.lsa_size` is set.
+  // after `state.is_single_lsa_domain` is set.
   RaggedAllToAllKernelStrategy SelectKernelStrategy(
       const RaggedAllToAllStreamState& state, int local_device_count,
       bool peer_access_enabled) const;

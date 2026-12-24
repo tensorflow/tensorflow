@@ -30,6 +30,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_opcode.h"
+#include "xla/runtime/device_id.h"
 #include "xla/service/device_assignment.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/service/hlo_module_config.h"
@@ -108,6 +109,12 @@ bool IsLsaPossible(const GpuTopology& gpu_topology);
 int64_t GetCollectiveKernelDomainSize(
     const GpuTopology& gpu_topology, const DebugOptions& debug_options,
     std::optional<DebugOptions::CollectiveOpType> op_type);
+
+// Returns true if `devices` is non-empty, `num_devices_per_host` is positive,
+// and all devices reside on the same host / fast-interconnect domain
+// (`device.value() / num_devices_per_host` is identical for every device).
+bool IsLocalReplicaGroup(int64_t num_devices_per_host,
+                         absl::Span<const GlobalDeviceId> devices);
 
 // Returns true if all replicas in every replica group of the collective
 // are located on the same host (node).

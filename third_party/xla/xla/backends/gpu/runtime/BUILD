@@ -2771,7 +2771,9 @@ xla_test(
     deps = [
         ":async_thunk",
         ":buffer_allocations",
+        ":collective_clique_requests",
         ":collective_cliques",
+        ":collective_memory_requests",
         ":collective_params",
         ":collective_thunk",
         ":command",
@@ -2830,6 +2832,7 @@ xla_test(
         "@com_google_absl//absl/container:btree",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/strings:string_view",

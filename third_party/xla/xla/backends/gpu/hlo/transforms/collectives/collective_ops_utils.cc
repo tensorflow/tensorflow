@@ -218,8 +218,8 @@ std::optional<CollectivePermuteProperty> GetCollectivePermuteProperty(
 }
 
 template <typename DeviceRangeT>
-bool IsLocalReplicaGroup(int64_t num_devices_per_host,
-                         const DeviceRangeT& devices) {
+bool IsLocalReplicaGroupImpl(int64_t num_devices_per_host,
+                             const DeviceRangeT& devices) {
   static constexpr auto get_id = []<typename T>(const T& device) {
     if constexpr (std::is_same_v<T, GlobalDeviceId>) {
       return device.value();
@@ -227,6 +227,12 @@ bool IsLocalReplicaGroup(int64_t num_devices_per_host,
       return device;
     }
   };
+  if (num_devices_per_host <= 0) {
+    LOG(WARNING) << "num_devices_per_host must be positive when verifying "
+                    "locality, got "
+                 << num_devices_per_host;
+    return false;
+  }
   if (devices.empty()) {
     LOG(WARNING) << "Device list was empty to when verifying locality.";
     return false;
@@ -380,6 +386,11 @@ int64_t GetCollectiveKernelDomainSize(
   return num_devices_per_process;
 }
 
+bool IsLocalReplicaGroup(int64_t num_devices_per_host,
+                         absl::Span<const GlobalDeviceId> devices) {
+  return IsLocalReplicaGroupImpl(num_devices_per_host, devices);
+}
+
 bool IsAllReplicasLocal(int64_t gpus_per_host,
                         absl::Span<const ReplicaGroup> replica_groups,
                         CollectiveOpGroupMode group_mode,
@@ -411,11 +422,11 @@ bool IsAllReplicasLocal(int64_t gpus_per_host,
       return false;
     }
     return absl::c_all_of(*status_or_groups, [&](const auto& group) {
-      return IsLocalReplicaGroup(gpus_per_host, group);
+      return IsLocalReplicaGroupImpl(gpus_per_host, group);
     });
   }
   return absl::c_all_of(replica_groups, [&](const auto& group) {
-    return IsLocalReplicaGroup(gpus_per_host, group.replica_ids());
+    return IsLocalReplicaGroupImpl(gpus_per_host, group.replica_ids());
   });
 }
 

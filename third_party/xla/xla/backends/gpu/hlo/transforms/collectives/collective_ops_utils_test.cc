@@ -37,6 +37,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/parser/hlo_parser.h"
+#include "xla/runtime/device_id.h"
 #include "xla/service/device_assignment.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
@@ -1418,6 +1419,25 @@ TEST(ValidateCollectiveKernelDeviceAndGroupTest,
 
   EXPECT_THAT(status, StatusIs(absl::StatusCode::kUnimplemented,
                                HasSubstr("only supported for power of 2")));
+}
+
+TEST(IsLocalReplicaGroupTest, HandlesSubSliceStridedCrossSliceAndEdgeCases) {
+  EXPECT_TRUE(IsLocalReplicaGroup(
+      /*num_devices_per_host=*/8, {GlobalDeviceId(0), GlobalDeviceId(1),
+                                   GlobalDeviceId(2), GlobalDeviceId(3)}));
+  EXPECT_TRUE(IsLocalReplicaGroup(
+      /*num_devices_per_host=*/8, {GlobalDeviceId(8), GlobalDeviceId(9),
+                                   GlobalDeviceId(10), GlobalDeviceId(11)}));
+  EXPECT_FALSE(IsLocalReplicaGroup(
+      /*num_devices_per_host=*/8,
+      {GlobalDeviceId(0), GlobalDeviceId(2), GlobalDeviceId(4),
+       GlobalDeviceId(6), GlobalDeviceId(8), GlobalDeviceId(10),
+       GlobalDeviceId(12), GlobalDeviceId(14)}));
+  EXPECT_FALSE(IsLocalReplicaGroup(/*num_devices_per_host=*/8, {}));
+  EXPECT_FALSE(IsLocalReplicaGroup(/*num_devices_per_host=*/0,
+                                   {GlobalDeviceId(0), GlobalDeviceId(1)}));
+  EXPECT_FALSE(IsLocalReplicaGroup(/*num_devices_per_host=*/-1,
+                                   {GlobalDeviceId(0), GlobalDeviceId(1)}));
 }
 
 }  // namespace

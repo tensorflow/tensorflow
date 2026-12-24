@@ -29,6 +29,7 @@ limitations under the License.
 #include "absl/container/btree_map.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
+#include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
@@ -42,7 +43,9 @@ limitations under the License.
 #include "xla/backends/gpu/collectives/mock_gpu_communicator.h"
 #include "xla/backends/gpu/runtime/async_thunk.h"
 #include "xla/backends/gpu/runtime/buffer_allocations.h"
+#include "xla/backends/gpu/runtime/collective_clique_requests.h"
 #include "xla/backends/gpu/runtime/collective_cliques.h"
+#include "xla/backends/gpu/runtime/collective_memory_requests.h"
 #include "xla/backends/gpu/runtime/collective_params.h"
 #include "xla/backends/gpu/runtime/collective_thunk.h"
 #include "xla/backends/gpu/runtime/command.h"
@@ -96,6 +99,7 @@ limitations under the License.
 namespace xla::gpu {
 namespace {
 
+using ::absl_testing::IsOkAndHolds;
 using ::testing::ElementsAre;
 using ::testing::NiceMock;
 using ::testing::Return;
@@ -789,6 +793,114 @@ TEST(CollectiveThunkTest, ProtoRoundTrip) {
 
   EXPECT_THAT(round_trip_proto, EqualsProto(proto));
 }
+
+struct SliceSizeOverrideCase {
+  std::string name;
+  std::vector<int64_t> replica_ids;
+  int64_t slice_size;
+  bool expected_symmetric_memory;
+};
+
+class RaggedAllToAllThunkSliceSizeOverrideTest
+    : public ::testing::TestWithParam<SliceSizeOverrideCase> {};
+
+TEST_P(RaggedAllToAllThunkSliceSizeOverrideTest,
+       PrepareAndInitializeHandleSubSliceAndCrossSliceCliques) {
+  const SliceSizeOverrideCase& test_case = GetParam();
+  se::StreamExecutor* executor = GpuExecutor();
+  if (!executor->GetDeviceDescription().gpu_compute_capability().IsCuda()) {
+    GTEST_SKIP() << "Symmetric memory kernel requires CUDA";
+  }
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<se::Stream> stream,
+                       executor->CreateStream());
+  auto allocator =
+      std::make_unique<se::StreamExecutorAddressAllocator>(executor);
+
+  constexpr int64_t kTotalReplicas = 16;
+  DeviceAssignment device_assignment(kTotalReplicas, /*computation_count=*/1);
+  for (int64_t r = 0; r < kTotalReplicas; ++r) {
+    device_assignment(r, 0) = r;
+  }
+
+  GpuExecutableRunOptions::DeviceIdMap id_map;
+  id_map[LocalDeviceId(0)] = GlobalDeviceId(0);
+  GpuExecutableRunOptions gpu_run_options;
+  gpu_run_options.set_gpu_global_device_ids(std::move(id_map));
+
+  ServiceExecutableRunOptions run_options;
+  run_options.mutable_run_options()->set_stream(stream.get());
+  run_options.mutable_run_options()->set_device_assignment(&device_assignment);
+  run_options.mutable_run_options()->set_local_device_count(1);
+  run_options.mutable_run_options()->set_gpu_executable_run_options(
+      &gpu_run_options);
+
+  ASSERT_OK_AND_ASSIGN(
+      CollectiveParams collective_params,
+      CollectiveParams::Create(run_options, /*async_streams=*/{},
+                               LocalDeviceId(0)));
+
+  ReplicaGroup replica_group;
+  for (int64_t id : test_case.replica_ids) {
+    replica_group.add_replica_ids(id);
+  }
+  RaggedAllToAllConfig config = MakeOneRankConfig();
+  config.config.replica_groups = {replica_group};
+  config.use_multi_gpu_barrier_with_nccl_in_one_shot_kernel = true;
+  config.fast_interconnect_slice_size_override = test_case.slice_size;
+
+  std::vector<BufferAllocation> buffer_allocations =
+      MakeOneRankBufferAllocations();
+  RaggedAllToAllThunk thunk = MakeOneRankThunk(buffer_allocations, config);
+
+  std::vector<se::DeviceAddressBase> device_buffers =
+      AllocateOneRankDeviceBuffers(executor);
+  BufferAllocations allocations(device_buffers, /*device_ordinal=*/0,
+                                allocator.get());
+
+  TestThunkParams thunk_params(executor, &allocations, stream.get());
+  thunk_params.WithRunOptions(&run_options)
+      .WithCollectiveParams(&collective_params)
+      .WithLocalDeviceCount(1);
+
+  ASSERT_OK(thunk.Prepare(thunk_params.PrepareParams()));
+  std::vector<CollectiveCliqueRequests::CliqueRequest> requested_cliques =
+      thunk_params.collective_clique_requests().OrderedRequestedCliques();
+  ASSERT_EQ(requested_cliques.size(), 1);
+  const auto& first_clique = requested_cliques[0];
+  EXPECT_EQ(first_clique.use_cross_device_barrier_requested,
+            test_case.expected_symmetric_memory);
+  EXPECT_EQ(thunk_params.collective_memory_requests().symmetric_size(),
+            test_case.expected_symmetric_memory ? 1 : 0);
+
+  auto mock_comm = std::make_unique<NiceMock<MockGpuCommunicator>>();
+  std::shared_ptr<LockableGpuClique> lockable;
+  CollectiveCliques collective_cliques =
+      MakeMockGxlCliques(first_clique.key, std::move(mock_comm), lockable);
+
+  thunk_params.WithCollectiveCliques(&collective_cliques);
+  ASSERT_OK(thunk.Initialize(thunk_params.InitializeParams()));
+  EXPECT_THAT(thunk.SupportsLaunchCompletion(thunk_params.ExecuteParams()),
+              IsOkAndHolds(test_case.expected_symmetric_memory));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    SliceSizeOverrideCases, RaggedAllToAllThunkSliceSizeOverrideTest,
+    ::testing::Values(SliceSizeOverrideCase{
+                          /*name=*/"SubSliceWithinSingleSlice",
+                          /*replica_ids=*/{0, 1, 2, 3},
+                          /*slice_size=*/8,
+                          /*expected_symmetric_memory=*/true,
+                      },
+                      SliceSizeOverrideCase{
+                          /*name=*/"StridedCrossSliceMatchingSliceSize",
+                          /*replica_ids=*/{0, 2, 4, 6, 8, 10, 12, 14},
+                          /*slice_size=*/8,
+                          /*expected_symmetric_memory=*/false,
+                      }),
+    [](const ::testing::TestParamInfo<SliceSizeOverrideCase>& info) {
+      return info.param.name;
+    });
 
 }  // namespace
 }  // namespace xla::gpu

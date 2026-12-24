@@ -607,14 +607,26 @@ absl::StatusOr<std::pair<SymmetricMemory*, size_t>> FindOutputSymmetricMemory(
   return std::make_pair(output_sym_mem, output_sym_offset);
 }
 
+// Returns whether `thunk` is eligible for the symmetric-memory kernel at
+// Prepare time, before `is_single_lsa_domain` is determined from the
+// communicator. `ShouldUseSymmetricMemoryKernel` adds that runtime check.
+bool MayUseSymmetricMemoryKernel(const RaggedAllToAllThunk& thunk,
+                                 const GpuCliqueKey& clique_key) {
+  const int64_t num_ranks = clique_key.num_devices();
+  const std::optional<int64_t> slice_size =
+      thunk.ragged_all_to_all_config().fast_interconnect_slice_size_override;
+  return thunk.IsSymmetricMemoryKernelSupported() && num_ranks > 1 &&
+         (!slice_size.has_value() ||
+          IsLocalReplicaGroup(*slice_size, clique_key.devices()));
+}
+
 bool ShouldUseSymmetricMemoryKernel(const RaggedAllToAllThunk& thunk,
                                     const RaggedAllToAllStreamState* state) {
-  if (state == nullptr || !state->lsa_size.has_value()) {
+  if (state == nullptr || !state->is_single_lsa_domain.has_value()) {
     return false;
   }
-  const int64_t num_ranks = state->clique_key.num_devices();
-  return thunk.IsSymmetricMemoryKernelSupported() && num_ranks > 1 &&
-         state->lsa_size.value() == num_ranks;
+  return MayUseSymmetricMemoryKernel(thunk, state->clique_key) &&
+         *state->is_single_lsa_domain;
 }
 
 absl::StatusOr<const se::CommandBuffer::Command*>
@@ -771,8 +783,7 @@ RaggedAllToAllThunk::GetCliqueRequirements(const GpuCliqueKey& clique_key,
     const int core_count = params.executor->GetDeviceDescription().core_count();
     clique_reqs.dev_comm = DeviceKernelLsaDevCommRequirements(core_count);
   }
-  if (use_multi_gpu_barrier_with_nccl_in_one_shot_kernel() &&
-      clique_key.num_devices() > 1) {
+  if (MayUseSymmetricMemoryKernel(*this, clique_key)) {
     clique_reqs.barrier_reqs = CollectiveCliqueRequests::BarrierRequirements();
     clique_reqs.barrier_reqs->use_cross_device_barrier = true;
   }
@@ -838,19 +849,27 @@ absl::Status RaggedAllToAllThunk::Initialize(const InitializeParams& params) {
              state->clique_key.num_devices() > 1) ||
             config_.use_device_kernel) {
           if (config_.fast_interconnect_slice_size_override.has_value()) {
-            state->lsa_size =
-                config_.fast_interconnect_slice_size_override.value();
+            state->is_single_lsa_domain = IsLocalReplicaGroup(
+                *config_.fast_interconnect_slice_size_override,
+                state->clique_key.devices());
           } else {
             ABSL_ASSIGN_OR_RETURN(auto* comm, params.collective_cliques->GetComm(
                                              state->clique_key, state->rank));
 
-            state->lsa_size = comm->LsaSize();
+            std::optional<int> lsa_size = comm->LsaSize();
+            if (lsa_size.has_value()) {
+              state->is_single_lsa_domain =
+                  *lsa_size == state->clique_key.num_devices();
+            }
+            XLA_VLOG_DEVICE(3, state->device_ordinal)
+                << "lsa_size: "
+                << (lsa_size.has_value() ? absl::StrCat(*lsa_size) : "null");
           }
         }
         XLA_VLOG_DEVICE(3, state->device_ordinal)
-            << "lsa_size: "
-            << (state->lsa_size.has_value()
-                    ? absl::StrCat(state->lsa_size.value())
+            << "is_single_lsa_domain: "
+            << (state->is_single_lsa_domain.has_value()
+                    ? (*state->is_single_lsa_domain ? "true" : "false")
                     : "null");
 
         ABSL_ASSIGN_OR_RETURN(
@@ -1142,7 +1161,8 @@ absl::StatusOr<bool> RaggedAllToAllThunk::SupportsLaunchCompletion(
     return false;
   }
   if (UsesDeviceKernel() && gpu_comm->SupportsDeviceComm() &&
-      params.collective_memory != nullptr && state->lsa_size.has_value()) {
+      params.collective_memory != nullptr &&
+      state->is_single_lsa_domain.has_value()) {
     ABSL_ASSIGN_OR_RETURN(
         std::vector<DeviceBufferPair> device_buffers,
         ConvertToDeviceBuffers(params.buffer_allocations, buffers(),
@@ -1154,9 +1174,7 @@ absl::StatusOr<bool> RaggedAllToAllThunk::SupportsLaunchCompletion(
         params.collective_memory->FindSymmetricMemory(
             clique_key, device_buffers[1].destination_buffer);
     if (input_sym != nullptr && output_sym != nullptr) {
-      ABSL_ASSIGN_OR_RETURN(int32_t num_ranks, comm->NumRanks());
-      const bool has_remote_peers = state->lsa_size.value() < num_ranks;
-      if (!has_remote_peers || gpu_comm->SupportsGin()) {
+      if (*state->is_single_lsa_domain || gpu_comm->SupportsGin()) {
         return true;
       }
     }
@@ -1191,7 +1209,8 @@ absl::Status RaggedAllToAllThunk::RunCollective(const ExecuteParams& params,
   }
 
   if (UsesDeviceKernel() && gpu_comm->SupportsDeviceComm() &&
-      params.collective_memory != nullptr && state->lsa_size.has_value()) {
+      params.collective_memory != nullptr &&
+      state->is_single_lsa_domain.has_value()) {
     auto [input_sym, input_offset] =
         params.collective_memory->FindSymmetricMemory(
             clique_key, device_buffers[0].source_buffer);
@@ -1205,11 +1224,10 @@ absl::Status RaggedAllToAllThunk::RunCollective(const ExecuteParams& params,
           stream.parent()->GetDeviceDescription();
       const int core_count = device_description.core_count();
 
-      const int64_t lsa_size = state->lsa_size.value();
-      const bool has_remote_peers = state->lsa_size.value() < num_ranks;
+      const bool has_remote_peers = !*state->is_single_lsa_domain;
       if (has_remote_peers && !gpu_comm->SupportsGin()) {
         XLA_VLOG_DEVICE(3, state->device_ordinal)
-            << "Device kernel skipped: lsa_size=" << lsa_size
+            << "Device kernel skipped: is_single_lsa_domain=false"
             << " num_ranks=" << num_ranks << " requires GIN";
       } else {
         const bool gin = has_remote_peers && gpu_comm->SupportsGin();
@@ -1224,8 +1242,8 @@ absl::Status RaggedAllToAllThunk::RunCollective(const ExecuteParams& params,
         const int64_t num_updates_per_replica =
             config_.num_total_updates / num_ranks;
         // Remote peers are reached via GIN puts; local peers via LSA copies.
-        const int64_t num_active_updates =
-            (gin ? num_ranks : lsa_size) * num_updates_per_replica;
+        // Without GIN, all peers are local (`is_single_lsa_domain` is true).
+        const int64_t num_active_updates = num_ranks * num_updates_per_replica;
         const int32_t cta_count =
             DeviceKernelLaunchCtaCount(core_count, num_active_updates);
         const PrimitiveType element_type = device_buffers[0].element_type;
@@ -1235,9 +1253,9 @@ absl::Status RaggedAllToAllThunk::RunCollective(const ExecuteParams& params,
             (granted_cft_caps & GpuDeviceCommunicator::kGpuCftCapUnicast) != 0;
 
         XLA_VLOG_DEVICE(3, state->device_ordinal)
-            << "Device kernel: lsa_size=" << lsa_size
-            << " num_ranks=" << num_ranks << " gin=" << gin
-            << " cta_count=" << cta_count
+            << "Device kernel: is_single_lsa_domain="
+            << *state->is_single_lsa_domain << " num_ranks=" << num_ranks
+            << " gin=" << gin << " cta_count=" << cta_count
             << " num_updates_per_replica=" << num_updates_per_replica
             << " num_row_elements=" << config_.num_row_elements
             << " element_type="
@@ -1379,8 +1397,7 @@ RendezvousResources(int device_ordinal, RankId rank,
 
 absl::Status RaggedAllToAllThunk::PrepareCollective(
     const PrepareParams& params, const GpuCliqueKey& clique_key) {
-  if ((config_.use_multi_gpu_barrier_with_nccl_in_one_shot_kernel &&
-       clique_key.num_devices() > 1) ||
+  if (MayUseSymmetricMemoryKernel(*this, clique_key) ||
       use_symmetric_memory()) {
     // Request symmetric memory for the output buffer only.
     const Buffer& output_buffer = buffers()[1];

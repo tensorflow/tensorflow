@@ -245,6 +245,7 @@ xla_cc_test(
         "//xla/backends/gpu/target_config",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/parser:hlo_parser",
+        "//xla/runtime:device_id",
         "//xla/service:device_assignment",
         "//xla/service:gpu_topology",
         "//xla/stream_executor:device_description",
