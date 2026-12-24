@@ -204,6 +204,7 @@ tsl_cc_test(
         "@com_google_absl//absl/synchronization",
         "@com_google_absl//absl/time",
         "@com_google_googletest//:gtest_main",
+        "@xla//xla/tsl/platform:env",
         "@xla//xla/tsl/platform:test",
     ],
 )

@@ -28,6 +28,7 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/synchronization/mutex.h"
+#include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/errors.h"  // IWYU pragma: keep
@@ -45,6 +46,9 @@ struct DrainedBuffer {
   std::vector<std::any> chunks;
   uint64_t cumulative_dropped_chunks = 0;
   uint64_t cumulative_dropped_bytes = 0;
+  // last_successful_consume_time_ns() when the buffer was drained; the
+  // drained chunks hold data up to about this time.
+  int64_t last_successful_consume_time_ns = 0;
 };
 
 template <typename ProfilerType>
@@ -63,6 +67,38 @@ class ContinuousProfilerOrchestrator : public ProfilerInterface {
         polling_interval_(kDefaultPollingInterval) {}
 
   ~ContinuousProfilerOrchestrator() override { StopInternal().IgnoreError(); }
+
+  // Synchronously consumes from the wrapped profiler and buffers the result,
+  // so that a subsequent Serialize()/PopBuffer() returns data up to now rather
+  // than only what the background ingestion thread last collected. Consume
+  // calls are serialized with the ingestion thread. Concurrent callers are
+  // coalesced: if another Consume() started after this call was entered, it
+  // has completed by the time this call holds consume_mutex_, so its data is
+  // already buffered, no extra Consume() is issued, and that Consume()'s
+  // status is returned. Returns OK without consuming if the orchestrator is
+  // not running. Unimplemented from Consume() is treated as OK.
+  absl::Status ConsumeNow() {
+    uint64_t consumes_started_at_entry;
+    {
+      absl::MutexLock lock(mutex_);
+      if (!is_running_) return absl::OkStatus();
+      consumes_started_at_entry = consumes_started_;
+    }
+    absl::MutexLock consume_lock(consume_mutex_);
+    {
+      absl::MutexLock lock(mutex_);
+      if (!is_running_) return absl::OkStatus();
+      if (consumes_started_ != consumes_started_at_entry) {
+        return last_consume_status_;
+      }
+      ++consumes_started_;
+    }
+    absl::StatusOr<ConsumeResult> result = profiler_->Consume();
+    absl::MutexLock lock(mutex_);
+    RecordConsumeStatusLocked(result.status());
+    if (result.ok()) PushChunkLocked(std::move(*result));
+    return last_consume_status_;
+  }
 
   // Starts profiling and spawns background thread.
   absl::Status Start() override {
@@ -89,6 +125,7 @@ class ContinuousProfilerOrchestrator : public ProfilerInterface {
   // Stops background thread and profiling.
   absl::Status Stop() override {
     absl::Status status = StopInternal();
+    absl::MutexLock consume_lock(consume_mutex_);
     absl::StatusOr<ConsumeResult> result = profiler_->Consume();
     if (result.ok()) {
       absl::MutexLock lock(mutex_);
@@ -133,6 +170,14 @@ class ContinuousProfilerOrchestrator : public ProfilerInterface {
   }
 
   // Returns the current polling interval (primarily for testing).
+  // Wall time (ns since the Unix epoch) at which the last successful Consume()
+  // returned, or 0 if none has succeeded. Buffered data ends at about this
+  // time.
+  int64_t last_successful_consume_time_ns() const {
+    absl::MutexLock lock(mutex_);
+    return last_successful_consume_time_ns_;
+  }
+
   absl::Duration polling_interval() const {
     absl::MutexLock lock(mutex_);
     return polling_interval_;
@@ -162,6 +207,7 @@ class ContinuousProfilerOrchestrator : public ProfilerInterface {
     std::deque<std::any> local_buffer;
     uint64_t dropped_chunks = 0;
     uint64_t dropped_bytes = 0;
+    int64_t last_consume_ns = 0;
     {
       absl::MutexLock lock(mutex_);
       local_buffer.swap(circular_buffer_);
@@ -169,6 +215,7 @@ class ContinuousProfilerOrchestrator : public ProfilerInterface {
       total_buffered_bytes_ = 0;
       dropped_chunks = dropped_chunks_count_;
       dropped_bytes = dropped_bytes_count_;
+      last_consume_ns = last_successful_consume_time_ns_;
     }
 
     std::vector<std::any> chunks;
@@ -182,12 +229,22 @@ class ContinuousProfilerOrchestrator : public ProfilerInterface {
         .chunks = std::move(chunks),
         .cumulative_dropped_chunks = dropped_chunks,
         .cumulative_dropped_bytes = dropped_bytes,
+        .last_successful_consume_time_ns = last_consume_ns,
     };
   }
 
   std::vector<std::any> PopBuffer() { return PopBufferWithTelemetry().chunks; }
 
  private:
+  void RecordConsumeStatusLocked(const absl::Status& status)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) {
+    last_consume_status_ =
+        absl::IsUnimplemented(status) ? absl::OkStatus() : status;
+    if (status.ok()) {
+      last_successful_consume_time_ns_ = absl::GetCurrentTimeNanos();
+    }
+  }
+
   void PushChunkLocked(ConsumeResult chunk)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_) {
     if (!chunk.data.has_value()) {
@@ -226,18 +283,25 @@ class ContinuousProfilerOrchestrator : public ProfilerInterface {
     LOG(INFO) << "ContinuousProfilerOrchestrator::IngestionLoop started";
     while (true) {
       {
+        // Hold consume_mutex_ across Consume() and the push so that chunks
+        // from ConsumeNow() and from this loop are buffered in order.
+        absl::MutexLock consume_lock(consume_mutex_);
+        {
+          absl::MutexLock lock(mutex_);
+          if (!is_running_) break;
+          ++consumes_started_;
+        }
+        absl::StatusOr<ConsumeResult> result = profiler_->Consume();
         absl::MutexLock lock(mutex_);
-        if (!is_running_) break;
+        RecordConsumeStatusLocked(result.status());
+        if (result.ok()) {
+          const size_t chunk_size = result->estimated_size_bytes;
+          PushChunkLocked(std::move(*result));
+          AdjustIntervalLocked(chunk_size);
+        }
       }
-      absl::StatusOr<ConsumeResult> result = profiler_->Consume();
 
       absl::MutexLock lock(mutex_);
-      if (result.ok()) {
-        const size_t chunk_size = result->estimated_size_bytes;
-        PushChunkLocked(std::move(*result));
-        AdjustIntervalLocked(chunk_size);
-      }
-
       if (!is_running_) break;
 
       // Wait using absl::CondVar on absl::Mutex
@@ -248,6 +312,9 @@ class ContinuousProfilerOrchestrator : public ProfilerInterface {
 
   absl::Status StopInternal() {
     {
+      // Taking consume_mutex_ first waits for an in-flight Consume() and
+      // guarantees no new one starts before profiler_->Stop().
+      absl::MutexLock consume_lock(consume_mutex_);
       absl::MutexLock lock(mutex_);
       if (!is_running_) return absl::OkStatus();
       is_running_ = false;
@@ -273,6 +340,9 @@ class ContinuousProfilerOrchestrator : public ProfilerInterface {
   std::unique_ptr<ProfilerType> profiler_;
   const size_t max_buffer_bytes_;
 
+  // Serializes calls to profiler_->Consume(). Lock order: consume_mutex_
+  // before mutex_; never acquire consume_mutex_ while holding mutex_.
+  absl::Mutex consume_mutex_ ABSL_ACQUIRED_BEFORE(mutex_);
   mutable absl::Mutex mutex_;
   absl::CondVar cv_;
   std::unique_ptr<tsl::Thread> ingestion_thread_;
@@ -284,6 +354,14 @@ class ContinuousProfilerOrchestrator : public ProfilerInterface {
   size_t total_buffered_bytes_ ABSL_GUARDED_BY(mutex_) = 0;
   uint64_t dropped_chunks_count_ ABSL_GUARDED_BY(mutex_) = 0;
   uint64_t dropped_bytes_count_ ABSL_GUARDED_BY(mutex_) = 0;
+  // Number of Consume() calls started while running; only incremented while
+  // holding consume_mutex_. Used by ConsumeNow() to coalesce callers.
+  uint64_t consumes_started_ ABSL_GUARDED_BY(mutex_) = 0;
+  // Status of the most recent Consume() from the ingestion loop or
+  // ConsumeNow(), with Unimplemented mapped to OK. Returned to coalesced
+  // ConsumeNow() callers.
+  absl::Status last_consume_status_ ABSL_GUARDED_BY(mutex_);
+  int64_t last_successful_consume_time_ns_ ABSL_GUARDED_BY(mutex_) = 0;
 };
 
 }  // namespace profiler
