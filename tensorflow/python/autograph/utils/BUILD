@@ -36,7 +36,7 @@ py_library(
     srcs = ["tensor_list.py"],
     strict_deps = True,
     type_checking = False,
-    visibility = ["//tensorflow:__subpackages__"],
+    visibility = ["//visibility:private"],
     deps = [
         "//tensorflow/python/framework:tensor",
         "//tensorflow/python/ops:list_ops",
@@ -61,7 +61,7 @@ py_library(
     srcs = ["context_managers.py"],
     strict_deps = True,
     type_checking = False,
-    visibility = ["//tensorflow:__subpackages__"],
+    visibility = ["//visibility:private"],
     deps = [
         "//tensorflow/python/framework:ops",
         "//tensorflow/python/ops:tensor_array_ops",
