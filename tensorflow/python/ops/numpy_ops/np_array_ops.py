@@ -1953,11 +1953,15 @@ _ROLL_SHAPE_ERROR = "'shift' and 'axis' should be scalars or 1D sequences"
 
 def _roll_cast_int(tensor_val, allow_float):
   """Validates and casts a Tensor roll argument to int32 or int64."""
-  if not allow_float and not (
-      tensor_val.dtype.is_integer or tensor_val.dtype == dtypes.bool
+  if not (
+      tensor_val.dtype.is_integer
+      or tensor_val.dtype == dtypes.bool
+      or (allow_float and tensor_val.dtype.is_floating)
   ):
+    arg_name = 'Shift' if allow_float else 'Axis'
+    allowed_types = 'integer, bool, or float' if allow_float else 'integer or bool'
     raise TypeError(
-        f'Axis tensor must have integer or bool dtype, got {tensor_val.dtype}.'
+        f'{arg_name} tensor must have {allowed_types} dtype, got {tensor_val.dtype}.'
     )
   if tensor_val.dtype not in (dtypes.int32, dtypes.int64):
     return math_ops.cast(tensor_val, dtypes.int64)
