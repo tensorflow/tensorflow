@@ -28,6 +28,9 @@ absl::Status GetOpenGlErrors();
 // @return the error of the last called EGL function in the current thread.
 absl::Status GetEglError();
 
+// Appends `context` to a non-OK status message.
+absl::Status AnnotateGlError(const absl::Status& status, const char* context);
+
 }  // namespace gl
 }  // namespace gpu
 }  // namespace tflite
