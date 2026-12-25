@@ -1259,6 +1259,23 @@ tf_kernel_library(
     deps = ARRAY_DEPS,
 )
 
+tf_cc_test(
+    name = "searchsorted_op_test",
+    size = "small",
+    srcs = ["searchsorted_op_test.cc"],
+    deps = [
+        ":ops_testutil",
+        ":searchsorted_op",
+        "//tensorflow/core:array_ops_op_lib",
+        "//tensorflow/core:framework",
+        "//tensorflow/core:framework_internal_headers_lib",
+        "//tensorflow/core:test",
+        "//tensorflow/core:test_main",
+        "//tensorflow/core:testlib",
+        "@eigen_archive//:eigen3",
+    ],
+)
+
 tf_kernel_library(
     name = "inplace_ops",
     prefix = "inplace_ops",

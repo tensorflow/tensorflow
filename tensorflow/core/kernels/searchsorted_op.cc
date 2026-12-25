@@ -17,6 +17,10 @@ limitations under the License.
 
 #include "tensorflow/core/kernels/searchsorted_op.h"
 
+#include <algorithm>
+#include <cstdint>
+#include <functional>
+
 #include "tensorflow/core/framework/bounds_check.h"
 #include "tensorflow/core/framework/op_kernel.h"
 #include "tensorflow/core/framework/register_types.h"
@@ -48,6 +52,112 @@ struct NanAwareCompare {
   }
 };
 
+namespace {
+
+template <bool IsUpper, typename T, typename OutType>
+inline OutType SearchOne(const T* base, int64_t n, const T& value) {
+  const T* it =
+      IsUpper ? std::upper_bound(base, base + n, value, NanAwareCompare<T>())
+              : std::lower_bound(base, base + n, value, NanAwareCompare<T>());
+  return static_cast<OutType>(it - base);
+}
+
+// Runs 4 branchless binary searches in lockstep over sorted rows of length n
+// (n >= 1) to hide load and cache latency. If SameRow is true, all 4 queries
+// search base[0..n); otherwise query k searches (base + k * n)[0..n).
+//
+// NaNs sort last: for non-NaN queries, plain < / <= already return false
+// against trailing NaNs (matching NanAwareCompare). Fall back to SearchOne if
+// any query is NaN.
+template <bool IsUpper, bool SameRow, typename T, typename OutType>
+inline void SearchFour(const T* base, int64_t n, const T* values,
+                       OutType* output) {
+  const T v[4] = {values[0], values[1], values[2], values[3]};
+  auto row_for = [&](int k) { return SameRow ? base : base + k * n; };
+  if constexpr (!Eigen::NumTraits<T>::IsInteger) {
+    bool any_nan = false;
+    for (int k = 0; k < 4; ++k) any_nan |= Eigen::numext::isnan(v[k]);
+    if (any_nan) {
+      for (int k = 0; k < 4; ++k) {
+        output[k] = SearchOne<IsUpper, T, OutType>(row_for(k), n, v[k]);
+      }
+      return;
+    }
+  }
+  auto cmp = [](T x, T val) { return IsUpper ? x <= val : x < val; };
+  const T* it[4] = {row_for(0), row_for(1), row_for(2), row_for(3)};
+  for (int64_t len = n; len > 1;) {
+    const int64_t half = len >> 1;
+    for (int k = 0; k < 4; ++k) {
+      const T* mid = it[k] + half;
+      // Prevent Clang from turning the cmov back into a branch on x86.
+#if defined(__clang__)
+      it[k] = __builtin_unpredictable(cmp(*mid, v[k])) ? mid : it[k];
+#else
+      it[k] = cmp(*mid, v[k]) ? mid : it[k];
+#endif
+    }
+    len -= half;
+  }
+  for (int k = 0; k < 4; ++k) {
+    output[k] = static_cast<OutType>((it[k] - row_for(k)) + cmp(*it[k], v[k]));
+  }
+}
+
+template <bool IsUpper, typename T, typename OutType>
+void SearchSortedCompute(OpKernelContext* context, const T* sorted_inputs,
+                         const T* values, int64_t batch_size,
+                         int64_t num_inputs, int64_t num_values,
+                         OutType* output) {
+  const int64_t total_values = batch_size * num_values;
+  if (total_values == 0) return;
+  // OpKernel returns early on empty sorted_inputs, so num_inputs >= 1 here.
+  auto work_fn = [=](int64_t first, int64_t last) {
+    if (num_values == 1) {
+      const T* row = sorted_inputs + first * num_inputs;
+      int64_t pos = first;
+      for (; last - pos >= 4; pos += 4, row += 4 * num_inputs) {
+        SearchFour<IsUpper, /*SameRow=*/false>(row, num_inputs, values + pos,
+                                               output + pos);
+      }
+      for (; pos < last; ++pos, row += num_inputs) {
+        output[pos] =
+            SearchOne<IsUpper, T, OutType>(row, num_inputs, values[pos]);
+      }
+      return;
+    }
+    const T* row = sorted_inputs + (first / num_values) * num_inputs;
+    int64_t col = first % num_values;
+    for (int64_t pos = first; pos < last; row += num_inputs, col = 0) {
+      const int64_t end = std::min(last, pos + num_values - col);
+      for (; end - pos >= 4; pos += 4) {
+        SearchFour<IsUpper, /*SameRow=*/true>(row, num_inputs, values + pos,
+                                              output + pos);
+      }
+      for (; pos < end; ++pos) {
+        output[pos] =
+            SearchOne<IsUpper, T, OutType>(row, num_inputs, values[pos]);
+      }
+    }
+  };
+  const auto& threads = *(context->device()->tensorflow_cpu_worker_threads());
+  // Approximate ~2 cycles per binary-search step; skip the out-of-line
+  // ThreadPool::ParallelFor / std::function call below Eigen's kStartupCycles
+  // (100000), where Eigen would run inline anyway.
+  constexpr int64_t kMinParallelCost = 100000;
+  const int64_t cost_per_value =
+      2 * (Log2Ceiling64(static_cast<uint64_t>(num_inputs)) + 1);
+  if (threads.num_threads <= 1 ||
+      total_values < kMinParallelCost / cost_per_value) {
+    work_fn(0, total_values);
+  } else {
+    threads.workers->ParallelFor(total_values, cost_per_value,
+                                 std::ref(work_fn));
+  }
+}
+
+}  // namespace
+
 template <typename T, typename OutType>
 struct UpperBoundFunctor<CPUDevice, T, OutType> {
   static absl::Status Compute(
@@ -56,25 +166,9 @@ struct UpperBoundFunctor<CPUDevice, T, OutType> {
       const typename TTypes<T, 1>::ConstTensor& values, int64_t batch_size,
       int64_t num_inputs, int64_t num_values,
       typename TTypes<OutType, 1>::Tensor* output) {
-    auto work_fn = [&](int64_t first, int64_t last) {
-      for (int64_t b = 0; b < batch_size; ++b) {
-        const T* sorted_inputs_ptr = sorted_inputs.data() + b * num_inputs;
-        OutType* output_ptr = output->data() + b * num_values;
-        for (int64_t i = first; i < last; ++i) {
-          output_ptr[i] = std::upper_bound(sorted_inputs_ptr,
-                                           sorted_inputs_ptr + num_inputs,
-                                           values(i + b * num_values),
-                                           NanAwareCompare<T>()) -
-                          sorted_inputs_ptr;
-        }
-      }
-    };
-    auto worker_threads = *(context->device()->tensorflow_cpu_worker_threads());
-    thread::ThreadPool* thread_pool = worker_threads.workers;
-    const float kCostMultiplier = 1.f;  // Can be tuned to minimize overhead
-    int64_t cost_per_unit =
-        kCostMultiplier * batch_size * Log2Ceiling(num_inputs);
-    thread_pool->ParallelFor(num_values, cost_per_unit, work_fn);
+    SearchSortedCompute</*IsUpper=*/true>(context, sorted_inputs.data(),
+                                          values.data(), batch_size, num_inputs,
+                                          num_values, output->data());
     return absl::OkStatus();
   }
 };
@@ -87,25 +181,9 @@ struct LowerBoundFunctor<CPUDevice, T, OutType> {
       const typename TTypes<T, 1>::ConstTensor& values, int64_t batch_size,
       int64_t num_inputs, int64_t num_values,
       typename TTypes<OutType, 1>::Tensor* output) {
-    auto work_fn = [&](int64_t first, int64_t last) {
-      for (int64_t b = 0; b < batch_size; ++b) {
-        const T* sorted_inputs_ptr = sorted_inputs.data() + b * num_inputs;
-        OutType* output_ptr = output->data() + b * num_values;
-        for (int64_t i = first; i < last; ++i) {
-          output_ptr[i] = std::lower_bound(sorted_inputs_ptr,
-                                           sorted_inputs_ptr + num_inputs,
-                                           values(i + b * num_values),
-                                           NanAwareCompare<T>()) -
-                          sorted_inputs_ptr;
-        }
-      }
-    };
-    auto worker_threads = *(context->device()->tensorflow_cpu_worker_threads());
-    thread::ThreadPool* thread_pool = worker_threads.workers;
-    const float kCostMultiplier = 1.f;  // Can be tuned to minimize overhead
-    int64_t cost_per_unit =
-        kCostMultiplier * batch_size * Log2Ceiling(num_inputs);
-    thread_pool->ParallelFor(num_values, cost_per_unit, work_fn);
+    SearchSortedCompute</*IsUpper=*/false>(
+        context, sorted_inputs.data(), values.data(), batch_size, num_inputs,
+        num_values, output->data());
     return absl::OkStatus();
   }
 };
