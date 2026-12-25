@@ -46,6 +46,7 @@ cc_library(
         "//xla/backends/gpu/hlo/analysis:hlo_fusion_analysis",
         "//xla/backends/gpu/hlo/analysis/cost_model:analytical_latency_estimator",
         "//xla/backends/gpu/hlo/analysis/cost_model:gpu_hlo_cost_analysis",
+        "//xla/backends/gpu/hlo/analysis/cost_model:gpu_performance_model_base",
         "//xla/backends/gpu/hlo/analysis/cost_model:hlo_op_profiles",
         "//xla/backends/gpu/hlo/analysis/cost_model:sol_latency_estimator",
         "//xla/backends/gpu/hlo/transforms:pgle_accuracy_checker",
@@ -83,6 +84,7 @@ cc_library(
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/time",
         "@com_google_absl//absl/types:span",
         "@com_google_protobuf//:any_cc_proto",
         "@llvm-project//mlir:IR",
@@ -176,6 +178,7 @@ cc_library(
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/time",
         "@com_google_absl//absl/types:span",
     ],
 )
@@ -208,7 +211,9 @@ xla_cc_test(
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/time",
         "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest",  # fixdeps: keep
         "@llvm-project//mlir:IR",

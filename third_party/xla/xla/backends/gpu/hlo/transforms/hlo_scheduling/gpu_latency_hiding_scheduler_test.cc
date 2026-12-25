@@ -31,6 +31,8 @@ limitations under the License.
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "absl/strings/substitute.h"
+#include "absl/time/time.h"
 #include "absl/types/span.h"
 #include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/core/backend_configs.pb.h"
@@ -3300,29 +3302,30 @@ tiny_body {
 }
 
 convert_body {
-  w = s8[2048,512]{1,0} parameter(0)
-  ROOT c = bf16[2048,512]{1,0} convert(w)
+  w = s8[16384,4096]{1,0} parameter(0)
+  ROOT c = bf16[16384,4096]{1,0} convert(w)
 }
 
 consumer_body {
   t = bf16[1,4]{1,0} parameter(0)
-  w = bf16[2048,512]{1,0} parameter(1)
+  w = bf16[16384,4096]{1,0} parameter(1)
   s = bf16[1,1]{1,0} slice(t), slice={[0:1], [0:1]}
   r = bf16[] reshape(s)
-  b = bf16[2048,512]{1,0} broadcast(r), dimensions={}
-  ROOT add = bf16[2048,512]{1,0} add(w, b)
+  b = bf16[16384,4096]{1,0} broadcast(r), dimensions={}
+  ROOT add = bf16[16384,4096]{1,0} add(w, b)
 }
 
 ENTRY main {
   p0 = bf16[2048,512]{1,0} parameter(0)
-  w = s8[2048,512]{1,0} parameter(1)
+  w = s8[16384,4096]{1,0} parameter(1)
   ag_start = (bf16[2048,512]{1,0}, bf16[2048,4096]{1,0}) all-gather-start(p0),
       dimensions={1}, replica_groups={{0,1,2,3,4,5,6,7}}
   ag_done = bf16[2048,4096]{1,0} all-gather-done(ag_start)
   act = bf16[2048,4096]{1,0} fusion(ag_done), kind=kLoop, calls=act_body
   tiny_fusion = bf16[1,4]{1,0} fusion(act), kind=kLoop, calls=tiny_body
-  weight_convert = bf16[2048,512]{1,0} fusion(w), kind=kLoop, calls=convert_body
-  ROOT consumer = bf16[2048,512]{1,0} fusion(tiny_fusion, weight_convert),
+  weight_convert = bf16[16384,4096]{1,0} fusion(w), kind=kLoop,
+      calls=convert_body
+  ROOT consumer = bf16[16384,4096]{1,0} fusion(tiny_fusion, weight_convert),
       kind=kLoop, calls=consumer_body
 })hlo";
 
@@ -3450,6 +3453,395 @@ TEST_F(GpuLatencyHidingSchedulerBaseTest,
   EXPECT_TRUE(done0_idx < start1_idx || done1_idx < start0_idx);
   EXPECT_TRUE((start0_idx < add_idx && add_idx < done0_idx) ||
               (start1_idx < add_idx && add_idx < done1_idx));
+}
+
+TEST_F(GpuLatencyHidingSchedulerBaseTest,
+       LightweightIndependentParamFusionRespectsCommandBufferThreshold) {
+  // Under SolLatencyEstimator on H100:
+  // - rows=1024 (~8 us) lies between kNcclKernelLaunchOverhead (5 us) and
+  //   3 * kNcclKernelLaunchOverhead (15 us): pinned after `ag_done` without
+  //   COLLECTIVES in command buffers, overlapped when COLLECTIVES is enabled.
+  // - rows=8192 (~60 us) exceeds 15 us: overlaps even without command buffers.
+  auto make_hlo = [](int rows, absl::string_view fusion_kind) {
+    return absl::Substitute(R"hlo(
+HloModule test, replica_count=8
+convert_body {
+  w = f32[$0,4096]{1,0} parameter(0)
+  ROOT c = f16[$0,4096]{1,0} convert(w)
+}
+consumer_body {
+  a = f16[$0,4096]{1,0} parameter(0)
+  w = f16[$0,4096]{1,0} parameter(1)
+  ROOT add = f16[$0,4096]{1,0} add(a, w)
+}
+ENTRY main {
+  p0 = f16[$0,512]{1,0} parameter(0)
+  w = f32[$0,4096]{1,0} parameter(1)
+  ag_start = (f16[$0,512]{1,0}, f16[$0,4096]{1,0}) all-gather-start(p0),
+      dimensions={1}, replica_groups={{0,1,2,3,4,5,6,7}}
+  ag_done = f16[$0,4096]{1,0} all-gather-done(ag_start)
+  weight_convert = f16[$0,4096]{1,0} fusion(w), kind=$1, calls=convert_body
+  ROOT consumer = f16[$0,4096]{1,0} fusion(ag_done, weight_convert),
+      kind=kLoop, calls=consumer_body
+})hlo",
+                            rows, fusion_kind);
+  };
+
+  const stream_executor::DeviceDescription h100 =
+      TestGpuDeviceInfo::H100SXMDeviceInfo();
+  GpuAliasInfo alias_info(h100);
+  struct CaseOptions {
+    int rows;
+    bool collectives_in_cmd_buf;
+    absl::string_view fdo_profile = "";
+    bool enable_sol = true;
+    absl::string_view fusion_kind = "kLoop";
+  };
+  struct SchedulePositions {
+    int ag_start;
+    int ag_done;
+    int convert;
+    int consumer;
+  };
+  auto schedule_case =
+      [&](const CaseOptions& opts) -> absl::StatusOr<SchedulePositions> {
+    HloModuleConfig config = GetModuleConfig(opts.fdo_profile);
+    config.set_replica_count(8);
+    config.mutable_debug_options()
+        .set_xla_gpu_enable_analytical_sol_latency_estimator(opts.enable_sol);
+    config.mutable_debug_options().set_xla_gpu_pgle_accuracy_checker(
+        DebugOptions::PGLE_STRICTNESS_LEVEL_WARN);
+    config.mutable_debug_options().clear_xla_gpu_enable_command_buffer();
+    if (opts.collectives_in_cmd_buf) {
+      config.mutable_debug_options().add_xla_gpu_enable_command_buffer(
+          DebugOptions::COLLECTIVES);
+    }
+    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloModule> module,
+                     ParseAndReturnVerifiedModule(
+                         make_hlo(opts.rows, opts.fusion_kind), config));
+    ABSL_RETURN_IF_ERROR(ScheduleGpuModule(module.get(), /*pointer_size=*/8, h100,
+                                      &mlir_context_, &alias_info)
+                        .status());
+    const std::vector<HloInstruction*>& seq =
+        module->schedule().sequence(module->entry_computation()).instructions();
+    return SchedulePositions{
+        .ag_start = GetIndexByName(seq, "ag_start"),
+        .ag_done = GetIndexByName(seq, "ag_done"),
+        .convert = GetIndexByName(seq, "weight_convert"),
+        .consumer = GetIndexByName(seq, "consumer"),
+    };
+  };
+
+  ASSERT_OK_AND_ASSIGN(
+      SchedulePositions no_cmd_buf,
+      schedule_case({.rows = 1024, .collectives_in_cmd_buf = false}));
+  EXPECT_LT(no_cmd_buf.ag_done, no_cmd_buf.convert);
+  EXPECT_LT(no_cmd_buf.convert, no_cmd_buf.consumer);
+
+  ASSERT_OK_AND_ASSIGN(SchedulePositions kinput_no_cmd_buf,
+                       schedule_case({.rows = 1024,
+                                      .collectives_in_cmd_buf = false,
+                                      .fusion_kind = "kInput"}));
+  EXPECT_LT(kinput_no_cmd_buf.ag_done, kinput_no_cmd_buf.convert);
+  EXPECT_LT(kinput_no_cmd_buf.convert, kinput_no_cmd_buf.consumer);
+
+  ASSERT_OK_AND_ASSIGN(
+      SchedulePositions with_cmd_buf,
+      schedule_case({.rows = 1024, .collectives_in_cmd_buf = true}));
+  EXPECT_LT(with_cmd_buf.ag_start, with_cmd_buf.convert);
+  EXPECT_LT(with_cmd_buf.convert, with_cmd_buf.ag_done);
+
+  ASSERT_OK_AND_ASSIGN(
+      SchedulePositions heavy_no_cmd_buf,
+      schedule_case({.rows = 8192, .collectives_in_cmd_buf = false}));
+  EXPECT_LT(heavy_no_cmd_buf.ag_start, heavy_no_cmd_buf.convert);
+  EXPECT_LT(heavy_no_cmd_buf.convert, heavy_no_cmd_buf.ag_done);
+
+  // PGLE wrapping SolLatencyEstimator is microsecond-calibrated, so an
+  // unprofiled lightweight fusion still respects the command-buffer threshold.
+  ASSERT_OK_AND_ASSIGN(SchedulePositions pgle_sol,
+                       schedule_case({.rows = 1024,
+                                      .collectives_in_cmd_buf = false,
+                                      .fdo_profile = R"pb(costs {
+                                                            name: "ag_start"
+                                                            cost_us: 100.0
+                                                          })pb",
+                                      .enable_sol = true}));
+  EXPECT_LT(pgle_sol.ag_done, pgle_sol.convert);
+  EXPECT_LT(pgle_sol.convert, pgle_sol.consumer);
+
+  // PGLE wrapping the approximate fallback (SoL disabled) is not microsecond-
+  // calibrated, so an unprofiled kInput fusion (approximate cost 1.0) stays
+  // free to overlap.
+  ASSERT_OK_AND_ASSIGN(SchedulePositions pgle_approx,
+                       schedule_case({.rows = 1024,
+                                      .collectives_in_cmd_buf = false,
+                                      .fdo_profile = R"pb(costs {
+                                                            name: "ag_start"
+                                                            cost_us: 100.0
+                                                          })pb",
+                                      .enable_sol = false,
+                                      .fusion_kind = "kInput"}));
+  EXPECT_LT(pgle_approx.ag_start, pgle_approx.convert);
+  EXPECT_LT(pgle_approx.convert, pgle_approx.ag_done);
+}
+
+TEST_F(GpuLatencyHidingSchedulerBaseTest,
+       LightweightIndependentParamFusionStaysAdjacentInsideOpenWindow) {
+  constexpr absl::string_view kHloModule = R"hlo(
+HloModule test, replica_count=8
+cast_body {
+  w = f32[512,4096]{1,0} parameter(0)
+  ROOT c = f16[512,4096]{1,0} convert(w)
+}
+heavy_body {
+  x = f16[8192,4096]{1,0} parameter(0)
+  w = f16[512,4096]{1,0} parameter(1)
+  s = f16[1,4096]{1,0} slice(w), slice={[0:1], [0:4096]}
+  r = f16[4096]{0} reshape(s)
+  b = f16[8192,4096]{1,0} broadcast(r), dimensions={1}
+  ROOT add = f16[8192,4096]{1,0} add(x, b)
+}
+other_body {
+  x = f16[8192,4096]{1,0} parameter(0)
+  ROOT neg = f16[8192,4096]{1,0} negate(x)
+}
+consumer_body {
+  a = f16[8192,4096]{1,0} parameter(0)
+  b = f16[8192,4096]{1,0} parameter(1)
+  ROOT add = f16[8192,4096]{1,0} add(a, b)
+}
+ENTRY main {
+  p0 = f16[8192,512]{1,0} parameter(0)
+  p1 = f16[8192,4096]{1,0} parameter(1)
+  w = f32[512,4096]{1,0} parameter(2)
+  ag_start = (f16[8192,512]{1,0}, f16[8192,4096]{1,0}) all-gather-start(p0),
+      dimensions={1}, replica_groups={{0,1,2,3,4,5,6,7}}
+  ag_done = f16[8192,4096]{1,0} all-gather-done(ag_start)
+  other = f16[8192,4096]{1,0} fusion(p1), kind=kLoop, calls=other_body
+  light_cast = f16[512,4096]{1,0} fusion(w), kind=kLoop, calls=cast_body
+  heavy_op = f16[8192,4096]{1,0} fusion(other, light_cast), kind=kLoop,
+      calls=heavy_body
+  ROOT consumer = f16[8192,4096]{1,0} fusion(ag_done, heavy_op), kind=kLoop,
+      calls=consumer_body
+})hlo";
+
+  HloModuleConfig config = GetModuleConfig(/*fdo_profile=*/"");
+  config.set_replica_count(8);
+  config.mutable_debug_options()
+      .set_xla_gpu_enable_analytical_sol_latency_estimator(true);
+  config.mutable_debug_options().clear_xla_gpu_enable_command_buffer();
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHloModule, config));
+  const stream_executor::DeviceDescription h100 =
+      TestGpuDeviceInfo::H100SXMDeviceInfo();
+  GpuAliasInfo alias_info(h100);
+  ASSERT_OK(ScheduleGpuModule(module.get(), /*pointer_size=*/8, h100,
+                              &mlir_context_, &alias_info));
+
+  const std::vector<HloInstruction*>& seq =
+      module->schedule().sequence(module->entry_computation()).instructions();
+  const int light_cast = GetIndexByName(seq, "light_cast");
+  const int heavy_op = GetIndexByName(seq, "heavy_op");
+  EXPECT_LT(GetIndexByName(seq, "ag_start"), light_cast);
+  EXPECT_EQ(light_cast + 1, heavy_op);
+  EXPECT_LT(heavy_op, GetIndexByName(seq, "ag_done"));
+}
+
+TEST_F(GpuLatencyHidingSchedulerBaseTest,
+       LightweightIndependentFusionRuleFiltersAndGuards) {
+  constexpr absl::string_view kHloModule = R"hlo(
+HloModule test, replica_count=2, input_output_alias={ {0}: (1, {}) }
+add_f32 { lhs = f32[] parameter(0) rhs = f32[] parameter(1) ROOT s = f32[] add(lhs, rhs) }
+c0 { w = f32[4,4] parameter(0) ROOT c = f16[4,4] convert(w) }
+c1 { w = f32[4,4] parameter(0) ROOT c = f16[4,4] convert(w) }
+c2 { w = f32[4,4] parameter(0) ROOT c = f16[4,4] convert(w) }
+c3 { w = f32[4,4] parameter(0) ROOT c = f16[4,4] convert(w) }
+c4 { w = f32[4,4] parameter(0) ROOT c = f16[4,4] convert(w) }
+c5 { w = f32[4,4] parameter(0) ROOT c = f16[4,4] convert(w) }
+c6 { w = f32[4,4] parameter(0) ROOT c = f16[4,4] convert(w) }
+c7 { w = f32[4,4] parameter(0) ROOT c = f16[4,4] convert(w) }
+mixed_body {
+  lhs = f32[4,4] parameter(0)
+  rhs = f32[4,4] parameter(1)
+  ROOT add = f32[4,4] add(lhs, rhs)
+}
+fill_body { c = f32[] constant(0) ROOT b = f32[4,4] broadcast(c), dimensions={} }
+neg_body { x = f32[4,4] parameter(0) ROOT n = f32[4,4] negate(x) }
+scaled_dot_body {
+  lhs = f8e5m2[64,32] parameter(0)
+  rhs = f8e5m2[64,32] parameter(1)
+  ls = f8e8m0fnu[64,1] parameter(2)
+  rs = f8e8m0fnu[64,1] parameter(3)
+  ROOT sd = bf16[64,64] scaled-dot(lhs, rhs, ls, rs),
+      lhs_contracting_dims={1}, rhs_contracting_dims={1}
+}
+no_coll {
+  p = f32[4,4] parameter(0)
+  fill = f32[4,4] fusion(), kind=kLoop, calls=fill_body
+  ROOT out = (f32[4,4], f32[4,4]) tuple(p, fill)
+}
+cond {
+  p = (f32[4,4], f32[4,4], f8e5m2[64,32], f8e8m0fnu[64,1]) parameter(0)
+  ROOT done = pred[] constant(false)
+}
+body {
+  p = (f32[4,4], f32[4,4], f8e5m2[64,32], f8e8m0fnu[64,1]) parameter(0)
+  inv = f32[4,4] get-tuple-element(p), index=0
+  mut = f32[4,4] get-tuple-element(p), index=1
+  fw = f8e5m2[64,32] get-tuple-element(p), index=2
+  fs = f8e8m0fnu[64,1] get-tuple-element(p), index=3
+  ar_s = f32[4,4] all-reduce-start(mut), to_apply=add_f32
+  ar_d = f32[4,4] all-reduce-done(ar_s)
+  inv_conv = f16[4,4] fusion(inv), kind=kLoop, calls=c4
+  mut_conv = f16[4,4] fusion(mut), kind=kLoop, calls=c5
+  scaled_gemm = bf16[64,64] fusion(fw, fw, fs, fs), kind=kLoop,
+      calls=scaled_dot_body
+  upd = f32[4,4] fusion(ar_d), kind=kLoop, calls=neg_body
+  ROOT out = (f32[4,4], f32[4,4], f8e5m2[64,32], f8e8m0fnu[64,1])
+      tuple(inv, upd, fw, fs)
+}
+ENTRY main {
+  p0 = f32[4,4] parameter(0)
+  p_alias = f32[4,4] parameter(1)
+  p_donor = f32[4,4] parameter(2)
+  fw = f8e5m2[64,32] parameter(3)
+  fs = f8e8m0fnu[64,1] parameter(4)
+  p_tup = ((f32[4,4], f32[4,4]), f32[4,4]) parameter(5)
+  ar_s = f32[4,4] all-reduce-start(p0), to_apply=add_f32
+  ar_d = f32[4,4] all-reduce-done(ar_s)
+  valid_conv = f16[4,4] fusion(p0), kind=kLoop, calls=c0
+  aliased_conv = f16[4,4] fusion(p_alias), kind=kLoop, calls=c1
+  donated_conv = f16[4,4] fusion(p_donor), kind=kLoop, calls=c2
+  earliest_conv = f16[4,4] fusion(p0), kind=kLoop, calls=c3,
+      backend_config={"force_earliest_schedule":true}
+  t_outer = (f32[4,4], f32[4,4]) get-tuple-element(p_tup), index=0
+  t_donated = f32[4,4] get-tuple-element(t_outer), index=1
+  t_donated_bc = f32[4,4] bitcast(t_donated)
+  t_ro = f32[4,4] get-tuple-element(p_tup), index=1
+  t_ro_rs = f32[16] reshape(t_ro)
+  t_ro_bc = f32[4,4] bitcast(t_ro_rs)
+  ro_tup_conv = f16[4,4] fusion(t_ro_bc), kind=kLoop, calls=c6
+  donated_tup_conv = f16[4,4] fusion(t_donated_bc), kind=kLoop, calls=c7
+  mixed_add = f32[4,4] fusion(p0, ar_d), kind=kLoop, calls=mixed_body
+  nc = (f32[4,4], f32[4,4]) call(ar_d), to_apply=no_coll
+  init = (f32[4,4], f32[4,4], f8e5m2[64,32], f8e8m0fnu[64,1])
+      tuple(p0, p_donor, fw, fs)
+  loop = (f32[4,4], f32[4,4], f8e5m2[64,32], f8e8m0fnu[64,1])
+      while(init), condition=cond, body=body
+  ROOT out = (f32[4,4], f16[4,4], f16[4,4], f16[4,4], f16[4,4],
+              f16[4,4], f16[4,4], f32[4,4],
+              (f32[4,4], f32[4,4]),
+              (f32[4,4], f32[4,4], f8e5m2[64,32], f8e8m0fnu[64,1]))
+      tuple(p_alias, valid_conv, aliased_conv, donated_conv, earliest_conv,
+            ro_tup_conv, donated_tup_conv, mixed_add, nc, loop)
+})hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kHloModule));
+  ASSERT_OK(module->buffer_donor_config().AddBufferDonor(/*param_number=*/2,
+                                                         /*param_index=*/{}));
+  ASSERT_OK(module->buffer_donor_config().AddBufferDonor(
+      /*param_number=*/5, /*param_index=*/{0, 1}));
+  EXPECT_EQ(
+      CreateGpuLightweightIndependentFusionRule(*module, absl::ZeroDuration()),
+      nullptr);
+  EXPECT_EQ(CreateGpuLightweightIndependentFusionRule(*module,
+                                                      absl::Microseconds(-1)),
+            nullptr);
+
+  DefaultSchedulerCore::TargetSchedulingRule rule =
+      CreateGpuLightweightIndependentFusionRule(*module,
+                                                absl::Microseconds(15));
+  ASSERT_NE(rule, nullptr);
+
+  HloSchedule schedule(module.get());
+  for (HloComputation* comp : module->MakeNonfusionComputations()) {
+    schedule.set_sequence(comp, comp->MakeInstructionPostOrder());
+  }
+  ASSERT_OK(module->set_schedule(std::move(schedule)));
+
+  SchedulerConfig config;
+  auto tracker = std::make_shared<GpuAsyncTracker>(config);
+  auto estimator = std::make_shared<GpuLatencyEstimator>(/*pointer_size=*/8);
+  GpuAliasInfo alias_info(TestGpuDeviceInfo::CudaOrRocmDeviceInfo());
+  auto ctx = std::make_shared<const SchedulingContext>(module.get(), estimator,
+                                                       tracker, &alias_info);
+
+  auto check_comp = [&](HloComputation* comp, absl::string_view preferred,
+                        absl::Span<const absl::string_view> excluded,
+                        SchedulerConfig cfg, bool expect_match) {
+    std::vector<HloInstruction*> order = comp->MakeInstructionPostOrder();
+    auto graph = std::make_unique<HloScheduleGraph>(&order, ctx);
+    HloGraphNode& pref_node =
+        graph->GetNode(comp->GetInstructionWithName(preferred));
+    pref_node.SetCost(5.0);
+    DefaultSchedulerCore::SchedulingState state(
+        &module->schedule().sequence(comp), ctx, /*pressure_metadata=*/nullptr,
+        cfg, std::move(graph));
+    DefaultSchedulerCore::ScheduleCandidate pref{&pref_node, &state};
+    for (absl::string_view name : excluded) {
+      HloGraphNode& excl_node =
+          state.sched_graph->GetNode(comp->GetInstructionWithName(name));
+      excl_node.SetCost(5.0);
+      DefaultSchedulerCore::ScheduleCandidate excl{&excl_node, &state};
+      auto res = rule(pref, excl);
+      if (expect_match) {
+        if (res.has_value()) {
+          EXPECT_EQ(res->result.node, &pref_node) << name;
+        } else {
+          ADD_FAILURE() << "Expected match for " << name;
+        }
+      } else {
+        EXPECT_FALSE(res.has_value()) << name;
+      }
+    }
+  };
+
+  check_comp(module->entry_computation(), "valid_conv",
+             {"aliased_conv", "donated_conv", "earliest_conv", "mixed_add"},
+             config, /*expect_match=*/true);
+  check_comp(module->entry_computation(), "ro_tup_conv", {"donated_tup_conv"},
+             config, /*expect_match=*/true);
+  HloComputation* body = module->GetComputationWithName("body");
+  check_comp(body, "inv_conv", {"mut_conv", "scaled_gemm"}, config,
+             /*expect_match=*/true);
+
+  SchedulerConfig top_down;
+  top_down.top_down_scheduling = true;
+  check_comp(body, "inv_conv", {"mut_conv"}, top_down,
+             /*expect_match=*/false);
+
+  SchedulerConfig force_delay;
+  force_delay.force_delay_over_memory_pressure = true;
+  check_comp(body, "inv_conv", {"mut_conv"}, force_delay,
+             /*expect_match=*/false);
+
+  // Computations without asynchronous collectives are skipped even when another
+  // computation in the same module has one.
+  check_comp(module->GetComputationWithName("no_coll"), "fill", {"p"}, config,
+             /*expect_match=*/false);
+
+  // Modules with only synchronous collectives and async copies return nullptr.
+  constexpr absl::string_view kNoAsyncCollectiveHlo = R"hlo(
+HloModule no_async_coll, replica_count=2
+add_f32 { lhs = f32[] parameter(0) rhs = f32[] parameter(1) ROOT s = f32[] add(lhs, rhs) }
+c0 { w = f32[4,4] parameter(0) ROOT c = f16[4,4] convert(w) }
+ENTRY main {
+  p0 = f32[4,4] parameter(0)
+  conv = f16[4,4] fusion(p0), kind=kLoop, calls=c0
+  sync_s = f32[4,4] all-reduce-start(p0), to_apply=add_f32,
+      backend_config={"collective_backend_config":{"is_sync":true}}
+  sync_d = f32[4,4] all-reduce-done(sync_s)
+  cs = (f32[4,4], f32[4,4], u32[]) copy-start(sync_d)
+  cd = f32[4,4] copy-done(cs)
+  ROOT out = (f16[4,4], f32[4,4]) tuple(conv, cd)
+})hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> no_async_module,
+                       ParseAndReturnVerifiedModule(kNoAsyncCollectiveHlo));
+  EXPECT_EQ(CreateGpuLightweightIndependentFusionRule(*no_async_module,
+                                                      absl::Microseconds(15)),
+            nullptr);
 }
 
 }  // namespace

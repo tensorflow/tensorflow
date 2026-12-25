@@ -20,6 +20,7 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <string>
 #include <tuple>
@@ -35,6 +36,7 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/match.h"
 #include "absl/strings/string_view.h"
+#include "absl/time/time.h"
 #include "absl/types/span.h"
 #include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/hlo/transforms/collectives/collective_domain.h"
@@ -43,7 +45,9 @@ limitations under the License.
 #include "xla/backends/gpu/libraries/cublas/cublas_support_utils.h"
 #include "xla/backends/gpu/libraries/cudnn/cudnn_support_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
+#include "xla/hlo/ir/hlo_input_output_alias_config.h"
 #include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/transforms/hlo_scheduling/latency_estimator.h"
 #include "xla/hlo/transforms/hlo_scheduling/latency_hiding_scheduler.h"
@@ -262,35 +266,42 @@ size_t CountOverlappingDevices(
   return overlapping_count;
 }
 
+bool IsGpuCollectiveStart(const HloInstruction& hlo) {
+  return hlo_query::IsAsyncCollectiveStartOp(&hlo,
+                                             /*include_send_recv=*/true) ||
+         IsCollectivesGroupAsyncStartOp(hlo) ||
+         (hlo.opcode() == HloOpcode::kAsyncStart && IsCollectiveFusion(hlo));
+}
+
+bool IsGpuCollectiveDone(const HloInstruction& hlo) {
+  return hlo_query::IsAsyncCollectiveDoneOp(&hlo,
+                                            /*include_send_recv=*/true) ||
+         IsCollectivesGroupAsyncDoneOp(hlo) ||
+         (hlo.opcode() == HloOpcode::kAsyncDone && IsCollectiveFusion(hlo));
+}
+
+bool IsGpuAsyncCollectiveOp(const HloInstruction& hlo) {
+  return (IsGpuCollectiveStart(hlo) && !IsGPUSyncCollective(hlo)) ||
+         (IsGpuCollectiveDone(hlo) && !IsGPUSyncCollective(*hlo.operand(0)));
+}
+
 // Marks async start operations to be scheduled as early as possible.
 // It allows maximum overlap of operations while respecting dependencies.
 // Besides async collectives, copy-start and dynamic-slice copy fusions are
 // async memcpy operations.
 bool IsGpuAsyncStart(const HloInstruction& hlo) {
-  const bool is_collective_start =
-      hlo_query::IsAsyncCollectiveStartOp(&hlo,
-                                          /*include_send_recv=*/true) ||
-      IsCollectivesGroupAsyncStartOp(hlo) ||
-      (hlo.opcode() == HloOpcode::kAsyncStart && IsCollectiveFusion(hlo));
-  if (is_collective_start && IsGPUSyncCollective(hlo)) {
-    return false;
+  if (IsGpuCollectiveStart(hlo)) {
+    return !IsGPUSyncCollective(hlo);
   }
-  return is_collective_start || IsAsyncComputeStartOp(hlo) ||
-         IsMemcpyAsyncStartOp(hlo);
+  return IsAsyncComputeStartOp(hlo) || IsMemcpyAsyncStartOp(hlo);
 }
 
 // Marks async done operations to be scheduled as late as possible.
 bool IsGpuAsyncDone(const HloInstruction& hlo) {
-  const bool is_collective_done =
-      hlo_query::IsAsyncCollectiveDoneOp(&hlo,
-                                         /*include_send_recv=*/true) ||
-      IsCollectivesGroupAsyncDoneOp(hlo) ||
-      (hlo.opcode() == HloOpcode::kAsyncDone && IsCollectiveFusion(hlo));
-  if (is_collective_done && IsGPUSyncCollective(*hlo.operand(0))) {
-    return false;
+  if (IsGpuCollectiveDone(hlo)) {
+    return !IsGPUSyncCollective(*hlo.operand(0));
   }
-  return is_collective_done || IsAsyncComputeDoneOp(hlo) ||
-         IsMemcpyAsyncDoneOp(hlo);
+  return IsAsyncComputeDoneOp(hlo) || IsMemcpyAsyncDoneOp(hlo);
 }
 
 bool IsAsyncPair(const HloInstruction& from, const HloInstruction& target) {
@@ -340,15 +351,105 @@ bool IsMemoryBoundKernel(const HloInstruction& hlo) {
       return !IsCudnnFusion(hlo) &&
              !hlo_query::ContainsInstrWithOpcode(
                  hlo.fused_instructions_computation(),
-                 {HloOpcode::kDot, HloOpcode::kConvolution});
+                 {HloOpcode::kDot, HloOpcode::kConvolution,
+                  HloOpcode::kScaledDot, HloOpcode::kRaggedDot});
     case HloOpcode::kDot:
     case HloOpcode::kConvolution:
+    case HloOpcode::kScaledDot:
+    case HloOpcode::kRaggedDot:
       return false;
     case HloOpcode::kCustomCall:
       return !IsCublasGemm(hlo) && !IsCustomCallToDnnConvolution(hlo);
     default:
       return true;
   }
+}
+
+// Returns true if `instr` carries an explicit scheduling constraint (a
+// scheduling group, `force_earliest_schedule`, a non-default stream queue, or
+// host placement) that heuristic placement rules must respect.
+bool HasExplicitPlacementConstraint(const HloInstruction& instr) {
+  if (instr.has_frontend_attribute(kXlaSchedulingGroupIdAttr)) {
+    return true;
+  }
+  if (instr.has_backend_config()) {
+    absl::StatusOr<GpuBackendConfig> gpu_config =
+        instr.backend_config<GpuBackendConfig>();
+    if (!gpu_config.ok() || gpu_config->force_earliest_schedule() ||
+        gpu_config->operation_queue_id() != 0 ||
+        gpu_config->device_type() == DEVICE_TYPE_HOST) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Returns true if `instr` (after peeling non-materializing view ops) is a
+// constant or an array-shaped read-only parameter buffer that stays live across
+// the computation and cannot be overwritten in-place.
+bool IsReadOnlyParameterOrConstant(const HloInstruction& instr,
+                                   const HloModule& module) {
+  if (!instr.shape().IsArray()) {
+    return false;
+  }
+  const HloInstruction* curr = &instr;
+  while (HloPredicateIsOp<HloOpcode::kBitcast, HloOpcode::kReshape>(curr)) {
+    curr = curr->operand(0);
+  }
+  if (curr->IsConstant()) {
+    return true;
+  }
+  ShapeIndex param_index;
+  while (curr->opcode() == HloOpcode::kGetTupleElement) {
+    param_index.push_front(curr->tuple_index());
+    curr = curr->operand(0);
+  }
+  if (curr->opcode() != HloOpcode::kParameter) {
+    return false;
+  }
+  if (curr->parent() == module.entry_computation()) {
+    return !module.input_output_alias_config().ParameterHasAlias(
+               curr->parameter_number(), param_index) &&
+           !module.buffer_donor_config().ParameterIsBufferDonor(
+               curr->parameter_number(), param_index);
+  }
+  // A loop-invariant element of a while-body parameter tuple is returned
+  // unchanged in the root tuple, so it stays live across the whole iteration
+  // and cannot be overwritten in-place.
+  if (param_index.size() != 1 || curr->parameter_number() != 0) {
+    return false;
+  }
+  const HloComputation* comp = curr->parent();
+  const std::optional<HloInstruction*> while_caller =
+      comp->GetUniqueCaller(HloOpcode::kWhile);
+  const HloInstruction* root = comp->root_instruction();
+  if (!while_caller.has_value() || (*while_caller)->while_body() != comp ||
+      root->opcode() != HloOpcode::kTuple) {
+    return false;
+  }
+  const int64_t index = param_index[0];
+  if (index < 0 || index >= root->operand_count()) {
+    return false;
+  }
+  const HloInstruction* out = root->operand(index);
+  return out->opcode() == HloOpcode::kGetTupleElement &&
+         out->operand(0) == curr && out->tuple_index() == index;
+}
+
+// Returns true if `instr` is a memory-bound loop/input fusion without explicit
+// placement constraints whose operands are all read-only parameters/constants
+// (including zero-operand constant fills).
+bool IsIndependentMemoryBoundParamFusion(const HloInstruction& instr,
+                                         const HloModule& module) {
+  if ((!instr.IsLoopFusion() && !instr.IsInputFusion()) ||
+      instr.HasSideEffect() || !IsMemoryBoundKernel(instr) ||
+      HasExplicitPlacementConstraint(instr)) {
+    return false;
+  }
+  return absl::c_all_of(
+      instr.operands(), [&module](const HloInstruction* operand) {
+        return IsReadOnlyParameterOrConstant(*operand, module);
+      });
 }
 
 }  // namespace
@@ -535,6 +636,58 @@ GpuD2DOverlapSchedulingRule(DefaultSchedulerCore::ScheduleCandidate& a,
       "kPreferComputeForD2DMemcpyOverlap");
 }
 
+DefaultSchedulerCore::TargetSchedulingRule
+CreateGpuLightweightIndependentFusionRule(const HloModule& module,
+                                          absl::Duration min_overlap_cost) {
+  if (min_overlap_cost <= absl::ZeroDuration()) {
+    return nullptr;
+  }
+  auto candidates =
+      std::make_shared<absl::flat_hash_set<const HloInstruction*>>();
+  for (const HloComputation* computation : module.MakeNonfusionComputations()) {
+    if (!absl::c_any_of(computation->instructions(),
+                        [](const HloInstruction* instr) {
+                          return IsGpuAsyncCollectiveOp(*instr);
+                        })) {
+      continue;
+    }
+    for (const HloInstruction* instr : computation->instructions()) {
+      if (IsIndependentMemoryBoundParamFusion(*instr, module)) {
+        candidates->insert(instr);
+      }
+    }
+  }
+  if (candidates->empty()) {
+    return nullptr;
+  }
+  const double min_overlap_cost_us =
+      absl::ToDoubleMicroseconds(min_overlap_cost);
+  return [candidates = std::move(candidates), min_overlap_cost_us](
+             DefaultSchedulerCore::ScheduleCandidate& a,
+             DefaultSchedulerCore::ScheduleCandidate& b)
+             -> std::optional<DefaultSchedulerCore::CandidateResult> {
+    if (a.node == nullptr || b.node == nullptr ||
+        a.scheduling_state == nullptr ||
+        a.scheduling_state != b.scheduling_state ||
+        a.scheduling_state->config.top_down_scheduling ||
+        a.scheduling_state->config.force_delay_over_memory_pressure ||
+        a.scheduling_state->latency_estimator == nullptr) {
+      return std::nullopt;
+    }
+    const LatencyEstimator::TimeCost min_cost =
+        min_overlap_cost_us *
+        a.scheduling_state->latency_estimator->CyclesPerMicrosecond();
+    auto is_lightweight = [&](const HloGraphNode* node) {
+      return node->GetAnnotation() == kInvalidAnnotation &&
+             node->GetAsyncDepth() == 0.0 && node->GetCost() < min_cost &&
+             candidates->contains(&node->GetInstr());
+    };
+    return DefaultSchedulerCore::ChooseBestCandidate(
+        is_lightweight(a.node), a, is_lightweight(b.node), b,
+        "kPreferLightweightIndependentFusion");
+  };
+}
+
 //===----------------------------------------------------------------------===//
 // GpuAsyncTrackerBase
 //===----------------------------------------------------------------------===//
@@ -683,23 +836,7 @@ static bool IsLargeIndependentFill(const HloInstruction& instr) {
       !HasOnlyIndependentAmplifiedOperands(instr, output_bytes)) {
     return false;
   }
-  // Scheduling groups are placed as a unit by the annotation scheduler.
-  if (instr.has_frontend_attribute(kXlaSchedulingGroupIdAttr)) {
-    return false;
-  }
-  if (instr.has_backend_config()) {
-    absl::StatusOr<GpuBackendConfig> gpu_config =
-        instr.backend_config<GpuBackendConfig>();
-    // ForceEarly takes precedence over ForceDelay in the ready-set comparison,
-    // so a fill with force_earliest_schedule must keep its explicit placement.
-    // Fills on an explicit stream or on the host are left alone as well.
-    if (!gpu_config.ok() || gpu_config->force_earliest_schedule() ||
-        gpu_config->operation_queue_id() != 0 ||
-        gpu_config->device_type() == DEVICE_TYPE_HOST) {
-      return false;
-    }
-  }
-  return true;
+  return !HasExplicitPlacementConstraint(instr);
 }
 
 void GpuAsyncTrackerBase::PostProcessScheduleGraph(
