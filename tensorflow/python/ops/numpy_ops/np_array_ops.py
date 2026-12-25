@@ -2087,7 +2087,7 @@ def _broadcast_roll_args(shift_val, shift_is_scalar, axis_val, axis_is_scalar):
 
   s_t = _roll_to_tensor(shift_val)
   ax_t = _roll_to_tensor(axis_val)
-  if shift_is_scalar is True and axis_is_scalar is True:
+  if s_t.shape.is_fully_defined() and s_t.shape == ax_t.shape:
     return s_t, ax_t
   if shift_is_scalar is False and axis_is_scalar is False:
     n = s_t.shape[0]
