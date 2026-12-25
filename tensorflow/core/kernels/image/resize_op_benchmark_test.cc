@@ -125,6 +125,28 @@ static void AddUint8Configs(benchmark::internal::Benchmark* b) {
   b->Args({4, 1024, 1024, 256, 256, 3});
 }
 
+static void AddBilinearExtraF32Configs(benchmark::internal::Benchmark* b) {
+  // Multi-channel feature-map downscale and upscale (dynamic channels).
+  for (int c : {16, 64}) {
+    b->Args({1, 256, 256, 128, 128, c});
+    b->Args({1, 128, 128, 256, 256, c});
+  }
+}
+
+static void AddBilinearExtraU8Configs(benchmark::internal::Benchmark* b) {
+  // Square 4x downscale & upscale across C = 1, 3, 4 (C = 3 downscale is
+  // already included in AddUint8Configs).
+  for (int c : {1, 4}) {
+    b->Args({1, 1024, 1024, 256, 256, c});
+    b->Args({1, 256, 256, 1024, 1024, c});
+  }
+  b->Args({1, 256, 256, 1024, 1024, 3});
+  // Non-square camera downscales and narrow width.
+  b->Args({1, 1080, 1920, 256, 256, 3});
+  b->Args({1, 1280, 1920, 640, 960, 3});
+  b->Args({1, 64, 17, 32, 9, 3});
+}
+
 BENCHMARK_CAPTURE(BM_ResizeF32, ResizeArea, "ResizeArea")
     ->Apply(AddResizeConfigs);
 BENCHMARK_CAPTURE(BM_ResizeF32, ResizeBicubic, "ResizeBicubic")
@@ -132,7 +154,8 @@ BENCHMARK_CAPTURE(BM_ResizeF32, ResizeBicubic, "ResizeBicubic")
 BENCHMARK_CAPTURE(BM_ResizeF32, ResizeNearestNeighbor, "ResizeNearestNeighbor")
     ->Apply(AddResizeConfigs);
 BENCHMARK_CAPTURE(BM_ResizeF32, ResizeBilinear, "ResizeBilinear")
-    ->Apply(AddResizeConfigs);
+    ->Apply(AddResizeConfigs)
+    ->Apply(AddBilinearExtraF32Configs);
 
 BENCHMARK_CAPTURE(BM_ResizeU8, ResizeArea, "ResizeArea")
     ->Apply(AddUint8Configs);
@@ -141,7 +164,8 @@ BENCHMARK_CAPTURE(BM_ResizeU8, ResizeBicubic, "ResizeBicubic")
 BENCHMARK_CAPTURE(BM_ResizeU8, ResizeNearestNeighbor, "ResizeNearestNeighbor")
     ->Apply(AddUint8Configs);
 BENCHMARK_CAPTURE(BM_ResizeU8, ResizeBilinear, "ResizeBilinear")
-    ->Apply(AddUint8Configs);
+    ->Apply(AddUint8Configs)
+    ->Apply(AddBilinearExtraU8Configs);
 
 #if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
 BM_ResizeDev(gpu, ResizeNearestNeighbor, 10, 499, 499);
