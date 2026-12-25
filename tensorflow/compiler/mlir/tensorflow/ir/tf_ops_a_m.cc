@@ -1250,7 +1250,7 @@ LogicalResult HoistCwiseUnaryOutOfConcat::matchAndRewrite(
 // (tf.Mul in the above example), we will synthesize the binary ops for those
 // inputs. e.g. if we instead have %1 = %lhs_1, then we would synthesize a
 // tf.Mul op over it and a scalar const tensor 1.0. For now this only applies to
-// float32 tensors.
+// floating-point tensors.
 // TODO(hongm): Implement this op synthesis optimization for other dtypes if
 // needed.
 //
@@ -1278,11 +1278,11 @@ class HoistCwiseBinaryOutOfConcat : public OpRewritePattern<TF::ConcatV2Op> {
   // Returns parameters of a binary op hoisting out of concatenation if all of
   // the operands are in one of the compatible configurations.
   // All inputs of `op` should be of the same binary op kind (e.g. tf.Mul),
-  // except from the ones in `exceptions`. In that case, we can synthesize that
-  // binary op kind for the values in `exceptions`.
+  // except for the ones at indices in `exceptions`. In that case, we can
+  // synthesize that binary op kind for those inputs.
   std::optional<HoistParams> GetHoistParams(
       TF::ConcatV2Op op, int64_t axis,
-      const llvm::SmallDenseMap<Value, unsigned, 4>& exceptions) const;
+      const llvm::SmallDenseSet<unsigned, 4>& exceptions) const;
 };
 
 LogicalResult HoistCwiseBinaryOutOfConcat::matchAndRewrite(
@@ -1312,16 +1312,12 @@ LogicalResult HoistCwiseBinaryOutOfConcat::matchAndRewrite(
 
   // All concat operands must be defined by the op of same kind, except for a
   // minor portion which we track in `exceptions`.
-  // Map from the operands to operand indices.
-  llvm::SmallDenseMap<Value, unsigned, 4> exceptions;
-  unsigned operand_idx = 0;
-  for (Value arg : op.getValues()) {
-    Operation* arg_op = arg.getDefiningOp();
-    if (arg_op && arg_op->getName() == first_arg_op->getName()) {
-      ++operand_idx;
-      continue;
-    }
-    exceptions[arg] = operand_idx++;
+  // Indices of exception operands in `op.getValues()`.
+  llvm::SmallDenseSet<unsigned, 4> exceptions;
+  for (const auto& it : llvm::enumerate(op.getValues())) {
+    Operation* arg_op = it.value().getDefiningOp();
+    if (arg_op && arg_op->getName() == first_arg_op->getName()) continue;
+    exceptions.insert(it.index());
   }
   // Recall those inputs to the concat op that are not produced by a binary op
   // of the `first_arg_op` kind (e.g. tf.Mul) are stored in `exceptions`. If
@@ -1342,6 +1338,11 @@ LogicalResult HoistCwiseBinaryOutOfConcat::matchAndRewrite(
   // Process `exceptions`: For each value there, synthesize a binary op of the
   // above kind, so that the concat hoisting optimization can still apply.
   if (!exceptions.empty()) {
+    // Synthesizing an identity operand on the LHS is only valid for commutative
+    // ops (e.g. `0 - e = -e` and `1 / e != e` for Sub and RealDiv).
+    if (hoist_params->scalar_operand_idx == 0 &&
+        !first_arg_op->hasTrait<OpTrait::IsCommutative>())
+      return failure();
     int identity_val;
     if (isa<AddOp>(first_arg_op) || isa<SubOp>(first_arg_op))
       identity_val = 0;
@@ -1355,24 +1356,26 @@ LogicalResult HoistCwiseBinaryOutOfConcat::matchAndRewrite(
         first_arg_op->getOperand(hoist_params->scalar_operand_idx).getType());
     Type scalar_dtype = scalar_tensor_type.getElementType();
     if (mlir::isa<FloatType>(scalar_dtype))
-      const_attr = DenseElementsAttr::get(scalar_tensor_type,
-                                          static_cast<float>(identity_val));
+      const_attr = DenseElementsAttr::get(
+          scalar_tensor_type,
+          FloatAttr::get(scalar_dtype, static_cast<double>(identity_val)));
     else
       return failure();
 
     // All checks are passes, and we now prepare for rewrite.
     auto identity_const = TF::ConstOp::create(rewriter, loc, const_attr);
-    for (const auto& kv : exceptions) {
-      assert(!hoist_params->lhs_args[kv.second]);
-      assert(!hoist_params->rhs_args[kv.second]);
+    for (unsigned idx : exceptions) {
+      assert(!hoist_params->lhs_args[idx]);
+      assert(!hoist_params->rhs_args[idx]);
 
+      Value exception_val = op.getValues()[idx];
       if (hoist_params->scalar_operand_idx == 1) {
-        hoist_params->lhs_args[kv.second] = kv.first;
-        hoist_params->rhs_args[kv.second] = identity_const;
+        hoist_params->lhs_args[idx] = exception_val;
+        hoist_params->rhs_args[idx] = identity_const;
       } else {
         assert(hoist_params->scalar_operand_idx == 0);
-        hoist_params->lhs_args[kv.second] = identity_const;
-        hoist_params->rhs_args[kv.second] = kv.first;
+        hoist_params->lhs_args[idx] = identity_const;
+        hoist_params->rhs_args[idx] = exception_val;
       }
     }
   }
@@ -1428,44 +1431,51 @@ LogicalResult HoistCwiseBinaryOutOfConcat::matchAndRewrite(
 std::optional<HoistCwiseBinaryOutOfConcat::HoistParams>
 HoistCwiseBinaryOutOfConcat::GetHoistParams(
     TF::ConcatV2Op op, int64_t axis,
-    const llvm::SmallDenseMap<Value, unsigned, 4>& exceptions) const {
+    const llvm::SmallDenseSet<unsigned, 4>& exceptions) const {
   assert(axis >= 0);
   // Collects lhs or rhs arguments of concat op operands.
   auto args = [&](int operand_idx) -> SmallVector<Value, 8> {
-    auto range = llvm::map_range(op.getValues(), [&](Value arg) {
-      if (exceptions.count(arg)) return Value();
-      return arg.getDefiningOp()->getOperand(operand_idx);
-    });
-    return {range.begin(), range.end()};
+    SmallVector<Value, 8> result;
+    result.reserve(op.getValues().size());
+    for (const auto& it : llvm::enumerate(op.getValues())) {
+      if (exceptions.contains(it.index())) {
+        result.push_back(Value());
+      } else {
+        result.push_back(it.value().getDefiningOp()->getOperand(operand_idx));
+      }
+    }
+    return result;
   };
 
   // Returns true if all binary ops operands at `operand_idx` index are tensors
   // of `axis + 1` rank and axis dim has size `1`.
   auto is_all_tensors = [&](int operand_idx, int axis) -> bool {
-    return llvm::all_of(op.getValues(), [&](Value arg) -> bool {
-      mlir::Value operand;
-      if (exceptions.count(arg)) {
-        // For exceptions, since we are going to synthesize a binary op that
-        // produce the identity value, it is also required that it is a ranked
-        // tensor with rank = `axis + 1` and axis dim has size `1`.
-        operand = arg;
-      } else {
-        operand = arg.getDefiningOp()->getOperand(operand_idx);
-      }
-      auto ranked = mlir::dyn_cast<RankedTensorType>(operand.getType());
-      return ranked && ranked.getRank() == (axis + 1) &&
-             ranked.getShape()[axis] == 1;
-    });
+    return llvm::all_of(
+        llvm::enumerate(op.getValues()), [&](const auto& it) -> bool {
+          mlir::Value operand;
+          if (exceptions.contains(it.index())) {
+            // For exceptions, since we are going to synthesize a binary op that
+            // produce the identity value, it is also required that it is a
+            // ranked tensor with rank = `axis + 1` and axis dim has size `1`.
+            operand = it.value();
+          } else {
+            operand = it.value().getDefiningOp()->getOperand(operand_idx);
+          }
+          auto ranked = mlir::dyn_cast<RankedTensorType>(operand.getType());
+          return ranked && ranked.getRank() == (axis + 1) &&
+                 ranked.getShape()[axis] == 1;
+        });
   };
 
   // Returns true if all binary ops operands at `operand_idx` index are scalars.
   auto is_all_scalars = [&](int operand_idx) -> bool {
-    return llvm::all_of(op.getValues(), [&](Value arg) -> bool {
-      if (exceptions.count(arg)) return true;
-      auto operand = arg.getDefiningOp()->getOperand(operand_idx);
-      auto ranked = mlir::dyn_cast<RankedTensorType>(operand.getType());
-      return ranked && ranked.hasRank() && ranked.getRank() == 0;
-    });
+    return llvm::all_of(
+        llvm::enumerate(op.getValues()), [&](const auto& it) -> bool {
+          if (exceptions.contains(it.index())) return true;
+          auto operand = it.value().getDefiningOp()->getOperand(operand_idx);
+          auto ranked = mlir::dyn_cast<RankedTensorType>(operand.getType());
+          return ranked && ranked.hasRank() && ranked.getRank() == 0;
+        });
   };
 
   // Concat result type must be a ranked tensor.
