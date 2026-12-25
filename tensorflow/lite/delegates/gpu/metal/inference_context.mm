@@ -48,10 +48,8 @@ namespace {
 
 // returns true if actual memory for this storage type is buffer
 bool IsBufferBased(const GpuInfo& gpu_info, const TensorStorageType& type) {
-  const bool family_apple1 =
-      gpu_info.IsApple() && gpu_info.apple_info.IsFamilyApple1();
-  if (!family_apple1 && (type == TensorStorageType::TEXTURE_2D ||
-                         type == TensorStorageType::SINGLE_TEXTURE_2D)) {
+  if (gpu_info.SupportsMetalBufferBackedTexture2d() &&
+      (type == TensorStorageType::TEXTURE_2D || type == TensorStorageType::SINGLE_TEXTURE_2D)) {
     return true;
   }
   return type == TensorStorageType::BUFFER ||
