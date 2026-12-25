@@ -593,5 +593,16 @@ class MethodInitializers(InitializersTest):
         init_ops_v2.he_normal(seed=123), shape, target_mean=0., target_std=std)
 
 
+class FromConfigTest(test.TestCase):
+
+  def testFromConfigDoesNotMutateConfig(self):
+    config = init_ops_v2.RandomUniform(-1, 1, seed=1).get_config()
+    config["dtype"] = "float32"
+    expected = dict(config)
+    init = init_ops_v2.RandomUniform.from_config(config)
+    self.assertIsInstance(init, init_ops_v2.RandomUniform)
+    self.assertEqual(config, expected)
+
+
 if __name__ == "__main__":
   test.main()
