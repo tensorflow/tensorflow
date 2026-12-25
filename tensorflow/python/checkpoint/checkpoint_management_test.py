@@ -349,6 +349,32 @@ class CheckpointManagerTest(test.TestCase):
     self.assertFalse(checkpoint_management.checkpoint_exists(first_path))
 
   @test_util.run_in_graph_and_eager_modes
+  def testRecoveredPathsOutsideDirectoryAreNotDeleted(self):
+    base = os.path.join(
+        self.get_temp_dir(), str(context.executing_eagerly()))
+    directory = os.path.join(base, "managed")
+    outside = os.path.join(base, "outside")
+    gfile.makedirs(directory)
+    gfile.makedirs(outside)
+    victim = os.path.join(outside, "model")
+    for suffix in (".index", ".data-00000-of-00001"):
+      with gfile.GFile(victim + suffix, "w") as f:
+        f.write("victim")
+    state = CheckpointState(
+        model_checkpoint_path="ckpt-9",
+        all_model_checkpoint_paths=[
+            os.path.join(outside, "*"), "pad1", "pad2"],
+        all_model_checkpoint_timestamps=[1., 2., 3.])
+    with gfile.GFile(os.path.join(directory, "checkpoint"), "w") as f:
+      f.write(text_format.MessageToString(state))
+    checkpoint = util.Checkpoint()
+    manager = checkpoint_management.CheckpointManager(
+        checkpoint, directory, max_to_keep=3)
+    manager.save()
+    self.assertTrue(file_io.file_exists(victim + ".index"))
+    self.assertTrue(file_io.file_exists(victim + ".data-00000-of-00001"))
+
+  @test_util.run_in_graph_and_eager_modes
   def testKeepAll(self):
     checkpoint = util.Checkpoint()
     directory = os.path.join(
