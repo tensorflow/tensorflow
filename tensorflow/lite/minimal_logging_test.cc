@@ -50,10 +50,12 @@ TEST(MinimalLogging, UnknownSeverity) {
 #if defined(__ANDROID__) || !defined(NDEBUG)
   default_log_severity = TFLITE_LOG_VERBOSE;
 #endif
+  const LogSeverity unknown_severity =
+      static_cast<LogSeverity>(TFLITE_LOG_SILENT + 1);
   EXPECT_EQ(tflite::logging_internal::MinimalLogger::SetMinimumLogSeverity(
-                static_cast<LogSeverity>(-1)),
+                unknown_severity),
             default_log_severity);
-  TFLITE_LOG_PROD(static_cast<LogSeverity>(-1), "Three");
+  TFLITE_LOG_PROD(unknown_severity, "Three");
   EXPECT_EQ("<Unknown severity>: Three\n",
             testing::internal::GetCapturedStderr());
   tflite::logging_internal::MinimalLogger::SetMinimumLogSeverity(
