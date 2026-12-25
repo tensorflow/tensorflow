@@ -293,10 +293,13 @@ common:rocm_base --repo_env TF_NEED_ROCM=1
 common:rocm_base --action_env=HIPCC_COMPILE_FLAGS_APPEND="--offload-compress"
 common:rocm_base --repo_env=TF_ROCM_AMDGPU_TARGETS="gfx908,gfx90a,gfx942,gfx950,gfx1030,gfx1100,gfx1101,gfx1200,gfx1201"
 
+# ROCm with the system clang, using the ROCm toolchain from rules_ml_toolchain
 common:rocm_clang_local --config=rocm_base
 common:rocm_clang_local --config=clang_local
-common:rocm_clang_local --extra_toolchains=@local_config_rocm//crosstool:toolchain-linux-x86_64
-common:rocm_clang_local --action_env=CLANG_COMPILER_PATH="/usr/lib/llvm-18/bin/clang"
+common:rocm_clang_local --@rules_ml_toolchain//common:enable_rocm=True
+common:rocm_clang_local --@rules_ml_toolchain//common:enable_cuda=False
+common:rocm_clang_local --@rules_ml_toolchain//common:enable_sycl=False
+common:rocm_clang_local --repo_env=CLANG_COMPILER_PATH="/usr/lib/llvm-20/bin/clang"
 
 # ROCm with hermetic toolchain from rules_ml_toolchain
 common:rocm_clang_hermetic --config=rocm_base
