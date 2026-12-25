@@ -58,6 +58,8 @@ cc_library(
     hdrs = ["dtensor_utils.h"],
     deps = [
         "//tensorflow/core:lib",
+        "@com_google_absl//absl/log",
+        "@com_google_absl//absl/status",
         "@com_google_absl//absl/strings",
         "@xla//xla/tsl/platform:status",
         "@xla//xla/tsl/util:env_var",
@@ -74,12 +76,14 @@ cc_library(
         "//tensorflow/core:framework",
         "//tensorflow/core:lib",
         "//tensorflow/dtensor/proto:layout_proto_cc",
+        "//third_party/protobuf/util:differencer",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/container:inlined_vector",
-        "@com_google_absl//absl/memory",
+        "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/status",
         "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/types:optional",
+        "@com_google_absl//absl/types:span",
         "@llvm-project//mlir:IR",
     ],
 )
@@ -101,9 +105,9 @@ cc_library(
         "//tensorflow/core:protos_all_cc",
         "//tensorflow/core/platform:tstring",
         "//tensorflow/dtensor/proto:layout_proto_cc",
+        "//third_party/protobuf/util:differencer",
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/types:optional",
     ],
 )
 
@@ -116,6 +120,7 @@ cc_library(
         ":tensor_layout",
         "//tensorflow/c/eager:c_api",
         "//tensorflow/core:framework",
+        "//tensorflow/core:protos_all_cc",
         "//tensorflow/core/platform:fingerprint",
         "@llvm-project//llvm:Support",
     ],
@@ -146,7 +151,6 @@ cc_library(
         "//tensorflow/c:tf_datatype",
         "//tensorflow/c:tf_status_headers",
         "//tensorflow/c:tf_status_helper",
-        "//tensorflow/c:tf_tensor",
         "//tensorflow/c:tf_tensor_internal",
         "//tensorflow/c/eager:c_api",
         "//tensorflow/c/eager:c_api_experimental",
@@ -163,6 +167,7 @@ cc_library(
         "@com_google_absl//absl/memory",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:str_format",
         "@com_google_absl//absl/types:span",
         "@llvm-project//llvm:Support",
         "@llvm-project//mlir:IR",
@@ -181,6 +186,8 @@ cc_library(
     deps = [
         "//tensorflow/core:framework",
         "//tensorflow/core:protos_all_cc",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings",
     ],
     alwayslink = 1,
 )
@@ -194,6 +201,8 @@ cc_library(
     deps = [
         ":tensor_layout",
         "//tensorflow/core:framework",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings",
     ],
     alwayslink = 1,
 )
@@ -205,6 +214,7 @@ cc_library(
     deps = [
         "//tensorflow/core:framework",
         "//tensorflow/core:lib",
+        "@com_google_absl//absl/status",
         "@com_google_absl//absl/time",
     ],
 )
@@ -219,6 +229,10 @@ cc_library(
         "//tensorflow/compiler/mlir/tensorflow",
         "//tensorflow/dtensor/mlir:value_utils",
         "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:str_format",
+        "@com_google_absl//absl/types:span",
         "@llvm-project//llvm:Support",
         "@llvm-project//mlir:IR",
         "@llvm-project//mlir:Support",
@@ -231,6 +245,7 @@ cc_library(
     deps = [
         "//tensorflow/core:framework",
         "//tensorflow/core:protos_all_cc",
+        "@com_google_absl//absl/status",
     ],
     alwayslink = 1,
 )
@@ -258,6 +273,7 @@ tf_kernel_library(
         "@xla//xla/tpu:status_helper",
         "@xla//xla/tpu:tpu_api",
         "@xla//xla/tpu:tpu_ops_c_api_hdrs",
+        "@xla//xla/tsl/protobuf:error_codes_proto_impl_cc",
     ],
     alwayslink = 1,
 )
@@ -284,11 +300,12 @@ cc_library(
         "//tensorflow/dtensor/mlir:tf_dtensor_dialect",
         "//tensorflow/dtensor/mlir/dtensor_dialect:Dialect",
         "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@llvm-project//mlir:AllExtensions",
         "@llvm-project//mlir:IR",
         "@llvm-project//mlir:Pass",
-        "@llvm-project//mlir:RegisterAllExtensions",
         "@llvm-project//mlir:Support",
         "@xla//xla:status_macros",
         "@xla//xla/tsl/platform:status",
@@ -306,6 +323,7 @@ cc_library(
     deps = [
         ":parallel_executor_interface",
         "//tensorflow/core/platform:logging",
+        "@com_google_absl//absl/log",
         "@xla//xla/tsl/platform:statusor",
     ],
 )
@@ -329,7 +347,6 @@ cc_library(
     hdrs = ["dtensor_device.h"],
     deps = [
         ":constants",
-        ":default_parallel_executor_lib",
         ":dstatus",
         ":dtensor_device_util",
         ":dtensor_graph_to_mlir_pass",
@@ -355,7 +372,6 @@ cc_library(
         "//tensorflow/c/eager:tfe_op_attrs_internal",
         "//tensorflow/c/eager:tfe_tensorhandle_internal",
         "//tensorflow/c/eager/parallel_device:parallel_device_lib",
-        "//tensorflow/compiler/mlir/tensorflow:mlir_roundtrip_flags",
         "//tensorflow/compiler/mlir/tf2xla/api/v2:mlir_roundtrip_flags",
         "//tensorflow/compiler/mlir/tf2xla/api/v2:tf_executor_to_graph",
         "//tensorflow/core:core_cpu",
@@ -363,17 +379,13 @@ cc_library(
         "//tensorflow/core:lib",
         "//tensorflow/core:protos_all_cc",
         "//tensorflow/core/common_runtime:device_set",
-        "//tensorflow/core/common_runtime/eager:context",
         "//tensorflow/core/common_runtime/eager:eager_executor",
         "//tensorflow/core/common_runtime/eager:eager_operation",
-        "//tensorflow/core/common_runtime/eager:tensor_handle",
         "//tensorflow/core/platform:refcount",
-        "//tensorflow/core/profiler/lib:traceme",
         "//tensorflow/dtensor/mlir:layout_parsing",
         "//tensorflow/dtensor/mlir:op_utils",
         "//tensorflow/dtensor/mlir:spmd_expander",
         "//tensorflow/dtensor/proto:layout_proto_cc",
-        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/container:fixed_array",
         "@com_google_absl//absl/container:flat_hash_map",
         "@com_google_absl//absl/container:flat_hash_set",
@@ -391,9 +403,7 @@ cc_library(
         "@tsl//tsl/profiler/lib:traceme",
         "@xla//xla:status_macros",
         "@xla//xla/tpu:c_api_decl",
-        "@xla//xla/tpu:tpu_topology_external",
         "@xla//xla/tsl/platform:status",
-        "@xla//xla/tsl/util:env_var",
     ] + tf_dtensor_tpu_dependencies(),
 )
 
@@ -430,6 +440,10 @@ cc_library(
     deps = [
         ":tensor_layout",
         "//tensorflow/core:lib",
+        "@com_google_absl//absl/log",
+        "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings",
         "@llvm-project//mlir:IR",
     ],
 )
@@ -438,13 +452,10 @@ tf_cc_test(
     name = "small_constant_optimization_test",
     srcs = ["small_constant_optimization_test.cc"],
     deps = [
-        "//tensorflow/core:lib",
         "//tensorflow/core:protos_all_cc",
         "//tensorflow/core:test",
         "//tensorflow/core:test_main",
         "//tensorflow/dtensor/cc:small_constant_optimization",
         "//tensorflow/dtensor/cc:tensor_layout",
-        "@com_google_absl//absl/status",
-        "@com_google_absl//absl/strings",
     ],
 )
