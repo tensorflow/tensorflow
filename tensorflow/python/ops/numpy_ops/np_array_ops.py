@@ -1245,9 +1245,6 @@ def swapaxes(a, axis1, axis2):  # pylint: disable=missing-docstring
 @np_utils.np_doc('moveaxis')
 def moveaxis(a, source, destination):  # pylint: disable=missing-docstring
   """Raises ValueError if source, destination not in (-ndim(a), ndim(a))."""
-  if not source and not destination:
-    return a
-
   a = asarray(a)
 
   if isinstance(source, int):
@@ -1256,6 +1253,8 @@ def moveaxis(a, source, destination):  # pylint: disable=missing-docstring
     destination = (destination,)
   if len(source) != len(destination):
     raise ValueError('The lengths of source and destination must equal')
+  if not source:
+    return a
 
   a_rank = np_utils._maybe_static(array_ops.rank(a))  # pylint: disable=protected-access
 
