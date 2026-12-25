@@ -16,12 +16,14 @@ limitations under the License.
 #define XLA_TESTS_AOT_COMPATIBILITY_TEST_LIB_H_
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "absl/status/statusor.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
+#include "xla/pjrt/pjrt_client.h"
 #include "xla/tests/aot_interception_pjrt_client.h"
 #include "xla/tests/hlo_test_base.h"
 #include "xla/xla.pb.h"
@@ -83,6 +85,8 @@ absl::StatusOr<std::vector<int32_t>> GetExecutableVersionsInDir(
 class AotCompatibilityTest : public HloTestBase {
  public:
   explicit AotCompatibilityTest(AotTestParam param);
+  AotCompatibilityTest(AotTestParam param,
+                       std::unique_ptr<PjRtClient> inner_client);
 
   DebugOptions GetDebugOptionsForTest() const override;
 };

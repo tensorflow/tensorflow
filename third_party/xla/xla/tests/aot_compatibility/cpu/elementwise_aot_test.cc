@@ -17,30 +17,27 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "xla/error_spec.h"
 #include "xla/literal.h"
 #include "xla/service/hlo_module_config.h"
+#include "xla/tests/aot_compatibility/cpu/cpu_aot_test_lib.h"
 #include "xla/tests/aot_compatibility/test_lib.h"
-#include "xla/tests/aot_interception_pjrt_client.h"
 #include "xla/tests/literal_test_util.h"
-#include "xla/tsl/platform/logging.h"
 #include "xla/tsl/platform/test.h"
 
-namespace xla {
-namespace aot_compatibility {
-
-using ::testing::TestParamInfo;
-using ::testing::ValuesIn;
-using ::testing::WithParamInterface;
-
+namespace xla::aot_compatibility {
 namespace {
 
-class ElementwiseAotTest : public AotCompatibilityTest,
-                           public WithParamInterface<AotTestParam> {
+using ::testing::ValuesIn;
+
+constexpr absl::string_view kTargetBase = "elementwise_aot_test";
+
+class ElementwiseAotTest : public CpuAotCompatibilityTest,
+                           public ::testing::WithParamInterface<AotTestParam> {
  public:
-  ElementwiseAotTest() : AotCompatibilityTest(GetParam()) {}
+  ElementwiseAotTest() : CpuAotCompatibilityTest(GetParam()) {}
 };
 
 TEST_P(ElementwiseAotTest, SimpleAdd) {
@@ -69,28 +66,12 @@ TEST_P(ElementwiseAotTest, SimpleAdd) {
       ErrorSpec{1e-5, 1e-5});
 }
 
-std::vector<AotTestParam> GetTestParamsOrDie(
-    absl::StatusOr<std::vector<AotTestParam>> params) {
-  CHECK(params.ok()) << params.status();
-  return *std::move(params);
-}
-
-INSTANTIATE_TEST_SUITE_P(
-    BackwardsCompatibility, ElementwiseAotTest,
-    ValuesIn(GetTestParamsOrDie(GetAotTestParamsForBackwardsCompatibility(
-        "elementwise_aot_test_cpu", AOTTestPlatform::kCpu))),
-    [](const TestParamInfo<AotTestParam>& info) {
-      return absl::StrCat("v", info.param.version);
-    });
-
-INSTANTIATE_TEST_SUITE_P(
-    GoldenFileVerification, ElementwiseAotTest,
-    ValuesIn(GetTestParamsOrDie(GetAotTestParamsForGoldenFileVerification(
-        "elementwise_aot_test_cpu", AOTTestPlatform::kCpu))),
-    [](const TestParamInfo<AotTestParam>& info) {
-      return absl::StrCat("v", info.param.version);
-    });
+INSTANTIATE_TEST_SUITE_P(BackwardsCompatibility, ElementwiseAotTest,
+                         ValuesIn(CpuBackwardsCompatibilityParams(kTargetBase)),
+                         AotTestParamName);
+INSTANTIATE_TEST_SUITE_P(GoldenFileVerification, ElementwiseAotTest,
+                         ValuesIn(CpuGoldenFileVerificationParams(kTargetBase)),
+                         AotTestParamName);
 
 }  // namespace
-}  // namespace aot_compatibility
-}  // namespace xla
+}  // namespace xla::aot_compatibility

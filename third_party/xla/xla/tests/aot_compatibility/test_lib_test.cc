@@ -972,9 +972,10 @@ TEST(TestLibTest, CompareGPUExecutables_DetectsDifferencesInNonGpuPayload) {
                              HasSubstr("fresh_entry"))));
 }
 
-// The CPU comparator must ignore both copies of debug_options as well as the
-// compiled machine-code and host-build fields (object_files,
-// target_machine_options, data_layout, sanitizer_options). See b/567825028.
+// The CPU comparator must ignore both copies of debug_options as well as
+// object_files and sanitizer_options, while still comparing
+// target_machine_options and data_layout (pinned by CPU AOT tests). See
+// b/567825028.
 TEST(TestLibTest, CompareGoldenCPUExecutable_IgnoresDebugOptionsAndReturnsOk) {
   HumanReadableAotExecutable golden;
   golden.mutable_cpu_executable()->set_entry_function_name("main");
@@ -983,7 +984,7 @@ TEST(TestLibTest, CompareGoldenCPUExecutable_IgnoresDebugOptionsAndReturnsOk) {
       ->mutable_config()
       ->mutable_debug_options()
       ->set_xla_dump_to("/tmp/golden_dir");
-  golden.mutable_cpu_executable()->set_data_layout("golden_layout");
+  golden.mutable_cpu_executable()->add_object_files()->set_contents("old_elf");
 
   HumanReadableAotExecutable fresh;
   fresh.mutable_cpu_executable()->set_entry_function_name("main");
@@ -992,12 +993,37 @@ TEST(TestLibTest, CompareGoldenCPUExecutable_IgnoresDebugOptionsAndReturnsOk) {
       ->mutable_config()
       ->mutable_debug_options()
       ->set_xla_dump_to("/tmp/fresh_dir");
-  fresh.mutable_cpu_executable()->set_data_layout("fresh_layout_ignored");
+  fresh.mutable_cpu_executable()->add_object_files()->set_contents("new_elf");
   fresh.mutable_cpu_executable()->mutable_sanitizer_options()->set_msan_enabled(
       true);
 
   EXPECT_OK(
       AOTInterceptionPjrtClient::CompareGoldenCPUExecutable(fresh, golden));
+}
+
+TEST(TestLibTest, CompareGoldenCPUExecutable_FailsOnTargetOrLayoutMismatch) {
+  HumanReadableAotExecutable golden;
+  golden.mutable_cpu_executable()->mutable_target_machine_options()->set_cpu(
+      "haswell");
+  golden.mutable_cpu_executable()->set_data_layout("golden_layout");
+
+  HumanReadableAotExecutable fresh_cpu = golden;
+  fresh_cpu.mutable_cpu_executable()->mutable_target_machine_options()->set_cpu(
+      "znver4");
+  EXPECT_THAT(
+      AOTInterceptionPjrtClient::CompareGoldenCPUExecutable(fresh_cpu, golden),
+      StatusIs(absl::StatusCode::kInternal,
+               AllOf(HasSubstr("Golden Proto structural comparison failed"),
+                     HasSubstr("target_machine_options"))));
+
+  HumanReadableAotExecutable fresh_layout = golden;
+  fresh_layout.mutable_cpu_executable()->set_data_layout("fresh_layout");
+  EXPECT_THAT(
+      AOTInterceptionPjrtClient::CompareGoldenCPUExecutable(fresh_layout,
+                                                            golden),
+      StatusIs(absl::StatusCode::kInternal,
+               AllOf(HasSubstr("Golden Proto structural comparison failed"),
+                     HasSubstr("data_layout"))));
 }
 
 TEST(TestLibTest, CompareGoldenCPUExecutable_FailsOnGenuineDifferences) {

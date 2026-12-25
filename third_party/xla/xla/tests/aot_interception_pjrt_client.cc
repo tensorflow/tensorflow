@@ -365,17 +365,14 @@ absl::Status AOTInterceptionPjrtClient::CompareGPUExecutables(
 absl::Status AOTInterceptionPjrtClient::CompareGoldenCPUExecutable(
     const HumanReadableAotExecutable& fresh,
     const HumanReadableAotExecutable& golden) {
-  // The ignored fields hold compiled machine code, host-specific target details
-  // and, for now, both debug_options copies.
+  // The ignored fields hold compiled machine code, sanitizer options, and, for
+  // now, both debug_options copies. CPU AOT tests pin a fixed x86_64 Haswell
+  // topology, so target_machine_options and data_layout are compared.
   return CompareStructurally(
       fresh, golden,
       {
           cpu::CompilationResultProto::descriptor()->FindFieldByName(
               "object_files"),
-          cpu::CompilationResultProto::descriptor()->FindFieldByName(
-              "target_machine_options"),
-          cpu::CompilationResultProto::descriptor()->FindFieldByName(
-              "data_layout"),
           cpu::CompilationResultProto::descriptor()->FindFieldByName(
               "sanitizer_options"),
           // TODO(b/567825028): Debug options are still ignored entirely on CPU,

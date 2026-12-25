@@ -209,42 +209,53 @@ GetAotTestParamsForGoldenFileVerification(absl::string_view target_name,
                                     versions.back(), std::string(target_name)}};
 }
 
+namespace {
+
+std::unique_ptr<PjRtClient> CreateGlobalPjRtClient() {
+  absl::StatusOr<std::unique_ptr<PjRtClient>> client =
+      GetGlobalPjRtClientTestFactory().Get()();
+  CHECK_OK(client.status())
+      << "Failed to create PjRt client. " << client.status();
+  return *std::move(client);
+}
+
+std::unique_ptr<PjRtClient> CreateInterceptionClient(
+    const AotTestParam& param, std::unique_ptr<PjRtClient> client) {
+  CHECK(client != nullptr) << "Inner PjRt client must not be null.";
+  absl::StatusOr<AOTTestPlatform> platform =
+      AOTInterceptionPjrtClient::PlatformFromName(client->platform_name());
+  CHECK_OK(platform.status())
+      << "Failed to get platform from name: " << client->platform_name() << ". "
+      << platform.status();
+  const TestInfo* test_info = UnitTest::GetInstance()->current_test_info();
+  // gtest names a parameterized case `<test>/<instantiation>`; the
+  // golden is named after the test alone.
+  absl::string_view name = test_info == nullptr ? "" : test_info->name();
+  std::string test_name(name.substr(0, name.find('/')));
+  std::string artifact_path;
+  if (param.mode == AOTTestMode::kUpdateGolden) {
+    absl::StatusOr<std::string> out_dir = GetUndeclaredOutputsDir();
+    CHECK_OK(out_dir.status());
+    artifact_path =
+        tsl::io::JoinPath(*out_dir, absl::StrCat(test_name, ".pbtxt"));
+  } else {
+    artifact_path = tsl::io::JoinPath(
+        GetExecutablesDirectory(param.target_name, platform.value()),
+        absl::StrCat("v", param.version), absl::StrCat(test_name, ".pbtxt"));
+  }
+  return std::make_unique<AOTInterceptionPjrtClient>(std::move(client),
+                                                     param.mode, artifact_path);
+}
+
+}  // namespace
+
 AotCompatibilityTest::AotCompatibilityTest(AotTestParam param)
-    : HloTestBase(
-          [](AotTestParam param) {
-            absl::StatusOr<std::unique_ptr<PjRtClient>> client =
-                GetGlobalPjRtClientTestFactory().Get()();
-            CHECK_OK(client.status())
-                << "Failed to create PjRt client. " << client.status();
-            absl::StatusOr<AOTTestPlatform> platform =
-                AOTInterceptionPjrtClient::PlatformFromName(
-                    (*client)->platform_name());
-            CHECK_OK(platform.status())
-                << "Failed to get platform from name: "
-                << (*client)->platform_name() << ". " << platform.status();
-            const TestInfo* test_info =
-                UnitTest::GetInstance()->current_test_info();
-            // gtest names a parameterized case `<test>/<instantiation>`; the
-            // golden is named after the test alone.
-            absl::string_view name =
-                test_info == nullptr ? "" : test_info->name();
-            std::string test_name(name.substr(0, name.find('/')));
-            std::string artifact_path;
-            if (param.mode == AOTTestMode::kUpdateGolden) {
-              absl::StatusOr<std::string> out_dir = GetUndeclaredOutputsDir();
-              CHECK_OK(out_dir.status());
-              artifact_path = tsl::io::JoinPath(
-                  *out_dir, absl::StrCat(test_name, ".pbtxt"));
-            } else {
-              artifact_path = tsl::io::JoinPath(
-                  GetExecutablesDirectory(param.target_name, platform.value()),
-                  absl::StrCat("v", param.version),
-                  absl::StrCat(test_name, ".pbtxt"));
-            }
-            return std::make_unique<AOTInterceptionPjrtClient>(
-                std::move(*client), param.mode, artifact_path);
-          }(param),
-          HloTestBaseOptions()) {}
+    : AotCompatibilityTest(std::move(param), CreateGlobalPjRtClient()) {}
+
+AotCompatibilityTest::AotCompatibilityTest(
+    AotTestParam param, std::unique_ptr<PjRtClient> inner_client)
+    : HloTestBase(CreateInterceptionClient(param, std::move(inner_client)),
+                  HloTestBaseOptions()) {}
 
 DebugOptions AotCompatibilityTest::GetDebugOptionsForTest() const {
   DebugOptions debug_options = HloTestBase::GetDebugOptionsForTest();
