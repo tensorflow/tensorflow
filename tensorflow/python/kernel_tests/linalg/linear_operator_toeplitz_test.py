@@ -135,6 +135,17 @@ class LinearOperatorToeplitzTest(
     with self.assertRaisesRegex(ValueError, "must have at least 1 dimension"):
       linear_operator_toeplitz.LinearOperatorToeplitz(1., [1.])
 
+  def test_mismatched_row_col_dtype_raises(self):
+    with self.assertRaisesRegex(TypeError, "same dtype"):
+      linear_operator_toeplitz.LinearOperatorToeplitz(
+          col=array_ops.ones([3], dtype=dtypes.float64),
+          row=array_ops.ones([3], dtype=dtypes.float32))
+
+    with self.assertRaisesRegex(TypeError, "same dtype"):
+      linear_operator_toeplitz.LinearOperatorToeplitz(
+          col=variables_module.Variable([1., 2.], dtype=dtypes.float32),
+          row=variables_module.Variable([1., 2.], dtype=dtypes.complex64))
+
   def test_tape_safe(self):
     col = variables_module.Variable([1.])
     row = variables_module.Variable([1.])

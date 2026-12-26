@@ -178,6 +178,11 @@ class LinearOperatorToeplitz(linear_operator.LinearOperator):
         raise ValueError("Argument {} must have at least 1 dimension.  "
                          "Found: {}".format(name, tensor))
 
+    if row.dtype != col.dtype:
+      raise TypeError(
+          "Expected `row` and `col` to have the same dtype. "
+          f"Found: row.dtype={row.dtype.name}, col.dtype={col.dtype.name}.")
+
     if row.shape[-1] is not None and col.shape[-1] is not None:
       if row.shape[-1] != col.shape[-1]:
         raise ValueError(
