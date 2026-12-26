@@ -119,6 +119,7 @@ cc_library(
     deps = [
         ":constraint_propagator",
         ":constraint_state",
+        "//third_party/gloop/util/gtl:c_memcpy",
         "//xla:literal",
         "//xla:literal_util",
         "//xla:shape_util",
