@@ -14,6 +14,7 @@ limitations under the License.
 ==============================================================================*/
 // See ../ops/image_ops.cc for details.
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <vector>
 
@@ -133,37 +134,64 @@ class DrawBoundingBoxesOp : public OpKernel {
       const auto tboxes = boxes.tensor<float, 3>();
       for (int64_t bb = 0; bb < num_boxes; ++bb) {
         int64_t color_index = bb % color_table.size();
-        const int64_t min_box_row =
-            static_cast<float>(tboxes(b, bb, 0)) * (height - 1);
-        const int64_t min_box_row_clamp =
-            std::max<int64_t>(min_box_row, int64_t{0});
-        const int64_t max_box_row =
-            static_cast<float>(tboxes(b, bb, 2)) * (height - 1);
-        const int64_t max_box_row_clamp =
-            std::min<int64_t>(max_box_row, height - 1);
-        const int64_t min_box_col =
-            static_cast<float>(tboxes(b, bb, 1)) * (width - 1);
-        const int64_t min_box_col_clamp =
-            std::max<int64_t>(min_box_col, int64_t{0});
-        const int64_t max_box_col =
-            static_cast<float>(tboxes(b, bb, 3)) * (width - 1);
-        const int64_t max_box_col_clamp =
-            std::min<int64_t>(max_box_col, width - 1);
+        const float min_box_row_f =
+            tboxes(b, bb, 0) * static_cast<float>(height - 1);
+        const float max_box_row_f =
+            tboxes(b, bb, 2) * static_cast<float>(height - 1);
+        const float min_box_col_f =
+            tboxes(b, bb, 1) * static_cast<float>(width - 1);
+        const float max_box_col_f =
+            tboxes(b, bb, 3) * static_cast<float>(width - 1);
 
-        if (min_box_row > max_box_row || min_box_col > max_box_col) {
-          LOG(WARNING) << "Bounding box (" << min_box_row << "," << min_box_col
-                       << "," << max_box_row << "," << max_box_col
+        if (!std::isfinite(min_box_row_f) || !std::isfinite(max_box_row_f) ||
+            !std::isfinite(min_box_col_f) || !std::isfinite(max_box_col_f)) {
+          LOG(WARNING) << "Bounding box (" << min_box_row_f << ","
+                       << min_box_col_f << "," << max_box_row_f << ","
+                       << max_box_col_f
+                       << ") has non-finite coordinates and will not be drawn.";
+          continue;
+        }
+        if (min_box_row_f > max_box_row_f || min_box_col_f > max_box_col_f) {
+          LOG(WARNING) << "Bounding box (" << min_box_row_f << ","
+                       << min_box_col_f << "," << max_box_row_f << ","
+                       << max_box_col_f
                        << ") is inverted and will not be drawn.";
           continue;
         }
-        if (min_box_row >= height || max_box_row < 0 || min_box_col >= width ||
-            max_box_col < 0) {
-          LOG(WARNING) << "Bounding box (" << min_box_row << "," << min_box_col
-                       << "," << max_box_row << "," << max_box_col
+        if (min_box_row_f >= static_cast<float>(height) ||
+            max_box_row_f < 0.0f ||
+            min_box_col_f >= static_cast<float>(width) ||
+            max_box_col_f < 0.0f) {
+          LOG(WARNING) << "Bounding box (" << min_box_row_f << ","
+                       << min_box_col_f << "," << max_box_row_f << ","
+                       << max_box_col_f
                        << ") is completely outside the image"
                        << " and will not be drawn.";
           continue;
         }
+
+        // Clamp in floating-point to [-1, height] / [-1, width] before casting
+        // to int64_t so extreme finite coordinates cannot cause float->int64 UB.
+        const int64_t min_box_row = static_cast<int64_t>(
+            std::clamp<float>(min_box_row_f, -1.0f,
+                              static_cast<float>(height)));
+        const int64_t min_box_row_clamp =
+            std::max<int64_t>(min_box_row, int64_t{0});
+        const int64_t max_box_row = static_cast<int64_t>(
+            std::clamp<float>(max_box_row_f, -1.0f,
+                              static_cast<float>(height)));
+        const int64_t max_box_row_clamp =
+            std::min<int64_t>(max_box_row, height - 1);
+        const int64_t min_box_col = static_cast<int64_t>(
+            std::clamp<float>(min_box_col_f, -1.0f,
+                              static_cast<float>(width)));
+        const int64_t min_box_col_clamp =
+            std::max<int64_t>(min_box_col, int64_t{0});
+        const int64_t max_box_col = static_cast<int64_t>(
+            std::clamp<float>(max_box_col_f, -1.0f,
+                              static_cast<float>(width)));
+        const int64_t max_box_col_clamp =
+            std::min<int64_t>(max_box_col, width - 1);
 
         // At this point, {min,max}_box_{row,col}_clamp are inside the
         // image.

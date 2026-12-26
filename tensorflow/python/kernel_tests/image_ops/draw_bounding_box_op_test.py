@@ -151,5 +151,21 @@ class DrawBoundingBoxOpTest(test.TestCase):
                 anchors=[],
                 pre_nms_topn=1))
 
+  def testDrawBoundingBoxOverflowAndNonFiniteSkipped(self):
+    """Overflowing or non-finite boxes must be skipped without float->int64 UB."""
+    image = np.zeros([1, 8, 8, 3], dtype=np.float32)
+    colors = np.asarray([[1.0, 0.0, 0.0]], dtype=np.float32)
+    for bad_box in (
+        [[[1e30, 0.0, 1.0, 1.0]]],
+        [[[0.0, 1e30, 1.0, 1.0]]],
+        [[[np.nan, 0.0, 1.0, 1.0]]],
+        [[[np.inf, 0.0, 1.0, 1.0]]],
+    ):
+      boxes = np.asarray(bad_box, dtype=np.float32)
+      out = self.evaluate(
+          image_ops.draw_bounding_boxes_v2(image, boxes, colors)
+      )
+      self.assertAllEqual(out, image)
+
 if __name__ == "__main__":
   test.main()
