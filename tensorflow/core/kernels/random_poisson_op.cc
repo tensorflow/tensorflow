@@ -113,6 +113,16 @@ struct PoissonFunctor<CPUDevice, T, U> {
 
         auto samples_rate_output = samples_flat + rate_idx;
 
+        if (Eigen::numext::isnan(rate)) {
+          // Fill the rest of the samples for the current rate value.
+          for (int64_t sample_idx = output_idx % num_samples;
+               sample_idx < num_samples && output_idx < limit_output;
+               sample_idx++, output_idx++) {
+            samples_rate_output[sample_idx * num_rate] =
+                Eigen::NumTraits<U>::quiet_NaN();
+          }
+          continue;
+        }
         if (rate < CT(10)) {
           // Knuth's algorithm for generating Poisson random variates.
           // Given a Poisson process, the time between events is exponentially
@@ -157,6 +167,22 @@ struct PoissonFunctor<CPUDevice, T, U> {
                sample_idx++, output_idx++) {
             U k = Eigen::NumTraits<U>::infinity();
             samples_rate_output[sample_idx * num_rate] = k;
+          }
+          continue;
+        }
+        if (rate >= CT(Eigen::NumTraits<U>::highest())) {
+          // Avoid an unbounded rejection loop (and float->int64 cast UB) when
+          // the rate cannot be represented in the output dtype.
+          U overflow_val;
+          if constexpr (Eigen::NumTraits<U>::IsInteger) {
+            overflow_val = Eigen::NumTraits<U>::highest();
+          } else {
+            overflow_val = Eigen::NumTraits<U>::infinity();
+          }
+          for (int64_t sample_idx = output_idx % num_samples;
+               sample_idx < num_samples && output_idx < limit_output;
+               sample_idx++, output_idx++) {
+            samples_rate_output[sample_idx * num_rate] = overflow_val;
           }
           continue;
         }
@@ -213,8 +239,10 @@ struct PoissonFunctor<CPUDevice, T, U> {
             CT k = Eigen::numext::floor((CT(2) * a / u_shifted + b) * u + rate +
                                         CT(0.43));
 
-            if (k > CT(Eigen::NumTraits<U>::highest())) {
-              // retry in case of overflow.
+            if (k > CT(Eigen::NumTraits<U>::highest()) ||
+                (Eigen::NumTraits<U>::IsInteger &&
+                 k >= CT(Eigen::NumTraits<U>::highest()))) {
+              // retry in case of overflow (and avoid float->int64 UB at 2^63).
               continue;
             }
 
