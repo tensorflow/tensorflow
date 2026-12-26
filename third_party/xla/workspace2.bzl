@@ -22,6 +22,7 @@ load("@bazel_tools//tools/build_defs/repo:utils.bzl", "maybe")
 load("@rules_ml_toolchain//cc/llvms/local:local_clang_configure.bzl", "local_clang_configure")
 load("@rules_ml_toolchain//cc/sysroots:local_sysroot_configure.bzl", "local_sysroot_configure")
 load("@rules_ml_toolchain//gpu/rocm:hipcc_configure.bzl", "hipcc_configure")
+load("@rules_ml_toolchain//gpu/rocm:rocm_hermetic_download.bzl", "rocm_hermetic_download")
 load("@rules_ml_toolchain//gpu/sycl:sycl_configure.bzl", "sycl_configure")
 load("@rules_ml_toolchain//gpu/sycl:sycl_init_repository.bzl", "sycl_init_repository")
 load("//third_party:repo.bzl", "tf_http_archive", "tf_mirror_urls")
@@ -182,10 +183,18 @@ def _tf_toolchains():
     cc_download_clang_toolchain(name = "local_config_download_clang")
     tensorrt_configure(name = "local_config_tensorrt")
     python_configure(name = "local_config_python")
-    rocm_configure(name = "local_config_rocm")
+
+    # Without url and sha256 or rocm_path this is an empty distribution; ROCm
+    # builds are only supported with Bzlmod, where rocm_hermetic_download_ext
+    # reads them from the environment.
+    rocm_hermetic_download(name = "rocm_hermetic_dist")
+    rocm_configure(
+        name = "local_config_rocm",
+        rocm_dist = "@rocm_hermetic_dist//:rocm_root",
+    )
     hipcc_configure(
         name = "config_rocm_hipcc",
-        rocm_dist = "@local_config_rocm//rocm:toolchain_data",
+        rocm_dist = "@rocm_hermetic_dist//:rocm_root",
     )
 
     local_clang_configure(name = "local_config_clang")
