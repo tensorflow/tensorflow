@@ -281,6 +281,101 @@ class XlaSortOpTest(xla_test.XLATestCase, parameterized.TestCase):
         argsort, [x], expected=[np.argsort(x, axis=dimension, kind="stable")]
     )
 
+  @parameterized.parameters("ASCENDING", "DESCENDING")
+  def testArgsortSignedZeros(self, direction):
+    """Tests that stable argsort treats +0.0 and -0.0 as equal keys."""
+    supported_types = {
+        dtypes.bfloat16.as_numpy_dtype,
+        np.float16,
+        np.float32,
+        np.float64,
+    }
+    cases_1d = [
+        ([0.0, -0.0], [0, 1], [0, 1]),
+        ([-0.0, 0.0], [0, 1], [0, 1]),
+        ([0.0, 0.0, -0.0, -0.0], [0, 1, 2, 3], [0, 1, 2, 3]),
+        ([-0.0, -0.0, 0.0, 0.0], [0, 1, 2, 3], [0, 1, 2, 3]),
+        ([-1.0, 0.0, -0.0, 1.0], [0, 1, 2, 3], [3, 1, 2, 0]),
+        ([-1.0, -0.0, 0.0, 1.0], [0, 1, 2, 3], [3, 1, 2, 0]),
+    ]
+    nan_inf_values = [-np.inf, 0.0, np.nan, -0.0, np.inf]
+    mat = [
+        [0.0, -0.0, 1.0],
+        [-0.0, 0.0, -1.0],
+        [0.0, -0.0, 1.0],
+    ]
+    expected_2d = {
+        ("ASCENDING", 0): [[0, 0, 1], [1, 1, 0], [2, 2, 2]],
+        ("DESCENDING", 0): [[0, 0, 0], [1, 1, 2], [2, 2, 1]],
+        ("ASCENDING", 1): [[0, 1, 2], [2, 0, 1], [0, 1, 2]],
+        ("DESCENDING", 1): [[2, 0, 1], [0, 1, 2], [2, 0, 1]],
+        ("ASCENDING", -1): [[0, 1, 2], [2, 0, 1], [0, 1, 2]],
+        ("DESCENDING", -1): [[2, 0, 1], [0, 1, 2], [2, 0, 1]],
+    }
+    subnormal_specs = {
+        dtypes.bfloat16.as_numpy_dtype: (np.uint16, 0x8000),
+        np.float16: (np.uint16, 0x8000),
+        np.float32: (np.uint32, 0x80000000),
+        np.float64: (np.uint64, 0x8000000000000000),
+    }
+    for dtype in supported_types.intersection(self.numeric_types):
+      uint_dtype, neg_zero_bits = subnormal_specs[dtype]
+      pos_sub = np.array([1], dtype=uint_dtype).view(dtype)[0]
+      neg_sub = np.array([neg_zero_bits | 1], dtype=uint_dtype).view(dtype)[0]
+      subnormal_cases = [
+          ([0.0, pos_sub], [0, 1], [1, 0]),
+          ([neg_sub, 0.0], [0, 1], [1, 0]),
+          ([neg_sub, 0.0, -0.0, pos_sub], [0, 1, 2, 3], [3, 1, 2, 0]),
+      ]
+      with self.session() as sess:
+        for values, exp_asc, exp_desc in cases_1d + subnormal_cases:
+          arr = np.array(values, dtype=dtype)
+          p = array_ops.placeholder(dtype, arr.shape)
+          with self.test_scope():
+            op = sort_ops.argsort(p, direction=direction, stable=True)
+          expected = exp_asc if direction == "ASCENDING" else exp_desc
+          self.assertAllEqual(expected, sess.run(op, {p: arr}))
+        # NaN slot varies across XLA GPU dtypes (float16/float64 vs
+        # float32/bfloat16), so verify finite/±0.0 order and boundary NaN.
+        nan_arr = np.array(nan_inf_values, dtype=dtype)
+        p_nan = array_ops.placeholder(dtype, nan_arr.shape)
+        with self.test_scope():
+          op_nan = sort_ops.argsort(p_nan, direction=direction, stable=True)
+        nan_result = list(sess.run(op_nan, {p_nan: nan_arr}))
+        self.assertIn(2, (nan_result[0], nan_result[-1]))
+        non_nan = [idx for idx in nan_result if idx != 2]
+        exp_non_nan = [0, 1, 3, 4] if direction == "ASCENDING" else [4, 1, 3, 0]
+        self.assertAllEqual(exp_non_nan, non_nan)
+        arr_2d = np.array(mat, dtype=dtype)
+        p_2d = array_ops.placeholder(dtype, arr_2d.shape)
+        with self.test_scope():
+          op_axis0 = sort_ops.argsort(
+              p_2d, axis=0, direction=direction, stable=True
+          )
+          op_axis1 = sort_ops.argsort(
+              p_2d, axis=1, direction=direction, stable=True
+          )
+          op_last = sort_ops.argsort(p_2d, direction=direction, stable=True)
+        self.assertAllEqual(
+            expected_2d[(direction, 0)], sess.run(op_axis0, {p_2d: arr_2d})
+        )
+        self.assertAllEqual(
+            expected_2d[(direction, 1)], sess.run(op_axis1, {p_2d: arr_2d})
+        )
+        self.assertAllEqual(
+            expected_2d[(direction, -1)], sess.run(op_last, {p_2d: arr_2d})
+        )
+        # tf.sort must still preserve signed-zero bit patterns (one +0.0, -0.0).
+        pair = np.array([0.0, -0.0], dtype=dtype)
+        p_pair = array_ops.placeholder(dtype, pair.shape)
+        with self.test_scope():
+          op_sort = sort_ops.sort(p_pair, direction=direction)
+        sorted_vals = sess.run(op_sort, {p_pair: pair})
+        self.assertAllEqual(
+            [False, True],
+            np.sort(np.signbit(sorted_vals.astype(np.float64))),
+        )
+
   @parameterized.product(
       dtype=[
           dtypes.bfloat16.as_numpy_dtype,

@@ -109,6 +109,13 @@ class MathTest(test_util.TensorFlowTestCase, parameterized.TestCase):
     a = np.zeros(100)
     np.testing.assert_equal(np_math_ops.argsort(a, kind='stable'), r)
 
+    # Test signed-zero stability with auto dtype conversion (float32/float64).
+    for dtype in (np.float32, np.float64):
+      signed_zeros = np.array([0.0, -0.0, 0.0, -0.0], dtype=dtype)
+      np.testing.assert_equal(
+          np_math_ops.argsort(signed_zeros, kind='stable'), [0, 1, 2, 3]
+      )
+
   def testArgMaxArgMin(self):
     data = [
         0,
