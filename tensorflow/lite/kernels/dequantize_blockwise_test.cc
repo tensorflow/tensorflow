@@ -14,31 +14,18 @@ limitations under the License.
 ==============================================================================*/
 
 // Tests DEQUANTIZE on constant tensors quantized with N-D blockwise
-// quantization (`BlockwiseQuantization.block_shape`). The models are built as
-// flatbuffers so that the whole path, from parsing the quantization parameters
-// to the kernel, is exercised.
+// quantization (`BlockwiseQuantization.block_shape`). The models run with the
+// delegates the tests are run with (see `KernelTestDelegateProviders`).
 
-#include <algorithm>
 #include <cstdint>
 #include <cstring>
-#include <memory>
-#include <optional>
-#include <string>
 #include <utility>
 #include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "Eigen/Core"  // from @eigen_archive
-#include "flatbuffers/buffer.h"  // from @flatbuffers
-#include "flatbuffers/flatbuffer_builder.h"  // from @flatbuffers
 #include "tensorflow/lite/core/c/common.h"
-#include "tensorflow/lite/core/interpreter.h"
-#include "tensorflow/lite/core/interpreter_builder.h"
-#include "tensorflow/lite/core/kernels/register.h"
-#include "tensorflow/lite/core/model_builder.h"
-#include "tensorflow/lite/kernels/kernel_util.h"
-#include "tensorflow/lite/kernels/test_delegate_providers.h"
 #include "tensorflow/lite/kernels/test_util.h"
 #include "tensorflow/lite/schema/schema_generated.h"
 
@@ -47,29 +34,20 @@ namespace {
 
 using ::testing::ElementsAreArray;
 
-// A tensor holding blockwise quantization parameters.
-struct ParamsTensor {
-  TensorType type;
-  std::vector<int32_t> shape;
-  std::vector<uint8_t> data;
-};
-
+// Returns the raw bytes of `values`.
 template <typename T>
-ParamsTensor MakeParams(TensorType type, std::vector<int32_t> shape,
-                        const std::vector<T>& values) {
-  ParamsTensor params{type, std::move(shape), {}};
-  params.data.resize(values.size() * sizeof(T));
-  std::memcpy(params.data.data(), values.data(), params.data.size());
-  return params;
+std::vector<uint8_t> Bytes(const std::vector<T>& values) {
+  std::vector<uint8_t> bytes(values.size() * sizeof(T));
+  std::memcpy(bytes.data(), values.data(), bytes.size());
+  return bytes;
 }
 
-ParamsTensor MakeF16Params(std::vector<int32_t> shape,
-                           const std::vector<float>& values) {
+std::vector<uint8_t> F16Bytes(const std::vector<float>& values) {
   std::vector<uint16_t> halves;
   for (float value : values) {
     halves.push_back(Eigen::numext::bit_cast<uint16_t>(Eigen::half(value)));
   }
-  return MakeParams(TensorType_FLOAT16, std::move(shape), halves);
+  return Bytes(halves);
 }
 
 // Packs signed 4-bit values two per byte, low nibble first.
@@ -82,202 +60,110 @@ std::vector<uint8_t> PackInt4(const std::vector<int8_t>& values) {
   return packed;
 }
 
-// Builds a model computing DEQUANTIZE on a constant blockwise quantized input
-// of type `input_type` and shape `shape`, holding `input_data`.
-std::vector<uint8_t> BuildBlockwiseDequantizeModel(
-    TensorType input_type, const std::vector<int32_t>& shape,
-    const std::vector<uint8_t>& input_data,
-    const std::vector<int32_t>& block_shape, const ParamsTensor& scales,
-    const std::optional<ParamsTensor>& zero_points) {
-  flatbuffers::FlatBufferBuilder builder;
-  std::vector<flatbuffers::Offset<Buffer>> buffers = {
-      CreateBuffer(builder, builder.CreateVector(std::vector<uint8_t>{}))};
-  auto add_buffer = [&](const std::vector<uint8_t>& data) {
-    buffers.push_back(CreateBuffer(builder, builder.CreateVector(data)));
-    return static_cast<uint32_t>(buffers.size() - 1);
-  };
-
-  // Tensors: 0 = quantized input, 1 = scales, 2 = zero points (optional),
-  // last = output.
-  const int32_t scales_index = 1;
-  const int32_t zero_points_index = zero_points.has_value() ? 2 : -1;
-  const int32_t output_index = zero_points.has_value() ? 3 : 2;
-
-  auto details = CreateBlockwiseQuantization(
-      builder, scales_index, zero_points_index, /*block_size=*/0,
-      builder.CreateVector(block_shape));
-  auto quantization = CreateQuantizationParameters(
-      builder, /*min=*/0, /*max=*/0, /*scale=*/0, /*zero_point=*/0,
-      QuantizationDetails_BlockwiseQuantization, details.Union());
-
-  std::vector<flatbuffers::Offset<Tensor>> tensors;
-  tensors.push_back(CreateTensor(builder, builder.CreateVector(shape),
-                                 input_type, add_buffer(input_data),
-                                 builder.CreateString("input"), quantization));
-  tensors.push_back(CreateTensor(builder, builder.CreateVector(scales.shape),
-                                 scales.type, add_buffer(scales.data),
-                                 builder.CreateString("scales")));
-  if (zero_points.has_value()) {
-    tensors.push_back(CreateTensor(
-        builder, builder.CreateVector(zero_points->shape), zero_points->type,
-        add_buffer(zero_points->data), builder.CreateString("zero_points")));
-  }
-  tensors.push_back(CreateTensor(builder, builder.CreateVector(shape),
-                                 TensorType_FLOAT32, /*buffer=*/0,
-                                 builder.CreateString("output")));
-
-  auto op =
-      CreateOperator(builder, /*opcode_index=*/0,
-                     builder.CreateVector(std::vector<int32_t>{0}),
-                     builder.CreateVector(std::vector<int32_t>{output_index}));
-  auto subgraph = CreateSubGraph(
-      builder, builder.CreateVector(tensors),
-      builder.CreateVector(std::vector<int32_t>{}),
-      builder.CreateVector(std::vector<int32_t>{output_index}),
-      builder.CreateVector(std::vector<flatbuffers::Offset<Operator>>{op}));
-  auto op_code = CreateOperatorCode(
-      builder, /*deprecated_builtin_code=*/BuiltinOperator_DEQUANTIZE,
-      /*custom_code=*/0, /*version=*/10, BuiltinOperator_DEQUANTIZE);
-  auto model =
-      CreateModel(builder, /*version=*/3, builder.CreateVector({op_code}),
-                  builder.CreateVector({subgraph}),
-                  builder.CreateString("test"), builder.CreateVector(buffers));
-  FinishModelBuffer(builder, model);
-  return std::vector<uint8_t>(builder.GetBufferPointer(),
-                              builder.GetBufferPointer() + builder.GetSize());
+// N-D blockwise quantization with `block_shape` and `scales` of `scale_type`
+// and shape `scale_shape`, and zero points of 0.
+BlockShapeQuantization BlockShape(std::vector<int> block_shape,
+                                  std::vector<int> scale_shape,
+                                  std::vector<uint8_t> scale_data,
+                                  TensorType scale_type = TensorType_FLOAT32) {
+  BlockShapeQuantization quantization;
+  quantization.block_shape = std::move(block_shape);
+  quantization.scale_type = scale_type;
+  quantization.scale_shape = std::move(scale_shape);
+  quantization.scale_data = std::move(scale_data);
+  return quantization;
 }
 
-// Runs a model with the builtin kernels and the delegates the test is run with
-// (see `KernelTestDelegateProviders`, e.g. `--use_xnnpack=true`).
-class BlockwiseDequantizeModel {
+// Adds zero points of `type` and `shape` to `quantization`.
+BlockShapeQuantization WithZeroPoints(BlockShapeQuantization quantization,
+                                      std::vector<int> shape,
+                                      std::vector<uint8_t> data,
+                                      TensorType type = TensorType_INT32) {
+  quantization.zero_point_type = type;
+  quantization.zero_point_shape = std::move(shape);
+  quantization.zero_point_data = std::move(data);
+  return quantization;
+}
+
+// DEQUANTIZE of a constant blockwise quantized input.
+class BlockwiseDequantizeOpModel : public SingleOpModel {
  public:
-  explicit BlockwiseDequantizeModel(std::vector<uint8_t> buffer)
-      : buffer_(std::move(buffer)) {
-    model_ = FlatBufferModel::BuildFromBuffer(
-        reinterpret_cast<const char*>(buffer_.data()), buffer_.size());
-    ops::builtin::BuiltinOpResolverWithoutDefaultDelegates resolver;
-    InterpreterBuilder(*model_, resolver)(&interpreter_);
+  BlockwiseDequantizeOpModel(TensorType type, const std::vector<int>& shape,
+                             const std::vector<uint8_t>& data,
+                             const BlockShapeQuantization& quantization) {
+    AddConstBlockwiseInput(type, shape, data, quantization);
+    output_ = AddOutput({TensorType_FLOAT32, shape});
+    SetBuiltinOp(BuiltinOperator_DEQUANTIZE, BuiltinOptions_DequantizeOptions,
+                 CreateDequantizeOptions(builder_).Union());
+    // Allocated in `AllocateAndInvoke()` so that invalid parameters can be
+    // tested.
+    BuildInterpreter(/*input_shapes=*/{}, /*num_threads=*/-1,
+                     /*allow_fp32_relax_to_fp16=*/false,
+                     /*apply_delegate=*/false, /*allocate_and_delegate=*/false);
   }
-
-  bool Built() const { return interpreter_ != nullptr; }
-
-  // Applies the delegates and allocates the tensors.
-  TfLiteStatus Allocate() {
-    for (auto& delegate :
-         KernelTestDelegateProviders::Get()->CreateAllDelegates()) {
-      TF_LITE_ENSURE_STATUS(
-          interpreter_->ModifyGraphWithDelegate(std::move(delegate.delegate)));
-    }
-    return interpreter_->AllocateTensors();
-  }
-
-  void SetInput(const std::vector<float>& values) {
-    std::copy(values.begin(), values.end(),
-              interpreter_->typed_input_tensor<float>(0));
-  }
-
-  TfLiteStatus Invoke() { return interpreter_->Invoke(); }
 
   TfLiteStatus AllocateAndInvoke() {
-    TF_LITE_ENSURE_STATUS(Allocate());
+    TF_LITE_ENSURE_STATUS(ApplyDelegate());
+    TF_LITE_ENSURE_STATUS(AllocateTensors());
     return Invoke();
   }
 
-  std::vector<float> GetOutput() const {
-    const TfLiteTensor* output =
-        interpreter_->tensor(interpreter_->outputs()[0]);
-    const float* data = output->data.f;
-    return std::vector<float>(data, data + NumElements(output));
-  }
+  std::vector<float> GetOutput() { return ExtractVector<float>(output_); }
 
  private:
-  std::vector<uint8_t> buffer_;
-  std::unique_ptr<FlatBufferModel> model_;
-  std::unique_ptr<Interpreter> interpreter_;
+  int output_;
 };
 
-// Builds a model computing FULLY_CONNECTED(input, DEQUANTIZE(weights)), with
-// float `input` of shape [1, k] and constant int8 `weights` of shape [n, k]
-// holding `weights_data`, blockwise quantized with `block_shape` and `scales`.
-std::vector<uint8_t> BuildBlockwiseFullyConnectedModel(
-    int32_t n, int32_t k, const std::vector<int8_t>& weights_data,
-    const std::vector<int32_t>& block_shape, const ParamsTensor& scales) {
-  flatbuffers::FlatBufferBuilder builder;
-  std::vector<flatbuffers::Offset<Buffer>> buffers = {
-      CreateBuffer(builder, builder.CreateVector(std::vector<uint8_t>{}))};
-  auto add_buffer = [&](const std::vector<uint8_t>& data) {
-    buffers.push_back(CreateBuffer(builder, builder.CreateVector(data)));
-    return static_cast<uint32_t>(buffers.size() - 1);
-  };
+// FULLY_CONNECTED(input, DEQUANTIZE(weights)) with float `input` of shape
+// [1, k] and constant int8 `weights` of shape [n, k] holding `weights_data`.
+class BlockwiseDequantizeFullyConnectedOpModel : public MultiOpModel {
+ public:
+  BlockwiseDequantizeFullyConnectedOpModel(
+      int n, int k, const std::vector<int8_t>& weights_data,
+      const BlockShapeQuantization& quantization) {
+    input_ = AddInput({TensorType_FLOAT32, {1, k}});
+    const int weights = AddConstBlockwiseInput(
+        TensorType_INT8, {n, k}, Bytes(weights_data), quantization);
+    const int dequantized_weights =
+        AddInnerTensor<float>({TensorType_FLOAT32, {n, k}});
+    output_ = AddOutput({TensorType_FLOAT32, {1, n}});
+    AddBuiltinOp(BuiltinOperator_DEQUANTIZE, BuiltinOptions_DequantizeOptions,
+                 CreateDequantizeOptions(builder_).Union(), {weights},
+                 {dequantized_weights});
+    AddBuiltinOp(
+        BuiltinOperator_FULLY_CONNECTED, BuiltinOptions_FullyConnectedOptions,
+        CreateFullyConnectedOptions(builder_).Union(),
+        {input_, dequantized_weights, kTfLiteOptionalTensor}, {output_});
+    // Delegated and allocated in `Allocate()`, so that failures to apply a
+    // delegate are reported.
+    BuildInterpreter({GetShape(input_)}, /*num_threads=*/-1,
+                     /*allow_fp32_relax_to_fp16=*/false,
+                     /*apply_delegate=*/false, /*allocate_and_delegate=*/false);
+  }
 
-  // Tensors: 0 = input, 1 = quantized weights, 2 = scales, 3 = dequantized
-  // weights, 4 = output.
-  auto details = CreateBlockwiseQuantization(
-      builder, /*scales=*/2, /*zero_points=*/-1, /*block_size=*/0,
-      builder.CreateVector(block_shape));
-  auto quantization = CreateQuantizationParameters(
-      builder, /*min=*/0, /*max=*/0, /*scale=*/0, /*zero_point=*/0,
-      QuantizationDetails_BlockwiseQuantization, details.Union());
-  std::vector<flatbuffers::Offset<Tensor>> tensors = {
-      CreateTensor(builder, builder.CreateVector(std::vector<int32_t>{1, k}),
-                   TensorType_FLOAT32, /*buffer=*/0,
-                   builder.CreateString("input")),
-      CreateTensor(builder, builder.CreateVector(std::vector<int32_t>{n, k}),
-                   TensorType_INT8,
-                   add_buffer(std::vector<uint8_t>(weights_data.begin(),
-                                                   weights_data.end())),
-                   builder.CreateString("weights"), quantization),
-      CreateTensor(builder, builder.CreateVector(scales.shape), scales.type,
-                   add_buffer(scales.data), builder.CreateString("scales")),
-      CreateTensor(builder, builder.CreateVector(std::vector<int32_t>{n, k}),
-                   TensorType_FLOAT32, /*buffer=*/0,
-                   builder.CreateString("dequantized_weights")),
-      CreateTensor(builder, builder.CreateVector(std::vector<int32_t>{1, n}),
-                   TensorType_FLOAT32, /*buffer=*/0,
-                   builder.CreateString("output")),
-  };
-  std::vector<flatbuffers::Offset<Operator>> ops = {
-      CreateOperator(builder, /*opcode_index=*/0,
-                     builder.CreateVector(std::vector<int32_t>{1}),
-                     builder.CreateVector(std::vector<int32_t>{3})),
-      CreateOperator(builder, /*opcode_index=*/1,
-                     builder.CreateVector(std::vector<int32_t>{0, 3, -1}),
-                     builder.CreateVector(std::vector<int32_t>{4}),
-                     BuiltinOptions_FullyConnectedOptions,
-                     CreateFullyConnectedOptions(builder).Union()),
-  };
-  auto subgraph = CreateSubGraph(builder, builder.CreateVector(tensors),
-                                 builder.CreateVector(std::vector<int32_t>{0}),
-                                 builder.CreateVector(std::vector<int32_t>{4}),
-                                 builder.CreateVector(ops));
-  std::vector<flatbuffers::Offset<OperatorCode>> op_codes = {
-      CreateOperatorCode(builder, BuiltinOperator_DEQUANTIZE, 0,
-                         /*version=*/10, BuiltinOperator_DEQUANTIZE),
-      CreateOperatorCode(builder, BuiltinOperator_FULLY_CONNECTED, 0,
-                         /*version=*/1, BuiltinOperator_FULLY_CONNECTED),
-  };
-  auto model =
-      CreateModel(builder, /*version=*/3, builder.CreateVector(op_codes),
-                  builder.CreateVector({subgraph}),
-                  builder.CreateString("test"), builder.CreateVector(buffers));
-  FinishModelBuffer(builder, model);
-  return std::vector<uint8_t>(builder.GetBufferPointer(),
-                              builder.GetBufferPointer() + builder.GetSize());
-}
+  TfLiteStatus Allocate() {
+    TF_LITE_ENSURE_STATUS(ApplyDelegate());
+    return AllocateTensors();
+  }
 
-std::vector<uint8_t> AsBytes(const std::vector<int8_t>& values) {
-  return std::vector<uint8_t>(values.begin(), values.end());
-}
+  void SetInput(const std::vector<float>& values) {
+    PopulateTensor(input_, values);
+  }
+
+  std::vector<float> GetOutput() { return ExtractVector<float>(output_); }
+
+ private:
+  int input_;
+  int output_;
+};
 
 TEST(BlockwiseDequantizeTest, GroupedChannels) {
   // Two adjacent rows share a scale: block_shape = [2, 4] on a [4, 4] tensor.
-  BlockwiseDequantizeModel m(BuildBlockwiseDequantizeModel(
+  BlockwiseDequantizeOpModel m(
       TensorType_INT8, {4, 4},
-      AsBytes({1, 2, 3, 4, 5, 6, 7, 8, -1, -2, -3, -4, -5, -6, -7, -8}),
-      /*block_shape=*/{2, 4},
-      MakeParams<float>(TensorType_FLOAT32, {2, 1}, {0.5f, 0.25f}),
-      std::nullopt));
-  ASSERT_TRUE(m.Built());
+      Bytes<int8_t>({1, 2, 3, 4, 5, 6, 7, 8, -1, -2, -3, -4, -5, -6, -7, -8}),
+      BlockShape(/*block_shape=*/{2, 4}, /*scale_shape=*/{2, 1},
+                 Bytes<float>({0.5f, 0.25f})));
   ASSERT_EQ(m.AllocateAndInvoke(), kTfLiteOk);
   EXPECT_THAT(m.GetOutput(), ElementsAreArray(ArrayFloatNear(
                                  {0.5, 1, 1.5, 2, 2.5, 3, 3.5, 4, -0.25, -0.5,
@@ -287,12 +173,11 @@ TEST(BlockwiseDequantizeTest, GroupedChannels) {
 TEST(BlockwiseDequantizeTest, PerChannelAndBlockedWithBroadcastZeroPoint) {
   // One scale per row and per block of 2 columns, and a zero point that is
   // shared by all rows (extent 1 on axis 0).
-  BlockwiseDequantizeModel m(BuildBlockwiseDequantizeModel(
-      TensorType_INT8, {2, 4}, AsBytes({1, 2, 3, 4, -1, -2, -3, -4}),
-      /*block_shape=*/{1, 2},
-      MakeParams<float>(TensorType_FLOAT32, {2, 2}, {1, 2, 3, 4}),
-      MakeParams<int32_t>(TensorType_INT32, {1, 2}, {1, -1})));
-  ASSERT_TRUE(m.Built());
+  BlockwiseDequantizeOpModel m(
+      TensorType_INT8, {2, 4}, Bytes<int8_t>({1, 2, 3, 4, -1, -2, -3, -4}),
+      WithZeroPoints(BlockShape(/*block_shape=*/{1, 2}, /*scale_shape=*/{2, 2},
+                                Bytes<float>({1, 2, 3, 4})),
+                     /*shape=*/{1, 2}, Bytes<int32_t>({1, -1})));
   ASSERT_EQ(m.AllocateAndInvoke(), kTfLiteOk);
   // Row 0: (1-1)*1, (2-1)*1, (3+1)*2, (4+1)*2.
   // Row 1: (-1-1)*3, (-2-1)*3, (-3+1)*4, (-4+1)*4.
@@ -301,12 +186,11 @@ TEST(BlockwiseDequantizeTest, PerChannelAndBlockedWithBroadcastZeroPoint) {
 }
 
 TEST(BlockwiseDequantizeTest, Int4) {
-  BlockwiseDequantizeModel m(BuildBlockwiseDequantizeModel(
+  BlockwiseDequantizeOpModel m(
       TensorType_INT4, {2, 4}, PackInt4({1, 2, 3, 4, -1, -2, -3, -4}),
-      /*block_shape=*/{1, 2},
-      MakeParams<float>(TensorType_FLOAT32, {2, 2}, {1, 2, 3, 4}),
-      MakeParams<int32_t>(TensorType_INT32, {1, 2}, {1, -1})));
-  ASSERT_TRUE(m.Built());
+      WithZeroPoints(BlockShape(/*block_shape=*/{1, 2}, /*scale_shape=*/{2, 2},
+                                Bytes<float>({1, 2, 3, 4})),
+                     /*shape=*/{1, 2}, Bytes<int32_t>({1, -1})));
   ASSERT_EQ(m.AllocateAndInvoke(), kTfLiteOk);
   EXPECT_THAT(m.GetOutput(),
               ElementsAreArray(ArrayFloatNear({0, 1, 8, 10, -6, -9, -8, -12})));
@@ -314,11 +198,10 @@ TEST(BlockwiseDequantizeTest, Int4) {
 
 TEST(BlockwiseDequantizeTest, PartialBlocks) {
   // 5 columns in blocks of 2: the last block only has one column.
-  BlockwiseDequantizeModel m(BuildBlockwiseDequantizeModel(
-      TensorType_INT8, {1, 5}, AsBytes({1, 1, 1, 1, 1}),
-      /*block_shape=*/{1, 2},
-      MakeParams<float>(TensorType_FLOAT32, {1, 3}, {1, 2, 3}), std::nullopt));
-  ASSERT_TRUE(m.Built());
+  BlockwiseDequantizeOpModel m(
+      TensorType_INT8, {1, 5}, Bytes<int8_t>({1, 1, 1, 1, 1}),
+      BlockShape(/*block_shape=*/{1, 2},
+                 /*scale_shape=*/{1, 3}, Bytes<float>({1, 2, 3})));
   ASSERT_EQ(m.AllocateAndInvoke(), kTfLiteOk);
   EXPECT_THAT(m.GetOutput(), ElementsAreArray(ArrayFloatNear({1, 1, 2, 2, 3})));
 }
@@ -326,13 +209,11 @@ TEST(BlockwiseDequantizeTest, PartialBlocks) {
 TEST(BlockwiseDequantizeTest, Rank3) {
   // [2, 2, 4] with one scale per (expert, block of 2 columns), shared across
   // the middle axis.
-  BlockwiseDequantizeModel m(BuildBlockwiseDequantizeModel(
+  BlockwiseDequantizeOpModel m(
       TensorType_INT8, {2, 2, 4},
-      AsBytes({1, 1, 1, 1, 2, 2, 2, 2, 1, 1, 1, 1, 2, 2, 2, 2}),
-      /*block_shape=*/{1, 2, 2},
-      MakeParams<float>(TensorType_FLOAT32, {2, 1, 2}, {1, 10, 100, 1000}),
-      std::nullopt));
-  ASSERT_TRUE(m.Built());
+      Bytes<int8_t>({1, 1, 1, 1, 2, 2, 2, 2, 1, 1, 1, 1, 2, 2, 2, 2}),
+      BlockShape(/*block_shape=*/{1, 2, 2}, /*scale_shape=*/{2, 1, 2},
+                 Bytes<float>({1, 10, 100, 1000})));
   ASSERT_EQ(m.AllocateAndInvoke(), kTfLiteOk);
   EXPECT_THAT(
       m.GetOutput(),
@@ -342,11 +223,13 @@ TEST(BlockwiseDequantizeTest, Rank3) {
 
 TEST(BlockwiseDequantizeTest, F16ScalesAndFloatZeroPoint) {
   // A grid centered between the integers: w = (q + 0.5) * scale.
-  BlockwiseDequantizeModel m(BuildBlockwiseDequantizeModel(
-      TensorType_INT8, {2, 2}, AsBytes({-2, 1, -1, 0}),
-      /*block_shape=*/{1, 2}, MakeF16Params({2, 1}, {1.0f, 2.0f}),
-      MakeParams<float>(TensorType_FLOAT32, {1, 1}, {-0.5f})));
-  ASSERT_TRUE(m.Built());
+  BlockwiseDequantizeOpModel m(
+      TensorType_INT8, {2, 2}, Bytes<int8_t>({-2, 1, -1, 0}),
+      WithZeroPoints(BlockShape(/*block_shape=*/{1, 2},
+                                /*scale_shape=*/{2, 1}, F16Bytes({1.0f, 2.0f}),
+                                TensorType_FLOAT16),
+                     /*shape=*/{1, 1}, Bytes<float>({-0.5f}),
+                     TensorType_FLOAT32));
   ASSERT_EQ(m.AllocateAndInvoke(), kTfLiteOk);
   EXPECT_THAT(m.GetOutput(),
               ElementsAreArray(ArrayFloatNear({-1.5, 1.5, -1, 1})));
@@ -354,10 +237,10 @@ TEST(BlockwiseDequantizeTest, F16ScalesAndFloatZeroPoint) {
 
 TEST(BlockwiseDequantizeTest, FeedsFullyConnected) {
   // Each row of the [2, 4] weights has 2 blocks of 2 elements.
-  BlockwiseDequantizeModel m(BuildBlockwiseFullyConnectedModel(
-      /*n=*/2, /*k=*/4, {1, 2, 3, 4, -1, -2, -3, -4}, /*block_shape=*/{1, 2},
-      MakeParams<float>(TensorType_FLOAT32, {2, 2}, {1, 2, 3, 4})));
-  ASSERT_TRUE(m.Built());
+  BlockwiseDequantizeFullyConnectedOpModel m(
+      /*n=*/2, /*k=*/4, {1, 2, 3, 4, -1, -2, -3, -4},
+      BlockShape(/*block_shape=*/{1, 2}, /*scale_shape=*/{2, 2},
+                 Bytes<float>({1, 2, 3, 4})));
   ASSERT_EQ(m.Allocate(), kTfLiteOk);
   m.SetInput({1, 1, 1, 1});
   ASSERT_EQ(m.Invoke(), kTfLiteOk);
@@ -367,13 +250,13 @@ TEST(BlockwiseDequantizeTest, FeedsFullyConnected) {
 
 TEST(BlockwiseDequantizeTest, RejectsScalesNotShapedLikeTheBlockGrid) {
   // 2 blocks per row, but 3 scales per row.
-  BlockwiseDequantizeModel m(BuildBlockwiseDequantizeModel(
-      TensorType_INT8, {2, 4}, AsBytes({1, 2, 3, 4, 5, 6, 7, 8}),
-      /*block_shape=*/{1, 2},
-      MakeParams<float>(TensorType_FLOAT32, {2, 3}, {1, 2, 3, 4, 5, 6}),
-      std::nullopt));
-  ASSERT_TRUE(m.Built());
-  EXPECT_NE(m.AllocateAndInvoke(), kTfLiteOk);
+  BlockwiseDequantizeOpModel m(
+      TensorType_INT8, {2, 4}, Bytes<int8_t>({1, 2, 3, 4, 5, 6, 7, 8}),
+      BlockShape(/*block_shape=*/{1, 2}, /*scale_shape=*/{2, 3},
+                 Bytes<float>({1, 2, 3, 4, 5, 6})));
+  // The builtin kernel rejects the parameters. No delegate is applied: a
+  // delegate may fail to apply to such a model.
+  EXPECT_NE(m.AllocateTensors(), kTfLiteOk);
 }
 
 }  // namespace
