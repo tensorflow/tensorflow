@@ -14,6 +14,7 @@
 # ==============================================================================
 
 import itertools
+import os
 
 from tensorflow.python.eager import backprop
 from tensorflow.python.eager import context
@@ -29,6 +30,7 @@ from tensorflow.python.ops import control_flow_switch_case
 from tensorflow.python.ops import gen_array_ops
 from tensorflow.python.ops import gen_resource_variable_ops
 from tensorflow.python.ops import gen_sendrecv_ops
+from tensorflow.python.ops import io_ops
 from tensorflow.python.ops import math_ops
 from tensorflow.python.ops import resource_variable_ops
 from tensorflow.python.ops import script_ops
@@ -253,6 +255,178 @@ class AutomaticControlDependenciesTest(test.TestCase):
       self.assertIn(read_op4, c.ops_which_must_run)
       # Last write must be in `ops_which_must_run`.
       self.assertIn(assign_op4, c.ops_which_must_run)
+
+  def testWriteFileThenReadFile(self):
+    with context.graph_mode(), ops.Graph().as_default():
+      path = constant_op.constant(os.path.join(self.get_temp_dir(), "note.txt"))
+      content = constant_op.constant("hello")
+      with acd.AutomaticControlDependencies() as c:
+        write_op = io_ops.write_file(path, content)
+        read_op = io_ops.read_file(path).op
+        match_op = io_ops.matching_files(path).op
+      # Read ops should wait for the prior write, run in parallel with each
+      # other, and not be forced into `ops_which_must_run` when unused.
+      self.assertIn(write_op, read_op.control_inputs)
+      self.assertIn(write_op, match_op.control_inputs)
+      self.assertNotIn(read_op, match_op.control_inputs)
+      self.assertNotIn(match_op, read_op.control_inputs)
+      self.assertNotIn(read_op, c.ops_which_must_run)
+      self.assertNotIn(match_op, c.ops_which_must_run)
+
+  def testReadFileThenWriteFile(self):
+    with context.graph_mode(), ops.Graph().as_default():
+      path = constant_op.constant(os.path.join(self.get_temp_dir(), "note.txt"))
+      content = constant_op.constant("hello")
+      with acd.AutomaticControlDependencies():
+        read_op1 = io_ops.read_file(path).op
+        read_op2 = io_ops.read_file(path).op
+        write_op = io_ops.write_file(path, content)
+      # Write op should wait for prior reads; reads stay parallel.
+      self.assertIn(read_op1, write_op.control_inputs)
+      self.assertIn(read_op2, write_op.control_inputs)
+      self.assertNotIn(read_op1, read_op2.control_inputs)
+      self.assertNotIn(read_op2, read_op1.control_inputs)
+
+  def testWriteAndReadFileInFunction(self):
+    path = constant_op.constant(os.path.join(self.get_temp_dir(), "note.txt"))
+    content = constant_op.constant("hello")
+
+    @def_function.function
+    def save_and_read(p, text):
+      io_ops.write_file(p, text)
+      return io_ops.read_file(p)
+
+    concrete = save_and_read.get_concrete_function(path, content)
+    ops_list = concrete.graph.get_operations()
+    write_ops = [op for op in ops_list if op.type == "WriteFile"]
+    read_ops = [op for op in ops_list if op.type == "ReadFile"]
+    self.assertLen(write_ops, 1)
+    self.assertLen(read_ops, 1)
+    self.assertIn(write_ops[0], read_ops[0].control_inputs)
+    self.assertEqual(self.evaluate(save_and_read(path, content)), b"hello")
+
+  def testFileReadInFunctionalAndControlFlowOps(self):
+
+    def nested_fn_read(p):
+
+      @def_function.function
+      def inner(q):
+        return io_ops.read_file(q)
+
+      @def_function.function
+      def outer_read(q):
+        return inner(q)
+
+      return outer_read(p)
+
+    def cond_read(p):
+      return cond.cond(
+          constant_op.constant(True),
+          lambda: io_ops.read_file(p),
+          lambda: constant_op.constant(""),
+      )
+
+    def while_read(p):
+      return while_loop.while_loop(
+          lambda _: True,
+          lambda _: io_ops.read_file(p),
+          [constant_op.constant("")],
+          maximum_iterations=1,
+      )
+
+    def case_read(p):
+      return control_flow_switch_case.switch_case(
+          constant_op.constant(0),
+          [lambda: io_ops.read_file(p), lambda: constant_op.constant("")],
+      )
+
+    cases = [
+        ("nested_fn", nested_fn_read, "PartitionedCall"),
+        ("cond", cond_read, "StatelessIf"),
+        ("while", while_read, "StatelessWhile"),
+        ("case", case_read, "StatelessCase"),
+    ]
+    c1 = constant_op.constant("first")
+    c2 = constant_op.constant("second")
+
+    for tag, build_read, expected_op_type in cases:
+      file_path = os.path.join(self.get_temp_dir(), f"note_{tag}.txt")
+      path = constant_op.constant(file_path)
+
+      @def_function.function
+      def write_read_write(p, t1, t2, reader=build_read):
+        io_ops.write_file(p, t1, name="write1")
+        out = reader(p)
+        io_ops.write_file(p, t2, name="write2")
+        return out
+
+      concrete = write_read_write.get_concrete_function(path, c1, c2)
+      ops_list = concrete.graph.get_operations()
+      w1 = [op for op in ops_list if op.type == "WriteFile" and "1" in op.name]
+      w2 = [op for op in ops_list if op.type == "WriteFile" and "2" in op.name]
+      f_ops = [op for op in ops_list if op.type == expected_op_type]
+      self.assertLen(w1, 1)
+      self.assertLen(w2, 1)
+      self.assertLen(f_ops, 1)
+      self.assertIn(w1[0], f_ops[0].control_inputs)
+      self.assertIn(f_ops[0], w2[0].control_inputs)
+      self.assertEqual(
+          self.evaluate(write_read_write(path, c1, c2)), b"first", msg=tag
+      )
+      self.assertEqual(
+          self.evaluate(io_ops.read_file(path)), b"second", msg=tag
+      )
+
+  def testMixedVariableAndFileWriteOrderedBeforeReadFile(self):
+    v1 = resource_variable_ops.ResourceVariable(0)
+    v2 = resource_variable_ops.ResourceVariable(0)
+    self.evaluate(variables.global_variables_initializer())
+    path = constant_op.constant(
+        os.path.join(self.get_temp_dir(), "mixed_var_file.txt")
+    )
+    content = constant_op.constant("mixed")
+
+    @def_function.function
+    def step_and_write(p, text):
+      v1.assign_add(1)
+      io_ops.write_file(p, text)
+
+    @def_function.function
+    def run_mixed(p, text):
+      step_and_write(p, text)
+      return io_ops.read_file(p)
+
+    concrete = run_mixed.get_concrete_function(path, content)
+    ops_list = concrete.graph.get_operations()
+    calls = [op for op in ops_list if op.type == "StatefulPartitionedCall"]
+    reads = [op for op in ops_list if op.type == "ReadFile"]
+    self.assertLen(calls, 1)
+    self.assertLen(reads, 1)
+    self.assertIn(calls[0], reads[0].control_inputs)
+    self.assertEqual(self.evaluate(run_mixed(path, content)), b"mixed")
+    self.assertEqual(self.evaluate(v1.read_value()), 1)
+
+    # Disjoint resource-only functions must remain unserialized.
+    @def_function.function
+    def inc1():
+      v1.assign_add(1)
+
+    @def_function.function
+    def inc2():
+      v2.assign_add(1)
+
+    @def_function.function
+    def run_disjoint():
+      inc1()
+      inc2()
+
+    disjoint_ops = run_disjoint.get_concrete_function().graph.get_operations()
+    d_calls = [
+        op for op in disjoint_ops if op.type == "StatefulPartitionedCall"
+    ]
+    self.assertLen(d_calls, 2)
+    self.assertNotIn(d_calls[0], d_calls[1].control_inputs)
+    self.assertNotIn(d_calls[1], d_calls[0].control_inputs)
 
   def testSendInOpsWithMustRun(self):
     with context.graph_mode(), self.cached_session():

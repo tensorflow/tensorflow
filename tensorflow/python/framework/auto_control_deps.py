@@ -140,6 +140,111 @@ _ALLOWLIST_STATELESS_OPS = [
     "CollectivePermute",
 ]
 
+# Filesystem ops that read or write external state without resource handles.
+_FILE_READ_OPS = frozenset((
+    "ReadFile",
+    "MatchingFiles",
+))
+_FILE_WRITE_OPS = frozenset((
+    "WriteFile",
+))
+_CALL_OP_FUNC_ATTRS = {
+    "PartitionedCall": (("f", False),),
+    "StatefulPartitionedCall": (("f", False),),
+    "If": (("then_branch", False), ("else_branch", False)),
+    "StatelessIf": (("then_branch", False), ("else_branch", False)),
+    "While": (("cond", False), ("body", False)),
+    "StatelessWhile": (("cond", False), ("body", False)),
+    "Case": (("branches", True),),
+    "StatelessCase": (("branches", True),),
+}
+
+
+def _func_file_access(graph, fn_name, cache, visiting):
+  """Returns `(reads_file, writes_file)` for `fn_name`."""
+  if isinstance(fn_name, bytes):
+    fn_name = fn_name.decode("utf-8")
+  if fn_name in cache:
+    return cache[fn_name]
+  if fn_name in visiting:
+    return (False, False)
+  fn = None
+  cur_graph = graph
+  while cur_graph is not None and fn is None:
+    fn = cur_graph._get_function(fn_name)  # pylint: disable=protected-access
+    cur_graph = getattr(cur_graph, "outer_graph", None)
+  if fn is None:
+    return (False, False)
+  visiting.add(fn_name)
+  reads = False
+  writes = False
+  hit_cycle = False
+  try:
+    fdef = getattr(fn, "cached_definition", None) or fn.definition
+    for node in fdef.node_def:
+      if node.op in _FILE_WRITE_OPS:
+        writes = True
+      elif node.op in _FILE_READ_OPS:
+        reads = True
+      else:
+        func_attrs = _CALL_OP_FUNC_ATTRS.get(node.op)
+        if func_attrs:
+          for attr_name, is_list in func_attrs:
+            attr_val = node.attr.get(attr_name)
+            if attr_val is None:
+              continue
+            sub_fns = (
+                attr_val.list.func
+                if is_list
+                else ([attr_val.func] if attr_val.HasField("func") else ())
+            )
+            for sub_fn in sub_fns:
+              sub_fn_name = sub_fn.name
+              if isinstance(sub_fn_name, bytes):
+                sub_fn_name = sub_fn_name.decode("utf-8")
+              if sub_fn_name in visiting:
+                hit_cycle = True
+                continue
+              sub_reads, sub_writes = _func_file_access(
+                  graph, sub_fn_name, cache, visiting
+              )
+              reads = reads or sub_reads
+              writes = writes or sub_writes
+      if reads and writes:
+        break
+  finally:
+    visiting.remove(fn_name)
+  if not hit_cycle:
+    cache[fn_name] = (reads, writes)
+  return (reads, writes)
+
+
+def _op_file_access(op, cache):
+  """Returns `(reads_file, writes_file)` for `op`."""
+  if op.type in _FILE_WRITE_OPS:
+    return (False, True)
+  if op.type in _FILE_READ_OPS:
+    return (True, False)
+  func_attrs = _CALL_OP_FUNC_ATTRS.get(op.type)
+  if not func_attrs:
+    return (False, False)
+  reads = False
+  writes = False
+  for attr_name, is_list in func_attrs:
+    try:
+      attr_val = op.get_attr(attr_name)
+    except ValueError:
+      continue
+    sub_fns = attr_val if is_list else ([attr_val] if attr_val else ())
+    for sub_fn in sub_fns:
+      fn_name = getattr(sub_fn, "name", sub_fn)
+      sub_reads, sub_writes = _func_file_access(
+          op.graph, fn_name, cache, set()
+      )
+      reads = reads or sub_reads
+      writes = writes or sub_writes
+  return (reads, writes)
+
 
 def op_is_stateful(op):
   # pylint: disable=protected-access
@@ -353,7 +458,9 @@ class AutomaticControlDependencies(object):
 
     outer_graph = getattr(self._graph, "outer_graph", None)
     if outer_graph is not None:
-      self._graph._add_control_dependencies = outer_graph._add_control_dependencies
+      self._graph._add_control_dependencies = (
+          outer_graph._add_control_dependencies
+      )
     else:
       self._graph._add_control_dependencies = False
     self._graph.experimental_acd_manager = None
@@ -363,6 +470,9 @@ class AutomaticControlDependencies(object):
     # map from resource tensor to the list of reads from it since the last
     # write or since the beginning of the function.
     reads_since_last_write_to_resource = collections.defaultdict(list)
+    last_file_write = None
+    file_reads_since_last_write = []
+    func_file_access_cache = {}
     # CollectiveManager manager_ids within a particular function call should not
     # be needed outside of that function call. So we keep them separate (though
     # the general idea of the maps is the same, in the future, we'll need to
@@ -492,6 +602,24 @@ class AutomaticControlDependencies(object):
         if None in last_write_to_resource:
           op._add_control_input(last_write_to_resource[None])
         last_write_to_resource[None] = op
+
+      if op._control_flow_context is None:
+        reads_file, writes_file = _op_file_access(op, func_file_access_cache)
+        if writes_file:
+          if last_file_write is not None:
+            op._add_control_input(last_file_write)
+          if file_reads_since_last_write:
+            op._add_control_inputs(file_reads_since_last_write)
+            file_reads_since_last_write = []
+          last_file_write = op
+        elif reads_file:
+          if last_file_write is not None:
+            op._add_control_input(last_file_write)
+          file_reads_since_last_write.append(op)
+          # Include consumed file reads in control_outputs so function inlining
+          # with OutputControlSource::kControlOutputs keeps W -> R -> W order.
+          if any(output.consumers() for output in op.outputs):
+            ops_which_must_run.add(op)
 
       # Ensure ordering of collective ops
       manager_ids = collective_manager_ids_from_op(op)
