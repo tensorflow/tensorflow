@@ -54,6 +54,20 @@ TEST(MklUtilTest, MklDnnTfShape) {
   EXPECT_NE(b_tf_shape_nchw, b_mkldnn_tf_shape);
 }
 
+TEST(MklUtilTest, FactoryKeyCreatorKeepsDimsOfDifferentRankApart) {
+  // A 5-D filter with no bias, as for a depthwise convolution.
+  FactoryKeyCreator depthwise_key;
+  depthwise_key.AddAsKey(memory::dims({1, 1, 1, 1, 1}));
+  depthwise_key.AddAsKey(memory::dims({}));
+
+  // A 4-D filter with a bias of one element, as for a regular convolution.
+  FactoryKeyCreator conv_key;
+  conv_key.AddAsKey(memory::dims({1, 1, 1, 1}));
+  conv_key.AddAsKey(memory::dims({1}));
+
+  EXPECT_NE(depthwise_key.GetKey(), conv_key.GetKey());
+}
+
 TEST(MklUtilTest, LRUCacheTest) {
   // The cached objects are of type int*
   size_t capacity = 100;
