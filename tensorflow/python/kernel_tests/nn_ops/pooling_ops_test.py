@@ -893,6 +893,41 @@ class PoolingTest(test.TestCase, parameterized.TestCase):
             )
         )
 
+  @test_util.run_in_graph_and_eager_modes
+  @test_util.disable_xla("XLA doesn't support explicit padding")
+  def testMaxPoolPaddedRowIndexBeyondInt32(self):
+    # The padded row index h + pad_top exceeds INT32_MAX for h >= 6. When it
+    # was computed in 32 bits it wrapped to a negative value, and those input
+    # rows were dropped from the max.
+    x = constant_op.constant(
+        np.arange(10, dtype=np.float32).reshape([1, 10, 1, 1])
+    )
+    with ops.device("/cpu:0"):
+      y = nn_ops.max_pool(
+          x,
+          ksize=[1, 2**31 - 1, 1, 1],
+          strides=[1, 2, 1, 1],
+          padding=[[0, 0], [2**31 - 6, 0], [0, 0], [0, 0]],
+      )
+      self.assertAllEqual(self.evaluate(y).flatten(), [4.0, 6.0, 8.0])
+
+  @test_util.run_in_graph_and_eager_modes
+  @test_util.disable_xla("Checks the error from the CPU MaxPoolingOp kernel")
+  def testDepthwiseMaxPoolEmptyInputDepthOutOfInt32Range(self):
+    # A depth of 2**31 used to be truncated to a negative int, which aborted
+    # the process when the output shape was built.
+    x = array_ops.zeros([0, 1, 1, 2**31], dtypes.float32)
+    with ops.device("/cpu:0"):
+      with self.assertRaisesRegex(
+          (errors_impl.InvalidArgumentError, ValueError),
+          "out of range for an int32",
+      ):
+        self.evaluate(
+            nn_ops.max_pool(
+                x, ksize=[1, 1, 1, 2], strides=[1, 1, 1, 2], padding="VALID"
+            )
+        )
+
   # Tests for DepthwiseMaxPooling on CPU only.
   @parameterized.parameters(
       GetTestConfigsDicts(

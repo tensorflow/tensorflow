@@ -16,6 +16,7 @@ limitations under the License.
 #ifndef TENSORFLOW_CORE_KERNELS_POOLING_OPS_COMMON_H_
 #define TENSORFLOW_CORE_KERNELS_POOLING_OPS_COMMON_H_
 
+#include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <type_traits>
@@ -228,7 +229,8 @@ class MaxPoolingOp : public OpKernel {
           EigenMatrixMap;
 
       ConstEigenMatrixMap in_mat(tensor_in.flat<T>().data(), params.depth,
-                                 params.tensor_in_cols * params.tensor_in_rows *
+                                 static_cast<int64_t>(params.tensor_in_cols) *
+                                     params.tensor_in_rows *
                                      params.tensor_in_batch);
       EigenMatrixMap out_mat(
           output->flat<T>().data(), params.depth,
@@ -249,49 +251,51 @@ class MaxPoolingOp : public OpKernel {
       //    and updates the corresponding column(s) in output_as_matrix with the
       //    max value.
       auto shard = [&params, &in_mat, &out_mat](int64_t start, int64_t limit) {
-        const int32_t in_rows = params.tensor_in_rows;
-        const int32_t in_cols = params.tensor_in_cols;
-        const int32_t pad_top = params.pad_top;
-        const int32_t pad_left = params.pad_left;
-        const int32_t window_rows = params.window_rows;
-        const int32_t window_cols = params.window_cols;
-        const int32_t row_stride = params.row_stride;
-        const int32_t col_stride = params.col_stride;
-        const int32_t out_height = params.out_height;
-        const int32_t out_width = params.out_width;
+        // Use 64-bit arithmetic for all index computations: products such as
+        // out_height * out_width can exceed the int32 range for large inputs.
+        const int64_t in_rows = params.tensor_in_rows;
+        const int64_t in_cols = params.tensor_in_cols;
+        const int64_t pad_top = params.pad_top;
+        const int64_t pad_left = params.pad_left;
+        const int64_t window_rows = params.window_rows;
+        const int64_t window_cols = params.window_cols;
+        const int64_t row_stride = params.row_stride;
+        const int64_t col_stride = params.col_stride;
+        const int64_t out_height = params.out_height;
+        const int64_t out_width = params.out_width;
 
         {
           // Initializes the output tensor with MIN<T>.
-          const int32_t output_image_size =
+          const int64_t output_image_size =
               out_height * out_width * params.depth;
           EigenMatrixMap out_shard(out_mat.data() + start * output_image_size,
                                    1, (limit - start) * output_image_size);
           out_shard.setConstant(Eigen::NumTraits<T>::lowest());
         }
 
-        for (int32_t b = start; b < limit; ++b) {
-          const int32_t out_offset_batch = b * out_height;
-          for (int32_t h = 0; h < in_rows; ++h) {
-            for (int32_t w = 0; w < in_cols; ++w) {
-              // (h_start, h_end) * (w_start, w_end) is the range that the input
-              // vector projects to.
-              const int32_t hpad = h + pad_top;
-              const int32_t wpad = w + pad_left;
-              const int32_t h_start =
-                  (hpad < window_rows) ? 0
-                                       : (hpad - window_rows) / row_stride + 1;
-              const int32_t h_end = std::min(hpad / row_stride + 1, out_height);
-              const int32_t w_start =
+        for (int64_t b = start; b < limit; ++b) {
+          const int64_t out_offset_batch = b * out_height;
+          for (int64_t h = 0; h < in_rows; ++h) {
+            // (h_start, h_end) * (w_start, w_end) is the range that the input
+            // vector projects to.
+            const int64_t hpad = h + pad_top;
+            const int64_t h_start = (hpad < window_rows)
+                                        ? 0
+                                        : (hpad - window_rows) / row_stride + 1;
+            const int64_t h_end = std::min(hpad / row_stride + 1, out_height);
+            for (int64_t w = 0; w < in_cols; ++w) {
+              const int64_t wpad = w + pad_left;
+              const int64_t w_start =
                   (wpad < window_cols) ? 0
                                        : (wpad - window_cols) / col_stride + 1;
-              const int32_t w_end = std::min(wpad / col_stride + 1, out_width);
+              const int64_t w_end = std::min(wpad / col_stride + 1, out_width);
               // compute elementwise max
-              const int32_t in_offset = (b * in_rows + h) * in_cols + w;
-              for (int32_t ph = h_start; ph < h_end; ++ph) {
-                const int32_t out_offset_base =
+              const int64_t in_offset = (b * in_rows + h) * in_cols + w;
+              for (int64_t ph = h_start; ph < h_end; ++ph) {
+                const int64_t out_offset_base =
                     (out_offset_batch + ph) * out_width;
-                for (int32_t pw = w_start; pw < w_end; ++pw) {
-                  const int32_t out_offset = out_offset_base + pw;
+                for (int64_t pw = w_start; pw < w_end; ++pw) {
+                  const int64_t out_offset = out_offset_base + pw;
                   out_mat.col(out_offset) =
                       out_mat.col(out_offset).cwiseMax(in_mat.col(in_offset));
                 }
@@ -303,8 +307,8 @@ class MaxPoolingOp : public OpKernel {
 
       // TODO(andydavis) Consider sharding across batch x rows x cols.
       // TODO(andydavis) Consider a higher resolution shard cost model.
-      const int64_t shard_cost =
-          params.tensor_in_rows * params.tensor_in_cols * params.depth;
+      const int64_t shard_cost = static_cast<int64_t>(params.tensor_in_rows) *
+                                 params.tensor_in_cols * params.depth;
       Shard(worker_threads.num_threads, worker_threads.workers,
             params.tensor_in_batch, shard_cost, shard);
     }
@@ -506,7 +510,8 @@ class MaxPoolingV2Op : public OpKernel {
           EigenMatrixMap;
 
       ConstEigenMatrixMap in_mat(tensor_in.flat<T>().data(), params.depth,
-                                 params.tensor_in_cols * params.tensor_in_rows *
+                                 static_cast<int64_t>(params.tensor_in_cols) *
+                                     params.tensor_in_rows *
                                      params.tensor_in_batch);
       EigenMatrixMap out_mat(
           output->flat<T>().data(), params.depth,
@@ -527,49 +532,51 @@ class MaxPoolingV2Op : public OpKernel {
       //    and updates the corresponding column(s) in output_as_matrix with the
       //    max value.
       auto shard = [&params, &in_mat, &out_mat](int64_t start, int64_t limit) {
-        const int32_t in_rows = params.tensor_in_rows;
-        const int32_t in_cols = params.tensor_in_cols;
-        const int32_t pad_top = params.pad_top;
-        const int32_t pad_left = params.pad_left;
-        const int32_t window_rows = params.window_rows;
-        const int32_t window_cols = params.window_cols;
-        const int32_t row_stride = params.row_stride;
-        const int32_t col_stride = params.col_stride;
-        const int32_t out_height = params.out_height;
-        const int32_t out_width = params.out_width;
+        // Use 64-bit arithmetic for all index computations: products such as
+        // out_height * out_width can exceed the int32 range for large inputs.
+        const int64_t in_rows = params.tensor_in_rows;
+        const int64_t in_cols = params.tensor_in_cols;
+        const int64_t pad_top = params.pad_top;
+        const int64_t pad_left = params.pad_left;
+        const int64_t window_rows = params.window_rows;
+        const int64_t window_cols = params.window_cols;
+        const int64_t row_stride = params.row_stride;
+        const int64_t col_stride = params.col_stride;
+        const int64_t out_height = params.out_height;
+        const int64_t out_width = params.out_width;
 
         {
           // Initializes the output tensor with MIN<T>.
-          const int32_t output_image_size =
+          const int64_t output_image_size =
               out_height * out_width * params.depth;
           EigenMatrixMap out_shard(out_mat.data() + start * output_image_size,
                                    1, (limit - start) * output_image_size);
           out_shard.setConstant(Eigen::NumTraits<T>::lowest());
         }
 
-        for (int32_t b = start; b < limit; ++b) {
-          const int32_t out_offset_batch = b * out_height;
-          for (int32_t h = 0; h < in_rows; ++h) {
-            for (int32_t w = 0; w < in_cols; ++w) {
-              // (h_start, h_end) * (w_start, w_end) is the range that the input
-              // vector projects to.
-              const int32_t hpad = h + pad_top;
-              const int32_t wpad = w + pad_left;
-              const int32_t h_start =
-                  (hpad < window_rows) ? 0
-                                       : (hpad - window_rows) / row_stride + 1;
-              const int32_t h_end = std::min(hpad / row_stride + 1, out_height);
-              const int32_t w_start =
+        for (int64_t b = start; b < limit; ++b) {
+          const int64_t out_offset_batch = b * out_height;
+          for (int64_t h = 0; h < in_rows; ++h) {
+            // (h_start, h_end) * (w_start, w_end) is the range that the input
+            // vector projects to.
+            const int64_t hpad = h + pad_top;
+            const int64_t h_start = (hpad < window_rows)
+                                        ? 0
+                                        : (hpad - window_rows) / row_stride + 1;
+            const int64_t h_end = std::min(hpad / row_stride + 1, out_height);
+            for (int64_t w = 0; w < in_cols; ++w) {
+              const int64_t wpad = w + pad_left;
+              const int64_t w_start =
                   (wpad < window_cols) ? 0
                                        : (wpad - window_cols) / col_stride + 1;
-              const int32_t w_end = std::min(wpad / col_stride + 1, out_width);
+              const int64_t w_end = std::min(wpad / col_stride + 1, out_width);
               // compute elementwise max
-              const int32_t in_offset = (b * in_rows + h) * in_cols + w;
-              for (int32_t ph = h_start; ph < h_end; ++ph) {
-                const int32_t out_offset_base =
+              const int64_t in_offset = (b * in_rows + h) * in_cols + w;
+              for (int64_t ph = h_start; ph < h_end; ++ph) {
+                const int64_t out_offset_base =
                     (out_offset_batch + ph) * out_width;
-                for (int32_t pw = w_start; pw < w_end; ++pw) {
-                  const int32_t out_offset = out_offset_base + pw;
+                for (int64_t pw = w_start; pw < w_end; ++pw) {
+                  const int64_t out_offset = out_offset_base + pw;
                   out_mat.col(out_offset) =
                       out_mat.col(out_offset).cwiseMax(in_mat.col(in_offset));
                 }
@@ -581,8 +588,8 @@ class MaxPoolingV2Op : public OpKernel {
 
       // TODO(andydavis) Consider sharding across batch x rows x cols.
       // TODO(andydavis) Consider a higher resolution shard cost model.
-      const int64_t shard_cost =
-          params.tensor_in_rows * params.tensor_in_cols * params.depth;
+      const int64_t shard_cost = static_cast<int64_t>(params.tensor_in_rows) *
+                                 params.tensor_in_cols * params.depth;
       Shard(worker_threads.num_threads, worker_threads.workers,
             params.tensor_in_batch, shard_cost, shard);
     }
@@ -611,15 +618,19 @@ void SpatialAvgPool(OpKernelContext* context, Tensor* output,
 
   auto shard = [&params, &in_flat, &out_flat](int64_t start, int64_t limit) {
     // Calculate indices for this shards chunk of work.
+    // Use 64-bit arithmetic for all index computations: products such as
+    // out_height * out_width can exceed the int32 range for large inputs.
     const int64_t input_image_size =
-        params.tensor_in_rows * params.tensor_in_cols * params.depth;
+        static_cast<int64_t>(params.tensor_in_rows) * params.tensor_in_cols *
+        params.depth;
     const int64_t output_image_size =
         params.out_width * params.out_height * params.depth;
     const int64_t shard_batch_size = limit - start;
 
-    ConstEigenMatrixMap in_mat(
-        in_flat.data() + start * input_image_size, params.depth,
-        params.tensor_in_cols * params.tensor_in_rows * shard_batch_size);
+    ConstEigenMatrixMap in_mat(in_flat.data() + start * input_image_size,
+                               params.depth,
+                               static_cast<int64_t>(params.tensor_in_cols) *
+                                   params.tensor_in_rows * shard_batch_size);
     EigenMatrixMap out_mat(
         out_flat.data() + start * output_image_size, params.depth,
         params.out_width * params.out_height * shard_batch_size);
@@ -640,31 +651,30 @@ void SpatialAvgPool(OpKernelContext* context, Tensor* output,
     // tensor_in_as_matrix,
     //    and updates the corresponding column(s) in output_as_matrix with the
     //    average value.
-    for (int b = 0; b < shard_batch_size; ++b) {
-      for (int h = 0; h < params.tensor_in_rows; ++h) {
-        for (int w = 0; w < params.tensor_in_cols; ++w) {
-          // (h_start, h_end) * (w_start, w_end) is the range that the input
-          // vector projects to.
-          const int hpad = h + params.pad_top;
-          const int wpad = w + params.pad_left;
-          const int h_start =
-              (hpad < params.window_rows)
-                  ? 0
-                  : (hpad - params.window_rows) / params.row_stride + 1;
-          const int h_end =
-              std::min<int>(hpad / params.row_stride + 1, params.out_height);
-          const int w_start =
+    for (int64_t b = 0; b < shard_batch_size; ++b) {
+      for (int64_t h = 0; h < params.tensor_in_rows; ++h) {
+        // (h_start, h_end) * (w_start, w_end) is the range that the input
+        // vector projects to.
+        const int64_t hpad = h + params.pad_top;
+        const int64_t h_start =
+            (hpad < params.window_rows)
+                ? 0
+                : (hpad - params.window_rows) / params.row_stride + 1;
+        const int64_t h_end =
+            std::min<int64_t>(hpad / params.row_stride + 1, params.out_height);
+        for (int64_t w = 0; w < params.tensor_in_cols; ++w) {
+          const int64_t wpad = w + params.pad_left;
+          const int64_t w_start =
               (wpad < params.window_cols)
                   ? 0
                   : (wpad - params.window_cols) / params.col_stride + 1;
-          const int w_end =
-              std::min<int>(wpad / params.col_stride + 1, params.out_width);
-          const int in_offset =
+          const int64_t w_end =
+              std::min<int64_t>(wpad / params.col_stride + 1, params.out_width);
+          const int64_t in_offset =
               (b * params.tensor_in_rows + h) * params.tensor_in_cols + w;
-          Eigen::DSizes<Eigen::DenseIndex, 2> in_indices(0, in_offset);
-          for (int ph = h_start; ph < h_end; ++ph) {
-            for (int pw = w_start; pw < w_end; ++pw) {
-              const int out_offset =
+          for (int64_t ph = h_start; ph < h_end; ++ph) {
+            for (int64_t pw = w_start; pw < w_end; ++pw) {
+              const int64_t out_offset =
                   (b * params.out_height + ph) * params.out_width + pw;
               out_mat.col(out_offset) += in_mat.col(in_offset);
               out_count(out_offset) += T(1);
@@ -678,8 +688,8 @@ void SpatialAvgPool(OpKernelContext* context, Tensor* output,
     out_mat.array().rowwise() /= out_count.transpose().array();
   };
 
-  const int64_t work_unit_size =
-      params.tensor_in_rows * params.tensor_in_cols * params.depth;
+  const int64_t work_unit_size = static_cast<int64_t>(params.tensor_in_rows) *
+                                 params.tensor_in_cols * params.depth;
   // NOTE: Constants in calculation below were estimated based on benchmarking.
   // Nanoseconds/work_unit for benchmarks ranged from 0.01 to 0.001, and
   // so the factor 0.01 (i.e. 1/100) with a max of 10000, was chosen to limit
