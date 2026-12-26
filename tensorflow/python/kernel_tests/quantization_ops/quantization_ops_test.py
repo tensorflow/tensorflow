@@ -620,6 +620,27 @@ class QuantizeAndDequantizeV3OpTest(test_util.TensorFlowTestCase):
           )
       )
 
+  @test_util.run_in_graph_and_eager_modes
+  def test_axis_below_minus_one_raises(self):
+    input_value = constant_op.constant(
+        [[1.0, 2.0], [3.0, 4.0]], dtype=dtypes.float32
+    )
+    for axis in (-2, -5):
+      with self.subTest(axis=axis), self.assertRaisesRegex(
+          (errors.InvalidArgumentError, ValueError), "at least -1"
+      ):
+        self.evaluate(
+            array_ops.quantize_and_dequantize_v3(
+                input_value,
+                input_min=0.0,
+                input_max=4.0,
+                num_bits=8,
+                signed_input=True,
+                range_given=False,
+                axis=axis,
+            )
+        )
+
 
 if __name__ == "__main__":
   googletest.main()
