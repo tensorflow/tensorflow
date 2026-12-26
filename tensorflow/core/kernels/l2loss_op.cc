@@ -17,6 +17,8 @@ limitations under the License.
 
 #define EIGEN_USE_THREADS
 
+#include <type_traits>
+
 #include "tensorflow/core/kernels/l2loss_op.h"
 
 #include "unsupported/Eigen/CXX11/Tensor"  // from @eigen_archive
@@ -43,8 +45,12 @@ class L2LossOp<CPUDevice, T> : public OpKernel {
     OP_REQUIRES_OK(context,
                    context->allocate_output(0, TensorShape({}), &output));
     const CPUDevice& d = context->eigen_device<CPUDevice>();
+    using Accum = std::conditional_t<
+        std::is_same_v<T, Eigen::half> || std::is_same_v<T, Eigen::bfloat16>,
+        float, T>;
     output->scalar<T>().device(d) =
-        (input.flat<T>().square() * static_cast<T>(0.5)).sum();
+        (input.flat<T>().template cast<Accum>().square() * Accum(0.5))
+            .sum().template cast<T>();
   }
 };
 

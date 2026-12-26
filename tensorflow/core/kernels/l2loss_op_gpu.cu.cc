@@ -15,6 +15,8 @@ limitations under the License.
 
 #if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
 
+#include <type_traits>
+
 #define EIGEN_USE_GPU
 
 #include "tensorflow/core/framework/register_types.h"
@@ -30,8 +32,17 @@ typedef Eigen::GpuDevice GPUDevice;
 // TODO(eriche): can add specialization for half2
 template <typename T>
 struct squareHalf {
-  __host__ __device__ T operator()(const T& x) const {
-    return static_cast<T>(0.5) * x * x;
+  using Accum = std::conditional_t<std::is_same_v<T, double>, double, float>;
+  __host__ __device__ Accum operator()(const T& x) const {
+    const Accum v = static_cast<Accum>(x);
+    return Accum(0.5) * v * v;
+  }
+};
+
+template <typename T, typename Accum>
+struct CastLoss {
+  __host__ __device__ T operator()(Accum x) const {
+    return static_cast<T>(x);
   }
 };
 
@@ -48,14 +59,18 @@ class L2LossOp<GPUDevice, T> : public OpKernel {
     Tensor* output = nullptr;
     OP_REQUIRES_OK(context,
                    context->allocate_output(0, TensorShape({}), &output));
-    typedef gpuprim::TransformInputIterator<T, squareHalf<T>, T*> inputIterType;
-    inputIterType input_itr((T*)input.flat<T>().data(), squareHalf<T>());
+    using Accum = typename squareHalf<T>::Accum;
+    using InputIter = gpuprim::TransformInputIterator<Accum, squareHalf<T>, T*>;
+    InputIter input_itr((T*)input.flat<T>().data(), squareHalf<T>());
+    using OutputIter = TransformOutputIterator<T, Accum, CastLoss<T, Accum>>;
+    OutputIter output_itr((T*)output->flat<T>().data(), CastLoss<T, Accum>());
     typedef const Eigen::array<TTypes<float>::Tensor::Index, 1>& ReductionAxes;
 
     Constants<GPUDevice> constants;
-    functor::ReduceImpl<T, gpuprim::Sum, T*, inputIterType, ReductionAxes>(
-        context, (T*)output->flat<T>().data(), input_itr, 1,
-        input.flat<T>().size(), 1, 1, 0, constants.kZero, gpuprim::Sum());
+    functor::ReduceImpl<Accum, gpuprim::Sum, OutputIter, InputIter,
+                        ReductionAxes>(
+        context, output_itr, input_itr, 1, input.flat<T>().size(), 1, 1, 0,
+        constants.kZero, gpuprim::Sum());
   }
 };
 
