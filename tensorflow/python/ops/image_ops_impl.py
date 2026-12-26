@@ -5827,6 +5827,9 @@ def non_max_suppression_padded_v2(boxes,
   batch_size = array_ops.shape(boxes)[0]
   if score_threshold != float('-inf'):
     with ops.name_scope('filter_by_score'):
+      # Inside this tf.function a Python float score_threshold is a float32
+      # tensor, while the scores can be float16, bfloat16 or float64.
+      score_threshold = math_ops.cast(score_threshold, scores.dtype)
       score_mask = math_ops.cast(scores > score_threshold, scores.dtype)
       scores *= score_mask
       box_mask = array_ops.expand_dims(
