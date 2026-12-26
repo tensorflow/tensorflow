@@ -883,6 +883,78 @@ class BinaryOpsTest(xla_test.XLATestCase):
     for dtype in self.float_types:
       self._testRemainder(dtype)
 
+  def testFloatRemainderZeroSignMatchesDivisor(self):
+    bfloat16 = dtypes.bfloat16.as_numpy_dtype
+
+    def assert_value_and_signbit(result, expected, rtol, atol):
+      del rtol, atol
+      if result.dtype == bfloat16:
+        result = result.astype(np.float32)
+        expected = expected.astype(np.float32)
+      self.assertAllEqual(result, expected)
+      self.assertAllEqual(np.signbit(result), np.signbit(expected))
+
+    def assert_all_nan(result, expected, rtol, atol):
+      del rtol, atol
+      if result.dtype == bfloat16:
+        result = result.astype(np.float32)
+      self.assertAllEqual(np.isnan(result), np.ones_like(expected, dtype=bool))
+
+    dividends = np.array(
+        [0.0, -0.0, 0.0, -0.0, 4.0, -4.0, 4.0, -4.0, 5.0, -5.0]
+    )
+    divisors = np.array([2.0, 2.0, -2.0, -2.0, -2.0, 2.0, 2.0, -2.0, -2.0, 2.0])
+    bcast_x = np.array([[0.0], [-0.0], [4.0], [-4.0]], dtype=np.float32)
+    bcast_y = np.array([[2.0, -2.0]], dtype=np.float32)
+    bcast_exp_f32 = np.mod(bcast_x, bcast_y)
+    nan_dividends = np.array([1.0, 1.0, np.nan, 0.0, np.inf])
+    nan_divisors = np.array([0.0, -0.0, -2.0, np.nan, 2.0])
+    expected_f32 = np.mod(
+        dividends.astype(np.float32), divisors.astype(np.float32)
+    )
+    for dtype in self.float_types & {
+        bfloat16,
+        np.float16,
+        np.float32,
+        np.float64,
+    }:
+      self._testBinary(
+          gen_math_ops.floor_mod,
+          dividends.astype(dtype),
+          divisors.astype(dtype),
+          expected=expected_f32.astype(dtype),
+          equality_test=assert_value_and_signbit,
+      )
+      self._testBinary(
+          gen_math_ops.floor_mod,
+          np.array(4.0, dtype=dtype),
+          np.array(-2.0, dtype=dtype),
+          expected=np.array(-0.0, dtype=dtype),
+          equality_test=assert_value_and_signbit,
+      )
+      empty = np.empty((0,), dtype=dtype)
+      self._testBinary(
+          gen_math_ops.floor_mod,
+          empty,
+          empty,
+          expected=empty,
+          equality_test=assert_value_and_signbit,
+      )
+      self._testBinary(
+          gen_math_ops.floor_mod,
+          bcast_x.astype(dtype),
+          bcast_y.astype(dtype),
+          expected=bcast_exp_f32.astype(dtype),
+          equality_test=assert_value_and_signbit,
+      )
+      self._testBinary(
+          gen_math_ops.floor_mod,
+          nan_dividends.astype(dtype),
+          nan_divisors.astype(dtype),
+          expected=np.full_like(nan_dividends, np.nan, dtype=dtype),
+          equality_test=assert_all_nan,
+      )
+
   def testLogicalOps(self):
     self._testBinary(
         math_ops.logical_and,
