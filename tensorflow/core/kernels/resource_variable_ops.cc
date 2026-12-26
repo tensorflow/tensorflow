@@ -1112,7 +1112,7 @@ absl::Status DoScatter(OpKernelContext* c, Tensor* params,
                        const Tensor& indices, const Tensor& updates,
                        Index num_indices) {
 #if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
-  if (std::is_same<Device, GPUDevice>::value &&
+  if (std::is_same_v<Device, GPUDevice> &&
       tensorflow::OpDeterminismRequired() && !DisableScatterOpDeterminism()) {
     return DoScatterOnCpu<T, Index, op>(c, params, indices, updates,
                                         num_indices);
@@ -1121,8 +1121,7 @@ absl::Status DoScatter(OpKernelContext* c, Tensor* params,
 
   // Run on the CPU for integer types, since the GPU implementation uses
   // atomics, which are not supported for all integer types.
-  if constexpr (std::is_same<Device, GPUDevice>::value &&
-                std::is_integral<T>::value) {
+  if constexpr (std::is_same_v<Device, GPUDevice> && std::is_integral_v<T>) {
     return DoScatterOnCpu<T, Index, op>(c, params, indices, updates,
                                         num_indices);
   } else {
