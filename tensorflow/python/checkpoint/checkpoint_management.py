@@ -496,6 +496,22 @@ def _delete_file_if_exists(filespec):
           "process/thread is also deleting/moving the same file", pathname)
 
 
+def _is_managed_checkpoint_path(directory, filename):
+  """Returns whether `filename` is a checkpoint prefix inside `directory`.
+
+  Paths recovered from the checkpoint state file are later passed to
+  glob-based deletion, so entries that escape `directory` or contain glob
+  metacharacters must not be treated as managed checkpoints.
+  """
+  if any(char in filename for char in "*?[{}"):
+    return False
+  directory = os.path.realpath(directory)
+  filename = os.path.realpath(filename)
+  if not directory.endswith(os.sep):
+    directory += os.sep
+  return filename.startswith(directory)
+
+
 def meta_graph_filename(checkpoint_filename, meta_graph_suffix="meta"):
   """Returns the meta graph filename.
 
@@ -677,6 +693,11 @@ class CheckpointManager(object):
       for filename, timestamp in zip(all_paths, all_timestamps):
         timestamp = min(timestamp, current_clock)
         if timestamp > self._last_preserved_timestamp:
+          if not _is_managed_checkpoint_path(directory, filename):
+            logging.warning(
+                "Ignoring checkpoint path outside the managed "
+                "directory: %s", filename)
+            continue
           self._maybe_delete[filename] = timestamp
 
   @property
