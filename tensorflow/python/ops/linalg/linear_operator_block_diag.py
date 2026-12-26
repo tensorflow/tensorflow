@@ -300,7 +300,7 @@ class LinearOperatorBlockDiag(linear_operator.LinearOperator):
         is_non_singular=self.is_non_singular,
         is_self_adjoint=self.is_self_adjoint,
         is_positive_definite=self.is_positive_definite,
-        is_square=True)
+        is_square=self.is_square)
 
   def _linop_cholesky(self) -> "LinearOperatorBlockDiag":
     # We take the cholesky of each block on the diagonal.
@@ -326,19 +326,30 @@ class LinearOperatorBlockDiag(linear_operator.LinearOperator):
       right_operator: linear_operator.LinearOperator,
     ) -> linear_operator.LinearOperator:
     if isinstance(right_operator, LinearOperatorBlockDiag):
+      is_square = property_hint_util.is_square(left_operator, right_operator)
+      is_non_singular = None
+      is_self_adjoint = None
+      is_positive_definite = None
+      if is_square:
+        is_non_singular = property_hint_util.combined_non_singular_hint(
+            left_operator, right_operator)
+      # is_square can be None, so the explicit check for False is needed.
+      elif is_square is False:  # pylint:disable=g-bool-id-comparison
+        is_non_singular = False
+        is_self_adjoint = False
+        is_positive_definite = False
       return LinearOperatorBlockDiag(
           operators=[
               o1.matmul(o2) for o1, o2 in zip(
                   left_operator.operators, right_operator.operators)],
-          is_non_singular=property_hint_util.combined_non_singular_hint(
-              left_operator, right_operator),
+          is_non_singular=is_non_singular,
           # In general, a product of self-adjoint positive-definite
           # block diagonal matrices is not self-adjoint.
-          is_self_adjoint=None,
+          is_self_adjoint=is_self_adjoint,
           # In general, a product of positive-definite block diagonal
           # matrices is not positive-definite.
-          is_positive_definite=None,
-          is_square=True)
+          is_positive_definite=is_positive_definite,
+          is_square=is_square)
     return super()._linop_matmul(left_operator, right_operator)
 
   def _linop_solve(
@@ -347,19 +358,30 @@ class LinearOperatorBlockDiag(linear_operator.LinearOperator):
       right_operator: linear_operator.LinearOperator,
   ) -> linear_operator.LinearOperator:
     if isinstance(right_operator, LinearOperatorBlockDiag):
+      is_square = property_hint_util.is_square(left_operator, right_operator)
+      is_non_singular = None
+      is_self_adjoint = None
+      is_positive_definite = None
+      if is_square:
+        is_non_singular = property_hint_util.combined_non_singular_hint(
+            left_operator, right_operator)
+      # is_square can be None, so the explicit check for False is needed.
+      elif is_square is False:  # pylint:disable=g-bool-id-comparison
+        is_non_singular = False
+        is_self_adjoint = False
+        is_positive_definite = False
       return LinearOperatorBlockDiag(
           operators=[
               o1.solve(o2) for o1, o2 in zip(
                   left_operator.operators, right_operator.operators)],
-          is_non_singular=property_hint_util.combined_non_singular_hint(
-              left_operator, right_operator),
+          is_non_singular=is_non_singular,
           # In general, a solve of self-adjoint positive-definite block diagonal
           # matrices is not self-=adjoint.
-          is_self_adjoint=None,
+          is_self_adjoint=is_self_adjoint,
           # In general, a solve of positive-definite block diagonal matrices is
           # not positive-definite.
-          is_positive_definite=None,
-          is_square=True)
+          is_positive_definite=is_positive_definite,
+          is_square=is_square)
     return super()._linop_solve(left_operator, right_operator)
 
   # TODO(b/188080761): Add a more efficient implementation of `cond` that
