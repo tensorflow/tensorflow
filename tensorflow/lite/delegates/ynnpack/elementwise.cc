@@ -95,6 +95,16 @@ TfLiteStatus IsUnaryOpSupported(const TfLiteRegistration* registration,
                        "Quantized Sqrt/Rsqrt is not supported");
   }
 
+  if (op == ynn_unary_cube_root) {
+    // Reject float64 and non-floating-point inputs: StableHLO cbrt operates on
+    // floating-point types, and YNNPACK may be built without FP64 support.
+    TF_LITE_ENSURE_MSG(context,
+                       input.type == kTfLiteFloat32 ||
+                           input.type == kTfLiteFloat16 ||
+                           input.type == kTfLiteBFloat16,
+                       "Only fp32, fp16, and bf16 Cbrt are supported");
+  }
+
   // Check for fused activation.
   TfLiteFusedActivation activation = GetFusedActivation(registration, node);
   TF_LITE_ENSURE(context, IsActivationSupported(activation, output.type));
