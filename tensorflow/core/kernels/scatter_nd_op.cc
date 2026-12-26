@@ -875,13 +875,6 @@ absl::Status PrepareAndValidateInputs(const TensorShape& params_shape,
           indices.shape().DebugString()));
     }
 
-    if (updates.dim_size(0) != indices.dim_size(0)) {
-      return absl::InvalidArgumentError(absl::StrCat(
-          "Dimensions [0,1) of indices[shape=", indices_shape.DebugString(),
-          "] = ", indices.dim_size(0),
-          " must match dimensions [0,1) of updates[",
-          "shape=", updates_shape.DebugString(), "] = ", updates.dim_size(0)));
-    }
     TF_RETURN_IF_ERROR(ValidateScatterNdUpdateShape(
         params_shape, indices.shape(), updates.shape()));
   }
