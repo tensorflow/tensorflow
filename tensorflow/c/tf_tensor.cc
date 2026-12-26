@@ -252,8 +252,8 @@ bool TensorInterface::CanMove() const {
   // it. In that case, we might as well not delete and reallocate, but a future
   // implementation might need to do so.
   TensorBuffer* buf = tensorflow::TensorCApi::Buffer(tensor_);
-  if (buf->RefCountIsOne() && buf->root_buffer()->RefCountIsOne() &&
-      buf->OwnsMemory()) {
+  if (buf != nullptr && buf->RefCountIsOne() &&
+      buf->root_buffer()->RefCountIsOne() && buf->OwnsMemory()) {
     return true;
   }
   return false;
@@ -276,11 +276,13 @@ int64_t TensorInterface::NumElements() const {
 }
 
 size_t TensorInterface::ByteSize() const {
-  return tensorflow::TensorCApi::Buffer(tensor_)->size();
+  TensorBuffer* buf = tensorflow::TensorCApi::Buffer(tensor_);
+  return buf != nullptr ? buf->size() : 0;
 }
 
 void* TensorInterface::Data() const {
-  return tensorflow::TensorCApi::Buffer(tensor_)->data();
+  TensorBuffer* buf = tensorflow::TensorCApi::Buffer(tensor_);
+  return buf != nullptr ? buf->data() : nullptr;
 }
 
 void TensorInterface::SetShape(const int64_t* dims, int num_dims) {
@@ -304,8 +306,19 @@ absl::Status TensorInterface::BitcastFrom(const TensorInterface& from,
 
 absl::Status TensorInterface::FromProto(const tensorflow::TensorProto& from) {
   bool success = tensor_.FromProto(from);
-  if (success) return absl::OkStatus();
-  return absl::InvalidArgumentError("Unparseable tensor proto");
+  if (!success) {
+    return absl::InvalidArgumentError("Unparseable tensor proto");
+  }
+  if (tensor_.NumElements() == 0 &&
+      tensorflow::TensorCApi::Buffer(tensor_) == nullptr) {
+    static char empty;
+    TF_ManagedBuffer* buf = new TF_ManagedBuffer(
+        &empty, 0, [](void*, size_t, void*) {}, nullptr,
+        /*owns_memory=*/false);
+    tensor_ = tensorflow::Tensor(tensor_.dtype(), tensor_.shape(), buf);
+    buf->Unref();
+  }
+  return absl::OkStatus();
 }
 
 }  // namespace tensorflow
