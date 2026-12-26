@@ -2096,7 +2096,76 @@ class ArrayMethodsTest(test.TestCase):
       ):
         np_array_ops.roll(a, shift, axis=invalid_axis)
 
-    # Graph-mode tracing of roll with concrete axes.
+    # Sequence of shifts with axis=None sums the shifts as NumPy does.
+    _test(a, (1, 2))
+    _test(a, [1, -2, 3])
+    _test(a, range(3))
+    _test(a, ())
+    _test(a, np.array([], dtype=np.int64))
+    _test(a, np.array([1, 2]))
+
+    # Broadcasting shift against axis and length-1 sequences.
+    _test(a, 1, axis=(0, 1))
+    _test(a, (1, 2), axis=0)
+    _test(a, (1,), axis=(0, 2))
+    _test(a, (1, 2), axis=(0,))
+    _test(a, 1, axis=())
+    _test(a, (), axis=0)
+    _test(a, (), axis=())
+
+    # Scalar shift types coerced to integers by NumPy.
+    _test(a, True)
+    _test(a, True, axis=0)
+    _test(a, 2.0)
+    _test(a, 2.5, axis=1)
+    _test(a, np.int64(2))
+    _test(a, np.float32(1.9), axis=-1)
+    _test(a, [1.9, -1.2], axis=(0, 2))
+
+    # Tensor shift variants in eager mode.
+    self.assertAllEqual(
+        np.roll(a, (1, 2)),
+        np_array_ops.roll(a, constant_op.constant([1, 2])),
+    )
+    self.assertAllEqual(
+        np.roll(a, True),
+        np_array_ops.roll(a, constant_op.constant(True)),
+    )
+    self.assertAllEqual(
+        np.roll(a, 2.5, axis=1),
+        np_array_ops.roll(a, constant_op.constant(2.5), axis=1),
+    )
+    self.assertAllEqual(
+        np.roll(a, 1, axis=(0, 2)),
+        np_array_ops.roll(a, constant_op.constant(1), axis=(0, 2)),
+    )
+    self.assertAllEqual(
+        np.roll(a, (1, 2), axis=0),
+        np_array_ops.roll(a, (constant_op.constant(1), 2), axis=0),
+    )
+
+    # Shape and type validation errors.
+    with self.assertRaisesRegex(ValueError, 'shape mismatch'):
+      np_array_ops.roll(a, (1, 2), axis=(0, 1, 2))
+    for bad_shift in (
+        [[1, 2]],
+        np.array([[1, 2]]),
+        constant_op.constant([[1, 2]]),
+    ):
+      with self.assertRaisesRegex(ValueError, 'scalars or 1D sequences'):
+        np_array_ops.roll(a, bad_shift)
+    for bad_axis in (
+        [[0, 1]],
+        np.array([[0, 1]]),
+        constant_op.constant([[0, 1]]),
+    ):
+      with self.assertRaisesRegex(ValueError, 'scalars or 1D sequences'):
+        np_array_ops.roll(a, 1, axis=bad_axis)
+    for float_axis in (1.0, (0, 1.0), constant_op.constant(1.0)):
+      with self.assertRaises(TypeError):
+        np_array_ops.roll(a, 1, axis=float_axis)
+
+    # Graph-mode tracing of roll with concrete and dynamic-rank shift tensors.
     @def_function.function
     def f(x, s, ax):
       return np_array_ops.roll(x, s, axis=ax)
@@ -2109,6 +2178,48 @@ class ArrayMethodsTest(test.TestCase):
         np.roll(a, 1, axis=0),
         f(a, constant_op.constant(1), constant_op.constant(0)),
     )
+    self.assertAllEqual(
+        np.roll(a, 1, axis=(0, 2)),
+        f(a, constant_op.constant(1), constant_op.constant([0, 2])),
+    )
+    self.assertAllEqual(
+        np.roll(a, (1, 2)),
+        f(a, constant_op.constant([1, 2]), None),
+    )
+
+    @def_function.function(
+        input_signature=[
+            tensor_spec.TensorSpec(None, dtypes.float64),
+            tensor_spec.TensorSpec(None, dtypes.int32),
+        ]
+    )
+    def f_dyn_none(x, s):
+      return np_array_ops.roll(x, s)
+
+    self.assertAllEqual(
+        np.roll(a, 2), f_dyn_none(a, constant_op.constant(2))
+    )
+    self.assertAllEqual(
+        np.roll(a, (1, 2)), f_dyn_none(a, constant_op.constant([1, 2]))
+    )
+
+    @def_function.function(
+        input_signature=[
+            tensor_spec.TensorSpec(None, dtypes.float64),
+            tensor_spec.TensorSpec(None, dtypes.int32),
+        ]
+    )
+    def f_dyn_axes(x, s):
+      return np_array_ops.roll(x, s, axis=(0, 2))
+
+    self.assertAllEqual(
+        np.roll(a, 1, axis=(0, 2)), f_dyn_axes(a, constant_op.constant(1))
+    )
+    self.assertAllEqual(
+        np.roll(a, (1, -1), axis=(0, 2)),
+        f_dyn_axes(a, constant_op.constant([1, -1])),
+    )
+
     with self.assertRaisesRegex(
         (errors_impl.InvalidArgumentError, ValueError), 'out of range'
     ):

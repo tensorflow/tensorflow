@@ -20,6 +20,7 @@ import enum
 import functools
 import math
 import numbers
+import operator
 
 import numpy as np
 
@@ -1947,17 +1948,194 @@ def fliplr(m):  # pylint: disable=missing-docstring
   return flip(m, 1)
 
 
+_ROLL_SHAPE_ERROR = "'shift' and 'axis' should be scalars or 1D sequences"
+
+
+def _roll_cast_int(tensor_val, allow_float):
+  """Validates and casts a Tensor roll argument to int32 or int64."""
+  if not (
+      tensor_val.dtype.is_integer
+      or tensor_val.dtype == dtypes.bool
+      or (allow_float and tensor_val.dtype.is_floating)
+  ):
+    arg_name = 'Shift' if allow_float else 'Axis'
+    allowed_types = 'integer, bool, or float' if allow_float else 'integer or bool'
+    raise TypeError(
+        f'{arg_name} tensor must have {allowed_types} dtype, got {tensor_val.dtype}.'
+    )
+  if tensor_val.dtype not in (dtypes.int32, dtypes.int64):
+    return math_ops.cast(tensor_val, dtypes.int64)
+  return tensor_val
+
+
+def _roll_to_tensor(val):
+  """Converts a normalized Python int or list of ints to an int Tensor."""
+  if isinstance(val, core_tf_types.Tensor):
+    return val
+  if isinstance(val, list):
+    if not val:
+      return constant_op.constant([], dtype=dtypes.int64)
+    if builtins.any(x < -(1 << 31) or x >= (1 << 31) for x in val):
+      return constant_op.constant(val, dtype=dtypes.int64)
+    return ops.convert_to_tensor(val)
+  if val < -(1 << 31) or val >= (1 << 31):
+    return constant_op.constant(val, dtype=dtypes.int64)
+  return ops.convert_to_tensor(val)
+
+
+def _normalize_roll_arg(arg, allow_float):
+  """Normalizes `shift` or `axis` into a Python value or int Tensor.
+
+  Returns:
+    A `(value, is_scalar)` tuple where `is_scalar` is `True` for 0-D scalars,
+    `False` for 1-D sequences, or `None` for dynamic-rank Tensors.
+  """
+  coerce = builtins.int if allow_float else operator.index
+  if isinstance(arg, core_tf_types.Tensor):
+    rank = arg.shape.rank
+    if rank is not None and rank > 1:
+      raise ValueError(_ROLL_SHAPE_ERROR)
+    arg = _roll_cast_int(arg, allow_float)
+    if rank == 0:
+      return arg, True
+    if rank == 1:
+      return arg, False
+    with ops.control_dependencies([
+        control_flow_assert.Assert(
+            math_ops.less_equal(array_ops.rank(arg), 1),
+            [_ROLL_SHAPE_ERROR],
+        )
+    ]):
+      return array_ops.identity(arg), None
+
+  if isinstance(arg, np.ndarray):
+    if arg.ndim > 1:
+      raise ValueError(_ROLL_SHAPE_ERROR)
+    if arg.ndim == 0:
+      return coerce(arg.item()), True
+    return [coerce(x) for x in arg.tolist()], False
+
+  if isinstance(arg, (tuple, list, range)):
+    items = []
+    has_tensor = False
+    for el in arg:
+      if isinstance(el, core_tf_types.Tensor):
+        el_rank = el.shape.rank
+        if el_rank is not None and el_rank > 0:
+          raise ValueError(_ROLL_SHAPE_ERROR)
+        el = _roll_cast_int(el, allow_float)
+        if el_rank is None:
+          with ops.control_dependencies([
+              control_flow_assert.Assert(
+                  math_ops.equal(array_ops.rank(el), 0),
+                  [_ROLL_SHAPE_ERROR],
+              )
+          ]):
+            el = array_ops.identity(el)
+        has_tensor = True
+        items.append(el)
+      elif isinstance(el, np.ndarray):
+        if el.ndim > 0:
+          raise ValueError(_ROLL_SHAPE_ERROR)
+        items.append(coerce(el.item()))
+      elif isinstance(el, (tuple, list, range)):
+        raise ValueError(_ROLL_SHAPE_ERROR)
+      else:
+        items.append(coerce(el))
+    if has_tensor:
+      stacked = array_ops_stack.stack(
+          [
+              math_ops.cast(x, dtypes.int64)
+              if isinstance(x, core_tf_types.Tensor)
+              else constant_op.constant(x, dtype=dtypes.int64)
+              for x in items
+          ]
+      )
+      return stacked, False
+    return items, False
+
+  return coerce(arg), True
+
+
+def _broadcast_roll_args(shift_val, shift_is_scalar, axis_val, axis_is_scalar):
+  """Broadcasts normalized `shift` and `axis` arguments against each other."""
+  if not isinstance(shift_val, core_tf_types.Tensor) and not isinstance(
+      axis_val, core_tf_types.Tensor
+  ):
+    if shift_is_scalar and axis_is_scalar:
+      return shift_val, axis_val
+    if shift_is_scalar:
+      shift_list = [shift_val] * len(axis_val)
+      axis_list = axis_val
+    elif axis_is_scalar:
+      shift_list = shift_val
+      axis_list = [axis_val] * len(shift_val)
+    else:
+      n, m = len(shift_val), len(axis_val)
+      if n == m:
+        shift_list, axis_list = shift_val, axis_val
+      elif n == 1:
+        shift_list, axis_list = shift_val * m, axis_val
+      elif m == 1:
+        shift_list, axis_list = shift_val, axis_val * n
+      else:
+        raise ValueError(
+            'shape mismatch: objects cannot be broadcast to a single shape. '
+            f'Mismatch is between arg 0 with shape ({n},) and arg 1 with '
+            f'shape ({m},).'
+        )
+    if not shift_list:
+      empty = constant_op.constant([], dtype=dtypes.int32)
+      return empty, empty
+    return shift_list, axis_list
+
+  s_t = _roll_to_tensor(shift_val)
+  ax_t = _roll_to_tensor(axis_val)
+  if s_t.shape.is_fully_defined() and s_t.shape == ax_t.shape:
+    return s_t, ax_t
+  if shift_is_scalar is False and axis_is_scalar is False:
+    n = s_t.shape[0]
+    m = ax_t.shape[0]
+    if n is not None and m is not None and n != m and n != 1 and m != 1:
+      raise ValueError(
+          'shape mismatch: objects cannot be broadcast to a single shape. '
+          f'Mismatch is between arg 0 with shape ({n},) and arg 1 with '
+          f'shape ({m},).'
+      )
+  target_shape = array_ops.broadcast_dynamic_shape(
+      array_ops.shape(s_t), array_ops.shape(ax_t)
+  )
+  return (
+      array_ops.broadcast_to(s_t, target_shape),
+      array_ops.broadcast_to(ax_t, target_shape),
+  )
+
+
 @tf_export.tf_export('experimental.numpy.roll', v1=[])
 @np_utils.np_doc('roll')
 def roll(a, shift, axis=None):  # pylint: disable=missing-docstring
   a = asarray(a)
+  shift_val, shift_is_scalar = _normalize_roll_arg(shift, allow_float=True)
 
   if axis is not None:
-    return manip_ops.roll(a, shift, axis)
+    axis_val, axis_is_scalar = _normalize_roll_arg(axis, allow_float=False)
+    shift_arg, axis_arg = _broadcast_roll_args(
+        shift_val, shift_is_scalar, axis_val, axis_is_scalar
+    )
+    return manip_ops.roll(a, shift_arg, axis_arg)
 
-  # If axis is None, the roll happens as a 1-d tensor.
+  # If axis is None, flatten, sum sequence shifts as NumPy does, and restore.
+  if isinstance(shift_val, core_tf_types.Tensor):
+    total_shift = (
+        shift_val if shift_is_scalar is True else math_ops.reduce_sum(shift_val)
+    )
+  elif shift_is_scalar:
+    total_shift = shift_val
+  else:
+    total_shift = builtins.sum(shift_val)
+
   original_shape = array_ops.shape(a)
-  a = manip_ops.roll(array_ops.reshape(a, [-1]), shift, 0)
+  a = manip_ops.roll(array_ops.reshape(a, [-1]), total_shift, 0)
   return array_ops.reshape(a, original_shape)
 
 
