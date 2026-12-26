@@ -31,6 +31,7 @@ py_binary(
     name = "preprocess_coco_minival",
     srcs = ["preprocess_coco_minival.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "//tensorflow/lite/tools/evaluation/proto:evaluation_stages_py",

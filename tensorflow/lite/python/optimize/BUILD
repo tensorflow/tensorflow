@@ -110,6 +110,7 @@ py_test(
     exec_properties = tflite_exec_properties(),
     strict_deps = True,
     tags = ["no_oss"],
+    type_checking = False,
     deps = [
         ":calibrator",
         "@absl_py//absl/testing:parameterized",

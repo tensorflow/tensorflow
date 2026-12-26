@@ -147,6 +147,7 @@ py_library(
         "//tensorflow/compiler/mlir/lite:tf_tfl_translate",
     ],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":zip_test_utils",
         "//tensorflow/lite/python:lite",
@@ -181,6 +182,7 @@ py_library(
     name = "generate_examples_lib",
     srcs = ["generate_examples_lib.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":op_tests",
         ":zip_test_utils",
@@ -216,6 +218,7 @@ py_binary(
     name = "generate_examples",
     srcs = ["generate_examples.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":generate_examples_lib",
         ":mlir_convert",
@@ -229,6 +232,7 @@ py_library(
     name = "generate_examples_report",
     srcs = ["generate_examples_report.py"],
     strict_deps = True,
+    type_checking = False,
 )
 
 cc_library(
