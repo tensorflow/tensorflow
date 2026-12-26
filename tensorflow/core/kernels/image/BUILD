@@ -398,6 +398,8 @@ tf_kernel_library(
     deps = IMAGE_DEPS + [
         "//tensorflow/core/kernels:fill_functor",
         "//tensorflow/core/util:determinism_for_kernels",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings",
     ],
 )
 
@@ -478,6 +480,8 @@ tf_cuda_cc_test(
     deps = [
         ":image",
         ":sampling_kernels",
+        "@com_google_absl//absl/strings",
+        "@eigen_archive//:eigen3",
     ] + IMAGE_TEST_DEPS,
 )
 
