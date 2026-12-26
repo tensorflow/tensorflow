@@ -145,6 +145,12 @@ class ClipOpsTest(test.TestCase):
     clipped, _ = clip_ops.clip_by_global_norm(values, float("-inf"))
     self.assertTrue(np.all(np.isnan(self.evaluate(clipped[0]))))
 
+  def testClipTensorByGlobalNormNegativeInfinity(self):
+    values = [constant_op.constant([1.0, 2.0, 3.0], dtype=dtypes.float32)]
+    clipped, _ = clip_ops.clip_by_global_norm(
+        values, constant_op.constant(float("-inf")))
+    self.assertTrue(np.all(np.isnan(self.evaluate(clipped[0]))))
+
   @test_util.run_deprecated_v1
   def testClipTensorByGlobalNormMultipleDtypes(self):
     (a, b), _ = self.evaluate(

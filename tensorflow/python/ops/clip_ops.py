@@ -385,7 +385,10 @@ def clip_by_global_norm(t_list, clip_norm, use_norm=None, name=None):
       scale = scale + (use_norm - use_norm)
     else:
       clip_norm = math_ops.cast(clip_norm, dtype=use_norm.dtype)
-      is_clip_norm_inf = math_ops.is_inf(clip_norm)
+      # Only +inf means no clipping. -inf gives NaN, as in the scalar path.
+      is_clip_norm_inf = math_ops.logical_and(
+          math_ops.is_inf(clip_norm), clip_norm > 0
+      )
       clip_norm_safe = array_ops.where(
           is_clip_norm_inf, array_ops.ones_like(clip_norm), clip_norm
       )
