@@ -1683,6 +1683,80 @@ class BinaryOpsTest(xla_test.XLATestCase):
               np.reshape(np.array([16, 18, 8], dtype=dtype), (3, 1)),
               (1, 2, 3, 1)))
 
+  def testCircularBoundaryPad(self):
+    pad = lambda t, paddings: array_ops.pad(t, paddings, "CIRCULAR")
+    for dtype in self.numeric_types:
+      self._testBinary(
+          pad,
+          np.array([[1, 2, 3], [4, 5, 6]], dtype=dtype),
+          np.array([[1, 1], [2, 2]], dtype=np.int32),
+          expected=np.array(
+              [
+                  [5, 6, 4, 5, 6, 4, 5],  #
+                  [2, 3, 1, 2, 3, 1, 2],  #
+                  [5, 6, 4, 5, 6, 4, 5],  #
+                  [2, 3, 1, 2, 3, 1, 2],  #
+              ],
+              dtype=dtype))
+      # Padding equal to the dimension size wraps around exactly once.
+      self._testBinary(
+          pad,
+          np.array([[1, 2, 3]], dtype=dtype),
+          np.array([[0, 0], [3, 3]], dtype=np.int32),
+          expected=np.array([[1, 2, 3, 1, 2, 3, 1, 2, 3]], dtype=dtype))
+      self._testBinary(
+          pad,
+          np.array([[1, 2, 3], [4, 5, 6]], dtype=dtype),
+          np.array([[0, 0], [0, 0]], dtype=np.int32),
+          expected=np.array([[1, 2, 3], [4, 5, 6]], dtype=dtype))
+
+  def testEdgeBoundaryPad(self):
+    pad = lambda t, paddings: array_ops.pad(t, paddings, "EDGE")
+    for dtype in self.numeric_types:
+      self._testBinary(
+          pad,
+          np.array([[1, 2, 3], [4, 5, 6]], dtype=dtype),
+          np.array([[1, 1], [2, 2]], dtype=np.int32),
+          expected=np.array(
+              [
+                  [1, 1, 1, 2, 3, 3, 3],  #
+                  [1, 1, 1, 2, 3, 3, 3],  #
+                  [4, 4, 4, 5, 6, 6, 6],  #
+                  [4, 4, 4, 5, 6, 6, 6],  #
+              ],
+              dtype=dtype))
+      # Edge padding may be larger than the dimension size.
+      self._testBinary(
+          pad,
+          np.array([[7, 8]], dtype=dtype),
+          np.array([[0, 0], [3, 4]], dtype=np.int32),
+          expected=np.array([[7, 7, 7, 7, 8, 8, 8, 8, 8]], dtype=dtype))
+
+  def testCircularBoundaryPadGrad(self):
+    pad_grad = lambda t, paddings: gen_array_ops.boundary_pad_grad(
+        t, paddings, "CIRCULAR")
+    for dtype in self.numeric_types:
+      # Columns: padded positions 0, 1 copy inputs 1, 2 and padded positions
+      # 5, 6 copy inputs 0, 1, so [0..6] folds to [2+5, 3+0+6, 4+1]. The three
+      # rows fold into one.
+      self._testBinary(
+          pad_grad,
+          np.broadcast_to(np.arange(0, 7, dtype=dtype), (3, 7)),
+          np.array([[1, 1], [2, 2]], dtype=np.int32),
+          expected=np.array([[21, 27, 15]], dtype=dtype))
+
+  def testEdgeBoundaryPadGrad(self):
+    pad_grad = lambda t, paddings: gen_array_ops.boundary_pad_grad(
+        t, paddings, "EDGE")
+    for dtype in self.numeric_types:
+      # Columns: [0..6] folds to [0+1+2, 3, 4+5+6]; the three rows fold into
+      # one.
+      self._testBinary(
+          pad_grad,
+          np.broadcast_to(np.arange(0, 7, dtype=dtype), (3, 7)),
+          np.array([[1, 1], [2, 2]], dtype=np.int32),
+          expected=np.array([[9, 9, 45]], dtype=dtype))
+
   def testReshape(self):
     for dtype in self.numeric_types:
       self._testBinary(
