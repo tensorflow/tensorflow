@@ -1033,6 +1033,120 @@ class ComputeSampledLogitsTest(test_lib.TestCase):
     self.assertAllClose(exp_sampled_softmax_loss,
                         self.evaluate(got_sampled_softmax_loss), 1e-1)
 
+  @test_util.run_in_graph_and_eager_modes
+  def testFloat32SampledValuesWithOtherFloatDtypes(self):
+    # Candidate samplers return float32 expected counts, so the logits must
+    # handle them when the weights and inputs use another float dtype.
+    np.random.seed(0)
+    num_classes = 5
+    batch_size = 3
+    labels = [0, 1, 2]
+    # The sampled classes include the labels, so there are accidental hits.
+    (weights, biases, hidden_acts, sampled_vals, exp_logits,
+     exp_labels) = self._GenerateTestData(
+         num_classes=num_classes,
+         dim=10,
+         batch_size=batch_size,
+         num_true=1,
+         labels=labels,
+         sampled=[1, 0, 2, 3],
+         subtract_log_q=True)
+
+    def _losses(dtype, sampled_values, loss_biases=biases):
+      return [
+          loss_fn(
+              weights=constant_op.constant(weights, dtype=dtype),
+              biases=constant_op.constant(loss_biases, dtype=dtype),
+              labels=constant_op.constant(labels, shape=(batch_size, 1)),
+              inputs=constant_op.constant(hidden_acts, dtype=dtype),
+              num_sampled=4,
+              num_classes=num_classes,
+              sampled_values=sampled_values,
+              remove_accidental_hits=True)
+          for loss_fn in (nn_impl.sampled_softmax_loss_v2, nn_impl.nce_loss_v2)
+      ]
+
+    exp_losses = self.evaluate(_losses(dtypes.float32, sampled_vals))
+    for dtype, tol in [(dtypes.float16, 1e-2), (dtypes.bfloat16, 1e-1),
+                       (dtypes.float64, 1e-5)]:
+      with self.subTest(dtype=dtype):
+        logits_tensor, labels_tensor = _compute_sampled_logits(
+            weights=constant_op.constant(weights, dtype=dtype),
+            biases=constant_op.constant(biases, dtype=dtype),
+            labels=constant_op.constant(
+                labels, dtype=dtypes.int64, shape=(batch_size, 1)),
+            inputs=constant_op.constant(hidden_acts, dtype=dtype),
+            num_sampled=4,
+            num_classes=num_classes,
+            num_true=1,
+            sampled_values=sampled_vals,
+            subtract_log_q=True,
+            remove_accidental_hits=False)
+        self.assertEqual(logits_tensor.dtype, dtype)
+        self.assertEqual(labels_tensor.dtype, dtype)
+        got_logits, got_labels = self.evaluate(
+            [math_ops.cast(logits_tensor, dtypes.float64),
+             math_ops.cast(labels_tensor, dtypes.float64)])
+        self.assertAllClose(exp_logits, got_logits, rtol=tol, atol=tol)
+        self.assertAllClose(exp_labels, got_labels, rtol=tol, atol=tol)
+
+        # With accidental hits removed, the losses stay finite and match
+        # float32.
+        losses = _losses(dtype, sampled_vals)
+        for loss, exp_loss in zip(losses, exp_losses):
+          self.assertEqual(loss.dtype, dtype)
+          self.assertAllClose(
+              exp_loss,
+              self.evaluate(math_ops.cast(loss, dtypes.float64)),
+              rtol=tol,
+              atol=tol)
+
+        # The input gradients stay finite and keep the dtype.
+        for loss_fn in (nn_impl.sampled_softmax_loss_v2, nn_impl.nce_loss_v2):
+          inputs_tensor = constant_op.constant(hidden_acts, dtype=dtype)
+          with backprop.GradientTape() as tape:
+            tape.watch(inputs_tensor)
+            loss = loss_fn(
+                weights=constant_op.constant(weights, dtype=dtype),
+                biases=constant_op.constant(biases, dtype=dtype),
+                labels=constant_op.constant(labels, shape=(batch_size, 1)),
+                inputs=inputs_tensor,
+                num_sampled=4,
+                num_classes=num_classes,
+                sampled_values=sampled_vals,
+                remove_accidental_hits=True)
+          grad = tape.gradient(loss, inputs_tensor)
+          self.assertIsNotNone(grad)
+          self.assertEqual(grad.dtype, dtype)
+          grad_val = self.evaluate(math_ops.cast(grad, dtypes.float64))
+          self.assertEqual(grad_val.shape, hidden_acts.shape)
+          self.assertTrue(np.all(np.isfinite(grad_val)))
+
+        # The default sampler also returns float32 expected counts.
+        for loss in _losses(dtype, None):
+          self.assertEqual(loss.dtype, dtype)
+          loss_val = self.evaluate(math_ops.cast(loss, dtypes.float64))
+          self.assertEqual(loss_val.shape, (batch_size,))
+          self.assertTrue(np.all(np.isfinite(loss_val)))
+
+    # Check float16 with logits that stay at or below -16 after subtracting
+    # log_q, and with float32 expected counts below the smallest float16
+    # subnormal (about 5.96e-8). Keep the cases separate so that -log(1e-8)
+    # does not lift the negative logits back above -16.
+    tiny_sampled_vals = (
+        sampled_vals[0],
+        np.full([batch_size, 1], fill_value=1e-8, dtype=np.float32),
+        np.full([4], fill_value=1e-8, dtype=np.float32),
+    )
+    for case_biases, case_sampled in [(biases - 30.0, sampled_vals),
+                                      (biases, tiny_sampled_vals)]:
+      for exp_loss, loss in zip(
+          self.evaluate(_losses(dtypes.float32, case_sampled, case_biases)),
+          _losses(dtypes.float16, case_sampled, case_biases)):
+        got_loss = self.evaluate(math_ops.cast(loss, dtypes.float64))
+        self.assertTrue(np.all(np.isfinite(got_loss)))
+        self.assertAllClose(exp_loss, got_loss, rtol=1e-2, atol=1e-2)
+
 
 class CReluTest(test_lib.TestCase):
 
