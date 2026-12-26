@@ -1925,6 +1925,16 @@ class ArrayMethodsTest(test.TestCase):
     ):
       np_array_ops.moveaxis(a, (0, 1), (2, -4))
 
+  def testMoveaxisAxisZero(self):
+    a = [[1, 2], [3, 4]]
+    for source, destination in [(0, 0), ((), ())]:
+      result = np_array_ops.moveaxis(a, source, destination)
+      self.assertIsInstance(result, np_arrays.ndarray)
+      self.assertAllEqual(np.moveaxis(a, source, destination), result)
+
+    with self.assertRaisesRegex(ValueError, 'out of bounds'):
+      np_array_ops.moveaxis(np.float32(1.0), 0, 0)
+
   def testFlip(self):
     np.random.seed(0)
     random_seed.set_seed(0)
