@@ -25,7 +25,6 @@ limitations under the License.
 #include <iterator>
 #include <limits>
 #include <memory>
-#include <numeric>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -2450,49 +2449,26 @@ TfLiteStatus Subgraph::UndoAllDelegates() {
   execution_plan_ = pre_delegation_execution_plan_;
   pre_delegation_execution_plan_.clear();
 
-  // Handling FP16 delegation (if applies).
+  // Restore the original node inputs.
   //
-  // First pass through execution plan to remember mapping of FP16
-  // dequantizations in the graph.
-  // This is required because delegates that support FP16 could remap supported
-  // nodes' inputs to point to their fp16 versions (if delegate supports fp16
-  // acceleration). This remapping is performed in FP16GraphPartitionHelper in
-  // delegates/utils. We need to undo this remapping to ensure CPU kernels work.
-  std::vector<int> fp16_to_fp32(tensors_size());
-  std::iota(fp16_to_fp32.begin(), fp16_to_fp32.end(), 0);
-  for (int execution_plan_index = 0;
-       execution_plan_index < execution_plan_.size(); ++execution_plan_index) {
-    int node_index = execution_plan_[execution_plan_index];
-    auto& node_and_reg = nodes_and_registration_[node_index];
-    const TfLiteNode& node = node_and_reg.first;
-    const TfLiteRegistration& reg = node_and_reg.second;
-    if (reg.builtin_code == kTfLiteBuiltinDequantize &&
-        node.inputs->size == 1 && node.outputs->size == 1) {
-      const int input_idx = node.inputs->data[0];
-      if (tensors_[input_idx].type == kTfLiteFloat16) {
-        fp16_to_fp32[input_idx] = node.outputs->data[0];
-      }
+  // Delegates that support FP16 could remap supported nodes' inputs to point to
+  // their fp16 versions (if delegate supports fp16 acceleration). This
+  // remapping is performed in FP16GraphPartitionHelper in delegates/utils. We
+  // need to undo this remapping to ensure CPU kernels work. The inputs are
+  // restored from the snapshot rather than inferred from the graph: a node may
+  // legitimately read an fp16 tensor that is also consumed by a DEQUANTIZE, and
+  // rewiring it to the DEQUANTIZE output would change its output type.
+  for (int node_index : execution_plan_) {
+    TfLiteNode& node = nodes_and_registration_[node_index].first;
+    const std::vector<int>& inputs = pre_delegation_node_inputs_[node_index];
+    if (node.inputs->size == static_cast<int>(inputs.size())) {
+      std::copy(inputs.begin(), inputs.end(), node.inputs->data);
+    } else {
+      TfLiteIntArrayFree(node.inputs);
+      node.inputs = ConvertVectorToTfLiteIntArray(inputs);
     }
   }
-  // Second pass through the execution plan to remap applicable nodes' fp16
-  // inputs to their original fp32 versions. Note that if a CPU kernel does
-  // support fp16, the model will not contain a DEQUANTIZE for its constant
-  // input.
-  for (int execution_plan_index = 0;
-       execution_plan_index < execution_plan_.size(); ++execution_plan_index) {
-    int node_index = execution_plan_[execution_plan_index];
-    auto& node_and_reg = nodes_and_registration_[node_index];
-    const TfLiteNode& node = node_and_reg.first;
-    const TfLiteRegistration& reg = node_and_reg.second;
-    if (reg.builtin_code == kTfLiteBuiltinDequantize) continue;
-    for (int i = 0; i < node.inputs->size; ++i) {
-      const int original_input_idx = node.inputs->data[i];
-      if (original_input_idx == kTfLiteOptionalTensor) continue;
-      if (tensors_[original_input_idx].type == kTfLiteFloat16) {
-        node.inputs->data[i] = fp16_to_fp32[original_input_idx];
-      }
-    }
-  }
+  pre_delegation_node_inputs_.clear();
 
   // Delegate nodes are appended to nodes_and_registration_. Therefore,
   // cleanup nodes_and_registration_ to only contain nodes from
@@ -2824,8 +2800,15 @@ TfLiteStatus Subgraph::ModifyGraphWithDelegateImpl(TfLiteDelegate* delegate) {
 
   if (delegates_applied_.empty()) {
     // This is the first delegate being applied, so remember original execution
-    // plan.
+    // plan and node inputs.
     pre_delegation_execution_plan_ = execution_plan_;
+    pre_delegation_node_inputs_.assign(nodes_and_registration_.size(), {});
+    for (int node_index : execution_plan_) {
+      const TfLiteIntArray* inputs =
+          nodes_and_registration_[node_index].first.inputs;
+      pre_delegation_node_inputs_[node_index].assign(
+          inputs->data, inputs->data + inputs->size);
+    }
   }
 
   // STEP 2: Delegate replaces applicable nodes with delegate kernels.

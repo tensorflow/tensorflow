@@ -1163,6 +1163,12 @@ class Subgraph {
   // applied. It is empty if no delegates were applied to this Subgraph.
   std::vector<int> pre_delegation_execution_plan_;
 
+  // The inputs of each node in pre_delegation_execution_plan_, indexed by node
+  // index, saved before any delegates were applied. Delegates may rewrite the
+  // inputs of the nodes they claim (see FP16GraphPartitionHelper), so
+  // UndoAllDelegates() restores them from here.
+  std::vector<std::vector<int>> pre_delegation_node_inputs_;
+
   // Contains a list of delegates applied by the user so far, in order.
   std::vector<TfLiteDelegate*> delegates_applied_;
 

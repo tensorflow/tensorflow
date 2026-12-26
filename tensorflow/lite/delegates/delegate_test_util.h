@@ -239,6 +239,36 @@ class TestFP16Delegation : public ::testing::TestWithParam<int> {
   Eigen::half float16_const_;
 };
 
+// Tests undoing an FP16 delegation when an fp16 constant is consumed both by a
+// DEQUANTIZE and directly by a node that supports fp16.
+// Model architecture:
+// 0->DEQ->2
+// |
+// 0, 1->GATHER->3
+// Outputs: 2, 3.
+// Tensor 0 is the fp16 constant [[1, 2], [3, 4]], tensor 1 is the int32
+// constant [1], so GATHER (axis 0) outputs the fp16 tensor [[3, 4]].
+//
+// The delegate accepts GATHER through FP16GraphPartitionHelper, and its kernel
+// fails to prepare so that the delegation is undone.
+class TestFP16SharedConstantDelegation : public ::testing::Test {
+ protected:
+  void SetUp() override;
+
+  void TearDown() override { interpreter_.reset(); }
+
+  // Returns a delegate that claims GATHER and whose kernel fails to prepare.
+  static TfLiteDelegate CreateFailingGatherDelegate();
+
+  void VerifyInvoke();
+
+  std::unique_ptr<impl::Interpreter> interpreter_;
+  // Outlives `interpreter_`, which may refer to it.
+  TfLiteDelegate delegate_ = TfLiteDelegateCreate();
+  Eigen::half float16_table_[4];
+  int32_t indices_[1];
+};
+
 }  // namespace test_utils
 }  // namespace delegates
 }  // namespace tflite
