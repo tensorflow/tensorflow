@@ -19,7 +19,9 @@ limitations under the License.
 #include <stdlib.h>
 
 #include <algorithm>
+#include <cstdarg>
 #include <cstdint>
+#include <cstdio>
 #include <limits>
 #include <string>
 #include <vector>
@@ -35,6 +37,7 @@ namespace tflite {
 namespace {
 
 using testing::ElementsAreArray;
+using testing::HasSubstr;
 
 TEST(ConvertVectorToTfLiteIntArray, TestWithVector) {
   std::vector<int> input = {1, 2};
@@ -62,6 +65,35 @@ TEST(UtilTest, IsFlexOp) {
   EXPECT_FALSE(IsFlexOp("OpFlex"));
   EXPECT_FALSE(IsFlexOp(nullptr));
   EXPECT_FALSE(IsFlexOp(""));
+}
+
+void RecordError(TfLiteContext* context, const char* format, ...) {
+  char buffer[1024];
+  va_list args;
+  va_start(args, format);
+  const int length = std::vsnprintf(buffer, sizeof(buffer), format, args);
+  va_end(args);
+  if (length >= 0) {
+    *static_cast<std::string*>(context->impl_) = buffer;
+  }
+}
+
+TEST(UtilTest, UnresolvedCustomOpInvokeReportsInstructions) {
+  std::string message;
+  TfLiteContext context{};
+  context.impl_ = &message;
+  context.ReportError = RecordError;
+  TfLiteNode node{};
+  const TfLiteRegistration registration =
+      CreateUnresolvedCustomOp("MyCustomOp");
+
+  ASSERT_NE(registration.invoke, nullptr);
+  EXPECT_EQ(registration.invoke(&context, &node), kTfLiteError);
+  EXPECT_THAT(message,
+              HasSubstr("Encountered an unresolved custom op. Did you miss "
+                        "a custom op or delegate? See instructions: "
+                        "https://developers.google.com/edge/litert/conversion/"
+                        "tensorflow/ops_custom"));
 }
 
 TEST(EqualArrayAndTfLiteIntArray, TestWithTFLiteArrayEmpty) {
