@@ -255,6 +255,23 @@ class CSRSparseMatrixTest(test.TestCase):
           )
       )
 
+  @test_util.run_in_graph_and_eager_modes
+  def testSparseTensorConversionOutOfOrderBatchFails(self):
+    with test_util.force_cpu():
+      values = constant_op.constant([1.0, 2.0], dtype=dtypes.float32)
+      dense_shape = constant_op.constant([3, 2, 2], dtype=dtypes.int64)
+      indices = constant_op.constant(
+          [[2, 0, 0], [0, 0, 0]], dtype=dtypes.int64
+      )
+      with self.assertRaisesRegex(
+          (ValueError, errors.InvalidArgumentError),
+          "Batch index 0 is out of order; batch indices must be non-decreasing",
+      ):
+        csr = sparse_csr_matrix_ops.CSRSparseMatrix(
+            sparse_tensor.SparseTensor(indices, values, dense_shape)
+        )
+        self.evaluate(csr.transpose().to_dense())
+
 
 class SparseMatrixMatmulTest(test.TestCase):
 
