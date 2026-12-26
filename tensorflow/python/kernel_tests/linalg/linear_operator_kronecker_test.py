@@ -194,6 +194,21 @@ class SquareLinearOperatorKroneckerTest(
     with self.assertRaisesRegex(ValueError, ">=1 operators"):
       kronecker.LinearOperatorKronecker([])
 
+  def test_determinant_with_zero_dimension_operator(self):
+    for zero_first in [True, False]:
+      operators = [
+          linalg_lib.LinearOperatorFullMatrix(
+              array_ops.zeros([0, 0], dtype=dtypes.float32)),
+          linalg_lib.LinearOperatorFullMatrix(
+              2. * linalg_lib.eye(2, dtype=dtypes.float32)),
+      ]
+      if not zero_first:
+        operators = operators[::-1]
+      operator = kronecker.LinearOperatorKronecker(operators)
+      self.assertAllEqual([0, 0], self.evaluate(operator.shape_tensor()))
+      self.assertAllClose(1., self.evaluate(operator.determinant()))
+      self.assertAllClose(0., self.evaluate(operator.log_abs_determinant()))
+
   def test_kronecker_adjoint_type(self):
     matrix = [[1., 0.], [0., 1.]]
     operator = kronecker.LinearOperatorKronecker(
