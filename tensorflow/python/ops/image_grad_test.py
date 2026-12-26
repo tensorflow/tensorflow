@@ -24,6 +24,8 @@ ScaleAndTranslateOpTest = test_base.ScaleAndTranslateOpTestBase
 CropAndResizeOpTest = test_base.CropAndResizeOpTestBase
 RGBToHSVOpTest = test_base.RGBToHSVOpTestBase
 AdjustContrastOpTest = test_base.AdjustContrastOpTestBase
+AdjustHueOpTest = test_base.AdjustHueOpTestBase
+AdjustSaturationOpTest = test_base.AdjustSaturationOpTestBase
 ImageProjectiveTransformOpTest = test_base.ImageProjectiveTransformOpTestBase
 
 if __name__ == "__main__":

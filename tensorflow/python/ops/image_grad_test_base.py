@@ -31,6 +31,7 @@ from tensorflow.python.ops import gen_image_ops
 from tensorflow.python.ops import gradient_checker_v2
 from tensorflow.python.ops import image_ops
 from tensorflow.python.ops import math_ops
+from tensorflow.python.ops import numerics
 from tensorflow.python.platform import test
 
 
@@ -1218,6 +1219,801 @@ class AdjustContrastOpTestBase(test.TestCase):
       )
     max_error = gradient_checker_v2.max_error(analytical, numerical)
     self.assertLess(max_error, 1e-4)
+
+
+def _sample_interior_rgb_for_hue(
+    shape: tuple[int, ...], delta: float, seed: int
+) -> np.ndarray:
+  """Returns RGB pixels away from both input and shifted hue sector edges."""
+  rng = np.random.default_rng(seed)
+  num_pixels = int(np.prod(shape[:-1]))
+  pixels = []
+  while len(pixels) < num_pixels:
+    px = rng.uniform(0.05, 0.95, size=(3,)).astype(np.float32)
+    ordered = np.sort(px)
+    if ordered[1] - ordered[0] < 0.08 or ordered[2] - ordered[1] < 0.08:
+      continue
+    r, g, b = float(px[0]), float(px[1]), float(px[2])
+    v_max = float(ordered[2])
+    chroma = v_max - float(ordered[0])
+    if r == v_max:
+      h_in = (g - b) / chroma
+    elif g == v_max:
+      h_in = 2.0 + (b - r) / chroma
+    else:
+      h_in = 4.0 + (r - g) / chroma
+    h_out = (h_in + 6.0 * delta) % 6.0
+    frac = h_out - np.floor(h_out)
+    if 0.08 < frac < 0.92:
+      pixels.append(px)
+  return np.asarray(pixels, dtype=np.float32).reshape(shape)
+
+
+class AdjustHueOpTestBase(test.TestCase, parameterized.TestCase):
+  """Tests the registered gradient of tf.image.adjust_hue."""
+
+  @parameterized.parameters(
+      (-0.73, (2, 3, 3), 1),
+      (-0.25, (1, 2, 3, 3), 2),
+      (0.0, (2, 2, 3), 3),
+      (0.17, (2, 3, 3), 4),
+      (0.42, (1, 2, 3, 3), 5),
+      (0.85, (2, 2, 3), 6),
+  )
+  @test_util.run_in_graph_and_eager_modes
+  def testGradMatchesFiniteDifferences(
+      self, delta: float, shape: tuple[int, ...], seed: int
+  ) -> None:
+    x = constant_op.constant(_sample_interior_rgb_for_hue(shape, delta, seed))
+    delta_t = constant_op.constant(delta, dtype=dtypes.float32)
+
+    def f(images, d):
+      return image_ops.adjust_hue(images, d)
+
+    with self.cached_session():
+      analytical, numerical = gradient_checker_v2.compute_gradient(
+          f, [x, delta_t], delta=1e-3
+      )
+      self.assertLess(
+          gradient_checker_v2.max_error(analytical, numerical), 1e-3
+      )
+
+  @test_util.run_in_graph_and_eager_modes
+  def testGradAllSixChannelOrderings(self) -> None:
+    # One pixel in each strict ordering of (R, G, B).
+    x = constant_op.constant(
+        [[
+            [0.85, 0.50, 0.15],
+            [0.50, 0.85, 0.15],
+            [0.15, 0.85, 0.50],
+            [0.15, 0.50, 0.85],
+            [0.50, 0.15, 0.85],
+            [0.85, 0.15, 0.50],
+        ]],
+        dtype=dtypes.float32,
+    )
+    delta_t = constant_op.constant(0.27, dtype=dtypes.float32)
+
+    def f(images, d):
+      return image_ops.adjust_hue(images, d)
+
+    with self.cached_session():
+      analytical, numerical = gradient_checker_v2.compute_gradient(
+          f, [x, delta_t], delta=1e-3
+      )
+      self.assertLess(
+          gradient_checker_v2.max_error(analytical, numerical), 1e-3
+      )
+
+  @test_util.run_in_graph_and_eager_modes
+  def testGradZeroDeltaIsIdentity(self) -> None:
+    x = constant_op.constant(
+        [[[0.8, 0.5, 0.2], [0.2, 0.7, 0.4]]], dtype=dtypes.float32
+    )
+    grad_out = constant_op.constant(
+        [[[1.5, -2.0, 0.5], [0.25, 3.0, -1.25]]], dtype=dtypes.float32
+    )
+    with self.cached_session():
+      with backprop.GradientTape() as tape:
+        tape.watch(x)
+        y = image_ops.adjust_hue(x, 0.0)
+        loss = math_ops.reduce_sum(y * grad_out)
+      gx = self.evaluate(tape.gradient(loss, x))
+      self.assertAllClose(gx, self.evaluate(grad_out), atol=1e-6)
+
+  @parameterized.parameters(
+      (0.0, 0),
+      (1.0, 0),
+      (-1.0, 0),
+      (1.0 / 3.0, -1),
+      (-1.0 / 3.0, 1),
+  )
+  @test_util.run_in_graph_and_eager_modes
+  def testGradCyclicShiftsAreExact(self, delta: float, shift: int) -> None:
+    x = constant_op.constant(
+        [[
+            [0.8, 0.5, 0.2],
+            [0.2, 0.7, 0.4],
+            [0.8, 0.8, 0.2],
+            [0.2, 0.8, 0.2],
+            [0.2, 0.8, 0.8],
+            [0.8, 0.2, 0.8],
+            [0.8, 0.2, 0.2],
+            [0.2, 0.2, 0.8],
+            [0.5, 0.5, 0.5],
+            [0.8, 0.1, 0.10000001],
+            [0.8, 0.1, 0.10000007],
+            [0.1, 0.8, 0.79999995],
+        ]],
+        dtype=dtypes.float32,
+    )
+    grad_np = np.tile(np.array([1.0, 2.0, 3.0], dtype=np.float32), (1, 12, 1))
+    grad_out = constant_op.constant(grad_np)
+    with self.cached_session():
+      with backprop.GradientTape() as tape:
+        tape.watch(x)
+        loss = math_ops.reduce_sum(image_ops.adjust_hue(x, delta) * grad_out)
+      gx = self.evaluate(tape.gradient(loss, x))
+      self.assertAllClose(gx, np.roll(grad_np, shift, axis=-1), atol=1e-6)
+
+  @test_util.run_in_graph_and_eager_modes
+  def testGradNearBoundaryDeltaGrad(self) -> None:
+    x = constant_op.constant([[[0.8, 0.1, 0.10000007]]], dtype=dtypes.float32)
+    delta_t = constant_op.constant(0.0, dtype=dtypes.float32)
+    grad_out = constant_op.constant([[[1.0, 2.0, 3.0]]], dtype=dtypes.float32)
+    with self.cached_session():
+      with backprop.GradientTape() as tape:
+        tape.watch([x, delta_t])
+        loss = math_ops.reduce_sum(image_ops.adjust_hue(x, delta_t) * grad_out)
+      gx, gd = self.evaluate(tape.gradient(loss, [x, delta_t]))
+      self.assertAllClose(gx, [[[1.0, 2.0, 3.0]]], atol=1e-6)
+      self.assertAllClose(gd, -12.6, atol=1e-5)
+
+      x_small = constant_op.constant(
+          [[[1.0, 2.0**-27, 0.0]]], dtype=dtypes.float32
+      )
+      delta_cross = constant_op.constant(-(2.0**-28), dtype=dtypes.float32)
+      with backprop.GradientTape() as tape:
+        tape.watch([x_small, delta_cross])
+        loss = math_ops.reduce_sum(
+            image_ops.adjust_hue(x_small, delta_cross) * grad_out
+        )
+      gx_cross, gd_cross = self.evaluate(
+          tape.gradient(loss, [x_small, delta_cross])
+      )
+      self.assertAllClose(gx_cross, [[[1.0, -3.0, 8.0]]], atol=1e-6)
+      self.assertAllClose(gd_cross, -18.0, atol=1e-5)
+
+      delta_stay = constant_op.constant(-(2.0**-30), dtype=dtypes.float32)
+      with backprop.GradientTape() as tape:
+        tape.watch([x_small, delta_stay])
+        loss = math_ops.reduce_sum(
+            image_ops.adjust_hue(x_small, delta_stay) * grad_out
+        )
+      gx_stay, gd_stay = self.evaluate(
+          tape.gradient(loss, [x_small, delta_stay])
+      )
+      self.assertAllClose(gx_stay, [[[1.0, 2.0, 3.0]]], atol=1e-6)
+      self.assertAllClose(gd_stay, 12.0, atol=1e-5)
+
+      grad_stay_res = constant_op.constant(
+          [[[0.0, 2.0**28, 0.0]]], dtype=dtypes.float32
+      )
+      with backprop.GradientTape() as tape:
+        tape.watch(x_small)
+        loss = math_ops.reduce_sum(
+            image_ops.adjust_hue(x_small, delta_stay) * grad_stay_res
+        )
+      gx_stay_res = self.evaluate(tape.gradient(loss, x_small))
+      self.assertAllClose(gx_stay_res, [[[-1.5, 2.0**28, 1.5]]], atol=1e-6)
+
+      grad_cross_res = constant_op.constant(
+          [[[0.0, 0.0, 2.0**26]]], dtype=dtypes.float32
+      )
+      with backprop.GradientTape() as tape:
+        tape.watch(x_small)
+        loss = math_ops.reduce_sum(
+            image_ops.adjust_hue(x_small, delta_cross) * grad_cross_res
+        )
+      gx_cross_res = self.evaluate(tape.gradient(loss, x_small))
+      self.assertAllClose(
+          gx_cross_res, [[[1.5, -(2.0**26), 2.0**27]]], atol=1e-6
+      )
+
+  @test_util.run_in_graph_and_eager_modes
+  def testGradBoundariesAreFinite(self) -> None:
+    x = constant_op.constant(
+        [[
+            [0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
+            [0.5, 0.5, 0.5],
+            [0.8, 0.8, 0.2],
+            [0.8, 0.2, 0.8],
+            [0.2, 0.8, 0.8],
+            [0.8, 0.2, 0.2],
+            [0.2, 0.8, 0.2],
+            [0.2, 0.2, 0.8],
+            [0.5 + 1e-6, 0.5, 0.5 - 1e-6],
+        ]],
+        dtype=dtypes.float32,
+    )
+    for delta in (-1.0, -1e-6, 0.0, 1.0 / 6.0, 0.5, 1.0):
+      delta_t = constant_op.constant(delta, dtype=dtypes.float32)
+      with self.cached_session():
+        with backprop.GradientTape() as tape:
+          tape.watch([x, delta_t])
+          loss = math_ops.reduce_sum(image_ops.adjust_hue(x, delta_t))
+        gx, gd = self.evaluate(tape.gradient(loss, [x, delta_t]))
+        self.assertTrue(np.all(np.isfinite(gx)))
+        self.assertTrue(np.isfinite(gd))
+
+  @test_util.run_in_graph_and_eager_modes
+  def testGradGrayAndEmptyHaveZeroDeltaGrad(self) -> None:
+    gray = constant_op.constant(
+        [[[0.0, 0.0, 0.0], [0.4, 0.4, 0.4]]], dtype=dtypes.float32
+    )
+    delta_t = constant_op.constant(0.3, dtype=dtypes.float32)
+    with self.cached_session():
+      with backprop.GradientTape() as tape:
+        tape.watch(delta_t)
+        loss = math_ops.reduce_sum(image_ops.adjust_hue(gray, delta_t))
+      self.assertAllClose(self.evaluate(tape.gradient(loss, delta_t)), 0.0)
+
+      empty = array_ops.zeros([0, 2, 2, 3], dtype=dtypes.float32)
+      with backprop.GradientTape() as tape:
+        tape.watch([empty, delta_t])
+        loss = math_ops.reduce_sum(image_ops.adjust_hue(empty, delta_t))
+      gx, gd = self.evaluate(tape.gradient(loss, [empty, delta_t]))
+      self.assertEqual(gx.shape, (0, 2, 2, 3))
+      self.assertEqual(gd.shape, ())
+      self.assertAllClose(gd, 0.0)
+
+  @test_util.run_deprecated_v1
+  def testGradLargeChromaDeltaHasFiniteIntermediates(self) -> None:
+    x = constant_op.constant(
+        [[[2.0**126, 2.0**125, 0.0]]], dtype=dtypes.float32
+    )
+    delta_t = constant_op.constant(0.0, dtype=dtypes.float32)
+    grad_mid = constant_op.constant([[[0.0, 0.125, 0.0]]], dtype=dtypes.float32)
+    grad_zero_mid = constant_op.constant(
+        [[[0.5, 0.0, 0.0]]], dtype=dtypes.float32
+    )
+    with self.cached_session():
+      with backprop.GradientTape() as tape1:
+        tape1.watch([x, delta_t])
+        loss1 = math_ops.reduce_sum(image_ops.adjust_hue(x, delta_t) * grad_mid)
+      gx1, gd1 = tape1.gradient(loss1, [x, delta_t])
+
+      with backprop.GradientTape() as tape2:
+        tape2.watch([x, delta_t])
+        loss2 = math_ops.reduce_sum(
+            image_ops.adjust_hue(x, delta_t) * grad_zero_mid
+        )
+      gx2, gd2 = tape2.gradient(loss2, [x, delta_t])
+
+      check_op = numerics.add_check_numerics_ops()
+      gx1_v, gd1_v, gx2_v, gd2_v, _ = self.evaluate(
+          [gx1, gd1, gx2, gd2, check_op]
+      )
+      self.assertAllClose(gx1_v, [[[0.0, 0.125, 0.0]]], atol=1e-6)
+      self.assertAllClose(gd1_v, 0.75 * (2.0**126), rtol=1e-6, atol=1e-6)
+      self.assertAllClose(gx2_v, [[[0.5, 0.0, 0.0]]], atol=1e-6)
+      self.assertAllClose(gd2_v, 0.0, atol=1e-6)
+
+  @test_util.run_deprecated_v1
+  def testGradLargeUpstreamHasFiniteIntermediates(self) -> None:
+    delta_t = constant_op.constant(0.25, dtype=dtypes.float32)
+    x_beta = constant_op.constant(
+        [[[1.0, 0.953125, 0.9375]]], dtype=dtypes.float32
+    )
+    grad_beta = constant_op.constant(
+        [[[2.5e38, 0.0, -2.5e38]]], dtype=dtypes.float32
+    )
+    x_alpha = constant_op.constant(
+        [[[0.984375, 1.0, 0.9375]]], dtype=dtypes.float32
+    )
+    grad_alpha = constant_op.constant(
+        [[[0.0, -2.5e38, 2.5e38]]], dtype=dtypes.float32
+    )
+    with self.cached_session():
+      with backprop.GradientTape() as tape1:
+        tape1.watch([x_beta, delta_t])
+        loss1 = math_ops.reduce_sum(
+            image_ops.adjust_hue(x_beta, delta_t) * grad_beta
+        )
+      gx1, gd1 = tape1.gradient(loss1, [x_beta, delta_t])
+
+      with backprop.GradientTape() as tape2:
+        tape2.watch([x_alpha, delta_t])
+        loss2 = math_ops.reduce_sum(
+            image_ops.adjust_hue(x_alpha, delta_t) * grad_alpha
+        )
+      gx2, gd2 = tape2.gradient(loss2, [x_alpha, delta_t])
+
+      check_op = numerics.add_check_numerics_ops()
+      gx1_v, gd1_v, gx2_v, gd2_v, _ = self.evaluate(
+          [gx1, gd1, gx2, gd2, check_op]
+      )
+      self.assertAllClose(
+          gx1_v, [[[1.25e38, -2.5e38, 1.25e38]]], rtol=1e-6, atol=1e-6
+      )
+      self.assertAllClose(gd1_v, -9.375e37, rtol=1e-6, atol=1e-6)
+      self.assertAllClose(
+          gx2_v, [[[-2.5e38, 1.25e38, 1.25e38]]], rtol=1e-6, atol=1e-6
+      )
+      self.assertAllClose(gd2_v, 9.375e37, rtol=1e-6, atol=1e-6)
+
+  @test_util.run_v2_only
+  def testGradInFunctionAndJitCompile(self) -> None:
+    x = constant_op.constant(_sample_interior_rgb_for_hue((2, 2, 3), 0.27, 7))
+    delta_t = constant_op.constant(0.27, dtype=dtypes.float32)
+
+    @def_function.function
+    def traced(images, d):
+      with backprop.GradientTape() as tape:
+        tape.watch([images, d])
+        loss = math_ops.reduce_sum(image_ops.adjust_hue(images, d))
+      return tape.gradient(loss, [images, d])
+
+    @def_function.function(jit_compile=True)
+    def compiled(images, d):
+      with backprop.GradientTape() as tape:
+        tape.watch([images, d])
+        loss = math_ops.reduce_sum(image_ops.adjust_hue(images, d))
+      return tape.gradient(loss, [images, d])
+
+    gx_t, gd_t = traced(x, delta_t)
+    gx_c, gd_c = compiled(x, delta_t)
+    self.assertAllClose(gx_t, gx_c, atol=1e-5)
+    self.assertAllClose(gd_t, gd_c, atol=1e-5)
+
+  @test_util.run_in_graph_and_eager_modes
+  def testGradFloat16OnGpu(self) -> None:
+    if not config.list_physical_devices('GPU'):
+      self.skipTest('Requires a GPU: float16 kernels are GPU-only.')
+    x_np = np.array([[[0.8, 0.5, 0.2], [0.2, 0.7, 0.4]]], dtype=np.float16)
+    x = constant_op.constant(x_np)
+    x_f32 = constant_op.constant(x_np.astype(np.float32))
+    delta_t = constant_op.constant(0.25, dtype=dtypes.float32)
+    with self.cached_session(use_gpu=True):
+      with backprop.GradientTape() as tape:
+        tape.watch([x, delta_t])
+        loss = math_ops.reduce_sum(image_ops.adjust_hue(x, delta_t))
+      gx, gd = tape.gradient(loss, [x, delta_t])
+      with backprop.GradientTape() as ref_tape:
+        ref_tape.watch([x_f32, delta_t])
+        ref_loss = math_ops.reduce_sum(image_ops.adjust_hue(x_f32, delta_t))
+      gx_ref, gd_ref = ref_tape.gradient(ref_loss, [x_f32, delta_t])
+      self.assertEqual(gx.dtype, dtypes.float16)
+      self.assertEqual(gd.dtype, dtypes.float32)
+      gx_val, gd_val, gx_ref_val, gd_ref_val = self.evaluate(
+          [gx, gd, gx_ref, gd_ref]
+      )
+      self.assertAllClose(
+          gx_val.astype(np.float32), gx_ref_val, rtol=1e-2, atol=1e-2
+      )
+      self.assertAllClose(gd_val, gd_ref_val, rtol=1e-2, atol=1e-2)
+
+  @test_util.run_in_graph_and_eager_modes
+  def testGradWithIndexedSlicesUpstream(self) -> None:
+    x = constant_op.constant(
+        [[[0.75, 0.5, 0.25]], [[0.75, 0.5, 0.25]]], dtype=dtypes.float32
+    )
+    delta_t = constant_op.constant(0.0, dtype=dtypes.float32)
+    with self.cached_session():
+      with backprop.GradientTape() as tape:
+        tape.watch([x, delta_t])
+        y = image_ops.adjust_hue(x, delta_t)
+        loss = math_ops.reduce_sum(array_ops.gather(y, [1, 1]))
+      gx, gd = self.evaluate(tape.gradient(loss, [x, delta_t]))
+      self.assertAllClose(gx, [[[0.0, 0.0, 0.0]], [[2.0, 2.0, 2.0]]])
+      self.assertAllClose(gd, 6.0)
+
+
+class AdjustSaturationOpTestBase(test.TestCase, parameterized.TestCase):
+  """Tests the registered gradient of tf.image.adjust_saturation."""
+
+  @parameterized.parameters(
+      (-0.5, (2, 2, 3)),
+      (0.5, (2, 2, 3)),
+      (1.4, (1, 2, 2, 3)),
+      (3.0, (2, 2, 3)),
+  )
+  @test_util.run_in_graph_and_eager_modes
+  def testGradMatchesFiniteDifferences(
+      self, scale: float, shape: tuple[int, ...]
+  ) -> None:
+    # Distinct channels with s in {0.5, 0.75, 0.375, 0.6} to stay away from
+    # both channel ties and the scale * s == 1 clamp boundary.
+    base = np.array(
+        [
+            [0.80, 0.60, 0.40],
+            [0.20, 0.80, 0.50],
+            [0.50, 0.65, 0.80],
+            [0.75, 0.30, 0.55],
+        ],
+        dtype=np.float32,
+    ).reshape(shape)
+    x = constant_op.constant(base)
+    scale_t = constant_op.constant(scale, dtype=dtypes.float32)
+
+    def f(images, s):
+      return gen_image_ops.adjust_saturation(images, s)
+
+    with self.cached_session():
+      analytical, numerical = gradient_checker_v2.compute_gradient(
+          f, [x, scale_t], delta=1e-3
+      )
+      self.assertLess(
+          gradient_checker_v2.max_error(analytical, numerical), 1e-3
+      )
+
+  @test_util.run_in_graph_and_eager_modes
+  def testGradUnitScaleAndGrayValues(self) -> None:
+    x = constant_op.constant(
+        [[[0.8, 0.6, 0.4], [0.5, 0.5, 0.5], [1.0, 1.0, 1.0], [1.0, 0.5, 0.0]]],
+        dtype=dtypes.float32,
+    )
+    grad_out = constant_op.constant(
+        [[
+            [1.5, -2.0, 0.5],
+            [0.0, 1.0, 0.0],
+            [2.0, -1.0, 0.5],
+            [1.0, 2.0, 3.0],
+        ]],
+        dtype=dtypes.float32,
+    )
+    with self.cached_session():
+      with backprop.GradientTape() as tape:
+        tape.watch(x)
+        loss = math_ops.reduce_sum(
+            image_ops.adjust_saturation(x, 1.0) * grad_out
+        )
+      gx = self.evaluate(tape.gradient(loss, x))
+      self.assertAllClose(gx, self.evaluate(grad_out), atol=1e-6)
+
+      gray = constant_op.constant([[[0.5, 0.5, 0.5]]], dtype=dtypes.float32)
+      scale_t = constant_op.constant(0.5, dtype=dtypes.float32)
+      g_green = constant_op.constant([[[0.0, 1.0, 0.0]]], dtype=dtypes.float32)
+      with backprop.GradientTape() as tape:
+        tape.watch([gray, scale_t])
+        loss = math_ops.reduce_sum(
+            image_ops.adjust_saturation(gray, scale_t) * g_green
+        )
+      gx_gray, gs_gray = self.evaluate(tape.gradient(loss, [gray, scale_t]))
+      self.assertAllClose(gx_gray, [[[0.5, 0.5, 0.0]]], atol=1e-6)
+      self.assertAllClose(gs_gray, 0.0, atol=1e-6)
+
+  @test_util.run_in_graph_and_eager_modes
+  def testGradBoundariesAndClampEndsAreFinite(self) -> None:
+    x = constant_op.constant(
+        [[
+            [0.0, 0.0, 0.0],
+            [1.0, 1.0, 1.0],
+            [0.5, 0.5, 0.5],
+            [1.0, 0.0, 0.0],
+            [1.0, 0.5, 0.0],
+            [0.8, 0.6, 0.4],
+            [0.8, 0.8, 0.2],
+            [-0.2, -0.5, -0.8],
+        ]],
+        dtype=dtypes.float32,
+    )
+    for scale in (-1.0, 0.0, 1.0, 2.0, 5.0):
+      scale_t = constant_op.constant(scale, dtype=dtypes.float32)
+      with self.cached_session():
+        with backprop.GradientTape() as tape:
+          tape.watch([x, scale_t])
+          loss = math_ops.reduce_sum(
+              gen_image_ops.adjust_saturation(x, scale_t)
+          )
+        gx, gs = self.evaluate(tape.gradient(loss, [x, scale_t]))
+        self.assertTrue(np.all(np.isfinite(gx)))
+        self.assertTrue(np.isfinite(gs))
+
+  @test_util.run_deprecated_v1
+  def testGradLargeClampedScaleHasFiniteIntermediates(self) -> None:
+    x = constant_op.constant(
+        [[[1.0, 0.75, 0.5], [4.0, 3.0, 2.0]]], dtype=dtypes.float32
+    )
+    scale_t = constant_op.constant(2e38, dtype=dtypes.float32)
+    with self.cached_session():
+      with backprop.GradientTape() as tape:
+        tape.watch([x, scale_t])
+        loss = math_ops.reduce_sum(image_ops.adjust_saturation(x, scale_t))
+      gx, gs = tape.gradient(loss, [x, scale_t])
+      check_op = numerics.add_check_numerics_ops()
+      gx_val, gs_val, _ = self.evaluate([gx, gs, check_op])
+      self.assertAllClose(
+          gx_val, [[[0.5, 2.0, -1.0], [0.5, 2.0, -1.0]]], atol=1e-6
+      )
+      self.assertAllClose(gs_val, 0.0, atol=1e-6)
+
+  @test_util.run_deprecated_v1
+  def testGradLargeUpstreamHasFiniteIntermediates(self) -> None:
+    scale_t = constant_op.constant(1.0, dtype=dtypes.float32)
+    scale_half = constant_op.constant(0.5, dtype=dtypes.float32)
+    scale_live = constant_op.constant(0.875, dtype=dtypes.float32)
+    x_in_range = constant_op.constant(
+        [[[1.0, 0.75, 0.5]]], dtype=dtypes.float32
+    )
+    x_boundary = constant_op.constant([[[1.0, 0.0, 0.0]]], dtype=dtypes.float32)
+    x_unnorm = constant_op.constant([[[2.0, 0.5, 0.0]]], dtype=dtypes.float32)
+    x_cancel = constant_op.constant(
+        [[[0.5, 0.375, 0.25]]], dtype=dtypes.float32
+    )
+    x_unnorm_live = constant_op.constant(
+        [[[4.0, 1.0, 0.0]]], dtype=dtypes.float32
+    )
+    grad_pair = constant_op.constant(
+        [[[0.0, 2e38, 2e38]]], dtype=dtypes.float32
+    )
+    grad_mid = constant_op.constant([[[0.0, 2e38, 0.0]]], dtype=dtypes.float32)
+    grad_cancel = constant_op.constant(
+        [[[3e38, 2e38, -2e38]]], dtype=dtypes.float32
+    )
+    grad_unnorm_live = constant_op.constant(
+        [[[0.0, 1.5e38, -1.0e38]]], dtype=dtypes.float32
+    )
+    with self.cached_session():
+      with backprop.GradientTape() as tape1:
+        tape1.watch([x_in_range, scale_t])
+        loss1 = math_ops.reduce_sum(
+            image_ops.adjust_saturation(x_in_range, scale_t) * grad_pair
+        )
+      gx1, gs1 = tape1.gradient(loss1, [x_in_range, scale_t])
+
+      with backprop.GradientTape() as tape2:
+        tape2.watch([x_boundary, scale_t])
+        loss2 = math_ops.reduce_sum(
+            image_ops.adjust_saturation(x_boundary, scale_t) * grad_pair
+        )
+      gx2, gs2 = tape2.gradient(loss2, [x_boundary, scale_t])
+
+      with backprop.GradientTape() as tape3:
+        tape3.watch([x_unnorm, scale_t])
+        loss3 = math_ops.reduce_sum(
+            image_ops.adjust_saturation(x_unnorm, scale_t) * grad_mid
+        )
+      gx3, gs3 = tape3.gradient(loss3, [x_unnorm, scale_t])
+
+      with backprop.GradientTape() as tape4:
+        tape4.watch([x_cancel, scale_half])
+        loss4 = math_ops.reduce_sum(
+            image_ops.adjust_saturation(x_cancel, scale_half) * grad_cancel
+        )
+      gx4, gs4 = tape4.gradient(loss4, [x_cancel, scale_half])
+
+      with backprop.GradientTape() as tape5:
+        tape5.watch([x_unnorm_live, scale_live])
+        loss5 = math_ops.reduce_sum(
+            image_ops.adjust_saturation(x_unnorm_live, scale_live)
+            * grad_unnorm_live
+        )
+      gx5, gs5 = tape5.gradient(loss5, [x_unnorm_live, scale_live])
+
+      check_op = numerics.add_check_numerics_ops()
+      (
+          gx1_v,
+          gs1_v,
+          gx2_v,
+          gs2_v,
+          gx3_v,
+          gs3_v,
+          gx4_v,
+          gs4_v,
+          gx5_v,
+          gs5_v,
+          _,
+      ) = self.evaluate(
+          [gx1, gs1, gx2, gs2, gx3, gs3, gx4, gs4, gx5, gs5, check_op]
+      )
+      self.assertAllClose(gx1_v, [[[0.0, 2e38, 2e38]]], rtol=1e-6, atol=1e-6)
+      self.assertAllClose(gs1_v, -1.5e38, rtol=1e-6, atol=1e-6)
+      self.assertAllClose(gx2_v, [[[0.0, 2e38, 2e38]]], rtol=1e-6, atol=1e-6)
+      self.assertAllClose(gs2_v, 0.0, atol=1e-6)
+      self.assertAllClose(gx3_v, [[[0.0, 2e38, 0.0]]], rtol=1e-6, atol=1e-6)
+      self.assertAllClose(gs3_v, 0.0, atol=1e-6)
+      self.assertAllClose(gx4_v, [[[3e38, 1e38, -1e38]]], rtol=1e-6, atol=1e-6)
+      self.assertAllClose(gs4_v, 2.5e37, rtol=1e-6, atol=1e-6)
+      self.assertAllClose(
+          gx5_v, [[[6.25e36, 1.3125e38, -8.75e37]]], rtol=1e-6, atol=1e-6
+      )
+      self.assertAllClose(gs5_v, -5.0e37, rtol=1e-6, atol=1e-6)
+
+  @test_util.run_in_graph_and_eager_modes
+  def testGradScaleSafeUnnormalizedAvoidsFactoring(self) -> None:
+    scale_t = constant_op.constant(0.5, dtype=dtypes.float32)
+    x_tiny = constant_op.constant(
+        [[[2.0**123, 2.0**123 - 2.0**99, 0.0]]], dtype=dtypes.float32
+    )
+    grad_tiny = constant_op.constant(
+        [[[0.0, 2.0**-126, 0.0]]], dtype=dtypes.float32
+    )
+    x_exact = constant_op.constant([[[13.0, 6.0, 0.0]]], dtype=dtypes.float32)
+    grad_exact = constant_op.constant(
+        [[[0.0, 13.0 * (2.0**24), -7.0 * (2.0**24)]]],
+        dtype=dtypes.float32,
+    )
+    with self.cached_session():
+      with backprop.GradientTape() as tape1:
+        tape1.watch(scale_t)
+        loss1 = math_ops.reduce_sum(
+            image_ops.adjust_saturation(x_tiny, scale_t) * grad_tiny
+        )
+      gs_tiny = tape1.gradient(loss1, scale_t)
+
+      with backprop.GradientTape() as tape2:
+        tape2.watch(scale_t)
+        loss2 = math_ops.reduce_sum(
+            image_ops.adjust_saturation(x_exact, scale_t) * grad_exact
+        )
+      gs_exact = tape2.gradient(loss2, scale_t)
+
+      gs_tiny_v, gs_exact_v = self.evaluate([gs_tiny, gs_exact])
+      self.assertAllClose(gs_tiny_v, -(2.0**-27), rtol=1e-6, atol=0.0)
+      self.assertAllClose(gs_exact_v, 0.0, rtol=0.0, atol=0.0)
+
+  @test_util.run_in_graph_and_eager_modes
+  def testGradHighClampNearMaxMidChannel(self) -> None:
+    x = constant_op.constant(
+        [[[1.0, 1.0 - 2.0**-24, 3.0 * 2.0**-25]]], dtype=dtypes.float32
+    )
+    scale_t = constant_op.constant(2.0, dtype=dtypes.float32)
+    grad_out = constant_op.constant(
+        [[[0.0, 2.0**24, 0.0]]], dtype=dtypes.float32
+    )
+    with self.cached_session():
+      with backprop.GradientTape() as tape:
+        tape.watch(x)
+        loss = math_ops.reduce_sum(
+            image_ops.adjust_saturation(x, scale_t) * grad_out
+        )
+      gx = self.evaluate(tape.gradient(loss, x))
+      self.assertAllClose(gx[..., 2], [[-1.0]], atol=1e-6)
+
+  @test_util.run_in_graph_and_eager_modes
+  def testGradClampEndsHaveZeroScaleGrad(self) -> None:
+    # s = 0.5; scale = 0.0 hits the lower clamp and scale = 2.0 hits the upper.
+    x = constant_op.constant([[[0.8, 0.6, 0.4]]], dtype=dtypes.float32)
+    for scale in (0.0, 2.0):
+      scale_t = constant_op.constant(scale, dtype=dtypes.float32)
+      with self.cached_session():
+        with backprop.GradientTape() as tape:
+          tape.watch(scale_t)
+          loss = math_ops.reduce_sum(image_ops.adjust_saturation(x, scale_t))
+        self.assertAllClose(self.evaluate(tape.gradient(loss, scale_t)), 0.0)
+
+    empty = array_ops.zeros([0, 2, 2, 3], dtype=dtypes.float32)
+    scale_t = constant_op.constant(0.7, dtype=dtypes.float32)
+    with self.cached_session():
+      with backprop.GradientTape() as tape:
+        tape.watch([empty, scale_t])
+        loss = math_ops.reduce_sum(image_ops.adjust_saturation(empty, scale_t))
+      gx, gs = self.evaluate(tape.gradient(loss, [empty, scale_t]))
+      self.assertEqual(gx.shape, (0, 2, 2, 3))
+      self.assertEqual(gs.shape, ())
+      self.assertAllClose(gs, 0.0)
+
+  @test_util.run_v2_only
+  def testGradInFunctionAndJitCompile(self) -> None:
+    x = constant_op.constant(
+        [[[0.8, 0.6, 0.4], [0.2, 0.8, 0.5]]], dtype=dtypes.float32
+    )
+    scale_t = constant_op.constant(1.4, dtype=dtypes.float32)
+
+    @def_function.function
+    def traced(images, s):
+      with backprop.GradientTape() as tape:
+        tape.watch([images, s])
+        loss = math_ops.reduce_sum(image_ops.adjust_saturation(images, s))
+      return tape.gradient(loss, [images, s])
+
+    @def_function.function(jit_compile=True)
+    def compiled(images, s):
+      with backprop.GradientTape() as tape:
+        tape.watch([images, s])
+        loss = math_ops.reduce_sum(image_ops.adjust_saturation(images, s))
+      return tape.gradient(loss, [images, s])
+
+    gx_t, gs_t = traced(x, scale_t)
+    gx_c, gs_c = compiled(x, scale_t)
+    self.assertAllClose(gx_t, gx_c, atol=1e-5)
+    self.assertAllClose(gs_t, gs_c, atol=1e-5)
+
+  @test_util.run_in_graph_and_eager_modes
+  def testGradFloat16OnGpu(self) -> None:
+    if not config.list_physical_devices('GPU'):
+      self.skipTest('Requires a GPU: float16 kernels are GPU-only.')
+    x_np = np.array([[[0.8, 0.6, 0.4], [0.2, 0.8, 0.5]]], dtype=np.float16)
+    x = constant_op.constant(x_np)
+    x_f32 = constant_op.constant(x_np.astype(np.float32))
+    scale_t = constant_op.constant(1.4, dtype=dtypes.float32)
+    with self.cached_session(use_gpu=True):
+      with backprop.GradientTape() as tape:
+        tape.watch([x, scale_t])
+        loss = math_ops.reduce_sum(image_ops.adjust_saturation(x, scale_t))
+      gx, gs = tape.gradient(loss, [x, scale_t])
+      with backprop.GradientTape() as ref_tape:
+        ref_tape.watch([x_f32, scale_t])
+        ref_loss = math_ops.reduce_sum(
+            image_ops.adjust_saturation(x_f32, scale_t)
+        )
+      gx_ref, gs_ref = ref_tape.gradient(ref_loss, [x_f32, scale_t])
+      self.assertEqual(gx.dtype, dtypes.float16)
+      self.assertEqual(gs.dtype, dtypes.float32)
+      gx_val, gs_val, gx_ref_val, gs_ref_val = self.evaluate(
+          [gx, gs, gx_ref, gs_ref]
+      )
+      self.assertAllClose(
+          gx_val.astype(np.float32), gx_ref_val, rtol=1e-2, atol=1e-2
+      )
+      self.assertAllClose(gs_val, gs_ref_val, rtol=1e-2, atol=1e-2)
+
+  @test_util.run_in_graph_and_eager_modes
+  def testGradWithIndexedSlicesUpstream(self) -> None:
+    x = constant_op.constant(
+        [[[0.75, 0.5, 0.25]], [[0.75, 0.5, 0.25]]], dtype=dtypes.float32
+    )
+    scale_t = constant_op.constant(1.0, dtype=dtypes.float32)
+    with self.cached_session():
+      with backprop.GradientTape() as tape:
+        tape.watch([x, scale_t])
+        y = image_ops.adjust_saturation(x, scale_t)
+        loss = math_ops.reduce_sum(array_ops.gather(y, [1, 1]))
+      gx, gs = self.evaluate(tape.gradient(loss, [x, scale_t]))
+      self.assertAllClose(gx, [[[0.0, 0.0, 0.0]], [[2.0, 2.0, 2.0]]])
+      self.assertAllClose(gs, -1.5)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='zero_min_gap',
+          pixel=(1.0, 1.0, 0.5),
+          scale=3.0,
+          expected_max=-2.0e38,
+          expected_min=0.0,
+      ),
+      dict(
+          testcase_name='finite_min_gap',
+          pixel=(1.0, 0.75, 0.5),
+          scale=3.0,
+          expected_max=-1.0e38,
+          expected_min=-2.0e38,
+      ),
+      dict(
+          testcase_name='zero_u_mid',
+          pixel=(1.0, 0.75, 0.75),
+          scale=5.0,
+          expected_max=0.0,
+          expected_min=None,
+      ),
+  )
+  @test_util.run_in_graph_and_eager_modes
+  def testGradHighClampOverflowPreservesSiblingChannels(
+      self,
+      pixel: tuple[float, float, float],
+      scale: float,
+      expected_max: float,
+      expected_min: float | None,
+  ) -> None:
+    x = constant_op.constant([[pixel]], dtype=dtypes.float32)
+    scale_t = constant_op.constant(scale, dtype=dtypes.float32)
+    grad_out = constant_op.constant(
+        [[[0.0, 2.0e38, 0.0]]], dtype=dtypes.float32
+    )
+    with self.cached_session():
+      with backprop.GradientTape() as tape:
+        tape.watch(x)
+        loss = math_ops.reduce_sum(
+            image_ops.adjust_saturation(x, scale_t) * grad_out
+        )
+      gx = self.evaluate(tape.gradient(loss, x))
+      self.assertAllClose(gx[..., 0], [[expected_max]], rtol=1e-6, atol=0.0)
+      self.assertTrue(np.isposinf(gx[0, 0, 1]))
+      if expected_min is not None:
+        self.assertAllClose(gx[..., 2], [[expected_min]], rtol=1e-6, atol=0.0)
+      else:
+        self.assertTrue(np.isneginf(gx[0, 0, 2]))
 
 
 _TRANSFORM_FILL_MODES = ['CONSTANT', 'NEAREST', 'REFLECT', 'WRAP']
