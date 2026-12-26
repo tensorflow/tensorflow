@@ -1,0 +1,32 @@
+// RUN: fusion_to_triton %s | FileCheck %s
+// RUN: triton_test_correctness %s --abs_error_bound=1e-3 --rel_error_bound=1e-3
+
+fusion {
+  lhs = f8e4m3fn[3,128,128] parameter(0)
+  rhs = f8e4m3fn[128,3,64] parameter(1)
+  lhs_scale = f8e8m0fnu[3,128,4] parameter(2)
+  rhs_scale = f8e8m0fnu[4,3,64] parameter(3)
+  ROOT dot = f32[3,128,64] scaled-dot(lhs, rhs, lhs_scale, rhs_scale),
+    lhs_batch_dims={0}, rhs_batch_dims={1},
+    lhs_contracting_dims={2}, rhs_contracting_dims={0}
+}
+
+// CHECK:   %[[RHS_SCALE:.*]] = tt.reshape %{{.*}} : tensor<4x1x16xi8> -> tensor<4x16xi8>
+// CHECK:   %[[RHS_SCALE_T:.*]] = tt.trans %[[RHS_SCALE]] {order = array<i32: 1, 0>}
+// CHECK:   tt.dot_scaled %{{.*}} scale %{{.*}}, %{{.*}} scale %[[RHS_SCALE_T]],
+
+ENTRY main {
+  lhs = f8e4m3fn[3,128,128] parameter(0)
+  rhs = f8e4m3fn[128,3,64] parameter(1)
+  lhs_scale = f8e8m0fnu[3,128,4] parameter(2)
+  rhs_scale = f8e8m0fnu[4,3,64] parameter(3)
+  ROOT fusion = f32[3,128,64] fusion(lhs, rhs, lhs_scale, rhs_scale),
+    kind=kCustom, calls=fusion, backend_config={
+      "fusion_backend_config":{
+        "kind":"__triton_nested_gemm_fusion",
+        "block_level_fusion_config":{
+          "output_tiles":[{"sizes":["1", "128", "16"]}],
+          "num_warps":"4",
+          "num_stages":"1",
+          "num_ctas":"1"}}}
+}

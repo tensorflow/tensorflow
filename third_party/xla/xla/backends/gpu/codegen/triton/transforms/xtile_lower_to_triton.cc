@@ -145,13 +145,11 @@ LogicalResult CanonicalDotScaled(::xla::xtile::DotScaledOp op,
                                        "Failed to canonicalize LHS scale.");
   }
 
-  // TODO(b/595879943): Pass op.getRhs() once rhs_scale is in rhs dimension
-  // order.
   Value rhs_scale = op.getRhsScale();
   if (rhs_scale &&
       mlir::failed(CanonicalizeOperand(
           builder, rhs_scale, dims_attr.getRhsContractingDimensions()[0],
-          DotOperandSide::kRhs))) {
+          DotOperandSide::kRhs, op.getRhs()))) {
     return rewriter.notifyMatchFailure(op_loc,
                                        "Failed to canonicalize RHS scale.");
   }
@@ -235,9 +233,15 @@ class LowerDotScaled
     }
 
     rewriter.setInsertionPoint(add_op);
+    Value rhs_scale = op.getRhsScale();
+    if (rhs_scale) {
+      // tt.dot_scaled takes rhs_scale as [N, K_scale], not in rhs order.
+      rhs_scale = ttir::TransOp::create(rewriter, op.getLoc(), rhs_scale,
+                                        ArrayRef<int32_t>{1, 0});
+    }
     ttir::DotScaledOp triton_dot_scaled_op = ttir::DotScaledOp::create(
         rewriter, op.getLoc(), accumulator.getType(), op.getLhs(), op.getRhs(),
-        accumulator, op.getLhsScale(), op.getRhsScale(), *lhs_dot_elem_type,
+        accumulator, op.getLhsScale(), rhs_scale, *lhs_dot_elem_type,
         *rhs_dot_elem_type, op.getFastMath(), op.getLhsKPack(),
         op.getRhsKPack());
 
