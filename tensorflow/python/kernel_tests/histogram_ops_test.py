@@ -110,6 +110,16 @@ class BinValuesFixedWidth(test.TestCase, parameterized.TestCase):
             values, value_range, nbins=-1)
         self.evaluate(bins)
 
+  @parameterized.parameters([2.0, 2.0], [5.0, 0.0])
+  def test_invalid_value_range(self, low, high):
+    values = [1.0, 2.0, 3.0]
+    with self.assertRaisesRegex(
+        errors.InvalidArgumentError,
+        r"value_range\[0\] must be less than value_range\[1\]"):
+      self.evaluate(
+          histogram_ops.histogram_fixed_width_bins(
+              values, [low, high], nbins=5))
+
 
 class HistogramFixedWidthTest(test.TestCase):
 
