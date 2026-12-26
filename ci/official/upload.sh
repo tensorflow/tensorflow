@@ -47,7 +47,9 @@ if [[ "$TFCI_ARTIFACT_FINAL_GCS_ENABLE" == 1 ]]; then
   # $TF_VER_FULL will resolve to e.g. "2.15.0-rc2". Since $TF_VER_FULL comes
   # from get_versions.sh, which must be run *after* update_version.py, FINAL_URI
   # can't be set inside the rest of the _upload envs.
-  FINAL_URI="$TFCI_ARTIFACT_FINAL_GCS_URI/$TF_VER_FULL"
+  # The URI may end in a slash, which would leave an empty directory name in
+  # the path.
+  FINAL_URI="${TFCI_ARTIFACT_FINAL_GCS_URI%/}/$TF_VER_FULL"
   gcloud storage rsync --delete-unmatched-destination-objects --recursive "$DOWNLOADS" "$FINAL_URI"
 
   # Also mirror the latest-uploaded folder to the "latest" directory.
