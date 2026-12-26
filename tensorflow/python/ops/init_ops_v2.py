@@ -92,6 +92,7 @@ class Initializer:
     Returns:
       An Initializer instance.
     """
+    config = dict(config)
     config.pop("dtype", None)
     return cls(**config)
 
