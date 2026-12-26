@@ -168,6 +168,11 @@ class LinearOperatorHouseholder(linear_operator.LinearOperator):
       raise ValueError(
           "Argument reflection_axis must have at least 1 dimension.  "
           "Found: %s" % reflection_axis)
+    if (reflection_axis.shape.ndims is not None and
+        reflection_axis.shape[-1] == 0):
+      raise ValueError(
+          "Argument reflection_axis must have a nonzero last dimension.  "
+          "Found shape: %s" % reflection_axis.shape)
 
   def _shape(self):
     # If d_shape = [5, 3], we return [5, 3, 3].
