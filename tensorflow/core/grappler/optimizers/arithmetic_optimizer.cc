@@ -16,10 +16,12 @@ limitations under the License.
 #include "tensorflow/core/grappler/optimizers/arithmetic_optimizer.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
 #include <limits>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -214,6 +216,26 @@ bool AllRegularInputsEqual(const NodeDef& node) {
       break;
     }
     if (node.input(0) != node.input(i)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Returns true iff `node` has `expected_data_inputs` leading non-control inputs
+// with non-empty node names and any remaining inputs are control dependencies.
+bool HasValidDataInputLayout(const NodeDef& node, int expected_data_inputs) {
+  if (expected_data_inputs < 0 || node.input_size() < expected_data_inputs) {
+    return false;
+  }
+  for (int i = 0; i < expected_data_inputs; ++i) {
+    if (IsControlInput(node.input(i)) ||
+        NodeNameAsStringPiece(node.input(i)).empty()) {
+      return false;
+    }
+  }
+  for (int i = expected_data_inputs; i < node.input_size(); ++i) {
+    if (!IsControlInput(node.input(i))) {
       return false;
     }
   }
@@ -1432,7 +1454,8 @@ class RemoveNegationStage : public ArithmeticOptimizerStage {
   ~RemoveNegationStage() override = default;
 
   bool IsSupported(const NodeDef* node) const override {
-    return (IsAdd(*node) || IsSub(*node)) && !IsInPreserveSet(*node);
+    return (IsAdd(*node) || IsSub(*node)) && !IsInPreserveSet(*node) &&
+           HasValidDataInputLayout(*node, /*expected_data_inputs=*/2);
   }
 
   absl::Status TrySimplify(NodeDef* node,
@@ -1442,14 +1465,17 @@ class RemoveNegationStage : public ArithmeticOptimizerStage {
     TF_RETURN_IF_ERROR(GetInputNode(node->input(0), &x));
     TF_RETURN_IF_ERROR(GetInputNode(node->input(1), &y));
     bool updated = false;
-    if (IsNeg(*y)) {
+    if (IsNeg(*y) && HasValidDataInputLayout(*y, /*expected_data_inputs=*/1) &&
+        ctx().node_map->NodeExists(y->input(0))) {
       // a - (-b) = a + b or  a + (-b) = a - b
       ForwardControlDependencies(node, {y});
       ctx().node_map->UpdateInput(node->name(), node->input(1), y->input(0));
       node->set_op(IsAdd(*node) ? "Sub" : "AddV2");
       node->set_input(1, y->input(0));
       updated = true;
-    } else if (IsAdd(*node) && IsNeg(*x)) {
+    } else if (IsAdd(*node) && IsNeg(*x) &&
+               HasValidDataInputLayout(*x, /*expected_data_inputs=*/1) &&
+               ctx().node_map->NodeExists(x->input(0))) {
       // (-a) + b = b - a
       ForwardControlDependencies(node, {x});
       ctx().node_map->UpdateInput(node->name(), node->input(0), x->input(0));
@@ -3488,12 +3514,14 @@ class ConvertExpm1Stage : public ArithmeticOptimizerStage {
   ~ConvertExpm1Stage() override = default;
 
   bool IsSupported(const NodeDef* node) const override {
-    if (!IsSub(*node)) return false;
+    if (!IsSub(*node) ||
+        !HasValidDataInputLayout(*node, /*expected_data_inputs=*/2)) {
+      return false;
+    }
 
-    NodeDef* input;
-    if (!GetInputNode(node->input(0), &input).ok()) return false;
-
-    return IsExp(*input);
+    const NodeDef* input = ctx().node_map->GetNode(node->input(0));
+    return input != nullptr && IsExp(*input) &&
+           HasValidDataInputLayout(*input, /*expected_data_inputs=*/1);
   }
 
   absl::Status TrySimplify(NodeDef* node,
@@ -3532,7 +3560,8 @@ class ConvertExpm1Stage : public ArithmeticOptimizerStage {
     }
     NodeDef* exp;
     TF_RETURN_IF_ERROR(GetInputNode(node->input(0), &exp));
-    NodeDef *exp_input, *ones;
+    NodeDef* exp_input;
+    NodeDef* ones;
     TF_RETURN_IF_ERROR(GetInputNode(exp->input(0), &exp_input));
     TF_RETURN_IF_ERROR(GetInputNode(node->input(1), &ones));
     node->set_op("Expm1");
