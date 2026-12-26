@@ -16,6 +16,7 @@
 
 from tensorflow.python.framework import ops
 from tensorflow.python.framework import tensor_conversion
+from tensorflow.python.framework import tensor_shape
 from tensorflow.python.ops import array_ops
 from tensorflow.python.ops import array_ops_stack
 from tensorflow.python.ops import check_ops
@@ -188,11 +189,35 @@ class LinearOperatorTridiag(linear_operator.LinearOperator):
       if diagonals_format == _SEQUENCE:
         self._diagonals = [linear_operator_util.convert_nonref_to_tensor(
             d, name='diag_{}'.format(i)) for i, d in enumerate(diagonals)]
+        if len(self._diagonals) != 3:
+          raise ValueError(
+              'Argument `diagonals` must be a list of 3 `Tensor`s '
+              '(superdiagonal, diagonal, subdiagonal) when '
+              '`diagonals_format` is sequence. '
+              f'Received : {len(self._diagonals)} `Tensor`s.')
         dtype = self._diagonals[0].dtype
+        if any(d.dtype != dtype for d in self._diagonals):
+          raise TypeError(
+              'All `diagonals` must have the same dtype. Received : '
+              f'{[d.dtype.name for d in self._diagonals]}.')
       else:
         self._diagonals = linear_operator_util.convert_nonref_to_tensor(
             diagonals, name='diagonals')
         dtype = self._diagonals.dtype
+        if diagonals_format == _COMPACT:
+          diagonals_shape = self._diagonals.shape
+          if diagonals_shape.ndims is not None:
+            if diagonals_shape.ndims < 2:
+              raise ValueError(
+                  'Argument `diagonals` must have rank at least 2 when '
+                  '`diagonals_format` is compact. '
+                  f'Received shape : {diagonals_shape}.')
+            if (tensor_shape.dimension_value(diagonals_shape[-2]) is not None
+                and tensor_shape.dimension_value(diagonals_shape[-2]) != 3):
+              raise ValueError(
+                  'Argument `diagonals` must have size 3 in the second to '
+                  'last dimension when `diagonals_format` is compact. '
+                  f'Received shape : {diagonals_shape}.')
       self._diagonals_format = diagonals_format
 
       super(LinearOperatorTridiag, self).__init__(
