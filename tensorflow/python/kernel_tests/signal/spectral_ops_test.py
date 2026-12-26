@@ -20,7 +20,9 @@ from absl.testing import parameterized
 import numpy as np
 
 from tensorflow.python.eager import context
+from tensorflow.python.eager import def_function
 from tensorflow.python.framework import dtypes
+from tensorflow.python.framework import tensor_spec
 from tensorflow.python.framework import test_util
 from tensorflow.python.ops import array_ops
 from tensorflow.python.ops import gradient_checker_v2
@@ -359,6 +361,24 @@ class SpectralOpsTest(test.TestCase, parameterized.TestCase):
 
     # Check that the inverse and original signal are close.
     self.assertAllClose(inverse_mdct, signal, atol=tol, rtol=tol)
+
+  def test_inverse_mdct_rejects_unsupported_norm(self):
+    mdcts = np.zeros((2, 4), dtype=np.float32)
+    with self.assertRaisesRegex(ValueError, "norm"):
+      spectral_ops.inverse_mdct(mdcts, norm="forward")
+
+  def test_inverse_mdct_unknown_last_dimension(self):
+    signal = np.random.normal(size=64).astype(np.float32)
+    mdcts = spectral_ops.mdct(signal, frame_length=8)
+    expected = spectral_ops.inverse_mdct(mdcts)
+
+    @def_function.function(
+        input_signature=[tensor_spec.TensorSpec([None, None], dtypes.float32)])
+    def inverse_mdct_fn(x):
+      return spectral_ops.inverse_mdct(x)
+
+    self.assertAllClose(
+        self.evaluate(expected), self.evaluate(inverse_mdct_fn(mdcts)))
 
   def test_inverse_stft_zero_frames(self):
     stfts = np.zeros((0, 5), dtype=np.complex64)
