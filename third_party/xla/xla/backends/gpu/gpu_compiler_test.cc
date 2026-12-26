@@ -1951,6 +1951,19 @@ TEST_F(PassOrderTest, StableSortExpanderRunsAfterDynamicPadder) {
       /*last_pass_regex=*/"stable-sort-expander");
 }
 
+TEST_F(PassOrderTest, ScatterExpandersRunAfterDynamicPadder) {
+  HloModuleConfig config = GetModuleConfigForTest();
+  config.mutable_debug_options()
+      .set_xla_gpu_enable_scatter_determinism_expander(true);
+  CompileModule(config);
+  for (absl::string_view pass :
+       {"select_and_scatter_expander", "scatter_determinism_expander",
+        "scatter_expander", "gpu_scatter_expander"}) {
+    VerifyPassOrder(/*first_pass_regex=*/"dynamic_padder",
+                    /*last_pass_regex=*/pass);
+  }
+}
+
 MATCHER_P(HasExpectedPasses, expected_pass_names, "") {
   std::vector<absl::string_view> run_pass_names;
   HloModuleMetadataProto metadata = arg->metadata().proto();

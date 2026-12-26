@@ -979,22 +979,8 @@ absl::Status RunOptimizationPasses(
   }
   pipeline.AddPass<ComparisonExpander>(comparison_expander_upcasts);
 
-  // Rewrite select-and-scatter as a scatter and a reduce-window.
-  pipeline.AddPass<SelectAndScatterExpander>();
-
   // Rewrite Cholesky.
   pipeline.AddPass<CholeskyExpander>();
-
-  if (RequireDeterminism(hlo_module->config()) ||
-      debug_options.xla_gpu_enable_scatter_determinism_expander()) {
-    // Scatter can be indeterministic if indices are not unique or a non
-    // associative combiner function is used. Eliminate these Scatter ops.
-    pipeline.AddPass<ScatterDeterminismExpander>();
-    pipeline.AddPass<ScatterExpander>(
-        ScatterExpander::kEliminateIndeterministicScatters);
-  }
-  // Scatters unsupported on XLA:GPU are eliminated.
-  pipeline.AddPass<GpuScatterExpander>();
 
   pipeline.AddPass<DynamicIndexSplitter>();
 
@@ -1062,6 +1048,20 @@ absl::Status RunOptimizationPasses(
 
   // DynamicPadder creates a stable KeyValue sort for dynamic reshapes.
   pipeline.AddPass<DynamicPadder>(dynamic_padder_options);
+
+  // Rewrite select-and-scatter as a scatter and a reduce-window.
+  pipeline.AddPass<SelectAndScatterExpander>();
+  if (RequireDeterminism(hlo_module->config()) ||
+      debug_options.xla_gpu_enable_scatter_determinism_expander()) {
+    // Scatter can be indeterministic if indices are not unique or a non
+    // associative combiner function is used. Eliminate these Scatter ops.
+    pipeline.AddPass<ScatterDeterminismExpander>();
+    pipeline.AddPass<ScatterExpander>(
+        ScatterExpander::kEliminateIndeterministicScatters);
+  }
+  // Scatters unsupported on XLA:GPU are eliminated.
+  pipeline.AddPass<GpuScatterExpander>();
+
   // SortRewriter needs to run before StableSortExpander.
   if (debug_options.xla_gpu_enable_cub_radix_sort()) {
     pipeline.AddPass<SortRewriter>(gpu_target_config.device_description,
