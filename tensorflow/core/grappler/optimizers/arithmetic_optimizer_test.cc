@@ -15,9 +15,11 @@ limitations under the License.
 
 #include "tensorflow/core/grappler/optimizers/arithmetic_optimizer.h"
 
+#include <algorithm>
 #include <complex>
 #include <cstdint>
 #include <limits>
+#include <string>
 #include <vector>
 
 #include "absl/strings/match.h"
@@ -29,6 +31,7 @@ limitations under the License.
 #include "tensorflow/cc/ops/nn_ops.h"
 #include "tensorflow/cc/ops/resource_variable_ops.h"
 #include "tensorflow/cc/ops/standard_ops.h"
+#include "xla/tsl/lib/core/status_test_util.h"
 #include "tensorflow/core/framework/node_def.pb.h"
 #include "tensorflow/core/framework/tensor_testutil.h"
 #include "tensorflow/core/grappler/grappler_item.h"
@@ -36,7 +39,6 @@ limitations under the License.
 #include "tensorflow/core/grappler/optimizers/arithmetic_optimizer_test_utils.h"
 #include "tensorflow/core/grappler/optimizers/model_pruner.h"
 #include "tensorflow/core/grappler/utils.h"
-#include "tensorflow/core/lib/core/status_test_util.h"
 #include "tensorflow/core/platform/test.h"
 #include "tensorflow/core/util/tensor_bundle/byte_swap_tensor.h"
 
@@ -1223,6 +1225,297 @@ TEST_F(ArithmeticOptimizerTest, FuseTransposeAndConj) {
   auto tensors = EvaluateNodes(output, item.fetch);
   ASSERT_EQ(tensors.size(), 1);
   test::ExpectTensorEqual<complex64>(tensors[0], tensors_expected[0]);
+}
+
+TEST_F(ArithmeticOptimizerTest,
+       FoldConjugateIntoTransposeSkipsMissingAndControlInputs) {
+  GrapplerItem item;
+  AddNode("z", "Placeholder", {}, {}, &item.graph);
+  AddNode("perm", "Placeholder", {}, {}, &item.graph);
+  // Lets empty-name inputs ("", "^", and ":0") resolve so TopologicalSort
+  // succeeds and malformed nodes reach FoldConjugateIntoTranspose.
+  AddNode("", "Placeholder", {}, {}, &item.graph);
+  AddNode("valid_conj", "Conj", {"z"}, {}, &item.graph);
+  AddNode("valid_trans", "Transpose", {"z", "perm"}, {}, &item.graph);
+
+  const std::vector<std::string> candidate_names = {
+      "conj_no_inputs",     "conj_ctrl_only",    "conj_empty_input",
+      "conj_empty_port",    "conj_empty_ctrl",   "trans_no_inputs",
+      "trans_one_input",    "trans_ctrl_slot0",  "trans_ctrl_slot1",
+      "trans_empty_slot0",  "trans_empty_slot1", "trans_empty_port_slot1",
+      "trans_empty_ctrl",   "ctrans_no_inputs",  "ctrans_one_input",
+      "ctrans_ctrl_slot0",  "ctrans_ctrl_slot1", "ctrans_empty_slot0",
+      "ctrans_empty_slot1",
+  };
+
+  AddNode("conj_no_inputs", "Conj", {}, {}, &item.graph);
+  AddNode("conj_ctrl_only", "Conj", {"^valid_trans"}, {}, &item.graph);
+  AddNode("conj_empty_input", "Conj", {""}, {}, &item.graph);
+  AddNode("conj_empty_port", "Conj", {":0"}, {}, &item.graph);
+  AddNode("conj_empty_ctrl", "Conj", {"valid_trans", "^"}, {}, &item.graph);
+  AddNode("trans_no_inputs", "Transpose", {}, {}, &item.graph);
+  AddNode("trans_one_input", "Transpose", {"valid_conj"}, {}, &item.graph);
+  AddNode("trans_ctrl_slot0", "Transpose", {"^valid_conj", "perm"}, {},
+          &item.graph);
+  AddNode("trans_ctrl_slot1", "Transpose", {"valid_conj", "^perm"}, {},
+          &item.graph);
+  AddNode("trans_empty_slot0", "Transpose", {"", "perm"}, {}, &item.graph);
+  AddNode("trans_empty_slot1", "Transpose", {"valid_conj", ""}, {},
+          &item.graph);
+  AddNode("trans_empty_port_slot1", "Transpose", {"valid_conj", ":0"}, {},
+          &item.graph);
+  AddNode("trans_empty_ctrl", "Transpose", {"valid_conj", "perm", "^"}, {},
+          &item.graph);
+  AddNode("ctrans_no_inputs", "ConjugateTranspose", {}, {}, &item.graph);
+  AddNode("ctrans_one_input", "ConjugateTranspose", {"valid_conj"}, {},
+          &item.graph);
+  AddNode("ctrans_ctrl_slot0", "ConjugateTranspose", {"^valid_conj", "perm"},
+          {}, &item.graph);
+  AddNode("ctrans_ctrl_slot1", "ConjugateTranspose", {"valid_conj", "^perm"},
+          {}, &item.graph);
+  AddNode("ctrans_empty_slot0", "ConjugateTranspose", {"", "perm"}, {},
+          &item.graph);
+  AddNode("ctrans_empty_slot1", "ConjugateTranspose", {"valid_conj", ""}, {},
+          &item.graph);
+
+  for (const std::string& name : candidate_names) {
+    const std::string out_name = absl::StrCat(name, "_out");
+    AddNode(out_name, "Identity", {name}, {}, &item.graph);
+    item.fetch.push_back(out_name);
+  }
+
+  GraphDef output;
+  ArithmeticOptimizer optimizer;
+  EnableOnlyFoldConjugateIntoTranspose(&optimizer);
+  TF_ASSERT_OK(optimizer.Optimize(nullptr, item, &output));
+  CompareGraphs(item.graph, output);
+}
+
+TEST_F(ArithmeticOptimizerTest,
+       FoldConjugateIntoTransposeSkipsMalformedInputNodes) {
+  GrapplerItem item;
+  AddNode("z", "Placeholder", {}, {}, &item.graph);
+  AddNode("perm", "Placeholder", {}, {}, &item.graph);
+  // Lets empty-name inputs ("", "^", and ":0") resolve so TopologicalSort
+  // succeeds and malformed nodes reach FoldConjugateIntoTranspose.
+  AddNode("", "Placeholder", {}, {}, &item.graph);
+  AddNode("valid_conj", "Conj", {"z"}, {}, &item.graph);
+  AddNode("valid_trans", "Transpose", {"z", "perm"}, {}, &item.graph);
+
+  AddNode("conj_no_inputs", "Conj", {}, {}, &item.graph);
+  AddNode("conj_ctrl_only", "Conj", {"^z"}, {}, &item.graph);
+  AddNode("conj_empty_input", "Conj", {""}, {}, &item.graph);
+  AddNode("conj_empty_ctrl", "Conj", {"z", "^"}, {}, &item.graph);
+  AddNode("trans_no_inputs", "Transpose", {}, {}, &item.graph);
+  AddNode("trans_one_input", "Transpose", {"z"}, {}, &item.graph);
+  AddNode("trans_ctrl_slot0", "Transpose", {"^z", "perm"}, {}, &item.graph);
+  AddNode("trans_ctrl_slot1", "Transpose", {"z", "^perm"}, {}, &item.graph);
+  AddNode("ctrans_no_inputs", "ConjugateTranspose", {}, {}, &item.graph);
+  AddNode("ctrans_one_input", "ConjugateTranspose", {"z"}, {}, &item.graph);
+  AddNode("ctrans_ctrl_slot0", "ConjugateTranspose", {"^z", "perm"}, {},
+          &item.graph);
+  AddNode("ctrans_ctrl_slot1", "ConjugateTranspose", {"z", "^perm"}, {},
+          &item.graph);
+
+  const std::vector<std::string> outer_names = {
+      "trans_of_conj_no_inputs",         "trans_of_conj_ctrl_only",
+      "trans_of_conj_empty_input",       "trans_of_conj_empty_ctrl",
+      "trans_of_conj_bad_port",          "ctrans_of_conj_no_inputs",
+      "ctrans_of_conj_ctrl_only",        "conj_of_trans_no_inputs",
+      "conj_of_trans_one_input",         "conj_of_trans_ctrl_slot0",
+      "conj_of_trans_ctrl_slot1",        "conj_of_trans_bad_port",
+      "conj_of_ctrans_no_inputs",        "conj_of_ctrans_one_input",
+      "conj_of_ctrans_ctrl_slot0",       "conj_of_ctrans_ctrl_slot1",
+      "conj_of_foldable_trans_bad_port",
+  };
+
+  AddNode("trans_of_conj_no_inputs", "Transpose", {"conj_no_inputs", "perm"},
+          {}, &item.graph);
+  AddNode("trans_of_conj_ctrl_only", "Transpose", {"conj_ctrl_only", "perm"},
+          {}, &item.graph);
+  AddNode("trans_of_conj_empty_input", "Transpose",
+          {"conj_empty_input", "perm"}, {}, &item.graph);
+  AddNode("trans_of_conj_empty_ctrl", "Transpose", {"conj_empty_ctrl", "perm"},
+          {}, &item.graph);
+  AddNode("trans_of_conj_bad_port", "Transpose", {"valid_conj:1", "perm"}, {},
+          &item.graph);
+  AddNode("ctrans_of_conj_no_inputs", "ConjugateTranspose",
+          {"conj_no_inputs", "perm"}, {}, &item.graph);
+  AddNode("ctrans_of_conj_ctrl_only", "ConjugateTranspose",
+          {"conj_ctrl_only", "perm"}, {}, &item.graph);
+  AddNode("conj_of_trans_no_inputs", "Conj", {"trans_no_inputs"}, {},
+          &item.graph);
+  AddNode("conj_of_trans_one_input", "Conj", {"trans_one_input"}, {},
+          &item.graph);
+  AddNode("conj_of_trans_ctrl_slot0", "Conj", {"trans_ctrl_slot0"}, {},
+          &item.graph);
+  AddNode("conj_of_trans_ctrl_slot1", "Conj", {"trans_ctrl_slot1"}, {},
+          &item.graph);
+  AddNode("conj_of_trans_bad_port", "Conj", {"valid_trans:1"}, {}, &item.graph);
+  AddNode("conj_of_ctrans_no_inputs", "Conj", {"ctrans_no_inputs"}, {},
+          &item.graph);
+  AddNode("conj_of_ctrans_one_input", "Conj", {"ctrans_one_input"}, {},
+          &item.graph);
+  AddNode("conj_of_ctrans_ctrl_slot0", "Conj", {"ctrans_ctrl_slot0"}, {},
+          &item.graph);
+  AddNode("conj_of_ctrans_ctrl_slot1", "Conj", {"ctrans_ctrl_slot1"}, {},
+          &item.graph);
+  AddNode("foldable_trans", "Transpose", {"valid_conj", "perm"}, {},
+          &item.graph);
+  AddNode("conj_of_foldable_trans_bad_port", "Conj", {"foldable_trans:1"}, {},
+          &item.graph);
+
+  for (const std::string& name : outer_names) {
+    const std::string out_name = absl::StrCat(name, "_out");
+    AddNode(out_name, "Identity", {name}, {}, &item.graph);
+    item.fetch.push_back(out_name);
+  }
+
+  GraphDef output;
+  ArithmeticOptimizer optimizer;
+  EnableOnlyFoldConjugateIntoTranspose(&optimizer);
+  TF_ASSERT_OK(optimizer.Optimize(nullptr, item, &output));
+  CompareGraphs(item.graph, output);
+}
+
+TEST_F(ArithmeticOptimizerTest,
+       FoldConjugateIntoTransposeSkipsExtraDataInputs) {
+  GrapplerItem item;
+  AddNode("z", "Placeholder", {}, {}, &item.graph);
+  AddNode("perm", "Placeholder", {}, {}, &item.graph);
+  AddNode("extra", "Placeholder", {}, {}, &item.graph);
+  AddNode("ctrl", "Placeholder", {}, {}, &item.graph);
+  AddNode("valid_conj", "Conj", {"z"}, {}, &item.graph);
+  AddNode("valid_trans", "Transpose", {"z", "perm"}, {}, &item.graph);
+
+  AddNode("conj_extra", "Conj", {"z", "extra"}, {}, &item.graph);
+  AddNode("conj_interleaved", "Conj", {"z", "^ctrl", "extra"}, {}, &item.graph);
+  AddNode("trans_extra", "Transpose", {"z", "perm", "extra"}, {}, &item.graph);
+  AddNode("trans_interleaved", "Transpose", {"z", "perm", "^ctrl", "extra"}, {},
+          &item.graph);
+  AddNode("ctrans_extra", "ConjugateTranspose", {"z", "perm", "extra"}, {},
+          &item.graph);
+
+  AddNode("trans_of_conj_extra", "Transpose", {"conj_extra", "perm"}, {},
+          &item.graph);
+  AddNode("trans_of_conj_interleaved", "Transpose",
+          {"conj_interleaved", "perm"}, {}, &item.graph);
+  AddNode("ctrans_of_conj_extra", "ConjugateTranspose", {"conj_extra", "perm"},
+          {}, &item.graph);
+  AddNode("conj_of_trans_extra", "Conj", {"trans_extra"}, {}, &item.graph);
+  AddNode("conj_of_trans_interleaved", "Conj", {"trans_interleaved"}, {},
+          &item.graph);
+  AddNode("conj_of_ctrans_extra", "Conj", {"ctrans_extra"}, {}, &item.graph);
+  AddNode("extra_trans_of_valid_conj", "Transpose",
+          {"valid_conj", "perm", "extra"}, {}, &item.graph);
+  AddNode("interleaved_trans_of_valid_conj", "Transpose",
+          {"valid_conj", "perm", "^ctrl", "extra"}, {}, &item.graph);
+  AddNode("extra_conj_of_valid_trans", "Conj", {"valid_trans", "extra"}, {},
+          &item.graph);
+  AddNode("interleaved_conj_of_valid_trans", "Conj",
+          {"valid_trans", "^ctrl", "extra"}, {}, &item.graph);
+
+  const std::vector<std::string> fetch_sources = {
+      "trans_of_conj_extra",       "trans_of_conj_interleaved",
+      "ctrans_of_conj_extra",      "conj_of_trans_extra",
+      "conj_of_trans_interleaved", "conj_of_ctrans_extra",
+      "extra_trans_of_valid_conj", "interleaved_trans_of_valid_conj",
+      "extra_conj_of_valid_trans", "interleaved_conj_of_valid_trans",
+  };
+  for (const std::string& name : fetch_sources) {
+    const std::string out_name = absl::StrCat(name, "_out");
+    AddNode(out_name, "Identity", {name}, {}, &item.graph);
+    item.fetch.push_back(out_name);
+  }
+
+  GraphDef output;
+  ArithmeticOptimizer optimizer;
+  EnableOnlyFoldConjugateIntoTranspose(&optimizer);
+  TF_ASSERT_OK(optimizer.Optimize(nullptr, item, &output));
+  CompareGraphs(item.graph, output);
+}
+
+TEST_F(ArithmeticOptimizerTest,
+       FoldConjugateIntoTransposeFoldsValidPairsWithControlDepsAndBadSiblings) {
+  GrapplerItem item;
+  AddNode("z", "Placeholder", {}, {}, &item.graph);
+  AddNode("perm", "Placeholder", {}, {}, &item.graph);
+  AddNode("ctrl_a", "Placeholder", {}, {}, &item.graph);
+  AddNode("ctrl_b", "Placeholder", {}, {}, &item.graph);
+
+  // Incomplete siblings in the same graph must be left untouched.
+  AddNode("bad_conj", "Conj", {}, {}, &item.graph);
+  AddNode("bad_trans", "Transpose", {}, {}, &item.graph);
+  AddNode("bad_trans_one", "Transpose", {"z"}, {}, &item.graph);
+
+  // Valid Conj -> Transpose pair with trailing control inputs on both nodes.
+  AddNode("conj1", "Conj", {"z", "^ctrl_a"}, {}, &item.graph);
+  AddNode("trans1", "Transpose", {"conj1", "perm", "^ctrl_b"}, {}, &item.graph);
+  AddNode("out1", "Identity", {"trans1"}, {}, &item.graph);
+
+  // Valid Transpose -> Conj pair with trailing control inputs on both nodes.
+  AddNode("trans2", "Transpose", {"z", "perm", "^ctrl_a"}, {}, &item.graph);
+  AddNode("conj2", "Conj", {"trans2", "^ctrl_b"}, {}, &item.graph);
+  AddNode("out2", "Identity", {"conj2"}, {}, &item.graph);
+
+  // Valid ConjugateTranspose -> Conj pair with trailing control inputs.
+  AddNode("ctrans3", "ConjugateTranspose", {"z", "perm", "^ctrl_a"}, {},
+          &item.graph);
+  AddNode("conj3", "Conj", {"ctrans3", "^ctrl_b"}, {}, &item.graph);
+  AddNode("out3", "Identity", {"conj3"}, {}, &item.graph);
+
+  // Conj -> ConjugateTranspose pair with explicit port indices and trailing
+  // control inputs; only conj4:0 is validated (z:1 is synthetic to verify
+  // verbatim upstream port preservation).
+  AddNode("conj4", "Conj", {"z:1", "^ctrl_a"}, {}, &item.graph);
+  AddNode("ctrans4", "ConjugateTranspose", {"conj4:0", "perm", "^ctrl_b"}, {},
+          &item.graph);
+  AddNode("out4", "Identity", {"ctrans4"}, {}, &item.graph);
+
+  item.fetch = {"bad_conj", "bad_trans", "bad_trans_one", "out1",
+                "out2",     "out3",      "out4"};
+
+  GraphDef output;
+  ArithmeticOptimizer optimizer;
+  EnableOnlyFoldConjugateIntoTranspose(&optimizer);
+  TF_ASSERT_OK(optimizer.Optimize(nullptr, item, &output));
+
+  NodeMap node_map(&output);
+  const std::string prefix = "ArithmeticOptimizer/FoldConjugateIntoTranspose_";
+
+  EXPECT_EQ(node_map.GetNode(absl::StrCat(prefix, "bad_conj")), nullptr);
+  EXPECT_EQ(node_map.GetNode(absl::StrCat(prefix, "bad_trans")), nullptr);
+  EXPECT_EQ(node_map.GetNode(absl::StrCat(prefix, "bad_trans_one")), nullptr);
+
+  struct ExpectedFold {
+    std::string out_name;
+    std::string fused_name;
+    std::string expected_op;
+    std::string expected_input0;
+  };
+  const std::vector<ExpectedFold> expected_folds = {
+      {"out1", absl::StrCat(prefix, "trans1"), "ConjugateTranspose", "z"},
+      {"out2", absl::StrCat(prefix, "conj2"), "ConjugateTranspose", "z"},
+      {"out3", absl::StrCat(prefix, "conj3"), "Transpose", "z"},
+      {"out4", absl::StrCat(prefix, "ctrans4"), "Transpose", "z:1"},
+  };
+  for (const ExpectedFold& fold : expected_folds) {
+    const NodeDef* out_node = node_map.GetNode(fold.out_name);
+    ASSERT_NE(out_node, nullptr) << fold.out_name;
+    ASSERT_EQ(out_node->input_size(), 1);
+    EXPECT_EQ(out_node->input(0), fold.fused_name);
+
+    const NodeDef* fused = node_map.GetNode(fold.fused_name);
+    ASSERT_NE(fused, nullptr) << fold.fused_name;
+    EXPECT_EQ(fused->op(), fold.expected_op);
+    ASSERT_EQ(fused->input_size(), 4);
+    EXPECT_EQ(fused->input(0), fold.expected_input0);
+    EXPECT_EQ(fused->input(1), "perm");
+    std::vector<std::string> control_inputs(fused->input().begin() + 2,
+                                            fused->input().end());
+    std::sort(control_inputs.begin(), control_inputs.end());
+    EXPECT_EQ(control_inputs, (std::vector<std::string>{"^ctrl_a", "^ctrl_b"}));
+  }
 }
 
 TEST_F(ArithmeticOptimizerTest, FoldTransposeIntoMatMul) {
