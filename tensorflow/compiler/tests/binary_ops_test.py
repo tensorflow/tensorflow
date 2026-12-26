@@ -1649,6 +1649,54 @@ class BinaryOpsTest(xla_test.XLATestCase):
               ],
               dtype=dtype))
 
+  def testMirrorPadInvalidPaddings(self):
+    cases = [
+        (
+            "REFLECT",
+            np.zeros((0, 3), dtype=np.float32),
+            np.array([[0, 0], [1, 1]], dtype=np.int32),
+            r"paddings must be less than the dimension size: 0, 0 not less"
+            r" than 0",
+        ),
+        (
+            "REFLECT",
+            np.zeros((2, 3), dtype=np.float32),
+            np.array([[2, 0], [0, 0]], dtype=np.int32),
+            r"paddings must be less than the dimension size: 2, 0 not less"
+            r" than 2",
+        ),
+        (
+            "SYMMETRIC",
+            np.zeros((2, 3), dtype=np.float32),
+            np.array([[3, 0], [0, 0]], dtype=np.int32),
+            r"paddings must be no greater than the dimension size: 3, 0 greater"
+            r" than 2",
+        ),
+        (
+            "SYMMETRIC",
+            np.zeros((2, 3), dtype=np.float32),
+            np.array([[-1, 0], [0, 0]], dtype=np.int32),
+            r"paddings must be non-negative: -1 0",
+        ),
+        (
+            "REFLECT",
+            np.zeros((2, 3), dtype=np.float32),
+            np.array([[0, -1], [0, 0]], dtype=np.int32),
+            r"paddings must be non-negative: 0 -1",
+        ),
+    ]
+    for mode, value, paddings, message in cases:
+      with self.subTest(
+          mode=mode, value_shape=value.shape, paddings=paddings.tolist()
+      ):
+        with self.assertRaisesRegex(errors.InvalidArgumentError, message):
+          self._testBinary(
+              lambda t, p, m=mode: array_ops.pad(t, p, m),
+              value,
+              paddings,
+              expected=None,
+          )
+
   def testSymmetricMirrorPadGrad(self):
     mirror_pad_grad = lambda t, paddings: gen_array_ops.mirror_pad_grad(
         t, paddings, "SYMMETRIC")
