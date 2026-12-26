@@ -123,3 +123,30 @@ module attributes {tf_saved_model.semantics, tfl._legalize_tfl_variables = false
 
   // CHECK: tf.ReadVariableOp
 }
+
+// -----
+
+// Legalize f16 and bf16 variables.
+module attributes {tf_saved_model.semantics} {
+  // CHECK-LABEL: serving_default_f16_bf16
+  func.func @serving_default_f16_bf16(%arg0: tensor<1x10xf16> {tf_saved_model.index_path = ["x"]},
+                                      %arg1: tensor<1x10xbf16> {tf_saved_model.index_path = ["y"]}) ->
+    (tensor<1x10xf16> {tf_saved_model.index_path = ["output_0"]}, tensor<1x10xbf16> {tf_saved_model.index_path = ["output_1"]})
+    attributes {tf.entry_function = {control_outputs = "", inputs = "serving_default_x:0,serving_default_y:0", outputs = "StatefulPartitionedCall:0,StatefulPartitionedCall:1"}, tf_saved_model.exported_names = ["serving_default"]} {
+    %handle_0 = "tf.VarHandleOp"() {container="c", shared_name="a"} : () -> tensor<!tf_type.resource<tensor<1x10xf16>>>
+    %handle_1 = "tf.VarHandleOp"() {container="c", shared_name="b"} : () -> tensor<!tf_type.resource<tensor<1x10xbf16>>>
+    "tf.AssignVariableOp"(%handle_0, %arg0) : (tensor<!tf_type.resource<tensor<1x10xf16>>>, tensor<1x10xf16>) -> ()
+    "tf.AssignVariableOp"(%handle_1, %arg1) : (tensor<!tf_type.resource<tensor<1x10xbf16>>>, tensor<1x10xbf16>) -> ()
+    %0 = "tf.ReadVariableOp"(%handle_0) : (tensor<!tf_type.resource<tensor<1x10xf16>>>) -> tensor<1x10xf16>
+    %1 = "tf.ReadVariableOp"(%handle_1) : (tensor<!tf_type.resource<tensor<1x10xbf16>>>) -> tensor<1x10xbf16>
+    func.return %0, %1 : tensor<1x10xf16>, tensor<1x10xbf16>
+  }
+
+  // CHECK: %[[RESOURCE_0:.*]] = "tfl.var_handle"() <{container = "c", shared_name = "a"}> : () -> tensor<!tf_type.resource<tensor<1x10xf16>>>
+  // CHECK: %[[RESOURCE_1:.*]] = "tfl.var_handle"() <{container = "c", shared_name = "b"}> : () -> tensor<!tf_type.resource<tensor<1x10xbf16>>>
+  // CHECK: "tfl.assign_variable"(%[[RESOURCE_0]], %arg0) : (tensor<!tf_type.resource<tensor<1x10xf16>>>, tensor<1x10xf16>) -> ()
+  // CHECK: "tfl.assign_variable"(%[[RESOURCE_1]], %arg1) : (tensor<!tf_type.resource<tensor<1x10xbf16>>>, tensor<1x10xbf16>) -> ()
+  // CHECK: %[[READ_0:.*]] = "tfl.read_variable"(%[[RESOURCE_0]]) : (tensor<!tf_type.resource<tensor<1x10xf16>>>) -> tensor<1x10xf16>
+  // CHECK: %[[READ_1:.*]] = "tfl.read_variable"(%[[RESOURCE_1]]) : (tensor<!tf_type.resource<tensor<1x10xbf16>>>) -> tensor<1x10xbf16>
+  // CHECK: return %[[READ_0]], %[[READ_1]] : tensor<1x10xf16>, tensor<1x10xbf16>
+}

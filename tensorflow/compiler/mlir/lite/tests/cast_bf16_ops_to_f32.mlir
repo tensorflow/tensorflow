@@ -113,3 +113,22 @@ func.func @keep_non_bf16_cast_round_trip(%arg0: tensor<2x2xf32>) -> tensor<2x2xf
   %1 = "tfl.cast"(%0) : (tensor<2x2xf16>) -> tensor<2x2xf32>
   return %1 : tensor<2x2xf32>
 }
+
+// -----
+
+// CHECK-LABEL: func.func @keep_bf16_resource_variables
+func.func @keep_bf16_resource_variables(%arg0: tensor<2x2xbf16>) -> tensor<2x2xbf16> {
+  // CHECK: %[[HANDLE:.*]] = "tfl.var_handle"() <{container = "", shared_name = "v"}> : () -> tensor<!tfl.resource<tensor<2x2xbf16>>>
+  // CHECK: %[[READ:.*]] = "tfl.read_variable"(%[[HANDLE]]) : (tensor<!tfl.resource<tensor<2x2xbf16>>>) -> tensor<2x2xbf16>
+  // CHECK-DAG: %[[CAST0:.*]] = "tfl.cast"(%[[READ]]) : (tensor<2x2xbf16>) -> tensor<2x2xf32>
+  // CHECK-DAG: %[[CAST1:.*]] = "tfl.cast"(%arg0) : (tensor<2x2xbf16>) -> tensor<2x2xf32>
+  // CHECK: %[[ADD:.*]] = tfl.add %[[CAST0]], %[[CAST1]] {fused_activation_function = "NONE"} : tensor<2x2xf32>
+  // CHECK: %[[CAST_OUT:.*]] = "tfl.cast"(%[[ADD]]) : (tensor<2x2xf32>) -> tensor<2x2xbf16>
+  // CHECK: "tfl.assign_variable"(%[[HANDLE]], %[[CAST_OUT]]) : (tensor<!tfl.resource<tensor<2x2xbf16>>>, tensor<2x2xbf16>) -> ()
+  // CHECK: return %[[CAST_OUT]] : tensor<2x2xbf16>
+  %0 = "tfl.var_handle"() <{container = "", shared_name = "v"}> : () -> tensor<!tfl.resource<tensor<2x2xbf16>>>
+  %1 = "tfl.read_variable"(%0) : (tensor<!tfl.resource<tensor<2x2xbf16>>>) -> tensor<2x2xbf16>
+  %2 = "tfl.add"(%1, %arg0) <{fused_activation_function = "NONE"}> : (tensor<2x2xbf16>, tensor<2x2xbf16>) -> tensor<2x2xbf16>
+  "tfl.assign_variable"(%0, %2) : (tensor<!tfl.resource<tensor<2x2xbf16>>>, tensor<2x2xbf16>) -> ()
+  return %2 : tensor<2x2xbf16>
+}
