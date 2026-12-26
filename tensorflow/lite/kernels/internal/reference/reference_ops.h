@@ -466,8 +466,10 @@ inline void LocalResponseNormalization(
 
   for (int i = 0; i < outer_size; ++i) {
     for (int c = 0; c < depth; ++c) {
-      const int begin_input_c = std::max(0, c - op_params.range);
-      const int end_input_c = std::min(depth, c + op_params.range);
+      const int begin_input_c = static_cast<int>(
+          std::max<int64_t>(0, static_cast<int64_t>(c) - op_params.range));
+      const int end_input_c = static_cast<int>(std::min<int64_t>(
+          depth, static_cast<int64_t>(c) + op_params.range + 1));
       float accum = 0.f;
       for (int input_c = begin_input_c; input_c < end_input_c; ++input_c) {
         const float input_val = input_data[i * depth + input_c];
