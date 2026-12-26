@@ -172,6 +172,33 @@ class RandomPoissonTest(test.TestCase):
     sample = random_ops.random_poisson(shape=[2], lam=np.inf)
     self.assertAllEqual([np.inf, np.inf], self.evaluate(sample))
 
+  def testNaNRate(self):
+    for dt in (dtypes.float16, dtypes.float32, dtypes.float64):
+      sample = self.evaluate(
+          random_ops.random_poisson(
+              shape=[2], lam=constant_op.constant(np.nan, dtype=dtypes.float32),
+              dtype=dt))
+      self.assertTrue(np.all(np.isnan(sample)))
+    for dt in (dtypes.int32, dtypes.int64):
+      sample = self.evaluate(
+          random_ops.random_poisson(
+              shape=[2], lam=constant_op.constant(np.nan, dtype=dtypes.float32),
+              dtype=dt))
+      self.assertAllEqual([0, 0], sample)
+
+  def testRateExceedingOutputDtypeMax(self):
+    sample_f16 = self.evaluate(
+        random_ops.random_poisson(
+            shape=[2], lam=constant_op.constant(1e5, dtype=dtypes.float32),
+            dtype=dtypes.float16))
+    self.assertAllEqual([np.inf, np.inf], sample_f16)
+    sample_i32 = self.evaluate(
+        random_ops.random_poisson(
+            shape=[2], lam=constant_op.constant(1e12, dtype=dtypes.float64),
+            dtype=dtypes.int32))
+    self.assertAllEqual([np.iinfo(np.int32).max, np.iinfo(np.int32).max],
+                        sample_i32)
+
   def testSizeTooLarge(self):
     with self.assertRaisesRegex((ValueError, errors.InvalidArgumentError),
                                 "overflow"):
