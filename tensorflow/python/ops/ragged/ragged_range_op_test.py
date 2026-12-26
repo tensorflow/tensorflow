@@ -16,6 +16,7 @@
 
 import numpy as np
 
+from tensorflow.python.framework import constant_op
 from tensorflow.python.framework import dtypes
 from tensorflow.python.framework import errors
 from tensorflow.python.framework import test_util
@@ -105,6 +106,13 @@ class RaggedRangeOpTest(test_util.TensorFlowTestCase):
                       ragged_math_ops.range, 0, 5, [[0]])
     self.assertRaises((ValueError, errors.InvalidArgumentError),
                       ragged_math_ops.range, [0], [1, 2])
+
+  def testUnsupportedInferredDtype(self):
+    for dtype in (dtypes.int16, dtypes.uint8, dtypes.float16):
+      with self.assertRaisesRegex(TypeError, 'Unsupported dtype'):
+        ragged_math_ops.range(constant_op.constant([3], dtype=dtype))
+    with self.assertRaisesRegex(TypeError, 'Unsupported dtype int16'):
+      ragged_math_ops.range(0, constant_op.constant([3], dtype=dtypes.int16))
 
   def testKernelErrors(self):
     with self.assertRaisesRegex(errors.InvalidArgumentError,
