@@ -15,16 +15,45 @@ limitations under the License.
 
 #include "xla/hlo/utils/hlo_invariants.h"
 
+#include <bitset>
+#include <cstddef>
 #include <cstdint>
+#include <vector>
 
 #include "absl/algorithm/container.h"
 #include "absl/base/nullability.h"
+#include "absl/container/flat_hash_set.h"
+#include "absl/log/check.h"
+#include "absl/status/status.h"
+#include "absl/strings/str_cat.h"
+#include "absl/strings/string_view.h"
+#include "xla/hlo/ir/hlo_casting_utils.h"
+#include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
+#include "xla/hlo/ir/hlo_module.h"
+#include "xla/hlo/ir/hlo_opcode.h"
+#include "xla/hlo/ir/hlo_print_options.h"
 #include "xla/shape.h"
 #include "xla/xla_data.pb.h"
 
 namespace xla {
+namespace {
+
+absl::Status Violation(absl::string_view reason,
+                       const HloInstruction& instruction) {
+  return absl::InternalError(absl::StrCat(
+      reason, " in computation '", instruction.parent()->name(), "': ",
+      instruction.ToString(HloPrintOptions().set_print_operand_shape(true))));
+}
+
+absl::Status FailedInvariant(const HloInstructionInvariant& invariant,
+                             const HloInstruction& instruction) {
+  return Violation(absl::StrCat("HLO invariant '", invariant.name, "' failed"),
+                   instruction);
+}
+
+}  // namespace
 
 bool IsSimplifiedGather(const HloGatherInstruction* absl_nonnull gather) {
   auto* start_indices = gather->operands()[1];
@@ -58,6 +87,98 @@ bool IsSimplifiedScatter(const HloScatterInstruction* absl_nonnull scatter) {
   return standard_index_vector_dim && num_scatter_dims == 1 &&
          first_dim_not_in_update_window_dims && update_window_dims_sorted &&
          dims.inserted_window_dims().empty();
+}
+
+HloInstructionInvariant NoStableSortInvariant() {
+  return {
+      .name = "no-stable-sort",
+      .opcode = HloOpcode::kSort,
+      .predicate = [](const HloInstruction* instruction) {
+        return !Cast<HloSortInstruction>(instruction)->is_stable();
+      },
+  };
+}
+
+HloInstructionInvariant SimplifiedGatherInvariant() {
+  return {
+      .name = "simplified-gather",
+      .opcode = HloOpcode::kGather,
+      .predicate = [](const HloInstruction* instruction) {
+        return IsSimplifiedGather(Cast<HloGatherInstruction>(instruction));
+      },
+  };
+}
+
+HloInstructionInvariant SimplifiedScatterInvariant() {
+  return {
+      .name = "simplified-scatter",
+      .opcode = HloOpcode::kScatter,
+      .predicate = [](const HloInstruction* instruction) {
+        return IsSimplifiedScatter(Cast<HloScatterInstruction>(instruction));
+      },
+  };
+}
+
+absl::Status VerifyHloInvariants(
+    const HloModule& module, const HloInvariants& invariants,
+    const absl::flat_hash_set<absl::string_view>& execution_threads) {
+  if (invariants.forbidden_opcodes.empty() &&
+      invariants.instruction_invariants.empty()) {
+    return absl::OkStatus();
+  }
+
+  std::bitset<HloOpcodeCount()> checked_opcodes;
+  std::vector<const HloInstructionInvariant*> universal_invariants;
+  for (const HloInstructionInvariant& invariant :
+       invariants.instruction_invariants) {
+    CHECK(invariant.predicate != nullptr)
+        << "HLO invariant '" << invariant.name << "' has a null predicate";
+    if (invariant.opcode.has_value()) {
+      checked_opcodes.set(static_cast<size_t>(*invariant.opcode));
+    } else {
+      universal_invariants.push_back(&invariant);
+    }
+  }
+
+  std::bitset<HloOpcodeCount()> forbidden_opcodes;
+  for (HloOpcode opcode : invariants.forbidden_opcodes) {
+    forbidden_opcodes.set(static_cast<size_t>(opcode));
+  }
+
+  for (const HloComputation* computation : module.computations()) {
+    const absl::string_view thread = computation->execution_thread();
+    if (!HloInstruction::IsThreadIncluded(thread, execution_threads) ||
+        (!invariants.execution_threads.empty() &&
+         !invariants.execution_threads.contains(thread))) {
+      continue;
+    }
+    for (const HloInstructionInfo& info :
+         computation->instructions_with_info()) {
+      const size_t opcode_index = static_cast<size_t>(info.opcode());
+      if (forbidden_opcodes.test(opcode_index)) {
+        return Violation(absl::StrCat("Forbidden opcode '",
+                                      HloOpcodeString(info.opcode()), "'"),
+                         *info);
+      }
+      for (const HloInstructionInvariant* invariant : universal_invariants) {
+        if (!invariant->predicate(info.get())) {
+          return FailedInvariant(*invariant, *info);
+        }
+      }
+      if (!checked_opcodes.test(opcode_index)) {
+        continue;
+      }
+      for (const HloInstructionInvariant& invariant :
+           invariants.instruction_invariants) {
+        if (invariant.opcode == info.opcode() &&
+            !invariant.predicate(info.get())) {
+          return FailedInvariant(invariant, *info);
+        }
+      }
+    }
+  }
+
+  return absl::OkStatus();
 }
 
 }  // namespace xla
