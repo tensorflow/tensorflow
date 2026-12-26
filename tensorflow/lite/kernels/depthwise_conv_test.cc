@@ -176,6 +176,15 @@ class PrepareOnlyDepthwiseConvolutionOpModel : public SingleOpModel {
                      /*allocate_and_delegate=*/false);
   }
 
+  void ResizeTensors(const std::vector<int>& input_shape,
+                     const std::vector<int>& filter_shape,
+                     const std::vector<int>& bias_shape) {
+    ASSERT_EQ(interpreter_->ResizeInputTensor(input_, input_shape), kTfLiteOk);
+    ASSERT_EQ(interpreter_->ResizeInputTensor(filter_, filter_shape),
+              kTfLiteOk);
+    ASSERT_EQ(interpreter_->ResizeInputTensor(bias_, bias_shape), kTfLiteOk);
+  }
+
  private:
   int input_;
   int filter_;
@@ -206,8 +215,79 @@ TEST(DepthwiseConvolutionPrepareSecurityTest, RejectsHybridInputOverflow) {
   PrepareOnlyDepthwiseConvolutionOpModel m(
       ops::builtin::Register_DEPTHWISE_CONVOLUTION_GENERIC_OPT(),
       {TensorType_FLOAT32, {kHugeDim, kHugeDim, 1, 1}},
-      {TensorType_INT8, {1, 1, 1, 1}, -1.0f, 1.0f}, {TensorType_FLOAT32, {}},
-      Padding_VALID);
+      {TensorType_INT8,
+       {1, 1, 1, 1},
+       /*min=*/0.0f,
+       /*max=*/0.0f,
+       /*scale=*/1.0f,
+       /*zero_point=*/0},
+      {TensorType_FLOAT32, {}}, Padding_VALID);
+
+  EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+}
+
+TEST(DepthwiseConvolutionPrepareSecurityTest,
+     RejectsHybridPerChannelWrongQuantizedDimension) {
+  PrepareOnlyDepthwiseConvolutionOpModel m(
+      ops::builtin::Register_DEPTHWISE_CONVOLUTION_GENERIC_OPT(),
+      {TensorType_FLOAT32, {1, 3, 3, 8}},
+      {TensorType_INT8,
+       {1, 3, 3, 8},
+       /*min=*/0.0f,
+       /*max=*/0.0f,
+       /*scale=*/0.0f,
+       /*zero_point=*/0,
+       /*per_channel_quantization=*/true,
+       /*per_channel_quantization_scales=*/{0.5f, 0.5f, 0.5f},
+       /*per_channel_quantization_offsets=*/{0, 0, 0},
+       /*channel_index=*/1},
+      {TensorType_FLOAT32, {}}, Padding_VALID);
+
+  EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+}
+
+TEST(DepthwiseConvolutionPrepareSecurityTest,
+     RejectsHybridPerChannelWrongScaleCount) {
+  PrepareOnlyDepthwiseConvolutionOpModel m(
+      ops::builtin::Register_DEPTHWISE_CONVOLUTION_GENERIC_OPT(),
+      {TensorType_FLOAT32, {1, 3, 3, 2}},
+      {TensorType_INT8,
+       {1, 3, 3, 2},
+       /*min=*/0.0f,
+       /*max=*/0.0f,
+       /*scale=*/0.0f,
+       /*zero_point=*/0,
+       /*per_channel_quantization=*/true,
+       /*per_channel_quantization_scales=*/{0.5f, 0.5f},
+       /*per_channel_quantization_offsets=*/{0, 0},
+       /*channel_index=*/3},
+      {TensorType_FLOAT32, {}}, Padding_VALID);
+  // Resize tensors after FlatBuffer parsing so Prepare hits scale_size check.
+  m.ResizeTensors({1, 3, 3, 8}, {1, 3, 3, 8}, {8});
+
+  EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+}
+
+TEST(DepthwiseConvolutionPrepareSecurityTest, RejectsHybridNonAffineFilter) {
+  PrepareOnlyDepthwiseConvolutionOpModel m(
+      ops::builtin::Register_DEPTHWISE_CONVOLUTION_GENERIC_OPT(),
+      {TensorType_FLOAT32, {1, 3, 3, 8}}, {TensorType_INT8, {1, 3, 3, 8}},
+      {TensorType_FLOAT32, {}}, Padding_VALID);
+
+  EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+}
+
+TEST(DepthwiseConvolutionPrepareSecurityTest, RejectsHybridNonZeroZeroPoint) {
+  PrepareOnlyDepthwiseConvolutionOpModel m(
+      ops::builtin::Register_DEPTHWISE_CONVOLUTION_GENERIC_OPT(),
+      {TensorType_FLOAT32, {1, 3, 3, 8}},
+      {TensorType_INT8,
+       {1, 3, 3, 8},
+       /*min=*/0.0f,
+       /*max=*/0.0f,
+       /*scale=*/0.5f,
+       /*zero_point=*/1},
+      {TensorType_FLOAT32, {}}, Padding_VALID);
 
   EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
 }
