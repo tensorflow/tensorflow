@@ -438,16 +438,16 @@ class SegmentMinOrMaxGradientTest(test.TestCase):
 
 
 @test_util.run_all_in_graph_and_eager_modes
-class SegmentProdGradientTest(test.TestCase):
+class SegmentProdGradientTest(test.TestCase, parameterized.TestCase):
 
-  def _run_gradient_check(self, data, segment_ids):
+  def _run_gradient_check(self, data, segment_ids, tol=2e-4):
 
     def _segment_prod(x):
       return math_ops.segment_prod(x, segment_ids)
 
     err = gradient_checker_v2.max_error(
         *gradient_checker_v2.compute_gradient(_segment_prod, [data]))
-    self.assertLess(err, 2e-4)
+    self.assertLess(err, tol)
 
   def testSegmentProdGradientWithoutOverlap(self):
     data = constant_op.constant([[1, 2, 3, 4], [4, 3, 2, 1], [5, 6, 7, 8]],
@@ -472,6 +472,48 @@ class SegmentProdGradientTest(test.TestCase):
                                 dtype=dtypes.float32)
     segment_ids = constant_op.constant([0, 0, 2], dtype=dtypes.int64)
     self._run_gradient_check(data, segment_ids)
+
+  @parameterized.parameters(dtypes.complex64, dtypes.complex128)
+  def testSegmentProdGradientComplex(self, dtype):
+    tol = 2e-3 if dtype == dtypes.complex64 else 1e-6
+    data = constant_op.constant(
+        [
+            [1.0 + 2.0j, 0.0 + 0.0j, 2.0 - 1.0j, 0.0 + 0.0j],
+            [0.5 - 1.5j, 1.5 + 0.5j, 0.0 + 0.0j, 0.0 + 0.0j],
+            [0.0 + 0.0j, 0.0 + 0.0j, 1.0 + 1.0j, 0.5 + 1.5j],
+            [2.0 + 0.5j, -1.0 + 2.0j, 0.5 - 0.5j, 1.0 - 1.0j],
+        ],
+        dtype=dtype,
+    )
+    segment_ids = constant_op.constant([0, 0, 1, 3], dtype=dtypes.int64)
+    self._run_gradient_check(data, segment_ids, tol=tol)
+
+
+@test_util.run_all_in_graph_and_eager_modes
+class UnsortedSegmentProdGradientTest(test.TestCase, parameterized.TestCase):
+
+  @parameterized.parameters(dtypes.complex64, dtypes.complex128)
+  def testUnsortedSegmentProdGradientComplex(self, dtype):
+    tol = 2e-3 if dtype == dtypes.complex64 else 1e-6
+    data = constant_op.constant(
+        [
+            [1.0 + 2.0j, 0.0 + 0.0j, 0.0 + 0.0j, 1.5 - 0.5j],
+            [0.5 - 1.5j, 2.0 + 1.0j, 0.0 + 0.0j, 0.0 + 0.0j],
+            [-1.0 + 0.5j, 1.5 - 0.5j, 2.0 - 1.0j, 0.5 + 1.0j],
+            [0.25 + 1.25j, 0.0 + 0.0j, 1.0 + 0.5j, 0.0 + 0.0j],
+        ],
+        dtype=dtype,
+    )
+    segment_ids = constant_op.constant([2, 0, -1, 0], dtype=dtypes.int64)
+    num_segments = 4
+
+    def _unsorted_segment_prod(x):
+      return math_ops.unsorted_segment_prod(x, segment_ids, num_segments)
+
+    err = gradient_checker_v2.max_error(
+        *gradient_checker_v2.compute_gradient(_unsorted_segment_prod, [data])
+    )
+    self.assertLess(err, tol)
 
 
 class FloorModGradientTest(test.TestCase):
@@ -516,7 +558,7 @@ class DivNoNanGradientTest(test.TestCase):
       self.assertAllClose(dy, np.zeros(y.shape.as_list()))
 
 
-class MulNoNanGradientTest(test.TestCase):
+class MulNoNanGradientTest(test.TestCase, parameterized.TestCase):
 
   @test_util.run_deprecated_v1
   def testBasicGradient(self):
@@ -540,8 +582,49 @@ class MulNoNanGradientTest(test.TestCase):
       self.assertAllClose(dx, np.zeros(x.shape.as_list()))
       self.assertAllClose(dy, x_vals)
 
+  @parameterized.parameters(dtypes.complex64, dtypes.complex128)
+  @test_util.run_in_graph_and_eager_modes
+  def testComplexGradientEqualShapes(self, dtype):
+    tol = 2e-3 if dtype == dtypes.complex64 else 1e-6
+    x = constant_op.constant([1.5 + 2.0j, -0.5 + 1.0j], dtype=dtype)
+    y = constant_op.constant([0.5 - 1.5j, 2.0 + 0.5j], dtype=dtype)
+    err = gradient_checker_v2.max_error(
+        *gradient_checker_v2.compute_gradient(math_ops.mul_no_nan, [x, y])
+    )
+    self.assertLess(err, tol)
 
-class XlogyTest(test.TestCase):
+  @parameterized.parameters(dtypes.complex64, dtypes.complex128)
+  @test_util.run_in_graph_and_eager_modes
+  def testComplexGradientBroadcast(self, dtype):
+    tol = 2e-3 if dtype == dtypes.complex64 else 1e-6
+    x = constant_op.constant(
+        [[1.0 + 2.0j, -0.5 + 1.5j], [2.0 - 1.0j, 0.5 + 0.5j]], dtype=dtype
+    )
+    y = constant_op.constant([[0.5 - 1.0j, -1.5 + 0.5j]], dtype=dtype)
+    err = gradient_checker_v2.max_error(
+        *gradient_checker_v2.compute_gradient(math_ops.mul_no_nan, [x, y])
+    )
+    self.assertLess(err, tol)
+
+  @parameterized.parameters(dtypes.complex64, dtypes.complex128)
+  @test_util.run_in_graph_and_eager_modes
+  def testComplexGradientWithRhsIsZero(self, dtype):
+    x_vals = [0.0 + 0.0j, 1.0 + 2.0j, complex(np.nan, 1.0)]
+    x = constant_op.constant(x_vals, dtype=dtype)
+    y = array_ops.zeros_like(x, dtype=dtype)
+    with backprop.GradientTape() as tape:
+      tape.watch([x, y])
+      out = math_ops.mul_no_nan(x, y)
+    dx, dy = self.evaluate(tape.gradient(out, [x, y]))
+    self.assertAllClose(
+        dx, np.zeros(x.shape.as_list(), dtype=dtype.as_numpy_dtype)
+    )
+    self.assertAllClose(
+        dy, np.conj(np.array(x_vals, dtype=dtype.as_numpy_dtype))
+    )
+
+
+class XlogyTest(test.TestCase, parameterized.TestCase):
 
   def _xlogy_gradients(self, x, y):
     xlogy_xgrad = self.evaluate(gradients.gradients(math_ops.xlogy(x, y), x)[0])
@@ -593,8 +676,35 @@ class XlogyTest(test.TestCase):
       zero = self.evaluate(x)
       self.assertAllClose(zero, xlogy_ygrad)
 
+  @parameterized.parameters(dtypes.complex64, dtypes.complex128)
+  @test_util.run_in_graph_and_eager_modes
+  def testComplexGrad(self, dtype):
+    tol = 2e-3 if dtype == dtypes.complex64 else 1e-6
+    x = constant_op.constant(
+        [[1.5 + 0.5j, -0.5 + 1.5j], [0.25 - 0.75j, 1.0 + 1.0j]], dtype=dtype
+    )
+    y = constant_op.constant([[1.5 + 1.0j, 2.0 - 0.5j]], dtype=dtype)
+    err = gradient_checker_v2.max_error(
+        *gradient_checker_v2.compute_gradient(math_ops.xlogy, [x, y])
+    )
+    self.assertLess(err, tol)
 
-class Xlog1pyTest(test.TestCase):
+  @parameterized.parameters(dtypes.complex64, dtypes.complex128)
+  @test_util.run_in_graph_and_eager_modes
+  def testComplexZeroXAndNegativeRealYGrad(self, dtype):
+    x = constant_op.constant([0.0 + 0.0j, 1.0 + 0.5j], dtype=dtype)
+    y = constant_op.constant([1.5 + 2.0j, -2.0 + 0.0j], dtype=dtype)
+    with backprop.GradientTape() as tape:
+      tape.watch([x, y])
+      out = math_ops.xlogy(x, y)
+    dx, dy = self.evaluate(tape.gradient(out, [x, y]))
+    y_np = np.array([1.5 + 2.0j, -2.0 + 0.0j], dtype=dtype.as_numpy_dtype)
+    x_np = np.array([0.0 + 0.0j, 1.0 + 0.5j], dtype=dtype.as_numpy_dtype)
+    self.assertAllClose(np.conj(np.log(y_np)), dx)
+    self.assertAllClose(np.conj(x_np / y_np), dy)
+
+
+class Xlog1pyTest(test.TestCase, parameterized.TestCase):
 
   def _xlog1py_gradients(self, x, y):
     xlog1py_xgrad = self.evaluate(
@@ -648,8 +758,35 @@ class Xlog1pyTest(test.TestCase):
       zero = self.evaluate(x)
       self.assertAllClose(zero, xlog1py_ygrad)
 
+  @parameterized.parameters(dtypes.complex64, dtypes.complex128)
+  @test_util.run_in_graph_and_eager_modes
+  def testComplexGrad(self, dtype):
+    tol = 2e-3 if dtype == dtypes.complex64 else 1e-6
+    x = constant_op.constant(
+        [[1.5 + 0.5j, -0.5 + 1.5j], [0.25 - 0.75j, 1.0 + 1.0j]], dtype=dtype
+    )
+    y = constant_op.constant([[0.5 + 1.0j, 1.5 - 0.5j]], dtype=dtype)
+    err = gradient_checker_v2.max_error(
+        *gradient_checker_v2.compute_gradient(math_ops.xlog1py, [x, y])
+    )
+    self.assertLess(err, tol)
 
-class XdivyTest(test.TestCase):
+  @parameterized.parameters(dtypes.complex64, dtypes.complex128)
+  @test_util.run_in_graph_and_eager_modes
+  def testComplexZeroXAndNegativeRealYGrad(self, dtype):
+    x = constant_op.constant([0.0 + 0.0j, 1.0 + 0.5j], dtype=dtype)
+    y = constant_op.constant([1.5 + 2.0j, -2.0 + 0.0j], dtype=dtype)
+    with backprop.GradientTape() as tape:
+      tape.watch([x, y])
+      out = math_ops.xlog1py(x, y)
+    dx, dy = self.evaluate(tape.gradient(out, [x, y]))
+    y_np = np.array([1.5 + 2.0j, -2.0 + 0.0j], dtype=dtype.as_numpy_dtype)
+    x_np = np.array([0.0 + 0.0j, 1.0 + 0.5j], dtype=dtype.as_numpy_dtype)
+    self.assertAllClose(np.conj(np.log1p(y_np)), dx)
+    self.assertAllClose(np.conj(x_np / (1.0 + y_np)), dy)
+
+
+class XdivyTest(test.TestCase, parameterized.TestCase):
 
   def _xdivy_gradients(self, x, y):
     xdivy_xgrad = self.evaluate(gradients.gradients(math_ops.xdivy(x, y), x)[0])
@@ -710,9 +847,35 @@ class XdivyTest(test.TestCase):
     grad = tape.gradient(z, x)
     self.assertAllClose(0.5, self.evaluate(grad))
 
+  @parameterized.parameters(dtypes.complex64, dtypes.complex128)
+  @test_util.run_in_graph_and_eager_modes
+  def testComplexGrad(self, dtype):
+    tol = 2e-3 if dtype == dtypes.complex64 else 1e-6
+    x = constant_op.constant(
+        [[1.5 + 0.5j, -0.5 + 1.5j], [0.25 - 0.75j, 1.0 + 1.0j]], dtype=dtype
+    )
+    y = constant_op.constant([[1.5 + 1.0j, 2.0 - 0.5j]], dtype=dtype)
+    err = gradient_checker_v2.max_error(
+        *gradient_checker_v2.compute_gradient(math_ops.xdivy, [x, y])
+    )
+    self.assertLess(err, tol)
+
+  @parameterized.parameters(dtypes.complex64, dtypes.complex128)
+  @test_util.run_in_graph_and_eager_modes
+  def testComplexZeroXGrad(self, dtype):
+    x = constant_op.constant(0.0 + 0.0j, dtype=dtype)
+    y = constant_op.constant(1.5 + 2.0j, dtype=dtype)
+    with backprop.GradientTape() as tape:
+      tape.watch([x, y])
+      out = math_ops.xdivy(x, y)
+    dx, dy = self.evaluate(tape.gradient(out, [x, y]))
+    y_np = np.array(1.5 + 2.0j, dtype=dtype.as_numpy_dtype)
+    self.assertAllClose(np.conj(1.0 / y_np), dx)
+    self.assertAllClose(np.array(0.0 + 0.0j, dtype=dtype.as_numpy_dtype), dy)
+
 
 @test_util.run_all_in_graph_and_eager_modes
-class CumprodGradTest(test.TestCase):
+class CumprodGradTest(test.TestCase, parameterized.TestCase):
 
   def _cumprod_grad(
       self, values, axis=0, exclusive=False, reverse=False, dtype=dtypes.float64
@@ -812,6 +975,28 @@ class CumprodGradTest(test.TestCase):
             expected,
             self._cumprod_grad(values, exclusive=exclusive, reverse=reverse),
         )
+
+  @parameterized.product(
+      dtype=(dtypes.complex64, dtypes.complex128),
+      exclusive=(False, True),
+      reverse=(False, True),
+  )
+  def testCumprodGradientComplex(self, dtype, exclusive, reverse):
+    tol = 2e-3 if dtype == dtypes.complex64 else 1e-6
+    values = [
+        [1.0 + 1.5j, 0.5 - 1.0j, 1.5 + 0.5j],
+        [1.0 + 0.5j, 0.0 + 0.0j, 0.5 - 1.5j],
+        [0.0 + 0.0j, 1.5 + 0.5j, 0.0 + 0.0j],
+    ]
+    x = constant_op.constant(values, dtype=dtype)
+
+    def _cumprod(t):
+      return math_ops.cumprod(t, axis=1, exclusive=exclusive, reverse=reverse)
+
+    err = gradient_checker_v2.max_error(
+        *gradient_checker_v2.compute_gradient(_cumprod, [x])
+    )
+    self.assertLess(err, tol)
 
 
 @test_util.run_all_in_graph_and_eager_modes
