@@ -276,7 +276,10 @@ class QuantizeAndDequantizeV3Op : public OpKernel {
 
   void Compute(OpKernelContext* ctx) override {
     const Tensor& input = ctx->input(0);
-    OP_REQUIRES(ctx, -input.dims() <= axis_ && axis_ < input.dims(),
+    OP_REQUIRES(ctx, axis_ >= -1,
+                absl::InvalidArgumentError(
+                    absl::StrCat("Axis must be at least -1. Found ", axis_)));
+    OP_REQUIRES(ctx, axis_ < input.dims(),
                 absl::InvalidArgumentError(absl::StrCat(
                     "Axis requested is larger than input dimensions. Axis: ",
                     axis_, " Input Dimensions: ", input.dims())));
