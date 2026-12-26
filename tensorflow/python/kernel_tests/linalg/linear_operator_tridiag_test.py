@@ -14,6 +14,7 @@
 # ==============================================================================
 
 from tensorflow.python.framework import config
+from tensorflow.python.framework import dtypes
 from tensorflow.python.framework import test_util
 from tensorflow.python.ops import array_ops
 from tensorflow.python.ops import array_ops_stack
@@ -122,6 +123,15 @@ class LinearOperatorTriDiagCompactTest(
         diagonals_format='compact')
 
   @test_util.disable_xla('Current implementation does not yet support pivoting')
+  def test_invalid_compact_shape_raises(self):
+    for shape in ([2, 4], [5, 4, 4]):
+      with self.assertRaisesRegex(ValueError, "size 3"):
+        linalg_lib.LinearOperatorTridiag(
+            array_ops.ones(shape), diagonals_format="compact")
+    with self.assertRaisesRegex(ValueError, "rank at least 2"):
+      linalg_lib.LinearOperatorTridiag(
+          array_ops.ones([4]), diagonals_format="compact")
+
   def test_tape_safe(self):
     diag = variables_module.Variable([[3., 6., 2.], [2., 4., 2.], [5., 1., 2.]])
     operator = linalg_lib.LinearOperatorTridiag(
@@ -160,6 +170,20 @@ class LinearOperatorTriDiagSequenceTest(
         diagonals_format='sequence')
 
   @test_util.disable_xla('Current implementation does not yet support pivoting')
+  def test_invalid_number_of_diagonals_raises(self):
+    for n in (0, 1, 2, 4):
+      with self.assertRaisesRegex(ValueError, "list of 3"):
+        linalg_lib.LinearOperatorTridiag(
+            [array_ops.ones([3])] * n, diagonals_format="sequence")
+
+  def test_mismatched_diagonal_dtypes_raises(self):
+    with self.assertRaisesRegex(TypeError, "same dtype"):
+      linalg_lib.LinearOperatorTridiag(
+          [array_ops.ones([3], dtype=dtypes.float32),
+           array_ops.ones([3], dtype=dtypes.float64),
+           array_ops.ones([3], dtype=dtypes.float32)],
+          diagonals_format="sequence")
+
   def test_tape_safe(self):
     diagonals = [
         variables_module.Variable([3., 6., 2.]),
