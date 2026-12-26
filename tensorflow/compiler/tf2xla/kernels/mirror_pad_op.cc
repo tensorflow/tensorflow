@@ -58,10 +58,23 @@ class MirrorPadOp : public XlaOpKernel {
 
       // Padding amounts on each side must be no more than the size of the
       // original shape.
-      TF_RET_CHECK(lhs_padding >= 0 &&
-                   lhs_padding <= dim_size - excluded_edges);
-      TF_RET_CHECK(rhs_padding >= 0 &&
-                   rhs_padding <= dim_size - excluded_edges);
+      if (lhs_padding < 0 || rhs_padding < 0) {
+        return errors::InvalidArgument("paddings must be non-negative: ",
+                                       lhs_padding, " ", rhs_padding);
+      }
+      if (mode == MirrorPadMode::SYMMETRIC) {
+        if (lhs_padding > dim_size || rhs_padding > dim_size) {
+          return errors::InvalidArgument(
+              "paddings must be no greater than the dimension size: ",
+              lhs_padding, ", ", rhs_padding, " greater than ", dim_size);
+        }
+      } else {  // MirrorPadMode::REFLECT
+        if (lhs_padding >= dim_size || rhs_padding >= dim_size) {
+          return errors::InvalidArgument(
+              "paddings must be less than the dimension size: ", lhs_padding,
+              ", ", rhs_padding, " not less than ", dim_size);
+        }
+      }
 
       auto lhs_pad =
           xla::SliceInDim(t_rev, dim_size - excluded_edges - lhs_padding,
