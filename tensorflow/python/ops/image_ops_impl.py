@@ -2373,7 +2373,8 @@ def adjust_contrast(images, contrast_factor):
     # Remember original dtype to so we can convert back if needed
     orig_dtype = images.dtype
 
-    if orig_dtype in (dtypes.float16, dtypes.float32):
+    # The CPU kernel only supports float32, so float16 is converted as well.
+    if orig_dtype == dtypes.float32:
       flt_images = images
     else:
       flt_images = convert_image_dtype(images, dtypes.float32)
@@ -2896,7 +2897,8 @@ def adjust_hue(image, delta, name=None):
     image = ops.convert_to_tensor(image, name='image')
     # Remember original dtype to so we can convert back if needed
     orig_dtype = image.dtype
-    if orig_dtype in (dtypes.float16, dtypes.float32):
+    # The CPU kernel only supports float32, so float16 is converted as well.
+    if orig_dtype == dtypes.float32:
       flt_image = image
     else:
       flt_image = convert_image_dtype(image, dtypes.float32)
@@ -3248,7 +3250,8 @@ def adjust_saturation(image, saturation_factor, name=None):
     image = ops.convert_to_tensor(image, name='image')
     # Remember original dtype to so we can convert back if needed
     orig_dtype = image.dtype
-    if orig_dtype in (dtypes.float16, dtypes.float32):
+    # The CPU kernel only supports float32, so float16 is converted as well.
+    if orig_dtype == dtypes.float32:
       flt_image = image
     else:
       flt_image = convert_image_dtype(image, dtypes.float32)
