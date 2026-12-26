@@ -26,6 +26,7 @@ limitations under the License.
 #include <numeric>
 #include <string>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -1644,6 +1645,303 @@ TYPED_TEST(StridedSliceOpTest, NoopOffset) {
   EXPECT_THAT(m.GetOutputShape(), ElementsAreArray({2, 3}));
   EXPECT_THAT(m.GetOutput(), ElementsAreTypedArray<TypeParam>(
                                  CastVector<TypeParam>({3, 2, 1, 6, 5, 4})));
+}
+
+template <typename T>
+class ConstParamsStridedSliceOpModel : public SingleOpModel {
+ public:
+  ConstParamsStridedSliceOpModel(const std::vector<int>& input_shape,
+                                 const std::vector<int>& begin_data,
+                                 const std::vector<int>& end_data,
+                                 const std::vector<int>& strides_data,
+                                 int begin_mask, int end_mask,
+                                 bool offset = false) {
+    input_ = AddInput({GetTensorType<T>(), input_shape});
+    const std::initializer_list<int> param_shape = {
+        static_cast<int>(begin_data.size())};
+    begin_ = AddConstInput(TensorType_INT32, begin_data, param_shape);
+    end_ = AddConstInput(TensorType_INT32, end_data, param_shape);
+    strides_ = AddConstInput(TensorType_INT32, strides_data, param_shape);
+    output_ = AddOutput(GetTensorType<T>());
+    SetBuiltinOp(BuiltinOperator_STRIDED_SLICE,
+                 BuiltinOptions_StridedSliceOptions,
+                 CreateStridedSliceOptions(builder_, begin_mask, end_mask,
+                                           /*ellipsis_mask=*/0,
+                                           /*new_axis_mask=*/0,
+                                           /*shrink_axis_mask=*/0, offset)
+                     .Union());
+    BuildInterpreter({input_shape, param_shape, param_shape, param_shape});
+  }
+
+  TfLiteStatus ResizeInput(const std::vector<int>& dims) {
+    TF_LITE_ENSURE_STATUS(interpreter_->ResizeInputTensor(input_, dims));
+    return AllocateTensors();
+  }
+
+  void SetInput(const std::vector<T>& data) { PopulateTensor<T>(input_, data); }
+  std::vector<T> GetOutput() { return ExtractVector<T>(output_); }
+  std::vector<int> GetOutputShape() { return GetTensorShape(output_); }
+
+ private:
+  int input_;
+  int begin_;
+  int end_;
+  int strides_;
+  int output_;
+};
+
+class ConcatStridedSliceReshapeOpModel : public SingleOpModel {
+ public:
+  ConcatStridedSliceReshapeOpModel() {
+    auto dynamic_tensor = [](std::vector<int> shape,
+                             std::vector<int> shape_signature) {
+      TensorData data(TensorType_FLOAT32, std::move(shape));
+      data.shape_signature = std::move(shape_signature);
+      return data;
+    };
+    state_ = AddInput({TensorType_FLOAT32, {1, 3, 1, 2}});
+    update_ = AddInput(dynamic_tensor({1, 1, 1, 2}, {1, -1, 1, 2}));
+    const int begin =
+        AddConstInput(TensorType_INT32, {0, -3, 0, 0}, /*shape=*/{4});
+    const int end =
+        AddConstInput(TensorType_INT32, {0, 0, 1, 2}, /*shape=*/{4});
+    const int strides =
+        AddConstInput(TensorType_INT32, {1, 1, 1, 1}, /*shape=*/{4});
+    const int target_shape =
+        AddConstInput(TensorType_INT32, {1, 3, 1, 2}, /*shape=*/{4});
+
+    const int concat_out =
+        AddTensor<float>(dynamic_tensor({1, 1, 1, 2}, {1, -1, 1, 2}),
+                         /*data=*/nullptr, /*size=*/0);
+    const int slice_out =
+        AddTensor<float>(dynamic_tensor({1, 1, 1, 2}, {1, -1, 1, 2}),
+                         /*data=*/nullptr, /*size=*/0);
+    output_ = AddOutput({TensorType_FLOAT32, {1, 3, 1, 2}});
+
+    opcodes_.push_back(
+        CreateOperatorCode(builder_, BuiltinOperator_CONCATENATION, 0, 0));
+    opcodes_.push_back(
+        CreateOperatorCode(builder_, BuiltinOperator_STRIDED_SLICE, 0, 0));
+    opcodes_.push_back(
+        CreateOperatorCode(builder_, BuiltinOperator_RESHAPE, 0, 0));
+
+    operators_.push_back(CreateOperator(
+        builder_, /*opcode_index=*/0,
+        builder_.CreateVector<int32_t>({state_, update_}),
+        builder_.CreateVector<int32_t>({concat_out}),
+        BuiltinOptions_ConcatenationOptions,
+        CreateConcatenationOptions(builder_, /*axis=*/1).Union()));
+    operators_.push_back(CreateOperator(
+        builder_, /*opcode_index=*/1,
+        builder_.CreateVector<int32_t>({concat_out, begin, end, strides}),
+        builder_.CreateVector<int32_t>({slice_out}),
+        BuiltinOptions_StridedSliceOptions,
+        CreateStridedSliceOptions(builder_, /*begin_mask=*/0b1101,
+                                  /*end_mask=*/0b1111)
+            .Union()));
+    operators_.push_back(CreateOperator(
+        builder_, /*opcode_index=*/2,
+        builder_.CreateVector<int32_t>({slice_out, target_shape}),
+        builder_.CreateVector<int32_t>({output_}), BuiltinOptions_NONE, 0));
+
+    BuildInterpreter({{1, 3, 1, 2}, {1, 1, 1, 2}});
+  }
+
+  TfLiteStatus ResizeUpdate(int frames) {
+    TF_LITE_ENSURE_STATUS(
+        interpreter_->ResizeInputTensor(update_, {1, frames, 1, 2}));
+    return AllocateTensors();
+  }
+
+  void SetState(const std::vector<float>& data) {
+    PopulateTensor<float>(state_, data);
+  }
+  void SetUpdate(const std::vector<float>& data) {
+    PopulateTensor<float>(update_, data);
+  }
+  std::vector<float> GetOutput() { return ExtractVector<float>(output_); }
+  std::vector<int> GetOutputShape() { return GetTensorShape(output_); }
+
+ private:
+  int state_;
+  int update_;
+  int output_;
+};
+
+TEST(StridedSliceOpConstParamsTest, ResizeNegativeBeginEndMask) {
+  ConstParamsStridedSliceOpModel<float> m({1, 1, 1, 2}, {0, -3, 0, 0},
+                                          {0, 0, 1, 2}, {1, 1, 1, 1},
+                                          /*begin_mask=*/0b1101,
+                                          /*end_mask=*/0b1111);
+
+  m.SetInput({10, 11});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutputShape(), ElementsAreArray({1, 1, 1, 2}));
+  EXPECT_THAT(m.GetOutput(), ElementsAreArray({10, 11}));
+
+  ASSERT_EQ(m.ResizeInput({1, 5, 1, 2}), kTfLiteOk);
+  m.SetInput({0, 1, 2, 3, 4, 5, 6, 7, 8, 9});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutputShape(), ElementsAreArray({1, 3, 1, 2}));
+  EXPECT_THAT(m.GetOutput(), ElementsAreArray({4, 5, 6, 7, 8, 9}));
+
+  ASSERT_EQ(m.ResizeInput({1, 4, 1, 2}), kTfLiteOk);
+  m.SetInput({0, 1, 2, 3, 4, 5, 6, 7});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutputShape(), ElementsAreArray({1, 3, 1, 2}));
+  EXPECT_THAT(m.GetOutput(), ElementsAreArray({2, 3, 4, 5, 6, 7}));
+}
+
+TEST(StridedSliceOpConstParamsTest, ResizeNegativeBeginMinusOne) {
+  ConstParamsStridedSliceOpModel<float> m({1, 1, 2, 1}, {0, -1, 0, 0},
+                                          {0, 0, 2, 1}, {1, 1, 1, 1},
+                                          /*begin_mask=*/0b1101,
+                                          /*end_mask=*/0b1111);
+
+  m.SetInput({1, 2});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutputShape(), ElementsAreArray({1, 1, 2, 1}));
+  EXPECT_THAT(m.GetOutput(), ElementsAreArray({1, 2}));
+
+  ASSERT_EQ(m.ResizeInput({1, 4, 2, 1}), kTfLiteOk);
+  m.SetInput({1, 2, 3, 4, 5, 6, 7, 8});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutputShape(), ElementsAreArray({1, 1, 2, 1}));
+  EXPECT_THAT(m.GetOutput(), ElementsAreArray({7, 8}));
+}
+
+TEST(StridedSliceOpConstParamsTest, ResizeNegativeBeginAndEnd) {
+  ConstParamsStridedSliceOpModel<float> m({1, 4}, {0, -3}, {0, -1}, {1, 1},
+                                          /*begin_mask=*/0b01,
+                                          /*end_mask=*/0b01);
+
+  m.SetInput({0, 1, 2, 3});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutputShape(), ElementsAreArray({1, 2}));
+  EXPECT_THAT(m.GetOutput(), ElementsAreArray({1, 2}));
+
+  ASSERT_EQ(m.ResizeInput({1, 6}), kTfLiteOk);
+  m.SetInput({0, 1, 2, 3, 4, 5});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutputShape(), ElementsAreArray({1, 2}));
+  EXPECT_THAT(m.GetOutput(), ElementsAreArray({3, 4}));
+}
+
+TEST(StridedSliceOpConstParamsTest, ResizeWithStride) {
+  ConstParamsStridedSliceOpModel<float> m({1, 2}, {0, -4}, {0, 0}, {1, 2},
+                                          /*begin_mask=*/0b01,
+                                          /*end_mask=*/0b11);
+
+  m.SetInput({10, 20});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutputShape(), ElementsAreArray({1, 1}));
+  EXPECT_THAT(m.GetOutput(), ElementsAreArray({10}));
+
+  ASSERT_EQ(m.ResizeInput({1, 6}), kTfLiteOk);
+  m.SetInput({0, 1, 2, 3, 4, 5});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutputShape(), ElementsAreArray({1, 2}));
+  EXPECT_THAT(m.GetOutput(), ElementsAreArray({2, 4}));
+}
+
+TEST(StridedSliceOpConstParamsTest, ResizeOffsetPositive) {
+  ConstParamsStridedSliceOpModel<float> m({4}, {1}, {2}, {1}, /*begin_mask=*/0,
+                                          /*end_mask=*/0, /*offset=*/true);
+
+  m.SetInput({10, 20, 30, 40});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutputShape(), ElementsAreArray({2}));
+  EXPECT_THAT(m.GetOutput(), ElementsAreArray({20, 30}));
+
+  ASSERT_EQ(m.ResizeInput({6}), kTfLiteOk);
+  m.SetInput({10, 20, 30, 40, 50, 60});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutputShape(), ElementsAreArray({2}));
+  EXPECT_THAT(m.GetOutput(), ElementsAreArray({20, 30}));
+}
+
+TEST(StridedSliceOpConstParamsTest, ConcatStridedSliceReshapeDynamicShape) {
+  ConcatStridedSliceReshapeOpModel m;
+
+  m.SetState({1, 2, 3, 4, 5, 6});
+  m.SetUpdate({7, 8});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutputShape(), ElementsAreArray({1, 3, 1, 2}));
+  EXPECT_THAT(m.GetOutput(), ElementsAreArray({3, 4, 5, 6, 7, 8}));
+
+  ASSERT_EQ(m.ResizeUpdate(2), kTfLiteOk);
+  m.SetState({1, 2, 3, 4, 5, 6});
+  m.SetUpdate({7, 8, 9, 10});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutputShape(), ElementsAreArray({1, 3, 1, 2}));
+  EXPECT_THAT(m.GetOutput(), ElementsAreArray({5, 6, 7, 8, 9, 10}));
+
+  ASSERT_EQ(m.ResizeUpdate(4), kTfLiteOk);
+  m.SetState({1, 2, 3, 4, 5, 6});
+  m.SetUpdate({7, 8, 9, 10, 11, 12, 13, 14});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutputShape(), ElementsAreArray({1, 3, 1, 2}));
+  EXPECT_THAT(m.GetOutput(), ElementsAreArray({9, 10, 11, 12, 13, 14}));
+}
+
+TEST(StridedSliceOpConstParamsTest, ResizeRankChange) {
+  // Shrinking or growing input rank relative to the parameter tensor length
+  // either fails cleanly (e.g., delegates requiring matching rank) or slices
+  // the matching prefix axes without out-of-bounds reads.
+  {
+    ConstParamsStridedSliceOpModel<float> m({2, 2}, {0, 0}, {2, 2}, {1, 1},
+                                            /*begin_mask=*/0, /*end_mask=*/0);
+    if (m.ResizeInput({4}) == kTfLiteOk) {
+      m.SetInput({1, 2, 3, 4});
+      ASSERT_EQ(m.Invoke(), kTfLiteOk);
+      EXPECT_THAT(m.GetOutputShape(), ElementsAreArray({2}));
+      EXPECT_THAT(m.GetOutput(), ElementsAreArray({1, 2}));
+    }
+  }
+  {
+    ConstParamsStridedSliceOpModel<float> m({4}, {0}, {2}, {1},
+                                            /*begin_mask=*/0, /*end_mask=*/0);
+    if (m.ResizeInput({2, 2}) == kTfLiteOk) {
+      m.SetInput({1, 2, 3, 4});
+      ASSERT_EQ(m.Invoke(), kTfLiteOk);
+      EXPECT_THAT(m.GetOutputShape(), ElementsAreArray({2, 2}));
+      EXPECT_THAT(m.GetOutput(), ElementsAreArray({1, 2, 3, 4}));
+    }
+  }
+}
+
+TEST(StridedSliceOpConstParamsTest, ZeroEndWithoutEndMaskInt32) {
+  ConstParamsStridedSliceOpModel<int32_t> m({4}, {0}, {0}, {1},
+                                            /*begin_mask=*/0, /*end_mask=*/0);
+
+  m.SetInput({1, 2, 3, 4});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutputShape(), ElementsAreArray({0}));
+  EXPECT_THAT(m.GetOutput(), IsEmpty());
+}
+
+TEST(StridedSliceOpConstParamsTest, OffsetNegativeBeginInt32) {
+  ConstParamsStridedSliceOpModel<int32_t> m({3}, {-5}, {2}, {1},
+                                            /*begin_mask=*/0, /*end_mask=*/0,
+                                            /*offset=*/true);
+
+  m.SetInput({10, 20, 30});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutputShape(), ElementsAreArray({2}));
+  EXPECT_THAT(m.GetOutput(), ElementsAreArray({10, 20}));
+
+  ASSERT_EQ(m.ResizeInput({6}), kTfLiteOk);
+  m.SetInput({10, 20, 30, 40, 50, 60});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutputShape(), ElementsAreArray({2}));
+  EXPECT_THAT(m.GetOutput(), ElementsAreArray({20, 30}));
+}
+
+TEST(StridedSliceOpConstParamsTest, OffsetEndOverflowInt32) {
+  ConstParamsStridedSliceOpModel<int32_t> m(
+      {4}, {std::numeric_limits<int32_t>::max()}, {2}, {1}, /*begin_mask=*/0,
+      /*end_mask=*/0, /*offset=*/true);
+  EXPECT_THAT(m.GetOutputShape(), ElementsAreArray({2}));
 }
 
 // Verbatim copy of the legacy element-by-element std::function recursive

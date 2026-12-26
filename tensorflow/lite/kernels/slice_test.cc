@@ -19,6 +19,7 @@ limitations under the License.
 #include <memory>
 #include <string>
 #include <type_traits>
+#include <utility>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -61,8 +62,19 @@ class SliceOpModel : public SingleOpModel {
                TestType input_tensor_types,
                std::initializer_list<int> output_shape = {},
                bool allocate_and_delegate = true,
-               bool use_reference_kernel = false) {
-    input_ = AddInput(tensor_input_type);
+               bool use_reference_kernel = false,
+               std::vector<int> input_signature = {},
+               std::vector<int> output_signature = {})
+      : input_tensor_types_(input_tensor_types),
+        begin_data_(begin_data),
+        size_data_(size_data) {
+    if (input_signature.empty()) {
+      input_ = AddInput(tensor_input_type);
+    } else {
+      TensorData input_data(tensor_input_type, std::vector<int>(input_shape));
+      input_data.shape_signature = std::move(input_signature);
+      input_ = AddInput(input_data);
+    }
     if (input_tensor_types == TestType::kDynamic) {
       begin_ = AddInput(tensor_index_type);
       size_ = AddInput(tensor_index_type);
@@ -71,7 +83,13 @@ class SliceOpModel : public SingleOpModel {
           AddConstInput(GetTensorType<index_type>(), begin_data, begin_shape);
       size_ = AddConstInput(GetTensorType<index_type>(), size_data, size_shape);
     }
-    output_ = AddOutput(TensorData(tensor_input_type, output_shape));
+    if (output_signature.empty()) {
+      output_ = AddOutput(TensorData(tensor_input_type, output_shape));
+    } else {
+      TensorData output_data(tensor_input_type, std::vector<int>(output_shape));
+      output_data.shape_signature = std::move(output_signature);
+      output_ = AddOutput(output_data);
+    }
     SetBuiltinOp(BuiltinOperator_SLICE, BuiltinOptions_SliceOptions,
                  CreateSliceOptions(builder_).Union());
     if (use_reference_kernel) {
@@ -83,9 +101,19 @@ class SliceOpModel : public SingleOpModel {
                      /*apply_delegate=*/true, allocate_and_delegate);
 
     if (allocate_and_delegate && input_tensor_types == TestType::kDynamic) {
-      PopulateTensor<index_type>(begin_, begin_data);
-      PopulateTensor<index_type>(size_, size_data);
+      PopulateTensor<index_type>(begin_, begin_data_);
+      PopulateTensor<index_type>(size_, size_data_);
     }
+  }
+
+  TfLiteStatus ResizeInput(const std::vector<int>& dims) {
+    TF_LITE_ENSURE_STATUS(interpreter_->ResizeInputTensor(input_, dims));
+    TF_LITE_ENSURE_STATUS(AllocateTensors());
+    if (input_tensor_types_ == TestType::kDynamic) {
+      PopulateTensor<index_type>(begin_, begin_data_);
+      PopulateTensor<index_type>(size_, size_data_);
+    }
+    return kTfLiteOk;
   }
 
   void SetInput(std::initializer_list<input_type> data) {
@@ -115,6 +143,9 @@ class SliceOpModel : public SingleOpModel {
   int begin_;
   int size_;
   int output_;
+  TestType input_tensor_types_;
+  std::vector<index_type> begin_data_;
+  std::vector<index_type> size_data_;
 };
 
 template <typename begin_type, typename size_type>
@@ -1024,6 +1055,47 @@ TEST(SliceOpTest, ComputedShapeMustMatchDeclaredStaticOutput) {
                                  TensorType_FLOAT32, TestType::kDynamic, {2});
   m.SetInput({1, 2, 3, 4});
   EXPECT_NE(m.Invoke(), kTfLiteOk);
+}
+
+TEST_P(SliceOpTest, ResizeInputSizeMinusOne) {
+  SliceOpModel<float, int32_t> m(
+      {1, 3, 2}, {3}, {0, 1, 0}, {3}, {1, -1, 2}, TensorType_INT32,
+      TensorType_FLOAT32, GetParam(), {1, 2, 2},
+      /*allocate_and_delegate=*/true,
+      /*use_reference_kernel=*/false, {1, -1, 2}, {1, -1, 2});
+  m.SetInput({1, 2, 3, 4, 5, 6});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutputShape(), ElementsAreArray({1, 2, 2}));
+  EXPECT_THAT(m.GetOutput(), ElementsAreArray({3, 4, 5, 6}));
+
+  ASSERT_EQ(m.ResizeInput({1, 5, 2}), kTfLiteOk);
+  m.SetInput({1, 2, 3, 4, 5, 6, 7, 8, 9, 10});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutputShape(), ElementsAreArray({1, 4, 2}));
+  EXPECT_THAT(m.GetOutput(), ElementsAreArray({3, 4, 5, 6, 7, 8, 9, 10}));
+}
+
+TEST_P(SliceOpTest, SliceInt4EvenInnerDim) {
+  SliceOpModel<int8_t, int32_t> m({8}, {1}, {4}, {1}, {-1}, TensorType_INT32,
+                                  TensorType_INT4, GetParam());
+  m.SetInput({-4, -3, -2, -1, 1, 2, 3, 4});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutputShape(), ElementsAreArray({4}));
+  const TfLiteTensor* output_tensor = m.GetOutputTensor();
+  int num_elements = NumElements(output_tensor);
+  std::vector<int8_t> output(num_elements);
+  tensor_utils::UnpackDenseInt4IntoInt8(GetTensorData<int8_t>(output_tensor),
+                                        num_elements, output.data());
+  EXPECT_THAT(output, ElementsAreArray({1, 2, 3, 4}));
+}
+
+TEST_P(SliceOpTest, ResizeRankChangeReturnsError) {
+  SliceOpModel<int32_t, int32_t> m({4}, {1}, {0}, {1}, {2}, TensorType_INT32,
+                                   TensorType_INT32, GetParam());
+  if (m.ResizeInput({2, 2}) == kTfLiteOk) {
+    m.SetInput({1, 2, 3, 4});
+    EXPECT_NE(m.Invoke(), kTfLiteOk);
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(SliceOpTest, SliceOpTest,
