@@ -406,6 +406,12 @@ DirectSession::DirectSession(const SessionOptions& options,
   if (!status.ok()) {
     LOG(ERROR) << status.message();
   }
+  if (absl::Status status =
+          ReadBoolFromEnvVar("TF_LAZY_OUTPUT_PARTITION_GRAPHS", true,
+                             &lazy_output_partition_graphs_);
+      !status.ok()) {
+    LOG(ERROR) << status.message();
+  }
   session_handle_ =
       absl::StrCat("direct", strings::FpToString(random::New64()));
   if (options.config.log_device_placement()) {
@@ -580,6 +586,27 @@ absl::Status DirectSession::RunInternal(
     CallFrameInterface* call_frame, ExecutorsAndKeys* executors_and_keys,
     RunMetadata* run_metadata,
     const thread::ThreadPoolOptions& threadpool_options) {
+  if (run_options.output_partition_graphs() && run_metadata != nullptr &&
+      !options_.config.experimental().disable_output_partition_graphs()) {
+    bool all_graphs_present = true;
+    for (const PerPartitionExecutorsAndLib& exec_and_lib :
+         executors_and_keys->items) {
+      if (exec_and_lib.graph == nullptr) {
+        all_graphs_present = false;
+        break;
+      }
+    }
+    if (!all_graphs_present) {
+      mutex_lock l(graph_state_lock_);
+      if (finalized_) {
+        return absl::FailedPreconditionError(
+            "RunOptions.output_partition_graphs() cannot rebuild partition "
+            "graphs after Session::Finalize(). Request "
+            "output_partition_graphs on the first Run() or MakeCallable(), or "
+            "set TF_LAZY_OUTPUT_PARTITION_GRAPHS=0.");
+      }
+    }
+  }
   const uint64_t start_time_usecs = options_.env->NowMicros();
   const int64_t executor_step_count =
       executors_and_keys->step_count.fetch_add(1);
@@ -898,10 +925,23 @@ absl::Status DirectSession::RunInternal(
     } else if (run_metadata != nullptr) {
       protobuf::RepeatedPtrField<GraphDef>* partition_graph_defs =
           run_metadata->mutable_partition_graphs();
+      bool all_graphs_present = true;
       for (const PerPartitionExecutorsAndLib& exec_and_lib :
            executors_and_keys->items) {
-        GraphDef* partition_graph_def = partition_graph_defs->Add();
-        exec_and_lib.graph->ToGraphDef(partition_graph_def);
+        if (exec_and_lib.graph == nullptr) {
+          all_graphs_present = false;
+          break;
+        }
+      }
+      if (all_graphs_present) {
+        for (const PerPartitionExecutorsAndLib& exec_and_lib :
+             executors_and_keys->items) {
+          GraphDef* partition_graph_def = partition_graph_defs->Add();
+          exec_and_lib.graph->ToGraphDef(partition_graph_def);
+        }
+      } else {
+        TF_RETURN_IF_ERROR(PopulatePartitionGraphs(
+            *executors_and_keys, run_options, *partition_graph_defs));
       }
     }
   }
@@ -946,6 +986,8 @@ absl::Status DirectSession::Run(
   RunStateArgs run_state_args(run_options.debug_options());
   run_state_args.collective_graph_key =
       run_options.experimental().collective_graph_key();
+  run_state_args.output_partition_graphs =
+      run_options.output_partition_graphs();
 
   TF_RETURN_IF_ERROR(GetOrCreateExecutors(input_tensor_names, output_names,
                                           target_nodes, &executors_and_keys,
@@ -1521,8 +1563,14 @@ absl::Status DirectSession::CreateExecutors(
     auto executor_type = options_.config.experimental().executor_type();
     TF_RETURN_IF_ERROR(
         NewExecutor(executor_type, params, *partition_graph, &item->executor));
-    if (!options_.config.experimental().disable_output_partition_graphs() ||
-        options_.config.graph_options().build_cost_model() > 0) {
+    bool build_cost_model =
+        options_.config.graph_options().build_cost_model() > 0;
+    bool can_output_partition_graphs =
+        !options_.config.experimental().disable_output_partition_graphs();
+    bool keep_for_output =
+        !lazy_output_partition_graphs_ ||
+        callable_options.run_options().output_partition_graphs();
+    if (build_cost_model || (can_output_partition_graphs && keep_for_output)) {
       item->graph = std::move(partition_graph);
     }
   }
@@ -1654,6 +1702,8 @@ absl::Status DirectSession::GetOrCreateExecutors(
   callable_options.mutable_run_options()
       ->mutable_experimental()
       ->set_collective_graph_key(run_state_args->collective_graph_key);
+  callable_options.mutable_run_options()->set_output_partition_graphs(
+      run_state_args->output_partition_graphs);
   std::unique_ptr<ExecutorsAndKeys> ek;
   std::unique_ptr<FunctionInfo> func_info;
   TF_RETURN_IF_ERROR(
@@ -1837,6 +1887,82 @@ absl::Status DirectSession::CreateGraphs(
   std::swap(*input_types, client_graph->feed_types);
   std::swap(*output_types, client_graph->fetch_types);
   return s;
+}
+
+absl::Status DirectSession::PopulatePartitionGraphs(
+    const ExecutorsAndKeys& executors_and_keys, const RunOptions& run_options,
+    protobuf::RepeatedPtrField<GraphDef>& partition_graph_defs) {
+  BuildGraphOptions options;
+  options.callable_options = executors_and_keys.callable_options;
+  options.use_function_convention = true;
+  options.collective_graph_key = executors_and_keys.collective_graph_key;
+  if (options_.config.experimental()
+          .collective_deterministic_sequential_execution()) {
+    options.collective_order = GraphCollectiveOrder::kEdges;
+  } else if (options_.config.experimental().collective_nccl()) {
+    options.collective_order = GraphCollectiveOrder::kAttrs;
+  }
+
+  std::unique_ptr<FunctionLibraryDefinition> flib_def;
+  std::unordered_map<std::string, std::unique_ptr<Graph>> graphs;
+  RunStateArgs run_state_args(run_options.debug_options());
+  DataTypeVector input_types;
+  DataTypeVector output_types;
+  int64_t collective_graph_key = BuildGraphOptions::kNoCollectiveGraphKey;
+  TF_RETURN_IF_ERROR(CreateGraphs(options, &graphs, &flib_def, &run_state_args,
+                                  &input_types, &output_types,
+                                  &collective_graph_key));
+  if (graphs.empty()) {
+    return absl::OkStatus();
+  }
+
+  const OptimizerOptions& optimizer_opts =
+      options_.config.graph_options().optimizer_options();
+  const int graph_def_version = graphs.begin()->second->versions().producer();
+  const SessionMetadata* session_metadata =
+      options_.config.experimental().has_session_metadata()
+          ? &options_.config.experimental().session_metadata()
+          : nullptr;
+  // Declared after `flib_def` so `proc_flr` is destroyed before `flib_def`.
+  ProcessFunctionLibraryRuntime proc_flr(
+      device_mgr_.get(), options_.env, &options_.config, graph_def_version,
+      flib_def.get(), optimizer_opts, thread_pools_[0].first,
+      /*parent=*/nullptr, session_metadata,
+      Rendezvous::Factory{[](const int64_t, const DeviceMgr* device_mgr,
+                             tsl::core::RefCountPtr<Rendezvous>* r) {
+        *r = tsl::core::RefCountPtr<Rendezvous>(
+            new IntraProcessRendezvous(device_mgr));
+        return absl::OkStatus();
+      }});
+
+  GraphOptimizer optimizer(optimizer_opts);
+  const DebugOptions& debug_options = run_options.debug_options();
+  for (const PerPartitionExecutorsAndLib& exec_and_lib :
+       executors_and_keys.items) {
+    const std::string& partition_name = exec_and_lib.device->name();
+    auto it = graphs.find(partition_name);
+    if (it == graphs.end()) {
+      continue;
+    }
+    FunctionLibraryRuntime* lib = proc_flr.GetFLR(partition_name);
+    if (lib == nullptr) {
+      return absl::InternalError(
+          absl::StrCat("Could not find device: ", partition_name));
+    }
+    std::unique_ptr<Graph>& partition_graph = it->second;
+    optimizer.Optimize(lib, options_.env, exec_and_lib.device, &partition_graph,
+                       GraphOptimizer::Options());
+    if (!debug_options.debug_tensor_watch_opts().empty()) {
+      TF_RETURN_IF_ERROR(DecorateAndPublishGraphForDebug(
+          debug_options, partition_graph.get(), exec_and_lib.device));
+    }
+    TF_RETURN_IF_ERROR(
+        EnsureMemoryTypes(DeviceType(exec_and_lib.device->device_type()),
+                          partition_name, partition_graph.get()));
+    GraphDef* partition_graph_def = partition_graph_defs.Add();
+    partition_graph->ToGraphDef(partition_graph_def);
+  }
+  return absl::OkStatus();
 }
 
 absl::Status DirectSession::ListDevices(
