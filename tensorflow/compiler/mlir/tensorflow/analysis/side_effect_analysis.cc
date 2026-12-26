@@ -35,6 +35,7 @@ limitations under the License.
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/Casting.h"
+#include "llvm/Support/SaveAndRestore.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"  // from @llvm-project
 #include "mlir/IR/Block.h"  // from @llvm-project
 #include "mlir/IR/Builders.h"  // from @llvm-project
@@ -236,7 +237,8 @@ ParallelIdsMap SideEffectAnalysisInfo::GetParallelIdsMap(Operation* op) {
 
 absl::flat_hash_set<Operation*> SideEffectAnalysisInfo::GetLastWrites(
     ResourceId resource_id) {
-  PerResourceAccessInfo info = per_resource_access_info_[resource_id];
+  PerResourceAccessInfo info =
+      region_state_->per_resource_access_info[resource_id];
   absl::flat_hash_set<Operation*> last_writes;
   if (!info.reads_since_last_write.empty())
     last_writes.insert(info.reads_since_last_write.back());
@@ -249,33 +251,36 @@ void SideEffectAnalysisInfo::SetLastWrites(
     ResourceId resource_id, absl::flat_hash_set<Operation*> last_writes) {
   PerResourceAccessInfo info;
   info.last_writes = last_writes;
-  per_resource_access_info_[resource_id] = info;
+  region_state_->per_resource_access_info[resource_id] = info;
 }
 
 void SideEffectAnalysisInfo::Enter() {
-  per_resource_access_info_.clear();
-  for (const auto& [resource, last_writes] : stack_down_.back()) {
+  region_state_->per_resource_access_info.clear();
+  if (region_state_->stack_down.empty()) return;
+  for (const auto& [resource, last_writes] : region_state_->stack_down.back()) {
     SetLastWrites(resource, last_writes);
   }
 }
 
 void SideEffectAnalysisInfo::Exit() {
-  for (const auto& [resource, _] : per_resource_access_info_) {
-    absl::flat_hash_set<Operation*> last_writes = GetLastWrites(resource);
-    auto& resource_to_operations = stack_up_.back();
-    resource_to_operations.try_emplace(resource);
-    resource_to_operations[resource].insert(
-        last_writes.begin(), last_writes.end());
+  if (!region_state_->stack_up.empty()) {
+    auto& resource_to_operations = region_state_->stack_up.back();
+    for (const auto& [resource, _] : region_state_->per_resource_access_info) {
+      absl::flat_hash_set<Operation*> last_writes = GetLastWrites(resource);
+      resource_to_operations.try_emplace(resource);
+      resource_to_operations[resource].insert(last_writes.begin(),
+                                              last_writes.end());
+    }
   }
-  per_resource_access_info_.clear();
+  region_state_->per_resource_access_info.clear();
 }
 
 void SideEffectAnalysisInfo::Down() {
-  stack_down_.emplace_back();
-  stack_up_.emplace_back();
-  for (const auto& [resource, _] : per_resource_access_info_) {
+  region_state_->stack_down.emplace_back();
+  region_state_->stack_up.emplace_back();
+  for (const auto& [resource, _] : region_state_->per_resource_access_info) {
     absl::flat_hash_set<Operation*> last_writes = GetLastWrites(resource);
-    stack_down_.back()[resource] = last_writes;
+    region_state_->stack_down.back()[resource] = last_writes;
   }
   Enter();
 }
@@ -287,11 +292,14 @@ void SideEffectAnalysisInfo::Lateral() {
 
 void SideEffectAnalysisInfo::Up() {
   Exit();
-  for (const auto& [resource, last_writes] : stack_up_.back()) {
+  if (region_state_->stack_up.empty() || region_state_->stack_down.empty()) {
+    return;
+  }
+  for (const auto& [resource, last_writes] : region_state_->stack_up.back()) {
     SetLastWrites(resource, last_writes);
   }
-  stack_down_.pop_back();
-  stack_up_.pop_back();
+  region_state_->stack_down.pop_back();
+  region_state_->stack_up.pop_back();
 }
 
 void SideEffectAnalysisInfo::Transition(ParallelIdsMap from,
@@ -307,25 +315,12 @@ void SideEffectAnalysisInfo::Transition(ParallelIdsMap from,
 }
 
 void SideEffectAnalysisInfo::TransitionToParallelIdsMap(ParallelIdsMap to) {
-  Transition(previous_parallel_ids_, to);
-  previous_parallel_ids_ = to;
+  Transition(region_state_->previous_parallel_ids, to);
+  region_state_->previous_parallel_ids = to;
 }
 
 void SideEffectAnalysisInfo::TransitionToOp(Operation* to) {
   TransitionToParallelIdsMap(GetParallelIdsMap(to));
-}
-
-// Called at beginning of function.
-void SideEffectAnalysisInfo::InitFunction() {
-  previous_parallel_ids_.clear();
-  stack_down_.clear();
-  stack_up_.clear();
-}
-
-// Called at end of function.
-void SideEffectAnalysisInfo::UninitFunction() {
-  ParallelIdsMap empty;
-  TransitionToParallelIdsMap(empty);
 }
 
 // Class for propagating op-based side effects bottom-up and collecting them
@@ -692,8 +687,8 @@ void SideEffectAnalysisInfo::AddPredecessorsForAccess(ResourceId resource_id,
                                                        Operation* op,
                                                        bool read_only) {
   VLOG(4) << "    Adding predecessors for resource " << resource_id;
-  auto it = per_resource_access_info_.find(resource_id);
-  if (it == per_resource_access_info_.end()) return;
+  auto it = region_state_->per_resource_access_info.find(resource_id);
+  if (it == region_state_->per_resource_access_info.end()) return;
   const auto& access_info = it->getSecond();
 
   // Collect new control predecessors.
@@ -733,13 +728,13 @@ void SideEffectAnalysisInfo::UpdateAccess(ResourceId resource_id,
   if (resource_id == kUnknownResourceId) {
     if (read_only) {
       // New unknown read is not tracked by any other access.
-      for (auto& [id, info] : per_resource_access_info_) {
+      for (auto& [id, info] : region_state_->per_resource_access_info) {
         VLOG(4) << "      Clearing unknown read tracking for ID " << id;
         info.are_last_unknown_reads_tracked = false;
       }
     } else {
       // Unknown write.
-      per_resource_access_info_.remove_if([&](auto &entry) {
+      region_state_->per_resource_access_info.remove_if([&](auto& entry) {
         auto& [id, info] = entry;
         if (op_side_effect_collector_.IsOnlySelfDependent(id)) {
           // For self-dependent-only ID, clear unknown access tracking (the new
@@ -762,7 +757,7 @@ void SideEffectAnalysisInfo::UpdateAccess(ResourceId resource_id,
     }
   }
   // Now update access info for `resource_id`.
-  auto& access_info = per_resource_access_info_[resource_id];
+  auto& access_info = region_state_->per_resource_access_info[resource_id];
   if (read_only) {
     access_info.reads_since_last_write.push_back(op);
     // Last unknown write is indirectly tracked by this read (we must have added
@@ -781,30 +776,28 @@ void SideEffectAnalysisInfo::UpdateAccess(ResourceId resource_id,
 }
 
 void SideEffectAnalysisInfo::AnalyzeFunction(func::FuncOp func_op) {
-  InitFunction();
-  // AnalyzeRegion() recursively analyzes the function body, and only populates
-  // control_predecessors_.
+  // AnalyzeRegion() recursively analyzes the function body, and populates
+  // control_predecessors_ and op_to_resource_ids_.
   AnalyzeRegion(&func_op.getBody());
-  UninitFunction();
   // Populate sorted_control_predecessors_ and sorted_control_successors_ based
-  // on control_predecessors.
-  for (auto& entry : control_predecessors_) {
-    auto op = entry.getFirst();
-    auto& predecessors = entry.getSecond();
+  // on control_predecessors_.
+  sorted_control_predecessors_.reserve(control_predecessors_.size());
+  for (auto& [op, predecessors] : control_predecessors_) {
     auto& sorted_predecessors = sorted_control_predecessors_[op];
+    sorted_predecessors.reserve(predecessors.size());
     for (Operation* predecessor : predecessors) {
       sorted_predecessors.push_back(predecessor);
       sorted_control_successors_[predecessor].push_back(op);
     }
   }
-  control_predecessors_.clear();
+  control_predecessors_ = {};
   for (auto& entry : sorted_control_predecessors_) {
-    llvm::sort(entry.getSecond(), [](Operation* a, Operation* b) {
+    llvm::sort(entry.second, [](Operation* a, Operation* b) {
       return a->isBeforeInBlock(b);
     });
   }
   for (auto& entry : sorted_control_successors_) {
-    llvm::sort(entry.getSecond(), [](Operation* a, Operation* b) {
+    llvm::sort(entry.second, [](Operation* a, Operation* b) {
       return a->isBeforeInBlock(b);
     });
   }
@@ -812,9 +805,9 @@ void SideEffectAnalysisInfo::AnalyzeFunction(func::FuncOp func_op) {
   // Populate the control sinks (i.e. side-effecting ops with no control
   // successors) in the top level block.
   for (const auto& entry : sorted_control_predecessors_) {
-    auto* op = entry.getFirst();
+    Operation* op = entry.first;
     if (op->getBlock() == &func_op.front() &&
-        sorted_control_successors_.count(op) == 0) {
+        !sorted_control_successors_.contains(op)) {
       sorted_control_sinks_.push_back(op);
     }
   }
@@ -825,18 +818,15 @@ void SideEffectAnalysisInfo::AnalyzeFunction(func::FuncOp func_op) {
 
 void SideEffectAnalysisInfo::AnalyzeRegion(Region* region) {
   // We explicitly iterate through the regions and blocks in order to handle
-  // different nested regions separately.
+  // different nested regions separately. Each region gets fresh tracking state
+  // while writing directly into `control_predecessors_` and
+  // `op_to_resource_ids_` (keys are disjoint across regions).
+  RegionState state;
+  llvm::SaveAndRestore<RegionState*> state_guard(region_state_, &state);
   for (Block& block : *region) {
     for (Operation& op : block) {
       for (Region& child_region : op.getRegions()) {
-        SideEffectAnalysisInfo child_analysis(
-            &child_region, op_side_effect_collector_, alias_analysis_,
-            op_to_parallel_ids_);
-        // Move data from `child_analysis` to current region.
-        for (auto& entry : child_analysis.control_predecessors_)
-          control_predecessors_[entry.first] = std::move(entry.second);
-        for (auto& entry : child_analysis.op_to_resource_ids_)
-          op_to_resource_ids_[entry.first] = std::move(entry.second);
+        AnalyzeRegion(&child_region);
       }
       AnalyzeOp(&op);
     }
@@ -852,7 +842,7 @@ SideEffectAnalysisInfo::GetDependentIds(ResourceId resource_id,
     // those that are only self-dependent. For `Fetch` op make every resource
     // dependent in any case to ensure that all side-effecting ops in
     // `Graph` feed into `Fetch` (its terminator).
-    for (auto& entry : per_resource_access_info_) {
+    for (auto& entry : region_state_->per_resource_access_info) {
       ResourceId other_id = entry.getFirst();
       if (!op_side_effect_collector_.IsOnlySelfDependent(other_id) ||
           is_fetch_op)
@@ -934,12 +924,13 @@ void SideEffectAnalysisInfo::AnalyzeOp(Operation* op) {
 
 bool SideEffectAnalysisInfo::IsUnknownAccessIndirectlyTrackedByResource(
     ResourceId resource_id, bool read_only) {
-  auto it = per_resource_access_info_.find(resource_id);
-  if (it == per_resource_access_info_.end()) return false;
+  auto it = region_state_->per_resource_access_info.find(resource_id);
+  if (it == region_state_->per_resource_access_info.end()) return false;
   auto access_info = it->getSecond();
 
-  auto unknown_it = per_resource_access_info_.find(kUnknownResourceId);
-  if (unknown_it == per_resource_access_info_.end()) {
+  auto unknown_it =
+      region_state_->per_resource_access_info.find(kUnknownResourceId);
+  if (unknown_it == region_state_->per_resource_access_info.end()) {
     return true;
   }
   auto unknown_access_info = unknown_it->getSecond();
@@ -977,8 +968,8 @@ SideEffectAnalysisInfo::DirectControlPredecessors(
   llvm::SmallVector<Operation*, 4> result;
   auto it = sorted_control_predecessors_.find(op);
   if (it == sorted_control_predecessors_.end()) return result;
-  result.reserve(it->getSecond().size());
-  for (auto predecessor : it->getSecond()) {
+  result.reserve(it->second.size());
+  for (auto predecessor : it->second) {
     if (!filter || filter(predecessor)) result.push_back(predecessor);
   }
   return result;
@@ -998,8 +989,8 @@ SideEffectAnalysisInfo::DirectControlSuccessors(
   llvm::SmallVector<Operation*, 4> result;
   auto it = sorted_control_successors_.find(op);
   if (it == sorted_control_successors_.end()) return result;
-  result.reserve(it->getSecond().size());
-  for (auto successor : it->getSecond()) {
+  result.reserve(it->second.size());
+  for (auto successor : it->second) {
     if (!filter || filter(successor)) result.push_back(successor);
   }
   return result;
@@ -1009,7 +1000,7 @@ const llvm::SmallVector<std::pair<ResourceId, bool>>&
 SideEffectAnalysisInfo::GetResourceIds(Operation* op) const {
   auto it = op_to_resource_ids_.find(op);
   if (it == op_to_resource_ids_.end()) return empty_resource_ids_;
-  return it->getSecond();
+  return it->second;
 }
 
 }  // namespace detail

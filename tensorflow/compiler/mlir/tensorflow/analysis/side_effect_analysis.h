@@ -85,17 +85,6 @@ class SideEffectAnalysisInfo {
     AnalyzeFunction(func_op);
   }
 
-  // Constructs analysis info by analyzing the given region.
-  SideEffectAnalysisInfo(Region* region,
-                         const OpSideEffectCollector& op_side_effect_collector,
-                         const TF::ResourceAliasAnalysis::Info& alias_analysis,
-                         const OpToParallelIdsMap& op_to_parallel_ids)
-      : op_side_effect_collector_(op_side_effect_collector),
-        alias_analysis_(alias_analysis),
-        op_to_parallel_ids_(op_to_parallel_ids) {
-    AnalyzeRegion(region);
-  }
-
   SideEffectAnalysisInfo(SideEffectAnalysisInfo&&) = default;
 
   // Returns a vector of ops that are direct control predecessors of `op`,
@@ -151,7 +140,7 @@ class SideEffectAnalysisInfo {
                                 bool read_only);
 
   // Updates resource access for given `resource_id` and `op` in
-  // `per_resource_access_info_` and `op_to_resource_ids_`.
+  // `region_state_->per_resource_access_info` and `op_to_resource_ids_`.
   void UpdateAccess(ResourceId resource_id, Operation* op, bool read_only);
 
   // Returns true iff the last unknown resource access is already indirectly
@@ -179,11 +168,11 @@ class SideEffectAnalysisInfo {
                      absl::flat_hash_set<Operation*> last_writes);
 
   // Enters a sequence of ops that have the same parallel id. This converts
-  // stack state to per_resource_access_info_.
+  // stack state to `region_state_->per_resource_access_info`.
   void Enter();
 
   // Exits a sequence of ops that have the same parallel id. This converts
-  // per_resource_access_info_ to stack state.
+  // `region_state_->per_resource_access_info` to stack state.
   void Exit();
 
   // Steps down one parallel nesting level (i.e. increase parallel id size
@@ -205,27 +194,21 @@ class SideEffectAnalysisInfo {
   // Transitions nesting levels from the previous parallel id to `to`.
   void TransitionToOp(Operation* to);
 
-  // Initializes stack state for a function.
-  void InitFunction();
-
-  // Uninitializes stack state for a function.
-  void UninitFunction();
-
   // Maps from an op to its control predecessors.
-  llvm::SmallDenseMap<Operation*, llvm::SmallPtrSet<Operation*, 4>, 8>
+  absl::flat_hash_map<Operation*, llvm::SmallPtrSet<Operation*, 4>>
       control_predecessors_;
   // Maps from an op to its control predecessors sorted in program order.
-  llvm::SmallDenseMap<Operation*, llvm::SmallVector<Operation*, 4>, 8>
+  absl::flat_hash_map<Operation*, llvm::SmallVector<Operation*, 4>>
       sorted_control_predecessors_;
   // Maps from an op to its control successors sorted in program order.
-  llvm::SmallDenseMap<Operation*, llvm::SmallVector<Operation*, 4>, 8>
+  absl::flat_hash_map<Operation*, llvm::SmallVector<Operation*, 4>>
       sorted_control_successors_;
   // Side-effecting ops with no control successors in this function.
   llvm::SmallVector<Operation*, 4> sorted_control_sinks_;
 
   // Maps from an op to its resource IDs along with a bool indicating if the
   // resource is accessed `read-only`.
-  llvm::SmallDenseMap<Operation*,
+  absl::flat_hash_map<Operation*,
                       llvm::SmallVector<std::pair<ResourceId, bool>>>
       op_to_resource_ids_;
   llvm::SmallVector<std::pair<ResourceId, bool>> empty_resource_ids_;
@@ -252,30 +235,38 @@ class SideEffectAnalysisInfo {
     bool is_last_unknown_write_tracked = false;
   };
 
-  // Resource access info per resource ID.
-  llvm::SmallDenseMap<ResourceId, PerResourceAccessInfo, 8>
-      per_resource_access_info_;
+  // Per-region tracking state scoped to a single `AnalyzeRegion` call so nested
+  // regions write directly into `control_predecessors_` and
+  // `op_to_resource_ids_` without copying maps across nesting levels.
+  struct RegionState {
+    // Resource access info per resource ID.
+    llvm::SmallDenseMap<ResourceId, PerResourceAccessInfo, 8>
+        per_resource_access_info;
 
-  // Hold the last set of reads and writes that
-  // will be depended on by ops with greater nesting depths.
-  // For example, the last read/write with parallel_ids `{group0:branch0}`
-  // lives at stack depth 1 and is depended on by ops with parallel_ids
-  // of the form `{group0:branch0, ...}`.
-  //
-  // We track a set of reads/writes rather than a single read/write because
-  // multiple parallel ops may be live at any particular point.
-  StackResourceToOps stack_down_;
+    // Hold the last set of reads and writes that
+    // will be depended on by ops with greater nesting depths.
+    // For example, the last read/write with parallel_ids `{group0:branch0}`
+    // lives at stack depth 1 and is depended on by ops with parallel_ids
+    // of the form `{group0:branch0, ...}`.
+    //
+    // We track a set of reads/writes rather than a single read/write because
+    // multiple parallel ops may be live at any particular point.
+    StackResourceToOps stack_down;
 
-  // Hold the last set of reads and writes that will be depended on by
-  // ops with lesser nesting depths. For example, the last read/writes
-  // with parallel_ids `{group0:branch0}` and `{group0:branch1}` live at
-  // stack depth 1 and are depended on by ops with parallel_ids `{}`.
-  StackResourceToOps stack_up_;
+    // Hold the last set of reads and writes that will be depended on by
+    // ops with lesser nesting depths. For example, the last read/writes
+    // with parallel_ids `{group0:branch0}` and `{group0:branch1}` live at
+    // stack depth 1 and are depended on by ops with parallel_ids `{}`.
+    StackResourceToOps stack_up;
 
-  // Parallel ids of the previously traversed op in the same function.
-  // The transition from the previous parallel_ids to the current parallel_ids
-  // determines which stack actions occur.
-  ParallelIdsMap previous_parallel_ids_;
+    // Parallel ids of the previously traversed op in the same region.
+    // The transition from the previous parallel_ids to the current parallel_ids
+    // determines which stack actions occur.
+    ParallelIdsMap previous_parallel_ids;
+  };
+
+  // Active per-region tracking state; non-null only while `AnalyzeRegion` runs.
+  RegionState* region_state_ = nullptr;
 
   const OpSideEffectCollector& op_side_effect_collector_;
   const TF::ResourceAliasAnalysis::Info& alias_analysis_;

@@ -23,6 +23,7 @@ limitations under the License.
 #include <utility>
 
 #include "absl/log/log.h"
+#include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/EquivalenceClasses.h"
@@ -96,21 +97,35 @@ struct ConvertControlToDataOutputsPass
   void runOnOperation() override;
 };
 
-// Returns a vector of all tf.WhileOp(s) which use func as while body. If any of
-// the uses is as a while condition, an empty vector is returned.
-SmallVector<TF::WhileOp> GetWhileCallers(func::FuncOp func,
-                                         SymbolUserMap& symbol_map) {
-  SmallVector<TF::WhileOp> while_callers;
-  for (auto user : symbol_map.getUsers(func)) {
-    if (auto while_caller = dyn_cast<TF::WhileOp>(user)) {
-      // If used as while conditional anywhere, then skip optimizing this
-      // function. Return empty vector.
-      if (while_caller.cond_function() == func) return {};
-      assert(while_caller.body_function() == func);
-      while_callers.push_back(while_caller);
+// Appends `body` and any enclosing eligible while bodies to `ordered` in
+// outer-before-inner order so rewriting an inner tf.While does not invalidate
+// an outer while body's side effect analysis before it is processed.
+void OrderWhileBodyOuterFirst(
+    func::FuncOp body,
+    const llvm::SmallDenseMap<func::FuncOp, SmallVector<TF::WhileOp>>&
+        while_body_to_callers,
+    OperationSetTy& visited, SmallVectorImpl<func::FuncOp>& ordered) {
+  SmallVector<std::pair<func::FuncOp, llvm::ArrayRef<TF::WhileOp>>> stack;
+  auto push = [&](func::FuncOp fn) {
+    auto it = while_body_to_callers.find(fn);
+    if (it != while_body_to_callers.end() && visited.insert(fn).second) {
+      stack.emplace_back(fn, it->second);
+    }
+  };
+  push(body);
+  while (!stack.empty()) {
+    auto& [cur, callers] = stack.back();
+    if (callers.empty()) {
+      ordered.push_back(cur);
+      stack.pop_back();
+      continue;
+    }
+    TF::WhileOp while_op = callers.front();
+    callers = callers.drop_front();
+    if (auto parent = while_op->getParentOfType<func::FuncOp>()) {
+      push(parent);
     }
   }
-  return while_callers;
 }
 
 bool IsResourceType(Type type) {
@@ -161,12 +176,13 @@ bool OnlyOperatesOnCompositeDevices(
 // to be chained to the set of operations that access the resource, and
 // `resource_equivalence_classes`. Resources are equivalent if they are accessed
 // by a common op, and equivalent resources will be assigned to the same chain.
+// When `solver` is non-null, composite-device resources are tracked per device.
 void CollectChainResources(
     func::FuncOp func, ResourceToOpsMapTy& chain_resource_to_ops_map,
     llvm::EquivalenceClasses<ResourceAndDevice>& resource_equivalence_classes,
     DeviceMap& devices,
     const TF::SideEffectAnalysis::Info& side_effect_analysis,
-    const DataFlowSolver& solver, bool composite_tpuexecute_side_effects) {
+    const DataFlowSolver* solver) {
   auto graph_op = cast<GraphOp>(func.front().front());
 
   // For each op in the graph, get the resources it uses and update the access
@@ -183,22 +199,19 @@ void CollectChainResources(
     // TPUExecute* ops. So we can make all ResourceIds device-specific below.
     // (Even the per-op "resource ids", like ResourceEffects::TPUExecute.)
     bool op_only_operates_on_composite_devices = false;
-    if (auto execute = llvm::dyn_cast<TF::TPUExecuteAndUpdateVariablesOp>(op)) {
-      if (OnlyOperatesOnCompositeDevices(execute, side_effect_analysis,
-                                         solver)) {
-        op_only_operates_on_composite_devices = true;
+    int64_t device_id = kAnyDevice;
+    if (solver != nullptr) {
+      if (auto execute =
+              llvm::dyn_cast<TF::TPUExecuteAndUpdateVariablesOp>(op)) {
+        if (OnlyOperatesOnCompositeDevices(execute, side_effect_analysis,
+                                           *solver)) {
+          op_only_operates_on_composite_devices = true;
+        }
       }
-    }
-
-    auto device_attr = op.getAttrOfType<StringAttr>(kDeviceAttr);
-    int64_t device_id;
-    if (!device_attr) {
-      device_id = kAnyDevice;
-    } else if (devices.find(device_attr) != devices.end()) {
-      device_id = devices[device_attr];
-    } else {
-      device_id = 1 + devices.size();
-      devices[device_attr] = device_id;
+      if (auto device_attr = op.getAttrOfType<StringAttr>(kDeviceAttr)) {
+        device_id =
+            devices.try_emplace(device_attr, 1 + devices.size()).first->second;
+      }
     }
 
     auto& alias_analysis = side_effect_analysis.GetAliasAnalysis();
@@ -213,11 +226,14 @@ void CollectChainResources(
       // "tf._composite_device", then we can treat this resource as
       // device-specific (see below).
       bool resource_is_on_composite_device = false;
-      for (Value value : alias_analysis.GetValuesForResourceId(resource_id)) {
-        auto lattice = solver.lookupState<TF::IsCompositeDataflowState>(value);
-        if (lattice) {
-          resource_is_on_composite_device |=
-              lattice->getValue().is_on_composite_device;
+      if (solver != nullptr && !op_only_operates_on_composite_devices) {
+        for (Value value : alias_analysis.GetValuesForResourceId(resource_id)) {
+          auto lattice =
+              solver->lookupState<TF::IsCompositeDataflowState>(value);
+          if (lattice) {
+            resource_is_on_composite_device |=
+                lattice->getValue().is_on_composite_device;
+          }
         }
       }
 
@@ -225,9 +241,8 @@ void CollectChainResources(
       // on the same device, thus preventing ops on different devices from
       // blocking each other, even if they access the same resource.
       ResourceAndDevice resource_and_device;
-      if (composite_tpuexecute_side_effects &&
-          (op_only_operates_on_composite_devices ||
-           resource_is_on_composite_device)) {
+      if (solver != nullptr && (op_only_operates_on_composite_devices ||
+                                resource_is_on_composite_device)) {
         resource_and_device = std::make_pair(resource_id, device_id);
       } else {
         resource_and_device = std::make_pair(resource_id, kAnyDevice);
@@ -522,12 +537,13 @@ TF::WhileOp RewriteWhileOp(TF::WhileOp while_op, int num_resource_inputs,
 }
 
 // Converts the control outputs of the while body to data outputs, thus
-// removing control barrier at the end of while loop body.
+// removing control barrier at the end of while loop body. When `solver` is
+// non-null, composite-device resources are tracked per device.
 void ConvertControlToDataOutputs(
     func::FuncOp while_body, SmallVectorImpl<TF::WhileOp>& while_callers,
     OperationSetTy& recompute_analysis_for_funcs,
     const TF::SideEffectAnalysis::Info& side_effect_analysis,
-    const DataFlowSolver& solver, bool composite_tpuexecute_side_effects) {
+    const DataFlowSolver* solver, SymbolTableCollection& symbol_table) {
   if (while_callers.empty()) return;
 
   // Collect access information for each resource in the while body that needs
@@ -536,9 +552,9 @@ void ConvertControlToDataOutputs(
   ResourceToOpsMapTy chain_resource_to_ops_map;
   llvm::EquivalenceClasses<ResourceAndDevice> resource_equivalence_classes;
   DeviceMap devices;
-  CollectChainResources(
-      while_body, chain_resource_to_ops_map, resource_equivalence_classes,
-      devices, side_effect_analysis, solver, composite_tpuexecute_side_effects);
+  CollectChainResources(while_body, chain_resource_to_ops_map,
+                        resource_equivalence_classes, devices,
+                        side_effect_analysis, solver);
 
   // Check for presence of unknown side-effecting ops within the while loop
   // body. These ops act as barriers and the optimization would not yield much
@@ -590,7 +606,7 @@ void ConvertControlToDataOutputs(
     // need to be recomputed.
     recompute_analysis_for_funcs.insert(
         while_op->getParentOfType<func::FuncOp>());
-    func::FuncOp while_cond = while_op.cond_function();
+    func::FuncOp while_cond = while_op.ResolveCondFunction(&symbol_table);
     // Rewrite while op with extra chaining arguments and results.
     while_op = RewriteWhileOp(while_op, num_chains, chaining_data_type);
     bool first_visit = visited.insert(while_cond).second;
@@ -603,12 +619,6 @@ void ConvertControlToDataOutputs(
 void ConvertControlToDataOutputsPass::runOnOperation() {
   ModuleOp module = getOperation();
 
-  DataFlowSolver solver;
-  solver.load<dataflow::DeadCodeAnalysis>();
-  solver.load<dataflow::SparseConstantPropagation>();
-  TF::LoadIsCompositeDataflowAnalysis(solver);
-  if (failed(solver.initializeAndRun(module))) return signalPassFailure();
-
   // This pass assumes that all functions are suitable for export i.e., each
   // function has a single tf_executor.graph op and all islands wrap the
   // internal op perfectly. Verify that in the beginning once.
@@ -616,42 +626,78 @@ void ConvertControlToDataOutputsPass::runOnOperation() {
     signalPassFailure();
     return;
   }
-  TF::SideEffectAnalysis side_effect_analysis(module);
 
-  SymbolTableCollection table;
-  SymbolUserMap symbol_map(table, module);
+  // Collect all tf.While ops before running expensive analyses so modules
+  // without eligible while loops exit early.
+  SmallVector<TF::WhileOp> all_while_ops;
+  module.walk([&](TF::WhileOp while_op) { all_while_ops.push_back(while_op); });
+  if (all_while_ops.empty()) return;
+
+  SymbolTableCollection symbol_table;
+  OperationSetTy cond_funcs;
   llvm::SmallDenseMap<func::FuncOp, SmallVector<TF::WhileOp>>
       while_body_func_to_while_ops;
-
-  // Get all the while body functions and the corresponding while ops first
-  // because the symbol user map is invalidated once we start deleting while
-  // ops.
-  for (auto func : module.getOps<func::FuncOp>()) {
-    if (func.isExternal()) continue;
-    SmallVector<TF::WhileOp> while_callers = GetWhileCallers(func, symbol_map);
-    if (while_callers.empty()) continue;
-    while_body_func_to_while_ops[func] = while_callers;
+  SmallVector<func::FuncOp> while_bodies;
+  for (TF::WhileOp while_op : all_while_ops) {
+    if (func::FuncOp cond = while_op.ResolveCondFunction(&symbol_table)) {
+      cond_funcs.insert(cond);
+    }
+    func::FuncOp body = while_op.ResolveBodyFunction(&symbol_table);
+    if (!body || body.isExternal() || body->getParentOp() != module) continue;
+    auto graph_op = cast<GraphOp>(body.front().front());
+    if (graph_op.GetFetch().getNumOperands() == graph_op.getNumResults()) {
+      continue;
+    }
     // TODO(b/295892728): verify while body sanity. This pass expects a 1:1
     // correspondence between function results and tf_executor.graph results.
+    auto [it, inserted] = while_body_func_to_while_ops.try_emplace(body);
+    if (inserted) while_bodies.push_back(body);
+    it->second.push_back(while_op);
   }
+  // If a function is used as a while condition anywhere, skip optimizing it.
+  for (Operation* cond_func : cond_funcs) {
+    while_body_func_to_while_ops.erase(cast<func::FuncOp>(cond_func));
+  }
+  if (while_body_func_to_while_ops.empty()) return;
+
+  std::unique_ptr<DataFlowSolver> solver;
+  if (composite_tpuexecute_side_effects_) {
+    solver = std::make_unique<DataFlowSolver>();
+    solver->load<dataflow::DeadCodeAnalysis>();
+    solver->load<dataflow::SparseConstantPropagation>();
+    TF::LoadIsCompositeDataflowAnalysis(*solver);
+    if (failed(solver->initializeAndRun(module))) return signalPassFailure();
+  }
+
+  TF::SideEffectAnalysis side_effect_analysis(module);
+
+  SmallVector<func::FuncOp> ordered_while_bodies;
+  ordered_while_bodies.reserve(while_body_func_to_while_ops.size());
+  OperationSetTy visited_bodies;
+  for (func::FuncOp body : while_bodies) {
+    OrderWhileBodyOuterFirst(body, while_body_func_to_while_ops, visited_bodies,
+                             ordered_while_bodies);
+  }
+
   // Keep track of functions whose side effect analysis is invalidated because
-  // of modifications to that function.
+  // of modifications to that function (only reachable for cyclic while calls).
   OperationSetTy recompute_analysis_for_funcs;
 
-  for (auto& entry : while_body_func_to_while_ops) {
-    func::FuncOp while_body = entry.getFirst();
-    SmallVector<TF::WhileOp>& while_callers = entry.getSecond();
+  for (func::FuncOp while_body : ordered_while_bodies) {
+    SmallVector<TF::WhileOp>& while_callers =
+        while_body_func_to_while_ops[while_body];
     if (recompute_analysis_for_funcs.contains(while_body)) {
       // TODO(b/202540801): Recomputing side effect analysis for the entire
       // module is wasteful. It would be better to just recompute analysis for
       // specific functions but the current side effect analysis interface
       // does not allow that.
       side_effect_analysis = TF::SideEffectAnalysis(module);
+      recompute_analysis_for_funcs.clear();
     }
     ConvertControlToDataOutputs(
         while_body, while_callers, recompute_analysis_for_funcs,
-        side_effect_analysis.GetAnalysisForFunc(while_body), solver,
-        composite_tpuexecute_side_effects_);
+        side_effect_analysis.GetAnalysisForFunc(while_body), solver.get(),
+        symbol_table);
   }
 }
 
