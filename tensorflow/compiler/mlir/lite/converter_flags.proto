@@ -388,10 +388,12 @@ message ConverterFlags {
   // rank > 4 into equivalent ops over lower-rank tensors by folding away unit
   // dimensions, on the assumption that the model is run with the batch size it
   // was exported with (typically 1). Mainly useful for GPU delegates, which
-  // support few ops above rank 4. Previously
-  // `unsafe_single_batch_rank_reduction`, which also enabled
-  // `unsafe_gpu_compatibility`.
-  optional bool rank_reduction = 70 [default = false];
+  // support few ops above rank 4. Functions with unranked or dynamically
+  // shaped tensors are left unchanged. Set to false if the model's batch (or
+  // any other unit) dimension will be resized at runtime via
+  // `ResizeInputTensor`. Previously `unsafe_single_batch_rank_reduction`,
+  // which also enabled `unsafe_gpu_compatibility`.
+  optional bool rank_reduction = 70 [default = true];
 
   // If true, fold 16-bit float (fp16/bf16) to 32-bit float (fp32) casts on
   // large resource constants.

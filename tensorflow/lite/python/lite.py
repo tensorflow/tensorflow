@@ -728,13 +728,12 @@ class TFLiteConverterBase:
     self._experimental_unsafe_fuse_dynamic_shaped_broadcast = False
     # Runs RankReductionPass (folds unit dims out of rank > 4 ops; assumes the
     # exported batch size is kept).
-    self._experimental_rank_reduction = False
+    self._experimental_rank_reduction = True
     # Runs GpuCompatibilityPass (GPU-delegate-only rewrites, unbounded
     # materialization).
     self._experimental_unsafe_gpu_compatibility = False
-    # Deprecated: former name of the two flags above, which it enabled
-    # together. Setting it to True still enables both.
-    self._experimental_unsafe_single_batch_rank_reduction = False
+    # The deprecated `_experimental_unsafe_single_batch_rank_reduction` alias
+    # is a property that reads and writes the two flags above.
 
     # Debug parameters
     self.ir_dump_dir = None
@@ -748,6 +747,26 @@ class TFLiteConverterBase:
     self.serialize_debug_metadata = False
     self.enable_debug = False
     self.debug_dir = None
+
+  @property
+  def _experimental_unsafe_single_batch_rank_reduction(self):
+    """Deprecated alias that reads and writes both pass flags.
+
+    Former name of `_experimental_rank_reduction` plus
+    `_experimental_unsafe_gpu_compatibility`, which it set together. Reads True
+    only if both are set. Assigning it writes both, so assigning False also
+    turns off the default-on rank reduction; this matches the LiteRT
+    `ConvertToTFLConfig.unsafe_single_batch_rank_reduction` binding.
+    """
+    return (
+        self._experimental_rank_reduction
+        and self._experimental_unsafe_gpu_compatibility
+    )
+
+  @_experimental_unsafe_single_batch_rank_reduction.setter
+  def _experimental_unsafe_single_batch_rank_reduction(self, value):
+    self._experimental_rank_reduction = value
+    self._experimental_unsafe_gpu_compatibility = value
 
   def _grappler_config(self, optimizers=None):
     """Creates a tf.compat.v1.ConfigProto for configuring Grappler.
@@ -922,14 +941,8 @@ class TFLiteConverterBase:
         "unsafe_fuse_dynamic_shaped_broadcast": (
             self._experimental_unsafe_fuse_dynamic_shaped_broadcast
         ),
-        "rank_reduction": (
-            self._experimental_rank_reduction
-            or self._experimental_unsafe_single_batch_rank_reduction
-        ),
-        "unsafe_gpu_compatibility": (
-            self._experimental_unsafe_gpu_compatibility
-            or self._experimental_unsafe_single_batch_rank_reduction
-        ),
+        "rank_reduction": self._experimental_rank_reduction,
+        "unsafe_gpu_compatibility": self._experimental_unsafe_gpu_compatibility,
     }
 
     if self.saved_model_dir:
@@ -3611,4 +3624,3 @@ class TocoConverter:
     return TFLiteConverter.from_keras_model_file(
         model_file, input_arrays, input_shapes, output_arrays
     )
-
