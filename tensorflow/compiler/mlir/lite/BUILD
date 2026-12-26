@@ -2139,6 +2139,7 @@ cc_library(
         "//tensorflow/compiler/mlir/lite/schema:schema_fbs",
         "@llvm-project//llvm:Support",
         "@llvm-project//mlir:IR",
+        "@llvm-project//mlir:QuantOps",
         "@llvm-project//mlir:Support",
     ],
 )
@@ -2152,6 +2153,8 @@ tf_cc_test(
         ":tf_convert_type",
         "@com_google_googletest//:gtest_main",
         "@llvm-project//mlir:IR",
+        "@llvm-project//mlir:QuantOps",
+        "@llvm-project//mlir:Support",
         "//tensorflow/compiler/mlir/lite/schema:schema_fbs",
         # Only to check the tf_type conversions.
         "//tensorflow/core/ir/types:Dialect",
