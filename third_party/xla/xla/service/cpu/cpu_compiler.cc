@@ -489,6 +489,71 @@ class CpuDotAlgorithmRewriter : public HloModulePass {
   }
 };
 
+// Per-pass predicate for `FlattenCallGraph` that returns true iff `computation`
+// is only called directly by `kCall` instructions and is not transitively
+// reachable from any `CallContext::kEmbedded` caller. Used to keep pure
+// control-flow `kCall` callees deduplicated while splitting direct and
+// transitive `CallContext::kBoth` callees as well as non-`kCall`
+// subcomputations (such as `kWhile` and `kConditional` bodies).
+//
+// Caches computations proven to have no transitive `kEmbedded` caller; this
+// property is monotone within a single `FlattenCallGraph` run because cloning
+// only partitions existing caller edges and never introduces new `kEmbedded`
+// ancestors (must not be reused across passes or wrapped in `HloPassFix`).
+// Direct `kCall`-only callers are always checked first, and negative results
+// are not cached because splitting away a mixed embedded caller can leave a
+// computation purely `kCall`-called.
+class SkipCloningForControlFlowCalls {
+ public:
+  bool operator()(const HloComputation& computation) {
+    const auto callers = computation.caller_instructions();
+    if (!absl::c_all_of(callers, [](const HloInstruction* caller) {
+          return caller->opcode() == HloOpcode::kCall;
+        })) {
+      return false;
+    }
+    if (no_embedded_ancestor_.contains(&computation)) {
+      return true;
+    }
+    if (absl::c_all_of(callers, [&](const HloInstruction* caller) {
+          const HloComputation* parent = caller->parent();
+          return parent == nullptr || no_embedded_ancestor_.contains(parent);
+        })) {
+      no_embedded_ancestor_.insert(&computation);
+      return true;
+    }
+    std::vector<const HloComputation*> worklist;
+    absl::flat_hash_set<const HloComputation*> visited = {&computation};
+    for (const HloInstruction* caller : callers) {
+      if (const HloComputation* parent = caller->parent();
+          parent != nullptr && !no_embedded_ancestor_.contains(parent) &&
+          visited.insert(parent).second) {
+        worklist.push_back(parent);
+      }
+    }
+    while (!worklist.empty()) {
+      const HloComputation* current = worklist.back();
+      worklist.pop_back();
+      for (const HloInstruction* caller : current->caller_instructions()) {
+        if (GetInstructionCallContext(caller->opcode()) ==
+            CallContext::kEmbedded) {
+          return false;
+        }
+        if (const HloComputation* parent = caller->parent();
+            parent != nullptr && !no_embedded_ancestor_.contains(parent) &&
+            visited.insert(parent).second) {
+          worklist.push_back(parent);
+        }
+      }
+    }
+    no_embedded_ancestor_.insert(visited.begin(), visited.end());
+    return true;
+  }
+
+ private:
+  absl::flat_hash_set<const HloComputation*> no_embedded_ancestor_;
+};
+
 }  // namespace
 
 absl::Status CpuCompiler::RunHloPassesThroughLayoutAssn(
@@ -518,18 +583,25 @@ absl::Status CpuCompiler::RunHloPassesThroughLayoutAssn(
           num_partitions);
     }
     HloPassPipeline spmd_pipeline("spmd-partitioner");
-    // Run some IR cleanup passes before running the SPMD partitioning
-    // passes.
     AddHloVerifier(&spmd_pipeline);
-    spmd_pipeline.AddPass<FlattenCallGraph>();
-    spmd_pipeline.AddPass<CallInliner>();
     if (use_shardy_partitioner) {
+      spmd_pipeline.AddPass<CallInliner>();
       spmd_pipeline.AddPass<sdy::ShardyXLA>();
       spmd_pipeline.AddPass<StripMemoryPlacementAnnotations>(
           StripMemoryPlacementAnnotations::ShardingMode::
               kPostShardingPropagation);
       spmd_pipeline.AddPass<ZeroSizedHloElimination>();
+      // Split any computation with a non-kCall caller or transitive embedded
+      // caller (e.g., kCustomCall -> kCall) before SpmdPartitioner, while
+      // leaving pure control-flow kCall-only callees deduplicated. This relies
+      // on ShardyXLA (`dedupFunctionsFully == false` plus call-site reshard
+      // insertion) keeping operand and result shardings uniform across all call
+      // sites of a shared callee.
+      spmd_pipeline.AddPass<FlattenCallGraph>(SkipCloningForControlFlowCalls());
     } else {
+      // Run legacy IR cleanup passes before ShardingPropagation.
+      spmd_pipeline.AddPass<FlattenCallGraph>();
+      spmd_pipeline.AddPass<CallInliner>();
       spmd_pipeline.AddPass<StripMemoryPlacementAnnotations>();
       spmd_pipeline.AddPass<ZeroSizedHloElimination>();
       spmd_pipeline.AddPass<ShardingPropagation>(
@@ -557,21 +629,39 @@ absl::Status CpuCompiler::RunHloPassesThroughLayoutAssn(
           }
           return CallInliner::InlineOverridePolicy::kProhibitInline;
         });
+    // Flatten remaining shared callees after manual-computation inlining. Under
+    // post-fusion flattening or fast compile, still split non-kCall
+    // subcomputations (e.g., kWhile/kConditional bodies duplicated by inlining)
+    // before simplification and layout assignment while deferring pure kCall
+    // flattening until after fusion.
+    if (use_shardy_partitioner) {
+      if (flatten_before_fusion) {
+        spmd_pipeline.AddPass<FlattenCallGraph>();
+      } else {
+        spmd_pipeline.AddPass<FlattenCallGraph>(
+            SkipCloningForControlFlowCalls());
+      }
+    }
     ABSL_RETURN_IF_ERROR(spmd_pipeline.Run(module).status());
   } else {
     HloPassPipeline sharding_removal_pipeline("sharding-removal");
     AddHloVerifier(&sharding_removal_pipeline);
-    if (flatten_before_fusion) {
+    if (!use_shardy_partitioner && flatten_before_fusion) {
       sharding_removal_pipeline.AddPass<FlattenCallGraph>();
     }
     // Remove redundant sharding ops when partition_count == 1.
     sharding_removal_pipeline.AddPass<ShardingRemover>();
-    // Run ShardyXLA without propagation, which enforces use-tuple-args.
+    // Run ShardyXLA without propagation, which enforces use-tuple-args and
+    // clears `inlineable="xla_late"` on manual computations before
+    // FlattenCallGraph.
     if (use_shardy_partitioner) {
       sharding_removal_pipeline.AddPass<sdy::ShardyXLA>(
           /*runSdyShardingPropagation=*/false);
     }
     sharding_removal_pipeline.AddPass<StripMemoryPlacementAnnotations>();
+    if (use_shardy_partitioner && flatten_before_fusion) {
+      sharding_removal_pipeline.AddPass<FlattenCallGraph>();
+    }
     sharding_removal_pipeline.AddPass<ControlDepRewriter>();
     sharding_removal_pipeline.AddPass<NullaryFunctionWrapInliner>();
     sharding_removal_pipeline.AddPass<HloDCE>();
@@ -906,6 +996,12 @@ absl::Status CpuCompiler::RunHloPassesThroughLayoutAssn(
 
   if (flatten_before_fusion) {
     pipeline.AddPass<FlattenCallGraph>();
+  } else {
+    // Split non-kCall subcomputations newly shared during simplification
+    // (e.g., kWhile bodies inside callees shallow-cloned by
+    // HloConstantFolding::SpecializeCalls) before CpuLayoutAssignment, while
+    // keeping pure control-flow kCall callees deduplicated until after fusion.
+    pipeline.AddPass<FlattenCallGraph>(SkipCloningForControlFlowCalls());
   }
 
   pipeline.AddPass<CpuLayoutAssignment>(
