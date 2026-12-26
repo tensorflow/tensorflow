@@ -12,6 +12,8 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
+#include <memory>
+
 #include "tensorflow/cc/ops/const_op.h"
 #include "tensorflow/cc/ops/sendrecv_ops.h"
 #include "tensorflow/cc/ops/standard_ops.h"
@@ -583,8 +585,8 @@ class SparsifyGatherTest : public ::testing::Test {
                                  TensorSlice::ParseOrDie("0,2:0,1"), weights));
     TF_ASSERT_OK(writer.Finish());
 
-    std::unique_ptr<BundleReader> reader(
-        new BundleReader(Env::Default(), checkpoint_path));
+    std::unique_ptr<BundleReader> reader =
+        std::make_unique<BundleReader>(Env::Default(), checkpoint_path);
 
     Tensor results;
     TF_ASSERT_OK(
