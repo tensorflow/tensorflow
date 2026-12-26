@@ -331,6 +331,11 @@ class DecodeImageV2Op : public OpKernel {
     // Decode JPEG. Directly allocate to the output buffer if data type is
     // uint8 (to save extra copying). Otherwise, allocate a new uint8 buffer
     // with buffer size. `jpeg::Uncompress` supports unit8 only.
+    // Owns the buffer allocated below for the other dtypes from the moment it
+    // is allocated. jpeg::Uncompress can still fail after that, on a file
+    // that ends inside the compressed data for example, and the buffer would
+    // then be lost.
+    std::unique_ptr<uint8_t[]> buffer_unique_ptr;
     uint8_t* buffer = jpeg::Uncompress(
         input.data(), input.size(), flags, nullptr /* nwarn */,
         [&](int width, int height, int channels) -> uint8_t* {
@@ -359,7 +364,8 @@ class DecodeImageV2Op : public OpKernel {
           if (data_type_ == DataType::DT_UINT8) {
             return output->flat<uint8_t>().data();
           } else {
-            return new uint8_t[buffer_size];
+            buffer_unique_ptr.reset(new uint8_t[buffer_size]);
+            return buffer_unique_ptr.get();
           }
         });
 
@@ -373,8 +379,6 @@ class DecodeImageV2Op : public OpKernel {
     if (data_type_ == DataType::DT_UINT8) {
       return;
     }
-    // Make sure we don't forget to deallocate `buffer`.
-    std::unique_ptr<uint8_t[]> buffer_unique_ptr(buffer);
 
     // Convert uint8 image data to desired data type.
     // Use eigen threadpooling to speed up the copy operation.
@@ -529,6 +533,10 @@ class DecodeImageV2Op : public OpKernel {
     Tensor* output = nullptr;
     int64_t buffer_size = 0;
     std::string error_string;
+    // Owns the buffer allocated below for the other dtypes from the moment it
+    // is allocated. gif::Decode can still fail after that, on a color index
+    // outside the color map for example, and the buffer would then be lost.
+    std::unique_ptr<uint8_t[]> buffer_unique_ptr;
     uint8_t* buffer = gif::Decode(
         input.data(), input.size(),
         [&](int num_frames, int width, int height, int channels) -> uint8_t* {
@@ -536,9 +544,10 @@ class DecodeImageV2Op : public OpKernel {
               static_cast<int64_t>(num_frames) * height * width * channels;
 
           // Post-decode bound on the *final* TF output tensor only. gif::Decode
-          // calls DGifSlurp before this callback, so giflib may already have
-          // allocated SavedImages/RasterBits; a pre-slurp logical-screen check
-          // lives in gif_io.cc. Total-bytes matter for multi-frame output DoS.
+          // reads every frame before this callback, so giflib may already have
+          // allocated SavedImages/RasterBits; a logical-screen check that runs
+          // before the frames are read lives in gif_io.cc. Total-bytes matter
+          // for multi-frame output DoS.
           if (buffer_size >= (1LL << 30)) {
             context->SetStatus(absl::InvalidArgumentError(absl::StrCat(
                 "GIF image too large: ", buffer_size, " bytes (", num_frames,
@@ -581,7 +590,8 @@ class DecodeImageV2Op : public OpKernel {
           if (data_type_ == DataType::DT_UINT8) {
             return output->flat<uint8_t>().data();
           } else {
-            return new uint8_t[buffer_size];
+            buffer_unique_ptr.reset(new uint8_t[buffer_size]);
+            return buffer_unique_ptr.get();
           }
         },
         &error_string, expand_animations_);
@@ -596,8 +606,6 @@ class DecodeImageV2Op : public OpKernel {
     if (data_type_ == DataType::DT_UINT8) {
       return;
     }
-    // Make sure we don't forget to deallocate `buffer`.
-    std::unique_ptr<uint8_t[]> buffer_unique_ptr(buffer);
 
     // Convert the raw uint8 buffer to desired dtype.
     // Use eigen threadpooling to speed up the copy operation.
