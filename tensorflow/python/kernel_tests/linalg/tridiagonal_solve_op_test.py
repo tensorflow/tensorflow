@@ -541,6 +541,12 @@ class TridiagonalSolveOpTest(test.TestCase):
     test_raises((5, 3, 4), (5, 3, 1))
 
   @flags(FLAG_NO_PARAMETERIZATION)
+  def testScalarInputsCompactFormat(self):
+    # A rank of 0 is still checked, so these raise ValueError, not IndexError.
+    self._assertRaises(_tf_ones(()), _tf_ones((4, 1)), "compact")
+    self._assertRaises(_tf_ones((3, 4)), _tf_ones(()), "compact")
+
+  @flags(FLAG_NO_PARAMETERIZATION)
   def testInvalidShapesSequenceFormat(self):
 
     def test_raises(diags_tuple_shapes, rhs_shape):
