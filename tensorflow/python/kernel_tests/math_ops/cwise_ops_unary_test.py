@@ -457,6 +457,7 @@ class UnaryOpTest(test.TestCase):
     self._compareCpu(z, compute_f32(np.log1p), math_ops.log1p)
     self._compareBoth(y, np.sign, math_ops.sign)
     self._compareCpu(z, compute_f32(self._rsqrt), math_ops.rsqrt)
+    self._compareBoth(x, compute_f32(self._sigmoid), math_ops.sigmoid)
     self._compareCpu(x, np.square, math_ops.square)
     self._compareBoth(x, compute_f32(np.sin), math_ops.sin)
     self._compareBoth(x, compute_f32(np.cos), math_ops.cos)
@@ -496,6 +497,95 @@ class UnaryOpTest(test.TestCase):
               np.full([length], reference, dtype=bfloat16),
               msg=f"value={val}, length={length}",
           )
+
+  def testBFloat16SigmoidPrecisionAndMonotonicity(self):
+    bfloat16 = dtypes_lib.bfloat16.as_numpy_dtype
+    all_bf16 = np.arange(0, 1 << 16, dtype=np.uint16).view(bfloat16)
+    non_nan = all_bf16[~np.isnan(all_bf16.astype(np.float32))]
+    ordered = non_nan[np.argsort(non_nan.astype(np.float32), kind="mergesort")]
+
+    with np.errstate(over="ignore"):
+      expected_f64 = 1.0 / (1.0 + np.exp(-ordered.astype(np.float64)))
+    expected_all = expected_f64.astype(bfloat16)
+    expected_u16 = expected_all.view(np.uint16).astype(np.int32)
+    f32_tiny = np.finfo(np.float32).tiny
+    is_subnormal = (expected_f64 > 0.0) & (expected_f64 < f32_tiny)
+
+    key_values = np.array(
+        [
+            5.5,
+            5.75,
+            6.0,
+            6.25,
+            -5.75,
+            -1.0,
+            1.0,
+            0.0,
+            100.0,
+            -100.0,
+            float("inf"),
+            float("-inf"),
+        ],
+        dtype=bfloat16,
+    )
+    with np.errstate(over="ignore"):
+      key_expected = (
+          1.0 / (1.0 + np.exp(-key_values.astype(np.float64)))
+      ).astype(bfloat16)
+
+    device_fns = [test_util.force_cpu]
+    if test_util.is_gpu_available():
+      device_fns.append(test_util.force_gpu)
+
+    for device_fn in device_fns:
+      with device_fn():
+        with self.subTest(device=device_fn.__name__):
+          # Verify monotonicity and tight precision over the entire non-NaN
+          # bfloat16 domain on CPU and GPU (exercising multi-packet and
+          # parallel execution).
+          actual_all = self.evaluate(math_ops.sigmoid(ordered))
+          actual_f32 = actual_all.astype(np.float32)
+          self.assertTrue(np.all((actual_f32 >= 0.0) & (actual_f32 <= 1.0)))
+          self.assertTrue(np.all(np.diff(actual_f32) >= 0))
+
+          # All outputs are non-negative, so uint16 bit ordering matches value
+          # ordering. Eigen's vectorized float32 logistic approximation can
+          # differ by a few float32 ULPs, which may move a near-tie value by at
+          # most 1 bfloat16 ULP, and both TF's CPU thread pool and GPU may flush
+          # float32 subnormals to 0.
+          actual_u16 = actual_all.view(np.uint16).astype(np.int32)
+          ulp_diff = np.abs(actual_u16 - expected_u16)
+          self.assertTrue(np.all(ulp_diff[~is_subnormal] <= 1))
+          self.assertTrue(
+              np.all(
+                  (actual_f32[is_subnormal] == 0.0)
+                  | (ulp_diff[is_subnormal] <= 1)
+              )
+          )
+
+          # Verify exact rounding across scalar, partial-packet, and
+          # multi-packet lengths for the listed non-tie representative values
+          # (including the previously non-monotonic points).
+          for val, exp_val in zip(key_values, key_expected, strict=True):
+            for length in (0, 1, 3, 7, 8, 9, 15, 16, 17, 33):
+              x = np.full([length], val, dtype=bfloat16)
+              y = self.evaluate(math_ops.sigmoid(x))
+              self.assertAllEqual(
+                  np.full([length], exp_val, dtype=bfloat16),
+                  y,
+                  msg=f"value={float(val)}, length={length}",
+              )
+
+          # Verify NaN propagation across scalar and packet lengths.
+          for length in (1, 9, 16, 17):
+            nan_input = np.full([length], np.nan, dtype=bfloat16)
+            nan_output = self.evaluate(math_ops.sigmoid(nan_input)).astype(
+                np.float32
+            )
+            self.assertTrue(
+                np.all(np.isnan(nan_output)),
+                msg=f"length={length}, output={nan_output}",
+            )
 
   def testInt8Basic(self):
     x = np.arange(-6, 6, 2).reshape(1, 3, 2).astype(np.int8)
