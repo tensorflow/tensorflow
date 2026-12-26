@@ -435,6 +435,7 @@ class LinearOperatorBlockDiag(linear_operator.LinearOperator):
       block_dimensions = (self._block_range_dimensions() if adjoint
                           else self._block_domain_dimensions())
       if linear_operator_util.arg_is_blockwise(block_dimensions, x, arg_dim):
+        x = list(x)
         for i, block in enumerate(x):
           if not isinstance(block, linear_operator.LinearOperator):
             block = tensor_conversion.convert_to_tensor_v2_with_dispatch(block)
@@ -511,6 +512,7 @@ class LinearOperatorBlockDiag(linear_operator.LinearOperator):
       block_dimensions = (self._block_range_dimensions() if adjoint
                           else self._block_domain_dimensions())
       if linear_operator_util.arg_is_blockwise(block_dimensions, x, -1):
+        x = list(x)
         for i, block in enumerate(x):
           if not isinstance(block, linear_operator.LinearOperator):
             block = tensor_conversion.convert_to_tensor_v2_with_dispatch(block)
@@ -635,7 +637,7 @@ class LinearOperatorBlockDiag(linear_operator.LinearOperator):
           block_dimensions, rhs, arg_dim)
 
       if blockwise_arg:
-        split_rhs = rhs
+        split_rhs = list(rhs)
         for i, block in enumerate(split_rhs):
           if not isinstance(block, linear_operator.LinearOperator):
             block = tensor_conversion.convert_to_tensor_v2_with_dispatch(block)
@@ -713,6 +715,7 @@ class LinearOperatorBlockDiag(linear_operator.LinearOperator):
       block_dimensions = (self._block_domain_dimensions() if adjoint
                           else self._block_range_dimensions())
       if linear_operator_util.arg_is_blockwise(block_dimensions, rhs, -1):
+        rhs = list(rhs)
         for i, block in enumerate(rhs):
           if not isinstance(block, linear_operator.LinearOperator):
             block = tensor_conversion.convert_to_tensor_v2_with_dispatch(block)

@@ -445,6 +445,27 @@ class SquareLinearOperatorBlockDiagTest(
     with self.assertRaisesRegex(ValueError, msg):
       operator.matmul(x)
 
+  def test_blockwise_args_are_not_mutated(self):
+    operator = block_diag.LinearOperatorBlockDiag([
+        linalg.LinearOperatorFullMatrix(
+            [[2., 1.], [1., 2.]], is_non_singular=True, is_square=True),
+        linalg.LinearOperatorFullMatrix(
+            [[3.]], is_non_singular=True, is_square=True),
+    ])
+    mat_blocks = [np.ones((2, 1), np.float32), np.ones((1, 1), np.float32)]
+    vec_blocks = [np.ones(2, np.float32), np.ones(1, np.float32)]
+    for method, blocks in [(operator.matmul, mat_blocks),
+                           (operator.solve, mat_blocks),
+                           (operator.matvec, vec_blocks),
+                           (operator.solvevec, vec_blocks)]:
+      for container in (list, tuple):
+        arg = container(blocks)
+        self.assertLen(method(arg), 2)
+        # The caller's blocks are left as they were passed in.
+        self.assertIsInstance(arg, container)
+        for block, block_after in zip(blocks, arg):
+          self.assertIs(block, block_after)
+
 
 @test_util.run_all_in_graph_and_eager_modes
 class NonSquareLinearOperatorBlockDiagTest(
