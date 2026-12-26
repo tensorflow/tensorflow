@@ -275,6 +275,7 @@ tf_cc_fuzz_test(
     deps = [
         "//tensorflow/core:gif_internal",
         "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
     ],
 )
 
