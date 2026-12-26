@@ -83,6 +83,19 @@ class FrameTest(test.TestCase):
     with self.assertRaises(ValueError):
       shape_ops.frame([1], 1, 1, pad_end=True, pad_value=[1])
 
+  def test_non_positive_frame_step(self):
+    for frame_step in [0, -1]:
+      for pad_end in [False, True]:
+        with self.assertRaisesRegex(ValueError, "must be positive"):
+          shape_ops.frame([1., 2., 3., 4.], 2, frame_step, pad_end=pad_end)
+        with self.assertRaisesRegex(ValueError, "must be positive"):
+          shape_ops.frame([1., 2., 3.], 5, frame_step, pad_end=pad_end)
+
+    if not context.executing_eagerly():
+      frame_step = array_ops.placeholder_with_default(-1, shape=[])
+      with self.assertRaisesOpError("must be positive"):
+        self.evaluate(shape_ops.frame([1., 2., 3., 4.], 2, frame_step))
+
   def test_length_zero(self):
     signal = constant_op.constant([], dtype=dtypes.float32)
     frame_length = 2
