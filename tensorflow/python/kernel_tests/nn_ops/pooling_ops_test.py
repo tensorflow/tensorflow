@@ -1198,6 +1198,73 @@ class PoolingTest(test.TestCase, parameterized.TestCase):
             0.0, 0.0, 0.0, 23.0, 0.0, 24.0
         ])
 
+  def testMaxPoolWithArgmaxNoElementAboveLowest(self):
+    lowest_half = np.finfo(np.float16).min
+    for dtype, value in (
+        (dtypes.float16, lowest_half),
+        (dtypes.float16, -np.inf),
+        (dtypes.float32, -np.inf),
+        (dtypes.float32, np.nan),
+    ):
+      for include_batch_in_index in (False, True):
+        for use_gpu in (False, True):
+          with self.subTest(
+              dtype=dtype,
+              value=value,
+              include_batch_in_index=include_batch_in_index,
+              use_gpu=use_gpu,
+          ), GetDeviceScope(self, use_gpu=use_gpu):
+            # The window of the second batch only contains `value`.
+            x = constant_op.constant(
+                [0.0, 1.0, 2.0, 3.0] + [value] * 4,
+                shape=[2, 2, 2, 1],
+                dtype=dtype,
+            )
+            out_op, argmax_op = nn_ops.max_pool_with_argmax(
+                x,
+                ksize=[1, 2, 2, 1],
+                strides=[1, 2, 2, 1],
+                padding="VALID",
+                include_batch_in_index=include_batch_in_index,
+            )
+            grad_op = gen_nn_ops.max_pool_grad_with_argmax(
+                x,
+                constant_op.constant(
+                    [1.0, 10.0], shape=[2, 1, 1, 1], dtype=dtype
+                ),
+                argmax_op,
+                ksize=[1, 2, 2, 1],
+                strides=[1, 2, 2, 1],
+                padding="VALID",
+                include_batch_in_index=include_batch_in_index,
+            )
+            out, argmax, grad = self.evaluate([out_op, argmax_op, grad_op])
+            self.assertAllEqual(out.ravel(), [3.0, value])
+            self.assertAllEqual(
+                argmax.ravel(), [3, 4 if include_batch_in_index else 0]
+            )
+            self.assertAllEqual(
+                grad.ravel(), [0.0, 0.0, 0.0, 1.0, 10.0, 0.0, 0.0, 0.0]
+            )
+
+  def testMaxPoolGradWithArgmaxNegativeIndexGpu(self):
+    if not test.is_gpu_available():
+      self.skipTest("Tests the GPU kernel.")
+    with GetDeviceScope(self, use_gpu=True):
+      grad_op = gen_nn_ops.max_pool_grad_with_argmax(
+          array_ops.zeros([2, 2, 2, 1]),
+          constant_op.constant([1.0, 10.0], shape=[2, 1, 1, 1]),
+          constant_op.constant([3, -1], shape=[2, 1, 1, 1], dtype=dtypes.int64),
+          ksize=[1, 2, 2, 1],
+          strides=[1, 2, 2, 1],
+          padding="VALID",
+          include_batch_in_index=False,
+      )
+      self.assertAllEqual(
+          self.evaluate(grad_op).ravel(),
+          [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+      )
+
   def testMaxPoolingGradThrowDeterminismError(self):
     if test.is_gpu_available(cuda_only=True):
       try:
