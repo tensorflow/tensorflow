@@ -1301,7 +1301,9 @@ int GetBuiltinOperatorVersion(const OpSignature& op_sig) {
       }
       return 1;
     case BuiltinOperator_DYNAMIC_UPDATE_SLICE:
-      if (op_sig.inputs.at(0).type == kTfLiteBFloat16) {
+      if (op_sig.inputs.at(0).type == kTfLiteUInt4) {
+        return 7;
+      } else if (op_sig.inputs.at(0).type == kTfLiteBFloat16) {
         return 6;
       } else if (op_sig.inputs.at(0).type == kTfLiteInt4) {
         return 5;

@@ -349,7 +349,7 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
     return kTfLiteError;
   }
 
-  if (operand->type == kTfLiteInt4) {
+  if (operand->type == kTfLiteInt4 || operand->type == kTfLiteUInt4) {
     DynamicUpdateSliceInt4(operand, update, indices_data_i64, output);
   } else {
     size_t element_size = TfLiteTypeGetSize(operand->type);
