@@ -413,11 +413,10 @@ class RandomBinomialOp : public OpKernel {
     OP_REQUIRES(ctx, alg == RNG_ALG_PHILOX,
                 absl::InvalidArgumentError(
                     absl::StrCat("Unsupported algorithm id: ", alg)));
-    static_assert(std::is_same<StateElementType, int64_t>::value,
+    static_assert(std::is_same_v<StateElementType, int64_t>,
                   "StateElementType must be int64");
-    static_assert(
-        std::is_same<PhiloxRandom::ResultElementType, uint32_t>::value,
-        "PhiloxRandom::ResultElementType must be uint32");
+    static_assert(std::is_same_v<PhiloxRandom::ResultElementType, uint32_t>,
+                  "PhiloxRandom::ResultElementType must be uint32");
     OP_REQUIRES(ctx, var_tensor_flat.size() >= PHILOX_MIN_STATE_SIZE,
                 absl::InvalidArgumentError(absl::StrCat(
                     "For Philox algorithm, the size of state must be at least ",
