@@ -43,6 +43,7 @@ limitations under the License.
 #include "tensorflow/core/kernels/ops_testutil.h"
 #include "tensorflow/core/lib/io/zlib_compression_options.h"
 #include "tensorflow/core/lib/io/zlib_outputbuffer.h"
+#include "tensorflow/core/platform/env.h"
 #include "tensorflow/core/platform/file_system.h"
 #include "tensorflow/core/platform/test.h"
 #include "tensorflow/core/platform/test_benchmark.h"  // IWYU pragma: keep
@@ -197,6 +198,46 @@ class DecodeCompressedOpTest : public OpsTestBase {
     AddInputFromArray<tstring>(
         TensorShape({static_cast<int64_t>(input_values.size())}), input_values);
     return RunOpKernel();
+  }
+
+  static std::unique_ptr<OpKernel> MakeKernel(
+      Device* device, absl::string_view compression_type) {
+    NodeDef node_def;
+    CHECK_OK(NodeDefBuilder("decode_compressed", "DecodeCompressed")
+                 .Input(FakeInput(DT_STRING))
+                 .Attr("compression_type", compression_type)
+                 .Finalize(&node_def));
+    absl::Status status;
+    std::unique_ptr<OpKernel> op(CreateOpKernel(DEVICE_CPU, device,
+                                                cpu_allocator(), node_def,
+                                                TF_GRAPH_DEF_VERSION, &status));
+    CHECK_OK(status);
+    return op;
+  }
+
+  static absl::Status RunScalarKernel(OpKernel* op, Device* device,
+                                      const tstring& input, tstring* output) {
+    Tensor input_tensor(DT_STRING, TensorShape({1}));
+    input_tensor.flat<tstring>()(0) = input;
+    absl::InlinedVector<TensorValue, 4> inputs(1, {nullptr, &input_tensor});
+    OpKernelContext::Params params;
+    params.device = device;
+    params.frame_iter = FrameAndIter(0, 0);
+    params.inputs = inputs;
+    params.op_kernel = op;
+    std::vector<AllocatorAttributes> attrs;
+    test::SetOutputAttrs(&params, &attrs);
+    OpKernelContext ctx(&params);
+    op->Compute(&ctx);
+    const absl::Status s = ctx.status();
+    Tensor* out = ctx.release_output(0).tensor;
+    if (out != nullptr) {
+      if (s.ok()) {
+        *output = out->flat<tstring>()(0);
+      }
+      delete out;
+    }
+    return s;
   }
 };
 
@@ -402,6 +443,52 @@ TEST_F(DecodeCompressedOpTest, InvalidAndCorruptedZstdReturnInvalidArgument) {
   ASSERT_NE(GetOutput(0), nullptr);
   ASSERT_EQ(GetOutput(0)->NumElements(), 2);
   EXPECT_EQ(GetOutput(0)->flat<tstring>()(1), "");
+}
+
+TEST_F(DecodeCompressedOpTest, ZstdThreadLocalReuseAcrossThreads) {
+  constexpr int kNumThreads = 4;
+  constexpr int kItersPerThread = 4;
+  std::unique_ptr<Device> device(
+      DeviceFactory::NewDevice("CPU", {}, "/job:a/replica:0/task:0"));
+  std::unique_ptr<OpKernel> op = MakeKernel(device.get(), "ZSTD");
+  const std::string small = "hello zstd reuse";
+  const std::string small_zstd = CompressZstd(small);
+  const std::string medium = GeneratePayload(64 << 10, /*compressible=*/true);
+  const std::string medium_zstd = CompressZstd(medium);
+  // 2-block (256 KiB) frame truncated near the end so the header is valid
+  // but `ZSTD_decompressDCtx()` fails mid-stream.
+  std::string truncated_zstd =
+      CompressZstd(GeneratePayload(256 << 10, /*compressible=*/true));
+  ASSERT_GT(truncated_zstd.size(), 64);
+  truncated_zstd.resize(truncated_zstd.size() - 16);
+
+  // Each worker thread starts with an uninitialized `thread_local
+  // ZstdDecompressor` (`dctx_ == nullptr`), hits an error before init,
+  // decodes, recovers from a mid-stream error across calls, and frees
+  // `dctx_` when the thread exits.
+  std::vector<std::unique_ptr<Thread>> threads;
+  threads.reserve(kNumThreads);
+  for (int t = 0; t < kNumThreads; ++t) {
+    threads.emplace_back(Env::Default()->StartThread(
+        ThreadOptions(), absl::StrFormat("zstd_reuse_%d", t), [&]() {
+          tstring out;
+          for (int i = 0; i < kItersPerThread; ++i) {
+            EXPECT_TRUE(absl::IsInvalidArgument(
+                RunScalarKernel(op.get(), device.get(), tstring(""), &out)));
+            ASSERT_THAT(RunScalarKernel(op.get(), device.get(),
+                                        tstring(small_zstd), &out),
+                        IsOk());
+            EXPECT_EQ(out, small);
+            EXPECT_TRUE(absl::IsInvalidArgument(RunScalarKernel(
+                op.get(), device.get(), tstring(truncated_zstd), &out)));
+            ASSERT_THAT(RunScalarKernel(op.get(), device.get(),
+                                        tstring(medium_zstd), &out),
+                        IsOk());
+            EXPECT_EQ(out, medium);
+          }
+        }));
+  }
+  threads.clear();
 }
 
 // `test_benchmark.h` provides `BENCHMARK` and `::benchmark::State` without
