@@ -1081,17 +1081,40 @@ def _ApproxTopKGradient(op: ops.Operation, grad, _):
   # That's said, use operation.shape instead of array_ops.shape;
   # and use functools.reduce(operator.mul, ...) instead of math_ops.reduce_prod
   idx_shape = op.outputs[1].shape
-  lifted_idx_shape = idx_shape + [1]
-  flat_shape_len = functools.reduce(operator.mul, idx_shape)
+  in_shape = op.inputs[0].shape
   rank = idx_shape.rank
+  if rank is None:
+    raise ValueError(
+        "ApproxTopK gradient requires inputs with statically known rank, "
+        f"received shape {in_shape}."
+    )
   reduction_dim = op.get_attr("reduction_dimension")
   if reduction_dim < 0:
     reduction_dim = rank + reduction_dim
 
+  if idx_shape.is_fully_defined():
+    lifted_idx_shape = idx_shape + [1]
+    flat_shape_len = functools.reduce(operator.mul, idx_shape, 1)
+    dim_sizes = idx_shape.as_list()
+  else:
+    dyn_idx_shape = array_ops.shape(op.outputs[1])
+    lifted_idx_shape = array_ops.concat([dyn_idx_shape, [1]], axis=0)
+    flat_shape_len = math_ops.reduce_prod(dyn_idx_shape)
+    dim_sizes = [
+        idx_shape[d] if idx_shape[d] is not None else dyn_idx_shape[d]
+        for d in range(rank)
+    ]
+
+  output_shape = (
+      in_shape
+      if in_shape.is_fully_defined()
+      else array_ops.shape(op.inputs[0])
+  )
+
   def GetLiftedIdx(d):
     if d == reduction_dim:
       return array_ops.reshape(op.outputs[1], lifted_idx_shape)
-    iota_len = idx_shape[d]
+    iota_len = dim_sizes[d]
     iota_shape = list(itertools.repeat(1, rank + 1))
     iota_shape[d] = iota_len
     iota = array_ops.reshape(math_ops.range(iota_len), iota_shape)
@@ -1101,7 +1124,7 @@ def _ApproxTopKGradient(op: ops.Operation, grad, _):
       list(GetLiftedIdx(d) for d in range(rank)), axis=rank)
   flat_idx = array_ops.reshape(lifted_idx, [flat_shape_len, rank])
   flat_grad = array_ops.reshape(grad, [flat_shape_len])
-  return array_ops.scatter_nd(flat_idx, flat_grad, op.inputs[0].shape)
+  return array_ops.scatter_nd(flat_idx, flat_grad, output_shape)
 
 
 @ops.RegisterGradient("NthElement")
