@@ -18,6 +18,7 @@ limitations under the License.
 #include <string>
 #include <vector>
 
+#include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
 #include "tensorflow/lite/delegates/gpu/common/status.h"
 #include "tensorflow/lite/delegates/gpu/gl/portable_egl.h"
@@ -141,6 +142,14 @@ absl::Status GetEglError() {
           "continue rendering.");
   }
   return absl::UnknownError("EGL error: " + std::to_string(error));
+}
+
+absl::Status AnnotateGlError(const absl::Status& status, const char* context) {
+  if (status.ok()) {
+    return status;
+  }
+  return absl::Status(status.code(), absl::StrCat(status.message(), ": ",
+                                                  context ? context : ""));
 }
 
 }  // namespace gl
