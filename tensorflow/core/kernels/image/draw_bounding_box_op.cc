@@ -135,13 +135,13 @@ class DrawBoundingBoxesOp : public OpKernel {
       for (int64_t bb = 0; bb < num_boxes; ++bb) {
         int64_t color_index = bb % color_table.size();
         const float min_box_row_f =
-            static_cast<float>(tboxes(b, bb, 0)) * (height - 1);
+            tboxes(b, bb, 0) * static_cast<float>(height - 1);
         const float max_box_row_f =
-            static_cast<float>(tboxes(b, bb, 2)) * (height - 1);
+            tboxes(b, bb, 2) * static_cast<float>(height - 1);
         const float min_box_col_f =
-            static_cast<float>(tboxes(b, bb, 1)) * (width - 1);
+            tboxes(b, bb, 1) * static_cast<float>(width - 1);
         const float max_box_col_f =
-            static_cast<float>(tboxes(b, bb, 3)) * (width - 1);
+            tboxes(b, bb, 3) * static_cast<float>(width - 1);
 
         if (!std::isfinite(min_box_row_f) || !std::isfinite(max_box_row_f) ||
             !std::isfinite(min_box_col_f) || !std::isfinite(max_box_col_f)) {
