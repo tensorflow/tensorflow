@@ -148,6 +148,27 @@ cc_library(
         "//tensorflow/core:__pkg__",
         "//tensorflow/python:__subpackages__",
     ],
+    deps = [
+        ":c_api_headers",
+        ":tf_buffer_hdrs",
+        ":tf_datatype_hdrs",
+        ":tf_status_headers",
+        ":tf_tensor_hdrs",
+        "//tensorflow/core:core_cpu_base",
+        "//tensorflow/core:framework",
+        "//tensorflow/core:framework_lite",
+        "//tensorflow/core:op_gen_lib",
+        "//tensorflow/core:portable_gif_internal",
+        "//tensorflow/core:protos_all_cc",
+        "//tensorflow/core/framework:tensor",
+        "//tensorflow/core/framework:tensor_shape",
+        "//tensorflow/core/platform:casts",
+        "//tensorflow/core/platform:protobuf",
+        "//tensorflow/core/platform:status",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/status",
+        "@xla//xla/tsl/platform:status",
+    ],
 )
 
 cc_library(
@@ -316,12 +337,12 @@ tf_cuda_library(
     deps = [
         ":c_api_internal",
         ":tf_attrtype",
-        ":tf_buffer",
         ":tf_buffer_internal",
         ":tf_datatype",
-        ":tf_status_helper",
         ":tf_status_internal",
         "//tensorflow/core/public:release_version",
+        "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/status",
     ] + select({
         "//tensorflow:android": [
             "//tensorflow/core:portable_tensorflow_lib_lite",
@@ -462,12 +483,8 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = [
         ":c_api_macros_hdrs",
-        ":tf_datatype_hdrs",
-        ":tf_status_headers",
         ":tf_tensor_hdrs",
-        "//tensorflow/core/platform:status",
         "//tensorflow/core/platform:tstring",
-        "@xla//xla/tsl/c:tsl_status",
     ],
 )
 
@@ -509,6 +526,7 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = [
         ":c_api_macros_hdrs",
+        "//tensorflow/core:protos_all_cc",
     ] + select({
         "//tensorflow:android": [
             "//tensorflow/core:portable_tensorflow_lib_lite",  # TODO(annarev): exclude runtime srcs
@@ -546,7 +564,6 @@ cc_library(
     visibility = ["//visibility:public"],
     deps = [
         ":c_api_macros",
-        ":tensor_interface",
         ":tf_datatype",
         ":tf_status",
         ":tf_status_helper",
@@ -623,6 +640,7 @@ cc_library(
         ":tf_buffer_internal",
         "//tensorflow/core/platform:platform_port",
         "//tensorflow/core/platform:protobuf",
+        "//third_party/protobuf:protobuf_lite",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/strings",
     ],
@@ -710,6 +728,9 @@ tf_cuda_library(
     visibility = ["//visibility:public"],
     deps = [
         ":tf_status_headers",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings:cord",
+        "@com_google_absl//absl/strings:string_view",
         "@xla//xla/tsl/c:tsl_status_helper",
         "@xla//xla/tsl/platform:status",
     ],
@@ -719,11 +740,11 @@ tf_cc_test(
     name = "tf_status_helper_test",
     srcs = ["tf_status_helper_test.cc"],
     deps = [
-        ":tf_status",
         ":tf_status_helper",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings:cord",
         "@com_google_googletest//:gtest_main",
         "@xla//xla/tsl/platform:errors",
-        "@xla//xla/tsl/platform:status",
         "@xla//xla/tsl/platform:test",
         "@xla//xla/tsl/platform:test_main",
     ],
@@ -739,9 +760,13 @@ tf_cuda_library(
         ":tf_status_helper",
         "//tensorflow/core:framework",
         "//tensorflow/core:lib",
+        "//tensorflow/core:protos_all_cc",
+        "//tensorflow/core/protobuf:for_core_protos_cc",
         "//tensorflow/core/util/tensor_bundle",
         "//tensorflow/core/util/tensor_bundle:naming",
         "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/status",
         "@com_google_absl//absl/synchronization",
     ],
 )
@@ -890,8 +915,8 @@ tf_cuda_library(
         ":tf_tensor_internal",
         "//tensorflow/core:framework",
         "//tensorflow/core:framework_internal_impl",
+        "//tensorflow/core:protos_all_cc",
         "//tensorflow/core/lib/gtl:cleanup",
-        "//tensorflow/core/platform:errors",
         "//tensorflow/core/platform:mutex",
         "//tensorflow/core/platform:refcount",
         "//tensorflow/core/platform:status",
@@ -928,6 +953,8 @@ tf_cuda_library(
         ":c_api_macros_hdrs",
         ":tf_datatype",
         ":tf_status_helper",
+        "//tensorflow/core:protos_all_cc",
+        "@com_google_absl//absl/status",
     ] + select({
         "//tensorflow:android": [
             "//tensorflow/core:portable_tensorflow_lib_lite",
@@ -969,6 +996,8 @@ tf_cuda_library(
         "//tensorflow/core:protos_all_cc",
         "//tensorflow/core:session_options",
         "//tensorflow/core:test",
+        "//testing/base/public:gunit_for_library_testonly",
+        "@com_google_absl//absl/strings",
     ],
 )
 
@@ -1099,6 +1128,9 @@ tf_cc_test(
         "//tensorflow/core:lib",
         "//tensorflow/core:test",
         "//tensorflow/core:test_main",
+        "//tensorflow/core/framework:graph_proto_cc",
+        "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/strings",
     ],
 )
 
@@ -1178,11 +1210,11 @@ tf_cc_test(
         ":c_api",
         ":ops",
         "//tensorflow/core:framework",
-        "//tensorflow/core:lib",
         "//tensorflow/core:protos_all_cc",
         "//tensorflow/core:test",
         "//tensorflow/core:test_main",
         "//tensorflow/core:testlib",
+        "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/strings",
     ],
 )
@@ -1199,8 +1231,8 @@ tf_cuda_library(
         "//tensorflow/python:__pkg__",
     ],
     deps = [
-        ":c_api",
         ":c_api_internal",
+        "@com_google_absl//absl/log:check",
         "//tensorflow/core:protos_all_cc",
         # TODO(b/74620627): remove when _USE_C_SHAPES is removed
     ],
