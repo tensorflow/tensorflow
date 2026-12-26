@@ -15,21 +15,17 @@ limitations under the License.
 
 #include "tensorflow/lite/delegates/gpu/cl/api.h"
 
-#include <limits>
-#include <utility>
-
-#ifndef CL_DELEGATE_NO_GL
-#define CL_DELEGATE_ALLOW_GL
-#endif
-
 #include <algorithm>
 #include <cstring>
+#include <limits>
 #include <memory>
+#include <utility>
 #include <variant>
 #include <vector>
 
 #include "absl/memory/memory.h"
 #include "absl/types/span.h"
+#include "tensorflow/lite/delegates/gpu/cl/api_internal.h"
 #include "tensorflow/lite/delegates/gpu/cl/cl_command_queue.h"
 #include "tensorflow/lite/delegates/gpu/cl/cl_errors.h"
 #include "tensorflow/lite/delegates/gpu/cl/cl_event.h"
@@ -42,16 +38,11 @@ limitations under the License.
 #include "tensorflow/lite/delegates/gpu/common/data_type.h"
 #include "tensorflow/lite/delegates/gpu/common/precision.h"
 #include "tensorflow/lite/delegates/gpu/common/shape.h"
+#include "tensorflow/lite/delegates/gpu/common/status.h"
 #include "tensorflow/lite/delegates/gpu/common/task/tensor_desc.h"
 #include "tensorflow/lite/delegates/gpu/common/tensor.h"
+#include "tensorflow/lite/delegates/gpu/spi.h"
 #include "tensorflow/lite/delegates/gpu/tflite_profile.h"
-
-#ifdef CL_DELEGATE_ALLOW_GL
-#include <EGL/eglext.h>
-
-#include "tensorflow/lite/delegates/gpu/cl/egl_sync.h"
-#include "tensorflow/lite/delegates/gpu/cl/gl_interop.h"
-#endif
 
 namespace tflite {
 namespace gpu {
@@ -97,17 +88,15 @@ class DefaultTensorTie : public TensorTie {
   DefaultTensorTie(const TensorTieDef& def, TensorObject internal_obj)
       : TensorTie(def), internal_obj_(internal_obj) {}
 
-  static bool IsSupported(
-      const TensorTieDef& def,
-      const TensorObjectConverterBuilder& converter_builder) {
+  static bool IsSupported(const TensorTieDef& def,
+                          const TensorObjectConverterBuilder& converter_builder,
+                          const internal::GlInteropHooks* gl_interop_hooks) {
     auto object_type = def.external_def.object_def.object_type;
-#ifdef CL_DELEGATE_ALLOW_GL
-    if (def.external_def.object_def.user_provided &&
-        GlClBufferCopier::IsSupported(def.external_def.object_def,
-                                      def.internal_def.object_def)) {
+    if (gl_interop_hooks && def.external_def.object_def.user_provided &&
+        gl_interop_hooks->IsGlBufferCopierSupported(
+            def.external_def.object_def, def.internal_def.object_def)) {
       return true;
     }
-#endif
     return (object_type == ObjectType::OPENCL_BUFFER ||
             object_type == ObjectType::OPENCL_TEXTURE ||
             object_type == ObjectType::CPU_MEMORY) &&
@@ -117,9 +106,11 @@ class DefaultTensorTie : public TensorTie {
 
   static absl::Status New(const TensorTieDef& def, TensorObject internal_object,
                           TensorObjectConverterBuilder* converter_builder,
-                          Environment* env, std::unique_ptr<TensorTie>* tie) {
+                          Environment* env,
+                          const internal::GlInteropHooks* gl_interop_hooks,
+                          std::unique_ptr<TensorTie>* tie) {
     auto tie_impl = std::make_unique<DefaultTensorTie>(def, internal_object);
-    RETURN_IF_ERROR(tie_impl->Init(converter_builder, env));
+    RETURN_IF_ERROR(tie_impl->Init(converter_builder, env, gl_interop_hooks));
     *tie = std::move(tie_impl);
     return absl::OkStatus();
   }
@@ -153,32 +144,28 @@ class DefaultTensorTie : public TensorTie {
 
  private:
   absl::Status Init(TensorObjectConverterBuilder* converter_builder,
-                    Environment* env) {
-#ifdef CL_DELEGATE_ALLOW_GL
-    if (def().external_def.object_def.user_provided &&
-        GlClBufferCopier::IsSupported(def().external_def.object_def,
-                                      def().internal_def.object_def)) {
-      converter_from_ = std::make_unique<GlClBufferCopier>(
+                    Environment* env,
+                    const internal::GlInteropHooks* gl_interop_hooks) {
+    if (gl_interop_hooks && def().external_def.object_def.user_provided &&
+        gl_interop_hooks->IsGlBufferCopierSupported(
+            def().external_def.object_def, def().internal_def.object_def)) {
+      // Preserve the historical (internal_def, external_def) argument order
+      // expected by GlClBufferCopier.
+      converter_from_ = gl_interop_hooks->MakeGlBufferCopier(
           def().internal_def, def().external_def, env);
     } else {
       RETURN_IF_ERROR(converter_builder->MakeConverter(
           def().external_def, def().internal_def, &converter_from_));
     }
-    if (def().external_def.object_def.user_provided &&
-        GlClBufferCopier::IsSupported(def().internal_def.object_def,
-                                      def().external_def.object_def)) {
-      converter_to_ = std::make_unique<GlClBufferCopier>(
+    if (gl_interop_hooks && def().external_def.object_def.user_provided &&
+        gl_interop_hooks->IsGlBufferCopierSupported(
+            def().internal_def.object_def, def().external_def.object_def)) {
+      converter_to_ = gl_interop_hooks->MakeGlBufferCopier(
           def().internal_def, def().external_def, env);
     } else {
       RETURN_IF_ERROR(converter_builder->MakeConverter(
           def().internal_def, def().external_def, &converter_to_));
     }
-#else
-    RETURN_IF_ERROR(converter_builder->MakeConverter(
-        def().external_def, def().internal_def, &converter_from_));
-    RETURN_IF_ERROR(converter_builder->MakeConverter(
-        def().internal_def, def().external_def, &converter_to_));
-#endif
     return MaybeAllocateExternalObject(env);
   }
 
@@ -233,19 +220,24 @@ class TwoStepTensorTie : public TensorTie {
  public:
   explicit TwoStepTensorTie(const TensorTieDef& def) : TensorTie(def) {}
 
-  static bool IsSupported(
-      const TensorTieDef& def,
-      const TensorObjectConverterBuilder& converter_builder) {
+  static bool IsSupported(const TensorTieDef& def,
+                          const TensorObjectConverterBuilder& converter_builder,
+                          const internal::GlInteropHooks* gl_interop_hooks) {
     auto defs = MakeOuterInnerDefs(def);
-    return DefaultTensorTie::IsSupported(defs.first, converter_builder) &&
-           DefaultTensorTie::IsSupported(defs.second, converter_builder);
+    return DefaultTensorTie::IsSupported(defs.first, converter_builder,
+                                         gl_interop_hooks) &&
+           DefaultTensorTie::IsSupported(defs.second, converter_builder,
+                                         gl_interop_hooks);
   }
 
   static absl::Status New(const TensorTieDef& def, TensorObject internal_object,
                           TensorObjectConverterBuilder* converter_builder,
-                          Environment* env, std::unique_ptr<TensorTie>* tie) {
+                          Environment* env,
+                          const internal::GlInteropHooks* gl_interop_hooks,
+                          std::unique_ptr<TensorTie>* tie) {
     auto tie_impl = std::make_unique<TwoStepTensorTie>(def);
-    RETURN_IF_ERROR(tie_impl->Init(internal_object, converter_builder, env));
+    RETURN_IF_ERROR(tie_impl->Init(internal_object, converter_builder, env,
+                                   gl_interop_hooks));
     *tie = std::move(tie_impl);
     return absl::OkStatus();
   }
@@ -286,96 +278,39 @@ class TwoStepTensorTie : public TensorTie {
 
   absl::Status Init(TensorObject internal_object,
                     TensorObjectConverterBuilder* converter_builder,
-                    Environment* env) {
+                    Environment* env,
+                    const internal::GlInteropHooks* gl_interop_hooks) {
     auto defs = MakeOuterInnerDefs(def());
     RETURN_IF_ERROR(DefaultTensorTie::New(defs.second, internal_object,
-                                          converter_builder, env, &inner_tie_));
+                                          converter_builder, env,
+                                          gl_interop_hooks, &inner_tie_));
     return DefaultTensorTie::New(defs.first, inner_tie_->GetExternalObject(),
-                                 converter_builder, env, &outer_tie_);
+                                 converter_builder, env, gl_interop_hooks,
+                                 &outer_tie_);
   }
 
   std::unique_ptr<TensorTie> inner_tie_;
   std::unique_ptr<TensorTie> outer_tie_;
 };
 
-#ifdef CL_DELEGATE_ALLOW_GL
-// Captures GL object into CL context before performing a conversion.
-class GlBufferHolder : public TensorTie {
- public:
-  GlBufferHolder(const TensorTieDef& def, GlInteropFabric* gl_interop_fabric,
-                 Environment* env)
-      : TensorTie(def),
-        gl_interop_fabric_(gl_interop_fabric),
-        environment_(env) {}
+TensorTieDef MakeGlClDef(const TensorTieDef& def) {
+  auto cl_def = def;
+  cl_def.external_def.object_def.object_type = ObjectType::OPENCL_BUFFER;
+  cl_def.external_def.object_def.user_provided = true;
+  return cl_def;
+}
 
-  static bool IsSupported(
-      const TensorTieDef& def,
-      const TensorObjectConverterBuilder& converter_builder) {
-    if (!def.external_def.object_def.user_provided ||
-        def.external_def.object_def.object_type != ObjectType::OPENGL_SSBO) {
-      return false;
-    }
-    return DefaultTensorTie::IsSupported(MakeClDef(def), converter_builder);
+bool IsGlBufferHolderSupported(
+    const TensorTieDef& def,
+    const TensorObjectConverterBuilder& converter_builder,
+    const internal::GlInteropHooks* gl_interop_hooks) {
+  if (!def.external_def.object_def.user_provided ||
+      def.external_def.object_def.object_type != ObjectType::OPENGL_SSBO) {
+    return false;
   }
-
-  static absl::Status New(const TensorTieDef& def, TensorObject internal_object,
-                          TensorObjectConverterBuilder* converter_builder,
-                          GlInteropFabric* gl_interop_fabric, Environment* env,
-                          std::unique_ptr<TensorTie>* tie) {
-    auto tie_impl =
-        std::make_unique<GlBufferHolder>(def, gl_interop_fabric, env);
-    RETURN_IF_ERROR(DefaultTensorTie::New(MakeClDef(def), internal_object,
-                                          converter_builder, env,
-                                          &tie_impl->tie_));
-    *tie = std::move(tie_impl);
-    return absl::OkStatus();
-  }
-
-  absl::Status SetExternalObject(TensorObject obj) final {
-    auto ssbo = std::get_if<OpenGlBuffer>(&obj);
-    if (!ssbo) {
-      return absl::InvalidArgumentError("Missing OpenGL SSBO");
-    }
-    auto old_ssbo = std::get_if<OpenGlBuffer>(&external_obj_);
-    if (old_ssbo && ssbo->id == old_ssbo->id) {
-      return absl::OkStatus();
-    }
-    if (cl_object_.memory()) {
-      gl_interop_fabric_->UnregisterMemory(cl_object_.memory());
-    }
-    RETURN_IF_ERROR(CreateClMemoryFromGlBuffer(
-        ssbo->id, def().access_type, &environment_->context(), &cl_object_));
-    external_obj_ = obj;
-    RETURN_IF_ERROR(tie_->SetExternalObject(OpenClBuffer{cl_object_.memory()}));
-    gl_interop_fabric_->RegisterMemory(cl_object_.memory());
-    return absl::OkStatus();
-  }
-
-  TensorObject GetExternalObject() final { return external_obj_; }
-
-  absl::Status CopyFromExternalObject() final {
-    return tie_->CopyFromExternalObject();
-  }
-
-  absl::Status CopyToExternalObject() final {
-    return tie_->CopyToExternalObject();
-  }
-
- private:
-  static TensorTieDef MakeClDef(const TensorTieDef& def) {
-    auto cl_def = def;
-    cl_def.external_def.object_def.object_type = ObjectType::OPENCL_BUFFER;
-    cl_def.external_def.object_def.user_provided = true;
-    return cl_def;
-  }
-
-  CLMemory cl_object_;
-  GlInteropFabric* gl_interop_fabric_;
-  Environment* environment_;
-  std::unique_ptr<TensorTie> tie_;
-  TensorObject external_obj_;
-};
-#endif
+  return DefaultTensorTie::IsSupported(MakeGlClDef(def), converter_builder,
+                                       gl_interop_hooks);
+}
 
 TensorObject TensorToObj(const Tensor& tensor) {
   if (tensor.GetStorageType() == TensorStorageType::BUFFER) {
@@ -390,29 +325,27 @@ TensorObject TensorToObj(const Tensor& tensor) {
 // Responsible for creating new tensor objects.
 class TensorTieFactory {
  public:
-  TensorTieFactory(Environment* env, InferenceContext* context
-#ifdef CL_DELEGATE_ALLOW_GL
-                   ,
-                   GlInteropFabric* gl_interop_fabric
-#endif
-                   )
+  TensorTieFactory(Environment* env, InferenceContext* context,
+                   const internal::GlInteropHooks* gl_interop_hooks,
+                   internal::GlInteropSession* gl_interop_session)
       : env_(*env),
         context_(*context),
-#ifdef CL_DELEGATE_ALLOW_GL
-        gl_interop_fabric_(gl_interop_fabric),
-#endif
-        converter_builder_(NewConverterBuilder(env)) {
-  }
+        gl_interop_hooks_(gl_interop_hooks),
+        gl_interop_session_(gl_interop_session),
+        converter_builder_(NewConverterBuilder(env)) {}
+
+  void ClearGlInteropSession() { gl_interop_session_ = nullptr; }
 
   bool IsSupported(const TensorTieDef& def) const {
     return IsValid(def.external_def.object_def) &&
            (NoopTensorTie::IsSupported(def) ||
-            DefaultTensorTie::IsSupported(def, *converter_builder_) ||
-#ifdef CL_DELEGATE_ALLOW_GL
-            (gl_interop_fabric_ &&
-             GlBufferHolder::IsSupported(def, *converter_builder_)) ||
-#endif
-            TwoStepTensorTie::IsSupported(def, *converter_builder_));
+            DefaultTensorTie::IsSupported(def, *converter_builder_,
+                                          gl_interop_hooks_) ||
+            (gl_interop_session_ &&
+             IsGlBufferHolderSupported(def, *converter_builder_,
+                                       gl_interop_hooks_)) ||
+            TwoStepTensorTie::IsSupported(def, *converter_builder_,
+                                          gl_interop_hooks_));
   }
 
   absl::Status NewTensorTie(const TensorTieDef& def,
@@ -423,17 +356,22 @@ class TensorTieFactory {
       *tie = std::make_unique<NoopTensorTie>(def, internal_object);
       return absl::OkStatus();
     }
-    if (DefaultTensorTie::IsSupported(def, *converter)) {
-      return DefaultTensorTie::New(def, internal_object, converter, &env_, tie);
+    if (DefaultTensorTie::IsSupported(def, *converter, gl_interop_hooks_)) {
+      return DefaultTensorTie::New(def, internal_object, converter, &env_,
+                                   gl_interop_hooks_, tie);
     }
-#ifdef CL_DELEGATE_ALLOW_GL
-    if (gl_interop_fabric_ && GlBufferHolder::IsSupported(def, *converter)) {
-      return GlBufferHolder::New(def, internal_object, converter,
-                                 gl_interop_fabric_, &env_, tie);
+    if (gl_interop_session_ &&
+        IsGlBufferHolderSupported(def, *converter, gl_interop_hooks_)) {
+      std::unique_ptr<TensorTie> inner_tie;
+      RETURN_IF_ERROR(DefaultTensorTie::New(MakeGlClDef(def), internal_object,
+                                            converter, &env_, gl_interop_hooks_,
+                                            &inner_tie));
+      *tie = gl_interop_session_->CreateBufferHolder(def, std::move(inner_tie));
+      return absl::OkStatus();
     }
-#endif
-    if (TwoStepTensorTie::IsSupported(def, *converter)) {
-      return TwoStepTensorTie::New(def, internal_object, converter, &env_, tie);
+    if (TwoStepTensorTie::IsSupported(def, *converter, gl_interop_hooks_)) {
+      return TwoStepTensorTie::New(def, internal_object, converter, &env_,
+                                   gl_interop_hooks_, tie);
     }
     return absl::UnimplementedError("Unsupported tensor tie definition.");
   }
@@ -441,32 +379,25 @@ class TensorTieFactory {
  private:
   Environment& env_;
   InferenceContext& context_;
-#ifdef CL_DELEGATE_ALLOW_GL
-  GlInteropFabric* gl_interop_fabric_;
-#endif
+  const internal::GlInteropHooks* gl_interop_hooks_;
+  internal::GlInteropSession* gl_interop_session_;
   std::unique_ptr<TensorObjectConverterBuilder> converter_builder_;
 };
 
 class InferenceRunnerImpl : public CLInferenceRunner {
  public:
-  InferenceRunnerImpl(Environment* environment,
-                      std::unique_ptr<InferenceContext> context
-#ifdef CL_DELEGATE_ALLOW_GL
-                      ,
-                      std::unique_ptr<GlInteropFabric> gl_interop_fabric
-#endif
+  InferenceRunnerImpl(
+      Environment* environment, std::unique_ptr<InferenceContext> context,
+      std::unique_ptr<internal::GlInteropSession> gl_interop_session
 #ifdef TFLITE_GPU_ENABLE_INVOKE_LOOP
-                      ,
-                      int gpu_invoke_loop_times
+      ,
+      int gpu_invoke_loop_times
 #endif
-                      )
+      )
       : queue_(environment->queue()),
         profiling_queue_(environment->profiling_queue()),
-        context_(std::move(context))
-#ifdef CL_DELEGATE_ALLOW_GL
-        ,
-        gl_interop_fabric_(std::move(gl_interop_fabric))
-#endif
+        context_(std::move(context)),
+        gl_interop_session_(std::move(gl_interop_session))
 #ifdef TFLITE_GPU_ENABLE_INVOKE_LOOP
         ,
         gpu_invoke_loop_times_(gpu_invoke_loop_times)
@@ -536,11 +467,9 @@ class InferenceRunnerImpl : public CLInferenceRunner {
   }
 
   absl::Status Run() override {
-#ifdef CL_DELEGATE_ALLOW_GL
-    if (gl_interop_fabric_) {
-      RETURN_IF_ERROR(gl_interop_fabric_->Start());
+    if (gl_interop_session_) {
+      RETURN_IF_ERROR(gl_interop_session_->Start());
     }
-#endif
     for (const auto& input : inputs_) {
       RETURN_IF_ERROR(input->CopyFromExternalObject());
     }
@@ -565,11 +494,9 @@ class InferenceRunnerImpl : public CLInferenceRunner {
         has_async_copies = true;
       }
     }
-#ifdef CL_DELEGATE_ALLOW_GL
-    if (gl_interop_fabric_) {
-      RETURN_IF_ERROR(gl_interop_fabric_->Finish());
+    if (gl_interop_session_) {
+      RETURN_IF_ERROR(gl_interop_session_->Finish());
     }
-#endif
     if (has_async_copies) {
       RETURN_IF_ERROR(queue_->WaitForCompletion());
     }
@@ -618,9 +545,7 @@ class InferenceRunnerImpl : public CLInferenceRunner {
   CLCommandQueue* queue_;
   ProfilingCommandQueue* profiling_queue_;
   std::unique_ptr<InferenceContext> context_;
-#ifdef CL_DELEGATE_ALLOW_GL
-  std::unique_ptr<GlInteropFabric> gl_interop_fabric_;
-#endif
+  std::unique_ptr<internal::GlInteropSession> gl_interop_session_;
 #ifdef TFLITE_GPU_ENABLE_INVOKE_LOOP
   int gpu_invoke_loop_times_;
 #endif
@@ -715,8 +640,9 @@ CreateGpuModelInfo GetCreateInfo(const Environment& environment,
 
 class InferenceBuilderImpl : public InferenceBuilder {
  public:
-  explicit InferenceBuilderImpl(Environment* environment)
-      : environment_(environment) {}
+  InferenceBuilderImpl(Environment* environment,
+                       const internal::GlInteropHooks* gl_interop_hooks)
+      : environment_(environment), gl_interop_hooks_(gl_interop_hooks) {}
 
   absl::Status Initialize(const InferenceOptions& options,
                           const InferenceEnvironmentOptions& env_options,
@@ -728,18 +654,14 @@ class InferenceBuilderImpl : public InferenceBuilder {
     gpu_invoke_loop_times_ = options.gpu_invoke_loop_times;
 #endif
 
-#ifdef CL_DELEGATE_ALLOW_GL
-    if (env_options.IsGlAware() &&
-        IsGlSharingSupported(environment_->device())) {
-      gl_interop_fabric_ = std::make_unique<GlInteropFabric>(
+    if (gl_interop_hooks_ && env_options.IsGlAware() &&
+        gl_interop_hooks_->IsGlSharingSupported(environment_->device())) {
+      gl_interop_session_ = gl_interop_hooks_->CreateSession(
           env_options.egl_display, environment_);
     }
     tie_factory_ = std::make_unique<TensorTieFactory>(
-        environment_, context_.get(), gl_interop_fabric_.get());
-#else
-    tie_factory_ =
-        std::make_unique<TensorTieFactory>(environment_, context_.get());
-#endif
+        environment_, context_.get(), gl_interop_hooks_,
+        gl_interop_session_.get());
 
     inputs_ = LinkTensors(context_->GetInputIds(), AccessType::READ);
     outputs_ = LinkTensors(context_->GetOutputIds(), AccessType::WRITE);
@@ -752,18 +674,14 @@ class InferenceBuilderImpl : public InferenceBuilder {
     RETURN_IF_ERROR(
         context_->RestoreDeserialized(serialized_model, environment_));
 
-#ifdef CL_DELEGATE_ALLOW_GL
-    if (env_options.IsGlAware() &&
-        IsGlSharingSupported(environment_->device())) {
-      gl_interop_fabric_ = std::make_unique<GlInteropFabric>(
+    if (gl_interop_hooks_ && env_options.IsGlAware() &&
+        gl_interop_hooks_->IsGlSharingSupported(environment_->device())) {
+      gl_interop_session_ = gl_interop_hooks_->CreateSession(
           env_options.egl_display, environment_);
     }
     tie_factory_ = std::make_unique<TensorTieFactory>(
-        environment_, context_.get(), gl_interop_fabric_.get());
-#else
-    tie_factory_ =
-        std::make_unique<TensorTieFactory>(environment_, context_.get());
-#endif
+        environment_, context_.get(), gl_interop_hooks_,
+        gl_interop_session_.get());
 
     inputs_ = LinkTensors(context_->GetInputIds(), AccessType::READ);
     outputs_ = LinkTensors(context_->GetOutputIds(), AccessType::WRITE);
@@ -828,28 +746,19 @@ class InferenceBuilderImpl : public InferenceBuilder {
             "Output tensor size exceeds 32-bit indexing limits.");
       }
     }
-#ifdef CL_DELEGATE_ALLOW_GL
-    if (gl_interop_fabric_ && !HasGlObjects()) {
+    if (gl_interop_session_ && !HasGlObjects()) {
       // destroy interop layer when there are no GL objects to avoid
       // extra synchronization cost.
-      gl_interop_fabric_.reset(nullptr);
+      tie_factory_->ClearGlInteropSession();
+      gl_interop_session_.reset(nullptr);
     }
     auto runner_impl = std::make_unique<InferenceRunnerImpl>(
-        environment_, std::move(context_), std::move(gl_interop_fabric_)
+        environment_, std::move(context_), std::move(gl_interop_session_)
 #ifdef TFLITE_GPU_ENABLE_INVOKE_LOOP
                                                ,
         gpu_invoke_loop_times_
 #endif
     );
-#else
-    auto runner_impl =
-        std::make_unique<InferenceRunnerImpl>(environment_, std::move(context_)
-#ifdef TFLITE_GPU_ENABLE_INVOKE_LOOP
-                                                                ,
-                                              gpu_invoke_loop_times_
-#endif
-        );
-#endif
     RETURN_IF_ERROR(
         runner_impl->Initialize(inputs_, outputs_, tie_factory_.get()));
     *runner = std::move(runner_impl);
@@ -870,7 +779,6 @@ class InferenceBuilderImpl : public InferenceBuilder {
   }
 
   bool HasGlObjects() const {
-#ifdef CL_DELEGATE_ALLOW_GL
     auto is_gl = [](ObjectType t) {
       return t == ObjectType::OPENGL_SSBO || t == ObjectType::OPENGL_TEXTURE;
     };
@@ -884,7 +792,6 @@ class InferenceBuilderImpl : public InferenceBuilder {
         return true;
       }
     }
-#endif
     return false;
   }
 
@@ -899,13 +806,12 @@ class InferenceBuilderImpl : public InferenceBuilder {
   }
 
   std::unique_ptr<InferenceContext> context_;
-#ifdef CL_DELEGATE_ALLOW_GL
-  std::unique_ptr<GlInteropFabric> gl_interop_fabric_;
-#endif
+  std::unique_ptr<internal::GlInteropSession> gl_interop_session_;
 #ifdef TFLITE_GPU_ENABLE_INVOKE_LOOP
   int gpu_invoke_loop_times_;
 #endif
   Environment* environment_;
+  const internal::GlInteropHooks* gl_interop_hooks_;
 
   std::vector<TensorTieDef> inputs_;
   std::vector<TensorTieDef> outputs_;
@@ -914,8 +820,9 @@ class InferenceBuilderImpl : public InferenceBuilder {
 
 class InferenceEnvironmentImpl : public InferenceEnvironment {
  public:
-  explicit InferenceEnvironmentImpl(const InferenceEnvironmentOptions& options)
-      : options_(options) {}
+  InferenceEnvironmentImpl(const InferenceEnvironmentOptions& options,
+                           const internal::GlInteropHooks* gl_interop_hooks)
+      : options_(options), gl_interop_hooks_(gl_interop_hooks) {}
 
   absl::Status Init() {
     RETURN_IF_ERROR(LoadOpenCL());
@@ -931,27 +838,21 @@ class InferenceEnvironmentImpl : public InferenceEnvironment {
       RETURN_IF_ERROR(CreateDefaultGPUDevice(&device));
     }
 
-#ifdef CL_DELEGATE_ALLOW_GL
-    properties_.is_gl_sharing_supported = IsGlSharingSupported(device);
-    properties_.is_gl_to_cl_fast_sync_supported =
-        IsClEventFromEglSyncSupported(device);
-    properties_.is_cl_to_gl_fast_sync_supported =
-        IsEglSyncFromClEventSupported();
-#endif
+    if (gl_interop_hooks_) {
+      gl_interop_hooks_->QueryProperties(device, &properties_);
+    }
 
     CLContext context;
     if (options_.context) {
-#ifdef CL_DELEGATE_ALLOW_GL
-      if (options_.IsGlAware()) {
+      if (gl_interop_hooks_ && options_.IsGlAware()) {
         return absl::InvalidArgumentError(
             "OpenCL context and EGL parameters are set in the same time.");
       }
-#endif
       context =
           CLContext(options_.context, /* has_ownership = */ false, device);
     } else {
-#ifdef CL_DELEGATE_ALLOW_GL
-      if (options_.IsGlAware() && properties_.is_gl_sharing_supported) {
+      if (gl_interop_hooks_ && options_.IsGlAware() &&
+          properties_.is_gl_sharing_supported) {
         RETURN_IF_ERROR(CreateCLGLContext(
             device,
             reinterpret_cast<cl_context_properties>(options_.egl_context),
@@ -960,9 +861,6 @@ class InferenceEnvironmentImpl : public InferenceEnvironment {
       } else {
         RETURN_IF_ERROR(CreateCLContext(device, &context));
       }
-#else
-      RETURN_IF_ERROR(CreateCLContext(device, &context));
-#endif
     }
 
     CLCommandQueue queue;
@@ -1024,7 +922,8 @@ class InferenceEnvironmentImpl : public InferenceEnvironment {
     }
 
     RETURN_IF_ERROR(RunGraphTransformsForGpuModel(&model));
-    auto builder_impl = std::make_unique<InferenceBuilderImpl>(&environment_);
+    auto builder_impl = std::make_unique<InferenceBuilderImpl>(
+        &environment_, gl_interop_hooks_);
     RETURN_IF_ERROR(
         builder_impl->Initialize(resolved_options, options_, model));
     *builder = std::move(builder_impl);
@@ -1043,7 +942,8 @@ class InferenceEnvironmentImpl : public InferenceEnvironment {
           .IgnoreError();
     }
 
-    auto builder_impl = std::make_unique<InferenceBuilderImpl>(&environment_);
+    auto builder_impl = std::make_unique<InferenceBuilderImpl>(
+        &environment_, gl_interop_hooks_);
     RETURN_IF_ERROR(builder_impl->Initialize(options_, serialized_model));
     *builder = std::move(builder_impl);
     return absl::OkStatus();
@@ -1064,17 +964,22 @@ class InferenceEnvironmentImpl : public InferenceEnvironment {
 
  private:
   const InferenceEnvironmentOptions options_;
+  const internal::GlInteropHooks* gl_interop_hooks_;
   Environment environment_;
   InferenceEnvironmentProperties properties_;
 };
 
 }  // namespace
 
-absl::Status NewInferenceEnvironment(
+namespace internal {
+
+absl::Status NewInferenceEnvironmentImpl(
     const InferenceEnvironmentOptions& options,
     std::unique_ptr<InferenceEnvironment>* environment,
-    InferenceEnvironmentProperties* properties) {
-  auto env_impl = std::make_unique<InferenceEnvironmentImpl>(options);
+    InferenceEnvironmentProperties* properties,
+    const GlInteropHooks* gl_interop_hooks) {
+  auto env_impl =
+      std::make_unique<InferenceEnvironmentImpl>(options, gl_interop_hooks);
   absl::Status status = env_impl->Init();
   if (properties) {
     *properties = env_impl->properties();
@@ -1082,6 +987,16 @@ absl::Status NewInferenceEnvironment(
   RETURN_IF_ERROR(status);
   *environment = std::move(env_impl);
   return absl::OkStatus();
+}
+
+}  // namespace internal
+
+absl::Status NewInferenceEnvironmentNoGl(
+    const InferenceEnvironmentOptions& options,
+    std::unique_ptr<InferenceEnvironment>* environment,
+    InferenceEnvironmentProperties* properties) {
+  return internal::NewInferenceEnvironmentImpl(options, environment, properties,
+                                               /*gl_interop_hooks=*/nullptr);
 }
 
 }  // namespace cl

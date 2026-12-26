@@ -141,6 +141,16 @@ absl::Status NewInferenceEnvironment(
     std::unique_ptr<InferenceEnvironment>* environment,
     InferenceEnvironmentProperties* properties /* optional */);
 
+// Creates new OpenCL environment with OpenGL interoperability disabled.
+// GL property flags in properties stay false, OPENGL_* object definitions are
+// rejected, and options.egl_display and options.egl_context are ignored. Like
+// NewInferenceEnvironment, the returned environment must outlive all inference
+// runners created from it.
+absl::Status NewInferenceEnvironmentNoGl(
+    const InferenceEnvironmentOptions& options,
+    std::unique_ptr<InferenceEnvironment>* environment,
+    InferenceEnvironmentProperties* properties /* optional */);
+
 class CLInferenceRunner : public ::tflite::gpu::InferenceRunner {
  public:
   // The RunWithoutExternalBufferCopy provides a contract where the user of this
