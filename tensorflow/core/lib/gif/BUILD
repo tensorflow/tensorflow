@@ -57,6 +57,7 @@ cc_library(
         "//tensorflow/core:lib_internal",
         "//tensorflow/core/platform:gif",
         "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
         "@gif",
     ],
 )
@@ -87,6 +88,7 @@ cc_library(
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/base:dynamic_annotations",
         "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/types:span",
         "@eigen_archive//:eigen3",
         "@gif",
         "@tsl//tsl/platform:logging",
@@ -108,5 +110,6 @@ tf_cc_test(
         "//tensorflow/core:test_main",
         "//tensorflow/core/lib/png:png_io",
         "@com_google_absl//absl/base",
+        "@com_google_absl//absl/types:span",
     ],
 )
