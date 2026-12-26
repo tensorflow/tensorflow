@@ -60,6 +60,7 @@ class CholeskyOp : public LinearAlgebraOp<Scalar> {
                    << ". Filling lower-triangular output with NaNs.";
       outputs->at(0).template triangularView<Eigen::Lower>().fill(
           Eigen::NumTraits<Scalar>::quiet_NaN());
+      outputs->at(0).template triangularView<Eigen::StrictlyUpper>().setZero();
     } else {
       // Output the lower triangular in a dense form.
       outputs->at(0) = llt_decomposition.matrixL();
