@@ -42,7 +42,8 @@ MetricsWrapper* MetricsWrapper::CreateMetricsWrapper(
     options.entity_labels = root_labels;
   }
 
-  std::unique_ptr<MetricsExporter> exporter(new MetricsExporter(options));
+  std::unique_ptr<MetricsExporter> exporter =
+      std::make_unique<MetricsExporter>(options);
 
   MetricsWrapper* wrapper = new MetricsWrapper(std::move(exporter));
   return wrapper;
