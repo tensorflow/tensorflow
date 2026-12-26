@@ -14,6 +14,8 @@
 # ==============================================================================
 """Tests for Python ops defined in image_grad.py."""
 
+from collections.abc import Sequence
+
 from absl.testing import parameterized
 import numpy as np
 
@@ -24,6 +26,7 @@ from tensorflow.python.framework import config
 from tensorflow.python.framework import constant_op
 from tensorflow.python.framework import dtypes
 from tensorflow.python.framework import errors_impl
+from tensorflow.python.framework import tensor_spec
 from tensorflow.python.framework import test_util
 from tensorflow.python.ops import array_ops
 from tensorflow.python.ops import array_ops_stack
@@ -1185,6 +1188,444 @@ class RGBToHSVOpTestBase(test.TestCase):
     self.assertAllClose(numerical, analytical, atol=1e-4)
     self.assertAllClose(analytical_dummy, analytical, atol=1e-4)
     self.assertAllClose(numerical_dummy, numerical, atol=1e-4)
+
+
+@test_util.run_all_in_graph_and_eager_modes
+class HSVToRGBOpTestBase(test.TestCase, parameterized.TestCase):
+  """Tests the gradient of tf.image.hsv_to_rgb."""
+
+  @parameterized.named_parameters(
+      ('float32', np.float32, 2e-4),
+      ('float64', np.float64, 1e-8),
+  )
+  def testGradMatchesFiniteDifferencesAcrossSectors(
+      self, nptype: type[np.floating], tol: float
+  ) -> None:
+    hues = [(sector + 0.5) / 6.0 for sector in range(6)]
+    sv_pairs = [(0.0, 0.5), (1.0, 0.7), (0.6, 0.0), (0.6, 0.8), (0.35, 0.9)]
+    pixels = np.array(
+        [[[h, s, v] for s, v in sv_pairs] for h in hues], dtype=nptype
+    )
+    hsv_tensor = constant_op.constant(pixels)
+    analytical, numerical = gradient_checker_v2.compute_gradient(
+        image_ops.hsv_to_rgb, [hsv_tensor]
+    )
+    self.assertLess(gradient_checker_v2.max_error(analytical, numerical), tol)
+
+  @parameterized.named_parameters(
+      ('rank1_float32', (3,), np.float32, 2e-4),
+      ('rank3_float32', (2, 3, 3), np.float32, 2e-4),
+      ('rank4_float64', (2, 2, 3, 3), np.float64, 1e-8),
+  )
+  def testGradMatchesFiniteDifferencesForRandomInteriorInputs(
+      self, shape: tuple[int, ...], nptype: type[np.floating], tol: float
+  ) -> None:
+    rng = np.random.default_rng(42)
+    leading = shape[:-1]
+    sectors = rng.integers(0, 6, size=leading)
+    # Keep hues well inside each sector so finite differences stay off kinks.
+    h = (sectors + rng.uniform(0.15, 0.85, size=leading)) / 6.0
+    s = rng.uniform(0.05, 0.95, size=leading)
+    v = rng.uniform(0.05, 0.95, size=leading)
+    hsv_np = np.stack([h, s, v], axis=-1).astype(nptype)
+    hsv_tensor = constant_op.constant(hsv_np)
+    analytical, numerical = gradient_checker_v2.compute_gradient(
+        image_ops.hsv_to_rgb, [hsv_tensor]
+    )
+    self.assertLess(gradient_checker_v2.max_error(analytical, numerical), tol)
+
+  def testGradOutOfRangeHues(self) -> None:
+    hsv_np = np.array(
+        [
+            [-0.75, 0.4, 0.8],
+            [-0.25, 0.9, 0.5],
+            [1.25, 0.6, 0.7],
+            [1.75, 0.3, 0.9],
+        ],
+        dtype=np.float64,
+    )
+    hsv_tensor = constant_op.constant(hsv_np)
+    analytical, numerical = gradient_checker_v2.compute_gradient(
+        image_ops.hsv_to_rgb, [hsv_tensor]
+    )
+    self.assertLess(gradient_checker_v2.max_error(analytical, numerical), 1e-8)
+
+    weights = constant_op.constant(
+        [
+            [1.0, -2.0, 3.0],
+            [0.5, 1.5, -1.0],
+            [2.0, 0.25, 0.75],
+            [-1.0, 2.0, 4.0],
+        ],
+        dtype=dtypes.float64,
+    )
+    with backprop.GradientTape() as tape:
+      tape.watch(hsv_tensor)
+      loss = math_ops.reduce_sum(image_ops.hsv_to_rgb(hsv_tensor) * weights)
+    grad = tape.gradient(loss, hsv_tensor)
+    self.assertIsNotNone(grad)
+    grad_val = self.evaluate(grad)
+    self.assertAllEqual(grad_val[..., 0], np.zeros((4,), dtype=np.float64))
+
+  def testGradAtSectorBreakpoints(self) -> None:
+    hues = np.array([k / 6.0 for k in range(7)], dtype=np.float64)
+    s = np.full_like(hues, 0.6)
+    v = np.full_like(hues, 0.8)
+    hsv_np = np.stack([hues, s, v], axis=-1)
+    weights_np = np.array(
+        [
+            [1.0, 2.0, 3.0],
+            [-1.0, 0.5, 2.0],
+            [0.25, -1.5, 0.75],
+            [2.0, 1.0, -0.5],
+            [-0.5, 3.0, 1.0],
+            [1.5, -2.0, 0.5],
+            [0.75, 0.25, -1.25],
+        ],
+        dtype=np.float64,
+    )
+    hsv_tensor = constant_op.constant(hsv_np)
+    weights = constant_op.constant(weights_np)
+    with backprop.GradientTape() as tape:
+      tape.watch(hsv_tensor)
+      loss = math_ops.reduce_sum(image_ops.hsv_to_rgb(hsv_tensor) * weights)
+    grad = tape.gradient(loss, hsv_tensor)
+    self.assertIsNotNone(grad)
+    grad_val = self.evaluate(grad)
+    self.assertTrue(np.all(np.isfinite(grad_val)))
+    self.assertAllEqual(grad_val[..., 0], np.zeros_like(hues))
+
+    # Verify exact closed-form dL/ds and dL/dv at every sector boundary.
+    dh = hues * 6.0
+    chroma = np.stack(
+        [
+            np.clip(np.abs(dh - 3.0) - 1.0, 0.0, 1.0),
+            np.clip(2.0 - np.abs(dh - 2.0), 0.0, 1.0),
+            np.clip(2.0 - np.abs(dh - 4.0), 0.0, 1.0),
+        ],
+        axis=-1,
+    )
+    expected_ds = v * np.sum(weights_np * (chroma - 1.0), axis=-1)
+    expected_dv = np.sum(
+        weights_np * ((1.0 - s[:, None]) + s[:, None] * chroma), axis=-1
+    )
+    self.assertAllClose(grad_val[..., 1], expected_ds, atol=1e-12)
+    self.assertAllClose(grad_val[..., 2], expected_dv, atol=1e-12)
+
+  @parameterized.named_parameters(
+      ('float16', dtypes.float16, 2e-2),
+      ('bfloat16', dtypes.bfloat16, 8e-2),
+  )
+  def testGradLowPrecisionTypesOnCpu(
+      self, dtype: dtypes.DType, tol: float
+  ) -> None:
+    hsv_np = np.array(
+        [
+            [0.08, 0.7, 0.9],
+            [0.25, 0.6, 0.8],
+            [0.42, 0.5, 0.6],
+            [0.58, 0.8, 0.7],
+            [0.75, 0.4, 0.5],
+            [0.92, 0.9, 0.4],
+        ],
+        dtype=np.float64,
+    )
+    weights_np = np.array(
+        [
+            [1.0, -0.5, 0.25],
+            [0.5, 1.0, -0.75],
+            [-1.0, 0.25, 0.5],
+            [0.75, -1.0, 0.5],
+            [0.25, 0.5, -1.0],
+            [-0.5, 0.75, 1.0],
+        ],
+        dtype=np.float64,
+    )
+    with test_util.force_cpu():
+      ref_hsv = constant_op.constant(hsv_np, dtype=dtypes.float64)
+      ref_weights = constant_op.constant(weights_np, dtype=dtypes.float64)
+      with backprop.GradientTape() as tape:
+        tape.watch(ref_hsv)
+        ref_loss = math_ops.reduce_sum(
+            image_ops.hsv_to_rgb(ref_hsv) * ref_weights
+        )
+      expected = self.evaluate(tape.gradient(ref_loss, ref_hsv))
+
+      low_hsv = constant_op.constant(hsv_np, dtype=dtype)
+      low_weights = constant_op.constant(weights_np, dtype=dtype)
+      with backprop.GradientTape() as tape:
+        tape.watch(low_hsv)
+        low_loss = math_ops.reduce_sum(
+            image_ops.hsv_to_rgb(low_hsv) * low_weights
+        )
+      grad = tape.gradient(low_loss, low_hsv)
+      self.assertIsNotNone(grad)
+      self.assertEqual(grad.dtype, dtype)
+      actual = self.evaluate(math_ops.cast(grad, dtypes.float64))
+      self.assertAllClose(actual, expected, rtol=tol, atol=tol)
+
+  def testGradSaturationFloat16Scaling(self) -> None:
+    with test_util.force_cpu():
+      hsv = constant_op.constant(
+          [
+              [0.0, 1.0, 0.5],
+              [0.0, 1.0, 0.0],
+              [0.25, 2.0**-14, 2.0**-14],
+              [0.25, 1.0, 2.0**-24],
+          ],
+          dtype=dtypes.float16,
+      )
+      weights = constant_op.constant(
+          [
+              [0.0, 40000.0, 40000.0],
+              [0.0, 40000.0, 40000.0],
+              [32768.0, 0.0, 0.0],
+              [32768.0, 0.0, 0.0],
+          ],
+          dtype=dtypes.float16,
+      )
+      with backprop.GradientTape() as tape:
+        tape.watch(hsv)
+        loss = math_ops.reduce_sum(image_ops.hsv_to_rgb(hsv) * weights)
+      grad = tape.gradient(loss, hsv)
+      self.assertIsNotNone(grad)
+      grad_val = self.evaluate(grad)
+    expected = np.array(
+        [
+            [0.0, -40000.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [-0.000732421875, -1.0, 32768.0],
+            [-0.01171875, -0.0009765625, 16384.0],
+        ],
+        dtype=np.float16,
+    )
+    self.assertAllEqual(grad_val, expected)
+
+  @parameterized.named_parameters(
+      ('bfloat16', dtypes.bfloat16, -80, -80, 120),
+      ('float32', dtypes.float32, -80, -80, 120),
+      ('float64', dtypes.float64, -550, -550, 1000),
+      ('small_bfloat16', dtypes.bfloat16, -64, 0, -64),
+      ('small_float32', dtypes.float32, -64, 0, -64),
+      ('small_float64', dtypes.float64, -512, 0, -512),
+  )
+  def testGradHueScalingNonFloat16(
+      self, dtype: dtypes.DType, s_exp: int, v_exp: int, w_exp: int
+  ) -> None:
+    s = 2.0**s_exp
+    v = 2.0**v_exp
+    w = 2.0**w_exp
+    with test_util.force_cpu():
+      hsv = constant_op.constant([0.25, s, v], dtype=dtype)
+      weights = constant_op.constant([w, 0.0, 0.0], dtype=dtype)
+      with backprop.GradientTape() as tape:
+        tape.watch(hsv)
+        loss = math_ops.reduce_sum(image_ops.hsv_to_rgb(hsv) * weights)
+      grad = tape.gradient(loss, hsv)
+      self.assertIsNotNone(grad)
+      grad_val = self.evaluate(math_ops.cast(grad, dtypes.float64))
+    expected_h = -1.5 * 2.0 ** (s_exp + v_exp + w_exp + 2)
+    self.assertAllEqual(grad_val[0], expected_h)
+
+  @parameterized.named_parameters(
+      ('float16', dtypes.float16),
+      ('bfloat16', dtypes.bfloat16),
+  )
+  def testGradHueNearZeroLowPrecision(self, dtype: dtypes.DType) -> None:
+    with test_util.force_cpu():
+      hsv = constant_op.constant(
+          [[0.0, 1.0, 1.0], [2.0**-14, 1.0, 1.0]], dtype=dtype
+      )
+      weights = constant_op.constant(
+          [[0.0, 1.0, 0.0], [0.0, 1.0, 0.0]], dtype=dtype
+      )
+      with backprop.GradientTape() as tape:
+        tape.watch(hsv)
+        loss = math_ops.reduce_sum(image_ops.hsv_to_rgb(hsv) * weights)
+      grad = tape.gradient(loss, hsv)
+      self.assertIsNotNone(grad)
+      grad_val = self.evaluate(math_ops.cast(grad, dtypes.float32))
+    self.assertAllEqual(
+        grad_val[..., 0], np.array([0.0, 6.0], dtype=np.float32)
+    )
+
+  @parameterized.named_parameters(
+      ('rank2_empty', (0, 3)),
+      ('rank4_empty', (2, 0, 4, 3)),
+  )
+  def testGradEmptyShapes(self, shape: tuple[int, ...]) -> None:
+    empty_hsv = array_ops.zeros(shape, dtype=dtypes.float32)
+    with backprop.GradientTape() as tape:
+      tape.watch(empty_hsv)
+      out = image_ops.hsv_to_rgb(empty_hsv)
+    grad = tape.gradient(out, empty_hsv)
+    self.assertIsNotNone(grad)
+    grad_val = self.evaluate(grad)
+    self.assertEqual(grad_val.shape, shape)
+    self.assertEqual(grad_val.dtype, np.float32)
+
+  @parameterized.named_parameters(
+      ('dynamic_dims', (None, None, 3)),
+      ('unknown_rank', None),
+  )
+  def testGradDynamicShapes(
+      self, dynamic_shape: Sequence[int | None] | None
+  ) -> None:
+    sample = constant_op.constant(
+        [[[0.25, 0.6, 0.8], [0.75, 0.4, 0.5]]], dtype=dtypes.float32
+    )
+    with backprop.GradientTape() as tape:
+      tape.watch(sample)
+      ref_loss = math_ops.reduce_sum(image_ops.hsv_to_rgb(sample))
+    ref_grad = tape.gradient(ref_loss, sample)
+    expected = self.evaluate(ref_grad)
+
+    spec = tensor_spec.TensorSpec(shape=dynamic_shape, dtype=dtypes.float32)
+
+    @def_function.function(input_signature=[spec])
+    def traced_grad(x):
+      with backprop.GradientTape() as inner_tape:
+        inner_tape.watch(x)
+        loss = math_ops.reduce_sum(image_ops.hsv_to_rgb(x))
+      return inner_tape.gradient(loss, x)
+
+    self.assertAllClose(self.evaluate(traced_grad(sample)), expected)
+
+  def testGradIndexedSlicesUpstream(self) -> None:
+    hsv = constant_op.constant(
+        [[0.08, 0.7, 0.9], [0.25, 0.6, 0.8], [0.75, 0.4, 0.5]],
+        dtype=dtypes.float64,
+    )
+    with backprop.GradientTape() as tape:
+      tape.watch(hsv)
+      gathered = array_ops.gather(image_ops.hsv_to_rgb(hsv), [0, 2])
+      loss = math_ops.reduce_sum(gathered)
+    grad = tape.gradient(loss, hsv)
+    self.assertIsNotNone(grad)
+
+    with backprop.GradientTape() as ref_tape:
+      ref_tape.watch(hsv)
+      mask = constant_op.constant([[1.0], [0.0], [1.0]], dtype=dtypes.float64)
+      ref_loss = math_ops.reduce_sum(image_ops.hsv_to_rgb(hsv) * mask)
+    expected = self.evaluate(ref_tape.gradient(ref_loss, hsv))
+    self.assertAllClose(self.evaluate(grad), expected, atol=1e-12)
+
+  def testGradJitCompileParity(self) -> None:
+    hsv = constant_op.constant(
+        [
+            [0.0, 0.5, 0.8],
+            [0.08, 0.7, 0.9],
+            [0.25, 0.6, 0.8],
+            [0.5, 0.4, 0.6],
+            [0.75, 0.8, 0.5],
+            [0.92, 0.3, 0.7],
+        ],
+        dtype=dtypes.float32,
+    )
+    weights = constant_op.constant(
+        [
+            [1.0, -0.5, 2.0],
+            [0.3, 0.7, -1.2],
+            [1.0, 1.0, 1.0],
+            [-0.4, 1.5, 0.8],
+            [0.6, -0.9, 0.2],
+            [1.1, 0.2, -0.5],
+        ],
+        dtype=dtypes.float32,
+    )
+
+    def grad_fn(x, w):
+      with backprop.GradientTape() as tape:
+        tape.watch(x)
+        loss = math_ops.reduce_sum(image_ops.hsv_to_rgb(x) * w)
+      return tape.gradient(loss, x)
+
+    compiled = def_function.function(grad_fn, jit_compile=True)
+    expected = self.evaluate(grad_fn(hsv, weights))
+    actual = self.evaluate(compiled(hsv, weights))
+    self.assertAllClose(actual, expected, rtol=1e-5, atol=1e-5)
+
+  def testRoundTripRGBToHSVToRGBJacobian(self) -> None:
+    rgb = constant_op.constant(
+        [
+            [0.8, 0.3, 0.2],
+            [0.4, 0.9, 0.2],
+            [0.2, 0.7, 0.5],
+            [0.1, 0.4, 0.8],
+            [0.6, 0.2, 0.9],
+            [0.9, 0.2, 0.5],
+        ],
+        dtype=dtypes.float64,
+    )
+
+    def round_trip(x):
+      return image_ops.hsv_to_rgb(image_ops.rgb_to_hsv(x))
+
+    analytical, _ = gradient_checker_v2.compute_gradient(round_trip, [rgb])
+    self.assertAllClose(analytical[0], np.eye(18, dtype=np.float64), atol=1e-10)
+
+  def testSecondOrderGradient(self) -> None:
+    # In sector 1 (1 < 6h < 2): R = v*(1 - s*(6h - 1)), G = v, B = v*(1 - s).
+    hsv = constant_op.constant([0.25, 0.6, 0.8], dtype=dtypes.float64)
+    weights = constant_op.constant([1.0, 2.0, 3.0], dtype=dtypes.float64)
+    direction = constant_op.constant([0.5, -1.0, 0.25], dtype=dtypes.float64)
+    with backprop.GradientTape() as outer_tape:
+      outer_tape.watch(hsv)
+      with backprop.GradientTape() as inner_tape:
+        inner_tape.watch(hsv)
+        loss = math_ops.reduce_sum(image_ops.hsv_to_rgb(hsv) * weights)
+      first_grad = inner_tape.gradient(loss, hsv)
+      projected = math_ops.reduce_sum(first_grad * direction)
+    second_grad = outer_tape.gradient(projected, hsv)
+    self.assertIsNotNone(second_grad)
+    # Exact Hessian of L = w_r*v*(1 - s*(6h - 1)) + w_g*v + w_b*v*(1 - s):
+    # d2L/dh2 = 0, d2L/dhds = -6*w_r*v, d2L/dhdv = -6*w_r*s,
+    # d2L/ds2 = 0, d2L/dsdv = -w_r*(6h - 1) - w_b, d2L/dv2 = 0.
+    w_r, _, w_b = 1.0, 2.0, 3.0
+    h, s, v = 0.25, 0.6, 0.8
+    hessian = np.array([
+        [0.0, -6.0 * w_r * v, -6.0 * w_r * s],
+        [-6.0 * w_r * v, 0.0, -w_r * (6.0 * h - 1.0) - w_b],
+        [-6.0 * w_r * s, -w_r * (6.0 * h - 1.0) - w_b, 0.0],
+    ])
+    expected_hvp = hessian @ np.array([0.5, -1.0, 0.25])
+    self.assertAllClose(self.evaluate(second_grad), expected_hvp, atol=1e-12)
+
+  def testGradNonFiniteHues(self) -> None:
+    hsv = constant_op.constant(
+        [
+            [np.nan, 0.5, 0.8],
+            [np.inf, 0.5, 0.8],
+            [-np.inf, 0.5, 0.8],
+        ],
+        dtype=dtypes.float64,
+    )
+    weights = constant_op.constant(
+        [
+            [1.0, 2.0, 3.0],
+            [1.0, 2.0, 3.0],
+            [-2.0, 0.5, 1.5],
+        ],
+        dtype=dtypes.float64,
+    )
+    with backprop.GradientTape() as tape:
+      tape.watch(hsv)
+      loss = math_ops.reduce_sum(image_ops.hsv_to_rgb(hsv) * weights)
+    grad = tape.gradient(loss, hsv)
+    self.assertIsNotNone(grad)
+    grad_val = self.evaluate(grad)
+
+    self.assertTrue(np.all(np.isnan(grad_val[0])))
+    # For h = +/-inf, chroma clamps to [1, 0, 0], so dRGB/dh = 0,
+    # dL/ds = -v * (w_g + w_b), and dL/dv = w_r + (1 - s) * (w_g + w_b).
+    expected_inf = np.array(
+        [
+            [0.0, -0.8 * (2.0 + 3.0), 1.0 + 0.5 * (2.0 + 3.0)],
+            [0.0, -0.8 * (0.5 + 1.5), -2.0 + 0.5 * (0.5 + 1.5)],
+        ],
+        dtype=np.float64,
+    )
+    self.assertAllClose(grad_val[1:], expected_inf, atol=1e-12)
 
 
 class AdjustContrastOpTestBase(test.TestCase):
