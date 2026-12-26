@@ -83,6 +83,11 @@ class LinearOperatorHouseholderTest(
     with self.assertRaisesRegex(ValueError, "must have at least 1 dimension"):
       householder.LinearOperatorHouseholder(1.)
 
+  def test_zero_length_reflection_axis_raises(self):
+    for shape in [[0], [2, 0]]:
+      with self.assertRaisesRegex(ValueError, "nonzero last dimension"):
+        householder.LinearOperatorHouseholder(array_ops.zeros(shape))
+
   def test_householder_adjoint_type(self):
     reflection_axis = [1., 3., 5., 8.]
     operator = householder.LinearOperatorHouseholder(reflection_axis)
