@@ -153,9 +153,15 @@ TEST(TransposeFunctorCpuTest, AllDtypesAndRanks) {
     VerifyTranspose<int64_t>(dev.device, {2, 3, 4, 5, 6}, {4, 1, 3, 0, 2});
     VerifyTranspose<complex64>(dev.device, {3, 5, 7}, {2, 0, 1}, false);
     VerifyTranspose<complex64>(dev.device, {3, 5, 7}, {2, 0, 1}, true);
+    VerifyTranspose<complex64>(dev.device, {5}, {0}, true);
     VerifyTranspose<complex128>(dev.device, {3, 5, 7}, {2, 0, 1}, false);
     VerifyTranspose<complex128>(dev.device, {3, 5, 7}, {2, 0, 1}, true);
     VerifyTranspose<tstring>(dev.device, {3, 4, 5}, {2, 0, 1});
+    // Regression tests for GitHub issue #125665.
+    VerifyTranspose<tstring>(dev.device, {}, {}, true);
+    VerifyTranspose<tstring>(dev.device, {2}, {0}, true);
+    VerifyTranspose<tstring>(dev.device, {0}, {0}, true);
+    VerifyTranspose<complex128>(dev.device, {}, {}, true);
     // Rank > 8 (previously fell back to TransposeSimple).
     VerifyTranspose<uint16_t>(dev.device, {2, 2, 2, 2, 2, 2, 2, 2, 2},
                               {8, 7, 6, 5, 4, 3, 2, 1, 0});

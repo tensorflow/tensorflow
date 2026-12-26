@@ -33,6 +33,7 @@ limitations under the License.
 #include "tensorflow/core/framework/register_types.h"
 #include "tensorflow/core/framework/tensor.h"
 #include "tensorflow/core/framework/tensor_shape.h"
+#include "tensorflow/core/framework/types.h"
 #include "tensorflow/core/kernels/transpose_functor.h"
 #include "tensorflow/core/lib/core/status.h"
 #include "tensorflow/core/lib/strings/str_util.h"
@@ -182,12 +183,15 @@ void TransposeOp::Compute(OpKernelContext* ctx) {
             i, " is missing from {", absl::StrJoin(permutation, ","), "}.")));
   }
 
+  const bool requires_conjugation =
+      IsConjugate() && DataTypeIsComplex(input.dtype());
+
   // 0-D, 1-D, and identity transposes do nothing.
-  if (!IsConjugate() && (dims <= 1 || is_identity)) {
+  if (!requires_conjugation && (dims <= 1 || is_identity)) {
     ctx->set_output(0, input);
     return;
-  } else if (!IsConjugate() && internal::NonSingletonDimensionsAlign(
-                                   input.shape(), permutation)) {
+  } else if (!requires_conjugation && internal::NonSingletonDimensionsAlign(
+                                          input.shape(), permutation)) {
     Tensor output;
     OP_REQUIRES(ctx, output.CopyFrom(input, shape),
                 absl::UnknownError("Error reshaping Tensor."));

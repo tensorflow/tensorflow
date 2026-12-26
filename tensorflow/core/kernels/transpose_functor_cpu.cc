@@ -28,6 +28,7 @@ limitations under the License.
 #include "unsupported/Eigen/CXX11/Tensor"  // from @eigen_archive
 #include "tensorflow/core/framework/attr_value.pb.h"
 #include "tensorflow/core/framework/tensor.h"
+#include "tensorflow/core/framework/type_traits.h"
 #include "tensorflow/core/kernels/ops_util.h"
 #include "tensorflow/core/kernels/transpose_functor.h"
 #include "tensorflow/core/lib/core/status.h"
@@ -53,8 +54,8 @@ void TransposeSimple(const CPUDevice& device, const Tensor& in,
       ComputeStride<int64_t>(in.shape());
   absl::InlinedVector<int64_t, 8UL> out_strides =
       ComputeStride<int64_t>(out->shape());
-  const T* p = reinterpret_cast<const T*>(in.tensor_data().data());
-  T* q = reinterpret_cast<T*>(const_cast<char*>((out->tensor_data().data())));
+  const T* p = static_cast<const T*>(in.data());
+  T* q = static_cast<T*>(out->data());
   auto transpose_fn = [=, &in_strides, &out_strides, &perm](int64_t begin,
                                                             int64_t end) {
     for (int64_t o_idx = begin; o_idx < end; ++o_idx) {
@@ -65,7 +66,7 @@ void TransposeSimple(const CPUDevice& device, const Tensor& in,
         t -= ratio * out_strides[i];
         i_idx += ratio * in_strides[perm[i]];
       }
-      if (conjugate) {
+      if constexpr (conjugate && is_complex<T>::value) {
         q[o_idx] = Eigen::numext::conj(p[i_idx]);
       } else {
         q[o_idx] = p[i_idx];
@@ -154,6 +155,10 @@ struct Transpose<CPUDevice, T, conjugate> {
     }
 #endif
     switch (in.dims()) {
+      case 1:
+        internal::TransposeUsingEigen<CPUDevice, T, 1>(d, in, perm, conjugate,
+                                                       out);
+        break;
       case 2:
         internal::TransposeUsingEigen<CPUDevice, T, 2>(d, in, perm, conjugate,
                                                        out);
