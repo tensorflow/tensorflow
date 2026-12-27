@@ -141,7 +141,7 @@ struct dawsn_op {
     } else if (abs_x < c) {
       dawsn = generic_dawsn_interval_3<Scalar>(abs_x);
     } else {
-      dawsn = half / x;
+      dawsn = half / abs_x;
     }
 
     if (x < Scalar(0)) {

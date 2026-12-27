@@ -192,6 +192,12 @@ class DawsnTest(test.TestCase, parameterized.TestCase):
         self.evaluate(-special_math_ops.dawsn(-x)))
 
   @parameterized.parameters(np.float32, np.float64)
+  def test_dawsn_large_negative(self, dtype):
+    x = np.array([-1e9, -1e10], dtype=dtype)
+    self.assertAllClose(
+        0.5 / x, self.evaluate(special_math_ops.dawsn(x)), rtol=1e-6, atol=0.)
+
+  @parameterized.parameters(np.float32, np.float64)
   def test_dawsn_small(self, dtype):
     x = np.random.uniform(-1., 1., size=int(1e4)).astype(dtype)
     try:
