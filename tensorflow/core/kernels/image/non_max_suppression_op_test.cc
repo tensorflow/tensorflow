@@ -1022,6 +1022,44 @@ class CombinedNonMaxSuppressionOpTest : public OpsTestBase {
   }
 };
 
+TEST_F(CombinedNonMaxSuppressionOpTest, TestInvalidBoxesRank) {
+  MakeOp();
+  for (const TensorShape& boxes_shape :
+       {TensorShape({}), TensorShape({1}), TensorShape({1, 1}),
+        TensorShape({1, 1, 4}), TensorShape({1, 1, 1, 4, 1})}) {
+    inputs_.clear();
+    AddInput<float>(boxes_shape, [](int) { return 0.0f; });
+    AddInputFromArray<float>(TensorShape({1, 1, 1}), {.9f});
+    AddInputFromArray<int>(TensorShape({}), {1});
+    AddInputFromArray<int>(TensorShape({}), {1});
+    AddInputFromArray<float>(TensorShape({}), {.5f});
+    AddInputFromArray<float>(TensorShape({}), {0.0f});
+    absl::Status s = RunOpKernel();
+
+    ASSERT_FALSE(s.ok());
+    EXPECT_TRUE(absl::StrContains(s.ToString(), "boxes must be 4-D")) << s;
+  }
+}
+
+TEST_F(CombinedNonMaxSuppressionOpTest, TestInvalidScoresRank) {
+  MakeOp();
+  for (const TensorShape& scores_shape :
+       {TensorShape({}), TensorShape({1}), TensorShape({1, 1}),
+        TensorShape({1, 1, 1, 1})}) {
+    inputs_.clear();
+    AddInputFromArray<float>(TensorShape({1, 1, 1, 4}), {0, 0, 1, 1});
+    AddInput<float>(scores_shape, [](int) { return 0.0f; });
+    AddInputFromArray<int>(TensorShape({}), {1});
+    AddInputFromArray<int>(TensorShape({}), {1});
+    AddInputFromArray<float>(TensorShape({}), {.5f});
+    AddInputFromArray<float>(TensorShape({}), {0.0f});
+    absl::Status s = RunOpKernel();
+
+    ASSERT_FALSE(s.ok());
+    EXPECT_TRUE(absl::StrContains(s.ToString(), "scores must be 3-D")) << s;
+  }
+}
+
 TEST_F(CombinedNonMaxSuppressionOpTest, TestEmptyInput) {
   MakeOp();
   AddInputFromArray<float>(TensorShape({0, 0, 0, 4}), {});
