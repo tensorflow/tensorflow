@@ -24,7 +24,6 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
-#include "absl/strings/str_format.h"
 #include "absl/strings/str_join.h"
 #include "absl/types/span.h"
 #include "llvm/ADT/DenseMap.h"
@@ -46,15 +45,6 @@ namespace {
 using ::llvm::ArrayRef;
 using ::llvm::SmallVector;
 using ::mlir::MLIRContext;
-
-SmallVector<std::string> GetVarNames(int64_t num_vars, llvm::StringRef prefix) {
-  SmallVector<std::string> var_names;
-  var_names.reserve(num_vars);
-  for (int64_t i = 0; i < num_vars; ++i) {
-    var_names.push_back(absl::StrFormat("%s%d", prefix, i));
-  }
-  return var_names;
-}
 
 absl::StatusOr<SmallVector<int64_t>> ConvertSymbolicExprsToInts(
     ArrayRef<SymbolicExpr> symbolic_exprs) {
@@ -155,29 +145,27 @@ MLIRContext* OpTile::mlir_context() const {
 }
 
 std::string OpTile::ToString(bool print_variables) const {
-  int64_t num_dimensions = tiling_space_->num_dimensions();
-  auto tid_names = GetVarNames(num_dimensions, "tid_");
-  auto ts_names = GetVarNames(num_dimensions, "ts_");
-  auto rt_names = GetVarNames(tiling_space_->num_rt_vars(), "rt_");
+  const int64_t num_dimensions = tiling_space_->num_dimensions();
+  const SmallVector<std::string> var_names = tiling_space_->GetVariableNames();
+  const absl::Span<const std::string> var_names_span = var_names;
 
   std::string s;
   llvm::raw_string_ostream ss(s);
 
   if (print_variables) {
     // Tile IDs.
-    ss << '(' << absl::StrJoin(tid_names, ", ") << ')';
+    ss << '(' << absl::StrJoin(var_names_span.subspan(0, num_dimensions), ", ")
+       << ')';
     // Runtime identifiers.
+    const absl::Span<const std::string> rt_names =
+        var_names_span.subspan(2 * num_dimensions);
     if (!rt_names.empty()) {
       ss << '{' << absl::StrJoin(rt_names, ", ") << '}';
     }
     ss << " ->";
   }
-  SmallVector<std::string, 3> symbol_names;
-  symbol_names.reserve(ts_names.size() + rt_names.size());
-  symbol_names.append(ts_names.begin(), ts_names.end());
-  symbol_names.append(rt_names.begin(), rt_names.end());
   auto print_expr = [&](SymbolicExpr expr) {
-    ss << expr.ToString(tid_names, symbol_names);
+    ss << expr.ToString(var_names_span);
   };
   // Print offsets.
   ss << " offsets [";
@@ -208,8 +196,8 @@ std::string OpTile::ToString(bool print_variables) const {
     llvm::interleave(
         constraints_, ss,
         [&](const auto& c) {
-          ss << c.first.ToString(tid_names, symbol_names) << " in ["
-             << c.second.lower << ", " << c.second.upper << "]";
+          print_expr(c.first);
+          ss << " in [" << c.second.lower << ", " << c.second.upper << "]";
         },
         "\n");
     ss << '}';

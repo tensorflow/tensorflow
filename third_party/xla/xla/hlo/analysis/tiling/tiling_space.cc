@@ -659,6 +659,30 @@ std::string TilingSpace::ToString() const {
   return ss.str();
 }
 
+llvm::SmallVector<std::string> TilingSpace::GetVariableNames() const {
+  const int64_t num_dims = dimensions_.size();
+  const int64_t num_rt = rt_vars_.size();
+  llvm::SmallVector<std::string> var_names;
+  var_names.reserve(2 * num_dims + num_rt);
+  for (int64_t i = 0; i < num_dims; ++i) {
+    var_names.push_back(absl::StrCat("tid_", i));
+  }
+  for (int64_t i = 0; i < num_dims; ++i) {
+    var_names.push_back(absl::StrCat("ts_", i));
+  }
+  for (int64_t i = 0; i < num_rt; ++i) {
+    var_names.push_back(absl::StrCat("rt_", i));
+  }
+  return var_names;
+}
+
+std::string TilingSpace::ToString(SymbolicExpr expr) const {
+  if (!expr) {
+    return "null";
+  }
+  return expr.ToString(GetVariableNames());
+}
+
 const TilingSpace::DimensionInfo& TilingSpace::GetDimensionInfo(
     const HloInstruction& hlo, int64_t dim_position) const {
   auto it = hlo_to_dimension_.find(std::make_pair(&hlo, dim_position));
@@ -1100,6 +1124,22 @@ void TilingSpace::InitSimplificationIndexing() {
   }
 }
 
+IndexingMap TilingSpace::BuildIndexingMap(
+    llvm::ArrayRef<SymbolicExpr> expressions,
+    llvm::ArrayRef<std::pair<SymbolicExpr, Interval>> constraints) const {
+  CHECK(!is_symbolic_)
+      << "Tile sizes must be assigned before building an indexing map.";
+  CHECK_EQ(dimensions_.size(), dim_vars_indexing_.size());
+  CHECK_EQ(dimensions_.size(), range_vars_indexing_.size());
+  CHECK_EQ(rt_vars_indexing_.size(), rt_vars_.size());
+  SymbolicMap map = SymbolicMap::Get(
+      mlir_context(), dimensions_.size(), dimensions_.size() + rt_vars_.size(),
+      llvm::SmallVector<SymbolicExpr>(expressions.begin(), expressions.end()));
+  return IndexingMap(
+      map, dim_vars_indexing_, range_vars_indexing_, rt_vars_indexing_,
+      absl::MakeConstSpan(constraints.data(), constraints.size()));
+}
+
 TilingSpace::SimplificationResult TilingSpace::SimplifyExpressions(
     const llvm::SmallVector<SymbolicExpr>& expressions,
     llvm::ArrayRef<std::pair<SymbolicExpr, Interval>> constraints) const {
@@ -1111,17 +1151,9 @@ TilingSpace::SimplificationResult TilingSpace::SimplifyExpressions(
     }
     return result;
   }
-  CHECK_EQ(dimensions_.size(), dim_vars_indexing_.size());
-  CHECK_EQ(dimensions_.size(), range_vars_indexing_.size());
-  CHECK_EQ(rt_vars_indexing_.size(), rt_vars_.size());
   // TODO(b/565301234): add constraints from tiling space? They don't seem to
   // be used in the current implementation.
-  SymbolicMap map =
-      SymbolicMap::Get(mlir_context(), dimensions_.size(),
-                       dimensions_.size() + rt_vars_.size(), expressions);
-  IndexingMap indexing_map(
-      map, dim_vars_indexing_, range_vars_indexing_, rt_vars_indexing_,
-      absl::MakeConstSpan(constraints.data(), constraints.size()));
+  IndexingMap indexing_map = BuildIndexingMap(expressions, constraints);
   VLOG(2) << "SimplifyExpressions original map: " << indexing_map;
   bool simplified =
       indexing_map.Simplify(IndexingMap::SimplifyPointDimensions::kReplace);

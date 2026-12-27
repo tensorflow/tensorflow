@@ -300,6 +300,7 @@ xla_cc_test(
         "//xla/hlo/analysis:indexing_test_utils",
         "//xla/hlo/analysis:interval",
         "//xla/hlo/analysis:symbolic_map",
+        "//xla/hlo/analysis/indexing:indexing_analysis",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/testlib:filecheck",
         "//xla/hlo/testlib:hlo_hardware_independent_test_base",

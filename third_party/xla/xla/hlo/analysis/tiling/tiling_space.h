@@ -195,6 +195,15 @@ class TilingSpace {
 
   std::string ToString() const;
 
+  // Formats `expr` using this space's `tid_*`, `ts_*`, and `rt_*` variable
+  // names (or `"null"` if `expr` is empty).
+  std::string ToString(SymbolicExpr expr) const;
+
+  // Returns the flat list of variable names `[tid_0..tid_{D-1}, ts_0..ts_{D-1},
+  // rt_0..rt_{R-1}]` matching the `SymbolicExpr` variable ID layout for this
+  // space.
+  llvm::SmallVector<std::string> GetVariableNames() const;
+
   // This allows GUnit to print the tile.
   template <typename Sink>
   friend void AbslStringify(Sink& sink, const TilingSpace& space) {
@@ -314,6 +323,13 @@ class TilingSpace {
     // expressions are evaluated.
     bool is_known_empty = false;
   };
+
+  // Builds an `IndexingMap` over `expressions` using the cached concrete
+  // dimension, tile-size, and runtime-variable bounds of this tiling space.
+  // Requires `!IsSymbolic()`.
+  IndexingMap BuildIndexingMap(
+      llvm::ArrayRef<SymbolicExpr> expressions,
+      llvm::ArrayRef<std::pair<SymbolicExpr, Interval>> constraints = {}) const;
 
   // Simplifies expressions using actual dimension and symbol bounds
   // based on the assigned tile sizes and runtime variable bounds.

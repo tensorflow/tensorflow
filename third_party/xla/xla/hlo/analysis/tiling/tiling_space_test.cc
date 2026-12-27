@@ -32,6 +32,7 @@ limitations under the License.
 #include "absl/strings/substitute.h"
 #include "llvm/ADT/SmallVector.h"
 #include "mlir/IR/MLIRContext.h"
+#include "xla/hlo/analysis/indexing/indexing_map.h"
 #include "xla/hlo/analysis/indexing_test_utils.h"
 #include "xla/hlo/analysis/interval.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
@@ -60,6 +61,11 @@ using ::testing::HasSubstr;
 using ::testing::IsEmpty;
 using ::testing::Not;
 
+// Testing convention (for both humans and coding agents): prefer lit-like
+// string comparison (`MatchString` for `TilingSpace`/`DimTile`,
+// `MatchIndexingMap` for `IndexingMap`, `MatchIndexingString`, or
+// `RunFileCheck`) and string-parsed inputs (`ParseSymbolicExpr`) over building
+// symbolic expressions or asserting on C++ struct fields manually.
 MATCHER_P(MatchString, expected, "") {
   const absl::string_view expected_string = expected;
   const std::string actual_string = arg.ToString();
@@ -2791,6 +2797,62 @@ TEST_F(TilingSpaceTest, ExplicitAnchorAcceptsSubgraphBoundaryRoot) {
   EXPECT_THAT(TilingSpace::Create(*subgraph, &mlir_context_, exp),
               StatusIs(absl::StatusCode::kInvalidArgument,
                        HasSubstr("not in the fusion")));
+}
+
+TEST_F(TilingSpaceTest, ToStringFormatsSymbolicExprWithSpaceVarNames) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> space,
+                       CreateTilingSpace(R"hlo(
+    HloModule m
+    ENTRY e {
+      p0 = f32[16,8] parameter(0)
+      i0 = s32[] parameter(1)
+      ROOT ds = f32[4,8] dynamic-slice(p0, i0, i0), dynamic_slice_sizes={4,8}
+    }
+  )hlo"));
+  ASSERT_EQ(space->num_dimensions(), 2);
+  ASSERT_EQ(space->num_rt_vars(), 2);
+
+  SymbolicExpr expr =
+      ParseSymbolicExpr("d0 * s1 + s2", &mlir_context_, /*num_dims=*/2);
+  EXPECT_EQ(space->ToString(expr), "tid_0 * ts_1 + rt_0");
+  EXPECT_EQ(space->ToString(SymbolicExpr()), "null");
+}
+
+TEST_F(TilingSpaceTest, BuildIndexingMapUsesConcreteDimensionAndRtVarBounds) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> space,
+                       CreateTilingSpace(R"hlo(
+    HloModule m
+    ENTRY e {
+      p0 = f32[16] parameter(0)
+      i0 = s32[] parameter(1)
+      ROOT ds = f32[10] dynamic-slice(p0, i0), dynamic_slice_sizes={10}
+    }
+  )hlo"));
+  ASSERT_OK(space->AssignTileSizes({4}));
+
+  SymbolicExpr expr =
+      ParseSymbolicExpr("d0 * s0 + s1", &mlir_context_, /*num_dims=*/1);
+  EXPECT_THAT(space->BuildIndexingMap({expr}), MatchIndexingMap(R"(
+    (d0)[s0]{rt0} -> (d0 * s0 + rt0),
+    domain:
+    d0 in [0, 2],
+    s0 in [4, 4],
+    rt0 in [0, 6]
+  )"));
+
+  SymbolicExpr d0 = ParseSymbolicExpr("d0", &mlir_context_, /*num_dims=*/1);
+  SymbolicExpr d0_plus_rt0 =
+      ParseSymbolicExpr("d0 + s1", &mlir_context_, /*num_dims=*/1);
+  EXPECT_THAT(space->BuildIndexingMap({expr}, {{d0, Interval{1, 1}},
+                                               {d0_plus_rt0, Interval{2, 5}}}),
+              MatchIndexingMap(R"(
+        (d0)[s0]{rt0} -> (d0 * s0 + rt0),
+        domain:
+        d0 in [1, 1],
+        s0 in [4, 4],
+        rt0 in [0, 6],
+        d0 + rt0 in [2, 5]
+      )"));
 }
 }  // namespace
 }  // namespace xla

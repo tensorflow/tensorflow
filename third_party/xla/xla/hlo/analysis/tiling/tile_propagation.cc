@@ -103,36 +103,7 @@ DimTile GetDimTile(const TilingSpace::DimensionInfo& dim_info,
 Interval ComputeExpressionRange(
     const TilingSpace& tiling_space, SymbolicExpr expr,
     ArrayRef<std::pair<SymbolicExpr, Interval>> constraints) {
-  CHECK(!tiling_space.IsSymbolic())
-      << "Tile sizes must be assigned before computing expression ranges.";
-  const bool has_per_output_tiles = tiling_space.HasPerOutputTiles();
-  SmallVector<TilingSpace::DimensionInfo, 4> dims = tiling_space.dimensions();
-  std::vector<IndexingMap::Variable> dim_vars;
-  std::vector<IndexingMap::Variable> range_vars;
-  dim_vars.reserve(dims.size());
-  range_vars.reserve(dims.size());
-  for (const TilingSpace::DimensionInfo& dim_info : dims) {
-    int64_t tile_size = dim_info.tile_size.value();
-    const bool is_variadic_peer_buffer_dim =
-        has_per_output_tiles && dim_info.peer_dim.has_value() &&
-        dim_info.peer_dim->mode == TilingSpace::PeerIndexing::kPerPeerBuffer;
-    int64_t upper_bound = is_variadic_peer_buffer_dim
-                              ? std::numeric_limits<int32_t>::max()
-                              : tiling_space.GetNumTiles(dim_info);
-    dim_vars.push_back(IndexingMap::Variable{0, upper_bound - 1});
-    range_vars.push_back(IndexingMap::Variable{tile_size, tile_size});
-  }
-  SmallVector<TilingSpace::RTVarInfo, 4> rt_var_infos = tiling_space.rt_vars();
-  std::vector<IndexingMap::Variable> rt_vars;
-  rt_vars.reserve(rt_var_infos.size());
-  for (const TilingSpace::RTVarInfo& rt_var : rt_var_infos) {
-    rt_vars.push_back(IndexingMap::Variable{rt_var.bounds});
-  }
-  SymbolicMap map = SymbolicMap::Get(tiling_space.mlir_context(), dims.size(),
-                                     dims.size() + rt_vars.size(), {expr});
-  IndexingMap indexing_map(
-      map, std::move(dim_vars), std::move(range_vars), std::move(rt_vars),
-      absl::MakeConstSpan(constraints.data(), constraints.size()));
+  IndexingMap indexing_map = tiling_space.BuildIndexingMap({expr}, constraints);
   indexing_map.Simplify();
   if (indexing_map.IsKnownEmpty()) {
     return Interval{0, -1};
