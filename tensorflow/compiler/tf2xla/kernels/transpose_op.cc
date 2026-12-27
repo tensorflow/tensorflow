@@ -99,8 +99,10 @@ class TransposeOp : public XlaOpKernel {
       transposed = xla::Transpose(ctx->Input("x"), transposed_order);
     }
 
-    // Conjugate the transposed result if this is ConjugateTransposeOp.
-    if (conjugate_) {
+    // Conjugate the transposed result if this is ConjugateTransposeOp. Real
+    // values are their own conjugates, and xla::Conj always returns a complex
+    // type.
+    if (conjugate_ && DataTypeIsComplex(ctx->input_type(0))) {
       ctx->SetOutput(0, xla::Conj(transposed));
     } else {
       ctx->SetOutput(0, transposed);
