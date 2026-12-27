@@ -1358,7 +1358,7 @@ def sufficient_statistics(x, axes, shift=None, keep_dims=None, name=None,
   # because `range` and generators are accepted today and must keep working.
   if not hasattr(axes, "__iter__"):
     axes = [axes]
-  axes = list(set(axes))
+  axes = list(axes)
   keep_dims = deprecated_argument_lookup(
       "keepdims", keepdims, "keep_dims", keep_dims)
   if keep_dims is None:
@@ -1366,6 +1366,17 @@ def sufficient_statistics(x, axes, shift=None, keep_dims=None, name=None,
   with ops.name_scope(name, "sufficient_statistics", [x, shift]):
     x = ops.convert_to_tensor(x, name="x")
     x_shape = x.get_shape()
+    if x_shape.rank is not None:
+      ndims = x_shape.rank
+      for d in axes:
+        if not -ndims <= d < ndims:
+          raise ValueError(
+              f"Argument `axes` must be in the range [{-ndims}, {ndims}) for "
+              f"an input of rank {ndims}. Received: {d}.")
+      # Normalize negative axes so that the same axis given twice, once as a
+      # negative and once as a positive number, is merged below.
+      axes = [d + ndims if d < 0 else d for d in axes]
+    axes = list(set(axes))
     if x_shape.rank is not None and all(
         x_shape.dims[d].value is not None for d in axes):
       counts = 1

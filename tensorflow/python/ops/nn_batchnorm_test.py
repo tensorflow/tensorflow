@@ -593,6 +593,23 @@ class SufficientStatisticsTest(test.TestCase):
           x_eager, constant_op.constant([0, 1], dtype=dtypes.int32)
       )
 
+  @test_util.run_in_graph_and_eager_modes
+  def testOutOfRangeAxesRaises(self):
+    x = array_ops.zeros([2, 3])
+    for axes in ([2], [5], [-3], [0, 2]):
+      with self.assertRaisesRegex(ValueError, "must be in the range"):
+        nn_impl.sufficient_statistics(x, axes)
+
+  @test_util.run_in_graph_and_eager_modes
+  def testNegativeAndPositiveSameAxis(self):
+    x_val = np.arange(6, dtype=np.float32).reshape(2, 3)
+    x = constant_op.constant(x_val)
+    counts, m_ss, v_ss, _ = nn_impl.sufficient_statistics(x, [0, -2])
+    counts, m_ss, v_ss = self.evaluate([counts, m_ss, v_ss])
+    self.assertAllClose(2.0, counts)
+    self.assertAllClose(np.sum(x_val, axis=0), m_ss)
+    self.assertAllClose(np.sum(x_val * x_val, axis=0), v_ss)
+
 
 class NormalizeMomentsTest(test.TestCase):
 
