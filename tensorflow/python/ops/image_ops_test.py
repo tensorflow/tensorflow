@@ -2902,6 +2902,65 @@ class SelectDistortedCropBoxTest(test_util.TensorFlowTestCase):
       image_ops_impl.sample_distorted_bounding_box(
           image_size=[50, 50, 1], bounding_boxes=[[[0., 0., 1., 1.]]], seed=1)
 
+  def testZeroImageSizeRaisesInvalidArgument(self):
+    with self.cached_session():
+      empty_boxes = array_ops.zeros([1, 0, 4], dtype=dtypes.float32)
+      non_empty_boxes = constant_op.constant(
+          [[[0.0, 0.0, 1.0, 1.0]]], dtype=dtypes.float32
+      )
+      for height, width in [(0, 0), (0, 10), (10, 0)]:
+        expected_error = (
+            rf"image height and width must be positive, got \[{height},"
+            rf" {width}\]"
+        )
+        image_size = constant_op.constant(
+            [height, width, 3], dtype=dtypes.int32
+        )
+        with self.assertRaisesRegex(
+            errors.InvalidArgumentError, expected_error
+        ):
+          self.evaluate(
+              gen_image_ops.sample_distorted_bounding_box(
+                  image_size=image_size,
+                  bounding_boxes=empty_boxes,
+                  min_object_covered=0.1,
+                  use_image_if_no_bounding_boxes=True,
+              )
+          )
+        with self.assertRaisesRegex(
+            errors.InvalidArgumentError, expected_error
+        ):
+          self.evaluate(
+              image_ops_impl.sample_distorted_bounding_box_v2(
+                  image_size=image_size,
+                  bounding_boxes=empty_boxes,
+                  min_object_covered=0.1,
+                  use_image_if_no_bounding_boxes=True,
+              )
+          )
+        with self.assertRaisesRegex(
+            errors.InvalidArgumentError, expected_error
+        ):
+          self.evaluate(
+              image_ops.stateless_sample_distorted_bounding_box(
+                  image_size=image_size,
+                  bounding_boxes=empty_boxes,
+                  seed=[1, 2],
+                  min_object_covered=0.1,
+                  use_image_if_no_bounding_boxes=True,
+              )
+          )
+        with self.assertRaisesRegex(
+            errors.InvalidArgumentError, expected_error
+        ):
+          self.evaluate(
+              image_ops_impl.sample_distorted_bounding_box_v2(
+                  image_size=image_size,
+                  bounding_boxes=non_empty_boxes,
+                  min_object_covered=0.1,
+              )
+          )
+
 
 class ResizeImagesV2Test(test_util.TensorFlowTestCase, parameterized.TestCase):
 

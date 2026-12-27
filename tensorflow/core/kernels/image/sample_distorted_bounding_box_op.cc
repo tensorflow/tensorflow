@@ -288,6 +288,10 @@ class SampleDistortedBoundingBoxBaseOp : public OpKernel {
         absl::InvalidArgumentError("image width cannot be >= int32 max"));
     const int32_t height = static_cast<int32_t>(height_raw);
     const int32_t width = static_cast<int32_t>(width_raw);
+    OP_REQUIRES(context, height > 0 && width > 0,
+                absl::InvalidArgumentError(absl::StrCat(
+                    "image height and width must be positive, got [", height,
+                    ", ", width, "]")));
 
     // Ensure that the supplied bounding boxes are sane and convert them to
     // Rectangles.
