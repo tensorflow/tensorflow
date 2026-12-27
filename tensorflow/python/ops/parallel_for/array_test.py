@@ -549,6 +549,26 @@ class ArrayTest(PForTestCase):
 
     self._test_loop_fn(loop_fn, 3)
 
+  def test_matrix_diag_bool(self):
+    x = random_ops.random_uniform([3, 2, 4]) > 0.5
+
+    def loop_fn(i):
+      diagonal = array_ops.gather(x, i)
+      return array_ops.matrix_diag(
+          diagonal, k=(0, 1), num_rows=4, num_cols=5, align="RIGHT_LEFT")
+
+    self._test_loop_fn(loop_fn, 3)
+
+  def test_matrix_diag_part_bool(self):
+    x = random_ops.random_uniform([3, 4, 6]) > 0.5
+
+    def loop_fn(i):
+      input = array_ops.gather(x, i)  # pylint: disable=redefined-builtin
+      return array_ops.matrix_diag_part(
+          input, k=(-2, 0), padding_value=True, align="RIGHT_LEFT")
+
+    self._test_loop_fn(loop_fn, 3)
+
   def test_diag(self):
     for x in (random_ops.random_uniform([3, 4]),
               random_ops.random_uniform([3, 4, 2])):

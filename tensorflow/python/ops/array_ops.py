@@ -2153,6 +2153,17 @@ def matrix_transpose(a, name="matrix_transpose", conjugate=False):
     return transpose(a, perm=perm, conjugate=conjugate)
 
 
+def _bool_padding_value(padding_value):
+  """Converts `padding_value` for a bool input to a bool or a bool tensor."""
+  # `bool()` fails on a symbolic tensor, for example inside a `tf.function`
+  # or in the `tf.vectorized_map` converters, so cast tensors instead.
+  if tensor_util.is_tf_type(padding_value):
+    if padding_value.dtype != dtypes.bool:
+      padding_value = gen_math_ops.cast(padding_value, dtypes.bool)
+    return padding_value
+  return bool(padding_value)
+
+
 @tf_export("linalg.diag", v1=["linalg.diag", "matrix_diag"])
 @dispatch.add_dispatch_support
 @deprecation.deprecated_endpoints("matrix_diag")
@@ -2310,7 +2321,7 @@ def matrix_diag(diagonal,
   # Special case to sidestep the tf.constant conversion error:
   # TypeError: Expected bool, got 0 of type 'int' instead.
   if hasattr(diagonal, "dtype") and diagonal.dtype == "bool":
-    padding_value = bool(padding_value)
+    padding_value = _bool_padding_value(padding_value)
 
   diagonal_tensor = ops.convert_to_tensor(diagonal, name="diagonal")
   diag_shape = diagonal_tensor.get_shape()
@@ -2474,7 +2485,7 @@ def matrix_diag_part(
   # Special case to sidestep the tf.constant conversion error:
   # TypeError: Expected bool, got 0 of type 'int' instead.
   if hasattr(input, "dtype") and input.dtype == "bool":
-    padding_value = bool(padding_value)
+    padding_value = _bool_padding_value(padding_value)
 
   return gen_array_ops.matrix_diag_part_v3(
       input=input, k=k, padding_value=padding_value, align=align, name=name)
