@@ -300,9 +300,9 @@ xla::XlaOp ResizeUsingDilationAndConvolutionGradOp(
                                            {grad_size[0]});
     }
     if (in_size[1] == 1 && grad_size[1] > 1) {
-      kernel1 = BroadcastSpatialDimensions(builder, kernel0,
-                                           /*spatial_dimensions_offset=*/0,
-                                           in_size, grad_size);
+      kernel1 = BroadcastSpatialDimensions(builder, kernel1,
+                                           /*spatial_dimensions_offset=*/1, {1},
+                                           {grad_size[1]});
     }
 
     output = xla::ConvGeneralDilated(

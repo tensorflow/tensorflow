@@ -766,6 +766,7 @@ class ResizeBilinearGradTest(parameterized.TestCase, xla_test.XLATestCase):
       ("1x2To3x3", 1, 2, 3, 3),
       ("1x1To4x1", 1, 1, 4, 1),
       ("1x1To5x1", 1, 1, 5, 1),
+      ("2x1To17x4", 2, 1, 17, 4),
       ("2x2To1x1", 2, 2, 1, 1),
       ("2x2To3x3", 2, 2, 3, 3),
       ("3x3To2x2", 3, 3, 2, 2),
