@@ -489,10 +489,10 @@ void GeneralCompileWeights(XlaOpKernelContext* ctx, bool align_corners,
 
 void GeneralCompile(XlaOpKernelContext* ctx, bool align_corners,
                     bool half_pixel_centers, bool is_kernel_bilinear) {
-  // We implement bilinear interpolation and nearest neighbor with a Gather op.
-  // For each output pixel, we gather the necessary slices of the input.
-  // We then construct the weights that are necessary to calculate the weighted
-  // sum for each output pixel. We do this with a DotGeneral op.
+  // We implement bilinear interpolation and nearest neighbor with Gather ops.
+  // For each output pixel, we gather the necessary slices of the input. For
+  // bilinear interpolation, we then calculate the weighted sum of the gathered
+  // pixels.
 
   TensorShape input_shape = ctx->InputShape(0);
   OP_REQUIRES(ctx, input_shape.dims() == 4,
@@ -522,12 +522,12 @@ void GeneralCompile(XlaOpKernelContext* ctx, bool align_corners,
                   absl::StrCat("output size must be positive, got [",
                                out_height, ",", out_width, "]")));
 
+  // Sampling positions are always computed in F32. Nearest neighbor selects
+  // pixels without doing arithmetic on them, so it keeps the type of the input.
   xla::XlaOp input = ctx->Input(0);
-  xla::PrimitiveType input_type = ctx->input_xla_type(0);
-  xla::PrimitiveType original_input_type = input_type;
-  if (is_kernel_bilinear || xla::primitive_util::IsIntegralType(input_type)) {
-    input = xla::ConvertElementType(input, xla::F32);
-    input_type = xla::F32;
+  const xla::PrimitiveType input_type = xla::F32;
+  if (is_kernel_bilinear) {
+    input = xla::ConvertElementType(input, input_type);
   }
 
   if (is_kernel_bilinear) {
@@ -648,34 +648,16 @@ void GeneralCompile(XlaOpKernelContext* ctx, bool align_corners,
 
   xla::GatherDimensionNumbers dimension_numbers;
   dimension_numbers.add_offset_dims(0);
-  dimension_numbers.add_offset_dims(1);
-  dimension_numbers.add_offset_dims(2);
   dimension_numbers.add_offset_dims(3);
+  dimension_numbers.add_collapsed_slice_dims(1);
+  dimension_numbers.add_collapsed_slice_dims(2);
   dimension_numbers.add_start_index_map(1);
   dimension_numbers.add_start_index_map(2);
   dimension_numbers.set_index_vector_dim(2);
   absl::InlinedVector<int64_t, 4> slice_sizes = {batch, h_span_size,
                                                  w_span_size, channels};
-  input = xla::Gather(input, concatted, dimension_numbers, slice_sizes, false);
-
-  xla::DotDimensionNumbers dot_dnum;
-  dot_dnum.add_lhs_contracting_dimensions(3);
-  dot_dnum.add_lhs_contracting_dimensions(1);
-  dot_dnum.add_rhs_contracting_dimensions(1);
-  dot_dnum.add_rhs_contracting_dimensions(2);
-  dot_dnum.add_lhs_batch_dimensions(2);
-  dot_dnum.add_lhs_batch_dimensions(0);
-  dot_dnum.add_rhs_batch_dimensions(4);
-  dot_dnum.add_rhs_batch_dimensions(5);
-  input = xla::DotGeneral(dot_weights, input, dot_dnum);
-
-  absl::InlinedVector<int64_t, 4> perm = {2, 0, 1, 3};
-  input = xla::Transpose(input, perm);
-
-  if (!is_kernel_bilinear && original_input_type != input_type) {
-    input = xla::ConvertElementType(input, original_input_type);
-  }
-  ctx->SetOutput(0, input);
+  ctx->SetOutput(
+      0, xla::Gather(input, concatted, dimension_numbers, slice_sizes, false));
 }
 
 // `GeneralCompileGrad` reverses `GeneralCompile`. It does `DotGeneral` then

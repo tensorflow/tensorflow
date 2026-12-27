@@ -538,6 +538,29 @@ class ResizeNearestNeighborTest(xla_test.XLATestCase):
                            [7, 7, 7, 8, 8, 8, 8, 8, 8, 9, 9, 9]],
                           dtype=np.uint8))
 
+  def testLargeIntegers(self):
+    for dtype in self.int_types & {np.int32, np.int64}:
+      # float32 cannot represent all of these values.
+      info = np.iinfo(dtype)
+      image_np = np.array(
+          [[info.min, info.min + 1], [info.max - 1, info.max]], dtype=dtype)
+      expected = image_np.repeat(2, axis=0).repeat(2, axis=1)
+      with self.session() as sess, self.test_scope():
+        image = array_ops.placeholder(dtype)
+        resized = gen_image_ops.resize_nearest_neighbor(
+            image, [4, 4], align_corners=True)
+        out = sess.run(resized, {image: image_np[np.newaxis, :, :, np.newaxis]})
+      self.assertAllEqual(expected[np.newaxis, :, :, np.newaxis], out)
+
+  def testWideImage(self):
+    # Half precision types cannot represent all of these column indices.
+    image_np = np.arange(1500)[np.newaxis, :] % 2
+    for dtype in self.float_types:
+      self._assertForwardOpMatchesExpected(
+          image_np.astype(dtype), [1, 3000],
+          expected=image_np.repeat(2, axis=1).astype(np.float32),
+          align_corners=False)
+
 
 class ResizeNearestNeighborNonAlignCornersTest(xla_test.XLATestCase):
 
