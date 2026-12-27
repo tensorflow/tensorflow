@@ -55,9 +55,10 @@ class GenericFftOp : public XlaOpKernel {
 
   void Compile(XlaOpKernelContext* ctx) override {
     const TensorShape input_shape = ctx->InputShape(0);
-    OP_REQUIRES(
-        ctx, TensorShapeUtils::IsVectorOrHigher(input_shape),
-        absl::InvalidArgumentError("input must be at least 1 dimensional"));
+    OP_REQUIRES(ctx, input_shape.dims() >= fft_rank_,
+                absl::InvalidArgumentError(
+                    absl::StrCat("Input must have rank of at least ", fft_rank_,
+                                 " but got: ", input_shape.DebugString())));
 
     std::vector<int64_t> fft_length;
     xla::XlaOp input = ctx->Input(0);
@@ -66,6 +67,12 @@ class GenericFftOp : public XlaOpKernel {
       OP_REQUIRES(ctx, fft_length.size() == fft_rank_,
                   absl::InvalidArgumentError(absl::StrCat(
                       "fft_length must be length ", fft_rank_, " vector")));
+      for (int i = 0; i < fft_rank_; i++) {
+        OP_REQUIRES(
+            ctx, fft_length[i] >= 0,
+            absl::InvalidArgumentError(absl::StrCat(
+                "fft_length[", i, "] must >= 0, but got: ", fft_length[i])));
+      }
 
       // Zero pad or truncate the axes we're doing FFT on.
       absl::InlinedVector<int64_t, 4> slice_sizes = input_shape.dim_sizes();

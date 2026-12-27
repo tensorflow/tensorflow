@@ -21,6 +21,7 @@ import scipy.signal as sps
 
 from tensorflow.compiler.tests import xla_test
 from tensorflow.python.framework import dtypes
+from tensorflow.python.framework import errors
 from tensorflow.python.ops import array_ops
 from tensorflow.python.ops import gradients_impl
 from tensorflow.python.ops.signal import signal
@@ -241,6 +242,35 @@ class FFTTest(xla_test.XLATestCase):
     self._VerifyFftMethod(INNER_DIMS_3D, _to_input, _to_expected, _tf_fn,
                           ATOL_3D, RTOL_3D)
 
+  def testInputRankTooLow(self):
+    for rank, tf_method in (
+        (2, signal.fft2d),
+        (3, signal.fft3d),
+        (2, signal.ifft2d),
+        (3, signal.ifft3d),
+    ):
+      with self.session() as sess:
+        with self.test_scope():
+          # The shape is unknown so that shape inference accepts the input.
+          ph = array_ops.placeholder(dtypes.complex64)
+          out = tf_method(ph)
+        with self.assertRaisesRegex(
+            errors.InvalidArgumentError,
+            "Input must have rank of at least %d" % rank):
+          sess.run(out, {ph: np.ones([4] * (rank - 1), dtype=np.complex64)})
+
+  def testNegativeFftLength(self):
+    for dtype, tf_method in (
+        (np.float32, signal.rfft),
+        (np.complex64, signal.irfft),
+    ):
+      with self.session() as sess:
+        with self.test_scope():
+          ph = array_ops.placeholder(dtypes.as_dtype(dtype), shape=[4])
+          out = tf_method(ph, fft_length=[-1])
+        with self.assertRaisesRegex(
+            errors.InvalidArgumentError, r"fft_length\[0\] must >= 0"):
+          sess.run(out, {ph: np.ones([4], dtype=dtype)})
 
 
 if __name__ == "__main__":
