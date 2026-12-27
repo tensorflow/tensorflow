@@ -52,6 +52,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_opcode.h"
+#include "xla/overflow_util.h"
 #include "xla/permutation_util.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
@@ -62,6 +63,29 @@ limitations under the License.
 namespace xla {
 
 namespace {
+
+absl::StatusOr<int64_t> CheckedMultiply(int64_t a, int64_t b) {
+  auto [product, overflow] = OverflowSafeMultiply(a, b);
+  if (overflow) {
+    if (a < 0 || b < 0) {
+      return absl::InvalidArgumentError(absl::StrFormat(
+          "Expected non-negative tile counts, got %d and %d.", a, b));
+    }
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "Tile count overflows int64_t when multiplying %d and %d.", a, b));
+  }
+  return product;
+}
+
+// Multiplies right-to-left to match `ComputeStrides` suffix products used by
+// `DelinearizeIndex`.
+absl::StatusOr<int64_t> CheckedProduct(absl::Span<const int64_t> values) {
+  int64_t product = 1;
+  for (int64_t value : llvm::reverse(values)) {
+    ABSL_ASSIGN_OR_RETURN(product, CheckedMultiply(product, value));
+  }
+  return product;
+}
 
 // Computes the parallel-dimensions permutation for the ragged non-contracting
 // case.
@@ -225,6 +249,17 @@ llvm::SmallVector<int64_t> GetParallelDimensionsPermutation(
     return {};
   }
 
+  if (root->opcode() != HloOpcode::kDot &&
+      root->opcode() != HloOpcode::kScaledDot &&
+      root->opcode() != HloOpcode::kRaggedDot) {
+    return {};
+  }
+  for (int64_t i = 0; i < root->shape().dimensions().size(); ++i) {
+    if (!tiling_space.HasDimension(*root, i)) {
+      return {};
+    }
+  }
+
   // ---- Regular dot / scaled dot ----
   if (root->opcode() == HloOpcode::kDot ||
       root->opcode() == HloOpcode::kScaledDot) {
@@ -275,11 +310,7 @@ llvm::SmallVector<int64_t> GetParallelDimensionsPermutation(
   }
 
   // ---- Ragged dot ----
-  if (root->opcode() == HloOpcode::kRaggedDot) {
-    return GetRaggedDotPermutation(*root, tiling_space, num_parallel_dims);
-  }
-
-  return {};
+  return GetRaggedDotPermutation(*root, tiling_space, num_parallel_dims);
 }
 
 // What the scheduler needs to know about instructions with independent outputs
@@ -328,8 +359,6 @@ absl::StatusOr<IndependentOutputsInfo> BuildIndependentOutputsInfo(
   }
 
   const TilingSpace& tiling_space = tiled_computation.tiling_space();
-  TF_RET_CHECK(!tiling_space.IsSymbolic())
-      << "Expected tile sizes to be assigned at this point.";
   llvm::SmallVector<TilingSpace::DimensionInfo, 4> dims =
       tiling_space.dimensions();
   const int64_t num_dims = dims.size();
@@ -474,7 +503,10 @@ absl::StatusOr<llvm::SmallVector<RootDims, 2>> BuildRootsForIndependentOutputs(
           absl::StrFormat("Output %d of %s does not depend on the peer index.",
                           root_index, hlo.name()));
     }
-    root.num_tiles = Product(root.non_peer_block_counts) * root.tiles_per_peer;
+    ABSL_ASSIGN_OR_RETURN(const int64_t non_peer_tiles,
+                     CheckedProduct(root.non_peer_block_counts));
+    ABSL_ASSIGN_OR_RETURN(root.num_tiles,
+                     CheckedMultiply(non_peer_tiles, root.tiles_per_peer));
   }
   if (num_grouped_dims != tiling_space.num_parallel_dimensions()) {
     return absl::UnimplementedError(
@@ -499,6 +531,7 @@ absl::StatusOr<Schedule> BuildIndependentOutputsSchedule(
     if (root.tiles_per_peer > 1) {
       block_counts.push_back(root.tiles_per_peer);
     }
+    ABSL_RETURN_IF_ERROR(CheckedProduct(block_counts).status());
     // `DelinearizeIndex` does not wrap its outermost component, so for a padded
     // tile (`intra_peer_tile_id >= num_tiles`) that component exceeds its
     // block count and the tile is masked by its upper bound.
@@ -521,6 +554,8 @@ absl::StatusOr<Schedule> BuildIndependentOutputsSchedule(
       schedule.dim_id_to_pid_expr[*root.peer_dim_id] = peer_tile_id;
     }
     if (root.num_tiles < max_tiles) {
+      ABSL_ASSIGN_OR_RETURN(const int64_t padded_stride,
+                       CheckedMultiply(info.num_peers, root.num_tiles));
       // Push the padded dimension past the last peer (`d_replica` when peers
       // stride across the root dimension, or the spatial dimension when
       // `kReplica` selects a peer output buffer so it stays in `[0,
@@ -534,11 +569,12 @@ absl::StatusOr<Schedule> BuildIndependentOutputsSchedule(
       SymbolicExpr& padded_pid_expr =
           schedule.dim_id_to_pid_expr[padded_dim_id];
       padded_pid_expr =
-          padded_pid_expr + intra_peer_tile_id.floorDiv(root.num_tiles) *
-                                (info.num_peers * root.num_tiles);
+          padded_pid_expr +
+          intra_peer_tile_id.floorDiv(root.num_tiles) * padded_stride;
     }
   }
-  schedule.num_tiles = info.num_peers * max_tiles;
+  ABSL_ASSIGN_OR_RETURN(schedule.num_tiles,
+                   CheckedMultiply(info.num_peers, max_tiles));
   return schedule;
 }
 
@@ -619,12 +655,13 @@ absl::Status ValidateGroupDim(absl::Span<const int64_t> parallel_counts,
 // row-major order already works.
 bool NeedsGroupSplit(absl::Span<const int64_t> parallel_counts,
                      int32_t num_groups, int64_t group_dim) {
-  return Product(parallel_counts) > 0 && num_groups > 1 && group_dim > 0 &&
+  return absl::c_all_of(parallel_counts, [](int64_t n) { return n > 0; }) &&
+         num_groups > 1 && group_dim > 0 &&
          absl::c_any_of(parallel_counts.first(group_dim),
                         [](int64_t n) { return n != 1; });
 }
 
-Schedule MakeRowMajorSchedule(
+absl::StatusOr<Schedule> MakeRowMajorSchedule(
     const TiledHloComputation& tiled_computation,
     llvm::SmallVector<int64_t, 4> block_counts,
     llvm::SmallVector<int64_t, 4> dim_ids,
@@ -643,13 +680,14 @@ Schedule MakeRowMajorSchedule(
   }
   block_counts.append(parallel_dim_block_counts);
   dim_ids.append(parallel_dim_ids);
+  ABSL_ASSIGN_OR_RETURN(const int64_t num_tiles, CheckedProduct(block_counts));
   llvm::SmallVector<SymbolicExpr, 4> delinearized_pid = DelinearizeIndex(
       block_counts, global_tile_id, tiled_computation.GetMLIRContext());
   Schedule schedule;
   for (const auto& [dim_id, expr] : llvm::zip(dim_ids, delinearized_pid)) {
     schedule.dim_id_to_pid_expr[dim_id] = expr;
   }
-  schedule.num_tiles = Product(block_counts);
+  schedule.num_tiles = num_tiles;
   if (!block_counts.empty()) {
     schedule.innermost_block_count = block_counts.back();
   }
@@ -662,7 +700,7 @@ Schedule MakeRowMajorSchedule(
 // GPU 1's (group 1).
 //   tile:    0     1     2     3   |   4     5     6     7
 //   (r, c): (0,0) (0,1) (1,0) (1,1) | (0,2) (0,3) (1,2) (1,3)
-Schedule MakeGroupedSchedule(
+absl::StatusOr<Schedule> MakeGroupedSchedule(
     absl::Span<const int64_t> parallel_dim_block_counts,
     absl::Span<const int64_t> parallel_dim_ids, SymbolicExpr global_tile_id,
     int32_t num_groups, int64_t group_dim, mlir::MLIRContext* ctx) {
@@ -674,6 +712,7 @@ Schedule MakeGroupedSchedule(
     block_counts.push_back(d == group_dim ? inner_group_tiles
                                           : parallel_dim_block_counts[d]);
   }
+  ABSL_ASSIGN_OR_RETURN(const int64_t num_tiles, CheckedProduct(block_counts));
   llvm::SmallVector<SymbolicExpr, 4> delinearized_pid =
       DelinearizeIndex(block_counts, global_tile_id, ctx);
   Schedule schedule;
@@ -686,13 +725,18 @@ Schedule MakeGroupedSchedule(
                               : group_expr * inner_group_tiles + intra_expr)
                        : intra_expr;
   }
-  schedule.num_tiles = Product(block_counts);
+  schedule.num_tiles = num_tiles;
   return schedule;
 }
 
 absl::StatusOr<Schedule> GetScheduleForTileId(
     const TiledHloComputation& tiled_computation, SymbolicExpr global_tile_id,
     int32_t num_groups, int64_t group_dim, bool use_dot_permutation) {
+  const TilingSpace& tiling_space = tiled_computation.tiling_space();
+  if (tiling_space.IsSymbolic()) {
+    return absl::InvalidArgumentError(
+        "Expected tile sizes to be assigned at this point.");
+  }
   mlir::MLIRContext* ctx = tiled_computation.GetMLIRContext();
   ABSL_ASSIGN_OR_RETURN(IndependentOutputsInfo independent_outputs_info,
                    BuildIndependentOutputsInfo(tiled_computation));
@@ -700,7 +744,6 @@ absl::StatusOr<Schedule> GetScheduleForTileId(
   // Compute the block counts for each replica and parallel dimension.
   // Replica dimensions are placed outermost so each contiguous group of
   // parallel blocks targets the same peer.
-  const TilingSpace& tiling_space = tiled_computation.tiling_space();
   llvm::SmallVector<int64_t, 4> block_counts;
   llvm::SmallVector<int64_t, 4> dim_ids;
   llvm::SmallVector<int64_t, 4> parallel_dim_block_counts;
@@ -794,6 +837,10 @@ absl::StatusOr<BlockTiles> BalanceTilesInGroup(SymbolicExpr index_in_group,
 
 absl::StatusOr<Schedule> GetSchedule(
     const TiledHloComputation& tiled_computation, int32_t num_tiles_per_pid) {
+  if (num_tiles_per_pid <= 0) {
+    return absl::InvalidArgumentError(absl::StrFormat(
+        "Expected positive num_tiles_per_pid, got %d.", num_tiles_per_pid));
+  }
   mlir::MLIRContext* ctx = tiled_computation.GetMLIRContext();
   SymbolicExpr program_id = CreateDimExpr(0, ctx);
   SymbolicExpr first_tile = program_id * num_tiles_per_pid;

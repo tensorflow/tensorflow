@@ -348,8 +348,9 @@ absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> TileAndEmitXTileModule(
   VLOG(3) << "tiling space: " << tiled_computation.tiling_space().ToString();
   tiled_computation.Simplify();
   tiled_computation.SortInstructionsPostOrder();
-  if (Decision constraints =
-          VerifyTritonConstraints(tiled_computation, device_info);
+  if (Decision constraints = VerifyTritonConstraints(
+          tiled_computation, device_info,
+          block_level_parameters.effective_num_tiles_per_pid());
       !constraints) {
     return absl::InvalidArgumentError(absl::StrCat(
         "Triton constraints violated during codegen: ", constraints.Explain()));

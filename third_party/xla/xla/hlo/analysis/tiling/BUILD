@@ -359,6 +359,7 @@ xla_cc_test(
         ":tiled_hlo",
         "//xla/hlo/analysis:indexing_test_utils",
         "//xla/hlo/analysis:symbolic_map",
+        "//xla/hlo/analysis/indexing:symbolic_map",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/parser:hlo_parser",
         "//xla/hlo/testlib:hlo_hardware_independent_test_base",

@@ -19,6 +19,7 @@ limitations under the License.
 #include <cstdint>
 
 #include "absl/types/span.h"
+#include "xla/hlo/analysis/tiling/scheduling.h"
 #include "xla/hlo/analysis/tiling/tiled_hlo.h"
 #include "xla/hlo/analysis/tiling/tiling_space.h"
 #include "xla/service/decision.h"
@@ -43,8 +44,17 @@ Decision VerifySubsetOfTritonConstraints(
     absl::Span<const int64_t> padded_tile_sizes,
     const TilingSpace& tiling_space, const se::DeviceDescription& device_info);
 
+// Verifies Triton hardware and emitter constraints on `tiled_computation`
+// using `schedule` (requiring `schedule.num_pids` to be positive and at most
+// `device_info.block_dim_limit().x`). The second overload derives `Schedule`
+// via `GetSchedule(tiled_computation, num_tiles_per_pid)`.
 Decision VerifyTritonConstraints(const TiledHloComputation& tiled_computation,
+                                 const Schedule& schedule,
                                  const se::DeviceDescription& device_info);
+
+Decision VerifyTritonConstraints(const TiledHloComputation& tiled_computation,
+                                 const se::DeviceDescription& device_info,
+                                 int32_t num_tiles_per_pid = 1);
 
 }  // namespace gpu
 }  // namespace xla

@@ -43,14 +43,14 @@ struct Schedule {
   llvm::MapVector<int64_t, SymbolicExpr> dim_id_to_pid_expr;
 
   // The number of program IDs.
-  int64_t num_pids;
+  int64_t num_pids = 0;
 
   // The number of tiles.
-  int64_t num_tiles;
+  int64_t num_tiles = 0;
 
   // How many tiles each block can handle in total. A block can handle fewer of
   // this computation's tiles, or none.
-  int64_t num_tiles_per_pid;
+  int64_t num_tiles_per_pid = 0;
 
   // First tile of this computation handled by a block, as a function of the
   // block's index counted from the phase's first block.

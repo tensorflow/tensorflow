@@ -247,6 +247,11 @@ llvm::DenseMap<SymbolicExpr, SymbolicExpr> GetTileSizeReplacementMap(
   return replacement_map;
 }
 
+TilingSpace::TilingSpace(mlir::MLIRContext* absl_nonnull mlir_context)
+    : mlir_context_(mlir_context) {
+  RegisterSymbolicExprStorage(mlir_context_);
+}
+
 std::string TilingSpace::DimensionInfo::ToString() const {
   std::stringstream ss;
   absl::string_view type_str = "sequential";
@@ -293,6 +298,11 @@ void TilingSpace::AppendRTVar(
       index_vector_slice,
   });
   hlo_to_rt_var_[std::make_pair(hlo, operand_id)].push_back(&rt_vars_.back());
+}
+
+void TilingSpace::AppendRootTile(OpTile root_tile) {
+  CHECK_EQ(&root_tile.tiling_space(), this);
+  tiled_roots_.push_back(std::move(root_tile));
 }
 
 absl::Status TilingSpace::ProcessInstruction(const HloInstruction& hlo) {
@@ -683,6 +693,10 @@ std::string TilingSpace::ToString(SymbolicExpr expr) const {
   return expr.ToString(GetVariableNames());
 }
 
+bool TilingSpace::HasDimension(const HloInstruction& hlo,
+                               int64_t dim_position) const {
+  return hlo_to_dimension_.contains(std::make_pair(&hlo, dim_position));
+}
 const TilingSpace::DimensionInfo& TilingSpace::GetDimensionInfo(
     const HloInstruction& hlo, int64_t dim_position) const {
   auto it = hlo_to_dimension_.find(std::make_pair(&hlo, dim_position));
@@ -864,9 +878,7 @@ absl::Status TilingSpace::InitializeDimensionsForSameShapeMultiOutputFusion(
 absl::StatusOr<std::unique_ptr<TilingSpace>> TilingSpace::Create(
     const HloFusionAdaptor& fusion, mlir::MLIRContext* ctx,
     const HloInstruction* absl_nullable anchor) {
-  RegisterSymbolicExprStorage(ctx);
-  auto tiling_space = std::make_unique<TilingSpace>();
-  tiling_space->mlir_context_ = ctx;
+  auto tiling_space = std::make_unique<TilingSpace>(ctx);
   auto roots = fusion.GetRoots();
   TF_RET_CHECK(!roots.empty()) << "Fusion has no roots";
 

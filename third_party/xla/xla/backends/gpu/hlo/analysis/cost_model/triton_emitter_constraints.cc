@@ -21,12 +21,14 @@ limitations under the License.
 
 #include "absl/log/check.h"
 #include "absl/log/log.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
 #include "absl/types/span.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/MathExtras.h"
+#include "xla/hlo/analysis/tiling/scheduling.h"
 #include "xla/hlo/analysis/tiling/tiled_hlo.h"
 #include "xla/hlo/analysis/tiling/tiling_space.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -82,6 +84,7 @@ llvm::SmallVector<const TiledHloInstruction*> CollectAllInstructions(
 }  // namespace
 
 Decision VerifyTritonConstraints(const TiledHloComputation& tiled_computation,
+                                 const Schedule& schedule,
                                  const se::DeviceDescription& device_info) {
   llvm::SmallVector<const TiledHloInstruction*> all_instructions =
       CollectAllInstructions(tiled_computation);
@@ -235,25 +238,35 @@ Decision VerifyTritonConstraints(const TiledHloComputation& tiled_computation,
             d, "."));
       }
     }
+  }
 
-    // Check that the number of blocks fits on the device grid X.
-    // TODO(b/418965008): persistent kernels will make this check obsolete.
-    uint64_t num_blocks = 1;
-    uint64_t limit = device_info.block_dim_limit().x;
-    for (size_t i = 0; i < root_tile_sizes.size(); ++i) {
-      uint64_t tile_size = static_cast<uint64_t>(root_tile_sizes[i]);
-      uint64_t dim_size = static_cast<uint64_t>(dim_sizes[i]);
-      uint64_t blocks_in_dim = CeilOfRatio(dim_size, tile_size);
-      if (blocks_in_dim > limit || (num_blocks > limit / blocks_in_dim)) {
-        return Decision::Forbid(
-            absl::StrCat("Number of blocks ", num_blocks, "*", blocks_in_dim,
-                         " exceeds the device grid X limit of ", limit, "."));
-      }
-      num_blocks *= blocks_in_dim;
-    }
+  // Check that the number of programs fits on the device grid X.
+  // Note: BuildLaunchDimensions in fusion.cc launches num_pids * num_ctas
+  // blocks; this check bounds num_pids only.
+  // TODO(b/418965008): persistent kernels will make this check obsolete.
+  if (schedule.num_pids <= 0) {
+    return Decision::Forbid(absl::StrCat("Number of blocks ", schedule.num_pids,
+                                         " must be positive."));
+  }
+  const uint64_t limit = device_info.block_dim_limit().x;
+  if (static_cast<uint64_t>(schedule.num_pids) > limit) {
+    return Decision::Forbid(absl::StrCat("Number of blocks ", schedule.num_pids,
+                                         " exceeds the device grid X limit of ",
+                                         limit, "."));
   }
 
   return Decision::Allow();
+}
+
+Decision VerifyTritonConstraints(const TiledHloComputation& tiled_computation,
+                                 const se::DeviceDescription& device_info,
+                                 int32_t num_tiles_per_pid) {
+  absl::StatusOr<Schedule> schedule =
+      GetSchedule(tiled_computation, num_tiles_per_pid);
+  if (!schedule.ok()) {
+    return Decision(schedule.status());
+  }
+  return VerifyTritonConstraints(tiled_computation, *schedule, device_info);
 }
 
 Decision VerifySubsetOfTritonConstraints(
@@ -291,10 +304,10 @@ Decision VerifySubsetOfTritonConstraints(
       continue;
     }
 
-    // Evaluate root tensor-size and launch-grid constraints per tiled root
-    // (supporting multi-output fusion).
-    // We assume that parallel dimensions for each root are contiguous in
-    // `tiling_space.dimensions()`.
+    // Group parallel dimensions by their owning instruction (assumed contiguous
+    // per owner in `tiling_space.dimensions()`) to check per-owner tensor-size
+    // and launch-grid bounds; derived root tiles are checked later by
+    // `VerifyTritonConstraints`.
     if (dim.hlo != current_root) {
       current_root = dim.hlo;
       root_product = 1;

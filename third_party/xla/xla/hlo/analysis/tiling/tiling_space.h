@@ -65,6 +65,9 @@ inline constexpr int64_t kMaxRowLocalScanDimSize = 128;
 class TilingSpace {
  public:
   TilingSpace() = default;
+  // Constructs a tiling space bound to `mlir_context` (which must outlive this
+  // space) and registers symbolic expression storage on it.
+  explicit TilingSpace(mlir::MLIRContext* absl_nonnull mlir_context);
 
   // Disable copy constructor and assignment to prevent dangling pointers
   // inside hlo_to_dimension_.
@@ -210,6 +213,9 @@ class TilingSpace {
     sink.Append(space.ToString());
   }
 
+  // Returns true if (`hlo`, `dim_position`) has an entry in the tiling space.
+  bool HasDimension(const HloInstruction& hlo, int64_t dim_position) const;
+
   // Returns the dimension info for the given `hlo` and `dim_position`.
   // `dim_position` is the index into the ordered list of dimensions of the HLO
   // instruction `hlo` that defines the dimension. The dimension info must
@@ -298,6 +304,10 @@ class TilingSpace {
                    const HloInstruction* rt_var, int64_t upper_bound,
                    std::optional<RTVarInfo::IndexVectorSlice>
                        index_vector_slice = std::nullopt);
+
+  // Appends a root tile to this tiling space.
+  // REQUIRES: `&root_tile.tiling_space() == this`.
+  void AppendRootTile(OpTile root_tile);
 
   bool IsSymbolic() const { return is_symbolic_; }
 

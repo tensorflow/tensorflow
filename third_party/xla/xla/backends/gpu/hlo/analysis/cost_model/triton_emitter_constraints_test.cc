@@ -15,8 +15,10 @@ limitations under the License.
 
 #include "xla/backends/gpu/hlo/analysis/cost_model/triton_emitter_constraints.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <utility>
 
 #include <gmock/gmock.h>
@@ -25,9 +27,13 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/status_matchers.h"
+#include "absl/strings/substitute.h"
 #include "absl/types/span.h"
 #include "mlir/IR/MLIRContext.h"
+#include "xla/hlo/analysis/indexing/symbolic_map.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
+#include "xla/hlo/analysis/tiling/scheduling.h"
+#include "xla/hlo/analysis/tiling/tile.h"
 #include "xla/hlo/analysis/tiling/tiled_hlo.h"
 #include "xla/hlo/analysis/tiling/tiling_space.h"
 #include "xla/hlo/ir/hlo_computation.h"
@@ -55,20 +61,39 @@ class VerifyTritonConstraintsTest : public HloHardwareIndependentTestBase {
  protected:
   VerifyTritonConstraintsTest() = default;
 
-  Status CheckTiling(HloModule* module, absl::Span<const int64_t> tile_sizes) {
+  Status CheckTiling(HloModule* module, absl::Span<const int64_t> tile_sizes,
+                     int32_t num_tiles_per_pid = 1) {
     HloInstruction* root = module->entry_computation()->root_instruction();
     std::unique_ptr<HloFusionAdaptor> fusion_adaptor =
         HloFusionAdaptor::ForInstruction(root);
     ABSL_ASSIGN_OR_RETURN(std::unique_ptr<TilingSpace> tiling_space,
                      TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+    return CheckTiling(*fusion_adaptor, std::move(tiling_space), tile_sizes,
+                       num_tiles_per_pid);
+  }
+
+  Status CheckTiling(const HloFusionAdaptor& fusion,
+                     std::unique_ptr<TilingSpace> tiling_space,
+                     absl::Span<const int64_t> tile_sizes,
+                     int32_t num_tiles_per_pid = 1) {
+    size_t expected_root_tiles = 0;
+    for (const HloInstructionAdaptor& root : fusion.GetRoots()) {
+      expected_root_tiles +=
+          root.shape().IsTuple() ? root.shape().tuple_shapes().size() : 1;
+    }
+    if (tiling_space->tiled_roots().size() != expected_root_tiles) {
+      return absl::InternalError(
+          "Expected tiling_space->tiled_roots().size() to match the fusion "
+          "root count.");
+    }
     ABSL_RETURN_IF_ERROR(tiling_space->AssignTileSizes(tile_sizes));
     ABSL_ASSIGN_OR_RETURN(
         TiledHloComputation tiled_comp,
-        TiledHloComputation::Tile(*fusion_adaptor, std::move(tiling_space)));
+        TiledHloComputation::Tile(fusion, std::move(tiling_space)));
     tiled_comp.Simplify();
     tiled_comp.SortInstructionsPostOrder();
-    Decision decision =
-        VerifyTritonConstraints(tiled_comp, device_description_);
+    Decision decision = VerifyTritonConstraints(tiled_comp, device_description_,
+                                                num_tiles_per_pid);
     if (!decision) {
       return absl::InvalidArgumentError(decision.Explain());
     }
@@ -440,6 +465,306 @@ ENTRY entry_computation {
               StatusIs(_, HasSubstr("neither a power of 2 nor equal")));
 }
 
+TEST_F(VerifyTritonConstraintsTest,
+       VerifyTritonConstraintsUsesScheduleNumPidsAcrossGridLimit) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+HloModule m
+
+fused_computation {
+  p0 = f32[64,64] parameter(0)
+  ROOT neg = f32[64,64] negate(p0)
+}
+
+ENTRY entry_computation {
+  p0 = f32[64,64] parameter(0)
+  ROOT fusion = f32[64,64] fusion(p0), kind=kCustom,
+    calls=fused_computation,
+    backend_config={"fusion_backend_config":{"kind":"__triton"}}
+}
+)hlo"));
+
+  std::unique_ptr<HloFusionAdaptor> fusion_adaptor =
+      HloFusionAdaptor::ForInstruction(
+          module->entry_computation()->root_instruction());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
+                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  // 16 total tiles: num_pids == 16 at num_tiles_per_pid=1, 8 at 2.
+  ASSERT_OK(tiling_space->AssignTileSizes({16, 16}));
+  ASSERT_OK_AND_ASSIGN(
+      TiledHloComputation tiled_comp,
+      TiledHloComputation::Tile(*fusion_adaptor, std::move(tiling_space)));
+  tiled_comp.Simplify();
+  tiled_comp.SortInstructionsPostOrder();
+
+  device_description_.set_block_dim_limit_x(8);
+  Decision single_tile_decision = VerifyTritonConstraints(
+      tiled_comp, device_description_, /*num_tiles_per_pid=*/1);
+  EXPECT_TRUE(single_tile_decision.IsForbidden());
+  EXPECT_THAT(single_tile_decision.Explain(),
+              HasSubstr("exceeds the device grid X limit"));
+
+  Decision allowed_decision = VerifyTritonConstraints(
+      tiled_comp, device_description_, /*num_tiles_per_pid=*/2);
+  EXPECT_TRUE(allowed_decision.IsAllowed()) << allowed_decision.Explain();
+
+  device_description_.set_block_dim_limit_x(7);
+  Decision over_limit_decision = VerifyTritonConstraints(
+      tiled_comp, device_description_, /*num_tiles_per_pid=*/2);
+  EXPECT_TRUE(over_limit_decision.IsForbidden());
+  EXPECT_THAT(over_limit_decision.Explain(),
+              HasSubstr("exceeds the device grid X limit"));
+
+  Decision zero_tiles_per_pid_decision = VerifyTritonConstraints(
+      tiled_comp, device_description_, /*num_tiles_per_pid=*/0);
+  EXPECT_TRUE(zero_tiles_per_pid_decision.IsForbidden());
+  EXPECT_THAT(zero_tiles_per_pid_decision.Explain(),
+              HasSubstr("num_tiles_per_pid"));
+
+  Decision zero_pids_schedule_decision =
+      VerifyTritonConstraints(tiled_comp, Schedule{}, device_description_);
+  EXPECT_TRUE(zero_pids_schedule_decision.IsForbidden());
+  EXPECT_THAT(zero_pids_schedule_decision.Explain(),
+              HasSubstr("must be positive"));
+}
+
+TEST_F(VerifyTritonConstraintsTest,
+       VerifyTritonConstraintsScanExcludesSequentialIterationsFromGridLimit) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+HloModule m
+
+add {
+  p0 = f32[16] parameter(0)
+  p1 = f32[16] parameter(1)
+  a = f32[16] add(p0, p1)
+  ROOT t = (f32[16], f32[16]) tuple(a, a)
+}
+
+fused_computation {
+  p0 = f32[16,64] parameter(0)
+  init = f32[16] parameter(1)
+  scan = (f32[16,64], f32[16]) scan(p0, init), dimensions={1},
+    num_carries=1, is_associative=true, to_apply=add
+  ROOT gte = f32[16,64] get-tuple-element(scan), index=0
+}
+
+ENTRY entry_computation {
+  p0 = f32[16,64] parameter(0)
+  init = f32[16] parameter(1)
+  ROOT fusion = f32[16,64] fusion(p0, init), kind=kCustom,
+    calls=fused_computation,
+    backend_config={"fusion_backend_config":{"kind":"__triton"}}
+}
+)hlo"));
+
+  // Parallel dim 0 (size 16, tile 4) gives num_pids = 4; sequential scan dim 1
+  // (size 64, tile 16) runs 4 loop iterations per program (4 * 4 = 16).
+  device_description_.set_block_dim_limit_x(4);
+  EXPECT_OK(CheckTiling(module.get(), {4, 16}));
+
+  device_description_.set_block_dim_limit_x(3);
+  EXPECT_THAT(CheckTiling(module.get(), {4, 16}),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("exceeds the device grid X limit")));
+}
+
+TEST_F(VerifyTritonConstraintsTest,
+       VerifyTritonConstraintsDotAnchorWithEpilogue) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+HloModule m
+
+fused_computation {
+  lhs = f32[64,512] parameter(0)
+  rhs = f32[512,64] parameter(1)
+  dot = f32[64,64] dot(lhs, rhs),
+    lhs_contracting_dims={1}, rhs_contracting_dims={0}
+  ROOT slice = f32[32,64] slice(dot), slice={[0:32], [0:64]}
+}
+
+ENTRY entry_computation {
+  lhs = f32[64,512] parameter(0)
+  rhs = f32[512,64] parameter(1)
+  ROOT fusion = f32[32,64] fusion(lhs, rhs), kind=kCustom,
+    calls=fused_computation,
+    backend_config={"fusion_backend_config":{"kind":"__triton"}}
+}
+)hlo"));
+
+  HloInstruction* fusion = module->entry_computation()->root_instruction();
+  const HloInstruction* slice = fusion->fused_expression_root();
+  const HloInstruction* dot = slice->operand(0);
+  std::unique_ptr<HloFusionAdaptor> fusion_adaptor =
+      HloFusionAdaptor::ForInstruction(fusion);
+
+  auto make_space = [&]() {
+    auto space = std::make_unique<TilingSpace>(&mlir_context_);
+    space->AppendDimension(dot, /*dim_position=*/0, /*dim_size=*/64,
+                           TilingSpace::DimensionSemantics::kParallel);
+    space->AppendDimension(dot, /*dim_position=*/1, /*dim_size=*/64,
+                           TilingSpace::DimensionSemantics::kParallel);
+    space->AppendDimension(dot, /*dim_position=*/2, /*dim_size=*/512,
+                           TilingSpace::DimensionSemantics::kSequential);
+    const int64_t num_dims = space->num_dimensions();
+    space->AppendRootTile(OpTile(
+        *space,
+        {GetDefaultDimTile(TiledDimId(0),
+                           CreateSymbolExpr(0, num_dims, &mlir_context_), 32),
+         GetDefaultDimTile(TiledDimId(1),
+                           CreateSymbolExpr(1, num_dims, &mlir_context_),
+                           64)}));
+    return space;
+  };
+
+  // dot[64,64] with [16,16] tiles needs 16 programs even though slice[32,64]
+  // has only 8 tiles.
+  device_description_.set_block_dim_limit_x(12);
+  EXPECT_THAT(CheckTiling(*fusion_adaptor, make_space(), {16, 16, 64}),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("exceeds the device grid X limit")));
+
+  device_description_.set_block_dim_limit_x(16);
+  EXPECT_OK(CheckTiling(*fusion_adaptor, make_space(), {16, 16, 64}));
+
+  // Non-power-of-2 derived root tile [24, 16] (12 programs <= 16).
+  EXPECT_THAT(CheckTiling(*fusion_adaptor, make_space(), {24, 16, 64}),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("neither a power of 2 nor equal")));
+
+  // Contracting tile 512 exceeds kMaxMMADimSize (256).
+  EXPECT_THAT(CheckTiling(*fusion_adaptor, make_space(), {16, 16, 512}),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("exceeds the maximum MMA dimension size")));
+}
+
+TEST_F(VerifyTritonConstraintsTest,
+       VerifyTritonConstraintsHeterogeneousMultiOutputRootsOrderIndependent) {
+  for (bool reverse_roots : {false, true}) {
+    SCOPED_TRACE(reverse_roots ? "reversed roots" : "forward roots");
+    std::string hlo = absl::Substitute(
+        R"hlo(
+HloModule m
+
+add {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT add = f32[] add(lhs, rhs)
+}
+
+fused_computation {
+  p0 = f32[64,32] parameter(0)
+  abs = f32[64,32] abs(p0)
+  zero = f32[] constant(0)
+  row_sum = f32[64] reduce(abs, zero), dimensions={1}, to_apply=add
+  col_sum = f32[32] reduce(abs, zero), dimensions={0}, to_apply=add
+  ROOT tuple = $0 tuple($1)
+}
+
+ENTRY entry_computation {
+  p0 = f32[64,32] parameter(0)
+  ROOT fusion = $0 fusion(p0), kind=kCustom,
+    calls=fused_computation,
+    backend_config={"fusion_backend_config":{"kind":"__triton"}}
+}
+)hlo",
+        reverse_roots ? "(f32[32], f32[64])" : "(f32[64], f32[32])",
+        reverse_roots ? "col_sum, row_sum" : "row_sum, col_sum");
+
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                         ParseAndReturnVerifiedModule(hlo));
+    HloInstruction* fusion = module->entry_computation()->root_instruction();
+    const HloInstruction* tuple = fusion->fused_expression_root();
+    const HloInstruction* row_sum =
+        reverse_roots ? tuple->operand(1) : tuple->operand(0);
+    const HloInstruction* col_sum =
+        reverse_roots ? tuple->operand(0) : tuple->operand(1);
+    const HloInstruction* abs_inst = row_sum->operand(0);
+    std::unique_ptr<HloFusionAdaptor> fusion_adaptor =
+        HloFusionAdaptor::ForInstruction(fusion);
+
+    auto make_space = [&]() {
+      auto space = std::make_unique<TilingSpace>(&mlir_context_);
+      space->AppendDimension(abs_inst, /*dim_position=*/0, /*dim_size=*/64,
+                             TilingSpace::DimensionSemantics::kParallel);
+      space->AppendDimension(abs_inst, /*dim_position=*/1, /*dim_size=*/32,
+                             TilingSpace::DimensionSemantics::kParallel);
+      space->AppendDimension(row_sum, /*dim_position=*/1, /*dim_size=*/32,
+                             TilingSpace::DimensionSemantics::kSequential);
+      space->AppendDimension(col_sum, /*dim_position=*/1, /*dim_size=*/64,
+                             TilingSpace::DimensionSemantics::kSequential);
+      const int64_t num_dims = space->num_dimensions();
+      OpTile row_tile(*space,
+                      {GetDefaultDimTile(
+                          TiledDimId(0),
+                          CreateSymbolExpr(0, num_dims, &mlir_context_), 64)});
+      OpTile col_tile(*space,
+                      {GetDefaultDimTile(
+                          TiledDimId(1),
+                          CreateSymbolExpr(1, num_dims, &mlir_context_), 32)});
+      if (reverse_roots) {
+        space->AppendRootTile(std::move(col_tile));
+        space->AppendRootTile(std::move(row_tile));
+      } else {
+        space->AppendRootTile(std::move(row_tile));
+        space->AppendRootTile(std::move(col_tile));
+      }
+      return space;
+    };
+
+    // abs[64,32] with [16,16] tiles needs 8 programs, while row_sum has 4 tiles
+    // and col_sum has 2 tiles.
+    device_description_.set_block_dim_limit_x(6);
+    EXPECT_THAT(CheckTiling(*fusion_adaptor, make_space(), {16, 16, 32, 64}),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("exceeds the device grid X limit")));
+
+    device_description_.set_block_dim_limit_x(8);
+    EXPECT_OK(CheckTiling(*fusion_adaptor, make_space(), {16, 16, 32, 64}));
+
+    // Non-power-of-2 derived tile [24] on col_sum (8 programs <= 8).
+    EXPECT_THAT(CheckTiling(*fusion_adaptor, make_space(), {16, 24, 32, 64}),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("neither a power of 2 nor equal")));
+  }
+}
+
+TEST_F(VerifyTritonConstraintsTest,
+       VerifyTritonConstraintsVariadicCollectiveUsesZippedSchedule) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+HloModule m
+
+fused_computation {
+  p0 = f32[1,40] parameter(0)
+  p1 = f32[1,16] parameter(1)
+  ag = (f32[3,40], f32[3,16]) all-gather(p0, p1),
+    replica_groups={{0,1,2}}, dimensions={0}
+  gte0 = f32[3,40] get-tuple-element(ag), index=0
+  gte1 = f32[3,16] get-tuple-element(ag), index=1
+  ROOT tuple = (f32[3,40], f32[3,16]) tuple(gte0, gte1)
+}
+
+ENTRY entry_computation {
+  p0 = f32[1,40] parameter(0)
+  p1 = f32[1,16] parameter(1)
+  ROOT fusion = (f32[3,40], f32[3,16]) fusion(p0, p1), kind=kCustom,
+    calls=fused_computation,
+    backend_config={"fusion_backend_config":{"kind":"__triton"}}
+}
+)hlo"));
+
+  // 3 peers * max(5, 2) = 15 zipped tiles; with num_tiles_per_pid = 2,
+  // num_pids = CeilOfRatio(15, 2) = 8.
+  device_description_.set_block_dim_limit_x(8);
+  EXPECT_OK(CheckTiling(module.get(), {1, 8, 1, 8}, /*num_tiles_per_pid=*/2));
+
+  device_description_.set_block_dim_limit_x(7);
+  EXPECT_THAT(CheckTiling(module.get(), {1, 8, 1, 8}, /*num_tiles_per_pid=*/2),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("exceeds the device grid X limit")));
+}
+
 class VerifySubsetOfTritonConstraintsTest
     : public HloHardwareIndependentTestBase {
  protected:
@@ -574,6 +899,62 @@ TEST_F(VerifySubsetOfTritonConstraintsTest, HandlesReplicaDimensions) {
 
   Decision elements_limit_decision = VerifySubsetOfTritonConstraints(
       {2048, 2048, 128}, *space, device_description_);
+  EXPECT_TRUE(elements_limit_decision.IsForbidden());
+  EXPECT_THAT(elements_limit_decision.Explain(),
+              HasSubstr("Padded tile size product exceeds the maximum number "
+                        "of elements of a Triton tensor"));
+}
+
+TEST_F(VerifySubsetOfTritonConstraintsTest,
+       VerifySubsetOfTritonConstraintsNonAnchorDotOwner) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+HloModule m
+
+fused_computation {
+  lhs = f32[32,256,512] parameter(0)
+  rhs = f32[32,512,256] parameter(1)
+  dot = f32[32,256,256] dot(lhs, rhs),
+    lhs_batch_dims={0}, lhs_contracting_dims={2},
+    rhs_batch_dims={0}, rhs_contracting_dims={1}
+  ROOT slice = f32[16,256,256] slice(dot), slice={[0:16], [0:256], [0:256]}
+}
+
+ENTRY entry_computation {
+  lhs = f32[32,256,512] parameter(0)
+  rhs = f32[32,512,256] parameter(1)
+  ROOT fusion = f32[16,256,256] fusion(lhs, rhs), kind=kCustom,
+    calls=fused_computation,
+    backend_config={"fusion_backend_config":{"kind":"__triton"}}
+}
+)hlo"));
+
+  const HloInstruction* slice =
+      module->entry_computation()->root_instruction()->fused_expression_root();
+  const HloInstruction* dot = slice->operand(0);
+
+  auto space = std::make_unique<TilingSpace>(&mlir_context_);
+  space->AppendDimension(dot, /*dim_position=*/0, /*dim_size=*/32,
+                         TilingSpace::DimensionSemantics::kParallel);
+  space->AppendDimension(dot, /*dim_position=*/1, /*dim_size=*/256,
+                         TilingSpace::DimensionSemantics::kParallel);
+  space->AppendDimension(dot, /*dim_position=*/2, /*dim_size=*/256,
+                         TilingSpace::DimensionSemantics::kParallel);
+  space->AppendDimension(dot, /*dim_position=*/3, /*dim_size=*/512,
+                         TilingSpace::DimensionSemantics::kSequential);
+
+  Decision valid_decision = VerifySubsetOfTritonConstraints(
+      {1, 64, 64, 128}, *space, device_description_);
+  EXPECT_TRUE(valid_decision.IsAllowed()) << valid_decision.Explain();
+
+  Decision mma_limit_decision = VerifySubsetOfTritonConstraints(
+      {1, 64, 64, 512}, *space, device_description_);
+  EXPECT_TRUE(mma_limit_decision.IsForbidden());
+  EXPECT_THAT(mma_limit_decision.Explain(),
+              HasSubstr("exceeds the maximum MMA dimension size"));
+
+  Decision elements_limit_decision = VerifySubsetOfTritonConstraints(
+      {32, 256, 256, 64}, *space, device_description_);
   EXPECT_TRUE(elements_limit_decision.IsForbidden());
   EXPECT_THAT(elements_limit_decision.Explain(),
               HasSubstr("Padded tile size product exceeds the maximum number "

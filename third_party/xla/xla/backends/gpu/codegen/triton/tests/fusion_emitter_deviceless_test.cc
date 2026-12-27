@@ -934,17 +934,26 @@ ENTRY entry_computation {
           gpu_backend_config.fusion_backend_config()
               .block_level_fusion_config());
 
-  const se::DeviceDescription dev_info =
-      TestGpuDeviceInfo::RTXA6000DeviceInfo();
+  se::DeviceDescription dev_info = TestGpuDeviceInfo::RTXA6000DeviceInfo();
+  // Tile size 3 pads to 4: ceil(100 / 4) = 25 tiles, ceil(25 / 3) = 9 PIDs.
+  // Verify that the device grid X limit is checked against the scheduled PID
+  // count (9), not the ungrouped tile count (25).
+  dev_info.set_block_dim_limit_x(9);
   mlir::MLIRContext mlir_context;
   RegisterSymbolicExprStorage(&mlir_context);
 
-  // Tile size 3 pads to 4: ceil(100 / 4) = 25 tiles, ceil(25 / 3) = 9 PIDs.
   int64_t num_pids = 0;
   ASSERT_OK(CreateTritonModule("test_fn", *fusion, dev_info,
                                block_level_parameters, mlir_context, &num_pids)
                 .status());
   EXPECT_EQ(num_pids, 9);
+
+  dev_info.set_block_dim_limit_x(8);
+  EXPECT_THAT(
+      CreateTritonModule("test_fn", *fusion, dev_info, block_level_parameters,
+                         mlir_context, &num_pids),
+      absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                             HasSubstr("exceeds the device grid X limit")));
 }
 
 class TilingConfigParityTest : public TritonEmitterDevicelessTest {
