@@ -2936,10 +2936,9 @@ def _convert_batch_mat_mul(pfor_input: _PforInput):
   adj_x = pfor_input.get_attr("adj_x")
   adj_y = pfor_input.get_attr("adj_y")
 
-  x = _flatten_first_two_dims(x)
-  y = _flatten_first_two_dims(y)
-  output = math_ops.matmul(x, y, adjoint_a=adj_x, adjoint_b=adj_y)
-  output = _unflatten_first_dim(output, pfor_input.pfor.loop_len_vector)
+  # The loop dimension is already a batch dimension. Flattening it with the
+  # next dimension would merge rows from separate rank-2 inputs.
+  output = gen_math_ops.batch_mat_mul(x, y, adj_x=adj_x, adj_y=adj_y)
   return wrap(output, True)
 
 
