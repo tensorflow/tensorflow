@@ -275,6 +275,17 @@ class StridedSliceTest(xla_test.XLATestCase):
         self.assertAllEqual([0, 1, 2, 3, 4], result1)
         self.assertAllEqual([], result2)
 
+  def testTensorStridedSliceUpdateEmptySlice(self):
+    for dtype in self.numeric_types:
+      with self.session() as sess:
+        i = array_ops.placeholder(dtype, shape=[3])
+        v = array_ops.placeholder(dtype, shape=[0])
+        with self.test_scope():
+          o = array_ops.tensor_strided_slice_update(i, [1], [1], [1], v)
+        result = sess.run(o, feed_dict={i: [0, 1, 2], v: []})
+
+        self.assertAllEqual([0, 1, 2], result)
+
   def test1DNegativeStride(self):
     for dtype in self.numeric_types:
       with self.session():

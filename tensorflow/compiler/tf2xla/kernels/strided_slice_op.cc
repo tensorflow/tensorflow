@@ -724,6 +724,9 @@ class StridedSliceAssignOp : public XlaOpKernel {
       // DynamicUpdateSlice does not allow 0-element updates. We should probably
       // check that rhs_shape can be broadcast to final_shape, but that is
       // probably better handled when implementing broadcasting more generally.
+      if (ctx->input_type(0) != DT_RESOURCE) {
+        ctx->SetOutput(0, lhs);
+      }
       return;
     }
 
