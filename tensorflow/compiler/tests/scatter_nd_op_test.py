@@ -212,6 +212,17 @@ class ScatterNdTensorTest(xla_test.XLATestCase):
         self._runScatter(array_ops.tensor_scatter_sub),
         np.array([1, -10, 1, -9, -8, 1, 1, -11], dtype=np.float32))
 
+  def testSubBool(self):
+    with self.session() as sess, self.test_scope():
+      indices = array_ops.placeholder(np.int32, shape=[1, 1])
+      updates = array_ops.placeholder(np.bool_, shape=[1])
+      t = array_ops.ones([8], dtype=np.bool_)
+      out = array_ops.tensor_scatter_sub(t, indices, updates)
+      with self.assertRaisesWithPredicateMatch(
+          errors.InvalidArgumentError, "arithmetic type"
+      ):
+        sess.run(out, feed_dict={indices: [[4]], updates: [True]})
+
   def testUpdate(self):
     self.assertAllEqual(
         self._runScatter(array_ops.tensor_scatter_update),

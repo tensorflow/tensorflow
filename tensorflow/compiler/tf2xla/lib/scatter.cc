@@ -187,7 +187,7 @@ absl::StatusOr<xla::XlaOp> XlaScatter(
     if (combiner) {
       combiner(p0, p1, &cb);
     }
-    combiner_computation = cb.Build().value();
+    TF_ASSIGN_OR_RETURN(combiner_computation, cb.Build());
   }
 
   VLOG(3) << "Scatter op:";
