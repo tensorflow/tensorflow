@@ -171,21 +171,24 @@ class ReverseOp : public OpKernel {
                       "Invalid input first dimension. Found 0."));
     }
     const Tensor& dims = context->input(1);
+    const int input_dims = input.dims();
+
+    // Validate 'dims' before the scalar fast path to match shape inference
+    // and XLA.
+    OP_REQUIRES(context, TensorShapeUtils::IsVector(dims.shape()),
+                absl::InvalidArgumentError(absl::StrCat(
+                    "'dims' must be 1-dimension, not ", dims.dims())));
+
+    OP_REQUIRES(
+        context, input_dims == dims.dim_size(0),
+        absl::InvalidArgumentError(absl::StrCat(
+            "'dims' must have the same number of values as 'input' has "
+            "dimensions. 'input' has ",
+            input_dims, "'dims' has ", dims.dim_size(0), " values")));
 
     if (TensorShapeUtils::IsScalar(input.shape())) {
       context->set_output(0, input);
     } else {
-      const int input_dims = input.dims();
-      OP_REQUIRES(context, TensorShapeUtils::IsVector(dims.shape()),
-                  absl::InvalidArgumentError(absl::StrCat(
-                      "'dims' must be 1-dimension, not ", dims.dims())));
-
-      OP_REQUIRES(
-          context, input_dims == dims.dim_size(0),
-          absl::InvalidArgumentError(absl::StrCat(
-              "'dims' must have the same number of values as 'input' has "
-              "dimensions. 'input' has ",
-              input_dims, "'dims' has ", dims.dim_size(0), " values")));
       OP_REQUIRES(context, input_dims <= 8,
                   absl::UnimplementedError(
                       "reverse is not implemented for tensors of rank > 8."));

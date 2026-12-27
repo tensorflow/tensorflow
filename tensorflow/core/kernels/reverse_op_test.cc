@@ -16,6 +16,8 @@ limitations under the License.
 #include <functional>
 #include <memory>
 
+#include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
 #include "tensorflow/core/common_runtime/device.h"
 #include "tensorflow/core/common_runtime/device_factory.h"
 #include "tensorflow/core/common_runtime/kernel_benchmark_testlib.h"
@@ -53,7 +55,7 @@ class ReverseOpTest : public OpsTestBase {
   void Reverse_0() {
     MakeOp(DataTypeToEnum<T>::value);
     AddInputFromArray<T>(TensorShape({}), {3});
-    AddInputFromArray<bool>(TensorShape({}), {true});
+    AddInputFromArray<bool>(TensorShape({0}), {});
     TF_ASSERT_OK(RunOpKernel());
 
     Tensor* output = GetOutput(0);
@@ -134,6 +136,39 @@ TEST_F(ReverseOpTest, Reverse_0_double) { Reverse_0<double>(); }
 TEST_F(ReverseOpTest, Reverse_0_complex64) { Reverse_0<complex64>(); }
 
 TEST_F(ReverseOpTest, Reverse_0_complex128) { Reverse_0<complex128>(); }
+
+TEST_F(ReverseOpTest, Reverse_0_InvalidScalarDims) {
+  MakeOp(DT_INT32);
+  AddInputFromArray<int32_t>(TensorShape({}), {3});
+  AddInputFromArray<bool>(TensorShape({}), {true});
+  EXPECT_THAT(RunOpKernel(),
+              absl_testing::StatusIs(
+                  absl::StatusCode::kInvalidArgument,
+                  ::testing::HasSubstr("'dims' must be 1-dimension, not 0")));
+}
+
+TEST_F(ReverseOpTest, Reverse_0_InvalidRank2Dims) {
+  MakeOp(DT_INT32);
+  AddInputFromArray<int32_t>(TensorShape({}), {3});
+  AddInputFromArray<bool>(TensorShape({1, 2}), {true, false});
+  EXPECT_THAT(RunOpKernel(),
+              absl_testing::StatusIs(
+                  absl::StatusCode::kInvalidArgument,
+                  ::testing::HasSubstr("'dims' must be 1-dimension, not 2")));
+}
+
+TEST_F(ReverseOpTest, Reverse_0_InvalidDimsLength) {
+  MakeOp(DT_INT32);
+  AddInputFromArray<int32_t>(TensorShape({}), {3});
+  AddInputFromArray<bool>(TensorShape({1}), {true});
+  EXPECT_THAT(
+      RunOpKernel(),
+      absl_testing::StatusIs(
+          absl::StatusCode::kInvalidArgument,
+          ::testing::HasSubstr(
+              "'dims' must have the same number of values as 'input' has "
+              "dimensions.")));
+}
 
 TEST_F(ReverseOpTest, Reverse_234_uint8) { Reverse_234<uint8_t>(); }
 
