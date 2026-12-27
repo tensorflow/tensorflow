@@ -15,6 +15,7 @@
 """`LinearOperator` acting like a lower triangular matrix."""
 
 from tensorflow.python.framework import ops
+from tensorflow.python.framework import tensor_shape
 from tensorflow.python.ops import array_ops
 from tensorflow.python.ops import math_ops
 from tensorflow.python.ops.linalg import linalg_impl as linalg
@@ -175,6 +176,16 @@ class LinearOperatorLowerTriangular(linear_operator.LinearOperator):
       raise ValueError(
           "Argument tril must have at least 2 dimensions.  Found: %s"
           % tril)
+
+    # The operator is always square, so reject a `tril` whose last two
+    # dimensions are known and differ.
+    if tril.shape.ndims is not None:
+      num_rows = tensor_shape.dimension_value(tril.shape[-2])
+      num_cols = tensor_shape.dimension_value(tril.shape[-1])
+      if num_rows is not None and num_cols is not None and num_rows != num_cols:
+        raise ValueError(
+            "Argument tril must be square in its last two dimensions.  "
+            f"Found shape: {tril.shape}")
 
   def _get_tril(self):
     """Gets the `tril` kwarg, with upper part zero-d out."""

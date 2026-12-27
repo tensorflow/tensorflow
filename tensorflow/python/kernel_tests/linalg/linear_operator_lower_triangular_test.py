@@ -15,6 +15,8 @@
 
 from absl.testing import parameterized
 from tensorflow.python.framework import config
+from tensorflow.python.framework import dtypes
+from tensorflow.python.framework import ops
 from tensorflow.python.framework import test_util
 from tensorflow.python.ops import array_ops
 from tensorflow.python.ops import math_ops
@@ -86,6 +88,17 @@ class LinearOperatorLowerTriangularTest(
   def test_tril_must_have_at_least_two_dims_or_raises(self):
     with self.assertRaisesRegex(ValueError, "at least 2 dimensions"):
       linalg.LinearOperatorLowerTriangular([1.])
+
+  def test_non_square_tril_raises(self):
+    for shape in ([2, 3], [4, 3, 2]):
+      with self.assertRaisesRegex(ValueError, "must be square"):
+        linalg_lib.LinearOperatorLowerTriangular(array_ops.ones(shape))
+
+  def test_tril_with_unknown_dims_is_accepted(self):
+    with ops.Graph().as_default():
+      for shape in ([None, 3], [3, None], None):
+        tril = array_ops.placeholder(dtypes.float32, shape=shape)
+        linalg_lib.LinearOperatorLowerTriangular(tril)
 
   def test_tape_safe(self):
     tril = variables_module.Variable([[1., 0.], [0., 1.]])
