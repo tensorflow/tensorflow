@@ -74,6 +74,16 @@ CodegenDecision IsTritonSupportedComputation(
     const HloComputation& computation,
     const se::GpuComputeCapability& gpu_compute_capability);
 
+// Same as `IsTritonSupportedComputation`, except it uses
+// `IsTritonSupportedInstructionForFusion` instead of
+// `IsTritonSupportedInstruction` to check instructions directly in
+// `computation` (nested `to_apply()` computations of ops such as `reduce`,
+// `scan`, `all-reduce`, and `reduce-scatter` still use the non-fusion check).
+// TODO(b/593322743): Remove alongside `IsTritonSupportedInstructionForFusion`.
+CodegenDecision IsTritonSupportedFusionComputation(
+    const HloComputation& computation,
+    const se::GpuComputeCapability& gpu_compute_capability);
+
 // Returns `true` if the parameter computation is a Triton fused computation,
 // i.e. the calling fusion instruction has `FusionKind::kCustom` and
 // `backend_config<gpu::GpuBackendConfig>()` with `kind` set to

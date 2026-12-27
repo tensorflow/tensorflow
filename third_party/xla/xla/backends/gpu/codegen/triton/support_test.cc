@@ -293,8 +293,69 @@ TEST_F(SupportTest, IsTritonSupportedComputationSkipsRootTuple) {
     ROOT res = (f32[10], f32[10]) tuple(abs, negate)
   })";
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
-  EXPECT_TRUE(IsTritonSupportedComputation(
-      *module->entry_computation(), se::CudaComputeCapability::Hopper()));
+  const se::GpuComputeCapability cc = se::CudaComputeCapability::Hopper();
+  const CodegenDecision decision =
+      IsTritonSupportedComputation(*module->entry_computation(), cc);
+  EXPECT_TRUE(decision) << decision.Explain();
+  const CodegenDecision fusion_decision =
+      IsTritonSupportedFusionComputation(*module->entry_computation(), cc);
+  EXPECT_TRUE(fusion_decision) << fusion_decision.Explain();
+}
+
+TEST_F(SupportTest, IsTritonSupportedComputationDisallowsNestedRootTuple) {
+  constexpr absl::string_view kHlo = R"hlo(
+  HloModule m
+  add {
+    acc_0 = f32[] parameter(0)
+    acc_1 = f32[] parameter(1)
+    v_0 = f32[] parameter(2)
+    v_1 = f32[] parameter(3)
+    sum_0 = f32[] add(acc_0, v_0)
+    sum_1 = f32[] add(acc_1, v_1)
+    ROOT res = (f32[], f32[]) tuple(sum_0, sum_1)
+  }
+  ENTRY main {
+    p0 = f32[8,16] parameter(0)
+    p1 = f32[8,16] parameter(1)
+    zero = f32[] constant(0)
+    reduce = (f32[8], f32[8]) reduce(p0, p1, zero, zero),
+      dimensions={1}, to_apply=add
+    ROOT res = ((f32[8], f32[8]), f32[8,16]) tuple(reduce, p0)
+  })hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  const se::GpuComputeCapability cc = se::CudaComputeCapability::Hopper();
+  const CodegenDecision decision =
+      IsTritonSupportedComputation(*module->entry_computation(), cc);
+  EXPECT_FALSE(decision);
+  EXPECT_THAT(decision.Explain(),
+              HasSubstr("Nested tuple or token shape is not supported."));
+  const CodegenDecision fusion_decision =
+      IsTritonSupportedFusionComputation(*module->entry_computation(), cc);
+  EXPECT_FALSE(fusion_decision);
+  EXPECT_THAT(fusion_decision.Explain(),
+              HasSubstr("Nested tuple or token shape is not supported."));
+}
+
+TEST_F(SupportTest, IsTritonSupportedComputationDisallowsEmptyRootTuple) {
+  constexpr absl::string_view kHlo = R"hlo(
+  HloModule m
+  ENTRY main {
+    ROOT res = () tuple()
+  })hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  const se::GpuComputeCapability cc = se::CudaComputeCapability::Hopper();
+  const CodegenDecision decision =
+      IsTritonSupportedComputation(*module->entry_computation(), cc);
+  EXPECT_FALSE(decision);
+  EXPECT_THAT(decision.Explain(),
+              HasSubstr("Empty tuple shape is not supported."));
+  const CodegenDecision fusion_decision =
+      IsTritonSupportedFusionComputation(*module->entry_computation(), cc);
+  EXPECT_FALSE(fusion_decision);
+  EXPECT_THAT(fusion_decision.Explain(),
+              HasSubstr("Empty tuple shape is not supported."));
 }
 
 // TODO(b/593322743): Remove this test along with
@@ -323,6 +384,14 @@ TEST_F(SupportTest, IsTritonSupportedInstructionForFusionDisallowsShiftOps) {
   const HloInstruction* add = FindInstruction(module.get(), "add");
   ASSERT_NE(add, nullptr);
   EXPECT_TRUE(IsTritonSupportedInstructionForFusion(*add, cc));
+  const CodegenDecision general_decision =
+      IsTritonSupportedComputation(*module->entry_computation(), cc);
+  EXPECT_TRUE(general_decision) << general_decision.Explain();
+  const CodegenDecision computation_decision =
+      IsTritonSupportedFusionComputation(*module->entry_computation(), cc);
+  EXPECT_FALSE(computation_decision);
+  EXPECT_THAT(computation_decision.Explain(),
+              HasSubstr("Shift ops are temporarily disallowed"));
 }
 
 TEST_F(SupportTest,
@@ -340,6 +409,11 @@ TEST_F(SupportTest,
   const se::GpuComputeCapability cc = se::CudaComputeCapability::Hopper();
   EXPECT_TRUE(IsTritonSupportedInstruction(*dus, cc));
   EXPECT_FALSE(IsTritonSupportedInstructionForFusion(*dus, cc));
+  const CodegenDecision computation_decision =
+      IsTritonSupportedFusionComputation(*module->entry_computation(), cc);
+  EXPECT_FALSE(computation_decision);
+  EXPECT_THAT(computation_decision.Explain(),
+              HasSubstr("DynamicUpdateSlice is temporarily disallowed"));
 }
 
 TEST_F(SupportTest, IsTritonSupportedComputationAllowsGetTupleElementOfReduce) {
@@ -364,8 +438,13 @@ TEST_F(SupportTest, IsTritonSupportedComputationAllowsGetTupleElementOfReduce) {
     ROOT index = s32[8] get-tuple-element(reduce), index=1
   })";
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
-  EXPECT_TRUE(IsTritonSupportedComputation(
-      *module->entry_computation(), se::CudaComputeCapability::Hopper()));
+  const se::GpuComputeCapability cc = se::CudaComputeCapability::Hopper();
+  const CodegenDecision decision =
+      IsTritonSupportedComputation(*module->entry_computation(), cc);
+  EXPECT_TRUE(decision) << decision.Explain();
+  const CodegenDecision fusion_decision =
+      IsTritonSupportedFusionComputation(*module->entry_computation(), cc);
+  EXPECT_TRUE(fusion_decision) << fusion_decision.Explain();
 }
 
 TEST_F(SupportTest,
@@ -379,6 +458,73 @@ TEST_F(SupportTest,
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
   EXPECT_FALSE(IsTritonSupportedComputation(
       *module->entry_computation(), se::CudaComputeCapability::Hopper()));
+  EXPECT_FALSE(IsTritonSupportedFusionComputation(
+      *module->entry_computation(), se::CudaComputeCapability::Hopper()));
+}
+
+constexpr absl::string_view kScanHloTemplate = R"hlo(
+  HloModule m
+  add {
+    lhs = f32[] parameter(0)
+    rhs = f32[] parameter(1)
+    sum = f32[] add(lhs, rhs)
+    ROOT res = (f32[], f32[]) tuple(sum, sum)
+  }
+  ENTRY main {
+    p0 = f32[16] parameter(0)
+    init = f32[] constant(0)
+    scan = (f32[16], f32[]) scan(p0, init), dimensions={0}, to_apply=add,
+      num_carries=1, is_associative=true
+    ROOT gte = $0 get-tuple-element(scan), index=$1
+  })hlo";
+
+TEST_F(SupportTest, IsTritonSupportedComputationAllowsGetTupleElement0OfScan) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(
+                           absl::Substitute(kScanHloTemplate, "f32[16]", 0)));
+  const se::GpuComputeCapability cc = se::CudaComputeCapability::Hopper();
+  const CodegenDecision decision =
+      IsTritonSupportedComputation(*module->entry_computation(), cc);
+  EXPECT_TRUE(decision) << decision.Explain();
+  const CodegenDecision fusion_decision =
+      IsTritonSupportedFusionComputation(*module->entry_computation(), cc);
+  EXPECT_TRUE(fusion_decision) << fusion_decision.Explain();
+}
+
+TEST_F(SupportTest,
+       IsTritonSupportedComputationDisallowsGetTupleElement1OfScan) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(
+                           absl::Substitute(kScanHloTemplate, "f32[]", 1)));
+  const se::GpuComputeCapability cc = se::CudaComputeCapability::Hopper();
+  EXPECT_FALSE(IsTritonSupportedComputation(*module->entry_computation(), cc));
+  EXPECT_FALSE(
+      IsTritonSupportedFusionComputation(*module->entry_computation(), cc));
+}
+
+TEST_F(SupportTest, IsTritonSupportedComputationDisallowsInteriorTuple) {
+  constexpr absl::string_view kInteriorTupleHlo = R"hlo(
+  HloModule m
+  ENTRY main {
+    p0 = f32[10] parameter(0)
+    a = f32[10] abs(p0)
+    b = f32[10] negate(a)
+    inner = (f32[10], f32[10]) tuple(a, b)
+    ROOT outer = ((f32[10], f32[10]), f32[10]) tuple(inner, a)
+  })hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kInteriorTupleHlo));
+  const se::GpuComputeCapability cc = se::CudaComputeCapability::Hopper();
+  const CodegenDecision decision =
+      IsTritonSupportedComputation(*module->entry_computation(), cc);
+  EXPECT_FALSE(decision);
+  EXPECT_THAT(decision.Explain(),
+              HasSubstr("Unsupported instruction opcode tuple"));
+  const CodegenDecision fusion_decision =
+      IsTritonSupportedFusionComputation(*module->entry_computation(), cc);
+  EXPECT_FALSE(fusion_decision);
+  EXPECT_THAT(fusion_decision.Explain(),
+              HasSubstr("Unsupported instruction opcode tuple"));
 }
 
 class SupportTestWithTypeAndOpcodeAndDeviceParam

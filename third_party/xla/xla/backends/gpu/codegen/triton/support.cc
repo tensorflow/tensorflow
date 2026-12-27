@@ -1099,6 +1099,51 @@ CodegenDecision IsTritonSupportedInstructionImpl(
                                               HloOpcodeString(instr.opcode())));
 }
 
+CodegenDecision IsTritonSupportedComputationImpl(
+    const HloComputation& computation,
+    const se::GpuComputeCapability& gpu_compute_capability,
+    CodegenDecision (*is_supported_instruction)(
+        const HloInstruction&, const se::GpuComputeCapability&)) {
+  if (!IsTritonEnabledInBuild()) {
+    return CodegenDecision::Forbid("XLA was built without Triton support.");
+  }
+  VLOG(3) << "IsTritonSupportedComputation: " << computation.ToString();
+  for (const HloInstruction* instruction : computation.instructions()) {
+    // TODO(b/452478982): This check can be removed if we support Tuple ops
+    // generally.
+    if (instruction == computation.root_instruction() &&
+        instruction->opcode() == HloOpcode::kTuple) {
+      if (instruction->shape().tuple_shapes().empty()) {
+        return CodegenDecision::Forbid("Empty tuple shape is not supported.");
+      }
+      if (absl::c_any_of(instruction->shape().tuple_shapes(),
+                         [](const Shape& shape) {
+                           return shape.IsTuple() || shape.IsToken();
+                         })) {
+        return CodegenDecision::Forbid(
+            "Nested tuple or token shape is not supported.");
+      }
+      // While Tuple is not generally supported by Triton codegen, it is
+      // supported for fusion roots.
+      continue;
+    }
+    if (instruction->opcode() == HloOpcode::kGetTupleElement &&
+        ((instruction->operand(0)->opcode() == HloOpcode::kScan &&
+          instruction->tuple_index() == 0) ||
+         instruction->operand(0)->opcode() == HloOpcode::kReduce)) {
+      // While GetTupleElement is not generally supported by Triton codegen, it
+      // is supported for scan and variadic reduce results.
+      continue;
+    }
+    if (CodegenDecision can_codegen =
+            is_supported_instruction(*instruction, gpu_compute_capability);
+        !can_codegen) {
+      return can_codegen;
+    }
+  }
+  return CodegenDecision::Allow();
+}
+
 }  // namespace
 
 namespace internal {
@@ -1191,34 +1236,16 @@ CodegenDecision IsTritonSupportedInstructionForFusion(
 CodegenDecision IsTritonSupportedComputation(
     const HloComputation& computation,
     const se::GpuComputeCapability& gpu_compute_capability) {
-  if (!IsTritonEnabledInBuild()) {
-    return CodegenDecision::Forbid("XLA was built without Triton support.");
-  }
-  VLOG(3) << "IsTritonSupportedComputation: " << computation.ToString();
-  for (const auto* instruction : computation.instructions()) {
-    // TODO(b/452478982): This check can be removed if we support Tuple ops
-    // generally.
-    if (instruction == computation.root_instruction() &&
-        instruction->opcode() == HloOpcode::kTuple) {
-      // While Tuple is not generally supported by Triton codegen, it is
-      // supported for fusion roots.
-      continue;
-    }
-    if (instruction->opcode() == HloOpcode::kGetTupleElement &&
-        ((instruction->operand(0)->opcode() == HloOpcode::kScan &&
-          instruction->tuple_index() == 0) ||
-         instruction->operand(0)->opcode() == HloOpcode::kReduce)) {
-      // While GetTupleElement is not generally supported by Triton codegen, it
-      // is supported for scan and variadic reduce results.
-      continue;
-    }
-    if (CodegenDecision can_codegen =
-            IsTritonSupportedInstruction(*instruction, gpu_compute_capability);
-        !can_codegen) {
-      return can_codegen;
-    }
-  }
-  return CodegenDecision::Allow();
+  return IsTritonSupportedComputationImpl(computation, gpu_compute_capability,
+                                          IsTritonSupportedInstruction);
+}
+
+CodegenDecision IsTritonSupportedFusionComputation(
+    const HloComputation& computation,
+    const se::GpuComputeCapability& gpu_compute_capability) {
+  return IsTritonSupportedComputationImpl(
+      computation, gpu_compute_capability,
+      IsTritonSupportedInstructionForFusion);
 }
 
 bool IsTritonFusedComputation(const HloComputation& computation) {

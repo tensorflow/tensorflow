@@ -870,32 +870,30 @@ class PriorityFusionQueue {
       return FusionDecision::Allow();
     }
 
-    auto is_supported = [&](const HloInstruction& instr) -> CodegenDecision {
+    auto is_unaligned_concat = [](const HloInstruction* instr) {
       // In PriorityFusion, concatenate operands must be aligned to a minimum
       // tile size (64) to avoid an expensive tiling search that cannot tile
       // across unaligned boundaries.
-      if (const auto* concat = DynCast<HloConcatenateInstruction>(&instr);
-          concat != nullptr &&
-          !IsConcatenateAligned(*concat, /*min_fragment_size=*/64)) {
-        return CodegenDecision::Forbid(
-            "Concatenate operand is not aligned for tiling in PriorityFusion.");
+      const auto* concat = DynCast<HloConcatenateInstruction>(instr);
+      return concat != nullptr &&
+             !IsConcatenateAligned(*concat, /*min_fragment_size=*/64);
+    };
+    constexpr absl::string_view kUnalignedConcatReason =
+        "Concatenate operand is not aligned for tiling in PriorityFusion.";
+    if (instruction.opcode() != HloOpcode::kFusion) {
+      if (is_unaligned_concat(&instruction)) {
+        return FusionDecision::Forbid(kUnalignedConcatReason);
       }
       return IsTritonSupportedInstructionForFusion(
-          instr, device_info_->gpu_compute_capability());
-    };
-
-    if (instruction.opcode() != HloOpcode::kFusion) {
-      return is_supported(instruction);
+          instruction, device_info_->gpu_compute_capability());
     }
-
-    for (const HloInstruction* instr :
-         instruction.fused_instructions_computation()->instructions()) {
-      if (CodegenDecision decision = is_supported(*instr); !decision) {
-        return decision;
-      }
+    const HloComputation& computation =
+        *instruction.fused_instructions_computation();
+    if (absl::c_any_of(computation.instructions(), is_unaligned_concat)) {
+      return FusionDecision::Forbid(kUnalignedConcatReason);
     }
-
-    return FusionDecision::Allow();
+    return IsTritonSupportedFusionComputation(
+        computation, device_info_->gpu_compute_capability());
   }
 
   [[nodiscard]] tsl::Future<TiledRunTimeDataOrError>
