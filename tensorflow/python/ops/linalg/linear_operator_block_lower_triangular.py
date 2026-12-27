@@ -252,12 +252,12 @@ class LinearOperatorBlockLowerTriangular(linear_operator.LinearOperator):
       raise ValueError(f"Argument `operators` must be a list of >=1 operators. "
                        f"Received: {operators}.")
     self._operators = operators
+    self._validate_num_operators()
     self._diagonal_operators = [row[-1] for row in operators]
 
     dtype = operators[0][0].dtype
     self._validate_dtype(dtype)
     is_non_singular = self._validate_non_singular(is_non_singular)
-    self._validate_num_operators()
     self._validate_operator_dimensions()
     is_square = self._validate_square(is_square)
     with ops.name_scope(name):
@@ -539,6 +539,8 @@ class LinearOperatorBlockLowerTriangular(linear_operator.LinearOperator):
       block_dimensions = (self._block_range_dimensions() if adjoint
                           else self._block_domain_dimensions())
       if linear_operator_util.arg_is_blockwise(block_dimensions, x, arg_dim):
+        # Copy, so that the caller's list isn't changed and a tuple works.
+        x = list(x)
         for i, block in enumerate(x):
           if not isinstance(block, linear_operator.LinearOperator):
             block = tensor_conversion.convert_to_tensor_v2_with_dispatch(block)
@@ -649,6 +651,8 @@ class LinearOperatorBlockLowerTriangular(linear_operator.LinearOperator):
       block_dimensions = (self._block_range_dimensions() if adjoint
                           else self._block_domain_dimensions())
       if linear_operator_util.arg_is_blockwise(block_dimensions, x, -1):
+        # Copy, so that the caller's list isn't changed and a tuple works.
+        x = list(x)
         for i, block in enumerate(x):
           if not isinstance(block, linear_operator.LinearOperator):
             block = tensor_conversion.convert_to_tensor_v2_with_dispatch(block)
@@ -780,6 +784,8 @@ class LinearOperatorBlockLowerTriangular(linear_operator.LinearOperator):
       blockwise_arg = linear_operator_util.arg_is_blockwise(
           block_dimensions, rhs, arg_dim)
       if blockwise_arg:
+        # Copy, so that the caller's list isn't changed and a tuple works.
+        rhs = list(rhs)
         for i, block in enumerate(rhs):
           if not isinstance(block, linear_operator.LinearOperator):
             block = tensor_conversion.convert_to_tensor_v2_with_dispatch(block)
@@ -903,6 +909,8 @@ class LinearOperatorBlockLowerTriangular(linear_operator.LinearOperator):
       block_dimensions = (self._block_domain_dimensions() if adjoint
                           else self._block_range_dimensions())
       if linear_operator_util.arg_is_blockwise(block_dimensions, rhs, -1):
+        # Copy, so that the caller's list isn't changed and a tuple works.
+        rhs = list(rhs)
         for i, block in enumerate(rhs):
           if not isinstance(block, linear_operator.LinearOperator):
             block = tensor_conversion.convert_to_tensor_v2_with_dispatch(block)

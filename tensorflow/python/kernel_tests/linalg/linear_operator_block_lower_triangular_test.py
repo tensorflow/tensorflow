@@ -284,6 +284,32 @@ class SquareLinearOperatorBlockLowerTriangularTest(
           [linalg.LinearOperatorFullMatrix(rng.rand(2, 2))
            for _ in range(3)]])
 
+  def test_empty_operator_row_raises(self):
+    with self.assertRaisesRegex(ValueError, "must contain `1` blocks"):
+      block_lower_triangular.LinearOperatorBlockLowerTriangular([[]])
+
+  def test_blockwise_args_are_not_mutated(self):
+    operator = block_lower_triangular.LinearOperatorBlockLowerTriangular([
+        [linalg.LinearOperatorFullMatrix(
+            [[2., 1.], [1., 2.]], is_non_singular=True, is_square=True)],
+        [linalg.LinearOperatorFullMatrix([[1., 1.]]),
+         linalg.LinearOperatorFullMatrix(
+             [[3.]], is_non_singular=True, is_square=True)],
+    ])
+    mat_blocks = [np.ones((2, 1), np.float32), np.ones((1, 1), np.float32)]
+    vec_blocks = [np.ones(2, np.float32), np.ones(1, np.float32)]
+    for method, blocks in [(operator.matmul, mat_blocks),
+                           (operator.solve, mat_blocks),
+                           (operator.matvec, vec_blocks),
+                           (operator.solvevec, vec_blocks)]:
+      for container in (list, tuple):
+        arg = container(blocks)
+        self.assertLen(method(arg), 2)
+        # The caller's blocks are left as they were passed in.
+        self.assertIsInstance(arg, container)
+        for block, block_after in zip(blocks, arg):
+          self.assertIs(block, block_after)
+
   def test_operators_mismatched_dimension_raises(self):
     operators = [
         [linalg.LinearOperatorFullMatrix(rng.rand(3, 3))],
