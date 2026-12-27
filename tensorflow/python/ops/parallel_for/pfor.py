@@ -3074,8 +3074,9 @@ def _flatten_array_with_offset(ids, offset_delta, num_rows):
   # Note that if `ids` is rank 1, it is broadcast to rank 2.
   offset_delta = math_ops.cast(offset_delta, ids.dtype)
   n = math_ops.cast(num_rows, dtype=ids.dtype)
-  offsets = math_ops.range(
-      start=0, limit=n * offset_delta, delta=offset_delta, dtype=ids.dtype)
+  # `offset_delta` can be 0 (for example when `data` has no rows), so build
+  # the offsets by scaling a range instead of using it as the range's delta.
+  offsets = math_ops.range(n, dtype=ids.dtype) * offset_delta
   offsets = array_ops.expand_dims(offsets, -1)
   ids += offsets
   return array_ops.reshape(ids, [-1])

@@ -573,6 +573,28 @@ class MathTest(PForTestCase, parameterized.TestCase):
 
     self._test_loop_fn(loop_fn, 3)
 
+  @parameterized.parameters(math_ops.sparse_segment_sum_v2,
+                            math_ops.sparse_segment_mean_v2,
+                            math_ops.sparse_segment_sqrt_n_v2)
+  def test_sparse_segment_zero_rows_or_segments(self, op_func):
+    empty_data = random_ops.random_uniform([3, 0, 2])
+    data = random_ops.random_uniform([3, 4, 2])
+    indices = constant_op.constant([], dtype=dtypes.int32)
+    seg_ids = constant_op.constant([], dtype=dtypes.int32)
+
+    def loop_fn(i):
+      empty_data_i = array_ops.gather(empty_data, i)
+      data_i = array_ops.gather(data, i)
+      return [
+          # `data` has no rows.
+          op_func(empty_data_i, indices, seg_ids),
+          op_func(empty_data_i, indices, seg_ids, num_segments=2),
+          # `num_segments` is 0.
+          op_func(data_i, indices, seg_ids, num_segments=0),
+      ]
+
+    self._test_loop_fn(loop_fn, 3)
+
   @parameterized.parameters(math_ops.sparse_segment_sum_grad,
                             math_ops.sparse_segment_mean_grad,
                             math_ops.sparse_segment_sqrt_n_grad)
