@@ -157,5 +157,23 @@ TEST(EmbeddingLookupSparseOpTest, Indices3DTest) {
               })));
 }
 
+TEST(EmbeddingLookupSparseOpTest, IndexOutOfBoundsTest) {
+  EmbeddingLookupSparseOpModel m(CombinerType_MEAN, {1}, {1, 2}, {2},
+                                 {4, 3, 2});
+  m.SetInput({0}, {100, 0}, {3, 2}, {1.0});
+  m.Set3DWeightMatrix(
+      [](int i, int j, int k) { return i + j / 10.0f + k / 100.0f; });
+  EXPECT_EQ(m.Invoke(), kTfLiteError);
+}
+
+TEST(EmbeddingLookupSparseOpTest, NegativeIndexTest) {
+  EmbeddingLookupSparseOpModel m(CombinerType_MEAN, {1}, {1, 2}, {2},
+                                 {4, 3, 2});
+  m.SetInput({0}, {-1, 0}, {3, 2}, {1.0});
+  m.Set3DWeightMatrix(
+      [](int i, int j, int k) { return i + j / 10.0f + k / 100.0f; });
+  EXPECT_EQ(m.Invoke(), kTfLiteError);
+}
+
 }  // namespace
 }  // namespace tflite
