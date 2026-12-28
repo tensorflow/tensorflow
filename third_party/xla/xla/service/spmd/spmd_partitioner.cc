@@ -6073,6 +6073,38 @@ class NarrowBoundaryLocalizer {
     return local;
   }
 
+  // Returns the local shard of `node` extended by `padding` along the
+  // partitioned dimensions, or nullptr if it cannot be built. The extension
+  // holds what surrounds `node` in the arrays it is a window of, and zeros
+  // beyond them, so that the window does not have to be cut out of their
+  // shards.
+  absl::StatusOr<HloInstruction*> LocalizeWithSurroundings(
+      const HloInstruction* node, const PaddingConfig& padding) {
+    const Shape& shape = node->shape();
+    if (!shape.IsArray() || shape.is_dynamic() ||
+        ShapeUtil::IsZeroElementArray(shape) ||
+        shape.dimensions().size() != target_shard_shape_.dimensions().size()) {
+      return nullptr;
+    }
+    View view = WholeView(shape);
+    Shape padded_shape = shape;
+    for (int64_t d = 0; d < view.dims.size(); ++d) {
+      if (IsPartitioned(d)) {
+        view.starts[d] -= padding.dimensions(d).edge_padding_low();
+        view.limits[d] += padding.dimensions(d).edge_padding_high();
+        padded_shape.set_dimensions(d, view.limits[d] - view.starts[d]);
+      }
+    }
+    ABSL_ASSIGN_OR_RETURN(HloInstruction * local, LocalizeView(node, view));
+    if (local == nullptr ||
+        !ShapeUtil::Compatible(
+            local->shape(),
+            MakePartitionedShape(padded_shape, local_sharding_))) {
+      return nullptr;
+    }
+    return local;
+  }
+
   // Pads `local`, the local shard of an array of `full_shape`, by `padding`.
   // Returns nullptr if it cannot.
   absl::StatusOr<HloInstruction*> Pad(HloInstruction* local,
@@ -6245,14 +6277,32 @@ class NarrowBoundaryLocalizer {
   // the shard of `source` at the same tile index along the dimension that the
   // view runs along, or at the reversed index if the view is reversed, and the
   // range is then taken with a halo exchange. One collective-permute brings
-  // every cut to the device of its local shard.
+  // every cut to the device of its local shard. Where the view reaches beyond
+  // `source` along a partitioned dimension, it holds zeros.
   absl::StatusOr<HloInstruction*> ExtractSourceView(
-      const HloInstruction* source, const View& view) {
+      const HloInstruction* source, View view) {
     if (source->shape().is_dynamic() || !source->has_sharding() ||
         source->sharding() != target_sharding_) {
       return nullptr;
     }
     const int64_t rank = view.dims.size();
+    PaddingConfig beyond_source = MakeNoPaddingConfig(rank);
+    bool reaches_beyond_source = false;
+    for (int64_t d = 0; d < rank; ++d) {
+      if (!IsPartitioned(d)) {
+        continue;
+      }
+      const int64_t before = std::max<int64_t>(0, -view.starts[d]);
+      const int64_t after = std::max<int64_t>(
+          0, view.limits[d] - source->shape().dimensions(view.dims[d]));
+      view.starts[d] += before;
+      view.limits[d] -= after;
+      beyond_source.mutable_dimensions(d)->set_edge_padding_low(
+          view.reversed[d] ? after : before);
+      beyond_source.mutable_dimensions(d)->set_edge_padding_high(
+          view.reversed[d] ? before : after);
+      reaches_beyond_source |= before > 0 || after > 0;
+    }
     const Shape shard_shape =
         MakePartitionedShape(source->shape(), target_sharding_);
     std::vector<int64_t> shard_starts(rank, 0);
@@ -6356,19 +6406,28 @@ class NarrowBoundaryLocalizer {
           builder, window, source_target_pairs, visitor_.NewChannel());
     }
     window = TransposeAndReverseLocal(window, view);
-    if (!needs_halo_slice) {
+    if (needs_halo_slice) {
+      const Shape tiled_window_shape = TiledShapeForHalo(window_shape);
+      for (int64_t dim : narrow_dims_) {
+        halo_limits[dim] = tiled_window_shape.dimensions(dim);
+      }
+      ABSL_ASSIGN_OR_RETURN(auto sliced,
+                       HandleSliceHelper(tiled_window_shape, halo_starts,
+                                         halo_limits, strides, target_sharding_,
+                                         AsPartitioned(window, pre_halo_shape),
+                                         target_sharding_, builder));
+      if (!sliced.has_value()) {
+        return nullptr;
+      }
+      window = sliced->hlo();
+    }
+    if (!reaches_beyond_source) {
       return window;
     }
-    const Shape tiled_window_shape = TiledShapeForHalo(window_shape);
-    for (int64_t dim : narrow_dims_) {
-      halo_limits[dim] = tiled_window_shape.dimensions(dim);
-    }
-    ABSL_ASSIGN_OR_RETURN(auto sliced,
-                     HandleSliceHelper(tiled_window_shape, halo_starts,
-                                       halo_limits, strides, target_sharding_,
-                                       AsPartitioned(window, pre_halo_shape),
-                                       target_sharding_, builder));
-    return sliced.has_value() ? sliced->hlo() : nullptr;
+    return Pad(
+        window, window_shape, beyond_source,
+        CreateZero(ShapeUtil::MakeScalarShape(window_shape.element_type()),
+                   builder));
   }
 
   // Returns the local shard of `view` of `node` built from views of its
@@ -6826,15 +6885,45 @@ SpmdPartitioningVisitor::TryLocalizeNarrowBoundaryUpdate(
     return nullptr;
   }
 
-  NarrowBoundaryLocalizer localizer(*this, sharding, target_shard_shape,
-                                    narrow_dims, update_shard);
-  ABSL_ASSIGN_OR_RETURN(HloInstruction * update,
-                   localizer.Localize(piece_update_tensor));
+  // The callers read the result only where the update is written. Along the
+  // partitioned dimensions the rest of the target may therefore hold what
+  // surrounds the update in its sources, which saves the halo exchanges that
+  // cut the update out of them and pad it into place.
+  Shape placed_shape = update_shape;
+  PaddingConfig remaining_placement = placement;
+  bool extends_partitioned = false;
+  for (int64_t d = 0; d < rank; ++d) {
+    if (ShardCountAtDim(sharding, d) > 1 && update_shard[d] < 0 &&
+        (placement.dimensions(d).edge_padding_low() > 0 ||
+         placement.dimensions(d).edge_padding_high() > 0)) {
+      placed_shape.set_dimensions(d, target_shape.dimensions(d));
+      remaining_placement.mutable_dimensions(d)->set_edge_padding_low(0);
+      remaining_placement.mutable_dimensions(d)->set_edge_padding_high(0);
+      extends_partitioned = true;
+    }
+  }
+  std::optional<NarrowBoundaryLocalizer> localizer;
+  HloInstruction* update = nullptr;
+  if (extends_partitioned) {
+    localizer.emplace(*this, sharding, target_shard_shape, narrow_dims,
+                      update_shard);
+    ABSL_ASSIGN_OR_RETURN(update, localizer->LocalizeWithSurroundings(
+                                 piece_update_tensor, placement));
+  }
+  if (update == nullptr) {
+    placed_shape = update_shape;
+    remaining_placement = placement;
+    // Use a fresh localizer for the fallback so a failed surroundings probe
+    // neither consumes its visit budget nor leaves stale entries in view_memo_.
+    localizer.emplace(*this, sharding, target_shard_shape, narrow_dims,
+                      update_shard);
+    ABSL_ASSIGN_OR_RETURN(update, localizer->Localize(piece_update_tensor));
+  }
   if (update == nullptr) {
     return nullptr;
   }
-  ABSL_ASSIGN_OR_RETURN(
-      update, localizer.Pad(update, update_shape, placement, zero_elem_op));
+  ABSL_ASSIGN_OR_RETURN(update, localizer->Pad(update, placed_shape,
+                                          remaining_placement, zero_elem_op));
   if (update == nullptr ||
       !ShapeUtil::Compatible(update->shape(), target_shard_shape)) {
     return nullptr;
