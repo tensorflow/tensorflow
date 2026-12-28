@@ -97,7 +97,7 @@ diff -ruN --strip-trailing-cr a/compiler-rt/test/msan/strlen_of_shadow.cpp b/com
 diff -ruN --strip-trailing-cr a/llvm/include/llvm/CodeGen/TargetRegisterInfo.h b/llvm/include/llvm/CodeGen/TargetRegisterInfo.h
 --- a/llvm/include/llvm/CodeGen/TargetRegisterInfo.h
 +++ b/llvm/include/llvm/CodeGen/TargetRegisterInfo.h
-@@ -1093,6 +1093,12 @@
+@@ -1112,6 +1112,12 @@
    regClassPriorityTrumpsGlobalness(const MachineFunction &MF) const {
      return false;
    }
