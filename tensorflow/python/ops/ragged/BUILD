@@ -678,11 +678,11 @@ py_library(
     strict_deps = True,
     type_checking = False,
     deps = [
+        ":dynamic_ragged_shape",
         ":ragged_concat_ops",
         ":ragged_functional_ops",
         ":ragged_gather_ops",
         ":ragged_tensor",
-        ":ragged_tensor_shape",
         "//tensorflow/python/framework:ops",
         "//tensorflow/python/ops:array_ops",
         "//tensorflow/python/ops:math_ops",
@@ -1432,7 +1432,9 @@ py_test(
     type_checking = False,
     deps = [
         ":ragged_factory_ops",
+        ":ragged_tensor",
         ":ragged_where_op",
+        "//tensorflow/python/framework:dtypes",
         "//tensorflow/python/framework:errors",
         "//tensorflow/python/framework:test_lib",
         "//tensorflow/python/platform:test",

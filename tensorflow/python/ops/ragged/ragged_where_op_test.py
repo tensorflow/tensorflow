@@ -17,9 +17,11 @@
 from absl.testing import parameterized
 import numpy as np
 
+from tensorflow.python.framework import dtypes
 from tensorflow.python.framework import errors
 from tensorflow.python.framework import test_util
 from tensorflow.python.ops.ragged import ragged_factory_ops
+from tensorflow.python.ops.ragged import ragged_tensor
 from tensorflow.python.ops.ragged import ragged_where_op
 from tensorflow.python.platform import googletest
 
@@ -352,6 +354,85 @@ class RaggedWhereV2OpTest(test_util.TensorFlowTestCase, parameterized.TestCase):
     result = ragged_where_op.where_v2(condition, x, y)
     self.assertAllEqual(result, expected)
 
+  def testUniformAndMixedRaggedRankWhereV2(self):
+    # (3, 1) dense condition + uniform RaggedTensor x, y.
+    cond_31 = np.array([[True], [False], [True]])
+    x_31 = ragged_tensor.RaggedTensor.from_tensor(np.array([[1], [2], [3]]))
+    y_31 = ragged_tensor.RaggedTensor.from_tensor(np.array([[10], [20], [30]]))
+    res_31 = ragged_where_op.where_v2(cond_31, x_31, y_31)
+    self.assertTrue(res_31.shape.is_compatible_with([3, 1]))
+    self.assertAllEqual(res_31, [[1], [20], [3]])
+
+    # (2, 2) dense/uniform RaggedTensor combinations.
+    cond_22 = np.array([[True, False], [False, True]])
+    x_22 = np.array([[1, 2], [3, 4]])
+    y_22 = np.array([[5, 6], [7, 8]])
+    cond_22_rt = ragged_tensor.RaggedTensor.from_tensor(cond_22)
+    x_22_rt = ragged_tensor.RaggedTensor.from_tensor(x_22)
+    y_22_rt = ragged_tensor.RaggedTensor.from_tensor(y_22)
+    expected_22 = [[1, 6], [7, 4]]
+
+    for c, x, y in [
+        (cond_22, x_22_rt, y_22_rt),
+        (cond_22_rt, x_22, y_22),
+        (cond_22, x_22_rt, y_22),
+    ]:
+      res = ragged_where_op.where_v2(c, x, y)
+      self.assertTrue(res.shape.is_compatible_with([2, 2]))
+      self.assertAllEqual(res, expected_22)
+
+    # (1, 2) dense condition broadcast with (2, 2) uniform RaggedTensors.
+    cond_12 = np.array([[True, False]])
+    res_12 = ragged_where_op.where_v2(cond_12, x_22_rt, y_22_rt)
+    self.assertTrue(res_12.shape.is_compatible_with([2, 2]))
+    self.assertAllEqual(res_12, [[1, 6], [3, 8]])
+
+    # Mismatched non-zero ragged_rank (1 vs 2) with identical (2, 2, 2) shape.
+    cond_3d = ragged_tensor.RaggedTensor.from_tensor(
+        np.array([
+            [[True, False], [False, True]],
+            [[True, True], [False, False]],
+        ]),
+        ragged_rank=1,
+    )
+    x_3d = ragged_tensor.RaggedTensor.from_tensor(
+        np.array([[[1, 2], [3, 4]], [[5, 6], [7, 8]]]), ragged_rank=2
+    )
+    y_3d = ragged_tensor.RaggedTensor.from_tensor(
+        np.array([[[10, 20], [30, 40]], [[50, 60], [70, 80]]]), ragged_rank=2
+    )
+    res_3d = ragged_where_op.where_v2(cond_3d, x_3d, y_3d)
+    self.assertTrue(res_3d.shape.is_compatible_with([2, 2, 2]))
+    self.assertEqual(res_3d.ragged_rank, 2)
+    self.assertAllEqual(res_3d, [[[1, 20], [30, 4]], [[5, 6], [70, 80]]])
+
+    # Preserve int32 row_splits_dtype with dense condition.
+    x_i32 = ragged_tensor.RaggedTensor.from_tensor(
+        x_22, row_splits_dtype=dtypes.int32
+    )
+    y_i32 = ragged_tensor.RaggedTensor.from_tensor(
+        y_22, row_splits_dtype=dtypes.int32
+    )
+    res_i32 = ragged_where_op.where_v2(cond_22, x_i32, y_i32)
+    self.assertEqual(res_i32.row_splits.dtype, dtypes.int32)
+    self.assertAllEqual(res_i32, expected_22)
+
+    # Empty uniform shapes (0, 2) and (2, 0).
+    for shape in [(0, 2), (2, 0)]:
+      cond_e = np.zeros(shape, dtype=bool)
+      vals_e = np.zeros(shape, dtype=np.int32)
+      x_e = ragged_tensor.RaggedTensor.from_tensor(vals_e)
+      y_e = ragged_tensor.RaggedTensor.from_tensor(vals_e)
+      res_e = ragged_where_op.where_v2(cond_e, x_e, y_e)
+      self.assertTrue(res_e.shape.is_compatible_with(list(shape)))
+      self.assertAllEqual(res_e, x_e)
+
+    # Dense (2, 2) condition with non-uniform RaggedTensors of equal lengths.
+    x_nonu = ragged_factory_ops.constant([[1, 2], [3, 4]])
+    y_nonu = ragged_factory_ops.constant([[5, 6], [7, 8]])
+    res_nonu = ragged_where_op.where_v2(cond_22, x_nonu, y_nonu)
+    self.assertAllEqual(res_nonu, expected_22)
+
   @parameterized.parameters([
       dict(
           condition=[True, False],
@@ -364,7 +445,11 @@ class RaggedWhereV2OpTest(test_util.TensorFlowTestCase, parameterized.TestCase):
           x=ragged_factory_ops.constant_value([['A', 'B', 'C'], ['D', 'E']]),
           y=[['a', 'b'], ['d', 'e']],
           error=errors.InvalidArgumentError,
-          message=r'must be broadcastable|Unable to broadcast'),
+          message=(
+              r'must be broadcastable|Unable to broadcast|Cannot broadcast|'
+              r'Condition x == y did not hold'
+          ),
+      ),
   ])
   def testRaggedWhereErrors(self, condition, error, message, x=None, y=None):
     with self.assertRaisesRegex(error, message):
