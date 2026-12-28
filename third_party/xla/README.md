@@ -66,7 +66,7 @@ submission.
 | `XLA Linux x86 GPU Hermetic ROCm` | Blocking |
 | `XLA Linux x86 GPU T4` | Blocking |
 | `XLA Windows x86 CPU` | Blocking |
-| `JAX Linux x86 AMD Instinct GPU` | Blocking |
+| `JAX Linux x86 AMD Instinct GPU` | Non-blocking |
 | `JAX Linux x86 CPU Bzlmod` | Blocking |
 | `JAX Linux x86 GPU T4` | Blocking |
 | `JAX Windows x86 CPU` | Blocking |
