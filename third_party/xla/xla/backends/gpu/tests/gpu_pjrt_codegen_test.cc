@@ -98,6 +98,8 @@ std::string GpuPjRtCodegenTest::MakePlatformSpecificLlvm(
       input,
       {{"KERNEL_ANNOTATION", GpuKernelType() + " void"},
        {"BARRIER()", GpuBarrier()},
+       {"BARRIER_ARRIVE(", GpuBarrierArrivePrefix()},
+       {"BARRIER_WAIT(", GpuBarrierWaitPrefix()},
        {"SHUFFLE", IsBuiltWithRocm() ? "i32 @llvm.amdgcn.ds.swizzle"
                                      : "float @llvm.nvvm.shfl.sync.down.f32"},
        {"TIDX", IsBuiltWithRocm() ? "@llvm.amdgcn.workitem.id.x"

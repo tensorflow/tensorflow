@@ -114,6 +114,22 @@ class GpuPjRtCodegenTest : public HloPjRtGpuTestBase {
     return "void @llvm.nvvm.barrier.cta.sync.aligned.all(i32 0)";
   }
 
+  std::string GpuBarrierArrivePrefix() const {
+    if (IsBuiltWithRocm()) {
+      return "void @llvm.amdgcn.s.barrier.signal(i32 ";
+    }
+
+    return "ERROR: INSTRUCTION IS NOT DEFINED FOR PROVIDED TARGET";
+  }
+
+  std::string GpuBarrierWaitPrefix() const {
+    if (IsBuiltWithRocm()) {
+      return "void @llvm.amdgcn.s.barrier.wait(i16 ";
+    }
+
+    return "ERROR: INSTRUCTION IS NOT DEFINED FOR PROVIDED TARGET";
+  }
+
  private:
   Compiler::CompileOptions compile_options_;
   HloRunnerPropertyTag::Type runner_type_{0};

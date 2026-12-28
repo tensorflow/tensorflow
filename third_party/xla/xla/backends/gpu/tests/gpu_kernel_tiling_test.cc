@@ -27,6 +27,7 @@ limitations under the License.
 #include "xla/service/hlo_module_config.h"
 #include "xla/service/platform_util.h"
 #include "xla/stream_executor/platform_manager.h"
+#include "xla/stream_executor/rocm/rocm_compute_capability.h"
 #include "xla/tests/hlo_pjrt_interpreter_reference_mixin.h"
 #include "xla/xla.pb.h"
 
@@ -86,10 +87,26 @@ TEST_F(GpuKernelTilingTest, UnnestedTransposeWithProperDimensionsTiled) {
   auto hlo_module =
       ParseAndReturnVerifiedModule(kHloString, ConfigWithLayoutAssignment())
           .value();
-
-  auto expected_ir = R"(
+  const auto* rcc =
+      device_description().gpu_compute_capability().rocm_compute_capability();
+  std::string expected_ir;
+  if (rcc == nullptr) {
+    expected_ir = R"(
 ; CHECK: call BARRIER()
 )";
+  } else {
+    if (rcc->gfx9_mi100_or_later() || rcc->gfx10_rx69xx() || rcc->gfx11()) {
+      expected_ir = R"(
+; CHECK: call BARRIER()
+)";
+    } else {
+      // -1 stands for workgroup barrier.
+      expected_ir = R"(
+; CHECK: call BARRIER_ARRIVE(-1)
+; CHECK: call BARRIER_WAIT(-1)
+)";
+    }
+  }
   ASSERT_OK(CompileAndVerifyIr(std::move(hlo_module),
                                MakePlatformSpecificLlvm(expected_ir),
                                /*match_optimized_ir=*/true));
@@ -114,9 +131,26 @@ TEST_F(GpuKernelTilingTest,
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
                        ParseAndReturnVerifiedModule(kHloString, config));
 
-  auto expected_ir = R"(
+  const auto* rcc =
+      device_description().gpu_compute_capability().rocm_compute_capability();
+  std::string expected_ir;
+  if (rcc == nullptr) {
+    expected_ir = R"(
 ; CHECK: call BARRIER()
 )";
+  } else {
+    if (rcc->gfx9_mi100_or_later() || rcc->gfx10_rx69xx() || rcc->gfx11()) {
+      expected_ir = R"(
+; CHECK: call BARRIER()
+)";
+    } else {
+      // -1 stands for workgroup barrier.
+      expected_ir = R"(
+; CHECK: call BARRIER_ARRIVE(-1)
+; CHECK: call BARRIER_WAIT(-1)
+)";
+    }
+  }
   ASSERT_OK(CompileAndVerifyIr(std::move(hlo_module),
                                MakePlatformSpecificLlvm(expected_ir),
                                /*match_optimized_ir=*/true));
@@ -141,9 +175,26 @@ TEST_F(GpuKernelTilingTest, UnnestedTransposeWithSmallDimensionsNotTiled) {
   auto hlo_module =
       ParseAndReturnVerifiedModule(kHloString, ConfigWithLayoutAssignment())
           .value();
-  auto expected_ir = R"(
+  const auto* rcc =
+      device_description().gpu_compute_capability().rocm_compute_capability();
+  std::string expected_ir;
+  if (rcc == nullptr) {
+    expected_ir = R"(
 ; CHECK-NOT: call BARRIER()
 )";
+  } else {
+    if (rcc->gfx9_mi100_or_later() || rcc->gfx10_rx69xx() || rcc->gfx11()) {
+      expected_ir = R"(
+; CHECK-NOT: call BARRIER()
+)";
+    } else {
+      // -1 stands for workgroup barrier.
+      expected_ir = R"(
+; CHECK-NOT: call BARRIER_ARRIVE(-1)
+; CHECK-NOT: call BARRIER_WAIT(-1)
+)";
+    }
+  }
   EXPECT_OK(CompileAndVerifyIr(std::move(hlo_module),
                                MakePlatformSpecificLlvm(expected_ir),
                                /*match_optimized_ir=*/true));
@@ -161,9 +212,26 @@ TEST_F(GpuKernelTilingTest, UnnestedTransposeC128TypeRun) {
   auto hlo_module =
       ParseAndReturnVerifiedModule(kHloString, ConfigWithLayoutAssignment())
           .value();
-  auto expected_ir = R"(
+  const auto* rcc =
+      device_description().gpu_compute_capability().rocm_compute_capability();
+  std::string expected_ir;
+  if (rcc == nullptr) {
+    expected_ir = R"(
 ; CHECK: call BARRIER()
 )";
+  } else {
+    if (rcc->gfx9_mi100_or_later() || rcc->gfx10_rx69xx() || rcc->gfx11()) {
+      expected_ir = R"(
+; CHECK: call BARRIER()
+)";
+    } else {
+      // -1 stands for workgroup barrier.
+      expected_ir = R"(
+; CHECK: call BARRIER_ARRIVE(-1)
+; CHECK: call BARRIER_WAIT(-1)
+)";
+    }
+  }
   ASSERT_OK(CompileAndVerifyIr(std::move(hlo_module),
                                MakePlatformSpecificLlvm(expected_ir),
                                /*match_optimized_ir=*/true));
@@ -191,11 +259,32 @@ TEST_F(GpuKernelTilingTest, SimpleFusionWithTransposeTiled) {
           .value();
 
   // Check that a call to llvm.nvvm.barrier0 is generated.
-  auto expected_ir = R"(
+  const auto* rcc =
+      device_description().gpu_compute_capability().rocm_compute_capability();
+  std::string expected_ir;
+  if (rcc == nullptr) {
+    expected_ir = R"(
 ; CHECK-LABEL: define KERNEL_ANNOTATION @{{[a-z_]*}}fusion
 ; CHECK: call BARRIER()
 ; CHECK: }
 )";
+  } else {
+    if (rcc->gfx9_mi100_or_later() || rcc->gfx10_rx69xx() || rcc->gfx11()) {
+      expected_ir = R"(
+; CHECK-LABEL: define KERNEL_ANNOTATION @{{[a-z_]*}}fusion
+; CHECK: call BARRIER()
+; CHECK: }
+)";
+    } else {
+      // -1 stands for workgroup barrier.
+      expected_ir = R"(
+; CHECK-LABEL: define KERNEL_ANNOTATION @{{[a-z_]*}}fusion
+; CHECK: call BARRIER_ARRIVE(-1)
+; CHECK: call BARRIER_WAIT(-1)
+; CHECK: }
+)";
+    }
+  }
   ASSERT_OK(CompileAndVerifyIr(std::move(hlo_module),
                                MakePlatformSpecificLlvm(expected_ir),
                                /*match_optimized_ir=*/true));
@@ -231,11 +320,32 @@ TEST_F(GpuKernelTilingTest, MultipleOutputFusionWithOnePossibleTransposeTiled) {
       autotuner::Backend::NATIVE_EMITTER);
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
                        ParseAndReturnVerifiedModule(kHloString, config));
-  auto expected_ir = R"(
+  const auto* rcc =
+      device_description().gpu_compute_capability().rocm_compute_capability();
+  std::string expected_ir;
+  if (rcc == nullptr) {
+    expected_ir = R"(
 ; CHECK-LABEL: define KERNEL_ANNOTATION @{{[a-z_]*}}fusion
 ; CHECK: call BARRIER()
 ; CHECK: }
 )";
+  } else {
+    if (rcc->gfx9_mi100_or_later() || rcc->gfx10_rx69xx() || rcc->gfx11()) {
+      expected_ir = R"(
+; CHECK-LABEL: define KERNEL_ANNOTATION @{{[a-z_]*}}fusion
+; CHECK: call BARRIER()
+; CHECK: }
+)";
+    } else {
+      // -1 stands for workgroup barrier.
+      expected_ir = R"(
+; CHECK-LABEL: define KERNEL_ANNOTATION @{{[a-z_]*}}fusion
+; CHECK: call BARRIER_ARRIVE(-1)
+; CHECK: call BARRIER_WAIT(-1)
+; CHECK: }
+)";
+    }
+  }
   ASSERT_OK(CompileAndVerifyIr(std::move(hlo_module),
                                MakePlatformSpecificLlvm(expected_ir),
                                /*match_optimized_ir=*/true));
@@ -263,11 +373,32 @@ TEST_F(GpuKernelTilingTest, TransposedInputWithUserReverseNotTiled) {
   auto hlo_module =
       ParseAndReturnVerifiedModule(kHloString, ConfigWithoutLayoutAssignment())
           .value();
-  auto expected_ir = R"(
+  const auto* rcc =
+      device_description().gpu_compute_capability().rocm_compute_capability();
+  std::string expected_ir;
+  if (rcc == nullptr) {
+    expected_ir = R"(
 ; CHECK-LABEL: define KERNEL_ANNOTATION @{{[a-z_]*}}fusion
 ; CHECK-NOT: call BARRIER()
 ; CHECK: }
 )";
+  } else {
+    if (rcc->gfx9_mi100_or_later() || rcc->gfx10_rx69xx() || rcc->gfx11()) {
+      expected_ir = R"(
+; CHECK-LABEL: define KERNEL_ANNOTATION @{{[a-z_]*}}fusion
+; CHECK-NOT: call BARRIER()
+; CHECK: }
+)";
+    } else {
+      // -1 stands for workgroup barrier.
+      expected_ir = R"(
+; CHECK-LABEL: define KERNEL_ANNOTATION @{{[a-z_]*}}fusion
+; CHECK-NOT: call BARRIER_ARRIVE(-1)
+; CHECK-NOT: call BARRIER_WAIT(-1)
+; CHECK: }
+)";
+    }
+  }
   EXPECT_OK(CompileAndVerifyIr(std::move(hlo_module),
                                MakePlatformSpecificLlvm(expected_ir),
                                /*match_optimized_ir=*/true));
@@ -292,11 +423,32 @@ TEST_F(GpuKernelTilingTest, TransposedInputWithUserBitcastNotTiled) {
   auto hlo_module =
       ParseAndReturnVerifiedModule(kHloString, ConfigWithoutLayoutAssignment())
           .value();
-  auto expected_ir = R"(
+  const auto* rcc =
+      device_description().gpu_compute_capability().rocm_compute_capability();
+  std::string expected_ir;
+  if (rcc == nullptr) {
+    expected_ir = R"(
 ; CHECK-LABEL: define KERNEL_ANNOTATION @{{[a-z_]*}}fusion
 ; CHECK-NOT: call BARRIER()
 ; CHECK: }
 )";
+  } else {
+    if (rcc->gfx9_mi100_or_later() || rcc->gfx10_rx69xx() || rcc->gfx11()) {
+      expected_ir = R"(
+; CHECK-LABEL: define KERNEL_ANNOTATION @{{[a-z_]*}}fusion
+; CHECK-NOT: call BARRIER()
+; CHECK: }
+)";
+    } else {
+      // -1 stands for workgroup barrier.
+      expected_ir = R"(
+; CHECK-LABEL: define KERNEL_ANNOTATION @{{[a-z_]*}}fusion
+; CHECK-NOT: call BARRIER_ARRIVE(-1)
+; CHECK-NOT: call BARRIER_WAIT(-1)
+; CHECK: }
+)";
+    }
+  }
   ASSERT_OK(CompileAndVerifyIr(std::move(hlo_module),
                                MakePlatformSpecificLlvm(expected_ir),
                                /*match_optimized_ir=*/true));
@@ -333,11 +485,32 @@ TEST_F(GpuKernelTilingTest, TransposedInputWithoutUnsafeUseTiled) {
       autotuner::Backend::NATIVE_EMITTER);
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
                        ParseAndReturnVerifiedModule(kHloString, config));
-  auto expected_ir = R"(
+  const auto* rcc =
+      device_description().gpu_compute_capability().rocm_compute_capability();
+  std::string expected_ir;
+  if (rcc == nullptr) {
+    expected_ir = R"(
 ; CHECK-LABEL: define KERNEL_ANNOTATION @{{[a-z_]*}}fusion
 ; CHECK: call BARRIER()
 ; CHECK: }
 )";
+  } else {
+    if (rcc->gfx9_mi100_or_later() || rcc->gfx10_rx69xx() || rcc->gfx11()) {
+      expected_ir = R"(
+; CHECK-LABEL: define KERNEL_ANNOTATION @{{[a-z_]*}}fusion
+; CHECK: call BARRIER()
+; CHECK: }
+)";
+    } else {
+      // -1 stands for workgroup barrier.
+      expected_ir = R"(
+; CHECK-LABEL: define KERNEL_ANNOTATION @{{[a-z_]*}}fusion
+; CHECK: call BARRIER_ARRIVE(-1)
+; CHECK: call BARRIER_WAIT(-1)
+; CHECK: }
+)";
+    }
+  }
   ASSERT_OK(CompileAndVerifyIr(std::move(hlo_module),
                                MakePlatformSpecificLlvm(expected_ir),
                                /*match_optimized_ir=*/true));
