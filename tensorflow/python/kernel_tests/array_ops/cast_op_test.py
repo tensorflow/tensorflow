@@ -26,6 +26,7 @@ from tensorflow.python.framework import ops
 from tensorflow.python.framework import sparse_tensor
 from tensorflow.python.framework import test_util
 from tensorflow.python.ops import array_ops
+from tensorflow.python.ops import gen_math_ops
 from tensorflow.python.ops import gen_state_ops
 from tensorflow.python.ops import gradient_checker_v2
 from tensorflow.python.ops import math_ops
@@ -166,6 +167,23 @@ class CastOpTest(test.TestCase):
     self._compare(-np.inf, np.float64, -np.inf, True)
     self.assertAllEqual(np.isnan(self._cast(np.nan, np.float32, True)), True)
     self.assertAllEqual(np.isnan(self._cast(np.nan, np.float64, True)), True)
+
+  def testTruncateDoubleToComplex64(self):
+    # With Truncate=True, double -> complex64 must keep as many mantissa bits
+    # as double -> float32 and complex128 -> complex64 do.
+    x = np.array([-2.9906, 4.4642, 7.5541, 6.0, 7.0, 100.75], np.float64)
+    to_complex64 = gen_math_ops.cast(x, dtypes.complex64, Truncate=True)
+    to_float32 = gen_math_ops.cast(x, dtypes.float32, Truncate=True)
+    from_complex128 = gen_math_ops.cast(
+        x.astype(np.complex128), dtypes.complex64, Truncate=True
+    )
+    self.assertAllEqual(
+        self.evaluate(to_complex64),
+        self.evaluate(to_float32).astype(np.complex64),
+    )
+    self.assertAllEqual(
+        self.evaluate(to_complex64), self.evaluate(from_complex128)
+    )
 
   def _OpError(self, x, dtype, err):
     with self.assertRaisesOpError(err):

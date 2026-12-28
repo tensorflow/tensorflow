@@ -263,6 +263,16 @@ struct LSBZeroSetter<std::complex<I>, std::complex<O>> {
   }
 };
 
+// For a real input and a complex output, truncate to the mantissa width of
+// the output's component type. `std::numeric_limits<std::complex<O>>::digits`
+// is 0, so the generic version would clear the whole mantissa.
+template <typename I, typename O>
+struct LSBZeroSetter<I, std::complex<O>> {
+  EIGEN_DEVICE_FUNC EIGEN_STRONG_INLINE I operator()(const I& a) const {
+    return LSBZeroSetter<I, O>()(a);
+  }
+};
+
 template <typename I, typename O>
 struct LSBZeroSetter<std::complex<I>, O> {
   // Sets the 16 LSBits of the float to 0
