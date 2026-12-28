@@ -18,6 +18,7 @@ limitations under the License.
 #include <string>
 
 #include "tensorflow/lite/acceleration/configuration/c/stable_delegate.h"
+#include "tensorflow/lite/delegates/utils/experimental/stable_delegate/opaque_delegate_plugin_invoker.h"
 
 namespace tflite {
 namespace delegates {
@@ -41,6 +42,47 @@ const TfLiteStableDelegate* LoadDelegateFromSharedLibrary(
 // library cannot be opened or the delegate symbol cannot be found.
 void* LoadSymbolFromSharedLibrary(const std::string& delegate_path,
                                   const std::string& delegate_symbol);
+
+// Invokes `stable_delegate->delegate_plugin->create(tflite_settings)` using
+// the opaque stable-delegate ABI (`TfLiteOpaqueDelegateStruct*`).
+inline TfLiteOpaqueDelegate* CreateStableDelegate(
+    const TfLiteStableDelegate* stable_delegate, const void* tflite_settings) {
+  return reinterpret_cast<TfLiteOpaqueDelegate*>(
+      internal::CreateOpaqueDelegate(stable_delegate, tflite_settings));
+}
+
+// Invokes `stable_delegate->delegate_plugin->destroy(delegate)` using the
+// opaque stable-delegate ABI.
+inline void DestroyStableDelegate(const TfLiteStableDelegate* stable_delegate,
+                                  TfLiteOpaqueDelegate* delegate) {
+  internal::DestroyOpaqueDelegate(stable_delegate, delegate);
+}
+
+// Invokes `stable_delegate->delegate_plugin->get_delegate_errno(delegate)`
+// using the opaque stable-delegate ABI.
+inline int GetStableDelegateErrno(const TfLiteStableDelegate* stable_delegate,
+                                  TfLiteOpaqueDelegate* delegate) {
+  return internal::GetOpaqueDelegateErrno(stable_delegate, delegate);
+}
+
+// Variant of CreateStableDelegate() for callers whose smart-pointer deleter
+// must be a plain function pointer (e.g. `void (*)(TfLiteOpaqueDelegate*)`).
+// Returns nullptr if `stable_delegate`, its plugin, or either its create or
+// destroy hook is null. Every non-null delegate returned here must be freed
+// with DestroyTrackedStableDelegate() in the same shared object, not by
+// invoking `plugin->destroy` or DestroyStableDelegate() directly.
+inline TfLiteOpaqueDelegate* CreateTrackedStableDelegate(
+    const TfLiteStableDelegate* stable_delegate, const void* tflite_settings) {
+  return reinterpret_cast<TfLiteOpaqueDelegate*>(
+      internal::CreateTrackedOpaqueDelegate(stable_delegate, tflite_settings));
+}
+
+// Destroys a delegate created by CreateTrackedStableDelegate() using its
+// recorded destroy hook via the opaque stable-delegate ABI. Must be called
+// from the same shared object that called CreateTrackedStableDelegate().
+inline void DestroyTrackedStableDelegate(TfLiteOpaqueDelegate* delegate) {
+  internal::DestroyTrackedOpaqueDelegate(delegate);
+}
 
 // TODO(b/239825926): Add ABI version check when loading TfLiteStableDelegate.
 

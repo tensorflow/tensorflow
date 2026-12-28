@@ -100,7 +100,8 @@ int main(int argc, char* argv[]) {
 
   // Construct the delegate instance, using the settings flatbuffer.
   TfLiteOpaqueDelegate* opaque_delegate =
-      stable_delegate_handle->delegate_plugin->create(settings);
+      tflite::delegates::utils::CreateStableDelegate(stable_delegate_handle,
+                                                     settings);
   CHECK(opaque_delegate != nullptr);
 
   // Construct the model interpreter, using the model and the delegate.

@@ -71,30 +71,28 @@ class StableDelegatePlugin : public DelegatePluginInterface {
           << stable_delegate_loader_settings->delegate_path()->str();
       return;
     }
-    stable_delegate_plugin_ = stable_delegate->delegate_plugin;
+    stable_delegate_ = stable_delegate;
     TFLITE_LOG(INFO)
         << "The stable delegate plugin has loaded delegate plugin for "
         << stable_delegate->delegate_name;
   }
 
   TfLiteDelegatePtr Create() override {
-    if (!stable_delegate_plugin_ || !stable_delegate_plugin_->create ||
-        !stable_delegate_plugin_->destroy) {
+    if (!stable_delegate_) {
       return TfLiteDelegatePtr(nullptr, [](TfLiteDelegate*) {});
     }
     return TfLiteDelegatePtr(
-        reinterpret_cast<TfLiteDelegate*>(
-            stable_delegate_plugin_->create(GetTFLiteSettings())),
-        reinterpret_cast<void (*)(TfLiteDelegate*)>(
-            stable_delegate_plugin_->destroy));
+        reinterpret_cast<TfLiteDelegate*>(utils::CreateTrackedStableDelegate(
+            stable_delegate_, GetTFLiteSettings())),
+        [](TfLiteDelegate* delegate) {
+          utils::DestroyTrackedStableDelegate(
+              reinterpret_cast<TfLiteOpaqueDelegate*>(delegate));
+        });
   }
 
   int GetDelegateErrno(TfLiteDelegate* from_delegate) override {
-    if (!stable_delegate_plugin_ ||
-        !stable_delegate_plugin_->get_delegate_errno) {
-      return 0;
-    }
-    return stable_delegate_plugin_->get_delegate_errno(
+    return utils::GetStableDelegateErrno(
+        stable_delegate_,
         reinterpret_cast<TfLiteOpaqueDelegate*>(from_delegate));
   }
 
@@ -104,7 +102,7 @@ class StableDelegatePlugin : public DelegatePluginInterface {
         tflite_settings_builder_.GetBufferPointer());
   }
 
-  const TfLiteOpaqueDelegatePlugin* stable_delegate_plugin_ = nullptr;
+  const TfLiteStableDelegate* stable_delegate_ = nullptr;
   flatbuffers::FlatBufferBuilder tflite_settings_builder_;
 };
 
