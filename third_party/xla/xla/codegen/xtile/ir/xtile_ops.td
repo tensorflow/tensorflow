@@ -608,7 +608,8 @@ def GatherOp : XTile_Op<"gather"> {
   let hasVerifier = 1;
 }
 
-def InsertTileOp : XTile_Op<"insert", [TiledBufferInterface]> {
+def InsertTileOp : XTile_Op<"insert",
+                            [TiledBufferInterface, AttrSizedOperandSegments]> {
   let summary = "Insert a tile into a memref.";
   let description = [{
     Writes the tile to `destination[offsets[d] + i_d * strides[d]]` for every
@@ -620,6 +621,10 @@ def InsertTileOp : XTile_Op<"insert", [TiledBufferInterface]> {
     `offsets[d] + i_d * strides[d]` past the end. Lowerings must never access
     memory outside the `destination` buffer. Elements whose index lies outside
     `[0, dim_size)` in any dimension are not written.
+
+    When `upper_bounds` is provided (one index per destination dimension),
+    elements whose index lies outside `[0, min(dim_size, upper_bounds[d]))` in
+    any dimension are not written.
   }];
 
   let arguments = (ins
@@ -627,13 +632,31 @@ def InsertTileOp : XTile_Op<"insert", [TiledBufferInterface]> {
     AnyMemRef:$destination,
     Variadic<Index>:$offsets,
     DenseI64ArrayAttr:$full_tile_shape,
-    DenseI64ArrayAttr:$strides
+    DenseI64ArrayAttr:$strides,
+    Variadic<Index>:$upper_bounds
   );
 
   let results = (outs);
 
+  let builders = [
+    OpBuilder<(ins "mlir::Value":$source, "mlir::Value":$destination,
+      "mlir::ValueRange":$offsets, "llvm::ArrayRef<int64_t>":$full_tile_shape,
+      "llvm::ArrayRef<int64_t>":$strides), [{
+      build($_builder, $_state, source, destination, offsets,
+            $_builder.getDenseI64ArrayAttr(full_tile_shape),
+            $_builder.getDenseI64ArrayAttr(strides), mlir::ValueRange{});
+    }]>,
+    OpBuilder<(ins "mlir::Value":$source, "mlir::Value":$destination,
+      "mlir::ValueRange":$offsets, "mlir::DenseI64ArrayAttr":$full_tile_shape,
+      "mlir::DenseI64ArrayAttr":$strides), [{
+      build($_builder, $_state, source, destination, offsets, full_tile_shape,
+            strides, mlir::ValueRange{});
+    }]>
+  ];
+
   let assemblyFormat = [{
     $source `into` $destination `[` $offsets `]` $full_tile_shape $strides
+    (`upper_bounds` `[` $upper_bounds^ `]`)?
     `:` type($source) `->` type($destination) attr-dict
   }];
 

@@ -1499,6 +1499,11 @@ class XTileInsertToTriton : public mlir::OpRewritePattern<xtile::InsertTileOp> {
         CreateMemrefToPtr(rewriter, insert_op.getDestination());
 
     if (source_type.getRank() == 0) {
+      if (!insert_op.getUpperBounds().empty()) {
+        return rewriter.notifyMatchFailure(
+            insert_op,
+            "Rank-0 xtile.insert with dynamic upper_bounds is not supported.");
+      }
       mlir::Value scalar_value = mlir::tensor::ExtractOp::create(
           rewriter, insert_op->getLoc(), insert_op.getSource());
 
@@ -1517,7 +1522,8 @@ class XTileInsertToTriton : public mlir::OpRewritePattern<xtile::InsertTileOp> {
     auto triton_insert_op = InsertOp::create(
         rewriter, insert_op.getLoc(), insert_op.getSource(), memref_to_ptr,
         insert_op.getOffsets(), insert_op.getFullTileShape(),
-        insert_op.getStrides(), destination_type.getShape(), minor_to_major);
+        insert_op.getStrides(), destination_type.getShape(), minor_to_major,
+        insert_op.getUpperBounds());
 
     rewriter.replaceOp(insert_op, triton_insert_op);
 

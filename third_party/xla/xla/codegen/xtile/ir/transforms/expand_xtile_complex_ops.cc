@@ -430,8 +430,15 @@ LogicalResult RewriteInsertTileOp(InsertTileOp op, PatternRewriter& rewriter) {
   SmallVector<int64_t> tile_strides = llvm::to_vector(op.getStrides());
   tile_strides.push_back(1);
 
+  SmallVector<Value> upper_bounds(op.getUpperBounds().begin(),
+                                  op.getUpperBounds().end());
+  if (!upper_bounds.empty()) {
+    upper_bounds.push_back(ma::ConstantIndexOp::create(rewriter, loc, 2));
+  }
+
   InsertTileOp::create(rewriter, loc, source, destination, offsets,
-                       ExpandShape(op.getFullTileShape()), tile_strides);
+                       ExpandShape(op.getFullTileShape()), tile_strides,
+                       upper_bounds);
   rewriter.eraseOp(op);
   return mlir::success();
 }

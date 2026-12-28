@@ -935,3 +935,96 @@ module {
 // CHECK-TMA:         tt.descriptor_load
 // CHECK-TMA-NOT:     tt.descriptor_store
 // CHECK-TMA:         tt.store
+
+// -----
+
+#indexing_map_ub = #xla.indexing_map<"(pid) -> (pid * 4), domain: pid in [0, 8]">
+module {
+  func.func @insert_with_dynamic_upper_bounds_bypasses_tma_and_masks(
+      %arg0: !tt.ptr<f32>, %arg1: !tt.ptr<f32>) {
+    %0 = tt.get_program_id x : i32
+    %1 = arith.index_cast %0 : i32 to index
+    %off = xla.apply_indexing #indexing_map_ub(%1)
+    %c10 = arith.constant 10 : index
+    %ub = arith.addi %off, %c10 : index
+    %extracted_tile = triton_xla.extract from %arg0
+        as memref<32xf32, #xtile.layout<[0]>>
+        [0] [32] [1] : tensor<32xf32>
+    triton_xla.insert %extracted_tile into %arg1
+        as memref<64xf32, #xtile.layout<[0]>>
+        [%off] [32] [1] upper_bounds[%ub] : tensor<32xf32>
+    func.return
+  }
+}
+
+// CHECK-LABEL: tt.func @insert_with_dynamic_upper_bounds_bypasses_tma_and_masks
+// CHECK:         %[[OFF:.*]] = xla.apply_indexing
+// CHECK:         %[[UB:.*]] = arith.addi %[[OFF]], %{{.*}} : index
+// CHECK:         %[[LOAD:.*]] = tt.load
+// CHECK:         %[[OFF_I64:.*]] = arith.index_cast %[[OFF]] : index to i64
+// CHECK:         %[[UB_I64:.*]] = arith.index_cast %[[UB]] : index to i64
+// CHECK:         %[[CLAMP_HI:.*]] = arith.minsi %[[UB_I64]], %{{.*}} : i64
+// CHECK:         %[[CLAMP_LO:.*]] = arith.maxsi %[[CLAMP_HI]], %{{.*}} : i64
+// CHECK:         %[[LIMIT:.*]] = arith.subi %[[CLAMP_LO]], %[[OFF_I64]] : i64
+// CHECK:         %[[LIMIT_SPLAT:.*]] = tt.splat %[[LIMIT]] : i64 -> tensor<32xi64>
+// CHECK:         %[[UB_MASK:.*]] = arith.cmpi slt, %{{.*}}, %[[LIMIT_SPLAT]] : tensor<32xi64>
+// CHECK:         %[[MASK:.*]] = arith.andi %{{.*}}, %[[UB_MASK]] : tensor<32xi1>
+// CHECK:         tt.store %{{.*}}, %[[LOAD]], %[[MASK]] : tensor<32x!tt.ptr<f32>>
+
+// CHECK-TMA-LABEL: tt.func @insert_with_dynamic_upper_bounds_bypasses_tma_and_masks
+// CHECK-TMA:         %[[OFF:.*]] = xla.apply_indexing
+// CHECK-TMA:         %[[UB:.*]] = arith.addi %[[OFF]], %{{.*}} : index
+// CHECK-TMA:         %[[LOAD:.*]] = tt.descriptor_load
+// CHECK-TMA-NOT:     tt.descriptor_store
+// CHECK-TMA:         %[[OFF_I64:.*]] = arith.index_cast %[[OFF]] : index to i64
+// CHECK-TMA:         %[[UB_I64:.*]] = arith.index_cast %[[UB]] : index to i64
+// CHECK-TMA:         %[[CLAMP_HI:.*]] = arith.minsi %[[UB_I64]], %{{.*}} : i64
+// CHECK-TMA:         %[[CLAMP_LO:.*]] = arith.maxsi %[[CLAMP_HI]], %{{.*}} : i64
+// CHECK-TMA:         %[[LIMIT:.*]] = arith.subi %[[CLAMP_LO]], %[[OFF_I64]] : i64
+// CHECK-TMA:         %[[LIMIT_SPLAT:.*]] = tt.splat %[[LIMIT]] : i64 -> tensor<32xi64>
+// CHECK-TMA:         %[[UB_MASK:.*]] = arith.cmpi slt, %{{.*}}, %[[LIMIT_SPLAT]] : tensor<32xi64>
+// CHECK-TMA:         %[[MASK:.*]] = arith.andi %{{.*}}, %[[UB_MASK]] : tensor<32xi1>
+// CHECK-TMA:         tt.store %{{.*}}, %[[LOAD]], %[[MASK]] : tensor<32x!tt.ptr<f32>>
+
+// CHECK-TDM-LABEL: tt.func @insert_with_dynamic_upper_bounds_bypasses_tma_and_masks
+// CHECK-TDM:         %[[OFF:.*]] = xla.apply_indexing
+// CHECK-TDM:         %[[UB:.*]] = arith.addi %[[OFF]], %{{.*}} : index
+// CHECK-TDM:         %[[LOAD:.*]] = tt.descriptor_load
+// CHECK-TDM-NOT:     tt.descriptor_store
+// CHECK-TDM:         %[[OFF_I64:.*]] = arith.index_cast %[[OFF]] : index to i64
+// CHECK-TDM:         %[[UB_I64:.*]] = arith.index_cast %[[UB]] : index to i64
+// CHECK-TDM:         %[[CLAMP_HI:.*]] = arith.minsi %[[UB_I64]], %{{.*}} : i64
+// CHECK-TDM:         %[[CLAMP_LO:.*]] = arith.maxsi %[[CLAMP_HI]], %{{.*}} : i64
+// CHECK-TDM:         %[[LIMIT:.*]] = arith.subi %[[CLAMP_LO]], %[[OFF_I64]] : i64
+// CHECK-TDM:         %[[LIMIT_SPLAT:.*]] = tt.splat %[[LIMIT]] : i64 -> tensor<32xi64>
+// CHECK-TDM:         %[[UB_MASK:.*]] = arith.cmpi slt, %{{.*}}, %[[LIMIT_SPLAT]] : tensor<32xi64>
+// CHECK-TDM:         %[[MASK:.*]] = arith.andi %{{.*}}, %[[UB_MASK]] : tensor<32xi1>
+// CHECK-TDM:         tt.store %{{.*}}, %[[LOAD]], %[[MASK]] : tensor<32x!tt.ptr<f32>>
+
+// -----
+
+module {
+  func.func @insert_reduced_dim_with_dynamic_upper_bounds_masks(
+      %arg0: !tt.ptr<f32>, %arg1: !tt.ptr<f32>, %ub0: index, %ub1: index) {
+    %0 = tt.get_program_id x : i32
+    %row = arith.index_cast %0 {xla.range = [0 : index, 3 : index]} : i32 to index
+    %extracted_tile = triton_xla.extract from %arg0
+        as memref<32xf32, #xtile.layout<[0]>>
+        [0] [32] [1] : tensor<32xf32>
+    triton_xla.insert %extracted_tile into %arg1
+        as memref<4x64xf32, #xtile.layout<[1, 0]>>
+        [%row, 0] [1, 32] [1, 1] upper_bounds[%ub0, %ub1] : tensor<32xf32>
+    func.return
+  }
+}
+
+// CHECK-LABEL: tt.func @insert_reduced_dim_with_dynamic_upper_bounds_masks
+// CHECK-SAME:    (%{{.*}}: !tt.ptr<f32> {{.*}}, %{{.*}}: !tt.ptr<f32> {{.*}}, %[[UB0:.*]]: index {{.*}}, %[[UB1:.*]]: index {{.*}})
+// CHECK:         %[[UB0_I64:.*]] = arith.index_cast %[[UB0]] : index to i64
+// CHECK:         %[[ROW_UB_HI:.*]] = arith.minsi %[[UB0_I64]], %{{.*}} : i64
+// CHECK:         %[[ROW_UB:.*]] = arith.maxsi %[[ROW_UB_HI]], %{{.*}} : i64
+// CHECK:         %[[ROW_MASK_R:.*]] = arith.cmpi slt, %{{.*}}, %[[ROW_UB]] : i64
+// CHECK:         %[[ROW_MASK:.*]] = arith.andi %{{.*}}, %[[ROW_MASK_R]] : i1
+// CHECK:         %[[ROW_SPLAT:.*]] = tt.splat %[[ROW_MASK]] : i1 -> tensor<32xi1>
+// CHECK:         %[[FULL_MASK:.*]] = arith.andi %[[ROW_SPLAT]], %{{.*}} : tensor<32xi1>
+// CHECK:         tt.store %{{.*}}, %{{.*}}, %[[FULL_MASK]] : tensor<32x!tt.ptr<f32>>

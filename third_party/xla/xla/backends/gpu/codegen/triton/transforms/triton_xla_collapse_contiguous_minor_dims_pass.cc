@@ -400,6 +400,10 @@ class CollapseInsertOp : public mlir::OpRewritePattern<InsertOp> {
 
   LogicalResult matchAndRewrite(InsertOp op,
                                 PatternRewriter& rewriter) const override {
+    if (!op.getUpperBounds().empty()) {
+      return rewriter.notifyMatchFailure(
+          op, "Collapsing dims with dynamic upper_bounds is not supported.");
+    }
     RankedTensorType src_type =
         mlir::cast<RankedTensorType>(op.getSrc().getType());
     std::optional<CollapsedOpData> collapsed_data = CollapseContiguousMinorDims(

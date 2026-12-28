@@ -214,6 +214,12 @@ void ExtractOp::getCanonicalizationPatterns(RewritePatternSet& results,
 //===----------------------------------------------------------------------===//
 
 LogicalResult InsertOp::verify() {
+  if (!getUpperBounds().empty() &&
+      getUpperBounds().size() != getDstShape().size()) {
+    return emitError() << "upper_bounds count (" << getUpperBounds().size()
+                       << ") must match dst_shape rank ("
+                       << getDstShape().size() << ")";
+  }
   return verifyExtractInsert(
       getOperation(), getSrc().getType(), getDst().getType(),
       getDstLayoutAttr(), getDstShape(), getStaticSizes(), getStaticStrides());
@@ -222,12 +228,12 @@ LogicalResult InsertOp::verify() {
 void InsertOp::build(OpBuilder& b, OperationState& result, Value src, Value dst,
                      ArrayRef<OpFoldResult> offsets, ArrayRef<int64_t> sizes,
                      ArrayRef<int64_t> strides, ArrayRef<int64_t> dst_shape,
-                     ArrayRef<int64_t> dst_layout) {
+                     ArrayRef<int64_t> dst_layout, ValueRange upper_bounds) {
   SmallVector<int64_t> static_offsets;
   SmallVector<Value> dynamic_offsets;
   dispatchIndexOpFoldResults(offsets, dynamic_offsets, static_offsets);
   build(b, result, /*resultTypes=*/{}, src, dst, dynamic_offsets, /*sizes=*/{},
-        /*strides=*/{}, b.getDenseI64ArrayAttr(static_offsets),
+        /*strides=*/{}, upper_bounds, b.getDenseI64ArrayAttr(static_offsets),
         b.getDenseI64ArrayAttr(sizes), b.getDenseI64ArrayAttr(strides),
         b.getDenseI64ArrayAttr(dst_shape), b.getDenseI64ArrayAttr(dst_layout));
 }
@@ -235,10 +241,11 @@ void InsertOp::build(OpBuilder& b, OperationState& result, Value src, Value dst,
 void InsertOp::build(OpBuilder& b, OperationState& result, Value src, Value dst,
                      ValueRange offsets, ArrayRef<int64_t> sizes,
                      ArrayRef<int64_t> strides, ArrayRef<int64_t> shape,
-                     ArrayRef<int64_t> layout) {
+                     ArrayRef<int64_t> layout, ValueRange upper_bounds) {
   SmallVector<OpFoldResult> mixed_offsets(offsets.begin(), offsets.end());
   (void)foldDynamicIndexList(mixed_offsets, /*onlyNonNegative=*/true);
-  build(b, result, src, dst, mixed_offsets, sizes, strides, shape, layout);
+  build(b, result, src, dst, mixed_offsets, sizes, strides, shape, layout,
+        upper_bounds);
 }
 
 class InsertOpOffsetsSizesStridesFolder final
@@ -257,7 +264,8 @@ class InsertOpOffsetsSizesStridesFolder final
     auto disable_attrs = to_vector(op->getDiscardableAttrs());
     auto new_op = rewriter.replaceOpWithNewOp<InsertOp>(
         op, op.getSrc(), op.getDst(), mixed_offsets, op.getStaticSizes(),
-        op.getStaticStrides(), op.getDstShape(), op.getDstLayout());
+        op.getStaticStrides(), op.getDstShape(), op.getDstLayout(),
+        op.getUpperBounds());
     new_op->setDiscardableAttrs(disable_attrs);
     return success();
   }

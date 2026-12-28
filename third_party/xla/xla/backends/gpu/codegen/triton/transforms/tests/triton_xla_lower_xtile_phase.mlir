@@ -82,3 +82,21 @@ xtile.entry_func @phase_with_barrier(
   }
   xtile.return
 }
+
+// -----
+
+xtile.entry_func @insert_with_upper_bounds(%input: memref<10xf32>, %output: memref<64xf32>, %tile_id: index) {
+  %c0 = arith.constant 0 : index
+  %c10 = arith.constant 10 : index
+  %ub = arith.addi %tile_id, %c10 : index
+  %tile = xtile.extract %input[%c0][32][1] : memref<10xf32> -> tensor<32xf32>
+  xtile.insert %tile into %output[%tile_id][32][1] upper_bounds[%ub] : tensor<32xf32> -> memref<64xf32>
+  xtile.return
+}
+
+// CHECK-LABEL: func.func @insert_with_upper_bounds(
+// CHECK-SAME:    %[[IN:.*]]: !tt.ptr<f32>, %[[OUT:.*]]: !tt.ptr<f32>) {
+// CHECK:         %[[UB:.*]] = arith.addi %[[PID:.*]], %{{.*}} : index
+// CHECK:         %[[TILE:.*]] = triton_xla.extract from %[[IN]] as memref<10xf32, #xtile.layout<[0]>> [0] [32] [1] : tensor<32xf32>
+// CHECK:         triton_xla.insert %[[TILE]] into %[[OUT]] as memref<64xf32, #xtile.layout<[0]>> [%[[PID]]] [32] [1] upper_bounds[%[[UB]]] : tensor<32xf32>
+// CHECK:         return

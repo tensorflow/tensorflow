@@ -275,12 +275,13 @@ std::pair<mlir::Value, mlir::Value> CreateTensorOfPointersAndMask(
     llvm::ArrayRef<int64_t> original_shape, llvm::ArrayRef<int64_t> layout,
     mlir::ValueRange offsets, llvm::ArrayRef<int64_t> sizes,
     llvm::ArrayRef<int64_t> strides, llvm::ArrayRef<unsigned> reduced_dims,
-    llvm::ArrayRef<int64_t> tile_shape) {
+    llvm::ArrayRef<int64_t> tile_shape, mlir::ValueRange upper_bounds) {
   CHECK_EQ(original_shape.size(), layout.size());
   CHECK_EQ(original_shape.size(), offsets.size());
   CHECK_EQ(original_shape.size(), sizes.size());
   CHECK_EQ(original_shape.size(), strides.size());
   CHECK_EQ(original_shape.size(), reduced_dims.size() + tile_shape.size());
+  CHECK(upper_bounds.empty() || upper_bounds.size() == original_shape.size());
 
   llvm::SmallVector<int64_t> shape_strides =
       ComputeStrides(original_shape, layout);
@@ -300,6 +301,20 @@ std::pair<mlir::Value, mlir::Value> CreateTensorOfPointersAndMask(
 
   llvm::SmallVector<mlir::Value> cast_offsets =
       IndexCast(builder, i64_type, offsets);
+  llvm::SmallVector<mlir::Value> cast_upper_bounds =
+      IndexCast(builder, i64_type, upper_bounds);
+  const bool has_upper_bounds = !upper_bounds.empty();
+  auto get_upper_bound = [&](unsigned dim) -> mlir::Value {
+    mlir::Value static_upper_bound =
+        arith::ConstantIntOp::create(builder, i64_type, original_shape[dim]);
+    if (!has_upper_bounds) {
+      return static_upper_bound;
+    }
+    mlir::Value clamped = arith::MinSIOp::create(builder, static_upper_bound,
+                                                 cast_upper_bounds[dim]);
+    return arith::MaxSIOp::create(
+        builder, arith::ConstantIntOp::create(builder, i64_type, 0), clamped);
+  };
 
   mlir::Value range_tile, mask_tile;
   for (auto [i, dim] : llvm::enumerate(retained_dims)) {
@@ -320,13 +335,14 @@ std::pair<mlir::Value, mlir::Value> CreateTensorOfPointersAndMask(
 
     // Create a mask for values that are inside bounds, unless every accessed
     // element `offset + i * stride` is provably within `[0, original_shape)`,
-    // in which case the mask would be all-true.
-    if (!IsGuaranteedInBounds(offsets[dim], sizes[dim], strides[dim],
+    // in which case the mask would be all-true. When dynamic `upper_bounds` are
+    // provided, always emit the mask against `upper_bounds[dim]` clamped to
+    // `[0, original_shape[dim]]`.
+    if (has_upper_bounds ||
+        !IsGuaranteedInBounds(offsets[dim], sizes[dim], strides[dim],
                               original_shape[dim])) {
-      mlir::Value upper_bound =
-          arith::ConstantIntOp::create(builder, i64_type, original_shape[dim]);
-      upper_bound =
-          arith::SubIOp::create(builder, upper_bound, cast_offsets[dim]);
+      mlir::Value upper_bound = arith::SubIOp::create(
+          builder, get_upper_bound(dim), cast_offsets[dim]);
       upper_bound = ttir::SplatOp::create(builder, i64_tile_type, upper_bound);
       mlir::Value mask_right = arith::CmpIOp::create(
           builder, arith::CmpIPredicate::slt, range, upper_bound);
@@ -356,12 +372,12 @@ std::pair<mlir::Value, mlir::Value> CreateTensorOfPointersAndMask(
 
   mlir::Value reduced_mask;
   for (unsigned dim : reduced_dims) {
-    if (!IsGuaranteedInBounds(offsets[dim], sizes[dim], strides[dim],
+    if (has_upper_bounds ||
+        !IsGuaranteedInBounds(offsets[dim], sizes[dim], strides[dim],
                               original_shape[dim])) {
-      mlir::Value upper_bound =
-          arith::ConstantIntOp::create(builder, i64_type, original_shape[dim]);
-      mlir::Value mask_right = arith::CmpIOp::create(
-          builder, arith::CmpIPredicate::slt, cast_offsets[dim], upper_bound);
+      mlir::Value mask_right =
+          arith::CmpIOp::create(builder, arith::CmpIPredicate::slt,
+                                cast_offsets[dim], get_upper_bound(dim));
 
       mlir::Value lower_bound =
           arith::ConstantIntOp::create(builder, i64_type, 0);

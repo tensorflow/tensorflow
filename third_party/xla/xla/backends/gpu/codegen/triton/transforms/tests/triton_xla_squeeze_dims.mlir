@@ -298,6 +298,27 @@ func.func @squeeze_insert(
 
 // -----
 
+// CHECK-LABEL: func @squeeze_insert_with_upper_bounds(
+// CHECK-SAME: %[[BUFFER:.*]]: memref<4x16x8xf32, #xtile.layout<[2, 1, 0]>>,
+// CHECK-SAME: %[[TILE:.*]]: tensor<4x1x8xf32>,
+// CHECK-SAME: %[[OFFSET:.*]]: index, %[[UB0:.*]]: index, %[[UB1:.*]]: index, %[[UB2:.*]]: index
+func.func @squeeze_insert_with_upper_bounds(
+  %arg0: memref<4x16x8xf32, #xtile.layout<[2, 1, 0]>>,
+  %arg1: tensor<4x1x8xf32>,
+  %offset: index, %ub0: index, %ub1: index, %ub2: index) {
+  // CHECK: %[[REDUCED:.*]] = triton_xla.squeeze_dims %[[TILE]]
+  // CHECK-SAME: <axis = 1> : tensor<4x1x8xf32> -> tensor<4x8xf32>
+  // CHECK: xtile.insert %[[REDUCED]] into %[[BUFFER]]
+  // CHECK-SAME: upper_bounds[%[[UB0]], %[[UB1]], %[[UB2]]]
+  // CHECK-SAME: tensor<4x8xf32> -> memref<4x16x8xf32, #xtile.layout<[2, 1, 0]>>
+  xtile.insert %arg1 into %arg0[%offset, %offset, %offset][4, 1, 8][1, 1, 1]
+    upper_bounds[%ub0, %ub1, %ub2]
+    : tensor<4x1x8xf32> -> memref<4x16x8xf32, #xtile.layout<[2, 1, 0]>>
+  return
+}
+
+// -----
+
 // CHECK-LABEL: func @squeeze_insert_unit_tensor
 func.func @squeeze_insert_unit_tensor(
   %arg0: memref<1x1xf32,#xtile.layout<[0, 1]>>,
