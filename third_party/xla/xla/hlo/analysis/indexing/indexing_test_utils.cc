@@ -37,7 +37,6 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "llvm/ADT/STLExtras.h"
-#include "mlir/Support/LLVM.h"
 #include "xla/hlo/analysis/indexing/indexing_analysis.h"
 #include "xla/hlo/analysis/indexing/indexing_map.h"
 #include "xla/hlo/analysis/indexing/symbolic_expr.h"

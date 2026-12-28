@@ -31,14 +31,13 @@ limitations under the License.
 #include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/raw_ostream.h"
-#include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/MLIRContext.h"
-#include "mlir/Support/LLVM.h"
 #include "xla/hlo/analysis/indexing/indexing_map.h"
 #include "xla/hlo/analysis/indexing/symbolic_expr.h"
 #include "xla/hlo/analysis/indexing/symbolic_map.h"
@@ -48,10 +47,10 @@ limitations under the License.
 namespace xla {
 namespace {
 
+using llvm::ArrayRef;
 using llvm::SmallVector;
 using llvm::SmallVectorImpl;
 using llvm::StringRef;
-using mlir::ArrayRef;
 
 enum class Delimeter { kParen, kBracket, kBrace };
 

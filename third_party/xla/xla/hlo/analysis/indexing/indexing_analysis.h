@@ -22,16 +22,15 @@ limitations under the License.
 #include <ostream>
 #include <string>
 #include <utility>
-#include <variant>
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "llvm/ADT/SmallBitVector.h"
 #include "llvm/ADT/SmallVector.h"
 #include "mlir/IR/MLIRContext.h"
-#include "mlir/IR/Value.h"
 #include "xla/hlo/analysis/indexing/indexing_map.h"
 #include "xla/hlo/analysis/indexing/symbolic_expr.h"
 #include "xla/hlo/analysis/interval.h"
@@ -107,36 +106,15 @@ IndexingMap ComputeEpilogueInputToOutputIndexing(
     HloInstructionAdaptor epilogue_parent, HloInstructionAdaptor epilogue_root,
     mlir::MLIRContext* mlir_context);
 
-// Type for referencing either an HloInstruction or MLIR Value
-using InstructionRef = std::variant<const HloInstruction*, mlir::Value>;
-
-// Indexing of the runtime variable of the HLO instruction or MLIR operation.
+// Indexing of a runtime variable of an HLO instruction.
 struct RuntimeVarIndexing {
-  // Instruction reference. Can be either HloInstruction* (for XLA HLO) or
-  // mlir::Value (for StableHLO/MLIR). Note that while in trivial cases it
-  // points to one of the operands of the instruction, with multiple
-  // instructions and fusions it may point to an arbitrary instruction in the
-  // computation.
-  InstructionRef instruction_ref;
+  // While in trivial cases this points to one of the operands of the
+  // instruction, with multiple instructions and fusions it may point to an
+  // arbitrary instruction in the computation.
+  const HloInstruction* hlo = nullptr;
 
   // Output-to-input indexing map from the instruction to the output.
   IndexingMap map;
-
-  // Accessor for HloInstruction*
-  const HloInstruction* hlo() const {
-    if (auto* hlo = std::get_if<const HloInstruction*>(&instruction_ref)) {
-      return *hlo;
-    }
-    return nullptr;
-  }
-
-  // Accessor for MLIR operations
-  mlir::Operation* mlir_op() const {
-    if (auto* val = std::get_if<mlir::Value>(&instruction_ref)) {
-      return val->getDefiningOp();
-    }
-    return nullptr;
-  }
 
   std::string ToString() const;
 
@@ -232,11 +210,6 @@ GroupedByOpIndexing ComputeGroupedOutputToInputIndexing(
 llvm::SmallVector<IndexingMap, 4> MapLogicalToLinearizedPhysicalShape(
     absl::Span<const HloInstruction* const> operands,
     mlir::MLIRContext* mlir_context);
-
-// Optimizes a runtime variable if it's possible to replace it with a constant.
-std::optional<SymbolicExpr> OptimizeRTVar(const RuntimeVarIndexing& rt_var,
-                                          const Interval& feasible_values,
-                                          mlir::MLIRContext* mlir_context);
 
 // Computes the indexing map from logical to linearized physical shape for each
 // operand and adds them to `result`. `result` may be non-empty when this

@@ -33,6 +33,7 @@ limitations under the License.
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/MapVector.h"
@@ -43,7 +44,6 @@ limitations under the License.
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Support/raw_ostream.h"
 #include "mlir/IR/MLIRContext.h"
-#include "mlir/Support/LLVM.h"
 #include "xla/hlo/analysis/indexing/symbolic_expr.h"
 #include "xla/hlo/analysis/indexing/symbolic_map.h"
 #include "xla/hlo/analysis/interval.h"
@@ -170,10 +170,6 @@ class SymbolicExprSimplifier {
   // Attempts to simplify the expression, but doesn't attempt to simplify the
   // result further.
   SymbolicExpr SimplifyOnce(SymbolicExpr expr);
-
-  // Simplifies the expression using MLIR's simplifier, except for mods.
-  SymbolicExpr SimplifyWithMlir(SymbolicExpr expr, int num_dims,
-                                int num_symbols);
 
   bool SimplifyConstraintRangeOnce(SymbolicExpr* expr, Interval* range);
   bool SimplifyConstraintRange(SymbolicExpr* expr, Interval* range);

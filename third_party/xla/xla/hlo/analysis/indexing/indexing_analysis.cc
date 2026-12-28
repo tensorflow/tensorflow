@@ -25,7 +25,6 @@ limitations under the License.
 #include <sstream>
 #include <string>
 #include <utility>
-#include <variant>
 #include <vector>
 
 #include "absl/algorithm/container.h"
@@ -37,15 +36,12 @@ limitations under the License.
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallBitVector.h"
 #include "llvm/ADT/SmallVector.h"
-#include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/MLIRContext.h"
-#include "mlir/IR/Matchers.h"
-#include "mlir/IR/Operation.h"
-#include "mlir/Support/LLVM.h"
-#include "stablehlo/dialect/StablehloOps.h"
 #include "xla/hlo/analysis/indexing/indexing_analysis_utils.h"
 #include "xla/hlo/analysis/indexing/indexing_map.h"
 #include "xla/hlo/analysis/indexing/indexing_map_serialization.h"
@@ -93,7 +89,7 @@ HloInstructionIndexing CreateUnknownIndexing(int64_t count = 1) {
 //   into `idx`.
 struct HLORTVar {
   Interval feasible_values;
-  InstructionRef hlo;
+  const HloInstruction* hlo;
   SymbolicMap map;
   DimensionVector dim_upper_bounds;
 };
@@ -103,26 +99,13 @@ bool operator==(const HLORTVar& lhs, const HLORTVar& rhs) {
          lhs.map == rhs.map;
 }
 
-std::optional<int64_t> GetIntOrSplatIntValue(mlir::Attribute attr) {
-  if (auto int_attr = mlir::dyn_cast<mlir::IntegerAttr>(attr)) {
-    return int_attr.getInt();
+std::optional<SymbolicExpr> OptimizeRTVar(const RuntimeVarIndexing& rt_var,
+                                          const Interval& feasible_values,
+                                          MLIRContext* mlir_context) {
+  if (!rt_var.hlo) {
+    return std::nullopt;
   }
-  if (auto splat = mlir::dyn_cast<mlir::SplatElementsAttr>(attr)) {
-    if (auto element_attr = mlir::dyn_cast_or_null<mlir::IntegerAttr>(
-            splat.getSplatValue<mlir::Attribute>())) {
-      return element_attr.getInt();
-    }
-  }
-  return std::nullopt;
-}
-
-}  // namespace
-
-std::optional<SymbolicExpr> OptimizeHloRTVar(const HloInstruction* hlo,
-                                             const RuntimeVarIndexing& rt_var,
-                                             const Interval& feasible_values,
-                                             MLIRContext* mlir_context) {
-  if (auto constant_expr = DynCast<HloConstantInstruction>(hlo)) {
+  if (auto constant_expr = DynCast<HloConstantInstruction>(rt_var.hlo)) {
     if (rt_var.map.GetSymbolicMap().IsConstant()) {
       const auto idx = rt_var.map.GetSymbolicMap().GetConstantResults();
       auto const_value = constant_expr->literal().GetIntegralAsS64(idx).value();
@@ -132,50 +115,13 @@ std::optional<SymbolicExpr> OptimizeHloRTVar(const HloInstruction* hlo,
       return CreateSymbolicConstant(const_value, mlir_context);
     }
   }
-  if (auto iota_expr = DynCast<HloIotaInstruction>(hlo)) {
+  if (auto iota_expr = DynCast<HloIotaInstruction>(rt_var.hlo)) {
     auto iota_dimension = iota_expr->iota_dimension();
     CHECK(iota_dimension < rt_var.map.GetSymbolicMap().GetNumResults());
     return rt_var.map.GetSymbolicMap().GetResult(iota_dimension);
   }
   return std::nullopt;
 }
-
-std::optional<SymbolicExpr> OptimizeMlirRTVar(mlir::Operation* op,
-                                              const RuntimeVarIndexing& rt_var,
-                                              const Interval& feasible_values,
-                                              MLIRContext* mlir_context) {
-  mlir::Attribute attr;
-  if (mlir::matchPattern(op, mlir::m_Constant(&attr))) {
-    auto int_val = GetIntOrSplatIntValue(attr);
-    if (int_val.has_value()) {
-      if (!feasible_values.Contains(*int_val)) {
-        return std::nullopt;
-      }
-      return CreateSymbolicConstant(*int_val, mlir_context);
-    }
-  }
-  if (auto iota_op = llvm::dyn_cast<mlir::stablehlo::IotaOp>(op)) {
-    int64_t iota_dim = iota_op.getIotaDimension();
-    if (iota_dim < rt_var.map.GetSymbolicMap().GetNumResults()) {
-      return rt_var.map.GetSymbolicMap().GetResult(iota_dim);
-    }
-  }
-  return std::nullopt;
-}
-
-std::optional<SymbolicExpr> OptimizeRTVar(const RuntimeVarIndexing& rt_var,
-                                          const Interval& feasible_values,
-                                          MLIRContext* mlir_context) {
-  if (const HloInstruction* hlo = rt_var.hlo()) {
-    return OptimizeHloRTVar(hlo, rt_var, feasible_values, mlir_context);
-  }
-  if (auto* op = rt_var.mlir_op()) {
-    return OptimizeMlirRTVar(op, rt_var, feasible_values, mlir_context);
-  }
-  return std::nullopt;
-}
-
-namespace {
 
 std::vector<IndexingMap::Variable> ConvertHLORTVarsToRTVars(
     const std::vector<HLORTVar>& hlo_rt_vars) {
@@ -1903,8 +1849,7 @@ OperandIndexing ComposeOperandIndexing(const OperandIndexing& first,
                            second.runtime_variables().size());
   for (const auto& rt_var : second.runtime_variables()) {
     IndexingMap combined_map = ComposeIndexingMaps(first.map(), rt_var.map);
-    combined_runtime.push_back(
-        RuntimeVarIndexing{rt_var.instruction_ref, combined_map});
+    combined_runtime.push_back(RuntimeVarIndexing{rt_var.hlo, combined_map});
   }
   combined_runtime.insert(combined_runtime.end(),
                           first.runtime_variables().begin(),
@@ -1928,65 +1873,22 @@ OperandIndexing ComposeOperandIndexing(const OperandIndexing& first,
 }
 
 std::string RuntimeVarIndexing::ToString() const {
-  // Handle both HLO and MLIR operations producing a unified enough format to
-  // avoid duplication in tests.
+  if (hlo == nullptr) {
+    return absl::StrCat("<null hlo>; ", xla::ToString(map));
+  }
   std::string instruction_str;
-  if (auto* hlo = std::get_if<const HloInstruction*>(&instruction_ref)) {
-    if (*hlo) {
-      // For HLO, print simplified format for parameter and constant
-      if ((*hlo)->opcode() == HloOpcode::kParameter) {
-        instruction_str =
-            absl::StrCat("parameter(", (*hlo)->parameter_number(), ")");
-      } else if ((*hlo)->opcode() == HloOpcode::kConstant) {
-        instruction_str = "constant";
-        // Print constant value for scalar constants
-        const xla::Literal& literal = (*hlo)->literal();
-        if (xla::ShapeUtil::IsScalar(literal.shape())) {
-          instruction_str =
-              absl::StrCat("constant(", literal.ToStringWithoutShape(), ")");
-        }
-      } else {
-        instruction_str = (*hlo)->name();
-      }
-    } else {
-      instruction_str = "<null hlo>";
+  if (hlo->opcode() == HloOpcode::kParameter) {
+    instruction_str = absl::StrCat("parameter(", hlo->parameter_number(), ")");
+  } else if (hlo->opcode() == HloOpcode::kConstant) {
+    instruction_str = "constant";
+    // Print constant value for scalar constants.
+    const xla::Literal& literal = hlo->literal();
+    if (xla::ShapeUtil::IsScalar(literal.shape())) {
+      instruction_str =
+          absl::StrCat("constant(", literal.ToStringWithoutShape(), ")");
     }
-  } else if (auto* val = std::get_if<mlir::Value>(&instruction_ref)) {
-    if (*val) {
-      if (auto* op = val->getDefiningOp()) {
-        // Try to extract constant value for stablehlo/mhlo constant ops
-        llvm::StringRef op_name = op->getName().getStringRef();
-        if (op_name == "stablehlo.constant" || op_name == "mhlo.constant") {
-          instruction_str = "constant";
-          if (auto attr = op->getAttrOfType<mlir::DenseElementsAttr>("value")) {
-            if (attr.isSplat() && attr.getNumElements() == 1) {
-              // Scalar constant - print the value
-              auto elem_type = attr.getElementType();
-              if (elem_type.isSignlessInteger()) {
-                instruction_str = absl::StrCat(
-                    "constant(",
-                    attr.getSplatValue<llvm::APInt>().getSExtValue(), ")");
-              } else if (elem_type.isF32()) {
-                instruction_str =
-                    absl::StrCat("constant(", attr.getSplatValue<float>(), ")");
-              } else if (elem_type.isF64()) {
-                instruction_str = absl::StrCat(
-                    "constant(", attr.getSplatValue<double>(), ")");
-              }
-            }
-          }
-        } else {
-          instruction_str = op_name.str();
-        }
-      } else {
-        // Block argument is print as "parameter(N)" to match HLO format.
-        auto block_arg = llvm::cast<mlir::BlockArgument>(*val);
-        instruction_str =
-            absl::StrCat("parameter(", block_arg.getArgNumber(), ")");
-      }
-    } else {
-      instruction_str = "<null value>";
-    }
+  } else {
+    instruction_str = hlo->name();
   }
   return absl::StrCat(instruction_str, "; ", xla::ToString(map));
 }
