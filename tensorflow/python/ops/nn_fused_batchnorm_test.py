@@ -730,6 +730,29 @@ class BatchNormalizationTest(test.TestCase):
           self.assertAllEqual(self.evaluate(outputs.reserve_space_1), [0, 0])
           self.assertAllEqual(self.evaluate(outputs.reserve_space_2), [0, 0])
 
+  def testReserveSpaceDeterministicForInference(self):
+    # In CPU inference mode the saved mean and variance are not computed from
+    # x. They must not be uninitialized memory, so every run gives the same
+    # values. The oneDNN kernel returns the given mean and variance, the Eigen
+    # kernel zeros.
+    scale = constant_op.constant([1.0, 1.0])
+    results = []
+    with self.cached_session(use_gpu=False):
+      for i in range(3):
+        outputs = gen_nn_ops.fused_batch_norm_v3(
+            array_ops.ones([1, 4, 4, 2]) * i,
+            scale,
+            scale,
+            scale,
+            scale,
+            is_training=False,
+        )
+        results.append(
+            self.evaluate([outputs.reserve_space_1, outputs.reserve_space_2])
+        )
+    for result in results[1:]:
+      self.assertAllEqual(result, results[0])
+
   def testEagerShapeErrors(self):
     if test_util.is_xla_enabled():
       self.skipTest("Error strings differ when compiled with XLA.")
