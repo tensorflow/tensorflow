@@ -141,8 +141,8 @@ __global__ void lstm_gates(const T* gates, const T* b, const T* cs_prev,
   //
   // 'cid' is the index assigned to this thread.
   //
-  const int gid = batch_id * cell_size * 4 + act_id;
-  const int cid = batch_id * cell_size + act_id;
+  const int64_t gid = static_cast<int64_t>(batch_id) * cell_size * 4 + act_id;
+  const int64_t cid = static_cast<int64_t>(batch_id) * cell_size + act_id;
   Eigen::internal::scalar_logistic_op<T> sigmoid_op;
   Eigen::internal::scalar_tanh_op<T> tanh_op;
   Eigen::scalar_clip_op<T> clip_op;
@@ -317,8 +317,8 @@ __global__ void lstm_gates_bprop(
 
   if (batch_id >= batch_size || act_id >= cell_size) return;
 
-  const int gid = batch_id * cell_size * 4 + act_id;
-  const int cid = batch_id * cell_size + act_id;
+  const int64_t gid = static_cast<int64_t>(batch_id) * cell_size * 4 + act_id;
+  const int64_t cid = static_cast<int64_t>(batch_id) * cell_size + act_id;
 
   const T one = static_cast<T>(1.0f);
 
