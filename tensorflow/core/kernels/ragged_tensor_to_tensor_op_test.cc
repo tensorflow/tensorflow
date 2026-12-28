@@ -913,6 +913,50 @@ TEST_F(RaggedTensorToTensorOpTest, InnerRowSplitRankRejected) {
             std::string::npos);
 }
 
+TEST_F(RaggedTensorToTensorOpTest, LargeOutputDoesNotOverflowElementSize) {
+  // Regression test for a signed 32-bit integer overflow in SetOutput(). When
+  // the output tensor has more than INT32_MAX elements, per-row offsets
+  // computed as `index * value_element_size` must be evaluated in 64-bit
+  // arithmetic. Here the inner (dense) element size is 2^20 and the output has
+  // 2049 * 2^20 == 2,148,532,224 (> INT32_MAX) elements, so computing those
+  // offsets in 32-bit `int` would wrap to a negative value, bypass the bounds
+  // checks, and write ~2 GiB before the output buffer. The op must instead run
+  // cleanly and fill row 2048 with the single value row and every other row
+  // with the default value.
+  //
+  // Note: this allocates a ~2.001 GiB output tensor.
+  if (sizeof(void*) < 8) {
+    GTEST_SKIP() << "Requires a 64-bit address space.";
+  }
+  constexpr int64_t kInner = 1 << 20;  // 2^20 == 1048576
+  constexpr int kRows = 2049;          // kRows * kInner > INT32_MAX
+  std::vector<int32_t> row_splits(kRows + 1, 0);
+  row_splits[kRows] = 1;  // rows 0..2047 are empty; row 2048 has one element.
+
+  BuildRaggedTensorToTensorGraph<uint8_t, int32_t>(
+      TensorShape({kRows, 1, kInner}),  // shape
+      {"ROW_SPLITS"},                   // row_partition_types
+      ShapeAndValues<uint8_t>{TensorShape({1, kInner}),
+                              std::vector<uint8_t>(kInner, 7)},  // values
+      createScalar<uint8_t>(0),                     // default_value
+      {ShapeAndValues<int32_t>{TensorShape({kRows + 1}), row_splits}}
+      // row_partition_tensors
+  );
+
+  TF_ASSERT_OK(RunOpKernel());
+
+  const Tensor& output = *GetOutput(0);
+  ASSERT_EQ(output.NumElements(), static_cast<int64_t>(kRows) * kInner);
+  auto flat = output.flat<uint8_t>();
+  // Rows 0..2047 are padded with the default value (0).
+  EXPECT_EQ(flat(0), 0);
+  EXPECT_EQ(flat(2047 * kInner), 0);
+  EXPECT_EQ(flat(2048 * kInner - 1), 0);
+  // Row 2048 holds the single value row (all 7s).
+  EXPECT_EQ(flat(2048 * kInner), 7);
+  EXPECT_EQ(flat(2049 * kInner - 1), 7);
+}
+
 TEST_F(RaggedTensorToTensorOpTest, ValueRowIdsRankRejected) {
   BuildRaggedTensorToTensorGraph<float, int32_t>(
       TensorShape({1, 1}),                 // shape

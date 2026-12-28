@@ -606,7 +606,12 @@ class RaggedTensorToTensorOp : public RaggedTensorToTensorBaseOp<INDEX_TYPE> {
 
     TensorShape element_shape = output_tensor->shape();
     element_shape.RemoveDimRange(0, ragged_rank + 1);
-    int value_element_size = element_shape.num_elements();
+    // Use int64_t for the element size and all derived offsets: the output
+    // tensor can hold more than INT32_MAX elements, so computing byte/element
+    // offsets such as `dst_i * value_element_size` in 32-bit arithmetic can
+    // overflow and wrap to a negative value, bypassing the bounds checks below
+    // and producing an out-of-bounds read/write.
+    int64_t value_element_size = element_shape.num_elements();
     size_t output_index_size = output_index.size();
 
     // Validate that output_index (derived from row_splits) does not reference
@@ -649,12 +654,18 @@ class RaggedTensorToTensorOp : public RaggedTensorToTensorBaseOp<INDEX_TYPE> {
     // Loop through the output_index vector, finding contiguous regions that
     // should be copied.  Once we find the end of a contiguous region, copy it
     // and add any necessary padding (with default_value).
-    INDEX_TYPE src_start = 0;  // Start of contiguous region (in values)
-    INDEX_TYPE dst_start = 0;  // Destination for contiguous region (in output)
-    INDEX_TYPE dst_end = 0;    // Destination for contiguous region (in output)
-    for (INDEX_TYPE src_i = 0; src_i <= output_index_size; ++src_i) {
+    // Use 64-bit indices for the loop counters and destination positions so
+    // that offsets computed from them cannot overflow or be truncated when
+    // INDEX_TYPE is int32 and the output has more than INT32_MAX elements.
+    int64_t src_start = 0;  // Start of contiguous region (in values)
+    int64_t dst_start = 0;  // Destination for contiguous region (in output)
+    int64_t dst_end = 0;    // Destination for contiguous region (in output)
+    for (int64_t src_i = 0; src_i <= static_cast<int64_t>(output_index_size);
+         ++src_i) {
       // dst_i is the destination where the value at src_i should be copied.
-      INDEX_TYPE dst_i = src_i < output_index_size ? output_index[src_i] : -1;
+      int64_t dst_i = src_i < static_cast<int64_t>(output_index_size)
+                          ? output_index[src_i]
+                          : -1;
       if (dst_i >= 0) {
         OP_REQUIRES(
             context,
@@ -685,8 +696,8 @@ class RaggedTensorToTensorOp : public RaggedTensorToTensorBaseOp<INDEX_TYPE> {
         // Copy the contiguous region.
         const VALUE_TYPE* src = values_base + src_start * value_element_size;
         VALUE_TYPE* dst = output_base + dst_start * value_element_size;
-        INDEX_TYPE nvals = (dst_end - dst_start) * value_element_size;
-        copy_array<VALUE_TYPE, INDEX_TYPE>(dst, src, nvals);
+        int64_t nvals = (dst_end - dst_start) * value_element_size;
+        copy_array<VALUE_TYPE, int64_t>(dst, src, nvals);
       }
 
       // Add any necessary padding (w/ default_value).
@@ -706,8 +717,8 @@ class RaggedTensorToTensorOp : public RaggedTensorToTensorBaseOp<INDEX_TYPE> {
         } else {
           while (dst_i > dst_end) {
             VALUE_TYPE* dst = output_base + dst_end * value_element_size;
-            copy_array<VALUE_TYPE, INDEX_TYPE>(dst, default_value,
-                                               value_element_size);
+            copy_array<VALUE_TYPE, int64_t>(dst, default_value,
+                                            value_element_size);
             ++dst_end;
           }
         }
