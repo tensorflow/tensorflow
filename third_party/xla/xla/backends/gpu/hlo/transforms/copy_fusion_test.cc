@@ -17,13 +17,16 @@ limitations under the License.
 
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
+#include "absl/strings/string_view.h"
 #include "xla/backends/gpu/hlo/analysis/gpu_fusible.h"
+#include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_sharding.h"
@@ -625,11 +628,13 @@ TEST_F(CopyFusionTest, CopyFusionWithFusionReturningTupleAndOtherUser) {
   SCOPED_TRACE(module->ToString());
   const HloInstruction* root = module->entry_computation()->root_instruction();
   const HloInstruction* fusion = nullptr;
-  ASSERT_THAT(root,
-              GmockMatch(m::Tuple(m::Copy(), m::Bitcast(),
-                                  m::GetTupleElement(m::Fusion(&fusion)))));
-  EXPECT_THAT(fusion->fused_expression_root(),
-              GmockMatch(m::Tuple(m::Negate(), m::Negate(), m::Copy())));
+  ASSERT_THAT(root, GmockMatch(m::Tuple(
+                        m::GetTupleElement(m::Fusion(&fusion)),
+                        m::Bitcast(m::Copy(m::GetTupleElement(m::Fusion()))),
+                        m::GetTupleElement(m::Fusion()))));
+  EXPECT_THAT(
+      fusion->fused_expression_root(),
+      GmockMatch(m::Tuple(m::Negate(), m::Negate(), m::Copy(), m::Copy())));
 }
 
 TEST_F(CopyFusionTest, FusionFitsInBudget) {
@@ -894,6 +899,408 @@ TEST_F(CopyFusionTest, CopyFusionSkipsNonMofTupleFusion) {
     })")));
   ASSERT_OK_AND_ASSIGN(bool changed, cf_.Run(module.get()));
   EXPECT_FALSE(changed);
+}
+
+TEST_F(CopyFusionTest, CopyFusionSharedBitcastWithCopyAndOtherUser) {
+  ASSERT_OK_AND_ASSIGN(
+      auto module, ParseAndReturnVerifiedModule(absl::StrCat(kModulePrefix, R"(
+    fused_computation {
+      p0 = f32[16,32]{1,0} parameter(0)
+      ROOT neg = f32[16,32]{1,0} negate(p0)
+    }
+
+    ENTRY main {
+      p0 = f32[16,32]{1,0} parameter(0)
+      fusion = f32[16,32]{1,0} fusion(p0), kind=kLoop, calls=fused_computation
+      bitcast = s32[512]{0} bitcast(fusion)
+      copy.0 = s32[512]{0} copy(bitcast)
+      copy.1 = s32[512]{0} copy(bitcast)
+      ROOT t = (s32[512]{0}, s32[512]{0}, s32[512]{0}) tuple(bitcast, copy.0, copy.1)
+    })")));
+  ASSERT_OK_AND_ASSIGN(bool changed, cf_.Run(module.get()));
+  EXPECT_TRUE(changed);
+  SCOPED_TRACE(module->ToString());
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  const HloInstruction* fusion = nullptr;
+  ASSERT_THAT(root, GmockMatch(m::Tuple(
+                        m::Bitcast(m::GetTupleElement(m::Fusion(&fusion), 0)),
+                        m::Bitcast(m::GetTupleElement(m::Fusion(), 1)),
+                        m::Bitcast(m::GetTupleElement(m::Fusion(), 2)))));
+  EXPECT_THAT(fusion->fused_expression_root(),
+              GmockMatch(m::Tuple(m::Negate(), m::Copy(m::Negate()),
+                                  m::Copy(m::Negate()))));
+}
+
+TEST_F(CopyFusionTest, CopyFusionSkipsGteWithControlDependency) {
+  ASSERT_OK_AND_ASSIGN(
+      auto module, ParseAndReturnVerifiedModule(absl::StrCat(kModulePrefix, R"(
+    fused_computation {
+      p0 = f32[16,32]{1,0} parameter(0)
+      neg.0 = f32[16,32]{1,0} negate(p0)
+      neg.1 = f32[16,32]{1,0} negate(neg.0)
+      ROOT tuple = (f32[16,32]{1,0}, f32[16,32]{1,0}) tuple(neg.0, neg.1)
+    }
+
+    ENTRY main {
+      p0 = f32[16,32]{1,0} parameter(0)
+      fusion = (f32[16,32]{1,0}, f32[16,32]{1,0}) fusion(p0), kind=kLoop, calls=fused_computation
+      gte.0 = f32[16,32]{1,0} get-tuple-element(fusion), index=0, control-predecessors={p0}
+      copy.0 = f32[16,32]{1,0} copy(gte.0)
+      gte.1 = f32[16,32]{1,0} get-tuple-element(fusion), index=1
+      ROOT t = (f32[16,32]{1,0}, f32[16,32]{1,0}) tuple(copy.0, gte.1)
+    })")));
+  ASSERT_OK_AND_ASSIGN(bool changed, cf_.Run(module.get()));
+  EXPECT_FALSE(changed);
+}
+
+TEST_F(CopyFusionTest, CopyFusionInsideThreadBlockSpecialized) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(
+                                        absl::StrCat(kModulePrefix, R"hlo(
+    nested_single {
+      p0 = f32[16,32]{1,0} parameter(0)
+      ROOT neg = f32[16,32]{1,0} negate(p0)
+    }
+
+    nested_mof {
+      p0 = f32[16,32]{1,0} parameter(0)
+      n0 = f32[16,32]{1,0} negate(p0)
+      a0 = f32[16,32]{1,0} abs(p0)
+      ROOT t = (f32[16,32]{1,0}, f32[16,32]{1,0}) tuple(n0, a0)
+    }
+
+    nested_reduce {
+      p0 = f32[16,64]{1,0} parameter(0)
+      z = f32[] constant(0.0)
+      ROOT red = f32[16]{0} reduce(p0, z), dimensions={1},
+        to_apply=scalar_add_computation
+    }
+
+    horizontal_fusion_computation {
+      p0 = f32[16,32]{1,0} parameter(0)
+      p1 = f32[16,64]{1,0} parameter(1)
+      f0 = f32[16,32]{1,0} fusion(p0), kind=kLoop, calls=nested_single
+      f1 = (f32[16,32]{1,0}, f32[16,32]{1,0}) fusion(p0), kind=kLoop, calls=nested_mof
+      f1_0 = f32[16,32]{1,0} get-tuple-element(f1), index=0
+      f1_1 = f32[16,32]{1,0} get-tuple-element(f1), index=1
+      f2 = f32[16]{0} fusion(p1), kind=kInput, calls=nested_reduce
+      ROOT out = (f32[16,32]{1,0}, f32[16,32]{1,0}, f32[16,32]{1,0}, f32[16]{0})
+          tuple(f0, f1_0, f1_1, f2)
+    }
+
+    ENTRY main {
+      p0 = f32[16,32]{1,0} parameter(0)
+      p1 = f32[16,64]{1,0} parameter(1)
+      hf = (f32[16,32]{1,0}, f32[16,32]{1,0}, f32[16,32]{1,0}, f32[16]{0})
+          fusion(p0, p1), kind=kCustom, calls=horizontal_fusion_computation,
+          backend_config={"fusion_backend_config":{"kind":"__thread_block_specialized"}}
+      g0 = f32[16,32]{1,0} get-tuple-element(hf), index=0
+      g1 = f32[16,32]{1,0} get-tuple-element(hf), index=1
+      g2 = f32[16,32]{1,0} get-tuple-element(hf), index=2
+      g3 = f32[16]{0} get-tuple-element(hf), index=3
+      bc0 = s32[512]{0} bitcast(g0)
+      c0 = s32[512]{0} copy(bc0), sharding={devices=[2]<=[2]}
+      c1 = f32[16,32]{1,0} copy(g1)
+      c2 = f32[16,32]{1,0} copy(g2)
+      c3 = f32[16]{0} copy(g3)
+      ROOT out = (s32[512]{0}, f32[16,32]{1,0}, f32[16,32]{1,0}, f32[16]{0})
+          tuple(c0, c1, c2, c3)
+    })hlo")));
+
+  ASSERT_OK_AND_ASSIGN(bool changed, cf_.Run(module.get()));
+  EXPECT_TRUE(changed);
+  SCOPED_TRACE(module->ToString());
+
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  const HloInstruction* hf = nullptr;
+  ASSERT_THAT(root, GmockMatch(m::Tuple(
+                        m::Bitcast(m::GetTupleElement(m::Fusion(&hf), 4))
+                            .WithSharding("{devices=[2]<=[2]}"),
+                        m::GetTupleElement(m::Fusion(), 5),
+                        m::GetTupleElement(m::Fusion(), 6),
+                        m::Copy(m::GetTupleElement(m::Fusion(), 3)))));
+  EXPECT_EQ(hf->shape().tuple_shapes_size(), 7);
+  const HloInstruction* nested0 = nullptr;
+  const HloInstruction* nested1 = nullptr;
+  ASSERT_THAT(
+      hf->fused_expression_root(),
+      GmockMatch(m::Tuple(m::GetTupleElement(m::Fusion(&nested0), 0),
+                          m::GetTupleElement(m::Fusion(&nested1), 0),
+                          m::GetTupleElement(m::Fusion(), 1), m::Fusion(),
+                          m::GetTupleElement(m::Fusion(), 1),
+                          m::GetTupleElement(m::Fusion(), 2),
+                          m::GetTupleElement(m::Fusion(), 3))));
+  const HloInstruction* fused_copy = nullptr;
+  ASSERT_THAT(
+      nested0->fused_expression_root(),
+      GmockMatch(m::Tuple(m::Negate(), m::Copy(&fused_copy, m::Negate()))));
+  EXPECT_FALSE(fused_copy->has_sharding());
+  EXPECT_THAT(nested1->fused_expression_root(),
+              GmockMatch(m::Tuple(m::Negate(), m::Abs(), m::Copy(m::Negate()),
+                                  m::Copy(m::Abs()))));
+}
+
+TEST_F(CopyFusionTest,
+       CopyFusionInsideThreadBlockSpecializedPerNestedLimitIgnoresOuterLimit) {
+  // Three nested fusions inside one TBS horizontal fusion:
+  // - f0 has 60 copies (1 + 60 = 61 <= 96): folded.
+  // - f1 has 60 copies (1 + 60 = 61 <= 96): folded (outer reaches 123 > 96!).
+  // - f2 has MaxOperandsAndOutputsPerFusion() copies (1 + 96 = 97 > 96):
+  //   skipped.
+  const int64_t per_nested_ok = 60;
+  const int64_t per_nested_over = MaxOperandsAndOutputsPerFusion();
+  ASSERT_GT(2 * (per_nested_ok + 1), MaxOperandsAndOutputsPerFusion());
+
+  auto module = CreateNewVerifiedModule();
+  Shape shape = ShapeUtil::MakeShape(F32, {16, 32});
+
+  auto make_bcast_comp = [&](const std::string& name, float val) {
+    HloComputation::Builder b(name);
+    HloInstruction* c = b.AddInstruction(
+        HloInstruction::CreateConstant(LiteralUtil::CreateR0<float>(val)));
+    b.AddInstruction(HloInstruction::CreateBroadcast(shape, c, {}));
+    return module->AddEmbeddedComputation(b.Build());
+  };
+
+  HloComputation* c0 = make_bcast_comp("nested_0", 0.0f);
+  HloComputation* c1 = make_bcast_comp("nested_1", 1.0f);
+  HloComputation* c2 = make_bcast_comp("nested_2", 2.0f);
+
+  HloComputation::Builder outer_b("horizontal_fusion_computation");
+  HloInstruction* nf0 = outer_b.AddInstruction(HloInstruction::CreateFusion(
+      shape, HloInstruction::FusionKind::kLoop, {}, c0));
+  HloInstruction* nf1 = outer_b.AddInstruction(HloInstruction::CreateFusion(
+      shape, HloInstruction::FusionKind::kLoop, {}, c1));
+  HloInstruction* nf2 = outer_b.AddInstruction(HloInstruction::CreateFusion(
+      shape, HloInstruction::FusionKind::kLoop, {}, c2));
+  HloInstruction* outer_tuple =
+      outer_b.AddInstruction(HloInstruction::CreateTuple({nf0, nf1, nf2}));
+  HloComputation* outer_comp =
+      module->AddEmbeddedComputation(outer_b.Build(outer_tuple));
+
+  HloComputation::Builder entry_b("main");
+  HloInstruction* hf = entry_b.AddInstruction(HloInstruction::CreateFusion(
+      outer_tuple->shape(), HloInstruction::FusionKind::kCustom, {},
+      outer_comp));
+  GpuBackendConfig gpu_config;
+  gpu_config.mutable_fusion_backend_config()->set_kind(
+      kThreadBlockSpecializedFusionKind);
+  ASSERT_OK(hf->set_backend_config(gpu_config));
+
+  HloInstruction* g0 =
+      entry_b.AddInstruction(HloInstruction::CreateGetTupleElement(hf, 0));
+  HloInstruction* g1 =
+      entry_b.AddInstruction(HloInstruction::CreateGetTupleElement(hf, 1));
+  HloInstruction* g2 =
+      entry_b.AddInstruction(HloInstruction::CreateGetTupleElement(hf, 2));
+
+  std::vector<HloInstruction*> root_elems;
+  for (int64_t i = 0; i < per_nested_ok; ++i) {
+    root_elems.push_back(entry_b.AddInstruction(
+        HloInstruction::CreateUnary(shape, HloOpcode::kCopy, g0)));
+  }
+  for (int64_t i = 0; i < per_nested_ok; ++i) {
+    root_elems.push_back(entry_b.AddInstruction(
+        HloInstruction::CreateUnary(shape, HloOpcode::kCopy, g1)));
+  }
+  for (int64_t i = 0; i < per_nested_over; ++i) {
+    root_elems.push_back(entry_b.AddInstruction(
+        HloInstruction::CreateUnary(shape, HloOpcode::kCopy, g2)));
+  }
+  entry_b.AddInstruction(HloInstruction::CreateTuple(root_elems));
+  module->AddEntryComputation(entry_b.Build());
+
+  ASSERT_OK_AND_ASSIGN(bool changed, cf_.Run(module.get()));
+  EXPECT_TRUE(changed);
+  // Outer fusion now has 3 original + 60 (f0) + 60 (f1) = 123 outputs (> 96).
+  EXPECT_EQ(hf->shape().tuple_shapes_size(), 3 + 2 * per_nested_ok);
+  int64_t remaining_copies = 0;
+  for (const HloInstruction* instr :
+       module->entry_computation()->instructions()) {
+    if (instr->opcode() == HloOpcode::kCopy) {
+      ++remaining_copies;
+    }
+  }
+  EXPECT_EQ(remaining_copies, per_nested_over);
+}
+
+TEST_F(
+    CopyFusionTest,
+    CopyFusionInsideThreadBlockSpecializedPropagatesOriginalValueAndSharding) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule m
+
+nested_0 {
+  p0 = f32[16,32]{1,0} parameter(0)
+  ROOT neg = f32[16,32]{1,0} negate(p0), origin={{"neg"}}
+}
+
+nested_1 {
+  p0 = f32[8,32]{1,0} parameter(0)
+  ROOT exp = f32[8,32]{1,0} exponential(p0), origin={{"exp"}}
+}
+
+horizontal_fusion_computation {
+  p0 = f32[16,32]{1,0} parameter(0)
+  p1 = f32[8,32]{1,0} parameter(1)
+  f0 = f32[16,32]{1,0} fusion(p0), kind=kLoop, calls=nested_0,
+    sharding={replicated}, origin={{"neg"}}
+  f1 = f32[8,32]{1,0} fusion(p1), kind=kLoop, calls=nested_1, origin={{"exp"}}
+  ROOT out = (f32[16,32]{1,0}, f32[8,32]{1,0}) tuple(f0, f1),
+    origin={({"neg"}, {"exp"})}
+}
+
+ENTRY main {
+  p0 = f32[16,32]{1,0} parameter(0)
+  p1 = f32[8,32]{1,0} parameter(1)
+  hf = (f32[16,32]{1,0}, f32[8,32]{1,0}) fusion(p0, p1), kind=kCustom,
+    calls=horizontal_fusion_computation, sharding={{replicated}, {replicated}},
+    origin={({"neg"}, {"exp"})},
+    backend_config={"fusion_backend_config":{"kind":"__thread_block_specialized"}}
+  g0 = f32[16,32]{1,0} get-tuple-element(hf), index=0
+  g1 = f32[8,32]{1,0} get-tuple-element(hf), index=1
+  c0 = f32[16,32]{1,0} copy(g0)
+  ROOT out = (f32[16,32]{1,0}, f32[8,32]{1,0}) tuple(c0, g1)
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(bool changed, cf_.Run(module.get()));
+  EXPECT_TRUE(changed);
+  SCOPED_TRACE(module->ToString());
+
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  const HloInstruction* hf = root->operand(0)->operand(0);
+  EXPECT_FALSE(hf->has_sharding());
+  ASSERT_NE(hf->original_value(), nullptr);
+  EXPECT_EQ(hf->original_value()->ToString(), R"(({"neg"}, {"exp"}, {}))");
+  const HloInstruction* nested0 =
+      hf->fused_expression_root()->operand(0)->operand(0);
+  EXPECT_FALSE(nested0->has_sharding());
+  ASSERT_NE(nested0->original_value(), nullptr);
+  EXPECT_EQ(nested0->original_value()->ToString(), R"(({"neg"}, {}))");
+}
+
+TEST_F(CopyFusionTest, CopyFusionSkipsPhasedBlockClusterCustomFusion) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule m
+
+phase_0 {
+  p0 = f32[16,32]{1,0} parameter(0)
+  ROOT neg = f32[16,32]{1,0} negate(p0)
+}
+
+phase_1 {
+  p0 = f32[16,32]{1,0} parameter(0)
+  ROOT exp = f32[16,32]{1,0} exponential(p0)
+}
+
+phased_comp {
+  p0 = f32[16,32]{1,0} parameter(0)
+  f0 = f32[16,32]{1,0} fusion(p0), kind=kLoop, calls=phase_0
+  f1 = f32[16,32]{1,0} fusion(f0), kind=kLoop, calls=phase_1
+  ROOT out = (f32[16,32]{1,0}, f32[16,32]{1,0}) tuple(f0, f1)
+}
+
+ENTRY main {
+  p0 = f32[16,32]{1,0} parameter(0)
+  pc = (f32[16,32]{1,0}, f32[16,32]{1,0}) fusion(p0), kind=kCustom,
+    calls=phased_comp,
+    backend_config={"fusion_backend_config":{"kind":"__phased_block_cluster"}}
+  g1 = f32[16,32]{1,0} get-tuple-element(pc), index=1
+  ROOT c = f32[16,32]{1,0} copy(g1)
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(bool changed, cf_.Run(module.get()));
+  EXPECT_FALSE(changed);
+}
+
+TEST_F(CopyFusionTest, CopyFusionInsideNestedThreadBlockSpecialized) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule m
+
+nested_0 {
+  p0 = f32[16,32]{1,0} parameter(0)
+  ROOT neg = f32[16,32]{1,0} negate(p0)
+}
+
+nested_1 {
+  p0 = f32[8,32]{1,0} parameter(0)
+  ROOT exp = f32[8,32]{1,0} exponential(p0)
+}
+
+nested_2 {
+  p0 = f32[4,32]{1,0} parameter(0)
+  ROOT abs = f32[4,32]{1,0} abs(p0)
+}
+
+inner_hf_comp {
+  p0 = f32[16,32]{1,0} parameter(0)
+  p1 = f32[8,32]{1,0} parameter(1)
+  f0 = f32[16,32]{1,0} fusion(p0), kind=kLoop, calls=nested_0
+  f1 = f32[8,32]{1,0} fusion(p1), kind=kLoop, calls=nested_1
+  ROOT out = (f32[16,32]{1,0}, f32[8,32]{1,0}) tuple(f0, f1)
+}
+
+outer_hf_comp {
+  p0 = f32[16,32]{1,0} parameter(0)
+  p1 = f32[8,32]{1,0} parameter(1)
+  p2 = f32[4,32]{1,0} parameter(2)
+  inner = (f32[16,32]{1,0}, f32[8,32]{1,0}) fusion(p0, p1), kind=kCustom,
+    calls=inner_hf_comp,
+    backend_config={"fusion_backend_config":{"kind":"__thread_block_specialized"}}
+  inner_0 = f32[16,32]{1,0} get-tuple-element(inner), index=0
+  inner_1 = f32[8,32]{1,0} get-tuple-element(inner), index=1
+  f2 = f32[4,32]{1,0} fusion(p2), kind=kLoop, calls=nested_2
+  ROOT out = (f32[16,32]{1,0}, f32[8,32]{1,0}, f32[4,32]{1,0})
+      tuple(inner_0, inner_1, f2)
+}
+
+ENTRY main {
+  p0 = f32[16,32]{1,0} parameter(0)
+  p1 = f32[8,32]{1,0} parameter(1)
+  p2 = f32[4,32]{1,0} parameter(2)
+  hf = (f32[16,32]{1,0}, f32[8,32]{1,0}, f32[4,32]{1,0}) fusion(p0, p1, p2),
+    kind=kCustom, calls=outer_hf_comp,
+    backend_config={"fusion_backend_config":{"kind":"__thread_block_specialized"}}
+  g0 = f32[16,32]{1,0} get-tuple-element(hf), index=0
+  g1 = f32[8,32]{1,0} get-tuple-element(hf), index=1
+  g2 = f32[4,32]{1,0} get-tuple-element(hf), index=2
+  c0 = f32[16,32]{1,0} copy(g0)
+  c2 = f32[4,32]{1,0} copy(g2)
+  ROOT out = (f32[16,32]{1,0}, f32[8,32]{1,0}, f32[4,32]{1,0}) tuple(c0, g1, c2)
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  ASSERT_OK_AND_ASSIGN(bool changed, cf_.Run(module.get()));
+  EXPECT_TRUE(changed);
+  SCOPED_TRACE(module->ToString());
+
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  const HloInstruction* hf = nullptr;
+  ASSERT_THAT(root, GmockMatch(m::Tuple(m::GetTupleElement(m::Fusion(&hf), 3),
+                                        m::GetTupleElement(m::Fusion(), 1),
+                                        m::GetTupleElement(m::Fusion(), 4))));
+  EXPECT_EQ(hf->shape().tuple_shapes_size(), 5);
+  const HloInstruction* inner_hf = nullptr;
+  const HloInstruction* nested2 = nullptr;
+  ASSERT_THAT(hf->fused_expression_root(),
+              GmockMatch(m::Tuple(m::GetTupleElement(m::Fusion(&inner_hf), 0),
+                                  m::GetTupleElement(m::Fusion(), 1),
+                                  m::GetTupleElement(m::Fusion(&nested2), 0),
+                                  m::GetTupleElement(m::Fusion(), 2),
+                                  m::GetTupleElement(m::Fusion(), 1))));
+  const HloInstruction* nested0 = nullptr;
+  ASSERT_THAT(
+      inner_hf->fused_expression_root(),
+      GmockMatch(m::Tuple(m::GetTupleElement(m::Fusion(&nested0), 0),
+                          m::Fusion(), m::GetTupleElement(m::Fusion(), 1))));
+  EXPECT_THAT(nested0->fused_expression_root(),
+              GmockMatch(m::Tuple(m::Negate(), m::Copy(m::Negate()))));
+  EXPECT_THAT(nested2->fused_expression_root(),
+              GmockMatch(m::Tuple(m::Abs(), m::Copy(m::Abs()))));
 }
 
 }  // namespace gpu
