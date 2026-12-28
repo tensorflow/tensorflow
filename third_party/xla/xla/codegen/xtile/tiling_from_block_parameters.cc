@@ -15,9 +15,11 @@ limitations under the License.
 
 #include "xla/codegen/xtile/tiling_from_block_parameters.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -45,6 +47,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/utils/hlo_traversal.h"
+#include "xla/shape.h"
 #include "xla/status_macros.h"
 #include "xla/util.h"
 #include "xla/xla.pb.h"
@@ -146,6 +149,171 @@ absl::StatusOr<const HloInstruction* absl_nullable> ResolveSizingAnchor(
     return ref.instruction->operand(*ref.output_index);
   }
   return ref.instruction;
+}
+
+// Scan keeps full-rank output tile sizes in `output` and has no `extra` entry,
+// while TilingSpace marks its scan output dimension as kSequential with hlo
+// pointing to the scan instruction.
+bool IsOutputTileDim(const ::xla::TilingSpace::DimensionInfo& dim) {
+  return dim.type == DimensionSemantics::kParallel ||
+         (dim.type == DimensionSemantics::kSequential &&
+          dim.hlo->opcode() == HloOpcode::kScan);
+}
+
+// Validates `output_tile_sizes` against a tuple `root` and `dims`.
+// Preconditions: `root` must have a tuple shape, and `dims` is assumed to list
+// each tuple output's `IsOutputTileDim` entries consecutively in root order.
+// A single-entry `output_tile_sizes` is treated as concatenated and skips
+// per-root count and arity checks while still verifying array outputs and
+// sufficient tiling-space output dimensions.
+absl::Status ValidatePerOutputTileSizes(
+    const HloInstruction& root,
+    absl::Span<const ::xla::TilingSpace::DimensionInfo> dims,
+    absl::Span<const std::vector<int64_t>> output_tile_sizes) {
+  const std::vector<Shape>& tuple_shapes = root.shape().tuple_shapes();
+  const bool check_per_root_tiles = output_tile_sizes.size() > 1;
+  if (check_per_root_tiles && output_tile_sizes.size() != tuple_shapes.size()) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Expected ", tuple_shapes.size(),
+                     " output_tile_sizes entries for tuple root ", root.name(),
+                     ", got ", output_tile_sizes.size(), "."));
+  }
+  size_t dim_idx = 0;
+  for (size_t i = 0; i < tuple_shapes.size(); ++i) {
+    if (!tuple_shapes[i].IsArray()) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("Output ", i, " of ", root.name(), " is not an array."));
+    }
+    const int64_t output_rank =
+        static_cast<int64_t>(tuple_shapes[i].dimensions().size());
+    int64_t seen_output_dims = 0;
+    int64_t parallel_dims = 0;
+    while (seen_output_dims < output_rank && dim_idx < dims.size()) {
+      const ::xla::TilingSpace::DimensionInfo& dim = dims[dim_idx++];
+      if (!IsOutputTileDim(dim)) {
+        continue;
+      }
+      ++seen_output_dims;
+      if (dim.type == DimensionSemantics::kParallel) {
+        ++parallel_dims;
+      }
+    }
+    if (seen_output_dims != output_rank) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Tiling space has too few output dimensions for tuple root ",
+          root.name(), " output ", i, " (expected ", output_rank, ", got ",
+          seen_output_dims, ")."));
+    }
+    if (check_per_root_tiles &&
+        static_cast<int64_t>(output_tile_sizes[i].size()) != parallel_dims) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Output ", i, " of ", root.name(), " expects ", parallel_dims,
+          " parallel tile sizes, got ", output_tile_sizes[i].size(), "."));
+    }
+  }
+  return absl::OkStatus();
+}
+
+absl::StatusOr<llvm::SmallVector<int64_t>> GetTilingSpaceConcreteSizesImpl(
+    const ::xla::TilingSpace& tiling_space, const TilingConfig& tiling_config,
+    const HloComputation& fusion_body, bool allow_instruction_backend_config) {
+  struct SizingAnchor {
+    int64_t output_index;
+    const TilingConfig::Anchor* anchor;
+  };
+  llvm::SmallVector<SizingAnchor, 2> sizing_anchors;
+  absl::flat_hash_map<const HloInstruction*, const TilingConfig::Anchor*>
+      extra_anchors;
+
+  for (const TilingConfig::Anchor& anchor : tiling_config.anchors()) {
+    ABSL_ASSIGN_OR_RETURN(AnchorRef ref,
+                     ResolveAnchorRef(fusion_body, anchor.instruction()));
+    if (!anchor.output().empty()) {
+      // TODO(b/599284276): Allow non-root sizing anchors once TilingSpace
+      // supports internal anchor seeding.
+      if (!IsSupportedSizingAnchor(*fusion_body.root_instruction(), ref)) {
+        return Unimplemented(
+            "Sizing anchor '%s' is not supported; only the fusion root "
+            "(output 0 for non-tuple roots) or output 0 of an operand of a "
+            "tuple root is supported.",
+            anchor.instruction());
+      }
+      sizing_anchors.push_back(
+          SizingAnchor{ref.output_index.value_or(0), &anchor});
+    }
+    if (!anchor.extra().empty()) {
+      extra_anchors[ref.instruction] = &anchor;
+    }
+  }
+
+  absl::c_sort(sizing_anchors,
+               [](const SizingAnchor& lhs, const SizingAnchor& rhs) {
+                 return lhs.output_index < rhs.output_index;
+               });
+  llvm::SmallVector<int64_t> output_tile_sizes;
+  for (const SizingAnchor& entry : sizing_anchors) {
+    output_tile_sizes.append(entry.anchor->output().begin(),
+                             entry.anchor->output().end());
+  }
+
+  const llvm::SmallVector<::xla::TilingSpace::DimensionInfo, 4> dims =
+      tiling_space.dimensions();
+  const int64_t num_output_dims = absl::c_count_if(dims, IsOutputTileDim);
+  if (num_output_dims != static_cast<int64_t>(output_tile_sizes.size())) {
+    return Internal(
+        "Number of output tile dimensions in the tiling space (%d) does not "
+        "match the number of output tile sizes (%d) from sizing anchor(s) "
+        "[%s].",
+        num_output_dims, output_tile_sizes.size(),
+        absl::StrJoin(sizing_anchors, ", ",
+                      [](std::string* out, const SizingAnchor& entry) {
+                        absl::StrAppend(out, entry.anchor->instruction());
+                      }));
+  }
+
+  llvm::SmallVector<int64_t> tile_sizes;
+  tile_sizes.reserve(dims.size());
+  size_t output_idx = 0;
+  for (const ::xla::TilingSpace::DimensionInfo& dim : dims) {
+    switch (dim.type) {
+      case DimensionSemantics::kParallel:
+        tile_sizes.push_back(output_tile_sizes[output_idx++]);
+        continue;
+      case DimensionSemantics::kReplica:
+      case DimensionSemantics::kWindowIndex:
+        continue;
+      case DimensionSemantics::kSequential: {
+        if (!allow_instruction_backend_config &&
+            dim.hlo->has_backend_config()) {
+          return InvalidArgument(
+              "Instruction %s has a backend config, which cannot be combined "
+              "with TilingConfig.",
+              dim.hlo->name());
+        }
+        if (IsOutputTileDim(dim)) {
+          tile_sizes.push_back(output_tile_sizes[output_idx++]);
+          continue;
+        }
+        auto it = extra_anchors.find(dim.hlo);
+        if (it == extra_anchors.end()) {
+          tile_sizes.push_back(dim.dimension_size);
+          continue;
+        }
+        const int64_t output_rank =
+            static_cast<int64_t>(GetFirstShape(dim.hlo).dimensions().size());
+        const int64_t extra_idx = dim.dim_position - output_rank;
+        const TilingConfig::Anchor& anchor = *it->second;
+        TF_RET_CHECK(extra_idx >= 0 && extra_idx < anchor.extra_size())
+            << "Extra dimension index " << extra_idx
+            << " is out of bounds for anchor '" << anchor.instruction()
+            << "' with " << anchor.extra_size() << " extra sizes.";
+        tile_sizes.push_back(anchor.extra(extra_idx));
+        continue;
+      }
+    }
+    return Internal("Unsupported dimension type: %d", dim.type);
+  }
+  return tile_sizes;
 }
 
 }  // namespace
@@ -271,112 +439,145 @@ absl::StatusOr<llvm::SmallVector<int64_t>> GetTilingSpaceConcreteSizes(
     const ::xla::TilingSpace& tiling_space, const TilingConfig& tiling_config,
     const HloComputation& fusion_body) {
   ABSL_RETURN_IF_ERROR(VerifyTilingConfig(fusion_body, tiling_config));
+  return GetTilingSpaceConcreteSizesImpl(
+      tiling_space, tiling_config, fusion_body,
+      /*allow_instruction_backend_config=*/false);
+}
 
-  struct SizingAnchor {
-    int64_t output_index;
-    const TilingConfig::Anchor* anchor;
-  };
-  llvm::SmallVector<SizingAnchor, 2> sizing_anchors;
-  absl::flat_hash_map<const HloInstruction*, const TilingConfig::Anchor*>
-      extra_anchors;
-
-  for (const TilingConfig::Anchor& anchor : tiling_config.anchors()) {
-    ABSL_ASSIGN_OR_RETURN(AnchorRef ref,
-                     ResolveAnchorRef(fusion_body, anchor.instruction()));
-    if (!anchor.output().empty()) {
-      // TODO(b/599284276): Allow non-root sizing anchors once TilingSpace
-      // supports internal anchor seeding.
-      if (!IsSupportedSizingAnchor(*fusion_body.root_instruction(), ref)) {
-        return Unimplemented(
-            "Sizing anchor '%s' is not supported; only the fusion root "
-            "(output 0 for non-tuple roots) or output 0 of an operand of a "
-            "tuple root is supported.",
-            anchor.instruction());
-      }
-      sizing_anchors.push_back(
-          SizingAnchor{ref.output_index.value_or(0), &anchor});
+absl::StatusOr<TilingConfig> ToTilingConfig(
+    const ::xla::TilingSpace& tiling_space, const HloComputation& fusion_body,
+    const BlockLevelParameters& block_level_parameters,
+    bool enable_same_shape_multi_output_fusion) {
+  if (block_level_parameters.tiling.has_value()) {
+    if (!block_level_parameters.output_tile_sizes.empty() ||
+        !block_level_parameters.sequential_tile_sizes.empty()) {
+      return absl::InvalidArgumentError(
+          "Cannot combine tiling with output_tile_sizes or "
+          "sequential_tile_sizes.");
     }
-    if (!anchor.extra().empty()) {
-      extra_anchors[ref.instruction] = &anchor;
+    ABSL_RETURN_IF_ERROR(
+        VerifyTilingConfig(fusion_body, *block_level_parameters.tiling));
+    return *block_level_parameters.tiling;
+  }
+
+  if (block_level_parameters.output_tile_sizes.empty()) {
+    return absl::InvalidArgumentError("output_tile_sizes cannot be empty.");
+  }
+
+  std::vector<HloInstruction*> post_order =
+      fusion_body.MakeInstructionPostOrder();
+  for (const HloInstruction* instr : post_order) {
+    if (instr->opcode() == HloOpcode::kScatter) {
+      return Unimplemented(
+          "ToTilingConfig does not support scatter instruction %s.",
+          instr->name());
     }
   }
 
-  absl::c_sort(sizing_anchors,
-               [](const SizingAnchor& lhs, const SizingAnchor& rhs) {
-                 return lhs.output_index < rhs.output_index;
-               });
-  llvm::SmallVector<int64_t> output_tile_sizes;
-  for (const SizingAnchor& entry : sizing_anchors) {
-    output_tile_sizes.append(entry.anchor->output().begin(),
-                             entry.anchor->output().end());
-  }
-
-  // Scan keeps full-rank output tile sizes in `output` and has no `extra`
-  // entry, while TilingSpace marks its scan output dimension as kSequential
-  // with hlo pointing to the scan instruction.
-  auto is_output_tile_dim = [](const ::xla::TilingSpace::DimensionInfo& dim) {
-    return dim.type == DimensionSemantics::kParallel ||
-           (dim.type == DimensionSemantics::kSequential &&
-            dim.hlo->opcode() == HloOpcode::kScan);
-  };
-
+  const HloInstruction* root = fusion_body.root_instruction();
+  ABSL_RETURN_IF_ERROR(ValidateNotIndependentOutputRoot(*root));
+  const bool per_output = RequiresPerOutputSizingAnchors(fusion_body);
   const llvm::SmallVector<::xla::TilingSpace::DimensionInfo, 4> dims =
       tiling_space.dimensions();
-  const int64_t num_output_dims = absl::c_count_if(dims, is_output_tile_dim);
-  if (num_output_dims != static_cast<int64_t>(output_tile_sizes.size())) {
-    return Internal(
-        "Number of output tile dimensions in the tiling space (%d) does not "
-        "match the number of output tile sizes (%d) from sizing anchor(s) "
-        "[%s].",
-        num_output_dims, output_tile_sizes.size(),
-        absl::StrJoin(sizing_anchors, ", ",
-                      [](std::string* out, const SizingAnchor& entry) {
-                        absl::StrAppend(out, entry.anchor->instruction());
-                      }));
+  if (per_output) {
+    if (block_level_parameters.output_tile_sizes.size() > 1 &&
+        !tiling_space.HasPerOutputTiles()) {
+      return Unimplemented(
+          "Per-output tiling for tuple root %s requires an independent-output "
+          "instruction to be tracked by TilingSpace.",
+          root->name());
+    }
+    ABSL_RETURN_IF_ERROR(ValidatePerOutputTileSizes(
+        *root, dims, block_level_parameters.output_tile_sizes));
   }
 
-  llvm::SmallVector<int64_t> tile_sizes;
-  tile_sizes.reserve(dims.size());
-  size_t output_idx = 0;
+  ABSL_ASSIGN_OR_RETURN(
+      llvm::SmallVector<int64_t> concrete_sizes,
+      GetTilingSpaceConcreteSizes(tiling_space, block_level_parameters,
+                                  enable_same_shape_multi_output_fusion));
+
+  llvm::SmallVector<int64_t> full_root_output;
+  absl::flat_hash_map<const HloInstruction*, llvm::SmallVector<int64_t, 4>>
+      extra_by_instr;
+  size_t size_idx = 0;
   for (const ::xla::TilingSpace::DimensionInfo& dim : dims) {
-    switch (dim.type) {
-      case DimensionSemantics::kParallel:
-        tile_sizes.push_back(output_tile_sizes[output_idx++]);
-        continue;
-      case DimensionSemantics::kReplica:
-      case DimensionSemantics::kWindowIndex:
-        continue;
-      case DimensionSemantics::kSequential: {
-        if (dim.hlo->has_backend_config()) {
-          return InvalidArgument(
-              "Instruction %s has a backend config, which cannot be combined "
-              "with TilingConfig.",
-              dim.hlo->name());
-        }
-        if (is_output_tile_dim(dim)) {
-          tile_sizes.push_back(output_tile_sizes[output_idx++]);
-          continue;
-        }
-        auto it = extra_anchors.find(dim.hlo);
-        if (it == extra_anchors.end()) {
-          tile_sizes.push_back(dim.dimension_size);
-          continue;
-        }
-        const int64_t output_rank =
-            static_cast<int64_t>(GetFirstShape(dim.hlo).dimensions().size());
-        const int64_t extra_idx = dim.dim_position - output_rank;
-        const TilingConfig::Anchor& anchor = *it->second;
-        TF_RET_CHECK(extra_idx >= 0 && extra_idx < anchor.extra_size())
-            << "Extra dimension index " << extra_idx
-            << " is out of bounds for anchor '" << anchor.instruction()
-            << "' with " << anchor.extra_size() << " extra sizes.";
-        tile_sizes.push_back(anchor.extra(extra_idx));
+    if (dim.type == DimensionSemantics::kReplica ||
+        dim.type == DimensionSemantics::kWindowIndex) {
+      continue;
+    }
+    TF_RET_CHECK(size_idx < concrete_sizes.size());
+    const int64_t size = concrete_sizes[size_idx++];
+    if (IsOutputTileDim(dim)) {
+      // Untiled zero-sized scan output dimensions report size 0, while
+      // VerifyTilingConfig requires strictly positive output tile sizes.
+      // Clamp to 1 to match GetPaddedTileSizes.
+      full_root_output.push_back(dim.type == DimensionSemantics::kSequential
+                                     ? std::max<int64_t>(1, size)
+                                     : size);
+      continue;
+    }
+    if (!block_level_parameters.sequential_tile_sizes.empty() ||
+        dim.hlo->has_backend_config()) {
+      extra_by_instr[dim.hlo].push_back(size);
+    }
+  }
+  TF_RET_CHECK(size_idx == concrete_sizes.size());
+
+  auto make_anchor_ref = [](const HloInstruction* instr) {
+    return AnchorRef{instr, instr->shape().IsTuple() ? std::optional<int64_t>(0)
+                                                     : std::nullopt};
+  };
+
+  TilingConfigBuilder builder(&fusion_body);
+  if (per_output) {
+    const std::vector<Shape>& tuple_shapes = root->shape().tuple_shapes();
+    size_t offset = 0;
+    for (size_t i = 0; i < tuple_shapes.size(); ++i) {
+      const size_t rank = tuple_shapes[i].dimensions().size();
+      if (rank == 0) {
         continue;
       }
+      TF_RET_CHECK(offset + rank <= full_root_output.size());
+      ABSL_RETURN_IF_ERROR(builder.AddAnchor(
+          AnchorRef{root, static_cast<int64_t>(i)},
+          absl::MakeConstSpan(full_root_output).subspan(offset, rank)));
+      offset += rank;
     }
-    return Internal("Unsupported dimension type: %d", dim.type);
+    if (offset != full_root_output.size()) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Too many output tile sizes (", full_root_output.size(),
+          ") for tuple root ", root->name(), " (expected ", offset, ")."));
+    }
+  } else if (!full_root_output.empty()) {
+    if (auto it = extra_by_instr.find(root); it != extra_by_instr.end()) {
+      ABSL_RETURN_IF_ERROR(builder.AddAnchor(make_anchor_ref(root), full_root_output,
+                                        it->second));
+      extra_by_instr.erase(it);
+    } else {
+      ABSL_RETURN_IF_ERROR(
+          builder.AddAnchor(make_anchor_ref(root), full_root_output));
+    }
   }
-  return tile_sizes;
+
+  for (const HloInstruction* instr : post_order) {
+    auto it = extra_by_instr.find(instr);
+    if (it == extra_by_instr.end()) {
+      continue;
+    }
+    ABSL_RETURN_IF_ERROR(
+        builder.AddAnchor(make_anchor_ref(instr), /*output=*/{}, it->second));
+  }
+
+  if (const int num_tiles_per_pid =
+          block_level_parameters.effective_num_tiles_per_pid();
+      num_tiles_per_pid > 1) {
+    builder.set_num_tiles_per_pid(num_tiles_per_pid);
+  }
+  if (const int group_size = block_level_parameters.effective_group_size();
+      group_size > 1) {
+    builder.set_group_size(group_size);
+  }
+  return builder.Build();
 }
 
 absl::StatusOr<TiledHloComputation> TileFusionFromBlockParameters(
@@ -410,13 +611,29 @@ absl::StatusOr<TiledHloComputation> TileFusionFromBlockParameters(
                      TilingSpace::Create(fusion, mlir_context, anchor));
     ABSL_ASSIGN_OR_RETURN(
         tile_sizes,
-        GetTilingSpaceConcreteSizes(
-            *tiling_space, *block_level_parameters.tiling, *fusion_body));
+        GetTilingSpaceConcreteSizesImpl(
+            *tiling_space, *block_level_parameters.tiling, *fusion_body,
+            /*allow_instruction_backend_config=*/false));
   } else {
     ABSL_ASSIGN_OR_RETURN(tiling_space, TilingSpace::Create(fusion, mlir_context));
-    ABSL_ASSIGN_OR_RETURN(tile_sizes, GetTilingSpaceConcreteSizes(
-                                     *tiling_space, block_level_parameters,
-                                     enable_same_shape_multi_output_fusion));
+    const HloComputation* fusion_body = fusion.SingleFusionComputation();
+    if (fusion_body != nullptr &&
+        IsExperimentalTilingOptionEnabled(
+            *fusion_body->root_instruction(),
+            DebugOptions::EXPERIMENTAL_TILING_OPTION_NEW_CONFIG)) {
+      ABSL_ASSIGN_OR_RETURN(
+          TilingConfig tiling_config,
+          ToTilingConfig(*tiling_space, *fusion_body, block_level_parameters,
+                         enable_same_shape_multi_output_fusion));
+      ABSL_ASSIGN_OR_RETURN(tile_sizes,
+                       GetTilingSpaceConcreteSizesImpl(
+                           *tiling_space, tiling_config, *fusion_body,
+                           /*allow_instruction_backend_config=*/true));
+    } else {
+      ABSL_ASSIGN_OR_RETURN(tile_sizes, GetTilingSpaceConcreteSizes(
+                                       *tiling_space, block_level_parameters,
+                                       enable_same_shape_multi_output_fusion));
+    }
   }
   ABSL_RETURN_IF_ERROR(
       tiling_space->AssignTileSizes(GetPaddedTileSizes(tile_sizes)));

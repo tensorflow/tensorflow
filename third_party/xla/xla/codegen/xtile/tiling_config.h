@@ -52,6 +52,16 @@ absl::StatusOr<AnchorRef> ResolveAnchorRef(const HloComputation& computation,
 absl::StatusOr<std::string> FormatAnchorRef(const HloComputation& computation,
                                             AnchorRef anchor);
 
+// Returns true if `fusion` has a tuple root and a reachable instruction with
+// independent outputs, requiring one output sizing anchor per non-scalar root
+// element.
+bool RequiresPerOutputSizingAnchors(const HloComputation& fusion);
+
+// Returns `InvalidArgumentError` if `root` itself has independent outputs
+// (e.g., a bare variadic collective not decomposed through get-tuple-element
+// into a tuple root).
+absl::Status ValidateNotIndependentOutputRoot(const HloInstruction& root);
+
 // Checks anchor references and tile sizes against the fusion body. Tiling
 // analysis separately checks whether the tiles can propagate through the body.
 absl::Status VerifyTilingConfig(const HloComputation& fusion,

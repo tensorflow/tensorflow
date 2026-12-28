@@ -2854,5 +2854,45 @@ TEST_F(TilingSpaceTest, BuildIndexingMapUsesConcreteDimensionAndRtVarBounds) {
         d0 + rt0 in [2, 5]
       )"));
 }
+
+TEST_F(TilingSpaceSameShapeMultiOutputTest,
+       UnreachableVariadicAllGatherIsIgnoredForPerOutputTiles) {
+  HloInstruction* consumer = ParseAndGetRoot(R"hlo(
+    HloModule m
+    producer_fn {
+      p0 = f32[2,16] parameter(0)
+      p1 = s32[2,4] parameter(1)
+      ag = (f32[8,16], s32[8,4]) all-gather(p0, p1),
+        replica_groups={{0,1,2,3}}, dimensions={0}
+      gte0 = f32[8,16] get-tuple-element(ag), index=0
+      gte1 = s32[8,4] get-tuple-element(ag), index=1
+      neg = f32[2,16] negate(p0)
+      ROOT t = (f32[8,16], s32[8,4], f32[2,16]) tuple(gte0, gte1, neg)
+    }
+    consumer_fn {
+      q = f32[2,16] parameter(0)
+      add = f32[2,16] add(q, q)
+      mul = f32[2,16] multiply(q, q)
+      ROOT t = (f32[2,16], f32[2,16]) tuple(add, mul)
+    }
+    ENTRY e {
+      p0 = f32[2,16] parameter(0)
+      p1 = s32[2,4] parameter(1)
+      producer = (f32[8,16], s32[8,4], f32[2,16]) fusion(p0, p1),
+        kind=kCustom, calls=producer_fn
+      g2 = f32[2,16] get-tuple-element(producer), index=2
+      ROOT consumer = (f32[2,16], f32[2,16]) fusion(g2),
+        kind=kLoop, calls=consumer_fn
+    }
+  )hlo");
+  const HloInstruction* producer =
+      module_->entry_computation()->GetInstructionWithName("producer");
+  auto fusion_adaptor = HloFusionAdaptor::ForProducerConsumer(
+      producer, consumer, /*with_extra_outputs=*/false);
+  ASSERT_OK_AND_ASSIGN(auto tiling_space,
+                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  EXPECT_FALSE(tiling_space->HasPerOutputTiles());
+  EXPECT_EQ(tiling_space->num_dimensions(), 2);
+}
 }  // namespace
 }  // namespace xla

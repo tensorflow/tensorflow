@@ -258,21 +258,30 @@ absl::StatusOr<std::string> FormatAnchorRef(const HloComputation& computation,
   return ref;
 }
 
-absl::Status VerifyTilingConfig(const HloComputation& fusion,
-                                const TilingConfig& config) {
+bool RequiresPerOutputSizingAnchors(const HloComputation& fusion) {
   HloInstruction* root = fusion.root_instruction();
-  if (HasIndependentOutputs(*root)) {
+  return root->opcode() == HloOpcode::kTuple &&
+         absl::c_any_of(fusion.MakeInstructionPostOrderFrom(*root),
+                        [](const HloInstruction* instruction) {
+                          return HasIndependentOutputs(*instruction);
+                        });
+}
+
+absl::Status ValidateNotIndependentOutputRoot(const HloInstruction& root) {
+  if (HasIndependentOutputs(root)) {
     return absl::InvalidArgumentError(
-        absl::StrCat(root->name(),
+        absl::StrCat(root.name(),
                      ": variadic collective root must be decomposed through "
                      "get-tuple-element into a tuple root"));
   }
-  const bool per_output =
-      root->opcode() == HloOpcode::kTuple &&
-      absl::c_any_of(fusion.MakeInstructionPostOrderFrom(*root),
-                     [](const HloInstruction* instruction) {
-                       return HasIndependentOutputs(*instruction);
-                     });
+  return absl::OkStatus();
+}
+
+absl::Status VerifyTilingConfig(const HloComputation& fusion,
+                                const TilingConfig& config) {
+  HloInstruction* root = fusion.root_instruction();
+  ABSL_RETURN_IF_ERROR(ValidateNotIndependentOutputRoot(*root));
+  const bool per_output = RequiresPerOutputSizingAnchors(fusion);
   absl::flat_hash_set<const HloInstruction*> instructions_with_extra_sizes;
   absl::flat_hash_set<int64_t> tiled_outputs;
   int sizing_anchors = 0;
@@ -319,13 +328,15 @@ absl::Status VerifyTilingConfig(const HloComputation& fusion,
   }
   const bool has_output_dims = HasOutputDimensions(root->shape());
   if (per_output) {
-    if (sizing_anchors !=
-        static_cast<int>(root->shape().tuple_shapes().size())) {
+    const int expected_sizing_anchors = static_cast<int>(
+        absl::c_count_if(root->shape().tuple_shapes(), HasOutputDimensions));
+    if (sizing_anchors != expected_sizing_anchors) {
       return absl::InvalidArgumentError(absl::StrCat(
           root->name(),
-          ": expected one output anchor per collective root output, got ",
-          sizing_anchors, " for ", root->shape().tuple_shapes().size(),
-          " outputs"));
+          ": expected one output anchor per collective root output (excluding "
+          "scalars), got ",
+          sizing_anchors, " for ", expected_sizing_anchors,
+          " non-scalar outputs"));
     }
   } else if (has_output_dims) {
     if (sizing_anchors != 1) {

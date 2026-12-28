@@ -93,11 +93,12 @@ std::string FormatConstraints(
                        });
 }
 
-bool HasInstructionWithIndependentOutputs(const HloFusionAdaptor& fusion) {
-  return absl::c_any_of(fusion.MakeInstructionPostOrder(),
-                        [](const HloInstructionAdaptor& instr) {
-                          return HasIndependentOutputs(instr.instruction());
-                        });
+bool HasInstructionWithIndependentOutputs(
+    const HloFusionAdaptor& fusion,
+    absl::Span<const HloInstructionAdaptor> roots) {
+  return HloBfsAnyOf(roots, fusion, [](HloInstructionAdaptor instr) {
+    return HasIndependentOutputs(instr.instruction());
+  });
 }
 
 absl::Status ValidateAnchor(const HloFusionAdaptor& fusion,
@@ -900,7 +901,7 @@ absl::StatusOr<std::unique_ptr<TilingSpace>> TilingSpace::Create(
   }
 
   const bool has_independent_outputs =
-      roots.size() > 1 && HasInstructionWithIndependentOutputs(fusion);
+      roots.size() > 1 && HasInstructionWithIndependentOutputs(fusion, roots);
 
   ABSL_RETURN_IF_ERROR(
       ValidateAnchor(fusion, roots, has_independent_outputs, anchor));

@@ -19,6 +19,7 @@ limitations under the License.
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -26,6 +27,9 @@ limitations under the License.
 #include "absl/status/status_macros.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
+#include "absl/strings/string_view.h"
+#include "absl/strings/substitute.h"
 #include "llvm/ADT/SmallVector.h"
 #include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/core/backend_configs.pb.h"
@@ -112,6 +116,51 @@ class GetTileTilingSpaceConcreteSizesTest
         GetDebugOptionsForTest()
             .xla_gpu_experimental_enable_same_shape_multi_output_fusion(),
         &mlir_context_);
+  }
+
+  absl::StatusOr<std::unique_ptr<VerifiedHloModule>> ParseAsFusionModule(
+      absl::string_view hlo) {
+    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<VerifiedHloModule> module,
+                     ParseAndReturnVerifiedModule(hlo));
+    HloComputation* entry = module->entry_computation();
+    std::vector<HloInstruction*> to_fuse;
+    std::vector<HloInstruction*> post_order = entry->MakeInstructionPostOrder();
+    for (auto it = post_order.rbegin(); it != post_order.rend(); ++it) {
+      if ((*it)->opcode() != HloOpcode::kParameter) {
+        to_fuse.push_back(*it);
+      }
+    }
+    entry->CreateFusionInstruction(to_fuse,
+                                   HloInstruction::FusionKind::kCustom);
+    return module;
+  }
+
+  absl::StatusOr<TilingConfig> ConvertComputation(
+      const HloComputation& computation,
+      const BlockLevelParameters& block_level_parameters) {
+    std::unique_ptr<HloFusionAdaptor> fusion_adaptor =
+        HloFusionAdaptor::ForComputation(&computation);
+    ABSL_ASSIGN_OR_RETURN(
+        std::unique_ptr<::xla::TilingSpace> tiling_space,
+        ::xla::TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+    return ToTilingConfig(
+        *tiling_space, computation, block_level_parameters,
+        GetDebugOptionsForTest()
+            .xla_gpu_experimental_enable_same_shape_multi_output_fusion());
+  }
+
+  static HloComputation& FusionBody(VerifiedHloModule& module) {
+    return *module.entry_computation()
+                ->root_instruction()
+                ->fused_instructions_computation();
+  }
+
+  absl::StatusOr<TilingConfig> ConvertHlo(
+      absl::string_view hlo,
+      const BlockLevelParameters& block_level_parameters) {
+    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<VerifiedHloModule> module,
+                     ParseAsFusionModule(hlo));
+    return ConvertComputation(FusionBody(*module), block_level_parameters);
   }
 
   mlir::MLIRContext mlir_context_;
@@ -1490,8 +1539,9 @@ ENTRY entry {
       num_tiles_per_pid: 2
     }
     num_warps: 4
-    num_ctas: 1
-    num_stages: 1
+    num_ctas: 2
+    num_stages: 3
+    kpack: 2
   )pb");
   ASSERT_OK_AND_ASSIGN(
       BlockLevelParameters tiling_params,
@@ -1499,6 +1549,10 @@ ENTRY entry {
   EXPECT_THAT(tiling_params.tiling,
               Optional(EqualsProto(tiling_proto.tiling())));
   EXPECT_EQ(tiling_params.num_tiles_per_pid, 2);
+  EXPECT_EQ(tiling_params.num_warps, 4);
+  EXPECT_EQ(tiling_params.num_ctas, 2);
+  EXPECT_EQ(tiling_params.num_stages, 3);
+  EXPECT_EQ(tiling_params.kpack, 2);
 }
 
 TEST_F(GetTileTilingSpaceConcreteSizesTest,
@@ -1582,7 +1636,8 @@ ENTRY entry {
   EXPECT_THAT(tiled_new.roots()[0]->tile().GetStaticTileSizes(),
               IsOkAndHolds(ElementsAre(4, 8)));
 
-  // Legacy path stays unchanged when new_config is enabled.
+  // Legacy parameters are converted through ToTilingConfig when new_config is
+  // enabled and produce the same tiles.
   BlockLevelParameters legacy_params;
   legacy_params.output_tile_sizes = {{3, 8}};
   ASSERT_OK_AND_ASSIGN(
@@ -1856,6 +1911,15 @@ ENTRY entry {
       StatusIs(absl::StatusCode::kUnimplemented,
                HasSubstr("single fusion computations")));
 
+  // Legacy parameters fall back to the legacy path when fusion_body is null.
+  ASSERT_OK_AND_ASSIGN(
+      TiledHloComputation tiled_legacy,
+      TileFusionFromBlockParameters(
+          *producer_consumer, {.output_tile_sizes = {{4, 8}}},
+          /*enable_same_shape_multi_output_fusion=*/false, &mlir_context_));
+  EXPECT_THAT(tiled_legacy.roots()[0]->tile().GetStaticTileSizes(),
+              IsOkAndHolds(ElementsAre(4, 8)));
+
   std::unique_ptr<HloFusionAdaptor> subgraph =
       HloFusionAdaptor::ForSubgraph({consumer->fused_expression_root()}, {});
   EXPECT_THAT(
@@ -1864,6 +1928,510 @@ ENTRY entry {
           /*enable_same_shape_multi_output_fusion=*/false, &mlir_context_),
       StatusIs(absl::StatusCode::kUnimplemented,
                HasSubstr("single fusion computations")));
+}
+
+constexpr absl::string_view kAddFnHlo = R"hlo(
+add_fn {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT sum = f32[] add(lhs, rhs)
+})hlo";
+
+constexpr absl::string_view kNegateHlo = R"hlo(
+ENTRY f {
+  p0 = f32[64,128] parameter(0)
+  ROOT neg = f32[64,128] negate(p0)
+})hlo";
+
+std::string MakeScanBody(absl::string_view name, absl::string_view shape) {
+  return absl::Substitute(R"hlo(
+$0 {
+  p0 = $1 parameter(0)
+  p1 = $1 parameter(1)
+  a = $1 add(p0, p1)
+  ROOT t = ($1, $1) tuple(a, a)
+})hlo",
+                          name, shape);
+}
+
+TEST_F(GetTileTilingSpaceConcreteSizesTest,
+       ToTilingConfigSingleRootAndFlatScheduleKnobs) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAsFusionModule(kNegateHlo));
+  const HloComputation& body = FusionBody(*module);
+  EXPECT_THAT(ConvertComputation(body, {.output_tile_sizes = {{4, 8}}}),
+              IsOkAndHolds(EqualsProto(R"pb(
+                anchors {
+                  instruction: "root"
+                  output: [ 4, 8 ]
+                }
+              )pb")));
+  EXPECT_THAT(ConvertComputation(body, {.output_tile_sizes = {{4, 8}},
+                                        .num_tiles_per_pid = 2,
+                                        .group_size = 4}),
+              IsOkAndHolds(EqualsProto(R"pb(
+                anchors {
+                  instruction: "root"
+                  output: [ 4, 8 ]
+                }
+                num_tiles_per_pid: 2
+                group_size: 4
+              )pb")));
+}
+
+std::string MakeDotHlo(absl::string_view tail, int64_t dot_tile_size = 16) {
+  return absl::Substitute(
+      R"hlo(
+ENTRY f {
+  p0 = f32[64,128] parameter(0)
+  p1 = f32[128,256] parameter(1)
+  $0
+})hlo",
+      absl::Substitute(tail, dot_tile_size));
+}
+
+constexpr absl::string_view kDotOpTemplate =
+    "dot = f32[64,256] dot(p0, p1), lhs_contracting_dims={1}, "
+    "rhs_contracting_dims={0}, backend_config={sizes:[$0]}";
+
+TEST_F(GetTileTilingSpaceConcreteSizesTest, ToTilingConfigGemmDot) {
+  EXPECT_THAT(ConvertHlo(MakeDotHlo(absl::StrCat("ROOT ", kDotOpTemplate)),
+                         {.output_tile_sizes = {{4, 8}}}),
+              IsOkAndHolds(EqualsProto(R"pb(
+                anchors {
+                  instruction: "root"
+                  output: [ 4, 8 ]
+                  extra: [ 16 ]
+                }
+              )pb")));
+  EXPECT_THAT(
+      ConvertHlo(MakeDotHlo(absl::StrCat(
+                     kDotOpTemplate, "\n  ROOT neg = f32[64,256] negate(dot)")),
+                 {.output_tile_sizes = {{4, 8}}}),
+      IsOkAndHolds(EqualsProto(R"pb(
+        anchors {
+          instruction: "root"
+          output: [ 4, 8 ]
+        }
+        anchors { instruction: "dot" extra: 16 }
+      )pb")));
+}
+
+TEST_F(GetTileTilingSpaceConcreteSizesTest,
+       TileFusionGemmNewConfigAndExplicitTiling) {
+  auto tile_dot = [&](bool enable_new_config,
+                      const BlockLevelParameters& params)
+      -> absl::StatusOr<TiledHloComputation> {
+    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<VerifiedHloModule> module,
+                     ParseAsFusionModule(MakeDotHlo(
+                         absl::StrCat("ROOT ", kDotOpTemplate), 17)));
+    if (enable_new_config) {
+      module->mutable_config()
+          .mutable_debug_options()
+          .add_xla_experimental_tiling_options(
+              DebugOptions::EXPERIMENTAL_TILING_OPTION_NEW_CONFIG);
+    }
+    std::unique_ptr<HloFusionAdaptor> adaptor =
+        HloFusionAdaptor::ForComputation(&FusionBody(*module));
+    return TileFusionFromBlockParameters(
+        *adaptor, params,
+        /*enable_same_shape_multi_output_fusion=*/false, &mlir_context_);
+  };
+
+  auto expected_dims =
+      ElementsAre(Field(&TilingSpace::DimensionInfo::tile_size, Optional(4)),
+                  Field(&TilingSpace::DimensionInfo::tile_size, Optional(8)),
+                  Field(&TilingSpace::DimensionInfo::tile_size, Optional(32)));
+
+  ASSERT_OK_AND_ASSIGN(
+      TiledHloComputation tiled_off,
+      tile_dot(/*enable_new_config=*/false, {.output_tile_sizes = {{3, 8}}}));
+  EXPECT_THAT(tiled_off.tiling_space().dimensions(), expected_dims);
+
+  ASSERT_OK_AND_ASSIGN(
+      TiledHloComputation tiled_on,
+      tile_dot(/*enable_new_config=*/true, {.output_tile_sizes = {{3, 8}}}));
+  EXPECT_THAT(tiled_on.tiling_space().dimensions(), expected_dims);
+
+  EXPECT_THAT(tile_dot(/*enable_new_config=*/true,
+                       {.tiling = ParseTextProtoOrDie<TilingConfig>(R"pb(
+                          anchors {
+                            instruction: "root"
+                            output: [ 3, 8 ]
+                            extra: [ 17 ]
+                          }
+                        )pb")}),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("has a backend config")));
+}
+
+TEST_F(GetTileTilingSpaceConcreteSizesTest,
+       ToTilingConfigSoftmaxSequentialOrder) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAsFusionModule(absl::Substitute(R"hlo(
+$0
+max_fn {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT res = f32[] maximum(lhs, rhs)
+}
+ENTRY f {
+  p0 = f32[64,256] parameter(0)
+  neg_inf = f32[] constant(-inf)
+  zero = f32[] constant(0)
+  r0 = f32[64] reduce(p0, neg_inf), dimensions={1}, to_apply=max_fn
+  b0 = f32[64,256] broadcast(r0), dimensions={0}
+  sub = f32[64,256] subtract(p0, b0)
+  exp = f32[64,256] exponential(sub)
+  r1 = f32[64] reduce(exp, zero), dimensions={1}, to_apply=add_fn
+  b1 = f32[64,256] broadcast(r1), dimensions={0}
+  ROOT div = f32[64,256] divide(exp, b1)
+})hlo",
+                                                            kAddFnHlo)));
+  const HloComputation& body = FusionBody(*module);
+  EXPECT_THAT(ConvertComputation(body, {.output_tile_sizes = {{1, 16}}}),
+              IsOkAndHolds(EqualsProto(R"pb(
+                anchors {
+                  instruction: "root"
+                  output: [ 1, 16 ]
+                }
+              )pb")));
+  EXPECT_THAT(ConvertComputation(body, {.output_tile_sizes = {{1, 16}},
+                                        .sequential_tile_sizes = {32, 64}}),
+              IsOkAndHolds(EqualsProto(R"pb(
+                anchors {
+                  instruction: "root"
+                  output: [ 1, 16 ]
+                }
+                anchors { instruction: "reduce.0" extra: 64 }
+                anchors { instruction: "reduce.1" extra: 32 }
+              )pb")));
+}
+
+TEST_F(GetTileTilingSpaceConcreteSizesTest,
+       ToTilingConfigVariadicReductionRoot) {
+  EXPECT_THAT(ConvertHlo(R"hlo(
+add_pair {
+  acc0 = f32[] parameter(0)
+  acc1 = s32[] parameter(1)
+  x0 = f32[] parameter(2)
+  x1 = s32[] parameter(3)
+  sum0 = f32[] add(acc0, x0)
+  sum1 = s32[] add(acc1, x1)
+  ROOT pair = (f32[], s32[]) tuple(sum0, sum1)
+}
+ENTRY f {
+  p0 = f32[64,128] parameter(0)
+  p1 = s32[64,128] parameter(1)
+  c0 = f32[] constant(0)
+  c1 = s32[] constant(0)
+  ROOT r = (f32[64], s32[64]) reduce(p0, p1, c0, c1),
+    dimensions={1}, to_apply=add_pair, backend_config={sizes:[32]}
+})hlo",
+                         {.output_tile_sizes = {{16}}}),
+              IsOkAndHolds(EqualsProto(R"pb(
+                anchors { instruction: "root@0" output: 16 extra: 32 }
+              )pb")));
+}
+
+std::string MakeScanHlo(int64_t scan_dim,
+                        absl::string_view backend_config = "") {
+  return absl::Substitute(R"hlo(
+$0
+ENTRY f {
+  p0 = f32[64,$1] parameter(0)
+  init = f32[64] parameter(1)
+  scan = (f32[64,$1], f32[64]) scan(p0, init), dimensions={1},
+    num_carries=1, is_associative=true, to_apply=add$2
+  ROOT gte = f32[64,$1] get-tuple-element(scan), index=0
+})hlo",
+                          MakeScanBody("add", "f32[64]"), scan_dim,
+                          backend_config);
+}
+
+TEST_F(GetTileTilingSpaceConcreteSizesTest, ToTilingConfigScanVariants) {
+  EXPECT_THAT(ConvertHlo(MakeScanHlo(1024), {.output_tile_sizes = {{1}}}),
+              IsOkAndHolds(EqualsProto(R"pb(
+                anchors {
+                  instruction: "root"
+                  output: [ 1, 1024 ]
+                }
+              )pb")));
+  const TilingConfig expected_128 = ParseTextProtoOrDie(R"pb(
+    anchors {
+      instruction: "root"
+      output: [ 1, 128 ]
+    }
+  )pb");
+  EXPECT_THAT(ConvertHlo(MakeScanHlo(1024), {.output_tile_sizes = {{1}},
+                                             .sequential_tile_sizes = {128}}),
+              IsOkAndHolds(EqualsProto(expected_128)));
+  EXPECT_THAT(ConvertHlo(MakeScanHlo(1024, ", backend_config={sizes:[128]}"),
+                         {.output_tile_sizes = {{1}}}),
+              IsOkAndHolds(EqualsProto(expected_128)));
+  EXPECT_THAT(ConvertHlo(MakeScanHlo(0), {.output_tile_sizes = {{1}}}),
+              IsOkAndHolds(EqualsProto(R"pb(
+                anchors {
+                  instruction: "root"
+                  output: [ 1, 1 ]
+                }
+              )pb")));
+}
+
+TEST_F(GetTileTilingSpaceConcreteSizesTest, ToTilingConfigMultiScan) {
+  EXPECT_THAT(
+      ConvertHlo(absl::Substitute(R"hlo(
+$0
+$1
+ENTRY f {
+  p0 = f32[12,20,6] parameter(0)
+  p1 = f32[20,6] parameter(1)
+  p2 = f32[12,6] parameter(2)
+  scan_0 = (f32[12,20,6], f32[20,6]) scan(p0, p1), dimensions={0},
+    num_carries=1, is_associative=true, to_apply=add_20x6
+  scan_1 = (f32[12,20,6], f32[12,6]) scan(p0, p2), dimensions={1},
+    num_carries=1, is_associative=true, to_apply=add_12x6
+  gte0 = f32[12,20,6] get-tuple-element(scan_0), index=0
+  gte1 = f32[12,20,6] get-tuple-element(scan_1), index=0
+  ROOT add = f32[12,20,6] add(gte0, gte1)
+})hlo",
+                                  MakeScanBody("add_12x6", "f32[12,6]"),
+                                  MakeScanBody("add_20x6", "f32[20,6]")),
+                 {.output_tile_sizes = {{4}}}),
+      IsOkAndHolds(EqualsProto(R"pb(
+        anchors {
+          instruction: "root"
+          output: [ 12, 20, 4 ]
+        }
+      )pb")));
+}
+
+TEST_F(GetTileTilingSpaceConcreteSizesWithSameShapeMultiOutputTest,
+       ToTilingConfigSameShapeMultiOutput) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAsFusionModule(R"hlo(
+ENTRY f {
+  p0 = f32[64,128] parameter(0)
+  p1 = f32[64,128] parameter(1)
+  add = f32[64,128] add(p0, p1)
+  mul = f32[64,128] multiply(p0, p1)
+  ROOT t = (f32[64,128], f32[64,128]) tuple(add, mul)
+})hlo"));
+  const HloComputation& body = FusionBody(*module);
+  const TilingConfig expected_root0 = ParseTextProtoOrDie(R"pb(
+    anchors {
+      instruction: "root@0"
+      output: [ 8, 16 ]
+    }
+  )pb");
+  EXPECT_THAT(
+      ConvertComputation(body, {.output_tile_sizes = {{8, 16}, {8, 16}}}),
+      IsOkAndHolds(EqualsProto(expected_root0)));
+  EXPECT_THAT(ConvertComputation(body, {.output_tile_sizes = {{8, 16}}}),
+              IsOkAndHolds(EqualsProto(expected_root0)));
+  EXPECT_THAT(
+      ConvertComputation(body, {.output_tile_sizes = {{8, 16}, {8, 32}}}),
+      StatusIs(absl::StatusCode::kUnimplemented,
+               HasSubstr("identical tile sizes")));
+}
+
+TEST_F(GetTileTilingSpaceConcreteSizesWithSameShapeMultiOutputTest,
+       ToTilingConfigSameShapeMultiOutputWithScan) {
+  EXPECT_THAT(ConvertHlo(absl::Substitute(R"hlo(
+$0
+ENTRY f {
+  p0 = f32[100,6] parameter(0)
+  p1 = f32[6] parameter(1)
+  scan = (f32[100,6], f32[6]) scan(p0, p1), dimensions={0},
+    num_carries=1, is_associative=true, to_apply=add
+  gte = f32[100,6] get-tuple-element(scan), index=0
+  neg = f32[100,6] negate(p0)
+  ROOT t = (f32[100,6], f32[100,6]) tuple(gte, neg)
+})hlo",
+                                          MakeScanBody("add", "f32[6]")),
+                         {.output_tile_sizes = {{4}, {4}}}),
+              IsOkAndHolds(EqualsProto(R"pb(
+                anchors {
+                  instruction: "root@0"
+                  output: [ 100, 4 ]
+                }
+              )pb")));
+}
+
+TEST_F(GetTileTilingSpaceConcreteSizesTest,
+       ToTilingConfigVariadicCollectiveWithProducer) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAsFusionModule(absl::Substitute(R"hlo(
+$0
+ENTRY f {
+  p0 = f32[2,16,4] parameter(0)
+  c0 = f32[] constant(0)
+  r = f32[2,16] reduce(p0, c0), dimensions={2}, to_apply=add_fn,
+    backend_config={sizes:[2]}
+  p1 = s32[2,4] parameter(1)
+  ag = (f32[8,16], s32[8,4]) all-gather(r, p1),
+    replica_groups={{0,1,2,3}}, dimensions={0},
+    backend_config={"collective_backend_config":{"kernel_strategy":"KERNEL_STRATEGY_TRITON_TWO_SHOT"}}
+  gte0 = f32[8,16] get-tuple-element(ag), index=0
+  gte1 = s32[8,4] get-tuple-element(ag), index=1
+  ROOT t = (f32[8,16], s32[8,4]) tuple(gte0, gte1)
+})hlo",
+                                                            kAddFnHlo)));
+  const HloComputation& body = FusionBody(*module);
+  const TilingConfig expected = ParseTextProtoOrDie(R"pb(
+    anchors {
+      instruction: "root@0"
+      output: [ 4, 8 ]
+    }
+    anchors {
+      instruction: "root@1"
+      output: [ 2, 4 ]
+    }
+    anchors {
+      instruction: "reduce"
+      extra: [ 2 ]
+    }
+  )pb");
+  BlockLevelParameters valid_params{.output_tile_sizes = {{4, 8}, {2, 4}}};
+  EXPECT_THAT(ConvertComputation(body, valid_params),
+              IsOkAndHolds(EqualsProto(expected)));
+  EXPECT_THAT(ConvertComputation(body, {.output_tile_sizes = {{4, 8, 2, 4}}}),
+              IsOkAndHolds(EqualsProto(expected)));
+  EXPECT_THAT(ConvertComputation(body, {.output_tile_sizes = {{4}, {2, 2, 2}}}),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("parallel tile sizes")));
+  EXPECT_THAT(
+      ConvertComputation(body, {.output_tile_sizes = {{4, 8}, {2}, {4}}}),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("output_tile_sizes entries")));
+  EXPECT_THAT(ToTilingConfig(::xla::TilingSpace(), body, valid_params,
+                             /*enable_same_shape_multi_output_fusion=*/false),
+              StatusIs(absl::StatusCode::kUnimplemented,
+                       HasSubstr("tracked by TilingSpace")));
+  EXPECT_THAT(ToTilingConfig(::xla::TilingSpace(), body,
+                             {.output_tile_sizes = {{4, 8, 2, 4}}},
+                             /*enable_same_shape_multi_output_fusion=*/false),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("too few output dimensions")));
+}
+
+TEST_F(GetTileTilingSpaceConcreteSizesTest,
+       ToTilingConfigRejectsBareVariadicCollectiveRoot) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+ENTRY f {
+  p0 = f32[2,16] parameter(0)
+  p1 = s32[2,4] parameter(1)
+  ROOT ag = (f32[8,16], s32[8,4]) all-gather(p0, p1),
+    replica_groups={{0,1,2,3}}, dimensions={0}
+})hlo"));
+  EXPECT_THAT(ToTilingConfig(::xla::TilingSpace(), *module->entry_computation(),
+                             {.output_tile_sizes = {{4, 8}, {2, 4}}},
+                             /*enable_same_shape_multi_output_fusion=*/false),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("get-tuple-element")));
+}
+
+TEST_F(GetTileTilingSpaceConcreteSizesTest,
+       ToTilingConfigNonArrayTupleRootOutput) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+ENTRY f {
+  p0 = f32[2,16] parameter(0)
+  p1 = s32[2,4] parameter(1)
+  tok = token[] after-all()
+  ag = (f32[8,16], s32[8,4]) all-gather(p0, p1),
+    replica_groups={{0,1,2,3}}, dimensions={0}
+  gte0 = f32[8,16] get-tuple-element(ag), index=0
+  ROOT t = (token[], f32[8,16]) tuple(tok, gte0)
+})hlo"));
+  EXPECT_THAT(
+      ToTilingConfig(::xla::TilingSpace(), *module->entry_computation(),
+                     {.output_tile_sizes = {{4, 8}}},
+                     /*enable_same_shape_multi_output_fusion=*/false),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("not an array")));
+}
+
+TEST_F(GetTileTilingSpaceConcreteSizesTest, ToTilingConfigScalarRoot) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> scalar_module,
+                       ParseAsFusionModule(absl::Substitute(R"hlo(
+$0
+ENTRY f {
+  p0 = f32[16] parameter(0)
+  c0 = f32[] constant(0)
+  ROOT r = f32[] reduce(p0, c0), dimensions={0}, to_apply=add_fn,
+    backend_config={sizes:[8]}
+})hlo",
+                                                            kAddFnHlo)));
+  const HloComputation& scalar_body = FusionBody(*scalar_module);
+  EXPECT_THAT(ConvertComputation(scalar_body, {}),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("output_tile_sizes cannot be empty")));
+  EXPECT_THAT(ConvertComputation(scalar_body, {.output_tile_sizes = {{}}}),
+              IsOkAndHolds(EqualsProto(R"pb(
+                anchors { instruction: "root" extra: 8 }
+              )pb")));
+}
+
+TEST_F(GetTileTilingSpaceConcreteSizesTest,
+       ToTilingConfigPassThroughAndErrors) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAsFusionModule(kNegateHlo));
+  const HloComputation& body = FusionBody(*module);
+  BlockLevelFusionConfig tiling_proto = ParseTextProtoOrDie(R"pb(
+    tiling {
+      anchors {
+        instruction: "root"
+        output: [ 4, 8 ]
+      }
+      num_tiles_per_pid: 2
+      group_size: 4
+    }
+  )pb");
+  BlockLevelParameters pass_through =
+      BlockLevelParameters::FromBlockLevelFusionConfig(tiling_proto);
+  EXPECT_THAT(ConvertComputation(body, pass_through),
+              IsOkAndHolds(EqualsProto(tiling_proto.tiling())));
+  EXPECT_THAT(ConvertComputation(body, {.output_tile_sizes = {{4, 8}},
+                                        .tiling = tiling_proto.tiling()}),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Cannot combine tiling")));
+  EXPECT_THAT(ConvertComputation(body, {.sequential_tile_sizes = {16},
+                                        .tiling = tiling_proto.tiling()}),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Cannot combine tiling")));
+  EXPECT_THAT(
+      ConvertComputation(body, {.tiling = ParseTextProtoOrDie<TilingConfig>(
+                                    R"pb(
+                                      anchors {
+                                        instruction: "root"
+                                        output: [ 0, 8 ]
+                                      }
+                                    )pb")}),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("must be positive")));
+
+  auto convert_scatter = [&](absl::string_view root_lines) {
+    return ConvertHlo(absl::Substitute(R"hlo(
+$0
+ENTRY f {
+  operand = f32[200,64] parameter(0)
+  indices = s32[16,1] parameter(1)
+  updates = f32[16,1,64] parameter(2)
+  $1
+})hlo",
+                                       kAddFnHlo, root_lines),
+                      {.output_tile_sizes = {{1, 64}}});
+  };
+  constexpr absl::string_view kScatterOp =
+      "scatter = f32[200,64] scatter(operand, indices, updates), "
+      "update_window_dims={1,2}, inserted_window_dims={}, "
+      "scatter_dims_to_operand_dims={0}, index_vector_dim=1, to_apply=add_fn";
+  EXPECT_THAT(convert_scatter(absl::StrCat("ROOT ", kScatterOp)),
+              StatusIs(absl::StatusCode::kUnimplemented, HasSubstr("scatter")));
+  EXPECT_THAT(convert_scatter(absl::StrCat(
+                  kScatterOp, "\n  ROOT t = (f32[200,64]) tuple(scatter)")),
+              StatusIs(absl::StatusCode::kUnimplemented, HasSubstr("scatter")));
 }
 
 }  // namespace

@@ -1006,15 +1006,22 @@ class TilingConfigParityTest : public TritonEmitterDevicelessTest {
   }
 
   // Substitutes `legacy_config` and `tiling_config` into `$0` of
-  // `hlo_template`, emits MLIR and LLVM IR for both, verifies they match, and
-  // returns the emitted IR for the new `tiling` config.
+  // `hlo_template`, emits MLIR and LLVM IR for legacy (with `new_config` off
+  // and on) and explicit `tiling`, verifies they match, and returns the
+  // emitted IR for the new `tiling` config.
   absl::StatusOr<EmittedIr> EmitAndVerifyParityWithLegacy(
       absl::string_view hlo_template, absl::string_view legacy_config,
       absl::string_view tiling_config) {
+    const std::string legacy_hlo =
+        absl::Substitute(hlo_template, legacy_config);
     ABSL_ASSIGN_OR_RETURN(
         EmittedIr legacy,
-        EmitTritonMlirAndLlvm(absl::Substitute(hlo_template, legacy_config),
-                              /*enable_new_config=*/false));
+        EmitTritonMlirAndLlvm(legacy_hlo, /*enable_new_config=*/false));
+    ABSL_ASSIGN_OR_RETURN(
+        EmittedIr legacy_via_new_config,
+        EmitTritonMlirAndLlvm(legacy_hlo, /*enable_new_config=*/true));
+    EXPECT_EQ(legacy_via_new_config.mlir, legacy.mlir);
+    EXPECT_EQ(legacy_via_new_config.llvm, legacy.llvm);
     ABSL_ASSIGN_OR_RETURN(
         EmittedIr tiling,
         EmitTritonMlirAndLlvm(absl::Substitute(hlo_template, tiling_config),
@@ -1145,6 +1152,49 @@ ENTRY entry {
                            absl::Substitute(kTilingConfigTemplate, 1)),
           /*enable_new_config=*/true));
   EXPECT_NE(tiling.mlir, group_size_1.mlir);
+}
+
+TEST_F(TilingConfigParityTest, SoftmaxMatchesLegacyMlirAndLlvmIr) {
+  constexpr absl::string_view kHloTemplate = R"hlo(
+max_fn {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT res = f32[] maximum(lhs, rhs)
+}
+add_fn {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT res = f32[] add(lhs, rhs)
+}
+fusion_body {
+  p0 = f32[8,64] parameter(0)
+  neg_inf = f32[] constant(-inf)
+  zero = f32[] constant(0)
+  r0 = f32[8] reduce(p0, neg_inf), dimensions={1}, to_apply=max_fn
+  b0 = f32[8,64] broadcast(r0), dimensions={0}
+  sub = f32[8,64] subtract(p0, b0)
+  exp = f32[8,64] exponential(sub)
+  r1 = f32[8] reduce(exp, zero), dimensions={1}, to_apply=add_fn
+  b1 = f32[8,64] broadcast(r1), dimensions={0}
+  ROOT div = f32[8,64] divide(exp, b1)
+}
+ENTRY entry {
+  p0 = f32[8,64] parameter(0)
+  ROOT fusion = f32[8,64] fusion(p0), kind=kCustom, calls=fusion_body,
+    backend_config={"fusion_backend_config":{"kind":"__triton",
+      "block_level_fusion_config":{$0,
+        "num_warps":"2","num_ctas":"1","num_stages":"1"}}}
+})hlo";
+  constexpr absl::string_view kLegacyConfig =
+      R"json("output_tiles":[{"sizes":["1","32"]}],
+        "sequential_tile_sizes":["16","8"])json";
+  constexpr absl::string_view kTilingConfig =
+      R"json("tiling":{"anchors":[
+        {"instruction":"root","output":["1","32"]},
+        {"instruction":"reduce.0","extra":["8"]},
+        {"instruction":"reduce.1","extra":["16"]}]})json";
+  EXPECT_OK(EmitAndVerifyParityWithLegacy(kHloTemplate, kLegacyConfig,
+                                          kTilingConfig));
 }
 }  // namespace
 }  // namespace xla::gpu

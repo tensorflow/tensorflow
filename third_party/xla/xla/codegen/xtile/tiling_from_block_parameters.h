@@ -58,11 +58,25 @@ absl::StatusOr<llvm::SmallVector<int64_t>> GetTilingSpaceConcreteSizes(
 absl::StatusOr<BlockLevelParameters> ParseAndVerifyBlockLevelParameters(
     const HloComputation& fusion_body, const BlockLevelFusionConfig& config);
 
+// Helper used only during the transition from legacy `BlockLevelParameters` to
+// `TilingConfig`. Verifies `block_level_parameters.tiling` when set (rejecting
+// mixed legacy fields); otherwise converts legacy fields using `tiling_space`
+// from `fusion_body`. Leaves legacy `xtile::Tile` backend configs on
+// `fusion_body`; callers persisting the result must clear them on all
+// `kSequential` instructions (including `kScan`, which has no `extra` anchor;
+// TODO(b/600304856): add a shared helper with its first caller).
+absl::StatusOr<TilingConfig> ToTilingConfig(
+    const ::xla::TilingSpace& tiling_space, const HloComputation& fusion_body,
+    const BlockLevelParameters& block_level_parameters,
+    bool enable_same_shape_multi_output_fusion);
+
 // Creates a `TilingSpace` for `fusion`, extracts and pads concrete tile sizes
 // from `block_level_parameters`, and tiles `fusion`. Uses `TilingConfig` when
 // `block_level_parameters.tiling` is set (requiring
-// `--xla_experimental_tiling_options=new_config`) and the legacy path
-// otherwise. `mlir_context` must outlive the returned `TiledHloComputation`.
+// `--xla_experimental_tiling_options=new_config`). When `new_config` is
+// enabled on a single fusion computation, legacy `block_level_parameters` are
+// converted through `ToTilingConfig` first; otherwise they use the legacy
+// path. `mlir_context` must outlive the returned `TiledHloComputation`.
 absl::StatusOr<TiledHloComputation> TileFusionFromBlockParameters(
     const HloFusionAdaptor& fusion,
     const BlockLevelParameters& block_level_parameters,
