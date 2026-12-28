@@ -16,6 +16,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/analysis/cost_model/hlo_op_profiler.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <random>
@@ -23,12 +24,14 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/algorithm/container.h"
 #include "absl/base/no_destructor.h"
 #include "absl/base/nullability.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
 #include "absl/log/die_if_null.h"
 #include "absl/log/log.h"
+#include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/time/clock.h"
@@ -37,13 +40,18 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/analysis/cost_model/hlo_op_profile.pb.h"
 #include "xla/debug_options_flags.h"
 #include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/literal.h"
+#include "xla/pjrt/pjrt_client.h"
+#include "xla/pjrt/pjrt_executable.h"
 #include "xla/primitive_util.h"
 #include "xla/service/hlo_module_config.h"
+#include "xla/service/hlo_runner.h"
 #include "xla/service/hlo_runner_interface.h"
 #include "xla/service/hlo_verifier.h"
 #include "xla/shape.h"
+#include "xla/shape_layout.h"
 #include "xla/shape_util.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/tests/test_utils.h"
@@ -54,6 +62,10 @@ limitations under the License.
 
 namespace xla {
 namespace gpu {
+
+static constexpr absl::Duration kCompileBudget = absl::Seconds(10);
+// Long chains of inlined ocml calls, e.g. 256 log1p, compile slowly.
+static constexpr absl::Duration kRocmCompileBudget = absl::Seconds(30);
 
 static constexpr std::array<PrimitiveType, 13> dtypes = {
     S8, S16, S32, S64, U8, U16, U32, U64, F16, F32, F64, C64, C128,
@@ -214,6 +226,24 @@ static const absl::flat_hash_set<HloOpcode>& UnsupportedOps() {
   return *kOps;
 }
 
+// Returns whether LLVM folds a chain of `op` above O0, e.g. a chain of integer
+// adds becomes a single multiply, repeated rounding becomes a single rounding
+// and a chain of popcnt settles at 0 or 1.
+static bool ChainFoldsAboveO0(HloOpcode op, PrimitiveType data_type) {
+  switch (op) {
+    case HloOpcode::kAdd:
+    case HloOpcode::kMultiply:
+    case HloOpcode::kSubtract:
+      return primitive_util::IsIntegralType(data_type);
+    case HloOpcode::kPopulationCount:
+    case HloOpcode::kRoundNearestAfz:
+    case HloOpcode::kRoundNearestEven:
+      return true;
+    default:
+      return false;
+  }
+}
+
 absl::Span<const PrimitiveType> HloOpProfiler::AllSupportedDtypes() {
   return absl::MakeConstSpan(dtypes);
 }
@@ -231,9 +261,9 @@ const absl::flat_hash_set<HloOpcode>& HloOpProfiler::TooFastToMeasure() {
 }
 
 /*static*/ std::unique_ptr<HloModule> HloOpProfiler::MakeModuleForMeasurements(
-    HloOpcode op, PrimitiveType data_type, int chain_length) {
-  constexpr int64_t kInputSize = 1;
-  const Shape shape = ShapeUtil::MakeShape(data_type, {kInputSize});
+    HloOpcode op, PrimitiveType data_type, int chain_length,
+    int64_t num_elements) {
+  const Shape shape = ShapeUtil::MakeShape(data_type, {num_elements});
   HloModuleConfig config;
   config.set_debug_options(GetDebugOptionsFromFlags());
   auto module = std::make_unique<HloModule>("module", config);
@@ -271,10 +301,81 @@ const absl::flat_hash_set<HloOpcode>& HloOpProfiler::TooFastToMeasure() {
   return module;
 }
 
+// Returns the median GPU time of `executable` from GPU events around each run.
+// Inputs stay on the device, so a run queues no transfers on other streams.
+static absl::StatusOr<absl::Duration> MeasureWithExecutionProfile(
+    HloRunner& runner, OpaqueExecutable* executable,
+    absl::Span<const Literal> args_small,
+    absl::Span<const Literal> args_large) {
+  ABSL_ASSIGN_OR_RETURN(const HloModule* module,
+                   runner.HloModuleFromWrapped(executable));
+  const std::vector<ShapeLayout>& layouts =
+      module->entry_computation_layout().parameter_layouts();
+  auto to_device = [&](absl::Span<const Literal> args)
+      -> absl::StatusOr<std::vector<std::unique_ptr<PjRtBuffer>>> {
+    std::vector<const Literal*> arg_ptrs;
+    arg_ptrs.reserve(args.size());
+    for (const Literal& arg : args) {
+      arg_ptrs.push_back(&arg);
+    }
+    ABSL_ASSIGN_OR_RETURN(std::vector<std::unique_ptr<PjRtBuffer>> buffers,
+                     runner.TransferLiteralsToDefaultDevice(layouts, arg_ptrs));
+    absl::Status status;
+    for (const std::unique_ptr<PjRtBuffer>& buffer : buffers) {
+      status.Update(buffer->GetReadyFuture().Await());
+    }
+    ABSL_RETURN_IF_ERROR(status);
+    return buffers;
+  };
+  ABSL_ASSIGN_OR_RETURN(std::vector<std::unique_ptr<PjRtBuffer>> small,
+                   to_device(args_small));
+  ABSL_ASSIGN_OR_RETURN(std::vector<std::unique_ptr<PjRtBuffer>> large,
+                   to_device(args_large));
+
+  // Warmup. Loads the kernel, so the timed runs below can use the delay kernel.
+  ABSL_RETURN_IF_ERROR(runner.ExecuteWithDeviceBuffers(executable, small).status());
+
+  std::vector<int64_t> times_ns;
+  for (int i = 0; i < 10; ++i) {  // Run a few times to reduce noise.
+    for (const std::vector<std::unique_ptr<PjRtBuffer>>* args :
+         {&small, &large}) {
+      ExecutionProfile profile;
+      profile.set_warmup_run_executed(true);
+      ExecuteOptions options;
+      options.execution_profile = &profile;
+      ABSL_RETURN_IF_ERROR(
+          runner.ExecuteWithDeviceBuffers(executable, *args, &options)
+              .status());
+      times_ns.push_back(profile.compute_time_ns());
+    }
+  }
+  absl::c_sort(times_ns);
+  const size_t mid = times_ns.size() / 2;
+  return absl::Nanoseconds((times_ns[mid - 1] + times_ns[mid] + 1) / 2);
+}
+
 absl::StatusOr<absl::Duration> HloOpProfiler::MeasureOpChainDuration(
     HloOpcode op, PrimitiveType data_type, int chain_length) {
-  std::unique_ptr<HloModule> module =
-      MakeModuleForMeasurements(op, data_type, chain_length);
+  const bool is_rocm = dev_info_.gpu_compute_capability().IsRocm();
+  // On ROCm, give each thread of one wave its own element. With a single
+  // element the value is uniform, and LLVM moves integer work to the scalar
+  // unit, which real kernels do not use for per-element math.
+  std::unique_ptr<HloModule> module = MakeModuleForMeasurements(
+      op, data_type, chain_length,
+      /*num_elements=*/is_rocm ? dev_info_.threads_per_warp() : 1);
+  // On ROCm, override --xla_backend_optimization_level. At O0, which
+  // hlo_op_profiler_run passes, ocml calls stay out of line and spill on every
+  // call, inflating ops like sine more than 10x.
+  if (is_rocm) {
+    int level =
+        DefaultDebugOptionsIgnoringFlags().xla_backend_optimization_level();
+    if (ChainFoldsAboveO0(op, data_type)) {
+      level = 0;
+    }
+    module->mutable_config()
+        .mutable_debug_options()
+        .set_xla_backend_optimization_level(level);
+  }
   HloVerifier verifier(/*layout_sensitive=*/true,
                        /*allow_mixed_precision=*/false);
   ABSL_RETURN_IF_ERROR(verifier.Run(&*module).status());
@@ -297,8 +398,19 @@ absl::StatusOr<absl::Duration> HloOpProfiler::MeasureOpChainDuration(
   ABSL_ASSIGN_OR_RETURN(std::unique_ptr<OpaqueExecutable> ex,
                    runner_.CreateExecutable(std::move(module),
                                             /*run_hlo_passes=*/false));
-  if (absl::Now() - t_compile_start > absl::Seconds(10)) {
+  const absl::Duration compile_budget =
+      is_rocm ? kRocmCompileBudget : kCompileBudget;
+  if (absl::Now() - t_compile_start > compile_budget) {
     return ResourceExhausted("Too slow compilation");
+  }
+
+  // On ROCm, the rocprofiler-sdk kernel tracer can deadlock when a code object
+  // is unloaded.
+  if (is_rocm) {
+    if (auto* hlo_runner = dynamic_cast<HloRunner*>(&runner_)) {
+      return MeasureWithExecutionProfile(*hlo_runner, ex.get(), args_small,
+                                         args_large);
+    }
   }
 
   // Warmup.
