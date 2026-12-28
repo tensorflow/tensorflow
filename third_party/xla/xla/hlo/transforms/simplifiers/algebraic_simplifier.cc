@@ -8003,6 +8003,34 @@ absl::Status AlgebraicSimplifierVisitor::HandleSlice(HloInstruction* slice) {
     }
   }
 
+  // Hoist pure-transpose bitcast out of slice(bitcast(concat(...))) so that
+  // concat -> slice simplification can fire on the next visit.
+  if (HloInstruction* bitcast = slice->mutable_operand(0);
+      options_.is_layout_sensitive() && !slice->HasControlDependencies() &&
+      bitcast->opcode() == HloOpcode::kBitcast &&
+      !bitcast->HasControlDependencies() &&
+      bitcast->operand(0)->opcode() == HloOpcode::kConcatenate &&
+      bitcast->shape().has_layout() &&
+      bitcast->operand(0)->shape().has_layout()) {
+    HloInstruction* x = bitcast->mutable_operand(0);
+    if (auto perm = ShapeUtil::DeduceTransposeDimensionsForBitcast(
+            x->shape(), bitcast->shape());
+        perm &&
+        ShapeUtil::Equal(ShapeUtil::PermuteDimensions(*perm, x->shape()),
+                         bitcast->shape())) {
+      auto inv_perm = InversePermutation(*perm);
+      ABSL_ASSIGN_OR_RETURN(HloInstruction * new_slice,
+                       MakeSliceHlo(x, Permute(slice->slice_starts(), inv_perm),
+                                    Permute(slice->slice_limits(), inv_perm),
+                                    Permute(slice->slice_strides(), inv_perm),
+                                    &slice->metadata()));
+      *new_slice->mutable_shape() =
+          ShapeUtil::PermuteDimensions(inv_perm, slice->shape());
+      return ReplaceWithNewInstruction(
+          slice, HloInstruction::CreateBitcast(slice->shape(), new_slice));
+    }
+  }
+
   // Try to simplify concat -> slice to an operand of concat.
   if (slice->operand(0)->opcode() == HloOpcode::kConcatenate &&
       hlo_instruction_utils::IsUnstridedSlice(slice)) {

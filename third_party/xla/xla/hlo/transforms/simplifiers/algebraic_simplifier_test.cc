@@ -18059,5 +18059,142 @@ TEST_F(AlgebraicSimplifierTest,
               GmockMatch(m::DynamicUpdateSlice()));
 }
 
+TEST_F(AlgebraicSimplifierTest, SliceOfBitcastOfConcatenateOfBitcasts) {
+  constexpr absl::string_view kHlo = R"(
+HloModule m
+
+ENTRY e {
+  p0 = f32[10,8192]{1,0} parameter(0)
+  p1 = f32[10,8192]{1,0} parameter(1)
+  bc0 = f32[8192,10]{0,1} bitcast(p0)
+  bc1 = f32[8192,10]{0,1} bitcast(p1)
+  concat = f32[8192,20]{0,1} concatenate(bc0, bc1), dimensions={1}
+  bc_out = f32[20,8192]{1,0} bitcast(concat)
+  slice0 = f32[10,8192]{1,0} slice(bc_out), slice={[0:10], [0:8192]}
+  slice1 = f32[10,8192]{1,0} slice(bc_out), slice={[10:20], [0:8192]}
+  ROOT out = (f32[10,8192]{1,0}, f32[10,8192]{1,0}) tuple(slice0, slice1)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  AlgebraicSimplifierOptions options;
+  options.set_is_layout_sensitive(true);
+  EXPECT_THAT(HloPassFix<AlgebraicSimplifier>(options).Run(module.get()),
+              absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(module->entry_computation()->root_instruction(),
+              GmockMatch(m::Tuple(m::Parameter(0), m::Parameter(1))));
+}
+
+TEST_F(AlgebraicSimplifierTest, SliceOfBitcastOfConcatenate3DPartialSlice) {
+  constexpr absl::string_view kHlo = R"(
+HloModule m
+
+ENTRY e {
+  p0 = f32[2,3,4]{2,1,0} parameter(0)
+  p1 = f32[2,5,4]{2,1,0} parameter(1)
+  concat = f32[2,8,4]{2,1,0} concatenate(p0, p1), dimensions={1}
+  bc = f32[4,2,8]{0,2,1} bitcast(concat)
+  ROOT slice0 = f32[4,2,2]{0,2,1} slice(bc), slice={[0:4], [0:2], [4:6]}
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  AlgebraicSimplifierOptions options;
+  options.set_is_layout_sensitive(true);
+  EXPECT_THAT(HloPassFix<AlgebraicSimplifier>(options).Run(module.get()),
+              absl_testing::IsOkAndHolds(true));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  EXPECT_THAT(root, GmockMatch(m::Bitcast(m::Slice(m::Parameter(1)))));
+  const HloInstruction* new_slice = root->operand(0);
+  EXPECT_THAT(new_slice->slice_starts(), ElementsAre(0, 1, 0));
+  EXPECT_THAT(new_slice->slice_limits(), ElementsAre(2, 3, 4));
+}
+
+TEST_F(AlgebraicSimplifierTest, SliceOfBitcastOfConcatenateMultipleUsers) {
+  constexpr absl::string_view kHlo = R"(
+HloModule m
+
+ENTRY e {
+  p0 = f32[8192,10]{0,1} parameter(0)
+  p1 = f32[8192,10]{0,1} parameter(1)
+  concat = f32[8192,20]{0,1} concatenate(p0, p1), dimensions={1}
+  bc = f32[20,8192]{1,0} bitcast(concat)
+  slice0 = f32[10,8192]{1,0} slice(bc), slice={[0:10], [0:8192]}
+  ROOT out = (f32[8192,20]{0,1}, f32[10,8192]{1,0}) tuple(concat, slice0)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  AlgebraicSimplifierOptions options;
+  options.set_is_layout_sensitive(true);
+  EXPECT_THAT(HloPassFix<AlgebraicSimplifier>(options).Run(module.get()),
+              absl_testing::IsOkAndHolds(true));
+  EXPECT_THAT(
+      module->entry_computation()->root_instruction(),
+      GmockMatch(m::Tuple(m::Concatenate(m::Parameter(0), m::Parameter(1)),
+                          m::Bitcast(m::Parameter(0)))));
+}
+
+TEST_F(AlgebraicSimplifierTest,
+       SliceOfNonTransposeBitcastOfConcatenateNotRewritten) {
+  constexpr absl::string_view kHlo = R"(
+HloModule m
+
+ENTRY e {
+  p0 = f32[8192,10]{0,1} parameter(0)
+  p1 = f32[8192,10]{0,1} parameter(1)
+  concat = f32[8192,20]{0,1} concatenate(p0, p1), dimensions={1}
+  bc = f32[163840]{0} bitcast(concat)
+  ROOT slice0 = f32[81920]{0} slice(bc), slice={[0:81920]}
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  AlgebraicSimplifierOptions options;
+  options.set_is_layout_sensitive(true);
+  EXPECT_THAT(AlgebraicSimplifier(options).Run(module.get()),
+              absl_testing::IsOkAndHolds(false));
+}
+
+TEST_F(AlgebraicSimplifierTest,
+       SliceOfBitcastOfConcatenateWithControlDependencyNotRewritten) {
+  constexpr absl::string_view kHlo = R"(
+HloModule m
+
+ENTRY e {
+  p0 = f32[4,2]{0,1} parameter(0)
+  p1 = f32[4,2]{0,1} parameter(1)
+  concat = f32[4,4]{0,1} concatenate(p0, p1), dimensions={1}
+  bc = f32[4,4]{1,0} bitcast(concat)
+  slice0 = f32[2,4]{1,0} slice(bc), slice={[0:2], [0:4]}, control-predecessors={p0}
+  ROOT out = f32[2,4]{1,0} negate(slice0)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  AlgebraicSimplifierOptions options;
+  options.set_is_layout_sensitive(true);
+  EXPECT_THAT(AlgebraicSimplifier(options).Run(module.get()),
+              absl_testing::IsOkAndHolds(false));
+}
+
+TEST_F(AlgebraicSimplifierTest,
+       SliceOfBitcastOfConcatenateWithShardingDoesNotCopyUnpermutedSharding) {
+  constexpr absl::string_view kHlo = R"(
+HloModule m
+
+ENTRY e {
+  p0 = f32[4,2]{0,1} parameter(0)
+  p1 = f32[4,2]{0,1} parameter(1)
+  concat = f32[4,4]{0,1} concatenate(p0, p1), dimensions={1}
+  bc = f32[4,4]{1,0} bitcast(concat)
+  ROOT slice0 = f32[3,4]{1,0} slice(bc), slice={[0:3], [0:4]}, sharding={devices=[2,1]<=[2]}
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  AlgebraicSimplifierOptions options;
+  options.set_is_layout_sensitive(true);
+  EXPECT_THAT(AlgebraicSimplifier(options).Run(module.get()),
+              absl_testing::IsOkAndHolds(true));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  EXPECT_THAT(root, GmockMatch(m::Bitcast(m::Slice(m::Concatenate()))));
+  EXPECT_FALSE(root->operand(0)->has_sharding());
+  EXPECT_TRUE(root->has_sharding());
+}
 }  // namespace
 }  // namespace xla
