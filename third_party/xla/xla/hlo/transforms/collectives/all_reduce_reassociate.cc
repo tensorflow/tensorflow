@@ -143,28 +143,29 @@ bool ReassociateAllReduceIsProfitable(HloInstruction* ar0, HloInstruction* ar1,
 }
 
 bool AreCompatibleConverts(const HloInstruction* convert0,
-                           const HloInstruction* convert1) {
-  bool is_compatible = true;
+                           const HloInstruction* convert1,
+                           ReductionKind reduction_kind) {
   // For numerical stability, we only re-order ops with casts from a narrow type
   // to a wider type.
-  if (convert0) {
-    is_compatible &= primitive_util::CastPreservesValues(
-        convert0->operand(0)->shape().element_type(),
-        convert0->shape().element_type());
-  }
-
-  if (convert1) {
-    is_compatible &= primitive_util::CastPreservesValues(
-        convert1->operand(0)->shape().element_type(),
-        convert1->shape().element_type());
-  }
-
+  auto is_ok = [reduction_kind](const HloInstruction* c) {
+    if (!c) {
+      return true;
+    }
+    PrimitiveType from = c->operand(0)->shape().element_type();
+    PrimitiveType to = c->shape().element_type();
+    if (primitive_util::IsIntegralType(from) &&
+        (reduction_kind == ReductionKind::SUM ||
+         reduction_kind == ReductionKind::PRODUCT)) {
+      return primitive_util::IsIntegralType(to) &&
+             primitive_util::BitWidth(from) == primitive_util::BitWidth(to);
+    }
+    return (from != PRED || to == PRED) &&
+           primitive_util::CastPreservesValues(from, to);
+  };
   if (convert0 && convert1) {
     CHECK(convert0->shape().element_type() == convert1->shape().element_type());
-    is_compatible &= convert0->operand(0)->shape().element_type() ==
-                     convert1->operand(0)->shape().element_type();
   }
-  return is_compatible;
+  return is_ok(convert0) && is_ok(convert1);
 }
 }  // namespace
 
@@ -253,7 +254,8 @@ absl::StatusOr<bool> AllReduceReassociate::RunImpl(
       // Check to see if input converts are present and preserving values and
       // precision.
       bool should_promote_ar = convert0 || convert1;
-      if (should_promote_ar && !AreCompatibleConverts(convert0, convert1)) {
+      if (should_promote_ar &&
+          !AreCompatibleConverts(convert0, convert1, *kind)) {
         VLOG(2) << "Inputs' Converts are not preserving value, skipping";
         continue;
       }

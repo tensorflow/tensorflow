@@ -23,6 +23,7 @@ limitations under the License.
 #include "xla/tests/xla_test_backend_predicates.h"
 #include "absl/status/status_matchers.h"
 #include "absl/strings/str_replace.h"
+#include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "ml_dtypes/include/float8.h"
 #include "xla/hlo/ir/hlo_computation.h"
@@ -36,6 +37,8 @@ limitations under the License.
 #include "xla/service/device_assignment.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/service/hlo_runner_interface.h"
+#include "xla/shape.h"
+#include "xla/shape_util.h"
 #include "xla/tests/aot_utils.h"
 #include "xla/tests/hlo_pjrt_test_base.h"
 #include "xla/tests/literal_test_util.h"
@@ -47,6 +50,7 @@ limitations under the License.
 #include "xla/tsl/platform/test.h"
 #include "xla/tsl/platform/threadpool.h"
 #include "xla/types.h"
+#include "xla/xla_data.pb.h"
 #include "tsl/platform/blocking_counter.h"
 
 namespace xla {
@@ -1715,6 +1719,137 @@ TEST_F(CollectiveOpsTest, AllReduceReassociate) {
   EXPECT_TRUE(LiteralTestUtil::NearOrEqual(results[0], results[1], es));
   LiteralTestUtil::ExpectR1Near<float>(
       {26.0, 30.0, 34.0, 38.0, 42.0, 46.0, 50.0, 54.0}, results[0], es);
+}
+
+TEST_F(CollectiveOpsTest, AllReduceReassociateNarrowIntegerConvertWraparound) {
+  if (test::DeviceIs(test::kCpu)) {
+    GTEST_SKIP();
+  }
+  constexpr absl::string_view kModuleTemplate = R"hlo(
+HloModule $NAME
+
+red_op {
+  lhs = $IN_TYPE[] parameter(0)
+  rhs = $IN_TYPE[] parameter(1)
+  ROOT out = $IN_TYPE[] $OP(lhs, rhs)
+}
+
+ENTRY main {
+  c0 = $IN_TYPE[4] constant({$C0})
+  c1 = $IN_TYPE[4] constant({$C1})
+  c2 = $IN_TYPE[4] constant({$C2})
+  c3 = $IN_TYPE[4] constant({$C3})
+  zero = u32[] constant(0)
+  id = u32[] replica-id()
+  p = pred[] compare(id, zero), direction=EQ
+  pb = pred[4] broadcast(p), dimensions={}
+  data0 = $IN_TYPE[4] select(pb, c0, c1)
+  data1 = $IN_TYPE[4] select(pb, c2, c3)
+  ar0 = $IN_TYPE[4] all-reduce(data0), replica_groups={}, to_apply=red_op
+  ar1 = $IN_TYPE[4] all-reduce(data1), replica_groups={}, to_apply=red_op
+  conv0 = $OUT_TYPE[4] convert(ar0)
+  conv1 = $OUT_TYPE[4] convert(ar1)
+  ROOT out = $OUT_TYPE[4] $OP(conv0, conv1)
+}
+)hlo";
+  auto make_hlo = [&](absl::string_view name, absl::string_view in_type,
+                      absl::string_view out_type, absl::string_view op,
+                      absl::string_view c0, absl::string_view c1,
+                      absl::string_view c2, absl::string_view c3) {
+    return absl::StrReplaceAll(kModuleTemplate, {{"$NAME", name},
+                                                 {"$IN_TYPE", in_type},
+                                                 {"$OUT_TYPE", out_type},
+                                                 {"$OP", op},
+                                                 {"$C0", c0},
+                                                 {"$C1", c1},
+                                                 {"$C2", c2},
+                                                 {"$C3", c3}});
+  };
+
+  constexpr int64_t kNumReplicas = 2;
+  HloModuleConfig config =
+      GetModuleConfigForTest(/*replica_count=*/kNumReplicas);
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> sum_module,
+                       ParseAndReturnVerifiedModule(
+                           make_hlo("NarrowSumWraparound", "s8", "s32", "add",
+                                    "100, -100, 70, 20", "90, -90, 58, 12",
+                                    "1, -1, 0, 3", "2, -2, 0, 4"),
+                           config));
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<Literal> sum_results,
+      ExecuteReplicated(std::move(sum_module), absl::Span<Literal* const>{},
+                        kNumReplicas, /*use_threads=*/true,
+                        /*run_hlo_passes=*/true));
+  ASSERT_EQ(sum_results.size(), kNumReplicas);
+  LiteralTestUtil::ExpectR1Equal<int32_t>({-63, 63, -128, 39}, sum_results[0]);
+  LiteralTestUtil::ExpectR1Equal<int32_t>({-63, 63, -128, 39}, sum_results[1]);
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> mul_module,
+      ParseAndReturnVerifiedModule(
+          make_hlo("NarrowProductWraparound", "s8", "s32", "multiply",
+                   "20, -20, 16, 3", "16, 16, 16, 5", "1, 1, 1, 2",
+                   "2, 3, 2, 2"),
+          config));
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<Literal> mul_results,
+      ExecuteReplicated(std::move(mul_module), absl::Span<Literal* const>{},
+                        kNumReplicas, /*use_threads=*/true,
+                        /*run_hlo_passes=*/true));
+  ASSERT_EQ(mul_results.size(), kNumReplicas);
+  LiteralTestUtil::ExpectR1Equal<int32_t>({128, -192, 0, 60}, mul_results[0]);
+  LiteralTestUtil::ExpectR1Equal<int32_t>({128, -192, 0, 60}, mul_results[1]);
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> same_width_module,
+      ParseAndReturnVerifiedModule(
+          make_hlo("SameWidthSignedToUnsignedSum", "s32", "u32", "add",
+                   "-10, 2147483640, -1, 5", "4, 15, -3, 7", "3, 20, -2, -5",
+                   "-8, 10, 1, -12"),
+          config));
+  ASSERT_OK(PreprocessModuleForTestRunner(same_width_module.get()));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<OpaqueExecutable> executable,
+      test_runner().CreateExecutable(std::move(same_width_module),
+                                     /*run_hlo_passes=*/true));
+  if (test::DeviceTypeIs(test::kGpu)) {
+    ASSERT_OK_AND_ASSIGN(const HloModule* compiled_module,
+                         test_runner().HloModuleFromWrapped(executable.get()));
+    std::vector<const HloInstruction*> all_reduces;
+    for (const HloComputation* comp : compiled_module->computations()) {
+      for (const HloInstruction* inst : comp->instructions()) {
+        if (inst->opcode() == HloOpcode::kAllReduce ||
+            inst->opcode() == HloOpcode::kAllReduceStart) {
+          all_reduces.push_back(inst);
+        }
+      }
+    }
+    // Require one single operand u32[4] collective so GpuAllReduceCombiner
+    // combining two s32[4] operands into a tuple or s32[8] collective cannot
+    // satisfy this.
+    ASSERT_EQ(all_reduces.size(), 1) << compiled_module->ToString();
+    ASSERT_EQ(all_reduces[0]->operand_count(), 1)
+        << compiled_module->ToString();
+    const Shape expected_shape = ShapeUtil::MakeShape(U32, {4});
+    EXPECT_TRUE(ShapeUtil::Compatible(all_reduces[0]->shape(), expected_shape))
+        << all_reduces[0]->ToString();
+    EXPECT_TRUE(ShapeUtil::Compatible(all_reduces[0]->operand(0)->shape(),
+                                      expected_shape))
+        << all_reduces[0]->ToString();
+  }
+  HloRunnerInterface::ReplicatedExecuteOptions opts;
+  opts.num_devices = kNumReplicas;
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<Literal> same_width_results,
+      test_runner().ExecuteReplicatedWithExecutable(executable.get(), opts));
+  ASSERT_EQ(same_width_results.size(), kNumReplicas);
+  LiteralTestUtil::ExpectR1Equal<uint32_t>(
+      {4294967285U, 2147483685U, 4294967291U, 4294967291U},
+      same_width_results[0]);
+  LiteralTestUtil::ExpectR1Equal<uint32_t>(
+      {4294967285U, 2147483685U, 4294967291U, 4294967291U},
+      same_width_results[1]);
 }
 
 TEST_F(CollectiveOpsTest, AllGatherBroadcastReorder_NonUniform) {

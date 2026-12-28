@@ -642,6 +642,250 @@ ENTRY main {
   SCOPED_TRACE(module->ToString());
 }
 
+TEST_F(AllReduceSimplifierTest,
+       ConvertedAllReduceReassociationRespectsWraparoundAndPredicates) {
+  constexpr absl::string_view kTwoSidedTemplate = R"hlo(
+HloModule m
+red0 {
+  lhs = $T0[] parameter(0)
+  rhs = $T0[] parameter(1)
+  ROOT out = $T0[] $AR_OP(lhs, rhs)
+}
+red1 {
+  lhs = $T1[] parameter(0)
+  rhs = $T1[] parameter(1)
+  ROOT out = $T1[] $AR_OP(lhs, rhs)
+}
+ENTRY main {
+  p0 = $T0[8] parameter(0)
+  p1 = $T1[8] parameter(1)
+  ar0 = $T0[8] all-reduce(p0), replica_groups={{0,1}}, to_apply=red0
+  ar1 = $T1[8] all-reduce(p1), replica_groups={{0,1}}, to_apply=red1
+  c0 = $OUT[8] convert(ar0)
+  c1 = $OUT[8] convert(ar1)
+  ROOT out = $OUT[8] $ROOT_OP(c0, c1)
+}
+)hlo";
+
+  constexpr absl::string_view kLhsConvertTemplate = R"hlo(
+HloModule m
+red0 {
+  lhs = $T0[] parameter(0)
+  rhs = $T0[] parameter(1)
+  ROOT out = $T0[] $AR_OP(lhs, rhs)
+}
+red1 {
+  lhs = $OUT[] parameter(0)
+  rhs = $OUT[] parameter(1)
+  ROOT out = $OUT[] $ROOT_OP(lhs, rhs)
+}
+ENTRY main {
+  p0 = $T0[8] parameter(0)
+  p1 = $OUT[8] parameter(1)
+  ar0 = $T0[8] all-reduce(p0), replica_groups={{0,1}}, to_apply=red0
+  ar1 = $OUT[8] all-reduce(p1), replica_groups={{0,1}}, to_apply=red1
+  c0 = $OUT[8] convert(ar0)
+  ROOT out = $OUT[8] $ROOT_OP(c0, ar1)
+}
+)hlo";
+
+  constexpr absl::string_view kRhsConvertTemplate = R"hlo(
+HloModule m
+red0 {
+  lhs = $OUT[] parameter(0)
+  rhs = $OUT[] parameter(1)
+  ROOT out = $OUT[] $ROOT_OP(lhs, rhs)
+}
+red1 {
+  lhs = $T1[] parameter(0)
+  rhs = $T1[] parameter(1)
+  ROOT out = $T1[] $AR_OP(lhs, rhs)
+}
+ENTRY main {
+  p0 = $OUT[8] parameter(0)
+  p1 = $T1[8] parameter(1)
+  ar0 = $OUT[8] all-reduce(p0), replica_groups={{0,1}}, to_apply=red0
+  ar1 = $T1[8] all-reduce(p1), replica_groups={{0,1}}, to_apply=red1
+  c1 = $OUT[8] convert(ar1)
+  ROOT out = $OUT[8] $ROOT_OP(ar0, c1)
+}
+)hlo";
+
+  auto check_case = [&](absl::string_view tmpl, FixedMapping params,
+                        bool expect_change, PrimitiveType expected_out_type) {
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<HloModule> module,
+        RunAndCheckHloRewrite(
+            tmpl, AllReduceReassociate(/*reassociate_converted_ar=*/true),
+            expect_change, params));
+    EXPECT_EQ(AllReduceCount(module), expect_change ? 1 : 2);
+    if (expect_change) {
+      const HloInstruction* root =
+          module->entry_computation()->root_instruction();
+      ASSERT_EQ(root->opcode(), HloOpcode::kAllReduce);
+      EXPECT_EQ(root->shape().element_type(), expected_out_type);
+      EXPECT_EQ(root->to_apply()->root_instruction()->shape().element_type(),
+                expected_out_type);
+      EXPECT_EQ(
+          root->to_apply()->parameter_instruction(0)->shape().element_type(),
+          expected_out_type);
+      EXPECT_EQ(
+          root->to_apply()->parameter_instruction(1)->shape().element_type(),
+          expected_out_type);
+    }
+  };
+
+  // Reject widening, float, and narrowing casts on integer SUM and PRODUCT.
+  check_case(kTwoSidedTemplate,
+             {{"$T0", "s8"},
+              {"$T1", "s8"},
+              {"$OUT", "s32"},
+              {"$AR_OP", "add"},
+              {"$ROOT_OP", "add"}},
+             /*expect_change=*/false, S32);
+  check_case(kTwoSidedTemplate,
+             {{"$T0", "u8"},
+              {"$T1", "u8"},
+              {"$OUT", "f32"},
+              {"$AR_OP", "add"},
+              {"$ROOT_OP", "add"}},
+             /*expect_change=*/false, F32);
+  check_case(kTwoSidedTemplate,
+             {{"$T0", "s16"},
+              {"$T1", "s16"},
+              {"$OUT", "s32"},
+              {"$AR_OP", "multiply"},
+              {"$ROOT_OP", "multiply"}},
+             /*expect_change=*/false, S32);
+  check_case(kTwoSidedTemplate,
+             {{"$T0", "s32"},
+              {"$T1", "s32"},
+              {"$OUT", "f32"},
+              {"$AR_OP", "add"},
+              {"$ROOT_OP", "add"}},
+             /*expect_change=*/false, F32);
+  check_case(kTwoSidedTemplate,
+             {{"$T0", "s32"},
+              {"$T1", "s32"},
+              {"$OUT", "s8"},
+              {"$AR_OP", "add"},
+              {"$ROOT_OP", "add"}},
+             /*expect_change=*/false, S8);
+  check_case(
+      kLhsConvertTemplate,
+      {{"$T0", "s8"}, {"$OUT", "s32"}, {"$AR_OP", "add"}, {"$ROOT_OP", "add"}},
+      /*expect_change=*/false, S32);
+  check_case(
+      kRhsConvertTemplate,
+      {{"$T1", "s8"}, {"$OUT", "s32"}, {"$AR_OP", "add"}, {"$ROOT_OP", "add"}},
+      /*expect_change=*/false, S32);
+
+  // Allow value preserving MIN and MAX promotions, including mixed inputs.
+  check_case(kTwoSidedTemplate,
+             {{"$T0", "s8"},
+              {"$T1", "s8"},
+              {"$OUT", "s32"},
+              {"$AR_OP", "maximum"},
+              {"$ROOT_OP", "maximum"}},
+             /*expect_change=*/true, S32);
+  check_case(kTwoSidedTemplate,
+             {{"$T0", "u8"},
+              {"$T1", "u8"},
+              {"$OUT", "s32"},
+              {"$AR_OP", "minimum"},
+              {"$ROOT_OP", "minimum"}},
+             /*expect_change=*/true, S32);
+  check_case(kTwoSidedTemplate,
+             {{"$T0", "s8"},
+              {"$T1", "u8"},
+              {"$OUT", "s32"},
+              {"$AR_OP", "maximum"},
+              {"$ROOT_OP", "maximum"}},
+             /*expect_change=*/true, S32);
+
+  // Reject same width signed and unsigned casts on MIN and MAX.
+  check_case(kTwoSidedTemplate,
+             {{"$T0", "s8"},
+              {"$T1", "s8"},
+              {"$OUT", "u8"},
+              {"$AR_OP", "maximum"},
+              {"$ROOT_OP", "maximum"}},
+             /*expect_change=*/false, U8);
+  check_case(kTwoSidedTemplate,
+             {{"$T0", "u8"},
+              {"$T1", "u8"},
+              {"$OUT", "s8"},
+              {"$AR_OP", "minimum"},
+              {"$ROOT_OP", "minimum"}},
+             /*expect_change=*/false, S8);
+
+  // Reject widening PRED casts; allow identity PRED cast.
+  check_case(kTwoSidedTemplate,
+             {{"$T0", "pred"},
+              {"$T1", "pred"},
+              {"$OUT", "f32"},
+              {"$AR_OP", "or"},
+              {"$ROOT_OP", "maximum"}},
+             /*expect_change=*/false, F32);
+  check_case(kLhsConvertTemplate,
+             {{"$T0", "pred"},
+              {"$OUT", "s32"},
+              {"$AR_OP", "or"},
+              {"$ROOT_OP", "maximum"}},
+             /*expect_change=*/false, S32);
+  check_case(kRhsConvertTemplate,
+             {{"$T1", "pred"},
+              {"$OUT", "s32"},
+              {"$AR_OP", "or"},
+              {"$ROOT_OP", "maximum"}},
+             /*expect_change=*/false, S32);
+  check_case(kTwoSidedTemplate,
+             {{"$T0", "pred"},
+              {"$T1", "pred"},
+              {"$OUT", "pred"},
+              {"$AR_OP", "or"},
+              {"$ROOT_OP", "or"}},
+             /*expect_change=*/true, PRED);
+
+  // Allow same width integer casts on SUM and PRODUCT.
+  check_case(kTwoSidedTemplate,
+             {{"$T0", "s8"},
+              {"$T1", "s8"},
+              {"$OUT", "s8"},
+              {"$AR_OP", "add"},
+              {"$ROOT_OP", "add"}},
+             /*expect_change=*/true, S8);
+  check_case(kTwoSidedTemplate,
+             {{"$T0", "s32"},
+              {"$T1", "s32"},
+              {"$OUT", "u32"},
+              {"$AR_OP", "add"},
+              {"$ROOT_OP", "add"}},
+             /*expect_change=*/true, U32);
+  check_case(kTwoSidedTemplate,
+             {{"$T0", "s32"},
+              {"$T1", "u32"},
+              {"$OUT", "u32"},
+              {"$AR_OP", "add"},
+              {"$ROOT_OP", "add"}},
+             /*expect_change=*/true, U32);
+  check_case(kTwoSidedTemplate,
+             {{"$T0", "u16"},
+              {"$T1", "u16"},
+              {"$OUT", "s16"},
+              {"$AR_OP", "multiply"},
+              {"$ROOT_OP", "multiply"}},
+             /*expect_change=*/true, S16);
+  check_case(
+      kLhsConvertTemplate,
+      {{"$T0", "s32"}, {"$OUT", "u32"}, {"$AR_OP", "add"}, {"$ROOT_OP", "add"}},
+      /*expect_change=*/true, U32);
+  check_case(
+      kRhsConvertTemplate,
+      {{"$T1", "s32"}, {"$OUT", "u32"}, {"$AR_OP", "add"}, {"$ROOT_OP", "add"}},
+      /*expect_change=*/true, U32);
+}
+
 TEST_F(AllReduceSimplifierTest, AllReduceDynamicSlicePattern) {
   absl::string_view hlo_string = R"(
 HloModule m
