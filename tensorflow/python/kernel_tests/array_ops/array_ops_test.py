@@ -2142,6 +2142,23 @@ class QuantizeAndDequantizeTest(test_util.TensorFlowTestCase):
                   axis=(axis - 4)))
           self.assertAllClose(fake_quantized, expected)
 
+  def testAxisWithRangeGiven(self):
+    # Per-channel ranges with range_given=True must give the same result as
+    # QuantizeAndDequantizeV3.
+    inputs = constant_op.constant([[0.1, 2.5], [-0.7, 1.2], [0.33, -3.9]])
+    input_min = constant_op.constant([-1.0, -4.0])
+    input_max = constant_op.constant([1.0, 4.0])
+    expected = self.evaluate(
+        gen_array_ops.quantize_and_dequantize_v3(
+            inputs, input_min, input_max, num_bits=8, range_given=True,
+            axis=1))
+    for quantize in (gen_array_ops.quantize_and_dequantize_v2,
+                     array_ops.quantize_and_dequantize_v2):
+      with self.subTest(quantize=quantize.__name__):
+        fake_quantized = self.evaluate(
+            quantize(inputs, input_min, input_max, range_given=True, axis=1))
+        self.assertAllEqual(fake_quantized, expected)
+
   def testBadAxis(self):
     input_tensor = [2.5, 2.5]
     input_min = [0, 0]
