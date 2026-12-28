@@ -690,6 +690,16 @@ class EuclideanNormReductionTest(BaseReductionTest, parameterized.TestCase):
       rtol, atol = (1e-2, 5e-1) if dtype == dtypes.bfloat16 else (1e-6, 1e-6)
       self._compareAllAxes(np_arr, rtol=rtol, atol=atol)
 
+  def testNarrowIntegerTypesDoNotOverflow(self):
+    # Each norm fits in the input dtype even though the squares do not.
+    for dtype, x, expected in [
+        (np.int8, [[88, 0], [66, 88]], [88, 110]),
+        (np.uint8, [[200, 0], [150, 200]], [200, 250]),
+        (np.int16, [[30000, 0], [18000, 24000]], [30000, 30000]),
+    ]:
+      y = math_ops.reduce_euclidean_norm(np.array(x, dtype=dtype), axis=1)
+      self.assertAllEqual(self.evaluate(y), np.array(expected, dtype=dtype))
+
   @test_util.run_deprecated_v1
   def testDegenerate(self):
     with self.session():

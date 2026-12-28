@@ -18,6 +18,8 @@ limitations under the License.
 
 // Functor definitions for Reduction ops, must be compilable by nvcc.
 
+#include <type_traits>
+
 #include "unsupported/Eigen/CXX11/Tensor"  // from @eigen_archive
 #include "tensorflow/core/framework/op_kernel.h"
 #include "tensorflow/core/framework/tensor_types.h"
@@ -133,9 +135,20 @@ struct ReduceEigenImpl<Device, OUT_T, IN_T, ReductionAxes,
                   const ReductionAxes& reduction_axes,
                   const functor::EuclideanNormReducer<Scalar>& reducer) {
     static_assert(std::is_same_v<Scalar, typename OUT_T::Scalar>, "");
-    Eigen::internal::SumReducer<Scalar> sum_reducer;
-    out.device(d) =
-        (in * in.conjugate()).reduce(reduction_axes, sum_reducer).sqrt();
+    if constexpr (std::is_integral_v<Scalar>) {
+      // Square and sum in double: in the input type the squares overflow,
+      // which gives a wrong norm even when the result itself fits.
+      Eigen::internal::SumReducer<double> sum_reducer;
+      auto in_as_double = in.template cast<double>();
+      out.device(d) = (in_as_double * in_as_double)
+                          .reduce(reduction_axes, sum_reducer)
+                          .sqrt()
+                          .template cast<Scalar>();
+    } else {
+      Eigen::internal::SumReducer<Scalar> sum_reducer;
+      out.device(d) =
+          (in * in.conjugate()).reduce(reduction_axes, sum_reducer).sqrt();
+    }
   }
 };
 
