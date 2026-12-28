@@ -622,8 +622,20 @@ absl::Status AMDGPUTargetModuleLinker(llvm::Module* module,
     return xla::Internal("Cannot get subarch from gfx version: %s",
                          compute_capability->gfx_version());
   }
+  // Callers are not required to hand us a module that already carries a
+  // triple. `setArch` only rewrites the architecture component, so when the
+  // incoming triple is empty the vendor and OS stay unset and we end up with
+  // e.g. "amdgpu9.50--" instead of "amdgpu9.50-amd-amdhsa". That mismatches
+  // the device library ("amdgpu-amd-amdhsa") and breaks the subsequent link.
+  // Fill in the AMDGPU defaults for any component the caller left unset.
   llvm::Triple module_triple(module->getTargetTriple());
   module_triple.setArch(llvm::Triple::amdgpu, subarch);
+  if (module_triple.getVendor() == llvm::Triple::UnknownVendor) {
+    module_triple.setVendor(llvm::Triple::AMD);
+  }
+  if (module_triple.getOS() == llvm::Triple::UnknownOS) {
+    module_triple.setOS(llvm::Triple::AMDHSA);
+  }
   module->setTargetTriple(module_triple);
 
   ABSL_RETURN_IF_ERROR(amdgpu::LinkROCDLIfNecessary(

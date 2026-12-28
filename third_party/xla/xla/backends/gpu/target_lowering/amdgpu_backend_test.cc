@@ -30,6 +30,7 @@ limitations under the License.
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Support/raw_ostream.h"
+#include "llvm/TargetParser/Triple.h"
 #include "xla/backends/gpu/target_lowering/load_ir_module.h"
 #include "xla/debug_options_flags.h"
 #include "xla/stream_executor/device_description.h"
@@ -105,8 +106,39 @@ TEST_P(AMDGPUBackendDiagnosticsTest, XlaEmittedModuleHasNoLlvmDiagnostics) {
   EXPECT_THAT(collector.messages(), IsEmpty());
 }
 
+// Not every caller sets a target triple on the module it hands us -- TF's
+// kernel generator (`hlo_to_kernel`), for one, emits modules with an empty
+// triple. The backend has to supply the full AMDGPU triple in that case; if it
+// only fills in the architecture, the module ends up as "amdgpu<subarch>--"
+// and fails to link against the "amdgpu-amd-amdhsa" device library.
+TEST_P(AMDGPUBackendDiagnosticsTest,
+       ModuleWithoutTargetTripleHasNoDiagnostics) {
+  const std::string& gfx_version = GetParam();
+
+  llvm::LLVMContext context;
+  DiagnosticCollector collector;
+  collector.Install(context);
+
+  std::unique_ptr<llvm::Module> module =
+      LoadIRModule(TestDataPath("amdgpu_xla_loop_fusion.ll"), &context);
+  ASSERT_NE(module, nullptr);
+  module->setModuleIdentifier("amdgpu_backend_test_no_triple_" + gfx_version);
+  module->setTargetTriple(llvm::Triple());
+  ASSERT_TRUE(module->getTargetTriple().str().empty());
+
+  absl::StatusOr<amdgpu::HsacoResult> result = amdgpu::CompileToHsaco(
+      module.get(),
+      se::GpuComputeCapability{se::RocmComputeCapability{gfx_version}},
+      GetDebugOptionsFromFlags(), module->getModuleIdentifier());
+  ASSERT_TRUE(result.ok()) << result.status();
+  EXPECT_THAT(result->hsaco, Not(IsEmpty()));
+
+  EXPECT_THAT(collector.messages(), IsEmpty());
+}
+
 std::vector<std::string> GfxVersionsToTest() {
-  std::vector<std::string> versions = {"gfx942:sramecc+:xnack+",
+  std::vector<std::string> versions = {"gfx90a:sramecc+:xnack-",
+                                       "gfx942:sramecc+:xnack+",
                                        "gfx950:sramecc+:xnack-"};
   for (absl::string_view gfx_version :
        se::RocmComputeCapability::kSupportedGfxVersions) {
