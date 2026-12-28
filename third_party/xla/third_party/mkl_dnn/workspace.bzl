@@ -27,6 +27,8 @@ def repo():
         urls = tf_mirror_urls("https://github.com/oneapi-src/oneDNN/archive/refs/tags/v3.7.3.tar.gz"),
     )
 
+    # IMPORTANT: When upgrading, check that gen_ocl_kernel_sources.py still
+    # matches oneDNN's CMake kernel generation. See its docstring.
     tf_http_archive(
         name = "onednn_async",
         build_file = "//third_party/mkl_dnn:mkldnn_v1_async.BUILD",
