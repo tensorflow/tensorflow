@@ -24,6 +24,7 @@ py_binary(
     name = "build_py_api_docs",
     srcs = ["build_py_api_docs.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow:tensorflow_py",
         "@absl_py//absl:app",

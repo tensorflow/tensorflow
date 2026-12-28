@@ -92,6 +92,7 @@ py_library(
     name = "tensorflow_wrap_toco",
     srcs = ["tensorflow_wrap_toco.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//learning/expander/pod/deep_pod/utils:__subpackages__"],
     deps = [
         "//tensorflow/python:_pywrap_toco_api",

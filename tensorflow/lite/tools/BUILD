@@ -67,6 +67,7 @@ py_test(
     name = "visualize_test",
     srcs = ["visualize_test.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":test_utils",
         ":visualize_lib",
@@ -80,6 +81,7 @@ py_binary(
     name = "convert_image_to_csv",
     srcs = ["convert_image_to_csv.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/client:session",
         "//tensorflow/python/framework:errors",
@@ -95,6 +97,7 @@ py_library(
     name = "convert_image_to_csv_lib",
     srcs = ["convert_image_to_csv.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/client:session",
         "//tensorflow/python/framework:errors",
@@ -111,6 +114,7 @@ py_test(
     srcs = ["convert_image_to_csv_test.py"],
     data = ["//tensorflow/core:image_testdata"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":convert_image_to_csv_lib",
         #internal proto upb dep
@@ -126,6 +130,7 @@ py_binary(
     name = "strip_strings",
     srcs = ["strip_strings.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":flatbuffer_utils",
         "@absl_py//absl:app",
@@ -137,6 +142,7 @@ py_binary(
     name = "reverse_xxd_dump_from_cc",
     srcs = ["reverse_xxd_dump_from_cc.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":flatbuffer_utils",
         "@absl_py//absl:app",
@@ -148,6 +154,7 @@ py_binary(
     name = "randomize_weights",
     srcs = ["randomize_weights.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":flatbuffer_utils",
         "@absl_py//absl:app",
@@ -159,6 +166,7 @@ py_library(
     name = "flatbuffer_utils",
     srcs = ["flatbuffer_utils.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/lite/python:schema_py",
         "//tensorflow/lite/python:schema_util",
@@ -171,6 +179,7 @@ py_test(
     name = "flatbuffer_utils_test",
     srcs = ["flatbuffer_utils_test.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":flatbuffer_utils",
         ":test_utils",
@@ -185,6 +194,7 @@ py_library(
     name = "test_utils",
     srcs = ["test_utils.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/lite/python:schema_py",
         "@pypi//flatbuffers",
@@ -414,6 +424,7 @@ py_binary(
     name = "zip_files",
     srcs = ["zip_files.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "@absl_py//absl:app",

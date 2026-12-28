@@ -89,6 +89,7 @@ py_test(
     tags = [
         "no_oss",  # TODO(b/190842754): Enable test in OSS.
     ],
+    type_checking = False,
     deps = [
         ":interpreter",
         #internal proto upb dep
@@ -140,6 +141,7 @@ py_library(
     name = "test_util",
     srcs = ["test_util.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":lite",
         ":schema_py",
@@ -156,6 +158,7 @@ py_test(
         "//tensorflow/lite:testdata/softplus_flex.bin",
     ],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":test_util",
         #internal proto upb dep
@@ -180,6 +183,7 @@ py_test(
         "no_oss",
         "no_windows",
     ],
+    type_checking = False,
     deps = [
         ":convert",
         ":test_util",
@@ -276,6 +280,7 @@ py_test(
     tags = [
         "no_windows",
     ],
+    type_checking = False,
     deps = [
         ":conversion_metadata_schema_py",
         ":convert",
@@ -325,6 +330,7 @@ py_test(
     tags = [
         "no_windows",
     ],
+    type_checking = False,
     deps = [
         ":conversion_metadata_schema_py",
         ":convert",
@@ -392,6 +398,7 @@ py_test(
     name = "lite_flex_test",
     srcs = ["lite_flex_test.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":convert",
         ":interpreter",
@@ -453,6 +460,7 @@ py_test(
     tags = [
         "no_windows",
     ],
+    type_checking = False,
     deps = [
         ":util",
         #internal proto upb dep
@@ -479,6 +487,7 @@ py_library(
         "tflite_keras_util.py",
     ],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/python/eager:def_function",
         "//tensorflow/python/framework:tensor_spec",
@@ -492,6 +501,7 @@ py_library(
     name = "lite_constants",
     srcs = ["lite_constants.py"],
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow/compiler/mlir/lite:converter_flags_proto_py",
         "//tensorflow/python/framework:dtypes",
@@ -581,6 +591,7 @@ py_library(
     name = "convert_saved_model",
     srcs = ["convert_saved_model.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = [
         "//tensorflow/lite:__subpackages__",
     ],
@@ -604,6 +615,7 @@ py_test(
     tags = [
         "no_windows",
     ],
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         ":convert_saved_model",
@@ -628,6 +640,7 @@ py_binary(
     name = "convert_file_to_c_source",
     srcs = ["convert_file_to_c_source.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         ":util",
@@ -646,6 +659,7 @@ py_library(
     name = "schema_util",
     srcs = ["schema_util.py"],
     strict_deps = True,
+    type_checking = False,
     visibility = ["//tensorflow/lite/schema:utils_friends"],
     deps = [
         "//tensorflow/python/util:all_util",
@@ -697,6 +711,7 @@ py_test(
     ],
     exec_properties = tflite_exec_properties(),
     strict_deps = True,
+    type_checking = False,
     deps = [
         ":analyzer",
         #internal proto upb dep
@@ -719,6 +734,7 @@ py_test(
 py_library(
     name = "tflite_pywrap_deps",
     strict_deps = True,
+    type_checking = False,
     visibility = ["//visibility:public"],
     deps = [
         "//tensorflow/lite/experimental/genai:pywrap_genai_ops",

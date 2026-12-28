@@ -26,6 +26,7 @@ py_binary(
     srcs = ["intermediate_tensor_output.py"],
     python_version = "PY3",
     strict_deps = True,
+    type_checking = False,
     deps = [
         "//tensorflow:tensorflow_py",
         "//tensorflow/lite/python:lite",
