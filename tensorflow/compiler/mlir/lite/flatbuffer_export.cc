@@ -1208,10 +1208,11 @@ class Translator {
   std::optional<BufferOffset<tflite::Buffer>> BuildBuffer(
       Value value, bool can_be_deduplicated, int& index);
 
-  // Returns a TFLite buffer holding `data`, honoring `use_buffer_offset_`.
-  // `index` is the index the buffer will have in `buffers_`.
-  BufferOffset<tflite::Buffer> BuildBufferFromBytes(std::string data,
-                                                    int index);
+  // Returns a TFLite buffer holding `shared_data`, honoring
+  // `use_buffer_offset_`. `index` is the index the buffer will have in
+  // `buffers_`.
+  BufferOffset<tflite::Buffer> BuildBufferFromBytes(
+      std::shared_ptr<const std::string> shared_data, int index);
 
   // Builds the tensors holding the scales and zero points of `blockwise_type`
   // into `side_tensors`, and returns the `QuantizationParameters` referring to
@@ -1484,9 +1485,61 @@ class Translator {
   absl::flat_hash_map<std::string, int> subgraph_index_map_;
   absl::flat_hash_set<OpType> enabled_op_types_;
 
+  struct BlockwiseParamKey {
+    tflite::TensorType type;
+    std::vector<int32_t> shape;
+    std::shared_ptr<const std::string> data;
+  };
+
+  struct BlockwiseParamKeyView {
+    tflite::TensorType type;
+    llvm::ArrayRef<int32_t> shape;
+    absl::string_view data;
+  };
+
+  struct BlockwiseParamKeyHash {
+    using is_transparent = void;
+
+    size_t operator()(const BlockwiseParamKeyView& key) const {
+      return llvm::hash_combine(
+          static_cast<int>(key.type),
+          llvm::hash_combine_range(key.shape.begin(), key.shape.end()),
+          llvm::StringRef(key.data.data(), key.data.size()));
+    }
+
+    size_t operator()(const BlockwiseParamKey& key) const {
+      return (*this)(BlockwiseParamKeyView{key.type, key.shape, *key.data});
+    }
+  };
+
+  struct BlockwiseParamKeyEq {
+    using is_transparent = void;
+
+    bool operator()(const BlockwiseParamKey& lhs,
+                    const BlockwiseParamKeyView& rhs) const {
+      return lhs.type == rhs.type &&
+             llvm::ArrayRef<int32_t>(lhs.shape) == rhs.shape &&
+             *lhs.data == rhs.data;
+    }
+
+    bool operator()(const BlockwiseParamKeyView& lhs,
+                    const BlockwiseParamKey& rhs) const {
+      return (*this)(rhs, lhs);
+    }
+
+    bool operator()(const BlockwiseParamKey& lhs,
+                    const BlockwiseParamKey& rhs) const {
+      return lhs.type == rhs.type && lhs.shape == rhs.shape &&
+             *lhs.data == *rhs.data;
+    }
+  };
+
   // Maps buffer data to corresponding buffer index
   // in the idx map, the value is a pair of offset and size
   absl::flat_hash_map<int, std::pair<uint64_t, uint64_t>> buffer_idx_map_;
+  absl::flat_hash_map<BlockwiseParamKey, int, BlockwiseParamKeyHash,
+                      BlockwiseParamKeyEq>
+      blockwise_param_buffers_;
   ExportBufferStorage<int, std::pair<mlir::Attribute, mlir::Operation*>>
       const_buffer_storage_;
   absl::flat_hash_map<mlir::AsmResourceBlob*, int> resource_ref_counts_;
@@ -2104,27 +2157,28 @@ std::optional<BufferOffset<tflite::Buffer>> Translator::BuildBuffer(
   }
 }
 
-BufferOffset<tflite::Buffer> Translator::BuildBufferFromBytes(std::string data,
-                                                              int index) {
+BufferOffset<tflite::Buffer> Translator::BuildBufferFromBytes(
+    std::shared_ptr<const std::string> shared_data, int index) {
   if (use_buffer_offset_) {
-    auto shared_data = std::make_shared<const std::string>(std::move(data));
     const uint64_t hash = llvm::hash_value(
         llvm::StringRef(shared_data->data(), shared_data->size()));
     const uint64_t size = shared_data->size();
     const_buffer_storage_.Insert(
         index, std::make_pair(mlir::Attribute(), nullptr),
-        [shared_data](const std::pair<mlir::Attribute, mlir::Operation*>&,
-                      auto apply) { return apply(*shared_data); },
+        [shared_data = std::move(shared_data)](
+            const std::pair<mlir::Attribute, mlir::Operation*>&, auto apply) {
+          return apply(*shared_data);
+        },
         hash, size);
     return tflite::CreateBuffer(builder_, 0, 1, 1);
   }
   builder_.ForceVectorAlignment(
-      data.size(), sizeof(uint8_t),
+      shared_data->size(), sizeof(uint8_t),
       custom_option_alignment_.value_or(kFbAlignment));
   return tflite::CreateBuffer(
-      builder_,
-      builder_.CreateVector(reinterpret_cast<const uint8_t*>(data.data()),
-                            data.size()));
+      builder_, builder_.CreateVector(
+                    reinterpret_cast<const uint8_t*>(shared_data->data()),
+                    shared_data->size()));
 }
 
 std::optional<BufferOffset<tflite::QuantizationParameters>>
@@ -2132,14 +2186,37 @@ Translator::BuildBlockwiseQuantizationParameters(
     mlir::TFL::BlockwiseQuantType blockwise_type, mlir::Location loc,
     const std::string& tensor_name, int tensor_index,
     std::vector<BufferOffset<tflite::Tensor>>& side_tensors) {
-  // Builds a constant tensor (and its buffer) holding `params`, and returns its
-  // index in the subgraph.
-  auto add_params_tensor = [&](const SerializedBlockwiseParams& params,
+  // Builds a constant tensor (sharing its buffer across identical parameter
+  // payloads unless buffer deduping is disabled) holding `params`, and returns
+  // its index in the subgraph.
+  auto add_params_tensor = [&](SerializedBlockwiseParams& params,
                                absl::string_view suffix) -> int32_t {
     const int32_t index =
         tensor_index + 1 + static_cast<int32_t>(side_tensors.size());
-    const int buffer_index = buffers_.size();
-    buffers_.push_back(BuildBufferFromBytes(params.data, buffer_index));
+    int buffer_index = 0;
+    if (disable_buffer_deduping_) {
+      buffer_index = buffers_.size();
+      auto shared_data =
+          std::make_shared<const std::string>(std::move(params.data));
+      buffers_.push_back(
+          BuildBufferFromBytes(std::move(shared_data), buffer_index));
+    } else {
+      const BlockwiseParamKeyView key_view{params.type, params.shape,
+                                           params.data};
+      if (auto it = blockwise_param_buffers_.find(key_view);
+          it != blockwise_param_buffers_.end()) {
+        buffer_index = it->second;
+      } else {
+        auto shared_data =
+            std::make_shared<const std::string>(std::move(params.data));
+        buffer_index = buffers_.size();
+        buffers_.push_back(BuildBufferFromBytes(shared_data, buffer_index));
+        blockwise_param_buffers_.emplace(
+            BlockwiseParamKey{params.type, params.shape,
+                              std::move(shared_data)},
+            buffer_index);
+      }
+    }
     side_tensors.push_back(tflite::CreateTensor(
         builder_, builder_.CreateVector(params.shape), params.type,
         buffer_index, builder_.CreateString(absl::StrCat(tensor_name, suffix)),
@@ -2157,13 +2234,10 @@ Translator::BuildBlockwiseQuantizationParameters(
         << blockwise_type;
     return std::nullopt;
   }
-  const int32_t scales_index = add_params_tensor(*scales, "_scales");
 
-  // -1 marks an absent zero point tensor, meaning a zero point of 0.
-  int32_t zero_points_index = -1;
+  std::optional<SerializedBlockwiseParams> zero_points;
   if (ElementsAttr zero_points_attr = blockwise_type.getZeroPoints()) {
-    std::optional<SerializedBlockwiseParams> zero_points =
-        SerializeBlockwiseZeroPoints(zero_points_attr);
+    zero_points = SerializeBlockwiseZeroPoints(zero_points_attr);
     if (!zero_points.has_value()) {
       mlir::emitError(loc,
                       "failed to serialize the zero points of blockwise "
@@ -2171,8 +2245,15 @@ Translator::BuildBlockwiseQuantizationParameters(
           << blockwise_type;
       return std::nullopt;
     }
-    zero_points_index = add_params_tensor(*zero_points, "_zero_points");
   }
+
+  // Added once all parameters are serialized so a failure does not insert
+  // unused buffers into `blockwise_param_buffers_`.
+  const int32_t scales_index = add_params_tensor(*scales, "_scales");
+  // -1 marks an absent zero point tensor, meaning a zero point of 0.
+  const int32_t zero_points_index =
+      zero_points.has_value() ? add_params_tensor(*zero_points, "_zero_points")
+                              : -1;
 
   std::vector<int32_t> block_shape(blockwise_type.getBlockShape().begin(),
                                    blockwise_type.getBlockShape().end());
