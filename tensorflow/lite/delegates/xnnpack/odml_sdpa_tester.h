@@ -18,7 +18,9 @@ limitations under the License.
 
 #include <cstdint>
 #include <initializer_list>
+#include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -111,6 +113,168 @@ class ODMLSDPATester {
   int32_t value_size_ = 1;
   int32_t mask_size_ = 1;
   std::string model_name_;
+};
+
+class DynamicSDPATester {
+ public:
+  enum class OpKind {
+    kStablehloComposite,
+    kCustom,
+  };
+
+  enum class Layout {
+    kSeqMajor,
+    kTransposed,
+  };
+
+  DynamicSDPATester& Kind(OpKind kind) {
+    op_kind_ = kind;
+    return *this;
+  }
+
+  DynamicSDPATester& LayoutMode(Layout layout) {
+    layout_ = layout;
+    return *this;
+  }
+
+  DynamicSDPATester& QueryShape(std::vector<int32_t> shape) {
+    query_shape_ = std::move(shape);
+    return *this;
+  }
+
+  DynamicSDPATester& KeyShape(std::vector<int32_t> shape) {
+    key_shape_ = std::move(shape);
+    return *this;
+  }
+
+  DynamicSDPATester& ValueShape(std::vector<int32_t> shape) {
+    value_shape_ = std::move(shape);
+    return *this;
+  }
+
+  DynamicSDPATester& MaskShape(std::vector<int32_t> shape) {
+    mask_shape_ = std::move(shape);
+    return *this;
+  }
+
+  DynamicSDPATester& OptionalNullMask(bool optional_null_mask) {
+    optional_null_mask_ = optional_null_mask;
+    return *this;
+  }
+
+  DynamicSDPATester& MaskType(TfLiteType mask_type) {
+    mask_type_ = mask_type;
+    return *this;
+  }
+
+  DynamicSDPATester& ParamShape(std::vector<int32_t> shape) {
+    param_shape_ = std::move(shape);
+    return *this;
+  }
+
+  DynamicSDPATester& ParamType(TfLiteType param_type) {
+    param_type_ = param_type;
+    return *this;
+  }
+
+  DynamicSDPATester& WithParam(bool with_param) {
+    with_param_ = with_param;
+    return *this;
+  }
+
+  DynamicSDPATester& QuantizeParam(bool quantize_param) {
+    quantize_param_ = quantize_param;
+    return *this;
+  }
+
+  DynamicSDPATester& QKVType(TfLiteType qkv_type) {
+    qkv_type_ = qkv_type;
+    return *this;
+  }
+
+  DynamicSDPATester& Scale(float scale) {
+    scale_ = scale;
+    return *this;
+  }
+
+  DynamicSDPATester& ScaleAsDouble(bool as_double) {
+    scale_as_double_ = as_double;
+    return *this;
+  }
+
+  DynamicSDPATester& LogitCap(float logit_cap) {
+    logit_cap_ = logit_cap;
+    return *this;
+  }
+
+  DynamicSDPATester& Softcap(float softcap) {
+    softcap_ = softcap;
+    return *this;
+  }
+
+  DynamicSDPATester& KTsIdx(int k_ts_idx) {
+    k_ts_idx_ = k_ts_idx;
+    return *this;
+  }
+
+  DynamicSDPATester& VTsIdx(int v_ts_idx) {
+    v_ts_idx_ = v_ts_idx;
+    return *this;
+  }
+
+  DynamicSDPATester& EmptyAttributes(bool empty) {
+    empty_attributes_ = empty;
+    return *this;
+  }
+
+  DynamicSDPATester& SurroundWithAddOps(bool surround) {
+    surround_with_add_ops_ = surround;
+    return *this;
+  }
+
+  DynamicSDPATester& ActiveTokenSteps(std::vector<int64_t> steps) {
+    active_token_steps_ = std::move(steps);
+    return *this;
+  }
+
+  // Runs the model across `active_token_steps_` with NaN-poisoned inactive KV
+  // and mask tails, verifying delegation and numerical accuracy against a CPU
+  // reference implementation.
+  void Test(TfLiteDelegate* delegate) const;
+
+  // Verifies that ModifyGraphWithDelegate rejects an unsupported configuration
+  // (e.g., non-float32 mask/QKV or invalid shapes in test mode).
+  void ExpectDelegationRejected(TfLiteDelegate* delegate) const;
+
+  // Verifies runtime ResizeInputTensor + AllocateTensors transitions (including
+  // changing T, B, and S_max across MQA/GQA paths).
+  void TestResizeTransitions(TfLiteDelegate* delegate) const;
+
+ private:
+  std::vector<char> CreateTfLiteModel() const;
+
+  OpKind op_kind_ = OpKind::kStablehloComposite;
+  Layout layout_ = Layout::kSeqMajor;
+  std::vector<int32_t> query_shape_ = {1, 1, 4, 8};
+  std::vector<int32_t> key_shape_ = {1, 16, 4, 8};
+  std::vector<int32_t> value_shape_ = {1, 16, 4, 8};
+  std::optional<std::vector<int32_t>> mask_shape_;
+  bool optional_null_mask_ = false;
+  TfLiteType mask_type_ = kTfLiteFloat32;
+  std::vector<int32_t> param_shape_ = {1};
+  TfLiteType param_type_ = kTfLiteInt32;
+  bool with_param_ = true;
+  bool quantize_param_ = false;
+  TfLiteType qkv_type_ = kTfLiteFloat32;
+  std::optional<float> scale_;
+  bool scale_as_double_ = false;
+  std::optional<float> logit_cap_;
+  std::optional<float> softcap_;
+  std::optional<int> k_ts_idx_;
+  std::optional<int> v_ts_idx_;
+  bool empty_attributes_ = false;
+  bool surround_with_add_ops_ = false;
+  std::vector<int64_t> active_token_steps_ = {1, 5, 16, 3};
 };
 
 }  // namespace xnnpack
