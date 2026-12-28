@@ -376,6 +376,7 @@ class RaggedWhereV2OpTest(test_util.TensorFlowTestCase, parameterized.TestCase):
         (cond_22, x_22_rt, y_22_rt),
         (cond_22_rt, x_22, y_22),
         (cond_22, x_22_rt, y_22),
+        (cond_22_rt, x_22_rt, y_22_rt),
     ]:
       res = ragged_where_op.where_v2(c, x, y)
       self.assertTrue(res.shape.is_compatible_with([2, 2]))
