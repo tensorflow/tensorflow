@@ -46,6 +46,7 @@ limitations under the License.
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/Support/LLVM.h"
 #include "xla/backends/gpu/core/backend_configs.pb.h"
+#include "xla/codegen/hlo_fusion_utils.h"
 #include "xla/core/collectives/reduction_kind.h"
 #include "xla/hlo/analysis/indexing/symbolic_map_serialization.h"
 #include "xla/hlo/analysis/indexing_map.h"
@@ -808,9 +809,28 @@ absl::Status TilingSpace::AssignTileSizes(
   return absl::OkStatus();
 }
 
+namespace {
+
+const Shape& GetRootTilingShape(const HloInstruction& root_hlo,
+                                bool is_in_place_dus) {
+  if (is_in_place_dus) {
+    return Cast<HloDynamicUpdateSliceInstruction>(&root_hlo)->update()->shape();
+  }
+  if (root_hlo.opcode() == HloOpcode::kScatter) {
+    return Cast<HloScatterInstruction>(&root_hlo)
+        ->scatter_updates()[0]
+        ->shape();
+  }
+  return GetFirstShape(&root_hlo);
+}
+
+}  // namespace
+
 absl::Status TilingSpace::InitializeDimensions(
     absl::Span<const HloInstructionAdaptor> roots) {
   TF_RET_CHECK(dimensions_.empty()) << "Already initialized.";
+  const bool is_in_place_dus =
+      !roots.empty() && CanTileDynamicUpdateSliceInPlace(roots[0].parent());
 
   for (const auto& root : roots) {
     const Shape& root_shape = root.shape();
@@ -824,11 +844,7 @@ absl::Status TilingSpace::InitializeDimensions(
                        " for root ", root_hlo.ToString()));
     }
 
-    const Shape& shape = root.opcode() == HloOpcode::kScatter
-                             ? Cast<HloScatterInstruction>(&root_hlo)
-                                   ->scatter_updates()[0]
-                                   ->shape()
-                             : GetFirstShape(&root_hlo);
+    const Shape& shape = GetRootTilingShape(root_hlo, is_in_place_dus);
     for (auto [index, dim] : llvm::enumerate(shape.dimensions())) {
       DimensionSemantics dim_type = DimensionSemantics::kParallel;
       if (root.opcode() == HloOpcode::kScan) {
@@ -864,11 +880,9 @@ absl::Status TilingSpace::InitializeDimensionsForSameShapeMultiOutputFusion(
   ABSL_RETURN_IF_ERROR(InitializeDimensions({first_root}));
 
   // Propagate the dimensions from the first root to the rest of the roots.
-  // We can reuse first roots' `dims` because all roots have the same shape.
-  absl::Span<const int64_t> dims =
-      GetFirstShape(&first_root.instruction()).dimensions();
-
-  for (auto [index, dim] : llvm::enumerate(dims)) {
+  // We can reuse the first root's `dimensions_` because all roots have the
+  // same tiling shape (including update slice shapes for in-place DUS fusions).
+  for (int64_t index = 0; index < dimensions_.size(); ++index) {
     const DimensionInfo& dim_info =
         GetDimensionInfo(first_root.instruction(), index);
 
@@ -941,6 +955,7 @@ absl::StatusOr<std::unique_ptr<TilingSpace>> TilingSpace::Create(
 
   // Second pass: Create the root tiles now that
   // `tiling_space->num_dimensions()` is known.
+  const bool is_in_place_dus = CanTileDynamicUpdateSliceInPlace(fusion);
   for (const HloInstructionAdaptor& root : roots) {
     llvm::SmallVector<DimTile> dim_tiles;
     if (root.opcode() == HloOpcode::kScatter) {
@@ -974,7 +989,7 @@ absl::StatusOr<std::unique_ptr<TilingSpace>> TilingSpace::Create(
       }
     } else {
       absl::Span<const int64_t> dims =
-          GetFirstShape(&root.instruction()).dimensions();
+          GetRootTilingShape(root.instruction(), is_in_place_dus).dimensions();
       dim_tiles.reserve(dims.size());
       for (auto [index, dim] : llvm::enumerate(dims)) {
         const DimensionInfo& dim_info =

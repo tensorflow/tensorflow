@@ -23,6 +23,7 @@ limitations under the License.
 
 #include "absl/algorithm/container.h"
 #include "absl/base/nullability.h"
+#include "absl/container/flat_hash_map.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
@@ -30,6 +31,8 @@ limitations under the License.
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/IR/Attributes.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/Module.h"
@@ -60,6 +63,8 @@ limitations under the License.
 #include "xla/backends/gpu/thunk_emitter/thunk_emitter_context.h"
 #include "xla/codegen/emitters/computation_fingerprint.h"
 #include "xla/codegen/emitters/kernel_arguments.h"
+#include "xla/codegen/hlo_fusion_utils.h"
+#include "xla/codegen/ir_emission_utils.h"
 #include "xla/codegen/llvm_kernel_source.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
 #include "xla/codegen/xtile/tiling_from_block_parameters.h"
@@ -74,6 +79,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/utils/hlo_traversal.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/service/buffer_assignment.h"
 #include "xla/status_macros.h"
 #include "xla/stream_executor/device_description.h"
@@ -314,6 +320,16 @@ xla::Future<KernelReuseCache::Kernel> TritonFusion::EmitKernel(
 
   std::string fingerprint = emitters::GetComputationFingerprint(
       hlo_computation, kernel_arguments.args(), discriminator);
+  if (CanTileDynamicUpdateSliceInPlace(analysis_.fusion())) {
+    ABSL_ASSIGN_OR_RETURN(bool is_in_place,
+                     CanEmitFusedDynamicUpdateSliceInPlace(
+                         analysis_.fusion(),
+                         &thunk_emitter_context.buffer_assignment(), &fusion));
+    TF_RET_CHECK(is_in_place)
+        << "Slice-tiled in-place DUS Triton fusion did not get in-place buffer "
+           "assignment: "
+        << fusion.ToString();
+  }
   auto generate = [&]() -> xla::Future<KernelReuseCache::Entry> {
     VLOG(3) << "Generating: " << suggested_kernel_name;
 
@@ -382,6 +398,24 @@ xla::Future<KernelReuseCache::Kernel> TritonFusion::EmitKernel(
                                              /*keep_scratch=*/false));
 
           AnnotateAttrsIfUnset(kernel_arguments, *kernel);
+          // Triton ABI arguments are not deduplicated when an input and output
+          // share the exact same BufferAllocation::Slice (e.g. in-place DUS
+          // read-modify-write). FillKernelArgumentAttributes skips equal
+          // slices, so strip NoAlias from any written parameter whose slice
+          // appears more than once.
+          absl::flat_hash_map<BufferAllocation::Slice, int> slice_counts;
+          for (const emitters::KernelArgument& arg : kernel_arguments.args()) {
+            if (arg.kind() != emitters::KernelArgument::Kind::kUnmanaged) {
+              ++slice_counts[arg.slice()];
+            }
+          }
+          for (auto&& [arg_idx, arg] :
+               llvm::enumerate(kernel_arguments.args())) {
+            if (arg.kind() != emitters::KernelArgument::Kind::kUnmanaged &&
+                arg.written() && slice_counts[arg.slice()] > 1) {
+              kernel->removeParamAttr(arg_idx, llvm::Attribute::NoAlias);
+            }
+          }
           PopulateNvvmAnnotations(local_module.getModuleUnlocked(), kernel,
                                   triton_wrapper_result);
 

@@ -40,9 +40,11 @@ cc_library(
         ":hlo_fusion_analysis",
         "//xla:shape_util",
         "//xla/backends/gpu/hlo/utils:dynamic_slicing_utils",
+        "//xla/codegen:hlo_fusion_utils",
         "//xla/hlo/analysis:alias_info",
         "//xla/hlo/analysis:hlo_operand_index",
         "//xla/hlo/ir:hlo",
+        "//xla/hlo/utils:hlo_traversal",
         "//xla/stream_executor:device_description",
         "//xla/stream_executor:device_description_proto_cc",
         "@com_google_absl//absl/algorithm:container",
@@ -58,6 +60,7 @@ xla_cc_test(
         ":alias_info",
         "//xla:shape_util",
         "//xla/hlo/analysis:hlo_dataflow_analysis",
+        "//xla/hlo/analysis:hlo_operand_index",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/testlib:hlo_hardware_independent_test_base",
         "//xla/hlo/testlib:test",
@@ -66,6 +69,7 @@ xla_cc_test(
         "//xla/stream_executor:gpu_device_info_for_tests",
         "//xla/tests:xla_internal_test_main",
         "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/strings",
     ],
 )
 

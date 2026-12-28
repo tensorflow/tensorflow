@@ -67,6 +67,7 @@ limitations under the License.
 #include "stablehlo/dialect/StablehloOps.h"
 #include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/codegen/emitters/ir/xla_ops.h"
+#include "xla/codegen/hlo_fusion_utils.h"
 #include "xla/codegen/xtile/codegen/dot_algorithms.h"
 #include "xla/codegen/xtile/codegen/emitter_helpers.h"
 #include "xla/codegen/xtile/ir/transforms/passes.h"
@@ -91,6 +92,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_print_options.h"
 #include "xla/hlo/translate/hlo_to_mhlo/attribute_importer.h"
 #include "xla/hlo/utils/hlo_invariants.h"
+#include "xla/hlo/utils/hlo_traversal.h"
 #include "xla/hlo/utils/reduction_kind_utils.h"
 #include "xla/literal.h"
 #include "xla/permutation_util.h"
@@ -2031,12 +2033,32 @@ TensorValue EmitDynamicUpdateSliceDimMask(
                            update_offset, needs_low_check, needs_high_check);
 }
 
+bool IsInPlaceDynamicUpdateSliceRoot(const EmitterContext& emitter_ctx,
+                                     const HloInstruction& hlo) {
+  if (hlo.opcode() != HloOpcode::kDynamicUpdateSlice) {
+    return false;
+  }
+  const HloFusionInstruction& fusion = emitter_ctx.fusion();
+  const HloInstruction* root = fusion.fused_expression_root();
+  const bool is_root =
+      root == &hlo || (root->opcode() == HloOpcode::kTuple &&
+                       absl::c_linear_search(root->operands(), &hlo));
+  if (!is_root) {
+    return false;
+  }
+  return CanTileDynamicUpdateSliceInPlace(
+      *HloFusionAdaptor::ForInstruction(&fusion));
+}
+
 absl::StatusOr<TensorValue> EmitDynamicUpdateSlice(
     EmitterContext& emitter_ctx, const TiledHloInstruction& tiled_dus) {
   const auto* dus =
       xla::Cast<HloDynamicUpdateSliceInstruction>(tiled_dus.hlo());
-  const TiledHloInstruction& tiled_base = *tiled_dus.operand(0);
   const TiledHloInstruction& tiled_update = *tiled_dus.operand(1);
+  if (IsInPlaceDynamicUpdateSliceRoot(emitter_ctx, *dus)) {
+    return emitter_ctx.TiledHloToTensorValue(tiled_update);
+  }
+  const TiledHloInstruction& tiled_base = *tiled_dus.operand(0);
 
   ABSL_ASSIGN_OR_RETURN(SmallVector<int64_t> tile_sizes,
                    tiled_dus.tile().GetStaticTileSizes());
@@ -3462,6 +3484,9 @@ EmitTiledHloInstructionImpl(EmitterContext& emitter_ctx,
     ABSL_ASSIGN_OR_RETURN(auto result, EmitScan(emitter_ctx, tiled_hlo));
     return result.front();
   }
+  if (hlo->opcode() == HloOpcode::kDynamicUpdateSlice) {
+    return EmitDynamicUpdateSlice(emitter_ctx, tiled_hlo);
+  }
   if (hlo->opcode() == HloOpcode::kGetTupleElement) {
     return emitter_ctx.TiledHloToTensorValue(*tiled_hlo.operand(0),
                                              hlo->tuple_index());
@@ -3511,9 +3536,6 @@ EmitTiledHloInstructionImpl(EmitterContext& emitter_ctx,
     }
     case HloOpcode::kDynamicSlice: {
       return emitter_ctx.TiledHloToTensorValue(*tiled_hlo.operand(0));
-    }
-    case HloOpcode::kDynamicUpdateSlice: {
-      return EmitDynamicUpdateSlice(emitter_ctx, tiled_hlo);
     }
     case HloOpcode::kIota: {
       return EmitIota(emitter_ctx, tiled_hlo);
@@ -3574,18 +3596,85 @@ absl::StatusOr<EmittedResults> EmitTiledHloInstruction(
 struct RootInsertTarget {
   Value buffer;
   SmallVector<Value> offsets;
+  SmallVector<Value> upper_bounds;
 };
 
+absl::StatusOr<RootInsertTarget> EmitInPlaceDusInsertTarget(
+    EmitterContext& emitter_ctx, const HloDynamicUpdateSliceInstruction& dus,
+    const TilingSpace& tiling_space, const TileInfo& tile_info,
+    Value output_arg, SmallVector<Value> offsets) {
+  ImplicitLocOpBuilder& b = emitter_ctx.b();
+  absl::Span<const int64_t> base_shape = dus.operand(0)->shape().dimensions();
+  absl::Span<const int64_t> update_shape = dus.update()->shape().dimensions();
+  absl::Span<const int64_t> padded_tile_sizes = tile_info.padded_tile_sizes();
+
+  SmallVector<SymbolicExpr> rt_exprs;
+  SmallVector<int64_t> sliced_dims;
+  bool needs_upper_bounds = false;
+  for (int64_t d = 0; d < base_shape.size(); ++d) {
+    if (update_shape[d] == base_shape[d]) {
+      continue;
+    }
+    if (update_shape[d] % padded_tile_sizes[d] != 0) {
+      needs_upper_bounds = true;
+    }
+    std::optional<const TilingSpace::RTVarInfo*> rt_var_info =
+        tiling_space.GetRTVarInfo(dus, dus.first_index_operand_number() + d);
+    TF_RET_CHECK(rt_var_info.has_value())
+        << "Missing RTVarInfo for in-place DUS " << dus.ToString() << " dim "
+        << d;
+    rt_exprs.push_back(CreateSymbolExpr(
+        (*rt_var_info)->id + tiling_space.num_dimensions(), b.getContext()));
+    sliced_dims.push_back(d);
+  }
+
+  SmallVector<Value> rt_vals;
+  if (!rt_exprs.empty()) {
+    ABSL_ASSIGN_OR_RETURN(rt_vals, emitter_ctx.EvaluateTilingParameters(rt_exprs));
+  }
+
+  SmallVector<Value> upper_bounds;
+  if (needs_upper_bounds) {
+    upper_bounds.reserve(base_shape.size());
+    for (int64_t d = 0; d < base_shape.size(); ++d) {
+      upper_bounds.push_back(MakeIndex(b, base_shape[d]));
+    }
+  }
+  for (auto [d, rt_val] : llvm::zip(sliced_dims, rt_vals)) {
+    offsets[d] = arith::AddIOp::create(b, offsets[d], rt_val);
+    if (needs_upper_bounds) {
+      upper_bounds[d] =
+          arith::AddIOp::create(b, rt_val, MakeIndex(b, update_shape[d]));
+    }
+  }
+  return RootInsertTarget{.buffer = output_arg,
+                          .offsets = std::move(offsets),
+                          .upper_bounds = std::move(upper_bounds)};
+}
+
 // Selects the peer output buffer from output_arg and shifts collective_dim by
-// rank * shard_size when root_hlo uses per-peer buffers.
+// rank * shard_size when root_hlo uses per-peer buffers. For slice-tiled
+// in-place DUS roots, shifts offsets by the clamped start indices and sets
+// dynamic upper_bounds when any sliced dimension is not a multiple of the tile
+// size.
 absl::StatusOr<RootInsertTarget> EmitRootInsertTarget(
     EmitterContext& emitter_ctx, const HloInstruction& root_hlo,
     int64_t output_index, const TileInfo& tile_info, Value output_arg) {
   SmallVector<Value> offsets = llvm::to_vector(tile_info.offsets());
-  std::optional<RootPeerBufferInfo> peer_buf = GetRootPeerBufferInfo(
-      emitter_ctx.tiled_computation().tiling_space(), root_hlo);
+  const TilingSpace& tiling_space =
+      emitter_ctx.tiled_computation().tiling_space();
+  if (IsInPlaceDynamicUpdateSliceRoot(emitter_ctx, root_hlo)) {
+    return EmitInPlaceDusInsertTarget(
+        emitter_ctx, *xla::Cast<HloDynamicUpdateSliceInstruction>(&root_hlo),
+        tiling_space, tile_info, output_arg, std::move(offsets));
+  }
+
+  std::optional<RootPeerBufferInfo> peer_buf =
+      GetRootPeerBufferInfo(tiling_space, root_hlo);
   if (!peer_buf.has_value()) {
-    return RootInsertTarget{output_arg, std::move(offsets)};
+    return RootInsertTarget{.buffer = output_arg,
+                            .offsets = std::move(offsets),
+                            .upper_bounds = {}};
   }
 
   ImplicitLocOpBuilder& b = emitter_ctx.b();
@@ -3616,7 +3705,8 @@ absl::StatusOr<RootInsertTarget> EmitRootInsertTarget(
       arith::MulIOp::create(b, fn.getRank(), MakeIndex(b, shard_size));
   offsets[peer_buf->collective_dim] =
       arith::AddIOp::create(b, offsets[peer_buf->collective_dim], rank_offset);
-  return RootInsertTarget{dest_buffer, std::move(offsets)};
+  return RootInsertTarget{
+      .buffer = dest_buffer, .offsets = std::move(offsets), .upper_bounds = {}};
 }
 
 absl::Status EmitTiledScans(EmitterContext& emitter_ctx) {
@@ -3750,7 +3840,8 @@ absl::Status EmitTilesForProgramId(
                                        tile_info, output_buffer));
               xtile::InsertTileOp::create(
                   b, value, target.buffer, target.offsets,
-                  tile_info.padded_tile_sizes(), tile_info.tile_strides());
+                  tile_info.padded_tile_sizes(), tile_info.tile_strides(),
+                  target.upper_bounds);
               ++num_stored;
               return absl::OkStatus();
             },
@@ -3800,8 +3891,49 @@ absl::Status EmitGeneric(ImplicitLocOpBuilder& b,
 absl::StatusOr<std::vector<TensorValue>> EmitTiledComputation(
     EmitterContext& emitter_ctx, const TiledHloRegion& region,
     absl::Span<const TiledHloInstruction* const> roots) {
+  // When any root is a slice-tiled in-place DUS, skip emitting its unused base
+  // operand (operand 0) unless another instruction (e.g. a matching
+  // dynamic-slice) depends on it.
+  absl::flat_hash_set<const TiledHloInstruction*> needed;
+  const HloFusionInstruction& fusion = emitter_ctx.fusion();
+  const HloInstruction* fusion_root = fusion.fused_expression_root();
+  auto is_fusion_root_dus = [&](const HloInstruction* hlo) {
+    if (hlo->opcode() != HloOpcode::kDynamicUpdateSlice) {
+      return false;
+    }
+    return fusion_root == hlo ||
+           (fusion_root->opcode() == HloOpcode::kTuple &&
+            absl::c_linear_search(fusion_root->operands(), hlo));
+  };
+  const bool has_in_place_dus =
+      absl::c_any_of(roots,
+                     [&](const TiledHloInstruction* root) {
+                       return is_fusion_root_dus(root->hlo());
+                     }) &&
+      CanTileDynamicUpdateSliceInPlace(
+          *HloFusionAdaptor::ForInstruction(&fusion));
+  if (has_in_place_dus) {
+    std::vector<const TiledHloInstruction*> worklist(roots.begin(),
+                                                     roots.end());
+    while (!worklist.empty()) {
+      const TiledHloInstruction* instr = worklist.back();
+      worklist.pop_back();
+      if (!needed.insert(instr).second) {
+        continue;
+      }
+      int64_t start_operand = is_fusion_root_dus(instr->hlo()) ? 1 : 0;
+      for (int64_t i = start_operand; i < instr->operands().size(); ++i) {
+        worklist.push_back(instr->operand(i));
+      }
+      for (const TiledHloRegion& nested_region : instr->hlo_regions()) {
+        absl::c_copy(nested_region.instructions(),
+                     std::back_inserter(worklist));
+      }
+    }
+  }
   for (const auto* tiled_hlo : region.instructions()) {
-    if (emitter_ctx.IsEmitted(*tiled_hlo)) {
+    if (emitter_ctx.IsEmitted(*tiled_hlo) ||
+        (has_in_place_dus && !needed.contains(tiled_hlo))) {
       continue;
     }
     const HloInstruction* hlo = tiled_hlo->hlo();

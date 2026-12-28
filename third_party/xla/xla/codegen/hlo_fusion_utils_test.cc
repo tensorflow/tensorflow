@@ -372,6 +372,105 @@ TEST_F(HloFusionUtilsTest,
   std::unique_ptr<HloFusionAdaptor> adaptor = HloFusionAdaptor::ForInstruction(
       module->entry_computation()->root_instruction());
   EXPECT_THAT(CanEmitFusedDynamicUpdateSlice(*adaptor), IsOkAndHolds(false));
+  EXPECT_FALSE(CanTileDynamicUpdateSliceInPlace(*adaptor));
+}
+
+TEST_F(HloFusionUtilsTest,
+       CanTileDynamicUpdateSliceInPlaceAllowsMatchingReadModifyWrite) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+    HloModule m
+    fused {
+      p0 = f32[64] parameter(0)
+      p1 = f32[10] parameter(1)
+      off = s32[] parameter(2)
+      ds = f32[10] dynamic-slice(p0, off), dynamic_slice_sizes={10}
+      upd = f32[10] add(ds, p1)
+      ROOT dus = f32[64] dynamic-update-slice(p0, upd, off)
+    }
+    ENTRY main {
+      p0 = f32[64] parameter(0)
+      p1 = f32[10] parameter(1)
+      off = s32[] parameter(2)
+      ROOT f = f32[64] fusion(p0, p1, off), kind=kCustom, calls=fused
+    }
+  )hlo"));
+  EXPECT_TRUE(
+      CanTileDynamicUpdateSliceInPlace(*HloFusionAdaptor::ForInstruction(
+          module->entry_computation()->root_instruction())));
+}
+
+TEST_F(HloFusionUtilsTest,
+       CanTileDynamicUpdateSliceInPlaceRejectsBitcastWrappedRoot) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+    HloModule m
+    fused {
+      p0 = f32[64] parameter(0)
+      p1 = f32[10] parameter(1)
+      off = s32[] parameter(2)
+      dus = f32[64] dynamic-update-slice(p0, p1, off)
+      ROOT bc = f32[8,8] bitcast(dus)
+    }
+    ENTRY main {
+      p0 = f32[64] parameter(0)
+      p1 = f32[10] parameter(1)
+      off = s32[] parameter(2)
+      ROOT f = f32[8,8] fusion(p0, p1, off), kind=kCustom, calls=fused
+    }
+  )hlo"));
+  EXPECT_FALSE(
+      CanTileDynamicUpdateSliceInPlace(*HloFusionAdaptor::ForInstruction(
+          module->entry_computation()->root_instruction())));
+}
+
+TEST_F(HloFusionUtilsTest,
+       CanTileDynamicUpdateSliceInPlaceRejectsNonParameterBase) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+    HloModule m
+    fused {
+      p0 = f32[64] parameter(0)
+      neg = f32[64] negate(p0)
+      p1 = f32[10] parameter(1)
+      off = s32[] parameter(2)
+      ROOT dus = f32[64] dynamic-update-slice(neg, p1, off)
+    }
+    ENTRY main {
+      p0 = f32[64] parameter(0)
+      p1 = f32[10] parameter(1)
+      off = s32[] parameter(2)
+      ROOT f = f32[64] fusion(p0, p1, off), kind=kCustom, calls=fused
+    }
+  )hlo"));
+  EXPECT_FALSE(
+      CanTileDynamicUpdateSliceInPlace(*HloFusionAdaptor::ForInstruction(
+          module->entry_computation()->root_instruction())));
+}
+
+TEST_F(HloFusionUtilsTest,
+       CanTileDynamicUpdateSliceInPlaceRejectsMixedMultiOutputRoots) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+    HloModule m
+    fused {
+      p0 = f32[64] parameter(0)
+      p1 = f32[10] parameter(1)
+      off = s32[] parameter(2)
+      dus = f32[64] dynamic-update-slice(p0, p1, off)
+      neg = f32[10] negate(p1)
+      ROOT t = (f32[64], f32[10]) tuple(dus, neg)
+    }
+    ENTRY main {
+      p0 = f32[64] parameter(0)
+      p1 = f32[10] parameter(1)
+      off = s32[] parameter(2)
+      ROOT f = (f32[64], f32[10]) fusion(p0, p1, off), kind=kCustom, calls=fused
+    }
+  )hlo"));
+  EXPECT_FALSE(
+      CanTileDynamicUpdateSliceInPlace(*HloFusionAdaptor::ForInstruction(
+          module->entry_computation()->root_instruction())));
 }
 
 }  // namespace

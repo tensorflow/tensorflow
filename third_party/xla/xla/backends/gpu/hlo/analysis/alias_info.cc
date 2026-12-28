@@ -27,12 +27,14 @@ limitations under the License.
 #include "llvm/ADT/STLExtras.h"
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/backends/gpu/hlo/utils/dynamic_slicing_utils.h"
+#include "xla/codegen/hlo_fusion_utils.h"
 #include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/analysis/hlo_operand_index.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_opcode.h"
+#include "xla/hlo/utils/hlo_traversal.h"
 #include "xla/primitive_util.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
@@ -165,11 +167,12 @@ std::optional<bool> FusionCanShareBufferHint(
   }
   const bool is_triton_fusion = analysis.emitter_fusion_kind() ==
                                 HloFusionAnalysis::EmitterFusionKind::kTriton;
-  // Triton fusions emit dynamic-update-slice out-of-place across CTAs and
-  // annotate distinct kernel arguments with `noalias`. Sharing the base and
-  // output buffers would introduce LLVM `noalias` UB and cross-CTA races.
   if (is_triton_fusion &&
-      non_bitcast_root->opcode() == HloOpcode::kDynamicUpdateSlice) {
+      non_bitcast_root->opcode() == HloOpcode::kDynamicUpdateSlice &&
+      !CanTileDynamicUpdateSliceInPlace(
+          *HloFusionAdaptor::ForInstruction(user))) {
+    // Out-of-place Triton DUS fusions (e.g. bitcast-wrapped root or mixed
+    // multi-output) tile over the full base shape and must not share buffers.
     return false;
   }
   std::queue<std::pair<HloInstruction*, bool>> q;
@@ -200,7 +203,8 @@ std::optional<bool> FusionCanShareBufferHint(
       continue;
     }
     for (HloInstruction* hlo : hlo_operand->users()) {
-      if (is_triton_fusion && hlo->opcode() == HloOpcode::kDynamicUpdateSlice) {
+      if (is_triton_fusion && hlo != non_bitcast_root &&
+          hlo->opcode() == HloOpcode::kDynamicUpdateSlice) {
         return false;
       }
       // For scatter, we can share the buffer if the path goes through one of
@@ -381,16 +385,24 @@ std::optional<bool> GpuAliasInfo::MayAlias(const HloInstruction* operand,
 std::optional<std::vector<std::pair<HloOperandIndex, ShapeIndex>>>
 GpuAliasInfo::GetNonDefaultInPlaceInputOutputPairs(
     const HloInstruction* user) const {
-  if (user->IsCustomFusion() &&
-      (IsGpuFusionKind(*user, kPhasedBlockClusterFusionKind) ||
-       IsGpuFusionKind(*user, kThreadBlockSpecializedFusionKind) ||
-       (IsAnyTritonFusion(*user) &&
-        user->fused_expression_root()->opcode() != HloOpcode::kScatter))) {
-    // These custom fusion kinds lower nested sub-kernels / DUS out-of-place.
+  if (!user->IsCustomFusion()) {
+    return std::nullopt;
+  }
+  if (IsGpuFusionKind(*user, kPhasedBlockClusterFusionKind) ||
+      IsGpuFusionKind(*user, kThreadBlockSpecializedFusionKind)) {
+    // These custom fusion kinds lower nested sub-kernels out-of-place.
     // Return empty so AliasInfo does not infer must-aliases from
     // dynamic-update-slice, which would alias buffers across phases or
-    // concurrently executing CTAs. Triton scatter lowers in-place, so let it
-    // fall through to the default AliasInfo rules.
+    // concurrently executing CTAs.
+    return std::vector<std::pair<HloOperandIndex, ShapeIndex>>{};
+  }
+  if (IsAnyTritonFusion(*user) &&
+      user->fused_expression_root()->opcode() != HloOpcode::kScatter &&
+      !CanTileDynamicUpdateSliceInPlace(
+          *HloFusionAdaptor::ForInstruction(user))) {
+    // Out-of-place Triton DUS fusions must not alias their base operand and
+    // output buffers; Triton scatter and slice-tiled in-place DUS fusions fall
+    // through to default fusion alias discovery.
     return std::vector<std::pair<HloOperandIndex, ShapeIndex>>{};
   }
   return std::nullopt;

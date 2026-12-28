@@ -320,15 +320,34 @@ TEST_F(TilingSpaceTest, DynamicSlice) {
 TEST_F(TilingSpaceTest, DynamicUpdateSlice) {
   HloInstruction* root = ParseAndGetRoot(R"(
     HloModule m
-    ENTRY e {
+    f {
       %src = s32[2,2,258] parameter(0)
-      %upd = s32[1,2,32] parameter(1)
-      %of1 = s32[] parameter(2)
-      %of2 = s32[] parameter(3)
-      %of3 = s32[] parameter(4)
+      %upd_base = s32[1,2,32] parameter(1)
+      %small_upd = s32[1,1,16] parameter(2)
+      %of1 = s32[] parameter(3)
+      %of2 = s32[] parameter(4)
+      %of3 = s32[] parameter(5)
+      %of4 = s32[] parameter(6)
+      %of5 = s32[] parameter(7)
+      %of6 = s32[] parameter(8)
+      %inner_dus = s32[1,2,32] dynamic-update-slice(
+        %upd_base, %small_upd, %of4, %of5, %of6)
       ROOT %dus = s32[2,2,258] dynamic-update-slice(
-        s32[2,2,258] %src, s32[1,2,32] %upd,
-        s32[] %of1, s32[] %of2, s32[] %of3)
+        %src, %inner_dus, %of1, %of2, %of3)
+    }
+    ENTRY e {
+      %p0 = s32[2,2,258] parameter(0)
+      %p1 = s32[1,2,32] parameter(1)
+      %p2 = s32[1,1,16] parameter(2)
+      %p3 = s32[] parameter(3)
+      %p4 = s32[] parameter(4)
+      %p5 = s32[] parameter(5)
+      %p6 = s32[] parameter(6)
+      %p7 = s32[] parameter(7)
+      %p8 = s32[] parameter(8)
+      ROOT %fusion = s32[2,2,258] fusion(
+        %p0, %p1, %p2, %p3, %p4, %p5, %p6, %p7, %p8),
+        kind=kCustom, calls=f
     }
   )");
   ASSERT_OK_AND_ASSIGN(
@@ -337,20 +356,23 @@ TEST_F(TilingSpaceTest, DynamicUpdateSlice) {
                           &mlir_context_));
   EXPECT_THAT(*tiling_space, MatchString(R"(
     Dimensions:
-        0 type: parallel size: 2 dim ID:0
-          hlo: %dus = s32[2,2,258]{2,1,0} dynamic-update-slice(%src, %upd, %of1, %of2, %of3)
+        0 type: parallel size: 1 dim ID:0
+          hlo: %dus = s32[2,2,258]{2,1,0} dynamic-update-slice(%src, %inner_dus, %of1, %of2, %of3)
         1 type: parallel size: 2 dim ID:1
-          hlo: %dus = s32[2,2,258]{2,1,0} dynamic-update-slice(%src, %upd, %of1, %of2, %of3)
-        2 type: parallel size: 258 dim ID:2
-          hlo: %dus = s32[2,2,258]{2,1,0} dynamic-update-slice(%src, %upd, %of1, %of2, %of3)
+          hlo: %dus = s32[2,2,258]{2,1,0} dynamic-update-slice(%src, %inner_dus, %of1, %of2, %of3)
+        2 type: parallel size: 32 dim ID:2
+          hlo: %dus = s32[2,2,258]{2,1,0} dynamic-update-slice(%src, %inner_dus, %of1, %of2, %of3)
     Runtime variables:
-        0 bounds: [0, 1] hlo: %of1 = s32[] parameter(2)
-        1 bounds: [0, 0] hlo: %of2 = s32[] parameter(3)
-        2 bounds: [0, 226] hlo: %of3 = s32[] parameter(4)
+        0 bounds: [0, 1] hlo: %of1 = s32[] parameter(3)
+        1 bounds: [0, 0] hlo: %of2 = s32[] parameter(4)
+        2 bounds: [0, 226] hlo: %of3 = s32[] parameter(5)
+        3 bounds: [0, 0] hlo: %of4 = s32[] parameter(6)
+        4 bounds: [0, 1] hlo: %of5 = s32[] parameter(7)
+        5 bounds: [0, 16] hlo: %of6 = s32[] parameter(8)
     Root tiles:
       0 root tile:
            offsets [tid_0 * ts_0, tid_1 * ts_1, tid_2 * ts_2]
-           sizes [ts_0, ts_1, ts_2] strides [1, 1, 1] upper bounds [2, 2, 258]
+           sizes [ts_0, ts_1, ts_2] strides [1, 1, 1] upper bounds [1, 2, 32]
   )"));
 }
 
@@ -906,6 +928,56 @@ TEST_F(TilingSpaceSameShapeMultiOutputTest, TwoOutputsEqualShapesParallelDims) {
       1 root tile:
            offsets [tid_0 * ts_0, tid_1 * ts_1] sizes [ts_0, ts_1]
            strides [1, 1] upper bounds [10, 8]
+  )"));
+}
+
+TEST_F(TilingSpaceSameShapeMultiOutputTest, TwoInPlaceDynamicUpdateSliceRoots) {
+  HloInstruction* root = ParseAndGetRoot(R"(
+    HloModule m
+    f {
+      p0 = f32[64,32] parameter(0)
+      p1 = f32[64,32] parameter(1)
+      upd0 = f32[4,32] parameter(2)
+      upd1 = f32[4,32] parameter(3)
+      off0 = s32[] parameter(4)
+      off1 = s32[] parameter(5)
+      dus0 = f32[64,32] dynamic-update-slice(p0, upd0, off0, off1)
+      dus1 = f32[64,32] dynamic-update-slice(p1, upd1, off0, off1)
+      ROOT t = (f32[64,32], f32[64,32]) tuple(dus0, dus1)
+    }
+
+    ENTRY e {
+      p0 = f32[64,32] parameter(0)
+      p1 = f32[64,32] parameter(1)
+      upd0 = f32[4,32] parameter(2)
+      upd1 = f32[4,32] parameter(3)
+      off0 = s32[] parameter(4)
+      off1 = s32[] parameter(5)
+      ROOT fusion = (f32[64,32], f32[64,32]) fusion(p0, p1, upd0, upd1, off0, off1),
+        kind=kCustom, calls=f
+    }
+  )");
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
+  ASSERT_OK_AND_ASSIGN(auto tiling_space,
+                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  EXPECT_THAT(*tiling_space, MatchString(R"(
+    Dimensions:
+        0 type: parallel size: 4 dim ID:0
+          hlo: %dus0 = f32[64,32]{1,0} dynamic-update-slice(%p0, %upd0, %off0, %off1)
+        1 type: parallel size: 32 dim ID:1
+          hlo: %dus0 = f32[64,32]{1,0} dynamic-update-slice(%p0, %upd0, %off0, %off1)
+    Runtime variables:
+        0 bounds: [0, 60] hlo: %off0 = s32[] parameter(4)
+        1 bounds: [0, 0] hlo: %off1 = s32[] parameter(5)
+        2 bounds: [0, 60] hlo: %off0 = s32[] parameter(4)
+        3 bounds: [0, 0] hlo: %off1 = s32[] parameter(5)
+    Root tiles:
+      0 root tile:
+           offsets [tid_0 * ts_0, tid_1 * ts_1] sizes [ts_0, ts_1]
+           strides [1, 1] upper bounds [4, 32]
+      1 root tile:
+           offsets [tid_0 * ts_0, tid_1 * ts_1] sizes [ts_0, ts_1]
+           strides [1, 1] upper bounds [4, 32]
   )"));
 }
 

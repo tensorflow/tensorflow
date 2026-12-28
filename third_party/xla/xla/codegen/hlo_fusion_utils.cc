@@ -234,6 +234,20 @@ absl::StatusOr<bool> CanEmitFusedDynamicUpdateSlice(
   return true;
 }
 
+bool CanTileDynamicUpdateSliceInPlace(const HloFusionAdaptor& fusion_adaptor) {
+  const absl::InlinedVector<HloInstructionAdaptor, 2> roots =
+      fusion_adaptor.GetRoots();
+  if (roots.empty() ||
+      !absl::c_all_of(roots, [](const HloInstructionAdaptor& root) {
+        return root.opcode() == HloOpcode::kDynamicUpdateSlice;
+      })) {
+    return false;
+  }
+  absl::StatusOr<bool> can_emit =
+      CanEmitFusedDynamicUpdateSlice(fusion_adaptor);
+  return can_emit.ok() && *can_emit;
+}
+
 const Shape& GetLoopFusionIndexingShape(const HloFusionSpec& fusion_spec) {
   const Shape& root_0_shape = fusion_spec.fusion_root(0).shape();
   return root_0_shape.IsTuple() ? root_0_shape.tuple_shapes(0) : root_0_shape;

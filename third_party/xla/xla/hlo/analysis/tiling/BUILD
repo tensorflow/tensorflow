@@ -102,6 +102,7 @@ cc_library(
         "//xla:xla_data_proto_cc",
         "//xla:xla_proto_cc",
         "//xla/backends/gpu/core:backend_configs_proto_cc",
+        "//xla/codegen:hlo_fusion_utils",
         "//xla/core/collectives:reduction_kind",
         "//xla/hlo/analysis:indexing_analysis",
         "//xla/hlo/analysis:interval",

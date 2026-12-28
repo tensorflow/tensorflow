@@ -623,23 +623,23 @@ TEST_P(TileAnalysisTest, DynamicUpdateSliceIsSupported) {
     })hlo",
                                     {16}));
 
-  // Runtime variable `add` must be sorted before `p1`, whose tile offset
+  // Runtime variable `add` must be sorted before `p0`, whose tile offset
   // depends on `rt_0`.
   EXPECT_THAT(tiled_computation, MatchString(R"(
 Dimensions:
-0 type: parallel size: 64 tile size: 16 dim ID:0 hlo: %r = s32[64]{0} dynamic-update-slice(%p0, %p1, %add)
+0 type: parallel size: 10 tile size: 16 dim ID:0 hlo: %r = s32[64]{0} dynamic-update-slice(%p0, %p1, %add)
 Runtime variables:
 0 bounds: [0, 54] hlo: %add = s32[] add(%c7, %c13)
 Root tiles:
-0 root tile:  offsets [tid_0 * 16] sizes [16] strides [1] upper bounds [64]
+0 root tile:  offsets [0] sizes [16] strides [1] upper bounds [10]
 
 Tiled HLO:
   c7.tile_0 = constant()  offsets [] sizes [] strides [] upper bounds []
   c13.tile_0 = constant()  offsets [] sizes [] strides [] upper bounds []
   add.tile_0 = add(c7.tile_0, c13.tile_0)  offsets [] sizes [] strides [] upper bounds []
-  p0.1.tile_0 = parameter(0)  offsets [tid_0 * 16] sizes [16] strides [1] upper bounds [64]
-  p1.1.tile_0 = parameter(1)  offsets [tid_0 * 16 - rt_0] sizes [16] strides [1] upper bounds [10]
-  r.tile_0 = dynamic-update-slice(p0.1.tile_0, p1.1.tile_0, add.tile_0)  offsets [tid_0 * 16] sizes [16] strides [1] upper bounds [64]
+  p0.1.tile_0 = parameter(0)  offsets [rt_0] sizes [16] strides [1] upper bounds [64]
+  p1.1.tile_0 = parameter(1)  offsets [0] sizes [16] strides [1] upper bounds [10]
+  r.tile_0 = dynamic-update-slice(p0.1.tile_0, p1.1.tile_0, add.tile_0)  offsets [0] sizes [16] strides [1] upper bounds [10]
   )"));
   EXPECT_THAT(
       tiled_computation.rt_symbol_to_tiled_hlo(),

@@ -719,6 +719,26 @@ Tiles PropagateTileToInputForDynamicSliceOp(
   return operand_tiles;
 }
 
+// Returns true if `dus` is a root tiled over its update slice shape rather than
+// its base/result shape.
+bool IsSliceTiledDynamicUpdateSlice(
+    const TilingSpace& tiling_space,
+    const HloDynamicUpdateSliceInstruction& dus) {
+  absl::Span<const int64_t> base_dims = dus.operand(0)->shape().dimensions();
+  absl::Span<const int64_t> update_dims = dus.update()->shape().dimensions();
+  for (int64_t d = 0; d < base_dims.size(); ++d) {
+    if (update_dims[d] == base_dims[d]) {
+      continue;
+    }
+    if (!tiling_space.HasDimension(dus, d)) {
+      return false;
+    }
+    return tiling_space.GetDimensionInfo(dus, d).dimension_size ==
+           update_dims[d];
+  }
+  return false;
+}
+
 Tiles PropagateTileToInputForDynamicUpdateSliceOp(
     const TilingSpace& tiling_space,
     const HloDynamicUpdateSliceInstruction& dus, const OpTile& output_tile) {
@@ -727,6 +747,32 @@ Tiles PropagateTileToInputForDynamicUpdateSliceOp(
   const Shape& update_shape = dus.update()->shape();
   SmallVector<SymbolicExpr, 3> slice_offset_exprs =
       GetDynamicIndexOffsetExprs(tiling_space, dus, output_tile);
+
+  if (IsSliceTiledDynamicUpdateSlice(tiling_space, dus)) {
+    // For an in-place root DUS, `output_tile` is already in update coordinates.
+    // The update operand uses `output_tile` directly; the base operand is
+    // shifted into base coordinates (and skipped during in-place emission).
+    SmallVector<DimTile> base_dim_tiles;
+    base_dim_tiles.reserve(output_tile.num_dim_tiles());
+    for (auto [result_dim_tile, base_dim, slice_offset] :
+         llvm::zip(output_tile.dim_tiles(), input_shape.dimensions(),
+                   slice_offset_exprs)) {
+      base_dim_tiles.push_back(DimTile{
+          /*offset=*/result_dim_tile.offset + slice_offset,
+          /*size=*/result_dim_tile.size,
+          /*stride=*/result_dim_tile.stride,
+          /*upper_bound=*/CreateSymbolicConstant(base_dim, ctx),
+      });
+    }
+    Tiles operand_tiles;
+    operand_tiles.reserve(dus.operand_count());
+    operand_tiles.push_back(
+        output_tile.CloneWithNewDims(std::move(base_dim_tiles)));
+    operand_tiles.push_back(output_tile);
+    operand_tiles.resize(dus.operand_count(),
+                         OpTile{output_tile.tiling_space(), {}, {}, {}, {}});
+    return operand_tiles;
+  }
 
   SmallVector<DimTile> update_dim_tiles;
   update_dim_tiles.reserve(output_tile.num_dim_tiles());

@@ -20,7 +20,9 @@ limitations under the License.
 #include <string>
 
 #include "absl/log/check.h"
+#include "absl/strings/str_cat.h"
 #include "xla/hlo/analysis/hlo_dataflow_analysis.h"
+#include "xla/hlo/analysis/hlo_operand_index.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
@@ -35,7 +37,9 @@ limitations under the License.
 namespace xla::gpu {
 namespace {
 
+using ::testing::ElementsAre;
 using ::testing::IsEmpty;
+using ::testing::Pair;
 using ::testing::Values;
 using ::testing::WithParamInterface;
 
@@ -1499,7 +1503,7 @@ ENTRY main {
 class TritonAliasInfoTest : public AliasInfoTest,
                             public WithParamInterface<const char*> {};
 
-TEST_P(TritonAliasInfoTest, DynamicUpdateSliceCannotShareBuffer) {
+TEST_P(TritonAliasInfoTest, DynamicUpdateSliceCanShareBuffer) {
   const std::string module_string = std::string(R"hlo(
 HloModule triton_dus
 
@@ -1520,6 +1524,117 @@ ENTRY main {
                                     GetParam() + R"hlo("}}
 }
 )hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<xla::HloModule> module,
+                       ParseAndReturnVerifiedModule(module_string));
+  HloInstruction* fusion = module->entry_computation()->root_instruction();
+  EXPECT_THAT(alias_info()->GetInPlaceInputOutputPairs(fusion),
+              ElementsAre(Pair(HloOperandIndex{0, {}}, ShapeIndex{})));
+  EXPECT_TRUE(alias_info()->MustAlias(fusion->operand(0), {}, fusion, {}));
+  ExpectOptionalTrue(MayAlias(fusion, fusion->operand(0), {}));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloDataflowAnalysis> dataflow,
+                       HloDataflowAnalysis::Run(*module));
+  EXPECT_TRUE(dataflow->CanShareOperandBufferWithUser(
+      fusion->mutable_operand(0), {}, fusion, {}, alias_info()));
+}
+
+TEST_P(TritonAliasInfoTest,
+       DynamicUpdateSliceWithMatchingDynamicSliceCanShareBuffer) {
+  const std::string module_string = absl::StrCat(R"hlo(
+HloModule triton_dus_ds
+
+fused_computation {
+  p0 = f32[16]{0} parameter(0)
+  p1 = f32[4]{0} parameter(1)
+  idx0 = s32[] parameter(2)
+  ds = f32[4]{0} dynamic-slice(p0, idx0), dynamic_slice_sizes={4}
+  add = f32[4]{0} add(ds, p1)
+  ROOT dus = f32[16]{0} dynamic-update-slice(p0, add, idx0)
+}
+
+ENTRY main {
+  p0 = f32[16]{0} parameter(0)
+  p1 = f32[4]{0} parameter(1)
+  idx0 = s32[] parameter(2)
+  ROOT fused = f32[16]{0} fusion(p0, p1, idx0),
+      kind=kCustom, calls=fused_computation,
+      backend_config={"fusion_backend_config":{"kind":")hlo",
+                                                 GetParam(), R"hlo("}}
+}
+)hlo");
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<xla::HloModule> module,
+                       ParseAndReturnVerifiedModule(module_string));
+  HloInstruction* fusion = module->entry_computation()->root_instruction();
+  EXPECT_THAT(alias_info()->GetInPlaceInputOutputPairs(fusion),
+              ElementsAre(Pair(HloOperandIndex{0, {}}, ShapeIndex{})));
+  EXPECT_TRUE(alias_info()->MustAlias(fusion->operand(0), {}, fusion, {}));
+  ExpectOptionalTrue(MayAlias(fusion, fusion->operand(0), {}));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloDataflowAnalysis> dataflow,
+                       HloDataflowAnalysis::Run(*module));
+  EXPECT_TRUE(dataflow->CanShareOperandBufferWithUser(
+      fusion->mutable_operand(0), {}, fusion, {}, alias_info()));
+}
+
+TEST_P(TritonAliasInfoTest,
+       DynamicUpdateSliceWithMismatchingDynamicSliceCannotShareBuffer) {
+  const std::string module_string = absl::StrCat(R"hlo(
+HloModule triton_dus_ds_mismatch
+
+fused_computation {
+  p0 = f32[16]{0} parameter(0)
+  p1 = f32[4]{0} parameter(1)
+  idx0 = s32[] parameter(2)
+  idx1 = s32[] parameter(3)
+  ds = f32[4]{0} dynamic-slice(p0, idx1), dynamic_slice_sizes={4}
+  add = f32[4]{0} add(ds, p1)
+  ROOT dus = f32[16]{0} dynamic-update-slice(p0, add, idx0)
+}
+
+ENTRY main {
+  p0 = f32[16]{0} parameter(0)
+  p1 = f32[4]{0} parameter(1)
+  idx0 = s32[] parameter(2)
+  idx1 = s32[] parameter(3)
+  ROOT fused = f32[16]{0} fusion(p0, p1, idx0, idx1),
+      kind=kCustom, calls=fused_computation,
+      backend_config={"fusion_backend_config":{"kind":")hlo",
+                                                 GetParam(), R"hlo("}}
+}
+)hlo");
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<xla::HloModule> module,
+                       ParseAndReturnVerifiedModule(module_string));
+  HloInstruction* fusion = module->entry_computation()->root_instruction();
+  EXPECT_THAT(alias_info()->GetInPlaceInputOutputPairs(fusion), IsEmpty());
+  EXPECT_FALSE(alias_info()->MustAlias(fusion->operand(0), {}, fusion, {}));
+  ExpectOptionalFalse(MayAlias(fusion, fusion->operand(0), {}));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloDataflowAnalysis> dataflow,
+                       HloDataflowAnalysis::Run(*module));
+  EXPECT_FALSE(dataflow->CanShareOperandBufferWithUser(
+      fusion->mutable_operand(0), {}, fusion, {}, alias_info()));
+}
+
+TEST_P(TritonAliasInfoTest,
+       DynamicUpdateSliceWithBitcastRootCannotShareBuffer) {
+  const std::string module_string = absl::StrCat(R"hlo(
+HloModule triton_dus_bitcast_root
+
+fused_computation {
+  p0 = f32[16]{0} parameter(0)
+  p1 = f32[4]{0} parameter(1)
+  idx0 = s32[] parameter(2)
+  dus = f32[16]{0} dynamic-update-slice(p0, p1, idx0)
+  ROOT bc = f32[4,4]{1,0} bitcast(dus)
+}
+
+ENTRY main {
+  p0 = f32[16]{0} parameter(0)
+  p1 = f32[4]{0} parameter(1)
+  idx0 = s32[] parameter(2)
+  ROOT fused = f32[4,4]{1,0} fusion(p0, p1, idx0),
+      kind=kCustom, calls=fused_computation,
+      backend_config={"fusion_backend_config":{"kind":")hlo",
+                                                 GetParam(), R"hlo("}}
+}
+)hlo");
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<xla::HloModule> module,
                        ParseAndReturnVerifiedModule(module_string));
   HloInstruction* fusion = module->entry_computation()->root_instruction();

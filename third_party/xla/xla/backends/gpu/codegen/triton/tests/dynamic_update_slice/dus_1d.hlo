@@ -9,10 +9,10 @@ fusion {
 }
 // CHECK-LABEL: xtile.entry_func @triton_fn(
 // CHECK-SAME:    %[[ARG0:.*]]: memref<64xf32>, %[[ARG1:.*]]: memref<10xf32>, %[[ARG2:.*]]: memref<i32>, %[[ARG3:.*]]: memref<64xf32>, %[[ARG4:.*]]: index
-// CHECK:         %[[BASE:.*]] = xtile.extract %[[ARG0]][%{{.*}}] [32] [1] : memref<64xf32> -> tensor<32xf32>
+// CHECK-NOT:     xtile.extract %[[ARG0]]
+// CHECK-NOT:     arith.select
 // CHECK:         %[[UPD:.*]] = xtile.extract %[[ARG1]][%{{.*}}] [32] [1] : memref<10xf32> -> tensor<32xf32>
-// CHECK:         %[[SEL:.*]] = arith.select %{{.*}}, %[[UPD]], %[[BASE]] : tensor<32xi1>, tensor<32xf32>
-// CHECK:         xtile.insert %[[SEL]] into %[[ARG3]][%{{.*}}] [32] [1] : tensor<32xf32> -> memref<64xf32>
+// CHECK:         xtile.insert %[[UPD]] into %[[ARG3]][%{{.*}}] [32] [1] upper_bounds[%{{.*}}] : tensor<32xf32> -> memref<64xf32>
 // CHECK:         xtile.return
 
 ENTRY main {

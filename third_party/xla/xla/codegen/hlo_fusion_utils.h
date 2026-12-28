@@ -59,6 +59,13 @@ std::vector<HloInstructionAdaptor> GetOutputDefiningDynamicUpdateSlices(
 absl::StatusOr<bool> CanEmitFusedDynamicUpdateSlice(
     const HloFusionAdaptor& fusion_adaptor);
 
+// Returns true if `fusion_adaptor` has at least one root, every root is a
+// direct `kDynamicUpdateSlice` (no root `kBitcast` wrappers), and
+// `fusion_adaptor` satisfies `CanEmitFusedDynamicUpdateSlice`. Does not check
+// `BufferAssignment`; callers emitting in-place code must still verify
+// aliasing via `CanEmitFusedDynamicUpdateSliceInPlace`.
+bool CanTileDynamicUpdateSliceInPlace(const HloFusionAdaptor& fusion_adaptor);
+
 // Returns the shape used for indexing a loop fusion (`fusion_root(0)`, or its
 // first tuple element when `fusion_root(0)` is a tuple).
 const Shape& GetLoopFusionIndexingShape(const HloFusionSpec& fusion_spec);

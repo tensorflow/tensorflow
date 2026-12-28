@@ -1880,20 +1880,29 @@ TEST_F(TilePropagationTest, CanPropagateToInputsOfDynSliceOp) {
 }
 
 TEST_F(TilePropagationTest, CanPropagateToInputsOfDynUpdateSliceOp) {
-  HloInstruction* root = ParseAndGetRoot(R"(
+  HloInstruction* fusion = ParseAndGetRoot(R"(
     HloModule m
-    ENTRY e {
+    f {
       p0 = s32[20,2,258] parameter(0)
+      base = s32[20,2,258] negate(p0)
       p1 = s32[4,2,32] parameter(1)
       c4 = s32[] constant(4)
       p2 = s32[] parameter(2)
       p3 = s32[] parameter(3)
-      ROOT dus = s32[20,2,258] dynamic-update-slice(p0, p1, c4, p2, p3)
+      ROOT dus = s32[20,2,258] dynamic-update-slice(base, p1, c4, p2, p3)
+    }
+    ENTRY e {
+      p0 = s32[20,2,258] parameter(0)
+      p1 = s32[4,2,32] parameter(1)
+      p2 = s32[] parameter(2)
+      p3 = s32[] parameter(3)
+      ROOT fusion = s32[20,2,258] fusion(p0, p1, p2, p3), kind=kCustom, calls=f
     }
   )");
+  const HloInstruction* root = fusion->fused_expression_root();
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
-      TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
+      TilingSpace::Create(*HloFusionAdaptor::ForInstruction(fusion),
                           &mlir_context_));
   OpTile tile = GetTestTile(*tiling_space, root->shape().dimensions());
   EXPECT_THAT(PropagateTileToInput(*tiling_space, *root, tile, 0),
@@ -1944,21 +1953,92 @@ TEST_F(TilePropagationTest, CanPropagateToInputsOfDynUpdateSliceOp) {
   )"));
 }
 
-TEST_F(TilePropagationTest,
-       CanPropagateToInputsOfDynUpdateSliceOpClampsConstantOffsets) {
+TEST_F(TilePropagationTest, CanPropagateToInputsOfInPlaceDynUpdateSliceOp) {
   HloInstruction* root = ParseAndGetRoot(R"(
     HloModule m
     ENTRY e {
-      p0 = s32[20,30] parameter(0)
-      p1 = s32[4,10] parameter(1)
-      c_neg = s32[] constant(-5)
-      c_big = s32[] constant(100)
-      ROOT dus = s32[20,30] dynamic-update-slice(p0, p1, c_neg, c_big)
+      p0 = s32[20,2,258] parameter(0)
+      p1 = s32[4,2,32] parameter(1)
+      c4 = s32[] constant(4)
+      p2 = s32[] parameter(2)
+      p3 = s32[] parameter(3)
+      ROOT dus = s32[20,2,258] dynamic-update-slice(p0, p1, c4, p2, p3)
     }
   )");
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
+                          &mlir_context_));
+  EXPECT_THAT(PropagateTileToInput(*tiling_space, *root,
+                                   tiling_space->tiled_roots()[0], 0),
+              IsOkAndHolds(MatchToString(R"(
+    0) (tid_0, tid_1, tid_2){rt_0, rt_1, rt_2}
+      -> offsets [tid_0 * ts_0 + 4, tid_1 * ts_1 + rt_1, tid_2 * ts_2 + rt_2]
+         sizes [ts_0, ts_1, ts_2]
+         strides [1, 1, 1]
+         upper bounds [20, 2, 258]
+    1) (tid_0, tid_1, tid_2){rt_0, rt_1, rt_2}
+      -> offsets [tid_0 * ts_0, tid_1 * ts_1, tid_2 * ts_2]
+         sizes [ts_0, ts_1, ts_2]
+         strides [1, 1, 1]
+         upper bounds [4, 2, 32]
+    2) (tid_0, tid_1, tid_2){rt_0, rt_1, rt_2}
+      -> offsets [] sizes [] strides [] upper bounds []
+    3) (tid_0, tid_1, tid_2){rt_0, rt_1, rt_2}
+      -> offsets [] sizes [] strides [] upper bounds []
+    4) (tid_0, tid_1, tid_2){rt_0, rt_1, rt_2}
+      -> offsets [] sizes [] strides [] upper bounds []
+  )")));
+
+  ASSERT_OK(tiling_space->AssignTileSizes({4, 2, 32}));
+  ASSERT_OK_AND_ASSIGN(Tiles concrete_tiles,
+                       PropagateTileToInput(*tiling_space, *root,
+                                            tiling_space->tiled_roots()[0], 0));
+  for (OpTile& operand_tile : concrete_tiles) {
+    operand_tile.Simplify();
+  }
+  EXPECT_THAT(concrete_tiles, MatchToString(R"(
+    0) (tid_0, tid_1, tid_2){rt_0, rt_1, rt_2}
+      -> offsets [4, 0, rt_2]
+         sizes [4, 2, 32]
+         strides [1, 1, 1]
+         upper bounds [20, 2, 258]
+    1) (tid_0, tid_1, tid_2){rt_0, rt_1, rt_2}
+      -> offsets [0, 0, 0]
+         sizes [4, 2, 32]
+         strides [1, 1, 1]
+         upper bounds [4, 2, 32]
+    2) (tid_0, tid_1, tid_2){rt_0, rt_1, rt_2}
+      -> offsets [] sizes [] strides [] upper bounds []
+    3) (tid_0, tid_1, tid_2){rt_0, rt_1, rt_2}
+      -> offsets [] sizes [] strides [] upper bounds []
+    4) (tid_0, tid_1, tid_2){rt_0, rt_1, rt_2}
+      -> offsets [] sizes [] strides [] upper bounds []
+  )"));
+}
+
+TEST_F(TilePropagationTest,
+       CanPropagateToInputsOfDynUpdateSliceOpClampsConstantOffsets) {
+  HloInstruction* fusion = ParseAndGetRoot(R"(
+    HloModule m
+    f {
+      p0 = s32[20,30] parameter(0)
+      base = s32[20,30] negate(p0)
+      p1 = s32[4,10] parameter(1)
+      c_neg = s32[] constant(-5)
+      c_big = s32[] constant(100)
+      ROOT dus = s32[20,30] dynamic-update-slice(base, p1, c_neg, c_big)
+    }
+    ENTRY e {
+      p0 = s32[20,30] parameter(0)
+      p1 = s32[4,10] parameter(1)
+      ROOT fusion = s32[20,30] fusion(p0, p1), kind=kCustom, calls=f
+    }
+  )");
+  const HloInstruction* root = fusion->fused_expression_root();
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*HloFusionAdaptor::ForInstruction(fusion),
                           &mlir_context_));
   OpTile tile = GetTestTile(*tiling_space, root->shape().dimensions());
   EXPECT_THAT(PropagateTileToInput(*tiling_space, *root, tile, 0),
@@ -1982,20 +2062,28 @@ TEST_F(TilePropagationTest,
 
 TEST_F(TilePropagationTest,
        CanPropagateToInputsOfDynUpdateSliceOpWithTighterUpperBound) {
-  HloInstruction* root = ParseAndGetRoot(R"(
+  HloInstruction* fusion = ParseAndGetRoot(R"(
     HloModule m
-    ENTRY e {
+    f {
       p0 = s32[20,30,40] parameter(0)
+      base = s32[20,30,40] negate(p0)
       p1 = s32[8,8,8] parameter(1)
       c6 = s32[] constant(6)
       c15 = s32[] constant(15)
       p2 = s32[] parameter(2)
-      ROOT dus = s32[20,30,40] dynamic-update-slice(p0, p1, c6, c15, p2)
+      ROOT dus = s32[20,30,40] dynamic-update-slice(base, p1, c6, c15, p2)
+    }
+    ENTRY e {
+      p0 = s32[20,30,40] parameter(0)
+      p1 = s32[8,8,8] parameter(1)
+      p2 = s32[] parameter(2)
+      ROOT fusion = s32[20,30,40] fusion(p0, p1, p2), kind=kCustom, calls=f
     }
   )");
+  const HloInstruction* root = fusion->fused_expression_root();
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
-      TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
+      TilingSpace::Create(*HloFusionAdaptor::ForInstruction(fusion),
                           &mlir_context_));
   OpTile base_tile = GetTestTile(*tiling_space, root->shape().dimensions());
   llvm::SmallVector<DimTile> dim_tiles(base_tile.dim_tiles());
@@ -2030,18 +2118,25 @@ TEST_F(TilePropagationTest,
 
 TEST_F(TilePropagationTest,
        CanPropagateToInputsOfDynUpdateSliceOpWithNonConstantUpperBound) {
-  HloInstruction* root = ParseAndGetRoot(R"(
+  HloInstruction* fusion = ParseAndGetRoot(R"(
     HloModule m
+    f {
+      p0 = s32[20] parameter(0)
+      base = s32[20] negate(p0)
+      p1 = s32[8] parameter(1)
+      c6 = s32[] constant(6)
+      ROOT dus = s32[20] dynamic-update-slice(base, p1, c6)
+    }
     ENTRY e {
       p0 = s32[20] parameter(0)
       p1 = s32[8] parameter(1)
-      c6 = s32[] constant(6)
-      ROOT dus = s32[20] dynamic-update-slice(p0, p1, c6)
+      ROOT fusion = s32[20] fusion(p0, p1), kind=kCustom, calls=f
     }
   )");
+  const HloInstruction* root = fusion->fused_expression_root();
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
-      TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
+      TilingSpace::Create(*HloFusionAdaptor::ForInstruction(fusion),
                           &mlir_context_));
   OpTile base_tile = GetTestTile(*tiling_space, root->shape().dimensions());
   llvm::SmallVector<DimTile> dim_tiles(base_tile.dim_tiles());
