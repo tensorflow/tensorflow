@@ -16,7 +16,6 @@ limitations under the License.
 #include "xla/hlo/analysis/indexing/symbolic_expr.h"
 
 #include <algorithm>
-#include <atomic>
 #include <cassert>
 #include <cmath>
 #include <compare>
@@ -27,15 +26,13 @@ limitations under the License.
 #include <numeric>
 #include <optional>
 #include <string>
-#include <tuple>
 #include <utility>
 
 #include "absl/algorithm/container.h"
-#include "absl/base/const_init.h"
+#include "absl/base/nullability.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/strings/string_view.h"
-#include "absl/synchronization/mutex.h"
 #include "absl/types/span.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
@@ -43,73 +40,10 @@ limitations under the License.
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Support/raw_ostream.h"
 #include "mlir/IR/MLIRContext.h"
-#include "mlir/Support/StorageUniquer.h"
-#include "mlir/Support/TypeID.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing/symbolic_map_serialization.h"
 
 namespace xla {
-
-class SymbolicExprStorage : public mlir::StorageUniquer::BaseStorage {
- public:
-  using KeyTy =
-      std::tuple<SymbolicExprType, int64_t, SymbolicExpr, SymbolicExpr>;
-
-  static SymbolicExprStorage* construct(
-      mlir::StorageUniquer::StorageAllocator& allocator, const KeyTy& key) {
-    SymbolicExprStorage* storage = allocator.allocate<SymbolicExprStorage>();
-    SymbolicExprType type = std::get<0>(key);
-    if (type == SymbolicExprType::kConstant ||
-        type == SymbolicExprType::kVariable) {
-      return new (storage) SymbolicExprStorage(type, std::get<1>(key));
-    }
-    return new (storage)
-        SymbolicExprStorage(type, std::get<2>(key), std::get<3>(key));
-  }
-
-  bool operator==(const KeyTy& key) const {
-    SymbolicExprType key_type = std::get<0>(key);
-    if (type_ != key_type) {
-      return false;
-    }
-
-    // Based on the type, compare the relevant fields.
-    if (key_type == SymbolicExprType::kConstant ||
-        key_type == SymbolicExprType::kVariable) {
-      return value_ == std::get<1>(key);
-    }
-    return lhs_ == std::get<2>(key) && rhs_ == std::get<3>(key);
-  }
-
-  bool IsCanonical() const {
-    return is_canonical_.load(std::memory_order_relaxed);
-  }
-  void MarkCanonical() const {
-    is_canonical_.store(true, std::memory_order_relaxed);
-  }
-
- protected:
-  friend class SymbolicExpr;
-  friend SymbolicExpr GetOrCreateSymbolicExpr(SymbolicExprType type,
-                                              int64_t value, SymbolicExpr lhs,
-                                              SymbolicExpr rhs,
-                                              mlir::MLIRContext* mlir_context);
-
-  SymbolicExprType type_;
-  // Packed into alignment padding after `type_`; safe across concurrent readers
-  // because canonicalization is deterministic and storage is immutable.
-  mutable std::atomic<bool> is_canonical_{false};
-  int64_t value_ = 0;
-  SymbolicExpr lhs_;
-  SymbolicExpr rhs_;
-  mlir::MLIRContext* mlir_context_ = nullptr;
-
- private:
-  SymbolicExprStorage(SymbolicExprType type, int64_t value)
-      : type_(type), is_canonical_(true), value_(value) {}
-  SymbolicExprStorage(SymbolicExprType type, SymbolicExpr lhs, SymbolicExpr rhs)
-      : type_(type), is_canonical_(false), lhs_(lhs), rhs_(rhs) {}
-};
-
 namespace {
 
 using CanonicalizeCache = SymbolicExpr::CanonicalizeCache;
@@ -300,7 +234,7 @@ SymbolicExpr ReplaceImpl(SymbolicExpr current, const LookupFn& lookup,
       (new_lhs == lhs && new_rhs == rhs)
           ? current
           : CreateSymbolicBinaryOp(current.GetType(), new_lhs, new_rhs,
-                                   current.GetContext());
+                                   current.GetSymbolicExprContext());
   cache[current] = result;
   return result;
 }
@@ -411,7 +345,7 @@ void ExtractCanonicalSummands(SymbolicExpr expr,
 
 // Scales a canonical non-constant, non-kAdd, non-(X * C) expression by `coeff`.
 SymbolicExpr ScaleCanonicalAtom(SymbolicExpr base, int64_t coeff,
-                                mlir::MLIRContext* ctx) {
+                                SymbolicExprContext* ctx) {
   if (coeff == 0) {
     return CreateSymbolicConstant(0, ctx);
   }
@@ -426,7 +360,7 @@ SymbolicExpr ScaleCanonicalAtom(SymbolicExpr base, int64_t coeff,
 // summands (with no remaining combinable div/mod pairs), marking each prefix
 // canonical.
 SymbolicExpr BuildSortedCanonicalSum(absl::Span<const SymbolicExpr> sorted,
-                                     mlir::MLIRContext* ctx) {
+                                     SymbolicExprContext* ctx) {
   if (sorted.empty()) {
     return CreateSymbolicConstant(0, ctx);
   }
@@ -439,7 +373,7 @@ SymbolicExpr BuildSortedCanonicalSum(absl::Span<const SymbolicExpr> sorted,
 }
 
 SymbolicExpr SortAndBuildCanonicalSum(
-    llvm::SmallVectorImpl<SymbolicExpr>& exprs, mlir::MLIRContext* ctx) {
+    llvm::SmallVectorImpl<SymbolicExpr>& exprs, SymbolicExprContext* ctx) {
   if (exprs.empty()) {
     return CreateSymbolicConstant(0, ctx);
   }
@@ -535,7 +469,7 @@ void CollectAdditiveDagTerms(
 // in place via a hash-indexed worklist in O(M log M) time.
 SymbolicExpr CanonicalizeWeightedTerms(
     absl::Span<const std::pair<SymbolicExpr, int64_t>> weighted_terms,
-    mlir::MLIRContext* ctx, CanonicalizeCache& cache) {
+    SymbolicExprContext* ctx, CanonicalizeCache& cache) {
   llvm::DenseMap<SymbolicExpr, int64_t> term_map;
   llvm::SmallVector<SymbolicExpr, 16> base_order;
   int64_t const_val = 0;
@@ -665,7 +599,7 @@ SymbolicExpr CanonicalizeWeightedTerms(
 }
 
 SymbolicExpr CanonicalizeAddExpr(SymbolicExpr expr, CanonicalizeCache& cache) {
-  mlir::MLIRContext* ctx = expr.GetContext();
+  SymbolicExprContext* ctx = expr.GetSymbolicExprContext();
   llvm::SmallVector<std::pair<SymbolicExpr, int64_t>, 16> raw_terms;
   CollectAdditiveDagTerms(expr, raw_terms);
   for (auto& [base, coeff] : raw_terms) {
@@ -677,7 +611,7 @@ SymbolicExpr CanonicalizeAddExpr(SymbolicExpr expr, CanonicalizeCache& cache) {
 SymbolicExpr CanonicalizeAdd(SymbolicExpr lhs, SymbolicExpr rhs,
                              CanonicalizeCache& cache) {
   std::pair<SymbolicExpr, int64_t> pair[2] = {{lhs, 1}, {rhs, 1}};
-  return CanonicalizeWeightedTerms(pair, lhs.GetContext(), cache);
+  return CanonicalizeWeightedTerms(pair, lhs.GetSymbolicExprContext(), cache);
 }
 
 // Helper to simplify multiplication when the RHS is a constant.
@@ -686,7 +620,7 @@ SymbolicExpr TrySimplifyMulByConstantRHS(SymbolicExpr lhs, SymbolicExpr rhs) {
     return SymbolicExpr();
   }
   int64_t rhs_val = rhs.GetValue();
-  mlir::MLIRContext* ctx = lhs.GetContext();
+  SymbolicExprContext* ctx = lhs.GetSymbolicExprContext();
 
   if (rhs_val == 0) {
     return rhs;  // x * 0 = 0
@@ -709,7 +643,7 @@ SymbolicExpr TrySimplifyMulByConstantRHS(SymbolicExpr lhs, SymbolicExpr rhs) {
 // to constant multipliers (keeping linear combinations flat without expanding
 // products of symbolic sums into exponentially many monomials).
 SymbolicExpr CanonicalizeMul(SymbolicExpr lhs, SymbolicExpr rhs) {
-  mlir::MLIRContext* ctx = lhs.GetContext();
+  SymbolicExprContext* ctx = lhs.GetSymbolicExprContext();
 
   if (rhs.GetType() == SymbolicExprType::kConstant) {
     int64_t rhs_val = rhs.GetValue();
@@ -812,7 +746,7 @@ std::optional<std::strong_ordering> CompareConstOffsets(SymbolicExpr lhs,
 }
 
 SymbolicExpr CanonicalizeMin(SymbolicExpr lhs, SymbolicExpr rhs) {
-  mlir::MLIRContext* ctx = lhs.GetContext();
+  SymbolicExprContext* ctx = lhs.GetSymbolicExprContext();
   if (auto cmp = CompareConstOffsets(lhs, rhs)) {  // min(X, X + k) = X
     return (*cmp <= 0) ? lhs : rhs;
   }
@@ -822,7 +756,7 @@ SymbolicExpr CanonicalizeMin(SymbolicExpr lhs, SymbolicExpr rhs) {
 }
 
 SymbolicExpr CanonicalizeMax(SymbolicExpr lhs, SymbolicExpr rhs) {
-  mlir::MLIRContext* ctx = lhs.GetContext();
+  SymbolicExprContext* ctx = lhs.GetSymbolicExprContext();
   if (auto cmp = CompareConstOffsets(lhs, rhs)) {  // max(X, X + k) = X + k
     return (*cmp >= 0) ? lhs : rhs;
   }
@@ -853,7 +787,7 @@ SymbolicExpr TrySimplifyDivModByGCD(SymbolicExprType op_type, SymbolicExpr lhs,
     return SymbolicExpr();
   }
 
-  mlir::MLIRContext* ctx = lhs.GetContext();
+  SymbolicExprContext* ctx = lhs.GetSymbolicExprContext();
   SymbolicExpr new_lhs = ScaleCanonicalAtom(mul_lhs, mul_rhs_val / gcd, ctx);
   SymbolicExpr new_rhs = CreateSymbolicConstant(divisor / gcd, ctx);
 
@@ -874,7 +808,7 @@ SymbolicExpr TrySimplifyDivModByGCD(SymbolicExprType op_type, SymbolicExpr lhs,
 
 SymbolicExpr CanonicalizeFloorDiv(SymbolicExpr lhs, SymbolicExpr rhs,
                                   CanonicalizeCache& cache) {
-  mlir::MLIRContext* ctx = lhs.GetContext();
+  SymbolicExprContext* ctx = lhs.GetSymbolicExprContext();
 
   if (lhs.GetType() == SymbolicExprType::kConstant && lhs.GetValue() == 0) {
     return lhs;  // 0 floordiv X => 0
@@ -959,7 +893,7 @@ SymbolicExpr CanonicalizeFloorDiv(SymbolicExpr lhs, SymbolicExpr rhs,
 
 SymbolicExpr CanonicalizeCeilDiv(SymbolicExpr lhs, SymbolicExpr rhs,
                                  CanonicalizeCache& cache) {
-  mlir::MLIRContext* ctx = lhs.GetContext();
+  SymbolicExprContext* ctx = lhs.GetSymbolicExprContext();
 
   if (lhs.GetType() == SymbolicExprType::kConstant && lhs.GetValue() == 0) {
     return lhs;  // 0 ceildiv X => 0
@@ -1001,7 +935,7 @@ SymbolicExpr CanonicalizeCeilDiv(SymbolicExpr lhs, SymbolicExpr rhs,
 
 SymbolicExpr CanonicalizeMod(SymbolicExpr lhs, SymbolicExpr rhs,
                              CanonicalizeCache& cache) {
-  mlir::MLIRContext* ctx = lhs.GetContext();
+  SymbolicExprContext* ctx = lhs.GetSymbolicExprContext();
 
   if (lhs.GetType() == SymbolicExprType::kConstant && lhs.GetValue() == 0) {
     return lhs;  // 0 mod X => 0
@@ -1089,7 +1023,7 @@ SymbolicExpr CanonicalizeImpl(SymbolicExpr expr, CanonicalizeCache& cache) {
       rhs.GetType() == SymbolicExprType::kConstant) {
     result = CreateSymbolicConstant(
         EvaluateBinaryOp(type, lhs.GetValue(), rhs.GetValue()),
-        expr.GetContext());
+        expr.GetSymbolicExprContext());
     cache[expr] = result;
     return result;
   }
@@ -1195,23 +1129,29 @@ uint64_t GetLargestKnownDivisor(SymbolicExpr expr) {
 
 }  // namespace
 
-mlir::MLIRContext* SymbolicExpr::GetContext() const {
-  return impl_->mlir_context_;
+SymbolicExprContext* SymbolicExpr::GetSymbolicExprContext() const {
+  return impl_->context();
 }
 
-SymbolicExprType SymbolicExpr::GetType() const { return impl_->type_; }
-
-bool SymbolicExpr::IsBinaryOp() const {
-  auto type = GetType();
-  return type != SymbolicExprType::kConstant &&
-         type != SymbolicExprType::kVariable;
+mlir::MLIRContext* absl_nullable SymbolicExpr::GetContext() const {
+  return impl_->context()->mlir_context();
 }
 
-SymbolicExpr SymbolicExpr::GetLHS() const { return impl_->lhs_; }
+SymbolicExprType SymbolicExpr::GetType() const { return impl_->type(); }
 
-SymbolicExpr SymbolicExpr::GetRHS() const { return impl_->rhs_; }
+bool SymbolicExpr::IsBinaryOp() const { return impl_->IsBinaryOp(); }
 
-int64_t SymbolicExpr::GetValue() const { return impl_->value_; }
+SymbolicExpr SymbolicExpr::GetLHS() const {
+  return impl_->IsBinaryOp() ? impl_->lhs() : SymbolicExpr();
+}
+
+SymbolicExpr SymbolicExpr::GetRHS() const {
+  return impl_->IsBinaryOp() ? impl_->rhs() : SymbolicExpr();
+}
+
+int64_t SymbolicExpr::GetValue() const {
+  return impl_->IsBinaryOp() ? 0 : impl_->value();
+}
 
 bool SymbolicExpr::operator<(const SymbolicExpr& other) const {
   CHECK(*this && other);
@@ -1405,19 +1345,20 @@ SymbolicExpr SymbolicExpr::Canonicalize(CanonicalizeCache& cache) const {
 }
 
 SymbolicExpr SymbolicExpr::operator+(int64_t v) const {
-  return *this + CreateSymbolicConstant(v, GetContext());
+  return *this + CreateSymbolicConstant(v, GetSymbolicExprContext());
 }
 SymbolicExpr SymbolicExpr::operator+(SymbolicExpr other) const {
   return CreateSymbolicBinaryOp(SymbolicExprType::kAdd, *this, other,
-                                GetContext());
+                                GetSymbolicExprContext());
 }
 
 SymbolicExpr operator+(int64_t lhs, SymbolicExpr rhs) {
-  return CreateSymbolicConstant(lhs, rhs.GetContext()) + rhs;
+  return CreateSymbolicConstant(lhs, rhs.GetSymbolicExprContext()) + rhs;
 }
 
 SymbolicExpr SymbolicExpr::operator-() const {
-  return (*this * CreateSymbolicConstant(-1, GetContext())).Canonicalize();
+  return (*this * CreateSymbolicConstant(-1, GetSymbolicExprContext()))
+      .Canonicalize();
 }
 SymbolicExpr SymbolicExpr::operator-(int64_t v) const { return *this + (-v); }
 SymbolicExpr SymbolicExpr::operator-(SymbolicExpr other) const {
@@ -1425,113 +1366,93 @@ SymbolicExpr SymbolicExpr::operator-(SymbolicExpr other) const {
 }
 
 SymbolicExpr SymbolicExpr::operator*(int64_t v) const {
-  return *this * CreateSymbolicConstant(v, GetContext());
+  return *this * CreateSymbolicConstant(v, GetSymbolicExprContext());
 }
 SymbolicExpr SymbolicExpr::operator*(SymbolicExpr other) const {
   return CreateSymbolicBinaryOp(SymbolicExprType::kMul, *this, other,
-                                GetContext());
+                                GetSymbolicExprContext());
 }
 
 SymbolicExpr operator*(int64_t lhs, SymbolicExpr rhs) {
-  return CreateSymbolicConstant(lhs, rhs.GetContext()) * rhs;
+  return CreateSymbolicConstant(lhs, rhs.GetSymbolicExprContext()) * rhs;
 }
 
 SymbolicExpr SymbolicExpr::operator%(int64_t v) const {
-  return this->operator%(CreateSymbolicConstant(v, GetContext()));
+  return this->operator%(CreateSymbolicConstant(v, GetSymbolicExprContext()));
 }
 SymbolicExpr SymbolicExpr::operator%(SymbolicExpr other) const {
   if (other.GetType() == SymbolicExprType::kConstant &&
       std::abs(other.GetValue()) == 1) {
-    return CreateSymbolicConstant(0, GetContext());
+    return CreateSymbolicConstant(0, GetSymbolicExprContext());
   }
   return CreateSymbolicBinaryOp(SymbolicExprType::kMod, *this, other,
-                                GetContext());
+                                GetSymbolicExprContext());
 }
 
 SymbolicExpr SymbolicExpr::floorDiv(int64_t v) const {
-  return this->floorDiv(CreateSymbolicConstant(v, GetContext()));
+  return this->floorDiv(CreateSymbolicConstant(v, GetSymbolicExprContext()));
 }
 SymbolicExpr SymbolicExpr::floorDiv(SymbolicExpr other) const {
   if (other.GetType() == SymbolicExprType::kConstant && other.GetValue() == 1) {
     return *this;
   }
   return CreateSymbolicBinaryOp(SymbolicExprType::kFloorDiv, *this, other,
-                                GetContext());
+                                GetSymbolicExprContext());
 }
 
 SymbolicExpr SymbolicExpr::ceilDiv(int64_t v) const {
-  return this->ceilDiv(CreateSymbolicConstant(v, GetContext()));
+  return this->ceilDiv(CreateSymbolicConstant(v, GetSymbolicExprContext()));
 }
 SymbolicExpr SymbolicExpr::ceilDiv(SymbolicExpr other) const {
   if (other.GetType() == SymbolicExprType::kConstant && other.GetValue() == 1) {
     return *this;
   }
   return CreateSymbolicBinaryOp(SymbolicExprType::kCeilDiv, *this, other,
-                                GetContext());
+                                GetSymbolicExprContext());
 }
 
 SymbolicExpr SymbolicExpr::min(int64_t v) const {
-  return this->min(CreateSymbolicConstant(v, GetContext()));
+  return this->min(CreateSymbolicConstant(v, GetSymbolicExprContext()));
 }
 SymbolicExpr SymbolicExpr::min(SymbolicExpr other) const {
   return CreateSymbolicBinaryOp(SymbolicExprType::kMin, *this, other,
-                                GetContext());
+                                GetSymbolicExprContext());
 }
 
 SymbolicExpr SymbolicExpr::max(int64_t v) const {
-  return this->max(CreateSymbolicConstant(v, GetContext()));
+  return this->max(CreateSymbolicConstant(v, GetSymbolicExprContext()));
 }
 SymbolicExpr SymbolicExpr::max(SymbolicExpr other) const {
   return CreateSymbolicBinaryOp(SymbolicExprType::kMax, *this, other,
-                                GetContext());
-}
-
-static absl::Mutex& getSymbolicExprStorageMutex() {
-  static absl::Mutex m(absl::kConstInit);
-  return m;
-}
-
-void RegisterSymbolicExprStorage(mlir::MLIRContext* mlir_context) {
-  CHECK(mlir_context != nullptr);
-  auto* uniquer = &mlir_context->getAffineUniquer();
-  mlir::TypeID id = mlir::TypeID::get<SymbolicExprStorage>();
-  absl::MutexLockMaybe lock(mlir_context->isMultithreadingEnabled()
-                                ? &getSymbolicExprStorageMutex()
-                                : nullptr);
-  if (!uniquer->isParametricStorageInitialized(id)) {
-    uniquer->registerParametricStorageType<SymbolicExprStorage>();
-  }
-}
-
-SymbolicExpr GetOrCreateSymbolicExpr(SymbolicExprType type, int64_t value,
-                                     SymbolicExpr lhs, SymbolicExpr rhs,
-                                     mlir::MLIRContext* mlir_context) {
-  auto* uniquer = &mlir_context->getAffineUniquer();
-  auto initContext = [&](SymbolicExprStorage* storage) {
-    storage->mlir_context_ = mlir_context;
-  };
-  return uniquer->get<SymbolicExprStorage>(initContext, type, value, lhs, rhs);
+                                GetSymbolicExprContext());
 }
 
 SymbolicExpr CreateSymbolicConstant(int64_t value,
                                     mlir::MLIRContext* mlir_context) {
-  return GetOrCreateSymbolicExpr(SymbolicExprType::kConstant, value,
-                                 SymbolicExpr(), SymbolicExpr(), mlir_context);
+  return CreateSymbolicConstant(value, GetSymbolicExprContext(mlir_context));
+}
+
+SymbolicExpr CreateSymbolicVariable(int64_t var_id,
+                                    SymbolicExprContext* context) {
+  return context->GetOrCreateVariable(var_id);
 }
 
 SymbolicExpr CreateSymbolicVariable(int64_t var_id,
                                     mlir::MLIRContext* mlir_context) {
-  return GetOrCreateSymbolicExpr(SymbolicExprType::kVariable, var_id,
-                                 SymbolicExpr(), SymbolicExpr(), mlir_context);
+  return CreateSymbolicVariable(var_id, GetSymbolicExprContext(mlir_context));
 }
 
 SymbolicExpr CreateSymbolicBinaryOp(SymbolicExprType type, SymbolicExpr lhs,
                                     SymbolicExpr rhs,
-                                    mlir::MLIRContext* mlir_context) {
+                                    SymbolicExprContext* context) {
   CHECK(type != SymbolicExprType::kConstant &&
         type != SymbolicExprType::kVariable && lhs && rhs)
       << "We expect a binary operation and two symbolic expressions as "
          "children.";
+  DCHECK_EQ(lhs.GetSymbolicExprContext(), context)
+      << "Binary op lhs belongs to a different SymbolicExprContext.";
+  DCHECK_EQ(rhs.GetSymbolicExprContext(), context)
+      << "Binary op rhs belongs to a different SymbolicExprContext.";
 
   // Ensure constants are on the RHS for commutative operations.
   if (type == SymbolicExprType::kAdd || type == SymbolicExprType::kMul ||
@@ -1559,19 +1480,32 @@ SymbolicExpr CreateSymbolicBinaryOp(SymbolicExprType type, SymbolicExpr lhs,
   if (lhs.GetType() == SymbolicExprType::kConstant &&
       rhs.GetType() == SymbolicExprType::kConstant) {
     return CreateSymbolicConstant(
-        EvaluateBinaryOp(type, lhs.GetValue(), rhs.GetValue()), mlir_context);
+        EvaluateBinaryOp(type, lhs.GetValue(), rhs.GetValue()), context);
   }
-  return GetOrCreateSymbolicExpr(type, 0, lhs, rhs, mlir_context);
+  return context->GetOrCreateBinaryOp(type, lhs, rhs);
+}
+
+SymbolicExpr CreateSymbolicBinaryOp(SymbolicExprType type, SymbolicExpr lhs,
+                                    SymbolicExpr rhs,
+                                    mlir::MLIRContext* mlir_context) {
+  return CreateSymbolicBinaryOp(type, lhs, rhs,
+                                GetSymbolicExprContext(mlir_context));
 }
 
 llvm::SmallVector<SymbolicExpr> CreateSymbolicConstantExprs(
-    llvm::ArrayRef<int64_t> constants, mlir::MLIRContext* context) {
+    llvm::ArrayRef<int64_t> constants, SymbolicExprContext* context) {
   llvm::SmallVector<SymbolicExpr> exprs;
   exprs.reserve(constants.size());
   for (int64_t constant : constants) {
     exprs.push_back(CreateSymbolicConstant(constant, context));
   }
   return exprs;
+}
+
+llvm::SmallVector<SymbolicExpr> CreateSymbolicConstantExprs(
+    llvm::ArrayRef<int64_t> constants, mlir::MLIRContext* context) {
+  return CreateSymbolicConstantExprs(constants,
+                                     GetSymbolicExprContext(context));
 }
 
 bool SymbolicExpr::IsMultipleOf(int64_t factor) const {

@@ -22,6 +22,7 @@ limitations under the License.
 #include <ostream>
 #include <string>
 
+#include "absl/base/nullability.h"
 #include "absl/types/span.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseMapInfo.h"
@@ -30,10 +31,9 @@ limitations under the License.
 #include "llvm/Support/raw_ostream.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/Support/LLVM.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 
 namespace xla {
-
-class SymbolicExprStorage;
 
 typedef int64_t VariableID;
 
@@ -67,7 +67,12 @@ class SymbolicExpr {
   friend bool operator==(SymbolicExpr, SymbolicExpr) = default;
   bool operator<(const SymbolicExpr& other) const;
 
-  mlir::MLIRContext* GetContext() const;
+  // Returns the owning SymbolicExprContext.
+  SymbolicExprContext* GetSymbolicExprContext() const;
+  // Returns the enclosing MLIRContext if this expression's context is owned by
+  // one (via RegisterSymbolicExprStorage), or nullptr for a standalone
+  // SymbolicExprContext.
+  mlir::MLIRContext* absl_nullable GetContext() const;
   SymbolicExprType GetType() const;
   bool IsBinaryOp() const;
   SymbolicExpr GetLHS() const;
@@ -188,25 +193,29 @@ H AbslHashValue(H h, const SymbolicExpr& expr) {
   return H::combine(std::move(h), hash_value(expr));
 }
 
-// This method should be called once per mlir::MLIRContext to register the
-// SymbolicExprStorage type with the mlir::MLIRContext's uniquer. It should be
-// called before any SymbolicExprs are created.
-//
-// Note: When mlir_context->isMultithreadingEnabled() is false,
-// SymbolicExprStorage uniquing is lock-free and NOT thread-safe. Callers must
-// ensure that an MLIRContext with multithreading disabled is not accessed
-// concurrently across multiple threads (e.g., by borrowing a per-thread
-// MLIRContext from an ObjectPool).
-void RegisterSymbolicExprStorage(mlir::MLIRContext* mlir_context);
-
 // Helpers to create SymbolicExprs.
+inline SymbolicExpr CreateSymbolicConstant(int64_t value,
+                                           SymbolicExprContext* context) {
+  if (const SymbolicExprStorage* cached =
+          context->LookupCachedConstant(value)) {
+    return SymbolicExpr(cached);
+  }
+  return context->GetOrCreateConstantSlow(value);
+}
 SymbolicExpr CreateSymbolicConstant(int64_t value,
                                     mlir::MLIRContext* mlir_context);
+SymbolicExpr CreateSymbolicVariable(int64_t var_id,
+                                    SymbolicExprContext* context);
 SymbolicExpr CreateSymbolicVariable(int64_t var_id,
                                     mlir::MLIRContext* mlir_context);
 SymbolicExpr CreateSymbolicBinaryOp(SymbolicExprType type, SymbolicExpr lhs,
                                     SymbolicExpr rhs,
+                                    SymbolicExprContext* context);
+SymbolicExpr CreateSymbolicBinaryOp(SymbolicExprType type, SymbolicExpr lhs,
+                                    SymbolicExpr rhs,
                                     mlir::MLIRContext* mlir_context);
+llvm::SmallVector<SymbolicExpr> CreateSymbolicConstantExprs(
+    llvm::ArrayRef<int64_t> constants, SymbolicExprContext* context);
 llvm::SmallVector<SymbolicExpr> CreateSymbolicConstantExprs(
     llvm::ArrayRef<int64_t> constants, mlir::MLIRContext* mlir_context);
 

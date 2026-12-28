@@ -198,19 +198,26 @@ cc_library(
     name = "symbolic_map",
     srcs = [
         "symbolic_expr.cc",
+        "symbolic_expr_context.cc",
         "symbolic_map.cc",
         "symbolic_map_serialization.cc",
     ],
     hdrs = [
         "symbolic_expr.h",
+        "symbolic_expr_context.h",
         "symbolic_map.h",
         "symbolic_map_serialization.h",
     ],
     deps = [
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/base:nullability",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/hash",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/memory",
+        "@com_google_absl//absl/numeric:bits",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/synchronization",
@@ -218,6 +225,20 @@ cc_library(
         "@llvm-project//llvm:Support",
         "@llvm-project//mlir:IR",
         "@llvm-project//mlir:Support",
+    ],
+)
+
+xla_cc_test(
+    name = "symbolic_expr_context_test",
+    srcs = ["symbolic_expr_context_test.cc"],
+    deps = [
+        ":symbolic_map",
+        "//xla/tsl/platform:env",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_googletest//:gtest_main",
+        "@llvm-project//llvm:Support",
+        "@llvm-project//mlir:IR",
     ],
 )
 
