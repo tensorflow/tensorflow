@@ -116,8 +116,8 @@ struct FillEmptyRows<CPUDevice, T, Tindex, RaggedOperands> {
     Tensor csr_offset_t;
     TF_RETURN_IF_ERROR(context->allocate_temp(DataTypeToEnum<Tindex>::value,
                                               dense_rows_shape, &csr_offset_t));
+    csr_offset_t.vec<Tindex>().setZero();
     Tindex* csr_offset = csr_offset_t.vec<Tindex>().data();
-    std::fill_n(csr_offset, dense_rows, Tindex{0});
     for (int i = 0; i < N; ++i) {
       const Tindex row = vec_or_matrix(indices, i, 0);
       if (row < 0 || row >= dense_rows) {
@@ -180,8 +180,8 @@ struct FillEmptyRows<CPUDevice, T, Tindex, RaggedOperands> {
       Tensor filled_count_t;
       TF_RETURN_IF_ERROR(context->allocate_temp(
           DataTypeToEnum<Tindex>::value, dense_rows_shape, &filled_count_t));
+      filled_count_t.vec<Tindex>().setZero();
       Tindex* filled_count = filled_count_t.vec<Tindex>().data();
-      std::fill_n(filled_count, dense_rows, Tindex{0});
 
       // Fill in values for rows that are not missing
       for (Tindex i = 0; i < N; ++i) {
