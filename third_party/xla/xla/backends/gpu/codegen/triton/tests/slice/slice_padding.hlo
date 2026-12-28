@@ -1,4 +1,5 @@
 // RUN: fusion_to_triton --xla_gpu_experimental_enable_same_shape_multi_output_fusion=true %s | FileCheck %s
+// RUN: fusion_to_triton --xla_gpu_experimental_enable_same_shape_multi_output_fusion=true --xla_experimental_tiling_options=new_config %s | FileCheck %s
 // RUN: triton_test_correctness --xla_gpu_experimental_enable_same_shape_multi_output_fusion=true %s
 
 fusion {

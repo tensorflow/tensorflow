@@ -1,4 +1,5 @@
 // RUN: fusion_to_triton %s | FileCheck %s
+// RUN: fusion_to_triton --xla_experimental_tiling_options=new_config %s | FileCheck %s
 f {
   %param0 = f32[128,128]{1,0} parameter(0)
   %param1 = pred[128]{0} parameter(1)
@@ -44,7 +45,7 @@ ENTRY entry {
 // CHECK:       triton_xla.block_barrier {{.*}} <world_size = 2, signal_stride = 64, barrier_mode = pairwise_symmetric>
 // CHECK:       %[[PEER_IDX:.*]] = xla.apply_indexing
 // CHECK:       %[[PEER_BUF0:.*]] = xtile.select_buffer %{{.*}}[%[[PEER_IDX]]] : memref<2xi64> -> memref<256x128xf32>
-// CHECK:       xtile.insert %{{.*}} into %[[PEER_BUF0]][
+// CHECK:       xtile.insert %{{.*}} into %[[PEER_BUF0]][{{.*}}] : tensor<16x16xf32> -> memref<256x128xf32>
 // CHECK:       %[[PEER_BUF1:.*]] = xtile.select_buffer %{{.*}}[%[[PEER_IDX]]] : memref<2xi64> -> memref<256xi8>
 // CHECK:       %[[PACKED1:.*]] = arith.extui %{{.*}} : tensor<16xi1> to tensor<16xi8>
 // CHECK:       xtile.insert %[[PACKED1]] into %[[PEER_BUF1]][

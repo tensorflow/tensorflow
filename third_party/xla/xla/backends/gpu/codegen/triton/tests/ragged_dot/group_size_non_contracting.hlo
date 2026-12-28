@@ -1,4 +1,5 @@
 // RUN: fusion_to_triton %s | FileCheck %s
+// RUN: fusion_to_triton --xla_experimental_tiling_options=new_config %s | FileCheck %s
 
 // 15 M-tiles x 3 N-tiles with group_size 2, so the last group holds a single
 // row and `rows_in_group` has to clamp.

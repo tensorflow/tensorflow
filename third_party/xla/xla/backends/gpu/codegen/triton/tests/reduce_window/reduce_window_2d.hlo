@@ -1,4 +1,5 @@
 // RUN: fusion_to_triton --xla_experimental_tiling_options=reduce_window %s | FileCheck %s
+// RUN: fusion_to_triton --xla_experimental_tiling_options=reduce_window,new_config %s | FileCheck %s
 
 add_fn {
   lhs = f32[] parameter(0)
@@ -15,7 +16,7 @@ fusion {
 // CHECK: xtile.entry_func @triton_fn
 // CHECK: xtile.gather {{.*}}batch_bounds = [3, 2], window_dims = [0, 1], window_steps = [1, 1]
 // CHECK: "tt.reduce"
-// CHECK: xtile.insert
+// CHECK: xtile.insert {{.*}} : tensor<4x4xf32> -> memref<8x11xf32>
 
 ENTRY main {
   p0 = f32[10,12]{1,0} parameter(0)

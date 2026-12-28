@@ -1,4 +1,5 @@
 // RUN: fusion_to_triton --xla_experimental_tiling_options=low_padding %s | FileCheck %s
+// RUN: fusion_to_triton --xla_experimental_tiling_options=low_padding,new_config %s | FileCheck %s
 // RUN: triton_test_correctness --xla_experimental_tiling_options=low_padding %s
 
 triton_computation {

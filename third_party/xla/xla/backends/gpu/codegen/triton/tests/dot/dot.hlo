@@ -1,4 +1,5 @@
 // RUN: fusion_to_triton %s | FileCheck %s
+// RUN: fusion_to_triton --xla_experimental_tiling_options=new_config %s | FileCheck %s
 // RUN: triton_test_correctness %s --abs_error_bound=1e-4 --rel_error_bound=1e-6
 
 fusion {
