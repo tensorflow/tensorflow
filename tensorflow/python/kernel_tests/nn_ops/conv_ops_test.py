@@ -3384,6 +3384,32 @@ class Conv2DTest(parameterized.TestCase, test.TestCase):
                 )
             )
 
+  @test_util.run_v2_only
+  def testConv2DBackpropInputNegativeInputSizesRaiseError(self):
+    # A negative value in input_sizes used to abort the process in the oneDNN
+    # kernel instead of raising. A leading -1 is replaced by the batch size of
+    # out_backprop, so it is only rejected when another value is negative.
+    filters = constant_op.constant(
+        1.0, shape=[3, 3, 3, 4], dtype=dtypes.float32
+    )
+    out_backprop = constant_op.constant(
+        1.0, shape=[2, 2, 3, 4], dtype=dtypes.float32
+    )
+    for input_sizes in ([-2, 4, 5, 3], [2, 4, -5, 3], [-1, -4, 5, 3]):
+      with self.subTest(input_sizes=input_sizes):
+        with self.assertRaises(errors_impl.InvalidArgumentError):
+          self.evaluate(
+              gen_nn_ops.conv2d_backprop_input(
+                  input_sizes=constant_op.constant(
+                      input_sizes, dtype=dtypes.int32
+                  ),
+                  filter=filters,
+                  out_backprop=out_backprop,
+                  strides=[1, 1, 1, 1],
+                  padding="SAME",
+              )
+          )
+
   @test_util.run_in_graph_and_eager_modes
   def testConv2DBackpropShortStridesRaiseError(self):
     # Fewer than 4 strides used to abort the oneDNN kernels instead of raising.

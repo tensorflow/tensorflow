@@ -406,7 +406,8 @@ class MklConvCustomBackpropInputOp
                                     diff_dst_tensor.shape(), this->data_format_,
                                     &src_tf_shape));
       } else {
-        src_tf_shape = MakeInputTfShape(context, src_tensor);
+        OP_REQUIRES_OK(context,
+                       MakeInputTfShape(context, src_tensor, &src_tf_shape));
       }
 
       TensorShape filter_tf_shape = MakeFilterTfShape(context, filter_tensor);
@@ -620,10 +621,14 @@ class MklConvCustomBackpropInputOp
   }
 
   // Get TensorFlow shape of input tensor.
-  TensorShape MakeInputTfShape(OpKernelContext* context,
-                               const Tensor& input_tensor) {
-    TensorShape input_tf_shape;
-    CHECK_EQ(TensorShapeUtils::IsVector(input_tensor.shape()), true);
+  absl::Status MakeInputTfShape(OpKernelContext* context,
+                                const Tensor& input_tensor,
+                                TensorShape* input_tf_shape) {
+    if (!TensorShapeUtils::IsVector(input_tensor.shape())) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("input_sizes must be a vector, got ",
+                       input_tensor.shape().DebugString()));
+    }
 
     if (input_tensor.NumElements() > 0) {
       std::vector<int64> explicit_shape;
@@ -635,12 +640,11 @@ class MklConvCustomBackpropInputOp
       }
 
       if (!explicit_shape.empty()) {
-        return TensorShape(explicit_shape);
+        return TensorShape::BuildTensorShape(explicit_shape, input_tf_shape);
       }
     }
 
-    TF_CHECK_OK(tensor::MakeShape(input_tensor, &input_tf_shape));
-    return input_tf_shape;
+    return tensor::MakeShape(input_tensor, input_tf_shape);
   }
 
   // Get TensorFlow shape of filter tensor.
