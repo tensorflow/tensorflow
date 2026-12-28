@@ -29,6 +29,7 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/hlo/transforms/block_scaling_rewriter.h"
@@ -274,6 +275,97 @@ absl::StatusOr<se::gpu::CudnnGraph> BuildGraphForCustomCallToBackwardFMHA(
   xla::gpu::CudnnfMHABackendConfig& config =
       *gpu_config.mutable_cudnn_fmha_backend_config();
 
+  ABSL_ASSIGN_OR_RETURN(const CudnnfMHAKind kind, GetCudnnfMHAKind(custom_call));
+
+  const bool has_bias = kind == CudnnfMHAKind::kBackwardScaleBiasSoftmax ||
+                        kind == CudnnfMHAKind::kBackwardScaleBiasSoftmaxDropout;
+  const int max_seg_per_batch = config.max_seg_per_batch();
+  const bool has_seqlen =
+      config.mask_type() == xla::gpu::CudnnfMHABackendConfig::PADDING ||
+      config.mask_type() == xla::gpu::CudnnfMHABackendConfig::PADDING_CAUSAL ||
+      max_seg_per_batch > 1;
+  const bool has_offsets = max_seg_per_batch > 1;
+
+  // Required operands: q, k, v, p (softmax_aux), d_output, fwd_output.
+  int64_t expected_operand_count = 6;
+  if (has_bias) {
+    ++expected_operand_count;
+  }
+  if (has_seqlen) {
+    expected_operand_count += 2;
+  }
+  if (has_offsets) {
+    expected_operand_count += 2;
+  }
+
+  auto computations = custom_call->called_computations();
+  if (computations.size() > 1) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "Expected at most 1 called computation for ",
+        custom_call->custom_call_target(), ", got ", computations.size()));
+  }
+  if (custom_call->operand_count() < expected_operand_count) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Expected ", computations.empty() ? "" : "at least ",
+                     expected_operand_count, " operands for ",
+                     custom_call->custom_call_target(), ", got ",
+                     custom_call->operand_count()));
+  }
+
+  const HloComputation* score_mod_fwd_comp = nullptr;
+  const HloComputation* score_mod_bwd_comp = nullptr;
+  std::unique_ptr<stream_executor::gpu::ScoreModFunc> score_mod;
+  if (computations.size() == 1) {
+    score_mod_bwd_comp = computations[0];
+    HloInstruction* softmax_aux = custom_call->mutable_operand(3);
+    HloInstruction* fwd_custom_call;
+    if (!Match(softmax_aux,
+               m::GetTupleElement(m::CustomCall(&fwd_custom_call), 1))) {
+      return absl::InternalError("Can't find fmha fwd custom call.");
+    }
+    if (fwd_custom_call->called_computations().empty()) {
+      return absl::InvalidArgumentError(
+          "Expected forward fMHA custom call to have a score_mod computation.");
+    }
+    score_mod_fwd_comp = fwd_custom_call->called_computations()[0];
+    if (score_mod_fwd_comp->num_parameters() < 1) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Expected score_mod forward computation to have at least 1 "
+          "parameter, got ",
+          score_mod_fwd_comp->num_parameters()));
+    }
+    if (score_mod_bwd_comp->num_parameters() < 1 ||
+        score_mod_bwd_comp->num_parameters() >
+            score_mod_fwd_comp->num_parameters() + 1) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Expected score_mod backward computation to have between 1 and ",
+          score_mod_fwd_comp->num_parameters() + 1, " parameters, got ",
+          score_mod_bwd_comp->num_parameters()));
+    }
+    score_mod = std::make_unique<stream_executor::gpu::ScoreModFunc>(
+        score_mod_fwd_comp, score_mod_bwd_comp);
+    expected_operand_count += score_mod_fwd_comp->num_parameters() - 1;
+  }
+  if (custom_call->operand_count() != expected_operand_count) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Expected ", expected_operand_count, " operands for ",
+                     custom_call->custom_call_target(), ", got ",
+                     custom_call->operand_count()));
+  }
+
+  if (!custom_call->shape().IsTuple()) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "Expected tuple output shape for ", custom_call->custom_call_target(),
+        ", got ", custom_call->shape().ToString()));
+  }
+  const int64_t output_tuple_size =
+      static_cast<int64_t>(custom_call->shape().tuple_shapes().size());
+  if (output_tuple_size != 4 && !(has_bias && output_tuple_size == 5)) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "Expected ", has_bias ? "4 or 5" : "4", " output tuple elements for ",
+        custom_call->custom_call_target(), ", got ", output_tuple_size));
+  }
+
   int input_index = 0;
   const Shape& q_shape = custom_call->operand(input_index++)->shape();
   const Shape& k_shape = custom_call->operand(input_index++)->shape();
@@ -283,29 +375,9 @@ absl::StatusOr<se::gpu::CudnnGraph> BuildGraphForCustomCallToBackwardFMHA(
   ++input_index;
   const Shape& d_output_shape = custom_call->operand(input_index++)->shape();
 
-  ABSL_ASSIGN_OR_RETURN(const CudnnfMHAKind kind, GetCudnnfMHAKind(custom_call));
-
-  bool has_bias = (kind == CudnnfMHAKind::kBackwardScaleBiasSoftmax ||
-                   kind == CudnnfMHAKind::kBackwardScaleBiasSoftmaxDropout);
   std::optional<Shape> bias_shape;
   if (has_bias) {
     bias_shape = custom_call->operand(input_index++)->shape();
-  }
-
-  // Unused fwd_output_shape
-  ++input_index;
-
-  const int max_seg_per_batch = config.max_seg_per_batch();
-  if (config.mask_type() == xla::gpu::CudnnfMHABackendConfig::PADDING ||
-      config.mask_type() == xla::gpu::CudnnfMHABackendConfig::PADDING_CAUSAL ||
-      max_seg_per_batch > 1) {
-    // skip q_seqlen and kv_seqlen
-    input_index += 2;
-  }
-
-  if (max_seg_per_batch > 1) {
-    // skip q_offsets and kv_offsets
-    input_index += 2;
   }
 
   int output_index = 0;
@@ -315,14 +387,14 @@ absl::StatusOr<se::gpu::CudnnGraph> BuildGraphForCustomCallToBackwardFMHA(
       ShapeUtil::GetSubshape(custom_call->shape(), {output_index++});
   const Shape& dv_shape =
       ShapeUtil::GetSubshape(custom_call->shape(), {output_index++});
-  bool has_dbias = custom_call->shape().tuple_shapes().size() == 5;
+  const bool has_dbias = output_tuple_size == 5;
   std::optional<Shape> dbias_shape;
   if (has_dbias) {
     dbias_shape =
         ShapeUtil::GetSubshape(custom_call->shape(), {output_index++});
   }
   // The last one is the workspace.
-  TF_RET_CHECK(output_index == custom_call->shape().tuple_shapes().size() - 1);
+  TF_RET_CHECK(output_index == output_tuple_size - 1);
 
   const bool force_deterministic =
       RequireDeterminism(custom_call->GetModule()->config());
@@ -372,25 +444,6 @@ absl::StatusOr<se::gpu::CudnnGraph> BuildGraphForCustomCallToBackwardFMHA(
                    GetDNNFmhaMaskKindFromCudnnFmhaMaskKind(cudnn_mask_type));
 
   const int sliding_window_length = config.sliding_window_length();
-  auto computations = custom_call->called_computations();
-  const HloComputation* score_mod_fwd_comp = nullptr;
-  const HloComputation* score_mod_bwd_comp = nullptr;
-  std::unique_ptr<stream_executor::gpu::ScoreModFunc> score_mod;
-  TF_RET_CHECK(computations.size() <= 1);
-  if (computations.size() == 1) {
-    score_mod_bwd_comp = computations[0];
-    auto softmax_aux = custom_call->mutable_operand(3);
-    HloInstruction* fwd_custom_call;
-    if (!Match(softmax_aux,
-               m::GetTupleElement(m::CustomCall(&fwd_custom_call), 1))) {
-      return absl::InternalError("Can't find fmha fwd custom call.");
-    }
-    score_mod_fwd_comp = fwd_custom_call->called_computations()[0];
-    score_mod = std::make_unique<stream_executor::gpu::ScoreModFunc>(
-        score_mod_fwd_comp, score_mod_bwd_comp);
-    input_index += score_mod_fwd_comp->num_parameters() - 1;
-  }
-  TF_RET_CHECK(input_index == custom_call->operand_count());
 
   ABSL_ASSIGN_OR_RETURN(
       se::gpu::CudnnGraph graph,
