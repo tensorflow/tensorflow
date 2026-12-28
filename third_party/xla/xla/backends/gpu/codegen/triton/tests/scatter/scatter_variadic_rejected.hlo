@@ -21,7 +21,7 @@ fusion {
     update_window_dims={1,2}, inserted_window_dims={},
     scatter_dims_to_operand_dims={0}, index_vector_dim=1, to_apply=add_pair
 }
-// CHECK-ERROR: UNIMPLEMENTED: Variadic scatter is not supported yet
+// CHECK-ERROR: UNIMPLEMENTED: Variadic scatter is only supported with unique_indices=true
 
 ENTRY main {
   op0 = f32[200,64]{1,0} parameter(0)

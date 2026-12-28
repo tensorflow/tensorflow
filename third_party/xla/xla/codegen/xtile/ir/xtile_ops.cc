@@ -615,26 +615,53 @@ mlir::LogicalResult GatherOp::verify() {
 }
 
 mlir::LogicalResult ScatterOp::verify() {
-  mlir::MemRefType dest_type = getDestination().getType();
-  mlir::RankedTensorType source_type = getSource().getType();
-  if (!dest_type.hasStaticShape()) {
-    return emitOpError() << "destination must have static shape, got "
-                         << dest_type;
+  mlir::ValueRange sources = getSources();
+  mlir::ValueRange destinations = getDestinations();
+  if (sources.empty()) {
+    return emitOpError() << "requires at least one source and destination";
   }
-  if (!source_type.hasStaticShape() ||
-      llvm::any_of(source_type.getShape(), [](int64_t d) { return d <= 0; })) {
-    return emitOpError() << "source must have positive static shape, got "
-                         << source_type;
+  if (sources.size() != destinations.size()) {
+    return emitOpError() << "number of sources (" << sources.size()
+                         << ") must match number of destinations ("
+                         << destinations.size() << ")";
   }
-  if (dest_type.getElementType() != source_type.getElementType()) {
-    return emitOpError() << "destination element type ("
-                         << dest_type.getElementType()
-                         << ") does not match source element type ("
-                         << source_type.getElementType() << ")";
+  auto first_source_type =
+      mlir::cast<mlir::RankedTensorType>(sources.front().getType());
+  auto first_dest_type =
+      mlir::cast<mlir::MemRefType>(destinations.front().getType());
+  for (auto [i, source, dest] : llvm::enumerate(sources, destinations)) {
+    auto dest_type = mlir::cast<mlir::MemRefType>(dest.getType());
+    auto source_type = mlir::cast<mlir::RankedTensorType>(source.getType());
+    if (!dest_type.hasStaticShape()) {
+      return emitOpError() << "destination must have static shape, got "
+                           << dest_type;
+    }
+    if (!source_type.hasStaticShape() ||
+        llvm::any_of(source_type.getShape(),
+                     [](int64_t d) { return d <= 0; })) {
+      return emitOpError() << "source must have positive static shape, got "
+                           << source_type;
+    }
+    if (dest_type.getElementType() != source_type.getElementType()) {
+      return emitOpError() << "destination element type ("
+                           << dest_type.getElementType()
+                           << ") does not match source element type ("
+                           << source_type.getElementType() << ")";
+    }
+    if (i > 0 && source_type.getShape() != first_source_type.getShape()) {
+      return emitOpError() << "source #" << i << " shape (" << source_type
+                           << ") must match source #0 shape ("
+                           << first_source_type << ")";
+    }
+    if (i > 0 && dest_type.getShape() != first_dest_type.getShape()) {
+      return emitOpError() << "destination #" << i << " shape (" << dest_type
+                           << ") must match destination #0 shape ("
+                           << first_dest_type << ")";
+    }
   }
-  int64_t dest_rank = dest_type.getRank();
-  if (source_type.getRank() != dest_rank + 1) {
-    return emitOpError() << "source rank (" << source_type.getRank()
+  int64_t dest_rank = first_dest_type.getRank();
+  if (first_source_type.getRank() != dest_rank + 1) {
+    return emitOpError() << "source rank (" << first_source_type.getRank()
                          << ") must be destination rank + 1 (" << dest_rank + 1
                          << ")";
   }
@@ -669,29 +696,42 @@ mlir::LogicalResult ScatterOp::verify() {
     return mlir::success();
   }
   mlir::Block& body = getCombiner().front();
-  if (body.getNumArguments() != 2) {
-    return emitOpError() << "combiner region expects 2 arguments, got "
-                         << body.getNumArguments();
+  const size_t num_operands = sources.size();
+  if (body.getNumArguments() != 2 * num_operands) {
+    return emitOpError() << "combiner region expects " << 2 * num_operands
+                         << " arguments, got " << body.getNumArguments();
   }
-  mlir::Type elem_type = getSource().getType().getElementType();
-  mlir::Type scalar_tensor_type = mlir::RankedTensorType::get({}, elem_type);
-  mlir::Type arg0_type = body.getArgument(0).getType();
-  mlir::Type arg1_type = body.getArgument(1).getType();
-  if ((arg0_type != elem_type && arg0_type != scalar_tensor_type) ||
-      arg1_type != arg0_type) {
-    return emitOpError() << "combiner arguments must both have type "
-                         << elem_type << " or " << scalar_tensor_type
-                         << ", got " << arg0_type << " and " << arg1_type;
+  for (size_t i = 0; i < num_operands; ++i) {
+    mlir::Type elem_type =
+        mlir::cast<mlir::RankedTensorType>(sources[i].getType())
+            .getElementType();
+    mlir::Type scalar_tensor_type = mlir::RankedTensorType::get({}, elem_type);
+    mlir::Type cur_type = body.getArgument(i).getType();
+    mlir::Type upd_type = body.getArgument(num_operands + i).getType();
+    if ((cur_type != elem_type && cur_type != scalar_tensor_type) ||
+        upd_type != cur_type) {
+      return emitOpError() << "combiner operand #" << i
+                           << " arguments must both have type " << elem_type
+                           << " or " << scalar_tensor_type << ", got "
+                           << cur_type << " and " << upd_type;
+    }
   }
   auto yield_op = body.mightHaveTerminator()
                       ? mlir::dyn_cast<YieldOp>(body.getTerminator())
                       : YieldOp();
-  if (!yield_op || yield_op.getResults().size() != 1 ||
-      yield_op.getResults().front().getType() != arg0_type) {
-    return emitOpError()
-           << "combiner region must terminate with xtile.yield of a single "
-              "value of type "
-           << arg0_type;
+  if (!yield_op || yield_op.getResults().size() != num_operands) {
+    return emitOpError() << "combiner region must terminate with xtile.yield "
+                            "of "
+                         << num_operands << " values";
+  }
+  for (size_t i = 0; i < num_operands; ++i) {
+    mlir::Type expected_type = body.getArgument(i).getType();
+    mlir::Type actual_type = yield_op.getResults()[i].getType();
+    if (actual_type != expected_type) {
+      return emitOpError() << "combiner region xtile.yield result #" << i
+                           << " must have type " << expected_type << ", got "
+                           << actual_type;
+    }
   }
   return mlir::success();
 }

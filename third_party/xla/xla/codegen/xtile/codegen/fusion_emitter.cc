@@ -3152,15 +3152,34 @@ absl::StatusOr<TensorValue> EmitReduceWindow(
   return mlir::cast<TensorValue>(reduction.getResult(0));
 }
 
+bool CombinerReturnsParameters(const HloComputation& combiner,
+                               int64_t param_offset) {
+  const HloInstruction* root = combiner.root_instruction();
+  if (root->opcode() != HloOpcode::kTuple) {
+    return root->opcode() == HloOpcode::kParameter &&
+           root->parameter_number() == param_offset;
+  }
+  for (auto [i, result] : llvm::enumerate(root->operands())) {
+    if (result->opcode() != HloOpcode::kParameter ||
+        result->parameter_number() != param_offset + static_cast<int64_t>(i)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 absl::Status ValidateSupportedScatter(const HloScatterInstruction& scatter) {
   if (!IsExperimentalTilingOptionEnabled(
           scatter, DebugOptions::EXPERIMENTAL_TILING_OPTION_SCATTER)) {
     return absl::UnimplementedError(
         "Scatter codegen requires xla_experimental_tiling_options=scatter.");
   }
-  if (scatter.scatter_operand_count() != 1) {
+  const int64_t num_operands = scatter.scatter_operand_count();
+  TF_RET_CHECK(num_operands >= 1);
+  if (num_operands > 1 && !scatter.unique_indices()) {
     return absl::UnimplementedError(absl::StrCat(
-        "Variadic scatter is not supported yet: ", scatter.ToString()));
+        "Variadic scatter is only supported with unique_indices=true: ",
+        scatter.ToString()));
   }
   TF_RET_CHECK(IsSimplifiedScatter(&scatter));
   if (scatter.scatter_dimension_numbers()
@@ -3170,15 +3189,9 @@ absl::Status ValidateSupportedScatter(const HloScatterInstruction& scatter) {
         "Scatter with empty scatter_dims_to_operand_dims is not supported in ",
         scatter.ToString()));
   }
-  const PrimitiveType operand_type =
-      scatter.scatter_operands()[0]->shape().element_type();
-  const PrimitiveType updates_type =
-      scatter.scatter_updates()[0]->shape().element_type();
   const PrimitiveType indices_type =
       scatter.scatter_indices()->shape().element_type();
-  if (primitive_util::IsSubByteNonPredType(operand_type) ||
-      primitive_util::IsSubByteNonPredType(updates_type) ||
-      !primitive_util::IsSignedIntegralType(indices_type) ||
+  if (!primitive_util::IsSignedIntegralType(indices_type) ||
       primitive_util::IsSubByteNonPredType(indices_type)) {
     return absl::UnimplementedError(absl::StrCat(
         "Sub-byte types and unsigned index types are not supported for scatter "
@@ -3186,31 +3199,53 @@ absl::Status ValidateSupportedScatter(const HloScatterInstruction& scatter) {
         scatter.ToString()));
   }
   const HloComputation* to_apply = scatter.to_apply();
-  if (updates_type != operand_type ||
-      absl::c_any_of(to_apply->parameter_instructions(),
-                     [&](const HloInstruction* param) {
-                       return param->shape().element_type() != operand_type;
-                     }) ||
-      to_apply->root_instruction()->shape().element_type() != operand_type) {
-    return absl::UnimplementedError(absl::StrCat(
-        "Mixed operand, update, and combiner element types are not supported "
-        "for scatter in ",
-        scatter.ToString()));
-  }
-  if (operand_type == PRED &&
-      to_apply->root_instruction()->opcode() != HloOpcode::kParameter) {
-    return absl::UnimplementedError(absl::StrCat(
-        "PRED scatter with a combiner computation is not supported in ",
-        scatter.ToString()));
+  TF_RET_CHECK(to_apply->num_parameters() == 2 * num_operands);
+  const Shape& root_shape = to_apply->root_instruction()->shape();
+  const bool has_combiner = !CombinerReturnsParameters(*to_apply, 0) &&
+                            !CombinerReturnsParameters(*to_apply, num_operands);
+  for (int64_t operand_id = 0; operand_id < num_operands; ++operand_id) {
+    const PrimitiveType operand_type =
+        scatter.scatter_operands()[operand_id]->shape().element_type();
+    const PrimitiveType updates_type =
+        scatter.scatter_updates()[operand_id]->shape().element_type();
+    if (primitive_util::IsSubByteNonPredType(operand_type) ||
+        primitive_util::IsSubByteNonPredType(updates_type)) {
+      return absl::UnimplementedError(absl::StrCat(
+          "Sub-byte types and unsigned index types are not supported for "
+          "scatter in ",
+          scatter.ToString()));
+    }
+    const PrimitiveType result_type =
+        (root_shape.IsTuple() ? root_shape.tuple_shapes(operand_id)
+                              : root_shape)
+            .element_type();
+    if (updates_type != operand_type ||
+        to_apply->parameter_instruction(operand_id)->shape().element_type() !=
+            operand_type ||
+        to_apply->parameter_instruction(num_operands + operand_id)
+                ->shape()
+                .element_type() != operand_type ||
+        result_type != operand_type) {
+      return absl::UnimplementedError(absl::StrCat(
+          "Mixed operand, update, and combiner element types are not supported "
+          "for scatter in ",
+          scatter.ToString()));
+    }
+    if (operand_type == PRED && has_combiner) {
+      return absl::UnimplementedError(absl::StrCat(
+          "PRED scatter with a combiner computation is not supported in ",
+          scatter.ToString()));
+    }
   }
   return absl::OkStatus();
 }
 
-absl::Status EmitScatterOp(ImplicitLocOpBuilder& b, TensorValue value,
-                           Value destination, ValueRange offsets, Value mask,
-                           bool unique, const HloComputation* combiner) {
+absl::Status EmitScatterOp(ImplicitLocOpBuilder& b, ValueRange values,
+                           ValueRange destinations, ValueRange offsets,
+                           Value mask, bool unique,
+                           const HloComputation* combiner) {
   auto scatter_op =
-      ScatterOp::create(b, value, destination, offsets, mask, unique);
+      ScatterOp::create(b, values, destinations, offsets, mask, unique);
   if (combiner == nullptr) {
     return absl::OkStatus();
   }
@@ -3223,41 +3258,44 @@ absl::Status EmitScatterOp(ImplicitLocOpBuilder& b, TensorValue value,
 
 // Emits a simplified scatter root with `scatter_dims_to_operand_dims` non-empty
 // by looping over the sequential updates dim 0 and emitting `xtile.scatter`
-// directly into `output_buffer` on each iteration.
+// directly into `output_buffers` on each iteration.
 absl::Status EmitIndexedScatterRoot(EmitterContext& emitter_ctx,
                                     const TiledHloInstruction& tiled_scatter,
-                                    Value output_buffer) {
+                                    ValueRange output_buffers) {
   auto& b = emitter_ctx.b();
   const auto* scatter = xla::Cast<HloScatterInstruction>(tiled_scatter.hlo());
   ABSL_RETURN_IF_ERROR(ValidateSupportedScatter(*scatter));
+  const int64_t num_operands = scatter->scatter_operand_count();
+  TF_RET_CHECK(static_cast<int64_t>(output_buffers.size()) == num_operands);
   const ScatterDimensionNumbers& dnums = scatter->scatter_dimension_numbers();
   if (dnums.scatter_dims_to_operand_dims_size() > 1) {
     return absl::UnimplementedError(absl::StrCat(
         "Scatter with more than 1 scattered dimension is not supported yet: ",
         scatter->ToString()));
   }
-  const HloInstruction* scatter_operand = scatter->operand(0);
-  if (scatter_operand->opcode() != HloOpcode::kParameter) {
-    return absl::UnimplementedError(absl::StrCat(
-        "Indexed scatter with a fused operand producer is not supported yet: ",
-        scatter->ToString()));
-  }
-  if (scatter_operand->user_count() != 1 ||
-      absl::c_count(scatter->operands(), scatter_operand) != 1) {
-    return absl::UnimplementedError(absl::StrCat(
-        "Indexed scatter whose operand is also read elsewhere in the fusion is "
-        "not supported yet: ",
-        scatter->ToString()));
+  for (const HloInstruction* scatter_operand : scatter->scatter_operands()) {
+    if (scatter_operand->opcode() != HloOpcode::kParameter) {
+      return absl::UnimplementedError(absl::StrCat(
+          "Indexed scatter with a fused operand producer is not supported "
+          "yet: ",
+          scatter->ToString()));
+    }
+    if (scatter_operand->user_count() != 1 ||
+        absl::c_count(scatter->operands(), scatter_operand) != 1) {
+      return absl::UnimplementedError(absl::StrCat(
+          "Indexed scatter whose operand is also read elsewhere in the fusion "
+          "is not supported yet: ",
+          scatter->ToString()));
+    }
   }
 
-  const HloComputation* to_apply = scatter->to_apply();
-  const HloInstruction* combiner_root = to_apply->root_instruction();
-  const bool is_param_combiner =
-      combiner_root->opcode() == HloOpcode::kParameter;
-  if (is_param_combiner && combiner_root->parameter_number() == 0) {
+  if (CombinerReturnsParameters(*scatter->to_apply(), 0)) {
     return absl::OkStatus();
   }
-  const HloComputation* combiner = is_param_combiner ? nullptr : to_apply;
+  const HloComputation* combiner =
+      CombinerReturnsParameters(*scatter->to_apply(), num_operands)
+          ? nullptr
+          : scatter->to_apply();
 
   const Shape& operand_shape = scatter->scatter_operands()[0]->shape();
   const Shape& updates_shape = scatter->scatter_updates()[0]->shape();
@@ -3301,7 +3339,7 @@ absl::Status EmitIndexedScatterRoot(EmitterContext& emitter_ctx,
   TF_RET_CHECK(padded_batch_size <= std::numeric_limits<int32_t>::max());
 
   absl::Span<const TilingSpace::RTVarInfo* const> rt_infos =
-      space.GetRTVarInfos(*scatter, /*operand_id=*/1);
+      space.GetRTVarInfos(*scatter, /*operand_id=*/num_operands);
   TF_RET_CHECK(rt_infos.size() == 1);
   const int64_t rt_sym_id = space.num_dimensions() + rt_infos.front()->id;
   const int64_t scattered_dim = dnums.scatter_dims_to_operand_dims(0);
@@ -3317,14 +3355,21 @@ absl::Status EmitIndexedScatterRoot(EmitterContext& emitter_ctx,
                    emitter_ctx.MapSymbolIdToSequentialDimValueScoped(
                        batch_dim.id, iv, Interval{0, loop_count - 1}));
 
-  // Emit `indices` and `updates`; skip `operand(0)` because it is aliased to
-  // `output_buffer` and updated in-place by `xtile.scatter`.
-  ABSL_ASSIGN_OR_RETURN(TensorValue indices_val,
-                   EmitRegionInstructionWithDependencies(
-                       emitter_ctx, region, tiled_scatter.operand(1)));
-  ABSL_ASSIGN_OR_RETURN(TensorValue updates_val,
-                   EmitRegionInstructionWithDependencies(
-                       emitter_ctx, region, tiled_scatter.operand(2)));
+  // Emit `indices` and `updates`; skip `scatter_operands` because they are
+  // aliased to `output_buffers` and updated in-place by `xtile.scatter`.
+  ABSL_ASSIGN_OR_RETURN(
+      TensorValue indices_val,
+      EmitRegionInstructionWithDependencies(
+          emitter_ctx, region, tiled_scatter.operand(num_operands)));
+  SmallVector<Value> updates_vals;
+  updates_vals.reserve(num_operands);
+  for (int64_t i = 0; i < num_operands; ++i) {
+    ABSL_ASSIGN_OR_RETURN(
+        TensorValue update_val,
+        EmitRegionInstructionWithDependencies(
+            emitter_ctx, region, tiled_scatter.operand(num_operands + 1 + i)));
+    updates_vals.push_back(update_val);
+  }
 
   TensorValue indices_1d = indices_val;
   if (indices_1d.getType().getShape() != ArrayRef<int64_t>{padded_batch_size}) {
@@ -3410,7 +3455,7 @@ absl::Status EmitIndexedScatterRoot(EmitterContext& emitter_ctx,
     offsets.push_back(indices_1d);
   }
 
-  return EmitScatterOp(b, updates_val, output_buffer, offsets, batch_mask,
+  return EmitScatterOp(b, updates_vals, output_buffers, offsets, batch_mask,
                        scatter->unique_indices(), combiner);
 }
 
@@ -3817,13 +3862,15 @@ absl::Status EmitTilesForProgramId(
         int64_t num_stored = 0;
         auto emit_scatter_root =
             [&](const TiledHloInstruction& root) -> absl::Status {
-          // Validate scatter before enforcing num_outputs == 1 so variadic
-          // scatter still returns UnimplementedError.
-          TF_RET_CHECK(buffers.num_outputs() >= 1);
-          ABSL_RETURN_IF_ERROR(EmitIndexedScatterRoot(
-              emitter_ctx, root,
-              emitter_ctx.GetBuffer(BufferKind::kOutput, 0)));
-          ++num_stored;
+          SmallVector<Value> output_buffers;
+          output_buffers.reserve(buffers.num_outputs());
+          for (int64_t i = 0; i < buffers.num_outputs(); ++i) {
+            output_buffers.push_back(
+                emitter_ctx.GetBuffer(BufferKind::kOutput, i));
+          }
+          ABSL_RETURN_IF_ERROR(
+              EmitIndexedScatterRoot(emitter_ctx, root, output_buffers));
+          num_stored += buffers.num_outputs();
           return absl::OkStatus();
         };
         ABSL_RETURN_IF_ERROR(EmitTileImpl(

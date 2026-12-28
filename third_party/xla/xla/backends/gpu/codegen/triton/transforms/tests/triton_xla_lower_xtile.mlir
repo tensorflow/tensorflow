@@ -936,10 +936,10 @@ xtile.entry_func @scatter_masked_dynamic_offset(
   // CHECK-DAG: %[[M_SCALAR:.*]] = arith.andi %[[M_SGE]], %[[M_SLT]] : i1
   // CHECK-DAG: %[[M_SCALAR_3D:.*]] = tt.splat %[[M_SCALAR]] : i1 -> tensor<4x1x32xi1>
   // CHECK-NOT: tt.addptr
-  // CHECK: tt.addptr {{.*}} : tensor<4x1x32x!tt.ptr<f32>>, tensor<4x1x32xi32>
-  // CHECK-NOT: tt.addptr
   // CHECK: %[[M_01:.*]] = arith.andi %[[M_COL_3D]], %[[M_ROW_3D]]
   // CHECK: %[[M_ALL:.*]] = arith.andi %[[M_01]], %[[M_SCALAR_3D]]
+  // CHECK: tt.addptr {{.*}} : tensor<4x1x32x!tt.ptr<f32>>, tensor<4x1x32xi32>
+  // CHECK-NOT: tt.addptr
   // CHECK: tt.store %{{[^,]+}}, %{{[^,]+}}, %[[M_ALL]]
   // CHECK-SAME: : tensor<4x1x32x!tt.ptr<f32>>
   %c0 = arith.constant 0 : index
@@ -1023,8 +1023,8 @@ xtile.entry_func @scatter_neg_scalar_offset_i32_wrap(
   // CHECK-DAG: %[[NEG:.*]] = arith.constant dense<-1073741800>
   // CHECK-SAME: : tensor<1x256x1xi32>
   // CHECK-NOT: tt.addptr
-  // CHECK: %[[BASE:.*]] = tt.splat %{{[^ ]+}} : !tt.ptr<f32>
   // CHECK: %[[OFF:.*]] = arith.addi %{{[^,]+}}, %[[NEG]] : tensor<1x256x1xi32>
+  // CHECK: %[[BASE:.*]] = tt.splat %{{[^ ]+}} : !tt.ptr<f32>
   // CHECK: tt.addptr %[[BASE]], %[[OFF]] : tensor<1x256x1x!tt.ptr<f32>>,
   // CHECK-SAME: tensor<1x256x1xi32>
   // CHECK-NOT: tt.addptr
@@ -1246,5 +1246,117 @@ xtile.entry_func @scatter_non_unique_extra_op_rejected(
     %sum = arith.addf %cur, %upd : f32
     xtile.yield %sum : f32
   }
+  xtile.return
+}
+
+// -----
+
+xtile.entry_func @scatter_variadic_unique_overwrite_shared_layout(
+    %v0: memref<4x1x32xf32>, %v1: memref<4x1x32xi32>, %idx: memref<4xi32>,
+    %d0: memref<200x64xf32>, %d1: memref<200x64xi32>, %tile_id: index) {
+  %c0 = arith.constant 0 : index
+  %tv0 = xtile.extract %v0[%c0, %c0, %c0] [4, 1, 32] [1, 1, 1]
+    : memref<4x1x32xf32> -> tensor<4x1x32xf32>
+  %tv1 = xtile.extract %v1[%c0, %c0, %c0] [4, 1, 32] [1, 1, 1]
+    : memref<4x1x32xi32> -> tensor<4x1x32xi32>
+  %tidx = xtile.extract %idx[%c0] [4] [1] : memref<4xi32> -> tensor<4xi32>
+  xtile.scatter %tv0, %tv1 into %d0, %d1[%tidx, %c0 : tensor<4xi32>, index]
+    <unique = true> : tensor<4x1x32xf32>, tensor<4x1x32xi32>
+    -> memref<200x64xf32>, memref<200x64xi32>
+  xtile.return
+}
+// CHECK-LABEL: func.func @scatter_variadic_unique_overwrite_shared_layout
+// CHECK-SAME: %[[V0:[^:]+]]: !tt.ptr<f32>, %[[V1:[^:]+]]: !tt.ptr<i32>,
+// CHECK-SAME: %[[IDX:[^:]+]]: !tt.ptr<i32>,
+// CHECK-SAME: %[[D0:[^:]+]]: !tt.ptr<f32>, %[[D1:[^:]+]]: !tt.ptr<i32>
+// CHECK: %[[OFF:.*]] = arith.addi {{.*}} : tensor<4x1x32xi32>
+// CHECK: %[[SPLAT0:.*]] = tt.splat %[[D0]] : !tt.ptr<f32>
+// CHECK: %[[P0:.*]] = tt.addptr %[[SPLAT0]], %[[OFF]]
+// CHECK: %[[SPLAT1:.*]] = tt.splat %[[D1]] : !tt.ptr<i32>
+// CHECK: %[[P1:.*]] = tt.addptr %[[SPLAT1]], %[[OFF]]
+// CHECK: tt.store %[[P0]], %{{[^,]+}}, %[[MASK:.*]] :
+// CHECK-SAME: tensor<4x1x32x!tt.ptr<f32>>
+// CHECK: tt.store %[[P1]], %{{[^,]+}}, %[[MASK]] :
+// CHECK-SAME: tensor<4x1x32x!tt.ptr<i32>>
+
+// -----
+
+xtile.entry_func @scatter_variadic_unique_argmax(
+    %v0: memref<4x1x32xf32>, %v1: memref<4x1x32xi32>, %idx: memref<4xi32>,
+    %d0: memref<200x64xf32>, %d1: memref<200x64xi32>, %tile_id: index) {
+  %c0 = arith.constant 0 : index
+  %tv0 = xtile.extract %v0[%c0, %c0, %c0] [4, 1, 32] [1, 1, 1]
+    : memref<4x1x32xf32> -> tensor<4x1x32xf32>
+  %tv1 = xtile.extract %v1[%c0, %c0, %c0] [4, 1, 32] [1, 1, 1]
+    : memref<4x1x32xi32> -> tensor<4x1x32xi32>
+  %tidx = xtile.extract %idx[%c0] [4] [1] : memref<4xi32> -> tensor<4xi32>
+  xtile.scatter %tv0, %tv1 into %d0, %d1[%tidx, %c0 : tensor<4xi32>, index]
+    <unique = true> : tensor<4x1x32xf32>, tensor<4x1x32xi32>
+    -> memref<200x64xf32>, memref<200x64xi32> {
+  ^bb0(%c_v: f32, %c_i: i32, %u_v: f32, %u_i: i32):
+    %gt = arith.cmpf ogt, %u_v, %c_v : f32
+    %bv = arith.select %gt, %u_v, %c_v : f32
+    %bi = arith.select %gt, %u_i, %c_i : i32
+    xtile.yield %bv, %bi : f32, i32
+  }
+  xtile.return
+}
+// CHECK-LABEL: func.func @scatter_variadic_unique_argmax
+// CHECK: %[[L0:.*]] = tt.load %[[P0:[^,]+]], %[[MASK:[^,]+]], %{{[^ ]+}}
+// CHECK-SAME: : tensor<4x1x32x!tt.ptr<f32>>
+// CHECK: %[[L1:.*]] = tt.load %[[P1:[^,]+]], %[[MASK]], %{{[^ ]+}}
+// CHECK-SAME: : tensor<4x1x32x!tt.ptr<i32>>
+// CHECK: %[[COND:.*]] = arith.cmpf ogt, %[[U0:[^,]+]], %[[L0]]
+// CHECK-SAME: : tensor<4x1x32xf32>
+// CHECK: %[[R0:.*]] = arith.select %[[COND]], %[[U0]], %[[L0]]
+// CHECK-SAME: : tensor<4x1x32xi1>, tensor<4x1x32xf32>
+// CHECK: %[[R1:.*]] = arith.select %[[COND]], %{{[^,]+}}, %[[L1]]
+// CHECK-SAME: : tensor<4x1x32xi1>, tensor<4x1x32xi32>
+// CHECK: tt.store %[[P0]], %[[R0]], %[[MASK]]
+// CHECK: tt.store %[[P1]], %[[R1]], %[[MASK]]
+
+// -----
+
+xtile.entry_func @scatter_variadic_unique_mixed_layouts(
+    %v0: memref<4x1x32xf32>, %v1: memref<4x1x32xi32>, %idx: memref<4xi32>,
+    %d0: memref<200x64xf32, #xtile.layout<[1, 0]>>,
+    %d1: memref<200x64xi32, #xtile.layout<[0, 1]>>, %tile_id: index) {
+  %c0 = arith.constant 0 : index
+  %tv0 = xtile.extract %v0[%c0, %c0, %c0] [4, 1, 32] [1, 1, 1]
+    : memref<4x1x32xf32> -> tensor<4x1x32xf32>
+  %tv1 = xtile.extract %v1[%c0, %c0, %c0] [4, 1, 32] [1, 1, 1]
+    : memref<4x1x32xi32> -> tensor<4x1x32xi32>
+  %tidx = xtile.extract %idx[%c0] [4] [1] : memref<4xi32> -> tensor<4xi32>
+  xtile.scatter %tv0, %tv1 into %d0, %d1[%tidx, %c0 : tensor<4xi32>, index]
+    <unique = true> : tensor<4x1x32xf32>, tensor<4x1x32xi32>
+    -> memref<200x64xf32, #xtile.layout<[1, 0]>>,
+       memref<200x64xi32, #xtile.layout<[0, 1]>>
+  xtile.return
+}
+// CHECK-LABEL: func.func @scatter_variadic_unique_mixed_layouts
+// CHECK-DAG: %[[S64:.*]] = arith.constant dense<64> : tensor<4xi32>
+// CHECK-DAG: %[[S200:.*]] = arith.constant dense<200> : tensor<32xi32>
+// CHECK: arith.muli %{{[^,]+}}, %[[S64]] : tensor<4xi32>
+// CHECK: arith.muli %{{[^,]+}}, %[[S200]] : tensor<32xi32>
+// CHECK: tt.store %{{[^,]+}}, %{{[^,]+}}, %[[MASK:.*]] :
+// CHECK-SAME: tensor<4x1x32x!tt.ptr<f32>>
+// CHECK: tt.store %{{[^,]+}}, %{{[^,]+}}, %[[MASK]] :
+// CHECK-SAME: tensor<4x1x32x!tt.ptr<i32>>
+
+// -----
+
+xtile.entry_func @scatter_variadic_non_unique_rejected(
+    %v0: memref<4x1x32xf32>, %v1: memref<4x1x32xi32>, %idx: memref<4xi32>,
+    %d0: memref<200x64xf32>, %d1: memref<200x64xi32>, %tile_id: index) {
+  %c0 = arith.constant 0 : index
+  %tv0 = xtile.extract %v0[%c0, %c0, %c0] [4, 1, 32] [1, 1, 1]
+    : memref<4x1x32xf32> -> tensor<4x1x32xf32>
+  %tv1 = xtile.extract %v1[%c0, %c0, %c0] [4, 1, 32] [1, 1, 1]
+    : memref<4x1x32xi32> -> tensor<4x1x32xi32>
+  %tidx = xtile.extract %idx[%c0] [4] [1] : memref<4xi32> -> tensor<4xi32>
+  // expected-error@+1 {{unlowered xtile op}}
+  xtile.scatter %tv0, %tv1 into %d0, %d1[%tidx, %c0 : tensor<4xi32>, index]
+    <unique = false> : tensor<4x1x32xf32>, tensor<4x1x32xi32>
+    -> memref<200x64xf32>, memref<200x64xi32>
   xtile.return
 }

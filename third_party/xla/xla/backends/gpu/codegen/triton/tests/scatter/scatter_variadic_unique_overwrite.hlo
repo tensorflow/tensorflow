@@ -1,0 +1,49 @@
+// RUN: fusion_to_triton --xla_experimental_tiling_options=scatter %s | FileCheck %s
+// RUN: triton_test_correctness --xla_experimental_tiling_options=scatter %s
+
+overwrite_pair {
+  a0 = f32[] parameter(0)
+  a1 = pred[] parameter(1)
+  b0 = f32[] parameter(2)
+  b1 = pred[] parameter(3)
+  ROOT pair = (f32[], pred[]) tuple(b0, b1)
+}
+
+fusion {
+  op0 = f32[200,64]{1,0} parameter(0)
+  op1 = pred[200,64]{0,1} parameter(1)
+  indices = s32[8,1]{1,0} parameter(2)
+  upd0 = f32[8,1,64]{2,1,0} parameter(3)
+  upd1 = pred[8,1,64]{2,1,0} parameter(4)
+  ROOT s = (f32[200,64]{1,0}, pred[200,64]{0,1}) scatter(
+      op0, op1, indices, upd0, upd1),
+    update_window_dims={1,2}, inserted_window_dims={},
+    scatter_dims_to_operand_dims={0}, index_vector_dim=1,
+    unique_indices=true, to_apply=overwrite_pair
+}
+// CHECK: xtile.entry_func @triton_fn
+// CHECK: scf.for
+// CHECK: xtile.scatter %{{[^,]+}}, %{{[^ ]+}} into %{{[^,]+}}, %{{[^[]+}}
+// CHECK-SAME: <unique = true> : tensor<4x1x32xf32>, tensor<4x1x32xi8>
+// CHECK-SAME: -> memref<200x64xf32>, memref<200x64xi8, #xtile.layout<[0, 1]>>
+// CHECK-NOT: xtile.yield
+
+ENTRY main {
+  op0 = f32[200,64]{1,0} parameter(0)
+  op1 = pred[200,64]{0,1} parameter(1)
+  indices = s32[8,1]{1,0} constant({
+    {2},{17},{44},{99},{120},{185},{-4},{200}})
+  upd0 = f32[8,1,64]{2,1,0} parameter(2)
+  upd1 = pred[8,1,64]{2,1,0} parameter(3)
+  ROOT triton_fusion = (f32[200,64]{1,0}, pred[200,64]{0,1}) fusion(
+      op0, op1, indices, upd0, upd1),
+    kind=kCustom, calls=fusion, backend_config={
+      "fusion_backend_config":{
+        "kind":"__triton",
+        "block_level_fusion_config":{
+          "output_tiles":[{"sizes":["1","32"]}],
+          "sequential_tile_sizes":["4"],
+          "num_warps":"4",
+          "num_ctas":"1",
+          "num_stages":"1"}}}
+}

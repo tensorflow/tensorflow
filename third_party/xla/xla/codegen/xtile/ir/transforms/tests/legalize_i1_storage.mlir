@@ -260,3 +260,57 @@ func.func @unlegalized_func_arg_i1_scatter(
     : tensor<4x1xi1> -> memref<16xi1>
   return
 }
+
+// -----
+
+xtile.entry_func @variadic_mixed_i1_scatter(
+    %v0: memref<4x1x4xf32>, %v1: memref<4x1x4xi1>, %idx: memref<4xi32>,
+    %d0: memref<16x8xf32>, %d1: memref<16x8xi1>, %pid: index) {
+  %c0 = arith.constant 0 : index
+  %tv0 = xtile.extract %v0[%c0, %c0, %c0] [4, 1, 4] [1, 1, 1]
+    : memref<4x1x4xf32> -> tensor<4x1x4xf32>
+  %tv1 = xtile.extract %v1[%c0, %c0, %c0] [4, 1, 4] [1, 1, 1]
+    : memref<4x1x4xi1> -> tensor<4x1x4xi1>
+  %tidx = xtile.extract %idx[%c0] [4] [1] : memref<4xi32> -> tensor<4xi32>
+  xtile.scatter %tv0, %tv1 into %d0, %d1[%tidx, %pid : tensor<4xi32>, index]
+    <unique = true> : tensor<4x1x4xf32>, tensor<4x1x4xi1>
+    -> memref<16x8xf32>, memref<16x8xi1>
+  xtile.return
+}
+// CHECK-LABEL: xtile.entry_func @variadic_mixed_i1_scatter(
+// CHECK-SAME:    %[[V0:[^:]+]]: memref<4x1x4xf32>,
+// CHECK-SAME:    %[[V1:[^:]+]]: memref<4x1x4xi8>,
+// CHECK-SAME:    %[[IDX:[^:]+]]: memref<4xi32>,
+// CHECK-SAME:    %[[D0:[^:]+]]: memref<16x8xf32>,
+// CHECK-SAME:    %[[D1:[^:]+]]: memref<16x8xi8>,
+// CHECK-SAME:    %[[PID:[^:]+]]: index)
+// CHECK-NOT: builtin.unrealized_conversion_cast
+// CHECK: %[[TV0:.*]] = xtile.extract %[[V0]]
+// CHECK: %[[PACKED:.*]] = arith.extui %{{[^ ]+}}
+// CHECK-SAME: : tensor<4x1x4xi1> to tensor<4x1x4xi8>
+// CHECK: xtile.scatter %[[TV0]], %[[PACKED]] into %[[D0]], %[[D1]]
+// CHECK-SAME: <unique = true> : tensor<4x1x4xf32>, tensor<4x1x4xi8>
+// CHECK-SAME: -> memref<16x8xf32>, memref<16x8xi8>
+
+// -----
+
+xtile.entry_func @variadic_i1_scatter_with_combiner(
+    %v0: memref<4x1xf32>, %v1: memref<4x1xi1>, %idx: memref<4xi32>,
+    %d0: memref<16xf32>, %d1: memref<16xi1>, %pid: index) {
+  %c0 = arith.constant 0 : index
+  %tv0 = xtile.extract %v0[%c0, %c0] [4, 1] [1, 1]
+    : memref<4x1xf32> -> tensor<4x1xf32>
+  %tv1 = xtile.extract %v1[%c0, %c0] [4, 1] [1, 1]
+    : memref<4x1xi1> -> tensor<4x1xi1>
+  %tidx = xtile.extract %idx[%c0] [4] [1] : memref<4xi32> -> tensor<4xi32>
+  // expected-error @+1 {{'xtile.scatter' op failed to legalize i1 scatter}}
+  xtile.scatter %tv0, %tv1 into %d0, %d1[%tidx : tensor<4xi32>]
+    <unique = true> : tensor<4x1xf32>, tensor<4x1xi1>
+    -> memref<16xf32>, memref<16xi1> {
+  ^bb0(%c_f: f32, %c_b: i1, %u_f: f32, %u_b: i1):
+    %rf = arith.addf %c_f, %u_f : f32
+    %rb = arith.ori %c_b, %u_b : i1
+    xtile.yield %rf, %rb : f32, i1
+  }
+  xtile.return
+}

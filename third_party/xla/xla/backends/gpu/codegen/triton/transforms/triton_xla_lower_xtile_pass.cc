@@ -14,6 +14,7 @@ limitations under the License.
 ==============================================================================*/
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <numeric>
@@ -993,10 +994,14 @@ bool AppendScatterDimTerms(mlir::PatternRewriter& rewriter, xtile::ScatterOp op,
   mlir::Location loc = op.getLoc();
   mlir::ImplicitLocOpBuilder b(loc, rewriter);
   mlir::Value off = op.getOffsets()[d];
-  const int64_t dim = op.getDestination().getType().getDimSize(d);
+  const int64_t dim =
+      mlir::cast<mlir::MemRefType>(op.getDestinations().front().getType())
+          .getDimSize(d);
   const int64_t tile_size = op.getTileShape()[d];
   const int64_t tile_axis = 1 + d;
-  llvm::ArrayRef<int64_t> result_shape = op.getSource().getType().getShape();
+  llvm::ArrayRef<int64_t> result_shape =
+      mlir::cast<mlir::RankedTensorType>(op.getSources().front().getType())
+          .getShape();
 
   auto in_bounds = [&](mlir::Value coord) -> mlir::Value {
     return arith::CmpIOp::create(b, arith::CmpIPredicate::ult, coord,
@@ -1090,25 +1095,29 @@ bool AppendScatterDimTerms(mlir::PatternRewriter& rewriter, xtile::ScatterOp op,
   return true;
 }
 
-struct ScatterPointersAndMask {
-  mlir::Value ptrs;
+struct ScatterOffsetsAndMask {
+  mlir::Value scalar_offset;
+  mlir::Value tensor_offset;
   mlir::Value mask;
 };
 
-// Builds per-element pointer and optional validity-mask tensors of
-// `op.getSource().getType()` shape, or `std::nullopt` when every element is
-// statically out of bounds.
-std::optional<ScatterPointersAndMask> BuildScatterPointersAndMask(
+// Computes shared linear element offsets (for `minor_to_major`) and optional
+// validity mask of `sources[0]`'s shape, or `std::nullopt` when every element
+// is statically out of bounds.
+std::optional<ScatterOffsetsAndMask> ComputeScatterOffsetsAndMask(
     mlir::PatternRewriter& rewriter, xtile::ScatterOp op,
     llvm::ArrayRef<int64_t> minor_to_major) {
   mlir::Location loc = op.getLoc();
   mlir::ImplicitLocOpBuilder b(loc, rewriter);
-  mlir::MemRefType buffer_type = op.getDestination().getType();
+  auto buffer_type =
+      mlir::cast<mlir::MemRefType>(op.getDestinations().front().getType());
   llvm::ArrayRef<int64_t> buffer_shape = buffer_type.getShape();
   if (llvm::any_of(buffer_shape, [](int64_t d) { return d == 0; })) {
     return std::nullopt;
   }
-  llvm::ArrayRef<int64_t> result_shape = op.getSource().getType().getShape();
+  llvm::ArrayRef<int64_t> result_shape =
+      mlir::cast<mlir::RankedTensorType>(op.getSources().front().getType())
+          .getShape();
   SmallVector<int64_t> memref_strides =
       ComputeMemrefStrides(buffer_shape, minor_to_major);
   mlir::IntegerType idx_type = SelectScatterIdxType(
@@ -1159,25 +1168,42 @@ std::optional<ScatterPointersAndMask> BuildScatterPointersAndMask(
     terms.scalar_offsets.clear();
   }
 
-  mlir::Value base_ptr = CreateMemrefToPtr(rewriter, op.getDestination());
-  if (!terms.scalar_offsets.empty()) {
-    base_ptr = ttir::AddPtrOp::create(
-        b, base_ptr.getType(), base_ptr,
-        ReduceValues<arith::AddIOp>(b, terms.scalar_offsets));
-  }
-  auto ptr_tensor_type =
-      mlir::RankedTensorType::get(result_shape, base_ptr.getType());
-  mlir::Value ptrs = ttir::SplatOp::create(b, ptr_tensor_type, base_ptr);
-  if (!terms.tensor_offsets.empty()) {
-    ptrs = ttir::AddPtrOp::create(
-        b, ptr_tensor_type, ptrs,
-        ReduceValues<arith::AddIOp>(b, terms.tensor_offsets));
-  }
+  mlir::Value scalar_offset =
+      terms.scalar_offsets.empty()
+          ? mlir::Value()
+          : ReduceValues<arith::AddIOp>(b, terms.scalar_offsets);
+  mlir::Value tensor_offset =
+      terms.tensor_offsets.empty()
+          ? mlir::Value()
+          : ReduceValues<arith::AddIOp>(b, terms.tensor_offsets);
   mlir::Value combined_mask =
       terms.tensor_masks.empty()
           ? mlir::Value()
           : ReduceValues<arith::AndIOp>(b, terms.tensor_masks);
-  return ScatterPointersAndMask{.ptrs = ptrs, .mask = combined_mask};
+  return ScatterOffsetsAndMask{.scalar_offset = scalar_offset,
+                               .tensor_offset = tensor_offset,
+                               .mask = combined_mask};
+}
+
+mlir::Value BuildScatterPointers(mlir::PatternRewriter& rewriter,
+                                 mlir::Location loc, mlir::Value destination,
+                                 llvm::ArrayRef<int64_t> result_shape,
+                                 const ScatterOffsetsAndMask& offsets) {
+  mlir::ImplicitLocOpBuilder b(loc, rewriter);
+  mlir::Value base_ptr = CreateMemrefToPtr(
+      rewriter, mlir::cast<mlir::TypedValue<mlir::MemRefType>>(destination));
+  if (offsets.scalar_offset) {
+    base_ptr = ttir::AddPtrOp::create(b, base_ptr.getType(), base_ptr,
+                                      offsets.scalar_offset);
+  }
+  auto ptr_tensor_type =
+      mlir::RankedTensorType::get(result_shape, base_ptr.getType());
+  mlir::Value ptrs = ttir::SplatOp::create(b, ptr_tensor_type, base_ptr);
+  if (offsets.tensor_offset) {
+    ptrs =
+        ttir::AddPtrOp::create(b, ptr_tensor_type, ptrs, offsets.tensor_offset);
+  }
+  return ptrs;
 }
 
 // Unwraps 0-d `tensor.extract` / `tensor.from_elements` wrappers introduced by
@@ -1313,7 +1339,8 @@ std::optional<mlir::DenseElementsAttr> TryGetSplatConstantAttr(
   return std::nullopt;
 }
 
-bool CanInlineCombinerOnTensors(mlir::Block& combiner_block) {
+bool CanInlineCombinerOnTensors(mlir::Block& combiner_block,
+                                size_t num_results) {
   for (mlir::Operation& op : combiner_block.without_terminator()) {
     if (auto extract = mlir::dyn_cast<mlir::tensor::ExtractOp>(&op);
         extract && extract.getIndices().empty() &&
@@ -1345,20 +1372,26 @@ bool CanInlineCombinerOnTensors(mlir::Block& combiner_block) {
   }
   auto yield_op =
       mlir::dyn_cast<xtile::YieldOp>(combiner_block.getTerminator());
-  return yield_op && yield_op.getResults().size() == 1 &&
-         IsScalarOr0DTensor(yield_op.getResults().front().getType());
+  return yield_op && yield_op.getResults().size() == num_results &&
+         llvm::all_of(yield_op.getResults(), [](mlir::Value v) {
+           return IsScalarOr0DTensor(v.getType());
+         });
 }
 
 // Clones a validated elementwise combiner block over full tensors
-// `(current, update)`. Requires `CanInlineCombinerOnTensors(combiner_block)`.
-mlir::Value InlineCombinerOnTensors(mlir::PatternRewriter& rewriter,
-                                    mlir::Location loc,
-                                    mlir::Block& combiner_block,
-                                    mlir::Value current, mlir::Value update) {
-  auto tensor_type = mlir::cast<mlir::RankedTensorType>(current.getType());
+// `(currents..., updates...)`. Requires `CanInlineCombinerOnTensors`.
+SmallVector<mlir::Value> InlineCombinerOnTensors(
+    mlir::PatternRewriter& rewriter, mlir::Location loc,
+    mlir::Block& combiner_block, llvm::ArrayRef<mlir::Value> currents,
+    mlir::ValueRange updates) {
+  llvm::ArrayRef<int64_t> tensor_shape =
+      mlir::cast<mlir::RankedTensorType>(currents.front().getType()).getShape();
   mlir::IRMapping mapping;
-  mapping.map(combiner_block.getArgument(0), current);
-  mapping.map(combiner_block.getArgument(1), update);
+  const size_t num_operands = currents.size();
+  for (size_t i = 0; i < num_operands; ++i) {
+    mapping.map(combiner_block.getArgument(i), currents[i]);
+    mapping.map(combiner_block.getArgument(num_operands + i), updates[i]);
+  }
 
   auto get_or_splat = [&](mlir::Value value) -> mlir::Value {
     if (mlir::Value mapped = mapping.lookupOrNull(value)) {
@@ -1369,7 +1402,7 @@ mlir::Value InlineCombinerOnTensors(mlir::PatternRewriter& rewriter,
       scalar = mlir::tensor::ExtractOp::create(rewriter, loc, value);
     }
     auto splat_type =
-        mlir::RankedTensorType::get(tensor_type.getShape(), scalar.getType());
+        mlir::RankedTensorType::get(tensor_shape, scalar.getType());
     mlir::Value splatted =
         ttir::SplatOp::create(rewriter, loc, splat_type, scalar);
     mapping.map(value, splatted);
@@ -1390,7 +1423,7 @@ mlir::Value InlineCombinerOnTensors(mlir::PatternRewriter& rewriter,
       continue;
     }
     if (std::optional<mlir::DenseElementsAttr> splat_attr =
-            TryGetSplatConstantAttr(op, tensor_type.getShape())) {
+            TryGetSplatConstantAttr(op, tensor_shape)) {
       mapping.map(
           op.getResult(0),
           arith::ConstantOp::create(rewriter, loc, *splat_attr).getResult());
@@ -1402,12 +1435,16 @@ mlir::Value InlineCombinerOnTensors(mlir::PatternRewriter& rewriter,
     mlir::Operation* cloned = rewriter.clone(op, mapping);
     for (mlir::Value res : cloned->getResults()) {
       mlir::Type res_elem = mlir::getElementTypeOrSelf(res.getType());
-      res.setType(
-          mlir::RankedTensorType::get(tensor_type.getShape(), res_elem));
+      res.setType(mlir::RankedTensorType::get(tensor_shape, res_elem));
     }
   }
   auto yield_op = mlir::cast<xtile::YieldOp>(combiner_block.getTerminator());
-  return get_or_splat(yield_op.getResults().front());
+  SmallVector<mlir::Value> results;
+  results.reserve(num_operands);
+  for (mlir::Value res : yield_op.getResults()) {
+    results.push_back(get_or_splat(res));
+  }
+  return results;
 }
 
 // Lowers `xtile.scatter` via pointer-tensor arithmetic:
@@ -1422,18 +1459,30 @@ class XTileScatterToTriton : public mlir::OpRewritePattern<xtile::ScatterOp> {
   mlir::LogicalResult matchAndRewrite(
       xtile::ScatterOp op, mlir::PatternRewriter& rewriter) const override {
     mlir::Location loc = op.getLoc();
-    mlir::MemRefType dest_type = op.getDestination().getType();
-    absl::StatusOr<SmallVector<int64_t>> minor_to_major =
-        xtile::GetPermutationMinorToMajor(dest_type);
-    if (!minor_to_major.ok()) {
-      return rewriter.notifyMatchFailure(op,
-                                         minor_to_major.status().ToString());
+    mlir::ValueRange sources = op.getSources();
+    mlir::ValueRange destinations = op.getDestinations();
+    const size_t num_operands = sources.size();
+    if (num_operands > 1 && !op.getUnique()) {
+      return rewriter.notifyMatchFailure(
+          op, "variadic xtile.scatter requires unique indices");
+    }
+    SmallVector<SmallVector<int64_t>> minor_to_majors;
+    minor_to_majors.reserve(num_operands);
+    for (mlir::Value dest : destinations) {
+      absl::StatusOr<SmallVector<int64_t>> minor_to_major =
+          xtile::GetPermutationMinorToMajor(
+              mlir::cast<mlir::MemRefType>(dest.getType()));
+      if (!minor_to_major.ok()) {
+        return rewriter.notifyMatchFailure(op,
+                                           minor_to_major.status().ToString());
+      }
+      minor_to_majors.push_back(std::move(*minor_to_major));
     }
     std::optional<ttir::RMWOp> rmw_op;
     if (!op.getCombiner().empty()) {
       mlir::Block& combiner_block = op.getCombiner().front();
       if (op.getUnique()) {
-        if (!CanInlineCombinerOnTensors(combiner_block)) {
+        if (!CanInlineCombinerOnTensors(combiner_block, num_operands)) {
           return rewriter.notifyMatchFailure(
               op, "unsupported combiner for unique xtile.scatter");
         }
@@ -1445,41 +1494,76 @@ class XTileScatterToTriton : public mlir::OpRewritePattern<xtile::ScatterOp> {
         }
       }
     }
-    mlir::RankedTensorType val_type = op.getSource().getType();
-    std::optional<ScatterPointersAndMask> ptrs_and_mask =
-        BuildScatterPointersAndMask(rewriter, op, *minor_to_major);
-    if (!ptrs_and_mask.has_value()) {
-      rewriter.eraseOp(op);
-      return mlir::success();
+
+    llvm::ArrayRef<int64_t> result_shape =
+        mlir::cast<mlir::RankedTensorType>(sources.front().getType())
+            .getShape();
+    SmallVector<std::pair<llvm::ArrayRef<int64_t>, ScatterOffsetsAndMask>>
+        cached_offsets;
+    SmallVector<mlir::Value> ptrs;
+    ptrs.reserve(num_operands);
+    for (size_t i = 0; i < num_operands; ++i) {
+      const ScatterOffsetsAndMask* addr = nullptr;
+      for (const auto& [layout, offsets] : cached_offsets) {
+        if (layout == llvm::ArrayRef<int64_t>(minor_to_majors[i])) {
+          addr = &offsets;
+          break;
+        }
+      }
+      if (addr == nullptr) {
+        std::optional<ScatterOffsetsAndMask> computed =
+            ComputeScatterOffsetsAndMask(rewriter, op, minor_to_majors[i]);
+        if (!computed.has_value()) {
+          rewriter.eraseOp(op);
+          return mlir::success();
+        }
+        cached_offsets.emplace_back(minor_to_majors[i], *computed);
+        addr = &cached_offsets.back().second;
+      }
+      ptrs.push_back(BuildScatterPointers(rewriter, loc, destinations[i],
+                                          result_shape, *addr));
     }
-    auto [ptrs, combined_mask] = *ptrs_and_mask;
+    // Validity masks depend only on destination shape and offsets, not layout.
+    mlir::Value combined_mask = cached_offsets.front().second.mask;
 
     if (op.getCombiner().empty()) {
       if (op.getUnique()) {
-        ttir::StoreOp::create(rewriter, loc, ptrs, op.getSource(),
-                              combined_mask);
+        for (size_t i = 0; i < num_operands; ++i) {
+          ttir::StoreOp::create(rewriter, loc, ptrs[i], sources[i],
+                                combined_mask);
+        }
       } else {
-        ttir::AtomicStoreOp::create(rewriter, loc, ptrs, op.getSource(),
-                                    combined_mask, ttir::MemSemantic::RELAXED,
-                                    ttir::MemSyncScope::GPU);
+        ttir::AtomicStoreOp::create(
+            rewriter, loc, ptrs.front(), sources.front(), combined_mask,
+            ttir::MemSemantic::RELAXED, ttir::MemSyncScope::GPU);
       }
     } else if (op.getUnique()) {
-      mlir::Block& combiner_block = op.getCombiner().front();
-      mlir::Value zero_other =
-          combined_mask ? arith::ConstantOp::create(
-                              rewriter, loc, rewriter.getZeroAttr(val_type))
-                              .getResult()
-                        : mlir::Value();
-      mlir::Value loaded = ttir::LoadOp::create(
-          rewriter, loc, val_type, ptrs, combined_mask, zero_other,
-          /*cachePolicy=*/nullptr, /*isVolatile=*/false);
-      mlir::Value combined = InlineCombinerOnTensors(
-          rewriter, loc, combiner_block, loaded, op.getSource());
-      ttir::StoreOp::create(rewriter, loc, ptrs, combined, combined_mask);
+      SmallVector<mlir::Value> loaded;
+      loaded.reserve(num_operands);
+      for (size_t i = 0; i < num_operands; ++i) {
+        auto val_type =
+            mlir::cast<mlir::RankedTensorType>(sources[i].getType());
+        mlir::Value zero_other =
+            combined_mask ? arith::ConstantOp::create(
+                                rewriter, loc, rewriter.getZeroAttr(val_type))
+                                .getResult()
+                          : mlir::Value();
+        loaded.push_back(ttir::LoadOp::create(
+            rewriter, loc, val_type, ptrs[i], combined_mask, zero_other,
+            /*cachePolicy=*/nullptr, /*isVolatile=*/false));
+      }
+      SmallVector<mlir::Value> combined = InlineCombinerOnTensors(
+          rewriter, loc, op.getCombiner().front(), loaded, sources);
+      for (size_t i = 0; i < num_operands; ++i) {
+        ttir::StoreOp::create(rewriter, loc, ptrs[i], combined[i],
+                              combined_mask);
+      }
     } else {
+      auto val_type =
+          mlir::cast<mlir::RankedTensorType>(sources.front().getType());
       ttir::AtomicRMWOp::create(
-          rewriter, loc, val_type, *rmw_op, ptrs, op.getSource(), combined_mask,
-          ttir::MemSemantic::RELAXED, ttir::MemSyncScope::GPU);
+          rewriter, loc, val_type, *rmw_op, ptrs.front(), sources.front(),
+          combined_mask, ttir::MemSemantic::RELAXED, ttir::MemSyncScope::GPU);
     }
     rewriter.eraseOp(op);
     return mlir::success();

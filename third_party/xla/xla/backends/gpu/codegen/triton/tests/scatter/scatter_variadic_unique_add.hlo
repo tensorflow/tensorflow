@@ -1,0 +1,62 @@
+// RUN: fusion_to_triton --xla_experimental_tiling_options=scatter %s | FileCheck %s
+// RUN: triton_test_correctness --xla_experimental_tiling_options=scatter %s
+
+add_pair {
+  a0 = f32[] parameter(0)
+  a1 = s32[] parameter(1)
+  b0 = f32[] parameter(2)
+  b1 = s32[] parameter(3)
+  sum0 = f32[] add(a0, b0)
+  sum1 = s32[] add(a1, b1)
+  ROOT pair = (f32[], s32[]) tuple(sum0, sum1)
+}
+
+fusion {
+  op0 = f32[200,64]{1,0} parameter(0)
+  op1 = s32[200,64]{1,0} parameter(1)
+  indices = s32[16,1]{1,0} parameter(2)
+  upd0 = f32[16,1,64]{2,1,0} parameter(3)
+  upd1 = s32[16,1,64]{2,1,0} parameter(4)
+  ROOT s = (f32[200,64]{1,0}, s32[200,64]{1,0}) scatter(
+      op0, op1, indices, upd0, upd1),
+    update_window_dims={1,2}, inserted_window_dims={},
+    scatter_dims_to_operand_dims={0}, index_vector_dim=1,
+    unique_indices=true, to_apply=add_pair
+}
+// CHECK: xtile.entry_func @triton_fn(
+// CHECK-SAME: %[[OP0:[^:]+]]: memref<200x64xf32>,
+// CHECK-SAME: %[[OP1:[^:]+]]: memref<200x64xi32>,
+// CHECK-SAME: %[[IDX:[^:]+]]: memref<16x1xi32>,
+// CHECK-SAME: %[[UPD0:[^:]+]]: memref<16x1x64xf32>,
+// CHECK-SAME: %[[UPD1:[^:]+]]: memref<16x1x64xi32>,
+// CHECK-SAME: %[[OUT0:[^:]+]]: memref<200x64xf32>,
+// CHECK-SAME: %[[OUT1:[^:]+]]: memref<200x64xi32>
+// CHECK: scf.for
+// CHECK: xtile.scatter %{{[^,]+}}, %{{[^ ]+}} into %[[OUT0]], %[[OUT1]]
+// CHECK-SAME: <unique = true> : tensor<4x1x32xf32>, tensor<4x1x32xi32>
+// CHECK-SAME: -> memref<200x64xf32>, memref<200x64xi32> {
+// CHECK: arith.addf
+// CHECK: arith.addi
+// CHECK: xtile.yield %{{[^,]+}}, %{{[^ ]+}} : tensor<f32>, tensor<i32>
+
+ENTRY main {
+  op0 = f32[200,64]{1,0} parameter(0)
+  op1 = s32[200,64]{1,0} parameter(1)
+  // Distinct indices matching unique_indices=true, plus OOB values (-3, 200).
+  indices = s32[16,1]{1,0} constant({
+    {0},{13},{27},{42},{55},{68},{81},{94},
+    {107},{120},{133},{146},{159},{172},{200},{-3}})
+  upd0 = f32[16,1,64]{2,1,0} parameter(2)
+  upd1 = s32[16,1,64]{2,1,0} parameter(3)
+  ROOT triton_fusion = (f32[200,64]{1,0}, s32[200,64]{1,0}) fusion(
+      op0, op1, indices, upd0, upd1),
+    kind=kCustom, calls=fusion, backend_config={
+      "fusion_backend_config":{
+        "kind":"__triton",
+        "block_level_fusion_config":{
+          "output_tiles":[{"sizes":["1","32"]}],
+          "sequential_tile_sizes":["4"],
+          "num_warps":"4",
+          "num_ctas":"1",
+          "num_stages":"1"}}}
+}

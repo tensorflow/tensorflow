@@ -68,8 +68,8 @@ struct ScatterOpConversionPattern final
           op, "unsupported type conversion for xtile.scatter with combiner");
     }
     rewriter.replaceOpWithNewOp<::xla::xtile::ScatterOp>(
-        op, adaptor.getSource(), adaptor.getDestination(), adaptor.getOffsets(),
-        adaptor.getMask(), op.getUniqueAttr());
+        op, adaptor.getSources(), adaptor.getDestinations(),
+        adaptor.getOffsets(), adaptor.getMask(), op.getUniqueAttr());
     return success();
   }
 };

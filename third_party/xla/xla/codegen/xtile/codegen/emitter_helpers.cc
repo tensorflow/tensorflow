@@ -709,8 +709,11 @@ bool HasUnlegalizedI1Storage(mlir::Operation* op) {
            gather.getType().getElementType().isInteger(1);
   }
   if (auto scatter = mlir::dyn_cast<ScatterOp>(op)) {
-    return IsI1MemRef(scatter.getDestination().getType()) ||
-           scatter.getSource().getType().getElementType().isInteger(1);
+    return llvm::any_of(scatter.getDestinations(),
+                        [](Value d) { return IsI1MemRef(d.getType()); }) ||
+           llvm::any_of(scatter.getSources(), [](Value s) {
+             return mlir::getElementTypeOrSelf(s.getType()).isInteger(1);
+           });
   }
   return false;
 }

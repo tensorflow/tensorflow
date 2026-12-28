@@ -215,28 +215,54 @@ mlir::LogicalResult RewriteInsertTileOp(InsertTileOp op,
   return mlir::success();
 }
 
+bool IsI1Tensor(mlir::Value value) {
+  return mlir::cast<mlir::RankedTensorType>(value.getType())
+      .getElementType()
+      .isInteger(1);
+}
+
 mlir::LogicalResult RewriteScatterOp(ScatterOp op,
                                      mlir::PatternRewriter& rewriter) {
-  mlir::RankedTensorType source_type = op.getSource().getType();
-  if (!source_type.getElementType().isInteger(1)) {
+  if (!llvm::any_of(op.getSources(), IsI1Tensor)) {
     return rewriter.notifyMatchFailure(op, "not an i1 scatter");
   }
-  auto cast_op =
-      op.getDestination().getDefiningOp<mlir::UnrealizedConversionCastOp>();
-  if (!cast_op || cast_op.getInputs().size() != 1) {
-    return rewriter.notifyMatchFailure(
-        op, "destination is not an i8 -> i1 memref cast");
-  }
-
   if (!op.getCombiner().empty()) {
     return rewriter.notifyMatchFailure(
         op, "i1 scatter with combiner is not supported");
   }
+  llvm::SmallVector<mlir::UnrealizedConversionCastOp> casts(
+      op.getDestinations().size());
+  for (auto [i, src, dst] :
+       llvm::enumerate(op.getSources(), op.getDestinations())) {
+    if (!IsI1Tensor(src)) {
+      continue;
+    }
+    auto cast_op = dst.getDefiningOp<mlir::UnrealizedConversionCastOp>();
+    if (!cast_op || cast_op.getInputs().size() != 1) {
+      return rewriter.notifyMatchFailure(
+          op, "destination is not an i8 -> i1 memref cast");
+    }
+    casts[i] = cast_op;
+  }
   mlir::Location loc = op.getLoc();
-  mlir::Value i8_dest = cast_op.getInputs().front();
-  mlir::Value ext_i8 = PackToMemoryStorage(rewriter, loc, op.getSource());
-  rewriter.replaceOpWithNewOp<ScatterOp>(op, ext_i8, i8_dest, op.getOffsets(),
-                                         op.getMask(), op.getUniqueAttr());
+  llvm::SmallVector<mlir::Value> new_sources;
+  llvm::SmallVector<mlir::Value> new_destinations;
+  new_sources.reserve(op.getSources().size());
+  new_destinations.reserve(op.getDestinations().size());
+  for (auto [i, src, dst] :
+       llvm::enumerate(op.getSources(), op.getDestinations())) {
+    if (!casts[i]) {
+      new_sources.push_back(src);
+      new_destinations.push_back(dst);
+      continue;
+    }
+    new_sources.push_back(
+        PackToMemoryStorage(rewriter, loc, mlir::cast<TensorValue>(src)));
+    new_destinations.push_back(casts[i].getInputs().front());
+  }
+  rewriter.replaceOpWithNewOp<ScatterOp>(op, new_sources, new_destinations,
+                                         op.getOffsets(), op.getMask(),
+                                         op.getUniqueAttr());
   return mlir::success();
 }
 

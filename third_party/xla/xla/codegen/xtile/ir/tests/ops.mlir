@@ -1495,7 +1495,7 @@ func.func @scatter_unique_scalar_combiner(
 func.func @scatter_bad_combiner_args(
     %val: tensor<4x1x32xf32>, %dst: memref<200x64xf32>,
     %idx: tensor<4xi32>, %off: index) {
-  // expected-error@+1 {{combiner arguments must both have type 'f32' or 'tensor<f32>', got 'i32' and 'i32'}}
+  // expected-error@+1 {{combiner operand #0 arguments must both have type 'f32' or 'tensor<f32>', got 'i32' and 'i32'}}
   xtile.scatter %val into %dst[%idx, %off : tensor<4xi32>, index]
     : tensor<4x1x32xf32> -> memref<200x64xf32> {
   ^bb0(%cur: i32, %upd: i32):
@@ -1610,4 +1610,87 @@ func.func @concatenate_with_block_arg(
     xtile.yield %tile : tensor<8xf32>
   }
   return %0 : tensor<8xf32>
+}
+
+// -----
+
+func.func @scatter_variadic_valid(
+    %v0: tensor<4x1x32xf32>, %v1: tensor<4x1x32xi32>,
+    %d0: memref<200x64xf32>, %d1: memref<200x64xi32>,
+    %idx: tensor<4xi32>, %off: index) {
+  xtile.scatter %v0, %v1 into %d0, %d1[%idx, %off : tensor<4xi32>, index]
+    <unique = true> : tensor<4x1x32xf32>, tensor<4x1x32xi32>
+    -> memref<200x64xf32>, memref<200x64xi32>
+  xtile.scatter %v0, %v1 into %d0, %d1[%idx, %off : tensor<4xi32>, index]
+    <unique = true> : tensor<4x1x32xf32>, tensor<4x1x32xi32>
+    -> memref<200x64xf32>, memref<200x64xi32> {
+  ^bb0(%c0: f32, %c1: i32, %u0: f32, %u1: i32):
+    %gt = arith.cmpf ogt, %u0, %c0 : f32
+    %r0 = arith.select %gt, %u0, %c0 : f32
+    %r1 = arith.select %gt, %u1, %c1 : i32
+    xtile.yield %r0, %r1 : f32, i32
+  }
+  return
+}
+
+// -----
+
+func.func @scatter_variadic_empty(%idx: tensor<4xi32>) {
+  // expected-error@+1 {{requires at least one source and destination}}
+  "xtile.scatter"(%idx) <{operandSegmentSizes = array<i32: 0, 0, 1, 0>}> ({})
+    : (tensor<4xi32>) -> ()
+  return
+}
+
+// -----
+
+func.func @scatter_variadic_count_mismatch(
+    %v0: tensor<4x1x32xf32>, %v1: tensor<4x1x32xi32>,
+    %d0: memref<200x64xf32>, %idx: tensor<4xi32>, %off: index) {
+  // expected-error@+1 {{number of sources (2) must match number of destinations (1)}}
+  xtile.scatter %v0, %v1 into %d0[%idx, %off : tensor<4xi32>, index]
+    : tensor<4x1x32xf32>, tensor<4x1x32xi32> -> memref<200x64xf32>
+  return
+}
+
+// -----
+
+func.func @scatter_variadic_source_shape_mismatch(
+    %v0: tensor<4x1x32xf32>, %v1: tensor<4x1x16xi32>,
+    %d0: memref<200x64xf32>, %d1: memref<200x64xi32>,
+    %idx: tensor<4xi32>, %off: index) {
+  // expected-error@+1 {{source #1 shape ('tensor<4x1x16xi32>') must match source #0 shape ('tensor<4x1x32xf32>')}}
+  xtile.scatter %v0, %v1 into %d0, %d1[%idx, %off : tensor<4xi32>, index]
+    : tensor<4x1x32xf32>, tensor<4x1x16xi32>
+    -> memref<200x64xf32>, memref<200x64xi32>
+  return
+}
+
+// -----
+
+func.func @scatter_variadic_dest_shape_mismatch(
+    %v0: tensor<4x1x32xf32>, %v1: tensor<4x1x32xi32>,
+    %d0: memref<200x64xf32>, %d1: memref<100x64xi32>,
+    %idx: tensor<4xi32>, %off: index) {
+  // expected-error@+1 {{destination #1 shape ('memref<100x64xi32>') must match destination #0 shape ('memref<200x64xf32>')}}
+  xtile.scatter %v0, %v1 into %d0, %d1[%idx, %off : tensor<4xi32>, index]
+    : tensor<4x1x32xf32>, tensor<4x1x32xi32>
+    -> memref<200x64xf32>, memref<100x64xi32>
+  return
+}
+
+// -----
+
+func.func @scatter_variadic_bad_combiner_yield_type(
+    %v0: tensor<4x1x32xf32>, %v1: tensor<4x1x32xi32>,
+    %d0: memref<200x64xf32>, %d1: memref<200x64xi32>,
+    %idx: tensor<4xi32>, %off: index) {
+  // expected-error@+1 {{combiner region xtile.yield result #1 must have type 'i32', got 'f32'}}
+  xtile.scatter %v0, %v1 into %d0, %d1[%idx, %off : tensor<4xi32>, index]
+    <unique = true> : tensor<4x1x32xf32>, tensor<4x1x32xi32>
+    -> memref<200x64xf32>, memref<200x64xi32> {
+  ^bb0(%c0: f32, %c1: i32, %u0: f32, %u1: i32):
+    xtile.yield %c0, %u0 : f32, f32
+  }
+  return
 }

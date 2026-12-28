@@ -669,22 +669,25 @@ def InsertTileOp : XTile_Op<"insert",
 }
 
 def ScatterOp : XTile_Op<"scatter", [AttrSizedOperandSegments]> {
-  let summary = "Write a 1D batch of tiles into a memref.";
+  let summary = "Write 1D batches of tiles into one or more memrefs.";
   let description = [{
-    Writes `B` slices from `source` (static shape `[B, T_0, ..., T_last]`, rank
-    `R + 1`) into `destination` (rank `R`, static shape `[D_0, ..., D_last]`).
+    For each `k` in `[0, N)` (`N >= 1`), writes `B` slices from `sources[k]`
+    (static shape `[B, T_0, ..., T_last]`, rank `R + 1`) into `destinations[k]`
+    (rank `R`, static shape `[D_0, ..., D_last]`). All `sources` share the same
+    shape, all `destinations` share the same shape (layouts may differ), and
+    `sources[k]` and `destinations[k]` must have the same element type.
 
-    `offsets` has one entry per dimension `d` of `destination`: either a scalar
-    `index` (shared across all `B` slices) or a 1D signless integer tensor of
-    shape `[B]` (one offset per slice). Slice `b` writes element
-    `source[b, i_0, ..., i_last]` to
-    `destination[..., offsets[d][b] + i_d, ...]` (unit stride along every
+    `offsets` has one entry per dimension `d` of the destinations: either a
+    scalar `index` (shared across all `B` slices) or a 1D signless integer
+    tensor of shape `[B]` (one offset per slice). Slice `b` writes element
+    `sources[k][b, i_0, ..., i_last]` to
+    `destinations[k][..., offsets[d][b] + i_d, ...]` (unit stride along every
     dimension).
 
     If `mask` (shape `[B]`, element type `i1`) is present, slices where
     `mask[b]` is false are skipped. Lowerings must never write memory outside
-    `destination`; elements whose coordinate in any dimension `d` falls outside
-    `[0, D_d)` are masked.
+    the destinations; elements whose coordinate in any dimension `d` falls
+    outside `[0, D_d)` are masked.
 
     If `unique` is true, all destination coordinates written by the operation
     (across both batch positions and program instances) are guaranteed to be
@@ -692,8 +695,9 @@ def ScatterOp : XTile_Op<"scatter", [AttrSizedOperandSegments]> {
     Otherwise, writes and read-modify-write updates must be atomic.
 
     If the optional `combiner` region is present, it specifies an elementwise
-    reduction `(%current, %update) -> %combined` (terminated by `xtile.yield`)
-    applied to each destination element instead of overwriting it.
+    reduction `(%cur_0, ..., %cur_{N-1}, %upd_0, ..., %upd_{N-1}) ->
+    (%res_0, ..., %res_{N-1})` (terminated by `xtile.yield`) applied to each
+    destination element instead of overwriting it.
 
     Examples:
 
@@ -713,12 +717,12 @@ def ScatterOp : XTile_Op<"scatter", [AttrSizedOperandSegments]> {
   }];
 
   let arguments = (ins
-    // Source tensor of shape `[B, T0, ..., T_last]` to write.
-    AnyRankedTensor:$source,
-    // Destination buffer of rank `R` to write slices into.
-    AnyMemRef:$destination,
-    // One offset per dimension of `destination`: either a scalar `index` or a
-    // 1D signless integer tensor of shape `[B]`.
+    // Source tensors of shared shape `[B, T0, ..., T_last]` to write.
+    Variadic<AnyRankedTensor>:$sources,
+    // Destination buffers of shared rank `R` and shape to write slices into.
+    Variadic<AnyMemRef>:$destinations,
+    // One offset per dimension of the destinations: either a scalar `index` or
+    // a 1D signless integer tensor of shape `[B]`.
     Variadic<AnyTypeOf<[Index, AnyRankedTensor]>>:$offsets,
     // Optional 1D `i1` mask of shape `[B]`; false lanes are skipped.
     Optional<AnyRankedTensor>:$mask,
@@ -732,18 +736,21 @@ def ScatterOp : XTile_Op<"scatter", [AttrSizedOperandSegments]> {
   let regions = (region MaxSizedRegion<1>:$combiner);
 
   let assemblyFormat = [{
-    $source `into` $destination `[` $offsets `:` type($offsets) `]`
+    $sources `into` $destinations `[` $offsets `:` type($offsets) `]`
     (`mask` $mask^ `:` type($mask))?
-    prop-dict attr-dict `:` type($source) `->` type($destination)
+    prop-dict attr-dict `:` type($sources) `->` type($destinations)
     ($combiner^)?
   }];
 
   let extraClassDeclaration = [{
     int64_t getBatchSize() {
-      return getSource().getType().getDimSize(0);
+      return mlir::cast<mlir::RankedTensorType>(getSources().front().getType())
+          .getDimSize(0);
     }
     llvm::ArrayRef<int64_t> getTileShape() {
-      return getSource().getType().getShape().drop_front();
+      return mlir::cast<mlir::RankedTensorType>(getSources().front().getType())
+          .getShape()
+          .drop_front();
     }
   }];
 
