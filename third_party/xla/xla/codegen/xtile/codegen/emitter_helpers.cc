@@ -23,6 +23,7 @@ limitations under the License.
 
 #include "absl/algorithm/container.h"
 #include "absl/container/flat_hash_map.h"
+#include "absl/functional/function_ref.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
@@ -1382,48 +1383,51 @@ bool CombinerResultsUseAccumulatorAndInput(const HloComputation& combiner) {
              : uses_both(root);
 }
 
-absl::Status EmitReduceComputation(mlir::ImplicitLocOpBuilder& b,
-                                   const HloComputation* reduction_computation,
-                                   mlir::Operation* reduction) {
-  mlir::Location loc = b.getLoc();
+absl::Status EmitScalarComputationRegion(
+    mlir::ImplicitLocOpBuilder& b, const HloComputation* computation,
+    mlir::Operation* op,
+    absl::FunctionRef<void(mlir::ImplicitLocOpBuilder&, mlir::ValueRange)>
+        emit_terminator) {
   SmallVector<Type> argument_types;
+  argument_types.reserve(computation->num_parameters());
   for (const HloInstruction* parameter :
-       reduction_computation->parameter_instructions()) {
+       computation->parameter_instructions()) {
     ABSL_ASSIGN_OR_RETURN(
         Type element_type,
         PrimitiveTypeToMlirType(b, parameter->shape().element_type()));
     argument_types.push_back(mlir::RankedTensorType::get({}, element_type));
   }
-  mlir::Block* reducer =
-      b.createBlock(&reduction->getRegion(0), {}, argument_types,
-                    SmallVector<mlir::Location>(argument_types.size(), loc));
-  b.setInsertionPointToStart(reducer);
+  mlir::OpBuilder::InsertionGuard guard(b);
+  mlir::Block* body = b.createBlock(
+      &op->getRegion(0), {}, argument_types,
+      SmallVector<mlir::Location>(argument_types.size(), b.getLoc()));
+  b.setInsertionPointToStart(body);
 
   std::vector<const HloInstruction*> to_emit;
   absl::flat_hash_map<const HloInstruction*, TensorValue> region_values;
-  for (const HloInstruction* instr :
-       reduction_computation->MakeInstructionPostOrder()) {
+  for (const HloInstruction* instr : computation->MakeInstructionPostOrder()) {
     if (instr->opcode() == HloOpcode::kParameter) {
-      auto argument = mlir::cast<mlir::TypedValue<mlir::RankedTensorType>>(
-          reducer->getArgument(instr->parameter_number()));
-
-      if (!argument) {
-        return Internal("Expected reducer argument to be a tensor.");
-      }
-
+      auto argument =
+          mlir::cast<TensorValue>(body->getArgument(instr->parameter_number()));
       TF_RET_CHECK(region_values.insert({instr, argument}).second);
     } else {
       to_emit.push_back(instr);
     }
   }
-
   TF_RET_CHECK(!to_emit.empty());
-
   ABSL_RETURN_IF_ERROR(EmitScope(b, to_emit, region_values).status());
-  mlir::stablehlo::ReturnOp::create(
-      b, GetComputationResults(*reduction_computation, region_values));
-  b.setInsertionPointAfter(reduction);
+  emit_terminator(b, GetComputationResults(*computation, region_values));
   return absl::OkStatus();
+}
+
+absl::Status EmitReduceComputation(mlir::ImplicitLocOpBuilder& b,
+                                   const HloComputation* reduction_computation,
+                                   mlir::Operation* reduction) {
+  return EmitScalarComputationRegion(
+      b, reduction_computation, reduction,
+      [](mlir::ImplicitLocOpBuilder& builder, mlir::ValueRange results) {
+        mlir::stablehlo::ReturnOp::create(builder, results);
+      });
 }
 
 mlir::Value EmitterContext::GetBuffer(BufferKind kind, int64_t index) const {

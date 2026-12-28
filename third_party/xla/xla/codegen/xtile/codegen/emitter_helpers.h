@@ -23,6 +23,7 @@ limitations under the License.
 
 #include "absl/base/attributes.h"
 #include "absl/container/flat_hash_map.h"
+#include "absl/functional/function_ref.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
@@ -677,6 +678,14 @@ TensorValue EmitTiledTranspose(mlir::ImplicitLocOpBuilder& b,
                                llvm::ArrayRef<int64_t> tile_sizes,
                                llvm::SmallVector<int64_t> dimensions,
                                TensorValue input);
+
+// Emits a scalar computation as region 0 of `op`, taking one 0-d tensor
+// argument per parameter and invoking `emit_terminator` with the root values.
+absl::Status EmitScalarComputationRegion(
+    mlir::ImplicitLocOpBuilder& b, const HloComputation* computation,
+    mlir::Operation* op,
+    absl::FunctionRef<void(mlir::ImplicitLocOpBuilder&, mlir::ValueRange)>
+        emit_terminator);
 
 // Emits a reduction computation as the region of `reduction`. The region takes
 // one scalar argument per parameter of the computation, and returns one value

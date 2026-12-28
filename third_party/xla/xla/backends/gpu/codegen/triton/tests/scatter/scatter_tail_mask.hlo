@@ -1,0 +1,47 @@
+// RUN: fusion_to_triton --xla_experimental_tiling_options=scatter %s | FileCheck %s
+// RUN: triton_test_correctness --xla_experimental_tiling_options=scatter %s
+
+overwrite_fn {
+  lhs = f32[] parameter(0)
+  ROOT rhs = f32[] parameter(1)
+}
+
+fusion {
+  operand = f32[200,64]{1,0} parameter(0)
+  indices = s32[10,1]{1,0} parameter(1)
+  updates = f32[10,1,64]{2,1,0} parameter(2)
+  ROOT s = f32[200,64]{1,0} scatter(operand, indices, updates),
+    update_window_dims={1,2}, inserted_window_dims={},
+    scatter_dims_to_operand_dims={0}, index_vector_dim=1,
+    to_apply=overwrite_fn
+}
+// CHECK: xtile.entry_func @triton_fn(%[[OP:[^:]+]]: memref<200x64xf32>, %[[IDX:[^:]+]]: memref<10x1xi32>, %[[UPD:[^:]+]]: memref<10x1x64xf32>, %[[OUT:[^:]+]]: memref<200x64xf32>
+// CHECK-DAG: %[[C0:.*]] = arith.constant 0 : index
+// CHECK-DAG: %[[C3:.*]] = arith.constant 3 : index
+// CHECK-DAG: %[[C2:.*]] = arith.constant 2 : index
+// CHECK-DAG: %[[C1:.*]] = arith.constant 1 : index
+// CHECK: scf.for %[[IV:.*]] = %[[C0]] to %[[C3]] step %[[C1]]
+// CHECK-NOT: scf.if
+// CHECK: %[[IS_TAIL:.*]] = arith.cmpi sge, %[[IV]], %[[C2]] : index
+// CHECK: %[[VALID:.*]] = arith.select %[[IS_TAIL]], {{.*}} : i32
+// CHECK: %[[MASK:.*]] = arith.cmpi ult, {{.*}} : tensor<4xi32>
+// CHECK: xtile.scatter {{.*}} into %[[OUT]]{{.*}} mask %[[MASK]] : tensor<4xi1> : tensor<4x1x32xf32> -> memref<200x64xf32>
+
+ENTRY main {
+  operand = f32[200,64]{1,0} parameter(0)
+  // Distinct indices excluding 0 so unmasked zero-padded tail lanes would
+  // overwrite row 0 and fail correctness.
+  indices = s32[10,1]{1,0} constant({
+    {5},{17},{31},{44},{63},{79},{98},{112},{155},{199}})
+  updates = f32[10,1,64]{2,1,0} parameter(1)
+  ROOT triton_fusion = f32[200,64]{1,0} fusion(operand, indices, updates),
+    kind=kCustom, calls=fusion, backend_config={
+      "fusion_backend_config":{
+        "kind":"__triton",
+        "block_level_fusion_config":{
+          "output_tiles":[{"sizes":["1","32"]}],
+          "sequential_tile_sizes":["4"],
+          "num_warps":"4",
+          "num_ctas":"1",
+          "num_stages":"1"}}}
+}

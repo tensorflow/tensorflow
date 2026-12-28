@@ -178,6 +178,8 @@ message DebugOptions {
     EXPERIMENTAL_TILING_OPTION_GATHER = 4;
     // Enables reduce-window support in Triton/XTile codegen.
     EXPERIMENTAL_TILING_OPTION_REDUCE_WINDOW = 5;
+    // Enables scatter support in Triton/XTile codegen.
+    EXPERIMENTAL_TILING_OPTION_SCATTER = 6;
   }
 
   //--------------------------------------------------------------------------//

@@ -2434,5 +2434,39 @@ ENTRY f {
               StatusIs(absl::StatusCode::kUnimplemented, HasSubstr("scatter")));
 }
 
+TEST_F(GetTileTilingSpaceConcreteSizesTest, ScatterWithBackendConfig) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+add {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT sum = f32[] add(lhs, rhs)
+}
+
+f {
+  operand = f32[200,64] parameter(0)
+  indices = s32[16,1] parameter(1)
+  updates = f32[16,1,64] parameter(2)
+  ROOT s = f32[200,64] scatter(operand, indices, updates),
+    update_window_dims={1,2}, inserted_window_dims={},
+    scatter_dims_to_operand_dims={0}, index_vector_dim=1, to_apply=add,
+    backend_config={sizes:[4]}
+}
+
+ENTRY entry {
+  operand = f32[200,64] parameter(0)
+  indices = s32[16,1] parameter(1)
+  updates = f32[16,1,64] parameter(2)
+  ROOT fusion = f32[200,64] fusion(operand, indices, updates),
+    kind=kCustom, calls=f,
+    backend_config={fusion_backend_config:{block_level_fusion_config:{
+      output_tiles:[{sizes:[1, 32]}]
+    }}}
+}
+)hlo"));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  EXPECT_THAT(ComputeConcreteTileSizesOfFusion(root),
+              IsOkAndHolds(ElementsAre(4, 1, 32)));
+}
 }  // namespace
 }  // namespace xla::xtile

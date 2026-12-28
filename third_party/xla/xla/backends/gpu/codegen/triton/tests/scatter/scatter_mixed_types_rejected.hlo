@@ -1,0 +1,33 @@
+// RUN: fusion_to_triton --xla_experimental_tiling_options=scatter %s 2>&1 | FileCheck %s --check-prefixes=CHECK-ERROR
+
+add_fn {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT sum = f32[] add(lhs, rhs)
+}
+
+fusion {
+  operand = f32[200,64]{1,0} parameter(0)
+  indices = s32[16,1]{1,0} parameter(1)
+  updates = bf16[16,1,64]{2,1,0} parameter(2)
+  ROOT s = f32[200,64]{1,0} scatter(operand, indices, updates),
+    update_window_dims={1,2}, inserted_window_dims={},
+    scatter_dims_to_operand_dims={0}, index_vector_dim=1, to_apply=add_fn
+}
+// CHECK-ERROR: UNIMPLEMENTED: Mixed operand, update, and combiner element types are not supported for scatter
+
+ENTRY main {
+  operand = f32[200,64]{1,0} parameter(0)
+  indices = s32[16,1]{1,0} parameter(1)
+  updates = bf16[16,1,64]{2,1,0} parameter(2)
+  ROOT triton_fusion = f32[200,64]{1,0} fusion(operand, indices, updates),
+    kind=kCustom, calls=fusion, backend_config={
+      "fusion_backend_config":{
+        "kind":"__triton",
+        "block_level_fusion_config":{
+          "output_tiles":[{"sizes":["1","32"]}],
+          "sequential_tile_sizes":["4"],
+          "num_warps":"4",
+          "num_ctas":"1",
+          "num_stages":"1"}}}
+}

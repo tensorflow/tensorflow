@@ -963,6 +963,10 @@ TEST(DebugOptions, ExperimentalTilingOptionsFlagWiring) {
       opts.xla_experimental_tiling_options(),
       ElementsAre(DebugOptions::EXPERIMENTAL_TILING_OPTION_REDUCE_WINDOW));
 
+  EXPECT_TRUE(ParseExperimentalTilingOptionsFlag("scatter", opts));
+  EXPECT_THAT(opts.xla_experimental_tiling_options(),
+              ElementsAre(DebugOptions::EXPERIMENTAL_TILING_OPTION_SCATTER));
+
   EXPECT_TRUE(ParseExperimentalTilingOptionsFlag("", opts));
   EXPECT_THAT(opts.xla_experimental_tiling_options(), IsEmpty());
 }

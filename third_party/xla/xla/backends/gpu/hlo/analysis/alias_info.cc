@@ -384,11 +384,13 @@ GpuAliasInfo::GetNonDefaultInPlaceInputOutputPairs(
   if (user->IsCustomFusion() &&
       (IsGpuFusionKind(*user, kPhasedBlockClusterFusionKind) ||
        IsGpuFusionKind(*user, kThreadBlockSpecializedFusionKind) ||
-       IsAnyTritonFusion(*user))) {
+       (IsAnyTritonFusion(*user) &&
+        user->fused_expression_root()->opcode() != HloOpcode::kScatter))) {
     // These custom fusion kinds lower nested sub-kernels / DUS out-of-place.
     // Return empty so AliasInfo does not infer must-aliases from
     // dynamic-update-slice, which would alias buffers across phases or
-    // concurrently executing CTAs.
+    // concurrently executing CTAs. Triton scatter lowers in-place, so let it
+    // fall through to the default AliasInfo rules.
     return std::vector<std::pair<HloOperandIndex, ShapeIndex>>{};
   }
   return std::nullopt;
