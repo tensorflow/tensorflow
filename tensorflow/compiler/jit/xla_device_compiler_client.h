@@ -28,8 +28,11 @@ namespace tensorflow {
 class XlaDeviceCompilerClient
     : public DeviceCompilerClient<xla::LocalExecutable, xla::LocalClient> {
  public:
-  explicit XlaDeviceCompilerClient(xla::LocalClient* client)
-      : client_(client) {}
+  // `is_gpu_compiler` says whether this client compiles for a GPU device, whose
+  // launches can hold a compute stream mutex (see gpu_compute_stream_lock.h).
+  explicit XlaDeviceCompilerClient(xla::LocalClient* client,
+                                   bool is_gpu_compiler = false)
+      : client_(client), is_gpu_compiler_(is_gpu_compiler) {}
 
   absl::StatusOr<std::unique_ptr<xla::LocalExecutable>> BuildExecutable(
       const XlaCompiler::Options& options,
@@ -59,6 +62,7 @@ class XlaDeviceCompilerClient
 
  private:
   xla::LocalClient* const client_;
+  const bool is_gpu_compiler_;
 
   XlaDeviceCompilerClient(const XlaDeviceCompilerClient&) = delete;
   void operator=(const XlaDeviceCompilerClient&) = delete;

@@ -15,7 +15,6 @@ limitations under the License.
 
 #include "tensorflow/compiler/jit/xla_platform_info.h"
 
-#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -24,13 +23,12 @@ limitations under the License.
 #include <vector>
 
 #include "absl/algorithm/container.h"
-#include "absl/base/no_destructor.h"
 #include "absl/status/status.h"
 #include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
-#include "absl/synchronization/mutex.h"
 #include "tensorflow/compiler/jit/device_executable_persistor.h"
 #include "tensorflow/compiler/jit/flags.h"
+#include "tensorflow/compiler/jit/gpu_compute_stream_lock.h"
 #include "tensorflow/compiler/jit/pjrt_device_compiler_client.h"
 #include "tensorflow/compiler/jit/xla_compile_util.h"
 #include "tensorflow/compiler/jit/xla_device_compiler_client.h"
@@ -66,11 +64,12 @@ using PjRtDeviceExecutablePersistor =
 
 XlaDeviceCompiler* CreateXlaDeviceCompiler(
     const XlaDeviceExecutablePersistor::Config& persistor_config,
-    DeviceType compilation_device_type, xla::LocalClient* local_client) {
+    DeviceType compilation_device_type, xla::LocalClient* local_client,
+    bool is_gpu_compiler = false) {
   return new XlaDeviceCompiler(
       std::make_unique<XlaDeviceExecutablePersistor>(
           std::move(persistor_config), compilation_device_type),
-      std::make_unique<XlaDeviceCompilerClient>(local_client));
+      std::make_unique<XlaDeviceCompilerClient>(local_client, is_gpu_compiler));
 }
 
 PjRtDeviceCompiler* CreatePjRtDeviceCompiler(DeviceType compilation_device_type,
@@ -156,18 +155,6 @@ absl::Status GetCompilationDeviceTypeAndPjRtClient(
 
   return absl::OkStatus();
 }
-
-absl::Mutex* GetComputeStreamEnqueueMutex(const std::string& device_type,
-                                          int logical_device_id) {
-  if (logical_device_id < 0) {
-    return nullptr;
-  }
-  static absl::NoDestructor<absl::Mutex> mu;
-  static absl::NoDestructor<std::map<std::pair<std::string, int>, absl::Mutex>>
-      stream_mutexes;
-  absl::MutexLock lock(*mu);
-  return &(*stream_mutexes)[{device_type, logical_device_id}];
-}
 }  // namespace
 
 std::string GetPersistentCacheDirectory(
@@ -248,7 +235,8 @@ absl::Status BuildXlaDeviceCompiler(DeviceBase* device,
     *xla_device_compiler = CreateXlaDeviceCompiler(
         persistor_config,
         platform_info.xla_device_metadata()->jit_device_type(),
-        platform_info.xla_device_metadata()->client());
+        platform_info.xla_device_metadata()->client(),
+        platform_info.has_gpu_compute_stream_lock());
     return absl::OkStatus();
   }
 
@@ -308,8 +296,9 @@ absl::Status BuildXlaDeviceCompiler(DeviceBase* device,
   TF_ASSIGN_OR_RETURN(
       auto client, xla::ClientLibrary::GetOrCreateLocalClient(client_options));
 
-  *xla_device_compiler = CreateXlaDeviceCompiler(
-      persistor_config, compilation_device_type, client);
+  *xla_device_compiler =
+      CreateXlaDeviceCompiler(persistor_config, compilation_device_type, client,
+                              platform_info.has_gpu_compute_stream_lock());
   return absl::OkStatus();
 }
 

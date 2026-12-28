@@ -20,7 +20,10 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/synchronization/mutex.h"
+#include "tensorflow/compiler/jit/gpu_compute_stream_lock.h"
 #include "xla/client/local_client.h"
+#include "xla/stream_executor/platform.h"
 
 namespace tensorflow {
 namespace {
@@ -103,6 +106,16 @@ XlaDeviceCompilerClient::LoadExecutable(
 
 void XlaDeviceCompilerClient::WaitForProgramsToFinish() {
   if (client_ == nullptr) return;
+
+  // Synchronizing a GPU breaks CUDA graph captures in other sessions, so take
+  // the lock that launches hold. This is done only with one GPU and one compute
+  // stream. Otherwise a collective that the GPU waits for may need a launch on
+  // another stream, which deadlocks if that stream's lock is held as well.
+  absl::Mutex* launch_mu = nullptr;
+  if (is_gpu_compiler_ && client_->platform()->VisibleDeviceCount() == 1) {
+    launch_mu = GetOnlyComputeStreamEnqueueMutex();
+  }
+  absl::MutexLockMaybe lock(launch_mu);
 
   for (auto* executor : client_->backend().stream_executors()) {
     bool ok = executor->SynchronizeAllActivity();
