@@ -480,8 +480,23 @@ enum DeviceType {
   DEVICE_TYPE_HOST = 2;
 }
 
+// Which backend owns a ragged-dot.  Decided once by RaggedDotBackendSelector
+// and read by RaggedDotRewriter, GemmRewriter and RaggedDotFusionRewriter.
+enum RaggedDotBackend {
+  // The selector did not run; readers treat this like _EXPAND.
+  RAGGED_DOT_BACKEND_UNSPECIFIED = 0;
+  // No backend claims the ragged-dot: RaggedDotRewriter expands it into a dot.
+  RAGGED_DOT_BACKEND_EXPAND = 1;
+  // Rewritten by RaggedDotFusionRewriter, later in the fusion pipeline.
+  RAGGED_DOT_BACKEND_CUDNN = 2;
+  // Rewritten by GemmRewriter into a gpuBLASLt grouped-matmul custom call.
+  RAGGED_DOT_BACKEND_GPUBLASLT = 3;
+  // Rewritten by GemmRewriter into a Triton XTile fusion.
+  RAGGED_DOT_BACKEND_TRITON = 4;
+}
+
 // Generic backend config for XLA:GPU
-// Next-Id: 19
+// Next-Id: 20
 message GpuBackendConfig {
   // Specifies which operation queue the current instruction will run on.
   // A backend may have multiple operation queues to run instructions
@@ -537,6 +552,10 @@ message GpuBackendConfig {
 
   // Specifies the device type for the instruction.
   DeviceType device_type = 14;
+
+  // Set on kRaggedDot only: which backend owns the ragged-dot.  Explicit
+  // presence so unannotated instructions keep printing as before.
+  optional RaggedDotBackend ragged_dot_backend = 19;
 
   reserved 2;  // was wait_on_operation_queues
 }

@@ -21,7 +21,6 @@ limitations under the License.
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <initializer_list>
 #include <limits>
 #include <memory>
@@ -34,7 +33,6 @@ limitations under the License.
 
 #include "absl/algorithm/container.h"
 #include "absl/container/flat_hash_set.h"
-#include "absl/container/inlined_vector.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
@@ -64,7 +62,6 @@ limitations under the License.
 #include "xla/permutation_util.h"
 #include "xla/primitive_util.h"
 #include "xla/service/algorithm_util.h"
-#include "xla/service/decision.h"
 #include "xla/service/hlo_creation_utils.h"
 #include "xla/service/matmul_indexing_utils.h"
 #include "xla/service/pattern_matcher.h"
@@ -73,9 +70,8 @@ limitations under the License.
 #include "xla/status_macros.h"
 #include "xla/stream_executor/blas.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
-#include "xla/stream_executor/device_description.h"
-#include "xla/stream_executor/dnn.h"
 #include "xla/stream_executor/gpu/gpu_blas_lt.h"
+#include "xla/stream_executor/gpu_compute_capability.h"
 #include "xla/stream_executor/rocm/rocm_compute_capability.h"
 #include "xla/stream_executor/semantic_version.h"
 #include "xla/tsl/platform/errors.h"
@@ -791,17 +787,12 @@ xtile::Tile BuildRaggedDotOutputTile(const DotDimensionNumbers& dot_dims,
 // when the output of the GEMM is requested in FP8 format.
 class GemmRewriterVisitor : public DfsHloRewriteVisitor {
  public:
-  explicit GemmRewriterVisitor(
-      const se::GpuComputeCapability& gpu_version,
-      se::SemanticVersion toolkit_version, const GemmRewriterOptions options,
-      se::dnn::VersionInfo cudnn_version,
-      const std::function<Decision(const HloInstruction*)>&
-          is_supported_by_cudnn_fusion)
+  explicit GemmRewriterVisitor(const se::GpuComputeCapability& gpu_version,
+                               se::SemanticVersion toolkit_version,
+                               const GemmRewriterOptions options)
       : gpu_version_(gpu_version),
         toolkit_version_(toolkit_version),
-        options_(options),
-        cudnn_version_(cudnn_version),
-        is_supported_by_cudnn_fusion_(is_supported_by_cudnn_fusion) {}
+        options_(options) {}
 
   absl::Status HandleDot(HloInstruction* instr) override {
     ABSL_ASSIGN_OR_RETURN(
@@ -924,30 +915,17 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
 
   absl::Status HandleRaggedDot(HloInstruction* instr) override {
     HloRaggedDotInstruction* ragged_dot = Cast<HloRaggedDotInstruction>(instr);
-    absl::InlinedVector<RaggedDotBackend, 3> backends = SelectRaggedDotBackends(
-        *ragged_dot, gpu_version_, cudnn_version_, toolkit_version_,
-        instr->GetModule()->config().debug_options());
-    // Only probe cuDNN when a lower-priority backend could take over: with
-    // kCuDnn alone there is nothing to rewrite either way, and
-    // RaggedDotRewriter has already expanded the ragged-dot if cuDNN refused
-    // it.
-    if (backends.size() > 1 && backends.front() == RaggedDotBackend::kCuDnn &&
-        (is_supported_by_cudnn_fusion_ == nullptr ||
-         !is_supported_by_cudnn_fusion_(ragged_dot).IsAllowed())) {
-      backends.erase(backends.begin());
-    }
-    if (backends.empty()) {
-      // Expanded into a regular dot by RaggedDotRewriter, which runs earlier.
-      return absl::OkStatus();
-    }
-    switch (backends.front()) {
-      case RaggedDotBackend::kGpuBlasLt:
+    switch (GetRaggedDotBackend(*ragged_dot)) {
+      case RAGGED_DOT_BACKEND_GPUBLASLT:
         return RewriteRaggedDotAsGroupedGemmCustomCall(ragged_dot);
-      case RaggedDotBackend::kTriton:
+      case RAGGED_DOT_BACKEND_TRITON:
         return RewriteRaggedDotAsTritonFusion(ragged_dot);
-      case RaggedDotBackend::kCuDnn:
+      case RAGGED_DOT_BACKEND_CUDNN:
         // Rewritten by RaggedDotFusionRewriter, which runs later in the fusion
         // pipeline.  Leave it alone.
+        break;
+      default:
+        // Expanded into a regular dot by RaggedDotRewriter, which runs earlier.
         break;
     }
     return absl::OkStatus();
@@ -2668,9 +2646,6 @@ class GemmRewriterVisitor : public DfsHloRewriteVisitor {
   se::GpuComputeCapability gpu_version_;
   stream_executor::SemanticVersion toolkit_version_;
   GemmRewriterOptions options_;
-  se::dnn::VersionInfo cudnn_version_;
-  const std::function<Decision(const HloInstruction*)>&
-      is_supported_by_cudnn_fusion_;
 
   // Choose cublas or cublasLt for the target of the custom call that instr will
   // be rewritten into.
@@ -3276,14 +3251,11 @@ class GemmWorkspaceRewriteVisitor : public DfsHloRewriteVisitor {
   se::GpuComputeCapability gpu_version_;
 };
 
-absl::StatusOr<bool> RunOnComputation(
-    HloComputation* computation, se::GpuComputeCapability gpu_version,
-    se::SemanticVersion toolkit_version, GemmRewriterOptions options,
-    se::dnn::VersionInfo cudnn_version,
-    const std::function<Decision(const HloInstruction*)>&
-        is_supported_by_cudnn_fusion) {
-  GemmRewriterVisitor visitor(gpu_version, toolkit_version, options,
-                              cudnn_version, is_supported_by_cudnn_fusion);
+absl::StatusOr<bool> RunOnComputation(HloComputation* computation,
+                                      se::GpuComputeCapability gpu_version,
+                                      se::SemanticVersion toolkit_version,
+                                      GemmRewriterOptions options) {
+  GemmRewriterVisitor visitor(gpu_version, toolkit_version, options);
   ABSL_RETURN_IF_ERROR(computation->Accept(&visitor));
   GemmWorkspaceRewriteVisitor workspace_visitor(gpu_version);
   ABSL_RETURN_IF_ERROR(computation->Accept(&workspace_visitor));
@@ -3292,15 +3264,12 @@ absl::StatusOr<bool> RunOnComputation(
 
 }  // anonymous namespace
 
-GemmRewriter::GemmRewriter(
-    se::GpuComputeCapability gpu_version, se::SemanticVersion toolkit_version,
-    GemmRewriterOptions options, se::dnn::VersionInfo cudnn_version,
-    std::function<Decision(const HloInstruction*)> is_supported_by_cudnn_fusion)
+GemmRewriter::GemmRewriter(se::GpuComputeCapability gpu_version,
+                           se::SemanticVersion toolkit_version,
+                           GemmRewriterOptions options)
     : gpu_version_(gpu_version),
       toolkit_version_(toolkit_version),
-      options_(options),
-      cudnn_version_(cudnn_version),
-      is_supported_by_cudnn_fusion_(std::move(is_supported_by_cudnn_fusion)) {}
+      options_(options) {}
 
 absl::StatusOr<bool> GemmRewriter::RunImpl(
     HloModule* module,
@@ -3308,10 +3277,8 @@ absl::StatusOr<bool> GemmRewriter::RunImpl(
   bool changed = false;
   for (HloComputation* computation :
        GetFusibleComputations(*module, execution_threads)) {
-    ABSL_ASSIGN_OR_RETURN(
-        bool result,
-        RunOnComputation(computation, gpu_version_, toolkit_version_, options_,
-                         cudnn_version_, is_supported_by_cudnn_fusion_));
+    ABSL_ASSIGN_OR_RETURN(bool result, RunOnComputation(computation, gpu_version_,
+                                                   toolkit_version_, options_));
     changed |= result;
   }
   return changed;

@@ -20,39 +20,86 @@ limitations under the License.
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/status/status.h"
+#include "absl/status/status_macros.h"
+#include "absl/status/status_matchers.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/hlo/utils/ragged_dot_utils.h"
+#include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
+#include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
-#include "xla/service/decision.h"
-#include "xla/stream_executor/cuda/cuda_compute_capability.h"
-#include "xla/stream_executor/device_description.h"
-#include "xla/stream_executor/dnn.h"
-#include "xla/stream_executor/rocm/rocm_compute_capability.h"
-#include "xla/stream_executor/semantic_version.h"
 
 namespace xla {
 namespace {
 
+using ::absl_testing::IsOkAndHolds;
+
+constexpr absl::string_view kRaggedNonContractingModule = R"(
+  HloModule module
+
+  ENTRY main {
+    p0 = bf16[64,9]{1,0} parameter(0)
+    p1 = bf16[2,9,8]{2,1,0} parameter(1)
+    p2 = s64[2]{0} parameter(2)
+    ROOT ragged-dot = bf16[64,8]{1,0} ragged-dot(p0, p1, p2),
+                      lhs_contracting_dims={1}, rhs_contracting_dims={1},
+                      lhs_ragged_dims={0}, rhs_group_dims={0}
+  })";
+
 class RaggedDotRewriterTest : public HloHardwareIndependentTestBase {
  protected:
-  se::GpuComputeCapability GetCudaComputeCapability() {
-    return se::CudaComputeCapability{se::CudaComputeCapability::kAmpere, 0};
-  }
-
-  se::GpuComputeCapability GetRocmComputeCapability() {
-    return se::GpuComputeCapability(se::RocmComputeCapability{"gfx942"});
-  }
-
   // Runs the rewriter; if `expected` is present, checks it with FileCheck on
   // the output, otherwise checks that the module has not changed.
   void CheckRaggedDotRewrite(absl::string_view hlo,
                              std::optional<absl::string_view> expected) {
-    RunAndFilecheckHloRewrite(
-        hlo, RaggedDotRewriter(GetCudaComputeCapability()), expected);
+    RunAndFilecheckHloRewrite(hlo, RaggedDotRewriter(), expected);
+  }
+
+  // Records `backend` on every ragged-dot, as RaggedDotBackendSelector does.
+  absl::Status Annotate(HloModule& module, gpu::RaggedDotBackend backend) {
+    for (HloInstruction* instr :
+         module.entry_computation()->MakeInstructionPostOrder()) {
+      if (instr->opcode() == HloOpcode::kRaggedDot) {
+        ABSL_RETURN_IF_ERROR(gpu::SetRaggedDotBackend(instr, backend));
+      }
+    }
+    return absl::OkStatus();
+  }
+
+  // Runs the rewriter on `kRaggedNonContractingModule` annotated with
+  // `backend`, and returns whether it expanded the ragged-dot.
+  absl::StatusOr<bool> RunWithBackend(gpu::RaggedDotBackend backend) {
+    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloModule> module,
+                     ParseAndReturnVerifiedModule(kRaggedNonContractingModule));
+    ABSL_RETURN_IF_ERROR(Annotate(*module, backend));
+    return RaggedDotRewriter().Run(module.get());
   }
 };
+
+TEST_F(RaggedDotRewriterTest, ExpandsOnlyWhatNoBackendClaims) {
+  EXPECT_THAT(RunWithBackend(gpu::RAGGED_DOT_BACKEND_CUDNN),
+              IsOkAndHolds(false));
+  EXPECT_THAT(RunWithBackend(gpu::RAGGED_DOT_BACKEND_GPUBLASLT),
+              IsOkAndHolds(false));
+  EXPECT_THAT(RunWithBackend(gpu::RAGGED_DOT_BACKEND_TRITON),
+              IsOkAndHolds(false));
+  EXPECT_THAT(RunWithBackend(gpu::RAGGED_DOT_BACKEND_EXPAND),
+              IsOkAndHolds(true));
+}
+
+TEST_F(RaggedDotRewriterTest, ExpandsUnannotatedRaggedDot) {
+  // No annotation means RaggedDotBackendSelector did not run; expanding is the
+  // lowering that always works.
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> module,
+      ParseAndReturnVerifiedModule(kRaggedNonContractingModule));
+  ASSERT_OK_AND_ASSIGN(bool changed, RaggedDotRewriter().Run(module.get()));
+  EXPECT_TRUE(changed);
+}
 
 TEST_F(RaggedDotRewriterTest, DontDoAnythingIfNoRaggedDot) {
   CheckRaggedDotRewrite(R"(
@@ -67,359 +114,6 @@ TEST_F(RaggedDotRewriterTest, DontDoAnythingIfNoRaggedDot) {
                                        rhs_contracting_dims={1}
   })",
                         std::nullopt);
-}
-
-TEST_F(RaggedDotRewriterTest, DontRewriteIfUsingRaggedDotFusion) {
-  absl::string_view module_string = R"(
-  HloModule module
-
-  ENTRY main {
-    p0 = bf16[64,9]{1,0} parameter(0)
-    p1 = bf16[2,9,8]{2,1,0} parameter(1)
-    p2 = s64[2]{0} parameter(2)
-    ROOT ragged-dot = bf16[64,8]{1,0} ragged-dot(p0, p1, p2),
-                      lhs_contracting_dims={1}, rhs_contracting_dims={1},
-                      lhs_ragged_dims={0}, rhs_group_dims={0}
-  })";
-
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
-                       ParseAndReturnVerifiedModule(module_string));
-  module->mutable_config()
-      .mutable_debug_options()
-      .set_xla_gpu_experimental_use_ragged_dot_fusion(true);
-  ASSERT_OK_AND_ASSIGN(
-      bool changed,
-      RaggedDotRewriter(GetCudaComputeCapability(),
-                        gpu::kMinCudnnVersionForRaggedDotFusion,
-                        se::SemanticVersion{0, 0, 0},
-                        [](const HloInstruction*) { return Decision::Allow(); })
-          .Run(module.get()));
-  EXPECT_FALSE(changed);
-}
-
-TEST_F(RaggedDotRewriterTest, RewriteIfNoCudnnSupportCallback) {
-  absl::string_view module_string = R"(
-  HloModule module
-
-  ENTRY main {
-    p0 = bf16[64,9]{1,0} parameter(0)
-    p1 = bf16[2,9,8]{2,1,0} parameter(1)
-    p2 = s64[2]{0} parameter(2)
-    ROOT ragged-dot = bf16[64,8]{1,0} ragged-dot(p0, p1, p2),
-                      lhs_contracting_dims={1}, rhs_contracting_dims={1},
-                      lhs_ragged_dims={0}, rhs_group_dims={0}
-  })";
-
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
-                       ParseAndReturnVerifiedModule(module_string));
-  module->mutable_config()
-      .mutable_debug_options()
-      .set_xla_gpu_experimental_use_ragged_dot_fusion(true);
-  // Without a support callback nothing vouches for cuDNN, so expand.
-  ASSERT_OK_AND_ASSIGN(
-      bool changed, RaggedDotRewriter(GetCudaComputeCapability(),
-                                      gpu::kMinCudnnVersionForRaggedDotFusion)
-                        .Run(module.get()));
-  EXPECT_TRUE(changed);
-}
-
-TEST_F(RaggedDotRewriterTest, RewriteIfPreAmpereForRaggedDotFusion) {
-  absl::string_view module_string = R"(
-  HloModule module
-
-  ENTRY main {
-    p0 = bf16[64,9]{1,0} parameter(0)
-    p1 = bf16[2,9,8]{2,1,0} parameter(1)
-    p2 = s64[2]{0} parameter(2)
-    ROOT ragged-dot = bf16[64,8]{1,0} ragged-dot(p0, p1, p2),
-                      lhs_contracting_dims={1}, rhs_contracting_dims={1},
-                      lhs_ragged_dims={0}, rhs_group_dims={0}
-  })";
-
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
-                       ParseAndReturnVerifiedModule(module_string));
-  module->mutable_config()
-      .mutable_debug_options()
-      .set_xla_gpu_experimental_use_ragged_dot_fusion(true);
-  // Volta is pre-Ampere, so even with a recent cuDNN and a support callback
-  // that allows everything, the fusion gate must fail and the rewriter must
-  // fall back to expansion.
-  int calls = 0;
-  ASSERT_OK_AND_ASSIGN(
-      bool changed,
-      RaggedDotRewriter(
-          se::CudaComputeCapability{se::CudaComputeCapability::kVolta, 0},
-          gpu::kMinCudnnVersionForRaggedDotFusion, se::SemanticVersion{0, 0, 0},
-          [&](const HloInstruction*) {
-            ++calls;
-            return Decision::Allow();
-          })
-          .Run(module.get()));
-  EXPECT_EQ(calls, 0);
-  EXPECT_TRUE(changed);
-}
-
-TEST_F(RaggedDotRewriterTest, RewriteIfCudnnVersionTooOldForRaggedDotFusion) {
-  absl::string_view module_string = R"(
-  HloModule module
-
-  ENTRY main {
-    p0 = bf16[64,9]{1,0} parameter(0)
-    p1 = bf16[2,9,8]{2,1,0} parameter(1)
-    p2 = s64[2]{0} parameter(2)
-    ROOT ragged-dot = bf16[64,8]{1,0} ragged-dot(p0, p1, p2),
-                      lhs_contracting_dims={1}, rhs_contracting_dims={1},
-                      lhs_ragged_dims={0}, rhs_group_dims={0}
-  })";
-
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
-                       ParseAndReturnVerifiedModule(module_string));
-  module->mutable_config()
-      .mutable_debug_options()
-      .set_xla_gpu_experimental_use_ragged_dot_fusion(true);
-  // The support callback allows everything, so the expansion is caused by the
-  // cuDNN version gate alone.
-  int calls = 0;
-  ASSERT_OK_AND_ASSIGN(
-      bool changed,
-      RaggedDotRewriter(GetCudaComputeCapability(), se::dnn::VersionInfo{9, 21},
-                        se::SemanticVersion{0, 0, 0},
-                        [&](const HloInstruction*) {
-                          ++calls;
-                          return Decision::Allow();
-                        })
-          .Run(module.get()));
-  EXPECT_EQ(calls, 0);
-  EXPECT_TRUE(changed);
-}
-
-TEST_F(RaggedDotRewriterTest, RaggedDotWgradFusionGate) {
-  constexpr absl::string_view kWgradModule = R"hlo(
-  HloModule module
-
-  ENTRY main {
-    p0 = bf16[64,9]{1,0} parameter(0)
-    p1 = bf16[64,8]{1,0} parameter(1)
-    p2 = s64[2]{0} parameter(2)
-    ROOT ragged-dot = bf16[2,9,8]{2,1,0} ragged-dot(p0, p1, p2),
-                      lhs_contracting_dims={0}, rhs_contracting_dims={0},
-                      lhs_ragged_dims={0}
-  })hlo";
-
-  struct TestCase {
-    se::GpuComputeCapability cc;
-    se::dnn::VersionInfo cudnn;
-    se::SemanticVersion toolkit;
-    bool expected_changed;
-  };
-  const TestCase cases[] = {
-      {se::CudaComputeCapability::Hopper(),
-       gpu::kMinCudnnVersionForRaggedDotWgradFusion,
-       gpu::kMinCudaToolkitVersionForRaggedDotWgradFusion, false},
-      {se::CudaComputeCapability::Blackwell(),
-       se::dnn::VersionInfo{9, 25, 1},
-       {13, 3, 0},
-       false},
-      {se::CudaComputeCapability::Hopper(),
-       se::dnn::VersionInfo{9, 25, 1},
-       {13, 2, 0},
-       true},
-      {se::CudaComputeCapability::Hopper(),
-       se::dnn::VersionInfo{9, 23, 0},
-       {13, 3, 0},
-       true},
-      {se::CudaComputeCapability::Ampere(),
-       se::dnn::VersionInfo{9, 25, 1},
-       {13, 3, 0},
-       true},
-      {se::CudaComputeCapability{se::CudaComputeCapability::kBlackwell_12, 0},
-       se::dnn::VersionInfo{9, 25, 1},
-       {13, 3, 0},
-       true},
-  };
-  for (const TestCase& tc : cases) {
-    EXPECT_EQ(gpu::SupportsCudnnRaggedDotWgrad(tc.cc, tc.cudnn, tc.toolkit),
-              !tc.expected_changed);
-    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
-                         ParseAndReturnVerifiedModule(kWgradModule));
-    module->mutable_config()
-        .mutable_debug_options()
-        .set_xla_gpu_experimental_use_ragged_dot_fusion(true);
-    ASSERT_OK_AND_ASSIGN(bool changed,
-                         RaggedDotRewriter(tc.cc, tc.cudnn, tc.toolkit,
-                                           [](const HloInstruction*) {
-                                             return Decision::Allow();
-                                           })
-                             .Run(module.get()));
-    EXPECT_EQ(changed, tc.expected_changed);
-  }
-  EXPECT_FALSE(gpu::SupportsCudnnRaggedDotWgrad(
-      GetRocmComputeCapability(), se::dnn::VersionInfo{9, 25, 1}, {13, 3, 0}));
-}
-
-TEST_F(RaggedDotRewriterTest, CudnnSupportCallbackDecidesFusionOrExpansion) {
-  absl::string_view module_string = R"(
-  HloModule module
-
-  ENTRY main {
-    p0 = bf16[64,9]{1,0} parameter(0)
-    p1 = bf16[2,9,8]{2,1,0} parameter(1)
-    p2 = s64[2]{0} parameter(2)
-    ROOT ragged-dot = bf16[64,8]{1,0} ragged-dot(p0, p1, p2),
-                      lhs_contracting_dims={1}, rhs_contracting_dims={1},
-                      lhs_ragged_dims={0}, rhs_group_dims={0}
-  })";
-
-  for (bool cudnn_supported : {true, false}) {
-    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
-                         ParseAndReturnVerifiedModule(module_string));
-    module->mutable_config()
-        .mutable_debug_options()
-        .set_xla_gpu_experimental_use_ragged_dot_fusion(true);
-    int calls = 0;
-    ASSERT_OK_AND_ASSIGN(
-        bool changed,
-        RaggedDotRewriter(GetCudaComputeCapability(),
-                          gpu::kMinCudnnVersionForRaggedDotFusion,
-                          gpu::kMinCudaToolkitVersionForRaggedDotWgradFusion,
-                          [&](const HloInstruction* ragged_dot) {
-                            ++calls;
-                            return Decision(cudnn_supported, "unsupported");
-                          })
-            .Run(module.get()));
-    EXPECT_EQ(calls, 1);
-    // Supported: left for the cuDNN fusion. Unsupported: expanded.
-    EXPECT_EQ(changed, !cudnn_supported);
-  }
-}
-
-TEST_F(RaggedDotRewriterTest, ExpandsWhenBinaryLibrariesDisabled) {
-  absl::string_view module_string = R"(
-  HloModule module
-
-  ENTRY main {
-    p0 = bf16[64,9]{1,0} parameter(0)
-    p1 = bf16[2,9,8]{2,1,0} parameter(1)
-    p2 = s64[2]{0} parameter(2)
-    ROOT ragged-dot = bf16[64,8]{1,0} ragged-dot(p0, p1, p2),
-                      lhs_contracting_dims={1}, rhs_contracting_dims={1},
-                      lhs_ragged_dims={0}, rhs_group_dims={0}
-  })";
-
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
-                       ParseAndReturnVerifiedModule(module_string));
-  module->mutable_config()
-      .mutable_debug_options()
-      .set_xla_gpu_experimental_use_ragged_dot_fusion(true);
-  module->mutable_config()
-      .mutable_debug_options()
-      .set_xla_gpu_experimental_disable_binary_libraries(true);
-  ASSERT_OK_AND_ASSIGN(
-      bool changed,
-      RaggedDotRewriter(GetCudaComputeCapability(),
-                        gpu::kMinCudnnVersionForRaggedDotFusion,
-                        gpu::kMinCudaToolkitVersionForRaggedDotWgradFusion,
-                        [](const HloInstruction*) { return Decision::Allow(); })
-          .Run(module.get()));
-  EXPECT_TRUE(changed);
-}
-
-TEST_F(RaggedDotRewriterTest, DontRewriteIfUsingRaggedDotFusionRocm) {
-  absl::string_view module_string = R"(
-  HloModule module
-
-  ENTRY main {
-    p0 = bf16[64,9]{1,0} parameter(0)
-    p1 = bf16[2,9,8]{2,1,0} parameter(1)
-    p2 = s64[2]{0} parameter(2)
-    ROOT ragged-dot = bf16[64,8]{1,0} ragged-dot(p0, p1, p2),
-                      lhs_contracting_dims={1}, rhs_contracting_dims={1},
-                      lhs_ragged_dims={0}, rhs_group_dims={0}
-  })";
-
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
-                       ParseAndReturnVerifiedModule(module_string));
-  module->mutable_config()
-      .mutable_debug_options()
-      .set_xla_gpu_experimental_use_ragged_dot_fusion(true);
-  ASSERT_OK_AND_ASSIGN(
-      bool changed,
-      RaggedDotRewriter(GetRocmComputeCapability()).Run(module.get()));
-  EXPECT_FALSE(changed);
-}
-
-TEST_F(RaggedDotRewriterTest, DontRewriteIfUsingRaggedDotGroupedGemm) {
-  absl::string_view module_string = R"(
-  HloModule module
-
-  ENTRY main {
-    p0 = bf16[64,9]{1,0} parameter(0)
-    p1 = bf16[2,9,8]{2,1,0} parameter(1)
-    p2 = s64[2]{0} parameter(2)
-    ROOT ragged-dot = bf16[64,8]{1,0} ragged-dot(p0, p1, p2),
-                      lhs_contracting_dims={1}, rhs_contracting_dims={1},
-                      lhs_ragged_dims={0}, rhs_group_dims={0}
-  })";
-
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
-                       ParseAndReturnVerifiedModule(module_string));
-  auto& debug_option = module->mutable_config().mutable_debug_options();
-  debug_option.set_xla_gpu_experimental_use_ragged_dot_grouped_gemm(true);
-  debug_option.set_xla_gpu_enable_cublaslt(true);
-  ASSERT_OK_AND_ASSIGN(
-      bool changed,
-      RaggedDotRewriter(GetRocmComputeCapability()).Run(module.get()));
-  EXPECT_FALSE(changed);
-}
-
-TEST_F(RaggedDotRewriterTest,
-       RewriteIfUsingRaggedDotGroupedGemmAndUnsupportedDatatype) {
-  absl::string_view module_string = R"(
-  HloModule module
-
-  ENTRY main {
-    p0 = f32[64,9]{1,0} parameter(0)
-    p1 = f32[2,9,8]{2,1,0} parameter(1)
-    p2 = s64[2]{0} parameter(2)
-    ROOT ragged-dot = f32[64,8]{1,0} ragged-dot(p0, p1, p2),
-                      lhs_contracting_dims={1}, rhs_contracting_dims={1},
-                      lhs_ragged_dims={0}, rhs_group_dims={0}
-  })";
-
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
-                       ParseAndReturnVerifiedModule(module_string));
-  auto& debug_option = module->mutable_config().mutable_debug_options();
-  debug_option.set_xla_gpu_experimental_use_ragged_dot_grouped_gemm(true);
-  debug_option.set_xla_gpu_enable_cublaslt(true);
-  ASSERT_OK_AND_ASSIGN(
-      bool changed,
-      RaggedDotRewriter(GetRocmComputeCapability()).Run(module.get()));
-  EXPECT_TRUE(changed);
-}
-
-TEST_F(RaggedDotRewriterTest,
-       RewriteIfUsingRaggedDotGroupedGemmWithCudaComputeCapability) {
-  absl::string_view module_string = R"(
-  HloModule module
-
-  ENTRY main {
-    p0 = bf16[64,9]{1,0} parameter(0)
-    p1 = bf16[2,9,8]{2,1,0} parameter(1)
-    p2 = s64[2]{0} parameter(2)
-    ROOT ragged-dot = bf16[64,8]{1,0} ragged-dot(p0, p1, p2),
-                      lhs_contracting_dims={1}, rhs_contracting_dims={1},
-                      lhs_ragged_dims={0}, rhs_group_dims={0}
-  })";
-
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
-                       ParseAndReturnVerifiedModule(module_string));
-  auto& debug_option = module->mutable_config().mutable_debug_options();
-  debug_option.set_xla_gpu_experimental_use_ragged_dot_grouped_gemm(true);
-  debug_option.set_xla_gpu_enable_cublaslt(true);
-  ASSERT_OK_AND_ASSIGN(
-      bool changed,
-      RaggedDotRewriter(GetCudaComputeCapability()).Run(module.get()));
-  EXPECT_TRUE(changed);
 }
 
 TEST_F(RaggedDotRewriterTest, RaggedNonContracting) {

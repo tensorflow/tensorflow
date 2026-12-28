@@ -16,7 +16,8 @@ limitations under the License.
 #ifndef XLA_BACKENDS_GPU_HLO_UTILS_RAGGED_DOT_UTILS_H_
 #define XLA_BACKENDS_GPU_HLO_UTILS_RAGGED_DOT_UTILS_H_
 
-#include "absl/container/inlined_vector.h"
+#include "absl/status/status.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/stream_executor/device_description.h"
 #include "xla/stream_executor/dnn.h"
@@ -25,6 +26,14 @@ limitations under the License.
 #include "xla/xla_data.pb.h"
 
 namespace xla::gpu {
+
+// Returns true if the given ragged-dot is supported by gpuBLASLt
+// GroupedMatMul.  Only hipBLASLt implements grouped GEMM, and the supported
+// element types depend on the target: F16 and BF16 on gfx942, F16 only on
+// gfx950.
+bool IsGpublasLtSupportedGroupedMatMul(
+    const se::GpuComputeCapability& gpu_compute_capability,
+    const HloInstruction& instr);
 
 // Returns true if the ragged-dot instruction can be lowered by the Triton
 // XTile backend.  Criteria:
@@ -61,26 +70,25 @@ bool SupportsCudnnRaggedDotWgrad(
     const se::GpuComputeCapability& gpu_compute_capability,
     se::dnn::VersionInfo cudnn_version, se::SemanticVersion toolkit_version);
 
-// A backend that can lower a ragged-dot.
-enum class RaggedDotBackend {
-  // Rewritten by RaggedDotFusionRewriter, later in the fusion pipeline.
-  kCuDnn,
-  // Rewritten by GemmRewriter into a gpuBLASLt grouped-matmul custom call.
-  kGpuBlasLt,
-  // Rewritten by GemmRewriter into a Triton XTile fusion.
-  kTriton,
-};
-
-// Returns the backends that can lower `ragged_dot`, most preferred first; an
-// empty result means RaggedDotRewriter expands it into a regular dot.  kCuDnn
-// is only statically eligible here: callers probe cuDNN for an execution plan
-// and drop the leading kCuDnn when there is none.  RaggedDotRewriter and
-// GemmRewriter must agree on the head of the list, so both call this.
-absl::InlinedVector<RaggedDotBackend, 3> SelectRaggedDotBackends(
-    const HloInstruction& ragged_dot,
+// Returns true if the ragged-dot can be lowered through the cuDNN fusion path,
+// i.e. if RaggedDotFusionRewriter will rewrite it.
+bool IsCudnnSupportedRaggedDot(
     const se::GpuComputeCapability& gpu_compute_capability,
     se::dnn::VersionInfo cudnn_version, se::SemanticVersion toolkit_version,
-    const DebugOptions& debug_options);
+    const HloInstruction& ragged_dot);
+
+// Records on `ragged_dot` which backend owns it.  The annotation is copied by
+// CloneWithNewOperands, so it survives layout assignment and the passes between
+// the selector and the rewriters.  It describes the instruction as it was when
+// the selector ran: a pass that retypes a ragged-dot afterwards (e.g.
+// FloatNormalization) leaves a decision the readers still trust, which then
+// surfaces as a rewrite failure rather than as a silent fallthrough.
+absl::Status SetRaggedDotBackend(HloInstruction* ragged_dot,
+                                 RaggedDotBackend backend);
+
+// Returns the backend recorded by SetRaggedDotBackend, or
+// RAGGED_DOT_BACKEND_UNSPECIFIED if there is none.
+RaggedDotBackend GetRaggedDotBackend(const HloInstruction& ragged_dot);
 
 }  // namespace xla::gpu
 

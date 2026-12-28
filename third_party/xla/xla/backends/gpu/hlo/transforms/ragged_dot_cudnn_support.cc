@@ -21,8 +21,10 @@ limitations under the License.
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/hlo/transforms/cudnn_fusion_compiler.h"
 #include "xla/backends/gpu/hlo/transforms/ragged_dot_fusion_rewriter.h"
+#include "xla/backends/gpu/hlo/utils/ragged_dot_utils.h"
 #include "xla/backends/gpu/libraries/cudnn/cudnn_support_utils.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
@@ -80,14 +82,28 @@ Decision IsRaggedDotSupportedByCuDnn(
       probe_entry->ComputeProgramShape());
 
   // Build the fusion that the real pipeline would hand to cuDNN, by running
-  // RaggedDotFusionRewriter on the scratch module. This is not recursive: the
-  // rewriter does not consult this support check (that happens earlier, in
-  // RaggedDotRewriter, via the callback), it unconditionally converts every
-  // ragged dot it sees. We reuse the rewriter rather than hand-building a
-  // fusion because its output depends on its rewrites (wgrad K/N padding for
-  // TMA alignment, padding-tail masking, cumulative-sum group offsets), and
-  // cuDNN support must be probed on that form. The scratch module keeps those
-  // in-place rewrites away from the module being compiled.
+  // RaggedDotFusionRewriter on the scratch module. We reuse the rewriter rather
+  // than hand-building a fusion because its output depends on its rewrites
+  // (wgrad K/N padding for TMA alignment, padding-tail masking, cumulative-sum
+  // group offsets), and cuDNN support must be probed on that form. The scratch
+  // module keeps those in-place rewrites away from the module being compiled.
+  //
+  // The rewriter only takes ragged dots annotated RAGGED_DOT_BACKEND_CUDNN, and
+  // the clone predates the annotation (this probe is what
+  // RaggedDotBackendSelector calls to make it), so annotate the clone here.
+  // This is not recursive: the rewriter reads the annotation, it never calls
+  // back into this check.
+  for (HloInstruction* instr : probe_entry->instructions()) {
+    if (instr->opcode() != HloOpcode::kRaggedDot) {
+      continue;
+    }
+    absl::Status annotated =
+        SetRaggedDotBackend(instr, RAGGED_DOT_BACKEND_CUDNN);
+    if (!annotated.ok()) {
+      return Decision::Forbid("cannot annotate ragged dot: ")
+             << annotated.message();
+    }
+  }
   absl::StatusOr<bool> changed =
       RaggedDotFusionRewriter().Run(probe_module.get());
   if (!changed.ok()) {

@@ -34,11 +34,11 @@ limitations under the License.
 #include "xla/backends/gpu/tests/hlo_pjrt_gpu_test_base.h"
 #include "xla/error_spec.h"
 #include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_print_options.h"
 #include "xla/hlo/testlib/filecheck.h"
 #include "xla/hlo/testlib/pattern_matcher_gmock.h"
 #include "xla/hlo/testlib/verified_hlo_module.h"
-#include "xla/hlo/transforms/expanders/ragged_dot_rewriter.h"
 #include "xla/hlo/transforms/simplifiers/algebraic_simplifier.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/service/pattern_matcher.h"
@@ -92,6 +92,13 @@ class RaggedDotFusionRewriterUnitTest : public HloPjRtGpuTestBase {
   void RunAndMatch(absl::string_view hlo_string, Pattern&& fusion_matcher) {
     ASSERT_OK_AND_ASSIGN(auto m, ParseAndReturnVerifiedModule(hlo_string));
 
+    // The rewriter only takes ragged-dots the selector handed to cuDNN.
+    for (HloInstruction* instr :
+         m->entry_computation()->MakeInstructionPostOrder()) {
+      if (instr->opcode() == HloOpcode::kRaggedDot) {
+        ASSERT_OK(SetRaggedDotBackend(instr, RAGGED_DOT_BACKEND_CUDNN));
+      }
+    }
     RaggedDotFusionRewriter rewriter = GetRaggedDotFusionRewriter();
     ASSERT_OK(RunHloPass(&rewriter, m.get()).status());
 
@@ -195,7 +202,8 @@ TEST_F(RaggedDotFusionRewriterUnitTest,
                   .WithShape(BF16, {128, 256}));
 }
 
-// This class performs end-to-end integration testing of the RaggedDotRewriter.
+// This class performs end-to-end integration testing of the ragged-dot
+// lowering.
 // It verifies that the rewriter works correctly within the full GPU
 // optimization pipeline and produces numerically correct results on hardware.
 class RaggedDotFusionRewriterIntegrationTest
@@ -220,8 +228,8 @@ class RaggedDotFusionRewriterIntegrationTest
     return device_description().runtime_version();
   }
 
-  // Uses the same hardware and version check as RaggedDotRewriter to decide
-  // whether the cuDNN fusion path supports ragged dot wgrad.
+  // Uses the same hardware and version check as RaggedDotBackendSelector to
+  // decide whether the cuDNN fusion path supports ragged dot wgrad.
   bool SupportsCudnnRaggedDotWgrad() const {
     // Qualified: the member function above shadows the free one.
     return ::xla::gpu::SupportsCudnnRaggedDotWgrad(

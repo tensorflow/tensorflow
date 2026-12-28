@@ -24,8 +24,6 @@ limitations under the License.
 
 #include "absl/algorithm/container.h"
 #include "absl/container/flat_hash_set.h"
-#include "absl/container/inlined_vector.h"
-#include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
@@ -41,22 +39,14 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/literal_util.h"
-#include "xla/service/decision.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/status_macros.h"
-#include "xla/stream_executor/cuda/cuda_compute_capability.h"
-#include "xla/stream_executor/device_description.h"
-#include "xla/stream_executor/dnn.h"
-#include "xla/stream_executor/semantic_version.h"
 #include "xla/tsl/platform/errors.h"
 #include "xla/tsl/platform/statusor.h"
-#include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
 
 namespace xla {
-
-namespace se = ::stream_executor;
 
 namespace {
 
@@ -427,10 +417,9 @@ absl::StatusOr<std::unique_ptr<HloInstruction>> RaggedToGeneral(
 absl::StatusOr<bool> RaggedDotRewriter::RunImpl(
     HloModule* module,
     const absl::flat_hash_set<absl::string_view>& execution_threads) {
-  // Gather the ragged-dots that no backend claims; see SelectRaggedDotBackends
-  // for the priority order.  The ones left behind are rewritten later by
-  // GemmRewriter or RaggedDotFusionRewriter.
-  const DebugOptions& debug_options = module->config().debug_options();
+  // Gather the ragged-dots that no backend claims; RaggedDotBackendSelector
+  // made that call.  The ones left behind are rewritten later by GemmRewriter
+  // or RaggedDotFusionRewriter.
   std::vector<HloRaggedDotInstruction*> ragged_dots;
   for (auto* computation :
        module->MakeNonfusionComputations(execution_threads)) {
@@ -438,23 +427,9 @@ absl::StatusOr<bool> RaggedDotRewriter::RunImpl(
       if (instruction->opcode() != HloOpcode::kRaggedDot) {
         continue;
       }
-      absl::InlinedVector<gpu::RaggedDotBackend, 3> backends =
-          gpu::SelectRaggedDotBackends(*instruction, gpu_compute_capability_,
-                                       cudnn_version_, toolkit_version_,
-                                       debug_options);
-      if (!backends.empty() &&
-          backends.front() == gpu::RaggedDotBackend::kCuDnn) {
-        Decision decision =
-            is_supported_by_cudnn_fusion_ == nullptr
-                ? Decision::Forbid("no cuDNN ragged-dot support callback")
-                : is_supported_by_cudnn_fusion_(instruction);
-        if (!decision.IsAllowed()) {
-          VLOG(3) << "Not using cuDNN fusion for " << instruction->name()
-                  << ": " << decision.Explain();
-          backends.erase(backends.begin());
-        }
-      }
-      if (backends.empty()) {
+      gpu::RaggedDotBackend backend = gpu::GetRaggedDotBackend(*instruction);
+      if (backend == gpu::RAGGED_DOT_BACKEND_EXPAND ||
+          backend == gpu::RAGGED_DOT_BACKEND_UNSPECIFIED) {
         ragged_dots.push_back(Cast<HloRaggedDotInstruction>(instruction));
       }
     }

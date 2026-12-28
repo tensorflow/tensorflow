@@ -133,9 +133,9 @@ class GpuCompiler : public LLVMCompiler {
     return false;
   }
 
-  // Whether a ragged dot that RaggedDotRewriter would leave for the cuDNN
-  // fusion can actually be lowered by cuDNN on the target. `stream_exec` is
-  // null for deviceless (AOT) compilation. Backends without a cuDNN probe
+  // Whether a ragged dot that RaggedDotBackendSelector would leave for the
+  // cuDNN fusion can actually be lowered by cuDNN on the target. `stream_exec`
+  // is null for deviceless (AOT) compilation. Backends without a cuDNN probe
   // cannot verify cuDNN support and therefore reject every ragged dot.
   virtual Decision IsRaggedDotSupportedByCuDnn(
       const HloInstruction* instr, const GpuTargetConfig& gpu_target_config,

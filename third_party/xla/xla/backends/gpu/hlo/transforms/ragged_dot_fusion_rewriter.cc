@@ -392,13 +392,20 @@ absl::StatusOr<std::unique_ptr<HloInstruction>> RaggedToCuDNNFusion(
 absl::StatusOr<bool> RaggedDotFusionRewriter::RunImpl(
     HloModule* module,
     const absl::flat_hash_set<absl::string_view>& execution_threads) {
+  // Only the ragged-dots RaggedDotBackendSelector handed to cuDNN; the others
+  // were expanded or rewritten by GemmRewriter earlier.
   std::vector<HloRaggedDotInstruction*> ragged_dots;
   for (auto* computation :
        module->MakeNonfusionComputations(execution_threads)) {
     for (auto* instruction : computation->instructions()) {
-      if (instruction->opcode() == HloOpcode::kRaggedDot) {
-        ragged_dots.push_back(Cast<HloRaggedDotInstruction>(instruction));
+      if (instruction->opcode() != HloOpcode::kRaggedDot) {
+        continue;
       }
+      if (GetRaggedDotBackend(*instruction) != RAGGED_DOT_BACKEND_CUDNN) {
+        VLOG(2) << "Not a cuDNN ragged-dot, skipping: " << instruction->name();
+        continue;
+      }
+      ragged_dots.push_back(Cast<HloRaggedDotInstruction>(instruction));
     }
   }
 

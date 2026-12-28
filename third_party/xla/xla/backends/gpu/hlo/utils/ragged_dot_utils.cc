@@ -18,8 +18,11 @@ limitations under the License.
 #include <cstdint>
 
 #include "absl/algorithm/container.h"
-#include "absl/container/inlined_vector.h"
+#include "absl/status/status.h"
+#include "absl/status/status_macros.h"
+#include "absl/status/statusor.h"
 #include "xla/backends/gpu/codegen/triton/triton_build_config.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
@@ -32,8 +35,6 @@ limitations under the License.
 #include "xla/xla_data.pb.h"
 
 namespace xla::gpu {
-
-namespace {
 
 // Returns true if the given ragged-dot is supported by gpuBLASLt
 // GroupedMatMul.  Only hipBLASLt implements grouped GEMM, and the supported
@@ -113,8 +114,6 @@ bool IsCudnnSupportedRaggedDot(
   // excluded by the empty-batch-dimensions check above.
   return rhs_rank == 3;
 }
-
-}  // namespace
 
 bool IsRaggedDotWgrad(const RaggedDotDimensionNumbers& dnums) {
   const auto& lhs_contracting_dims =
@@ -289,29 +288,21 @@ bool SupportsCudnnRaggedDotWgrad(
          toolkit_version >= kMinCudaToolkitVersionForRaggedDotWgradFusion;
 }
 
-absl::InlinedVector<RaggedDotBackend, 3> SelectRaggedDotBackends(
-    const HloInstruction& ragged_dot,
-    const se::GpuComputeCapability& gpu_compute_capability,
-    se::dnn::VersionInfo cudnn_version, se::SemanticVersion toolkit_version,
-    const DebugOptions& debug_options) {
-  absl::InlinedVector<RaggedDotBackend, 3> backends;
-  if (debug_options.xla_gpu_experimental_use_ragged_dot_fusion() &&
-      !debug_options.xla_gpu_experimental_disable_binary_libraries() &&
-      IsCudnnSupportedRaggedDot(gpu_compute_capability, cudnn_version,
-                                toolkit_version, ragged_dot)) {
-    backends.push_back(RaggedDotBackend::kCuDnn);
+absl::Status SetRaggedDotBackend(HloInstruction* ragged_dot,
+                                 RaggedDotBackend backend) {
+  ABSL_ASSIGN_OR_RETURN(GpuBackendConfig gpu_config,
+                   ragged_dot->backend_config<GpuBackendConfig>());
+  gpu_config.set_ragged_dot_backend(backend);
+  return ragged_dot->set_backend_config(gpu_config);
+}
+
+RaggedDotBackend GetRaggedDotBackend(const HloInstruction& ragged_dot) {
+  absl::StatusOr<GpuBackendConfig> gpu_config =
+      ragged_dot.backend_config<GpuBackendConfig>();
+  if (!gpu_config.ok()) {
+    return RAGGED_DOT_BACKEND_UNSPECIFIED;
   }
-  if (debug_options.xla_gpu_experimental_use_ragged_dot_grouped_gemm() &&
-      // NOLINTNEXTLINE(clang-diagnostic-deprecated-declarations)
-      debug_options.xla_gpu_enable_cublaslt() &&
-      IsGpublasLtSupportedGroupedMatMul(gpu_compute_capability, ragged_dot)) {
-    backends.push_back(RaggedDotBackend::kGpuBlasLt);
-  }
-  if (debug_options.xla_gpu_experimental_triton_ragged_dot() &&
-      IsTritonSupportedRaggedDot(gpu_compute_capability, ragged_dot)) {
-    backends.push_back(RaggedDotBackend::kTriton);
-  }
-  return backends;
+  return gpu_config->ragged_dot_backend();
 }
 
 }  // namespace xla::gpu

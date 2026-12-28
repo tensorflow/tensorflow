@@ -153,6 +153,7 @@ cc_library(
         "//xla/backends/gpu/hlo/transforms:ragged_all_to_all_canonicalizer",
         "//xla/backends/gpu/hlo/transforms:ragged_all_to_all_decomposer",
         "//xla/backends/gpu/hlo/transforms:ragged_all_to_all_multi_host_decomposer",
+        "//xla/backends/gpu/hlo/transforms:ragged_dot_backend_selector",
         "//xla/backends/gpu/hlo/transforms:reduce_scatter_creator",
         "//xla/backends/gpu/hlo/transforms:reduction_degenerate_dim_remover",
         "//xla/backends/gpu/hlo/transforms:reduction_dimension_grouper",
