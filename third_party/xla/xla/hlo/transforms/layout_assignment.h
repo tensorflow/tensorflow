@@ -27,7 +27,6 @@ limitations under the License.
 #include "absl/container/btree_set.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
-#include "absl/container/inlined_vector.h"
 #include "absl/log/check.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -132,9 +131,7 @@ std::ostream& operator<<(std::ostream& out, const LayoutConstraint& constraint);
 // Data Structure Usage:
 // - `buffer_`: Points to the LogicalBuffer instance whose output layout is
 //   constrained.
-// - `layout_`: Inlined vector storing the assigned Layout object(s).
-// - `from_user_`: Optional pointer to the user HloInstruction that requested
-//   or induced this buffer layout constraint.
+// - `layout_`: Stores the assigned Layout object.
 class BufferLayoutConstraint : public LayoutConstraint {
  public:
   // Constructs a BufferLayoutConstraint for the given HloValue.
@@ -145,25 +142,20 @@ class BufferLayoutConstraint : public LayoutConstraint {
   const HloValue& buffer() const { return *buffer_; }
 
   // Returns the target Layout for the buffer.
-  const Layout& layout() const { return layout_[0]; }
+  const Layout& layout() const { return layout_; }
 
-  // Updates the buffer layout if allowed by priority and mandatory rules,
-  // propagating changes back to LayoutAssignment.
+  // Updates the buffer layout if allowed by priority and mandatory rules.
   bool UpdateLayout(int64_t priority, const Layout& layout, bool mandatory,
-                    bool dfs, LayoutAssignment* assignment,
-                    const HloInstruction* from_user = nullptr);
+                    bool dfs);
 
   std::string ToString() const override;
 
  private:
-  // The constrained layout(s) for the buffer.
-  absl::InlinedVector<Layout, 2> layout_;
+  // The constrained layout for the buffer.
+  Layout layout_;
 
   // The HloValue being constrained.
   const HloValue* buffer_;
-
-  // The consumer instruction that induced this constraint, if any.
-  const HloInstruction* from_user_ = nullptr;
 };
 
 // Layout constraint on an operand of an instruction.
@@ -182,8 +174,7 @@ class BufferLayoutConstraint : public LayoutConstraint {
 // - `instruction_`: Points to the consumer HloInstruction imposing the
 //   operand constraint.
 // - `operand_no_`: The zero-based index of the operand being constrained.
-// - `shape_layout_`: Inlined vector storing the expected ShapeLayout for the
-//   operand.
+// - `shape_layout_`: Stores the expected ShapeLayout for the operand.
 class OperandLayoutConstraint : public LayoutConstraint {
  public:
   // Constructs an OperandLayoutConstraint for the specified operand slot.
@@ -192,7 +183,7 @@ class OperandLayoutConstraint : public LayoutConstraint {
                           bool mandatory, bool dfs, int64_t priority);
 
   // Returns the expected ShapeLayout for the operand.
-  const ShapeLayout& shape_layout() const { return shape_layout_[0]; }
+  const ShapeLayout& shape_layout() const { return shape_layout_; }
 
   // Returns the consumer HloInstruction imposing this constraint.
   const HloInstruction* instruction() const { return instruction_; }
@@ -207,13 +198,13 @@ class OperandLayoutConstraint : public LayoutConstraint {
 
   // Updates the operand layout if allowed by priority and mandatory rules.
   bool UpdateLayout(int64_t priority, const Shape& new_shape, bool mandatory,
-                    bool dfs, LayoutAssignment* assignment);
+                    bool dfs);
 
   std::string ToString() const override;
 
  private:
-  // The expected shape layout(s) for the operand.
-  absl::InlinedVector<ShapeLayout, 2> shape_layout_;
+  // The expected shape layout for the operand.
+  ShapeLayout shape_layout_;
 
   // The consumer instruction imposing the constraint.
   const HloInstruction* instruction_;
@@ -519,8 +510,7 @@ class LayoutAssignment : public HloModulePass, public HloDataflowPropagation {
     return SetBufferLayout(layout, buffer, mandatory, dfs, current_priority_);
   }
   absl::Status SetBufferLayout(const Layout& layout, const HloValue& buffer,
-                               bool mandatory, bool dfs, int64_t priority,
-                               const HloInstruction* from_user = nullptr);
+                               bool mandatory, bool dfs, int64_t priority);
   absl::Status SetOperandLayout(const Shape& shape_with_layout,
                                 const HloInstruction* instruction,
                                 int64_t operand_no, bool mandatory = true,
@@ -537,19 +527,6 @@ class LayoutAssignment : public HloModulePass, public HloDataflowPropagation {
     return saved_entry_computation_layout_;
   }
 
-  virtual bool NegotiateLayout(const HloInstruction* instruction,
-                               const Layout& new_layout,
-                               const Layout& existing_layout,
-                               const HloInstruction* from_user,
-                               const HloInstruction* orig_user) {
-    return false;
-  }
-  virtual bool NegotiateOperandLayout(const HloInstruction* instruction,
-                                      int64_t operand_no,
-                                      const Layout& new_layout,
-                                      const Layout& existing_layout) {
-    return false;
-  }
   // Returns true if overriding an operand buffer's layout during
   // cross computation propagation is allowed to override the existing operand
   // layout constraint on (user, operand_no).

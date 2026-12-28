@@ -30,7 +30,6 @@ limitations under the License.
 #include "absl/algorithm/container.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
-#include "absl/container/inlined_vector.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
@@ -92,23 +91,22 @@ BufferLayoutConstraint::BufferLayoutConstraint(const Layout& layout,
                                                const HloValue& buffer,
                                                bool mandatory, bool dfs,
                                                int64_t priority)
-    : LayoutConstraint(mandatory, dfs, priority), buffer_(&buffer) {
+    : LayoutConstraint(mandatory, dfs, priority),
+      layout_(layout),
+      buffer_(&buffer) {
   CHECK_OK(LayoutUtil::ValidateLayoutForShape(layout, buffer.shape()));
-  layout_.push_back(layout);
 }
 
 std::string BufferLayoutConstraint::ToString() const {
   return absl::StrFormat(
       "BufferLayoutConstraint (priority=%d, mandatory=%d, dfs=%d) %s: %s",
       priority(), mandatory(), dfs(), buffer_->ToString(),
-      LayoutUtil::HumanString(layout_[0]));
+      LayoutUtil::HumanString(layout_));
 }
 
 bool BufferLayoutConstraint::UpdateLayout(int64_t priority,
                                           const Layout& new_layout,
-                                          bool mandatory, bool dfs,
-                                          LayoutAssignment* assignment,
-                                          const HloInstruction* user) {
+                                          bool mandatory, bool dfs) {
   if (Layout::Equal().MinorToMajorOnly()(layout(), new_layout)) {
     bool change = false;
     if (!mandatory_ && mandatory) {
@@ -135,26 +133,17 @@ bool BufferLayoutConstraint::UpdateLayout(int64_t priority,
           << " with new layout" << LayoutUtil::HumanString(new_layout);
 
   if (!mandatory) {
-    // Do not update if this constraint has been updated too many times, to
-    // make sure the propagation can terminate.
-    if (layout_.size() > kMaxLayoutProp) {
-      return false;
-    }
     if (!buffer_->instruction()->shape().IsArray()) {
       return false;
     }
-    if ((mandatory_ || priority <= priority_) &&
-        !assignment->NegotiateLayout(buffer_->instruction(), new_layout,
-                                     layout(), user, from_user_)) {
+    if (mandatory_ || priority <= priority_) {
       return false;
     }
   }
   mandatory_ = mandatory;
   dfs_ = dfs;
   priority_ = std::max(priority_, priority);
-  from_user_ = user;
-  layout_.push_back(layout());
-  layout_[0] = new_layout;
+  layout_ = new_layout;
   return true;
 }
 
@@ -162,6 +151,7 @@ OperandLayoutConstraint::OperandLayoutConstraint(
     const ShapeLayout& shape_layout, const HloInstruction* instruction,
     int64_t operand_no, bool mandatory, bool dfs, int64_t priority)
     : LayoutConstraint(mandatory, dfs, priority),
+      shape_layout_(shape_layout),
       instruction_(instruction),
       operand_no_(operand_no) {
   CHECK(shape_layout.MinorToMajorInLayoutIsSet());
@@ -171,17 +161,15 @@ OperandLayoutConstraint::OperandLayoutConstraint(
       << shape_layout.shape() << " is not compatible with "
       << instruction->operand(operand_no)->shape() << " (for operand "
       << operand_no << " of instruction " << instruction->ToString() << ")";
-  shape_layout_.push_back(shape_layout);
 }
 
 bool OperandLayoutConstraint::UpdateLayout(int64_t new_priority,
                                            const Shape& new_shape,
-                                           bool mandatory, bool dfs,
-                                           LayoutAssignment* assignment) {
+                                           bool mandatory, bool dfs) {
   // A mandatory constraint replaces a non-mandatory one regardless of priority.
   const bool upgrade_to_mandatory = mandatory && !mandatory_;
-  if (shape_layout().MatchesLayoutInShape(new_shape,
-                                          /*minor_to_major_only=*/true)) {
+  if (shape_layout_.MatchesLayoutInShape(new_shape,
+                                         /*minor_to_major_only=*/true)) {
     if (priority_ < new_priority) {
       priority_ = new_priority;
     }
@@ -190,54 +178,33 @@ bool OperandLayoutConstraint::UpdateLayout(int64_t new_priority,
     // mandatory needs to be recorded.
     if (upgrade_to_mandatory) {
       mandatory_ = true;
+      dfs_ = dfs;
       return true;
     }
     return false;
   }
   if (!mandatory) {
-    // Do not update if:
-    // 1. We are trying to update a tuple, since NegotiateOperandLayout only
-    //    supports arrays.
-    // 2. This constraint has been updated too many times, since we want to make
-    //    sure the propagation can terminate.
-    if (!new_shape.IsArray() || shape_layout_.size() > kMaxLayoutProp) {
-      return false;
-    }
-    if (!assignment->OperandLayoutAlwaysPropagateForward(instruction_) ||
-        IsLayoutConstrainedCollective(instruction_)) {
-      VLOG(3) << "New operand layout may not be propagated. Skipping.\n";
-      return false;
-    }
-    if (!assignment->NegotiateOperandLayout(instruction_, operand_no_,
-                                            new_shape.layout(),
-                                            shape_layout().layout())) {
-      VLOG(3) << "Negotiating fail\n";
-      return false;
-    }
+    return false;
   }
   if (!upgrade_to_mandatory && priority() > new_priority) {
-    if (mandatory) {
-      VLOG(5) << absl::StrFormat(
-          "Cannot constrain layout of operand %d of instruction %s because "
-          "Existing layout has higher priority: %d vs %d",
-          operand_no_, instruction_->name(), priority(), new_priority);
-    }
+    VLOG(5) << absl::StrFormat(
+        "Cannot constrain layout of operand %d of instruction %s because "
+        "Existing layout has higher priority: %d vs %d",
+        operand_no_, instruction_->name(), priority(), new_priority);
     return false;
   }
   VLOG(3) << "Updating existing Operand layout:" << ToString();
-  mandatory_ = mandatory;
+  mandatory_ = true;
   dfs_ = dfs;
-  priority_ =
-      upgrade_to_mandatory ? new_priority : std::max(priority_, new_priority);
-  shape_layout_.push_back(shape_layout_[0]);
-  shape_layout_[0] = ShapeLayout(new_shape);
+  priority_ = new_priority;
+  shape_layout_ = ShapeLayout(new_shape);
   return true;
 }
 
 std::string OperandLayoutConstraint::ToString() const {
   return absl::StrFormat(
       "OperandLayoutConstraint (priority=%d) %s, operand %d: %s", priority(),
-      instruction_->name(), operand_no_, shape_layout_[0].ToString());
+      instruction_->name(), operand_no_, shape_layout_.ToString());
 }
 
 std::string ComputationLayoutConstraint::ToString() const {
@@ -307,8 +274,7 @@ bool LayoutAssignment::AllOperandBuffersForwarded(
 absl::Status LayoutAssignment::SetBufferLayout(const Layout& layout,
                                                const HloValue& buffer,
                                                bool mandatory, bool dfs,
-                                               int64_t priority,
-                                               const HloInstruction* user) {
+                                               int64_t priority) {
   VLOG(3) << "SetBufferLayout : " << buffer << " : "
           << LayoutUtil::HumanString(layout) << " with priority " << priority
           << "; mandatory = " << mandatory << "; dfs = " << dfs << "\n";
@@ -334,8 +300,7 @@ absl::Status LayoutAssignment::SetBufferLayout(const Layout& layout,
         buffer.id(), std::make_unique<BufferLayoutConstraint>(
                          layout, buffer, mandatory, dfs, priority));
   } else {
-    if (buffer_constraint->UpdateLayout(priority, layout, mandatory, dfs, this,
-                                        user)) {
+    if (buffer_constraint->UpdateLayout(priority, layout, mandatory, dfs)) {
       if (IsAtMostRank1(buffer.shape())) {
         return absl::OkStatus();
       }
@@ -404,21 +369,13 @@ absl::Status LayoutAssignment::SetOperandLayout(
           << "; dfs = " << dfs << "\n";
   std::unique_ptr<OperandLayoutConstraint>& curr_shape_layout =
       constraints.MutableOperandLayoutConstraint(instruction, operand_no);
-  if (curr_shape_layout) {
-    if (!curr_shape_layout->UpdateLayout(priority, shape_with_layout, mandatory,
-                                         dfs, this)) {
-      return absl::OkStatus();
-    }
-    priority = curr_shape_layout->priority();
-  }
   if (curr_shape_layout == nullptr) {
     curr_shape_layout = std::make_unique<OperandLayoutConstraint>(
         ShapeLayout(shape_with_layout), instruction, operand_no, mandatory, dfs,
         priority);
-  } else {
-    *curr_shape_layout =
-        OperandLayoutConstraint(ShapeLayout(shape_with_layout), instruction,
-                                operand_no, mandatory, dfs, priority);
+  } else if (!curr_shape_layout->UpdateLayout(priority, shape_with_layout,
+                                              mandatory, dfs)) {
+    return absl::OkStatus();
   }
   PushAddedConstraints(curr_shape_layout.get());
   return absl::OkStatus();
@@ -1944,8 +1901,8 @@ absl::Status LayoutAssignment::PropagateUseConstraintToDefs(
                   buffer->instruction()->opcode() == HloOpcode::kParameter &&
                   buffer->instruction()->parent() == computation;
               ABSL_RETURN_IF_ERROR(SetBufferLayout(subshape.layout(), *buffer,
-                                              mandatory, /*dfs=*/true, priority,
-                                              user));
+                                              mandatory, /*dfs=*/true,
+                                              priority));
             }
           }
         }
