@@ -27,6 +27,7 @@ limitations under the License.
 #include "xla/xla_data.pb.h"
 #include "tensorflow/core/framework/op_requires.h"
 #include "tensorflow/core/framework/tensor_shape.h"
+#include "tensorflow/core/framework/types.h"
 #include "tensorflow/core/framework/types.pb.h"
 #include "tsl/platform/tensor_float_32_utils.h"
 
@@ -66,6 +67,22 @@ class BatchMatMulOp : public XlaOpKernel {
                 absl::InvalidArgumentError(absl::StrCat(
                     "Matrix size-incompatible: In[0]: ", x_shape.DebugString(),
                     ", In[1]: ", y_shape.DebugString())));
+
+    // BatchMatMulV3 has independent Ta, Tb and Tout attributes. The TensorFlow
+    // CPU and GPU kernels are not registered for mixed complex and non-complex
+    // types, so reject them here before passing them to xla::BatchDot, where
+    // later passes or backends may fail or silently drop imaginary parts.
+    const DataType x_type = ctx->input_type(0);
+    const DataType y_type = ctx->input_type(1);
+    const DataType out_type = ctx->expected_output_dtype(0);
+    OP_REQUIRES(ctx,
+                DataTypeIsComplex(x_type) == DataTypeIsComplex(y_type) &&
+                    DataTypeIsComplex(x_type) == DataTypeIsComplex(out_type),
+                absl::InvalidArgumentError(absl::StrCat(
+                    "BatchMatMul does not support mixing complex and "
+                    "non-complex types: In[0]: ",
+                    DataTypeString(x_type), ", In[1]: ", DataTypeString(y_type),
+                    ", Out: ", DataTypeString(out_type))));
 
     xla::PrecisionConfig::Precision precision =
         tsl::tensor_float_32_execution_enabled()

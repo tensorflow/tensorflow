@@ -1452,6 +1452,55 @@ class BinaryOpsTest(xla_test.XLATestCase):
               y: np.ones(y_shape, dtype=np.float32),
           })
 
+  def testBatchMatMulV3RejectsMixedComplexAndRealTypes(self):
+    # BatchMatMulV3 has separate Ta, Tb and Tout attributes, so complex and
+    # non-complex types can be mixed. The XLA kernel must reject such
+    # combinations instead of emitting an invalid dot.
+    mixed_type_cases = []
+    for complex_dtype in sorted(self.complex_tf_types, key=lambda t: t.name):
+      mixed_type_cases.extend([
+          (dtypes.float32, complex_dtype, dtypes.int32),
+          (complex_dtype, dtypes.float32, dtypes.int32),
+          (complex_dtype, dtypes.float32, complex_dtype),
+          (dtypes.float32, complex_dtype, complex_dtype),
+          (complex_dtype, complex_dtype, dtypes.float32),
+          (dtypes.float32, dtypes.float32, complex_dtype),
+      ])
+    for x_dtype, y_dtype, out_dtype in mixed_type_cases:
+      with self.subTest(
+          x_dtype=x_dtype, y_dtype=y_dtype, out_dtype=out_dtype
+      ), self.session():
+        with self.test_scope():
+          x = array_ops.placeholder(x_dtype)
+          y = array_ops.placeholder(y_dtype)
+          output = gen_math_ops.batch_mat_mul_v3(
+              x, y, Tout=out_dtype, adj_x=True, adj_y=True
+          )
+        with self.assertRaisesRegex(
+            errors.InvalidArgumentError, "complex and non-complex"
+        ):
+          output.eval({
+              x: np.ones([2, 1], dtype=x_dtype.as_numpy_dtype),
+              y: np.ones([1, 2], dtype=y_dtype.as_numpy_dtype),
+          })
+
+  def testBatchMatMulV3AcceptsComplexTypes(self):
+    for dtype in sorted(self.complex_tf_types, key=lambda t: t.name):
+      np_dtype = dtype.as_numpy_dtype
+      with self.subTest(dtype=dtype), self.session() as sess:
+        with self.test_scope():
+          x = array_ops.placeholder(dtype)
+          y = array_ops.placeholder(dtype)
+          output = gen_math_ops.batch_mat_mul_v3(x, y, Tout=dtype)
+        result = sess.run(
+            output,
+            {
+                x: np.array([[1 + 1j, 2]], dtype=np_dtype),
+                y: np.array([[3], [1j]], dtype=np_dtype),
+            },
+        )
+        self.assertAllClose(np.array([[3 + 5j]], dtype=np_dtype), result)
+
   def testPad(self):
     for dtype, pad_type in itertools.product(self.numeric_types,
                                              [np.int32, np.int64]):
