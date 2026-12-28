@@ -833,13 +833,16 @@ class UnaryOpTest(test.TestCase):
         # Use hardcoded expected values for boundary/pole inputs to avoid
         # scipy inconsistencies (e.g., scipy returns nan for digamma(0.0) in
         # some environments). The key behaviors being tested:
-        #   x=0.0, x=-0.0 -> -inf  (pole fix: PR #111945)
+        #   x=0.0 -> -inf (limit from the right)
+        #   x=-0.0 -> +inf on GPU (MLIR-generated from chlo.digamma), -inf on
+        #             CPU until the CPU kernel updates to match
         #   x=-1.0, x=-2.0 -> nan  (negative integer poles)
+        expected_neg_zero = np.inf if test_util.is_gpu_available() else -np.inf
         expected = np.array([
             -0.57721566490153286,  # digamma(1.0)   = -euler_mascheroni
             -1.9635100260214238,  # digamma(0.5)
             -np.inf,  # digamma(0.0)   -> -inf (pole)
-            -np.inf,  # digamma(-0.0)  -> -inf (pole)
+            expected_neg_zero,  # digamma(-0.0) -> +inf (GPU) / -inf (CPU)
             np.nan,  # digamma(-1.0)  -> nan (negative integer)
             np.nan,  # digamma(-2.0)  -> nan (negative integer)
             0.7031566378415714,  # digamma(2.5)

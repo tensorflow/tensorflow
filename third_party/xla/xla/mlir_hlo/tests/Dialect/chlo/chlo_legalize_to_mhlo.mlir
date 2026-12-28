@@ -1463,8 +1463,13 @@ func.func @digamma_f64(%arg : tensor<f64>) -> tensor<f64> {
   // CHECK: %[[TMP_100:.*]] = mhlo.and %[[TMP_97]], %[[TMP_99]]
   // CHECK: %[[TMP_101:.*]] = mhlo.constant dense<0x7FF8000000000000>
   // CHECK: %[[TMP_102:.*]] = mhlo.select %[[TMP_100]], %[[TMP_101]], %[[TMP_95]]
-  // CHECK: %[[TMP_103:.*]] = mhlo.constant dense<0xFFF0000000000000>
-  // CHECK: %[[RES:.*]] = mhlo.select %[[TMP_96]], %[[TMP_103]], %[[TMP_102]]
+  // CHECK: %[[TMP_103:.*]] = mhlo.bitcast_convert %arg0 : (tensor<f64>) -> tensor<i64>
+  // CHECK: %[[TMP_104:.*]] = mhlo.constant dense<0> : tensor<i64>
+  // CHECK: %[[TMP_105:.*]] = mhlo.compare LT, %[[TMP_103]], %[[TMP_104]]
+  // CHECK-DAG: %[[TMP_106:.*]] = mhlo.constant dense<0x7FF0000000000000>
+  // CHECK-DAG: %[[TMP_107:.*]] = mhlo.constant dense<0xFFF0000000000000>
+  // CHECK: %[[TMP_108:.*]] = mhlo.select %[[TMP_105]], %[[TMP_106]], %[[TMP_107]]
+  // CHECK: %[[RES:.*]] = mhlo.select %[[TMP_96]], %[[TMP_108]], %[[TMP_102]]
   // CHECK: return %[[RES]]
   %1 = chlo.digamma %arg : tensor<f64> -> tensor<f64>
   func.return %1 : tensor<f64>
@@ -1578,8 +1583,13 @@ func.func @digamma_f32(%arg : tensor<f32>) -> tensor<f32> {
   // CHECK: %[[TMP_100:.*]] = mhlo.and %[[TMP_97]], %[[TMP_99]]
   // CHECK: %[[TMP_101:.*]] = mhlo.constant dense<0x7FC00000>
   // CHECK: %[[TMP_102:.*]] = mhlo.select %[[TMP_100]], %[[TMP_101]], %[[TMP_95]]
-  // CHECK: %[[TMP_103:.*]] = mhlo.constant dense<0xFF800000>
-  // CHECK: %[[RES:.*]] = mhlo.select %[[TMP_96]], %[[TMP_103]], %[[TMP_102]]
+  // CHECK: %[[TMP_103:.*]] = mhlo.bitcast_convert %arg0 : (tensor<f32>) -> tensor<i32>
+  // CHECK: %[[TMP_104:.*]] = mhlo.constant dense<0> : tensor<i32>
+  // CHECK: %[[TMP_105:.*]] = mhlo.compare LT, %[[TMP_103]], %[[TMP_104]]
+  // CHECK-DAG: %[[TMP_106:.*]] = mhlo.constant dense<0x7F800000>
+  // CHECK-DAG: %[[TMP_107:.*]] = mhlo.constant dense<0xFF800000>
+  // CHECK: %[[TMP_108:.*]] = mhlo.select %[[TMP_105]], %[[TMP_106]], %[[TMP_107]]
+  // CHECK: %[[RES:.*]] = mhlo.select %[[TMP_96]], %[[TMP_108]], %[[TMP_102]]
   // CHECK: return %[[RES]]
   %1 = chlo.digamma %arg : tensor<f32> -> tensor<f32>
   func.return %1 : tensor<f32>
@@ -2163,8 +2173,13 @@ func.func @polygamma_f32(%lhs : tensor<f32>, %rhs : tensor<f32>) -> tensor<f32> 
   // CHECK: %[[TMP_369:.*]] = mhlo.and %[[TMP_366]], %[[TMP_368]]
   // CHECK: %[[TMP_370:.*]] = mhlo.constant dense<0x7FC00000>
   // CHECK: %[[TMP_371:.*]] = mhlo.select %[[TMP_369]], %[[TMP_370]], %[[TMP_364]]
-  // CHECK: %[[TMP_372:.*]] = mhlo.constant dense<0xFF800000>
-  // CHECK: %[[TMP_373:.*]] = mhlo.select %[[TMP_365]], %[[TMP_372]], %[[TMP_371]]
+  // CHECK: %[[BITCAST:.*]] = mhlo.bitcast_convert %[[ARG1]] : (tensor<f32>) -> tensor<i32>
+  // CHECK: %[[ZERO_INT:.*]] = mhlo.constant dense<0> : tensor<i32>
+  // CHECK: %[[SIGN_BIT:.*]] = mhlo.compare LT, %[[BITCAST]], %[[ZERO_INT]]
+  // CHECK-DAG: %[[POS_INF:.*]] = mhlo.constant dense<0x7F800000>
+  // CHECK-DAG: %[[TMP_372:.*]] = mhlo.constant dense<0xFF800000>
+  // CHECK: %[[INF_AT_ZERO:.*]] = mhlo.select %[[SIGN_BIT]], %[[POS_INF]], %[[TMP_372]]
+  // CHECK: %[[TMP_373:.*]] = mhlo.select %[[TMP_365]], %[[INF_AT_ZERO]], %[[TMP_371]]
   // CHECK: %[[TMP_374:.*]] = mhlo.select %[[TMP_268]], %[[TMP_373]], %[[TMP_266]]
   // CHECK: %[[TMP_375:.*]] = mhlo.floor %[[ARG0]]
   // CHECK: %[[TMP_376:.*]] = mhlo.compare NE, %[[ARG0]], %[[TMP_375]]
@@ -2554,8 +2569,13 @@ func.func @polygamma_f64(%lhs : tensor<f64>, %rhs : tensor<f64>) -> tensor<f64> 
   // CHECK: %[[TMP_369:.*]] = mhlo.and %[[TMP_366]], %[[TMP_368]]
   // CHECK: %[[TMP_370:.*]] = mhlo.constant dense<0x7FF8000000000000>
   // CHECK: %[[TMP_371:.*]] = mhlo.select %[[TMP_369]], %[[TMP_370]], %[[TMP_364]]
-  // CHECK: %[[TMP_372:.*]] = mhlo.constant dense<0xFFF0000000000000>
-  // CHECK: %[[TMP_373:.*]] = mhlo.select %[[TMP_365]], %[[TMP_372]], %[[TMP_371]]
+  // CHECK: %[[BITCAST:.*]] = mhlo.bitcast_convert %[[ARG1]] : (tensor<f64>) -> tensor<i64>
+  // CHECK: %[[ZERO_INT:.*]] = mhlo.constant dense<0> : tensor<i64>
+  // CHECK: %[[SIGN_BIT:.*]] = mhlo.compare LT, %[[BITCAST]], %[[ZERO_INT]]
+  // CHECK-DAG: %[[POS_INF:.*]] = mhlo.constant dense<0x7FF0000000000000>
+  // CHECK-DAG: %[[TMP_372:.*]] = mhlo.constant dense<0xFFF0000000000000>
+  // CHECK: %[[INF_AT_ZERO:.*]] = mhlo.select %[[SIGN_BIT]], %[[POS_INF]], %[[TMP_372]]
+  // CHECK: %[[TMP_373:.*]] = mhlo.select %[[TMP_365]], %[[INF_AT_ZERO]], %[[TMP_371]]
   // CHECK: %[[TMP_374:.*]] = mhlo.select %[[TMP_268]], %[[TMP_373]], %[[TMP_266]]
   // CHECK: %[[TMP_375:.*]] = mhlo.floor %[[ARG0]]
   // CHECK: %[[TMP_376:.*]] = mhlo.compare NE, %[[ARG0]], %[[TMP_375]]
