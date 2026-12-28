@@ -126,6 +126,13 @@ struct FusedBatchNorm<CPUDevice, T, U, /* is_training= */ true> {
       functor::SetNanFunctor<CPUDevice, U> f;
       f(context->eigen_device<CPUDevice>(), running_mean_output->flat<U>());
       f(context->eigen_device<CPUDevice>(), running_var_output->flat<U>());
+      // The saved mean and variance are not computed for an empty input, so
+      // zero them instead of returning uninitialized memory.
+      functor::SetZeroFunctor<CPUDevice, U> zero;
+      zero(context->eigen_device<CPUDevice>(),
+           saved_batch_mean_output->flat<U>());
+      zero(context->eigen_device<CPUDevice>(),
+           saved_batch_var_output->flat<U>());
       return;
     }
 
@@ -266,6 +273,12 @@ struct FusedBatchNorm<CPUDevice, T, U, /* is_training= */ false> {
       // Initialize the memory, to avoid sanitizer alerts.
       dummy_reserve_space->flat<U>()(0) = U();
     }
+
+    // The saved mean and variance are only computed in training mode, so zero
+    // them instead of returning uninitialized memory.
+    functor::SetZeroFunctor<CPUDevice, U> zero;
+    zero(context->eigen_device<CPUDevice>(), saved_mean_output->flat<U>());
+    zero(context->eigen_device<CPUDevice>(), saved_var_output->flat<U>());
 
     // If input is empty, return NaN mean/variance
     if (x_input.shape().num_elements() == 0) {
@@ -863,6 +876,11 @@ struct FusedBatchNormImplGPU {
       functor::SetNanFunctor<GPUDevice, U> f;
       f(context->eigen_device<GPUDevice>(), batch_mean->flat<U>());
       f(context->eigen_device<GPUDevice>(), batch_var->flat<U>());
+      // The saved mean and inverse variance are not computed for an empty
+      // input, so zero them instead of returning uninitialized memory.
+      functor::SetZeroFunctor<GPUDevice, U> zero;
+      zero(context->eigen_device<GPUDevice>(), saved_mean->flat<U>());
+      zero(context->eigen_device<GPUDevice>(), saved_inv_var->flat<U>());
       return;
     }
 

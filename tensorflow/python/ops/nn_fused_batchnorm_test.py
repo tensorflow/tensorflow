@@ -712,6 +712,24 @@ class BatchNormalizationTest(test.TestCase):
     y_ref = np.maximum(y_ref, 0.)
     self.assertAllClose(y_ref, y_val, atol=1e-3)
 
+  def testReserveSpaceInitializedForEmptyInput(self):
+    # The saved mean and variance are not computed for an empty input. They
+    # must come back as zeros, not as uninitialized memory.
+    scale = constant_op.constant([1.0, 1.0])
+    for is_training in [True, False]:
+      for shape in [[0, 4, 4, 2], [1, 4, 0, 2]]:
+        for _ in range(3):
+          outputs = gen_nn_ops.fused_batch_norm_v3(
+              array_ops.zeros(shape),
+              scale,
+              scale,
+              scale,
+              scale,
+              is_training=is_training,
+          )
+          self.assertAllEqual(self.evaluate(outputs.reserve_space_1), [0, 0])
+          self.assertAllEqual(self.evaluate(outputs.reserve_space_2), [0, 0])
+
   def testEagerShapeErrors(self):
     if test_util.is_xla_enabled():
       self.skipTest("Error strings differ when compiled with XLA.")
