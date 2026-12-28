@@ -2159,6 +2159,23 @@ class QuantizeAndDequantizeTest(test_util.TensorFlowTestCase):
             quantize(inputs, input_min, input_max, range_given=True, axis=1))
         self.assertAllEqual(fake_quantized, expected)
 
+    # A per-channel range is still rejected without an axis, and a range of the
+    # wrong size is still rejected with one.
+    with self.assertRaisesRegex((ValueError, errors.InvalidArgumentError),
+                                "must be a scalar|must be rank 0"):
+      self.evaluate(
+          gen_array_ops.quantize_and_dequantize_v2(
+              inputs, input_min, input_max, range_given=True, axis=-1))
+    with self.assertRaisesRegex((ValueError, errors.InvalidArgumentError),
+                                "incorrect size|must be equal"):
+      self.evaluate(
+          gen_array_ops.quantize_and_dequantize_v2(
+              inputs,
+              constant_op.constant([-1.0, -2.0, -3.0]),
+              constant_op.constant([1.0, 2.0, 3.0]),
+              range_given=True,
+              axis=1))
+
   def testBadAxis(self):
     input_tensor = [2.5, 2.5]
     input_min = [0, 0]
