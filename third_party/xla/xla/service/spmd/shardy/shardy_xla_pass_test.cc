@@ -1402,6 +1402,122 @@ TEST_P(ShardyXLATest, ShardyGenerateDeviceLocalCodeCanonicalizeLayout) {
             "f32[8,16]{0,1:T(8,128)})");
 }
 
+void setCompactLeafLayouts(HloModule* module) {
+  module->set_layout_canonicalization_callback(
+      [](const HloModule& mod)
+          -> absl::StatusOr<std::pair<std::vector<Shape>, Shape>> {
+        auto setCompact = [](Shape* shape) {
+          ShapeUtil::ForEachMutableLeafShape(
+              shape, [](Shape* leaf, const ShapeIndex&) {
+                *leaf->mutable_layout() = LayoutUtil::MakeLayout(
+                    {1, 0}, {Tile({leaf->dimensions(0), leaf->dimensions(1)})});
+              });
+        };
+        std::vector<Shape> paramShapes;
+        for (const HloInstruction* param :
+             mod.entry_computation()->parameter_instructions()) {
+          Shape shape = param->shape();
+          setCompact(&shape);
+          paramShapes.push_back(std::move(shape));
+        }
+        Shape resultShape =
+            mod.entry_computation()->root_instruction()->shape();
+        setCompact(&resultShape);
+        return std::make_pair(std::move(paramShapes), std::move(resultShape));
+      });
+}
+
+TEST_P(ShardyXLATest,
+       ShardyGenerateDeviceLocalCodeCanonicalizeReplicatedPropagationLayout) {
+  const char* const hloString = R"(
+    HloModule pjit_uneven,
+      entry_computation_layout={(s32[5,9]{1,0:T(4,128)}, s32[5,9]{0,1:T(8,128)})->(s32[5,9]{1,0:T(4,128)}, s32[5,9]{0,1:T(8,128)})},
+      allow_spmd_sharding_propagation_to_parameters={true,false},
+      allow_spmd_sharding_propagation_to_output={true,false}, num_partitions=2
+    ENTRY %main (arg_0: s32[5,9], arg_1: s32[5,9]) -> (s32[5,9], s32[5,9]) {
+      %arg_0 = s32[5,9]{1,0} parameter(0), sharding={devices=[2,1]<=[2]}
+      %arg_1 = s32[5,9]{0,1} parameter(1)
+      %sc = s32[5,9]{1,0} custom-call(%arg_0), custom_call_target="Sharding", sharding={devices=[2,1]<=[2]}
+      ROOT %tuple = (s32[5,9]{1,0}, s32[5,9]{0,1}) tuple(%sc, %arg_1)
+    })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
+  setCompactLeafLayouts(module.get());
+  mlir::sdy::PropagationOptions propagationOptions;
+  propagationOptions.partitionerStage =
+      mlir::sdy::PartitionerStage::kConvertGlobalToLocal;
+  runShardyWithStablehloImport(module.get(), /*runSdyShardingPropagation=*/true,
+                               /*expectChanged=*/true, propagationOptions);
+  EXPECT_EQ(module->entry_computation_layout().ToString(),
+            "(s32[5,9]{1,0:T(5,9)}, s32[5,9]{0,1:T(8,128)})->"
+            "(s32[5,9]{1,0:T(5,9)}, s32[5,9]{0,1:T(8,128)})");
+}
+
+TEST_P(ShardyXLATest,
+       ShardyGenerateDeviceLocalCodeCanonicalizeSingleOutputLayout) {
+  const char* const hloString = R"(
+    HloModule pjit_single,
+      entry_computation_layout={(s32[3,1]{1,0:T(1,128)})->s32[3,1]{1,0:T(1,128)}},
+      allow_spmd_sharding_propagation_to_parameters={false},
+      allow_spmd_sharding_propagation_to_output={true}, num_partitions=4
+    ENTRY %main (arg_0: s32[3,1]) -> s32[3,1] {
+      %arg_0 = s32[3,1]{1,0} parameter(0)
+      ROOT %sc = s32[3,1]{1,0} custom-call(%arg_0), custom_call_target="Sharding", sharding={devices=[4,1]<=[4]}
+    })";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hloString));
+  setCompactLeafLayouts(module.get());
+  mlir::sdy::PropagationOptions propagationOptions;
+  propagationOptions.partitionerStage =
+      mlir::sdy::PartitionerStage::kConvertGlobalToLocal;
+  runShardyWithStablehloImport(module.get(), /*runSdyShardingPropagation=*/true,
+                               /*expectChanged=*/true, propagationOptions);
+  EXPECT_EQ(module->entry_computation_layout().ToString(),
+            "(s32[3,1]{1,0:T(1,128)})->s32[3,1]{1,0:T(3,1)}");
+}
+
+TEST_P(ShardyXLATest,
+       ShardyGenerateDeviceLocalCodeCanonicalizeTupleArgsPropagation) {
+  const std::pair<const char*, const char*> cases[] = {
+      {R"(
+        HloModule pjit_tuple_replicated,
+          entry_computation_layout={(s32[5,9]{1,0:T(4,128)}, s32[5,9]{0,1:T(8,128)})->s32[5,9]{0,1:T(8,128)}},
+          allow_spmd_sharding_propagation_to_parameters={true},
+          allow_spmd_sharding_propagation_to_output={false}, num_partitions=2, frontend_attributes={xla.sdy.use_tuple_args="t"}
+        ENTRY %main (arg_0: s32[5,9], arg_1: s32[5,9]) -> s32[5,9] {
+          %arg_0 = s32[5,9]{1,0} parameter(0), sharding={devices=[2,1]<=[2]}
+          %arg_1 = s32[5,9]{0,1} parameter(1)
+          ROOT %out = s32[5,9]{0,1} add(%arg_0, %arg_1)
+        })",
+       "((s32[5,9]{1,0:T(5,9)}, "
+       "s32[5,9]{1,0:T(5,9)}))->s32[5,9]{0,1:T(8,128)}"},
+      {R"(
+        HloModule pjit_tuple_disallowed,
+          entry_computation_layout={(s32[5,9]{0,1:T(8,128)}, s32[5,9]{0,1:T(8,128)})->s32[5,9]{0,1:T(8,128)}},
+          allow_spmd_sharding_propagation_to_parameters={false},
+          allow_spmd_sharding_propagation_to_output={false}, num_partitions=2, frontend_attributes={xla.sdy.use_tuple_args="t"}
+        ENTRY %main (arg_0: s32[5,9], arg_1: s32[5,9]) -> s32[5,9] {
+          %arg_0 = s32[5,9]{0,1} parameter(0)
+          %arg_1 = s32[5,9]{0,1} parameter(1)
+          ROOT %out = s32[5,9]{0,1} add(%arg_0, %arg_1)
+        })",
+       "((s32[5,9]{0,1:T(8,128)}, s32[5,9]{0,1:T(8,128)}))->"
+       "s32[5,9]{0,1:T(8,128)}"},
+  };
+  for (const auto& [hlo, expectedLayout] : cases) {
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                         ParseAndReturnVerifiedModule(hlo));
+    setCompactLeafLayouts(module.get());
+    mlir::sdy::PropagationOptions propagationOptions;
+    propagationOptions.partitionerStage =
+        mlir::sdy::PartitionerStage::kConvertGlobalToLocal;
+    runShardyWithStablehloImport(module.get(),
+                                 /*runSdyShardingPropagation=*/true,
+                                 /*expectChanged=*/true, propagationOptions);
+    EXPECT_EQ(module->entry_computation_layout().ToString(), expectedLayout);
+  }
+}
+
 TEST_P(ShardyXLATest, TestSingleDeviceShardingNoResults) {
   const char* const hloString = R"(
 HloModule single_device_sharding_module, entry_computation_layout={(s64[2]{0})->s64[2]{0}},
