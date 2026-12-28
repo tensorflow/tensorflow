@@ -2318,12 +2318,12 @@ def matrix_diag(diagonal,
   Returns:
     A Tensor. Has the same type as `diagonal`.
   """
+  diagonal_tensor = ops.convert_to_tensor(diagonal, name="diagonal")
   # Special case to sidestep the tf.constant conversion error:
   # TypeError: Expected bool, got 0 of type 'int' instead.
-  if hasattr(diagonal, "dtype") and diagonal.dtype == "bool":
+  if diagonal_tensor.dtype == dtypes.bool:
     padding_value = _bool_padding_value(padding_value)
 
-  diagonal_tensor = ops.convert_to_tensor(diagonal, name="diagonal")
   diag_shape = diagonal_tensor.get_shape()
   if diag_shape.ndims is not None and diag_shape.ndims < 2:
     k_val = tensor_util.constant_value(ops.convert_to_tensor(k))
@@ -2339,7 +2339,7 @@ def matrix_diag(diagonal,
       )
 
   return gen_array_ops.matrix_diag_v3(
-      diagonal=diagonal,
+      diagonal=diagonal_tensor,
       k=k,
       num_rows=num_rows,
       num_cols=num_cols,
@@ -2482,9 +2482,10 @@ def matrix_diag_part(
   Raises:
     InvalidArgumentError: When `k` is out of bound or when `k[0]>k[1:]`.
   """
+  input = ops.convert_to_tensor(input, name="input")
   # Special case to sidestep the tf.constant conversion error:
   # TypeError: Expected bool, got 0 of type 'int' instead.
-  if hasattr(input, "dtype") and input.dtype == "bool":
+  if input.dtype == dtypes.bool:
     padding_value = _bool_padding_value(padding_value)
 
   return gen_array_ops.matrix_diag_part_v3(
