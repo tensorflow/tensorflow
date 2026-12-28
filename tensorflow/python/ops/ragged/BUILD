@@ -184,6 +184,7 @@ cuda_py_strict_test(
         ":ragged_factory_ops",
         ":ragged_tensor",
         "//tensorflow/python/framework:config",
+        "//tensorflow/python/framework:constant_op",
         "//tensorflow/python/framework:errors",
         "//tensorflow/python/framework:test_lib",
         "//tensorflow/python/ops:bincount_ops",

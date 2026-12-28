@@ -3225,6 +3225,8 @@ def bincount(arr: sparse_tensor.SparseTensor,
       raise ValueError(f"Unsupported value for argument axis={axis}. Only 0 and"
                        " -1 are currently supported.")
 
+    bincount_ops.validate_minlength_maxlength(minlength, maxlength)
+
     total_size = array_ops.size(arr)
     array_is_nonempty = total_size > 0
     # For the case where all values are implicit zeros, reduce_max

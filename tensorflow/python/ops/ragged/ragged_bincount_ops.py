@@ -150,6 +150,8 @@ def bincount(arr: ragged_tensor.RaggedTensor,
       raise ValueError(f"Unsupported value for argument axis={axis}. Only 0 and"
                        " -1 are currently supported.")
 
+    bincount_ops.validate_minlength_maxlength(minlength, maxlength)
+
     array_is_nonempty = array_ops.size(arr) > 0
     output_size = math_ops.cast(array_is_nonempty, arr.dtype) * (
         math_ops.reduce_max(arr) + 1)

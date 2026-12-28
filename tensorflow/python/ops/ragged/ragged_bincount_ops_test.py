@@ -18,6 +18,7 @@ from absl.testing import parameterized
 import numpy as np
 
 from tensorflow.python.framework import config as tf_config
+from tensorflow.python.framework import constant_op
 from tensorflow.python.framework import errors
 from tensorflow.python.framework import test_util
 from tensorflow.python.ops import bincount_ops
@@ -366,6 +367,27 @@ class TestDenseBincount(test_util.TensorFlowTestCase, parameterized.TestCase):
             )
         ),
     )
+
+  def test_maxlength_below_minlength_raises(self):
+    # Regression test for GitHub issue 131840.
+    x = ragged_factory_ops.constant([[0, 1], [2]])
+    with self.assertRaisesRegex(ValueError, "must be at least `minlength`"):
+      bincount_ops.bincount(x, minlength=10, maxlength=5)
+
+  def test_maxlength_below_minlength_raises_for_constants(self):
+    x = ragged_factory_ops.constant([[0, 1], [2]])
+    with self.assertRaisesRegex(ValueError, "must be at least `minlength`"):
+      bincount_ops.bincount(
+          x,
+          minlength=constant_op.constant(10),
+          maxlength=constant_op.constant(5),
+      )
+
+  @parameterized.parameters((5, 10), (3, 3), (0, 4))
+  def test_maxlength_at_least_minlength_is_accepted(self, minlength, maxlength):
+    x = ragged_factory_ops.constant([list(range(maxlength))])
+    result = bincount_ops.bincount(x, minlength=minlength, maxlength=maxlength)
+    self.assertEqual(maxlength, int(self.evaluate(result).shape[0]))
 
 
 class TestSparseCount(test_util.TensorFlowTestCase, parameterized.TestCase):

@@ -20,6 +20,7 @@ import numpy as np
 from tensorflow.python.compat import v2_compat
 from tensorflow.python.eager import context
 from tensorflow.python.framework import config as tf_config
+from tensorflow.python.framework import constant_op
 from tensorflow.python.framework import errors
 from tensorflow.python.framework import test_util
 from tensorflow.python.ops import sparse_ops
@@ -692,6 +693,27 @@ class TestSparseCount(test_util.TensorFlowTestCase, parameterized.TestCase):
             )
         ),
     )
+
+  def test_maxlength_below_minlength_raises(self):
+    # Regression test for GitHub issue 131840.
+    x = sparse_ops.from_dense([0, 1, 2])
+    with self.assertRaisesRegex(ValueError, "must be at least `minlength`"):
+      sparse_ops.bincount(x, minlength=10, maxlength=5)
+
+  def test_maxlength_below_minlength_raises_for_constants(self):
+    x = sparse_ops.from_dense([0, 1, 2])
+    with self.assertRaisesRegex(ValueError, "must be at least `minlength`"):
+      sparse_ops.bincount(
+          x,
+          minlength=constant_op.constant(10),
+          maxlength=constant_op.constant(5),
+      )
+
+  @parameterized.parameters((5, 10), (3, 3), (0, 4))
+  def test_maxlength_at_least_minlength_is_accepted(self, minlength, maxlength):
+    x = sparse_ops.from_dense(list(range(maxlength)))
+    result = sparse_ops.bincount(x, minlength=minlength, maxlength=maxlength)
+    self.assertEqual(maxlength, int(self.evaluate(result).shape[0]))
 
 
 class TestSparseCountFailureModes(test_util.TensorFlowTestCase):
