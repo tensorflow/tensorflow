@@ -16,12 +16,15 @@ limitations under the License.
 #include "xla/python/pjrt_ifrt/pjrt_buffer_hash_util.h"
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <utility>
 #include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/status/status_matchers.h"
+#include "absl/synchronization/notification.h"
 #include "absl/types/span.h"
 #include "xla/literal.h"
 #include "xla/literal_util.h"
@@ -35,11 +38,14 @@ limitations under the License.
 #include "xla/python/ifrt/index_domain.h"
 #include "xla/python/ifrt/shape.h"
 #include "xla/tsl/concurrency/executor.h"
+#include "xla/tsl/concurrency/future.h"
 #include "xla/tsl/platform/env.h"
 
 namespace xla {
 namespace ifrt {
 namespace {
+
+using ::absl_testing::IsOkAndHolds;
 
 // Wraps `SchedClosure` to make it compatible with `tsl::Executor`.
 class SchedClosureExecutor : public tsl::Executor {
@@ -48,6 +54,24 @@ class SchedClosureExecutor : public tsl::Executor {
     tsl::Env::Default()->SchedClosure(
         [task = std::move(task)]() mutable { std::move(task)(); });
   }
+};
+
+// Defers executing tasks until `Unblock()` is called.
+class GatedExecutor : public tsl::Executor {
+ public:
+  void Execute(Task task) override {
+    tsl::Env::Default()->SchedClosure(
+        [unblock = unblock_, task = std::move(task)]() mutable {
+          unblock->WaitForNotification();
+          std::move(task)();
+        });
+  }
+
+  void Unblock() { unblock_->Notify(); }
+
+ private:
+  std::shared_ptr<absl::Notification> unblock_ =
+      std::make_shared<absl::Notification>();
 };
 
 TEST(PjRtBufferHashUtilTest, HashPjRtBuffers) {
@@ -187,6 +211,55 @@ TEST(PjRtBufferHashUtilTest, HashPjRtBuffersSharding) {
     // The same content gives same logical hash.
     EXPECT_EQ(hash0.front(), hash12);
   }
+}
+
+TEST(PjRtBufferHashUtilTest, HashAfterBufferDeleted) {
+  xla::CpuClientOptions options;
+  options.cpu_device_count = 1;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> xla_pjrt_client,
+                       xla::GetXlaPjrtCpuClient(std::move(options)));
+  xla::PjRtDevice* xla_pjrt_device =
+      xla_pjrt_client->addressable_devices().at(0);
+  ASSERT_OK_AND_ASSIGN(xla::PjRtMemorySpace * memory_space,
+                       xla_pjrt_device->default_memory_space());
+
+  xla::Literal literal = xla::LiteralUtil::CreateR2<float>(
+      {{1.0f, 2.0f, 3.0f}, {4.0f, 5.0f, 6.0f}});
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> pjrt_buffer,
+      xla_pjrt_client->BufferFromHostLiteral(literal, memory_space));
+  ASSERT_OK(pjrt_buffer->GetReadyFuture().Await());
+
+  std::vector<IndexDomain> index_domains = {
+      IndexDomain(Index({0, 0}), Shape({2, 3})),
+  };
+
+  SchedClosureExecutor live_executor;
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<uint64_t> expected_physical_hash,
+      HashPjRtBuffers(live_executor, {pjrt_buffer.get()}, index_domains,
+                      Client::HashMode::kPhysical)
+          .Await());
+  ASSERT_EQ(expected_physical_hash.size(), 1);
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<uint64_t> expected_logical_hash,
+      HashPjRtBuffers(live_executor, {pjrt_buffer.get()}, index_domains,
+                      Client::HashMode::kLogical)
+          .Await());
+  ASSERT_EQ(expected_logical_hash.size(), 1);
+
+  GatedExecutor executor;
+  tsl::Future<std::vector<uint64_t>> physical_hash =
+      HashPjRtBuffers(executor, {pjrt_buffer.get()}, index_domains,
+                      Client::HashMode::kPhysical);
+  tsl::Future<std::vector<uint64_t>> logical_hash = HashPjRtBuffers(
+      executor, {pjrt_buffer.get()}, index_domains, Client::HashMode::kLogical);
+
+  pjrt_buffer.reset();
+  executor.Unblock();
+
+  EXPECT_THAT(physical_hash.Await(), IsOkAndHolds(expected_physical_hash));
+  EXPECT_THAT(logical_hash.Await(), IsOkAndHolds(expected_logical_hash));
 }
 
 }  // namespace
