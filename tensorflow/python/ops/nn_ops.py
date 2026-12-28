@@ -1056,7 +1056,8 @@ def convolution(
   the optional `dilation_rate` parameter.  Currently, however, output striding
   is not supported for atrous convolutions.
 
-  Specifically, in the case that `data_format` does not start with "NC", given
+  For an ungrouped convolution with a `data_format` that does not start with
+  "NC", given
   a rank (N+2) `input` Tensor of shape
 
     [num_batches,
@@ -1095,6 +1096,12 @@ def convolution(
   spatial filter shape of `(spatial_filter_shape-1) * dilation_rate + 1` and
   output striding `strides`.
 
+  For 1-D and 2-D convolutions on devices that support grouped convolution,
+  the filter can span fewer input channels. Its input depth must divide
+  `num_input_channels` evenly. The quotient is the number of groups, which
+  must divide `num_output_channels` evenly. The formula above then applies
+  independently to each group of input and output channels.
+
   In the case that `data_format` does start with `"NC"`, the `input` and output
   (but not the `filter`) are simply transposed as follows:
 
@@ -1113,7 +1120,8 @@ def convolution(
       "NC" (default), or `[batch_size, in_channels] + input_spatial_shape` if
       data_format starts with "NC".
     filter: An (N+2)-D `Tensor` with the same type as `input` and shape
-      `spatial_filter_shape + [in_channels, out_channels]`.
+      `spatial_filter_shape + [in_channels / groups, out_channels]`, where
+      `groups` is 1 for an ungrouped convolution.
     padding: A string, either `"VALID"` or `"SAME"`. The padding algorithm.
       `"valid"` means no padding. `"same"` results in padding evenly to the
       left/right or up/down of the input such that output has the same
@@ -2326,9 +2334,14 @@ def conv1d_v2(
     `batch_shape + [in_channels, in_width]`
   if `data_format` is `"NCW"`,
   and a filter / kernel tensor of shape
-  `[filter_width, in_channels, out_channels]`, this op reshapes
+  `[filter_width, filter_channels, out_channels]`, this op reshapes
   the arguments to pass them to `conv2d` to perform the equivalent
   convolution operation.
+
+  Normally, `filter_channels` equals `in_channels`. On devices that support
+  grouped convolution, `filter_channels` can be a smaller divisor of
+  `in_channels`. The number of groups is inferred as
+  `in_channels / filter_channels` and must divide `out_channels` evenly.
 
   Internally, this op reshapes the input tensors and invokes `tf.nn.conv2d`.
   For example, if `data_format` does not start with `"NC"`, a tensor of shape
@@ -2336,7 +2349,7 @@ def conv1d_v2(
   is reshaped to
     `batch_shape + [1, in_width, in_channels]`,
   and the filter is reshaped to
-    `[1, filter_width, in_channels, out_channels]`.
+    `[1, filter_width, filter_channels, out_channels]`.
   The result is then reshaped back to
     `batch_shape + [out_width, out_channels]`
   \(where out_width is a function of the stride and padding as in conv2d\) and
