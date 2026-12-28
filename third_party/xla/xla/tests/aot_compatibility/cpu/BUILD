@@ -82,3 +82,40 @@ xla_test(
         "@com_google_absl//absl/strings:string_view",
     ],
 )
+
+xla_test(
+    name = "rng_get_and_update_state_aot_test",
+    srcs = ["rng_get_and_update_state_aot_test.cc"],
+    backends = ["cpu"],
+    data = glob(["executables/rng_get_and_update_state_aot_test_cpu/**/*.pbtxt"]),
+    tags = _CPU_TAGS,
+    target_compatible_with = _CPU_TARGET_COMPATIBLE_WITH,
+    deps = [
+        ":cpu_aot_test_lib",
+        "//xla:literal",
+        "//xla/hlo/testlib:verified_hlo_module",
+        "//xla/tests:xla_internal_test_main",
+        "//xla/tests/aot_compatibility:test_lib",
+        "//xla/tsl/platform:test",
+        "@com_google_absl//absl/numeric:int128",
+        "@com_google_absl//absl/strings:string_view",
+    ],
+)
+
+xla_test(
+    name = "rng_seed_aot_test",
+    srcs = ["rng_seed_aot_test.cc"],
+    backends = ["cpu"],
+    data = glob(["executables/rng_seed_aot_test_cpu/**/*.pbtxt"]),
+    tags = _CPU_TAGS,
+    target_compatible_with = _CPU_TARGET_COMPATIBLE_WITH,
+    deps = [
+        ":cpu_aot_test_lib",
+        "//xla:literal",
+        "//xla/hlo/testlib:verified_hlo_module",
+        "//xla/tests:xla_internal_test_main",
+        "//xla/tests/aot_compatibility:test_lib",
+        "//xla/tsl/platform:test",
+        "@com_google_absl//absl/strings:string_view",
+    ],
+)
