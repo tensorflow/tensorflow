@@ -17,6 +17,8 @@ limitations under the License.
 
 #include <vector>
 
+#include "absl/strings/str_cat.h"
+#include "absl/strings/str_join.h"
 #include "tensorflow/core/common_runtime/device.h"
 #include "tensorflow/core/framework/bounds_check.h"
 #include "tensorflow/core/framework/kernel_shape_util.h"
@@ -150,6 +152,17 @@ PoolParameters::PoolParameters(OpKernelContext* context,
   row_stride = GetTensorDim(stride, data_format, 'H');
   col_stride = GetTensorDim(stride, data_format, 'W');
   depth_stride = GetTensorDim(stride, data_format, 'C');
+
+  // Zero or negative window sizes give empty windows, so the pooling
+  // functors would read and write outside their buffers. The forward ops
+  // reject them already, but the gradient ops build PoolParameters directly
+  // and, for the V2 ops, take ksize from a tensor at run time.
+  OP_REQUIRES(
+      context, window_rows > 0 && window_cols > 0 && depth_window > 0,
+      absl::InvalidArgumentError(absl::StrCat(
+          "Sliding window ksize must be positive. The specified or "
+          "inferred ksize is: ",
+          absl::StrJoin(ksize, ","))));
 
   // We only support 2D pooling across width/height and depthwise
   // pooling, not a combination.

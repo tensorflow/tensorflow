@@ -2703,6 +2703,44 @@ class PoolingTest(test.TestCase, parameterized.TestCase):
             orig_in, orig_out, grad, ksize=[1, 1, 1, 1], strides=[1, 1, 1, 1],
             padding="VALID")
 
+  @test_util.disable_xla(
+      "b/205634417")  # XLA is not throwing shape errors for multiple *Grad ops.
+  def testMaxPoolGradNonPositiveKsizeRaisesError(self):
+    # A zero or negative window size left every pooling window empty, so the
+    # gradient kernels read and wrote outside their buffers and could corrupt
+    # the heap. The forward MaxPool ops already reject such a ksize.
+    with context.eager_mode():
+      orig_in = constant_op.constant(
+          np.random.RandomState(1).rand(2, 4, 5, 3), dtype=dtypes.float32
+      )
+      # With SAME padding and unit strides, the output shape the kernels
+      # expect does not depend on ksize.
+      orig_out = array_ops.ones((2, 4, 5, 3))
+      grad = array_ops.ones((2, 4, 5, 3))
+      ops_to_test = (
+          gen_nn_ops.max_pool_grad,
+          gen_nn_ops.max_pool_grad_v2,
+          gen_nn_ops.max_pool_grad_grad,
+          gen_nn_ops.max_pool_grad_grad_v2,
+      )
+      for ksize in ([1, -2, 2, 1], [1, 2, 0, 1]):
+        for op in ops_to_test:
+          with self.subTest(ksize=ksize, op=op.__name__):
+            with self.assertRaisesRegex(
+                errors_impl.InvalidArgumentError,
+                "Sliding window ksize must be positive",
+            ):
+              self.evaluate(
+                  op(
+                      orig_in,
+                      orig_out,
+                      grad,
+                      ksize=ksize,
+                      strides=[1, 1, 1, 1],
+                      padding="SAME",
+                  )
+              )
+
   def testMaxPoolGradWithArgmaxEagerShapeErrors(self):
     with context.eager_mode():
       inp = array_ops.ones((1, 1, 1, 1))
