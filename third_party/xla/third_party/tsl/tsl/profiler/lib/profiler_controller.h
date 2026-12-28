@@ -19,6 +19,7 @@ limitations under the License.
 #include <memory>
 
 #include "absl/status/status.h"
+#include "absl/strings/string_view.h"
 #include "xla/tsl/platform/status.h"
 #include "tsl/profiler/lib/profiler_interface.h"
 #include "tsl/profiler/protobuf/xplane.pb.h"
@@ -40,6 +41,8 @@ class ProfilerController : public ProfilerInterface {
   explicit ProfilerController(std::unique_ptr<ProfilerInterface> profiler);
   ~ProfilerController() override;
 
+  absl::string_view name() const override { return profiler_->name(); }
+
   absl::Status Start() override;
 
   absl::Status Stop() override;
@@ -60,6 +63,7 @@ class ProfilerController : public ProfilerInterface {
   };
 
   ProfilerState state_ = ProfilerState::kInit;
+  bool started_ = false;
   std::unique_ptr<ProfilerInterface> profiler_;
   absl::Status status_;  // result of calls to profiler_
 };

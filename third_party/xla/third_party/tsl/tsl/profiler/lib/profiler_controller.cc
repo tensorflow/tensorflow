@@ -44,6 +44,7 @@ absl::Status ProfilerController::Start() {
     state_ = ProfilerState::kStart;
     if (status_.ok()) {
       status = status_ = profiler_->Start();
+      started_ = status_.ok();
     } else {
       status = errors::Aborted("Previous call returned an error.");
     }
@@ -88,11 +89,10 @@ absl::Status ProfilerController::CollectData(
 }
 
 absl::StatusOr<ConsumeResult> ProfilerController::Consume() {
-  if (state_ == ProfilerState::kInit) {
-    return absl::AbortedError("Consume called in the wrong order.");
-  }
-  if (!status_.ok()) {
-    return absl::AbortedError("Previous call returned an error.");
+  if (!started_) {
+    return absl::AbortedError(state_ == ProfilerState::kInit
+                                  ? "Consume called in the wrong order."
+                                  : "Previous call returned an error.");
   }
   return profiler_->Consume();
 }
