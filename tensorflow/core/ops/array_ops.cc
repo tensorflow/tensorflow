@@ -1700,10 +1700,13 @@ REGISTER_OP("EnsureShape")
       PartialTensorShape desired_shape;
       TF_RETURN_IF_ERROR(c->GetAttr("shape", &desired_shape));
 
-      int rank = desired_shape.dims();
-      ShapeHandle input_shape_handle;
+      ShapeHandle input_shape_handle = c->input(0);
       ShapeHandle desired_shape_handle;
-      TF_RETURN_IF_ERROR(c->WithRank(c->input(0), rank, &input_shape_handle));
+      // shape=None means unknown rank, which is compatible with any input rank.
+      if (!desired_shape.unknown_rank()) {
+        TF_RETURN_IF_ERROR(
+            c->WithRank(c->input(0), desired_shape.dims(), &input_shape_handle));
+      }
       TF_RETURN_IF_ERROR(c->MakeShapeFromPartialTensorShape(
           desired_shape, &desired_shape_handle));
 
