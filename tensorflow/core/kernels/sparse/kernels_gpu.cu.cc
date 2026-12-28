@@ -409,7 +409,8 @@ __global__ void CSRSparseMatrixSoftmaxKernel3D(
     const int batch = i / rows;
     const int row = i % rows;
     const int batch_offset = local_batch_ptr[batch];
-    const int row_offset = batch * (rows + 1) + row;
+    const int64_t row_offset =
+        static_cast<int64_t>(batch) * (static_cast<int64_t>(rows) + 1) + row;
     CalculateRowSoftmax(batch_offset + ldg(row_ptr + row_offset),
                         batch_offset + ldg(row_ptr + row_offset + 1), logits,
                         softmax);
@@ -586,7 +587,8 @@ __global__ void CSRSparseMatrixSoftmaxGradKernel3D(
     const int row = i % rows;
     const int softmax_batch_offset = SOFTMAX_BATCH_PTR(batch);
     const int grad_softmax_batch_offset = GRAD_SOFTMAX_BATCH_PTR(batch);
-    const int row_offset = batch * (rows + 1) + row;
+    const int64_t row_offset =
+        static_cast<int64_t>(batch) * (static_cast<int64_t>(rows) + 1) + row;
     CalculateRowSoftmaxGrad(
         softmax_batch_offset +
             ldg(softmax_row_ptr + row_offset) /*softmax_begin*/,
