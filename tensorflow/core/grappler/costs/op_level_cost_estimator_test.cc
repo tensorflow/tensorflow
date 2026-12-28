@@ -887,6 +887,39 @@ TEST_F(OpLevelCostEstimatorTest, InvalidConv2DConfig) {
   }
 }
 
+TEST_F(OpLevelCostEstimatorTest, ConvolutionWithZeroStrides) {
+  for (const std::string op :
+       {"Conv2D", "Conv2DBackpropFilter", "Conv2DBackpropInput",
+        "DepthwiseConv2dNative", "DepthwiseConv2dNativeBackpropFilter",
+        "DepthwiseConv2dNativeBackpropInput"}) {
+    for (const std::string padding : {"VALID", "SAME"}) {
+      auto op_context = DescribeConvolution(16, 19, 19, 48, 48, 5, 5, 256);
+      op_context.op_info.set_op(op);
+      auto* attr = op_context.op_info.mutable_attr();
+      SetAttrValue(padding, &(*attr)["padding"]);
+      SetAttrValue(std::vector<int>{1, 0, 0, 1}, &(*attr)["strides"]);
+
+      auto cost = PredictCosts(op_context);
+      EXPECT_TRUE(cost.inaccurate) << op << " " << padding;
+      EXPECT_EQ(cost.num_ops_with_unknown_shapes, 1) << op << " " << padding;
+    }
+  }
+}
+
+TEST_F(OpLevelCostEstimatorTest, Conv2DBackpropFilterWithZeroFilterChannels) {
+  OpContext op_context;
+  SetCpuDevice(&op_context.op_info);
+  op_context.op_info.set_op("Conv2DBackpropFilter");
+  DescribeTensor4D(16, 19, 19, 48, op_context.op_info.add_inputs());
+  DescribeTensor1D(4, op_context.op_info.add_inputs());
+  DescribeTensor4D(16, 19, 19, 256, op_context.op_info.add_inputs());
+  DescribeTensor4D(5, 5, 0, 256, op_context.op_info.add_outputs());
+
+  auto cost = PredictCosts(op_context);
+  EXPECT_TRUE(cost.inaccurate);
+  EXPECT_EQ(cost.num_ops_with_unknown_shapes, 1);
+}
+
 TEST_F(OpLevelCostEstimatorTest, DepthwiseConv2dNativeExecutionTime) {
   auto cost =
       PredictCosts(DescribeDepthwiseConv2dNative(16, 19, 19, 48, 48, 5, 5, 3));

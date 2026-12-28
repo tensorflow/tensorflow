@@ -993,16 +993,23 @@ OpLevelCostEstimator::ConvolutionDimensionsFromInputs(
   const auto padding = GetPadding(op_info);
   int64_t sx = strides[x_index];
   int64_t sy = strides[y_index];
+  if (sx == 0 || sy == 0) {
+    LOG(WARNING) << "Stride must be > 0 for Height and Width, but got (" << sy
+                 << ", " << sx << "): " << op_info.DebugString();
+    sx = 1;
+    sy = 1;
+    *found_unknown_shapes = true;
+  }
   int64_t ox = GetOutputSize(ix, kx, sx, padding);
   int64_t oy = GetOutputSize(iy, ky, sy, padding);
   int64_t oz = filter_shape[out_channel_index];
   // Only check equality when both sizes are known (in other words, when
   // neither is set to a minimum dimension size of 1).
   if (iz != 1 && kz != 1) {
-    DCHECK_EQ(iz % kz, 0) << "Input channel " << iz
-                          << " is not a multiple of filter channel " << kz
-                          << ".";
-    if (iz % kz) {
+    DCHECK(kz == 0 || iz % kz == 0)
+        << "Input channel " << iz << " is not a multiple of filter channel "
+        << kz << ".";
+    if (kz == 0 || iz % kz) {
       *found_unknown_shapes = true;
     }
   } else {
