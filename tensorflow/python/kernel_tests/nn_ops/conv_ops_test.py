@@ -3410,6 +3410,41 @@ class Conv2DTest(parameterized.TestCase, test.TestCase):
               )
           )
 
+    # The same oneDNN kernel class backs DepthwiseConv2dNativeBackpropInput
+    # and Conv3DBackpropInputV2.
+    with self.assertRaises(errors_impl.InvalidArgumentError):
+      self.evaluate(
+          gen_nn_ops.depthwise_conv2d_native_backprop_input(
+              input_sizes=constant_op.constant(
+                  [-2, 4, 5, 3], dtype=dtypes.int32
+              ),
+              filter=constant_op.constant(
+                  1.0, shape=[3, 3, 3, 1], dtype=dtypes.float32
+              ),
+              out_backprop=constant_op.constant(
+                  1.0, shape=[2, 4, 5, 3], dtype=dtypes.float32
+              ),
+              strides=[1, 1, 1, 1],
+              padding="SAME",
+          )
+      )
+    with self.assertRaises(errors_impl.InvalidArgumentError):
+      self.evaluate(
+          gen_nn_ops.conv3d_backprop_input_v2(
+              input_sizes=constant_op.constant(
+                  [2, 4, -5, 5, 3], dtype=dtypes.int32
+              ),
+              filter=constant_op.constant(
+                  1.0, shape=[3, 3, 3, 3, 4], dtype=dtypes.float32
+              ),
+              out_backprop=constant_op.constant(
+                  1.0, shape=[2, 4, 5, 5, 4], dtype=dtypes.float32
+              ),
+              strides=[1, 1, 1, 1, 1],
+              padding="SAME",
+          )
+      )
+
   @test_util.run_in_graph_and_eager_modes
   def testConv2DBackpropShortStridesRaiseError(self):
     # Fewer than 4 strides used to abort the oneDNN kernels instead of raising.
