@@ -15,9 +15,14 @@ limitations under the License.
 
 #include "xla/pjrt/distributed/coordination/grpc_coordination_service_impl.h"
 
+#include <functional>
 #include <memory>
+#include <utility>
 
+#include "absl/status/status.h"
 #include "absl/synchronization/mutex.h"
+#include "grpcpp/server_builder.h"
+#include "grpcpp/server_context.h"
 #include "xla/pjrt/distributed/coordination/coordination_service.grpc.pb.h"
 #include "xla/tsl/platform/threadpool.h"
 
@@ -25,8 +30,11 @@ namespace xla {
 
 GrpcCoordinationServiceImpl::GrpcCoordinationServiceImpl(
     tsl::thread::ThreadPool* compute_pool,
-    ::grpc::ServerBuilder* server_builder)
-    : compute_pool_(*compute_pool), shutdown_(false) {
+    ::grpc::ServerBuilder* server_builder,
+    std::function<absl::Status(::grpc::ServerContext*)> authorize_request)
+    : compute_pool_(*compute_pool),
+      authorize_request_(std::move(authorize_request)),
+      shutdown_(false) {
   server_builder->RegisterService(&service_);
   cq_ = server_builder->AddCompletionQueue();
 }

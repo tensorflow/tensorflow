@@ -13,6 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -37,12 +38,17 @@ limitations under the License.
 #include "absl/time/time.h"
 #include "absl/types/span.h"
 #include "grpcpp/channel.h"
+#include "grpcpp/client_context.h"
 #include "grpcpp/security/credentials.h"
 #include "grpcpp/security/server_credentials.h"
 #include "grpcpp/server.h"
 #include "grpcpp/server_builder.h"
+#include "grpcpp/server_context.h"
 #include "grpcpp/support/channel_arguments.h"
+#include "grpcpp/support/status.h"
 #include "xla/pjrt/distributed/client.h"
+#include "xla/pjrt/distributed/coordination/coordination_service.grpc.pb.h"
+#include "xla/pjrt/distributed/coordination/coordination_service.pb.h"
 #include "xla/pjrt/distributed/distributed.h"
 #include "xla/pjrt/distributed/protocol.pb.h"
 #include "xla/pjrt/distributed/service.h"
@@ -63,6 +69,8 @@ limitations under the License.
 namespace xla {
 namespace {
 
+using ::absl_testing::IsOkAndHolds;
+using ::absl_testing::StatusIs;
 using ::testing::IsEmpty;
 using ::testing::Key;
 using ::testing::Matches;
@@ -77,10 +85,11 @@ class ClientServerTest : public testing::Test {
  public:
   std::shared_ptr<DistributedRuntimeClient> GetClient(
       int node_id, DistributedRuntimeClient::Options client_options = {},
-      std::shared_ptr<::grpc::Channel> channel = nullptr) {
+      std::shared_ptr<::grpc::Channel> channel = nullptr,
+      absl::Duration heartbeat_timeout = kHeartbeatTimeout) {
     client_options.node_id = node_id;
     // Set a small heartbeat timeout for quicker tests.
-    client_options.heartbeat_timeout = kHeartbeatTimeout;
+    client_options.heartbeat_timeout = heartbeat_timeout;
     if (channel == nullptr) {
       channel = coord_service_->server()->InProcessChannel(
           ::grpc::ChannelArguments());
@@ -89,13 +98,14 @@ class ClientServerTest : public testing::Test {
   }
 
   void StartService(int num_nodes,
-                    CoordinationServiceImpl::Options service_options = {}) {
+                    CoordinationServiceImpl::Options service_options = {},
+                    absl::Duration heartbeat_timeout = kHeartbeatTimeout) {
     int port = tsl::testing::PickUnusedPortOrDie();
     service_address_ = absl::StrCat("[::]:", port);
 
     service_options.num_nodes = num_nodes;
     // Set a small heartbeat timeout for quicker tests.
-    service_options.heartbeat_timeout = kHeartbeatTimeout;
+    service_options.heartbeat_timeout = heartbeat_timeout;
 
     // Set up and register service on the gRPC server.
     coord_service_ = DistributedRuntimeService::Get(
@@ -105,6 +115,11 @@ class ClientServerTest : public testing::Test {
   }
 
   std::string service_address() { return service_address_; }
+
+  std::shared_ptr<::grpc::Channel> GetInProcessChannel() {
+    return coord_service_->server()->InProcessChannel(
+        ::grpc::ChannelArguments());
+  }
 
   void StopService() { coord_service_ = nullptr; }
 
@@ -1169,6 +1184,72 @@ TEST_F(ClientServerTest, UseCompression) {
   TF_ASSERT_OK(client->Connect());
   TF_ASSERT_OK(client->KeyValueSet("foo/bar/1", "1"));
   TF_ASSERT_OK(client->Shutdown());
+}
+
+TEST_F(ClientServerTest, AuthorizeRequestRejectsConnectWithoutDisrupting) {
+  auto allow = std::make_shared<std::atomic<bool>>(true);
+  CoordinationServiceImpl::Options service_options;
+  service_options.authorize_request = [allow](::grpc::ServerContext*) {
+    return allow->load(std::memory_order_relaxed)
+               ? absl::OkStatus()
+               : absl::PermissionDeniedError("unauthorized");
+  };
+  StartService(/*num_nodes=*/1, service_options,
+               /*heartbeat_timeout=*/absl::Hours(1));
+
+  DistributedRuntimeClient::Options client_options;
+  client_options.poll_for_error_from_service_at_startup = false;
+  std::shared_ptr<DistributedRuntimeClient> client =
+      GetClient(/*node_id=*/0, client_options, /*channel=*/nullptr,
+                /*heartbeat_timeout=*/absl::Hours(1));
+  TF_ASSERT_OK(client->Connect());
+
+  allow->store(false, std::memory_order_relaxed);
+  std::unique_ptr<xla::coordination::grpc::CoordinationService::Stub> stub =
+      xla::coordination::grpc::CoordinationService::NewStub(
+          GetInProcessChannel());
+  xla::coordination::RegisterTaskRequest req;
+  req.set_source_task_id(0);
+  req.set_incarnation(12345);
+  xla::coordination::RegisterTaskResponse resp;
+  ::grpc::ClientContext ctx;
+  EXPECT_EQ(stub->RegisterTask(&ctx, req, &resp).error_code(),
+            ::grpc::StatusCode::PERMISSION_DENIED);
+
+  allow->store(true, std::memory_order_relaxed);
+  TF_EXPECT_OK(client->KeyValueSet("k", "v"));
+  EXPECT_THAT(client->KeyValueTryGet("k"), IsOkAndHolds("v"));
+  TF_EXPECT_OK(client->Shutdown());
+}
+
+TEST_F(ClientServerTest, AuthorizeRequestRejectsKeyValueSetWithoutMutating) {
+  auto allow = std::make_shared<std::atomic<bool>>(true);
+  CoordinationServiceImpl::Options service_options;
+  service_options.authorize_request = [allow](::grpc::ServerContext*) {
+    return allow->load(std::memory_order_relaxed)
+               ? absl::OkStatus()
+               : absl::PermissionDeniedError("unauthorized");
+  };
+  StartService(/*num_nodes=*/1, service_options,
+               /*heartbeat_timeout=*/absl::Hours(1));
+
+  DistributedRuntimeClient::Options client_options;
+  client_options.poll_for_error_from_service_at_startup = false;
+  std::shared_ptr<DistributedRuntimeClient> client =
+      GetClient(/*node_id=*/0, client_options, /*channel=*/nullptr,
+                /*heartbeat_timeout=*/absl::Hours(1));
+  TF_ASSERT_OK(client->Connect());
+
+  allow->store(false, std::memory_order_relaxed);
+  EXPECT_THAT(client->KeyValueSet("k", "v"),
+              StatusIs(absl::StatusCode::kPermissionDenied));
+
+  allow->store(true, std::memory_order_relaxed);
+  EXPECT_THAT(client->KeyValueTryGet("k"),
+              StatusIs(absl::StatusCode::kNotFound));
+  TF_EXPECT_OK(client->KeyValueSet("k", "v"));
+  EXPECT_THAT(client->KeyValueTryGet("k"), IsOkAndHolds("v"));
+  TF_EXPECT_OK(client->Shutdown());
 }
 
 }  // namespace

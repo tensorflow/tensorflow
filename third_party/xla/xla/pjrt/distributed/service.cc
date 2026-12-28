@@ -59,7 +59,7 @@ CoordinationServiceImpl::CoordinationServiceImpl(
       options.env, "CoordinationServiceRpcHandler",
       /*num_threads=*/4);
   coord_rpc_service_ = std::make_unique<GrpcCoordinationServiceImpl>(
-      coord_compute_pool_.get(), builder);
+      coord_compute_pool_.get(), builder, options.authorize_request);
   auto* grpc_coord_service =
       static_cast<GrpcCoordinationServiceImpl*>(coord_rpc_service_.get());
   grpc_coord_service->SetCoordinationServiceInstance(coord_service_.get());

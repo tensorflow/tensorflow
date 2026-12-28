@@ -16,6 +16,7 @@ limitations under the License.
 #ifndef XLA_PJRT_DISTRIBUTED_COORDINATION_GRPC_COORDINATION_SERVICE_IMPL_H_
 #define XLA_PJRT_DISTRIBUTED_COORDINATION_GRPC_COORDINATION_SERVICE_IMPL_H_
 
+#include <functional>
 #include <memory>
 
 #include "absl/base/thread_annotations.h"
@@ -24,6 +25,7 @@ limitations under the License.
 #include "grpcpp/alarm.h"
 #include "grpcpp/completion_queue.h"
 #include "grpcpp/server_builder.h"
+#include "grpcpp/server_context.h"
 #include "xla/pjrt/distributed/coordination/coordination_service.grpc.pb.h"
 #include "xla/pjrt/distributed/coordination/coordination_service.h"
 #include "xla/pjrt/distributed/coordination/coordination_service.pb.h"
@@ -44,8 +46,11 @@ class GrpcCoordinationServiceImpl : public tsl::AsyncServiceInterface {
                 xla::coordination::grpc::CoordinationService::AsyncService,
                 RequestMessage, ResponseMessage>;
 
-  GrpcCoordinationServiceImpl(tsl::thread::ThreadPool* compute_pool,
-                              ::grpc::ServerBuilder* server_builder);
+  GrpcCoordinationServiceImpl(
+      tsl::thread::ThreadPool* compute_pool,
+      ::grpc::ServerBuilder* server_builder,
+      std::function<absl::Status(::grpc::ServerContext*)> authorize_request =
+          nullptr);
   ~GrpcCoordinationServiceImpl() override {}
 
   void HandleRPCsLoop() override;
@@ -68,13 +73,6 @@ class GrpcCoordinationServiceImpl : public tsl::AsyncServiceInterface {
           absl::InternalError("Coordination service has been shut down.")));   \
       return;                                                                  \
     }                                                                          \
-    compute_pool_.Schedule([this, call]() {                                    \
-      rpc_handler_.method##Async(&call->request, &call->response,              \
-                                 [call](const absl::Status& s) {               \
-                                   call->ClearCancelCallback();                \
-                                   call->SendResponse(tsl::ToGrpcStatus(s));   \
-                                 });                                           \
-    });                                                                        \
     tsl::Call<GrpcCoordinationServiceImpl,                                     \
               xla::coordination::grpc::CoordinationService::AsyncService,      \
               xla::coordination::method##Request,                              \
@@ -84,6 +82,20 @@ class GrpcCoordinationServiceImpl : public tsl::AsyncServiceInterface {
                            AsyncService::Request##method,                      \
                        &GrpcCoordinationServiceImpl::method##Handler,          \
                        /*supports_cancel=*/false);                             \
+    if (authorize_request_ != nullptr) {                                       \
+      if (absl::Status status = authorize_request_(call->server_context());    \
+          !status.ok()) {                                                      \
+        call->SendResponse(tsl::ToGrpcStatus(status));                         \
+        return;                                                                \
+      }                                                                        \
+    }                                                                          \
+    compute_pool_.Schedule([this, call]() {                                    \
+      rpc_handler_.method##Async(&call->request, &call->response,              \
+                                 [call](const absl::Status& s) {               \
+                                   call->ClearCancelCallback();                \
+                                   call->SendResponse(tsl::ToGrpcStatus(s));   \
+                                 });                                           \
+    });                                                                        \
   }
   HANDLER(RegisterTask);
   HANDLER(ShutdownTask);
@@ -104,6 +116,7 @@ class GrpcCoordinationServiceImpl : public tsl::AsyncServiceInterface {
 
   tsl::thread::ThreadPool& compute_pool_;
   CoordinationServiceRpcHandler rpc_handler_;
+  std::function<absl::Status(::grpc::ServerContext*)> authorize_request_;
 
   absl::Mutex shutdown_mu_;
   bool shutdown_ ABSL_GUARDED_BY(shutdown_mu_);

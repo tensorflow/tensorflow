@@ -245,6 +245,8 @@ class Call : public UntypedCall<Service> {
   RequestMessage request;
   ResponseMessage response;
 
+  ::grpc::ServerContext* server_context() { return &ctx_; }
+
   const std::multimap<::grpc::string_ref, ::grpc::string_ref>& client_metadata()
       const {
     return ctx_.client_metadata();

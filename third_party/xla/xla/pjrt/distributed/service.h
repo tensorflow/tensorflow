@@ -16,11 +16,13 @@ limitations under the License.
 #ifndef XLA_PJRT_DISTRIBUTED_SERVICE_H_
 #define XLA_PJRT_DISTRIBUTED_SERVICE_H_
 
+#include <functional>
 #include <memory>
 #include <string>
 
 #include "absl/base/nullability.h"
 #include "absl/container/flat_hash_map.h"
+#include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/synchronization/notification.h"
@@ -28,6 +30,7 @@ limitations under the License.
 #include "grpcpp/grpcpp.h"
 #include "grpcpp/security/server_credentials.h"
 #include "grpcpp/server_builder.h"
+#include "grpcpp/server_context.h"
 #include "xla/pjrt/distributed/coordination/coordination_service.h"
 #include "xla/tsl/distributed_runtime/rpc/async_service_interface.h"
 #include "xla/types.h"
@@ -68,6 +71,11 @@ class CoordinationServiceImpl {
 
     // If true, crash if insecure credentials are used.
     bool verify_secure_credentials = false;
+
+    // Optional callback invoked before dispatching each incoming RPC. If it
+    // returns a non-OK status, the RPC is rejected with that status without
+    // executing the handler. Must be non-blocking and thread-safe.
+    std::function<absl::Status(::grpc::ServerContext*)> authorize_request;
   };
 
   CoordinationServiceImpl(const Options& options,
