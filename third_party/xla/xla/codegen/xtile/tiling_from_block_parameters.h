@@ -25,6 +25,7 @@ limitations under the License.
 #include "xla/codegen/xtile/block_level_parameters.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
 #include "xla/hlo/analysis/tiling/tiled_hlo.h"
+#include "xla/hlo/analysis/tiling/tiling_config.pb.h"
 #include "xla/hlo/analysis/tiling/tiling_space.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/utils/hlo_traversal.h"
@@ -53,8 +54,9 @@ absl::StatusOr<llvm::SmallVector<int64_t>> GetTilingSpaceConcreteSizes(
     const ::xla::TilingSpace& tiling_space, const TilingConfig& tiling_config,
     const HloComputation& fusion_body);
 
-// Verifies `config` against `fusion_body` (rejecting mixed legacy and
-// `TilingConfig` fields) and converts the proto to `BlockLevelParameters`.
+// When `config.has_tiling()` is set, verifies `config` against `fusion_body`
+// (rejecting mixed legacy and `TilingConfig` fields); legacy-only configs are
+// left to their consumers. Converts the proto to `BlockLevelParameters`.
 absl::StatusOr<BlockLevelParameters> ParseAndVerifyBlockLevelParameters(
     const HloComputation& fusion_body, const BlockLevelFusionConfig& config);
 

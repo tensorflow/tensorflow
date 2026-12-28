@@ -38,9 +38,10 @@ limitations under the License.
 #include "llvm/ADT/SmallVector.h"
 #include "mlir/IR/MLIRContext.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
-#include "xla/codegen/xtile/tiling_config.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
 #include "xla/hlo/analysis/tiling/tiled_hlo.h"
+#include "xla/hlo/analysis/tiling/tiling_config.h"
+#include "xla/hlo/analysis/tiling/tiling_config.pb.h"
 #include "xla/hlo/analysis/tiling/tiling_space.h"
 #include "xla/hlo/analysis/tiling/tiling_util.h"
 #include "xla/hlo/ir/hlo_computation.h"
@@ -320,7 +321,16 @@ absl::StatusOr<llvm::SmallVector<int64_t>> GetTilingSpaceConcreteSizesImpl(
 
 absl::StatusOr<BlockLevelParameters> ParseAndVerifyBlockLevelParameters(
     const HloComputation& fusion_body, const BlockLevelFusionConfig& config) {
-  ABSL_RETURN_IF_ERROR(VerifyTilingConfig(fusion_body, config));
+  if (config.has_tiling()) {
+    if (!config.output_tiles().empty() ||
+        !config.sequential_tile_sizes().empty() ||
+        config.num_tiles_per_pid() != 0 || config.group_size() != 0) {
+      return absl::InvalidArgumentError(
+          "Cannot combine tiling with output_tiles, sequential_tile_sizes, "
+          "num_tiles_per_pid, or group_size");
+    }
+    ABSL_RETURN_IF_ERROR(VerifyTilingConfig(fusion_body, config.tiling()));
+  }
   return BlockLevelParameters::FromBlockLevelFusionConfig(config);
 }
 

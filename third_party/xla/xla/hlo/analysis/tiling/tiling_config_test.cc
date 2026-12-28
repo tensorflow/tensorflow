@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "xla/codegen/xtile/tiling_config.h"
+#include "xla/hlo/analysis/tiling/tiling_config.h"
 
 #include <cstdint>
 #include <memory>
@@ -24,7 +24,7 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/strings/string_view.h"
-#include "xla/codegen/xtile/xtile_config.pb.h"
+#include "xla/hlo/analysis/tiling/tiling_config.pb.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
@@ -33,7 +33,7 @@ limitations under the License.
 #include "xla/tsl/util/proto/parse_text_proto.h"
 #include "xla/tsl/util/proto/proto_matchers.h"
 
-namespace xla::xtile {
+namespace xla {
 namespace {
 
 using ::absl_testing::IsOkAndHolds;
@@ -1006,109 +1006,6 @@ TEST_F(TilingConfigVerifierTest,
   EXPECT_OK(VerifyTilingConfig(fusion, with_root_tiles));
 }
 
-TEST_F(TilingConfigVerifierTest, AcceptsLegacyOnlyBlockLevelFusionConfig) {
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
-                       ParseAndReturnVerifiedModule(kNegate));
-  BlockLevelFusionConfig config = ParseTextProtoOrDie(R"pb(
-    output_tiles { sizes: [ 4, 8 ] }
-  )pb");
-  EXPECT_OK(VerifyTilingConfig(*module->entry_computation(), config));
-}
-
-TEST_F(TilingConfigVerifierTest, AcceptsValidTilingInBlockLevelFusionConfig) {
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
-                       ParseAndReturnVerifiedModule(kNegate));
-  BlockLevelFusionConfig config = ParseTextProtoOrDie(R"pb(
-    tiling {
-      anchors {
-        instruction: "root"
-        output: [ 4, 8 ]
-      }
-    }
-  )pb");
-  EXPECT_OK(VerifyTilingConfig(*module->entry_computation(), config));
-}
-
-TEST_F(TilingConfigVerifierTest, RejectsTilingCombinedWithOutputTiles) {
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
-                       ParseAndReturnVerifiedModule(kNegate));
-  BlockLevelFusionConfig config = ParseTextProtoOrDie(R"pb(
-    output_tiles { sizes: [ 4, 8 ] }
-    tiling {
-      anchors {
-        instruction: "root"
-        output: [ 4, 8 ]
-      }
-    }
-  )pb");
-  EXPECT_THAT(
-      VerifyTilingConfig(*module->entry_computation(), config),
-      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("output_tiles")));
-}
-
-TEST_F(TilingConfigVerifierTest, RejectsTilingCombinedWithSequentialTileSizes) {
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
-                       ParseAndReturnVerifiedModule(kNegate));
-  BlockLevelFusionConfig config = ParseTextProtoOrDie(R"pb(
-    sequential_tile_sizes: 8
-    tiling {
-      anchors {
-        instruction: "root"
-        output: [ 4, 8 ]
-      }
-    }
-  )pb");
-  EXPECT_THAT(VerifyTilingConfig(*module->entry_computation(), config),
-              StatusIs(absl::StatusCode::kInvalidArgument,
-                       HasSubstr("sequential_tile_sizes")));
-}
-
-TEST_F(TilingConfigVerifierTest, RejectsTilingCombinedWithNumTilesPerPid) {
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
-                       ParseAndReturnVerifiedModule(kNegate));
-  BlockLevelFusionConfig config = ParseTextProtoOrDie(R"pb(
-    num_tiles_per_pid: 2
-    tiling {
-      anchors {
-        instruction: "root"
-        output: [ 4, 8 ]
-      }
-    }
-  )pb");
-  EXPECT_THAT(VerifyTilingConfig(*module->entry_computation(), config),
-              StatusIs(absl::StatusCode::kInvalidArgument,
-                       HasSubstr("num_tiles_per_pid")));
-}
-
-TEST_F(TilingConfigVerifierTest, RejectsTilingCombinedWithGroupSize) {
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
-                       ParseAndReturnVerifiedModule(kNegate));
-  BlockLevelFusionConfig config = ParseTextProtoOrDie(R"pb(
-    group_size: 2
-    tiling {
-      anchors {
-        instruction: "root"
-        output: [ 4, 8 ]
-      }
-    }
-  )pb");
-  EXPECT_THAT(
-      VerifyTilingConfig(*module->entry_computation(), config),
-      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("group_size")));
-}
-
-TEST_F(TilingConfigVerifierTest,
-       BlockLevelFusionConfigPropagatesInvalidTilingError) {
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
-                       ParseAndReturnVerifiedModule(kNegate));
-  BlockLevelFusionConfig config = ParseTextProtoOrDie(R"pb(
-    tiling {}
-  )pb");
-  EXPECT_THAT(
-      VerifyTilingConfig(*module->entry_computation(), config),
-      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("exactly one")));
-}
-
 TEST_F(TilingConfigVerifierTest,
        IgnoresDeadInstructionsAndControlDependencies) {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
@@ -1296,4 +1193,4 @@ TEST_F(TilingConfigBuilderTest, BuildRejectsMultipleSizingAnchors) {
                                         HasSubstr("one sizing anchor")));
 }
 }  // namespace
-}  // namespace xla::xtile
+}  // namespace xla

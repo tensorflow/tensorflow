@@ -13,8 +13,12 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#ifndef XLA_CODEGEN_XTILE_TILING_CONFIG_H_
-#define XLA_CODEGEN_XTILE_TILING_CONFIG_H_
+// Helpers for resolving, formatting, and structurally validating anchor-based
+// `TilingConfig` protos, plus `TilingConfigBuilder`. Does not check whether
+// tiles can propagate through the fusion body.
+
+#ifndef XLA_HLO_ANALYSIS_TILING_TILING_CONFIG_H_
+#define XLA_HLO_ANALYSIS_TILING_TILING_CONFIG_H_
 
 #include <cstdint>
 #include <optional>
@@ -26,11 +30,11 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
-#include "xla/codegen/xtile/xtile_config.pb.h"
+#include "xla/hlo/analysis/tiling/tiling_config.pb.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 
-namespace xla::xtile {
+namespace xla {
 
 struct AnchorRef {
   const HloInstruction* instruction = nullptr;
@@ -46,7 +50,7 @@ absl::StatusOr<AnchorRef> ResolveAnchorRef(const HloComputation& computation,
                                            absl::string_view ref);
 
 // Returns a canonical structural selector for `anchor` in `computation` (see
-// `TilingConfig::Anchor::instruction` in xtile_config.proto for syntax).
+// `TilingConfig::Anchor::instruction` in tiling_config.proto for syntax).
 // Uses root in preference to other selectors and never emits %name. Emits @I
 // for tuples only.
 absl::StatusOr<std::string> FormatAnchorRef(const HloComputation& computation,
@@ -66,10 +70,6 @@ absl::Status ValidateNotIndependentOutputRoot(const HloInstruction& root);
 // analysis separately checks whether the tiles can propagate through the body.
 absl::Status VerifyTilingConfig(const HloComputation& fusion,
                                 const TilingConfig& config);
-
-// Rejects mixed formats. Leaves legacy-only configs to their consumers.
-absl::Status VerifyTilingConfig(const HloComputation& fusion,
-                                const BlockLevelFusionConfig& config);
 
 // Builds a tiling config from instructions rather than HLO names. The fusion
 // body must outlive the builder and remain unchanged while building the config.
@@ -102,6 +102,6 @@ class TilingConfigBuilder {
   TilingConfig config_;
 };
 
-}  // namespace xla::xtile
+}  // namespace xla
 
-#endif  // XLA_CODEGEN_XTILE_TILING_CONFIG_H_
+#endif  // XLA_HLO_ANALYSIS_TILING_TILING_CONFIG_H_

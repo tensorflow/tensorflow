@@ -23,6 +23,7 @@ limitations under the License.
 #include <vector>
 
 #include "xla/codegen/xtile/xtile_config.pb.h"
+#include "xla/hlo/analysis/tiling/tiling_config.pb.h"
 
 namespace xla::xtile {
 

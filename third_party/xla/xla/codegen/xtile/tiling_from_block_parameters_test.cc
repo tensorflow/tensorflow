@@ -37,6 +37,7 @@ limitations under the License.
 #include "xla/codegen/xtile/xtile_config.pb.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/analysis/tiling/tiled_hlo.h"
+#include "xla/hlo/analysis/tiling/tiling_config.pb.h"
 #include "xla/hlo/analysis/tiling/tiling_space.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -1498,9 +1499,7 @@ ENTRY entry {
   ROOT fusion = f32[64,128] fusion(p0), kind=kCustom, calls=f
 }
 )hlo"));
-  const HloComputation& fusion_body = *module->entry_computation()
-                                           ->root_instruction()
-                                           ->fused_instructions_computation();
+  const HloComputation& fusion_body = FusionBody(*module);
 
   BlockLevelFusionConfig legacy_proto = ParseTextProtoOrDie(R"pb(
     output_tiles { sizes: [ 4, 8 ] }
@@ -1513,22 +1512,6 @@ ENTRY entry {
       ParseAndVerifyBlockLevelParameters(fusion_body, legacy_proto));
   EXPECT_EQ(legacy_params.tiling, std::nullopt);
   EXPECT_THAT(legacy_params.output_tile_sizes, ElementsAre(ElementsAre(4, 8)));
-
-  BlockLevelFusionConfig mixed_proto = ParseTextProtoOrDie(R"pb(
-    output_tiles { sizes: [ 4, 8 ] }
-    tiling {
-      anchors {
-        instruction: "root"
-        output: [ 4, 8 ]
-      }
-    }
-    num_warps: 4
-    num_ctas: 1
-    num_stages: 1
-  )pb");
-  EXPECT_THAT(ParseAndVerifyBlockLevelParameters(fusion_body, mixed_proto),
-              StatusIs(absl::StatusCode::kInvalidArgument,
-                       HasSubstr("Cannot combine tiling")));
 
   BlockLevelFusionConfig tiling_proto = ParseTextProtoOrDie(R"pb(
     tiling {
@@ -1553,6 +1536,67 @@ ENTRY entry {
   EXPECT_EQ(tiling_params.num_ctas, 2);
   EXPECT_EQ(tiling_params.num_stages, 3);
   EXPECT_EQ(tiling_params.kpack, 2);
+}
+
+TEST_F(GetTileTilingSpaceConcreteSizesTest,
+       ParseAndVerifyBlockLevelParametersRejectsMixedLegacyAndTiling) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+f {
+  p0 = f32[64,128] parameter(0)
+  ROOT neg = f32[64,128] negate(p0)
+}
+
+ENTRY entry {
+  p0 = f32[64,128] parameter(0)
+  ROOT fusion = f32[64,128] fusion(p0), kind=kCustom, calls=f
+}
+)hlo"));
+  const HloComputation& fusion_body = FusionBody(*module);
+  const BlockLevelFusionConfig base_tiling = ParseTextProtoOrDie(R"pb(
+    tiling {
+      anchors {
+        instruction: "root"
+        output: [ 4, 8 ]
+      }
+    }
+  )pb");
+  for (absl::string_view legacy_field : {
+           "output_tiles { sizes: [ 4, 8 ] }",
+           "sequential_tile_sizes: 8",
+           "num_tiles_per_pid: 2",
+           "group_size: 2",
+       }) {
+    SCOPED_TRACE(legacy_field);
+    BlockLevelFusionConfig mixed_proto = base_tiling;
+    mixed_proto.MergeFrom(
+        ParseTextProtoOrDie<BlockLevelFusionConfig>(legacy_field));
+    EXPECT_THAT(ParseAndVerifyBlockLevelParameters(fusion_body, mixed_proto),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("Cannot combine tiling")));
+  }
+}
+
+TEST_F(GetTileTilingSpaceConcreteSizesTest,
+       ParseAndVerifyBlockLevelParametersPropagatesInvalidTilingError) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+f {
+  p0 = f32[64,128] parameter(0)
+  ROOT neg = f32[64,128] negate(p0)
+}
+
+ENTRY entry {
+  p0 = f32[64,128] parameter(0)
+  ROOT fusion = f32[64,128] fusion(p0), kind=kCustom, calls=f
+}
+)hlo"));
+  BlockLevelFusionConfig invalid_tiling = ParseTextProtoOrDie(R"pb(
+    tiling {}
+  )pb");
+  EXPECT_THAT(
+      ParseAndVerifyBlockLevelParameters(FusionBody(*module), invalid_tiling),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("exactly one")));
 }
 
 TEST_F(GetTileTilingSpaceConcreteSizesTest,

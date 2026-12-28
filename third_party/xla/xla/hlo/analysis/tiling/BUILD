@@ -1,5 +1,6 @@
 load("//xla:xla.default.bzl", "xla_cc_test")
 load("//xla/tsl:tsl.bzl", "internal_visibility")
+load("//xla/tsl/platform:build_config.bzl", "tf_proto_library")
 load("//xla/tsl/platform:rules_cc.bzl", "cc_binary", "cc_library")
 
 package(
@@ -12,6 +13,54 @@ package_group(
     name = "friends",
     includes = [
         "//xla:friends",
+    ],
+)
+
+tf_proto_library(
+    name = "tiling_config_proto",
+    srcs = ["tiling_config.proto"],
+    make_default_target_header_only = True,
+)
+
+cc_library(
+    name = "tiling_config",
+    srcs = ["tiling_config.cc"],
+    hdrs = ["tiling_config.h"],
+    deps = [
+        ":tiling_config_proto_cc",
+        ":tiling_util",
+        "//xla:shape_util",
+        "//xla/hlo/ir:hlo",
+        "@com_google_absl//absl/algorithm:container",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/base:nullability",
+        "@com_google_absl//absl/container:flat_hash_set",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_macros",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/types:span",
+        "@llvm-project//llvm:Support",
+    ],
+)
+
+xla_cc_test(
+    name = "tiling_config_test",
+    srcs = ["tiling_config_test.cc"],
+    deps = [
+        ":tiling_config",
+        ":tiling_config_proto_cc",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/testlib:hlo_hardware_independent_test_base",
+        "//xla/hlo/testlib:verified_hlo_module",
+        "//xla/tsl/platform:test",
+        "//xla/tsl/util/proto:parse_text_proto",
+        "//xla/tsl/util/proto:proto_matchers",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest_main",
     ],
 )
 

@@ -13,7 +13,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
-#include "xla/codegen/xtile/tiling_config.h"
+#include "xla/hlo/analysis/tiling/tiling_config.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -33,14 +33,14 @@ limitations under the License.
 #include "absl/strings/strip.h"
 #include "absl/types/span.h"
 #include "llvm/ADT/SmallVector.h"
-#include "xla/codegen/xtile/xtile_config.pb.h"
+#include "xla/hlo/analysis/tiling/tiling_config.pb.h"
 #include "xla/hlo/analysis/tiling/tiling_util.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/shape.h"
 
-namespace xla::xtile {
+namespace xla {
 namespace {
 
 struct SplitIndex {
@@ -353,21 +353,6 @@ absl::Status VerifyTilingConfig(const HloComputation& fusion,
   return absl::OkStatus();
 }
 
-absl::Status VerifyTilingConfig(const HloComputation& fusion,
-                                const BlockLevelFusionConfig& config) {
-  if (!config.has_tiling()) {
-    return absl::OkStatus();
-  }
-  if (!config.output_tiles().empty() ||
-      !config.sequential_tile_sizes().empty() ||
-      config.num_tiles_per_pid() != 0 || config.group_size() != 0) {
-    return absl::InvalidArgumentError(
-        "Cannot combine tiling with output_tiles, sequential_tile_sizes, "
-        "num_tiles_per_pid, or group_size");
-  }
-  return VerifyTilingConfig(fusion, config.tiling());
-}
-
 absl::Status TilingConfigBuilder::AddAnchor(AnchorRef ref,
                                             absl::Span<const int64_t> output,
                                             absl::Span<const int64_t> extra) {
@@ -388,4 +373,4 @@ absl::StatusOr<TilingConfig> TilingConfigBuilder::Build() const {
   return config_;
 }
 
-}  // namespace xla::xtile
+}  // namespace xla
