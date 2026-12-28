@@ -27958,6 +27958,269 @@ ENTRY entry {
   EXPECT_GT(NumOfInstructions(dynamic_module.get(), HloOpcode::kAllGather), 0);
 }
 
+// On a rectangular mesh a transposed strip moves between mesh axes with
+// different shard counts, so that its shards have to be regrouped.
+TEST_P(SpmdPartitioningTest,
+       DusNarrowBoundaryUpdateOfTransposedSliceOnRectangularMesh) {
+  struct Case {
+    absl::string_view name;
+    int64_t num_devices;
+    int64_t num_collective_permutes;
+    absl::string_view hlo;
+  };
+  static constexpr Case kCases[] = {
+      // Two x shards of the source make one y shard of the strip.
+      {"shards_are_concatenated", /*num_devices=*/8,
+       /*num_collective_permutes=*/2, R"hlo(
+HloModule module
+
+ENTRY entry {
+  %dst = f32[4,32,32] parameter(0), sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+  %src = f32[4,32,32] parameter(1), sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+  %sl = f32[4,4,24] slice(%src), slice={[0:4], [4:8], [4:28]}, sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+  %tr = f32[4,24,4] transpose(%sl), dimensions={0,2,1}, sharding={devices=[1,4,2]<=[8]}
+  %c0 = s32[] constant(0)
+  %c4 = s32[] constant(4)
+  %c28 = s32[] constant(28)
+  ROOT %dus = f32[4,32,32] dynamic-update-slice(%dst, %tr, %c0, %c4, %c28), sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+})hlo"},
+      {"shards_are_concatenated_in_reverse", /*num_devices=*/8,
+       /*num_collective_permutes=*/2, R"hlo(
+HloModule module
+
+ENTRY entry {
+  %dst = f32[4,32,32] parameter(0), sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+  %src = f32[4,32,32] parameter(1), sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+  %sl = f32[4,4,24] slice(%src), slice={[0:4], [4:8], [4:28]}, sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+  %rev = f32[4,4,24] reverse(%sl), dimensions={2}, sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+  %tr = f32[4,24,4] transpose(%rev), dimensions={0,2,1}, sharding={devices=[1,4,2]<=[8]}
+  %c0 = s32[] constant(0)
+  %c4 = s32[] constant(4)
+  %c28 = s32[] constant(28)
+  ROOT %dus = f32[4,32,32] dynamic-update-slice(%dst, %tr, %c0, %c4, %c28), sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+})hlo"},
+      // The last x shard of the source is partial.
+      {"partial_shards_are_concatenated_in_reverse", /*num_devices=*/8,
+       /*num_collective_permutes=*/3, R"hlo(
+HloModule module
+
+ENTRY entry {
+  %dst = f32[4,34,34] parameter(0), sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+  %src = f32[4,34,34] parameter(1), sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+  %sl = f32[4,4,24] slice(%src), slice={[0:4], [5:9], [5:29]}, sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+  %rev = f32[4,4,24] reverse(%sl), dimensions={2}, sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+  %tr = f32[4,24,4] transpose(%rev), dimensions={0,2,1}, sharding={devices=[1,4,2]<=[8]}
+  %c0 = s32[] constant(0)
+  %c5 = s32[] constant(5)
+  %c30 = s32[] constant(30)
+  ROOT %dus = f32[4,34,34] dynamic-update-slice(%dst, %tr, %c0, %c5, %c30), sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+})hlo"},
+      // Same partial reversed regrouping with a non-monotonic device order so
+      // halo exchange must keep active devices 3 and 6 paired.
+      {"partial_shards_are_concatenated_in_reverse_non_monotonic",
+       /*num_devices=*/8, /*num_collective_permutes=*/3, R"hlo(
+HloModule module
+
+ENTRY entry {
+  %dst = f32[4,34,34] parameter(0), sharding={devices=[1,2,4]0,1,2,3,4,5,7,6}
+  %src = f32[4,34,34] parameter(1), sharding={devices=[1,2,4]0,1,2,3,4,5,7,6}
+  %sl = f32[4,4,24] slice(%src), slice={[0:4], [5:9], [5:29]}, sharding={devices=[1,2,4]0,1,2,3,4,5,7,6}
+  %rev = f32[4,4,24] reverse(%sl), dimensions={2}, sharding={devices=[1,2,4]0,1,2,3,4,5,7,6}
+  %tr = f32[4,24,4] transpose(%rev), dimensions={0,2,1}, sharding={devices=[1,4,2]0,4,1,5,2,7,3,6}
+  %c0 = s32[] constant(0)
+  %c5 = s32[] constant(5)
+  %c30 = s32[] constant(30)
+  ROOT %dus = f32[4,34,34] dynamic-update-slice(%dst, %tr, %c0, %c5, %c30), sharding={devices=[1,2,4]0,1,2,3,4,5,7,6}
+})hlo"},
+      // Each y shard of the source is cut into two x shards of the strip.
+      {"shards_are_cut", /*num_devices=*/8, /*num_collective_permutes=*/2,
+       R"hlo(
+HloModule module
+
+ENTRY entry {
+  %dst = f32[4,32,32] parameter(0), sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+  %src = f32[4,32,32] parameter(1), sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+  %sl = f32[4,24,4] slice(%src), slice={[0:4], [4:28], [4:8]}, sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+  %tr = f32[4,4,24] transpose(%sl), dimensions={0,2,1}, sharding={devices=[1,4,2]<=[8]}
+  %c0 = s32[] constant(0)
+  %c4 = s32[] constant(4)
+  %c28 = s32[] constant(28)
+  ROOT %dus = f32[4,32,32] dynamic-update-slice(%dst, %tr, %c0, %c28, %c4), sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+})hlo"},
+      {"shards_are_cut_in_reverse", /*num_devices=*/8,
+       /*num_collective_permutes=*/2, R"hlo(
+HloModule module
+
+ENTRY entry {
+  %dst = f32[4,32,32] parameter(0), sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+  %src = f32[4,32,32] parameter(1), sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+  %sl = f32[4,24,4] slice(%src), slice={[0:4], [4:28], [4:8]}, sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+  %rev = f32[4,24,4] reverse(%sl), dimensions={1}, sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+  %tr = f32[4,4,24] transpose(%rev), dimensions={0,2,1}, sharding={devices=[1,4,2]<=[8]}
+  %c0 = s32[] constant(0)
+  %c4 = s32[] constant(4)
+  %c28 = s32[] constant(28)
+  ROOT %dus = f32[4,32,32] dynamic-update-slice(%dst, %tr, %c0, %c28, %c4), sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+})hlo"},
+      // 4:1 ratio: four x shards of the source make one y shard of the strip.
+      {"shards_are_concatenated_4_to_1", /*num_devices=*/16,
+       /*num_collective_permutes=*/4, R"hlo(
+HloModule module
+
+ENTRY entry {
+  %dst = f32[4,32,32] parameter(0), sharding={devices=[1,2,8]<=[8,2]T(1,0)}
+  %src = f32[4,32,32] parameter(1), sharding={devices=[1,2,8]<=[8,2]T(1,0)}
+  %sl = f32[4,4,24] slice(%src), slice={[0:4], [4:8], [4:28]}, sharding={devices=[1,2,8]<=[8,2]T(1,0)}
+  %tr = f32[4,24,4] transpose(%sl), dimensions={0,2,1}, sharding={devices=[1,8,2]<=[16]}
+  %c0 = s32[] constant(0)
+  %c4 = s32[] constant(4)
+  %c28 = s32[] constant(28)
+  ROOT %dus = f32[4,32,32] dynamic-update-slice(%dst, %tr, %c0, %c4, %c28), sharding={devices=[1,2,8]<=[8,2]T(1,0)}
+})hlo"},
+      // 4:1 ratio: each y shard of the source is cut into four x shards.
+      {"shards_are_cut_4_to_1", /*num_devices=*/16,
+       /*num_collective_permutes=*/4, R"hlo(
+HloModule module
+
+ENTRY entry {
+  %dst = f32[4,32,32] parameter(0), sharding={devices=[1,2,8]<=[8,2]T(1,0)}
+  %src = f32[4,32,32] parameter(1), sharding={devices=[1,2,8]<=[8,2]T(1,0)}
+  %sl = f32[4,24,4] slice(%src), slice={[0:4], [4:28], [4:8]}, sharding={devices=[1,2,8]<=[8,2]T(1,0)}
+  %tr = f32[4,4,24] transpose(%sl), dimensions={0,2,1}, sharding={devices=[1,8,2]<=[16]}
+  %c0 = s32[] constant(0)
+  %c4 = s32[] constant(4)
+  %c28 = s32[] constant(28)
+  ROOT %dus = f32[4,32,32] dynamic-update-slice(%dst, %tr, %c0, %c28, %c4), sharding={devices=[1,2,8]<=[8,2]T(1,0)}
+})hlo"},
+  };
+  for (const Case& c : kCases) {
+    SCOPED_TRACE(c.name);
+    absl::StatusOr<std::unique_ptr<HloModule>> module =
+        PartitionAndCheckValues(c.hlo, c.num_devices,
+                                /*reference_module=*/"",
+                                /*enable_enzyme_opt=*/true);
+    EXPECT_OK(module);
+    if (!module.ok()) {
+      continue;
+    }
+    EXPECT_EQ(NumOfInstructions(module->get(), HloOpcode::kAllGather), 0);
+    EXPECT_EQ(NumOfInstructions(module->get(), HloOpcode::kAllReduce), 0);
+    EXPECT_EQ(NumOfInstructions(module->get(), HloOpcode::kAllToAll), 0);
+    EXPECT_EQ(NumOfInstructions(module->get(), HloOpcode::kCollectivePermute),
+              c.num_collective_permutes);
+  }
+
+  // Transposing an unsharded source dimension onto a partitioned dimension does
+  // not fan out into one collective-permute per target shard.
+  absl::string_view unsharded_source_hlo = R"hlo(
+HloModule module
+
+ENTRY entry {
+  %dst = f32[32,32,4] parameter(0), sharding={devices=[2,4,1]<=[8]}
+  %src = f32[32,32,4] parameter(1), sharding={devices=[2,4,1]<=[8]}
+  %sl = f32[4,4,4] slice(%src), slice={[0:4], [0:4], [0:4]}, sharding={devices=[2,4,1]<=[8]}
+  %tr = f32[4,4,4] transpose(%sl), dimensions={0,2,1}, sharding={devices=[2,1,4]<=[8]}
+  %c0 = s32[] constant(0)
+  ROOT %dus = f32[32,32,4] dynamic-update-slice(%dst, %tr, %c0, %c0, %c0), sharding={devices=[2,4,1]<=[8]}
+})hlo";
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> unsharded_module,
+      PartitionComputation(unsharded_source_hlo, /*num_devices=*/8,
+                           /*options=*/{}, /*enable_enzyme_opt=*/true));
+  EXPECT_LT(
+      NumOfInstructions(unsharded_module.get(), HloOpcode::kCollectivePermute),
+      4);
+
+  // Extracting a tiny slice out of a huge source declines regrouping instead of
+  // sending full [4,4,16384] source shards across the mesh before cropping.
+  absl::string_view oversized_source_hlo = R"hlo(
+HloModule module
+
+ENTRY entry {
+  %dst = f32[4,32,32] parameter(0), sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+  %src = f32[4,32,65536] parameter(1), sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+  %sl = f32[4,4,24] slice(%src), slice={[0:4], [4:8], [32756:32780]}, sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+  %tr = f32[4,24,4] transpose(%sl), dimensions={0,2,1}, sharding={devices=[1,4,2]<=[8]}
+  %c0 = s32[] constant(0)
+  %c4 = s32[] constant(4)
+  %c28 = s32[] constant(28)
+  %dus = f32[4,32,32] dynamic-update-slice(%dst, %tr, %c0, %c4, %c28), sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+  ROOT %out = (f32[4,32,32], f32[4,24,4]) tuple(%dus, %tr), sharding={{devices=[1,2,4]<=[4,2]T(1,0)}, {devices=[1,4,2]<=[8]}}
+})hlo";
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> oversized_module,
+      PartitionComputation(oversized_source_hlo, /*num_devices=*/8,
+                           /*options=*/{}, /*enable_enzyme_opt=*/true));
+  for (const HloInstruction* inst :
+       oversized_module->entry_computation()->instructions()) {
+    if (inst->opcode() == HloOpcode::kCollectivePermute) {
+      // Only the live slice's [4,2,*] permutes should exist, not [4,4,16384]
+      // regrouping permutes from ExtractSourceView.
+      EXPECT_NE(inst->shape().dimensions(1), 4) << inst->ToString();
+    }
+  }
+
+  // Regrouping early exits: non-divisible shard counts, indivisible shard cut,
+  // and multiple mismatched partitioned dimensions decline regrouping cleanly.
+  struct FallbackCase {
+    absl::string_view name;
+    int64_t num_devices;
+    absl::string_view hlo;
+  };
+  static constexpr FallbackCase kFallbackCases[] = {
+      {"non_divisible_shard_counts", /*num_devices=*/6, R"hlo(
+HloModule module
+
+ENTRY entry {
+  %dst = f32[4,24,24] parameter(0), sharding={devices=[1,2,3]<=[6]}
+  %src = f32[4,24,24] parameter(1), sharding={devices=[1,2,3]<=[6]}
+  %sl = f32[4,4,18] slice(%src), slice={[0:4], [4:8], [3:21]}, sharding={devices=[1,2,3]<=[6]}
+  %tr = f32[4,18,4] transpose(%sl), dimensions={0,2,1}, sharding={devices=[1,3,2]<=[6]}
+  %c0 = s32[] constant(0)
+  %c3 = s32[] constant(3)
+  %c20 = s32[] constant(20)
+  ROOT %dus = f32[4,24,24] dynamic-update-slice(%dst, %tr, %c0, %c3, %c20), sharding={devices=[1,2,3]<=[6]}
+})hlo"},
+      {"indivisible_shard_cut", /*num_devices=*/8, R"hlo(
+HloModule module
+
+ENTRY entry {
+  %dst = f32[4,34,34] parameter(0), sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+  %src = f32[4,34,34] parameter(1), sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+  %sl = f32[4,24,4] slice(%src), slice={[0:4], [5:29], [5:9]}, sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+  %tr = f32[4,4,24] transpose(%sl), dimensions={0,2,1}, sharding={devices=[1,4,2]<=[8]}
+  %c0 = s32[] constant(0)
+  %c5 = s32[] constant(5)
+  %c30 = s32[] constant(30)
+  ROOT %dus = f32[4,34,34] dynamic-update-slice(%dst, %tr, %c0, %c30, %c5), sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+})hlo"},
+      {"two_mismatched_partitioned_dims", /*num_devices=*/16, R"hlo(
+HloModule module
+
+ENTRY entry {
+  %dst = f32[2,16,16,16] parameter(0), sharding={devices=[1,2,4,2]<=[16]}
+  %src = f32[2,16,16,16] parameter(1), sharding={devices=[1,2,4,2]<=[16]}
+  %sl = f32[2,12,12,4] slice(%src), slice={[0:2], [2:14], [2:14], [0:4]}, sharding={devices=[1,2,4,2]<=[16]}
+  %tr = f32[2,12,12,4] transpose(%sl), dimensions={0,2,1,3}, sharding={devices=[1,4,2,2]<=[16]}
+  %c0 = s32[] constant(0)
+  %c2 = s32[] constant(2)
+  %c12 = s32[] constant(12)
+  ROOT %dus = f32[2,16,16,16] dynamic-update-slice(%dst, %tr, %c0, %c2, %c2, %c12), sharding={devices=[1,2,4,2]<=[16]}
+})hlo"},
+  };
+  for (const FallbackCase& c : kFallbackCases) {
+    SCOPED_TRACE(c.name);
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<HloModule> fallback_module,
+        PartitionComputation(c.hlo, c.num_devices, /*options=*/{},
+                             /*enable_enzyme_opt=*/true));
+    EXPECT_GT(
+        NumOfInstructions(fallback_module.get(), HloOpcode::kAllGather) +
+            NumOfInstructions(fallback_module.get(), HloOpcode::kAllToAll),
+        0);
+  }
+}
+
 // A mask built from the indices along a dimension selects between two strips.
 // Along the partitioned dimension every shard has to see its own indices.
 TEST_P(SpmdPartitioningTest, DusNarrowBoundaryUpdateMaskedByIndices) {
