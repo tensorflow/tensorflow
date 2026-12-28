@@ -194,8 +194,8 @@ LogicalResult SqueezeInsertTile(::xla::xtile::InsertTileOp op,
 
   Value src = SqueezeTensorValue(rewriter, op.getSource(), squeeze_dims);
   rewriter.replaceOpWithNewOp<::xla::xtile::InsertTileOp>(
-      op, src, op.getDestination(), op.getOffsets(), op.getFullTileShape(),
-      op.getStrides());
+      op, src, op.getDestination(), op.getOffsets(), op.getFullTileShapeAttr(),
+      op.getStridesAttr(), op.getUpperBounds());
   return success();
 }
 

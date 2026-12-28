@@ -362,6 +362,10 @@ struct ConvertInsertTile
   mlir::LogicalResult matchAndRewrite(
       xtile::InsertTileOp op, OpAdaptor adaptor,
       mlir::ConversionPatternRewriter& rewriter) const override {
+    if (!op.getUpperBounds().empty()) {
+      return rewriter.notifyMatchFailure(
+          op, "dynamic upper_bounds not supported in CPU vectorization");
+    }
     mlir::Location loc = op.getLoc();
     Value source_vector = adaptor.getSource();
     mlir::VectorType source_vector_type =

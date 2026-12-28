@@ -146,8 +146,13 @@ def TTXLA_InsertOp : TTXLA_OpWithOffsetSizesAndStrides<"insert"> {
     insert. Shape and minor-to-major layout specify the layout of the
     destination pointer.
 
+    When `upper_bounds` is provided (one index per destination dimension),
+    elements whose index lies outside `[0, min(dst_shape[d], upper_bounds[d]))`
+    in any dimension are not written.
+
     Assembly format:
-      %src into %dst as memref<...> [%offsets] [%sizes] [%strides] : tensor_type
+      %src into %dst as memref<...> [%offsets] [%sizes] [%strides]
+      (upper_bounds [%upper_bounds])? : tensor_type
 
     Example:
       ```
@@ -160,11 +165,13 @@ def TTXLA_InsertOp : TTXLA_OpWithOffsetSizesAndStrides<"insert"> {
     OpBuilder<(ins "Value":$src, "Value":$dst,
       "ValueRange":$offsets, "ArrayRef<int64_t>":$sizes,
       "ArrayRef<int64_t>":$strides, "ArrayRef<int64_t>":$dst_shape,
-      "ArrayRef<int64_t>":$dst_layout)>,
+      "ArrayRef<int64_t>":$dst_layout,
+      CArg<"ValueRange", "{}">:$upper_bounds)>,
     OpBuilder<(ins "Value":$src, "Value":$dst,
       "ArrayRef<OpFoldResult>":$offsets, "ArrayRef<int64_t>":$sizes,
       "ArrayRef<int64_t>":$strides, "ArrayRef<int64_t>":$dst_shape,
-      "ArrayRef<int64_t>":$dst_layout)>
+      "ArrayRef<int64_t>":$dst_layout,
+      CArg<"ValueRange", "{}">:$upper_bounds)>
   ];
 
   let arguments = (ins
@@ -173,6 +180,7 @@ def TTXLA_InsertOp : TTXLA_OpWithOffsetSizesAndStrides<"insert"> {
     Variadic<Index>:$offsets,
     Variadic<Index>:$sizes,
     Variadic<Index>:$strides,
+    Variadic<Index>:$upper_bounds,
     DenseI64ArrayAttr:$static_offsets,
     DenseI64ArrayAttr:$static_sizes,
     DenseI64ArrayAttr:$static_strides,
@@ -186,6 +194,7 @@ def TTXLA_InsertOp : TTXLA_OpWithOffsetSizesAndStrides<"insert"> {
     custom<DynamicIndexList>($offsets, $static_offsets)
     custom<DynamicIndexList>($sizes, $static_sizes)
     custom<DynamicIndexList>($strides, $static_strides)
+    (`upper_bounds` `[` $upper_bounds^ `]`)?
     attr-dict `:` type($src)
   }];
 

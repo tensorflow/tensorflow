@@ -543,7 +543,9 @@ class RewriteInsert : public mlir::OpRewritePattern<InsertOp> {
     SmallVector<unsigned> reduced_dims = to_vector(*reduction_mask);
     absl::c_sort(reduced_dims);
 
-    if (CanUseTma(op, allow_tma_, num_stages_, dst_shape, sizes, strides,
+    const bool has_upper_bounds = !op.getUpperBounds().empty();
+    if (!has_upper_bounds &&
+        CanUseTma(op, allow_tma_, num_stages_, dst_shape, sizes, strides,
                   offsets, op.getDst(), dst_layout)) {
       if (auto result = CanonicalizeTileStrides(strides, sizes, dst_shape);
           !result.ok()) {
@@ -583,7 +585,8 @@ class RewriteInsert : public mlir::OpRewritePattern<InsertOp> {
       DescriptorStoreOp::create(
           builder, cast_to_tensor_desc.getResult(0), src,
           xtriton::IndexCast(builder, builder.getI32Type(), ordered_offsets));
-    } else if (TdmAllowed(CanUseTdm(
+    } else if (!has_upper_bounds &&
+               TdmAllowed(CanUseTdm(
                    allow_tdm_, dst_shape, sizes, strides, dst_layout, offsets,
                    tile_type.getElementType().getIntOrFloatBitWidth()))) {
       SmallVector<int64_t> singleton_dims =
@@ -615,7 +618,7 @@ class RewriteInsert : public mlir::OpRewritePattern<InsertOp> {
     } else {
       auto [ptr, mask] = xtriton::CreateTensorOfPointersAndMask(
           builder, op.getDst(), dst_shape, dst_layout, offsets, sizes, strides,
-          reduced_dims, tile_shape);
+          reduced_dims, tile_shape, op.getUpperBounds());
       StoreOp::create(builder, ptr, op.getSrc(), mask);
     }
     rewriter.eraseOp(op);

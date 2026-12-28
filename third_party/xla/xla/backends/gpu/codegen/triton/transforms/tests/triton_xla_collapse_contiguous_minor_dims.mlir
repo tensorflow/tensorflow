@@ -489,3 +489,20 @@ func.func @non_default_layout_rank_reduced_collapsed_dim(%arg0: !tt.ptr<f32>) ->
       [0, 0, 0] [1, 64, 2] [1, 1, 1] : tensor<64x2xf32>
   return %0 : tensor<64x2xf32>
 }
+
+// -----
+
+// CHECK-LABEL: func.func @insert_with_upper_bounds_not_collapsed
+// CHECK-SAME:  (%[[SRC:.*]]: tensor<4x2xf32>, %[[DST:.*]]: !tt.ptr<f32>, %[[UB0:.*]]: index, %[[UB1:.*]]: index) {
+// CHECK-NOT:    tt.reshape
+// CHECK:        triton_xla.insert %[[SRC]] into %[[DST]]
+// CHECK-SAME:       as memref<8x2xf32, #xtile.layout<[1, 0]>>
+// CHECK-SAME:       [0, 0] [4, 2] [1, 1] upper_bounds[%[[UB0]], %[[UB1]]] : tensor<4x2xf32>
+// CHECK:        return
+func.func @insert_with_upper_bounds_not_collapsed(
+    %src: tensor<4x2xf32>, %dst: !tt.ptr<f32>, %ub0: index, %ub1: index) {
+  triton_xla.insert %src into %dst
+      as memref<8x2xf32, #xtile.layout<[1, 0]>>
+      [0, 0] [4, 2] [1, 1] upper_bounds[%ub0, %ub1] : tensor<4x2xf32>
+  return
+}

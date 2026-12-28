@@ -200,6 +200,21 @@ func.func @incorrect_rank_reduction_insert(%src: tensor<24xf32>, %dst: memref<16
 
 // -----
 
+func.func @valid_upper_bounds_insert(%src: tensor<32xf32>, %dst: memref<64xf32>, %offset: index, %ub: index) {
+  xtile.insert %src into %dst[%offset][32][1] upper_bounds[%ub] : tensor<32xf32> -> memref<64xf32>
+  return
+}
+
+// -----
+
+func.func @incorrect_upper_bounds_count_insert(%src: tensor<32xf32>, %dst: memref<64xf32>, %offset: index, %ub: index) {
+  // expected-error@+1 {{upper_bounds count (2) must match destination rank (1)}}
+  xtile.insert %src into %dst[%offset][32][1] upper_bounds[%ub, %ub] : tensor<32xf32> -> memref<64xf32>
+  return
+}
+
+// -----
+
 func.func @type_mismatch_insert(%src: tensor<24xf64>, %dst: memref<1024xf32>) {
   %offset = arith.constant 0 : index
   // expected-error@+1 {{buffer element type: 'f32' does not match element type of tile: 'f64'}}

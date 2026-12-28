@@ -470,5 +470,45 @@ TEST_F(EmitterHelpersTest,
   ASSERT_TRUE(tile);
   EXPECT_FALSE(mask_tile);
 }
+
+TEST_F(EmitterHelpersTest,
+       CreateTensorOfPointersAndMaskClampsDynamicUpperBounds) {
+  auto [entry_block, mlir_module] = CreateModuleAndEntryBlock(
+      {mlir::LLVM::LLVMPointerType::get(&context_, 1),
+       mlir::IndexType::get(&context_), mlir::IndexType::get(&context_)});
+  mlir::ImplicitLocOpBuilder builder(mlir_module->getLoc(), entry_block,
+                                     entry_block->begin());
+
+  mlir::Value base_ptr = entry_block->getArgument(0);
+  mlir::Value ub_0 = entry_block->getArgument(1);
+  mlir::Value ub_1 = entry_block->getArgument(2);
+  mlir::Value offset_0 =
+      mlir::arith::ConstantIndexOp::create(builder, 2).getResult();
+  mlir::Value offset_1 =
+      mlir::arith::ConstantIndexOp::create(builder, 48).getResult();
+
+  auto [ptr_tile, mask_tile] = xgt::CreateTensorOfPointersAndMask(
+      builder, base_ptr, /*original_shape=*/{4, 64}, /*layout=*/{1, 0},
+      /*offsets=*/{offset_0, offset_1}, /*sizes=*/{1, 32}, /*strides=*/{1, 1},
+      /*reduced_dims=*/{0}, /*tile_shape=*/{32},
+      /*upper_bounds=*/{ub_0, ub_1});
+  ASSERT_TRUE(ptr_tile);
+  ASSERT_TRUE(mask_tile);
+
+  // Both the reduced dim and the retained dim clamp their dynamic upper bound
+  // to [0, original_shape[dim]] via maxsi + minsi.
+  int maxsi_count = 0;
+  int minsi_count = 0;
+  for (mlir::Operation& op : entry_block->getOperations()) {
+    if (mlir::isa<mlir::arith::MaxSIOp>(op)) {
+      ++maxsi_count;
+    }
+    if (mlir::isa<mlir::arith::MinSIOp>(op)) {
+      ++minsi_count;
+    }
+  }
+  EXPECT_EQ(maxsi_count, 2);
+  EXPECT_EQ(minsi_count, 2);
+}
 }  // namespace
 }  // namespace xla::gpu

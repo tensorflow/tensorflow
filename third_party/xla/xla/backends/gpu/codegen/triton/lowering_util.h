@@ -116,6 +116,11 @@ bool IsGuaranteedInBounds(mlir::Value offset, int64_t tile_size,
 //      original_shape.size() == sizes.size()
 //      original_shape.size() == strides.size()
 //      original_shape.size() == reduced_dims.size() + tile_shape.size()
+//      upper_bounds.empty() || upper_bounds.size() == original_shape.size()
+//
+// When `upper_bounds` is non-empty, each dimension `d` is masked against
+// `[0, clamp(upper_bounds[d], 0, original_shape[d]))` instead of
+// `[0, original_shape[d])`.
 //
 // Returns a pair of tensors:
 // - The first tensor is a tensor of pointers to load/store.
@@ -129,7 +134,8 @@ std::pair<mlir::Value, mlir::Value> CreateTensorOfPointersAndMask(
     llvm::ArrayRef<int64_t> sizes,           //
     llvm::ArrayRef<int64_t> strides,         //
     llvm::ArrayRef<unsigned> reduced_dims,   //
-    llvm::ArrayRef<int64_t> tile_shape);
+    llvm::ArrayRef<int64_t> tile_shape,      //
+    mlir::ValueRange upper_bounds = {});
 
 }  // namespace xla::gpu::triton
 

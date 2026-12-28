@@ -211,7 +211,7 @@ mlir::LogicalResult RewriteInsertTileOp(InsertTileOp op,
   mlir::Value ext_i8 = PackToMemoryStorage(rewriter, loc, op.getSource());
   rewriter.replaceOpWithNewOp<InsertTileOp>(
       op, ext_i8, i8_dest, op.getOffsets(), op.getFullTileShapeAttr(),
-      op.getStridesAttr());
+      op.getStridesAttr(), op.getUpperBounds());
   return mlir::success();
 }
 

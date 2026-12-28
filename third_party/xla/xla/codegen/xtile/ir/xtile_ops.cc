@@ -703,7 +703,15 @@ mlir::TypedValue<mlir::RankedTensorType> InsertTileOp::getTile() {
   return getSource();
 }
 
-mlir::LogicalResult InsertTileOp::verify() { return VerifyBufferOp(*this); }
+mlir::LogicalResult InsertTileOp::verify() {
+  if (!getUpperBounds().empty() &&
+      getUpperBounds().size() != getDestination().getType().getRank()) {
+    return emitOpError() << "upper_bounds count (" << getUpperBounds().size()
+                         << ") must match destination rank ("
+                         << getDestination().getType().getRank() << ")";
+  }
+  return VerifyBufferOp(*this);
+}
 
 llvm::SmallVector<int64_t> MaskOp::getMaskedDimensions() {
   llvm::SmallVector<int64_t> masked_dimensions;

@@ -37,3 +37,16 @@ tt.func @xla_triton_insert(%src: tensor<16x64xbf16>, %dst: !tt.ptr<bf16>, %j: in
     [%j, 0][16, 64][1, 1] : tensor<16x64xbf16>
   tt.return
 }
+
+// CHECK-LABEL: @xla_triton_insert_with_upper_bounds
+// CHECK-SAME: (%{{.*}}: tensor<16x64xbf16>, %{{.*}}: !tt.ptr<bf16>, %{{.*}}: index, %[[UB0:.*]]: index, %[[UB1:.*]]: index)
+tt.func @xla_triton_insert_with_upper_bounds(
+    %src: tensor<16x64xbf16>, %dst: !tt.ptr<bf16>,
+    %j: index, %ub0: index, %ub1: index) {
+  // CHECK: triton_xla.insert
+  // CHECK-SAME: upper_bounds[%[[UB0]], %[[UB1]]]
+  triton_xla.insert %src into %dst
+    as memref<512x128xbf16, #xtile.layout<[0, 1]>>
+    [%j, 0][16, 64][1, 1] upper_bounds[%ub0, %ub1] : tensor<16x64xbf16>
+  tt.return
+}

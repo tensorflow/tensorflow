@@ -262,3 +262,27 @@ xtile.entry_func @transpose_with_layout(
 // CHECK-SAME: (%[[ARG0:[a-zA-Z0-9_]*]]: memref<128x256x2xf32, #xtile.layout<[2, 0, 1]>>,
 // CHECK-SAME: %[[ARG1:[a-zA-Z0-9_]*]]: memref<128x256x2xf32>,
 // CHECK-SAME: %[[ARG2:[a-zA-Z0-9_]*]]: index)
+
+// -----
+
+xtile.entry_func @insert_with_upper_bounds(
+    %arg0: memref<128x256xcomplex<f32>>,
+    %arg1: memref<128x256xcomplex<f32>>,
+    %arg2: index) {
+  %c0 = arith.constant 0 : index
+  %c10 = arith.constant 10 : index
+  %ub = arith.addi %arg2, %c10 : index
+  %tile = xtile.extract %arg0[%c0, %c0] [1, 4] [1, 1]
+    : memref<128x256xcomplex<f32>> -> tensor<1x4xcomplex<f32>>
+  xtile.insert %tile into %arg1[%c0, %arg2] [1, 4] [1, 1]
+    upper_bounds[%ub, %ub]
+    : tensor<1x4xcomplex<f32>> -> memref<128x256xcomplex<f32>>
+  xtile.return
+}
+
+// CHECK-LABEL: xtile.entry_func @insert_with_upper_bounds
+// CHECK-SAME: (%[[ARG0:[^:]+]]: memref<128x256x2xf32>, %[[ARG1:[^:]+]]: memref<128x256x2xf32>, %[[ARG2:[^:]+]]: index)
+// CHECK-DAG: %[[C2:.*]] = arith.constant 2 : index
+// CHECK-DAG: %[[C0:.*]] = arith.constant 0 : index
+// CHECK:     %[[UB:.*]] = arith.addi %[[ARG2]], %{{.*}} : index
+// CHECK:     xtile.insert %{{.*}} into %[[ARG1]][%[[C0]], %[[ARG2]], %[[C0]]] [1, 4, 2] [1, 1, 1] upper_bounds[%[[UB]], %[[UB]], %[[C2]]] : tensor<1x4x2xf32> -> memref<128x256x2xf32>
