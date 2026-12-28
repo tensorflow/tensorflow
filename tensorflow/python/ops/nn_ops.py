@@ -1120,8 +1120,9 @@ def convolution(
       "NC" (default), or `[batch_size, in_channels] + input_spatial_shape` if
       data_format starts with "NC".
     filter: An (N+2)-D `Tensor` with the same type as `input` and shape
-      `spatial_filter_shape + [in_channels / groups, out_channels]`, where
-      `groups` is 1 for an ungrouped convolution.
+      `spatial_filter_shape + [filter_channels, out_channels]`. Normally,
+      `filter_channels` equals `in_channels`. For grouped convolution, the
+      number of groups is `in_channels // filter_channels`.
     padding: A string, either `"VALID"` or `"SAME"`. The padding algorithm.
       `"valid"` means no padding. `"same"` results in padding evenly to the
       left/right or up/down of the input such that output has the same
@@ -2341,7 +2342,7 @@ def conv1d_v2(
   Normally, `filter_channels` equals `in_channels`. On devices that support
   grouped convolution, `filter_channels` can be a smaller divisor of
   `in_channels`. The number of groups is inferred as
-  `in_channels / filter_channels` and must divide `out_channels` evenly.
+  `in_channels // filter_channels` and must divide `out_channels` evenly.
 
   Internally, this op reshapes the input tensors and invokes `tf.nn.conv2d`.
   For example, if `data_format` does not start with `"NC"`, a tensor of shape
