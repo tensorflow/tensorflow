@@ -993,7 +993,7 @@ OpLevelCostEstimator::ConvolutionDimensionsFromInputs(
   const auto padding = GetPadding(op_info);
   int64_t sx = strides[x_index];
   int64_t sy = strides[y_index];
-  if (sx == 0 || sy == 0) {
+  if (sx <= 0 || sy <= 0) {
     LOG(WARNING) << "Stride must be > 0 for Height and Width, but got (" << sy
                  << ", " << sx << "): " << op_info.DebugString();
     sx = 1;
