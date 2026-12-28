@@ -645,6 +645,88 @@ def InsertTileOp : XTile_Op<"insert", [TiledBufferInterface]> {
   let hasVerifier = 1;
 }
 
+def ScatterOp : XTile_Op<"scatter", [AttrSizedOperandSegments]> {
+  let summary = "Write a 1D batch of tiles into a memref.";
+  let description = [{
+    Writes `B` slices from `source` (static shape `[B, T_0, ..., T_last]`, rank
+    `R + 1`) into `destination` (rank `R`, static shape `[D_0, ..., D_last]`).
+
+    `offsets` has one entry per dimension `d` of `destination`: either a scalar
+    `index` (shared across all `B` slices) or a 1D signless integer tensor of
+    shape `[B]` (one offset per slice). Slice `b` writes element
+    `source[b, i_0, ..., i_last]` to
+    `destination[..., offsets[d][b] + i_d, ...]` (unit stride along every
+    dimension).
+
+    If `mask` (shape `[B]`, element type `i1`) is present, slices where
+    `mask[b]` is false are skipped. Lowerings must never write memory outside
+    `destination`; elements whose coordinate in any dimension `d` falls outside
+    `[0, D_d)` are masked.
+
+    If `unique` is true, all destination coordinates written by the operation
+    (across both batch positions and program instances) are guaranteed to be
+    distinct, allowing non-atomic stores and non-atomic read-modify-write.
+    Otherwise, writes and read-modify-write updates must be atomic.
+
+    If the optional `combiner` region is present, it specifies an elementwise
+    reduction `(%current, %update) -> %combined` (terminated by `xtile.yield`)
+    applied to each destination element instead of overwriting it.
+
+    Examples:
+
+    ```mlir
+    // Scatter overwrite with unique indices (lowers to non-atomic `tt.store`).
+    xtile.scatter %val into %dst[%idx, %off : tensor<4xi32>, index]
+      <unique = true> : tensor<4x1x32xf32> -> memref<200x64xf32>
+
+    // Masked scatter add with non-unique indices (`tt.atomic_rmw fadd`).
+    xtile.scatter %val into %dst[%idx, %off : tensor<4xi32>, index]
+      mask %m : tensor<4xi1> : tensor<4x1x32xf32> -> memref<200x64xf32> {
+    ^bb0(%cur: tensor<f32>, %upd: tensor<f32>):
+      %sum = stablehlo.add %cur, %upd : tensor<f32>
+      xtile.yield %sum : tensor<f32>
+    }
+    ```
+  }];
+
+  let arguments = (ins
+    // Source tensor of shape `[B, T0, ..., T_last]` to write.
+    AnyRankedTensor:$source,
+    // Destination buffer of rank `R` to write slices into.
+    AnyMemRef:$destination,
+    // One offset per dimension of `destination`: either a scalar `index` or a
+    // 1D signless integer tensor of shape `[B]`.
+    Variadic<AnyTypeOf<[Index, AnyRankedTensor]>>:$offsets,
+    // Optional 1D `i1` mask of shape `[B]`; false lanes are skipped.
+    Optional<AnyRankedTensor>:$mask,
+    // True if all written destination coordinates are guaranteed distinct
+    // across batch positions and programs (allows non-atomic updates).
+    DefaultValuedAttr<BoolAttr, "false">:$unique
+  );
+
+  let results = (outs);
+
+  let regions = (region MaxSizedRegion<1>:$combiner);
+
+  let assemblyFormat = [{
+    $source `into` $destination `[` $offsets `:` type($offsets) `]`
+    (`mask` $mask^ `:` type($mask))?
+    prop-dict attr-dict `:` type($source) `->` type($destination)
+    ($combiner^)?
+  }];
+
+  let extraClassDeclaration = [{
+    int64_t getBatchSize() {
+      return getSource().getType().getDimSize(0);
+    }
+    llvm::ArrayRef<int64_t> getTileShape() {
+      return getSource().getType().getShape().drop_front();
+    }
+  }];
+
+  let hasVerifier = 1;
+}
+
 def MaskOp : XTile_Op<"mask",
                       [Pure,
                        AllTypesMatch<["source", "result"]>,
@@ -682,12 +764,13 @@ def MaskOp : XTile_Op<"mask",
 }
 
 def YieldOp : XTile_Op<"yield", [Pure, ReturnLike, Terminator,
-                                   ParentOneOf<["BatchOp", "ScanOp"]>]> {
+                                   ParentOneOf<["BatchOp", "ScanOp",
+                                                "ScatterOp"]>]> {
   let summary = "Yield values from an xtile region";
   let description = [{
     This operation yields values from an xtile region, such as the body of
-    an xtile.batch or xtile.scan operation. It can yield values of any type,
-    including scalars and tensors.
+    an xtile.batch, xtile.scan, or xtile.scatter operation. It can yield values
+    of any type, including scalars and tensors.
   }];
 
   let arguments = (ins Variadic<AnyType>:$results);

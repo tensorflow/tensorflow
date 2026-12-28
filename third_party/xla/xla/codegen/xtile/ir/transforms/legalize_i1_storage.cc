@@ -215,6 +215,31 @@ mlir::LogicalResult RewriteInsertTileOp(InsertTileOp op,
   return mlir::success();
 }
 
+mlir::LogicalResult RewriteScatterOp(ScatterOp op,
+                                     mlir::PatternRewriter& rewriter) {
+  mlir::RankedTensorType source_type = op.getSource().getType();
+  if (!source_type.getElementType().isInteger(1)) {
+    return rewriter.notifyMatchFailure(op, "not an i1 scatter");
+  }
+  auto cast_op =
+      op.getDestination().getDefiningOp<mlir::UnrealizedConversionCastOp>();
+  if (!cast_op || cast_op.getInputs().size() != 1) {
+    return rewriter.notifyMatchFailure(
+        op, "destination is not an i8 -> i1 memref cast");
+  }
+
+  if (!op.getCombiner().empty()) {
+    return rewriter.notifyMatchFailure(
+        op, "i1 scatter with combiner is not supported");
+  }
+  mlir::Location loc = op.getLoc();
+  mlir::Value i8_dest = cast_op.getInputs().front();
+  mlir::Value ext_i8 = PackToMemoryStorage(rewriter, loc, op.getSource());
+  rewriter.replaceOpWithNewOp<ScatterOp>(op, ext_i8, i8_dest, op.getOffsets(),
+                                         op.getMask(), op.getUniqueAttr());
+  return mlir::success();
+}
+
 std::optional<llvm::StringRef> UnlegalizedI1Reason(mlir::Operation* op) {
   if (!HasUnlegalizedI1Storage(op)) {
     return std::nullopt;
@@ -233,6 +258,9 @@ std::optional<llvm::StringRef> UnlegalizedI1Reason(mlir::Operation* op) {
   }
   if (mlir::isa<GatherOp>(op)) {
     return "failed to legalize i1 gather";
+  }
+  if (mlir::isa<ScatterOp>(op)) {
+    return "failed to legalize i1 scatter";
   }
   return "failed to legalize i1 tile insert";
 }
@@ -257,6 +285,7 @@ struct LegalizeI1StoragePass
     patterns.add(RewriteExtractTileOp);
     patterns.add(RewriteGatherOp);
     patterns.add(RewriteInsertTileOp);
+    patterns.add(RewriteScatterOp);
     if (mlir::failed(
             mlir::applyPatternsGreedily(getOperation(), std::move(patterns)))) {
       signalPassFailure();
@@ -270,10 +299,13 @@ struct LegalizeI1StoragePass
                 op->emitOpError(*reason);
                 return mlir::WalkResult::interrupt();
               }
-              if (auto cast =
-                      mlir::dyn_cast<mlir::UnrealizedConversionCastOp>(op);
-                  cast && (llvm::any_of(cast.getOperandTypes(), IsI1MemRef) ||
-                           llvm::any_of(cast.getResultTypes(), IsI1MemRef))) {
+              return mlir::WalkResult::advance();
+            })
+            .wasInterrupted() ||
+        getOperation()
+            .walk([](mlir::UnrealizedConversionCastOp cast) {
+              if (llvm::any_of(cast.getOperandTypes(), IsI1MemRef) ||
+                  llvm::any_of(cast.getResultTypes(), IsI1MemRef)) {
                 cast.emitOpError("unhandled i1 memref user");
                 return mlir::WalkResult::interrupt();
               }

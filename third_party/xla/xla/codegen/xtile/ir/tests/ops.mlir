@@ -1391,3 +1391,116 @@ func.func @batch_mismatched_yield_count() -> (tensor<1xf32>, tensor<1xf32>) {
   }
   return %0, %1 : tensor<1xf32>, tensor<1xf32>
 }
+
+// -----
+
+func.func @scatter_indirect(
+    %val: tensor<4x1x32xf32>, %dst: memref<200x64xf32>,
+    %idx: tensor<4xi32>, %off: index) {
+  xtile.scatter %val into %dst[%idx, %off : tensor<4xi32>, index]
+    : tensor<4x1x32xf32> -> memref<200x64xf32>
+  return
+}
+
+// -----
+
+func.func @scatter_with_mask_and_multi_dim(
+    %val: tensor<4x1x1xf32>, %dst: memref<16x32xf32>,
+    %idx0: tensor<4xi32>, %idx1: tensor<4xi32>, %mask: tensor<4xi1>) {
+  xtile.scatter %val into %dst[%idx0, %idx1 : tensor<4xi32>, tensor<4xi32>]
+    mask %mask : tensor<4xi1>
+    : tensor<4x1x1xf32> -> memref<16x32xf32>
+  return
+}
+
+// -----
+
+func.func @scatter_bad_shape(
+    %val: tensor<4x32xf32>, %dst: memref<200x64xf32>,
+    %idx: tensor<4xi32>, %off: index) {
+  // expected-error@+1 {{source rank (2) must be destination rank + 1 (3)}}
+  xtile.scatter %val into %dst[%idx, %off : tensor<4xi32>, index]
+    : tensor<4x32xf32> -> memref<200x64xf32>
+  return
+}
+
+// -----
+
+func.func @scatter_bad_offset_rank(
+    %val: tensor<4x1x32xf32>, %dst: memref<200x64xf32>,
+    %idx: tensor<4x1xi32>, %off: index) {
+  // expected-error@+1 {{offset #0 must be an index or a 1D signless integer tensor of size 4, got 'tensor<4x1xi32>'}}
+  xtile.scatter %val into %dst[%idx, %off : tensor<4x1xi32>, index]
+    : tensor<4x1x32xf32> -> memref<200x64xf32>
+  return
+}
+
+// -----
+
+func.func @scatter_bad_mask_shape(
+    %val: tensor<4x1x32xf32>, %dst: memref<200x64xf32>,
+    %idx: tensor<4xi32>, %off: index, %mask: tensor<8xi1>) {
+  // expected-error@+1 {{mask must be tensor<4xi1>, got 'tensor<8xi1>'}}
+  xtile.scatter %val into %dst[%idx, %off : tensor<4xi32>, index]
+    mask %mask : tensor<8xi1>
+    : tensor<4x1x32xf32> -> memref<200x64xf32>
+  return
+}
+
+// -----
+
+func.func @scatter_with_combiner(
+    %val: tensor<4x1x32xf32>, %dst: memref<200x64xf32>,
+    %idx: tensor<4xi32>, %off: index) {
+  xtile.scatter %val into %dst[%idx, %off : tensor<4xi32>, index]
+    <unique = false> : tensor<4x1x32xf32> -> memref<200x64xf32> {
+  ^bb0(%cur: tensor<f32>, %upd: tensor<f32>):
+    %sum = stablehlo.add %cur, %upd : tensor<f32>
+    xtile.yield %sum : tensor<f32>
+  }
+  return
+}
+
+// -----
+
+func.func @scatter_unique_scalar_combiner(
+    %val: tensor<4x1x32xf32>, %dst: memref<200x64xf32>,
+    %idx: tensor<4xi32>, %off: index) {
+  xtile.scatter %val into %dst[%idx, %off : tensor<4xi32>, index]
+    <unique = true> : tensor<4x1x32xf32> -> memref<200x64xf32> {
+  ^bb0(%cur: f32, %upd: f32):
+    %sum = arith.addf %cur, %upd : f32
+    xtile.yield %sum : f32
+  }
+  return
+}
+
+// -----
+
+func.func @scatter_bad_combiner_args(
+    %val: tensor<4x1x32xf32>, %dst: memref<200x64xf32>,
+    %idx: tensor<4xi32>, %off: index) {
+  // expected-error@+1 {{combiner arguments must both have type 'f32' or 'tensor<f32>', got 'i32' and 'i32'}}
+  xtile.scatter %val into %dst[%idx, %off : tensor<4xi32>, index]
+    : tensor<4x1x32xf32> -> memref<200x64xf32> {
+  ^bb0(%cur: i32, %upd: i32):
+    %sum = arith.addi %cur, %upd : i32
+    xtile.yield %sum : i32
+  }
+  return
+}
+
+// -----
+
+func.func @scatter_combiner_non_yield_terminator(
+    %val: tensor<4x1x32xf32>, %dst: memref<200x64xf32>,
+    %idx: tensor<4xi32>, %off: index) {
+  // expected-error@+1 {{combiner region must terminate with xtile.yield}}
+  xtile.scatter %val into %dst[%idx, %off : tensor<4xi32>, index]
+    <unique = false> : tensor<4x1x32xf32> -> memref<200x64xf32> {
+  ^bb0(%cur: tensor<f32>, %upd: tensor<f32>):
+    %sum = stablehlo.add %cur, %upd : tensor<f32>
+    stablehlo.return %sum : tensor<f32>
+  }
+  return
+}
