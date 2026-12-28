@@ -1332,13 +1332,11 @@ TEST_F(SchedulingTest, GetScheduleNonAnchorDotRootSkipsPermutation) {
   // propagation.
   space->AppendDimension(dot, /*dim_position=*/2, /*dim_size=*/16,
                          TilingSpace::DimensionSemantics::kSequential);
-  const int64_t num_dims = space->num_dimensions();
   space->AppendRootTile(OpTile(
-      *space,
-      {GetDefaultDimTile(TiledDimId(0),
-                         CreateSymbolExpr(0, num_dims, &mlir_context_), 32),
-       GetDefaultDimTile(TiledDimId(1),
-                         CreateSymbolExpr(1, num_dims, &mlir_context_), 64)}));
+      *space, {GetDefaultDimTile(TiledDimId(0),
+                                 CreateSymbolExpr(0, &mlir_context_), 32),
+               GetDefaultDimTile(TiledDimId(1),
+                                 CreateSymbolExpr(1, &mlir_context_), 64)}));
   ASSERT_OK(space->AssignTileSizes({16, 16, 16}));
 
   ASSERT_OK_AND_ASSIGN(
@@ -1369,14 +1367,12 @@ TEST_F(SchedulingTest, GetScheduleRejectsOverflowingTileCounts) {
                          TilingSpace::DimensionSemantics::kParallel);
   space->AppendDimension(negate, /*dim_position=*/1, /*dim_size=*/kLargeDim,
                          TilingSpace::DimensionSemantics::kParallel);
-  const int64_t num_dims = space->num_dimensions();
   space->AppendRootTile(OpTile(
-      *space, {GetDefaultDimTile(TiledDimId(0),
-                                 CreateSymbolExpr(0, num_dims, &mlir_context_),
-                                 kLargeDim),
-               GetDefaultDimTile(TiledDimId(1),
-                                 CreateSymbolExpr(1, num_dims, &mlir_context_),
-                                 kLargeDim)}));
+      *space,
+      {GetDefaultDimTile(TiledDimId(0), CreateSymbolExpr(0, &mlir_context_),
+                         kLargeDim),
+       GetDefaultDimTile(TiledDimId(1), CreateSymbolExpr(1, &mlir_context_),
+                         kLargeDim)}));
   ASSERT_OK(space->AssignTileSizes({1, 1}));
 
   ASSERT_OK_AND_ASSIGN(
@@ -1410,18 +1406,14 @@ TEST_F(SchedulingTest, GetScheduleRejectsIndependentOutputsNumPeersOverflow) {
                          TilingSpace::DimensionSemantics::kParallel);
   space->AppendDimension(gte1, /*dim_position=*/0, /*dim_size=*/2,
                          TilingSpace::DimensionSemantics::kParallel);
-  const int64_t num_dims = space->num_dimensions();
   space->AppendRootTile(OpTile(
       *space,
-      {GetDefaultDimTile(TiledDimId(0),
-                         CreateSymbolExpr(0, num_dims, &mlir_context_), 2),
-       GetDefaultDimTile(TiledDimId(1),
-                         CreateSymbolExpr(1, num_dims, &mlir_context_),
+      {GetDefaultDimTile(TiledDimId(0), CreateSymbolExpr(0, &mlir_context_), 2),
+       GetDefaultDimTile(TiledDimId(1), CreateSymbolExpr(1, &mlir_context_),
                          kLargeDim)}));
   space->AppendRootTile(OpTile(
-      *space,
-      {GetDefaultDimTile(TiledDimId(2),
-                         CreateSymbolExpr(2, num_dims, &mlir_context_), 2)}));
+      *space, {GetDefaultDimTile(TiledDimId(2),
+                                 CreateSymbolExpr(2, &mlir_context_), 2)}));
   ASSERT_OK(space->AssignTileSizes({1, 1, 1}));
 
   ASSERT_OK_AND_ASSIGN(

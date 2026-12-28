@@ -78,19 +78,19 @@ class TilingSpace;
 // functions over variables defined by TilingSpace. For a TilingSpace with
 // D = num_dimensions() (all parallel, sequential, replica, and window
 // dimensions in TilingSpace::dimensions() order) and R = num_rt_vars(), the
-// flat variable IDs are laid out as:
-//   - [0, D)                   dimensions: tile IDs (tid_0 .. tid_{D-1})
-//   - [D, 2*D)                 symbols:    tile sizes (ts_0 .. ts_{D-1})
-//   - [2*D, 2*D + R)           symbols:    runtime variables (rt_0 .. rt_{R-1})
+// variable IDs are laid out as:
+//   - dimensions 0..D-1:                  tile IDs (tid_0 .. tid_{D-1})
+//   - GetSymbolVariableId(0..D-1):        tile sizes (ts_0 .. ts_{D-1})
+//   - GetSymbolVariableId(D..D+R-1):      runtime variables (rt_0 .. rt_{R-1})
 //
 // After TilingSpace::AssignTileSizes, tile-size symbols are replaced with
 // constants.
 //
 // Example: a fusion with a 2D dot (parallel dims M, N; sequential contracting
 // dim K) and one dynamic-slice offset (rt_0) has D = 3, R = 1:
-//   - variable IDs 0, 1, 2: tid_0 (M), tid_1 (N), tid_2 (K)
-//   - variable IDs 3, 4, 5: ts_0 (M),  ts_1 (N),  ts_2 (K)
-//   - variable ID  6:       rt_0 (dynamic-slice offset)
+//   - dims 0, 1, 2:    tid_0 (M), tid_1 (N), tid_2 (K)
+//   - symbols 0, 1, 2: ts_0 (M),  ts_1 (N),  ts_2 (K)
+//   - symbol 3:        rt_0 (dynamic-slice offset)
 struct DimTile {
   friend bool operator==(const DimTile&, const DimTile&) = default;
 
@@ -205,8 +205,9 @@ class OpTile {
   llvm::SmallVector<VariableID> GetWindowDimIds() const;
   bool HasWindowDims() const;
 
-  // Returns the canonical ordered list of flat VariableIDs for index-tensor
-  // RTVars (`2*D + rt_id`) referenced by `dim_tiles_` in `rt_vars_` order.
+  // Returns the canonical ordered list of VariableIDs for index-tensor RTVars
+  // (`GetSymbolVariableId(D + rt_id)`) referenced by `dim_tiles_` in `rt_vars_`
+  // order.
   llvm::SmallVector<VariableID> GetIndexTensorRTVarIds() const;
   bool HasIndexTensorRTVars() const;
   absl::StatusOr<llvm::SmallVector<int64_t>> GetStaticTileSizes() const;
@@ -288,10 +289,8 @@ DimTile GetFullDimTile(int64_t dim_size, mlir::MLIRContext* ctx);
 DimTile GetDefaultDimTile(TiledDimId id, SymbolicExpr tile_size,
                           int64_t dim_size);
 
-// Converts a `Tile` symbolic expression (flat variable IDs are laid out
-// as [tid_0..tid_{D-1}, ts_0..ts_{D-1}, rt_0..rt_{R-1}] with D =
-// `tiling_space.num_dimensions()`) into a tile-size expression with 0-based
-// variable IDs `0..D-1` matching `DimensionInfo::id`, as expected by
+// Converts a `Tile` symbolic expression into a tile-size expression with
+// 0-based variable IDs `0..D-1` matching `DimensionInfo::id`, as expected by
 // `TilingSpace::AddConstraint`.
 //
 // Returns `std::nullopt` if `expr` is null or depends on any variable other

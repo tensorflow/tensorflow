@@ -58,11 +58,7 @@ std::string FormatDimsAndSyms(absl::Span<int64_t const> dims,
 std::optional<int64_t> SafeEvaluate(SymbolicExpr expr,
                                     absl::Span<int64_t const> dims,
                                     absl::Span<int64_t const> syms) {
-  absl::InlinedVector<int64_t, 8> variable_values;
-  variable_values.reserve(dims.size() + syms.size());
-  variable_values.insert(variable_values.end(), dims.begin(), dims.end());
-  variable_values.insert(variable_values.end(), syms.begin(), syms.end());
-  return expr.SafeEvaluate(variable_values);
+  return SafeEvaluateSymbolicExpr(expr, dims, syms);
 }
 
 }  // namespace

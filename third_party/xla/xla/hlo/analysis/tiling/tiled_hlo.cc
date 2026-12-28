@@ -46,6 +46,7 @@ limitations under the License.
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Sequence.h"
 #include "llvm/ADT/SmallVector.h"
+#include "xla/hlo/analysis/indexing/symbolic_map.h"
 #include "xla/hlo/analysis/interval.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/analysis/tiling/tile.h"
@@ -406,7 +407,7 @@ llvm::SmallVector<VariableID, 2> GetIndexTensorVarIds(
   for (const TilingSpace::RTVarInfo* rt_var_info :
        tiling_space.GetRTVarInfos(*tiled_hlo.hlo(), operand_id)) {
     if (rt_var_info->is_index_tensor()) {
-      rt_var_ids.push_back(2 * num_dims + rt_var_info->id);
+      rt_var_ids.push_back(GetSymbolVariableId(num_dims + rt_var_info->id));
     }
   }
   return rt_var_ids;

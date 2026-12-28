@@ -200,10 +200,10 @@ TEST_F(IndexingMapSerializationTest, CustomNames) {
 TEST_F(IndexingMapSerializationTest, SymbolicMapPrinterTest) {
   SymbolicExpr d0 = CreateDimExpr(0, &mlir_context_);
   SymbolicExpr d1 = CreateDimExpr(1, &mlir_context_);
-  SymbolicExpr s0 = CreateSymbolExpr(0, 2, &mlir_context_);
-  SymbolicExpr s1 = CreateSymbolExpr(1, 2, &mlir_context_);
-  SymbolicExpr r0 = CreateSymbolExpr(2, 2, &mlir_context_);
-  SymbolicExpr r1 = CreateSymbolExpr(3, 2, &mlir_context_);
+  SymbolicExpr s0 = CreateSymbolExpr(0, &mlir_context_);
+  SymbolicExpr s1 = CreateSymbolExpr(1, &mlir_context_);
+  SymbolicExpr r0 = CreateSymbolExpr(2, &mlir_context_);
+  SymbolicExpr r1 = CreateSymbolExpr(3, &mlir_context_);
 
   auto map = SymbolicMap::Get(&mlir_context_, 2, 4,
                               {d0 + d1 / 8 - r0 * 64, s0 + s1 % 16 + r1});

@@ -52,6 +52,7 @@ limitations under the License.
 #include "xla/codegen/emitters/ir/xla_ops.h"
 #include "xla/codegen/emitters/transforms/atomic_rmw_utils.h"
 #include "xla/codegen/emitters/transforms/lower_tensors_common.h"
+#include "xla/hlo/analysis/indexing/symbolic_map.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/gpu_compute_capability.h"
@@ -283,7 +284,10 @@ std::optional<Value> GetVectorBaseIndices(Value index, scf::ForOp loop,
         return std::nullopt;
       }
       induction_var_operand_index = index;
-      induction_var_expr = CreateSymbolicVariable(index, b.getContext());
+      induction_var_expr =
+          index < map.GetNumDims()
+              ? map.GetDimExpression(index)
+              : map.GetSymbolExpression(index - map.GetNumDims());
     } else if (!operand.getParentRegion()->isProperAncestor(
                    &loop.getBodyRegion())) {
       // If the operand is defined inside the loop, we can't hoist the

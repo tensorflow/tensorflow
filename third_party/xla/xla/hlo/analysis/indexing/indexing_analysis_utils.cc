@@ -161,8 +161,7 @@ std::pair<IndexingMap, IndexingMap> ComputeDotOperandsIndexing(
   int64_t output_rank = output_dims.size();
   for (auto [lhs_contract, rhs_contract] :
        llvm::zip(lhs_contracting_dims, rhs_contracting_dims)) {
-    SymbolicExpr symbol_expr =
-        CreateSymbolExpr(symbol_id, output_rank, mlir_context);
+    SymbolicExpr symbol_expr = CreateSymbolExpr(symbol_id, mlir_context);
     lhs_exprs[lhs_contract] = symbol_expr;
     rhs_exprs[rhs_contract] = symbol_expr;
     symbol_sizes.push_back(lhs_dims[lhs_contract]);
@@ -193,8 +192,8 @@ IndexingMap ComputeReduceInputIndexingMap(absl::Span<const int64_t> input_dims,
 
   for (auto [input_dim_id, input_dim] : llvm::enumerate(input_dims)) {
     if (reduce_dims_set.contains(input_dim_id)) {
-      exprs.push_back(CreateSymbolExpr(parallel_dims_sizes.size(),
-                                       output_dims.size(), mlir_context));
+      exprs.push_back(
+          CreateSymbolExpr(parallel_dims_sizes.size(), mlir_context));
       parallel_dims_sizes.push_back(input_dim);
       continue;
     }
@@ -284,7 +283,7 @@ IndexingMap ComposeWindowIndexingMap(absl::Span<const int64_t> input_dims,
                                       (input_dim_size - 1) *
                                           (base_dilation - 1));
     SymbolicExpr dim_expr = CreateDimExpr(dim_id, mlir_context);
-    SymbolicExpr symbol_expr = CreateSymbolExpr(dim_id, rank, mlir_context);
+    SymbolicExpr symbol_expr = CreateSymbolExpr(dim_id, mlir_context);
 
     exprs.push_back(symbol_expr * window_dilation + window_stride * dim_expr);
     dim_vars.push_back({IndexingMap::Variable{0, output_dim - 1}});

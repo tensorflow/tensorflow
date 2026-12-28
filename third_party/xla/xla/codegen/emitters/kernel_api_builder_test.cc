@@ -90,16 +90,13 @@ TEST(DefaultWorkItemIndexingMap, MultiDimensionTile) {
 
   EXPECT_EQ(symbolic_map.GetResult(0), work_group_sym * 3 + work_item_sym);
 
-  SymbolicExpr tile_sym_x =
-      CreateSymbolExpr(0, indexing_map.GetDimensionCount(), &mlir_context);
+  SymbolicExpr tile_sym_x = CreateSymbolExpr(0, &mlir_context);
   EXPECT_EQ(symbolic_map.GetResult(1), tile_sym_x);
 
-  SymbolicExpr tile_sym_y =
-      CreateSymbolExpr(1, indexing_map.GetDimensionCount(), &mlir_context);
+  SymbolicExpr tile_sym_y = CreateSymbolExpr(1, &mlir_context);
   EXPECT_EQ(symbolic_map.GetResult(2), tile_sym_y);
 
-  SymbolicExpr tile_sym_z =
-      CreateSymbolExpr(2, indexing_map.GetDimensionCount(), &mlir_context);
+  SymbolicExpr tile_sym_z = CreateSymbolExpr(2, &mlir_context);
   EXPECT_EQ(symbolic_map.GetResult(3), tile_sym_z);
 }
 

@@ -91,7 +91,7 @@ absl::StatusOr<OpTile> CreateTile(absl::Span<const int64_t> sizes,
     if (sizes.size() > i) {
       ts_exprs[i] = CreateSymbolicConstant(sizes[i], ctx);
     } else {
-      ts_exprs[i] = CreateSymbolExpr(i, num_dims, ctx);
+      ts_exprs[i] = CreateSymbolExpr(i, ctx);
     }
     variable_map[ts_strings[i]] = ts_exprs[i];
     variable_map[tid_strings[i]] = CreateDimExpr(i, ctx);

@@ -3386,8 +3386,7 @@ absl::Status EmitIndexedScatterRoot(EmitterContext& emitter_ctx,
       offsets.push_back(eval_offsets[0]);
       continue;
     }
-    SymbolicExpr rt_sym_expr =
-        CreateSymbolExpr(rt_sym_id, space.num_dimensions(), mlir_ctx);
+    SymbolicExpr rt_sym_expr = CreateSymbolExpr(rt_sym_id, mlir_ctx);
     SymbolicExpr base_expr =
         dim_tile.offset
             .Replace({{rt_sym_expr, CreateSymbolicConstant(0, mlir_ctx)}})

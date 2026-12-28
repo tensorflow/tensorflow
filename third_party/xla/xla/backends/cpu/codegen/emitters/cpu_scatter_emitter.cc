@@ -176,12 +176,9 @@ IndexingMap GetScatterIndexingMap(
   CHECK_NE(context, nullptr);
 
   SymbolicExpr thread_expr = CreateDimExpr(0, context);
-  SymbolicExpr index_id =
-      CreateSymbolExpr(/*symbol_id=*/0, /*num_dims=*/1, context);
-  SymbolicExpr slice_linear_index =
-      CreateSymbolExpr(/*symbol_id=*/1, /*num_dims=*/1, context);
-  SymbolicExpr vector_element_id =
-      CreateSymbolExpr(/*symbol_id=*/2, /*num_dims=*/1, context);
+  SymbolicExpr index_id = CreateSymbolExpr(/*symbol_id=*/0, context);
+  SymbolicExpr slice_linear_index = CreateSymbolExpr(/*symbol_id=*/1, context);
+  SymbolicExpr vector_element_id = CreateSymbolExpr(/*symbol_id=*/2, context);
 
   int64_t num_updates = updates_operand_shape.front();
   int64_t num_updates_per_thread = CeilOfRatio(num_updates, num_threads);

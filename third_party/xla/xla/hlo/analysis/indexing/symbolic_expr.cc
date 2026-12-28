@@ -191,18 +191,45 @@ std::optional<int64_t> SafeEvaluateBinaryOp(SymbolicExprType type, int64_t lhs,
   }
 }
 
-int64_t EvaluateImpl(SymbolicExpr expr,
-                     absl::Span<const int64_t> variable_values,
-                     SymbolicExpr::EvaluateCache& cache) {
+std::optional<size_t> FindOffsetInRange(VariableID var_id, VariableID start,
+                                        size_t size) {
+  CHECK_GE(start, 0);
+  if (var_id < start) {
+    return std::nullopt;
+  }
+  uint64_t offset = static_cast<uint64_t>(var_id - start);
+  if (offset >= size) {
+    return std::nullopt;
+  }
+  return static_cast<size_t>(offset);
+}
+
+std::optional<int64_t> FindVariableValue(
+    VariableID var_id,
+    absl::Span<const internal::VariableRange<int64_t>> ranges) {
+  for (const internal::VariableRange<int64_t>& range : ranges) {
+    if (std::optional<size_t> offset =
+            FindOffsetInRange(var_id, range.start, range.values.size())) {
+      return range.values[*offset];
+    }
+  }
+  return std::nullopt;
+}
+
+int64_t EvaluateImpl(
+    SymbolicExpr expr,
+    absl::Span<const internal::VariableRange<int64_t>> variable_ranges,
+    SymbolicExpr::EvaluateCache& cache) {
   switch (expr.GetType()) {
     case SymbolicExprType::kConstant:
       return expr.GetValue();
     case SymbolicExprType::kVariable: {
-      int64_t var_id = expr.GetValue();
-      CHECK(var_id >= 0 && static_cast<size_t>(var_id) < variable_values.size())
+      VariableID var_id = expr.GetValue();
+      std::optional<int64_t> value = FindVariableValue(var_id, variable_ranges);
+      CHECK(value.has_value())
           << "Evaluate has not provided a value for VariableID " << var_id
           << ".";
-      return variable_values[var_id];
+      return *value;
     }
     default:
       break;
@@ -210,15 +237,16 @@ int64_t EvaluateImpl(SymbolicExpr expr,
   if (auto it = cache.find(expr); it != cache.end()) {
     return it->second;
   }
-  int64_t lhs_value = EvaluateImpl(expr.GetLHS(), variable_values, cache);
-  int64_t rhs_value = EvaluateImpl(expr.GetRHS(), variable_values, cache);
+  int64_t lhs_value = EvaluateImpl(expr.GetLHS(), variable_ranges, cache);
+  int64_t rhs_value = EvaluateImpl(expr.GetRHS(), variable_ranges, cache);
   int64_t result = EvaluateBinaryOp(expr.GetType(), lhs_value, rhs_value);
   cache[expr] = result;
   return result;
 }
 
 std::optional<int64_t> SafeEvaluateImpl(
-    SymbolicExpr expr, absl::Span<const int64_t> variable_values,
+    SymbolicExpr expr,
+    absl::Span<const internal::VariableRange<int64_t>> variable_ranges,
     llvm::SmallDenseMap<SymbolicExpr, std::optional<int64_t>, 16>& cache) {
   if (!expr) {
     return std::nullopt;
@@ -227,11 +255,12 @@ std::optional<int64_t> SafeEvaluateImpl(
     case SymbolicExprType::kConstant:
       return expr.GetValue();
     case SymbolicExprType::kVariable: {
-      int64_t var_id = expr.GetValue();
-      CHECK(var_id >= 0 && static_cast<size_t>(var_id) < variable_values.size())
+      VariableID var_id = expr.GetValue();
+      std::optional<int64_t> value = FindVariableValue(var_id, variable_ranges);
+      CHECK(value.has_value())
           << "SafeEvaluate has not provided a value for VariableID " << var_id
-          << " (variable_values.size() = " << variable_values.size() << ").";
-      return variable_values[var_id];
+          << ".";
+      return *value;
     }
     default:
       break;
@@ -240,9 +269,9 @@ std::optional<int64_t> SafeEvaluateImpl(
     return it->second;
   }
   std::optional<int64_t> lhs =
-      SafeEvaluateImpl(expr.GetLHS(), variable_values, cache);
+      SafeEvaluateImpl(expr.GetLHS(), variable_ranges, cache);
   std::optional<int64_t> rhs =
-      SafeEvaluateImpl(expr.GetRHS(), variable_values, cache);
+      SafeEvaluateImpl(expr.GetRHS(), variable_ranges, cache);
   std::optional<int64_t> result =
       (lhs.has_value() && rhs.has_value())
           ? SafeEvaluateBinaryOp(expr.GetType(), *lhs, *rhs)
@@ -1216,10 +1245,10 @@ bool SymbolicExpr::operator<(const SymbolicExpr& other) const {
   }
 }
 
-std::string SymbolicExpr::ToString(std::optional<int64_t> num_dims) const {
+std::string SymbolicExpr::ToString() const {
   std::string s;
   llvm::raw_string_ostream os(s);
-  xla::Print(*this, os, num_dims);
+  xla::Print(*this, os);
   return os.str();
 }
 
@@ -1231,15 +1260,49 @@ std::string SymbolicExpr::ToString(
   return os.str();
 }
 
-std::string SymbolicExpr::ToString(
-    absl::Span<const std::string> dim_names,
-    absl::Span<const std::string> sym_names) const {
-  llvm::SmallVector<std::string> var_names;
-  var_names.reserve(dim_names.size() + sym_names.size());
-  var_names.append(dim_names.begin(), dim_names.end());
-  var_names.append(sym_names.begin(), sym_names.end());
-  return ToString(var_names);
+namespace internal {
+
+int64_t EvaluateVariableRanges(
+    SymbolicExpr expr, absl::Span<const VariableRange<int64_t>> variable_ranges,
+    SymbolicExpr::EvaluateCache& cache) {
+  return EvaluateImpl(expr, variable_ranges, cache);
 }
+
+std::optional<int64_t> SafeEvaluateVariableRanges(
+    SymbolicExpr expr,
+    absl::Span<const VariableRange<int64_t>> variable_ranges) {
+  llvm::SmallDenseMap<SymbolicExpr, std::optional<int64_t>, 16> cache;
+  return SafeEvaluateImpl(expr, variable_ranges, cache);
+}
+
+SymbolicExpr ReplaceVariableRanges(
+    SymbolicExpr expr,
+    absl::Span<const VariableRange<SymbolicExpr>> variable_ranges,
+    SymbolicExpr::ReplaceCache& cache) {
+  if (!absl::c_any_of(variable_ranges, [](const auto& range) {
+        return !range.values.empty();
+      })) {
+    return expr;
+  }
+  return ReplaceImpl(
+      expr,
+      [variable_ranges](SymbolicExpr current) -> std::optional<SymbolicExpr> {
+        if (current.GetType() != SymbolicExprType::kVariable) {
+          return std::nullopt;
+        }
+        for (const VariableRange<SymbolicExpr>& range : variable_ranges) {
+          if (std::optional<size_t> offset = FindOffsetInRange(
+                  current.GetValue(), range.start, range.values.size());
+              offset.has_value() && range.values[*offset]) {
+            return range.values[*offset];
+          }
+        }
+        return std::nullopt;
+      },
+      cache);
+}
+
+}  // namespace internal
 
 int64_t SymbolicExpr::Evaluate(
     absl::Span<const int64_t> variable_values) const {
@@ -1249,71 +1312,18 @@ int64_t SymbolicExpr::Evaluate(
 
 int64_t SymbolicExpr::Evaluate(absl::Span<const int64_t> variable_values,
                                EvaluateCache& cache) const {
-  return EvaluateImpl(*this, variable_values, cache);
+  return internal::EvaluateVariableRanges(*this, {{0, variable_values}}, cache);
 }
 
 std::optional<int64_t> SymbolicExpr::SafeEvaluate(
     absl::Span<const int64_t> variable_values) const {
-  llvm::SmallDenseMap<SymbolicExpr, std::optional<int64_t>, 16> cache;
-  return SafeEvaluateImpl(*this, variable_values, cache);
+  return internal::SafeEvaluateVariableRanges(*this, {{0, variable_values}});
 }
 
 SymbolicExpr SymbolicExpr::ReplaceVariables(
     absl::Span<const SymbolicExpr> substitutions) const {
-  return ReplaceDimsAndSymbols(substitutions);
-}
-
-SymbolicExpr SymbolicExpr::ReplaceDimsAndSymbols(
-    absl::Span<const SymbolicExpr> dim_replacements,
-    absl::Span<const SymbolicExpr> sym_replacements,
-    std::optional<int64_t> num_old_dims,
-    std::optional<int64_t> num_new_dims) const {
   ReplaceCache cache;
-  return ReplaceDimsAndSymbols(dim_replacements, sym_replacements, num_old_dims,
-                               num_new_dims, cache);
-}
-
-SymbolicExpr SymbolicExpr::ReplaceDimsAndSymbols(
-    absl::Span<const SymbolicExpr> dim_replacements,
-    absl::Span<const SymbolicExpr> sym_replacements,
-    std::optional<int64_t> num_old_dims, std::optional<int64_t> num_new_dims,
-    ReplaceCache& cache) const {
-  int64_t old_dims = num_old_dims.value_or(dim_replacements.size());
-  int64_t new_dims = num_new_dims.value_or(old_dims);
-  CHECK_LE(dim_replacements.size(), old_dims);
-  if (dim_replacements.empty() && sym_replacements.empty() &&
-      old_dims == new_dims) {
-    return *this;
-  }
-
-  return ReplaceImpl(
-      *this,
-      [dim_replacements, sym_replacements, old_dims,
-       new_dims](SymbolicExpr current) -> std::optional<SymbolicExpr> {
-        if (current.GetType() != SymbolicExprType::kVariable) {
-          return std::nullopt;
-        }
-        const VariableID var_id = current.GetValue();
-        if (var_id < old_dims) {
-          if (var_id >= 0 &&
-              static_cast<size_t>(var_id) < dim_replacements.size() &&
-              dim_replacements[var_id]) {
-            return dim_replacements[var_id];
-          }
-          return std::nullopt;
-        }
-        const int64_t sym_id = var_id - old_dims;
-        if (static_cast<size_t>(sym_id) < sym_replacements.size() &&
-            sym_replacements[sym_id]) {
-          return sym_replacements[sym_id];
-        }
-        if (sym_replacements.empty() && new_dims != old_dims) {
-          return CreateSymbolicVariable(new_dims + sym_id,
-                                        current.GetContext());
-        }
-        return std::nullopt;
-      },
-      cache);
+  return internal::ReplaceVariableRanges(*this, {{0, substitutions}}, cache);
 }
 
 SymbolicExpr SymbolicExpr::Replace(SymbolicExpr expr,

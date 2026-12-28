@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -34,6 +35,10 @@ limitations under the License.
 
 namespace xla {
 namespace {
+
+// Dimensions occupy `[0, kSymbolOffset)` and symbols occupy `[kSymbolOffset,
+// ...)`, so symbol IDs do not depend on the number of dimensions.
+constexpr VariableID kSymbolOffset = VariableID{1} << 30;
 
 llvm::SmallVector<SymbolicExpr> CreateVariableRange(mlir::MLIRContext* ctx,
                                                     int64_t n,
@@ -58,13 +63,81 @@ llvm::DenseSet<VariableID> GetUsedVariablesFromExpressions(
 
 }  // namespace
 
+VariableID GetSymbolVariableId(int64_t symbol_id) {
+  CHECK_GE(symbol_id, 0);
+  return kSymbolOffset + symbol_id;
+}
+
+bool IsValidDimId(int64_t dim_id) {
+  return dim_id >= 0 && dim_id < kSymbolOffset;
+}
+
+SymbolicExpr CreateDimExpr(unsigned dim_id, mlir::MLIRContext* context) {
+  CHECK(IsValidDimId(dim_id));
+  return CreateSymbolicVariable(dim_id, context);
+}
+
+bool IsDimension(SymbolicExpr expr, int64_t num_dims) {
+  return expr.GetType() == SymbolicExprType::kVariable &&
+         expr.GetValue() >= 0 && expr.GetValue() < kSymbolOffset;
+}
+
+bool IsSymbol(SymbolicExpr expr, int64_t num_dims) {
+  return expr.GetType() == SymbolicExprType::kVariable &&
+         expr.GetValue() >= kSymbolOffset;
+}
+
+int64_t GetSymbolIndex(SymbolicExpr expr, int64_t num_dims) {
+  CHECK(IsSymbol(expr, num_dims));
+  return expr.GetValue() - kSymbolOffset;
+}
+
+SymbolicExpr ReplaceDimsAndSymbols(
+    SymbolicExpr expr, absl::Span<const SymbolicExpr> dim_replacements,
+    absl::Span<const SymbolicExpr> sym_replacements) {
+  SymbolicExpr::ReplaceCache cache;
+  return ReplaceDimsAndSymbols(expr, dim_replacements, sym_replacements, cache);
+}
+
+SymbolicExpr ReplaceDimsAndSymbols(
+    SymbolicExpr expr, absl::Span<const SymbolicExpr> dim_replacements,
+    absl::Span<const SymbolicExpr> sym_replacements,
+    SymbolicExpr::ReplaceCache& cache) {
+  return internal::ReplaceVariableRanges(
+      expr, {{0, dim_replacements}, {kSymbolOffset, sym_replacements}}, cache);
+}
+
+int64_t EvaluateSymbolicExpr(SymbolicExpr expr,
+                             absl::Span<const int64_t> dim_values,
+                             absl::Span<const int64_t> sym_values) {
+  SymbolicExpr::EvaluateCache cache;
+  return EvaluateSymbolicExpr(expr, dim_values, sym_values, cache);
+}
+
+int64_t EvaluateSymbolicExpr(SymbolicExpr expr,
+                             absl::Span<const int64_t> dim_values,
+                             absl::Span<const int64_t> sym_values,
+                             SymbolicExpr::EvaluateCache& cache) {
+  return internal::EvaluateVariableRanges(
+      expr, {{0, dim_values}, {kSymbolOffset, sym_values}}, cache);
+}
+
+std::optional<int64_t> SafeEvaluateSymbolicExpr(
+    SymbolicExpr expr, absl::Span<const int64_t> dim_values,
+    absl::Span<const int64_t> sym_values) {
+  return internal::SafeEvaluateVariableRanges(
+      expr, {{0, dim_values}, {kSymbolOffset, sym_values}});
+}
+
 SymbolicMap::SymbolicMap(mlir::MLIRContext* ctx, int64_t num_dimensions,
                          int64_t num_symbols,
                          llvm::SmallVector<SymbolicExpr> exprs)
     : ctx_(ctx),
       num_dimensions_(num_dimensions),
       num_symbols_(num_symbols),
-      exprs_(std::move(exprs)) {}
+      exprs_(std::move(exprs)) {
+  CHECK_LE(num_dimensions_, kSymbolOffset);
+}
 
 /*static*/ SymbolicMap SymbolicMap::Get(mlir::MLIRContext* ctx,
                                         int64_t num_dimensions,
@@ -121,7 +194,7 @@ bool SymbolicMap::IsFunctionOfDim(int64_t dim_id) const {
 bool SymbolicMap::IsFunctionOfSymbol(int64_t symbol_id) const {
   SymbolicExpr::VisitedSet visited;
   for (const auto& expr : exprs_) {
-    if (expr.IsFunctionOfVariable(num_dimensions_ + symbol_id, visited)) {
+    if (expr.IsFunctionOfVariable(GetSymbolVariableId(symbol_id), visited)) {
       return true;
     }
   }
@@ -144,16 +217,12 @@ llvm::SmallVector<int64_t> SymbolicMap::Evaluate(
   CHECK_EQ(GetNumDims(), dim_values.size());
   CHECK_EQ(GetNumSymbols(), symbol_values.size());
 
-  llvm::SmallVector<int64_t> variable_values;
-  variable_values.reserve(dim_values.size() + symbol_values.size());
-  variable_values.append(dim_values.begin(), dim_values.end());
-  variable_values.append(symbol_values.begin(), symbol_values.end());
-
   llvm::SmallVector<int64_t> results;
   results.reserve(GetNumResults());
   SymbolicExpr::EvaluateCache cache;
   for (SymbolicExpr expr : exprs_) {
-    results.push_back(expr.Evaluate(variable_values, cache));
+    results.push_back(
+        EvaluateSymbolicExpr(expr, dim_values, symbol_values, cache));
   }
   return results;
 }
@@ -164,9 +233,9 @@ SymbolicMap SymbolicMap::ReplaceDimsAndSymbols(
     int64_t num_result_symbols) const {
   CHECK(dim_replacements.empty() || dim_replacements.size() == num_dimensions_);
   CHECK(sym_replacements.empty() || sym_replacements.size() == num_symbols_);
-  if (dim_replacements.empty() && sym_replacements.empty() &&
-      num_result_dims == num_dimensions_) {
-    if (num_result_symbols == num_symbols_) {
+  if (dim_replacements.empty() && sym_replacements.empty()) {
+    if (num_result_dims == num_dimensions_ &&
+        num_result_symbols == num_symbols_) {
       return *this;
     }
     return SymbolicMap(ctx_, num_result_dims, num_result_symbols, exprs_);
@@ -176,9 +245,8 @@ SymbolicMap SymbolicMap::ReplaceDimsAndSymbols(
   new_exprs.reserve(exprs_.size());
   SymbolicExpr::ReplaceCache cache;
   for (const auto& expr : exprs_) {
-    new_exprs.push_back(
-        expr.ReplaceDimsAndSymbols(dim_replacements, sym_replacements,
-                                   num_dimensions_, num_result_dims, cache));
+    new_exprs.push_back(xla::ReplaceDimsAndSymbols(expr, dim_replacements,
+                                                   sym_replacements, cache));
   }
   return SymbolicMap(ctx_, num_result_dims, num_result_symbols,
                      std::move(new_exprs));
@@ -192,8 +260,9 @@ SymbolicMap SymbolicMap::Compose(const SymbolicMap& other) const {
   int64_t new_syms = GetNumSymbols() + other.GetNumSymbols();
 
   // First we reindex other map symbols.
-  llvm::SmallVector<SymbolicExpr> other_sym_replacements = CreateVariableRange(
-      ctx_, other.GetNumSymbols(), /*offset=*/new_dims + GetNumSymbols());
+  llvm::SmallVector<SymbolicExpr> other_sym_replacements =
+      CreateVariableRange(ctx_, other.GetNumSymbols(),
+                          /*offset=*/GetSymbolVariableId(GetNumSymbols()));
   SymbolicMap updated_other = other.ReplaceDimsAndSymbols(
       {}, other_sym_replacements, new_dims, new_syms);
 
@@ -263,8 +332,7 @@ SymbolicMap SymbolicMap::SetNumDimensions(int num_new_dims) const {
                           << " if dimension " << i << " is used.";
   }
 
-  // Shift symbols to preserve the invariant that their IDs start at num_dims.
-  return ReplaceDimsAndSymbols({}, {}, num_new_dims, GetNumSymbols());
+  return SymbolicMap(ctx_, num_new_dims, GetNumSymbols(), exprs_);
 }
 
 llvm::SmallBitVector GetUnusedDimensionsBitVector(const SymbolicMap& map) {
@@ -291,9 +359,8 @@ llvm::SmallBitVector GetUnusedSymbolsBitVector(const SymbolicMap& map) {
 
   llvm::DenseSet<VariableID> used_vars =
       GetUsedVariablesFromExpressions(map.GetResults());
-  int64_t num_dims = map.GetNumDims();
   for (int i = 0; i < map.GetNumSymbols(); ++i) {
-    if (used_vars.contains(num_dims + i)) {
+    if (used_vars.contains(GetSymbolVariableId(i))) {
       unused_symbols[i] = false;
     }
   }
@@ -356,8 +423,8 @@ SymbolicMap CompressSymbols(const SymbolicMap& map,
   int64_t current_new_sym_idx = 0;
   for (int i = 0; i < map.GetNumSymbols(); ++i) {
     if (!unused_symbols[i]) {
-      sym_replacements[i] = CreateSymbolicVariable(
-          num_dims + current_new_sym_idx++, map.GetContext());
+      sym_replacements[i] =
+          CreateSymbolExpr(current_new_sym_idx++, map.GetContext());
     }
   }
   CHECK_EQ(current_new_sym_idx, new_num_symbols);

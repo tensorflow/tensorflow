@@ -510,8 +510,7 @@ absl::StatusOr<SmallVector<Value>> EmitterContext::EvaluateTilingParameters(
         break;
       case TilingSpace::DimensionSemantics::kSequential:
       case TilingSpace::DimensionSemantics::kWindowIndex: {
-        dim_replacements[dim] =
-            CreateSymbolExpr(symbol_count++, dim_values.size(), mlir_context);
+        dim_replacements[dim] = CreateSymbolExpr(symbol_count++, mlir_context);
         auto [value, range] = GetSequentialDimValue(TiledDimId(dim));
         symbol_values.push_back(value);
         symbol_variables.push_back(IndexingMap::Variable{
@@ -546,7 +545,7 @@ absl::StatusOr<SmallVector<Value>> EmitterContext::EvaluateTilingParameters(
         symbol_values.push_back(EmitClampedRTVar(b_, tensor_value, bounds));
       }
       symbol_replacements[symbol_id] =
-          CreateSymbolExpr(symbol_count++, dim_values.size(), mlir_context);
+          CreateSymbolExpr(symbol_count++, mlir_context);
       symbol_variables.push_back(
           IndexingMap::Variable{bounds, absl::StrCat("rt_", symbol_id)});
     }
@@ -557,7 +556,7 @@ absl::StatusOr<SmallVector<Value>> EmitterContext::EvaluateTilingParameters(
   updated_exprs.reserve(exprs.size());
   for (const SymbolicExpr& expr : exprs) {
     updated_exprs.push_back(
-        expr.ReplaceDimsAndSymbols(dim_replacements, symbol_replacements));
+        ReplaceDimsAndSymbols(expr, dim_replacements, symbol_replacements));
   }
   IndexingMap offset_indexing_map(
       SymbolicMap::Get(mlir_context, dim_values.size(), symbol_count,
@@ -567,8 +566,8 @@ absl::StatusOr<SmallVector<Value>> EmitterContext::EvaluateTilingParameters(
 
   for (const auto& [constraint_expr, interval] : tile_constraints) {
     offset_indexing_map.AddConstraint(
-        constraint_expr.ReplaceDimsAndSymbols(dim_replacements,
-                                              symbol_replacements),
+        ReplaceDimsAndSymbols(constraint_expr, dim_replacements,
+                              symbol_replacements),
         interval);
   }
   offset_indexing_map.Simplify();

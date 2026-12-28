@@ -55,17 +55,28 @@ struct SymbolicMapSerializationTest : public ::testing::Test {
   SymbolicExpr v4;
 };
 
-TEST_F(SymbolicMapSerializationTest,
-       PrintSymbolicExprWithDifferentNumDimensions) {
-  SymbolicExpr expr = v0 * 2 + v1;
+TEST_F(SymbolicMapSerializationTest, PrintSymbolicExprDimsAndSymbols) {
+  SymbolicExpr d0 = CreateDimExpr(0, &ctx);
+  SymbolicExpr d1 = CreateDimExpr(1, &ctx);
+  SymbolicExpr s0 = CreateSymbolExpr(0, &ctx);
+  SymbolicExpr s1 = CreateSymbolExpr(1, &ctx);
 
-  EXPECT_THAT(expr.ToString(), MatchIndexingString("v0 * 2 + v1"));
-  // Only symbols
-  EXPECT_THAT(expr.ToString(0), MatchIndexingString("s0 * 2 + s1"));
-  // One dimension and one symbol
-  EXPECT_THAT(expr.ToString(1), MatchIndexingString("d0 * 2 + s0"));
-  // Only dimensions
-  EXPECT_THAT(expr.ToString(2), MatchIndexingString("d0 * 2 + d1"));
+  EXPECT_THAT((v0 * 2 + v1).ToString(), MatchIndexingString("v0 * 2 + v1"));
+  EXPECT_THAT((v0 + v1).ToString({"foo"}), MatchIndexingString("foo + v1"));
+  EXPECT_THAT(DimSymbolToString(s0 * 2 + s1),
+              MatchIndexingString("s0 * 2 + s1"));
+  EXPECT_THAT(DimSymbolToString(d0 * 2 + s0),
+              MatchIndexingString("d0 * 2 + s0"));
+  EXPECT_THAT(DimSymbolToString(d0 * 2 + d1),
+              MatchIndexingString("d0 * 2 + d1"));
+  EXPECT_THAT(ToString(d0 + s0, {"foo"}, {"bar"}),
+              MatchIndexingString("foo + bar"));
+  EXPECT_THAT(ToString(d1 + s1, {"foo"}, {"bar"}),
+              MatchIndexingString("d1 + s1"));
+  EXPECT_THAT(ToString(s0, {"foo"}, {}), MatchIndexingString("s0"));
+  EXPECT_THAT(ToString(d0, {}, {"bar"}), MatchIndexingString("d0"));
+  EXPECT_THAT(DimSymbolToString(CreateSymbolicVariable(-1, &ctx)),
+              MatchIndexingString("v-1"));
 }
 
 TEST_F(SymbolicMapSerializationTest, PrintSymbolicExprOperatorPrecedence) {
@@ -118,6 +129,10 @@ TEST_F(SymbolicMapSerializationTest, ParseSymbolicExprAndPrint_Invalid) {
   EXPECT_CALL(log, Log(absl::LogSeverity::kError, testing::_,
                        "Failed to parse expression at: \"foo(3, 4)\""));
   EXPECT_EQ(ParseSymbolicExpr("foo(3, 4)", &ctx), SymbolicExpr());
+
+  EXPECT_CALL(log, Log(absl::LogSeverity::kError, testing::_,
+                       HasSubstr("Cannot parse symbol id after 's'")));
+  EXPECT_EQ(ParseSymbolicExpr("s4294967296", &ctx), SymbolicExpr());
 }
 
 TEST_F(SymbolicMapSerializationTest, ParseSymbolicExprAndAdvance_Invalid) {
@@ -156,20 +171,18 @@ TEST_F(SymbolicMapSerializationTest, ParseSymbolicExprWithVariableMap) {
   expr_str = "baz";
   EXPECT_EQ(ParseSymbolicExprAndAdvance(&expr_str, &ctx, variable_map),
             SymbolicExpr());
+
+  EXPECT_CALL(log, Log(absl::LogSeverity::kError, testing::_,
+                       "Failed to parse expression at: \"s0\""));
+  EXPECT_EQ(ParseSymbolicExpr("s0", &ctx, variable_map), SymbolicExpr());
 }
 
 TEST_F(SymbolicMapSerializationTest, ParseSymbolicExprDimsAndSymbols) {
-  EXPECT_EQ(ParseSymbolicExpr("d0", &ctx), v0);
-  EXPECT_EQ(ParseSymbolicExpr("s0", &ctx, /*num_dims=*/2),
-            CreateSymbolicVariable(2, &ctx));
-  EXPECT_EQ(ParseSymbolicExpr("s0", &ctx, /*num_dims=*/0), v0);
-
-  absl::ScopedMockLog log(absl::MockLogDefault::kDisallowUnexpected);
-  log.StartCapturingLogs();
-  EXPECT_CALL(log, Log(absl::LogSeverity::kError, testing::_,
-                       "Symbol cannot be parsed because number of dimensions "
-                       "is not set. at: \"0\""));
-  EXPECT_EQ(ParseSymbolicExpr("s0", &ctx), SymbolicExpr());
+  SymbolicExpr s0 = CreateSymbolExpr(0, &ctx);
+  EXPECT_EQ(ParseSymbolicExpr("d0", &ctx), CreateDimExpr(0, &ctx));
+  EXPECT_EQ(ParseSymbolicExpr("s0", &ctx, /*num_dims=*/2), s0);
+  EXPECT_EQ(ParseSymbolicExpr("s0", &ctx, /*num_dims=*/0), s0);
+  EXPECT_EQ(ParseSymbolicExpr("s0", &ctx), s0);
 }
 
 TEST_F(SymbolicMapSerializationTest, ParseSymbolicMap) {
@@ -183,10 +196,14 @@ TEST_F(SymbolicMapSerializationTest, ParseSymbolicMap) {
   EXPECT_EQ(empty.GetNumSymbols(), 0);
   EXPECT_TRUE(empty.IsEmpty());
 
+  SymbolicExpr s0 = CreateSymbolExpr(0, &ctx);
+  SymbolicExpr s1 = CreateSymbolExpr(1, &ctx);
+  SymbolicExpr s2 = CreateSymbolExpr(2, &ctx);
+
   SymbolicMap no_dims = ParseSymbolicMap("()[s0] -> (s0)", &ctx);
   EXPECT_EQ(no_dims.GetNumDims(), 0);
   EXPECT_EQ(no_dims.GetNumSymbols(), 1);
-  EXPECT_THAT(no_dims.GetResults(), ElementsAre(v0));
+  EXPECT_THAT(no_dims.GetResults(), ElementsAre(s0));
 
   SymbolicMap no_symbols = ParseSymbolicMap("(d0) -> (d0)", &ctx);
   EXPECT_EQ(no_symbols.GetNumDims(), 1);
@@ -202,7 +219,7 @@ TEST_F(SymbolicMapSerializationTest, ParseSymbolicMap) {
       ParseSymbolicMap("(d0)[s0] -> (d0 * 2 + s0 - 5)", &ctx);
   EXPECT_EQ(map_with_constants.GetNumDims(), 1);
   EXPECT_EQ(map_with_constants.GetNumSymbols(), 1);
-  EXPECT_THAT(map_with_constants.GetResults(), ElementsAre(v0 * 2 + v1 - 5));
+  EXPECT_THAT(map_with_constants.GetResults(), ElementsAre(v0 * 2 + s0 - 5));
 
   // Expressions with different naming convention.
   SymbolicMap map_with_different_naming = ParseSymbolicMap(
@@ -210,7 +227,7 @@ TEST_F(SymbolicMapSerializationTest, ParseSymbolicMap) {
   EXPECT_EQ(map_with_different_naming.GetNumDims(), 2);
   EXPECT_EQ(map_with_different_naming.GetNumSymbols(), 3);
   EXPECT_THAT(map_with_different_naming.GetResults(),
-              ElementsAre(v1, v0, v2 + v3, v4));
+              ElementsAre(v1, v0, s0 + s1, s2));
 }
 
 TEST_F(SymbolicMapSerializationTest, ParseSymbolicMap_Invalid) {

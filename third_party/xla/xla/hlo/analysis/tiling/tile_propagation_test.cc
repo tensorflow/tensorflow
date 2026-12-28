@@ -864,8 +864,7 @@ TEST_F(TilePropagationTest,
   // Use `ts_0` as a symbolic stride on the scatter dimension (whose size is
   // `ts_1`).
   dim_tiles[1].stride = CreateSymbolExpr(
-      /*symbol_id=*/0,
-      /*num_dims=*/tiling_space->num_dimensions(), &mlir_context_);
+      /*symbol_id=*/0, &mlir_context_);
   EXPECT_THAT(
       PropagateTileToInput(*tiling_space, *root,
                            tile.CloneWithNewDims(std::move(dim_tiles)), 0),
@@ -969,8 +968,7 @@ TEST_F(TilePropagationTest,
     SmallVector<DimTile> dim_tiles(tile.dim_tiles());
     dim_tiles[1].size = CreateDimExpr(0, &mlir_context_);
     dim_tiles[1].stride = CreateSymbolExpr(
-        /*symbol_id=*/0,
-        /*num_dims=*/tiling_space->num_dimensions(), &mlir_context_);
+        /*symbol_id=*/0, &mlir_context_);
     ASSERT_OK(PropagateTileToInput(
         *tiling_space, *root, tile.CloneWithNewDims(std::move(dim_tiles)), 0));
     EXPECT_TRUE(tiling_space->IsSatisfiedBy({2, 64}));
@@ -4543,8 +4541,7 @@ TEST_F(TilePropagationTest, ReduceWindowWithIndexTensorRTVarPropagates) {
   OpTile output_tile = tiling_space->tiled_roots()[0];
   SmallVector<DimTile> dim_tiles(output_tile.dim_tiles());
   // D = 2 (tid_0 parallel, tid_1 window), so rt_0 is symbol index 2.
-  dim_tiles[0].offset =
-      CreateSymbolExpr(/*symbol_id=*/2, /*num_dims=*/2, &mlir_context_);
+  dim_tiles[0].offset = CreateSymbolExpr(/*symbol_id=*/2, &mlir_context_);
   EXPECT_THAT(PropagateTileToInput(
                   *tiling_space, *root,
                   output_tile.CloneWithNewDims(std::move(dim_tiles)), 0),

@@ -471,7 +471,7 @@ void ScatterWithDistributedUpdates::ComputeIndexing(
     *indices_map = IndexingMap{
         SymbolicMap::Get(mlir_context, kGpuGridDims, /*num_symbols=*/1,
                          {scatter_update_map.GetSymbolicMap().GetResult(0),
-                          CreateSymbolExpr(0, kGpuGridDims, mlir_context)}),
+                          CreateSymbolExpr(0, mlir_context)}),
         DimVarsFromGPUGrid({num_warps_ * warp_size_, 1, 1, num_blocks_, 1, 1}),
         RangeVarsFromTensorSizes({description_.index_vector_length}),
         /*rt_vars=*/{}};
@@ -625,8 +625,8 @@ IndexingMap ScatterWithDistributedIndices::ComputeThreadIdToUpdateIdMap(
                                mlir_context);
   auto warp_id = thread_x / warp_size_;
   auto slice_id = (block_x * num_warps_ + warp_id) / num_warps_per_slice_;
-  auto index_id_loop = CreateSymbolExpr(0, kGpuGridDims, mlir_context);
-  auto index_vector_id = CreateSymbolExpr(1, kGpuGridDims, mlir_context);
+  auto index_id_loop = CreateSymbolExpr(0, mlir_context);
+  auto index_vector_id = CreateSymbolExpr(1, mlir_context);
 
   auto vectorized_index_id_expr = slice_id * num_indices_per_warp_ +
                                   index_id_loop * indices_vector_size_ +
@@ -654,7 +654,7 @@ void ScatterWithDistributedIndices::ComputeIndexing(
     IndexingMap* indices_map) const {
   if (indices_map) {
     IndexingMap update_id_map = ComputeThreadIdToUpdateIdMap(mlir_context);
-    auto index_dim_loop = CreateSymbolExpr(2, kGpuGridDims, mlir_context);
+    auto index_dim_loop = CreateSymbolExpr(2, mlir_context);
     auto range_vars = update_id_map.GetRangeVars();
     range_vars.push_back(IndexingMap::Variable{
         {0, description_.index_vector_length - 1}, "index_dim"});
@@ -681,9 +681,9 @@ void ScatterWithDistributedIndices::ComputeIndexing(
     auto lane_id = thread_x % warp_size_;
     auto grid_vars =
         DimVarsFromGPUGrid({num_warps_ * warp_size_, 1, 1, num_blocks_, 1, 1});
-    auto index_id = CreateSymbolExpr(0, kGpuGridDims, mlir_context);
-    auto update_dim_loop = CreateSymbolExpr(1, kGpuGridDims, mlir_context);
-    auto vector_id = CreateSymbolExpr(2, kGpuGridDims, mlir_context);
+    auto index_id = CreateSymbolExpr(0, mlir_context);
+    auto update_dim_loop = CreateSymbolExpr(1, mlir_context);
+    auto vector_id = CreateSymbolExpr(2, mlir_context);
     auto num_elements_per_slice = Product(description_.slice_shape);
 
     auto index_id_expr = slice_id * num_indices_per_warp_ + index_id;

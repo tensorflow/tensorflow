@@ -15,9 +15,12 @@ limitations under the License.
 
 #include "xla/hlo/analysis/indexing/symbolic_map.h"
 
+#include <optional>
+
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/container/flat_hash_set.h"
+#include "absl/strings/str_cat.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallBitVector.h"
 #include "mlir/IR/MLIRContext.h"
@@ -36,9 +39,9 @@ struct SymbolicMapTest : public ::testing::Test {
     RegisterSymbolicExprStorage(&ctx);
     d0 = CreateDimExpr(0, &ctx);
     d1 = CreateDimExpr(1, &ctx);
-    s0 = CreateSymbolExpr(0, kSampleDims, &ctx);
-    s1 = CreateSymbolExpr(1, kSampleDims, &ctx);
-    s2 = CreateSymbolExpr(2, kSampleDims, &ctx);
+    s0 = CreateSymbolExpr(0, &ctx);
+    s1 = CreateSymbolExpr(1, &ctx);
+    s2 = CreateSymbolExpr(2, &ctx);
     c2 = CreateSymbolicConstant(2, &ctx);
     c10 = CreateSymbolicConstant(10, &ctx);
     sample_map =
@@ -72,10 +75,8 @@ TEST_F(SymbolicMapTest, ToString) {
   SymbolicMap dims_only = SymbolicMap::Get(&ctx, kSampleDims, 0, {d0, d1});
   EXPECT_EQ(dims_only.ToString(), "(d0, d1) -> (d0, d1)");
 
-  SymbolicExpr s0_no_dims =
-      CreateSymbolExpr(/*symbol_id=*/0, /*num_dims=*/0, &ctx);
-  SymbolicExpr s1_no_dims =
-      CreateSymbolExpr(/*symbol_id=*/1, /*num_dims=*/0, &ctx);
+  SymbolicExpr s0_no_dims = CreateSymbolExpr(/*symbol_id=*/0, &ctx);
+  SymbolicExpr s1_no_dims = CreateSymbolExpr(/*symbol_id=*/1, &ctx);
   SymbolicMap symbols_only =
       SymbolicMap::Get(&ctx, 0, kSampleSymbols, {s0_no_dims, s1_no_dims});
   EXPECT_EQ(symbols_only.ToString(), "()[s0, s1] -> (s0, s1)");
@@ -189,13 +190,33 @@ TEST_F(SymbolicMapTest, ReplaceDimsAndSymbols) {
   // Replacements in the context of the NEW map (2 dims, 1 symbol)
   SymbolicExpr new_d0 = CreateDimExpr(0, &ctx);
   SymbolicExpr new_d1 = CreateDimExpr(1, &ctx);
-  SymbolicExpr new_s0 = CreateSymbolExpr(/*symbol_id=*/0, /*num_dims=*/2, &ctx);
+  SymbolicExpr new_s0 = CreateSymbolExpr(/*symbol_id=*/0, &ctx);
   SymbolicMap replaced_change_dims = map_change_dims.ReplaceDimsAndSymbols(
       {new_d0 * c10 + new_d1}, {new_s0}, 2, 1);
   EXPECT_EQ(replaced_change_dims.GetNumDims(), 2);
   EXPECT_EQ(replaced_change_dims.GetNumSymbols(), 1);
   EXPECT_THAT(replaced_change_dims.GetResults(),
               ElementsAre((new_d0 * c10 + new_d1) + new_s0 * c2));
+}
+
+TEST_F(SymbolicMapTest, ReplaceDimsAndSymbolsExpr) {
+  SymbolicExpr expr = (d0 + s0 * c2) * s1;
+  EXPECT_EQ(ReplaceDimsAndSymbols(expr, {s0}, {d0, c10}), (s0 + d0 * c2) * c10);
+  EXPECT_EQ(ReplaceDimsAndSymbols(expr, {d1}), (d1 + s0 * c2) * s1);
+  EXPECT_EQ(ReplaceDimsAndSymbols(expr, {}, {d0, c10}), (d0 + d0 * c2) * c10);
+  EXPECT_EQ(ReplaceDimsAndSymbols(expr, {}, {{}, c10}), (d0 + s0 * c2) * c10);
+  EXPECT_EQ(EvaluateSymbolicExpr(expr, {3}, {2, 5}), 35);
+  EXPECT_EQ(SafeEvaluateSymbolicExpr(expr, {3}, {2, 5}), 35);
+  EXPECT_EQ(SafeEvaluateSymbolicExpr(s0 / 0, {}, {2}), std::nullopt);
+}
+
+TEST_F(SymbolicMapTest, EvaluateSymbolicExprMissingVariableDies) {
+  EXPECT_DEATH(EvaluateSymbolicExpr(d0, {}, {2}),
+               "Evaluate has not provided a value for VariableID 0.");
+  EXPECT_DEATH(SafeEvaluateSymbolicExpr(s0, {3}),
+               absl::StrCat("SafeEvaluate has not provided a value for "
+                            "VariableID ",
+                            GetSymbolVariableId(0), "."));
 }
 
 TEST_F(SymbolicMapTest, ReplaceDimsAndSymbolsOnlyDims) {
@@ -214,8 +235,8 @@ TEST_F(SymbolicMapTest, ReplaceDimsAndSymbolsOnlySymbols) {
 
 TEST_F(SymbolicMapTest, ReplaceDimsAndSymbolsChangeNumDims) {
   SymbolicExpr new_d0 = CreateDimExpr(0, &ctx);
-  SymbolicExpr new_s0 = CreateSymbolExpr(/*symbol_id=*/0, /*num_dims=*/1, &ctx);
-  SymbolicExpr new_s1 = CreateSymbolExpr(/*symbol_id=*/1, /*num_dims=*/1, &ctx);
+  SymbolicExpr new_s0 = CreateSymbolExpr(/*symbol_id=*/0, &ctx);
+  SymbolicExpr new_s1 = CreateSymbolExpr(/*symbol_id=*/1, &ctx);
 
   SymbolicMap replaced_change_dims = sample_map.ReplaceDimsAndSymbols(
       {new_s1, new_d0}, {}, /*num_result_dims=*/1,
@@ -229,7 +250,7 @@ TEST_F(SymbolicMapTest, ReplaceDimsAndSymbolsChangeNumDims) {
 TEST_F(SymbolicMapTest, ReplaceDimsAndSymbolsChangeNumSymbols) {
   SymbolicExpr new_d0 = CreateDimExpr(0, &ctx);
   SymbolicExpr new_d1 = CreateDimExpr(1, &ctx);
-  SymbolicExpr new_s0 = CreateSymbolExpr(/*symbol_id=*/0, /*num_dims=*/2, &ctx);
+  SymbolicExpr new_s0 = CreateSymbolExpr(/*symbol_id=*/0, &ctx);
 
   SymbolicMap replaced_change_dims =
       sample_map.ReplaceDimsAndSymbols({}, {c2, new_s0}, /*num_result_dims=*/2,
@@ -248,10 +269,8 @@ TEST_F(SymbolicMapTest, Compose) {
   EXPECT_THAT(composed_no_symbols.GetResults(), ElementsAre((d0 + 5) * 2));
 
   // Composition with Symbols
-  SymbolicExpr s0_map1 =
-      CreateSymbolExpr(/*symbol_id=*/0, /*num_dims=*/2, &ctx);
-  SymbolicExpr s0_map2 =
-      CreateSymbolExpr(/*symbol_id=*/0, /*num_dims=*/1, &ctx);
+  SymbolicExpr s0_map1 = CreateSymbolExpr(/*symbol_id=*/0, &ctx);
+  SymbolicExpr s0_map2 = CreateSymbolExpr(/*symbol_id=*/0, &ctx);
   SymbolicMap map1_symbols =
       SymbolicMap::Get(&ctx, 2, 1, {d0 + s0_map1, d1 * 2});
   SymbolicMap map2_symbols =
@@ -260,10 +279,8 @@ TEST_F(SymbolicMapTest, Compose) {
   EXPECT_EQ(compose_with_symbols.GetNumDims(), 1);
   EXPECT_EQ(compose_with_symbols.GetNumSymbols(), 2);
   SymbolicExpr new_d0 = d0;
-  SymbolicExpr new_s0_map1 =
-      CreateSymbolExpr(/*symbol_id=*/0, /*num_dims=*/1, &ctx);
-  SymbolicExpr new_s0_map2 =
-      CreateSymbolExpr(/*symbol_id=*/1, /*num_dims=*/1, &ctx);
+  SymbolicExpr new_s0_map1 = CreateSymbolExpr(/*symbol_id=*/0, &ctx);
+  SymbolicExpr new_s0_map2 = CreateSymbolExpr(/*symbol_id=*/1, &ctx);
   EXPECT_THAT(
       compose_with_symbols.GetResults(),
       ElementsAre((new_d0 - 10) + new_s0_map1, (new_d0 + new_s0_map2) * 2));
@@ -287,8 +304,7 @@ TEST_F(SymbolicMapTest, Compose) {
   //    s0 (from id_2dim_1sym) and s0 (from map1_symbols)
   // The reindexed symbol from map1_symbols is the second symbol in the composed
   // map.
-  SymbolicExpr reindexed_map1_s0 =
-      CreateSymbolExpr(/*symbol_id=*/1, /*num_dims=*/2, &ctx);
+  SymbolicExpr reindexed_map1_s0 = CreateSymbolExpr(/*symbol_id=*/1, &ctx);
   EXPECT_THAT(compose_left_with_id2dim_1sym.GetResults(),
               ElementsAre(d0 + reindexed_map1_s0, d1 * 2));
 }
@@ -330,25 +346,19 @@ TEST_F(SymbolicMapTest, SetNumDimensions) {
   SymbolicExpr d0 = CreateDimExpr(0, &ctx);
   SymbolicExpr d1 = CreateDimExpr(1, &ctx);
   [[maybe_unused]] SymbolicExpr unused_d2 = CreateDimExpr(2, &ctx);
-  SymbolicExpr s0 = CreateSymbolExpr(/*symbol_id=*/0, /*num_dims=*/3, &ctx);
+  SymbolicExpr s0 = CreateSymbolExpr(/*symbol_id=*/0, &ctx);
 
   SymbolicMap map = SymbolicMap::Get(&ctx, 3, 1, {d0 + s0, d1 * c2});
 
   SymbolicMap added_dims = map.SetNumDimensions(4);
   EXPECT_EQ(added_dims.GetNumDims(), 4);
   EXPECT_EQ(added_dims.GetNumSymbols(), 1);
-  SymbolicExpr added_dims_s0 =
-      CreateSymbolExpr(/*symbol_id=*/0, /*num_dims=*/4, &ctx);
-  EXPECT_THAT(added_dims.GetResults(),
-              ElementsAre(d0 + added_dims_s0, d1 * c2));
+  EXPECT_THAT(added_dims.GetResults(), ElementsAre(d0 + s0, d1 * c2));
 
   SymbolicMap removed_dims = map.SetNumDimensions(2);
   EXPECT_EQ(removed_dims.GetNumDims(), 2);
   EXPECT_EQ(removed_dims.GetNumSymbols(), 1);
-  SymbolicExpr removed_dims_s0 =
-      CreateSymbolExpr(/*symbol_id=*/0, /*num_dims=*/2, &ctx);
-  EXPECT_THAT(removed_dims.GetResults(),
-              ElementsAre(d0 + removed_dims_s0, d1 * c2));
+  EXPECT_THAT(removed_dims.GetResults(), ElementsAre(d0 + s0, d1 * c2));
 
   EXPECT_DEATH(map.SetNumDimensions(1),
                "Cannot decrease num_dims to 1 if dimension 1 is used.");
@@ -358,9 +368,8 @@ TEST_F(SymbolicMapTest, GetUnusedVariables) {
   [[maybe_unused]] SymbolicExpr d2 = CreateDimExpr(2, &ctx);
   // d2 is unused.
   [[maybe_unused]] SymbolicExpr s0_3dims =
-      CreateSymbolExpr(/*symbol_id=*/0, /*num_dims=*/3, &ctx);
-  SymbolicExpr s1_3dims =
-      CreateSymbolExpr(/*symbol_id=*/1, /*num_dims=*/3, &ctx);
+      CreateSymbolExpr(/*symbol_id=*/0, &ctx);
+  SymbolicExpr s1_3dims = CreateSymbolExpr(/*symbol_id=*/1, &ctx);
 
   // Map with used and unused dims and symbols.
   SymbolicMap map = SymbolicMap::Get(&ctx, 3, 2, {d0 + s1_3dims, d1 * c2});
@@ -397,8 +406,6 @@ TEST_F(SymbolicMapTest, GetUnusedVariables) {
   EXPECT_EQ(no_sym_symbols.size(), 0);
 
   // Map with only symbols
-  s0 = CreateSymbolExpr(/*symbol_id=*/0, /*num_dims=*/0, &ctx);
-  s1 = CreateSymbolExpr(/*symbol_id=*/1, /*num_dims=*/0, &ctx);
   SymbolicMap no_dims_map = SymbolicMap::Get(&ctx, 0, 2, {s0 * s1});
   llvm::SmallBitVector no_dim_dims = GetUnusedDimensionsBitVector(no_dims_map);
   EXPECT_EQ(no_dim_dims.size(), 0);
@@ -412,7 +419,7 @@ TEST_F(SymbolicMapTest, CompressDims) {
   SymbolicExpr d0 = CreateDimExpr(0, &ctx);
   [[maybe_unused]] SymbolicExpr d1 = CreateDimExpr(1, &ctx);  // Unused
   SymbolicExpr d2 = CreateDimExpr(2, &ctx);
-  SymbolicExpr s0 = CreateSymbolExpr(/*symbol_id=*/0, /*num_dims=*/3, &ctx);
+  SymbolicExpr s0 = CreateSymbolExpr(/*symbol_id=*/0, &ctx);
 
   // Map: (d0, d1, d2)[s0] -> {d0 + d2, s0 * 5}
   SymbolicMap map = SymbolicMap::Get(&ctx, 3, 1, {d0 + d2, s0 * 5});
@@ -426,7 +433,7 @@ TEST_F(SymbolicMapTest, CompressDims) {
 
   SymbolicExpr new_d0 = CreateDimExpr(0, &ctx);
   SymbolicExpr new_d1 = CreateDimExpr(1, &ctx);
-  SymbolicExpr new_s0 = CreateSymbolExpr(/*symbol_id=*/0, /*num_dims=*/2, &ctx);
+  SymbolicExpr new_s0 = CreateSymbolExpr(/*symbol_id=*/0, &ctx);
   EXPECT_THAT(compressed.GetResults(),
               ElementsAre(new_d0 + new_d1, new_s0 * 5));
 
@@ -439,10 +446,10 @@ TEST_F(SymbolicMapTest, CompressDims) {
 
 TEST_F(SymbolicMapTest, CompressSymbols) {
   SymbolicExpr d0 = CreateDimExpr(0, &ctx);
-  SymbolicExpr s0 = CreateSymbolExpr(/*symbol_id=*/0, /*num_dims=*/1, &ctx);
+  SymbolicExpr s0 = CreateSymbolExpr(/*symbol_id=*/0, &ctx);
   [[maybe_unused]] SymbolicExpr s1 =
-      CreateSymbolExpr(/*symbol_id=*/1, /*num_dims=*/1, &ctx);  // Unused
-  SymbolicExpr s2 = CreateSymbolExpr(/*symbol_id=*/2, /*num_dims=*/1, &ctx);
+      CreateSymbolExpr(/*symbol_id=*/1, &ctx);  // Unused
+  SymbolicExpr s2 = CreateSymbolExpr(/*symbol_id=*/2, &ctx);
 
   // Map: (d0)[s0, s1, s2] -> {d0 + s2, s0 * 5}
   SymbolicMap map = SymbolicMap::Get(&ctx, 1, 3, {d0 + s2, s0 * 5});
@@ -455,9 +462,8 @@ TEST_F(SymbolicMapTest, CompressSymbols) {
   EXPECT_EQ(compressed.GetNumSymbols(), 2);
 
   SymbolicExpr new_d0 = CreateDimExpr(0, &ctx);
-  SymbolicExpr new_s0 = CreateSymbolExpr(/*symbol_id=*/0, /*num_dims=*/1, &ctx);
-  SymbolicExpr new_s1 =
-      CreateSymbolExpr(/*symbol_id=*/1, /*num_dims=*/1, &ctx);  // Original s2
+  SymbolicExpr new_s0 = CreateSymbolExpr(/*symbol_id=*/0, &ctx);
+  SymbolicExpr new_s1 = CreateSymbolExpr(/*symbol_id=*/1, &ctx);  // Original s2
   EXPECT_THAT(compressed.GetResults(),
               ElementsAre(new_d0 + new_s1, new_s0 * 5));
 
@@ -473,7 +479,7 @@ TEST_F(SymbolicMapTest, Hashing) {
 
   SymbolicExpr d0 = CreateDimExpr(0, &ctx);
   SymbolicExpr d1 = CreateDimExpr(1, &ctx);
-  SymbolicExpr s0 = CreateSymbolExpr(/*symbol_id=*/0, /*num_dims=*/2, &ctx);
+  SymbolicExpr s0 = CreateSymbolExpr(/*symbol_id=*/0, &ctx);
   SymbolicExpr c42 = CreateSymbolicConstant(42, &ctx);
   SymbolicExpr c99 = CreateSymbolicConstant(99, &ctx);
 

@@ -606,14 +606,11 @@ ENTRY entry_computation {
                            TilingSpace::DimensionSemantics::kParallel);
     space->AppendDimension(dot, /*dim_position=*/2, /*dim_size=*/512,
                            TilingSpace::DimensionSemantics::kSequential);
-    const int64_t num_dims = space->num_dimensions();
     space->AppendRootTile(OpTile(
-        *space,
-        {GetDefaultDimTile(TiledDimId(0),
-                           CreateSymbolExpr(0, num_dims, &mlir_context_), 32),
-         GetDefaultDimTile(TiledDimId(1),
-                           CreateSymbolExpr(1, num_dims, &mlir_context_),
-                           64)}));
+        *space, {GetDefaultDimTile(TiledDimId(0),
+                                   CreateSymbolExpr(0, &mlir_context_), 32),
+                 GetDefaultDimTile(TiledDimId(1),
+                                   CreateSymbolExpr(1, &mlir_context_), 64)}));
     return space;
   };
 
@@ -693,15 +690,12 @@ ENTRY entry_computation {
                              TilingSpace::DimensionSemantics::kSequential);
       space->AppendDimension(col_sum, /*dim_position=*/1, /*dim_size=*/64,
                              TilingSpace::DimensionSemantics::kSequential);
-      const int64_t num_dims = space->num_dimensions();
-      OpTile row_tile(*space,
-                      {GetDefaultDimTile(
-                          TiledDimId(0),
-                          CreateSymbolExpr(0, num_dims, &mlir_context_), 64)});
-      OpTile col_tile(*space,
-                      {GetDefaultDimTile(
-                          TiledDimId(1),
-                          CreateSymbolExpr(1, num_dims, &mlir_context_), 32)});
+      OpTile row_tile(
+          *space, {GetDefaultDimTile(TiledDimId(0),
+                                     CreateSymbolExpr(0, &mlir_context_), 64)});
+      OpTile col_tile(
+          *space, {GetDefaultDimTile(TiledDimId(1),
+                                     CreateSymbolExpr(1, &mlir_context_), 32)});
       if (reverse_roots) {
         space->AppendRootTile(std::move(col_tile));
         space->AppendRootTile(std::move(row_tile));

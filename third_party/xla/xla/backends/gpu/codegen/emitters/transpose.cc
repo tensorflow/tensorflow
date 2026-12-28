@@ -619,8 +619,8 @@ llvm::SmallVector<SymbolicExpr> TransposeFusion::GetThreadOffsets(
     bool read, MLIRContext* mlir_context) const {
   auto thread = CreateDimExpr(MlirKernelFusion::kIndexingMapThreadIdxDims[0],
                               mlir_context);
-  auto loop = CreateSymbolExpr(0, kGpuGridDims, mlir_context);
-  auto vector = CreateSymbolExpr(1, kGpuGridDims, mlir_context);
+  auto loop = CreateSymbolExpr(0, mlir_context);
+  auto vector = CreateSymbolExpr(1, mlir_context);
   int loop_stride = block_size_ * num_rows_;
   if (MostMinorDimensionUnchanged()) {
     loop_stride *= vector_size_;
@@ -986,8 +986,8 @@ IndexingMap PackedTranspose::GetInputIndexing(MLIRContext* mlir_context) const {
                           Product(block_counts_), 1, 1});
 
   // Range variables.
-  auto loop = CreateSymbolExpr(0, /*num_dims=*/6, mlir_context);
-  auto vector_element_id = CreateSymbolExpr(1, /*num_dims=*/6, mlir_context);
+  auto loop = CreateSymbolExpr(0, mlir_context);
+  auto vector_element_id = CreateSymbolExpr(1, mlir_context);
   std::vector<IndexingMap::Variable> range_vars = RangeVarsFromTensorSizes(
       {{CeilOfRatio(tile_size_t2_, num_shmem_groups_per_block_),
         vector_size_}});
@@ -1049,8 +1049,8 @@ IndexingMap PackedTranspose::GetShmemWriteIndexing(
                           Product(block_counts_), 1, 1});
 
   // Range variables.
-  auto loop = CreateSymbolExpr(0, kGpuGridDims, mlir_context);
-  auto vector_element_id = CreateSymbolExpr(1, kGpuGridDims, mlir_context);
+  auto loop = CreateSymbolExpr(0, mlir_context);
+  auto vector_element_id = CreateSymbolExpr(1, mlir_context);
   std::vector<IndexingMap::Variable> range_vars = RangeVarsFromTensorSizes(
       {CeilOfRatio(tile_size_t2_, num_shmem_groups_per_block_), vector_size_});
 
@@ -1083,9 +1083,9 @@ IndexingMap PackedTranspose::GetShmemReadIndexing(
                           Product(block_counts_), 1, 1});
 
   // Range variables.
-  auto loop = CreateSymbolExpr(0, kGpuGridDims, mlir_context);
-  auto vector_horizontal = CreateSymbolExpr(1, kGpuGridDims, mlir_context);
-  auto vector_vertical = CreateSymbolExpr(2, kGpuGridDims, mlir_context);
+  auto loop = CreateSymbolExpr(0, mlir_context);
+  auto vector_horizontal = CreateSymbolExpr(1, mlir_context);
+  auto vector_vertical = CreateSymbolExpr(2, mlir_context);
   std::vector<IndexingMap::Variable> range_vars = RangeVarsFromTensorSizes(
       {CeilOfRatio(populated_shmem_cols_,
                    (vector_size_ * num_shmem_groups_per_block_)),
@@ -1124,9 +1124,9 @@ IndexingMap PackedTranspose::GetOutputIndexing(
                           Product(block_counts_), 1, 1});
 
   // Range variables.
-  auto loop = CreateSymbolExpr(0, kGpuGridDims, mlir_context);
-  auto vector_horizontal = CreateSymbolExpr(1, kGpuGridDims, mlir_context);
-  auto vector_vertical = CreateSymbolExpr(2, kGpuGridDims, mlir_context);
+  auto loop = CreateSymbolExpr(0, mlir_context);
+  auto vector_horizontal = CreateSymbolExpr(1, mlir_context);
+  auto vector_vertical = CreateSymbolExpr(2, mlir_context);
   std::vector<IndexingMap::Variable> range_vars = RangeVarsFromTensorSizes(
       {CeilOfRatio(populated_shmem_cols_,
                    vector_size_ * num_shmem_groups_per_block_),

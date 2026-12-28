@@ -104,47 +104,66 @@ struct Term {
   bool operator==(const Term& other) const = default;
 };
 
+// Maps a dimension or symbol variable to its flat index in
+// [0, num_dims + num_symbols), or std::nullopt if out of range or not a
+// variable.
+std::optional<int64_t> GetFlatVarIndex(SymbolicExpr expr, int64_t num_dims,
+                                       int64_t num_symbols) {
+  if (IsDimension(expr, num_dims)) {
+    int64_t dim = GetDimensionIndex(expr, num_dims);
+    return dim < num_dims ? std::make_optional(dim) : std::nullopt;
+  }
+  if (IsSymbol(expr, num_dims)) {
+    int64_t sym = GetSymbolIndex(expr, num_dims);
+    return sym < num_symbols ? std::make_optional(num_dims + sym)
+                             : std::nullopt;
+  }
+  return std::nullopt;
+}
+
 // Adds `scale` times `expr` to `coefficients`, one per piece. False if `expr`
 // is not a sum of pieces times constants.
-bool AddTermCoefficients(SymbolicExpr expr, int64_t scale, int64_t num_vars,
+bool AddTermCoefficients(SymbolicExpr expr, int64_t scale, int64_t num_dims,
+                         int64_t num_symbols,
                          absl::flat_hash_map<Term, int64_t>& coefficients) {
-  auto is_var = [&](SymbolicExpr e) {
-    return e.GetType() == SymbolicExprType::kVariable && e.GetValue() >= 0 &&
-           e.GetValue() < num_vars;
-  };
   switch (expr.GetType()) {
     case SymbolicExprType::kConstant:
       return true;
-    case SymbolicExprType::kVariable:
-      if (!is_var(expr)) {
+    case SymbolicExprType::kVariable: {
+      std::optional<int64_t> var = GetFlatVarIndex(expr, num_dims, num_symbols);
+      if (!var.has_value()) {
         return false;
       }
-      coefficients[{expr.GetValue(), SymbolicExprType::kVariable, 1}] += scale;
+      coefficients[{*var, SymbolicExprType::kVariable, 1}] += scale;
       return true;
+    }
     case SymbolicExprType::kFloorDiv:
-    case SymbolicExprType::kMod:
-      if (!is_var(expr.GetLHS()) ||
+    case SymbolicExprType::kMod: {
+      std::optional<int64_t> var =
+          GetFlatVarIndex(expr.GetLHS(), num_dims, num_symbols);
+      if (!var.has_value() ||
           expr.GetRHS().GetType() != SymbolicExprType::kConstant ||
           expr.GetRHS().GetValue() <= 0) {
         return false;
       }
-      coefficients[{expr.GetLHS().GetValue(), expr.GetType(),
-                    expr.GetRHS().GetValue()}] += scale;
+      coefficients[{*var, expr.GetType(), expr.GetRHS().GetValue()}] += scale;
       return true;
+    }
     case SymbolicExprType::kAdd:
-      return AddTermCoefficients(expr.GetLHS(), scale, num_vars,
+      return AddTermCoefficients(expr.GetLHS(), scale, num_dims, num_symbols,
                                  coefficients) &&
-             AddTermCoefficients(expr.GetRHS(), scale, num_vars, coefficients);
+             AddTermCoefficients(expr.GetRHS(), scale, num_dims, num_symbols,
+                                 coefficients);
     case SymbolicExprType::kMul:
       if (expr.GetRHS().GetType() == SymbolicExprType::kConstant) {
         return AddTermCoefficients(expr.GetLHS(),
-                                   scale * expr.GetRHS().GetValue(), num_vars,
-                                   coefficients);
+                                   scale * expr.GetRHS().GetValue(), num_dims,
+                                   num_symbols, coefficients);
       }
       if (expr.GetLHS().GetType() == SymbolicExprType::kConstant) {
         return AddTermCoefficients(expr.GetRHS(),
-                                   scale * expr.GetLHS().GetValue(), num_vars,
-                                   coefficients);
+                                   scale * expr.GetLHS().GetValue(), num_dims,
+                                   num_symbols, coefficients);
       }
       return false;
     default:
@@ -200,10 +219,11 @@ bool LinearIndexReadsOnce(const IndexingMap& map,
   if (linear.IsKnownEmpty()) {
     return true;
   }
-  const int64_t num_vars = num_dims + symbolic_map.GetNumSymbols();
+  const int64_t num_symbols = symbolic_map.GetNumSymbols();
+  const int64_t num_vars = num_dims + num_symbols;
   absl::flat_hash_map<Term, int64_t> coefficients;
-  if (!AddTermCoefficients(linear.GetSymbolicMap().GetResult(0), 1, num_vars,
-                           coefficients)) {
+  if (!AddTermCoefficients(linear.GetSymbolicMap().GetResult(0), 1, num_dims,
+                           num_symbols, coefficients)) {
     return false;
   }
   auto bounds_of = [&](int64_t var) -> const Interval& {
@@ -274,9 +294,10 @@ class ThreadIdToIndex {
         inner_(map->GetRangeVarsCount() - 1),
         inner_bounds_(inner_ >= 0 ? map->GetRangeVar(inner_).bounds
                                   : Interval{0, 0}),
-        vars_(kNumThreadIdDims + map->GetSymbolCount(), 0) {
+        dims_(kNumThreadIdDims, 0),
+        syms_(map->GetSymbolCount(), 0) {
     for (int64_t i = 0; i < map->GetSymbolCount(); ++i) {
-      vars_[kNumThreadIdDims + i] = map->GetSymbolBound(i).lower;
+      syms_[i] = map->GetSymbolBound(i).lower;
     }
   }
 
@@ -290,7 +311,7 @@ class ThreadIdToIndex {
   bool IsActive(int64_t block, int64_t thread, int64_t k) {
     Select(block, thread, k);
     for (const auto& [expr, interval] : map_->GetSymbolicConstraints()) {
-      if (!interval.Contains(expr.Evaluate(vars_))) {
+      if (!interval.Contains(EvaluateSymbolicExpr(expr, dims_, syms_))) {
         return false;
       }
     }
@@ -302,7 +323,7 @@ class ThreadIdToIndex {
     if (!IsActive(block, thread, k)) {
       return std::nullopt;
     }
-    return result_.Evaluate(vars_);
+    return EvaluateSymbolicExpr(result_, dims_, syms_);
   }
 
  private:
@@ -311,15 +332,15 @@ class ThreadIdToIndex {
   }
 
   void Select(int64_t block, int64_t thread, int64_t k) {
-    vars_[0] = map_->GetDimVar(0).bounds.lower + thread % Extent(0);
-    vars_[1] = map_->GetDimVar(1).bounds.lower + thread / Extent(0) % Extent(1);
-    vars_[2] =
+    dims_[0] = map_->GetDimVar(0).bounds.lower + thread % Extent(0);
+    dims_[1] = map_->GetDimVar(1).bounds.lower + thread / Extent(0) % Extent(1);
+    dims_[2] =
         map_->GetDimVar(2).bounds.lower + thread / (Extent(0) * Extent(1));
-    vars_[3] = map_->GetDimVar(3).bounds.lower + block;
-    vars_[4] = map_->GetDimVar(4).bounds.lower;
-    vars_[5] = map_->GetDimVar(5).bounds.lower;
+    dims_[3] = map_->GetDimVar(3).bounds.lower + block;
+    dims_[4] = map_->GetDimVar(4).bounds.lower;
+    dims_[5] = map_->GetDimVar(5).bounds.lower;
     if (has_inner_loop()) {
-      vars_[kNumThreadIdDims + inner_] = inner_bounds_.lower + k;
+      syms_[inner_] = inner_bounds_.lower + k;
     }
   }
 
@@ -327,7 +348,8 @@ class ThreadIdToIndex {
   const SymbolicExpr result_;
   const int64_t inner_;
   const Interval inner_bounds_;
-  std::vector<int64_t> vars_;
+  std::vector<int64_t> dims_;
+  std::vector<int64_t> syms_;
 };
 
 // Threads [first_thread, end_thread) of a block.

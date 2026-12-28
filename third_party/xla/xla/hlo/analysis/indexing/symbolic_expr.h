@@ -73,13 +73,8 @@ class SymbolicExpr {
   SymbolicExpr GetLHS() const;
   SymbolicExpr GetRHS() const;
   int64_t GetValue() const;
-  // If num_dims is provided, then the first num_dims variables are dimensions,
-  // and the rest are symbols. If variable names are provided, then they are
-  // used instead of numbers.
-  std::string ToString(std::optional<int64_t> num_dims = std::nullopt) const;
+  std::string ToString() const;
   std::string ToString(absl::Span<const std::string> var_names) const;
-  std::string ToString(absl::Span<const std::string> dim_names,
-                       absl::Span<const std::string> sym_names) const;
   int64_t Evaluate(absl::Span<const int64_t> variable_values) const;
   int64_t Evaluate(absl::Span<const int64_t> variable_values,
                    EvaluateCache& cache) const;
@@ -93,23 +88,6 @@ class SymbolicExpr {
 
   SymbolicExpr ReplaceVariables(
       absl::Span<const SymbolicExpr> substitutions) const;
-  // Replaces dimensions and symbols, shifting symbols if `sym_replacements` is
-  // empty and the number of dimensions changes. Dimensions are the first
-  // `num_old_dims` variables and symbols are the rest.
-  //
-  // TODO: b/459357586 - This method is needed for IndexingMap, but dimensions
-  // and symbols are SymbolicMap specific. We should remove it once we have a
-  // better way to integrate SymbolicExpr with IndexingMap.
-  SymbolicExpr ReplaceDimsAndSymbols(
-      absl::Span<const SymbolicExpr> dim_replacements,
-      absl::Span<const SymbolicExpr> sym_replacements = {},
-      std::optional<int64_t> num_old_dims = std::nullopt,
-      std::optional<int64_t> num_new_dims = std::nullopt) const;
-  SymbolicExpr ReplaceDimsAndSymbols(
-      absl::Span<const SymbolicExpr> dim_replacements,
-      absl::Span<const SymbolicExpr> sym_replacements,
-      std::optional<int64_t> num_old_dims, std::optional<int64_t> num_new_dims,
-      ReplaceCache& cache) const;
 
   SymbolicExpr Canonicalize() const;
   SymbolicExpr Canonicalize(CanonicalizeCache& cache) const;
@@ -231,6 +209,32 @@ SymbolicExpr CreateSymbolicBinaryOp(SymbolicExprType type, SymbolicExpr lhs,
                                     mlir::MLIRContext* mlir_context);
 llvm::SmallVector<SymbolicExpr> CreateSymbolicConstantExprs(
     llvm::ArrayRef<int64_t> constants, mlir::MLIRContext* mlir_context);
+
+namespace internal {
+
+// Maps contiguous variable IDs `[start, start + values.size())` to `values`.
+// `start` must be non-negative. `values` is a non-owning view whose backing
+// storage must outlive this `VariableRange`.
+template <typename T>
+struct VariableRange {
+  VariableID start = 0;
+  absl::Span<const T> values;
+};
+
+int64_t EvaluateVariableRanges(
+    SymbolicExpr expr, absl::Span<const VariableRange<int64_t>> variable_ranges,
+    SymbolicExpr::EvaluateCache& cache);
+
+std::optional<int64_t> SafeEvaluateVariableRanges(
+    SymbolicExpr expr,
+    absl::Span<const VariableRange<int64_t>> variable_ranges);
+
+SymbolicExpr ReplaceVariableRanges(
+    SymbolicExpr expr,
+    absl::Span<const VariableRange<SymbolicExpr>> variable_ranges,
+    SymbolicExpr::ReplaceCache& cache);
+
+}  // namespace internal
 
 }  // namespace xla
 

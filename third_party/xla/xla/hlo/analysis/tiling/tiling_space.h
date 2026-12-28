@@ -202,9 +202,11 @@ class TilingSpace {
   // names (or `"null"` if `expr` is empty).
   std::string ToString(SymbolicExpr expr) const;
 
-  // Returns the flat list of variable names `[tid_0..tid_{D-1}, ts_0..ts_{D-1},
-  // rt_0..rt_{R-1}]` matching the `SymbolicExpr` variable ID layout for this
-  // space.
+  // Returns `[tid_0..tid_{D-1}, ts_0..ts_{D-1}, rt_0..rt_{R-1}]`, where the
+  // first `num_dimensions()` entries name dimension variables and the remaining
+  // entries name symbol variables (0-based), for use with `xla::Print` /
+  // `xla::ToString(expr, dim_names, sym_names)` after splitting at
+  // `num_dimensions()`.
   llvm::SmallVector<std::string> GetVariableNames() const;
 
   // This allows GUnit to print the tile.

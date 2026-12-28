@@ -18,7 +18,6 @@ limitations under the License.
 
 #include <cstddef>
 #include <cstdint>
-#include <optional>
 #include <ostream>
 #include <string>
 
@@ -139,10 +138,9 @@ class ConstraintExpression {
   void PrintUnsatisfiedConstraints(absl::Span<const int64_t> dim_values,
                                    std::ostream& out) const;
 
-  std::string ToString(std::optional<int64_t> num_dims = std::nullopt) const;
+  std::string ToString() const;
 
-  void Print(std::ostream& out,
-             std::optional<int64_t> num_dims = std::nullopt) const;
+  void Print(std::ostream& out) const;
 
   // Simplifies the constraint expression and sorts both constraints within each
   // conjunction and the disjunction clauses into a canonical order so that

@@ -205,8 +205,7 @@ IndexingMap FoldRTVarsAndConstructIndexingMap(
     if (!result) {
       continue;
     }
-    replacements[CreateSymbolExpr(idx, symbolic_map.GetNumDims(),
-                                  mlir_context)] = *result;
+    replacements[CreateSymbolExpr(idx, mlir_context)] = *result;
   }
   symbolic_map = symbolic_map.Replace(replacements);
   return IndexingMap(symbolic_map, std::move(dim_vars), /*range_vars=*/{},
@@ -283,8 +282,7 @@ HloInstructionIndexing ComputeInputToOutputBroadcastOpIndexing(
        llvm::enumerate(output_shape.dimensions())) {
     auto operand_dim = bcast->MapUnaryOutputDimToOperandDim(output_dim_id);
     if (!operand_dim.has_value()) {
-      exprs.push_back(
-          CreateSymbolExpr(added_dims_sizes.size(), num_dims, mlir_context));
+      exprs.push_back(CreateSymbolExpr(added_dims_sizes.size(), mlir_context));
       added_dims_sizes.push_back(output_dim);
       continue;
     }
@@ -459,8 +457,8 @@ HloInstructionIndexing ComputeOutputToInputDynamicSliceOpIndexing(
     if (simplified_expr) {
       exprs.push_back(dim_expr + *simplified_expr);
     } else {
-      exprs.push_back(dim_expr + CreateSymbolExpr(offsets_rt_vars.size(), rank,
-                                                  mlir_context));
+      exprs.push_back(dim_expr +
+                      CreateSymbolExpr(offsets_rt_vars.size(), mlir_context));
       offsets_rt_vars.push_back(
           HLORTVar{feasible_values, offset_op, empty_results_map,
                    ShapeUtil::CreateDimensionVectorFromShape(output_shape)});
@@ -509,7 +507,7 @@ HloInstructionIndexing ComputeOutputToInputDynamicUpdateSliceOpIndexing(
   rt_vars.reserve(rank);
   for (auto [dim, slice_size] : llvm::enumerate(update_shape.dimensions())) {
     exprs.push_back(CreateDimExpr(dim, mlir_context) -
-                    CreateSymbolExpr(dim, rank, mlir_context));
+                    CreateSymbolExpr(dim, mlir_context));
     Interval feasible_values{0, output_shape.dimensions(dim) - slice_size};
     rt_vars.push_back(
         HLORTVar{feasible_values, dus->operand(2 + dim), empty_results_map,
@@ -549,9 +547,8 @@ HloInstructionIndexing ComputeOutputToInputGatherOpIndexing(
   std::vector<IndexingMap::Variable> dim_vars =
       DimVarsFromTensorSizes(output_shape.dimensions());
   IndexingMap indices_map{
-      SymbolicMap::Get(
-          mlir_context, output_rank, 1,
-          {indices_id_dim, CreateSymbolExpr(0, output_rank, mlir_context)}),
+      SymbolicMap::Get(mlir_context, output_rank, 1,
+                       {indices_id_dim, CreateSymbolExpr(0, mlir_context)}),
       dim_vars,
       {IndexingMap::Variable{{0, index_vector_length - 1}}},
       /*rt_vars=*/{}};
@@ -582,8 +579,8 @@ HloInstructionIndexing ComputeOutputToInputGatherOpIndexing(
         Interval{0, operand_shape.dimensions(operand_dim_id) - slice_size},
         gather->operand(1), rt_var_map,
         ShapeUtil::CreateDimensionVectorFromShape(output_shape)});
-    exprs.back() = exprs.back() + CreateSymbolExpr(rt_vars.size() - 1,
-                                                   output_rank, mlir_context);
+    exprs.back() =
+        exprs.back() + CreateSymbolExpr(rt_vars.size() - 1, mlir_context);
   }
   OperandIndexing operand_indexing = CreateOperandIndexingWithRTVars(
       SymbolicMap::Get(mlir_context, /*num_dimensions=*/output_rank,
@@ -726,7 +723,7 @@ HloInstructionIndexing ComputeInputToOutputReduceOpIndexing(
     llvm::SmallVector<SymbolicExpr> inits_exprs;
     inits_exprs.reserve(output_rank);
     for (int sym = 0; sym < output_rank; ++sym) {
-      inits_exprs.push_back(CreateSymbolExpr(sym, 0, mlir_context));
+      inits_exprs.push_back(CreateSymbolExpr(sym, mlir_context));
     }
     IndexingMap inits_indexing_map = IndexingMap::FromTensorSizes(
         SymbolicMap::Get(mlir_context, 0, output_rank, inits_exprs), {},
@@ -854,20 +851,15 @@ HloInstructionIndexing ComputeOutputToInputConvolutionOpIndexing(
 
   // Build symbolic expressions and constraints for input spatial dimensions.
   SmallVector<SymbolicExpr> input_exprs(rank);
-  int64_t current_num_dims = spatial_rank;
-  int64_t new_num_dims = rank;
   for (int i = 0; i < spatial_rank; ++i) {
     input_exprs[dnums.input_spatial_dimensions(i)] =
-        input_spatial_indexing.GetSymbolicMap()
-            .GetResult(i)
-            .ReplaceDimsAndSymbols(replacement_dims, {}, current_num_dims,
-                                   new_num_dims);
+        input_spatial_indexing.GetSymbolicMap().GetResult(i).ReplaceVariables(
+            replacement_dims);
   }
   llvm::MapVector<SymbolicExpr, Interval> input_constraints;
   for (const auto& [key, val] :
        input_spatial_indexing.GetSymbolicConstraints()) {
-    input_constraints[key.ReplaceDimsAndSymbols(
-        replacement_dims, {}, current_num_dims, new_num_dims)] = val;
+    input_constraints[key.ReplaceVariables(replacement_dims)] = val;
   }
   std::vector<Interval> bounds = input_spatial_indexing.GetDimensionBounds();
   for (int i = 0; i < spatial_rank; ++i) {
@@ -879,7 +871,7 @@ HloInstructionIndexing ComputeOutputToInputConvolutionOpIndexing(
   // Build symbolic expressions for kernel spatial and output dimensions.
   SmallVector<SymbolicExpr> kernel_exprs(rank);
   for (int i = 0; i < spatial_rank; ++i) {
-    SymbolicExpr kernel_index = CreateSymbolExpr(i, rank, mlir_context);
+    SymbolicExpr kernel_index = CreateSymbolExpr(i, mlir_context);
     if (convolution->window().dimensions(i).window_reversal()) {
       kernel_index =
           CreateSymbolicConstant(kernel_spatial_sizes[i] - 1, mlir_context) -
@@ -898,9 +890,9 @@ HloInstructionIndexing ComputeOutputToInputConvolutionOpIndexing(
 
   // Add symbol for input feature dimension.
   input_exprs[dnums.input_feature_dimension()] =
-      CreateSymbolExpr(input_symbols.size(), rank, mlir_context);
+      CreateSymbolExpr(input_symbols.size(), mlir_context);
   kernel_exprs[dnums.kernel_input_feature_dimension()] =
-      CreateSymbolExpr(kernel_symbols.size(), rank, mlir_context);
+      CreateSymbolExpr(kernel_symbols.size(), mlir_context);
 
   int64_t input_group_size =
       kernel_shape.dimensions(dnums.kernel_input_feature_dimension());
@@ -926,7 +918,7 @@ HloInstructionIndexing ComputeOutputToInputConvolutionOpIndexing(
     int64_t batch_group_size =
         output_shape.dimensions(dnums.output_batch_dimension());
     SymbolicExpr batch_group_expr =
-        CreateSymbolExpr(input_symbols.size(), rank, mlir_context);
+        CreateSymbolExpr(input_symbols.size(), mlir_context);
     input_symbols.push_back(
         IndexingMap::Variable{{0, convolution->batch_group_count() - 1}});
     input_exprs[dnums.input_batch_dimension()] =
@@ -1610,8 +1602,7 @@ void AssignValuesToRTVars(IndexingMap* indexing_map) {
   for (int64_t symbol_id = 0; symbol_id < indexing_map->GetRangeVarsCount();
        ++symbol_id) {
     symbol_replacements.push_back(
-        CreateSymbolExpr(symbol_id, indexing_map->GetDimensionCount(),
-                         indexing_map->GetMLIRContext()));
+        CreateSymbolExpr(symbol_id, indexing_map->GetMLIRContext()));
   }
   for (const IndexingMap::Variable& rt_var : indexing_map->GetRTVars()) {
     // Take midpoint of the feasible interval for the RT variable.

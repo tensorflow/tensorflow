@@ -88,6 +88,7 @@ cc_library(
         "//xla/codegen/xtile:tiling_from_block_parameters",
         "//xla/codegen/xtile/codegen:fusion_emitter",
         "//xla/hlo/analysis:symbolic_map",
+        "//xla/hlo/analysis/indexing:symbolic_map",
         "//xla/hlo/analysis/tiling:tile",
         "//xla/hlo/analysis/tiling:tiled_hlo",
         "//xla/hlo/analysis/tiling:tiling_util",

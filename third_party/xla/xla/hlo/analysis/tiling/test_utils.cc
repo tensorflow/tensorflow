@@ -53,8 +53,7 @@ OpTile GetTestTile(const TilingSpace& tiling_space,
   dim_tiles.reserve(rank);
   for (auto [index, dim] : llvm::enumerate(shape)) {
     auto tid = CreateDimExpr(index, mlir_context);
-    auto ts =
-        CreateSymbolExpr(index, tiling_space.num_dimensions(), mlir_context);
+    auto ts = CreateSymbolExpr(index, mlir_context);
     dim_tiles.push_back(DimTile{tid * ts, ts,
                                 CreateSymbolicConstant(index + 1, mlir_context),
                                 CreateSymbolicConstant(dim, mlir_context)});

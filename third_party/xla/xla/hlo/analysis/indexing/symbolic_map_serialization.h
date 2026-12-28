@@ -36,13 +36,21 @@ namespace xla {
 // `floordiv`, etc.
 std::string GetBinaryOpString(SymbolicExprType type);
 
-// Prints symbolic expression to stream. If num_dims is provided, then the first
-// num_dims variables are dimensions, and the rest are symbols. If var_names is
-// provided, then variable names are taken from it.
+// Prints a symbolic expression. When `num_dims` is set, prints variables as
+// `d*`/`s*`; otherwise prints `v*`.
 void Print(SymbolicExpr expr, llvm::raw_ostream& os,
            std::optional<int64_t> num_dims = std::nullopt);
 void Print(SymbolicExpr expr, llvm::raw_ostream& os,
            absl::Span<const std::string> var_names);
+void Print(SymbolicExpr expr, llvm::raw_ostream& os,
+           absl::Span<const std::string> dim_names,
+           absl::Span<const std::string> sym_names);
+
+// Formats a symbolic expression with dimension (`d*`) and symbol (`s*`)
+// variable names, or with `dim_names`/`sym_names` when provided.
+std::string DimSymbolToString(SymbolicExpr expr);
+std::string ToString(SymbolicExpr expr, absl::Span<const std::string> dim_names,
+                     absl::Span<const std::string> sym_names);
 
 // Prints symbolic map to stream.
 void Print(const SymbolicMap& map, llvm::raw_ostream& os);
@@ -56,10 +64,7 @@ SymbolicMap ParseSymbolicMap(absl::string_view serialized_symbolic_map,
 SymbolicMap ParseSymbolicMapAndAdvance(absl::string_view* map_str,
                                        mlir::MLIRContext* mlir_context);
 
-// Parse a symbolic expression from `expr_str`. `num_dims` specifies the
-// number of dimension variables. It is used to determine a variable index from
-// a symbol id. For example, if `num_dims` is 2, 's0' parses to variable index
-// 2, 's1' to 3, etc.
+// Parses a symbolic expression from `expr_str`. `num_dims` is ignored.
 SymbolicExpr ParseSymbolicExpr(absl::string_view expr_str,
                                mlir::MLIRContext* mlir_context,
                                std::optional<int64_t> num_dims = std::nullopt);

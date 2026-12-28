@@ -888,7 +888,7 @@ bool SymbolicExprSimplifier::SimplifyConstraintRange(SymbolicExpr* expr,
 // [range_vars(second)|range_vars(first)|rt_vars(second)|rt_vars(first)].
 // If an empty vector is returned, no replacement is needed.
 SmallVector<SymbolicExpr, 4> GetComposedSymbolsPermutationToCorrectOrder(
-    const IndexingMap& first, const IndexingMap& second, int64_t num_dims) {
+    const IndexingMap& first, const IndexingMap& second) {
   // No permutation is needed if the second map has no RTVars.
   if (second.GetRTVarsCount() == 0) {
     return {};
@@ -896,7 +896,7 @@ SmallVector<SymbolicExpr, 4> GetComposedSymbolsPermutationToCorrectOrder(
   SmallVector<SymbolicExpr, 4> symbol_replacements;
   MLIRContext* context = first.GetMLIRContext();
   for (int id = 0; id < second.GetRangeVarsCount(); ++id) {
-    symbol_replacements.push_back(CreateSymbolExpr(id, num_dims, context));
+    symbol_replacements.push_back(CreateSymbolExpr(id, context));
   }
   int64_t first_range_vars_count = first.GetRangeVarsCount();
   int64_t second_range_vars_count = second.GetRangeVarsCount();
@@ -906,18 +906,18 @@ SmallVector<SymbolicExpr, 4> GetComposedSymbolsPermutationToCorrectOrder(
       first_range_vars_count + second_range_vars_count;
   for (int64_t id = 0; id < second_rt_vars_count; ++id) {
     symbol_replacements.push_back(
-        CreateSymbolExpr(rt_vars_second_start++, num_dims, context));
+        CreateSymbolExpr(rt_vars_second_start++, context));
   }
   int64_t range_vars_first_start = second_range_vars_count;
   for (int64_t id = 0; id < first_range_vars_count; ++id) {
     symbol_replacements.push_back(
-        CreateSymbolExpr(range_vars_first_start++, num_dims, context));
+        CreateSymbolExpr(range_vars_first_start++, context));
   }
   int64_t rt_vars_first_start =
       first_range_vars_count + second_range_vars_count + second_rt_vars_count;
   for (int64_t id = 0; id < first_rt_vars_count; ++id) {
     symbol_replacements.push_back(
-        CreateSymbolExpr(rt_vars_first_start++, num_dims, context));
+        CreateSymbolExpr(rt_vars_first_start++, context));
   }
   return symbol_replacements;
 }
@@ -931,17 +931,15 @@ SmallVector<SymbolicExpr, 4> MapSymbolsToComposedSymbolsList(
   SmallVector<SymbolicExpr, 4> symbol_replacements;
 
   MLIRContext* context = map.GetMLIRContext();
-  int64_t num_dims = map.GetSymbolicMap().GetNumDims();
   int64_t range_vars_start =
       composed.GetRangeVarsCount() - map.GetRangeVarsCount();
   for (int64_t id = 0; id < map.GetRangeVarsCount(); ++id) {
     symbol_replacements.push_back(
-        CreateSymbolExpr(range_vars_start++, num_dims, context));
+        CreateSymbolExpr(range_vars_start++, context));
   }
   int64_t rt_vars_start = composed.GetSymbolCount() - map.GetRTVarsCount();
   for (int64_t id = 0; id < map.GetRTVarsCount(); ++id) {
-    symbol_replacements.push_back(
-        CreateSymbolExpr(rt_vars_start++, num_dims, context));
+    symbol_replacements.push_back(CreateSymbolExpr(rt_vars_start++, context));
   }
   return symbol_replacements;
 }
@@ -1208,7 +1206,7 @@ bool IndexingMap::ConstraintsSatisfied(
   }
   for (auto& [expr, range] : constraints_) {
     int64_t expr_value =
-        expr.ReplaceDimsAndSymbols(dim_const_exprs, symbol_const_exprs)
+        ReplaceDimsAndSymbols(expr, dim_const_exprs, symbol_const_exprs)
             .GetValue();
     if (expr_value < range.lower || expr_value > range.upper) {
       return false;
@@ -1229,7 +1227,7 @@ SmallVector<int64_t, 4> IndexingMap::Evaluate(
 }
 
 bool IndexingMap::IsSymbolConstrained(int64_t symbol_id) const {
-  VariableID var_id = GetDimVarsCount() + symbol_id;
+  VariableID var_id = GetSymbolVariableId(symbol_id);
   SymbolicExpr::VisitedSet visited;
   for (const auto& [expr, _] : constraints_) {
     if (expr.IsFunctionOfVariable(var_id, visited)) {
@@ -1641,11 +1639,10 @@ void CollectUsedParameters(SymbolicExpr expr, int64_t num_dims,
     case SymbolicExprType::kConstant:
       return;
     case SymbolicExprType::kVariable: {
-      VariableID var_id = expr.GetValue();
-      if (var_id < num_dims) {
-        dimension_ids.push_back(var_id);
+      if (IsDimension(expr, num_dims)) {
+        dimension_ids.push_back(GetDimensionIndex(expr, num_dims));
       } else {
-        symbol_ids.push_back(var_id - num_dims);
+        symbol_ids.push_back(GetSymbolIndex(expr, num_dims));
       }
       return;
     }
@@ -1690,7 +1687,6 @@ bool IndexingMap::CompressVars(const llvm::SmallBitVector& unused_dims,
 
   unsigned num_dims_before = GetDimensionCount();
   unsigned num_symbols_before = GetSymbolCount();
-  unsigned num_dims_after = num_dims_before - unused_dims.count();
 
   // Compress DimVars.
   SmallVector<SymbolicExpr> dim_replacements;
@@ -1726,8 +1722,8 @@ bool IndexingMap::CompressVars(const llvm::SmallBitVector& unused_dims,
         } else {
           compressed_rt_vars.push_back(rt_vars_[i - range_vars_count]);
         }
-        symbol_replacements[i] = CreateSymbolExpr(used_symbols_count++,
-                                                  num_dims_after, mlir_context);
+        symbol_replacements[i] =
+            CreateSymbolExpr(used_symbols_count++, mlir_context);
       }
     }
     range_vars_ = std::move(compressed_range_vars);
@@ -1739,9 +1735,8 @@ bool IndexingMap::CompressVars(const llvm::SmallBitVector& unused_dims,
   std::vector<std::pair<SymbolicExpr, Interval>> to_add;
   SymbolicExpr::ReplaceCache replace_cache;
   for (const auto& [expr, range] : constraints_) {
-    SymbolicExpr updated_expr = expr.ReplaceDimsAndSymbols(
-        dim_replacements, symbol_replacements, num_dims_before, num_dims_after,
-        replace_cache);
+    SymbolicExpr updated_expr = ReplaceDimsAndSymbols(
+        expr, dim_replacements, symbol_replacements, replace_cache);
     if (updated_expr == expr) {
       continue;
     }
@@ -1930,7 +1925,7 @@ IndexingMap ComposeIndexingMaps(const IndexingMap& first,
   // that range_vars go before rt_vars in the composed symbolic map symbols
   // list.
   SmallVector<SymbolicExpr, 4> symbol_replacements =
-      GetComposedSymbolsPermutationToCorrectOrder(first, second, composed_dims);
+      GetComposedSymbolsPermutationToCorrectOrder(first, second);
   if (!symbol_replacements.empty()) {
     composed_map = composed_map.ReplaceDimsAndSymbols(
         /*dim_replacements=*/{}, symbol_replacements, composed_dims,
@@ -1975,8 +1970,8 @@ IndexingMap ComposeIndexingMaps(const IndexingMap& first,
   SymbolicExpr::ReplaceCache replace_cache;
   for (const auto& [expr, range] : first.GetSymbolicConstraints()) {
     composed_indexing_map.AddConstraint(
-        expr.ReplaceDimsAndSymbols({}, first_map_symbols_to_composed_symbols,
-                                   composed_dims, composed_dims, replace_cache),
+        ReplaceDimsAndSymbols(expr, {}, first_map_symbols_to_composed_symbols,
+                              replace_cache),
         range);
   }
   // Add constraints for consumer's codomain w.r.t. producer's domain.
@@ -1985,8 +1980,8 @@ IndexingMap ComposeIndexingMaps(const IndexingMap& first,
     auto expr = first.GetSymbolicMap().GetResult(index);
     Interval producer_dim_range = second.GetDimensionBound(index);
     composed_indexing_map.AddConstraint(
-        expr.ReplaceDimsAndSymbols({}, first_map_symbols_to_composed_symbols,
-                                   composed_dims, composed_dims, replace_cache),
+        ReplaceDimsAndSymbols(expr, {}, first_map_symbols_to_composed_symbols,
+                              replace_cache),
         producer_dim_range);
   }
   return composed_indexing_map;
@@ -2104,7 +2099,7 @@ IndexingMap IndexingMap::ConvertSymbolsToDimensions() const {
   SmallVector<std::pair<SymbolicExpr, Interval>, 4> new_constraints;
   for (const auto& [expr, range] : constraints_) {
     new_constraints.push_back(std::make_pair(
-        expr.ReplaceDimsAndSymbols({}, syms_replacements, num_dims), range));
+        ReplaceDimsAndSymbols(expr, {}, syms_replacements), range));
   }
 
   SymbolicMap canonical_map =
@@ -2140,16 +2135,15 @@ IndexingMap ConvertRangeVariablesToDimensions(
       updated_count++;
     } else {
       symbol_replacements.push_back(
-          CreateSymbolExpr(i - updated_count, num_result_dims, mlir_context));
+          CreateSymbolExpr(i - updated_count, mlir_context));
       range_vars.push_back(range_var);
     }
   }
   CHECK_EQ(updated_count, range_var_indices_count)
       << "Not all replacements were used";
   for (int i = 0; i < map.GetRTVarsCount(); ++i) {
-    symbol_replacements.push_back(
-        CreateSymbolExpr(map.GetRangeVarsCount() - range_var_indices_count + i,
-                         num_result_dims, mlir_context));
+    symbol_replacements.push_back(CreateSymbolExpr(
+        map.GetRangeVarsCount() - range_var_indices_count + i, mlir_context));
   }
   CHECK_EQ(symbol_replacements.size(), symbolic_map.GetNumSymbols())
       << "All symbols must be updated";
@@ -2163,9 +2157,9 @@ IndexingMap ConvertRangeVariablesToDimensions(
   std::vector<std::pair<SymbolicExpr, Interval>> constraints;
   constraints.reserve(map.GetConstraintsCount());
   for (auto constraint : map.GetSymbolicConstraints()) {
-    constraints.push_back({constraint.first.ReplaceDimsAndSymbols(
-                               {}, symbol_replacements, num_dims),
-                           constraint.second});
+    constraints.push_back(
+        {ReplaceDimsAndSymbols(constraint.first, {}, symbol_replacements),
+         constraint.second});
   }
   return IndexingMap{converted_symbolic_map, std::move(dims),
                      std::move(range_vars), map.GetRTVars(), constraints};

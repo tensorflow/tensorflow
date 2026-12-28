@@ -1185,6 +1185,26 @@ func.func @transfer_read_alignment_apply_indexing(%arg0: tensor<32xf32> {llvm.al
 
 // -----
 
+#align_sym_map = #xla.indexing_map<"(d0)[s0] -> (d0 * 4 + s0), domain: d0 in [0, 3], s0 in [0, 16]">
+func.func @transfer_read_alignment_apply_indexing_symbol(
+    %arg0: tensor<32xf32> {llvm.align = 16 : index},
+    %idx: index, %sym: index) -> vector<4xf32> {
+  %c2 = arith.constant 2 : index
+  %aligned_sym = arith.shli %sym, %c2 : index
+  %cst = arith.constant 0.0 : f32
+  %0 = xla.apply_indexing #align_sym_map(%idx)[%aligned_sym]
+  %1 = vector.transfer_read %arg0[%0], %cst {in_bounds = [true]} : tensor<32xf32>, vector<4xf32>
+  return %1 : vector<4xf32>
+}
+// CHECK-LABEL: @transfer_read_alignment_apply_indexing_symbol(
+// CHECK-SAME:  %[[ARG0:.*]]: !llvm.ptr
+// CHECK:           %[[IDX:.*]] = xla.apply_indexing
+// CHECK:           %[[IDX_I64:.*]] = arith.index_castui %[[IDX]] : index to i64
+// CHECK:           %[[PTR:.*]] = llvm.getelementptr inbounds %[[ARG0]][0, %[[IDX_I64]]]
+// CHECK-NEXT:      llvm.load %[[PTR]] <alignment = 16> : !llvm.ptr -> vector<4xf32>
+
+// -----
+
 #align_multi_result_map = #xla.indexing_map<"(d0) -> (d0 + 1, d0 * 4 + 8), domain: d0 in [0, 3]">
 func.func @transfer_read_alignment_apply_indexing_multi_result(%arg0: tensor<32xf32> {llvm.align = 16 : index}, %idx: index, %other: tensor<32xf32>) -> (f32, vector<4xf32>) {
   %cst = arith.constant 0.0 : f32

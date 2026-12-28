@@ -661,29 +661,36 @@ class BatchLowerer {
       BatchedIndex out_idx;
 
       SmallVector<Value> new_operands;
-      SmallVector<SymbolicExpr> var_repls(num_operands, zero);
+      SmallVector<SymbolicExpr> dim_repls(num_dims, zero);
+      SmallVector<SymbolicExpr> sym_repls(sym_map.GetNumSymbols(), zero);
       std::vector<IndexingMap::Variable> new_dim_vars;
 
       for (int64_t i = 0; i < num_operands; ++i) {
-        if (!base_expr.IsFunctionOfVariable(i)) {
+        VariableID var_id =
+            i < num_dims ? sym_map.GetDimExpression(i).GetValue()
+                         : sym_map.GetSymbolExpression(i - num_dims).GetValue();
+        if (!base_expr.IsFunctionOfVariable(var_id)) {
           continue;
         }
         auto it = batched_indices_.find(operands[i]);
         if (it == batched_indices_.end()) {
-          int64_t sym_idx = i - num_dims;
-          const auto& var_info =
-              i < num_dims
-                  ? indexing_map.GetDimVar(i)
-                  : (sym_idx < num_range_vars
-                         ? indexing_map.GetRangeVar(sym_idx)
-                         : indexing_map.GetRTVar(sym_idx - num_range_vars));
-          var_repls[i] = CreateSymbolicVariable(new_dim_vars.size(), ctx);
-          new_dim_vars.push_back(var_info);
+          SymbolicExpr new_dim = CreateDimExpr(new_dim_vars.size(), ctx);
+          if (i < num_dims) {
+            dim_repls[i] = new_dim;
+            new_dim_vars.push_back(indexing_map.GetDimVar(i));
+          } else {
+            int64_t sym_idx = i - num_dims;
+            sym_repls[sym_idx] = new_dim;
+            new_dim_vars.push_back(
+                sym_idx < num_range_vars
+                    ? indexing_map.GetRangeVar(sym_idx)
+                    : indexing_map.GetRTVar(sym_idx - num_range_vars));
+          }
           new_operands.push_back(operands[i]);
           continue;
         }
         std::optional<LinearSplit> split =
-            ExtractLinearTerm(base_expr, i, zero);
+            ExtractLinearTerm(base_expr, var_id, zero);
         if (!split.has_value()) {
           return op.emitError(
                      "non-linear batch index expression in apply_indexing: ")
@@ -702,7 +709,8 @@ class BatchLowerer {
       base_expr = base_expr.Canonicalize();
       if (!base_expr.IsConstantValue(0)) {
         SymbolicExpr remapped =
-            base_expr.ReplaceVariables(var_repls).Canonicalize();
+            ReplaceDimsAndSymbols(base_expr, dim_repls, sym_repls)
+                .Canonicalize();
         Value eval_base;
         if (std::optional<int64_t> cst = remapped.TryGetConstantValue()) {
           eval_base = CreateConst(b_, b_.getIndexType(), *cst);

@@ -47,6 +47,7 @@ limitations under the License.
 #include "mlir/Support/LLVM.h"
 #include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/core/collectives/reduction_kind.h"
+#include "xla/hlo/analysis/indexing/symbolic_map_serialization.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/analysis/interval.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
@@ -232,7 +233,7 @@ llvm::DenseMap<SymbolicExpr, SymbolicExpr> GetTileSizeReplacementMap(
   llvm::DenseMap<SymbolicExpr, SymbolicExpr> replacement_map;
   for (const TilingSpace::DimensionInfo& dim : dims) {
     const int64_t tile_size = *dim.tile_size;
-    replacement_map[CreateSymbolExpr(dim.id.value(), dims.size(), ctx)] =
+    replacement_map[CreateSymbolExpr(dim.id.value(), ctx)] =
         CreateSymbolicConstant(tile_size, ctx);
     // If the tile size covers the dimension, replace the dimension with 0,
     // except for a variadic peer-buffer dimension that the scheduler pushes out
@@ -691,7 +692,10 @@ std::string TilingSpace::ToString(SymbolicExpr expr) const {
   if (!expr) {
     return "null";
   }
-  return expr.ToString(GetVariableNames());
+  llvm::SmallVector<std::string> var_names = GetVariableNames();
+  absl::Span<const std::string> span = var_names;
+  return xla::ToString(expr, span.subspan(0, num_dimensions()),
+                       span.subspan(num_dimensions()));
 }
 
 bool TilingSpace::HasDimension(const HloInstruction& hlo,
@@ -962,8 +966,7 @@ absl::StatusOr<std::unique_ptr<TilingSpace>> TilingSpace::Create(
            llvm::enumerate(dnums.scatter_dims_to_operand_dims())) {
         const int64_t rt_sym_idx =
             tiling_space->num_dimensions() + rt_var_infos[idx]->id;
-        SymbolicExpr rt_offset =
-            CreateSymbolExpr(rt_sym_idx, tiling_space->num_dimensions(), ctx);
+        SymbolicExpr rt_offset = CreateSymbolExpr(rt_sym_idx, ctx);
         dim_tiles[scattered_dim].offset =
             rt_offset + dim_tiles[scattered_dim].offset;
         dim_tiles[scattered_dim].upper_bound =
@@ -1063,8 +1066,7 @@ std::unique_ptr<TilingSpace> TilingSpace::Clone(
 
 DimTile TilingSpace::GetDefaultRootDimTile(const DimensionInfo& dim_info,
                                            int64_t dim_size) const {
-  SymbolicExpr tile_size =
-      CreateSymbolExpr(dim_info.id.value(), num_dimensions(), mlir_context_);
+  SymbolicExpr tile_size = CreateSymbolExpr(dim_info.id.value(), mlir_context_);
   if (!dim_info.peer_dim.has_value()) {
     return GetDefaultDimTile(dim_info.id, tile_size, dim_size);
   }

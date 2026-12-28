@@ -101,6 +101,7 @@ cc_library(
         "//xla/codegen/emitters/transforms:simplify_arith_pass",
         "//xla/hlo/analysis:indexing_analysis",
         "//xla/hlo/analysis:symbolic_map",
+        "//xla/hlo/analysis/indexing:symbolic_map",
         "//xla/stream_executor:device_description",
         "//xla/stream_executor:device_description_proto_cc",
         "//xla/stream_executor:gpu_compute_capability",

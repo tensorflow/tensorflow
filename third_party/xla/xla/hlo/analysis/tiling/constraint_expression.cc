@@ -285,15 +285,13 @@ void ConstraintExpression::PrintUnsatisfiedConstraints(
   }
 }
 
-std::string ConstraintExpression::ToString(
-    std::optional<int64_t> num_dims) const {
+std::string ConstraintExpression::ToString() const {
   std::stringstream ss;
-  Print(ss, num_dims);
+  Print(ss);
   return ss.str();
 }
 
-void ConstraintExpression::Print(std::ostream& out,
-                                 std::optional<int64_t> num_dims) const {
+void ConstraintExpression::Print(std::ostream& out) const {
   if (IsAlwaysSatisfied()) {
     out << "always satisfied\n";
     return;
@@ -312,7 +310,7 @@ void ConstraintExpression::Print(std::ostream& out,
     constraint_strings.reserve(conjunction.size());
     for (const auto& [expr, interval] : conjunction) {
       constraint_strings.push_back(
-          absl::StrCat(expr.ToString(num_dims), " in ", interval.ToString()));
+          absl::StrCat(expr.ToString(), " in ", interval.ToString()));
     }
     absl::c_sort(constraint_strings);
     conjunction_strings.push_back(absl::StrJoin(constraint_strings, " && "));

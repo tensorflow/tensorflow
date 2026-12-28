@@ -52,6 +52,7 @@ limitations under the License.
 #include "xla/codegen/xtile/block_level_parameters.h"
 #include "xla/codegen/xtile/codegen/fusion_emitter.h"
 #include "xla/codegen/xtile/tiling_from_block_parameters.h"
+#include "xla/hlo/analysis/indexing/symbolic_map.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/analysis/tiling/tile.h"
 #include "xla/hlo/analysis/tiling/tiled_hlo.h"
@@ -93,16 +94,10 @@ int64_t EvaluateSymbolicCost(
   const TilingSpace& space = symbolic_computation.tiling_space();
   int64_t num_dims = space.num_dimensions();
 
-  // Prepare variable values for SymbolicExpr::Evaluate.
-  // The first `num_dims` are dimensions (we can default to 0 as they are not
-  // used in tile size expressions).
-  // The next `num_dims` are symbols representing the tile sizes.
+  // Dimensions (tile IDs) default to 0; symbols hold the expanded tile sizes.
   llvm::SmallVector<int64_t, 4> expanded_tile_sizes =
       space.ExpandTileSizes(candidate_tile_sizes);
-  std::vector<int64_t> var_values(2 * num_dims, 0);
-  for (int i = 0; i < num_dims; ++i) {
-    var_values[num_dims + i] = expanded_tile_sizes[i];
-  }
+  std::vector<int64_t> dim_values(num_dims, 0);
 
   int64_t per_tile_cost = 0;
 
@@ -134,8 +129,10 @@ int64_t EvaluateSymbolicCost(
     int64_t tile_rank = tile.dim_tiles().size();
 
     for (int i = 0; i < tile_rank; ++i) {
-      int64_t size = tile.dim_tiles()[i].size.Evaluate(var_values);
-      int64_t stride = tile.dim_tiles()[i].stride.Evaluate(var_values);
+      int64_t size = EvaluateSymbolicExpr(tile.dim_tiles()[i].size, dim_values,
+                                          expanded_tile_sizes);
+      int64_t stride = EvaluateSymbolicExpr(tile.dim_tiles()[i].stride,
+                                            dim_values, expanded_tile_sizes);
       int64_t padded_size = llvm::PowerOf2Ceil(size);
 
       if (i == minor_dim_idx) {

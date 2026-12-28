@@ -18,6 +18,7 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <iterator>
+#include <limits>
 #include <optional>
 #include <string>
 
@@ -80,7 +81,8 @@ bool IsNegativeTerm(SymbolicExpr expr) {
 
 void PrintImpl(SymbolicExpr expr, llvm::raw_ostream& os,
                std::optional<int64_t> num_dims,
-               absl::Span<const std::string> var_names,
+               absl::Span<const std::string> dim_names,
+               absl::Span<const std::string> sym_names,
                std::optional<SymbolicExprType> parent_type = std::nullopt,
                bool is_rhs = false, bool is_rhs_of_minus = false) {
   switch (expr.GetType()) {
@@ -89,25 +91,26 @@ void PrintImpl(SymbolicExpr expr, llvm::raw_ostream& os,
       return;
     case SymbolicExprType::kVariable: {
       int64_t var_id = expr.GetValue();
-      if (!var_names.empty()) {
-        if (var_id >= 0 && var_id < var_names.size()) {
-          os << var_names[var_id];
+      if (IsDimension(expr, 0)) {
+        if (static_cast<size_t>(var_id) < dim_names.size()) {
+          os << dim_names[var_id];
+        } else {
+          os << (num_dims.has_value() ? "d" : "v") << var_id;
+        }
+        return;
+      }
+      if (IsSymbol(expr, 0)) {
+        int64_t sym_idx = GetSymbolIndex(expr, 0);
+        if (static_cast<size_t>(sym_idx) < sym_names.size()) {
+          os << sym_names[sym_idx];
+        } else if (num_dims.has_value()) {
+          os << "s" << sym_idx;
         } else {
           os << "v" << var_id;
         }
         return;
       }
-      if (!num_dims.has_value()) {
-        os << "v" << var_id;
-        return;
-      }
-      // If num_dims is provided, then the first num_dims variables are
-      // dimensions, and the rest are symbols.
-      if (var_id < *num_dims) {
-        os << "d" << var_id;
-      } else {
-        os << "s" << (var_id - *num_dims);
-      }
+      os << "v" << var_id;
       return;
     }
     case SymbolicExprType::kAdd:
@@ -124,7 +127,8 @@ void PrintImpl(SymbolicExpr expr, llvm::raw_ostream& os,
           os << "-";
           SymbolicExpr other =
               is_minus_one(expr.GetLHS()) ? expr.GetRHS() : expr.GetLHS();
-          PrintImpl(other, os, num_dims, var_names, SymbolicExprType::kMul,
+          PrintImpl(other, os, num_dims, dim_names, sym_names,
+                    SymbolicExprType::kMul,
                     /*is_rhs=*/false, /*is_rhs_of_minus=*/false);
           return;
         }
@@ -150,16 +154,19 @@ void PrintImpl(SymbolicExpr expr, llvm::raw_ostream& os,
       if (needs_parens) {
         os << "(";
       }
-      PrintImpl(expr.GetLHS(), os, num_dims, var_names, expr.GetType(),
+      PrintImpl(expr.GetLHS(), os, num_dims, dim_names, sym_names,
+                expr.GetType(),
                 /*is_rhs=*/false, /*is_rhs_of_minus=*/false);
       if (expr.GetType() == SymbolicExprType::kAdd &&
           IsNegativeTerm(expr.GetRHS())) {
         os << " - ";
-        PrintImpl(-expr.GetRHS(), os, num_dims, var_names, expr.GetType(),
+        PrintImpl(-expr.GetRHS(), os, num_dims, dim_names, sym_names,
+                  expr.GetType(),
                   /*is_rhs=*/true, /*is_rhs_of_minus=*/true);
       } else {
         os << " " << bin_op_str << " ";
-        PrintImpl(expr.GetRHS(), os, num_dims, var_names, expr.GetType(),
+        PrintImpl(expr.GetRHS(), os, num_dims, dim_names, sym_names,
+                  expr.GetType(),
                   /*is_rhs=*/true, /*is_rhs_of_minus=*/false);
       }
       if (needs_parens) {
@@ -171,9 +178,11 @@ void PrintImpl(SymbolicExpr expr, llvm::raw_ostream& os,
     case SymbolicExprType::kMin: {
       auto bin_op_str = GetBinaryOpString(expr.GetType());
       os << bin_op_str << "(";
-      PrintImpl(expr.GetLHS(), os, num_dims, var_names, std::nullopt);
+      PrintImpl(expr.GetLHS(), os, num_dims, dim_names, sym_names,
+                std::nullopt);
       os << ", ";
-      PrintImpl(expr.GetRHS(), os, num_dims, var_names, std::nullopt);
+      PrintImpl(expr.GetRHS(), os, num_dims, dim_names, sym_names,
+                std::nullopt);
       os << ")";
       return;
     }
@@ -185,9 +194,8 @@ void PrintImpl(SymbolicExpr expr, llvm::raw_ostream& os,
 // Helper class to manage the state of the SymbolicExpr parser.
 class SymbolicExprParserImpl {
  public:
-  SymbolicExprParserImpl(absl::string_view str, mlir::MLIRContext* context,
-                         std::optional<int64_t> num_dims = std::nullopt)
-      : remaining_str_(str), context_(context), num_dims_(num_dims) {}
+  SymbolicExprParserImpl(absl::string_view str, mlir::MLIRContext* context)
+      : remaining_str_(str), context_(context) {}
 
   SymbolicExprParserImpl(
       absl::string_view str, mlir::MLIRContext* context,
@@ -356,26 +364,27 @@ class SymbolicExprParserImpl {
   }
 
   SymbolicExpr MaybeParseDimAndSymbolVariables() {
-    if (absl::ConsumePrefix(&remaining_str_, "v") ||
-        absl::ConsumePrefix(&remaining_str_, "d")) {
+    if (absl::ConsumePrefix(&remaining_str_, "v")) {
       std::optional<int64_t> var_id = ParseNumber();
       if (!var_id.has_value()) {
         return ReportError("Cannot parse variable id");
       }
       return CreateSymbolicVariable(var_id.value(), context_);
     }
-    if (absl::ConsumePrefix(&remaining_str_, "s")) {
-      if (!num_dims_.has_value()) {
-        return ReportError(
-            "Symbol cannot be parsed because number of dimensions is not set.");
+    if (absl::ConsumePrefix(&remaining_str_, "d")) {
+      std::optional<int64_t> dim_id = ParseNumber();
+      if (!dim_id.has_value() || !IsValidDimId(*dim_id)) {
+        return ReportError("Cannot parse variable id");
       }
+      return CreateDimExpr(static_cast<unsigned>(*dim_id), context_);
+    }
+    if (absl::ConsumePrefix(&remaining_str_, "s")) {
       std::optional<int64_t> sym_id = ParseNumber();
-      // We need to know the number of dimensions to determine a symbol id.
-      if (!sym_id.has_value()) {
+      if (!sym_id.has_value() || *sym_id < 0 ||
+          *sym_id > std::numeric_limits<unsigned>::max()) {
         return ReportError("Cannot parse symbol id after 's'");
       }
-      return CreateSymbolicVariable(num_dims_.value() + sym_id.value(),
-                                    context_);
+      return CreateSymbolExpr(*sym_id, context_);
     }
     return SymbolicExpr();
   }
@@ -415,17 +424,14 @@ class SymbolicExprParserImpl {
       return expr;
     }
 
-    // Case 3: Variables from map. If `variable_map_` is provided, variables in
-    // it are checked before standard variables ('d', 's', 'v').
+    // Case 3: Variables from map. When `variable_map_` is provided, only
+    // variables declared in the map are accepted.
     if (variable_map_ != nullptr) {
       if (SymbolicExpr expr = MaybeParseVariableFromMap()) {
         return expr;
       }
-    }
-
-    // Case 4: Variable (e.g., "v123", "d0", "s0")
-    char c = remaining_str_[0];
-    if (c == 'v' || c == 'd' || c == 's') {
+    } else if (char c = remaining_str_[0]; c == 'v' || c == 'd' || c == 's') {
+      // Case 4: Variable (e.g., "v123", "d0", "s0").
       return MaybeParseDimAndSymbolVariables();
     }
 
@@ -443,7 +449,6 @@ class SymbolicExprParserImpl {
 
   absl::string_view remaining_str_;
   mlir::MLIRContext* context_;
-  std::optional<int64_t> num_dims_;
   const llvm::DenseMap<llvm::StringRef, SymbolicExpr>* variable_map_ = nullptr;
 };
 
@@ -545,11 +550,10 @@ class SymbolicMapParserImpl {
 
       // Update the variable map with the parsed identifier.
       if (is_dim) {
-        variable_map_[llvm::StringRef(*name)] =
-            CreateSymbolicVariable(count, context_);
+        variable_map_[llvm::StringRef(*name)] = CreateDimExpr(count, context_);
       } else {
         variable_map_[llvm::StringRef(*name)] =
-            CreateSymbolicVariable(num_dims_ + count, context_);
+            CreateSymbolExpr(count, context_);
       }
       count++;
 
@@ -630,12 +634,33 @@ std::string GetBinaryOpString(SymbolicExprType type) {
 
 void Print(SymbolicExpr expr, llvm::raw_ostream& os,
            std::optional<int64_t> num_dims) {
-  PrintImpl(expr, os, num_dims, {});
+  PrintImpl(expr, os, num_dims, {}, {});
 }
 
 void Print(SymbolicExpr expr, llvm::raw_ostream& os,
            absl::Span<const std::string> var_names) {
-  PrintImpl(expr, os, std::nullopt, var_names);
+  PrintImpl(expr, os, std::nullopt, var_names, {});
+}
+
+void Print(SymbolicExpr expr, llvm::raw_ostream& os,
+           absl::Span<const std::string> dim_names,
+           absl::Span<const std::string> sym_names) {
+  PrintImpl(expr, os, /*num_dims=*/0, dim_names, sym_names);
+}
+
+std::string DimSymbolToString(SymbolicExpr expr) {
+  std::string s;
+  llvm::raw_string_ostream os(s);
+  Print(expr, os, /*num_dims=*/0);
+  return s;
+}
+
+std::string ToString(SymbolicExpr expr, absl::Span<const std::string> dim_names,
+                     absl::Span<const std::string> sym_names) {
+  std::string s;
+  llvm::raw_string_ostream os(s);
+  Print(expr, os, dim_names, sym_names);
+  return s;
 }
 
 void Print(const SymbolicMap& map, llvm::raw_ostream& os) {
@@ -696,11 +721,11 @@ bool ParseSymbolicExprs(llvm::ArrayRef<std::string> dim_var_names,
   llvm::DenseMap<llvm::StringRef, SymbolicExpr> variable_map;
   for (int i = 0; i < dim_var_names.size(); ++i) {
     variable_map[llvm::StringRef(dim_var_names[i])] =
-        CreateSymbolicVariable(i, mlir_context);
+        CreateDimExpr(i, mlir_context);
   }
   for (int i = 0; i < symbol_var_names.size(); ++i) {
     variable_map[llvm::StringRef(symbol_var_names[i])] =
-        CreateSymbolicVariable(dim_var_names.size() + i, mlir_context);
+        CreateSymbolExpr(i, mlir_context);
   }
 
   symbolic_exprs.reserve(expr_strs.size());
@@ -719,7 +744,7 @@ bool ParseSymbolicExprs(llvm::ArrayRef<std::string> dim_var_names,
 SymbolicExpr ParseSymbolicExprAndAdvance(absl::string_view* expr_str,
                                          mlir::MLIRContext* mlir_context,
                                          std::optional<int64_t> num_dims) {
-  SymbolicExprParserImpl parser(*expr_str, mlir_context, num_dims);
+  SymbolicExprParserImpl parser(*expr_str, mlir_context);
   SymbolicExpr expr = parser.ParsePartial();
   if (expr) {
     *expr_str = parser.GetRemainingStr();

@@ -559,12 +559,14 @@ uint64_t MultiplyDivisors(uint64_t lhs, uint64_t rhs) {
 }
 
 // Propagates known integer divisors through a `SymbolicExpr` AST given known
-// divisors of its input variables (`var_divisors`).
+// divisors of its dimension and symbol variables (`dim_divisors`,
+// `sym_divisors`).
 //
 // Convention: `0` means the expression is identically zero (`std::gcd(a, 0) ==
 // a`), and `1` means no non-trivial divisor is guaranteed.
 uint64_t GetExprKnownDivisor(SymbolicExpr expr,
-                             absl::Span<const uint64_t> var_divisors) {
+                             absl::Span<const uint64_t> dim_divisors,
+                             absl::Span<const uint64_t> sym_divisors) {
   if (!expr) {
     return 1;
   }
@@ -572,31 +574,38 @@ uint64_t GetExprKnownDivisor(SymbolicExpr expr,
     case SymbolicExprType::kConstant:
       return UnsignedAbs(expr.GetValue());
     case SymbolicExprType::kVariable: {
-      int64_t variable_id = expr.GetValue();
-      if (variable_id < 0 ||
-          static_cast<size_t>(variable_id) >= var_divisors.size()) {
-        return 1;
+      if (IsDimension(expr, /*num_dims=*/0)) {
+        size_t dim = GetDimensionIndex(expr, /*num_dims=*/0);
+        return dim < dim_divisors.size() ? dim_divisors[dim] : 1;
       }
-      return var_divisors[variable_id];
+      if (IsSymbol(expr, /*num_dims=*/0)) {
+        size_t sym = GetSymbolIndex(expr, /*num_dims=*/0);
+        return sym < sym_divisors.size() ? sym_divisors[sym] : 1;
+      }
+      return 1;
     }
     case SymbolicExprType::kAdd:
     case SymbolicExprType::kMin:
     case SymbolicExprType::kMax:
-      return std::gcd(GetExprKnownDivisor(expr.GetLHS(), var_divisors),
-                      GetExprKnownDivisor(expr.GetRHS(), var_divisors));
+      return std::gcd(
+          GetExprKnownDivisor(expr.GetLHS(), dim_divisors, sym_divisors),
+          GetExprKnownDivisor(expr.GetRHS(), dim_divisors, sym_divisors));
     case SymbolicExprType::kMod: {
       // `a mod b = a - q * b` for some integer `q`, so any common divisor of
       // `a` and `b` also divides the remainder.
-      uint64_t lhs = GetExprKnownDivisor(expr.GetLHS(), var_divisors);
+      uint64_t lhs =
+          GetExprKnownDivisor(expr.GetLHS(), dim_divisors, sym_divisors);
       if (lhs == 0) {
         return 0;
       }
-      uint64_t rhs = GetExprKnownDivisor(expr.GetRHS(), var_divisors);
+      uint64_t rhs =
+          GetExprKnownDivisor(expr.GetRHS(), dim_divisors, sym_divisors);
       return rhs == 0 ? 1 : std::gcd(lhs, rhs);
     }
     case SymbolicExprType::kMul:
-      return MultiplyDivisors(GetExprKnownDivisor(expr.GetLHS(), var_divisors),
-                              GetExprKnownDivisor(expr.GetRHS(), var_divisors));
+      return MultiplyDivisors(
+          GetExprKnownDivisor(expr.GetLHS(), dim_divisors, sym_divisors),
+          GetExprKnownDivisor(expr.GetRHS(), dim_divisors, sym_divisors));
     case SymbolicExprType::kFloorDiv:
     case SymbolicExprType::kCeilDiv: {
       // When `lhs` is a multiple of `lhs_div` and a positive constant `c`
@@ -607,7 +616,8 @@ uint64_t GetExprKnownDivisor(SymbolicExpr expr,
       if (expr.GetRHS().GetType() == SymbolicExprType::kConstant &&
           expr.GetRHS().GetValue() > 0) {
         uint64_t divisor = static_cast<uint64_t>(expr.GetRHS().GetValue());
-        uint64_t lhs = GetExprKnownDivisor(expr.GetLHS(), var_divisors);
+        uint64_t lhs =
+            GetExprKnownDivisor(expr.GetLHS(), dim_divisors, sym_divisors);
         if (lhs == 0) {
           return 0;
         }
@@ -662,8 +672,12 @@ uint64_t GetIndexKnownDivisor(Value index_value, int depth = 0) {
     for (Value operand : apply.getOperands()) {
       var_divisors.push_back(GetIndexKnownDivisor(operand, depth + 1));
     }
-    return GetExprKnownDivisor(apply.getSymbolicMap().GetResult(result_index),
-                               var_divisors);
+    SymbolicMap symbolic_map = apply.getSymbolicMap();
+    absl::Span<const uint64_t> divisors(var_divisors);
+    int64_t num_dims = symbolic_map.GetNumDims();
+    return GetExprKnownDivisor(symbolic_map.GetResult(result_index),
+                               divisors.first(num_dims),
+                               divisors.subspan(num_dims));
   }
   if (auto add = mlir::dyn_cast<arith::AddIOp>(def)) {
     return std::gcd(GetIndexKnownDivisor(add.getLhs(), depth + 1),

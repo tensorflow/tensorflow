@@ -210,8 +210,7 @@ void AssignValuesToOuterLoopIVs(IndexingMap* indexing_map) {
         indexing_map->GetRangeVar(symbol_id).bounds.lower, mlir_context));
   }
   int64_t num_dim_vars = indexing_map->GetDimVarsCount();
-  symbol_replacements.push_back(
-      CreateSymbolExpr(0, num_dim_vars, mlir_context));
+  symbol_replacements.push_back(CreateSymbolExpr(0, mlir_context));
 
   SymbolicMap thread_x_to_input_no_dim_symbols =
       indexing_map->GetSymbolicMap().ReplaceDimsAndSymbols(
@@ -237,7 +236,7 @@ struct PartitionedExpr {
 
 // Given a SymbolicExpr that depends on d0 and s0, attempts to split it into
 // f(d0) + g(s0). If it is not possible, returns std::nullopt.
-std::optional<PartitionedExpr> Partition(SymbolicExpr expr, int64_t num_dims) {
+std::optional<PartitionedExpr> Partition(SymbolicExpr expr) {
   PartitionedExpr result(expr.GetContext());
 
   std::stack<SymbolicExpr> dfs;
@@ -251,8 +250,7 @@ std::optional<PartitionedExpr> Partition(SymbolicExpr expr, int64_t num_dims) {
       continue;
     }
     bool depends_on_thread_x = top.IsFunctionOfVariable(0);
-    int64_t s0_index = num_dims;
-    bool depends_on_range = top.IsFunctionOfVariable(s0_index);
+    bool depends_on_range = top.IsFunctionOfVariable(GetSymbolVariableId(0));
 
     if (depends_on_thread_x && depends_on_range) {
       return std::nullopt;
@@ -304,9 +302,7 @@ void FindAllIndices(SymbolicExpr expr, int dim_id, int symbol_id,
     }
     return;
   }
-  std::vector<int64_t> variables = *dimensions;
-  variables.insert(variables.end(), symbols->begin(), symbols->end());
-  indices->push_back(expr.Evaluate(variables));
+  indices->push_back(EvaluateSymbolicExpr(expr, *dimensions, *symbols));
 }
 
 // Computes contiguous intervals of accessed elements.
@@ -368,8 +364,7 @@ std::vector<Interval> FindContiguousIntervals(
     int64_t num_threads_per_warp) {
   MLIRContext* mlir_context = indexing_map.GetMLIRContext();
   SymbolicExpr thread_x = CreateDimExpr(0, mlir_context);
-  SymbolicExpr range = CreateSymbolExpr(
-      0, /*num_dims=*/indexing_map.GetDimVarsCount(), mlir_context);
+  SymbolicExpr range = CreateSymbolExpr(0, mlir_context);
 
   // Case 1: f(thread_x) = thread_x * multiplier.
   // Case 1.1: multiplier == 1.
@@ -462,10 +457,9 @@ bool IsIndexingCoalesced(IndexingMap& thread_x_to_linearized_input,
     return true;
   }
   AssignValuesToOuterLoopIVs(&thread_x_to_input_sample);
-  int64_t sample_num_dims = thread_x_to_input_sample.GetDimVarsCount();
   SymbolicExpr map_result_expr =
       thread_x_to_input_sample.GetSymbolicMap().GetResult(0);
-  auto partitioned_expr = Partition(map_result_expr, sample_num_dims);
+  auto partitioned_expr = Partition(map_result_expr);
   if (!partitioned_expr.has_value()) {
     return false;
   }

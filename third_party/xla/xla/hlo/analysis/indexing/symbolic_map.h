@@ -18,6 +18,7 @@ limitations under the License.
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <ostream>
 #include <string>
 #include <utility>
@@ -34,37 +35,58 @@ limitations under the License.
 
 namespace xla {
 
-// SymbolicMap abstracts away the fact that dimensions and symbols are both
-// implemented as SymbolicExpr variables. These free functions provide a way to
-// work with them without a SymbolicMap instance.
-inline SymbolicExpr CreateDimExpr(unsigned dim_id, mlir::MLIRContext* context) {
-  return CreateSymbolicVariable(dim_id, context);
-}
+// Returns the `SymbolicExpr` variable ID for the `symbol_id`-th symbol.
+VariableID GetSymbolVariableId(int64_t symbol_id);
 
-inline SymbolicExpr CreateSymbolExpr(unsigned symbol_id, int64_t num_dims,
+// Returns whether `dim_id` is a valid dimension index.
+bool IsValidDimId(int64_t dim_id);
+
+SymbolicExpr CreateDimExpr(unsigned dim_id, mlir::MLIRContext* context);
+
+inline SymbolicExpr CreateSymbolExpr(unsigned symbol_id,
                                      mlir::MLIRContext* context) {
-  return CreateSymbolicVariable(symbol_id + num_dims, context);
+  return CreateSymbolicVariable(GetSymbolVariableId(symbol_id), context);
 }
 
-inline bool IsDimension(SymbolicExpr expr, int64_t num_dims) {
-  return expr.GetType() == SymbolicExprType::kVariable &&
-         expr.GetValue() < num_dims;
-}
+bool IsDimension(SymbolicExpr expr, int64_t num_dims);
 
-inline bool IsSymbol(SymbolicExpr expr, int64_t num_dims) {
-  return expr.GetType() == SymbolicExprType::kVariable &&
-         expr.GetValue() >= num_dims;
-}
+bool IsSymbol(SymbolicExpr expr, int64_t num_dims);
 
 inline int64_t GetDimensionIndex(SymbolicExpr expr, int64_t num_dims) {
   CHECK(IsDimension(expr, num_dims));
   return expr.GetValue();
 }
 
-inline int64_t GetSymbolIndex(SymbolicExpr expr, int64_t num_dims) {
-  CHECK(IsSymbol(expr, num_dims));
-  return expr.GetValue() - num_dims;
-}
+int64_t GetSymbolIndex(SymbolicExpr expr, int64_t num_dims);
+
+// Simultaneously replaces dimensions and symbols in `expr` with non-null
+// entries of `dim_replacements` and `sym_replacements`.
+SymbolicExpr ReplaceDimsAndSymbols(
+    SymbolicExpr expr, absl::Span<const SymbolicExpr> dim_replacements,
+    absl::Span<const SymbolicExpr> sym_replacements = {});
+SymbolicExpr ReplaceDimsAndSymbols(
+    SymbolicExpr expr, absl::Span<const SymbolicExpr> dim_replacements,
+    absl::Span<const SymbolicExpr> sym_replacements,
+    SymbolicExpr::ReplaceCache& cache);
+
+// Evaluates `expr` with the given dimension and symbol values. `CHECK`-fails
+// if `expr` references any variable ID not covered by `dim_values` or
+// `sym_values`. A shared `cache` must only be reused with the same value spans.
+int64_t EvaluateSymbolicExpr(SymbolicExpr expr,
+                             absl::Span<const int64_t> dim_values,
+                             absl::Span<const int64_t> sym_values = {});
+int64_t EvaluateSymbolicExpr(SymbolicExpr expr,
+                             absl::Span<const int64_t> dim_values,
+                             absl::Span<const int64_t> sym_values,
+                             SymbolicExpr::EvaluateCache& cache);
+
+// Safely evaluates `expr`, returning `std::nullopt` if `expr` is null or the
+// result is undefined (e.g., division by zero, non-positive mod divisor, or
+// overflow). Like `EvaluateSymbolicExpr`, `CHECK`-fails if any referenced
+// variable ID is not covered by `dim_values` or `sym_values`.
+std::optional<int64_t> SafeEvaluateSymbolicExpr(
+    SymbolicExpr expr, absl::Span<const int64_t> dim_values,
+    absl::Span<const int64_t> sym_values = {});
 
 // Maps a set of input variables to a set of output SymbolicExpr trees.
 class SymbolicMap {
@@ -86,7 +108,7 @@ class SymbolicMap {
     return CreateDimExpr(idx, ctx_);
   }
   SymbolicExpr GetSymbolExpression(unsigned idx) const {
-    return CreateSymbolExpr(idx, num_dimensions_, ctx_);
+    return CreateSymbolExpr(idx, ctx_);
   }
   int64_t GetNumResults() const { return exprs_.size(); }
   llvm::ArrayRef<SymbolicExpr> GetResults() const& { return exprs_; }
@@ -152,8 +174,7 @@ class SymbolicMap {
   // Returns the map consisting of `length` expressions starting from `start`.
   SymbolicMap GetSliceMap(size_t start, size_t length) const;
 
-  // Creates a new SymbolicMap with the given number of dimensions. Symbols are
-  // preserved and shifted accordingly.
+  // Creates a new SymbolicMap with the given number of dimensions.
   SymbolicMap SetNumDimensions(int num_new_dims) const;
 
   SymbolicMap Replace(SymbolicExpr expr, SymbolicExpr replacement) const;

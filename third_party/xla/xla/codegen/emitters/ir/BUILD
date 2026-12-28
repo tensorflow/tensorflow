@@ -141,6 +141,7 @@ xla_test(
         "//xla/hlo/analysis:indexing_analysis",
         "//xla/hlo/analysis:interval",
         "//xla/hlo/analysis:symbolic_map",
+        "//xla/hlo/analysis/indexing:symbolic_map",
         "//xla/hlo/testlib:filecheck",
         "//xla/mlir/utils:error_util",
         "//xla/tests:hlo_pjrt_test_base",

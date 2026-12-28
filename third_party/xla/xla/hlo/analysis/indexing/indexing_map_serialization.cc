@@ -615,13 +615,8 @@ std::string ToString(const SymbolicMap& symbolic_map,
   symbol_names.append(range_names.begin(), range_names.end());
   symbol_names.append(rt_names.begin(), rt_names.end());
 
-  SmallVector<std::string, 3> all_var_names;
-  all_var_names.reserve(dim_names.size() + symbol_names.size());
-  all_var_names.append(dim_names.begin(), dim_names.end());
-  all_var_names.append(symbol_names.begin(), symbol_names.end());
-
   llvm::interleaveComma(symbolic_map.GetResults(), ss, [&](SymbolicExpr expr) {
-    xla::Print(expr, ss, all_var_names);
+    xla::Print(expr, ss, dim_names, symbol_names);
   });
   ss << ')';
   return s;
@@ -681,7 +676,7 @@ std::string ToString(const IndexingMap& indexing_map,
   expr_range_strings.reserve(constraints.size());
   for (const auto& [expr, range] : constraints) {
     expr_range_strings.push_back(absl::StrCat(
-        expr.ToString(dim_names, symbol_names), " in ", range.ToString()));
+        ToString(expr, dim_names, symbol_names), " in ", range.ToString()));
   }
   std::sort(expr_range_strings.begin(), expr_range_strings.end());
   if (!expr_range_strings.empty()) {

@@ -395,10 +395,10 @@ absl::StatusOr<IndexingMapWithAdditions> GetNewIndexingMapAfterFoldingSequence(
     replacements[operand_exprs[producer_result]] =
         producer.getSymbolicMap()
             .GetResult(producer_result_id)
-            .ReplaceDimsAndSymbols(producer_dim_replacements);
+            .ReplaceVariables(producer_dim_replacements);
     for (const auto& [expr, range] : producer_map.GetSymbolicConstraints()) {
       added_constraints.push_back(
-          {expr.ReplaceDimsAndSymbols(producer_dim_replacements), range});
+          {expr.ReplaceVariables(producer_dim_replacements), range});
     }
   }
 
@@ -408,10 +408,7 @@ absl::StatusOr<IndexingMapWithAdditions> GetNewIndexingMapAfterFoldingSequence(
                               .Replace(replacements);
   SmallVector<std::pair<SymbolicExpr, Interval>> new_constraints;
   for (const auto& [expr, range] : indexing_map.GetSymbolicConstraints()) {
-    new_constraints.push_back(
-        {expr.ReplaceDimsAndSymbols({}, {}, num_dims, new_num_dims)
-             .Replace(replacements),
-         range});
+    new_constraints.push_back({expr.Replace(replacements), range});
   }
   new_constraints.append(added_constraints.begin(), added_constraints.end());
   IndexingMap new_indexing_map(new_symbolic_map, new_dim_vars,
@@ -621,9 +618,7 @@ struct FoldApplyIndexingOperands
     new_constraints.reserve(indexing_map.GetSymbolicConstraints().size());
     for (const auto& [expr, interval] : indexing_map.GetSymbolicConstraints()) {
       new_constraints.push_back(
-          {expr.ReplaceDimsAndSymbols(dim_replacements, {}, num_dims,
-                                      new_num_dims),
-           interval});
+          {expr.ReplaceVariables(dim_replacements), interval});
     }
     IndexingMap new_indexing_map(symbolic_map.ReplaceDimsAndSymbols(
                                      dim_replacements, {}, new_num_dims, 0),
@@ -634,6 +629,12 @@ struct FoldApplyIndexingOperands
     return success();
   }
 };
+
+int64_t GetOperandIndex(SymbolicExpr expr, int64_t num_dims) {
+  return IsDimension(expr, num_dims)
+             ? GetDimensionIndex(expr, num_dims)
+             : num_dims + GetSymbolIndex(expr, num_dims);
+}
 
 // Folds constant and dim/symbol expression results.
 struct FoldApplyIndexingResults
@@ -668,7 +669,8 @@ struct FoldApplyIndexingResults
         continue;
       }
       if (result_expr.GetType() == SymbolicExprType::kVariable) {
-        Value operand = indexing_op.getOperand(result_expr.GetValue());
+        Value operand = indexing_op.getOperand(
+            GetOperandIndex(result_expr, symbolic_map.GetNumDims()));
         if (CanFoldVariableResult(indexing_op, operand)) {
           new_values.push_back(operand);
           continue;
@@ -716,7 +718,7 @@ mlir::LogicalResult ApplyIndexingOp::fold(
   mlir::ImplicitLocOpBuilder builder(getLoc(), getContext());
   for (auto expr : map.GetResults()) {
     if (expr.GetType() == SymbolicExprType::kVariable) {
-      Value operand = getOperand(expr.GetValue());
+      Value operand = getOperand(GetOperandIndex(expr, map.GetNumDims()));
       if (!CanFoldVariableResult(*this, operand)) {
         results.clear();
         return failure();
@@ -1386,8 +1388,7 @@ struct FoldConstantDimensions : public mlir::OpRewritePattern<LoopOp> {
 
     llvm::MapVector<SymbolicExpr, Interval> new_constraints;
     for (auto [expr, interval] : loop_indexing_map.GetSymbolicConstraints()) {
-      new_constraints[expr.ReplaceDimsAndSymbols(
-          dim_replacements, {}, num_dims, used_dim_vars.size())] = interval;
+      new_constraints[expr.ReplaceVariables(dim_replacements)] = interval;
     }
 
     IndexingMap new_indexing_map(new_symbolic_map, std::move(used_dim_vars),

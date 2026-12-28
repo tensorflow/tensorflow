@@ -146,7 +146,7 @@ absl::Status ValidateConfig(const Shape& from_shape, const Shape& to_shape,
   output_tiles.reserve(rank);
   for (int i = 0; i < rank; ++i) {
     SymbolicExpr tid = CreateDimExpr(i, mlir_context);
-    SymbolicExpr tile_size = CreateSymbolExpr(i, rank, mlir_context);
+    SymbolicExpr tile_size = CreateSymbolExpr(i, mlir_context);
     output_tiles.push_back(DimTile{
         /* offset= */
         CreateSymbolicConstant(config.offsets[i], mlir_context) +

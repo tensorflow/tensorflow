@@ -119,11 +119,20 @@ struct ExpressionEvaluator {
   // e.g. by checking `IsLoweringSupported`. Otherwise, signed arith ops are
   // emitted for the operations whose unsigned lowering is not provably correct.
   ExpressionEvaluator(ImplicitLocOpBuilder& builder, ValueRange operands,
+                      int64_t num_dims,
                       RangeEvaluator* range_evaluator = nullptr)
-      : builder(builder), operands(operands), range_evaluator(range_evaluator) {
+      : builder(builder),
+        operands(operands),
+        num_dims(num_dims),
+        range_evaluator(range_evaluator) {
     for (int i = 0; i < operands.size(); ++i) {
       variable_distances.push_back(Distance(builder, operands[i]));
     }
+  }
+
+  int64_t GetOperandIndex(SymbolicExpr e) const {
+    return IsDimension(e, num_dims) ? GetDimensionIndex(e, num_dims)
+                                    : num_dims + GetSymbolIndex(e, num_dims);
   }
 
   // Returns the distance (in basic blocks) from the insertion point to the
@@ -135,7 +144,7 @@ struct ExpressionEvaluator {
                           : std::numeric_limits<int>::max();
     }
     if (e.GetType() == SymbolicExprType::kVariable) {
-      return variable_distances[e.GetValue()];
+      return variable_distances[GetOperandIndex(e)];
     }
     if (auto it = distance_cache.find(e); it != distance_cache.end()) {
       return it->second;
@@ -176,6 +185,7 @@ struct ExpressionEvaluator {
 
   ImplicitLocOpBuilder& builder;
   ValueRange operands;
+  int64_t num_dims;
   RangeEvaluator* range_evaluator;
   SmallVector<int> variable_distances;
   llvm::SmallDenseMap<SymbolicExpr, int, 16> use_count;
@@ -286,7 +296,7 @@ Value ExpressionEvaluator::EvaluateExpressionUncached(SymbolicExpr expr) {
     case SymbolicExprType::kConstant:
       return builder.create<arith::ConstantIndexOp>(expr.GetValue());
     case SymbolicExprType::kVariable:
-      return operands[expr.GetValue()];
+      return operands[GetOperandIndex(expr)];
     default:
       ABSL_UNREACHABLE();
   }
@@ -352,7 +362,8 @@ struct RewriteAffineApply : OpRewritePattern<mlir::affine::AffineApplyOp> {
                                          "unable to lower the affine apply");
     }
     b.setInsertionPoint(op);
-    ExpressionEvaluator evaluator(b, op->getOperands());
+    ExpressionEvaluator evaluator(b, op->getOperands(),
+                                  symbolic_map.GetNumDims());
     evaluator.RecordRoot(result_expr);
     Value result = evaluator.EvaluateExpression(result_expr);
     rewriter.replaceOp(op, result);
@@ -375,8 +386,10 @@ struct RewriteApplyIndexingOp : OpRewritePattern<ApplyIndexingOp> {
 
     b.setInsertionPoint(op);
     llvm::SmallDenseMap<SymbolicExpr, bool, 16> supported_cache;
-    ExpressionEvaluator unsigned_evaluator(b, operands);
-    ExpressionEvaluator signed_evaluator(b, operands, &range_evaluator);
+    int64_t num_dims = symbolic_map.GetNumDims();
+    ExpressionEvaluator unsigned_evaluator(b, operands, num_dims);
+    ExpressionEvaluator signed_evaluator(b, operands, num_dims,
+                                         &range_evaluator);
     enum class ResultLowering : uint8_t { kUnsigned, kAffine, kSigned };
     const unsigned num_results = symbolic_map.GetNumResults();
     SmallVector<ResultLowering, 4> lowerings;

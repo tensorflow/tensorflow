@@ -46,13 +46,13 @@ mlir::AffineExpr SymbolicExprToAffineExpr(SymbolicExpr symbolic_expr,
   switch (symbolic_expr.GetType()) {
     case SymbolicExprType::kConstant:
       return mlir::getAffineConstantExpr(symbolic_expr.GetValue(), context);
-    case SymbolicExprType::kVariable: {
-      int64_t id = symbolic_expr.GetValue();
-      if (id < num_dims) {
-        return mlir::getAffineDimExpr(id, context);
+    case SymbolicExprType::kVariable:
+      if (IsDimension(symbolic_expr, num_dims)) {
+        return mlir::getAffineDimExpr(
+            GetDimensionIndex(symbolic_expr, num_dims), context);
       }
-      return mlir::getAffineSymbolExpr(id - num_dims, context);
-    }
+      return mlir::getAffineSymbolExpr(GetSymbolIndex(symbolic_expr, num_dims),
+                                       context);
     case SymbolicExprType::kAdd:
       return lhs + rhs;
     case SymbolicExprType::kMul:
@@ -93,12 +93,11 @@ SymbolicExpr AffineExprToSymbolicExpr(mlir::AffineExpr affine_expr,
           mlir::cast<mlir::AffineConstantExpr>(affine_expr).getValue(),
           context);
     case mlir::AffineExprKind::DimId:
-      return CreateSymbolicVariable(
+      return CreateDimExpr(
           mlir::cast<mlir::AffineDimExpr>(affine_expr).getPosition(), context);
     case mlir::AffineExprKind::SymbolId:
-      return CreateSymbolicVariable(
-          mlir::cast<mlir::AffineSymbolExpr>(affine_expr).getPosition() +
-              num_dims,
+      return CreateSymbolExpr(
+          mlir::cast<mlir::AffineSymbolExpr>(affine_expr).getPosition(),
           context);
     case mlir::AffineExprKind::Add: {
       auto bin_op = mlir::cast<mlir::AffineBinaryOpExpr>(affine_expr);

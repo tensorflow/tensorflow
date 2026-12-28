@@ -41,6 +41,7 @@ limitations under the License.
 #include "llvm/ADT/Sequence.h"
 #include "llvm/ADT/SmallVector.h"
 #include "mlir/IR/MLIRContext.h"
+#include "xla/hlo/analysis/indexing/symbolic_map_serialization.h"
 #include "xla/hlo/analysis/indexing_analysis.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/analysis/symbolic_map.h"
@@ -368,9 +369,6 @@ absl::StatusOr<IndependentOutputsInfo> BuildIndependentOutputsInfo(
   for (const TilingSpace::DimensionInfo& dim : dims) {
     tile_sizes.push_back(*dim.tile_size);
   }
-  // Variables are laid out as [tile ids, tile sizes, runtime variables].
-  const int64_t num_vars = 2 * num_dims + tiling_space.num_rt_vars();
-
   std::optional<int64_t> num_peers;
   for (const TiledHloInstruction* instruction : info.instructions) {
     const HloInstruction& hlo = *instruction->hlo();
@@ -395,7 +393,7 @@ absl::StatusOr<IndependentOutputsInfo> BuildIndependentOutputsInfo(
         return absl::UnimplementedError(absl::StrFormat(
             "Peer index %s of output %d of %s must depend on exactly one "
             "parallel tile id.",
-            peer.ToString(num_dims), output_index, hlo.name()));
+            DimSymbolToString(peer), output_index, hlo.name()));
       }
       const int64_t dim_id = *used_vars.begin();
       // Number of blocks across all replicas.
@@ -408,7 +406,7 @@ absl::StatusOr<IndependentOutputsInfo> BuildIndependentOutputsInfo(
             dim_id, output_index, hlo.name(), num_blocks, num_replicas));
       }
       const int64_t tiles_per_peer = num_blocks / num_replicas;
-      std::vector<int64_t> values(num_vars, 0);
+      std::vector<int64_t> values(num_dims, 0);
       auto peer_at = [&](int64_t tile_id) {
         values[dim_id] = tile_id;
         return peer.Evaluate(values);
@@ -419,7 +417,7 @@ absl::StatusOr<IndependentOutputsInfo> BuildIndependentOutputsInfo(
         return absl::UnimplementedError(absl::StrFormat(
             "Peer index %s of output %d of %s must be tile id %d divided by "
             "%d.",
-            peer.ToString(num_dims), output_index, hlo.name(), dim_id,
+            DimSymbolToString(peer), output_index, hlo.name(), dim_id,
             tiles_per_peer));
       }
 
@@ -619,7 +617,7 @@ std::string Schedule::ToString() const {
   for (int64_t dim_id : dim_ids) {
     expr_strs.push_back(absl::StrFormat(
         "d%d -> %s", dim_id,
-        dim_id_to_pid_expr.at(dim_id).ToString({"pid", "tid"}, {})));
+        dim_id_to_pid_expr.at(dim_id).ToString({"pid", "tid"})));
   }
   return absl::StrFormat("%s, num_pids=%d, num_tiles=%d",
                          absl::StrJoin(expr_strs, ", "), num_pids, num_tiles);

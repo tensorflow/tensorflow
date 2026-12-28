@@ -34,6 +34,7 @@ limitations under the License.
 #include "llvm/Support/raw_ostream.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/Support/LLVM.h"
+#include "xla/hlo/analysis/indexing/symbolic_map_serialization.h"
 #include "xla/hlo/analysis/interval.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/analysis/symbolic_map.h"
@@ -94,11 +95,15 @@ std::optional<SymbolicExpr> ConvertTileExprToTileSizeExpr(
   llvm::DenseMap<SymbolicExpr, SymbolicExpr> sym_to_var;
   sym_to_var.reserve(used_vars.size());
   for (VariableID var_id : used_vars) {
-    if (var_id < num_dims || var_id >= 2 * num_dims) {
+    SymbolicExpr var_expr = CreateSymbolicVariable(var_id, ctx);
+    if (!IsSymbol(var_expr, num_dims)) {
       return std::nullopt;
     }
-    sym_to_var[CreateSymbolicVariable(var_id, ctx)] =
-        CreateSymbolicVariable(var_id - num_dims, ctx);
+    int64_t sym_idx = GetSymbolIndex(var_expr, num_dims);
+    if (sym_idx >= num_dims) {
+      return std::nullopt;
+    }
+    sym_to_var[var_expr] = CreateSymbolicVariable(sym_idx, ctx);
   }
   return canonical_expr.Replace(sym_to_var);
 }
@@ -164,8 +169,12 @@ std::string OpTile::ToString(bool print_variables) const {
     }
     ss << " ->";
   }
+  const absl::Span<const std::string> dim_names =
+      var_names_span.subspan(0, num_dimensions);
+  const absl::Span<const std::string> sym_names =
+      var_names_span.subspan(num_dimensions);
   auto print_expr = [&](SymbolicExpr expr) {
-    ss << expr.ToString(var_names_span);
+    Print(expr, ss, dim_names, sym_names);
   };
   // Print offsets.
   ss << " offsets [";
@@ -267,7 +276,7 @@ SmallVector<VariableID> OpTile::GetIndexTensorRTVarIds() const {
     if (!rt_var.is_index_tensor()) {
       continue;
     }
-    VariableID var_id = 2 * num_dims + rt_var.id;
+    VariableID var_id = GetSymbolVariableId(num_dims + rt_var.id);
     for (const DimTile& dim_tile : dim_tiles_) {
       if (dim_tile.DependsOnVariable(var_id)) {
         active.push_back(var_id);

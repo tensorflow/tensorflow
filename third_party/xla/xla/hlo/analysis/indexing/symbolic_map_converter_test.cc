@@ -117,7 +117,7 @@ TEST_F(SymbolicMapConverterTest, AffineExprsToSymbolicExprs) {
   EXPECT_EQ(symbolic_exprs.size(), 4);
   EXPECT_EQ(symbolic_exprs[0], CreateSymbolicVariable(0, &context_));
   EXPECT_EQ(symbolic_exprs[1], CreateSymbolicVariable(1, &context_));
-  EXPECT_EQ(symbolic_exprs[2], CreateSymbolicVariable(2, &context_));
+  EXPECT_EQ(symbolic_exprs[2], CreateSymbolExpr(0, &context_));
   EXPECT_EQ(symbolic_exprs[3], CreateSymbolicConstant(1, &context_));
 }
 
@@ -137,7 +137,7 @@ TEST_F(SymbolicMapConverterTest,
                                                     /*num_dims=*/1);
 
   SymbolicExpr sym_d0 = CreateSymbolicVariable(0, &context_);
-  SymbolicExpr sym_s0 = CreateSymbolicVariable(1, &context_);
+  SymbolicExpr sym_s0 = CreateSymbolExpr(0, &context_);
   SymbolicExpr sym_c1 = CreateSymbolicConstant(1, &context_);
 
   EXPECT_EQ(symbolic_constraints.size(), 3);
@@ -164,7 +164,7 @@ TEST_F(SymbolicMapConverterTest, ConvertAffineToSymbolicExpr) {
 
   SymbolicExpr exp_d0 = CreateSymbolicVariable(0, &context_);
   SymbolicExpr exp_d1 = CreateSymbolicVariable(1, &context_);
-  SymbolicExpr exp_s0 = CreateSymbolicVariable(2, &context_);
+  SymbolicExpr exp_s0 = CreateSymbolExpr(0, &context_);
   SymbolicExpr exp_c1 = CreateSymbolicConstant(1, &context_);
   SymbolicExpr exp_c2 = CreateSymbolicConstant(2, &context_);
   SymbolicExpr exp_c3 = CreateSymbolicConstant(3, &context_);

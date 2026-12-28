@@ -74,16 +74,15 @@ using ::llvm::SmallVector;
 using ::mlir::MLIRContext;
 
 DimTile GetDimTile(const TilingSpace::DimensionInfo& dim_info,
-                   int64_t num_dimensions, MLIRContext* ctx) {
+                   MLIRContext* ctx) {
   if (dim_info.tile_size.has_value()) {
     CHECK_GE(*dim_info.tile_size, 0)
         << "Concrete tile size cannot be negative.";
   }
 
-  SymbolicExpr size =
-      dim_info.tile_size.has_value()
-          ? CreateSymbolicConstant(*dim_info.tile_size, ctx)
-          : CreateSymbolExpr(dim_info.id.value(), num_dimensions, ctx);
+  SymbolicExpr size = dim_info.tile_size.has_value()
+                          ? CreateSymbolicConstant(*dim_info.tile_size, ctx)
+                          : CreateSymbolExpr(dim_info.id.value(), ctx);
 
   // If the tile size is greater than or equal to the dimension size, then
   // the dimension is trivial and can be replaced with 0.
@@ -698,8 +697,7 @@ SmallVector<SymbolicExpr, 3> GetDynamicIndexOffsetExprs(
       continue;
     }
     slice_offset_exprs.push_back(CreateSymbolExpr(
-        output_tile.tiling_space().num_dimensions() + rt_var_info.id,
-        output_tile.tiling_space().num_dimensions(), ctx));
+        output_tile.tiling_space().num_dimensions() + rt_var_info.id, ctx));
   }
   return slice_offset_exprs;
 }
@@ -842,8 +840,7 @@ absl::StatusOr<Tiles> PropagateTileToInputForGatherOp(
         "Runtime variable not found for gather ", gather.ToString()));
   }
   const int64_t rt_sym_idx = tiling_space.num_dimensions() + (*rt_var_info)->id;
-  SymbolicExpr rt_offset =
-      CreateSymbolExpr(rt_sym_idx, tiling_space.num_dimensions(), ctx);
+  SymbolicExpr rt_offset = CreateSymbolExpr(rt_sym_idx, ctx);
 
   const Shape& operand_shape = gather.operand(0)->shape();
   int64_t indexed_dim = dnums.start_index_map(0);
@@ -898,8 +895,7 @@ absl::StatusOr<Tiles> PropagateTileToInputForScatterOp(
   updates_dim_tiles.reserve(updates_shape.dimensions().size());
   for (int64_t u_dim = 0; u_dim < updates_shape.dimensions().size(); ++u_dim) {
     updates_dim_tiles.push_back(
-        GetDimTile(tiling_space.GetDimensionInfo(scatter, u_dim),
-                   tiling_space.num_dimensions(), ctx));
+        GetDimTile(tiling_space.GetDimensionInfo(scatter, u_dim), ctx));
   }
 
   // `scatter_indices` (shape `[N, K]`): `[batch_dim_tile, full(K)]`.
@@ -1063,7 +1059,7 @@ Tiles PropagateTileToInputForDotOp(const TilingSpace& tiling_space,
         << "Expected a sequential dimension info for contracting dimension "
         << lhs_contracting_dim << " in dot (like) op " << hlo.ToString();
     lhs_dim_tiles[lhs_contracting_dim] = rhs_dim_tiles[rhs_contracting_dim] =
-        GetDimTile(contracting_dim_info, tiling_space.num_dimensions(), ctx);
+        GetDimTile(contracting_dim_info, ctx);
   }
   return {output_tile.CloneWithNewDims(std::move(lhs_dim_tiles)),
           output_tile.CloneWithNewDims(std::move(rhs_dim_tiles))};
@@ -1177,9 +1173,8 @@ absl::StatusOr<Tiles> PropagateTileToInputForRaggedDotOp(
     SmallVector<DimTile, 1> k_tiles;
     k_tiles.reserve(lhs_contracting_dims.size());
     for (auto [index, _] : llvm::enumerate(lhs_contracting_dims)) {
-      k_tiles.push_back(
-          GetDimTile(tiling_space.GetDimensionInfo(hlo, output_rank + index),
-                     num_dims, ctx));
+      k_tiles.push_back(GetDimTile(
+          tiling_space.GetDimensionInfo(hlo, output_rank + index), ctx));
     }
 
     // Output dim ordering for kRaggedBatch: [B_total, M, N]
@@ -1231,8 +1226,7 @@ absl::StatusOr<Tiles> PropagateTileToInputForRaggedDotOp(
   auto gs_rtvar_or = tiling_space.GetRTVarInfo(hlo, 2);
   CHECK(gs_rtvar_or.has_value())
       << "Missing group_size RTVar for " << hlo.ToString();
-  SymbolicExpr gs_sym =
-      CreateSymbolExpr(num_dims + (*gs_rtvar_or)->id, num_dims, ctx);
+  SymbolicExpr gs_sym = CreateSymbolExpr(num_dims + (*gs_rtvar_or)->id, ctx);
 
   if (!is_contracting) {
     // ---- kRaggedNonContracting ----
@@ -1242,15 +1236,14 @@ absl::StatusOr<Tiles> PropagateTileToInputForRaggedDotOp(
     //   dim_position = output_rank + 1  → K (inner contraction)
     const TilingSpace::DimensionInfo& g_dim_info =
         tiling_space.GetDimensionInfo(hlo, output_rank);
-    DimTile g_tile = GetDimTile(g_dim_info, num_dims, ctx);
+    DimTile g_tile = GetDimTile(g_dim_info, ctx);
 
     // Build per-contracting-dim K tiles.
     SmallVector<DimTile, 1> k_tiles;
     k_tiles.reserve(lhs_contracting_dims.size());
     for (auto [index, _] : llvm::enumerate(lhs_contracting_dims)) {
       k_tiles.push_back(GetDimTile(
-          tiling_space.GetDimensionInfo(hlo, output_rank + 1 + index), num_dims,
-          ctx));
+          tiling_space.GetDimensionInfo(hlo, output_rank + 1 + index), ctx));
     }
 
     // Compute non-contracting dims of LHS (M) and RHS (N).
@@ -1331,7 +1324,7 @@ absl::StatusOr<Tiles> PropagateTileToInputForRaggedDotOp(
 
   const TilingSpace::DimensionInfo& m_dim_info =
       tiling_space.GetDimensionInfo(hlo, output_rank);
-  DimTile m_rel_tile = GetDimTile(m_dim_info, num_dims, ctx);
+  DimTile m_rel_tile = GetDimTile(m_dim_info, ctx);
   // Relative M tile: offset is just d[m]*BLOCK_M (relative within the group).
   // The emitter adds start_m to the buffer address manually when calling
   // ExtractTileOp, since start_m is a synthetic prefix-sum RTVar (op_id=-1)
@@ -1419,8 +1412,7 @@ Tiles PropagateTileToInputForReduceOp(const TilingSpace& tiling_space,
             TilingSpace::DimensionSemantics::kSequential)
           << "Expected a sequential dimension info for contracting dimension "
           << input_dim_id << " in reduce op " << reduce.ToString();
-      input_dim_tiles[input_dim_id] =
-          GetDimTile(reduction_dim_info, tiling_space.num_dimensions(), ctx);
+      input_dim_tiles[input_dim_id] = GetDimTile(reduction_dim_info, ctx);
       continue;
     }
     input_dim_tiles[input_dim_id] = output_tile.dim_tiles()[output_dim_id++];

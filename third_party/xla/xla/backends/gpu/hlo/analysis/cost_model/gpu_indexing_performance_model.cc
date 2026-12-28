@@ -56,6 +56,7 @@ limitations under the License.
 #include "xla/codegen/xtile/block_level_parameters.h"
 #include "xla/codegen/xtile/tiling_from_block_parameters.h"
 #include "xla/core/mlir_context_pool.h"
+#include "xla/hlo/analysis/indexing/symbolic_map.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/analysis/tiling/constraint_expression.h"
 #include "xla/hlo/analysis/tiling/scheduling.h"
@@ -186,29 +187,31 @@ int64_t GetStaticPaddedTileSize(const OpTile& tile) {
   return GetPaddedTileSize(*tile_sizes);
 }
 
-// Evaluates the symbolic sizes of `tile` for `variable_values`, the values of
-// all tiling space variables.
+struct TilingSpaceVariableValues {
+  llvm::SmallVector<int64_t> dims;
+  llvm::SmallVector<int64_t> syms;
+};
+
+// Evaluates the symbolic sizes of `tile` for `values`.
 llvm::SmallVector<int64_t> EvaluateTileSizes(
-    const OpTile& tile, absl::Span<const int64_t> variable_values) {
+    const OpTile& tile, const TilingSpaceVariableValues& values) {
   return llvm::map_to_vector(tile.dim_tiles(), [&](const DimTile& dim_tile) {
-    return dim_tile.size.Evaluate(variable_values);
+    return EvaluateSymbolicExpr(dim_tile.size, values.dims, values.syms);
   });
 }
 
 // Constructs the values of all tiling space variables for `tiling_space` and
 // concrete `tile_sizes`.
-llvm::SmallVector<int64_t> GetTilingSpaceVariableValues(
+TilingSpaceVariableValues GetTilingSpaceVariableValues(
     const TilingSpace& tiling_space, absl::Span<const int64_t> tile_sizes) {
-  // The tiling space variables are tile IDs and tile sizes of all dimensions,
-  // followed by runtime variables. The tile sizes of a concrete tiling are
-  // constants, so any valid tile ID and runtime variable value gives the same
-  // result. 0 is valid for both.
+  // Tile sizes of a concrete tiling are constants, so any valid tile ID and
+  // runtime variable value gives the same result. 0 is valid for both.
   const int64_t num_dimensions = tiling_space.num_dimensions();
-  llvm::SmallVector<int64_t> variable_values(
-      2 * num_dimensions + tiling_space.num_rt_vars(), 0);
-  absl::c_copy(tiling_space.ExpandTileSizes(tile_sizes),
-               variable_values.begin() + num_dimensions);
-  return variable_values;
+  TilingSpaceVariableValues values;
+  values.dims.assign(num_dimensions, 0);
+  values.syms.assign(num_dimensions + tiling_space.num_rt_vars(), 0);
+  absl::c_copy(tiling_space.ExpandTileSizes(tile_sizes), values.syms.begin());
+  return values;
 }
 
 // This is a conservative estimate to make sure that we don't get a tile that
@@ -610,7 +613,7 @@ bool DoesTilingFitInRegisters(
     const TiledHloComputation& symbolic_tiled_computation,
     absl::Span<const int64_t> tile_sizes,
     const se::DeviceDescription& device_info) {
-  llvm::SmallVector<int64_t> variable_values = GetTilingSpaceVariableValues(
+  TilingSpaceVariableValues variable_values = GetTilingSpaceVariableValues(
       symbolic_tiled_computation.tiling_space(), tile_sizes);
   return AllInstructionsFitInRegisters(
       fusion_adaptor, symbolic_tiled_computation, device_info,
@@ -630,7 +633,7 @@ bool DoesTilingFitInSharedMemory(
     const TiledHloComputation& symbolic_tiled_computation,
     absl::Span<const int64_t> tile_sizes,
     const se::DeviceDescription& device_info) {
-  llvm::SmallVector<int64_t> variable_values = GetTilingSpaceVariableValues(
+  TilingSpaceVariableValues variable_values = GetTilingSpaceVariableValues(
       symbolic_tiled_computation.tiling_space(), tile_sizes);
   const int64_t shared_memory_usage = EstimateSharedMemoryUsagePerBlockImpl(
       symbolic_tiled_computation, device_info, [&](const OpTile& tile) {

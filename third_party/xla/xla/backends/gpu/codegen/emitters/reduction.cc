@@ -658,7 +658,7 @@ IndexingMap ColumnReductionFusion::ComputeReductionOutputIndexing(
   auto bx = CreateDimExpr(3, mlir_context), by = CreateDimExpr(4, mlir_context);
   auto block_id =
       DelinearizeInBoundsIndex(bx + gpu_blocks_[0] * by, num_blocks_);
-  auto vector_index = CreateSymbolExpr(0, /*num_dims=*/6, mlir_context);
+  auto vector_index = CreateSymbolExpr(0, mlir_context);
   SmallVector<SymbolicExpr, 2> results{
       block_id[0],
       (block_id[1] * kTileSize + thread_id[0]) * vector_size_ + vector_index};
@@ -676,9 +676,8 @@ IndexingMap ColumnReductionFusion::ComputeReductionInputIndexing(
   auto block_id =
       DelinearizeInBoundsIndex(bx + gpu_blocks_[0] * by, num_blocks_);
 
-  SymbolicExpr element_index =
-      CreateSymbolExpr(0, /*num_dims=*/6, mlir_context);
-  SymbolicExpr vector_index = CreateSymbolExpr(1, /*num_dims=*/6, mlir_context);
+  SymbolicExpr element_index = CreateSymbolExpr(0, mlir_context);
+  SymbolicExpr vector_index = CreateSymbolExpr(1, mlir_context);
 
   SmallVector<SymbolicExpr> results{
       block_id[0], thread_id[0] + element_index * num_threads_[1],
@@ -696,7 +695,7 @@ IndexingMap ColumnReductionFusion::GetSharedMemoryReductionReadMap(
     MLIRContext* mlir_context) const {
   auto thread_id =
       DelinearizeInBoundsIndex(CreateDimExpr(0, mlir_context), num_threads_);
-  auto vector_index = CreateSymbolExpr(0, /*num_dims=*/1, mlir_context);
+  auto vector_index = CreateSymbolExpr(0, mlir_context);
   return GetThreadIndexingMap(
       mlir_context, {thread_id[0], thread_id[1] * vector_size_ + vector_index},
       {},
@@ -707,7 +706,7 @@ IndexingMap ColumnReductionFusion::GetSharedMemoryWriteMap(
     MLIRContext* mlir_context) const {
   auto thread_id =
       DelinearizeInBoundsIndex(CreateDimExpr(0, mlir_context), num_threads_);
-  auto vector_index = CreateSymbolExpr(0, /*num_dims=*/1, mlir_context);
+  auto vector_index = CreateSymbolExpr(0, mlir_context);
   return GetThreadIndexingMap(
       mlir_context, {thread_id[1], thread_id[0] * vector_size_ + vector_index},
       {},
@@ -769,7 +768,7 @@ IndexingMap SmallColumnReductionFusion::ComputeReductionOutputIndexing(
     MLIRContext* mlir_context) const {
   auto thread_id = CreateDimExpr(0, mlir_context);
   auto block_id = CreateDimExpr(3, mlir_context);
-  auto vector_index = CreateSymbolExpr(0, /*num_dims=*/6, mlir_context);
+  auto vector_index = CreateSymbolExpr(0, mlir_context);
   SmallVector<SymbolicExpr> results{
       block_id, (thread_id + vector_index * num_threads_[0]) / shared_rows_};
   IndexingMap projected_index =
@@ -782,8 +781,8 @@ IndexingMap SmallColumnReductionFusion::ComputeReductionInputIndexing(
     MLIRContext* mlir_context) const {
   auto thread_id = CreateDimExpr(0, mlir_context);
   auto block_id = CreateDimExpr(3, mlir_context);
-  SymbolicExpr loop_index = CreateSymbolExpr(0, /*num_dims=*/6, mlir_context);
-  SymbolicExpr vector_index = CreateSymbolExpr(1, /*num_dims=*/6, mlir_context);
+  SymbolicExpr loop_index = CreateSymbolExpr(0, mlir_context);
+  SymbolicExpr vector_index = CreateSymbolExpr(1, mlir_context);
 
   SymbolicExpr linear_index = thread_id * vector_size_ + vector_index +
                               loop_index * (vector_size_ * num_threads_[0]);
@@ -805,7 +804,7 @@ IndexingMap SmallColumnReductionFusion::GetSharedMemoryReductionReadMap(
     MLIRContext* mlir_context) const {
   auto indices = DelinearizeInBoundsIndex(
       CreateDimExpr(0, mlir_context) +
-          CreateSymbolExpr(0, /*num_dims=*/1, mlir_context) * num_threads_[0],
+          CreateSymbolExpr(0, mlir_context) * num_threads_[0],
       {input_shape_[2], shared_rows_});
   return GetThreadIndexingMap(mlir_context, {indices[1], indices[0]}, {},
                               /*symbol_sizes=*/{vector_size_});
@@ -813,10 +812,10 @@ IndexingMap SmallColumnReductionFusion::GetSharedMemoryReductionReadMap(
 
 IndexingMap SmallColumnReductionFusion::GetSharedMemoryWriteMap(
     MLIRContext* mlir_context) const {
-  auto indices = DelinearizeInBoundsIndex(
-      CreateDimExpr(0, mlir_context) * vector_size_ +
-          CreateSymbolExpr(0, /*num_dims=*/1, mlir_context),
-      {shared_rows_, input_shape_[2]});
+  auto indices =
+      DelinearizeInBoundsIndex(CreateDimExpr(0, mlir_context) * vector_size_ +
+                                   CreateSymbolExpr(0, mlir_context),
+                               {shared_rows_, input_shape_[2]});
   return GetThreadIndexingMap(mlir_context, indices, {},
                               /*symbol_sizes=*/{vector_size_});
 }
@@ -913,9 +912,9 @@ IndexingMap RowReductionFusion::ComputeReductionInputIndexing(
   auto block_id =
       DelinearizeInBoundsIndex(bx + gpu_blocks_[0] * by, num_blocks_);
 
-  auto major_reduced = CreateSymbolExpr(0, /*num_dims=*/6, mlir_context);
-  auto minor_reduced = CreateSymbolExpr(1, /*num_dims=*/6, mlir_context);
-  auto vector_index = CreateSymbolExpr(2, /*num_dims=*/6, mlir_context);
+  auto major_reduced = CreateSymbolExpr(0, mlir_context);
+  auto minor_reduced = CreateSymbolExpr(1, mlir_context);
+  auto vector_index = CreateSymbolExpr(2, mlir_context);
 
   SmallVector<SymbolicExpr> indices{
       major_reduced,
@@ -1132,8 +1131,8 @@ IndexingMap MultiRowReductionFusion::ComputeReductionInputIndexing(
     block_id =
         DelinearizeInBoundsIndex(bx + gpu_blocks_[0] * by, num_blocks_)[0];
   }
-  auto major_reduced = CreateSymbolExpr(0, /*num_dims=*/6, mlir_context);
-  auto vector_index = CreateSymbolExpr(1, /*num_dims=*/6, mlir_context);
+  auto major_reduced = CreateSymbolExpr(0, mlir_context);
+  auto vector_index = CreateSymbolExpr(1, mlir_context);
 
   SmallVector<SymbolicExpr> indices{
       major_reduced, block_id * num_threads_[0] + thread_id[0],

@@ -580,6 +580,7 @@ cc_library(
         "//xla/codegen/xtile:tiling_from_block_parameters",
         "//xla/core:mlir_context_pool",
         "//xla/hlo/analysis:symbolic_map",
+        "//xla/hlo/analysis/indexing:symbolic_map",
         "//xla/hlo/analysis/tiling:constraint_expression",
         "//xla/hlo/analysis/tiling:scheduling",
         "//xla/hlo/analysis/tiling:tile",

@@ -81,12 +81,6 @@ TEST_F(SymbolicExprTest, PrintWithVariableNames) {
   EXPECT_THAT(expr.ToString({"foo", "bar"}), MatchIndexingString("foo + bar"));
 }
 
-TEST_F(SymbolicExprTest, PrintWithDimAndSymbolNames) {
-  SymbolicExpr expr = v0 + v1;
-  EXPECT_THAT(expr.ToString({"foo"}, {"bar"}),
-              MatchIndexingString("foo + bar"));
-}
-
 TEST_F(SymbolicExprTest, ConstantFolding) {
   // Expressions are simplified at creation if possible.
   EXPECT_EQ(c2 + c3, c5);
@@ -178,62 +172,6 @@ TEST_F(SymbolicExprTest, ReplaceVariables) {
                                           ParseSymbolicExpr("(v2 * 10)", &ctx)};
   SymbolicExpr result = expr_to_sub.ReplaceVariables(substitutions);
   EXPECT_EQ(result.ToString(), "v0 + v2 * 10");
-}
-
-TEST_F(SymbolicExprTest, ReplaceDims) {
-  SymbolicExpr d0 = CreateDimExpr(0, &ctx);
-  SymbolicExpr s0 = CreateSymbolExpr(0, /*num_dims=*/1, &ctx);
-  SymbolicExpr s1 = CreateSymbolExpr(2, /*num_dims=*/1, &ctx);
-  SymbolicExpr expr_to_sub = (d0 + s0 * 2) * s1;
-
-  EXPECT_EQ(expr_to_sub.ReplaceDimsAndSymbols({d0 + s1}),
-            ((d0 + s1) + s0 * 2) * s1);
-  EXPECT_EQ(expr_to_sub.ReplaceDimsAndSymbols({d0 + s1}, {},
-                                              /*num_old_dims=*/1,
-                                              /*num_new_dims=*/1),
-            ((d0 + s1) + s0 * 2) * s1);
-}
-
-TEST_F(SymbolicExprTest, ReplaceDimsWithShiftedSymbols) {
-  SymbolicExpr d0 = CreateDimExpr(0, &ctx);
-  SymbolicExpr s0 = CreateSymbolExpr(0, /*num_dims=*/1, &ctx);
-  SymbolicExpr s1 = CreateSymbolExpr(1, /*num_dims=*/1, &ctx);
-  SymbolicExpr c7 = CreateSymbolicConstant(7, &ctx);
-  SymbolicExpr expr_to_sub = (s0 * 2 + d0) * s1;
-  SymbolicExpr result = expr_to_sub.ReplaceDimsAndSymbols(
-      {c7}, {}, /*num_old_dims=*/1, /*num_new_dims=*/0);
-  // Dimensions are replaced and symbols are shifted.
-  SymbolicExpr new_s0 = CreateSymbolExpr(0, /*num_dims=*/0, &ctx);
-  SymbolicExpr new_s1 = CreateSymbolExpr(1, /*num_dims=*/0, &ctx);
-  EXPECT_EQ(result, (new_s0 * 2 + c7) * new_s1);
-
-  // Unreplaced dimensions are preserved and symbols are shifted.
-  SymbolicExpr expanded_s0 = CreateSymbolExpr(0, /*num_dims=*/2, &ctx);
-  SymbolicExpr expanded_s1 = CreateSymbolExpr(1, /*num_dims=*/2, &ctx);
-  EXPECT_EQ(expr_to_sub.ReplaceDimsAndSymbols({}, {}, /*num_old_dims=*/1,
-                                              /*num_new_dims=*/2),
-            (expanded_s0 * 2 + d0) * expanded_s1);
-}
-
-TEST_F(SymbolicExprTest, ReplaceSymbols) {
-  SymbolicExpr d0 = CreateDimExpr(0, &ctx);
-  SymbolicExpr s0 = CreateSymbolExpr(0, /*num_dims=*/1, &ctx);
-  SymbolicExpr s1 = CreateSymbolExpr(1, /*num_dims=*/1, &ctx);
-  SymbolicExpr c7 = CreateSymbolicConstant(7, &ctx);
-  SymbolicExpr expr_to_sub = (d0 + s0 * 2) * s1;
-  SymbolicExpr result =
-      expr_to_sub.ReplaceDimsAndSymbols({}, {d0, c7}, /*num_old_dims=*/1);
-  EXPECT_EQ(result, (d0 + (d0 * 2)) * c7);
-}
-
-TEST_F(SymbolicExprTest, ReplaceDimsAndSymbols) {
-  SymbolicExpr d0 = CreateDimExpr(0, &ctx);
-  SymbolicExpr s0 = CreateSymbolExpr(0, /*num_dims=*/1, &ctx);
-  SymbolicExpr s1 = CreateSymbolExpr(1, /*num_dims=*/1, &ctx);
-  SymbolicExpr c7 = CreateSymbolicConstant(7, &ctx);
-  SymbolicExpr expr_to_sub = (d0 + s0 * 2) * s1;
-  SymbolicExpr result = expr_to_sub.ReplaceDimsAndSymbols({s0}, {d0, c7});
-  EXPECT_EQ(result, (s0 + (d0 * 2)) * c7);
 }
 
 TEST_F(SymbolicExprTest, UniquingWorks) {
@@ -647,8 +585,7 @@ TEST_F(SymbolicExprTest, SharedDagTraversalsAreLinearInUniqueNodes) {
   EXPECT_EQ(add_dag.Evaluate({3}), 3 * kScale);
   EXPECT_EQ(add_dag.SafeEvaluate({3}), 3 * kScale);
   EXPECT_EQ(add_dag.Replace(v0, v1).Evaluate({0, 2}), 2 * kScale);
-  EXPECT_EQ(add_dag.ReplaceDimsAndSymbols({v1}, {}, 2, 2).Evaluate({0, 2}),
-            2 * kScale);
+  EXPECT_EQ(add_dag.ReplaceVariables({v1}).Evaluate({0, 2}), 2 * kScale);
   EXPECT_TRUE(add_dag.IsFunctionOfVariable(0));
   EXPECT_FALSE(add_dag.IsFunctionOfVariable(1));
   SymbolicExpr add_dag_copy = add_dag;

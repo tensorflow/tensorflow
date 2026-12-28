@@ -848,8 +848,7 @@ void AddReaderParallelDims(const TiledPeerOpNode& consumer_node,
     vars.coords.push_back(CreateDimExpr(d, mlir_context));
     if (consumer_node.peer_dim == d) {
       vars.symbols.emplace_back(Interval{0, world_size - 1}, "peer");
-      SymbolicExpr peer_symbol =
-          CreateSymbolExpr(0, consumer_rank, mlir_context);
+      SymbolicExpr peer_symbol = CreateSymbolExpr(0, mlir_context);
       vars.substitutions[d] = peer_symbol * tile_count + vars.coords[d];
     }
   }
@@ -876,8 +875,7 @@ bool AddReaderSequentialDims(
     const int64_t symbol_id = vars.symbols.size();
     vars.symbols.emplace_back(Interval{0, num_tiles - 1},
                               absl::StrCat("k", symbol_id));
-    vars.substitutions[d] =
-        CreateSymbolExpr(symbol_id, consumer_rank, mlir_context);
+    vars.substitutions[d] = CreateSymbolExpr(symbol_id, mlir_context);
   }
   return true;
 }

@@ -215,8 +215,6 @@ Shape GetShape(Value value) {
       input_spatial_sizes, output_spatial_sizes, kernel_spatial_sizes, strides,
       rhs_dilation, lhs_dilation, padding_flat, context);
   llvm::SmallVector<SymbolicExpr, 4> replacement_dims(spatial_rank);
-  int64_t current_num_dims = spatial_rank;
-  int64_t new_num_dims = rank;
   for (int i = 0; i < spatial_rank; ++i) {
     replacement_dims[i] =
         CreateDimExpr(dnums.getOutputSpatialDimensions()[i], context);
@@ -226,16 +224,13 @@ Shape GetShape(Value value) {
   llvm::SmallVector<SymbolicExpr> input_exprs(rank);
   for (int i = 0; i < spatial_rank; ++i) {
     input_exprs[dnums.getInputSpatialDimensions()[i]] =
-        input_spatial_indexing.GetSymbolicMap()
-            .GetResult(i)
-            .ReplaceDimsAndSymbols(replacement_dims, {}, current_num_dims,
-                                   new_num_dims);
+        input_spatial_indexing.GetSymbolicMap().GetResult(i).ReplaceVariables(
+            replacement_dims);
   }
   llvm::MapVector<SymbolicExpr, Interval> input_constraints;
   for (const auto& [key, val] :
        input_spatial_indexing.GetSymbolicConstraints()) {
-    input_constraints[key.ReplaceDimsAndSymbols(
-        replacement_dims, {}, current_num_dims, new_num_dims)] = val;
+    input_constraints[key.ReplaceVariables(replacement_dims)] = val;
   }
   std::vector<Interval> bounds = input_spatial_indexing.GetDimensionBounds();
   for (int i = 0; i < spatial_rank; ++i) {
@@ -256,7 +251,7 @@ Shape GetShape(Value value) {
   // Build symbolic expressions for kernel spatial and output dimensions.
   llvm::SmallVector<SymbolicExpr> kernel_exprs(rank);
   for (int i = 0; i < spatial_rank; ++i) {
-    SymbolicExpr kernel_index = CreateSymbolExpr(i, rank, context);
+    SymbolicExpr kernel_index = CreateSymbolExpr(i, context);
     if (window_reversal[i]) {
       kernel_index =
           CreateSymbolicConstant(kernel_spatial_sizes[i] - 1, context) -
@@ -276,9 +271,9 @@ Shape GetShape(Value value) {
 
   // Add symbol for input feature dimension.
   input_exprs[dnums.getInputFeatureDimension()] =
-      CreateSymbolExpr(input_symbols.size(), rank, context);
+      CreateSymbolExpr(input_symbols.size(), context);
   kernel_exprs[dnums.getKernelInputFeatureDimension()] =
-      CreateSymbolExpr(kernel_symbols.size(), rank, context);
+      CreateSymbolExpr(kernel_symbols.size(), context);
 
   int64_t input_group_size =
       kernel_shape.dimensions(dnums.getKernelInputFeatureDimension());
@@ -304,7 +299,7 @@ Shape GetShape(Value value) {
     int64_t batch_group_size =
         output_shape.dimensions(dnums.getOutputBatchDimension());
     SymbolicExpr batch_group_expr =
-        CreateSymbolExpr(input_symbols.size(), rank, context);
+        CreateSymbolExpr(input_symbols.size(), context);
     input_symbols.push_back(IndexingMap::Variable{
         {0, static_cast<int64_t>(conv.getBatchGroupCount()) - 1}});
     input_exprs[dnums.getInputBatchDimension()] =
@@ -408,7 +403,7 @@ Shape GetShape(Value value) {
 
   // Contracting dimension (k): symbol for both LHS and RHS
   int64_t k_dim = lhs_shape.dimensions()[lhs_rank - 1];
-  SymbolicExpr k_expr = CreateSymbolExpr(0, output_rank, context);
+  SymbolicExpr k_expr = CreateSymbolExpr(0, context);
   lhs_exprs[lhs_rank - 1] = k_expr;
   rhs_exprs[0] = k_expr;
   IndexingMap lhs_map = IndexingMap::FromTensorSizes(
@@ -472,8 +467,7 @@ Shape GetShape(Value value) {
     if (simplified_expr) {
       exprs.push_back(dim_expr + *simplified_expr);
     } else {
-      exprs.push_back(dim_expr +
-                      CreateSymbolExpr(rt_vars.size(), rank, context));
+      exprs.push_back(dim_expr + CreateSymbolExpr(rt_vars.size(), context));
       rt_vars.push_back(IndexingMap::Variable{{0, max_index}});
       runtime_vars.push_back(RuntimeVarIndexing{rt_var_val, rt_index_map});
     }
@@ -525,7 +519,7 @@ Shape GetShape(Value value) {
 
   for (int64_t dim = 0; dim < rank; ++dim) {
     update_exprs.push_back(CreateDimExpr(dim, context) -
-                           CreateSymbolExpr(dim, rank, context));
+                           CreateSymbolExpr(dim, context));
     rt_vars.push_back(IndexingMap::Variable{
         {0, operand_shape.dimensions(dim) - update_shape.dimensions(dim)}});
   }
@@ -593,9 +587,8 @@ Shape GetShape(Value value) {
   }
 
   IndexingMap indices_map{
-      SymbolicMap::Get(
-          context, output_rank, 1,
-          {indices_id_dim, CreateSymbolExpr(0, output_rank, context)}),
+      SymbolicMap::Get(context, output_rank, 1,
+                       {indices_id_dim, CreateSymbolExpr(0, context)}),
       dim_vars,
       {IndexingMap::Variable{{0, index_vector_length - 1}}},
       /*rt_vars=*/{}};
@@ -645,8 +638,8 @@ Shape GetShape(Value value) {
     rt_vars.push_back(IndexingMap::Variable{{0, upper_bound}});
 
     // Add runtime variable to expression
-    exprs.back() = exprs.back() + CreateSymbolExpr(runtime_vars.size() - 1,
-                                                   output_rank, context);
+    exprs.back() =
+        exprs.back() + CreateSymbolExpr(runtime_vars.size() - 1, context);
   }
 
   IndexingMap operand_map{
