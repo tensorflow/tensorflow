@@ -1306,6 +1306,8 @@ TEST(ArrayOpsTest, ReverseSequence_ShapeFn) {
   INFER_ERROR("batch_dim must be < input rank", op, "[1,2,3];[3]");
   rebuild_node_def(4, 1);
   INFER_ERROR("seq_dim must be < input rank", op, "[1,2,3];[3]");
+  rebuild_node_def(-1, 0);
+  INFER_ERROR("seq_dim must be >=0, got -1", op, "[1,2,3];[1]");
 
   rebuild_node_def(1, 2);
   INFER_OK(op, "[1,2,3];[3]", "[d0_0,d0_1,d0_2]");

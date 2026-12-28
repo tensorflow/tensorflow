@@ -1759,6 +1759,11 @@ REGISTER_OP("ReverseSequence")
             absl::StrCat("batch_dim must be >=0, got ", batch_dim));
       }
 
+      if (seq_dim < 0) {
+        return absl::InvalidArgumentError(
+            absl::StrCat("seq_dim must be >=0, got ", seq_dim));
+      }
+
       DimensionHandle batch_dim_dim = c->Dim(input, batch_dim);
       TF_RETURN_IF_ERROR(
           c->Merge(batch_dim_dim, c->Dim(seq_lens_shape, 0), &batch_dim_dim));

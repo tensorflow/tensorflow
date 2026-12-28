@@ -13,7 +13,9 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include <cstddef>
 #include <cstdint>
+#include <vector>
 
 #include "tensorflow/compiler/tf2xla/xla_op_kernel.h"
 #include "tensorflow/compiler/tf2xla/xla_op_registry.h"
@@ -81,6 +83,20 @@ class ReverseSequenceOp : public XlaOpKernel {
 
     const xla::PrimitiveType seq_lens_type = context->input_xla_type(1);
     const int64_t max_seq_len = input_shape.dim_size(seq_dim_);
+
+    // Validate seq_lengths bounds when compile-time constant (matching the CPU
+    // kernel). Dynamic runtime seq_lengths cannot raise InvalidArgumentError
+    // from inside an XLA computation, similar to CheckErrorsGPU.
+    std::vector<int64_t> const_seq_lens;
+    if (context->ConstantInputAsIntVector(1, &const_seq_lens).ok()) {
+      for (size_t d = 0; d < const_seq_lens.size(); ++d) {
+        OP_REQUIRES(context, const_seq_lens[d] >= 0,
+                    errors::InvalidArgument("seq_lens(", d, ") < 0"));
+        OP_REQUIRES(context, const_seq_lens[d] <= max_seq_len,
+                    errors::InvalidArgument("seq_lens(", d, ") > input.dims(",
+                                            seq_dim_, ")"));
+      }
+    }
 
     // Create [batch, sequence, 2] tensor that contains the indices where the
     // real data belongs

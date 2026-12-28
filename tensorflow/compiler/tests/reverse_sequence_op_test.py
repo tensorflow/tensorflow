@@ -159,6 +159,19 @@ class ReverseSequenceTest(xla_test.XLATestCase):
         [[3, 2, 1], [8, 7, 9], [12, 11, 10]],
     )
 
+  def testConstantOutOfBoundsSeqLengths(self):
+    x = np.array([[1, 2, 3], [4, 5, 6]], dtype=np.int32)
+    with self.session(), self.test_scope():
+      p = array_ops.placeholder(dtypes.int32, shape=x.shape)
+      with self.assertRaisesOpError(r"seq_lens\(0\) < 0"):
+        array_ops.reverse_sequence(
+            p, seq_lengths=[-5, 2], seq_axis=1, batch_axis=0
+        ).eval(feed_dict={p: x})
+      with self.assertRaisesOpError(r"seq_lens\(1\) > input\.dims\(1\)"):
+        array_ops.reverse_sequence(
+            p, seq_lengths=[1, 99], seq_axis=1, batch_axis=0
+        ).eval(feed_dict={p: x})
+
 
 if __name__ == "__main__":
   test.main()
