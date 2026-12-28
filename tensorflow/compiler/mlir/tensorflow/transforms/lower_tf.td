@@ -380,12 +380,30 @@ def LowerRoundOpOnFloatTensor : Pat<
 //===----------------------------------------------------------------------===//
 
 // RsqrtGrad(lhs, rhs) = (lhs * lhs * lhs) * (rhs / -2)
-def LowerRsqrtGradOp : Pat<
-  (TF_RsqrtGradOp $lhs, $rhs),
+def LowerRsqrtGradOpOnRealTensors : Pat<
+  (TF_RsqrtGradOp RealTensor:$lhs, RealTensor:$rhs),
   (TF_MulOp
     (TF_MulOp
       (TF_MulOp $lhs, $lhs),
       $lhs
+    ),
+    (TF_DivOp
+      $rhs,
+      (TF_ConstOp
+        (GetScalarOfType<-2> $rhs)
+      )
+    )
+  )>;
+
+// RsqrtGrad(lhs, rhs) = conj(lhs * lhs * lhs) * (rhs / -2)
+def LowerRsqrtGradOpOnComplexTensors : Pat<
+  (TF_RsqrtGradOp ComplexTensor:$lhs, ComplexTensor:$rhs),
+  (TF_MulOp
+    (TF_ConjOp
+      (TF_MulOp
+        (TF_MulOp $lhs, $lhs),
+        $lhs
+      )
     ),
     (TF_DivOp
       $rhs,
@@ -421,11 +439,19 @@ def LowerSizeOp : Pat<
 //===----------------------------------------------------------------------===//
 
 // SqrtGrad(y, dy) = dy * 0.5 / y
-def LowerSqrtGradOp : Pat<
-  (TF_SqrtGradOp $y, $dy),
+def LowerSqrtGradOpOnRealTensors : Pat<
+  (TF_SqrtGradOp RealTensor:$y, RealTensor:$dy),
   (TF_DivOp
     (TF_MulOp $dy, (TF_ConstOp (GetScalarOfFloatType<"0.5"> $dy))),
     $y
+  )>;
+
+// SqrtGrad(y, dy) = dy * 0.5 / conj(y)
+def LowerSqrtGradOpOnComplexTensors : Pat<
+  (TF_SqrtGradOp ComplexTensor:$y, ComplexTensor:$dy),
+  (TF_DivOp
+    (TF_MulOp $dy, (TF_ConstOp (GetScalarOfFloatType<"0.5"> $dy))),
+    (TF_ConjOp $y)
   )>;
 
 //===----------------------------------------------------------------------===//

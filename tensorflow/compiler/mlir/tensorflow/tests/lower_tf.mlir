@@ -279,6 +279,21 @@ func.func @rsqrt_grad(%arg0: tensor<2xf32>, %arg1: tensor<2xf32>) -> tensor<2xf3
   func.return %0 : tensor<2xf32>
 }
 
+// CHECK-LABEL: func @rsqrt_grad_complex
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<2xcomplex<f32>>, %[[ARG1:.*]]: tensor<2xcomplex<f32>>)
+func.func @rsqrt_grad_complex(%arg0: tensor<2xcomplex<f32>>, %arg1: tensor<2xcomplex<f32>>) -> tensor<2xcomplex<f32>> {
+  // CHECK: %[[CST:.*]] = "tf.Const"() <{value = dense<(-2.000000e+00,0.000000e+00)> : tensor<complex<f32>>}>
+  // CHECK: %[[LHS2:.*]] = "tf.Mul"(%[[ARG0]], %[[ARG0]])
+  // CHECK: %[[LHS3:.*]] = "tf.Mul"(%[[LHS2]], %[[ARG0]])
+  // CHECK: %[[CONJ:.*]] = "tf.Conj"(%[[LHS3]])
+  // CHECK: %[[DIV:.*]] = "tf.Div"(%[[ARG1]], %[[CST]])
+  // CHECK: %[[RET:.*]] = "tf.Mul"(%[[CONJ]], %[[DIV]])
+
+  %0 = "tf.RsqrtGrad"(%arg0, %arg1) : (tensor<2xcomplex<f32>>, tensor<2xcomplex<f32>>) -> tensor<2xcomplex<f32>>
+  // CHECK: return %[[RET]]
+  func.return %0 : tensor<2xcomplex<f32>>
+}
+
 // CHECK-LABEL: func @rsqrt_grad_unranked
 func.func @rsqrt_grad_unranked(%arg0: tensor<*xf32>, %arg1: tensor<*xf32>) -> tensor<*xf32> {
   // CHECK: tf.Const
@@ -290,12 +305,25 @@ func.func @rsqrt_grad_unranked(%arg0: tensor<*xf32>, %arg1: tensor<*xf32>) -> te
   func.return %0 : tensor<*xf32>
 }
 
+// CHECK-LABEL: func @sqrt_grad
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<2xf32>, %[[ARG1:.*]]: tensor<2xf32>)
+func.func @sqrt_grad(%arg0: tensor<2xf32>, %arg1: tensor<2xf32>) -> tensor<2xf32> {
+  // CHECK: %[[CST:.*]] = "tf.Const"() <{value = dense<5.000000e-01> : tensor<f32>}>
+  // CHECK: %[[MUL:.*]] = "tf.Mul"(%[[ARG1]], %[[CST]])
+  // CHECK: %[[RET:.*]] = "tf.Div"(%[[MUL]], %[[ARG0]])
+
+  %0 = "tf.SqrtGrad"(%arg0, %arg1) : (tensor<2xf32>, tensor<2xf32>) -> tensor<2xf32>
+  // CHECK: return %[[RET]]
+  func.return %0 : tensor<2xf32>
+}
+
 // CHECK-LABEL: func @sqrt_grad_unranked
 // CHECK-SAME: (%[[ARG0:.*]]: tensor<*xcomplex<f32>>, %[[ARG1:.*]]: tensor<*xcomplex<f32>>)
 func.func @sqrt_grad_unranked(%arg0: tensor<*xcomplex<f32>>, %arg1: tensor<*xcomplex<f32>>) -> tensor<*xcomplex<f32>> {
   // CHECK: %[[CST:.*]] = "tf.Const"() <{value = dense<(5.000000e-01,0.000000e+00)> : tensor<complex<f32>>}> : () -> tensor<complex<f32>>
   // CHECK: %[[MUL:.*]] = "tf.Mul"(%arg1, %[[CST]]) : (tensor<*xcomplex<f32>>, tensor<complex<f32>>) -> tensor<*xcomplex<f32>>
-  // CHECK: %[[RET:.*]] = "tf.Div"(%[[MUL]], %arg0) : (tensor<*xcomplex<f32>>, tensor<*xcomplex<f32>>) -> tensor<*xcomplex<f32>>
+  // CHECK: %[[CONJ:.*]] = "tf.Conj"(%arg0) : (tensor<*xcomplex<f32>>) -> tensor<*xcomplex<f32>>
+  // CHECK: %[[RET:.*]] = "tf.Div"(%[[MUL]], %[[CONJ]]) : (tensor<*xcomplex<f32>>, tensor<*xcomplex<f32>>) -> tensor<*xcomplex<f32>>
 
   %0 = "tf.SqrtGrad"(%arg0, %arg1) : (tensor<*xcomplex<f32>>, tensor<*xcomplex<f32>>) -> tensor<*xcomplex<f32>>
   // CHECK: return %[[RET]]
