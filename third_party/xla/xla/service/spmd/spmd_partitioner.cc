@@ -6549,21 +6549,24 @@ class NarrowBoundaryLocalizer {
             visitor_.builder()->AddInstruction(HloInstruction::CreateConstant(
                 LiteralUtil::GetFirstScalarLiteral(node->literal()))));
       case HloOpcode::kBroadcast: {
-        if (!ShapeUtil::IsScalar(node->operand(0)->shape())) {
+        const HloInstruction* operand = node->operand(0);
+        // A rank-1 iota broadcast along one dimension holds the indices along
+        // that dimension, as an iota of the result shape does.
+        if (operand->opcode() == HloOpcode::kIota &&
+            node->dimensions().size() == 1) {
+          return LocalizeIndices(node->shape(), local_shape,
+                                 node->dimensions(0));
+        }
+        if (!ShapeUtil::IsScalar(operand->shape())) {
           return nullptr;
         }
-        ABSL_ASSIGN_OR_RETURN(HloInstruction * scalar,
-                         LocalizeScalar(node->operand(0)));
+        ABSL_ASSIGN_OR_RETURN(HloInstruction * scalar, LocalizeScalar(operand));
         return Broadcast(local_shape, scalar);
       }
-      case HloOpcode::kIota: {
-        const int64_t dim = Cast<HloIotaInstruction>(node)->iota_dimension();
-        if (IsPartitioned(dim)) {
-          return nullptr;
-        }
-        return visitor_.builder()->AddInstruction(
-            HloInstruction::CreateIota(local_shape, dim));
-      }
+      case HloOpcode::kIota:
+        return LocalizeIndices(
+            node->shape(), local_shape,
+            Cast<HloIotaInstruction>(node)->iota_dimension());
       case HloOpcode::kPad:
         return LocalizePad(node, local_shape);
       case HloOpcode::kConcatenate:
@@ -6593,6 +6596,33 @@ class NarrowBoundaryLocalizer {
         }
         return LocalizeElementwise(node, local_shape);
     }
+  }
+
+  // Returns the local shard of the indices along `dim` of an array of
+  // `full_shape`, or nullptr if it cannot be built.
+  absl::StatusOr<HloInstruction*> LocalizeIndices(const Shape& full_shape,
+                                                  const Shape& local_shape,
+                                                  int64_t dim) {
+    SpmdBuilder* builder = visitor_.builder();
+    if (!IsPartitioned(dim)) {
+      return builder->AddInstruction(
+          HloInstruction::CreateIota(local_shape, dim));
+    }
+    // The indices of a shard start at its offset, which is exact in an integer
+    // type.
+    const PrimitiveType type = local_shape.element_type();
+    if (!primitive_util::IsIntegralType(type)) {
+      return nullptr;
+    }
+    const int64_t offset_dims[] = {dim};
+    HloInstruction* offset =
+        MakePartitionOffsets(full_shape, local_sharding_,
+                             visitor_.MakePartitioningState().partition_id,
+                             builder, type, offset_dims)[dim];
+    return builder->AddInstruction(HloInstruction::CreateBinary(
+        local_shape, HloOpcode::kAdd,
+        builder->AddInstruction(HloInstruction::CreateIota(local_shape, dim)),
+        Broadcast(local_shape, offset)));
   }
 
   absl::StatusOr<HloInstruction*> LocalizePad(const HloInstruction* pad,

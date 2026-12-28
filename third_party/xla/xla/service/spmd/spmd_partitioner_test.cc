@@ -27958,6 +27958,61 @@ ENTRY entry {
   EXPECT_GT(NumOfInstructions(dynamic_module.get(), HloOpcode::kAllGather), 0);
 }
 
+// A mask built from the indices along a dimension selects between two strips.
+// Along the partitioned dimension every shard has to see its own indices.
+TEST_P(SpmdPartitioningTest, DusNarrowBoundaryUpdateMaskedByIndices) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule module
+
+ENTRY entry {
+  %dst = f32[4,32,32] parameter(0), sharding={devices=[1,4,4]<=[4,4]T(1,0)}
+  %src = f32[4,32,32] parameter(1), sharding={devices=[1,4,4]<=[4,4]T(1,0)}
+  %inner = f32[4,24,4] slice(%src), slice={[0:4], [4:28], [4:8]}, sharding={devices=[1,4,4]<=[4,4]T(1,0)}
+  %outer = f32[4,24,4] slice(%src), slice={[0:4], [4:28], [8:12]}, sharding={devices=[1,4,4]<=[4,4]T(1,0)}
+$0
+  %bound = s32[] constant($1)
+  %bounds = s32[4,24,4] broadcast(%bound), dimensions={}, sharding={devices=[1,4,4]<=[4,4]T(1,0)}
+  %mask = pred[4,24,4] compare(%indices, %bounds), direction=LT, sharding={devices=[1,4,4]<=[4,4]T(1,0)}
+  %strip = f32[4,24,4] select(%mask, %inner, %outer), sharding={devices=[1,4,4]<=[4,4]T(1,0)}
+  %c0 = s32[] constant(0)
+  %c4 = s32[] constant(4)
+  %c28 = s32[] constant(28)
+  ROOT %dus = f32[4,32,32] dynamic-update-slice(%dst, %strip, %c0, %c4, %c28), sharding={devices=[1,4,4]<=[4,4]T(1,0)}
+})hlo";
+  struct Case {
+    absl::string_view name;
+    absl::string_view indices;
+    int64_t bound;
+  };
+  static constexpr Case kCases[] = {
+      {"along_partitioned_dim",
+       "  %iota = s32[24] iota(), iota_dimension=0\n"
+       "  %indices = s32[4,24,4] broadcast(%iota), dimensions={1}, "
+       "sharding={devices=[1,4,4]<=[4,4]T(1,0)}",
+       /*bound=*/10},
+      {"direct_iota_along_partitioned_dim",
+       "  %indices = s32[4,24,4] iota(), iota_dimension=1, "
+       "sharding={devices=[1,4,4]<=[4,4]T(1,0)}",
+       /*bound=*/10},
+      {"along_narrow_dim",
+       "  %iota = s32[4] iota(), iota_dimension=0\n"
+       "  %indices = s32[4,24,4] broadcast(%iota), dimensions={2}, "
+       "sharding={devices=[1,4,4]<=[4,4]T(1,0)}",
+       /*bound=*/1},
+  };
+  for (const Case& c : kCases) {
+    SCOPED_TRACE(c.name);
+    absl::StatusOr<std::unique_ptr<HloModule>> module = PartitionAndCheckValues(
+        absl::Substitute(kHlo, c.indices, c.bound), /*num_devices=*/16,
+        /*reference_module=*/"", /*enable_enzyme_opt=*/true);
+    EXPECT_OK(module);
+    if (!module.ok()) {
+      continue;
+    }
+    EXPECT_EQ(NumOfInstructions(module->get(), HloOpcode::kAllGather), 0);
+    EXPECT_EQ(NumOfInstructions(module->get(), HloOpcode::kAllReduce), 0);
+  }
+}
 TEST_P(SpmdPartitioningTest, DusNarrowBoundaryUpdateReplicatesMaximalScalars) {
   absl::string_view hlo_string = R"hlo(
 HloModule module
