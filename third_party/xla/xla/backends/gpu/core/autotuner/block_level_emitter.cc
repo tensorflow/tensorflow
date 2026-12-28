@@ -41,10 +41,12 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_performance_model_base.h"
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
+#include "xla/codegen/xtile/tiling_from_block_parameters.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
 #include "xla/core/autotuner/codegen_backend.h"
 #include "xla/hlo/analysis/tiling/tiling_util.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
+#include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_opcode.h"
@@ -173,8 +175,9 @@ BlockLevelEmitterBackend::EstimateConfigs(
         "BlockLevelEmitterBackend does not support this instruction.");
   }
 
-  auto fusion_adaptor =
-      HloFusionAdaptor::ForInstruction(Cast<HloFusionInstruction>(&instr));
+  const HloFusionInstruction* fusion = Cast<HloFusionInstruction>(&instr);
+  std::unique_ptr<HloFusionAdaptor> fusion_adaptor =
+      HloFusionAdaptor::ForInstruction(fusion);
   std::vector<std::optional<absl::Duration>> results;
   results.reserve(configs.size());
   for (const BackendConfig* config : configs) {
@@ -182,16 +185,17 @@ BlockLevelEmitterBackend::EstimateConfigs(
       return absl::InvalidArgumentError(
           "Expected BlockLevelFusionConfig for BlockLevelEmitterBackend.");
     }
-    const xla::xtile::BlockLevelParameters params =
-        xla::xtile::BlockLevelParameters::FromBlockLevelFusionConfig(
-            config->block_level());
-    if (params.num_warps <= 0 || params.output_tile_sizes.empty()) {
+    absl::StatusOr<xla::xtile::BlockLevelParameters> params =
+        xla::xtile::ParseAndVerifyBlockLevelParameters(
+            *fusion->fused_instructions_computation(), config->block_level());
+    if (!params.ok() || params->num_warps <= 0 ||
+        (!params->tiling.has_value() && params->output_tile_sizes.empty())) {
       results.push_back(std::nullopt);
       continue;
     }
     absl::StatusOr<EstimateRunTimeData> runtime_data =
         indexing_performance_model_.EstimateRunTimeForTiledFusion(
-            *fusion_adaptor, params);
+            *fusion_adaptor, *params);
     if (runtime_data.ok()) {
       results.push_back(runtime_data->exec_time);
     } else {

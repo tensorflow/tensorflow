@@ -18,6 +18,7 @@ limitations under the License.
 #include <stdint.h>
 
 #include <memory>
+#include <optional>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -27,9 +28,12 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_hlo_cost_analysis.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
+#include "xla/hlo/testlib/verified_hlo_module.h"
 #include "xla/service/hlo_cost_analysis.h"
 #include "xla/stream_executor/gpu_device_info_for_tests.h"
+#include "xla/xla.pb.h"
 
 namespace xla {
 namespace gpu {
@@ -38,6 +42,8 @@ namespace {
 using ::absl_testing::IsOkAndHolds;
 using ::mlir::MLIRContext;
 using ::testing::Contains;
+using ::testing::Gt;
+using ::testing::Optional;
 using ::testing::Truly;
 
 class GpuCostModelStatsCollectionTest : public HloHardwareIndependentTestBase {
@@ -161,6 +167,89 @@ TEST_F(GpuCostModelStatsCollectionTest, IndexingCostModelAddedToGemmFusion) {
                 return cost.name() == "indexing-cost-model" &&
                        cost.end_to_end_cycles() > 0;
               })));
+}
+
+TEST_F(GpuCostModelStatsCollectionTest, IndexingCostModelSupportsTilingConfig) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+HloModule test_module
+comp_legacy {
+  p0 = f32[128,256] parameter(0)
+  ROOT neg = f32[128,256] negate(p0)
+}
+comp_tiling {
+  p0 = f32[128,256] parameter(0)
+  ROOT neg = f32[128,256] negate(p0)
+}
+comp_mixed {
+  p0 = f32[128,256] parameter(0)
+  ROOT neg = f32[128,256] negate(p0)
+}
+ENTRY main {
+  p0 = f32[128,256] parameter(0)
+  legacy = f32[128,256] fusion(p0), kind=kCustom, calls=comp_legacy,
+    backend_config={"fusion_backend_config":{"kind":"__triton","block_level_fusion_config":{
+      "output_tiles":[{"sizes":["16","64"]}],"num_warps":"4","num_ctas":"1","num_stages":"1"}}}
+  tiling = f32[128,256] fusion(p0), kind=kCustom, calls=comp_tiling,
+    backend_config={"fusion_backend_config":{"kind":"__triton","block_level_fusion_config":{
+      "tiling":{"anchors":[{"instruction":"root","output":["16","64"]}]},"num_warps":"4","num_ctas":"1","num_stages":"1"}}}
+  mixed = f32[128,256] fusion(p0), kind=kCustom, calls=comp_mixed,
+    backend_config={"fusion_backend_config":{"kind":"__triton","block_level_fusion_config":{
+      "output_tiles":[{"sizes":["16","64"]}],"tiling":{"anchors":[{"instruction":"root","output":["16","64"]}]},"num_warps":"4","num_ctas":"1","num_stages":"1"}}}
+  ROOT out = (f32[128,256], f32[128,256], f32[128,256]) tuple(legacy, tiling, mixed)
+})hlo"));
+  auto indexing_cycles =
+      [](const GpuBackendConfig& config) -> std::optional<double> {
+    for (const ReificationCost& cost : config.reification_cost()) {
+      if (cost.name() == "indexing-cost-model") {
+        return cost.end_to_end_cycles();
+      }
+    }
+    return std::nullopt;
+  };
+
+  std::unique_ptr<HloModule> flag_off_module = module->Clone();
+  // Use a separate pass instance because Clone() preserves unique_id() values
+  // cached in fusion_analysis_cache_.
+  GpuCostModelStatsCollection flag_off_cost_model_stats(
+      TestGpuDeviceInfo::H100SXMDeviceInfo(),
+      GpuHloCostAnalysis::Options{.count_multiple_input_accesses = true},
+      &mlir_context_,
+      /*enable_same_shape_multi_output_fusion=*/false);
+  EXPECT_THAT(flag_off_cost_model_stats.Run(flag_off_module.get()),
+              IsOkAndHolds(false));
+  const HloInstruction* flag_off_out =
+      flag_off_module->entry_computation()->root_instruction();
+  ASSERT_OK_AND_ASSIGN(
+      GpuBackendConfig legacy_off_cfg,
+      flag_off_out->operand(0)->backend_config<GpuBackendConfig>());
+  ASSERT_OK_AND_ASSIGN(
+      GpuBackendConfig tiling_off_cfg,
+      flag_off_out->operand(1)->backend_config<GpuBackendConfig>());
+  EXPECT_EQ(legacy_off_cfg.reification_cost_size(), 2);
+  EXPECT_THAT(indexing_cycles(legacy_off_cfg), Optional(Gt(0.0)));
+  EXPECT_EQ(tiling_off_cfg.reification_cost_size(), 1);
+  EXPECT_EQ(indexing_cycles(tiling_off_cfg), std::nullopt);
+
+  module->mutable_config()
+      .mutable_debug_options()
+      .add_xla_experimental_tiling_options(
+          DebugOptions::EXPERIMENTAL_TILING_OPTION_NEW_CONFIG);
+  EXPECT_THAT(cost_model_stats_.Run(module.get()), IsOkAndHolds(false));
+
+  const HloInstruction* out = module->entry_computation()->root_instruction();
+  ASSERT_OK_AND_ASSIGN(GpuBackendConfig legacy_cfg,
+                       out->operand(0)->backend_config<GpuBackendConfig>());
+  ASSERT_OK_AND_ASSIGN(GpuBackendConfig tiling_cfg,
+                       out->operand(1)->backend_config<GpuBackendConfig>());
+  ASSERT_OK_AND_ASSIGN(GpuBackendConfig mixed_cfg,
+                       out->operand(2)->backend_config<GpuBackendConfig>());
+  EXPECT_EQ(legacy_cfg.reification_cost_size(), 2);
+  EXPECT_EQ(tiling_cfg.reification_cost_size(), 2);
+  EXPECT_THAT(indexing_cycles(tiling_cfg), Optional(Gt(0.0)));
+  EXPECT_EQ(indexing_cycles(tiling_cfg), indexing_cycles(legacy_cfg));
+  EXPECT_EQ(mixed_cfg.reification_cost_size(), 1);
+  EXPECT_EQ(indexing_cycles(mixed_cfg), std::nullopt);
 }
 
 }  // namespace

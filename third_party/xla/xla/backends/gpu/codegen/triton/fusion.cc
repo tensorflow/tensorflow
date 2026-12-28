@@ -490,16 +490,15 @@ TritonFusion::GetLaunchConfig(
   const xtile::BlockLevelFusionConfig& block_config =
       analysis->fusion_backend_config().block_level_fusion_config();
   BlockLevelParameters block_level_parameters;
-  if (block_config.has_tiling()) {
-    const HloComputation* fusion_body =
-        analysis->fusion().SingleFusionComputation();
-    if (fusion_body == nullptr) {
-      return Unimplemented(
-          "TilingConfig is only supported for single fusion computations.");
-    }
+  if (const HloComputation* fusion_body =
+          analysis->fusion().SingleFusionComputation();
+      fusion_body != nullptr) {
     ABSL_ASSIGN_OR_RETURN(
         block_level_parameters,
         xtile::ParseAndVerifyBlockLevelParameters(*fusion_body, block_config));
+  } else if (block_config.has_tiling()) {
+    return Unimplemented(
+        "TilingConfig is only supported for single fusion computations.");
   } else {
     block_level_parameters =
         BlockLevelParameters::FromBlockLevelFusionConfig(block_config);

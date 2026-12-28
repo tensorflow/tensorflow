@@ -868,6 +868,101 @@ ENTRY entry_computation {
   EXPECT_EQ(legacy_cfg->launch_dimensions.num_blocks(), 4);
 }
 
+TEST_F(TritonFusionTest, GetLaunchConfigSupportsScanTilingConfig) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"hlo(
+add {
+  a = f32[64] parameter(0)
+  b = f32[64] parameter(1)
+  s = f32[64] add(a, b)
+  ROOT t = (f32[64], f32[64]) tuple(s, s)
+}
+scan_legacy {
+  p0 = f32[64,1024] parameter(0)
+  init = f32[64] parameter(1)
+  scan = (f32[64,1024], f32[64]) scan(p0, init), dimensions={1},
+    num_carries=1, is_associative=true, to_apply=add
+  ROOT gte = f32[64,1024] get-tuple-element(scan), index=0
+}
+scan_tiling {
+  p0 = f32[64,1024] parameter(0)
+  init = f32[64] parameter(1)
+  scan = (f32[64,1024], f32[64]) scan(p0, init), dimensions={1},
+    num_carries=1, is_associative=true, to_apply=add
+  ROOT gte = f32[64,1024] get-tuple-element(scan), index=0
+}
+ENTRY main {
+  p0 = f32[64,1024] parameter(0)
+  init = f32[64] parameter(1)
+  legacy = f32[64,1024] fusion(p0, init), kind=kCustom, calls=scan_legacy,
+    backend_config={"fusion_backend_config":{"kind":"__triton","block_level_fusion_config":{
+      "output_tiles":[{"sizes":["4"]}],"sequential_tile_sizes":["128"],"num_warps":"4","num_ctas":"1","num_stages":"1"}}}
+  tiling = f32[64,1024] fusion(p0, init), kind=kCustom, calls=scan_tiling,
+    backend_config={"fusion_backend_config":{"kind":"__triton","block_level_fusion_config":{
+      "tiling":{"anchors":[{"instruction":"root","output":["4","128"]}]},"num_warps":"4","num_ctas":"1","num_stages":"1"}}}
+  ROOT out = (f32[64,1024], f32[64,1024]) tuple(legacy, tiling)
+})hlo"));
+  stream_executor::DeviceDescription device_info =
+      TestGpuDeviceInfo::RTXA6000DeviceInfo();
+  const HloInstruction* out = module->entry_computation()->root_instruction();
+  HloFusionAnalysis legacy_analysis =
+      HloFusionAnalysis::Create(*out->operand(0), device_info);
+  ASSERT_OK_AND_ASSIGN(std::optional<TritonFusion::LaunchConfig> legacy_off,
+                       TritonFusion::GetLaunchConfig(&legacy_analysis));
+
+  module->mutable_config()
+      .mutable_debug_options()
+      .add_xla_experimental_tiling_options(
+          DebugOptions::EXPERIMENTAL_TILING_OPTION_NEW_CONFIG);
+  ASSERT_OK_AND_ASSIGN(std::optional<TritonFusion::LaunchConfig> legacy_on,
+                       TritonFusion::GetLaunchConfig(&legacy_analysis));
+  HloFusionAnalysis tiling_analysis =
+      HloFusionAnalysis::Create(*out->operand(1), device_info);
+  ASSERT_OK_AND_ASSIGN(std::optional<TritonFusion::LaunchConfig> tiling_on,
+                       TritonFusion::GetLaunchConfig(&tiling_analysis));
+  ASSERT_NE(legacy_off, std::nullopt);
+  ASSERT_NE(legacy_on, std::nullopt);
+  ASSERT_NE(tiling_on, std::nullopt);
+  EXPECT_EQ(legacy_off->launch_dimensions.num_blocks(), 16);
+  EXPECT_EQ(legacy_on->launch_dimensions, legacy_off->launch_dimensions);
+  EXPECT_EQ(tiling_on->launch_dimensions, legacy_off->launch_dimensions);
+  EXPECT_THAT(legacy_on->block_level_parameters.sequential_tile_sizes,
+              ElementsAre(128));
+  ASSERT_TRUE(tiling_on->block_level_parameters.tiling.has_value());
+  ASSERT_EQ(tiling_on->block_level_parameters.tiling->anchors_size(), 1);
+  EXPECT_THAT(tiling_on->block_level_parameters.tiling->anchors(0).output(),
+              ElementsAre(4, 128));
+}
+
+TEST_F(TritonFusionTest, GetLaunchConfigRejectsInvalidDotTilingConfig) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"hlo(
+dot_invalid {
+  p0 = f32[64,64] parameter(0)
+  p1 = f32[64,64] parameter(1)
+  ROOT dot = f32[64,64] dot(p0, p1), lhs_contracting_dims={1},
+    rhs_contracting_dims={0}, backend_config={"sizes":["16"]}
+}
+ENTRY main {
+  d0 = f32[64,64] parameter(0)
+  d1 = f32[64,64] parameter(1)
+  ROOT invalid = f32[64,64] fusion(d0, d1), kind=kCustom, calls=dot_invalid,
+    backend_config={"fusion_backend_config":{"kind":"__triton_nested_gemm_fusion","block_level_fusion_config":{
+      "tiling":{"anchors":[{"instruction":"root","output":["16","16"],"extra":["16"]}]},"num_warps":"4","num_ctas":"1","num_stages":"1"}}}
+})hlo"));
+  module->mutable_config()
+      .mutable_debug_options()
+      .add_xla_experimental_tiling_options(
+          DebugOptions::EXPERIMENTAL_TILING_OPTION_NEW_CONFIG);
+  stream_executor::DeviceDescription device_info =
+      TestGpuDeviceInfo::RTXA6000DeviceInfo();
+  const HloInstruction* invalid =
+      module->entry_computation()->root_instruction();
+  HloFusionAnalysis invalid_analysis =
+      HloFusionAnalysis::Create(*invalid, device_info);
+  EXPECT_THAT(TritonFusion::GetLaunchConfig(&invalid_analysis),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                                     HasSubstr("backend config")));
+}
+
 }  // namespace
 }  // namespace gpu
 }  // namespace xla

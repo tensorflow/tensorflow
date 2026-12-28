@@ -98,6 +98,7 @@ deviceless_tests = [
     "scatter/scatter_unsigned_indices_rejected.hlo",
     "scatter/scatter_variadic_rejected.hlo",
     "slice/slice_extra_out_padding.hlo",
+    "tiling_config/fusion_to_tiled_hlo.hlo",
     "tiling_config/variadic_collective.hlo",
 ]
 
@@ -106,6 +107,7 @@ lit_test_suite(
     srcs = deviceless_tests,
     cfg = "//xla:lit.cfg.py",
     tools = [
+        "//xla/backends/gpu/codegen/triton/tools:fusion_to_tiled_hlo",
         "//xla/backends/gpu/codegen/triton/tools:fusion_to_triton",
         "@llvm-project//llvm:FileCheck",
     ],

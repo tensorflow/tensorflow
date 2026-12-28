@@ -93,6 +93,7 @@ cc_library(
         "//xla/backends/gpu/hlo/analysis/cost_model:gpu_indexing_performance_model",
         "//xla/backends/gpu/hlo/analysis/cost_model:gpu_performance_model_base",
         "//xla/codegen/xtile:block_level_parameters",
+        "//xla/codegen/xtile:tiling_from_block_parameters",
         "//xla/codegen/xtile:xtile_config_proto_cc",
         "//xla/core/autotuner:backends_proto_cc",
         "//xla/core/autotuner:codegen_backend",
@@ -157,6 +158,7 @@ xla_test(
         "//xla/stream_executor:platform",
         "//xla/stream_executor:stream_executor_h",
         "//xla/tsl/platform:env",
+        "//xla/tsl/util/proto:parse_text_proto",
         "//xla/tsl/util/proto:proto_matchers",
         "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/status",
@@ -1186,7 +1188,7 @@ xla_cc_binary(
 xla_test(
     name = "autotuner_main_test",
     srcs = ["autotuner_main.cc"],
-    args = ["--hlo_files=$(location test.hlo)"],
+    args = ["--hlo_files=$(rootpath test.hlo)"],
     backends = GPU_DEFAULT_BACKENDS,
     data = ["test.hlo"],
     fail_if_no_test_linked = False,  # NOLINT=not based on gtest and thus doesn't support --gunit_fail_if_no_test_linked.

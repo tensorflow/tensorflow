@@ -27,11 +27,8 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_indexing_performance_model.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_performance_model.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_performance_model_base.h"
-#include "xla/codegen/xtile/block_level_parameters.h"
-#include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
-#include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/stream_executor/device_description.h"
@@ -41,37 +38,15 @@ namespace gpu {
 
 namespace {
 
-using ::xla::xtile::BlockLevelParameters;
-
-absl::StatusOr<EstimateRunTimeData> MaybeGetIndexingCostModelForFusion(
-    GpuPerformanceModelWithIndexingAnalysis& perf_model,
-    const se::DeviceDescription& device_info, HloInstruction& instruction) {
-  const HloFusionInstruction* fusion =
-      DynCast<HloFusionInstruction>(&instruction);
-  if (fusion == nullptr ||
-      fusion->fusion_kind() != HloInstruction::FusionKind::kCustom) {
-    return absl::FailedPreconditionError("Not a custom fusion.");
-  }
-
-  ABSL_ASSIGN_OR_RETURN(GpuBackendConfig config,
-                   fusion->backend_config<GpuBackendConfig>());
-
-  if (config.fusion_backend_config().has_block_level_fusion_config()) {
-    const BlockLevelParameters block_params =
-        BlockLevelParameters::FromBlockLevelFusionConfig(
-            config.fusion_backend_config().block_level_fusion_config());
-    return perf_model.EstimateRunTimeForTriton(&instruction, &block_params);
-  }
-
-  return perf_model.EstimateRunTimeForTriton(&instruction);
-}
-
 absl::Status RecordIndexingPerformanceModelEstimateIfApplicable(
     GpuPerformanceModelWithIndexingAnalysis& perf_model,
     const se::DeviceDescription& device_info, HloInstruction& instruction) {
-  ABSL_ASSIGN_OR_RETURN(
-      EstimateRunTimeData runtime,
-      MaybeGetIndexingCostModelForFusion(perf_model, device_info, instruction));
+  if (!instruction.IsCustomFusion()) {
+    return absl::FailedPreconditionError("Not a custom fusion.");
+  }
+
+  ABSL_ASSIGN_OR_RETURN(EstimateRunTimeData runtime,
+                   perf_model.EstimateRunTimeForTriton(&instruction));
 
   ReificationCost cost =
       GpuPerformanceModelBase::MakeReificationCostFromRuntime(

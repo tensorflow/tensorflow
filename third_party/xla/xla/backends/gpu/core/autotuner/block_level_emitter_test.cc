@@ -47,6 +47,7 @@ limitations under the License.
 #include "xla/stream_executor/stream_executor.h"
 #include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/threadpool.h"
+#include "xla/tsl/util/proto/parse_text_proto.h"
 #include "xla/tsl/util/proto/proto_matchers.h"
 #include "xla/xla.pb.h"
 
@@ -63,6 +64,7 @@ using ::testing::Not;
 using ::testing::Optional;
 using ::testing::Pointee;
 using ::tsl::proto_testing::EqualsProto;
+using ::tsl::proto_testing::ParseTextProtoOrDie;
 using ::xla::xtile::BlockLevelFusionConfig;
 
 // Checks if any config has is_tma_allowed set to true.
@@ -662,6 +664,60 @@ TEST_F(TritonBlockLevelFusionEmitterBackendTest,
   EXPECT_THAT(backend_.EstimateConfigs(*unsupported_instr,
                                        {supported[0].get(), &empty_config}),
               StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST_F(TritonBlockLevelFusionEmitterBackendTest,
+       EstimateConfigsSupportsTilingConfig) {
+  HloModuleConfig config = GetModuleConfigForTest();
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> module,
+      ParseAndReturnVerifiedModule(kTritonSoftmaxWithConfigHlo, config));
+  const HloInstruction& fusion =
+      *module->entry_computation()->root_instruction();
+
+  const BackendConfig legacy_config = ParseTextProtoOrDie(R"pb(
+    block_level {
+      output_tiles { sizes: 1 sizes: 256 }
+      num_warps: 4
+      num_ctas: 1
+      num_stages: 1
+    }
+  )pb");
+  const BackendConfig tiling_config = ParseTextProtoOrDie(R"pb(
+    block_level {
+      tiling { anchors { instruction: "root" output: 1 output: 256 } }
+      num_warps: 4
+      num_ctas: 1
+      num_stages: 1
+    }
+  )pb");
+  BackendConfig mixed_config = tiling_config;
+  *mixed_config.mutable_block_level()->add_output_tiles() =
+      legacy_config.block_level().output_tiles(0);
+
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<std::optional<absl::Duration>> flag_off_estimates,
+      backend_.EstimateConfigs(fusion, {&legacy_config, &tiling_config}));
+  ASSERT_EQ(flag_off_estimates.size(), 2);
+  EXPECT_THAT(
+      flag_off_estimates[0],
+      Optional(AllOf(Gt(absl::ZeroDuration()), Lt(absl::InfiniteDuration()))));
+  EXPECT_EQ(flag_off_estimates[1], std::nullopt);
+
+  module->mutable_config()
+      .mutable_debug_options()
+      .add_xla_experimental_tiling_options(
+          DebugOptions::EXPERIMENTAL_TILING_OPTION_NEW_CONFIG);
+  ASSERT_OK_AND_ASSIGN(
+      std::vector<std::optional<absl::Duration>> estimates,
+      backend_.EstimateConfigs(
+          fusion, {&legacy_config, &tiling_config, &mixed_config}));
+  ASSERT_EQ(estimates.size(), 3);
+  EXPECT_THAT(estimates[0], Optional(AllOf(Gt(absl::ZeroDuration()),
+                                           Lt(absl::InfiniteDuration()))));
+  EXPECT_EQ(estimates[0], flag_off_estimates[0]);
+  EXPECT_EQ(estimates[1], estimates[0]);
+  EXPECT_EQ(estimates[2], std::nullopt);
 }
 
 }  // namespace gpu

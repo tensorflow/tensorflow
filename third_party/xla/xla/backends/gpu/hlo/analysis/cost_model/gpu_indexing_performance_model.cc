@@ -55,6 +55,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/gpu_constants.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
 #include "xla/codegen/xtile/tiling_from_block_parameters.h"
+#include "xla/codegen/xtile/xtile_config.pb.h"
 #include "xla/core/mlir_context_pool.h"
 #include "xla/hlo/analysis/indexing/symbolic_map.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
@@ -65,6 +66,7 @@ limitations under the License.
 #include "xla/hlo/analysis/tiling/tiling_space.h"
 #include "xla/hlo/analysis/tiling/tiling_util.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
+#include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_opcode.h"
@@ -1878,10 +1880,20 @@ GpuPerformanceModelWithIndexingAnalysis::EstimateRunTimeForTriton(
     return absl::InvalidArgumentError(
         "Triton fusion is missing a block-level fusion config.");
   }
+  const xtile::BlockLevelFusionConfig& block_config =
+      fusion_analysis.fusion_backend_config().block_level_fusion_config();
+  if (const HloComputation* fusion_body =
+          fusion_analysis.fusion().SingleFusionComputation();
+      fusion_body != nullptr) {
+    ABSL_ASSIGN_OR_RETURN(
+        BlockLevelParameters parsed_params,
+        xtile::ParseAndVerifyBlockLevelParameters(*fusion_body, block_config));
+    return EstimateRunTimeForTiledFusion(fusion_analysis.fusion(),
+                                         parsed_params);
+  }
   return EstimateRunTimeForTiledFusion(
       fusion_analysis.fusion(),
-      BlockLevelParameters::FromBlockLevelFusionConfig(
-          fusion_analysis.fusion_backend_config().block_level_fusion_config()));
+      BlockLevelParameters::FromBlockLevelFusionConfig(block_config));
 }
 
 /*static*/

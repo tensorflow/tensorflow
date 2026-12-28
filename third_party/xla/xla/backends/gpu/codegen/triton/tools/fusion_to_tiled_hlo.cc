@@ -31,7 +31,6 @@ limitations under the License.
 #include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
 #include "llvm/ADT/SmallVector.h"
-#include "llvm/Support/MathExtras.h"
 #include "llvm/Support/raw_ostream.h"
 #include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/core/backend_configs.pb.h"
@@ -73,11 +72,37 @@ absl::StatusOr<llvm::SmallVector<int64_t>> ParseTileSizes(
   return tile_sizes;
 }
 
-absl::Status AssignTileSizesIfAvailable(
+absl::StatusOr<TiledHloComputation> TileInstruction(
     const HloInstruction& instr,
-    std::optional<llvm::SmallVector<int64_t>> explicit_tile_sizes,
-    std::unique_ptr<TilingSpace>& tiling_space) {
-  if (explicit_tile_sizes.has_value()) {
+    const std::optional<llvm::SmallVector<int64_t>>& explicit_tile_sizes,
+    bool symbolic, mlir::MLIRContext& mlir_context) {
+  std::unique_ptr<HloFusionAdaptor> fusion_adaptor =
+      HloFusionAdaptor::ForInstruction(&instr);
+  if (!symbolic && !explicit_tile_sizes.has_value() &&
+      instr.opcode() == HloOpcode::kFusion && instr.has_backend_config()) {
+    if (absl::StatusOr<GpuBackendConfig> gpu_config =
+            instr.backend_config<GpuBackendConfig>();
+        gpu_config.ok() &&
+        gpu_config->fusion_backend_config().has_block_level_fusion_config()) {
+      ABSL_ASSIGN_OR_RETURN(
+          BlockLevelParameters block_level_parameters,
+          xtile::ParseAndVerifyBlockLevelParameters(
+              *instr.fused_instructions_computation(),
+              gpu_config->fusion_backend_config().block_level_fusion_config()));
+      const bool enable_same_shape_mof =
+          instr.GetModule()
+              ->config()
+              .debug_options()
+              .xla_gpu_experimental_enable_same_shape_multi_output_fusion();
+      return xtile::TileFusionFromBlockParameters(
+          *fusion_adaptor, block_level_parameters, enable_same_shape_mof,
+          &mlir_context);
+    }
+  }
+
+  ABSL_ASSIGN_OR_RETURN(std::unique_ptr<TilingSpace> tiling_space,
+                   TilingSpace::Create(*fusion_adaptor, &mlir_context));
+  if (!symbolic && explicit_tile_sizes.has_value()) {
     const int64_t num_tiled_dims = tiling_space->num_parallel_dimensions() +
                                    tiling_space->num_sequential_dimensions();
     if (explicit_tile_sizes->size() != num_tiled_dims) {
@@ -86,64 +111,9 @@ absl::Status AssignTileSizesIfAvailable(
           ") does not match number of tiled dimensions in TilingSpace (",
           num_tiled_dims, ")."));
     }
-    return tiling_space->AssignTileSizes(*explicit_tile_sizes);
+    ABSL_RETURN_IF_ERROR(tiling_space->AssignTileSizes(*explicit_tile_sizes));
   }
-
-  if (instr.opcode() != HloOpcode::kFusion || !instr.has_backend_config()) {
-    return absl::OkStatus();
-  }
-
-  auto gpu_config = instr.backend_config<GpuBackendConfig>();
-  if (!gpu_config.ok() || !gpu_config->has_fusion_backend_config() ||
-      !gpu_config->fusion_backend_config().has_block_level_fusion_config()) {
-    return absl::OkStatus();
-  }
-
-  BlockLevelParameters block_level_parameters =
-      BlockLevelParameters::FromBlockLevelFusionConfig(
-          gpu_config->fusion_backend_config().block_level_fusion_config());
-  const DebugOptions& debug_options =
-      instr.GetModule()->config().debug_options();
-  bool enable_same_shape_mof =
-      debug_options
-          .xla_gpu_experimental_enable_same_shape_multi_output_fusion();
-  if (block_level_parameters.output_tile_sizes.size() > 1 &&
-      !enable_same_shape_mof &&
-      debug_options.xla_gpu_unsupported_enable_triton_multi_output_fusion()) {
-    std::vector<int64_t> flattened;
-    for (const auto& sizes : block_level_parameters.output_tile_sizes) {
-      flattened.insert(flattened.end(), sizes.begin(), sizes.end());
-    }
-    block_level_parameters.output_tile_sizes = {std::move(flattened)};
-  }
-  ABSL_ASSIGN_OR_RETURN(
-      llvm::SmallVector<int64_t> tile_sizes,
-      xtile::GetTilingSpaceConcreteSizes(*tiling_space, block_level_parameters,
-                                         enable_same_shape_mof));
-  for (int64_t& size : tile_sizes) {
-    size = size == 0 ? 1 : llvm::PowerOf2Ceil(size);
-  }
-  return tiling_space->AssignTileSizes(tile_sizes);
-}
-
-absl::StatusOr<TiledHloComputation> TileInstruction(
-    const HloInstruction& instr,
-    std::optional<llvm::SmallVector<int64_t>> explicit_tile_sizes,
-    bool symbolic, mlir::MLIRContext& mlir_context) {
-  std::unique_ptr<HloFusionAdaptor> fusion_adaptor =
-      HloFusionAdaptor::ForInstruction(&instr);
-  ABSL_ASSIGN_OR_RETURN(std::unique_ptr<TilingSpace> tiling_space,
-                   TilingSpace::Create(*fusion_adaptor, &mlir_context));
-  if (!symbolic) {
-    ABSL_RETURN_IF_ERROR(AssignTileSizesIfAvailable(
-        instr, std::move(explicit_tile_sizes), tiling_space));
-  }
-  ABSL_ASSIGN_OR_RETURN(
-      TiledHloComputation tiled_computation,
-      TiledHloComputation::Tile(*fusion_adaptor, std::move(tiling_space)));
-  tiled_computation.Simplify();
-  tiled_computation.SortInstructionsPostOrder();
-  return tiled_computation;
+  return TiledHloComputation::Tile(*fusion_adaptor, std::move(tiling_space));
 }
 
 const HloInstruction* GetOrCreateEntryTarget(HloComputation* entry) {
@@ -214,6 +184,8 @@ absl::Status RealMain(absl::string_view input_file,
     ABSL_ASSIGN_OR_RETURN(
         TiledHloComputation tiled_computation,
         TileInstruction(*target, explicit_tile_sizes, symbolic, mlir_context));
+    tiled_computation.Simplify();
+    tiled_computation.SortInstructionsPostOrder();
     llvm::outs() << tiled_computation.ToString();
   }
   return absl::OkStatus();

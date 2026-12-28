@@ -1,0 +1,37 @@
+// RUN: fusion_to_tiled_hlo --xla_experimental_tiling_options=new_config %s | FileCheck %s
+// RUN: fusion_to_tiled_hlo --xla_experimental_tiling_options= %s 2>&1 | FileCheck %s --check-prefix=CHECK-DISABLED
+// RUN: sed 's/"tiling":/"output_tiles":[{"sizes":["16","32"]}],"tiling":/' %s > %t.mixed.hlo && fusion_to_tiled_hlo --xla_experimental_tiling_options=new_config %t.mixed.hlo 2>&1 | FileCheck %s --check-prefix=CHECK-MIXED
+// RUN: sed 's/"tiling":{"anchors":\[{"instruction":"root","output":\["16","32"\]}\]}/"output_tiles":[{"sizes":["16","32"]}]/' %s > %t.legacy.hlo && fusion_to_tiled_hlo --xla_experimental_tiling_options= %t.legacy.hlo | FileCheck %s
+
+// CHECK:      Dimensions:
+// CHECK-NEXT: 0 type: parallel size: 64 tile size: 16 dim ID:0
+// CHECK-NEXT: 1 type: parallel size: 128 tile size: 32 dim ID:1
+// CHECK:      Root tiles:
+// CHECK-NEXT: 0 root tile: offsets [tid_0 * 16, tid_1 * 32] sizes [16, 32] strides [1, 1] upper bounds [64, 128]
+// CHECK:      Tiled HLO:
+// CHECK-NEXT: p0.1.tile_0 = parameter(0) offsets [tid_0 * 16, tid_1 * 32] sizes [16, 32] strides [1, 1] upper bounds [64, 128]
+// CHECK-NEXT: p1.1.tile_0 = parameter(1) offsets [tid_0 * 16, tid_1 * 32] sizes [16, 32] strides [1, 1] upper bounds [64, 128]
+// CHECK-NEXT: add.tile_0 = add(p0.1.tile_0, p1.1.tile_0) offsets [tid_0 * 16, tid_1 * 32] sizes [16, 32] strides [1, 1] upper bounds [64, 128]
+
+// CHECK-DISABLED: TilingConfig requires --xla_experimental_tiling_options=new_config.
+// CHECK-MIXED: Cannot combine tiling with output_tiles, sequential_tile_sizes, num_tiles_per_pid, or group_size
+
+fusion {
+  p0 = f32[64,128] parameter(0)
+  p1 = f32[64,128] parameter(1)
+  ROOT add = f32[64,128] add(p0, p1)
+}
+
+ENTRY main {
+  p0 = f32[64,128] parameter(0)
+  p1 = f32[64,128] parameter(1)
+  ROOT fusion = f32[64,128] fusion(p0, p1), kind=kCustom, calls=fusion,
+    backend_config={
+      "fusion_backend_config":{
+        "kind":"__triton",
+        "block_level_fusion_config":{
+          "tiling":{"anchors":[{"instruction":"root","output":["16","32"]}]},
+          "num_warps":"4",
+          "num_ctas":"1",
+          "num_stages":"1"}}}
+}

@@ -69,6 +69,7 @@ limitations under the License.
 #include "xla/tsl/platform/threadpool.h"
 #include "xla/tsl/testing/temporary_directory.h"
 #include "xla/util.h"
+#include "xla/xla.pb.h"
 #include "tsl/platform/path.h"
 
 namespace xla {
@@ -4808,6 +4809,75 @@ ENTRY main {
       UnorderedElementsAre(
           output_tiles_are(ElementsAre(ElementsAre(2), ElementsAre(1))),
           output_tiles_are(ElementsAre(ElementsAre(2), ElementsAre(2)))));
+}
+
+TEST_F(GpuIndexingPerformanceModelTest, EstimateRunTimeForTritonWithTiling) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+HloModule m
+comp_legacy {
+  p0 = f32[128,256] parameter(0)
+  ROOT neg = f32[128,256] negate(p0)
+}
+comp_tiling {
+  p0 = f32[128,256] parameter(0)
+  ROOT neg = f32[128,256] negate(p0)
+}
+ENTRY e {
+  p0 = f32[128,256] parameter(0)
+  legacy = f32[128,256] fusion(p0), kind=kCustom, calls=comp_legacy,
+    backend_config={"fusion_backend_config":{"kind":"__triton","block_level_fusion_config":{
+      "output_tiles":[{"sizes":["16","64"]}],"num_warps":"4","num_ctas":"1","num_stages":"1"}}}
+  tiling = f32[128,256] fusion(p0), kind=kCustom, calls=comp_tiling,
+    backend_config={"fusion_backend_config":{"kind":"__triton","block_level_fusion_config":{
+      "tiling":{"anchors":[{"instruction":"root","output":["16","64"]}]},"num_warps":"4","num_ctas":"1","num_stages":"1"}}}
+  ROOT out = (f32[128,256], f32[128,256]) tuple(legacy, tiling)
+})hlo"));
+  const HloInstruction* out = module->entry_computation()->root_instruction();
+  EXPECT_THAT(
+      indexing_cost_model_.EstimateRunTimeForTriton(out->operand(1), nullptr),
+      absl_testing::StatusIs(
+          absl::StatusCode::kInvalidArgument,
+          HasSubstr("xla_experimental_tiling_options=new_config")));
+
+  module->mutable_config()
+      .mutable_debug_options()
+      .add_xla_experimental_tiling_options(
+          DebugOptions::EXPERIMENTAL_TILING_OPTION_NEW_CONFIG);
+
+  ASSERT_OK_AND_ASSIGN(
+      EstimateRunTimeData legacy_runtime,
+      indexing_cost_model_.EstimateRunTimeForTriton(out->operand(0), nullptr));
+  ASSERT_OK_AND_ASSIGN(
+      EstimateRunTimeData tiling_runtime,
+      indexing_cost_model_.EstimateRunTimeForTriton(out->operand(1), nullptr));
+  EXPECT_EQ(tiling_runtime.exec_time, legacy_runtime.exec_time);
+  EXPECT_GT(tiling_runtime.exec_time, absl::ZeroDuration());
+}
+
+TEST_F(GpuIndexingPerformanceModelTest,
+       EstimateRunTimeForTritonRejectsMixedConfig) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+HloModule m
+comp_mixed {
+  p0 = f32[128,256] parameter(0)
+  ROOT neg = f32[128,256] negate(p0)
+}
+ENTRY e {
+  p0 = f32[128,256] parameter(0)
+  ROOT mixed = f32[128,256] fusion(p0), kind=kCustom, calls=comp_mixed,
+    backend_config={"fusion_backend_config":{"kind":"__triton","block_level_fusion_config":{
+      "output_tiles":[{"sizes":["16","64"]}],"tiling":{"anchors":[{"instruction":"root","output":["16","64"]}]},"num_warps":"4","num_ctas":"1","num_stages":"1"}}}
+})hlo"));
+  module->mutable_config()
+      .mutable_debug_options()
+      .add_xla_experimental_tiling_options(
+          DebugOptions::EXPERIMENTAL_TILING_OPTION_NEW_CONFIG);
+  const HloInstruction* mixed = module->entry_computation()->root_instruction();
+  EXPECT_THAT(indexing_cost_model_.EstimateRunTimeForTriton(mixed, nullptr),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                                     HasSubstr("Cannot combine tiling")));
 }
 
 }  // namespace
