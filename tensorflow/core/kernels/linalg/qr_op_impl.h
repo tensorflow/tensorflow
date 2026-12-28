@@ -23,6 +23,7 @@ limitations under the License.
 // improve compilation times.
 #include <algorithm>
 #include <limits>
+#include <memory>
 #include <numeric>
 
 #if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
@@ -173,7 +174,7 @@ class QrOpGpu : public AsyncOpKernel {
     }
 
     // TODO(rmlarsen): Convert to std::make_unique when available.
-    std::unique_ptr<GpuSolver> solver(new GpuSolver(context));
+    std::unique_ptr<GpuSolver> solver = std::make_unique<GpuSolver>(context);
 
     // Allocate temporaries.
     Tensor input_transposed;

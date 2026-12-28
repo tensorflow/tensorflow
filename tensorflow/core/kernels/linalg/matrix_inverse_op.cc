@@ -19,6 +19,8 @@ limitations under the License.
 #define EIGEN_USE_GPU
 #endif
 
+#include <memory>
+
 #include "Eigen/Core"  // from @eigen_archive
 #include "Eigen/LU"  // from @eigen_archive
 #include "tensorflow/core/framework/kernel_def_builder.h"
@@ -169,7 +171,7 @@ class MatrixInverseOpGpu : public AsyncOpKernel {
                          done);
 
     // TODO(rmlarsen): Convert to std::make_unique when available.
-    std::unique_ptr<GpuSolver> solver(new GpuSolver(context));
+    std::unique_ptr<GpuSolver> solver = std::make_unique<GpuSolver>(context);
 
     // Make a copy of the (possible adjointed) input that we will use for the
     // factorization step.
