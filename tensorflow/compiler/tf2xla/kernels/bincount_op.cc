@@ -27,9 +27,12 @@ limitations under the License.
 #include "xla/hlo/builder/lib/arithmetic.h"
 #include "xla/hlo/builder/lib/comparators.h"
 #include "xla/hlo/builder/lib/constants.h"
+#include "xla/hlo/builder/xla_builder.h"
 #include "xla/hlo/builder/xla_computation.h"
+#include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/xla_data.pb.h"
+#include "tensorflow/core/framework/op_requires.h"
 
 namespace tensorflow {
 namespace {
@@ -73,6 +76,35 @@ class DenseBincountOp : public XlaOpKernel {
     OP_REQUIRES(ctx, rank <= 2,
                 absl::InvalidArgumentError(absl::StrCat(
                     "Shape must be at most rank 2 but is rank ", rank)));
+
+    xla::XlaOp weights = ctx->Input(2);
+    OP_REQUIRES_VALUE(xla::Shape weights_shape, ctx,
+                      ctx->builder()->GetShape(weights));
+    OP_REQUIRES(ctx,
+                xla::ShapeUtil::CompatibleIgnoringElementType(weights_shape,
+                                                              input_shape) ||
+                    (!weights_shape.dimensions().empty() &&
+                     weights_shape.dimensions(0) == 0),
+                absl::InvalidArgumentError(absl::StrCat(
+                    "`weights` must be the same shape as `arr` or a length-0 "
+                    "`Tensor`, in which case it acts as all weights equal to "
+                    "1. Received ",
+                    weights_shape.ToString())));
+
+    // A scalar input is treated as a vector with a single element, matching
+    // the TF kernel which flattens the input. Scalar weights (only valid for a
+    // scalar input) are reshaped the same way.
+    if (rank == 0) {
+      input = xla::Reshape(input, {1});
+      input_shape = xla::ShapeUtil::MakeShape(input_xla_type, {1});
+      rank = 1;
+      if (weights_shape.dimensions().empty()) {
+        weights = xla::Reshape(weights, {1});
+        weights_shape =
+            xla::ShapeUtil::MakeShape(weights_shape.element_type(), {1});
+      }
+    }
+
     // When the input is a compile-time constant, validate that all values are
     // non-negative at compile time (matching the eager kernel's behavior).
     // When the input is a runtime tensor, we cannot raise a runtime error from
@@ -95,24 +127,6 @@ class DenseBincountOp : public XlaOpKernel {
       auto input_zero = xla::Zero(ctx->builder(), input_xla_type);
       nonneg_mask = xla::Ge(input, input_zero);
     }
-    xla::XlaOp weights = ctx->Input(2);
-    absl::StatusOr<xla::Shape> weights_shape_or =
-        ctx->builder()->GetShape(weights);
-
-    OP_REQUIRES_OK(ctx, weights_shape_or.status());
-
-    auto weights_shape = weights_shape_or.value();
-    OP_REQUIRES(ctx,
-                xla::ShapeUtil::CompatibleIgnoringElementType(weights_shape,
-                                                              input_shape) ||
-                    (weights_shape.dimensions().size() > 0 &&
-                     weights_shape.dimensions(0) == 0),
-                absl::InvalidArgumentError(absl::StrCat(
-                    "`weights` must be the same shape as `arr` or a length-0 "
-                    "`Tensor`, in which case it acts as all weights equal to "
-                    "1. Received ",
-                    weights_shape.ToString())));
-
     auto size = input_shape.dimensions(0);
 
     if (!size) {
