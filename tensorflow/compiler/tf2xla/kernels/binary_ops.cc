@@ -237,12 +237,18 @@ static xla::XlaOp UnaryGradImpl(xla::XlaBuilder* b, DataType dtype,
   auto zeros = xla::ZerosLike(grad);
   return xla::Select(dy_equals_0, zeros, grad);
 }
-XLA_MAKE_BINARY(ReciprocalGrad,
-                UnaryGradImpl(b, input_type(0), lhs, rhs, broadcast_helper,
-                              xla::Neg(xla::Mul(rhs, xla::Mul(lhs, lhs)))));
+
+// For complex types, the formulas use the conjugate of `y`, like the TF
+// kernels.
+XLA_MAKE_BINARY(
+    ReciprocalGrad,
+    UnaryGradImpl(b, input_type(0), lhs, rhs, broadcast_helper,
+                  xla::Neg(xla::Mul(rhs, xla::MaybeConjugate(xla::Mul(lhs, lhs),
+                                                             true)))));
 XLA_MAKE_BINARY(RsqrtGrad,
                 UnaryGradImpl(b, input_type(0), lhs, rhs, broadcast_helper,
-                              xla::Mul((lhs * lhs) * lhs,
+                              xla::Mul(xla::MaybeConjugate((lhs * lhs) * lhs,
+                                                           true),
                                        xla::Div(rhs, XlaHelpers::IntegerLiteral(
                                                          b, input_type(0), -2)),
                                        extend_dimensions)));
@@ -251,7 +257,7 @@ XLA_MAKE_BINARY(
     UnaryGradImpl(
         b, input_type(0), lhs, rhs, broadcast_helper,
         xla::Div(xla::Mul(rhs, XlaHelpers::FloatLiteral(b, input_type(0), 0.5)),
-                 lhs, extend_dimensions)));
+                 xla::MaybeConjugate(lhs, true), extend_dimensions)));
 
 // Implementation of TruncateDiv.
 //

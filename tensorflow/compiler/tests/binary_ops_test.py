@@ -679,16 +679,22 @@ class BinaryOpsTest(xla_test.XLATestCase):
       lhs = np.array([4 + 2j, -3 - 1j, 2j, 1], dtype=dtype)
       rhs = np.array([5, -6j, 7 - 3j, -8j], dtype=dtype)
       self._testBinary(
-          gen_math_ops.reciprocal_grad, lhs, rhs, expected=-rhs * lhs * lhs)
+          gen_math_ops.reciprocal_grad,
+          lhs,
+          rhs,
+          expected=-rhs * np.conj(lhs)**2)
 
       self._testBinary(
           gen_math_ops.sigmoid_grad, lhs, rhs, expected=rhs * lhs * (1 - lhs))
 
       self._testBinary(
-          gen_math_ops.rsqrt_grad, lhs, rhs, expected=lhs**3 * rhs / -2)
+          gen_math_ops.rsqrt_grad,
+          lhs,
+          rhs,
+          expected=np.conj(lhs)**3 * rhs / -2)
 
       self._testBinary(
-          gen_math_ops.sqrt_grad, lhs, rhs, expected=rhs / (2 * lhs))
+          gen_math_ops.sqrt_grad, lhs, rhs, expected=rhs / (2 * np.conj(lhs)))
 
       self._testBinary(
           gen_math_ops.tanh_grad, lhs, rhs, expected=rhs * (1 - lhs * lhs))
