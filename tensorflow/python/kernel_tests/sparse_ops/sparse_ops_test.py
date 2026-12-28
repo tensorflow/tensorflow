@@ -770,6 +770,27 @@ class SparseFillEmptyRowsTest(test_util.TensorFlowTestCase):
                                   r"indices\(2, 0\) is invalid"):
         self.evaluate(sparse_ops.sparse_fill_empty_rows(sp_input, -1))
 
+  def testInvalidNumberOfRows(self):
+
+    @def_function.function
+    def fill_empty_rows(dense_shape):
+      sp_input = sparse_tensor.SparseTensor([[0, 0]], [1.0], dense_shape)
+      # Leaves empty_row_indicator unused, so the kernel doesn't allocate it.
+      sp_output, _ = sparse_ops.sparse_fill_empty_rows(sp_input, 0.0)
+      return sp_output.values
+
+    with test_util.use_gpu():
+      with self.assertRaisesRegex(
+          errors.InvalidArgumentError,
+          "Expected shape dimensions to be non-negative, got -1"):
+        self.evaluate(
+            fill_empty_rows(constant_op.constant([-1, 2], dtypes.int64)))
+
+    with test_util.force_cpu():
+      with self.assertRaises(errors.ResourceExhaustedError):
+        self.evaluate(
+            fill_empty_rows(constant_op.constant([2**62, 2], dtypes.int64)))
+
 
 class SparseAddTest(test_util.TensorFlowTestCase):
 

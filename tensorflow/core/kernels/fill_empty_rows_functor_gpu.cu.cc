@@ -183,6 +183,11 @@ struct FillEmptyRows<GPUDevice, T, Tindex, RaggedOperands> {
     se::Stream* stream = context->op_device_context()->stream();
     if (!stream) return absl::InternalError("No GPU stream available.");
 
+    if (dense_rows < 0) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Expected shape dimensions to be non-negative, got ", dense_rows));
+    }
+
     if (dense_rows == 0) {
       Tindex* output_indices;
       T* output_values;

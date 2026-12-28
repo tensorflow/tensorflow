@@ -58,15 +58,15 @@ struct FillEmptyRows<CPUDevice, T, Tindex, RaggedOperands> {
 
     const Tindex N = indices_t.shape().dim_size(0);
     const Tindex dense_rows = dense_shape(0);
+    TensorShape dense_rows_shape;
+    TF_RETURN_IF_ERROR(
+        TensorShape::BuildTensorShape({dense_rows}, &dense_rows_shape));
 
     bool* empty_row_indicator = nullptr;
     if (context->output_required(kEmptyRowIndicatorOutput)) {
       Tensor* empty_row_indicator_t = nullptr;
-      TensorShape output_shape;
-      TF_RETURN_IF_ERROR(
-          TensorShape::BuildTensorShape({dense_rows}, &output_shape));
       TF_RETURN_IF_ERROR(context->allocate_output(
-          kEmptyRowIndicatorOutput, output_shape, &empty_row_indicator_t));
+          kEmptyRowIndicatorOutput, dense_rows_shape, &empty_row_indicator_t));
       empty_row_indicator = empty_row_indicator_t->vec<bool>().data();
     }
     Tindex* reverse_index_map = nullptr;
@@ -113,7 +113,11 @@ struct FillEmptyRows<CPUDevice, T, Tindex, RaggedOperands> {
 
     bool rows_are_ordered = true;
     Tindex last_indices_row = 0;
-    std::vector<Tindex> csr_offset(dense_rows, 0);
+    Tensor csr_offset_t;
+    TF_RETURN_IF_ERROR(context->allocate_temp(DataTypeToEnum<Tindex>::value,
+                                              dense_rows_shape, &csr_offset_t));
+    Tindex* csr_offset = csr_offset_t.vec<Tindex>().data();
+    std::fill_n(csr_offset, dense_rows, Tindex{0});
     for (int i = 0; i < N; ++i) {
       const Tindex row = vec_or_matrix(indices, i, 0);
       if (row < 0 || row >= dense_rows) {
@@ -173,7 +177,11 @@ struct FillEmptyRows<CPUDevice, T, Tindex, RaggedOperands> {
           kOutputValuesOutput, TensorShape({N_full}), &output_values_t));
       auto output_values = output_values_t->vec<T>();
 
-      std::vector<Tindex> filled_count(dense_rows, 0);
+      Tensor filled_count_t;
+      TF_RETURN_IF_ERROR(context->allocate_temp(
+          DataTypeToEnum<Tindex>::value, dense_rows_shape, &filled_count_t));
+      Tindex* filled_count = filled_count_t.vec<Tindex>().data();
+      std::fill_n(filled_count, dense_rows, Tindex{0});
 
       // Fill in values for rows that are not missing
       for (Tindex i = 0; i < N; ++i) {

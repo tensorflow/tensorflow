@@ -19,6 +19,7 @@ import numpy as np
 from tensorflow.python.eager import def_function
 from tensorflow.python.framework import constant_op
 from tensorflow.python.framework import dtypes
+from tensorflow.python.framework import errors
 from tensorflow.python.framework import test_util
 from tensorflow.python.ops import gradient_checker
 from tensorflow.python.ops.ragged import ragged_array_ops
@@ -141,6 +142,26 @@ class RaggedFillEmptyRowsTest(test_util.TensorFlowTestCase):
       self.assertAllEqual(ragged_output.row_lengths(), [4, 4])
       self.assertAllEqual(ragged_output.values, values)
       self.assertAllEqual(empty_row_indicator, np.zeros(2).astype(np.bool_))
+
+  def testNegativeNumberOfRows(self):
+    @def_function.function
+    def fill_empty_rows(nrows):
+      ragged_input = ragged_tensor.RaggedTensor.from_value_rowids(
+          values=[1.0],
+          value_rowids=constant_op.constant([0], dtypes.int64),
+          nrows=nrows,
+          validate=False,
+      )
+      # Leaves empty_row_indicator unused, so the kernel doesn't allocate it.
+      ragged_output, _ = ragged_array_ops.fill_empty_rows(ragged_input, 0.0)
+      return ragged_output.values
+
+    with test_util.use_gpu():
+      with self.assertRaisesRegex(
+          errors.InvalidArgumentError,
+          "Expected shape dimensions to be non-negative, got -1",
+      ):
+        self.evaluate(fill_empty_rows(constant_op.constant(-1, dtypes.int64)))
 
 
 if __name__ == "__main__":
