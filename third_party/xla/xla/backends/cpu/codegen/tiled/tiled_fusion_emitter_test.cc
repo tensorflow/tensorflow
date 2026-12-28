@@ -838,7 +838,7 @@ TEST_F(TiledFusionEmitterTest, TilingConfigMatchesLegacyMlirAndLlvmIr) {
       p0 = f32[32,64] parameter(0)
       p1 = f32[64,32] parameter(1)
       ROOT dot = f32[32,32] dot(p0, p1),
-        lhs_contracting_dims={1}, rhs_contracting_dims={0}
+        lhs_contracting_dims={1}, rhs_contracting_dims={0}$0
     }
 
     ENTRY main {
@@ -848,27 +848,93 @@ TEST_F(TiledFusionEmitterTest, TilingConfigMatchesLegacyMlirAndLlvmIr) {
         backend_config={
           "fusion_backend_config":{
             "block_level_fusion_config":{
-              $0,
+              $1,
               "num_ctas":"1"}}}
     }
   )hlo";
 
   const std::string legacy_hlo = absl::Substitute(
-      kHloTemplate,
-      R"("output_tiles":[{"sizes":["8","8"]}],"sequential_tile_sizes":["8"])");
+      kHloTemplate, "",
+      R"("output_tiles":[{"sizes":["4","8"]}],"sequential_tile_sizes":["16"])");
+  const std::string legacy_dot_backend_config_hlo =
+      absl::Substitute(kHloTemplate, R"(, backend_config={"sizes":["16"]})",
+                       R"("output_tiles":[{"sizes":["4","8"]}])");
   const std::string tiling_config_hlo = absl::Substitute(
-      kHloTemplate,
+      kHloTemplate, "",
       R"("tiling":{"anchors":[)"
-      R"({"instruction":"root","output":["8","8"],"extra":["8"]}]})");
+      R"({"instruction":"root","output":["4","8"],"extra":["16"]}]})");
 
   ASSERT_OK_AND_ASSIGN(
       EmittedIr legacy,
       emit_and_compile(legacy_hlo, /*enable_new_config=*/false));
   ASSERT_OK_AND_ASSIGN(
+      EmittedIr legacy_new_config,
+      emit_and_compile(legacy_hlo, /*enable_new_config=*/true));
+  ASSERT_OK_AND_ASSIGN(EmittedIr legacy_dot,
+                       emit_and_compile(legacy_dot_backend_config_hlo,
+                                        /*enable_new_config=*/false));
+  ASSERT_OK_AND_ASSIGN(EmittedIr legacy_dot_new_config,
+                       emit_and_compile(legacy_dot_backend_config_hlo,
+                                        /*enable_new_config=*/true));
+  ASSERT_OK_AND_ASSIGN(
       EmittedIr tiling,
       emit_and_compile(tiling_config_hlo, /*enable_new_config=*/true));
+  EXPECT_THAT(legacy.mlir, HasSubstr("tensor<4x16xf32>"));
+  EXPECT_THAT(legacy.mlir, HasSubstr("tensor<16x8xf32>"));
+  EXPECT_EQ(legacy_new_config.mlir, legacy.mlir);
+  EXPECT_EQ(legacy_new_config.llvm, legacy.llvm);
+  EXPECT_EQ(legacy_dot.mlir, legacy.mlir);
+  EXPECT_EQ(legacy_dot.llvm, legacy.llvm);
+  EXPECT_EQ(legacy_dot_new_config.mlir, legacy.mlir);
+  EXPECT_EQ(legacy_dot_new_config.llvm, legacy.llvm);
   EXPECT_EQ(tiling.mlir, legacy.mlir);
   EXPECT_EQ(tiling.llvm, legacy.llvm);
+
+  constexpr absl::string_view kNonRootDotHloTemplate = R"hlo(
+    dot_comp {
+      p0 = f32[32,64] parameter(0)
+      p1 = f32[64,32] parameter(1)
+      dot = f32[32,32] dot(p0, p1),
+        lhs_contracting_dims={1}, rhs_contracting_dims={0}$0
+      ROOT neg = f32[32,32] negate(dot)
+    }
+
+    ENTRY main {
+      p0 = f32[32,64] parameter(0)
+      p1 = f32[64,32] parameter(1)
+      ROOT wrapped_dot = f32[32,32] fusion(p0, p1), kind=kLoop, calls=dot_comp,
+        backend_config={
+          "fusion_backend_config":{
+            "block_level_fusion_config":{
+              $1,
+              "num_ctas":"1"}}}
+    }
+  )hlo";
+
+  const std::string non_root_legacy_dot_hlo = absl::Substitute(
+      kNonRootDotHloTemplate, R"(, backend_config={"sizes":["16"]})",
+      R"("output_tiles":[{"sizes":["4","8"]}])");
+  const std::string non_root_tiling_config_hlo =
+      absl::Substitute(kNonRootDotHloTemplate, "",
+                       R"("tiling":{"anchors":[)"
+                       R"({"instruction":"root","output":["4","8"]},)"
+                       R"({"instruction":"dot","extra":["16"]}]})");
+
+  ASSERT_OK_AND_ASSIGN(EmittedIr non_root_legacy_dot,
+                       emit_and_compile(non_root_legacy_dot_hlo,
+                                        /*enable_new_config=*/false));
+  ASSERT_OK_AND_ASSIGN(EmittedIr non_root_legacy_dot_new_config,
+                       emit_and_compile(non_root_legacy_dot_hlo,
+                                        /*enable_new_config=*/true));
+  ASSERT_OK_AND_ASSIGN(
+      EmittedIr non_root_tiling,
+      emit_and_compile(non_root_tiling_config_hlo, /*enable_new_config=*/true));
+  EXPECT_THAT(non_root_legacy_dot.mlir, HasSubstr("tensor<4x16xf32>"));
+  EXPECT_THAT(non_root_legacy_dot.mlir, HasSubstr("tensor<16x8xf32>"));
+  EXPECT_EQ(non_root_legacy_dot_new_config.mlir, non_root_legacy_dot.mlir);
+  EXPECT_EQ(non_root_legacy_dot_new_config.llvm, non_root_legacy_dot.llvm);
+  EXPECT_EQ(non_root_tiling.mlir, non_root_legacy_dot.mlir);
+  EXPECT_EQ(non_root_tiling.llvm, non_root_legacy_dot.llvm);
 }
 
 TEST_F(TiledFusionEmitterTest,
@@ -925,32 +991,36 @@ TEST_F(
                HasSubstr("xla_experimental_tiling_options=new_config")));
 }
 
+constexpr absl::string_view kSameShapeMultiOutputHloTemplate = R"hlo(
+  fusion_comp {
+    p0 = f32[64] parameter(0)
+    p1 = f32[64] parameter(1)
+    add = f32[64] add(p0, p1)
+    mul = f32[64] multiply(p0, p1)
+    ROOT t = (f32[64], f32[64]) tuple(add, mul)
+  }
+
+  ENTRY main {
+    p0 = f32[64] parameter(0)
+    p1 = f32[64] parameter(1)
+    ROOT fusion = (f32[64], f32[64]) fusion(p0, p1), kind=kLoop,
+      calls=fusion_comp,
+      backend_config={
+        "fusion_backend_config":{
+          "block_level_fusion_config":{
+            $0,
+            "num_ctas":"1"}}}
+  }
+)hlo";
+
 TEST_F(TiledFusionEmitterTest,
        EmitFusionKernelReturnsTilingErrorForTilingConfigWithoutFallback) {
-  constexpr absl::string_view kMultiOutputHlo = R"hlo(
-    fusion_comp {
-      p0 = f32[64] parameter(0)
-      p1 = f32[64] parameter(1)
-      add = f32[64] add(p0, p1)
-      mul = f32[64] multiply(p0, p1)
-      ROOT t = (f32[64], f32[64]) tuple(add, mul)
-    }
-
-    ENTRY main {
-      p0 = f32[64] parameter(0)
-      p1 = f32[64] parameter(1)
-      ROOT fusion = (f32[64], f32[64]) fusion(p0, p1), kind=kLoop,
-        calls=fusion_comp,
-        backend_config={
-          "fusion_backend_config":{
-            "block_level_fusion_config":{
-              "tiling":{"anchors":[{"instruction":"root@0","output":["8"]}]},
-              "num_ctas":"1"}}}
-    }
-  )hlo";
+  const std::string hlo = absl::Substitute(
+      kSameShapeMultiOutputHloTemplate,
+      R"("tiling":{"anchors":[{"instruction":"root@0","output":["8"]}]})");
   EXPECT_THAT(
       EmitFusionKernelStatus(
-          kMultiOutputHlo,
+          hlo,
           [](DebugOptions& debug_options) {
             debug_options.add_xla_experimental_tiling_options(
                 DebugOptions::EXPERIMENTAL_TILING_OPTION_NEW_CONFIG);
@@ -960,6 +1030,55 @@ TEST_F(TiledFusionEmitterTest,
           }),
       StatusIs(absl::StatusCode::kUnimplemented, HasSubstr("multiple roots")));
 }
+
+struct LegacyMultiOutputFallbackCase {
+  absl::string_view name;
+  bool enable_same_shape_mof;
+  absl::string_view tiling_config;
+};
+
+class LegacyMultiOutputFallbackTest
+    : public TiledFusionEmitterTest,
+      public WithParamInterface<LegacyMultiOutputFallbackCase> {};
+
+TEST_P(LegacyMultiOutputFallbackTest, FallsBackToLoopUnderNewConfig) {
+  const LegacyMultiOutputFallbackCase& test_case = GetParam();
+  std::unique_ptr<mlir::MLIRContext> mlir_context =
+      FusionCompiler::CreateContext();
+  ASSERT_OK_AND_ASSIGN(
+      MlirKernelSource mlir_source,
+      EmitFusionKernelSource(
+          *mlir_context,
+          absl::Substitute(kSameShapeMultiOutputHloTemplate,
+                           test_case.tiling_config),
+          [&test_case](DebugOptions& debug_options) {
+            debug_options.add_xla_experimental_tiling_options(
+                DebugOptions::EXPERIMENTAL_TILING_OPTION_NEW_CONFIG);
+            debug_options
+                .set_xla_gpu_experimental_enable_same_shape_multi_output_fusion(
+                    test_case.enable_same_shape_mof);
+          }));
+  const std::string mlir = mlir_source.ToString();
+  EXPECT_THAT(mlir, HasSubstr("xla.loop"));
+  EXPECT_THAT(mlir, Not(HasSubstr("xtile.entry_func")));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    FallbackCases, LegacyMultiOutputFallbackTest,
+    Values(
+        LegacyMultiOutputFallbackCase{
+            "SameShapeMofDisabled",
+            /*enable_same_shape_mof=*/false,
+            R"("output_tiles":[{"sizes":["8"]},{"sizes":["8"]}])",
+        },
+        LegacyMultiOutputFallbackCase{
+            "MismatchedTileSizes",
+            /*enable_same_shape_mof=*/true,
+            R"("output_tiles":[{"sizes":["8"]},{"sizes":["16"]}])",
+        }),
+    [](const ::testing::TestParamInfo<LegacyMultiOutputFallbackCase>& info) {
+      return std::string(info.param.name);
+    });
 
 }  // namespace
 }  // namespace cpu
