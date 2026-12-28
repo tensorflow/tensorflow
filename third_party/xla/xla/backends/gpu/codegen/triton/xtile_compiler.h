@@ -101,6 +101,15 @@ inline std::string GetModuleIrString(mlir::ModuleOp triton_module,
   return triton_ir;
 }
 
+// Creates the shared XTile module for the given fusion before lowering to
+// Triton. If non-null, `num_pids` receives the number of program IDs in the
+// schedule. Exposed for testing and experimental tools only.
+absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> CreateXTileModule(
+    absl::string_view fn_name, const HloFusionInstruction& fusion,
+    const se::DeviceDescription& device_info,
+    const xla::xtile::BlockLevelParameters& block_level_parameters,
+    mlir::MLIRContext& mlir_context, int64_t* absl_nullable num_pids = nullptr);
+
 // This function lowers the shared dialect module to Triton. It is exposed for
 // testing with the same motivation as EmitXTileModule.
 //

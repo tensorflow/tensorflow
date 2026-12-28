@@ -764,13 +764,14 @@ def MaskOp : XTile_Op<"mask",
 }
 
 def YieldOp : XTile_Op<"yield", [Pure, ReturnLike, Terminator,
-                                   ParentOneOf<["BatchOp", "ScanOp",
-                                                "ScatterOp"]>]> {
+                                   ParentOneOf<["BatchOp", "ConcatenateOp",
+                                                "ScanOp", "ScatterOp"]>]> {
   let summary = "Yield values from an xtile region";
   let description = [{
     This operation yields values from an xtile region, such as the body of
-    an xtile.batch, xtile.scan, or xtile.scatter operation. It can yield values
-    of any type, including scalars and tensors.
+    an xtile.batch, xtile.scan, or xtile.scatter operation, or a branch of an
+    xtile.concatenate operation. It can yield values of any type, including
+    scalars and tensors.
   }];
 
   let arguments = (ins Variadic<AnyType>:$results);
@@ -818,6 +819,59 @@ def BatchOp : XTile_Op<"batch", [RecursiveMemoryEffects, SingleBlock]> {
     `(` $inputs `)` `size` `=` $size attr-dict
     `:` functional-type($inputs, $results)
     $body
+  }];
+
+  let hasVerifier = 1;
+}
+
+def ConcatenateOp : XTile_Op<"concatenate", [RecursiveMemoryEffects]> {
+  let summary = "Computes a tile of a concatenation of tensors.";
+  let description = [{
+    Computes one tile of the concatenation of `N` tensors along a single
+    dimension. Operand `i` of the concatenation has size `operand_sizes[i]`
+    along that dimension and so covers the index range
+    `[start_i, start_i + operand_sizes[i])`, where `start_i` is the sum of
+    `operand_sizes[0..i)`. Branch `i` computes the tile as if the whole
+    concatenation were operand `i`.
+
+    `offset` is the position of the tile along the concatenate dimension. A
+    tile must not cross an operand boundary, so `offset` alone selects the
+    branch: the result is the value yielded by the branch whose operand range
+    contains `offset`. The first branch is also selected when `offset` is
+    negative. The result is zero when `offset` is past the end of the last
+    operand.
+
+    Each branch must end with `xtile.yield` returning a single value of the
+    result type. Only the selected branch is evaluated.
+
+    Example:
+    ```mlir
+    %tile = xtile.concatenate %offset operand_sizes = [24, 40]
+        : tensor<8xf32> {
+      %lhs = xtile.extract %arg0[%offset] [8] [1]
+          : memref<24xf32> -> tensor<8xf32>
+      xtile.yield %lhs : tensor<8xf32>
+    }, {
+      %rhs = xtile.extract %arg1[%rhs_offset] [8] [1]
+          : memref<40xf32> -> tensor<8xf32>
+      xtile.yield %rhs : tensor<8xf32>
+    }
+    ```
+  }];
+
+  let arguments = (ins
+    Index:$offset,
+    DenseI64ArrayAttr:$operand_sizes
+  );
+
+  let results = (outs AnyRankedTensor:$result);
+
+  let regions = (region VariadicRegion<SizedRegion<1>>:$branches);
+
+  let assemblyFormat = [{
+    $offset `operand_sizes` `=` $operand_sizes attr-dict
+    `:` type($result)
+    $branches
   }];
 
   let hasVerifier = 1;

@@ -1504,3 +1504,95 @@ func.func @scatter_combiner_non_yield_terminator(
   }
   return
 }
+
+// -----
+
+func.func @concatenate(
+    %lhs: memref<24xf32>, %rhs: memref<40xf32>, %offset: index,
+    %rhs_offset: index) -> tensor<8xf32> {
+  %0 = xtile.concatenate %offset operand_sizes = [24, 40] : tensor<8xf32> {
+    %lhs_tile = xtile.extract %lhs[%offset] [8] [1]
+        : memref<24xf32> -> tensor<8xf32>
+    xtile.yield %lhs_tile : tensor<8xf32>
+  }, {
+    %rhs_tile = xtile.extract %rhs[%rhs_offset] [8] [1]
+        : memref<40xf32> -> tensor<8xf32>
+    xtile.yield %rhs_tile : tensor<8xf32>
+  }
+  return %0 : tensor<8xf32>
+}
+
+// -----
+
+func.func @concatenate_branch_count_mismatch(
+    %tile: tensor<8xf32>, %offset: index) -> tensor<8xf32> {
+  // expected-error@+1 {{expects one branch per operand size, but got 1 branches and 2 operand sizes}}
+  %0 = xtile.concatenate %offset operand_sizes = [24, 40] : tensor<8xf32> {
+    xtile.yield %tile : tensor<8xf32>
+  }
+  return %0 : tensor<8xf32>
+}
+
+// -----
+
+func.func @concatenate_no_branches(%offset: index) -> tensor<8xf32> {
+  // expected-error@+1 {{expects at least one branch}}
+  %0 = xtile.concatenate %offset operand_sizes = [] : tensor<8xf32>
+  return %0 : tensor<8xf32>
+}
+
+// -----
+
+func.func @concatenate_negative_operand_size(
+    %tile: tensor<8xf32>, %offset: index) -> tensor<8xf32> {
+  // expected-error@+1 {{operand size #0 must be non-negative, got -8}}
+  %0 = xtile.concatenate %offset operand_sizes = [-8] : tensor<8xf32> {
+    xtile.yield %tile : tensor<8xf32>
+  }
+  return %0 : tensor<8xf32>
+}
+
+// -----
+
+func.func @concatenate_non_yield_terminator(
+    %tile: tensor<8xf32>, %offset: index) -> tensor<8xf32> {
+  // expected-error@+1 {{branch #0 must terminate with xtile.yield}}
+  %0 = xtile.concatenate %offset operand_sizes = [24] : tensor<8xf32> {
+    stablehlo.return %tile : tensor<8xf32>
+  }
+  return %0 : tensor<8xf32>
+}
+
+// -----
+
+func.func @concatenate_mismatched_yield_count(
+    %tile: tensor<8xf32>, %offset: index) -> tensor<8xf32> {
+  // expected-error@+1 {{branch #0 yields 2 values, expected 1}}
+  %0 = xtile.concatenate %offset operand_sizes = [24] : tensor<8xf32> {
+    xtile.yield %tile, %tile : tensor<8xf32>, tensor<8xf32>
+  }
+  return %0 : tensor<8xf32>
+}
+
+// -----
+
+func.func @concatenate_wrong_yield_type(
+    %tile: tensor<4xf32>, %offset: index) -> tensor<8xf32> {
+  // expected-error@+1 {{branch #0 yields a value of type 'tensor<4xf32>', expected 'tensor<8xf32>'}}
+  %0 = xtile.concatenate %offset operand_sizes = [24] : tensor<8xf32> {
+    xtile.yield %tile : tensor<4xf32>
+  }
+  return %0 : tensor<8xf32>
+}
+
+// -----
+
+func.func @concatenate_with_block_arg(
+    %tile: tensor<8xf32>, %offset: index) -> tensor<8xf32> {
+  // expected-error@+1 {{branch #0 must have no block arguments, got 1}}
+  %0 = xtile.concatenate %offset operand_sizes = [24] : tensor<8xf32> {
+  ^bb0(%arg0: index):
+    xtile.yield %tile : tensor<8xf32>
+  }
+  return %0 : tensor<8xf32>
+}

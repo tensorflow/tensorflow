@@ -309,6 +309,7 @@ class ModuleCallbackPass
 void AddXtileToVectorPasses(mlir::OpPassManager& pm, int32_t vector_width) {
   pm.addPass(xtile::createVerifyLegalXTileOpsPass());
 
+  pm.addNestedPass<xtile::EntryFuncOp>(xtile::createLowerConcatenatePass());
   pm.addPass(xtile::createExpandXtileComplexOpsPass());
   pm.addNestedPass<mlir::func::FuncOp>(
       mlir::stablehlo::createStablehloTargetIndependentOptimizationPass());

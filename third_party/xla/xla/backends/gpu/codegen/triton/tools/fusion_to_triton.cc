@@ -51,7 +51,7 @@ namespace {
 
 using ::xla::xtile::BlockLevelParameters;
 
-absl::Status RealMain(absl::string_view input_file) {
+absl::Status RealMain(absl::string_view input_file, bool xtile) {
   ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloModule> hlo_module,
                    xla::LoadModuleFromFile(std::string(input_file)));
 
@@ -84,6 +84,14 @@ absl::Status RealMain(absl::string_view input_file) {
   }
 
   mlir::MLIRContext mlir_context;
+  if (xtile) {
+    ABSL_ASSIGN_OR_RETURN(mlir::OwningOpRef<mlir::ModuleOp> xtile_module,
+                     ir_emitter_triton_internal::CreateXTileModule(
+                         "triton_fn", *fusion_instr, device_info,
+                         block_level_parameters, mlir_context));
+    xtile_module->print(llvm::outs());
+    return absl::OkStatus();
+  }
   // CreateTritonModule creates an xtile dialect module that
   // CreateTritonXlaPipeline() will lower to TTIR.
   absl::StatusOr<TritonKernelSource> triton_source =
@@ -101,6 +109,9 @@ absl::Status RealMain(absl::string_view input_file) {
 
 int main(int argc, char** argv) {
   std::vector<tsl::Flag> flag_list;
+  bool xtile = false;
+  flag_list.emplace_back("xtile", &xtile,
+                         "Emit the XTile module before lowering to Triton.");
   xla::AppendDebugOptionsFlags(&flag_list);
   const std::string kUsageString = tsl::Flags::Usage(argv[0], flag_list);
   bool parse_ok = tsl::Flags::Parse(&argc, argv, flag_list);
@@ -111,7 +122,7 @@ int main(int argc, char** argv) {
     return 1;
   }
   CHECK_GT(argc, 1) << "Must specify an input file";
-  absl::Status status = xla::gpu::RealMain(argv[1]);
+  absl::Status status = xla::gpu::RealMain(argv[1], xtile);
   if (!status.ok()) {
     // We don't return non-zero codes as some of the tests check the status.
     std::cerr << status << "\n";

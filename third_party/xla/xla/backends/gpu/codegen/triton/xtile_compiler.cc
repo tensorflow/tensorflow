@@ -104,6 +104,7 @@ limitations under the License.
 #include "xla/codegen/xtile/codegen/fusion_emitter.h"
 #include "xla/codegen/xtile/ir/transforms/passes.h"
 #include "xla/codegen/xtile/ir/xtile_dialect.h"
+#include "xla/codegen/xtile/ir/xtile_ops.h"
 #include "xla/codegen/xtile/tiling_from_block_parameters.h"
 #include "xla/frontend_attributes.h"
 #include "xla/hlo/analysis/tiling/tiled_hlo.h"
@@ -388,7 +389,8 @@ absl::StatusOr<TritonKernelSource> ParseTritonModule(
   return TritonKernelSource(std::move(triton_module));
 }
 
-absl::StatusOr<TritonKernelSource> CreateTritonModule(
+absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>>
+ir_emitter_triton_internal::CreateXTileModule(
     absl::string_view fn_name, const HloFusionInstruction& fusion,
     const se::DeviceDescription& device_info,
     const BlockLevelParameters& block_level_parameters,
@@ -443,11 +445,24 @@ absl::StatusOr<TritonKernelSource> CreateTritonModule(
   ABSL_RETURN_IF_ERROR(ValidateF4UseInTritonFusion(*hlo_computation));
   ABSL_RETURN_IF_ERROR(ValidateFmaUseInTritonFusion(
       *hlo_computation, device_info.gpu_compute_capability()));
-  ABSL_ASSIGN_OR_RETURN(
-      auto triton_module,
-      TileAndEmitXTileModule(
-          fn_name, fusion, device_info, block_level_parameters, collective_spec,
-          mlir_context, enable_same_shape_multi_output_fusion, num_pids));
+  return TileAndEmitXTileModule(
+      fn_name, fusion, device_info, block_level_parameters, collective_spec,
+      mlir_context, enable_same_shape_multi_output_fusion, num_pids);
+}
+
+absl::StatusOr<TritonKernelSource> CreateTritonModule(
+    absl::string_view fn_name, const HloFusionInstruction& fusion,
+    const se::DeviceDescription& device_info,
+    const BlockLevelParameters& block_level_parameters,
+    MLIRContext& mlir_context, int64_t* absl_nullable num_pids) {
+  const DebugOptions& debug_options =
+      fusion.GetModule()->config().debug_options();
+  const HloComputation* hlo_computation =
+      fusion.fused_instructions_computation();
+  ABSL_ASSIGN_OR_RETURN(mlir::OwningOpRef<mlir::ModuleOp> triton_module,
+                   ir_emitter_triton_internal::CreateXTileModule(
+                       fn_name, fusion, device_info, block_level_parameters,
+                       mlir_context, num_pids));
 
   if (DumpingEnabledForHloModule(*hlo_computation->parent()) &&
       DumpingEnabledForEmitter("triton-fusion", debug_options)) {
@@ -758,6 +773,7 @@ absl::Status LowerXTileToTriton(
     // Disable verifier because the Triton code may be invalid due to the
     // unsupported types.
     pm.enableVerifier(/*enabled=*/false);
+    pm.addNestedPass<xtile::EntryFuncOp>(xtile::createLowerConcatenatePass());
     pm.addPass(xtile::createLowerBatchPass());
     pm.addPass(mlir::triton::xla::createTensorLowerToTritonPass());
     pm.addPass(xtile::createStablehloLowerToArithPass());

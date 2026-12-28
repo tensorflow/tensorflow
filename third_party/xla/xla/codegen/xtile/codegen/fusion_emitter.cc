@@ -478,53 +478,21 @@ absl::StatusOr<TensorValue> EmitConcatenate(
       auto element_type,
       xtile::PrimitiveTypeToMlirType(b, hlo_concat->shape().element_type()));
   Type result_type = mlir::RankedTensorType::get(tile_sizes, element_type);
-  // We will load and compute from a single operand, so we need to figure out
-  // which one by looking at the offset within the concatenation dimension.
-  Value concatenate_dimension_offset =
-      tile_info.offsets()[concatenate_dimension];
-  int64_t concat_dim_size =
-      hlo_concat->shape().dimensions(concatenate_dimension);
-  std::optional<Interval> concat_offset_range =
-      ::xla::GetRange(concatenate_dimension_offset);
-  bool can_exceed_upper_bound = !concat_offset_range.has_value() ||
-                                !concat_offset_range->IsFeasible() ||
-                                concat_offset_range->upper >= concat_dim_size;
 
-  // It would have been nice to be able to use `scf::IndexSwitchOp`, but Triton
-  // does not want to deal with the `Index` type, and does not support the op.
-  // Instead, we generate a sequence of nested `scf::IfOp`s.
-  SmallVector<mlir::scf::IfOp, 4> if_ops;
-  int64_t limit = 0;
-  int64_t num_operands = tiled_concat.operands().size();
-  for (const auto& [i, operand] : llvm::enumerate(tiled_concat.operands())) {
-    // Write in the else branch of the previous if op if one exists.
-    if (!if_ops.empty()) {
-      b.setInsertionPointToStart(if_ops.back().elseBlock());
-    }
-    bool is_last_operand = (static_cast<int64_t>(i) == num_operands - 1);
-    // Add an `if_op` if we have not reached the last operand, or for the last
-    // operand if `concatenate_dimension_offset` can exceed `concat_dim_size`
-    // (e.g. when a surrounding `pad` evaluates high-padding tiles).
-    if (!is_last_operand || can_exceed_upper_bound) {
-      limit += operand->hlo()->shape().dimensions()[concatenate_dimension];
-      Value offset_limit = CreateConst(b, b.getIndexType(), limit);
-
-      auto cond =
-          arith::CmpIOp::create(b, arith::CmpIPredicate::slt,
-                                concatenate_dimension_offset, offset_limit);
-      auto if_op =
-          mlir::scf::IfOp::create(b, mlir::TypeRange(result_type), cond,
-                                  /*withElseRegion=*/true);
-
-      // Propagate the result from the nested `if_op` if we were already within
-      // an `if_op`.
-      if (!if_ops.empty()) {
-        mlir::scf::YieldOp::create(b, if_op.getResult(0));
-      }
-      b.setInsertionPointToStart(if_op.thenBlock());
-      if_ops.push_back(if_op);
-    }
-    const auto& region = tiled_concat.hlo_regions()[i];
+  SmallVector<int64_t> operand_sizes;
+  operand_sizes.reserve(tiled_concat.operands().size());
+  for (const TiledHloInstruction* operand : tiled_concat.operands()) {
+    operand_sizes.push_back(
+        operand->hlo()->shape().dimensions(concatenate_dimension));
+  }
+  // Each operand is computed in its own branch, and the offset within the
+  // concatenation dimension decides which branch produces the tile.
+  auto concatenate_op = xtile::ConcatenateOp::create(
+      b, result_type, tile_info.offsets()[concatenate_dimension], operand_sizes,
+      /*branchesCount=*/operand_sizes.size());
+  for (auto [region, branch] :
+       llvm::zip(tiled_concat.hlo_regions(), concatenate_op.getBranches())) {
+    b.setInsertionPointToStart(&branch.emplaceBlock());
     ABSL_ASSIGN_OR_RETURN(std::vector<TensorValue> results,
                      EmitTiledComputation(emitter_ctx, region, region.roots()));
     TF_RET_CHECK(results.size() == 1)
@@ -532,22 +500,10 @@ absl::StatusOr<TensorValue> EmitConcatenate(
         << results.size();
     TF_RET_CHECK(results[0].getType() == result_type)
         << "Region result type must match the concatenate result type";
-    if (if_ops.empty()) {
-      return results.back();
-    }
-    mlir::scf::YieldOp::create(b, results.back());
-    if (is_last_operand && can_exceed_upper_bound) {
-      b.setInsertionPointToStart(if_ops.back().elseBlock());
-      TensorValue zero_tile =
-          mlir::isa<mlir::ComplexType>(element_type)
-              ? CreateConst(b, element_type, std::complex<double>(0.0, 0.0),
-                            tile_sizes)
-              : CreateConst(b, element_type, 0, tile_sizes);
-      mlir::scf::YieldOp::create(b, zero_tile);
-    }
+    xtile::YieldOp::create(b, results.back());
   }
-  b.setInsertionPointAfter(if_ops.front());
-  return mlir::cast<TensorValue>(if_ops.front().getResult(0));
+  b.setInsertionPointAfter(concatenate_op);
+  return concatenate_op.getResult();
 }
 
 // Computes and applies a mask to the reduction dimension of the dot or reduce

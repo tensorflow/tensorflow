@@ -857,6 +857,51 @@ mlir::LogicalResult BatchOp::verify() {
   return mlir::success();
 }
 
+mlir::LogicalResult ConcatenateOp::verify() {
+  llvm::ArrayRef<int64_t> operand_sizes = getOperandSizes();
+  if (getBranches().size() != operand_sizes.size()) {
+    return emitOpError() << "expects one branch per operand size, but got "
+                         << getBranches().size() << " branches and "
+                         << operand_sizes.size() << " operand sizes";
+  }
+  if (operand_sizes.empty()) {
+    return emitOpError() << "expects at least one branch";
+  }
+  for (auto [index, operand_size] : llvm::enumerate(operand_sizes)) {
+    if (operand_size < 0) {
+      return emitOpError() << "operand size #" << index
+                           << " must be non-negative, got " << operand_size;
+    }
+  }
+  for (auto [index, branch] : llvm::enumerate(getBranches())) {
+    mlir::Block& block = branch.front();
+    if (block.getNumArguments() != 0) {
+      return emitOpError() << "branch #" << index
+                           << " must have no block arguments, got "
+                           << block.getNumArguments();
+    }
+    auto yield_op = block.mightHaveTerminator()
+                        ? mlir::dyn_cast<YieldOp>(block.getTerminator())
+                        : YieldOp();
+    if (!yield_op) {
+      return emitOpError() << "branch #" << index
+                           << " must terminate with xtile.yield";
+    }
+    if (yield_op.getResults().size() != 1) {
+      return emitOpError() << "branch #" << index << " yields "
+                           << yield_op.getResults().size()
+                           << " values, expected 1";
+    }
+    mlir::Type yielded_type = yield_op.getResults().front().getType();
+    if (yielded_type != getResult().getType()) {
+      return emitOpError() << "branch #" << index << " yields a value of type "
+                           << yielded_type << ", expected "
+                           << getResult().getType();
+    }
+  }
+  return mlir::success();
+}
+
 mlir::LogicalResult ScanOp::verify() {
   mlir::ValueRange inputs = getInputs();
   if (getInits().size() != inputs.size() ||

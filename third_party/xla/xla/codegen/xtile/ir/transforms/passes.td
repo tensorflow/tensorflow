@@ -77,6 +77,19 @@ def LegalizeI1StoragePass
   ];
 }
 
+def LowerConcatenatePass : Pass<"xtile-lower-concatenate"> {
+  let summary = "Lowers xtile.concatenate to control flow over its branches.";
+  let description = [{
+    Replaces every `xtile.concatenate` with a chain of nested `scf.if` ops that
+    compare the tile offset against the operand boundaries, so that only the
+    branch of the operand containing the tile is evaluated.
+  }];
+  let dependentDialects = [
+    "mlir::arith::ArithDialect",
+    "mlir::scf::SCFDialect",
+  ];
+}
+
 def LowerBatchPass : Pass<"xtile-lower-batch", "mlir::ModuleOp"> {
   let summary = "Lowers xtile.batch regions by vectorizing ops across the batch dimension.";
   let description = [{

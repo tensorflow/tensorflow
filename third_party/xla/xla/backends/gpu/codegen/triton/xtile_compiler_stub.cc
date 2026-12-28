@@ -23,6 +23,7 @@ limitations under the License.
 #include "llvm/TargetParser/Triple.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/MLIRContext.h"
+#include "mlir/IR/OwningOpRef.h"
 #include "xla/backends/gpu/codegen/triton/triton_kernel_source.h"
 #include "xla/backends/gpu/codegen/triton/triton_wrapper_result.h"
 #include "xla/backends/gpu/codegen/triton/xtile_compiler.h"
@@ -79,6 +80,14 @@ absl::StatusOr<TritonKernelSource> LowerTritonToLlvmDialect(
 }
 
 namespace ir_emitter_triton_internal {
+
+absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> CreateXTileModule(
+    absl::string_view fn_name, const HloFusionInstruction& fusion,
+    const se::DeviceDescription& device_info,
+    const xla::xtile::BlockLevelParameters& block_level_parameters,
+    mlir::MLIRContext& mlir_context, int64_t* absl_nullable num_pids) {
+  return absl::UnimplementedError("XLA was built without Triton support.");
+}
 
 absl::Status LowerXTileToTriton(
     mlir::ModuleOp xtile_dialect_module, mlir::MLIRContext& mlir_context,
