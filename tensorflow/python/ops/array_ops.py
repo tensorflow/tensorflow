@@ -3546,15 +3546,9 @@ def meshgrid(*args, **kwargs):
       output[1] = reshape(output[1], (-1, 1) + (1,) * (ndim - 2))
       shapes[0], shapes[1] = shapes[1], shapes[0]
 
-    # TODO(nolivia): improve performance with a broadcast
-    # Build the broadcast factor in each input's own dtype, so that inputs of
-    # different dtypes keep their dtype and values.
-    mult_facts = {}
-    for x in output:
-      dtype = x.dtype.base_dtype
-      if dtype not in mult_facts:
-        mult_facts[dtype] = ones(shapes, dtype)
-    return [x * mult_facts[x.dtype.base_dtype] for x in output]
+    # Broadcast each input on its own, so that inputs of different dtypes keep
+    # their dtype and values.
+    return [broadcast_to(x, shapes) for x in output]
 
 
 NEW_AXIS = -1
