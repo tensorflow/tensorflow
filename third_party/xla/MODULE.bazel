@@ -58,9 +58,9 @@ bazel_dep(name = "rules_ml_toolchain")
 # echo "sha256-${HASH}"
 archive_override(
     module_name = "rules_ml_toolchain",
-    integrity = "sha256-GTIt4sAHu2fTqg8UaggxjqSd1NpUT8c135lUeG/yY5k=",
-    strip_prefix = "rules_ml_toolchain-aeb0bdd16a9c580d76f7a393866ba5c1252faed4",
-    urls = ["https://github.com/google-ml-infra/rules_ml_toolchain/archive/aeb0bdd16a9c580d76f7a393866ba5c1252faed4.tar.gz"],
+    integrity = "sha256-t94SOQnFkow+CaXSsB7qFszzMfejA0NAppGQbaevq0E=",
+    strip_prefix = "rules_ml_toolchain-685d0cf7b5d3eb068bbc4877e259e8801e9e9dc2",
+    urls = ["https://github.com/google-ml-infra/rules_ml_toolchain/archive/685d0cf7b5d3eb068bbc4877e259e8801e9e9dc2.tar.gz"],
 )
 
 # TODO: Upstream the patch?
@@ -346,9 +346,6 @@ register_toolchains(
 )
 
 ### Other local config repos
-local_clang_configure = use_extension("@rules_ml_toolchain//extensions:local_clang_configure.bzl", "local_clang_configure_ext")
-use_repo(local_clang_configure, "local_config_clang")
-
 rocm_configure = use_extension("//third_party/extensions:rocm_configure.bzl", "rocm_configure_ext")
 use_repo(rocm_configure, "config_rocm_hipcc", "local_config_rocm")
 
