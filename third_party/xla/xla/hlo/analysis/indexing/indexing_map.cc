@@ -28,6 +28,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/base/nullability.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/strings/str_cat.h"
@@ -45,6 +46,7 @@ limitations under the License.
 #include "llvm/Support/raw_ostream.h"
 #include "mlir/IR/MLIRContext.h"
 #include "xla/hlo/analysis/indexing/symbolic_expr.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing/symbolic_map.h"
 #include "xla/hlo/analysis/interval.h"
 #include "tsl/platform/logging.h"  // IWYU pragma: keep
@@ -55,7 +57,6 @@ namespace {
 using llvm::ArrayRef;
 using llvm::SmallBitVector;
 using llvm::SmallVector;
-using mlir::MLIRContext;
 
 SymbolicExpr GetLhs(SymbolicExpr e) { return e.GetLHS(); }
 
@@ -94,7 +95,8 @@ class SymbolicExprSimplifier {
       IndexingMap::SimplifyPointDimensions simplify_point_dimensions =
           IndexingMap::SimplifyPointDimensions::kReplace)
       : range_evaluator_(range_evaluator),
-        zero_(CreateSymbolicConstant(0, range_evaluator_->GetMLIRContext())),
+        zero_(CreateSymbolicConstant(
+            0, range_evaluator_->GetSymbolicExprContext())),
         simplify_point_dimensions_(simplify_point_dimensions) {}
 
   // Simplifies the map as much as possible.
@@ -399,10 +401,11 @@ SymbolicExpr SymbolicExprSimplifier::SimplifySumDiv(SymbolicExpr dividend,
       int64_t count = llvm::divideFloorSigned(val, divisor);
       if (count != 0) {
         int64_t remainder = val - count * divisor;
-        extracted = extracted + CreateSymbolicConstant(
-                                    count, range_evaluator_->GetMLIRContext());
-        return CreateSymbolicConstant(remainder,
-                                      range_evaluator_->GetMLIRContext());
+        extracted =
+            extracted + CreateSymbolicConstant(
+                            count, range_evaluator_->GetSymbolicExprContext());
+        return CreateSymbolicConstant(
+            remainder, range_evaluator_->GetSymbolicExprContext());
       }
     }
     // Not a constant multiplier, keep in dividend.
@@ -652,8 +655,8 @@ SymbolicExpr SymbolicExprSimplifier::SimplifyOnce(SymbolicExpr expr) {
           IndexingMap::SimplifyPointDimensions::kReplace) {
         Interval bounds = range_evaluator_->ComputeExpressionRange(expr);
         if (bounds.IsPoint()) {
-          return CreateSymbolicConstant(bounds.lower,
-                                        range_evaluator_->GetMLIRContext());
+          return CreateSymbolicConstant(
+              bounds.lower, range_evaluator_->GetSymbolicExprContext());
         }
       }
       return expr;
@@ -670,8 +673,8 @@ SymbolicExpr SymbolicExprSimplifier::SimplifyOnce(SymbolicExpr expr) {
       IndexingMap::SimplifyPointDimensions::kReplace) {
     Interval bounds = range_evaluator_->ComputeExpressionRange(expr);
     if (bounds.IsPoint()) {
-      result = CreateSymbolicConstant(bounds.lower,
-                                      range_evaluator_->GetMLIRContext());
+      result = CreateSymbolicConstant(
+          bounds.lower, range_evaluator_->GetSymbolicExprContext());
       simplify_once_cache_[expr] = result;
       return result;
     }
@@ -742,7 +745,8 @@ SymbolicMap SymbolicExprSimplifier::Simplify(SymbolicMap symbolic_map) {
   for (SymbolicExpr expr : symbolic_map.GetResults()) {
     results.push_back(Simplify(expr));
   }
-  return SymbolicMap::Get(symbolic_map.GetContext(), symbolic_map.GetNumDims(),
+  return SymbolicMap::Get(symbolic_map.GetSymbolicExprContext(),
+                          symbolic_map.GetNumDims(),
                           symbolic_map.GetNumSymbols(), std::move(results));
 }
 
@@ -890,7 +894,7 @@ SmallVector<SymbolicExpr, 4> GetComposedSymbolsPermutationToCorrectOrder(
     return {};
   }
   SmallVector<SymbolicExpr, 4> symbol_replacements;
-  MLIRContext* context = first.GetMLIRContext();
+  SymbolicExprContext* context = first.GetSymbolicExprContext();
   for (int id = 0; id < second.GetRangeVarsCount(); ++id) {
     symbol_replacements.push_back(CreateSymbolExpr(id, context));
   }
@@ -926,7 +930,7 @@ SmallVector<SymbolicExpr, 4> MapSymbolsToComposedSymbolsList(
     const IndexingMap& map, const IndexingMap& composed) {
   SmallVector<SymbolicExpr, 4> symbol_replacements;
 
-  MLIRContext* context = map.GetMLIRContext();
+  SymbolicExprContext* context = map.GetSymbolicExprContext();
   int64_t range_vars_start =
       composed.GetRangeVarsCount() - map.GetRangeVarsCount();
   for (int64_t id = 0; id < map.GetRangeVarsCount(); ++id) {
@@ -1079,7 +1083,7 @@ IndexingMap IndexingMap::FromTensorSizes(
 }
 
 RangeEvaluator IndexingMap::GetRangeEvaluator() const {
-  return RangeEvaluator(*this, GetMLIRContext());
+  return RangeEvaluator(*this, GetSymbolicExprContext());
 }
 
 llvm::SmallVector<Interval> IndexingMap::ComputeResultRanges() const {
@@ -1239,8 +1243,9 @@ void IndexingMap::RenameDimVar(int64_t id, absl::string_view new_name) {
 }
 
 RangeEvaluator::RangeEvaluator(const IndexingMap& indexing_map,
-                               MLIRContext* mlir_context, bool use_constraints)
-    : mlir_context_(mlir_context),
+                               SymbolicExprContext* absl_nullable context,
+                               bool use_constraints)
+    : context_(context),
       indexing_map_(indexing_map),
       use_constraints_(use_constraints) {}
 
@@ -1327,7 +1332,11 @@ Interval RangeEvaluator::ComputeExpressionRange(SymbolicExpr expr) {
   return result;
 }
 
-MLIRContext* IndexingMap::GetMLIRContext() const {
+SymbolicExprContext* absl_nullable IndexingMap::GetSymbolicExprContext() const {
+  return IsUndefined() ? nullptr : symbolic_map_.GetSymbolicExprContext();
+}
+
+mlir::MLIRContext* IndexingMap::GetMLIRContext() const {
   return IsUndefined() ? nullptr : symbolic_map_.GetContext();
 }
 
@@ -1407,7 +1416,7 @@ bool IndexingMap::Simplify(SimplifyPointDimensions simplify_point_dimensions) {
 
   // Simplify symbolic_map using the optimized ranges.
   // Potentially, we can be smarter about recreating the range_evaluator.
-  RangeEvaluator constraint_range_evaluator(*this, GetMLIRContext(),
+  RangeEvaluator constraint_range_evaluator(*this, GetSymbolicExprContext(),
                                             /*use_constraints=*/false);
   SymbolicExprSimplifier constraint_simplifier(&constraint_range_evaluator);
   while (true) {
@@ -1422,7 +1431,7 @@ bool IndexingMap::Simplify(SimplifyPointDimensions simplify_point_dimensions) {
 
   // Simplify dependent constraints.
   constraints_were_simplified |= MergeModConstraints();
-  RangeEvaluator range_evaluator(*this, GetMLIRContext(),
+  RangeEvaluator range_evaluator(*this, GetSymbolicExprContext(),
                                  /*use_constraints=*/true);
   SymbolicMap simplified_symbolic_map =
       SymbolicExprSimplifier(&range_evaluator, simplify_point_dimensions)
@@ -1673,7 +1682,7 @@ UsedParameters GetUsedParameters(absl::Span<const SymbolicExpr> exprs,
 
 bool IndexingMap::CompressVars(const llvm::SmallBitVector& unused_dims,
                                const llvm::SmallBitVector& unused_symbols) {
-  MLIRContext* mlir_context = GetMLIRContext();
+  SymbolicExprContext* context = GetSymbolicExprContext();
 
   bool num_dims_changed = unused_dims.count() > 0;
   bool num_symbols_changed = unused_symbols.count() > 0;
@@ -1690,12 +1699,12 @@ bool IndexingMap::CompressVars(const llvm::SmallBitVector& unused_dims,
     symbolic_map_ = CompressDims(symbolic_map_, unused_dims);
     std::vector<IndexingMap::Variable> compressed_dim_vars;
     dim_replacements = SmallVector<SymbolicExpr, 2>(
-        num_dims_before, CreateSymbolicConstant(0, mlir_context));
+        num_dims_before, CreateSymbolicConstant(0, context));
     int64_t used_dims_count = 0;
     for (int i = 0; i < unused_dims.size(); ++i) {
       if (!unused_dims[i]) {
         compressed_dim_vars.push_back(dim_vars_[i]);
-        dim_replacements[i] = CreateDimExpr(used_dims_count++, mlir_context);
+        dim_replacements[i] = CreateDimExpr(used_dims_count++, context);
       }
     }
     dim_vars_ = std::move(compressed_dim_vars);
@@ -1706,7 +1715,7 @@ bool IndexingMap::CompressVars(const llvm::SmallBitVector& unused_dims,
   if (num_symbols_changed) {
     symbolic_map_ = CompressSymbols(symbolic_map_, unused_symbols);
     symbol_replacements = SmallVector<SymbolicExpr, 2>(
-        num_symbols_before, CreateSymbolicConstant(0, mlir_context));
+        num_symbols_before, CreateSymbolicConstant(0, context));
     std::vector<IndexingMap::Variable> compressed_range_vars;
     std::vector<IndexingMap::Variable> compressed_rt_vars;
     int64_t used_symbols_count = 0;
@@ -1719,7 +1728,7 @@ bool IndexingMap::CompressVars(const llvm::SmallBitVector& unused_dims,
           compressed_rt_vars.push_back(rt_vars_[i - range_vars_count]);
         }
         symbol_replacements[i] =
-            CreateSymbolExpr(used_symbols_count++, mlir_context);
+            CreateSymbolExpr(used_symbols_count++, context);
       }
     }
     range_vars_ = std::move(compressed_range_vars);
@@ -1760,9 +1769,9 @@ SmallBitVector IndexingMap::RemoveUnusedSymbols() {
 }
 
 void IndexingMap::ResetToKnownEmpty() {
-  auto zero = CreateSymbolicConstant(0, GetMLIRContext());
+  auto zero = CreateSymbolicConstant(0, GetSymbolicExprContext());
   symbolic_map_ = SymbolicMap::Get(
-      GetMLIRContext(), symbolic_map_.GetNumDims(),
+      GetSymbolicExprContext(), symbolic_map_.GetNumDims(),
       symbolic_map_.GetNumSymbols(),
       llvm::SmallVector<SymbolicExpr>(symbolic_map_.GetNumResults(), zero));
   for (auto& dim_var : dim_vars_) {
@@ -1806,7 +1815,7 @@ SmallBitVector IndexingMap::RemoveUnusedVars() {
 }
 
 bool IndexingMap::MergeModConstraints() {
-  RangeEvaluator range_evaluator(*this, GetMLIRContext(),
+  RangeEvaluator range_evaluator(*this, GetSymbolicExprContext(),
                                  /*use_constraints=*/false);
   bool did_simplify = false;
 
@@ -1894,7 +1903,7 @@ IndexingMap ComposeIndexingMaps(const IndexingMap& first,
   if (second.IsUndefined() || first.IsUndefined()) {
     return IndexingMap::GetUndefined();
   }
-  MLIRContext* mlir_context = first.GetMLIRContext();
+  SymbolicExprContext* context = first.GetSymbolicExprContext();
   SymbolicMap producer_symbolic_map = second.GetSymbolicMap();
   SymbolicMap composed_map =
       producer_symbolic_map.Compose(first.GetSymbolicMap());
@@ -1947,7 +1956,7 @@ IndexingMap ComposeIndexingMaps(const IndexingMap& first,
       constraints_ranges.push_back(range);
     }
     auto constraints_map =
-        SymbolicMap::Get(mlir_context, producer_symbolic_map.GetNumDims(),
+        SymbolicMap::Get(context, producer_symbolic_map.GetNumDims(),
                          producer_symbolic_map.GetNumSymbols(), constraints);
     auto remapped_constraints =
         constraints_map.Compose(first.GetSymbolicMap())
@@ -2073,7 +2082,7 @@ IndexingMap IndexingMap::ConvertSymbolsToDimensions() const {
   }
   int num_dims = GetDimensionCount();
 
-  MLIRContext* mlir_context = GetMLIRContext();
+  SymbolicExprContext* context = GetSymbolicExprContext();
   int64_t num_vars = num_dims + num_symbols;
 
   std::vector<IndexingMap::Variable> new_dim_vars;
@@ -2087,7 +2096,7 @@ IndexingMap IndexingMap::ConvertSymbolsToDimensions() const {
   int64_t symbol_id = num_dims;
   for (const IndexingMap::Variable& var :
        llvm::concat<const IndexingMap::Variable>(range_vars_, rt_vars_)) {
-    syms_replacements.push_back(CreateDimExpr(symbol_id++, mlir_context));
+    syms_replacements.push_back(CreateDimExpr(symbol_id++, context));
     new_dim_vars.push_back(IndexingMap::Variable{var.bounds});
   }
 
@@ -2108,7 +2117,7 @@ IndexingMap IndexingMap::ConvertSymbolsToDimensions() const {
 IndexingMap ConvertRangeVariablesToDimensions(
     const IndexingMap& map, ArrayRef<int64_t> range_var_indices) {
   CHECK(std::is_sorted(range_var_indices.begin(), range_var_indices.end()));
-  auto* mlir_context = map.GetMLIRContext();
+  SymbolicExprContext* context = map.GetSymbolicExprContext();
   SymbolicMap symbolic_map = map.GetSymbolicMap();
   int64_t num_dims = symbolic_map.GetNumDims();
   int64_t num_symbols = symbolic_map.GetNumSymbols();
@@ -2126,12 +2135,12 @@ IndexingMap ConvertRangeVariablesToDimensions(
     if (updated_count < range_var_indices_count &&
         i == range_var_indices[updated_count]) {
       symbol_replacements.push_back(
-          CreateDimExpr(num_dims + updated_count, mlir_context));
+          CreateDimExpr(num_dims + updated_count, context));
       dims.push_back(range_var);
       updated_count++;
     } else {
       symbol_replacements.push_back(
-          CreateSymbolExpr(i - updated_count, mlir_context));
+          CreateSymbolExpr(i - updated_count, context));
       range_vars.push_back(range_var);
     }
   }
@@ -2139,7 +2148,7 @@ IndexingMap ConvertRangeVariablesToDimensions(
       << "Not all replacements were used";
   for (int i = 0; i < map.GetRTVarsCount(); ++i) {
     symbol_replacements.push_back(CreateSymbolExpr(
-        map.GetRangeVarsCount() - range_var_indices_count + i, mlir_context));
+        map.GetRangeVarsCount() - range_var_indices_count + i, context));
   }
   CHECK_EQ(symbol_replacements.size(), symbolic_map.GetNumSymbols())
       << "All symbols must be updated";

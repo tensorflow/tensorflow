@@ -48,6 +48,7 @@ limitations under the License.
 #include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/codegen/hlo_fusion_utils.h"
 #include "xla/core/collectives/reduction_kind.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing/symbolic_map_serialization.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/analysis/interval.h"
@@ -186,8 +187,14 @@ bool IsTwoShotCollective(const HloInstruction& hlo) {
              gpu::CollectiveBackendConfig::KERNEL_STRATEGY_TRITON_TWO_SHOT;
 }
 
+SymbolicExprContext* RegisterAndGetSymbolicExprContext(
+    mlir::MLIRContext* mlir_context) {
+  RegisterSymbolicExprStorage(mlir_context);
+  return GetSymbolicExprContext(mlir_context);
+}
+
 SymbolicExpr RebindSymbolicExpr(SymbolicExpr expr,
-                                mlir::MLIRContext* target_context) {
+                                SymbolicExprContext* target_context) {
   if (!expr) {
     return expr;
   }
@@ -227,7 +234,7 @@ bool HasUniformOutputTiles(const HloInstruction& hlo) {
 
 llvm::DenseMap<SymbolicExpr, SymbolicExpr> GetTileSizeReplacementMap(
     const TilingSpace& tiling_space) {
-  mlir::MLIRContext* ctx = tiling_space.mlir_context();
+  SymbolicExprContext* ctx = tiling_space.symbolic_expr_context();
   llvm::SmallVector<TilingSpace::DimensionInfo, 4> dims =
       tiling_space.dimensions();
   const bool has_per_output_tiles = tiling_space.HasPerOutputTiles();
@@ -250,9 +257,17 @@ llvm::DenseMap<SymbolicExpr, SymbolicExpr> GetTileSizeReplacementMap(
   return replacement_map;
 }
 
+TilingSpace::TilingSpace(
+    SymbolicExprContext* absl_nonnull symbolic_expr_context)
+    : symbolic_expr_context_(symbolic_expr_context) {}
+
 TilingSpace::TilingSpace(mlir::MLIRContext* absl_nonnull mlir_context)
-    : mlir_context_(mlir_context) {
-  RegisterSymbolicExprStorage(mlir_context_);
+    : TilingSpace(RegisterAndGetSymbolicExprContext(mlir_context)) {}
+
+mlir::MLIRContext* absl_nullable TilingSpace::mlir_context() const {
+  return symbolic_expr_context_ != nullptr
+             ? symbolic_expr_context_->mlir_context()
+             : nullptr;
 }
 
 std::string TilingSpace::DimensionInfo::ToString() const {
@@ -897,6 +912,12 @@ absl::Status TilingSpace::InitializeDimensionsForSameShapeMultiOutputFusion(
 absl::StatusOr<std::unique_ptr<TilingSpace>> TilingSpace::Create(
     const HloFusionAdaptor& fusion, mlir::MLIRContext* ctx,
     const HloInstruction* absl_nullable anchor) {
+  return Create(fusion, RegisterAndGetSymbolicExprContext(ctx), anchor);
+}
+
+absl::StatusOr<std::unique_ptr<TilingSpace>> TilingSpace::Create(
+    const HloFusionAdaptor& fusion, SymbolicExprContext* ctx,
+    const HloInstruction* absl_nullable anchor) {
   auto tiling_space = std::make_unique<TilingSpace>(ctx);
   auto roots = fusion.GetRoots();
   TF_RET_CHECK(!roots.empty()) << "Fusion has no roots";
@@ -1012,23 +1033,31 @@ absl::StatusOr<std::unique_ptr<TilingSpace>> TilingSpace::Create(
 }
 
 std::unique_ptr<TilingSpace> TilingSpace::Clone(
-    mlir::MLIRContext* target_context) const {
+    mlir::MLIRContext* absl_nullable target_context) const {
+  if (target_context == nullptr || target_context == mlir_context()) {
+    return Clone();
+  }
+  return Clone(RegisterAndGetSymbolicExprContext(target_context));
+}
+
+std::unique_ptr<TilingSpace> TilingSpace::Clone(
+    SymbolicExprContext* absl_nullable target_context) const {
   const bool rebind =
-      target_context != nullptr && target_context != mlir_context_;
+      target_context != nullptr && target_context != symbolic_expr_context_;
   if (rebind) {
     // Only the default root tiles of a symbolic space can be rebuilt in another
     // context. Constraints hold expressions of this space's context, so they
     // must be trivial.
-    CHECK(is_symbolic_) << "Cloning into another MLIRContext is only "
+    CHECK(is_symbolic_) << "Cloning into another SymbolicExprContext is only "
                            "supported for a symbolic TilingSpace.";
     CHECK(IsUnconstrained())
-        << "Cloning a TilingSpace with constraints into another MLIRContext is "
-           "not supported.";
-    RegisterSymbolicExprStorage(target_context);
+        << "Cloning a TilingSpace with constraints into another "
+           "SymbolicExprContext is not supported.";
   }
 
   auto cloned = std::make_unique<TilingSpace>();
-  cloned->mlir_context_ = rebind ? target_context : mlir_context_;
+  cloned->symbolic_expr_context_ =
+      rebind ? target_context : symbolic_expr_context_;
   cloned->is_symbolic_ = is_symbolic_;
   cloned->constraints_ = constraints_;
 
@@ -1081,7 +1110,8 @@ std::unique_ptr<TilingSpace> TilingSpace::Clone(
 
 DimTile TilingSpace::GetDefaultRootDimTile(const DimensionInfo& dim_info,
                                            int64_t dim_size) const {
-  SymbolicExpr tile_size = CreateSymbolExpr(dim_info.id.value(), mlir_context_);
+  SymbolicExpr tile_size =
+      CreateSymbolExpr(dim_info.id.value(), symbolic_expr_context_);
   if (!dim_info.peer_dim.has_value()) {
     return GetDefaultDimTile(dim_info.id, tile_size, dim_size);
   }
@@ -1091,13 +1121,14 @@ DimTile TilingSpace::GetDefaultRootDimTile(const DimensionInfo& dim_info,
     return GetDefaultDimTile(dim_info.id, tile_size,
                              dim_info.dimension_size / num_replicas);
   }
-  SymbolicExpr tile_id = CreateDimExpr(dim_info.id.value(), mlir_context_);
+  SymbolicExpr tile_id =
+      CreateDimExpr(dim_info.id.value(), symbolic_expr_context_);
   SymbolicExpr replica_id =
-      CreateDimExpr(dim_info.peer_dim->dim_id.value(), mlir_context_);
+      CreateDimExpr(dim_info.peer_dim->dim_id.value(), symbolic_expr_context_);
   return DimTile{(tile_id * (tile_size * num_replicas) + replica_id * tile_size)
                      .Canonicalize(),
-                 tile_size, CreateSymbolicConstant(1, mlir_context_),
-                 CreateSymbolicConstant(dim_size, mlir_context_)};
+                 tile_size, CreateSymbolicConstant(1, symbolic_expr_context_),
+                 CreateSymbolicConstant(dim_size, symbolic_expr_context_)};
 }
 
 int64_t TilingSpace::GetNumTiles(const DimensionInfo& dim) const {
@@ -1163,7 +1194,8 @@ IndexingMap TilingSpace::BuildIndexingMap(
   CHECK_EQ(dimensions_.size(), range_vars_indexing_.size());
   CHECK_EQ(rt_vars_indexing_.size(), rt_vars_.size());
   SymbolicMap map = SymbolicMap::Get(
-      mlir_context(), dimensions_.size(), dimensions_.size() + rt_vars_.size(),
+      symbolic_expr_context(), dimensions_.size(),
+      dimensions_.size() + rt_vars_.size(),
       llvm::SmallVector<SymbolicExpr>(expressions.begin(), expressions.end()));
   return IndexingMap(
       map, dim_vars_indexing_, range_vars_indexing_, rt_vars_indexing_,

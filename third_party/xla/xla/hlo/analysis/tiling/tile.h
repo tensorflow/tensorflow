@@ -24,6 +24,7 @@ limitations under the License.
 #include <string>
 #include <utility>
 
+#include "absl/base/nullability.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_format.h"
 #include "llvm/ADT/ArrayRef.h"
@@ -32,6 +33,7 @@ limitations under the License.
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "mlir/IR/MLIRContext.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/interval.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 
@@ -213,6 +215,7 @@ class OpTile {
   absl::StatusOr<llvm::SmallVector<int64_t>> GetStaticTileStrides() const;
 
   const TilingSpace& tiling_space() const { return *tiling_space_; }
+  SymbolicExprContext* absl_nullable symbolic_expr_context() const;
   mlir::MLIRContext* mlir_context() const;
 
   // Replace tiling expressions with the given map.
@@ -280,7 +283,7 @@ H AbslHashValue(H h, const OpTile& tile) {
 // Returns a DimTile that covers the entire dimension with a single power of 2
 // sized tile, i.e. offset 0, size = next_power_of_2(dim_size), stride 1,
 // upper_bound = dim_size.
-DimTile GetFullDimTile(int64_t dim_size, mlir::MLIRContext* ctx);
+DimTile GetFullDimTile(int64_t dim_size, SymbolicExprContext* ctx);
 
 // Returns a DimTile that covers the entire dimension, i.e.
 //  offset = SymbolicDimExpr(id) * SymbolicSymbolExpr(id),

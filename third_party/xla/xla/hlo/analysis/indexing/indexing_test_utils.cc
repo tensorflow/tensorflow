@@ -73,19 +73,19 @@ HloInstruction* IndexingTestBase::ParseAndGetRoot(
 HloInstructionIndexing IndexingTestBase::GetOutputToInputIndexing(
     const HloInstruction* instr, int output_id, bool use_physical_layout) {
   HloInstructionIndexing indexing =
-      ComputeOutputToInputIndexing(instr, output_id, &mlir_context_);
+      ComputeOutputToInputIndexing(instr, output_id, &symbolic_expr_context_);
 
   if (!use_physical_layout) {
     return indexing;
   }
 
   IndexingMap output_permutation = GetIndexingMapFromPhysicalLayoutToLogical(
-      GetOutputShape(instr, output_id), &mlir_context_);
+      GetOutputShape(instr, output_id), &symbolic_expr_context_);
 
   for (const auto& [operand_id, indexing_maps] :
        llvm::enumerate(indexing.indexing_maps)) {
     IndexingMap operand_permutation = GetIndexingMapFromLogicalToPhysicalLayout(
-        instr->operand(operand_id)->shape(), &mlir_context_);
+        instr->operand(operand_id)->shape(), &symbolic_expr_context_);
 
     OperandIndexingSet operand_indexing_maps;
     // NOLINTNEXTLINE(*-custom-deterministic-iteration-order)
@@ -109,7 +109,7 @@ HloInstructionIndexing IndexingTestBase::GetOutputToInputIndexing(
 HloInstructionIndexing IndexingTestBase::GetInputToOutputIndexing(
     const HloInstruction* instr, int input_id, bool use_physical_layout) {
   HloInstructionIndexing indexing =
-      ComputeInputToOutputIndexing(instr, input_id, &mlir_context_);
+      ComputeInputToOutputIndexing(instr, input_id, &symbolic_expr_context_);
 
   if (!use_physical_layout) {
     return indexing;
@@ -117,13 +117,13 @@ HloInstructionIndexing IndexingTestBase::GetInputToOutputIndexing(
 
   OperandIndexing input_permutation =
       OperandIndexing(GetIndexingMapFromPhysicalLayoutToLogical(
-          instr->operand(input_id)->shape(), &mlir_context_));
+          instr->operand(input_id)->shape(), &symbolic_expr_context_));
 
   for (const auto& [output_id, indexing_maps] :
        llvm::enumerate(indexing.indexing_maps)) {
     OperandIndexing operand_permutation =
         OperandIndexing(GetIndexingMapFromLogicalToPhysicalLayout(
-            GetOutputShape(instr, output_id), &mlir_context_));
+            GetOutputShape(instr, output_id), &symbolic_expr_context_));
 
     OperandIndexingSet operand_indexing_maps;
     // NOLINTNEXTLINE(*-custom-deterministic-iteration-order)
@@ -343,10 +343,10 @@ absl::Status VerifyExprsAreIdentical(
     symbols.push_back(IndexingMap::Variable{interval});
   }
 
-  IndexingMap map(
-      SymbolicMap::Get(reference.GetContext(), dimension_ranges.size(),
-                       symbol_ranges.size(), {reference}),
-      dims, symbols, {});
+  IndexingMap map(SymbolicMap::Get(reference.GetSymbolicExprContext(),
+                                   dimension_ranges.size(),
+                                   symbol_ranges.size(), {reference}),
+                  dims, symbols, {});
 
   return EnumerateDomain(
       map,

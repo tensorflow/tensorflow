@@ -26,6 +26,7 @@ limitations under the License.
 #include <vector>
 
 #include "absl/base/attributes.h"
+#include "absl/base/nullability.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "llvm/ADT/ArrayRef.h"
@@ -37,6 +38,7 @@ limitations under the License.
 #include "llvm/ADT/StringRef.h"
 #include "mlir/IR/MLIRContext.h"
 #include "xla/hlo/analysis/indexing/symbolic_expr.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing/symbolic_map.h"
 #include "xla/hlo/analysis/interval.h"
 
@@ -71,7 +73,8 @@ class IndexingMap;
 class RangeEvaluator {
  public:
   RangeEvaluator(const IndexingMap& indexing_map,
-                 mlir::MLIRContext* mlir_context, bool use_constraints = true);
+                 SymbolicExprContext* absl_nullable context,
+                 bool use_constraints = true);
 
   // Checks whether an `SymbolicExpr` always describes a non-negative value.
   bool IsAlwaysPositiveOrZero(SymbolicExpr expr);
@@ -83,15 +86,17 @@ class RangeEvaluator {
   // has at least one symbolic constraint.
   bool HasConstraints() const;
 
-  // Return MLIR context.
-  mlir::MLIRContext* GetMLIRContext() const { return mlir_context_; }
+  // Returns the SymbolicExprContext.
+  SymbolicExprContext* absl_nullable GetSymbolicExprContext() const {
+    return context_;
+  }
 
   // Invalidates cached subexpression ranges after the underlying map's domain
   // or constraints mutate.
   void ClearCache() { cache_.clear(); }
 
  private:
-  mlir::MLIRContext* mlir_context_;
+  SymbolicExprContext* absl_nullable context_;
   const IndexingMap& indexing_map_;
   bool use_constraints_;
   llvm::SmallDenseMap<SymbolicExpr, Interval, 16> cache_;
@@ -170,6 +175,9 @@ class IndexingMap {
   // Returns true if the map was simplified.
   bool Simplify(SimplifyPointDimensions simplify_point_dimensions =
                     SimplifyPointDimensions::kReplace);
+
+  // Returns the SymbolicExprContext, or nullptr if the map is undefined.
+  SymbolicExprContext* absl_nullable GetSymbolicExprContext() const;
 
   // Return MLIRContext.
   mlir::MLIRContext* GetMLIRContext() const;

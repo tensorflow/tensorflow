@@ -34,6 +34,7 @@ limitations under the License.
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
 #include "mlir/IR/MLIRContext.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/analysis/interval.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
@@ -65,6 +66,9 @@ inline constexpr int64_t kMaxRowLocalScanDimSize = 128;
 class TilingSpace {
  public:
   TilingSpace() = default;
+  // Constructs a tiling space bound to `symbolic_expr_context` (which must
+  // outlive this space).
+  explicit TilingSpace(SymbolicExprContext* absl_nonnull symbolic_expr_context);
   // Constructs a tiling space bound to `mlir_context` (which must outlive this
   // space) and registers symbolic expression storage on it.
   explicit TilingSpace(mlir::MLIRContext* absl_nonnull mlir_context);
@@ -181,20 +185,25 @@ class TilingSpace {
   // TODO(b/599284276): Use `anchor` to seed the tiling space instead of only
   // validating it.
   static absl::StatusOr<std::unique_ptr<TilingSpace>> Create(
+      const HloFusionAdaptor& fusion, SymbolicExprContext* ctx,
+      const HloInstruction* absl_nullable anchor = nullptr);
+  static absl::StatusOr<std::unique_ptr<TilingSpace>> Create(
       const HloFusionAdaptor& fusion, mlir::MLIRContext* ctx,
       const HloInstruction* absl_nullable anchor = nullptr);
 
   // Creates an independent deep copy of the TilingSpace, with all internal
   // pointer maps and root tiles re-bound to the new instance.
   //
-  // If `target_context` is null or is this space's MLIRContext, the copy
+  // If `target_context` is null or matches this space's context, the copy
   // shares this space's context and symbolic expressions. Otherwise, the root
   // tiles are rebuilt in `target_context`, so that the copy is fully
   // independent of this space's context and can be tiled concurrently with it.
   //
   // REQUIRES: IsSymbolic() if `target_context` is a different context.
   std::unique_ptr<TilingSpace> Clone(
-      mlir::MLIRContext* target_context = nullptr) const;
+      SymbolicExprContext* absl_nullable target_context = nullptr) const;
+  std::unique_ptr<TilingSpace> Clone(
+      mlir::MLIRContext* absl_nullable target_context) const;
 
   std::string ToString() const;
 
@@ -287,7 +296,10 @@ class TilingSpace {
   // satisfies all `constraints_`.
   bool IsSatisfiedBy(absl::Span<const int64_t> tile_sizes) const;
 
-  mlir::MLIRContext* mlir_context() const { return mlir_context_; }
+  SymbolicExprContext* absl_nullable symbolic_expr_context() const {
+    return symbolic_expr_context_;
+  }
+  mlir::MLIRContext* absl_nullable mlir_context() const;
 
   llvm::ArrayRef<OpTile> tiled_roots() const { return tiled_roots_; }
 
@@ -452,7 +464,7 @@ class TilingSpace {
   //   first; multi-clause factors follow.
   llvm::SmallVector<ConstraintExpression, 4> constraints_;
 
-  mlir::MLIRContext* mlir_context_ = nullptr;
+  SymbolicExprContext* absl_nullable symbolic_expr_context_ = nullptr;
 
   // Whether the tiling space is symbolic.
   bool is_symbolic_ = true;

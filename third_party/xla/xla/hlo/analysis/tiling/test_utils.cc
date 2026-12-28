@@ -29,7 +29,7 @@ limitations under the License.
 #include "absl/types/span.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
-#include "mlir/IR/MLIRContext.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/analysis/symbolic_map.h"
 #include "xla/hlo/analysis/tiling/tile.h"
@@ -42,21 +42,20 @@ limitations under the License.
 namespace xla {
 
 using ::llvm::SmallVector;
-using ::mlir::MLIRContext;
 
 OpTile GetTestTile(const TilingSpace& tiling_space,
                    absl::Span<const int64_t> shape) {
-  MLIRContext* mlir_context = tiling_space.mlir_context();
-  CHECK(mlir_context != nullptr);
+  SymbolicExprContext* context = tiling_space.symbolic_expr_context();
+  CHECK(context != nullptr);
   int64_t rank = shape.size();
   SmallVector<DimTile> dim_tiles;
   dim_tiles.reserve(rank);
   for (auto [index, dim] : llvm::enumerate(shape)) {
-    auto tid = CreateDimExpr(index, mlir_context);
-    auto ts = CreateSymbolExpr(index, mlir_context);
+    auto tid = CreateDimExpr(index, context);
+    auto ts = CreateSymbolExpr(index, context);
     dim_tiles.push_back(DimTile{tid * ts, ts,
-                                CreateSymbolicConstant(index + 1, mlir_context),
-                                CreateSymbolicConstant(dim, mlir_context)});
+                                CreateSymbolicConstant(index + 1, context),
+                                CreateSymbolicConstant(dim, context)});
   }
   return OpTile{tiling_space, std::move(dim_tiles)};
 }

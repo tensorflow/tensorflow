@@ -24,13 +24,14 @@ limitations under the License.
 
 #include "absl/base/nullability.h"
 #include "absl/types/span.h"
+#include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseMapInfo.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/Hashing.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/raw_ostream.h"
 #include "mlir/IR/MLIRContext.h"
-#include "mlir/Support/LLVM.h"
 #include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 
 namespace xla {

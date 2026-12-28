@@ -43,7 +43,7 @@ limitations under the License.
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/MathExtras.h"
-#include "mlir/IR/MLIRContext.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing_analysis.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/analysis/interval.h"
@@ -71,10 +71,9 @@ namespace {
 
 using ::llvm::ArrayRef;
 using ::llvm::SmallVector;
-using ::mlir::MLIRContext;
 
 DimTile GetDimTile(const TilingSpace::DimensionInfo& dim_info,
-                   MLIRContext* ctx) {
+                   SymbolicExprContext* ctx) {
   if (dim_info.tile_size.has_value()) {
     CHECK_GE(*dim_info.tile_size, 0)
         << "Concrete tile size cannot be negative.";
@@ -165,7 +164,7 @@ OpTile PropagateTileToOutputForBroadcastOpImpl(
     // the entire dimension.
     if (bcast_dim == bcast_dims.end()) {
       dim_tiles.push_back(
-          GetFullDimTile(output_dim, input_tile.mlir_context()));
+          GetFullDimTile(output_dim, input_tile.symbolic_expr_context()));
       continue;
     }
     dim_tiles.push_back(
@@ -258,7 +257,7 @@ absl::Status ConstrainOrVerifyConcatenateAlignment(
   //                       |   |   |   |   |   |   |   |   |   |
   //                       |<->| tile_span                      masked tile
 
-  mlir::MLIRContext* ctx = tiling_space.mlir_context();
+  SymbolicExprContext* ctx = tiling_space.symbolic_expr_context();
   const int64_t num_dims = tiling_space.num_dimensions();
   llvm::DenseMap<SymbolicExpr, SymbolicExpr> zero_map;
   for (int64_t d = 0; d < num_dims; ++d) {
@@ -685,8 +684,8 @@ Tiles PropagateTileToInputForSliceOp(const HloInstruction& slice,
   SmallVector<SymbolicExpr, 3> slice_offset_exprs;
   slice_offset_exprs.reserve(slice.shape().dimensions().size());
   for (int64_t slice_offset : slice.slice_starts()) {
-    slice_offset_exprs.push_back(
-        CreateSymbolicConstant(slice_offset, output_tile.mlir_context()));
+    slice_offset_exprs.push_back(CreateSymbolicConstant(
+        slice_offset, output_tile.symbolic_expr_context()));
   }
   auto operand_tile = Tiles{PropagateTileToInputForSliceImpl(
       slice_offset_exprs, slice.slice_strides(), output_tile)};
@@ -705,7 +704,7 @@ SmallVector<SymbolicExpr, 3> GetDynamicIndexOffsetExprs(
     const TilingSpace& tiling_space, const HloDynamicIndexInstruction& hlo,
     const OpTile& output_tile) {
   const int64_t first_index_operand_number = hlo.first_index_operand_number();
-  MLIRContext* ctx = output_tile.mlir_context();
+  SymbolicExprContext* ctx = output_tile.symbolic_expr_context();
   int64_t num_dim_tiles = output_tile.num_dim_tiles();
 
   SmallVector<SymbolicExpr, 3> slice_offset_exprs;
@@ -776,7 +775,7 @@ bool IsSliceTiledDynamicUpdateSlice(
 Tiles PropagateTileToInputForDynamicUpdateSliceOp(
     const TilingSpace& tiling_space,
     const HloDynamicUpdateSliceInstruction& dus, const OpTile& output_tile) {
-  MLIRContext* ctx = output_tile.mlir_context();
+  SymbolicExprContext* ctx = output_tile.symbolic_expr_context();
   const Shape& input_shape = dus.operand(0)->shape();
   const Shape& update_shape = dus.update()->shape();
   SmallVector<SymbolicExpr, 3> slice_offset_exprs =
@@ -887,7 +886,7 @@ absl::StatusOr<Tiles> PropagateTileToInputForGatherOp(
 
   // `ValidateGatherDimensionNumbers` enforces strictly ascending `offset_dims`.
   CHECK(absl::c_is_sorted(dnums.offset_dims()));
-  MLIRContext* ctx = output_tile.mlir_context();
+  SymbolicExprContext* ctx = output_tile.symbolic_expr_context();
   SmallVector<DimTile> batch_dim_tiles;
   int64_t next_offset_dim_idx = 0;
   for (int64_t out_dim = 0; out_dim < output_tile.num_dim_tiles(); ++out_dim) {
@@ -967,7 +966,7 @@ absl::StatusOr<Tiles> PropagateTileToInputForScatterOp(
   }
   const Shape& updates_shape = scatter.scatter_updates()[0]->shape();
   const Shape& indices_shape = scatter.scatter_indices()->shape();
-  MLIRContext* ctx = output_tile.mlir_context();
+  SymbolicExprContext* ctx = output_tile.symbolic_expr_context();
 
   // `scatter_updates` (`[N, U_0, ..., U_{R-1}]`): reconstruct tiles directly
   // from the scatter's updates dimensions in `tiling_space`.
@@ -1056,7 +1055,7 @@ Tiles PropagateTileToOutputForTransposeOp(const HloInstruction& transpose,
 
 Tiles PropagateTileThroughReverseOp(const HloReverseInstruction& reverse,
                                     const OpTile& tile) {
-  MLIRContext* ctx = tile.mlir_context();
+  SymbolicExprContext* ctx = tile.symbolic_expr_context();
   SmallVector<DimTile> dim_tiles(tile.dim_tiles().begin(),
                                  tile.dim_tiles().end());
   for (int64_t dim : reverse.dimensions()) {
@@ -1077,7 +1076,7 @@ Tiles PropagateTileThroughReverseOp(const HloReverseInstruction& reverse,
 Tiles PropagateTileToInputForDotOp(const TilingSpace& tiling_space,
                                    const HloInstruction& hlo,
                                    const OpTile& output_tile) {
-  MLIRContext* ctx = output_tile.mlir_context();
+  SymbolicExprContext* ctx = output_tile.symbolic_expr_context();
   const DotDimensionNumbers& dim_numbers = hlo.dot_dimension_numbers();
   absl::Span<const int64_t> lhs_contracting_dims(
       dim_numbers.lhs_contracting_dimensions());
@@ -1148,7 +1147,8 @@ Tiles PropagateTileToInputForDotOp(const TilingSpace& tiling_space,
 // Helper function for PropagateTileToInputForScaledDotOp to compute the
 // scale tile from the operand tile.
 OpTile ComputeTileForScale(const Shape& scale_shape, const Shape& operand_shape,
-                           const OpTile& operand_tile, MLIRContext* ctx) {
+                           const OpTile& operand_tile,
+                           SymbolicExprContext* ctx) {
   SmallVector<DimTile> scale_dim_tiles;
   scale_dim_tiles.reserve(scale_shape.dimensions().size());
   for (auto [dim, operand_dim_tile] :
@@ -1182,12 +1182,12 @@ Tiles PropagateTileToInputForScaledDotOp(const TilingSpace& tiling_space,
   Tiles operand_tiles =
       PropagateTileToInputForDotOp(tiling_space, hlo, output_tile);
 
-  auto lhs_scale_tile =
-      ComputeTileForScale(hlo.operand(2)->shape(), hlo.operand(0)->shape(),
-                          operand_tiles[0], output_tile.mlir_context());
-  auto rhs_scale_tile =
-      ComputeTileForScale(hlo.operand(3)->shape(), hlo.operand(1)->shape(),
-                          operand_tiles[1], output_tile.mlir_context());
+  auto lhs_scale_tile = ComputeTileForScale(
+      hlo.operand(2)->shape(), hlo.operand(0)->shape(), operand_tiles[0],
+      output_tile.symbolic_expr_context());
+  auto rhs_scale_tile = ComputeTileForScale(
+      hlo.operand(3)->shape(), hlo.operand(1)->shape(), operand_tiles[1],
+      output_tile.symbolic_expr_context());
 
   return {std::move(operand_tiles[0]), std::move(operand_tiles[1]),
           std::move(lhs_scale_tile), std::move(rhs_scale_tile)};
@@ -1221,7 +1221,7 @@ absl::StatusOr<Tiles> PropagateTileToInputForRaggedDotOp(
       ragged_dot->ragged_dot_dimension_numbers();
   const DotDimensionNumbers& dot_dims = ragged_dims.dot_dimension_numbers();
 
-  MLIRContext* ctx = output_tile.mlir_context();
+  SymbolicExprContext* ctx = output_tile.symbolic_expr_context();
   const int64_t num_dims = tiling_space.num_dimensions();
 
   absl::Span<const int64_t> lhs_contracting_dims(
@@ -1472,7 +1472,7 @@ absl::StatusOr<Tiles> PropagateTileToInputForRaggedDotOp(
 Tiles PropagateTileToInputForReduceOp(const TilingSpace& tiling_space,
                                       const HloReduceInstruction& reduce,
                                       const OpTile& output_tile) {
-  MLIRContext* ctx = output_tile.mlir_context();
+  SymbolicExprContext* ctx = output_tile.symbolic_expr_context();
   SmallVector<int64_t, 2> reduce_dims_ids(reduce.dimensions().begin(),
                                           reduce.dimensions().end());
 
@@ -1511,7 +1511,7 @@ DimTile PropagateDimTileToInputForReduceWindow(
     const TilingSpace& tiling_space,
     const HloReduceWindowInstruction& reduce_window, const OpTile& output_tile,
     int64_t dim) {
-  MLIRContext* ctx = output_tile.mlir_context();
+  SymbolicExprContext* ctx = output_tile.symbolic_expr_context();
   const WindowDimension& window_dim = reduce_window.window().dimensions(dim);
   const DimTile& result_dim_tile = output_tile.dim_tiles()[dim];
   DimTile simplified = result_dim_tile;
@@ -1701,7 +1701,7 @@ absl::Status PropagateTileThroughMinimalReshape(
     TilingSpace& tiling_space, const MinimalReshape& minimal_reshape,
     const Shape& source_shape, const Shape& target_shape,
     const OpTile& source_tile, llvm::SmallVector<DimTile>& target_dim_tiles) {
-  mlir::MLIRContext* mlir_context = tiling_space.mlir_context();
+  SymbolicExprContext* ctx = tiling_space.symbolic_expr_context();
   const DimensionRange& source_range = minimal_reshape.input_dim_ids;
   const DimensionRange& target_range = minimal_reshape.output_dim_ids;
   auto source_info =
@@ -1723,8 +1723,7 @@ absl::Status PropagateTileThroughMinimalReshape(
     // n-to-1 mapping of the "significant" dimensions (size > 1).
     case MinimalReshapeCategory::kCollapseShape: {
       llvm::SmallVector<SymbolicExpr> offsets, upper_bounds_inclusive;
-      SymbolicExpr total_tile_elements =
-          CreateSymbolicConstant(1, mlir_context);
+      SymbolicExpr total_tile_elements = CreateSymbolicConstant(1, ctx);
       for (const auto& dt : source_info.tiles) {
         offsets.push_back(dt.offset);
         total_tile_elements = total_tile_elements * dt.size;
@@ -1735,7 +1734,7 @@ absl::Status PropagateTileThroughMinimalReshape(
 
       int64_t target_id = target_info.ids[0];
       target_dim_tiles[target_id].offset =
-          LinearizeShape(source_info.dims, offsets, mlir_context);
+          LinearizeShape(source_info.dims, offsets, ctx);
       // The linear stride of the collapsed dimension is the step of the
       // innermost tiled dimension (with tile size > 1) multiplied by the sizes
       // of all dimensions inner to it.
@@ -1751,9 +1750,7 @@ absl::Status PropagateTileThroughMinimalReshape(
       target_dim_tiles[target_id].stride = collapsed_stride;
       target_dim_tiles[target_id].size = total_tile_elements;
       target_dim_tiles[target_id].upper_bound =
-          LinearizeShape(source_info.dims, upper_bounds_inclusive,
-                         mlir_context) +
-          1;
+          LinearizeShape(source_info.dims, upper_bounds_inclusive, ctx) + 1;
 
       if (tiling_space.IsSymbolic()) {
         AddCollapseReshapeConstraint(tiling_space, source_info.dims,
@@ -1791,17 +1788,15 @@ absl::Status PropagateTileThroughMinimalReshape(
         }
       }
       llvm::SmallVector<SymbolicExpr> offsets =
-          DelinearizeIndex(target_info.dims, source_dt.offset, mlir_context);
+          DelinearizeIndex(target_info.dims, source_dt.offset, ctx);
       llvm::SmallVector<SymbolicExpr> upper_bounds_inclusive = DelinearizeIndex(
           target_info.dims,
-          source_dt.offset + (source_dt.size - 1) * source_dt.stride,
-          mlir_context);
+          source_dt.offset + (source_dt.size - 1) * source_dt.stride, ctx);
 
       for (int i = 0; i < static_cast<int>(target_info.ids.size()); ++i) {
         int64_t target_id = target_info.ids[i];
         target_dim_tiles[target_id].offset = offsets[i];
-        target_dim_tiles[target_id].stride =
-            CreateSymbolicConstant(1, mlir_context);
+        target_dim_tiles[target_id].stride = CreateSymbolicConstant(1, ctx);
         target_dim_tiles[target_id].size =
             upper_bounds_inclusive[i] - offsets[i] + 1;
         target_dim_tiles[target_id].upper_bound = upper_bounds_inclusive[i] + 1;
@@ -1865,9 +1860,9 @@ absl::StatusOr<OpTile> PropagateTileThroughReshape(TilingSpace& tiling_space,
   ABSL_RETURN_IF_ERROR(IsSupportedReshape(reshapes));
   SmallVector<DimTile> target_dim_tiles;
   target_dim_tiles.reserve(reshape_dims.size());
-  mlir::MLIRContext* mlir_context = tiling_space.mlir_context();
+  SymbolicExprContext* ctx = tiling_space.symbolic_expr_context();
   for (int64_t dim_size : reshape_dims) {
-    target_dim_tiles.push_back(GetFullDimTile(dim_size, mlir_context));
+    target_dim_tiles.push_back(GetFullDimTile(dim_size, ctx));
   }
   for (const auto& minimal_reshape : reshapes) {
     ABSL_RETURN_IF_ERROR(PropagateTileThroughMinimalReshape(
@@ -1991,7 +1986,8 @@ absl::Status EnforceUnitStride(
       ConstraintExpression({*remapped_stride, Interval{1, 1}});
   constraint.Simplify();
   tiling_space.AddConstraint(constraint);
-  dim_tile.stride = CreateSymbolicConstant(1, dim_tile.stride.GetContext());
+  dim_tile.stride =
+      CreateSymbolicConstant(1, dim_tile.stride.GetSymbolicExprContext());
   return absl::OkStatus();
 }
 
@@ -2053,8 +2049,8 @@ absl::StatusOr<Tiles> PropagateTileToInputForReduceScatterOp(
                                          output_tile.constraints(),
                                          "reduce-scatter"));
   }
-  SymbolicExpr replica_id =
-      CreateDimExpr(replica_dim_info.id.value(), tiling_space.mlir_context());
+  SymbolicExpr replica_id = CreateDimExpr(replica_dim_info.id.value(),
+                                          tiling_space.symbolic_expr_context());
   scatter_tile.offset = (scatter_tile.offset + replica_id * shard_size -
                          replica_id * scatter_tile.size)
                             .Canonicalize();
@@ -2095,7 +2091,7 @@ Tiles PropagateAllGatherTile(const OpTile& output_tile, int64_t gather_dim,
                              int64_t local_size, int64_t output_dim_size,
                              int64_t num_replicas) {
   const DimTile& output_dim_tile = output_tile.dim_tiles()[gather_dim];
-  mlir::MLIRContext* ctx = output_tile.mlir_context();
+  SymbolicExprContext* ctx = output_tile.symbolic_expr_context();
   // `offset % local_size` maps an output offset into `[0, local_size)`.
   // However, if the variadic schedule padded this tile past `output_dim_size`
   // (e.g., offset = 5 when local_size = 2 and output_dim_size = 4), `5 % 2 =
@@ -2231,15 +2227,16 @@ absl::StatusOr<Tiles> PropagateTileToInputForAllToAllOp(
 
   for (int64_t i = 0; i < output_tile.num_dim_tiles(); ++i) {
     if (i == split_dim) {
-      input_dim_tiles.push_back(DimTile{
-          input_offset, split_dim_tile.size, split_dim_tile.stride,
-          CreateSymbolicConstant(shard_size, output_tile.mlir_context())});
+      input_dim_tiles.push_back(
+          DimTile{input_offset, split_dim_tile.size, split_dim_tile.stride,
+                  CreateSymbolicConstant(shard_size,
+                                         output_tile.symbolic_expr_context())});
     } else {
       input_dim_tiles.push_back(output_tile.dim_tiles()[i]);
     }
   }
 
-  mlir::MLIRContext* ctx = output_tile.mlir_context();
+  SymbolicExprContext* ctx = output_tile.symbolic_expr_context();
   llvm::SmallVector<DimTile> replica_id_dim_tiles =
       llvm::to_vector(output_tile.replica_ids());
   replica_id_dim_tiles.push_back(DimTile{

@@ -21,6 +21,7 @@ limitations under the License.
 #include <string>
 #include <utility>
 
+#include "absl/base/nullability.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/types/span.h"
@@ -31,6 +32,7 @@ limitations under the License.
 #include "llvm/Support/raw_ostream.h"
 #include "mlir/IR/MLIRContext.h"
 #include "xla/hlo/analysis/indexing/symbolic_expr.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing/symbolic_map_serialization.h"
 
 namespace xla {
@@ -40,7 +42,12 @@ namespace {
 // ...)`, so symbol IDs do not depend on the number of dimensions.
 constexpr VariableID kSymbolOffset = VariableID{1} << 30;
 
-llvm::SmallVector<SymbolicExpr> CreateVariableRange(mlir::MLIRContext* ctx,
+SymbolicExprContext* absl_nullable ResolveContext(
+    mlir::MLIRContext* absl_nullable ctx) {
+  return ctx != nullptr ? GetSymbolicExprContext(ctx) : nullptr;
+}
+
+llvm::SmallVector<SymbolicExpr> CreateVariableRange(SymbolicExprContext* ctx,
                                                     int64_t n,
                                                     int64_t offset = 0) {
   llvm::SmallVector<SymbolicExpr> replacements;
@@ -72,9 +79,13 @@ bool IsValidDimId(int64_t dim_id) {
   return dim_id >= 0 && dim_id < kSymbolOffset;
 }
 
-SymbolicExpr CreateDimExpr(unsigned dim_id, mlir::MLIRContext* context) {
+SymbolicExpr CreateDimExpr(unsigned dim_id, SymbolicExprContext* context) {
   CHECK(IsValidDimId(dim_id));
   return CreateSymbolicVariable(dim_id, context);
+}
+
+SymbolicExpr CreateDimExpr(unsigned dim_id, mlir::MLIRContext* context) {
+  return CreateDimExpr(dim_id, GetSymbolicExprContext(context));
 }
 
 bool IsDimension(SymbolicExpr expr, int64_t num_dims) {
@@ -129,8 +140,8 @@ std::optional<int64_t> SafeEvaluateSymbolicExpr(
       expr, {{0, dim_values}, {kSymbolOffset, sym_values}});
 }
 
-SymbolicMap::SymbolicMap(mlir::MLIRContext* ctx, int64_t num_dimensions,
-                         int64_t num_symbols,
+SymbolicMap::SymbolicMap(SymbolicExprContext* absl_nullable ctx,
+                         int64_t num_dimensions, int64_t num_symbols,
                          llvm::SmallVector<SymbolicExpr> exprs)
     : ctx_(ctx),
       num_dimensions_(num_dimensions),
@@ -139,17 +150,30 @@ SymbolicMap::SymbolicMap(mlir::MLIRContext* ctx, int64_t num_dimensions,
   CHECK_LE(num_dimensions_, kSymbolOffset);
 }
 
-/*static*/ SymbolicMap SymbolicMap::Get(mlir::MLIRContext* ctx,
+/*static*/ SymbolicMap SymbolicMap::Get(SymbolicExprContext* ctx,
                                         int64_t num_dimensions,
                                         int64_t num_symbols,
                                         llvm::SmallVector<SymbolicExpr> exprs) {
   return SymbolicMap(ctx, num_dimensions, num_symbols, std::move(exprs));
 }
 
+/*static*/ SymbolicMap SymbolicMap::Get(mlir::MLIRContext* ctx,
+                                        int64_t num_dimensions,
+                                        int64_t num_symbols,
+                                        llvm::SmallVector<SymbolicExpr> exprs) {
+  return SymbolicMap(ResolveContext(ctx), num_dimensions, num_symbols,
+                     std::move(exprs));
+}
+
 /*static*/ SymbolicMap SymbolicMap::GetMultiDimIdentityMap(
-    int64_t num_dimensions, mlir::MLIRContext* ctx) {
+    int64_t num_dimensions, SymbolicExprContext* ctx) {
   return SymbolicMap(ctx, num_dimensions, /*num_symbols=*/0,
                      CreateVariableRange(ctx, num_dimensions));
+}
+
+/*static*/ SymbolicMap SymbolicMap::GetMultiDimIdentityMap(
+    int64_t num_dimensions, mlir::MLIRContext* ctx) {
+  return GetMultiDimIdentityMap(num_dimensions, ResolveContext(ctx));
 }
 
 std::string SymbolicMap::ToString() const {
@@ -390,8 +414,8 @@ SymbolicMap CompressDims(const SymbolicMap& map,
   int64_t current_new_dim_idx = 0;
   for (int i = 0; i < map.GetNumDims(); ++i) {
     if (!unused_dims[i]) {
-      dim_replacements[i] =
-          CreateSymbolicVariable(current_new_dim_idx++, map.GetContext());
+      dim_replacements[i] = CreateSymbolicVariable(
+          current_new_dim_idx++, map.GetSymbolicExprContext());
     }
   }
 
@@ -424,7 +448,7 @@ SymbolicMap CompressSymbols(const SymbolicMap& map,
   for (int i = 0; i < map.GetNumSymbols(); ++i) {
     if (!unused_symbols[i]) {
       sym_replacements[i] =
-          CreateSymbolExpr(current_new_sym_idx++, map.GetContext());
+          CreateSymbolExpr(current_new_sym_idx++, map.GetSymbolicExprContext());
     }
   }
   CHECK_EQ(current_new_sym_idx, new_num_symbols);

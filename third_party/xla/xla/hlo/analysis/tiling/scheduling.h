@@ -23,6 +23,7 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "llvm/ADT/MapVector.h"
 #include "mlir/IR/MLIRContext.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/interval.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/analysis/tiling/tiled_hlo.h"
@@ -139,6 +140,10 @@ struct BlockTiles {
 // count = 2.
 //  - `first` and `count` take the block's phase-local id as dimension 0.
 //  - `options.group_dim` is ignored.
+absl::StatusOr<BlockTiles> GetBlockTiles(
+    const BlockRangeScheduleOptions& options, int64_t tiles_per_group,
+    SymbolicExprContext* ctx);
+// Requires RegisterSymbolicExprStorage(ctx).
 absl::StatusOr<BlockTiles> GetBlockTiles(
     const BlockRangeScheduleOptions& options, int64_t tiles_per_group,
     mlir::MLIRContext* ctx);

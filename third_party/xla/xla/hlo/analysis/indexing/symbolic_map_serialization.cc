@@ -38,6 +38,7 @@ limitations under the License.
 #include "llvm/Support/raw_ostream.h"
 #include "mlir/IR/MLIRContext.h"
 #include "xla/hlo/analysis/indexing/symbolic_expr.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing/symbolic_map.h"
 
 namespace xla {
@@ -194,11 +195,11 @@ void PrintImpl(SymbolicExpr expr, llvm::raw_ostream& os,
 // Helper class to manage the state of the SymbolicExpr parser.
 class SymbolicExprParserImpl {
  public:
-  SymbolicExprParserImpl(absl::string_view str, mlir::MLIRContext* context)
+  SymbolicExprParserImpl(absl::string_view str, SymbolicExprContext* context)
       : remaining_str_(str), context_(context) {}
 
   SymbolicExprParserImpl(
-      absl::string_view str, mlir::MLIRContext* context,
+      absl::string_view str, SymbolicExprContext* context,
       const llvm::DenseMap<llvm::StringRef, SymbolicExpr>* variable_map)
       : remaining_str_(str), context_(context), variable_map_(variable_map) {}
 
@@ -448,14 +449,14 @@ class SymbolicExprParserImpl {
   }
 
   absl::string_view remaining_str_;
-  mlir::MLIRContext* context_;
+  SymbolicExprContext* context_;
   const llvm::DenseMap<llvm::StringRef, SymbolicExpr>* variable_map_ = nullptr;
 };
 
 // Helper class to manage the state of the SymbolicMap parser.
 class SymbolicMapParserImpl {
  public:
-  SymbolicMapParserImpl(absl::string_view str, mlir::MLIRContext* context)
+  SymbolicMapParserImpl(absl::string_view str, SymbolicExprContext* context)
       : remaining_str_(str), context_(context) {}
 
   SymbolicMap Parse() {
@@ -603,7 +604,7 @@ class SymbolicMapParserImpl {
   }
 
   absl::string_view remaining_str_;
-  mlir::MLIRContext* context_;
+  SymbolicExprContext* context_;
   int64_t num_dims_ = 0;
   int64_t num_symbols_ = 0;
   llvm::DenseMap<llvm::StringRef, SymbolicExpr> variable_map_;
@@ -687,13 +688,19 @@ void Print(const SymbolicMap& map, llvm::raw_ostream& os) {
 }
 
 SymbolicMap ParseSymbolicMap(absl::string_view serialized_symbolic_map,
+                             SymbolicExprContext* context) {
+  return SymbolicMapParserImpl(serialized_symbolic_map, context).Parse();
+}
+
+SymbolicMap ParseSymbolicMap(absl::string_view serialized_symbolic_map,
                              mlir::MLIRContext* mlir_context) {
-  return SymbolicMapParserImpl(serialized_symbolic_map, mlir_context).Parse();
+  return ParseSymbolicMap(serialized_symbolic_map,
+                          GetSymbolicExprContext(mlir_context));
 }
 
 SymbolicMap ParseSymbolicMapAndAdvance(absl::string_view* map_str,
-                                       mlir::MLIRContext* mlir_context) {
-  SymbolicMapParserImpl parser(*map_str, mlir_context);
+                                       SymbolicExprContext* context) {
+  SymbolicMapParserImpl parser(*map_str, context);
   SymbolicMap map = parser.ParsePartial();
   if (map) {
     *map_str = parser.GetRemainingStr();
@@ -701,36 +708,55 @@ SymbolicMap ParseSymbolicMapAndAdvance(absl::string_view* map_str,
   return map;
 }
 
+SymbolicMap ParseSymbolicMapAndAdvance(absl::string_view* map_str,
+                                       mlir::MLIRContext* mlir_context) {
+  return ParseSymbolicMapAndAdvance(map_str,
+                                    GetSymbolicExprContext(mlir_context));
+}
+
+SymbolicExpr ParseSymbolicExpr(absl::string_view expr_str,
+                               SymbolicExprContext* context,
+                               std::optional<int64_t> num_dims) {
+  return ParseSymbolicExprAndAdvance(&expr_str, context, num_dims);
+}
+
 SymbolicExpr ParseSymbolicExpr(absl::string_view expr_str,
                                mlir::MLIRContext* mlir_context,
                                std::optional<int64_t> num_dims) {
-  return ParseSymbolicExprAndAdvance(&expr_str, mlir_context, num_dims);
+  return ParseSymbolicExpr(expr_str, GetSymbolicExprContext(mlir_context),
+                           num_dims);
+}
+
+SymbolicExpr ParseSymbolicExpr(
+    absl::string_view expr_str, SymbolicExprContext* context,
+    const llvm::DenseMap<llvm::StringRef, SymbolicExpr>& variable_map) {
+  return ParseSymbolicExprAndAdvance(&expr_str, context, variable_map);
 }
 
 SymbolicExpr ParseSymbolicExpr(
     absl::string_view expr_str, mlir::MLIRContext* mlir_context,
     const llvm::DenseMap<llvm::StringRef, SymbolicExpr>& variable_map) {
-  return ParseSymbolicExprAndAdvance(&expr_str, mlir_context, variable_map);
+  return ParseSymbolicExpr(expr_str, GetSymbolicExprContext(mlir_context),
+                           variable_map);
 }
 
 bool ParseSymbolicExprs(llvm::ArrayRef<std::string> dim_var_names,
                         llvm::ArrayRef<std::string> symbol_var_names,
                         llvm::ArrayRef<std::string> expr_strs,
-                        mlir::MLIRContext* mlir_context,
+                        SymbolicExprContext* context,
                         llvm::SmallVectorImpl<SymbolicExpr>& symbolic_exprs) {
   llvm::DenseMap<llvm::StringRef, SymbolicExpr> variable_map;
   for (int i = 0; i < dim_var_names.size(); ++i) {
-    variable_map[llvm::StringRef(dim_var_names[i])] =
-        CreateDimExpr(i, mlir_context);
+    variable_map[llvm::StringRef(dim_var_names[i])] = CreateDimExpr(i, context);
   }
   for (int i = 0; i < symbol_var_names.size(); ++i) {
     variable_map[llvm::StringRef(symbol_var_names[i])] =
-        CreateSymbolExpr(i, mlir_context);
+        CreateSymbolExpr(i, context);
   }
 
   symbolic_exprs.reserve(expr_strs.size());
   for (const auto& expr_str : expr_strs) {
-    SymbolicExpr expr = ParseSymbolicExpr(expr_str, mlir_context, variable_map);
+    SymbolicExpr expr = ParseSymbolicExpr(expr_str, context, variable_map);
     if (!expr) {
       llvm::errs() << "Failed to parse symbolic expression: " << expr_str
                    << "\n";
@@ -741,10 +767,38 @@ bool ParseSymbolicExprs(llvm::ArrayRef<std::string> dim_var_names,
   return true;
 }
 
+bool ParseSymbolicExprs(llvm::ArrayRef<std::string> dim_var_names,
+                        llvm::ArrayRef<std::string> symbol_var_names,
+                        llvm::ArrayRef<std::string> expr_strs,
+                        mlir::MLIRContext* mlir_context,
+                        llvm::SmallVectorImpl<SymbolicExpr>& symbolic_exprs) {
+  return ParseSymbolicExprs(dim_var_names, symbol_var_names, expr_strs,
+                            GetSymbolicExprContext(mlir_context),
+                            symbolic_exprs);
+}
+
+SymbolicExpr ParseSymbolicExprAndAdvance(absl::string_view* expr_str,
+                                         SymbolicExprContext* context,
+                                         std::optional<int64_t> num_dims) {
+  SymbolicExprParserImpl parser(*expr_str, context);
+  SymbolicExpr expr = parser.ParsePartial();
+  if (expr) {
+    *expr_str = parser.GetRemainingStr();
+  }
+  return expr;
+}
+
 SymbolicExpr ParseSymbolicExprAndAdvance(absl::string_view* expr_str,
                                          mlir::MLIRContext* mlir_context,
                                          std::optional<int64_t> num_dims) {
-  SymbolicExprParserImpl parser(*expr_str, mlir_context);
+  return ParseSymbolicExprAndAdvance(
+      expr_str, GetSymbolicExprContext(mlir_context), num_dims);
+}
+
+SymbolicExpr ParseSymbolicExprAndAdvance(
+    absl::string_view* expr_str, SymbolicExprContext* context,
+    const llvm::DenseMap<llvm::StringRef, SymbolicExpr>& variable_map) {
+  SymbolicExprParserImpl parser(*expr_str, context, &variable_map);
   SymbolicExpr expr = parser.ParsePartial();
   if (expr) {
     *expr_str = parser.GetRemainingStr();
@@ -755,12 +809,8 @@ SymbolicExpr ParseSymbolicExprAndAdvance(absl::string_view* expr_str,
 SymbolicExpr ParseSymbolicExprAndAdvance(
     absl::string_view* expr_str, mlir::MLIRContext* mlir_context,
     const llvm::DenseMap<llvm::StringRef, SymbolicExpr>& variable_map) {
-  SymbolicExprParserImpl parser(*expr_str, mlir_context, &variable_map);
-  SymbolicExpr expr = parser.ParsePartial();
-  if (expr) {
-    *expr_str = parser.GetRemainingStr();
-  }
-  return expr;
+  return ParseSymbolicExprAndAdvance(
+      expr_str, GetSymbolicExprContext(mlir_context), variable_map);
 }
 
 }  // namespace xla

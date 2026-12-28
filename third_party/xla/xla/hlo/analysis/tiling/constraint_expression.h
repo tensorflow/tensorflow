@@ -51,8 +51,9 @@ class ConstraintExpression {
     Interval interval;
 
     bool operator==(const Constraint& other) const {
-      CHECK_EQ(expr.GetContext(), other.expr.GetContext())
-          << "SymbolicExpr should be from the same MLIRContext.";
+      CHECK_EQ(expr.GetSymbolicExprContext(),
+               other.expr.GetSymbolicExprContext())
+          << "SymbolicExpr should be from the same SymbolicExprContext.";
       return expr == other.expr && interval == other.interval;
     }
   };
@@ -101,7 +102,7 @@ class ConstraintExpression {
   // structural clause representation (order-sensitive). Call `Simplify()` on
   // both operands first to compare structurally identical expressions
   // regardless of clause order. Requires both expressions to use the same
-  // `MLIRContext`.
+  // `SymbolicExprContext`.
   friend bool operator==(const ConstraintExpression& lhs,
                          const ConstraintExpression& rhs) = default;
 

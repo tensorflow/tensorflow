@@ -21,8 +21,8 @@ limitations under the License.
 #include <vector>
 
 #include "absl/types/span.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/hlo/analysis/indexing/indexing_map.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/shape.h"
 
 namespace xla {
@@ -34,7 +34,7 @@ IndexingMap ComputePadIndexingMap(absl::Span<const int64_t> output_dims,
                                   absl::Span<const int64_t> padding_low,
                                   absl::Span<const int64_t> padding_high,
                                   absl::Span<const int64_t> padding_interior,
-                                  mlir::MLIRContext* mlir_context);
+                                  SymbolicExprContext* context);
 
 // Computes the indexing map for a window-based operation (e.g. ReduceWindow,
 // Convolution).
@@ -45,39 +45,39 @@ IndexingMap ComposeWindowIndexingMap(absl::Span<const int64_t> input_dims,
                                      absl::Span<const int64_t> window_dilations,
                                      absl::Span<const int64_t> base_dilations,
                                      absl::Span<const int64_t> padding,
-                                     mlir::MLIRContext* mlir_context);
+                                     SymbolicExprContext* context);
 
 // Creates an elementwise indexing for num_operands operands with the given
 // output shape. All operands use an identity mapping.
-HloInstructionIndexing CreateElementwiseIndexing(
-    int64_t num_operands, const Shape& output_shape,
-    mlir::MLIRContext* mlir_context);
+HloInstructionIndexing CreateElementwiseIndexing(int64_t num_operands,
+                                                 const Shape& output_shape,
+                                                 SymbolicExprContext* context);
 
 // Creates a scalar (empty) indexing map for the given output shape.
 // Used for scalar operands like init values or padding values.
 IndexingMap CreateScalarIndexingMap(const Shape& output_shape,
-                                    mlir::MLIRContext* mlir_context);
+                                    SymbolicExprContext* context);
 
 IndexingMap ComputeBroadcastIndexingMap(
     absl::Span<const int64_t> output_dims,
-    absl::Span<const int64_t> broadcast_dims, mlir::MLIRContext* mlir_context);
+    absl::Span<const int64_t> broadcast_dims, SymbolicExprContext* context);
 
 IndexingMap ComputeSliceIndexingMap(absl::Span<const int64_t> output_shape_dims,
                                     absl::Span<const int64_t> slice_starts,
                                     absl::Span<const int64_t> slice_strides,
-                                    mlir::MLIRContext* mlir_context);
+                                    SymbolicExprContext* context);
 
 IndexingMap ComputeReverseIndexingMap(
     absl::Span<const int64_t> output_shape_dims,
-    absl::Span<const int64_t> reverse_dims, mlir::MLIRContext* mlir_context);
+    absl::Span<const int64_t> reverse_dims, SymbolicExprContext* context);
 
 SymbolicMap ComputeTransposeIndexingMap(absl::Span<const int64_t> permutation,
-                                        mlir::MLIRContext* mlir_context);
+                                        SymbolicExprContext* context);
 
 HloInstructionIndexing ComputeConcatenateIndexing(
     int64_t rank, int64_t concat_dim, absl::Span<const int64_t> output_dims,
     const std::vector<int64_t>& operand_concat_dim_sizes,
-    mlir::MLIRContext* mlir_context);
+    SymbolicExprContext* context);
 
 // Computes indexing maps for DotGeneral operands.
 // Returns a pair of (lhs_indexing_map, rhs_indexing_map).
@@ -88,13 +88,13 @@ std::pair<IndexingMap, IndexingMap> ComputeDotOperandsIndexing(
     absl::Span<const int64_t> rhs_batch_dims,
     absl::Span<const int64_t> lhs_contracting_dims,
     absl::Span<const int64_t> rhs_contracting_dims,
-    mlir::MLIRContext* mlir_context);
+    SymbolicExprContext* context);
 
 // Computes indexing map for reduce input operands.
 IndexingMap ComputeReduceInputIndexingMap(absl::Span<const int64_t> input_dims,
                                           absl::Span<const int64_t> output_dims,
                                           absl::Span<const int64_t> reduce_dims,
-                                          mlir::MLIRContext* mlir_context);
+                                          SymbolicExprContext* context);
 
 }  // namespace xla
 

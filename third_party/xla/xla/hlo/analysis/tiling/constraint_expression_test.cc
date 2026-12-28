@@ -23,6 +23,7 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/types/span.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing_test_utils.h"
 #include "xla/hlo/analysis/interval.h"
 #include "xla/hlo/analysis/symbolic_map_serialization.h"
@@ -46,7 +47,7 @@ class ConstraintExpressionTest : public IndexingTestBase {
  public:
   ConstraintExpression::Constraint GetConstraint(const std::string& string_expr,
                                                  int64_t lower, int64_t upper) {
-    return {ParseSymbolicExpr(string_expr, &mlir_context_),
+    return {ParseSymbolicExpr(string_expr, &symbolic_expr_context_),
             Interval{lower, upper}};
   }
   ConstraintExpression Simplify(ConstraintExpression constraints) {
@@ -471,6 +472,16 @@ TEST_F(ConstraintExpressionTest,
       GetConstraint("v1", 1, 4) && GetConstraint("v2", 1, 8);
   EXPECT_TRUE(
       constraints.ExtractNecessaryConstraintsForVar(0).IsAlwaysSatisfied());
+}
+
+using ConstraintExpressionDeathTest = ConstraintExpressionTest;
+
+TEST_F(ConstraintExpressionDeathTest, DifferentSymbolicExprContextsCheckFail) {
+  SymbolicExprContext other_context;
+  Constraint c1 = GetConstraint("v0", 0, 4);
+  Constraint c2{ParseSymbolicExpr("v1", &other_context), Interval{0, 4}};
+  EXPECT_DEATH(static_cast<void>(c1 == c2), "same SymbolicExprContext");
+  EXPECT_DEATH(Simplify(c1 && c2), "same SymbolicExprContext");
 }
 
 }  // namespace

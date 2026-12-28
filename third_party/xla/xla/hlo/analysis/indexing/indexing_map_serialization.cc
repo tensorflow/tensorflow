@@ -40,6 +40,7 @@ limitations under the License.
 #include "mlir/IR/MLIRContext.h"
 #include "xla/hlo/analysis/indexing/indexing_map.h"
 #include "xla/hlo/analysis/indexing/symbolic_expr.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing/symbolic_map.h"
 #include "xla/hlo/analysis/indexing/symbolic_map_serialization.h"
 #include "xla/hlo/analysis/interval.h"
@@ -425,6 +426,11 @@ std::string GetRTVarName(int64_t rt_id, absl::string_view rt_name = "") {
 
 std::optional<IndexingMap> ParseIndexingMap(llvm::StringRef input,
                                             mlir::MLIRContext* mlir_context) {
+  return ParseIndexingMap(input, GetSymbolicExprContext(mlir_context));
+}
+
+std::optional<IndexingMap> ParseIndexingMap(llvm::StringRef input,
+                                            SymbolicExprContext* context) {
   Parser parser(input);
 
   // Parse variable names.
@@ -457,7 +463,7 @@ std::optional<IndexingMap> ParseIndexingMap(llvm::StringRef input,
       llvm::errs() << "Expected an empty indexing map\n";
       return std::nullopt;
     }
-    return IndexingMap{SymbolicMap::Get(mlir_context),
+    return IndexingMap{SymbolicMap::Get(context),
                        /*dimensions=*/{}, /*range_vars=*/{}, /*rt_vars=*/{}};
   }
 
@@ -560,7 +566,7 @@ std::optional<IndexingMap> ParseIndexingMap(llvm::StringRef input,
 
   SmallVector<SymbolicExpr> symbolic_exprs;
   if (!ParseSymbolicExprs(dim_var_names, symbol_var_names, symbolic_expr_strs,
-                          mlir_context, symbolic_exprs)) {
+                          context, symbolic_exprs)) {
     llvm::errs() << "Failed to parse symbolic expressions\n";
     return std::nullopt;
   }
@@ -576,7 +582,7 @@ std::optional<IndexingMap> ParseIndexingMap(llvm::StringRef input,
        llvm::zip(constraint_exprs, constraint_bounds)) {
     constraints.push_back(std::make_pair(expr, bounds));
   }
-  auto symbolic_map = SymbolicMap::Get(mlir_context, dim_vars.size(),
+  auto symbolic_map = SymbolicMap::Get(context, dim_vars.size(),
                                        range_vars.size() + rt_vars.size(),
                                        llvm::to_vector(symbolic_map_results));
   return IndexingMap{symbolic_map, std::move(dim_vars), std::move(range_vars),

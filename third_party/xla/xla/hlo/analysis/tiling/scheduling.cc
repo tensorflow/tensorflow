@@ -41,6 +41,7 @@ limitations under the License.
 #include "llvm/ADT/Sequence.h"
 #include "llvm/ADT/SmallVector.h"
 #include "mlir/IR/MLIRContext.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing/symbolic_map_serialization.h"
 #include "xla/hlo/analysis/indexing_analysis.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
@@ -515,7 +516,7 @@ absl::StatusOr<llvm::SmallVector<RootDims, 2>> BuildRootsForIndependentOutputs(
 
 // TODO(b/579307586): Remove once variadic collectives use StagedKernelPlan.
 absl::StatusOr<Schedule> BuildIndependentOutputsSchedule(
-    mlir::MLIRContext* ctx, const TilingSpace& tiling_space,
+    SymbolicExprContext* ctx, const TilingSpace& tiling_space,
     const IndependentOutputsInfo& info, llvm::ArrayRef<RootDims> roots,
     int64_t max_tiles, SymbolicExpr global_tile_id) {
   Schedule schedule;
@@ -589,7 +590,7 @@ absl::StatusOr<Schedule> BuildIndependentOutputsSchedule(
 absl::StatusOr<Schedule> GetIndependentOutputsSchedule(
     const TiledHloComputation& tiled_computation,
     const IndependentOutputsInfo& info, SymbolicExpr global_tile_id) {
-  mlir::MLIRContext* ctx = tiled_computation.GetMLIRContext();
+  SymbolicExprContext* ctx = tiled_computation.GetSymbolicExprContext();
   using Roots = llvm::SmallVector<RootDims, 2>;
   ABSL_ASSIGN_OR_RETURN(Roots roots,
                    BuildRootsForIndependentOutputs(tiled_computation, info));
@@ -680,7 +681,7 @@ absl::StatusOr<Schedule> MakeRowMajorSchedule(
   dim_ids.append(parallel_dim_ids);
   ABSL_ASSIGN_OR_RETURN(const int64_t num_tiles, CheckedProduct(block_counts));
   llvm::SmallVector<SymbolicExpr, 4> delinearized_pid = DelinearizeIndex(
-      block_counts, global_tile_id, tiled_computation.GetMLIRContext());
+      block_counts, global_tile_id, tiled_computation.GetSymbolicExprContext());
   Schedule schedule;
   for (const auto& [dim_id, expr] : llvm::zip(dim_ids, delinearized_pid)) {
     schedule.dim_id_to_pid_expr[dim_id] = expr;
@@ -701,7 +702,7 @@ absl::StatusOr<Schedule> MakeRowMajorSchedule(
 absl::StatusOr<Schedule> MakeGroupedSchedule(
     absl::Span<const int64_t> parallel_dim_block_counts,
     absl::Span<const int64_t> parallel_dim_ids, SymbolicExpr global_tile_id,
-    int32_t num_groups, int64_t group_dim, mlir::MLIRContext* ctx) {
+    int32_t num_groups, int64_t group_dim, SymbolicExprContext* ctx) {
   const int64_t num_parallel = parallel_dim_block_counts.size();
   const int64_t inner_group_tiles =
       parallel_dim_block_counts[group_dim] / num_groups;
@@ -735,7 +736,7 @@ absl::StatusOr<Schedule> GetScheduleForTileId(
     return absl::InvalidArgumentError(
         "Expected tile sizes to be assigned at this point.");
   }
-  mlir::MLIRContext* ctx = tiled_computation.GetMLIRContext();
+  SymbolicExprContext* ctx = tiled_computation.GetSymbolicExprContext();
   ABSL_ASSIGN_OR_RETURN(IndependentOutputsInfo independent_outputs_info,
                    BuildIndependentOutputsInfo(tiled_computation));
 
@@ -807,7 +808,7 @@ absl::StatusOr<BlockTiles> BalanceTilesInGroup(SymbolicExpr index_in_group,
                                                int64_t pids_per_group,
                                                int64_t tiles_per_group,
                                                int64_t start_block,
-                                               mlir::MLIRContext* ctx) {
+                                               SymbolicExprContext* ctx) {
   const int64_t q = tiles_per_group / pids_per_group;
   const int64_t rem = tiles_per_group % pids_per_group;
   const int64_t max_tiles = q + (rem > 0 ? 1 : 0);
@@ -839,7 +840,7 @@ absl::StatusOr<Schedule> GetSchedule(
     return absl::InvalidArgumentError(absl::StrFormat(
         "Expected positive num_tiles_per_pid, got %d.", num_tiles_per_pid));
   }
-  mlir::MLIRContext* ctx = tiled_computation.GetMLIRContext();
+  SymbolicExprContext* ctx = tiled_computation.GetSymbolicExprContext();
   SymbolicExpr program_id = CreateDimExpr(0, ctx);
   SymbolicExpr first_tile = program_id * num_tiles_per_pid;
   SymbolicExpr global_tile_id =
@@ -863,6 +864,12 @@ absl::StatusOr<Schedule> GetSchedule(
 absl::StatusOr<BlockTiles> GetBlockTiles(
     const BlockRangeScheduleOptions& options, int64_t tiles_per_group,
     mlir::MLIRContext* ctx) {
+  return GetBlockTiles(options, tiles_per_group, GetSymbolicExprContext(ctx));
+}
+
+absl::StatusOr<BlockTiles> GetBlockTiles(
+    const BlockRangeScheduleOptions& options, int64_t tiles_per_group,
+    SymbolicExprContext* ctx) {
   ABSL_RETURN_IF_ERROR(ValidateNumPidsOptions(options));
   if (tiles_per_group < 0) {
     return absl::InvalidArgumentError(absl::StrFormat(
@@ -881,7 +888,7 @@ absl::StatusOr<Schedule> GetScheduleForNumPids(
     const BlockRangeScheduleOptions& options) {
   ABSL_RETURN_IF_ERROR(ValidateNumPidsOptions(options));
   const int64_t pids_per_group = options.num_pids / options.num_groups;
-  mlir::MLIRContext* ctx = tiled_computation.GetMLIRContext();
+  SymbolicExprContext* ctx = tiled_computation.GetSymbolicExprContext();
   SymbolicExpr local_pid = CreateDimExpr(0, ctx);
   // Build the schedule in terms of a single tile index `d0` first, then
   // substitute each block's tile expression below.

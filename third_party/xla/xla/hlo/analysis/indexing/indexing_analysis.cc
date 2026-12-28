@@ -46,6 +46,7 @@ limitations under the License.
 #include "xla/hlo/analysis/indexing/indexing_map.h"
 #include "xla/hlo/analysis/indexing/indexing_map_serialization.h"
 #include "xla/hlo/analysis/indexing/symbolic_expr.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing/symbolic_map.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -65,7 +66,7 @@ namespace xla {
 namespace {
 
 using llvm::SmallVector;
-using mlir::MLIRContext;
+using ::mlir::MLIRContext;
 
 HloInstructionIndexing CreateUnknownIndexing(int64_t count = 1) {
   return HloInstructionIndexing::FromIndexingMaps(
@@ -101,7 +102,7 @@ bool operator==(const HLORTVar& lhs, const HLORTVar& rhs) {
 
 std::optional<SymbolicExpr> OptimizeRTVar(const RuntimeVarIndexing& rt_var,
                                           const Interval& feasible_values,
-                                          MLIRContext* mlir_context) {
+                                          SymbolicExprContext* context) {
   if (!rt_var.hlo) {
     return std::nullopt;
   }
@@ -112,7 +113,7 @@ std::optional<SymbolicExpr> OptimizeRTVar(const RuntimeVarIndexing& rt_var,
       if (!feasible_values.Contains(const_value)) {
         return std::nullopt;
       }
-      return CreateSymbolicConstant(const_value, mlir_context);
+      return CreateSymbolicConstant(const_value, context);
     }
   }
   if (auto iota_expr = DynCast<HloIotaInstruction>(rt_var.hlo)) {
@@ -136,7 +137,7 @@ std::vector<IndexingMap::Variable> ConvertHLORTVarsToRTVars(
 IndexingMap FoldRTVarsAndConstructIndexingMap(
     SymbolicMap symbolic_map, std::vector<IndexingMap::Variable> dim_vars,
     std::vector<HLORTVar> hlo_rt_vars) {
-  auto* mlir_context = symbolic_map.GetContext();
+  SymbolicExprContext* context = symbolic_map.GetSymbolicExprContext();
   // Range and runtime variables share the symbol space in the symbolic map but
   // currently we never have range variables here.
   CHECK_EQ(symbolic_map.GetNumSymbols(), hlo_rt_vars.size());
@@ -147,11 +148,11 @@ IndexingMap FoldRTVarsAndConstructIndexingMap(
         RuntimeVarIndexing{rt_var.hlo, IndexingMap::FromTensorSizes(
                                            rt_var.map, rt_var.dim_upper_bounds,
                                            /*symbol_upper_bounds=*/{})},
-        rt_var.feasible_values, mlir_context);
+        rt_var.feasible_values, context);
     if (!result) {
       continue;
     }
-    replacements[CreateSymbolExpr(idx, mlir_context)] = *result;
+    replacements[CreateSymbolExpr(idx, context)] = *result;
   }
   symbolic_map = symbolic_map.Replace(replacements);
   return IndexingMap(symbolic_map, std::move(dim_vars), /*range_vars=*/{},
@@ -181,9 +182,9 @@ OperandIndexing CreateOperandIndexingWithRTVars(
 }
 
 HloInstructionIndexing ComputeOutputToInputCwiseOpIndexing(
-    const HloInstruction* instr, MLIRContext* mlir_context) {
+    const HloInstruction* instr, SymbolicExprContext* context) {
   HloInstructionIndexing instr_indexing = CreateElementwiseIndexing(
-      instr->operand_count(), instr->shape(), mlir_context);
+      instr->operand_count(), instr->shape(), context);
   for (int64_t operand_id = 0; operand_id < instr->operand_count();
        ++operand_id) {
     // Select allows implicit broadcasting in the predicate. We just handle it
@@ -192,15 +193,15 @@ HloInstructionIndexing ComputeOutputToInputCwiseOpIndexing(
         !instr->shape().dimensions().empty()) {
       instr_indexing.indexing_maps[operand_id].clear();
       instr_indexing.indexing_maps[operand_id].emplace(
-          CreateScalarIndexingMap(instr->shape(), mlir_context));
+          CreateScalarIndexingMap(instr->shape(), context));
     }
   }
   return instr_indexing;
 }
 
 HloInstructionIndexing ComputeInputToOutputCwiseOpIndexing(
-    const HloInstruction* instr, MLIRContext* mlir_context) {
-  IndexingMap identity_map = CreateIdentityMap(instr->shape(), mlir_context);
+    const HloInstruction* instr, SymbolicExprContext* context) {
+  IndexingMap identity_map = CreateIdentityMap(instr->shape(), context);
   return HloInstructionIndexing::FromIndexingMaps({identity_map});
 }
 
@@ -209,14 +210,14 @@ HloInstructionIndexing ComputeInputToOutputCwiseOpIndexing(
 namespace {
 
 HloInstructionIndexing ComputeOutputToInputBroadcastOpIndexing(
-    const HloBroadcastInstruction* bcast, MLIRContext* mlir_context) {
+    const HloBroadcastInstruction* bcast, SymbolicExprContext* context) {
   IndexingMap indexing_map = ComputeBroadcastIndexingMap(
-      bcast->shape().dimensions(), bcast->dimensions(), mlir_context);
+      bcast->shape().dimensions(), bcast->dimensions(), context);
   return HloInstructionIndexing::FromIndexingMaps({indexing_map});
 }
 
 HloInstructionIndexing ComputeInputToOutputBroadcastOpIndexing(
-    const HloBroadcastInstruction* bcast, MLIRContext* mlir_context) {
+    const HloBroadcastInstruction* bcast, SymbolicExprContext* context) {
   const Shape& input_shape = bcast->operand(0)->shape();
   const Shape& output_shape = bcast->shape();
 
@@ -228,21 +229,21 @@ HloInstructionIndexing ComputeInputToOutputBroadcastOpIndexing(
        llvm::enumerate(output_shape.dimensions())) {
     auto operand_dim = bcast->MapUnaryOutputDimToOperandDim(output_dim_id);
     if (!operand_dim.has_value()) {
-      exprs.push_back(CreateSymbolExpr(added_dims_sizes.size(), mlir_context));
+      exprs.push_back(CreateSymbolExpr(added_dims_sizes.size(), context));
       added_dims_sizes.push_back(output_dim);
       continue;
     }
-    exprs.push_back(CreateDimExpr(*operand_dim, mlir_context));
+    exprs.push_back(CreateDimExpr(*operand_dim, context));
   }
   IndexingMap indexing_map = IndexingMap::FromTensorSizes(
-      SymbolicMap::Get(mlir_context, num_dims, added_dims_sizes.size(), exprs),
+      SymbolicMap::Get(context, num_dims, added_dims_sizes.size(), exprs),
       input_shape.dimensions(), added_dims_sizes);
 
   return HloInstructionIndexing::FromIndexingMaps({indexing_map});
 }
 
 HloInstructionIndexing ComputeOutputToInputConcatenateOpIndexing(
-    const HloConcatenateInstruction* concat, MLIRContext* mlir_context) {
+    const HloConcatenateInstruction* concat, SymbolicExprContext* context) {
   int64_t concat_dim = concat->concatenate_dimension();
   std::vector<int64_t> operand_concat_dim_sizes;
   operand_concat_dim_sizes.reserve(concat->operand_count());
@@ -251,12 +252,12 @@ HloInstructionIndexing ComputeOutputToInputConcatenateOpIndexing(
   }
   return ComputeConcatenateIndexing(concat->shape().dimensions().size(),
                                     concat_dim, concat->shape().dimensions(),
-                                    operand_concat_dim_sizes, mlir_context);
+                                    operand_concat_dim_sizes, context);
 }
 
 HloInstructionIndexing ComputeInputToOutputConcatenateOpIndexing(
     const HloConcatenateInstruction* concat, int input_id,
-    MLIRContext* mlir_context) {
+    SymbolicExprContext* context) {
   int64_t concat_dim = concat->concatenate_dimension();
   int64_t offset = 0;
   for (int64_t operand_id = 0; operand_id < input_id; ++operand_id) {
@@ -269,13 +270,13 @@ HloInstructionIndexing ComputeInputToOutputConcatenateOpIndexing(
   exprs.reserve(operand_dims.size());
   for (int i = 0; i < operand_dims.size(); ++i) {
     if (i == concat_dim) {
-      exprs.push_back(CreateDimExpr(i, mlir_context) + offset);
+      exprs.push_back(CreateDimExpr(i, context) + offset);
     } else {
-      exprs.push_back(CreateDimExpr(i, mlir_context));
+      exprs.push_back(CreateDimExpr(i, context));
     }
   }
   SymbolicMap symbolic_map =
-      SymbolicMap::Get(mlir_context, operand_dims.size(), 0, exprs);
+      SymbolicMap::Get(context, operand_dims.size(), 0, exprs);
   IndexingMap indexing_map =
       IndexingMap::FromTensorSizes(symbolic_map, operand_dims, {});
   return HloInstructionIndexing::FromIndexingMaps({indexing_map});
@@ -285,10 +286,10 @@ HloInstructionIndexing ComputeInputToOutputConcatenateOpIndexing(
 // until the HloParameterInstruction is found.
 HloInstructionIndexing ComputeOutputToInputFusionOpIndexing(
     const HloFusionInstruction* fusion, int output_id,
-    MLIRContext* mlir_context) {
+    SymbolicExprContext* context) {
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
   auto grouped_indexing_maps = ComputeGroupedOutputToInputIndexing(
-      *fusion_adaptor, fusion_adaptor->GetRoots()[output_id], mlir_context);
+      *fusion_adaptor, fusion_adaptor->GetRoots()[output_id], context);
 
   // After the traversal, `grouped_indexing_maps` is keyed by
   // HloParameterInstructions. Convert them back to the operand id and return.
@@ -302,12 +303,12 @@ HloInstructionIndexing ComputeOutputToInputFusionOpIndexing(
 
 std::pair<IndexingMap, IndexingMap> ComputeDotOperandsIndexingImpl(
     const Shape& lhs_shape, const Shape& rhs_shape, const Shape& output_shape,
-    const DotDimensionNumbers& dim_numbers, MLIRContext* mlir_context) {
+    const DotDimensionNumbers& dim_numbers, SymbolicExprContext* context) {
   return ComputeDotOperandsIndexing(
       lhs_shape.dimensions(), rhs_shape.dimensions(), output_shape.dimensions(),
       dim_numbers.lhs_batch_dimensions(), dim_numbers.rhs_batch_dimensions(),
       dim_numbers.lhs_contracting_dimensions(),
-      dim_numbers.rhs_contracting_dimensions(), mlir_context);
+      dim_numbers.rhs_contracting_dimensions(), context);
 }
 
 // Returns the new map with the results scaled by (operand_shape / scale_shape).
@@ -326,26 +327,26 @@ IndexingMap RescaleIndexingMap(const IndexingMap& operand_map,
                         ? expr
                         : expr.floorDiv(operand_dim / scale_dim));
   }
-  return IndexingMap{
-      SymbolicMap::Get(symbolic_map.GetContext(), symbolic_map.GetNumDims(),
-                       symbolic_map.GetNumSymbols(), exprs),
-      operand_map.GetDimVars(), operand_map.GetRangeVars(),
-      operand_map.GetRTVars()};
+  return IndexingMap{SymbolicMap::Get(symbolic_map.GetSymbolicExprContext(),
+                                      symbolic_map.GetNumDims(),
+                                      symbolic_map.GetNumSymbols(), exprs),
+                     operand_map.GetDimVars(), operand_map.GetRangeVars(),
+                     operand_map.GetRTVars()};
 }
 
 HloInstructionIndexing ComputeOutputToInputDotOpIndexing(
-    const HloDotInstruction* dot, MLIRContext* mlir_context) {
+    const HloDotInstruction* dot, SymbolicExprContext* context) {
   const Shape& lhs_shape = dot->operand(0)->shape();
   const Shape& rhs_shape = dot->operand(1)->shape();
 
-  auto [lhs_map, rhs_map] = ComputeDotOperandsIndexingImpl(
-      lhs_shape, rhs_shape, dot->shape(), dot->dot_dimension_numbers(),
-      mlir_context);
+  auto [lhs_map, rhs_map] =
+      ComputeDotOperandsIndexingImpl(lhs_shape, rhs_shape, dot->shape(),
+                                     dot->dot_dimension_numbers(), context);
   return HloInstructionIndexing::FromIndexingMaps({lhs_map, rhs_map});
 }
 
 HloInstructionIndexing ComputeOutputToInputScaledDotOpIndexing(
-    const HloScaledDotInstruction* scaled_dot, MLIRContext* mlir_context) {
+    const HloScaledDotInstruction* scaled_dot, SymbolicExprContext* context) {
   const Shape& lhs_shape = scaled_dot->operand(0)->shape();
   const Shape& rhs_shape = scaled_dot->operand(1)->shape();
   const Shape& lhs_scale_shape = scaled_dot->operand(2)->shape();
@@ -353,7 +354,7 @@ HloInstructionIndexing ComputeOutputToInputScaledDotOpIndexing(
 
   auto [lhs_map, rhs_map] = ComputeDotOperandsIndexingImpl(
       lhs_shape, rhs_shape, scaled_dot->shape(),
-      scaled_dot->dot_dimension_numbers(), mlir_context);
+      scaled_dot->dot_dimension_numbers(), context);
 
   IndexingMap lhs_scale_map =
       RescaleIndexingMap(lhs_map, lhs_shape, lhs_scale_shape);
@@ -366,7 +367,7 @@ HloInstructionIndexing ComputeOutputToInputScaledDotOpIndexing(
 
 HloInstructionIndexing ComputeOutputToInputDynamicSliceOpIndexing(
     const HloDynamicSliceInstruction* dynamic_slice,
-    MLIRContext* mlir_context) {
+    SymbolicExprContext* context) {
   const Shape& input_shape = dynamic_slice->operand(0)->shape();
   const Shape& output_shape = dynamic_slice->shape();
   int64_t rank = output_shape.dimensions().size();
@@ -378,10 +379,10 @@ HloInstructionIndexing ComputeOutputToInputDynamicSliceOpIndexing(
   // A map from tensor iteration space to (), because index operands are 0d
   // tensors.
   IndexingMap start_indices_map =
-      CreateScalarIndexingMap(output_shape, mlir_context);
+      CreateScalarIndexingMap(output_shape, context);
 
   SymbolicMap empty_results_map =
-      SymbolicMap::Get(mlir_context, /*num_dimensions=*/rank, 0, {});
+      SymbolicMap::Get(context, /*num_dimensions=*/rank, 0, {});
   std::vector<HLORTVar> offsets_rt_vars;
   offsets_rt_vars.reserve(rank);
   SmallVector<SymbolicExpr> exprs;
@@ -389,7 +390,7 @@ HloInstructionIndexing ComputeOutputToInputDynamicSliceOpIndexing(
 
   for (auto [dim, slice_size] :
        llvm::enumerate(dynamic_slice->dynamic_slice_sizes())) {
-    SymbolicExpr dim_expr = CreateDimExpr(dim, mlir_context);
+    SymbolicExpr dim_expr = CreateDimExpr(dim, context);
     const HloInstruction* offset_op =
         dynamic_slice->operand(dim + first_index_num);
     int64_t max_index = input_shape.dimensions(dim) - slice_size;
@@ -398,13 +399,12 @@ HloInstructionIndexing ComputeOutputToInputDynamicSliceOpIndexing(
     RuntimeVarIndexing rt_indexing{offset_op, start_indices_map};
     Interval feasible_values{0, max_index};
 
-    auto simplified_expr =
-        OptimizeRTVar(rt_indexing, feasible_values, mlir_context);
+    auto simplified_expr = OptimizeRTVar(rt_indexing, feasible_values, context);
     if (simplified_expr) {
       exprs.push_back(dim_expr + *simplified_expr);
     } else {
       exprs.push_back(dim_expr +
-                      CreateSymbolExpr(offsets_rt_vars.size(), mlir_context));
+                      CreateSymbolExpr(offsets_rt_vars.size(), context));
       offsets_rt_vars.push_back(
           HLORTVar{feasible_values, offset_op, empty_results_map,
                    ShapeUtil::CreateDimensionVectorFromShape(output_shape)});
@@ -415,7 +415,7 @@ HloInstructionIndexing ComputeOutputToInputDynamicSliceOpIndexing(
 
   int symbol_count = offsets_rt_vars.size();
   indexing_maps[0] = CreateOperandIndexingWithRTVars(
-      SymbolicMap::Get(mlir_context, /*num_dimensions=*/rank,
+      SymbolicMap::Get(context, /*num_dimensions=*/rank,
                        /*num_symbols=*/symbol_count, exprs),
       start_indices_map.GetDimVars(), std::move(offsets_rt_vars));
   HloInstructionIndexing result =
@@ -424,7 +424,7 @@ HloInstructionIndexing ComputeOutputToInputDynamicSliceOpIndexing(
 }
 
 HloInstructionIndexing ComputeOutputToInputDynamicUpdateSliceOpIndexing(
-    const HloDynamicUpdateSliceInstruction* dus, MLIRContext* mlir_context) {
+    const HloDynamicUpdateSliceInstruction* dus, SymbolicExprContext* context) {
   const Shape& update_shape = dus->update()->shape();
   const Shape& output_shape = dus->shape();
   int64_t rank = output_shape.dimensions().size();
@@ -433,34 +433,34 @@ HloInstructionIndexing ComputeOutputToInputDynamicUpdateSliceOpIndexing(
   llvm::SmallVector<SymbolicExpr> identity;
   identity.reserve(rank);
   for (int64_t dim = 0; dim < rank; ++dim) {
-    identity.push_back(CreateDimExpr(dim, mlir_context));
+    identity.push_back(CreateDimExpr(dim, context));
   }
   IndexingMap operand_map = IndexingMap::FromTensorSizes(
-      SymbolicMap::Get(mlir_context, /*num_dimensions=*/rank, /*num_symbols=*/0,
+      SymbolicMap::Get(context, /*num_dimensions=*/rank, /*num_symbols=*/0,
                        identity),
       output_shape.dimensions(), {});
 
   // start_indices: (d0, ... d{N-1}) -> ()
   IndexingMap start_indices_map =
-      CreateScalarIndexingMap(output_shape, mlir_context);
+      CreateScalarIndexingMap(output_shape, context);
 
-  SymbolicMap empty_results_map = SymbolicMap::Get(
-      mlir_context, /*num_dimensions=*/rank, /*num_symbols=*/0, {});
+  SymbolicMap empty_results_map =
+      SymbolicMap::Get(context, /*num_dimensions=*/rank, /*num_symbols=*/0, {});
   // update: (d0 - rt0, ..., d{N-1} - rt{N-1})
   SmallVector<SymbolicExpr> exprs;
   exprs.reserve(rank);
   std::vector<HLORTVar> rt_vars;
   rt_vars.reserve(rank);
   for (auto [dim, slice_size] : llvm::enumerate(update_shape.dimensions())) {
-    exprs.push_back(CreateDimExpr(dim, mlir_context) -
-                    CreateSymbolExpr(dim, mlir_context));
+    exprs.push_back(CreateDimExpr(dim, context) -
+                    CreateSymbolExpr(dim, context));
     Interval feasible_values{0, output_shape.dimensions(dim) - slice_size};
     rt_vars.push_back(
         HLORTVar{feasible_values, dus->operand(2 + dim), empty_results_map,
                  ShapeUtil::CreateDimensionVectorFromShape(output_shape)});
   }
   OperandIndexing update_indexing = CreateOperandIndexingWithRTVars(
-      SymbolicMap::Get(mlir_context, /*num_dimensions=*/rank,
+      SymbolicMap::Get(context, /*num_dimensions=*/rank,
                        /*num_symbols=*/rank,
                        /*exprs=*/exprs),
       operand_map.GetDimVars(), std::move(rt_vars));
@@ -472,7 +472,7 @@ HloInstructionIndexing ComputeOutputToInputDynamicUpdateSliceOpIndexing(
 }
 
 HloInstructionIndexing ComputeOutputToInputGatherOpIndexing(
-    const HloGatherInstruction* gather, MLIRContext* mlir_context) {
+    const HloGatherInstruction* gather, SymbolicExprContext* context) {
   CHECK(IsSimplifiedGather(gather))
       << "Non-simplified HLO Gather is not supported.";
   const Shape& operand_shape = gather->operand(0)->shape();
@@ -489,12 +489,12 @@ HloInstructionIndexing ComputeOutputToInputGatherOpIndexing(
   // A map for the `indices` operand of gather. It is always
   // (d0, ... d{rank - 1}) -> (d0, s0),
   // where 0 <= s0 <= indices_shape[1] - 1.
-  SymbolicExpr indices_id_dim = CreateDimExpr(0, mlir_context);
+  SymbolicExpr indices_id_dim = CreateDimExpr(0, context);
   std::vector<IndexingMap::Variable> dim_vars =
       DimVarsFromTensorSizes(output_shape.dimensions());
   IndexingMap indices_map{
-      SymbolicMap::Get(mlir_context, output_rank, 1,
-                       {indices_id_dim, CreateSymbolExpr(0, mlir_context)}),
+      SymbolicMap::Get(context, output_rank, 1,
+                       {indices_id_dim, CreateSymbolExpr(0, context)}),
       dim_vars,
       {IndexingMap::Variable{{0, index_vector_length - 1}}},
       /*rt_vars=*/{}};
@@ -510,7 +510,7 @@ HloInstructionIndexing ComputeOutputToInputGatherOpIndexing(
   for (auto [operand_dim_id, slice_size] :
        llvm::enumerate(gather->gather_slice_sizes())) {
     int64_t output_dim_id = dimension_numbers.offset_dims(operand_dim_id);
-    exprs.push_back(CreateDimExpr(output_dim_id, mlir_context));
+    exprs.push_back(CreateDimExpr(output_dim_id, context));
 
     int64_t start_index_map_idx =
         absl::c_find(start_index_map, operand_dim_id) - start_index_map.begin();
@@ -518,18 +518,16 @@ HloInstructionIndexing ComputeOutputToInputGatherOpIndexing(
       continue;
     }
     SymbolicMap rt_var_map = SymbolicMap::Get(
-        mlir_context, output_rank, 0,
-        {indices_id_dim,
-         CreateSymbolicConstant(start_index_map_idx, mlir_context)});
+        context, output_rank, 0,
+        {indices_id_dim, CreateSymbolicConstant(start_index_map_idx, context)});
     rt_vars.push_back(HLORTVar{
         Interval{0, operand_shape.dimensions(operand_dim_id) - slice_size},
         gather->operand(1), rt_var_map,
         ShapeUtil::CreateDimensionVectorFromShape(output_shape)});
-    exprs.back() =
-        exprs.back() + CreateSymbolExpr(rt_vars.size() - 1, mlir_context);
+    exprs.back() = exprs.back() + CreateSymbolExpr(rt_vars.size() - 1, context);
   }
   OperandIndexing operand_indexing = CreateOperandIndexingWithRTVars(
-      SymbolicMap::Get(mlir_context, /*num_dimensions=*/output_rank,
+      SymbolicMap::Get(context, /*num_dimensions=*/output_rank,
                        /*num_symbols=*/start_index_map.size(), exprs),
       dim_vars, std::move(rt_vars));
 
@@ -542,7 +540,7 @@ HloInstructionIndexing ComputeOutputToInputGatherOpIndexing(
 namespace {
 
 HloInstructionIndexing ComputeOutputToInputPadOpIndexing(
-    const HloPadInstruction* pad, MLIRContext* mlir_context) {
+    const HloPadInstruction* pad, SymbolicExprContext* context) {
   const Shape& output_shape = pad->shape();
   int64_t rank = output_shape.dimensions().size();
   SmallVector<int64_t> padding_low, padding_high, padding_interior;
@@ -556,18 +554,18 @@ HloInstructionIndexing ComputeOutputToInputPadOpIndexing(
   }
   IndexingMap input_indexing_map =
       ComputePadIndexingMap(output_shape.dimensions(), padding_low,
-                            padding_high, padding_interior, mlir_context);
+                            padding_high, padding_interior, context);
   IndexingMap padding_value_indexing_map =
-      CreateScalarIndexingMap(output_shape, mlir_context);
+      CreateScalarIndexingMap(output_shape, context);
   return HloInstructionIndexing::FromIndexingMaps(
       {input_indexing_map, padding_value_indexing_map});
 }
 
 HloInstructionIndexing ComputeOutputToInputGetTupleElementOpIndexing(
-    const HloGetTupleElementInstruction* gte, MLIRContext* mlir_context) {
+    const HloGetTupleElementInstruction* gte, SymbolicExprContext* context) {
   int64_t rank = gte->shape().dimensions().size();
   IndexingMap identity_map = IndexingMap::FromTensorSizes(
-      SymbolicMap::GetMultiDimIdentityMap(rank, mlir_context),
+      SymbolicMap::GetMultiDimIdentityMap(rank, context),
       gte->shape().dimensions(), {});
 
   HloInstructionIndexing instr_indexing;
@@ -577,7 +575,8 @@ HloInstructionIndexing ComputeOutputToInputGetTupleElementOpIndexing(
 }
 
 HloInstructionIndexing ComputeOutputToInputScanOpIndexing(
-    const HloScanInstruction* scan, int output_id, MLIRContext* mlir_context) {
+    const HloScanInstruction* scan, int output_id,
+    SymbolicExprContext* context) {
   int64_t num_carries = scan->num_carries();
   int64_t num_inputs = scan->operand_count() - num_carries;
 
@@ -590,12 +589,12 @@ HloInstructionIndexing ComputeOutputToInputScanOpIndexing(
       // array inputs (like a reduction along `scan_dimension`) and maps 1:1 to
       // the carry inputs.
       const Shape& input_shape = scan->operand(0)->shape();
-      return {ComputeReduceInputIndexingMap(
-                  input_shape.dimensions(), output_shape.dimensions(),
-                  {scan->scan_dimension()}, mlir_context),
+      return {ComputeReduceInputIndexingMap(input_shape.dimensions(),
+                                            output_shape.dimensions(),
+                                            {scan->scan_dimension()}, context),
               IndexingMap::FromTensorSizes(
                   SymbolicMap::GetMultiDimIdentityMap(
-                      output_shape.dimensions().size(), mlir_context),
+                      output_shape.dimensions().size(), context),
                   output_shape.dimensions(), {})};
     }
 
@@ -605,15 +604,15 @@ HloInstructionIndexing ComputeOutputToInputScanOpIndexing(
     carry_exprs.reserve(output_shape.dimensions().size() - 1);
     for (int64_t dim = 0; dim < output_shape.dimensions().size(); ++dim) {
       if (dim != scan->scan_dimension()) {
-        carry_exprs.push_back(CreateDimExpr(dim, mlir_context));
+        carry_exprs.push_back(CreateDimExpr(dim, context));
       }
     }
     return {IndexingMap::FromTensorSizes(
                 SymbolicMap::GetMultiDimIdentityMap(
-                    output_shape.dimensions().size(), mlir_context),
+                    output_shape.dimensions().size(), context),
                 output_shape.dimensions(), {}),
             IndexingMap::FromTensorSizes(
-                SymbolicMap::Get(mlir_context, output_shape.dimensions().size(),
+                SymbolicMap::Get(context, output_shape.dimensions().size(),
                                  /*num_symbols=*/0, std::move(carry_exprs)),
                 output_shape.dimensions(), /*symbol_upper_bounds=*/{})};
   }();
@@ -632,15 +631,15 @@ HloInstructionIndexing ComputeOutputToInputScanOpIndexing(
 }
 
 HloInstructionIndexing ComputeOutputToInputReduceOpIndexing(
-    const HloReduceInstruction* reduce, MLIRContext* mlir_context) {
+    const HloReduceInstruction* reduce, SymbolicExprContext* context) {
   const Shape& input_shape = reduce->operand(0)->shape();
   const Shape& output_shape = GetOutputShape(reduce, 0);
 
   IndexingMap inputs_indexing_map = ComputeReduceInputIndexingMap(
       input_shape.dimensions(), output_shape.dimensions(), reduce->dimensions(),
-      mlir_context);
+      context);
   IndexingMap inits_indexing_map =
-      CreateScalarIndexingMap(output_shape, mlir_context);
+      CreateScalarIndexingMap(output_shape, context);
 
   HloInstructionIndexing instr_indexing;
   instr_indexing.indexing_maps.resize(reduce->operand_count());
@@ -657,7 +656,7 @@ HloInstructionIndexing ComputeOutputToInputReduceOpIndexing(
 
 HloInstructionIndexing ComputeInputToOutputReduceOpIndexing(
     const HloReduceInstruction* reduce, int input_id,
-    MLIRContext* mlir_context) {
+    SymbolicExprContext* context) {
   const Shape& output_shape = GetOutputShape(reduce, 0);
   int64_t output_rank = output_shape.dimensions().size();
 
@@ -669,10 +668,10 @@ HloInstructionIndexing ComputeInputToOutputReduceOpIndexing(
     llvm::SmallVector<SymbolicExpr> inits_exprs;
     inits_exprs.reserve(output_rank);
     for (int sym = 0; sym < output_rank; ++sym) {
-      inits_exprs.push_back(CreateSymbolExpr(sym, mlir_context));
+      inits_exprs.push_back(CreateSymbolExpr(sym, context));
     }
     IndexingMap inits_indexing_map = IndexingMap::FromTensorSizes(
-        SymbolicMap::Get(mlir_context, 0, output_rank, inits_exprs), {},
+        SymbolicMap::Get(context, 0, output_rank, inits_exprs), {},
         output_shape.dimensions());
     for (int64_t id = 0; id < arity; ++id) {
       instr_indexing.indexing_maps[id].insert(
@@ -689,11 +688,11 @@ HloInstructionIndexing ComputeInputToOutputReduceOpIndexing(
   for (auto [input_dim_id, input_dim] :
        llvm::enumerate(input_shape.dimensions())) {
     if (!absl::c_linear_search(reduce->dimensions(), input_dim_id)) {
-      inputs_exprs.push_back(CreateDimExpr(input_dim_id, mlir_context));
+      inputs_exprs.push_back(CreateDimExpr(input_dim_id, context));
     }
   }
   IndexingMap inputs_indexing_map = IndexingMap::FromTensorSizes(
-      SymbolicMap::Get(mlir_context, input_shape.dimensions().size(), 0,
+      SymbolicMap::Get(context, input_shape.dimensions().size(), 0,
                        inputs_exprs),
       input_shape.dimensions(), {});
   for (int64_t id = 0; id < arity; ++id) {
@@ -706,7 +705,7 @@ HloInstructionIndexing ComputeInputToOutputReduceOpIndexing(
 IndexingMap ComposeIndexingMapsForWindow(
     absl::Span<const int64_t> input_dimensions,
     absl::Span<const int64_t> output_dimensions, const Window& window,
-    MLIRContext* mlir_context) {
+    SymbolicExprContext* context) {
   size_t rank = input_dimensions.size();
   SmallVector<int64_t> window_dims, window_strides, window_dilations,
       base_dilations, padding;
@@ -725,7 +724,7 @@ IndexingMap ComposeIndexingMapsForWindow(
   }
   return ComposeWindowIndexingMap(input_dimensions, output_dimensions,
                                   window_dims, window_strides, window_dilations,
-                                  base_dilations, padding, mlir_context);
+                                  base_dilations, padding, context);
 }
 
 // Indexing for reduce-window with dilations and non-trivial padding can be
@@ -733,19 +732,19 @@ IndexingMap ComposeIndexingMapsForWindow(
 // of bounds.
 HloInstructionIndexing ComputeOutputToInputReduceWindowOpIndexing(
     const HloReduceWindowInstruction* reduce_window,
-    MLIRContext* mlir_context) {
+    SymbolicExprContext* context) {
   const Shape& input_shape = reduce_window->operand(0)->shape();
   const Shape& output_shape = GetOutputShape(reduce_window, 0);
 
   // Indexing map for the input value.
   IndexingMap inputs_indexing = ComposeIndexingMapsForWindow(
       input_shape.dimensions(), output_shape.dimensions(),
-      reduce_window->window(), mlir_context);
+      reduce_window->window(), context);
   inputs_indexing.RemoveUnusedSymbols();
 
   // Indexing map for the init value.
   IndexingMap inits_indexing_map =
-      CreateScalarIndexingMap(output_shape, mlir_context);
+      CreateScalarIndexingMap(output_shape, context);
 
   HloInstructionIndexing instr_indexing;
   instr_indexing.indexing_maps.resize(reduce_window->operand_count());
@@ -762,7 +761,8 @@ HloInstructionIndexing ComputeOutputToInputReduceWindowOpIndexing(
 
 // Computes output-to-input indexing for Convolution.
 HloInstructionIndexing ComputeOutputToInputConvolutionOpIndexing(
-    const HloConvolutionInstruction* convolution, MLIRContext* mlir_context) {
+    const HloConvolutionInstruction* convolution,
+    SymbolicExprContext* context) {
   const Shape& input_shape = convolution->operand(0)->shape();
   const Shape& kernel_shape = convolution->operand(1)->shape();
   const Shape& output_shape = convolution->shape();
@@ -788,11 +788,11 @@ HloInstructionIndexing ComputeOutputToInputConvolutionOpIndexing(
   // remapped to correspond to the correct output dimensions.
   IndexingMap input_spatial_indexing =
       ComposeIndexingMapsForWindow(input_spatial_sizes, output_spatial_sizes,
-                                   convolution->window(), mlir_context);
+                                   convolution->window(), context);
   llvm::SmallVector<SymbolicExpr, 4> replacement_dims(spatial_rank);
   for (int i = 0; i < spatial_rank; ++i) {
     replacement_dims[i] =
-        CreateDimExpr(dnums.output_spatial_dimensions(i), mlir_context);
+        CreateDimExpr(dnums.output_spatial_dimensions(i), context);
   }
 
   // Build symbolic expressions and constraints for input spatial dimensions.
@@ -817,16 +817,16 @@ HloInstructionIndexing ComputeOutputToInputConvolutionOpIndexing(
   // Build symbolic expressions for kernel spatial and output dimensions.
   SmallVector<SymbolicExpr> kernel_exprs(rank);
   for (int i = 0; i < spatial_rank; ++i) {
-    SymbolicExpr kernel_index = CreateSymbolExpr(i, mlir_context);
+    SymbolicExpr kernel_index = CreateSymbolExpr(i, context);
     if (convolution->window().dimensions(i).window_reversal()) {
       kernel_index =
-          CreateSymbolicConstant(kernel_spatial_sizes[i] - 1, mlir_context) -
+          CreateSymbolicConstant(kernel_spatial_sizes[i] - 1, context) -
           kernel_index;
     }
     kernel_exprs[dnums.kernel_spatial_dimensions(i)] = kernel_index;
   }
   SymbolicExpr dim_expr =
-      CreateDimExpr(dnums.output_feature_dimension(), mlir_context);
+      CreateDimExpr(dnums.output_feature_dimension(), context);
   kernel_exprs[dnums.kernel_output_feature_dimension()] = dim_expr;
 
   std::vector<IndexingMap::Variable> input_symbols =
@@ -836,9 +836,9 @@ HloInstructionIndexing ComputeOutputToInputConvolutionOpIndexing(
 
   // Add symbol for input feature dimension.
   input_exprs[dnums.input_feature_dimension()] =
-      CreateSymbolExpr(input_symbols.size(), mlir_context);
+      CreateSymbolExpr(input_symbols.size(), context);
   kernel_exprs[dnums.kernel_input_feature_dimension()] =
-      CreateSymbolExpr(kernel_symbols.size(), mlir_context);
+      CreateSymbolExpr(kernel_symbols.size(), context);
 
   int64_t input_group_size =
       kernel_shape.dimensions(dnums.kernel_input_feature_dimension());
@@ -859,12 +859,12 @@ HloInstructionIndexing ComputeOutputToInputConvolutionOpIndexing(
 
   // With multiple batch groups, the input batch dimension is equally split.
   SymbolicExpr batch_dim_expr =
-      CreateDimExpr(dnums.output_batch_dimension(), mlir_context);
+      CreateDimExpr(dnums.output_batch_dimension(), context);
   if (convolution->batch_group_count() > 1) {
     int64_t batch_group_size =
         output_shape.dimensions(dnums.output_batch_dimension());
     SymbolicExpr batch_group_expr =
-        CreateSymbolExpr(input_symbols.size(), mlir_context);
+        CreateSymbolExpr(input_symbols.size(), context);
     input_symbols.push_back(
         IndexingMap::Variable{{0, convolution->batch_group_count() - 1}});
     input_exprs[dnums.input_batch_dimension()] =
@@ -875,14 +875,14 @@ HloInstructionIndexing ComputeOutputToInputConvolutionOpIndexing(
 
   // Indexing map for the input value.
   IndexingMap inputs_indexing(
-      SymbolicMap::Get(mlir_context, rank, input_symbols.size(), input_exprs),
+      SymbolicMap::Get(context, rank, input_symbols.size(), input_exprs),
       DimVarsFromTensorSizes(output_shape.dimensions()), input_symbols,
       /*rt_vars=*/{}, input_constraints);
   inputs_indexing.Simplify();
 
   // Indexing map for the kernel value.
   IndexingMap kernel_indexing(
-      SymbolicMap::Get(mlir_context, rank, kernel_symbols.size(), kernel_exprs),
+      SymbolicMap::Get(context, rank, kernel_symbols.size(), kernel_exprs),
       DimVarsFromTensorSizes(output_shape.dimensions()), kernel_symbols,
       /*rt_vars=*/{});
   kernel_indexing.Simplify();
@@ -919,7 +919,14 @@ std::vector<int64_t> ComputeStrides(absl::Span<const int64_t> dims) {
 SymbolicExpr LinearizeShape(absl::Span<const int64_t> dims,
                             absl::Span<const SymbolicExpr> dimension_exprs,
                             MLIRContext* mlir_context) {
-  SymbolicExpr linear_index = CreateSymbolicConstant(0, mlir_context);
+  return LinearizeShape(dims, dimension_exprs,
+                        GetSymbolicExprContext(mlir_context));
+}
+
+SymbolicExpr LinearizeShape(absl::Span<const int64_t> dims,
+                            absl::Span<const SymbolicExpr> dimension_exprs,
+                            SymbolicExprContext* context) {
+  SymbolicExpr linear_index = CreateSymbolicConstant(0, context);
 
   auto strides = ComputeStrides(dims);
   for (auto [stride, dimension_expr] : llvm::zip(strides, dimension_exprs)) {
@@ -930,7 +937,7 @@ SymbolicExpr LinearizeShape(absl::Span<const int64_t> dims,
 
 llvm::SmallVector<SymbolicExpr, 4> DelinearizeIndex(
     absl::Span<const int64_t> dims, SymbolicExpr linear_index,
-    MLIRContext* mlir_context) {
+    SymbolicExprContext* context) {
   llvm::SmallVector<SymbolicExpr, 4> multi_index;
   multi_index.reserve(dims.size());
 
@@ -962,7 +969,7 @@ namespace {
 void ComputeMinimalReshapeIndexing(
     absl::Span<const int64_t> input_dims, absl::Span<const int64_t> output_dims,
     absl::Span<const SymbolicExpr> output_dims_exprs,
-    llvm::SmallVector<SymbolicExpr>* exprs, MLIRContext* mlir_context) {
+    llvm::SmallVector<SymbolicExpr>* exprs, SymbolicExprContext* context) {
   // The shape does not change.
   if (input_dims.size() == 1 && output_dims.size() == 1) {
     absl::c_copy(output_dims_exprs, std::back_inserter(*exprs));
@@ -970,21 +977,20 @@ void ComputeMinimalReshapeIndexing(
   }
   // Expand shape.
   if (input_dims.size() == 1) {
-    exprs->push_back(
-        LinearizeShape(output_dims, output_dims_exprs, mlir_context));
+    exprs->push_back(LinearizeShape(output_dims, output_dims_exprs, context));
     return;
   }
   // Collapse shape.
   if (output_dims.size() == 1) {
     auto multi_index =
-        DelinearizeIndex(input_dims, output_dims_exprs.front(), mlir_context);
+        DelinearizeIndex(input_dims, output_dims_exprs.front(), context);
     absl::c_copy(multi_index, std::back_inserter(*exprs));
     return;
   }
   // Generic case.
   SymbolicExpr linear_index =
-      LinearizeShape(output_dims, output_dims_exprs, mlir_context);
-  auto multi_index = DelinearizeIndex(input_dims, linear_index, mlir_context);
+      LinearizeShape(output_dims, output_dims_exprs, context);
+  auto multi_index = DelinearizeIndex(input_dims, linear_index, context);
   absl::c_copy(multi_index, std::back_inserter(*exprs));
 }
 
@@ -1005,7 +1011,7 @@ void ComputeMinimalReshapeIndexing(
 // otherwise we would need to linearize/delinearize even some of the simpler
 // cases.
 SymbolicMap ComputeReshapeIndexingMap(const Shape& input, const Shape& output,
-                                      MLIRContext* mlir_context) {
+                                      SymbolicExprContext* context) {
   absl::Span<const int64_t> input_dims = input.dimensions();
   absl::Span<const int64_t> output_dims = output.dimensions();
 
@@ -1016,9 +1022,9 @@ SymbolicMap ComputeReshapeIndexingMap(const Shape& input, const Shape& output,
   // everything to 0.
   if (ShapeUtil::ElementsIn(input) == 0) {
     for (int i = 0; i < input.dimensions().size(); ++i) {
-      exprs.push_back(CreateSymbolicConstant(0, mlir_context));
+      exprs.push_back(CreateSymbolicConstant(0, context));
     }
-    return SymbolicMap::Get(mlir_context, output_dims.size(), 0, exprs);
+    return SymbolicMap::Get(context, output_dims.size(), 0, exprs);
   }
 
   llvm::SmallVector<SymbolicExpr> output_dims_exprs;
@@ -1042,79 +1048,79 @@ SymbolicMap ComputeReshapeIndexingMap(const Shape& input, const Shape& output,
         (output_subshape.empty() || output_num_elements < input_num_elements)) {
       output_num_elements *= output_dims[output_dim_id];
       output_subshape.push_back(output_dims[output_dim_id]);
-      output_dims_exprs.push_back(CreateDimExpr(output_dim_id, mlir_context));
+      output_dims_exprs.push_back(CreateDimExpr(output_dim_id, context));
       ++output_dim_id;
       continue;
     }
     ComputeMinimalReshapeIndexing(input_subshape, output_subshape,
-                                  output_dims_exprs, &exprs, mlir_context);
+                                  output_dims_exprs, &exprs, context);
     input_num_elements = 1;
     output_num_elements = 1;
     input_subshape.clear();
     output_subshape.clear();
     output_dims_exprs.clear();
   }
-  return SymbolicMap::Get(mlir_context, output_dims.size(), /*num_symbols=*/0,
+  return SymbolicMap::Get(context, output_dims.size(), /*num_symbols=*/0,
                           exprs);
 };
 
 HloInstructionIndexing ComputeOutputToInputReshapeOpIndexing(
-    const HloReshapeInstruction* reshape, MLIRContext* mlir_context) {
+    const HloReshapeInstruction* reshape, SymbolicExprContext* context) {
   const auto& input = reshape->operand(0)->shape();
   const auto& output = reshape->shape();
 
   IndexingMap reshape_indexing_map = IndexingMap::FromTensorSizes(
-      ComputeReshapeIndexingMap(input, output, mlir_context),
-      output.dimensions(), {});
+      ComputeReshapeIndexingMap(input, output, context), output.dimensions(),
+      {});
   reshape_indexing_map.Simplify(
       IndexingMap::SimplifyPointDimensions::kPreserve);
   return HloInstructionIndexing::FromIndexingMaps({reshape_indexing_map});
 }
 HloInstructionIndexing ComputeInputToOutputReshapeOpIndexing(
-    const HloReshapeInstruction* reshape, MLIRContext* mlir_context) {
+    const HloReshapeInstruction* reshape, SymbolicExprContext* context) {
   const auto& input = reshape->operand(0)->shape();
   const auto& output = reshape->shape();
 
   IndexingMap reshape_indexing_map = IndexingMap::FromTensorSizes(
-      ComputeReshapeIndexingMap(output, input, mlir_context),
-      input.dimensions(), {});
+      ComputeReshapeIndexingMap(output, input, context), input.dimensions(),
+      {});
   reshape_indexing_map.Simplify(
       IndexingMap::SimplifyPointDimensions::kPreserve);
   return HloInstructionIndexing::FromIndexingMaps({reshape_indexing_map});
 }
 
 HloInstructionIndexing ComputeReverseOpIndexing(
-    const HloReverseInstruction* reverse, MLIRContext* mlir_context) {
+    const HloReverseInstruction* reverse, SymbolicExprContext* context) {
   IndexingMap indexing_map = ComputeReverseIndexingMap(
-      reverse->shape().dimensions(), reverse->dimensions(), mlir_context);
+      reverse->shape().dimensions(), reverse->dimensions(), context);
   return HloInstructionIndexing::FromIndexingMaps({indexing_map});
 }
 
 HloInstructionIndexing ComputeOutputToInputSliceOpIndexing(
-    const HloSliceInstruction* slice, MLIRContext* mlir_context) {
+    const HloSliceInstruction* slice, SymbolicExprContext* context) {
   IndexingMap indexing_map = ComputeSliceIndexingMap(
       slice->shape().dimensions(), slice->slice_starts(),
-      slice->slice_strides(), mlir_context);
+      slice->slice_strides(), context);
   return HloInstructionIndexing::FromIndexingMaps({indexing_map});
 }
 
 HloInstructionIndexing ComputeInputToOutputSliceOpIndexing(
-    const HloSliceInstruction* slice, MLIRContext* mlir_context) {
+    const HloSliceInstruction* slice, SymbolicExprContext* context) {
   auto output_rank = slice->shape().dimensions().size();
 
   llvm::SmallVector<SymbolicExpr> exprs;
   exprs.reserve(output_rank);
   for (int64_t dim = 0; dim < output_rank; ++dim) {
-    SymbolicExpr dim_expr = CreateDimExpr(dim, mlir_context);
+    SymbolicExpr dim_expr = CreateDimExpr(dim, context);
     exprs.push_back((dim_expr - slice->slice_starts()[dim])
                         .floorDiv(slice->slice_strides()[dim]));
   }
   IndexingMap indexing_map = IndexingMap::FromTensorSizes(
-      SymbolicMap::Get(mlir_context, output_rank, 0, exprs),
+      SymbolicMap::Get(context, output_rank, 0, exprs),
       slice->operand(0)->shape().dimensions(), {});
 
   for (int64_t dim = 0; dim < output_rank; ++dim) {
-    SymbolicExpr dim_expr = CreateDimExpr(dim, mlir_context);
+    SymbolicExpr dim_expr = CreateDimExpr(dim, context);
     int64_t lb = slice->slice_starts()[dim];
     int64_t ub =
         (slice->shape().dimensions(dim) - 1) * slice->slice_strides()[dim] +
@@ -1128,17 +1134,17 @@ HloInstructionIndexing ComputeInputToOutputSliceOpIndexing(
 }
 
 HloInstructionIndexing ComputeOutputToInputTransposeOpIndexing(
-    const HloTransposeInstruction* transpose, MLIRContext* mlir_context) {
+    const HloTransposeInstruction* transpose, SymbolicExprContext* context) {
   SymbolicMap inverse_permutation = ComputeTransposeIndexingMap(
-      InversePermutation(transpose->dimensions()), mlir_context);
+      InversePermutation(transpose->dimensions()), context);
   return HloInstructionIndexing::FromIndexingMaps({IndexingMap::FromTensorSizes(
       inverse_permutation, transpose->shape().dimensions(), {})});
 }
 
 HloInstructionIndexing ComputeInputToOutputTransposeOpIndexing(
-    const HloTransposeInstruction* transpose, MLIRContext* mlir_context) {
+    const HloTransposeInstruction* transpose, SymbolicExprContext* context) {
   SymbolicMap forward_permutation =
-      ComputeTransposeIndexingMap(transpose->dimensions(), mlir_context);
+      ComputeTransposeIndexingMap(transpose->dimensions(), context);
   return HloInstructionIndexing::FromIndexingMaps({IndexingMap::FromTensorSizes(
       forward_permutation, transpose->operand(0)->shape().dimensions(), {})});
 }
@@ -1148,22 +1154,42 @@ HloInstructionIndexing ComputeInputToOutputTransposeOpIndexing(
 IndexingMap GetBitcastMap(absl::Span<const int64_t> input_shape,
                           const Shape& output_shape,
                           MLIRContext* mlir_context) {
+  return GetBitcastMap(input_shape, output_shape,
+                       GetSymbolicExprContext(mlir_context));
+}
+
+IndexingMap GetBitcastMap(absl::Span<const int64_t> input_shape,
+                          const Shape& output_shape,
+                          SymbolicExprContext* context) {
   return GetBitcastMap(ShapeUtil::MakeShapeWithDescendingLayout(
                            output_shape.element_type(), input_shape),
-                       output_shape, mlir_context);
+                       output_shape, context);
 }
 
 IndexingMap GetBitcastMap(absl::Span<const int64_t> input_shape,
                           absl::Span<const int64_t> output_shape,
                           MLIRContext* mlir_context) {
+  return GetBitcastMap(input_shape, output_shape,
+                       GetSymbolicExprContext(mlir_context));
+}
+
+IndexingMap GetBitcastMap(absl::Span<const int64_t> input_shape,
+                          absl::Span<const int64_t> output_shape,
+                          SymbolicExprContext* context) {
   return GetBitcastMap(
       ShapeUtil::MakeShapeWithDescendingLayout(PrimitiveType::S8, input_shape),
       ShapeUtil::MakeShapeWithDescendingLayout(PrimitiveType::S8, output_shape),
-      mlir_context);
+      context);
 }
 
 IndexingMap GetBitcastMap(const Shape& input_shape, const Shape& output_shape,
                           MLIRContext* mlir_context) {
+  return GetBitcastMap(input_shape, output_shape,
+                       GetSymbolicExprContext(mlir_context));
+}
+
+IndexingMap GetBitcastMap(const Shape& input_shape, const Shape& output_shape,
+                          SymbolicExprContext* context) {
   if (!ShapeUtil::IsDecomposableBitcast(input_shape, output_shape)) {
     return IndexingMap::GetUndefined();
   }
@@ -1174,7 +1200,7 @@ IndexingMap GetBitcastMap(const Shape& input_shape, const Shape& output_shape,
             ShapeUtil::DeduceTransposeDimensionsForBitcast(input_shape,
                                                            output_shape)) {
       return IndexingMap::FromTensorSizes(
-          ComputeTransposeIndexingMap(transpose_dims.value(), mlir_context),
+          ComputeTransposeIndexingMap(transpose_dims.value(), context),
           input_shape.dimensions(), {});
     }
   }
@@ -1184,7 +1210,7 @@ IndexingMap GetBitcastMap(const Shape& input_shape, const Shape& output_shape,
     // Note: ComputeReshapeIndexingMap assumes it's computing an output->input
     // indexing, so input and output are reversed.
     return IndexingMap::FromTensorSizes(
-        ComputeReshapeIndexingMap(output_shape, input_shape, mlir_context),
+        ComputeReshapeIndexingMap(output_shape, input_shape, context),
         input_shape.dimensions(), {});
   }
 
@@ -1195,11 +1221,11 @@ IndexingMap GetBitcastMap(const Shape& input_shape, const Shape& output_shape,
   }
   auto trt = maybe_trt.value();
   auto transpose_map_1 =
-      ComputeTransposeIndexingMap(trt.transpose1_dims, mlir_context);
-  auto reshape_map = ComputeReshapeIndexingMap(
-      trt.reshape_shape, trt.transpose1_shape, mlir_context);
+      ComputeTransposeIndexingMap(trt.transpose1_dims, context);
+  auto reshape_map = ComputeReshapeIndexingMap(trt.reshape_shape,
+                                               trt.transpose1_shape, context);
   auto transpose_map_2 =
-      ComputeTransposeIndexingMap(trt.transpose2_dims, mlir_context);
+      ComputeTransposeIndexingMap(trt.transpose2_dims, context);
   auto bitcast_map =
       transpose_map_2.Compose(reshape_map).Compose(transpose_map_1);
   return IndexingMap::FromTensorSizes(bitcast_map, input_shape.dimensions(),
@@ -1209,17 +1235,17 @@ IndexingMap GetBitcastMap(const Shape& input_shape, const Shape& output_shape,
 namespace {
 
 HloInstructionIndexing ComputeOutputToInputBitcastOpIndexing(
-    const HloInstruction* bitcast, MLIRContext* mlir_context) {
-  auto bitcast_map = GetBitcastMap(bitcast->shape(),
-                                   bitcast->operand(0)->shape(), mlir_context);
+    const HloInstruction* bitcast, SymbolicExprContext* context) {
+  auto bitcast_map =
+      GetBitcastMap(bitcast->shape(), bitcast->operand(0)->shape(), context);
   bitcast_map.Simplify(IndexingMap::SimplifyPointDimensions::kPreserve);
   return HloInstructionIndexing::FromIndexingMaps({bitcast_map});
 }
 
 HloInstructionIndexing ComputeInputToOutputBitcastOpIndexing(
-    const HloInstruction* bitcast, MLIRContext* mlir_context) {
-  auto bitcast_map = GetBitcastMap(bitcast->operand(0)->shape(),
-                                   bitcast->shape(), mlir_context);
+    const HloInstruction* bitcast, SymbolicExprContext* context) {
+  auto bitcast_map =
+      GetBitcastMap(bitcast->operand(0)->shape(), bitcast->shape(), context);
   bitcast_map.Simplify(IndexingMap::SimplifyPointDimensions::kPreserve);
   return HloInstructionIndexing::FromIndexingMaps({bitcast_map});
 }
@@ -1237,18 +1263,28 @@ std::vector<int64_t> ToTransposeDimensions(const Layout& l) {
 
 IndexingMap CreateIdentityMap(absl::Span<const int64_t> dimensions,
                               MLIRContext* mlir_context) {
+  return CreateIdentityMap(dimensions, GetSymbolicExprContext(mlir_context));
+}
+
+IndexingMap CreateIdentityMap(absl::Span<const int64_t> dimensions,
+                              SymbolicExprContext* context) {
   return IndexingMap::FromTensorSizes(
-      SymbolicMap::GetMultiDimIdentityMap(dimensions.size(), mlir_context),
+      SymbolicMap::GetMultiDimIdentityMap(dimensions.size(), context),
       /*dim_upper_bounds=*/dimensions, /*symbol_upper_bounds=*/{});
 }
 
 IndexingMap CreateIdentityMap(const Shape& shape, MLIRContext* mlir_context) {
+  return CreateIdentityMap(shape, GetSymbolicExprContext(mlir_context));
+}
+
+IndexingMap CreateIdentityMap(const Shape& shape,
+                              SymbolicExprContext* context) {
   if (shape.IsTuple()) {
     // Should happen only for variadic reduce. In that case all tuple shapes are
     // equal.
-    return CreateIdentityMap(shape.tuple_shapes(0), mlir_context);
+    return CreateIdentityMap(shape.tuple_shapes(0), context);
   }
-  return CreateIdentityMap(shape.dimensions(), mlir_context);
+  return CreateIdentityMap(shape.dimensions(), context);
 }
 
 llvm::SmallVector<SymbolicExpr, 4> DelinearizeInBoundsIndex(
@@ -1257,7 +1293,8 @@ llvm::SmallVector<SymbolicExpr, 4> DelinearizeInBoundsIndex(
   result.reserve(sizes.size());
   if (absl::c_linear_search(sizes, 0)) {
     for (int dim = 0; dim < sizes.size(); ++dim) {
-      result.push_back(CreateSymbolicConstant(0, linear.GetContext()));
+      result.push_back(
+          CreateSymbolicConstant(0, linear.GetSymbolicExprContext()));
     }
     return result;
   }
@@ -1279,29 +1316,28 @@ llvm::SmallVector<SymbolicExpr, 4> DelinearizeInBoundsIndex(
 }
 
 IndexingMap GetIndexingMapFromPhysicalLayoutToLogical(
-    const Shape& shape, MLIRContext* mlir_context) {
+    const Shape& shape, SymbolicExprContext* context) {
   if (shape.dimensions().size() == 0) {
-    return IndexingMap(SymbolicMap::Get(mlir_context, 0, 0, {}),
+    return IndexingMap(SymbolicMap::Get(context, 0, 0, {}),
                        /*dimensions=*/{}, /*range vars=*/{}, /*rt_vars=*/{});
   }
   return IndexingMap::FromTensorSizes(
       ComputeTransposeIndexingMap(
-          InversePermutation(ToTransposeDimensions(shape.layout())),
-          mlir_context),
+          InversePermutation(ToTransposeDimensions(shape.layout())), context),
       ShapeUtil::MakeShapeWithDescendingLayoutAndSamePhysicalLayout(shape)
           .dimensions(),
       {});
 }
 
 IndexingMap GetIndexingMapFromLogicalToPhysicalLayout(
-    const Shape& shape, MLIRContext* mlir_context) {
+    const Shape& shape, SymbolicExprContext* context) {
   if (shape.dimensions().size() == 0) {
-    return IndexingMap(SymbolicMap::Get(mlir_context, 0, 0, {}),
+    return IndexingMap(SymbolicMap::Get(context, 0, 0, {}),
                        /*dimensions=*/{}, /*range vars=*/{}, /*rt_vars=*/{});
   }
   return IndexingMap::FromTensorSizes(
       ComputeTransposeIndexingMap(ToTransposeDimensions(shape.layout()),
-                                  mlir_context),
+                                  context),
       shape.dimensions(), {});
 }
 
@@ -1395,8 +1431,15 @@ GroupedByOpIndexing GroupIndexingMapsByProducers(
 GroupedByOpIndexing ComputeGroupedOutputToInputIndexing(
     const HloFusionAdaptor& fusion_adaptor, HloInstructionAdaptor target_instr,
     MLIRContext* mlir_context) {
+  return ComputeGroupedOutputToInputIndexing(
+      fusion_adaptor, target_instr, GetSymbolicExprContext(mlir_context));
+}
+
+GroupedByOpIndexing ComputeGroupedOutputToInputIndexing(
+    const HloFusionAdaptor& fusion_adaptor, HloInstructionAdaptor target_instr,
+    SymbolicExprContext* context) {
   OperandIndexing initial_map = OperandIndexing(
-      CreateIdentityMap(target_instr.instruction().shape(), mlir_context));
+      CreateIdentityMap(target_instr.instruction().shape(), context));
 
   GroupedByOpIndexing grouped_indexing_maps;
   // If target_instr is a parameter of a fusion, then we create an identity map
@@ -1420,7 +1463,7 @@ GroupedByOpIndexing ComputeGroupedOutputToInputIndexing(
   for (; it != post_order.rend(); ++it) {
     auto producer_indexing =
         ComputeOutputToInputIndexing(&it->instruction(),
-                                     /*output_id=*/0, mlir_context);
+                                     /*output_id=*/0, context);
     auto consumer_indexing_maps =
         grouped_indexing_maps.find(&it->instruction());
     if (consumer_indexing_maps == grouped_indexing_maps.end()) {
@@ -1467,6 +1510,13 @@ Shape GetLinearizedShape(const Shape& shape) {
 llvm::SmallVector<IndexingMap, 4> MapLogicalToLinearizedPhysicalShape(
     absl::Span<const HloInstruction* const> operands,
     MLIRContext* mlir_context) {
+  return MapLogicalToLinearizedPhysicalShape(
+      operands, GetSymbolicExprContext(mlir_context));
+}
+
+llvm::SmallVector<IndexingMap, 4> MapLogicalToLinearizedPhysicalShape(
+    absl::Span<const HloInstruction* const> operands,
+    SymbolicExprContext* context) {
   llvm::SmallVector<IndexingMap, 4> indexing_maps;
   // For every operand compute thread ID -> physical layout of operand
   // indexing map.
@@ -1474,11 +1524,11 @@ llvm::SmallVector<IndexingMap, 4> MapLogicalToLinearizedPhysicalShape(
     const Shape& operand_shape = operand->shape();
 
     IndexingMap operand_logical_to_physical_map =
-        GetIndexingMapFromLogicalToPhysicalLayout(operand_shape, mlir_context);
+        GetIndexingMapFromLogicalToPhysicalLayout(operand_shape, context);
     IndexingMap operand_physical_to_linearized_shape = GetBitcastMap(
         ShapeUtil::MakeShapeWithDescendingLayoutAndSamePhysicalLayout(
             operand_shape),
-        GetLinearizedShape(operand_shape), mlir_context);
+        GetLinearizedShape(operand_shape), context);
     IndexingMap operand_logical_to_linearized_physical_shape =
         operand_logical_to_physical_map * operand_physical_to_linearized_shape;
     operand_logical_to_linearized_physical_shape.Simplify();
@@ -1495,6 +1545,19 @@ void GetThreadIdToInputMemoryLayoutsMaps(
     absl::Span<const HloInstruction* const> operands,
     absl::Span<const IndexingMap> operand_logical_to_linearized_physical_maps,
     MLIRContext* mlir_context, GroupedByOpIndexingMap& result) {
+  GetThreadIdToInputMemoryLayoutsMaps(
+      fusion_adaptor, hero_indexing_maps, hero, operands,
+      operand_logical_to_linearized_physical_maps,
+      GetSymbolicExprContext(mlir_context), result);
+}
+
+void GetThreadIdToInputMemoryLayoutsMaps(
+    const HloFusionAdaptor& fusion_adaptor,
+    absl::Span<const IndexingMap> hero_indexing_maps,
+    const HloInstructionAdaptor& hero,
+    absl::Span<const HloInstruction* const> operands,
+    absl::Span<const IndexingMap> operand_logical_to_linearized_physical_maps,
+    SymbolicExprContext* context, GroupedByOpIndexingMap& result) {
   for (const auto& [hero_operand_index, hero_operand] :
        llvm::enumerate(hero.GetOperands())) {
     if (hero_operand.shape().dimensions().empty()) {
@@ -1506,7 +1569,7 @@ void GetThreadIdToInputMemoryLayoutsMaps(
     // Compute indexing from output to inputs for logical layout.
     GroupedByOpIndexing instr_indexing_keyed_by_operands =
         ComputeGroupedOutputToInputIndexing(fusion_adaptor, hero_operand,
-                                            mlir_context);
+                                            context);
     // For every operand compute thread ID -> physical layout of operand
     // indexing map.
     for (auto&& [operand, operand_linearized_physical_map] :
@@ -1548,13 +1611,13 @@ void AssignValuesToRTVars(IndexingMap* indexing_map) {
   for (int64_t symbol_id = 0; symbol_id < indexing_map->GetRangeVarsCount();
        ++symbol_id) {
     symbol_replacements.push_back(
-        CreateSymbolExpr(symbol_id, indexing_map->GetMLIRContext()));
+        CreateSymbolExpr(symbol_id, indexing_map->GetSymbolicExprContext()));
   }
   for (const IndexingMap::Variable& rt_var : indexing_map->GetRTVars()) {
     // Take midpoint of the feasible interval for the RT variable.
     symbol_replacements.push_back(
         CreateSymbolicConstant((rt_var.bounds.lower + rt_var.bounds.upper) / 2,
-                               indexing_map->GetMLIRContext()));
+                               indexing_map->GetSymbolicExprContext()));
   }
   SymbolicMap thread_x_to_input_no_dim_symbols =
       indexing_map->GetSymbolicMap().ReplaceDimsAndSymbols(
@@ -1569,7 +1632,7 @@ void AssignValuesToRTVars(IndexingMap* indexing_map) {
 }
 
 HloInstructionIndexing ComputeOutputToInputAllGatherOpIndexing(
-    const HloAllGatherInstruction* instr, MLIRContext* mlir_context) {
+    const HloAllGatherInstruction* instr, SymbolicExprContext* context) {
   // CHECK_EQ(instr->all_gather_dimension(), 0);
   // if (instr->all_gather_dimension() != 0) {
   //   return CreateUnknownIndexing(instr->operand_count());
@@ -1586,20 +1649,20 @@ HloInstructionIndexing ComputeOutputToInputAllGatherOpIndexing(
       instr->operand(0)->shape().dimensions()[instr->all_gather_dimension()];
 
   for (int64_t i = 0; i < output_rank; ++i) {
-    auto dim = CreateDimExpr(i, mlir_context);
+    auto dim = CreateDimExpr(i, context);
     exprs.push_back(i == all_gather_dim ? dim % all_gather_input_dim_size
                                         : dim);
   }
 
   IndexingMap indexing_map = IndexingMap::FromTensorSizes(
-      SymbolicMap::Get(mlir_context, output_rank, 0, exprs),
+      SymbolicMap::Get(context, output_rank, 0, exprs),
       instr->shape().dimensions(), {});
 
-  SymbolicExpr replica_id_expr = CreateDimExpr(all_gather_dim, mlir_context)
+  SymbolicExpr replica_id_expr = CreateDimExpr(all_gather_dim, context)
                                      .floorDiv(all_gather_input_dim_size);
 
   IndexingMap replica_id_map = IndexingMap::FromTensorSizes(
-      SymbolicMap::Get(mlir_context, output_rank, 0, {replica_id_expr}),
+      SymbolicMap::Get(context, output_rank, 0, {replica_id_expr}),
       instr->shape().dimensions(), {});
 
   OperandIndexing operand_indexing(indexing_map, {}, replica_id_map);
@@ -1610,86 +1673,89 @@ HloInstructionIndexing ComputeOutputToInputAllGatherOpIndexing(
 HloInstructionIndexing ComputeOutputToInputIndexing(const HloInstruction* instr,
                                                     int output_id,
                                                     MLIRContext* mlir_context) {
+  return ComputeOutputToInputIndexing(instr, output_id,
+                                      GetSymbolicExprContext(mlir_context));
+}
+
+HloInstructionIndexing ComputeOutputToInputIndexing(
+    const HloInstruction* instr, int output_id, SymbolicExprContext* context) {
   if (HloInstruction::IsOpElementwise(instr->opcode()) ||
       // Note: map has a `dimensions` attribute, but it does nothing. See
       // b/65689298.
       instr->opcode() == HloOpcode::kMap ||
       // For a single device, all-reduce is an elementwise op.
       instr->opcode() == HloOpcode::kAllReduce) {
-    return ComputeOutputToInputCwiseOpIndexing(instr, mlir_context);
+    return ComputeOutputToInputCwiseOpIndexing(instr, context);
   }
   if (instr->opcode() == HloOpcode::kBitcast) {
-    return ComputeOutputToInputBitcastOpIndexing(instr, mlir_context);
+    return ComputeOutputToInputBitcastOpIndexing(instr, context);
   }
   // go/keep-sorted start
   if (auto all_gather = DynCast<HloAllGatherInstruction>(instr)) {
-    return ComputeOutputToInputAllGatherOpIndexing(all_gather, mlir_context);
+    return ComputeOutputToInputAllGatherOpIndexing(all_gather, context);
   }
   if (auto broadcast = DynCast<HloBroadcastInstruction>(instr)) {
-    return ComputeOutputToInputBroadcastOpIndexing(broadcast, mlir_context);
+    return ComputeOutputToInputBroadcastOpIndexing(broadcast, context);
   }
   if (auto concat = DynCast<HloConcatenateInstruction>(instr)) {
-    return ComputeOutputToInputConcatenateOpIndexing(concat, mlir_context);
+    return ComputeOutputToInputConcatenateOpIndexing(concat, context);
   }
   if (auto constant = DynCast<HloConstantInstruction>(instr)) {
     return HloInstructionIndexing{};
   }
   if (auto convolution = DynCast<HloConvolutionInstruction>(instr)) {
-    return ComputeOutputToInputConvolutionOpIndexing(convolution, mlir_context);
+    return ComputeOutputToInputConvolutionOpIndexing(convolution, context);
   }
   if (auto dot = DynCast<HloDotInstruction>(instr)) {
-    return ComputeOutputToInputDotOpIndexing(dot, mlir_context);
+    return ComputeOutputToInputDotOpIndexing(dot, context);
   }
   if (auto dus = DynCast<HloDynamicUpdateSliceInstruction>(instr)) {
-    return ComputeOutputToInputDynamicUpdateSliceOpIndexing(dus, mlir_context);
+    return ComputeOutputToInputDynamicUpdateSliceOpIndexing(dus, context);
   }
   if (auto dynamic_slice = DynCast<HloDynamicSliceInstruction>(instr)) {
-    return ComputeOutputToInputDynamicSliceOpIndexing(dynamic_slice,
-                                                      mlir_context);
+    return ComputeOutputToInputDynamicSliceOpIndexing(dynamic_slice, context);
   }
   if (auto fusion = DynCast<HloFusionInstruction>(instr)) {
-    return ComputeOutputToInputFusionOpIndexing(fusion, output_id,
-                                                mlir_context);
+    return ComputeOutputToInputFusionOpIndexing(fusion, output_id, context);
   }
   if (auto gather = DynCast<HloGatherInstruction>(instr)) {
-    return ComputeOutputToInputGatherOpIndexing(gather, mlir_context);
+    return ComputeOutputToInputGatherOpIndexing(gather, context);
   }
   if (auto gte = DynCast<HloGetTupleElementInstruction>(instr)) {
-    return ComputeOutputToInputGetTupleElementOpIndexing(gte, mlir_context);
+    return ComputeOutputToInputGetTupleElementOpIndexing(gte, context);
   }
   if (auto iota = DynCast<HloIotaInstruction>(instr)) {
     return HloInstructionIndexing{};
   }
   if (auto pad = DynCast<HloPadInstruction>(instr)) {
-    return ComputeOutputToInputPadOpIndexing(pad, mlir_context);
+    return ComputeOutputToInputPadOpIndexing(pad, context);
   }
   if (auto parameter = DynCast<HloParameterInstruction>(instr)) {
     return HloInstructionIndexing{};
   }
   if (auto reduce = DynCast<HloReduceInstruction>(instr)) {
-    return ComputeOutputToInputReduceOpIndexing(reduce, mlir_context);
+    return ComputeOutputToInputReduceOpIndexing(reduce, context);
   }
   if (auto reduce_window = DynCast<HloReduceWindowInstruction>(instr)) {
-    return ComputeOutputToInputReduceWindowOpIndexing(reduce_window,
-                                                      mlir_context);
+    return ComputeOutputToInputReduceWindowOpIndexing(reduce_window, context);
   }
   if (auto reshape = DynCast<HloReshapeInstruction>(instr)) {
-    return ComputeOutputToInputReshapeOpIndexing(reshape, mlir_context);
+    return ComputeOutputToInputReshapeOpIndexing(reshape, context);
   }
   if (auto reverse = DynCast<HloReverseInstruction>(instr)) {
-    return ComputeReverseOpIndexing(reverse, mlir_context);
+    return ComputeReverseOpIndexing(reverse, context);
   }
   if (auto scaled_dot = DynCast<HloScaledDotInstruction>(instr)) {
-    return ComputeOutputToInputScaledDotOpIndexing(scaled_dot, mlir_context);
+    return ComputeOutputToInputScaledDotOpIndexing(scaled_dot, context);
   }
   if (auto scan = DynCast<HloScanInstruction>(instr)) {
-    return ComputeOutputToInputScanOpIndexing(scan, output_id, mlir_context);
+    return ComputeOutputToInputScanOpIndexing(scan, output_id, context);
   }
   if (auto slice = DynCast<HloSliceInstruction>(instr)) {
-    return ComputeOutputToInputSliceOpIndexing(slice, mlir_context);
+    return ComputeOutputToInputSliceOpIndexing(slice, context);
   }
   if (auto transpose = DynCast<HloTransposeInstruction>(instr)) {
-    return ComputeOutputToInputTransposeOpIndexing(transpose, mlir_context);
+    return ComputeOutputToInputTransposeOpIndexing(transpose, context);
   }
   // go/keep-sorted end
   LOG(ERROR) << "ComputeOutputToInputIndexing is not implemented for opcode "
@@ -1702,44 +1768,49 @@ HloInstructionIndexing ComputeOutputToInputIndexing(const HloInstruction* instr,
 HloInstructionIndexing ComputeInputToOutputIndexing(const HloInstruction* instr,
                                                     int input_id,
                                                     MLIRContext* mlir_context) {
+  return ComputeInputToOutputIndexing(instr, input_id,
+                                      GetSymbolicExprContext(mlir_context));
+}
+
+HloInstructionIndexing ComputeInputToOutputIndexing(
+    const HloInstruction* instr, int input_id, SymbolicExprContext* context) {
   if (HloInstruction::IsOpElementwise(instr->opcode()) ||
       // Note: map has a `dimensions` attribute, but it does nothing. See
       // b/65689298.
       instr->opcode() == HloOpcode::kMap ||
       // For a single device, all-reduce has 1:1 output to input mapping.
       instr->opcode() == HloOpcode::kAllReduce) {
-    return ComputeInputToOutputCwiseOpIndexing(instr, mlir_context);
+    return ComputeInputToOutputCwiseOpIndexing(instr, context);
   }
   if (instr->opcode() == HloOpcode::kBitcast) {
-    return ComputeInputToOutputBitcastOpIndexing(instr, mlir_context);
+    return ComputeInputToOutputBitcastOpIndexing(instr, context);
   }
   // go/keep-sorted start
   if (auto broadcast = DynCast<HloBroadcastInstruction>(instr)) {
-    return ComputeInputToOutputBroadcastOpIndexing(broadcast, mlir_context);
+    return ComputeInputToOutputBroadcastOpIndexing(broadcast, context);
   }
   if (auto concat = DynCast<HloConcatenateInstruction>(instr)) {
-    return ComputeInputToOutputConcatenateOpIndexing(concat, input_id,
-                                                     mlir_context);
+    return ComputeInputToOutputConcatenateOpIndexing(concat, input_id, context);
   }
   if (auto reduce = DynCast<HloReduceInstruction>(instr)) {
-    return ComputeInputToOutputReduceOpIndexing(reduce, input_id, mlir_context);
+    return ComputeInputToOutputReduceOpIndexing(reduce, input_id, context);
   }
   if (auto reshape = DynCast<HloReshapeInstruction>(instr)) {
-    return ComputeInputToOutputReshapeOpIndexing(reshape, mlir_context);
+    return ComputeInputToOutputReshapeOpIndexing(reshape, context);
   }
   if (auto reverse = DynCast<HloReverseInstruction>(instr)) {
-    return ComputeReverseOpIndexing(reverse, mlir_context);
+    return ComputeReverseOpIndexing(reverse, context);
   }
   if (auto slice = DynCast<HloSliceInstruction>(instr)) {
-    return ComputeInputToOutputSliceOpIndexing(slice, mlir_context);
+    return ComputeInputToOutputSliceOpIndexing(slice, context);
   }
   if (auto transpose = DynCast<HloTransposeInstruction>(instr)) {
-    return ComputeInputToOutputTransposeOpIndexing(transpose, mlir_context);
+    return ComputeInputToOutputTransposeOpIndexing(transpose, context);
   }
   // go/keep-sorted end
   if (instr->opcode() == HloOpcode::kTuple) {
-    return HloInstructionIndexing::FromIndexingMaps({CreateIdentityMap(
-        instr->shape().tuple_shapes(input_id), mlir_context)});
+    return HloInstructionIndexing::FromIndexingMaps(
+        {CreateIdentityMap(instr->shape().tuple_shapes(input_id), context)});
   }
   // If we cannot compute input-to-output indexing, we return std::nullopt for
   // every op result.
@@ -1751,11 +1822,18 @@ HloInstructionIndexing ComputeInputToOutputIndexing(const HloInstruction* instr,
 IndexingMap ComputeEpilogueInputToOutputIndexing(
     HloInstructionAdaptor epilogue_parent, HloInstructionAdaptor epilogue_root,
     MLIRContext* mlir_context) {
+  return ComputeEpilogueInputToOutputIndexing(
+      epilogue_parent, epilogue_root, GetSymbolicExprContext(mlir_context));
+}
+
+IndexingMap ComputeEpilogueInputToOutputIndexing(
+    HloInstructionAdaptor epilogue_parent, HloInstructionAdaptor epilogue_root,
+    SymbolicExprContext* context) {
   std::vector<HloInstructionAdaptor> chain =
       HloFindUseChain(epilogue_parent, epilogue_root);
   CHECK(!chain.empty()) << "There is no use chain from parent to root";
   OperandIndexing root_indexing(
-      CreateIdentityMap(epilogue_parent.shape(), mlir_context));
+      CreateIdentityMap(epilogue_parent.shape(), context));
   // Simplify the identity map so that the result is in canonical form even if
   // the chain is trivial (parent == root). Otherwise, e.g. size-1 dimensions
   // would be folded to constants only when there is a non-trivial epilogue,
@@ -1765,7 +1843,7 @@ IndexingMap ComputeEpilogueInputToOutputIndexing(
     const auto& producer = chain[i - 1].instruction();
     const auto& user = chain[i].instruction();
     auto user_indexing = ComputeInputToOutputIndexing(
-        &user, user.operand_index(&producer), mlir_context);
+        &user, user.operand_index(&producer), context);
     root_indexing = ComposeOperandIndexing(
         {root_indexing}, *user_indexing.indexing_maps[0].begin());
     root_indexing.Simplify();

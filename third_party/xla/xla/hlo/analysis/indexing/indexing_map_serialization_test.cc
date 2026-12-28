@@ -18,10 +18,10 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/strings/string_view.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/hlo/analysis/indexing/indexing_map.h"
 #include "xla/hlo/analysis/indexing/indexing_test_utils.h"
 #include "xla/hlo/analysis/indexing/symbolic_expr.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing/symbolic_map.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "tsl/platform/test.h"
@@ -33,12 +33,10 @@ using ::testing::HasSubstr;
 
 class IndexingMapSerializationTest : public HloHardwareIndependentTestBase {
  public:
-  IndexingMapSerializationTest() {
-    RegisterSymbolicExprStorage(&mlir_context_);
-  }
-  mlir::MLIRContext mlir_context_;
+  SymbolicExprContext symbolic_expr_context_;
   void ParseAndCheck(absl::string_view indexing_map_str) {
-    auto indexing_map = ParseIndexingMap(indexing_map_str, &mlir_context_);
+    auto indexing_map =
+        ParseIndexingMap(indexing_map_str, &symbolic_expr_context_);
     ASSERT_TRUE(indexing_map.has_value());
     EXPECT_THAT(ToString(*indexing_map), MatchIndexingString(indexing_map_str));
   }
@@ -52,8 +50,8 @@ TEST_F(IndexingMapSerializationTest, UndefinedMap) {
 }
 
 TEST_F(IndexingMapSerializationTest, KnownEmptyMap) {
-  auto map =
-      ParseIndexingMap("(d0) -> (), domain: d0 in [1, 0]", &mlir_context_);
+  auto map = ParseIndexingMap("(d0) -> (), domain: d0 in [1, 0]",
+                              &symbolic_expr_context_);
   EXPECT_TRUE(map->IsKnownEmpty());
   EXPECT_THAT(ToString(*map), MatchIndexingString("KNOWN EMPTY"));
 }
@@ -196,14 +194,14 @@ TEST_F(IndexingMapSerializationTest, CustomNames) {
 }
 
 TEST_F(IndexingMapSerializationTest, SymbolicMapPrinterTest) {
-  SymbolicExpr d0 = CreateDimExpr(0, &mlir_context_);
-  SymbolicExpr d1 = CreateDimExpr(1, &mlir_context_);
-  SymbolicExpr s0 = CreateSymbolExpr(0, &mlir_context_);
-  SymbolicExpr s1 = CreateSymbolExpr(1, &mlir_context_);
-  SymbolicExpr r0 = CreateSymbolExpr(2, &mlir_context_);
-  SymbolicExpr r1 = CreateSymbolExpr(3, &mlir_context_);
+  SymbolicExpr d0 = CreateDimExpr(0, &symbolic_expr_context_);
+  SymbolicExpr d1 = CreateDimExpr(1, &symbolic_expr_context_);
+  SymbolicExpr s0 = CreateSymbolExpr(0, &symbolic_expr_context_);
+  SymbolicExpr s1 = CreateSymbolExpr(1, &symbolic_expr_context_);
+  SymbolicExpr r0 = CreateSymbolExpr(2, &symbolic_expr_context_);
+  SymbolicExpr r1 = CreateSymbolExpr(3, &symbolic_expr_context_);
 
-  auto map = SymbolicMap::Get(&mlir_context_, 2, 4,
+  auto map = SymbolicMap::Get(&symbolic_expr_context_, 2, 4,
                               {d0 + d1 / 8 - r0 * 64, s0 + s1 % 16 + r1});
   EXPECT_THAT(ToString(map, {"offset", "d1"}, {"s0", "linear_index"},
                        {"gpu_index", "r1"}),

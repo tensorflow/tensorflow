@@ -32,7 +32,7 @@ limitations under the License.
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
-#include "mlir/IR/MLIRContext.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/interval.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/analysis/symbolic_map.h"
@@ -307,7 +307,7 @@ void AddExpandReshapeConstraint(
   SymbolicExpr tile_size_var = *remapped_size;
   int64_t dim_id = tile_size_var.GetValue();
 
-  mlir::MLIRContext* ctx = tiling_space.mlir_context();
+  SymbolicExprContext* ctx = tiling_space.symbolic_expr_context();
   SymbolicExpr expected_offset =
       (CreateDimExpr(dim_id, ctx) * source_tile.size).Canonicalize();
   if (source_tile.offset.Canonicalize() != expected_offset) {

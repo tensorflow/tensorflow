@@ -34,6 +34,7 @@ limitations under the License.
 #include "absl/types/span.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/interval.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 
@@ -119,8 +120,9 @@ std::optional<SymbolicExpr> RemapSingleVarToZero(SymbolicExpr expr,
   if (!has_target_var || target_var == 0) {
     return expr;
   }
-  return expr.Replace(CreateSymbolicVariable(target_var, expr.GetContext()),
-                      CreateSymbolicVariable(0, expr.GetContext()));
+  SymbolicExprContext* context = expr.GetSymbolicExprContext();
+  return expr.Replace(CreateSymbolicVariable(target_var, context),
+                      CreateSymbolicVariable(0, context));
 }
 
 }  // namespace
@@ -351,8 +353,8 @@ bool ConstraintLess(const Constraint& a, const Constraint& b) {
   if (a.expr != b.expr) {
     // SymbolicExpr are deduplicated. Comparing pointers gives us a fast and
     // easy way to get stable ordering.
-    CHECK_EQ(a.expr.GetContext(), b.expr.GetContext())
-        << "SymbolicExpr should be from the same MLIRContext.";
+    CHECK_EQ(a.expr.GetSymbolicExprContext(), b.expr.GetSymbolicExprContext())
+        << "SymbolicExpr should be from the same SymbolicExprContext.";
     return a.expr.GetImpl() < b.expr.GetImpl();
   }
 

@@ -29,6 +29,8 @@ namespace xla {
 
 class SymbolicExpr;
 class SymbolicExprContext;
+class SymbolicMap;
+class TilingSpace;
 enum class SymbolicExprType;
 
 // Internal node representation allocated and owned by `SymbolicExprContext`.
@@ -119,6 +121,8 @@ class SymbolicExprContext {
       static_cast<size_t>(kMaxCachedConstant - kMinCachedConstant + 1);
 
   friend class SymbolicExpr;
+  friend class SymbolicMap;
+  friend class TilingSpace;
   friend void RegisterSymbolicExprStorage(mlir::MLIRContext* mlir_context);
   friend SymbolicExprContext* GetSymbolicExprContext(
       mlir::MLIRContext* mlir_context);

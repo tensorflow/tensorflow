@@ -33,6 +33,7 @@ limitations under the License.
 #include "llvm/ADT/SmallVector.h"
 #include "mlir/IR/MLIRContext.h"
 #include "xla/hlo/analysis/indexing/indexing_map.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing_test_utils.h"
 #include "xla/hlo/analysis/interval.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
@@ -2965,6 +2966,51 @@ TEST_F(TilingSpaceSameShapeMultiOutputTest,
                        TilingSpace::Create(*fusion_adaptor, &mlir_context_));
   EXPECT_FALSE(tiling_space->HasPerOutputTiles());
   EXPECT_EQ(tiling_space->num_dimensions(), 2);
+}
+
+TEST_F(TilingSpaceTest, StandaloneSymbolicExprContextAndClone) {
+  HloInstruction* root = ParseAndGetRoot(R"(
+    HloModule m
+    ENTRY e {
+      p0 = f32[1000, 10] parameter(0)
+      ROOT a0 = f32[1000, 10] exponential(p0)
+    }
+  )");
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
+  SymbolicExprContext context;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> space,
+                       TilingSpace::Create(*fusion_adaptor, &context));
+  EXPECT_EQ(space->mlir_context(), nullptr);
+  EXPECT_EQ(space->symbolic_expr_context(), &context);
+
+  std::unique_ptr<TilingSpace> same_ctx_clone = space->Clone();
+  EXPECT_EQ(same_ctx_clone->symbolic_expr_context(), &context);
+  EXPECT_EQ(same_ctx_clone->mlir_context(), nullptr);
+
+  std::unique_ptr<TilingSpace> null_mlir_clone =
+      space->Clone(static_cast<mlir::MLIRContext*>(nullptr));
+  EXPECT_EQ(null_mlir_clone->symbolic_expr_context(), &context);
+  EXPECT_EQ(null_mlir_clone->mlir_context(), nullptr);
+
+  SymbolicExprContext other_context;
+  std::unique_ptr<TilingSpace> rebound_clone = space->Clone(&other_context);
+  EXPECT_EQ(rebound_clone->symbolic_expr_context(), &other_context);
+  EXPECT_EQ(rebound_clone->mlir_context(), nullptr);
+  for (const OpTile& root_tile : rebound_clone->tiled_roots()) {
+    for (const DimTile& dim_tile : root_tile.dim_tiles()) {
+      EXPECT_EQ(dim_tile.size.GetSymbolicExprContext(), &other_context);
+      EXPECT_EQ(dim_tile.offset.GetSymbolicExprContext(), &other_context);
+      EXPECT_EQ(dim_tile.stride.GetSymbolicExprContext(), &other_context);
+      EXPECT_EQ(dim_tile.upper_bound.GetSymbolicExprContext(), &other_context);
+    }
+  }
+
+  mlir::MLIRContext unregistered_mlir_context;
+  std::unique_ptr<TilingSpace> mlir_clone =
+      space->Clone(&unregistered_mlir_context);
+  EXPECT_EQ(mlir_clone->mlir_context(), &unregistered_mlir_context);
+  EXPECT_EQ(mlir_clone->symbolic_expr_context(),
+            GetSymbolicExprContext(&unregistered_mlir_context));
 }
 }  // namespace
 }  // namespace xla

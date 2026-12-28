@@ -24,10 +24,10 @@ limitations under the License.
 #include "absl/container/flat_hash_set.h"
 #include "absl/types/span.h"
 #include "llvm/ADT/SmallVector.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/hlo/analysis/indexing/indexing_analysis.h"
 #include "xla/hlo/analysis/indexing/indexing_map.h"
 #include "xla/hlo/analysis/indexing/symbolic_expr.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing/symbolic_map.h"
 #include "xla/hlo/analysis/interval.h"
 #include "xla/shape.h"
@@ -35,18 +35,17 @@ limitations under the License.
 namespace xla {
 
 using llvm::SmallVector;
-using mlir::MLIRContext;
 
 IndexingMap ComputeBroadcastIndexingMap(
     absl::Span<const int64_t> output_dims,
-    absl::Span<const int64_t> broadcast_dims, MLIRContext* mlir_context) {
+    absl::Span<const int64_t> broadcast_dims, SymbolicExprContext* context) {
   SmallVector<SymbolicExpr> exprs;
   exprs.reserve(broadcast_dims.size());
   for (int64_t bcast_dim : broadcast_dims) {
-    exprs.push_back(CreateDimExpr(bcast_dim, mlir_context));
+    exprs.push_back(CreateDimExpr(bcast_dim, context));
   }
   return IndexingMap::FromTensorSizes(
-      SymbolicMap::Get(mlir_context, output_dims.size(), /*num_symbols=*/0,
+      SymbolicMap::Get(context, output_dims.size(), /*num_symbols=*/0,
                        std::move(exprs)),
       output_dims, {});
 }
@@ -54,34 +53,34 @@ IndexingMap ComputeBroadcastIndexingMap(
 IndexingMap ComputeSliceIndexingMap(absl::Span<const int64_t> output_shape_dims,
                                     absl::Span<const int64_t> slice_starts,
                                     absl::Span<const int64_t> slice_strides,
-                                    mlir::MLIRContext* mlir_context) {
+                                    SymbolicExprContext* context) {
   auto rank = output_shape_dims.size();
   SmallVector<SymbolicExpr> exprs;
   exprs.reserve(rank);
   for (int64_t dim = 0; dim < rank; ++dim) {
-    SymbolicExpr dim_expr = CreateDimExpr(dim, mlir_context);
+    SymbolicExpr dim_expr = CreateDimExpr(dim, context);
     exprs.push_back(dim_expr * slice_strides[dim] + slice_starts[dim]);
   }
   return IndexingMap::FromTensorSizes(
-      SymbolicMap::Get(mlir_context, rank, /*num_symbols=*/0, std::move(exprs)),
+      SymbolicMap::Get(context, rank, /*num_symbols=*/0, std::move(exprs)),
       output_shape_dims, {});
 }
 
 IndexingMap ComputeReverseIndexingMap(
     absl::Span<const int64_t> output_shape_dims,
-    absl::Span<const int64_t> reverse_dims, mlir::MLIRContext* mlir_context) {
+    absl::Span<const int64_t> reverse_dims, SymbolicExprContext* context) {
   absl::flat_hash_set<int64_t> reverse_dims_set(reverse_dims.begin(),
                                                 reverse_dims.end());
   SmallVector<SymbolicExpr> exprs;
   exprs.reserve(output_shape_dims.size());
   for (auto [output_dim_id, output_dim] : llvm::enumerate(output_shape_dims)) {
-    SymbolicExpr dim_expr = CreateDimExpr(output_dim_id, mlir_context);
+    SymbolicExpr dim_expr = CreateDimExpr(output_dim_id, context);
     exprs.push_back(reverse_dims_set.contains(output_dim_id)
                         ? -dim_expr + (output_dim - 1)
                         : dim_expr);
   }
   return IndexingMap::FromTensorSizes(
-      SymbolicMap::Get(mlir_context, output_shape_dims.size(),
+      SymbolicMap::Get(context, output_shape_dims.size(),
                        /*num_symbols=*/0, std::move(exprs)),
       output_shape_dims, {});
 }
@@ -89,15 +88,14 @@ IndexingMap ComputeReverseIndexingMap(
 HloInstructionIndexing ComputeConcatenateIndexing(
     int64_t rank, int64_t concat_dim, absl::Span<const int64_t> output_dims,
     const std::vector<int64_t>& operand_concat_dim_sizes,
-    mlir::MLIRContext* mlir_context) {
-  SymbolicMap symbolic_map =
-      SymbolicMap::GetMultiDimIdentityMap(rank, mlir_context);
+    SymbolicExprContext* context) {
+  SymbolicMap symbolic_map = SymbolicMap::GetMultiDimIdentityMap(rank, context);
   std::vector<IndexingMap::Variable> dim_vars =
       DimVarsFromTensorSizes(output_dims);
 
   HloInstructionIndexing concat_indexing;
   concat_indexing.indexing_maps.resize(operand_concat_dim_sizes.size());
-  SymbolicExpr concat_dim_expr = CreateDimExpr(concat_dim, mlir_context);
+  SymbolicExpr concat_dim_expr = CreateDimExpr(concat_dim, context);
   int64_t offset = 0;
   for (const auto [operand_id, operand_concat_dim] :
        llvm::enumerate(operand_concat_dim_sizes)) {
@@ -118,7 +116,8 @@ std::pair<IndexingMap, IndexingMap> ComputeDotOperandsIndexing(
     absl::Span<const int64_t> lhs_batch_dims,
     absl::Span<const int64_t> rhs_batch_dims,
     absl::Span<const int64_t> lhs_contracting_dims,
-    absl::Span<const int64_t> rhs_contracting_dims, MLIRContext* mlir_context) {
+    absl::Span<const int64_t> rhs_contracting_dims,
+    SymbolicExprContext* context) {
   SmallVector<SymbolicExpr> lhs_exprs(lhs_dims.size());
   SmallVector<SymbolicExpr> rhs_exprs(rhs_dims.size());
   int64_t output_dim_id = 0;
@@ -126,7 +125,7 @@ std::pair<IndexingMap, IndexingMap> ComputeDotOperandsIndexing(
   // Batch dimensions
   for (auto [lhs_batch_dim, rhs_batch_dim] :
        llvm::zip(lhs_batch_dims, rhs_batch_dims)) {
-    SymbolicExpr output_dim_expr = CreateDimExpr(output_dim_id, mlir_context);
+    SymbolicExpr output_dim_expr = CreateDimExpr(output_dim_id, context);
     lhs_exprs[lhs_batch_dim] = output_dim_expr;
     rhs_exprs[rhs_batch_dim] = output_dim_expr;
     ++output_dim_id;
@@ -139,7 +138,7 @@ std::pair<IndexingMap, IndexingMap> ComputeDotOperandsIndexing(
                                                    lhs_contracting_dims.end());
   for (int64_t i = 0; i < lhs_dims.size(); ++i) {
     if (!lhs_batch_set.contains(i) && !lhs_contracting_set.contains(i)) {
-      lhs_exprs[i] = CreateDimExpr(output_dim_id++, mlir_context);
+      lhs_exprs[i] = CreateDimExpr(output_dim_id++, context);
     }
   }
 
@@ -150,7 +149,7 @@ std::pair<IndexingMap, IndexingMap> ComputeDotOperandsIndexing(
                                                    rhs_contracting_dims.end());
   for (int64_t i = 0; i < rhs_dims.size(); ++i) {
     if (!rhs_batch_set.contains(i) && !rhs_contracting_set.contains(i)) {
-      rhs_exprs[i] = CreateDimExpr(output_dim_id++, mlir_context);
+      rhs_exprs[i] = CreateDimExpr(output_dim_id++, context);
     }
   }
 
@@ -161,7 +160,7 @@ std::pair<IndexingMap, IndexingMap> ComputeDotOperandsIndexing(
   int64_t output_rank = output_dims.size();
   for (auto [lhs_contract, rhs_contract] :
        llvm::zip(lhs_contracting_dims, rhs_contracting_dims)) {
-    SymbolicExpr symbol_expr = CreateSymbolExpr(symbol_id, mlir_context);
+    SymbolicExpr symbol_expr = CreateSymbolExpr(symbol_id, context);
     lhs_exprs[lhs_contract] = symbol_expr;
     rhs_exprs[rhs_contract] = symbol_expr;
     symbol_sizes.push_back(lhs_dims[lhs_contract]);
@@ -170,11 +169,11 @@ std::pair<IndexingMap, IndexingMap> ComputeDotOperandsIndexing(
 
   return std::make_pair(
       IndexingMap::FromTensorSizes(
-          SymbolicMap::Get(mlir_context, output_rank, symbol_sizes.size(),
+          SymbolicMap::Get(context, output_rank, symbol_sizes.size(),
                            std::move(lhs_exprs)),
           output_dims, symbol_sizes),
       IndexingMap::FromTensorSizes(
-          SymbolicMap::Get(mlir_context, output_rank, symbol_sizes.size(),
+          SymbolicMap::Get(context, output_rank, symbol_sizes.size(),
                            std::move(rhs_exprs)),
           output_dims, symbol_sizes));
 }
@@ -182,7 +181,7 @@ std::pair<IndexingMap, IndexingMap> ComputeDotOperandsIndexing(
 IndexingMap ComputeReduceInputIndexingMap(absl::Span<const int64_t> input_dims,
                                           absl::Span<const int64_t> output_dims,
                                           absl::Span<const int64_t> reduce_dims,
-                                          MLIRContext* mlir_context) {
+                                          SymbolicExprContext* context) {
   absl::flat_hash_set<int64_t> reduce_dims_set(reduce_dims.begin(),
                                                reduce_dims.end());
   std::vector<int64_t> parallel_dims_sizes;
@@ -192,16 +191,15 @@ IndexingMap ComputeReduceInputIndexingMap(absl::Span<const int64_t> input_dims,
 
   for (auto [input_dim_id, input_dim] : llvm::enumerate(input_dims)) {
     if (reduce_dims_set.contains(input_dim_id)) {
-      exprs.push_back(
-          CreateSymbolExpr(parallel_dims_sizes.size(), mlir_context));
+      exprs.push_back(CreateSymbolExpr(parallel_dims_sizes.size(), context));
       parallel_dims_sizes.push_back(input_dim);
       continue;
     }
-    exprs.push_back(CreateDimExpr(output_dim_id++, mlir_context));
+    exprs.push_back(CreateDimExpr(output_dim_id++, context));
   }
 
   return IndexingMap::FromTensorSizes(
-      SymbolicMap::Get(mlir_context, output_dims.size(), reduce_dims_set.size(),
+      SymbolicMap::Get(context, output_dims.size(), reduce_dims_set.size(),
                        std::move(exprs)),
       output_dims, parallel_dims_sizes);
 }
@@ -210,7 +208,7 @@ IndexingMap ComputePadIndexingMap(absl::Span<const int64_t> output_dims,
                                   absl::Span<const int64_t> padding_low,
                                   absl::Span<const int64_t> padding_high,
                                   absl::Span<const int64_t> padding_interior,
-                                  MLIRContext* mlir_context) {
+                                  SymbolicExprContext* context) {
   int64_t output_rank = output_dims.size();
 
   SmallVector<SymbolicExpr> exprs;
@@ -220,7 +218,7 @@ IndexingMap ComputePadIndexingMap(absl::Span<const int64_t> output_dims,
   int64_t output_dim_id = 0;
   for (const auto [output_dim, pad_low, pad_high, pad_interior] :
        llvm::zip(output_dims, padding_low, padding_high, padding_interior)) {
-    SymbolicExpr dim_expr = CreateDimExpr(output_dim_id, mlir_context);
+    SymbolicExpr dim_expr = CreateDimExpr(output_dim_id, context);
     int64_t valid_min = std::max(int64_t{0}, pad_low);
     int64_t valid_max = std::min(output_dim - 1, output_dim - 1 - pad_high);
     dim_vars.push_back({IndexingMap::Variable{valid_min, valid_max}});
@@ -236,7 +234,7 @@ IndexingMap ComputePadIndexingMap(absl::Span<const int64_t> output_dims,
     }
     ++output_dim_id;
   }
-  return IndexingMap(SymbolicMap::Get(mlir_context, output_rank,
+  return IndexingMap(SymbolicMap::Get(context, output_rank,
                                       /*num_symbols=*/0, std::move(exprs)),
                      std::move(dim_vars),
                      /*range_vars = */ {},
@@ -250,7 +248,7 @@ IndexingMap ComposeWindowIndexingMap(absl::Span<const int64_t> input_dims,
                                      absl::Span<const int64_t> window_dilations,
                                      absl::Span<const int64_t> base_dilations,
                                      absl::Span<const int64_t> padding,
-                                     MLIRContext* mlir_context) {
+                                     SymbolicExprContext* context) {
   size_t rank = input_dims.size();
 
   // Compute shape of the padded input and the indexing map of pad op required
@@ -282,8 +280,8 @@ IndexingMap ComposeWindowIndexingMap(absl::Span<const int64_t> input_dims,
     padded_input_dimensions.push_back(input_dim_size + pad_low + pad_high +
                                       (input_dim_size - 1) *
                                           (base_dilation - 1));
-    SymbolicExpr dim_expr = CreateDimExpr(dim_id, mlir_context);
-    SymbolicExpr symbol_expr = CreateSymbolExpr(dim_id, mlir_context);
+    SymbolicExpr dim_expr = CreateDimExpr(dim_id, context);
+    SymbolicExpr symbol_expr = CreateSymbolExpr(dim_id, context);
 
     exprs.push_back(symbol_expr * window_dilation + window_stride * dim_expr);
     dim_vars.push_back({IndexingMap::Variable{0, output_dim - 1}});
@@ -292,10 +290,10 @@ IndexingMap ComposeWindowIndexingMap(absl::Span<const int64_t> input_dims,
   // Indexing map for pad op that pads the input.
   IndexingMap padded_input_indexing =
       ComputePadIndexingMap(padded_input_dimensions, padding_low, padding_high,
-                            padding_interior, mlir_context);
+                            padding_interior, context);
   // Indexing map for reduce-window, that does not do any padding.
   IndexingMap input_indexing_no_padding(
-      SymbolicMap::Get(mlir_context, rank, rank, std::move(exprs)), dim_vars,
+      SymbolicMap::Get(context, rank, rank, std::move(exprs)), dim_vars,
       range_vars,
       /*rt_vars=*/{});
 
@@ -308,10 +306,10 @@ IndexingMap ComposeWindowIndexingMap(absl::Span<const int64_t> input_dims,
 
 HloInstructionIndexing CreateElementwiseIndexing(int64_t num_operands,
                                                  const Shape& output_shape,
-                                                 MLIRContext* mlir_context) {
+                                                 SymbolicExprContext* context) {
   IndexingMap identity_map = IndexingMap::FromTensorSizes(
       SymbolicMap::GetMultiDimIdentityMap(output_shape.dimensions().size(),
-                                          mlir_context),
+                                          context),
       output_shape.dimensions(), {});
   HloInstructionIndexing indexing;
   indexing.indexing_maps.resize(num_operands);
@@ -322,22 +320,21 @@ HloInstructionIndexing CreateElementwiseIndexing(int64_t num_operands,
 }
 
 IndexingMap CreateScalarIndexingMap(const Shape& output_shape,
-                                    MLIRContext* mlir_context) {
+                                    SymbolicExprContext* context) {
   return IndexingMap::FromTensorSizes(
-      SymbolicMap::Get(mlir_context, output_shape.dimensions().size(),
+      SymbolicMap::Get(context, output_shape.dimensions().size(),
                        /*num_symbols=*/0, {}),
       output_shape.dimensions(), /*symbol_upper_bounds=*/{});
 }
 
 SymbolicMap ComputeTransposeIndexingMap(absl::Span<const int64_t> permutation,
-                                        MLIRContext* mlir_context) {
+                                        SymbolicExprContext* context) {
   SmallVector<SymbolicExpr> exprs;
   exprs.reserve(permutation.size());
   for (int64_t dim : permutation) {
-    exprs.push_back(CreateDimExpr(dim, mlir_context));
+    exprs.push_back(CreateDimExpr(dim, context));
   }
-  return SymbolicMap::Get(mlir_context, permutation.size(), 0,
-                          std::move(exprs));
+  return SymbolicMap::Get(context, permutation.size(), 0, std::move(exprs));
 }
 
 }  // namespace xla

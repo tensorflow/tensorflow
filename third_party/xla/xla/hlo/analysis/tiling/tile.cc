@@ -20,6 +20,7 @@ limitations under the License.
 #include <string>
 #include <utility>
 
+#include "absl/base/nullability.h"
 #include "absl/log/check.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -34,6 +35,7 @@ limitations under the License.
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Support/raw_ostream.h"
 #include "mlir/IR/MLIRContext.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing/symbolic_map_serialization.h"
 #include "xla/hlo/analysis/interval.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
@@ -45,7 +47,6 @@ namespace {
 
 using ::llvm::ArrayRef;
 using ::llvm::SmallVector;
-using ::mlir::MLIRContext;
 
 absl::StatusOr<SmallVector<int64_t>> ConvertSymbolicExprsToInts(
     ArrayRef<SymbolicExpr> symbolic_exprs) {
@@ -64,7 +65,7 @@ absl::StatusOr<SmallVector<int64_t>> ConvertSymbolicExprsToInts(
 
 }  // namespace
 
-DimTile GetFullDimTile(int64_t dim_size, MLIRContext* ctx) {
+DimTile GetFullDimTile(int64_t dim_size, SymbolicExprContext* ctx) {
   return DimTile{CreateSymbolicConstant(0, ctx),
                  CreateSymbolicConstant(llvm::PowerOf2Ceil(dim_size), ctx),
                  CreateSymbolicConstant(1, ctx),
@@ -73,7 +74,7 @@ DimTile GetFullDimTile(int64_t dim_size, MLIRContext* ctx) {
 
 DimTile GetDefaultDimTile(TiledDimId id, SymbolicExpr tile_size,
                           int64_t dim_size) {
-  MLIRContext* ctx = tile_size.GetContext();
+  SymbolicExprContext* ctx = tile_size.GetSymbolicExprContext();
   SymbolicExpr tile_id = CreateDimExpr(id.value(), ctx);
   return DimTile{tile_id * tile_size, tile_size, CreateSymbolicConstant(1, ctx),
                  CreateSymbolicConstant(dim_size, ctx)};
@@ -91,7 +92,7 @@ std::optional<SymbolicExpr> ConvertTileExprToTileSizeExpr(
     return canonical_expr;
   }
   const int64_t num_dims = tiling_space.num_dimensions();
-  MLIRContext* ctx = canonical_expr.GetContext();
+  SymbolicExprContext* ctx = canonical_expr.GetSymbolicExprContext();
   llvm::DenseMap<SymbolicExpr, SymbolicExpr> sym_to_var;
   sym_to_var.reserve(used_vars.size());
   for (VariableID var_id : used_vars) {
@@ -145,7 +146,11 @@ OpTile::OpTile(const TilingSpace& tiling_space,
       replica_ids_(std::move(replica_ids)),
       constraints_(constraints.begin(), constraints.end()) {}
 
-MLIRContext* OpTile::mlir_context() const {
+SymbolicExprContext* absl_nullable OpTile::symbolic_expr_context() const {
+  return tiling_space_->symbolic_expr_context();
+}
+
+mlir::MLIRContext* OpTile::mlir_context() const {
   return tiling_space_->mlir_context();
 }
 
@@ -372,7 +377,7 @@ void SimplifyDimTiles(
       if (dim_tile.size.GetType() == SymbolicExprType::kConstant &&
           dim_tile.size.GetValue() <= 1) {
         dim_tile.stride =
-            CreateSymbolicConstant(1, dim_tile.stride.GetContext());
+            CreateSymbolicConstant(1, dim_tile.stride.GetSymbolicExprContext());
       }
     }
   }

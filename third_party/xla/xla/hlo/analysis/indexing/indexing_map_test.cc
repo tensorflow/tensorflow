@@ -31,10 +31,10 @@ limitations under the License.
 #include "absl/types/span.h"
 #include "llvm/ADT/MapVector.h"
 #include "llvm/ADT/SmallVector.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/hlo/analysis/indexing/indexing_map_serialization.h"
 #include "xla/hlo/analysis/indexing/indexing_test_utils.h"
 #include "xla/hlo/analysis/indexing/symbolic_expr.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing/symbolic_map.h"
 #include "xla/hlo/analysis/indexing/symbolic_map_serialization.h"
 #include "xla/hlo/analysis/interval.h"
@@ -49,14 +49,14 @@ using ::testing::ElementsAre;
 
 class IndexingMapTest : public HloHardwareIndependentTestBase {
  public:
-  IndexingMapTest() { RegisterSymbolicExprStorage(&mlir_context_); }
   IndexingMap Parse(absl::string_view indexing_map_str) {
-    auto indexing_map = ParseIndexingMap(indexing_map_str, &mlir_context_);
+    auto indexing_map =
+        ParseIndexingMap(indexing_map_str, &symbolic_expr_context_);
     EXPECT_TRUE(indexing_map.has_value());
     return *indexing_map;
   }
 
-  mlir::MLIRContext mlir_context_;
+  SymbolicExprContext symbolic_expr_context_;
 };
 
 std::vector<bool> ConvertToSTL(const llvm::SmallBitVector& bit_vector) {
@@ -90,9 +90,19 @@ TEST_F(IndexingMapTest, VariableKind) {
   EXPECT_EQ(ToVariableName(VariableKind::kWarpThread), "th_w");
 }
 
+TEST_F(IndexingMapTest, ContextAccessors) {
+  IndexingMap undefined = IndexingMap::GetUndefined();
+  EXPECT_EQ(undefined.GetSymbolicExprContext(), nullptr);
+  EXPECT_EQ(undefined.GetMLIRContext(), nullptr);
+
+  IndexingMap map = Parse("(d0) -> (d0), domain: d0 in [0, 3]");
+  EXPECT_EQ(map.GetSymbolicExprContext(), &symbolic_expr_context_);
+  EXPECT_EQ(map.GetMLIRContext(), nullptr);
+}
+
 TEST_F(IndexingMapTest, VerifyDimensions) {
   auto indexing_map = IndexingMap::FromTensorSizes(
-      ParseSymbolicMap("(d0) -> (d0)", &mlir_context_),
+      ParseSymbolicMap("(d0) -> (d0)", &symbolic_expr_context_),
       /*dim_upper_bounds=*/{10, 10}, /*symbol_upper_bounds=*/{});
 
   std::stringstream ss;
@@ -104,7 +114,7 @@ TEST_F(IndexingMapTest, VerifyDimensions) {
 
 TEST_F(IndexingMapTest, VerifySymbols) {
   auto indexing_map = IndexingMap::FromTensorSizes(
-      ParseSymbolicMap("(d0) -> (d0)", &mlir_context_),
+      ParseSymbolicMap("(d0) -> (d0)", &symbolic_expr_context_),
       /*dim_upper_bounds=*/{10}, /*symbol_upper_bounds=*/{10});
 
   std::stringstream ss;
@@ -118,7 +128,7 @@ TEST_F(IndexingMapTest, RTVar) {
   IndexingMap indexing_map(
       ParseSymbolicMap(
           "(d0, d1)[range, rt0, rt1] -> (d1, d0, range + rt0, rt1)",
-          &mlir_context_),
+          &symbolic_expr_context_),
       {IndexingMap::Variable{0, 99, "d0"}, IndexingMap::Variable{0, 43, "d1"}},
       {IndexingMap::Variable{-99, 99, "range"}},
       {IndexingMap::Variable{Interval{0, 2}},
@@ -145,8 +155,8 @@ TEST_F(IndexingMapTest, EvaluateIgnoresDomainRanges) {
   )");
 
   auto results = indexing_map.Evaluate(
-      CreateSymbolicConstantExprs({1, 2}, &mlir_context_),
-      CreateSymbolicConstantExprs({3, 4}, &mlir_context_));
+      CreateSymbolicConstantExprs({1, 2}, &symbolic_expr_context_),
+      CreateSymbolicConstantExprs({3, 4}, &symbolic_expr_context_));
 
   EXPECT_THAT(results, ElementsAre(2, 1, 4, 3));
 }
@@ -162,17 +172,17 @@ TEST_F(IndexingMapTest, ConstraintsSatisfied) {
   )");
 
   auto feasible = indexing_map.ConstraintsSatisfied(
-      CreateSymbolicConstantExprs({1, 2}, &mlir_context_),
-      CreateSymbolicConstantExprs({3, 4}, &mlir_context_));
+      CreateSymbolicConstantExprs({1, 2}, &symbolic_expr_context_),
+      CreateSymbolicConstantExprs({3, 4}, &symbolic_expr_context_));
   EXPECT_TRUE(feasible);
 
   indexing_map.AddConstraint(
-      ParseSymbolicExpr("s0 mod 4", &mlir_context_, /*num_dims=*/2),
+      ParseSymbolicExpr("s0 mod 4", &symbolic_expr_context_, /*num_dims=*/2),
       Interval{0, 0});
 
   auto infeasible = indexing_map.ConstraintsSatisfied(
-      CreateSymbolicConstantExprs({1, 2}, &mlir_context_),
-      CreateSymbolicConstantExprs({5, 4}, &mlir_context_));
+      CreateSymbolicConstantExprs({1, 2}, &symbolic_expr_context_),
+      CreateSymbolicConstantExprs({5, 4}, &symbolic_expr_context_));
   EXPECT_FALSE(infeasible);
 }
 
@@ -287,13 +297,13 @@ TEST_F(IndexingMapTest, Composition_RTVar) {
   IndexingMap producer(
       ParseSymbolicMap(
           "(d0, d1, d2)[rt0, rt1, rt2] -> (d0 + rt0, d1 + rt1, d2 + rt2)",
-          &mlir_context_),
+          &symbolic_expr_context_),
       {IndexingMap::Variable{{0, 0}}, IndexingMap::Variable{{0, 1}},
        IndexingMap::Variable{{0, 226}}},
       {}, std::move(rt_vars));
 
   IndexingMap consumer(
-      ParseSymbolicMap("(d0, d1)[s] -> (0, d1, s)", &mlir_context_),
+      ParseSymbolicMap("(d0, d1)[s] -> (0, d1, s)", &symbolic_expr_context_),
       {IndexingMap::Variable{0, 0}, IndexingMap::Variable{0, 1}},
       {IndexingMap::Variable{0, 31, "s"}}, {});
 
@@ -313,7 +323,7 @@ TEST_F(IndexingMapTest, Composition_RTVar) {
 TEST_F(IndexingMapTest, Composition_OnlyRTVars) {
   IndexingMap producer(
       ParseSymbolicMap("(d0, d1)[s0, s1] -> (d0 + s0, d1 + 4 * s1)",
-                       &mlir_context_),
+                       &symbolic_expr_context_),
       {IndexingMap::Variable{0, 24}, IndexingMap::Variable{0, 15}}, {},
       {IndexingMap::Variable{Interval{0, 2}, "ps_0"},
        IndexingMap::Variable{Interval{0, 1}, "ps_1"}});
@@ -321,7 +331,7 @@ TEST_F(IndexingMapTest, Composition_OnlyRTVars) {
   std::vector<IndexingMap::Variable> consumer_rt_vars;
   IndexingMap consumer(
       ParseSymbolicMap("(d0, d1)[s0, s1] -> (d0 + 2 * s0, d1 + 3 * s1)",
-                       &mlir_context_),
+                       &symbolic_expr_context_),
       {IndexingMap::Variable{0, 24}, IndexingMap::Variable{0, 15}}, {},
       {IndexingMap::Variable{Interval{0, 25}, "cs_0"},
        IndexingMap::Variable{Interval{0, 16}, "cs_1"}});
@@ -409,30 +419,34 @@ TEST_F(IndexingMapTest, MapVectorConstructorUnsatisfiableConstraints) {
   llvm::MapVector<SymbolicExpr, Interval> constraints;
   // Add unsatisfiable constraint.
   constraints.insert(
-      {CreateSymbolicConstant(-1, &mlir_context_), Interval{0, 1}});
-  IndexingMap indexing_map(ParseSymbolicMap("(d0) -> (d0)", &mlir_context_),
-                           /*dimensions=*/{IndexingMap::Variable{0, 0}},
-                           /*range_vars=*/{}, /*rt_vars=*/{}, constraints);
+      {CreateSymbolicConstant(-1, &symbolic_expr_context_), Interval{0, 1}});
+  IndexingMap indexing_map(
+      ParseSymbolicMap("(d0) -> (d0)", &symbolic_expr_context_),
+      /*dimensions=*/{IndexingMap::Variable{0, 0}},
+      /*range_vars=*/{}, /*rt_vars=*/{}, constraints);
   EXPECT_THAT(indexing_map, MatchIndexingMap("KNOWN EMPTY"));
 }
 
 TEST_F(IndexingMapTest, MapVectorConstructorOneOfConstraintsIsUnsatisfiable) {
   llvm::MapVector<SymbolicExpr, Interval> constraints;
   constraints.insert(
-      {CreateSymbolicConstant(-1, &mlir_context_), Interval{0, 1}});
-  constraints.insert({CreateDimExpr(0, &mlir_context_), Interval{0, 5}});
-  IndexingMap indexing_map(ParseSymbolicMap("(d0) -> (d0)", &mlir_context_),
-                           /*dimensions=*/{IndexingMap::Variable{0, 10}},
-                           /*range_vars=*/{}, /*rt_vars=*/{}, constraints);
+      {CreateSymbolicConstant(-1, &symbolic_expr_context_), Interval{0, 1}});
+  constraints.insert(
+      {CreateDimExpr(0, &symbolic_expr_context_), Interval{0, 5}});
+  IndexingMap indexing_map(
+      ParseSymbolicMap("(d0) -> (d0)", &symbolic_expr_context_),
+      /*dimensions=*/{IndexingMap::Variable{0, 10}},
+      /*range_vars=*/{}, /*rt_vars=*/{}, constraints);
   EXPECT_THAT(indexing_map, MatchIndexingMap("KNOWN EMPTY"));
   EXPECT_TRUE(indexing_map.GetSymbolicConstraints().empty());
 }
 
 TEST_F(IndexingMapTest, MapVectorConstructorConstraintAffectsSimplification) {
   llvm::MapVector<SymbolicExpr, Interval> constraints;
-  constraints.insert({CreateDimExpr(0, &mlir_context_), Interval{0, 7}});
+  constraints.insert(
+      {CreateDimExpr(0, &symbolic_expr_context_), Interval{0, 7}});
   IndexingMap indexing_map(
-      ParseSymbolicMap("(d0) -> (d0 mod 16)", &mlir_context_),
+      ParseSymbolicMap("(d0) -> (d0 mod 16)", &symbolic_expr_context_),
       /*dimensions=*/{IndexingMap::Variable{0, 31}},
       /*range_vars=*/{}, /*rt_vars=*/{}, constraints);
   EXPECT_TRUE(indexing_map.Simplify());
@@ -537,14 +551,15 @@ TEST_F(IndexingMapTest, RemoveUnusedSymbols_ConstraintsWithManySymbols) {
 TEST_F(IndexingMapTest, RemoveUnusedSymbols_ConstraintsWithRTVars) {
   IndexingMap indexing_map(
       ParseSymbolicMap("(d0)[s0, s1, s2, s3, s4] -> (d0 * 4 + s1 + s3 - 42)",
-                       &mlir_context_),
+                       &symbolic_expr_context_),
       {IndexingMap::Variable{{0, 31}}},
       {IndexingMap::Variable{{0, 0}}, IndexingMap::Variable{{0, 1}},
        IndexingMap::Variable{{0, 2}}},
       {IndexingMap::Variable{Interval{0, 3}},
        IndexingMap::Variable{Interval{0, 4}}});
   indexing_map.AddConstraint(
-      ParseSymbolicExpr("d0 * 4 + s1 + s3", &mlir_context_, /*num_dims=*/1),
+      ParseSymbolicExpr("d0 * 4 + s1 + s3", &symbolic_expr_context_,
+                        /*num_dims=*/1),
       Interval{24, 459});
   indexing_map.RemoveUnusedSymbols();
   // Symbols s0, s2, s4 will be removed and s1 and s3 will become s0 and s1.
@@ -656,13 +671,14 @@ TEST_F(IndexingMapTest, ConvertSymbolsToDimensions) {
   IndexingMap indexing_map(
       ParseSymbolicMap(
           "(d0)[s0, s1, s2, s3] -> (d0 * 4 + s0 + s1 + 2 * s2 + 3 * s3 - 42)",
-          &mlir_context_),
+          &symbolic_expr_context_),
       {IndexingMap::Variable{{0, 31}}},
       {IndexingMap::Variable{{0, 0}}, IndexingMap::Variable{{0, 1}}},
       {IndexingMap::Variable{Interval{0, 3}},
        IndexingMap::Variable{Interval{0, 4}}});
   indexing_map.AddConstraint(
-      ParseSymbolicExpr("d0 * 4 + s0 + 2 * s2", &mlir_context_, /*num_dims=*/1),
+      ParseSymbolicExpr("d0 * 4 + s0 + 2 * s2", &symbolic_expr_context_,
+                        /*num_dims=*/1),
       Interval{24, 459});
   EXPECT_THAT(indexing_map.ConvertSymbolsToDimensions(), MatchIndexingMap(R"(
       (d0, d1, d2, d3, d4) -> (d0 * 4 + d1 + d2 + d3 * 2 + d4 * 3 - 42),
@@ -710,7 +726,7 @@ TEST_F(IndexingMapTest, Simplifier_Mod1) {
     d0 in [0, 99]
   )");
 
-  SymbolicExpr dim_expr = CreateDimExpr(0, &mlir_context_);
+  SymbolicExpr dim_expr = CreateDimExpr(0, &symbolic_expr_context_);
   indexing_map.AddConstraint((dim_expr - 5) % 1, {0, 0});
 
   EXPECT_THAT(ToString(indexing_map), MatchIndexingString(R"(
@@ -1611,13 +1627,15 @@ TEST_F(IndexingMapTest,
   EXPECT_THAT(
       std::make_tuple(result3, constraint_expr, constraint_interval),
       AnyOf(std::make_tuple(
-                ParseSymbolicExpr("s0 * 6 + 3", &mlir_context_, /*num_dims=*/1),
-                ParseSymbolicExpr("(s0 * 6 + 3) mod 7", &mlir_context_,
+                ParseSymbolicExpr("s0 * 6 + 3", &symbolic_expr_context_,
+                                  /*num_dims=*/1),
+                ParseSymbolicExpr("(s0 * 6 + 3) mod 7", &symbolic_expr_context_,
                                   /*num_dims=*/1),
                 Interval{5, 5}),
             std::make_tuple(
-                ParseSymbolicExpr("s0 * 7 + 5", &mlir_context_, /*num_dims=*/1),
-                ParseSymbolicExpr("(s0 * 7 + 5) mod 6", &mlir_context_,
+                ParseSymbolicExpr("s0 * 7 + 5", &symbolic_expr_context_,
+                                  /*num_dims=*/1),
+                ParseSymbolicExpr("(s0 * 7 + 5) mod 6", &symbolic_expr_context_,
                                   /*num_dims=*/1),
                 Interval{3, 3})));
 }
@@ -1650,11 +1668,11 @@ TEST_F(IndexingMapTest, RangeEvaluatorTest) {
     d2 in [-1, 2],
     d3 in [0, 0]
   )");
-  RangeEvaluator range_evaluator(indexing_map, &mlir_context_);
-  SymbolicExpr d0 = CreateDimExpr(0, &mlir_context_);
-  SymbolicExpr d1 = CreateDimExpr(1, &mlir_context_);
-  SymbolicExpr d2 = CreateDimExpr(2, &mlir_context_);
-  SymbolicExpr d3 = CreateDimExpr(3, &mlir_context_);
+  RangeEvaluator range_evaluator(indexing_map, &symbolic_expr_context_);
+  SymbolicExpr d0 = CreateDimExpr(0, &symbolic_expr_context_);
+  SymbolicExpr d1 = CreateDimExpr(1, &symbolic_expr_context_);
+  SymbolicExpr d2 = CreateDimExpr(2, &symbolic_expr_context_);
+  SymbolicExpr d3 = CreateDimExpr(3, &symbolic_expr_context_);
 
   // d0 is always positive.
   EXPECT_TRUE(range_evaluator.IsAlwaysPositiveOrZero(d0));
@@ -1804,7 +1822,7 @@ TEST_F(IndexingMapTest, IndexingMapSupportsAbslHashAndEqAndNe) {
        IndexingMap(
            ParseSymbolicMap(
                "(d0)[s0, s1, s2, s3, s4] -> (d0 * 4 + s1 + s3 - 42)",
-               &mlir_context_),
+               &symbolic_expr_context_),
            {IndexingMap::Variable{{0, 31}}},
            {IndexingMap::Variable{{0, 0}}, IndexingMap::Variable{{0, 1}},
             IndexingMap::Variable{{0, 2}}},
@@ -1813,7 +1831,7 @@ TEST_F(IndexingMapTest, IndexingMapSupportsAbslHashAndEqAndNe) {
        IndexingMap(
            ParseSymbolicMap(
                "(d0)[s0, s1, s2, s3, s4] -> (d0 * 4 + s1 + s3 - 42)",
-               &mlir_context_),
+               &symbolic_expr_context_),
            {IndexingMap::Variable{{0, 31}}},
            {IndexingMap::Variable{{0, 0}}, IndexingMap::Variable{{0, 1}},
             IndexingMap::Variable{{0, 2}}},
@@ -1894,11 +1912,11 @@ TEST_F(IndexingMapTest, SymbolicMapGetResultsLvalueIteration) {
 }
 
 TEST_F(IndexingMapTest, GetUsedParameters) {
-  auto dim0 = CreateDimExpr(0, &mlir_context_);
-  auto dim1 = CreateDimExpr(1, &mlir_context_);
-  auto sym0 = CreateSymbolExpr(0, &mlir_context_);
-  auto sym1 = CreateSymbolExpr(1, &mlir_context_);
-  auto const42 = CreateSymbolicConstant(42, &mlir_context_);
+  auto dim0 = CreateDimExpr(0, &symbolic_expr_context_);
+  auto dim1 = CreateDimExpr(1, &symbolic_expr_context_);
+  auto sym0 = CreateSymbolExpr(0, &symbolic_expr_context_);
+  auto sym1 = CreateSymbolExpr(1, &symbolic_expr_context_);
+  auto const42 = CreateSymbolicConstant(42, &symbolic_expr_context_);
 
   // Test with only dimensions.
   UsedParameters used_params = GetUsedParameters({dim0, dim1}, /*num_dims=*/2);
@@ -2036,7 +2054,7 @@ TEST_F(IndexingMapTest, IsUndefined) {
   EXPECT_TRUE(undefined_map.IsUndefined());
 
   IndexingMap defined_map = IndexingMap::FromTensorSizes(
-      ParseSymbolicMap("(d0) -> (d0)", &mlir_context_),
+      ParseSymbolicMap("(d0) -> (d0)", &symbolic_expr_context_),
       /*dim_upper_bounds=*/{10}, /*symbol_upper_bounds=*/{});
   EXPECT_FALSE(defined_map.IsUndefined());
 }
@@ -2058,13 +2076,14 @@ TEST_F(IndexingMapTest, ComputeResultRanges) {
 }
 
 TEST_F(IndexingMapTest, RescaleSymbols_SkipsRTVars) {
-  SymbolicExpr d0 = CreateDimExpr(0, &mlir_context_);
-  SymbolicExpr s0 = CreateSymbolExpr(0, &mlir_context_);
-  SymbolicExpr rt0 = CreateSymbolExpr(1, &mlir_context_);
-  IndexingMap map(SymbolicMap::Get(&mlir_context_, 1, 2, {d0 + s0 + rt0}),
-                  {IndexingMap::Variable{0, 7}}, {IndexingMap::Variable{0, 8}},
-                  {IndexingMap::Variable{0, 8}},
-                  {{s0 % 4, Interval{0, 0}}, {rt0 % 4, Interval{0, 0}}});
+  SymbolicExpr d0 = CreateDimExpr(0, &symbolic_expr_context_);
+  SymbolicExpr s0 = CreateSymbolExpr(0, &symbolic_expr_context_);
+  SymbolicExpr rt0 = CreateSymbolExpr(1, &symbolic_expr_context_);
+  IndexingMap map(
+      SymbolicMap::Get(&symbolic_expr_context_, 1, 2, {d0 + s0 + rt0}),
+      {IndexingMap::Variable{0, 7}}, {IndexingMap::Variable{0, 8}},
+      {IndexingMap::Variable{0, 8}},
+      {{s0 % 4, Interval{0, 0}}, {rt0 % 4, Interval{0, 0}}});
   EXPECT_TRUE(map.RescaleSymbols());
   // TODO(majnemer): Clarify whether RTVars should also be rescaled (updating
   // any bound runtime operand) or rename `RescaleSymbols` to
@@ -2107,9 +2126,9 @@ TEST_F(IndexingMapTest, RangeEvaluatorClearCache) {
     domain:
     d0 in [0, 9]
   )");
-  SymbolicExpr d0 = CreateDimExpr(0, &mlir_context_);
+  SymbolicExpr d0 = CreateDimExpr(0, &symbolic_expr_context_);
   SymbolicExpr expr = d0 * 2;
-  RangeEvaluator evaluator(map, &mlir_context_);
+  RangeEvaluator evaluator(map, &symbolic_expr_context_);
   EXPECT_EQ(evaluator.ComputeExpressionRange(expr), (Interval{0, 18}));
 
   map.AddConstraint(d0, Interval{0, 4});
@@ -2139,8 +2158,8 @@ TEST_F(IndexingMapTest, SimplifyInvalidatesCachesAfterBoundUpdates) {
 }
 
 TEST_F(IndexingMapTest, MemoizesSharedDagSimplification) {
-  SymbolicExpr d0 = CreateDimExpr(0, &mlir_context_);
-  SymbolicExpr s0 = CreateSymbolExpr(0, &mlir_context_);
+  SymbolicExpr d0 = CreateDimExpr(0, &symbolic_expr_context_);
+  SymbolicExpr s0 = CreateSymbolExpr(0, &symbolic_expr_context_);
   // Two distinct moduli per level keep both diamond branches intact through
   // `Canonicalize`, exercising `GetUsedParameters`, `RangeEvaluator`, and
   // `SymbolicExprSimplifier` DAG memoization without unfolding 2^50 paths.
@@ -2153,7 +2172,7 @@ TEST_F(IndexingMapTest, MemoizesSharedDagSimplification) {
   EXPECT_THAT(used.symbol_ids, ElementsAre(0));
 
   IndexingMap dag_map = IndexingMap::FromTensorSizes(
-      SymbolicMap::Get(&mlir_context_, 1, 1, {dag, dag % 4096}),
+      SymbolicMap::Get(&symbolic_expr_context_, 1, 1, {dag, dag % 4096}),
       /*dim_upper_bounds=*/{1000}, /*symbol_upper_bounds=*/{1000});
   EXPECT_EQ(dag_map.GetRangeEvaluator().ComputeExpressionRange(dag),
             (Interval{0, 396}));
@@ -2163,16 +2182,16 @@ TEST_F(IndexingMapTest, MemoizesSharedDagSimplification) {
 }
 
 TEST_F(IndexingMapTest, IsSymbolConstrained) {
-  SymbolicExpr d0 = CreateDimExpr(0, &mlir_context_);
-  SymbolicExpr s0 = CreateSymbolExpr(0, &mlir_context_);
-  SymbolicExpr s1 = CreateSymbolExpr(1, &mlir_context_);
+  SymbolicExpr d0 = CreateDimExpr(0, &symbolic_expr_context_);
+  SymbolicExpr s0 = CreateSymbolExpr(0, &symbolic_expr_context_);
+  SymbolicExpr s1 = CreateSymbolExpr(1, &symbolic_expr_context_);
   SymbolicExpr dag = d0 + s0;
   for (int i = 0; i < 50; ++i) {
     dag = (dag % (100 + i)) + (dag % (200 + i));
   }
 
   IndexingMap map = IndexingMap::FromTensorSizes(
-      SymbolicMap::Get(&mlir_context_, 1, 2, {d0, s0, s1}),
+      SymbolicMap::Get(&symbolic_expr_context_, 1, 2, {d0, s0, s1}),
       /*dim_upper_bounds=*/{1000}, /*symbol_upper_bounds=*/{1000, 1000});
   // A constraint mentioning only `d0` must not match `s0`.
   map.AddConstraint(d0 % 2, Interval{0, 0});
@@ -2197,20 +2216,20 @@ TEST_F(IndexingMapTest, SplitSumForDivisorPeelsSuffixAndSignedCancellingTail) {
   constexpr int kRank = 48;
   std::vector<int64_t> dim_sizes(kRank, 2);
   dim_sizes[0] = 3;
-  SymbolicExpr linear = CreateSymbolicConstant(0, &mlir_context_);
+  SymbolicExpr linear = CreateSymbolicConstant(0, &symbolic_expr_context_);
   for (int i = 0; i < kRank; ++i) {
-    linear = linear +
-             CreateDimExpr(i, &mlir_context_) * (int64_t{1} << (kRank - 1 - i));
+    linear = linear + CreateDimExpr(i, &symbolic_expr_context_) *
+                          (int64_t{1} << (kRank - 1 - i));
   }
   constexpr int64_t kDiv = int64_t{3} * (int64_t{1} << (kRank - 3));
   IndexingMap suffix_map = IndexingMap::FromTensorSizes(
-      SymbolicMap::Get(&mlir_context_, kRank, 0,
+      SymbolicMap::Get(&symbolic_expr_context_, kRank, 0,
                        {linear.floorDiv(kDiv), linear % 24}),
       /*dim_upper_bounds=*/dim_sizes, /*symbol_upper_bounds=*/{});
   EXPECT_TRUE(suffix_map.Simplify());
-  SymbolicExpr d0 = CreateDimExpr(0, &mlir_context_);
-  SymbolicExpr d1 = CreateDimExpr(1, &mlir_context_);
-  SymbolicExpr d2 = CreateDimExpr(2, &mlir_context_);
+  SymbolicExpr d0 = CreateDimExpr(0, &symbolic_expr_context_);
+  SymbolicExpr d1 = CreateDimExpr(1, &symbolic_expr_context_);
+  SymbolicExpr d2 = CreateDimExpr(2, &symbolic_expr_context_);
   EXPECT_EQ(suffix_map.GetSymbolicMap().GetResult(0),
             (d0 * 4 + d1 * 2 + d2).floorDiv(3));
 
@@ -2225,11 +2244,11 @@ TEST_F(IndexingMapTest, SplitSumForDivisorPeelsSuffixAndSignedCancellingTail) {
   //   summand `[4, 6]`).
   // - `d2 * -2 + d3 * 2` in `[0, 4]` for `d2 in [1, 2], d3 in [2, 3]` (first
   //   summand `[-4, -2]`).
-  SymbolicExpr d3 = CreateDimExpr(3, &mlir_context_);
+  SymbolicExpr d3 = CreateDimExpr(3, &symbolic_expr_context_);
   SymbolicExpr pos_first = d0 * 6 + d1 * 2 - d2 * 2;
   SymbolicExpr neg_first = d0 * 6 - d2 * 2 + d3 * 2;
   IndexingMap signed_tail_map(
-      SymbolicMap::Get(&mlir_context_, 4, 0,
+      SymbolicMap::Get(&symbolic_expr_context_, 4, 0,
                        {pos_first.floorDiv(12), pos_first % 12,
                         neg_first.floorDiv(12), neg_first % 12}),
       {IndexingMap::Variable{0, 7}, IndexingMap::Variable{2, 3},

@@ -24,10 +24,12 @@ limitations under the License.
 #include "absl/strings/ascii.h"
 #include "absl/strings/string_view.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 #include "mlir/IR/MLIRContext.h"
 #include "xla/hlo/analysis/indexing/indexing_test_utils.h"
 #include "xla/hlo/analysis/indexing/symbolic_expr.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing/symbolic_map.h"
 
 namespace xla {
@@ -39,7 +41,6 @@ using ::testing::HasSubstr;
 
 struct SymbolicMapSerializationTest : public ::testing::Test {
   SymbolicMapSerializationTest() {
-    RegisterSymbolicExprStorage(&ctx);
     v0 = CreateSymbolicVariable(0, &ctx);
     v1 = CreateSymbolicVariable(1, &ctx);
     v2 = CreateSymbolicVariable(2, &ctx);
@@ -47,7 +48,7 @@ struct SymbolicMapSerializationTest : public ::testing::Test {
     v4 = CreateSymbolicVariable(4, &ctx);
   }
 
-  mlir::MLIRContext ctx;
+  SymbolicExprContext ctx;
   SymbolicExpr v0;
   SymbolicExpr v1;
   SymbolicExpr v2;
@@ -286,6 +287,42 @@ TEST_F(SymbolicMapSerializationTest, ParseSymbolicMapAndAdvance_Invalid) {
   EXPECT_EQ(ParseSymbolicMapAndAdvance(&map_str, &ctx), SymbolicMap());
   // The map string is not consumed because parsing failed.
   EXPECT_EQ(map_str, "(d0) -> d0");
+}
+
+TEST(SymbolicMapSerializationMlirBridgeTest, MlirContextOverloads) {
+  mlir::MLIRContext mlir_ctx;
+  RegisterSymbolicExprStorage(&mlir_ctx);
+  SymbolicExprContext* sym_ctx = GetSymbolicExprContext(&mlir_ctx);
+
+  SymbolicMap parsed_map = ParseSymbolicMap("(d0)[s0] -> (d0 + s0)", &mlir_ctx);
+  EXPECT_EQ(parsed_map, ParseSymbolicMap("(d0)[s0] -> (d0 + s0)", sym_ctx));
+  EXPECT_EQ(parsed_map.GetContext(), &mlir_ctx);
+
+  absl::string_view map_str = "(d0) -> (d0 * 2) rest";
+  EXPECT_EQ(ParseSymbolicMapAndAdvance(&map_str, &mlir_ctx),
+            ParseSymbolicMap("(d0) -> (d0 * 2)", sym_ctx));
+  EXPECT_EQ(map_str, " rest");
+
+  EXPECT_EQ(ParseSymbolicExpr("v0 + 1", &mlir_ctx),
+            ParseSymbolicExpr("v0 + 1", sym_ctx));
+  absl::string_view expr_str = "v0 + 1,";
+  EXPECT_EQ(ParseSymbolicExprAndAdvance(&expr_str, &mlir_ctx),
+            ParseSymbolicExpr("v0 + 1", sym_ctx));
+  EXPECT_EQ(expr_str, ",");
+
+  llvm::DenseMap<llvm::StringRef, SymbolicExpr> vars = {
+      {"x", CreateDimExpr(0, sym_ctx)}};
+  EXPECT_EQ(ParseSymbolicExpr("x * 3", &mlir_ctx, vars),
+            ParseSymbolicExpr("x * 3", sym_ctx, vars));
+  absl::string_view var_expr_str = "x * 3)";
+  EXPECT_EQ(ParseSymbolicExprAndAdvance(&var_expr_str, &mlir_ctx, vars),
+            ParseSymbolicExpr("x * 3", sym_ctx, vars));
+  EXPECT_EQ(var_expr_str, ")");
+
+  llvm::SmallVector<SymbolicExpr> exprs;
+  ASSERT_TRUE(ParseSymbolicExprs({"a"}, {"b"}, {"a + b"}, &mlir_ctx, exprs));
+  EXPECT_THAT(exprs, ElementsAre(CreateDimExpr(0, sym_ctx) +
+                                 CreateSymbolExpr(0, sym_ctx)));
 }
 
 }  // namespace
