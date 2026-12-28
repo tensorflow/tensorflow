@@ -22,6 +22,7 @@ limitations under the License.
 
 #include "absl/base/macros.h"
 #include "absl/strings/string_view.h"
+#include "absl/synchronization/mutex.h"
 #include "tensorflow/core/framework/device_attributes.pb.h"
 #include "tensorflow/core/framework/tensor.h"
 #include "tensorflow/core/framework/types.h"
@@ -166,6 +167,8 @@ class DeviceBase {
     bool use_pjrt_tensor_buffer = false;
     EventMgr* event_mgr = nullptr;
     int gpu_id = -1;
+    // Serializes host-side enqueueing onto `stream`. Not owned.
+    absl::Mutex* compute_stream_enqueue_mu = nullptr;
   };
 
   // Does not take ownership.
@@ -308,6 +311,12 @@ class DeviceBase {
 // normal devices.
 void AddSymbolicExecutionDevice(absl::string_view device_name);
 bool IsSymbolicExecutionDevice(absl::string_view device_name);
+
+// Returns a process-wide mutex keyed by `(device_type, logical_device_id)` for
+// serializing host-side GPU compute stream enqueueing, or nullptr if
+// `logical_device_id < 0`. Process-lifetime; not owned.
+absl::Mutex* GetGpuComputeStreamEnqueueMutex(absl::string_view device_type,
+                                             int logical_device_id);
 
 }  // namespace tensorflow
 

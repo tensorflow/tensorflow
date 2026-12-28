@@ -18,9 +18,14 @@ limitations under the License.
 #include "tensorflow/core/framework/device_base.h"
 
 #include <algorithm>
+#include <map>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include "absl/container/flat_hash_set.h"
+#include "absl/strings/string_view.h"
+#include "absl/synchronization/mutex.h"
 #include "absl/synchronization/notification.h"
 #include "unsupported/Eigen/CXX11/Tensor"  // from @eigen_archive
 #include "tensorflow/core/util/work_sharder.h"
@@ -127,6 +132,18 @@ bool IsSymbolicExecutionDevice(const absl::string_view device_name) {
   } else {
     return false;
   }
+}
+
+absl::Mutex* GetGpuComputeStreamEnqueueMutex(absl::string_view device_type,
+                                             int logical_device_id) {
+  if (logical_device_id < 0) {
+    return nullptr;
+  }
+  static auto* mu = new absl::Mutex();
+  static auto* stream_mutexes =
+      new std::map<std::pair<std::string, int>, absl::Mutex>();
+  absl::MutexLock lock(*mu);
+  return &(*stream_mutexes)[{std::string(device_type), logical_device_id}];
 }
 
 }  // namespace tensorflow
