@@ -581,6 +581,7 @@ cc_library(
         "//xla/core:mlir_context_pool",
         "//xla/hlo/analysis:symbolic_map",
         "//xla/hlo/analysis/tiling:constraint_expression",
+        "//xla/hlo/analysis/tiling:scheduling",
         "//xla/hlo/analysis/tiling:tile",
         "//xla/hlo/analysis/tiling:tiled_hlo",
         "//xla/hlo/analysis/tiling:tiling_util",

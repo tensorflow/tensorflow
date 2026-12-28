@@ -58,6 +58,7 @@ limitations under the License.
 #include "xla/core/mlir_context_pool.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/analysis/tiling/constraint_expression.h"
+#include "xla/hlo/analysis/tiling/scheduling.h"
 #include "xla/hlo/analysis/tiling/tile.h"
 #include "xla/hlo/analysis/tiling/tiled_hlo.h"
 #include "xla/hlo/analysis/tiling/tiling_space.h"
@@ -349,23 +350,19 @@ RegionExecutionInfo GetRegionExecutionInfo(
   return info_cur_region;
 }
 
-// Returns how often the root tile is computed: once per output tile, and
-// for a root with a sequential dimension (the scan dimension of a tiled
-// scan) once per iteration of the loop over that dimension.
+// Returns the total number of valid root tile executions across all launched
+// programs. Starts from `schedule.num_tiles` (counting only valid tiles in
+// any partial last program) and multiplies by each sequential scan trip count.
 int64_t GetNumRootTileExecutions(
-    const TiledHloComputation& tiled_hlo_computation) {
-  const TiledHloInstruction* root = tiled_hlo_computation.roots().front();
-  const Shape& shape = root->hlo()->shape();
-  if (shape.IsTuple()) {
-    return tiled_hlo_computation.num_output_tiles();
-  }
-  absl::StatusOr<llvm::SmallVector<int64_t>> tile_sizes =
-      root->tile(0).GetStaticTileSizes();
-  CHECK_OK(tile_sizes);
-  int64_t num_executions = 1;
-  for (auto [dim_size, tile_size] :
-       llvm::zip(shape.dimensions(), *tile_sizes)) {
-    num_executions *= CeilOfRatio(dim_size, tile_size);
+    const TiledHloComputation& tiled_hlo_computation,
+    const Schedule& schedule) {
+  const TilingSpace& tiling_space = tiled_hlo_computation.tiling_space();
+  int64_t num_executions = schedule.num_tiles;
+  for (const TilingSpace::DimensionInfo& dim : tiling_space.dimensions()) {
+    if (dim.type == TilingSpace::DimensionSemantics::kSequential &&
+        dim.hlo != nullptr && dim.hlo->opcode() == HloOpcode::kScan) {
+      num_executions *= tiling_space.GetNumTiles(dim);
+    }
   }
   return num_executions;
 }
@@ -949,7 +946,7 @@ double ResidentBlocksPerCore(const TiledHloComputation& tiled_hlo_computation,
 
 absl::StatusOr<EstimateRunTimeData> EstimateRunTimeForTiledHloComputationImpl(
     const HloFusionAdaptor& fusion_adaptor,
-    const TiledHloComputation& tiled_hlo_computation,
+    const TiledHloComputation& tiled_hlo_computation, const Schedule& schedule,
     const BlockLevelParameters& block_level_parameters,
     const se::DeviceDescription& device_info,
     HloCostAnalysis::ShapeSizeFunction shape_size,
@@ -965,7 +962,7 @@ absl::StatusOr<EstimateRunTimeData> EstimateRunTimeForTiledHloComputationImpl(
   int64_t bytes_read = 0;
   int64_t dot_l2_bytes_read = 0;
   int64_t dot_smem_bytes = 0;
-  int64_t num_blocks = tiled_hlo_computation.num_output_tiles();
+  const int64_t num_blocks = schedule.num_pids;
   const int64_t num_threads =
       block_level_parameters.num_warps * WarpSize(device_info);
 
@@ -981,7 +978,8 @@ absl::StatusOr<EstimateRunTimeData> EstimateRunTimeForTiledHloComputationImpl(
   }
 
   ForEachInstructionInTiledHloComputation(
-      tiled_hlo_computation, GetNumRootTileExecutions(tiled_hlo_computation),
+      tiled_hlo_computation,
+      GetNumRootTileExecutions(tiled_hlo_computation, schedule),
       [&](const TiledHloInstruction* tiled_hlo,
           const RegionExecutionInfo& info_cur_hlo, bool in_dot_region) {
         const HloInstruction* hlo = tiled_hlo->hlo();
@@ -1133,7 +1131,9 @@ absl::StatusOr<EstimateRunTimeData> EstimateRunTimeForTiledHloComputationImpl(
         /*num_stages=*/block_level_parameters.num_stages,
         /*num_warps=*/block_level_parameters.num_warps,
         /*k_loop_iterations=*/dot_estimates.k_loop_iterations,
-        /*threadblock_count=*/num_blocks,
+        // Each tile runs its own K loop; equals num_pids when
+        // num_tiles_per_pid == 1.
+        /*threadblock_count=*/schedule.num_tiles,
         /*shared_memory_per_block_bytes=*/
         dot_estimates.shared_memory_per_block_bytes,
         /*registers_per_thread=*/dot_estimates.registers_per_thread,
@@ -1299,7 +1299,7 @@ BlockLevelParameters BlockLevelParametersForTiling(
 
 absl::StatusOr<std::optional<TiledRunTimeData>> EstimateTiledRunTimeDataImpl(
     const HloFusionAdaptor& fusion_adaptor,
-    const TiledHloComputation& tiled_hlo_computation,
+    const TiledHloComputation& tiled_hlo_computation, const Schedule& schedule,
     const se::DeviceDescription& device_info,
     HloCostAnalysis::ShapeSizeFunction shape_size,
     absl::FunctionRef<int64_t(const HloInstruction*)> flops_per_element_fn) {
@@ -1309,11 +1309,11 @@ absl::StatusOr<std::optional<TiledRunTimeData>> EstimateTiledRunTimeDataImpl(
       GpuPerformanceModelWithIndexingAnalysis::EstimateNumWarps(
           fusion_adaptor, tiled_hlo_computation);
 
-  ABSL_ASSIGN_OR_RETURN(
-      EstimateRunTimeData estimate_run_time_data,
-      EstimateRunTimeForTiledHloComputationImpl(
-          fusion_adaptor, tiled_hlo_computation, block_level_parameters,
-          device_info, shape_size, flops_per_element_fn));
+  ABSL_ASSIGN_OR_RETURN(EstimateRunTimeData estimate_run_time_data,
+                   EstimateRunTimeForTiledHloComputationImpl(
+                       fusion_adaptor, tiled_hlo_computation, schedule,
+                       block_level_parameters, device_info, shape_size,
+                       flops_per_element_fn));
 
   // Skip tilings with infinite runtime (e.g., due to register spilling).
   if (estimate_run_time_data.exec_time == absl::InfiniteDuration()) {
@@ -1528,8 +1528,8 @@ struct BaseTilingSpace {
 
 // Evaluates a single tiling candidate: clones `base->tiling_space`, assigns
 // `padded_tile_sizes` to the clone, tiles the fusion and estimates its run
-// time. Returns std::nullopt if the candidate cannot be tiled or if it
-// violates Triton constraints.
+// time. Returns std::nullopt if the candidate cannot be tiled or scheduled,
+// or if it violates Triton constraints.
 //
 // If `mlir_context_pool` is not null, the clone is rebound to a context
 // borrowed from the pool, so that concurrent evaluations do not contend on a
@@ -1562,8 +1562,16 @@ absl::StatusOr<std::optional<TiledRunTimeData>> EvaluateCandidate(
             << " with error: " << tiled_computation.status().message();
     return std::nullopt;
   }
+  const absl::StatusOr<Schedule> schedule = GetSchedule(*tiled_computation);
+  if (!schedule.ok()) {
+    VLOG(3) << "[" << GetFusionRootName(fusion_adaptor)
+            << "] Scheduling failed for "
+            << absl::StrJoin(padded_tile_sizes, ",")
+            << " with error: " << schedule.status().message();
+    return std::nullopt;
+  }
   if (const Decision valid =
-          VerifyTritonConstraints(*tiled_computation, device_info);
+          VerifyTritonConstraints(*tiled_computation, *schedule, device_info);
       !valid) {
     VLOG(3) << "[" << GetFusionRootName(fusion_adaptor)
             << "] Triton constraints violated for tiling "
@@ -1571,10 +1579,10 @@ absl::StatusOr<std::optional<TiledRunTimeData>> EvaluateCandidate(
     return std::nullopt;
   }
 
-  ABSL_ASSIGN_OR_RETURN(
-      std::optional<TiledRunTimeData> tiled_run_time_data,
-      EstimateTiledRunTimeDataImpl(fusion_adaptor, *tiled_computation,
-                                   device_info, shape_size, flops_fn));
+  ABSL_ASSIGN_OR_RETURN(std::optional<TiledRunTimeData> tiled_run_time_data,
+                   EstimateTiledRunTimeDataImpl(
+                       fusion_adaptor, *tiled_computation, *schedule,
+                       device_info, shape_size, flops_fn));
 
   if (tiled_run_time_data.has_value()) {
     VLOG(2) << "Accepted tile sizes ["
@@ -1827,8 +1835,12 @@ GpuPerformanceModelWithIndexingAnalysis::EstimateRunTimeForTiledHloComputation(
     const HloFusionAdaptor& fusion_adaptor,
     const TiledHloComputation& tiled_hlo_computation,
     const BlockLevelParameters& block_level_parameters) {
+  ABSL_ASSIGN_OR_RETURN(
+      Schedule schedule,
+      GetSchedule(tiled_hlo_computation,
+                  block_level_parameters.effective_num_tiles_per_pid()));
   return EstimateRunTimeForTiledHloComputationImpl(
-      fusion_adaptor, tiled_hlo_computation, block_level_parameters,
+      fusion_adaptor, tiled_hlo_computation, schedule, block_level_parameters,
       *device_info_, shape_size_,
       [this](const HloInstruction* hlo) { return FlopsPerElement(hlo); });
 }
@@ -1843,10 +1855,8 @@ GpuPerformanceModelWithIndexingAnalysis::EstimateRunTimeForTiledFusion(
                    TileFusionFromBlockParameters(
                        fusion_adaptor, block_level_parameters,
                        enable_same_shape_multi_output_fusion_, context.get()));
-  return EstimateRunTimeForTiledHloComputationImpl(
-      fusion_adaptor, tiled_hlo_computation, block_level_parameters,
-      *device_info_, shape_size_,
-      [&](const HloInstruction* hlo) { return FlopsPerElement(hlo); });
+  return EstimateRunTimeForTiledHloComputation(
+      fusion_adaptor, tiled_hlo_computation, block_level_parameters);
 }
 
 absl::StatusOr<EstimateRunTimeData>
