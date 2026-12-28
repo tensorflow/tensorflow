@@ -15,6 +15,7 @@ limitations under the License.
 #include "tensorflow/core/framework/common_shape_fns.h"
 
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <vector>
 
@@ -2935,6 +2936,10 @@ absl::Status QuantizeV2Shape(InferenceContext* c) {
   if (axis < -1) {
     return absl::InvalidArgumentError(
         absl::StrCat("axis should be at least -1, got ", axis));
+  }
+  if (axis >= std::numeric_limits<int32_t>::max()) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Axis cannot be >= kint32max value, got ", axis));
   }
   const int minmax_rank = (axis == -1) ? 0 : 1;
   TF_RETURN_IF_ERROR(shape_inference::UnchangedShape(c));
