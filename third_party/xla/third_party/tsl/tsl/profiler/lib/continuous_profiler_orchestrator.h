@@ -21,16 +21,19 @@ limitations under the License.
 #include <cstdint>
 #include <deque>
 #include <memory>
+#include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
 #include "absl/base/thread_annotations.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
+#include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
 #include "absl/time/time.h"
 #include "xla/tsl/platform/env.h"
-#include "xla/tsl/platform/errors.h"  // IWYU pragma: keep
 #include "xla/tsl/platform/logging.h"
 #include "tsl/profiler/lib/profiler_interface.h"
 #include "tsl/profiler/protobuf/xplane.pb.h"
@@ -47,6 +50,31 @@ struct DrainedBuffer {
   uint64_t cumulative_dropped_bytes = 0;
 };
 
+inline std::string FormatDroppedChunksWarning(uint64_t dropped_chunks,
+                                              uint64_t dropped_bytes,
+                                              size_t max_buffer_bytes) {
+  return absl::StrCat("Continuous profiling buffer overflow: dropped ",
+                      dropped_chunks, " chunk(s) (", dropped_bytes,
+                      " bytes) because buffer exceeded max limit of ",
+                      max_buffer_bytes, " bytes.");
+}
+
+inline void AddDroppedChunksWarningIfNotPresent(
+    uint64_t dropped_chunks, uint64_t dropped_bytes, size_t max_buffer_bytes,
+    tensorflow::profiler::XSpace* space) {
+  if (dropped_chunks == 0 || space == nullptr) {
+    return;
+  }
+  const std::string warning = FormatDroppedChunksWarning(
+      dropped_chunks, dropped_bytes, max_buffer_bytes);
+  for (const auto& existing : space->warnings()) {
+    if (existing == warning) {
+      return;
+    }
+  }
+  space->add_warnings(warning);
+}
+
 template <typename ProfilerType>
 class ContinuousProfilerOrchestrator : public ProfilerInterface {
  public:
@@ -56,13 +84,27 @@ class ContinuousProfilerOrchestrator : public ProfilerInterface {
 
   explicit ContinuousProfilerOrchestrator(
       std::unique_ptr<ProfilerType> profiler,
-      size_t max_buffer_bytes = kDefaultMaxBufferBytes)
+      size_t max_buffer_bytes = kDefaultMaxBufferBytes,
+      bool poll_on_start_failure = true)
       : profiler_(std::move(profiler)),
         max_buffer_bytes_(max_buffer_bytes),
+        poll_on_start_failure_(poll_on_start_failure),
         is_running_(false),
         polling_interval_(kDefaultPollingInterval) {}
 
-  ~ContinuousProfilerOrchestrator() override { StopInternal().IgnoreError(); }
+  ~ContinuousProfilerOrchestrator() override {
+    if (StopReading()) {
+      profiler_->Stop().IgnoreError();
+    }
+  }
+
+  absl::string_view name() const override {
+    if constexpr (std::is_base_of_v<ProfilerInterface, ProfilerType>) {
+      return profiler_ != nullptr ? profiler_->name() : "";
+    } else {
+      return "";
+    }
+  }
 
   // Starts profiling and spawns background thread.
   absl::Status Start() override {
@@ -73,7 +115,11 @@ class ContinuousProfilerOrchestrator : public ProfilerInterface {
             "ContinuousProfilerOrchestrator already started");
       }
     }
-    TF_RETURN_IF_ERROR(profiler_->Start());
+    absl::Status status = profiler_->Start();
+    if (!status.ok() && !poll_on_start_failure_) {
+      profiler_->Stop().IgnoreError();
+      return status;
+    }
 
     {
       absl::MutexLock lock(mutex_);
@@ -83,23 +129,33 @@ class ContinuousProfilerOrchestrator : public ProfilerInterface {
         std::unique_ptr<tsl::Thread>(tsl::Env::Default()->StartThread(
             tsl::ThreadOptions{}, "ContinuousProfilerIngestion",
             [this]() { IngestionLoop(); }));
-    return absl::OkStatus();
+    return status;
   }
 
   // Stops background thread and profiling.
   absl::Status Stop() override {
-    absl::Status status = StopInternal();
-    absl::StatusOr<ConsumeResult> result = profiler_->Consume();
-    if (result.ok()) {
+    if (!StopReading()) {
+      return absl::OkStatus();
+    }
+    absl::Status status = profiler_->Stop();
+    absl::StatusOr<ConsumeResult> last = profiler_->Consume();
+    if (last.ok() && last->data.has_value()) {
+      // The last read holds everything that is only handed over at the end, so
+      // it may be larger than the buffer.
       absl::MutexLock lock(mutex_);
-      PushChunkLocked(std::move(*result));
-    } else if (!absl::IsUnimplemented(result.status())) {
-      LOG(WARNING) << "Final Consume failed during Stop: " << result.status();
+      total_buffered_bytes_ += last->estimated_size_bytes;
+      circular_buffer_.push_back(std::move(last->data));
+      chunk_sizes_.push_back(last->estimated_size_bytes);
+    } else if (!last.ok() && !absl::IsUnimplemented(last.status())) {
+      LOG(WARNING) << "Final Consume failed during Stop: " << last.status();
     }
     return status;
   }
 
   absl::Status CollectData(tensorflow::profiler::XSpace* space) override {
+    if (space == nullptr) {
+      return absl::InvalidArgumentError("space cannot be null");
+    }
     absl::Status status = Serialize({}, space);
     status.Update(profiler_->CollectData(space));
     return status;
@@ -107,27 +163,54 @@ class ContinuousProfilerOrchestrator : public ProfilerInterface {
 
   absl::Status Serialize(std::any data,
                          tensorflow::profiler::XSpace* space) override {
-    std::vector<std::any> chunks = PopBuffer();
+    if (space == nullptr) {
+      return absl::InvalidArgumentError("space cannot be null");
+    }
+    DrainedBuffer drained = PopBufferWithTelemetry();
     absl::Status status;
-    for (auto& chunk : chunks) {
+    for (auto& chunk : drained.chunks) {
       status.Update(profiler_->Serialize(std::move(chunk), space));
+    }
+    if (drained.cumulative_dropped_chunks > 0) {
+      LOG(WARNING) << FormatDroppedChunksWarning(
+          drained.cumulative_dropped_chunks, drained.cumulative_dropped_bytes,
+          max_buffer_bytes_);
+      AddDroppedChunksWarningIfNotPresent(drained.cumulative_dropped_chunks,
+                                          drained.cumulative_dropped_bytes,
+                                          max_buffer_bytes_, space);
     }
     return status;
   }
 
   std::vector<tensorflow::profiler::XSpace> SerializeChunks() {
-    std::vector<std::any> chunks = PopBuffer();
+    DrainedBuffer drained = PopBufferWithTelemetry();
     std::vector<tensorflow::profiler::XSpace> spaces;
-    spaces.reserve(chunks.size());
-    tensorflow::profiler::XSpace space;
-    for (auto& chunk : chunks) {
-      space.Clear();
-      absl::Status status = profiler_->Serialize(std::move(chunk), &space);
-      if (status.ok()) {
-        spaces.push_back(std::move(space));
-      } else {
-        LOG(ERROR) << "Failed to serialize profiler chunk: " << status;
+    spaces.reserve(drained.chunks.size());
+    for (std::any& chunk : drained.chunks) {
+      // A profiler that fails leaves its error in the trace, next to the
+      // others.
+      if (absl::Status status =
+              profiler_->Serialize(std::move(chunk), &spaces.emplace_back());
+          !status.ok()) {
+        LOG(ERROR) << "Failed to serialize continuous profiler chunk: "
+                   << status;
       }
+    }
+    if (spaces.empty()) {
+      spaces.emplace_back();
+    }
+    // Profilers that can only be read at the end.
+    if (absl::Status status = profiler_->CollectData(&spaces.back());
+        !status.ok()) {
+      LOG(ERROR) << "Failed to collect trailing profiler data: " << status;
+    }
+    if (drained.cumulative_dropped_chunks > 0) {
+      LOG(WARNING) << FormatDroppedChunksWarning(
+          drained.cumulative_dropped_chunks, drained.cumulative_dropped_bytes,
+          max_buffer_bytes_);
+      AddDroppedChunksWarningIfNotPresent(drained.cumulative_dropped_chunks,
+                                          drained.cumulative_dropped_bytes,
+                                          max_buffer_bytes_, &spaces.back());
     }
     return spaces;
   }
@@ -246,16 +329,17 @@ class ContinuousProfilerOrchestrator : public ProfilerInterface {
     }
   }
 
-  absl::Status StopInternal() {
+  bool StopReading() {
     {
       absl::MutexLock lock(mutex_);
-      if (!is_running_) return absl::OkStatus();
+      if (!is_running_) {
+        return false;
+      }
       is_running_ = false;
       cv_.SignalAll();
     }
-    absl::Status status = profiler_->Stop();
     ingestion_thread_.reset();
-    return status;
+    return true;
   }
 
   void AdjustIntervalLocked(size_t chunk_size_bytes)
@@ -272,6 +356,7 @@ class ContinuousProfilerOrchestrator : public ProfilerInterface {
 
   std::unique_ptr<ProfilerType> profiler_;
   const size_t max_buffer_bytes_;
+  const bool poll_on_start_failure_;
 
   mutable absl::Mutex mutex_;
   absl::CondVar cv_;

@@ -24,7 +24,9 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/synchronization/notification.h"
 #include "absl/time/time.h"
+#include "xla/tsl/platform/env.h"
 #include "xla/tsl/platform/test.h"
+#include "tsl/profiler/lib/fake_streaming_profiler.h"
 #include "tsl/profiler/lib/profiler_interface.h"
 #include "tsl/profiler/protobuf/xplane.pb.h"
 
@@ -180,10 +182,12 @@ TEST(ContinuousProfilerOrchestratorTest, SerializeChunks) {
       .WillRepeatedly(Return(absl::InternalError("serialization error")));
   EXPECT_CALL(*mock, SerializeMock(Pointee(AnyEqInt(1)), ::testing::_))
       .WillOnce(Return(absl::OkStatus()));
+  EXPECT_CALL(*mock, CollectData(::testing::_))
+      .WillOnce(Return(absl::OkStatus()));
 
   std::vector<tensorflow::profiler::XSpace> spaces =
       orchestrator.SerializeChunks();
-  EXPECT_EQ(spaces.size(), 1);
+  EXPECT_EQ(spaces.size(), consume_count.load());
 }
 
 TEST(ContinuousProfilerOrchestratorTest, CustomMemoryBudget) {
@@ -492,6 +496,242 @@ TEST(ContinuousProfilerOrchestratorTest, StopDrainAccounting) {
   ASSERT_EQ(chunks.size(), 2);
   EXPECT_EQ(std::any_cast<int>(chunks[0]), 1);
   EXPECT_EQ(std::any_cast<int>(chunks[1]), 2);
+}
+
+TEST(ContinuousProfilerOrchestratorTest,
+     StopJoinsPollingThreadBeforeStoppingProfiler) {
+  absl::Notification consume_entered;
+  absl::Notification release_consume;
+  absl::Notification stop_entered;
+  std::atomic<bool> in_consume{false};
+  std::atomic<bool> stop_overlapped_consume{false};
+
+  auto profiler =
+      std::make_unique<FakeStreamingProfiler>(FakeStreamingProfiler::Options{
+          .on_stop = [&]() {
+            stop_overlapped_consume.store(in_consume.load());
+            stop_entered.Notify();
+            return absl::OkStatus();
+          },
+          .on_consume = [&]() -> absl::StatusOr<ConsumeResult> {
+            if (!consume_entered.HasBeenNotified()) {
+              in_consume.store(true);
+              consume_entered.Notify();
+              release_consume.WaitForNotification();
+              in_consume.store(false);
+            }
+            return ConsumeResult{};
+          },
+      });
+
+  ContinuousProfilerOrchestrator<ProfilerInterface> orchestrator(
+      std::move(profiler));
+  ASSERT_OK(orchestrator.Start());
+  consume_entered.WaitForNotification();
+
+  std::unique_ptr<tsl::Thread> stop_thread(tsl::Env::Default()->StartThread(
+      tsl::ThreadOptions{}, "StopOrchestrator",
+      [&]() { EXPECT_OK(orchestrator.Stop()); }));
+
+  EXPECT_FALSE(
+      stop_entered.WaitForNotificationWithTimeout(absl::Milliseconds(50)));
+  release_consume.Notify();
+  stop_thread.reset();
+  EXPECT_TRUE(stop_entered.HasBeenNotified());
+  EXPECT_FALSE(stop_overlapped_consume.load());
+}
+
+TEST(ContinuousProfilerOrchestratorTest,
+     StartPollsEvenWhenProfilerStartReturnsError) {
+  absl::Notification polled;
+  auto profiler =
+      std::make_unique<FakeStreamingProfiler>(FakeStreamingProfiler::Options{
+          .on_start = []() { return absl::InternalError("one child failed"); },
+          .on_consume = [&]() -> absl::StatusOr<ConsumeResult> {
+            if (!polled.HasBeenNotified()) {
+              polled.Notify();
+              return ConsumeResult{.data = 1};
+            }
+            return ConsumeResult{};
+          },
+      });
+
+  ContinuousProfilerOrchestrator<ProfilerInterface> orchestrator(
+      std::move(profiler));
+  EXPECT_EQ(orchestrator.Start().code(), absl::StatusCode::kInternal);
+  polled.WaitForNotification();
+  ASSERT_OK(orchestrator.Stop());
+  EXPECT_EQ(orchestrator.PopBuffer().size(), 1);
+}
+
+TEST(ContinuousProfilerOrchestratorTest,
+     FinalStopChunkBypassesBufferCapWithoutEvicting) {
+  absl::Notification first_consumed;
+  std::atomic<int> next_chunk{0};
+  auto profiler =
+      std::make_unique<FakeStreamingProfiler>(FakeStreamingProfiler::Options{
+          .on_consume = [&]() -> absl::StatusOr<ConsumeResult> {
+            int chunk_id = ++next_chunk;
+            if (chunk_id == 1) {
+              first_consumed.Notify();
+              return ConsumeResult{.data = 1, .estimated_size_bytes = 80};
+            }
+            return ConsumeResult{.data = 2, .estimated_size_bytes = 200};
+          },
+      });
+
+  ContinuousProfilerOrchestrator<ProfilerInterface> orchestrator(
+      std::move(profiler), /*max_buffer_bytes=*/100);
+  ASSERT_OK(orchestrator.Start());
+  first_consumed.WaitForNotification();
+  ASSERT_OK(orchestrator.Stop());
+
+  EXPECT_EQ(orchestrator.dropped_chunks_count(), 0);
+  std::vector<std::any> chunks = orchestrator.PopBuffer();
+  ASSERT_EQ(chunks.size(), 2);
+  EXPECT_EQ(std::any_cast<int>(chunks[0]), 1);
+  EXPECT_EQ(std::any_cast<int>(chunks[1]), 2);
+}
+
+TEST(ContinuousProfilerOrchestratorTest, SerializeChunksAddsDropWarning) {
+  absl::Notification first_consumed;
+  std::atomic<bool> sent{false};
+  auto profiler =
+      std::make_unique<FakeStreamingProfiler>(FakeStreamingProfiler::Options{
+          .on_collect_data = [](tensorflow::profiler::XSpace*) {
+            return absl::OkStatus();
+          },
+          .on_consume = [&]() -> absl::StatusOr<ConsumeResult> {
+            if (!sent.exchange(true)) {
+              first_consumed.Notify();
+              return ConsumeResult{.data = 1, .estimated_size_bytes = 100};
+            }
+            return ConsumeResult{};
+          },
+      });
+
+  ContinuousProfilerOrchestrator<ProfilerInterface> orchestrator(
+      std::move(profiler), /*max_buffer_bytes=*/50);
+  ASSERT_OK(orchestrator.Start());
+  first_consumed.WaitForNotification();
+  ASSERT_OK(orchestrator.Stop());
+
+  std::vector<tensorflow::profiler::XSpace> spaces =
+      orchestrator.SerializeChunks();
+  ASSERT_EQ(spaces.size(), 1);
+  ASSERT_EQ(spaces[0].warnings_size(), 1);
+  EXPECT_EQ(spaces[0].warnings(0),
+            "Continuous profiling buffer overflow: dropped 1 chunk(s) (100 "
+            "bytes) because buffer exceeded max limit of 50 bytes.");
+}
+
+TEST(ContinuousProfilerOrchestratorTest,
+     SerializeChunksCollectsNonStreamingDataAtEnd) {
+  auto profiler =
+      std::make_unique<FakeStreamingProfiler>(FakeStreamingProfiler::Options{
+          .on_collect_data = [](tensorflow::profiler::XSpace* space) {
+            space->add_planes()->set_name("legacy");
+            return absl::OkStatus();
+          },
+      });
+
+  ContinuousProfilerOrchestrator<ProfilerInterface> orchestrator(
+      std::move(profiler));
+  ASSERT_OK(orchestrator.Start());
+  ASSERT_OK(orchestrator.Stop());
+
+  std::vector<tensorflow::profiler::XSpace> spaces =
+      orchestrator.SerializeChunks();
+  ASSERT_EQ(spaces.size(), 1);
+  ASSERT_EQ(spaces[0].planes_size(), 1);
+  EXPECT_EQ(spaces[0].planes(0).name(), "legacy");
+}
+
+TEST(ContinuousProfilerOrchestratorTest, StartFailureSkipsPollingWhenDisabled) {
+  std::atomic<int> consume_calls{0};
+  std::atomic<int> stop_calls{0};
+  auto profiler =
+      std::make_unique<FakeStreamingProfiler>(FakeStreamingProfiler::Options{
+          .on_start = []() { return absl::InternalError("start failed"); },
+          .on_stop = [&]() {
+            stop_calls.fetch_add(1);
+            return absl::OkStatus();
+          },
+          .on_consume = [&]() -> absl::StatusOr<ConsumeResult> {
+            consume_calls.fetch_add(1);
+            return ConsumeResult{.data = 1};
+          },
+      });
+
+  ContinuousProfilerOrchestrator<ProfilerInterface> orchestrator(
+      std::move(profiler), kDefaultMaxBufferBytes,
+      /*poll_on_start_failure=*/false);
+  EXPECT_EQ(orchestrator.Start().code(), absl::StatusCode::kInternal);
+  EXPECT_EQ(stop_calls.load(), 1);
+  ASSERT_OK(orchestrator.Stop());
+  EXPECT_EQ(stop_calls.load(), 1);
+  EXPECT_EQ(consume_calls.load(), 0);
+  EXPECT_TRUE(orchestrator.PopBuffer().empty());
+}
+
+TEST(ContinuousProfilerOrchestratorTest,
+     AddDroppedChunksWarningIfNotPresentFormatsDedupesAndHandlesNull) {
+  AddDroppedChunksWarningIfNotPresent(1, 100, 50, nullptr);
+
+  tensorflow::profiler::XSpace space;
+  AddDroppedChunksWarningIfNotPresent(0, 0, 50, &space);
+  EXPECT_EQ(space.warnings_size(), 0);
+
+  AddDroppedChunksWarningIfNotPresent(2, 256, 128, &space);
+  ASSERT_EQ(space.warnings_size(), 1);
+  EXPECT_EQ(space.warnings(0),
+            "Continuous profiling buffer overflow: dropped 2 chunk(s) (256 "
+            "bytes) because buffer exceeded max limit of 128 bytes.");
+
+  AddDroppedChunksWarningIfNotPresent(2, 256, 128, &space);
+  EXPECT_EQ(space.warnings_size(), 1);
+}
+
+TEST(ContinuousProfilerOrchestratorTest, NameForwardsUnderlyingProfilerName) {
+  auto profiler = std::make_unique<FakeStreamingProfiler>(
+      FakeStreamingProfiler::Options{.name = "host_tracer"});
+  ContinuousProfilerOrchestrator<ProfilerInterface> orchestrator(
+      std::move(profiler));
+  EXPECT_EQ(orchestrator.name(), "host_tracer");
+}
+
+TEST(ContinuousProfilerOrchestratorTest, SerializeRejectsNullSpace) {
+  absl::Notification first_consumed;
+  std::atomic<bool> sent{false};
+  auto profiler =
+      std::make_unique<FakeStreamingProfiler>(FakeStreamingProfiler::Options{
+          .on_consume = [&]() -> absl::StatusOr<ConsumeResult> {
+            if (!sent.exchange(true)) {
+              first_consumed.Notify();
+              return ConsumeResult{1, 16};
+            }
+            return ConsumeResult{};
+          },
+          .on_serialize = [](std::any data,
+                             tensorflow::profiler::XSpace* space) {
+            space->add_planes()->set_name("ok");
+            return absl::OkStatus();
+          },
+      });
+
+  ContinuousProfilerOrchestrator<ProfilerInterface> orchestrator(
+      std::move(profiler));
+  ASSERT_OK(orchestrator.Start());
+  first_consumed.WaitForNotification();
+  ASSERT_OK(orchestrator.Stop());
+
+  EXPECT_EQ(orchestrator.Serialize({}, nullptr).code(),
+            absl::StatusCode::kInvalidArgument);
+
+  tensorflow::profiler::XSpace space;
+  ASSERT_OK(orchestrator.Serialize({}, &space));
+  ASSERT_EQ(space.planes_size(), 1);
+  EXPECT_EQ(space.planes(0).name(), "ok");
 }
 
 }  // namespace
