@@ -8,7 +8,7 @@ concatenate_fusion {
 }
 
 // CHECK: xtile.entry_func @triton_fn(%[[P0:[^:]+]]: memref<24xf32>, %[[P1:[^:]+]]: memref<40xf32>, %[[OUT:[^:]+]]: memref<64xf32>, %{{[^:]+}}: index
-// CHECK: %[[RES:.*]] = xtile.concatenate %{{.*}} operand_sizes = [24, 40] : tensor<8xf32> {
+// CHECK: %[[RES:.*]] = xtile.concatenate %{{.*}} dimension = 0 operand_sizes = [24, 40] : tensor<8xf32> {
 // CHECK:   %[[T0:.*]] = xtile.extract %[[P0]][%{{.*}}] [8] [1] : memref<24xf32> -> tensor<8xf32>
 // CHECK:   xtile.yield %[[T0]] : tensor<8xf32>
 // CHECK: }, {

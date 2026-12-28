@@ -1,0 +1,58 @@
+// RUN: fusion_to_triton --xla_experimental_tiling_options=unaligned_concatenate %s | FileCheck %s
+// RUN: triton_test_correctness --xla_experimental_tiling_options=unaligned_concatenate %s
+
+// Verifies `reverse` of an unaligned `concatenate`: decreasing tile offsets
+// (`pid * -8 + 8`), LHS guarded by `offset < 5`, RHS unguarded, followed by the
+// intra-tile reverse.
+fusion {
+  p0 = f32[5] parameter(0)
+  p1 = f32[11] parameter(1)
+  cat = f32[16] concatenate(p0, p1), dimensions={0}
+  ROOT rev = f32[16] reverse(cat), dimensions={0}
+}
+// CHECK-DAG:  #[[$CAT_MAP:.*]] = #xla.indexing_map<"(pid) -> (pid * -8 + 8), domain: pid in [0, 1]">
+// CHECK-DAG:  #[[$RHS_MAP:.*]] = #xla.indexing_map<"(pid) -> (pid * -8 + 3), domain: pid in [0, 1]">
+// CHECK-DAG:  #[[$OUT_MAP:.*]] = #xla.indexing_map<"(pid) -> (pid * 8), domain: pid in [0, 1]">
+// CHECK:      xtile.entry_func @triton_fn(%[[P0:[^:]+]]: memref<5xf32>, %[[P1:[^:]+]]: memref<11xf32>, %[[OUT:[^:]+]]: memref<16xf32>, %[[PID:[^:]+]]: index
+// CHECK-DAG:    %[[C5_I32:.*]] = arith.constant 5 : i32
+// CHECK-DAG:    %[[C5:.*]] = arith.constant 5 : index
+// CHECK-DAG:    %[[ZERO:.*]] = arith.constant dense<0.000000e+00> : tensor<8xf32>
+// CHECK-DAG:    %[[C0:.*]] = arith.constant 0 : index
+// CHECK:        %[[OFFSET:.*]] = xla.apply_indexing #[[$CAT_MAP]](%[[PID]])
+// CHECK:        %[[OFF_I32:.*]] = arith.index_cast %[[OFFSET]] : index to i32
+// CHECK:        %[[RANGE:.*]] = tt.make_range {end = 8 : i32, start = 0 : i32} : tensor<8xi32>
+// CHECK:        %[[IN_LHS:.*]] = arith.cmpi slt, %[[OFFSET]], %[[C5]] : index
+// CHECK:        %[[ACC:.*]] = scf.if %[[IN_LHS]] -> (tensor<8xf32>) {
+// CHECK:          %[[LHS_TILE:.*]] = xtile.extract %[[P0]][%[[C0]]] [8] [1] : memref<5xf32> -> tensor<8xf32>
+// CHECK:          %[[MASK0:.*]] = arith.cmpi slt, %[[RANGE]], %{{.*}} : tensor<8xi32>
+// CHECK:          %[[SEL0:.*]] = arith.select %[[MASK0]], %[[LHS_TILE]], %[[ZERO]] : tensor<8xi1>, tensor<8xf32>
+// CHECK:          scf.yield %[[SEL0]] : tensor<8xf32>
+// CHECK:        } else {
+// CHECK:          scf.yield %[[ZERO]] : tensor<8xf32>
+// CHECK:        }
+// CHECK-NOT:    scf.if
+// CHECK:        %[[RHS_OFF:.*]] = xla.apply_indexing #[[$RHS_MAP]](%[[PID]])
+// CHECK:        %[[RHS_TILE:.*]] = xtile.extract %[[P1]][%[[RHS_OFF]]] [8] [1] : memref<11xf32> -> tensor<8xf32>
+// CHECK:        %[[MASK1:.*]] = arith.cmpi sge, %[[RANGE]], %{{.*}} : tensor<8xi32>
+// CHECK:        %[[CAT:.*]] = arith.select %[[MASK1]], %[[RHS_TILE]], %[[ACC]] : tensor<8xi1>, tensor<8xf32>
+// CHECK:        %[[BITS:.*]] = tt.bitcast %[[CAT]] : tensor<8xf32> -> tensor<8xi32>
+// CHECK:        %[[REV:.*]] = tt.bitcast %{{.*}} : tensor<8xi32> -> tensor<8xf32>
+// CHECK:        %[[OUT_OFF:.*]] = xla.apply_indexing #[[$OUT_MAP]](%[[PID]])
+// CHECK:        xtile.insert %[[REV]] into %[[OUT]][%[[OUT_OFF]]] [8] [1] : tensor<8xf32> -> memref<16xf32>
+
+ENTRY main {
+  p0 = f32[5] parameter(0)
+  p1 = f32[11] parameter(1)
+  ROOT fusion = f32[16] fusion(p0, p1), kind=kCustom, calls=fusion,
+    backend_config={
+      "fusion_backend_config":{
+        "kind":"__triton",
+        "block_level_fusion_config":{
+          "output_tiles":[{"sizes":["8"]}],
+          "num_warps":"1",
+          "num_ctas":1,
+          "num_stages":1
+        }
+      }
+    }
+}

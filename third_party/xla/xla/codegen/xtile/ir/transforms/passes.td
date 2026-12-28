@@ -80,13 +80,17 @@ def LegalizeI1StoragePass
 def LowerConcatenatePass : Pass<"xtile-lower-concatenate"> {
   let summary = "Lowers xtile.concatenate to control flow over its branches.";
   let description = [{
-    Replaces every `xtile.concatenate` with a chain of nested `scf.if` ops that
-    compare the tile offset against the operand boundaries, so that only the
-    branch of the operand containing the tile is evaluated.
+    Replaces every `xtile.concatenate` with control flow over its branches. When
+    a tile is guaranteed not to cross an internal operand boundary, emits a
+    chain of nested `scf.if` ops so only the single branch containing the tile
+    offset is evaluated. Otherwise emits guarded `scf.if` ops for each
+    overlapping branch and combines their in-range lanes with `arith.select`.
   }];
   let dependentDialects = [
     "mlir::arith::ArithDialect",
     "mlir::scf::SCFDialect",
+    "mlir::stablehlo::StablehloDialect",
+    "mlir::tensor::TensorDialect",
   ];
 }
 

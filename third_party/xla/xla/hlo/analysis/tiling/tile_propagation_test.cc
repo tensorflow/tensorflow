@@ -48,6 +48,7 @@ limitations under the License.
 #include "xla/hlo/utils/hlo_traversal.h"
 #include "xla/shape.h"
 #include "xla/util.h"
+#include "xla/xla.pb.h"
 
 namespace xla {
 namespace {
@@ -58,6 +59,7 @@ using ::llvm::SmallVector;
 using ::mlir::MLIRContext;
 using ::testing::ElementsAre;
 using ::testing::HasSubstr;
+using ::testing::IsEmpty;
 using ::testing::Pair;
 
 class TilePropagationTest : public HloHardwareIndependentTestBase {
@@ -3094,6 +3096,94 @@ TEST_F(TilePropagationTest, ConcatenateStride3RejectsMisalignedTileSpan) {
   EXPECT_THAT(PropagateToConcat(kConcatStride3Hlo, {2}),
               StatusIs(absl::StatusCode::kFailedPrecondition,
                        HasSubstr("tile span 6 (size 2 * stride 3)")));
+}
+
+TEST_F(TilePropagationTest, ConcatenateUnalignedRejectsInvalidSizeAndStride) {
+  HloInstruction* root = ParseAndGetRoot(R"(
+    HloModule m
+    ENTRY e {
+      p0 = f32[5] parameter(0)
+      p1 = f32[11] parameter(1)
+      ROOT concatenate = f32[16] concatenate(p0, p1), dimensions={0}
+    }
+  )");
+  module_->mutable_config()
+      .mutable_debug_options()
+      .add_xla_experimental_tiling_options(
+          DebugOptions::EXPERIMENTAL_TILING_OPTION_UNALIGNED_CONCATENATE);
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
+                          &mlir_context_));
+  ASSERT_OK(tiling_space->AssignTileSizes({4}));
+  const OpTile& root_tile = tiling_space->tiled_roots()[0];
+
+  auto make_tile = [&](SymbolicExpr size, SymbolicExpr stride) {
+    return OpTile{
+        *tiling_space, root_tile.offsets(), SmallVector<SymbolicExpr, 1>{size},
+        SmallVector<SymbolicExpr, 1>{stride}, root_tile.upper_bounds()};
+  };
+  SymbolicExpr c4 = CreateSymbolicConstant(4, &mlir_context_);
+  SymbolicExpr c1 = CreateSymbolicConstant(1, &mlir_context_);
+  SymbolicExpr dim0 = CreateDimExpr(0, &mlir_context_);
+
+  EXPECT_THAT(
+      PropagateTileToInput(*tiling_space, *root, make_tile(dim0, c1), 0),
+      StatusIs(absl::StatusCode::kFailedPrecondition,
+               HasSubstr("must be a positive constant.")));
+  EXPECT_THAT(
+      PropagateTileToInput(
+          *tiling_space, *root,
+          make_tile(CreateSymbolicConstant(0, &mlir_context_), c1), 0),
+      StatusIs(absl::StatusCode::kFailedPrecondition,
+               HasSubstr("The tile size 0 must be a positive constant.")));
+  EXPECT_THAT(
+      PropagateTileToInput(*tiling_space, *root, make_tile(c4, dim0), 0),
+      StatusIs(absl::StatusCode::kFailedPrecondition,
+               HasSubstr("must be a positive constant.")));
+  EXPECT_THAT(
+      PropagateTileToInput(
+          *tiling_space, *root,
+          make_tile(c4, CreateSymbolicConstant(0, &mlir_context_)), 0),
+      StatusIs(absl::StatusCode::kFailedPrecondition,
+               HasSubstr("The tile stride 0 must be a positive constant.")));
+  EXPECT_THAT(PropagateTileToInput(
+                  *tiling_space, *root,
+                  make_tile(c4, CreateSymbolicConstant(
+                                    std::numeric_limits<int64_t>::max(),
+                                    &mlir_context_)),
+                  0),
+              StatusIs(absl::StatusCode::kFailedPrecondition,
+                       HasSubstr("overflows int64_t.")));
+}
+
+TEST_F(TilePropagationTest,
+       ConcatenateUnalignedSymbolicDefersOffsetConstraint) {
+  HloInstruction* root = ParseAndGetRoot(R"(
+    HloModule m
+    ENTRY e {
+      p0 = f32[5] parameter(0)
+      p1 = f32[11] parameter(1)
+      ROOT concatenate = f32[16] concatenate(p0, p1), dimensions={0}
+    }
+  )");
+  module_->mutable_config()
+      .mutable_debug_options()
+      .add_xla_experimental_tiling_options(
+          DebugOptions::EXPERIMENTAL_TILING_OPTION_UNALIGNED_CONCATENATE);
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
+                          &mlir_context_));
+  ASSERT_TRUE(tiling_space->IsSymbolic());
+  ASSERT_OK_AND_ASSIGN(
+      Tiles operands,
+      PropagateTileToInput(
+          *tiling_space, *root,
+          GetTestTile(*tiling_space, root->shape().dimensions()), 0));
+  ASSERT_EQ(operands.size(), 2);
+  EXPECT_THAT(operands[0].constraints(), IsEmpty());
+  EXPECT_THAT(operands[1].constraints(), IsEmpty());
 }
 
 TEST_F(TilePropagationTest, CanPropagateToInputOfScanOp) {

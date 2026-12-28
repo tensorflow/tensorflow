@@ -1,0 +1,60 @@
+// RUN: fusion_to_triton --xla_experimental_tiling_options=unaligned_concatenate %s | FileCheck %s
+// RUN: triton_test_correctness --xla_experimental_tiling_options=unaligned_concatenate %s
+
+// Verifies a 2D unaligned concatenate along dimension 1: LHS is guarded by
+// `offset < 5`, RHS runs unguarded with a two-sided `[5, 12)` mask, and each
+// 1D mask is expanded and broadcast to `tensor<4x8xi1>`.
+fusion {
+  p0 = f32[4,5] parameter(0)
+  p1 = f32[4,7] parameter(1)
+  ROOT concat = f32[4,12] concatenate(p0, p1), dimensions={1}
+}
+// CHECK-DAG:  #[[$OUT_MAP:.*]] = #xla.indexing_map<"(pid) -> (pid * 8), domain: pid in [0, 1]">
+// CHECK-DAG:  #[[$RHS_MAP:.*]] = #xla.indexing_map<"(pid) -> (pid * 8 - 5), domain: pid in [0, 1]">
+// CHECK:      xtile.entry_func @triton_fn(%[[P0:[^:]+]]: memref<4x5xf32>, %[[P1:[^:]+]]: memref<4x7xf32>, %[[OUT:[^:]+]]: memref<4x12xf32>, %[[PID:[^:]+]]: index
+// CHECK-DAG:    %[[C12_I32:.*]] = arith.constant 12 : i32
+// CHECK-DAG:    %[[C5_I32:.*]] = arith.constant 5 : i32
+// CHECK-DAG:    %[[C5:.*]] = arith.constant 5 : index
+// CHECK-DAG:    %[[ZERO:.*]] = arith.constant dense<0.000000e+00> : tensor<4x8xf32>
+// CHECK-DAG:    %[[C0:.*]] = arith.constant 0 : index
+// CHECK:        %[[OFFSET:.*]] = xla.apply_indexing #[[$OUT_MAP]](%[[PID]])
+// CHECK:        %[[OFF_I32:.*]] = arith.index_cast %[[OFFSET]] : index to i32
+// CHECK:        %[[RANGE:.*]] = tt.make_range {end = 8 : i32, start = 0 : i32} : tensor<8xi32>
+// CHECK:        %[[IN_LHS:.*]] = arith.cmpi slt, %[[OFFSET]], %[[C5]] : index
+// CHECK:        %[[ACC:.*]] = scf.if %[[IN_LHS]] -> (tensor<4x8xf32>) {
+// CHECK:          %[[LHS_TILE:.*]] = xtile.extract %[[P0]][%[[C0]], %[[C0]]] [4, 8] [1, 1] : memref<4x5xf32> -> tensor<4x8xf32>
+// CHECK:          %[[MASK0_1D:.*]] = arith.cmpi slt, %[[RANGE]], %{{.*}} : tensor<8xi32>
+// CHECK:          %[[EXP0:.*]] = tt.expand_dims %[[MASK0_1D]] {axis = 0 : i32} : tensor<8xi1> -> tensor<1x8xi1>
+// CHECK:          %[[MASK0:.*]] = tt.broadcast %[[EXP0]] : tensor<1x8xi1> -> tensor<4x8xi1>
+// CHECK:          %[[SEL0:.*]] = arith.select %[[MASK0]], %[[LHS_TILE]], %[[ZERO]] : tensor<4x8xi1>, tensor<4x8xf32>
+// CHECK:          scf.yield %[[SEL0]] : tensor<4x8xf32>
+// CHECK:        } else {
+// CHECK:          scf.yield %[[ZERO]] : tensor<4x8xf32>
+// CHECK:        }
+// CHECK-NOT:    scf.if
+// CHECK:        %[[RHS_OFF:.*]] = xla.apply_indexing #[[$RHS_MAP]](%[[PID]])
+// CHECK:        %[[RHS_TILE:.*]] = xtile.extract %[[P1]][%[[C0]], %[[RHS_OFF]]] [4, 8] [1, 1] : memref<4x7xf32> -> tensor<4x8xf32>
+// CHECK:        %[[LOW1:.*]] = arith.cmpi sge, %[[RANGE]], %{{.*}} : tensor<8xi32>
+// CHECK:        %[[HIGH1:.*]] = arith.cmpi slt, %[[RANGE]], %{{.*}} : tensor<8xi32>
+// CHECK:        %[[MASK1_1D:.*]] = arith.andi %[[LOW1]], %[[HIGH1]] : tensor<8xi1>
+// CHECK:        %[[EXP1:.*]] = tt.expand_dims %[[MASK1_1D]] {axis = 0 : i32} : tensor<8xi1> -> tensor<1x8xi1>
+// CHECK:        %[[MASK1:.*]] = tt.broadcast %[[EXP1]] : tensor<1x8xi1> -> tensor<4x8xi1>
+// CHECK:        %[[RES:.*]] = arith.select %[[MASK1]], %[[RHS_TILE]], %[[ACC]] : tensor<4x8xi1>, tensor<4x8xf32>
+// CHECK:        xtile.insert %[[RES]] into %[[OUT]][%[[C0]], %[[OFFSET]]] [4, 8] [1, 1] : tensor<4x8xf32> -> memref<4x12xf32>
+
+ENTRY main {
+  p0 = f32[4,5] parameter(0)
+  p1 = f32[4,7] parameter(1)
+  ROOT fusion = f32[4,12] fusion(p0, p1), kind=kCustom, calls=fusion,
+    backend_config={
+      "fusion_backend_config":{
+        "kind":"__triton",
+        "block_level_fusion_config":{
+          "output_tiles":[{"sizes":["4","8"]}],
+          "num_warps":"1",
+          "num_ctas":1,
+          "num_stages":1
+        }
+      }
+    }
+}

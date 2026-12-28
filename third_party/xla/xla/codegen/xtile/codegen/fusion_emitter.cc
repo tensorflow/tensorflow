@@ -490,7 +490,9 @@ absl::StatusOr<TensorValue> EmitConcatenate(
   // Each operand is computed in its own branch, and the offset within the
   // concatenation dimension decides which branch produces the tile.
   auto concatenate_op = xtile::ConcatenateOp::create(
-      b, result_type, tile_info.offsets()[concatenate_dimension], operand_sizes,
+      b, result_type, tile_info.offsets()[concatenate_dimension],
+      concatenate_dimension, operand_sizes,
+      tile_info.tile_strides()[concatenate_dimension],
       /*branchesCount=*/operand_sizes.size());
   for (auto [region, branch] :
        llvm::zip(tiled_concat.hlo_regions(), concatenate_op.getBranches())) {

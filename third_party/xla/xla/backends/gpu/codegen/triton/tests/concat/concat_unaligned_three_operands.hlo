@@ -1,0 +1,55 @@
+// RUN: fusion_to_triton --xla_experimental_tiling_options=unaligned_concatenate %s | FileCheck %s
+// RUN: triton_test_correctness --xla_experimental_tiling_options=unaligned_concatenate %s
+
+// Verifies a single tile spanning three operands and trailing out-of-bounds
+// lanes: all three overlap guards are statically elided (no `scf.if`), and the
+// three extracts (`0`, `-2`, `-5`) are stitched by chained `arith.select`s for
+// `[0, 2)`, `[2, 5)`, and `[5, 7)`.
+fusion {
+  p0 = f32[2] parameter(0)
+  p1 = f32[3] parameter(1)
+  p2 = f32[2] parameter(2)
+  ROOT cat = f32[7] concatenate(p0, p1, p2), dimensions={0}
+}
+// CHECK:      xtile.entry_func @triton_fn(%[[P0:[^:]+]]: memref<2xf32>, %[[P1:[^:]+]]: memref<3xf32>, %[[P2:[^:]+]]: memref<2xf32>, %[[OUT:[^:]+]]: memref<7xf32>, %{{[^:]+}}: index
+// CHECK-DAG:    %[[C7_VEC:.*]] = arith.constant dense<7> : tensor<8xi32>
+// CHECK-DAG:    %[[C5_VEC:.*]] = arith.constant dense<5> : tensor<8xi32>
+// CHECK-DAG:    %[[C2_VEC:.*]] = arith.constant dense<2> : tensor<8xi32>
+// CHECK-DAG:    %[[ZERO:.*]] = arith.constant dense<0.000000e+00> : tensor<8xf32>
+// CHECK-DAG:    %[[CM5:.*]] = arith.constant -5 : index
+// CHECK-DAG:    %[[CM2:.*]] = arith.constant -2 : index
+// CHECK-DAG:    %[[C0:.*]] = arith.constant 0 : index
+// CHECK-NOT:    scf.if
+// CHECK:        %[[RANGE:.*]] = tt.make_range {end = 8 : i32, start = 0 : i32} : tensor<8xi32>
+// CHECK:        %[[T0:.*]] = xtile.extract %[[P0]][%[[C0]]] [8] [1] : memref<2xf32> -> tensor<8xf32>
+// CHECK:        %[[M0:.*]] = arith.cmpi slt, %[[RANGE]], %[[C2_VEC]] : tensor<8xi32>
+// CHECK:        %[[A0:.*]] = arith.select %[[M0]], %[[T0]], %[[ZERO]] : tensor<8xi1>, tensor<8xf32>
+// CHECK:        %[[T1:.*]] = xtile.extract %[[P1]][%[[CM2]]] [8] [1] : memref<3xf32> -> tensor<8xf32>
+// CHECK:        %[[L1:.*]] = arith.cmpi sge, %[[RANGE]], %[[C2_VEC]] : tensor<8xi32>
+// CHECK:        %[[H1:.*]] = arith.cmpi slt, %[[RANGE]], %[[C5_VEC]] : tensor<8xi32>
+// CHECK:        %[[M1:.*]] = arith.andi %[[L1]], %[[H1]] : tensor<8xi1>
+// CHECK:        %[[A1:.*]] = arith.select %[[M1]], %[[T1]], %[[A0]] : tensor<8xi1>, tensor<8xf32>
+// CHECK:        %[[T2:.*]] = xtile.extract %[[P2]][%[[CM5]]] [8] [1] : memref<2xf32> -> tensor<8xf32>
+// CHECK:        %[[L2:.*]] = arith.cmpi sge, %[[RANGE]], %[[C5_VEC]] : tensor<8xi32>
+// CHECK:        %[[H2:.*]] = arith.cmpi slt, %[[RANGE]], %[[C7_VEC]] : tensor<8xi32>
+// CHECK:        %[[M2:.*]] = arith.andi %[[L2]], %[[H2]] : tensor<8xi1>
+// CHECK:        %[[A2:.*]] = arith.select %[[M2]], %[[T2]], %[[A1]] : tensor<8xi1>, tensor<8xf32>
+// CHECK:        xtile.insert %[[A2]] into %[[OUT]][%[[C0]]] [8] [1] : tensor<8xf32> -> memref<7xf32>
+
+ENTRY main {
+  p0 = f32[2] parameter(0)
+  p1 = f32[3] parameter(1)
+  p2 = f32[2] parameter(2)
+  ROOT fusion = f32[7] fusion(p0, p1, p2), kind=kCustom, calls=fusion,
+    backend_config={
+      "fusion_backend_config":{
+        "kind":"__triton",
+        "block_level_fusion_config":{
+          "output_tiles":[{"sizes":["8"]}],
+          "num_warps":"1",
+          "num_ctas":1,
+          "num_stages":1
+        }
+      }
+    }
+}

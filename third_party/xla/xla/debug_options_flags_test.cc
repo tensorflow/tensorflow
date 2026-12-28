@@ -963,6 +963,13 @@ TEST(DebugOptions, ExperimentalTilingOptionsFlagWiring) {
       opts.xla_experimental_tiling_options(),
       ElementsAre(DebugOptions::EXPERIMENTAL_TILING_OPTION_REDUCE_WINDOW));
 
+  EXPECT_TRUE(
+      ParseExperimentalTilingOptionsFlag("unaligned_concatenate", opts));
+  EXPECT_THAT(
+      opts.xla_experimental_tiling_options(),
+      ElementsAre(
+          DebugOptions::EXPERIMENTAL_TILING_OPTION_UNALIGNED_CONCATENATE));
+
   EXPECT_TRUE(ParseExperimentalTilingOptionsFlag("scatter", opts));
   EXPECT_THAT(opts.xla_experimental_tiling_options(),
               ElementsAre(DebugOptions::EXPERIMENTAL_TILING_OPTION_SCATTER));

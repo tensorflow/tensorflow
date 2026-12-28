@@ -1,0 +1,76 @@
+// RUN: fusion_to_triton --xla_experimental_tiling_options=unaligned_concatenate,low_padding %s | FileCheck %s
+// RUN: triton_test_correctness --xla_experimental_tiling_options=unaligned_concatenate,low_padding %s
+
+// Verifies `pad` with unaligned low/high padding around a `concatenate`:
+// negative base offset `pid * 8 - 3`, two sequential `scf.if` guards (LHS
+// `offset < 10`, RHS `offset >= 3 && offset < 20`), followed by the pad's
+// outer `arith.select`.
+fusion {
+  p0 = f32[10] parameter(0)
+  p1 = f32[10] parameter(1)
+  cat = f32[20] concatenate(p0, p1), dimensions={0}
+  c0 = f32[] constant(-3.0)
+  ROOT pad = f32[26] pad(cat, c0), padding=3_3
+}
+// CHECK-DAG:  #[[$CAT_MAP:.*]] = #xla.indexing_map<"(pid) -> (pid * 8 - 3), domain: pid in [0, 3]">
+// CHECK-DAG:  #[[$LHS_MAP:.*]] = #xla.indexing_map<"(pid) -> (pid * 8 - 3), domain: pid in [0, 1]">
+// CHECK-DAG:  #[[$RHS_MAP:.*]] = #xla.indexing_map<"(pid) -> (pid * 8 - 13), domain: pid in [1, 2]">
+// CHECK-DAG:  #[[$OUT_MAP:.*]] = #xla.indexing_map<"(pid) -> (pid * 8), domain: pid in [0, 3]">
+// CHECK:      xtile.entry_func @triton_fn(%[[P0:[^:]+]]: memref<10xf32>, %[[P1:[^:]+]]: memref<10xf32>, %[[OUT:[^:]+]]: memref<26xf32>, %[[PID:[^:]+]]: index
+// CHECK-DAG:    %[[PAD_VAL:.*]] = arith.constant dense<-3.000000e+00> : tensor<8xf32>
+// CHECK-DAG:    %[[C20:.*]] = arith.constant 20 : index
+// CHECK-DAG:    %[[C3:.*]] = arith.constant 3 : index
+// CHECK-DAG:    %[[C10:.*]] = arith.constant 10 : index
+// CHECK-DAG:    %[[ZERO:.*]] = arith.constant dense<0.000000e+00> : tensor<8xf32>
+// CHECK:        %[[OFFSET:.*]] = xla.apply_indexing #[[$CAT_MAP]](%[[PID]])
+// CHECK:        %[[OFF_I32:.*]] = arith.index_cast %[[OFFSET]] : index to i32
+// CHECK:        %[[RANGE:.*]] = tt.make_range {end = 8 : i32, start = 0 : i32} : tensor<8xi32>
+// CHECK:        %[[IN_LHS:.*]] = arith.cmpi slt, %[[OFFSET]], %[[C10]] : index
+// CHECK:        %[[ACC0:.*]] = scf.if %[[IN_LHS]] -> (tensor<8xf32>) {
+// CHECK:          %[[LHS_OFF:.*]] = xla.apply_indexing #[[$LHS_MAP]](%[[PID]])
+// CHECK:          %[[LHS_TILE:.*]] = xtile.extract %[[P0]][%[[LHS_OFF]]] [8] [1] : memref<10xf32> -> tensor<8xf32>
+// CHECK:          %[[LOW0:.*]] = arith.cmpi sge, %[[RANGE]], %{{.*}} : tensor<8xi32>
+// CHECK:          %[[HIGH0:.*]] = arith.cmpi slt, %[[RANGE]], %{{.*}} : tensor<8xi32>
+// CHECK:          %[[MASK0:.*]] = arith.andi %[[LOW0]], %[[HIGH0]] : tensor<8xi1>
+// CHECK:          %[[SEL0:.*]] = arith.select %[[MASK0]], %[[LHS_TILE]], %[[ZERO]] : tensor<8xi1>, tensor<8xf32>
+// CHECK:          scf.yield %[[SEL0]] : tensor<8xf32>
+// CHECK:        } else {
+// CHECK:          scf.yield %[[ZERO]] : tensor<8xf32>
+// CHECK:        }
+// CHECK:        %[[RHS_GE:.*]] = arith.cmpi sge, %[[OFFSET]], %[[C3]] : index
+// CHECK:        %[[RHS_LT:.*]] = arith.cmpi slt, %[[OFFSET]], %[[C20]] : index
+// CHECK:        %[[IN_RHS:.*]] = arith.andi %[[RHS_GE]], %[[RHS_LT]] : i1
+// CHECK:        %[[ACC1:.*]] = scf.if %[[IN_RHS]] -> (tensor<8xf32>) {
+// CHECK:          %[[RHS_OFF:.*]] = xla.apply_indexing #[[$RHS_MAP]](%[[PID]])
+// CHECK:          %[[RHS_TILE:.*]] = xtile.extract %[[P1]][%[[RHS_OFF]]] [8] [1] : memref<10xf32> -> tensor<8xf32>
+// CHECK:          %[[LOW1:.*]] = arith.cmpi sge, %[[RANGE]], %{{.*}} : tensor<8xi32>
+// CHECK:          %[[HIGH1:.*]] = arith.cmpi slt, %[[RANGE]], %{{.*}} : tensor<8xi32>
+// CHECK:          %[[MASK1:.*]] = arith.andi %[[LOW1]], %[[HIGH1]] : tensor<8xi1>
+// CHECK:          %[[SEL1:.*]] = arith.select %[[MASK1]], %[[RHS_TILE]], %[[ACC0]] : tensor<8xi1>, tensor<8xf32>
+// CHECK:          scf.yield %[[SEL1]] : tensor<8xf32>
+// CHECK:        } else {
+// CHECK:          scf.yield %[[ACC0]] : tensor<8xf32>
+// CHECK:        }
+// CHECK:        %[[PAD_LOW:.*]] = arith.cmpi sge, %[[RANGE]], %{{.*}} : tensor<8xi32>
+// CHECK:        %[[PAD_HIGH:.*]] = arith.cmpi slt, %[[RANGE]], %{{.*}} : tensor<8xi32>
+// CHECK:        %[[PAD_MASK:.*]] = arith.andi %[[PAD_LOW]], %[[PAD_HIGH]] : tensor<8xi1>
+// CHECK:        %[[RES:.*]] = arith.select %[[PAD_MASK]], %[[ACC1]], %[[PAD_VAL]] : tensor<8xi1>, tensor<8xf32>
+// CHECK:        %[[OUT_OFF:.*]] = xla.apply_indexing #[[$OUT_MAP]](%[[PID]])
+// CHECK:        xtile.insert %[[RES]] into %[[OUT]][%[[OUT_OFF]]] [8] [1] : tensor<8xf32> -> memref<26xf32>
+
+ENTRY main {
+  p0 = f32[10] parameter(0)
+  p1 = f32[10] parameter(1)
+  ROOT fusion = f32[26] fusion(p0, p1), kind=kCustom, calls=fusion,
+    backend_config={
+      "fusion_backend_config":{
+        "kind":"__triton",
+        "block_level_fusion_config":{
+          "output_tiles":[{"sizes":["8"]}],
+          "num_warps":"1",
+          "num_ctas":1,
+          "num_stages":1
+        }
+      }
+    }
+}

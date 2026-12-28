@@ -532,13 +532,42 @@ absl::Status ConstrainOrVerifyConcatenateAlignment(
 absl::StatusOr<Tiles> PropagateTileToInputForConcatenateOp(
     TilingSpace& tiling_space, const HloConcatenateInstruction& concatenate,
     const OpTile& output_tile) {
-  ABSL_RETURN_IF_ERROR(ConstrainOrVerifyConcatenateAlignment(
-      tiling_space, concatenate, output_tile));
   int64_t num_operands = concatenate.operand_count();
+  int64_t concat_dim = concatenate.concatenate_dimension();
+  const bool allow_unaligned = IsExperimentalTilingOptionEnabled(
+      concatenate,
+      DebugOptions::EXPERIMENTAL_TILING_OPTION_UNALIGNED_CONCATENATE);
+  if (!allow_unaligned) {
+    ABSL_RETURN_IF_ERROR(ConstrainOrVerifyConcatenateAlignment(
+        tiling_space, concatenate, output_tile));
+  } else if (!tiling_space.IsSymbolic()) {
+    std::optional<int64_t> tile_size =
+        output_tile.dim_tiles()[concat_dim].size.TryGetConstantValue();
+    if (!tile_size.has_value() || *tile_size <= 0) {
+      return absl::FailedPreconditionError(
+          absl::StrCat("Tiling propagation rejected for ",
+                       concatenate.ToString(), ": The tile size ",
+                       output_tile.dim_tiles()[concat_dim].size.ToString(),
+                       " must be a positive constant."));
+    }
+    std::optional<int64_t> stride =
+        output_tile.dim_tiles()[concat_dim].stride.TryGetConstantValue();
+    if (!stride.has_value() || *stride <= 0) {
+      return absl::FailedPreconditionError(
+          absl::StrCat("Tiling propagation rejected for ",
+                       concatenate.ToString(), ": The tile stride ",
+                       output_tile.dim_tiles()[concat_dim].stride.ToString(),
+                       " must be a positive constant."));
+    }
+    if (*tile_size - 1 > std::numeric_limits<int64_t>::max() / *stride) {
+      return absl::FailedPreconditionError(absl::StrCat(
+          "Tiling propagation rejected for ", concatenate.ToString(),
+          ": Tile span ", *tile_size, " * ", *stride, " overflows int64_t."));
+    }
+  }
   Tiles tiles;
   tiles.reserve(num_operands);
   // Only tiling of the concatenate dimension is affected.
-  int64_t concat_dim = concatenate.concatenate_dimension();
   auto upper_bound = output_tile.upper_bounds()[concat_dim];
   int64_t offset = 0;
   for (const HloInstruction* operand : concatenate.operands()) {
@@ -551,10 +580,11 @@ absl::StatusOr<Tiles> PropagateTileToInputForConcatenateOp(
     OpTile op_tile = output_tile.CloneWithNewDims(std::move(dim_tiles));
     // Operand 0 can receive left-masked tiles starting at negative offsets
     // overlapping `[0, operand_dim_size)` (e.g. from a reverse below the
-    // concatenate). All subsequent operand boundaries are tile-aligned, so
-    // their active tiles always start at `offset >= 0`.
+    // concatenate). When `allow_unaligned` is enabled, any non-empty operand
+    // can receive left-masked tiles starting at `-(tile_size - 1) * stride`.
     int64_t min_offset = 0;
-    if (offset == 0 && !tiling_space.IsSymbolic()) {
+    if ((offset == 0 || (allow_unaligned && operand_dim_size > 0)) &&
+        !tiling_space.IsSymbolic()) {
       Interval offset_range = ComputeExpressionRange(
           tiling_space, op_tile.dim_tiles()[concat_dim].offset,
           output_tile.constraints());
@@ -575,8 +605,12 @@ absl::StatusOr<Tiles> PropagateTileToInputForConcatenateOp(
     // independent of direction of traverse: i.e.
     // PropagateTileToOutputForConcatenateOp should give us the same
     // constraints. Or maybe they should be added in a third place altogether.
-    op_tile.AddConstraint(op_tile.dim_tiles()[concat_dim].offset,
-                          Interval{min_offset, operand_dim_size - 1});
+    // In symbolic mode with unaligned tiles allowed, the minimum overlapping
+    // offset depends on the symbolic tile size, so we defer the constraint.
+    if (!allow_unaligned || !tiling_space.IsSymbolic()) {
+      op_tile.AddConstraint(op_tile.dim_tiles()[concat_dim].offset,
+                            Interval{min_offset, operand_dim_size - 1});
+    }
     tiles.push_back(op_tile);
     offset += operand_dim_size;
   }

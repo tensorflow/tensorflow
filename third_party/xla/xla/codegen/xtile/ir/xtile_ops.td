@@ -864,19 +864,23 @@ def ConcatenateOp : XTile_Op<"concatenate", [RecursiveMemoryEffects]> {
     `operand_sizes[0..i)`. Branch `i` computes the tile as if the whole
     concatenation were operand `i`.
 
-    `offset` is the position of the tile along the concatenate dimension. A
-    tile must not cross an operand boundary, so `offset` alone selects the
-    branch: the result is the value yielded by the branch whose operand range
-    contains `offset`. The first branch is also selected when `offset` is
-    negative. The result is zero when `offset` is past the end of the last
-    operand.
+    `offset` is the position of the tile along `dimension`, which indexes
+    elements `offset + k * stride` for `0 <= k < tile_size`. When tiles are
+    proven not to cross an internal operand boundary (e.g., single-branch ops,
+    `tile_size == 1`, or `xla.apply_indexing` offsets aligned to
+    `tile_size * stride`), only the single branch containing `offset` is
+    evaluated (selecting the first branch when `offset < 0`, returning zero
+    when `offset >= sum(operand_sizes)`, and leaving partially out-of-range
+    lanes to the branch or consumer). Otherwise, each branch whose operand range
+    overlaps the tile is evaluated, its in-range lanes are selected into the
+    result, and lanes outside `[0, sum(operand_sizes))` evaluate to zero.
 
-    Each branch must end with `xtile.yield` returning a single value of the
-    result type. Only the selected branch is evaluated.
+    Each branch must take no block arguments and end with `xtile.yield`
+    returning a single value of the result type.
 
     Example:
     ```mlir
-    %tile = xtile.concatenate %offset operand_sizes = [24, 40]
+    %tile = xtile.concatenate %offset dimension = 0 operand_sizes = [24, 40]
         : tensor<8xf32> {
       %lhs = xtile.extract %arg0[%offset] [8] [1]
           : memref<24xf32> -> tensor<8xf32>
@@ -891,7 +895,9 @@ def ConcatenateOp : XTile_Op<"concatenate", [RecursiveMemoryEffects]> {
 
   let arguments = (ins
     Index:$offset,
-    DenseI64ArrayAttr:$operand_sizes
+    I64Attr:$dimension,
+    DenseI64ArrayAttr:$operand_sizes,
+    DefaultValuedAttr<I64Attr, "1">:$stride
   );
 
   let results = (outs AnyRankedTensor:$result);
@@ -899,7 +905,8 @@ def ConcatenateOp : XTile_Op<"concatenate", [RecursiveMemoryEffects]> {
   let regions = (region VariadicRegion<SizedRegion<1>>:$branches);
 
   let assemblyFormat = [{
-    $offset `operand_sizes` `=` $operand_sizes attr-dict
+    $offset `dimension` `=` $dimension `operand_sizes` `=` $operand_sizes
+    prop-dict attr-dict
     `:` type($result)
     $branches
   }];

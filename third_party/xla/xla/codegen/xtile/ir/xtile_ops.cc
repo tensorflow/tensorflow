@@ -906,6 +906,22 @@ mlir::LogicalResult BatchOp::verify() {
 }
 
 mlir::LogicalResult ConcatenateOp::verify() {
+  mlir::RankedTensorType result_type = getResult().getType();
+  int64_t dimension = getDimension();
+  if (dimension < 0 || dimension >= result_type.getRank()) {
+    return emitOpError() << "dimension " << dimension
+                         << " is out of range for result of rank "
+                         << result_type.getRank();
+  }
+  if (result_type.isDynamicDim(dimension) ||
+      result_type.getDimSize(dimension) <= 0) {
+    return emitOpError() << "result dimension " << dimension
+                         << " must be a positive static size, got "
+                         << result_type;
+  }
+  if (getStride() <= 0) {
+    return emitOpError() << "stride must be positive, got " << getStride();
+  }
   llvm::ArrayRef<int64_t> operand_sizes = getOperandSizes();
   if (getBranches().size() != operand_sizes.size()) {
     return emitOpError() << "expects one branch per operand size, but got "

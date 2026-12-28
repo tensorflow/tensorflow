@@ -1,0 +1,45 @@
+// RUN: fusion_to_triton --xla_experimental_tiling_options=unaligned_concatenate %s | FileCheck %s
+// RUN: triton_test_correctness --xla_experimental_tiling_options=unaligned_concatenate %s
+
+// Verifies a single strided tile spanning the boundary: both overlap guards are
+// statically elided (no `scf.if`), `tt.make_range` is scaled by stride 2, and
+// LHS/RHS strided extracts are stitched with `arith.select`.
+fusion {
+  p0 = s32[4] parameter(0)
+  p1 = s32[4] parameter(1)
+  cat = s32[8] concatenate(p0, p1), dimensions={0}
+  ROOT sliced = s32[4] slice(cat), slice={[0:8:2]}
+}
+// CHECK:      xtile.entry_func @triton_fn(%[[P0:[^:]+]]: memref<4xi32>, %[[P1:[^:]+]]: memref<4xi32>, %[[OUT:[^:]+]]: memref<4xi32>, %{{[^:]+}}: index
+// CHECK-DAG:    %[[C4_VEC:.*]] = arith.constant dense<4> : tensor<4xi32>
+// CHECK-DAG:    %[[ZERO:.*]] = arith.constant dense<0> : tensor<4xi32>
+// CHECK-DAG:    %[[C2_VEC:.*]] = arith.constant dense<2> : tensor<4xi32>
+// CHECK-DAG:    %[[CM4:.*]] = arith.constant -4 : index
+// CHECK-DAG:    %[[C0:.*]] = arith.constant 0 : index
+// CHECK-NOT:    scf.if
+// CHECK:        %[[RANGE:.*]] = tt.make_range {end = 4 : i32, start = 0 : i32} : tensor<4xi32>
+// CHECK:        %[[SCALED:.*]] = arith.muli %[[RANGE]], %[[C2_VEC]] : tensor<4xi32>
+// CHECK:        %[[LHS_TILE:.*]] = xtile.extract %[[P0]][%[[C0]]] [4] [2] : memref<4xi32> -> tensor<4xi32>
+// CHECK:        %[[MASK0:.*]] = arith.cmpi slt, %[[SCALED]], %[[C4_VEC]] : tensor<4xi32>
+// CHECK:        %[[ACC:.*]] = arith.select %[[MASK0]], %[[LHS_TILE]], %[[ZERO]] : tensor<4xi1>, tensor<4xi32>
+// CHECK:        %[[RHS_TILE:.*]] = xtile.extract %[[P1]][%[[CM4]]] [4] [2] : memref<4xi32> -> tensor<4xi32>
+// CHECK:        %[[MASK1:.*]] = arith.cmpi sge, %[[SCALED]], %[[C4_VEC]] : tensor<4xi32>
+// CHECK:        %[[RES:.*]] = arith.select %[[MASK1]], %[[RHS_TILE]], %[[ACC]] : tensor<4xi1>, tensor<4xi32>
+// CHECK:        xtile.insert %[[RES]] into %[[OUT]][%[[C0]]] [4] [1] : tensor<4xi32> -> memref<4xi32>
+
+ENTRY main {
+  p0 = s32[4] parameter(0)
+  p1 = s32[4] parameter(1)
+  ROOT fusion = s32[4] fusion(p0, p1), kind=kCustom, calls=fusion,
+    backend_config={
+      "fusion_backend_config":{
+        "kind":"__triton",
+        "block_level_fusion_config":{
+          "output_tiles":[{"sizes":["4"]}],
+          "num_warps":"1",
+          "num_ctas":1,
+          "num_stages":1
+        }
+      }
+    }
+}
