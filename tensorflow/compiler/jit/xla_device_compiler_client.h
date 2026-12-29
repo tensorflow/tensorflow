@@ -22,17 +22,19 @@ limitations under the License.
 
 #include "tensorflow/compiler/jit/device_compiler_client.h"
 #include "xla/client/local_client.h"
+#include "xla/stream_executor/stream.h"
 
 namespace tensorflow {
 
 class XlaDeviceCompilerClient
     : public DeviceCompilerClient<xla::LocalExecutable, xla::LocalClient> {
  public:
-  // `is_gpu_compiler` says whether this client compiles for a GPU device, whose
-  // launches can hold a compute stream mutex (see gpu_compute_stream_lock.h).
-  explicit XlaDeviceCompilerClient(xla::LocalClient* client,
-                                   bool is_gpu_compiler = false)
-      : client_(client), is_gpu_compiler_(is_gpu_compiler) {}
+  // `compute_stream` is the compute stream of the GPU device that this client
+  // compiles for, or nullptr. It must outlive the client.
+  explicit XlaDeviceCompilerClient(
+      xla::LocalClient* client,
+      stream_executor::Stream* compute_stream = nullptr)
+      : client_(client), compute_stream_(compute_stream) {}
 
   absl::StatusOr<std::unique_ptr<xla::LocalExecutable>> BuildExecutable(
       const XlaCompiler::Options& options,
@@ -62,7 +64,7 @@ class XlaDeviceCompilerClient
 
  private:
   xla::LocalClient* const client_;
-  const bool is_gpu_compiler_;
+  stream_executor::Stream* const compute_stream_;
 
   XlaDeviceCompilerClient(const XlaDeviceCompilerClient&) = delete;
   void operator=(const XlaDeviceCompilerClient&) = delete;

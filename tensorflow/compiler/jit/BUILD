@@ -297,10 +297,10 @@ cc_library(
         ":device_compiler",
         ":device_executable_persistor",
         ":flags_headers",
-        ":gpu_compute_stream_lock",
         ":pjrt_base_device",
         ":pjrt_device_compiler_client",
         ":pjrt_device_context",
+        ":scoped_compute_stream_execution",
         ":variable_info",
         ":variable_info_util",
         ":xla_compile_util",
@@ -362,7 +362,6 @@ cc_library(
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
-        "@com_google_absl//absl/synchronization",
         "@com_google_absl//absl/types:optional",
         "@com_google_absl//absl/types:span",
         "@xla//xla:executable_run_options",
@@ -1759,24 +1758,27 @@ tf_cc_test(
 )
 
 cc_library(
-    name = "gpu_compute_stream_lock",
-    srcs = ["gpu_compute_stream_lock.cc"],
-    hdrs = ["gpu_compute_stream_lock.h"],
+    name = "scoped_compute_stream_execution",
+    srcs = ["scoped_compute_stream_execution.cc"],
+    hdrs = ["scoped_compute_stream_execution.h"],
     deps = [
-        "@com_google_absl//absl/base:core_headers",
-        "@com_google_absl//absl/base:no_destructor",
-        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/functional:function_ref",
         "@com_google_absl//absl/synchronization",
+        "@xla//xla/stream_executor:stream",
     ],
 )
 
 tf_cc_test(
-    name = "gpu_compute_stream_lock_test",
-    srcs = ["gpu_compute_stream_lock_test.cc"],
+    name = "scoped_compute_stream_execution_test",
+    srcs = ["scoped_compute_stream_execution_test.cc"],
     deps = [
-        ":gpu_compute_stream_lock",
+        ":scoped_compute_stream_execution",
         "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/time",
         "@com_google_googletest//:gtest_main",
+        "@xla//xla/stream_executor:mock_stream",
+        "@xla//xla/stream_executor:stream",
+        "@xla//xla/tsl/platform:env",
     ],
 )
 
@@ -1786,10 +1788,9 @@ cc_library(
     hdrs = ["xla_device_compiler_client.h"],
     deps = [
         ":device_compiler_client",
-        ":gpu_compute_stream_lock",
-        "@com_google_absl//absl/synchronization",
+        ":scoped_compute_stream_execution",
         "@xla//xla/client:local_client",
-        "@xla//xla/stream_executor:platform",
+        "@xla//xla/stream_executor:stream",
     ],
 )
 
@@ -2234,14 +2235,11 @@ tf_cuda_cc_test(
         "//tensorflow/core/tfrt/common:pjrt_util",
         "//tensorflow/core/tpu:tpu_defs",
         "@com_google_absl//absl/log:check",
-        "@com_google_absl//absl/synchronization",
-        "@com_google_absl//absl/time",
         "@com_google_googletest//:gtest_main",
         "@xla//xla/client:local_client",
         "@xla//xla/pjrt:pjrt_client",
         "@xla//xla/pjrt/plugin/xla_cpu:cpu_client_options",
         "@xla//xla/pjrt/plugin/xla_cpu:xla_cpu_pjrt_client",
-        "@xla//xla/tsl/platform:env",
         "@xla//xla/tsl/platform:statusor",
     ],
 )

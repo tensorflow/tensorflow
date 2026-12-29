@@ -1,0 +1,62 @@
+/* Copyright 2026 The TensorFlow Authors. All Rights Reserved.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#ifndef TENSORFLOW_COMPILER_JIT_SCOPED_COMPUTE_STREAM_EXECUTION_H_
+#define TENSORFLOW_COMPILER_JIT_SCOPED_COMPUTE_STREAM_EXECUTION_H_
+
+#include <optional>
+#include <type_traits>
+#include <utility>
+
+#include "absl/functional/function_ref.h"
+#include "xla/stream_executor/stream.h"
+
+namespace tensorflow {
+
+// Marks `stream` as a GPU compute stream by attaching a lock to it (see
+// RunWithComputeStreamLock). The lock lives as long as the stream. Marking a
+// marked stream or nullptr is a no-op.
+void RegisterComputeStream(stream_executor::Stream* stream);
+
+namespace internal {
+void RunWithComputeStreamLock(stream_executor::Stream* stream, bool should_lock,
+                              absl::FunctionRef<void()> fn);
+}  // namespace internal
+
+// Runs `fn` and returns its result, if any. `fn` runs while holding the lock of
+// `stream` if `should_lock` and `stream` is a registered compute stream. The
+// lock serializes host-side enqueueing on the stream. Hold it while
+// synchronizing the device of the stream to keep the synchronize from
+// overlapping a launch on the stream.
+//
+// The lock is not reentrant. Do not hold it for modules with cross-device
+// collectives or host transfers that may block on work targeting the same
+// stream, and do not acquire resource variable locks while holding it.
+template <typename Fn>
+auto RunWithComputeStreamLock(stream_executor::Stream* stream, bool should_lock,
+                              Fn&& fn) {
+  if constexpr (std::is_void_v<std::invoke_result_t<Fn&>>) {
+    internal::RunWithComputeStreamLock(stream, should_lock, fn);
+  } else {
+    std::optional<std::invoke_result_t<Fn&>> result;
+    internal::RunWithComputeStreamLock(stream, should_lock,
+                                       [&] { result.emplace(fn()); });
+    return std::move(*result);
+  }
+}
+
+}  // namespace tensorflow
+
+#endif  // TENSORFLOW_COMPILER_JIT_SCOPED_COMPUTE_STREAM_EXECUTION_H_

@@ -28,6 +28,7 @@ limitations under the License.
 #include "absl/strings/match.h"
 #include "tensorflow/compiler/jit/defs.h"
 #include "tensorflow/compiler/jit/pjrt_device_context.h"
+#include "tensorflow/compiler/jit/scoped_compute_stream_execution.h"
 #include "tensorflow/compiler/jit/xla_compile_on_demand_op.h"
 #include "tensorflow/compiler/jit/xla_compile_util.h"
 #include "tensorflow/compiler/jit/xla_device_context.h"
@@ -362,6 +363,9 @@ XlaDevice::GetDeviceContextLocked() {
   } else {
     TF_RETURN_IF_ERROR(EnsureStreamOkLocked(backend, "stream", &stream_,
                                             &need_new_device_context));
+  }
+  if (device_type() == DEVICE_XLA_GPU) {
+    RegisterComputeStream(stream_.get());
   }
 
   std::shared_ptr<se::Stream> host_to_device_stream;

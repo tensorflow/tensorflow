@@ -28,8 +28,8 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "tensorflow/compiler/jit/device_executable_persistor.h"
 #include "tensorflow/compiler/jit/flags.h"
-#include "tensorflow/compiler/jit/gpu_compute_stream_lock.h"
 #include "tensorflow/compiler/jit/pjrt_device_compiler_client.h"
+#include "tensorflow/compiler/jit/scoped_compute_stream_execution.h"
 #include "tensorflow/compiler/jit/xla_compile_util.h"
 #include "tensorflow/compiler/jit/xla_device_compiler_client.h"
 #include "tensorflow/compiler/tf2xla/xla_op_registry.h"
@@ -38,7 +38,7 @@ limitations under the License.
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/service/compiler.h"
 #include "xla/stream_executor/platform_manager.h"
-#include "xla/tsl/framework/device_id_utils.h"
+#include "xla/stream_executor/stream.h"
 #include "xla/tsl/framework/device_type.h"
 #include "tensorflow/core/framework/function.h"
 #include "tensorflow/core/framework/op_kernel.h"
@@ -65,11 +65,11 @@ using PjRtDeviceExecutablePersistor =
 XlaDeviceCompiler* CreateXlaDeviceCompiler(
     const XlaDeviceExecutablePersistor::Config& persistor_config,
     DeviceType compilation_device_type, xla::LocalClient* local_client,
-    bool is_gpu_compiler = false) {
+    se::Stream* compute_stream = nullptr) {
   return new XlaDeviceCompiler(
       std::make_unique<XlaDeviceExecutablePersistor>(
           std::move(persistor_config), compilation_device_type),
-      std::make_unique<XlaDeviceCompilerClient>(local_client, is_gpu_compiler));
+      std::make_unique<XlaDeviceCompilerClient>(local_client, compute_stream));
 }
 
 PjRtDeviceCompiler* CreatePjRtDeviceCompiler(DeviceType compilation_device_type,
@@ -235,8 +235,7 @@ absl::Status BuildXlaDeviceCompiler(DeviceBase* device,
     *xla_device_compiler = CreateXlaDeviceCompiler(
         persistor_config,
         platform_info.xla_device_metadata()->jit_device_type(),
-        platform_info.xla_device_metadata()->client(),
-        platform_info.has_gpu_compute_stream_lock());
+        platform_info.xla_device_metadata()->client());
     return absl::OkStatus();
   }
 
@@ -296,9 +295,13 @@ absl::Status BuildXlaDeviceCompiler(DeviceBase* device,
   TF_ASSIGN_OR_RETURN(
       auto client, xla::ClientLibrary::GetOrCreateLocalClient(client_options));
 
-  *xla_device_compiler =
-      CreateXlaDeviceCompiler(persistor_config, compilation_device_type, client,
-                              platform_info.has_gpu_compute_stream_lock());
+  // The compute stream of a GPU device lives as long as the process.
+  se::Stream* compute_stream = nullptr;
+  if (device != nullptr && platform_info.device_type() == DEVICE_GPU) {
+    compute_stream = device->tensorflow_accelerator_device_info()->stream;
+  }
+  *xla_device_compiler = CreateXlaDeviceCompiler(
+      persistor_config, compilation_device_type, client, compute_stream);
   return absl::OkStatus();
 }
 
@@ -376,7 +379,6 @@ XlaPlatformInfo XlaPlatformInfoFromDevice(DeviceBase* device_base) {
   const XlaDevice::Metadata* xla_device_metadata = nullptr;
   const PjRtBaseDevice::Metadata* pjrt_device_metadata = nullptr;
   std::shared_ptr<stream_executor::DeviceAddressAllocator> custom_allocator;
-  int logical_device_id = -1;
 
   const std::string& device_type = device_base->device_type();
   if (device_type == DEVICE_CPU) {
@@ -386,8 +388,7 @@ XlaPlatformInfo XlaPlatformInfoFromDevice(DeviceBase* device_base) {
         device_base->tensorflow_accelerator_device_info();
     platform_id = dev_info->stream->parent()->GetPlatform()->id();
     if (dev_info->gpu_id >= 0) {
-      logical_device_id = tsl::GetDeviceIdFromDeviceParsedName(
-          device_base->UnderlyingDevice()->parsed_name());
+      RegisterComputeStream(dev_info->stream);
     }
   } else if (XlaDevice::GetMetadataFromDevice(device_base, &xla_device_metadata)
                  .ok()) {
@@ -403,18 +404,14 @@ XlaPlatformInfo XlaPlatformInfoFromDevice(DeviceBase* device_base) {
     platform_id = xla_device_metadata->platform()->id();
     custom_allocator =
         xla_device_metadata->client()->backend().shared_memory_allocator();
-    if (device_type == DEVICE_XLA_GPU) {
-      logical_device_id = xla_device_metadata->device_ordinal();
-    }
   } else if (auto metadata = PjRtBaseDevice::GetMetadataFromDevice(device_base);
              metadata.ok()) {
     pjrt_device_metadata = *metadata;
   }
 
-  return XlaPlatformInfo(
-      DeviceType(device_type), platform_id, xla_device_metadata,
-      pjrt_device_metadata, custom_allocator,
-      GetComputeStreamEnqueueMutex(device_type, logical_device_id));
+  return XlaPlatformInfo(DeviceType(device_type), platform_id,
+                         xla_device_metadata, pjrt_device_metadata,
+                         custom_allocator);
 }
 
 std::shared_ptr<stream_executor::DeviceAddressAllocator> GetAllocator(

@@ -2881,12 +2881,14 @@ cuda_py_strict_test(
         "XLA_FLAGS": "--xla_gpu_enable_triton_gemm=false",
     },
     tags = [
+        "multi_and_single_gpu",
         "no_cuda_asan",  # Session teardown stress loop is slow under ASAN.
         "no_pip",  # TODO(b/149738646): fix pip install so these tests run on kokoro pip
     ],
     xla_enable_strict_auto_jit = False,
     xla_enabled = True,
     deps = [
+        "//tensorflow/core:protos_all_py",
         "//tensorflow/python/client:session",
         "//tensorflow/python/eager:def_function",
         "//tensorflow/python/framework:config",

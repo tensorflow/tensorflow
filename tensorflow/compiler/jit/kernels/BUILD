@@ -67,6 +67,7 @@ cc_library(
         "//tensorflow/compiler/jit:device_compilation_cache",
         "//tensorflow/compiler/jit:device_compilation_profiler",
         "//tensorflow/compiler/jit:pjrt_compile_util",
+        "//tensorflow/compiler/jit:scoped_compute_stream_execution",
         "//tensorflow/compiler/jit:tf_graph_to_hlo_compiler",
         "//tensorflow/compiler/jit:tf_to_hlo_compiler",
         "//tensorflow/compiler/jit:xla_compile_util",

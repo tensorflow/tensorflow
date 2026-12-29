@@ -32,6 +32,7 @@ limitations under the License.
 #include "tensorflow/compiler/jit/device_compilation_profiler.h"
 #include "tensorflow/compiler/jit/device_compiler.h"
 #include "tensorflow/compiler/jit/flags.h"
+#include "tensorflow/compiler/jit/scoped_compute_stream_execution.h"
 #include "tensorflow/compiler/jit/variable_info.h"
 #include "tensorflow/compiler/jit/variable_info_util.h"
 #include "tensorflow/compiler/jit/xla_compile_util.h"
@@ -144,8 +145,9 @@ absl::Status XlaCompileOnDemandOp::Run(
   const bool should_lock_stream = !result->collective_info.has_value();
   TF_ASSIGN_OR_RETURN(
       std::vector<xla::ExecutionInput> execution_inputs,
-      platform_info_.RunWithGpuComputeStreamLock(
-          should_lock_stream && platform_info_.UseMultipleStreams(), [&] {
+      RunWithComputeStreamLock(
+          stream, should_lock_stream && platform_info_.UseMultipleStreams(),
+          [&] {
             return launch_context.PopulateInputs(ctx, result, snapshot_ptrs,
                                                  /*missing_ctx_input_prefix=*/0,
                                                  input_output_alias);
@@ -167,12 +169,12 @@ absl::Status XlaCompileOnDemandOp::Run(
   run_options.set_rng_seed(GetXLARandomSeed());
 
   absl::StatusOr<xla::ExecutionOutput> run_result;
-  if (stream != nullptr && should_lock_stream &&
-      platform_info_.has_gpu_compute_stream_lock()) {
-    run_result = platform_info_.RunWithGpuComputeStreamLock(
-        /*should_lock=*/true, [&] {
-          return executable->RunAsync(std::move(execution_inputs), run_options);
-        });
+  if (stream != nullptr && should_lock_stream) {
+    // Release the lock before waiting for the stream. Run() below is the same
+    // enqueue and wait, so streams without a lock behave as before.
+    run_result = RunWithComputeStreamLock(stream, /*should_lock=*/true, [&] {
+      return executable->RunAsync(std::move(execution_inputs), run_options);
+    });
     absl::Status block_status = stream->BlockHostUntilDone();
     TF_RETURN_IF_ERROR(run_result.status());
     TF_RETURN_IF_ERROR(block_status);
@@ -187,7 +189,7 @@ absl::Status XlaCompileOnDemandOp::Run(
   const bool lock_outputs =
       should_lock_stream && (platform_info_.UseMultipleStreams() ||
                              module.result_shape().is_dynamic());
-  return platform_info_.RunWithGpuComputeStreamLock(lock_outputs, [&] {
+  return RunWithComputeStreamLock(stream, lock_outputs, [&] {
     return launch_context.PopulateOutputs(
         ctx, result, execution_output.ConsumeResult(),
         /*missing_ctx_input_prefix=*/0, absl::MakeSpan(variable_infos),

@@ -43,6 +43,7 @@ limitations under the License.
 #include "tensorflow/compiler/jit/encapsulate_subgraphs_pass.h"
 #include "tensorflow/compiler/jit/flags.h"
 #include "tensorflow/compiler/jit/pjrt_compile_util.h"
+#include "tensorflow/compiler/jit/scoped_compute_stream_execution.h"
 #include "tensorflow/compiler/jit/variable_info.h"
 #include "tensorflow/compiler/jit/variable_info_util.h"
 #include "tensorflow/compiler/jit/xla_activity.pb.h"
@@ -362,7 +363,7 @@ absl::StatusOr<xla::ExecutionOutput> RunExecutable(
         executable->Run(std::move(execution_inputs), run_options);
   } else {
     execution_output =
-        platform_info.RunWithGpuComputeStreamLock(should_lock_stream, [&] {
+        RunWithComputeStreamLock(stream, should_lock_stream, [&] {
           return executable->RunAsync(std::move(execution_inputs), run_options);
         });
   }
@@ -647,7 +648,8 @@ void XlaLocalLaunchBase::ComputeAsync(OpKernelContext* ctx, DoneCallback done) {
       const bool should_lock_stream =
           !compilation_result->collective_info.has_value();
       absl::StatusOr<std::vector<xla::ExecutionInput>> execution_inputs =
-          platform_info.RunWithGpuComputeStreamLock(
+          RunWithComputeStreamLock(
+              GetStream(ctx),
               should_lock_stream && platform_info.UseMultipleStreams(), [&] {
                 return launch_context.PopulateInputs(
                     ctx, compilation_result, resource_var_ptrs,
@@ -684,7 +686,7 @@ void XlaLocalLaunchBase::ComputeAsync(OpKernelContext* ctx, DoneCallback done) {
           should_lock_stream && (platform_info.UseMultipleStreams() ||
                                  module.result_shape().is_dynamic());
       absl::Status status =
-          platform_info.RunWithGpuComputeStreamLock(lock_outputs, [&] {
+          RunWithComputeStreamLock(GetStream(ctx), lock_outputs, [&] {
             return launch_context.PopulateOutputs(
                 ctx, compilation_result, output.ConsumeResult(),
                 /*missing_ctx_input_prefix=*/0, absl::MakeSpan(variable_infos),
@@ -986,7 +988,8 @@ void XlaRunOp::Compute(OpKernelContext* ctx) {
                                                 ? &variable_tensor.value()
                                                 : nullptr);
     }
-    execution_inputs = platform_info_.RunWithGpuComputeStreamLock(
+    execution_inputs = RunWithComputeStreamLock(
+        GetStream(ctx),
         should_lock_stream && platform_info_.UseMultipleStreams(), [&] {
           return launch_context.PopulateInputs(
               ctx, closure.compilation_result(), snapshot_ptrs,
@@ -1027,7 +1030,7 @@ void XlaRunOp::Compute(OpKernelContext* ctx) {
       should_lock_stream && (platform_info_.UseMultipleStreams() ||
                              module.result_shape().is_dynamic());
   OP_REQUIRES_OK(
-      ctx, platform_info_.RunWithGpuComputeStreamLock(lock_outputs, [&] {
+      ctx, RunWithComputeStreamLock(GetStream(ctx), lock_outputs, [&] {
         return launch_context.PopulateOutputs(
             ctx, closure.compilation_result(), output.ConsumeResult(),
             /*missing_ctx_input_prefix=*/closure.num_constant_args(), variables,

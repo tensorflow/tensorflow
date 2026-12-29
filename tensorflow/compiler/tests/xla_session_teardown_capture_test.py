@@ -33,6 +33,7 @@ import time
 
 import numpy as np
 
+from tensorflow.core.protobuf import config_pb2
 from tensorflow.python.client import session as session_lib
 from tensorflow.python.eager import def_function
 from tensorflow.python.framework import config
@@ -102,20 +103,28 @@ def _build_graph(seed):
 
 class XlaSessionTeardownCaptureTest(test.TestCase):
 
-  def setUp(self):
-    super().setUp()
-    # Teardown is protected only when the process sees a single GPU.
+  def testTeardownDoesNotBreakCapture(self):
+    # Teardown is protected only when the sessions use a single GPU.
     if len(config.list_physical_devices('GPU')) != 1:
       self.skipTest('Needs exactly one GPU.')
+    self._run_sessions(session_config=None)
 
-  def testTeardownDoesNotBreakCapture(self):
+  def testTeardownDoesNotBreakCaptureWithVisibleDeviceList(self):
+    # The process sees several GPUs, and the sessions are limited to the first.
+    if len(config.list_physical_devices('GPU')) < 2:
+      self.skipTest('Needs at least two GPUs.')
+    session_config = config_pb2.ConfigProto()
+    session_config.gpu_options.visible_device_list = '0'
+    self._run_sessions(session_config)
+
+  def _run_sessions(self, session_config):
     deadline = time.monotonic() + _DURATION_SECONDS
 
     def worker(k):
       i = 0
       while time.monotonic() < deadline:
         graph, x, y = _build_graph(seed=k)
-        sess = session_lib.Session(graph=graph)
+        sess = session_lib.Session(graph=graph, config=session_config)
         try:
           for _ in range(_RUNS_PER_SESSION):
             # A fresh input each run moves the input buffer, so the command
