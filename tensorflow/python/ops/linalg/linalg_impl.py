@@ -339,9 +339,9 @@ def matrix_exponential(input, name=None):  # pylint: disable=redefined-builtin
 
     if matrix.dtype in [dtypes.float16, dtypes.float32, dtypes.complex64]:
       maxnorm = const(3.925724783138660)
-      max_iters = 126  # floor(log2(FLT_MAX / maxnorm))
+      max_iters = 127  # ceil(log2(FLT_MAX / maxnorm))
       squarings = math_ops.maximum(
-          math_ops.floor(
+          math_ops.ceil(
               math_ops.log(l1_norm / maxnorm) / math_ops.log(const(2.0))), 0)
       u3, v3 = _matrix_exp_pade3(matrix)
       u5, v5 = _matrix_exp_pade5(matrix)
@@ -353,9 +353,9 @@ def matrix_exponential(input, name=None):  # pylint: disable=redefined-builtin
       v = _nest_where(conds, (v3, v5, v7))
     elif matrix.dtype in [dtypes.float64, dtypes.complex128]:
       maxnorm = const(5.371920351148152)
-      max_iters = 1021  # floor(log2(DBL_MAX / maxnorm))
+      max_iters = 1022  # ceil(log2(DBL_MAX / maxnorm))
       squarings = math_ops.maximum(
-          math_ops.floor(
+          math_ops.ceil(
               math_ops.log(l1_norm / maxnorm) / math_ops.log(const(2.0))), 0)
       u3, v3 = _matrix_exp_pade3(matrix)
       u5, v5 = _matrix_exp_pade5(matrix)

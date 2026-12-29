@@ -96,6 +96,39 @@ class ExponentialOpTest(test.TestCase):
     matrix_batch = np.tile(matrix_batch, [2, 3, 1, 1])
     return matrix_batch
 
+  @test_util.run_in_graph_and_eager_modes
+  def testScalingAccuracy(self):
+    # The largest Pade order must also scale inputs just above its norm
+    # threshold, including intervals below the next power of two.
+    for np_type, values, rtol in [
+        (np.float32, [0., 3., 7.7601, 7.8286, 7.8515, 15.], 1e-5),
+        (np.float64, [0., 3., 5.5, 10., 11.], 1e-13),
+        (np.complex64, [0., 3., 7.5 + 1j, 15. + 2j], 1e-5),
+        (np.complex128, [0., 3., 5.5 + 1j, 10. + 1j], 1e-13),
+    ]:
+      x = np.array(values, dtype=np_type).reshape(-1, 1, 1)
+      expected = np.exp(x.astype(np.complex128 if np.iscomplexobj(x)
+                                 else np.float64))
+      with test_util.use_gpu():
+        actual = self.evaluate(linalg_impl.matrix_exponential(x))
+      self.assertAllClose(expected, actual, rtol=rtol, atol=0.)
+
+  @test_util.run_v2_only
+  def testScalingNearMaximumFiniteNorm(self):
+    # A strictly upper-triangular matrix satisfies A**2 = 0, so exp(A)
+    # is I + A even for enormous norms. A traced function must not stop the
+    # squaring loop one iteration before reaching that result.
+    expm = def_function.function(linalg_impl.matrix_exponential)
+    for np_type, value, rtol in [
+        (np.float32, 3.38e38, 5e-6),
+        (np.float64, 1.5e308, 1e-13),
+    ]:
+      matrix = np.array([[0., value], [0., 0.]], dtype=np_type)
+      expected = np.eye(2, dtype=np_type) + matrix
+      with test_util.use_gpu():
+        actual = self.evaluate(expm(matrix))
+      self.assertAllClose(expected, actual, rtol=rtol, atol=0.)
+
   def testNonsymmetricReal(self):
     # 2x2 matrices
     matrix1 = np.array([[1., 2.], [3., 4.]])
