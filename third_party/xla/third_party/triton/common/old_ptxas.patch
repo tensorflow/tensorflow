@@ -36,11 +36,10 @@ Workarounds for older ptxas versions (such as PTXAS 8.7 in CUDA 12.8):
      compiled = triton.compile(_fence_sync_restrict_source(kind), target=GPUTarget("cuda", 90, 32),
                                options={"num_ctas": 2, "ptx_version": ptx_version})
      assert re.findall(r"\bfence\.[^;\s]*sync_restrict[^;\s]*", compiled.asm["ptx"]) == [instruction]
- 
 
 --- a/python/test/unit/language/test_core.py
 +++ b/python/test/unit/language/test_core.py
-@@ -5587,6 +5587,14 @@ def test_dot3d(B, num_warps, M, N, K, BLOCK_M, BLOCK_N, in_dtype_str, out_dtype_
+@@ -5668,6 +5668,14 @@ def test_dot3d(B, num_warps, M, N, K, BLOCK_M, BLOCK_N, in_dtype_str, out_dtype_
          triton.cdiv(M, BLOCK_M),
          triton.cdiv(N, BLOCK_N),
      )
@@ -55,7 +54,7 @@ Workarounds for older ptxas versions (such as PTXAS 8.7 in CUDA 12.8):
      kernel[grid](
          x_tri,
          y_tri,
-@@ -5607,6 +5615,7 @@ def test_dot3d(B, num_warps, M, N, K, BLOCK_M, BLOCK_N, in_dtype_str, out_dtype_
+@@ -5688,6 +5696,7 @@ def test_dot3d(B, num_warps, M, N, K, BLOCK_M, BLOCK_N, in_dtype_str, out_dtype_
          INPUT_PRECISION=input_precision,
          out_dtype=out_dtype,
          num_warps=num_warps,

@@ -118,7 +118,7 @@ each CFG node's pre-op gap in `placeBarriers` (`Pass.cpp`) and use
  template <typename Facts>
  FailureOr<llvm::BitVector>
  placeRequired(FunctionOpInterface function, const MembarCFG<Facts> &cfg,
-@@ -231,10 +300,21 @@ LogicalResult placeBarriers(ModuleAllocation &moduleAllocation,
+@@ -231,9 +300,20 @@ LogicalResult placeBarriers(ModuleAllocation &moduleAllocation,
        }
        // A shared callee occurs once per role graph. The first role chooses
        // its notification modes. Later roles see the emitted modes as fixed.
@@ -128,7 +128,6 @@ each CFG node's pre-op gap in `placeBarriers` (`Pass.cpp`) and use
 +      for (auto &node : cfg.nodes) {
          if (distributable.erase(node.op))
            node.effects.arrivalMode = ArrivalMode::Either;
--      auto releaseArrivals = findReleaseArrivals(cfg);
 +        if (node.insertionCost == 0)
 +          continue;
 +        Block *block = node.op->getBlock();
@@ -138,10 +137,9 @@ each CFG node's pre-op gap in `placeBarriers` (`Pass.cpp`) and use
 +        }
 +        node.tieBreakPenalty = liveLocalLoadBytes.lookup(node.op);
 +      }
-+      auto releaseArrivals = findReleaseArrivals(cfg);
+       auto releaseArrivals = findReleaseArrivals(cfg);
        auto [required, optional] =
            discoverDemands(cfg, allocation, sharedFilter);
-       auto sites = placeRequired(function, cfg, required, actions);
 
 --- a/lib/Analysis/Membar/Solver.cpp
 +++ b/lib/Analysis/Membar/Solver.cpp

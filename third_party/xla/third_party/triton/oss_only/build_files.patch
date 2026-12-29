@@ -2143,7 +2143,7 @@ diff --git b/third_party/amd/BUILD b/third_party/amd/BUILD
 new file mode 100644
 --- /dev/null
 +++ b/third_party/amd/BUILD
-@@ -0,0 +1,398 @@
+@@ -0,0 +1,399 @@
 +load("@rules_cc//cc:cc_library.bzl", "cc_library")
 +load("@llvm-project//mlir:tblgen.bzl", "gentbl_cc_library", "td_library")
 +
@@ -2292,6 +2292,7 @@ new file mode 100644
 +        "@triton//:TritonGPUToLLVM",
 +        "@triton//:TritonTools",
 +        "@triton//:TritonTraitsHeader",
++        "@triton//third_party/amd/backend:headers",
 +    ],
 +)
 +
