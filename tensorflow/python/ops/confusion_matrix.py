@@ -167,8 +167,9 @@ def confusion_matrix(labels,
         predictions)
 
     if num_classes is None:
-      num_classes = math_ops.maximum(math_ops.reduce_max(predictions),
-                                     math_ops.reduce_max(labels)) + 1
+      num_classes = math_ops.maximum(
+          math_ops.maximum(math_ops.reduce_max(predictions),
+                           math_ops.reduce_max(labels)) + 1, 0)
     else:
       num_classes_int64 = math_ops.cast(num_classes, dtypes.int64)
       labels = control_flow_ops.with_dependencies(

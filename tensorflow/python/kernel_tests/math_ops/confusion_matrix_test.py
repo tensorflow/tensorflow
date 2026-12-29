@@ -238,6 +238,12 @@ class ConfusionMatrixTest(test.TestCase):
       tf_cm = self.evaluate(cm)
     self.assertEqual(tf_cm.dtype, np.int64)
 
+  @test_util.run_in_graph_and_eager_modes
+  def testEmptyLabelsAndPredictions(self):
+    with self.cached_session():
+      cm = confusion_matrix.confusion_matrix([], [])
+      self.assertAllEqual(np.zeros((0, 0), dtype=np.int32), self.evaluate(cm))
+
 
 class RemoveSqueezableDimensionsTest(test.TestCase):
 
