@@ -65,7 +65,9 @@ def _is_valid_int64(str_val):
 
 def _is_valid_float(str_val, float_dtype):
   try:
-    return float_dtype.as_numpy_dtype(str_val) < np.inf
+    # Overflow in either direction means we need to try a wider type.
+    with np.errstate(over="ignore"):
+      return np.isfinite(float_dtype.as_numpy_dtype(str_val))
   except ValueError:
     return False
 

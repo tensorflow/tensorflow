@@ -558,13 +558,13 @@ class MakeCsvDatasetTest(test_base.DatasetTestBase, parameterized.TestCase):
 
     In that case, we should infer the types from the first N records.
     """
-    column_names = ["col%d" % i for i in range(5)]
+    column_names = ["col%d" % i for i in range(6)]
     str_int32_max = str(2**33)
     inputs = [[
         ",".join(x for x in column_names),
-        "0,%s,2.0,3e50,rabbit" % str_int32_max
+        "0,%s,2.0,3e50,-3e50,rabbit" % str_int32_max
     ]]
-    expected_output = [[0, 2**33, 2.0, 3e50, b"rabbit"]]
+    expected_output = [[0, 2**33, 2.0, 3e50, -3e50, b"rabbit"]]
     label = "col0"
 
     self._test_dataset(
