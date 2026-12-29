@@ -1130,6 +1130,119 @@ class SendRecvTest(test_util.TensorFlowTestCase):
           self._recv(dtypes.float32, 't1', self.cpu_device),
           2.0)
 
+  def testConcurrentMultiDeviceEagerOpNoRendezvousCollision(self):
+    errors_list = []
+
+    def worker(rank2):
+      try:
+        dims = [256, 256] if rank2 else [256]
+        expected_shape = (256, 256) if rank2 else (256,)
+        for i in range(500):
+          with ops.device('/device:CPU:0'):
+            dims_t = constant_op.constant(dims, dtype=dtypes.int32)
+          with ops.device('/device:CPU:1'):
+            val_t = constant_op.constant(float(i), dtype=dtypes.float32)
+            out = array_ops.fill(dims_t, val_t)
+          if tuple(out.shape.as_list()) != expected_shape:
+            errors_list.append((expected_shape, tuple(out.shape.as_list())))
+            return
+      except Exception as e:  # pylint: disable=broad-except
+        errors_list.append(e)
+
+    threads = [
+        threading.Thread(target=worker, args=(k % 2 == 1,)) for k in range(8)
+    ]
+    for t in threads:
+      t.start()
+    for t in threads:
+      t.join()
+    self.assertEmpty(errors_list)
+
+  def testConcurrentStatefulPartitionedCallNoRendezvousCollision(self):
+    @def_function.function(
+        input_signature=[
+            tensor_lib.TensorSpec(shape=None, dtype=dtypes.float32)
+        ],
+        experimental_attributes={'_noinline': True},
+    )
+    def body(x):
+      with ops.device('/device:CPU:1'):
+        return array_ops.identity(x)
+
+    body._shared_rendezvous = True  # pylint: disable=protected-access
+    concrete = body.get_concrete_function()
+    errors_list = []
+
+    def worker(rank2):
+      try:
+        expected_shape = (256, 256) if rank2 else (256,)
+        for _ in range(300):
+          with ops.device('/device:CPU:0'):
+            x = array_ops.zeros(expected_shape, dtype=dtypes.float32)
+            out = execute(
+                b'StatefulPartitionedCall',
+                num_outputs=1,
+                inputs=[x],
+                attrs=(
+                    'Tin',
+                    [dtypes.float32.as_datatype_enum],
+                    'Tout',
+                    [dtypes.float32.as_datatype_enum],
+                    'f',
+                    concrete.name,
+                    'config',
+                    '',
+                    'config_proto',
+                    '',
+                    'executor_type',
+                    '',
+                ),
+            )[0]
+          if tuple(out.shape.as_list()) != expected_shape:
+            errors_list.append((expected_shape, tuple(out.shape.as_list())))
+            return
+      except Exception as e:  # pylint: disable=broad-except
+        errors_list.append(e)
+
+    threads = [
+        threading.Thread(target=worker, args=(k % 2 == 1,)) for k in range(8)
+    ]
+    for t in threads:
+      t.start()
+    for t in threads:
+      t.join()
+    self.assertEmpty(errors_list)
+
+  @test_util.run_gpu_only
+  def testConcurrentGpuReshapeInt64ShapeNoRendezvousCollision(self):
+    errors_list = []
+
+    def worker(rank2):
+      try:
+        expected_shape = (16, 16) if rank2 else (256,)
+        with ops.device('/device:GPU:0'):
+          data = array_ops.zeros([256], dtype=dtypes.float32)
+          shape_gpu = array_ops.identity(
+              constant_op.constant(list(expected_shape), dtype=dtypes.int64)
+          )
+          self.assertIn('GPU:0', shape_gpu.device)
+          for _ in range(500):
+            out = array_ops.reshape(data, shape_gpu)
+            if tuple(out.shape.as_list()) != expected_shape:
+              errors_list.append((expected_shape, tuple(out.shape.as_list())))
+              return
+      except Exception as e:  # pylint: disable=broad-except
+        errors_list.append(e)
+
+    threads = [
+        threading.Thread(target=worker, args=(k % 2 == 1,)) for k in range(8)
+    ]
+    for t in threads:
+      t.start()
+    for t in threads:
+      t.join()
+    self.assertEmpty(errors_list)
+
 
 class EagerTensorCacheTest(test_util.TensorFlowTestCase):
 

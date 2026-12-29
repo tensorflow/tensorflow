@@ -1201,6 +1201,23 @@ absl::Status ProcessFunctionLibraryRuntime::IsCrossProcess(
       absl::StrCat("Handle ", handle, " not found."));
 }
 
+bool ProcessFunctionLibraryRuntime::IsLocalSendRecvFree(
+    const std::string& device_name,
+    FunctionLibraryRuntime::Handle handle) const {
+  tf_shared_lock l(mu_);
+  auto miter = mdevice_data_.find(handle);
+  if (miter == mdevice_data_.end()) return false;
+  const MultiDeviceFunctionData& data = *miter->second;
+  // async_attributes is only computed with small-function optimizations.
+  if (!data.enable_sync_execution || data.is_cross_process_ ||
+      data.glue_.size() != 1) {
+    return false;
+  }
+  const auto& [name, comp] = *data.glue_.begin();
+  return name == device_name &&
+         comp.async_attributes.summary() == AsyncAttributes::kSafeForSync;
+}
+
 void ProcessFunctionLibraryRuntime::InstantiateRemote(
     const std::string& function_name, AttrSlice attrs,
     const FunctionLibraryRuntime::InstantiateOptions& options,

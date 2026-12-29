@@ -270,6 +270,13 @@ absl::Status KernelAndDeviceFunc::Init(
     const absl::optional<EagerFunctionParams>& eager_func_params) {
   TF_RETURN_IF_ERROR(InstantiateFunc(log_device_placement, ndef,
                                      graph_collector, eager_func_params));
+  if (per_call_rendezvous_factory_) {
+    if (device_ == nullptr ||
+        !pflr_->IsLocalSendRecvFree(device_->name(), handle_)) {
+      rendezvous_factory_ = std::move(per_call_rendezvous_factory_);
+    }
+    per_call_rendezvous_factory_ = {};
+  }
   return pflr_->GetOutputDevices(handle_, &output_devices_);
 }
 
