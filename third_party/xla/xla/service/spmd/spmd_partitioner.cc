@@ -120,6 +120,12 @@ constexpr int64_t kNarrowBoundaryMaxRegroupFactor = 16;
 // elements before declining halo-sliced extraction (avoids permuting full
 // shards to crop out a tiny slice).
 constexpr int64_t kNarrowBoundaryMaxPreHaloToWindowRatio = 2;
+// Maximum total unary-op clones permitted when distributing a unary chain over
+// (possibly nested) single-use concatenates in ProcessUpdatePiece.
+constexpr size_t kMaxDistributedUnaries = 64;
+// Maximum ratio between a local value's element count and the update piece's
+// active shard element count when evaluating pending distributed unaries.
+constexpr int64_t kMaxUnaryElementCountFactor = 2;
 
 // If `[start, limit)` lies entirely within one shard of size `shard_size`,
 // returns that shard's tile index; otherwise returns nullopt.
@@ -5526,30 +5532,214 @@ absl::Status SpmdPartitioningVisitor::HandleDUSSinglePartitionUpdate(
   return absl::OkStatus();
 };
 
+namespace {
+
+// Returns true if `node` is a side-effect-free elementwise op (excluding copy)
+// with at least one operand.
+bool IsExpandableElementwise(const HloInstruction* node) {
+  return HloInstruction::IsOpElementwise(node->opcode()) &&
+         node->IsElementwise() && node->operand_count() > 0 &&
+         node->opcode() != HloOpcode::kCopy && !node->HasSideEffect();
+}
+
+// Returns true if `node` is a static-shape, shape-preserving unary elementwise
+// op without control dependencies that can be pushed through a concatenate.
+bool IsDistributableUnary(const HloInstruction* node) {
+  return IsExpandableElementwise(node) && node->operand_count() == 1 &&
+         ShapeUtil::Compatible(node->operand(0)->shape(), node->shape()) &&
+         !node->shape().is_dynamic() && node->control_predecessors().empty() &&
+         node->control_successors().empty();
+}
+
+// Applies `pending_unaries` (stored outermost first) to `value` in
+// innermost-first order, returning the resulting instruction.
+HloInstruction* ApplyPendingUnaries(
+    HloInstruction* value,
+    absl::Span<const HloInstruction* const> pending_unaries,
+    SpmdBuilder* builder) {
+  for (auto it = pending_unaries.rbegin(); it != pending_unaries.rend(); ++it) {
+    value = builder->AddInstruction(
+        (*it)->CloneWithNewOperands(value->shape(), {value}));
+    value->clear_sharding();
+  }
+  return value;
+}
+
+// Returns true if `node` is a single-use identity op (copy or single-operand
+// concatenate) that can be peeled iteratively without changing values or shape.
+bool IsSingleUsePassThrough(const HloInstruction* node) {
+  return node->user_count() == 1 &&
+         (node->opcode() == HloOpcode::kCopy ||
+          (node->opcode() == HloOpcode::kConcatenate &&
+           node->operand_count() == 1));
+}
+
+// Returns true if `node` is a single-use, non-empty, multi-operand concatenate
+// with distinct operands that can have pending unary ops distributed across it.
+bool IsUnarySplittableConcatenate(const HloInstruction* node) {
+  return node->opcode() == HloOpcode::kConcatenate && node->user_count() == 1 &&
+         !ShapeUtil::IsZeroElementArray(node->shape()) &&
+         node->operand_count() >= 2 &&
+         node->operand_count() == node->unique_operands().size();
+}
+
+// Counts total unary-op clones across all leaf updates that distributing
+// `pending_unary_count` unaries through `root` (and nested single-use
+// concatenates, copies, unary-over-concat chains, or DUSes) would produce.
+// Stops early and returns `max_unaries + 1` once `max_unaries` is exceeded.
+size_t CountDistributedUnaryOps(const HloInstruction* root,
+                                size_t pending_unary_count,
+                                size_t max_unaries) {
+  if (pending_unary_count == 0) {
+    return 0;
+  }
+  if (pending_unary_count > max_unaries) {
+    return max_unaries + 1;
+  }
+  // `total` tracks the minimum total unary clones committed across all
+  // processed leaves plus every entry currently queued on `worklist`.
+  size_t total = pending_unary_count;
+  std::vector<std::pair<const HloInstruction*, size_t>> worklist;
+  worklist.emplace_back(root, pending_unary_count);
+  while (!worklist.empty()) {
+    auto [node, pending] = worklist.back();
+    worklist.pop_back();
+    if (ShapeUtil::IsZeroElementArray(node->shape())) {
+      continue;
+    }
+    while (IsSingleUsePassThrough(node)) {
+      node = node->operand(0);
+    }
+    if (IsUnarySplittableConcatenate(node)) {
+      const size_t num_operands = node->operand_count();
+      if (num_operands - 1 > (max_unaries - total) / pending) {
+        return max_unaries + 1;
+      }
+      total += (num_operands - 1) * pending;
+      for (const HloInstruction* operand : node->operands()) {
+        worklist.emplace_back(operand, pending);
+      }
+      continue;
+    }
+    if (node->opcode() == HloOpcode::kDynamicUpdateSlice &&
+        node->user_count() == 1) {
+      if (pending > max_unaries - total) {
+        return max_unaries + 1;
+      }
+      total += pending;
+      worklist.emplace_back(node->operand(0), pending);
+      worklist.emplace_back(node->operand(1), pending);
+      continue;
+    }
+    // Walk up to `max_unaries` (the same per-chain cap used by
+    // ProcessUpdatePiece), not just the remaining sibling budget, so an inner
+    // unary-over-concat chain is never undercounted as a single leaf.
+    size_t extra_unaries = 0;
+    const HloInstruction* cur = node;
+    while (cur->user_count() == 1 && pending + extra_unaries <= max_unaries) {
+      if (IsSingleUsePassThrough(cur)) {
+        cur = cur->operand(0);
+      } else if (IsDistributableUnary(cur)) {
+        ++extra_unaries;
+        cur = cur->operand(0);
+      } else {
+        break;
+      }
+    }
+    if (extra_unaries > 0 && pending + extra_unaries <= max_unaries &&
+        IsUnarySplittableConcatenate(cur)) {
+      const size_t new_pending = pending + extra_unaries;
+      const size_t num_operands = cur->operand_count();
+      const size_t base_without_node = total - pending;
+      if (num_operands > (max_unaries - base_without_node) / new_pending) {
+        return max_unaries + 1;
+      }
+      total = base_without_node + num_operands * new_pending;
+      for (const HloInstruction* operand : cur->operands()) {
+        worklist.emplace_back(operand, new_pending);
+      }
+      continue;
+    }
+  }
+  return total;
+}
+
+// Estimates the per-active-shard element count of `piece_shape` placed at
+// `piece_dus_starts` in a tensor of `target_shape` with `sharding`.
+int64_t PieceActiveShardElements(const Shape& piece_shape,
+                                 absl::Span<const int64_t> piece_dus_starts,
+                                 const Shape& target_shape,
+                                 const HloSharding& sharding) {
+  const Shape target_shard_shape = MakePartitionedShape(target_shape, sharding);
+  int64_t elements = 1;
+  for (int64_t d = 0; d < piece_shape.dimensions().size(); ++d) {
+    const int64_t size = piece_shape.dimensions(d);
+    const int64_t num_shards = ShardCountAtDim(sharding, d);
+    if (num_shards <= 1) {
+      elements *= size;
+      continue;
+    }
+    const int64_t shard_size = target_shard_shape.dimensions(d);
+    const int64_t start = piece_dus_starts[d];
+    if (size < target_shape.dimensions(d) &&
+        SingleCoveringShardIndex(start, start + size, shard_size).has_value()) {
+      elements *= size;
+    } else {
+      elements *= CeilOfRatio(size, num_shards);
+    }
+  }
+  return elements;
+}
+
+// Returns true if evaluating `pending_unaries` on `local_value_shape` would
+// operate on more than `kMaxUnaryElementCountFactor` times the element count of
+// the update piece's active shard.
+bool ExceedsPendingUnaryElementLimit(
+    const Shape& local_value_shape, const Shape& piece_shape,
+    absl::Span<const int64_t> piece_dus_starts, const Shape& target_shape,
+    const HloSharding& sharding,
+    absl::Span<const HloInstruction* const> pending_unaries) {
+  if (pending_unaries.empty()) {
+    return false;
+  }
+  return ShapeUtil::ElementsIn(local_value_shape) >
+         kMaxUnaryElementCountFactor *
+             PieceActiveShardElements(piece_shape, piece_dus_starts,
+                                      target_shape, sharding);
+}
+
+}  // namespace
+
 absl::StatusOr<HloInstruction*> SpmdPartitioningVisitor::ProcessUpdatePiece(
     HloInstruction* hlo, const HloInstruction* input_tensor,
     const HloInstruction* piece_update_tensor,
     std::vector<int64_t> piece_dus_starts, HloInstruction* current_input,
-    const Shape* region_shape) {
+    const Shape* region_shape,
+    absl::Span<const HloInstruction* const> pending_unaries) {
   auto add_hlo = [&](std::unique_ptr<HloInstruction> to_add) {
     return b_.AddInstruction(std::move(to_add));
   };
   const Shape& target_shape =
       region_shape != nullptr ? *region_shape : hlo->shape();
 
-  if (piece_update_tensor->opcode() == HloOpcode::kCopy &&
-      piece_update_tensor->user_count() == 1) {
-    return ProcessUpdatePiece(hlo, input_tensor,
-                              piece_update_tensor->operand(0), piece_dus_starts,
-                              current_input, region_shape);
+  if (ShapeUtil::IsZeroElementArray(piece_update_tensor->shape())) {
+    return current_input;
   }
 
-  if (piece_update_tensor->opcode() == HloOpcode::kConcatenate &&
-      piece_update_tensor->user_count() == 1) {
+  while (IsSingleUsePassThrough(piece_update_tensor)) {
+    piece_update_tensor = piece_update_tensor->operand(0);
+  }
+
+  if (pending_unaries.empty()
+          ? (piece_update_tensor->opcode() == HloOpcode::kConcatenate &&
+             piece_update_tensor->user_count() == 1 &&
+             piece_update_tensor->operand_count() >= 2)
+          : IsUnarySplittableConcatenate(piece_update_tensor)) {
     int64_t concat_dim = piece_update_tensor->concatenate_dimension();
 
     for (const HloInstruction* operand : piece_update_tensor->operands()) {
-      if (region_shape == nullptr && operand->opcode() == HloOpcode::kSlice &&
+      if (pending_unaries.empty() && region_shape == nullptr &&
+          operand->opcode() == HloOpcode::kSlice &&
           operand->operand(0) == input_tensor) {
         bool is_self_update = true;
         for (int64_t i = 0; i < hlo->shape().dimensions().size(); ++i) {
@@ -5569,7 +5759,7 @@ absl::StatusOr<HloInstruction*> SpmdPartitioningVisitor::ProcessUpdatePiece(
       ABSL_ASSIGN_OR_RETURN(
           current_input,
           ProcessUpdatePiece(hlo, input_tensor, operand, piece_dus_starts,
-                             current_input, region_shape));
+                             current_input, region_shape, pending_unaries));
       piece_dus_starts[concat_dim] += operand->shape().dimensions(concat_dim);
     }
     return current_input;
@@ -5626,15 +5816,15 @@ absl::StatusOr<HloInstruction*> SpmdPartitioningVisitor::ProcessUpdatePiece(
     if (is_narrow && can_unpack) {
       if (overwrites_base) {
         return ProcessUpdatePiece(hlo, input_tensor, update, piece_dus_starts,
-                                  current_input, region_shape);
+                                  current_input, region_shape, pending_unaries);
       }
       ABSL_ASSIGN_OR_RETURN(
           current_input,
           ProcessUpdatePiece(hlo, input_tensor, base, piece_dus_starts,
-                             current_input, region_shape));
+                             current_input, region_shape, pending_unaries));
       if (!has_dynamic_start) {
         return ProcessUpdatePiece(hlo, input_tensor, update, update_starts,
-                                  current_input, region_shape);
+                                  current_input, region_shape, pending_unaries);
       }
       const PrimitiveType raw_index_type =
           piece_update_tensor->operand(2)->shape().element_type();
@@ -5677,29 +5867,99 @@ absl::StatusOr<HloInstruction*> SpmdPartitioningVisitor::ProcessUpdatePiece(
       HloInstruction* sub_region = add_hlo(HloInstruction::CreateDynamicSlice(
           shard_sub_region_shape, current_input, sub_region_starts,
           shard_sub_region_shape.dimensions()));
-      ABSL_ASSIGN_OR_RETURN(sub_region, ProcessUpdatePiece(hlo, input_tensor, update,
-                                                      update_starts, sub_region,
-                                                      &sub_region_shape));
+      ABSL_ASSIGN_OR_RETURN(
+          sub_region,
+          ProcessUpdatePiece(hlo, input_tensor, update, update_starts,
+                             sub_region, &sub_region_shape, pending_unaries));
       return add_hlo(HloInstruction::CreateDynamicUpdateSlice(
           current_input->shape(), current_input, sub_region,
           sub_region_starts));
     }
   }
 
-  PaddingConfig padding_config;
-  for (int64_t input_tensor_dim = 0;
-       input_tensor_dim < target_shape.dimensions().size();
-       ++input_tensor_dim) {
-    auto padding_dim = padding_config.add_dimensions();
-    padding_dim->set_interior_padding(0);
+  auto zeroElemOp = add_hlo(HloInstruction::CreateConstant(
+      LiteralUtil::Zero(hlo->shape().element_type())));
 
-    int64_t start_index = piece_dus_starts[input_tensor_dim];
-    int64_t end_index =
-        start_index + piece_update_tensor->shape().dimensions(input_tensor_dim);
-    int64_t padding_high =
-        target_shape.dimensions(input_tensor_dim) - end_index;
-    padding_dim->set_edge_padding_low(start_index);
-    padding_dim->set_edge_padding_high(padding_high);
+  // Extracting the operand from the input relies on absolute positions.
+  HloInstruction* newOperand = nullptr;
+  if (region_shape == nullptr) {
+    ABSL_ASSIGN_OR_RETURN(newOperand, ProcessUpdatePieceExtractOperand(
+                                     hlo, input_tensor, piece_update_tensor,
+                                     piece_dus_starts, current_input,
+                                     zeroElemOp, pending_unaries));
+  }
+  if (!newOperand) {
+    ABSL_ASSIGN_OR_RETURN(newOperand,
+                     TryLocalizeNarrowBoundaryUpdate(
+                         hlo, piece_update_tensor, piece_dus_starts,
+                         target_shape, zeroElemOp, pending_unaries));
+  }
+
+  if (!newOperand) {
+    // Distribute a single-use chain of elementwise unary ops (and copies) over
+    // a single-use concatenate when leaving it intact would require a reshard
+    // or a concatenate along a partitioned dimension.
+    std::vector<const HloInstruction*> unaries(pending_unaries.begin(),
+                                               pending_unaries.end());
+    const HloInstruction* cur = piece_update_tensor;
+    bool has_sharding_mismatch = false;
+    while (cur->user_count() == 1 && unaries.size() <= kMaxDistributedUnaries) {
+      has_sharding_mismatch |=
+          !cur->has_sharding() || cur->sharding() != hlo->sharding();
+      if (IsSingleUsePassThrough(cur)) {
+        cur = cur->operand(0);
+      } else if (IsDistributableUnary(cur)) {
+        unaries.push_back(cur);
+        cur = cur->operand(0);
+      } else {
+        break;
+      }
+    }
+    if (unaries.size() > pending_unaries.size() &&
+        unaries.size() <= kMaxDistributedUnaries &&
+        IsUnarySplittableConcatenate(cur) &&
+        CountDistributedUnaryOps(cur, unaries.size(), kMaxDistributedUnaries) <=
+            kMaxDistributedUnaries) {
+      has_sharding_mismatch |=
+          !cur->has_sharding() || cur->sharding() != hlo->sharding();
+      if (ShardCountAtDim(hlo->sharding(), cur->concatenate_dimension()) > 1 ||
+          has_sharding_mismatch) {
+        return ProcessUpdatePiece(hlo, input_tensor, cur,
+                                  std::move(piece_dus_starts), current_input,
+                                  region_shape, unaries);
+      }
+    }
+  }
+
+  if (!newOperand) {
+    PaddingConfig padding_config;
+    for (int64_t input_tensor_dim = 0;
+         input_tensor_dim < target_shape.dimensions().size();
+         ++input_tensor_dim) {
+      auto padding_dim = padding_config.add_dimensions();
+      padding_dim->set_interior_padding(0);
+
+      int64_t start_index = piece_dus_starts[input_tensor_dim];
+      int64_t end_index = start_index + piece_update_tensor->shape().dimensions(
+                                            input_tensor_dim);
+      int64_t padding_high =
+          target_shape.dimensions(input_tensor_dim) - end_index;
+      padding_dim->set_edge_padding_low(start_index);
+      padding_dim->set_edge_padding_high(padding_high);
+    }
+
+    PartitionedHlo update_phlo = GetPartitionedHlo(piece_update_tensor);
+    if (!pending_unaries.empty()) {
+      update_phlo = update_phlo.CloneWithNewHlo(
+          ApplyPendingUnaries(update_phlo.hlo(), pending_unaries, &b_));
+    }
+    newOperand = PadHelper(*this, update_phlo, zeroElemOp, padding_config,
+                           target_shape, hlo->sharding());
+    if (!newOperand) {
+      newOperand = add_hlo(HloInstruction::CreatePad(
+          target_shape, update_phlo.hlo(), zeroElemOp, padding_config));
+      newOperand->set_sharding(hlo->sharding());
+    }
   }
 
   // Build the predicate mask (true outside the update box, false inside)
@@ -5765,36 +6025,6 @@ absl::StatusOr<HloInstruction*> SpmdPartitioningVisitor::ProcessUpdatePiece(
   if (maskOp == nullptr) {
     maskOp = add_hlo(HloInstruction::CreateBroadcast(
         shard_pred_shape, CreateZero(Shape(PRED, {}), &b_), {}));
-  }
-
-  auto zeroElemOp = add_hlo(HloInstruction::CreateConstant(
-      LiteralUtil::Zero(hlo->shape().element_type())));
-
-  // Extracting the operand from the input relies on absolute positions.
-  HloInstruction* newOperand = nullptr;
-  if (region_shape == nullptr) {
-    ABSL_ASSIGN_OR_RETURN(newOperand,
-                     ProcessUpdatePieceExtractOperand(
-                         hlo, input_tensor, piece_update_tensor,
-                         piece_dus_starts, current_input, zeroElemOp));
-  }
-  if (!newOperand) {
-    ABSL_ASSIGN_OR_RETURN(newOperand, TryLocalizeNarrowBoundaryUpdate(
-                                     hlo, piece_update_tensor, piece_dus_starts,
-                                     target_shape, zeroElemOp));
-  }
-
-  if (!newOperand) {
-    newOperand =
-        PadHelper(*this, GetPartitionedHlo(piece_update_tensor), zeroElemOp,
-                  padding_config, target_shape, hlo->sharding());
-  }
-
-  if (!newOperand) {
-    newOperand = add_hlo(HloInstruction::CreatePad(
-        target_shape, GetPartitionedHlo(piece_update_tensor).hlo(), zeroElemOp,
-        padding_config));
-    newOperand->set_sharding(hlo->sharding());
   }
 
   auto result = add_hlo(
@@ -5953,12 +6183,6 @@ bool SpmdPartitioningVisitor::IsSliceExpansionCommunicationFree(
 
 namespace {
 
-bool IsExpandableElementwise(const HloInstruction* node) {
-  return HloInstruction::IsOpElementwise(node->opcode()) &&
-         node->IsElementwise() && node->operand_count() > 0 &&
-         node->opcode() != HloOpcode::kCopy && !node->HasSideEffect();
-}
-
 // The ops reachable from `node` through elementwise ops and copies; what
 // they read from (slices, broadcasts, constants) is left out as leaves.
 void CollectElementwiseChain(
@@ -6004,7 +6228,8 @@ SpmdPartitioningVisitor::ExpandElementwiseUpdate(
                update->operand(0)->shape().dimensions().empty()) {
       // A scalar broadcast, of whatever element type the chain uses here.
       expanded = b_.AddInstruction(HloInstruction::CreateBroadcast(
-          leaf_shard_shape, GetPartitionedHlo(update->operand(0)).hlo(), {}));
+          leaf_shard_shape,
+          GetPartitionedHlo(update->operand(0)).Replicate().hlo(), {}));
       expanded->set_sharding(hlo->sharding());
     } else if (update->shape().element_type() != hlo->shape().element_type()) {
       // The single-piece paths below build at the target's element type.
@@ -6093,6 +6318,198 @@ absl::StatusOr<PartitionedHlo> SliceUpdatePieceSource(
         .Reshard(result_sharding);
   }
   return *final_operand;
+}
+
+// Slices `replacement` when `needs_slice` is true and applies
+// `pending_unaries`, returning nullopt if evaluating `pending_unaries` would
+// exceed the active-shard element-count limit.
+absl::StatusOr<std::optional<PartitionedHlo>> SliceSourceAndApplyPendingUnaries(
+    const HloInstruction* hlo, const HloInstruction* piece_update_tensor,
+    absl::Span<const int64_t> piece_dus_starts, const SliceDesc& slice_desc,
+    PartitionedHlo replacement, bool needs_slice,
+    absl::Span<const int64_t> new_slice_starts,
+    absl::Span<const int64_t> new_slice_limits,
+    absl::Span<const int64_t> new_slice_strides,
+    absl::Span<const HloInstruction* const> pending_unaries,
+    SpmdBuilder* builder) {
+  if (!pending_unaries.empty()) {
+    Shape unary_shape = replacement.hlo()->shape();
+    if (needs_slice) {
+      ABSL_ASSIGN_OR_RETURN(Shape sliced_base,
+                       ShapeInference::InferSliceShape(
+                           slice_desc.source->shape(), new_slice_starts,
+                           new_slice_limits, new_slice_strides));
+      unary_shape = MakePartitionedShape(sliced_base, slice_desc.sharding);
+    }
+    if (ExceedsPendingUnaryElementLimit(
+            unary_shape, piece_update_tensor->shape(), piece_dus_starts,
+            hlo->shape(), hlo->sharding(), pending_unaries)) {
+      return std::nullopt;
+    }
+  }
+  if (needs_slice) {
+    ABSL_ASSIGN_OR_RETURN(replacement,
+                     SliceUpdatePieceSource(slice_desc.source->shape(),
+                                            slice_desc.source->sharding(),
+                                            slice_desc.sharding, replacement,
+                                            new_slice_starts, new_slice_limits,
+                                            new_slice_strides, builder));
+  }
+  if (!pending_unaries.empty()) {
+    replacement = replacement.CloneWithNewHlo(
+        ApplyPendingUnaries(replacement.hlo(), pending_unaries, builder));
+  }
+  return replacement;
+}
+
+// Builds a slice update locally without communication when `replacement` and
+// `hlo` share the same sharding and every partitioned dimension is aligned or
+// stays within one matching shard, applying `pending_unaries` before padding.
+// Returns nullptr if communication is needed or if `pending_unaries` would
+// exceed the active-shard element-count limit.
+absl::StatusOr<HloInstruction*> TryExtractCommunicationFreeSliceOperand(
+    const HloInstruction* hlo, const HloInstruction* piece_update_tensor,
+    absl::Span<const int64_t> piece_dus_starts, const SliceDesc& slice_desc,
+    absl::Span<const int64_t> reverse_dims, const PartitionedHlo& replacement,
+    absl::Span<const int64_t> new_slice_starts,
+    absl::Span<const int64_t> new_slice_limits,
+    absl::Span<const int64_t> new_slice_strides,
+    const PaddingConfig& padding_config, bool needs_pad,
+    HloInstruction* zero_elem_op,
+    absl::Span<const HloInstruction* const> pending_unaries,
+    SpmdBuilder* builder) {
+  if (replacement.sharding() != hlo->sharding()) {
+    return nullptr;
+  }
+  const int64_t rank = hlo->shape().dimensions().size();
+  std::vector<int64_t> local_slice_starts(new_slice_starts.begin(),
+                                          new_slice_starts.end());
+  std::vector<int64_t> local_slice_limits(new_slice_limits.begin(),
+                                          new_slice_limits.end());
+  PaddingConfig local_padding_config = padding_config;
+
+  for (int64_t i = 0; i < rank; ++i) {
+    if (ShardCountAtDim(hlo->sharding(), i) > 1) {
+      // Use the current piece start offset rather than the outer DUS index so
+      // concatenate sub-pieces and full-size dims reflect actual placement.
+      const int64_t dus_start = piece_dus_starts[i];
+      int64_t slice_start = slice_desc.starts[i];
+      if (absl::c_linear_search(reverse_dims, i)) {
+        slice_start =
+            slice_desc.source->shape().dimensions(i) - slice_desc.limits[i];
+      }
+      const int64_t slice_size = piece_update_tensor->shape().dimensions(i);
+      const bool perfectly_aligned =
+          (slice_start == dus_start) && (slice_desc.source->shape().dimensions(
+                                             i) == hlo->shape().dimensions(i));
+      const int64_t operand_shard_size =
+          MakePartitionedShape(slice_desc.source->shape(), hlo->sharding())
+              .dimensions(i);
+      const int64_t input_shard_size =
+          MakePartitionedShape(hlo->shape(), hlo->sharding()).dimensions(i);
+
+      bool single_matching_shard = false;
+      int64_t local_slice_start = 0;
+      int64_t local_slice_limit = operand_shard_size;
+      int64_t local_pad_low = 0;
+      int64_t local_pad_high = 0;
+      if (!perfectly_aligned || !pending_unaries.empty()) {
+        std::optional<int64_t> source_shard = SingleCoveringShardIndex(
+            slice_start, slice_start + slice_size, operand_shard_size);
+        std::optional<int64_t> input_shard = SingleCoveringShardIndex(
+            dus_start, dus_start + slice_size, input_shard_size);
+        if (source_shard.has_value() && source_shard == input_shard) {
+          single_matching_shard = true;
+          local_slice_start = slice_start % operand_shard_size;
+          local_slice_limit = local_slice_start + slice_size;
+          local_pad_low = dus_start % input_shard_size;
+          local_pad_high = input_shard_size - (local_pad_low + slice_size);
+        }
+      }
+
+      if (single_matching_shard) {
+        local_slice_starts[i] = local_slice_start;
+        local_slice_limits[i] = local_slice_limit;
+        auto* dims = local_padding_config.mutable_dimensions(i);
+        dims->set_edge_padding_low(local_pad_low);
+        dims->set_edge_padding_high(local_pad_high);
+        dims->set_interior_padding(0);
+      } else if (perfectly_aligned) {
+        local_slice_starts[i] = 0;
+        local_slice_limits[i] = operand_shard_size;
+        auto* dims = local_padding_config.mutable_dimensions(i);
+        dims->set_edge_padding_low(0);
+        dims->set_edge_padding_high(0);
+        dims->set_interior_padding(0);
+      } else {
+        return nullptr;
+      }
+    } else if (!pending_unaries.empty()) {
+      const int64_t dus_start = piece_dus_starts[i];
+      int64_t slice_start = slice_desc.starts[i];
+      if (absl::c_linear_search(reverse_dims, i)) {
+        slice_start =
+            slice_desc.source->shape().dimensions(i) - slice_desc.limits[i];
+      }
+      const int64_t slice_size = piece_update_tensor->shape().dimensions(i);
+      local_slice_starts[i] = slice_start;
+      local_slice_limits[i] = slice_start + slice_size;
+      auto* dims = local_padding_config.mutable_dimensions(i);
+      dims->set_edge_padding_low(dus_start);
+      dims->set_edge_padding_high(hlo->shape().dimensions(i) -
+                                  (dus_start + slice_size));
+      dims->set_interior_padding(0);
+    }
+  }
+
+  if (!pending_unaries.empty()) {
+    Shape local_unary_shape = replacement.hlo()->shape();
+    for (int64_t i = 0; i < rank; ++i) {
+      local_unary_shape.set_dimensions(
+          i, local_slice_limits[i] - local_slice_starts[i]);
+    }
+    if (ExceedsPendingUnaryElementLimit(
+            local_unary_shape, piece_update_tensor->shape(), piece_dus_starts,
+            hlo->shape(), hlo->sharding(), pending_unaries)) {
+      return nullptr;
+    }
+  }
+
+  HloInstruction* new_operand = replacement.hlo();
+  bool local_needs_slice = false;
+  for (int64_t i = 0; i < rank; ++i) {
+    if (local_slice_starts[i] > 0 ||
+        local_slice_limits[i] < new_operand->shape().dimensions(i)) {
+      local_needs_slice = true;
+      break;
+    }
+  }
+  if (local_needs_slice) {
+    ABSL_ASSIGN_OR_RETURN(Shape local_shape,
+                     ShapeInference::InferSliceShape(
+                         new_operand->shape(), local_slice_starts,
+                         local_slice_limits, new_slice_strides));
+    new_operand = builder->AddInstruction(HloInstruction::CreateSlice(
+        local_shape, new_operand, local_slice_starts, local_slice_limits,
+        new_slice_strides));
+  }
+
+  new_operand = ApplyPendingUnaries(new_operand, pending_unaries, builder);
+
+  bool local_needs_pad = false;
+  for (int64_t i = 0; i < rank; ++i) {
+    if (local_padding_config.dimensions(i).edge_padding_low() > 0 ||
+        local_padding_config.dimensions(i).edge_padding_high() > 0) {
+      local_needs_pad = true;
+      break;
+    }
+  }
+  if (local_needs_pad || needs_pad) {
+    new_operand = builder->AddInstruction(HloInstruction::CreatePad(
+        MakePartitionedShape(hlo->shape(), hlo->sharding()), new_operand,
+        zero_elem_op, local_padding_config));
+  }
+  return new_operand;
 }
 
 // If reshaping `from` into `to` only moves size-1 dimensions, returns the
@@ -7072,7 +7489,8 @@ absl::StatusOr<HloInstruction*>
 SpmdPartitioningVisitor::TryLocalizeNarrowBoundaryUpdate(
     const HloInstruction* hlo, const HloInstruction* piece_update_tensor,
     const std::vector<int64_t>& piece_dus_starts, const Shape& target_shape,
-    HloInstruction* zero_elem_op) {
+    HloInstruction* zero_elem_op,
+    absl::Span<const HloInstruction* const> pending_unaries) {
   const HloSharding& sharding = hlo->sharding();
   // Preprocess strips manual subgroups only from direct operands, while
   // NarrowBoundaryLocalizer traverses deeper operands.
@@ -7121,21 +7539,31 @@ SpmdPartitioningVisitor::TryLocalizeNarrowBoundaryUpdate(
   // surrounds the update in its sources, which saves the halo exchanges that
   // cut the update out of them and pad it into place.
   Shape placed_shape = update_shape;
+  Shape placed_local_shape = update_shape;
   PaddingConfig remaining_placement = placement;
   bool extends_partitioned = false;
   for (int64_t d = 0; d < rank; ++d) {
-    if (ShardCountAtDim(sharding, d) > 1 && update_shard[d] < 0 &&
-        (placement.dimensions(d).edge_padding_low() > 0 ||
-         placement.dimensions(d).edge_padding_high() > 0)) {
-      placed_shape.set_dimensions(d, target_shape.dimensions(d));
-      remaining_placement.mutable_dimensions(d)->set_edge_padding_low(0);
-      remaining_placement.mutable_dimensions(d)->set_edge_padding_high(0);
-      extends_partitioned = true;
+    const int64_t num_shards = ShardCountAtDim(sharding, d);
+    if (num_shards > 1 && update_shard[d] < 0) {
+      if (placement.dimensions(d).edge_padding_low() > 0 ||
+          placement.dimensions(d).edge_padding_high() > 0) {
+        placed_shape.set_dimensions(d, target_shape.dimensions(d));
+        placed_local_shape.set_dimensions(d, target_shard_shape.dimensions(d));
+        remaining_placement.mutable_dimensions(d)->set_edge_padding_low(0);
+        remaining_placement.mutable_dimensions(d)->set_edge_padding_high(0);
+        extends_partitioned = true;
+      } else {
+        placed_local_shape.set_dimensions(
+            d, CeilOfRatio(update_shape.dimensions(d), num_shards));
+      }
     }
   }
   std::optional<NarrowBoundaryLocalizer> localizer;
   HloInstruction* update = nullptr;
-  if (extends_partitioned) {
+  const bool exceeds_unary_element_limit = ExceedsPendingUnaryElementLimit(
+      placed_local_shape, update_shape, piece_dus_starts, target_shape,
+      sharding, pending_unaries);
+  if (extends_partitioned && !exceeds_unary_element_limit) {
     localizer.emplace(*this, sharding, target_shard_shape, narrow_dims,
                       update_shard);
     ABSL_ASSIGN_OR_RETURN(update, localizer->LocalizeWithSurroundings(
@@ -7153,6 +7581,7 @@ SpmdPartitioningVisitor::TryLocalizeNarrowBoundaryUpdate(
   if (update == nullptr) {
     return nullptr;
   }
+  update = ApplyPendingUnaries(update, pending_unaries, &b_);
   ABSL_ASSIGN_OR_RETURN(update, localizer->Pad(update, placed_shape,
                                           remaining_placement, zero_elem_op));
   if (update == nullptr ||
@@ -7167,7 +7596,8 @@ SpmdPartitioningVisitor::ProcessUpdatePieceExtractOperand(
     HloInstruction* hlo, const HloInstruction* input_tensor,
     const HloInstruction* piece_update_tensor,
     std::vector<int64_t> piece_dus_starts, HloInstruction* current_input,
-    HloInstruction* zeroElemOp) {
+    HloInstruction* zeroElemOp,
+    absl::Span<const HloInstruction* const> pending_unaries) {
   auto add_hlo = [&](std::unique_ptr<HloInstruction> to_add) {
     return b_.AddInstruction(std::move(to_add));
   };
@@ -7176,7 +7606,11 @@ SpmdPartitioningVisitor::ProcessUpdatePieceExtractOperand(
   // slices' operands at the shard shape instead of padding the narrow result,
   // when that lets at least one slice skip its communication.
   if (IsExpandableElementwise(piece_update_tensor) &&
-      piece_update_tensor->user_count() == 1) {
+      piece_update_tensor->user_count() == 1 &&
+      !ExceedsPendingUnaryElementLimit(
+          MakePartitionedShape(hlo->shape(), hlo->sharding()),
+          piece_update_tensor->shape(), piece_dus_starts, hlo->shape(),
+          hlo->sharding(), pending_unaries)) {
     // Every op of the chain must be used only within it, so that the narrow
     // chain and the partitioned slices feeding it die afterwards.
     absl::flat_hash_set<const HloInstruction*> chain;
@@ -7205,6 +7639,10 @@ SpmdPartitioningVisitor::ProcessUpdatePieceExtractOperand(
                                   piece_dus_starts, current_input, zeroElemOp,
                                   chain, memo, &any_comm_free));
       if (expanded != nullptr && any_comm_free) {
+        if (!pending_unaries.empty()) {
+          expanded = ApplyPendingUnaries(expanded, pending_unaries, &b_);
+          expanded->set_sharding(hlo->sharding());
+        }
         return expanded;
       }
     }
@@ -7275,7 +7713,7 @@ SpmdPartitioningVisitor::ProcessUpdatePieceExtractOperand(
         ABSL_ASSIGN_OR_RETURN(HloInstruction * localized,
                          TryLocalizeNarrowBoundaryUpdate(
                              hlo, piece_update_tensor, piece_dus_starts,
-                             hlo->shape(), zeroElemOp));
+                             hlo->shape(), zeroElemOp, pending_unaries));
         if (localized != nullptr) {
           return localized;
         }
@@ -7284,9 +7722,10 @@ SpmdPartitioningVisitor::ProcessUpdatePieceExtractOperand(
       // handler) or have a different sharding.
       Shape broadcast_shape =
           MakePartitionedShape(hlo->shape(), hlo->sharding());
-      newOperand = add_hlo(HloInstruction::CreateBroadcast(
-          broadcast_shape, GetPartitionedHlo(actual_update->operand(0)).hlo(),
-          {}));
+      HloInstruction* scalar_val = ApplyPendingUnaries(
+          GetPartitionedHlo(scalar).Replicate().hlo(), pending_unaries, &b_);
+      newOperand = add_hlo(
+          HloInstruction::CreateBroadcast(broadcast_shape, scalar_val, {}));
       newOperand->set_sharding(hlo->sharding());
     }
   } else {
@@ -7515,13 +7954,16 @@ SpmdPartitioningVisitor::ProcessUpdatePieceExtractOperand(
             needs_pad = false;
           }
 
-          if (needs_slice) {
-            ABSL_ASSIGN_OR_RETURN(replacement,
-                             SliceUpdatePieceSource(
-                                 sd->source->shape(), sd->source->sharding(),
-                                 sd->sharding, replacement, new_slice_starts,
-                                 new_slice_limits, new_slice_strides, &b_));
+          ABSL_ASSIGN_OR_RETURN(
+              std::optional<PartitionedHlo> sliced,
+              SliceSourceAndApplyPendingUnaries(
+                  hlo, piece_update_tensor, piece_dus_starts, *sd, replacement,
+                  needs_slice, new_slice_starts, new_slice_limits,
+                  new_slice_strides, pending_unaries, &b_));
+          if (!sliced.has_value()) {
+            return nullptr;
           }
+          replacement = *sliced;
 
           if (needs_pad) {
             Shape base_padded_shape = replacement.base_shape();
@@ -7556,141 +7998,35 @@ SpmdPartitioningVisitor::ProcessUpdatePieceExtractOperand(
           newOperand->set_sharding(hlo->sharding());
         } else {
           // Original path
-          bool is_communication_free =
-              replacement.sharding() == hlo->sharding();
-          std::vector<int64_t> local_starts_comms_free = new_slice_starts;
-          std::vector<int64_t> local_limits_comms_free = new_slice_limits;
-          PaddingConfig local_pc_comms_free = padding_config2;
-
-          for (int64_t i = 0; i < hlo->shape().dimensions().size(); ++i) {
-            if (!is_communication_free) {
-              break;
-            }
-            if (ShardCountAtDim(hlo->sharding(), i) > 1) {
-              // Use the current piece start offset rather than the outer DUS
-              // index so concatenate sub pieces and full size dims reflect
-              // their actual placement.
-              int64_t dus_start = piece_dus_starts[i];
-              int64_t slice_start = sd->starts[i];
-              if (absl::c_linear_search(reverse_dims, i)) {
-                slice_start = sd->source->shape().dimensions(i) - sd->limits[i];
-              }
-              int64_t slice_size = piece_update_tensor->shape().dimensions(i);
-
-              bool perfectly_aligned = (slice_start == dus_start) &&
-                                       (sd->source->shape().dimensions(i) ==
-                                        hlo->shape().dimensions(i));
-
-              int64_t operand_shard_size =
-                  MakePartitionedShape(sd->source->shape(), hlo->sharding())
-                      .dimensions(i);
-              int64_t input_shard_size =
-                  MakePartitionedShape(hlo->shape(), hlo->sharding())
-                      .dimensions(i);
-
-              bool single_matching_shard = false;
-              int64_t local_slice_start_val = 0;
-              int64_t local_slice_limit_val = operand_shard_size;
-              int64_t local_pad_low_val = 0;
-              int64_t local_pad_high_val = 0;
-
-              if (!perfectly_aligned && operand_shard_size > 0 &&
-                  input_shard_size > 0) {
-                int64_t S_other_start = slice_start / operand_shard_size;
-                int64_t S_other_end =
-                    (slice_start + slice_size - 1) / operand_shard_size;
-                int64_t S_input_start = dus_start / input_shard_size;
-                int64_t S_input_end =
-                    (dus_start + slice_size - 1) / input_shard_size;
-
-                if (S_other_start == S_other_end &&
-                    S_input_start == S_input_end &&
-                    S_other_start == S_input_start) {
-                  single_matching_shard = true;
-                  local_slice_start_val = slice_start % operand_shard_size;
-                  local_slice_limit_val = local_slice_start_val + slice_size;
-                  local_pad_low_val = dus_start % input_shard_size;
-                  local_pad_high_val =
-                      input_shard_size - (local_pad_low_val + slice_size);
-                }
-              }
-
-              if (perfectly_aligned) {
-                local_starts_comms_free[i] = 0;
-                local_limits_comms_free[i] = operand_shard_size;
-                auto* dims = local_pc_comms_free.mutable_dimensions(i);
-                dims->set_edge_padding_low(0);
-                dims->set_edge_padding_high(0);
-                dims->set_interior_padding(0);
-              } else if (single_matching_shard) {
-                local_starts_comms_free[i] = local_slice_start_val;
-                local_limits_comms_free[i] = local_slice_limit_val;
-                auto* dims = local_pc_comms_free.mutable_dimensions(i);
-                dims->set_edge_padding_low(local_pad_low_val);
-                dims->set_edge_padding_high(local_pad_high_val);
-                dims->set_interior_padding(0);
-              } else {
-                is_communication_free = false;
-              }
-            }
-          }
-
-          if (is_communication_free) {
-            newOperand = replacement.hlo();
-
-            bool local_needs_slice = false;
-            for (int64_t i = 0; i < hlo->shape().dimensions().size(); ++i) {
-              if (local_starts_comms_free[i] > 0 ||
-                  local_limits_comms_free[i] <
-                      newOperand->shape().dimensions(i)) {
-                local_needs_slice = true;
-                break;
-              }
-            }
-
-            if (local_needs_slice) {
-              ABSL_ASSIGN_OR_RETURN(Shape local_shape,
-                               ShapeInference::InferSliceShape(
-                                   newOperand->shape(), local_starts_comms_free,
-                                   local_limits_comms_free, new_slice_strides));
-              newOperand = add_hlo(HloInstruction::CreateSlice(
-                  local_shape, newOperand, local_starts_comms_free,
-                  local_limits_comms_free, new_slice_strides));
-            }
-
-            bool local_needs_pad = false;
-            for (int64_t i = 0; i < hlo->shape().dimensions().size(); ++i) {
-              if (local_pc_comms_free.dimensions(i).edge_padding_low() > 0 ||
-                  local_pc_comms_free.dimensions(i).edge_padding_high() > 0) {
-                local_needs_pad = true;
-                break;
-              }
-            }
-
-            if (local_needs_pad || needs_pad) {
-              newOperand = add_hlo(HloInstruction::CreatePad(
-                  MakePartitionedShape(hlo->shape(), hlo->sharding()),
-                  newOperand, zeroElemOp, local_pc_comms_free));
-            }
-          } else {
+          ABSL_ASSIGN_OR_RETURN(
+              newOperand,
+              TryExtractCommunicationFreeSliceOperand(
+                  hlo, piece_update_tensor, piece_dus_starts, *sd, reverse_dims,
+                  replacement, new_slice_starts, new_slice_limits,
+                  new_slice_strides, padding_config2, needs_pad, zeroElemOp,
+                  pending_unaries, &b_));
+          if (newOperand == nullptr) {
             // Building a narrow piece on the shards that it is written to
             // usually moves less data than slicing it out of its source for
             // every shard.
             ABSL_ASSIGN_OR_RETURN(HloInstruction * localized,
                              TryLocalizeNarrowBoundaryUpdate(
                                  hlo, piece_update_tensor, piece_dus_starts,
-                                 hlo->shape(), zeroElemOp));
+                                 hlo->shape(), zeroElemOp, pending_unaries));
             if (localized != nullptr) {
               return localized;
             }
 
-            if (needs_slice) {
-              ABSL_ASSIGN_OR_RETURN(replacement,
-                               SliceUpdatePieceSource(
-                                   sd->source->shape(), sd->source->sharding(),
-                                   sd->sharding, replacement, new_slice_starts,
-                                   new_slice_limits, new_slice_strides, &b_));
+            ABSL_ASSIGN_OR_RETURN(
+                std::optional<PartitionedHlo> sliced,
+                SliceSourceAndApplyPendingUnaries(
+                    hlo, piece_update_tensor, piece_dus_starts, *sd,
+                    replacement, needs_slice, new_slice_starts,
+                    new_slice_limits, new_slice_strides, pending_unaries, &b_));
+            if (!sliced.has_value()) {
+              return nullptr;
             }
+            replacement = *sliced;
 
             if (needs_pad) {
               newOperand =
