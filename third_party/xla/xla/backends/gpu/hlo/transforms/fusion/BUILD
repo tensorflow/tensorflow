@@ -158,6 +158,7 @@ cc_library(
         "//xla/core:mlir_context_pool",
         "//xla/hlo/pass:hlo_pass",
         "//xla/hlo/pass:hlo_pass_pipeline",
+        "//xla/hlo/transforms/collectives:collective_permute_combiner",
         "//xla/hlo/transforms/simplifiers:hlo_constant_folding",
         "//xla/hlo/transforms/simplifiers:hlo_dce",
         "//xla/service:cpu_gpu_shape_verifier",
@@ -168,6 +169,29 @@ cc_library(
         "//xla/tsl/platform:env",
         "@llvm-project//mlir:IR",
         "@tsl//tsl/platform:env",
+    ],
+)
+
+xla_cc_test(
+    name = "fusion_pipeline_test",
+    srcs = ["fusion_pipeline_test.cc"],
+    deps = [
+        ":fusion_pipeline",
+        "//xla:xla_proto_cc",
+        "//xla/backends/gpu/hlo/analysis:alias_info",
+        "//xla/hlo/analysis/indexing:symbolic_map",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/pass:hlo_pass_pipeline",
+        "//xla/hlo/testlib:hlo_hardware_independent_test_base",
+        "//xla/hlo/transforms/collectives:collective_permute_combiner",
+        "//xla/service:hlo_cost_analysis",
+        "//xla/service:hlo_module_config",
+        "//xla/stream_executor:device_description",
+        "//xla/stream_executor:gpu_device_info_for_tests",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest_main",
+        "@llvm-project//mlir:IR",
     ],
 )
 

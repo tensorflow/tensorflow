@@ -36,6 +36,7 @@ limitations under the License.
 #include "xla/core/mlir_context_pool.h"
 #include "xla/hlo/pass/hlo_pass_fix.h"
 #include "xla/hlo/pass/hlo_pass_pipeline.h"
+#include "xla/hlo/transforms/collectives/collective_permute_combiner.h"
 #include "xla/hlo/transforms/simplifiers/hlo_constant_folding.h"
 #include "xla/hlo/transforms/simplifiers/hlo_dce.h"
 #include "xla/service/cpu_gpu_shape_verifier.h"
@@ -110,6 +111,14 @@ HloPassPipeline FusionPipeline(
   // (here and below).
   fusion.AddPass<ConfigAwareCSE>(mlir_context);
   fusion.AddPass<HloDCE>();
+  if (debug_options.xla_enable_enzyme_comms_opt()) {
+    // Combine independent collective-permutes before multi-output and
+    // multi-phase fusion so merging unrelated computations into one fusion node
+    // cannot introduce false dependencies that prevent combining.
+    fusion.AddPass<CollectivePermuteCombiner>(
+        debug_options.xla_gpu_collective_permute_combine_threshold_bytes(),
+        debug_options.xla_gpu_collective_combine_threshold_count());
+  }
   fusion.AddPass<MultiOutputFusion>(gpu_device_info, alias_info,
                                     shape_size_bytes_function);
   fusion.AddPass<HoistFusionBoundaryBitcasts>(
