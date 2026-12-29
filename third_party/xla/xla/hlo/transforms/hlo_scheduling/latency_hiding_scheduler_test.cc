@@ -62,6 +62,7 @@ limitations under the License.
 #include "xla/tsl/platform/logging.h"
 #include "xla/tsl/platform/test_benchmark.h"
 #include "xla/util.h"
+#include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
 
 namespace xla {
@@ -3801,6 +3802,124 @@ TEST_F(LatencyHidingSchedulerTest,
   EXPECT_LT(
       PositionInVector(entry_sequence, FindInstruction(module.get(), "b_end")),
       PositionInVector(entry_sequence, FindInstruction(module.get(), "a_end")));
+}
+
+// `s_deep` ends a deep chain and needs the large `d_big`, while the shallow
+// `b_hi` releases `b_big`. Scheduling bottom-up over the memory limit,
+// depth-based memory pressure reduction picks `s_deep` first and keeps `b_hi`
+// live across `d_big`; picking `b_hi` first has the lower peak.
+constexpr absl::string_view kDeepAndShallowBranchesHlo = R"hlo(
+  HloModule deep_and_shallow_branches, is_scheduled=true
+  ENTRY main {
+    p0 = u8[] parameter(0)
+    p1 = u8[1]{0} parameter(1)
+    cp = u8[1]{0} collective-permute(p1), source_target_pairs={{0,1}}
+    d1 = u8[1]{0} negate(cp)
+    d2 = u8[1]{0} negate(d1)
+    d_scalar = u8[] reshape(d2)
+    d_big = u8[200]{0} broadcast(d_scalar), dimensions={}
+    s_deep = u8[1]{0} slice(d_big), slice={[0:1]}
+    b_big = u8[110]{0} broadcast(p0), dimensions={}
+    b_hi = u8[100]{0} slice(b_big), slice={[0:100]}
+    ROOT out = (u8[100]{0}, u8[1]{0}) tuple(b_hi, s_deep)
+  }
+)hlo";
+
+TEST_F(LatencyHidingSchedulerTest, RerunFallsBackWithoutDepthReduction) {
+  HloModuleConfig config = GetModuleConfigForTest();
+  config.mutable_debug_options().set_xla_enable_enzyme_comms_opt(true);
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> module,
+      ParseAndReturnVerifiedModule(kDeepAndShallowBranchesHlo, config));
+  SchedulerConfig cfg = GetDefaultSchedConfig();
+  cfg.memory_limit = 100;
+  cfg.rerun = 1;
+  cfg.depth_based_memory_pressure_reduction = true;
+  ASSERT_OK_AND_ASSIGN((auto [scheduler, scheduler_core]),
+                       SetupScheduler(module.get(), cfg));
+  ASSERT_OK(scheduler->Run(module.get()));
+  // The retry picks `b_hi` first bottom-up, so `s_deep` runs before `b_big`.
+  const std::vector<HloInstruction*>& entry_sequence =
+      module->schedule().sequence(module->entry_computation()).instructions();
+  EXPECT_LT(
+      PositionInVector(entry_sequence, FindInstruction(module.get(), "s_deep")),
+      PositionInVector(entry_sequence, FindInstruction(module.get(), "b_big")));
+  EXPECT_TRUE(scheduler_core->GetDepthBasedMemoryPressureReduction());
+}
+
+TEST_F(LatencyHidingSchedulerTest,
+       RerunSkipsNoDepthFallbackWithoutEnzymeCommsOpt) {
+  HloModuleConfig config = GetModuleConfigForTest();
+  config.mutable_debug_options().set_xla_enable_enzyme_comms_opt(false);
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> module,
+      ParseAndReturnVerifiedModule(kDeepAndShallowBranchesHlo, config));
+  SchedulerConfig cfg = GetDefaultSchedConfig();
+  cfg.memory_limit = 100;
+  cfg.rerun = 1;
+  cfg.depth_based_memory_pressure_reduction = true;
+  std::vector<std::vector<std::string>> input_schedules;
+  ASSERT_OK(RunScheduler(module.get(), cfg,
+                         std::make_unique<ApproximateLatencyEstimator>(),
+                         std::make_unique<InputScheduleRecordingAsyncTracker>(
+                             cfg, &input_schedules)));
+  EXPECT_EQ(input_schedules.size(), 3);
+  const std::vector<HloInstruction*>& entry_sequence =
+      module->schedule().sequence(module->entry_computation()).instructions();
+  EXPECT_LT(
+      PositionInVector(entry_sequence, FindInstruction(module.get(), "b_big")),
+      PositionInVector(entry_sequence,
+                       FindInstruction(module.get(), "s_deep")));
+}
+
+TEST_F(LatencyHidingSchedulerTest, RerunSkipsNoDepthFallbackWhenRerunFits) {
+  // Trial 0 peaks at 136 bytes (> 110), and the chained 0.9x rerun peaks at 88
+  // bytes (<= 110), so only 2 passes run and the no-depth fallback is skipped.
+  constexpr absl::string_view kFitsOnRerunHlo = R"hlo(
+    HloModule rerun_fits_on_retry, is_scheduled=true
+    ENTRY main {
+      p0 = bf16[8]{0} parameter(0)
+      c = bf16[] constant(0)
+      b = bf16[43]{0} broadcast(c), dimensions={}
+      s = bf16[1]{0} slice(b), slice={[0:1]}
+      cp = bf16[8]{0} collective-permute(p0), source_target_pairs={{0,1},{1,2},{2,3}}
+      ROOT tuple = (bf16[8]{0}, bf16[1]{0}) tuple(cp, s)
+    }
+  )hlo";
+  HloModuleConfig config = GetModuleConfigForTest();
+  config.mutable_debug_options().set_xla_enable_enzyme_comms_opt(true);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(kFitsOnRerunHlo, config));
+  SchedulerConfig cfg = GetDefaultSchedConfig();
+  cfg.memory_limit = 110;
+  cfg.rerun = 1;
+  cfg.depth_based_memory_pressure_reduction = true;
+  std::vector<std::vector<std::string>> input_schedules;
+  ASSERT_OK(RunScheduler(module.get(), cfg,
+                         std::make_unique<ApproximateLatencyEstimator>(),
+                         std::make_unique<InputScheduleRecordingAsyncTracker>(
+                             cfg, &input_schedules)));
+  EXPECT_EQ(input_schedules.size(), 2);
+}
+
+TEST_F(LatencyHidingSchedulerTest, RerunStopsNoDepthFallbackAtZeroMemoryLimit) {
+  HloModuleConfig config = GetModuleConfigForTest();
+  config.mutable_debug_options().set_xla_enable_enzyme_comms_opt(true);
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> module,
+      ParseAndReturnVerifiedModule(kDeepAndShallowBranchesHlo, config));
+  SchedulerConfig cfg = GetDefaultSchedConfig();
+  cfg.memory_limit = 0;
+  cfg.rerun = 1;
+  cfg.depth_based_memory_pressure_reduction = true;
+  std::vector<std::vector<std::string>> input_schedules;
+  ASSERT_OK(RunScheduler(module.get(), cfg,
+                         std::make_unique<ApproximateLatencyEstimator>(),
+                         std::make_unique<InputScheduleRecordingAsyncTracker>(
+                             cfg, &input_schedules)));
+  // Initial pass, chained and input depth-enabled reruns, plus one zero-limit
+  // fallback pass (stops instead of repeating `limit == 0`).
+  EXPECT_EQ(input_schedules.size(), 4);
 }
 
 TEST_F(LatencyHidingSchedulerTest, MultipleAsyncDoneOperationsDoNotCreateLoop) {

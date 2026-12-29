@@ -820,6 +820,12 @@ class DefaultSchedulerCore : public SchedulerCore {
     this->config_.memory_limit = new_limit;
   }
   int64_t GetRerunTimes() override { return config_.rerun; }
+  bool GetDepthBasedMemoryPressureReduction() const override {
+    return config_.depth_based_memory_pressure_reduction;
+  }
+  void SetDepthBasedMemoryPressureReduction(bool enabled) override {
+    config_.depth_based_memory_pressure_reduction = enabled;
+  }
   const SchedulerConfig& GetConfig() const { return config_; }
 
   // Returns the amount of resources an annotation group needs. The amount of
