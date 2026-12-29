@@ -3887,6 +3887,7 @@ tf_kernel_library(
         ":matmul_util",
         "@xla//xla/stream_executor/gpu:redzone_allocator",
         "@xla//xla/stream_executor/integrations:tf_allocator_adapter",
+        "//tensorflow/core/common_runtime/gpu:scoped_compute_stream_execution",
         "//tensorflow/core/profiler/lib:scoped_annotation",
         ":numeric_options_utils",
         "//tensorflow/core/protobuf:autotuning_proto_cc",
@@ -4475,6 +4476,7 @@ tf_kernel_library(
         "@xla//xla/stream_executor/cuda:cublas_plugin",
         "@xla//xla/stream_executor/cuda:cudnn_plugin",
         "@xla//xla/stream_executor/integrations:tf_allocator_adapter",
+        "//tensorflow/core/common_runtime/gpu:scoped_compute_stream_execution",
         "//tensorflow/core/platform:stream_executor",
     ]) + if_cuda_or_rocm([
         ":gpu_utils",

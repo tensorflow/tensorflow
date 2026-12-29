@@ -51,6 +51,7 @@ limitations under the License.
 #include "tensorflow/core/common_runtime/gpu/gpu_id_manager.h"
 #include "tensorflow/core/common_runtime/gpu/gpu_process_state.h"
 #include "tensorflow/core/common_runtime/gpu/gpu_util.h"
+#include "tensorflow/core/common_runtime/gpu/scoped_compute_stream_execution.h"
 #include "tensorflow/core/common_runtime/gpu_device_context.h"
 #include "tensorflow/core/common_runtime/local_device.h"
 #include "tensorflow/core/framework/allocator.h"
@@ -437,6 +438,7 @@ absl::Status BaseGPUDevice::Init(
     *emplace_result.first = stream_group;
   }
   stream_ = emplace_result.first;
+  RegisterComputeStream(stream_->compute);
 
   // Get an allocator that allocates pinned memory on host.
   AllocatorAttributes attr;

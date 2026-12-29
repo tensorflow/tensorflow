@@ -17,6 +17,7 @@ limitations under the License.
 
 // This include can't be in the conv_ops_fused_impl.h headers. See b/62899350.
 #if GOOGLE_CUDA
+#include "tensorflow/core/common_runtime/gpu/scoped_compute_stream_execution.h"
 #include "tensorflow/core/kernels/numeric_options_utils.h"
 #include "tensorflow/core/protobuf/autotuning.pb.h"
 #endif  // GOOGLE_CUDA
@@ -581,12 +582,14 @@ void operator()(
     std::vector<std::unique_ptr<const se::dnn::FusedConvRunner>> runners;
     auto dnn = stream->parent()->AsDnn();
     CHECK_NE(dnn, nullptr);
-    TF_CHECK_OK(dnn->GetFusedConvolveRunners(
-        se::dnn::ConvolutionKind::FORWARD, type, bias_type, type, conv_scale,
-        side_input_scale, /*leakyrelu_alpha=*/0.0, stream, conv_input_desc,
-        filter_desc, bias_desc, output_desc, conv_desc,
-        /*use_fallback=*/false, dnn_activation_mode,
-        GetNumericOptionsForCuDnn(), &runners));
+    TF_CHECK_OK(RunWithComputeStreamLock(stream, [&] {
+      return dnn->GetFusedConvolveRunners(
+          se::dnn::ConvolutionKind::FORWARD, type, bias_type, type, conv_scale,
+          side_input_scale, /*leakyrelu_alpha=*/0.0, stream, conv_input_desc,
+          filter_desc, bias_desc, output_desc, conv_desc,
+          /*use_fallback=*/false, dnn_activation_mode,
+          GetNumericOptionsForCuDnn(), &runners);
+    }));
 
     auto launch_func =
         [&](se::ScratchAllocator* allocator_used,
@@ -631,12 +634,14 @@ void operator()(
           fallback_runners;
       auto dnn = stream->parent()->AsDnn();
       CHECK_NE(dnn, nullptr);
-      TF_CHECK_OK(dnn->GetFusedConvolveRunners(
-          se::dnn::ConvolutionKind::FORWARD, type, bias_type, type, conv_scale,
-          side_input_scale, leakyrelu_alpha, stream, conv_input_desc,
-          filter_desc, bias_desc, output_desc, conv_desc,
-          /*use_fallback=*/true, dnn_activation_mode,
-          GetNumericOptionsForCuDnn(), &fallback_runners));
+      TF_CHECK_OK(RunWithComputeStreamLock(stream, [&] {
+        return dnn->GetFusedConvolveRunners(
+            se::dnn::ConvolutionKind::FORWARD, type, bias_type, type,
+            conv_scale, side_input_scale, leakyrelu_alpha, stream,
+            conv_input_desc, filter_desc, bias_desc, output_desc, conv_desc,
+            /*use_fallback=*/true, dnn_activation_mode,
+            GetNumericOptionsForCuDnn(), &fallback_runners);
+      }));
 
       auto fallback_results_or = internal::AutotuneConvImpl(
           ctx, fallback_runners, cudnn_use_autotune, launch_func,

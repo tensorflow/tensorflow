@@ -199,6 +199,7 @@ tf_cuda_library(
         ":gpu_bfc_allocator",
         ":gpu_id_impl",
         ":gpu_lib",
+        ":scoped_compute_stream_execution",
         "//tensorflow/compiler/tf2xla:common",
         "//tensorflow/core:core_cpu_lib",
         "//tensorflow/core:framework",
@@ -598,4 +599,33 @@ cc_library(
     hdrs = ["gpu_scheduling_metrics_storage.h"],
     visibility = ["//visibility:public"],
     deps = ["@xla//xla/tsl/framework:real_time_in_memory_metric"],
+)
+
+cc_library(
+    name = "scoped_compute_stream_execution",
+    srcs = ["scoped_compute_stream_execution.cc"],
+    hdrs = ["scoped_compute_stream_execution.h"],
+    visibility = ["//visibility:public"],
+    deps = [
+        "@com_google_absl//absl/functional:function_ref",
+        "@com_google_absl//absl/synchronization",
+        "@xla//xla/stream_executor:stream",
+        "@xla//xla/stream_executor:stream_executor_h",
+    ],
+)
+
+tf_cc_test(
+    name = "scoped_compute_stream_execution_test",
+    size = "small",
+    srcs = ["scoped_compute_stream_execution_test.cc"],
+    deps = [
+        ":scoped_compute_stream_execution",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_absl//absl/time",
+        "@com_google_googletest//:gtest_main",
+        "@xla//xla/stream_executor:mock_stream",
+        "@xla//xla/stream_executor:mock_stream_executor",
+        "@xla//xla/stream_executor:stream",
+        "@xla//xla/tsl/platform:env",
+    ],
 )
