@@ -21,6 +21,7 @@ from absl.testing import parameterized
 import numpy as np
 
 from tensorflow.python.eager import context
+from tensorflow.python.eager import def_function
 from tensorflow.python.framework import constant_op
 from tensorflow.python.framework import dtypes
 from tensorflow.python.framework import errors_impl
@@ -2260,6 +2261,26 @@ class PoolingTest(test.TestCase, parameterized.TestCase):
       self._testMaxPoolGradGradSamePadding2_1(data_format, use_gpu)
       self._testMaxPoolGradGradSamePadding2_2(data_format, use_gpu)
       self._testMaxPoolGradGradSamePadding3_1(data_format, use_gpu)
+
+  @parameterized.named_parameters(
+      ("V1", gen_nn_ops.max_pool_grad_grad),
+      ("V2", gen_nn_ops.max_pool_grad_grad_v2),
+  )
+  def testMaxPoolGradGradWithTemporaryGradient(self, grad_grad_op):
+    shape = [1, 2, 2, 1]
+    ksize = [1, 2, 2, 1]
+    strides = [1, 1, 1, 1]
+
+    @def_function.function(jit_compile=False)
+    def compute(x, grad):
+      pooled = gen_nn_ops.max_pool(x, ksize, strides, padding="SAME")
+      return grad_grad_op(x, pooled, grad + 1.0, ksize, strides, padding="SAME")
+
+    with ops.device("/CPU:0"):
+      x = constant_op.constant([2.0, 4.0, 1.0, 3.0], shape=shape)
+      grad = constant_op.constant([1.0, 2.0, 3.0, 4.0], shape=shape)
+      expected = np.array([3.0, 3.0, 5.0, 5.0]).reshape(shape)
+      self.assertAllEqual(expected, self.evaluate(compute(x, grad)))
 
   def _MaxPoolGradGrad(self, orig_input, orig_output, grad, window_rows,
                        window_cols, row_stride, col_stride, padding):

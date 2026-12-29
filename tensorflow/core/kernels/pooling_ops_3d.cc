@@ -771,9 +771,10 @@ class MaxPooling3dGradGradOp : public OpKernel {
         errors::InvalidArgument("Expected grad shape to be ", tensor_in.shape(),
                                 ", but got ", out_grad_backprop.shape()));
 
+    // The kernel reads the incoming gradient while writing the output.
     Tensor* output = nullptr;
-    OP_REQUIRES_OK(context, context->forward_input_or_allocate_output(
-                                {2}, 0, tensor_out.shape(), &output));
+    OP_REQUIRES_OK(context,
+                   context->allocate_output(0, tensor_out.shape(), &output));
 
     // Given access patterns in LaunchMaxPooling3dGradGradOp, these tensors must
     // have elements.

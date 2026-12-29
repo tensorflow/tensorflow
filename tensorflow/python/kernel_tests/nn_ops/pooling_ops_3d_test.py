@@ -772,6 +772,24 @@ class PoolingTest(test.TestCase):
             orig_in, orig_out, grad, ksize=[1, 1, 1, 1, 1],
             strides=[1, 1, 1, 1, 1], padding="VALID")
 
+  def testMaxPool3DGradGradWithTemporaryGradient(self):
+    shape = [1, 1, 2, 2, 1]
+    ksize = [1, 1, 2, 2, 1]
+    strides = [1, 1, 1, 1, 1]
+
+    @def_function.function(jit_compile=False)
+    def compute(x, grad):
+      pooled = gen_nn_ops.max_pool3d(x, ksize, strides, padding="SAME")
+      return gen_nn_ops.max_pool3d_grad_grad(
+          x, pooled, grad + 1.0, ksize, strides, padding="SAME"
+      )
+
+    with ops.device("/CPU:0"):
+      x = constant_op.constant([2.0, 4.0, 1.0, 3.0], shape=shape)
+      grad = constant_op.constant([1.0, 2.0, 3.0, 4.0], shape=shape)
+      expected = np.array([3.0, 3.0, 5.0, 5.0]).reshape(shape)
+      self.assertAllEqual(expected, self.evaluate(compute(x, grad)))
+
   def testPool3DInvalidInputShape(self):
     for pool_fn in [nn_ops.max_pool3d, nn_ops.avg_pool3d]:
       with self.session():
