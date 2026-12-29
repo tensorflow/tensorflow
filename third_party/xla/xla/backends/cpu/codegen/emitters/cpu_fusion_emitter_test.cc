@@ -66,6 +66,7 @@ limitations under the License.
 #include "xla/debug_options_flags.h"
 #include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/analysis/hlo_ordering.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/analysis/interval.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
@@ -98,7 +99,7 @@ using ::testing::UnorderedElementsAreArray;
 bool ScatterConstraintsSatisfied(const IndexingMap& map, int64_t thread_id,
                                  int64_t index_id, int64_t vector_id,
                                  int64_t vector_element_id) {
-  mlir::MLIRContext* ctx = map.GetMLIRContext();
+  SymbolicExprContext* ctx = map.GetSymbolicExprContext();
   return map.ConstraintsSatisfied(
       {CreateSymbolicConstant(thread_id, ctx)},
       {CreateSymbolicConstant(index_id, ctx),
@@ -111,7 +112,7 @@ llvm::SmallVector<int64_t, 4> EvaluateScatterMap(const IndexingMap& map,
                                                  int64_t index_id,
                                                  int64_t vector_id,
                                                  int64_t vector_element_id) {
-  mlir::MLIRContext* ctx = map.GetMLIRContext();
+  SymbolicExprContext* ctx = map.GetSymbolicExprContext();
   return map.Evaluate({CreateSymbolicConstant(thread_id, ctx)},
                       {CreateSymbolicConstant(index_id, ctx),
                        CreateSymbolicConstant(vector_id, ctx),

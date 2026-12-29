@@ -52,6 +52,7 @@ limitations under the License.
 #include "xla/codegen/xtile/block_level_parameters.h"
 #include "xla/codegen/xtile/codegen/fusion_emitter.h"
 #include "xla/codegen/xtile/tiling_from_block_parameters.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing/symbolic_map.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/analysis/tiling/tile.h"
@@ -343,8 +344,10 @@ absl::StatusOr<TiledHloComputation> GetTiledHloComputation(
     return tiled_computation;
   }
 
-  ABSL_ASSIGN_OR_RETURN(std::unique_ptr<TilingSpace> tiling_space,
-                   TilingSpace::Create(*fusion_adaptor, &context));
+  RegisterSymbolicExprStorage(&context);
+  ABSL_ASSIGN_OR_RETURN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*fusion_adaptor, GetSymbolicExprContext(&context)));
   using ValidTilings = std::vector<SmallVector<int64_t, 4>>;
   ValidTilings candidates;
 

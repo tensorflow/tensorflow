@@ -123,6 +123,7 @@ xla_cc_test(
         "//xla/codegen:mlir_kernel_source",
         "//xla/hlo/analysis:alias_info",
         "//xla/hlo/analysis:hlo_ordering",
+        "//xla/hlo/analysis/indexing:symbolic_map",
         "//xla/hlo/analysis/tiling:tile",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/testlib:hlo_hardware_independent_test_base",

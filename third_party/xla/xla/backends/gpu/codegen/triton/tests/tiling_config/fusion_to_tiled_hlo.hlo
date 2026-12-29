@@ -1,4 +1,5 @@
 // RUN: fusion_to_tiled_hlo --xla_experimental_tiling_options=new_config %s | FileCheck %s
+// RUN: fusion_to_tiled_hlo --tile_sizes=16,32 %s | FileCheck %s
 // RUN: fusion_to_tiled_hlo --xla_experimental_tiling_options= %s 2>&1 | FileCheck %s --check-prefix=CHECK-DISABLED
 // RUN: sed 's/"tiling":/"output_tiles":[{"sizes":["16","32"]}],"tiling":/' %s > %t.mixed.hlo && fusion_to_tiled_hlo --xla_experimental_tiling_options=new_config %t.mixed.hlo 2>&1 | FileCheck %s --check-prefix=CHECK-MIXED
 // RUN: sed 's/"tiling":{"anchors":\[{"instruction":"root","output":\["16","32"\]}\]}/"output_tiles":[{"sizes":["16","32"]}]/' %s > %t.legacy.hlo && fusion_to_tiled_hlo --xla_experimental_tiling_options= %t.legacy.hlo | FileCheck %s

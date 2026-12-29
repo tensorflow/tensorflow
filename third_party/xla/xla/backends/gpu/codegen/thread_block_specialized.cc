@@ -94,6 +94,7 @@ limitations under the License.
 #include "xla/codegen/xtile/block_level_parameters.h"
 #include "xla/codegen/xtile/tiling_from_block_parameters.h"
 #include "xla/future.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/analysis/interval.h"
 #include "xla/hlo/analysis/symbolic_map.h"
@@ -205,7 +206,7 @@ void EmitHorizontal(mlir::ImplicitLocOpBuilder& b, const NestedKernelSpec& spec,
     // `SimplifyArithPass` does not derive ranges from the enclosing `scf.if`,
     // so state the range of the child's block id explicitly. `xla.range` also
     // keeps the op from being folded to `rel_bid` if `block_offset` is 0.
-    mlir::MLIRContext* ctx = b.getContext();
+    SymbolicExprContext* ctx = GetSymbolicExprContext(b.getContext());
     IndexingMap child_bid_map(
         SymbolicMap::Get(ctx, /*num_dimensions=*/1, /*num_symbols=*/0,
                          {CreateDimExpr(0, ctx) - block_offset}),

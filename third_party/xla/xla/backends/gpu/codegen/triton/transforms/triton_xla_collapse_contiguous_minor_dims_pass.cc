@@ -82,7 +82,7 @@ OpFoldResult ComputeMergedOffset(PatternRewriter& rewriter, Location loc,
           symbolic_map.GetResult(result_idx) * src_shape_minor;
 
       ::xla::SymbolicMap new_symbolic_map = ::xla::SymbolicMap::Get(
-          rewriter.getContext(), symbolic_map.GetNumDims(),
+          symbolic_map.GetSymbolicExprContext(), symbolic_map.GetNumDims(),
           symbolic_map.GetNumSymbols(), {scaled_result});
       ::xla::IndexingMap new_indexing_map(
           new_symbolic_map, indexing_map.GetDimVars(),

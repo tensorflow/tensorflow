@@ -37,7 +37,7 @@ limitations under the License.
 #include "xla/codegen/xtile/block_level_parameters.h"
 #include "xla/codegen/xtile/tiling_from_block_parameters.h"
 #include "xla/debug_options_flags.h"
-#include "xla/hlo/analysis/symbolic_expr.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/tiling/tiled_hlo.h"
 #include "xla/hlo/analysis/tiling/tiling_space.h"
 #include "xla/hlo/ir/hlo_computation.h"
@@ -101,7 +101,8 @@ absl::StatusOr<TiledHloComputation> TileInstruction(
   }
 
   ABSL_ASSIGN_OR_RETURN(std::unique_ptr<TilingSpace> tiling_space,
-                   TilingSpace::Create(*fusion_adaptor, &mlir_context));
+                   TilingSpace::Create(*fusion_adaptor,
+                                       GetSymbolicExprContext(&mlir_context)));
   if (!symbolic && explicit_tile_sizes.has_value()) {
     const int64_t num_tiled_dims = tiling_space->num_parallel_dimensions() +
                                    tiling_space->num_sequential_dimensions();

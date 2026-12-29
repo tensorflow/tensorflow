@@ -28,7 +28,6 @@ limitations under the License.
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/IRMapping.h"
 #include "mlir/IR/ImplicitLocOpBuilder.h"
-#include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/IR/Value.h"
 #include "mlir/IR/ValueRange.h"
@@ -37,6 +36,7 @@ limitations under the License.
 #include "mlir/Support/LogicalResult.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "xla/codegen/emitters/ir/xla_ops.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 
@@ -59,7 +59,6 @@ struct PeelWorkgroupLoopPattern : public mlir::OpRewritePattern<xla::LoopOp> {
 
   mlir::LogicalResult matchAndRewrite(
       xla::LoopOp loop_op, mlir::PatternRewriter& rewriter) const override {
-    mlir::MLIRContext* ctx = loop_op.getContext();
     xla::IndexingMap indexing_map = loop_op.getIndexingMap();
     indexing_map.Simplify();
 
@@ -77,6 +76,7 @@ struct PeelWorkgroupLoopPattern : public mlir::OpRewritePattern<xla::LoopOp> {
       }
     }
 
+    SymbolicExprContext* ctx = indexing_map.GetSymbolicExprContext();
     std::vector<SymbolicExpr> dimension_upper_bounds =
         GetDimensionUpperBounds(indexing_map, ctx);
     std::vector<SymbolicExpr> symbol_upper_bounds =
@@ -160,7 +160,7 @@ struct PeelWorkgroupLoopPattern : public mlir::OpRewritePattern<xla::LoopOp> {
 
  private:
   static std::vector<SymbolicExpr> GetDimensionUpperBounds(
-      const xla::IndexingMap& indexing_map, mlir::MLIRContext* ctx) {
+      const xla::IndexingMap& indexing_map, SymbolicExprContext* ctx) {
     std::vector<SymbolicExpr> dimension_upper_bounds;
     for (auto [lower, upper] : indexing_map.GetDimensionBounds()) {
       dimension_upper_bounds.push_back(CreateSymbolicConstant(upper, ctx));
@@ -170,7 +170,7 @@ struct PeelWorkgroupLoopPattern : public mlir::OpRewritePattern<xla::LoopOp> {
   }
 
   static std::vector<SymbolicExpr> GetSymbolUpperBounds(
-      const xla::IndexingMap& indexing_map, mlir::MLIRContext* ctx) {
+      const xla::IndexingMap& indexing_map, SymbolicExprContext* ctx) {
     std::vector<SymbolicExpr> symbol_upper_bounds;
     for (auto [lower, upper] : indexing_map.GetSymbolBounds()) {
       symbol_upper_bounds.push_back(CreateSymbolicConstant(upper, ctx));

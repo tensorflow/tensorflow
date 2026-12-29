@@ -37,6 +37,7 @@ limitations under the License.
 #include "xla/codegen/mlir_kernel_source.h"
 #include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/analysis/hlo_ordering.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/tiling/tiling_space.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instructions.h"
@@ -143,7 +144,8 @@ TEST_F(TiledFusionEmitterTest, EvaluatesMultipleCandidates) {
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
-      TilingSpace::Create(*fusion_adaptor, mlir_context.get()));
+      TilingSpace::Create(*fusion_adaptor,
+                          GetSymbolicExprContext(mlir_context.get())));
   ASSERT_OK_AND_ASSIGN(auto candidates, tiling_space->GetCandidateTilings());
   EXPECT_GT(candidates.size(), 1);
 }

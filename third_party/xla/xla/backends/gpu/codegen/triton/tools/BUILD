@@ -69,7 +69,7 @@ xla_cc_binary(
         "//xla/backends/gpu/core:backend_configs_proto_cc",
         "//xla/codegen/xtile:block_level_parameters",
         "//xla/codegen/xtile:tiling_from_block_parameters",
-        "//xla/hlo/analysis:symbolic_map",
+        "//xla/hlo/analysis/indexing:symbolic_map",
         "//xla/hlo/analysis/tiling:tile",
         "//xla/hlo/analysis/tiling:tiled_hlo",
         "//xla/hlo/ir:hlo",

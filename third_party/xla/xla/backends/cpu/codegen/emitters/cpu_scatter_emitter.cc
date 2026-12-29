@@ -57,6 +57,7 @@ limitations under the License.
 #include "xla/codegen/emitters/kernel_api_builder.h"
 #include "xla/codegen/kernel_spec.h"
 #include "xla/codegen/mlir_kernel_source.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing_analysis.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/analysis/interval.h"
@@ -175,10 +176,14 @@ IndexingMap GetScatterIndexingMap(
   CHECK_GE(vector_size, 1);
   CHECK_NE(context, nullptr);
 
-  SymbolicExpr thread_expr = CreateDimExpr(0, context);
-  SymbolicExpr index_id = CreateSymbolExpr(/*symbol_id=*/0, context);
-  SymbolicExpr slice_linear_index = CreateSymbolExpr(/*symbol_id=*/1, context);
-  SymbolicExpr vector_element_id = CreateSymbolExpr(/*symbol_id=*/2, context);
+  SymbolicExprContext* symbolic_expr_context = GetSymbolicExprContext(context);
+  SymbolicExpr thread_expr = CreateDimExpr(0, symbolic_expr_context);
+  SymbolicExpr index_id =
+      CreateSymbolExpr(/*symbol_id=*/0, symbolic_expr_context);
+  SymbolicExpr slice_linear_index =
+      CreateSymbolExpr(/*symbol_id=*/1, symbolic_expr_context);
+  SymbolicExpr vector_element_id =
+      CreateSymbolExpr(/*symbol_id=*/2, symbolic_expr_context);
 
   int64_t num_updates = updates_operand_shape.front();
   int64_t num_updates_per_thread = CeilOfRatio(num_updates, num_threads);
@@ -200,8 +205,8 @@ IndexingMap GetScatterIndexingMap(
       {updates_id_expr, {0, num_updates - 1}},
       {slice_linear_index_expr, {0, num_slice_elements - 1}}};
 
-  SymbolicMap symbolic_map = SymbolicMap::Get(context, /*num_dimensions=*/1,
-                                              /*num_symbols=*/3, result);
+  SymbolicMap symbolic_map = SymbolicMap::Get(
+      symbolic_expr_context, /*num_dimensions=*/1, /*num_symbols=*/3, result);
   return IndexingMap(
       symbolic_map, {IndexingMap::Variable({0, num_threads - 1, "thread_id"})},
       {IndexingMap::Variable({0, num_updates_per_thread - 1, "index_id"}),

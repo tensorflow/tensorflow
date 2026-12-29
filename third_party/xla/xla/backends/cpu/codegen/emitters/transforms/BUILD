@@ -67,6 +67,7 @@ cc_library(
         "//xla/codegen/intrinsic/cpp:_cpp_gen_intrinsics",
         "//xla/hlo/analysis:indexing_analysis",
         "//xla/hlo/analysis:symbolic_map",
+        "//xla/hlo/analysis/indexing:symbolic_map",
         "@com_google_absl//absl/container:inlined_vector",
         "@com_google_absl//absl/functional:any_invocable",
         "@llvm-project//llvm:Support",
