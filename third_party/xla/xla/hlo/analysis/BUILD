@@ -585,13 +585,6 @@ cc_library(
 )
 
 cc_library(
-    name = "symbolic_map_converter",
-    hdrs = ["symbolic_map_converter.h"],
-    tags = if_google(["avoid_dep"]),
-    deps = ["//xla/hlo/analysis/indexing:symbolic_map_converter"],
-)
-
-cc_library(
     name = "shape_tracker",
     srcs = ["shape_tracker.cc"],
     hdrs = ["shape_tracker.h"],

@@ -245,32 +245,3 @@ xla_cc_test(
         "@llvm-project//mlir:IR",
     ],
 )
-
-cc_library(
-    name = "symbolic_map_converter",
-    srcs = ["symbolic_map_converter.cc"],
-    hdrs = ["symbolic_map_converter.h"],
-    deps = [
-        ":symbolic_map",
-        "//xla/hlo/analysis:interval",
-        "@com_google_absl//absl/base:core_headers",
-        "@llvm-project//llvm:Support",
-        "@llvm-project//mlir:IR",
-        "@llvm-project//mlir:Support",
-    ],
-)
-
-xla_cc_test(
-    name = "symbolic_map_converter_test",
-    srcs = ["symbolic_map_converter_test.cc"],
-    deps = [
-        ":symbolic_map",
-        ":symbolic_map_converter",
-        "//xla/hlo/analysis:interval",
-        "@com_google_absl//absl/strings",
-        "@com_google_googletest//:gtest_main",
-        "@llvm-project//llvm:Support",
-        "@llvm-project//mlir:IR",
-        "@llvm-project//mlir:Support",
-    ],
-)
