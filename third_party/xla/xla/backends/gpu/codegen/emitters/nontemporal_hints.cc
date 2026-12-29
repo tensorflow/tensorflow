@@ -35,11 +35,12 @@ limitations under the License.
 #include "mlir/IR/MLIRContext.h"
 #include "xla/codegen/emitters/ir/xla_ops.h"
 #include "xla/hlo/analysis/hlo_dataflow_analysis.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
+#include "xla/hlo/analysis/indexing/symbolic_map.h"
 #include "xla/hlo/analysis/indexing_analysis.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/analysis/interval.h"
-#include "xla/hlo/analysis/symbolic_expr.h"
-#include "xla/hlo/analysis/symbolic_map.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
@@ -207,12 +208,13 @@ int64_t DigitDivisor(SymbolicExpr expr) {
 bool LinearIndexReadsOnce(const IndexingMap& map,
                           absl::Span<const int64_t> dims,
                           absl::Span<const SymbolicExpr> results) {
-  mlir::MLIRContext* mlir_context = map.GetMLIRContext();
+  SymbolicExprContext* symbolic_expr_context = map.GetSymbolicExprContext();
   const SymbolicMap& symbolic_map = map.GetSymbolicMap();
   const int64_t num_dims = symbolic_map.GetNumDims();
   IndexingMap linear(
-      SymbolicMap::Get(mlir_context, num_dims, symbolic_map.GetNumSymbols(),
-                       {LinearizeShape(dims, results, mlir_context)}),
+      SymbolicMap::Get(symbolic_expr_context, num_dims,
+                       symbolic_map.GetNumSymbols(),
+                       {LinearizeShape(dims, results, symbolic_expr_context)}),
       map.GetDimVars(), map.GetRangeVars(), map.GetRTVars(),
       map.GetSymbolicConstraints());
   linear.Simplify();
@@ -559,6 +561,8 @@ std::vector<OperandReads> ComputeOperandReads(
 
   // SymbolicExpr needs its storage registered on this context.
   RegisterSymbolicExprStorage(mlir_context);
+  SymbolicExprContext* symbolic_expr_context =
+      GetSymbolicExprContext(mlir_context);
 
   const int64_t num_operands = fusion.operand_count();
   // Count roots, not outputs: a variadic reduce is one root.
@@ -569,7 +573,7 @@ std::vector<OperandReads> ComputeOperandReads(
   std::vector<OperandIndexingSet> combined(num_operands);
   for (int64_t root_id = 0; root_id < num_roots; ++root_id) {
     HloInstructionIndexing indexing =
-        ComputeOutputToInputIndexing(&fusion, root_id, mlir_context);
+        ComputeOutputToInputIndexing(&fusion, root_id, symbolic_expr_context);
     for (int64_t operand_id = 0;
          operand_id < static_cast<int64_t>(indexing.indexing_maps.size()) &&
          operand_id < num_operands;

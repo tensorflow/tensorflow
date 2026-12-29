@@ -285,7 +285,7 @@ void AddGroupIdConstraint(IndexingMap& map, int64_t root_index,
   // particular root.
   int group_index = groups.group_id_per_root[root_index];
   map.AddConstraint(CreateDimExpr(MlirKernelFusion::kIndexingMapBlockIdxDims[2],
-                                  map.GetMLIRContext()),
+                                  map.GetSymbolicExprContext()),
                     {group_index, group_index});
 }
 

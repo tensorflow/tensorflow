@@ -119,9 +119,9 @@ limitations under the License.
 #include "xla/codegen/mlir_kernel_source.h"
 #include "xla/frontend_attributes.h"
 #include "xla/future.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing_analysis.h"
 #include "xla/hlo/analysis/indexing_map.h"
-#include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
@@ -571,8 +571,10 @@ void AnnotatePiecewiseReads(mlir::ModuleOp module,
       fusion.fused_instructions(), HloPredicateIsOp<HloOpcode::kScatter>);
   std::vector<const HloInstruction*> operands(fusion.operands().begin(),
                                               fusion.operands().end());
+  SymbolicExprContext* symbolic_expr_context =
+      GetSymbolicExprContext(mlir_context);
   llvm::SmallVector<IndexingMap, 4> logical_to_linearized =
-      MapLogicalToLinearizedPhysicalShape(operands, mlir_context);
+      MapLogicalToLinearizedPhysicalShape(operands, symbolic_expr_context);
   GroupedByOpIndexingMap thread_id_to_operand;
   const int64_t num_roots =
       analysis != nullptr && !has_scatter ? analysis->fusion_root_count() : 0;
@@ -584,7 +586,7 @@ void AnnotatePiecewiseReads(mlir::ModuleOp module,
     }
     GetThreadIdToInputMemoryLayoutsMaps(
         analysis->fusion(), *hero_maps, analysis->fusion_hero(root), operands,
-        logical_to_linearized, mlir_context, thread_id_to_operand);
+        logical_to_linearized, symbolic_expr_context, thread_id_to_operand);
   }
   mlir::Builder builder(mlir_context);
   const int64_t num_args = entry.getNumArguments();
@@ -722,7 +724,8 @@ emitters::EpilogueSpecification MlirKernelEmitter::GetEpilogueForOutputIndexing(
     }
     auto* hero = root_to_hero[root];
     auto epilogue_indexing = ComputeEpilogueInputToOutputIndexing(
-        {*hero, &analysis.fusion()}, {*root, &analysis.fusion()}, mlir_context);
+        {*hero, &analysis.fusion()}, {*root, &analysis.fusion()},
+        GetSymbolicExprContext(mlir_context));
     result.root_indexing.push_back(
         ComposeIndexingMaps(*indexing, epilogue_indexing));
   }

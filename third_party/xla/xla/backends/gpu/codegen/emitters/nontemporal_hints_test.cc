@@ -38,9 +38,9 @@ limitations under the License.
 #include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/analysis/hlo_dataflow_analysis.h"
 #include "xla/hlo/analysis/hlo_ordering.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/analysis/indexing_map_serialization.h"
-#include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
@@ -615,19 +615,15 @@ ENTRY e {
 
 class ReadsEachElementAtMostOnceTest : public testing::Test {
  protected:
-  ReadsEachElementAtMostOnceTest() {
-    RegisterSymbolicExprStorage(&mlir_context_);
-  }
-
   bool ReadsOnce(absl::string_view map, const Shape& shape) {
     std::optional<IndexingMap> indexing_map =
-        ParseIndexingMap(map, &mlir_context_);
+        ParseIndexingMap(map, &symbolic_expr_context_);
     EXPECT_TRUE(indexing_map.has_value()) << map;
     return indexing_map.has_value() &&
            ReadsEachElementAtMostOnce(*indexing_map, shape);
   }
 
-  mlir::MLIRContext mlir_context_;
+  SymbolicExprContext symbolic_expr_context_;
 };
 
 TEST_F(ReadsEachElementAtMostOnceTest, OneToOne) {
@@ -750,19 +746,17 @@ TEST_F(ReadsEachElementAtMostOnceTest, ZeroDimensionalOutput) {
 // Maps from (th_x, th_y, th_z, bl_x, bl_y, bl_z) to the element index.
 class ReadsLinesInPiecesTest : public testing::Test {
  protected:
-  ReadsLinesInPiecesTest() { RegisterSymbolicExprStorage(&mlir_context_); }
-
   bool ReadsInPieces(absl::string_view map, int64_t element_bytes,
                      int64_t buffer_bytes) {
     std::optional<IndexingMap> indexing_map =
-        ParseIndexingMap(map, &mlir_context_);
+        ParseIndexingMap(map, &symbolic_expr_context_);
     EXPECT_TRUE(indexing_map.has_value()) << map;
     return indexing_map.has_value() &&
            ReadsLinesInPieces(*indexing_map, /*wavefront_size=*/64,
                               element_bytes, buffer_bytes);
   }
 
-  mlir::MLIRContext mlir_context_;
+  SymbolicExprContext symbolic_expr_context_;
 };
 
 TEST_F(ReadsLinesInPiecesTest, VectorLoadsOfWholeLines) {

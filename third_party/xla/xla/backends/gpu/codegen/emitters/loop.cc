@@ -36,6 +36,7 @@ limitations under the License.
 #include "xla/codegen/emitters/ir/xla_ops.h"
 #include "xla/codegen/emitters/kernel_arguments.h"
 #include "xla/codegen/emitters/loop_kernel_emitter.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing_analysis.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -76,8 +77,8 @@ LoopFusion::ComputeThreadIdToInputIndexing(int64_t root_index,
   }
   const HloInstruction* fusion_root =
       &analysis_.fusion_root(root_index).instruction();
-  auto output_to_input_indexing =
-      ComputeOutputToInputIndexing(fusion_root, /*output_id=*/0, mlir_context);
+  auto output_to_input_indexing = ComputeOutputToInputIndexing(
+      fusion_root, /*output_id=*/0, GetSymbolicExprContext(mlir_context));
   std::vector<IndexingMap> result;
   result.reserve(fusion_root->operand_count());
   for (int64_t operand_index = 0; operand_index < fusion_root->operand_count();
