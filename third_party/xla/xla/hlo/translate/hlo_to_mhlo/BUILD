@@ -219,6 +219,23 @@ cc_library(
     ],
 )
 
+xla_cc_test(
+    name = "hlo_module_importer_test",
+    srcs = ["hlo_module_importer_test.cc"],
+    deps = [
+        ":hlo_module_importer",
+        "//xla/hlo/ir:hlo",
+        "//xla/hlo/parser:hlo_parser",
+        "//xla/service/llvm_ir:llvm_util",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest_main",
+        "@llvm-project//mlir:FuncDialect",
+        "@llvm-project//mlir:IR",
+        "@llvm-project//mlir:Support",
+        "@stablehlo//:stablehlo_ops",
+    ],
+)
+
 cc_library(
     name = "hlo_to_mlir_hlo",
     srcs = ["hlo_to_mlir_hlo.cc"],

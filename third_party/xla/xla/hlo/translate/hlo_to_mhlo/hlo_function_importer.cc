@@ -400,6 +400,12 @@ absl::StatusOr<FuncOp> HloFunctionImporter::ImportAsFunc(
     const HloComputation& computation, bool is_main) {
   std::string computation_name =
       is_main ? "main" : SanitizeFunctionName(ToStringRef(computation.name()));
+  if (!is_main && computation_name == "main") {
+    // Reserve "@main" for the entry computation so a non-entry computation
+    // imported ahead of it cannot claim "@main" and displace the entry
+    // function in symbol_table_.
+    computation_name = "main_0";
+  }
 
   FuncOp* imported(nullptr);
   if (function_map_) {
@@ -1107,8 +1113,7 @@ absl::StatusOr<mlir::Operation*> HloFunctionImporter::ImportInstructionImpl(
         mlir::Attribute composite_attributes = mlir::parseAttribute(
             frontend_attributes_map.find("composite.attributes")->second,
             builder_->getContext());
-        mlir::StringRef decomposition =
-            ToStringRef(instruction->to_apply()->name());
+        mlir::StringRef decomposition = function.getName();
         int32_t version = std::stoi(
             frontend_attributes_map.find("composite.version")->second);
 
