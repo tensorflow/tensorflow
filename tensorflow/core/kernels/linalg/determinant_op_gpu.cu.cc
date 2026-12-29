@@ -52,7 +52,7 @@ __global__ void DeterminantFromPivotedLUKernel(
     const int* __restrict__ all_pivots, const int* __restrict__ info,
     Scalar* __restrict__ sign, Scalar* __restrict__ log_abs_det) {
   typedef typename Eigen::NumTraits<Scalar>::Real RealScalar;
-  const int matrix_size = n * n;
+  const int64_t matrix_size = static_cast<int64_t>(n) * n;
   const int stride = n + 1;
   // We only parallelize over batches here. Performance is not critical,
   // since this cheap O(n) kernel always follows an O(n^3) LU factorization.
@@ -70,11 +70,12 @@ __global__ void DeterminantFromPivotedLUKernel(
       continue;
     }
     // Initialize sign to (-1)^order.
-    const int order = PermutationOrder(n, all_pivots + o_idx * n);
+    const int order =
+        PermutationOrder(n, all_pivots + static_cast<int64_t>(o_idx) * n);
     Scalar prod_sign = order % 2 ? Scalar(-1) : Scalar(1);
     if (compute_log_abs_det) {
       RealScalar sum_log_abs_det = RealScalar(0);
-      int i_idx = matrix_size * o_idx;
+      int64_t i_idx = matrix_size * o_idx;
       for (int i = 0; i < n; ++i, i_idx += stride) {
         const RealScalar abs_i = Eigen::numext::abs(lu_factor[i_idx]);
         sum_log_abs_det += Eigen::numext::log(abs_i);
@@ -95,7 +96,7 @@ __global__ void DeterminantFromPivotedLUKernel(
       log_abs_det[o_idx] = Scalar(sum_log_abs_det);
     } else {
       Scalar prod = prod_sign;
-      int i_idx = matrix_size * o_idx;
+      int64_t i_idx = matrix_size * o_idx;
       for (int i = 0; i < n; ++i, i_idx += stride) {
         prod = prod * lu_factor[i_idx];
       }
