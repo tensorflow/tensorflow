@@ -56,6 +56,7 @@ cc_library(
         "//xla:frontend_attributes",
         "//xla:literal",
         "//xla:literal_util",
+        "//xla:permutation_util",
         "//xla:protobuf_util",
         "//xla:shape_tree",
         "//xla:shape_util",

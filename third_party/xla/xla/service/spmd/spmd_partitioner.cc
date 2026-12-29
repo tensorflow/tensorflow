@@ -78,6 +78,7 @@ limitations under the License.
 #include "xla/layout_util.h"
 #include "xla/literal.h"
 #include "xla/literal_util.h"
+#include "xla/permutation_util.h"
 #include "xla/primitive_util.h"
 #include "xla/protobuf_util.h"
 #include "xla/service/call_graph.h"
@@ -6326,8 +6327,8 @@ absl::StatusOr<PartitionedHlo> SliceUpdatePieceSource(
 absl::StatusOr<std::optional<PartitionedHlo>> SliceSourceAndApplyPendingUnaries(
     const HloInstruction* hlo, const HloInstruction* piece_update_tensor,
     absl::Span<const int64_t> piece_dus_starts, const SliceDesc& slice_desc,
-    PartitionedHlo replacement, bool needs_slice,
-    absl::Span<const int64_t> new_slice_starts,
+    const HloSharding& slice_sharding, PartitionedHlo replacement,
+    bool needs_slice, absl::Span<const int64_t> new_slice_starts,
     absl::Span<const int64_t> new_slice_limits,
     absl::Span<const int64_t> new_slice_strides,
     absl::Span<const HloInstruction* const> pending_unaries,
@@ -6339,7 +6340,7 @@ absl::StatusOr<std::optional<PartitionedHlo>> SliceSourceAndApplyPendingUnaries(
                        ShapeInference::InferSliceShape(
                            slice_desc.source->shape(), new_slice_starts,
                            new_slice_limits, new_slice_strides));
-      unary_shape = MakePartitionedShape(sliced_base, slice_desc.sharding);
+      unary_shape = MakePartitionedShape(sliced_base, slice_sharding);
     }
     if (ExceedsPendingUnaryElementLimit(
             unary_shape, piece_update_tensor->shape(), piece_dus_starts,
@@ -6348,12 +6349,12 @@ absl::StatusOr<std::optional<PartitionedHlo>> SliceSourceAndApplyPendingUnaries(
     }
   }
   if (needs_slice) {
-    ABSL_ASSIGN_OR_RETURN(replacement,
-                     SliceUpdatePieceSource(slice_desc.source->shape(),
-                                            slice_desc.source->sharding(),
-                                            slice_desc.sharding, replacement,
-                                            new_slice_starts, new_slice_limits,
-                                            new_slice_strides, builder));
+    ABSL_ASSIGN_OR_RETURN(
+        replacement,
+        SliceUpdatePieceSource(slice_desc.source->shape(),
+                               slice_desc.source->sharding(), slice_sharding,
+                               replacement, new_slice_starts, new_slice_limits,
+                               new_slice_strides, builder));
   }
   if (!pending_unaries.empty()) {
     replacement = replacement.CloneWithNewHlo(
@@ -7255,21 +7256,8 @@ class NarrowBoundaryLocalizer {
             local_shape,
             visitor_.builder()->AddInstruction(HloInstruction::CreateConstant(
                 LiteralUtil::GetFirstScalarLiteral(node->literal()))));
-      case HloOpcode::kBroadcast: {
-        const HloInstruction* operand = node->operand(0);
-        // A rank-1 iota broadcast along one dimension holds the indices along
-        // that dimension, as an iota of the result shape does.
-        if (operand->opcode() == HloOpcode::kIota &&
-            node->dimensions().size() == 1) {
-          return LocalizeIndices(node->shape(), local_shape,
-                                 node->dimensions(0));
-        }
-        if (!ShapeUtil::IsScalar(operand->shape())) {
-          return nullptr;
-        }
-        ABSL_ASSIGN_OR_RETURN(HloInstruction * scalar, LocalizeScalar(operand));
-        return Broadcast(local_shape, scalar);
-      }
+      case HloOpcode::kBroadcast:
+        return LocalizeBroadcast(node, local_shape);
       case HloOpcode::kIota:
         return LocalizeIndices(
             node->shape(), local_shape,
@@ -7330,6 +7318,75 @@ class NarrowBoundaryLocalizer {
         local_shape, HloOpcode::kAdd,
         builder->AddInstruction(HloInstruction::CreateIota(local_shape, dim)),
         Broadcast(local_shape, offset)));
+  }
+
+  absl::StatusOr<HloInstruction*> LocalizeBroadcast(
+      const HloInstruction* broadcast, const Shape& local_shape) {
+    const HloInstruction* operand = broadcast->operand(0);
+    // A rank-1 iota broadcast along one dimension holds the indices along
+    // that dimension, as an iota of the result shape does.
+    if (operand->opcode() == HloOpcode::kIota &&
+        broadcast->dimensions().size() == 1) {
+      return LocalizeIndices(broadcast->shape(), local_shape,
+                             broadcast->dimensions(0));
+    }
+    if (ShapeUtil::IsScalar(operand->shape())) {
+      ABSL_ASSIGN_OR_RETURN(HloInstruction * scalar, LocalizeScalar(operand));
+      return Broadcast(local_shape, scalar);
+    }
+    if (operand->shape().is_dynamic()) {
+      return nullptr;
+    }
+    absl::Span<const int64_t> dims = broadcast->dimensions();
+    // Identity same-rank broadcast: localize its operand directly.
+    if (ShapeUtil::SameDimensions(operand->shape(), broadcast->shape()) &&
+        IsIdentityPermutation(dims)) {
+      return Localize(operand);
+    }
+    // Degenerate broadcast lowered as broadcast(reshape(source)), where the
+    // reshape drops only size-1 dimensions that are not partitioned in
+    // `local_sharding_` and keeps the remaining dimensions in order. Localizing
+    // `source` onto the update shard avoids replicating the squeezed tensor
+    // across narrow dimensions via an all-reduce.
+    if (operand->opcode() != HloOpcode::kReshape ||
+        !operand->control_predecessors().empty() ||
+        !operand->control_successors().empty()) {
+      return nullptr;
+    }
+    const HloInstruction* source = operand->operand(0);
+    const int64_t rank = broadcast->shape().dimensions().size();
+    if (source->shape().is_dynamic() ||
+        source->shape().dimensions().size() != rank) {
+      return nullptr;
+    }
+    int64_t op_dim = 0;
+    std::vector<int64_t> local_operand_dims;
+    local_operand_dims.reserve(dims.size());
+    for (int64_t d = 0; d < rank; ++d) {
+      if (op_dim < dims.size() && dims[op_dim] == d) {
+        if (source->shape().dimensions(d) !=
+            operand->shape().dimensions(op_dim)) {
+          return nullptr;
+        }
+        local_operand_dims.push_back(local_shape.dimensions(d));
+        ++op_dim;
+      } else if (source->shape().dimensions(d) != 1 || IsPartitioned(d)) {
+        return nullptr;
+      }
+    }
+    if (op_dim != dims.size()) {
+      return nullptr;
+    }
+    ABSL_ASSIGN_OR_RETURN(HloInstruction * local_source, Localize(source));
+    if (local_source == nullptr) {
+      return nullptr;
+    }
+    const Shape local_operand_shape =
+        ShapeUtil::MakeShape(local_shape.element_type(), local_operand_dims);
+    HloInstruction* local_operand = visitor_.builder()->AddInstruction(
+        HloInstruction::CreateReshape(local_operand_shape, local_source));
+    return visitor_.builder()->AddInstruction(
+        HloInstruction::CreateBroadcast(local_shape, local_operand, dims));
   }
 
   absl::StatusOr<HloInstruction*> LocalizePad(const HloInstruction* pad,
@@ -7957,8 +8014,8 @@ SpmdPartitioningVisitor::ProcessUpdatePieceExtractOperand(
           ABSL_ASSIGN_OR_RETURN(
               std::optional<PartitionedHlo> sliced,
               SliceSourceAndApplyPendingUnaries(
-                  hlo, piece_update_tensor, piece_dus_starts, *sd, replacement,
-                  needs_slice, new_slice_starts, new_slice_limits,
+                  hlo, piece_update_tensor, piece_dus_starts, *sd, sd->sharding,
+                  replacement, needs_slice, new_slice_starts, new_slice_limits,
                   new_slice_strides, pending_unaries, &b_));
           if (!sliced.has_value()) {
             return nullptr;
@@ -8017,11 +8074,28 @@ SpmdPartitioningVisitor::ProcessUpdatePieceExtractOperand(
               return localized;
             }
 
+            // Keep the expanded window in `hlo->sharding()` rather than
+            // `sd->sharding` so a narrow slice replicated along the update
+            // dimension does not all-gather the wider window only for
+            // PadHelper to partition it back. If `replacement` is already
+            // replicated (or unsharded along every sliced dimension), keep
+            // its sharding so slicing and padding stay local.
+            bool source_local_slice = replacement.sharding().IsReplicated() ||
+                                      replacement.sharding().IsTiled();
+            for (int64_t i = 0; source_local_slice && i < num_dims; ++i) {
+              if ((new_slice_starts[i] > 0 ||
+                   new_slice_limits[i] < sd->source->shape().dimensions(i)) &&
+                  ShardCountAtDim(replacement.sharding(), i) > 1) {
+                source_local_slice = false;
+              }
+            }
+            const HloSharding& slice_sharding =
+                source_local_slice ? replacement.sharding() : hlo->sharding();
             ABSL_ASSIGN_OR_RETURN(
                 std::optional<PartitionedHlo> sliced,
                 SliceSourceAndApplyPendingUnaries(
                     hlo, piece_update_tensor, piece_dus_starts, *sd,
-                    replacement, needs_slice, new_slice_starts,
+                    slice_sharding, replacement, needs_slice, new_slice_starts,
                     new_slice_limits, new_slice_strides, pending_unaries, &b_));
             if (!sliced.has_value()) {
               return nullptr;
@@ -8069,14 +8143,6 @@ SpmdPartitioningVisitor::TryHandleConcatenateWithConstantOffsets(
   if (num_shards <= 1) {
     return false;
   }
-  // Every operand has to be laid out like the result, so that the only data
-  // movement is the shift along the concatenate dimension.
-  for (const HloInstruction* operand : hlo->operands()) {
-    if (!operand->has_sharding() || operand->sharding() != sharding) {
-      return false;
-    }
-  }
-
   const int64_t rank = hlo->shape().dimensions().size();
   const int64_t full_size = hlo->shape().dimensions(dim);
   const int64_t shard_size = CeilOfRatio(full_size, num_shards);
@@ -8096,13 +8162,29 @@ SpmdPartitioningVisitor::TryHandleConcatenateWithConstantOffsets(
   }
   // Halo exchange only reaches the direct neighbour, so every shift has to be
   // smaller than a shard: the largest operand's offset, and the size of each
-  // operand written in over it.
-  if (offsets[largest] >= shard_size) {
+  // operand written in over it. The largest operand must match the output
+  // sharding so only a shift along `dim` is needed; narrow operands may also be
+  // replicated along `dim` (or fully replicated), letting ProcessUpdatePiece
+  // localize them onto the update shard or slice/pad locally.
+  if (offsets[largest] >= shard_size ||
+      !hlo->operand(largest)->has_sharding() ||
+      hlo->operand(largest)->sharding() != sharding) {
     return false;
   }
+  const HloSharding replicated_on_dim =
+      hlo_sharding_util::PartiallyReplicateTiledShardingOnDims(sharding, {dim});
   for (int64_t i = 0; i < hlo->operand_count(); ++i) {
-    if (i != largest &&
-        hlo->operand(i)->shape().dimensions(dim) >= shard_size) {
+    if (i == largest) {
+      continue;
+    }
+    const HloInstruction* operand = hlo->operand(i);
+    if (operand->shape().dimensions(dim) >= shard_size ||
+        !operand->has_sharding()) {
+      return false;
+    }
+    const HloSharding& operand_sharding = operand->sharding();
+    if (operand_sharding != sharding && operand_sharding != replicated_on_dim &&
+        !operand_sharding.IsReplicated()) {
       return false;
     }
   }

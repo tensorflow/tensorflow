@@ -31192,6 +31192,234 @@ ENTRY e {
   }
 }
 
+TEST_P(SpmdPartitioningTest,
+       NarrowBoundaryLocalizerLocalizesBroadcastOfSqueezedDim) {
+  // Single-shard DUS update using broadcast(reshape(broadcast(slice))) where
+  // the squeezed size-1 dimension is the narrow dimension: same-shard requires
+  // zero communication.
+  {
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule m
+ENTRY e {
+  %p0 = f32[4,16,8] parameter(0), sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  %base = f32[4,16,8] parameter(1), sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  %c0 = s32[] constant(0), sharding={replicated}
+  %sl = f32[4,1,8] slice(%p0), slice={[0:4], [1:2], [0:8]}, sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  %id = f32[4,1,8] broadcast(%sl), dimensions={0,1,2}, sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  %sq = f32[4,8] reshape(%id), sharding={devices=[1,2,2]<=[4] last_tile_dim_replicate}
+  %bc = f32[4,2,8] broadcast(%sq), dimensions={0,2}, sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  ROOT %dus = f32[4,16,8] dynamic-update-slice(%base, %bc, %c0, %c0, %c0),
+    sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+}
+)hlo";
+    ASSERT_OK_AND_ASSIGN(auto module,
+                         PartitionAndCheckValues(kHlo, /*num_devices=*/4,
+                                                 /*reference_module=*/"",
+                                                 /*enable_enzyme_opt=*/true));
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllReduce), 0);
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllGather), 0);
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllToAll), 0);
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kCollectivePermute),
+              0);
+
+    ASSERT_OK_AND_ASSIGN(
+        auto default_module,
+        PartitionComputation(kHlo, /*num_devices=*/4, SpmdPartitionerOptions(),
+                             /*enable_enzyme_opt=*/false));
+    EXPECT_GE(NumOfInstructions(default_module.get(), HloOpcode::kAllReduce),
+              1);
+  }
+  // When the slice lives on a different shard along the narrow dimension than
+  // the DUS write, localization uses a collective-permute instead of an
+  // all-reduce.
+  {
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule m
+ENTRY e {
+  %p0 = f32[4,16,8] parameter(0), sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  %base = f32[4,16,8] parameter(1), sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  %c0 = s32[] constant(0), sharding={replicated}
+  %c14 = s32[] constant(14), sharding={replicated}
+  %sl = f32[4,1,8] slice(%p0), slice={[0:4], [1:2], [0:8]}, sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  %sq = f32[4,8] reshape(%sl), sharding={devices=[1,2,2]<=[4] last_tile_dim_replicate}
+  %bc = f32[4,2,8] broadcast(%sq), dimensions={0,2}, sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  ROOT %dus = f32[4,16,8] dynamic-update-slice(%base, %bc, %c0, %c14, %c0),
+    sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+}
+)hlo";
+    ASSERT_OK_AND_ASSIGN(auto module,
+                         PartitionAndCheckValues(kHlo, /*num_devices=*/4,
+                                                 /*reference_module=*/"",
+                                                 /*enable_enzyme_opt=*/true));
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllReduce), 0);
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllGather), 0);
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllToAll), 0);
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kCollectivePermute),
+              1);
+  }
+  // When the squeezed size-1 dimension is still partitioned in
+  // `local_sharding_`, localization must decline so that cross-shard values
+  // are preserved accurately.
+  {
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule m
+ENTRY e {
+  %p0 = f32[4,16,8] parameter(0), sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  %base = f32[4,16,8] parameter(1), sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  %c0 = s32[] constant(0), sharding={replicated}
+  %sl = f32[4,2,1] slice(%p0), slice={[0:4], [1:3], [0:1]}, sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  %sq = f32[4,2] reshape(%sl), sharding={devices=[1,2,2]<=[2,2]T(1,0) last_tile_dim_replicate}
+  %bc = f32[4,2,8] broadcast(%sq), dimensions={0,1}, sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  ROOT %dus = f32[4,16,8] dynamic-update-slice(%base, %bc, %c0, %c0, %c0),
+    sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+}
+)hlo";
+    ASSERT_OK_AND_ASSIGN(
+        auto module,
+        PartitionComputation(kHlo, /*num_devices=*/4, SpmdPartitionerOptions(),
+                             /*enable_enzyme_opt=*/true));
+    EXPECT_GE(NumOfInstructions(module.get(), HloOpcode::kAllReduce), 1);
+  }
+}
+
+TEST_P(SpmdPartitioningTest,
+       ConcatenateAlongPartitionedDimReplicatedNarrowOperandWithEnzymeOpt) {
+  // Trailing narrow broadcast(reshape(slice)) whose sharding is replicated
+  // along the concatenate dimension: both the all-to-all (for concatenate) and
+  // the all-reduce (for the squeezed reshape) are eliminated.
+  {
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule m
+ENTRY e {
+  %p0 = f32[4,16,8] parameter(0), sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  %x = f32[4,13,8] slice(%p0), slice={[0:4], [1:14], [0:8]}, sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  %sl = f32[4,1,8] slice(%p0), slice={[0:4], [14:15], [0:8]}, sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  %sq = f32[4,8] reshape(%sl), sharding={devices=[1,2,2]<=[4] last_tile_dim_replicate}
+  %bc = f32[4,3,8] broadcast(%sq), dimensions={0,2}, sharding={devices=[1,1,2,2]<=[4] last_tile_dim_replicate}
+  ROOT %concat = f32[4,16,8] concatenate(%x, %bc), dimensions={1},
+    sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+}
+)hlo";
+    ASSERT_OK_AND_ASSIGN(auto module,
+                         PartitionAndCheckValues(kHlo, /*num_devices=*/4,
+                                                 /*reference_module=*/"",
+                                                 /*enable_enzyme_opt=*/true));
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllToAll), 0);
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllGather), 0);
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllReduce), 0);
+  }
+  // Narrow parameter replicated along the concatenate dimension falls back to
+  // local pad/dynamic-slice without all-to-all, all-gather, or all-reduce.
+  {
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule m
+ENTRY e {
+  %x = f32[4,13,8] parameter(0), sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  %row = f32[4,3,8] parameter(1), sharding={devices=[1,1,2,2]<=[4] last_tile_dim_replicate}
+  ROOT %concat = f32[4,16,8] concatenate(%x, %row), dimensions={1},
+    sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+}
+)hlo";
+    ASSERT_OK_AND_ASSIGN(auto module,
+                         PartitionAndCheckValues(kHlo, /*num_devices=*/4,
+                                                 /*reference_module=*/"",
+                                                 /*enable_enzyme_opt=*/true));
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllToAll), 0);
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllGather), 0);
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllReduce), 0);
+  }
+  // Fully replicated narrow operand also avoids
+  // all-to-all/all-gather/all-reduce.
+  {
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule m
+ENTRY e {
+  %row = f32[4,2,8] parameter(0), sharding={replicated}
+  %x = f32[4,14,8] parameter(1), sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  ROOT %concat = f32[4,16,8] concatenate(%row, %x), dimensions={1},
+    sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+}
+)hlo";
+    ASSERT_OK_AND_ASSIGN(auto module,
+                         PartitionAndCheckValues(kHlo, /*num_devices=*/4,
+                                                 /*reference_module=*/"",
+                                                 /*enable_enzyme_opt=*/true));
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllToAll), 0);
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllGather), 0);
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllReduce), 0);
+  }
+  // Narrow dim-replicated operand spanning two shards along the concatenate
+  // dimension still partitions locally without
+  // all-to-all/all-gather/all-reduce.
+  {
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule m
+ENTRY e {
+  %left = f32[4,7,8] parameter(0), sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  %mid = f32[4,2,8] parameter(1), sharding={devices=[1,1,2,2]<=[4] last_tile_dim_replicate}
+  %right = f32[4,7,8] parameter(2), sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  ROOT %concat = f32[4,16,8] concatenate(%left, %mid, %right), dimensions={1},
+    sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+}
+)hlo";
+    ASSERT_OK_AND_ASSIGN(auto module,
+                         PartitionAndCheckValues(kHlo, /*num_devices=*/4,
+                                                 /*reference_module=*/"",
+                                                 /*enable_enzyme_opt=*/true));
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllToAll), 0);
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllGather), 0);
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllReduce), 0);
+  }
+  // Dim-replicated slice of a tiled source spanning two shards along the
+  // concatenate dimension keeps the expanded window in the output sharding
+  // instead of all-gathering it into the narrow slice's sharding.
+  {
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule concat_wide_gather
+ENTRY e {
+  %left = f32[4,7,8] parameter(0), sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  %src = f32[4,16,8] parameter(1), sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  %right = f32[4,7,8] parameter(2), sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  %mid = f32[4,2,8] slice(%src), slice={[0:4], [1:3], [0:8]},
+    sharding={devices=[1,1,2,2]<=[4] last_tile_dim_replicate}
+  ROOT %concat = f32[4,16,8] concatenate(%left, %mid, %right), dimensions={1},
+    sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+}
+)hlo";
+    ASSERT_OK_AND_ASSIGN(auto module,
+                         PartitionAndCheckValues(kHlo, /*num_devices=*/4,
+                                                 /*reference_module=*/"",
+                                                 /*enable_enzyme_opt=*/true));
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllToAll), 0);
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllGather), 0);
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllReduce), 0);
+  }
+  // Replicated slice of a replicated source spanning two shards with a
+  // multi-shard shift stays local during both slicing and padding without
+  // sharding the source and all-gathering it back.
+  {
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule concat_replicated_source_slice
+ENTRY e {
+  %left = f32[4,11,8] parameter(0), sharding={devices=[1,4,1]<=[4]}
+  %src = f32[4,16,8] parameter(1), sharding={replicated}
+  %right = f32[4,3,8] parameter(2), sharding={replicated}
+  %mid = f32[4,2,8] slice(%src), slice={[0:4], [1:3], [0:8]},
+    sharding={replicated}
+  ROOT %concat = f32[4,16,8] concatenate(%left, %mid, %right), dimensions={1},
+    sharding={devices=[1,4,1]<=[4]}
+}
+)hlo";
+    ASSERT_OK_AND_ASSIGN(auto module,
+                         PartitionAndCheckValues(kHlo, /*num_devices=*/4,
+                                                 /*reference_module=*/"",
+                                                 /*enable_enzyme_opt=*/true));
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllToAll), 0);
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllGather), 0);
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllReduce), 0);
+  }
+}
+
 }  // namespace
 }  // namespace spmd
 }  // namespace xla
