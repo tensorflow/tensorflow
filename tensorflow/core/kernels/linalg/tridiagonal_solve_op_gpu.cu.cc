@@ -333,7 +333,7 @@ class TridiagonalSolveOpGpu : public OpKernel {
     // and subdiagonals are separated from each other, and have stride M.
     Tensor lhs_transposed;
     TransposeLhsForGtsvBatched(context, lhs, lhs_transposed);
-    int matrix_size = lhs.dim_size(ndims - 1);
+    const int64_t matrix_size = lhs.dim_size(ndims - 1);
     const Scalar* lhs_data = lhs_transposed.flat<Scalar>().data();
     const Scalar* superdiag = lhs_data;
     const Scalar* diag = lhs_data + matrix_size * batch_size;
