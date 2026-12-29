@@ -96,6 +96,13 @@ class RaggedRangeOpTest(test_util.TensorFlowTestCase):
     self.assertAllEqual(rt1, [[], [], [3, 4]])
     self.assertAllEqual(rt2, [[], [5, 4], []])
 
+  def testUnsupportedDtypeRaisesTypeError(self):
+    for dtype in (dtypes.int16, dtypes.uint8, dtypes.float16):
+      np_dtype = dtype.as_numpy_dtype
+      with self.assertRaisesRegex(TypeError, "Supported dtypes"):
+        ragged_math_ops.range(np.array(0, dtype=np_dtype),
+                              np.array(5, dtype=np_dtype))
+
   def testShapeFnErrors(self):
     self.assertRaises((ValueError, errors.InvalidArgumentError),
                       ragged_math_ops.range, [[0]], 5)

@@ -117,7 +117,12 @@ def range(starts,
 
 def _infer_matching_dtype(tensors, dtype_hierarchy):
   """Infers a matching dtype for tensors, and casts them to that dtype."""
-  assert all(t.dtype in dtype_hierarchy for t in tensors)
+  for t in tensors:
+    if t.dtype not in dtype_hierarchy:
+      raise TypeError(
+          f"Cannot infer a matching dtype for ragged.range from input "
+          f"dtype {t.dtype.name}. Supported dtypes are: "
+          f"{[d.name for d in dtype_hierarchy]}.")
   inferred_dtype = max([t.dtype for t in tensors], key=dtype_hierarchy.index)
   return [math_ops.cast(t, inferred_dtype) for t in tensors]
 
