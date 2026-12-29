@@ -71,6 +71,7 @@ limitations under the License.
 #include "xla/service/hlo.pb.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/service/hlo_verifier.h"
+#include "xla/service/spmd/custom_call_handler.h"
 #include "xla/service/spmd/sharding_format_picker.h"
 #include "xla/service/spmd/spmd_prepare.h"
 #include "xla/shape.h"
@@ -90,7 +91,9 @@ using ::testing::AllOf;
 using ::testing::Each;
 using ::testing::ElementsAre;
 using ::testing::HasSubstr;
+using ::testing::IsEmpty;
 using ::testing::Not;
+using ::testing::Pair;
 using ::testing::Property;
 using ::testing::UnorderedElementsAre;
 using ::xla::test_only::ShardingFormatPicker;
@@ -6172,6 +6175,436 @@ ENTRY entry {
     EXPECT_THAT(PartitionComputation(c.hlo, c.num_devices),
                 absl_testing::StatusIs(absl::StatusCode::kInternal,
                                        HasSubstr(c.expected_error)));
+  }
+}
+
+TEST(SpmdPartitionerTest, ParseSpmdOpAttributes) {
+  EXPECT_THAT(ParseSpmdOpAttributes(""), absl_testing::IsOkAndHolds(IsEmpty()));
+  EXPECT_THAT(
+      ParseSpmdOpAttributes(
+          "max=9223372036854775807,min=-9223372036854775808,neg=-42,zero=0"),
+      absl_testing::IsOkAndHolds(
+          UnorderedElementsAre(Pair("max", std::numeric_limits<int64_t>::max()),
+                               Pair("min", std::numeric_limits<int64_t>::min()),
+                               Pair("neg", -42), Pair("zero", 0))));
+
+  struct InvalidCase {
+    absl::string_view input;
+    absl::string_view expected_error;
+  };
+  static constexpr InvalidCase kInvalidCases[] = {
+      {"x=9223372036854775808", "overflows int64_t"},
+      {"x=18446744073709551615", "overflows int64_t"},
+      {"x=18446744073709551616", "Expects integer"},
+      {"x=-9223372036854775809", "Expects integer"},
+      {"x=1,x=2", "Duplicate attribute"},
+      {"x=1,", "trailing comma"},
+      {"x=1 )", "Expects comma or EOF"},
+      {"x=[1,2]", "Expects integer"},
+  };
+  for (const InvalidCase& c : kInvalidCases) {
+    SCOPED_TRACE(c.input);
+    EXPECT_THAT(ParseSpmdOpAttributes(c.input),
+                absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                                       HasSubstr(c.expected_error)));
+  }
+}
+
+TEST_P(SpmdPartitioningTest, CustomCallWrapPaddedInputInNarrowBoundaryDus) {
+  absl::string_view hlo = R"hlo(
+HloModule module
+
+ENTRY entry {
+  %dst = f32[2,16,132] parameter(0), sharding={devices=[1,2,8]<=[8,2]T(1,0)}
+  %src = f32[2,16,129] parameter(1), sharding={devices=[1,2,8]<=[8,2]T(1,0)}
+  %sl = f32[2,2,129] slice(%src), slice={[0:2], [14:16], [0:129]},
+    sharding={devices=[1,2,8]<=[8,2]T(1,0)}
+  %wrap = f32[2,2,132] custom-call(%sl),
+    custom_call_target="_SPMDInternalOp_Wrap",
+    backend_config="dimension=2,left_amount=1,right_amount=1,input_size=128",
+    sharding={devices=[1,2,8]<=[8,2]T(1,0)}
+  %c0 = s32[] constant(0)
+  %dus = f32[2,16,132] dynamic-update-slice(%dst, %wrap, %c0, %c0, %c0),
+    sharding={devices=[1,2,8]<=[8,2]T(1,0)}
+  ROOT %out = f32[2,16,130] slice(%dus), slice={[0:2], [0:16], [0:130]},
+    sharding={devices=[1,2,8]<=[8,2]T(1,0)}
+})hlo";
+  absl::string_view reference = R"hlo(
+HloModule module
+
+ENTRY entry {
+  %dst = f32[2,16,132] parameter(0)
+  %src = f32[2,16,129] parameter(1)
+  %dst_valid = f32[2,16,130] slice(%dst), slice={[0:2], [0:16], [0:130]}
+  %sl = f32[2,2,128] slice(%src), slice={[0:2], [14:16], [0:128]}
+  %left = f32[2,2,1] slice(%sl), slice={[0:2], [0:2], [127:128]}
+  %right = f32[2,2,1] slice(%sl), slice={[0:2], [0:2], [0:1]}
+  %wrap = f32[2,2,130] concatenate(%left, %sl, %right), dimensions={2}
+  %c0 = s32[] constant(0)
+  ROOT %dus = f32[2,16,130] dynamic-update-slice(%dst_valid, %wrap, %c0, %c0, %c0)
+})hlo";
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> module,
+      PartitionAndCheckValues(hlo, /*num_devices=*/16, reference,
+                              /*enable_enzyme_opt=*/true));
+  EXPECT_EQ(FindInstruction(module.get(), HloOpcode::kAllReduce), nullptr);
+  EXPECT_EQ(FindInstruction(module.get(), HloOpcode::kAllGather), nullptr);
+  EXPECT_EQ(FindInstruction(module.get(), HloOpcode::kAllToAll), nullptr);
+  EXPECT_NE(FindInstruction(module.get(), HloOpcode::kCollectivePermute),
+            nullptr);
+}
+
+TEST_P(SpmdPartitioningTest, CustomCallWrapPaddedInputValues) {
+  struct Case {
+    int64_t logical_size;
+    int64_t padded_input_size;
+    int64_t padded_output_size;
+    int64_t num_shards;
+    int64_t left_amount;
+    int64_t right_amount;
+    bool expect_super_shard;
+  };
+  static constexpr Case kCases[] = {
+      // 128 is divisible by participating_shards (8) while shard_size is 17, so
+      // the final participating shard is partial (9 logical elements).
+      {128, 129, 130, 8, 1, 1, true},
+      // Padded output strictly larger than the logical post-wrap extent.
+      {128, 129, 132, 8, 1, 1, true},
+      // P = 16, shard_size = 13: 15 participating shards leave shard 15 empty.
+      {192, 193, 195, 16, 1, 2, true},
+      // Shrinking output shard sizes route through ExchangeHaloCompact.
+      {8, 16, 10, 4, 1, 1, false},
+      {7, 12, 7, 2, 0, 0, false},
+      // Growing output shard size stays on the super-shard path.
+      {6, 16, 20, 4, 1, 1, true},
+      // Full participating shards (K = 2 < P = 4) with empty trailing shards.
+      {8, 16, 16, 4, 1, 1, false},
+      // Partial last shard of size 1 stays on the super-shard path.
+      {120, 129, 129, 8, 1, 1, true},
+      // One-sided padded wraps.
+      {128, 129, 129, 8, 0, 1, true},
+      {128, 129, 129, 8, 1, 0, true},
+  };
+  for (const Case& c : kCases) {
+    SCOPED_TRACE(absl::StrCat(
+        "logical=", c.logical_size, " padded_in=", c.padded_input_size,
+        " padded_out=", c.padded_output_size, " left=", c.left_amount,
+        " right=", c.right_amount));
+    const int64_t wrapped_size =
+        c.logical_size + c.left_amount + c.right_amount;
+    const std::string hlo = absl::Substitute(
+        R"hlo(
+HloModule module
+
+ENTRY entry {
+  %param0 = f32[$0] parameter(0), sharding={devices=[$2]<=[$2]}
+  %wrap = f32[$1] custom-call(%param0),
+    custom_call_target="_SPMDInternalOp_Wrap",
+    backend_config="dimension=0,left_amount=$3,right_amount=$4,input_size=$5",
+    sharding={devices=[$2]<=[$2]}
+  ROOT %out = f32[$6] slice(%wrap), slice={[0:$6]},
+    sharding={devices=[$2]<=[$2]}
+})hlo",
+        c.padded_input_size, c.padded_output_size, c.num_shards, c.left_amount,
+        c.right_amount, c.logical_size, wrapped_size);
+    const std::string reference = absl::Substitute(
+        R"hlo(
+HloModule ref
+
+ENTRY entry {
+  %param0 = f32[$0] parameter(0)
+  %logical = f32[$1] slice(%param0), slice={[0:$1]}
+  %left = f32[$2] slice(%logical), slice={[$3:$1]}
+  %right = f32[$4] slice(%logical), slice={[0:$4]}
+  ROOT %out = f32[$5] concatenate(%left, %logical, %right), dimensions={0}
+})hlo",
+        c.padded_input_size, c.logical_size, c.left_amount,
+        c.logical_size - c.left_amount, c.right_amount, wrapped_size);
+    EXPECT_OK(PartitionAndCheckValues(hlo, c.num_shards, reference));
+    if (c.expect_super_shard) {
+      const std::string unsliced_hlo = absl::Substitute(
+          R"hlo(
+HloModule module
+
+ENTRY entry {
+  %param0 = f32[$0] parameter(0), sharding={devices=[$2]<=[$2]}
+  ROOT %wrap = f32[$1] custom-call(%param0),
+    custom_call_target="_SPMDInternalOp_Wrap",
+    backend_config="dimension=0,left_amount=$3,right_amount=$4,input_size=$5",
+    sharding={devices=[$2]<=[$2]}
+})hlo",
+          c.padded_input_size, c.padded_output_size, c.num_shards,
+          c.left_amount, c.right_amount, c.logical_size);
+      ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                           PartitionComputation(unsliced_hlo, c.num_shards));
+      int64_t cp_count = 0;
+      for (const HloInstruction* inst :
+           module->entry_computation()->instructions()) {
+        if (inst->opcode() == HloOpcode::kCollectivePermute) {
+          ++cp_count;
+          EXPECT_LE(inst->shape().dimensions(0),
+                    std::max(c.left_amount, c.right_amount))
+              << inst->ToString();
+        }
+      }
+      EXPECT_LE(cp_count,
+                (c.left_amount > 0 ? 1 : 0) + (c.right_amount > 0 ? 1 : 0));
+      // The partial-shard fallback emits an iota to select across copies; the
+      // super-shard path does not.
+      EXPECT_EQ(FindInstruction(module.get(), HloOpcode::kIota), nullptr);
+    }
+  }
+}
+
+TEST_P(SpmdPartitioningTest, CustomCallMultiRotatePaddedInputValues) {
+  struct Case {
+    int64_t logical_size;
+    int64_t padded_size;
+    int64_t num_shards;
+  };
+  static constexpr Case kCases[] = {
+      {8, 16, 4},
+      {128, 129, 8},
+      {192, 193, 16},
+  };
+  for (const Case& c : kCases) {
+    SCOPED_TRACE(
+        absl::StrCat("logical=", c.logical_size, " padded=", c.padded_size));
+    const std::string hlo = absl::Substitute(
+        R"hlo(
+HloModule module
+
+ENTRY entry {
+  %param0 = f32[$0] parameter(0), sharding={devices=[$1]<=[$1]}
+  %mr = (f32[$0], f32[$0], f32[$0]) custom-call(%param0),
+    custom_call_target="_SPMDInternalOp_MultiRotate",
+    backend_config="dimension=0,left_amount=1,right_amount=1,bufferize=0,input_size=$2",
+    sharding={{devices=[$1]<=[$1]}, {devices=[$1]<=[$1]}, {devices=[$1]<=[$1]}}
+  %r0 = f32[$0] get-tuple-element(%mr), index=0, sharding={devices=[$1]<=[$1]}
+  %r2 = f32[$0] get-tuple-element(%mr), index=2, sharding={devices=[$1]<=[$1]}
+  %diff = f32[$0] subtract(%r0, %r2), sharding={devices=[$1]<=[$1]}
+  ROOT %out = f32[$2] slice(%diff), slice={[0:$2]},
+    sharding={devices=[$1]<=[$1]}
+})hlo",
+        c.padded_size, c.num_shards, c.logical_size);
+    const std::string reference = absl::Substitute(
+        R"hlo(
+HloModule ref
+
+ENTRY entry {
+  %param0 = f32[$0] parameter(0)
+  %logical = f32[$1] slice(%param0), slice={[0:$1]}
+  %la = f32[$2] slice(%logical), slice={[1:$1]}
+  %lb = f32[1] slice(%logical), slice={[0:1]}
+  %left = f32[$1] concatenate(%la, %lb), dimensions={0}
+  %ra = f32[1] slice(%logical), slice={[$2:$1]}
+  %rb = f32[$2] slice(%logical), slice={[0:$2]}
+  %right = f32[$1] concatenate(%ra, %rb), dimensions={0}
+  ROOT %out = f32[$1] subtract(%left, %right)
+})hlo",
+        c.padded_size, c.logical_size, c.logical_size - 1);
+    EXPECT_OK(PartitionAndCheckValues(hlo, c.num_shards, reference));
+  }
+
+  absl::string_view unsliced_hlo = R"hlo(
+HloModule module
+
+ENTRY entry {
+  %param0 = f32[129] parameter(0), sharding={devices=[8]<=[8]}
+  ROOT %mr = (f32[129], f32[129], f32[129]) custom-call(%param0),
+    custom_call_target="_SPMDInternalOp_MultiRotate",
+    backend_config="dimension=0,left_amount=1,right_amount=1,bufferize=0,input_size=128",
+    sharding={{devices=[8]<=[8]}, {devices=[8]<=[8]}, {devices=[8]<=[8]}}
+})hlo";
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       PartitionComputation(unsliced_hlo, /*num_devices=*/8));
+  for (const HloInstruction* inst :
+       module->entry_computation()->instructions()) {
+    if (inst->opcode() == HloOpcode::kCollectivePermute) {
+      EXPECT_LE(inst->shape().dimensions(0), 1) << inst->ToString();
+    }
+  }
+}
+
+TEST_P(SpmdPartitioningTest, CustomCallWrapLargeOffsets) {
+  struct ValidCase {
+    absl::string_view name;
+    int64_t logical_size;
+    int64_t padded_input_size;
+    int64_t padded_output_size;
+    int64_t left_amount;
+    int64_t right_amount;
+    int64_t expected_s64_constant;
+  };
+  static constexpr ValidCase kValidCases[] = {
+      {"expanded_super_shard_final_slice", 6000000000LL, 6000000000LL,
+       11000000000LL, 1, 1, 2500000000LL},
+      {"partial_shard_right_halo_insert", 1500000000LL, 3200000000LL,
+       5100000000LL, 1000000000LL, 1, 2500000000LL},
+      {"single_active_shard_large_delta", 1000000000LL, 2000000000LL,
+       8000000000LL, 1, 1, 3000000000LL},
+  };
+  for (const ValidCase& c : kValidCases) {
+    SCOPED_TRACE(c.name);
+    const std::string hlo = absl::Substitute(
+        R"hlo(
+HloModule module
+
+ENTRY entry {
+  %p = f32[$0] parameter(0), sharding={devices=[2]<=[2]}
+  ROOT %w = f32[$1] custom-call(%p),
+    custom_call_target="_SPMDInternalOp_Wrap",
+    backend_config="dimension=0,left_amount=$2,right_amount=$3,input_size=$4",
+    sharding={devices=[2]<=[2]}
+})hlo",
+        c.padded_input_size, c.padded_output_size, c.left_amount,
+        c.right_amount, c.logical_size);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                         PartitionComputation(hlo, /*num_devices=*/2));
+    bool saw_expected_s64 = false;
+    for (const HloInstruction* inst :
+         module->entry_computation()->instructions()) {
+      if (inst->opcode() != HloOpcode::kConstant || !inst->shape().IsArray()) {
+        continue;
+      }
+      if (inst->shape().element_type() == S32) {
+        EXPECT_THAT(inst->literal().data<int32_t>(), Each(::testing::Ge(0)))
+            << inst->ToString();
+      } else if (inst->shape().element_type() == S64 &&
+                 inst->shape().dimensions().empty() &&
+                 inst->literal().GetFirstElement<int64_t>() ==
+                     c.expected_s64_constant) {
+        saw_expected_s64 = true;
+      }
+    }
+    EXPECT_TRUE(saw_expected_s64);
+  }
+
+  absl::string_view shrinking_compact = R"hlo(
+HloModule module
+
+ENTRY entry {
+  %p = f32[6000000000] parameter(0), sharding={devices=[2]<=[2]}
+  ROOT %w = f32[5200000000] custom-call(%p),
+    custom_call_target="_SPMDInternalOp_Wrap",
+    backend_config="dimension=0,left_amount=0,right_amount=0,input_size=5200000000",
+    sharding={devices=[2]<=[2]}
+})hlo";
+  EXPECT_THAT(PartitionComputation(shrinking_compact, /*num_devices=*/2),
+              absl_testing::StatusIs(absl::StatusCode::kInternal,
+                                     HasSubstr("S32-representable")));
+}
+
+TEST_P(SpmdPartitioningTest, CustomCallWrapAndMultiRotateInvalidConfigs) {
+  struct InvalidCase {
+    absl::string_view name;
+    absl::string_view target;
+    absl::string_view param_shape;
+    absl::string_view param_sharding;
+    absl::string_view result_shape;
+    absl::string_view result_sharding;
+    absl::string_view backend_config;
+    absl::StatusCode expected_code;
+    absl::string_view expected_error;
+  };
+  constexpr absl::string_view kWrap = "_SPMDInternalOp_Wrap";
+  constexpr absl::string_view kMultiRotate = "_SPMDInternalOp_MultiRotate";
+  constexpr absl::string_view kS8 = "{devices=[8]<=[8]}";
+  constexpr absl::string_view kT8x2 =
+      "{{devices=[8]<=[8]}, {devices=[8]<=[8]}}";
+  static constexpr InvalidCase kCases[] = {
+      {"wrap_input_size_too_large", kWrap, "f32[129]", kS8, "f32[132]", kS8,
+       "dimension=0,left_amount=1,right_amount=1,input_size=130",
+       absl::StatusCode::kInternal, "input_size"},
+      {"wrap_output_too_small", kWrap, "f32[129]", kS8, "f32[129]", kS8,
+       "dimension=0,left_amount=1,right_amount=1,input_size=128",
+       absl::StatusCode::kInternal,
+       "result size is smaller than its wrap amounts"},
+      {"wrap_mismatched_non_wrap_dim", kWrap, "f32[129,4]",
+       "{devices=[8,1]<=[8]}", "f32[131,5]", "{devices=[8,1]<=[8]}",
+       "dimension=0,left_amount=1,right_amount=1,input_size=128",
+       absl::StatusCode::kInternal, "only change the wrap dimension"},
+      {"wrap_mismatched_element_type", kWrap, "f32[129]", kS8, "s32[131]", kS8,
+       "dimension=0,left_amount=1,right_amount=1,input_size=128",
+       absl::StatusCode::kInternal, "only change the wrap dimension"},
+      {"wrap_mismatched_rank", kWrap, "f32[129,4]", "{devices=[8,1]<=[8]}",
+       "f32[131]", kS8,
+       "dimension=0,left_amount=1,right_amount=1,input_size=128",
+       absl::StatusCode::kInternal, "only change the wrap dimension"},
+      {"wrap_duplicate_attr", kWrap, "f32[128]", kS8, "f32[130]", kS8,
+       "dimension=0,dimension=0,left_amount=1,right_amount=1",
+       absl::StatusCode::kInvalidArgument, "Duplicate attribute"},
+      {"wrap_trailing_comma", kWrap, "f32[128]", kS8, "f32[130]", kS8,
+       "dimension=0,left_amount=1,right_amount=1,",
+       absl::StatusCode::kInvalidArgument, "trailing comma"},
+      {"wrap_trailing_token", kWrap, "f32[128]", kS8, "f32[130]", kS8,
+       "dimension=0,left_amount=1,right_amount=1 )",
+       absl::StatusCode::kInvalidArgument, "Expects comma or EOF"},
+      {"wrap_unknown_attr", kWrap, "f32[129]", kS8, "f32[131]", kS8,
+       "dimension=0,left_amount=1,right_amount=1,input_siz=128",
+       absl::StatusCode::kInternal, "Unexpected attribute"},
+      {"mr_zero_input_size", kMultiRotate, "f32[129]", kS8,
+       "(f32[129], f32[129])", kT8x2,
+       "dimension=0,left_amount=1,right_amount=0,bufferize=0,input_size=0",
+       absl::StatusCode::kInternal, "input_size"},
+      {"mr_large_input_size", kMultiRotate, "f32[129]", kS8,
+       "(f32[129], f32[129])", kT8x2,
+       "dimension=0,left_amount=1,right_amount=0,bufferize=0,input_size=130",
+       absl::StatusCode::kInternal, "input_size"},
+      {"mr_mismatched_output_shape", kMultiRotate, "f32[129]", kS8,
+       "(f32[130], f32[130])", kT8x2,
+       "dimension=0,left_amount=1,right_amount=0,bufferize=0,input_size=128",
+       absl::StatusCode::kInternal, "result must match operand shape"},
+      {"mr_mismatched_second_element_shape", kMultiRotate, "f32[129]", kS8,
+       "(f32[129], f32[130])", kT8x2,
+       "dimension=0,left_amount=1,right_amount=0,bufferize=0,input_size=128",
+       absl::StatusCode::kInternal, "result must match operand shape"},
+      {"mr_mismatched_tuple_arity", kMultiRotate, "f32[129]", kS8,
+       "(f32[129], f32[129], f32[129])",
+       "{{devices=[8]<=[8]}, {devices=[8]<=[8]}, {devices=[8]<=[8]}}",
+       "dimension=0,left_amount=1,right_amount=0,bufferize=0,input_size=128",
+       absl::StatusCode::kInternal, "tuple arity"},
+      {"mr_reversed_second_sharding", kMultiRotate, "f32[129]", kS8,
+       "(f32[129], f32[129])",
+       "{{devices=[8]<=[8]}, {devices=[8]7,6,5,4,3,2,1,0}}",
+       "dimension=0,left_amount=1,right_amount=0,bufferize=0,input_size=128",
+       absl::StatusCode::kInternal, "matching tiled sharding"},
+      {"mr_negative_left_amount", kMultiRotate, "f32[128]", kS8, "(f32[128])",
+       "{{devices=[8]<=[8]}}",
+       "dimension=0,left_amount=-1,right_amount=0,bufferize=0",
+       absl::StatusCode::kInternal, "non-negative"},
+      {"mr_overflow_amounts", kMultiRotate, "f32[128]", kS8, "(f32[128])",
+       "{{devices=[8]<=[8]}}",
+       "dimension=0,left_amount=9223372036854775807,right_amount=1,bufferize=0",
+       absl::StatusCode::kInternal, "overflow"},
+      {"mr_overflow_bufferize", kMultiRotate, "f32[128]", kS8, "(f32[128])",
+       "{{devices=[8]<=[8]}}",
+       "dimension=0,left_amount=0,right_amount=0,bufferize="
+       "18446744073709551615",
+       absl::StatusCode::kInvalidArgument, "overflows int64_t"},
+      {"mr_unknown_attr", kMultiRotate, "f32[129]", kS8, "(f32[129])",
+       "{{devices=[8]<=[8]}}",
+       "dimension=0,left_amount=0,right_amount=0,bufferize=0,input_siz=128",
+       absl::StatusCode::kInternal, "Unexpected attribute"},
+  };
+  for (const InvalidCase& c : kCases) {
+    SCOPED_TRACE(c.name);
+    const std::string hlo = absl::Substitute(
+        R"hlo(
+HloModule module
+
+ENTRY entry {
+  %p = $1 parameter(0), sharding=$2
+  ROOT %r = $3 custom-call(%p),
+    custom_call_target="$0",
+    backend_config="$5",
+    sharding=$4
+})hlo",
+        c.target, c.param_shape, c.param_sharding, c.result_shape,
+        c.result_sharding, c.backend_config);
+    EXPECT_THAT(
+        PartitionComputation(hlo, /*num_devices=*/8),
+        absl_testing::StatusIs(c.expected_code, HasSubstr(c.expected_error)));
   }
 }
 

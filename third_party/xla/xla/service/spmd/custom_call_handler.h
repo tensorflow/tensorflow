@@ -18,9 +18,13 @@ limitations under the License.
 
 #include <cstdint>
 #include <memory>
+#include <optional>
+#include <string>
 
+#include "absl/container/flat_hash_map.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/string_view.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/service/shape_inference.h"
@@ -39,6 +43,35 @@ namespace spmd {
 // Creates a custom op that rotates data along `dim` with the given amount.
 std::unique_ptr<HloInstruction> CreateCustomCallSPMDInternal_RotateRight(
     HloInstruction* input, int64_t dim, int64_t amount);
+
+// Strictly lexes `opaque` as comma-separated `key=int` attributes using
+// `HloLexer`, rejecting duplicate keys, `int64_t` overflow, trailing commas,
+// and trailing non-EOF tokens.
+absl::StatusOr<absl::flat_hash_map<std::string, int64_t>> ParseSpmdOpAttributes(
+    absl::string_view opaque);
+
+// Parsed configuration for `_SPMDInternalOp_Wrap` (`bufferize` unset) and
+// `_SPMDInternalOp_MultiRotate` (`bufferize` set).
+struct SpmdWrapConfig {
+  int64_t dimension = 0;
+  int64_t left_amount = 0;
+  int64_t right_amount = 0;
+  std::optional<int64_t> bufferize;
+  std::optional<int64_t> input_size;
+
+  int64_t LogicalInputSize(const Shape& input_shape) const {
+    return input_size.value_or(input_shape.dimensions(dimension));
+  }
+};
+
+// Parses and validates the attributes and operand/result shapes of an
+// `_SPMDInternalOp_Wrap` custom call.
+absl::StatusOr<SpmdWrapConfig> ParseSpmdWrapConfig(const HloInstruction* hlo);
+
+// Parses and validates the attributes and operand/result shapes of an
+// `_SPMDInternalOp_MultiRotate` custom call.
+absl::StatusOr<SpmdWrapConfig> ParseSpmdMultiRotateConfig(
+    const HloInstruction* hlo);
 
 // Functor class for creating sharded block-scaled dots with operands of type
 // PartitionedHloMX.

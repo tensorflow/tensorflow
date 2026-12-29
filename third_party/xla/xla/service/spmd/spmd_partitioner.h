@@ -857,11 +857,15 @@ class SpmdPartitioningVisitor : public DfsHloVisitorWithDefault {
   // Partitions a wrap of `left_amount` + `right_amount` elements along `dim`
   // (see HandleCustomCallSPMDInternal_Wrap) of an array of `pre_wrap_shape`
   // laid out by `element_sharding`. `local_input` is the shard of that array
-  // and the shard of the wrapped array is returned.
+  // (or of `pre_wrap_shape` padded along `dim` to `padded_input_size` when set)
+  // and the shard of the wrapped array (or of the wrapped array padded along
+  // `dim` to `padded_output_size` when set) is returned.
   absl::StatusOr<HloInstruction*> EmitWrapOnLocalShard(
       HloInstruction* local_input, const Shape& pre_wrap_shape,
       const HloSharding& element_sharding, int64_t dim, int64_t left_amount,
-      int64_t right_amount);
+      int64_t right_amount,
+      std::optional<int64_t> padded_input_size = std::nullopt,
+      std::optional<int64_t> padded_output_size = std::nullopt);
 
   virtual absl::StatusOr<bool> DoPartition(HloComputation* computation,
                                            const HloSharding& root_sharding);
@@ -1115,15 +1119,17 @@ class SpmdPartitioningVisitor : public DfsHloVisitorWithDefault {
                                   HloInstruction* pad_value = nullptr,
                                   bool first_shard_uses_pad_value = false);
 
-  // Overload for `local_input`, the shard of an array of `pre_wrap_shape` laid
-  // out by `element_sharding`, which need not be a partitioned instruction.
+  // Overload for `local_input`, the shard of an array of `pre_wrap_shape` (or
+  // padded along `dim` to `padded_input_size` when set) laid out by
+  // `element_sharding`, which need not be a partitioned instruction.
   absl::StatusOr<std::pair<HloInstruction*, HloInstruction*>>
   ConstructHaloExchangeSuperShard(
       HloInstruction* local_input, const Shape& pre_wrap_shape,
       HloSharding element_sharding, int64_t dim, int64_t left_amount,
       int64_t right_amount, bool handle_last_shard, int64_t max_start_index,
       int64_t post_halo_shard_size, HloInstruction* pad_value = nullptr,
-      bool first_shard_uses_pad_value = false);
+      bool first_shard_uses_pad_value = false,
+      std::optional<int64_t> padded_input_size = std::nullopt);
 };
 
 }  // namespace spmd

@@ -247,7 +247,8 @@ absl::Status ValidatePassthroughCustomCall(const HloInstruction* hlo,
 
 absl::Status ValidateLocalShardForHaloExchange(
     const HloInstruction* local_input, const Shape& pre_wrap_shape,
-    const HloSharding& element_sharding, int64_t dim) {
+    const HloSharding& element_sharding, int64_t dim,
+    std::optional<int64_t> padded_input_size = std::nullopt) {
   TF_RET_CHECK(local_input != nullptr)
       << "Halo exchange requires a non-null local input.";
   TF_RET_CHECK(pre_wrap_shape.IsArray())
@@ -261,17 +262,161 @@ absl::Status ValidateLocalShardForHaloExchange(
                pre_wrap_shape.dimensions().size())
       << "Halo exchange sharding rank " << element_sharding.TiledDataRank()
       << " does not match shape rank " << pre_wrap_shape.dimensions().size();
+  Shape expected_base_shape = pre_wrap_shape;
+  if (padded_input_size.has_value()) {
+    TF_RET_CHECK(pre_wrap_shape.dimensions(dim) > 0 &&
+                 pre_wrap_shape.dimensions(dim) <= *padded_input_size)
+        << "Halo exchange logical size " << pre_wrap_shape.dimensions(dim)
+        << " must be in (0, " << *padded_input_size << "]";
+    expected_base_shape.set_dimensions(dim, *padded_input_size);
+  }
   TF_RET_CHECK(ShapeUtil::Compatible(
       local_input->shape(),
-      MakePartitionedShape(pre_wrap_shape, element_sharding)))
+      MakePartitionedShape(expected_base_shape, element_sharding)))
       << "Halo exchange local input shape " << local_input->shape().ToString()
-      << " does not match partitioned shape for " << pre_wrap_shape.ToString();
+      << " does not match partitioned shape for "
+      << expected_base_shape.ToString();
   TF_RET_CHECK(local_input->shape().dimensions(dim) > 0)
       << "Halo exchange requires a non-empty shard along dimension " << dim;
   return absl::OkStatus();
 }
 
 }  // namespace
+
+absl::StatusOr<absl::flat_hash_map<std::string, int64_t>> ParseSpmdOpAttributes(
+    absl::string_view opaque) {
+  HloLexer lexer(opaque);
+  absl::flat_hash_map<std::string, int64_t> attrs;
+  if (lexer.Lex() == TokKind::kEof) {
+    return attrs;
+  }
+  while (true) {
+    if (lexer.GetKind() != TokKind::kAttributeName) {
+      return InvalidArgument("Expects attribute name, %s", opaque);
+    }
+    std::string attr_name = lexer.GetStrVal();
+    if (attrs.contains(attr_name)) {
+      return InvalidArgument("Duplicate attribute %s in %s", attr_name, opaque);
+    }
+    if (lexer.Lex() != TokKind::kInt) {
+      return InvalidArgument("Expects integer attribute value, %s", opaque);
+    }
+    int64_t value = lexer.GetInt64Val();
+    // Reject unsigned [2^63, 2^64 - 1] literals bit-cast to negative int64_t.
+    if (value < 0 && *lexer.GetLoc() != '-') {
+      return InvalidArgument("Integer attribute overflows int64_t, %s", opaque);
+    }
+    attrs.emplace(std::move(attr_name), value);
+    TokKind sep = lexer.Lex();
+    if (sep == TokKind::kEof) {
+      break;
+    }
+    if (sep != TokKind::kComma) {
+      return InvalidArgument("Expects comma or EOF, %s", opaque);
+    }
+    if (lexer.Lex() == TokKind::kEof) {
+      return InvalidArgument("Unexpected trailing comma, %s", opaque);
+    }
+  }
+  return attrs;
+}
+
+namespace {
+
+absl::StatusOr<SpmdWrapConfig> ParseSpmdWrapConfigImpl(
+    const HloInstruction* hlo, bool is_multi_rotate) {
+  const absl::string_view op_name =
+      is_multi_rotate ? "SPMD multi rotate op" : "SPMD wrap op";
+  TF_RET_CHECK(hlo != nullptr && hlo->opcode() == HloOpcode::kCustomCall)
+      << op_name << " must be a custom call";
+  using AttributeMap = absl::flat_hash_map<std::string, int64_t>;
+  ABSL_ASSIGN_OR_RETURN(AttributeMap attrs,
+                   ParseSpmdOpAttributes(hlo->raw_backend_config_string()));
+  auto require_int = [&](absl::string_view key) -> absl::StatusOr<int64_t> {
+    auto it = attrs.find(key);
+    TF_RET_CHECK(it != attrs.end())
+        << "No " << key << " attribute in " << op_name;
+    return it->second;
+  };
+  SpmdWrapConfig config;
+  ABSL_ASSIGN_OR_RETURN(config.dimension, require_int("dimension"));
+  ABSL_ASSIGN_OR_RETURN(config.left_amount, require_int("left_amount"));
+  ABSL_ASSIGN_OR_RETURN(config.right_amount, require_int("right_amount"));
+  if (is_multi_rotate) {
+    ABSL_ASSIGN_OR_RETURN(config.bufferize, require_int("bufferize"));
+  }
+  if (auto it = attrs.find("input_size"); it != attrs.end()) {
+    config.input_size = it->second;
+  }
+  const size_t expected_attrs =
+      (is_multi_rotate ? 4 : 3) + (config.input_size.has_value() ? 1 : 0);
+  TF_RET_CHECK(attrs.size() == expected_attrs)
+      << "Unexpected attribute in " << op_name;
+  TF_RET_CHECK(config.left_amount >= 0 && config.right_amount >= 0)
+      << (is_multi_rotate ? "Rotate" : "Wrap")
+      << " amounts must be non-negative in " << op_name;
+  TF_RET_CHECK(hlo->operand_count() == 1)
+      << op_name << " requires exactly one operand";
+  const Shape& input_shape = hlo->operand(0)->shape();
+  TF_RET_CHECK(input_shape.IsArray() && config.dimension >= 0 &&
+               config.dimension <
+                   static_cast<int64_t>(input_shape.dimensions().size()))
+      << op_name << " requires a valid array operand and dimension";
+  const int64_t operand_dim = input_shape.dimensions(config.dimension);
+  if (config.input_size.has_value()) {
+    TF_RET_CHECK(*config.input_size > 0 && *config.input_size <= operand_dim)
+        << op_name << " input_size must be in (0, operand_dim]";
+  }
+  if (is_multi_rotate) {
+    TF_RET_CHECK(config.left_amount <=
+                 std::numeric_limits<int64_t>::max() - config.right_amount)
+        << "Rotate amounts overflow in " << op_name;
+    TF_RET_CHECK(hlo->shape().IsTuple() && !hlo->shape().tuple_shapes().empty())
+        << op_name << " requires a non-empty tuple output";
+    TF_RET_CHECK(
+        static_cast<uint64_t>(hlo->shape().tuple_shapes().size() - 1) ==
+        static_cast<uint64_t>(config.left_amount + config.right_amount))
+        << op_name << " tuple arity must equal left_amount + right_amount + 1";
+    for (const Shape& result : hlo->shape().tuple_shapes()) {
+      TF_RET_CHECK(ShapeUtil::Compatible(result, input_shape))
+          << op_name << " result must match operand shape";
+    }
+    return config;
+  }
+  const Shape& output_shape = hlo->shape();
+  TF_RET_CHECK(output_shape.IsArray() &&
+               config.dimension <
+                   static_cast<int64_t>(output_shape.dimensions().size()))
+      << op_name << " requires a valid array output and dimension";
+  Shape expected_output = input_shape;
+  expected_output.set_dimensions(config.dimension,
+                                 output_shape.dimensions(config.dimension));
+  TF_RET_CHECK(ShapeUtil::Compatible(expected_output, output_shape))
+      << op_name << " can only change the wrap dimension";
+  const int64_t wrap_growth = output_shape.dimensions(config.dimension) -
+                              config.LogicalInputSize(input_shape);
+  if (config.input_size.has_value()) {
+    TF_RET_CHECK(wrap_growth >= config.left_amount &&
+                 wrap_growth - config.left_amount >= config.right_amount)
+        << op_name << " result size is smaller than its wrap amounts";
+  } else {
+    TF_RET_CHECK(wrap_growth >= config.left_amount &&
+                 wrap_growth - config.left_amount == config.right_amount)
+        << op_name << " result size does not match its wrap amounts";
+  }
+  return config;
+}
+
+}  // namespace
+
+absl::StatusOr<SpmdWrapConfig> ParseSpmdWrapConfig(const HloInstruction* hlo) {
+  return ParseSpmdWrapConfigImpl(hlo, /*is_multi_rotate=*/false);
+}
+
+absl::StatusOr<SpmdWrapConfig> ParseSpmdMultiRotateConfig(
+    const HloInstruction* hlo) {
+  return ParseSpmdWrapConfigImpl(hlo, /*is_multi_rotate=*/true);
+}
 
 absl::Status SpmdPartitioningVisitor::HandleCustomCallTopK(
     HloInstruction* hlo) {
@@ -611,28 +756,20 @@ absl::Status SpmdPartitioningVisitor::HandleCustomCallSPMDInternal_RotateRight(
 
 absl::Status SpmdPartitioningVisitor::HandleCustomCallSPMDInternal_MultiRotate(
     HloInstruction* hlo) {
-  ABSL_ASSIGN_OR_RETURN(auto attrs, ParseOpaqueAsAttributes(hlo));
-  auto dim_it = attrs.find("dimension");
-  TF_RET_CHECK(dim_it != attrs.end())
-      << "No dimension attribute in SPMD multi rotate op";
-  int64_t dim = dim_it->second;
+  ABSL_ASSIGN_OR_RETURN(SpmdWrapConfig config, ParseSpmdMultiRotateConfig(hlo));
+  const int64_t dim = config.dimension;
+  const int64_t bufferize = *config.bufferize;
+  const int64_t left_amount = config.left_amount;
+  const int64_t right_amount = config.right_amount;
+  const Shape& full_shape = hlo->shape().tuple_shapes(0);
 
-  auto bufferize_it = attrs.find("bufferize");
-  TF_RET_CHECK(bufferize_it != attrs.end())
-      << "No bufferize attribute in SPMD multi rotate op";
-  int64_t bufferize = bufferize_it->second;
-
-  auto left_amount_it = attrs.find("left_amount");
-  TF_RET_CHECK(left_amount_it != attrs.end())
-      << "No left_amount attribute in SPMD multi rotate op";
-  const int64_t left_amount = left_amount_it->second;
-
-  auto right_amount_it = attrs.find("right_amount");
-  TF_RET_CHECK(right_amount_it != attrs.end())
-      << "No right_amount attribute in SPMD multi rotate op";
-  const int64_t right_amount = right_amount_it->second;
-
+  TF_RET_CHECK(hlo->has_sharding())
+      << "SPMD multi rotate op requires result sharding";
   PartitionedHlo input = GetPartitionedHlo(hlo->operand(0));
+  if (hlo->sharding().IsTuple()) {
+    TF_RET_CHECK(!hlo->sharding().tuple_elements().empty())
+        << "MultiRotate op requires non-empty tuple sharding.";
+  }
   HloSharding element_sharding = hlo->sharding().IsTuple()
                                      ? hlo->sharding().tuple_elements()[0]
                                      : hlo->sharding();
@@ -640,15 +777,14 @@ absl::Status SpmdPartitioningVisitor::HandleCustomCallSPMDInternal_MultiRotate(
   TF_RET_CHECK(!element_sharding.IsReplicatedOrSingleDevice())
       << "MultiRotate op requires sharding along the rotate dimension.";
 
-  const Shape& full_shape = hlo->shape().tuple_shapes(0);
-  const int64_t full_size = full_shape.dimensions(dim);
+  const int64_t operand_dim = hlo->operand(0)->shape().dimensions(dim);
+  const bool has_padded_input = config.input_size.has_value();
+  TF_RET_CHECK(input.hlo()->shape().IsArray() &&
+               dim < input.hlo()->shape().dimensions().size())
+      << "MultiRotate op local input must be an array containing dim.";
   const int64_t shard_size = input.hlo()->shape().dimensions(dim);
-
-  const int64_t participating_shards = CeilOfRatio(full_size, shard_size);
-
-  int64_t post_elements_per_shard =
-      CeilOfRatio(full_size, participating_shards);
-  int64_t post_halo_shard_size = post_elements_per_shard;
+  TF_RET_CHECK(shard_size > 0)
+      << "MultiRotate op requires a positive local shard size.";
 
   int64_t max_start_index = left_amount + right_amount;
 
@@ -664,13 +800,28 @@ absl::Status SpmdPartitioningVisitor::HandleCustomCallSPMDInternal_MultiRotate(
   // This means that we need the first L elements from the right via a
   // halo exchange. Similarly, we need the last R elements from the left via a
   // halo exchange.
+  TF_RET_CHECK(hlo->operand(0)->has_sharding())
+      << "SPMD multi rotate op requires operand sharding";
+  const HloSharding& input_sharding = hlo->operand(0)->sharding();
+  TF_RET_CHECK(!input_sharding.IsTuple() && input_sharding.IsTiled())
+      << "Halo Exchange requires sharding along the wrap dimension.";
+  Shape logical_shape = hlo->operand(0)->shape();
+  if (has_padded_input) {
+    TF_RET_CHECK(hlo->sharding().ExtractSingleSharding() == input_sharding)
+        << "SPMD multi rotate op with input_size requires matching tiled "
+           "sharding";
+    logical_shape.set_dimensions(dim, *config.input_size);
+  }
   ABSL_ASSIGN_OR_RETURN(
       auto super_shard_and_offset,
-      ConstructHaloExchangeSuperShard(hlo->operand(0), dim,
-                                      /*left_amount=*/right_amount,
-                                      /*right_amount=*/left_amount,
-                                      /*handle_last_shard=*/true,
-                                      max_start_index, post_halo_shard_size));
+      ConstructHaloExchangeSuperShard(
+          input.Reshard(input_sharding).hlo(), logical_shape, input_sharding,
+          dim, /*left_amount=*/right_amount, /*right_amount=*/left_amount,
+          /*handle_last_shard=*/true, max_start_index,
+          /*post_halo_shard_size=*/shard_size, /*pad_value=*/nullptr,
+          /*first_shard_uses_pad_value=*/false,
+          has_padded_input ? std::optional<int64_t>(operand_dim)
+                           : std::nullopt));
 
   auto [super_shard, shard_offset] = super_shard_and_offset;
 
@@ -742,9 +893,11 @@ SpmdPartitioningVisitor::ConstructHaloExchangeSuperShard(
     HloSharding element_sharding, int64_t dim, int64_t left_amount,
     int64_t right_amount, bool handle_last_shard, int64_t max_start_index,
     int64_t post_halo_shard_size, HloInstruction* pad_value,
-    bool first_shard_uses_pad_value) {
-  ABSL_RETURN_IF_ERROR(ValidateLocalShardForHaloExchange(local_input, pre_wrap_shape,
-                                                    element_sharding, dim));
+    bool first_shard_uses_pad_value, std::optional<int64_t> padded_input_size) {
+  ABSL_RETURN_IF_ERROR(ValidateLocalShardForHaloExchange(
+      local_input, pre_wrap_shape, element_sharding, dim, padded_input_size));
+  TF_RET_CHECK(left_amount >= 0 && right_amount >= 0)
+      << "Halo amounts must be non-negative";
 
   const int64_t full_pre_wrap_size = pre_wrap_shape.dimensions(dim);
   const int64_t shard_size = local_input->shape().dimensions(dim);
@@ -752,10 +905,12 @@ SpmdPartitioningVisitor::ConstructHaloExchangeSuperShard(
   const int64_t participating_shards =
       CeilOfRatio(full_pre_wrap_size, shard_size);
 
-  bool divisible_by_participating_shards =
-      full_pre_wrap_size % participating_shards == 0;
+  // When padded beyond CeilOfRatio(full_pre_wrap_size, P), the last
+  // participating shard is partial unless full_pre_wrap_size is a multiple of
+  // shard_size.
+  bool last_shard_is_full = full_pre_wrap_size % shard_size == 0;
 
-  if (divisible_by_participating_shards || !handle_last_shard) {
+  if (last_shard_is_full || !handle_last_shard) {
     TF_RET_CHECK(left_amount <= shard_size)
         << "Left amount must be entirely within a shard";
     TF_RET_CHECK(right_amount <= shard_size)
@@ -814,7 +969,8 @@ SpmdPartitioningVisitor::ConstructHaloExchangeSuperShard(
 
   PrimitiveType offset_type =
       (full_pre_wrap_size >= std::numeric_limits<int32_t>::max() ||
-       shard_size >= std::numeric_limits<int32_t>::max())
+       shard_size >= std::numeric_limits<int32_t>::max() ||
+       shard_size > std::numeric_limits<int32_t>::max() - left_amount)
           ? S64
           : S32;
   HloInstruction* zero_offset = b_.AddInstruction(
@@ -856,7 +1012,7 @@ SpmdPartitioningVisitor::ConstructHaloExchangeSuperShard(
                                      local_input->shape().dimensions().end());
 
     HloInstruction* slice_to_send = nullptr;
-    if (divisible_by_participating_shards || !handle_last_shard) {
+    if (last_shard_is_full || !handle_last_shard) {
       std::vector<int64_t> start_indices(pre_wrap_shape.dimensions().size(), 0);
       std::vector<int64_t> strides(pre_wrap_shape.dimensions().size(), 1);
       start_indices[dim] = shard_size - left_amount;
@@ -900,7 +1056,7 @@ SpmdPartitioningVisitor::ConstructHaloExchangeSuperShard(
     result_right_padding = 0;
   }
 
-  if (divisible_by_participating_shards || !handle_last_shard) {
+  if (last_shard_is_full || !handle_last_shard) {
     std::vector<HloInstruction*> concat_ops;
     if (left_halo) {
       if (first_shard_uses_pad_value) {
@@ -1339,9 +1495,10 @@ absl::Status SpmdPartitioningVisitor::HandleCustomCallSPMDInternal_MultiPad(
 absl::StatusOr<HloInstruction*> SpmdPartitioningVisitor::EmitWrapOnLocalShard(
     HloInstruction* local_input, const Shape& pre_wrap_shape,
     const HloSharding& element_sharding, int64_t dim, int64_t left_amount,
-    int64_t right_amount) {
-  ABSL_RETURN_IF_ERROR(ValidateLocalShardForHaloExchange(local_input, pre_wrap_shape,
-                                                    element_sharding, dim));
+    int64_t right_amount, std::optional<int64_t> padded_input_size,
+    std::optional<int64_t> padded_output_size) {
+  ABSL_RETURN_IF_ERROR(ValidateLocalShardForHaloExchange(
+      local_input, pre_wrap_shape, element_sharding, dim, padded_input_size));
   TF_RET_CHECK(left_amount >= 0 && right_amount >= 0)
       << "Wrap amounts must be non-negative in SPMD wrap op";
   const int64_t full_pre_wrap_size = pre_wrap_shape.dimensions(dim);
@@ -1360,40 +1517,51 @@ absl::StatusOr<HloInstruction*> SpmdPartitioningVisitor::EmitWrapOnLocalShard(
 
   const int64_t post_wrap_size =
       full_pre_wrap_size + left_amount + right_amount;
+  if (padded_output_size.has_value()) {
+    TF_RET_CHECK(*padded_output_size >= post_wrap_size)
+        << "Padded output size is smaller than post-wrap size in SPMD wrap op";
+  }
   Shape post_wrap_shape = pre_wrap_shape;
-  post_wrap_shape.set_dimensions(dim, post_wrap_size);
+  post_wrap_shape.set_dimensions(dim,
+                                 padded_output_size.value_or(post_wrap_size));
   const int64_t post_wrap_shard_size =
       MakePartitionedShape(post_wrap_shape, element_sharding).dimensions(dim);
-  int64_t max_start_index =
-      (post_wrap_shard_size - shard_size) * (participating_shards - 1);
   const int64_t active_output_shards =
       CeilOfRatio(post_wrap_size, post_wrap_shard_size);
-  const int64_t last_active_shard = active_output_shards - 1;
-  // Result shards are longer than operand shards, so each active result shard
-  // starts further into its super shard than the previous one. Bound the right
-  // halo by the active result shards; trailing all-padding shards are filled by
-  // `result_right_padding`.
   int64_t right_halo_amount = right_amount;
-  if (last_active_shard > 0) {
-    right_halo_amount = std::max(
-        right_halo_amount,
-        last_active_shard * (post_wrap_shard_size - shard_size) - left_amount);
-  }
-  if (last_active_shard < participating_shards - 1) {
-    right_halo_amount = std::max(
-        right_halo_amount,
-        post_wrap_size - (last_active_shard + 1) * shard_size - left_amount);
+  if (post_wrap_shard_size >= shard_size) {
+    const int64_t last_active_shard = active_output_shards - 1;
+    // Result shards are at least as long as operand shards, so each active
+    // result shard starts at or further into its super shard than the previous
+    // one. Bound the right halo by the active result shards; trailing
+    // all-padding shards are filled by `result_right_padding`.
+    if (last_active_shard > 0) {
+      right_halo_amount =
+          std::max(right_halo_amount,
+                   last_active_shard * (post_wrap_shard_size - shard_size) -
+                       left_amount);
+    }
+    if (last_active_shard < participating_shards - 1) {
+      right_halo_amount = std::max(
+          right_halo_amount,
+          post_wrap_size - (last_active_shard + 1) * shard_size - left_amount);
+    }
   }
   // The super shard below only reaches the adjacent operand shards, the last of
   // which may be partial, and lays the result out over the shards that hold
   // operand data.
   const int64_t last_shard_size =
       full_pre_wrap_size - (participating_shards - 1) * shard_size;
-  const bool fits_super_shard =
-      post_wrap_shard_size ==
-          CeilOfRatio(post_wrap_size, participating_shards) &&
-      left_amount <= last_shard_size && right_halo_amount <= last_shard_size;
+  const bool fits_super_shard = post_wrap_shard_size >= shard_size &&
+                                active_output_shards <= participating_shards &&
+                                left_amount <= last_shard_size &&
+                                right_halo_amount <= last_shard_size;
   if (!fits_super_shard) {
+    // ExchangeHaloCompact stores per-shard slice offsets and padding bounds in
+    // int32_t tables.
+    TF_RET_CHECK(std::max(shard_size, post_wrap_shard_size) <=
+                 std::numeric_limits<int32_t>::max())
+        << "Compact wrap requires S32-representable shard sizes";
     HloInstruction* partition_id = MakePartitioningState().partition_id;
     HloInstruction* shard_ordinal =
         MakeTiledPartitionOrdinals(element_sharding, partition_id, &b_)[dim];
@@ -1468,26 +1636,40 @@ absl::StatusOr<HloInstruction*> SpmdPartitioningVisitor::EmitWrapOnLocalShard(
     }
     return result;
   }
+  const int64_t shard_delta = post_wrap_shard_size - shard_size;
+  const int64_t max_start_index = shard_delta * (participating_shards - 1);
   ABSL_ASSIGN_OR_RETURN(
       auto super_shard_and_offset,
       ConstructHaloExchangeSuperShard(
           local_input, pre_wrap_shape, element_sharding, dim, left_amount,
           right_halo_amount, /*handle_last_shard=*/true, max_start_index,
-          post_wrap_shard_size));
+          post_wrap_shard_size, /*pad_value=*/nullptr,
+          /*first_shard_uses_pad_value=*/false, padded_input_size));
   auto&& [super_shard, shard_offset] = super_shard_and_offset;
+  const PrimitiveType offset_type =
+      (max_start_index > std::numeric_limits<int32_t>::max() ||
+       shard_delta > std::numeric_limits<int32_t>::max())
+          ? S64
+          : S32;
   HloInstruction* zero_offset = b_.AddInstruction(
-      HloInstruction::CreateConstant(LiteralUtil::CreateR0<int32_t>(0)));
+      HloInstruction::CreateConstant(LiteralUtil::CreateR0(offset_type, 0)));
 
   Shape slice_shape = super_shard->shape();
   slice_shape.set_dimensions(dim, post_wrap_shard_size);
 
+  HloInstruction* typed_shard_offset = shard_offset;
+  if (typed_shard_offset->shape().element_type() != offset_type) {
+    typed_shard_offset = b_.AddInstruction(HloInstruction::CreateConvert(
+        ShapeUtil::ChangeElementType(typed_shard_offset->shape(), offset_type),
+        typed_shard_offset));
+  }
   HloInstruction* shard_size_change =
       b_.AddInstruction(HloInstruction::CreateConstant(
-          LiteralUtil::CreateR0<int32_t>(post_wrap_shard_size - shard_size)));
+          LiteralUtil::CreateR0(offset_type, shard_delta)));
 
-  HloInstruction* start = b_.AddInstruction(
-      HloInstruction::CreateBinary(shard_offset->shape(), HloOpcode::kMultiply,
-                                   shard_offset, shard_size_change));
+  HloInstruction* start = b_.AddInstruction(HloInstruction::CreateBinary(
+      typed_shard_offset->shape(), HloOpcode::kMultiply, typed_shard_offset,
+      shard_size_change));
 
   std::vector<HloInstruction*> start_indices(pre_wrap_shape.dimensions().size(),
                                              zero_offset);
@@ -1503,41 +1685,30 @@ absl::StatusOr<HloInstruction*> SpmdPartitioningVisitor::EmitWrapOnLocalShard(
 
 absl::Status SpmdPartitioningVisitor::HandleCustomCallSPMDInternal_Wrap(
     HloInstruction* hlo) {
-  ABSL_ASSIGN_OR_RETURN(auto attrs, ParseOpaqueAsAttributes(hlo));
-  auto dim_it = attrs.find("dimension");
-  TF_RET_CHECK(dim_it != attrs.end())
-      << "No dimension attribute in SPMD wrap op";
-  int64_t dim = dim_it->second;
-
-  auto left_amount_it = attrs.find("left_amount");
-  TF_RET_CHECK(left_amount_it != attrs.end())
-      << "No left_amount attribute in SPMD wrap op";
-  int64_t left_amount = left_amount_it->second;
-
-  auto right_amount_it = attrs.find("right_amount");
-  TF_RET_CHECK(right_amount_it != attrs.end())
-      << "No right_amount attribute in SPMD wrap op";
-  int64_t right_amount = right_amount_it->second;
-
+  ABSL_ASSIGN_OR_RETURN(SpmdWrapConfig config, ParseSpmdWrapConfig(hlo));
   const HloInstruction* input_operand = hlo->operand(0);
-  TF_RET_CHECK(left_amount >= 0 && right_amount >= 0)
-      << "Wrap amounts must be non-negative in SPMD wrap op";
-  TF_RET_CHECK(hlo->sharding() == input_operand->sharding())
+  TF_RET_CHECK(hlo->has_sharding() && input_operand->has_sharding() &&
+               hlo->sharding() == input_operand->sharding())
       << "SPMD wrap op input and output shardings must match";
-  const int64_t wrap_growth =
-      hlo->shape().dimensions(dim) - input_operand->shape().dimensions(dim);
-  TF_RET_CHECK(wrap_growth >= left_amount &&
-               wrap_growth - left_amount == right_amount)
-      << "SPMD wrap op result size does not match its wrap amounts";
+  const int64_t dim = config.dimension;
+  const int64_t operand_dim = input_operand->shape().dimensions(dim);
+  const int64_t output_dim = hlo->shape().dimensions(dim);
+  const bool has_padded_input = config.input_size.has_value();
   const HloSharding& element_sharding = input_operand->sharding();
   TF_RET_CHECK(!element_sharding.IsTuple() && element_sharding.IsTiled())
       << "Halo Exchange requires sharding along the wrap dimension.";
+  Shape logical_input_shape = input_operand->shape();
+  logical_input_shape.set_dimensions(
+      dim, config.LogicalInputSize(input_operand->shape()));
   ABSL_ASSIGN_OR_RETURN(
       HloInstruction * result,
       EmitWrapOnLocalShard(
           GetPartitionedHlo(input_operand).Reshard(element_sharding).hlo(),
-          input_operand->shape(), element_sharding, dim, left_amount,
-          right_amount));
+          logical_input_shape, element_sharding, dim, config.left_amount,
+          config.right_amount,
+          has_padded_input ? std::optional<int64_t>(operand_dim) : std::nullopt,
+          has_padded_input ? std::optional<int64_t>(output_dim)
+                           : std::nullopt));
 
   SetPartitionedHlo(hlo, result);
   return absl::OkStatus();

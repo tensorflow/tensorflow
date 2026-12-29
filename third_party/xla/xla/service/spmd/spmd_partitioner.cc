@@ -7486,27 +7486,31 @@ class NarrowBoundaryLocalizer {
   absl::StatusOr<HloInstruction*> LocalizeWrap(const HloInstruction* wrap) {
     // The handler of the op has partitioned this wrap under the same sharding,
     // so its halo exchange is known to fit the shards.
-    const HloInstruction* operand = wrap->operand(0);
-    if (!operand->has_sharding() || operand->sharding() != target_sharding_) {
+    absl::StatusOr<SpmdWrapConfig> config = ParseSpmdWrapConfig(wrap);
+    if (!config.ok() || !IsPartitioned(config->dimension)) {
       return nullptr;
     }
-    absl::string_view config = wrap->raw_backend_config_string();
-    std::optional<int64_t> dim = ParseMultiSliceInt(config, "dimension");
-    std::optional<int64_t> left_amount =
-        ParseMultiSliceInt(config, "left_amount");
-    std::optional<int64_t> right_amount =
-        ParseMultiSliceInt(config, "right_amount");
-    if (!dim.has_value() || !left_amount.has_value() ||
-        !right_amount.has_value() || !IsPartitioned(*dim)) {
+    const HloInstruction* operand = wrap->operand(0);
+    if (!operand->has_sharding() || operand->sharding() != target_sharding_) {
       return nullptr;
     }
     ABSL_ASSIGN_OR_RETURN(HloInstruction * local_operand, Localize(operand));
     if (local_operand == nullptr) {
       return nullptr;
     }
+    const int64_t dim = config->dimension;
+    Shape pre_wrap_shape = TiledShapeForHalo(operand->shape());
+    pre_wrap_shape.set_dimensions(dim,
+                                  config->LogicalInputSize(operand->shape()));
+    const bool has_padded_input = config->input_size.has_value();
     return visitor_.EmitWrapOnLocalShard(
-        local_operand, TiledShapeForHalo(operand->shape()), target_sharding_,
-        *dim, *left_amount, *right_amount);
+        local_operand, pre_wrap_shape, target_sharding_, dim,
+        config->left_amount, config->right_amount,
+        has_padded_input
+            ? std::optional<int64_t>(operand->shape().dimensions(dim))
+            : std::nullopt,
+        has_padded_input ? std::optional<int64_t>(wrap->shape().dimensions(dim))
+                         : std::nullopt);
   }
 
   absl::StatusOr<HloInstruction*> LocalizeElementwise(
