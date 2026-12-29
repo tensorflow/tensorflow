@@ -34,6 +34,7 @@ limitations under the License.
 #include "xla/codegen/kernel_spec.h"
 #include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/analysis/hlo_ordering.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/analysis/symbolic_map.h"
@@ -84,19 +85,21 @@ TEST(DefaultWorkItemIndexingMap, MultiDimensionTile) {
   EXPECT_EQ(indexing_map.GetDimensionCount(), 6);
 
   SymbolicMap symbolic_map = indexing_map.GetSymbolicMap();
+  SymbolicExprContext* symbolic_expr_context =
+      GetSymbolicExprContext(&mlir_context);
 
-  SymbolicExpr work_item_sym = CreateDimExpr(0, &mlir_context);
-  SymbolicExpr work_group_sym = CreateDimExpr(3, &mlir_context);
+  SymbolicExpr work_item_sym = CreateDimExpr(0, symbolic_expr_context);
+  SymbolicExpr work_group_sym = CreateDimExpr(3, symbolic_expr_context);
 
   EXPECT_EQ(symbolic_map.GetResult(0), work_group_sym * 3 + work_item_sym);
 
-  SymbolicExpr tile_sym_x = CreateSymbolExpr(0, &mlir_context);
+  SymbolicExpr tile_sym_x = CreateSymbolExpr(0, symbolic_expr_context);
   EXPECT_EQ(symbolic_map.GetResult(1), tile_sym_x);
 
-  SymbolicExpr tile_sym_y = CreateSymbolExpr(1, &mlir_context);
+  SymbolicExpr tile_sym_y = CreateSymbolExpr(1, symbolic_expr_context);
   EXPECT_EQ(symbolic_map.GetResult(2), tile_sym_y);
 
-  SymbolicExpr tile_sym_z = CreateSymbolExpr(2, &mlir_context);
+  SymbolicExpr tile_sym_z = CreateSymbolExpr(2, symbolic_expr_context);
   EXPECT_EQ(symbolic_map.GetResult(3), tile_sym_z);
 }
 

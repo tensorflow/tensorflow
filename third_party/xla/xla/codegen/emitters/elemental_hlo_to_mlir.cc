@@ -70,6 +70,7 @@ limitations under the License.
 #include "xla/codegen/emitters/type_util.h"
 #include "xla/codegen/emitters/utils.h"
 #include "xla/comparison_util.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing_analysis.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/analysis/interval.h"
@@ -228,9 +229,9 @@ absl::StatusOr<SmallVector<Value, 1>> EmitReduce(
     const HloInstruction* instr, ValueRange indices,
     const OperandProvider& operand_provider,
     const CallTargetProvider& call_target_provider, ImplicitLocOpBuilder& b,
-    MLIRContext* mlir_context) {
+    SymbolicExprContext* symbolic_expr_context) {
   HloInstructionIndexing indexing =
-      ComputeOutputToInputIndexing(instr, 0, mlir_context);
+      ComputeOutputToInputIndexing(instr, 0, symbolic_expr_context);
   const IndexingMap& indexing_map = indexing.indexing_maps[0].begin()->map();
 
   SmallVector<Value, 1> init_values;
@@ -263,9 +264,9 @@ absl::StatusOr<SmallVector<Value, 1>> EmitReduceWindow(
     const HloInstruction* instr, ValueRange indices,
     const OperandProvider& operand_provider,
     const CallTargetProvider& call_target_provider, ImplicitLocOpBuilder& b,
-    MLIRContext* mlir_context) {
+    SymbolicExprContext* symbolic_expr_context) {
   HloInstructionIndexing indexing =
-      ComputeOutputToInputIndexing(instr, 0, mlir_context);
+      ComputeOutputToInputIndexing(instr, 0, symbolic_expr_context);
   IndexingMap indexing_map = indexing.indexing_maps[0].begin()->map();
   indexing_map.RescaleSymbols();
 
@@ -504,10 +505,10 @@ SmallVector<SmallVector<Value, 3>, 2> GetInputIndices(
 absl::StatusOr<SmallVector<Value, 1>> EmitPad(
     const HloInstruction* instr, ValueRange indices,
     const OperandProvider& operand_provider, ImplicitLocOpBuilder& b,
-    MLIRContext* mlir_context) {
+    SymbolicExprContext* symbolic_expr_context) {
   auto result_element_type =
       PrimitiveTypeToMlirType(instr->shape().element_type(), b);
-  auto indexing = ComputeOutputToInputIndexing(instr, 0, mlir_context);
+  auto indexing = ComputeOutputToInputIndexing(instr, 0, symbolic_expr_context);
   const IndexingMap& indexing_map = indexing.indexing_maps[0].begin()->map();
   Value is_in_bounds = CheckConstraints(indexing_map, indices, {}, b);
 
@@ -571,11 +572,11 @@ mlir::Type GetAccumulatorType(const HloInstruction* instr,
 absl::StatusOr<SmallVector<Value, 1>> EmitDotLoop(
     const HloInstruction* instr, ValueRange indices,
     const OperandProvider& operand_provider, ImplicitLocOpBuilder& b,
-    MLIRContext* mlir_context) {
+    SymbolicExprContext* symbolic_expr_context) {
   auto result_element_type =
       PrimitiveTypeToMlirType(instr->shape().element_type(), b);
-  HloInstructionIndexing indexing =
-      ComputeOutputToInputIndexing(instr, /*output_id=*/0, mlir_context);
+  HloInstructionIndexing indexing = ComputeOutputToInputIndexing(
+      instr, /*output_id=*/0, symbolic_expr_context);
   const IndexingMap& lhs_indexing_map =
       indexing.indexing_maps.at(0).begin()->map();
   const IndexingMap& rhs_indexing_map =
@@ -646,7 +647,7 @@ absl::StatusOr<SmallVector<Value, 1>> EmitDotLoop(
 absl::StatusOr<SmallVector<Value, 1>> EmitDot(
     const HloInstruction* instr, ValueRange indices,
     const OperandProvider& operand_provider, ImplicitLocOpBuilder& b,
-    MLIRContext* mlir_context) {
+    SymbolicExprContext* symbolic_expr_context) {
   VLOG(10) << "EmitDot: " << instr->ToString();
 
   if (!algorithm_util::IsSupportedByElementalDotEmitter(
@@ -659,15 +660,17 @@ absl::StatusOr<SmallVector<Value, 1>> EmitDot(
   auto* dot = DynCast<HloDotInstruction>(instr);
   TF_RET_CHECK(dot != nullptr);
 
-  return EmitDotLoop(instr, indices, operand_provider, b, mlir_context);
+  return EmitDotLoop(instr, indices, operand_provider, b,
+                     symbolic_expr_context);
 }
 
 absl::StatusOr<SmallVector<Value, 1>> EmitConvolution(
     const HloInstruction* instr, ValueRange indices,
     const OperandProvider& operand_provider, ImplicitLocOpBuilder& b,
-    MLIRContext* mlir_context) {
+    SymbolicExprContext* symbolic_expr_context) {
   VLOG(10) << "EmitConvolution: " << instr->ToString();
-  return EmitDotLoop(instr, indices, operand_provider, b, mlir_context);
+  return EmitDotLoop(instr, indices, operand_provider, b,
+                     symbolic_expr_context);
 }
 
 absl::StatusOr<SmallVector<Value, 1>> EmitParameter(const HloInstruction* instr,
@@ -765,8 +768,9 @@ Value CheckConstraints(const IndexingMap& map, ValueRange dims,
   // Construct an indexing for the constraints, so we can use `apply_indexing`.
   auto input_map = map.GetSymbolicMap();
   IndexingMap constraints_map(
-      SymbolicMap::Get(input_map.GetContext(), input_map.GetNumDims(),
-                       input_map.GetNumSymbols(), expressions),
+      SymbolicMap::Get(input_map.GetSymbolicExprContext(),
+                       input_map.GetNumDims(), input_map.GetNumSymbols(),
+                       expressions),
       map.GetDimVars(), map.GetRangeVars(), map.GetRTVars());
   SmallVector<Value, 1> constraints_values =
       ApplyIndexing(constraints_map, dims, symbols, b);
@@ -788,7 +792,7 @@ namespace {
 absl::StatusOr<SmallVector<Value, 1>> EmitTuple(
     const HloInstruction* instr, ValueRange indices,
     const OperandProvider& operand_provider, ImplicitLocOpBuilder& builder,
-    MLIRContext* mlir_context) {
+    SymbolicExprContext* symbolic_expr_context) {
   const auto* first_shape = &instr->shape().tuple_shapes(0);
   while (first_shape->IsTuple()) {
     first_shape = &first_shape->tuple_shapes(0);
@@ -807,8 +811,8 @@ absl::StatusOr<SmallVector<Value, 1>> EmitTuple(
     }
     if (i > 0 && !ShapeUtil::EqualIgnoringElementType(*first_shape,
                                                       *operand_index_shape)) {
-      auto operand_map =
-          GetBitcastMap(*first_shape, *operand_index_shape, mlir_context);
+      auto operand_map = GetBitcastMap(*first_shape, *operand_index_shape,
+                                       symbolic_expr_context);
       operand_indices = ApplyIndexing(operand_map, indices, {}, builder);
     } else {
       operand_indices = indices;
@@ -882,7 +886,7 @@ bool CanPrecomputeOperandIndices(const HloInstruction* instr) {
 
 SmallVector<SmallVector<Value, 3>, 2> ComputeOperandIndices(
     const HloInstruction* instr, ValueRange indices,
-    ImplicitLocOpBuilder& builder, MLIRContext* mlir_context) {
+    ImplicitLocOpBuilder& builder, SymbolicExprContext* symbolic_expr_context) {
   if (instr->opcode() == HloOpcode::kGetTupleElement) {
     return {SmallVector<Value, 3>(indices.begin(), indices.end())};
   }
@@ -904,8 +908,9 @@ SmallVector<SmallVector<Value, 3>, 2> ComputeOperandIndices(
         instr->operand_count(),
         SmallVector<Value, 3>(indices.begin(), indices.end()));
   }
-  return GetInputIndices(ComputeOutputToInputIndexing(instr, 0, mlir_context),
-                         indices, builder);
+  return GetInputIndices(
+      ComputeOutputToInputIndexing(instr, 0, symbolic_expr_context), indices,
+      builder);
 }
 
 absl::StatusOr<SmallVector<Value, 2>> GetOperands(
@@ -1071,7 +1076,7 @@ absl::StatusOr<SmallVector<Value, 1>> EmitWithDedicatedEmitter(
     const HloInstruction* instr, mlir::func::FuncOp this_fn, ValueRange indices,
     const OperandProvider& operand_provider,
     const CallTargetProvider& call_target_provider,
-    ImplicitLocOpBuilder& builder, MLIRContext* mlir_context) {
+    ImplicitLocOpBuilder& builder, SymbolicExprContext* symbolic_expr_context) {
   switch (instr->opcode()) {
     case HloOpcode::kConcatenate:
       return EmitConcat(instr, indices, operand_provider, builder);
@@ -1079,7 +1084,7 @@ absl::StatusOr<SmallVector<Value, 1>> EmitWithDedicatedEmitter(
       return EmitConstant(instr, indices, builder);
     case HloOpcode::kConvolution:
       return EmitConvolution(instr, indices, operand_provider, builder,
-                             mlir_context);
+                             symbolic_expr_context);
     case HloOpcode::kDynamicSlice:
       return EmitDynamicSlice(instr, indices, operand_provider, builder);
     case HloOpcode::kDynamicUpdateSlice:
@@ -1089,19 +1094,23 @@ absl::StatusOr<SmallVector<Value, 1>> EmitWithDedicatedEmitter(
     case HloOpcode::kIota:
       return EmitIota(instr, indices, builder);
     case HloOpcode::kPad:
-      return EmitPad(instr, indices, operand_provider, builder, mlir_context);
+      return EmitPad(instr, indices, operand_provider, builder,
+                     symbolic_expr_context);
     case HloOpcode::kDot:
-      return EmitDot(instr, indices, operand_provider, builder, mlir_context);
+      return EmitDot(instr, indices, operand_provider, builder,
+                     symbolic_expr_context);
     case HloOpcode::kParameter:
       return EmitParameter(instr, this_fn, indices, builder);
     case HloOpcode::kReduce:
       return EmitReduce(instr, indices, operand_provider, call_target_provider,
-                        builder, mlir_context);
+                        builder, symbolic_expr_context);
     case HloOpcode::kReduceWindow:
       return EmitReduceWindow(instr, indices, operand_provider,
-                              call_target_provider, builder, mlir_context);
+                              call_target_provider, builder,
+                              symbolic_expr_context);
     case HloOpcode::kTuple:
-      return EmitTuple(instr, indices, operand_provider, builder, mlir_context);
+      return EmitTuple(instr, indices, operand_provider, builder,
+                       symbolic_expr_context);
     default:
       return absl::InternalError(
           absl::StrCat("No dedicated emitter for ", instr->ToShortString()));
@@ -1113,7 +1122,7 @@ absl::StatusOr<SmallVector<Value, 1>> HloToMlir(
     llvm::ArrayRef<SmallVector<Value, 3>> operand_indices,
     const OperandProvider& operand_provider,
     const CallTargetProvider& call_target_provider,
-    ImplicitLocOpBuilder& builder, MLIRContext* mlir_context) {
+    ImplicitLocOpBuilder& builder, SymbolicExprContext* symbolic_expr_context) {
   if (kUnsupportedOps.contains(instr->opcode())) {
     return absl::UnimplementedError(
         absl::StrCat("Unsupported: ", instr->ToShortString()));
@@ -1122,7 +1131,7 @@ absl::StatusOr<SmallVector<Value, 1>> HloToMlir(
   if (HasDedicatedEmitter(instr->opcode())) {
     return EmitWithDedicatedEmitter(instr, this_fn, indices, operand_provider,
                                     call_target_provider, builder,
-                                    mlir_context);
+                                    symbolic_expr_context);
   }
 
   // For all other ops the caller precomputes the operand indices (see
@@ -1506,7 +1515,8 @@ class SubgraphConverter {
                     mlir::func::FuncOp this_fn,
                     const CallTargetProvider& call_target_provider,
                     ValueRange parameters, ValueRange indices,
-                    ImplicitLocOpBuilder& builder, MLIRContext* mlir_context)
+                    ImplicitLocOpBuilder& builder,
+                    SymbolicExprContext* symbolic_expr_context)
       : computation_(computation),
         subgraph_(subgraph),
         this_fn_(this_fn),
@@ -1514,7 +1524,7 @@ class SubgraphConverter {
         parameters_(parameters),
         indices_(indices),
         builder_(builder),
-        mlir_context_(mlir_context),
+        symbolic_expr_context_(symbolic_expr_context),
         emit_source_locations_(IsLineInfoEnabled(
             computation.computation().parent()->config().debug_options())),
         provide_operand_fn_(
@@ -1548,7 +1558,7 @@ class SubgraphConverter {
   ValueRange parameters_;
   ValueRange indices_;
   ImplicitLocOpBuilder& builder_;
-  MLIRContext* mlir_context_;
+  SymbolicExprContext* symbolic_expr_context_;
   bool emit_source_locations_;
   absl::node_hash_map<std::pair<const HloInstruction*, std::vector<void*>>,
                       SmallVector<Value>>
@@ -1623,8 +1633,8 @@ absl::StatusOr<SmallVector<Value>> SubgraphConverter::EmitInstruction(
     item.instr = target;
     item.indices.assign(target_indices.begin(), target_indices.end());
     if (CanPrecomputeOperandIndices(target)) {
-      item.operand_indices =
-          ComputeOperandIndices(target, item.indices, builder_, mlir_context_);
+      item.operand_indices = ComputeOperandIndices(
+          target, item.indices, builder_, symbolic_expr_context_);
     } else {
       item.next_operand_index = target->operand_count();
     }
@@ -1655,10 +1665,11 @@ absl::StatusOr<SmallVector<Value>> SubgraphConverter::EmitInstruction(
     workstack.pop_back();
     ScopedInstructionLocation scoped_loc(completed.instr,
                                          emit_source_locations_, builder_);
-    ABSL_ASSIGN_OR_RETURN(auto entry,
-                     HloToMlir(completed.instr, this_fn_, completed.indices,
-                               completed.operand_indices, provide_operand_fn_,
-                               call_target_provider_, builder_, mlir_context_));
+    ABSL_ASSIGN_OR_RETURN(
+        auto entry,
+        HloToMlir(completed.instr, this_fn_, completed.indices,
+                  completed.operand_indices, provide_operand_fn_,
+                  call_target_provider_, builder_, symbolic_expr_context_));
     TF_RET_CHECK(!absl::c_linear_search(entry, nullptr))
         << "Failed to lower " << completed.instr->name();
     CacheInstruction(completed.instr, completed.indices, std::move(entry));
@@ -1727,9 +1738,9 @@ absl::StatusOr<SmallVector<Value>> SubgraphToMlir(
     const PartitionedComputation::Subgraph& subgraph,
     mlir::func::FuncOp this_fn, const CallTargetProvider& call_target_provider,
     ValueRange parameters, ValueRange indices, ImplicitLocOpBuilder& builder,
-    MLIRContext* mlir_context) {
+    SymbolicExprContext* symbolic_expr_context) {
   return SubgraphConverter(computation, subgraph, this_fn, call_target_provider,
-                           parameters, indices, builder, mlir_context)
+                           parameters, indices, builder, symbolic_expr_context)
       .Convert();
 }
 
@@ -1765,7 +1776,8 @@ absl::Status SubgraphToMlirFunction(
   ABSL_ASSIGN_OR_RETURN(
       auto results,
       SubgraphToMlir(computation, subgraph, func, call_target_provider,
-                     parameters, indices, builder, mlir_context));
+                     parameters, indices, builder,
+                     GetSymbolicExprContext(mlir_context)));
   CHECK_EQ(results.size(), func.getResultTypes().size());
 
   for (auto& result : results) {

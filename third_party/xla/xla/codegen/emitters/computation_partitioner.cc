@@ -45,6 +45,7 @@ limitations under the License.
 #include "mlir/Interfaces/DataLayoutInterfaces.h"
 #include "mlir/Support/LLVM.h"
 #include "xla/codegen/emitters/type_util.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing_analysis.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/ir/hlo_computation.h"
@@ -69,7 +70,7 @@ const Shape& TupleShape(const Shape& shape, int index) {
 }
 
 std::vector<IndexingMapSet> ComputeOperandIndexingMaps(
-    const HloInstruction* instr, MLIRContext* mlir_context) {
+    const HloInstruction* instr, SymbolicExprContext* symbolic_expr_context) {
   std::vector<IndexingMapSet> indexing_maps_per_operand;
   // For some ops, there is no indexing map implemented for the operands (e.g.
   // scatter) or there are multiple results and the common iteration space is
@@ -79,12 +80,12 @@ std::vector<IndexingMapSet> ComputeOperandIndexingMaps(
     int64_t num_operands = instr->operand_count();
     indexing_maps_per_operand.reserve(num_operands);
     for (int64_t i = 0; i < num_operands; ++i) {
-      indexing_maps_per_operand.push_back(
-          {CreateIdentityMap(instr->operand(i)->shape(), mlir_context)});
+      indexing_maps_per_operand.push_back({CreateIdentityMap(
+          instr->operand(i)->shape(), symbolic_expr_context)});
     }
   } else {
-    auto operands_indexing =
-        ComputeOutputToInputIndexing(instr, /*output_id=*/0, mlir_context);
+    auto operands_indexing = ComputeOutputToInputIndexing(
+        instr, /*output_id=*/0, symbolic_expr_context);
     operands_indexing.Simplify();
     indexing_maps_per_operand.reserve(operands_indexing.indexing_maps.size());
     for (auto& indexing_maps : operands_indexing.indexing_maps) {
@@ -114,7 +115,7 @@ EpilogueSpecification EpilogueSpecification::FromIdentityIndexing(
   }
   result.roots.push_back(root);
   result.root_indexing.push_back(
-      CreateIdentityMap(root->shape(), mlir_context));
+      CreateIdentityMap(root->shape(), GetSymbolicExprContext(mlir_context)));
   result.heroes.push_back(hero);
   return result;
 }
@@ -209,6 +210,8 @@ PartitionedComputation::PartitionedComputation(
     std::function<bool(const HloInstruction*)> is_subgraph_root)
     : computation_(computation) {
   CHECK_NE(computation, nullptr);
+  SymbolicExprContext* symbolic_expr_context =
+      GetSymbolicExprContext(mlir_context);
 
   auto pre_order = computation->MakeInstructionPostOrder();
   absl::c_reverse(pre_order);
@@ -253,7 +256,8 @@ PartitionedComputation::PartitionedComputation(
       instr_subgraph_data.indexings.clear();
       num_ops_per_subgraph.push_back(1);
     }
-    auto operands_indexing = ComputeOperandIndexingMaps(instr, mlir_context);
+    auto operands_indexing =
+        ComputeOperandIndexingMaps(instr, symbolic_expr_context);
     // Iterate over the operands and add the func_ids of the current instruction
     // to their HloSubgraphIndexing and compute the indexing maps.
     for (auto [operand_instr, operand_maps] :
@@ -309,8 +313,9 @@ PartitionedComputation::PartitionedComputation(
             root_indexing.push_back(root_indexing.front());
           } else {
             // Bitcast from the first root to the target shape.
-            root_indexing.push_back(GetBitcastMap(
-                *first_root_shape, instruction->shape(), mlir_context));
+            root_indexing.push_back(GetBitcastMap(*first_root_shape,
+                                                  instruction->shape(),
+                                                  symbolic_expr_context));
           }
         } else {
           first_root_shape = &instruction->shape();
@@ -318,7 +323,7 @@ PartitionedComputation::PartitionedComputation(
             first_root_shape = &first_root_shape->tuple_shapes()[0];
           }
           root_indexing.push_back(
-              CreateIdentityMap(*first_root_shape, mlir_context));
+              CreateIdentityMap(*first_root_shape, symbolic_expr_context));
         }
       }
     }

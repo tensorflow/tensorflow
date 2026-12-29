@@ -53,6 +53,7 @@ limitations under the License.
 #include "xla/codegen/hlo_fusion_utils.h"
 #include "xla/codegen/kernel_spec.h"
 #include "xla/codegen/mlir_kernel_source.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing_analysis.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/ir/hlo_computation.h"
@@ -151,6 +152,8 @@ absl::Status LoopFusionKernelEmitter::EmitEntryFunction(
       EmitWorkGroupIds(builder, work_dimensions_.num_work_groups);
 
   auto indexing = ComputeWorkItemIdToOutputIndexing(&mlir_context_);
+  SymbolicExprContext* symbolic_expr_context =
+      GetSymbolicExprContext(&mlir_context_);
 
   int num_inputs = fusion.fused_instructions_computation()->num_parameters();
   auto output_tensor_args =
@@ -185,7 +188,8 @@ absl::Status LoopFusionKernelEmitter::EmitEntryFunction(
     for (auto [root_shape, tensor, value] :
          llvm::zip(result_shapes, output_tensors, result_scalars)) {
       llvm::SmallVector<mlir::Value> output_indices = emitters::ApplyIndexing(
-          GetBitcastMap(*result_shapes.front(), *root_shape, &mlir_context_),
+          GetBitcastMap(*result_shapes.front(), *root_shape,
+                        symbolic_expr_context),
           map_results, {}, nested_b);
       result_tensors.push_back(nested_b.create<mlir::tensor::InsertOp>(
           value, tensor, output_indices));

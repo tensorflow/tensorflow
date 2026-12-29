@@ -60,6 +60,7 @@ limitations under the License.
 #include "xla/codegen/hlo_fusion_utils.h"
 #include "xla/codegen/kernel_spec.h"
 #include "xla/codegen/mlir_kernel_source.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing_analysis.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
@@ -332,15 +333,18 @@ absl::Status ConcatenateFusionKernelEmitter::EmitEntryFunction(
 
   auto work_item_id_to_input_map =
       ComputeWorkItemIdToOutputIndexing(&mlir_context_);
+  SymbolicExprContext* symbolic_expr_context =
+      GetSymbolicExprContext(&mlir_context_);
   // UseConcatenateFusion requires equal root and hero shapes (layouts
   // included), which should make this indexing equal for every root. The
   // TF_RET_CHECK below guards against that not actually holding.
   auto epilogue_indexing = ComputeEpilogueInputToOutputIndexing(
-      fusion_spec_.fusion_hero(0), fusion_spec_.fusion_root(0), &mlir_context_);
+      fusion_spec_.fusion_hero(0), fusion_spec_.fusion_root(0),
+      symbolic_expr_context);
   for (int64_t i = 1; i < fusion_spec_.fusion_root_count(); ++i) {
     TF_RET_CHECK(ComputeEpilogueInputToOutputIndexing(
                      fusion_spec_.fusion_hero(i), fusion_spec_.fusion_root(i),
-                     &mlir_context_) == epilogue_indexing)
+                     symbolic_expr_context) == epilogue_indexing)
         << "UseConcatenateFusion should have ensured all roots share the same "
            "epilogue indexing";
   }
@@ -371,7 +375,7 @@ absl::Status ConcatenateFusionKernelEmitter::EmitEntryFunction(
     for (auto [operand_index, operand] : llvm::enumerate(concat->operands())) {
       IndexingMap input_to_output_map =
           ComputeInputToOutputIndexing(concat, /*input_id=*/operand_index,
-                                       &mlir_context_)
+                                       symbolic_expr_context)
               .indexing_maps.front()
               .begin()
               ->map();
@@ -464,7 +468,7 @@ ConcatenateFusionKernelEmitter::GetEpilogues(const HloFusionInstruction& fusion,
     epilogue.heroes.push_back(&fusion_spec_.fusion_hero(i).instruction());
     epilogue.roots.push_back(root);
     epilogue.root_indexing.push_back(
-        CreateIdentityMap(root->shape(), mlir_context));
+        CreateIdentityMap(root->shape(), GetSymbolicExprContext(mlir_context)));
   }
   return {std::move(epilogue)};
 }

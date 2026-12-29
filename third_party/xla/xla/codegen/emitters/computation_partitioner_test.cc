@@ -24,6 +24,7 @@ limitations under the License.
 #include "mlir/IR/ImplicitLocOpBuilder.h"
 #include "mlir/IR/Location.h"
 #include "mlir/IR/MLIRContext.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing_analysis.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -248,7 +249,7 @@ TEST_F(ComputationPartitionerTest, Epilogue) {
       /*index_ranges=*/{1, 42},
       {CreateIdentityMap(
           fused_computation->root_instruction()->shape().tuple_shapes(0),
-          &mlir_context_)}};
+          GetSymbolicExprContext(&mlir_context_))}};
   PartitionedComputations fusion(fused_computation, &mlir_context_, {epilogue});
 
   mlir::ImplicitLocOpBuilder builder(mlir::UnknownLoc::get(&mlir_context_),

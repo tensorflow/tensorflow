@@ -49,6 +49,7 @@ limitations under the License.
 #include "xla/codegen/emitters/computation_partitioner.h"
 #include "xla/codegen/emitters/ir/xla_dialect.h"
 #include "xla/codegen/emitters/ir/xla_ops.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/analysis/interval.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
@@ -1533,7 +1534,8 @@ class ElementalHloToMlirEpilogueTest : public ElementalHloToMlirTest {
       epilogue.roots.push_back(entry->GetInstructionWithName("add"));
       epilogue.index_ranges = {2, 16, 17};
       epilogue.root_indexing.push_back(
-          IndexingMap{SymbolicMap::GetMultiDimIdentityMap(3, &mlir_context_)
+          IndexingMap{SymbolicMap::GetMultiDimIdentityMap(
+                          3, GetSymbolicExprContext(&mlir_context_))
                           .GetSubMap({0, 2, 1}),
                       DimVarsFromTensorSizes({2, 17, 17}),
                       {},
@@ -2142,9 +2144,12 @@ TEST_F(ElementalHloToMlirTest, ApplyIndexingPreservesTighterResultRanges) {
   mlir::Value wide_pid = entry->getArgument(0);
   mlir::Value narrow_pid = entry->getArgument(1);
 
+  SymbolicExprContext* symbolic_expr_context =
+      GetSymbolicExprContext(&mlir_context_);
   IndexingMap narrowed_map(
-      SymbolicMap::Get(&mlir_context_, /*num_dimensions=*/1, /*num_symbols=*/0,
-                       {CreateDimExpr(0, &mlir_context_)}),
+      SymbolicMap::Get(symbolic_expr_context, /*num_dimensions=*/1,
+                       /*num_symbols=*/0,
+                       {CreateDimExpr(0, symbolic_expr_context)}),
       {IndexingMap::Variable{{0, 7}, "d0"}}, /*range_vars=*/{}, /*rt_vars=*/{});
 
   // Default (`preserve_result_ranges = false`) folds back to `wide_pid`.

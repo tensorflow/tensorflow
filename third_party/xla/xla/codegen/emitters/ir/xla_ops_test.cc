@@ -40,6 +40,7 @@ limitations under the License.
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/OwningOpRef.h"
 #include "mlir/Parser/Parser.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing/symbolic_map_serialization.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/analysis/indexing_map_serialization.h"
@@ -138,7 +139,7 @@ TEST_F(XLAOpsTest, GetConstraintsForVariables) {
     s0 mod 4 in [0, 1],
     w mod 4 in [0, 2],
   )",
-                               &mlir_context_);
+                               GetSymbolicExprContext(&mlir_context_));
   EXPECT_EQ(VariableConstraintsToString(map),
             R"(x: no constraints
 y: y + w in [0, 4], y mod 32 in [0, 6]
@@ -155,7 +156,7 @@ TEST_F(XLAOpsTest, GetConstraintsForVariablesEmpty) {
     s0 in [0, 32],
     s1 in [0, 1024],
   )",
-                               &mlir_context_);
+                               GetSymbolicExprContext(&mlir_context_));
   EXPECT_EQ(VariableConstraintsToString(map),
             R"(d0: no constraints
 d1: no constraints

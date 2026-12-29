@@ -49,6 +49,7 @@ limitations under the License.
 #include "mlir/Support/WalkResult.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "xla/codegen/emitters/ir/xla_ops.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing_analysis.h"
 #include "xla/layout_util.h"
 #include "xla/shape_util.h"
@@ -232,8 +233,8 @@ Value LinearizeIndex(Location loc, ShapedType type, ValueRange indices,
   }
   auto linear_shape =
       ShapeUtil::MakeShape(U8, {ShapeUtil::ElementsIn(byte_shape)});
-  auto linearized_map =
-      GetBitcastMap(byte_shape, linear_shape, rewriter.getContext());
+  auto linearized_map = GetBitcastMap(
+      byte_shape, linear_shape, GetSymbolicExprContext(rewriter.getContext()));
   mlir::SmallVector<Value> result;
   rewriter.createOrFold<ApplyIndexingOp>(result, loc, indices, ValueRange{},
                                          linearized_map);

@@ -52,6 +52,7 @@ limitations under the License.
 #include "xla/codegen/hlo_fusion_utils.h"
 #include "xla/codegen/kernel_spec.h"
 #include "xla/codegen/mlir_kernel_source.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing_analysis.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
@@ -159,6 +160,8 @@ absl::Status DynamicUpdateSliceKernelEmitter::EmitEntryFunction(
   auto indexing = ComputeWorkItemIdToInputIndexing(&mlir_context_);
   indexing.Simplify();
   indexing.RemoveUnusedSymbols();
+  SymbolicExprContext* symbolic_expr_context =
+      GetSymbolicExprContext(&mlir_context_);
 
   int num_inputs = fusion.fused_instructions_computation()->num_parameters();
   auto output_tensor_args =
@@ -201,9 +204,10 @@ absl::Status DynamicUpdateSliceKernelEmitter::EmitEntryFunction(
           call_targets, entry_function, nested_b);
       // Handle bitcasts under the DUS.
       if (dus_instr->shape() != root.shape()) {
-        update_indices = ApplyIndexing(
-            GetBitcastMap(dus_instr->shape(), root.shape(), &mlir_context_),
-            update_indices, {}, nested_b);
+        update_indices =
+            ApplyIndexing(GetBitcastMap(dus_instr->shape(), root.shape(),
+                                        symbolic_expr_context),
+                          update_indices, {}, nested_b);
       }
       results.push_back(nested_b.create<mlir::tensor::InsertOp>(
           updated_value[0], output, update_indices));
@@ -245,9 +249,10 @@ absl::Status DynamicUpdateSliceKernelEmitter::EmitEntryFunction(
           llvm::SmallVector<mlir::Value> operand_indices(input_indices.begin(),
                                                          input_indices.end());
           if (dus_instr->shape() != root.shape()) {
-            operand_indices = ApplyIndexing(
-                GetBitcastMap(root.shape(), dus_instr->shape(), &mlir_context_),
-                operand_indices, {}, copy_b);
+            operand_indices =
+                ApplyIndexing(GetBitcastMap(root.shape(), dus_instr->shape(),
+                                            symbolic_expr_context),
+                              operand_indices, {}, copy_b);
           }
           auto base_val = ProvideParameter(
               root_computation, dus_instr, /*operand_index=*/0, operand_indices,

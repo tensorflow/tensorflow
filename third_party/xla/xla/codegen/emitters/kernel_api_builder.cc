@@ -48,6 +48,7 @@ limitations under the License.
 #include "xla/codegen/emitters/type_util.h"
 #include "xla/codegen/kernel_spec.h"
 #include "xla/frontend_attributes.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/analysis/interval.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
@@ -251,13 +252,15 @@ IndexingMap GetDefaultWorkItemIndexingMap(const WorkDimensions& work_dimensions,
       num_work_items.y * num_work_groups.y,
       num_work_items.z * num_work_groups.z};
 
-  SymbolicExpr c0 = CreateSymbolicConstant(0, mlir_context);
+  SymbolicExprContext* symbolic_expr_context =
+      GetSymbolicExprContext(mlir_context);
+  SymbolicExpr c0 = CreateSymbolicConstant(0, symbolic_expr_context);
   uint64_t stride = 1;
   SymbolicExpr linear_index = c0;
   // Reverse to get minor to major order.
   for (auto [idx, dim] : llvm::enumerate(llvm::reverse(work_tile_dimensions))) {
     uint64_t symbol_index = work_tile_dimensions.size() - idx;
-    auto tile_coord = CreateSymbolExpr(symbol_index, mlir_context);
+    auto tile_coord = CreateSymbolExpr(symbol_index, symbolic_expr_context);
     auto tile_component = tile_coord * stride;
 
     linear_index = linear_index + tile_component;
@@ -274,9 +277,10 @@ IndexingMap GetDefaultWorkItemIndexingMap(const WorkDimensions& work_dimensions,
   // loop emitter doesn't support. This is safe, since the latter CHECK fails
   // if its assumptions are not fulfilled.
   for (int i = 0; i < 3; ++i) {
-    auto coord = CreateDimExpr(kIndexingMapWorkItemDims[i], mlir_context) +
-                 CreateDimExpr(kIndexingMapWorkGroupDims[i], mlir_context) *
-                     work_item_array[i];
+    auto coord =
+        CreateDimExpr(kIndexingMapWorkItemDims[i], symbolic_expr_context) +
+        CreateDimExpr(kIndexingMapWorkGroupDims[i], symbolic_expr_context) *
+            work_item_array[i];
     auto linear_component = coord * stride;
     linear_index = linear_index + linear_component;
     stride *= total_item_array[i];
@@ -286,7 +290,7 @@ IndexingMap GetDefaultWorkItemIndexingMap(const WorkDimensions& work_dimensions,
   // chunk.
   uint64_t items_per_chunk = stride;
 
-  SymbolicExpr chunk_id = CreateSymbolExpr(0, mlir_context);
+  SymbolicExpr chunk_id = CreateSymbolExpr(0, symbolic_expr_context);
   linear_index = chunk_id * items_per_chunk + linear_index;
 
   // See IndexUtil::LinearIndexToMultidimensionalIndex.
@@ -311,7 +315,7 @@ IndexingMap GetDefaultWorkItemIndexingMap(const WorkDimensions& work_dimensions,
   size_t range_vars_size = range_vars.size();
 
   IndexingMap indexing_map(
-      SymbolicMap::Get(mlir_context, /*num_dimensions=*/6,
+      SymbolicMap::Get(symbolic_expr_context, /*num_dimensions=*/6,
                        /*num_symbols=*/range_vars_size, output_dims),
       std::move(dim_vars), std::move(range_vars),
       /*rt_vars=*/{});
