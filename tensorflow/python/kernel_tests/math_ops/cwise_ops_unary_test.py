@@ -862,6 +862,7 @@ class UnaryOpTest(test.TestCase):
         # Always check the full array including boundary/pole values.
         self.assertAllClose(expected, y_val)
 
+  @test_util.run_in_graph_and_eager_modes(use_gpu=False)
   def testDigammaSignedZero(self):
     # Long enough to reach packetOp on devices with a packet digamma.
     x = np.tile([0.0, -0.0], 16)
