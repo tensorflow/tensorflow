@@ -20,6 +20,7 @@ limitations under the License.
 #endif  // !defined(_WIN32)
 
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -28,6 +29,7 @@ limitations under the License.
 #include "absl/base/attributes.h"
 #include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_map.h"
+#include "absl/log/check.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/status_matchers.h"
@@ -337,6 +339,35 @@ TEST_P(SharedObjectLinkerTest, NonRelocatableObjectIsError) {
                                /*allow_msan_symbols=*/false),
               StatusIs(absl::StatusCode::kInvalidArgument,
                        HasSubstr("not a relocatable ELF object")));
+}
+
+// Returns the raw bytes of each registered `llvm::Target`, since it doesn't
+// expose everything that can be registered (e.g. there's no `hasAsmPrinter`).
+std::vector<std::string> SnapshotLlvmTargets() {
+  std::vector<std::string> targets;
+  for (const llvm::Target& target : llvm::TargetRegistry::targets()) {
+    targets.emplace_back(reinterpret_cast<const char*>(&target),
+                         sizeof(target));
+  }
+  return targets;
+}
+
+// Runs in a subprocess, since only the first link in a process can change the
+// registered targets.
+TEST(SharedObjectLinkerDeathTest, LinkDoesNotRegisterLlvmTargets) {
+  EXPECT_EXIT(
+      {
+        const std::vector<std::string> targets_before = SnapshotLlvmTargets();
+        if (!IsLlvmTargetAvailable(kX86_64)) {
+          std::exit(0);
+        }
+        CHECK_OK(LinkSharedObject({}, {}, kX86_64,
+                                  /*allow_msan_symbols=*/false)
+                     .status());
+        CHECK(SnapshotLlvmTargets() == targets_before);
+        std::exit(0);
+      },
+      ::testing::ExitedWithCode(0), "");
 }
 
 INSTANTIATE_TEST_SUITE_P(Targets, SharedObjectLinkerTest,

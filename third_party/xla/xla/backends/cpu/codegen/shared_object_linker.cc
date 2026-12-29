@@ -80,7 +80,17 @@ namespace {
 // false and we stop using it for the rest of the process.
 ABSL_CONST_INIT absl::Mutex lld_mutex(absl::kConstInit);
 bool lld_unusable ABSL_GUARDED_BY(lld_mutex) = false;
-bool asm_parsers_initialized ABSL_GUARDED_BY(lld_mutex) = false;
+
+// lld registers all LLVM targets every time it runs. That isn't thread-safe,
+// so we register them first, before main(), while there should only be one
+// thread.
+[[maybe_unused]] const bool kLlvmTargetsRegistered = [] {
+  llvm::InitializeAllTargets();
+  llvm::InitializeAllTargetMCs();
+  llvm::InitializeAllAsmPrinters();
+  llvm::InitializeAllAsmParsers();
+  return true;
+}();
 
 // Defined by lld itself for GOT-relative relocations.
 constexpr absl::string_view kGlobalOffsetTable = "_GLOBAL_OFFSET_TABLE_";
@@ -215,11 +225,6 @@ absl::StatusOr<std::string> EmitImportTrampolines(
   ABSL_ASSIGN_OR_RETURN(std::string assembly, ImportTrampolinesAsm(imports, triple));
 
   absl::MutexLock lock(lld_mutex);
-  if (!asm_parsers_initialized) {
-    llvm::InitializeAllAsmParsers();
-    asm_parsers_initialized = true;
-  }
-
   ABSL_ASSIGN_OR_RETURN(std::unique_ptr<llvm::TargetMachine> target_machine,
                    IrCompiler::InferTargetMachine(
                        llvm::TargetOptions(), llvm::CodeGenOptLevel::None,

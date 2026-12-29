@@ -895,6 +895,7 @@ cc_library(
         "@llvm-project//lld:Common",
         "@llvm-project//lld:ELF",  # buildcleaner: keep
         "@llvm-project//llvm:AllTargetsAsmParsers",  # buildcleaner: keep
+        "@llvm-project//llvm:AllTargetsCodeGens",  # buildcleaner: keep
         "@llvm-project//llvm:Object",
         "@llvm-project//llvm:Support",
         "@llvm-project//llvm:Target",
@@ -917,6 +918,7 @@ xla_cc_test(
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/cleanup",
         "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/log:check",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:status_matchers",
