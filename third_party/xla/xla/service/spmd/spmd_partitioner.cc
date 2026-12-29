@@ -3405,6 +3405,95 @@ absl::Status SpmdPartitioningVisitor::HandleConcatenate(HloInstruction* hlo) {
                                               {hlo->concatenate_dimension()});
 }
 
+namespace {
+
+struct PreSlicedOperand {
+  PartitionedHlo operand;
+  std::vector<int64_t> starts;
+  std::vector<int64_t> limits;
+  std::vector<int64_t> strides;
+};
+
+// Slices unpartitioned dimensions locally before windowed halo exchange on
+// partitioned dimensions so halo exchanges only transfer the sliced extent.
+std::optional<PreSlicedOperand> MaybePreSliceUnpartitionedDims(
+    const Shape& shape, absl::Span<const int64_t> slice_starts,
+    absl::Span<const int64_t> slice_limits,
+    absl::Span<const int64_t> slice_strides, const HloSharding& sharding,
+    const PartitionedHlo& resharded_operand, SpmdBuilder* b) {
+  if (resharded_operand.state().module == nullptr ||
+      !resharded_operand.state()
+           .module->config()
+           .debug_options()
+           .xla_enable_enzyme_comms_opt() ||
+      !sharding.IsTiled() || shape.is_dynamic() ||
+      resharded_operand.base_shape().is_dynamic() ||
+      resharded_operand.hlo()->shape().is_dynamic()) {
+    return std::nullopt;
+  }
+
+  const int64_t rank = shape.dimensions().size();
+  bool has_unpartitioned_slice = false;
+  bool has_partitioned_slice = false;
+  for (int64_t d = 0; d < rank; ++d) {
+    if (slice_starts[d] == 0 &&
+        slice_limits[d] == resharded_operand.base_shape().dimensions(d) &&
+        slice_strides[d] == 1) {
+      continue;
+    }
+    if (sharding.dimension(d) == 1) {
+      has_unpartitioned_slice = true;
+    } else {
+      has_partitioned_slice = true;
+    }
+  }
+  if (!has_unpartitioned_slice || !has_partitioned_slice) {
+    return std::nullopt;
+  }
+
+  PartitionedHlo::ReshardCache::PreSliceKey pre_slice_key{
+      std::vector<int64_t>(rank, 0),
+      std::vector<int64_t>(
+          resharded_operand.hlo()->shape().dimensions().begin(),
+          resharded_operand.hlo()->shape().dimensions().end()),
+      std::vector<int64_t>(rank, 1)};
+  std::vector<int64_t> rem_starts(slice_starts.begin(), slice_starts.end());
+  std::vector<int64_t> rem_limits(slice_limits.begin(), slice_limits.end());
+  std::vector<int64_t> rem_strides(slice_strides.begin(), slice_strides.end());
+  Shape pre_base_shape = resharded_operand.base_shape();
+  Shape pre_shard_shape = resharded_operand.hlo()->shape();
+  for (int64_t d = 0; d < rank; ++d) {
+    if (sharding.dimension(d) != 1) {
+      continue;
+    }
+    pre_slice_key.starts[d] = slice_starts[d];
+    pre_slice_key.limits[d] = slice_limits[d];
+    pre_slice_key.strides[d] = slice_strides[d];
+    pre_base_shape.set_dimensions(d, shape.dimensions(d));
+    pre_shard_shape.set_dimensions(d, shape.dimensions(d));
+    rem_starts[d] = 0;
+    rem_limits[d] = shape.dimensions(d);
+    rem_strides[d] = 1;
+  }
+
+  HloInstruction*& pre_sliced =
+      resharded_operand.state()
+          .reshard_cache->per_hlo_cache[resharded_operand.hlo()]
+          .pre_slice_cache[pre_slice_key];
+  if (pre_sliced == nullptr) {
+    pre_sliced = b->AddInstruction(HloInstruction::CreateSlice(
+        pre_shard_shape, resharded_operand.hlo(), pre_slice_key.starts,
+        pre_slice_key.limits, pre_slice_key.strides));
+    pre_sliced->set_sharding(sharding);
+  }
+  return PreSlicedOperand{PartitionedHlo(pre_sliced, std::move(pre_base_shape),
+                                         resharded_operand.state()),
+                          std::move(rem_starts), std::move(rem_limits),
+                          std::move(rem_strides)};
+}
+
+}  // namespace
+
 absl::StatusOr<std::optional<PartitionedHlo>> HandleSliceHelper(
     const Shape& shape, absl::Span<const int64_t> slice_starts,
     absl::Span<const int64_t> slice_limits,
@@ -3415,9 +3504,20 @@ absl::StatusOr<std::optional<PartitionedHlo>> HandleSliceHelper(
     return std::nullopt;
   }
 
+  PartitionedHlo resharded_operand = poperand.Reshard(sharding);
+  std::optional<PreSlicedOperand> pre_sliced = MaybePreSliceUnpartitionedDims(
+      shape, slice_starts, slice_limits, slice_strides, sharding,
+      resharded_operand, b);
+  if (pre_sliced.has_value()) {
+    resharded_operand = std::move(pre_sliced->operand);
+    slice_starts = pre_sliced->starts;
+    slice_limits = pre_sliced->limits;
+    slice_strides = pre_sliced->strides;
+  }
+
   auto reshard_operand =
       ReshardDataForSlicing(slice_strides, slice_starts, slice_limits,
-                            poperand.Reshard(sharding), sharding, b);
+                            resharded_operand, sharding, b);
   if (!reshard_operand.has_value()) {
     return std::nullopt;
   }
@@ -3428,7 +3528,12 @@ absl::StatusOr<std::optional<PartitionedHlo>> HandleSliceHelper(
   final_operand->set_sharding(sharding);
 
   CHECK_NE(reshard_operand->sharded_input, nullptr);
-  if (final_operand != reshard_operand->sharded_input) {
+  // When pre-slicing ran and windowed resharding produced a new instruction
+  // (not `pre_sliced` itself), it is only cached under `(pre_sliced,
+  // rem_window)` for this exact `shape`, so it cannot collide in reshard_cache
+  // with a different base shape.
+  if (final_operand != reshard_operand->sharded_input ||
+      (pre_sliced.has_value() && final_operand != resharded_operand.hlo())) {
     return PartitionedHlo(final_operand, shape, poperand.state())
         .Reshard(result_sharding);
   }

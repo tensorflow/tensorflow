@@ -465,9 +465,22 @@ class PartitionedHlo {
       absl::flat_hash_map<std::string, std::string> frontend_attributes;
       WindowedInputShardReturnValue result;
     };
+    struct PreSliceKey {
+      std::vector<int64_t> starts;
+      std::vector<int64_t> limits;
+      std::vector<int64_t> strides;
+
+      bool operator==(const PreSliceKey& other) const = default;
+
+      template <typename H>
+      friend H AbslHashValue(H h, const PreSliceKey& key) {
+        return H::combine(std::move(h), key.starts, key.limits, key.strides);
+      }
+    };
     struct PerHloCache {
       absl::flat_hash_map<HloSharding, PartitionedHlo> reshard_cache;
       std::vector<WindowReshardCacheEntry> window_reshard_cache;
+      absl::flat_hash_map<PreSliceKey, HloInstruction*> pre_slice_cache;
     };
     // Use absl::node_hash_map for pointer stability.
     absl::node_hash_map<HloInstruction*, PerHloCache> per_hlo_cache;

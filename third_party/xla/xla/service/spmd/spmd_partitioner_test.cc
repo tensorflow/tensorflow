@@ -4917,6 +4917,153 @@ ENTRY entry {
             op::Shape("f32[63,14,126]")));
 }
 
+TEST_P(SpmdPartitioningTest,
+       SlicePreSlicesUnpartitionedDimsBeforeHaloExchangeWithEnzymeOpt) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule m
+ENTRY e {
+  %p0 = f32[20,16,8] parameter(0), sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  ROOT %sl = f32[4,14,8] slice(%p0), slice={[8:12], [2:16], [0:8]},
+    sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       PartitionAndCheckValues(kHlo, /*num_devices=*/4,
+                                               /*reference_module=*/"",
+                                               /*enable_enzyme_opt=*/true));
+  int64_t cp_count = 0;
+  for (const HloInstruction* inst :
+       module->entry_computation()->instructions()) {
+    if (inst->opcode() == HloOpcode::kCollectivePermute) {
+      ++cp_count;
+      // Halo exchange must only transfer the 4 sliced elements along dim 0,
+      // not all 20 elements of %p0.
+      EXPECT_EQ(inst->shape().dimensions(0), 4);
+    }
+  }
+  EXPECT_GT(cp_count, 0);
+
+  // Default behavior (xla_enable_enzyme_comms_opt=false) is unchanged.
+  ASSERT_OK_AND_ASSIGN(
+      auto default_module,
+      PartitionComputation(kHlo, /*num_devices=*/4, SpmdPartitionerOptions(),
+                           /*enable_enzyme_opt=*/false));
+  int64_t default_cp_count = 0;
+  for (const HloInstruction* inst :
+       default_module->entry_computation()->instructions()) {
+    if (inst->opcode() == HloOpcode::kCollectivePermute) {
+      ++default_cp_count;
+      EXPECT_EQ(inst->shape().dimensions(0), 20);
+    }
+  }
+  EXPECT_GT(default_cp_count, 0);
+}
+
+TEST_P(SpmdPartitioningTest,
+       SlicePreSliceReusesWindowReshardCacheWithEnzymeOpt) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule m
+ENTRY e {
+  %p0 = f32[20,16,8] parameter(0), sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  %sl0 = f32[4,14,8] slice(%p0), slice={[8:12], [2:16], [0:8]},
+    sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  %sl1 = f32[4,14,8] slice(%p0), slice={[8:12], [2:16], [0:8]},
+    sharding={replicated}
+  ROOT %t = (f32[4,14,8], f32[4,14,8]) tuple(%sl0, %sl1),
+    sharding={{devices=[1,2,2]<=[2,2]T(1,0)}, {replicated}}
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> module,
+      PartitionComputation(kHlo, /*num_devices=*/4, SpmdPartitionerOptions(),
+                           /*enable_enzyme_opt=*/true));
+  int64_t pre_slice_count = 0;
+  int64_t cp_count = 0;
+  for (const HloInstruction* inst :
+       module->entry_computation()->instructions()) {
+    if (inst->opcode() == HloOpcode::kSlice &&
+        inst->operand(0)->opcode() == HloOpcode::kParameter) {
+      ++pre_slice_count;
+      EXPECT_EQ(inst->shape().dimensions(0), 4);
+    }
+    if (inst->opcode() == HloOpcode::kCollectivePermute) {
+      ++cp_count;
+      EXPECT_EQ(inst->shape().dimensions(0), 4);
+    }
+  }
+  // Both slices must share the cached pre-slice and the cached windowed
+  // reshard rather than duplicating the pre-slice or halo exchange.
+  EXPECT_EQ(pre_slice_count, 1);
+  EXPECT_EQ(cp_count, 1);
+}
+
+TEST_P(SpmdPartitioningTest,
+       SlicePreSliceNoHaloDoesNotPoisonPreSliceReshardCacheWithEnzymeOpt) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule m
+ENTRY e {
+  %p0 = f32[20,16,8] parameter(0), sharding={devices=[1,4,1]<=[4]}
+  %sl15 = f32[4,15,8] slice(%p0), slice={[8:12], [0:15], [0:8]},
+    sharding={replicated}
+  %sl14 = f32[4,14,8] slice(%p0), slice={[8:12], [0:14], [0:8]},
+    sharding={replicated}
+  ROOT %t = (f32[4,15,8], f32[4,14,8]) tuple(%sl15, %sl14),
+    sharding={{replicated}, {replicated}}
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> module,
+      PartitionComputation(kHlo, /*num_devices=*/4, SpmdPartitionerOptions(),
+                           /*enable_enzyme_opt=*/true));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  EXPECT_THAT(root,
+              op::Tuple(op::Shape("f32[4,15,8]"), op::Shape("f32[4,14,8]")));
+  int64_t pre_slice_count = 0;
+  int64_t all_gather_count = 0;
+  for (const HloInstruction* inst :
+       module->entry_computation()->instructions()) {
+    if (inst->opcode() == HloOpcode::kSlice &&
+        inst->operand(0)->opcode() == HloOpcode::kParameter) {
+      ++pre_slice_count;
+      EXPECT_EQ(inst->shape().dimensions(0), 4);
+    }
+    if (inst->opcode() == HloOpcode::kAllGather) {
+      ++all_gather_count;
+      EXPECT_EQ(inst->shape().dimensions(0), 4);
+    }
+  }
+  EXPECT_EQ(pre_slice_count, 1);
+  // Both slices reuse `pre_sliced` without halo exchange; each must use a
+  // temporary reshard cache so `%sl15`'s `[4,15,8]` replicated reshard does
+  // not poison `reshard_cache[pre_sliced]` for `%sl14`.
+  EXPECT_EQ(all_gather_count, 2);
+}
+
+TEST_P(SpmdPartitioningTest,
+       SlicePreSlicesStridedUnpartitionedDimWithEnzymeOpt) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule m
+ENTRY e {
+  %p0 = f32[20,16,8] parameter(0), sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  ROOT %sl = f32[9,14,8] slice(%p0), slice={[2:20:2], [2:16], [0:8]},
+    sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       PartitionAndCheckValues(kHlo, /*num_devices=*/4,
+                                               /*reference_module=*/"",
+                                               /*enable_enzyme_opt=*/true));
+  int64_t cp_count = 0;
+  for (const HloInstruction* inst :
+       module->entry_computation()->instructions()) {
+    if (inst->opcode() == HloOpcode::kCollectivePermute) {
+      ++cp_count;
+      EXPECT_EQ(inst->shape().dimensions(0), 9);
+    }
+  }
+  EXPECT_GT(cp_count, 0);
+}
+
 TEST_P(SpmdPartitioningTest, SliceAlongPartitionedDimension2) {
   absl::string_view hlo_string = R"(
 HloModule module
@@ -13439,11 +13586,13 @@ TEST_P(SpmdPartitioningTest, DusOfSliceWithEnzymeOpt) {
   auto sharded_dus_in = AllOf(op::Parameter(1), op::Shape("f32[20,768,1528]"));
   EXPECT_THAT(
       root,
-      AllOf(
-          op::Select(
-              op::Or(op::Broadcast(_), op::Broadcast(_)), sharded_dus_in,
-              op::Pad(op::Slice(op::DynamicSlice(sharded_input, _, _, _)), _)),
-          op::Shape("f32[20,768,1528]")));
+      AllOf(op::Select(
+                op::Or(op::Broadcast(_), op::Broadcast(_)), sharded_dus_in,
+                op::Pad(op::DynamicSlice(AllOf(op::Slice(sharded_input),
+                                               op::Shape("f32[19,768,1536]")),
+                                         _, _, _),
+                        _)),
+            op::Shape("f32[20,768,1528]")));
 }
 
 TEST_P(SpmdPartitioningTest, DusOfSliceOfUnshardedTupleElementWithEnzymeOpt) {
@@ -13912,13 +14061,13 @@ TEST_P(SpmdPartitioningTest, DusOfSliceWithEnzymeOpt2) {
   auto sharded_dus_in = AllOf(op::Parameter(1), op::Shape("f32[20,768,1528]"));
   EXPECT_THAT(
       root,
-      AllOf(
-          op::Select(op::Or(op::Broadcast(_), op::Broadcast(_)), sharded_dus_in,
-                     op::Pad(op::Slice(
-
-                                 op::DynamicSlice(sharded_input, _, _, _)),
-                             _)),
-          op::Shape("f32[20,768,1528]")));
+      AllOf(op::Select(
+                op::Or(op::Broadcast(_), op::Broadcast(_)), sharded_dus_in,
+                op::Pad(op::DynamicSlice(AllOf(op::Slice(sharded_input),
+                                               op::Shape("f32[19,768,1536]")),
+                                         _, _, _),
+                        _)),
+            op::Shape("f32[20,768,1528]")));
 }
 
 TEST_P(SpmdPartitioningTest, DusOfReversedSliceOfShardedSourceWithEnzymeOpt) {
