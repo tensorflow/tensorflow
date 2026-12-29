@@ -445,6 +445,49 @@ class ParameterizedTruncatedNormalTest(test.TestCase):
           self.evaluate(samples)
 
   @test_util.run_deprecated_v1
+  @test_util.disable_xla("Tests CPU kernel parameter validation")
+  def testInvalidParametersWithManyShards(self):
+    # When every parallel worker fails, the error must be reported safely
+    # without racing on the kernel status.
+    shape = [100, 10000]
+    cases = [
+        # Invalid parameters (minvals >= maxvals).
+        (1.0, 1.0, 1.0, errors.InvalidArgumentError, "Invalid parameters"),
+        # A NaN mean falls through to the exponential rejection sampler and
+        # never accepts a sample.
+        (
+            np.nan,
+            -1.0,
+            1.0,
+            errors.InternalError,
+            "exponential distribution rejection sampler failed to accept",
+        ),
+    ]
+    with self.session(use_gpu=False), ops.device("/cpu:0"):
+      for means, minvals, maxvals, error, message in cases:
+        sample_op = random_ops.parameterized_truncated_normal(
+            shape=shape,
+            means=means,
+            stddevs=1.0,
+            minvals=minvals,
+            maxvals=maxvals,
+        )
+        sample_op_stateless = (
+            stateless.stateless_parameterized_truncated_normal(
+                shape=shape,
+                seed=[1, 2],
+                means=means,
+                stddevs=1.0,
+                minvals=minvals,
+                maxvals=maxvals,
+            )
+        )
+        for op in [sample_op, sample_op_stateless]:
+          for _ in range(10):
+            with self.assertRaisesRegex(error, message):
+              self.evaluate(op)
+
+  @test_util.run_deprecated_v1
   def testParallelismAdjustment(self):
     # Shape: 101 (which is kDesiredBatchSize + 1).
     # If the size is adjusted incorrectly (e.g. size - 1 mutant), the last
