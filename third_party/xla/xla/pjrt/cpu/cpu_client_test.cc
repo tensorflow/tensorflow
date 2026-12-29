@@ -47,6 +47,7 @@ limitations under the License.
 #include "mlir/Dialect/Func/IR/FuncDialect.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/MLIRContext.h"
+#include "mlir/IR/OwningOpRef.h"
 #include "mlir/Parser/Parser.h"
 #include "xla/backends/cpu/alignment.h"
 #include "xla/backends/cpu/collectives/in_process_collectives.h"
@@ -65,6 +66,7 @@ limitations under the License.
 #include "xla/pjrt/host_memory_spaces.h"
 #include "xla/pjrt/host_to_device_transfer_manager.h"
 #include "xla/pjrt/maybe_owning_mlir_module.h"
+#include "xla/pjrt/mlir_to_hlo.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/pjrt_executable.h"
 #include "xla/pjrt/plugin/xla_cpu/cpu_client_options.h"
@@ -102,6 +104,7 @@ namespace {
 
 using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
+using ::testing::AllOf;
 using ::testing::Each;
 using ::testing::ElementsAre;
 using ::testing::ElementsAreArray;
@@ -3877,6 +3880,114 @@ ENTRY main {
       ASSERT_EQ(override_out[i], expected)
           << "Flushed at index " << i << " with CpuExecuteContext override";
     }
+  }
+}
+
+TEST(PjRtCpuClientTest,
+     ShardyManualComputationPartitionMismatchReportsCompileDiagnostic) {
+  constexpr absl::string_view kShardedManualProgram = R"mlir(
+    module @shmap_mismatch {
+      sdy.mesh @mesh = <["x"=2]>
+      func.func @main(%arg0: tensor<8xf32>) -> tensor<8xf32> {
+        %0 = sdy.manual_computation(%arg0)
+            in_shardings=[<@mesh, [{"x"}]>]
+            out_shardings=[<@mesh, [{"x"}]>]
+            manual_axes={"x"} (%arg1: tensor<4xf32>) {
+          %1 = stablehlo.add %arg1, %arg1 : tensor<4xf32>
+          sdy.return %1 : tensor<4xf32>
+        } : (tensor<8xf32>) -> tensor<8xf32> loc("shmap_repro.py":42:7)
+        return %0 : tensor<8xf32>
+      }
+    })mlir";
+
+  CpuClientOptions cpu_options;
+  cpu_options.cpu_device_count = 4;
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetPjRtCpuClient(std::move(cpu_options)));
+
+  auto compile_mlir = [&](absl::string_view program, int num_replicas,
+                          int num_partitions, bool use_tuple_args,
+                          bool enable_hlo_sharding_v3)
+      -> absl::StatusOr<std::unique_ptr<PjRtLoadedExecutable>> {
+    auto context = std::make_unique<mlir::MLIRContext>();
+    ABSL_ASSIGN_OR_RETURN(mlir::OwningOpRef<mlir::ModuleOp> mlir_module,
+                     ParseMlirModuleString(program, *context));
+    CompileOptions options;
+    options.parameter_is_tupled_arguments = use_tuple_args;
+    ExecutableBuildOptions& build_options = options.executable_build_options;
+    build_options.set_num_replicas(num_replicas);
+    build_options.set_num_partitions(num_partitions);
+    build_options.set_use_spmd_partitioning(true);
+    build_options.set_use_shardy_partitioner(true);
+    build_options.mutable_debug_options()->set_xla_enable_hlo_sharding_v3(
+        enable_hlo_sharding_v3);
+    DeviceAssignment device_assignment(num_replicas, num_partitions);
+    for (int r = 0; r < num_replicas; ++r) {
+      for (int p = 0; p < num_partitions; ++p) {
+        device_assignment(r, p) = r * num_partitions + p;
+      }
+    }
+    build_options.set_device_assignment(device_assignment);
+    return client->CompileAndLoad(
+        MaybeOwningMlirModule(std::move(context), std::move(mlir_module)),
+        options);
+  };
+
+  for (bool use_tuple_args : {false, true}) {
+    for (bool enable_v3 : {false, true}) {
+      absl::string_view expected_mesh =
+          enable_v3 ? "sharding={mesh['x'=2], manual}"
+                    : "xla.sdy.meshes={mesh = #sdy.mesh<[\"x\"=2]>}";
+      // Single-partition compile (`num_partitions=1`) with a 2-device manual
+      // computation fails in ShardyXLA with a partition mismatch diagnostic
+      // rather than a backend custom-call error.
+      EXPECT_THAT(
+          compile_mlir(kShardedManualProgram, /*num_replicas=*/1,
+                       /*num_partitions=*/1, use_tuple_args, enable_v3),
+          StatusIs(
+              absl::StatusCode::kInvalidArgument,
+              AllOf(HasSubstr("Shardy manual computation (shard_map)"),
+                    HasSubstr("Shardy sharding propagation is disabled"),
+                    HasSubstr(expected_mesh), HasSubstr("num_partitions=1"),
+                    HasSubstr("global shape f32[8] -> local shape f32[4]"),
+                    HasSubstr("shmap_repro.py:42"),
+                    Not(HasSubstr("Custom call")),
+                    Not(HasSubstr("Custom emitter")))));
+
+      // Multi-replica single-partition compile (`replica_count=2`,
+      // `num_partitions=1`) reports both counts.
+      EXPECT_THAT(
+          compile_mlir(kShardedManualProgram, /*num_replicas=*/2,
+                       /*num_partitions=*/1, use_tuple_args, enable_v3),
+          StatusIs(absl::StatusCode::kInvalidArgument,
+                   AllOf(HasSubstr(expected_mesh),
+                         HasSubstr("num_partitions=1 and replica_count=2"))));
+    }
+  }
+
+  // Multi-partition compile (`num_partitions=4`) with a replicated 2-device
+  // manual computation also fails with a mesh vs partition count diagnostic.
+  constexpr absl::string_view kReplicatedManualProgram = R"mlir(
+    module @replicated_shmap_mismatch {
+      sdy.mesh @mesh = <["x"=2]>
+      func.func @main(%arg0: tensor<8xf32>) -> tensor<8xf32> {
+        %0 = sdy.manual_computation(%arg0)
+            in_shardings=[<@mesh, [{}]>]
+            out_shardings=[<@mesh, [{}]>]
+            manual_axes={"x"} (%arg1: tensor<8xf32>) {
+          sdy.return %arg1 : tensor<8xf32>
+        } : (tensor<8xf32>) -> tensor<8xf32>
+        return %0 : tensor<8xf32>
+      }
+    })mlir";
+  for (bool enable_v3 : {false, true}) {
+    EXPECT_THAT(
+        compile_mlir(kReplicatedManualProgram, /*num_replicas=*/1,
+                     /*num_partitions=*/4, /*use_tuple_args=*/false, enable_v3),
+        StatusIs(absl::StatusCode::kInvalidArgument,
+                 AllOf(HasSubstr("Shardy manual computation (shard_map)"),
+                       HasSubstr("mesh #sdy.mesh<[\"x\"=2]> with 2 devices"),
+                       HasSubstr("num_partitions=4"))));
   }
 }
 

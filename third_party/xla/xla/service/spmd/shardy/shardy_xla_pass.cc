@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/service/spmd/shardy/shardy_xla_pass.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -33,15 +34,21 @@ limitations under the License.
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
+#include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "mlir/IR/Location.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/OwningOpRef.h"
+#include "mlir/IR/SymbolTable.h"
+#include "mlir/IR/Visitors.h"
 #include "mlir/Pass/PassManager.h"
 #include "mlir/Support/LLVM.h"
 #include "shardy/common/file_utils.h"
+#include "shardy/dialect/sdy/ir/dialect.h"
+#include "shardy/dialect/sdy/ir/utils.h"
 #include "shardy/dialect/sdy/transforms/common/partitioner_stage.h"
 #include "shardy/dialect/sdy/transforms/common/propagation_options.h"
 #include "shardy/dialect/sdy/transforms/export/utils.h"
@@ -49,7 +56,9 @@ limitations under the License.
 #include "re2/re2.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_input_output_alias_config.h"
+#include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
+#include "xla/hlo/ir/hlo_module_metadata.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/ir/hlo_sharding.h"
 #include "xla/hlo/ir/stack_frames.h"
@@ -64,6 +73,7 @@ limitations under the License.
 #include "xla/hlo/utils/hlo_sharding_util.h"
 #include "xla/layout.h"
 #include "xla/layout_util.h"
+#include "xla/overflow_util.h"
 #include "xla/service/computation_layout.h"
 #include "xla/service/dump.h"
 #include "xla/service/hlo.pb.h"
@@ -401,6 +411,128 @@ std::string getShardyDirIfShouldDump(const HloModule& hloModule,
   return shardyDir;
 }
 
+constexpr size_t kMaxDisplayedAttrLength = 512;
+
+std::string truncateForDiagnostic(absl::string_view value) {
+  if (value.size() <= kMaxDisplayedAttrLength) {
+    return std::string(value);
+  }
+  return absl::StrCat(value.substr(0, kMaxDisplayedAttrLength), "...");
+}
+
+std::string formatModuleConfig(const HloModule& hloModule) {
+  std::string config =
+      absl::StrCat("num_partitions=", hloModule.config().num_partitions());
+  if (int64_t replicaCount = hloModule.config().replica_count();
+      replicaCount > 1) {
+    absl::StrAppend(&config, " and replica_count=", replicaCount);
+  }
+  return config;
+}
+
+// Checks that every imported `sdy.manual_computation` mesh matches the device
+// count being partitioned over. Runs after Shardy import so V2 and V3 shardings
+// share one representation. Modules with `num_partitions == 1` and neither SPMD
+// partitioning nor Shardy device-local partitioning enabled are skipped so
+// standalone propagation tests that omit `num_partitions` continue to run.
+absl::Status validateManualComputationMeshes(
+    const HloModule& hloModule, mlir::ModuleOp mlirModule,
+    const mlir::sdy::PropagationOptions& options) {
+  int64_t numPartitions = hloModule.config().num_partitions();
+  int64_t replicaCount = hloModule.config().replica_count();
+  bool generatesDeviceCode = mlir::sdy::shardyGeneratesDeviceCode(options);
+  if (numPartitions < 1 ||
+      (numPartitions == 1 && !hloModule.config().use_spmd_partitioning() &&
+       !generatesDeviceCode)) {
+    return absl::OkStatus();
+  }
+  // With `num_partitions == 1` and `replica_count > 1`,
+  // `ConvertGlobalToLocalPass` partitions across replicas (see
+  // `mlir::sdy::usePartitionId`). Avoid calling `usePartitionId` directly
+  // because it CHECK-fails when both counts exceed 1.
+  bool partitionOverReplicas =
+      generatesDeviceCode && numPartitions == 1 && replicaCount > 1;
+  int64_t expectedDevices =
+      partitionOverReplicas ? replicaCount : numPartitions;
+
+  std::optional<mlir::SymbolTable> symbolTable;
+  absl::Status status = absl::OkStatus();
+  mlirModule.walk<mlir::WalkOrder::PreOrder>(
+      [&](mlir::sdy::ManualComputationOp op) {
+        if (!symbolTable.has_value()) {
+          symbolTable.emplace(mlirModule);
+        }
+        mlir::sdy::MeshAttr mesh = mlir::sdy::getCommonMesh(
+            op.getInShardings().getShardings(),
+            op.getOutShardings().getShardings(), *symbolTable);
+        if (!mesh || mesh.empty()) {
+          return mlir::WalkResult::advance();
+        }
+
+        std::string mismatch;
+        if (std::optional<int64_t> deviceId = mesh.getSingleDeviceId()) {
+          // `MeshAttr::verify` already rejects negative device IDs.
+          if (*deviceId >= expectedDevices) {
+            mismatch = absl::StrCat(" with device id ", *deviceId,
+                                    " outside [0, ", expectedDevices, ")");
+          }
+        } else {
+          // `MeshAttr::verify` ensures explicit `device_ids` on meshes with
+          // axes are a permutation of `[0, product(axes))`, so checking the
+          // axis product suffices.
+          std::optional<int64_t> numDevices = 1;
+          for (mlir::sdy::MeshAxisAttr axis : mesh.getAxes()) {
+            auto [product, overflow] =
+                OverflowSafeMultiply(*numDevices, axis.getSize());
+            if (overflow) {
+              numDevices = std::nullopt;
+              break;
+            }
+            numDevices = product;
+          }
+          if (!numDevices.has_value()) {
+            mismatch =
+                " whose device count overflows int64_t and cannot be "
+                "partitioned";
+          } else if (*numDevices != expectedDevices) {
+            mismatch = absl::StrCat(" with ", *numDevices,
+                                    *numDevices == 1 ? " device" : " devices",
+                                    ", which cannot be partitioned");
+          }
+        }
+        if (mismatch.empty()) {
+          return mlir::WalkResult::advance();
+        }
+
+        std::vector<std::string> details;
+        if (!op.getManualAxes().empty()) {
+          details.push_back(absl::StrCat(
+              "manual_axes=",
+              truncateForDiagnostic(
+                  mlir::sdy::attributeToString(op.getManualAxesAttr()))));
+        }
+        if (!mlir::isa<mlir::UnknownLoc>(op.getLoc())) {
+          details.push_back(absl::StrCat(
+              "location=", truncateForDiagnostic(
+                               mlir::sdy::attributeToString(op.getLoc()))));
+        }
+        std::string detailsClause =
+            details.empty()
+                ? ""
+                : absl::StrCat(" (", absl::StrJoin(details, ", "), ")");
+        status = absl::InvalidArgumentError(absl::StrCat(
+            "Shardy manual computation (shard_map) uses mesh ",
+            truncateForDiagnostic(mlir::sdy::attributeToString(mesh)), mismatch,
+            " for a module compiled with ", formatModuleConfig(hloModule),
+            detailsClause,
+            ". Ensure the enclosing computation is compiled with a mesh and ",
+            partitionOverReplicas ? "replica" : "partition",
+            " count matching the manual computation."));
+        return mlir::WalkResult::interrupt();
+      });
+  return status;
+}
+
 absl::Status runShardingPropagation(HloModule* hloModule,
                                     mlir::ModuleOp mlirModule,
                                     bool importMhloShardings,
@@ -447,11 +579,11 @@ absl::Status runShardingPropagation(HloModule* hloModule,
     enableVerifier = true;
   }
 
-  mlir::PassManager pm(mlirModule->getContext());
-  pm.enableVerifier(enableVerifier);
+  mlir::PassManager importPm(mlirModule->getContext());
+  importPm.enableVerifier(enableVerifier);
   int dumpIndex = 0;
-  pm.addPass(mlir::sdy::createSaveModuleOpPass(shardyDir, "input_module",
-                                               dumpIndex++));
+  importPm.addPass(mlir::sdy::createSaveModuleOpPass(shardyDir, "input_module",
+                                                     dumpIndex++));
 
   bool enableHloShardingV3 =
       hloModule->config().debug_options().xla_enable_hlo_sharding_v3();
@@ -487,7 +619,7 @@ absl::Status runShardingPropagation(HloModule* hloModule,
     };
 
     addStablehloImportPipeline(
-        pm,
+        importPm,
         spanToArrayRef(hloModule->config()
                            .allow_spmd_sharding_propagation_to_parameters()),
         spanToArrayRef(
@@ -495,10 +627,21 @@ absl::Status runShardingPropagation(HloModule* hloModule,
         enableHloShardingV3);
   } else {
     // This branch is in production.
-    addSdyRoundTripImportPipeline(pm, /*enableConstantImport=*/true,
+    addSdyRoundTripImportPipeline(importPm, /*enableConstantImport=*/true,
                                   /*liftAndDedupMeshes=*/true,
                                   enableHloShardingV3);
   }
+  {
+    tsl::StatusScopedDiagnosticHandler diagnosticHandler(
+        mlirModule->getContext());
+    ABSL_RETURN_IF_ERROR(diagnosticHandler.consumeStatus(importPm.run(mlirModule)));
+  }
+
+  ABSL_RETURN_IF_ERROR(
+      validateManualComputationMeshes(*hloModule, mlirModule, options));
+
+  mlir::PassManager pm(mlirModule->getContext());
+  pm.enableVerifier(enableVerifier);
 
   // NOTE: if we are using auto-spmd, we will use conservative propagation
   // since the TOAST cost model cannot account for split axes or padding.
@@ -529,15 +672,157 @@ absl::Status runShardingPropagation(HloModule* hloModule,
   return diagnosticHandler.consumeStatus(pm.run(mlirModule));
 }
 
+bool isManualComputationShapeCustomCall(const HloInstruction* instruction) {
+  return instruction->IsCustomCall(
+      {toStringView(kGlobalToLocalShapeCallTargetName),
+       toStringView(kLocalToGlobalShapeCallTargetName)});
+}
+
+std::string formatSourceLocation(const HloModule& hloModule,
+                                 const HloInstruction& instruction) {
+  const OpMetadata& metadata = instruction.metadata();
+  if (metadata.stack_frame_id() != 0) {
+    HloStackFrame frame =
+        hloModule.get_stack_frame(StackFrameId{metadata.stack_frame_id()});
+    if (!frame.empty()) {
+      return absl::StrCat(frame);
+    }
+  }
+  if (!metadata.source_file().empty()) {
+    if (metadata.source_line() > 0) {
+      return absl::StrCat(metadata.source_file(), ":", metadata.source_line());
+    }
+    return metadata.source_file();
+  }
+  return "";
+}
+
+absl::Status formatUnloweredManualComputationError(
+    const HloModule& hloModule, const HloInstruction& instruction) {
+  int64_t numPartitions = hloModule.config().num_partitions();
+  std::string moduleConfig = formatModuleConfig(hloModule);
+  if (numPartitions > 1 && !hloModule.config().use_spmd_partitioning()) {
+    absl::StrAppend(&moduleConfig, " and use_spmd_partitioning=false");
+  }
+
+  bool isGlobalToLocal = instruction.custom_call_target() ==
+                         toStringView(kGlobalToLocalShapeCallTargetName);
+  std::string operandShapes = truncateForDiagnostic(
+      instruction.operand_count() == 1
+          ? ShapeUtil::HumanString(instruction.operand(0)->shape())
+          : absl::StrCat(
+                "(",
+                absl::StrJoin(instruction.operands(), ", ",
+                              [](std::string* out, const HloInstruction* op) {
+                                absl::StrAppend(
+                                    out, ShapeUtil::HumanString(op->shape()));
+                              }),
+                ")"));
+  std::string resultShapes =
+      truncateForDiagnostic(ShapeUtil::HumanString(instruction.shape()));
+  std::vector<std::string> details = {
+      absl::StrCat("instruction %", instruction.name()),
+      absl::StrCat("target ", instruction.custom_call_target()),
+      isGlobalToLocal ? absl::StrCat("global shape ", operandShapes,
+                                     " -> local shape ", resultShapes)
+                      : absl::StrCat("local shape ", operandShapes,
+                                     " -> global shape ", resultShapes),
+  };
+
+  if (instruction.has_sharding()) {
+    details.push_back(absl::StrCat(
+        "sharding=", truncateForDiagnostic(instruction.sharding().ToString())));
+  }
+  absl::string_view shardingsKey =
+      toStringView(isGlobalToLocal ? kInShardings : kOutShardings);
+  for (absl::string_view key : {shardingsKey, toStringView(kManualAxes)}) {
+    if (std::optional<std::string> value =
+            instruction.get_frontend_attribute(key)) {
+      details.push_back(absl::StrCat(key, "=", truncateForDiagnostic(*value)));
+    }
+  }
+  const auto& moduleAttrs = hloModule.frontend_attributes().map();
+  if (auto it = moduleAttrs.find(toStringView(kMeshesRoundTripAttr));
+      it != moduleAttrs.end()) {
+    details.push_back(absl::StrCat(toStringView(kMeshesRoundTripAttr), "=",
+                                   truncateForDiagnostic(it->second)));
+  }
+  if (!instruction.metadata().op_name().empty()) {
+    details.push_back(
+        absl::StrCat("op_name=\"", instruction.metadata().op_name(), "\""));
+  }
+  if (std::string sourceLocation = formatSourceLocation(hloModule, instruction);
+      !sourceLocation.empty()) {
+    details.push_back(absl::StrCat("source ", sourceLocation));
+  }
+
+  absl::string_view guidance =
+      numPartitions > 1
+          ? "Enable SPMD partitioning with Shardy sharding propagation for "
+            "this module."
+          : "Ensure the enclosing computation is compiled with a mesh and "
+            "partition count matching the manual computation.";
+  return absl::InvalidArgumentError(absl::StrCat(
+      "Shardy manual computation (shard_map) cannot be partitioned because "
+      "Shardy sharding propagation is disabled for a module compiled with ",
+      moduleConfig, " (", absl::StrJoin(details, ", "), "). ", guidance));
+}
+
+// When Shardy sharding propagation is disabled, placeholder
+// `xla.sdy.GlobalToLocalShape` and `xla.sdy.LocalToGlobalShape` custom calls
+// are not imported by `SdyRoundTripShardMapImportPass` and have no backend
+// emitter (trivial `sdy.manual_computation` ops whose manual-axis sizes
+// multiply to 1 are already canonicalized away in
+// `addSdyRoundTripExportPipeline`), so reject any remaining reachable call.
+absl::Status validateNoManualComputationCustomCalls(
+    const HloModule& hloModule,
+    const absl::flat_hash_set<absl::string_view>& executionThreads) {
+  auto hasShapeCustomCall = [](const HloComputation* computation) {
+    return absl::c_any_of(computation->instructions(),
+                          isManualComputationShapeCustomCall);
+  };
+  // Scan directly first so valid compiles avoid post-order DFS allocations.
+  if (!hloModule.has_entry_computation() ||
+      !absl::c_any_of(hloModule.computations(executionThreads),
+                      hasShapeCustomCall)) {
+    return absl::OkStatus();
+  }
+
+  // Filter to computations reachable from the entry computation so dead
+  // computations (removed later by HloDCE) are not rejected. Visit callers
+  // before callees and instructions in post-order so the error reports the
+  // outermost `GlobalToLocalShape` before `LocalToGlobalShape`.
+  HloComputation* entry = hloModule.entry_computation();
+  std::vector<HloComputation*> computations =
+      entry->MakeEmbeddedComputationsList();
+  computations.push_back(entry);
+  for (auto it = computations.rbegin(); it != computations.rend(); ++it) {
+    const HloComputation* computation = *it;
+    if ((!executionThreads.empty() &&
+         !executionThreads.contains(computation->execution_thread())) ||
+        !hasShapeCustomCall(computation)) {
+      continue;
+    }
+    for (const HloInstruction* instruction :
+         computation->MakeInstructionPostOrder()) {
+      if (isManualComputationShapeCustomCall(instruction)) {
+        return formatUnloweredManualComputationError(hloModule, *instruction);
+      }
+    }
+  }
+  return absl::OkStatus();
+}
+
 absl::StatusOr<bool> eraseInlineableAttrForShardyManualComputations(
-    HloModule* module) {
+    HloModule* module,
+    const absl::flat_hash_set<absl::string_view>& executionThreads) {
   std::vector<HloComputation*> calleesToRename;
   absl::flat_hash_set<HloComputation*> seenCallees;
-  for (HloComputation* computation : module->computations()) {
+  for (HloComputation* computation : module->computations(executionThreads)) {
     for (HloInstruction* instruction : computation->instructions()) {
       if (instruction->opcode() == HloOpcode::kCall &&
           absl::StrContains(instruction->to_apply()->name(),
-                            sdy::kManualComputationFuncName.str())) {
+                            toStringView(kManualComputationFuncName))) {
         if (std::optional<std::string> inlineable =
                 instruction->get_frontend_attribute(
                     parallel::kInlineableAttr)) {
@@ -579,8 +864,11 @@ absl::StatusOr<bool> ShardyXLA::RunImpl(
   // If propagation is enabled, we don't need to erase the inlineable attribute
   // for manual computations, since StablehloExportPipeline can handle it.
   if (!runSdyShardingPropagation) {
+    ABSL_RETURN_IF_ERROR(
+        validateNoManualComputationCustomCalls(*hloModule, executionThreads));
     ABSL_ASSIGN_OR_RETURN(bool changed,
-                     eraseInlineableAttrForShardyManualComputations(hloModule));
+                     eraseInlineableAttrForShardyManualComputations(
+                         hloModule, executionThreads));
     if (!useTupleArgs) {
       // Nothing more to do.
       return changed;

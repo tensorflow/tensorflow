@@ -5030,6 +5030,13 @@ ENTRY %main (a: f32[]) -> f32[] {
 }
 
 TEST_F(GpuCompilerTest, InlinesSingleShardShardyManualComputationOnGpu) {
+  // Boundary shape custom calls are omitted because trivial single-shard manual
+  // computations are canonicalized away before HLO, and ShardyXLA(false)
+  // rejects unlowered shape custom calls. We keep this synthetic HLO test to
+  // ensure EraseXlaLateFrontendAttributes preserves `inlineable="xla_late"` on
+  // `xla.sdy.manual_computation_body`, ShardyXLA(false) erases it and renames
+  // the callee to `inlineable_callee`, and the post-SPMD CallInliner inlines
+  // the call.
   constexpr absl::string_view kHloText = R"hlo(
 HloModule InlinesSingleShardShardyManualComputationOnGpu
 
@@ -5040,9 +5047,7 @@ HloModule InlinesSingleShardShardyManualComputationOnGpu
 
 ENTRY %main (a: f32[4]) -> f32[4] {
   %a = f32[4] parameter(0)
-  %global_to_local = f32[4] custom-call(%a), custom_call_target="xla.sdy.GlobalToLocalShape", custom_call_has_side_effect=true
-  %call = f32[4] call(%global_to_local), to_apply=%xla.sdy.manual_computation_body, frontend_attributes={inlineable="xla_late"}
-  ROOT %local_to_global = f32[4] custom-call(%call), custom_call_target="xla.sdy.LocalToGlobalShape", custom_call_has_side_effect=true
+  ROOT %call = f32[4] call(%a), to_apply=%xla.sdy.manual_computation_body, frontend_attributes={inlineable="xla_late"}
 }
   )hlo";
 
