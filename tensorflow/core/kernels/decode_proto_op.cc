@@ -28,15 +28,20 @@ limitations under the License.
 // that compile in the proto definitions.
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <string>
 #include <vector>
 
+#include "Eigen/Core"  // from @eigen_archive
+#include "absl/base/optimization.h"
 #include "absl/container/flat_hash_map.h"
+#include "absl/status/status.h"
+#include "absl/strings/str_cat.h"
 #include "absl/types/span.h"
 #include "absl/types/variant.h"
-#include "Eigen/Core"  // from @eigen_archive
 #include "tensorflow/core/framework/op_kernel.h"
 #include "tensorflow/core/framework/tensor_types.h"
 #include "tensorflow/core/framework/types.h"
@@ -44,6 +49,7 @@ limitations under the License.
 #include "tensorflow/core/platform/logging.h"
 #include "tensorflow/core/platform/protobuf.h"
 #include "tensorflow/core/platform/tstring.h"
+#include "tensorflow/core/util/overflow.h"
 #include "tensorflow/core/util/proto/decode.h"
 #include "tensorflow/core/util/proto/descriptors.h"
 #include "tensorflow/core/util/proto/proto_utils.h"
@@ -265,55 +271,50 @@ class CountCollector {
 
   // Reads (in this case counts) a length-delimited list of values.
   absl::Status ReadPackedValues(CodedInputStream* input, const FieldInfo& field,
-                                size_t buf_size) {
+                                int buf_size) {
     if (buf_size == 0) {
       return absl::OkStatus();
     }
 
     const void* tmpbuf;
-    int unused_max_buf_size;
+    int available;
 
-    input->GetDirectBufferPointerInline(&tmpbuf, &unused_max_buf_size);
-    // This is safe because the underlying storage for the CodedInputStream is
-    // owned by the input tensor. If it were a Cord or file-backed stream this
-    // pointer would go stale after the bytes were skipped.
-    const uint8_t* buf = reinterpret_cast<const uint8_t*>(tmpbuf);
-
-    // Important: we skipped the input->{Push,Pop}Limit() calls for speed,
-    // so the bounds check on buf_size inside Skip() is critical, and
-    // must be done before scanning the contents.
-    if (!input->Skip(buf_size)) {
+    input->GetDirectBufferPointerInline(&tmpbuf, &available);
+    // The stream is backed by the tensor, so the view remains valid after Skip.
+    if (buf_size < 0 || buf_size > available || !input->Skip(buf_size)) {
       return absl::DataLossError(
           "ReadPackedValues: Skipping packed field failed");
     }
+    const auto bytes =
+        absl::MakeConstSpan(static_cast<const uint8_t*>(tmpbuf), buf_size);
 
     // Dispatch to the appropriately typed field reader based on the schema
     // type.
     absl::Status st;
     switch (field.type) {
       case WireFormatLite::TYPE_DOUBLE:
-        st = CountPackedFixed<double>(buf, buf_size);
+        st = CountPackedFixed<double>(bytes.size());
         break;
       case WireFormatLite::TYPE_FLOAT:
-        st = CountPackedFixed<float>(buf, buf_size);
+        st = CountPackedFixed<float>(bytes.size());
         break;
       case WireFormatLite::TYPE_INT64:
-        st = CountPackedVarint(buf, buf_size);
+        st = CountPackedVarint(bytes);
         break;
       case WireFormatLite::TYPE_UINT64:
-        st = CountPackedVarint(buf, buf_size);
+        st = CountPackedVarint(bytes);
         break;
       case WireFormatLite::TYPE_INT32:
-        st = CountPackedVarint(buf, buf_size);
+        st = CountPackedVarint(bytes);
         break;
       case WireFormatLite::TYPE_FIXED64:
-        st = CountPackedFixed<uint64_t>(buf, buf_size);
+        st = CountPackedFixed<uint64_t>(bytes.size());
         break;
       case WireFormatLite::TYPE_FIXED32:
-        st = CountPackedFixed<uint32_t>(buf, buf_size);
+        st = CountPackedFixed<uint32_t>(bytes.size());
         break;
       case WireFormatLite::TYPE_BOOL:
-        st = CountPackedVarint(buf, buf_size);
+        st = CountPackedVarint(bytes);
         break;
       case WireFormatLite::TYPE_STRING:
         st = absl::DataLossError("TYPE_STRING encountered as packed");
@@ -328,22 +329,22 @@ class CountCollector {
         st = absl::DataLossError("TYPE_BYTES encountered as packed");
         break;
       case WireFormatLite::TYPE_UINT32:
-        st = CountPackedVarint(buf, buf_size);
+        st = CountPackedVarint(bytes);
         break;
       case WireFormatLite::TYPE_ENUM:
-        st = CountPackedVarint(buf, buf_size);
+        st = CountPackedVarint(bytes);
         break;
       case WireFormatLite::TYPE_SFIXED32:
-        st = CountPackedFixed<int32_t>(buf, buf_size);
+        st = CountPackedFixed<int32_t>(bytes.size());
         break;
       case WireFormatLite::TYPE_SFIXED64:
-        st = CountPackedFixed<int64_t>(buf, buf_size);
+        st = CountPackedFixed<int64_t>(bytes.size());
         break;
       case WireFormatLite::TYPE_SINT32:
-        st = CountPackedVarint(buf, buf_size);
+        st = CountPackedVarint(bytes);
         break;
       case WireFormatLite::TYPE_SINT64:
-        st = CountPackedVarint(buf, buf_size);
+        st = CountPackedVarint(bytes);
         break;
         // default: intentionally omitted in order to enable static checking.
     }
@@ -360,30 +361,29 @@ class CountCollector {
  private:
   // Skips a length-delimited value.
   static bool SkipBytes(CodedInputStream* input) {
-    uint32_t length;
-    if (!input->ReadVarint32(&length)) {
+    int length;
+    if (!input->ReadVarintSizeAsInt(&length)) {
       return false;
     }
     return input->Skip(length);
   }
 
-  // Counts the number of packed varints in an array. The end of a varint is
-  // signaled by a value < 0x80, so counting them requires parsing the
-  // bytestream. It is the caller's responsibility to ensure that len > 0.
-  absl::Status CountPackedVarint(const uint8_t* buf, size_t len) {
-    const uint8_t* bound = buf + len;
-    int count;
+  absl::Status CountPackedVarint(absl::Span<const uint8_t> bytes) {
+    if (bytes.empty()) return absl::OkStatus();
 
     // The last byte in a valid encoded varint is guaranteed to have the high
     // bit unset. We rely on this property to prevent ReadVarint64FromArray from
     // going out of bounds, so validate the end of the buf before scanning
     // anything.
-    if (bound[-1] & 0x80) {
+    if (bytes.back() & 0x80) {
       return absl::DataLossError("Corrupt packed varint");
     }
 
     // Now we can trust ReadVarint64FromArray to stay in bounds.
-    for (count = 0; buf < bound; ++count) {
+    const uint8_t* const bound = bytes.data() + bytes.size();
+    const uint8_t* buf = bytes.data();
+    int32_t count = 0;
+    for (; buf < bound; ++count) {
       uint64_t temp;
       bool ok;
       buf = internal::ReadVarint64FromArray(buf, &ok, &temp);
@@ -392,20 +392,26 @@ class CountCollector {
       }
     }
 
-    *count_ptr_ += count;
-    return absl::OkStatus();
+    return AddPackedCount(count);
   }
 
   // Counts the number of fixed-size values in a packed field. This can be done
   // without actually parsing anything.
   template <typename T>
-  absl::Status CountPackedFixed(const uint8_t* unused_buf, size_t len) {
-    int count = len / sizeof(T);
-    if (count * sizeof(T) != len) {
+  absl::Status CountPackedFixed(size_t len) {
+    if (len % sizeof(T) != 0) {
       return absl::DataLossError(absl::StrCat(
           "Illegal data length for packed fixed-size type: ", len));
     }
-    *count_ptr_ += len / sizeof(T);
+    return AddPackedCount(len / sizeof(T));
+  }
+
+  absl::Status AddPackedCount(size_t added) {
+    const int32_t remaining = std::numeric_limits<int32_t>::max() - *count_ptr_;
+    if (ABSL_PREDICT_FALSE(added > static_cast<size_t>(remaining))) {
+      return absl::DataLossError("Field repeat count exceeds int32 range");
+    }
+    *count_ptr_ += static_cast<int32_t>(added);
     return absl::OkStatus();
   }
 
@@ -511,7 +517,7 @@ class DenseCollector {
 
   // Reads and stores a length-delimited list of values.
   absl::Status ReadPackedValues(CodedInputStream* input, const FieldInfo& field,
-                                const size_t buf_size) {
+                                const int buf_size) {
     // An empty packed run holds no values (CountCollector counts none), so it
     // must not fail the bounds check below when the output is already full.
     if (buf_size == 0) {
@@ -519,12 +525,12 @@ class DenseCollector {
     }
 
     const void* buf;
-    int unused_max_buf_size;
-    input->GetDirectBufferPointerInline(&buf, &unused_max_buf_size);
+    int available;
+    input->GetDirectBufferPointerInline(&buf, &available);
     // This is safe because the underlying storage for the CodedInputStream is
     // owned by the input tensor. If it were a Cord or file-backed stream this
     // pointer would go stale after the bytes were skipped.
-    if (!input->Skip(buf_size)) {
+    if (buf_size < 0 || buf_size > available || !input->Skip(buf_size)) {
       return absl::DataLossError(absl::StrCat(
           "ReadPackedValues: Skipping packed field failed.  Field tag: ",
           field.number));
@@ -644,6 +650,8 @@ class DecodeProtoOp : public OpKernel {
                     "have the same length"));
 
     // Gather the field descriptors and check that requested output types match.
+    OP_REQUIRES(context, field_names.size() < std::numeric_limits<int>::max(),
+                absl::InvalidArgumentError("Too many DecodeProto fields"));
     int field_index = 0;
     std::vector<const FieldDescriptor*> field_descs;
     std::vector<const FieldDescriptor*> exts;
@@ -742,12 +750,12 @@ class DecodeProtoOp : public OpKernel {
 
   void Compute(OpKernelContext* ctx) override {
     const Tensor& buf_tensor = ctx->input(0);
-    int message_count = buf_tensor.NumElements();
+    const int64_t message_count = buf_tensor.NumElements();
     OP_REQUIRES(ctx, message_count >= 1,
                 absl::InvalidArgumentError(
                     "Bufs argument must contain at least one value"));
 
-    int field_count = fields_.size();
+    const int field_count = static_cast<int>(fields_.size());
 
     // Save the argument shape for later, then flatten the input Tensor since we
     // are working componentwise. We will restore the same shape in the returned
@@ -767,22 +775,20 @@ class DecodeProtoOp : public OpKernel {
     // or may be pointers into the buf_tensor. Either way they are not owned
     // here.
     std::vector<const tstring*> bufs;
+    bufs.reserve(message_count);
 
     if (is_binary_ && !sanitize_) {
       // Fast path.
-      for (int mi = 0; mi < message_count; ++mi) {
+      for (int64_t mi = 0; mi < message_count; ++mi) {
         const tstring* buf = &buf_tensor.flat<tstring>()(mi);
         bufs.push_back(buf);
       }
     } else {
       // We will have to allocate a copy, either to convert from text to binary
       // or to sanitize a binary proto.
-      for (int mi = 0; mi < message_count; ++mi) {
-        ReserializeMessage(ctx, buf_tensor.flat<tstring>()(mi),
-                           &tmp_binary_bufs[mi]);
-        if (!ctx->status().ok()) {
-          return;
-        }
+      for (int64_t mi = 0; mi < message_count; ++mi) {
+        OP_REQUIRES_OK(ctx, ReserializeMessage(buf_tensor.flat<tstring>()(mi),
+                                               &tmp_binary_bufs[mi]));
         bufs.push_back(&tmp_binary_bufs[mi]);
       }
     }
@@ -796,11 +802,12 @@ class DecodeProtoOp : public OpKernel {
     // between real data and defaults using the repeat count matrix that is
     // returned by decode_proto.
     std::vector<int32_t> max_sizes(field_count, 1);
-    for (int mi = 0; mi < message_count; ++mi) {
-      CountFields(ctx, mi, *bufs[mi], sizes_tensor, &max_sizes);
-      if (!ctx->status().ok()) {
-        return;
-      }
+    for (int64_t mi = 0; mi < message_count; ++mi) {
+      // Both passes use int-sized, array-backed CodedInputStreams.
+      OP_REQUIRES(ctx, bufs[mi]->size() <= std::numeric_limits<int>::max(),
+                  absl::InvalidArgumentError(
+                      "Serialized message too large for protobuf"));
+      OP_REQUIRES_OK(ctx, CountFields(mi, *bufs[mi], sizes_tensor, &max_sizes));
     }
 
     // Allocate the output tensors now that we've seen the max size.
@@ -809,8 +816,6 @@ class DecodeProtoOp : public OpKernel {
     //   the memory of the input tensor.
     std::vector<Tensor*> outputs(field_count);
     for (int fi = 0; fi < field_count; ++fi) {
-      TensorShape flat_shape = {static_cast<int64_t>(message_count),
-                                max_sizes[fi]};
       TensorShape out_shape = shape_prefix;
       OP_REQUIRES_OK(ctx, out_shape.AddDimWithStatus(max_sizes[fi]));
 
@@ -825,40 +830,40 @@ class DecodeProtoOp : public OpKernel {
 
     // Make the second pass through the serialized proto, decoding into
     // preallocated tensors.
-    AccumulateFields(ctx, bufs, outputs);
+    OP_REQUIRES_OK(ctx, AccumulateFields(bufs, outputs));
   }
 
  private:
   // Copy a serialized message to binary, e.g. to handle text proto inputs.
-  void ReserializeMessage(OpKernelContext* ctx, const tstring& buf,
-                          tstring* binary_buf) {
-    // Handle text protos by translating them to binary.
+  absl::Status ReserializeMessage(const tstring& buf, tstring* binary_buf) {
     std::unique_ptr<Message> message(message_prototype_->New());
-    OP_REQUIRES(ctx, message,
-                absl::DataLossError("Initializing message failed"));
+    if (!message) return absl::DataLossError("Initializing message failed");
 
     if (is_binary_) {
-      // If we get here we are sanitizing the input protobuf by parsing
-      // and reserializing it with a trusted (but very slow) library.
-      OP_REQUIRES(ctx, message->ParseFromString(buf),
-                  absl::DataLossError("Unable to parse binary protobuf"));
-    } else {
-      OP_REQUIRES(ctx, TextFormat::ParseFromString(buf, message.get()),
-                  absl::DataLossError("Unable to parse text protobuf"));
+      if (buf.size() > std::numeric_limits<int>::max() ||
+          !message->ParseFromString(buf)) {
+        return absl::DataLossError("Unable to parse binary protobuf");
+      }
+    } else if (buf.size() > std::numeric_limits<int>::max() ||
+               !TextFormat::ParseFromString(buf, message.get())) {
+      return absl::DataLossError("Unable to parse text protobuf");
     }
 
-    OP_REQUIRES(
-        ctx, SerializeToTString(*message, binary_buf),
-        absl::DataLossError("Unable to reserialize text proto as binary"));
+    if (message->ByteSizeLong() > std::numeric_limits<int>::max() ||
+        !SerializeToTString(*message, binary_buf)) {
+      return absl::DataLossError("Unable to reserialize text proto as binary");
+    }
+    return absl::OkStatus();
   }
 
   // Count the number of occurrences of each requested field in a message batch.
-  void CountFields(OpKernelContext* ctx, int message_index, const tstring& buf,
-                   Tensor* sizes_tensor, std::vector<int32_t>* max_sizes) {
-    int field_count = fields_.size();
+  absl::Status CountFields(int64_t message_index, const tstring& buf,
+                           Tensor* sizes_tensor,
+                           std::vector<int32_t>* max_sizes) {
+    const int field_count = static_cast<int>(fields_.size());
 
-    CodedInputStream input(reinterpret_cast<const uint8_t*>(buf.c_str()),
-                           buf.size());
+    CodedInputStream input(reinterpret_cast<const uint8_t*>(buf.data()),
+                           static_cast<int>(buf.size()));
 
     std::vector<int32_t> field_sizes(field_count, 0);
     std::vector<CountCollector> counters;
@@ -872,7 +877,7 @@ class DecodeProtoOp : public OpKernel {
       st = absl::DataLossError("CountFields: Failed to consume entire buffer");
     }
     if (kFailOnDecodeError) {
-      OP_REQUIRES_OK(ctx, st);  // NOLINT
+      TF_RETURN_IF_ERROR(st);
     }
     if (!st.ok()) {
       // This code suppresses the corrupt proto, treating it as empty
@@ -883,8 +888,7 @@ class DecodeProtoOp : public OpKernel {
       for (int fi = 0; fi < field_count; fi++) {
         field_sizes[fi] = 0;
       }
-      // Finished decoding this message.
-      return;
+      return absl::OkStatus();
     }
 
     // Update the size tensor and max repeat size for each field.
@@ -896,50 +900,55 @@ class DecodeProtoOp : public OpKernel {
         (*max_sizes)[fi] = size;
       }
     }
+    return absl::OkStatus();
   }
 
   // Parse fields from a serialized message into preallocated tensors.
-  void AccumulateFields(OpKernelContext* ctx,
-                        const std::vector<const tstring*>& bufs,
-                        std::vector<Tensor*> outputs) {
+  absl::Status AccumulateFields(const std::vector<const tstring*>& bufs,
+                                absl::Span<Tensor* const> outputs) {
     struct TensorInfo {
-      explicit TensorInfo(Tensor* tensor) {
-        // Note that we can decode only max_repeat_count values before overflow.
-        // No other bounds checking is done for repeated fields. For
-        // optional fields there is a check to make sure that only the last
-        // value on the wire appears in the output tensor.
-        dtype = tensor->dtype();
-        last_dim_size = tensor->dim_size(tensor->dims() - 1);
-
-        if (dtype != DT_STRING) {
-          const int element_size = DataTypeSize(dtype);
-          CHECK_GT(element_size, 0);
-          stride = static_cast<int64_t>(last_dim_size) * element_size;
-
-          const int64_t flatshape[1] = {tensor->NumElements() * element_size};
-          data = tensor->bit_casted_shaped<uint8_t, 1>(flatshape).data();
-        } else {
-          // DataTypeSize() returns 0 for string types.
-          stride = static_cast<int64_t>(last_dim_size) * sizeof(tstring);
-          data = reinterpret_cast<uint8_t*>(tensor->flat<tstring>().data());
+      absl::Status Init(Tensor* tensor) {
+        const int64_t repeats = tensor->dim_size(tensor->dims() - 1);
+        if (repeats > std::numeric_limits<int32_t>::max()) {
+          return absl::InvalidArgumentError("Repeat count exceeds int32 range");
         }
+        last_dim_size = static_cast<int32_t>(repeats);
+        const DataType dtype = tensor->dtype();
+        const int64_t element_size = dtype == DT_STRING
+                                         ? static_cast<int64_t>(sizeof(tstring))
+                                         : DataTypeSize(dtype);
+        CHECK_GT(element_size, 0);
+        stride = MultiplyWithoutOverflow(repeats, element_size);
+        const int64_t bytes =
+            MultiplyWithoutOverflow(tensor->NumElements(), element_size);
+        if (stride < 0 || bytes < 0) {
+          return absl::InvalidArgumentError(
+              "DecodeProto output byte size overflow");
+        }
+        if (dtype == DT_STRING) {
+          data = reinterpret_cast<uint8_t*>(tensor->flat<tstring>().data());
+        } else {
+          const int64_t flatshape[1] = {bytes};
+          data = tensor->bit_casted_shaped<uint8_t, 1>(flatshape).data();
+        }
+        return absl::OkStatus();
       }
 
-      DataType dtype;
-      int last_dim_size;
+      int32_t last_dim_size;
       int64_t stride;
       uint8_t* data;
     };
 
-    int field_count = fields_.size();
+    const int field_count = static_cast<int>(fields_.size());
 
-    std::vector<TensorInfo> tensors;
-    tensors.reserve(field_count);
+    std::vector<TensorInfo> tensors(field_count);
     for (int fi = 0; fi < field_count; fi++) {
-      tensors.emplace_back(outputs[fi]);
+      TF_RETURN_IF_ERROR(tensors[fi].Init(outputs[fi]));
     }
 
-    for (int message_index = 0; message_index < bufs.size(); ++message_index) {
+    const int64_t message_count = bufs.size();
+    for (int64_t message_index = 0; message_index < message_count;
+         ++message_index) {
       const tstring& buf = *bufs[message_index];
 
       std::vector<DenseCollector> collectors;
@@ -954,15 +963,15 @@ class DecodeProtoOp : public OpKernel {
       }
 
       // Fill in output tensors from the wire.
-      CodedInputStream input(reinterpret_cast<const uint8_t*>(buf.c_str()),
-                             buf.size());
+      CodedInputStream input(reinterpret_cast<const uint8_t*>(buf.data()),
+                             static_cast<int>(buf.size()));
       absl::Status st = Collect(&input, absl::MakeSpan(collectors));
       if (st.ok() && !input.ConsumedEntireMessage()) {
         st = absl::DataLossError(
             "AccumulateFields: Failed to consume entire buffer");
       }
       if (kFailOnDecodeError) {
-        OP_REQUIRES_OK(ctx, st);  // NOLINT
+        TF_RETURN_IF_ERROR(st);
       }
       if (!st.ok()) {
         // This code suppresses the corrupt proto, treating it as empty
@@ -973,9 +982,10 @@ class DecodeProtoOp : public OpKernel {
 
       // Fill the remainder of the dense outputs with default values.
       for (auto& collector : collectors) {
-        OP_REQUIRES_OK(ctx, collector.FillWithDefaults());
+        TF_RETURN_IF_ERROR(collector.FillWithDefaults());
       }
     }
+    return absl::OkStatus();
   }
 
   // Traverses a serialized protobuf, dispatching values to the collectors.

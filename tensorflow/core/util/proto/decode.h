@@ -26,6 +26,8 @@ limitations under the License.
 #ifndef TENSORFLOW_CORE_UTIL_PROTO_DECODE_H_
 #define TENSORFLOW_CORE_UTIL_PROTO_DECODE_H_
 
+#include "absl/status/status.h"
+#include "absl/strings/str_cat.h"
 #include "tensorflow/core/framework/tensor.h"
 #include "tensorflow/core/framework/types.h"
 #include "tensorflow/core/platform/protobuf.h"
@@ -362,8 +364,8 @@ inline absl::Status ReadPrimitive(CodedInputStream* input, int index,
 inline absl::Status ReadBytes(CodedInputStream* input, int index, void* datap) {
   tstring* data = reinterpret_cast<tstring*>(datap) + index;
 
-  uint32_t length;
-  if (!input->ReadVarint32(&length)) {
+  int length;
+  if (!input->ReadVarintSizeAsInt(&length)) {
     return absl::DataLossError("Failed reading bytes");
   }
 
