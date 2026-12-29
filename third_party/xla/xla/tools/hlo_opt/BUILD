@@ -190,7 +190,6 @@ cc_library(
         "//xla/hlo/transforms:sharding_propagation",
         "//xla/hlo/transforms/expanders:batchnorm_expander",
         "//xla/hlo/transforms/simplifiers:hlo_memory_scheduler",
-        "//xla/hlo/transforms/simplifiers:recognize_reduce_window",
         "//xla/hlo/transforms/simplifiers:transpose_folding",
         "//xla/service:buffer_value",
         "//xla/service:cpu_plugin",

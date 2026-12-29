@@ -49,7 +49,6 @@ limitations under the License.
 #include "xla/hlo/transforms/host_offloader.h"
 #include "xla/hlo/transforms/sharding_propagation.h"
 #include "xla/hlo/transforms/simplifiers/hlo_memory_scheduler.h"
-#include "xla/hlo/transforms/simplifiers/recognize_reduce_window.h"
 #include "xla/hlo/transforms/simplifiers/transpose_folding.h"
 #include "xla/service/buffer_value.h"
 #include "xla/service/cpu/cpu_executable.h"
@@ -146,9 +145,6 @@ class CpuOptProvider : public CompiledOptProvider {
     RegisterPass<spmd::SpmdPartitioner>(module_config.num_partitions(),
                                         module_config.replica_count(),
                                         spmd_options);
-    if (module_config.debug_options().xla_enable_enzyme_comms_opt()) {
-      RegisterPass<RecognizeReduceWindow>();
-    }
     RegisterPass<BatchNormExpander>(
         /*rewrite_training_op=*/true,
         /*rewrite_inference_op=*/true,
