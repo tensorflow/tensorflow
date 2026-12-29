@@ -24,6 +24,8 @@ limitations under the License.
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/string_view.h"
+#include "absl/strings/substitute.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/debug_options_flags.h"
@@ -1740,7 +1742,7 @@ ENTRY main {
       ComputeLoopFusionConfig(HloFusionAnalysis::Create(
                                   root, TestGpuDeviceInfo::H100SXMDeviceInfo()),
                               root.shape()),
-      4);
+      8);
 
   EXPECT_EQ(
       ComputeLoopFusionConfig(HloFusionAnalysis::Create(
@@ -1757,7 +1759,7 @@ ENTRY main {
                 HloFusionAnalysis::Create(
                     root, DeviceInfoForCc(9, 0, /*with_cuda_129=*/true)),
                 root.shape()),
-            4);
+            8);
   EXPECT_EQ(ComputeLoopFusionConfig(
                 HloFusionAnalysis::Create(
                     root, TestGpuDeviceInfo::AMDMI300DeviceInfo()),
@@ -2134,7 +2136,7 @@ ENTRY main {
       TestGpuDeviceInfo::H100SXMDeviceInfo()};
   auto analysis = HloFusionAnalysis::Create(*root, device_info_h100);
   auto config = ComputeLoopFusionConfig(analysis, root->shape());
-  EXPECT_EQ(config, 4);
+  EXPECT_EQ(config, 8);
 
   se::DeviceDescription device_info_b200{
       TestGpuDeviceInfo::B200SXMDeviceInfo()};
@@ -2159,7 +2161,7 @@ ENTRY main {
       TestGpuDeviceInfo::H100SXMDeviceInfo()};
   auto analysis = HloFusionAnalysis::Create(*root, device_info_h100);
   auto config = ComputeLoopFusionConfig(analysis, root->shape());
-  EXPECT_EQ(config, 4);
+  EXPECT_EQ(config, 8);
 
   se::DeviceDescription device_info_b200{
       TestGpuDeviceInfo::B200SXMDeviceInfo()};
@@ -2182,13 +2184,127 @@ ENTRY main {
       TestGpuDeviceInfo::H100SXMDeviceInfo()};
   auto analysis = HloFusionAnalysis::Create(*root, device_info_h100);
   auto config = ComputeLoopFusionConfig(analysis, root->shape());
-  EXPECT_EQ(config, 4);
+  EXPECT_EQ(config, 8);
 
   se::DeviceDescription device_info_b200{
       TestGpuDeviceInfo::B200SXMDeviceInfo()};
   analysis = HloFusionAnalysis::Create(*root, device_info_b200);
   config = ComputeLoopFusionConfig(analysis, root->shape());
   EXPECT_EQ(config, 8);
+}
+
+TEST_F(GpuFusibleTest, ComputeLoopFusionConfigForTransposeWithStridedLoads) {
+  struct TestCase {
+    absl::string_view type;
+    int64_t input_minor_dim;
+    int expected_h100;
+    int expected_b200;
+  };
+  constexpr TestCase kTestCases[] = {
+      // The store is limited to 64 bits or 4 elements.
+      {"f32", 4, 4, 4},
+      {"bf16", 4, 4, 4},
+      {"s8", 4, 8, 8},
+      // A large input minor dimension does not limit the store.
+      {"bf16", 64, 8, 16},
+  };
+  for (const auto& [type, input_minor_dim, expected_h100, expected_b200] :
+       kTestCases) {
+    SCOPED_TRACE(absl::StrCat(type, " with input minor dim ", input_minor_dim));
+    ASSERT_OK_AND_ASSIGN(auto module,
+                         ParseAndReturnVerifiedModule(absl::Substitute(
+                             R"(
+ENTRY main {
+  p0 = $0[4096,8192,$1] parameter(0)
+  ROOT res = $0[4096,$1,8192] transpose(p0), dimensions={0,2,1}
+})",
+                             type, input_minor_dim)));
+    const HloInstruction& root =
+        *module->entry_computation()->root_instruction();
+    EXPECT_EQ(ComputeLoopFusionConfig(HloFusionAnalysis::Create(
+                  root, TestGpuDeviceInfo::H100SXMDeviceInfo())),
+              expected_h100);
+    EXPECT_EQ(ComputeLoopFusionConfig(
+                  HloFusionAnalysis::Create(root, B200WithCUDA129())),
+              expected_b200);
+  }
+}
+
+TEST_F(GpuFusibleTest, ComputeLoopFusionConfigIgnoresScalarParams) {
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
+ENTRY main {
+  p0 = s8[4096,64,4096] parameter(0)
+  i = s32[] parameter(1)
+  zero = s32[] constant(0)
+  ROOT slice = s8[4096,8,4096] dynamic-slice(p0, zero, i, zero), dynamic_slice_sizes={4096,8,4096}
+})"));
+  const HloInstruction& root = *module->entry_computation()->root_instruction();
+  EXPECT_EQ(ComputeLoopFusionConfig(HloFusionAnalysis::Create(
+                root, TestGpuDeviceInfo::H100SXMDeviceInfo())),
+            16);
+  EXPECT_EQ(ComputeLoopFusionConfig(
+                HloFusionAnalysis::Create(root, B200WithCUDA129())),
+            32);
+}
+
+TEST_F(GpuFusibleTest, ComputeLoopFusionConfigForConcatWithShortOperands) {
+  // A warp reads all 6 operands.
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
+ENTRY main {
+  p0 = bf16[180224,44] parameter(0)
+  p1 = bf16[180224,42] parameter(1)
+  ROOT concat = bf16[180224,256] concatenate(p0, p0, p1, p1, p1, p1), dimensions={1}
+})"));
+  const HloInstruction& root = *module->entry_computation()->root_instruction();
+  EXPECT_EQ(ComputeLoopFusionConfig(HloFusionAnalysis::Create(
+                root, TestGpuDeviceInfo::H100SXMDeviceInfo())),
+            4);
+  EXPECT_EQ(ComputeLoopFusionConfig(
+                HloFusionAnalysis::Create(root, B200WithCUDA129())),
+            4);
+}
+
+TEST_F(GpuFusibleTest, ComputeLoopFusionConfigForConcatWithFewOperandsPerWarp) {
+  constexpr absl::string_view kModules[] = {
+      // Long operands.
+      R"(
+ENTRY main {
+  p0 = bf16[22528,410] parameter(0)
+  p1 = bf16[22528,408] parameter(1)
+  ROOT concat = bf16[22528,2048] concatenate(p0, p0, p0, p0, p1), dimensions={1}
+})",
+      // Short operands, but only 2 of them. Two concatenates in the fusion
+      // prevent the use of the concatenate emitter.
+      R"(
+fused {
+  p0 = bf16[4194304,1] parameter(0)
+  p1 = bf16[4194304,1] parameter(1)
+  concat0 = bf16[4194304,2] concatenate(p0, p1), dimensions={1}
+  concat1 = bf16[4194304,2] concatenate(p1, p0), dimensions={1}
+  ROOT add = bf16[4194304,2] add(concat0, concat1)
+}
+ENTRY main {
+  p0 = bf16[4194304,1] parameter(0)
+  p1 = bf16[4194304,1] parameter(1)
+  ROOT f = bf16[4194304,2] fusion(p0, p1), kind=kLoop, calls=fused
+})",
+      // Concatenate of the major dimension.
+      R"(
+ENTRY main {
+  p0 = bf16[1,1048576] parameter(0)
+  ROOT concat = bf16[6,1048576] concatenate(p0, p0, p0, p0, p0, p0), dimensions={0}
+})"};
+  const se::DeviceDescription device_info =
+      TestGpuDeviceInfo::H100SXMDeviceInfo();
+  for (absl::string_view hlo : kModules) {
+    SCOPED_TRACE(hlo);
+    ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo));
+    auto analysis = HloFusionAnalysis::Create(
+        *module->entry_computation()->root_instruction(), device_info);
+    EXPECT_EQ(analysis.emitter_fusion_kind(),
+              HloFusionAnalysis::EmitterFusionKind::kLoop);
+    EXPECT_EQ(ComputeLoopFusionConfig(analysis), 8);
+  }
 }
 
 TEST_F(GpuFusibleTest,
@@ -2228,7 +2344,7 @@ ENTRY main {
       TestGpuDeviceInfo::H100SXMDeviceInfo()};
   auto analysis = HloFusionAnalysis::Create(*root, device_info_h100);
   auto config = ComputeLoopFusionConfig(analysis, root->shape());
-  EXPECT_EQ(config, 4);
+  EXPECT_EQ(config, 8);
 
   se::DeviceDescription device_info_b200{
       TestGpuDeviceInfo::B200SXMDeviceInfo()};

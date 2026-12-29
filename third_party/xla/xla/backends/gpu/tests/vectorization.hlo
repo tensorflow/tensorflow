@@ -4,10 +4,8 @@
 // CHECK-LLVM-b200: store <32 x i8>
 // CHECK-PTX-b200: st.global.{{(v4|v8)}}.b32
 
-// Note, these aren't the optimal values for H100, this just reflects the
-// current behavior of XLA. H100 would also benefit from further vectorization.
-// CHECK-LLVM-h100_sxm: store <4 x i8>
-// CHECK-PTX-h100_sxm: st.global.b32
+// CHECK-LLVM-h100_sxm: store <16 x i8>
+// CHECK-PTX-h100_sxm: st.global.v4.b32
 // CHECK-LLVM-a100_pcie_80: store <4 x i8>
 // CHECK-PTX-a100_pcie_80: st.global.b32
 // CHECK-LLVM-a6000: store <4 x i8>

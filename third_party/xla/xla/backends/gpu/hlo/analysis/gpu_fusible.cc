@@ -91,6 +91,53 @@ bool ContainsTransposeWithSmallMostMinorDim(const HloFusionAdaptor& fusion,
   });
 }
 
+// Returns true if a transpose moves an input minor dimension that is smaller
+// than the unroll factor. Consecutive output elements are then not contiguous
+// in the input, so each one needs its own load.
+bool ContainsTransposeWithStridedLoads(const HloFusionAdaptor& fusion,
+                                       int64_t unroll_factor) {
+  return HloAnyOf(fusion, [unroll_factor](HloInstructionAdaptor instr) {
+    if (instr.opcode() != HloOpcode::kTranspose) {
+      return false;
+    }
+    const HloInstruction& transpose = instr.instruction();
+    absl::StatusOr<NormalizedTranspose> normalized =
+        GetNormalizedLogicalTransposeShape(transpose.operand(0)->shape(),
+                                           transpose.shape(),
+                                           transpose.dimensions());
+    if (!normalized.ok()) {
+      return false;
+    }
+    const auto& permutation = normalized->permutation;
+    return permutation.back() != permutation.size() - 1 &&
+           PermuteInverse(normalized->dimensions, permutation).back() <
+               unroll_factor;
+  });
+}
+
+// Returns true if a warp that writes `elements_per_warp` consecutive elements
+// reads more than 4 different operands of a minor dimension concatenate.
+bool ContainsConcatWithShortOperands(const HloFusionAdaptor& fusion,
+                                     int64_t elements_per_warp) {
+  constexpr int64_t kMaxOperandsPerWarp = 4;
+  return HloAnyOf(fusion, [&](HloInstructionAdaptor instr) {
+    if (instr.opcode() != HloOpcode::kConcatenate) {
+      return false;
+    }
+    const HloInstruction& concat = instr.instruction();
+    const int64_t dim = concat.concatenate_dimension();
+    if (!concat.shape().has_layout() ||
+        dim != concat.shape().layout().minor_to_major(0) ||
+        concat.shape().dimensions(dim) == 0) {
+      return false;
+    }
+    const int64_t operands_per_warp = std::min<int64_t>(
+        concat.operand_count(), elements_per_warp * concat.operand_count() /
+                                    concat.shape().dimensions(dim));
+    return operands_per_warp > kMaxOperandsPerWarp;
+  });
+}
+
 bool HasAnyTiledTransposeRoot(const HloComputation& computation) {
   return absl::c_any_of(GetFusionRoots(computation),
                         [&](const HloInstruction* instr) {
@@ -108,7 +155,7 @@ int64_t MaxUnrollFactor(const HloFusionAnalysis* analysis) {
     return kDefaultUnrollFactor;
   }
 
-  // On Blackwell and newer architectures we would like to increase the maximum
+  // On Hopper and newer architectures we would like to increase the maximum
   // unroll factor to 8, as we need more vectorization for full performance.
   // However we need to check additional conditions:
   //   - Unrolling is potentially bad for fusions with reductions, where one
@@ -142,15 +189,18 @@ int64_t MaxUnrollFactor(const HloFusionAnalysis* analysis) {
           : 128;
   const int max_bits_for_aggressive_unrolling =
       max_vector_bit_width / kDefaultUnrollFactor;
-  if (analysis->device_info().cuda_compute_capability().IsAtLeastBlackwell() &&
+  const auto& cc = analysis->device_info().cuda_compute_capability();
+  const int output_bits =
+      analysis->input_output_info().smallest_output_dtype_bits;
+  // On Hopper, sub-byte types have no clear best unroll factor in our testing.
+  if ((cc.IsAtLeastBlackwell() || (cc.IsAtLeastHopper() && output_bits >= 8)) &&
       (analysis->emitter_fusion_kind() ==
            HloFusionAnalysis::EmitterFusionKind::kLoop ||
        analysis->emitter_fusion_kind() ==
            HloFusionAnalysis::EmitterFusionKind::kTranspose ||
        analysis->emitter_fusion_kind() ==
            HloFusionAnalysis::EmitterFusionKind::kConcatenate) &&
-      analysis->input_output_info().smallest_output_dtype_bits <
-          max_bits_for_aggressive_unrolling &&
+      output_bits < max_bits_for_aggressive_unrolling &&
       analysis->fusion_root_count() <= kMaxNumOutputsForFullUnrolling &&
       !HloAnyOf(
           analysis->fusion(),
@@ -160,6 +210,10 @@ int64_t MaxUnrollFactor(const HloFusionAnalysis* analysis) {
     // Do not unroll sub-byte types further for now.
     int64_t max_dtype_bits = 8;
     for (const HloInstruction* param : analysis->fusion().GetParameters()) {
+      // Scalars, e.g. dynamic-slice indices, don't need wide loads.
+      if (ShapeUtil::IsEffectiveScalar(param->shape())) {
+        continue;
+      }
       max_dtype_bits = std::max(
           max_dtype_bits, static_cast<int64_t>(primitive_util::StorageBitWidth(
                               param->shape().element_type())));
@@ -200,7 +254,24 @@ int64_t MaxUnrollFactor(const HloFusionAnalysis* analysis) {
     // factor 8. The condition above with
     // `smallest_output_dtype_bits < max_bits_for_aggressive_unrolling` also
     // makes sure that normally, we do want to unroll by at least a factor of 8.
-    return std::max(unroll_factor, int64_t{8});
+    unroll_factor = std::max(unroll_factor, int64_t{8});
+
+    // Heuristic: strided loads get more expensive with more elements per
+    // thread, so limit the store of a thread to 64 bits or 4 elements.
+    if (ContainsTransposeWithStridedLoads(analysis->fusion(), unroll_factor)) {
+      unroll_factor = std::min<int64_t>(
+          unroll_factor, std::max(kDefaultUnrollFactor, 64 / output_bits));
+    }
+    // The loop emitter creates a branch for each concatenate operand, and a
+    // warp executes the branches of all operands that its threads read.
+    if (analysis->emitter_fusion_kind() ==
+            HloFusionAnalysis::EmitterFusionKind::kLoop &&
+        ContainsConcatWithShortOperands(
+            analysis->fusion(),
+            unroll_factor * analysis->device_info().threads_per_warp())) {
+      return kDefaultUnrollFactor;
+    }
+    return unroll_factor;
   }
   return kDefaultUnrollFactor;
 }
