@@ -78,24 +78,33 @@ using ::mlir::SmallVector;
 using ::mlir::Type;
 using ::mlir::Value;
 
-// Represents an `index`-typed scalar that varies across the 1D batch lane `k`:
-//   `base + window_step * k + tensor_offset[k]`.
+// Represents an `index`-typed scalar that varies across batch lanes
+// `(k_0, ..., k_{R-1})`:
+//   `base + sum_d(window_steps[d] * k_d) + tensor_offset[k_0, ..., k_{R-1}]`.
 // Either `base` or `tensor_offset` may be null (meaning 0).
 struct BatchedIndex {
   Value base;
-  int64_t window_step = 0;
+  SmallVector<int64_t> window_steps;
   TensorValue tensor_offset;
 };
 
-RankedTensorType PrependBatchDim(Type type, int64_t padded_size) {
+bool HasNonZeroWindowStep(ArrayRef<int64_t> steps) {
+  return llvm::any_of(steps, [](int64_t step) { return step != 0; });
+}
+
+TensorValue MakeIotaI32(ImplicitLocOpBuilder& b, int64_t size) {
+  auto iota_type = RankedTensorType::get({size}, b.getI32Type());
+  return mlir::cast<TensorValue>(
+      mlir::stablehlo::IotaOp::create(b, iota_type, 0).getResult());
+}
+
+RankedTensorType PrependBatchDims(Type type, ArrayRef<int64_t> padded_sizes) {
   if (auto tensor_type = mlir::dyn_cast<RankedTensorType>(type)) {
-    SmallVector<int64_t> shape;
-    shape.reserve(1 + tensor_type.getRank());
-    shape.push_back(padded_size);
+    SmallVector<int64_t> shape(padded_sizes.begin(), padded_sizes.end());
     llvm::append_range(shape, tensor_type.getShape());
     return RankedTensorType::get(shape, tensor_type.getElementType());
   }
-  return RankedTensorType::get({padded_size}, type);
+  return RankedTensorType::get(padded_sizes, type);
 }
 
 bool IsZeroIndex(Value value) {
@@ -138,18 +147,19 @@ Value ScaleIndexValue(ImplicitLocOpBuilder& b, Value value, int64_t scale) {
 }
 
 TensorValue BroadcastToBatch(ImplicitLocOpBuilder& b, Value value,
-                             int64_t padded_size) {
+                             ArrayRef<int64_t> padded_sizes) {
   if (auto tensor_type = mlir::dyn_cast<RankedTensorType>(value.getType())) {
-    RankedTensorType out_type = PrependBatchDim(tensor_type, padded_size);
+    RankedTensorType out_type = PrependBatchDims(tensor_type, padded_sizes);
+    int64_t batch_rank = padded_sizes.size();
     SmallVector<int64_t> dims;
     dims.reserve(tensor_type.getRank());
     for (int64_t d = 0; d < tensor_type.getRank(); ++d) {
-      dims.push_back(d + 1);
+      dims.push_back(batch_rank + d);
     }
     return BroadcastInDims(b, mlir::cast<TensorValue>(value),
                            out_type.getShape(), dims);
   }
-  return Splat(b, value, {padded_size});
+  return Splat(b, value, padded_sizes);
 }
 
 // Casts a signless-integer tensor to `dst_elem` using bitwise `arith` ops so
@@ -212,16 +222,17 @@ TensorValue ScaleOffsetTensor(ImplicitLocOpBuilder& b, TensorValue tensor,
       mlir::arith::MulIOp::create(b, tensor, factor).getResult());
 }
 
-// Materializes a `BatchedIndex` as a 1D tensor of length `padded_size`.
+// Materializes a `BatchedIndex` as a tensor of shape `padded_sizes`.
 // Always emits `stablehlo.iota` as signless `i32` (required by Triton's
 // `LowerIotaToMakeRange`), computes any multi-term/scaled arithmetic in at
 // least `i64`, and casts to `target_elem_type` only at the end.
 TensorValue MaterializeBatchedIndex(ImplicitLocOpBuilder& b,
                                     const BatchedIndex& idx,
-                                    int64_t padded_size,
+                                    ArrayRef<int64_t> padded_sizes,
                                     Type target_elem_type = nullptr,
                                     bool is_unsigned_cast = false) {
-  const bool has_arith = idx.window_step != 0 || !IsZeroIndex(idx.base);
+  const bool has_arith =
+      HasNonZeroWindowStep(idx.window_steps) || !IsZeroIndex(idx.base);
   if (idx.tensor_offset && !has_arith) {
     if (!target_elem_type) {
       return idx.tensor_offset;
@@ -238,14 +249,10 @@ TensorValue MaterializeBatchedIndex(ImplicitLocOpBuilder& b,
         val.getType().getElementType().getIntOrFloatBitWidth() >= 64;
     return CastIntTensor(b, val, target_elem_type, unsigned_ext);
   }
-  auto make_iota_i32 = [&]() {
-    auto iota_type = RankedTensorType::get({padded_size}, b.getI32Type());
-    return mlir::cast<TensorValue>(
-        mlir::stablehlo::IotaOp::create(b, iota_type, 0).getResult());
-  };
-  if (!idx.tensor_offset && IsZeroIndex(idx.base) && idx.window_step == 1 &&
+  if (!idx.tensor_offset && IsZeroIndex(idx.base) && padded_sizes.size() == 1 &&
+      idx.window_steps[0] == 1 &&
       (!target_elem_type || target_elem_type.getIntOrFloatBitWidth() <= 32)) {
-    TensorValue iota = make_iota_i32();
+    TensorValue iota = MakeIotaI32(b, padded_sizes[0]);
     return target_elem_type ? CastIntTensor(b, iota, target_elem_type) : iota;
   }
   unsigned arith_bw = 64;
@@ -259,10 +266,17 @@ TensorValue MaterializeBatchedIndex(ImplicitLocOpBuilder& b,
   if (idx.tensor_offset) {
     result = CastIntTensor(b, idx.tensor_offset, arith_type);
   }
-  if (idx.window_step != 0) {
-    TensorValue iota = CastIntTensor(b, make_iota_i32(), arith_type);
-    result = AddOffsetTensors(b, result,
-                              ScaleOffsetTensor(b, iota, idx.window_step));
+  for (auto [d, step] : llvm::enumerate(idx.window_steps)) {
+    if (step == 0) {
+      continue;
+    }
+    TensorValue term =
+        CastIntTensor(b, MakeIotaI32(b, padded_sizes[d]), arith_type);
+    term = ScaleOffsetTensor(b, term, step);
+    if (padded_sizes.size() > 1) {
+      term = BroadcastInDims(b, term, padded_sizes, {static_cast<int64_t>(d)});
+    }
+    result = AddOffsetTensors(b, result, term);
   }
   if (!IsZeroIndex(idx.base)) {
     Value base_int =
@@ -271,10 +285,10 @@ TensorValue MaterializeBatchedIndex(ImplicitLocOpBuilder& b,
                   .getResult()
             : mlir::arith::IndexCastOp::create(b, arith_type, idx.base)
                   .getResult();
-    result = AddOffsetTensors(b, result, Splat(b, base_int, {padded_size}));
+    result = AddOffsetTensors(b, result, Splat(b, base_int, padded_sizes));
   }
   if (!result) {
-    result = CreateConst(b, arith_type, 0, {padded_size});
+    result = CreateConst(b, arith_type, 0, padded_sizes);
   }
   return target_elem_type
              ? CastIntTensor(b, result, target_elem_type, is_unsigned_cast)
@@ -387,28 +401,37 @@ struct IndexedLoadSpec {
 };
 
 // Lowers a single innermost `xtile.batch` region by vectorizing batch-dependent
-// ops along a new leading dimension of extent `padded_size_` (with logical
-// bound `logical_size_`) and hoisting batch-invariant ops before the op.
+// ops along new leading dimensions `padded_sizes_` (with logical bounds
+// `logical_sizes_`) and hoisting batch-invariant ops before the op.
 //
 // Invariants:
 //   - `batched_tensors_` maps each batch-dependent non-`index` value inside the
-//     body (scalar or ranked tensor) to a ranked tensor with leading dim
-//     `padded_size_`.
-//   - `batched_indices_` maps each batch-dependent `index` scalar (`window_step
-//     != 0 || tensor_offset`) to its decomposed `BatchedIndex`.
+//     body (scalar or ranked tensor) to a ranked tensor with leading dims
+//     `padded_sizes_`.
+//   - `batched_indices_` maps each batch-dependent `index` scalar
+//     (`HasNonZeroWindowStep(window_steps) || tensor_offset`) to its decomposed
+//     `BatchedIndex`.
 //   - Values absent from both maps are invariant across lanes.
 class BatchLowerer {
  public:
-  BatchLowerer(ImplicitLocOpBuilder& b, int64_t padded_size,
-               int64_t logical_size)
-      : b_(b), padded_size_(padded_size), logical_size_(logical_size) {}
+  BatchLowerer(ImplicitLocOpBuilder& b, ArrayRef<int64_t> padded_sizes,
+               ArrayRef<int64_t> logical_sizes)
+      : b_(b),
+        padded_sizes_(padded_sizes.begin(), padded_sizes.end()),
+        logical_sizes_(logical_sizes.begin(), logical_sizes.end()) {}
 
   LogicalResult Run(BatchOp batch) {
     mlir::Block& block = batch.getBody().front();
-    batched_indices_[block.getArgument(0)] = BatchedIndex{.window_step = 1};
-    for (auto [idx, input] : llvm::enumerate(batch.getInputs())) {
-      batched_tensors_[block.getArgument(1 + idx)] =
-          mlir::cast<TensorValue>(input);
+    for (auto [d, arg] :
+         llvm::enumerate(block.getArguments().take_front(batch_rank()))) {
+      SmallVector<int64_t> steps(batch_rank(), 0);
+      steps[d] = 1;
+      batched_indices_[arg] = BatchedIndex{.window_steps = std::move(steps)};
+    }
+    for (auto [arg, input] :
+         llvm::zip(block.getArguments().drop_front(batch_rank()),
+                   batch.getInputs())) {
+      batched_tensors_[arg] = mlir::cast<TensorValue>(input);
     }
 
     auto yield_op = mlir::cast<YieldOp>(block.getTerminator());
@@ -447,6 +470,8 @@ class BatchLowerer {
   }
 
  private:
+  int64_t batch_rank() const { return padded_sizes_.size(); }
+
   bool IsBatched(Value value) const {
     return batched_tensors_.contains(value) || batched_indices_.contains(value);
   }
@@ -468,21 +493,22 @@ class BatchLowerer {
     if (auto it = batched_tensors_.find(value); it != batched_tensors_.end()) {
       return it->second;
     }
-    return BroadcastToBatch(b_, value, padded_size_);
+    return BroadcastToBatch(b_, value, padded_sizes_);
   }
 
   BatchedIndex GetBatchedIndex(Value value) const {
     if (auto it = batched_indices_.find(value); it != batched_indices_.end()) {
       return it->second;
     }
-    return BatchedIndex{.base = value};
+    return BatchedIndex{.base = value,
+                        .window_steps = SmallVector<int64_t>(batch_rank(), 0)};
   }
 
   // Maintains the invariant that every entry in `batched_indices_` actually
-  // varies across the batch (`window_step != 0 || tensor_offset`). Invariant
-  // results are forwarded directly so downstream ops stay unbatched.
+  // varies across the batch. Invariant results are forwarded directly so
+  // downstream ops stay unbatched.
   void RecordBatchedIndex(Value old_val, BatchedIndex idx) {
-    if (idx.window_step == 0 && !idx.tensor_offset) {
+    if (!HasNonZeroWindowStep(idx.window_steps) && !idx.tensor_offset) {
       old_val.replaceAllUsesWith(MakeIndexOrZero(b_, idx.base));
       return;
     }
@@ -523,6 +549,9 @@ class BatchLowerer {
     if (auto reverse = mlir::dyn_cast<mlir::stablehlo::ReverseOp>(&op)) {
       return LowerReverse(reverse);
     }
+    if (auto slice = mlir::dyn_cast<mlir::stablehlo::SliceOp>(&op)) {
+      return LowerSlice(slice);
+    }
     if (auto reduce = mlir::dyn_cast<mlir::stablehlo::ReduceOp>(&op)) {
       return LowerReduce(reduce);
     }
@@ -547,7 +576,7 @@ class BatchLowerer {
     if (auto bitcast = mlir::dyn_cast<mlir::tensor::BitcastOp>(&op)) {
       if (!bitcast.getType().getElementType().isIndex()) {
         RankedTensorType out_type =
-            PrependBatchDim(bitcast.getType(), padded_size_);
+            PrependBatchDims(bitcast.getType(), padded_sizes_);
         batched_tensors_[bitcast.getResult()] = mlir::cast<TensorValue>(
             mlir::tensor::BitcastOp::create(
                 b_, out_type, GetBatchedTensor(bitcast.getSource()))
@@ -580,12 +609,13 @@ class BatchLowerer {
         }
       }
       batched_indices_[op.getResult()] =
-          BatchedIndex{.tensor_offset = in_batched};
+          BatchedIndex{.window_steps = SmallVector<int64_t>(batch_rank(), 0),
+                       .tensor_offset = in_batched};
       return mlir::success();
     }
     if (in.getType().isIndex() && out_type.isSignlessInteger()) {
       batched_tensors_[op.getResult()] = MaterializeBatchedIndex(
-          b_, GetBatchedIndex(in), padded_size_, out_type, kIsUnsigned);
+          b_, GetBatchedIndex(in), padded_sizes_, out_type, kIsUnsigned);
       return mlir::success();
     }
     return op.emitError("unsupported index_cast inside xtile.batch");
@@ -595,21 +625,28 @@ class BatchLowerer {
     if (auto add = mlir::dyn_cast<mlir::arith::AddIOp>(&op)) {
       BatchedIndex lhs = GetBatchedIndex(add.getLhs());
       BatchedIndex rhs = GetBatchedIndex(add.getRhs());
-      RecordBatchedIndex(add.getResult(),
-                         BatchedIndex{AddIndexValues(b_, lhs.base, rhs.base),
-                                      lhs.window_step + rhs.window_step,
-                                      AddOffsetTensors(b_, lhs.tensor_offset,
-                                                       rhs.tensor_offset)});
+      SmallVector<int64_t> steps(batch_rank());
+      for (int64_t d = 0; d < batch_rank(); ++d) {
+        steps[d] = lhs.window_steps[d] + rhs.window_steps[d];
+      }
+      RecordBatchedIndex(
+          add.getResult(),
+          BatchedIndex{
+              AddIndexValues(b_, lhs.base, rhs.base), std::move(steps),
+              AddOffsetTensors(b_, lhs.tensor_offset, rhs.tensor_offset)});
       return mlir::success();
     }
     if (auto sub = mlir::dyn_cast<mlir::arith::SubIOp>(&op)) {
       BatchedIndex lhs = GetBatchedIndex(sub.getLhs());
       BatchedIndex rhs = GetBatchedIndex(sub.getRhs());
+      SmallVector<int64_t> steps(batch_rank());
+      for (int64_t d = 0; d < batch_rank(); ++d) {
+        steps[d] = lhs.window_steps[d] - rhs.window_steps[d];
+      }
       RecordBatchedIndex(
           sub.getResult(),
           BatchedIndex{
-              SubIndexValues(b_, lhs.base, rhs.base),
-              lhs.window_step - rhs.window_step,
+              SubIndexValues(b_, lhs.base, rhs.base), std::move(steps),
               AddOffsetTensors(b_, lhs.tensor_offset,
                                ScaleOffsetTensor(b_, rhs.tensor_offset, -1))});
       return mlir::success();
@@ -630,10 +667,14 @@ class BatchLowerer {
       }
       int64_t factor = scale.getSExtValue();
       BatchedIndex operand = GetBatchedIndex(var_side);
+      SmallVector<int64_t> steps(batch_rank());
+      for (int64_t d = 0; d < batch_rank(); ++d) {
+        steps[d] = operand.window_steps[d] * factor;
+      }
       RecordBatchedIndex(
           mul.getResult(),
           BatchedIndex{ScaleIndexValue(b_, operand.base, factor),
-                       operand.window_step * factor,
+                       std::move(steps),
                        ScaleOffsetTensor(b_, operand.tensor_offset, factor)});
       return mlir::success();
     }
@@ -662,6 +703,7 @@ class BatchLowerer {
       SymbolicExpr expr = sym_map.GetResult(res_idx);
       SymbolicExpr base_expr = expr.Canonicalize();
       BatchedIndex out_idx;
+      out_idx.window_steps.assign(batch_rank(), 0);
 
       SmallVector<Value> new_operands;
       SmallVector<SymbolicExpr> dim_repls(num_dims, zero);
@@ -700,7 +742,9 @@ class BatchLowerer {
                  << expr.ToString();
         }
         const BatchedIndex& in_idx = it->second;
-        out_idx.window_step += split->coeff * in_idx.window_step;
+        for (int64_t d = 0; d < batch_rank(); ++d) {
+          out_idx.window_steps[d] += split->coeff * in_idx.window_steps[d];
+        }
         out_idx.tensor_offset = AddOffsetTensors(
             b_, out_idx.tensor_offset,
             ScaleOffsetTensor(b_, in_idx.tensor_offset, split->coeff));
@@ -734,12 +778,11 @@ class BatchLowerer {
     return mlir::success();
   }
 
-  // Returns the unique `(dim, step)` if every batched entry in `offsets`
-  // contributes a single non-negative affine window axis (with no batched
-  // tensor offsets).
-  std::optional<WindowAxis> FindSingleWindowAxis(
+  // Returns one `(dim, step)` per batch axis if every batch axis maps cleanly
+  // to a single positive affine window offset (with no batched tensor offsets).
+  std::optional<SmallVector<WindowAxis>> FindWindowAxes(
       mlir::ValueRange offsets) const {
-    std::optional<WindowAxis> window_axis;
+    SmallVector<std::optional<WindowAxis>> axes(batch_rank());
     for (auto [d, offset] : llvm::enumerate(offsets)) {
       if (batched_tensors_.contains(offset)) {
         return std::nullopt;
@@ -748,45 +791,64 @@ class BatchLowerer {
       if (it == batched_indices_.end()) {
         continue;
       }
-      if (it->second.tensor_offset || it->second.window_step < 0 ||
-          window_axis.has_value()) {
+      if (it->second.tensor_offset) {
         return std::nullopt;
       }
-      window_axis = WindowAxis{.dim = static_cast<int64_t>(d),
-                               .step = it->second.window_step};
+      for (auto [k, step] : llvm::enumerate(it->second.window_steps)) {
+        if (step == 0) {
+          continue;
+        }
+        if (step < 0 || axes[k].has_value()) {
+          return std::nullopt;
+        }
+        axes[k] = WindowAxis{.dim = static_cast<int64_t>(d), .step = step};
+      }
     }
-    return window_axis;
+    SmallVector<WindowAxis> result;
+    result.reserve(batch_rank());
+    for (const std::optional<WindowAxis>& axis : axes) {
+      if (!axis.has_value()) {
+        return std::nullopt;
+      }
+      result.push_back(*axis);
+    }
+    return result;
   }
 
-  // Folds the enclosing batch axis into an `xtile.gather` (handling both
+  // Folds the enclosing batch axes into an `xtile.gather` (handling both
   // `xtile.extract`, which has zero existing batch axes, and `xtile.gather`).
-  // A pure affine window axis is prepended at axis 0; otherwise the new batch
-  // axis is inserted right after existing window axes and transposed back to
-  // dimension 0. Also transposes any batched tensor offset whose
+  // Pure affine window axes are prepended at axis 0; otherwise the new batch
+  // axes are inserted right after existing window axes and transposed back to
+  // the front. Also transposes any batched tensor offset whose
   // `index_batch_dims` would otherwise become non-ascending.
   LogicalResult LowerIndexedLoad(Operation* op, const IndexedLoadSpec& spec) {
     if (IsBatched(spec.source)) {
       return op->emitError("batched load source inside xtile.batch: ")
              << op->getName();
     }
-    std::optional<WindowAxis> window_axis = FindSingleWindowAxis(spec.offsets);
+    const int64_t rank_delta = batch_rank();
+    std::optional<SmallVector<WindowAxis>> window_axes =
+        FindWindowAxes(spec.offsets);
     // `xtile.gather` requires window axes to occupy `[0, len(window_dims))`.
     const int64_t insert_pos =
-        window_axis.has_value() ? 0
+        window_axes.has_value() ? 0
                                 : static_cast<int64_t>(spec.window_dims.size());
 
     SmallVector<int64_t> batch_bounds(spec.batch_bounds.begin(),
                                       spec.batch_bounds.end());
-    batch_bounds.insert(batch_bounds.begin() + insert_pos, logical_size_);
+    batch_bounds.insert(batch_bounds.begin() + insert_pos,
+                        logical_sizes_.begin(), logical_sizes_.end());
 
-    SmallVector<int64_t> window_dims(spec.window_dims.begin(),
-                                     spec.window_dims.end());
-    SmallVector<int64_t> window_steps(spec.window_steps.begin(),
-                                      spec.window_steps.end());
-    if (window_axis.has_value()) {
-      window_dims.insert(window_dims.begin(), window_axis->dim);
-      window_steps.insert(window_steps.begin(), window_axis->step);
+    SmallVector<int64_t> window_dims;
+    SmallVector<int64_t> window_steps;
+    if (window_axes.has_value()) {
+      for (const WindowAxis& axis : *window_axes) {
+        window_dims.push_back(axis.dim);
+        window_steps.push_back(axis.step);
+      }
     }
+    llvm::append_range(window_dims, spec.window_dims);
+    llvm::append_range(window_steps, spec.window_steps);
 
     int64_t cursor = 0;
     SmallVector<Value> new_offsets;
@@ -798,35 +860,40 @@ class BatchLowerer {
               mlir::dyn_cast<RankedTensorType>(offset.getType())) {
         int64_t rank = tensor_type.getRank();
         SmallVector<int64_t> offset_axes;
-        offset_axes.reserve(rank + 1);
+        offset_axes.reserve(rank + rank_delta);
         for (int64_t j = 0; j < rank; ++j) {
           int64_t axis = spec.index_batch_dims[cursor++];
-          offset_axes.push_back(axis >= insert_pos ? axis + 1 : axis);
+          offset_axes.push_back(axis >= insert_pos ? axis + rank_delta : axis);
         }
         if (auto it = batched_tensors_.find(offset);
             it != batched_tensors_.end()) {
-          // Insert `insert_pos` at its sorted position (existing `offset_axes`
-          // are verified strictly ascending and never equal `insert_pos`) and
-          // transpose dim 0 of the batched offset there.
+          // Insert `[insert_pos, insert_pos + rank_delta)` at its sorted
+          // position (existing `offset_axes` are verified strictly ascending
+          // and disjoint from the inserted range) and transpose the leading
+          // `rank_delta` dims of the batched offset there.
           auto pos_it = llvm::lower_bound(offset_axes, insert_pos);
           int64_t dst_dim = pos_it - offset_axes.begin();
-          offset_axes.insert(pos_it, insert_pos);
+          for (int64_t d = 0; d < rank_delta; ++d) {
+            pos_it = offset_axes.insert(pos_it, insert_pos + d) + 1;
+          }
           Value batched_offset = it->second;
           if (dst_dim > 0) {
             ArrayRef<int64_t> batched_shape = it->second.getType().getShape();
             SmallVector<int64_t> perm;
             SmallVector<int64_t> transposed_shape;
-            perm.reserve(rank + 1);
-            transposed_shape.reserve(rank + 1);
+            perm.reserve(rank + rank_delta);
+            transposed_shape.reserve(rank + rank_delta);
             for (int64_t j = 0; j < dst_dim; ++j) {
-              perm.push_back(j + 1);
-              transposed_shape.push_back(batched_shape[j + 1]);
+              perm.push_back(rank_delta + j);
+              transposed_shape.push_back(batched_shape[rank_delta + j]);
             }
-            perm.push_back(0);
-            transposed_shape.push_back(batched_shape[0]);
-            for (int64_t j = dst_dim + 1; j <= rank; ++j) {
-              perm.push_back(j);
-              transposed_shape.push_back(batched_shape[j]);
+            for (int64_t d = 0; d < rank_delta; ++d) {
+              perm.push_back(d);
+              transposed_shape.push_back(batched_shape[d]);
+            }
+            for (int64_t j = dst_dim; j < rank; ++j) {
+              perm.push_back(rank_delta + j);
+              transposed_shape.push_back(batched_shape[rank_delta + j]);
             }
             auto transposed_type = RankedTensorType::get(
                 transposed_shape, it->second.getType().getElementType());
@@ -843,19 +910,22 @@ class BatchLowerer {
       auto it = batched_indices_.find(offset);
       if (it == batched_indices_.end()) {
         new_offsets.push_back(offset);
-      } else if (window_axis.has_value()) {
+      } else if (window_axes.has_value()) {
         new_offsets.push_back(MakeIndexOrZero(b_, it->second.base));
       } else {
         new_offsets.push_back(
-            MaterializeBatchedIndex(b_, it->second, padded_size_));
-        new_index_batch_dims.push_back(insert_pos);
+            MaterializeBatchedIndex(b_, it->second, padded_sizes_));
+        for (int64_t d = 0; d < rank_delta; ++d) {
+          new_index_batch_dims.push_back(insert_pos + d);
+        }
       }
     }
 
     auto old_result_type = mlir::cast<RankedTensorType>(spec.result.getType());
     SmallVector<int64_t> gather_shape(spec.gather_shape.begin(),
                                       spec.gather_shape.end());
-    gather_shape.insert(gather_shape.begin() + insert_pos, padded_size_);
+    gather_shape.insert(gather_shape.begin() + insert_pos,
+                        padded_sizes_.begin(), padded_sizes_.end());
     auto gather_type =
         RankedTensorType::get(gather_shape, old_result_type.getElementType());
     TensorValue result = mlir::cast<TensorValue>(
@@ -864,15 +934,20 @@ class BatchLowerer {
                          window_dims, window_steps)
             .getResult());
 
-    RankedTensorType out_type = PrependBatchDim(old_result_type, padded_size_);
+    RankedTensorType out_type =
+        PrependBatchDims(old_result_type, padded_sizes_);
     if (insert_pos > 0) {
       SmallVector<int64_t> perm;
       perm.reserve(gather_shape.size());
-      perm.push_back(insert_pos);
-      for (int64_t i = 0; i < static_cast<int64_t>(gather_shape.size()); ++i) {
-        if (i != insert_pos) {
-          perm.push_back(i);
-        }
+      for (int64_t d = 0; d < rank_delta; ++d) {
+        perm.push_back(insert_pos + d);
+      }
+      for (int64_t i = 0; i < insert_pos; ++i) {
+        perm.push_back(i);
+      }
+      for (int64_t i = insert_pos + rank_delta;
+           i < static_cast<int64_t>(gather_shape.size()); ++i) {
+        perm.push_back(i);
       }
       result = mlir::cast<TensorValue>(
           mlir::stablehlo::TransposeOp::create(b_, out_type, result, perm)
@@ -908,11 +983,9 @@ class BatchLowerer {
   }
 
   LogicalResult LowerMask(MaskOp op) {
-    SmallVector<int64_t> bounds;
-    bounds.reserve(1 + op.getBounds().size());
-    bounds.push_back(padded_size_);
+    SmallVector<int64_t> bounds(padded_sizes_.begin(), padded_sizes_.end());
     llvm::append_range(bounds, op.getBounds());
-    RankedTensorType out_type = PrependBatchDim(op.getType(), padded_size_);
+    RankedTensorType out_type = PrependBatchDims(op.getType(), padded_sizes_);
     if (IsBatched(op.getValue())) {
       return op.emitError(
           "batched mask value inside xtile.batch is unsupported");
@@ -926,12 +999,14 @@ class BatchLowerer {
 
   LogicalResult LowerTranspose(mlir::stablehlo::TransposeOp op) {
     SmallVector<int64_t> perm;
-    perm.reserve(1 + op.getPermutation().size());
-    perm.push_back(0);
-    for (int64_t d : op.getPermutation()) {
-      perm.push_back(d + 1);
+    perm.reserve(batch_rank() + op.getPermutation().size());
+    for (int64_t d = 0; d < batch_rank(); ++d) {
+      perm.push_back(d);
     }
-    RankedTensorType out_type = PrependBatchDim(op.getType(), padded_size_);
+    for (int64_t d : op.getPermutation()) {
+      perm.push_back(d + batch_rank());
+    }
+    RankedTensorType out_type = PrependBatchDims(op.getType(), padded_sizes_);
     batched_tensors_[op.getResult()] = mlir::cast<TensorValue>(
         mlir::stablehlo::TransposeOp::create(
             b_, out_type, GetBatchedTensor(op.getOperand()), perm)
@@ -941,12 +1016,14 @@ class BatchLowerer {
 
   LogicalResult LowerBroadcastInDim(mlir::stablehlo::BroadcastInDimOp op) {
     SmallVector<int64_t> dims;
-    dims.reserve(1 + op.getBroadcastDimensions().size());
-    dims.push_back(0);
-    for (int64_t d : op.getBroadcastDimensions()) {
-      dims.push_back(d + 1);
+    dims.reserve(batch_rank() + op.getBroadcastDimensions().size());
+    for (int64_t d = 0; d < batch_rank(); ++d) {
+      dims.push_back(d);
     }
-    RankedTensorType out_type = PrependBatchDim(op.getType(), padded_size_);
+    for (int64_t d : op.getBroadcastDimensions()) {
+      dims.push_back(d + batch_rank());
+    }
+    RankedTensorType out_type = PrependBatchDims(op.getType(), padded_sizes_);
     batched_tensors_[op.getResult()] = mlir::cast<TensorValue>(
         mlir::stablehlo::BroadcastInDimOp::create(
             b_, out_type, GetBatchedTensor(op.getOperand()),
@@ -956,7 +1033,7 @@ class BatchLowerer {
   }
 
   LogicalResult LowerReshape(mlir::stablehlo::ReshapeOp op) {
-    RankedTensorType out_type = PrependBatchDim(op.getType(), padded_size_);
+    RankedTensorType out_type = PrependBatchDims(op.getType(), padded_sizes_);
     batched_tensors_[op.getResult()] = mlir::cast<TensorValue>(
         mlir::stablehlo::ReshapeOp::create(b_, out_type,
                                            GetBatchedTensor(op.getOperand()))
@@ -968,13 +1045,27 @@ class BatchLowerer {
     SmallVector<int64_t> dims;
     dims.reserve(op.getDimensions().size());
     for (int64_t d : op.getDimensions()) {
-      dims.push_back(d + 1);
+      dims.push_back(d + batch_rank());
     }
-    RankedTensorType out_type = PrependBatchDim(op.getType(), padded_size_);
+    RankedTensorType out_type = PrependBatchDims(op.getType(), padded_sizes_);
     batched_tensors_[op.getResult()] = mlir::cast<TensorValue>(
         mlir::stablehlo::ReverseOp::create(b_, out_type,
                                            GetBatchedTensor(op.getOperand()),
                                            b_.getDenseI64ArrayAttr(dims))
+            .getResult());
+    return mlir::success();
+  }
+
+  LogicalResult LowerSlice(mlir::stablehlo::SliceOp op) {
+    SmallVector<int64_t> starts(batch_rank(), 0);
+    llvm::append_range(starts, op.getStartIndices());
+    SmallVector<int64_t> limits(padded_sizes_.begin(), padded_sizes_.end());
+    llvm::append_range(limits, op.getLimitIndices());
+    SmallVector<int64_t> strides(batch_rank(), 1);
+    llvm::append_range(strides, op.getStrides());
+    batched_tensors_[op.getResult()] = mlir::cast<TensorValue>(
+        mlir::stablehlo::SliceOp::create(b_, GetBatchedTensor(op.getOperand()),
+                                         starts, limits, strides)
             .getResult());
     return mlir::success();
   }
@@ -1002,12 +1093,12 @@ class BatchLowerer {
     SmallVector<int64_t> dims;
     dims.reserve(op.getDimensions().size());
     for (int64_t d : op.getDimensions()) {
-      dims.push_back(d + 1);
+      dims.push_back(d + batch_rank());
     }
     SmallVector<Type> result_types;
     result_types.reserve(op.getNumResults());
     for (Value res : op.getResults()) {
-      result_types.push_back(PrependBatchDim(res.getType(), padded_size_));
+      result_types.push_back(PrependBatchDims(res.getType(), padded_sizes_));
     }
     auto new_reduce = mlir::stablehlo::ReduceOp::create(
         b_, result_types, inputs, op.getInitValues(),
@@ -1027,11 +1118,11 @@ class BatchLowerer {
     for (Value input : op.getInputs()) {
       inputs.push_back(GetBatchedTensor(input));
     }
-    RankedTensorType out_type = PrependBatchDim(op.getType(), padded_size_);
-    batched_tensors_[op.getResult()] =
-        mlir::cast<TensorValue>(mlir::stablehlo::ConcatenateOp::create(
-                                    b_, out_type, inputs, op.getDimension() + 1)
-                                    .getResult());
+    RankedTensorType out_type = PrependBatchDims(op.getType(), padded_sizes_);
+    batched_tensors_[op.getResult()] = mlir::cast<TensorValue>(
+        mlir::stablehlo::ConcatenateOp::create(b_, out_type, inputs,
+                                               op.getDimension() + batch_rank())
+            .getResult());
     return mlir::success();
   }
 
@@ -1058,23 +1149,28 @@ class BatchLowerer {
       new_operands.push_back(GetBatchedTensor(operand));
     }
     // `arith.select` / `stablehlo.select` allow a scalar or 0D `i1` condition
-    // paired with ranked tensor values; once batched, expand `tensor<Bxi1>` to
-    // match the full value shape `[B, S...]`.
+    // paired with ranked tensor values; once batched, expand `tensor<B...xi1>`
+    // to match the full value shape `[B..., S...]`.
     if (mlir::isa<mlir::arith::SelectOp, mlir::stablehlo::SelectOp>(&op) &&
         mlir::isa<RankedTensorType>(op.getOperand(1).getType())) {
       auto cond_rt =
           mlir::dyn_cast<RankedTensorType>(op.getOperand(0).getType());
       if (!cond_rt || cond_rt.getRank() == 0) {
         auto val_type = mlir::cast<RankedTensorType>(new_operands[1].getType());
+        SmallVector<int64_t> cond_dims;
+        cond_dims.reserve(batch_rank());
+        for (int64_t d = 0; d < batch_rank(); ++d) {
+          cond_dims.push_back(d);
+        }
         new_operands[0] =
             BroadcastInDims(b_, mlir::cast<TensorValue>(new_operands[0]),
-                            val_type.getShape(), {0});
+                            val_type.getShape(), cond_dims);
       }
     }
     SmallVector<Type> result_types;
     result_types.reserve(op.getNumResults());
     for (Value result : op.getResults()) {
-      result_types.push_back(PrependBatchDim(result.getType(), padded_size_));
+      result_types.push_back(PrependBatchDims(result.getType(), padded_sizes_));
     }
     mlir::OperationState state(op.getLoc(), op.getName(), new_operands,
                                result_types, op.getAttrs());
@@ -1087,8 +1183,8 @@ class BatchLowerer {
   }
 
   ImplicitLocOpBuilder& b_;
-  int64_t padded_size_;
-  int64_t logical_size_;
+  SmallVector<int64_t> padded_sizes_;
+  SmallVector<int64_t> logical_sizes_;
   llvm::DenseMap<Value, TensorValue> batched_tensors_;
   llvm::DenseMap<Value, BatchedIndex> batched_indices_;
 };
@@ -1099,10 +1195,12 @@ struct LowerBatchPass : public impl::LowerBatchPassBase<LowerBatchPass> {
     mlir::WalkResult result =
         module.walk<mlir::WalkOrder::PostOrder>([](BatchOp batch) {
           ImplicitLocOpBuilder b(batch.getLoc(), batch);
-          int64_t padded_size =
+          ArrayRef<int64_t> logical_sizes = batch.getSizes();
+          ArrayRef<int64_t> padded_sizes =
               mlir::cast<RankedTensorType>(batch.getResults().front().getType())
-                  .getDimSize(0);
-          BatchLowerer lowerer(b, padded_size, batch.getSize());
+                  .getShape()
+                  .take_front(logical_sizes.size());
+          BatchLowerer lowerer(b, padded_sizes, logical_sizes);
           if (mlir::failed(lowerer.Run(batch))) {
             return mlir::WalkResult::interrupt();
           }

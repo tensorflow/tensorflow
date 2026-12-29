@@ -57,6 +57,7 @@ using ::testing::Contains;
 using ::testing::ElementsAre;
 using ::testing::Eq;
 using ::testing::HasSubstr;
+using ::testing::IsEmpty;
 using ::testing::IsSupersetOf;
 using ::testing::Not;
 using ::testing::Pair;
@@ -2712,6 +2713,163 @@ TEST_F(TiledHloTest, GatherCreatesRegionForDataAndHoistsIndexInvariantBias) {
       gather_tiled->hlo_regions()[0].instructions(), fusion->operand(0));
   ASSERT_NE(p0_tiled, nullptr);
   EXPECT_TRUE(p0_tiled->tile().HasIndexTensorRTVars());
+}
+
+TEST_F(TiledHloTest, MultiIndexGatherCreatesRegionForScalarIndices) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+    HloModule m
+    f {
+      p0 = f32[16,8,32] parameter(0)
+      bias = f32[8] parameter(1)
+      indices = s32[2] parameter(2)
+      bcast = f32[16,8,32] broadcast(bias), dimensions={1}
+      add = f32[16,8,32] add(p0, bcast)
+      ROOT g = f32[8,4] gather(add, indices),
+        offset_dims={0,1}, collapsed_slice_dims={0}, start_index_map={0,2},
+        index_vector_dim=0, slice_sizes={1,8,4}
+    }
+    ENTRY e {
+      p0 = f32[16,8,32] parameter(0)
+      bias = f32[8] parameter(1)
+      indices = s32[2] parameter(2)
+      ROOT fusion = f32[8,4] fusion(p0, bias, indices), kind=kCustom, calls=f
+    })hlo"));
+  HloInstruction* fusion = module->entry_computation()->root_instruction();
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
+  ASSERT_OK_AND_ASSIGN(
+      auto tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
+  ASSERT_OK(tiling_space->AssignTileSizes({4, 2}));
+  ASSERT_OK_AND_ASSIGN(
+      TiledHloComputation tiled,
+      TiledHloComputation::Tile(*fusion_adaptor, std::move(tiling_space)));
+  tiled.SortInstructionsPostOrder();
+  EXPECT_THAT(tiled, MatchString(R"(
+    Dimensions:
+    0 type: parallel size: 8 tile size: 4 dim ID:0
+      hlo: %g = f32[8,4]{1,0} gather(%add, %indices), offset_dims={0,1},
+           collapsed_slice_dims={0}, start_index_map={0,2},
+           index_vector_dim=0, slice_sizes={1,8,4}
+    1 type: parallel size: 4 tile size: 2 dim ID:1
+      hlo: %g = f32[8,4]{1,0} gather(%add, %indices), offset_dims={0,1},
+           collapsed_slice_dims={0}, start_index_map={0,2},
+           index_vector_dim=0, slice_sizes={1,8,4}
+    Runtime variables:
+    0 bounds: [0, 15] hlo: %indices = s32[2]{0} parameter(2)
+    1 bounds: [0, 28] hlo: %indices = s32[2]{0} parameter(2)
+    Root tiles:
+    0 root tile: offsets [tid_0 * 4, tid_1 * 2] sizes [4, 2]
+      strides [1, 1] upper bounds [8, 4]
+
+    Tiled HLO:
+      indices.1.tile_0 = parameter(2) offsets [0] sizes [2]
+        strides [1] upper bounds [2]
+      bias.1.tile_0 = parameter(1) offsets [tid_0 * 4] sizes [4]
+        strides [1] upper bounds [8]
+      g.tile_0 = gather(add.tile_0, indices.1.tile_0)
+        offsets [tid_0 * 4, tid_1 * 2] sizes [4, 2]
+        strides [1, 1] upper bounds [8, 4]
+      region #0 {
+        p0.1.tile_0 = parameter(0) offsets [rt_0, tid_0 * 4, rt_1 + tid_1 * 2]
+          sizes [1, 4, 2] strides [1, 1, 1]
+          upper bounds [rt_0 + 1, 8, rt_1 + 4]
+        bcast.tile_0 = broadcast(bias.1.tile_0)
+          offsets [rt_0, tid_0 * 4, rt_1 + tid_1 * 2] sizes [1, 4, 2]
+          strides [1, 1, 1] upper bounds [rt_0 + 1, 8, rt_1 + 4]
+        add.tile_0 = add(p0.1.tile_0, bcast.tile_0)
+          offsets [rt_0, tid_0 * 4, rt_1 + tid_1 * 2] sizes [1, 4, 2]
+          strides [1, 1, 1] upper bounds [rt_0 + 1, 8, rt_1 + 4]
+      }
+  )"));
+  EXPECT_THAT(tiled.rt_symbol_to_tiled_hlo(), IsEmpty());
+}
+
+TEST_F(TiledHloTest, MultiIndexGatherCreatesRegionForBatchedIndices) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+    HloModule m
+    f {
+      p0 = f32[16,8,32] parameter(0)
+      bias = f32[8] parameter(1)
+      bias_rt1 = f32[32] parameter(2)
+      indices = s32[8,2] parameter(3)
+      bcast = f32[16,8,32] broadcast(bias), dimensions={1}
+      bcast_rt1 = f32[16,8,32] broadcast(bias_rt1), dimensions={2}
+      sum = f32[16,8,32] add(p0, bcast)
+      add = f32[16,8,32] add(sum, bcast_rt1)
+      ROOT g = f32[8,8,4] gather(add, indices),
+        offset_dims={1,2}, collapsed_slice_dims={0}, start_index_map={0,2},
+        index_vector_dim=1, slice_sizes={1,8,4}
+    }
+    ENTRY e {
+      p0 = f32[16,8,32] parameter(0)
+      bias = f32[8] parameter(1)
+      bias_rt1 = f32[32] parameter(2)
+      indices = s32[8,2] parameter(3)
+      ROOT fusion = f32[8,8,4] fusion(p0, bias, bias_rt1, indices),
+        kind=kCustom, calls=f
+    })hlo"));
+  HloInstruction* fusion = module->entry_computation()->root_instruction();
+  auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
+  ASSERT_OK_AND_ASSIGN(
+      auto tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
+  ASSERT_OK(tiling_space->AssignTileSizes({4, 4, 2}));
+  ASSERT_OK_AND_ASSIGN(
+      TiledHloComputation tiled,
+      TiledHloComputation::Tile(*fusion_adaptor, std::move(tiling_space)));
+  tiled.SortInstructionsPostOrder();
+  EXPECT_THAT(tiled, MatchString(R"(
+    Dimensions:
+    0 type: parallel size: 8 tile size: 4 dim ID:0
+      hlo: %g = f32[8,8,4]{2,1,0} gather(%add, %indices), offset_dims={1,2},
+           collapsed_slice_dims={0}, start_index_map={0,2},
+           index_vector_dim=1, slice_sizes={1,8,4}
+    1 type: parallel size: 8 tile size: 4 dim ID:1
+      hlo: %g = f32[8,8,4]{2,1,0} gather(%add, %indices), offset_dims={1,2},
+           collapsed_slice_dims={0}, start_index_map={0,2},
+           index_vector_dim=1, slice_sizes={1,8,4}
+    2 type: parallel size: 4 tile size: 2 dim ID:2
+      hlo: %g = f32[8,8,4]{2,1,0} gather(%add, %indices), offset_dims={1,2},
+           collapsed_slice_dims={0}, start_index_map={0,2},
+           index_vector_dim=1, slice_sizes={1,8,4}
+    Runtime variables:
+    0 bounds: [0, 15] hlo: %indices = s32[8,2]{1,0} parameter(3)
+    1 bounds: [0, 28] hlo: %indices = s32[8,2]{1,0} parameter(3)
+    Root tiles:
+    0 root tile: offsets [tid_0 * 4, tid_1 * 4, tid_2 * 2] sizes [4, 4, 2]
+      strides [1, 1, 1] upper bounds [8, 8, 4]
+
+    Tiled HLO:
+      indices.1.tile_0 = parameter(3) offsets [tid_0 * 4, 0] sizes [4, 2]
+        strides [1, 1] upper bounds [8, 2]
+      bias.1.tile_0 = parameter(1) offsets [tid_1 * 4] sizes [4]
+        strides [1] upper bounds [8]
+      g.tile_0 = gather(add.tile_0, indices.1.tile_0)
+        offsets [tid_0 * 4, tid_1 * 4, tid_2 * 2] sizes [4, 4, 2]
+        strides [1, 1, 1] upper bounds [8, 8, 4]
+      region #0 {
+        p0.1.tile_0 = parameter(0) offsets [rt_0, tid_1 * 4, rt_1 + tid_2 * 2]
+          sizes [1, 4, 2] strides [1, 1, 1]
+          upper bounds [rt_0 + 1, 8, rt_1 + 4]
+        bcast.tile_0 = broadcast(bias.1.tile_0)
+          offsets [rt_0, tid_1 * 4, rt_1 + tid_2 * 2] sizes [1, 4, 2]
+          strides [1, 1, 1] upper bounds [rt_0 + 1, 8, rt_1 + 4]
+        sum.tile_0 = add(p0.1.tile_0, bcast.tile_0)
+          offsets [rt_0, tid_1 * 4, rt_1 + tid_2 * 2] sizes [1, 4, 2]
+          strides [1, 1, 1] upper bounds [rt_0 + 1, 8, rt_1 + 4]
+        bias_rt1.1.tile_0 = parameter(2) offsets [rt_1 + tid_2 * 2] sizes [2]
+          strides [1] upper bounds [rt_1 + 4]
+        bcast_rt1.tile_0 = broadcast(bias_rt1.1.tile_0)
+          offsets [rt_0, tid_1 * 4, rt_1 + tid_2 * 2] sizes [1, 4, 2]
+          strides [1, 1, 1] upper bounds [rt_0 + 1, 8, rt_1 + 4]
+        add.tile_0 = add(sum.tile_0, bcast_rt1.tile_0)
+          offsets [rt_0, tid_1 * 4, rt_1 + tid_2 * 2] sizes [1, 4, 2]
+          strides [1, 1, 1] upper bounds [rt_0 + 1, 8, rt_1 + 4]
+      }
+  )"));
+  EXPECT_THAT(tiled.rt_symbol_to_tiled_hlo(), IsEmpty());
 }
 
 TEST_F(TiledHloTest, ChainedGatherNestsRegionsForInnerGatherAndSource) {

@@ -1,3 +1,4 @@
+// RUN: fusion_to_triton --xtile --xla_experimental_tiling_options=gather %s | FileCheck %s --check-prefix=CHECK-XTILE
 // RUN: fusion_to_triton --xla_experimental_tiling_options=gather %s | FileCheck %s
 // RUN: triton_test_correctness --xla_experimental_tiling_options=gather %s
 
@@ -12,12 +13,85 @@ fusion {
     offset_dims={1}, collapsed_slice_dims={0}, start_index_map={0},
     index_vector_dim=1, slice_sizes={1,64}
 }
-// CHECK: xtile.entry_func @triton_fn(%[[SRC:[^:]+]]: memref<200x64xf32>, %[[IDX_IN:[^:]+]]: memref<50x1xi32>, %[[IDX_OUT:[^:]+]]: memref<16x1xi32>, %[[OUT:[^:]+]]: memref<16x64xf32>
-// CHECK: %[[OUT_IDX:.*]] = xtile.extract %[[IDX_OUT]]{{.*}} -> tensor<4x1xi32>
-// CHECK: %[[IN_IDX:.*]] = xtile.gather %[[IDX_IN]]{{.*}}strides = [1, 1], batch_bounds = [4], index_batch_dims = [0]> : memref<50x1xi32> -> tensor<4x1x1xi32>
-// CHECK: %[[DATA:.*]] = xtile.gather %[[SRC]]{{.*}}strides = [1, 1], batch_bounds = [4, 1], index_batch_dims = [0, 1]> : memref<200x64xf32> -> tensor<4x1x1x32xf32>
-// CHECK: %[[RES:.*]] = tt.reshape {{.*}} -> tensor<4x32xf32>
-// CHECK: xtile.insert %[[RES]] into %[[OUT]]{{.*}} : tensor<4x32xf32> -> memref<16x64xf32>
+// CHECK-XTILE-LABEL: xtile.entry_func @triton_fn(
+// CHECK-XTILE-SAME: %[[SRC:[^:]+]]: memref<200x64xf32>,
+// CHECK-XTILE-SAME: %[[IDX_IN:[^:]+]]: memref<50x1xi32>,
+// CHECK-XTILE-SAME: %[[IDX_OUT:[^:]+]]: memref<16x1xi32>,
+// CHECK-XTILE-SAME: %[[OUT:[^:]+]]: memref<16x64xf32>
+
+// CHECK-XTILE: %[[OUT_IDX:.*]] = xtile.extract %[[IDX_OUT]][{{[^]]*}}]
+// CHECK-XTILE-SAME: [4, 1] [1, 1] : memref<16x1xi32> -> tensor<4x1xi32>
+
+// CHECK-XTILE: %[[OUT_FLAT:.*]] = stablehlo.reshape %[[OUT_IDX]]
+// CHECK-XTILE-SAME: : (tensor<4x1xi32>) -> tensor<4xi32>
+
+// CHECK-XTILE: %[[BATCH_OUT:.*]] = xtile.batch(%[[OUT_FLAT]]) sizes = [4]
+// CHECK-XTILE-SAME: : (tensor<4xi32>) -> tensor<4x1x32xf32>
+// CHECK-XTILE:   ^bb0(%{{[^:]+}}: index, %[[I_OUT:[^:]+]]: i32):
+// CHECK-XTILE:     %[[C0:.*]] = arith.constant 0 : i32
+// CHECK-XTILE:     %[[M_OUT:.*]] = arith.maxsi %[[I_OUT]], %[[C0]] : i32
+// CHECK-XTILE:     %[[C49:.*]] = arith.constant 49 : i32
+// CHECK-XTILE:     %[[CL_OUT:.*]] = arith.minsi %[[M_OUT]], %[[C49]] : i32
+// CHECK-XTILE:     %[[OFF_OUT:.*]] = arith.index_cast %[[CL_OUT]]
+// CHECK-XTILE-SAME:  : i32 to index
+
+// CHECK-XTILE:     %[[IN_IDX:.*]] = xtile.extract %[[IDX_IN]]
+// CHECK-XTILE-SAME:  [%[[OFF_OUT]], {{[^]]*}}] [1, 1] [1, 1]
+// CHECK-XTILE-SAME:  : memref<50x1xi32> -> tensor<1x1xi32>
+
+// CHECK-XTILE:     %[[IN_FLAT:.*]] = stablehlo.reshape %[[IN_IDX]]
+// CHECK-XTILE-SAME:  : (tensor<1x1xi32>) -> tensor<1xi32>
+
+// CHECK-XTILE:     %[[BATCH_IN:.*]] = xtile.batch(%[[IN_FLAT]]) sizes = [1]
+// CHECK-XTILE-SAME:  : (tensor<1xi32>) -> tensor<1x1x32xf32>
+// CHECK-XTILE:       ^bb0(%{{[^:]+}}: index, %[[I_IN:[^:]+]]: i32):
+// CHECK-XTILE-NOT:     xtile.batch
+// CHECK-XTILE:         %[[C0_IN:.*]] = arith.constant 0 : i32
+// CHECK-XTILE:         %[[M_IN:.*]] = arith.maxsi %[[I_IN]], %[[C0_IN]] : i32
+// CHECK-XTILE:         %[[C199:.*]] = arith.constant 199 : i32
+// CHECK-XTILE:         %[[CL_IN:.*]] = arith.minsi %[[M_IN]], %[[C199]] : i32
+// CHECK-XTILE:         %[[OFF_IN:.*]] = arith.index_cast %[[CL_IN]]
+// CHECK-XTILE-SAME:      : i32 to index
+
+// CHECK-XTILE:         %[[DATA:.*]] = xtile.extract %[[SRC]]
+// CHECK-XTILE-SAME:      [%[[OFF_IN]], {{[^]]*}}] [1, 32] [1, 1]
+// CHECK-XTILE-SAME:      : memref<200x64xf32> -> tensor<1x32xf32>
+// CHECK-XTILE:         xtile.yield %[[DATA]] : tensor<1x32xf32>
+
+// CHECK-XTILE:     %[[IN_RES:.*]] = stablehlo.reshape %[[BATCH_IN]]
+// CHECK-XTILE-SAME:  : (tensor<1x1x32xf32>) -> tensor<1x32xf32>
+// CHECK-XTILE:     xtile.yield %[[IN_RES]] : tensor<1x32xf32>
+// CHECK-XTILE-NOT: xtile.batch
+
+// CHECK-XTILE: %[[RES:.*]] = stablehlo.reshape %[[BATCH_OUT]]
+// CHECK-XTILE-SAME: : (tensor<4x1x32xf32>) -> tensor<4x32xf32>
+
+// CHECK-XTILE: xtile.insert %[[RES]] into %[[OUT]][{{[^]]*}}]
+// CHECK-XTILE-SAME: [4, 32] [1, 1]
+// CHECK-XTILE-SAME: : tensor<4x32xf32> -> memref<16x64xf32>
+
+// CHECK: xtile.entry_func @triton_fn(
+// CHECK-SAME: %[[SRC:[^:]+]]: memref<200x64xf32>,
+// CHECK-SAME: %[[IDX_IN:[^:]+]]: memref<50x1xi32>,
+// CHECK-SAME: %[[IDX_OUT:[^:]+]]: memref<16x1xi32>,
+// CHECK-SAME: %[[OUT:[^:]+]]: memref<16x64xf32>
+
+// CHECK:       %[[OUT_IDX:.*]] = xtile.extract %[[IDX_OUT]]
+// CHECK-SAME:    -> tensor<4x1xi32>
+
+// CHECK:       %[[IN_IDX:.*]] = xtile.gather %[[IDX_IN]]
+// CHECK-SAME:    strides = [1, 1], batch_bounds = [4], index_batch_dims = [0]>
+// CHECK-SAME:    : memref<50x1xi32> -> tensor<4x1x1xi32>
+
+// CHECK:       %[[DATA:.*]] = xtile.gather %[[SRC]]
+// CHECK-SAME:    strides = [1, 1], batch_bounds = [4, 1],
+// CHECK-SAME:    index_batch_dims = [0, 1]>
+// CHECK-SAME:    : memref<200x64xf32> -> tensor<4x1x1x32xf32>
+
+// CHECK:       %[[RES:.*]] = tt.reshape
+// CHECK-SAME:    -> tensor<4x32xf32>
+// CHECK:       xtile.insert %[[RES]] into %[[OUT]]
+// CHECK-SAME:    : tensor<4x32xf32> -> memref<16x64xf32>
 
 ENTRY main {
   src = f32[200,64]{1,0} parameter(0)

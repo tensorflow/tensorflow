@@ -576,23 +576,23 @@ void TilingSpace::ProcessReduceWindow(const HloInstruction& hlo) {
 absl::Status TilingSpace::ProcessGather(const HloInstruction& hlo) {
   const auto* gather = Cast<HloGatherInstruction>(&hlo);
   const GatherDimensionNumbers& dnums = gather->gather_dimension_numbers();
-  // Single-indexed gather with no batching dimensions uses a single runtime
-  // variable for the dynamic slice offset in `operand(1)`.
-  if (dnums.start_index_map_size() != 1 ||
+  if (dnums.start_index_map().empty() ||
       !dnums.operand_batching_dims().empty() ||
       !dnums.start_indices_batching_dims().empty()) {
     return absl::UnimplementedError(absl::StrCat(
-        "Only gather with a single indexed dimension and no batching "
-        "dimensions is supported in ",
+        "Gather with empty start_index_map or batching dimensions is not "
+        "supported in ",
         gather->ToString()));
   }
-  int64_t indexed_dim = dnums.start_index_map(0);
-  int64_t slice_size = gather->gather_slice_sizes()[indexed_dim];
   const Shape& operand_shape = gather->operand(0)->shape();
-  AppendRTVar(&hlo, /*operand_id=*/1, gather->operand(1),
-              operand_shape.dimensions(indexed_dim) - slice_size,
-              RTVarInfo::IndexVectorSlice{/*dim=*/dnums.index_vector_dim(),
-                                          /*index=*/0});
+  for (auto [idx, indexed_dim] : llvm::enumerate(dnums.start_index_map())) {
+    int64_t slice_size = gather->gather_slice_sizes()[indexed_dim];
+    AppendRTVar(
+        &hlo, /*operand_id=*/1, gather->operand(1),
+        operand_shape.dimensions(indexed_dim) - slice_size,
+        RTVarInfo::IndexVectorSlice{/*dim=*/dnums.index_vector_dim(),
+                                    /*index=*/static_cast<int64_t>(idx)});
+  }
   return absl::OkStatus();
 }
 

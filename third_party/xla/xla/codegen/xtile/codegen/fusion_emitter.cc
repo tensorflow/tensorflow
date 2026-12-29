@@ -2802,23 +2802,43 @@ absl::StatusOr<TensorValue> EmitOperandOrSingleRegion(
   return region_results.front();
 }
 
-// Yields `inner_value` out of nested `batch_ops` from innermost to outermost,
-// restoring the insertion point right after the outermost `BatchOp`.
-TensorValue UnwindBatchOps(ImplicitLocOpBuilder& b,
-                           ArrayRef<xtile::BatchOp> batch_ops,
-                           TensorValue inner_value) {
-  for (xtile::BatchOp batch_op : llvm::reverse(batch_ops)) {
-    xtile::YieldOp::create(b, ValueRange{inner_value});
-    b.setInsertionPointAfter(batch_op);
-    inner_value = mlir::cast<TensorValue>(batch_op.getResult(0));
+// Splits `idx_tensor` along `index_vector_dim` into `num_indices` tensors of
+// shape `padded_batch_dims` (or rank-0 tensors when `padded_batch_dims` is
+// empty).
+SmallVector<Value> ExtractGatherIndexComponents(
+    ImplicitLocOpBuilder& b, TensorValue idx_tensor, int64_t index_vector_dim,
+    int64_t num_indices, ArrayRef<int64_t> padded_batch_dims) {
+  if (num_indices == 1) {
+    if (idx_tensor.getType().getShape() != padded_batch_dims) {
+      idx_tensor = ReshapeTo(b, idx_tensor, padded_batch_dims);
+    }
+    return {idx_tensor};
   }
-  return inner_value;
+  ArrayRef<int64_t> idx_shape = idx_tensor.getType().getShape();
+  SmallVector<int64_t> starts(idx_shape.size(), 0);
+  SmallVector<int64_t> limits(idx_shape.begin(), idx_shape.end());
+  SmallVector<int64_t> strides(idx_shape.size(), 1);
+  SmallVector<Value> components;
+  components.reserve(num_indices);
+  SmallVector<int64_t> slice_shape(idx_shape.begin(), idx_shape.end());
+  slice_shape[index_vector_dim] = 1;
+  auto slice_type = mlir::RankedTensorType::get(
+      slice_shape, idx_tensor.getType().getElementType());
+  for (int64_t k = 0; k < num_indices; ++k) {
+    starts[index_vector_dim] = k;
+    limits[index_vector_dim] = k + 1;
+    auto slice = stablehlo::SliceOp::create(b, slice_type, idx_tensor, starts,
+                                            limits, strides);
+    components.push_back(ReshapeTo(
+        b, mlir::cast<TensorValue>(slice.getResult()), padded_batch_dims));
+  }
+  return components;
 }
 
 // Emits a tiled gather by reading the operand directly for unbatched (scalar)
-// indices or nesting `xtile.batch` over the index-tensor batch dimensions,
-// emitting the producer region inside the innermost body, and restoring the
-// gather output shape and dimension order.
+// indices or wrapping the producer region in a single `xtile.batch` over the
+// index-tensor batch dimensions, then restoring the gather output shape and
+// dimension order.
 absl::StatusOr<TensorValue> EmitGather(
     EmitterContext& emitter_ctx, const TiledHloInstruction& tiled_gather) {
   const auto* gather = xla::Cast<HloGatherInstruction>(tiled_gather.hlo());
@@ -2833,34 +2853,29 @@ absl::StatusOr<TensorValue> EmitGather(
   const OpTile& idx_tile = tiled_gather.operand(1)->tile();
   const TilingSpace& space = tiled_gather.tile().tiling_space();
 
-  const TilingSpace::RTVarInfo* rt_info = nullptr;
-  for (const TilingSpace::RTVarInfo* candidate :
-       space.GetRTVarInfos(*gather, /*operand_id=*/1)) {
-    if (rt_info != nullptr) {
-      return absl::UnimplementedError(
-          absl::StrCat("Multi-index gather codegen is not supported for ",
-                       gather->ToString()));
-    }
-    rt_info = candidate;
-  }
-  TF_RET_CHECK(rt_info != nullptr)
+  absl::Span<const TilingSpace::RTVarInfo* const> rt_infos =
+      space.GetRTVarInfos(*gather, /*operand_id=*/1);
+  TF_RET_CHECK(!rt_infos.empty())
       << "Missing RTVarInfo for gather " << gather->ToString();
+  TF_RET_CHECK(static_cast<int64_t>(rt_infos.size()) ==
+               dnums.start_index_map_size())
+      << "RTVarInfo count mismatch for gather " << gather->ToString();
+  const int64_t num_indices = rt_infos.size();
+  const int64_t index_vector_dim = dnums.index_vector_dim();
 
   ABSL_ASSIGN_OR_RETURN(SmallVector<int64_t> indices_sizes,
                    idx_tile.GetStaticTileSizes());
   SmallVector<int64_t> batch_dims;
   batch_dims.reserve(indices_sizes.size());
-  for (int64_t d = 0; d < static_cast<int64_t>(indices_sizes.size()); ++d) {
-    if (rt_info->index_vector_slice.has_value() &&
-        d == rt_info->index_vector_slice->dim) {
-      if (indices_sizes[d] != 1) {
-        return absl::UnimplementedError(
-            absl::StrCat("Multi-index gather codegen is not supported for ",
-                         gather->ToString()));
-      }
+  for (auto [d, size] : llvm::enumerate(indices_sizes)) {
+    if (static_cast<int64_t>(d) == index_vector_dim) {
+      // `GetFullDimTile` rounds the tile size up to a power of 2 while keeping
+      // the logical upper bound at `num_indices`.
+      TF_RET_CHECK(size >= num_indices)
+          << "Expected full index_vector_dim tile in " << gather->ToString();
       continue;
     }
-    batch_dims.push_back(indices_sizes[d]);
+    batch_dims.push_back(size);
   }
   SmallVector<int64_t> padded_batch_dims = GetPaddedTileSizes(batch_dims);
   const int64_t num_batch = batch_dims.size();
@@ -2876,55 +2891,64 @@ absl::StatusOr<TensorValue> EmitGather(
 
   TensorValue src;
   if (tiled_gather.hlo_regions().empty()) {
-    TF_RET_CHECK(num_batch == 0);
+    TF_RET_CHECK(num_batch == 0 && num_indices == 1);
     ABSL_ASSIGN_OR_RETURN(src, EmitOperandOrSingleRegion(emitter_ctx, tiled_gather,
                                                     /*operand_index=*/0));
     TF_RET_CHECK(src.getType() == src_type);
   } else {
-    TF_RET_CHECK(num_batch > 0);
     TensorValue idx_tensor =
         emitter_ctx.TiledHloToTensorValue(*tiled_gather.operand(1));
     Type idx_elem_type = idx_tensor.getType().getElementType();
-    if (idx_tensor.getType().getShape() !=
-        ArrayRef<int64_t>(padded_batch_dims)) {
-      idx_tensor = ReshapeTo(b, idx_tensor, padded_batch_dims);
+    if (num_indices > 1) {
+      ArrayRef<int64_t> idx_shape = idx_tensor.getType().getShape();
+      TF_RET_CHECK(index_vector_dim < static_cast<int64_t>(idx_shape.size()) &&
+                   idx_shape[index_vector_dim] >= num_indices);
     }
+    SmallVector<Value> cur_indices = ExtractGatherIndexComponents(
+        b, idx_tensor, index_vector_dim, num_indices, padded_batch_dims);
 
-    SmallVector<xtile::BatchOp> batch_ops;
-    batch_ops.reserve(num_batch);
-    Value cur_idx = idx_tensor;
-    for (int64_t d = 0; d < num_batch; ++d) {
-      SmallVector<int64_t> res_shape(padded_batch_dims.begin() + d,
-                                     padded_batch_dims.end());
+    xtile::BatchOp batch_op;
+    if (num_batch == 0) {
+      for (Value& cur_idx : cur_indices) {
+        cur_idx = mlir::tensor::ExtractOp::create(b, cur_idx);
+      }
+    } else {
+      SmallVector<int64_t> res_shape(padded_batch_dims);
       llvm::append_range(res_shape, src_padded_shape);
       auto res_type = mlir::RankedTensorType::get(res_shape, src_elem_type);
-      auto batch_op =
-          xtile::BatchOp::create(b, mlir::TypeRange{res_type},
-                                 mlir::ValueRange{cur_idx}, batch_dims[d]);
-      Type arg_type =
-          d + 1 == num_batch
-              ? idx_elem_type
-              : mlir::RankedTensorType::get(
-                    ArrayRef<int64_t>(padded_batch_dims).drop_front(d + 1),
-                    idx_elem_type);
+      batch_op = xtile::BatchOp::create(b, mlir::TypeRange{res_type},
+                                        mlir::ValueRange{cur_indices},
+                                        b.getDenseI64ArrayAttr(batch_dims));
+      SmallVector<Type> arg_types(num_batch + num_indices, idx_elem_type);
+      std::fill_n(arg_types.begin(), num_batch, b.getIndexType());
+      SmallVector<mlir::Location> arg_locs(num_batch + num_indices, b.getLoc());
       mlir::Block* body =
-          b.createBlock(&batch_op.getBody(), {}, {b.getIndexType(), arg_type},
-                        {b.getLoc(), b.getLoc()});
+          b.createBlock(&batch_op.getBody(), {}, arg_types, arg_locs);
       b.setInsertionPointToStart(body);
-      cur_idx = body->getArgument(1);
-      batch_ops.push_back(batch_op);
+      for (int64_t k = 0; k < num_indices; ++k) {
+        cur_indices[k] = body->getArgument(num_batch + k);
+      }
     }
 
     {
-      ABSL_ASSIGN_OR_RETURN(
-          ScopedMapBinding<ScalarRTVarMap> rt_binding,
-          emitter_ctx.BindScalarRTVarScoped(
-              rt_info->id + space.num_dimensions(), cur_idx, rt_info->bounds));
+      SmallVector<ScopedMapBinding<ScalarRTVarMap>> rt_bindings;
+      rt_bindings.reserve(num_indices);
+      for (auto [rt_info, cur_idx] : llvm::zip(rt_infos, cur_indices)) {
+        ABSL_ASSIGN_OR_RETURN(ScopedMapBinding<ScalarRTVarMap> rt_binding,
+                         emitter_ctx.BindScalarRTVarScoped(
+                             rt_info->id + space.num_dimensions(), cur_idx,
+                             rt_info->bounds));
+        rt_bindings.push_back(std::move(rt_binding));
+      }
       ABSL_ASSIGN_OR_RETURN(src, EmitOperandOrSingleRegion(emitter_ctx, tiled_gather,
                                                       /*operand_index=*/0));
       TF_RET_CHECK(src.getType() == src_type);
     }
-    src = UnwindBatchOps(b, batch_ops, src);
+    if (batch_op) {
+      xtile::YieldOp::create(b, ValueRange{src});
+      b.setInsertionPointAfter(batch_op);
+      src = mlir::cast<TensorValue>(batch_op.getResult(0));
+    }
   }
 
   // `src` has shape `[padded_batch_dims..., src_padded_shape...]`. Drop
@@ -3125,10 +3149,10 @@ absl::StatusOr<TensorValue> MaskReduceWindowInput(
       arith::SelectOp::create(b, combined_mask, input, init_bcast).getResult());
 }
 
-// Emits a tiled single-input reduce-window by nesting one inputless
-// `xtile.batch` per window dimension with `size > 1`, emitting the producer
-// region inside the innermost body, masking padded batch/coordinate positions,
-// and reducing across the leading window axes.
+// Emits a tiled single-input reduce-window by wrapping the producer region in a
+// single inputless `xtile.batch` over window dimensions with `size > 1`,
+// masking padded batch/coordinate positions, and reducing across the leading
+// window axes.
 absl::StatusOr<TensorValue> EmitReduceWindow(
     EmitterContext& emitter_ctx, const TiledHloInstruction& tiled_rw) {
   const auto* rw = xla::Cast<HloReduceWindowInstruction>(tiled_rw.hlo());
@@ -3182,34 +3206,40 @@ absl::StatusOr<TensorValue> EmitReduceWindow(
   auto inner_input_type =
       mlir::RankedTensorType::get(input_padded_shape, input_elem_type);
 
-  SmallVector<xtile::BatchOp> batch_ops;
-  batch_ops.reserve(num_batch);
+  xtile::BatchOp batch_op;
   TensorValue input;
   {
     std::vector<ScopedMapBinding<SequentialDimValueMap>> iv_bindings;
     iv_bindings.reserve(num_batch);
-    for (int64_t k = 0; k < num_batch; ++k) {
-      SmallVector<int64_t> res_shape(padded_batch_dims.begin() + k,
-                                     padded_batch_dims.end());
+    if (num_batch > 0) {
+      SmallVector<int64_t> res_shape(padded_batch_dims);
       llvm::append_range(res_shape, input_padded_shape);
       auto res_type = mlir::RankedTensorType::get(res_shape, input_elem_type);
-      auto batch_op = xtile::BatchOp::create(
-          b, mlir::TypeRange{res_type}, mlir::ValueRange{}, batch_counts[k]);
-      mlir::Block* body = b.createBlock(&batch_op.getBody(), {},
-                                        {b.getIndexType()}, {b.getLoc()});
+      batch_op = xtile::BatchOp::create(b, mlir::TypeRange{res_type},
+                                        mlir::ValueRange{},
+                                        b.getDenseI64ArrayAttr(batch_counts));
+      SmallVector<Type> arg_types(num_batch, b.getIndexType());
+      SmallVector<mlir::Location> arg_locs(num_batch, b.getLoc());
+      mlir::Block* body =
+          b.createBlock(&batch_op.getBody(), {}, arg_types, arg_locs);
       b.setInsertionPointToStart(body);
-      ABSL_ASSIGN_OR_RETURN(ScopedMapBinding<SequentialDimValueMap> binding,
-                       emitter_ctx.MapSymbolIdToSequentialDimValueScoped(
-                           win_dims[k]->id, body->getArgument(0),
-                           Interval{0, win_dims[k]->dimension_size - 1}));
-      iv_bindings.push_back(std::move(binding));
-      batch_ops.push_back(batch_op);
+      for (auto [win_dim, arg] : llvm::zip(win_dims, body->getArguments())) {
+        ABSL_ASSIGN_OR_RETURN(
+            ScopedMapBinding<SequentialDimValueMap> binding,
+            emitter_ctx.MapSymbolIdToSequentialDimValueScoped(
+                win_dim->id, arg, Interval{0, win_dim->dimension_size - 1}));
+        iv_bindings.push_back(std::move(binding));
+      }
     }
     ABSL_ASSIGN_OR_RETURN(input, EmitOperandOrSingleRegion(emitter_ctx, tiled_rw,
                                                       /*operand_index=*/0));
     TF_RET_CHECK(input.getType() == inner_input_type);
   }
-  input = UnwindBatchOps(b, batch_ops, input);
+  if (batch_op) {
+    xtile::YieldOp::create(b, ValueRange{input});
+    b.setInsertionPointAfter(batch_op);
+    input = mlir::cast<TensorValue>(batch_op.getResult(0));
+  }
 
   TensorValue init_value =
       emitter_ctx.TiledHloToTensorValue(*tiled_rw.operand(1));

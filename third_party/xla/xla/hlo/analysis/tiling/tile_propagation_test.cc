@@ -3857,6 +3857,38 @@ TEST_F(TilePropagationTest, CanPropagateTileThroughGatherWithCollapsedDim) {
   )")));
 }
 
+TEST_F(TilePropagationTest, CanPropagateTileThroughMultiIndexGatherOp) {
+  HloInstruction* root = ParseAndGetRoot(R"hlo(
+    HloModule m
+    ENTRY e {
+      operand = bf16[128,64,32] parameter(0)
+      indices = s32[2,32] parameter(1)
+      ROOT gather = bf16[32,16,4] gather(operand, indices),
+        offset_dims={1,2}, collapsed_slice_dims={0}, start_index_map={2,0},
+        index_vector_dim=0, slice_sizes={1,16,4}
+    }
+  )hlo");
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
+                          &symbolic_expr_context_));
+  ASSERT_OK(tiling_space->AssignTileSizes({4, 8, 2}));
+  EXPECT_THAT(PropagateTileToInput(*tiling_space, *root,
+                                   tiling_space->tiled_roots()[0], 0),
+              IsOkAndHolds(MatchToString(R"(
+    0) (tid_0, tid_1, tid_2){rt_0, rt_1}
+         -> offsets [rt_1, tid_1 * 8, rt_0 + tid_2 * 2]
+            sizes [1, 8, 2]
+            strides [1, 1, 1]
+            upper bounds [rt_1 + 1, 16, rt_0 + 4]
+    1) (tid_0, tid_1, tid_2){rt_0, rt_1}
+         -> offsets [0, tid_0 * 4]
+            sizes [2, 4]
+            strides [1, 1]
+            upper bounds [2, 32]
+  )")));
+}
+
 TEST_F(TilePropagationTest,
        CanPropagateTileThroughGatherWithNonZeroIndexedDim) {
   HloInstruction* root = ParseAndGetRoot(R"(

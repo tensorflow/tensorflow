@@ -101,8 +101,8 @@ std::optional<absl::string_view> IsLegalStablehloOp(mlir::Operation* op) {
           mlir::stablehlo::ReturnOp, mlir::stablehlo::ReverseOp,
           mlir::stablehlo::ShiftLeftOp, mlir::stablehlo::ShiftRightArithmeticOp,
           mlir::stablehlo::ShiftRightLogicalOp, mlir::stablehlo::SignOp,
-          mlir::stablehlo::SubtractOp, mlir::stablehlo::TransposeOp,
-          mlir::stablehlo::XorOp
+          mlir::stablehlo::SliceOp, mlir::stablehlo::SubtractOp,
+          mlir::stablehlo::TransposeOp, mlir::stablehlo::XorOp
           // go/keep-sorted end
           >(op)) {
     return std::nullopt;

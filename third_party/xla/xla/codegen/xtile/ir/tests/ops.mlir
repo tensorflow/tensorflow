@@ -1178,7 +1178,7 @@ func.func @gather_excess_window_dims(
 func.func @batch_with_input(
     %idx: tensor<4xi32>, %src: memref<200x64xf32>, %off: index)
     -> tensor<4x1x32xf32> {
-  %0 = xtile.batch (%idx) size = 4 : (tensor<4xi32>) -> (tensor<4x1x32xf32>) {
+  %0 = xtile.batch (%idx) sizes = [4] : (tensor<4xi32>) -> (tensor<4x1x32xf32>) {
   ^bb0(%iv: index, %i: i32):
     %i_idx = arith.index_cast %i : i32 to index
     %tile = xtile.extract %src[%i_idx, %off][1, 32][1, 1]
@@ -1193,12 +1193,12 @@ func.func @batch_with_input(
 func.func @batch_no_inputs_and_multi_rank_input(
     %in: tensor<4x8xi32>, %src: memref<16xf32>)
     -> (tensor<4x4xf32>, tensor<4x8xi32>) {
-  %0 = xtile.batch () size = 3 : () -> (tensor<4x4xf32>) {
+  %0 = xtile.batch () sizes = [3] : () -> (tensor<4x4xf32>) {
   ^bb0(%iv: index):
     %tile = xtile.extract %src[%iv][4][1] : memref<16xf32> -> tensor<4xf32>
     xtile.yield %tile : tensor<4xf32>
   }
-  %1 = xtile.batch (%in) size = 4 : (tensor<4x8xi32>) -> (tensor<4x8xi32>) {
+  %1 = xtile.batch (%in) sizes = [4] : (tensor<4x8xi32>) -> (tensor<4x8xi32>) {
   ^bb0(%iv: index, %row: tensor<8xi32>):
     xtile.yield %row : tensor<8xi32>
   }
@@ -1208,7 +1208,7 @@ func.func @batch_no_inputs_and_multi_rank_input(
 // -----
 
 func.func @batch_scalar_yield(%in: tensor<4xi32>) -> tensor<4xi32> {
-  %0 = xtile.batch (%in) size = 4 : (tensor<4xi32>) -> (tensor<4xi32>) {
+  %0 = xtile.batch (%in) sizes = [4] : (tensor<4xi32>) -> (tensor<4xi32>) {
   ^bb0(%iv: index, %x: i32):
     xtile.yield %x : i32
   }
@@ -1218,8 +1218,8 @@ func.func @batch_scalar_yield(%in: tensor<4xi32>) -> tensor<4xi32> {
 // -----
 
 func.func @batch_non_positive_size(%in: tensor<4xi32>) -> tensor<4xi32> {
-  // expected-error@+1 {{size must be positive, got 0}}
-  %0 = xtile.batch (%in) size = 0 : (tensor<4xi32>) -> (tensor<4xi32>) {
+  // expected-error@+1 {{sizes[0] must be positive, got 0}}
+  %0 = xtile.batch (%in) sizes = [0] : (tensor<4xi32>) -> (tensor<4xi32>) {
   ^bb0(%iv: index, %x: i32):
     xtile.yield %x : i32
   }
@@ -1230,7 +1230,7 @@ func.func @batch_non_positive_size(%in: tensor<4xi32>) -> tensor<4xi32> {
 
 func.func @batch_no_results() {
   // expected-error@+1 {{expects at least one result}}
-  xtile.batch () size = 1 : () -> () {
+  xtile.batch () sizes = [1] : () -> () {
   ^bb0(%iv: index):
     xtile.yield
   }
@@ -1240,8 +1240,8 @@ func.func @batch_no_results() {
 // -----
 
 func.func @batch_size_exceeds_padded(%in: tensor<4xi32>) -> tensor<4xi32> {
-  // expected-error@+1 {{size (5) exceeds padded leading batch dimension (4)}}
-  %0 = xtile.batch (%in) size = 5 : (tensor<4xi32>) -> (tensor<4xi32>) {
+  // expected-error@+1 {{sizes[0] (5) exceeds padded batch dimension (4)}}
+  %0 = xtile.batch (%in) sizes = [5] : (tensor<4xi32>) -> (tensor<4xi32>) {
   ^bb0(%iv: index, %x: i32):
     xtile.yield %x : i32
   }
@@ -1252,8 +1252,8 @@ func.func @batch_size_exceeds_padded(%in: tensor<4xi32>) -> tensor<4xi32> {
 
 func.func @batch_input_leading_dim_mismatch(
     %in: tensor<8xi32>) -> tensor<4xi32> {
-  // expected-error@+1 {{input #0 type 'tensor<8xi32>' must have leading dimension 4}}
-  %0 = xtile.batch (%in) size = 4 : (tensor<8xi32>) -> (tensor<4xi32>) {
+  // expected-error@+1 {{input #0 type 'tensor<8xi32>' must have leading dimensions 4}}
+  %0 = xtile.batch (%in) sizes = [4] : (tensor<8xi32>) -> (tensor<4xi32>) {
   ^bb0(%iv: index, %x: i32):
     xtile.yield %x : i32
   }
@@ -1264,8 +1264,8 @@ func.func @batch_input_leading_dim_mismatch(
 
 func.func @batch_result_leading_dim_mismatch(
     %in: tensor<4xi32>) -> (tensor<4xi32>, tensor<8xi32>) {
-  // expected-error@+1 {{result #1 type 'tensor<8xi32>' must have leading dimension 4}}
-  %0, %1 = xtile.batch (%in) size = 4
+  // expected-error@+1 {{result #1 type 'tensor<8xi32>' must have leading dimensions 4}}
+  %0, %1 = xtile.batch (%in) sizes = [4]
       : (tensor<4xi32>) -> (tensor<4xi32>, tensor<8xi32>) {
   ^bb0(%iv: index, %x: i32):
     xtile.yield %x, %x : i32, i32
@@ -1276,8 +1276,8 @@ func.func @batch_result_leading_dim_mismatch(
 // -----
 
 func.func @batch_wrong_arg_count(%in: tensor<4xi32>) -> tensor<4xi32> {
-  // expected-error@+1 {{body expects 2 arguments (index plus inputs), got 1}}
-  %0 = xtile.batch (%in) size = 4 : (tensor<4xi32>) -> (tensor<4xi32>) {
+  // expected-error@+1 {{body expects 2 arguments (indices plus inputs), got 1}}
+  %0 = xtile.batch (%in) sizes = [4] : (tensor<4xi32>) -> (tensor<4xi32>) {
   ^bb0(%x: i32):
     xtile.yield %x : i32
   }
@@ -1288,7 +1288,7 @@ func.func @batch_wrong_arg_count(%in: tensor<4xi32>) -> tensor<4xi32> {
 
 func.func @batch_wrong_iv_type(%in: tensor<4xi32>) -> tensor<4xi32> {
   // expected-error@+1 {{body argument #0 must have type index, got 'i32'}}
-  %0 = xtile.batch (%in) size = 4 : (tensor<4xi32>) -> (tensor<4xi32>) {
+  %0 = xtile.batch (%in) sizes = [4] : (tensor<4xi32>) -> (tensor<4xi32>) {
   ^bb0(%iv: i32, %x: i32):
     xtile.yield %x : i32
   }
@@ -1299,7 +1299,7 @@ func.func @batch_wrong_iv_type(%in: tensor<4xi32>) -> tensor<4xi32> {
 
 func.func @batch_wrong_input_arg_type(%in: tensor<4xi32>) -> tensor<4xi32> {
   // expected-error@+1 {{body argument #1 has type 'i64', expected 'i32'}}
-  %0 = xtile.batch (%in) size = 4 : (tensor<4xi32>) -> (tensor<4xi32>) {
+  %0 = xtile.batch (%in) sizes = [4] : (tensor<4xi32>) -> (tensor<4xi32>) {
   ^bb0(%iv: index, %x: i64):
     %c = arith.constant 0 : i32
     xtile.yield %c : i32
@@ -1311,7 +1311,7 @@ func.func @batch_wrong_input_arg_type(%in: tensor<4xi32>) -> tensor<4xi32> {
 
 func.func @batch_wrong_yield_type(%in: tensor<4xi32>) -> tensor<4xf32> {
   // expected-error@+1 {{yielded value #0 has type 'i32', expected 'f32'}}
-  %0 = xtile.batch (%in) size = 4 : (tensor<4xi32>) -> (tensor<4xf32>) {
+  %0 = xtile.batch (%in) sizes = [4] : (tensor<4xi32>) -> (tensor<4xf32>) {
   ^bb0(%iv: index, %x: i32):
     xtile.yield %x : i32
   }
@@ -1322,7 +1322,7 @@ func.func @batch_wrong_yield_type(%in: tensor<4xi32>) -> tensor<4xf32> {
 
 func.func @batch_empty_region() -> tensor<1xf32> {
   // expected-error@+1 {{failed to verify constraint: region with 1 blocks}}
-  %0 = "xtile.batch"() <{size = 1 : i64}> ({}) : () -> tensor<1xf32>
+  %0 = "xtile.batch"() <{sizes = array<i64: 1>}> ({}) : () -> tensor<1xf32>
   return %0 : tensor<1xf32>
 }
 
@@ -1330,7 +1330,7 @@ func.func @batch_empty_region() -> tensor<1xf32> {
 
 func.func @batch_missing_terminator() -> tensor<1xf32> {
   // expected-error@+1 {{expects a non-empty block}}
-  %0 = xtile.batch () size = 1 : () -> (tensor<1xf32>) {
+  %0 = xtile.batch () sizes = [1] : () -> (tensor<1xf32>) {
   ^bb0(%iv: index):
   }
   return %0 : tensor<1xf32>
@@ -1340,7 +1340,7 @@ func.func @batch_missing_terminator() -> tensor<1xf32> {
 
 func.func @batch_index_input(%in: tensor<4xindex>) -> tensor<4xi32> {
   // expected-error@+1 {{input #0 cannot have index element type}}
-  %0 = xtile.batch (%in) size = 4 : (tensor<4xindex>) -> (tensor<4xi32>) {
+  %0 = xtile.batch (%in) sizes = [4] : (tensor<4xindex>) -> (tensor<4xi32>) {
   ^bb0(%iv: index, %x: index):
     %c = arith.constant 0 : i32
     xtile.yield %c : i32
@@ -1352,7 +1352,7 @@ func.func @batch_index_input(%in: tensor<4xindex>) -> tensor<4xi32> {
 
 func.func @batch_index_result() -> tensor<4xindex> {
   // expected-error@+1 {{result #0 cannot have index element type}}
-  %0 = xtile.batch () size = 4 : () -> (tensor<4xindex>) {
+  %0 = xtile.batch () sizes = [4] : () -> (tensor<4xindex>) {
   ^bb0(%iv: index):
     xtile.yield %iv : index
   }
@@ -1361,9 +1361,32 @@ func.func @batch_index_result() -> tensor<4xindex> {
 
 // -----
 
+func.func @batch_multi_dim(
+    %in0: tensor<4x8xi32>, %in1: tensor<4x8x2xf32>) -> tensor<4x8x2xf32> {
+  %0 = xtile.batch (%in0, %in1) sizes = [3, 6]
+      : (tensor<4x8xi32>, tensor<4x8x2xf32>) -> (tensor<4x8x2xf32>) {
+  ^bb0(%iv0: index, %iv1: index, %i: i32, %v: tensor<2xf32>):
+    xtile.yield %v : tensor<2xf32>
+  }
+  return %0 : tensor<4x8x2xf32>
+}
+
+// -----
+
+func.func @batch_empty_sizes(%in: tensor<4xi32>) -> tensor<4xi32> {
+  // expected-error@+1 {{sizes must be non-empty}}
+  %0 = xtile.batch (%in) sizes = [] : (tensor<4xi32>) -> (tensor<4xi32>) {
+  ^bb0(%x: tensor<4xi32>):
+    xtile.yield %x : tensor<4xi32>
+  }
+  return %0 : tensor<4xi32>
+}
+
+// -----
+
 func.func @batch_dynamic_leading_result() -> tensor<?xf32> {
-  // expected-error@+1 {{result #0 must have a static leading batch dimension, got 'tensor<?xf32>'}}
-  %0 = xtile.batch () size = 1 : () -> (tensor<?xf32>) {
+  // expected-error@+1 {{result #0 must have 1 static leading batch dimension(s), got 'tensor<?xf32>'}}
+  %0 = xtile.batch () sizes = [1] : () -> (tensor<?xf32>) {
   ^bb0(%iv: index):
     %c = arith.constant 0.0 : f32
     xtile.yield %c : f32
@@ -1374,8 +1397,8 @@ func.func @batch_dynamic_leading_result() -> tensor<?xf32> {
 // -----
 
 func.func @batch_rank0_result() -> tensor<f32> {
-  // expected-error@+1 {{result #0 must have a static leading batch dimension, got 'tensor<f32>'}}
-  %0 = xtile.batch () size = 1 : () -> (tensor<f32>) {
+  // expected-error@+1 {{result #0 must have 1 static leading batch dimension(s), got 'tensor<f32>'}}
+  %0 = xtile.batch () sizes = [1] : () -> (tensor<f32>) {
   ^bb0(%iv: index):
     %c = arith.constant 0.0 : f32
     xtile.yield %c : f32
@@ -1387,7 +1410,7 @@ func.func @batch_rank0_result() -> tensor<f32> {
 
 func.func @batch_non_yield_terminator() -> tensor<1xf32> {
   // expected-error@+1 {{body must terminate with xtile.yield}}
-  %0 = xtile.batch () size = 1 : () -> (tensor<1xf32>) {
+  %0 = xtile.batch () sizes = [1] : () -> (tensor<1xf32>) {
   ^bb0(%iv: index):
     %c = arith.constant 0.0 : f32
     stablehlo.return %c : f32
@@ -1399,7 +1422,7 @@ func.func @batch_non_yield_terminator() -> tensor<1xf32> {
 
 func.func @batch_mismatched_yield_count() -> (tensor<1xf32>, tensor<1xf32>) {
   // expected-error@+1 {{yields 1 values, expected 2}}
-  %0, %1 = xtile.batch () size = 1 : () -> (tensor<1xf32>, tensor<1xf32>) {
+  %0, %1 = xtile.batch () sizes = [1] : () -> (tensor<1xf32>, tensor<1xf32>) {
   ^bb0(%iv: index):
     %c = arith.constant 0.0 : f32
     xtile.yield %c : f32

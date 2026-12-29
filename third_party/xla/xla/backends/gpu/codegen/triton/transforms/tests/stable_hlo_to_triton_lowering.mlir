@@ -1266,3 +1266,89 @@ func.func @lower_reverse_unsupported_bitwidth_falls_back_to_stablehlo(%arg0: ten
 }
 // CHECK-LABEL: func @lower_reverse_unsupported_bitwidth_falls_back_to_stablehlo
 // CHECK: stablehlo.reverse %{{.*}}, dims = [0] : tensor<4xi4>
+
+// -----
+
+func.func @lower_slice_noop(%arg0: tensor<4x2xf32>) -> tensor<4x2xf32> {
+  %0 = stablehlo.slice %arg0 [0:4, 0:2] : (tensor<4x2xf32>) -> tensor<4x2xf32>
+  return %0 : tensor<4x2xf32>
+}
+// CHECK-LABEL: func @lower_slice_noop
+// CHECK-SAME: (%[[ARG0:[^:]+]]: tensor<4x2xf32>) -> tensor<4x2xf32>
+// CHECK-NEXT: return %[[ARG0]] : tensor<4x2xf32>
+
+// -----
+
+func.func @lower_slice_last_dim_unit(%arg0: tensor<4x2xi32>) -> tensor<4x1xi32> {
+  %0 = stablehlo.slice %arg0 [0:4, 1:2] : (tensor<4x2xi32>) -> tensor<4x1xi32>
+  return %0 : tensor<4x1xi32>
+}
+// CHECK-LABEL: func @lower_slice_last_dim_unit
+// CHECK-SAME: (%[[ARG0:[^:]+]]: tensor<4x2xi32>)
+// CHECK-NEXT: %[[LHS:.*]], %[[RHS:.*]] = tt.split %[[ARG0]]
+// CHECK-SAME: : tensor<4x2xi32> -> tensor<4xi32>
+// CHECK-NEXT: %[[RES:.*]] = tt.reshape %[[RHS]]
+// CHECK-SAME: : tensor<4xi32> -> tensor<4x1xi32>
+// CHECK-NEXT: return %[[RES]] : tensor<4x1xi32>
+
+// -----
+
+func.func @lower_slice_1d_unit(%arg0: tensor<2xi32>) -> tensor<1xi32> {
+  %0 = stablehlo.slice %arg0 [0:1] : (tensor<2xi32>) -> tensor<1xi32>
+  return %0 : tensor<1xi32>
+}
+// CHECK-LABEL: func @lower_slice_1d_unit
+// CHECK-SAME: (%[[ARG0:[^:]+]]: tensor<2xi32>)
+// CHECK-NEXT: %[[EXP:.*]] = tt.expand_dims %[[ARG0]] {axis = 0 : i32}
+// CHECK-SAME: : tensor<2xi32> -> tensor<1x2xi32>
+// CHECK-NEXT: %[[LHS:.*]], %[[RHS:.*]] = tt.split %[[EXP]]
+// CHECK-SAME: : tensor<1x2xi32> -> tensor<1xi32>
+// CHECK-NEXT: return %[[LHS]] : tensor<1xi32>
+
+// -----
+
+func.func @lower_slice_non_last_dim_pow2(
+    %arg0: tensor<4x2xi32>) -> tensor<1x2xi32> {
+  %0 = stablehlo.slice %arg0 [2:3, 0:2] : (tensor<4x2xi32>) -> tensor<1x2xi32>
+  return %0 : tensor<1x2xi32>
+}
+// CHECK-LABEL: func @lower_slice_non_last_dim_pow2
+// CHECK-SAME: (%[[ARG0:[^:]+]]: tensor<4x2xi32>)
+// CHECK-NEXT: %[[T0:.*]] = tt.trans %[[ARG0]] {order = array<i32: 1, 0>}
+// CHECK-SAME: : tensor<4x2xi32> -> tensor<2x4xi32>
+// CHECK-NEXT: %[[R0:.*]] = tt.reshape %[[T0]]
+// CHECK-SAME: : tensor<2x4xi32> -> tensor<2x2x2xi32>
+// CHECK-NEXT: %[[EVEN:.*]], %{{.*}} = tt.split %[[R0]]
+// CHECK-SAME: : tensor<2x2x2xi32> -> tensor<2x2xi32>
+// CHECK-NEXT: %{{.*}}, %[[TWO:.*]] = tt.split %[[EVEN]]
+// CHECK-SAME: : tensor<2x2xi32> -> tensor<2xi32>
+// CHECK-NEXT: %[[R1:.*]] = tt.reshape %[[TWO]]
+// CHECK-SAME: : tensor<2xi32> -> tensor<1x2xi32>
+// CHECK-NEXT: return %[[R1]] : tensor<1x2xi32>
+
+// -----
+
+func.func @lower_slice_aligned_half(%arg0: tensor<4x4xf32>) -> tensor<4x2xf32> {
+  %0 = stablehlo.slice %arg0 [0:4, 2:4] : (tensor<4x4xf32>) -> tensor<4x2xf32>
+  return %0 : tensor<4x2xf32>
+}
+// CHECK-LABEL: func @lower_slice_aligned_half
+// CHECK-SAME: (%[[ARG0:[^:]+]]: tensor<4x4xf32>)
+// CHECK-NEXT: %[[R0:.*]] = tt.reshape %[[ARG0]]
+// CHECK-SAME: : tensor<4x4xf32> -> tensor<4x2x2xf32>
+// CHECK-NEXT: %[[T0:.*]] = tt.trans %[[R0]] {order = array<i32: 0, 2, 1>}
+// CHECK-SAME: : tensor<4x2x2xf32> -> tensor<4x2x2xf32>
+// CHECK-NEXT: %{{.*}}, %[[HI:.*]] = tt.split %[[T0]]
+// CHECK-SAME: : tensor<4x2x2xf32> -> tensor<4x2xf32>
+// CHECK-NEXT: return %[[HI]] : tensor<4x2xf32>
+
+// -----
+
+func.func @lower_slice_unaligned_falls_back(
+    %arg0: tensor<4x4xf32>) -> tensor<4x2xf32> {
+  %0 = stablehlo.slice %arg0 [0:4, 1:3] : (tensor<4x4xf32>) -> tensor<4x2xf32>
+  return %0 : tensor<4x2xf32>
+}
+// CHECK-LABEL: func @lower_slice_unaligned_falls_back
+// CHECK: stablehlo.slice %{{.*}} [0:4, 1:3]
+// CHECK-SAME: : (tensor<4x4xf32>) -> tensor<4x2xf32>

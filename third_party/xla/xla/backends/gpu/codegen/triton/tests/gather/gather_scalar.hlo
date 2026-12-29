@@ -1,3 +1,4 @@
+// RUN: fusion_to_triton --xtile --xla_experimental_tiling_options=gather %s | FileCheck %s --check-prefix=CHECK-XTILE
 // RUN: fusion_to_triton --xla_experimental_tiling_options=gather %s | FileCheck %s
 // RUN: triton_test_correctness --xla_experimental_tiling_options=gather %s
 
@@ -8,12 +9,51 @@ fusion {
     offset_dims={0}, collapsed_slice_dims={0}, start_index_map={0},
     index_vector_dim=0, slice_sizes={1,64}
 }
-// CHECK: xtile.entry_func @triton_fn(%[[P0:[^:]+]]: memref<200x64xf32>, %[[IDX:[^:]+]]: memref<1xi32>, %[[OUT:[^:]+]]: memref<64xf32>
-// CHECK: %[[IDX_TILE:.*]] = xtile.extract %[[IDX]]{{.*}} -> tensor<1xi32>
-// CHECK-NOT: xtile.gather
-// CHECK: %[[SRC:.*]] = xtile.extract %[[P0]]{{.*}} -> tensor<1x32xf32>
-// CHECK: %[[OUT_TILE:.*]] = tt.reshape %[[SRC]] : tensor<1x32xf32> -> tensor<32xf32>
-// CHECK: xtile.insert %[[OUT_TILE]] into %[[OUT]]{{.*}} : tensor<32xf32> -> memref<64xf32>
+// CHECK-XTILE-LABEL: xtile.entry_func @triton_fn(
+// CHECK-XTILE-SAME: %[[P0:[^:]+]]: memref<200x64xf32>,
+// CHECK-XTILE-SAME: %[[IDX:[^:]+]]: memref<1xi32>,
+// CHECK-XTILE-SAME: %[[OUT:[^:]+]]: memref<64xf32>
+
+// CHECK-XTILE: %[[IDX_TILE:.*]] = xtile.extract %[[IDX]][{{[^]]*}}]
+// CHECK-XTILE-SAME: [1] [1] : memref<1xi32> -> tensor<1xi32>
+
+// CHECK-XTILE: %[[R0:.*]] = stablehlo.reshape %[[IDX_TILE]]
+// CHECK-XTILE-SAME: : (tensor<1xi32>) -> tensor<i32>
+// CHECK-XTILE: %[[S0:.*]] = tensor.extract %[[R0]][] : tensor<i32>
+
+// CHECK-XTILE: %[[C0:.*]] = arith.constant 0 : i32
+// CHECK-XTILE: %[[M0:.*]] = arith.maxsi %[[S0]], %[[C0]] : i32
+// CHECK-XTILE: %[[C199:.*]] = arith.constant 199 : i32
+// CHECK-XTILE: %[[CL0:.*]] = arith.minsi %[[M0]], %[[C199]] : i32
+// CHECK-XTILE: %[[OFF0:.*]] = arith.index_cast %[[CL0]]
+// CHECK-XTILE-SAME: : i32 to index
+
+// CHECK-XTILE-NOT: xtile.batch
+// CHECK-XTILE: %[[SLICE:.*]] = xtile.extract %[[P0]][%[[OFF0]], {{[^]]*}}]
+// CHECK-XTILE-SAME: [1, 32] [1, 1]
+// CHECK-XTILE-SAME: : memref<200x64xf32> -> tensor<1x32xf32>
+
+// CHECK-XTILE: %[[OUT_TILE:.*]] = stablehlo.reshape %[[SLICE]]
+// CHECK-XTILE-SAME: : (tensor<1x32xf32>) -> tensor<32xf32>
+
+// CHECK-XTILE: xtile.insert %[[OUT_TILE]] into %[[OUT]][{{[^]]*}}]
+// CHECK-XTILE-SAME: [32] [1] : tensor<32xf32> -> memref<64xf32>
+
+// CHECK: xtile.entry_func @triton_fn(
+// CHECK-SAME: %[[P0:[^:]+]]: memref<200x64xf32>,
+// CHECK-SAME: %[[IDX:[^:]+]]: memref<1xi32>,
+// CHECK-SAME: %[[OUT:[^:]+]]: memref<64xf32>
+
+// CHECK:       %[[IDX_TILE:.*]] = xtile.extract %[[IDX]]
+// CHECK-SAME:    -> tensor<1xi32>
+// CHECK-NOT:   xtile.gather
+// CHECK:       %[[SRC:.*]] = xtile.extract %[[P0]]
+// CHECK-SAME:    -> tensor<1x32xf32>
+
+// CHECK:       %[[OUT_TILE:.*]] = tt.reshape %[[SRC]]
+// CHECK-SAME:    : tensor<1x32xf32> -> tensor<32xf32>
+// CHECK:       xtile.insert %[[OUT_TILE]] into %[[OUT]]
+// CHECK-SAME:    : tensor<32xf32> -> memref<64xf32>
 
 ENTRY main {
   p0 = f32[200,64]{1,0} parameter(0)

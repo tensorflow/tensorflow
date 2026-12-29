@@ -843,29 +843,23 @@ Tiles PropagateTileToInputForDynamicUpdateSliceOp(
 // Propagates `output_tile` to the operands of `gather(operand, start_indices)`.
 //
 // How tiling works for `gather`:
-//   - We require `start_index_map` to have size 1 (only one `operand`
-//     dimension has a dynamic start offset, so the coordinate vector along
-//     `index_vector_dim` has length 1) and no batching dims.
-//   - Under these conditions, each output tile maps to:
+//   - Requires non-empty `start_index_map` and no batching dims.
+//   - Each output tile maps to:
 //     1. `start_indices` (`operand(1)`): the simplified batch dimension tiles
-//        from `output_tile` (which may have tile size > 1) and a size-1 tile
-//        on `index_vector_dim`. This tile defines runtime variable `rt_0`.
+//        from `output_tile` (which may have tile size > 1) and the full
+//        `index_vector_dim` (when `index_vector_dim < start_indices.rank()`).
+//        This tile defines one runtime variable per entry in `start_index_map`.
 //     2. `operand` (`operand(0)`): size-1 tiles on `collapsed_slice_dims` and
 //        the `offset_dims` tiles from `output_tile` on all other dimensions,
-//        with the single indexed dimension's offset and upper bound shifted by
-//        `rt_0`.
+//        with each indexed dimension `start_index_map[i]` shifted by `rt_i`.
 absl::StatusOr<Tiles> PropagateTileToInputForGatherOp(
     const TilingSpace& tiling_space, const HloGatherInstruction& gather,
     const OpTile& output_tile) {
   const GatherDimensionNumbers& dnums = gather.gather_dimension_numbers();
-  // Multi-indexed gather (`start_index_map_size() > 1`) requires significant
-  // cross-layer work (`TilingSpace` keys runtime variables by `(hlo,
-  // operand_id)`, `TiledHloComputation` binds one tensor per runtime variable,
-  // and `XTile` only allows rank-0 `tensor.extract` without `stablehlo.slice`).
   // TODO(b/576975649) Supporting `operand_batching_dims` /
   // `start_indices_batching_dims` would be a follow-up in `ProcessGather` and
   // below.
-  if (dnums.start_index_map_size() != 1 ||
+  if (dnums.start_index_map().empty() ||
       !dnums.operand_batching_dims().empty() ||
       !dnums.start_indices_batching_dims().empty()) {
     return absl::UnimplementedError(absl::StrCat(
@@ -904,7 +898,8 @@ absl::StatusOr<Tiles> PropagateTileToInputForGatherOp(
   int64_t batch_idx = 0;
   for (int64_t i = 0; i < indices_shape.dimensions().size(); ++i) {
     if (i == dnums.index_vector_dim()) {
-      indices_dim_tiles.push_back(GetFullDimTile(1, ctx));
+      indices_dim_tiles.push_back(
+          GetFullDimTile(indices_shape.dimensions(i), ctx));
     } else {
       indices_dim_tiles.push_back(batch_dim_tiles[batch_idx++]);
     }
@@ -912,36 +907,38 @@ absl::StatusOr<Tiles> PropagateTileToInputForGatherOp(
   OpTile indices_tile =
       output_tile.CloneWithNewDims(std::move(indices_dim_tiles));
 
-  std::optional<const TilingSpace::RTVarInfo*> rt_var_info =
-      tiling_space.GetRTVarInfo(gather, /*operand_id=*/1);
-  if (!rt_var_info.has_value()) {
+  absl::Span<const TilingSpace::RTVarInfo* const> rt_var_infos =
+      tiling_space.GetRTVarInfos(gather, /*operand_id=*/1);
+  if (static_cast<int64_t>(rt_var_infos.size()) !=
+      dnums.start_index_map_size()) {
     return absl::InternalError(absl::StrCat(
-        "Runtime variable not found for gather ", gather.ToString()));
+        "Runtime variable count mismatch for gather ", gather.ToString()));
   }
-  const int64_t rt_sym_idx = tiling_space.num_dimensions() + (*rt_var_info)->id;
-  SymbolicExpr rt_offset = CreateSymbolExpr(rt_sym_idx, ctx);
 
   const Shape& operand_shape = gather.operand(0)->shape();
-  int64_t indexed_dim = dnums.start_index_map(0);
   SmallVector<DimTile> operand_dim_tiles;
   operand_dim_tiles.reserve(operand_shape.dimensions().size());
   int64_t offset_dim_idx = 0;
   int64_t collapsed_dim_idx = 0;
   for (int64_t op_dim = 0; op_dim < operand_shape.dimensions().size();
        ++op_dim) {
-    DimTile dim_tile;
     if (collapsed_dim_idx < dnums.collapsed_slice_dims_size() &&
         dnums.collapsed_slice_dims(collapsed_dim_idx) == op_dim) {
       ++collapsed_dim_idx;
-      dim_tile = GetFullDimTile(1, ctx);
+      operand_dim_tiles.push_back(GetFullDimTile(1, ctx));
     } else {
-      dim_tile = output_tile.dim_tiles()[dnums.offset_dims(offset_dim_idx++)];
+      operand_dim_tiles.push_back(
+          output_tile.dim_tiles()[dnums.offset_dims(offset_dim_idx++)]);
     }
-    if (op_dim == indexed_dim) {
-      dim_tile.offset = rt_offset + dim_tile.offset;
-      dim_tile.upper_bound = dim_tile.upper_bound + rt_offset;
-    }
-    operand_dim_tiles.push_back(std::move(dim_tile));
+  }
+  for (auto [idx, indexed_dim] : llvm::enumerate(dnums.start_index_map())) {
+    const int64_t rt_sym_idx =
+        tiling_space.num_dimensions() + rt_var_infos[idx]->id;
+    SymbolicExpr rt_offset = CreateSymbolExpr(rt_sym_idx, ctx);
+    operand_dim_tiles[indexed_dim].offset =
+        rt_offset + operand_dim_tiles[indexed_dim].offset;
+    operand_dim_tiles[indexed_dim].upper_bound =
+        operand_dim_tiles[indexed_dim].upper_bound + rt_offset;
   }
   OpTile operand_tile =
       output_tile.CloneWithNewDims(std::move(operand_dim_tiles));

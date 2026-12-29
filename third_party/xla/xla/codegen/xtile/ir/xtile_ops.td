@@ -809,26 +809,29 @@ def YieldOp : XTile_Op<"yield", [Pure, ReturnLike, Terminator,
 }
 
 def BatchOp : XTile_Op<"batch", [RecursiveMemoryEffects, SingleBlock]> {
-  let summary = "Execute a tiled region across a 1D batch of lanes.";
+  let summary = "Execute a tiled region across a multi-dimensional batch of lanes.";
   let description = [{
-    Evaluates `body` independently for each lane `k` in `[0, size)` and stacks
-    the yielded values along a new leading dimension of static padded extent
-    `B >= size`. Lanes `k` in `[size, B)` are padding lanes.
+    Evaluates `body` independently for each multi-index
+    `k = (k0, ..., kN)` with `0 <= ki < sizes[i]` (`R = len(sizes) >= 1`,
+    `N = R - 1`) and stacks the yielded values along `R` new leading dimensions
+    of static padded extents `[B0, ..., BN]` where `Bi >= sizes[i]`. Lanes with
+    `ki` in `[sizes[i], Bi)` are padding lanes.
 
-    Each tensor in `inputs` must have static leading dimension `B`. The entry
-    block of `body` takes `1 + len(inputs)` arguments: an `index` induction
-    variable `k` followed by slice `k` of each input along dimension 0 (the
-    element scalar when the input has rank 1, or a tensor with rank reduced by 1
-    otherwise). Values captured from enclosing scopes are shared across all
-    lanes.
+    Each tensor in `inputs` must have static leading dimensions `[B0, ..., BN]`.
+    The entry block of `body` takes `R + len(inputs)` arguments: `R` `index`
+    induction variables `k0, ..., kN` followed by slice `k` of each input along
+    its leading `R` dimensions (the element scalar when the input has rank `R`,
+    or a tensor with rank reduced by `R` otherwise). Values captured from
+    enclosing scopes are shared across all lanes.
 
     The region must end with `xtile.yield` returning one value per result; each
-    result has leading dimension `B` followed by the corresponding yielded
-    shape (yielding either a scalar `T` or `tensor<T>` produces `tensor<BxT>`).
+    result has leading dimensions `[B0, ..., BN]` followed by the corresponding
+    yielded shape (yielding either a scalar `T` or `tensor<T>` produces
+    `tensor<B0x...xBNxT>`).
 
     Example:
     ```mlir
-    %0 = xtile.batch(%idx) size = 4 : (tensor<4xi32>) -> tensor<4x1x32xf32> {
+    %0 = xtile.batch(%idx) sizes = [4] : (tensor<4xi32>) -> tensor<4x1x32xf32> {
     ^bb0(%iv: index, %i: i32):
       ...
       xtile.yield %val : tensor<1x32xf32>
@@ -838,7 +841,7 @@ def BatchOp : XTile_Op<"batch", [RecursiveMemoryEffects, SingleBlock]> {
 
   let arguments = (ins
     Variadic<AnyRankedTensor>:$inputs,
-    I64Attr:$size
+    DenseI64ArrayAttr:$sizes
   );
 
   let results = (outs Variadic<AnyRankedTensor>:$results);
@@ -846,7 +849,7 @@ def BatchOp : XTile_Op<"batch", [RecursiveMemoryEffects, SingleBlock]> {
   let regions = (region SizedRegion<1>:$body);
 
   let assemblyFormat = [{
-    `(` $inputs `)` `size` `=` $size attr-dict
+    `(` $inputs `)` `sizes` `=` $sizes attr-dict
     `:` functional-type($inputs, $results)
     $body
   }];

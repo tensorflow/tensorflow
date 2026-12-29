@@ -1,0 +1,113 @@
+// RUN: fusion_to_triton --xtile --xla_experimental_tiling_options=gather %s | FileCheck %s --check-prefix=CHECK-XTILE
+// RUN: fusion_to_triton --xla_experimental_tiling_options=gather %s | FileCheck %s
+// RUN: triton_test_correctness --xla_experimental_tiling_options=gather %s
+
+fusion {
+  p0 = f32[16,8,12]{2,1,0} parameter(0)
+  indices = s32[2]{0} parameter(1)
+  ROOT g = f32[8,4]{1,0} gather(p0, indices),
+    offset_dims={0,1}, collapsed_slice_dims={0}, start_index_map={0,2},
+    index_vector_dim=0, slice_sizes={1,8,4}
+}
+
+ENTRY main {
+  p0 = f32[16,8,12]{2,1,0} parameter(0)
+  indices = s32[2]{0} parameter(1)
+  ROOT triton_fusion = f32[8,4]{1,0} fusion(p0, indices), kind=kCustom,
+    calls=fusion, backend_config={
+      "fusion_backend_config":{
+        "kind":"__triton",
+        "block_level_fusion_config":{
+          "output_tiles":[{"sizes":["4","2"]}],
+          "num_warps":"4",
+          "num_ctas":"1",
+          "num_stages":"1"}}}
+}
+
+// CHECK-XTILE-LABEL: xtile.entry_func @triton_fn(
+// CHECK-XTILE-SAME: %[[P0:[^:]+]]: memref<16x8x12xf32>,
+// CHECK-XTILE-SAME: %[[IDX:[^:]+]]: memref<2xi32>,
+// CHECK-XTILE-SAME: %[[OUT:[^:]+]]: memref<8x4xf32>
+
+// CHECK-XTILE: %[[IDX_TILE:.*]] = xtile.extract %[[IDX]][{{[^]]*}}]
+// CHECK-XTILE-SAME: [2] [1] : memref<2xi32> -> tensor<2xi32>
+
+// CHECK-XTILE: %[[SL0:.*]] = stablehlo.slice %[[IDX_TILE]] [0:1]
+// CHECK-XTILE-SAME: : (tensor<2xi32>) -> tensor<1xi32>
+// CHECK-XTILE: %[[R0:.*]] = stablehlo.reshape %[[SL0]]
+// CHECK-XTILE-SAME: : (tensor<1xi32>) -> tensor<i32>
+
+// CHECK-XTILE: %[[SL1:.*]] = stablehlo.slice %[[IDX_TILE]] [1:2]
+// CHECK-XTILE-SAME: : (tensor<2xi32>) -> tensor<1xi32>
+// CHECK-XTILE: %[[R1:.*]] = stablehlo.reshape %[[SL1]]
+// CHECK-XTILE-SAME: : (tensor<1xi32>) -> tensor<i32>
+
+// CHECK-XTILE: %[[S0:.*]] = tensor.extract %[[R0]][] : tensor<i32>
+// CHECK-XTILE: %[[S1:.*]] = tensor.extract %[[R1]][] : tensor<i32>
+
+// CHECK-XTILE: %[[C0:.*]] = arith.constant 0 : i32
+// CHECK-XTILE: %[[M0:.*]] = arith.maxsi %[[S0]], %[[C0]] : i32
+// CHECK-XTILE: %[[C15:.*]] = arith.constant 15 : i32
+// CHECK-XTILE: %[[CL0:.*]] = arith.minsi %[[M0]], %[[C15]] : i32
+// CHECK-XTILE: %[[OFF0:.*]] = arith.index_cast %[[CL0]]
+// CHECK-XTILE-SAME: : i32 to index
+
+// CHECK-XTILE: %[[C0_1:.*]] = arith.constant 0 : i32
+// CHECK-XTILE: %[[M1:.*]] = arith.maxsi %[[S1]], %[[C0_1]] : i32
+// CHECK-XTILE: %[[C8:.*]] = arith.constant 8 : i32
+// CHECK-XTILE: %[[CL1:.*]] = arith.minsi %[[M1]], %[[C8]] : i32
+// CHECK-XTILE: %[[OFF1:.*]] = arith.index_cast %[[CL1]]
+// CHECK-XTILE-SAME: : i32 to index
+
+// CHECK-XTILE: %[[D1:.*]] = xla.apply_indexing
+// CHECK-XTILE-SAME: [%[[OFF0]], %[[OFF1]]]
+// CHECK-XTILE: %[[D2:.*]] = xla.apply_indexing
+// CHECK-XTILE-SAME: [%[[OFF0]], %[[OFF1]]]
+
+// CHECK-XTILE-NOT: xtile.batch
+// CHECK-XTILE: %[[SLICE:.*]] = xtile.extract %[[P0]][%[[OFF0]], %[[D1]],
+// CHECK-XTILE-SAME: %[[D2]]] [1, 4, 2] [1, 1, 1]
+// CHECK-XTILE-SAME: : memref<16x8x12xf32> -> tensor<1x4x2xf32>
+
+// CHECK-XTILE: %[[OUT_TILE:.*]] = stablehlo.reshape %[[SLICE]]
+// CHECK-XTILE-SAME: : (tensor<1x4x2xf32>) -> tensor<4x2xf32>
+
+// CHECK-XTILE: xtile.insert %[[OUT_TILE]] into %[[OUT]][{{[^]]*}}]
+// CHECK-XTILE-SAME: [4, 2] [1, 1] : tensor<4x2xf32> -> memref<8x4xf32>
+
+// CHECK: xtile.entry_func @triton_fn(
+// CHECK-SAME: %[[P0:[^:]+]]: memref<16x8x12xf32>,
+// CHECK-SAME: %[[IDX:[^:]+]]: memref<2xi32>,
+// CHECK-SAME: %[[OUT:[^:]+]]: memref<8x4xf32>
+
+// CHECK-DAG:   %[[C8:.*]] = arith.constant 8 : i32
+// CHECK-DAG:   %[[C15:.*]] = arith.constant 15 : i32
+// CHECK-DAG:   %[[C0:.*]] = arith.constant 0 : i32
+
+// CHECK:       %[[IDX_TILE:.*]] = xtile.extract %[[IDX]]
+// CHECK-SAME:    -> tensor<2xi32>
+
+// CHECK:       %[[EXP:.*]] = tt.expand_dims %[[IDX_TILE]] {axis = 0 : i32}
+// CHECK-SAME:    : tensor<2xi32> -> tensor<1x2xi32>
+// CHECK:       %[[LHS:.*]], %[[RHS:.*]] = tt.split %[[EXP]]
+// CHECK-SAME:    : tensor<1x2xi32> -> tensor<1xi32>
+// CHECK:       %[[I0:.*]] = tt.unsplat %[[LHS]] : tensor<1xi32>
+// CHECK:       %[[I1:.*]] = tt.unsplat %[[RHS]] : tensor<1xi32>
+
+// CHECK:       %[[M0:.*]] = arith.maxsi %[[I0]], %[[C0]] : i32
+// CHECK:       %[[CLAMP0:.*]] = arith.minsi %[[M0]], %[[C15]] : i32
+// CHECK:       %[[OFF0:.*]] = arith.index_cast %[[CLAMP0]]
+// CHECK-SAME:    : i32 to index
+
+// CHECK:       %[[M1:.*]] = arith.maxsi %[[I1]], %[[C0]] : i32
+// CHECK:       %[[CLAMP1:.*]] = arith.minsi %[[M1]], %[[C8]] : i32
+// CHECK:       %[[OFF1:.*]] = arith.index_cast %[[CLAMP1]]
+// CHECK-SAME:    : i32 to index
+
+// CHECK-NOT:   xtile.gather
+// CHECK:       %[[SRC:.*]] = xtile.extract %[[P0]][%[[OFF0]], {{.*}}, {{.*}}]
+// CHECK-SAME:    : memref<16x8x12xf32> -> tensor<1x4x2xf32>
+
+// CHECK:       %[[OUT_TILE:.*]] = tt.reshape %[[SRC]]
+// CHECK-SAME:    : tensor<1x4x2xf32> -> tensor<4x2xf32>
+// CHECK:       xtile.insert %[[OUT_TILE]] into %[[OUT]]

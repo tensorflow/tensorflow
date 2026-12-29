@@ -107,6 +107,7 @@ cc_library(
         ":xtile_ops_inc_gen",
         "//xla/hlo/analysis:indexing_analysis",
         "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
         "@llvm-project//llvm:Support",
         "@llvm-project//mlir:ArithDialect",

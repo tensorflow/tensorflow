@@ -399,16 +399,24 @@ llvm::SmallVector<VariableID, 2> GetLoopDimIds(
   return loop_dim_ids;
 }
 
-llvm::SmallVector<VariableID, 2> GetIndexTensorVarIds(
+bool IsScalarRTVar(
+    absl::Span<const TilingSpace::RTVarInfo* const> rt_var_infos) {
+  return rt_var_infos.size() == 1 && !rt_var_infos.front()->is_index_tensor();
+}
+
+llvm::SmallVector<VariableID, 2> GetNonScalarRTVarIds(
     const TiledHloInstruction& tiled_hlo, int64_t operand_id) {
   const TilingSpace& tiling_space = tiled_hlo.tile().tiling_space();
+  absl::Span<const TilingSpace::RTVarInfo* const> rt_var_infos =
+      tiling_space.GetRTVarInfos(*tiled_hlo.hlo(), operand_id);
+  if (rt_var_infos.empty() || IsScalarRTVar(rt_var_infos)) {
+    return {};
+  }
   const int64_t num_dims = tiling_space.num_dimensions();
   llvm::SmallVector<VariableID, 2> rt_var_ids;
-  for (const TilingSpace::RTVarInfo* rt_var_info :
-       tiling_space.GetRTVarInfos(*tiled_hlo.hlo(), operand_id)) {
-    if (rt_var_info->is_index_tensor()) {
-      rt_var_ids.push_back(GetSymbolVariableId(num_dims + rt_var_info->id));
-    }
+  rt_var_ids.reserve(rt_var_infos.size());
+  for (const TilingSpace::RTVarInfo* rt_var_info : rt_var_infos) {
+    rt_var_ids.push_back(GetSymbolVariableId(num_dims + rt_var_info->id));
   }
   return rt_var_ids;
 }
@@ -481,8 +489,12 @@ RegionSchema GetRegionSchema(const TiledHloInstruction& tiled_hlo) {
                           /*loop_dim_ids=*/{}};
     }
     case HloOpcode::kGather: {
+      // Wrap operand 0 in a nested region when indices are batched (index
+      // tensor) or multi-component (`start_index_map_size() > 1`), so
+      // `EmitGather` can slice and bind each scalar runtime variable before
+      // emitting operand 0.
       llvm::SmallVector<VariableID, 2> rt_var_ids =
-          GetIndexTensorVarIds(tiled_hlo, /*operand_id=*/1);
+          GetNonScalarRTVarIds(tiled_hlo, /*operand_id=*/1);
       if (!rt_var_ids.empty()) {
         return RegionSchema{/*region_roots=*/{{0}},
                             /*operand_ids=*/{1},
@@ -514,7 +526,7 @@ RegionSchema GetRegionSchema(const TiledHloInstruction& tiled_hlo) {
       llvm::SmallVector<VariableID, 2> loop_dim_ids = GetLoopDimIds(tiled_hlo);
       llvm::append_range(
           loop_dim_ids,
-          GetIndexTensorVarIds(tiled_hlo, scatter->scatter_operand_count()));
+          GetNonScalarRTVarIds(tiled_hlo, scatter->scatter_operand_count()));
       return RegionSchema{/*region_roots=*/{iota(0, num_operands)},
                           /*operand_ids=*/{},
                           /*loop_dim_ids=*/std::move(loop_dim_ids)};
@@ -720,8 +732,7 @@ absl::StatusOr<TiledHloRegion> CreateHloRegion(
       // Hoists and deduplicates loop-invariant instructions. Runtime variables
       // are tile-independent scalars that map to a single tiled instruction,
       // so they are placed in the root region to dominate all their uses.
-      bool is_scalar_rt_var =
-          !rt_var_infos.empty() && !rt_var_infos.front()->is_index_tensor();
+      bool is_scalar_rt_var = IsScalarRTVar(rt_var_infos);
       RegionContext* target_region =
           is_scalar_rt_var
               ? GetRootRegion(&current_context)
@@ -735,11 +746,10 @@ absl::StatusOr<TiledHloRegion> CreateHloRegion(
       }
 
       if (is_scalar_rt_var) {
-        for (const TilingSpace::RTVarInfo* rt_var_info : rt_var_infos) {
-          rt_symbol_to_tiled_hlo.insert(std::make_pair(
-              rt_var_info->id + tiling_space.num_dimensions(),
-              std::make_pair(operand_tiled_hlo, rt_var_info->bounds)));
-        }
+        const TilingSpace::RTVarInfo* rt_var_info = rt_var_infos.front();
+        rt_symbol_to_tiled_hlo.insert(std::make_pair(
+            rt_var_info->id + tiling_space.num_dimensions(),
+            std::make_pair(operand_tiled_hlo, rt_var_info->bounds)));
       }
     }
 

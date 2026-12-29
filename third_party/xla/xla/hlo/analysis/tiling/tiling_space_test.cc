@@ -1605,22 +1605,37 @@ TEST_F(TilingSpaceTest, GatherSingleIndexedDimCreatesRTVar) {
   )"));
 }
 
-TEST_F(TilingSpaceTest, GatherMultiIndexedDimIsRejected) {
-  HloInstruction* root = ParseAndGetRoot(R"(
+TEST_F(TilingSpaceTest, GatherMultiIndexedDimCreatesRTVars) {
+  HloInstruction* root = ParseAndGetRoot(R"hlo(
     HloModule m
     ENTRY e {
-      operand = bf16[128,64] parameter(0)
+      operand = bf16[128,64,32] parameter(0)
       indices = s32[32,2] parameter(1)
-      ROOT gather = bf16[32,1,16] gather(operand, indices),
-        offset_dims={1,2}, collapsed_slice_dims={}, start_index_map={0,1},
-        index_vector_dim=1, slice_sizes={1,16}
+      ROOT gather = bf16[32,1,16,4] gather(operand, indices),
+        offset_dims={1,2,3}, collapsed_slice_dims={}, start_index_map={2,0},
+        index_vector_dim=1, slice_sizes={1,16,4}
     }
-  )");
+  )hlo");
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
-  EXPECT_THAT(
-      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_),
-      StatusIs(absl::StatusCode::kUnimplemented,
-               HasSubstr("Only gather with a single indexed dimension")));
+  ASSERT_OK_AND_ASSIGN(
+      auto tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
+  EXPECT_THAT(*tiling_space, MatchString(R"(
+    Dimensions:
+        0 type: parallel size: 32 dim ID:0
+          hlo: %gather = bf16[32,1,16,4]{3,2,1,0} gather(%operand, %indices), offset_dims={1,2,3}, collapsed_slice_dims={}, start_index_map={2,0}, index_vector_dim=1, slice_sizes={1,16,4}
+        1 type: parallel size: 1 dim ID:1
+          hlo: %gather = bf16[32,1,16,4]{3,2,1,0} gather(%operand, %indices), offset_dims={1,2,3}, collapsed_slice_dims={}, start_index_map={2,0}, index_vector_dim=1, slice_sizes={1,16,4}
+        2 type: parallel size: 16 dim ID:2
+          hlo: %gather = bf16[32,1,16,4]{3,2,1,0} gather(%operand, %indices), offset_dims={1,2,3}, collapsed_slice_dims={}, start_index_map={2,0}, index_vector_dim=1, slice_sizes={1,16,4}
+        3 type: parallel size: 4 dim ID:3
+          hlo: %gather = bf16[32,1,16,4]{3,2,1,0} gather(%operand, %indices), offset_dims={1,2,3}, collapsed_slice_dims={}, start_index_map={2,0}, index_vector_dim=1, slice_sizes={1,16,4}
+    Runtime variables:
+        0 bounds: [0, 28] hlo: %indices = s32[32,2]{1,0} parameter(1)
+        1 bounds: [0, 127] hlo: %indices = s32[32,2]{1,0} parameter(1)
+    Root tiles:
+        0 root tile:  offsets [tid_0 * ts_0, tid_1 * ts_1, tid_2 * ts_2, tid_3 * ts_3] sizes [ts_0, ts_1, ts_2, ts_3] strides [1, 1, 1, 1] upper bounds [32, 1, 16, 4]
+  )"));
 }
 
 TEST_F(TilingSpaceTest, GatherBatchingDimsIsRejected) {
@@ -1639,7 +1654,8 @@ TEST_F(TilingSpaceTest, GatherBatchingDimsIsRejected) {
   EXPECT_THAT(
       TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_),
       StatusIs(absl::StatusCode::kUnimplemented,
-               HasSubstr("Only gather with a single indexed dimension")));
+               HasSubstr("Gather with empty start_index_map or batching "
+                         "dimensions")));
 }
 
 TEST_F(TilingSpaceTest, ReduceWindowRegistersParallelAndWindowDims) {

@@ -19,7 +19,7 @@
 func.func @indirect_extract_and_ops(
     %idx: tensor<4xi32>, %src: memref<200x64xf32>, %bias: tensor<32x1xf32>,
     %off: index) -> tensor<4x32x1xf32> {
-  %0 = xtile.batch (%idx) size = 4 : (tensor<4xi32>) -> (tensor<4x32x1xf32>) {
+  %0 = xtile.batch (%idx) sizes = [4] : (tensor<4xi32>) -> (tensor<4x32x1xf32>) {
   ^bb0(%iv: index, %i: i32):
     %i_idx = arith.index_cast %i : i32 to index
     %tile = xtile.extract %src[%i_idx, %off][1, 32][1, 1]
@@ -49,7 +49,7 @@ func.func @indirect_extract_and_ops(
 func.func @rank_reducing_extract(
     %idx: tensor<4xi32>, %src: memref<200x64xf32>, %off: index)
     -> tensor<4x32xf32> {
-  %0 = xtile.batch (%idx) size = 4 : (tensor<4xi32>) -> (tensor<4x32xf32>) {
+  %0 = xtile.batch (%idx) sizes = [4] : (tensor<4xi32>) -> (tensor<4x32xf32>) {
   ^bb0(%iv: index, %i: i32):
     %i_idx = arith.index_cast %i : i32 to index
     %tile = xtile.extract %src[%i_idx, %off][1, 32][1, 1]
@@ -70,7 +70,7 @@ func.func @rank_reducing_extract(
 // CHECK-SAME: (%[[SRC:.*]]: memref<32xf32>, %[[BASE:.*]]: index)
 func.func @windowed_apply_indexing(
     %src: memref<32xf32>, %base: index) -> tensor<4x8xf32> {
-  %0 = xtile.batch () size = 3 : () -> (tensor<4x8xf32>) {
+  %0 = xtile.batch () sizes = [3] : () -> (tensor<4x8xf32>) {
   ^bb0(%iv: index):
     %off = xla.apply_indexing #xla.indexing_map<
         "(d0)[s0] -> (d0 * 2 + s0 * 2), domain: d0 in [0, 3], s0 in [0, 2]">(
@@ -95,9 +95,9 @@ func.func @windowed_apply_indexing(
 // CHECK-SAME: (%[[SRC:.*]]: memref<16x16xf32>, %[[O0:.*]]: index, %[[O1:.*]]: index)
 func.func @nested_2d_window(
     %src: memref<16x16xf32>, %o0: index, %o1: index) -> tensor<4x4x8x8xf32> {
-  %outer = xtile.batch () size = 3 : () -> (tensor<4x4x8x8xf32>) {
+  %outer = xtile.batch () sizes = [3] : () -> (tensor<4x4x8x8xf32>) {
   ^bb0(%w0: index):
-    %inner = xtile.batch () size = 3 : () -> (tensor<4x8x8xf32>) {
+    %inner = xtile.batch () sizes = [3] : () -> (tensor<4x8x8xf32>) {
     ^bb0(%w1: index):
       %a0 = arith.addi %o0, %w0 : index
       %a1 = arith.addi %o1, %w1 : index
@@ -127,11 +127,11 @@ func.func @nested_2d_window(
 func.func @indirect_outside_window(
     %idx: tensor<8xi32>, %src: memref<100x64xf32>, %off: index)
     -> tensor<8x4x1x8xf32> {
-  %outer = xtile.batch (%idx) size = 8
+  %outer = xtile.batch (%idx) sizes = [8]
       : (tensor<8xi32>) -> (tensor<8x4x1x8xf32>) {
   ^bb0(%iv: index, %i: i32):
     %i_idx = arith.index_cast %i : i32 to index
-    %inner = xtile.batch () size = 3 : () -> (tensor<4x1x8xf32>) {
+    %inner = xtile.batch () sizes = [3] : () -> (tensor<4x1x8xf32>) {
     ^bb0(%w: index):
       %o = arith.addi %off, %w : index
       %tile = xtile.extract %src[%i_idx, %o][1, 8][1, 1]
@@ -160,10 +160,10 @@ func.func @indirect_outside_window(
 func.func @nested_2d_indirect(
     %idx: tensor<4x8xi32>, %src: memref<100x16xf32>, %off: index)
     -> tensor<4x8x1x16xf32> {
-  %outer = xtile.batch (%idx) size = 4
+  %outer = xtile.batch (%idx) sizes = [4]
       : (tensor<4x8xi32>) -> (tensor<4x8x1x16xf32>) {
   ^bb0(%iv0: index, %row: tensor<8xi32>):
-    %inner = xtile.batch (%row) size = 8
+    %inner = xtile.batch (%row) sizes = [8]
         : (tensor<8xi32>) -> (tensor<8x1x16xf32>) {
     ^bb0(%iv1: index, %i: i32):
       %i_idx = arith.index_cast %i : i32 to index
@@ -192,7 +192,7 @@ func.func @unbatched_yield_and_data_ops(
   %zero = arith.constant 0.0 : f32
   %c = stablehlo.constant dense<1.0> : tensor<8xf32>
   %init = stablehlo.constant dense<0.0> : tensor<f32>
-  %r0, %r1, %r2 = xtile.batch (%x, %cond) size = 4
+  %r0, %r1, %r2 = xtile.batch (%x, %cond) sizes = [4]
       : (tensor<4x8xf32>, tensor<4xi1>)
       -> (tensor<4x8xf32>, tensor<4xf32>, tensor<4x2x4xf32>) {
   ^bb0(%iv: index, %row: tensor<8xf32>, %p: i1):
@@ -228,7 +228,7 @@ func.func @unbatched_yield_and_data_ops(
 func.func @batched_gather_referencing_window_axis(
     %src: memref<16x16xf32>, %idx: tensor<8x4xi32>, %off0: index)
     -> tensor<8x4x1x8xf32> {
-  %0 = xtile.batch (%idx) size = 8
+  %0 = xtile.batch (%idx) sizes = [8]
       : (tensor<8x4xi32>) -> (tensor<8x4x1x8xf32>) {
   ^bb0(%iv: index, %win_off: tensor<4xi32>):
     %g = xtile.gather %src[%off0, %win_off : index, tensor<4xi32>] <
@@ -259,7 +259,7 @@ func.func @batched_gather_referencing_window_axis(
 // CHECK-SAME: (%[[IDX:.*]]: tensor<4xi8>, %[[SRC:.*]]: memref<512xf32>)
 func.func @index_castui_zero_extends(
     %idx: tensor<4xi8>, %src: memref<512xf32>) -> tensor<4x1xf32> {
-  %0 = xtile.batch (%idx) size = 4 : (tensor<4xi8>) -> (tensor<4x1xf32>) {
+  %0 = xtile.batch (%idx) sizes = [4] : (tensor<4xi8>) -> (tensor<4x1xf32>) {
   ^bb0(%iv: index, %i: i8):
     %i_idx = arith.index_castui %i : i8 to index
     %tile = xtile.extract %src[%i_idx][1][1] : memref<512xf32> -> tensor<1xf32>
@@ -279,7 +279,7 @@ func.func @index_castui_zero_extends(
 func.func @narrow_idx_with_base(
     %idx: tensor<4xi8>, %src: memref<512xf32>) -> tensor<4x1xf32> {
   %c200 = arith.constant 200 : index
-  %0 = xtile.batch (%idx) size = 4 : (tensor<4xi8>) -> (tensor<4x1xf32>) {
+  %0 = xtile.batch (%idx) sizes = [4] : (tensor<4xi8>) -> (tensor<4x1xf32>) {
   ^bb0(%iv: index, %i: i8):
     %i_idx = arith.index_cast %i : i8 to index
     %off = arith.addi %i_idx, %c200 : index
@@ -299,7 +299,7 @@ func.func @narrow_idx_with_base(
 
 // CHECK-LABEL: @index_cast_to_i1
 func.func @index_cast_to_i1() -> tensor<4xi1> {
-  %0 = xtile.batch () size = 4 : () -> (tensor<4xi1>) {
+  %0 = xtile.batch () sizes = [4] : () -> (tensor<4xi1>) {
   ^bb0(%iv: index):
     %b = arith.index_cast %iv : index to i1
     xtile.yield %b : i1
@@ -314,7 +314,7 @@ func.func @index_cast_to_i1() -> tensor<4xi1> {
 
 func.func @batched_index_from_elements_unsupported() -> tensor<4xi32> {
   %c0 = arith.constant 0 : i32
-  %0 = xtile.batch () size = 4 : () -> (tensor<4xi32>) {
+  %0 = xtile.batch () sizes = [4] : () -> (tensor<4xi32>) {
   ^bb0(%iv: index):
     // expected-error@+1 {{unsupported op inside xtile.batch: tensor.from_elements}}
     %t = tensor.from_elements %iv : tensor<index>
@@ -328,7 +328,7 @@ func.func @batched_index_from_elements_unsupported() -> tensor<4xi32> {
 func.func @batched_reduce_capture_unsupported(
     %x: tensor<4xf32>, %in: tensor<8xf32>) -> tensor<4xf32> {
   %init = stablehlo.constant dense<0.0> : tensor<f32>
-  %0 = xtile.batch (%x) size = 4 : (tensor<4xf32>) -> (tensor<4xf32>) {
+  %0 = xtile.batch (%x) sizes = [4] : (tensor<4xf32>) -> (tensor<4xf32>) {
   ^bb0(%iv: index, %v: f32):
     %vt = tensor.from_elements %v : tensor<f32>
     // expected-error@+1 {{batched capture inside reduce body in xtile.batch is unsupported}}
@@ -347,10 +347,12 @@ func.func @batched_reduce_capture_unsupported(
 // -----
 
 func.func @unsupported_op_inside_batch(%x: tensor<4x8xf32>) -> tensor<4x8xf32> {
-  %0 = xtile.batch (%x) size = 4 : (tensor<4x8xf32>) -> (tensor<4x8xf32>) {
+  %0 = xtile.batch (%x) sizes = [4] : (tensor<4x8xf32>) -> (tensor<4x8xf32>) {
   ^bb0(%iv: index, %row: tensor<8xf32>):
-    // expected-error@+1 {{unsupported op inside xtile.batch: stablehlo.slice}}
-    %s = stablehlo.slice %row [0:8] : (tensor<8xf32>) -> tensor<8xf32>
+    %c0 = arith.constant dense<0.0> : tensor<f32>
+    // expected-error@+1 {{unsupported op inside xtile.batch: stablehlo.pad}}
+    %s = stablehlo.pad %row, %c0, low = [0], high = [0], interior = [0]
+      : (tensor<8xf32>, tensor<f32>) -> tensor<8xf32>
     xtile.yield %s : tensor<8xf32>
   }
   return %0 : tensor<4x8xf32>
@@ -364,7 +366,7 @@ func.func @index_arith_and_extract_fallback(
     %src: memref<16x16xf32>, %base: index)
     -> (tensor<4xi32>, tensor<4xi64>, tensor<4x1x1xf32>) {
   %c2 = arith.constant 2 : index
-  %r32, %r64, %g = xtile.batch () size = 4
+  %r32, %r64, %g = xtile.batch () sizes = [4]
       : () -> (tensor<4xi32>, tensor<4xi64>, tensor<4x1x1xf32>) {
   ^bb0(%iv: index):
     %i32 = arith.index_cast %iv : index to i32
@@ -396,7 +398,7 @@ func.func @index_arith_and_extract_fallback(
 func.func @dedicated_data_ops_and_stablehlo_select(
     %x: tensor<4x2xf32>, %p: tensor<4xi1>)
     -> (tensor<4x2x2xf32>, tensor<4x4xf32>, tensor<4xf32>, tensor<4x2xf32>) {
-  %0, %1, %2, %3 = xtile.batch (%x, %p) size = 4
+  %0, %1, %2, %3 = xtile.batch (%x, %p) sizes = [4]
       : (tensor<4x2xf32>, tensor<4xi1>)
       -> (tensor<4x2x2xf32>, tensor<4x4xf32>, tensor<4xf32>, tensor<4x2xf32>) {
   ^bb0(%iv: index, %row: tensor<2xf32>, %cond: i1):
@@ -433,7 +435,7 @@ func.func @dedicated_data_ops_and_stablehlo_select(
 // CHECK-SAME: (%[[IDX:.*]]: tensor<4xi32>, %[[SRC:.*]]: memref<32xf32>, %[[S:.*]]: index)
 func.func @apply_indexing_scaled_sym_and_invariant(
     %idx: tensor<4xi32>, %src: memref<32xf32>, %s: index) -> tensor<4x1xf32> {
-  %0 = xtile.batch (%idx) size = 4 : (tensor<4xi32>) -> (tensor<4x1xf32>) {
+  %0 = xtile.batch (%idx) sizes = [4] : (tensor<4xi32>) -> (tensor<4x1xf32>) {
   ^bb0(%iv: index, %i: i32):
     %ii = arith.index_cast %i : i32 to index
     %off, %inv = xla.apply_indexing #xla.indexing_map<
@@ -459,7 +461,7 @@ func.func @apply_indexing_scaled_sym_and_invariant(
 
 func.func @apply_indexing_floordiv_by_batched(
     %src: memref<16xf32>, %d: index) -> tensor<4x1xf32> {
-  %0 = xtile.batch () size = 4 : () -> (tensor<4x1xf32>) {
+  %0 = xtile.batch () sizes = [4] : () -> (tensor<4x1xf32>) {
   ^bb0(%iv: index):
     // expected-error@+1 {{non-linear batch index expression in apply_indexing}}
     %off = xla.apply_indexing #xla.indexing_map<
@@ -478,7 +480,7 @@ func.func @apply_indexing_floordiv_by_batched(
 func.func @window_outside_indirect_and_mixed_gather(
     %src: memref<32x32xf32>, %idx: tensor<4xi32>, %bidx: tensor<4x4xi32>,
     %off: index) -> (tensor<4x4x1x4xf32>, tensor<4x4x1x4xf32>) {
-  %r0, %r1 = xtile.batch (%bidx) size = 4
+  %r0, %r1 = xtile.batch (%bidx) sizes = [4]
       : (tensor<4x4xi32>) -> (tensor<4x4x1x4xf32>, tensor<4x4x1x4xf32>) {
   ^bb0(%w: index, %row_idx: tensor<4xi32>):
     %ow = arith.addi %off, %w : index
@@ -512,7 +514,7 @@ func.func @window_outside_indirect_and_mixed_gather(
 func.func @invariant_insert_rejected(
     %dst: memref<16xf32>, %val: tensor<4xf32>, %off: index) -> tensor<4xf32> {
   %c = arith.constant 0.0 : f32
-  %0 = xtile.batch () size = 4 : () -> (tensor<4xf32>) {
+  %0 = xtile.batch () sizes = [4] : () -> (tensor<4xf32>) {
   ^bb0(%iv: index):
     // expected-error@+1 {{unsupported op inside xtile.batch: xtile.insert}}
     xtile.insert %val into %dst[%off][4][1] : tensor<4xf32> -> memref<16xf32>
@@ -526,7 +528,7 @@ func.func @invariant_insert_rejected(
 func.func private @side_effect()
 func.func @unknown_effect_call_rejected() -> tensor<4xf32> {
   %c = arith.constant 0.0 : f32
-  %0 = xtile.batch () size = 4 : () -> (tensor<4xf32>) {
+  %0 = xtile.batch () sizes = [4] : () -> (tensor<4xf32>) {
   ^bb0(%iv: index):
     // expected-error@+1 {{unsupported op inside xtile.batch: func.call}}
     func.call @side_effect() : () -> ()
@@ -534,3 +536,118 @@ func.func @unknown_effect_call_rejected() -> tensor<4xf32> {
   }
   return %0 : tensor<4xf32>
 }
+
+// -----
+
+func.func @multi_dim_2d_indirect(
+    %idx0: tensor<4x8xi32>, %idx1: tensor<4x8xi32>,
+    %src: memref<16x32x8xf32>, %off: index) -> tensor<4x8x1x1x8xf32> {
+  %0 = xtile.batch (%idx0, %idx1) sizes = [3, 6]
+      : (tensor<4x8xi32>, tensor<4x8xi32>) -> (tensor<4x8x1x1x8xf32>) {
+  ^bb0(%iv0: index, %iv1: index, %i0: i32, %i1: i32):
+    %a0 = arith.index_cast %i0 : i32 to index
+    %a1 = arith.index_cast %i1 : i32 to index
+    %tile = xtile.extract %src[%a0, %a1, %off][1, 1, 8][1, 1, 1]
+      : memref<16x32x8xf32> -> tensor<1x1x8xf32>
+    xtile.yield %tile : tensor<1x1x8xf32>
+  }
+  return %0 : tensor<4x8x1x1x8xf32>
+}
+// CHECK-LABEL: @multi_dim_2d_indirect
+// CHECK-SAME: (%[[I0:[^:]+]]: tensor<4x8xi32>, %[[I1:[^:]+]]: tensor<4x8xi32>,
+// CHECK-SAME: %[[SRC:[^:]+]]: memref<16x32x8xf32>, %[[OFF:[^:]+]]: index)
+// CHECK-NOT: xtile.batch
+// CHECK: %[[G:.*]] = xtile.gather %[[SRC]][%[[I0]], %[[I1]], %[[OFF]]
+// CHECK-SAME: : tensor<4x8xi32>, tensor<4x8xi32>, index]
+// CHECK-SAME: batch_bounds = [3, 6]
+// CHECK-SAME: index_batch_dims = [0, 1, 0, 1]
+// CHECK-SAME: memref<16x32x8xf32> -> tensor<4x8x1x1x8xf32>
+// CHECK: return %[[G]]
+
+// -----
+
+func.func @multi_dim_2d_window(
+    %src: memref<16x16xf32>, %o0: index, %o1: index) -> tensor<4x4x8x8xf32> {
+  %0 = xtile.batch () sizes = [3, 3] : () -> (tensor<4x4x8x8xf32>) {
+  ^bb0(%w0: index, %w1: index):
+    %a0 = arith.addi %o0, %w0 : index
+    %a1 = arith.addi %o1, %w1 : index
+    %tile = xtile.extract %src[%a0, %a1][8, 8][1, 1]
+      : memref<16x16xf32> -> tensor<8x8xf32>
+    xtile.yield %tile : tensor<8x8xf32>
+  }
+  return %0 : tensor<4x4x8x8xf32>
+}
+// CHECK-LABEL: @multi_dim_2d_window
+// CHECK-SAME: (%[[SRC:[^:]+]]: memref<16x16xf32>, %[[O0:[^:]+]]: index,
+// CHECK-SAME: %[[O1:[^:]+]]: index)
+// CHECK-NOT: xtile.batch
+// CHECK: %[[G:.*]] = xtile.gather %[[SRC]][%[[O0]], %[[O1]] : index, index]
+// CHECK-SAME: batch_bounds = [3, 3]
+// CHECK-SAME: window_dims = [0, 1]
+// CHECK-SAME: window_steps = [1, 1]
+// CHECK-SAME: memref<16x16xf32> -> tensor<4x4x8x8xf32>
+// CHECK: return %[[G]]
+
+// -----
+
+func.func @multi_dim_2d_indirect_over_window_and_select(
+    %idx: tensor<2x4xi32>, %cond: tensor<2x4xi1>, %zero: tensor<4x8x2xf32>,
+    %src: memref<16x32xf32>, %off: index) -> tensor<2x4x4x2x8xf32> {
+  %0 = xtile.batch(%idx, %cond) sizes = [2, 3]
+      : (tensor<2x4xi32>, tensor<2x4xi1>) -> tensor<2x4x4x2x8xf32> {
+  ^bb0(%iv0: index, %iv1: index, %i: i32, %p: i1):
+    %ii = arith.index_cast %i : i32 to index
+    %g = xtile.gather %src[%off, %ii : index, index] <
+      strides = [1, 1],
+      batch_bounds = [3],
+      index_batch_dims = [],
+      window_dims = [0],
+      window_steps = [1]
+    > : memref<16x32xf32> -> tensor<4x8x2xf32>
+    %sel = arith.select %p, %g, %zero : tensor<4x8x2xf32>
+    %tr = stablehlo.transpose %sel, dims = [0, 2, 1]
+      : (tensor<4x8x2xf32>) -> tensor<4x2x8xf32>
+    xtile.yield %tr : tensor<4x2x8xf32>
+  }
+  return %0 : tensor<2x4x4x2x8xf32>
+}
+// CHECK-LABEL: @multi_dim_2d_indirect_over_window_and_select
+// CHECK-SAME: (%[[IDX:[^:]+]]: tensor<2x4xi32>,
+// CHECK-SAME: %[[COND:[^:]+]]: tensor<2x4xi1>,
+// CHECK-SAME: %[[ZERO:[^:]+]]: tensor<4x8x2xf32>,
+// CHECK-SAME: %[[SRC:[^:]+]]: memref<16x32xf32>, %[[OFF:[^:]+]]: index)
+// CHECK-NOT: xtile.batch
+// CHECK: %[[G:.*]] = xtile.gather %[[SRC]][%[[OFF]], %[[IDX]]
+// CHECK-SAME: : index, tensor<2x4xi32>]
+// CHECK-SAME: batch_bounds = [3, 2, 3]
+// CHECK-SAME: index_batch_dims = [1, 2]
+// CHECK-SAME: window_dims = [0]
+// CHECK-SAME: window_steps = [1]
+// CHECK-SAME: memref<16x32xf32> -> tensor<4x2x4x8x2xf32>
+// CHECK: %[[GT:.*]] = stablehlo.transpose %[[G]], dims = [1, 2, 0, 3, 4]
+// CHECK-SAME: : (tensor<4x2x4x8x2xf32>) -> tensor<2x4x4x8x2xf32>
+// CHECK: %[[CB:.*]] = stablehlo.broadcast_in_dim %[[COND]], dims = [0, 1]
+// CHECK-SAME: : (tensor<2x4xi1>) -> tensor<2x4x4x8x2xi1>
+// CHECK: %[[SEL:.*]] = arith.select %[[CB]], %[[GT]],
+// CHECK-SAME: : tensor<2x4x4x8x2xi1>, tensor<2x4x4x8x2xf32>
+// CHECK: %[[TR:.*]] = stablehlo.transpose %[[SEL]], dims = [0, 1, 2, 4, 3]
+// CHECK-SAME: : (tensor<2x4x4x8x2xf32>) -> tensor<2x4x4x2x8xf32>
+// CHECK: return %[[TR]]
+
+// -----
+
+func.func @slice_inside_batch(%x: tensor<4x2x8xi32>) -> tensor<4x1x8xi32> {
+  %0 = xtile.batch(%x) sizes = [4] : (tensor<4x2x8xi32>) -> tensor<4x1x8xi32> {
+  ^bb0(%iv: index, %row: tensor<2x8xi32>):
+    %s = stablehlo.slice %row [1:2, 0:8] : (tensor<2x8xi32>) -> tensor<1x8xi32>
+    xtile.yield %s : tensor<1x8xi32>
+  }
+  return %0 : tensor<4x1x8xi32>
+}
+// CHECK-LABEL: @slice_inside_batch
+// CHECK-SAME: (%[[X:[^:]+]]: tensor<4x2x8xi32>)
+// CHECK-NOT: xtile.batch
+// CHECK: %[[S:.*]] = stablehlo.slice %[[X]] [0:4, 1:2, 0:8]
+// CHECK-SAME: : (tensor<4x2x8xi32>) -> tensor<4x1x8xi32>
+// CHECK: return %[[S]]
