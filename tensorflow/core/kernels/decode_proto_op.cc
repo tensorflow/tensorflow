@@ -67,6 +67,7 @@ using ::tensorflow::protobuf::internal::WireFormatLite;
 using ::tensorflow::protobuf::io::CodedInputStream;
 
 const bool kFailOnDecodeError = true;
+constexpr size_t kMaxInt = static_cast<size_t>(std::numeric_limits<int>::max());
 
 // Used to store the default value of a protocol message field, casted to the
 // type of the output tensor.
@@ -650,7 +651,7 @@ class DecodeProtoOp : public OpKernel {
                     "have the same length"));
 
     // Gather the field descriptors and check that requested output types match.
-    OP_REQUIRES(context, field_names.size() < std::numeric_limits<int>::max(),
+    OP_REQUIRES(context, field_names.size() < kMaxInt,
                 absl::InvalidArgumentError("Too many DecodeProto fields"));
     int field_index = 0;
     std::vector<const FieldDescriptor*> field_descs;
@@ -804,7 +805,7 @@ class DecodeProtoOp : public OpKernel {
     std::vector<int32_t> max_sizes(field_count, 1);
     for (int64_t mi = 0; mi < message_count; ++mi) {
       // Both passes use int-sized, array-backed CodedInputStreams.
-      OP_REQUIRES(ctx, bufs[mi]->size() <= std::numeric_limits<int>::max(),
+      OP_REQUIRES(ctx, bufs[mi]->size() <= kMaxInt,
                   absl::InvalidArgumentError(
                       "Serialized message too large for protobuf"));
       OP_REQUIRES_OK(ctx, CountFields(mi, *bufs[mi], sizes_tensor, &max_sizes));
@@ -840,16 +841,15 @@ class DecodeProtoOp : public OpKernel {
     if (!message) return absl::DataLossError("Initializing message failed");
 
     if (is_binary_) {
-      if (buf.size() > std::numeric_limits<int>::max() ||
-          !message->ParseFromString(buf)) {
+      if (buf.size() > kMaxInt || !message->ParseFromString(buf)) {
         return absl::DataLossError("Unable to parse binary protobuf");
       }
-    } else if (buf.size() > std::numeric_limits<int>::max() ||
+    } else if (buf.size() > kMaxInt ||
                !TextFormat::ParseFromString(buf, message.get())) {
       return absl::DataLossError("Unable to parse text protobuf");
     }
 
-    if (message->ByteSizeLong() > std::numeric_limits<int>::max() ||
+    if (message->ByteSizeLong() > kMaxInt ||
         !SerializeToTString(*message, binary_buf)) {
       return absl::DataLossError("Unable to reserialize text proto as binary");
     }
