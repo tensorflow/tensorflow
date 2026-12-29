@@ -811,13 +811,13 @@ absl::Status SignalTransferDone(KeyValueStoreInterface& kv_store,
 
 }  // namespace
 
-// Coalesces KV store completion signals for cross-host sends sharing the same
-// rendezvous key.
-class StreamExecutorGpuRawClient::RemoteSendBatcher
-    : public std::enable_shared_from_this<RemoteSendBatcher> {
+// Coalesces KV store completion signals for cross-host transfers sharing the
+// same rendezvous key.
+class StreamExecutorGpuRawClient::RemoteTransferBatcher
+    : public std::enable_shared_from_this<RemoteTransferBatcher> {
  public:
-  RemoteSendBatcher(std::shared_ptr<KeyValueStoreInterface> kv_store,
-                    AsyncWorkRunner* async_work_runner)
+  RemoteTransferBatcher(std::shared_ptr<KeyValueStoreInterface> kv_store,
+                        AsyncWorkRunner* async_work_runner)
       : kv_store_(std::move(kv_store)), async_work_runner_(async_work_runner) {}
 
   void Shutdown() {
@@ -878,11 +878,21 @@ class StreamExecutorGpuRawClient::RemoteSendBatcher
       pending_ ABSL_GUARDED_BY(mu_);
 };
 
+std::shared_ptr<StreamExecutorGpuRawClient::RemoteTransferBatcher>
+StreamExecutorGpuRawClient::GetRemoteTransferBatcher() {
+  absl::MutexLock lock(mu_);
+  if (remote_transfer_batcher_ == nullptr) {
+    remote_transfer_batcher_ = std::make_shared<RemoteTransferBatcher>(
+        kv_store_, this->async_work_runner());
+  }
+  return remote_transfer_batcher_;
+}
+
 StreamExecutorGpuRawClient::~StreamExecutorGpuRawClient() {
-  std::shared_ptr<RemoteSendBatcher> batcher;
+  std::shared_ptr<RemoteTransferBatcher> batcher;
   {
     absl::MutexLock lock(mu_);
-    batcher = std::move(remote_send_batcher_);
+    batcher = std::move(remote_transfer_batcher_);
   }
   if (batcher != nullptr) {
     batcher->Shutdown();
@@ -987,17 +997,9 @@ void StreamExecutorGpuRawClient::ScheduleRemoteSend(
 
                 // Signal transfer completion via key-value store after GPU
                 // execution completes.
-                std::shared_ptr<RemoteSendBatcher> batcher;
-                {
-                  absl::MutexLock lock(mu_);
-                  if (remote_send_batcher_ == nullptr) {
-                    remote_send_batcher_ = std::make_shared<RemoteSendBatcher>(
-                        kv_store_, this->async_work_runner());
-                  }
-                  batcher = remote_send_batcher_;
-                }
                 return stream->DoHostCallback(
-                    [batcher = std::move(batcher), key = desc.rendezvous_key(),
+                    [batcher = GetRemoteTransferBatcher(),
+                     key = desc.rendezvous_key(),
                      num_buffers = desc.num_buffers(), on_done]() mutable {
                       batcher->Signal(std::move(key), num_buffers,
                                       std::move(on_done));
@@ -1013,15 +1015,17 @@ void StreamExecutorGpuRawClient::ScheduleRemoteSend(
   usage_event_promise.Set(PjRtDeviceEventRef(std::move(usage_event)));
 }
 
-namespace {
-
 // Keeps track of the state of an in-flight cross-host recv.
-class CrossHostRecvState {
+class StreamExecutorGpuRawClient::CrossHostRecvState
+    : public std::enable_shared_from_this<CrossHostRecvState> {
  public:
   CrossHostRecvState(std::string transfer_key, int num_buffers,
-                     std::shared_ptr<KeyValueStoreInterface> kv_store,
-                     AsyncWorkRunner* async_work_runner)
-      : transfer_key_(std::move(transfer_key)), kv_store_(std::move(kv_store)) {
+                     const std::shared_ptr<KeyValueStoreInterface>& kv_store,
+                     AsyncWorkRunner* async_work_runner,
+                     std::shared_ptr<RemoteTransferBatcher> batcher)
+      : transfer_key_(std::move(transfer_key)),
+        batcher_(std::move(batcher)),
+        cancelled_(num_buffers, false) {
     promises_.reserve(num_buffers);
     futures_.reserve(num_buffers);
     for (int i = 0; i < num_buffers; ++i) {
@@ -1029,10 +1033,9 @@ class CrossHostRecvState {
           tsl::MakePromiseOnce();
     }
 
-    kv_store_->AsyncGet(
+    kv_store->AsyncGet(
         absl::StrCat(transfer_key_, "/done"),
-        [promises = promises_, kv_store = kv_store_,
-         transfer_key = transfer_key_,
+        [promises = promises_, kv_store, transfer_key = transfer_key_,
          async_work_runner](const absl::StatusOr<std::string>& result) mutable {
           for (tsl::PromiseOnce<>& promise : promises) {
             promise.Set(result.status());
@@ -1058,11 +1061,11 @@ class CrossHostRecvState {
   void NotifyCancellation(absl::string_view serialized_descriptor,
                           absl::Status reason,
                           std::function<void(absl::Status)> on_canceled) {
-    auto status = [&]() -> absl::Status {
+    StreamExecutorGpuCrossHostRecvDescriptor desc;
+    absl::Status status = [&]() -> absl::Status {
       if (reason.ok()) {
         return xla::InvalidArgument("Cancellation reason must be non-OK");
       }
-      StreamExecutorGpuCrossHostRecvDescriptor desc;
       if (!desc.ParseFromString(serialized_descriptor)) {
         return xla::Internal("Failed to parse serialized descriptor");
       }
@@ -1076,28 +1079,47 @@ class CrossHostRecvState {
             "expected %s",
             desc.rendezvous_key(), transfer_key_);
       }
-      if (!promises_[desc.buffer_index()].Set(reason)) {
+      absl::MutexLock lock(mu_);
+      if (cancelled_[desc.buffer_index()]) {
         return xla::Internal(
             "Received multiple cancellations for the same cross-host recv");
       }
-      ABSL_RETURN_IF_ERROR(SignalTransferDone(*kv_store_, transfer_key_,
-                                         promises_.size(), /*delta=*/1));
-      VLOG(3) << "Received cancellation request for buffer "
-              << desc.buffer_index() << " (key=" << desc.rendezvous_key()
-              << "): " << reason;
+      cancelled_[desc.buffer_index()] = true;
       return absl::OkStatus();
     }();
-    on_canceled(status);
+    if (!status.ok()) {
+      on_canceled(std::move(status));
+      return;
+    }
+
+    // Keep `this` alive in case fulfilling the promise drops the caller's
+    // notifier. Fulfill before signaling so `/done` cannot resolve it with OK
+    // first; if already set, `AsyncGet` finished and no KV write is needed.
+    std::shared_ptr<CrossHostRecvState> self = shared_from_this();
+    if (!promises_[desc.buffer_index()].Set(reason)) {
+      on_canceled(absl::OkStatus());
+      return;
+    }
+    VLOG(3) << "Received cancellation request for buffer "
+            << desc.buffer_index() << " (key: " << desc.rendezvous_key()
+            << "): " << reason;
+
+    batcher_->Signal(transfer_key_, promises_.size(),
+                     [on_canceled = std::move(on_canceled)](
+                         absl::Status s, bool /*sends_were_enqueued*/) {
+                       on_canceled(std::move(s));
+                     });
   }
 
  private:
   std::string transfer_key_;
-  std::shared_ptr<KeyValueStoreInterface> kv_store_;
+  std::shared_ptr<RemoteTransferBatcher> batcher_;
   std::vector<tsl::PromiseOnce<>> promises_;
   std::vector<Future<>> futures_;
-};
 
-}  // namespace
+  absl::Mutex mu_;
+  std::vector<bool> cancelled_ ABSL_GUARDED_BY(mu_);
+};
 
 absl::StatusOr<PjRtDeviceEventRefVector>
 StreamExecutorGpuRawClient::CrossHostReceiveBuffersInto(
@@ -1263,7 +1285,7 @@ StreamExecutorGpuRawClient::CrossHostReceiveBuffersInto(
 
             auto state = std::make_shared<CrossHostRecvState>(
                 transfer_key, raw_buffers.size(), kv_store_,
-                async_work_runner());
+                async_work_runner(), GetRemoteTransferBatcher());
 
             // Notify the receiver of the descriptors and cancellation callback.
             // The caller is responsible for sending the descriptors to the

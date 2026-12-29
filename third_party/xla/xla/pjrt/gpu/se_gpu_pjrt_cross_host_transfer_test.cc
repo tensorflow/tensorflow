@@ -26,29 +26,88 @@ limitations under the License.
 #include "absl/base/casts.h"
 #include "absl/log/check.h"
 #include "absl/status/status.h"
+#include "absl/status/status_macros.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
 #include "absl/synchronization/notification.h"
 #include "absl/time/time.h"
+#include "absl/types/span.h"
 #include "xla/future.h"
 #include "xla/literal.h"
 #include "xla/literal_util.h"
 #include "xla/pjrt/common_pjrt_client.h"
+#include "xla/pjrt/distributed/client.h"
+#include "xla/pjrt/distributed/distributed.h"
+#include "xla/pjrt/distributed/service.h"
 #include "xla/pjrt/gpu/se_gpu_pjrt_client.h"
 #include "xla/pjrt/gpu/se_gpu_pjrt_client_test_helper.h"
 #include "xla/pjrt/pjrt_client.h"
+#include "xla/pjrt/pjrt_common.h"
 #include "xla/pjrt/plugin/xla_gpu/xla_gpu_client_options.h"
 #include "xla/pjrt/se/local_device_state.h"
 #include "xla/pjrt/se/pjrt_stream_executor_client.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/tests/literal_test_util.h"
+#include "xla/tsl/platform/test.h"
 #include "xla/xla_data.pb.h"
 
 namespace xla {
 namespace {
 
+using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
+using ::testing::HasSubstr;
+using ::testing::IsEmpty;
+
+struct CrossHostRecv {
+  std::vector<std::unique_ptr<PjRtBuffer>> buffers;
+  PjRtCrossHostRecvState state;
+};
+
+absl::StatusOr<CrossHostRecv> MakeCrossHostRecv(PjRtClient& client,
+                                                absl::Span<const Shape> shapes,
+                                                PjRtDevice* device) {
+  absl::Notification done;
+  absl::StatusOr<PjRtCrossHostRecvState> recv_state;
+  ABSL_ASSIGN_OR_RETURN(std::vector<std::unique_ptr<PjRtBuffer>> buffers,
+                   client.MakeCrossHostReceiveBuffers(
+                       shapes, device,
+                       [&](absl::StatusOr<PjRtCrossHostRecvState> descriptors) {
+                         recv_state = std::move(descriptors);
+                         done.Notify();
+                       }));
+  done.WaitForNotification();
+  ABSL_RETURN_IF_ERROR(recv_state.status());
+  if (buffers.size() != shapes.size() ||
+      recv_state->descriptors.size() != shapes.size() ||
+      recv_state->cancel_notifier == nullptr) {
+    return absl::InternalError(
+        "Unexpected buffer count, descriptor count, or null cancel_notifier");
+  }
+  for (const PjRtCrossHostRecvDescriptors& desc : recv_state->descriptors) {
+    if (desc.serialized_descriptors.size() != 1) {
+      return absl::InternalError(
+          "Expected exactly one serialized descriptor per buffer");
+    }
+  }
+  return CrossHostRecv{
+      .buffers = std::move(buffers),
+      .state = *std::move(recv_state),
+  };
+}
+
+Future<> CancelBufferAsync(const PjRtCrossHostRecvState& recv_state, int index,
+                           absl::Status reason) {
+  auto [promise, future] = MakePromise();
+  auto shared_promise = std::make_shared<Promise<>>(std::move(promise));
+  recv_state.cancel_notifier(
+      recv_state.descriptors[index].serialized_descriptors[0],
+      std::move(reason),
+      [shared_promise](absl::Status s) { shared_promise->Set(std::move(s)); });
+  return std::move(future);
+}
 
 TEST(StreamExecutorGpuClientTest, CrossHostTransferSendRecv) {
   GpuClientOptions options = GetTestGpuClientOptions(2);
@@ -682,6 +741,60 @@ TEST(StreamExecutorGpuClientTest, CrossHostTransferWithoutPreallocate) {
   ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> recv_literal,
                        recv_buffers[0]->ToLiteral().Await());
   EXPECT_TRUE(LiteralTestUtil::Equal(input_literal, *recv_literal));
+}
+
+TEST(StreamExecutorGpuClientTest,
+     CrossHostTransferCancelAfterAsyncGetErrorSucceeds) {
+  const std::string address =
+      absl::StrCat("127.0.0.1:", tsl::testing::PickUnusedPortOrDie());
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<DistributedRuntimeService> service,
+      GetDistributedRuntimeService(
+          address, CoordinationServiceImpl::Options{.num_nodes = 1}));
+  DistributedRuntimeClient::Options dist_options = {
+      .node_id = 0,
+      .init_timeout = absl::Seconds(30),
+      .missed_heartbeat_callback = [](const absl::Status&) {},
+  };
+  std::shared_ptr<DistributedRuntimeClient> dist_client =
+      GetDistributedRuntimeClient(address, dist_options);
+  ASSERT_OK(dist_client->Connect());
+  GpuClientOptions options = GetTestGpuClientOptions(1);
+  options.kv_store = GetDistributedKeyValueStore(dist_client, "test/");
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetStreamExecutorGpuClient(options));
+  ASSERT_GE(client->addressable_devices().size(), 1);
+  ASSERT_OK_AND_ASSIGN(
+      CrossHostRecv recv,
+      MakeCrossHostRecv(*client, {ShapeUtil::MakeShape(F32, {4})},
+                        client->addressable_devices()[0]));
+  ASSERT_OK(dist_client->Shutdown());
+  ASSERT_THAT(recv.buffers[0]->GetReadyFuture().Await(),
+              StatusIs(absl::StatusCode::kCancelled));
+
+  EXPECT_OK(CancelBufferAsync(recv.state, 0, absl::InternalError("send failed"))
+                .Await());
+  EXPECT_THAT(dist_client->KeyValueDirGet("test"), IsOkAndHolds(IsEmpty()));
+}
+
+TEST(StreamExecutorGpuClientTest,
+     CrossHostTransferDuplicateCancellationReturnsInternalError) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetStreamExecutorGpuClient(GetTestGpuClientOptions(1)));
+  ASSERT_GE(client->addressable_devices().size(), 1);
+  ASSERT_OK_AND_ASSIGN(
+      CrossHostRecv recv,
+      MakeCrossHostRecv(*client, {ShapeUtil::MakeShape(F32, {4})},
+                        client->addressable_devices()[0]));
+  ASSERT_OK(
+      CancelBufferAsync(recv.state, 0, absl::CancelledError("first cancel"))
+          .Await());
+
+  EXPECT_THAT(
+      CancelBufferAsync(recv.state, 0, absl::CancelledError("second cancel"))
+          .Await(),
+      StatusIs(absl::StatusCode::kInternal,
+               HasSubstr("multiple cancellations")));
 }
 
 }  // namespace

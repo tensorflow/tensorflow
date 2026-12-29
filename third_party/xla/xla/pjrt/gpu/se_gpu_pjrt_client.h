@@ -180,7 +180,10 @@ class StreamExecutorGpuRawClient : public PjRtStreamExecutorRawClient {
   }
 
  private:
-  class RemoteSendBatcher;
+  class RemoteTransferBatcher;
+  class CrossHostRecvState;
+
+  std::shared_ptr<RemoteTransferBatcher> GetRemoteTransferBatcher();
 
   void ScheduleTransfersOnLocalDevice(
       LocalDeviceState* local_device_state, GlobalDeviceId device_id,
@@ -223,8 +226,9 @@ class StreamExecutorGpuRawClient : public PjRtStreamExecutorRawClient {
   // Caches exported Linux dma-buf fds per suballocator chunk.
   std::shared_ptr<GpuDmaBufCache> dma_buf_cache_;
 
-  // Coalesces sender-side KV store completion signals per transfer batch.
-  std::shared_ptr<RemoteSendBatcher> remote_send_batcher_ ABSL_GUARDED_BY(mu_);
+  // Coalesces KV store completion signals per transfer batch.
+  std::shared_ptr<RemoteTransferBatcher> remote_transfer_batcher_
+      ABSL_GUARDED_BY(mu_);
 };
 
 absl::StatusOr<std::unique_ptr<PjRtClient>> GetStreamExecutorGpuClient(
