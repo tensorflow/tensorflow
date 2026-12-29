@@ -3626,10 +3626,10 @@ def TFL_SquaredDifferenceOp : TFL_Op<"squared_difference", [
   }];
 
   let arguments = (
-    ins TFL_TensorOf<[F32, I32, QI8]>:$lhs,
-    TFL_TensorOf<[F32, I32, QI8]>:$rhs);
+    ins TFL_TensorOf<[F32, I32, QI8, QI16]>:$lhs,
+    TFL_TensorOf<[F32, I32, QI8, QI16]>:$rhs);
 
-  let results = (outs TFL_TensorOf<[F32, I32, QI8]>:$output);
+  let results = (outs TFL_TensorOf<[F32, I32, QI8, QI16]>:$output);
 
   let builders = [TFL_BroadcastableBinaryBuilder];
 

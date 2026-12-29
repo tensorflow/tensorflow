@@ -2005,6 +2005,15 @@ TEST(OpVersionTest, VersioningSquaredDifferenceTest) {
       .outputs = CreateOpSignatureTensorSpecs(kTfLiteInt8),
   };
   EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 2);
+
+  // int16 input is version 3.
+  fake_op_sig = {
+      .op = BuiltinOperator_SQUARED_DIFFERENCE,
+      .inputs = CreateOpSignatureTensorSpecs(
+          std::vector<TfLiteType>{kTfLiteInt16, kTfLiteInt16}),
+      .outputs = CreateOpSignatureTensorSpecs(kTfLiteInt16),
+  };
+  EXPECT_EQ(GetBuiltinOperatorVersion(fake_op_sig), 3);
 }
 TEST(OpVersionTest, VersioningRsqrtTest) {
   OpSignature fake_op_sig = {};

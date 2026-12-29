@@ -16,9 +16,13 @@ limitations under the License.
 #include <stdint.h>
 
 #include <algorithm>
+#include <cmath>
+#include <limits>
+#include <type_traits>
 
 #include "ruy/profiler/instrumentation.h"  // from @ruy
 #include "tensorflow/lite/core/c/common.h"
+#include "tensorflow/lite/kernels/internal/common.h"
 #include "tensorflow/lite/kernels/internal/optimized/optimized_ops.h"
 #include "tensorflow/lite/kernels/internal/quantization_util.h"
 #include "tensorflow/lite/kernels/internal/reference/binary_function.h"
@@ -78,24 +82,48 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
   output->type = input2->type;
 
   // Ensure the quantization parameters are equivalent.
-  if (input1->type == kTfLiteInt8) {
+  if (input1->type == kTfLiteInt8 || input1->type == kTfLiteInt16) {
     const auto& input1_quantization_params = input1->params;
     const auto& input2_quantization_params = input2->params;
     const auto& output_quantization_params = output->params;
-    const int32_t integer_type_min = std::numeric_limits<int8_t>::min();
-    const int32_t integer_type_max = std::numeric_limits<int8_t>::max();
     TF_LITE_ENSURE(context,
-                   input1_quantization_params.zero_point >= integer_type_min);
+                   input1_quantization_params.scale > 0.0f &&
+                       std::isfinite(input1_quantization_params.scale));
     TF_LITE_ENSURE(context,
-                   input1_quantization_params.zero_point <= integer_type_max);
+                   input2_quantization_params.scale > 0.0f &&
+                       std::isfinite(input2_quantization_params.scale));
     TF_LITE_ENSURE(context,
-                   input2_quantization_params.zero_point >= integer_type_min);
-    TF_LITE_ENSURE(context,
-                   input2_quantization_params.zero_point <= integer_type_max);
-    TF_LITE_ENSURE(context,
-                   output_quantization_params.zero_point >= integer_type_min);
-    TF_LITE_ENSURE(context,
-                   output_quantization_params.zero_point <= integer_type_max);
+                   output_quantization_params.scale > 0.0f &&
+                       std::isfinite(output_quantization_params.scale));
+    if (input1->type == kTfLiteInt8) {
+      const int32_t integer_type_min = std::numeric_limits<int8_t>::min();
+      const int32_t integer_type_max = std::numeric_limits<int8_t>::max();
+      TF_LITE_ENSURE(context,
+                     input1_quantization_params.zero_point >= integer_type_min);
+      TF_LITE_ENSURE(context,
+                     input1_quantization_params.zero_point <= integer_type_max);
+      TF_LITE_ENSURE(context,
+                     input2_quantization_params.zero_point >= integer_type_min);
+      TF_LITE_ENSURE(context,
+                     input2_quantization_params.zero_point <= integer_type_max);
+      TF_LITE_ENSURE(context,
+                     output_quantization_params.zero_point >= integer_type_min);
+      TF_LITE_ENSURE(context,
+                     output_quantization_params.zero_point <= integer_type_max);
+      // shift to make integer for scales.
+      data->arithmetic_params.left_shift = 7;
+      data->arithmetic_params.quantized_activation_min = integer_type_min;
+      data->arithmetic_params.quantized_activation_max = integer_type_max;
+    } else {
+      TF_LITE_ENSURE_EQ(context, input1_quantization_params.zero_point, 0);
+      TF_LITE_ENSURE_EQ(context, input2_quantization_params.zero_point, 0);
+      TF_LITE_ENSURE_EQ(context, output_quantization_params.zero_point, 0);
+      data->arithmetic_params.left_shift = 4;
+      data->arithmetic_params.quantized_activation_min =
+          std::numeric_limits<int16_t>::min();
+      data->arithmetic_params.quantized_activation_max =
+          std::numeric_limits<int16_t>::max();
+    }
     data->arithmetic_params.input1_offset =
         -input1_quantization_params.zero_point;
     data->arithmetic_params.input2_offset =
@@ -103,34 +131,29 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
     data->arithmetic_params.output_offset =
         output_quantization_params.zero_point;
 
-    // shift to make integer for scales.
-    data->arithmetic_params.left_shift = 7;
     const double twice_max_input_scale =
         2 * static_cast<double>(std::max(input1_quantization_params.scale,
                                          input2_quantization_params.scale));
     const double real_input1_multiplier =
         static_cast<double>(input1_quantization_params.scale) /
         twice_max_input_scale;
-    double real_input2_multiplier =
+    const double real_input2_multiplier =
         static_cast<double>(input2_quantization_params.scale) /
         twice_max_input_scale;
     const double real_output_multiplier =
         (twice_max_input_scale * twice_max_input_scale) /
         ((1 << data->arithmetic_params.left_shift * 2) *
          static_cast<double>(output_quantization_params.scale));
+    TF_LITE_ENSURE(context, std::isfinite(real_output_multiplier));
     tflite::QuantizeMultiplierSmallerThanOneExp(
         real_input1_multiplier, &data->arithmetic_params.input1_multiplier,
         &data->arithmetic_params.input1_shift);
     tflite::QuantizeMultiplierSmallerThanOneExp(
         real_input2_multiplier, &data->arithmetic_params.input2_multiplier,
         &data->arithmetic_params.input2_shift);
-    tflite::QuantizeMultiplierSmallerThanOneExp(
-        real_output_multiplier, &data->arithmetic_params.output_multiplier,
-        &data->arithmetic_params.output_shift);
-    data->arithmetic_params.quantized_activation_min =
-        std::numeric_limits<int8_t>::min();
-    data->arithmetic_params.quantized_activation_max =
-        std::numeric_limits<int8_t>::max();
+    tflite::QuantizeMultiplier(real_output_multiplier,
+                               &data->arithmetic_params.output_multiplier,
+                               &data->arithmetic_params.output_shift);
   }
 
   data->requires_broadcast = !HaveSameShapes(input1, input2);
@@ -146,8 +169,32 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
   return context->ResizeTensor(context, output, output_size);
 }
 
-inline int8_t SquaredDifference(int8_t x, int8_t y,
-                                const ArithmeticParams& params) {
+// Because MultiplyByQuantizedMultiplier(int64_t) requires -31 <= shift < 8,
+// |x| < 2^47, and an int32_t result, pre-shift positive shifts and saturate
+// non-negative `x` at `max_val` (<= 32767) before scaling.
+inline int32_t SaturatingScaleOutput(int64_t x, int32_t multiplier, int shift,
+                                     int32_t max_val) {
+  if (x == 0 || multiplier == 0) return 0;
+  // With x >= 1 and multiplier / 2^31 >= 0.5, shift >= 16 is >= 32768 >
+  // max_val.
+  if (shift >= 16) return max_val;
+  if (shift >= 0) {
+    // Avoid shift >= 8 in int64 overload; pre-shift into int32 if not
+    // saturated.
+    if ((x << shift) >= (static_cast<int64_t>(max_val) << 1)) return max_val;
+    return MultiplyByQuantizedMultiplier(static_cast<int32_t>(x << shift),
+                                         multiplier, 0);
+  }
+  // Here -31 <= shift < 0 (guaranteed by QuantizeMultiplier). Since
+  // multiplier / 2^31 >= 0.5, scaled value >= x >> (-shift + 1).
+  if ((x >> (-shift + 1)) >= max_val) return max_val;
+  return MultiplyByQuantizedMultiplier(x, multiplier, shift);
+}
+
+template <typename T>
+inline T SquaredDifferenceQuantized(T x, T y, const ArithmeticParams& params) {
+  static_assert(std::is_same_v<T, int8_t> || std::is_same_v<T, int16_t>,
+                "SquaredDifferenceQuantized only supports int8_t and int16_t.");
   const int32_t input1_val = params.input1_offset + x;
   const int32_t input2_val = params.input2_offset + y;
   const int32_t shifted_input1_val = input1_val * (1 << params.left_shift);
@@ -159,17 +206,15 @@ inline int8_t SquaredDifference(int8_t x, int8_t y,
       MultiplyByQuantizedMultiplierSmallerThanOneExp(
           shifted_input2_val, params.input2_multiplier, params.input2_shift);
   const int32_t raw_diff = scaled_input1_val - scaled_input2_val;
-
-  // Max of this is 255^2 * (1 << 14), so won't overflow 32 bits.
-  const int32_t squared_raw_diff = raw_diff * raw_diff;
+  const int64_t squared_raw_diff = static_cast<int64_t>(raw_diff) * raw_diff;
+  const int32_t max_delta =
+      params.quantized_activation_max - params.output_offset;
   const int32_t raw_output =
-      MultiplyByQuantizedMultiplierSmallerThanOneExp(
-          squared_raw_diff, params.output_multiplier, params.output_shift) +
+      SaturatingScaleOutput(squared_raw_diff, params.output_multiplier,
+                            params.output_shift, max_delta) +
       params.output_offset;
-  const int32_t clamped_output =
-      std::min(params.quantized_activation_max,
-               std::max(params.quantized_activation_min, raw_output));
-  return static_cast<int8_t>(clamped_output);
+  return static_cast<T>(std::clamp(raw_output, params.quantized_activation_min,
+                                   params.quantized_activation_max));
 }
 
 template <typename T>
@@ -185,13 +230,14 @@ void EvalQuantizedSquaredDifference(TfLiteContext* context, TfLiteNode* node,
         GetTensorData<T>(input1), GetTensorShape(input2),
         GetTensorData<T>(input2), GetTensorShape(output),
         GetTensorData<T>(output), reference_integer_ops::CheckArithmeticParams,
-        SquaredDifference);
+        SquaredDifferenceQuantized<T>);
   } else {
     const int flat_size = GetTensorShape(input1).FlatSize();
     reference_integer_ops::ElementWise(
-        flat_size, op_data->arithmetic_params, GetTensorData<int8_t>(input1),
-        GetTensorData<int8_t>(input2), GetTensorData<int8_t>(output),
-        reference_integer_ops::CheckArithmeticParams, SquaredDifference);
+        flat_size, op_data->arithmetic_params, GetTensorData<T>(input1),
+        GetTensorData<T>(input2), GetTensorData<T>(output),
+        reference_integer_ops::CheckArithmeticParams,
+        SquaredDifferenceQuantized<T>);
   }
 }
 
@@ -232,10 +278,14 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
   } else if (output->type == kTfLiteInt8) {
     EvalQuantizedSquaredDifference<int8_t>(context, node, data, input1, input2,
                                            output);
+  } else if (output->type == kTfLiteInt16) {
+    EvalQuantizedSquaredDifference<int16_t>(context, node, data, input1, input2,
+                                            output);
   } else {
     TF_LITE_KERNEL_LOG(
         context,
-        "SquaredDifference only supports FLOAT32 and INT32 now, got %d.",
+        "SquaredDifference only supports FLOAT32, INT32, INT8 and INT16 now, "
+        "got %d.",
         output->type);
     return kTfLiteError;
   }
