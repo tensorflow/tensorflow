@@ -1,0 +1,36 @@
+// RUN: fusion_to_triton --xla_experimental_tiling_options=low_padding %s \
+// RUN:   | FileCheck %s
+// RUN: triton_test_correctness --xla_experimental_tiling_options=low_padding %s
+
+fusion {
+  p0 = f32[4,8]{1,0} parameter(0)
+  c0 = f32[] constant(-3.0)
+  r = f32[32]{0} reshape(p0)
+  ROOT pad = f32[40]{0} pad(r, c0), padding=8_0
+}
+
+ENTRY main {
+  p0 = f32[4,8] parameter(0)
+  ROOT res = f32[40] fusion(p0), kind=kCustom, calls=fusion,
+    backend_config={
+      "fusion_backend_config":{
+        "kind":"__triton",
+        "block_level_fusion_config":{
+          "output_tiles":[{"sizes":["16"]}],
+          "num_warps":"1",
+          "num_ctas":"1",
+          "num_stages":"1"}}}
+}
+
+// CHECK: #[[$ROW:.*]] = #xla.indexing_map<"(pid) -> (pid * 2 - 1),
+// CHECK-SAME: domain: pid in [0, 2]">
+// CHECK: #[[$PAD:.*]] = #xla.indexing_map<"(pid) -> (pid * 16 - 8),
+// CHECK-SAME: domain: pid in [0, 2]">
+// CHECK: xtile.entry_func @{{.*}}(%[[IN:.*]]: memref<4x8xf32>,
+// CHECK-SAME: %[[OUT:.*]]: memref<40xf32>, %[[PID:[^:]*]]: index
+// CHECK-DAG: %[[C0:.*]] = arith.constant 0 : index
+// CHECK: %[[R:.*]] = xla.apply_indexing #[[$ROW]](%[[PID]])
+// CHECK: xtile.extract %[[IN]][%[[R]], %[[C0]]] [2, 8] [1, 1]
+// CHECK-SAME: : memref<4x8xf32> -> tensor<2x8xf32>
+// CHECK: xla.apply_indexing #[[$PAD]](%[[PID]])
+// CHECK: xtile.insert %{{.*}} into %[[OUT]]

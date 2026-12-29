@@ -1,0 +1,43 @@
+// RUN: fusion_to_triton --xla_experimental_tiling_options=reduce_window %s \
+// RUN:   | FileCheck %s
+// RUN: triton_test_correctness --xla_experimental_tiling_options=reduce_window %s
+
+add_s32 {
+  x = s32[] parameter(0)
+  y = s32[] parameter(1)
+  ROOT r = s32[] add(x, y)
+}
+
+fusion {
+  p0 = s32[2,13]{1,0} parameter(0)
+  c0 = s32[] constant(0)
+  pad = s32[2,16]{1,0} pad(p0, c0), padding=0_0x0_3
+  bc = s32[2,4,4]{2,1,0} bitcast(pad)
+  ROOT rw = s32[2,4,4]{2,1,0} reduce-window(bc, c0),
+    window={size=1x1x4 pad=0_0x0_0x3_0}, to_apply=add_s32
+}
+
+ENTRY main {
+  p0 = s32[2,13] parameter(0)
+  ROOT res = s32[2,4,4] fusion(p0), kind=kCustom, calls=fusion,
+    backend_config={
+      "fusion_backend_config":{
+        "kind":"__triton",
+        "block_level_fusion_config":{
+          "output_tiles":[{"sizes":["1","1","4"]}],
+          "num_warps":"1",
+          "num_ctas":"1",
+          "num_stages":"1"}}}
+}
+
+// CHECK: #[[$ROW:.*]] = #xla.indexing_map<"(pid) -> (pid / 4),
+// CHECK-SAME: domain: pid in [0, 7]">
+// CHECK: #[[$COL:.*]] = #xla.indexing_map<"(pid) -> ((pid mod 4) * 4 - 3),
+// CHECK-SAME: domain: pid in [0, 7]">
+// CHECK: xtile.entry_func @{{.*}}(%[[IN:.*]]: memref<2x13xi32>,
+// CHECK-SAME: %[[OUT:.*]]: memref<2x4x4xi32>, %[[PID:[^:]*]]: index
+// CHECK: %[[R:.*]] = xla.apply_indexing #[[$ROW]](%[[PID]])
+// CHECK: %[[C:.*]] = xla.apply_indexing #[[$COL]](%[[PID]])
+// CHECK: xtile.gather %[[IN]][%[[R]], %[[C]] : index, index]
+// CHECK: "tt.reduce"(
+// CHECK: xtile.insert %{{.*}} into %[[OUT]]

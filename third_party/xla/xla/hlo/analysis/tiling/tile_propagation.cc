@@ -1733,6 +1733,9 @@ absl::Status PropagateTileThroughMinimalReshape(
       }
 
       int64_t target_id = target_info.ids[0];
+      // Negative offsets are allowed: LinearizeShape is linear, so valid
+      // coordinates map identically while downstream ops mask out-of-bounds
+      // lanes.
       target_dim_tiles[target_id].offset =
           LinearizeShape(source_info.dims, offsets, ctx);
       // The linear stride of the collapsed dimension is the step of the
@@ -1758,35 +1761,16 @@ absl::Status PropagateTileThroughMinimalReshape(
         return absl::OkStatus();
       }
 
-      for (int i = 1; i < static_cast<int>(source_info.tiles.size()); ++i) {
-        Interval offset_range =
-            ComputeExpressionRange(tiling_space, source_info.tiles[i].offset,
-                                   source_tile.constraints());
-        if (offset_range.IsFeasible() && offset_range.lower < 0) {
-          return absl::UnimplementedError(absl::StrCat(
-              "Negative inner source tile offset is not supported in collapse "
-              "reshape: ",
-              source_info.tiles[i].offset.ToString()));
-        }
-      }
-
       target_dim_tiles[target_id].Simplify(tiling_space);
       return VerifyReshapeContiguity(
           source_info.dims, source_info.tiles, target_info.dims,
           absl::MakeSpan(&target_dim_tiles[target_id], 1));
     }
     case MinimalReshapeCategory::kExpandShape: {
+      // Negative offsets are allowed: DelinearizeIndex uses floor division and
+      // Euclidean modulo, and VerifyReshapeContiguity rejects non-contiguous
+      // tiles.
       const DimTile& source_dt = source_info.tiles[0];
-      if (!tiling_space.IsSymbolic()) {
-        Interval offset_range = ComputeExpressionRange(
-            tiling_space, source_dt.offset, source_tile.constraints());
-        if (offset_range.IsFeasible() && offset_range.lower < 0) {
-          return absl::UnimplementedError(absl::StrCat(
-              "Negative source tile offset is not supported in expand "
-              "reshape: ",
-              source_dt.offset.ToString()));
-        }
-      }
       llvm::SmallVector<SymbolicExpr> offsets =
           DelinearizeIndex(target_info.dims, source_dt.offset, ctx);
       llvm::SmallVector<SymbolicExpr> upper_bounds_inclusive = DelinearizeIndex(

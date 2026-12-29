@@ -96,6 +96,58 @@ class TilePropagationTest : public HloHardwareIndependentTestBase {
     return space;
   }
 
+  struct PadOfExpandReshapeResult {
+    std::unique_ptr<TilingSpace> tiling_space;
+    Tiles tiles;
+  };
+
+  absl::StatusOr<PadOfExpandReshapeResult> PropagatePadOfExpandReshape(
+      int64_t outer_dim, int64_t inner_dim, int64_t pad_low,
+      int64_t tile_size) {
+    int64_t flat_size = outer_dim * inner_dim;
+    int64_t padded_size = flat_size + pad_low;
+    HloInstruction* fusion = ParseAndGetRoot(absl::Substitute(
+        R"(
+          HloModule m
+          f {
+            p0 = f32[$0,$1] parameter(0)
+            c0 = f32[] constant(0)
+            r = f32[$2] reshape(p0)
+            ROOT pad = f32[$3] pad(r, c0), padding=$4_0
+          }
+          ENTRY e {
+            p0 = f32[$0,$1] parameter(0)
+            ROOT fusion = f32[$3] fusion(p0), kind=kCustom, calls=f
+          }
+        )",
+        outer_dim, inner_dim, flat_size, padded_size, pad_low));
+    const HloComputation* fused = fusion->fused_instructions_computation();
+    const HloInstruction* pad = fused->root_instruction();
+    const HloInstruction* reshape = pad->operand(0);
+    absl::StatusOr<std::unique_ptr<TilingSpace>> tiling_space =
+        TilingSpace::Create(*HloFusionAdaptor::ForInstruction(fusion),
+                            &mlir_context_);
+    if (!tiling_space.ok()) {
+      return tiling_space.status();
+    }
+    if (absl::Status s = (*tiling_space)->AssignTileSizes({tile_size});
+        !s.ok()) {
+      return s;
+    }
+    absl::StatusOr<Tiles> pad_operands = PropagateTileToInput(
+        **tiling_space, *pad, (*tiling_space)->tiled_roots()[0], 0);
+    if (!pad_operands.ok()) {
+      return pad_operands.status();
+    }
+    absl::StatusOr<Tiles> reshape_operands =
+        PropagateTileToInput(**tiling_space, *reshape, (*pad_operands)[0], 0);
+    if (!reshape_operands.ok()) {
+      return reshape_operands.status();
+    }
+    return PadOfExpandReshapeResult{std::move(*tiling_space),
+                                    std::move(*reshape_operands)};
+  }
+
   mlir::MLIRContext mlir_context_;
   std::unique_ptr<VerifiedHloModule> module_;
 };
@@ -5046,7 +5098,8 @@ TEST_F(TilePropagationTest,
   )"));
 }
 
-TEST_F(TilePropagationTest, ReverseOfReshapeRejectsNegativeOffset) {
+TEST_F(TilePropagationTest,
+       ReverseOfReshapeRejectsNonContiguousNegativeOffset) {
   HloInstruction* fusion = ParseAndGetRoot(R"(
     HloModule m
     f {
@@ -5071,11 +5124,10 @@ TEST_F(TilePropagationTest, ReverseOfReshapeRejectsNegativeOffset) {
                                             tiling_space->tiled_roots()[0], 0));
   EXPECT_THAT(PropagateTileToInput(*tiling_space, *reshape, rev_operands[0], 0),
               StatusIs(absl::StatusCode::kUnimplemented,
-                       HasSubstr("Negative source tile")));
+                       HasSubstr("Reshape is non-contiguous")));
 }
 
-TEST_F(TilePropagationTest,
-       ReverseOfCollapseReshapeRejectsNegativeInnerOffset) {
+TEST_F(TilePropagationTest, ReverseOfCollapseReshapeAllowsNegativeInnerOffset) {
   HloInstruction* fusion = ParseAndGetRoot(R"(
     HloModule m
     f {
@@ -5099,8 +5151,84 @@ TEST_F(TilePropagationTest,
                        PropagateTileToInput(*tiling_space, *rev,
                                             tiling_space->tiled_roots()[0], 0));
   EXPECT_THAT(PropagateTileToInput(*tiling_space, *reshape, rev_operands[0], 0),
+              IsOkAndHolds(MatchToString(R"(
+    0) (tid_0, tid_1)
+      -> offsets [tid_0 * 5 - 3]
+         sizes [8]
+         strides [1]
+         upper bounds [tid_0 * 5 + 5]
+  )")));
+}
+
+TEST_F(TilePropagationTest,
+       PadOfCollapseReshapeAllowsNegativeInnerOffsetMultiRow) {
+  HloInstruction* fusion = ParseAndGetRoot(R"(
+    HloModule m
+    f {
+      p0 = f32[8] parameter(0)
+      c0 = f32[] constant(0)
+      r = f32[2,4] reshape(p0)
+      ROOT pad = f32[2,7] pad(r, c0), padding=0_0x3_0
+    }
+    ENTRY e {
+      p0 = f32[8] parameter(0)
+      ROOT fusion = f32[2,7] fusion(p0), kind=kCustom, calls=f
+    }
+  )");
+  const HloComputation* fused = fusion->fused_instructions_computation();
+  const HloInstruction* pad = fused->root_instruction();
+  const HloInstruction* reshape = pad->operand(0);
+  std::unique_ptr<HloFusionAdaptor> fusion_adaptor =
+      HloFusionAdaptor::ForInstruction(fusion);
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
+                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK(tiling_space->AssignTileSizes({2, 4}));
+  ASSERT_OK_AND_ASSIGN(Tiles pad_operands,
+                       PropagateTileToInput(*tiling_space, *pad,
+                                            tiling_space->tiled_roots()[0], 0));
+  EXPECT_THAT(PropagateTileToInput(*tiling_space, *reshape, pad_operands[0], 0),
+              IsOkAndHolds(MatchToString(R"(
+    0) (tid_0, tid_1)
+      -> offsets [tid_1 * 4 - 3]
+         sizes [8]
+         strides [1]
+         upper bounds [min(tid_1 * 4, 3) + 5]
+  )")));
+}
+
+TEST_F(TilePropagationTest, PadOfExpandReshapeAllowsNegativeOffsetUnitTile) {
+  ASSERT_OK_AND_ASSIGN(
+      PadOfExpandReshapeResult result,
+      PropagatePadOfExpandReshape(/*outer_dim=*/3, /*inner_dim=*/5,
+                                  /*pad_low=*/1, /*tile_size=*/1));
+  EXPECT_THAT(result.tiles, MatchToString(R"(
+    0) (tid_0)
+      -> offsets [(tid_0 + 4) / 5 - 1, (tid_0 + 4) mod 5]
+         sizes [1, 1]
+         strides [1, 1]
+         upper bounds [(tid_0 + 4) / 5, (tid_0 + 4) mod 5 + 1]
+  )"));
+}
+
+TEST_F(TilePropagationTest, PadOfExpandReshapeAllowsNegativeOffsetMultiRow) {
+  ASSERT_OK_AND_ASSIGN(
+      PadOfExpandReshapeResult result,
+      PropagatePadOfExpandReshape(/*outer_dim=*/4, /*inner_dim=*/8,
+                                  /*pad_low=*/8, /*tile_size=*/16));
+  EXPECT_THAT(result.tiles, MatchToString(R"(
+    0) (tid_0)
+      -> offsets [tid_0 * 2 - 1, 0]
+         sizes [2, 8]
+         strides [1, 1]
+         upper bounds [tid_0 * 2 + 1, 8]
+  )"));
+}
+
+TEST_F(TilePropagationTest, PadOfExpandReshapeRejectsUnalignedNegativeOffset) {
+  EXPECT_THAT(PropagatePadOfExpandReshape(/*outer_dim=*/4, /*inner_dim=*/8,
+                                          /*pad_low=*/1, /*tile_size=*/4),
               StatusIs(absl::StatusCode::kUnimplemented,
-                       HasSubstr("Negative inner source tile offset")));
+                       HasSubstr("Reshape is non-contiguous")));
 }
 
 TEST_F(TilePropagationTest, DynamicSliceOfReverseOfReshapeUsesRtVarBounds) {
