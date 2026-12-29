@@ -2797,6 +2797,228 @@ class PoolingTest(test.TestCase, parameterized.TestCase):
             data_format="NHWC")
         self.evaluate(t)
 
+  def _ReferenceMaxPool2D(self, x, ksize, strides, padding, tf_dtype):
+    """Reference CPU MaxPool2D dropping NaNs in favor of lowest/non-NaN."""
+    batch, in_h, in_w, depth = x.shape
+    kh, kw, sh, sw = ksize[1], ksize[2], strides[1], strides[2]
+
+    def _Dim(n, k, s, pad):
+      if pad == "VALID":
+        return (n - k + s) // s, 0
+      if pad == "SAME":
+        out = (n + s - 1) // s
+        return out, max(0, (out - 1) * s + k - n) // 2
+      return (n + pad[0] + pad[1] - k + s) // s, pad[0]
+
+    pad_h, pad_w = (
+        (padding, padding) if isinstance(padding, str) else padding[1:3]
+    )
+    out_h, pad_top = _Dim(in_h, kh, sh, pad_h)
+    out_w, pad_left = _Dim(in_w, kw, sw, pad_w)
+    np_dtype = tf_dtype.as_numpy_dtype
+    lowest = np_dtype(
+        np.iinfo(np_dtype).min
+        if tf_dtype.is_integer
+        else np.finfo(np_dtype).min
+    )
+    out = np.full((batch, out_h, out_w, depth), lowest, dtype=np_dtype)
+    for ph in range(out_h):
+      hs, he = max(ph * sh - pad_top, 0), min(ph * sh - pad_top + kh, in_h)
+      if hs >= he:
+        continue
+      for pw in range(out_w):
+        ws, we = max(pw * sw - pad_left, 0), min(pw * sw - pad_left + kw, in_w)
+        if ws >= we:
+          continue
+        win = x[:, hs:he, ws:we, :]
+        if tf_dtype.is_floating:
+          win = np.where(np.isnan(win), lowest, win)
+        out[:, ph, pw, :] = np.maximum(lowest, win.max(axis=(1, 2)))
+    return out
+
+  def _RunCpuMaxPool(self, x_np, ksize, strides, padding, tf_dtype, v2=False):
+    op = gen_nn_ops.max_pool_v2 if v2 else nn_ops.max_pool
+    with ops.device("/CPU:0"):
+      return self.evaluate(
+          op(
+              constant_op.constant(x_np, dtype=tf_dtype),
+              ksize=ksize, strides=strides, padding=padding, data_format="NHWC",
+          )
+      )
+
+  @test_util.run_in_graph_and_eager_modes
+  @test_util.xla_allow_fallback("XLA doesn't support explicit padding")
+  def testMaxPoolCpuDepth1(self):
+    rng = np.random.RandomState(0)
+    cases = [
+        ((1, 7, 15, 1), (3, 3), (1, 1), "SAME"),
+        ((1, 7, 19, 1), (3, 3), (1, 1), "SAME"),
+        ((2, 9, 20, 1), (3, 3), (2, 2), "VALID"),
+        ((1, 11, 20, 1), (5, 5), (1, 1), "SAME"),
+        ((2, 3, 2, 1), (5, 5), (1, 1), [[0, 0], [2, 3], [3, 2], [0, 0]]),
+    ]
+    for shape, (kh, kw), (sh, sw), pad in cases:
+      x = rng.uniform(-10.0, 10.0, size=shape).astype(np.float32)
+      ks, st = [1, kh, kw, 1], [1, sh, sw, 1]
+      expected = self._ReferenceMaxPool2D(x, ks, st, pad, dtypes.float32)
+      self.assertAllEqual(
+          self._RunCpuMaxPool(x, ks, st, pad, dtypes.float32), expected
+      )
+      if isinstance(pad, str):
+        self.assertAllEqual(
+            self._RunCpuMaxPool(x, ks, st, pad, dtypes.float32, v2=True),
+            expected,
+        )
+
+    ks, st = [1, 3, 3, 1], [1, 1, 1, 1]
+    for dt in [dtypes.float64, dtypes.float16, dtypes.bfloat16, dtypes.int8]:
+      np_dt = dt.as_numpy_dtype
+      x = (
+          rng.randint(-50, 50, size=(2, 7, 20, 1)).astype(np_dt)
+          if dt.is_integer
+          else rng.uniform(-10.0, 10.0, size=(2, 7, 20, 1)).astype(np_dt)
+      )
+      expected = self._ReferenceMaxPool2D(x, ks, st, "SAME", dt)
+      self.assertAllEqual(self._RunCpuMaxPool(x, ks, st, "SAME", dt), expected)
+
+    x_u8 = rng.randint(0, 256, size=(2, 7, 20, 1)).astype(np.uint8)
+    expected_u8 = self._ReferenceMaxPool2D(
+        x_u8, ks, st, "SAME", dtypes.uint8
+    )
+    with ops.device("/CPU:0"):
+      q_in = constant_op.constant(
+          x_u8.view(dtypes.quint8.as_numpy_dtype), dtype=dtypes.quint8
+      )
+      q_out, _, _ = gen_nn_ops.quantized_max_pool(
+          input=q_in, min_input=0.0, max_input=255.0,
+          ksize=ks, strides=st, padding="SAME",
+      )
+      self.assertAllEqual(self.evaluate(q_out).view(np.uint8), expected_u8)
+
+    for in_shape, pad, out_shape in [
+        ((1, 0, 5, 1), [[0, 0], [2, 2], [1, 1], [0, 0]], (1, 2, 5, 1)),
+        ((1, 5, 0, 1), [[0, 0], [1, 1], [2, 2], [0, 0]], (1, 5, 2, 1)),
+    ]:
+      actual = self._RunCpuMaxPool(
+          np.empty(in_shape, dtype=np.float32), ks, st, pad, dtypes.float32
+      )
+      self.assertAllEqual(
+          actual, np.full(out_shape, np.finfo(np.float32).min, np.float32)
+      )
+
+  @test_util.run_in_graph_and_eager_modes
+  @test_util.disable_xla("XLA max-pool NaN handling differs from CPU")
+  def testMaxPoolCpuDepth1SpecialValues(self):
+    if test_util.IsMklEnabled():
+      self.skipTest("oneDNN max-pool handles NaN/-inf differently from Eigen")
+    rng = np.random.RandomState(0)
+    for dt in [dtypes.float32, dtypes.float64, dtypes.float16, dtypes.bfloat16]:
+      np_dt = dt.as_numpy_dtype
+      pal = np.array(
+          [np.nan, -np.inf, np.finfo(np_dt).min, -0.0, 0.0, 2.5], dtype=np_dt
+      )
+      x = rng.choice(pal, size=(1, 6, 20, 1))
+      x[:, 0:3, 0:3, :] = np.nan
+      x[:, 3:6, 3:6, :] = -np.inf
+      for ks, st, pad in [
+          ([1, 3, 3, 1], [1, 1, 1, 1], "SAME"),
+          ([1, 2, 2, 1], [1, 2, 2, 1], "VALID"),
+      ]:
+        expected = self._ReferenceMaxPool2D(x, ks, st, pad, dt)
+        actual = self._RunCpuMaxPool(x, ks, st, pad, dt)
+        self.assertAllEqual(actual, expected)
+
+  @test_util.run_in_graph_and_eager_modes
+  @test_util.xla_allow_fallback("XLA doesn't support explicit padding")
+  def testMaxPoolCpuDepthN(self):
+    rng = np.random.RandomState(0)
+    for d in (2, 3, 4, 5, 15, 16, 17, 32):
+      x = rng.uniform(-10.0, 10.0, size=(2, 7, 9, d)).astype(np.float32)
+      for (kh, kw), (sh, sw), pad in [
+          ((3, 3), (1, 1), "SAME"),
+          ((3, 3), (2, 2), "VALID"),
+      ]:
+        ks, st = [1, kh, kw, 1], [1, sh, sw, 1]
+        expected = self._ReferenceMaxPool2D(x, ks, st, pad, dtypes.float32)
+        self.assertAllEqual(
+            self._RunCpuMaxPool(x, ks, st, pad, dtypes.float32), expected
+        )
+        self.assertAllEqual(
+            self._RunCpuMaxPool(x, ks, st, pad, dtypes.float32, v2=True),
+            expected,
+        )
+
+    for shape, ks, st, pad in [
+        ((1, 7, 7, 17), [1, 2, 2, 1], [1, 3, 3, 1], "VALID"),
+        (
+            (2, 3, 2, 21),
+            [1, 5, 5, 1],
+            [1, 1, 1, 1],
+            [[0, 0], [2, 3], [3, 2], [0, 0]],
+        ),
+    ]:
+      x = rng.uniform(-10.0, 10.0, size=shape).astype(np.float32)
+      expected = self._ReferenceMaxPool2D(x, ks, st, pad, dtypes.float32)
+      self.assertAllEqual(
+          self._RunCpuMaxPool(x, ks, st, pad, dtypes.float32), expected
+      )
+    actual_empty = self._RunCpuMaxPool(
+        np.empty((1, 0, 4, 17), dtype=np.float32),
+        [1, 3, 3, 1],
+        [1, 1, 1, 1],
+        [[0, 0], [2, 2], [1, 1], [0, 0]],
+        dtypes.float32,
+    )
+    self.assertAllEqual(
+        actual_empty,
+        np.full((1, 2, 4, 17), np.finfo(np.float32).min, np.float32),
+    )
+
+    ks, st = [1, 3, 3, 1], [1, 1, 1, 1]
+    for dt in (dtypes.bfloat16, dtypes.float16, dtypes.int8):
+      np_dt = dt.as_numpy_dtype
+      x = (
+          rng.randint(-50, 50, size=(2, 6, 7, 21)).astype(np_dt)
+          if dt.is_integer
+          else rng.uniform(-10.0, 10.0, size=(2, 6, 7, 21)).astype(np_dt)
+      )
+      expected = self._ReferenceMaxPool2D(x, ks, st, "SAME", dt)
+      self.assertAllEqual(self._RunCpuMaxPool(x, ks, st, "SAME", dt), expected)
+
+    x_u8 = rng.randint(0, 256, size=(2, 6, 7, 21)).astype(np.uint8)
+    expected_u8 = self._ReferenceMaxPool2D(x_u8, ks, st, "SAME", dtypes.uint8)
+    with ops.device("/CPU:0"):
+      q_in = constant_op.constant(
+          x_u8.view(dtypes.quint8.as_numpy_dtype), dtype=dtypes.quint8
+      )
+      q_out, _, _ = gen_nn_ops.quantized_max_pool(
+          input=q_in,
+          min_input=0.0,
+          max_input=255.0,
+          ksize=ks,
+          strides=st,
+          padding="SAME",
+      )
+      self.assertAllEqual(self.evaluate(q_out).view(np.uint8), expected_u8)
+
+  @test_util.run_in_graph_and_eager_modes
+  @test_util.disable_xla("XLA max-pool NaN handling differs from CPU")
+  def testMaxPoolCpuDepthNSpecialValues(self):
+    if test_util.IsMklEnabled():
+      self.skipTest("oneDNN max-pool handles NaN/-inf differently from Eigen")
+    rng = np.random.RandomState(0)
+    ks, st = [1, 3, 3, 1], [1, 1, 1, 1]
+    for dt in (dtypes.float32, dtypes.float64, dtypes.bfloat16, dtypes.float16):
+      np_dt = dt.as_numpy_dtype
+      pal = np.array(
+          [np.nan, -np.inf, np.finfo(np_dt).min, -0.0, 0.0, 2.5], dtype=np_dt
+      )
+      x = rng.choice(pal, size=(1, 6, 6, 21))
+      x[:, 0:3, 0:3, :] = np.nan
+      x[:, 3:6, 3:6, :] = -np.inf
+      expected = self._ReferenceMaxPool2D(x, ks, st, "SAME", dt)
+      self.assertAllEqual(self._RunCpuMaxPool(x, ks, st, "SAME", dt), expected)
+
 
 def GetMaxPoolFwdTest(input_size, filter_size, strides, padding):
 
