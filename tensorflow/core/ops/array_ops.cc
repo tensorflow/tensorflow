@@ -3106,14 +3106,15 @@ REGISTER_OP("QuantizeAndDequantizeV3")
     .SetShapeFn([](InferenceContext* c) {
       int axis;
       TF_RETURN_IF_ERROR(c->GetAttr("axis", &axis));
+      if (axis < -1) {
+        return absl::InvalidArgumentError(
+            absl::StrCat("axis should be at least -1, got ", axis));
+      }
       const int minmax_rank = (axis == -1) ? 0 : 1;
       ShapeHandle minmax;
       TF_RETURN_IF_ERROR(c->WithRank(c->input(1), minmax_rank, &minmax));
       TF_RETURN_IF_ERROR(c->Merge(c->input(2), minmax, &minmax));
-      if (axis < -1) {
-        return absl::InvalidArgumentError(
-            absl::StrCat("axis should be at least -1, got ", axis));
-      } else if (axis != -1) {
+      if (axis != -1) {
         ShapeHandle input;
         if (axis >= std::numeric_limits<int32_t>::max()) {
           return absl::InvalidArgumentError(
