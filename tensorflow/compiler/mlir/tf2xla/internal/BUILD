@@ -248,8 +248,13 @@ tf_cc_test(
     srcs = ["clustering_bridge_passes_test.cc"],
     deps = [
         ":clustering_bridge_passes",
+        "//tensorflow/compiler/mlir:register_common_dialects",
         "@com_google_googletest//:gtest_main",
+        "@llvm-project//llvm:Support",
+        "@llvm-project//mlir:IR",
+        "@llvm-project//mlir:Parser",
         "@llvm-project//mlir:Pass",
+        "@llvm-project//mlir:Support",
     ],
 )
 

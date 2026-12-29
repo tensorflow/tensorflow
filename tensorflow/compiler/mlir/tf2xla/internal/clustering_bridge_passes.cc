@@ -107,8 +107,12 @@ void AddReplicatedBridgeClusteringPipelinePasses(OpPassManager& pm,
 
   // Note that the region-based control-flow produced here still contains
   // function call ops which get inlined by the subsequent inliner pass.
+  // Disable the inliner's default per-SCC canonicalizer because
+  // createCanonicalizerPass() already runs before resource decomposition and
+  // immediately after shape inference below.
   pm.addPass(mlir::TF::CreateTFFunctionalControlFlowToRegions());
-  pm.addPass(mlir::createInlinerPass());
+  pm.addPass(mlir::createInlinerPass(/*opPipelines=*/{},
+                                     /*defaultPipelineBuilder=*/nullptr));
   pm.addNestedPass<FuncOp>(
       mlir::TF::CreateDropWhileShapeInvariantInDeviceClusterPass());
   // Run another shape inference pass because resource decomposition might have
@@ -163,8 +167,6 @@ void AddReplicatedBridgeClusteringPipelinePasses(OpPassManager& pm,
       tensorflow::tf2xla::internal::CreateVerifyClusteringPass());
 }
 
-void NoCanonicalization(OpPassManager& pm) {}
-
 // Same as above but for non-replicated Bridge.
 void AddNonReplicatedBridgeClusteringPipelinePasses(OpPassManager& pm) {
   // The following ops must be preserved regardless of reachability. Ideally,
@@ -204,7 +206,8 @@ void AddNonReplicatedBridgeClusteringPipelinePasses(OpPassManager& pm) {
   // moving the definition of any constant operand of ops within a cluster to
   // its outside. This may cause the op to fail to verify after the cluster is
   // outlined, as the constant operand is replaced by an argument.
-  pm.addPass(mlir::createInlinerPass({}, NoCanonicalization));
+  pm.addPass(mlir::createInlinerPass(/*opPipelines=*/{},
+                                     /*defaultPipelineBuilder=*/nullptr));
   // Lift resource operations out of device computation. This step needs to be
   // done after inlining.
   pm.addPass(mlir::TFDevice::CreateResourceOpLiftingPass());
