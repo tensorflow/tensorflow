@@ -20,6 +20,8 @@ limitations under the License.
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
 #include "absl/types/span.h"
 #include "xla/hlo/testlib/test.h"
 #include "xla/hlo/testlib/test_helpers.h"
@@ -33,6 +35,8 @@ limitations under the License.
 namespace xla {
 namespace {
 
+using ::absl_testing::IsOk;
+using ::absl_testing::StatusIs;
 using ::testing::ContainsRegex;
 using ::testing::ElementsAre;
 using ::testing::HasSubstr;
@@ -546,6 +550,55 @@ TEST_F(LayoutUtilTest, ValidateLayout_TileValidation) {
     EXPECT_THAT(LayoutUtil::DelinearizeIndexForNestedTiling(shape, 2),
                 ElementsAre(2));
   }
+}
+
+TEST_F(LayoutUtilTest, ValidateLayoutElementSizeInBits) {
+  // Candidate layout with overflowing element_size_in_bits is rejected even
+  // when the target shape has no layout attached yet.
+  Shape layoutless_large_shape =
+      ShapeUtil::MakeShape(S8, {5594760970697929672LL});
+  layoutless_large_shape.clear_layout();
+  Layout overflowing_layout = LayoutUtil::MakeLayout({0});
+  overflowing_layout.set_element_size_in_bits(9223372036854775802LL);
+  EXPECT_THAT(
+      LayoutUtil::ValidateLayoutForShape(overflowing_layout,
+                                         layoutless_large_shape),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("overflow")));
+
+  // AUTO layout (empty minor_to_major with non-zero memory_space) with
+  // overflowing or negative element_size_in_bits is rejected.
+  Layout auto_overflow_layout;
+  auto_overflow_layout.set_memory_space(-1);
+  auto_overflow_layout.set_element_size_in_bits(9223372036854775802LL);
+  EXPECT_THAT(
+      LayoutUtil::ValidateLayoutForShape(auto_overflow_layout,
+                                         layoutless_large_shape),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("overflow")));
+
+  Layout auto_negative_layout;
+  auto_negative_layout.set_memory_space(-1);
+  auto_negative_layout.set_element_size_in_bits(-8);
+  EXPECT_THAT(LayoutUtil::ValidateLayoutForShape(auto_negative_layout,
+                                                 ShapeUtil::MakeShape(S8, {4})),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("element_size_in_bits field is negative")));
+
+  // CopyLayoutBetweenShapes rejects copying an overflowing candidate layout.
+  Shape src = ShapeUtil::MakeShape(S8, {5594760970697929672LL});
+  *src.mutable_layout() = overflowing_layout;
+  Shape dst = ShapeUtil::MakeShape(S8, {5594760970697929672LL});
+  EXPECT_THAT(
+      LayoutUtil::CopyLayoutBetweenShapes(src, &dst),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("overflow")));
+
+  // Non-overflowing custom element_size_in_bits is accepted:
+  // 2e18 elements * 4 bits = 8e18 bits <= INT64_MAX.
+  Layout valid_subbyte_layout = LayoutUtil::MakeLayout({0});
+  valid_subbyte_layout.set_element_size_in_bits(4);
+  EXPECT_THAT(LayoutUtil::ValidateLayoutForShape(
+                  valid_subbyte_layout,
+                  ShapeUtil::MakeShape(S4, {2000000000000000000LL})),
+              IsOk());
 }
 
 TEST_F(LayoutUtilTest, MoveDimToMajor) {

@@ -32,6 +32,7 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "xla/layout.h"
+#include "xla/overflow_util.h"
 #include "xla/permutation_util.h"
 #include "xla/printer.h"
 #include "xla/shape.h"
@@ -224,6 +225,22 @@ Layout CreateDefaultLayoutForRank(int64_t num_dims) {
     return absl::OkStatus();
   }
 
+  if (layout.element_size_in_bits() < 0) {
+    return InvalidArgument("layout element_size_in_bits field is negative: %d",
+                           layout.element_size_in_bits());
+  }
+  if (layout.element_size_in_bits() > 0) {
+    auto [extent_product, extent_overflow] =
+        ShapeUtil::ExtentProduct</*kBoundedDynamicOk=*/true>(shape);
+    if (extent_overflow ||
+        OverflowSafeMultiply(extent_product, layout.element_size_in_bits())
+            .second) {
+      return InvalidArgument(
+          "Shape %s with layout %s size may overflow int64_t.",
+          ShapeUtil::HumanString(shape), LayoutUtil::HumanString(layout));
+    }
+  }
+
   if (layout.minor_to_major().empty() && layout.memory_space() != 0) {
     // AUTO layout with non-default memory space is allowed.
     return absl::OkStatus();
@@ -289,11 +306,6 @@ Layout CreateDefaultLayoutForRank(int64_t num_dims) {
             dim, shape.ToString());
       }
     }
-  }
-
-  if (layout.element_size_in_bits() < 0) {
-    return InvalidArgument("layout element_size_in_bits field is negative: %d",
-                           layout.element_size_in_bits());
   }
 
   // Validate split configs.

@@ -46,6 +46,7 @@ limitations under the License.
 namespace xla {
 namespace {
 
+using ::absl_testing::IsOk;
 using ::absl_testing::StatusIs;
 using ::testing::ElementsAre;
 using ::testing::ElementsAreArray;
@@ -1507,6 +1508,133 @@ TEST(ShapeUtilTest, B_385192799) {
         R"pb(element_type: -1)pb", &proto));
     ASSERT_OK_AND_ASSIGN(Shape shape, Shape::FromProto(proto));
     EXPECT_FALSE(ShapeUtil::ValidateShape(shape).ok());
+  }
+}
+
+TEST(ShapeUtilTest, ValidateShapeRejectsElementSizeInBitsOverflow) {
+  // Large dimension and large custom element_size_in_bits whose product in
+  // bits overflows int64_t even though element_count * byte_width fits.
+  {
+    ShapeProto proto;
+    ASSERT_TRUE(tsl::protobuf::TextFormat::ParseFromString(
+        R"pb(
+          element_type: S8
+          dimensions: 5594760970697929672
+          layout { minor_to_major: 0 element_size_in_bits: 9223372036854775802 }
+        )pb",
+        &proto));
+    ASSERT_OK_AND_ASSIGN(Shape shape, Shape::FromProto(proto));
+    EXPECT_THAT(
+        ShapeUtil::ValidateShape(shape),
+        StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("overflow")));
+    EXPECT_THAT(
+        ShapeUtil::ValidateShapeWithOptionalLayout(shape),
+        StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("overflow")));
+  }
+
+  // Sub-byte element_size_in_bits where element_count * byte_width fits in
+  // int64_t, but element_count * element_size_in_bits overflows int64_t.
+  {
+    ShapeProto proto;
+    ASSERT_TRUE(tsl::protobuf::TextFormat::ParseFromString(
+        R"pb(
+          element_type: S4
+          dimensions: 1000000000
+          dimensions: 3000000000
+          layout { minor_to_major: 1 minor_to_major: 0 element_size_in_bits: 4 }
+        )pb",
+        &proto));
+    ASSERT_OK_AND_ASSIGN(Shape shape, Shape::FromProto(proto));
+    EXPECT_THAT(
+        ShapeUtil::ValidateShape(shape),
+        StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("overflow")));
+    EXPECT_THAT(
+        ShapeUtil::ValidateShapeWithOptionalLayout(shape),
+        StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("overflow")));
+  }
+
+  // AUTO layout (empty minor_to_major with non-zero memory_space) with
+  // overflowing element_size_in_bits is also rejected.
+  {
+    ShapeProto proto;
+    ASSERT_TRUE(tsl::protobuf::TextFormat::ParseFromString(
+        R"pb(
+          element_type: F8E4M3FNUZ
+          dimensions: 5594760970697929672
+          layout { element_size_in_bits: 9223372036854775802 memory_space: -1 }
+        )pb",
+        &proto));
+    ASSERT_OK_AND_ASSIGN(Shape shape, Shape::FromProto(proto));
+    EXPECT_THAT(
+        ShapeUtil::ValidateShape(shape),
+        StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("overflow")));
+    EXPECT_THAT(
+        ShapeUtil::ValidateShapeWithOptionalLayout(shape),
+        StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("overflow")));
+  }
+
+  // Negative element_size_in_bits reports the negative-layout error on both
+  // regular and AUTO layouts (rather than an overflow error or passing).
+  {
+    ShapeProto proto;
+    ASSERT_TRUE(tsl::protobuf::TextFormat::ParseFromString(
+        R"pb(
+          element_type: S8
+          dimensions: 4
+          layout { minor_to_major: 0 element_size_in_bits: -8 }
+        )pb",
+        &proto));
+    ASSERT_OK_AND_ASSIGN(Shape shape, Shape::FromProto(proto));
+    EXPECT_THAT(ShapeUtil::ValidateShape(shape),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("element_size_in_bits field is negative")));
+    EXPECT_THAT(ShapeUtil::ValidateShapeWithOptionalLayout(shape),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("element_size_in_bits field is negative")));
+  }
+  {
+    ShapeProto proto;
+    ASSERT_TRUE(tsl::protobuf::TextFormat::ParseFromString(
+        R"pb(
+          element_type: F8E4M3FNUZ
+          dimensions: 4
+          layout { element_size_in_bits: -8 memory_space: -1 }
+        )pb",
+        &proto));
+    ASSERT_OK_AND_ASSIGN(Shape shape, Shape::FromProto(proto));
+    EXPECT_THAT(ShapeUtil::ValidateShape(shape),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("element_size_in_bits field is negative")));
+    EXPECT_THAT(ShapeUtil::ValidateShapeWithOptionalLayout(shape),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("element_size_in_bits field is negative")));
+  }
+
+  // Layoutless array shapes must not crash during size validation.
+  {
+    Shape shape = ShapeUtil::MakeShape(S8, {16});
+    shape.clear_layout();
+    EXPECT_THAT(ShapeUtil::ValidateShapeWithOptionalLayout(shape), IsOk());
+    EXPECT_THAT(ShapeUtil::ValidateShape(shape),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("does not have a layout")));
+  }
+
+  // Non-overflowing custom element_size_in_bits remains valid and ByteSizeOf
+  // succeeds: 2e18 elements * 4 bits = 8e18 bits = 1e18 bytes.
+  {
+    ShapeProto proto;
+    ASSERT_TRUE(tsl::protobuf::TextFormat::ParseFromString(
+        R"pb(
+          element_type: S4
+          dimensions: 2000000000000000000
+          layout { minor_to_major: 0 element_size_in_bits: 4 }
+        )pb",
+        &proto));
+    ASSERT_OK_AND_ASSIGN(Shape shape, Shape::FromProto(proto));
+    EXPECT_THAT(ShapeUtil::ValidateShape(shape), IsOk());
+    EXPECT_THAT(ShapeUtil::ValidateShapeWithOptionalLayout(shape), IsOk());
+    EXPECT_EQ(ShapeUtil::ByteSizeOf(shape), 1000000000000000000LL);
   }
 }
 
