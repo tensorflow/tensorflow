@@ -1529,7 +1529,9 @@ def moments(
         name="variance",
     )
 
-    if not keep_dims:
+    # `tf.squeeze` treats an empty axis list/tuple as "squeeze all size-1 dims",
+    # so skip squeezing when no axes were reduced (keep axes=None behavior).
+    if not keep_dims and not (isinstance(axes, (list, tuple)) and not axes):
       mean = array_ops.squeeze(mean, axes)
       variance = array_ops.squeeze(variance, axes)
     if x.dtype == dtypes.float16:

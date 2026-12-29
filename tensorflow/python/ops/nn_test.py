@@ -1314,6 +1314,47 @@ class MomentsTest(test_lib.TestCase):
   def testOutput4DInput123(self):
     self.doOutputTest((10, 10, 10, 30), (1, 2, 3))
 
+  def testEmptyAxesPreservesSizeOneDims(self):
+    x_val = np.arange(63, dtype=np.float32).reshape((7, 1, 3, 3))
+    expected_var = np.zeros_like(x_val)
+    for keepdims in [False, True]:
+      for axes_fn in [
+          lambda: [],
+          lambda: (),
+          lambda: np.array([], dtype=np.int32),
+          lambda: constant_op.constant([], dtype=dtypes.int32),
+      ]:
+        with context.eager_mode():
+          x = constant_op.constant(x_val)
+          mean, var = nn_impl.moments(x, axes_fn(), keepdims=keepdims)
+          self.assertEqual(mean.shape, (7, 1, 3, 3))
+          self.assertEqual(var.shape, (7, 1, 3, 3))
+          self.assertAllClose(mean, x_val)
+          self.assertAllClose(var, expected_var)
+
+        @def_function.function
+        def fn(t, kd=keepdims, af=axes_fn):
+          return nn_impl.moments(t, af(), keepdims=kd)
+
+        mean_fn, var_fn = fn(constant_op.constant(x_val))
+        self.assertEqual(mean_fn.shape, (7, 1, 3, 3))
+        self.assertEqual(var_fn.shape, (7, 1, 3, 3))
+        self.assertAllClose(mean_fn, x_val)
+        self.assertAllClose(var_fn, expected_var)
+
+    # axes=None and axes=0 must keep squeezing as before.
+    with context.eager_mode():
+      x = constant_op.constant(x_val)
+      mean_all, var_all = nn_impl.moments(x, axes=None)
+      self.assertEqual(mean_all.shape, ())
+      self.assertEqual(var_all.shape, ())
+      mean_0, var_0 = nn_impl.moments(x, axes=0)
+      self.assertEqual(mean_0.shape, (1, 3, 3))
+      self.assertEqual(var_0.shape, (1, 3, 3))
+      mean_1, var_1 = nn_impl.moments(x, axes=1)
+      self.assertEqual(mean_1.shape, (7, 3, 3))
+      self.assertEqual(var_1.shape, (7, 3, 3))
+
   def testIdenticalLargeValues(self):
     for dtype in [
         dtypes.float16,
