@@ -26,6 +26,7 @@ limitations under the License.
 #include <xmmintrin.h>
 #endif
 
+#include <cstddef>
 #include <memory>
 
 #include "unsupported/Eigen/CXX11/Tensor"  // from @eigen_archive
@@ -136,7 +137,7 @@ void ResizeLineChannels(const T* const ys_input_lower_ptr,
                         const T* const ys_input_upper_ptr,
                         const CachedInterpolation* const xs,
                         const float ys_lerp, const int64_t out_width,
-                        float* out_y, const int channels) {
+                        float* EIGEN_RESTRICT out_y, const int channels) {
   for (int64_t x = 0; x < out_width; ++x) {
     const int64_t xs_lower = xs[x].lower;
     const int64_t xs_upper = xs[x].upper;
@@ -201,6 +202,71 @@ void ResizeLine3ChannelsVector(const T* const ys_input_lower_ptr,
 }
 #endif
 
+// Cap the 2-row cache at 256 KiB (2 * 32768 floats) to stay within L2 and
+// avoid large temporary allocations on wide or high-channel feature maps.
+constexpr int64_t kMaxCachedRowElements = 32768;
+
+template <typename T>
+void HorizResizeLine(const T* const in_row, const CachedInterpolation* const xs,
+                     const int64_t out_width, const int channels,
+                     float* EIGEN_RESTRICT out_row) {
+  for (int64_t x = 0; x < out_width; ++x) {
+    const int64_t xs_lower = xs[x].lower;
+    const int64_t xs_upper = xs[x].upper;
+    const float xs_lerp = xs[x].lerp;
+    for (int c = 0; c < channels; ++c) {
+      const float left = static_cast<float>(in_row[xs_lower + c]);
+      const float right = static_cast<float>(in_row[xs_upper + c]);
+      out_row[x * channels + c] = left + (right - left) * xs_lerp;
+    }
+  }
+}
+
+inline void BlendRows(const float* const top, const float* const bot,
+                      const float y_lerp, float* EIGEN_RESTRICT out,
+                      const int64_t n) {
+  for (int64_t i = 0; i < n; ++i) {
+    out[i] = top[i] + (bot[i] - top[i]) * y_lerp;
+  }
+}
+
+// Out-of-line so cache allocation/cleanup does not perturb resize_image's
+// fused fallback path.
+template <typename T>
+TF_ATTRIBUTE_NOINLINE void ResizeImageCachedRows(
+    const T* input_b_ptr, const int batch_size, const int64_t in_row_size,
+    const int64_t in_batch_num_values, const int64_t out_height,
+    const int64_t out_width, const int channels, const int64_t out_row_size,
+    const CachedInterpolation* xs, const CachedInterpolation* ys,
+    float* output_y_ptr) {
+  // ys[y].lower and ys[y].upper are non-decreasing in y with
+  // 0 <= ys[y].upper - ys[y].lower <= 1, so the two contributing rows always
+  // map to distinct parity slots (or the same row) and each input row is
+  // horizontally resized at most once per batch.
+  std::unique_ptr<float[]> row_cache(
+      new float[static_cast<size_t>(2 * out_row_size)]);
+  for (int b = 0; b < batch_size; ++b) {
+    int64_t cached_y[2] = {-1, -1};
+    auto get_row = [&](const int64_t in_y) -> const float* {
+      const int64_t slot = in_y & 1;
+      float* const dst = row_cache.get() + slot * out_row_size;
+      if (cached_y[slot] != in_y) {
+        HorizResizeLine(input_b_ptr + in_y * in_row_size, xs, out_width,
+                        channels, dst);
+        cached_y[slot] = in_y;
+      }
+      return dst;
+    };
+    for (int64_t y = 0; y < out_height; ++y) {
+      const float* const top = get_row(ys[y].lower);
+      const float* const bot = get_row(ys[y].upper);
+      BlendRows(top, bot, ys[y].lerp, output_y_ptr, out_row_size);
+      output_y_ptr += out_row_size;
+    }
+    input_b_ptr += in_batch_num_values;
+  }
+}
+
 template <typename T>
 void resize_image(
     typename TTypes<T, 4>::ConstTensor images, const int batch_size,
@@ -223,6 +289,17 @@ void resize_image(typename TTypes<T, 4>::ConstTensor images,
 
   const T* input_b_ptr = images.data();
   const CachedInterpolation* xs = xs_vec.data();
+
+  // Keep < 1.5x 3-channel vertical upscales on the fused path (low row reuse,
+  // scalar horizontal pass, and SSE4.1-vectorized fused path on x86); kept
+  // unconditional to avoid architecture-divergent dispatch.
+  if (out_height > in_height && out_row_size <= kMaxCachedRowElements &&
+      (channels != 3 || out_height * 2 >= in_height * 3)) {
+    ResizeImageCachedRows(input_b_ptr, batch_size, in_row_size,
+                          in_batch_num_values, out_height, out_width, channels,
+                          out_row_size, xs, ys.data(), output.data());
+    return;
+  }
 
   if (channels == 3) {
     float* output_y_ptr = output.data();
