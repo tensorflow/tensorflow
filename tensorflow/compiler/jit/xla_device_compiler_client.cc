@@ -22,7 +22,6 @@ limitations under the License.
 
 #include "tensorflow/compiler/jit/scoped_compute_stream_execution.h"
 #include "xla/client/local_client.h"
-#include "xla/stream_executor/stream.h"
 
 namespace tensorflow {
 namespace {
@@ -108,13 +107,10 @@ void XlaDeviceCompilerClient::WaitForProgramsToFinish() {
 
   for (auto* executor : client_->backend().stream_executors()) {
     // Synchronizing a GPU breaks CUDA graph captures in other sessions, so take
-    // the lock that launches on the compute stream of this device hold. Only
-    // that lock is held, so launches on other streams can still start.
-    const bool is_own_gpu =
-        compute_stream_ != nullptr && compute_stream_->parent() == executor;
-    bool ok = RunWithComputeStreamLock(compute_stream_, is_own_gpu, [&] {
-      return executor->SynchronizeAllActivity();
-    });
+    // the locks that launches on its compute streams hold. Only the locks of
+    // this GPU are held, so launches on other GPUs can still start.
+    bool ok = RunWithAllComputeStreamLocks(
+        executor, [&] { return executor->SynchronizeAllActivity(); });
     if (!ok) {
       LOG(ERROR) << "Error synchronizing activity while waiting for all "
                     "programs to complete";

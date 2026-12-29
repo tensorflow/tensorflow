@@ -22,6 +22,7 @@ limitations under the License.
 
 #include "absl/functional/function_ref.h"
 #include "xla/stream_executor/stream.h"
+#include "xla/stream_executor/stream_executor.h"
 
 namespace tensorflow {
 
@@ -33,6 +34,8 @@ void RegisterComputeStream(stream_executor::Stream* stream);
 namespace internal {
 void RunWithComputeStreamLock(stream_executor::Stream* stream, bool should_lock,
                               absl::FunctionRef<void()> fn);
+void RunWithAllComputeStreamLocks(stream_executor::StreamExecutor* executor,
+                                  absl::FunctionRef<void()> fn);
 }  // namespace internal
 
 // Runs `fn` and returns its result, if any. `fn` runs while holding the lock of
@@ -53,6 +56,26 @@ auto RunWithComputeStreamLock(stream_executor::Stream* stream, bool should_lock,
     std::optional<std::invoke_result_t<Fn&>> result;
     internal::RunWithComputeStreamLock(stream, should_lock,
                                        [&] { result.emplace(fn()); });
+    return std::move(*result);
+  }
+}
+
+// Runs `fn` and returns its result, if any. `fn` runs while holding the locks
+// of all registered compute streams of `executor`. Hold them while
+// synchronizing the device of `executor` to keep the synchronize from
+// overlapping a launch on any of its compute streams. A stream that is
+// registered after the locks are taken is not locked.
+//
+// The restrictions of RunWithComputeStreamLock apply to every lock taken.
+template <typename Fn>
+auto RunWithAllComputeStreamLocks(stream_executor::StreamExecutor* executor,
+                                  Fn&& fn) {
+  if constexpr (std::is_void_v<std::invoke_result_t<Fn&>>) {
+    internal::RunWithAllComputeStreamLocks(executor, fn);
+  } else {
+    std::optional<std::invoke_result_t<Fn&>> result;
+    internal::RunWithAllComputeStreamLocks(executor,
+                                           [&] { result.emplace(fn()); });
     return std::move(*result);
   }
 }

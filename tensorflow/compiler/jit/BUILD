@@ -238,6 +238,7 @@ cc_library(
     hdrs = ["xla_device_context.h"],
     visibility = ["//visibility:public"],
     deps = [
+        ":scoped_compute_stream_execution",
         ":xla_tensor",
         "//tensorflow/compiler/tf2xla:common",
         "//tensorflow/compiler/tf2xla:layout_util",
@@ -1762,9 +1763,12 @@ cc_library(
     srcs = ["scoped_compute_stream_execution.cc"],
     hdrs = ["scoped_compute_stream_execution.h"],
     deps = [
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/container:flat_hash_set",
         "@com_google_absl//absl/functional:function_ref",
         "@com_google_absl//absl/synchronization",
         "@xla//xla/stream_executor:stream",
+        "@xla//xla/stream_executor:stream_executor_h",
     ],
 )
 
@@ -1777,6 +1781,7 @@ tf_cc_test(
         "@com_google_absl//absl/time",
         "@com_google_googletest//:gtest_main",
         "@xla//xla/stream_executor:mock_stream",
+        "@xla//xla/stream_executor:mock_stream_executor",
         "@xla//xla/stream_executor:stream",
         "@xla//xla/tsl/platform:env",
     ],
@@ -1790,7 +1795,6 @@ cc_library(
         ":device_compiler_client",
         ":scoped_compute_stream_execution",
         "@xla//xla/client:local_client",
-        "@xla//xla/stream_executor:stream",
     ],
 )
 

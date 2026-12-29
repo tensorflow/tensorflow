@@ -82,10 +82,13 @@ def _capture_stderr(path):
       os.close(saved)
 
 
-def _build_graph(seed):
+def _build_graph(seed, device=None):
   """Returns (graph, input placeholder, output) for a jit_compile chain."""
   graph = ops.Graph()
-  with graph.as_default():
+  device_ctx = (
+      graph.device(device) if device is not None else contextlib.nullcontext()
+  )
+  with graph.as_default(), device_ctx:
     x = array_ops.placeholder(dtypes.float32, shape=(_SIZE, _SIZE))
     eye = linalg_ops.eye(_SIZE, dtype=dtypes.float32)
 
@@ -107,7 +110,10 @@ class XlaSessionTeardownCaptureTest(test.TestCase):
     # Teardown is protected only when the sessions use a single GPU.
     if len(config.list_physical_devices('GPU')) != 1:
       self.skipTest('Needs exactly one GPU.')
-    self._run_sessions(session_config=None)
+    session_config = config_pb2.ConfigProto()
+    # Cap GPU:0's allocator so virtual GPU tests in this process have room.
+    session_config.gpu_options.per_process_gpu_memory_fraction = 0.25
+    self._run_sessions(session_config)
 
   def testTeardownDoesNotBreakCaptureWithVisibleDeviceList(self):
     # The process sees several GPUs, and the sessions are limited to the first.
@@ -115,15 +121,31 @@ class XlaSessionTeardownCaptureTest(test.TestCase):
       self.skipTest('Needs at least two GPUs.')
     session_config = config_pb2.ConfigProto()
     session_config.gpu_options.visible_device_list = '0'
+    session_config.gpu_options.per_process_gpu_memory_fraction = 0.25
     self._run_sessions(session_config)
 
-  def _run_sessions(self, session_config):
+  def testTeardownDoesNotBreakCaptureWithVirtualDevices(self):
+    # Two virtual GPUs on the same physical GPU share one CUDA context but get
+    # separate compute streams. With several physical GPUs, GPU:1 is already
+    # mapped to the second one and cannot become a virtual device of the first.
+    if len(config.list_physical_devices('GPU')) != 1:
+      self.skipTest('Needs exactly one GPU.')
+    session_config = config_pb2.ConfigProto()
+    session_config.gpu_options.visible_device_list = '0'
+    vdevs = session_config.gpu_options.experimental.virtual_devices.add()
+    vdevs.memory_limit_mb.extend([512, 512])
+    self._run_sessions(
+        session_config, device_fn=lambda k: f'/device:GPU:{k % 2}'
+    )
+
+  def _run_sessions(self, session_config, device_fn=None):
     deadline = time.monotonic() + _DURATION_SECONDS
 
     def worker(k):
       i = 0
+      device = device_fn(k) if device_fn is not None else None
       while time.monotonic() < deadline:
-        graph, x, y = _build_graph(seed=k)
+        graph, x, y = _build_graph(seed=k, device=device)
         sess = session_lib.Session(graph=graph, config=session_config)
         try:
           for _ in range(_RUNS_PER_SESSION):
@@ -148,7 +170,7 @@ class XlaSessionTeardownCaptureTest(test.TestCase):
         os.environ.get('TEST_UNDECLARED_OUTPUTS_DIR')
         or self.create_tempdir().full_path
     )
-    log_path = os.path.join(log_dir, 'stderr.log')
+    log_path = os.path.join(log_dir, f'{self._testMethodName}_stderr.log')
     with _capture_stderr(log_path):
       with futures.ThreadPoolExecutor(_NUM_THREADS) as executor:
         workers = [executor.submit(worker, k) for k in range(_NUM_THREADS)]

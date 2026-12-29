@@ -29,6 +29,7 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/mutex.h"
+#include "tensorflow/compiler/jit/scoped_compute_stream_execution.h"
 #include "tensorflow/compiler/jit/xla_tensor.h"
 #include "tensorflow/compiler/tf2xla/layout_util.h"
 #include "tensorflow/compiler/tf2xla/literal_util.h"
@@ -101,7 +102,12 @@ std::optional<AllocatorStats> XlaDeviceAllocator::GetStats() {
 }
 
 bool XlaDeviceAllocator::ClearStats() {
-  if (!stream_executor_->SynchronizeAllActivity()) {
+  // Synchronizing a GPU breaks CUDA graph captures in other threads, so take
+  // the locks that launches on its compute streams hold.
+  const bool synchronized = RunWithAllComputeStreamLocks(stream_executor_, [&] {
+    return stream_executor_->SynchronizeAllActivity();
+  });
+  if (!synchronized) {
     return false;
   }
   return stream_executor_->ClearAllocatorStats();

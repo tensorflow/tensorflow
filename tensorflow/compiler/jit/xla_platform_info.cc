@@ -38,7 +38,6 @@ limitations under the License.
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/service/compiler.h"
 #include "xla/stream_executor/platform_manager.h"
-#include "xla/stream_executor/stream.h"
 #include "xla/tsl/framework/device_type.h"
 #include "tensorflow/core/framework/function.h"
 #include "tensorflow/core/framework/op_kernel.h"
@@ -64,12 +63,11 @@ using PjRtDeviceExecutablePersistor =
 
 XlaDeviceCompiler* CreateXlaDeviceCompiler(
     const XlaDeviceExecutablePersistor::Config& persistor_config,
-    DeviceType compilation_device_type, xla::LocalClient* local_client,
-    se::Stream* compute_stream = nullptr) {
+    DeviceType compilation_device_type, xla::LocalClient* local_client) {
   return new XlaDeviceCompiler(
       std::make_unique<XlaDeviceExecutablePersistor>(
           std::move(persistor_config), compilation_device_type),
-      std::make_unique<XlaDeviceCompilerClient>(local_client, compute_stream));
+      std::make_unique<XlaDeviceCompilerClient>(local_client));
 }
 
 PjRtDeviceCompiler* CreatePjRtDeviceCompiler(DeviceType compilation_device_type,
@@ -295,13 +293,8 @@ absl::Status BuildXlaDeviceCompiler(DeviceBase* device,
   TF_ASSIGN_OR_RETURN(
       auto client, xla::ClientLibrary::GetOrCreateLocalClient(client_options));
 
-  // The compute stream of a GPU device lives as long as the process.
-  se::Stream* compute_stream = nullptr;
-  if (device != nullptr && platform_info.device_type() == DEVICE_GPU) {
-    compute_stream = device->tensorflow_accelerator_device_info()->stream;
-  }
   *xla_device_compiler = CreateXlaDeviceCompiler(
-      persistor_config, compilation_device_type, client, compute_stream);
+      persistor_config, compilation_device_type, client);
   return absl::OkStatus();
 }
 

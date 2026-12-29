@@ -2873,6 +2873,34 @@ cuda_py_strict_test(
 )
 
 cuda_py_strict_test(
+    name = "xla_device_clear_stats_capture_test",
+    size = "medium",
+    srcs = ["xla_device_clear_stats_capture_test.py"],
+    env = {
+        "TF_XLA_FLAGS": "--tf_xla_enable_xla_devices --tf_xla_enable_device_api_for_gpu=false",
+        "XLA_FLAGS": "--xla_gpu_enable_triton_gemm=false",
+    },
+    tags = [
+        "no_cuda_asan",  # Stress loop is slow under ASAN.
+        "no_pip",  # TODO(b/149738646): fix pip install so these tests run on kokoro pip
+    ],
+    xla_enable_strict_auto_jit = False,
+    xla_enabled = True,
+    deps = [
+        "//tensorflow/python/eager:def_function",
+        "//tensorflow/python/framework:config",
+        "//tensorflow/python/framework:constant_op",
+        "//tensorflow/python/framework:dtypes",
+        "//tensorflow/python/framework:ops",
+        "//tensorflow/python/ops:linalg_ops",
+        "//tensorflow/python/ops:math_ops",
+        "//tensorflow/python/platform:client_testlib",
+        "//tensorflow/python/platform:tf_logging",
+        "//third_party/py/numpy",
+    ],
+)
+
+cuda_py_strict_test(
     name = "xla_session_teardown_capture_test",
     size = "medium",
     srcs = ["xla_session_teardown_capture_test.py"],
