@@ -2805,9 +2805,11 @@ absl::StatusOr<TensorValue> EmitOperandOrSingleRegion(
 // Splits `idx_tensor` along `index_vector_dim` into `num_indices` tensors of
 // shape `padded_batch_dims` (or rank-0 tensors when `padded_batch_dims` is
 // empty).
-SmallVector<Value> ExtractGatherIndexComponents(
-    ImplicitLocOpBuilder& b, TensorValue idx_tensor, int64_t index_vector_dim,
-    int64_t num_indices, ArrayRef<int64_t> padded_batch_dims) {
+SmallVector<Value> ExtractIndexComponents(ImplicitLocOpBuilder& b,
+                                          TensorValue idx_tensor,
+                                          int64_t index_vector_dim,
+                                          int64_t num_indices,
+                                          ArrayRef<int64_t> padded_batch_dims) {
   if (num_indices == 1) {
     if (idx_tensor.getType().getShape() != padded_batch_dims) {
       idx_tensor = ReshapeTo(b, idx_tensor, padded_batch_dims);
@@ -2904,7 +2906,7 @@ absl::StatusOr<TensorValue> EmitGather(
       TF_RET_CHECK(index_vector_dim < static_cast<int64_t>(idx_shape.size()) &&
                    idx_shape[index_vector_dim] >= num_indices);
     }
-    SmallVector<Value> cur_indices = ExtractGatherIndexComponents(
+    SmallVector<Value> cur_indices = ExtractIndexComponents(
         b, idx_tensor, index_vector_dim, num_indices, padded_batch_dims);
 
     xtile::BatchOp batch_op;
@@ -3381,11 +3383,8 @@ absl::Status EmitIndexedScatterRoot(EmitterContext& emitter_ctx,
   const int64_t num_operands = scatter->scatter_operand_count();
   TF_RET_CHECK(static_cast<int64_t>(output_buffers.size()) == num_operands);
   const ScatterDimensionNumbers& dnums = scatter->scatter_dimension_numbers();
-  if (dnums.scatter_dims_to_operand_dims_size() > 1) {
-    return absl::UnimplementedError(absl::StrCat(
-        "Scatter with more than 1 scattered dimension is not supported yet: ",
-        scatter->ToString()));
-  }
+  const int64_t num_indices = dnums.scatter_dims_to_operand_dims_size();
+  const int64_t index_vector_dim = dnums.index_vector_dim();
   for (const HloInstruction* scatter_operand : scatter->scatter_operands()) {
     if (scatter_operand->opcode() != HloOpcode::kParameter) {
       return absl::UnimplementedError(absl::StrCat(
@@ -3453,9 +3452,14 @@ absl::Status EmitIndexedScatterRoot(EmitterContext& emitter_ctx,
 
   absl::Span<const TilingSpace::RTVarInfo* const> rt_infos =
       space.GetRTVarInfos(*scatter, /*operand_id=*/num_operands);
-  TF_RET_CHECK(rt_infos.size() == 1);
-  const int64_t rt_sym_id = space.num_dimensions() + rt_infos.front()->id;
-  const int64_t scattered_dim = dnums.scatter_dims_to_operand_dims(0);
+  TF_RET_CHECK(static_cast<int64_t>(rt_infos.size()) == num_indices);
+  SmallVector<std::optional<int64_t>> dim_to_scatter_idx(dest_rank);
+  for (auto [k, scattered_dim] :
+       llvm::enumerate(dnums.scatter_dims_to_operand_dims())) {
+    TF_RET_CHECK(scattered_dim >= 0 && scattered_dim < dest_rank);
+    TF_RET_CHECK(!dim_to_scatter_idx[scattered_dim].has_value());
+    dim_to_scatter_idx[scattered_dim] = static_cast<int64_t>(k);
+  }
 
   const int64_t loop_count = CeilOfRatio(num_updates, batch_tile_size);
   const int64_t remainder = num_updates % batch_tile_size;
@@ -3484,10 +3488,13 @@ absl::Status EmitIndexedScatterRoot(EmitterContext& emitter_ctx,
     updates_vals.push_back(update_val);
   }
 
-  TensorValue indices_1d = indices_val;
-  if (indices_1d.getType().getShape() != ArrayRef<int64_t>{padded_batch_size}) {
-    indices_1d = ReshapeTo(b, indices_1d, {padded_batch_size});
+  if (num_indices > 1) {
+    ArrayRef<int64_t> idx_shape = indices_val.getType().getShape();
+    TF_RET_CHECK(index_vector_dim < static_cast<int64_t>(idx_shape.size()) &&
+                 idx_shape[index_vector_dim] >= num_indices);
   }
+  SmallVector<Value> index_components = ExtractIndexComponents(
+      b, indices_val, index_vector_dim, num_indices, {padded_batch_size});
 
   Value batch_mask;
   if (remainder != 0 || batch_tile_size < padded_batch_size) {
@@ -3515,13 +3522,18 @@ absl::Status EmitIndexedScatterRoot(EmitterContext& emitter_ctx,
   offsets.reserve(dest_rank);
   for (int64_t d = 0; d < dest_rank; ++d) {
     const DimTile& dim_tile = tile.dim_tiles()[d];
-    if (d != scattered_dim) {
+    const std::optional<int64_t> scatter_idx = dim_to_scatter_idx[d];
+    if (!scatter_idx.has_value()) {
       ABSL_ASSIGN_OR_RETURN(SmallVector<Value> eval_offsets,
                        emitter_ctx.EvaluateTilingParameters(
                            {dim_tile.offset}, tile.constraints()));
       offsets.push_back(eval_offsets[0]);
       continue;
     }
+    TensorValue indices_1d =
+        mlir::cast<TensorValue>(index_components[*scatter_idx]);
+    const int64_t rt_sym_id =
+        space.num_dimensions() + rt_infos[*scatter_idx]->id;
     SymbolicExpr rt_sym_expr =
         CreateSymbolExpr(rt_sym_id, symbolic_expr_context);
     SymbolicExpr base_expr =

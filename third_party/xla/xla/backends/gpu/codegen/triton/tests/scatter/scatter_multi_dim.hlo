@@ -1,0 +1,95 @@
+// RUN: fusion_to_triton --xtile --xla_experimental_tiling_options=scatter %s | FileCheck %s --check-prefix=CHECK-XTILE
+// RUN: fusion_to_triton --xla_experimental_tiling_options=scatter %s | FileCheck %s
+// RUN: triton_test_correctness --xla_experimental_tiling_options=scatter %s --abs_error_bound=1e-5 --rel_error_bound=1e-5
+
+add_fn {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT sum = f32[] add(lhs, rhs)
+}
+
+fusion {
+  operand = f32[10,8]{1,0} parameter(0)
+  indices = s32[8,2]{1,0} parameter(1)
+  updates = f32[8,1,1]{2,1,0} parameter(2)
+  ROOT s = f32[10,8]{1,0} scatter(operand, indices, updates),
+    update_window_dims={1,2}, inserted_window_dims={},
+    scatter_dims_to_operand_dims={0,1}, index_vector_dim=1, to_apply=add_fn
+}
+
+ENTRY main {
+  operand = f32[10,8]{1,0} parameter(0)
+  // Includes duplicates and OOB indices in either or both dimensions.
+  indices = s32[8,2]{1,0} constant({
+    {0,0},{3,5},{0,0},{9,7},{-1,2},{4,8},{10,-3},{3,5}})
+  updates = f32[8,1,1]{2,1,0} parameter(1)
+  ROOT triton_fusion = f32[10,8]{1,0} fusion(operand, indices, updates),
+    kind=kCustom, calls=fusion, backend_config={
+      "fusion_backend_config":{
+        "kind":"__triton",
+        "block_level_fusion_config":{
+          "output_tiles":[{"sizes":["1","1"]}],
+          "sequential_tile_sizes":["4"],
+          "num_warps":"4",
+          "num_ctas":"1",
+          "num_stages":"1"}}}
+}
+
+// CHECK-XTILE-LABEL: xtile.entry_func @triton_fn(
+// CHECK-XTILE-SAME: %{{[^:]+}}: memref<10x8xf32>,
+// CHECK-XTILE-SAME: %[[IDX:[^:]+]]: memref<8x2xi32>,
+// CHECK-XTILE-SAME: %[[UPD:[^:]+]]: memref<8x1x1xf32>,
+// CHECK-XTILE-SAME: %[[OUT:[^:]+]]: memref<10x8xf32>
+
+// CHECK-XTILE: scf.for
+// CHECK-XTILE:   %[[IDX_TILE:.*]] = xtile.extract %[[IDX]][{{[^]]*}}] [4, 2]
+// CHECK-XTILE-SAME: [1, 1] : memref<8x2xi32> -> tensor<4x2xi32>
+
+// CHECK-XTILE:   %[[UPD_TILE:.*]] = xtile.extract %[[UPD]][{{[^]]*}}]
+// CHECK-XTILE-SAME: [4, 1, 1] [1, 1, 1]
+// CHECK-XTILE-SAME: : memref<8x1x1xf32> -> tensor<4x1x1xf32>
+
+// CHECK-XTILE:   %[[S0:.*]] = stablehlo.slice %[[IDX_TILE]] [0:4, 0:1]
+// CHECK-XTILE-SAME: : (tensor<4x2xi32>) -> tensor<4x1xi32>
+// CHECK-XTILE:   %[[I0:.*]] = stablehlo.reshape %[[S0]]
+// CHECK-XTILE-SAME: : (tensor<4x1xi32>) -> tensor<4xi32>
+
+// CHECK-XTILE:   %[[S1:.*]] = stablehlo.slice %[[IDX_TILE]] [0:4, 1:2]
+// CHECK-XTILE-SAME: : (tensor<4x2xi32>) -> tensor<4x1xi32>
+// CHECK-XTILE:   %[[I1:.*]] = stablehlo.reshape %[[S1]]
+// CHECK-XTILE-SAME: : (tensor<4x1xi32>) -> tensor<4xi32>
+
+// CHECK-XTILE:   xtile.scatter %[[UPD_TILE]] into %[[OUT]][%[[I0]], %[[I1]]
+// CHECK-XTILE-SAME: : tensor<4xi32>, tensor<4xi32>]
+// CHECK-XTILE-SAME: : tensor<4x1x1xf32> -> memref<10x8xf32>
+// CHECK-XTILE:     ^bb0(%[[CUR:[^:]+]]: tensor<f32>,
+// CHECK-XTILE-SAME: %[[NEW:[^:]+]]: tensor<f32>):
+// CHECK-XTILE:       %[[SUM:.*]] = stablehlo.add %[[CUR]], %[[NEW]]
+// CHECK-XTILE-SAME: : tensor<f32>
+// CHECK-XTILE:       xtile.yield %[[SUM]] : tensor<f32>
+
+// CHECK-LABEL: xtile.entry_func @triton_fn(
+// CHECK-SAME: %{{[^:]+}}: memref<10x8xf32>,
+// CHECK-SAME: %[[IDX:[^:]+]]: memref<8x2xi32>,
+// CHECK-SAME: %[[UPD:[^:]+]]: memref<8x1x1xf32>,
+// CHECK-SAME: %[[OUT:[^:]+]]: memref<10x8xf32>
+
+// CHECK-DAG: %[[C0:.*]] = arith.constant 0 : index
+// CHECK-DAG: %[[C2:.*]] = arith.constant 2 : index
+// CHECK-DAG: %[[C1:.*]] = arith.constant 1 : index
+// CHECK: scf.for %{{[^ ]+}} = %[[C0]] to %[[C2]] step %[[C1]]
+// CHECK:   %[[IDX_TILE:.*]] = xtile.extract %[[IDX]][{{[^]]*}}] [4, 2] [1, 1]
+// CHECK-SAME: : memref<8x2xi32> -> tensor<4x2xi32>
+
+// CHECK:   %[[UPD_TILE:.*]] = xtile.extract %[[UPD]][{{[^]]*}}] [4, 1, 1]
+// CHECK-SAME: [1, 1, 1] : memref<8x1x1xf32> -> tensor<4x1x1xf32>
+
+// CHECK:   %[[I0:[^,]+]], %[[I1:.*]] = tt.split %[[IDX_TILE]]
+// CHECK-SAME: : tensor<4x2xi32> -> tensor<4xi32>
+
+// CHECK:   xtile.scatter %[[UPD_TILE]] into %[[OUT]][%[[I0]], %[[I1]]
+// CHECK-SAME: : tensor<4xi32>, tensor<4xi32>]
+// CHECK-SAME: : tensor<4x1x1xf32> -> memref<10x8xf32>
+// CHECK:     ^bb0(%{{[^:]+}}: tensor<f32>, %{{[^:]+}}: tensor<f32>):
+// CHECK:       arith.addf
+// CHECK:       xtile.yield %{{.*}} : tensor<f32>

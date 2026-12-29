@@ -91,7 +91,6 @@ deviceless_tests = [
     "reduce_window/reduce_window_unit_window.hlo",
     "scatter/scatter_fused_operand_rejected.hlo",
     "scatter/scatter_mixed_types_rejected.hlo",
-    "scatter/scatter_multi_dim_rejected.hlo",
     "scatter/scatter_partial_slice_unaligned_rejected.hlo",
     "scatter/scatter_pred_combiner_rejected.hlo",
     "scatter/scatter_shared_operand_rejected.hlo",
