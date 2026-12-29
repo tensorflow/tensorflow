@@ -105,7 +105,8 @@ def _SparseReduceSumGrad(op: ops.Operation, out_grad):
   sp_shape = op.inputs[2]
   output_shape_kept_dims = math_ops.reduced_shape(sp_shape, op.inputs[3])
   out_grad_reshaped = array_ops.reshape(out_grad, output_shape_kept_dims)
-  scale = sp_shape // math_ops.cast(output_shape_kept_dims, dtypes.int64)
+  scale = sp_shape // math_ops.maximum(
+      math_ops.cast(output_shape_kept_dims, dtypes.int64), 1)
   # (sparse_indices, sparse_values, sparse_shape, reduction_axes)
   return (None, array_ops.gather_nd(out_grad_reshaped,
                                     sp_indices // scale), None, None)

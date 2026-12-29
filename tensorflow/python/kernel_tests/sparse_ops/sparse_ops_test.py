@@ -16,6 +16,7 @@
 
 import numpy as np
 
+from tensorflow.python.eager import backprop
 from tensorflow.python.eager import def_function
 from tensorflow.python.framework import constant_op
 from tensorflow.python.framework import dtypes
@@ -911,6 +912,24 @@ class SparseReduceTest(test_util.TensorFlowTestCase):
             sp_t.values, (nnz,), reduced,
             self.evaluate(reduced).shape)
         self.assertLess(err, 1e-3)
+
+  @test_util.run_in_graph_and_eager_modes
+  def testGradientEmptyDimension(self):
+    @def_function.function
+    def grad_fn(values):
+      with backprop.GradientTape() as tape:
+        tape.watch(values)
+        sp_t = sparse_tensor.SparseTensor(
+            indices=constant_op.constant(np.zeros((0, 2)), dtypes.int64),
+            values=values,
+            dense_shape=constant_op.constant([0, 2], dtypes.int64))
+        reduced = sparse_ops.sparse_reduce_sum(sp_t, axis=1)
+      return tape.gradient(reduced, values)
+
+    with self.cached_session():
+      grad = self.evaluate(
+          grad_fn(constant_op.constant([], dtype=dtypes.float32)))
+    self.assertAllEqual(np.zeros((0,), dtype=np.float32), grad)
 
   def _testSparseReduceShape(self, sp_t, reduction_axes, ndims, keep_dims,
                              do_sum):
