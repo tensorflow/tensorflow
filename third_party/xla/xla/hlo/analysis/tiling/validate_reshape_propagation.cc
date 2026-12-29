@@ -35,7 +35,7 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
-#include "mlir/IR/MLIRContext.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/analysis/symbolic_map.h"
 #include "xla/hlo/analysis/tiling/test_utils.h"
@@ -127,7 +127,7 @@ struct TileConfig {
 
 absl::Status ValidateConfig(const Shape& from_shape, const Shape& to_shape,
                             const HloInstruction* reshape,
-                            mlir::MLIRContext* mlir_context,
+                            SymbolicExprContext* symbolic_expr_context,
                             const TileConfig& config, ValidationStats& stats) {
   // To understand if concrete tile propagation is correct or produces
   // false positive or negative we propagate the tile symbolically and
@@ -140,22 +140,22 @@ absl::Status ValidateConfig(const Shape& from_shape, const Shape& to_shape,
   ABSL_ASSIGN_OR_RETURN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(reshape),
-                          mlir_context));
+                          symbolic_expr_context));
 
   llvm::SmallVector<DimTile> output_tiles;
   output_tiles.reserve(rank);
   for (int i = 0; i < rank; ++i) {
-    SymbolicExpr tid = CreateDimExpr(i, mlir_context);
-    SymbolicExpr tile_size = CreateSymbolExpr(i, mlir_context);
+    SymbolicExpr tid = CreateDimExpr(i, symbolic_expr_context);
+    SymbolicExpr tile_size = CreateSymbolExpr(i, symbolic_expr_context);
     output_tiles.push_back(DimTile{
         /* offset= */
-        CreateSymbolicConstant(config.offsets[i], mlir_context) +
+        CreateSymbolicConstant(config.offsets[i], symbolic_expr_context) +
             tid * tile_size,
         /* size= */ tile_size,
         /* stride= */
-        CreateSymbolicConstant(config.strides[i], mlir_context),
+        CreateSymbolicConstant(config.strides[i], symbolic_expr_context),
         /* upper_bound= */
-        CreateSymbolicConstant(config.upper_bounds[i], mlir_context)});
+        CreateSymbolicConstant(config.upper_bounds[i], symbolic_expr_context)});
   }
   OpTile output_tile(*tiling_space, std::move(output_tiles));
   ABSL_ASSIGN_OR_RETURN(
@@ -168,7 +168,7 @@ absl::Status ValidateConfig(const Shape& from_shape, const Shape& to_shape,
   ABSL_ASSIGN_OR_RETURN(
       std::unique_ptr<TilingSpace> concrete_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(reshape),
-                          mlir_context));
+                          symbolic_expr_context));
   ABSL_RETURN_IF_ERROR(concrete_space->AssignTileSizes(config.sizes));
   llvm::DenseMap<SymbolicExpr, SymbolicExpr> replacement_map =
       GetTileSizeReplacementMap(*concrete_space);
@@ -227,7 +227,7 @@ void ProcessReshape(const Shape& from_shape, const Shape& to_shape,
   std::cout << "============================================================="
                "=====\n";
 
-  mlir::MLIRContext mlir_context;
+  SymbolicExprContext symbolic_expr_context;
   HloComputation::Builder builder("entry");
   HloInstruction* p0 = builder.AddInstruction(
       HloInstruction::CreateParameter(0, to_shape, "p0"));
@@ -271,8 +271,8 @@ void ProcessReshape(const Shape& from_shape, const Shape& to_shape,
 
   auto run_loops = [&](auto self, int dim_idx) -> void {
     if (dim_idx == rank) {
-      absl::Status status = ValidateConfig(from_shape, to_shape, reshape,
-                                           &mlir_context, config, stats);
+      absl::Status status = ValidateConfig(
+          from_shape, to_shape, reshape, &symbolic_expr_context, config, stats);
       if (!status.ok()) {
         LOG(ERROR) << status.message() << "\n";
       }

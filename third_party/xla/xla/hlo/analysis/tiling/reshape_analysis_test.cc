@@ -25,7 +25,7 @@ limitations under the License.
 #include <gtest/gtest.h>
 #include "absl/log/check.h"
 #include "absl/status/statusor.h"
-#include "mlir/IR/MLIRContext.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/interval.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/analysis/symbolic_map.h"
@@ -134,10 +134,6 @@ INSTANTIATE_TEST_SUITE_P(
 
 class CollapseReshapeConstraintTest : public HloHardwareIndependentTestBase {
  public:
-  CollapseReshapeConstraintTest() {
-    RegisterSymbolicExprStorage(&mlir_context_);
-  }
-
   std::unique_ptr<TilingSpace> CreateTwoDimTilingSpace() {
     absl::StatusOr<std::unique_ptr<VerifiedHloModule>> module =
         ParseAndReturnVerifiedModule(R"(
@@ -152,7 +148,7 @@ class CollapseReshapeConstraintTest : public HloHardwareIndependentTestBase {
     auto fusion_adaptor = HloFusionAdaptor::ForInstruction(
         module_->entry_computation()->root_instruction());
     absl::StatusOr<std::unique_ptr<TilingSpace>> tiling_space =
-        TilingSpace::Create(*fusion_adaptor, &mlir_context_);
+        TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_);
     CHECK_OK(tiling_space);
     return *std::move(tiling_space);
   }
@@ -160,21 +156,22 @@ class CollapseReshapeConstraintTest : public HloHardwareIndependentTestBase {
   DimTile MakeDimTile(SymbolicExpr size, int64_t upper_bound,
                       int64_t stride = 1) {
     return DimTile{
-        /*offset=*/CreateSymbolicConstant(0, &mlir_context_),
+        /*offset=*/CreateSymbolicConstant(0, &symbolic_expr_context_),
         /*size=*/size,
-        /*stride=*/CreateSymbolicConstant(stride, &mlir_context_),
-        /*upper_bound=*/CreateSymbolicConstant(upper_bound, &mlir_context_),
+        /*stride=*/CreateSymbolicConstant(stride, &symbolic_expr_context_),
+        /*upper_bound=*/
+        CreateSymbolicConstant(upper_bound, &symbolic_expr_context_),
     };
   }
 
-  mlir::MLIRContext mlir_context_;
+  SymbolicExprContext symbolic_expr_context_;
   std::unique_ptr<VerifiedHloModule> module_;
 };
 
 TEST_F(CollapseReshapeConstraintTest, PositiveConstantInnerDimMatchesFullDim) {
   std::unique_ptr<TilingSpace> tiling_space = CreateTwoDimTilingSpace();
-  SymbolicExpr ts0 = CreateSymbolExpr(0, &mlir_context_);
-  SymbolicExpr const4 = CreateSymbolicConstant(4, &mlir_context_);
+  SymbolicExpr ts0 = CreateSymbolExpr(0, &symbolic_expr_context_);
+  SymbolicExpr const4 = CreateSymbolicConstant(4, &symbolic_expr_context_);
   std::vector<DimTile> source_tiles = {MakeDimTile(ts0, 8),
                                        MakeDimTile(const4, 4)};
 
@@ -189,8 +186,8 @@ TEST_F(CollapseReshapeConstraintTest, PositiveConstantInnerDimMatchesFullDim) {
 
 TEST_F(CollapseReshapeConstraintTest, PositiveConstantInnerDimIsPartial) {
   std::unique_ptr<TilingSpace> tiling_space = CreateTwoDimTilingSpace();
-  SymbolicExpr ts0 = CreateSymbolExpr(0, &mlir_context_);
-  SymbolicExpr const2 = CreateSymbolicConstant(2, &mlir_context_);
+  SymbolicExpr ts0 = CreateSymbolExpr(0, &symbolic_expr_context_);
+  SymbolicExpr const2 = CreateSymbolicConstant(2, &symbolic_expr_context_);
   std::vector<DimTile> source_tiles = {MakeDimTile(ts0, 8),
                                        MakeDimTile(const2, 4)};
 
@@ -205,8 +202,8 @@ TEST_F(CollapseReshapeConstraintTest, PositiveConstantInnerDimIsPartial) {
 
 TEST_F(CollapseReshapeConstraintTest, PositiveConstantOuterDimIsPartial) {
   std::unique_ptr<TilingSpace> tiling_space = CreateTwoDimTilingSpace();
-  SymbolicExpr const2 = CreateSymbolicConstant(2, &mlir_context_);
-  SymbolicExpr ts1 = CreateSymbolExpr(1, &mlir_context_);
+  SymbolicExpr const2 = CreateSymbolicConstant(2, &symbolic_expr_context_);
+  SymbolicExpr ts1 = CreateSymbolExpr(1, &symbolic_expr_context_);
   std::vector<DimTile> source_tiles = {MakeDimTile(const2, 8),
                                        MakeDimTile(ts1, 4)};
 
@@ -221,8 +218,8 @@ TEST_F(CollapseReshapeConstraintTest, PositiveConstantOuterDimIsPartial) {
 
 TEST_F(CollapseReshapeConstraintTest, SkipsWhenOuterDimHasNonUnitStride) {
   std::unique_ptr<TilingSpace> tiling_space = CreateTwoDimTilingSpace();
-  SymbolicExpr ts0 = CreateSymbolExpr(0, &mlir_context_);
-  SymbolicExpr ts1 = CreateSymbolExpr(1, &mlir_context_);
+  SymbolicExpr ts0 = CreateSymbolExpr(0, &symbolic_expr_context_);
+  SymbolicExpr ts1 = CreateSymbolExpr(1, &symbolic_expr_context_);
   std::vector<DimTile> source_tiles = {
       MakeDimTile(ts0, /*upper_bound=*/8, /*stride=*/2),
       MakeDimTile(ts1, /*upper_bound=*/4)};
@@ -235,8 +232,6 @@ TEST_F(CollapseReshapeConstraintTest, SkipsWhenOuterDimHasNonUnitStride) {
 
 class ExpandReshapeConstraintTest : public HloHardwareIndependentTestBase {
  public:
-  ExpandReshapeConstraintTest() { RegisterSymbolicExprStorage(&mlir_context_); }
-
   std::unique_ptr<TilingSpace> CreateOneDimTilingSpace() {
     absl::StatusOr<std::unique_ptr<VerifiedHloModule>> module =
         ParseAndReturnVerifiedModule(R"(
@@ -251,24 +246,24 @@ class ExpandReshapeConstraintTest : public HloHardwareIndependentTestBase {
     auto fusion_adaptor = HloFusionAdaptor::ForInstruction(
         module_->entry_computation()->root_instruction());
     absl::StatusOr<std::unique_ptr<TilingSpace>> tiling_space =
-        TilingSpace::Create(*fusion_adaptor, &mlir_context_);
+        TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_);
     CHECK_OK(tiling_space);
     return *std::move(tiling_space);
   }
 
-  mlir::MLIRContext mlir_context_;
+  SymbolicExprContext symbolic_expr_context_;
   std::unique_ptr<VerifiedHloModule> module_;
 };
 
 TEST_F(ExpandReshapeConstraintTest, SkipsWhenStrideIsNonUnit) {
   std::unique_ptr<TilingSpace> tiling_space = CreateOneDimTilingSpace();
-  SymbolicExpr tid0 = CreateDimExpr(0, &mlir_context_);
-  SymbolicExpr ts0 = CreateSymbolExpr(0, &mlir_context_);
+  SymbolicExpr tid0 = CreateDimExpr(0, &symbolic_expr_context_);
+  SymbolicExpr ts0 = CreateSymbolExpr(0, &symbolic_expr_context_);
   DimTile source_dt{
       /*offset=*/tid0 * ts0,
       /*size=*/ts0,
-      /*stride=*/CreateSymbolicConstant(2, &mlir_context_),
-      /*upper_bound=*/CreateSymbolicConstant(12, &mlir_context_),
+      /*stride=*/CreateSymbolicConstant(2, &symbolic_expr_context_),
+      /*upper_bound=*/CreateSymbolicConstant(12, &symbolic_expr_context_),
   };
 
   AddExpandReshapeConstraint(*tiling_space, /*source_dim_size=*/12, source_dt,
@@ -280,13 +275,14 @@ TEST_F(ExpandReshapeConstraintTest, SkipsWhenStrideIsNonUnit) {
 
 TEST_F(ExpandReshapeConstraintTest, SkipsWhenOffsetIsNonCanonical) {
   std::unique_ptr<TilingSpace> tiling_space = CreateOneDimTilingSpace();
-  SymbolicExpr tid0 = CreateDimExpr(0, &mlir_context_);
-  SymbolicExpr ts0 = CreateSymbolExpr(0, &mlir_context_);
+  SymbolicExpr tid0 = CreateDimExpr(0, &symbolic_expr_context_);
+  SymbolicExpr ts0 = CreateSymbolExpr(0, &symbolic_expr_context_);
   DimTile source_dt{
-      /*offset=*/tid0 * ts0 + CreateSymbolicConstant(1, &mlir_context_),
+      /*offset=*/tid0 * ts0 +
+          CreateSymbolicConstant(1, &symbolic_expr_context_),
       /*size=*/ts0,
-      /*stride=*/CreateSymbolicConstant(1, &mlir_context_),
-      /*upper_bound=*/CreateSymbolicConstant(12, &mlir_context_),
+      /*stride=*/CreateSymbolicConstant(1, &symbolic_expr_context_),
+      /*upper_bound=*/CreateSymbolicConstant(12, &symbolic_expr_context_),
   };
 
   AddExpandReshapeConstraint(*tiling_space, /*source_dim_size=*/12, source_dt,
@@ -298,13 +294,13 @@ TEST_F(ExpandReshapeConstraintTest, SkipsWhenOffsetIsNonCanonical) {
 
 TEST_F(ExpandReshapeConstraintTest, SkipsWhenSourceConstraintRestrictsDomain) {
   std::unique_ptr<TilingSpace> tiling_space = CreateOneDimTilingSpace();
-  SymbolicExpr tid0 = CreateDimExpr(0, &mlir_context_);
-  SymbolicExpr ts0 = CreateSymbolExpr(0, &mlir_context_);
+  SymbolicExpr tid0 = CreateDimExpr(0, &symbolic_expr_context_);
+  SymbolicExpr ts0 = CreateSymbolExpr(0, &symbolic_expr_context_);
   DimTile source_dt{
       /*offset=*/tid0 * ts0,
       /*size=*/ts0,
-      /*stride=*/CreateSymbolicConstant(1, &mlir_context_),
-      /*upper_bound=*/CreateSymbolicConstant(12, &mlir_context_),
+      /*stride=*/CreateSymbolicConstant(1, &symbolic_expr_context_),
+      /*upper_bound=*/CreateSymbolicConstant(12, &symbolic_expr_context_),
   };
   std::vector<std::pair<SymbolicExpr, Interval>> source_constraints = {
       {tid0 * ts0, Interval{0, 5}}};

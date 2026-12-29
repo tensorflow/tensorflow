@@ -24,7 +24,7 @@ limitations under the License.
 #include "absl/hash/hash.h"
 #include "absl/strings/str_cat.h"
 #include "llvm/ADT/DenseMap.h"
-#include "mlir/IR/MLIRContext.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing_test_utils.h"
 #include "xla/hlo/analysis/interval.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
@@ -43,8 +43,7 @@ using ::testing::IsEmpty;
 
 class TileTest : public HloHardwareIndependentTestBase {
  public:
-  TileTest() { RegisterSymbolicExprStorage(&mlir_context_); }
-  mlir::MLIRContext mlir_context_;
+  SymbolicExprContext symbolic_expr_context_;
 };
 
 std::unique_ptr<TilingSpace> GetFakeTilingSpace(int64_t num_dims,
@@ -64,14 +63,14 @@ TEST_F(TileTest, StringFormat) {
   std::unique_ptr<TilingSpace> tiling_space =
       GetFakeTilingSpace(/*num_dims=*/2, /*num_rt_vars=*/1);
 
-  SymbolicExpr tid0 = CreateDimExpr(0, &mlir_context_);
-  SymbolicExpr tid1 = CreateDimExpr(1, &mlir_context_);
-  SymbolicExpr ts0 = CreateSymbolExpr(0, &mlir_context_);
-  SymbolicExpr ts1 = CreateSymbolExpr(1, &mlir_context_);
-  SymbolicExpr rt = CreateSymbolExpr(2, &mlir_context_);
-  auto c1 = CreateSymbolicConstant(1, &mlir_context_);
-  auto c16 = CreateSymbolicConstant(16, &mlir_context_);
-  auto c32 = CreateSymbolicConstant(32, &mlir_context_);
+  SymbolicExpr tid0 = CreateDimExpr(0, &symbolic_expr_context_);
+  SymbolicExpr tid1 = CreateDimExpr(1, &symbolic_expr_context_);
+  SymbolicExpr ts0 = CreateSymbolExpr(0, &symbolic_expr_context_);
+  SymbolicExpr ts1 = CreateSymbolExpr(1, &symbolic_expr_context_);
+  SymbolicExpr rt = CreateSymbolExpr(2, &symbolic_expr_context_);
+  auto c1 = CreateSymbolicConstant(1, &symbolic_expr_context_);
+  auto c16 = CreateSymbolicConstant(16, &symbolic_expr_context_);
+  auto c32 = CreateSymbolicConstant(32, &symbolic_expr_context_);
 
   OpTile tile{*tiling_space,
               {DimTile{tid0 * ts0, ts0, c1, c16},
@@ -87,10 +86,10 @@ TEST_F(TileTest, StringFormat) {
 }
 
 TEST_F(TileTest, DimTileToString) {
-  auto c0 = CreateSymbolicConstant(0, &mlir_context_);
-  auto c4 = CreateSymbolicConstant(4, &mlir_context_);
-  auto c1 = CreateSymbolicConstant(1, &mlir_context_);
-  auto c12 = CreateSymbolicConstant(12, &mlir_context_);
+  auto c0 = CreateSymbolicConstant(0, &symbolic_expr_context_);
+  auto c4 = CreateSymbolicConstant(4, &symbolic_expr_context_);
+  auto c1 = CreateSymbolicConstant(1, &symbolic_expr_context_);
+  auto c12 = CreateSymbolicConstant(12, &symbolic_expr_context_);
 
   DimTile dim_tile{c0, c4, c1, c12};
   EXPECT_EQ(dim_tile.ToString(),
@@ -105,13 +104,14 @@ TEST_F(TileTest, CloneWithNewTilingSpaceWorksCorrectly) {
   std::unique_ptr<TilingSpace> space2 =
       GetFakeTilingSpace(/*num_dims=*/1, /*num_rt_vars=*/0);
 
-  auto c0 = CreateSymbolicConstant(0, &mlir_context_);
-  auto c8 = CreateSymbolicConstant(8, &mlir_context_);
-  auto c1 = CreateSymbolicConstant(1, &mlir_context_);
-  auto c16 = CreateSymbolicConstant(16, &mlir_context_);
+  auto c0 = CreateSymbolicConstant(0, &symbolic_expr_context_);
+  auto c8 = CreateSymbolicConstant(8, &symbolic_expr_context_);
+  auto c1 = CreateSymbolicConstant(1, &symbolic_expr_context_);
+  auto c16 = CreateSymbolicConstant(16, &symbolic_expr_context_);
 
   OpTile tile{*space1, {DimTile{c0, c8, c1, c16}}};
-  tile.AddConstraint(CreateDimExpr(0, &mlir_context_), Interval{0, 10});
+  tile.AddConstraint(CreateDimExpr(0, &symbolic_expr_context_),
+                     Interval{0, 10});
   EXPECT_EQ(&tile.tiling_space(), space1.get());
 
   OpTile cloned_tile = tile.CloneWithNewTilingSpace(*space2);
@@ -124,11 +124,11 @@ TEST_F(TileTest, CloneWithNewTilingSpaceWorksCorrectly) {
 TEST_F(TileTest, ConstraintsAreUsedInEqualityAndHash) {
   std::unique_ptr<TilingSpace> space =
       GetFakeTilingSpace(/*num_dims=*/1, /*num_rt_vars=*/0);
-  SymbolicExpr tid0 = CreateDimExpr(0, &mlir_context_);
-  auto c0 = CreateSymbolicConstant(0, &mlir_context_);
-  auto c8 = CreateSymbolicConstant(8, &mlir_context_);
-  auto c1 = CreateSymbolicConstant(1, &mlir_context_);
-  auto c16 = CreateSymbolicConstant(16, &mlir_context_);
+  SymbolicExpr tid0 = CreateDimExpr(0, &symbolic_expr_context_);
+  auto c0 = CreateSymbolicConstant(0, &symbolic_expr_context_);
+  auto c8 = CreateSymbolicConstant(8, &symbolic_expr_context_);
+  auto c1 = CreateSymbolicConstant(1, &symbolic_expr_context_);
+  auto c16 = CreateSymbolicConstant(16, &symbolic_expr_context_);
 
   OpTile tile{*space, {DimTile{c0, c8, c1, c16}}};
   EXPECT_EQ(tile.num_constraints(), 0);
@@ -169,11 +169,11 @@ TEST_F(TileTest, ConstraintsAreUsedInEqualityAndHash) {
 TEST_F(TileTest, ReplaceWithConstraints) {
   std::unique_ptr<TilingSpace> space =
       GetFakeTilingSpace(/*num_dims=*/1, /*num_rt_vars=*/0);
-  SymbolicExpr tid0 = CreateDimExpr(0, &mlir_context_);
-  SymbolicExpr ts0 = CreateSymbolExpr(0, &mlir_context_);
-  auto c1 = CreateSymbolicConstant(1, &mlir_context_);
-  auto c16 = CreateSymbolicConstant(16, &mlir_context_);
-  auto c10 = CreateSymbolicConstant(10, &mlir_context_);
+  SymbolicExpr tid0 = CreateDimExpr(0, &symbolic_expr_context_);
+  SymbolicExpr ts0 = CreateSymbolExpr(0, &symbolic_expr_context_);
+  auto c1 = CreateSymbolicConstant(1, &symbolic_expr_context_);
+  auto c16 = CreateSymbolicConstant(16, &symbolic_expr_context_);
+  auto c10 = CreateSymbolicConstant(10, &symbolic_expr_context_);
 
   OpTile tile{*space, {DimTile{tid0 * ts0, ts0, c1, c16}}};
   tile.AddConstraint(tid0 * ts0, Interval{0, 9});
@@ -192,13 +192,13 @@ TEST_F(TileTest, ReplaceWithConstraints) {
 TEST_F(TileTest, DependsOnVariablesIncludesConstraints) {
   std::unique_ptr<TilingSpace> space =
       GetFakeTilingSpace(/*num_dims=*/2, /*num_rt_vars=*/1);
-  SymbolicExpr tid0 = CreateDimExpr(0, &mlir_context_);
-  SymbolicExpr tid1 = CreateDimExpr(1, &mlir_context_);
-  SymbolicExpr ts0 = CreateSymbolExpr(0, &mlir_context_);
-  SymbolicExpr ts1 = CreateSymbolExpr(1, &mlir_context_);
-  SymbolicExpr rt0 = CreateSymbolExpr(2, &mlir_context_);
-  auto c1 = CreateSymbolicConstant(1, &mlir_context_);
-  auto c16 = CreateSymbolicConstant(16, &mlir_context_);
+  SymbolicExpr tid0 = CreateDimExpr(0, &symbolic_expr_context_);
+  SymbolicExpr tid1 = CreateDimExpr(1, &symbolic_expr_context_);
+  SymbolicExpr ts0 = CreateSymbolExpr(0, &symbolic_expr_context_);
+  SymbolicExpr ts1 = CreateSymbolExpr(1, &symbolic_expr_context_);
+  SymbolicExpr rt0 = CreateSymbolExpr(2, &symbolic_expr_context_);
+  auto c1 = CreateSymbolicConstant(1, &symbolic_expr_context_);
+  auto c16 = CreateSymbolicConstant(16, &symbolic_expr_context_);
 
   OpTile tile{*space, {DimTile{tid0 * ts0, ts0, c1, c16}}};
   EXPECT_FALSE(tile.DependsOnVariables({}));
@@ -216,12 +216,12 @@ TEST_F(TileTest, DependsOnVariablesIncludesConstraints) {
 TEST_F(TileTest, ToStringWithMultipleConstraints) {
   std::unique_ptr<TilingSpace> space =
       GetFakeTilingSpace(/*num_dims=*/2, /*num_rt_vars=*/0);
-  SymbolicExpr tid0 = CreateDimExpr(0, &mlir_context_);
-  SymbolicExpr tid1 = CreateDimExpr(1, &mlir_context_);
-  auto c0 = CreateSymbolicConstant(0, &mlir_context_);
-  auto c8 = CreateSymbolicConstant(8, &mlir_context_);
-  auto c1 = CreateSymbolicConstant(1, &mlir_context_);
-  auto c16 = CreateSymbolicConstant(16, &mlir_context_);
+  SymbolicExpr tid0 = CreateDimExpr(0, &symbolic_expr_context_);
+  SymbolicExpr tid1 = CreateDimExpr(1, &symbolic_expr_context_);
+  auto c0 = CreateSymbolicConstant(0, &symbolic_expr_context_);
+  auto c8 = CreateSymbolicConstant(8, &symbolic_expr_context_);
+  auto c1 = CreateSymbolicConstant(1, &symbolic_expr_context_);
+  auto c16 = CreateSymbolicConstant(16, &symbolic_expr_context_);
 
   OpTile tile{*space, {DimTile{c0, c8, c1, c16}}};
   tile.AddConstraint(tid0, Interval{0, 5});
@@ -235,13 +235,13 @@ TEST_F(TileTest, ToStringWithMultipleConstraints) {
 TEST_F(TileTest, ConvertTileExprToTileSizeExpr) {
   std::unique_ptr<TilingSpace> space =
       GetFakeTilingSpace(/*num_dims=*/2, /*num_rt_vars=*/1);
-  SymbolicExpr tid0 = CreateDimExpr(0, &mlir_context_);
-  SymbolicExpr ts0 = CreateSymbolExpr(0, &mlir_context_);
-  SymbolicExpr ts1 = CreateSymbolExpr(1, &mlir_context_);
-  SymbolicExpr rt0 = CreateSymbolExpr(2, &mlir_context_);
-  SymbolicExpr v0 = CreateSymbolicVariable(0, &mlir_context_);
-  SymbolicExpr v1 = CreateSymbolicVariable(1, &mlir_context_);
-  SymbolicExpr c16 = CreateSymbolicConstant(16, &mlir_context_);
+  SymbolicExpr tid0 = CreateDimExpr(0, &symbolic_expr_context_);
+  SymbolicExpr ts0 = CreateSymbolExpr(0, &symbolic_expr_context_);
+  SymbolicExpr ts1 = CreateSymbolExpr(1, &symbolic_expr_context_);
+  SymbolicExpr rt0 = CreateSymbolExpr(2, &symbolic_expr_context_);
+  SymbolicExpr v0 = CreateSymbolicVariable(0, &symbolic_expr_context_);
+  SymbolicExpr v1 = CreateSymbolicVariable(1, &symbolic_expr_context_);
+  SymbolicExpr c16 = CreateSymbolicConstant(16, &symbolic_expr_context_);
 
   EXPECT_EQ(ConvertTileExprToTileSizeExpr(ts0, *space), v0);
   EXPECT_EQ(ConvertTileExprToTileSizeExpr(ts0 * 2 + ts1, *space), v0 * 2 + v1);
@@ -259,13 +259,13 @@ TEST_F(TileTest, ConvertTileExprToTileSizeExpr) {
 TEST_F(TileTest, SimplifyCanonicalizesStrideForSizeOne) {
   std::unique_ptr<TilingSpace> space =
       GetFakeTilingSpace(/*num_dims=*/1, /*num_rt_vars=*/0);
-  SymbolicExpr tid0 = CreateDimExpr(0, &mlir_context_);
-  SymbolicExpr ts0 = CreateSymbolExpr(0, &mlir_context_);
-  SymbolicExpr c0 = CreateSymbolicConstant(0, &mlir_context_);
-  SymbolicExpr c1 = CreateSymbolicConstant(1, &mlir_context_);
-  SymbolicExpr c2 = CreateSymbolicConstant(2, &mlir_context_);
-  SymbolicExpr c4 = CreateSymbolicConstant(4, &mlir_context_);
-  SymbolicExpr c16 = CreateSymbolicConstant(16, &mlir_context_);
+  SymbolicExpr tid0 = CreateDimExpr(0, &symbolic_expr_context_);
+  SymbolicExpr ts0 = CreateSymbolExpr(0, &symbolic_expr_context_);
+  SymbolicExpr c0 = CreateSymbolicConstant(0, &symbolic_expr_context_);
+  SymbolicExpr c1 = CreateSymbolicConstant(1, &symbolic_expr_context_);
+  SymbolicExpr c2 = CreateSymbolicConstant(2, &symbolic_expr_context_);
+  SymbolicExpr c4 = CreateSymbolicConstant(4, &symbolic_expr_context_);
+  SymbolicExpr c16 = CreateSymbolicConstant(16, &symbolic_expr_context_);
 
   // DimTile::Simplify normalizes positive stride > 1 to 1 when size == 1.
   DimTile dim_tile{tid0 * c2, c1, c4, c16};
@@ -304,15 +304,15 @@ TEST_F(TileTest, SimplifyCanonicalizesStrideForSizeOneWhenDomainIsEmpty) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   // Concrete tiling space: tid_0 is in [0, 3].
   ASSERT_OK(space->AssignTileSizes({4}));
 
-  SymbolicExpr tid0 = CreateDimExpr(0, &mlir_context_);
-  SymbolicExpr c1 = CreateSymbolicConstant(1, &mlir_context_);
-  SymbolicExpr c2 = CreateSymbolicConstant(2, &mlir_context_);
-  SymbolicExpr c4 = CreateSymbolicConstant(4, &mlir_context_);
-  SymbolicExpr c16 = CreateSymbolicConstant(16, &mlir_context_);
+  SymbolicExpr tid0 = CreateDimExpr(0, &symbolic_expr_context_);
+  SymbolicExpr c1 = CreateSymbolicConstant(1, &symbolic_expr_context_);
+  SymbolicExpr c2 = CreateSymbolicConstant(2, &symbolic_expr_context_);
+  SymbolicExpr c4 = CreateSymbolicConstant(4, &symbolic_expr_context_);
+  SymbolicExpr c16 = CreateSymbolicConstant(16, &symbolic_expr_context_);
 
   // Constraint `tid_0 in [10, 20]` is infeasible with `tid_0 in [0, 3]`, so
   // `SimplifyExpressions` returns `is_known_empty == true` and leaves
@@ -336,12 +336,12 @@ TEST_F(TileTest, WindowDimIdsDerivedFromTilingSpace) {
   space->AppendDimension(nullptr, /*dim_position=*/2, /*dim_size=*/3,
                          TilingSpace::DimensionSemantics::kWindowIndex);
 
-  SymbolicExpr tid1 = CreateDimExpr(1, &mlir_context_);
-  SymbolicExpr tid2 = CreateDimExpr(2, &mlir_context_);
-  SymbolicExpr ts1 = CreateSymbolExpr(1, &mlir_context_);
-  SymbolicExpr c1 = CreateSymbolicConstant(1, &mlir_context_);
-  SymbolicExpr c4 = CreateSymbolicConstant(4, &mlir_context_);
-  SymbolicExpr c16 = CreateSymbolicConstant(16, &mlir_context_);
+  SymbolicExpr tid1 = CreateDimExpr(1, &symbolic_expr_context_);
+  SymbolicExpr tid2 = CreateDimExpr(2, &symbolic_expr_context_);
+  SymbolicExpr ts1 = CreateSymbolExpr(1, &symbolic_expr_context_);
+  SymbolicExpr c1 = CreateSymbolicConstant(1, &symbolic_expr_context_);
+  SymbolicExpr c4 = CreateSymbolicConstant(4, &symbolic_expr_context_);
+  SymbolicExpr c16 = CreateSymbolicConstant(16, &symbolic_expr_context_);
 
   // Flat variable IDs: tid_0=0, tid_1=1, tid_2=2 (window).
   constexpr VariableID kWindowDimId = 2;
@@ -381,14 +381,14 @@ TEST_F(TileTest, IndexTensorRTVarIdsDerivedFromTilingSpace) {
       nullptr, /*operand_id=*/2, indices, /*upper_bound=*/10,
       TilingSpace::RTVarInfo::IndexVectorSlice{/*dim=*/1, /*index=*/0});
 
-  SymbolicExpr tid1 = CreateDimExpr(1, &mlir_context_);
-  SymbolicExpr ts1 = CreateSymbolExpr(1, &mlir_context_);
-  SymbolicExpr rt0 = CreateSymbolExpr(2, &mlir_context_);
-  SymbolicExpr rt1 = CreateSymbolExpr(3, &mlir_context_);
-  SymbolicExpr rt2 = CreateSymbolExpr(4, &mlir_context_);
-  SymbolicExpr c1 = CreateSymbolicConstant(1, &mlir_context_);
-  SymbolicExpr c4 = CreateSymbolicConstant(4, &mlir_context_);
-  SymbolicExpr c16 = CreateSymbolicConstant(16, &mlir_context_);
+  SymbolicExpr tid1 = CreateDimExpr(1, &symbolic_expr_context_);
+  SymbolicExpr ts1 = CreateSymbolExpr(1, &symbolic_expr_context_);
+  SymbolicExpr rt0 = CreateSymbolExpr(2, &symbolic_expr_context_);
+  SymbolicExpr rt1 = CreateSymbolExpr(3, &symbolic_expr_context_);
+  SymbolicExpr rt2 = CreateSymbolExpr(4, &symbolic_expr_context_);
+  SymbolicExpr c1 = CreateSymbolicConstant(1, &symbolic_expr_context_);
+  SymbolicExpr c4 = CreateSymbolicConstant(4, &symbolic_expr_context_);
+  SymbolicExpr c16 = CreateSymbolicConstant(16, &symbolic_expr_context_);
 
   DimTile spatial_0{rt0 + rt2, c4, c1, c16};
   DimTile spatial_1{rt1 + tid1 * ts1, ts1, c1, c16};

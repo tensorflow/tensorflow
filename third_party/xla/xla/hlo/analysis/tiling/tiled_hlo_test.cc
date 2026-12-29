@@ -32,7 +32,7 @@ limitations under the License.
 #include "absl/types/span.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
-#include "mlir/IR/MLIRContext.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/analysis/tiling/test_utils.h"
 #include "xla/hlo/analysis/tiling/tile.h"
@@ -53,7 +53,6 @@ namespace {
 
 using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
-using ::mlir::MLIRContext;
 using ::testing::Contains;
 using ::testing::ElementsAre;
 using ::testing::Eq;
@@ -68,8 +67,6 @@ using ::testing::UnorderedElementsAre;
 
 class TiledHloTest : public HloHardwareIndependentTestBase {
  public:
-  TiledHloTest() { RegisterSymbolicExprStorage(&mlir_context_); }
-
   HloInstruction* ParseAndGetRoot(absl::string_view hlo_string) {
     auto module_or = ParseAndReturnVerifiedModule(hlo_string);
     CHECK_OK(module_or);
@@ -94,8 +91,9 @@ class TiledHloTest : public HloHardwareIndependentTestBase {
         module->entry_computation()->root_instruction();
     std::unique_ptr<HloFusionAdaptor> fusion_adaptor =
         HloFusionAdaptor::ForInstruction(root);
-    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<TilingSpace> unconstrained_space,
-                     TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+    ABSL_ASSIGN_OR_RETURN(
+        std::unique_ptr<TilingSpace> unconstrained_space,
+        TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
     ABSL_ASSIGN_OR_RETURN(TilingList all_tilings,
                      unconstrained_space->GetCandidateTilings());
 
@@ -118,7 +116,7 @@ class TiledHloTest : public HloHardwareIndependentTestBase {
     return ValidTilings{std::move(candidates), std::move(accepted)};
   }
 
-  MLIRContext mlir_context_;
+  SymbolicExprContext symbolic_expr_context_;
   std::unique_ptr<VerifiedHloModule> module_;
 };
 
@@ -133,7 +131,7 @@ TEST_F(TiledHloTest, TestPrinting) {
   ASSERT_OK_AND_ASSIGN(
       auto tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   ASSERT_OK_AND_ASSIGN(
       Tiles tiled_operands,
       PropagateTileToInput(
@@ -162,7 +160,7 @@ TEST_F(TiledHloTest, MultiTileInstruction) {
   ASSERT_OK_AND_ASSIGN(
       auto tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(root),
-                          &mlir_context_));
+                          &symbolic_expr_context_));
   OpTile root_tile = GetTestTile(*tiling_space, root->shape().dimensions());
   ASSERT_OK_AND_ASSIGN(
       Tiles tiled_operands,
@@ -209,8 +207,9 @@ TEST_F(TiledHloTest, TiledHloRegionInvalidRootFailsCheck) {
     }
   )");
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
-  ASSERT_OK_AND_ASSIGN(auto tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      auto tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   TiledHloInstruction member_instr(root, OpTile(*tiling_space, {}));
   TiledHloInstruction outside_instr(root, OpTile(*tiling_space, {}));
 
@@ -257,8 +256,6 @@ const TiledHloInstruction* FindByName(const TiledHloRegion& region,
 
 class TileAnalysisTestBase : public HloHardwareIndependentTestBase {
  public:
-  TileAnalysisTestBase() { RegisterSymbolicExprStorage(&mlir_context_); }
-
   HloInstruction* ParseAndGetRoot(absl::string_view hlo_string) {
     auto module_or = ParseAndReturnVerifiedModule(hlo_string);
     CHECK_OK(module_or);
@@ -270,8 +267,9 @@ class TileAnalysisTestBase : public HloHardwareIndependentTestBase {
       absl::string_view hlo_string, absl::Span<const int64_t> tile_sizes) {
     HloInstruction* root = ParseAndGetRoot(hlo_string);
     auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
-    ABSL_ASSIGN_OR_RETURN(auto tiling_space,
-                     TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+    ABSL_ASSIGN_OR_RETURN(
+        auto tiling_space,
+        TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
     ABSL_RETURN_IF_ERROR(tiling_space->AssignTileSizes(tile_sizes));
     ABSL_ASSIGN_OR_RETURN(
         TiledHloComputation tiled_computation,
@@ -281,7 +279,7 @@ class TileAnalysisTestBase : public HloHardwareIndependentTestBase {
     return tiled_computation;
   }
 
-  mlir::MLIRContext mlir_context_;
+  SymbolicExprContext symbolic_expr_context_;
   std::unique_ptr<VerifiedHloModule> module_;
 };
 
@@ -1110,8 +1108,9 @@ TEST_P(TileAnalysisTest, ExplicitSort) {
       ROOT call = f32[128] fusion(p0), kind=kLoop, calls=fusion
     })hlo");
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
-  ASSERT_OK_AND_ASSIGN(auto tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      auto tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   ASSERT_OK(tiling_space->AssignTileSizes({128}));
 
   ASSERT_OK_AND_ASSIGN(
@@ -1150,8 +1149,9 @@ TEST_P(TileAnalysisTest, ExplicitSimplify) {
       ROOT call = f32[16, 32] fusion(p0, p1), kind=kLoop, calls=fusion
     })hlo");
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
-  ASSERT_OK_AND_ASSIGN(auto tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      auto tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   ASSERT_OK(tiling_space->AssignTileSizes({2, 32}));
 
   ASSERT_OK_AND_ASSIGN(
@@ -1189,8 +1189,9 @@ TEST_F(TileAnalysisTest, StrayInstructionsInFusionAreStripped) {
   HloInstruction* root =
       unverified_module->entry_computation()->root_instruction();
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
-  ASSERT_OK_AND_ASSIGN(auto tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      auto tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   ASSERT_OK(tiling_space->AssignTileSizes({10}));
 
   // This will crash if Tile() fails to maintain the invariant.
@@ -1228,8 +1229,9 @@ TEST_F(SameShapeMultiOutputFusionTileAnalysisTest, SimpleMultiOutputFusion) {
     })hlo");
 
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
-  ASSERT_OK_AND_ASSIGN(auto tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      auto tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   ASSERT_OK(tiling_space->AssignTileSizes({128}));
   ASSERT_OK_AND_ASSIGN(
       const TiledHloComputation tiled_computation,
@@ -1921,8 +1923,9 @@ TEST_P(TileAnalysisTest,
   // tile sizes.
   HloInstruction* root = ParseAndGetRoot(kVariadicReduceWithReversedOutput);
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
-  ASSERT_OK_AND_ASSIGN(auto tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      auto tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   ASSERT_OK_AND_ASSIGN(
       const TiledHloComputation tiled_computation,
       TiledHloComputation::Tile(*fusion_adaptor, std::move(tiling_space)));
@@ -2677,8 +2680,9 @@ TEST_F(TiledHloTest, GatherCreatesRegionForDataAndHoistsIndexInvariantBias) {
     })hlo"));
   HloInstruction* fusion = module->entry_computation()->root_instruction();
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
-  ASSERT_OK_AND_ASSIGN(auto tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      auto tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   ASSERT_OK(tiling_space->AssignTileSizes({4, 32}));
   ASSERT_OK_AND_ASSIGN(
       TiledHloComputation tiled,
@@ -2734,8 +2738,9 @@ TEST_F(TiledHloTest, ChainedGatherNestsRegionsForInnerGatherAndSource) {
     })hlo"));
   HloInstruction* fusion = module->entry_computation()->root_instruction();
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
-  ASSERT_OK_AND_ASSIGN(auto tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      auto tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   ASSERT_OK(tiling_space->AssignTileSizes({4, 32}));
   ASSERT_OK_AND_ASSIGN(
       TiledHloComputation tiled,
@@ -2781,8 +2786,9 @@ TEST_F(TiledHloTest, ChainedGatherOnOffsetDimPropagatesBothRuntimeVars) {
     })hlo"));
   HloInstruction* fusion = module->entry_computation()->root_instruction();
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
-  ASSERT_OK_AND_ASSIGN(auto tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      auto tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   ASSERT_OK(tiling_space->AssignTileSizes({8, 4}));
   ASSERT_OK_AND_ASSIGN(
       TiledHloComputation tiled,
@@ -2820,8 +2826,9 @@ TEST_F(TiledHloTest, GatherOperandNotHoistedAboveLoopIndexTensor) {
     })hlo"));
   HloInstruction* fusion = module->entry_computation()->root_instruction();
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
-  ASSERT_OK_AND_ASSIGN(auto tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      auto tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   ASSERT_OK(tiling_space->AssignTileSizes({32, 4}));
   ASSERT_OK_AND_ASSIGN(
       TiledHloComputation tiled,
@@ -2861,8 +2868,9 @@ TEST_F(TiledHloTest, MultiUseGatherHasDistinctSourceRegions) {
     })hlo"));
   HloInstruction* fusion = module->entry_computation()->root_instruction();
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
-  ASSERT_OK_AND_ASSIGN(auto tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      auto tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   ASSERT_OK(tiling_space->AssignTileSizes({4, 32}));
   ASSERT_OK_AND_ASSIGN(
       TiledHloComputation tiled,

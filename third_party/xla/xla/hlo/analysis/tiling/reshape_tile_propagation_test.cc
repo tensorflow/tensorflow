@@ -32,7 +32,7 @@ limitations under the License.
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
-#include "mlir/IR/MLIRContext.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/analysis/symbolic_map.h"
 #include "xla/hlo/analysis/symbolic_map_serialization.h"
@@ -53,7 +53,6 @@ namespace xla {
 namespace {
 
 using ::llvm::SmallVector;
-using ::mlir::MLIRContext;
 
 // Test case parameters for reshape tile propagation tests.
 struct ReshapeTestCase {
@@ -84,7 +83,7 @@ absl::StatusOr<OpTile> CreateTile(absl::Span<const int64_t> sizes,
   std::vector<std::string> tid_strings(num_dims);
   std::vector<SymbolicExpr> ts_exprs(num_dims);
   llvm::DenseMap<llvm::StringRef, SymbolicExpr> variable_map;
-  mlir::MLIRContext* ctx = tiling_space.mlir_context();
+  SymbolicExprContext* ctx = tiling_space.symbolic_expr_context();
   for (int64_t i = 0; i < num_dims; ++i) {
     ts_strings[i] = absl::StrCat("ts_", i);
     tid_strings[i] = absl::StrCat("tid_", i);
@@ -142,7 +141,7 @@ class ReshapeExamplesTilePropagationTest
     return module_->entry_computation()->root_instruction();
   }
 
-  mlir::MLIRContext mlir_context_;
+  SymbolicExprContext symbolic_expr_context_;
   std::unique_ptr<VerifiedHloModule> module_;
 };
 
@@ -161,7 +160,7 @@ TEST_P(ReshapeExamplesTilePropagationTest, PropagateReshape) {
   module_->AddEntryComputation(builder.Build());
 
   auto tiling_space_statusor = TilingSpace::Create(
-      *HloFusionAdaptor::ForInstruction(p0), &mlir_context_);
+      *HloFusionAdaptor::ForInstruction(p0), &symbolic_expr_context_);
   ASSERT_OK(tiling_space_statusor.status());
   std::unique_ptr<TilingSpace> tiling_space =
       std::move(tiling_space_statusor).value();
@@ -452,7 +451,7 @@ INSTANTIATE_TEST_SUITE_P(
 class ReshapeTilePropagationTest : public HloHardwareIndependentTestBase {};
 
 TEST_F(ReshapeTilePropagationTest, UnsupportedReshapeErrorFormat) {
-  mlir::MLIRContext mlir_context;
+  SymbolicExprContext symbolic_expr_context;
   Shape input_shape = ShapeUtil::MakeShape(F32, {12});
   Shape output_shape = ShapeUtil::MakeShape(F32, {3, 4});
 
@@ -468,11 +467,11 @@ TEST_F(ReshapeTilePropagationTest, UnsupportedReshapeErrorFormat) {
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(p0),
-                          &mlir_context));
+                          &symbolic_expr_context));
   ASSERT_OK(tiling_space->AssignTileSizes({5}));
   SmallVector<DimTile> input_dim_tiles =
       llvm::to_vector(tiling_space->tiled_roots()[0].dim_tiles());
-  input_dim_tiles[0].stride = CreateSymbolicConstant(1, &mlir_context);
+  input_dim_tiles[0].stride = CreateSymbolicConstant(1, &symbolic_expr_context);
   OpTile input_tile = OpTile(*tiling_space, std::move(input_dim_tiles));
   auto output_tiles =
       PropagateTileToOutput(*tiling_space, *reshape, input_tile, 0);

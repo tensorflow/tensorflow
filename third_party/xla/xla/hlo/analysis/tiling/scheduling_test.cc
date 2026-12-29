@@ -34,7 +34,7 @@ limitations under the License.
 #include "absl/strings/str_split.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
-#include "mlir/IR/MLIRContext.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing/symbolic_map.h"
 #include "xla/hlo/analysis/indexing_test_utils.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
@@ -52,7 +52,6 @@ namespace {
 
 using absl_testing::IsOkAndHolds;
 using absl_testing::StatusIs;
-using mlir::MLIRContext;
 using testing::ElementsAreArray;
 using testing::HasSubstr;
 
@@ -65,10 +64,6 @@ MATCHER_P(MatchSchedule, schedule_string, "") {
 
 class SchedulingTest : public HloHardwareIndependentTestBase {
  public:
-  SchedulingTest() : HloHardwareIndependentTestBase() {
-    RegisterSymbolicExprStorage(&mlir_context_);
-  }
-
   HloInstruction* ParseAndGetRoot(absl::string_view hlo_string) {
     auto module_or = ParseAndReturnVerifiedModule(hlo_string);
     CHECK_OK(module_or);
@@ -80,8 +75,9 @@ class SchedulingTest : public HloHardwareIndependentTestBase {
       absl::string_view hlo_string, absl::Span<const int64_t> tile_sizes = {}) {
     HloInstruction* root = ParseAndGetRoot(hlo_string);
     auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
-    ABSL_ASSIGN_OR_RETURN(auto tiling_space,
-                     TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+    ABSL_ASSIGN_OR_RETURN(
+        auto tiling_space,
+        TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
     if (!tile_sizes.empty()) {
       ABSL_RETURN_IF_ERROR(tiling_space->AssignTileSizes(tile_sizes));
     }
@@ -93,7 +89,7 @@ class SchedulingTest : public HloHardwareIndependentTestBase {
     return tiled_computation;
   }
 
-  mlir::MLIRContext mlir_context_;
+  SymbolicExprContext symbolic_expr_context_;
   std::unique_ptr<VerifiedHloModule> module_;
 };
 
@@ -465,8 +461,9 @@ TEST_F(SchedulingTest, VariadicAllGatherTileSpanningPeersIsRejected) {
         kind=kCustom, calls=f
     })");
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
-  ASSERT_OK_AND_ASSIGN(auto tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      auto tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   ASSERT_OK(tiling_space->AssignTileSizes({2, 8, 16, 1, 8}));
   EXPECT_THAT(
       TiledHloComputation::Tile(*fusion_adaptor, std::move(tiling_space)),
@@ -1245,7 +1242,7 @@ class GetBlockTilesTest : public SchedulingTest,
 TEST_P(GetBlockTilesTest, SplitsOrRejects) {
   const BlockTilesCase& tc = GetParam();
   absl::StatusOr<BlockTiles> result =
-      GetBlockTiles(tc.options, tc.tiles_per_group, &mlir_context_);
+      GetBlockTiles(tc.options, tc.tiles_per_group, &symbolic_expr_context_);
   if (!tc.expected_error.empty()) {
     EXPECT_THAT(result, StatusIs(absl::StatusCode::kInvalidArgument,
                                  HasSubstr(tc.expected_error)));
@@ -1321,7 +1318,7 @@ TEST_F(SchedulingTest, GetScheduleNonAnchorDotRootSkipsPermutation) {
   std::unique_ptr<HloFusionAdaptor> fusion_adaptor =
       HloFusionAdaptor::ForInstruction(fusion);
 
-  auto space = std::make_unique<TilingSpace>(&mlir_context_);
+  auto space = std::make_unique<TilingSpace>(&symbolic_expr_context_);
   // Own the parallel dimensions on non-root parameters so `dot` has no entries
   // for its output dimensions in the tiling space.
   space->AppendDimension(lhs, /*dim_position=*/0, /*dim_size=*/32,
@@ -1333,10 +1330,11 @@ TEST_F(SchedulingTest, GetScheduleNonAnchorDotRootSkipsPermutation) {
   space->AppendDimension(dot, /*dim_position=*/2, /*dim_size=*/16,
                          TilingSpace::DimensionSemantics::kSequential);
   space->AppendRootTile(OpTile(
-      *space, {GetDefaultDimTile(TiledDimId(0),
-                                 CreateSymbolExpr(0, &mlir_context_), 32),
-               GetDefaultDimTile(TiledDimId(1),
-                                 CreateSymbolExpr(1, &mlir_context_), 64)}));
+      *space,
+      {GetDefaultDimTile(TiledDimId(0),
+                         CreateSymbolExpr(0, &symbolic_expr_context_), 32),
+       GetDefaultDimTile(TiledDimId(1),
+                         CreateSymbolExpr(1, &symbolic_expr_context_), 64)}));
   ASSERT_OK(space->AssignTileSizes({16, 16, 16}));
 
   ASSERT_OK_AND_ASSIGN(
@@ -1362,17 +1360,18 @@ TEST_F(SchedulingTest, GetScheduleRejectsOverflowingTileCounts) {
       HloFusionAdaptor::ForInstruction(fusion);
 
   constexpr int64_t kLargeDim = int64_t{1} << 32;
-  auto space = std::make_unique<TilingSpace>(&mlir_context_);
+  auto space = std::make_unique<TilingSpace>(&symbolic_expr_context_);
   space->AppendDimension(negate, /*dim_position=*/0, /*dim_size=*/kLargeDim,
                          TilingSpace::DimensionSemantics::kParallel);
   space->AppendDimension(negate, /*dim_position=*/1, /*dim_size=*/kLargeDim,
                          TilingSpace::DimensionSemantics::kParallel);
   space->AppendRootTile(OpTile(
-      *space,
-      {GetDefaultDimTile(TiledDimId(0), CreateSymbolExpr(0, &mlir_context_),
-                         kLargeDim),
-       GetDefaultDimTile(TiledDimId(1), CreateSymbolExpr(1, &mlir_context_),
-                         kLargeDim)}));
+      *space, {GetDefaultDimTile(TiledDimId(0),
+                                 CreateSymbolExpr(0, &symbolic_expr_context_),
+                                 kLargeDim),
+               GetDefaultDimTile(TiledDimId(1),
+                                 CreateSymbolExpr(1, &symbolic_expr_context_),
+                                 kLargeDim)}));
   ASSERT_OK(space->AssignTileSizes({1, 1}));
 
   ASSERT_OK_AND_ASSIGN(
@@ -1399,7 +1398,7 @@ TEST_F(SchedulingTest, GetScheduleRejectsIndependentOutputsNumPeersOverflow) {
       HloFusionAdaptor::ForInstruction(fusion);
 
   constexpr int64_t kLargeDim = int64_t{1} << 62;
-  auto space = std::make_unique<TilingSpace>(&mlir_context_);
+  auto space = std::make_unique<TilingSpace>(&symbolic_expr_context_);
   space->AppendDimension(gte0, /*dim_position=*/0, /*dim_size=*/2,
                          TilingSpace::DimensionSemantics::kParallel);
   space->AppendDimension(gte0, /*dim_position=*/1, /*dim_size=*/kLargeDim,
@@ -1408,12 +1407,15 @@ TEST_F(SchedulingTest, GetScheduleRejectsIndependentOutputsNumPeersOverflow) {
                          TilingSpace::DimensionSemantics::kParallel);
   space->AppendRootTile(OpTile(
       *space,
-      {GetDefaultDimTile(TiledDimId(0), CreateSymbolExpr(0, &mlir_context_), 2),
-       GetDefaultDimTile(TiledDimId(1), CreateSymbolExpr(1, &mlir_context_),
+      {GetDefaultDimTile(TiledDimId(0),
+                         CreateSymbolExpr(0, &symbolic_expr_context_), 2),
+       GetDefaultDimTile(TiledDimId(1),
+                         CreateSymbolExpr(1, &symbolic_expr_context_),
                          kLargeDim)}));
   space->AppendRootTile(OpTile(
-      *space, {GetDefaultDimTile(TiledDimId(2),
-                                 CreateSymbolExpr(2, &mlir_context_), 2)}));
+      *space,
+      {GetDefaultDimTile(TiledDimId(2),
+                         CreateSymbolExpr(2, &symbolic_expr_context_), 2)}));
   ASSERT_OK(space->AssignTileSizes({1, 1, 1}));
 
   ASSERT_OK_AND_ASSIGN(

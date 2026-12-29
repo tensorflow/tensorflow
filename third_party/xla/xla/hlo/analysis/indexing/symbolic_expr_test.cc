@@ -33,6 +33,7 @@ limitations under the License.
 #include "mlir/IR/AffineExpr.h"
 #include "mlir/IR/MLIRContext.h"
 #include "xla/hlo/analysis/indexing/indexing_test_utils.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing/symbolic_map.h"
 #include "xla/hlo/analysis/indexing/symbolic_map_serialization.h"
 
@@ -47,7 +48,6 @@ using ::testing::Values;
 struct SymbolicExprTest : public ::testing::Test {
  protected:
   SymbolicExprTest() {
-    RegisterSymbolicExprStorage(&ctx);
     v0 = CreateSymbolicVariable(0, &ctx);
     v1 = CreateSymbolicVariable(1, &ctx);
     c0 = CreateSymbolicConstant(0, &ctx);
@@ -57,7 +57,7 @@ struct SymbolicExprTest : public ::testing::Test {
     c5 = CreateSymbolicConstant(5, &ctx);
   }
 
-  mlir::MLIRContext ctx;
+  SymbolicExprContext ctx;
   SymbolicExpr v0;
   SymbolicExpr v1;
   SymbolicExpr c0;
@@ -189,10 +189,13 @@ TEST_F(SymbolicExprTest, UniquingWorks) {
 }
 
 TEST_F(SymbolicExprTest, UniquingDoesNotCrashWithCombinedAffineExpr) {
-  mlir::AffineExpr affine_expr = mlir::getAffineDimExpr(0, &ctx);
-  SymbolicExpr c1 = CreateSymbolicConstant(42, &ctx);
-  EXPECT_EQ(affine_expr, mlir::getAffineDimExpr(0, &ctx));
-  EXPECT_EQ(c1, CreateSymbolicConstant(42, &ctx));
+  mlir::MLIRContext mlir_ctx;
+  RegisterSymbolicExprStorage(&mlir_ctx);
+  SymbolicExprContext* sym_ctx = GetSymbolicExprContext(&mlir_ctx);
+  mlir::AffineExpr affine_expr = mlir::getAffineDimExpr(0, &mlir_ctx);
+  SymbolicExpr c1 = CreateSymbolicConstant(42, sym_ctx);
+  EXPECT_EQ(affine_expr, mlir::getAffineDimExpr(0, &mlir_ctx));
+  EXPECT_EQ(c1, CreateSymbolicConstant(42, sym_ctx));
 }
 
 TEST_F(SymbolicExprTest, Replace) {
