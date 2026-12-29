@@ -1,6 +1,6 @@
-// RUN: fusion_to_triton --xtile --xla_experimental_tiling_options=gather %s | FileCheck %s --check-prefix=CHECK-XTILE
-// RUN: fusion_to_triton --xla_experimental_tiling_options=gather %s | FileCheck %s
-// RUN: triton_test_correctness --xla_experimental_tiling_options=gather %s
+// RUN: fusion_to_triton --xtile --xla_experimental_tiling_options=+gather %s | FileCheck %s --check-prefix=CHECK-XTILE
+// RUN: fusion_to_triton --xla_experimental_tiling_options=+gather %s | FileCheck %s
+// RUN: triton_test_correctness --xla_experimental_tiling_options=+gather %s
 
 fusion {
   p0 = f32[200,64]{1,0} parameter(0)

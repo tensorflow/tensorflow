@@ -695,6 +695,9 @@ ENTRY entry_computation {
     ASSERT_OK_AND_ASSIGN(auto legacy_module,
                          ParseAndReturnVerifiedModule(
                              absl::Substitute(kHloTemplate, legacy_config)));
+    legacy_module->mutable_config()
+        .mutable_debug_options()
+        .clear_xla_experimental_tiling_options();
     ASSERT_OK_AND_ASSIGN(auto tiling_module,
                          ParseAndReturnVerifiedModule(
                              absl::Substitute(kHloTemplate, tiling_config)));
@@ -797,6 +800,10 @@ ENTRY entry_computation {
         "num_ctas":"1",
         "num_stages":"1"}}}
 })hlo"));
+
+  module->mutable_config()
+      .mutable_debug_options()
+      .clear_xla_experimental_tiling_options();
 
   stream_executor::DeviceDescription device_info =
       TestGpuDeviceInfo::RTXA6000DeviceInfo();
@@ -906,6 +913,9 @@ ENTRY main {
   const HloInstruction* out = module->entry_computation()->root_instruction();
   HloFusionAnalysis legacy_analysis =
       HloFusionAnalysis::Create(*out->operand(0), device_info);
+  module->mutable_config()
+      .mutable_debug_options()
+      .clear_xla_experimental_tiling_options();
   ASSERT_OK_AND_ASSIGN(std::optional<TritonFusion::LaunchConfig> legacy_off,
                        TritonFusion::GetLaunchConfig(&legacy_analysis));
 

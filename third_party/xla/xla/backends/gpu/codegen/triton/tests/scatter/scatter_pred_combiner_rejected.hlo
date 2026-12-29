@@ -1,4 +1,4 @@
-// RUN: fusion_to_triton --xla_experimental_tiling_options=scatter %s 2>&1 | FileCheck %s --check-prefixes=CHECK-ERROR
+// RUN: fusion_to_triton --xla_experimental_tiling_options=+scatter %s 2>&1 | FileCheck %s --check-prefixes=CHECK-ERROR
 
 or_fn {
   lhs = pred[] parameter(0)

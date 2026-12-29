@@ -1,5 +1,5 @@
-// RUN: fusion_to_triton --xla_experimental_tiling_options=unaligned_concatenate %s | FileCheck %s
-// RUN: triton_test_correctness --xla_experimental_tiling_options=unaligned_concatenate %s
+// RUN: fusion_to_triton --xla_experimental_tiling_options=+unaligned_concatenate %s | FileCheck %s
+// RUN: triton_test_correctness --xla_experimental_tiling_options=+unaligned_concatenate %s
 
 // Verifies that a 1D tile spanning an unaligned concatenate boundary guards
 // the LHS branch (active only for `offset < 5`), runs the RHS branch unguarded

@@ -102,10 +102,6 @@ class TiledFusionEmitterTest : public HloHardwareIndependentTestBase {
         .status();
   }
 
-  absl::Status EmitFusionKernelStatus(absl::string_view hlo_text) {
-    return EmitFusionKernelStatus(hlo_text, [](DebugOptions&) {});
-  }
-
   AliasInfo alias_info_;
 };
 
@@ -820,6 +816,7 @@ TEST_F(TiledFusionEmitterTest, TilingConfigMatchesLegacyMlirAndLlvmIr) {
         MlirKernelSource mlir_source,
         EmitFusionKernelSource(
             *mlir_context, hlo_text, [enable_new_config](DebugOptions& opts) {
+              opts.clear_xla_experimental_tiling_options();
               if (enable_new_config) {
                 opts.add_xla_experimental_tiling_options(
                     DebugOptions::EXPERIMENTAL_TILING_OPTION_NEW_CONFIG);
@@ -988,7 +985,11 @@ TEST_F(
     }
   )hlo";
   EXPECT_THAT(
-      EmitFusionKernelStatus(kTilingHlo),
+      EmitFusionKernelStatus(
+          kTilingHlo,
+          [](DebugOptions& debug_options) {
+            debug_options.clear_xla_experimental_tiling_options();
+          }),
       StatusIs(absl::StatusCode::kInvalidArgument,
                HasSubstr("xla_experimental_tiling_options=new_config")));
 }

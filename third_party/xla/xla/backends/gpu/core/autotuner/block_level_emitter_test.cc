@@ -689,6 +689,9 @@ TEST_F(TritonBlockLevelFusionEmitterBackendTest,
   *mixed_config.mutable_block_level()->add_output_tiles() =
       legacy_config.block_level().output_tiles(0);
 
+  module->mutable_config()
+      .mutable_debug_options()
+      .clear_xla_experimental_tiling_options();
   ASSERT_OK_AND_ASSIGN(
       std::vector<std::optional<absl::Duration>> flag_off_estimates,
       backend_.EstimateConfigs(fusion, {&legacy_config, &tiling_config}));

@@ -1619,6 +1619,9 @@ ENTRY entry {
   ROOT fusion = f32[64,128] fusion(p0), kind=kCustom, calls=f
 }
 )hlo"));
+  module->mutable_config()
+      .mutable_debug_options()
+      .clear_xla_experimental_tiling_options();
   const HloInstruction* fusion =
       module->entry_computation()->root_instruction();
   std::unique_ptr<HloFusionAdaptor> adaptor =
@@ -2075,6 +2078,9 @@ TEST_F(GetTileTilingSpaceConcreteSizesTest,
     ABSL_ASSIGN_OR_RETURN(std::unique_ptr<VerifiedHloModule> module,
                      ParseAsFusionModule(MakeDotHlo(
                          absl::StrCat("ROOT ", kDotOpTemplate), 17)));
+    module->mutable_config()
+        .mutable_debug_options()
+        .clear_xla_experimental_tiling_options();
     if (enable_new_config) {
       module->mutable_config()
           .mutable_debug_options()
@@ -2517,6 +2523,55 @@ ENTRY entry {
   const HloInstruction* root = module->entry_computation()->root_instruction();
   EXPECT_THAT(ComputeConcreteTileSizesOfFusion(root),
               IsOkAndHolds(ElementsAre(4, 1, 32)));
+}
+
+TEST_F(GetTileTilingSpaceConcreteSizesTest,
+       TileFusionLegacyScatterFallsBackWithNewConfig) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"hlo(
+add {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT sum = f32[] add(lhs, rhs)
+}
+
+f {
+  operand = f32[200,64] parameter(0)
+  indices = s32[16,1] parameter(1)
+  updates = f32[16,1,64] parameter(2)
+  ROOT s = f32[200,64] scatter(operand, indices, updates),
+    update_window_dims={1,2}, inserted_window_dims={},
+    scatter_dims_to_operand_dims={0}, index_vector_dim=1, to_apply=add,
+    backend_config={sizes:[4]}
+}
+
+ENTRY entry {
+  operand = f32[200,64] parameter(0)
+  indices = s32[16,1] parameter(1)
+  updates = f32[16,1,64] parameter(2)
+  ROOT fusion = f32[200,64] fusion(operand, indices, updates),
+    kind=kCustom, calls=f
+}
+)hlo"));
+  module->mutable_config()
+      .mutable_debug_options()
+      .clear_xla_experimental_tiling_options();
+  module->mutable_config()
+      .mutable_debug_options()
+      .add_xla_experimental_tiling_options(
+          DebugOptions::EXPERIMENTAL_TILING_OPTION_NEW_CONFIG);
+  std::unique_ptr<HloFusionAdaptor> adaptor =
+      HloFusionAdaptor::ForComputation(&FusionBody(*module));
+  ASSERT_OK_AND_ASSIGN(
+      TiledHloComputation tiled,
+      TileFusionFromBlockParameters(
+          *adaptor, {.output_tile_sizes = {{1, 32}}},
+          /*enable_same_shape_multi_output_fusion=*/false, &mlir_context_));
+  EXPECT_THAT(
+      tiled.tiling_space().dimensions(),
+      ElementsAre(Field(&TilingSpace::DimensionInfo::tile_size, Optional(4)),
+                  Field(&TilingSpace::DimensionInfo::tile_size, Optional(1)),
+                  Field(&TilingSpace::DimensionInfo::tile_size, Optional(32))));
 }
 }  // namespace
 }  // namespace xla::xtile

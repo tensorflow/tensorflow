@@ -234,6 +234,8 @@ DebugOptions DefaultDebugOptionsIgnoringFlags() {
   // Additional details in b/237009940#comment46.
   opts.set_xla_gpu_use_runtime_fusion(false);
 
+  opts.add_xla_experimental_tiling_options(
+      DebugOptions::EXPERIMENTAL_TILING_OPTION_NEW_CONFIG);
   opts.set_xla_eliminate_hlo_implicit_broadcast(true);
   opts.set_xla_dump_hlo_as_html(false);
   opts.set_xla_dump_fusion_visualization(false);
@@ -4475,7 +4477,20 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
             [debug_options]() {
               return debug_options->mutable_xla_experimental_tiling_options();
             }),
-        "",
+        absl::StrJoin(
+            debug_options->xla_experimental_tiling_options(), ",",
+            [](std::string* out, int option) {
+              constexpr absl::string_view kPrefix =
+                  "EXPERIMENTAL_TILING_OPTION_";
+              absl::string_view name =
+                  DebugOptions::ExperimentalTilingOption_Name(
+                      static_cast<DebugOptions::ExperimentalTilingOption>(
+                          option));
+              if (absl::StartsWith(name, kPrefix)) {
+                name.remove_prefix(kPrefix.size());
+              }
+              absl::StrAppend(out, absl::AsciiStrToLower(name));
+            }),
         "Comma-separated list of experimental tiling options "
         "(ExperimentalTilingOption names without the "
         "EXPERIMENTAL_TILING_OPTION_ prefix, e.g., 'all'; case-insensitive; no "

@@ -641,7 +641,14 @@ absl::StatusOr<TiledHloComputation> TileFusionFromBlockParameters(
     ABSL_ASSIGN_OR_RETURN(tiling_space,
                      TilingSpace::Create(fusion, symbolic_expr_context));
     const HloComputation* fusion_body = fusion.SingleFusionComputation();
-    if (fusion_body != nullptr &&
+    // TODO(b/601455503): Remove once ToTilingConfig supports kScatter.
+    const bool has_scatter =
+        fusion_body != nullptr &&
+        absl::c_any_of(fusion_body->instructions(),
+                       [](const HloInstruction* instr) {
+                         return instr->opcode() == HloOpcode::kScatter;
+                       });
+    if (fusion_body != nullptr && !has_scatter &&
         IsExperimentalTilingOptionEnabled(
             *fusion_body->root_instruction(),
             DebugOptions::EXPERIMENTAL_TILING_OPTION_NEW_CONFIG)) {

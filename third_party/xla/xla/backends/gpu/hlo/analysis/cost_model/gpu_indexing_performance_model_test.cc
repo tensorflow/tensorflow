@@ -4943,6 +4943,9 @@ ENTRY e {
       "tiling":{"anchors":[{"instruction":"root","output":["16","64"]}]},"num_warps":"4","num_ctas":"1","num_stages":"1"}}}
   ROOT out = (f32[128,256], f32[128,256]) tuple(legacy, tiling)
 })hlo"));
+  module->mutable_config()
+      .mutable_debug_options()
+      .clear_xla_experimental_tiling_options();
   const HloInstruction* out = module->entry_computation()->root_instruction();
   EXPECT_THAT(
       indexing_cost_model_.EstimateRunTimeForTriton(out->operand(1), nullptr),

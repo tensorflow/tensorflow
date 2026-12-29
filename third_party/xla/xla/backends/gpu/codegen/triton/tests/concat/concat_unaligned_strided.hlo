@@ -1,5 +1,5 @@
-// RUN: fusion_to_triton --xla_experimental_tiling_options=unaligned_concatenate %s | FileCheck %s
-// RUN: triton_test_correctness --xla_experimental_tiling_options=unaligned_concatenate %s
+// RUN: fusion_to_triton --xla_experimental_tiling_options=+unaligned_concatenate %s | FileCheck %s
+// RUN: triton_test_correctness --xla_experimental_tiling_options=+unaligned_concatenate %s
 
 // Verifies a single strided tile spanning the boundary: both overlap guards are
 // statically elided (no `scf.if`), `tt.make_range` is scaled by stride 2, and

@@ -33,6 +33,7 @@ limitations under the License.
 #include "tsl/platform/protobuf.h"
 
 using ::testing::ElementsAre;
+using ::testing::HasSubstr;
 using ::testing::IsEmpty;
 
 namespace xla {
@@ -925,6 +926,41 @@ bool ParseExperimentalTilingOptionsFlag(const std::string& value,
 
 TEST(DebugOptions, ExperimentalTilingOptionsFlagWiring) {
   DebugOptions opts = DefaultDebugOptionsIgnoringFlags();
+  EXPECT_THAT(opts.xla_experimental_tiling_options(),
+              ElementsAre(DebugOptions::EXPERIMENTAL_TILING_OPTION_NEW_CONFIG));
+
+  std::vector<tsl::Flag> default_flags;
+  MakeDebugOptionsFlags(&default_flags, &opts);
+  EXPECT_THAT(tsl::Flags::Usage("", default_flags),
+              HasSubstr("--xla_experimental_tiling_options=\"new_config\""));
+
+  DebugOptions cleared_opts = DefaultDebugOptionsIgnoringFlags();
+  cleared_opts.clear_xla_experimental_tiling_options();
+  std::vector<tsl::Flag> cleared_flags;
+  MakeDebugOptionsFlags(&cleared_flags, &cleared_opts);
+  EXPECT_THAT(tsl::Flags::Usage("", cleared_flags),
+              HasSubstr("--xla_experimental_tiling_options=\"\""));
+
+  EXPECT_TRUE(ParseExperimentalTilingOptionsFlag("+new_config", opts));
+  EXPECT_THAT(opts.xla_experimental_tiling_options(),
+              ElementsAre(DebugOptions::EXPERIMENTAL_TILING_OPTION_NEW_CONFIG));
+
+  EXPECT_TRUE(ParseExperimentalTilingOptionsFlag("+gather", opts));
+  EXPECT_THAT(opts.xla_experimental_tiling_options(),
+              ElementsAre(DebugOptions::EXPERIMENTAL_TILING_OPTION_NEW_CONFIG,
+                          DebugOptions::EXPERIMENTAL_TILING_OPTION_GATHER));
+
+  EXPECT_TRUE(ParseExperimentalTilingOptionsFlag("-gather", opts));
+  EXPECT_THAT(opts.xla_experimental_tiling_options(),
+              ElementsAre(DebugOptions::EXPERIMENTAL_TILING_OPTION_NEW_CONFIG));
+
+  EXPECT_TRUE(ParseExperimentalTilingOptionsFlag("-new_config", opts));
+  EXPECT_THAT(opts.xla_experimental_tiling_options(), IsEmpty());
+
+  EXPECT_TRUE(ParseExperimentalTilingOptionsFlag("+new_config", opts));
+  EXPECT_THAT(opts.xla_experimental_tiling_options(),
+              ElementsAre(DebugOptions::EXPERIMENTAL_TILING_OPTION_NEW_CONFIG));
+
   EXPECT_TRUE(ParseExperimentalTilingOptionsFlag("all", opts));
   EXPECT_THAT(opts.xla_experimental_tiling_options(),
               ElementsAre(DebugOptions::EXPERIMENTAL_TILING_OPTION_ALL));

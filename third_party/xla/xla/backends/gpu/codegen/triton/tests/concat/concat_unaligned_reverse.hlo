@@ -1,5 +1,5 @@
-// RUN: fusion_to_triton --xla_experimental_tiling_options=unaligned_concatenate %s | FileCheck %s
-// RUN: triton_test_correctness --xla_experimental_tiling_options=unaligned_concatenate %s
+// RUN: fusion_to_triton --xla_experimental_tiling_options=+unaligned_concatenate %s | FileCheck %s
+// RUN: triton_test_correctness --xla_experimental_tiling_options=+unaligned_concatenate %s
 
 // Verifies `reverse` of an unaligned `concatenate`: decreasing tile offsets
 // (`pid * -8 + 8`), LHS guarded by `offset < 5`, RHS unguarded, followed by the

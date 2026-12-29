@@ -1,5 +1,5 @@
-// RUN: fusion_to_triton --xla_experimental_tiling_options=unaligned_concatenate %s | FileCheck %s
-// RUN: triton_test_correctness --xla_experimental_tiling_options=unaligned_concatenate %s
+// RUN: fusion_to_triton --xla_experimental_tiling_options=+unaligned_concatenate %s | FileCheck %s
+// RUN: triton_test_correctness --xla_experimental_tiling_options=+unaligned_concatenate %s
 
 // Verifies a 2D unaligned concatenate along dimension 1: LHS is guarded by
 // `offset < 5`, RHS runs unguarded with a two-sided `[5, 12)` mask, and each

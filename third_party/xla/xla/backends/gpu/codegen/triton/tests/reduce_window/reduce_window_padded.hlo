@@ -1,4 +1,4 @@
-// RUN: fusion_to_triton --xla_experimental_tiling_options=reduce_window %s | FileCheck %s
+// RUN: fusion_to_triton --xla_experimental_tiling_options=+reduce_window %s | FileCheck %s
 
 add_fn {
   lhs = f32[] parameter(0)

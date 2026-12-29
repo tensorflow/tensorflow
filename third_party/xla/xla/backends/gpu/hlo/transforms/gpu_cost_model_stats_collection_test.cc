@@ -198,6 +198,9 @@ ENTRY main {
   };
 
   std::unique_ptr<HloModule> flag_off_module = module->Clone();
+  flag_off_module->mutable_config()
+      .mutable_debug_options()
+      .clear_xla_experimental_tiling_options();
   // Use a separate pass instance because Clone() preserves unique_id() values
   // cached in fusion_analysis_cache_.
   GpuCostModelStatsCollection flag_off_cost_model_stats(

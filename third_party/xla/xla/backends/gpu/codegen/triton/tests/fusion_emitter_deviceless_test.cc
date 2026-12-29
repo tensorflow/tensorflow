@@ -967,6 +967,9 @@ class TilingConfigParityTest : public TritonEmitterDevicelessTest {
                                                   bool enable_new_config) {
     ABSL_ASSIGN_OR_RETURN(std::unique_ptr<VerifiedHloModule> hlo_module,
                      ParseAndReturnVerifiedModule(hlo_text));
+    hlo_module->mutable_config()
+        .mutable_debug_options()
+        .clear_xla_experimental_tiling_options();
     if (enable_new_config) {
       hlo_module->mutable_config()
           .mutable_debug_options()

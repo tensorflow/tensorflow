@@ -1,5 +1,5 @@
-// RUN: fusion_to_triton --xla_experimental_tiling_options=unaligned_concatenate,low_padding %s | FileCheck %s
-// RUN: triton_test_correctness --xla_experimental_tiling_options=unaligned_concatenate,low_padding %s
+// RUN: fusion_to_triton --xla_experimental_tiling_options=+unaligned_concatenate,+low_padding %s | FileCheck %s
+// RUN: triton_test_correctness --xla_experimental_tiling_options=+unaligned_concatenate,+low_padding %s
 
 // Verifies `pad` with unaligned low/high padding around a `concatenate`:
 // negative base offset `pid * 8 - 3`, two sequential `scf.if` guards (LHS

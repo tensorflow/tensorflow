@@ -1,4 +1,4 @@
-// RUN: fusion_to_triton --xla_experimental_tiling_options=reduce_window %s 2>&1 | FileCheck %s --check-prefixes=CHECK-ERROR
+// RUN: fusion_to_triton --xla_experimental_tiling_options=+reduce_window %s 2>&1 | FileCheck %s --check-prefixes=CHECK-ERROR
 
 // CHECK-ERROR: UNIMPLEMENTED: Reduce-window with non-power-of-two window size requires a constant neutral init value for the combiner.
 

@@ -1,6 +1,6 @@
-// RUN: fusion_to_triton --xla_experimental_tiling_options=low_padding %s | FileCheck %s
-// RUN: fusion_to_triton --xla_experimental_tiling_options=low_padding,new_config %s | FileCheck %s
-// RUN: triton_test_correctness --xla_experimental_tiling_options=low_padding %s
+// RUN: fusion_to_triton --xla_experimental_tiling_options=-new_config,+low_padding %s | FileCheck %s
+// RUN: fusion_to_triton --xla_experimental_tiling_options=+new_config,+low_padding %s | FileCheck %s
+// RUN: triton_test_correctness --xla_experimental_tiling_options=+low_padding %s
 
 triton_computation {
   param_0 = f32[17,137]{1,0} parameter(0)
