@@ -320,6 +320,10 @@ class ScatterNdUpdateOp : public ScatterOpBase<Device> {
     Tensor params;
     TensorShape params_shape;
 
+    OP_REQUIRES(c, indices.shape().dims() >= 1,
+                absl::InvalidArgumentError(absl::StrCat(
+                    "Indices shape must have rank at least one. Found:",
+                    indices.shape().DebugString())));
     OP_REQUIRES(c, updates.shape().dims() >= 1,
                 absl::InvalidArgumentError(absl::StrCat(
                     "Updates shape must have rank at least one. Found:",
