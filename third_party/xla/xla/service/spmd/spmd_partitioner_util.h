@@ -669,10 +669,14 @@ HloInstruction* SliceDataFromWindowReshard(
     const HloSharding& target_sharding, SpmdBuilder* b);
 
 // Reshards data for a pad to be happening on such data with the passed
-// parameters.
+// parameters. When `mask_invalid_region` is false, skips masking padded and
+// uneven-shard-tail elements in both normal and compact halo exchange; callers
+// may pass false only when every padded element is overwritten or masked out
+// before being read.
 std::optional<PartitionedHlo::WindowedInputShardReturnValue> ReshardDataForPad(
     HloInstruction* pad_value, PaddingConfig pc, PartitionedHlo to_reshard,
-    const HloSharding& target_sharding, SpmdBuilder* b);
+    const HloSharding& target_sharding, SpmdBuilder* b,
+    bool mask_invalid_region = true);
 
 // Performs padding of data based on the windowed sharding passed as input.
 HloInstruction* PadDataFromWindowReshard(

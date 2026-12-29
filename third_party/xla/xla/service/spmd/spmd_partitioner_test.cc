@@ -25231,8 +25231,9 @@ TEST_P(SpmdPartitioningTest, DusOfNestedDusOverPadWithEnzymeOpt) {
                                             /*enable_enzyme_opt=*/true));
 
   const HloInstruction* root = module->entry_computation()->root_instruction();
-  EXPECT_THAT(root, AllOf(op::Select(_, op::Parameter(0), op::Select(_, _, _)),
-                          op::Shape("f32[24,32]")));
+  EXPECT_THAT(root,
+              AllOf(op::Select(_, op::Parameter(0), op::DynamicSlice(_, _, _)),
+                    op::Shape("f32[24,32]")));
 }
 
 TEST_P(SpmdPartitioningTest,
@@ -32057,6 +32058,222 @@ ENTRY e {
     EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllToAll), 0);
     EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllGather), 0);
     EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllReduce), 0);
+  }
+}
+
+TEST_P(SpmdPartitioningTest,
+       SkipRedundantPadMaskingWhenOverwrittenByDusOrConcat) {
+  // ProcessUpdatePiece fallback: an unevenly partitioned multi-shard update
+  // padded into place is immediately masked by ProcessUpdatePiece's outer
+  // select, so PadHelper skips its own masking select.
+  {
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule m
+ENTRY e {
+  %base = f32[16] parameter(0), sharding={devices=[4]<=[4]}
+  %upd = f32[5] parameter(1), sharding={devices=[4]<=[4]}
+  %c6 = s32[] constant(6), sharding={replicated}
+  ROOT %dus = f32[16] dynamic-update-slice(%base, %upd, %c6),
+    sharding={devices=[4]<=[4]}
+}
+)hlo";
+    ASSERT_OK_AND_ASSIGN(auto module,
+                         PartitionAndCheckValues(kHlo, /*num_devices=*/4,
+                                                 /*reference_module=*/"",
+                                                 /*enable_enzyme_opt=*/true));
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kSelect), 1);
+  }
+
+  // TryHandleConcatenateWithConstantOffsets: the largest operand's padded
+  // margins are completely overwritten by the remaining operands, so PadHelper
+  // skips masking its uneven shard tail.
+  {
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule m
+ENTRY e {
+  %src = f32[12] parameter(0), sharding={devices=[4]<=[4]}
+  %lo = f32[1] slice(%src), slice={[0:1]}, sharding={devices=[4]<=[4]}
+  %main = f32[11] parameter(1), sharding={devices=[4]<=[4]}
+  ROOT %cat = f32[12] concatenate(%lo, %main), dimensions={0},
+    sharding={devices=[4]<=[4]}
+}
+)hlo";
+    ASSERT_OK_AND_ASSIGN(auto module,
+                         PartitionAndCheckValues(kHlo, /*num_devices=*/4,
+                                                 /*reference_module=*/"",
+                                                 /*enable_enzyme_opt=*/true));
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kSelect), 1);
+  }
+
+  // ProcessUpdatePieceExtractOperand: a shifted slice of an unevenly sharded
+  // source padded into place skips PadHelper's dead masking select.
+  {
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule m
+ENTRY e {
+  %base = f32[16] parameter(0), sharding={devices=[4]<=[4]}
+  %src = f32[11] parameter(1), sharding={devices=[4]<=[4]}
+  %sl = f32[5] slice(%src), slice={[1:6]}, sharding={devices=[4]<=[4]}
+  %c6 = s32[] constant(6), sharding={replicated}
+  ROOT %dus = f32[16] dynamic-update-slice(%base, %sl, %c6),
+    sharding={devices=[4]<=[4]}
+}
+)hlo";
+    ASSERT_OK_AND_ASSIGN(auto module,
+                         PartitionAndCheckValues(kHlo, /*num_devices=*/4,
+                                                 /*reference_module=*/"",
+                                                 /*enable_enzyme_opt=*/true));
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kSelect), 1);
+  }
+
+  // NarrowBoundaryLocalizer::ExtractSourceView beyond-source pad: surroundings
+  // extending past an unevenly sharded source only feed ProcessUpdatePiece's
+  // select.
+  {
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule m
+ENTRY e {
+  %base = f32[8,12] parameter(0), sharding={devices=[2,2]<=[4]}
+  %src = f32[8,5] parameter(1), sharding={devices=[2,2]<=[4]}
+  %upd = f32[1,5] slice(%src), slice={[0:1], [0:5]}, sharding={devices=[2,2]<=[4]}
+  %c0 = s32[] constant(0), sharding={replicated}
+  %c2 = s32[] constant(2), sharding={replicated}
+  ROOT %dus = f32[8,12] dynamic-update-slice(%base, %upd, %c0, %c2),
+    sharding={devices=[2,2]<=[4]}
+}
+)hlo";
+    ASSERT_OK_AND_ASSIGN(auto module,
+                         PartitionAndCheckValues(kHlo, /*num_devices=*/4,
+                                                 /*reference_module=*/"",
+                                                 /*enable_enzyme_opt=*/true));
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kSelect), 1);
+  }
+
+  // TryLocalizeNarrowBoundaryUpdate placement pad (LocalizeWithSurroundings
+  // declines kBroadcast and falls back to localizer->Localize + Pad): narrow
+  // along dim 0, unevenly sharded and shifted along dim 1.
+  {
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule m
+ENTRY e {
+  %base = f32[8,12] parameter(0), sharding={devices=[2,2]<=[4]}
+  %src = f32[8,5] parameter(1), sharding={devices=[2,2]<=[4]}
+  %sl = f32[1,5] slice(%src), slice={[0:1], [0:5]}, sharding={devices=[2,2]<=[4]}
+  %c1 = f32[] constant(1.0), sharding={replicated}
+  %b1 = f32[1,5] broadcast(%c1), dimensions={}, sharding={devices=[2,2]<=[4]}
+  %upd = f32[1,5] add(%sl, %b1), sharding={devices=[2,2]<=[4]}
+  %c0 = s32[] constant(0), sharding={replicated}
+  %c2 = s32[] constant(2), sharding={replicated}
+  ROOT %dus = f32[8,12] dynamic-update-slice(%base, %upd, %c0, %c2),
+    sharding={devices=[2,2]<=[4]}
+}
+)hlo";
+    ASSERT_OK_AND_ASSIGN(auto module,
+                         PartitionAndCheckValues(kHlo, /*num_devices=*/4,
+                                                 /*reference_module=*/"",
+                                                 /*enable_enzyme_opt=*/true));
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kSelect), 1);
+  }
+
+  // Compact halo exchange (halo distance > 2 * shard_size, and
+  // 2 * shard_size < total input elements): skipping force_mask_in_compact
+  // drops ExchangeHaloCompact's full-shard pad-masking iota+select while
+  // keeping exact values inside the update box.
+  {
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule m
+ENTRY e {
+  %base = f32[40] parameter(0), sharding={devices=[8]<=[8]}
+  %upd = f32[16] parameter(1), sharding={devices=[8]<=[8]}
+  %c15 = s32[] constant(15), sharding={replicated}
+  ROOT %dus = f32[40] dynamic-update-slice(%base, %upd, %c15),
+    sharding={devices=[8]<=[8]}
+}
+)hlo";
+    ASSERT_OK_AND_ASSIGN(auto module,
+                         PartitionAndCheckValues(kHlo, /*num_devices=*/8,
+                                                 /*reference_module=*/"",
+                                                 /*enable_enzyme_opt=*/true));
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllGather), 0);
+    // Only ProcessUpdatePiece's single outer mask builds an iota (no second
+    // iota from ExchangeHaloCompact's pad-masking select).
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kIota), 1);
+  }
+
+  // Negative case: LocalizePad inside a narrow boundary update must still mask
+  // non-zero padding values along partitioned dimensions.
+  {
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule m
+ENTRY e {
+  %base = f32[8,8] parameter(0), sharding={devices=[2,2]<=[4]}
+  %src_full = f32[8,5] parameter(1), sharding={devices=[2,2]<=[4]}
+  %src = f32[1,5] slice(%src_full), slice={[0:1], [0:5]}, sharding={devices=[2,2]<=[4]}
+  %c7 = f32[] constant(7.0), sharding={replicated}
+  %pad = f32[1,8] pad(%src, %c7), padding=0_0x1_2, sharding={devices=[2,2]<=[4]}
+  %c0 = s32[] constant(0), sharding={replicated}
+  ROOT %dus = f32[8,8] dynamic-update-slice(%base, %pad, %c0, %c0),
+    sharding={devices=[2,2]<=[4]}
+}
+)hlo";
+    ASSERT_OK_AND_ASSIGN(auto module,
+                         PartitionAndCheckValues(kHlo, /*num_devices=*/4,
+                                                 /*reference_module=*/"",
+                                                 /*enable_enzyme_opt=*/true));
+    EXPECT_GE(NumOfInstructions(module.get(), HloOpcode::kSelect), 2);
+  }
+
+  // Window reshard cache interaction (masked before unmasked): when a regular
+  // Pad and a DUS share the exact same operand and pad window, the unmasked DUS
+  // reuses the cached masked halo exchange instead of duplicating its
+  // collective-permutes (2 CPs total instead of 4).
+  {
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule m
+ENTRY e {
+  %base = f32[16] parameter(0), sharding={devices=[4]<=[4]}
+  %upd = f32[5] parameter(1), sharding={devices=[4]<=[4]}
+  %c0 = f32[] constant(0.0), sharding={replicated}
+  %c6 = s32[] constant(6), sharding={replicated}
+  %pad = f32[16] pad(%upd, %c0), padding=6_5, sharding={devices=[4]<=[4]}
+  %dus = f32[16] dynamic-update-slice(%base, %upd, %c6),
+    sharding={devices=[4]<=[4]}
+  ROOT %sum = f32[16] add(%pad, %dus), sharding={devices=[4]<=[4]}
+}
+)hlo";
+    ASSERT_OK_AND_ASSIGN(auto module,
+                         PartitionAndCheckValues(kHlo, /*num_devices=*/4,
+                                                 /*reference_module=*/"",
+                                                 /*enable_enzyme_opt=*/true));
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kCollectivePermute),
+              2);
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kSelect), 2);
+  }
+
+  // Window reshard cache interaction (unmasked before masked): an unmasked DUS
+  // cached first must not be reused by a subsequent Pad whose uneven tail must
+  // be masked to zero.
+  {
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule m
+ENTRY e {
+  %base = f32[16] parameter(0), sharding={devices=[4]<=[4]}
+  %upd = f32[5] parameter(1), sharding={devices=[4]<=[4]}
+  %c0 = f32[] constant(0.0), sharding={replicated}
+  %c6 = s32[] constant(6), sharding={replicated}
+  %dus = f32[16] dynamic-update-slice(%base, %upd, %c6),
+    sharding={devices=[4]<=[4]}
+  %pad = f32[16] pad(%upd, %c0), padding=6_5, sharding={devices=[4]<=[4]}
+  ROOT %sum = f32[16] add(%dus, %pad), sharding={devices=[4]<=[4]}
+}
+)hlo";
+    ASSERT_OK_AND_ASSIGN(auto module,
+                         PartitionAndCheckValues(kHlo, /*num_devices=*/4,
+                                                 /*reference_module=*/"",
+                                                 /*enable_enzyme_opt=*/true));
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kCollectivePermute),
+              4);
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kSelect), 2);
   }
 }
 

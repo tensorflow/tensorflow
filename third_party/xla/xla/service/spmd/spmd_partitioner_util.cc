@@ -3122,7 +3122,8 @@ HloInstruction* SliceDataFromWindowReshard(
 
 std::optional<PartitionedHlo::WindowedInputShardReturnValue> ReshardDataForPad(
     HloInstruction* pad_value, PaddingConfig pc, PartitionedHlo to_reshard,
-    const HloSharding& target_sharding, SpmdBuilder* b) {
+    const HloSharding& target_sharding, SpmdBuilder* b,
+    bool mask_invalid_region) {
   // Create a window config to represent the pad.
   Window window;
   bool needs_masking = false;
@@ -3142,16 +3143,21 @@ std::optional<PartitionedHlo::WindowedInputShardReturnValue> ReshardDataForPad(
     // Need masking only if there is non-zero padding value or the operand is
     // unevenly partitioned. Halo exchange fills 0 in collective permute result
     // for non-destination cores.
-    needs_masking |= shard_count > 1 &&
-                     (pd.edge_padding_low() > 0 || pd.edge_padding_high() > 0 ||
-                      pd.interior_padding() > 0) &&
-                     (!pad_value_is_zero ||
-                      to_reshard.base_shape().dimensions(i) % shard_count != 0);
+    if (mask_invalid_region) {
+      needs_masking |=
+          shard_count > 1 &&
+          (pd.edge_padding_low() > 0 || pd.edge_padding_high() > 0 ||
+           pd.interior_padding() > 0) &&
+          (!pad_value_is_zero ||
+           to_reshard.base_shape().dimensions(i) % shard_count != 0);
+    }
   }
-  // In compact halo exchange, we can't skip masking.
+  // In compact halo exchange, we can't skip masking unless the caller ignores
+  // padded elements.
   return to_reshard.ReshardAsWindowedInput(
       window, target_sharding, pad_value,
-      /*mask_invalid_region=*/needs_masking, /*force_mask_in_compact=*/true);
+      /*mask_invalid_region=*/needs_masking,
+      /*force_mask_in_compact=*/mask_invalid_region);
 }
 
 HloInstruction* PadDataFromWindowReshard(

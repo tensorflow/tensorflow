@@ -1118,8 +1118,8 @@ PartitionedHlo::ReshardAsWindowedInput(const Window& window,
     }
   }
   for (auto& entry : cache) {
-    if (entry.mask_invalid_region == mask_invalid_region &&
-        entry.force_mask_in_compact == force_mask_in_compact &&
+    if ((!mask_invalid_region || entry.mask_invalid_region) &&
+        (!force_mask_in_compact || entry.force_mask_in_compact) &&
         entry.sharding == target && entry.pad_value->Identical(*pad_value) &&
         entry.frontend_attributes == frontend_attributes &&
         protobuf_util::HaveSameSerialization(entry.window, window)) {
@@ -5383,15 +5383,15 @@ HloInstruction* PadHelper(SpmdPartitioningVisitor& visitor,
                           PartitionedHlo operand,
                           HloInstruction* replicated_padding_value,
                           const PaddingConfig& padding_config,
-                          const Shape& base_shape,
-                          const HloSharding& sharding) {
+                          const Shape& base_shape, const HloSharding& sharding,
+                          bool mask_invalid_region = true) {
   if (sharding.IsReplicatedOrSingleDevice()) {
     return nullptr;
   }
 
   std::optional<PartitionedHlo::WindowedInputShardReturnValue> reshard_operand =
       ReshardDataForPad(replicated_padding_value, padding_config, operand,
-                        sharding, visitor.builder());
+                        sharding, visitor.builder(), mask_invalid_region);
 
   if (!reshard_operand.has_value()) {
     return nullptr;
@@ -5955,7 +5955,8 @@ absl::StatusOr<HloInstruction*> SpmdPartitioningVisitor::ProcessUpdatePiece(
           ApplyPendingUnaries(update_phlo.hlo(), pending_unaries, &b_));
     }
     newOperand = PadHelper(*this, update_phlo, zeroElemOp, padding_config,
-                           target_shape, hlo->sharding());
+                           target_shape, hlo->sharding(),
+                           /*mask_invalid_region=*/false);
     if (!newOperand) {
       newOperand = add_hlo(HloInstruction::CreatePad(
           target_shape, update_phlo.hlo(), zeroElemOp, padding_config));
@@ -6640,7 +6641,8 @@ class NarrowBoundaryLocalizer {
   absl::StatusOr<HloInstruction*> Pad(HloInstruction* local,
                                       const Shape& full_shape,
                                       const PaddingConfig& padding,
-                                      HloInstruction* pad_value) {
+                                      HloInstruction* pad_value,
+                                      bool mask_invalid_region = true) {
     const int64_t rank = full_shape.dimensions().size();
     PaddingConfig partitioned_padding = MakeNoPaddingConfig(rank);
     PaddingConfig replicated_padding = MakeNoPaddingConfig(rank);
@@ -6674,7 +6676,7 @@ class NarrowBoundaryLocalizer {
       local = PadHelper(visitor_, AsPartitioned(local, full_shape), pad_value,
                         partitioned_padding,
                         TiledShapeForHalo(partitioned_padded_shape),
-                        target_sharding_);
+                        target_sharding_, mask_invalid_region);
       if (local == nullptr) {
         return nullptr;
       }
@@ -7076,7 +7078,8 @@ class NarrowBoundaryLocalizer {
     return Pad(
         window, window_shape, beyond_source,
         CreateZero(ShapeUtil::MakeScalarShape(window_shape.element_type()),
-                   builder));
+                   builder),
+        /*mask_invalid_region=*/false);
   }
 
   // Returns the local shard of `view` of `node` built from views of its
@@ -7643,8 +7646,9 @@ SpmdPartitioningVisitor::TryLocalizeNarrowBoundaryUpdate(
     return nullptr;
   }
   update = ApplyPendingUnaries(update, pending_unaries, &b_);
-  ABSL_ASSIGN_OR_RETURN(update, localizer->Pad(update, placed_shape,
-                                          remaining_placement, zero_elem_op));
+  ABSL_ASSIGN_OR_RETURN(update,
+                   localizer->Pad(update, placed_shape, remaining_placement,
+                                  zero_elem_op, /*mask_invalid_region=*/false));
   if (update == nullptr ||
       !ShapeUtil::Compatible(update->shape(), target_shard_shape)) {
     return nullptr;
@@ -8037,7 +8041,8 @@ SpmdPartitioningVisitor::ProcessUpdatePieceExtractOperand(
 
             newOperand =
                 PadHelper(*this, replacement, zeroElemOp, padding_config2,
-                          base_padded_shape, replacement.sharding());
+                          base_padded_shape, replacement.sharding(),
+                          /*mask_invalid_region=*/false);
             if (!newOperand) {
               ABSL_ASSIGN_OR_RETURN(Shape padded_shape,
                                ShapeInference::InferPadShape(
@@ -8109,7 +8114,8 @@ SpmdPartitioningVisitor::ProcessUpdatePieceExtractOperand(
             if (needs_pad) {
               newOperand =
                   PadHelper(*this, replacement, zeroElemOp, padding_config2,
-                            hlo->shape(), hlo->sharding());
+                            hlo->shape(), hlo->sharding(),
+                            /*mask_invalid_region=*/false);
               CHECK_NE(newOperand, nullptr);
             } else {
               // The source may be laid out differently from the DUS (a
@@ -8207,7 +8213,8 @@ SpmdPartitioningVisitor::TryHandleConcatenateWithConstantOffsets(
       LiteralUtil::Zero(hlo->shape().element_type())));
   HloInstruction* current =
       PadHelper(*this, GetPartitionedHlo(hlo->operand(largest)), zero,
-                padding_config, hlo->shape(), sharding);
+                padding_config, hlo->shape(), sharding,
+                /*mask_invalid_region=*/false);
   if (current == nullptr) {
     return false;
   }
