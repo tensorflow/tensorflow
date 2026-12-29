@@ -95,7 +95,8 @@ const std::vector<TritonGemmConfig>& GetDefaultTritonConfigs(
     if (rocm_cc->gfx9_mi300()) {
       return GetTritonConfigsForPlatform(TritonConfigsPlatform::kMI300);
     }
-    if (rocm_cc->gfx9_mi350()) {
+    // gfx1250 does not have its own tuned configs yet.
+    if (rocm_cc->gfx9_mi350() || rocm_cc->gfx1250()) {
       return GetTritonConfigsForPlatform(TritonConfigsPlatform::kMI350);
     }
     return GetTritonConfigsForPlatform(TritonConfigsPlatform::kDefaultRocm);

@@ -108,6 +108,13 @@ TEST(TritonConfigsTest, GetDefaultTritonConfigsRocm) {
   EXPECT_EQ(GetDefaultTritonConfigs(se::GpuComputeCapability{mi350_cc}),
             GetTritonConfigsForPlatform(TritonConfigsPlatform::kMI350));
 
+  for (const char* gfx : {"gfx1250", "gfx1250-strict"}) {
+    se::RocmComputeCapability gfx1250_cc(gfx);
+    EXPECT_EQ(GetDefaultTritonConfigs(se::GpuComputeCapability{gfx1250_cc}),
+              GetTritonConfigsForPlatform(TritonConfigsPlatform::kMI350))
+        << gfx;
+  }
+
   se::RocmComputeCapability default_rocm_cc("gfx908");
   EXPECT_EQ(GetDefaultTritonConfigs(se::GpuComputeCapability{default_rocm_cc}),
             GetTritonConfigsForPlatform(TritonConfigsPlatform::kDefaultRocm));
