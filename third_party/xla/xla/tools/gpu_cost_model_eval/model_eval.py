@@ -16,7 +16,7 @@
 
 import bisect
 import collections
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 import dataclasses
 import itertools
 import os
@@ -512,36 +512,48 @@ def evaluate_estimates(
   )
 
 
-def _format_stats_section(
-    name: str, stats: EstimationStats, top_k_precision: int | None
-) -> str:
-  """Formats a single backend or overall statistics section."""
-  total = stats.num_configs
-  lines = [f'{name}:', f'{total} configs:']
-  for count, label in (
-      (stats.num_success, 'success'),
-      (stats.num_unsupported, 'unsupported'),
-      (stats.num_inf, 'inf'),
-      (stats.num_error, 'error'),
-  ):
-    if count > 0:
-      lines.append(f'  {count} ({100.0 * count / total:.1f}%) {label}')
-  mape = 'N/A' if stats.mape_percent is None else f'{stats.mape_percent:.2f}%'
-  norm_mape = 'N/A'
-  if stats.norm_mape_percent is not None and stats.norm_mape_coeff is not None:
-    norm_mape = (
-        f'{stats.norm_mape_percent:.2f}%'
-        f' (coefficient: {stats.norm_mape_coeff:.3f})'
-    )
-  lines.extend([
-      'Metrics:',
-      f'  MAPE: {mape}',
-      f'  Normalized MAPE: {norm_mape}',
-  ])
-  if stats.top_k_efficiencies and top_k_precision is not None:
-    lines.append('  Top-k efficiency vs autotuner:')
-    for k, efficiency in sorted(stats.top_k_efficiencies.items()):
-      lines.append(f'    k={k}: {efficiency:.{top_k_precision}f}')
+def _format_count_with_percent(count: int, total: int) -> str:
+  """Formats a status count alongside its share of `total`."""
+  # A backend column can have 0 configs if none of its estimates matched.
+  percent = 100.0 * count / total if total else 0.0
+  return f'{count} ({percent:.1f}%)'
+
+
+def _format_metric_row(
+    label: str,
+    values: Iterable[float | None],
+    precision: int,
+    suffix: str = '',
+) -> list[str]:
+  """Formats a metric row with fixed-precision values or 'N/A'."""
+  return [
+      label,
+      *(
+          'N/A' if value is None else f'{value:.{precision}f}{suffix}'
+          for value in values
+      ),
+  ]
+
+
+def _format_table(rows: Sequence[Sequence[str] | None]) -> str:
+  """Formats rows with column 0 left-aligned and `None` as a divider."""
+  data_rows = (row for row in rows if row is not None)
+  column_widths = [
+      max(len(cell) for cell in column)
+      for column in zip(*data_rows, strict=True)
+  ]
+  divider = '  '.join('-' * width for width in column_widths)
+  lines = []
+  for row in rows:
+    if row is None:
+      lines.append(divider)
+    else:
+      lines.append(
+          '  '.join(
+              cell.ljust(width) if index == 0 else cell.rjust(width)
+              for index, (cell, width) in enumerate(zip(row, column_widths))
+          )
+      )
   return '\n'.join(lines)
 
 
@@ -550,22 +562,63 @@ def format_eval_summary(
     top_k_precision: int | None = None,
 ) -> str:
   """Formats an `EvalSummary`; omits top-k if `top_k_precision` is None."""
-  if summary.overall_stats.num_configs == 0:
+  overall_stats = summary.overall_stats
+  if overall_stats.num_configs == 0:
     return 'No configs evaluated.\n'
-  sections = [
-      (
-          f'Evaluated {summary.overall_stats.num_configs} configs across'
-          f' {summary.num_instructions} instructions.\n'
-          'Note: Normalized MAPE coefficient < 1 means the model'
-          ' overestimates, > 1 means it underestimates.'
-      ),
-      *(
-          _format_stats_section(backend_name, stats, top_k_precision)
-          for backend_name, stats in summary.stats_by_backend.items()
-      ),
-      _format_stats_section('Overall', summary.overall_stats, top_k_precision),
+
+  column_stats = [*summary.stats_by_backend.values(), overall_stats]
+  rows: list[list[str] | None] = [
+      ['Metric', *summary.stats_by_backend, 'Overall'],
+      None,
+      ['Configs', *(str(stats.num_configs) for stats in column_stats)],
   ]
-  return '\n\n'.join(sections) + '\n'
+  for label, counts in (
+      ('Success', [stats.num_success for stats in column_stats]),
+      ('Unsupported', [stats.num_unsupported for stats in column_stats]),
+      ('Inf', [stats.num_inf for stats in column_stats]),
+      ('Error', [stats.num_error for stats in column_stats]),
+  ):
+    if any(counts):
+      rows.append([
+          label,
+          *(
+              _format_count_with_percent(count, stats.num_configs)
+              for count, stats in zip(counts, column_stats, strict=True)
+          ),
+      ])
+
+  rows.extend([
+      None,
+      _format_metric_row(
+          'MAPE', (stats.mape_percent for stats in column_stats), 2, '%'
+      ),
+      _format_metric_row(
+          'Norm MAPE',
+          (stats.norm_mape_percent for stats in column_stats),
+          2,
+          '%',
+      ),
+      _format_metric_row(
+          'Norm coeff', (stats.norm_mape_coeff for stats in column_stats), 3
+      ),
+  ])
+  if top_k_precision is not None:
+    rows.extend(
+        _format_metric_row(
+            f'Top-{k} eff',
+            (stats.top_k_efficiencies.get(k) for stats in column_stats),
+            top_k_precision,
+        )
+        for k in sorted(overall_stats.top_k_efficiencies)
+    )
+
+  return (
+      f'Evaluated {overall_stats.num_configs} configs across'
+      f' {summary.num_instructions} instructions.\n'
+      'Note: Normalized MAPE coefficient < 1 means the model overestimates,'
+      ' > 1 means it underestimates.\n\n'
+      f'{_format_table(rows)}\n'
+  )
 
 
 def main(argv: Sequence[str]) -> None:

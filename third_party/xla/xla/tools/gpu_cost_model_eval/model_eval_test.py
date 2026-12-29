@@ -13,6 +13,7 @@
 # limitations under the License.
 # ==============================================================================
 from collections.abc import Mapping, Sequence
+import dataclasses
 import subprocess
 from unittest import mock
 
@@ -162,28 +163,16 @@ class ModelEvalTest(parameterized.TestCase):
         'Evaluated 5 configs across 1 instructions.\n'
         'Note: Normalized MAPE coefficient < 1 means the model overestimates,'
         ' > 1 means it underestimates.\n\n'
-        'CUBLASLT_FISSION:\n'
-        '1 configs:\n'
-        '  1 (100.0%) success\n'
-        'Metrics:\n'
-        '  MAPE: 20.00%\n'
-        '  Normalized MAPE: 0.00% (coefficient: 0.833)\n\n'
-        'TRITON:\n'
-        '4 configs:\n'
-        '  2 (50.0%) success\n'
-        '  1 (25.0%) unsupported\n'
-        '  1 (25.0%) inf\n'
-        'Metrics:\n'
-        '  MAPE: 50.00%\n'
-        '  Normalized MAPE: 0.00% (coefficient: 0.667)\n\n'
-        'Overall:\n'
-        '5 configs:\n'
-        '  3 (60.0%) success\n'
-        '  1 (20.0%) unsupported\n'
-        '  1 (20.0%) inf\n'
-        'Metrics:\n'
-        '  MAPE: 40.00%\n'
-        '  Normalized MAPE: 6.67% (coefficient: 0.667)\n',
+        'Metric       CUBLASLT_FISSION     TRITON    Overall\n'
+        '-----------  ----------------  ---------  ---------\n'
+        'Configs                     1          4          5\n'
+        'Success            1 (100.0%)  2 (50.0%)  3 (60.0%)\n'
+        'Unsupported          0 (0.0%)  1 (25.0%)  1 (20.0%)\n'
+        'Inf                  0 (0.0%)  1 (25.0%)  1 (20.0%)\n'
+        '-----------  ----------------  ---------  ---------\n'
+        'MAPE                   20.00%     50.00%     40.00%\n'
+        'Norm MAPE               0.00%      0.00%      6.67%\n'
+        'Norm coeff              0.833      0.667      0.667\n',
     )
 
   def test_evaluate_estimates_records_failed_status_without_mape(self) -> None:
@@ -220,18 +209,14 @@ class ModelEvalTest(parameterized.TestCase):
         'Evaluated 1 configs across 1 instructions.\n'
         'Note: Normalized MAPE coefficient < 1 means the model overestimates,'
         ' > 1 means it underestimates.\n\n'
-        'TRITON:\n'
-        '1 configs:\n'
-        '  1 (100.0%) error\n'
-        'Metrics:\n'
-        '  MAPE: N/A\n'
-        '  Normalized MAPE: N/A\n\n'
-        'Overall:\n'
-        '1 configs:\n'
-        '  1 (100.0%) error\n'
-        'Metrics:\n'
-        '  MAPE: N/A\n'
-        '  Normalized MAPE: N/A\n',
+        'Metric          TRITON     Overall\n'
+        '----------  ----------  ----------\n'
+        'Configs              1           1\n'
+        'Error       1 (100.0%)  1 (100.0%)\n'
+        '----------  ----------  ----------\n'
+        'MAPE               N/A         N/A\n'
+        'Norm MAPE          N/A         N/A\n'
+        'Norm coeff         N/A         N/A\n',
     )
 
   def test_evaluate_estimates_empty_returns_zero_configs(self) -> None:
@@ -469,18 +454,27 @@ class ModelEvalTest(parameterized.TestCase):
       dict(
           testcase_name='three_decimals',
           precision=3,
-          expected='    k=2: 0.750\n',
+          expected='Top-2 eff                N/A       0.750      0.750\n',
       ),
       dict(
           testcase_name='two_decimals',
           precision=2,
-          expected='    k=2: 0.75\n',
+          expected='Top-2 eff                N/A        0.75       0.75\n',
       ),
   )
-  def test_format_eval_summary_top_k_precision(
+  def test_format_eval_summary_top_k(
       self, precision: int, expected: str
   ) -> None:
-    stats = model_eval.EstimationStats(
+    failed_stats = model_eval.EstimationStats(
+        num_success=0,
+        num_unsupported=0,
+        num_inf=0,
+        num_error=1,
+        mape_percent=None,
+        norm_mape_percent=None,
+        norm_mape_coeff=None,
+    )
+    triton_stats = model_eval.EstimationStats(
         num_success=1,
         num_unsupported=0,
         num_inf=0,
@@ -490,15 +484,18 @@ class ModelEvalTest(parameterized.TestCase):
         norm_mape_coeff=1.0,
         top_k_efficiencies={2: 0.75},
     )
-    summary = model_eval.EvalSummary(1, stats, {'TRITON': stats})
+    overall_stats = dataclasses.replace(triton_stats, num_error=1)
+    summary = model_eval.EvalSummary(
+        1,
+        overall_stats,
+        {'CUBLASLT_FISSION': failed_stats, 'TRITON': triton_stats},
+    )
 
     self.assertIn(
         expected,
         model_eval.format_eval_summary(summary, top_k_precision=precision),
     )
-    self.assertNotIn(
-        'Top-k efficiency', model_eval.format_eval_summary(summary)
-    )
+    self.assertNotIn('Top-2 eff', model_eval.format_eval_summary(summary))
 
   @parameterized.named_parameters(
       dict(
