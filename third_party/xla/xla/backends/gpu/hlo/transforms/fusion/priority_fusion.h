@@ -22,7 +22,6 @@ limitations under the License.
 #include "absl/container/flat_hash_set.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/fusion_analysis_cache.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_hlo_cost_analysis.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_indexing_performance_model.h"
@@ -85,16 +84,12 @@ class PriorityFusion : public HloModulePass {
   PriorityFusion(tsl::thread::ThreadPool* thread_pool,
                  const se::DeviceDescription& device,
                  const AliasInfo* alias_info,
-                 GpuHloCostAnalysis::Options cost_analysis_options,
-                 mlir::MLIRContext* mlir_context,
-                 MlirContextPool* mlir_context_pool = nullptr)
+                 GpuHloCostAnalysis::Options cost_analysis_options)
       : thread_pool_(thread_pool),
         device_info_(device),
         alias_info_(alias_info),
         cost_analysis_options_(std::move(cost_analysis_options)),
-        fusion_analysis_cache_(device_info_),
-        mlir_context_(mlir_context),
-        mlir_context_pool_(mlir_context_pool) {}
+        fusion_analysis_cache_(device_info_) {}
 
   absl::string_view name() const override { return "priority-fusion"; }
 
@@ -130,12 +125,6 @@ class PriorityFusion : public HloModulePass {
   std::unique_ptr<FusionProcessDumpProto> fusion_process_dump_;
 
   HloFusionAnalysisCache fusion_analysis_cache_;
-
-  mlir::MLIRContext* mlir_context_;
-
-  // Currently passed to the cost model to conduct parallel tiling evaluation.
-  // If null, this evaluation is done serially.
-  MlirContextPool* mlir_context_pool_ = nullptr;
 };
 
 }  // namespace gpu

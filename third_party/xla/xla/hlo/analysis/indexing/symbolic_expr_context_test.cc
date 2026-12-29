@@ -336,5 +336,47 @@ TEST(SymbolicExprContextDeathTest, BinaryOpMismatchedContextDiesInDebug) {
       "different SymbolicExprContext");
 }
 
+TEST(SymbolicExprContextPoolTest, StartsEmpty) {
+  SymbolicExprContextPool pool = CreateSymbolicExprContextPool();
+  EXPECT_EQ(pool.num_created(), 0);
+  EXPECT_EQ(pool.num_available(), 0);
+}
+
+TEST(SymbolicExprContextPoolTest, CreatesSingleThreadedContextAndReusesIt) {
+  SymbolicExprContextPool pool = CreateSymbolicExprContextPool();
+  SymbolicExprContext* first_ptr = nullptr;
+  {
+    ASSERT_OK_AND_ASSIGN(SymbolicExprContextPool::BorrowedObject context,
+                         pool.GetOrCreate());
+    ASSERT_NE(context->get(), nullptr);
+    EXPECT_FALSE((*context)->is_thread_safe_locking_enabled());
+    first_ptr = context->get();
+    EXPECT_EQ(pool.num_created(), 1);
+    EXPECT_EQ(pool.num_available(), 0);
+  }
+  EXPECT_EQ(pool.num_created(), 1);
+  EXPECT_EQ(pool.num_available(), 1);
+
+  ASSERT_OK_AND_ASSIGN(SymbolicExprContextPool::BorrowedObject reused,
+                       pool.GetOrCreate());
+  EXPECT_EQ(reused->get(), first_ptr);
+  EXPECT_EQ(pool.num_created(), 1);
+}
+
+TEST(SymbolicExprContextPoolTest, CreatesDistinctContextsWhileBorrowed) {
+  SymbolicExprContextPool pool = CreateSymbolicExprContextPool();
+  {
+    ASSERT_OK_AND_ASSIGN(SymbolicExprContextPool::BorrowedObject first,
+                         pool.GetOrCreate());
+    ASSERT_OK_AND_ASSIGN(SymbolicExprContextPool::BorrowedObject second,
+                         pool.GetOrCreate());
+    EXPECT_NE(first->get(), second->get());
+    EXPECT_EQ(pool.num_created(), 2);
+    EXPECT_EQ(pool.num_available(), 0);
+  }
+  EXPECT_EQ(pool.num_created(), 2);
+  EXPECT_EQ(pool.num_available(), 2);
+}
+
 }  // namespace
 }  // namespace xla

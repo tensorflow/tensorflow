@@ -23,16 +23,16 @@ limitations under the License.
 
 #include "absl/algorithm/container.h"
 #include "absl/container/flat_hash_set.h"
+#include "absl/log/check.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/fusion_analysis_cache.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_indexing_performance_model.h"
 #include "xla/backends/gpu/hlo/analysis/gpu_fusible.h"
-#include "xla/core/mlir_context_pool.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -246,8 +246,8 @@ absl::Status RecalculateOptimalTilingIfTiled(
     HloFusionInstruction* fusion_instruction,
     const se::DeviceDescription& device_info,
     HloCostAnalysis::ShapeSizeFunction shape_size,
-    mlir::MLIRContext* mlir_context, tsl::thread::ThreadPool* thread_pool,
-    MlirContextPool* mlir_context_pool) {
+    tsl::thread::ThreadPool* thread_pool,
+    SymbolicExprContextPool& symbolic_expr_context_pool) {
   if (!IsGenericTritonFusion(*fusion_instruction)) {
     return absl::OkStatus();
   }
@@ -256,17 +256,20 @@ absl::Status RecalculateOptimalTilingIfTiled(
       fusion_instruction->GetModule()->config().debug_options();
   HloFusionAnalysisCache fusion_analysis_cache(device_info);
   GpuPerformanceModelWithIndexingAnalysis indexing_performance_model(
-      &device_info, &fusion_analysis_cache, shape_size, mlir_context,
+      &device_info, &fusion_analysis_cache, shape_size,
       debug_options
           .xla_gpu_experimental_enable_same_shape_multi_output_fusion(),
-      mlir_context_pool);
+      &symbolic_expr_context_pool);
 
   std::unique_ptr<HloFusionAdaptor> fusion_adaptor =
       HloFusionAdaptor::ForInstruction(fusion_instruction);
-  tsl::Executor* tiling_search_executor =
-      (thread_pool != nullptr && mlir_context_pool != nullptr)
-          ? thread_pool->AsExecutor()
-          : nullptr;
+  tsl::Executor* tiling_search_executor = nullptr;
+  if (thread_pool != nullptr) {
+    // `RecalculateOptimalTilingIfTiled` blocks on the result, so running it on
+    // a thread of the pool it dispatches to would deadlock.
+    CHECK_EQ(thread_pool->CurrentThreadId(), -1);
+    tiling_search_executor = thread_pool->AsExecutor();
+  }
   ABSL_ASSIGN_OR_RETURN(TiledRunTimeDataOrError tiled_runtime_data_or_error,
                    indexing_performance_model
                        .TryFindBestTilingForFusionAsync(*fusion_adaptor,
@@ -303,6 +306,8 @@ absl::Status RecalculateOptimalTilingIfTiled(
 absl::StatusOr<bool> HoistFusionBoundaryBitcasts::RunImpl(
     HloModule* module,
     const absl::flat_hash_set<absl::string_view>& execution_threads) {
+  SymbolicExprContextPool symbolic_expr_context_pool =
+      CreateSymbolicExprContextPool();
   bool has_changed = false;
 
   for (HloComputation* computation :
@@ -324,8 +329,8 @@ absl::StatusOr<bool> HoistFusionBoundaryBitcasts::RunImpl(
     }
 
     ABSL_RETURN_IF_ERROR(RecalculateOptimalTilingIfTiled(
-        fusion_instruction, device_info_, shape_size_, mlir_context_,
-        thread_pool_, mlir_context_pool_));
+        fusion_instruction, device_info_, shape_size_, thread_pool_,
+        symbolic_expr_context_pool));
     has_changed = true;
   }
 

@@ -35,8 +35,7 @@ HloPassPipeline FusionPipeline(
     HloCostAnalysis::ShapeSizeFunction shape_size_bytes_function,
     const GpuAliasInfo* alias_info, tsl::thread::ThreadPool* thread_pool,
     const se::DeviceDescription& gpu_device_info,
-    mlir::MLIRContext* mlir_context,
-    MlirContextPool* mlir_context_pool = nullptr);
+    mlir::MLIRContext* mlir_context);
 
 }  // namespace gpu
 }  // namespace xla

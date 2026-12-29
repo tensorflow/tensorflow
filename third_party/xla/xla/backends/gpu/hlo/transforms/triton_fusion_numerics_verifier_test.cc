@@ -24,7 +24,6 @@ limitations under the License.
 #include "absl/status/status_matchers.h"
 #include "absl/strings/string_view.h"
 #include "absl/strings/substitute.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/core/autotuner/gpu_profiler.h"
 #include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
@@ -44,8 +43,6 @@ limitations under the License.
 
 namespace xla::gpu {
 namespace {
-
-using ::mlir::MLIRContext;
 
 class TritonFusionNumericsVerifierTest
     : public HloTestBase,
@@ -93,7 +90,6 @@ class TritonFusionNumericsVerifierTest
     return fusion_result;
   }
 
-  MLIRContext mlir_context_;
   se::StreamExecutor* stream_executor_;
   std::unique_ptr<se::DeviceAddressAllocator> allocator_;
   std::unique_ptr<GpuAliasInfo> alias_info_;
@@ -142,7 +138,7 @@ TEST_P(TritonFusionNumericsVerifierTest, Softmax) {
 
   EXPECT_NE(TritonFusion(*module), nullptr);
   auto verifier = TritonFusionNumericsVerifier(
-      *stream_executor_, allocator_.get(), alias_info_.get(), &mlir_context_);
+      *stream_executor_, allocator_.get(), alias_info_.get());
   EXPECT_OK(verifier.Run(module.get(), /*execution_threads=*/{}));
 }
 
@@ -181,7 +177,7 @@ ENTRY entry {
 
   EXPECT_NE(TritonFusion(*module), nullptr);
   auto verifier = TritonFusionNumericsVerifier(
-      *stream_executor_, allocator_.get(), alias_info_.get(), &mlir_context_);
+      *stream_executor_, allocator_.get(), alias_info_.get());
   EXPECT_OK(verifier.Run(module.get(), /*execution_threads=*/{}));
 }
 
@@ -213,7 +209,7 @@ ENTRY main{
 
   EXPECT_NE(TritonFusion(*module), nullptr);
   auto verifier = TritonFusionNumericsVerifier(
-      *stream_executor_, allocator_.get(), alias_info_.get(), &mlir_context_);
+      *stream_executor_, allocator_.get(), alias_info_.get());
   EXPECT_OK(verifier.Run(module.get(), /*execution_threads=*/{}));
 }
 
@@ -255,7 +251,7 @@ ENTRY main (p0: bf16[128,512], p1: bf16[256,512], p2: bf16[512,512]) -> bf16[384
 
   EXPECT_NE(TritonFusion(*module), nullptr);
   auto verifier = TritonFusionNumericsVerifier(
-      *stream_executor_, allocator_.get(), alias_info_.get(), &mlir_context_);
+      *stream_executor_, allocator_.get(), alias_info_.get());
   EXPECT_OK(verifier.Run(module.get(), /*execution_threads=*/{}));
 }
 
@@ -290,13 +286,13 @@ TEST_F(TritonFusionNumericsVerifierTest, DetectMismatch) {
   auto f64_result = triton_fusion_numerics_pass_internal::CompileAndRunFusion(
       *profile_util, *fusion_f64, debug_options,
       /*disable_triton=*/false, *stream_executor_, allocator_.get(),
-      alias_info_.get(), &mlir_context_);
+      alias_info_.get());
   ASSERT_OK(f64_result);
 
   auto f32_result = triton_fusion_numerics_pass_internal::CompileAndRunFusion(
       *profile_util, *fusion_f32, debug_options,
       /*disable_triton=*/false, *stream_executor_, allocator_.get(),
-      alias_info_.get(), &mlir_context_);
+      alias_info_.get());
   ASSERT_OK(f32_result);
 
   // Compare the fusions from the different modules, triggering a mismatch.
@@ -341,7 +337,7 @@ ENTRY main {
                        "");
 
   auto verifier = TritonFusionNumericsVerifier(
-      *stream_executor_, allocator_.get(), alias_info_.get(), &mlir_context_);
+      *stream_executor_, allocator_.get(), alias_info_.get());
   EXPECT_OK(verifier.Run(module.get(), /*execution_threads=*/{}));
   auto fusion = TritonFusion(*module);
   EXPECT_NE(fusion, nullptr);
@@ -359,7 +355,7 @@ ENTRY main {
       triton_fusion_numerics_pass_internal::CompileAndRunFusion(
           *profile_util, *fusion, GetDebugOptionsForTest(),
           /*disable_triton=*/false, *stream_executor_, allocator_.get(),
-          alias_info_.get(), &mlir_context_);
+          alias_info_.get());
 
   // Verify that the compilation with default flags fails. The compilation
   // fails, because the kernel will spill registers, but the error is
@@ -418,7 +414,7 @@ ENTRY main {
 
   std::unique_ptr<HloModule> module = Module(hlo_text, "");
   auto verifier = TritonFusionNumericsVerifier(
-      *stream_executor_, allocator_.get(), alias_info_.get(), &mlir_context_);
+      *stream_executor_, allocator_.get(), alias_info_.get());
   EXPECT_OK(verifier.Run(module.get(), /*execution_threads=*/{}));
   EXPECT_EQ(verifier.CacheHitsForTestingOnly(), 1);
 }
@@ -473,7 +469,7 @@ ENTRY main {
   auto module = Module(hlo_text, "");
   EXPECT_NE(TritonFusion(*module), nullptr);
   auto verifier = TritonFusionNumericsVerifier(
-      *stream_executor_, allocator_.get(), alias_info_.get(), &mlir_context_);
+      *stream_executor_, allocator_.get(), alias_info_.get());
   EXPECT_OK(verifier.Run(module.get(), /*execution_threads=*/{}));
 }
 

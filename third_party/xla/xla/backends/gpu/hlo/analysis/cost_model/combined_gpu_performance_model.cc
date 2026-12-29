@@ -24,7 +24,6 @@ limitations under the License.
 #include "absl/status/status_macros.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/coalescing_analysis.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/fusion_analysis_cache.h"
@@ -48,15 +47,12 @@ namespace gpu {
 CombinedGpuPerformanceModel::CombinedGpuPerformanceModel(
     const se::DeviceDescription& device_info,
     HloFusionAnalysisCache& fusion_analysis_cache,
-    mlir::MLIRContext& mlir_context,
     HloCostAnalysis::ShapeSizeFunction shape_size,
-    bool enable_same_shape_multi_output_fusion,
-    MlirContextPool* mlir_context_pool)
+    bool enable_same_shape_multi_output_fusion)
     : device_info_(device_info),
       fusion_analysis_cache_(fusion_analysis_cache),
       indexing_model_(&device_info, &fusion_analysis_cache, shape_size,
-                      &mlir_context, enable_same_shape_multi_output_fusion,
-                      mlir_context_pool),
+                      enable_same_shape_multi_output_fusion),
       model_(device_info, fusion_analysis_cache, cache_) {}
 
 absl::StatusOr<EstimateRunTimeData>

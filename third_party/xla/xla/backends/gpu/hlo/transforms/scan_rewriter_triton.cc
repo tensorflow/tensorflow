@@ -295,7 +295,7 @@ absl::StatusOr<bool> ScanRewriterTriton::RunImpl(
 
   HloFusionAnalysisCache fusion_analysis_cache(device_info_);
   GpuPerformanceModelWithIndexingAnalysis indexing_performance_model(
-      &device_info_, &fusion_analysis_cache, shape_size_, mlir_context_,
+      &device_info_, &fusion_analysis_cache, shape_size_,
       module->config()
           .debug_options()
           .xla_gpu_experimental_enable_same_shape_multi_output_fusion());

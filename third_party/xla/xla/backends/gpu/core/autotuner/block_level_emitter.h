@@ -27,7 +27,6 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/core/autotuner/gpu_codegen_backend.h"
 #include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/fusion_analysis_cache.h"
@@ -35,7 +34,6 @@ limitations under the License.
 #include "xla/codegen/xtile/xtile_config.pb.h"
 #include "xla/core/autotuner/backends.pb.h"
 #include "xla/core/autotuner/codegen_backend.h"
-#include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/service/compiler.h"
 #include "xla/service/hlo_cost_analysis.h"
@@ -60,23 +58,19 @@ class BlockLevelEmitterBackend : public GpuCodegenBackend {
       Compiler* absl_nonnull compiler,
       HloCostAnalysis::ShapeSizeFunction shape_size_fn,
       const Compiler::GpuTargetConfig* target_config,
-      tsl::thread::ThreadPool* absl_nullable thread_pool = nullptr,
-      MlirContextPool* absl_nullable mlir_context_pool = nullptr)
+      tsl::thread::ThreadPool* absl_nullable thread_pool = nullptr)
       : GpuCodegenBackend(autotuner::Backend::BLOCK_LEVEL_EMITTER,
                           debug_options, compiler, target_config),
         shape_size_fn_(std::move(shape_size_fn)),
         fusion_analysis_cache_(target_config->device_description),
         indexing_performance_model_(
             &target_config->device_description, &fusion_analysis_cache_,
-            shape_size_fn_, &mlir_context_,
+            shape_size_fn_,
             debug_options
-                ->xla_gpu_experimental_enable_same_shape_multi_output_fusion(),
-            mlir_context_pool),
+                ->xla_gpu_experimental_enable_same_shape_multi_output_fusion()),
         xla_gpu_experimental_all_fusions_with_triton_(
             debug_options->xla_gpu_experimental_all_fusions_with_triton()),
-        thread_pool_(thread_pool) {
-    RegisterSymbolicExprStorage(&mlir_context_);
-  }
+        thread_pool_(thread_pool) {}
 
   // Returns all supported block-level tiling configurations for the given
   // instruction.
@@ -109,7 +103,6 @@ class BlockLevelEmitterBackend : public GpuCodegenBackend {
   // A function which returns the size in bytes of the top-level buffer of a
   // shape.
   HloCostAnalysis::ShapeSizeFunction shape_size_fn_;
-  mlir::MLIRContext mlir_context_;
   HloFusionAnalysisCache fusion_analysis_cache_;
   GpuPerformanceModelWithIndexingAnalysis indexing_performance_model_;
   // If true, autotune all possible fusions with Triton.

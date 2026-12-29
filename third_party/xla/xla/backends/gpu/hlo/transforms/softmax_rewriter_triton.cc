@@ -25,6 +25,7 @@ limitations under the License.
 #include <vector>
 
 #include "absl/algorithm/container.h"
+#include "absl/base/nullability.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
@@ -718,14 +719,21 @@ SoftmaxRewriterTriton::FindAllFusibleNormalizationDiamonds(
 
 absl::StatusOr<bool> SoftmaxRewriterTriton::MaybeFuseNormalizationDiamond(
     const DiamondDescriptor& diamond) {
+  return MaybeFuseNormalizationDiamond(diamond,
+                                       /*symbolic_expr_context_pool=*/nullptr);
+}
+
+absl::StatusOr<bool> SoftmaxRewriterTriton::MaybeFuseNormalizationDiamond(
+    const DiamondDescriptor& diamond,
+    SymbolicExprContextPool* absl_nullable symbolic_expr_context_pool) {
   HloFusionAnalysisCache fusion_analysis_cache(device_info_);
   GpuPerformanceModelWithIndexingAnalysis indexing_performance_model(
-      &device_info_, &fusion_analysis_cache, shape_size_, mlir_context_,
+      &device_info_, &fusion_analysis_cache, shape_size_,
       diamond.root->GetModule()
           ->config()
           .debug_options()
           .xla_gpu_experimental_enable_same_shape_multi_output_fusion(),
-      mlir_context_pool_);
+      symbolic_expr_context_pool);
 
   return MaybeFuseDiamondImpl(diamond, indexing_performance_model, device_info_,
                               shape_size_, alias_info_, mlir_context_,
@@ -743,13 +751,16 @@ absl::StatusOr<bool> SoftmaxRewriterTriton::RunImpl(
       std::vector<DiamondDescriptor> diamonds,
       FindAllFusibleNormalizationDiamonds(*module, execution_threads));
 
+  SymbolicExprContextPool symbolic_expr_context_pool =
+      CreateSymbolicExprContextPool();
   bool changed = false;
   // The diamonds must be emitted in reverse order, to make sure that producer
   // instructions are emitted correctly when the root of diamond n is exactly
   // the producer of diamond n+1.
   for (auto diamond = diamonds.rbegin(); diamond != diamonds.rend();
        ++diamond) {
-    auto fused_statusor = MaybeFuseNormalizationDiamond(*diamond);
+    auto fused_statusor =
+        MaybeFuseNormalizationDiamond(*diamond, &symbolic_expr_context_pool);
     if (!fused_statusor.ok()) {
       VLOG(2) << "MaybeFuseNormalizationDiamond failed: "
               << fused_statusor.status();

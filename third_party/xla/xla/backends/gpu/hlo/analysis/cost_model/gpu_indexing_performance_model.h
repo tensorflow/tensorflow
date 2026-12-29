@@ -20,19 +20,20 @@ limitations under the License.
 #include <string>
 #include <variant>
 
+#include "absl/base/attributes.h"
+#include "absl/base/nullability.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/functional/function_ref.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/types/span.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/fusion_analysis_cache.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_hlo_cost_analysis.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_performance_model_base.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/hlo_op_profiles.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
-#include "xla/core/mlir_context_pool.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/tiling/tiled_hlo.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/transforms/instruction_fusion.h"
@@ -70,13 +71,17 @@ using TopKTiledRunTimeDataOrError =
 // of compute and memory access time.
 class GpuPerformanceModelWithIndexingAnalysis : public GpuPerformanceModelBase {
  public:
+  // When `symbolic_expr_context_pool` is non-null, contexts are borrowed from
+  // it (and the caller must ensure it outlives this model and any pending
+  // futures). Otherwise the model uses its own lazy pool of single-threaded
+  // contexts.
   explicit GpuPerformanceModelWithIndexingAnalysis(
       const se::DeviceDescription* device_info,
       HloFusionAnalysisCache* fusion_analysis_cache,
       HloCostAnalysis::ShapeSizeFunction shape_size,
-      mlir::MLIRContext* mlir_context,
       bool enable_same_shape_multi_output_fusion,
-      MlirContextPool* mlir_context_pool = nullptr)
+      SymbolicExprContextPool* absl_nullable symbolic_expr_context_pool
+          ABSL_ATTRIBUTE_LIFETIME_BOUND = nullptr)
       : hlo_op_profile_(&HloOpProfiles::Singleton().GetProfile(*device_info)),
         device_info_(device_info),
         fusion_analysis_cache_(fusion_analysis_cache),
@@ -87,8 +92,10 @@ class GpuPerformanceModelWithIndexingAnalysis : public GpuPerformanceModelBase {
                                         /*min_latencies_seconds=*/{},
                                         /*count_multiple_input_accesses=*/true},
             *hlo_op_profile_, device_info_->threads_per_warp()),
-        mlir_context_(mlir_context),
-        mlir_context_pool_(mlir_context_pool),
+        owned_symbolic_expr_context_pool_(CreateSymbolicExprContextPool()),
+        symbolic_expr_context_pool_(symbolic_expr_context_pool != nullptr
+                                        ? symbolic_expr_context_pool
+                                        : &owned_symbolic_expr_context_pool_),
         enable_same_shape_multi_output_fusion_(
             enable_same_shape_multi_output_fusion) {}
 
@@ -157,8 +164,9 @@ class GpuPerformanceModelWithIndexingAnalysis : public GpuPerformanceModelBase {
   HloFusionAnalysisCache* fusion_analysis_cache_;
   HloCostAnalysis::ShapeSizeFunction shape_size_;
   const GpuHloCostAnalysis cost_analysis_;
-  mlir::MLIRContext* mlir_context_;
-  MlirContextPool* mlir_context_pool_;
+  // Must be declared before `symbolic_expr_context_pool_`.
+  SymbolicExprContextPool owned_symbolic_expr_context_pool_;
+  SymbolicExprContextPool* absl_nonnull symbolic_expr_context_pool_;
   bool enable_same_shape_multi_output_fusion_;
 };
 

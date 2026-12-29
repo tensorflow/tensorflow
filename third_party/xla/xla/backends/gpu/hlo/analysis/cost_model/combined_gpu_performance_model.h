@@ -20,7 +20,6 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/fusion_analysis_cache.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_hlo_cost_analysis.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_indexing_performance_model.h"
@@ -45,14 +44,12 @@ namespace gpu {
 // This class is thread-safe.
 class CombinedGpuPerformanceModel : public GpuPerformanceModelBase {
  public:
-  CombinedGpuPerformanceModel(
-      const se::DeviceDescription& device_info ABSL_ATTRIBUTE_LIFETIME_BOUND,
-      HloFusionAnalysisCache& fusion_analysis_cache
-          ABSL_ATTRIBUTE_LIFETIME_BOUND,
-      mlir::MLIRContext& mlir_context ABSL_ATTRIBUTE_LIFETIME_BOUND,
-      HloCostAnalysis::ShapeSizeFunction shape_size,
-      bool enable_same_shape_multi_output_fusion,
-      MlirContextPool* mlir_context_pool = nullptr);
+  CombinedGpuPerformanceModel(const se::DeviceDescription& device_info
+                                  ABSL_ATTRIBUTE_LIFETIME_BOUND,
+                              HloFusionAnalysisCache& fusion_analysis_cache
+                                  ABSL_ATTRIBUTE_LIFETIME_BOUND,
+                              HloCostAnalysis::ShapeSizeFunction shape_size,
+                              bool enable_same_shape_multi_output_fusion);
 
   // Returns runtime data analysis results of a single instruction.
   //

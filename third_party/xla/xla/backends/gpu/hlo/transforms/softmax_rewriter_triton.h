@@ -19,12 +19,14 @@ limitations under the License.
 #include <variant>
 #include <vector>
 
+#include "absl/base/nullability.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_indexing_performance_model.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/pass/hlo_pass_interface.h"
@@ -60,15 +62,13 @@ class SoftmaxRewriterTriton : public HloModulePass {
                                  const GpuAliasInfo* alias_info,
                                  mlir::MLIRContext* mlir_context,
                                  bool only_fuse_if_profitable,
-                                 tsl::thread::ThreadPool* thread_pool = nullptr,
-                                 MlirContextPool* mlir_context_pool = nullptr)
+                                 tsl::thread::ThreadPool* thread_pool = nullptr)
       : device_info_(device_info),
         shape_size_(shape_size),
         alias_info_(alias_info),
         use_cost_model_to_evaluate_fusions_(only_fuse_if_profitable),
         mlir_context_(mlir_context),
-        thread_pool_(thread_pool),
-        mlir_context_pool_(mlir_context_pool) {}
+        thread_pool_(thread_pool) {}
 
   absl::string_view name() const override { return "triton-softmax-rewriter"; }
 
@@ -115,13 +115,18 @@ class SoftmaxRewriterTriton : public HloModulePass {
       const absl::flat_hash_set<absl::string_view>& execution_threads) override;
 
  private:
+  // If `symbolic_expr_context_pool` is null, the cost model uses its own lazy
+  // pool.
+  absl::StatusOr<bool> MaybeFuseNormalizationDiamond(
+      const DiamondDescriptor& diamond_chain,
+      SymbolicExprContextPool* absl_nullable symbolic_expr_context_pool);
+
   const se::DeviceDescription& device_info_;
   const HloCostAnalysis::ShapeSizeFunction shape_size_;
   const GpuAliasInfo* alias_info_;
   bool use_cost_model_to_evaluate_fusions_;
   mlir::MLIRContext* mlir_context_;
   tsl::thread::ThreadPool* thread_pool_ = nullptr;
-  MlirContextPool* mlir_context_pool_ = nullptr;
 };
 
 }  // namespace gpu

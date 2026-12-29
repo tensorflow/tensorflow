@@ -108,8 +108,7 @@ absl::StatusOr<OrderedEstimatesAndConfigs> EstimateConfigs(
   HloFusionAnalysisCache fusion_analysis_cache{context.device_description};
   GpuPerformanceModelWithIndexingAnalysis cost_model{
       &context.device_description, &fusion_analysis_cache,
-      HloCostAnalysis::DefaultShapeSize, mlir_context,
-      enable_same_shape_multi_output_fusion};
+      HloCostAnalysis::DefaultShapeSize, enable_same_shape_multi_output_fusion};
 
   OrderedEstimatesAndConfigs estimates_and_confs;
   for (const TritonGemmConfig& config : configs) {

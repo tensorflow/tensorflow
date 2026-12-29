@@ -45,7 +45,6 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_performance_model_base.h"
 #include "xla/backends/gpu/runtime/gpu_constants.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
-#include "xla/core/mlir_context_pool.h"
 #include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/tiling/tiled_hlo.h"
 #include "xla/hlo/analysis/tiling/tiling_space.h"
@@ -114,25 +113,17 @@ class GpuIndexingPerformanceModelTest : public HloHardwareIndependentTestBase {
     RegisterSymbolicExprStorage(&mlir_context_);
   }
 
-  static std::unique_ptr<mlir::MLIRContext> CreateMlirContext() {
-    auto ctx = std::make_unique<mlir::MLIRContext>();
-    ctx->disableMultithreading();
-    return ctx;
-  }
-
   mlir::MLIRContext mlir_context_;
-  MlirContextPool mlir_context_pool_{CreateMlirContext, 4};
+  SymbolicExprContextPool symbolic_expr_context_pool_ =
+      CreateSymbolicExprContextPool();
   // The reference times in the test cases below are measured
   // on A6000 by profiling the execution of the HLOs.
   se::DeviceDescription device_info_{TestGpuDeviceInfo::RTXA6000DeviceInfo()};
   HloFusionAnalysisCache fusion_analysis_cache_{device_info_};
   GpuPerformanceModelWithIndexingAnalysis indexing_cost_model_{
-      &device_info_,
-      &fusion_analysis_cache_,
-      HloCostAnalysis::DefaultShapeSize,
-      &mlir_context_,
+      &device_info_, &fusion_analysis_cache_, HloCostAnalysis::DefaultShapeSize,
       /*enable_same_shape_multi_output_fusion=*/false,
-      &mlir_context_pool_};
+      &symbolic_expr_context_pool_};
 
   size_t WarpSize() const { return ::xla::gpu::WarpSize(device_info_); }
 
@@ -158,8 +149,9 @@ class GpuIndexingPerformanceModelTest : public HloHardwareIndependentTestBase {
     se::DeviceDescription h100_info = TestGpuDeviceInfo::H100SXMDeviceInfo();
     HloFusionAnalysisCache cache(h100_info);
     GpuPerformanceModelWithIndexingAnalysis h100_model(
-        &h100_info, &cache, HloCostAnalysis::DefaultShapeSize, &mlir_context_,
-        /*enable_same_shape_multi_output_fusion=*/false, &mlir_context_pool_);
+        &h100_info, &cache, HloCostAnalysis::DefaultShapeSize,
+        /*enable_same_shape_multi_output_fusion=*/false,
+        &symbolic_expr_context_pool_);
     return h100_model.EstimateRunTimeForTiledFusion(fusion_adaptor, params);
   }
 };
@@ -482,8 +474,9 @@ ENTRY e {
   se::DeviceDescription dda100 = TestGpuDeviceInfo::A100SXMDeviceInfo();
   HloFusionAnalysisCache a100_cache(dda100);
   GpuPerformanceModelWithIndexingAnalysis a100_model(
-      &dda100, &a100_cache, HloCostAnalysis::DefaultShapeSize, &mlir_context_,
-      /*enable_same_shape_multi_output_fusion=*/false, &mlir_context_pool_);
+      &dda100, &a100_cache, HloCostAnalysis::DefaultShapeSize,
+      /*enable_same_shape_multi_output_fusion=*/false,
+      &symbolic_expr_context_pool_);
 
   const HloInstruction* root = module->entry_computation()->root_instruction();
   ASSERT_OK_AND_ASSIGN(EstimateRunTimeData runtime_a100,
@@ -1429,8 +1422,9 @@ ENTRY main {
   HloFusionAnalysisCache b200_analysis_cache(b200_device_info);
   GpuPerformanceModelWithIndexingAnalysis b200_cost_model(
       &b200_device_info, &b200_analysis_cache,
-      HloCostAnalysis::DefaultShapeSize, &mlir_context_,
-      /*enable_same_shape_multi_output_fusion=*/false, &mlir_context_pool_);
+      HloCostAnalysis::DefaultShapeSize,
+      /*enable_same_shape_multi_output_fusion=*/false,
+      &symbolic_expr_context_pool_);
 
   const HloInstruction* root = module->entry_computation()->root_instruction();
   ASSERT_OK_AND_ASSIGN(auto tiled_runtime_data_or_error,
@@ -2351,8 +2345,9 @@ ENTRY main {
                       const se::DeviceDescription& device_info) {
     HloFusionAnalysisCache cache(device_info);
     GpuPerformanceModelWithIndexingAnalysis model(
-        &device_info, &cache, HloCostAnalysis::DefaultShapeSize, &mlir_context_,
-        /*enable_same_shape_multi_output_fusion=*/false, &mlir_context_pool_);
+        &device_info, &cache, HloCostAnalysis::DefaultShapeSize,
+        /*enable_same_shape_multi_output_fusion=*/false,
+        &symbolic_expr_context_pool_);
     return model.EstimateRunTimeForTiledFusion(
         fusion, BlockLevelParameters{/*output_tile_sizes=*/{{64, 64}},
                                      /*num_warps=*/4,
@@ -3429,8 +3424,9 @@ ENTRY entry_computation {
   HloFusionAnalysisCache wave64_fusion_analysis_cache(wave64_device_info);
   GpuPerformanceModelWithIndexingAnalysis wave64_indexing_cost_model(
       &wave64_device_info, &wave64_fusion_analysis_cache,
-      HloCostAnalysis::DefaultShapeSize, &mlir_context_,
-      /*enable_same_shape_multi_output_fusion=*/false, &mlir_context_pool_);
+      HloCostAnalysis::DefaultShapeSize,
+      /*enable_same_shape_multi_output_fusion=*/false,
+      &symbolic_expr_context_pool_);
   EXPECT_EQ(wave64_indexing_cost_model.FlopsPerElement(concat), 400);
 
   GpuHloCostAnalysis wave64_cost_analysis(
@@ -3540,6 +3536,96 @@ ENTRY main {
     EXPECT_EQ(parallel_candidates[i].block_level_parameters.num_warps,
               seq_candidates[i].block_level_parameters.num_warps);
   }
+}
+
+TEST_F(GpuIndexingPerformanceModelTest,
+       TilingSearchReusesBaseContextInlineAndPoolsInParallel) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"(
+HloModule m
+
+fused_computation {
+  p0 = f32[256,512] parameter(0)
+  t = f32[512,256] transpose(p0), dimensions={1,0}
+  ROOT out = f32[512,256] exponential(t)
+}
+
+ENTRY main {
+  p0 = f32[256,512] parameter(0)
+  ROOT fusion = f32[512,256] fusion(p0), kind=kCustom, calls=fused_computation
+}
+)"));
+  std::unique_ptr<HloFusionAdaptor> fusion_adaptor =
+      HloFusionAdaptor::ForInstruction(
+          module->entry_computation()->root_instruction());
+
+  SymbolicExprContextPool pool = CreateSymbolicExprContextPool();
+  GpuPerformanceModelWithIndexingAnalysis model(
+      &device_info_, &fusion_analysis_cache_, HloCostAnalysis::DefaultShapeSize,
+      /*enable_same_shape_multi_output_fusion=*/false, &pool);
+
+  ASSERT_OK_AND_ASSIGN(
+      TiledRunTimeDataOrError inline_result,
+      model.TryFindBestTilingForFusionAsync(*fusion_adaptor).Await());
+  ASSERT_TRUE(std::holds_alternative<TiledRunTimeData>(inline_result));
+  // Inline search reuses the single base context across all candidates.
+  EXPECT_EQ(pool.num_created(), 1);
+  EXPECT_EQ(pool.num_available(), 1);
+
+  tsl::thread::ThreadPool thread_pool(tsl::Env::Default(), "test", 4);
+  ASSERT_OK_AND_ASSIGN(TiledRunTimeDataOrError parallel_result,
+                       model
+                           .TryFindBestTilingForFusionAsync(
+                               *fusion_adaptor, thread_pool.AsExecutor())
+                           .Await());
+  ASSERT_TRUE(std::holds_alternative<TiledRunTimeData>(parallel_result));
+  EXPECT_GE(pool.num_created(), 2);
+  EXPECT_EQ(pool.num_available(), pool.num_created());
+}
+
+TEST_F(GpuIndexingPerformanceModelTest,
+       OwnedContextPoolFallbackHandlesInlineParallelAndTiledEstimation) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(R"(
+HloModule m
+
+fused_computation {
+  p0 = f32[256,512] parameter(0)
+  t = f32[512,256] transpose(p0), dimensions={1,0}
+  ROOT out = f32[512,256] exponential(t)
+}
+
+ENTRY main {
+  p0 = f32[256,512] parameter(0)
+  ROOT fusion = f32[512,256] fusion(p0), kind=kCustom, calls=fused_computation
+}
+)"));
+  std::unique_ptr<HloFusionAdaptor> fusion_adaptor =
+      HloFusionAdaptor::ForInstruction(
+          module->entry_computation()->root_instruction());
+
+  GpuPerformanceModelWithIndexingAnalysis model(
+      &device_info_, &fusion_analysis_cache_, HloCostAnalysis::DefaultShapeSize,
+      /*enable_same_shape_multi_output_fusion=*/false);
+
+  ASSERT_OK_AND_ASSIGN(
+      TiledRunTimeDataOrError inline_result,
+      model.TryFindBestTilingForFusionAsync(*fusion_adaptor).Await());
+  ASSERT_TRUE(std::holds_alternative<TiledRunTimeData>(inline_result));
+
+  tsl::thread::ThreadPool thread_pool(tsl::Env::Default(), "test", 4);
+  ASSERT_OK_AND_ASSIGN(TiledRunTimeDataOrError parallel_result,
+                       model
+                           .TryFindBestTilingForFusionAsync(
+                               *fusion_adaptor, thread_pool.AsExecutor())
+                           .Await());
+  ASSERT_TRUE(std::holds_alternative<TiledRunTimeData>(parallel_result));
+
+  const auto& tiled_data = std::get<TiledRunTimeData>(inline_result);
+  ASSERT_OK_AND_ASSIGN(EstimateRunTimeData runtime,
+                       model.EstimateRunTimeForTiledFusion(
+                           *fusion_adaptor, tiled_data.block_level_parameters));
+  EXPECT_EQ(runtime.exec_time, tiled_data.runtime_data.exec_time);
 }
 
 TEST_F(FlopsPerElementTest, CopyHasZeroFlops) {
@@ -4544,8 +4630,9 @@ ENTRY main {
   HloFusionAnalysisCache analysis_cache(constrained_device_info);
   GpuPerformanceModelWithIndexingAnalysis cost_model(
       &constrained_device_info, &analysis_cache,
-      HloCostAnalysis::DefaultShapeSize, &mlir_context_,
-      /*enable_same_shape_multi_output_fusion=*/false, &mlir_context_pool_);
+      HloCostAnalysis::DefaultShapeSize,
+      /*enable_same_shape_multi_output_fusion=*/false,
+      &symbolic_expr_context_pool_);
 
   ASSERT_OK_AND_ASSIGN(
       TopKTiledRunTimeDataOrError top_k_result,

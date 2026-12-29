@@ -1549,8 +1549,7 @@ absl::Status RunFusionPasses(HloModule* hlo_module,
                              HloCostAnalysis::ShapeSizeFunction shape_size_fn,
                              const GpuAliasInfo* alias_info,
                              mlir::MLIRContext* mlir_context,
-                             CompilationStats* compilation_stats,
-                             MlirContextPool* mlir_context_pool) {
+                             CompilationStats* compilation_stats) {
   const se::DeviceDescription& gpu_device_info =
       gpu_target_config.device_description;
 
@@ -1560,8 +1559,7 @@ absl::Status RunFusionPasses(HloModule* hlo_module,
 
   ABSL_RETURN_IF_ERROR(FusionPipeline(hlo_module->config().debug_options(),
                                  shape_size_fn, alias_info, thread_pool,
-                                 gpu_device_info, mlir_context,
-                                 mlir_context_pool)
+                                 gpu_device_info, mlir_context)
                       .Run(hlo_module, {HloInstruction::kMainExecutionThread})
                       .status());
   return absl::OkStatus();
@@ -1752,7 +1750,7 @@ absl::Status RunPostFusionVerificationPasses(
     HloModule* hlo_module, se::StreamExecutor* stream_exec,
     const GpuCompiler::CompileOptions& options,
     const GpuTargetConfig& gpu_target_config, const AliasInfo* alias_info,
-    mlir::MLIRContext* mlir_context, CompilationStats* compilation_stats) {
+    CompilationStats* compilation_stats) {
   HloPassPipeline pipeline("post-fusion-verification-pipeline optimization",
                            compilation_stats);
 
@@ -1761,7 +1759,7 @@ absl::Status RunPostFusionVerificationPasses(
           .xla_gpu_verify_triton_fusion_numerics()) {
     if (stream_exec != nullptr) {
       pipeline.AddPass<TritonFusionNumericsVerifier>(
-          *stream_exec, options.device_allocator, alias_info, mlir_context);
+          *stream_exec, options.device_allocator, alias_info);
     }
   }
 
@@ -2004,8 +2002,7 @@ absl::Status GpuCompiler::OptimizeHloModule(
 
   ABSL_RETURN_IF_ERROR(RunFusionPasses(
       hlo_module, gpu_topology.gpu_target_config(), thread_pool.get_mutable(),
-      ShapeSizeBytesFunction(), alias_info, mlir_context, compilation_stats,
-      &mlir_context_pool_));
+      ShapeSizeBytesFunction(), alias_info, mlir_context, compilation_stats));
   ABSL_RETURN_IF_ERROR(RunPostFusionPasses(
       hlo_module, device_description, alias_info, pointer_size_, options,
       gpu_topology, mlir_context, compilation_stats));
@@ -2019,7 +2016,7 @@ absl::Status GpuCompiler::OptimizeHloModule(
 
   ABSL_RETURN_IF_ERROR(RunPostFusionVerificationPasses(
       hlo_module, stream_exec, options, gpu_topology.gpu_target_config(),
-      alias_info, mlir_context, compilation_stats));
+      alias_info, compilation_stats));
 
   ABSL_RETURN_IF_ERROR(RunCollectiveScheduleLinearizerPasses(hlo_module, stream_exec,
                                                         compilation_stats));
@@ -2309,10 +2306,9 @@ absl::Status GpuCompiler::OptimizeHloPostLayoutAssignment(
       pipeline.AddPass<SoftmaxRewriterTriton>(
           gpu_target_config.device_description, ShapeSizeBytesFunction(),
           alias_info, mlir_context,
-          /*only_fuse_if_profitable=*/true, thread_pool, &mlir_context_pool_);
+          /*only_fuse_if_profitable=*/true, thread_pool);
       pipeline.AddPass<ScanRewriterTriton>(gpu_target_config.device_description,
-                                           ShapeSizeBytesFunction(),
-                                           mlir_context);
+                                           ShapeSizeBytesFunction());
     }
 
     int64_t rw_length = debug_options.xla_reduce_window_rewrite_base_length();
@@ -2851,7 +2847,7 @@ GpuCompiler::CompileToBackendResult(
       GetAliasInfo(gpu_topology.gpu_target_config().device_description);
   ABSL_RETURN_IF_ERROR(RunPreSchedulingPasses(
       module, gpu_topology.gpu_target_config().device_description,
-      alias_info.get(), mlir_context));
+      alias_info.get()));
   ABSL_ASSIGN_OR_RETURN(
       ScheduleMetadata schedule_metadata,
       ScheduleGpuModule(module, pointer_size_,
@@ -3247,7 +3243,7 @@ absl::StatusOr<std::unique_ptr<CompiledModule>> GpuCompiler::Export(
 
 absl::Status GpuCompiler::RunPreSchedulingPasses(
     HloModule* module, const se::DeviceDescription& gpu_device_info,
-    const GpuAliasInfo* alias_info, mlir::MLIRContext* mlir_context) {
+    const GpuAliasInfo* alias_info) {
   tsl::profiler::TraceMe traceme("RunPreSchedulingPasses");
   HloPassPipeline pipeline("pre-scheduling-passes");
   pipeline.AddPass<FusionWrapper>(gpu_device_info);
@@ -3264,7 +3260,7 @@ absl::Status GpuCompiler::RunPreSchedulingPasses(
         /*count_multiple_input_accesses=*/true};
     // Cost model analysis for compute.
     pipeline.AddPass<GpuCostModelStatsCollection>(
-        gpu_device_info, cost_analysis_options, mlir_context,
+        gpu_device_info, cost_analysis_options,
         module->config()
             .debug_options()
             .xla_gpu_experimental_enable_same_shape_multi_output_fusion());

@@ -46,7 +46,6 @@ limitations under the License.
 #include "absl/time/time.h"
 #include "absl/types/span.h"
 #include "llvm/ADT/STLExtras.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/codegen/triton/support.h"
 #include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/combined_gpu_performance_model.h"
@@ -62,7 +61,6 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/fusion/fusion_process_dump.pb.h"
 #include "xla/codegen/ir_emission_utils.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
-#include "xla/core/mlir_context_pool.h"
 #include "xla/debug_options_flags.h"
 #include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/analysis/hlo_dfs_reachability.h"
@@ -266,16 +264,9 @@ FusionDecision AwaitFusionDecision(tsl::Future<FusionDecision> future) {
 
 // Returns the executor to evaluate tiling candidates on, or nullptr to evaluate
 // them inline on the calling thread.
-//
-// Fanning out requires an `MlirContextPool` as well as a thread pool, because
-// each candidate clones the tiling space into its own context. Contexts handed
-// out by that pool are created with `mlir::MLIRContext::Threading::DISABLED`
-// and therefore have no internal locking, so sharing one across concurrent
-// candidates would be a data race rather than merely a bottleneck.
 tsl::Executor* absl_nullable TilingSearchExecutor(
-    tsl::thread::ThreadPool* absl_nullable thread_pool,
-    MlirContextPool* absl_nullable mlir_context_pool) {
-  if (thread_pool == nullptr || mlir_context_pool == nullptr) {
+    tsl::thread::ThreadPool* absl_nullable thread_pool) {
+  if (thread_pool == nullptr) {
     return nullptr;
   }
   // `PriorityFusion::Run` blocks on the results, so driving it from a thread of
@@ -300,11 +291,10 @@ class PriorityFusionQueue {
       const GpuHloCostAnalysis::Options& cost_analysis_options,
       const se::DeviceDescription* device_info,
       FusionProcessDumpProto* fusion_process_dump,
-      tsl::thread::ThreadPool* thread_pool, mlir::MLIRContext* mlir_context,
+      tsl::thread::ThreadPool* thread_pool,
       HloFusionAnalysisCache& fusion_analysis_cache,
       FusionDeduplicationCache& fusion_deduplication_cache,
-      bool triton_heroless_fusion_enabled, const AliasInfo* alias_info,
-      MlirContextPool* mlir_context_pool) {
+      bool triton_heroless_fusion_enabled, const AliasInfo* alias_info) {
     auto cost_analysis = std::make_unique<GpuHloCostAnalysis>(
         cost_analysis_options, *device_info);
     VLOG(2) << "Running full HLO cost analysis for " << computation->name();
@@ -312,9 +302,8 @@ class PriorityFusionQueue {
 
     auto queue = std::make_unique<PriorityFusionQueue>(
         computation, std::move(cost_analysis), cost_analysis_options,
-        device_info, fusion_process_dump, thread_pool, mlir_context,
-        fusion_analysis_cache, fusion_deduplication_cache,
-        triton_heroless_fusion_enabled, alias_info, mlir_context_pool);
+        device_info, fusion_process_dump, thread_pool, fusion_analysis_cache,
+        fusion_deduplication_cache, triton_heroless_fusion_enabled, alias_info);
 
     std::vector<HloInstruction*> instructions;
     for (auto* instruction : computation->MakeInstructionPostOrder()) {
@@ -339,27 +328,23 @@ class PriorityFusionQueue {
                       const se::DeviceDescription* device_info,
                       FusionProcessDumpProto* fusion_process_dump,
                       tsl::thread::ThreadPool* thread_pool,
-                      mlir::MLIRContext* mlir_context,
                       HloFusionAnalysisCache& fusion_analysis_cache,
                       FusionDeduplicationCache& fusion_deduplication_cache,
                       bool triton_heroless_fusion_enabled,
-                      const AliasInfo* alias_info,
-                      MlirContextPool* mlir_context_pool)
+                      const AliasInfo* alias_info)
       : computation_(computation),
         device_info_(device_info),
         cost_analysis_(std::move(cost_analysis)),
         combined_gpu_performance_model_(
-            *device_info, fusion_analysis_cache, *mlir_context,
+            *device_info, fusion_analysis_cache,
             cost_analysis_options.shape_size,
             computation->parent()
                 ->config()
                 .debug_options()
-                .xla_gpu_experimental_enable_same_shape_multi_output_fusion(),
-            mlir_context_pool),
+                .xla_gpu_experimental_enable_same_shape_multi_output_fusion()),
         fusion_process_dump_(fusion_process_dump),
         thread_pool_(thread_pool),
-        tiling_search_executor_(
-            TilingSearchExecutor(thread_pool, mlir_context_pool)),
+        tiling_search_executor_(TilingSearchExecutor(thread_pool)),
         fusion_analysis_cache_(fusion_analysis_cache),
         fusion_deduplication_cache_(fusion_deduplication_cache),
         fusion_info_cache_(*device_info_),
@@ -1499,8 +1484,7 @@ class PriorityFusionQueue {
   tsl::thread::ThreadPool* thread_pool_;
 
   // Executor that the per-tiling-candidate cost model evaluations are fanned
-  // out onto, or null to evaluate them inline. See `TilingSearchExecutor` for
-  // why fanning out requires both a thread pool and an MLIRContext pool.
+  // out onto, or null to evaluate them inline.
   tsl::Executor* absl_nullable tiling_search_executor_;
 
   HloFusionAnalysisCache& fusion_analysis_cache_;
@@ -1624,13 +1608,12 @@ absl::StatusOr<bool> PriorityFusion::RunImpl(
   for (auto* computation : fusible_computations) {
     CHECK(!computation->IsFusionComputation());
 
-    ABSL_ASSIGN_OR_RETURN(
-        std::unique_ptr<PriorityFusionQueue> fusion_queue,
-        PriorityFusionQueue::Create(
-            computation, cost_analysis_options_, &device_info_,
-            fusion_process_dump_.get(), thread_pool_, mlir_context_,
-            fusion_analysis_cache_, fusion_deduplication_cache,
-            triton_heroless_fusion_enabled, alias_info_, mlir_context_pool_));
+    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<PriorityFusionQueue> fusion_queue,
+                     PriorityFusionQueue::Create(
+                         computation, cost_analysis_options_, &device_info_,
+                         fusion_process_dump_.get(), thread_pool_,
+                         fusion_analysis_cache_, fusion_deduplication_cache,
+                         triton_heroless_fusion_enabled, alias_info_));
 
     while (fusion_queue->DequeueNextProducer()) {
       auto producer = fusion_queue->current_producer();

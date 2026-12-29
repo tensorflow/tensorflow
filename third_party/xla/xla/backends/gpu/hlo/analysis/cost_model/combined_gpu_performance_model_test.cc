@@ -20,13 +20,11 @@ limitations under the License.
 #include <gtest/gtest.h>
 #include "absl/status/status_matchers.h"
 #include "absl/strings/string_view.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/fusion_analysis_cache.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_hlo_cost_analysis.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_performance_model.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_performance_model_base.h"
-#include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/service/hlo_cost_analysis.h"
@@ -43,16 +41,14 @@ class CombinedGpuPerformanceModelTest : public HloHardwareIndependentTestBase {
  public:
   CombinedGpuPerformanceModelTest() : analysis_(options_, device_info_) {
     options_.count_multiple_input_accesses = true;
-    RegisterSymbolicExprStorage(&mlir_context_);
   }
 
-  mlir::MLIRContext mlir_context_;
   GpuHloCostAnalysis::Options options_;
   se::DeviceDescription device_info_{TestGpuDeviceInfo::RTXA6000DeviceInfo()};
   HloFusionAnalysisCache fusion_analysis_cache_{device_info_};
   GpuHloCostAnalysis analysis_;
   CombinedGpuPerformanceModel model_{
-      device_info_, fusion_analysis_cache_, mlir_context_,
+      device_info_, fusion_analysis_cache_,
       [](const Shape& shape) { return ShapeUtil::ByteSizeOf(shape); },
       /*enable_same_shape_multi_output_fusion=*/false};
 };

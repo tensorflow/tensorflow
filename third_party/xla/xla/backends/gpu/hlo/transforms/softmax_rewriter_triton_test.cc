@@ -25,11 +25,9 @@ limitations under the License.
 #include "absl/status/status_matchers.h"
 #include "absl/strings/string_view.h"
 #include "mlir/IR/MLIRContext.h"
-#include "xla/backends/gpu/codegen/emitters/mlir_kernel_emitter.h"
 #include "xla/backends/gpu/codegen/triton/support.h"
 #include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
-#include "xla/core/mlir_context_pool.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
@@ -1239,13 +1237,10 @@ ENTRY main {
 })";
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(hlo_string));
   tsl::thread::ThreadPool thread_pool(tsl::Env::Default(), "test_pool", 4);
-  // Same contexts as GpuCompiler pools. They are single-threaded, so the cost
-  // model must give each candidate its own context.
-  MlirContextPool mlir_context_pool(CreateMlirContext, /*preallocate=*/4);
   SoftmaxRewriterTriton rewriter(
       device_info_, HloCostAnalysis::DefaultShapeSize, &alias_info_,
       &mlir_context_,
-      /*only_fuse_if_profitable=*/false, &thread_pool, &mlir_context_pool);
+      /*only_fuse_if_profitable=*/false, &thread_pool);
   EXPECT_THAT(rewriter.Run(module.get()), IsOkAndHolds(true));
   EXPECT_TRUE(verifier().Run(module.get()).status().ok());
   EXPECT_THAT(

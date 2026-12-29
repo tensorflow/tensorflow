@@ -23,10 +23,8 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/status/status_matchers.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_hlo_cost_analysis.h"
-#include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
@@ -40,25 +38,16 @@ namespace gpu {
 namespace {
 
 using ::absl_testing::IsOkAndHolds;
-using ::mlir::MLIRContext;
 using ::testing::Contains;
 using ::testing::Gt;
 using ::testing::Optional;
 using ::testing::Truly;
 
 class GpuCostModelStatsCollectionTest : public HloHardwareIndependentTestBase {
- public:
-  GpuCostModelStatsCollectionTest() {
-    RegisterSymbolicExprStorage(&mlir_context_);
-  }
-
  protected:
-  // Must be declared before `cost_model_stats_`, which uses it on construction.
-  mlir::MLIRContext mlir_context_;
   GpuCostModelStatsCollection cost_model_stats_{
       TestGpuDeviceInfo::H100SXMDeviceInfo(),
       GpuHloCostAnalysis::Options{.count_multiple_input_accesses = true},
-      &mlir_context_,
       /*enable_same_shape_multi_output_fusion=*/false};
 };
 
@@ -214,7 +203,6 @@ ENTRY main {
   GpuCostModelStatsCollection flag_off_cost_model_stats(
       TestGpuDeviceInfo::H100SXMDeviceInfo(),
       GpuHloCostAnalysis::Options{.count_multiple_input_accesses = true},
-      &mlir_context_,
       /*enable_same_shape_multi_output_fusion=*/false);
   EXPECT_THAT(flag_off_cost_model_stats.Run(flag_off_module.get()),
               IsOkAndHolds(false));

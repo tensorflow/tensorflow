@@ -33,7 +33,6 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/ragged_dot_fusion_rewriter.h"
 #include "xla/backends/gpu/hlo/transforms/sort_iota_fusion.h"
 #include "xla/backends/gpu/hlo/transforms/variadic_op_splitter.h"
-#include "xla/core/mlir_context_pool.h"
 #include "xla/hlo/pass/hlo_pass_fix.h"
 #include "xla/hlo/pass/hlo_pass_pipeline.h"
 #include "xla/hlo/transforms/collectives/collective_permute_combiner.h"
@@ -58,7 +57,7 @@ HloPassPipeline FusionPipeline(
     HloCostAnalysis::ShapeSizeFunction shape_size_bytes_function,
     const GpuAliasInfo* alias_info, tsl::thread::ThreadPool* thread_pool,
     const se::DeviceDescription& gpu_device_info,
-    mlir::MLIRContext* mlir_context, MlirContextPool* mlir_context_pool) {
+    mlir::MLIRContext* mlir_context) {
   HloPassPipeline fusion("fusion");
   // We try to split variadic ops with many parameters into several such ops
   // to avoid exceeding the parameter space.
@@ -100,8 +99,7 @@ HloPassPipeline FusionPipeline(
       /*min_latencies_seconds=*/{},
       /*count_multiple_input_accesses=*/true};
   fusion.AddPass<PriorityFusion>(thread_pool, gpu_device_info, alias_info,
-                                 std::move(cost_analysis_options), mlir_context,
-                                 mlir_context_pool);
+                                 std::move(cost_analysis_options));
 
   // Running CSE affects how many users an op has. This plays a role in what
   // we detect as a tiled transpose fusion.
@@ -122,8 +120,7 @@ HloPassPipeline FusionPipeline(
   fusion.AddPass<MultiOutputFusion>(gpu_device_info, alias_info,
                                     shape_size_bytes_function);
   fusion.AddPass<HoistFusionBoundaryBitcasts>(
-      gpu_device_info, shape_size_bytes_function, mlir_context, thread_pool,
-      mlir_context_pool);
+      gpu_device_info, shape_size_bytes_function, thread_pool);
   // TODO(b/538986250): Replace with HloCSE once the new generic config is
   // available (see above).
   fusion.AddPass<ConfigAwareCSE>(mlir_context);

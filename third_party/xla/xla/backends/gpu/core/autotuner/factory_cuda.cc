@@ -109,8 +109,7 @@ std::vector<std::unique_ptr<CodegenBackend>> GetCodegenBackendsForCuda(
       debug_options, compiler, target_config,
       std::make_unique<CudnnBackend>(stream_executor, debug_options, compiler,
                                      target_config),
-      GetCudnnScaledDotRewriterPipeline(), alias_info, mlir_context_pool,
-      stream_executor));
+      GetCudnnScaledDotRewriterPipeline(), alias_info, stream_executor));
   backends.push_back(std::make_unique<CublasLtBackend>(
       stream_executor, debug_options, compiler, target_config, mlir_context));
   backends.push_back(std::make_unique<FissionBackend>(
@@ -118,13 +117,12 @@ std::vector<std::unique_ptr<CodegenBackend>> GetCodegenBackendsForCuda(
       std::make_unique<CublasLtBackend>(stream_executor, debug_options,
                                         compiler, target_config, mlir_context),
       GetCublasLtRewriterPipeline(target_config->device_description),
-      alias_info, mlir_context_pool));
+      alias_info));
   backends.push_back(std::make_unique<NativeEmitterBackend>(
       debug_options, compiler, target_config));
   if (IsTritonEnabledInBuild()) {
     backends.push_back(std::make_unique<BlockLevelEmitterBackend>(
-        debug_options, compiler, shape_size_fn, target_config, thread_pool,
-        mlir_context_pool));
+        debug_options, compiler, shape_size_fn, target_config, thread_pool));
   }
   backends.push_back(std::make_unique<TensorIrBackend>(debug_options, compiler,
                                                        target_config));

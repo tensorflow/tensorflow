@@ -27,6 +27,7 @@ limitations under the License.
 #include <vector>
 
 #include "absl/algorithm/container.h"
+#include "absl/base/nullability.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/functional/function_ref.h"
@@ -45,7 +46,6 @@ limitations under the License.
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/SmallVectorExtras.h"
 #include "llvm/Support/MathExtras.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/coalescing_analysis.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_dot_fusion_cost_model.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_hlo_cost_analysis.h"
@@ -56,7 +56,6 @@ limitations under the License.
 #include "xla/codegen/xtile/block_level_parameters.h"
 #include "xla/codegen/xtile/tiling_from_block_parameters.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
-#include "xla/core/mlir_context_pool.h"
 #include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing/symbolic_map.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
@@ -1527,14 +1526,8 @@ FilterAndSortCandidates(
   return candidates;
 }
 
-SymbolicExprContext* RegisterAndGetSymbolicExprContext(
-    mlir::MLIRContext* mlir_context) {
-  RegisterSymbolicExprStorage(mlir_context);
-  return GetSymbolicExprContext(mlir_context);
-}
-
 struct BaseTilingSpace {
-  PooledOrFallbackMlirContext context;
+  SymbolicExprContextPool::BorrowedObject context;
   std::unique_ptr<TilingSpace> tiling_space;
 };
 
@@ -1543,24 +1536,25 @@ struct BaseTilingSpace {
 // time. Returns std::nullopt if the candidate cannot be tiled or scheduled,
 // or if it violates Triton constraints.
 //
-// If `mlir_context_pool` is not null, the clone is rebound to a context
-// borrowed from the pool, so that concurrent evaluations do not contend on a
-// single mlir::MLIRContext.
+// If `symbolic_expr_context_pool` is not null, the clone is rebound to a
+// context borrowed from the pool, so that concurrent evaluations do not contend
+// on a single context.
 absl::StatusOr<std::optional<TiledRunTimeData>> EvaluateCandidate(
     const HloFusionAdaptor& fusion_adaptor,
     std::shared_ptr<const BaseTilingSpace> base,
     absl::Span<const int64_t> padded_tile_sizes,
-    MlirContextPool* mlir_context_pool,
+    SymbolicExprContextPool* absl_nullable symbolic_expr_context_pool,
     const se::DeviceDescription& device_info,
     HloCostAnalysis::ShapeSizeFunction shape_size,
     absl::FunctionRef<int64_t(const HloInstruction*)> flops_fn) {
   // Cloning is faster than calling TilingSpace::Create() for each tiling
   // candidate.
-  ABSL_ASSIGN_OR_RETURN(PooledOrFallbackMlirContext context,
-                   BorrowMlirContextOr(mlir_context_pool, base->context.get()));
+  SymbolicExprContextPool::BorrowedObject borrowed_context;
   SymbolicExprContext* target_context = nullptr;
-  if (context.get() != nullptr && context.get() != base->context.get()) {
-    target_context = RegisterAndGetSymbolicExprContext(context.get());
+  if (symbolic_expr_context_pool != nullptr) {
+    ABSL_ASSIGN_OR_RETURN(borrowed_context,
+                     symbolic_expr_context_pool->GetOrCreate());
+    target_context = borrowed_context->get();
   }
   std::unique_ptr<TilingSpace> tiling_space =
       base->tiling_space->Clone(target_context);
@@ -1620,27 +1614,19 @@ absl::StatusOr<std::optional<TiledRunTimeData>> EvaluateCandidate(
 tsl::Future<TopKTiledRunTimeDataOrError> TryFindTopKBestTilingsWithTilingSpace(
     const HloFusionAdaptor& fusion_adaptor, int top_k, tsl::Executor* executor,
     std::function<int64_t(const HloInstruction*)> flops_fn,
-    mlir::MLIRContext* mlir_context, MlirContextPool* mlir_context_pool,
+    SymbolicExprContextPool* absl_nonnull symbolic_expr_context_pool,
     const se::DeviceDescription& device_info,
     HloCostAnalysis::ShapeSizeFunction shape_size) {
-  CHECK(executor == &tsl::InlineExecutor::Instance() ||
-        mlir_context_pool != nullptr || mlir_context->isMultithreadingEnabled())
-      << "Concurrent tiling evaluation requires either an MlirContextPool or "
-         "an MLIRContext with multithreading enabled.";
-
-  // When a context pool is provided, borrow a context for the base TilingSpace
-  // as well, since this function may be called concurrently with the same
-  // single-threaded `mlir_context`. Candidates clone from the base TilingSpace
-  // asynchronously, so the context stays borrowed until the last candidate
-  // releases `base`.
-  ABSL_ASSIGN_OR_RETURN(PooledOrFallbackMlirContext context,
-                   BorrowMlirContextOr(mlir_context_pool, mlir_context));
+  // Borrow a context for the base TilingSpace because this function may be
+  // called concurrently on the same model. Candidates clone from the base
+  // TilingSpace asynchronously, so the context stays borrowed until the last
+  // candidate releases `base`.
+  ABSL_ASSIGN_OR_RETURN(SymbolicExprContextPool::BorrowedObject context,
+                   symbolic_expr_context_pool->GetOrCreate());
   auto base = std::make_shared<BaseTilingSpace>(
       BaseTilingSpace{std::move(context), nullptr});
   ABSL_ASSIGN_OR_RETURN(base->tiling_space,
-                   TilingSpace::Create(
-                       fusion_adaptor,
-                       RegisterAndGetSymbolicExprContext(base->context.get())));
+                   TilingSpace::Create(fusion_adaptor, base->context->get()));
 
   // Tile the fusion symbolically once, to collect constraints.
   const absl::StatusOr<TiledHloComputation> symbolic_tiled_computation =
@@ -1696,6 +1682,11 @@ tsl::Future<TopKTiledRunTimeDataOrError> TryFindTopKBestTilingsWithTilingSpace(
   VLOG(2) << "TilingSpace for " << GetFusionRootName(fusion_adaptor) << ":\n"
           << candidate_tiling_space;
 
+  // Inline evaluation runs sequentially on the calling thread, so candidates
+  // reuse `base->context` without borrowing a second context or rebinding.
+  SymbolicExprContextPool* candidate_context_pool =
+      executor == &tsl::InlineExecutor::Instance() ? nullptr
+                                                   : symbolic_expr_context_pool;
   std::vector<tsl::Future<std::optional<TiledRunTimeData>>> candidate_futures;
   candidate_futures.reserve(tilings.size());
   for (llvm::SmallVector<int64_t, 4>& padded_tile_sizes : tilings) {
@@ -1729,10 +1720,10 @@ tsl::Future<TopKTiledRunTimeDataOrError> TryFindTopKBestTilingsWithTilingSpace(
     candidate_futures.push_back(tsl::MakeFutureOn(
         *executor,
         [base, &fusion_adaptor, device_info = &device_info, shape_size,
-         flops_fn, mlir_context_pool,
+         flops_fn, candidate_context_pool,
          padded_tile_sizes = std::move(padded_tile_sizes)]() mutable {
           return EvaluateCandidate(fusion_adaptor, std::move(base),
-                                   padded_tile_sizes, mlir_context_pool,
+                                   padded_tile_sizes, candidate_context_pool,
                                    *device_info, shape_size, flops_fn);
         }));
   }
@@ -1866,12 +1857,12 @@ absl::StatusOr<EstimateRunTimeData>
 GpuPerformanceModelWithIndexingAnalysis::EstimateRunTimeForTiledFusion(
     const HloFusionAdaptor& fusion_adaptor,
     const BlockLevelParameters& block_level_parameters) {
-  ABSL_ASSIGN_OR_RETURN(PooledOrFallbackMlirContext context,
-                   BorrowMlirContextOr(mlir_context_pool_, mlir_context_));
+  ABSL_ASSIGN_OR_RETURN(SymbolicExprContextPool::BorrowedObject context,
+                   symbolic_expr_context_pool_->GetOrCreate());
   ABSL_ASSIGN_OR_RETURN(TiledHloComputation tiled_hlo_computation,
                    TileFusionFromBlockParameters(
                        fusion_adaptor, block_level_parameters,
-                       enable_same_shape_multi_output_fusion_, context.get()));
+                       enable_same_shape_multi_output_fusion_, context->get()));
   return EstimateRunTimeForTiledHloComputation(
       fusion_adaptor, tiled_hlo_computation, block_level_parameters);
 }
@@ -1983,8 +1974,8 @@ GpuPerformanceModelWithIndexingAnalysis::TryFindTopKBestTilingsForFusionAsync(
   };
 
   return TryFindTopKBestTilingsWithTilingSpace(
-      fusion_adaptor, top_k, executor, flops_fn, mlir_context_,
-      mlir_context_pool_, *device_info_, shape_size_);
+      fusion_adaptor, top_k, executor, flops_fn, symbolic_expr_context_pool_,
+      *device_info_, shape_size_);
 }
 
 tsl::Future<TiledRunTimeDataOrError>

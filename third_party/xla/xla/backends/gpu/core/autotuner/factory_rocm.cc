@@ -102,13 +102,12 @@ std::vector<std::unique_ptr<CodegenBackend>> GetCodegenBackendsForROCm(
                                          compiler, target_config),
       GetGemmRewriterPipeline(target_config->device_description,
                               absl::Span<const DType>(kAllDTypes)),
-      alias_info, mlir_context_pool));
+      alias_info));
   backends.push_back(std::make_unique<NativeEmitterBackend>(
       debug_options, compiler, target_config));
   if (IsTritonEnabledInBuild()) {
     backends.push_back(std::make_unique<BlockLevelEmitterBackend>(
-        debug_options, compiler, shape_size_fn, target_config, thread_pool,
-        mlir_context_pool));
+        debug_options, compiler, shape_size_fn, target_config, thread_pool));
   }
 
   if (!backend_allowlist.empty()) {

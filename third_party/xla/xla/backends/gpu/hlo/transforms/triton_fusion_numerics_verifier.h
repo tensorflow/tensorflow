@@ -25,7 +25,6 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/core/autotuner/gpu_profiler.h"
 #include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/ir/hlo_instructions.h"
@@ -46,12 +45,10 @@ class TritonFusionNumericsVerifier : public HloModulePass {
  public:
   TritonFusionNumericsVerifier(se::StreamExecutor& stream_executor,
                                se::DeviceAddressAllocator* allocator,
-                               const AliasInfo* alias_info,
-                               mlir::MLIRContext* mlir_context)
+                               const AliasInfo* alias_info)
       : stream_executor_(stream_executor),
         allocator_(allocator),
-        alias_info_(alias_info),
-        mlir_context_(mlir_context) {}
+        alias_info_(alias_info) {}
 
   static absl::string_view Name() { return "triton-numerics-verifier"; }
   absl::string_view name() const override { return Name(); }
@@ -74,7 +71,6 @@ class TritonFusionNumericsVerifier : public HloModulePass {
   se::DeviceAddressAllocator* allocator_;
   std::unique_ptr<se::DeviceAddressAllocator> owned_allocator_;
   const AliasInfo* alias_info_;
-  mlir::MLIRContext* mlir_context_;
 
   // In some models there are many identical fusions. These are cached to avoid
   // expensive recomputations.
@@ -88,7 +84,7 @@ absl::StatusOr<ScopedShapedBuffer> CompileAndRunFusion(
     GpuProfiler& profiler, const HloFusionInstruction& fusion,
     const DebugOptions& debug_opts, bool disable_triton,
     se::StreamExecutor& stream_executor, se::DeviceAddressAllocator* allocator,
-    const AliasInfo* alias_info, mlir::MLIRContext* mlir_context);
+    const AliasInfo* alias_info);
 absl::Status ForAllTritonFusions(
     const HloModule& module,
     const absl::flat_hash_set<absl::string_view>& execution_threads,

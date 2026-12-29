@@ -22,10 +22,8 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"  // IWYU pragma: keep
 #include "absl/strings/string_view.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
-#include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
@@ -40,10 +38,7 @@ namespace {
 
 class ScanRewriterTritonTest : public HloHardwareIndependentTestBase {
  protected:
-  ScanRewriterTritonTest() { RegisterSymbolicExprStorage(&mlir_context_); }
-
   se::DeviceDescription device_info_{TestGpuDeviceInfo::RTXA6000DeviceInfo()};
-  mlir::MLIRContext mlir_context_;
 };
 
 TEST_F(ScanRewriterTritonTest, BasicScanRewrittenToTritonFusion) {
@@ -67,8 +62,7 @@ ENTRY main {
 
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHloText));
 
-  ScanRewriterTriton rewriter(device_info_, HloCostAnalysis::DefaultShapeSize,
-                              &mlir_context_);
+  ScanRewriterTriton rewriter(device_info_, HloCostAnalysis::DefaultShapeSize);
   ASSERT_OK_AND_ASSIGN(bool changed, rewriter.Run(module.get()));
   EXPECT_TRUE(changed);
 
@@ -109,8 +103,7 @@ ENTRY main {
 
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHloText));
 
-  ScanRewriterTriton rewriter(device_info_, HloCostAnalysis::DefaultShapeSize,
-                              &mlir_context_);
+  ScanRewriterTriton rewriter(device_info_, HloCostAnalysis::DefaultShapeSize);
   ASSERT_OK_AND_ASSIGN(bool changed, rewriter.Run(module.get()));
   EXPECT_TRUE(changed);
 
@@ -143,8 +136,7 @@ ENTRY main {
 
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHloText));
 
-  ScanRewriterTriton rewriter(device_info_, HloCostAnalysis::DefaultShapeSize,
-                              &mlir_context_);
+  ScanRewriterTriton rewriter(device_info_, HloCostAnalysis::DefaultShapeSize);
   ASSERT_OK_AND_ASSIGN(bool changed, rewriter.Run(module.get()));
   EXPECT_FALSE(changed);
 }
@@ -170,8 +162,7 @@ ENTRY main {
 
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHloText));
 
-  ScanRewriterTriton rewriter(device_info_, HloCostAnalysis::DefaultShapeSize,
-                              &mlir_context_);
+  ScanRewriterTriton rewriter(device_info_, HloCostAnalysis::DefaultShapeSize);
   ASSERT_OK_AND_ASSIGN(bool changed, rewriter.Run(module.get()));
   EXPECT_FALSE(changed);
 }
@@ -197,8 +188,7 @@ ENTRY main {
 
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHloText));
 
-  ScanRewriterTriton rewriter(device_info_, HloCostAnalysis::DefaultShapeSize,
-                              &mlir_context_);
+  ScanRewriterTriton rewriter(device_info_, HloCostAnalysis::DefaultShapeSize);
   ASSERT_OK_AND_ASSIGN(bool changed, rewriter.Run(module.get()));
   EXPECT_FALSE(changed);
 }
@@ -223,8 +213,7 @@ ENTRY main {
 
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHloText));
 
-  ScanRewriterTriton rewriter(device_info_, HloCostAnalysis::DefaultShapeSize,
-                              &mlir_context_);
+  ScanRewriterTriton rewriter(device_info_, HloCostAnalysis::DefaultShapeSize);
   ASSERT_OK_AND_ASSIGN(bool changed, rewriter.Run(module.get()));
   EXPECT_FALSE(changed);
 }
@@ -250,8 +239,7 @@ ENTRY main {
 
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHloText));
 
-  ScanRewriterTriton rewriter(device_info_, HloCostAnalysis::DefaultShapeSize,
-                              &mlir_context_);
+  ScanRewriterTriton rewriter(device_info_, HloCostAnalysis::DefaultShapeSize);
   ASSERT_OK_AND_ASSIGN(bool changed, rewriter.Run(module.get()));
   EXPECT_TRUE(changed);
 }
@@ -277,8 +265,7 @@ ENTRY main {
 
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHloText));
 
-  ScanRewriterTriton rewriter(device_info_, HloCostAnalysis::DefaultShapeSize,
-                              &mlir_context_);
+  ScanRewriterTriton rewriter(device_info_, HloCostAnalysis::DefaultShapeSize);
   ASSERT_OK_AND_ASSIGN(bool changed, rewriter.Run(module.get()));
   EXPECT_FALSE(changed);
 }
@@ -304,8 +291,7 @@ ENTRY main {
 
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHloText));
 
-  ScanRewriterTriton rewriter(device_info_, HloCostAnalysis::DefaultShapeSize,
-                              &mlir_context_);
+  ScanRewriterTriton rewriter(device_info_, HloCostAnalysis::DefaultShapeSize);
   ASSERT_OK_AND_ASSIGN(bool changed, rewriter.Run(module.get()));
   EXPECT_TRUE(changed);
 
@@ -340,8 +326,7 @@ ENTRY main {
 
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHloText));
 
-  ScanRewriterTriton rewriter(device_info_, HloCostAnalysis::DefaultShapeSize,
-                              &mlir_context_);
+  ScanRewriterTriton rewriter(device_info_, HloCostAnalysis::DefaultShapeSize);
   ASSERT_OK_AND_ASSIGN(bool changed, rewriter.Run(module.get()));
   EXPECT_TRUE(changed);
 }
@@ -371,7 +356,7 @@ ENTRY main {
       ScanRewriterTriton(
           TestGpuDeviceInfo::RTXA6000DeviceInfo(
               se::CudaComputeCapability{se::CudaComputeCapability::kVolta, 0}),
-          HloCostAnalysis::DefaultShapeSize, &mlir_context_)
+          HloCostAnalysis::DefaultShapeSize)
           .Run(module.get()),
       absl_testing::StatusIs(
           absl::StatusCode::kFailedPrecondition,
@@ -401,8 +386,7 @@ ENTRY main {
 
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHloText));
 
-  ScanRewriterTriton rewriter(device_info_, HloCostAnalysis::DefaultShapeSize,
-                              &mlir_context_);
+  ScanRewriterTriton rewriter(device_info_, HloCostAnalysis::DefaultShapeSize);
   ASSERT_OK_AND_ASSIGN(bool changed, rewriter.Run(module.get()));
   EXPECT_TRUE(changed);
 }
@@ -429,8 +413,7 @@ ENTRY main {
 
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHloText));
 
-  ScanRewriterTriton rewriter(device_info_, HloCostAnalysis::DefaultShapeSize,
-                              &mlir_context_);
+  ScanRewriterTriton rewriter(device_info_, HloCostAnalysis::DefaultShapeSize);
   ASSERT_OK_AND_ASSIGN(bool changed, rewriter.Run(module.get()));
   EXPECT_FALSE(changed);
 }
@@ -456,8 +439,7 @@ ENTRY main {
 
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHloText));
 
-  ScanRewriterTriton rewriter(device_info_, HloCostAnalysis::DefaultShapeSize,
-                              &mlir_context_);
+  ScanRewriterTriton rewriter(device_info_, HloCostAnalysis::DefaultShapeSize);
   ASSERT_OK_AND_ASSIGN(bool changed, rewriter.Run(module.get()));
   EXPECT_FALSE(changed);
 }
@@ -483,8 +465,7 @@ ENTRY main {
 
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHloText));
 
-  ScanRewriterTriton rewriter(device_info_, HloCostAnalysis::DefaultShapeSize,
-                              &mlir_context_);
+  ScanRewriterTriton rewriter(device_info_, HloCostAnalysis::DefaultShapeSize);
   ASSERT_OK_AND_ASSIGN(bool changed, rewriter.Run(module.get()));
   EXPECT_TRUE(changed);
 }
@@ -510,8 +491,7 @@ ENTRY main {
 
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHloText));
 
-  ScanRewriterTriton rewriter(device_info_, HloCostAnalysis::DefaultShapeSize,
-                              &mlir_context_);
+  ScanRewriterTriton rewriter(device_info_, HloCostAnalysis::DefaultShapeSize);
   ASSERT_OK_AND_ASSIGN(bool changed, rewriter.Run(module.get()));
   EXPECT_FALSE(changed);
 }
@@ -537,8 +517,7 @@ ENTRY main {
 
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHloText));
 
-  ScanRewriterTriton rewriter(device_info_, HloCostAnalysis::DefaultShapeSize,
-                              &mlir_context_);
+  ScanRewriterTriton rewriter(device_info_, HloCostAnalysis::DefaultShapeSize);
   ASSERT_OK_AND_ASSIGN(bool changed, rewriter.Run(module.get()));
   EXPECT_FALSE(changed);
 }
@@ -566,8 +545,7 @@ ENTRY main {
 
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHloText));
 
-  ScanRewriterTriton rewriter(device_info_, HloCostAnalysis::DefaultShapeSize,
-                              &mlir_context_);
+  ScanRewriterTriton rewriter(device_info_, HloCostAnalysis::DefaultShapeSize);
   ASSERT_OK_AND_ASSIGN(bool changed, rewriter.Run(module.get()));
   EXPECT_FALSE(changed);
 }
@@ -600,8 +578,7 @@ ENTRY main {
 
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHloText));
 
-  ScanRewriterTriton rewriter(device_info_, HloCostAnalysis::DefaultShapeSize,
-                              &mlir_context_);
+  ScanRewriterTriton rewriter(device_info_, HloCostAnalysis::DefaultShapeSize);
   ASSERT_OK_AND_ASSIGN(bool changed, rewriter.Run(module.get()));
   EXPECT_FALSE(changed);
 }
@@ -637,8 +614,7 @@ ENTRY main {
 
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHloText));
 
-  ScanRewriterTriton rewriter(device_info_, HloCostAnalysis::DefaultShapeSize,
-                              &mlir_context_);
+  ScanRewriterTriton rewriter(device_info_, HloCostAnalysis::DefaultShapeSize);
   ASSERT_OK_AND_ASSIGN(bool changed, rewriter.Run(module.get()));
   EXPECT_TRUE(changed);
 }
@@ -668,8 +644,7 @@ ENTRY main {
 
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHloText));
 
-  ScanRewriterTriton rewriter(device_info_, HloCostAnalysis::DefaultShapeSize,
-                              &mlir_context_);
+  ScanRewriterTriton rewriter(device_info_, HloCostAnalysis::DefaultShapeSize);
   ASSERT_OK_AND_ASSIGN(bool changed, rewriter.Run(module.get()));
   EXPECT_TRUE(changed);
 }
@@ -696,8 +671,7 @@ ENTRY main {
 
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHloText));
 
-  ScanRewriterTriton rewriter(device_info_, HloCostAnalysis::DefaultShapeSize,
-                              &mlir_context_);
+  ScanRewriterTriton rewriter(device_info_, HloCostAnalysis::DefaultShapeSize);
   ASSERT_OK_AND_ASSIGN(bool changed, rewriter.Run(module.get()));
   EXPECT_TRUE(changed);
 }
@@ -729,8 +703,7 @@ ENTRY main {
 
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHloText));
 
-  ScanRewriterTriton rewriter(device_info_, HloCostAnalysis::DefaultShapeSize,
-                              &mlir_context_);
+  ScanRewriterTriton rewriter(device_info_, HloCostAnalysis::DefaultShapeSize);
   ASSERT_OK_AND_ASSIGN(bool changed, rewriter.Run(module.get()));
   EXPECT_TRUE(changed);
 }

@@ -24,6 +24,7 @@ limitations under the License.
 #include "mlir/IR/MLIRContext.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/tiling/tiled_hlo.h"
 #include "xla/hlo/analysis/tiling/tiling_config.pb.h"
 #include "xla/hlo/analysis/tiling/tiling_space.h"
@@ -78,7 +79,14 @@ absl::StatusOr<TilingConfig> ToTilingConfig(
 // `--xla_experimental_tiling_options=new_config`). When `new_config` is
 // enabled on a single fusion computation, legacy `block_level_parameters` are
 // converted through `ToTilingConfig` first; otherwise they use the legacy
-// path. `mlir_context` must outlive the returned `TiledHloComputation`.
+// path. `symbolic_expr_context` (or `mlir_context`) must outlive the returned
+// `TiledHloComputation`.
+absl::StatusOr<TiledHloComputation> TileFusionFromBlockParameters(
+    const HloFusionAdaptor& fusion,
+    const BlockLevelParameters& block_level_parameters,
+    bool enable_same_shape_multi_output_fusion,
+    SymbolicExprContext* absl_nonnull symbolic_expr_context);
+
 absl::StatusOr<TiledHloComputation> TileFusionFromBlockParameters(
     const HloFusionAdaptor& fusion,
     const BlockLevelParameters& block_level_parameters,

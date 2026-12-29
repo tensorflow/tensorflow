@@ -29,6 +29,7 @@ limitations under the License.
 #include "absl/log/check.h"
 #include "absl/memory/memory.h"
 #include "absl/numeric/bits.h"
+#include "absl/status/statusor.h"
 #include "absl/synchronization/mutex.h"
 #include "llvm/Support/Allocator.h"
 #include "mlir/IR/MLIRContext.h"
@@ -38,6 +39,12 @@ limitations under the License.
 
 namespace xla {
 namespace {
+
+absl::StatusOr<std::unique_ptr<SymbolicExprContext>>
+CreateSingleThreadedSymbolicExprContext() {
+  return std::make_unique<SymbolicExprContext>(
+      SymbolicExprContext::Threading::kDisabled);
+}
 
 // Disjoint from `[kMinCachedConstant, kMaxCachedConstant]`, since 2^8 = 256.
 constexpr int kMinCachedPow2Exponent = 9;
@@ -376,6 +383,10 @@ SymbolicExprContext* GetSymbolicExprContext(mlir::MLIRContext* mlir_context) {
   SymbolicExprContext* symbolic_context = holder->context.get();
   StoreCachedContext(mlir_context, symbolic_context);
   return symbolic_context;
+}
+
+SymbolicExprContextPool CreateSymbolicExprContextPool() {
+  return SymbolicExprContextPool(&CreateSingleThreadedSymbolicExprContext);
 }
 
 }  // namespace xla

@@ -21,7 +21,6 @@ limitations under the License.
 #include "absl/container/flat_hash_set.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/pass/hlo_pass_interface.h"
 #include "xla/service/hlo_cost_analysis.h"
@@ -36,11 +35,8 @@ namespace gpu {
 class ScanRewriterTriton : public HloModulePass {
  public:
   ScanRewriterTriton(const se::DeviceDescription& device_info,
-                     HloCostAnalysis::ShapeSizeFunction shape_size,
-                     mlir::MLIRContext* mlir_context)
-      : device_info_(device_info),
-        shape_size_(std::move(shape_size)),
-        mlir_context_(mlir_context) {}
+                     HloCostAnalysis::ShapeSizeFunction shape_size)
+      : device_info_(device_info), shape_size_(std::move(shape_size)) {}
 
   absl::string_view name() const override { return "scan-rewriter-triton"; }
 
@@ -52,7 +48,6 @@ class ScanRewriterTriton : public HloModulePass {
  private:
   const se::DeviceDescription& device_info_;
   HloCostAnalysis::ShapeSizeFunction shape_size_;
-  mlir::MLIRContext* mlir_context_;
 };
 
 }  // namespace gpu

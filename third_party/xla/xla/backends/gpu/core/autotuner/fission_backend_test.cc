@@ -41,14 +41,12 @@ limitations under the License.
 #elif TENSORFLOW_USE_ROCM
 #include "xla/backends/gpu/core/autotuner/hipblaslt.h"
 #endif
-#include "xla/backends/gpu/codegen/emitters/mlir_kernel_emitter.h"
 #include "xla/backends/gpu/core/autotuner/gpu_codegen_backend.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
 #include "xla/backends/gpu/hlo/transforms/dot_algorithm_rewriter.h"
 #include "xla/backends/gpu/hlo/transforms/gemm_rewriter.h"
 #include "xla/backends/gpu/hlo/transforms/scaled_dot_rewriter.h"
 #include "xla/backends/gpu/runtime/gpu_executable.h"
-#include "xla/core/mlir_context_pool.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
@@ -304,7 +302,6 @@ class FissionTest : public HloHardwareIndependentTestBase,
   Compiler::GpuTargetConfig target_config_;
   se::DeviceDescription device_description_;
   mlir::MLIRContext mlir_context_;
-  MlirContextPool mlir_context_pool_{CreateMlirContext};
   std::unique_ptr<HloPassPipeline> rewriter_pipeline_;
   std::unique_ptr<GpuCodegenBackend> base_codegen_backend_;
   GpuAliasInfo alias_info_;
@@ -326,7 +323,7 @@ class FissionTest : public HloHardwareIndependentTestBase,
         fission_backend_(std::make_unique<FissionBackend>(
             &debug_options_, compiler_.get(), &target_config_,
             std::move(base_codegen_backend_), std::move(rewriter_pipeline_),
-            &alias_info_, &mlir_context_pool_, stream_executor_)) {}
+            &alias_info_, stream_executor_)) {}
 };
 
 TEST_P(FissionTest, CanCreateFissionBackend) {
@@ -415,7 +412,7 @@ TEST_P(FissionTest, GetSupportedConfigsWithNullStreamExecutor) {
   FissionBackend fission_backend_without_stream_executor(
       &debug_options_, compiler_.get(), &target_config_,
       std::move(backend_without_stream_executor), std::move(rewriter_pipeline),
-      &alias_info_, &mlir_context_pool_);
+      &alias_info_);
 
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
                        ParseAndReturnVerifiedModule(GetParam().hlo_string));
@@ -528,7 +525,6 @@ class CublasFissionBackendTest : public HloHardwareIndependentTestBase {
   Compiler::GpuTargetConfig target_config_;
   se::DeviceDescription device_description_;
   mlir::MLIRContext mlir_context_;
-  MlirContextPool mlir_context_pool_{CreateMlirContext};
   GpuAliasInfo alias_info_;
   std::unique_ptr<FissionBackend> fission_backend_;
 
@@ -547,7 +543,7 @@ class CublasFissionBackendTest : public HloHardwareIndependentTestBase {
                                   compiler_.get(), &target_config_,
                                   &mlir_context_),
             GetCublasRewriterPipeline(device_description_), &alias_info_,
-            &mlir_context_pool_, stream_executor_)) {}
+            stream_executor_)) {}
 
   absl::StatusOr<absl::Duration> GetFirstEstimate(
       absl::string_view hlo_string) {
@@ -1121,7 +1117,7 @@ TEST_F(CublasFissionBackendTest, EstimateConfigsWorksWithoutDevice) {
       CreateCublasLtBackend(/*stream_executor=*/nullptr, &debug_options_,
                             compiler_.get(), &target_config_, &mlir_context_),
       GetCublasRewriterPipeline(device_description_), &alias_info_,
-      &mlir_context_pool_, /*stream_executor=*/nullptr);
+      /*stream_executor=*/nullptr);
   EXPECT_THAT(deviceless_fission.EstimateConfigs(fusion, {&gemm_config}),
               IsOkAndHolds(ElementsAre(Optional(Gt(absl::ZeroDuration())))));
 }

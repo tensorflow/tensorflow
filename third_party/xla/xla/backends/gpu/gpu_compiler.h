@@ -231,7 +231,7 @@ class GpuCompiler : public LLVMCompiler {
 
   absl::Status RunPreSchedulingPasses(
       HloModule* module, const se::DeviceDescription& gpu_device_info,
-      const GpuAliasInfo* alias_info, mlir::MLIRContext* mlir_context);
+      const GpuAliasInfo* alias_info);
   absl::Status RunCollectiveScheduleLinearizerPasses(
       HloModule* hlo_module, se::StreamExecutor* stream_exec,
       CompilationStats* compilation_stats);

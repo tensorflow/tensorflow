@@ -19,7 +19,6 @@ limitations under the License.
 #include "absl/container/flat_hash_set.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/fusion_analysis_cache.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_hlo_cost_analysis.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_indexing_performance_model.h"
@@ -39,13 +38,12 @@ class GpuCostModelStatsCollection : public HloModulePass {
   explicit GpuCostModelStatsCollection(
       const se::DeviceDescription& d,
       const GpuHloCostAnalysis::Options& cost_analysis_options,
-      mlir::MLIRContext* mlir_context,
       bool enable_same_shape_multi_output_fusion)
       : device_info_(d),
         cost_analysis_(cost_analysis_options, device_info_),
         fusion_analysis_cache_(device_info_),
         indexing_cost_analysis_(&device_info_, &fusion_analysis_cache_,
-                                cost_analysis_options.shape_size, mlir_context,
+                                cost_analysis_options.shape_size,
                                 enable_same_shape_multi_output_fusion) {}
 
   absl::string_view name() const override {

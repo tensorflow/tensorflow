@@ -27,7 +27,6 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "xla/autotuning.pb.h"
-#include "xla/backends/gpu/codegen/emitters/mlir_kernel_emitter.h"
 #include "xla/backends/gpu/core/autotuner/fission_backend.h"
 #include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
@@ -37,7 +36,6 @@ limitations under the License.
 #include "xla/backends/gpu/nvptx_compiler.h"
 #include "xla/backends/gpu/target_config/target_config.h"
 #include "xla/core/autotuner/codegen_backend.h"
-#include "xla/core/mlir_context_pool.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
@@ -400,8 +398,7 @@ class CudnnBackendTest : public HloHardwareIndependentTestBase {
         &debug_options_, &compiler_, &target_config_,
         std::make_unique<CudnnBackend>(stream_executor_, &debug_options_,
                                        &compiler_, &target_config_),
-        std::move(pipeline), &alias_info_, &mlir_context_pool_,
-        stream_executor_);
+        std::move(pipeline), &alias_info_, stream_executor_);
   }
 
   NVPTXCompiler compiler_;
@@ -410,7 +407,6 @@ class CudnnBackendTest : public HloHardwareIndependentTestBase {
   DebugOptions debug_options_;
   std::unique_ptr<CudnnBackend> backend_;
   GpuAliasInfo alias_info_{target_config_.device_description};
-  MlirContextPool mlir_context_pool_{CreateMlirContext};
 };
 
 TEST_F(CudnnBackendTest, CanCreateCublasBackend) {

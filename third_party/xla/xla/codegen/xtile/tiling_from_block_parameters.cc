@@ -598,8 +598,16 @@ absl::StatusOr<TiledHloComputation> TileFusionFromBlockParameters(
     bool enable_same_shape_multi_output_fusion,
     mlir::MLIRContext* absl_nonnull mlir_context) {
   RegisterSymbolicExprStorage(mlir_context);
-  SymbolicExprContext* symbolic_expr_context =
-      GetSymbolicExprContext(mlir_context);
+  return TileFusionFromBlockParameters(fusion, block_level_parameters,
+                                       enable_same_shape_multi_output_fusion,
+                                       GetSymbolicExprContext(mlir_context));
+}
+
+absl::StatusOr<TiledHloComputation> TileFusionFromBlockParameters(
+    const HloFusionAdaptor& fusion,
+    const BlockLevelParameters& block_level_parameters,
+    bool enable_same_shape_multi_output_fusion,
+    SymbolicExprContext* absl_nonnull symbolic_expr_context) {
   std::unique_ptr<TilingSpace> tiling_space;
   llvm::SmallVector<int64_t> tile_sizes;
   if (block_level_parameters.tiling.has_value()) {

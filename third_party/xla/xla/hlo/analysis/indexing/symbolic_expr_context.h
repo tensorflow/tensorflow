@@ -24,6 +24,7 @@ limitations under the License.
 
 #include "absl/base/nullability.h"
 #include "mlir/IR/MLIRContext.h"
+#include "xla/runtime/object_pool.h"
 
 namespace xla {
 
@@ -155,6 +156,15 @@ class SymbolicExprContext {
   // cold `Impl` cache lines on the inlined small-constant fast path.
   const std::atomic<const SymbolicExprStorage*>* const small_constants_;
 };
+
+// A pool of `SymbolicExprContext` instances. Each borrowed context is owned by
+// one caller at a time, allowing it to run with internal locking disabled.
+using SymbolicExprContextPool =
+    ObjectPool<std::unique_ptr<SymbolicExprContext>>;
+
+// Creates an empty pool that lazily allocates single-threaded
+// `SymbolicExprContext` instances on demand.
+SymbolicExprContextPool CreateSymbolicExprContextPool();
 
 // Registers a SymbolicExprContext owned 1:1 by `mlir_context` (if not already
 // registered). Its locking mode dynamically tracks

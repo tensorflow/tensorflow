@@ -44,7 +44,6 @@ limitations under the License.
 #include "xla/backends/gpu/libraries/cudnn/cudnn_support_utils.h"
 #include "xla/core/autotuner/backends.pb.h"
 #include "xla/core/autotuner/codegen_backend.h"
-#include "xla/core/mlir_context_pool.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_clone_context.h"
 #include "xla/hlo/ir/hlo_computation.h"
@@ -222,13 +221,11 @@ absl::StatusOr<std::unique_ptr<BackendConfig>> FissionBackend::GetDefaultConfig(
 }
 
 absl::Status FissionBackend::RunPriorityFusion(HloModule* module) const {
-  ABSL_ASSIGN_OR_RETURN(MlirContextPool::BorrowedObject mlir_context,
-                   mlir_context_pool_->GetOrCreate());
   HloCostAnalysis::Options priority_fusion_options;
   priority_fusion_options.count_multiple_input_accesses = true;
   PriorityFusion priority_fusion(
       /*thread_pool=*/nullptr, target_config().device_description, alias_info_,
-      priority_fusion_options, mlir_context->get());
+      priority_fusion_options);
   return priority_fusion.Run(module).status();
 }
 
@@ -303,17 +300,12 @@ absl::StatusOr<absl::Duration> FissionBackend::EstimateFissionPrologueEpilogue(
   ABSL_RETURN_IF_ERROR(fissioned_and_rewritten_module->entry_computation()->Accept(
       &cost_analysis));
 
-  ABSL_ASSIGN_OR_RETURN(MlirContextPool::BorrowedObject mlir_context,
-                   mlir_context_pool_->GetOrCreate());
-
   HloFusionAnalysisCache fusion_analysis_cache{device_info};
   CombinedGpuPerformanceModel performance_model{
-      device_info, fusion_analysis_cache, **mlir_context,
-      HloCostAnalysis::DefaultShapeSize,
+      device_info, fusion_analysis_cache, HloCostAnalysis::DefaultShapeSize,
       /*enable_same_shape_multi_output_fusion=*/
       debug_options()
-          .xla_gpu_experimental_enable_same_shape_multi_output_fusion(),
-      mlir_context_pool_};
+          .xla_gpu_experimental_enable_same_shape_multi_output_fusion()};
 
   absl::Duration total_exec_time = absl::ZeroDuration();
 

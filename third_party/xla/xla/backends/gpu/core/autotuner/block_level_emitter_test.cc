@@ -28,15 +28,12 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/time/time.h"
-#include "mlir/IR/MLIRContext.h"
-#include "xla/backends/gpu/codegen/emitters/mlir_kernel_emitter.h"
 #include "xla/backends/gpu/codegen/triton/triton_version.h"
 #include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/backends/gpu/nvptx_compiler.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
 #include "xla/core/autotuner/codegen_backend.h"
-#include "xla/core/mlir_context_pool.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/service/compiler.h"
@@ -329,12 +326,9 @@ ENTRY %main {
       *module->entry_computation()->root_instruction();
 
   tsl::thread::ThreadPool thread_pool(tsl::Env::Default(), "test_pool", 4);
-  // Same contexts as GpuCompiler pools. They are single-threaded, so the cost
-  // model must give each candidate its own context.
-  MlirContextPool mlir_context_pool(CreateMlirContext, /*preallocate=*/4);
-  BlockLevelEmitterBackend parallel_backend(
-      &debug_options_, &compiler_, compiler_.ShapeSizeBytesFunction(),
-      &target_config_, &thread_pool, &mlir_context_pool);
+  BlockLevelEmitterBackend parallel_backend(&debug_options_, &compiler_,
+                                            compiler_.ShapeSizeBytesFunction(),
+                                            &target_config_, &thread_pool);
 
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<BackendConfig> parallel_config,
                        parallel_backend.GetDefaultConfig(instr));
