@@ -376,7 +376,7 @@ class LinearOperatorBlockDiag(linear_operator.LinearOperator):
                   left_operator.operators, right_operator.operators)],
           is_non_singular=is_non_singular,
           # In general, a solve of self-adjoint positive-definite block diagonal
-          # matrices is not self-=adjoint.
+          # matrices is not self-adjoint.
           is_self_adjoint=is_self_adjoint,
           # In general, a solve of positive-definite block diagonal matrices is
           # not positive-definite.
