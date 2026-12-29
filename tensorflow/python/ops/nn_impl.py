@@ -1358,7 +1358,9 @@ def sufficient_statistics(x, axes, shift=None, keep_dims=None, name=None,
   # because `range` and generators are accepted today and must keep working.
   if not hasattr(axes, "__iter__"):
     axes = [axes]
-  axes = list(set(axes))
+  # Keep duplicate axes: `tf.reduce_sum` rejects them, and silently dropping
+  # them here would hide the error and miscount `counts` below.
+  axes = list(axes)
   keep_dims = deprecated_argument_lookup(
       "keepdims", keepdims, "keep_dims", keep_dims)
   if keep_dims is None:
@@ -1367,6 +1369,7 @@ def sufficient_statistics(x, axes, shift=None, keep_dims=None, name=None,
     x = ops.convert_to_tensor(x, name="x")
     x_shape = x.get_shape()
     if x_shape.rank is not None and all(
+        -x_shape.rank <= d < x_shape.rank and
         x_shape.dims[d].value is not None for d in axes):
       counts = 1
       for d in axes:

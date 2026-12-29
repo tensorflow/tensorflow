@@ -21,6 +21,7 @@ from tensorflow.python.eager import context
 from tensorflow.python.eager import def_function
 from tensorflow.python.framework import constant_op
 from tensorflow.python.framework import dtypes
+from tensorflow.python.framework import errors
 from tensorflow.python.framework import ops
 from tensorflow.python.framework import test_util
 from tensorflow.python.ops import array_ops
@@ -592,6 +593,34 @@ class SufficientStatisticsTest(test.TestCase):
       dynamic_axes_fn.get_concrete_function(
           x_eager, constant_op.constant([0, 1], dtype=dtypes.int32)
       )
+
+  @test_util.run_in_graph_and_eager_modes
+  def testOutOfRangeAxes(self):
+    """Out-of-range axes raise a proper error instead of a bare IndexError."""
+    x = constant_op.constant(np.ones([2, 3], dtype=np.float32))
+    for axes in ([2], [-3], [0, 5]):
+      with self.assertRaises(
+          (errors.InvalidArgumentError, ValueError)
+      ):
+        self.evaluate(
+            list(
+                nn_impl.sufficient_statistics(x, axes, None, keep_dims=False)[:3]
+            )
+        )
+
+  @test_util.run_in_graph_and_eager_modes
+  def testDuplicateAxes(self):
+    """Duplicate axes are rejected consistently with `tf.reduce_sum`."""
+    x = constant_op.constant(np.ones([2, 3], dtype=np.float32))
+    for axes in ([0, 0], [-1, 1]):
+      with self.assertRaises(
+          (errors.InvalidArgumentError, ValueError)
+      ):
+        self.evaluate(
+            list(
+                nn_impl.sufficient_statistics(x, axes, None, keep_dims=False)[:3]
+            )
+        )
 
 
 class NormalizeMomentsTest(test.TestCase):
