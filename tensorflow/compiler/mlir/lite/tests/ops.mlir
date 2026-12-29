@@ -278,6 +278,12 @@ func.func @testSquaredDifferenceQuant(%arg0: tensor<1x80x128x!quant.uniform<i8:f
   func.return %0 : tensor<1x80x128x!quant.uniform<i8:f32, 0.60070550441741943:-128>>
 }
 
+// CHECK-LABEL: testSquaredDifferenceQuantWithQI16
+func.func @testSquaredDifferenceQuantWithQI16(%arg0: tensor<1x80x128x!quant.uniform<i16:f32, 0.089839041233062744:0>>, %arg1: tensor<1x80x128x!quant.uniform<i16:f32, 0.0019308560295030475:0>>) -> tensor<1x80x128x!quant.uniform<i16:f32, 0.60070550441741943:0>> {
+  %0 = "tfl.squared_difference"(%arg0, %arg1) : (tensor<1x80x128x!quant.uniform<i16:f32, 0.089839041233062744:0>>, tensor<1x80x128x!quant.uniform<i16:f32, 0.0019308560295030475:0>>) -> tensor<1x80x128x!quant.uniform<i16:f32, 0.60070550441741943:0>>
+  func.return %0 : tensor<1x80x128x!quant.uniform<i16:f32, 0.60070550441741943:0>>
+}
+
 // -----
 
 // CHECK-LABEL: testSqrt

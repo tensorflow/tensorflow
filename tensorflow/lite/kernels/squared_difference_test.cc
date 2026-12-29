@@ -14,11 +14,13 @@ limitations under the License.
 ==============================================================================*/
 #include <stdint.h>
 
+#include <limits>
 #include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "flatbuffers/flatbuffers.h"  // from @flatbuffers
+#include "tensorflow/lite/core/c/c_api_types.h"
 #include "tensorflow/lite/kernels/test_util.h"
 #include "tensorflow/lite/schema/schema_generated.h"
 
@@ -32,6 +34,17 @@ class BaseSquaredDifferenceOpModel : public SingleOpModel {
   BaseSquaredDifferenceOpModel(const TensorData& input1,
                                const TensorData& input2,
                                const TensorData& output, bool allocate = true) {
+    Init(input1, input2, output, allocate);
+  }
+
+  int input1() { return input1_; }
+  int input2() { return input2_; }
+
+ protected:
+  BaseSquaredDifferenceOpModel() = default;
+
+  void Init(const TensorData& input1, const TensorData& input2,
+            const TensorData& output, bool allocate = true) {
     input1_ = AddInput(input1);
     input2_ = AddInput(input2);
     output_ = AddOutput(output);
@@ -39,13 +52,12 @@ class BaseSquaredDifferenceOpModel : public SingleOpModel {
                  BuiltinOptions_SquaredDifferenceOptions,
                  CreateSquaredDifferenceOptions(builder_).Union());
     SetBypassDefaultDelegates();
-    BuildInterpreter({GetShape(input1_), GetShape(input2_)});
+    BuildInterpreter({GetShape(input1_), GetShape(input2_)},
+                     /*num_threads=*/-1, /*allow_fp32_relax_to_fp16=*/false,
+                     /*apply_delegate=*/true,
+                     /*allocate_and_delegate=*/allocate);
   }
 
-  int input1() { return input1_; }
-  int input2() { return input2_; }
-
- protected:
   int input1_;
   int input2_;
   int output_;
@@ -73,20 +85,40 @@ class IntegerSquaredDifferenceOpModel : public BaseSquaredDifferenceOpModel {
   std::vector<int32_t> GetOutput() { return ExtractVector<int32_t>(output_); }
 };
 
-float GetTolerance(int min, int max) {
-  float kQuantizedStep = (max - min) / 255.0;
+template <typename integer_dtype>
+float GetTolerance(float min, float max) {
+  float kQuantizedStep =
+      (max - min) / (std::numeric_limits<integer_dtype>::max() -
+                     std::numeric_limits<integer_dtype>::min());
   // Allow at most off-by-2.
   return kQuantizedStep * 2;
 }
 
 class QuantizedSquaredDifferenceOpModel : public BaseSquaredDifferenceOpModel {
  public:
-  using BaseSquaredDifferenceOpModel::BaseSquaredDifferenceOpModel;
+  QuantizedSquaredDifferenceOpModel(TensorData input1, TensorData input2,
+                                    TensorData output, bool allocate = true) {
+    if (input1.type == TensorType_INT16) {
+      input1 = SymmetricInt16Scaling(input1);
+      input2 = SymmetricInt16Scaling(input2);
+      output = SymmetricInt16Scaling(output);
+    }
+    Init(input1, input2, output, allocate);
+  }
 
   template <typename integer_dtype>
   std::vector<float> GetDequantizedOutput() {
-    return Dequantize<int8_t>(ExtractVector<int8_t>(output_), GetScale(output_),
-                              GetZeroPoint(output_));
+    return Dequantize<integer_dtype>(ExtractVector<integer_dtype>(output_),
+                                     GetScale(output_), GetZeroPoint(output_));
+  }
+
+ private:
+  static TensorData SymmetricInt16Scaling(TensorData tensor) {
+    tensor.scale = tensor.max / std::numeric_limits<int16_t>::max();
+    tensor.zero_point = 0;
+    tensor.min = 0;
+    tensor.max = 0;
+    return tensor;
   }
 };
 
@@ -184,7 +216,7 @@ TEST(IntegerSquaredDifferenceOpTest, IntegerType_WithBroadcast) {
 }
 
 TEST(QuantizedSquaredDifferenceOpTest, Quantized_SameShape) {
-  float kQuantizedTolerance = GetTolerance(0, 1);
+  float kQuantizedTolerance = GetTolerance<int8_t>(0, 1);
   QuantizedSquaredDifferenceOpModel m(
       {TensorType_INT8, {1, 2, 2, 1}, -1.2, 0.8},
       {TensorType_INT8, {1, 2, 2, 1}, -1.5, 0.5},
@@ -198,7 +230,7 @@ TEST(QuantizedSquaredDifferenceOpTest, Quantized_SameShape) {
 }
 
 TEST(QuantizedSquaredDifferenceOpTest, Quantized_VariousInputShapes) {
-  float kQuantizedTolerance = GetTolerance(0, 9);
+  float kQuantizedTolerance = GetTolerance<int8_t>(0, 9);
   std::vector<std::vector<int>> test_shapes = {
       {6}, {2, 3}, {2, 1, 3}, {1, 3, 1, 2}};
   for (int i = 0; i < test_shapes.size(); ++i) {
@@ -219,7 +251,7 @@ TEST(QuantizedSquaredDifferenceOpTest, Quantized_VariousInputShapes) {
 TEST(QuantizedSquaredDifferenceOpTest, Quantized_WithBroadcast) {
   std::vector<std::vector<int>> test_shapes = {
       {6}, {2, 3}, {2, 1, 3}, {1, 3, 1, 2}};
-  float kQuantizedTolerance = GetTolerance(0, 1);
+  float kQuantizedTolerance = GetTolerance<int8_t>(0, 1);
   for (int i = 0; i < test_shapes.size(); ++i) {
     QuantizedSquaredDifferenceOpModel m(
         {TensorType_INT8, test_shapes[i], -0.2, 1.1},
@@ -233,6 +265,137 @@ TEST(QuantizedSquaredDifferenceOpTest, Quantized_WithBroadcast) {
                                         kQuantizedTolerance)))
         << "With shape number " << i;
   }
+}
+
+TEST(QuantizedSquaredDifferenceOpTest, QuantizedInt16_SameShape) {
+  float kQuantizedTolerance = GetTolerance<int16_t>(-1.0, 1.0);
+  QuantizedSquaredDifferenceOpModel m(
+      {TensorType_INT16, {1, 2, 2, 1}, -1.2, 1.2},
+      {TensorType_INT16, {1, 2, 2, 1}, -1.5, 1.5},
+      {TensorType_INT16, {}, -1.0, 1.0});
+  m.QuantizeAndPopulate<int16_t>(m.input1(), {-0.2, 0.2, -1.2, 0.8});
+  m.QuantizeAndPopulate<int16_t>(m.input2(), {0.5, 0.2, -1.5, 0.5});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetDequantizedOutput<int16_t>(),
+              ElementsAreArray(ArrayFloatNear({0.49, 0.0, 0.09, 0.09},
+                                              kQuantizedTolerance)));
+}
+
+TEST(QuantizedSquaredDifferenceOpTest, QuantizedInt16_VariousInputShapes) {
+  float kQuantizedTolerance = GetTolerance<int16_t>(-9.0, 9.0);
+  std::vector<std::vector<int>> test_shapes = {
+      {6}, {2, 3}, {2, 1, 3}, {1, 3, 1, 2}};
+  for (int i = 0; i < test_shapes.size(); ++i) {
+    QuantizedSquaredDifferenceOpModel m(
+        {TensorType_INT16, test_shapes[i], -2.0, 2.0},
+        {TensorType_INT16, test_shapes[i], -1.0, 1.0},
+        {TensorType_INT16, {}, -9.0, 9.0});
+    m.QuantizeAndPopulate<int16_t>(m.input1(),
+                                   {-2.0, 0.2, 0.3, 0.8, 1.1, -2.0});
+    m.QuantizeAndPopulate<int16_t>(m.input2(),
+                                   {1.0, 0.2, 0.6, 0.4, -1.0, -0.0});
+    ASSERT_EQ(m.Invoke(), kTfLiteOk);
+    EXPECT_THAT(m.GetDequantizedOutput<int16_t>(),
+                ElementsAreArray(ArrayFloatNear(
+                    {9.0, 0.0, 0.09, 0.16, 4.41, 4.0}, kQuantizedTolerance)))
+        << "With shape number " << i;
+  }
+}
+
+TEST(QuantizedSquaredDifferenceOpTest, QuantizedInt16_WithBroadcast) {
+  std::vector<std::vector<int>> test_shapes = {
+      {6}, {2, 3}, {2, 1, 3}, {1, 3, 1, 2}};
+  float kQuantizedTolerance = GetTolerance<int16_t>(-1.0, 1.0);
+  for (int i = 0; i < test_shapes.size(); ++i) {
+    QuantizedSquaredDifferenceOpModel m(
+        {TensorType_INT16, test_shapes[i], -1.1, 1.1},
+        {TensorType_INT16, {}, -0.1, 0.1}, {TensorType_INT16, {}, -1.0, 1.0});
+    m.QuantizeAndPopulate<int16_t>(m.input1(),
+                                   {-0.2, 0.2, 0.5, 0.8, 0.11, 1.1});
+    m.QuantizeAndPopulate<int16_t>(m.input2(), {0.1});
+    ASSERT_EQ(m.Invoke(), kTfLiteOk);
+    EXPECT_THAT(
+        m.GetDequantizedOutput<int16_t>(),
+        ElementsAreArray(ArrayFloatNear({0.09, 0.01, 0.16, 0.49, 0.0001, 1.0},
+                                        kQuantizedTolerance)))
+        << "With shape number " << i;
+  }
+}
+
+TEST(QuantizedSquaredDifferenceOpTest,
+     QuantizedInt16_LargeOutputShiftSaturates) {
+  // Large input scales relative to output scale produce output_shift >= 16.
+  QuantizedSquaredDifferenceOpModel m(
+      {TensorType_INT16, {1, 2, 2, 1}, -1000.0, 1000.0},
+      {TensorType_INT16, {1, 2, 2, 1}, -1000.0, 1000.0},
+      {TensorType_INT16, {}, -1e-4, 1e-4});
+  m.QuantizeAndPopulate<int16_t>(m.input1(), {0.0, 500.0, -1000.0, 100.0});
+  m.QuantizeAndPopulate<int16_t>(m.input2(), {0.0, -500.0, 1000.0, 100.0});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetDequantizedOutput<int16_t>(),
+              ElementsAreArray(ArrayFloatNear({0.0, 1e-4, 1e-4, 0.0}, 1e-6)));
+}
+
+TEST(QuantizedSquaredDifferenceOpTest, QuantizedInt16_ModeratePositiveShift) {
+  // 0 <= output_shift < 16: tests both non-saturated small diffs and saturated
+  // large diffs.
+  // s1 = s2 = 100 / 32767 ≈ 3.05e-3, s_out = 1e-4 / 32767 ≈ 3.05e-9
+  // real_output_multiplier = (2*s1)^2 / (256 * s_out) ≈ 47.7 (shift = 6).
+  QuantizedSquaredDifferenceOpModel m(
+      {TensorType_INT16, {1, 2, 2, 1}, -100.0, 100.0},
+      {TensorType_INT16, {1, 2, 2, 1}, -100.0, 100.0},
+      {TensorType_INT16, {}, -1e-4, 1e-4});
+  const float step = 100.0f / 32767.0f;
+  m.QuantizeAndPopulate<int16_t>(m.input1(), {0.0f, step, 10.0f, -50.0f});
+  m.QuantizeAndPopulate<int16_t>(m.input2(), {0.0f, 0.0f, 0.0f, 50.0f});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetDequantizedOutput<int16_t>(),
+              ElementsAreArray(
+                  ArrayFloatNear({0.0f, step * step, 1e-4f, 1e-4f}, 1e-6)));
+}
+
+TEST(QuantizedSquaredDifferenceOpTest, QuantizedInt16_NegativeShiftSaturates) {
+  // -31 <= output_shift < 0 with large squared_raw_diff that exceeds int32_t
+  // if not saturated early (s1 = s2 = 10 / 32767, s_out = 1e-3 / 32767 ->
+  // real_output_multiplier ≈ 0.0477, shift = -4).
+  QuantizedSquaredDifferenceOpModel m(
+      {TensorType_INT16, {1, 2, 2, 1}, -10.0, 10.0},
+      {TensorType_INT16, {1, 2, 2, 1}, -10.0, 10.0},
+      {TensorType_INT16, {}, -1e-3, 1e-3});
+  const float small_val = 33.0f * (10.0f / 32767.0f);
+  m.QuantizeAndPopulate<int16_t>(m.input1(), {0.0, 10.0, -10.0, small_val});
+  m.QuantizeAndPopulate<int16_t>(m.input2(), {0.0, -10.0, 10.0, 0.0});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(
+      m.GetDequantizedOutput<int16_t>(),
+      ElementsAreArray(ArrayFloatNear({0.0, 1e-3, 1e-3, small_val * small_val},
+                                      GetTolerance<int16_t>(-1e-3, 1e-3))));
+}
+
+TEST(QuantizedSquaredDifferenceOpTest,
+     QuantizedInt16_VerySmallOutputMultiplier) {
+  // output_shift < -31: tiny input scales vs. large output scale rounds to 0
+  // without violating MultiplyByQuantizedMultiplier shift bounds.
+  QuantizedSquaredDifferenceOpModel m(
+      {TensorType_INT16, {1, 2, 2, 1}, -1e-3, 1e-3},
+      {TensorType_INT16, {1, 2, 2, 1}, -1e-3, 1e-3},
+      {TensorType_INT16, {}, -1000.0, 1000.0});
+  m.QuantizeAndPopulate<int16_t>(m.input1(), {0.0, 1e-3, -1e-3, 5e-4});
+  m.QuantizeAndPopulate<int16_t>(m.input2(), {0.0, -1e-3, 1e-3, 0.0});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(
+      m.GetDequantizedOutput<int16_t>(),
+      ElementsAreArray(ArrayFloatNear({0.0, 0.0, 0.0, 0.0},
+                                      GetTolerance<int16_t>(-1000.0, 1000.0))));
+}
+
+TEST(QuantizedSquaredDifferenceOpTest,
+     QuantizedInt16_InvalidZeroScaleFailsPrepare) {
+  QuantizedSquaredDifferenceOpModel m(
+      {TensorType_INT16, {1, 2, 2, 1}, 0.0, 0.0},
+      {TensorType_INT16, {1, 2, 2, 1}, -1.0, 1.0},
+      {TensorType_INT16, {}, -1.0, 1.0}, /*allocate=*/false);
+  EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
 }
 
 }  // namespace
