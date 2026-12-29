@@ -1048,9 +1048,8 @@ def _TopKGrad(op: ops.Operation, grad, _):
   ind = array_ops.reshape(
       ind_2d + math_ops.cast(
           array_ops.expand_dims(
-              math_ops.range(0,
-                             math_ops.cast(outerdim, dtypes.int64) * in_lastdim,
-                             in_lastdim), -1), dtypes.int32), [-1])
+              math_ops.range(math_ops.cast(outerdim, dtypes.int64)) *
+              in_lastdim, -1), dtypes.int32), [-1])
 
   # Substitute grad to appropriate locations and fill the rest with zeros,
   # finally reshaping it to the original input shape.

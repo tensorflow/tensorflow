@@ -20,6 +20,7 @@ import sys
 import numpy as np
 
 from tensorflow.python.client import session
+from tensorflow.python.eager import backprop
 from tensorflow.python.framework import constant_op
 from tensorflow.python.framework import dtypes
 from tensorflow.python.framework import errors
@@ -27,6 +28,7 @@ from tensorflow.python.framework import ops
 from tensorflow.python.framework import test_util
 from tensorflow.python.ops import array_ops
 from tensorflow.python.ops import gradients_impl
+from tensorflow.python.ops import math_ops
 from tensorflow.python.ops import nn_ops
 from tensorflow.python.ops import random_ops
 from tensorflow.python.ops import resource_variable_ops
@@ -248,6 +250,16 @@ class TopKTest(test.TestCase):
                               [1., 5., 2., 4., 3.]]})[0]
     self.assertEqual(
         grad.tolist(), [[0., 0., 1., 3., 2.], [0., 4., 0., 5., 6.]])
+
+  @test_util.run_in_graph_and_eager_modes
+  def testTopKGradientsEmptyLastDim(self):
+    inputs = constant_op.constant(np.zeros((2, 0)), dtype=dtypes.float32)
+    with backprop.GradientTape() as tape:
+      tape.watch(inputs)
+      values, _ = nn_ops.top_k(inputs, 0)
+      loss = math_ops.reduce_sum(values)
+    grad = tape.gradient(loss, inputs)
+    self.assertAllEqual(np.zeros((2, 0), dtype=np.float32), self.evaluate(grad))
 
 
 class TopKBenchmark(test.Benchmark):
