@@ -16,7 +16,6 @@ limitations under the License.
 #include "xla/backends/cpu/runtime/all_gather_thunk.h"
 
 #include <cstddef>
-#include <cstdint>
 #include <memory>
 #include <utility>
 
