@@ -1771,6 +1771,12 @@ absl::StatusOr<HloInstruction*> HloComputation::ReplaceWithSyncVariant(
     ABSL_ASSIGN_OR_RETURN(final_result,
                      hlo_instruction_utils::async::PropagateDataflow(
                          *forward_path, sync_instruction));
+    // Reconnect async_done to async_start after PropagateDataflow detaches
+    // async_start from the intermediary chain so async_done keeps a valid
+    // async_wrapped_instruction() until removal and cleanup does not walk into
+    // final_result.
+    ABSL_RETURN_IF_ERROR(
+        async_done->ReplaceOperandWithDifferentShape(0, async_start));
   }
 
   ABSL_RETURN_IF_ERROR(async_done->ReplaceAllUsesWith(final_result));
