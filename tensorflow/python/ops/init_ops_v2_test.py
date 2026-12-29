@@ -86,6 +86,14 @@ class InitializersTest(test.TestCase):
     self.assertAllClose(
         got, array_ops.slice(full_value, partition_offset, partition_shape))
 
+  def testFromConfigDoesNotMutateConfig(self):
+    init = init_ops_v2.RandomUniform(minval=-0.05, maxval=0.05)
+    config = init.get_config()
+    config["dtype"] = dtypes.float32.name
+    original_config = dict(config)
+    init_ops_v2.RandomUniform.from_config(config)
+    self.assertEqual(config, original_config)
+
 
 class ConstantInitializersTest(InitializersTest):
 
