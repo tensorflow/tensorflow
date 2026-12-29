@@ -573,7 +573,7 @@ class ConvertFakeQuantWithMinMaxVarsOp : public RewritePattern {
   }
 };
 
-// Lowers InvertPermutation op to TensorScatterUpdate op.
+// Lowers InvertPermutation op to TensorScatterAdd op.
 //
 // Example:
 //
@@ -591,7 +591,8 @@ class ConvertFakeQuantWithMinMaxVarsOp : public RewritePattern {
 //   %shape = "tf.Const"() {value = dense<[5, 1]> : tensor<2xi32>}
 //   %indices = "tf.Reshape"(%x, %shape) : (tensor<5xi32, tensor<2xi32) ->
 //     tensor<5x1xi32>
-//   "tf.TensorScatterUpdate"(%x, %indices, %updates) :
+//   %zeros = "tf.Const"() {value = dense<0> : tensor<5xi32>}
+//   "tf.TensorScatterAdd"(%zeros, %indices, %updates) :
 //     (tensor<5xi32>, tensor<5x1xi32>, tensor<5xi32>) -> tensor<5xi32>
 //
 class LowerInvertPermutationOp : public RewritePattern {
@@ -601,8 +602,7 @@ class LowerInvertPermutationOp : public RewritePattern {
             InvertPermutationOp::getOperationName(), 1, context,
             {ConstOp::getOperationName(), RangeOp::getOperationName(),
              ReshapeOp::getOperationName(),
-             TensorScatterAddOp::getOperationName(), SubOp::getOperationName(),
-             MulOp::getOperationName(), AddV2Op::getOperationName()}) {}
+             TensorScatterAddOp::getOperationName()}) {}
 
   LogicalResult matchAndRewrite(Operation *src_op,
                                 PatternRewriter &rewriter) const override {
@@ -638,22 +638,8 @@ class LowerInvertPermutationOp : public RewritePattern {
     auto zeros = ConstOp::create(
         rewriter, loc,
         DenseElementsAttr::get(result_type, IntegerAttr::get(int_type, 0)));
-    auto ones = ConstOp::create(
-        rewriter, loc,
-        DenseElementsAttr::get(result_type, IntegerAttr::get(int_type, 1)));
-    auto one_scalar =
-        ConstOp::create(rewriter, loc, GetScalarOfType(int_type, 1));
-    auto mask =
-        TensorScatterAddOp::create(rewriter, loc, result_type, zeros, indices,
-                                   ones, rewriter.getStringAttr(""));
-    auto keep = SubOp::create(rewriter, loc, result_type, one_scalar, mask);
-    auto kept_input =
-        MulOp::create(rewriter, loc, result_type, keep, op.getX());
-    auto scattered_updates =
-        TensorScatterAddOp::create(rewriter, loc, result_type, zeros, indices,
-                                   updates, rewriter.getStringAttr(""));
-    rewriter.replaceOpWithNewOp<AddV2Op>(op, result_type, kept_input,
-                                         scattered_updates);
+    rewriter.replaceOpWithNewOp<TensorScatterAddOp>(
+        op, result_type, zeros, indices, updates, rewriter.getStringAttr(""));
     return success();
   }
 };
