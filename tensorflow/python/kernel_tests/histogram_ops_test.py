@@ -110,6 +110,16 @@ class BinValuesFixedWidth(test.TestCase, parameterized.TestCase):
             values, value_range, nbins=-1)
         self.evaluate(bins)
 
+  def test_inverted_value_range(self):
+    values = [-1.0, 0.0, 1.5, 2.0, 5.0, 15]
+    for value_range in ([5.0, 0.0], [1.0, 1.0]):
+      with self.assertRaisesRegex(
+          (errors.InvalidArgumentError, ValueError),
+          "value_range\[0\] < value_range\[1\]"):
+        bins = histogram_ops.histogram_fixed_width_bins(
+            values, value_range, nbins=5)
+        self.evaluate(bins)
+
 
 class HistogramFixedWidthTest(test.TestCase):
 

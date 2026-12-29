@@ -83,7 +83,10 @@ def histogram_fixed_width_bins(values,
     nbins = ops.convert_to_tensor(nbins, dtype=dtypes.int32, name='nbins')
     check = control_flow_assert.Assert(
         math_ops.greater(nbins, 0), ['nbins %s must > 0' % nbins])
-    nbins = control_flow_ops.with_dependencies([check], nbins)
+    check_range = control_flow_assert.Assert(
+        math_ops.less(value_range[0], value_range[1]),
+        ['value_range must satisfy value_range[0] < value_range[1]'])
+    nbins = control_flow_ops.with_dependencies([check, check_range], nbins)
 
     # Map tensor values that fall within value_range to [0, 1].
     scaled_values = math_ops.truediv(
