@@ -30,7 +30,6 @@ limitations under the License.
 #include "absl/types/span.h"
 #include "llvm/ADT/SmallBitVector.h"
 #include "llvm/ADT/SmallVector.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/hlo/analysis/indexing/indexing_map.h"
 #include "xla/hlo/analysis/indexing/symbolic_expr.h"
 #include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
@@ -72,18 +71,11 @@ std::ostream& operator<<(std::ostream& out,
 // of the `output_id` instruction output.
 HloInstructionIndexing ComputeOutputToInputIndexing(
     const HloInstruction* instr, int output_id, SymbolicExprContext* context);
-// Requires RegisterSymbolicExprStorage(mlir_context).
-HloInstructionIndexing ComputeOutputToInputIndexing(
-    const HloInstruction* instr, int output_id,
-    mlir::MLIRContext* mlir_context);
 
 // Computes indexing maps for all output operands that the element of the
 // `input_id` instruction input will participate in.
 HloInstructionIndexing ComputeInputToOutputIndexing(
     const HloInstruction* instr, int input_id, SymbolicExprContext* context);
-// Requires RegisterSymbolicExprStorage(mlir_context).
-HloInstructionIndexing ComputeInputToOutputIndexing(
-    const HloInstruction* instr, int input_id, mlir::MLIRContext* mlir_context);
 
 // Computes the indexing for `epilogue_parent`'s epilogue. For example, if
 // `epilogue_parent` is a transpose, computes the input to output indexing for
@@ -112,10 +104,6 @@ HloInstructionIndexing ComputeInputToOutputIndexing(
 IndexingMap ComputeEpilogueInputToOutputIndexing(
     HloInstructionAdaptor epilogue_parent, HloInstructionAdaptor epilogue_root,
     SymbolicExprContext* context);
-// Requires RegisterSymbolicExprStorage(mlir_context).
-IndexingMap ComputeEpilogueInputToOutputIndexing(
-    HloInstructionAdaptor epilogue_parent, HloInstructionAdaptor epilogue_root,
-    mlir::MLIRContext* mlir_context);
 
 // Indexing of a runtime variable of an HLO instruction.
 struct RuntimeVarIndexing {
@@ -215,20 +203,12 @@ using GroupedByOpIndexing =
 GroupedByOpIndexing ComputeGroupedOutputToInputIndexing(
     const HloFusionAdaptor& fusion_adaptor, HloInstructionAdaptor target_instr,
     SymbolicExprContext* context);
-// Requires RegisterSymbolicExprStorage(mlir_context).
-GroupedByOpIndexing ComputeGroupedOutputToInputIndexing(
-    const HloFusionAdaptor& fusion_adaptor, HloInstructionAdaptor target_instr,
-    mlir::MLIRContext* mlir_context);
 
 // Returns the indexing map from logical to linearized physical shape for each
 // operand.
 llvm::SmallVector<IndexingMap, 4> MapLogicalToLinearizedPhysicalShape(
     absl::Span<const HloInstruction* const> operands,
     SymbolicExprContext* context);
-// Requires RegisterSymbolicExprStorage(mlir_context).
-llvm::SmallVector<IndexingMap, 4> MapLogicalToLinearizedPhysicalShape(
-    absl::Span<const HloInstruction* const> operands,
-    mlir::MLIRContext* mlir_context);
 
 // Computes the indexing map from logical to linearized physical shape for each
 // operand and adds them to `result`. `result` may be non-empty when this
@@ -241,14 +221,6 @@ void GetThreadIdToInputMemoryLayoutsMaps(
     absl::Span<const HloInstruction* const> operands,
     absl::Span<const IndexingMap> operand_logical_to_linearized_physical_maps,
     SymbolicExprContext* context, GroupedByOpIndexingMap& result);
-// Requires RegisterSymbolicExprStorage(mlir_context).
-void GetThreadIdToInputMemoryLayoutsMaps(
-    const HloFusionAdaptor& fusion_adaptor,
-    absl::Span<const IndexingMap> hero_indexing_maps,
-    const HloInstructionAdaptor& hero,
-    absl::Span<const HloInstruction* const> operands,
-    absl::Span<const IndexingMap> operand_logical_to_linearized_physical_maps,
-    mlir::MLIRContext* mlir_context, GroupedByOpIndexingMap& result);
 
 // Replaces RTVars with the midpoints of the feasible intervals.
 void AssignValuesToRTVars(IndexingMap* indexing_map);
@@ -268,15 +240,6 @@ IndexingMap GetBitcastMap(absl::Span<const int64_t> input_shape,
 IndexingMap GetBitcastMap(absl::Span<const int64_t> input_shape,
                           absl::Span<const int64_t> output_shape,
                           SymbolicExprContext* context);
-// The MLIRContext* overloads require RegisterSymbolicExprStorage(mlir_context).
-IndexingMap GetBitcastMap(const Shape& input_shape, const Shape& output_shape,
-                          mlir::MLIRContext* mlir_context);
-IndexingMap GetBitcastMap(absl::Span<const int64_t> input_shape,
-                          const Shape& output_shape,
-                          mlir::MLIRContext* mlir_context);
-IndexingMap GetBitcastMap(absl::Span<const int64_t> input_shape,
-                          absl::Span<const int64_t> output_shape,
-                          mlir::MLIRContext* mlir_context);
 
 // Creates an indexing map from the physical layout of the tensor to its logical
 // layout.
@@ -295,10 +258,6 @@ const Shape& GetOutputShape(const HloInstruction* instr, int64_t output_id);
 SymbolicExpr LinearizeShape(absl::Span<const int64_t> dims,
                             absl::Span<const SymbolicExpr> dimension_exprs,
                             SymbolicExprContext* context);
-// Requires RegisterSymbolicExprStorage(mlir_context).
-SymbolicExpr LinearizeShape(absl::Span<const int64_t> dims,
-                            absl::Span<const SymbolicExpr> dimension_exprs,
-                            mlir::MLIRContext* mlir_context);
 
 // Computes N-d indexing expressions given a linear index and a shape.
 llvm::SmallVector<SymbolicExpr, 4> DelinearizeIndex(
@@ -309,11 +268,6 @@ llvm::SmallVector<SymbolicExpr, 4> DelinearizeIndex(
 IndexingMap CreateIdentityMap(const Shape& shape, SymbolicExprContext* context);
 IndexingMap CreateIdentityMap(absl::Span<const int64_t> dimensions,
                               SymbolicExprContext* context);
-// The MLIRContext* overloads require RegisterSymbolicExprStorage(mlir_context).
-IndexingMap CreateIdentityMap(const Shape& shape,
-                              mlir::MLIRContext* mlir_context);
-IndexingMap CreateIdentityMap(absl::Span<const int64_t> dimensions,
-                              mlir::MLIRContext* mlir_context);
 
 llvm::SmallVector<SymbolicExpr, 4> DelinearizeInBoundsIndex(
     SymbolicExpr linear, absl::Span<const int64_t> sizes);

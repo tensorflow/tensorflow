@@ -50,6 +50,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/fusion/fusion_wrapper.h"
 #include "xla/backends/gpu/hlo/transforms/fusion/priority_fusion.h"
 #include "xla/backends/gpu/hlo/utils/gpu_float_support.h"
+#include "xla/codegen/emitters/symbolic_expr_context_mlir.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
 #include "xla/core/autotuner/codegen_backend.h"
 #include "xla/core/mlir_context_pool.h"

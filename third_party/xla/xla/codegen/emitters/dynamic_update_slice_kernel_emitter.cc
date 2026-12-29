@@ -48,6 +48,7 @@ limitations under the License.
 #include "xla/codegen/emitters/ir/xla_ops.h"
 #include "xla/codegen/emitters/kernel_api_builder.h"
 #include "xla/codegen/emitters/kernel_arguments.h"
+#include "xla/codegen/emitters/symbolic_expr_context_mlir.h"
 #include "xla/codegen/hlo_fusion_spec.h"
 #include "xla/codegen/hlo_fusion_utils.h"
 #include "xla/codegen/kernel_spec.h"

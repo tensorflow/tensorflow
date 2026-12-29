@@ -39,7 +39,6 @@ limitations under the License.
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Support/raw_ostream.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing/symbolic_map_serialization.h"
 
@@ -1133,10 +1132,6 @@ SymbolicExprContext* SymbolicExpr::GetSymbolicExprContext() const {
   return impl_->context();
 }
 
-mlir::MLIRContext* absl_nullable SymbolicExpr::GetContext() const {
-  return impl_->context()->mlir_context();
-}
-
 SymbolicExprType SymbolicExpr::GetType() const { return impl_->type(); }
 
 bool SymbolicExpr::IsBinaryOp() const { return impl_->IsBinaryOp(); }
@@ -1427,19 +1422,9 @@ SymbolicExpr SymbolicExpr::max(SymbolicExpr other) const {
                                 GetSymbolicExprContext());
 }
 
-SymbolicExpr CreateSymbolicConstant(int64_t value,
-                                    mlir::MLIRContext* mlir_context) {
-  return CreateSymbolicConstant(value, GetSymbolicExprContext(mlir_context));
-}
-
 SymbolicExpr CreateSymbolicVariable(int64_t var_id,
                                     SymbolicExprContext* context) {
   return context->GetOrCreateVariable(var_id);
-}
-
-SymbolicExpr CreateSymbolicVariable(int64_t var_id,
-                                    mlir::MLIRContext* mlir_context) {
-  return CreateSymbolicVariable(var_id, GetSymbolicExprContext(mlir_context));
 }
 
 SymbolicExpr CreateSymbolicBinaryOp(SymbolicExprType type, SymbolicExpr lhs,
@@ -1485,13 +1470,6 @@ SymbolicExpr CreateSymbolicBinaryOp(SymbolicExprType type, SymbolicExpr lhs,
   return context->GetOrCreateBinaryOp(type, lhs, rhs);
 }
 
-SymbolicExpr CreateSymbolicBinaryOp(SymbolicExprType type, SymbolicExpr lhs,
-                                    SymbolicExpr rhs,
-                                    mlir::MLIRContext* mlir_context) {
-  return CreateSymbolicBinaryOp(type, lhs, rhs,
-                                GetSymbolicExprContext(mlir_context));
-}
-
 llvm::SmallVector<SymbolicExpr> CreateSymbolicConstantExprs(
     llvm::ArrayRef<int64_t> constants, SymbolicExprContext* context) {
   llvm::SmallVector<SymbolicExpr> exprs;
@@ -1500,12 +1478,6 @@ llvm::SmallVector<SymbolicExpr> CreateSymbolicConstantExprs(
     exprs.push_back(CreateSymbolicConstant(constant, context));
   }
   return exprs;
-}
-
-llvm::SmallVector<SymbolicExpr> CreateSymbolicConstantExprs(
-    llvm::ArrayRef<int64_t> constants, mlir::MLIRContext* context) {
-  return CreateSymbolicConstantExprs(constants,
-                                     GetSymbolicExprContext(context));
 }
 
 bool SymbolicExpr::IsMultipleOf(int64_t factor) const {

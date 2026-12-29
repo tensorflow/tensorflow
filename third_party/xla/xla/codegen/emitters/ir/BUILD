@@ -109,6 +109,7 @@ cc_library(
         ":xla_dialect_inc_gen",
         ":xla_ops_inc_gen",
         "//xla:permutation_util",
+        "//xla/codegen/emitters:symbolic_expr_context_mlir",
         "//xla/codegen/emitters:type_util",
         "//xla/hlo/analysis:indexing_analysis",
         "//xla/hlo/analysis:interval",
@@ -139,6 +140,7 @@ xla_test(
     backends = ["cpu"],
     deps = [
         ":xla",
+        "//xla/codegen/emitters:symbolic_expr_context_mlir",
         "//xla/hlo/analysis:indexing_analysis",
         "//xla/hlo/analysis:interval",
         "//xla/hlo/analysis:symbolic_map",

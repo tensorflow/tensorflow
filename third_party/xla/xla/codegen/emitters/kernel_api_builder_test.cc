@@ -31,6 +31,7 @@ limitations under the License.
 #include "mlir/IR/OwningOpRef.h"
 #include "xla/codegen/emitters/ir/xla_ops.h"
 #include "xla/codegen/emitters/kernel_arguments.h"
+#include "xla/codegen/emitters/symbolic_expr_context_mlir.h"
 #include "xla/codegen/kernel_spec.h"
 #include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/analysis/hlo_ordering.h"

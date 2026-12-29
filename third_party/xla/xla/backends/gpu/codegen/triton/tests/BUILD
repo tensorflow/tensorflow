@@ -162,6 +162,7 @@ xla_cc_test(
         "//xla/backends/gpu/codegen/triton:xtile_compiler",
         "//xla/backends/gpu/core:backend_configs_proto_cc",
         "//xla/backends/gpu/target_lowering:target_constants",
+        "//xla/codegen/emitters:symbolic_expr_context_mlir",
         "//xla/codegen/xtile:block_level_parameters",
         "//xla/codegen/xtile:tiling_from_block_parameters",
         "//xla/hlo/analysis:symbolic_map",

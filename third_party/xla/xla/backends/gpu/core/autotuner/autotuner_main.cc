@@ -41,6 +41,7 @@ limitations under the License.
 #include "xla/backends/gpu/core/autotuner/gpu_profiler.h"
 #include "xla/backends/gpu/gpu_compiler.h"
 #include "xla/backends/gpu/hlo/transforms/config_assigner_pass.h"
+#include "xla/codegen/emitters/symbolic_expr_context_mlir.h"
 #include "xla/core/autotuner/autotuner.h"
 #include "xla/core/autotuner/autotuner_cache_interface.h"
 #include "xla/core/autotuner/backends.pb.h"

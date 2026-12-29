@@ -39,6 +39,7 @@ limitations under the License.
 #include "xla/backends/gpu/codegen/fusions.h"
 #include "xla/backends/gpu/hlo/analysis/gpu_fusible.h"
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
+#include "xla/codegen/emitters/symbolic_expr_context_mlir.h"
 #include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing_analysis.h"
 #include "xla/hlo/analysis/indexing_map.h"

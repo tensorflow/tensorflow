@@ -20,6 +20,7 @@ limitations under the License.
 #include "llvm/Support/raw_ostream.h"
 #include "xla/backends/gpu/codegen/tools/test_lib.h"
 #include "xla/codegen/emitters/kernel_arguments.h"
+#include "xla/codegen/emitters/symbolic_expr_context_mlir.h"
 #include "xla/codegen/tools/test_lib.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "tsl/platform/init_main.h"

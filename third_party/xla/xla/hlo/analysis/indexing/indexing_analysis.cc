@@ -41,7 +41,6 @@ limitations under the License.
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallBitVector.h"
 #include "llvm/ADT/SmallVector.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/hlo/analysis/indexing/indexing_analysis_utils.h"
 #include "xla/hlo/analysis/indexing/indexing_map.h"
 #include "xla/hlo/analysis/indexing/indexing_map_serialization.h"
@@ -66,7 +65,6 @@ namespace xla {
 namespace {
 
 using llvm::SmallVector;
-using ::mlir::MLIRContext;
 
 HloInstructionIndexing CreateUnknownIndexing(int64_t count = 1) {
   return HloInstructionIndexing::FromIndexingMaps(
@@ -918,13 +916,6 @@ std::vector<int64_t> ComputeStrides(absl::Span<const int64_t> dims) {
 
 SymbolicExpr LinearizeShape(absl::Span<const int64_t> dims,
                             absl::Span<const SymbolicExpr> dimension_exprs,
-                            MLIRContext* mlir_context) {
-  return LinearizeShape(dims, dimension_exprs,
-                        GetSymbolicExprContext(mlir_context));
-}
-
-SymbolicExpr LinearizeShape(absl::Span<const int64_t> dims,
-                            absl::Span<const SymbolicExpr> dimension_exprs,
                             SymbolicExprContext* context) {
   SymbolicExpr linear_index = CreateSymbolicConstant(0, context);
 
@@ -1153,24 +1144,10 @@ HloInstructionIndexing ComputeInputToOutputTransposeOpIndexing(
 
 IndexingMap GetBitcastMap(absl::Span<const int64_t> input_shape,
                           const Shape& output_shape,
-                          MLIRContext* mlir_context) {
-  return GetBitcastMap(input_shape, output_shape,
-                       GetSymbolicExprContext(mlir_context));
-}
-
-IndexingMap GetBitcastMap(absl::Span<const int64_t> input_shape,
-                          const Shape& output_shape,
                           SymbolicExprContext* context) {
   return GetBitcastMap(ShapeUtil::MakeShapeWithDescendingLayout(
                            output_shape.element_type(), input_shape),
                        output_shape, context);
-}
-
-IndexingMap GetBitcastMap(absl::Span<const int64_t> input_shape,
-                          absl::Span<const int64_t> output_shape,
-                          MLIRContext* mlir_context) {
-  return GetBitcastMap(input_shape, output_shape,
-                       GetSymbolicExprContext(mlir_context));
 }
 
 IndexingMap GetBitcastMap(absl::Span<const int64_t> input_shape,
@@ -1180,12 +1157,6 @@ IndexingMap GetBitcastMap(absl::Span<const int64_t> input_shape,
       ShapeUtil::MakeShapeWithDescendingLayout(PrimitiveType::S8, input_shape),
       ShapeUtil::MakeShapeWithDescendingLayout(PrimitiveType::S8, output_shape),
       context);
-}
-
-IndexingMap GetBitcastMap(const Shape& input_shape, const Shape& output_shape,
-                          MLIRContext* mlir_context) {
-  return GetBitcastMap(input_shape, output_shape,
-                       GetSymbolicExprContext(mlir_context));
 }
 
 IndexingMap GetBitcastMap(const Shape& input_shape, const Shape& output_shape,
@@ -1262,19 +1233,10 @@ std::vector<int64_t> ToTransposeDimensions(const Layout& l) {
 }  // namespace
 
 IndexingMap CreateIdentityMap(absl::Span<const int64_t> dimensions,
-                              MLIRContext* mlir_context) {
-  return CreateIdentityMap(dimensions, GetSymbolicExprContext(mlir_context));
-}
-
-IndexingMap CreateIdentityMap(absl::Span<const int64_t> dimensions,
                               SymbolicExprContext* context) {
   return IndexingMap::FromTensorSizes(
       SymbolicMap::GetMultiDimIdentityMap(dimensions.size(), context),
       /*dim_upper_bounds=*/dimensions, /*symbol_upper_bounds=*/{});
-}
-
-IndexingMap CreateIdentityMap(const Shape& shape, MLIRContext* mlir_context) {
-  return CreateIdentityMap(shape, GetSymbolicExprContext(mlir_context));
 }
 
 IndexingMap CreateIdentityMap(const Shape& shape,
@@ -1430,13 +1392,6 @@ GroupedByOpIndexing GroupIndexingMapsByProducers(
 
 GroupedByOpIndexing ComputeGroupedOutputToInputIndexing(
     const HloFusionAdaptor& fusion_adaptor, HloInstructionAdaptor target_instr,
-    MLIRContext* mlir_context) {
-  return ComputeGroupedOutputToInputIndexing(
-      fusion_adaptor, target_instr, GetSymbolicExprContext(mlir_context));
-}
-
-GroupedByOpIndexing ComputeGroupedOutputToInputIndexing(
-    const HloFusionAdaptor& fusion_adaptor, HloInstructionAdaptor target_instr,
     SymbolicExprContext* context) {
   OperandIndexing initial_map = OperandIndexing(
       CreateIdentityMap(target_instr.instruction().shape(), context));
@@ -1509,13 +1464,6 @@ Shape GetLinearizedShape(const Shape& shape) {
 
 llvm::SmallVector<IndexingMap, 4> MapLogicalToLinearizedPhysicalShape(
     absl::Span<const HloInstruction* const> operands,
-    MLIRContext* mlir_context) {
-  return MapLogicalToLinearizedPhysicalShape(
-      operands, GetSymbolicExprContext(mlir_context));
-}
-
-llvm::SmallVector<IndexingMap, 4> MapLogicalToLinearizedPhysicalShape(
-    absl::Span<const HloInstruction* const> operands,
     SymbolicExprContext* context) {
   llvm::SmallVector<IndexingMap, 4> indexing_maps;
   // For every operand compute thread ID -> physical layout of operand
@@ -1536,19 +1484,6 @@ llvm::SmallVector<IndexingMap, 4> MapLogicalToLinearizedPhysicalShape(
         std::move(operand_logical_to_linearized_physical_shape));
   }
   return indexing_maps;
-}
-
-void GetThreadIdToInputMemoryLayoutsMaps(
-    const HloFusionAdaptor& fusion_adaptor,
-    absl::Span<const IndexingMap> hero_indexing_maps,
-    const HloInstructionAdaptor& hero,
-    absl::Span<const HloInstruction* const> operands,
-    absl::Span<const IndexingMap> operand_logical_to_linearized_physical_maps,
-    MLIRContext* mlir_context, GroupedByOpIndexingMap& result) {
-  GetThreadIdToInputMemoryLayoutsMaps(
-      fusion_adaptor, hero_indexing_maps, hero, operands,
-      operand_logical_to_linearized_physical_maps,
-      GetSymbolicExprContext(mlir_context), result);
 }
 
 void GetThreadIdToInputMemoryLayoutsMaps(
@@ -1670,13 +1605,6 @@ HloInstructionIndexing ComputeOutputToInputAllGatherOpIndexing(
   return HloInstructionIndexing::FromOperandIndexing({operand_indexing});
 }
 
-HloInstructionIndexing ComputeOutputToInputIndexing(const HloInstruction* instr,
-                                                    int output_id,
-                                                    MLIRContext* mlir_context) {
-  return ComputeOutputToInputIndexing(instr, output_id,
-                                      GetSymbolicExprContext(mlir_context));
-}
-
 HloInstructionIndexing ComputeOutputToInputIndexing(
     const HloInstruction* instr, int output_id, SymbolicExprContext* context) {
   if (HloInstruction::IsOpElementwise(instr->opcode()) ||
@@ -1765,13 +1693,6 @@ HloInstructionIndexing ComputeOutputToInputIndexing(
   return CreateUnknownIndexing(instr->operand_count());
 }
 
-HloInstructionIndexing ComputeInputToOutputIndexing(const HloInstruction* instr,
-                                                    int input_id,
-                                                    MLIRContext* mlir_context) {
-  return ComputeInputToOutputIndexing(instr, input_id,
-                                      GetSymbolicExprContext(mlir_context));
-}
-
 HloInstructionIndexing ComputeInputToOutputIndexing(
     const HloInstruction* instr, int input_id, SymbolicExprContext* context) {
   if (HloInstruction::IsOpElementwise(instr->opcode()) ||
@@ -1817,13 +1738,6 @@ HloInstructionIndexing ComputeInputToOutputIndexing(
   int64_t num_results =
       instr->shape().IsTuple() ? instr->shape().tuple_shapes().size() : 1;
   return CreateUnknownIndexing(num_results);
-}
-
-IndexingMap ComputeEpilogueInputToOutputIndexing(
-    HloInstructionAdaptor epilogue_parent, HloInstructionAdaptor epilogue_root,
-    MLIRContext* mlir_context) {
-  return ComputeEpilogueInputToOutputIndexing(
-      epilogue_parent, epilogue_root, GetSymbolicExprContext(mlir_context));
 }
 
 IndexingMap ComputeEpilogueInputToOutputIndexing(

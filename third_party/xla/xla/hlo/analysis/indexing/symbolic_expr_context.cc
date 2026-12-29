@@ -22,19 +22,13 @@ limitations under the License.
 #include <memory>
 #include <new>
 
-#include "absl/base/const_init.h"
 #include "absl/base/nullability.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/hash/hash.h"
-#include "absl/log/check.h"
-#include "absl/memory/memory.h"
 #include "absl/numeric/bits.h"
 #include "absl/status/statusor.h"
 #include "absl/synchronization/mutex.h"
 #include "llvm/Support/Allocator.h"
-#include "mlir/IR/MLIRContext.h"
-#include "mlir/Support/StorageUniquer.h"
-#include "mlir/Support/TypeID.h"
 #include "xla/hlo/analysis/indexing/symbolic_expr.h"
 
 namespace xla {
@@ -134,45 +128,6 @@ const SymbolicExprStorage* AllocateBinary(llvm::BumpPtrAllocator& allocator,
       SymbolicExprStorage(context, type, lhs.GetImpl(), rhs.GetImpl());
 }
 
-std::atomic<uint64_t>& MlirContextDestroyEpoch() {
-  static std::atomic<uint64_t> epoch{0};
-  return epoch;
-}
-
-absl::Mutex& GetSymbolicExprStorageMutex() {
-  static absl::Mutex m(absl::kConstInit);
-  return m;
-}
-
-struct CachedMlirContext {
-  mlir::MLIRContext* mlir_context = nullptr;
-  SymbolicExprContext* symbolic_context = nullptr;
-  uint64_t epoch = 0;
-};
-
-CachedMlirContext& GetThreadLocalContextCache() {
-  static thread_local CachedMlirContext cache;
-  return cache;
-}
-
-SymbolicExprContext* LookupCachedContext(mlir::MLIRContext* mlir_context) {
-  const CachedMlirContext& cache = GetThreadLocalContextCache();
-  if (cache.mlir_context == mlir_context &&
-      cache.epoch ==
-          MlirContextDestroyEpoch().load(std::memory_order_acquire)) {
-    return cache.symbolic_context;
-  }
-  return nullptr;
-}
-
-void StoreCachedContext(mlir::MLIRContext* mlir_context,
-                        SymbolicExprContext* symbolic_context) {
-  CachedMlirContext& cache = GetThreadLocalContextCache();
-  cache.mlir_context = mlir_context;
-  cache.symbolic_context = symbolic_context;
-  cache.epoch = MlirContextDestroyEpoch().load(std::memory_order_acquire);
-}
-
 SymbolicExpr GetOrCreateCachedLeaf(
     SymbolicExprContext* context, llvm::BumpPtrAllocator& allocator,
     absl::Mutex& mutex, std::atomic<const SymbolicExprStorage*>& slot,
@@ -233,8 +188,11 @@ SymbolicExpr GetOrCreateInSet(bool thread_safe, absl::Mutex& mutex, Set& set,
 }  // namespace
 
 struct SymbolicExprContext::Impl {
-  Impl(bool thread_safe, mlir::MLIRContext* absl_nullable mlir_context)
-      : thread_safe(thread_safe), mlir_context(mlir_context) {}
+  Impl(bool thread_safe, IsThreadSafeFn absl_nullable is_thread_safe_fn,
+       void* is_thread_safe_arg)
+      : thread_safe(thread_safe),
+        is_thread_safe_fn(is_thread_safe_fn),
+        is_thread_safe_arg(is_thread_safe_arg) {}
 
   std::array<std::atomic<const SymbolicExprStorage*>, kNumCachedConstants>
       small_constants{};
@@ -250,57 +208,35 @@ struct SymbolicExprContext::Impl {
   BinaryExprSet binary_ops;
   absl::Mutex mutex;
 
-  // Used only for standalone contexts (`mlir_context == nullptr`); otherwise
-  // locking tracks `mlir_context->isThreadSafeLockingEnabled()`.
   const bool thread_safe = false;
-  mlir::MLIRContext* absl_nullable mlir_context = nullptr;
-};
-
-// Registered as a parametric storage type (rather than a singleton) on
-// `MLIRContext::getAffineUniquer()` because `StorageUniquer` only invokes
-// destructors for parametric storage instances.
-struct SymbolicExprContext::Holder : public mlir::StorageUniquer::BaseStorage {
-  using KeyTy = mlir::MLIRContext*;
-
-  std::unique_ptr<SymbolicExprContext> context;
-
-  ~Holder() {
-    context.reset();
-    MlirContextDestroyEpoch().fetch_add(1, std::memory_order_acq_rel);
-  }
-
-  static unsigned hashKey(const KeyTy& /*key*/) { return 0; }
-  bool operator==(const KeyTy& /*key*/) const { return true; }
-
-  static Holder* construct(mlir::StorageUniquer::StorageAllocator& allocator,
-                           const KeyTy& key) {
-    auto* holder = new (allocator.allocate<Holder>()) Holder();
-    // Using `new` to access a non-public constructor.
-    holder->context =
-        absl::WrapUnique(new SymbolicExprContext(Threading::kDisabled, key));
-    return holder;
-  }
+  IsThreadSafeFn absl_nullable is_thread_safe_fn = nullptr;
+  void* is_thread_safe_arg = nullptr;
 };
 
 SymbolicExprContext::SymbolicExprContext(Threading threading)
-    : SymbolicExprContext(threading, /*mlir_context=*/nullptr) {}
+    : SymbolicExprContext(threading == Threading::kEnabled,
+                          /*is_thread_safe_fn=*/nullptr,
+                          /*is_thread_safe_arg=*/nullptr) {}
 
-SymbolicExprContext::SymbolicExprContext(
-    Threading threading, mlir::MLIRContext* absl_nullable mlir_context)
-    : impl_(std::make_unique<Impl>(threading == Threading::kEnabled,
-                                   mlir_context)),
+SymbolicExprContext::SymbolicExprContext(IsThreadSafeFn
+                                         absl_nonnull is_thread_safe,
+                                         void* arg)
+    : SymbolicExprContext(/*thread_safe=*/false, is_thread_safe, arg) {}
+
+SymbolicExprContext::SymbolicExprContext(bool thread_safe,
+                                         IsThreadSafeFn
+                                         absl_nullable is_thread_safe_fn,
+                                         void* is_thread_safe_arg)
+    : impl_(std::make_unique<Impl>(thread_safe, is_thread_safe_fn,
+                                   is_thread_safe_arg)),
       small_constants_(impl_->small_constants.data()) {}
 
 SymbolicExprContext::~SymbolicExprContext() = default;
 
 bool SymbolicExprContext::is_thread_safe_locking_enabled() const {
-  return impl_->mlir_context != nullptr
-             ? impl_->mlir_context->isThreadSafeLockingEnabled()
+  return impl_->is_thread_safe_fn != nullptr
+             ? impl_->is_thread_safe_fn(impl_->is_thread_safe_arg)
              : impl_->thread_safe;
-}
-
-mlir::MLIRContext* absl_nullable SymbolicExprContext::mlir_context() const {
-  return impl_->mlir_context;
 }
 
 SymbolicExpr SymbolicExprContext::GetOrCreateConstantSlow(int64_t value) {
@@ -344,45 +280,6 @@ SymbolicExpr SymbolicExprContext::GetOrCreateBinaryOp(SymbolicExprType type,
   return GetOrCreateInSet(
       is_thread_safe_locking_enabled(), impl_->mutex, impl_->binary_ops, key,
       BinaryAllocator{&impl_->allocator, this, type, lhs, rhs});
-}
-
-void RegisterSymbolicExprStorage(mlir::MLIRContext* mlir_context) {
-  CHECK(mlir_context != nullptr);
-  if (LookupCachedContext(mlir_context) != nullptr) {
-    return;
-  }
-  const bool thread_safe = mlir_context->isThreadSafeLockingEnabled();
-  mlir::StorageUniquer& uniquer = mlir_context->getAffineUniquer();
-  const mlir::TypeID id = mlir::TypeID::get<SymbolicExprContext::Holder>();
-  SymbolicExprContext* symbolic_context = nullptr;
-  {
-    absl::MutexLockMaybe lock(thread_safe ? &GetSymbolicExprStorageMutex()
-                                          : nullptr);
-    if (!uniquer.isParametricStorageInitialized(id)) {
-      uniquer.registerParametricStorageType<SymbolicExprContext::Holder>();
-    }
-    auto* holder = uniquer.get<SymbolicExprContext::Holder>(
-        /*initFn=*/nullptr, id, mlir_context);
-    symbolic_context = holder->context.get();
-  }
-  StoreCachedContext(mlir_context, symbolic_context);
-}
-
-SymbolicExprContext* GetSymbolicExprContext(mlir::MLIRContext* mlir_context) {
-  CHECK(mlir_context != nullptr);
-  if (SymbolicExprContext* cached = LookupCachedContext(mlir_context)) {
-    return cached;
-  }
-  mlir::StorageUniquer& uniquer = mlir_context->getAffineUniquer();
-  const mlir::TypeID id = mlir::TypeID::get<SymbolicExprContext::Holder>();
-  CHECK(uniquer.isParametricStorageInitialized(id))
-      << "RegisterSymbolicExprStorage must be called before creating "
-         "SymbolicExpr instances for an MLIRContext.";
-  auto* holder = uniquer.get<SymbolicExprContext::Holder>(
-      /*initFn=*/nullptr, id, mlir_context);
-  SymbolicExprContext* symbolic_context = holder->context.get();
-  StoreCachedContext(mlir_context, symbolic_context);
-  return symbolic_context;
 }
 
 SymbolicExprContextPool CreateSymbolicExprContextPool() {

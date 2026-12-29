@@ -23,7 +23,6 @@ limitations under the License.
 #include "absl/strings/str_cat.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallBitVector.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/hlo/analysis/indexing/symbolic_expr.h"
 #include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 
@@ -510,38 +509,11 @@ TEST_F(SymbolicMapTest, GetResultsFromTemporaryIsSafe) {
 TEST_F(SymbolicMapTest, ContextAccessors) {
   SymbolicMap null_map;
   EXPECT_EQ(null_map.GetSymbolicExprContext(), nullptr);
-  EXPECT_EQ(null_map.GetContext(), nullptr);
 
   EXPECT_EQ(sample_map.GetSymbolicExprContext(), &ctx);
-  EXPECT_EQ(sample_map.GetContext(), nullptr);
 
   SymbolicMap identity = SymbolicMap::GetMultiDimIdentityMap(2, &ctx);
   EXPECT_EQ(identity.GetSymbolicExprContext(), &ctx);
-  EXPECT_EQ(identity.GetContext(), nullptr);
-}
-
-TEST(SymbolicMapMlirBridgeTest, MlirContextOverloads) {
-  mlir::MLIRContext mlir_ctx;
-  RegisterSymbolicExprStorage(&mlir_ctx);
-  SymbolicExprContext* sym_ctx = GetSymbolicExprContext(&mlir_ctx);
-
-  SymbolicExpr d0 = CreateDimExpr(0, &mlir_ctx);
-  SymbolicExpr s0 = CreateSymbolExpr(0, &mlir_ctx);
-  EXPECT_EQ(d0, CreateDimExpr(0, sym_ctx));
-  EXPECT_EQ(s0, CreateSymbolExpr(0, sym_ctx));
-
-  SymbolicMap from_mlir = SymbolicMap::Get(&mlir_ctx, 1, 1, {d0 + s0});
-  SymbolicMap from_sym = SymbolicMap::Get(sym_ctx, 1, 1, {d0 + s0});
-  EXPECT_EQ(from_mlir, from_sym);
-  EXPECT_EQ(from_mlir.GetSymbolicExprContext(), sym_ctx);
-  EXPECT_EQ(from_mlir.GetContext(), &mlir_ctx);
-
-  EXPECT_EQ(SymbolicMap::GetMultiDimIdentityMap(2, &mlir_ctx),
-            SymbolicMap::GetMultiDimIdentityMap(2, sym_ctx));
-
-  mlir::MLIRContext* null_ctx = nullptr;
-  EXPECT_FALSE(SymbolicMap::Get(null_ctx));
-  EXPECT_FALSE(SymbolicMap::GetMultiDimIdentityMap(0, null_ctx));
 }
 
 }  // namespace

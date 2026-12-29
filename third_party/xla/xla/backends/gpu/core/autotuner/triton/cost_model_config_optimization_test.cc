@@ -31,6 +31,7 @@ limitations under the License.
 #include "google/protobuf/map.h"
 #include "xla/autotuning.pb.h"
 #include "xla/backends/gpu/codegen/triton/triton_gemm_config.h"
+#include "xla/codegen/emitters/symbolic_expr_context_mlir.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"

@@ -30,8 +30,6 @@ limitations under the License.
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallBitVector.h"
 #include "llvm/ADT/SmallVector.h"
-#include "mlir/IR/AffineExpr.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/hlo/analysis/indexing/indexing_test_utils.h"
 #include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing/symbolic_map.h"
@@ -186,16 +184,6 @@ TEST_F(SymbolicExprTest, UniquingWorks) {
   EXPECT_EQ(add1, add2);
   SymbolicExpr add3 = v0 + 99;
   EXPECT_NE(add1, add3);
-}
-
-TEST_F(SymbolicExprTest, UniquingDoesNotCrashWithCombinedAffineExpr) {
-  mlir::MLIRContext mlir_ctx;
-  RegisterSymbolicExprStorage(&mlir_ctx);
-  SymbolicExprContext* sym_ctx = GetSymbolicExprContext(&mlir_ctx);
-  mlir::AffineExpr affine_expr = mlir::getAffineDimExpr(0, &mlir_ctx);
-  SymbolicExpr c1 = CreateSymbolicConstant(42, sym_ctx);
-  EXPECT_EQ(affine_expr, mlir::getAffineDimExpr(0, &mlir_ctx));
-  EXPECT_EQ(c1, CreateSymbolicConstant(42, sym_ctx));
 }
 
 TEST_F(SymbolicExprTest, Replace) {

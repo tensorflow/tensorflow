@@ -27,6 +27,7 @@ limitations under the License.
 #include "absl/strings/ascii.h"
 #include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/codegen/emitters/mlir_kernel_emitter.h"
+#include "xla/codegen/emitters/symbolic_expr_context_mlir.h"
 #include "xla/core/autotuner/backends.pb.h"
 #include "xla/core/autotuner/codegen_backend.h"
 #include "xla/core/mlir_context_pool.h"

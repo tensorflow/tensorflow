@@ -31,7 +31,6 @@ limitations under the License.
 #include "llvm/ADT/Hashing.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/raw_ostream.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 
 namespace xla {
@@ -70,10 +69,6 @@ class SymbolicExpr {
 
   // Returns the owning SymbolicExprContext.
   SymbolicExprContext* GetSymbolicExprContext() const;
-  // Returns the enclosing MLIRContext if this expression's context is owned by
-  // one (via RegisterSymbolicExprStorage), or nullptr for a standalone
-  // SymbolicExprContext.
-  mlir::MLIRContext* absl_nullable GetContext() const;
   SymbolicExprType GetType() const;
   bool IsBinaryOp() const;
   SymbolicExpr GetLHS() const;
@@ -203,22 +198,13 @@ inline SymbolicExpr CreateSymbolicConstant(int64_t value,
   }
   return context->GetOrCreateConstantSlow(value);
 }
-SymbolicExpr CreateSymbolicConstant(int64_t value,
-                                    mlir::MLIRContext* mlir_context);
 SymbolicExpr CreateSymbolicVariable(int64_t var_id,
                                     SymbolicExprContext* context);
-SymbolicExpr CreateSymbolicVariable(int64_t var_id,
-                                    mlir::MLIRContext* mlir_context);
 SymbolicExpr CreateSymbolicBinaryOp(SymbolicExprType type, SymbolicExpr lhs,
                                     SymbolicExpr rhs,
                                     SymbolicExprContext* context);
-SymbolicExpr CreateSymbolicBinaryOp(SymbolicExprType type, SymbolicExpr lhs,
-                                    SymbolicExpr rhs,
-                                    mlir::MLIRContext* mlir_context);
 llvm::SmallVector<SymbolicExpr> CreateSymbolicConstantExprs(
     llvm::ArrayRef<int64_t> constants, SymbolicExprContext* context);
-llvm::SmallVector<SymbolicExpr> CreateSymbolicConstantExprs(
-    llvm::ArrayRef<int64_t> constants, mlir::MLIRContext* mlir_context);
 
 namespace internal {
 

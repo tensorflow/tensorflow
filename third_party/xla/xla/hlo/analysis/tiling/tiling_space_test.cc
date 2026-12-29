@@ -31,7 +31,6 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/strings/substitute.h"
 #include "llvm/ADT/SmallVector.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/hlo/analysis/indexing/indexing_map.h"
 #include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing_test_utils.h"
@@ -1267,24 +1266,24 @@ TEST_F(TilingSpaceTest, CloneIntoAnotherContextRebindsRootTiles) {
       }
   )");
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
-  mlir::MLIRContext source_context;
+  SymbolicExprContext source_context;
   ASSERT_OK_AND_ASSIGN(auto original_space,
                        TilingSpace::Create(*fusion_adaptor, &source_context));
-  EXPECT_EQ(original_space->mlir_context(), &source_context);
+  EXPECT_EQ(original_space->symbolic_expr_context(), &source_context);
 
-  mlir::MLIRContext target_context;
+  SymbolicExprContext target_context;
   std::unique_ptr<TilingSpace> cloned_space =
       original_space->Clone(&target_context);
   ASSERT_NE(cloned_space, nullptr);
-  EXPECT_EQ(cloned_space->mlir_context(), &target_context);
+  EXPECT_EQ(cloned_space->symbolic_expr_context(), &target_context);
   EXPECT_EQ(cloned_space->num_dimensions(), original_space->num_dimensions());
 
   for (const auto& root_tile : cloned_space->tiled_roots()) {
     for (const auto& dim_tile : root_tile.dim_tiles()) {
-      EXPECT_EQ(dim_tile.size.GetContext(), &target_context);
-      EXPECT_EQ(dim_tile.offset.GetContext(), &target_context);
-      EXPECT_EQ(dim_tile.stride.GetContext(), &target_context);
-      EXPECT_EQ(dim_tile.upper_bound.GetContext(), &target_context);
+      EXPECT_EQ(dim_tile.size.GetSymbolicExprContext(), &target_context);
+      EXPECT_EQ(dim_tile.offset.GetSymbolicExprContext(), &target_context);
+      EXPECT_EQ(dim_tile.stride.GetSymbolicExprContext(), &target_context);
+      EXPECT_EQ(dim_tile.upper_bound.GetSymbolicExprContext(), &target_context);
     }
   }
 
@@ -3058,22 +3057,14 @@ TEST_F(TilingSpaceTest, StandaloneSymbolicExprContextAndClone) {
   SymbolicExprContext context;
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> space,
                        TilingSpace::Create(*fusion_adaptor, &context));
-  EXPECT_EQ(space->mlir_context(), nullptr);
   EXPECT_EQ(space->symbolic_expr_context(), &context);
 
   std::unique_ptr<TilingSpace> same_ctx_clone = space->Clone();
   EXPECT_EQ(same_ctx_clone->symbolic_expr_context(), &context);
-  EXPECT_EQ(same_ctx_clone->mlir_context(), nullptr);
-
-  std::unique_ptr<TilingSpace> null_mlir_clone =
-      space->Clone(static_cast<mlir::MLIRContext*>(nullptr));
-  EXPECT_EQ(null_mlir_clone->symbolic_expr_context(), &context);
-  EXPECT_EQ(null_mlir_clone->mlir_context(), nullptr);
 
   SymbolicExprContext other_context;
   std::unique_ptr<TilingSpace> rebound_clone = space->Clone(&other_context);
   EXPECT_EQ(rebound_clone->symbolic_expr_context(), &other_context);
-  EXPECT_EQ(rebound_clone->mlir_context(), nullptr);
   for (const OpTile& root_tile : rebound_clone->tiled_roots()) {
     for (const DimTile& dim_tile : root_tile.dim_tiles()) {
       EXPECT_EQ(dim_tile.size.GetSymbolicExprContext(), &other_context);
@@ -3082,13 +3073,6 @@ TEST_F(TilingSpaceTest, StandaloneSymbolicExprContextAndClone) {
       EXPECT_EQ(dim_tile.upper_bound.GetSymbolicExprContext(), &other_context);
     }
   }
-
-  mlir::MLIRContext unregistered_mlir_context;
-  std::unique_ptr<TilingSpace> mlir_clone =
-      space->Clone(&unregistered_mlir_context);
-  EXPECT_EQ(mlir_clone->mlir_context(), &unregistered_mlir_context);
-  EXPECT_EQ(mlir_clone->symbolic_expr_context(),
-            GetSymbolicExprContext(&unregistered_mlir_context));
 }
 }  // namespace
 }  // namespace xla

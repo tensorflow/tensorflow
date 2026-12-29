@@ -33,7 +33,6 @@ limitations under the License.
 #include "absl/types/span.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/analysis/interval.h"
@@ -69,9 +68,6 @@ class TilingSpace {
   // Constructs a tiling space bound to `symbolic_expr_context` (which must
   // outlive this space).
   explicit TilingSpace(SymbolicExprContext* absl_nonnull symbolic_expr_context);
-  // Constructs a tiling space bound to `mlir_context` (which must outlive this
-  // space) and registers symbolic expression storage on it.
-  explicit TilingSpace(mlir::MLIRContext* absl_nonnull mlir_context);
 
   // Disable copy constructor and assignment to prevent dangling pointers
   // inside hlo_to_dimension_.
@@ -187,9 +183,6 @@ class TilingSpace {
   static absl::StatusOr<std::unique_ptr<TilingSpace>> Create(
       const HloFusionAdaptor& fusion, SymbolicExprContext* ctx,
       const HloInstruction* absl_nullable anchor = nullptr);
-  static absl::StatusOr<std::unique_ptr<TilingSpace>> Create(
-      const HloFusionAdaptor& fusion, mlir::MLIRContext* ctx,
-      const HloInstruction* absl_nullable anchor = nullptr);
 
   // Creates an independent deep copy of the TilingSpace, with all internal
   // pointer maps and root tiles re-bound to the new instance.
@@ -202,8 +195,6 @@ class TilingSpace {
   // REQUIRES: IsSymbolic() if `target_context` is a different context.
   std::unique_ptr<TilingSpace> Clone(
       SymbolicExprContext* absl_nullable target_context = nullptr) const;
-  std::unique_ptr<TilingSpace> Clone(
-      mlir::MLIRContext* absl_nullable target_context) const;
 
   std::string ToString() const;
 
@@ -299,7 +290,6 @@ class TilingSpace {
   SymbolicExprContext* absl_nullable symbolic_expr_context() const {
     return symbolic_expr_context_;
   }
-  mlir::MLIRContext* absl_nullable mlir_context() const;
 
   llvm::ArrayRef<OpTile> tiled_roots() const { return tiled_roots_; }
 

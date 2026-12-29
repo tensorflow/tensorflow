@@ -777,6 +777,7 @@ cc_library(
         "//xla/backends/gpu/core:backend_configs_proto_cc",
         "//xla/backends/gpu/hlo/analysis:hlo_fusion_analysis",
         "//xla/backends/gpu/hlo/analysis/cost_model:triton_emitter_constraints",
+        "//xla/codegen/emitters:symbolic_expr_context_mlir",
         "//xla/codegen/xtile:block_level_parameters",
         "//xla/codegen/xtile:tiling_from_block_parameters",
         "//xla/codegen/xtile/codegen:emitter_helpers",

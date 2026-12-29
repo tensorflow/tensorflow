@@ -179,6 +179,7 @@ xla_cc_test(
         ":fusion_pipeline",
         "//xla:xla_proto_cc",
         "//xla/backends/gpu/hlo/analysis:alias_info",
+        "//xla/codegen/emitters:symbolic_expr_context_mlir",
         "//xla/hlo/analysis/indexing:symbolic_map",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/pass:hlo_pass_pipeline",

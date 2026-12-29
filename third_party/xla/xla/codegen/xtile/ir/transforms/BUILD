@@ -58,6 +58,7 @@ cc_library(
     hdrs = ["passes.h"],
     deps = [
         ":passes_inc_gen",
+        "//xla/codegen/emitters:symbolic_expr_context_mlir",
         "//xla/codegen/emitters/ir:xla",
         "//xla/codegen/emitters/transforms:lowering_utils",
         "//xla/codegen/xtile/codegen:emitter_helpers",

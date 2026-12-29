@@ -44,7 +44,6 @@ limitations under the License.
 #include "llvm/Support/ErrorHandling.h"
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Support/raw_ostream.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/hlo/analysis/indexing/symbolic_expr.h"
 #include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing/symbolic_map.h"
@@ -1334,10 +1333,6 @@ Interval RangeEvaluator::ComputeExpressionRange(SymbolicExpr expr) {
 
 SymbolicExprContext* absl_nullable IndexingMap::GetSymbolicExprContext() const {
   return IsUndefined() ? nullptr : symbolic_map_.GetSymbolicExprContext();
-}
-
-mlir::MLIRContext* IndexingMap::GetMLIRContext() const {
-  return IsUndefined() ? nullptr : symbolic_map_.GetContext();
 }
 
 namespace {

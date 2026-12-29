@@ -45,7 +45,9 @@ limitations under the License.
 #include "mlir/Support/LogicalResult.h"
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "xla/codegen/emitters/ir/xla_ops.h"
+#include "xla/codegen/emitters/symbolic_expr_context_mlir.h"
 #include "xla/codegen/emitters/transforms/passes.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/analysis/symbolic_map.h"
@@ -74,15 +76,15 @@ using mlir::affine::AffineApplyOp;
 
 namespace arith = mlir::arith;
 
-AffineExpr SymbolicExprToAffineExpr(SymbolicExpr symbolic_expr, int num_dims) {
+AffineExpr SymbolicExprToAffineExpr(SymbolicExpr symbolic_expr, int num_dims,
+                                    MLIRContext* context) {
   if (!symbolic_expr) {
     return AffineExpr();
   }
-  MLIRContext* context = symbolic_expr.GetContext();
   AffineExpr lhs, rhs;
   if (symbolic_expr.GetLHS() && symbolic_expr.GetRHS()) {
-    lhs = SymbolicExprToAffineExpr(symbolic_expr.GetLHS(), num_dims);
-    rhs = SymbolicExprToAffineExpr(symbolic_expr.GetRHS(), num_dims);
+    lhs = SymbolicExprToAffineExpr(symbolic_expr.GetLHS(), num_dims, context);
+    rhs = SymbolicExprToAffineExpr(symbolic_expr.GetRHS(), num_dims, context);
     if (!lhs || !rhs) {
       return AffineExpr();
     }
@@ -118,7 +120,8 @@ SymbolicExpr AffineExprToSymbolicExpr(AffineExpr affine_expr) {
   if (!affine_expr) {
     return SymbolicExpr();
   }
-  MLIRContext* context = affine_expr.getContext();
+  SymbolicExprContext* context =
+      GetSymbolicExprContext(affine_expr.getContext());
   switch (affine_expr.getKind()) {
     case AffineExprKind::Constant:
       return CreateSymbolicConstant(
@@ -168,11 +171,13 @@ SymbolicMap AffineMapToSymbolicMap(const AffineMap& affine_map) {
   for (AffineExpr expr : affine_map.getResults()) {
     results.push_back(AffineExprToSymbolicExpr(expr));
   }
-  return SymbolicMap::Get(affine_map.getContext(), affine_map.getNumDims(),
-                          affine_map.getNumSymbols(), results);
+  return SymbolicMap::Get(GetSymbolicExprContext(affine_map.getContext()),
+                          affine_map.getNumDims(), affine_map.getNumSymbols(),
+                          results);
 }
 
-AffineMap SymbolicMapToAffineMap(SymbolicMap symbolic_map) {
+AffineMap SymbolicMapToAffineMap(SymbolicMap symbolic_map,
+                                 MLIRContext* context) {
   if (!symbolic_map) {
     return AffineMap();
   }
@@ -180,14 +185,14 @@ AffineMap SymbolicMapToAffineMap(SymbolicMap symbolic_map) {
   SmallVector<AffineExpr> results;
   results.reserve(symbolic_map.GetNumResults());
   for (SymbolicExpr expr : symbolic_map.GetResults()) {
-    AffineExpr affine_expr = SymbolicExprToAffineExpr(expr, num_dims);
+    AffineExpr affine_expr = SymbolicExprToAffineExpr(expr, num_dims, context);
     if (!affine_expr) {
       return AffineMap();
     }
     results.push_back(affine_expr);
   }
   return AffineMap::get(num_dims, symbolic_map.GetNumSymbols(), results,
-                        symbolic_map.GetContext());
+                        context);
 }
 
 int Distance(ImplicitLocOpBuilder& builder, Value a) {
@@ -521,8 +526,8 @@ struct RewriteApplyIndexingOp : OpRewritePattern<ApplyIndexingOp> {
         unsigned_evaluator.RecordRoot(result_expr);
         continue;
       }
-      if (AffineMap sub_map =
-              SymbolicMapToAffineMap(symbolic_map.GetSubMap({i}))) {
+      if (AffineMap sub_map = SymbolicMapToAffineMap(
+              symbolic_map.GetSubMap({i}), op.getContext())) {
         lowerings.push_back(ResultLowering::kAffine);
         affine_fallbacks.push_back(sub_map);
         continue;

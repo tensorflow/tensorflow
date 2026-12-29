@@ -38,6 +38,7 @@ cc_library(
     srcs = ["computation_partitioner.cc"],
     hdrs = ["computation_partitioner.h"],
     deps = [
+        ":symbolic_expr_context_mlir",
         ":type_util",
         "//xla:shape_util",
         "//xla:util",
@@ -66,6 +67,7 @@ xla_cc_test(
     srcs = ["computation_partitioner_test.cc"],
     deps = [
         ":computation_partitioner",
+        ":symbolic_expr_context_mlir",
         "//xla/hlo/analysis:indexing_analysis",
         "//xla/hlo/analysis:symbolic_map",
         "//xla/hlo/analysis/indexing:symbolic_map",
@@ -105,6 +107,7 @@ cc_library(
     hdrs = ["elemental_hlo_to_mlir.h"],
     deps = [
         ":computation_partitioner",
+        ":symbolic_expr_context_mlir",
         ":type_util",
         ":utils",
         "//xla:comparison_util",
@@ -159,6 +162,7 @@ xla_cc_test(
     deps = [
         ":computation_partitioner",
         ":elemental_hlo_to_mlir",
+        ":symbolic_expr_context_mlir",
         "//xla:status_macros",
         "//xla/codegen/emitters/ir:xla",
         "//xla/hlo/analysis:indexing_analysis",
@@ -305,6 +309,7 @@ cc_library(
         ":computation_partitioner",
         ":elemental_hlo_to_mlir",
         ":kernel_arguments",
+        ":symbolic_expr_context_mlir",
         ":type_util",
         "//xla:frontend_attributes",
         "//xla:shape_util",
@@ -343,6 +348,7 @@ xla_cc_test(
     deps = [
         ":kernel_api_builder",
         ":kernel_arguments",
+        ":symbolic_expr_context_mlir",
         "//xla:shape_util",
         "//xla:xla_data_proto_cc",
         "//xla/codegen:kernel_spec",
@@ -383,6 +389,7 @@ cc_library(
         ":elemental_hlo_to_mlir",
         ":kernel_api_builder",
         ":kernel_arguments",
+        ":symbolic_expr_context_mlir",
         "//xla:shape_util",
         "//xla:util",
         "//xla/codegen:hlo_fusion_spec",
@@ -435,6 +442,7 @@ cc_library(
         ":elemental_hlo_to_mlir",
         ":kernel_api_builder",
         ":kernel_arguments",
+        ":symbolic_expr_context_mlir",
         ":utils",
         "//xla:shape_util",
         "//xla:status_macros",
@@ -497,6 +505,7 @@ cc_library(
         ":elemental_hlo_to_mlir",
         ":kernel_api_builder",
         ":kernel_arguments",
+        ":symbolic_expr_context_mlir",
         "//xla:shape_util",
         "//xla:util",
         "//xla/codegen:hlo_fusion_spec",
@@ -540,6 +549,33 @@ xla_cc_test(
         "//xla/tests:xla_internal_test_main",
         "@com_google_googletest//:gtest",
         "@llvm-project//llvm:Support",
+        "@llvm-project//mlir:IR",
+    ],
+)
+
+cc_library(
+    name = "symbolic_expr_context_mlir",
+    srcs = ["symbolic_expr_context_mlir.cc"],
+    hdrs = ["symbolic_expr_context_mlir.h"],
+    deps = [
+        "//xla/hlo/analysis/indexing:symbolic_map",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/synchronization",
+        "@llvm-project//mlir:IR",
+        "@llvm-project//mlir:Support",
+    ],
+)
+
+xla_cc_test(
+    name = "symbolic_expr_context_mlir_test",
+    srcs = ["symbolic_expr_context_mlir_test.cc"],
+    deps = [
+        ":symbolic_expr_context_mlir",
+        "//xla/hlo/analysis/indexing:symbolic_map",
+        "//xla/tsl/platform:env",
+        "@com_google_absl//absl/synchronization",
+        "@com_google_googletest//:gtest_main",
         "@llvm-project//mlir:IR",
     ],
 )

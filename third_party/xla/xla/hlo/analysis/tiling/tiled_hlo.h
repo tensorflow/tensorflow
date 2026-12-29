@@ -31,7 +31,6 @@ limitations under the License.
 #include "absl/types/span.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/SmallVector.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/interval.h"
 #include "xla/hlo/analysis/tiling/tile.h"
@@ -197,11 +196,6 @@ class TiledHloComputation {
   SymbolicExprContext* absl_nullable GetSymbolicExprContext() const {
     return tiling_space_->symbolic_expr_context();
   }
-
-  // Return the underlying MLIRContext.
-  mlir::MLIRContext* GetMLIRContext() const {
-    return tiling_space_->mlir_context();
-  };
 
   // Returns the tiling space.
   const TilingSpace& tiling_space() const { return *tiling_space_; }

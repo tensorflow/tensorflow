@@ -44,7 +44,6 @@ limitations under the License.
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/MathExtras.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/codegen/hlo_fusion_utils.h"
 #include "xla/core/collectives/reduction_kind.h"
@@ -187,12 +186,6 @@ bool IsTwoShotCollective(const HloInstruction& hlo) {
              gpu::CollectiveBackendConfig::KERNEL_STRATEGY_TRITON_TWO_SHOT;
 }
 
-SymbolicExprContext* RegisterAndGetSymbolicExprContext(
-    mlir::MLIRContext* mlir_context) {
-  RegisterSymbolicExprStorage(mlir_context);
-  return GetSymbolicExprContext(mlir_context);
-}
-
 SymbolicExpr RebindSymbolicExpr(SymbolicExpr expr,
                                 SymbolicExprContext* target_context) {
   if (!expr) {
@@ -260,15 +253,6 @@ llvm::DenseMap<SymbolicExpr, SymbolicExpr> GetTileSizeReplacementMap(
 TilingSpace::TilingSpace(
     SymbolicExprContext* absl_nonnull symbolic_expr_context)
     : symbolic_expr_context_(symbolic_expr_context) {}
-
-TilingSpace::TilingSpace(mlir::MLIRContext* absl_nonnull mlir_context)
-    : TilingSpace(RegisterAndGetSymbolicExprContext(mlir_context)) {}
-
-mlir::MLIRContext* absl_nullable TilingSpace::mlir_context() const {
-  return symbolic_expr_context_ != nullptr
-             ? symbolic_expr_context_->mlir_context()
-             : nullptr;
-}
 
 std::string TilingSpace::DimensionInfo::ToString() const {
   std::stringstream ss;
@@ -910,12 +894,6 @@ absl::Status TilingSpace::InitializeDimensionsForSameShapeMultiOutputFusion(
 }
 
 absl::StatusOr<std::unique_ptr<TilingSpace>> TilingSpace::Create(
-    const HloFusionAdaptor& fusion, mlir::MLIRContext* ctx,
-    const HloInstruction* absl_nullable anchor) {
-  return Create(fusion, RegisterAndGetSymbolicExprContext(ctx), anchor);
-}
-
-absl::StatusOr<std::unique_ptr<TilingSpace>> TilingSpace::Create(
     const HloFusionAdaptor& fusion, SymbolicExprContext* ctx,
     const HloInstruction* absl_nullable anchor) {
   auto tiling_space = std::make_unique<TilingSpace>(ctx);
@@ -1030,14 +1008,6 @@ absl::StatusOr<std::unique_ptr<TilingSpace>> TilingSpace::Create(
   }
 
   return tiling_space;
-}
-
-std::unique_ptr<TilingSpace> TilingSpace::Clone(
-    mlir::MLIRContext* absl_nullable target_context) const {
-  if (target_context == nullptr || target_context == mlir_context()) {
-    return Clone();
-  }
-  return Clone(RegisterAndGetSymbolicExprContext(target_context));
 }
 
 std::unique_ptr<TilingSpace> TilingSpace::Clone(

@@ -36,7 +36,6 @@ limitations under the License.
 #include "llvm/ADT/SmallBitVector.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/hlo/analysis/indexing/symbolic_expr.h"
 #include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing/symbolic_map.h"
@@ -178,9 +177,6 @@ class IndexingMap {
 
   // Returns the SymbolicExprContext, or nullptr if the map is undefined.
   SymbolicExprContext* absl_nullable GetSymbolicExprContext() const;
-
-  // Return MLIRContext.
-  mlir::MLIRContext* GetMLIRContext() const;
 
   // Returns the symbolic map.
   const SymbolicMap& GetSymbolicMap() const& { return symbolic_map_; }

@@ -37,7 +37,6 @@ limitations under the License.
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/raw_ostream.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/hlo/analysis/indexing/indexing_map.h"
 #include "xla/hlo/analysis/indexing/symbolic_expr.h"
 #include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
@@ -423,11 +422,6 @@ std::string GetRTVarName(int64_t rt_id, absl::string_view rt_name = "") {
 }
 
 }  // namespace
-
-std::optional<IndexingMap> ParseIndexingMap(llvm::StringRef input,
-                                            mlir::MLIRContext* mlir_context) {
-  return ParseIndexingMap(input, GetSymbolicExprContext(mlir_context));
-}
 
 std::optional<IndexingMap> ParseIndexingMap(llvm::StringRef input,
                                             SymbolicExprContext* context) {

@@ -34,7 +34,6 @@ limitations under the License.
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Support/raw_ostream.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing/symbolic_map_serialization.h"
 #include "xla/hlo/analysis/interval.h"
@@ -148,10 +147,6 @@ OpTile::OpTile(const TilingSpace& tiling_space,
 
 SymbolicExprContext* absl_nullable OpTile::symbolic_expr_context() const {
   return tiling_space_->symbolic_expr_context();
-}
-
-mlir::MLIRContext* OpTile::mlir_context() const {
-  return tiling_space_->mlir_context();
 }
 
 std::string OpTile::ToString(bool print_variables) const {

@@ -23,7 +23,6 @@ limitations under the License.
 #include <type_traits>
 
 #include "absl/base/nullability.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/runtime/object_pool.h"
 
 namespace xla {
@@ -102,19 +101,21 @@ static_assert(std::atomic<const SymbolicExprStorage*>::is_always_lock_free);
 class SymbolicExprContext {
  public:
   enum class Threading { kDisabled, kEnabled };
+  using IsThreadSafeFn = bool (*)(void*);
 
   explicit SymbolicExprContext(Threading threading = Threading::kDisabled);
+  // Creates a context whose locking dynamically tracks `is_thread_safe(arg)`.
+  // `arg` must outlive this context.
+  SymbolicExprContext(IsThreadSafeFn absl_nonnull is_thread_safe, void* arg);
   ~SymbolicExprContext();
 
   SymbolicExprContext(const SymbolicExprContext&) = delete;
   SymbolicExprContext& operator=(const SymbolicExprContext&) = delete;
 
-  // Returns whether internal locking is enabled. For contexts owned by an
-  // MLIRContext, this reflects `mlir_context->isThreadSafeLockingEnabled()`.
+  // Returns whether internal locking is enabled.
   bool is_thread_safe_locking_enabled() const;
 
  private:
-  struct Holder;
   struct Impl;
   static constexpr int64_t kMinCachedConstant = -16;
   static constexpr int64_t kMaxCachedConstant = 256;
@@ -124,9 +125,6 @@ class SymbolicExprContext {
   friend class SymbolicExpr;
   friend class SymbolicMap;
   friend class TilingSpace;
-  friend void RegisterSymbolicExprStorage(mlir::MLIRContext* mlir_context);
-  friend SymbolicExprContext* GetSymbolicExprContext(
-      mlir::MLIRContext* mlir_context);
   friend SymbolicExpr CreateSymbolicConstant(int64_t value,
                                              SymbolicExprContext* context);
   friend SymbolicExpr CreateSymbolicVariable(int64_t var_id,
@@ -135,10 +133,10 @@ class SymbolicExprContext {
                                              SymbolicExpr lhs, SymbolicExpr rhs,
                                              SymbolicExprContext* context);
 
-  SymbolicExprContext(Threading threading,
-                      mlir::MLIRContext* absl_nullable mlir_context);
+  SymbolicExprContext(bool thread_safe,
+                      IsThreadSafeFn absl_nullable is_thread_safe_fn,
+                      void* is_thread_safe_arg);
 
-  mlir::MLIRContext* absl_nullable mlir_context() const;
   const SymbolicExprStorage* LookupCachedConstant(int64_t value) const {
     if (value >= kMinCachedConstant && value <= kMaxCachedConstant) {
       const size_t index = static_cast<size_t>(value - kMinCachedConstant);
@@ -165,21 +163,6 @@ using SymbolicExprContextPool =
 // Creates an empty pool that lazily allocates single-threaded
 // `SymbolicExprContext` instances on demand.
 SymbolicExprContextPool CreateSymbolicExprContextPool();
-
-// Registers a SymbolicExprContext owned 1:1 by `mlir_context` (if not already
-// registered). Its locking mode dynamically tracks
-// `mlir_context->isThreadSafeLockingEnabled()`. Must be called before any
-// SymbolicExprs are created via the MLIRContext* overloads.
-//
-// Note: When mlir_context->isThreadSafeLockingEnabled() is false,
-// SymbolicExpr uniquing is lock-free and NOT thread-safe. Callers must ensure
-// that such an MLIRContext is not accessed concurrently across multiple threads
-// (e.g., by borrowing a per-thread MLIRContext from an ObjectPool).
-void RegisterSymbolicExprStorage(mlir::MLIRContext* mlir_context);
-
-// Returns the SymbolicExprContext owned by `mlir_context`.
-// RegisterSymbolicExprStorage(mlir_context) must have been called first.
-SymbolicExprContext* GetSymbolicExprContext(mlir::MLIRContext* mlir_context);
 
 }  // namespace xla
 

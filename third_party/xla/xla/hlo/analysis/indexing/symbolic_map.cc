@@ -30,7 +30,6 @@ limitations under the License.
 #include "llvm/ADT/SmallBitVector.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/raw_ostream.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/hlo/analysis/indexing/symbolic_expr.h"
 #include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing/symbolic_map_serialization.h"
@@ -41,11 +40,6 @@ namespace {
 // Dimensions occupy `[0, kSymbolOffset)` and symbols occupy `[kSymbolOffset,
 // ...)`, so symbol IDs do not depend on the number of dimensions.
 constexpr VariableID kSymbolOffset = VariableID{1} << 30;
-
-SymbolicExprContext* absl_nullable ResolveContext(
-    mlir::MLIRContext* absl_nullable ctx) {
-  return ctx != nullptr ? GetSymbolicExprContext(ctx) : nullptr;
-}
 
 llvm::SmallVector<SymbolicExpr> CreateVariableRange(SymbolicExprContext* ctx,
                                                     int64_t n,
@@ -82,10 +76,6 @@ bool IsValidDimId(int64_t dim_id) {
 SymbolicExpr CreateDimExpr(unsigned dim_id, SymbolicExprContext* context) {
   CHECK(IsValidDimId(dim_id));
   return CreateSymbolicVariable(dim_id, context);
-}
-
-SymbolicExpr CreateDimExpr(unsigned dim_id, mlir::MLIRContext* context) {
-  return CreateDimExpr(dim_id, GetSymbolicExprContext(context));
 }
 
 bool IsDimension(SymbolicExpr expr, int64_t num_dims) {
@@ -157,23 +147,10 @@ SymbolicMap::SymbolicMap(SymbolicExprContext* absl_nullable ctx,
   return SymbolicMap(ctx, num_dimensions, num_symbols, std::move(exprs));
 }
 
-/*static*/ SymbolicMap SymbolicMap::Get(mlir::MLIRContext* ctx,
-                                        int64_t num_dimensions,
-                                        int64_t num_symbols,
-                                        llvm::SmallVector<SymbolicExpr> exprs) {
-  return SymbolicMap(ResolveContext(ctx), num_dimensions, num_symbols,
-                     std::move(exprs));
-}
-
 /*static*/ SymbolicMap SymbolicMap::GetMultiDimIdentityMap(
     int64_t num_dimensions, SymbolicExprContext* ctx) {
   return SymbolicMap(ctx, num_dimensions, /*num_symbols=*/0,
                      CreateVariableRange(ctx, num_dimensions));
-}
-
-/*static*/ SymbolicMap SymbolicMap::GetMultiDimIdentityMap(
-    int64_t num_dimensions, mlir::MLIRContext* ctx) {
-  return GetMultiDimIdentityMap(num_dimensions, ResolveContext(ctx));
 }
 
 std::string SymbolicMap::ToString() const {

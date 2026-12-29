@@ -40,7 +40,6 @@ limitations under the License.
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/Sequence.h"
 #include "llvm/ADT/SmallVector.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing/symbolic_map_serialization.h"
 #include "xla/hlo/analysis/indexing_analysis.h"
@@ -859,12 +858,6 @@ absl::StatusOr<Schedule> GetSchedule(
   schedule.tiles_per_group = schedule.num_tiles;
   schedule.num_tiles_for_pid_expr = (end - first_tile).max(0);
   return schedule;
-}
-
-absl::StatusOr<BlockTiles> GetBlockTiles(
-    const BlockRangeScheduleOptions& options, int64_t tiles_per_group,
-    mlir::MLIRContext* ctx) {
-  return GetBlockTiles(options, tiles_per_group, GetSymbolicExprContext(ctx));
 }
 
 absl::StatusOr<BlockTiles> GetBlockTiles(

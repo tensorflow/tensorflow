@@ -32,7 +32,6 @@ limitations under the License.
 #include "llvm/ADT/Hashing.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/interval.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
@@ -216,7 +215,6 @@ class OpTile {
 
   const TilingSpace& tiling_space() const { return *tiling_space_; }
   SymbolicExprContext* absl_nullable symbolic_expr_context() const;
-  mlir::MLIRContext* mlir_context() const;
 
   // Replace tiling expressions with the given map.
   void Replace(const llvm::DenseMap<SymbolicExpr, SymbolicExpr>& map);

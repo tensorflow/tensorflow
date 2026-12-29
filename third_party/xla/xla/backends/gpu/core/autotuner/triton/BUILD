@@ -160,6 +160,7 @@ xla_cc_test(
         "//xla:autotuning_proto_cc",
         "//xla:xla_proto_cc",
         "//xla/backends/gpu/codegen/triton:triton_gemm_config",
+        "//xla/codegen/emitters:symbolic_expr_context_mlir",
         "//xla/hlo/analysis:symbolic_map",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/testlib:hlo_hardware_independent_test_base",

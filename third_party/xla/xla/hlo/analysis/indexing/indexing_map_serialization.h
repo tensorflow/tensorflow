@@ -23,7 +23,6 @@ limitations under the License.
 #include "absl/types/span.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/hlo/analysis/indexing/indexing_map.h"
 #include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing/symbolic_map.h"
@@ -33,9 +32,6 @@ namespace xla {
 // Parses the given string into an IndexingMap.
 std::optional<IndexingMap> ParseIndexingMap(llvm::StringRef input,
                                             SymbolicExprContext* context);
-// Requires RegisterSymbolicExprStorage(mlir_context).
-std::optional<IndexingMap> ParseIndexingMap(llvm::StringRef input,
-                                            mlir::MLIRContext* mlir_context);
 
 // Prints SymbolicMap using the provided variable names.
 std::string ToString(const SymbolicMap& symbolic_map,

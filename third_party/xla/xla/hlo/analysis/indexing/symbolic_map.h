@@ -32,7 +32,6 @@ limitations under the License.
 #include "llvm/ADT/SmallBitVector.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/raw_ostream.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/hlo/analysis/indexing/symbolic_expr.h"
 #include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 
@@ -45,17 +44,9 @@ VariableID GetSymbolVariableId(int64_t symbol_id);
 bool IsValidDimId(int64_t dim_id);
 
 SymbolicExpr CreateDimExpr(unsigned dim_id, SymbolicExprContext* context);
-// Requires RegisterSymbolicExprStorage(context) to have been called.
-SymbolicExpr CreateDimExpr(unsigned dim_id, mlir::MLIRContext* context);
 
 inline SymbolicExpr CreateSymbolExpr(unsigned symbol_id,
                                      SymbolicExprContext* context) {
-  return CreateSymbolicVariable(GetSymbolVariableId(symbol_id), context);
-}
-
-// Requires RegisterSymbolicExprStorage(context) to have been called.
-inline SymbolicExpr CreateSymbolExpr(unsigned symbol_id,
-                                     mlir::MLIRContext* context) {
   return CreateSymbolicVariable(GetSymbolVariableId(symbol_id), context);
 }
 
@@ -106,15 +97,8 @@ class SymbolicMap {
   static SymbolicMap Get(SymbolicExprContext* ctx, int64_t num_dimensions = 0,
                          int64_t num_symbols = 0,
                          llvm::SmallVector<SymbolicExpr> exprs = {});
-  // Requires RegisterSymbolicExprStorage(ctx) when `ctx` is non-null.
-  static SymbolicMap Get(mlir::MLIRContext* ctx, int64_t num_dimensions = 0,
-                         int64_t num_symbols = 0,
-                         llvm::SmallVector<SymbolicExpr> exprs = {});
   static SymbolicMap GetMultiDimIdentityMap(int64_t num_dimensions,
                                             SymbolicExprContext* ctx);
-  // Requires RegisterSymbolicExprStorage(ctx) when `ctx` is non-null.
-  static SymbolicMap GetMultiDimIdentityMap(int64_t num_dimensions,
-                                            mlir::MLIRContext* ctx);
 
   explicit operator bool() const { return ctx_ != nullptr; }
   bool operator!() const { return ctx_ == nullptr; }
@@ -122,12 +106,6 @@ class SymbolicMap {
   // Returns the owning SymbolicExprContext, or nullptr for a null map.
   SymbolicExprContext* absl_nullable GetSymbolicExprContext() const {
     return ctx_;
-  }
-  // Returns the enclosing MLIRContext if this map's context is owned by one
-  // (via RegisterSymbolicExprStorage), or nullptr for a null map or a
-  // standalone SymbolicExprContext.
-  mlir::MLIRContext* absl_nullable GetContext() const {
-    return ctx_ != nullptr ? ctx_->mlir_context() : nullptr;
   }
   int64_t GetNumDims() const { return num_dimensions_; }
   int64_t GetNumSymbols() const { return num_symbols_; }

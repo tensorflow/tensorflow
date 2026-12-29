@@ -82,6 +82,7 @@ cc_library(
         ":passes_inc_gen",
         "//xla:util",
         "//xla/backends/cpu/codegen/emitters/ir:xla_cpu",
+        "//xla/codegen/emitters:symbolic_expr_context_mlir",
         "//xla/codegen/emitters/ir:xla",
         "//xla/codegen/xtile/ir:xtile",
         "//xla/codegen/xtile/ir/transforms:passes",

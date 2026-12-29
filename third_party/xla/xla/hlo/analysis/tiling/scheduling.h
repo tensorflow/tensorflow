@@ -22,7 +22,6 @@ limitations under the License.
 #include "absl/log/check.h"
 #include "absl/status/statusor.h"
 #include "llvm/ADT/MapVector.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/interval.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
@@ -143,10 +142,6 @@ struct BlockTiles {
 absl::StatusOr<BlockTiles> GetBlockTiles(
     const BlockRangeScheduleOptions& options, int64_t tiles_per_group,
     SymbolicExprContext* ctx);
-// Requires RegisterSymbolicExprStorage(ctx).
-absl::StatusOr<BlockTiles> GetBlockTiles(
-    const BlockRangeScheduleOptions& options, int64_t tiles_per_group,
-    mlir::MLIRContext* ctx);
 
 // Builds the Schedule of one tiled computation on options.num_pids blocks
 // split into options.num_groups groups.

@@ -93,11 +93,9 @@ TEST_F(IndexingMapTest, VariableKind) {
 TEST_F(IndexingMapTest, ContextAccessors) {
   IndexingMap undefined = IndexingMap::GetUndefined();
   EXPECT_EQ(undefined.GetSymbolicExprContext(), nullptr);
-  EXPECT_EQ(undefined.GetMLIRContext(), nullptr);
 
   IndexingMap map = Parse("(d0) -> (d0), domain: d0 in [0, 3]");
   EXPECT_EQ(map.GetSymbolicExprContext(), &symbolic_expr_context_);
-  EXPECT_EQ(map.GetMLIRContext(), nullptr);
 }
 
 TEST_F(IndexingMapTest, VerifyDimensions) {

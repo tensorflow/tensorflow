@@ -67,6 +67,7 @@ xla_cc_binary(
         "//xla:debug_options_flags",
         "//xla:xla_proto_cc",
         "//xla/backends/gpu/core:backend_configs_proto_cc",
+        "//xla/codegen/emitters:symbolic_expr_context_mlir",
         "//xla/codegen/xtile:block_level_parameters",
         "//xla/codegen/xtile:tiling_from_block_parameters",
         "//xla/hlo/analysis/indexing:symbolic_map",

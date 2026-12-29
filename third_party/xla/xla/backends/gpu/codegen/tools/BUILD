@@ -76,6 +76,7 @@ xla_cc_binary(
     deps = [
         ":test_lib",
         "//xla/codegen/emitters:kernel_arguments",
+        "//xla/codegen/emitters:symbolic_expr_context_mlir",
         "//xla/codegen/tools:test_lib",
         "//xla/hlo/analysis:symbolic_map",
         "@com_google_absl//absl/log:check",
@@ -132,6 +133,7 @@ xla_cc_binary(
         "//xla:error_spec",
         "//xla:shape_util",
         "//xla/backends/gpu/hlo/analysis:hlo_fusion_analysis",
+        "//xla/codegen/emitters:symbolic_expr_context_mlir",
         "//xla/codegen/tools:test_lib",
         "//xla/hlo/analysis:indexing_analysis",
         "//xla/hlo/analysis:indexing_test_utils",
