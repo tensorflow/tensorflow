@@ -18059,5 +18059,29 @@ TEST_F(AlgebraicSimplifierTest,
               GmockMatch(m::DynamicUpdateSlice()));
 }
 
+TEST_F(AlgebraicSimplifierTest,
+       SliceOfBitcastOfConcatenateDisabledByDefault) {
+  constexpr absl::string_view kHlo = R"(
+HloModule m
+
+ENTRY e {
+  p0 = f32[10,8192]{1,0} parameter(0)
+  p1 = f32[10,8192]{1,0} parameter(1)
+  bc0 = f32[8192,10]{0,1} bitcast(p0)
+  bc1 = f32[8192,10]{0,1} bitcast(p1)
+  concat = f32[8192,20]{0,1} concatenate(bc0, bc1), dimensions={1}
+  bc_out = f32[20,8192]{1,0} bitcast(concat)
+  slice0 = f32[10,8192]{1,0} slice(bc_out), slice={[0:10], [0:8192]}
+  slice1 = f32[10,8192]{1,0} slice(bc_out), slice={[10:20], [0:8192]}
+  ROOT out = (f32[10,8192]{1,0}, f32[10,8192]{1,0}) tuple(slice0, slice1)
+}
+)";
+  ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(kHlo));
+  AlgebraicSimplifierOptions options;
+  options.set_is_layout_sensitive(true);
+  EXPECT_THAT(AlgebraicSimplifier(options).Run(module.get()),
+              absl_testing::IsOkAndHolds(false));
+}
+
 }  // namespace
 }  // namespace xla

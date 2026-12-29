@@ -47,6 +47,8 @@ class GpuAlgebraicSimplifierVisitor : public AlgebraicSimplifierVisitor {
  private:
   bool ConvIsLowerable(HloInstruction* conv) const override;
 
+  bool ShouldHoistTransposeBitcastOutOfSlice() const override { return true; }
+
   // Returns true if the dot precision config is supported by simplifier.
   bool SupportedDotPrecisionConfig(const PrecisionConfig& config,
                                    bool has_contracting_dim) override;

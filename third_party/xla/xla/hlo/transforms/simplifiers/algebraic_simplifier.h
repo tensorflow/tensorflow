@@ -291,6 +291,11 @@ class AlgebraicSimplifierVisitor : public DfsHloRewriteVisitor {
     return options_.enable_fast_math();
   }
 
+  // Backend hook to decide whether pure-transpose `bitcast` may be hoisted out
+  // of `slice(bitcast(concatenate(...)))`.
+  // TODO(b/601407279): Enable by default.
+  virtual bool ShouldHoistTransposeBitcastOutOfSlice() const { return false; }
+
   // A method that allows various backends to specialize the propagation of
   // various attributes to the new instruction.
   virtual void SetupDerivedInstruction(HloInstruction* old_inst,
