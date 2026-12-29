@@ -539,7 +539,7 @@ TEST(CustomCallThunkTest, ProtoConversion) {
       std::unique_ptr<CustomCallThunk> new_thunk,
       CustomCallThunk::FromProto(Thunk::ThunkInfo(), proto.custom_call_thunk(),
                                  allocations, &hlo_module, kTestPlatformName,
-                                 /*gpu_compute_capability=*/{},
+                                 /*target_compute_capability=*/{},
                                  /*cpu_target_machine_options=*/std::nullopt));
 
   stream_executor::StreamExecutorAddressAllocator allocator(executor);
@@ -576,7 +576,7 @@ TEST(CustomCallThunkTest, DeserializationFailsWithMissingHloModule) {
       CustomCallThunk::FromProto(Thunk::ThunkInfo(), proto,
                                  /*buffer_allocations=*/{}, &hlo_module,
                                  /*platform_name=*/kTestPlatformName,
-                                 /*gpu_compute_capability=*/{},
+                                 /*target_compute_capability=*/{},
                                  /*cpu_target_machine_options=*/std::nullopt),
       StatusIs(absl::StatusCode::kInvalidArgument));
 }
@@ -609,7 +609,7 @@ TEST(CustomCallThunkTest, DeserializationFailsGracefully) {
       CustomCallThunk::FromProto(Thunk::ThunkInfo(), proto,
                                  /*buffer_allocations=*/{}, &hlo_module,
                                  /*platform_name=*/kTestPlatformName,
-                                 /*gpu_compute_capability=*/{},
+                                 /*target_compute_capability=*/{},
                                  /*cpu_target_machine_options=*/std::nullopt));
   // If deserialization fails, we fall back to an empty execution state.
   EXPECT_NE(thunk->execution_state(), nullptr);

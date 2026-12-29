@@ -1877,7 +1877,7 @@ TEST(ThunkProtoDeserializationTest, ConcurrentRegionIdPreserved) {
       std::unique_ptr<Thunk> deserialized,
       DeserializeThunkProto(proto, /*buffer_allocations=*/{},
                             /*hlo_module=*/nullptr, kTestPlatformName,
-                            /*gpu_compute_capability=*/{}));
+                            /*target_compute_capability=*/{}));
 
   EXPECT_TRUE(deserialized->concurrent_region_id().has_value());
   EXPECT_EQ(*deserialized->concurrent_region_id(), 42);
