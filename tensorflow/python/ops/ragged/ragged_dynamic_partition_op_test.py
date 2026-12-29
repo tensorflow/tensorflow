@@ -17,8 +17,11 @@
 from absl.testing import parameterized
 
 from tensorflow.python.eager import context
+from tensorflow.python.eager import def_function
+from tensorflow.python.framework import constant_op
 from tensorflow.python.framework import dtypes
 from tensorflow.python.framework import errors
+from tensorflow.python.framework import tensor_spec
 from tensorflow.python.framework import test_util
 from tensorflow.python.ops import array_ops
 from tensorflow.python.ops import data_flow_ops
@@ -203,6 +206,16 @@ class RaggedSegmentStackOpTest(test_util.TensorFlowTestCase,
           num_partitions=10,
           error='partitions must be less than num_partitions'),
       dict(
+          data=['a', 'b', 'c'],
+          partitions=2,
+          num_partitions=2,
+          error='partitions must be less than num_partitions'),
+      dict(
+          data=['a', 'b', 'c'],
+          partitions=-1,
+          num_partitions=10,
+          error='partitions must be non-negative'),
+      dict(
           data=[['a', 'b'], ['c']],
           partitions=[[2], [3, 0]],
           num_partitions=10,
@@ -216,6 +229,26 @@ class RaggedSegmentStackOpTest(test_util.TensorFlowTestCase,
       self.evaluate(
           ragged_array_ops.stack_dynamic_partitions(data, partitions,
                                                     num_partitions))
+
+  def testScalarPartitionsRuntimeBounds(self):
+    @def_function.function(input_signature=[
+        tensor_spec.TensorSpec([2], dtypes.int32),
+        tensor_spec.TensorSpec([], dtypes.int32),
+    ])
+    def stack_rank0(data, partitions):
+      return ragged_array_ops.stack_dynamic_partitions(
+          data, partitions, num_partitions=2)
+
+    data = constant_op.constant([10, 20], dtype=dtypes.int32)
+    for partitions, error in [
+        (2, 'partitions must be less than num_partitions'),
+        (-1, 'partitions must be non-negative'),
+    ]:
+      with self.assertRaisesRegex((ValueError, errors.InvalidArgumentError),
+                                  error):
+        self.evaluate(
+            stack_rank0(data, constant_op.constant(partitions,
+                                                   dtype=dtypes.int32)))
 
   @parameterized.parameters([
       dict(

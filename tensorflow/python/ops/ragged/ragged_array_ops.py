@@ -635,11 +635,19 @@ def stack_dynamic_partitions(data, partitions, num_partitions, name=None):
     if partitions_rank == 0:
       # If partitions is a scalar, then just create a RaggedTensor containing
       # that single the complete `data` value in the specified row.
-      return ragged_tensor.RaggedTensor.from_value_rowids(
-          values=array_ops_stack.stack([data]),
-          value_rowids=array_ops_stack.stack([partitions]),
-          nrows=num_partitions,
-          validate=False)
+      checks = [
+          check_ops.assert_less(
+              partitions, num_partitions,
+              message='partitions must be less than num_partitions'),
+          check_ops.assert_non_negative(
+              partitions, message='partitions must be non-negative.')
+      ]
+      with ops.control_dependencies(checks):
+        return ragged_tensor.RaggedTensor.from_value_rowids(
+            values=array_ops_stack.stack([data]),
+            value_rowids=array_ops_stack.stack([partitions]),
+            nrows=num_partitions,
+            validate=False)
 
     elif partitions_rank == 1:
       # If partitions is a vector (the typical case): we can just use data and
