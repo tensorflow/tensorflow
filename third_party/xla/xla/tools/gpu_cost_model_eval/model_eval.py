@@ -44,9 +44,53 @@ _TARGET_CONFIG = flags.DEFINE_string(
     '',
     'Path to the GPU target config textproto.',
 )
+_PRINT_TOP_K_EFFICIENCY = flags.DEFINE_list(
+    'print_top_k_efficiency',
+    ['1', '5', '10'],
+    'Comma-separated list of positive k values for which to print top-k '
+    'efficiency vs. the best autotuned config. Pass an empty value to disable.',
+)
+_TOP_K_PRECISION = flags.DEFINE_integer(
+    'top_k_precision',
+    3,
+    'Precision (number of decimal places) for top-k efficiency stats.',
+    lower_bound=0,
+)
 
-# Fingerprint, backend, serialized config
-_ConfigKey: TypeAlias = tuple[str, backends_pb2.Backend, bytes]
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class _MeasuredConfig:
+  """Measured runtime and autotuner log position for one profiled config.
+
+  Attributes:
+    measured_ns: Positive measured runtime in nanoseconds.
+    profile_index: Position in the instruction's autotuner log, used to break
+      ties between equal estimates the same way `ConfigAssigner` does.
+  """
+
+  measured_ns: int
+  profile_index: int
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class _EstimatedMeasuredConfig:
+  """Estimated and measured runtime for one profiled config.
+
+  Attributes:
+    estimated_ns: Model-estimated runtime in nanoseconds.
+    profile_index: Position in the instruction's autotuner log.
+    measured_ns: Positive measured runtime in nanoseconds.
+  """
+
+  estimated_ns: int
+  profile_index: int
+  measured_ns: int
+
+
+# Keyed by backend, then deterministically serialized `BackendConfig` bytes.
+_MeasuredConfigsByBackend: TypeAlias = Mapping[
+    backends_pb2.Backend, Mapping[bytes, _MeasuredConfig]
+]
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -64,6 +108,10 @@ class EstimationStats:
     norm_mape_coeff: Multiplier used for normalized MAPE (< 1 means the model
       overestimates, > 1 means it underestimates), or None if no positive
       runtime estimate succeeded.
+    top_k_efficiencies: Mapping from k to average top-k efficiency across
+      instructions with at least one valid estimate, measured against the
+      fastest profiled config in the same backend (or across all backends for
+      overall), including unestimated configs.
   """
 
   num_success: int
@@ -73,6 +121,9 @@ class EstimationStats:
   mape_percent: float | None
   norm_mape_percent: float | None
   norm_mape_coeff: float | None
+  top_k_efficiencies: Mapping[int, float] = dataclasses.field(
+      default_factory=dict
+  )
 
   @property
   def num_configs(self) -> int:
@@ -115,14 +166,40 @@ def _calculate_normalized_mape(
   return norm_mape, coeff
 
 
+def _parse_top_k_values(raw_values: Sequence[str]) -> tuple[int, ...]:
+  """Parses and deduplicates positive integer k values from flag entries."""
+  try:
+    top_k_values = tuple(sorted({int(raw_value) for raw_value in raw_values}))
+  except ValueError as err:
+    raise app.UsageError(
+        f'Invalid --print_top_k_efficiency value: {err}'
+    ) from err
+  if top_k_values and top_k_values[0] < 1:
+    raise app.UsageError(
+        f'--print_top_k_efficiency values must be >= 1, got: {top_k_values[0]}'
+    )
+  return top_k_values
+
+
 @dataclasses.dataclass
 class _StatsAccumulator:
-  """Mutable accumulator for estimation counts and estimate/measured ratios."""
+  """Mutable accumulator for estimation counts, ratios, and top-k stats.
+
+  Attributes:
+    num_unsupported: Count of configs rejected as unsupported.
+    num_inf: Count of configs with a non-finite runtime estimate.
+    num_error: Count of configs that failed estimation.
+    ratios: Estimate-to-measured runtime ratios for successful configs.
+    top_k_efficiencies_by_k: Per-instruction top-k efficiencies keyed by k.
+  """
 
   num_unsupported: int = 0
   num_inf: int = 0
   num_error: int = 0
   ratios: list[float] = dataclasses.field(default_factory=list)
+  top_k_efficiencies_by_k: collections.defaultdict[int, list[float]] = (
+      dataclasses.field(default_factory=lambda: collections.defaultdict(list))
+  )
 
   def record(
       self,
@@ -147,14 +224,39 @@ class _StatsAccumulator:
             f' {config_estimate.error_status}'
         )
 
+  def record_top_k(
+      self,
+      estimated_configs: Sequence[_EstimatedMeasuredConfig],
+      fastest_measured_ns: int,
+      top_k_values: Sequence[int],
+  ) -> None:
+    """Records one instruction's top-k efficiency vs. `fastest_measured_ns`."""
+    # Match ConfigAssigner::GetEstimatedConfigs: sort by estimated runtime, then
+    # backend and GetSupportedConfigs order (preserved in profile_index).
+    ranked_configs = sorted(
+        estimated_configs,
+        key=lambda config: (config.estimated_ns, config.profile_index),
+    )
+    for k in top_k_values:
+      fastest_top_k_ns = min(
+          config.measured_ns for config in ranked_configs[:k]
+      )
+      self.top_k_efficiencies_by_k[k].append(
+          fastest_measured_ns / fastest_top_k_ns
+      )
+
   def to_stats(self) -> EstimationStats:
-    """Computes aggregated `EstimationStats` from recorded ratios and counts."""
+    """Computes aggregated `EstimationStats` from recorded stats."""
     mape_percent = (
         statistics.mean(abs(ratio - 1.0) * 100.0 for ratio in self.ratios)
         if self.ratios
         else None
     )
     norm_mape_percent, norm_mape_coeff = _calculate_normalized_mape(self.ratios)
+    top_k_efficiencies = {
+        k: statistics.mean(efficiencies)
+        for k, efficiencies in sorted(self.top_k_efficiencies_by_k.items())
+    }
     return EstimationStats(
         num_success=len(self.ratios),
         num_unsupported=self.num_unsupported,
@@ -163,6 +265,7 @@ class _StatsAccumulator:
         mape_percent=mape_percent,
         norm_mape_percent=norm_mape_percent,
         norm_mape_coeff=norm_mape_coeff,
+        top_k_efficiencies=top_k_efficiencies,
     )
 
 
@@ -170,6 +273,7 @@ def evaluate_dump_dir(
     dump_dir: str,
     target_config_path: str,
     estimator_bin: str | None = None,
+    top_k_values: Sequence[int] | None = None,
 ) -> EvalSummary:
   """Runs the estimation on the dump and returns the stats.
 
@@ -178,6 +282,8 @@ def evaluate_dump_dir(
     target_config_path: Path to the GPU target config textproto.
     estimator_bin: Optional path to the `get_backend_estimates` binary. If None,
       uses the binary next to this module.
+    top_k_values: Positive k values for which to compute top-k efficiency. If
+      None or empty, top-k efficiency is not computed.
 
   Returns:
     Aggregated evaluation summary comparing estimated and measured runtimes.
@@ -245,19 +351,22 @@ def evaluate_dump_dir(
       config_estimates_pb2.ConfigEstimates(
           instructions=estimates_by_fingerprint.values()
       ),
+      top_k_values=top_k_values,
   )
 
 
-def _index_measured_runtimes_ns(
+def _index_measured_profiles(
     profiles: autotuning_pb2.AllRawConfigProfiles,
-) -> Mapping[_ConfigKey, int]:
-  """Maps (fingerprint, backend, serialized config) to positive runtime ns."""
+) -> Mapping[str, _MeasuredConfigsByBackend]:
+  """Returns positive measured configs by fingerprint, backend, and key."""
   records_by_fingerprint = {
       record.hlo_fingerprint: record for record in profiles.instruction_profiles
   }
-  measured_ns_by_key: dict[_ConfigKey, int] = {}
+  measured_configs_by_fingerprint: dict[
+      str, dict[backends_pb2.Backend, dict[bytes, _MeasuredConfig]]
+  ] = {}
   for fingerprint, record in records_by_fingerprint.items():
-    for profile in record.config_profiles:
+    for profile_index, profile in enumerate(record.config_profiles):
       if not profile.HasField('run_time'):
         continue
       measured_ns = profile.run_time.ToNanoseconds()
@@ -266,74 +375,146 @@ def _index_measured_runtimes_ns(
       config_key = profile.config.backend_config.SerializeToString(
           deterministic=True
       )
-      measured_ns_by_key[(fingerprint, profile.config.backend, config_key)] = (
-          measured_ns
+      measured_configs_by_backend = measured_configs_by_fingerprint.setdefault(
+          fingerprint, {}
       )
-  return measured_ns_by_key
+      measured_configs_by_key = measured_configs_by_backend.setdefault(
+          profile.config.backend, {}
+      )
+      measured_configs_by_key[config_key] = _MeasuredConfig(
+          measured_ns=measured_ns,
+          profile_index=profile_index,
+      )
+  return measured_configs_by_fingerprint
+
+
+def _fastest_measured_ns(
+    measured_configs_by_key: Mapping[bytes, _MeasuredConfig],
+) -> int:
+  """Returns the smallest measured runtime among profiled configs."""
+  return min(
+      measured_config.measured_ns
+      for measured_config in measured_configs_by_key.values()
+  )
+
+
+def _accumulate_backend_estimates(
+    config_estimates: Sequence[config_estimates_pb2.ConfigEstimate],
+    measured_configs_by_key: Mapping[bytes, _MeasuredConfig],
+    backend_accumulator: _StatsAccumulator,
+    overall_accumulator: _StatsAccumulator,
+    collect_estimated_configs: bool,
+) -> tuple[bool, Sequence[_EstimatedMeasuredConfig]]:
+  """Records matched estimates for one backend of one instruction."""
+  any_evaluated = False
+  estimated_configs: list[_EstimatedMeasuredConfig] = []
+  for config_estimate in config_estimates:
+    config_key = config_estimate.config.SerializeToString(deterministic=True)
+    measured_config = measured_configs_by_key.get(config_key)
+    if measured_config is None:
+      continue
+    backend_accumulator.record(config_estimate, measured_config.measured_ns)
+    overall_accumulator.record(config_estimate, measured_config.measured_ns)
+    if collect_estimated_configs and config_estimate.HasField('run_time'):
+      estimated_configs.append(
+          _EstimatedMeasuredConfig(
+              estimated_ns=config_estimate.run_time.ToNanoseconds(),
+              profile_index=measured_config.profile_index,
+              measured_ns=measured_config.measured_ns,
+          )
+      )
+    any_evaluated = True
+  return any_evaluated, estimated_configs
 
 
 def _accumulate_instruction(
     instruction_estimates: config_estimates_pb2.InstructionEstimates,
-    measured_ns_by_key: Mapping[_ConfigKey, int],
-    accumulators: collections.defaultdict[str, _StatsAccumulator],
+    measured_configs_by_backend: _MeasuredConfigsByBackend,
+    accumulators_by_backend: collections.defaultdict[str, _StatsAccumulator],
+    overall_accumulator: _StatsAccumulator,
+    top_k_values: Sequence[int] | None,
 ) -> bool:
   """Accumulates estimates for one instruction; returns whether any matched."""
-  fingerprint = instruction_estimates.hlo_fingerprint
   any_evaluated = False
+  estimated_instruction_configs: list[_EstimatedMeasuredConfig] = []
   for backend_estimates in instruction_estimates.backends:
+    measured_configs_by_key = measured_configs_by_backend.get(
+        backend_estimates.backend
+    )
+    if not measured_configs_by_key:
+      continue
     backend_name = backends_pb2.Backend.Name(backend_estimates.backend)
-    for config_estimate in backend_estimates.configs:
-      config_key = config_estimate.config.SerializeToString(deterministic=True)
-      measured_ns = measured_ns_by_key.get(
-          (fingerprint, backend_estimates.backend, config_key)
+    backend_accumulator = accumulators_by_backend[backend_name]
+    backend_matched, estimated_backend_configs = _accumulate_backend_estimates(
+        backend_estimates.configs,
+        measured_configs_by_key,
+        backend_accumulator,
+        overall_accumulator,
+        collect_estimated_configs=bool(top_k_values),
+    )
+    any_evaluated = any_evaluated or backend_matched
+    if top_k_values and estimated_backend_configs:
+      fastest_backend_ns = _fastest_measured_ns(measured_configs_by_key)
+      backend_accumulator.record_top_k(
+          estimated_backend_configs, fastest_backend_ns, top_k_values
       )
-      if measured_ns is None:
-        continue
-      accumulators[backend_name].record(config_estimate, measured_ns)
-      any_evaluated = True
+      estimated_instruction_configs.extend(estimated_backend_configs)
+
+  if top_k_values and estimated_instruction_configs:
+    fastest_instruction_ns = min(
+        _fastest_measured_ns(measured_configs_by_key)
+        for measured_configs_by_key in measured_configs_by_backend.values()
+    )
+    overall_accumulator.record_top_k(
+        estimated_instruction_configs, fastest_instruction_ns, top_k_values
+    )
   return any_evaluated
 
 
 def evaluate_estimates(
     profiles: autotuning_pb2.AllRawConfigProfiles,
     estimates: config_estimates_pb2.ConfigEstimates,
+    top_k_values: Sequence[int] | None = None,
 ) -> EvalSummary:
-  """Computes overall and per-backend stats from logs and estimates."""
-  measured_ns_by_key = _index_measured_runtimes_ns(profiles)
-  accumulators: collections.defaultdict[str, _StatsAccumulator] = (
+  """Computes stats from logs and estimates (None/empty skips top-k)."""
+  if top_k_values and any(k < 1 for k in top_k_values):
+    raise ValueError('Expected top-k >=1')
+
+  measured_configs_by_fingerprint = _index_measured_profiles(profiles)
+  accumulators_by_backend: collections.defaultdict[str, _StatsAccumulator] = (
       collections.defaultdict(_StatsAccumulator)
   )
+  overall_accumulator = _StatsAccumulator()
   num_instructions = 0
   for instruction_estimates in estimates.instructions:
+    measured_configs_by_backend = measured_configs_by_fingerprint.get(
+        instruction_estimates.hlo_fingerprint
+    )
+    if not measured_configs_by_backend:
+      continue
     if _accumulate_instruction(
-        instruction_estimates, measured_ns_by_key, accumulators
+        instruction_estimates,
+        measured_configs_by_backend,
+        accumulators_by_backend,
+        overall_accumulator,
+        top_k_values,
     ):
       num_instructions += 1
-
-  overall_ratios: list[float] = []
-  for accumulator in accumulators.values():
-    overall_ratios.extend(accumulator.ratios)
-  overall_accumulator = _StatsAccumulator(
-      num_unsupported=sum(
-          accumulator.num_unsupported for accumulator in accumulators.values()
-      ),
-      num_inf=sum(accumulator.num_inf for accumulator in accumulators.values()),
-      num_error=sum(
-          accumulator.num_error for accumulator in accumulators.values()
-      ),
-      ratios=overall_ratios,
-  )
   return EvalSummary(
       num_instructions=num_instructions,
       overall_stats=overall_accumulator.to_stats(),
       stats_by_backend={
-          name: accumulator.to_stats()
-          for name, accumulator in sorted(accumulators.items())
+          backend_name: accumulator.to_stats()
+          for backend_name, accumulator in sorted(
+              accumulators_by_backend.items()
+          )
       },
   )
 
 
-def _format_stats_section(name: str, stats: EstimationStats) -> str:
+def _format_stats_section(
+    name: str, stats: EstimationStats, top_k_precision: int | None
+) -> str:
   """Formats a single backend or overall statistics section."""
   total = stats.num_configs
   lines = [f'{name}:', f'{total} configs:']
@@ -357,11 +538,18 @@ def _format_stats_section(name: str, stats: EstimationStats) -> str:
       f'  MAPE: {mape}',
       f'  Normalized MAPE: {norm_mape}',
   ])
+  if stats.top_k_efficiencies and top_k_precision is not None:
+    lines.append('  Top-k efficiency vs autotuner:')
+    for k, efficiency in sorted(stats.top_k_efficiencies.items()):
+      lines.append(f'    k={k}: {efficiency:.{top_k_precision}f}')
   return '\n'.join(lines)
 
 
-def format_eval_summary(summary: EvalSummary) -> str:
-  """Formats an `EvalSummary` into a human-readable report."""
+def format_eval_summary(
+    summary: EvalSummary,
+    top_k_precision: int | None = None,
+) -> str:
+  """Formats an `EvalSummary`; omits top-k if `top_k_precision` is None."""
   if summary.overall_stats.num_configs == 0:
     return 'No configs evaluated.\n'
   sections = [
@@ -372,10 +560,10 @@ def format_eval_summary(summary: EvalSummary) -> str:
           ' overestimates, > 1 means it underestimates.'
       ),
       *(
-          _format_stats_section(name, stats)
-          for name, stats in summary.stats_by_backend.items()
+          _format_stats_section(backend_name, stats, top_k_precision)
+          for backend_name, stats in summary.stats_by_backend.items()
       ),
-      _format_stats_section('Overall', summary.overall_stats),
+      _format_stats_section('Overall', summary.overall_stats, top_k_precision),
   ]
   return '\n\n'.join(sections) + '\n'
 
@@ -386,8 +574,14 @@ def main(argv: Sequence[str]) -> None:
   if not _DUMP_DIR.value or not _TARGET_CONFIG.value:
     raise app.UsageError('Both --dump_dir and --target_config are required.')
 
-  summary = evaluate_dump_dir(_DUMP_DIR.value, _TARGET_CONFIG.value)
-  print(format_eval_summary(summary), end='')
+  top_k_values = _parse_top_k_values(_PRINT_TOP_K_EFFICIENCY.value)
+  summary = evaluate_dump_dir(
+      _DUMP_DIR.value, _TARGET_CONFIG.value, top_k_values=top_k_values
+  )
+  print(
+      format_eval_summary(summary, top_k_precision=_TOP_K_PRECISION.value),
+      end='',
+  )
 
 
 if __name__ == '__main__':

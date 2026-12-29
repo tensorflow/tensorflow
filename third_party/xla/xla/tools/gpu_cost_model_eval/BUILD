@@ -194,7 +194,12 @@ py_test(
         ":config_estimates_proto_py_proto",
         ":model_eval_lib",
         "//xla/core/autotuner:autotuning_proto_py_proto",
+        "//xla/core/autotuner:backend_config_proto_py_proto",
+        "//xla/core/autotuner:backends_proto_py_proto",
+        "@absl_py//absl:app",
         "@absl_py//absl/testing:absltest",
+        "@absl_py//absl/testing:flagsaver",
+        "@absl_py//absl/testing:parameterized",
         "@com_google_protobuf//:protobuf_python",
     ],
 )
