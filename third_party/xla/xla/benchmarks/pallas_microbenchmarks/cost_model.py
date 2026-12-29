@@ -565,7 +565,7 @@ class CostModel:
     num_mxus = self._platform_info.num_mxus
     num_alus = self._platform_info.num_alus
     num_xlus = self._platform_info.num_xlus
-    throughput_cycles = functools.reduce(
+    throughput_cycles = functools.reduce(  # pyrefly: ignore[bad-specialization]
         np.maximum,
         (
             sum(s.matmul_cycles for s in stages) / num_mxus,
@@ -791,7 +791,7 @@ class CostModel:
     within_mem_usage = np.asarray(vmem_usage_arr <= vmem_limit_bytes)
     if not within_mem_usage.any():
       ind = int(np.argmin(vmem_usage_arr.ravel()))
-      return self._block_specs.reshape(-1, 3)[ind]
+      return self._block_specs.reshape(-1, 3)[ind]  # pyrefly: ignore[bad-return]
     ind = np.argmin(total_latency[within_mem_usage].ravel())
     min_latency = total_latency[within_mem_usage].ravel()[ind]
     min_block_spec = self._block_specs[within_mem_usage, :].reshape(-1, 3)[ind]
@@ -812,7 +812,7 @@ class CostModel:
       ]
       if (min_latency_full_k - min_latency) / min_latency < 0.05:
         return min_block_spec_full_k
-    return min_block_spec
+    return min_block_spec  # pyrefly: ignore[bad-return]
 
 
 class DenseCostModel(CostModel):
