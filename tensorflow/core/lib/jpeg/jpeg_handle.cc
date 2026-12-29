@@ -127,9 +127,12 @@ boolean MemFillInputBuffer(j_decompress_ptr cinfo) {
     // empty file -> treated as an error.
     ERREXIT(cinfo, JERR_INPUT_EMPTY);
     return FALSE;
-  } else if (src->pub.bytes_in_buffer) {
-    // if there's still some data left, it's probably corrupted
-    return src->try_recover_truncated_jpeg ? TRUE : FALSE;
+  } else if (!src->try_recover_truncated_jpeg && src->pub.bytes_in_buffer) {
+    // If there's still some data left, it's probably corrupted. In recovery
+    // mode, ignore bytes_in_buffer because libjpeg may not sync local copies
+    // before calling fill_input_buffer; fall through to insert a fake EOI (or
+    // fail if already inserted) instead of returning without new data.
+    return FALSE;
   } else if (src->pub.next_input_byte != kEOIBuffer &&
              src->try_recover_truncated_jpeg) {
     // In an attempt to recover truncated files, we insert a fake EOI
