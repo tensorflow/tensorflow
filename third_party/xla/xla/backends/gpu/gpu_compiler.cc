@@ -1286,6 +1286,7 @@ absl::Status RunCollectiveOptimizationPasses(
         /*should_add_loop_invariant_op_in_chain=*/false,
         /*postprocess_pipelined_ops=*/AppendPipelinedInstruction,
     };
+    config.pipeline_read_modify_write_dynamic_update_slices = true;
     collectives_pipeline.AddPass<CollectivePipeliner>(config);
   }
 
@@ -1351,6 +1352,7 @@ absl::Status RunCollectiveOptimizationPasses(
         /*should_add_loop_invariant_op_in_chain=*/false,
         /*postprocess_pipelined_ops=*/AppendPipelinedInstruction,
     };
+    config.pipeline_read_modify_write_dynamic_update_slices = true;
     collectives_pipeline.AddPass<CollectivePipeliner>(config);
   }
 

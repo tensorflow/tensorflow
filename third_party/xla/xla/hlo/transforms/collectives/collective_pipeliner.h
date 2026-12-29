@@ -131,6 +131,12 @@ class CollectivePipeliner : public HloModulePass {
     // Postprocessing hook which runs for every successfully transformed while
     // loop.
     WhileLoopPostprocessor postprocess_transformed_while_loop;
+    // Forward pipelining only: also pipeline a collective whose result is
+    // accumulated in place into a stacked loop-carried buffer,
+    // `dus(buf, add(ds(buf, i), f(collective(x))), i)`. The read of `buf` is
+    // deferred together with the update, to the next iteration or after the
+    // loop.
+    bool pipeline_read_modify_write_dynamic_update_slices = false;
   };
   static const char* const kInsertedByPreviousStep;
   static const char* const kSunkByPreviousStep;
