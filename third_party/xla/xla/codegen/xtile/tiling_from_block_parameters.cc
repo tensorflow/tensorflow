@@ -39,6 +39,7 @@ limitations under the License.
 #include "mlir/IR/MLIRContext.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/tiling/tiled_hlo.h"
 #include "xla/hlo/analysis/tiling/tiling_config.h"
 #include "xla/hlo/analysis/tiling/tiling_config.pb.h"
@@ -596,6 +597,9 @@ absl::StatusOr<TiledHloComputation> TileFusionFromBlockParameters(
     const BlockLevelParameters& block_level_parameters,
     bool enable_same_shape_multi_output_fusion,
     mlir::MLIRContext* absl_nonnull mlir_context) {
+  RegisterSymbolicExprStorage(mlir_context);
+  SymbolicExprContext* symbolic_expr_context =
+      GetSymbolicExprContext(mlir_context);
   std::unique_ptr<TilingSpace> tiling_space;
   llvm::SmallVector<int64_t> tile_sizes;
   if (block_level_parameters.tiling.has_value()) {
@@ -618,15 +622,16 @@ absl::StatusOr<TiledHloComputation> TileFusionFromBlockParameters(
     ABSL_ASSIGN_OR_RETURN(
         const HloInstruction* anchor,
         ResolveSizingAnchor(*fusion_body, *block_level_parameters.tiling));
-    ABSL_ASSIGN_OR_RETURN(tiling_space,
-                     TilingSpace::Create(fusion, mlir_context, anchor));
+    ABSL_ASSIGN_OR_RETURN(tiling_space, TilingSpace::Create(
+                                       fusion, symbolic_expr_context, anchor));
     ABSL_ASSIGN_OR_RETURN(
         tile_sizes,
         GetTilingSpaceConcreteSizesImpl(
             *tiling_space, *block_level_parameters.tiling, *fusion_body,
             /*allow_instruction_backend_config=*/false));
   } else {
-    ABSL_ASSIGN_OR_RETURN(tiling_space, TilingSpace::Create(fusion, mlir_context));
+    ABSL_ASSIGN_OR_RETURN(tiling_space,
+                     TilingSpace::Create(fusion, symbolic_expr_context));
     const HloComputation* fusion_body = fusion.SingleFusionComputation();
     if (fusion_body != nullptr &&
         IsExperimentalTilingOptionEnabled(

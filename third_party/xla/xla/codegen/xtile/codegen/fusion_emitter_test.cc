@@ -44,6 +44,7 @@ limitations under the License.
 #include "xla/codegen/xtile/codegen/emitter_helpers.h"
 #include "xla/codegen/xtile/ir/xtile_dialect.h"
 #include "xla/codegen/xtile/ir/xtile_ops.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/analysis/interval.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
@@ -90,10 +91,11 @@ TEST_P(EmitTileLoopTest, DispatchesAndRestoresInsertionPoint) {
   mlir::Block& entry = fn.front();
   mlir::ImplicitLocOpBuilder b(fn.getLoc(), &entry, entry.begin());
   constexpr int64_t kNumPids = 4;
+  SymbolicExprContext* sym_ctx = GetSymbolicExprContext(&ctx);
   SymbolicExpr count_expr =
-      tc.count_kind == CountKind::kZero  ? CreateSymbolicConstant(0, &ctx)
-      : tc.count_kind == CountKind::kOne ? CreateSymbolicConstant(1, &ctx)
-                                         : CreateDimExpr(0, &ctx) + 1;
+      tc.count_kind == CountKind::kZero  ? CreateSymbolicConstant(0, sym_ctx)
+      : tc.count_kind == CountKind::kOne ? CreateSymbolicConstant(1, sym_ctx)
+                                         : CreateDimExpr(0, sym_ctx) + 1;
   mlir::Value seen_tile;
   absl::Status status = EmitTileLoop(
       b, fn.getProgramId(), kNumPids, count_expr, tc.max_count,
@@ -227,15 +229,16 @@ class ApplyGroupSizeProgramIdRemappingTest
   };
 
   absl::StatusOr<PreparedFusion> PrepareRaggedDotFusion(
-      absl::string_view hlo_text, mlir::MLIRContext& ctx) {
+      absl::string_view hlo_text, SymbolicExprContext* symbolic_expr_context) {
     ABSL_ASSIGN_OR_RETURN(std::unique_ptr<VerifiedHloModule> module,
                      ParseAndReturnVerifiedModule(hlo_text));
     const auto* fusion = xla::Cast<HloFusionInstruction>(
         module->entry_computation()->root_instruction());
     std::unique_ptr<HloFusionAdaptor> fusion_adaptor =
         HloFusionAdaptor::ForInstruction(fusion);
-    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<TilingSpace> tiling_space,
-                     TilingSpace::Create(*fusion_adaptor, &ctx));
+    ABSL_ASSIGN_OR_RETURN(
+        std::unique_ptr<TilingSpace> tiling_space,
+        TilingSpace::Create(*fusion_adaptor, symbolic_expr_context));
     ABSL_RETURN_IF_ERROR(tiling_space->AssignTileSizes({32, 32, 1, 32}));
     ABSL_ASSIGN_OR_RETURN(
         TiledHloComputation tiled_computation,
@@ -253,6 +256,7 @@ TEST_F(ApplyGroupSizeProgramIdRemappingTest,
   mlir::MLIRContext ctx;
   ctx.loadDialect<mlir::arith::ArithDialect, xtile::XTileDialect>();
   RegisterSymbolicExprStorage(&ctx);
+  SymbolicExprContext* symbolic_expr_context = GetSymbolicExprContext(&ctx);
 
   auto mod = mlir::parseSourceString<mlir::ModuleOp>(
       "xtile.entry_func @f(%pid: index) { xtile.return }", &ctx);
@@ -283,8 +287,9 @@ ENTRY main {
       "num_stages":1,"group_size":4}}}
 }
 )hlo";
-  ASSERT_OK_AND_ASSIGN(PreparedFusion with_backend_config,
-                       PrepareRaggedDotFusion(kWithBackendConfigHlo, ctx));
+  ASSERT_OK_AND_ASSIGN(
+      PreparedFusion with_backend_config,
+      PrepareRaggedDotFusion(kWithBackendConfigHlo, symbolic_expr_context));
   mlir::Value unchanged = ApplyGroupSizeProgramIdRemapping(
       b, *with_backend_config.fusion, with_backend_config.tiled_computation,
       with_backend_config.schedule, fn.getProgramId(), /*group_size=*/1);
@@ -308,8 +313,9 @@ ENTRY main {
   ROOT fusion = f32[480,96] fusion(p0, p1, p2), kind=kCustom, calls=fusion_body
 }
 )hlo";
-  ASSERT_OK_AND_ASSIGN(PreparedFusion without_backend_config,
-                       PrepareRaggedDotFusion(kWithoutBackendConfigHlo, ctx));
+  ASSERT_OK_AND_ASSIGN(
+      PreparedFusion without_backend_config,
+      PrepareRaggedDotFusion(kWithoutBackendConfigHlo, symbolic_expr_context));
   mlir::Value remapped = ApplyGroupSizeProgramIdRemapping(
       b, *without_backend_config.fusion,
       without_backend_config.tiled_computation, without_backend_config.schedule,

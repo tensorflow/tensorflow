@@ -31,7 +31,6 @@ limitations under the License.
 #include "mlir/IR/Block.h"
 #include "mlir/IR/Builders.h"
 #include "mlir/IR/BuiltinTypes.h"
-#include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/PatternMatch.h"
 #include "mlir/IR/Region.h"
 #include "mlir/IR/TypeRange.h"
@@ -49,6 +48,7 @@ limitations under the License.
 #include "xla/codegen/xtile/ir/xtile_ops.h"
 #include "xla/hlo/analysis/indexing/indexing_map.h"
 #include "xla/hlo/analysis/indexing/symbolic_expr.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing/symbolic_map.h"
 #include "xla/hlo/analysis/interval.h"
 
@@ -152,7 +152,7 @@ bool CanTileCrossBoundary(ConcatenateOp concatenate,
       *base_offset == std::numeric_limits<int64_t>::min()) {
     return true;
   }
-  mlir::MLIRContext* ctx = concatenate.getContext();
+  SymbolicExprContext* ctx = expr.GetSymbolicExprContext();
   SymbolicExpr relative =
       (expr - CreateSymbolicConstant(*base_offset, ctx)).Canonicalize();
   if (!relative.IsMultipleOf(tile_span)) {

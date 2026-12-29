@@ -35,7 +35,6 @@ limitations under the License.
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/IRMapping.h"
-#include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/Matchers.h"
 #include "mlir/IR/OpDefinition.h"
 #include "mlir/IR/Operation.h"
@@ -58,6 +57,7 @@ limitations under the License.
 #include "xla/codegen/xtile/ir/transforms/passes.h"  // IWYU pragma: keep
 #include "xla/codegen/xtile/ir/xtile_dialect.h"  // IWYU pragma: keep
 #include "xla/codegen/xtile/ir/xtile_ops.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/analysis/symbolic_map.h"
@@ -647,7 +647,10 @@ class BatchLowerer {
   LogicalResult LowerApplyIndexing(ApplyIndexingOp op) {
     IndexingMap indexing_map = op.getIndexingMap();
     SymbolicMap sym_map = indexing_map.GetSymbolicMap();
-    mlir::MLIRContext* ctx = b_.getContext();
+    SymbolicExprContext* ctx = sym_map.GetSymbolicExprContext();
+    if (ctx == nullptr || ctx != GetSymbolicExprContext(b_.getContext())) {
+      return op.emitError("apply_indexing map has null or foreign context");
+    }
     const int64_t num_dims = sym_map.GetNumDims();
     const int64_t num_range_vars = indexing_map.GetRangeVarsCount();
     const int64_t num_operands = op.getNumOperands();

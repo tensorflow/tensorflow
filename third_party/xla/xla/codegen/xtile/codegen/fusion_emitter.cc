@@ -74,6 +74,7 @@ limitations under the License.
 #include "xla/codegen/xtile/ir/xtile_attrs.h"
 #include "xla/codegen/xtile/ir/xtile_ops.h"
 #include "xla/core/collectives/reduction_kind.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/analysis/indexing_map_serialization.h"  // IWYU pragma: keep
 #include "xla/hlo/analysis/interval.h"
@@ -3399,7 +3400,7 @@ absl::Status EmitIndexedScatterRoot(EmitterContext& emitter_ctx,
                                        Iota(b, padded_batch_size), valid_vec);
   }
 
-  MLIRContext* mlir_ctx = tile.mlir_context();
+  SymbolicExprContext* symbolic_expr_context = tile.symbolic_expr_context();
   SmallVector<Value> offsets;
   offsets.reserve(dest_rank);
   for (int64_t d = 0; d < dest_rank; ++d) {
@@ -3411,10 +3412,12 @@ absl::Status EmitIndexedScatterRoot(EmitterContext& emitter_ctx,
       offsets.push_back(eval_offsets[0]);
       continue;
     }
-    SymbolicExpr rt_sym_expr = CreateSymbolExpr(rt_sym_id, mlir_ctx);
+    SymbolicExpr rt_sym_expr =
+        CreateSymbolExpr(rt_sym_id, symbolic_expr_context);
     SymbolicExpr base_expr =
         dim_tile.offset
-            .Replace({{rt_sym_expr, CreateSymbolicConstant(0, mlir_ctx)}})
+            .Replace({{rt_sym_expr,
+                       CreateSymbolicConstant(0, symbolic_expr_context)}})
             .Canonicalize();
     const int64_t dim = operand_shape.dimensions(d);
     const int64_t slice_size = updates_shape.dimensions(1 + d);
@@ -3670,8 +3673,9 @@ absl::StatusOr<RootInsertTarget> EmitInPlaceDusInsertTarget(
     TF_RET_CHECK(rt_var_info.has_value())
         << "Missing RTVarInfo for in-place DUS " << dus.ToString() << " dim "
         << d;
-    rt_exprs.push_back(CreateSymbolExpr(
-        (*rt_var_info)->id + tiling_space.num_dimensions(), b.getContext()));
+    rt_exprs.push_back(
+        CreateSymbolExpr((*rt_var_info)->id + tiling_space.num_dimensions(),
+                         tiling_space.symbolic_expr_context()));
     sliced_dims.push_back(d);
   }
 
@@ -3732,8 +3736,9 @@ absl::StatusOr<RootInsertTarget> EmitRootInsertTarget(
                dest_memref.getElementType().isInteger(64) &&
                dest_memref.getDimSize(0) == peer_buf->world_size);
   ABSL_ASSIGN_OR_RETURN(SmallVector<Value> peer_ids,
-                   emitter_ctx.EvaluateTilingParameters({CreateDimExpr(
-                       peer_buf->replica_dim_id.value(), b.getContext())}));
+                   emitter_ctx.EvaluateTilingParameters(
+                       {CreateDimExpr(peer_buf->replica_dim_id.value(),
+                                      tiling_space.symbolic_expr_context())}));
   ABSL_ASSIGN_OR_RETURN(mlir::MemRefType spatial_memref_type,
                    GetMemRefType(GetFirstShape(&root_hlo, output_index),
                                  tile_info.storage_type()));
@@ -3842,18 +3847,22 @@ absl::Status EmitTileImpl(
 // Emits the tiles of one program id: computes the tile offsets from
 // `schedule`, emits the fused computation and inserts the root tiles into
 // `buffers`.
-absl::Status EmitTilesForProgramId(
-    ImplicitLocOpBuilder& b, const HloFusionInstruction& fusion,
-    const TiledHloComputation& tiled_computation, const Schedule& schedule,
-    xtile::EntryFuncOp fn, const KernelBuffers& buffers, Value program_id,
-    MLIRContext* mlir_context, bool is_cpu) {
+absl::Status EmitTilesForProgramId(ImplicitLocOpBuilder& b,
+                                   const HloFusionInstruction& fusion,
+                                   const TiledHloComputation& tiled_computation,
+                                   const Schedule& schedule,
+                                   xtile::EntryFuncOp fn,
+                                   const KernelBuffers& buffers,
+                                   Value program_id, bool is_cpu) {
+  SymbolicExprContext* symbolic_expr_context =
+      GetSymbolicExprContext(b.getContext());
   const int64_t num_tiles_per_pid = schedule.GetNumTilesPerPid();
   SymbolicExpr count_expr =
       num_tiles_per_pid > 1
-          ? (CreateSymbolicConstant(schedule.num_tiles, mlir_context) -
-             CreateDimExpr(0, mlir_context) * num_tiles_per_pid)
+          ? (CreateSymbolicConstant(schedule.num_tiles, symbolic_expr_context) -
+             CreateDimExpr(0, symbolic_expr_context) * num_tiles_per_pid)
                 .min(num_tiles_per_pid)
-          : CreateSymbolicConstant(1, mlir_context);
+          : CreateSymbolicConstant(1, symbolic_expr_context);
   return EmitTileLoop(
       b, program_id, schedule.num_pids, count_expr,
       static_cast<int32_t>(num_tiles_per_pid),
@@ -3906,8 +3915,7 @@ absl::Status EmitGeneric(ImplicitLocOpBuilder& b,
                          const HloFusionInstruction& fusion,
                          const TiledHloComputation& tiled_computation,
                          const Schedule& schedule, xtile::EntryFuncOp fn,
-                         MLIRContext* mlir_context, bool is_cpu,
-                         int64_t group_size) {
+                         bool is_cpu, int64_t group_size) {
   if (VLOG_IS_ON(6)) {
     VLOG(6) << "Emitting XTile IR for fusion\n"
             << ExtractInstructionIntoNewModule(fusion)->ToString();
@@ -3928,8 +3936,7 @@ absl::Status EmitGeneric(ImplicitLocOpBuilder& b,
   const HloComputation* computation = fusion.fused_instructions_computation();
   KernelBuffers buffers(fn, computation->num_parameters());
   ABSL_RETURN_IF_ERROR(EmitTilesForProgramId(b, fusion, tiled_computation, schedule,
-                                        fn, buffers, program_id, mlir_context,
-                                        is_cpu));
+                                        fn, buffers, program_id, is_cpu));
   b.setInsertionPointToEnd(&fn.front());
   b.create<xtile::EntryFuncReturnOp>();
   return absl::OkStatus();
@@ -4278,11 +4285,15 @@ absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> EmitXTileModuleWithBody(
 Value EvaluateBlockExpr(ImplicitLocOpBuilder& b, Value pid, int64_t num_pids,
                         SymbolicExpr expr) {
   CHECK_GT(num_pids, 0) << "EvaluateBlockExpr needs at least one block";
+  CHECK(expr) << "EvaluateBlockExpr requires a non-null SymbolicExpr";
   if (expr.IsConstantValue(0)) {
     return MakeIndex(b, 0);
   }
+  SymbolicExprContext* symbolic_expr_context =
+      GetSymbolicExprContext(b.getContext());
+  CHECK_EQ(expr.GetSymbolicExprContext(), symbolic_expr_context);
   SymbolicMap symbolic_map = SymbolicMap::Get(
-      b.getContext(), /*num_dimensions=*/1, /*num_symbols=*/0, {expr});
+      symbolic_expr_context, /*num_dimensions=*/1, /*num_symbols=*/0, {expr});
   return xla::ApplyIndexingOp::create(
              b, ValueRange{pid}, symbolic_map,
              {IndexingMap::Variable{{0, num_pids - 1}, "pid"}},
@@ -4339,7 +4350,7 @@ absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> EmitXTileModule(
         ABSL_ASSIGN_OR_RETURN(auto schedule,
                          GetSchedule(tiled_computation, num_tiles_per_pid));
         ABSL_RETURN_IF_ERROR(EmitGeneric(b, fusion, tiled_computation, schedule, fn,
-                                    &mlir_context, is_cpu, group_size));
+                                    is_cpu, group_size));
         if (num_pids != nullptr) {
           *num_pids = schedule.num_pids;
         }

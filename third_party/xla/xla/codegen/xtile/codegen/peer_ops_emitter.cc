@@ -35,13 +35,13 @@ limitations under the License.
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinTypeInterfaces.h"
 #include "mlir/IR/BuiltinTypes.h"
-#include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/OpDefinition.h"
 #include "mlir/IR/Value.h"
 #include "mlir/Support/LLVM.h"
 #include "xla/codegen/emitters/ir/xla_ops.h"
 #include "xla/codegen/xtile/codegen/emitter_helpers.h"
 #include "xla/codegen/xtile/ir/xtile_ops.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/analysis/interval.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
@@ -56,7 +56,6 @@ namespace xla::xtile {
 namespace {
 
 using ::llvm::SmallVector;
-using ::mlir::MLIRContext;
 using ::mlir::Value;
 
 bool IsDim0Major(const Shape& shape) {
@@ -83,7 +82,7 @@ absl::StatusOr<Value> ComputePeerScratchOffset(
   }
   const int64_t world_size = shape.dimensions(0);
   const int64_t slice_elems = ShapeUtil::ElementsIn(shape) / world_size;
-  MLIRContext* ctx = b.getContext();
+  SymbolicExprContext* ctx = GetSymbolicExprContext(b.getContext());
   std::vector<IndexingMap::Variable> dvars;
   SmallVector<Value> args;
   SymbolicExpr expr = CreateSymbolicConstant(0, ctx);

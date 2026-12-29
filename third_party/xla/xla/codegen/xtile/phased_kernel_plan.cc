@@ -43,6 +43,7 @@ limitations under the License.
 #include "xla/codegen/xtile/peer_ops.h"
 #include "xla/codegen/xtile/tiling_from_block_parameters.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing_analysis.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/analysis/interval.h"
@@ -209,13 +210,14 @@ void AddIncomingEdges(
 absl::StatusOr<bool> ReducesAllToAllPeerDim(
     const HloFusionAdaptor& adaptor, const HloReduceInstruction& reduce,
     int64_t input_dim, absl::Span<const HloInstruction* const> bounds,
-    mlir::MLIRContext* mlir_context) {
+    SymbolicExprContext* symbolic_expr_context) {
   if (bounds.empty()) {
     return false;
   }
   for (const HloInstruction* input : reduce.inputs()) {
     GroupedByOpIndexing grouped = ComputeGroupedOutputToInputIndexing(
-        adaptor, HloInstructionAdaptor(*input, &adaptor), mlir_context);
+        adaptor, HloInstructionAdaptor(*input, &adaptor),
+        symbolic_expr_context);
     bool reduces_peer = false;
     for (const HloInstruction* exchange : bounds) {
       auto it = grouped.find(exchange);
@@ -254,11 +256,12 @@ absl::StatusOr<bool> ReducesAllToAllPeerDim(
 //  - Returns UnimplementedError if the subgraph has a window dimension.
 absl::StatusOr<TiledHloComputation> TilePeerSubgraph(
     const HloInstruction* root, absl::Span<const HloInstruction* const> bounds,
-    absl::Span<const int64_t> tile, mlir::MLIRContext* mlir_context) {
+    absl::Span<const int64_t> tile,
+    SymbolicExprContext* symbolic_expr_context) {
   std::unique_ptr<HloFusionAdaptor> adaptor =
       HloFusionAdaptor::ForSubgraph({root}, bounds);
   ABSL_ASSIGN_OR_RETURN(std::unique_ptr<TilingSpace> space,
-                   TilingSpace::Create(*adaptor, mlir_context));
+                   TilingSpace::Create(*adaptor, symbolic_expr_context));
   BlockLevelParameters params;
   params.output_tile_sizes.emplace_back(tile.begin(), tile.end());
   ABSL_ASSIGN_OR_RETURN(
@@ -284,7 +287,7 @@ absl::StatusOr<TiledHloComputation> TilePeerSubgraph(
       ABSL_ASSIGN_OR_RETURN(const bool reduces_peer,
                        ReducesAllToAllPeerDim(*adaptor, *reduce,
                                               reduce->dimensions()[red_idx],
-                                              bounds, mlir_context));
+                                              bounds, symbolic_expr_context));
       if (reduces_peer) {
         sizes[idx] = 1;
       }
@@ -358,7 +361,8 @@ std::optional<int64_t> MatchLoadPeerDim(const TiledHloInstruction& tiled_load,
   }
   const int64_t inner_g =
       (root_shape.dimensions(g) / world_size) / root_tile[g];
-  const SymbolicExpr dim_g = CreateDimExpr(g, tiled_load.tile().mlir_context());
+  const SymbolicExpr dim_g =
+      CreateDimExpr(g, tiled_load.tile().symbolic_expr_context());
   return offset0 == dim_g.floorDiv(inner_g) ? std::make_optional(g)
                                             : std::nullopt;
 }
@@ -603,6 +607,10 @@ absl::StatusOr<PeerOpTiling> TilePeerOpGraph(
     node_tile_sizes[graph.output_node_ids[i]] = output_tile_sizes[i];
   }
 
+  RegisterSymbolicExprStorage(mlir_context);
+  SymbolicExprContext* symbolic_expr_context =
+      GetSymbolicExprContext(mlir_context);
+
   // 1. Walk the nodes from last to first, so readers come before senders.
   // For each node:
   //  - Tile it from its output back to the parameters and @all_to_all
@@ -633,9 +641,10 @@ absl::StatusOr<PeerOpTiling> TilePeerOpGraph(
     }
     const HloInstruction* tiled_root =
         node.sends() ? node.root->operand(0) : node.root;
-    ABSL_ASSIGN_OR_RETURN(node_tiled[id],
-                     TilePeerSubgraph(tiled_root, node.tile_boundaries,
-                                      node_tile_sizes[id], mlir_context));
+    ABSL_ASSIGN_OR_RETURN(
+        node_tiled[id],
+        TilePeerSubgraph(tiled_root, node.tile_boundaries, node_tile_sizes[id],
+                         symbolic_expr_context));
     if (graph.incoming_edges[id].empty()) {
       continue;
     }
@@ -839,16 +848,17 @@ void CheckReaderTilingInvariants(const TiledPeerOpNode& consumer_node,
 // Adds dim `c0` in [0, 7] and symbol `peer` in [0, 1], and sets
 // `substitutions[0] = peer * 8 + c0` so load offsets see the full tile row.
 void AddReaderParallelDims(const TiledPeerOpNode& consumer_node,
-                           int32_t world_size, mlir::MLIRContext* mlir_context,
+                           int32_t world_size,
+                           SymbolicExprContext* symbolic_expr_context,
                            ReaderVariables& vars) {
   const int64_t consumer_rank = consumer_node.dim_tile_counts.size();
   for (int64_t d = 0; d < consumer_rank; ++d) {
     const int64_t tile_count = consumer_node.dim_tile_counts[d];
     vars.dims.emplace_back(Interval{0, tile_count - 1}, absl::StrCat("c", d));
-    vars.coords.push_back(CreateDimExpr(d, mlir_context));
+    vars.coords.push_back(CreateDimExpr(d, symbolic_expr_context));
     if (consumer_node.peer_dim == d) {
       vars.symbols.emplace_back(Interval{0, world_size - 1}, "peer");
-      SymbolicExpr peer_symbol = CreateSymbolExpr(0, mlir_context);
+      SymbolicExpr peer_symbol = CreateSymbolExpr(0, symbolic_expr_context);
       vars.substitutions[d] = peer_symbol * tile_count + vars.coords[d];
     }
   }
@@ -862,7 +872,7 @@ void AddReaderParallelDims(const TiledPeerOpNode& consumer_node,
 bool AddReaderSequentialDims(
     const TilingSpace& tiling_space,
     absl::Span<const TilingSpace::DimensionInfo> space_dims,
-    int64_t consumer_rank, mlir::MLIRContext* mlir_context,
+    int64_t consumer_rank, SymbolicExprContext* symbolic_expr_context,
     ReaderVariables& vars) {
   for (int64_t d = consumer_rank; d < static_cast<int64_t>(space_dims.size());
        ++d) {
@@ -875,7 +885,7 @@ bool AddReaderSequentialDims(
     const int64_t symbol_id = vars.symbols.size();
     vars.symbols.emplace_back(Interval{0, num_tiles - 1},
                               absl::StrCat("k", symbol_id));
-    vars.substitutions[d] = CreateSymbolExpr(symbol_id, mlir_context);
+    vars.substitutions[d] = CreateSymbolExpr(symbol_id, symbolic_expr_context);
   }
   return true;
 }
@@ -903,14 +913,15 @@ std::optional<ReaderVariables> BuildReaderVariables(
   const llvm::SmallVector<TilingSpace::DimensionInfo, 4> space_dims =
       tiling_space.dimensions();
   const int64_t consumer_rank = consumer_node.dim_tile_counts.size();
-  mlir::MLIRContext* mlir_context = tiling_space.mlir_context();
+  SymbolicExprContext* symbolic_expr_context =
+      tiling_space.symbolic_expr_context();
   ReaderVariables vars;
   vars.dims.reserve(consumer_rank);
   vars.coords.reserve(consumer_rank);
   vars.substitutions.resize(space_dims.size());
-  AddReaderParallelDims(consumer_node, world_size, mlir_context, vars);
+  AddReaderParallelDims(consumer_node, world_size, symbolic_expr_context, vars);
   if (!AddReaderSequentialDims(tiling_space, space_dims, consumer_rank,
-                               mlir_context, vars)) {
+                               symbolic_expr_context, vars)) {
     return std::nullopt;
   }
   return vars;
@@ -918,12 +929,13 @@ std::optional<ReaderVariables> BuildReaderVariables(
 
 // Simplifies `expr` using the known value ranges in `vars`.
 // Example: with `c0` in [0, 7], `(c0 * 16) floordiv 128` simplifies to 0.
-SymbolicExpr SimplifyWithReaderRanges(SymbolicExpr expr,
-                                      const ReaderVariables& vars,
-                                      mlir::MLIRContext* mlir_context) {
-  IndexingMap indexing_map(SymbolicMap::Get(mlir_context, vars.dims.size(),
-                                            vars.symbols.size(), {expr}),
-                           vars.dims, vars.symbols, {});
+SymbolicExpr SimplifyWithReaderRanges(
+    SymbolicExpr expr, const ReaderVariables& vars,
+    SymbolicExprContext* symbolic_expr_context) {
+  IndexingMap indexing_map(
+      SymbolicMap::Get(symbolic_expr_context, vars.dims.size(),
+                       vars.symbols.size(), {expr}),
+      vars.dims, vars.symbols, {});
   indexing_map.Simplify();
   return indexing_map.GetSymbolicMap().GetResult(0);
 }
@@ -939,13 +951,13 @@ SymbolicExpr SimplifyWithReaderRanges(SymbolicExpr expr,
 std::optional<llvm::SmallVector<SymbolicExpr>> SenderTileCoords(
     const TiledHloInstruction& load,
     absl::Span<const int64_t> sender_tile_sizes, const ReaderVariables& vars,
-    mlir::MLIRContext* mlir_context) {
+    SymbolicExprContext* symbolic_expr_context) {
   const int64_t sender_rank = sender_tile_sizes.size();
   if (load.tile().num_dim_tiles() != sender_rank) {
     return std::nullopt;
   }
-  const SymbolicExpr zero = CreateSymbolicConstant(0, mlir_context);
-  const SymbolicExpr one = CreateSymbolicConstant(1, mlir_context);
+  const SymbolicExpr zero = CreateSymbolicConstant(0, symbolic_expr_context);
+  const SymbolicExpr one = CreateSymbolicConstant(1, symbolic_expr_context);
   llvm::SmallVector<SymbolicExpr> sender_coords(sender_rank, zero);
   for (int64_t dim = 1; dim < sender_rank; ++dim) {
     const DimTile& dim_tile = load.tile().dim_tiles()[dim];
@@ -955,13 +967,13 @@ std::optional<llvm::SmallVector<SymbolicExpr>> SenderTileCoords(
         dim_tile.stride.ReplaceVariables(vars.substitutions);
     const int64_t tile_size = sender_tile_sizes[dim];
     if (tile_size > 1 &&
-        (SimplifyWithReaderRanges(stride, vars, mlir_context) != one ||
-         SimplifyWithReaderRanges(offset % tile_size, vars, mlir_context) !=
-             zero)) {
+        (SimplifyWithReaderRanges(stride, vars, symbolic_expr_context) != one ||
+         SimplifyWithReaderRanges(offset % tile_size, vars,
+                                  symbolic_expr_context) != zero)) {
       return std::nullopt;
     }
     sender_coords[dim] = SimplifyWithReaderRanges(offset.floorDiv(tile_size),
-                                                  vars, mlir_context);
+                                                  vars, symbolic_expr_context);
   }
   return sender_coords;
 }
@@ -986,23 +998,23 @@ TileOrder CompareTileOrder(const PeerOpGraph& graph, const PeerOpTiling& tiling,
   }
   // 2. Linearize the reader's tile coordinates row by row, last dim fastest.
   //    Example: an 8x4 tile grid gives tile number `c0 * 4 + c1`.
-  mlir::MLIRContext* mlir_context =
-      consumer_node.tiled.tiling_space().mlir_context();
-  const SymbolicExpr zero = CreateSymbolicConstant(0, mlir_context);
-  const SymbolicExpr reader_tile =
-      LinearizeShape(consumer_node.dim_tile_counts, vars->coords, mlir_context);
+  SymbolicExprContext* symbolic_expr_context =
+      consumer_node.tiled.tiling_space().symbolic_expr_context();
+  const SymbolicExpr zero = CreateSymbolicConstant(0, symbolic_expr_context);
+  const SymbolicExpr reader_tile = LinearizeShape(
+      consumer_node.dim_tile_counts, vars->coords, symbolic_expr_context);
   // 3. Check that every load reads the sender tile with the same tile number.
   for (const TiledHloInstruction* tiled_load : tiled_loads) {
     std::optional<llvm::SmallVector<SymbolicExpr>> sender_coords =
         SenderTileCoords(*tiled_load, producer_node.tile_sizes, *vars,
-                         mlir_context);
+                         symbolic_expr_context);
     if (!sender_coords.has_value()) {
       return TileOrder::kDifferent;
     }
     const SymbolicExpr sender_tile = LinearizeShape(
-        producer_node.dim_tile_counts, *sender_coords, mlir_context);
+        producer_node.dim_tile_counts, *sender_coords, symbolic_expr_context);
     if (SimplifyWithReaderRanges(sender_tile - reader_tile, *vars,
-                                 mlir_context) != zero) {
+                                 symbolic_expr_context) != zero) {
       return TileOrder::kDifferent;
     }
   }
@@ -1383,8 +1395,8 @@ absl::Status PopulatePhasePlans(const PeerOpTiling& tiling,
         .num_groups = phase.schedule.num_groups,
         .start_block = phase.schedule.start_block,
         .group_dim = phase.schedule.group_dim};
-    mlir::MLIRContext* ctx =
-        tiling.nodes[phase.node_ids.front()].tiled.GetMLIRContext();
+    SymbolicExprContext* ctx =
+        tiling.nodes[phase.node_ids.front()].tiled.GetSymbolicExprContext();
     ABSL_ASSIGN_OR_RETURN(
         phase.block_tiles,
         GetBlockTiles(range_opts, phase.schedule.tiles_per_group, ctx));

@@ -62,6 +62,7 @@ limitations under the License.
 #include "xla/codegen/xtile/ir/xtile_attrs.h"
 #include "xla/codegen/xtile/ir/xtile_ops.h"
 #include "xla/comparison_util.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/analysis/interval.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
@@ -93,7 +94,6 @@ namespace xla::xtile {
 
 using ::llvm::SmallVector;
 using ::mlir::ArrayRef;
-using ::mlir::MLIRContext;
 using ::mlir::ShapedType;
 using ::mlir::Type;
 using ::mlir::Value;
@@ -458,7 +458,11 @@ absl::StatusOr<SmallVector<Value>> EmitterContext::EvaluateTilingParameters(
   // Note that sequential dimensions are moved from dimensions to symbols.
   // Then plug in pid, sequential and runtime values.
 
-  MLIRContext* mlir_context = tiled_computation_.GetMLIRContext();
+  SymbolicExprContext* symbolic_expr_context =
+      tiled_computation_.GetSymbolicExprContext();
+  TF_RET_CHECK(symbolic_expr_context != nullptr);
+  TF_RET_CHECK(symbolic_expr_context ==
+               GetSymbolicExprContext(b_.getContext()));
   const TilingSpace& tiling_space = tiled_computation_.tiling_space();
   int64_t num_dimensions = tiling_space.num_dimensions();
   int64_t num_parallel_dimensions = tiling_space.num_parallel_dimensions();
@@ -481,8 +485,8 @@ absl::StatusOr<SmallVector<Value>> EmitterContext::EvaluateTilingParameters(
       IndexingMap::Variable(0, num_tiles_per_pid - 1, "tid")};
   SmallVector<std::pair<SymbolicExpr, Interval>> constraints;
   if (num_tiles_per_pid > 1) {
-    SymbolicExpr pid_expr = CreateDimExpr(0, mlir_context);
-    SymbolicExpr tid_expr = CreateDimExpr(1, mlir_context);
+    SymbolicExpr pid_expr = CreateDimExpr(0, symbolic_expr_context);
+    SymbolicExpr tid_expr = CreateDimExpr(1, symbolic_expr_context);
     SymbolicExpr global_tile_id_expr = pid_expr * num_tiles_per_pid + tid_expr;
     constraints.push_back(std::make_pair(global_tile_id_expr,
                                          Interval{0, schedule_.num_tiles - 1}));
@@ -496,7 +500,8 @@ absl::StatusOr<SmallVector<Value>> EmitterContext::EvaluateTilingParameters(
 
   // While the default replacement is not strictly necessary, it helps to avoid
   // errors when trying to print uninitialized SymbolicExprs.
-  SymbolicExpr default_replacement = CreateSymbolicConstant(-1, mlir_context);
+  SymbolicExpr default_replacement =
+      CreateSymbolicConstant(-1, symbolic_expr_context);
 
   // Create replacements for all tiling space dims, but replace only ones that
   // are used in the expressions.
@@ -510,7 +515,8 @@ absl::StatusOr<SmallVector<Value>> EmitterContext::EvaluateTilingParameters(
         break;
       case TilingSpace::DimensionSemantics::kSequential:
       case TilingSpace::DimensionSemantics::kWindowIndex: {
-        dim_replacements[dim] = CreateSymbolExpr(symbol_count++, mlir_context);
+        dim_replacements[dim] =
+            CreateSymbolExpr(symbol_count++, symbolic_expr_context);
         auto [value, range] = GetSequentialDimValue(TiledDimId(dim));
         symbol_values.push_back(value);
         symbol_variables.push_back(IndexingMap::Variable{
@@ -545,7 +551,7 @@ absl::StatusOr<SmallVector<Value>> EmitterContext::EvaluateTilingParameters(
         symbol_values.push_back(EmitClampedRTVar(b_, tensor_value, bounds));
       }
       symbol_replacements[symbol_id] =
-          CreateSymbolExpr(symbol_count++, mlir_context);
+          CreateSymbolExpr(symbol_count++, symbolic_expr_context);
       symbol_variables.push_back(
           IndexingMap::Variable{bounds, absl::StrCat("rt_", symbol_id)});
     }
@@ -559,7 +565,7 @@ absl::StatusOr<SmallVector<Value>> EmitterContext::EvaluateTilingParameters(
         ReplaceDimsAndSymbols(expr, dim_replacements, symbol_replacements));
   }
   IndexingMap offset_indexing_map(
-      SymbolicMap::Get(mlir_context, dim_values.size(), symbol_count,
+      SymbolicMap::Get(symbolic_expr_context, dim_values.size(), symbol_count,
                        updated_exprs),
       std::move(dim_variables), std::move(symbol_variables), /*rt_vars=*/{},
       constraints);

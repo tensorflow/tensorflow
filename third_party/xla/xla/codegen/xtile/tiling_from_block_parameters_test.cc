@@ -35,7 +35,7 @@ limitations under the License.
 #include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
-#include "xla/hlo/analysis/symbolic_expr.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/tiling/tiled_hlo.h"
 #include "xla/hlo/analysis/tiling/tiling_config.pb.h"
 #include "xla/hlo/analysis/tiling/tiling_space.h"
@@ -82,8 +82,10 @@ class GetTileTilingSpaceConcreteSizesTest
         BlockLevelParameters::FromBlockLevelFusionConfig(
             backend_config.fusion_backend_config().block_level_fusion_config());
     auto fusion_adaptor = HloFusionAdaptor::ForInstruction(fusion);
-    ABSL_ASSIGN_OR_RETURN(auto tiling_space, ::xla::TilingSpace::Create(
-                                            *fusion_adaptor, &mlir_context_));
+    ABSL_ASSIGN_OR_RETURN(
+        auto tiling_space,
+        ::xla::TilingSpace::Create(*fusion_adaptor,
+                                   GetSymbolicExprContext(&mlir_context_)));
     return GetTilingSpaceConcreteSizes(
         *tiling_space, block_level_parameters,
         GetDebugOptionsForTest()
@@ -97,7 +99,8 @@ class GetTileTilingSpaceConcreteSizesTest
         HloFusionAdaptor::ForInstruction(fusion);
     ABSL_ASSIGN_OR_RETURN(
         std::unique_ptr<::xla::TilingSpace> tiling_space,
-        ::xla::TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+        ::xla::TilingSpace::Create(*fusion_adaptor,
+                                   GetSymbolicExprContext(&mlir_context_)));
     return GetTilingSpaceConcreteSizes(
         *tiling_space, tiling_config,
         *fusion->fused_instructions_computation());
@@ -143,7 +146,8 @@ class GetTileTilingSpaceConcreteSizesTest
         HloFusionAdaptor::ForComputation(&computation);
     ABSL_ASSIGN_OR_RETURN(
         std::unique_ptr<::xla::TilingSpace> tiling_space,
-        ::xla::TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+        ::xla::TilingSpace::Create(*fusion_adaptor,
+                                   GetSymbolicExprContext(&mlir_context_)));
     return ToTilingConfig(
         *tiling_space, computation, block_level_parameters,
         GetDebugOptionsForTest()
@@ -1343,8 +1347,10 @@ ENTRY entry {
   const HloInstruction* fusion_3d = root->operand(1);
   std::unique_ptr<HloFusionAdaptor> adaptor_3d =
       HloFusionAdaptor::ForInstruction(fusion_3d);
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<::xla::TilingSpace> tiling_space_3d,
-                       ::xla::TilingSpace::Create(*adaptor_3d, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<::xla::TilingSpace> tiling_space_3d,
+      ::xla::TilingSpace::Create(*adaptor_3d,
+                                 GetSymbolicExprContext(&mlir_context_)));
   TilingConfig config_2d = ParseTextProtoOrDie(R"pb(
     anchors {
       instruction: "root"
