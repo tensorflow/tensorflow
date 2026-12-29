@@ -58,7 +58,11 @@ ParamsTensor MakeParams(TensorType type, std::vector<int32_t> shape,
                         const std::vector<T>& values) {
   ParamsTensor params{type, std::move(shape), {}};
   params.data.resize(values.size() * sizeof(T));
-  std::memcpy(params.data.data(), values.data(), params.data.size());
+  // Empty vectors may return null from data(), which memcpy must not receive
+  // even when the size is zero.
+  if (!params.data.empty()) {
+    std::memcpy(params.data.data(), values.data(), params.data.size());
+  }
   return params;
 }
 
