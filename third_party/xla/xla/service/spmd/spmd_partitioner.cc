@@ -9979,7 +9979,7 @@ absl::StatusOr<bool> SpmdPartitioner::RunImpl(
           return absl::OkStatus();
         }
         // PreprocessCallSites made sure a computation is only used by a single
-        // opcode and with a single sharding on the arguments.
+        // opcode and with a single sharding on the arguments and result.
         HloInstruction* caller = node.caller_callsites()[0].instruction();
         if (caller->opcode() == HloOpcode::kAsyncStart) {
           // TODO: b/501070020 - Handle async start.
@@ -10547,9 +10547,13 @@ namespace {
 struct CallSiteInfo {
   HloOpcode opcode;
   std::vector<std::shared_ptr<const HloSharding>> param_sharding;
+  std::shared_ptr<const HloSharding> result_sharding;
 
   bool operator==(const CallSiteInfo& other) const {
     if (opcode != other.opcode) {
+      return false;
+    }
+    if (*result_sharding != *other.result_sharding) {
       return false;
     }
     if (param_sharding.size() != other.param_sharding.size()) {
@@ -10565,7 +10569,8 @@ struct CallSiteInfo {
 
   template <typename H>
   friend H AbslHashValue(H h, const CallSiteInfo& call_site_info) {
-    h = H::combine(std::move(h), call_site_info.opcode);
+    h = H::combine(std::move(h), call_site_info.opcode,
+                   *call_site_info.result_sharding);
     for (const auto& param_sharding : call_site_info.param_sharding) {
       h = H::combine(std::move(h), *param_sharding);
     }
@@ -10574,8 +10579,8 @@ struct CallSiteInfo {
 };
 
 // We want to group the call-sites of every computation (that's used in a
-// control-flow context) based on (a) the opcode of the caller, and (b) how the
-// parameters are sharded.
+// control-flow context) based on (a) the opcode of the caller, (b) how the
+// parameters are sharded, and (c) how the result is sharded.
 // Given a computation and a calling instruction for that computation,
 // `GetCallSiteInfos` extracts the aforementioned information.
 absl::StatusOr<std::vector<CallSiteInfo>> GetCallSiteInfos(
@@ -10590,6 +10595,7 @@ absl::StatusOr<std::vector<CallSiteInfo>> GetCallSiteInfos(
       CallSiteInfo call_site_info;
       call_site_info.opcode = caller->opcode();
       call_site_info.param_sharding.push_back(caller->sharding_ptr());
+      call_site_info.result_sharding = caller->sharding_ptr();
       call_site_infos.push_back(call_site_info);
       break;
     }
@@ -10601,6 +10607,7 @@ absl::StatusOr<std::vector<CallSiteInfo>> GetCallSiteInfos(
       for (HloInstruction* operand : caller->operands()) {
         call_site_info.param_sharding.push_back(operand->sharding_ptr());
       }
+      call_site_info.result_sharding = caller->sharding_ptr();
       call_site_infos.push_back(call_site_info);
       break;
     }
@@ -10611,6 +10618,7 @@ absl::StatusOr<std::vector<CallSiteInfo>> GetCallSiteInfos(
           call_site_info.opcode = caller->opcode();
           call_site_info.param_sharding.push_back(
               caller->operand(i + 1)->sharding_ptr());
+          call_site_info.result_sharding = caller->sharding_ptr();
           call_site_infos.push_back(call_site_info);
         }
       }
@@ -10636,8 +10644,8 @@ HloComputation* GetCanonicalComputation(
       // Don't actually make a copy for the first callsite info we
       // encounter, just reuse the original computation. This is
       // likely the common case - either there's only one callsite,
-      // or all the callsites agree on how the arguments are
-      // partitioned.
+      // or all the callsites agree on how the arguments and result
+      // are partitioned.
       canonical_computation = computation;
     } else {
       canonical_computation =

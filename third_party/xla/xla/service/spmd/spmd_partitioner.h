@@ -418,9 +418,10 @@ class SpmdPartitioner : public HloModulePass {
       HloModule* module,
       const absl::flat_hash_set<absl::string_view>& execution_threads);
 
-  // Preprocesses the graph to make sure that computations called in
-  // control-flow contexts (call, while, conditional) have matching sharding
-  // annotations on callee parameters and the caller arguments.
+  // Preprocesses the graph to ensure computations called in control-flow
+  // contexts (call, call-like custom-call, while, conditional) are specialized
+  // by caller opcode, argument shardings, and result sharding, with callee
+  // parameter shardings matching caller arguments.
   absl::StatusOr<bool> PreprocessCallSites(
       HloModule* module,
       const absl::flat_hash_set<absl::string_view>& execution_threads);

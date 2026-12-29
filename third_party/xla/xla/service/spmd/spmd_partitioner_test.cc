@@ -779,6 +779,124 @@ ENTRY main {
   EXPECT_EQ(module->computation_count(), 3);
 }
 
+TEST_P(SpmdPartitioningTest, PartitionCallMultipleMismatchedResultShardings) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule jit_f
+
+g {
+  param = s32[8,2]{1,0} parameter(0), sharding={devices=[2,2]<=[4]}
+  constant.0 = s32[] constant(0), sharding={replicated}
+  broadcast = s32[8,2]{1,0} broadcast(constant.0), dimensions={}, sharding={devices=[2,2]<=[4]}
+  ROOT multiply = s32[8,2]{1,0} multiply(param, broadcast), sharding={devices=[2,2]<=[4]}
+}
+
+ENTRY main {
+  input = s32[8,2]{1,0} parameter(0), sharding={devices=[2,2]<=[4]}
+  call.0 = s32[8,2]{1,0} call(input), to_apply=g, sharding={devices=[2,2]<=[4]}
+  call.1 = s32[8,2]{1,0} call(input), to_apply=g, sharding={replicated}
+  ROOT root = (s32[8,2]{1,0}, s32[8,2]{1,0}) tuple(call.0, call.1),
+    sharding={{devices=[2,2]<=[4]}, {replicated}}
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       PartitionComputation(kHlo, /*num_devices=*/4));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_THAT(root, op::Tuple(op::Call(), op::Call()));
+  const HloInstruction* call0 = root->operand(0);
+  const HloInstruction* call1 = root->operand(1);
+  EXPECT_NE(call0->to_apply(), call1->to_apply());
+  EXPECT_EQ(module->computation_count(), 3);
+  EXPECT_THAT(call0, op::Shape("s32[4,1]"));
+  EXPECT_THAT(
+      call0->to_apply()->root_instruction(),
+      AllOf(op::Multiply(op::Parameter(0), op::Broadcast(op::Constant())),
+            op::Shape("s32[4,1]")));
+  EXPECT_EQ(NumOfInstructions(call0->to_apply(), HloOpcode::kAllGather), 0);
+  EXPECT_THAT(call1, op::Shape("s32[8,2]"));
+  EXPECT_THAT(call1->to_apply()->root_instruction(), op::Shape("s32[8,2]"));
+  EXPECT_GT(NumOfInstructions(call1->to_apply(), HloOpcode::kAllGather), 0);
+}
+
+TEST_P(SpmdPartitioningTest, PartitionCallMultipleMismatchedResultDeviceOrder) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule mismatched_result_device_order
+
+g {
+  param = s32[8,2]{1,0} parameter(0), sharding={devices=[2,2]<=[4]}
+  constant.0 = s32[] constant(0), sharding={replicated}
+  broadcast = s32[8,2]{1,0} broadcast(constant.0), dimensions={}, sharding={devices=[2,2]<=[4]}
+  ROOT multiply = s32[8,2]{1,0} multiply(param, broadcast), sharding={devices=[2,2]<=[4]}
+}
+
+ENTRY main {
+  input = s32[8,2]{1,0} parameter(0), sharding={devices=[2,2]<=[4]}
+  call.0 = s32[8,2]{1,0} call(input), to_apply=g, sharding={devices=[2,2]<=[4]}
+  call.1 = s32[8,2]{1,0} call(input), to_apply=g,
+    sharding={devices=[2,2]<=[2,2]T(1,0)}
+  ROOT root = (s32[8,2]{1,0}, s32[8,2]{1,0}) tuple(call.0, call.1),
+    sharding={{devices=[2,2]<=[4]}, {devices=[2,2]<=[2,2]T(1,0)}}
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       PartitionComputation(kHlo, /*num_devices=*/4));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_THAT(root, op::Tuple(op::Call(), op::Call()));
+  const HloInstruction* call0 = root->operand(0);
+  const HloInstruction* call1 = root->operand(1);
+  EXPECT_NE(call0->to_apply(), call1->to_apply());
+  EXPECT_EQ(module->computation_count(), 3);
+  EXPECT_THAT(call0, op::Shape("s32[4,1]"));
+  EXPECT_THAT(
+      call0->to_apply()->root_instruction(),
+      AllOf(op::Multiply(op::Parameter(0), op::Broadcast(op::Constant())),
+            op::Shape("s32[4,1]")));
+  EXPECT_EQ(NumOfInstructions(call0->to_apply(), HloOpcode::kCollectivePermute),
+            0);
+  EXPECT_THAT(call1, op::Shape("s32[4,1]"));
+  EXPECT_THAT(call1->to_apply()->root_instruction(),
+              AllOf(op::CollectivePermute(), op::Shape("s32[4,1]")));
+  EXPECT_EQ(NumOfInstructions(call1->to_apply(), HloOpcode::kCollectivePermute),
+            1);
+}
+
+TEST_P(SpmdPartitioningTest,
+       PartitionCallSharedCalleeUnreducedWithMismatchedResultShardings) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule shared_callee_unreduced_result_mismatch
+
+callee {
+  a = f32[4,4]{1,0} parameter(0), sharding={devices=[1,2]<=[2]}
+  b = f32[4,4]{1,0} parameter(1), sharding={devices=[2,1]<=[2]}
+  ROOT dot = f32[4,4]{1,0} dot(a, b),
+    lhs_contracting_dims={1}, rhs_contracting_dims={0}, sharding={unreduced}
+}
+
+ENTRY main {
+  p0 = f32[4,4]{1,0} parameter(0), sharding={devices=[1,2]<=[2]}
+  p1 = f32[4,4]{1,0} parameter(1), sharding={devices=[2,1]<=[2]}
+  call.0 = f32[4,4]{1,0} call(p0, p1), to_apply=callee, sharding={replicated}
+  call.1 = f32[4,4]{1,0} call(p0, p1), to_apply=callee, sharding={devices=[2,1]<=[2]}
+  ROOT root = (f32[4,4]{1,0}, f32[4,4]{1,0}) tuple(call.0, call.1),
+    sharding={{replicated}, {devices=[2,1]<=[2]}}
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       PartitionComputation(kHlo, /*num_devices=*/2));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_THAT(root, op::Tuple(op::Call(), op::Call()));
+  const HloInstruction* call0 = root->operand(0);
+  const HloInstruction* call1 = root->operand(1);
+  EXPECT_NE(call0->to_apply(), call1->to_apply());
+  EXPECT_EQ(module->computation_count(), 3);
+  EXPECT_EQ(FindInstruction(module.get(), HloOpcode::kAllReduce), nullptr);
+  EXPECT_THAT(call0, op::Shape("f32[4,4]"));
+  EXPECT_THAT(call0->to_apply()->root_instruction(),
+              AllOf(op::Dot(), op::Shape("f32[4,4]")));
+  EXPECT_THAT(call1, op::Shape("f32[2,4]"));
+  EXPECT_THAT(call1->to_apply()->root_instruction(),
+              AllOf(op::DynamicSlice(), op::Shape("f32[2,4]")));
+}
+
 TEST_P(SpmdPartitioningTest, PartitionCallMultipleMatchedCallsites) {
   absl::string_view hlo_string = R"(
 HloModule jit_f
@@ -899,6 +1017,55 @@ ENTRY entry {
 
   EXPECT_EQ(root->branch_computation(0), root->branch_computation(2));
   EXPECT_NE(root->branch_computation(1), root->branch_computation(3));
+}
+
+TEST_P(SpmdPartitioningTest,
+       PartitionConditionalMultipleMismatchedResultShardings) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule conditional_mismatched_results
+
+branch_ceil {
+  param = f32[8,2] parameter(0), sharding={devices=[2,2]<=[4]}
+  ROOT r = f32[8,2] ceil(param)
+}
+
+branch_floor {
+  param = f32[8,2] parameter(0), sharding={devices=[2,2]<=[4]}
+  ROOT r = f32[8,2] floor(param)
+}
+
+ENTRY entry {
+  p0 = f32[8,2] parameter(0), sharding={devices=[2,2]<=[4]}
+  p1 = pred[] parameter(1), sharding={replicated}
+  cond.0 = f32[8,2] conditional(p1, p0, p0),
+    true_computation=branch_ceil, false_computation=branch_floor,
+    sharding={devices=[2,2]<=[4]}
+  cond.1 = f32[8,2] conditional(p1, p0, p0),
+    true_computation=branch_ceil, false_computation=branch_floor,
+    sharding={replicated}
+  ROOT root = (f32[8,2], f32[8,2]) tuple(cond.0, cond.1),
+    sharding={{devices=[2,2]<=[4]}, {replicated}}
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       PartitionComputation(kHlo, /*num_devices=*/4));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_THAT(root, op::Tuple(op::Conditional(), op::Conditional()));
+  const HloInstruction* cond0 = root->operand(0);
+  const HloInstruction* cond1 = root->operand(1);
+  EXPECT_NE(cond0->true_computation(), cond1->true_computation());
+  EXPECT_NE(cond0->false_computation(), cond1->false_computation());
+  EXPECT_EQ(module->computation_count(), 5);
+  EXPECT_THAT(cond0, op::Shape("f32[4,1]"));
+  EXPECT_THAT(cond0->true_computation()->root_instruction(),
+              op::Shape("f32[4,1]"));
+  EXPECT_THAT(cond0->false_computation()->root_instruction(),
+              op::Shape("f32[4,1]"));
+  EXPECT_THAT(cond1, op::Shape("f32[8,2]"));
+  EXPECT_THAT(cond1->true_computation()->root_instruction(),
+              op::Shape("f32[8,2]"));
+  EXPECT_THAT(cond1->false_computation()->root_instruction(),
+              op::Shape("f32[8,2]"));
 }
 
 TEST_P(SpmdPartitioningTest, TiledToReplicated) {
@@ -30297,6 +30464,46 @@ ENTRY entry {
               AllOf(op::Copy(op::AllGather(op::Copy(
                         AllOf(op::Parameter(0), op::Shape("f32[4,2]"))))),
                     op::Shape("f32[4,4]")));
+}
+
+TEST_P(SpmdPartitioningTest,
+       PartitionCustomCallComputeOnStartMismatchedResultShardings) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule compute_on_start_mismatched_results
+
+compute_on_body {
+  arg = f32[8,4]{1,0} parameter(0), sharding={devices=[2,2]<=[4]}
+  ROOT neg = f32[8,4]{1,0} negate(arg), sharding={devices=[2,2]<=[4]}
+}
+
+ENTRY entry {
+  param = f32[8,4]{1,0} parameter(0), sharding={devices=[2,2]<=[4]}
+  start.0 = f32[8,4]{1,0} custom-call(param),
+    custom_call_target="compute-on-start", to_apply=compute_on_body,
+    sharding={devices=[2,2]<=[4]}
+  start.1 = f32[8,4]{1,0} custom-call(param),
+    custom_call_target="compute-on-start", to_apply=compute_on_body,
+    sharding={replicated}
+  ROOT root = (f32[8,4]{1,0}, f32[8,4]{1,0}) tuple(start.0, start.1),
+    sharding={{devices=[2,2]<=[4]}, {replicated}}
+}
+)hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       PartitionComputation(kHlo, /*num_devices=*/4));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_THAT(root, op::Tuple(op::CustomCall("compute-on-start"),
+                              op::CustomCall("compute-on-start")));
+  const HloInstruction* start0 = root->operand(0);
+  const HloInstruction* start1 = root->operand(1);
+  EXPECT_NE(start0->to_apply(), start1->to_apply());
+  EXPECT_EQ(module->computation_count(), 3);
+  EXPECT_THAT(start0, op::Shape("f32[4,2]"));
+  EXPECT_THAT(start0->to_apply()->root_instruction(),
+              AllOf(op::Negate(op::Parameter(0)), op::Shape("f32[4,2]")));
+  EXPECT_EQ(NumOfInstructions(start0->to_apply(), HloOpcode::kAllGather), 0);
+  EXPECT_THAT(start1, op::Shape("f32[8,4]"));
+  EXPECT_THAT(start1->to_apply()->root_instruction(), op::Shape("f32[8,4]"));
+  EXPECT_GT(NumOfInstructions(start1->to_apply(), HloOpcode::kAllGather), 0);
 }
 
 TEST_P(SpmdPartitioningTest, RngExpandedReplicatedConsumer) {
