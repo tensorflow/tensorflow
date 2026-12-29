@@ -21,6 +21,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/algorithm/container.h"
 #include "absl/strings/str_format.h"
 #include "absl/types/span.h"
 #include "xla/tsl/platform/logging.h"
@@ -449,6 +450,61 @@ TEST_F(PtrVecTest, ReducedAlignmentOverwrite) {
     vec[0] = ptr + addition;
     EXPECT_EQ(vec.size(), 1);
     EXPECT_EQ(vec[0], ptr + addition);
+  }
+}
+
+int* PushAndFindLocalSingleton(int* p) {
+  PtrVec<int*> v;
+  v.push_back(p);
+  auto it = absl::c_find(v, p);
+  return it != v.end() ? *it : nullptr;
+}
+
+int* PushAndFindSingleton(PtrVec<int*>& v, int* p) {
+  v.push_back(p);
+  auto it = absl::c_find(v, p);
+  return it != v.end() ? *it : nullptr;
+}
+
+int* PushOverwriteAndMoveSingleton(PtrVec<int*>& v, int* a, int* b) {
+  v.push_back(a);
+  v[0] = b;
+  PtrVec<int*> moved(std::move(v));
+  return moved.front();
+}
+
+int* PushOverwriteAndGrowSingleton(PtrVec<int*>& v, int* a, int* b, int* c) {
+  v.push_back(a);
+  v[0] = b;
+  v.push_back(c);
+  return v[0];
+}
+
+TEST_F(PtrVecTest, InlineSingletonAccessAndMutation) {
+  int a = 1;
+  int b = 2;
+  int c = 3;
+
+  // Call through volatile function pointers so the helpers are not inlined
+  // into the test body while Clang still optimizes PtrVec operations inside
+  // each helper under -fstrict-aliasing.
+  auto* volatile push_and_find_local = &PushAndFindLocalSingleton;
+  auto* volatile push_and_find = &PushAndFindSingleton;
+  auto* volatile push_overwrite_and_move = &PushOverwriteAndMoveSingleton;
+  auto* volatile push_overwrite_and_grow = &PushOverwriteAndGrowSingleton;
+
+  EXPECT_EQ(push_and_find_local(&a), &a);
+  {
+    PtrVec<int*> v;
+    EXPECT_EQ(push_and_find(v, &a), &a);
+  }
+  {
+    PtrVec<int*> v;
+    EXPECT_EQ(push_overwrite_and_move(v, &a, &b), &b);
+  }
+  {
+    PtrVec<int*> v;
+    EXPECT_EQ(push_overwrite_and_grow(v, &a, &b, &c), &b);
   }
 }
 

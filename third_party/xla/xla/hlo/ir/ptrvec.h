@@ -103,9 +103,13 @@ class PtrVec {
   operator std::vector<T>() const;
 
  private:
-  // rep_ is either a T, or its bottom two bits are interpreted as a tag:
+  // rep_ is either an inline T, or a tagged pointer value whose bottom two bits
+  // are interpreted as a tag:
   //    kEmptyTag       empty
   //    kBigTag         remaining bits are a Big*
+  //
+  // Storing rep_ as T rather than uintptr_t lets data() return &rep_ directly
+  // without type-punning under strict aliasing.
   //
   // kEmptyTag and kBigTag have bottom bit 1. If we attempt to store a single
   // pointer whose bottom bit is 1, we immediately switch to the big
@@ -121,16 +125,27 @@ class PtrVec {
     T data[];  // Beginning of variable sized portion
   };
 
+  static T MakeTagged(uintptr_t bits) {
+    // NOLINTNEXTLINE(*-custom-reinterpret-cast): Tag bits; never dereferenced.
+    return reinterpret_cast<T>(bits);
+  }
+
+  uintptr_t rep_bits() const {
+    // NOLINTNEXTLINE(*-custom-reinterpret-cast): Inspects pointer tag bits.
+    return reinterpret_cast<uintptr_t>(rep_);
+  }
+
   inline static bool can_inline(T ptr) {
     // T must have enough alignment to allow us to steal its bottom bit.
     return alignof(decltype(*ptr)) >= 2;
   }
 
-  inline bool is_big() const { return (rep_ & kTagMask) == kBigTag; }
+  bool is_big() const { return (rep_bits() & kTagMask) == kBigTag; }
 
   inline Big* big() const {
     DCHECK(is_big());
-    return reinterpret_cast<Big*>(rep_ & ~kTagMask);
+    // NOLINTNEXTLINE(*-custom-reinterpret-cast): Valid Big* when is_big().
+    return reinterpret_cast<Big*>(rep_bits() & ~kTagMask);
   }
 
   // big_size returns the number of bytes to allocate for a Big representation
@@ -152,7 +167,8 @@ class PtrVec {
     Big* big = static_cast<Big*>(malloc(big_size(capacity)));
     big->size = 0;
     big->capacity = capacity;
-    rep_ = reinterpret_cast<uintptr_t>(big) | kBigTag;
+    // NOLINTNEXTLINE(*-custom-reinterpret-cast): Tags aligned Big* pointer.
+    rep_ = MakeTagged(reinterpret_cast<uintptr_t>(big) | kBigTag);
     return big;
   }
 
@@ -162,13 +178,13 @@ class PtrVec {
   // with the current elements.
   void MakeBigFromCurrentState(size_t needed_capacity);
 
-  uintptr_t rep_;
+  T rep_;
 };
 
 // Implementation details:
 
 template <class T>
-inline PtrVec<T>::PtrVec() : rep_(kEmptyTag) {}
+inline PtrVec<T>::PtrVec() : rep_(MakeTagged(kEmptyTag)) {}
 
 template <class T>
 inline PtrVec<T>::~PtrVec() {
@@ -176,7 +192,7 @@ inline PtrVec<T>::~PtrVec() {
 }
 
 template <class T>
-inline PtrVec<T>::PtrVec(const PtrVec& x) : rep_(kEmptyTag) {
+inline PtrVec<T>::PtrVec(const PtrVec& x) : rep_(MakeTagged(kEmptyTag)) {
   *this = x;
 }
 
@@ -192,12 +208,12 @@ inline PtrVec<T>& PtrVec<T>::operator=(const PtrVec& x) {
     // Stick with small representation if we can.
     if (n < 2) {
       if (n == 0) {
-        rep_ = kEmptyTag;
+        rep_ = MakeTagged(kEmptyTag);
         return *this;
       }
       T single = x.front();
       if (can_inline(single)) {
-        rep_ = reinterpret_cast<uintptr_t>(single);
+        rep_ = single;
         DCHECK(!empty());
         DCHECK(!is_big());
         return *this;
@@ -227,7 +243,7 @@ inline PtrVec<T>& PtrVec<T>::operator=(const PtrVec& x) {
 
 template <class T>
 inline PtrVec<T>::PtrVec(PtrVec&& x) : rep_(x.rep_) {
-  x.rep_ = kEmptyTag;
+  x.rep_ = MakeTagged(kEmptyTag);
 }
 
 template <class T>
@@ -237,14 +253,15 @@ inline PtrVec<T>& PtrVec<T>::operator=(PtrVec&& x) {
       FreeBig(big());
     }
     rep_ = x.rep_;
-    x.rep_ = kEmptyTag;
+    x.rep_ = MakeTagged(kEmptyTag);
   }
   return *this;
 }
 
 template <class T>
 template <class InputIter>
-inline PtrVec<T>::PtrVec(InputIter first, InputIter last) : rep_(kEmptyTag) {
+inline PtrVec<T>::PtrVec(InputIter first, InputIter last)
+    : rep_(MakeTagged(kEmptyTag)) {
   assign(first, last);
 }
 
@@ -254,12 +271,12 @@ inline PtrVec<T>::PtrVec(std::initializer_list<T> list)
 
 template <class T>
 inline size_t PtrVec<T>::size() const {
-  return is_big() ? big()->size : (rep_ != kEmptyTag ? 1 : 0);
+  return is_big() ? big()->size : (rep_bits() != kEmptyTag ? 1 : 0);
 }
 
 template <class T>
 inline bool PtrVec<T>::empty() const {
-  return rep_ == kEmptyTag;
+  return rep_bits() == kEmptyTag;
 }
 
 template <class T>
@@ -270,12 +287,12 @@ inline size_t PtrVec<T>::capacity() const {
 
 template <class T>
 inline T* PtrVec<T>::data() {
-  return is_big() ? big()->data : reinterpret_cast<T*>(&rep_);
+  return is_big() ? big()->data : &rep_;
 }
 
 template <class T>
 inline T const* PtrVec<T>::data() const {
-  return is_big() ? big()->data : reinterpret_cast<T const*>(&rep_);
+  return is_big() ? big()->data : &rep_;
 }
 
 template <class T>
@@ -351,7 +368,7 @@ inline void PtrVec<T>::clear() {
   if (is_big()) {
     FreeBig(big());
   }
-  rep_ = kEmptyTag;
+  rep_ = MakeTagged(kEmptyTag);
 }
 
 template <class T>
@@ -364,17 +381,17 @@ inline void PtrVec<T>::pop_back() {
       clear();
     }
   } else {
-    rep_ = kEmptyTag;  // From length 1 to length 0
+    rep_ = MakeTagged(kEmptyTag);  // From length 1 to length 0
   }
 }
 
 template <class T>
 inline void PtrVec<T>::push_back(T x) {
   if (!is_big()) {
-    if (rep_ == kEmptyTag) {
+    if (rep_bits() == kEmptyTag) {
       if (can_inline(x)) {
         // Switch from empty to singleton representation.
-        rep_ = reinterpret_cast<uintptr_t>(x);
+        rep_ = x;
         DCHECK(!empty());
         DCHECK(!is_big());
       } else {
@@ -456,7 +473,7 @@ inline void PtrVec<T>::reserve(size_t new_capacity) {
 
 template <class T>
 inline void PtrVec<T>::MakeBigFromCurrentState(size_t needed_capacity) {
-  if (rep_ == kEmptyTag) {
+  if (rep_bits() == kEmptyTag) {
     Big* new_b = MakeEmptyBig(needed_capacity);
     new_b->size = 0;
   } else if (!is_big()) {
@@ -479,7 +496,7 @@ inline void PtrVec<T>::erase(const_iterator iter) {
   DCHECK_LT(iter, end());
   if (!is_big()) {
     // Must be going from single element to zero.
-    rep_ = kEmptyTag;
+    rep_ = MakeTagged(kEmptyTag);
   } else {
     Big* b = big();
     const size_t index = iter - b->data;
