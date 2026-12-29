@@ -149,3 +149,105 @@ func.func @do_not_push_transpose_when_producer_has_non_transpose_user(
   %1 = tt.trans %0 {order = array<i32: 1, 0>} : tensor<4x8xf32> -> tensor<8x4xf32>
   return %0, %1 : tensor<4x8xf32>, tensor<8x4xf32>
 }
+
+// CHECK-LABEL: func @push_transpose_up_through_splat
+func.func @push_transpose_up_through_splat(%scalar: f32) -> tensor<8x4xf32> {
+  // CHECK: %[[SPLAT:.*]] = tt.splat %arg0 : f32 -> tensor<8x4xf32>
+  // CHECK-NOT: tt.trans
+  // CHECK: return %[[SPLAT]] : tensor<8x4xf32>
+  %splat = tt.splat %scalar : f32 -> tensor<4x8xf32>
+  %t = tt.trans %splat {order = array<i32: 1, 0>} : tensor<4x8xf32> -> tensor<8x4xf32>
+  return %t : tensor<8x4xf32>
+}
+
+// CHECK-LABEL: func @push_transpose_up_through_reshape_dropped_unit_dim
+func.func @push_transpose_up_through_reshape_dropped_unit_dim(
+  %arg0: tensor<2x64x1x16xf32>) -> tensor<16x64x2xf32> {
+  // CHECK: %[[TRANS:.*]] = tt.trans %arg0 {order = array<i32: 2, 3, 1, 0>} : tensor<2x64x1x16xf32> -> tensor<1x16x64x2xf32>
+  // CHECK: %[[RESHAPE:.*]] = tt.reshape %[[TRANS]] : tensor<1x16x64x2xf32> -> tensor<16x64x2xf32>
+  // CHECK: return %[[RESHAPE]] : tensor<16x64x2xf32>
+  %0 = tt.reshape %arg0 : tensor<2x64x1x16xf32> -> tensor<2x64x16xf32>
+  %1 = tt.trans %0 {order = array<i32: 2, 1, 0>} : tensor<2x64x16xf32> -> tensor<16x64x2xf32>
+  return %1 : tensor<16x64x2xf32>
+}
+
+// CHECK-LABEL: func @normalize_insert_tile_layout
+func.func @normalize_insert_tile_layout(
+  %in: memref<2x2x32768xf32, #xtile.layout<[1, 2, 0]>>,
+  %out: memref<2x2x32768x128xf32, #xtile.layout<[1, 2, 3, 0]>>,
+  %off0: index, %off1: index, %off2: index, %off3: index) {
+  // CHECK-NOT: tt.trans
+  // CHECK: %[[TR_IN:.*]] = memref.transpose %arg0
+  // CHECK-SAME: to memref<2x32768x2xf32, strided<[65536, 2, 1]>>
+  // CHECK: %[[EXT:.*]] = xtile.extract %[[TR_IN]][%arg2, %arg4, %arg3] [2, 64, 2] [1, 1, 1]
+  // CHECK-SAME: -> tensor<2x64x2xf32>
+  // CHECK: %[[NEG:.*]] = arith.negf %[[EXT]] : tensor<2x64x2xf32>
+  // CHECK: %[[TR_OUT:.*]] = memref.transpose %arg1
+  // CHECK-SAME: to memref<2x128x32768x2xf32, strided<[8388608, 65536, 2, 1]>>
+  // CHECK: xtile.insert %[[NEG]] into %[[TR_OUT]][%arg2, %arg5, %arg4, %arg3] [2, 1, 64, 2] [1, 4, 3, 2]
+  %tile = xtile.extract %in[%off0, %off1, %off2][2, 2, 64][1, 1, 1]
+    : memref<2x2x32768xf32, #xtile.layout<[1, 2, 0]>> -> tensor<2x2x64xf32>
+  %neg = arith.negf %tile : tensor<2x2x64xf32>
+  xtile.insert %neg into %out[%off0, %off1, %off2, %off3][2, 2, 64, 1][1, 2, 3, 4]
+    : tensor<2x2x64xf32> -> memref<2x2x32768x128xf32, #xtile.layout<[1, 2, 3, 0]>>
+  return
+}
+
+// CHECK-LABEL: func @normalize_insert_tile_layout_non_trailing_reduced_dim
+func.func @normalize_insert_tile_layout_non_trailing_reduced_dim(
+  %tile: tensor<2x4x8xf32>,
+  %out: memref<2x1x4x8xf32, #xtile.layout<[0, 3, 2, 1]>>,
+  %off0: index, %off1: index, %off2: index, %off3: index) {
+  // CHECK: %[[TR_OUT:.*]] = memref.transpose %arg1
+  // CHECK-SAME: to memref<1x4x8x2xf32, strided<[64, 16, 2, 1]>>
+  // CHECK: %[[TR_SRC:.*]] = tt.trans %arg0 {order = array<i32: 1, 2, 0>} : tensor<2x4x8xf32> -> tensor<4x8x2xf32>
+  // CHECK: xtile.insert %[[TR_SRC]] into %[[TR_OUT]][%arg3, %arg4, %arg5, %arg2] [1, 4, 8, 2] [2, 3, 4, 1]
+  xtile.insert %tile into %out[%off0, %off1, %off2, %off3][2, 1, 4, 8][1, 2, 3, 4]
+    : tensor<2x4x8xf32> -> memref<2x1x4x8xf32, #xtile.layout<[0, 3, 2, 1]>>
+  return
+}
+
+// CHECK-LABEL: func @normalize_insert_tile_layout_identity_trans_order
+func.func @normalize_insert_tile_layout_identity_trans_order(
+  %tile: tensor<2x64xf32>,
+  %out: memref<2x1x64xf32, #xtile.layout<[2, 0, 1]>>,
+  %off0: index, %off1: index, %off2: index) {
+  // CHECK-NOT: tt.trans
+  // CHECK: %[[TR_OUT:.*]] = memref.transpose %arg1
+  // CHECK-SAME: to memref<1x2x64xf32, strided<[128, 64, 1]>>
+  // CHECK: xtile.insert %arg0 into %[[TR_OUT]][%arg3, %arg2, %arg4] [1, 2, 64] [2, 1, 3]
+  // CHECK-NOT: tt.trans
+  xtile.insert %tile into %out[%off0, %off1, %off2][2, 1, 64][1, 2, 3]
+    : tensor<2x64xf32> -> memref<2x1x64xf32, #xtile.layout<[2, 0, 1]>>
+  return
+}
+
+// CHECK-LABEL: func @do_not_normalize_default_layout_insert_tile
+func.func @do_not_normalize_default_layout_insert_tile(
+  %tile: tensor<2x64xf32>,
+  %out: memref<2x1x64xf32, #xtile.layout<[2, 1, 0]>>,
+  %off0: index, %off1: index, %off2: index) {
+  // CHECK-NOT: memref.transpose
+  // CHECK-NOT: tt.trans
+  // CHECK: xtile.insert %arg0 into %arg1[%arg2, %arg3, %arg4] [2, 1, 64] [1, 2, 3]
+  // CHECK-NOT: memref.transpose
+  // CHECK-NOT: tt.trans
+  xtile.insert %tile into %out[%off0, %off1, %off2][2, 1, 64][1, 2, 3]
+    : tensor<2x64xf32> -> memref<2x1x64xf32, #xtile.layout<[2, 1, 0]>>
+  return
+}
+
+// CHECK-LABEL: func @do_not_normalize_non_permutation_insert_tile
+func.func @do_not_normalize_non_permutation_insert_tile(
+  %tile: tensor<4x8xf32>,
+  %out: memref<4x8xf32, strided<[16, 1]>>,
+  %off0: index, %off1: index) {
+  // CHECK-NOT: memref.transpose
+  // CHECK-NOT: tt.trans
+  // CHECK: xtile.insert %arg0 into %arg1[%arg2, %arg3] [4, 8] [1, 2]
+  // CHECK-NOT: memref.transpose
+  // CHECK-NOT: tt.trans
+  xtile.insert %tile into %out[%off0, %off1][4, 8][1, 2]
+    : tensor<4x8xf32> -> memref<4x8xf32, strided<[16, 1]>>
+  return
+}

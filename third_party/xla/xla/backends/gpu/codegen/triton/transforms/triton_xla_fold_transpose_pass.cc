@@ -19,6 +19,7 @@ limitations under the License.
 #include <utility>
 
 #include "absl/algorithm/container.h"
+#include "absl/status/statusor.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/STLExtras.h"
@@ -40,7 +41,9 @@ limitations under the License.
 #include "mlir/Transforms/GreedyPatternRewriteDriver.h"
 #include "xla/backends/gpu/codegen/triton/lowering_util.h"
 #include "xla/backends/gpu/codegen/triton/transforms/passes.h"
+#include "xla/codegen/xtile/codegen/emitter_helpers.h"
 #include "xla/codegen/xtile/ir/xtile_ops.h"
+#include "xla/permutation_util.h"
 #include "xla/util.h"
 #include "triton/Dialect/Triton/IR/Dialect.h"
 
@@ -310,6 +313,67 @@ SmallVector<int32_t> GetInversePermutation(ArrayRef<int32_t> permutation) {
   return result;
 }
 
+LogicalResult PushTransposeUpThroughSplat(TransOp op,
+                                          PatternRewriter& rewriter) {
+  auto splat = op.getSrc().getDefiningOp<SplatOp>();
+  if (!splat) {
+    return rewriter.notifyMatchFailure(op, "Source is not a splat.");
+  }
+  rewriter.replaceOpWithNewOp<SplatOp>(op, op.getType(), splat.getSrc());
+  return success();
+}
+
+// Rewrites an `xtile.insert` with a non-default destination layout into a
+// `memref.transpose` with default major-to-minor layout and a `tt.trans` on the
+// inserted tile, allowing the transpose to fold upward through the computation.
+LogicalResult NormalizeInsertTileLayout(::xla::xtile::InsertTileOp op,
+                                        PatternRewriter& rewriter) {
+  MemRefType dst_type = op.getDestination().getType();
+  absl::StatusOr<SmallVector<int64_t>> minor_to_major =
+      ::xla::xtile::GetPermutationMinorToMajor(dst_type);
+  if (!minor_to_major.ok()) {
+    return rewriter.notifyMatchFailure(op, minor_to_major.status().ToString());
+  }
+  if (::xla::gpu::triton::IsMajorToMinorLayout(*minor_to_major)) {
+    return rewriter.notifyMatchFailure(
+        op, "Destination already has default major-to-minor layout.");
+  }
+
+  SmallVector<int64_t> major_to_minor(minor_to_major->rbegin(),
+                                      minor_to_major->rend());
+  SmallVector<unsigned> reduced_dims = to_vector(op.getReducedDimensions());
+  absl::c_sort(reduced_dims);
+  SmallVector<unsigned> retained_dims = ::xla::gpu::triton::GetRetainedDims(
+      reduced_dims, op.getSource().getType().getRank());
+  SmallVector<int32_t> trans_order;
+  trans_order.reserve(retained_dims.size());
+  for (int64_t old_dim : major_to_minor) {
+    if (auto it = absl::c_find(retained_dims, static_cast<unsigned>(old_dim));
+        it != retained_dims.end()) {
+      trans_order.push_back(static_cast<int32_t>(it - retained_dims.begin()));
+    }
+  }
+
+  auto permutation_map =
+      mlir::AffineMapAttr::get(mlir::AffineMap::getPermutationMap(
+          major_to_minor, rewriter.getContext()));
+  auto transposed_dst = mlir::memref::TransposeOp::create(
+      rewriter, op.getLoc(), op.getDestination(), permutation_map);
+  Value new_src = op.getSource();
+  if (!::xla::IsIdentityPermutation(trans_order)) {
+    new_src = TransOp::create(rewriter, op.getLoc(), new_src, trans_order);
+  }
+  rewriter.replaceOpWithNewOp<::xla::xtile::InsertTileOp>(
+      op, new_src, transposed_dst,
+      ::xla::gpu::triton::GetMajorToMinorOrder(op.getOffsets(),
+                                               *minor_to_major),
+      ::xla::gpu::triton::GetMajorToMinorOrder(op.getFullTileShape(),
+                                               *minor_to_major),
+      ::xla::gpu::triton::GetMajorToMinorOrder(op.getStrides(),
+                                               *minor_to_major));
+  return success();
+}
+
 LogicalResult PushTransposeUpThroughReshape(TransOp op,
                                             PatternRewriter& rewriter) {
   auto reshape = op.getSrc().getDefiningOp<ReshapeOp>();
@@ -329,9 +393,19 @@ LogicalResult PushTransposeUpThroughReshape(TransOp op,
 
   auto inv_order = GetInversePermutation(op.getOrder());
   auto factors = ::xla::CommonFactors(operand_shape, reshape_shape);
+  SmallVector<int32_t> dropped_unit_dims;
   for (int64_t i = 1; i < factors.size(); ++i) {
     auto [operand_from, reshape_from] = factors[i - 1];
     auto [operand_to, reshape_to] = factors[i];
+
+    if (reshape_from == reshape_to) {
+      // Dropped unit dimensions in operand_shape; place them as major-most
+      // dimensions in the transposed operand so they don't disrupt minor dims.
+      for (int64_t d = operand_from; d < operand_to; ++d) {
+        dropped_unit_dims.push_back(d);
+      }
+      continue;
+    }
 
     SmallVector<int64_t> indices;
     indices.reserve(reshape_to - reshape_from);
@@ -352,6 +426,7 @@ LogicalResult PushTransposeUpThroughReshape(TransOp op,
 
   SmallVector<int32_t> new_order;
   new_order.reserve(operand_shape.size());
+  new_order.append(dropped_unit_dims.begin(), dropped_unit_dims.end());
   for (auto [first, last] : result_to_operand_range) {
     for (int64_t i = first; i < last; ++i) {
       new_order.push_back(i);
@@ -402,6 +477,7 @@ class TritonXLAFoldTransposePass
  private:
   void runOnOperation() override {
     RewritePatternSet patterns(&getContext());
+    patterns.add(NormalizeInsertTileLayout);
     patterns.add(PushTransposeThroughExtractTile);
     patterns.add(PushTransposeUpIntoIf);
     patterns.add(HoistTransposeUpFromIf, /*benefit=*/2);
@@ -410,6 +486,7 @@ class TritonXLAFoldTransposePass
     patterns.add(PushTransposeUpThroughExpandDims);
     patterns.add(PushTransposeUpThroughReshape);
     patterns.add(PushTransposeUpThroughMask);
+    patterns.add(PushTransposeUpThroughSplat);
     if (failed(applyPatternsGreedily(getOperation(), std::move(patterns)))) {
       return signalPassFailure();
     }

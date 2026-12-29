@@ -81,6 +81,7 @@ cc_library(
     deps = [
         ":passes_inc_gen",
         ":tdm_lowering_util",
+        "//xla:permutation_util",
         "//xla:util",
         "//xla:xla_data_proto_cc",
         "//xla/backends/gpu/codegen:target_util",

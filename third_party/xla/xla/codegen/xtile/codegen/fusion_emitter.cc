@@ -95,6 +95,8 @@ limitations under the License.
 #include "xla/hlo/utils/hlo_invariants.h"
 #include "xla/hlo/utils/hlo_traversal.h"
 #include "xla/hlo/utils/reduction_kind_utils.h"
+#include "xla/layout.h"
+#include "xla/layout_util.h"
 #include "xla/literal.h"
 #include "xla/permutation_util.h"
 #include "xla/primitive_util.h"
@@ -2503,15 +2505,67 @@ absl::StatusOr<std::vector<TensorValue>> EmitScan(
   return results;
 }
 
-absl::StatusOr<EmittedResults> EmitStablehloReduce(
+// Permutations to reduce in physical order and restore logical order.
+struct ReduceLayoutPermutation {
+  SmallVector<int64_t> input_perm;       // logical -> physical
+  SmallVector<int64_t> reduce_dims;      // reduction dims in physical order
+  std::vector<int64_t> output_inv_perm;  // physical output -> logical output
+};
+
+ReduceLayoutPermutation IdentityReduceLayoutPermutation(
+    const HloReduceInstruction& reduce_hlo, const Shape& input_shape) {
+  ReduceLayoutPermutation result;
+  int64_t input_rank = input_shape.dimensions().size();
+  result.input_perm.resize(input_rank);
+  absl::c_iota(result.input_perm, 0);
+  result.reduce_dims.assign(reduce_hlo.dimensions().begin(),
+                            reduce_hlo.dimensions().end());
+  result.output_inv_perm.resize(input_rank - result.reduce_dims.size());
+  absl::c_iota(result.output_inv_perm, 0);
+  return result;
+}
+
+ReduceLayoutPermutation ComputeReduceLayoutPermutation(
+    const HloReduceInstruction& reduce_hlo, const Shape& input_shape) {
+  ReduceLayoutPermutation result;
+  absl::Span<const int64_t> minor_to_major =
+      input_shape.layout().minor_to_major();
+  result.input_perm.assign(minor_to_major.rbegin(), minor_to_major.rend());
+
+  std::vector<int64_t> inv_input_perm = InversePermutation(result.input_perm);
+  for (int64_t dim : reduce_hlo.dimensions()) {
+    result.reduce_dims.push_back(inv_input_perm[dim]);
+  }
+  absl::c_sort(result.reduce_dims);
+
+  Shape reduced_shape =
+      ShapeUtil::DeleteDimensions(reduce_hlo.dimensions(), input_shape);
+  result.output_inv_perm =
+      LayoutUtil::MakeLogicalToPhysical(reduced_shape.layout());
+  return result;
+}
+
+TensorValue MaybeTransposeTensor(ImplicitLocOpBuilder& b, TensorValue value,
+                                 llvm::ArrayRef<int64_t> perm) {
+  if (IsIdentityPermutation(perm)) {
+    return value;
+  }
+  return mlir::cast<TensorValue>(
+      stablehlo::TransposeOp::create(b, value, b.getDenseI64ArrayAttr(perm))
+          .getResult());
+}
+
+absl::StatusOr<EmittedResults> EmitStablehloReduceInPhysicalOrder(
     ImplicitLocOpBuilder& b, const HloReduceInstruction& reduce_hlo,
-    mlir::ValueRange inputs, mlir::ValueRange init_values) {
+    mlir::ValueRange inputs, mlir::ValueRange init_values,
+    const ReduceLayoutPermutation& layout_perm) {
   stablehlo::ReduceOp reduction = stablehlo::ReduceOp::create(
-      b, inputs, init_values, reduce_hlo.dimensions());
+      b, inputs, init_values, layout_perm.reduce_dims);
   ABSL_RETURN_IF_ERROR(EmitReduceComputation(b, reduce_hlo.to_apply(), reduction));
   EmittedResults results;
   for (Value result : reduction.getResults()) {
-    results.push_back(mlir::cast<TensorValue>(result));
+    results.push_back(MaybeTransposeTensor(b, mlir::cast<TensorValue>(result),
+                                           layout_perm.output_inv_perm));
   }
   return results;
 }
@@ -2522,6 +2576,12 @@ absl::StatusOr<EmittedResults> EmitReduceWithNoRegion(
   const HloReduceInstruction& reduce_hlo =
       *::xla::Cast<HloReduceInstruction>(tiled_hlo.hlo());
   const int64_t num_inputs = reduce_hlo.input_count();
+  const Shape& input_shape = tiled_hlo.operand(0)->hlo()->shape();
+  // Work around Triton not supporting explicit layouts for accumulators on GPU.
+  ReduceLayoutPermutation layout_perm =
+      emitter_ctx.is_cpu()
+          ? IdentityReduceLayoutPermutation(reduce_hlo, input_shape)
+          : ComputeReduceLayoutPermutation(reduce_hlo, input_shape);
   SmallVector<Value> input_values;
   SmallVector<Value> init_values;
   for (int64_t i = 0; i < num_inputs; ++i) {
@@ -2535,12 +2595,15 @@ absl::StatusOr<EmittedResults> EmitReduceWithNoRegion(
     TensorValue init_value =
         emitter_ctx.TiledHloToTensorValue(*tiled_hlo.operand(num_inputs + i));
     mlir::Value neutral_value = mlir::tensor::ExtractOp::create(b, init_value);
-    input_values.push_back(b.createOrFold<xtile::MaskOp>(
+    TensorValue masked = mlir::cast<TensorValue>(b.createOrFold<xtile::MaskOp>(
         emitter_ctx.TiledHloToTensorValue(*tiled_input), mask_dim_bounds,
         neutral_value));
+    input_values.push_back(
+        MaybeTransposeTensor(b, masked, layout_perm.input_perm));
     init_values.push_back(init_value);
   }
-  return EmitStablehloReduce(b, reduce_hlo, input_values, init_values);
+  return EmitStablehloReduceInPhysicalOrder(b, reduce_hlo, input_values,
+                                            init_values, layout_perm);
 }
 
 // Emits a single element-wise accumulation step by binding the reduction
@@ -2588,6 +2651,13 @@ absl::StatusOr<EmittedResults> EmitReduceWithRegion(
   const llvm::ArrayRef<const TiledHloInstruction*> tiled_inputs =
       tiled_hlo.operands().take_front(num_inputs);
 
+  const Shape& input_shape = tiled_inputs[0]->hlo()->shape();
+  // Work around Triton not supporting explicit layouts for accumulators on GPU.
+  ReduceLayoutPermutation layout_perm =
+      emitter_ctx.is_cpu()
+          ? IdentityReduceLayoutPermutation(reduce_hlo, input_shape)
+          : ComputeReduceLayoutPermutation(reduce_hlo, input_shape);
+
   // N.B.: Our implementation initializes the loop accumulators using the HLO's
   // reduction initial values. This assumes that folding an initial value in
   // more than once does not change the result (e.g. 0.0 for add, any value for
@@ -2605,8 +2675,12 @@ absl::StatusOr<EmittedResults> EmitReduceWithRegion(
         mlir::tensor::ExtractOp::create(b, init_values.back()));
     ABSL_ASSIGN_OR_RETURN(llvm::SmallVector<int64_t> input_tile_shape,
                      tiled_inputs[i]->tile().GetStaticTileSizes());
+    // Triton lays out loop accumulators in default major-to-minor order, so
+    // permute them (and the inputs below) to physical order for optimal
+    // performance.
     accumulators.push_back(
-        xtile::Splat(b, neutral_values.back(), input_tile_shape));
+        xtile::Splat(b, neutral_values.back(),
+                     Permute(input_tile_shape, layout_perm.input_perm)));
   }
 
   SmallVector<int64_t> sequential_dim_ids =
@@ -2675,6 +2749,11 @@ absl::StatusOr<EmittedResults> EmitReduceWithRegion(
             }
           }
 
+          for (int64_t k = 0; k < num_inputs; ++k) {
+            input_tiles[k] = MaybeTransposeTensor(nested_b, input_tiles[k],
+                                                  layout_perm.input_perm);
+          }
+
           return EmitCombinerStep(nested_b, reduce_hlo, iter_args, input_tiles);
         };
 
@@ -2687,7 +2766,8 @@ absl::StatusOr<EmittedResults> EmitReduceWithRegion(
       });
 
   ABSL_RETURN_IF_ERROR(loop_nest_status);
-  return EmitStablehloReduce(b, reduce_hlo, loop_nest.results, init_values);
+  return EmitStablehloReduceInPhysicalOrder(b, reduce_hlo, loop_nest.results,
+                                            init_values, layout_perm);
 }
 
 // Emits a tiled reduction instruction, dispatching to loop-tiled reduction or

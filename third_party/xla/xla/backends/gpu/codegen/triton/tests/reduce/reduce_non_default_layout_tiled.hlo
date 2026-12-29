@@ -1,0 +1,42 @@
+// RUN: fusion_to_triton %s | FileCheck %s
+// RUN: triton_test_correctness --abs_error_bound=1e-4 --rel_error_bound=1e-4 %s
+
+region {
+  p0 = f32[] parameter(0)
+  p1 = f32[] parameter(1)
+  ROOT add = f32[] add(p0, p1)
+}
+
+fusion {
+  // Physical: f32[2,4,32,5,3] (reduces physical dim 2, size 32).
+  p = f32[2,3,4,5,32]{1,3,4,2,0} parameter(0)
+  c = f32[] constant(0)
+  // Physical: f32[2,4,5,3] (non-involution: major_to_minor=[0,2,3,1],
+  // output_inv_perm=[0,3,1,2]).
+  ROOT reduce = f32[2,3,4,5]{1,3,2,0} reduce(p, c), dimensions={4},
+    to_apply=region, backend_config={sizes:[16]}
+}
+
+ENTRY main {
+  p = f32[2,3,4,5,32]{1,3,4,2,0} parameter(0)
+  ROOT fusion = f32[2,3,4,5]{1,3,2,0} fusion(p), kind=kCustom, calls=fusion,
+    backend_config={
+      "fusion_backend_config":{
+        "kind":"__triton",
+        "block_level_fusion_config":{
+          "output_tiles":[{"sizes":["2", "4", "4", "8"]}],
+          "num_warps":"4",
+          "num_ctas":"1",
+          "num_stages":"1"}}}
+}
+
+// CHECK: %[[INIT:.*]] = arith.constant dense<0.000000e+00> : tensor<2x4x16x8x4xf32>
+// CHECK: %[[FOR:.*]] = scf.for {{.*}} iter_args(%[[ACC:.*]] = %[[INIT]]) -> (tensor<2x4x16x8x4xf32>)
+// CHECK:   %[[EXT:.*]] = xtile.extract {{.*}} -> tensor<2x4x4x8x16xf32>
+// CHECK:   %[[TR_IN:.*]] = tt.trans %[[EXT]] {order = array<i32: 0, 2, 4, 3, 1>} : tensor<2x4x4x8x16xf32> -> tensor<2x4x16x8x4xf32>
+// CHECK:   %[[ADD:.*]] = arith.addf %[[ACC]], %[[TR_IN]] : tensor<2x4x16x8x4xf32>
+// CHECK:   scf.yield %[[ADD]] : tensor<2x4x16x8x4xf32>
+// CHECK: }
+// CHECK: %[[RED:.*]] = "tt.reduce"(%[[FOR]]) <{axis = 2 : i32}>
+// CHECK: %[[TR_OUT:.*]] = tt.trans %{{.*}} {order = array<i32: 0, 3, 1, 2>} : tensor<2x4x8x4xf32> -> tensor<2x4x4x8xf32>
+// CHECK: xtile.insert %[[TR_OUT]] into %arg1
