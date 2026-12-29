@@ -165,6 +165,12 @@ class TridiagonalSolveOpTest(test.TestCase):
         rhs=constant_op.constant(0, shape=(0, 1), dtype=dtypes.float32),
         expected=constant_op.constant(0, shape=(0, 1), dtype=dtypes.float32))
 
+  def testScalarInputsRaiseValueError(self):
+    # 0-D inputs have a falsy rank, which must not bypass the rank checks.
+    self._assertRaises(_tfconst(1.0), _tfconst([1.0]))
+    self._assertRaises(_tfconst([[2.0, 0.0], [1.0, 3.0], [0.0, 1.0]]),
+                       _tfconst(1.0))
+
   def test2x2WithMultipleRhs(self):
     self._testWithLists(
         diags=[[2, 0], [1, 3], [0, 1]],
