@@ -40,6 +40,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/tiling/tiled_hlo.h"
 #include "xla/hlo/analysis/tiling/tiling_space.h"
 #include "xla/hlo/ir/dfs_hlo_visitor_with_default.h"
@@ -186,7 +187,7 @@ absl::StatusOr<bool> ConvertTritonGemmConfig::RunImpl(
 // propagation framework.
 absl::StatusOr<BlockLevelParameters> FindBlockLevelParameters(
     const HloFusionAdaptor& fusion_adaptor, const HloInstruction* dot,
-    const TritonGemmConfig& config, MLIRContext* mlir_context,
+    const TritonGemmConfig& config, SymbolicExprContext* symbolic_expr_context,
     const se::DeviceDescription& device_description) {
   // M and N block sizes are defined at the fusion root output. However, because
   // the output shape may be transposed, elementwise fused, or broadcasted, M
@@ -235,8 +236,9 @@ absl::StatusOr<BlockLevelParameters> FindBlockLevelParameters(
   absl::c_sort(parallel_tile_sizes);
 
   do {
-    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<TilingSpace> ts,
-                     TilingSpace::Create(fusion_adaptor, mlir_context));
+    ABSL_ASSIGN_OR_RETURN(
+        std::unique_ptr<TilingSpace> ts,
+        TilingSpace::Create(fusion_adaptor, symbolic_expr_context));
     llvm::SmallVector<int64_t> tile_sizes;
     tile_sizes.reserve(ts->num_dimensions());
     for (const DimensionInfo& dim : ts->dimensions()) {
@@ -316,6 +318,16 @@ absl::StatusOr<BlockLevelParameters> FindBlockLevelParameters(
 
   return absl::InternalError(
       "Couldn't find output tile sizes that satisfy TilingSpace constraints");
+}
+
+absl::StatusOr<BlockLevelParameters> FindBlockLevelParameters(
+    const HloFusionAdaptor& fusion_adaptor, const HloInstruction* dot,
+    const TritonGemmConfig& config, MLIRContext* mlir_context,
+    const se::DeviceDescription& device_description) {
+  RegisterSymbolicExprStorage(mlir_context);
+  return FindBlockLevelParameters(fusion_adaptor, dot, config,
+                                  GetSymbolicExprContext(mlir_context),
+                                  device_description);
 }
 
 absl::StatusOr<BlockLevelParameters> FindBlockLevelParameters(

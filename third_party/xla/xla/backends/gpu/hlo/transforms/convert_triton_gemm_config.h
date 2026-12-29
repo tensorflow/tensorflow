@@ -22,6 +22,7 @@ limitations under the License.
 #include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/codegen/triton/triton_gemm_config.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/pass/hlo_pass_interface.h"
@@ -70,6 +71,11 @@ absl::StatusOr<xla::xtile::BlockLevelParameters> FindBlockLevelParameters(
 // framework and operates on an arbitrary `fusion_adaptor` (with a single root)
 // that contains `dot`. This allows checking fusions that are not materialized
 // yet, e.g. a producer-consumer fusion adaptor.
+absl::StatusOr<xla::xtile::BlockLevelParameters> FindBlockLevelParameters(
+    const HloFusionAdaptor& fusion_adaptor, const HloInstruction* dot,
+    const TritonGemmConfig& config, SymbolicExprContext* symbolic_expr_context,
+    const se::DeviceDescription& device_description);
+
 absl::StatusOr<xla::xtile::BlockLevelParameters> FindBlockLevelParameters(
     const HloFusionAdaptor& fusion_adaptor, const HloInstruction* dot,
     const TritonGemmConfig& config, mlir::MLIRContext* mlir_context,

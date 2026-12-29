@@ -57,6 +57,7 @@ limitations under the License.
 #include "xla/codegen/xtile/tiling_from_block_parameters.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
 #include "xla/core/mlir_context_pool.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing/symbolic_map.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/analysis/tiling/constraint_expression.h"
@@ -1526,6 +1527,12 @@ FilterAndSortCandidates(
   return candidates;
 }
 
+SymbolicExprContext* RegisterAndGetSymbolicExprContext(
+    mlir::MLIRContext* mlir_context) {
+  RegisterSymbolicExprStorage(mlir_context);
+  return GetSymbolicExprContext(mlir_context);
+}
+
 struct BaseTilingSpace {
   PooledOrFallbackMlirContext context;
   std::unique_ptr<TilingSpace> tiling_space;
@@ -1550,10 +1557,13 @@ absl::StatusOr<std::optional<TiledRunTimeData>> EvaluateCandidate(
   // Cloning is faster than calling TilingSpace::Create() for each tiling
   // candidate.
   ABSL_ASSIGN_OR_RETURN(PooledOrFallbackMlirContext context,
-                   BorrowMlirContextOr(mlir_context_pool,
-                                       base->tiling_space->mlir_context()));
+                   BorrowMlirContextOr(mlir_context_pool, base->context.get()));
+  SymbolicExprContext* target_context = nullptr;
+  if (context.get() != nullptr && context.get() != base->context.get()) {
+    target_context = RegisterAndGetSymbolicExprContext(context.get());
+  }
   std::unique_ptr<TilingSpace> tiling_space =
-      base->tiling_space->Clone(context.get());
+      base->tiling_space->Clone(target_context);
   ABSL_RETURN_IF_ERROR(tiling_space->AssignTileSizes(padded_tile_sizes));
   VLOG(3) << "Trying tile sizes " << absl::StrJoin(padded_tile_sizes, ",");
 
@@ -1628,7 +1638,9 @@ tsl::Future<TopKTiledRunTimeDataOrError> TryFindTopKBestTilingsWithTilingSpace(
   auto base = std::make_shared<BaseTilingSpace>(
       BaseTilingSpace{std::move(context), nullptr});
   ABSL_ASSIGN_OR_RETURN(base->tiling_space,
-                   TilingSpace::Create(fusion_adaptor, base->context.get()));
+                   TilingSpace::Create(
+                       fusion_adaptor,
+                       RegisterAndGetSymbolicExprContext(base->context.get())));
 
   // Tile the fusion symbolically once, to collect constraints.
   const absl::StatusOr<TiledHloComputation> symbolic_tiled_computation =

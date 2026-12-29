@@ -48,6 +48,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/reduction_dimension_grouper.h"
 #include "xla/backends/gpu/hlo/transforms/reduction_splitter.h"
 #include "xla/backends/gpu/hlo/transforms/tree_reduction_rewriter.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/tiling/tiled_hlo.h"
 #include "xla/hlo/analysis/tiling/tiling_space.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
@@ -472,11 +473,12 @@ absl::StatusOr<bool> MaybeFuseDiamondImpl(
 absl::StatusOr<bool> CanTileDiamond(const DiamondDescriptor& diamond) {
   ABSL_ASSIGN_OR_RETURN(HloFusionInstruction * normalization_fusion,
                    MakeFusionForDiamond(diamond));
-  mlir::MLIRContext mlir_context;
+  SymbolicExprContext symbolic_expr_context;
   std::unique_ptr<HloFusionAdaptor> fusion_adaptor =
       HloFusionAdaptor::ForInstruction(normalization_fusion);
-  ABSL_ASSIGN_OR_RETURN(std::unique_ptr<TilingSpace> tiling_space,
-                   TilingSpace::Create(*fusion_adaptor, &mlir_context));
+  ABSL_ASSIGN_OR_RETURN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context));
   absl::StatusOr<TiledHloComputation> tiled_computation_or =
       TiledHloComputation::Tile(*fusion_adaptor, std::move(tiling_space));
   // We don't have concrete tile sizes here and don't validate Triton

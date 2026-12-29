@@ -29,6 +29,7 @@ limitations under the License.
 #include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/hlo/analysis/gpu_fusible.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/tiling/tiling_space.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -48,10 +49,11 @@ using SequentialDim = std::pair<int64_t, int64_t>;
 // Returns the sequential dimensions of `fusion`'s tiling space, in order.
 absl::StatusOr<std::vector<SequentialDim>> GetSequentialDims(
     const HloInstruction& fusion, mlir::MLIRContext* mlir_context) {
+  RegisterSymbolicExprStorage(mlir_context);
   ABSL_ASSIGN_OR_RETURN(
       std::unique_ptr<TilingSpace> tiling_space,
       TilingSpace::Create(*HloFusionAdaptor::ForInstruction(&fusion),
-                          mlir_context));
+                          GetSymbolicExprContext(mlir_context)));
   std::vector<SequentialDim> dims;
   for (const TilingSpace::DimensionInfo& dim : tiling_space->dimensions()) {
     if (dim.type == TilingSpace::DimensionSemantics::kSequential) {

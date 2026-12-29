@@ -469,6 +469,7 @@ cc_library(
         "//xla/core/autotuner:backends_proto_cc",
         "//xla/core/autotuner:codegen_backend",
         "//xla/hlo/analysis:alias_info",
+        "//xla/hlo/analysis/indexing:symbolic_map",
         "//xla/hlo/analysis/tiling:tile",
         "//xla/hlo/analysis/tiling:tiled_hlo",
         "//xla/hlo/ir:hlo",

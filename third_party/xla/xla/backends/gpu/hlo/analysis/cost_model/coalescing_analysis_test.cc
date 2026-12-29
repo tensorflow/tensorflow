@@ -29,7 +29,7 @@ limitations under the License.
 #include "xla/backends/gpu/codegen/fusion_emitter.h"
 #include "xla/backends/gpu/codegen/fusions.h"
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
-#include "xla/hlo/analysis/symbolic_expr.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/tiling/tiled_hlo.h"
 #include "xla/hlo/analysis/tiling/tiling_space.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -612,7 +612,8 @@ class CoalescingForTiledHloTest : public CoalescingTest {
       const HloInstruction* root, absl::Span<int64_t const> tile_sizes) {
     auto fusion_adaptor = HloFusionAdaptor::ForInstruction(root);
 
-    auto tiling_space_or = TilingSpace::Create(*fusion_adaptor, &mlir_context_);
+    auto tiling_space_or = TilingSpace::Create(
+        *fusion_adaptor, GetSymbolicExprContext(&mlir_context_));
     CHECK_OK(tiling_space_or);
     auto tiling_space = std::move(tiling_space_or.value());
     CHECK_OK(tiling_space->AssignTileSizes(tile_sizes));
@@ -714,7 +715,8 @@ ENTRY main {
     auto fusion_adaptor = HloFusionAdaptor::ForInstruction(
         module->entry_computation()->root_instruction());
     absl::StatusOr<std::unique_ptr<TilingSpace>> tiling_space =
-        TilingSpace::Create(*fusion_adaptor, &mlir_context_);
+        TilingSpace::Create(*fusion_adaptor,
+                            GetSymbolicExprContext(&mlir_context_));
     CHECK_OK(tiling_space);
     CHECK_OK((*tiling_space)->AssignTileSizes(tile_sizes));
     absl::StatusOr<TiledHloComputation> tiled_computation =

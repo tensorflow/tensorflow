@@ -46,7 +46,7 @@ limitations under the License.
 #include "xla/backends/gpu/runtime/gpu_constants.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
 #include "xla/core/mlir_context_pool.h"
-#include "xla/hlo/analysis/symbolic_expr.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/tiling/tiled_hlo.h"
 #include "xla/hlo/analysis/tiling/tiling_space.h"
 #include "xla/hlo/analysis/tiling/tiling_util.h"
@@ -141,7 +141,8 @@ class GpuIndexingPerformanceModelTest : public HloHardwareIndependentTestBase {
       const HloFusionAdaptor& fusion_adaptor,
       absl::Span<const int64_t> tile_sizes) {
     ABSL_ASSIGN_OR_RETURN(std::unique_ptr<TilingSpace> tiling_space,
-                     TilingSpace::Create(fusion_adaptor, &mlir_context_));
+                     TilingSpace::Create(fusion_adaptor, GetSymbolicExprContext(
+                                                             &mlir_context_)));
     ABSL_RETURN_IF_ERROR(
         tiling_space->AssignTileSizes(GetPaddedTileSizes(tile_sizes)));
     ABSL_ASSIGN_OR_RETURN(
@@ -3570,8 +3571,10 @@ TEST_P(RegisterFitConsistencyTest, PreFilterMatchesExactFitCheck) {
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(
       module->entry_computation()->root_instruction());
 
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*fusion_adaptor,
+                          GetSymbolicExprContext(&mlir_context_)));
 
   ASSERT_OK_AND_ASSIGN(
       TiledHloComputation symbolic,
@@ -4076,8 +4079,10 @@ ENTRY main {
 )"));
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(
       module->entry_computation()->root_instruction());
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*fusion_adaptor,
+                          GetSymbolicExprContext(&mlir_context_)));
   ASSERT_OK_AND_ASSIGN(
       TiledHloComputation symbolic_computation,
       TiledHloComputation::Tile(*fusion_adaptor, tiling_space->Clone()));
@@ -4125,8 +4130,10 @@ ENTRY main {
 )"));
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(
       module->entry_computation()->root_instruction());
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*fusion_adaptor,
+                          GetSymbolicExprContext(&mlir_context_)));
   ASSERT_OK_AND_ASSIGN(
       TiledHloComputation symbolic_computation,
       TiledHloComputation::Tile(*fusion_adaptor, tiling_space->Clone()));
@@ -4191,8 +4198,10 @@ TEST_F(GpuIndexingPerformanceModelTest,
                        ParseAndReturnVerifiedModule(kArgmaxWithS64IndexFusion));
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(
       module->entry_computation()->root_instruction());
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*fusion_adaptor,
+                          GetSymbolicExprContext(&mlir_context_)));
   ASSERT_OK(tiling_space->AssignTileSizes({16, 64}));
   ASSERT_OK_AND_ASSIGN(
       TiledHloComputation tiled_computation,
@@ -4213,8 +4222,10 @@ TEST_F(GpuIndexingPerformanceModelTest,
                        ParseAndReturnVerifiedModule(kArgmaxWithS64IndexFusion));
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(
       module->entry_computation()->root_instruction());
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*fusion_adaptor,
+                          GetSymbolicExprContext(&mlir_context_)));
   ASSERT_OK_AND_ASSIGN(
       TiledHloComputation symbolic_computation,
       TiledHloComputation::Tile(*fusion_adaptor, std::move(tiling_space)));
@@ -4260,8 +4271,10 @@ ENTRY main {
 )"));
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(
       module->entry_computation()->root_instruction());
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*fusion_adaptor,
+                          GetSymbolicExprContext(&mlir_context_)));
   ASSERT_OK_AND_ASSIGN(
       TiledHloComputation symbolic_computation,
       TiledHloComputation::Tile(*fusion_adaptor, std::move(tiling_space)));
@@ -4450,8 +4463,10 @@ ENTRY main {
 )"));
   auto fusion_adaptor = HloFusionAdaptor::ForInstruction(
       module->entry_computation()->root_instruction());
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> tiling_space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> tiling_space,
+      TilingSpace::Create(*fusion_adaptor,
+                          GetSymbolicExprContext(&mlir_context_)));
   ASSERT_OK_AND_ASSIGN(
       TiledHloComputation symbolic_computation,
       TiledHloComputation::Tile(*fusion_adaptor, tiling_space->Clone()));
@@ -4583,8 +4598,10 @@ ENTRY main {
   std::unique_ptr<HloFusionAdaptor> fusion_adaptor =
       HloFusionAdaptor::ForInstruction(fusion);
 
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> space,
+      TilingSpace::Create(*fusion_adaptor,
+                          GetSymbolicExprContext(&mlir_context_)));
   ASSERT_OK_AND_ASSIGN(TiledHloComputation tiled_computation,
                        TileFusion(*fusion_adaptor, std::move(space),
                                   /*tile_sizes=*/{1, 256}));
@@ -4657,8 +4674,10 @@ ENTRY main {
   std::unique_ptr<HloFusionAdaptor> fusion_adaptor =
       HloFusionAdaptor::ForInstruction(fusion);
 
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> space,
+      TilingSpace::Create(*fusion_adaptor,
+                          GetSymbolicExprContext(&mlir_context_)));
   // 2 peers * max(4, 2) = 8 zipped tiles (<= 16 blocks so RTX A6000 DRAM
   // bandwidth scales with schedule.num_pids rather than saturating).
   ASSERT_OK_AND_ASSIGN(TiledHloComputation tiled_computation,
@@ -4714,8 +4733,10 @@ ENTRY main {
   std::unique_ptr<HloFusionAdaptor> fusion_adaptor =
       HloFusionAdaptor::ForInstruction(fusion);
 
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> space,
+      TilingSpace::Create(*fusion_adaptor,
+                          GetSymbolicExprContext(&mlir_context_)));
   // 32 * 32 = 1024 dot tiles; with num_tiles_per_pid = 4, num_pids = 256 while
   // LaunchConfig.threadblock_count still uses schedule.num_tiles (1024).
   ASSERT_OK_AND_ASSIGN(TiledHloComputation tiled_computation,
@@ -4776,8 +4797,10 @@ ENTRY main {
   // Tile size 1 on s0[3] divides the per-rank size (2) so tiling succeeds, but
   // produces 3 blocks, which is not a multiple of the 2 peers, so GetSchedule
   // fails.
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<TilingSpace> space,
-                       TilingSpace::Create(*fusion_adaptor, &mlir_context_));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<TilingSpace> space,
+      TilingSpace::Create(*fusion_adaptor,
+                          GetSymbolicExprContext(&mlir_context_)));
   ASSERT_OK_AND_ASSIGN(TiledHloComputation unschedulable_tiled,
                        TileFusion(*fusion_adaptor, std::move(space),
                                   /*tile_sizes=*/{1, 2}));

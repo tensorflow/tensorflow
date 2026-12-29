@@ -355,6 +355,7 @@ cc_library(
         "//xla/codegen/xtile:block_level_parameters",
         "//xla/hlo/analysis:shape_tracker",
         "//xla/hlo/analysis:symbolic_map",
+        "//xla/hlo/analysis/indexing:symbolic_map",
         "//xla/hlo/analysis/tiling:tile",
         "//xla/hlo/analysis/tiling:tiled_hlo",
         "//xla/hlo/ir:dfs_hlo_visitor_with_default",
@@ -377,7 +378,6 @@ cc_library(
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
         "@llvm-project//llvm:Support",
-        "@llvm-project//mlir:IR",
         "@tsl//tsl/platform:tensor_float_32_utils",
     ],
 )

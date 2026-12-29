@@ -53,6 +53,7 @@ limitations under the License.
 #include "xla/codegen/xtile/xtile_config.pb.h"
 #include "xla/core/autotuner/codegen_backend.h"
 #include "xla/core/mlir_context_pool.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/tiling/tiled_hlo.h"
 #include "xla/hlo/analysis/tiling/tiling_space.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
@@ -783,7 +784,9 @@ bool TritonBackend::IsSupported(const HloInstruction& instr) {
       VLOG(1) << "Failed to borrow MLIRContext: " << mlir_context.status();
       return false;
     }
-    auto ts = TilingSpace::Create(*fusion_adaptor, (*mlir_context)->get());
+    RegisterSymbolicExprStorage((*mlir_context)->get());
+    absl::StatusOr<std::unique_ptr<TilingSpace>> ts = TilingSpace::Create(
+        *fusion_adaptor, GetSymbolicExprContext((*mlir_context)->get()));
     if (!ts.ok()) {
       VLOG(1) << "Failed to create tiling space: " << ts.status().message();
       return false;
