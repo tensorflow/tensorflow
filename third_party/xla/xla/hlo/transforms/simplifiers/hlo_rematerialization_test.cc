@@ -179,7 +179,8 @@ class RecomputeAndCompressHloRematerializationTest
           on_rematerialized = nullptr,
       HloRematerialization::RematerializationSizes* sizes = nullptr,
       const AliasInfo* alias_info = nullptr,
-      const absl::flat_hash_set<absl::string_view>& execution_threads = {}) {
+      const absl::flat_hash_set<absl::string_view>& execution_threads = {},
+      bool remat_recomputed_instructions = false) {
     TF_EXPECT_OK(verifier().Run(module).status());
     if (!module->has_schedule()) {
       HloMemoryScheduler scheduler(&alias_info_, [](const BufferValue& buffer) {
@@ -209,6 +210,7 @@ class RecomputeAndCompressHloRematerializationTest
         /*async_computation_parallelism=*/{},
         /*remat_algorithm=*/remat_algorithm);
     options.alias_info = alias_info;
+    options.remat_recomputed_instructions = remat_recomputed_instructions;
     HloRematerialization::RematerializationSizes sizes_local;
     HloRematerialization::RematerializationSizes& sizes_ref =
         sizes != nullptr ? *sizes : sizes_local;
@@ -2505,6 +2507,94 @@ ENTRY %entry (param.0: f32[], param.1: f32[]) -> f32[1024] {
                   Contains(Property(&HloInstruction::name,
                                     StrEq("constant_source_8_user_2.remat")))));
 }
+
+// Returns a module in which %src is used after each of two peaks, Peak1
+// (144 KiB) and then Peak2 (128 KiB). %src is also used before Peak1 if
+// `used_before_peak1`, so that recomputing it at Peak1 is not a move.
+std::string TwoPeaksHlo(bool used_before_peak1) {
+  return absl::Substitute(R"hlo(
+HloModule two_peaks, is_scheduled=true
+
+ENTRY %entry (p0: f32[]) -> f32[16] {
+  %p0 = f32[] parameter(0)
+  %src = f32[16384]{0} broadcast(%p0), dimensions={}
+  %use0 = f32[16]{0} custom-call($0), custom_call_target="Use0"
+  %peak1 = f32[36864]{0} custom-call(%use0), custom_call_target="Peak1"
+  %peak1_small = f32[16]{0} custom-call(%peak1), custom_call_target="Peak1Small"
+  %use1 = f32[16]{0} custom-call(%src, %peak1_small), custom_call_target="Use1"
+  %peak2 = f32[32768]{0} custom-call(%use1), custom_call_target="Peak2"
+  %peak2_small = f32[16]{0} custom-call(%peak2), custom_call_target="Peak2Small"
+  %use2 = f32[16]{0} custom-call(%src, %peak2_small), custom_call_target="Use2"
+  %s01 = f32[16]{0} add(%use0, %use1)
+  ROOT %out = f32[16]{0} add(%s01, %use2)
+}
+)hlo",
+                          used_before_peak1 ? "%src" : "%p0");
+}
+
+// TwoPeaksHlo peaks at ~144 KiB if %src (64 KiB) is rematerialized at both
+// peaks and at ~192 KiB if it is rematerialized at Peak1 only.
+constexpr int64_t kTwoPeaksMemoryLimit = 152 * 1024;
+
+TEST_F(RecomputeAndCompressHloRematerializationTest,
+       PeakPriorityRematsRecomputedInstructionAgainIfEnabled) {
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<VerifiedHloModule> module,
+      ParseAndReturnVerifiedModule(TwoPeaksHlo(/*used_before_peak1=*/true)));
+  HloRematerialization::RematerializationSizes sizes;
+  EXPECT_THAT(RunHloRematerialization(
+                  kTwoPeaksMemoryLimit, module.get(), /*min_remat_size=*/0,
+                  HloRematerialization::RematAlgorithm::kPeakPriority,
+                  /*block_size_limit=*/1, /*on_rematerialized=*/nullptr, &sizes,
+                  /*alias_info=*/nullptr, /*execution_threads=*/{},
+                  /*remat_recomputed_instructions=*/true),
+              IsOkAndHolds(true));
+  EXPECT_OK(verifier().Run(module.get()).status());
+
+  EXPECT_LE(sizes.after_bytes, kTwoPeaksMemoryLimit);
+  EXPECT_NE(FindInstruction(module.get(), "use1")->operand(0),
+            FindInstruction(module.get(), "use2")->operand(0));
+}
+
+TEST_F(RecomputeAndCompressHloRematerializationTest,
+       PeakPriorityDoesNotRematRecomputedInstructionAgainByDefault) {
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<VerifiedHloModule> module,
+      ParseAndReturnVerifiedModule(TwoPeaksHlo(/*used_before_peak1=*/true)));
+  HloRematerialization::RematerializationSizes sizes;
+  EXPECT_THAT(
+      RunHloRematerialization(
+          kTwoPeaksMemoryLimit, module.get(), /*min_remat_size=*/0,
+          HloRematerialization::RematAlgorithm::kPeakPriority,
+          /*block_size_limit=*/1, /*on_rematerialized=*/nullptr, &sizes),
+      IsOkAndHolds(true));
+
+  EXPECT_GT(sizes.after_bytes, kTwoPeaksMemoryLimit);
+  EXPECT_EQ(FindInstruction(module.get(), "use1")->operand(0),
+            FindInstruction(module.get(), "use2")->operand(0));
+}
+
+TEST_F(RecomputeAndCompressHloRematerializationTest,
+       PeakPriorityDoesNotRematMovedInstructionAgain) {
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<VerifiedHloModule> module,
+      ParseAndReturnVerifiedModule(TwoPeaksHlo(/*used_before_peak1=*/false)));
+  HloRematerialization::RematerializationSizes sizes;
+  EXPECT_THAT(RunHloRematerialization(
+                  kTwoPeaksMemoryLimit, module.get(), /*min_remat_size=*/0,
+                  HloRematerialization::RematAlgorithm::kPeakPriority,
+                  /*block_size_limit=*/1, /*on_rematerialized=*/nullptr, &sizes,
+                  /*alias_info=*/nullptr, /*execution_threads=*/{},
+                  /*remat_recomputed_instructions=*/true),
+              IsOkAndHolds(true));
+
+  // Recomputing %src at Peak1 is a move, so it is not recomputed at Peak2.
+  EXPECT_EQ(FindInstruction(module.get(), "src"), nullptr);
+  EXPECT_GT(sizes.after_bytes, kTwoPeaksMemoryLimit);
+  EXPECT_EQ(FindInstruction(module.get(), "use1")->operand(0),
+            FindInstruction(module.get(), "use2")->operand(0));
+}
+
 class TestHloRematerialization : public HloRematerialization {
  public:
   using HloRematerialization::HloRematerialization;

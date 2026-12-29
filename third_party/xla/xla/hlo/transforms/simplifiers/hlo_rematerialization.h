@@ -193,6 +193,12 @@ class HloRematerialization : public HloPassInterface {
     // The high-level rematerialization algorithm to be used.
     RematAlgorithm remat_algorithm;
 
+    // By default, kPeakPriority never rematerializes an instruction that is
+    // itself a recomputation of another instruction. If set, it may, unless
+    // that recomputation was a move, i.e. it left the original instruction
+    // dead.
+    bool remat_recomputed_instructions = false;
+
     // Set when running after copy insertion. Recomputed instructions then
     // never read an operand after its storage is overwritten: they run before
     // the overwrite or, for array operands, read a copy saved before it.

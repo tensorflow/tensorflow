@@ -2007,8 +2007,10 @@ MemoryUsageTracker::PickRematerializationCandidates(
     // break and move on to next start_item (we can actually move to the last
     // invalid item in this block, but let's ignore that optimization for now).
     // In peak priority mode, the map includes all instructions that were
-    // recomputed so far to improve compilation time and remat efficiency. Such
-    // optimization could be applied to other modes as well.
+    // recomputed so far, except those exempted by
+    // Options::remat_recomputed_instructions, to improve compilation time and
+    // remat efficiency. Such optimization could be applied to other modes as
+    // well.
     if (AnyDenylistedOrNonRematerializable(block, rematerializable_map) ||
         absl::c_any_of(block, [this](const HloRematItem* item) {
           return IsPinnedByOverwrite(item);
@@ -2252,7 +2254,8 @@ absl::StatusOr<int64_t> RematerializeInstructions(
 
     HloRematItem* remat_item = instruction_list->CreateItem(remat);
     // Peak priority specific optimization. Any recomputed instruction
-    // should not be rematerialized again.
+    // should not be rematerialized again. This is undone below if
+    // Options::remat_recomputed_instructions exempts `remat`.
     if (rematerialization->remat_algorithm() == RematAlgorithm::kPeakPriority) {
       (*rematerializable_map)[remat] = false;
     }
@@ -2296,8 +2299,8 @@ absl::StatusOr<int64_t> RematerializeInstructions(
         }
         ABSL_RETURN_IF_ERROR(user.user->instruction->ReplaceOperandWith(
             user.operand_number, remat_use));
-        // Peak priority specific optimization. Any recomputed instruction
-        // should not be rematerialized again.
+        // Peak priority specific optimization. The indirect users created
+        // above for `remat` should not be rematerialized.
         if (remat_use != remat && rematerialization->remat_algorithm() ==
                                       RematAlgorithm::kPeakPriority) {
           (*rematerializable_map)[remat_use] = false;
@@ -2443,6 +2446,11 @@ absl::StatusOr<int64_t> RematerializeInstructions(
       net_instructions_added += indirect_users.size();
     } else {
       net_instructions_added += indirect_users.size() + 1;
+      // Unlike a move, this left `remat` with fewer uses than `best` had, so
+      // it may be rematerialized again.
+      if (memory_tracker->options().remat_recomputed_instructions) {
+        rematerializable_map->erase(remat);
+      }
     }
     for (auto* indirect_user : indirect_users) {
       instruction_list->Denylist(indirect_user->instruction);
