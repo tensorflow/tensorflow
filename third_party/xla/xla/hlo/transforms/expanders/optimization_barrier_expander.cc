@@ -22,6 +22,7 @@ limitations under the License.
 
 #include "absl/algorithm/container.h"
 #include "absl/container/flat_hash_set.h"
+#include "absl/container/inlined_vector.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
@@ -29,9 +30,93 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
+#include "xla/shape_util.h"
+#include "xla/xla_data.pb.h"
 
 namespace xla {
 namespace {
+
+// Walks through transparent `kOptimizationBarrier`, `kGetTupleElement`, and
+// matching `kTuple` nodes to find the underlying value producer. When
+// `control_predecessors` is non-null, appends any control predecessors carried
+// by stepped-over transparent nodes.
+HloInstruction* UnwrapTupleChain(
+    HloInstruction* inst,
+    std::vector<HloInstruction*>* control_predecessors = nullptr) {
+  auto record_control_predecessors = [&](const HloInstruction* node) {
+    if (control_predecessors != nullptr) {
+      control_predecessors->insert(control_predecessors->end(),
+                                   node->control_predecessors().begin(),
+                                   node->control_predecessors().end());
+    }
+  };
+  absl::InlinedVector<int64_t, 2> pending_indices;
+  while (true) {
+    if (inst->opcode() == HloOpcode::kOptimizationBarrier) {
+      record_control_predecessors(inst);
+      inst = inst->mutable_operand(0);
+    } else if (inst->opcode() == HloOpcode::kGetTupleElement) {
+      record_control_predecessors(inst);
+      pending_indices.push_back(inst->tuple_index());
+      inst = inst->mutable_operand(0);
+    } else if (inst->opcode() == HloOpcode::kTuple &&
+               !pending_indices.empty()) {
+      record_control_predecessors(inst);
+      inst = inst->mutable_operand(pending_indices.back());
+      pending_indices.pop_back();
+    } else {
+      return inst;
+    }
+  }
+}
+
+// Collects non-transparent token-producing instructions contained in `arg`,
+// plus any control predecessors carried by stepped-over transparent
+// `kTuple`/`kGetTupleElement`/`kOptimizationBarrier` nodes or `kParameter`
+// leaves, so relayed control edges survive `TupleSimplifier` and `HloDCE`
+// without pinning dead transparent nodes.
+std::vector<HloInstruction*> CollectTokenProducers(HloInstruction* arg) {
+  std::vector<HloInstruction*> worklist = {arg};
+  std::vector<HloInstruction*> producers;
+  absl::flat_hash_set<HloInstruction*> visited;
+  absl::flat_hash_set<HloInstruction*> seen_producers;
+  auto add_producer = [&](HloInstruction* producer) {
+    if (seen_producers.insert(producer).second) {
+      producers.push_back(producer);
+    }
+  };
+  std::vector<HloInstruction*> stepped_control_preds;
+  for (size_t i = 0; i < worklist.size(); ++i) {
+    stepped_control_preds.clear();
+    HloInstruction* curr =
+        UnwrapTupleChain(worklist[i], &stepped_control_preds);
+    for (HloInstruction* pred : stepped_control_preds) {
+      add_producer(pred);
+    }
+    if (!visited.insert(curr).second) {
+      continue;
+    }
+    if (curr->opcode() == HloOpcode::kTuple) {
+      for (HloInstruction* pred : curr->control_predecessors()) {
+        add_producer(pred);
+      }
+      for (HloInstruction* operand : curr->operands()) {
+        if (ShapeUtil::HasPrimitiveType(operand->shape(), TOKEN)) {
+          worklist.push_back(operand);
+        }
+      }
+      continue;
+    }
+    if (curr->opcode() == HloOpcode::kParameter) {
+      for (HloInstruction* pred : curr->control_predecessors()) {
+        add_producer(pred);
+      }
+      continue;
+    }
+    add_producer(curr);
+  }
+  return producers;
+}
 
 // Returns true if `gte` (a `kGetTupleElement` instruction) can be replaced with
 // an ancestor element by a subsequent `TupleSimplifier` pass once
@@ -142,15 +227,60 @@ absl::StatusOr<bool> OptimizationBarrierExpander::RunImpl(
         ABSL_RETURN_IF_ERROR(arg->AddControlDependencyTo(target));
       }
     }
+    std::vector<HloInstruction*> user_targets;
+    bool user_targets_computed = false;
+    auto get_user_targets = [&]() -> const std::vector<HloInstruction*>& {
+      if (!user_targets_computed) {
+        user_targets = CollectControlRelayTargets(inst->users());
+        user_targets_computed = true;
+      }
+      return user_targets;
+    };
     if (!inst->control_predecessors().empty()) {
-      std::vector<HloInstruction*> user_targets =
-          CollectControlRelayTargets(inst->users());
       for (HloInstruction* predecessor : inst->control_predecessors()) {
-        for (HloInstruction* target : user_targets) {
+        for (HloInstruction* target : get_user_targets()) {
           ABSL_RETURN_IF_ERROR(predecessor->AddControlDependencyTo(target));
         }
         for (HloInstruction* target : successor_targets) {
           ABSL_RETURN_IF_ERROR(predecessor->AddControlDependencyTo(target));
+        }
+      }
+    }
+
+    // When a tuple barrier bundles token(s) (e.g. `opt-barrier((bufs, tok))`),
+    // relay each token producer as a one-sided (`token -> downstream`, not
+    // `tensor -> token consumer`) control dependency onto output users and
+    // control successors that do not already have a direct data dependency on
+    // it, so subsequent TupleSimplifier, HloDCE, and scheduling passes preserve
+    // the token's ordering after the barrier is removed. Simplifiable `ROOT`
+    // `kGetTupleElement` users are intentionally skipped (no downstream
+    // consumer; avoids cycling back onto the ancestor).
+    if (arg->shape().IsTuple() &&
+        ShapeUtil::HasPrimitiveType(arg->shape(), TOKEN)) {
+      std::vector<HloInstruction*> token_producers = CollectTokenProducers(arg);
+      std::erase(token_producers, arg);
+      if (!token_producers.empty()) {
+        const std::vector<HloInstruction*>& targets = get_user_targets();
+        absl::flat_hash_set<HloInstruction*> seen_targets(targets.begin(),
+                                                          targets.end());
+        std::vector<HloInstruction*> token_targets = targets;
+        for (HloInstruction* target : successor_targets) {
+          if (seen_targets.insert(target).second) {
+            token_targets.push_back(target);
+          }
+        }
+        absl::flat_hash_set<HloInstruction*> unwrapped_operands;
+        for (HloInstruction* target : token_targets) {
+          unwrapped_operands.clear();
+          for (HloInstruction* op : target->operands()) {
+            unwrapped_operands.insert(UnwrapTupleChain(op));
+          }
+          for (HloInstruction* producer : token_producers) {
+            if (target == producer || unwrapped_operands.contains(producer)) {
+              continue;
+            }
+            ABSL_RETURN_IF_ERROR(producer->AddControlDependencyTo(target));
+          }
         }
       }
     }

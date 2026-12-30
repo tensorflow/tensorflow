@@ -18,11 +18,14 @@
 #include <cstdint>
 #include <memory>
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/hlo/testlib/verified_hlo_module.h"
+#include "xla/hlo/transforms/simplifiers/tuple_simplifier.h"
 #include "xla/service/memory_annotations.h"
 #include "xla/tsl/platform/statusor.h"
 #include "xla/util.h"
@@ -30,6 +33,10 @@
 
 namespace xla {
 namespace {
+
+using ::testing::ElementsAre;
+using ::testing::IsEmpty;
+using ::testing::UnorderedElementsAre;
 
 class ConvertMemoryPlacementToInternalAnnotationsTest
     : public HloHardwareIndependentTestBase {
@@ -589,6 +596,66 @@ TEST_F(ConvertMemoryPlacementToInternalAnnotationsTest,
       root->IsCustomCall(memory_annotations::kMoveToDeviceCustomCallTarget));
   EXPECT_TRUE(root->has_sharding());
   EXPECT_EQ(root->sharding().ToString(), "{devices=[2,1]<=[2]}");
+}
+
+TEST_F(ConvertMemoryPlacementToInternalAnnotationsTest,
+       StripsAnnotationsOnTokens) {
+  constexpr absl::string_view hlo_string = R"(
+  HloModule m
+
+  ENTRY m {
+    x = f32[4] parameter(0)
+    tok = token[] after-all()
+    mid = f32[4] cosine(x), control-predecessors={tok}
+    tok_dev = token[] custom-call(tok), custom_call_target="annotate_device_placement", custom_call_has_side_effect=true, sharding={replicated}, frontend_attributes={_xla_buffer_placement="device"}, control-predecessors={mid}
+    tok_host = token[] custom-call(tok_dev), custom_call_target="annotate_device_placement", frontend_attributes={_xla_buffer_placement="pinned_host"}
+    tup = (token[], f32[4]) tuple(tok_host, x)
+    g_tok = token[] get-tuple-element(tup), index=0
+    tok_use = token[] after-all(g_tok)
+    mid_tup = (f32[4], f32[4]) tuple(mid, x)
+    g_mid = f32[4] get-tuple-element(mid_tup), index=0, control-predecessors={tok_host}
+    after = f32[4] negate(g_mid)
+    x_dev = f32[4] custom-call(after), custom_call_target="annotate_device_placement", frontend_attributes={_xla_buffer_placement="device"}
+    ROOT out = (f32[4], f32[4], token[]) tuple(x_dev, mid, tok_use)
+  })";
+  TF_ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                          ParseAndReturnVerifiedModule(hlo_string));
+  TF_ASSERT_OK_AND_ASSIGN(
+      bool changed,
+      ConvertMemoryPlacementToInternalAnnotations().Run(module.get()));
+  EXPECT_TRUE(changed);
+  // Stepping past transparent tuple/GTE nodes keeps relayed control edges
+  // intact and acyclic when TupleSimplifier runs immediately afterward.
+  TF_ASSERT_OK_AND_ASSIGN(bool simplified, TupleSimplifier().Run(module.get()));
+  EXPECT_TRUE(simplified);
+
+  const HloInstruction* tok = FindInstruction(module.get(), "tok");
+  const HloInstruction* mid = FindInstruction(module.get(), "mid");
+  const HloInstruction* tok_use = FindInstruction(module.get(), "tok_use");
+  const HloInstruction* after = FindInstruction(module.get(), "after");
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_NE(tok, nullptr);
+  ASSERT_NE(mid, nullptr);
+  ASSERT_NE(tok_use, nullptr);
+  ASSERT_NE(after, nullptr);
+  EXPECT_EQ(FindInstruction(module.get(), "tok_dev"), nullptr);
+  EXPECT_EQ(FindInstruction(module.get(), "tok_host"), nullptr);
+  EXPECT_EQ(FindInstruction(module.get(), "tup"), nullptr);
+  EXPECT_EQ(FindInstruction(module.get(), "g_tok"), nullptr);
+  EXPECT_EQ(FindInstruction(module.get(), "mid_tup"), nullptr);
+  EXPECT_EQ(FindInstruction(module.get(), "g_mid"), nullptr);
+  // Token annotations are stripped directly to `tok` without leaking placement
+  // attributes, sharding, or cycling `mid` back onto `tok` or itself.
+  EXPECT_EQ(tok_use->operand(0), tok);
+  EXPECT_FALSE(tok->has_sharding());
+  EXPECT_TRUE(tok->frontend_attributes().map().empty());
+  EXPECT_THAT(tok->control_predecessors(), IsEmpty());
+  EXPECT_THAT(mid->control_predecessors(), ElementsAre(tok));
+  EXPECT_THAT(tok_use->control_predecessors(), ElementsAre(mid));
+  EXPECT_THAT(after->control_predecessors(), UnorderedElementsAre(tok, mid));
+  // Non-token annotation still converts to MoveToDevice.
+  EXPECT_TRUE(root->operand(0)->IsCustomCall(
+      memory_annotations::kMoveToDeviceCustomCallTarget));
 }
 
 }  // namespace

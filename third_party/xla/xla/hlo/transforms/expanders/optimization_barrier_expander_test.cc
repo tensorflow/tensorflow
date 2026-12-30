@@ -25,6 +25,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_schedule.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
+#include "xla/hlo/transforms/simplifiers/hlo_dce.h"
 #include "xla/hlo/transforms/simplifiers/tuple_simplifier.h"
 
 namespace xla {
@@ -756,6 +757,168 @@ ENTRY %main (p: (f32[8], f32[8]), q: f32[8]) -> f32[8] {
   EXPECT_EQ(out->operand(0), p);
   EXPECT_THAT(p->control_predecessors(), IsEmpty());
   EXPECT_THAT(out->control_predecessors(), ElementsAre(reader));
+}
+
+// Expanding `opt-barrier((buf, tok))[0]` relays the token producer
+// (`async-done`) as a control dependency onto downstream non-token users
+// (`dynamic-update-slice`) that survives TupleSimplifier, HloDCE, and schedule
+// verification.
+TEST_F(OptimizationBarrierExpanderTest,
+       RelaysAsyncDoneTokenTupleElementToNonTokenUsers) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(R"(
+HloModule m, is_scheduled=true
+
+%host_notify (arg: f32[8,4]) -> token[] {
+  %arg = f32[8,4] parameter(0)
+  ROOT %cc = token[] custom-call(%arg), custom_call_target="notify_ready", custom_call_has_side_effect=true
+}, execution_thread="host"
+
+ENTRY %main (buf: f32[8,4], upd: f32[1,4]) -> f32[8,4] {
+  %buf = f32[8,4] parameter(0)
+  %upd = f32[1,4] parameter(1)
+  %c0 = s32[] constant(0)
+  %start = ((f32[8,4]), token[], u32[]) call-start(%buf), to_apply=%host_notify, async_execution_thread="host"
+  %done = token[] call-done(%start)
+  %tup = (f32[8,4], token[]) tuple(%buf, %done)
+  %barrier = (f32[8,4], token[]) opt-barrier(%tup)
+  %g_buf = f32[8,4] get-tuple-element(%barrier), index=0
+  ROOT %next_dus = f32[8,4] dynamic-update-slice(%g_buf, %upd, %c0, %c0)
+})"));
+
+  EXPECT_THAT(OptimizationBarrierExpander().Run(module.get()),
+              IsOkAndHolds(true));
+  EXPECT_OK(module->schedule().Verify());
+  EXPECT_THAT(TupleSimplifier().Run(module.get()), IsOkAndHolds(true));
+  EXPECT_THAT(HloDCE().Run(module.get()), IsOkAndHolds(false));
+  EXPECT_OK(module->schedule().Update());
+  EXPECT_OK(module->schedule().Verify());
+
+  const HloInstruction* done = FindInstruction(module.get(), "done");
+  const HloInstruction* next_dus = FindInstruction(module.get(), "next_dus");
+  ASSERT_NE(done, nullptr);
+  ASSERT_NE(next_dus, nullptr);
+  EXPECT_EQ(FindInstruction(module.get(), "barrier"), nullptr);
+  EXPECT_EQ(FindInstruction(module.get(), "tup"), nullptr);
+  EXPECT_EQ(FindInstruction(module.get(), "g_buf"), nullptr);
+  EXPECT_EQ(next_dus->operand(0), FindInstruction(module.get(), "buf"));
+  EXPECT_THAT(next_dus->control_predecessors(), ElementsAre(done));
+}
+
+// Resolves token producers through nested tuples and simplifiable GTEs,
+// forwards control predecessors carried by stepped-over transparent nodes
+// directly without pinning dead GTEs, relays tokens onto control successors and
+// ROOT tuples, skips redundant control edges onto direct data-dep consumers,
+// `producer == arg` barriers, and nested `kParameter` tokens without control
+// predecessors, and leaves pure-tensor tuple barriers untouched.
+TEST_F(OptimizationBarrierExpanderTest,
+       RelaysNestedGteTokenAndLeavesPureTensorBarrierUntouched) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnVerifiedModule(R"(
+HloModule m, is_scheduled=true
+
+ENTRY %main (a: f32[8], b: f32[8], ptok: token[], ptup: (f32[8], token[])) -> (f32[8], f32[8], f32[8], f32[8], token[], f32[8], f32[8], token[], token[], token[]) {
+  %a = f32[8] parameter(0)
+  %b = f32[8] parameter(1)
+  %ptok = token[] parameter(2)
+  %ptup = (f32[8], token[]) parameter(3)
+  %side_effect = token[] custom-call(), custom_call_target="se", custom_call_has_side_effect=true
+  %ptok_gte = token[] get-tuple-element(%ptup), index=1, control-predecessors={%side_effect}
+  %tok = token[] after-all()
+  %inner = (f32[8], token[]) tuple(%a, %tok)
+  %tok_gte = token[] get-tuple-element(%inner), index=1
+  %nested = (f32[8], token[]) tuple(%b, %tok_gte)
+  %outer = ((f32[8], token[]), token[], f32[8]) tuple(%nested, %tok_gte, %b)
+  %tok_barrier = ((f32[8], token[]), token[], f32[8]) opt-barrier(%outer)
+  %g_b = f32[8] get-tuple-element(%tok_barrier), index=2
+  %g_tok = token[] get-tuple-element(%tok_barrier), index=1
+  %neg_b = f32[8] negate(%g_b)
+  %succ_op = f32[8] cosine(%b), control-predecessors={%tok_barrier}
+  %tok_after = token[] after-all(%g_tok)
+  %tok1 = token[] after-all()
+  %tok2 = token[] after-all()
+  %two_tup = (f32[8], token[], token[], token[], token[]) tuple(%a, %tok1, %tok2, %ptok, %ptok_gte)
+  %two_barrier = (f32[8], token[], token[], token[], token[]) opt-barrier(%two_tup)
+  %g_a = f32[8] get-tuple-element(%two_barrier), index=0
+  %g_t1 = token[] get-tuple-element(%two_barrier), index=1
+  %g_t2 = token[] get-tuple-element(%two_barrier), index=2
+  %use_a = f32[8] abs(%g_a)
+  %use_t1 = token[] after-all(%g_t1)
+  %use_t2 = token[] after-all(%g_t2)
+  %use_both = token[] after-all(%g_t1, %g_t2)
+  %direct_call = (f32[8], token[]) custom-call(%a), custom_call_target="opaque_tok"
+  %direct_barrier = (f32[8], token[]) opt-barrier(%direct_call)
+  %direct_g0 = f32[8] get-tuple-element(%direct_barrier), index=0
+  %direct_use = f32[8] negate(%direct_g0)
+  %pure_tup = (f32[8], f32[8]) tuple(%a, %b)
+  %pure_barrier = (f32[8], f32[8]) opt-barrier(%pure_tup)
+  %pure_g0 = f32[8] get-tuple-element(%pure_barrier), index=0
+  %pure_neg = f32[8] negate(%pure_g0)
+  ROOT %out = (f32[8], f32[8], f32[8], f32[8], token[], f32[8], f32[8], token[], token[], token[]) tuple(%neg_b, %succ_op, %direct_use, %pure_neg, %tok_after, %g_a, %use_a, %use_t1, %use_t2, %use_both)
+})"));
+
+  EXPECT_THAT(OptimizationBarrierExpander().Run(module.get()),
+              IsOkAndHolds(true));
+  EXPECT_OK(module->schedule().Verify());
+  EXPECT_THAT(TupleSimplifier().Run(module.get()), IsOkAndHolds(true));
+  EXPECT_OK(module->schedule().Update());
+  EXPECT_OK(module->schedule().Verify());
+
+  const HloInstruction* tok = FindInstruction(module.get(), "tok");
+  const HloInstruction* neg_b = FindInstruction(module.get(), "neg_b");
+  const HloInstruction* succ_op = FindInstruction(module.get(), "succ_op");
+  const HloInstruction* tok_after = FindInstruction(module.get(), "tok_after");
+  const HloInstruction* side_effect =
+      FindInstruction(module.get(), "side_effect");
+  const HloInstruction* tok1 = FindInstruction(module.get(), "tok1");
+  const HloInstruction* tok2 = FindInstruction(module.get(), "tok2");
+  const HloInstruction* use_a = FindInstruction(module.get(), "use_a");
+  const HloInstruction* use_t1 = FindInstruction(module.get(), "use_t1");
+  const HloInstruction* use_t2 = FindInstruction(module.get(), "use_t2");
+  const HloInstruction* use_both = FindInstruction(module.get(), "use_both");
+  const HloInstruction* direct_use =
+      FindInstruction(module.get(), "direct_use");
+  const HloInstruction* pure_neg = FindInstruction(module.get(), "pure_neg");
+  const HloInstruction* out = module->entry_computation()->root_instruction();
+  ASSERT_NE(tok, nullptr);
+  ASSERT_NE(neg_b, nullptr);
+  ASSERT_NE(succ_op, nullptr);
+  ASSERT_NE(tok_after, nullptr);
+  ASSERT_NE(side_effect, nullptr);
+  ASSERT_NE(tok1, nullptr);
+  ASSERT_NE(tok2, nullptr);
+  ASSERT_NE(use_a, nullptr);
+  ASSERT_NE(use_t1, nullptr);
+  ASSERT_NE(use_t2, nullptr);
+  ASSERT_NE(use_both, nullptr);
+  ASSERT_NE(direct_use, nullptr);
+  ASSERT_NE(pure_neg, nullptr);
+  EXPECT_EQ(FindInstruction(module.get(), "inner"), nullptr);
+  EXPECT_EQ(FindInstruction(module.get(), "nested"), nullptr);
+  EXPECT_EQ(FindInstruction(module.get(), "outer"), nullptr);
+  EXPECT_EQ(FindInstruction(module.get(), "tok_gte"), nullptr);
+  // 1-token barrier: non-token consumer and control successor receive `%tok`,
+  // while `%tok_after` keeps its data edge without a redundant control edge.
+  EXPECT_THAT(neg_b->control_predecessors(), ElementsAre(tok));
+  EXPECT_THAT(succ_op->control_predecessors(), ElementsAre(tok));
+  EXPECT_THAT(tok_after->control_predecessors(), IsEmpty());
+  // 2-token + nested parameter-token + GTE-with-control-pred barrier: each
+  // consumer (including ROOT tuple) receives control edges for non-parameter
+  // tokens it does not depend on by dataflow plus `%side_effect` forwarded
+  // directly past `%ptok_gte` (so `%ptok_gte` is cleanly deleted as dead).
+  EXPECT_EQ(FindInstruction(module.get(), "ptok_gte"), nullptr);
+  EXPECT_THAT(use_a->control_predecessors(),
+              UnorderedElementsAre(tok1, tok2, side_effect));
+  EXPECT_THAT(out->control_predecessors(),
+              UnorderedElementsAre(tok1, tok2, side_effect));
+  EXPECT_THAT(use_t1->control_predecessors(),
+              UnorderedElementsAre(tok2, side_effect));
+  EXPECT_THAT(use_t2->control_predecessors(),
+              UnorderedElementsAre(tok1, side_effect));
+  EXPECT_THAT(use_both->control_predecessors(), ElementsAre(side_effect));
+  // `producer == arg` and pure-tensor barriers add no control edges.
+  EXPECT_THAT(direct_use->control_predecessors(), IsEmpty());
+  EXPECT_THAT(pure_neg->control_predecessors(), IsEmpty());
 }
 
 }  // namespace
