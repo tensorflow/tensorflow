@@ -1243,6 +1243,9 @@ class RemoveIdentityTranspose : public ArithmeticOptimizerStage {
           const NodeScopeAndName transpose =
               ParseNodeScopeAndName(node->name());
           const std::string optimized_node_name = OptimizedNodeName(transpose);
+          if (ctx().node_map->NodeExists(optimized_node_name)) {
+            return absl::OkStatus();
+          }
           NodeDef* new_op = AddCopyNode(optimized_node_name, node);
           new_op->set_op("Conj");
           new_op->mutable_input()->RemoveLast();
