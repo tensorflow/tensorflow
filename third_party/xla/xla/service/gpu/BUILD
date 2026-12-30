@@ -92,14 +92,6 @@ cc_library(
 )
 
 cc_library(
-    name = "cudnn_support_utils",
-    hdrs = ["cudnn_support_utils.h"],
-    compatible_with = get_compatible_with_portable(),
-    tags = if_google(["avoid_dep"]),
-    deps = ["//xla/backends/gpu/libraries/cudnn:cudnn_support_utils"],
-)
-
-cc_library(
     name = "gpu_transfer_manager",
     tags = if_google(["avoid_dep"]),
     deps = ["//xla/backends/gpu/runtime/transfer_manager:gpu_transfer_manager"],

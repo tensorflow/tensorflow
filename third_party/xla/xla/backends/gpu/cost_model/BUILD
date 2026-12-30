@@ -32,13 +32,6 @@ cc_library(
 )
 
 cc_library(
-    name = "gpu_dot_fusion_cost_model",
-    hdrs = ["gpu_dot_fusion_cost_model.h"],
-    tags = if_google(["avoid_dep"]),
-    deps = ["//xla/backends/gpu/hlo/analysis/cost_model:gpu_dot_fusion_cost_model"],
-)
-
-cc_library(
     name = "gpu_hlo_cost_analysis",
     hdrs = ["gpu_hlo_cost_analysis.h"],
     compatible_with = get_compatible_with_portable(),
@@ -70,12 +63,4 @@ cc_library(
 alias(
     name = "hlo_op_profile_proto_cc_impl",
     actual = "//xla/backends/gpu/hlo/analysis/cost_model:hlo_op_profile_proto_cc_impl",
-)
-
-cc_library(
-    name = "hlo_op_profiles",
-    hdrs = ["hlo_op_profiles.h"],
-    compatible_with = get_compatible_with_portable(),
-    tags = if_google(["avoid_dep"]),
-    deps = ["//xla/backends/gpu/hlo/analysis/cost_model:hlo_op_profiles"],
 )
