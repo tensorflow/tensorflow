@@ -302,10 +302,20 @@ TopKCustomCall CreateTopKCustomCall(HloSortInstruction* sort, const int64_t k,
 
 absl::Status TopkRewriter::ReplaceSliceWithTopKOutput(
     HloInstruction* slice, HloInstruction* topk_output) {
-  if (ShapeUtil::SameDimensions(slice->shape(), topk_output->shape())) {
+  if (!ShapeUtil::SameDimensions(slice->shape(), topk_output->shape())) {
+    return slice->ReplaceOperandWithDifferentShape(0, topk_output);
+  }
+  if (!slice->has_sharding() || topk_output->has_compatible_sharding(slice)) {
     return slice->ReplaceAllUsesWith(topk_output);
   }
-  return slice->ReplaceOperandWithDifferentShape(0, topk_output);
+  if (!topk_output->has_sharding()) {
+    topk_output->copy_sharding(slice);
+    return slice->ReplaceAllUsesWith(topk_output);
+  }
+  // `AddInstruction` copies `slice`'s sharding and metadata onto the copy.
+  HloInstruction* copy = slice->AddInstruction(HloInstruction::CreateUnary(
+      slice->shape(), HloOpcode::kCopy, topk_output));
+  return slice->ReplaceAllUsesWith(copy);
 }
 
 absl::StatusOr<HloInstruction*> TopkRewriter::TransformPatternToCustomCall(

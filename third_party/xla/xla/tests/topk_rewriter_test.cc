@@ -2243,5 +2243,162 @@ ENTRY main {
   EXPECT_FALSE(root->operand(1)->has_sharding());
 }
 
+std::string MakeSortTopkHlo(bool two_operand, absl::string_view tail,
+                            absl::string_view sort_sharding = "") {
+  return absl::Substitute(
+      R"hlo(HloModule m
+$0
+ENTRY main {
+  %arg = f32[8,1024] parameter(0)
+  $1, dimensions={1}, is_stable=true, to_apply=%compare$2
+$3
+})hlo",
+      two_operand ? getCompareComparator() : getComparatorNoIota(),
+      two_operand ? "%iota = s32[8,1024] iota(), iota_dimension=1\n"
+                    "  %sort = (f32[8,1024], s32[8,1024]) sort(%arg, %iota)"
+                  : "%sort = f32[8,1024] sort(%arg)",
+      sort_sharding.empty() ? "" : absl::StrCat(", sharding=", sort_sharding),
+      tail);
+}
+
+TEST_F(TopkRewriterTest, RewritePreservesRootSliceSharding) {
+  for (absl::string_view sharding :
+       {"{replicated}", "{devices=[2,1]<=[2]}", "{mesh['x'=2], [{}, {}]}",
+        "{mesh['x'=2], [{'x'}, {}]}"}) {
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<HloModule> module,
+        RunAndCheckHloRewrite(
+            MakeSortTopkHlo(
+                /*two_operand=*/true,
+                absl::Substitute(
+                    "  %gte = f32[8,1024] get-tuple-element(%sort), index=0\n"
+                    "  ROOT %slice = f32[8,4] slice(%gte), "
+                    "slice={[0:8], [0:4]}, sharding=$0",
+                    sharding)),
+            TopkRewriter()));
+    const HloInstruction* root =
+        module->entry_computation()->root_instruction();
+    const HloInstruction* cc = nullptr;
+    ASSERT_THAT(root,
+                GmockMatch(m::GetTupleElement(
+                               m::CustomCall(&cc, {"TopK"}, m::Parameter(0)), 0)
+                               .WithSharding(sharding)));
+    EXPECT_THAT(cc, op::NoSharding());
+    EXPECT_EQ(root->sharding().ToString(), sharding);
+  }
+
+  // Distinct tuple indices (values vs. indices) do not share a stream.
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> module,
+      RunAndCheckHloRewrite(MakeSortTopkHlo(/*two_operand=*/true, R"hlo(
+  %gte.0 = f32[8,1024] get-tuple-element(%sort), index=0
+  %slice.0 = f32[8,4] slice(%gte.0), slice={[0:8], [0:4]}, sharding={devices=[2,1]<=[2]}
+  %gte.1 = s32[8,1024] get-tuple-element(%sort), index=1
+  %slice.1 = s32[8,4] slice(%gte.1), slice={[0:8], [0:4]}
+  ROOT %out = (f32[8,4], s32[8,4]) tuple(%slice.0, %slice.1))hlo"),
+                            TopkRewriter()));
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  ASSERT_THAT(
+      root,
+      GmockMatch(m::Tuple(
+          m::GetTupleElement(m::CustomCall({"TopK"}, m::Parameter(0)), 0)
+              .WithSharding("{devices=[2,1]<=[2]}"),
+          m::GetTupleElement(m::CustomCall({"TopK"}, m::Parameter(0)), 1))));
+  EXPECT_THAT(root->operand(1), op::NoSharding());
+}
+
+TEST_F(TopkRewriterTest, RewritePreservesConflictingSiblingSliceShardings) {
+  constexpr absl::string_view kTiledMesh = "{mesh['x'=2], [{'x'}, {}]}";
+  constexpr absl::string_view kRepMesh = "{mesh['x'=2], [{}, {}]}";
+  constexpr absl::string_view kTiled = "{devices=[2,1]<=[2]}";
+  constexpr absl::string_view kOther = "{devices=[1,2]<=[2]}";
+
+  // Duplicate index-0 get-tuple-element users share the same value output: the
+  // first sharded slice sets the shared GTE sharding, unsharded siblings reuse
+  // it, and conflicting sharded siblings are isolated on copies.
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> dup_module,
+      RunAndCheckHloRewrite(MakeSortTopkHlo(/*two_operand=*/true, R"hlo(
+  %gte.a = f32[8,1024] get-tuple-element(%sort), index=0
+  %slice.a = f32[8,4] slice(%gte.a), slice={[0:8], [0:4]}, sharding={mesh['x'=2], [{'x'}, {}]}
+  %gte.b = f32[8,1024] get-tuple-element(%sort), index=0
+  %slice.b = f32[8,4] slice(%gte.b), slice={[0:8], [0:4]}
+  %gte.c = f32[8,1024] get-tuple-element(%sort), index=0
+  %slice.c = f32[8,4] slice(%gte.c), slice={[0:8], [0:4]}, sharding={mesh['x'=2], [{}, {}]}
+  ROOT %out = (f32[8,4], f32[8,4], f32[8,4]) tuple(%slice.a, %slice.b, %slice.c))hlo"),
+                            TopkRewriter()));
+  const HloInstruction* dup_root =
+      dup_module->entry_computation()->root_instruction();
+  const HloInstruction* gte = nullptr;
+  ASSERT_THAT(
+      dup_root,
+      GmockMatch(m::Tuple(
+          m::GetTupleElement(&gte, m::CustomCall(), 0).WithSharding(kTiledMesh),
+          m::GetTupleElement(),
+          m::Copy(m::GetTupleElement()).WithSharding(kRepMesh))));
+  EXPECT_EQ(dup_root->operand(1), gte);
+  EXPECT_EQ(dup_root->operand(2)->operand(0), gte);
+  EXPECT_EQ(gte->sharding().ToString(), kTiledMesh);
+  EXPECT_EQ(dup_root->operand(2)->sharding().ToString(), kRepMesh);
+
+  // Single-operand sort: conflicting sibling slice shardings.
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> one_op_module,
+      RunAndCheckHloRewrite(MakeSortTopkHlo(/*two_operand=*/false, R"hlo(
+  %slice.a = f32[8,4] slice(%sort), slice={[0:8], [0:4]}, sharding={devices=[2,1]<=[2]}
+  %slice.b = f32[8,4] slice(%sort), slice={[0:8], [0:4]}, sharding={devices=[1,2]<=[2]}
+  ROOT %out = (f32[8,4], f32[8,4]) tuple(%slice.a, %slice.b))hlo"),
+                            TopkRewriter()));
+  const HloInstruction* one_op_root =
+      one_op_module->entry_computation()->root_instruction();
+  ASSERT_THAT(
+      one_op_root,
+      GmockMatch(m::Tuple(
+          m::GetTupleElement(&gte, m::CustomCall(), 0).WithSharding(kTiled),
+          m::Copy(m::GetTupleElement()).WithSharding(kOther))));
+  EXPECT_EQ(one_op_root->operand(1)->operand(0), gte);
+}
+
+TEST_F(TopkRewriterTest, RewritePreservesSliceShardingOnShardedSort) {
+  constexpr absl::string_view kTiled = "{devices=[2,1]<=[2]}";
+  constexpr absl::string_view kOther = "{devices=[1,2]<=[2]}";
+  constexpr absl::string_view kTail =
+      "  ROOT %slice = f32[8,4] slice(%sort), slice={[0:8], [0:4]}, "
+      "sharding={devices=[2,1]<=[2]}";
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> same,
+      RunAndCheckHloRewrite(
+          MakeSortTopkHlo(/*two_operand=*/false, kTail, kTiled),
+          TopkRewriter()));
+  EXPECT_THAT(
+      same->entry_computation()->root_instruction(),
+      GmockMatch(m::GetTupleElement(m::CustomCall(), 0).WithSharding(kTiled)));
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> diff,
+      RunAndCheckHloRewrite(
+          MakeSortTopkHlo(/*two_operand=*/false, kTail, kOther),
+          TopkRewriter()));
+  EXPECT_THAT(
+      diff->entry_computation()->root_instruction(),
+      GmockMatch(
+          m::Copy(m::GetTupleElement(m::CustomCall(), 0).WithSharding(kOther))
+              .WithSharding(kTiled)));
+}
+
+TEST_F(TopkRewriterTest, RewritePreservesSliceShardingForNonZeroStart) {
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> module,
+      RunAndCheckHloRewrite(MakeSortTopkHlo(/*two_operand=*/true, R"hlo(
+  %gte = f32[8,1024] get-tuple-element(%sort), index=0
+  ROOT %slice = f32[8,3] slice(%gte), slice={[0:8], [1:4]}, sharding={devices=[2,1]<=[2]})hlo"),
+                            TopkRewriter()));
+  const HloInstruction* gte = nullptr;
+  ASSERT_THAT(module->entry_computation()->root_instruction(),
+              GmockMatch(m::Slice(m::GetTupleElement(&gte, m::CustomCall(), 0))
+                             .WithSharding("{devices=[2,1]<=[2]}")));
+  EXPECT_THAT(gte, op::NoSharding());
+}
+
 }  // namespace
 }  // namespace xla
