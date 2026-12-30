@@ -634,6 +634,9 @@ TEST_F(GpuExecutableTest, ComputeComputationLayout) {
                           ShapeLayout(ShapeUtil::MakeShape(U8, {1}))));
   EXPECT_EQ(executable->compute_computation_layout().result_layout(),
             ShapeLayout(ShapeUtil::MakeShape(F64, {2})));
+  EXPECT_EQ(&executable->program_shape(), &executable->program_shape());
+  EXPECT_EQ(executable->program_shape().result(),
+            ShapeUtil::MakeShape(F64, {2}));
 }
 
 TEST_F(GpuExecutableTest, ExecutableName) {
