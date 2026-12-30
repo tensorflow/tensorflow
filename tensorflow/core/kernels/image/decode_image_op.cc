@@ -16,6 +16,7 @@ limitations under the License.
 // See docs in ../ops/image_ops.cc
 
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
@@ -26,10 +27,11 @@ limitations under the License.
 #define EIGEN_USE_THREADS
 
 #include "absl/status/status.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
-#include "xla/tsl/util/byte_swap_array.h"
+#include "absl/types/span.h"
 #include "tensorflow/core/framework/bounds_check.h"
 #include "tensorflow/core/framework/op_kernel.h"
 #include "tensorflow/core/framework/op_requires.h"
@@ -47,7 +49,9 @@ limitations under the License.
 #include "tensorflow/core/platform/byte_order.h"
 #include "tensorflow/core/platform/logging.h"
 #include "tensorflow/core/platform/tstring.h"
+#include "tensorflow/core/util/overflow.h"
 #include "tsl/profiler/lib/traceme.h"
+#include "xla/tsl/util/byte_swap_array.h"
 
 namespace tensorflow {
 namespace {
@@ -616,6 +620,66 @@ class DecodeImageV2Op : public OpKernel {
     }
   }
 
+  struct BmpLayout {
+    int64_t height;
+    int64_t row_size;
+    int64_t stride;
+    int64_t output_stride;
+    int64_t input_bytes;
+    int64_t output_bytes;
+  };
+
+  static absl::StatusOr<BmpLayout> GetBmpLayout(int32_t width, int32_t height,
+                                                int32_t header_size,
+                                                int img_channels,
+                                                int requested_channels,
+                                                size_t input_size) {
+    if (width <= 0) {
+      return absl::InvalidArgumentError("Width must be positive");
+    }
+    if (height == 0) {
+      return absl::InvalidArgumentError("Height must be nonzero");
+    }
+    if (header_size < 0) {
+      return absl::InvalidArgumentError("header size must be nonnegative");
+    }
+
+    const int64_t abs_height = std::abs(static_cast<int64_t>(height));
+    const int64_t pixels = MultiplyWithoutOverflow(width, abs_height);
+    constexpr int64_t kPixelLimit = std::numeric_limits<int32_t>::max() / 8;
+    if (pixels < 0 || pixels >= kPixelLimit) {
+      return absl::InvalidArgumentError(
+          "Total possible pixel bytes must be less than 2^30");
+    }
+
+    const int64_t row_size = MultiplyWithoutOverflow(width, img_channels);
+    const int64_t output_stride =
+        MultiplyWithoutOverflow(width, requested_channels);
+    if (row_size < 0 || output_stride < 0) {
+      return absl::InvalidArgumentError("BMP row size overflow");
+    }
+    // The pixel limit and at most four channels leave room for alignment.
+    const int64_t stride = (row_size + 3) & ~int64_t{3};
+    const int64_t input_bytes = MultiplyWithoutOverflow(stride, abs_height);
+    const int64_t output_bytes =
+        MultiplyWithoutOverflow(output_stride, abs_height);
+    if (input_bytes < 0 || output_bytes < 0) {
+      return absl::InvalidArgumentError("BMP buffer size overflow");
+    }
+
+    // The padded stride includes the final pixel and any trailing padding.
+    // Compute already limits the input length to INT_MAX.
+    const int64_t expected_size = header_size + input_bytes;
+    if (input_size != static_cast<size_t>(expected_size)) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Input size should match (header_size + row_size * abs_height) but "
+          "they differ by ",
+          static_cast<int64_t>(input_size) - expected_size));
+    }
+    return BmpLayout{abs_height,    row_size,    stride,
+                     output_stride, input_bytes, output_bytes};
+  }
+
   void DecodeBmpV2(OpKernelContext* context, absl::string_view input) {
     OP_REQUIRES(
         context, channels_ != 1,
@@ -668,73 +732,29 @@ class DecodeImageV2Op : public OpKernel {
             img_channels)));
     const int requested_channels = channels_ ? channels_ : img_channels;
 
-    OP_REQUIRES(context, width > 0,
-                absl::InvalidArgumentError("Width must be positive"));
-    OP_REQUIRES(context, height != 0,
-                absl::InvalidArgumentError("Height must be nonzero"));
-    OP_REQUIRES(context, header_size >= 0,
-                absl::InvalidArgumentError("header size must be nonnegative"));
+    OP_REQUIRES_VALUE(const BmpLayout layout, context,
+                      GetBmpLayout(width, height, header_size, img_channels,
+                                   requested_channels, input.size()));
 
-    // The real requirement is < 2^31 minus some headers and channel data,
-    // so rounding down to something that's still ridiculously big.
-    OP_REQUIRES(
-        context,
-        (static_cast<int64_t>(width) * std::abs(static_cast<int64_t>(height))) <
-            static_cast<int64_t>(std::numeric_limits<int32_t>::max() / 8),
-        absl::InvalidArgumentError(
-            "Total possible pixel bytes must be less than 2^30"));
-
-    const int32_t abs_height = abs(height);
-
-    // there may be padding bytes when the width is not a multiple of 4 bytes
-    const int row_size = (img_channels * width + 3) / 4 * 4;
-
-    // Make sure the size of input data matches up with the total size of
-    // headers plus height * row_size.
-    int size_diff = input.size() - header_size - (row_size * abs_height);
-    OP_REQUIRES(
-        context, size_diff == 0,
-        absl::InvalidArgumentError(absl::StrCat(
-            "Input size should match (header_size + row_size * abs_height) but "
-            "they differ by ",
-            size_diff)));
-
-    const int64_t last_pixel_offset = static_cast<int64_t>(header_size) +
-                                      (abs_height - 1) * row_size +
-                                      (width - 1) * img_channels;
-
-    // [expected file size] = [last pixel offset] + [last pixel size=channels]
-    const int64_t expected_file_size = last_pixel_offset + img_channels;
-
-    OP_REQUIRES(
-        context, (expected_file_size <= input.size()),
-        absl::InvalidArgumentError(absl::StrCat(
-            "Incomplete bmp content, requires at least ", expected_file_size,
-            " bytes, got ", input.size(), " bytes")));
-
-    // if height is negative, data layout is top down
-    // otherwise, it's bottom up.
-    bool top_down = (height < 0);
-
-    // Decode image, allocating tensor once the image size is known.
     Tensor* output = nullptr;
     OP_REQUIRES_OK(
-        context,
-        context->allocate_output(
-            0, TensorShape({abs_height, width, requested_channels}), &output));
+        context, context->allocate_output(
+                     0, TensorShape({layout.height, width, requested_channels}),
+                     &output));
 
-    const uint8_t* bmp_pixels = &img_bytes[header_size];
-
+    const absl::Span<const uint8_t> bmp_pixels(img_bytes + header_size,
+                                               layout.input_bytes);
+    const bool top_down = height < 0;
     if (data_type_ == DataType::DT_UINT8) {
-      DecodeBMP(bmp_pixels, row_size, output->flat<uint8_t>().data(), width,
-                abs_height, requested_channels, img_channels, top_down);
+      DecodeBMP(
+          bmp_pixels,
+          absl::MakeSpan(output->flat<uint8_t>().data(), layout.output_bytes),
+          layout, width, requested_channels, img_channels, top_down);
     } else {
-      const int64_t buffer_size =
-          static_cast<int64_t>(abs_height) * width * requested_channels;
-      std::unique_ptr<uint8_t[]> buffer(new uint8_t[buffer_size]);
-      DecodeBMP(bmp_pixels, row_size, buffer.get(), width, abs_height,
-                requested_channels, img_channels, top_down);
-      TTypes<uint8_t, 3>::UnalignedConstTensor buf(buffer.get(), abs_height,
+      std::unique_ptr<uint8_t[]> buffer(new uint8_t[layout.output_bytes]);
+      DecodeBMP(bmp_pixels, absl::MakeSpan(buffer.get(), layout.output_bytes),
+                layout, width, requested_channels, img_channels, top_down);
+      TTypes<uint8_t, 3>::UnalignedConstTensor buf(buffer.get(), layout.height,
                                                    width, requested_channels);
       // Convert the raw uint8 buffer to desired dtype.
       // Use eigen threadpooling to speed up the copy operation.
@@ -918,10 +938,9 @@ class DecodeImageV2Op : public OpKernel {
   }
 
  private:
-  void DecodeBMP(const uint8_t* input, const int row_size,
-                 uint8_t* const output, const int width, const int height,
-                 const int output_channels, const int input_channels,
-                 bool top_down);
+  void DecodeBMP(absl::Span<const uint8_t> pixels, absl::Span<uint8_t> decoded,
+                 const BmpLayout& layout, int width, int output_channels,
+                 int input_channels, bool top_down);
 
   int channels_ = 0;
   DataType data_type_ = DataType::DT_UINT8;
@@ -941,23 +960,21 @@ REGISTER_KERNEL_BUILDER(Name("DecodeBmp").Device(DEVICE_CPU), DecodeImageV2Op);
 REGISTER_KERNEL_BUILDER(Name("DecodeWebP").Device(DEVICE_CPU), DecodeImageV2Op);
 REGISTER_KERNEL_BUILDER(Name("DecodeJxl").Device(DEVICE_CPU), DecodeImageV2Op);
 
-void DecodeImageV2Op::DecodeBMP(const uint8_t* input, const int row_size,
-                                uint8_t* const output, const int width,
-                                const int height, const int output_channels,
-                                const int input_channels, bool top_down) {
-  for (int i = 0; i < height; i++) {
-    int src_pos;
-    int dst_pos;
-
-    for (int j = 0; j < width; j++) {
-      if (!top_down) {
-        src_pos = ((height - 1 - i) * row_size) + j * input_channels;
-      } else {
-        src_pos = i * row_size + j * input_channels;
-      }
-
-      dst_pos = (i * width + j) * output_channels;
-
+void DecodeImageV2Op::DecodeBMP(absl::Span<const uint8_t> pixels,
+                                absl::Span<uint8_t> decoded,
+                                const BmpLayout& layout, int width,
+                                int output_channels, int input_channels,
+                                bool top_down) {
+  // GetBmpLayout checked both stride * height products before allocation.
+  for (int64_t i = 0; i < layout.height; ++i) {
+    const int64_t src_row = top_down ? i : layout.height - 1 - i;
+    const absl::Span<const uint8_t> input =
+        pixels.subspan(src_row * layout.stride, layout.row_size);
+    const absl::Span<uint8_t> output =
+        decoded.subspan(i * layout.output_stride, layout.output_stride);
+    for (int64_t j = 0; j < width; ++j) {
+      const size_t src_pos = j * input_channels;
+      const size_t dst_pos = j * output_channels;
       switch (input_channels) {
         case 1:
           output[dst_pos] = input[src_pos];

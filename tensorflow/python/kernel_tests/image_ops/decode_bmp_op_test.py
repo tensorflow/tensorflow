@@ -14,6 +14,8 @@
 # ==============================================================================
 """Tests for DecodeBmpOp."""
 
+import struct
+
 from tensorflow.python.framework import constant_op
 from tensorflow.python.framework import dtypes
 from tensorflow.python.ops import array_ops
@@ -21,7 +23,52 @@ from tensorflow.python.ops import image_ops
 from tensorflow.python.platform import test
 
 
+def _rgb_bmp(width, height, pixels):
+  header = struct.pack('<2sI4xI', b'BM', 54 + len(pixels), 54)
+  info = struct.pack('<IiiHH4xI16x', 40, width, height, 1, 24, len(pixels))
+  return header + info + pixels
+
+
 class DecodeBmpOpTest(test.TestCase):
+
+  def testPaddedScanlines(self):
+    # One BGR pixel followed by a nonzero padding byte in each row.
+    top = bytes([3, 2, 1, 99])
+    bottom = bytes([6, 5, 4, 88])
+    for height, rows in ((2, bottom + top), (-2, top + bottom)):
+      with self.subTest(height=height):
+        encoded = _rgb_bmp(1, height, rows)
+        self.assertAllEqual(
+            self.evaluate(image_ops.decode_bmp(encoded, channels=4)),
+            [[[1, 2, 3, 255]], [[4, 5, 6, 255]]],
+        )
+
+  def testDecodeImageUint16(self):
+    encoded = _rgb_bmp(1, -1, bytes([3, 2, 1, 99]))
+    decoded = image_ops.decode_image(encoded, channels=4, dtype=dtypes.uint16)
+    self.assertAllEqual(self.evaluate(decoded), [[[256, 512, 768, 65280]]])
+
+  def testRequiresExactPixelBuffer(self):
+    for size in (6, 7, 9):
+      with self.subTest(size=size):
+        encoded = _rgb_bmp(1, 2, bytes(size))
+        with self.assertRaisesOpError(f'they differ by {size - 8}'):
+          self.evaluate(image_ops.decode_bmp(encoded))
+
+  def testRejectsOversizedDimensions(self):
+    # Cover negating INT32_MIN, a row wider than INT32_MAX bytes, and
+    # dimensions whose padded stride times height would overflow int64.
+    max_int = 2**31 - 1
+    for width, height in (
+        (1, -(2**31)),
+        (max_int, 1),
+        (max_int, max_int),
+        (max_int // 8, 1),
+    ):
+      with self.subTest(width=width, height=height):
+        encoded = _rgb_bmp(width, height, b'')
+        with self.assertRaisesOpError('Total possible pixel bytes'):
+          self.evaluate(image_ops.decode_bmp(encoded))
 
   def testex1(self):
     img_bytes = [[[0, 0, 255], [0, 255, 0]], [[255, 0, 0], [255, 255, 255]]]
