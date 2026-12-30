@@ -25,6 +25,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/base/optimization.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/functional/function_ref.h"
 #include "absl/log/check.h"
@@ -35,8 +36,6 @@ limitations under the License.
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/tsl/lib/gtl/iterator_range.h"
-#include "xla/tsl/platform/errors.h"
-#include "xla/tsl/platform/statusor.h"
 
 namespace xla {
 
@@ -70,6 +69,24 @@ class IndexTable {
   }
 
   explicit IndexTable(const Shape& shape);
+
+  // Fast inline lookup returning nullptr when `entries_` is uninitialized or
+  // `index` is invalid, without constructing an `absl::Status`.
+  const Entry* FindEntry(ShapeIndexView index) const {
+    if (ABSL_PREDICT_FALSE(!entries_.has_value())) {
+      return nullptr;
+    }
+    const Entry* current = &entries_->front();
+    for (int64_t i : index) {
+      if (ABSL_PREDICT_FALSE(i < 0 || current->children_start_id == -1 ||
+                             static_cast<uint64_t>(i) >=
+                                 current->num_children)) {
+        return nullptr;
+      }
+      current = &(*entries_)[current->children_start_id + i];
+    }
+    return current;
+  }
 
   absl::StatusOr<const Entry*> GetEntry(ShapeIndexView index) const;
 
@@ -327,10 +344,9 @@ class TupleTree {
   // index, whether it's an internal node or a leaf node.
   // CHECK-fails if the index is invalid.
   const T& element(ShapeIndexView index) const {
-    absl::StatusOr<const internal::IndexTable::Entry*> entry_or =
-        index_table_.GetEntry(index);
-    CHECK_OK(entry_or.status());
-    const internal::IndexTable::Entry* entry = entry_or.value();
+    const internal::IndexTable::Entry* entry = index_table_.FindEntry(index);
+    CHECK_NE(entry, nullptr)
+        << "Invalid ShapeIndex: " << ShapeIndex(index).ToString();
     return nodes_[entry->node_id].second;
   }
 
@@ -338,47 +354,40 @@ class TupleTree {
   // any valid index, whether it's an internal node or a leaf node.
   // CHECK-fails if the index is invalid.
   T* mutable_element(ShapeIndexView index) {
-    absl::StatusOr<const internal::IndexTable::Entry*> entry_or =
-        index_table_.GetEntry(index);
-    CHECK_OK(entry_or.status());
-    const internal::IndexTable::Entry* entry = entry_or.value();
+    const internal::IndexTable::Entry* entry = index_table_.FindEntry(index);
+    CHECK_NE(entry, nullptr)
+        << "Invalid ShapeIndex: " << ShapeIndex(index).ToString();
     return &nodes_[entry->node_id].second;
   }
 
   // Returns true if the node at the given index is a leaf node (has no
   // children).
   bool IsLeaf(ShapeIndexView index) const {
-    absl::StatusOr<const internal::IndexTable::Entry*> entry_or =
-        index_table_.GetEntry(index);
-    if (!entry_or.ok()) {
-      return false;
-    }
-    return entry_or.value()->children_start_id == -1;
+    const internal::IndexTable::Entry* entry = index_table_.FindEntry(index);
+    return entry != nullptr && entry->children_start_id == -1;
   }
 
   // Returns the number of children of the node at the given index, or 0 if the
   // node does not exist or is a leaf.
   size_t num_children(ShapeIndexView index = {}) const {
-    absl::StatusOr<const internal::IndexTable::Entry*> entry_or =
-        index_table_.GetEntry(index);
-    if (!entry_or.ok() || entry_or.value()->children_start_id == -1) {
+    const internal::IndexTable::Entry* entry = index_table_.FindEntry(index);
+    if (entry == nullptr || entry->children_start_id == -1) {
       return 0;
     }
-    return entry_or.value()->num_children;
+    return entry->num_children;
   }
 
   // Checks if the structure of this TupleTree is compatible with the given
   // shape.
   bool IsStructurallyCompatible(const Shape& shape) const {
     internal::IndexTable shape_table(shape);
-    auto shape_root_or = shape_table.GetEntry({});
-    auto tree_root_or = index_table_.GetEntry({});
-    if (!shape_root_or.ok() || !tree_root_or.ok()) {
+    const internal::IndexTable::Entry* shape_root = shape_table.FindEntry({});
+    const internal::IndexTable::Entry* tree_root = index_table_.FindEntry({});
+    if (shape_root == nullptr || tree_root == nullptr) {
       return false;
     }
-    return internal::IndexTable::IsSubtreeCompatible(
-               shape_table, shape_root_or.value(), index_table_,
-               tree_root_or.value())
+    return internal::IndexTable::IsSubtreeCompatible(shape_table, shape_root,
+                                                     index_table_, tree_root)
         .ok();
   }
 
@@ -518,20 +527,18 @@ class TupleTree {
   // Returns an iterator pointing to the node at the given ShapeIndex.
   // Returns end() if the index is not found.
   iterator find(ShapeIndexView index) {
-    absl::StatusOr<const internal::IndexTable::Entry*> entry_or =
-        index_table_.GetEntry(index);
-    if (!entry_or.ok()) {
+    const internal::IndexTable::Entry* entry = index_table_.FindEntry(index);
+    if (entry == nullptr) {
       return nodes_.end();
     }
-    return nodes_.begin() + (*entry_or)->node_id;
+    return nodes_.begin() + entry->node_id;
   }
   const_iterator find(ShapeIndexView index) const {
-    absl::StatusOr<const internal::IndexTable::Entry*> entry_or =
-        index_table_.GetEntry(index);
-    if (!entry_or.ok()) {
+    const internal::IndexTable::Entry* entry = index_table_.FindEntry(index);
+    if (entry == nullptr) {
       return nodes_.end();
     }
-    return nodes_.begin() + (*entry_or)->node_id;
+    return nodes_.begin() + entry->node_id;
   }
 
   // Traversal functions for all elements. These iterate over ALL nodes.

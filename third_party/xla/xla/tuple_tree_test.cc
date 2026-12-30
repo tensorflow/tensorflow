@@ -156,10 +156,10 @@ TEST_F(TupleTreeTest, ElementAccessDeathTest) {
       {Node::Leaf(1), Node::Tuple({Node::Leaf(2), Node::Leaf(3)})});
 
   // Index out of bounds
-  EXPECT_DEATH(tree.element({5}), "Index out of bounds");
+  EXPECT_DEATH(tree.element({5}), "Invalid ShapeIndex");
 
   // Index too deep
-  EXPECT_DEATH(tree.element({0, 0}), "Cannot index into a leaf node");
+  EXPECT_DEATH(tree.element({0, 0}), "Invalid ShapeIndex");
 }
 
 TEST_F(TupleTreeTest, MutableElementAccessDeathTest) {
@@ -168,10 +168,10 @@ TEST_F(TupleTreeTest, MutableElementAccessDeathTest) {
       {Node::Leaf(1), Node::Tuple({Node::Leaf(2), Node::Leaf(3)})});
 
   // Index out of bounds
-  EXPECT_DEATH(tree.mutable_element({5}), "Index out of bounds");
+  EXPECT_DEATH(tree.mutable_element({5}), "Invalid ShapeIndex");
 
   // Index too deep
-  EXPECT_DEATH(tree.mutable_element({0, 0}), "Cannot index into a leaf node");
+  EXPECT_DEATH(tree.mutable_element({0, 0}), "Invalid ShapeIndex");
 }
 
 TEST_F(TupleTreeTest, IsLeafInvalidIndex) {
@@ -219,13 +219,13 @@ TEST_F(TupleTreeTest, ElementAccessIndexErrors) {
   TupleTree<int> tree({1, 2});
 
   // Negative index
-  EXPECT_DEATH(tree.element({-1}), "Negative index in ShapeIndex");
+  EXPECT_DEATH(tree.element({-1}), "Invalid ShapeIndex");
 
   // Index into a leaf
-  EXPECT_DEATH(tree.element({0, 0}), "Cannot index into a leaf node");
+  EXPECT_DEATH(tree.element({0, 0}), "Invalid ShapeIndex");
 
   // Out of bounds
-  EXPECT_DEATH(tree.element({2}), "Index out of bounds");
+  EXPECT_DEATH(tree.element({2}), "Invalid ShapeIndex");
 }
 
 TEST_F(TupleTreeTest, FlatInitializerListConstructor) {
@@ -759,6 +759,51 @@ TEST_F(TupleTreeTest, IsTuple) {
 
   EXPECT_TRUE(tuple_tree.IsTuple());
   EXPECT_FALSE(non_tuple_tree.IsTuple());
+}
+
+TEST_F(TupleTreeTest, Find) {
+  using Node = TupleTree<int>::Node;
+  TupleTree<int> tree(Node::Tuple(
+      100, {Node::Leaf(1), Node::Tuple(200, {Node::Leaf(2), Node::Leaf(3)})}));
+
+  auto root_it = tree.find({});
+  ASSERT_NE(root_it, tree.end());
+  EXPECT_EQ(root_it->second, 100);
+
+  auto nested_it = tree.find({1, 1});
+  ASSERT_NE(nested_it, tree.end());
+  EXPECT_EQ(nested_it->second, 3);
+  nested_it->second = 30;
+
+  const TupleTree<int>& const_tree = tree;
+  auto const_it = const_tree.find({1, 1});
+  ASSERT_NE(const_it, const_tree.end());
+  EXPECT_EQ(const_it->second, 30);
+
+  EXPECT_EQ(const_tree.find({-1}), const_tree.end());
+  EXPECT_EQ(const_tree.find({2}), const_tree.end());
+  EXPECT_EQ(const_tree.find({int64_t{1} << 32}), const_tree.end());
+  EXPECT_EQ(const_tree.find({0, 0}), const_tree.end());
+}
+
+TEST_F(TupleTreeTest, NumChildrenAndIsLeafInvalidIndices) {
+  TupleTree<int> tree({1, 2});
+
+  EXPECT_EQ(tree.num_children({}), 2);
+  EXPECT_EQ(tree.num_children({0}), 0);
+  EXPECT_EQ(tree.num_children({-1}), 0);
+  EXPECT_EQ(tree.num_children({2}), 0);
+  EXPECT_EQ(tree.num_children({0, 0}), 0);
+
+  EXPECT_FALSE(tree.IsLeaf({-1}));
+  EXPECT_FALSE(tree.IsLeaf({2}));
+  EXPECT_FALSE(tree.IsLeaf({0, 0}));
+}
+
+TEST_F(TupleTreeTest, IndexTableFindEntryUninitialized) {
+  internal::IndexTable table;
+  EXPECT_EQ(table.FindEntry({}), nullptr);
+  EXPECT_EQ(table.FindEntry({0}), nullptr);
 }
 
 }  // namespace
