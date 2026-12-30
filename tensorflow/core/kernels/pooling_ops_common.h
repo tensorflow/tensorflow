@@ -97,6 +97,16 @@ struct PoolParameters {
   TensorFormat data_format;
 };
 
+namespace pooling_internal {
+
+// Explicitly instantiated in pooling_ops_common.cc for
+// TF_CALL_REAL_NUMBER_TYPES, qint8, and quint8.
+template <typename T>
+void SpatialMaxPoolDepth1Cpu(OpKernelContext* context, const Tensor& tensor_in,
+                             Tensor* output, const PoolParameters& params);
+
+}  // namespace pooling_internal
+
 // An implementation of MaxPooling (forward).
 // TODO (yongtang): Remove MaxPoolingOp and use MaxPoolingV2Op,
 //     QuantizedMaxPoolingOp depends on MaxPoolingOp so keep intact for now
@@ -222,6 +232,11 @@ class MaxPoolingOp : public OpKernel {
           tensor_in.tensor<T, 4>(), params.window_rows, params.window_cols,
           params.row_stride, params.col_stride, pt);
     } else {
+      if (params.depth == 1) {
+        pooling_internal::SpatialMaxPoolDepth1Cpu<T>(context, tensor_in, output,
+                                                     params);
+        return;
+      }
       typedef Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic>>
           ConstEigenMatrixMap;
       typedef Eigen::Map<Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic>>
@@ -500,6 +515,11 @@ class MaxPoolingV2Op : public OpKernel {
     } else
 #endif
     {
+      if (params.depth == 1) {
+        pooling_internal::SpatialMaxPoolDepth1Cpu<T>(context, tensor_in, output,
+                                                     params);
+        return;
+      }
       typedef Eigen::Map<const Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic>>
           ConstEigenMatrixMap;
       typedef Eigen::Map<Eigen::Matrix<T, Eigen::Dynamic, Eigen::Dynamic>>
