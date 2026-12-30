@@ -18,12 +18,14 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
+#include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
@@ -33,12 +35,15 @@ limitations under the License.
 #include "xla/literal.h"
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/scoped_async_tracking_event.h"
+#include "xla/pjrt/se/buffer_sequencing_event.h"
+#include "xla/pjrt/se/local_device_state.h"
 #include "xla/runtime/chip_id.h"
 #include "xla/service/shaped_buffer.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/stream_executor/device_address.h"
 #include "xla/stream_executor/device_address_allocator.h"
+#include "xla/stream_executor/stream_executor.h"
 #include "xla/tsl/concurrency/async_value_ref.h"
 #include "xla/tsl/platform/statusor.h"
 #include "xla/util.h"
@@ -46,6 +51,8 @@ limitations under the License.
 
 namespace xla {
 namespace {
+
+using ::testing::Eq;
 
 class TestDevice : public PjRtDevice {
  public:
@@ -145,6 +152,66 @@ TEST(TrackedDeviceBufferTest, AsShapedBuffer) {
     ++expected_it;
   }
   EXPECT_TRUE(expected_it == expected_buffer_sequence.end());
+}
+
+TEST(TrackedDeviceBufferTest, ConstructDelayedSyncPoint) {
+  LocalClient* client = ClientLibrary::LocalClientOrDie();
+  TF_ASSERT_OK_AND_ASSIGN(se::StreamExecutor * executor,
+                          client->backend().stream_executor(0));
+  int dummy = 0;
+  se::DeviceAddressBase address(&dummy, sizeof(dummy));
+
+  LocalDeviceState sync_device(executor, client, LocalDeviceState::kSynchronous,
+                               /*max_inflight_computations=*/std::nullopt,
+                               /*allow_event_reuse=*/false,
+                               /*use_callback_stream=*/false);
+  EXPECT_EQ(RawSEDeviceMemory::GetNextComputeStreamSyncPoint(&sync_device),
+            std::nullopt);
+
+  // Explicit sync_point is ignored for non-kComputeSynchronized devices.
+  tsl::AsyncValueRef<RawSEDeviceMemory> sync_buf =
+      RawSEDeviceMemory::CreateDelayedMemory();
+  RawSEDeviceMemory::ConstructDelayed(sync_buf, address, &sync_device,
+                                      /*allocator=*/nullptr, /*sync_point=*/0);
+  EXPECT_THAT(sync_buf->GetDefinitionEvent(/*async_work_runner=*/nullptr,
+                                           /*nullptr_if_past=*/false),
+              absl_testing::IsOkAndHolds(Eq(BufferSequencingEventRef())));
+
+  LocalDeviceState compute_sync_device(
+      executor, client, LocalDeviceState::kComputeSynchronized,
+      /*max_inflight_computations=*/std::nullopt, /*allow_event_reuse=*/false,
+      /*use_callback_stream=*/false);
+  std::optional<size_t> sync_point =
+      RawSEDeviceMemory::GetNextComputeStreamSyncPoint(&compute_sync_device);
+  ASSERT_TRUE(sync_point.has_value());
+
+  tsl::AsyncValueRef<RawSEDeviceMemory> no_sync_buf =
+      RawSEDeviceMemory::CreateDelayedMemory();
+  RawSEDeviceMemory::ConstructDelayed(no_sync_buf, address,
+                                      &compute_sync_device,
+                                      /*allocator=*/nullptr, std::nullopt);
+  EXPECT_THAT(no_sync_buf->GetDefinitionEvent(/*async_work_runner=*/nullptr,
+                                              /*nullptr_if_past=*/false),
+              absl_testing::IsOkAndHolds(Eq(BufferSequencingEventRef())));
+
+  tsl::AsyncValueRef<RawSEDeviceMemory> first_buf =
+      RawSEDeviceMemory::CreateDelayedMemory();
+  tsl::AsyncValueRef<RawSEDeviceMemory> second_buf =
+      RawSEDeviceMemory::CreateDelayedMemory();
+  RawSEDeviceMemory::ConstructDelayed(first_buf, address, &compute_sync_device,
+                                      /*allocator=*/nullptr, sync_point);
+  RawSEDeviceMemory::ConstructDelayed(second_buf, address, &compute_sync_device,
+                                      /*allocator=*/nullptr, sync_point);
+  TF_ASSERT_OK_AND_ASSIGN(
+      BufferSequencingEventRef first_event,
+      first_buf->GetDefinitionEvent(/*async_work_runner=*/nullptr,
+                                    /*nullptr_if_past=*/false));
+  TF_ASSERT_OK_AND_ASSIGN(
+      BufferSequencingEventRef second_event,
+      second_buf->GetDefinitionEvent(/*async_work_runner=*/nullptr,
+                                     /*nullptr_if_past=*/false));
+  ASSERT_TRUE(first_event);
+  EXPECT_EQ(first_event, second_event);
 }
 
 TEST(TrackedDeviceBufferTest, ForeignMemoryWithoutOnDeleteCallback) {

@@ -16,39 +16,23 @@ limitations under the License.
 #ifndef XLA_PJRT_SE_TRACKED_DEVICE_BUFFER_H_
 #define XLA_PJRT_SE_TRACKED_DEVICE_BUFFER_H_
 
-#include <atomic>
-#include <cstdint>
-#include <functional>
-#include <memory>
-#include <string>
+#include <cstddef>
+#include <optional>
+#include <utility>
 
-#include "absl/base/thread_annotations.h"
-#include "absl/container/flat_hash_map.h"
-#include "absl/container/flat_hash_set.h"
-#include "absl/container/inlined_vector.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
-#include "absl/synchronization/mutex.h"
-#include "absl/types/span.h"
-#include "xla/pjrt/abstract_tracked_device_buffer.h"
 #include "xla/pjrt/async_work_runner.h"
 #include "xla/pjrt/pjrt_client.h"
-#include "xla/pjrt/pjrt_common.h"
 #include "xla/pjrt/se/buffer_sequencing_event.h"
-#include "xla/pjrt/se/event_pool.h"
 #include "xla/pjrt/se/local_device_state.h"
-#include "xla/service/executable.h"
-#include "xla/service/maybe_owning_device_address.h"
 #include "xla/service/shaped_buffer.h"
 #include "xla/shape.h"
-#include "xla/shape_tree.h"
 #include "xla/stream_executor/device_address.h"
 #include "xla/stream_executor/device_address_allocator.h"
 #include "xla/tsl/concurrency/async_value_ref.h"
-#include "xla/tsl/concurrency/ref_count.h"
-#include "xla/tsl/platform/threadpool.h"
 
 namespace xla {
 
@@ -74,10 +58,30 @@ class RawSEDeviceMemory {
       se::DeviceAddressBase value, LocalDeviceState* local_device,
       se::DeviceAddressAllocator* allocator);
   static tsl::AsyncValueRef<RawSEDeviceMemory> CreateDelayedMemory();
-  static void ConstructDelayed(tsl::AsyncValueRef<RawSEDeviceMemory> buf,
+  // Returns the compute-stream sync point to pass to `ConstructDelayed` for
+  // `local_device`, or `std::nullopt` if `local_device` does not use
+  // `kComputeSynchronized` allocation.
+  static std::optional<size_t> GetNextComputeStreamSyncPoint(
+      LocalDeviceState* local_device) {
+    if (local_device->allocation_model() ==
+        LocalDeviceState::kComputeSynchronized) {
+      return local_device->GetNextComputeStreamSyncPoint();
+    }
+    return std::nullopt;
+  }
+
+  static void ConstructDelayed(const tsl::AsyncValueRef<RawSEDeviceMemory>& buf,
                                se::DeviceAddressBase value,
                                LocalDeviceState* local_device,
                                se::DeviceAddressAllocator* allocator);
+  // Constructs `buf` with a pre-captured `sync_point` (e.g., from
+  // `GetNextComputeStreamSyncPoint`). Ignored when `local_device` does not use
+  // `kComputeSynchronized` allocation.
+  static void ConstructDelayed(const tsl::AsyncValueRef<RawSEDeviceMemory>& buf,
+                               se::DeviceAddressBase value,
+                               LocalDeviceState* local_device,
+                               se::DeviceAddressAllocator* allocator,
+                               std::optional<size_t> sync_point);
   static tsl::AsyncValueRef<RawSEDeviceMemory> CreateForeign(
       se::DeviceAddressBase value,
       absl::AnyInvocable<void() &&> on_delete_callback);

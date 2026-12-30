@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <cstddef>
 #include <limits>
+#include <optional>
 #include <utility>
 
 #include "absl/functional/any_invocable.h"
@@ -56,14 +57,22 @@ class AllocatedRawSEDeviceMemory : public RawSEDeviceMemory {
   AllocatedRawSEDeviceMemory(se::DeviceAddressBase value,
                              LocalDeviceState* local_device,
                              se::DeviceAddressAllocator* allocator)
+      : AllocatedRawSEDeviceMemory(
+            value, local_device, allocator,
+            RawSEDeviceMemory::GetNextComputeStreamSyncPoint(local_device)) {}
+
+  AllocatedRawSEDeviceMemory(se::DeviceAddressBase value,
+                             LocalDeviceState* local_device,
+                             se::DeviceAddressAllocator* allocator,
+                             std::optional<size_t> sync_point)
       : RawSEDeviceMemory(value),
         allocator_(allocator),
-        local_device_(local_device) {
-    if (local_device_->allocation_model() ==
-        LocalDeviceState::kComputeSynchronized) {
-      sync_point_ = local_device_->GetNextComputeStreamSyncPoint();
-    }
-  }
+        local_device_(local_device),
+        sync_point_(local_device->allocation_model() ==
+                                LocalDeviceState::kComputeSynchronized &&
+                            sync_point.has_value()
+                        ? *sync_point
+                        : std::numeric_limits<size_t>::max()) {}
 
   ~AllocatedRawSEDeviceMemory() override {
     if (allocator_) {
@@ -115,10 +124,19 @@ tsl::AsyncValueRef<RawSEDeviceMemory> RawSEDeviceMemory::Create(
 }
 
 /*static*/ void RawSEDeviceMemory::ConstructDelayed(
-    tsl::AsyncValueRef<RawSEDeviceMemory> buf, se::DeviceAddressBase value,
-    LocalDeviceState* local_device, se::DeviceAddressAllocator* allocator) {
+    const tsl::AsyncValueRef<RawSEDeviceMemory>& buf,
+    se::DeviceAddressBase value, LocalDeviceState* local_device,
+    se::DeviceAddressAllocator* allocator) {
   tsl::Cast<AllocatedRawSEDeviceMemory>(buf).emplace(value, local_device,
                                                      allocator);
+}
+
+/*static*/ void RawSEDeviceMemory::ConstructDelayed(
+    const tsl::AsyncValueRef<RawSEDeviceMemory>& buf,
+    se::DeviceAddressBase value, LocalDeviceState* local_device,
+    se::DeviceAddressAllocator* allocator, std::optional<size_t> sync_point) {
+  tsl::Cast<AllocatedRawSEDeviceMemory>(buf).emplace(value, local_device,
+                                                     allocator, sync_point);
 }
 
 /*static*/ tsl::AsyncValueRef<RawSEDeviceMemory>

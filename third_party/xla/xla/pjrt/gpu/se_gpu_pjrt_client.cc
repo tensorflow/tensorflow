@@ -2992,6 +2992,9 @@ static absl::StatusOr<PjRtStreamExecutorExecutionOutput> RunGpuAsync(
   absl::flat_hash_set<se::DeviceAddressBase> buffers_in_result;
   buffers_in_result.reserve(results.size());
 
+  std::optional<size_t> sync_point =
+      RawSEDeviceMemory::GetNextComputeStreamSyncPoint(local_device_state);
+
   auto set_result = [&](const ShapeIndex& index,
                         const gpu::GpuExecutable::OutputInfo& output_info,
                         int i) -> absl::Status {
@@ -3008,16 +3011,17 @@ static absl::StatusOr<PjRtStreamExecutorExecutionOutput> RunGpuAsync(
         << "Looking at: allocation " << output_info.allocation_index
         << " @ index: " << index.ToString();
 
-    auto buf = results[i]
-                   .get()
-                   ->down_cast<PjRtStreamExecutorRawBuffer>()
-                   ->device_buffer();
+    const auto& buf = results[i]
+                          .get()
+                          ->down_cast<PjRtStreamExecutorRawBuffer>()
+                          ->device_buffer();
     if (output_info.alias_config) {
-      auto input = flat_arguments[parameter_is_tupled_arguments
-                                      ? allocation->param_shape_index()[0]
-                                      : allocation->parameter_number()]
-                       ->down_cast<PjRtStreamExecutorRawBuffer>()
-                       ->device_buffer();
+      const auto& input =
+          flat_arguments[parameter_is_tupled_arguments
+                             ? allocation->param_shape_index()[0]
+                             : allocation->parameter_number()]
+              ->down_cast<PjRtStreamExecutorRawBuffer>()
+              ->device_buffer();
       bool is_donated = input == buf;
       if (output_info.alias_config->must_alias() && !is_donated) {
         return InvalidArgument(
@@ -3045,6 +3049,10 @@ static absl::StatusOr<PjRtStreamExecutorExecutionOutput> RunGpuAsync(
                         "%s\n%s\n", status.message(),
                         gpu_exec->buffer_allocations_debug_summary());
                   }));
+          // Refresh the sync point after allocation so the copy-protected
+          // buffer cannot inherit an older sync point than its allocator slot.
+          sync_point = RawSEDeviceMemory::GetNextComputeStreamSyncPoint(
+              local_device_state);
         }
       }
     }
@@ -3058,7 +3066,7 @@ static absl::StatusOr<PjRtStreamExecutorExecutionOutput> RunGpuAsync(
     buffers_in_result.insert(result_buffer);
 
     RawSEDeviceMemory::ConstructDelayed(buf, result_buffer, local_device_state,
-                                        memory_allocator);
+                                        memory_allocator, sync_point);
     return absl::OkStatus();
   };
 
