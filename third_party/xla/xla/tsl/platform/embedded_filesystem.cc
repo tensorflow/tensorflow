@@ -20,6 +20,7 @@ limitations under the License.
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "absl/algorithm/container.h"
@@ -56,7 +57,8 @@ absl::Status EmbedRandomAccessFile::Read(uint64_t offset,
   size_t bytes_to_read = std::min(scratch.size(), contents_.size() - offset);
   std::copy(contents_.begin() + offset,
             contents_.begin() + offset + bytes_to_read, scratch.begin());
-  result = absl::string_view(scratch.data(), bytes_to_read);
+  result =
+      std::string_view(scratch.data(), scratch.size()).substr(0, bytes_to_read);
 
   if (bytes_to_read < scratch.size()) {
     return absl::OutOfRangeError(
