@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "xla/debug_options_flags.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstdlib>
@@ -25,6 +26,7 @@ limitations under the License.
 #include <optional>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "absl/algorithm/container.h"
@@ -47,6 +49,7 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/time/time.h"
 #include "google/protobuf/descriptor.h"
+#include "google/protobuf/repeated_field.h"
 #include "google/protobuf/text_format.h"
 #include "xla/core/autotuner/backends.pb.h"
 #include "xla/debug_options_parsers.h"
@@ -149,16 +152,6 @@ void AbslStringify(Sink& sink, DebugOptions::CollectivePipeliningMode mode) {
 
 namespace {
 
-template <typename T>
-static auto FindRepeatedFieldValue(google::protobuf::RepeatedField<int>* list, T value) {
-  for (auto it = list->begin(); it != list->end(); ++it) {
-    if (*it == value) {
-      return it;
-    }
-  }
-  return list->end();
-}
-
 // Returns a `DebugOptions` setter for repeated enum flag of type `T`.
 template <typename T>
 static std::function<bool(const std::string&)> SetterForRepeatedEnum(
@@ -181,9 +174,10 @@ static std::function<bool(const std::string&)> SetterForRepeatedEnum(
                                        value_modifiers.status().message());
       return false;
     }
+    google::protobuf::RepeatedField<int> updated = *mutable_array;
     for (const auto& mod : *value_modifiers) {
       if (mod.op == details::RepeatedFlagModifier::Op::kClear) {
-        mutable_array->Clear();
+        updated.Clear();
         continue;
       }
       T value;
@@ -192,15 +186,15 @@ static std::function<bool(const std::string&)> SetterForRepeatedEnum(
                                          flag_name, mod.value);
         return false;
       }
-      auto it = FindRepeatedFieldValue(mutable_array, value);
       if (mod.op == details::RepeatedFlagModifier::Op::kAdd &&
-          it == mutable_array->end()) {  // Do not add duplicates.
-        mutable_array->Add(value);
-      } else if (mod.op == details::RepeatedFlagModifier::Op::kRemove &&
-                 it != mutable_array->end()) {
-        mutable_array->erase(it);
+          !absl::c_contains(updated, value)) {  // Do not add duplicates.
+        updated.Add(value);
+      } else if (mod.op == details::RepeatedFlagModifier::Op::kRemove) {
+        updated.erase(std::remove(updated.begin(), updated.end(), value),
+                      updated.end());
       }
     }
+    *mutable_array = std::move(updated);
     return true;
   };
 }

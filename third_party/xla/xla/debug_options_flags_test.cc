@@ -1019,5 +1019,38 @@ TEST(DebugOptions, ExperimentalTilingOptionsInvalidFlagReturnsFalse) {
   EXPECT_FALSE(ParseExperimentalTilingOptionsFlag("unknown", opts));
   EXPECT_FALSE(ParseExperimentalTilingOptionsFlag("unspecified", opts));
 }
+
+TEST(DebugOptions, RepeatedEnumRemoveErasesDuplicates) {
+  DebugOptions opts = DefaultDebugOptionsIgnoringFlags();
+  opts.clear_xla_experimental_tiling_options();
+  opts.add_xla_experimental_tiling_options(
+      DebugOptions::EXPERIMENTAL_TILING_OPTION_NEW_CONFIG);
+  opts.add_xla_experimental_tiling_options(
+      DebugOptions::EXPERIMENTAL_TILING_OPTION_NEW_CONFIG);
+  opts.add_xla_experimental_tiling_options(
+      DebugOptions::EXPERIMENTAL_TILING_OPTION_GATHER);
+  opts.add_xla_experimental_tiling_options(
+      DebugOptions::EXPERIMENTAL_TILING_OPTION_NEW_CONFIG);
+
+  EXPECT_TRUE(ParseExperimentalTilingOptionsFlag("-new_config", opts));
+  EXPECT_THAT(opts.xla_experimental_tiling_options(),
+              ElementsAre(DebugOptions::EXPERIMENTAL_TILING_OPTION_GATHER));
+}
+
+TEST(DebugOptions, RepeatedEnumInvalidParsePreservesExistingValues) {
+  for (const std::string& flag_value :
+       {"unknown", "gather,unknown", "-new_config,+unknown"}) {
+    SCOPED_TRACE(flag_value);
+    DebugOptions opts = DefaultDebugOptionsIgnoringFlags();
+    opts.clear_xla_experimental_tiling_options();
+    opts.add_xla_experimental_tiling_options(
+        DebugOptions::EXPERIMENTAL_TILING_OPTION_NEW_CONFIG);
+
+    EXPECT_FALSE(ParseExperimentalTilingOptionsFlag(flag_value, opts));
+    EXPECT_THAT(
+        opts.xla_experimental_tiling_options(),
+        ElementsAre(DebugOptions::EXPERIMENTAL_TILING_OPTION_NEW_CONFIG));
+  }
+}
 }  // namespace
 }  // namespace xla
