@@ -22,11 +22,11 @@ limitations under the License.
 
 #include "tensorflow/core/kernels/image/resize_bilinear_op.h"
 
-#ifdef __SSE4_1__
-#include <xmmintrin.h>
-#endif
-
-#include <memory>
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <type_traits>
+#include <vector>
 
 #include "unsupported/Eigen/CXX11/Tensor"  // from @eigen_archive
 #include "tensorflow/core/framework/op_kernel.h"
@@ -105,158 +105,204 @@ inline void compute_interpolation_weights(const Scaler scaler,
   }
 }
 
-/**
- * Computes the bilinear interpolation from the appropriate 4 float points
- * and the linear interpolation weights.
- */
-inline float compute_lerp(const float top_left, const float top_right,
-                          const float bottom_left, const float bottom_right,
-                          const float x_lerp, const float y_lerp) {
-  const float top = top_left + (top_right - top_left) * x_lerp;
-  const float bottom = bottom_left + (bottom_right - bottom_left) * x_lerp;
-  return top + (bottom - top) * y_lerp;
+template <typename V, typename S>
+inline V Lerp(const V a, const V b, const S t) {
+  return a + (b - a) * t;
 }
-
-#ifdef __SSE4_1__
-/* Vector version of the above */
-inline __m128 compute_lerp_v(const __m128 top_left, const __m128 top_right,
-                             const __m128 bottom_left,
-                             const __m128 bottom_right, const __m128 x_lerp,
-                             const __m128 y_lerp) {
-  const __m128 top =
-      _mm_add_ps(top_left, _mm_mul_ps(_mm_sub_ps(top_right, top_left), x_lerp));
-  const __m128 bottom = _mm_add_ps(
-      bottom_left, _mm_mul_ps(_mm_sub_ps(bottom_right, bottom_left), x_lerp));
-  return _mm_add_ps(top, _mm_mul_ps(_mm_sub_ps(bottom, top), y_lerp));
-}
-#endif
 
 template <typename T>
-void ResizeLineChannels(const T* const ys_input_lower_ptr,
-                        const T* const ys_input_upper_ptr,
-                        const CachedInterpolation* const xs,
-                        const float ys_lerp, const int64_t out_width,
-                        float* out_y, const int channels) {
+inline void ResizeLineScalar(const T* const lower_row, const T* const upper_row,
+                             const CachedInterpolation* const xs,
+                             const float y_lerp, const int64_t out_width,
+                             const int channels,
+                             float* const __restrict out_y) {
   for (int64_t x = 0; x < out_width; ++x) {
     const int64_t xs_lower = xs[x].lower;
     const int64_t xs_upper = xs[x].upper;
     const float xs_lerp = xs[x].lerp;
-
     for (int c = 0; c < channels; ++c) {
-      const float top_left(ys_input_lower_ptr[xs_lower + c]);
-      const float top_right(ys_input_lower_ptr[xs_upper + c]);
-      const float bottom_left(ys_input_upper_ptr[xs_lower + c]);
-      const float bottom_right(ys_input_upper_ptr[xs_upper + c]);
-
-      out_y[x * channels + c] = compute_lerp(top_left, top_right, bottom_left,
-                                             bottom_right, xs_lerp, ys_lerp);
+      const float top =
+          Lerp(static_cast<float>(lower_row[xs_lower + c]),
+               static_cast<float>(lower_row[xs_upper + c]), xs_lerp);
+      const float bot =
+          Lerp(static_cast<float>(upper_row[xs_lower + c]),
+               static_cast<float>(upper_row[xs_upper + c]), xs_lerp);
+      out_y[x * channels + c] = Lerp(top, bot, y_lerp);
     }
   }
 }
 
-#ifdef __SSE4_1__
-
-// Load 3 floats from the given buffer, which must be of size at least 4.
-template <typename T>
-inline __m128 load_3xfloat_v(T* values) {
-  return _mm_set_ps(0.0f, static_cast<float>(values[2]),
-                    static_cast<float>(values[1]),
-                    static_cast<float>(values[0]));
-}
-
-// Specialize cases that can be done more efficiently.
-template <>
-inline __m128 load_3xfloat_v(float* values) {
-  return _mm_loadu_ps(values);
-}
-
-template <typename T>
-void ResizeLine3ChannelsVector(const T* const ys_input_lower_ptr,
-                               const T* const ys_input_upper_ptr,
-                               const CachedInterpolation* const xs,
-                               const float ys_lerp, const int64_t out_width,
-                               float* out_y) {
-  const __m128 ys_lerp_v = _mm_set1_ps(ys_lerp);
-  // All pixels but the last one can overflow, vectorize the inside of the
-  // row.
-  int64_t x = 0;
-  for (x = 0; x < out_width - 1; ++x) {
-    const int64_t xs_lower = xs[x].lower;
-    const int64_t xs_upper = xs[x].upper;
-    const __m128 xs_lerp_v = _mm_set1_ps(xs[x].lerp);
-
-    const __m128 top_left_v = load_3xfloat_v(ys_input_lower_ptr + xs_lower);
-    const __m128 top_right_v = load_3xfloat_v(ys_input_lower_ptr + xs_upper);
-    const __m128 bottom_left_v = load_3xfloat_v(ys_input_upper_ptr + xs_lower);
-    const __m128 bottom_right_v = load_3xfloat_v(ys_input_upper_ptr + xs_upper);
-
-    _mm_storeu_ps(out_y + x * 3,
-                  compute_lerp_v(top_left_v, top_right_v, bottom_left_v,
-                                 bottom_right_v, xs_lerp_v, ys_lerp_v));
-  }
-  // The last pixel of each row must be done in a non-vectorized way
-  // because we cannot overflow.
-  ResizeLineChannels(ys_input_lower_ptr, ys_input_upper_ptr, xs + out_width - 1,
-                     ys_lerp, 1, out_y + (out_width - 1) * 3, 3);
-}
+#if defined(__has_builtin)
+#if __has_builtin(__builtin_convertvector)
+#define TF_RESIZE_BILINEAR_HAS_VEC4 1
+#endif
 #endif
 
+#ifdef TF_RESIZE_BILINEAR_HAS_VEC4
+using Float4 = float __attribute__((vector_size(16)));
+using Int32x4 = int32_t __attribute__((vector_size(16)));
+using Uint8x4 = uint8_t __attribute__((vector_size(4)));
+
+// Returns the largest prefix [0, safe_out_width) where 4-element loads from
+// `row + xs[x].upper` and 4-float stores to `out_y + x * 3` stay in bounds.
+// Relies on `xs[].upper` being monotonic non-decreasing.
+inline int64_t ComputeSafeOutWidth(const CachedInterpolation* xs,
+                                   const int64_t in_row_size,
+                                   const int64_t out_width) {
+  int64_t safe_out_width = std::max<int64_t>(out_width - 1, 0);
+  while (safe_out_width > 0 && xs[safe_out_width - 1].upper > in_row_size - 4) {
+    --safe_out_width;
+  }
+  return safe_out_width;
+}
+
 template <typename T>
-void resize_image(
-    typename TTypes<T, 4>::ConstTensor images, const int batch_size,
-    const int64_t in_height, const int64_t in_width, const int64_t out_height,
-    const int64_t out_width, const int channels,
-    const std::vector<CachedInterpolation>& xs,
-    const std::vector<CachedInterpolation>& ys,
-    typename TTypes<float, 4>::Tensor output) TF_ATTRIBUTE_NOINLINE;
+inline Float4 HorizLerp4(const T* const row, const CachedInterpolation& xi) {
+  if constexpr (std::is_same_v<T, uint8_t>) {
+    Uint8x4 v_lo, v_hi;
+    std::memcpy(&v_lo, row + xi.lower, sizeof(v_lo));
+    std::memcpy(&v_hi, row + xi.upper, sizeof(v_hi));
+    const Int32x4 lo = __builtin_convertvector(v_lo, Int32x4);
+    const Int32x4 hi = __builtin_convertvector(v_hi, Int32x4);
+    return __builtin_convertvector(lo, Float4) +
+           __builtin_convertvector(hi - lo, Float4) * xi.lerp;
+  } else {
+    Float4 lo, hi;
+    std::memcpy(&lo, row + xi.lower, sizeof(lo));
+    std::memcpy(&hi, row + xi.upper, sizeof(hi));
+    return Lerp(lo, hi, xi.lerp);
+  }
+}
+
+template <typename T>
+inline Float4 HorizLerp4x1(const T* const row,
+                           const CachedInterpolation* const xs) {
+  const Float4 xl = {xs[0].lerp, xs[1].lerp, xs[2].lerp, xs[3].lerp};
+  if constexpr (std::is_same_v<T, uint8_t>) {
+    const Int32x4 lo = {row[xs[0].lower], row[xs[1].lower], row[xs[2].lower],
+                        row[xs[3].lower]};
+    const Int32x4 hi = {row[xs[0].upper], row[xs[1].upper], row[xs[2].upper],
+                        row[xs[3].upper]};
+    return __builtin_convertvector(lo, Float4) +
+           __builtin_convertvector(hi - lo, Float4) * xl;
+  } else {
+    const Float4 lo = {row[xs[0].lower], row[xs[1].lower], row[xs[2].lower],
+                       row[xs[3].lower]};
+    const Float4 hi = {row[xs[0].upper], row[xs[1].upper], row[xs[2].upper],
+                       row[xs[3].upper]};
+    return Lerp(lo, hi, xl);
+  }
+}
+
+template <typename T, int kChannels>
+void ResizeLineVec(const T* const lower_row, const T* const upper_row,
+                   const CachedInterpolation* const xs, const float y_lerp,
+                   const int64_t vec_end, const int64_t out_width,
+                   float* const __restrict out_y) {
+  static_assert(kChannels == 1 || kChannels == 3 || kChannels == 4);
+  int64_t x = 0;
+  if constexpr (kChannels == 3 || kChannels == 4) {
+    auto eval_pixel = [&](int64_t px) {
+      return Lerp(HorizLerp4(lower_row, xs[px]), HorizLerp4(upper_row, xs[px]),
+                  y_lerp);
+    };
+    // Process 2 pixels per iteration as independent Float4 lanes for ILP.
+    for (; x + 1 < vec_end; x += 2) {
+      const Float4 r0 = eval_pixel(x);
+      const Float4 r1 = eval_pixel(x + 1);
+      std::memcpy(out_y + x * kChannels, &r0, sizeof(r0));
+      std::memcpy(out_y + (x + 1) * kChannels, &r1, sizeof(r1));
+    }
+    if (x < vec_end) {
+      const Float4 r = eval_pixel(x);
+      std::memcpy(out_y + x * kChannels, &r, sizeof(r));
+      ++x;
+    }
+  } else {
+    for (; x + 3 < vec_end; x += 4) {
+      const Float4 r = Lerp(HorizLerp4x1(lower_row, xs + x),
+                            HorizLerp4x1(upper_row, xs + x), y_lerp);
+      std::memcpy(out_y + x, &r, sizeof(r));
+    }
+  }
+  ResizeLineScalar(lower_row, upper_row, xs + x, y_lerp, out_width - x,
+                   kChannels, out_y + x * kChannels);
+}
+
+template <typename T, int kChannels>
+void ResizeImageVec(const T* input_b_ptr, const int batch_size,
+                    const int64_t in_row_size,
+                    const int64_t in_batch_num_values, const int64_t out_height,
+                    const int64_t out_width, const int64_t out_row_size,
+                    const CachedInterpolation* xs,
+                    const CachedInterpolation* ys, float* output_y_ptr) {
+  const int64_t vec_end = (kChannels == 3)
+                              ? ComputeSafeOutWidth(xs, in_row_size, out_width)
+                              : out_width;
+  for (int b = 0; b < batch_size; ++b) {
+    for (int64_t y = 0; y < out_height; ++y) {
+      ResizeLineVec<T, kChannels>(input_b_ptr + ys[y].lower * in_row_size,
+                                  input_b_ptr + ys[y].upper * in_row_size, xs,
+                                  ys[y].lerp, vec_end, out_width, output_y_ptr);
+      output_y_ptr += out_row_size;
+    }
+    input_b_ptr += in_batch_num_values;
+  }
+}
+#endif  // TF_RESIZE_BILINEAR_HAS_VEC4
+
 template <typename T>
 void resize_image(typename TTypes<T, 4>::ConstTensor images,
                   const int batch_size, const int64_t in_height,
                   const int64_t in_width, const int64_t out_height,
                   const int64_t out_width, const int channels,
                   const std::vector<CachedInterpolation>& xs_vec,
-                  const std::vector<CachedInterpolation>& ys,
+                  const std::vector<CachedInterpolation>& ys_vec,
                   typename TTypes<float, 4>::Tensor output) {
   const int64_t in_row_size = in_width * channels;
   const int64_t in_batch_num_values = in_height * in_row_size;
   const int64_t out_row_size = out_width * channels;
-
   const T* input_b_ptr = images.data();
   const CachedInterpolation* xs = xs_vec.data();
+  const CachedInterpolation* ys = ys_vec.data();
+  float* output_y_ptr = output.data();
 
-  if (channels == 3) {
-    float* output_y_ptr = output.data();
-    for (int b = 0; b < batch_size; ++b) {
-      for (int64_t y = 0; y < out_height; ++y) {
-        const T* ys_input_lower_ptr = input_b_ptr + ys[y].lower * in_row_size;
-        const T* ys_input_upper_ptr = input_b_ptr + ys[y].upper * in_row_size;
-#ifdef __SSE4_1__
-        ResizeLine3ChannelsVector(ys_input_lower_ptr, ys_input_upper_ptr, xs,
-                                  ys[y].lerp, out_width, output_y_ptr);
-#else
-        ResizeLineChannels(ys_input_lower_ptr, ys_input_upper_ptr, xs,
-                           ys[y].lerp, out_width, output_y_ptr, 3);
-#endif
-        output_y_ptr += out_row_size;
-      }
-      input_b_ptr += in_batch_num_values;
-    }
-  } else {
-    float* output_y_ptr = output.data();
-    for (int b = 0; b < batch_size; ++b) {
-      for (int64_t y = 0; y < out_height; ++y) {
-        const T* ys_input_lower_ptr = input_b_ptr + ys[y].lower * in_row_size;
-        const T* ys_input_upper_ptr = input_b_ptr + ys[y].upper * in_row_size;
-
-        ResizeLineChannels(ys_input_lower_ptr, ys_input_upper_ptr, xs,
-                           ys[y].lerp, out_width, output_y_ptr, channels);
-
-        output_y_ptr += out_row_size;
-      }
-      input_b_ptr += in_batch_num_values;
+#ifdef TF_RESIZE_BILINEAR_HAS_VEC4
+  if constexpr (std::is_same_v<T, uint8_t> || std::is_same_v<T, float>) {
+    switch (channels) {
+      case 1:
+        ResizeImageVec<T, 1>(input_b_ptr, batch_size, in_row_size,
+                             in_batch_num_values, out_height, out_width,
+                             out_row_size, xs, ys, output_y_ptr);
+        return;
+      case 3:
+        ResizeImageVec<T, 3>(input_b_ptr, batch_size, in_row_size,
+                             in_batch_num_values, out_height, out_width,
+                             out_row_size, xs, ys, output_y_ptr);
+        return;
+      case 4:
+        ResizeImageVec<T, 4>(input_b_ptr, batch_size, in_row_size,
+                             in_batch_num_values, out_height, out_width,
+                             out_row_size, xs, ys, output_y_ptr);
+        return;
+      default:
+        break;
     }
   }
+#endif
+
+  for (int b = 0; b < batch_size; ++b) {
+    for (int64_t y = 0; y < out_height; ++y) {
+      ResizeLineScalar(input_b_ptr + ys[y].lower * in_row_size,
+                       input_b_ptr + ys[y].upper * in_row_size, xs, ys[y].lerp,
+                       out_width, channels, output_y_ptr);
+      output_y_ptr += out_row_size;
+    }
+    input_b_ptr += in_batch_num_values;
+  }
 }
+
+#undef TF_RESIZE_BILINEAR_HAS_VEC4
 
 // Casts from float16 to T.
 template <typename Device, typename T>

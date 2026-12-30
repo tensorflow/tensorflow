@@ -13,6 +13,11 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include <cstdint>
+#include <random>
+#include <type_traits>
+#include <vector>
+
 #include "tensorflow/core/common_runtime/device_factory.h"
 #include "tensorflow/core/framework/allocator.h"
 #include "tensorflow/core/framework/fake_input.h"
@@ -77,9 +82,11 @@ class ResizeBilinearOpTestBase
     return input;
   }
 
-  // This is the straight forward unoptimized implementation of resize bilinear
-  // We use this to confirm that the optimized version is exactly identical.
-  void ResizeBilinearBaseline(TTypes<float, 4>::ConstTensor images,
+  // Straightforward unoptimized implementation of resize bilinear used as a
+  // reference for validating the optimized kernel within floating-point
+  // tolerance.
+  template <typename T>
+  void ResizeBilinearBaseline(typename TTypes<T, 4>::ConstTensor images,
                               TTypes<float, 4>::Tensor output) {
     const int batch = images.dimension(0);
     const int64_t in_height = images.dimension(1);
@@ -92,8 +99,14 @@ class ResizeBilinearOpTestBase
     const int64_t out_height = output.dimension(1);
     const int64_t out_width = output.dimension(2);
 
-    const float height_scale = in_height / static_cast<float>(out_height);
-    const float width_scale = in_width / static_cast<float>(out_width);
+    const float height_scale =
+        (align_corners_ && in_height > 1 && out_height > 1)
+            ? (in_height - 1) / static_cast<float>(out_height - 1)
+            : in_height / static_cast<float>(out_height);
+    const float width_scale =
+        (align_corners_ && in_width > 1 && out_width > 1)
+            ? (in_width - 1) / static_cast<float>(out_width - 1)
+            : in_width / static_cast<float>(out_width);
 
     for (int b = 0; b < batch; ++b) {
       for (int64_t y = 0; y < out_height; ++y) {
@@ -117,12 +130,14 @@ class ResizeBilinearOpTestBase
               std::min(static_cast<int64_t>(ceilf(in_x)), in_width - 1);
           const float x_lerp = in_x - std::floor(in_x);
           for (int c = 0; c < channels; ++c) {
-            const float top_left = images(b, top_y_index, left_x_index, c);
-            const float top_right = images(b, top_y_index, right_x_index, c);
+            const float top_left =
+                static_cast<float>(images(b, top_y_index, left_x_index, c));
+            const float top_right =
+                static_cast<float>(images(b, top_y_index, right_x_index, c));
             const float bottom_left =
-                images(b, bottom_y_index, left_x_index, c);
+                static_cast<float>(images(b, bottom_y_index, left_x_index, c));
             const float bottom_right =
-                images(b, bottom_y_index, right_x_index, c);
+                static_cast<float>(images(b, bottom_y_index, right_x_index, c));
             const float top = top_left + (top_right - top_left) * x_lerp;
             const float bottom =
                 bottom_left + (bottom_right - bottom_left) * x_lerp;
@@ -130,6 +145,70 @@ class ResizeBilinearOpTestBase
           }
         }
       }
+    }
+  }
+
+  void ResizeBilinearBaseline(TTypes<float, 4>::ConstTensor images,
+                              TTypes<float, 4>::Tensor output) {
+    ResizeBilinearBaseline<float>(images, output);
+  }
+
+  template <typename T>
+  void InitResizeOp() {
+    TF_ASSERT_OK(NodeDefBuilder("resize_bilinear_op", "ResizeBilinear")
+                     .Input(FakeInput(DataTypeToEnum<T>::v()))
+                     .Input(FakeInput(DT_INT32))
+                     .Attr("align_corners", align_corners_)
+                     .Attr("half_pixel_centers", half_pixel_centers_)
+                     .Finalize(node_def()));
+    TF_ASSERT_OK(InitOp());
+  }
+
+  template <typename T>
+  void TestResizeBilinearAccuracy(int batch_size, int in_height, int in_width,
+                                  int out_height, int out_width, int channels) {
+    SCOPED_TRACE(::testing::Message()
+                 << "batch=" << batch_size << " in=" << in_height << "x"
+                 << in_width << " out=" << out_height << "x" << out_width
+                 << " C=" << channels);
+    const TensorShape in_shape({batch_size, in_height, in_width, channels});
+    std::mt19937 rng(12345);
+    std::vector<T> in_data(in_shape.num_elements());
+    if constexpr (std::is_same_v<T, uint8_t>) {
+      std::uniform_int_distribution<int> dist(0, 255);
+      for (T& v : in_data) v = static_cast<uint8_t>(dist(rng));
+    } else {
+      std::uniform_real_distribution<float> dist(-20.0f, 20.0f);
+      for (T& v : in_data) v = static_cast<T>(dist(rng));
+    }
+
+    inputs_.clear();
+    AddInputFromArray<T>(in_shape, in_data);
+    AddInputFromArray<int32_t>(TensorShape({2}), {out_height, out_width});
+    TF_ASSERT_OK(RunOpKernel());
+
+    Tensor expected(allocator(), DT_FLOAT,
+                    TensorShape({batch_size, out_height, out_width, channels}));
+    ResizeBilinearBaseline<T>(GetInput(0).tensor<T, 4>(),
+                              expected.tensor<float, 4>());
+    test::ExpectClose(expected, *GetOutput(0), /*atol=*/1e-4);
+  }
+
+  template <typename T>
+  void RunNarrowWidthAndBoundaryTests() {
+    // Narrow widths exercise ComputeSafeOutWidth (including xs[x].upper ==
+    // in_row_size - 3 for C = 3) and the scalar tail.
+    for (int c : {1, 3, 4, 5}) {
+      for (int in_w = 1; in_w <= 5; ++in_w) {
+        for (int out_w = 1; out_w <= 9; ++out_w) {
+          TestResizeBilinearAccuracy<T>(1, 2, in_w, 4, out_w, c);
+          TestResizeBilinearAccuracy<T>(1, 4, in_w, 2, out_w, c);
+        }
+      }
+    }
+    for (int c : {1, 3, 4, 5}) {
+      TestResizeBilinearAccuracy<T>(2, 32, 48, 12, 16, c);
+      TestResizeBilinearAccuracy<T>(2, 8, 12, 16, 24, c);
     }
   }
 
@@ -525,6 +604,30 @@ TEST_P(ResizeBilinearOpTest, TestInvalidSizeElements) {
   EXPECT_EQ(s.code(), error::INVALID_ARGUMENT);
   EXPECT_TRUE(absl::StrContains(s.message(), "shape_t must have two elements"))
       << s;
+}
+
+TEST_P(ResizeBilinearOpTest, TestNarrowWidthsAndBoundaries) {
+  RunNarrowWidthAndBoundaryTests<float>();
+  if (GetParam() == TestDevice::CPU) {
+    InitResizeOp<uint8_t>();
+    RunNarrowWidthAndBoundaryTests<uint8_t>();
+  }
+}
+
+TEST_P(ResizeBilinearHalfPixelCentersOpTest, TestNarrowWidthsAndBoundaries) {
+  RunNarrowWidthAndBoundaryTests<float>();
+  if (GetParam() == TestDevice::CPU) {
+    InitResizeOp<uint8_t>();
+    RunNarrowWidthAndBoundaryTests<uint8_t>();
+  }
+}
+
+TEST_P(ResizeBilinearOpAlignCornersTest, TestNarrowWidthsAndBoundaries) {
+  RunNarrowWidthAndBoundaryTests<float>();
+  if (GetParam() == TestDevice::CPU) {
+    InitResizeOp<uint8_t>();
+    RunNarrowWidthAndBoundaryTests<uint8_t>();
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(ResizeBilinearOpTestCpu, ResizeBilinearOpTest,
