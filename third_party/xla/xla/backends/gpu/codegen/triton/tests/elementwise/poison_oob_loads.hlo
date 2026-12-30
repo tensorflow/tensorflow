@@ -1,0 +1,81 @@
+// Tests that triton_test_correctness runs both with and without poisoned
+// out-of-bounds loads by default (including with a kernel cache file), honors
+// --run_with_poison_oob_loads=false, and rejects
+// --xla_gpu_unsupported_triton_poison_oob_loads (via CLI or XLA_FLAGS).
+
+// RUN: rm -rf %t_default
+// RUN: triton_test_correctness --xla_dump_to=%t_default \
+// RUN:   --xla_dump_emitter_re=triton-to-llvm %s
+// RUN: cat %t_default/*poison_oob_off*triton_fusion.triton-to-llvm.txt \
+// RUN:   | FileCheck %s --check-prefix=CHECK-OFF
+// RUN: cat %t_default/*poison_oob_on*triton_fusion.triton-to-llvm.txt \
+// RUN:   | FileCheck %s --check-prefix=CHECK-ON
+
+// Verify that an on-disk kernel cache does not reuse the unpoisoned kernel for
+// the poisoned run. Because LoadCache registers the cached `triton_fusion`
+// name, the freshly compiled poisoned kernel gets a uniquified suffix.
+// RUN: rm -rf %t_cache %t_cache.pb
+// RUN: triton_test_correctness --xla_gpu_kernel_cache_file=%t_cache.pb \
+// RUN:   --xla_dump_to=%t_cache \
+// RUN:   --xla_dump_emitter_re=triton-to-llvm %s
+// RUN: ls %t_cache.pb
+// RUN: cat %t_cache/*poison_oob_off*triton_fusion.triton-to-llvm.txt \
+// RUN:   | FileCheck %s --check-prefix=CHECK-OFF
+// RUN: cat %t_cache/*poison_oob_on*triton_fusion*.triton-to-llvm.txt \
+// RUN:   | FileCheck %s --check-prefix=CHECK-ON
+
+// Pass --run_with_poison_oob_loads=false here specifically to test the opt-out
+// flag itself.
+// RUN: rm -rf %t_no_poison
+// RUN: triton_test_correctness --run_with_poison_oob_loads=false \
+// RUN:   --xla_dump_to=%t_no_poison \
+// RUN:   --xla_dump_emitter_re=triton-to-llvm %s
+// RUN: ls %t_no_poison | FileCheck %s --check-prefix=CHECK-NO-POISON-FILES
+// RUN: cat %t_no_poison/*poison_oob_off*triton_fusion.triton-to-llvm.txt \
+// RUN:   | FileCheck %s --check-prefix=CHECK-OFF
+
+// RUN: not triton_test_correctness \
+// RUN:   --xla_gpu_unsupported_triton_poison_oob_loads=true %s 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-FLAG-ERROR
+// RUN: not triton_test_correctness \
+// RUN:   --xla_gpu_unsupported_triton_poison_oob_loads=false %s 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-FLAG-ERROR
+// RUN: not env XLA_FLAGS=--xla_gpu_unsupported_triton_poison_oob_loads=true \
+// RUN:   triton_test_correctness %s 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-FLAG-ERROR
+// RUN: not env XLA_FLAGS=--xla_gpu_unsupported_triton_poison_oob_loads=false \
+// RUN:   triton_test_correctness %s 2>&1 \
+// RUN:   | FileCheck %s --check-prefix=CHECK-FLAG-ERROR
+
+// 1515870810 is 0x5a5a5a5a, the s32 poison fill value (repeated 0x5A byte).
+// CHECK-OFF-NOT: dense<1515870810>
+// CHECK-OFF: tt.load
+// CHECK-OFF-NOT: dense<1515870810>
+
+// CHECK-ON: dense<1515870810>
+// CHECK-ON: tt.load
+
+// CHECK-NO-POISON-FILES-NOT: poison_oob_on
+// CHECK-NO-POISON-FILES: poison_oob_off{{.*}}triton_fusion.triton-to-llvm.txt
+// CHECK-NO-POISON-FILES-NOT: poison_oob_on
+
+// CHECK-FLAG-ERROR: --xla_gpu_unsupported_triton_poison_oob_loads is controlled by triton_test_correctness; use --run_with_poison_oob_loads=false to disable the poisoned run.
+
+fusion {
+  p0 = s32[5] parameter(0)
+  ROOT not = s32[5] not(p0)
+}
+
+ENTRY main {
+  p0 = s32[5] parameter(0)
+  ROOT triton_fusion = s32[5] fusion(p0), kind=kCustom, calls=fusion,
+    backend_config={
+      "fusion_backend_config":{
+        "kind":"__triton",
+        "block_level_fusion_config":{
+          "output_tiles":[{"sizes":["8"]}],
+          "num_warps":"1",
+          "num_ctas":"1",
+          "num_stages":"1",
+          "is_tma_allowed":false}}}
+}

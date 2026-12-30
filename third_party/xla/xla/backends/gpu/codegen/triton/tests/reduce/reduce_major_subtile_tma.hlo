@@ -1,17 +1,15 @@
 // RUN: rm -rf %t
 // RUN: triton_test_correctness --xla_dump_to=%t \
 // RUN:   --xla_dump_emitter_re=triton-to-llvm %s
-// RUN: cat %t/*triton_reduction.triton-to-llvm.txt | \
+// RUN: cat %t/*poison_oob_off*triton_reduction.triton-to-llvm.txt | \
 // RUN:   FileCheck --check-prefixes=CHECK,CHECK-DEFAULT %s
-// RUN: rm -rf %t
-// RUN: triton_test_correctness --xla_gpu_unsupported_triton_poison_oob_loads=true \
-// RUN:   --xla_dump_to=%t --xla_dump_emitter_re=triton-to-llvm %s
-// RUN: cat %t/*triton_reduction.triton-to-llvm.txt | \
+// RUN: cat %t/*poison_oob_on*triton_reduction.triton-to-llvm.txt | \
 // RUN:   FileCheck --check-prefixes=CHECK,CHECK-POISON %s
 
-// Same as reduce_major_subtile.hlo, but the input is loaded with TMA. The last
-// run makes TMA fill out-of-bounds elements with NaN, so the reduction fails if
-// the input tile is not masked.
+// Same as reduce_major_subtile.hlo, but the input is loaded with TMA.
+// triton_test_correctness also runs the module with poisoned out-of-bounds
+// loads, which makes TMA fill out-of-bounds elements with NaN, so the reduction
+// fails if the input tile is not masked.
 
 // CHECK-DEFAULT-NOT: float_oob_fill
 // CHECK-POISON: float_oob_fill = "nan_request_zero_fma"

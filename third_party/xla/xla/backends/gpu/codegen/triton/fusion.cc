@@ -305,6 +305,12 @@ xla::Future<KernelReuseCache::Kernel> TritonFusion::EmitKernel(
   if (frontend::DoesPdlLaunch(fusion)) {
     absl::StrAppend(&discriminator, ",pdl_launch");
   }
+  if (fusion.GetModule()
+          ->config()
+          .debug_options()
+          .xla_gpu_unsupported_triton_poison_oob_loads()) {
+    absl::StrAppend(&discriminator, ",poison_oob_loads");
+  }
   if (analysis_.fusion_backend_config().has_block_level_fusion_config()) {
     tsl::protobuf::TextFormat::Printer printer;
     printer.SetSingleLineMode(true);

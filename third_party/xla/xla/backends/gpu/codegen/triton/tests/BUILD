@@ -21,6 +21,7 @@ load(
     "@local_config_sycl//sycl:build_defs.bzl",
     "if_sycl_is_configured",
 )
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
 load("//xla:lit.bzl", "lit_device_test", "lit_test_suite")
 load("//xla:xla.default.bzl", "xla_cc_binary", "xla_cc_test")
 load("//xla/tests:build_defs.bzl", "AMD_GPU_ANY_BACKEND", "xla_test")
@@ -35,19 +36,54 @@ package(
     licenses = ["notice"],
 )
 
+cc_library(
+    name = "triton_test_correctness_lib",
+    testonly = 1,
+    srcs = ["triton_test_correctness_lib.cc"],
+    hdrs = ["triton_test_correctness_lib.h"],
+    deps = [
+        "//xla:error_spec",
+        "//xla:literal",
+        "//xla/tests:literal_test_util",
+        "@com_google_absl//absl/functional:function_ref",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_googletest//:gtest_for_library",
+    ],
+)
+
+xla_cc_test(
+    name = "triton_test_correctness_test",
+    srcs = ["triton_test_correctness_test.cc"],
+    deps = [
+        ":triton_test_correctness_lib",
+        "//xla:error_spec",
+        "//xla:literal",
+        "//xla:literal_util",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest_main",
+    ],
+)
+
 xla_cc_binary(
     name = "triton_test_correctness",
     testonly = 1,
     srcs = ["triton_test_correctness.cc"],
     linkopts = ["-Wl,-rpath,$$ORIGIN/../lit_lib"],
     deps = [
+        ":triton_test_correctness_lib",
         "//xla:debug_options_flags",
         "//xla:error_spec",
+        "//xla:literal",
+        "//xla:literal_util",
+        "//xla:parse_flags_from_env",
         "//xla/hlo/ir:hlo",
         "//xla/service:gpu_plugin",
-        "//xla/tests:hlo_pjrt_interpreter_reference_mixin",
-        "//xla/tests:hlo_pjrt_test_base",
+        "//xla/tests:hlo_interpreter_reference_mixin",
+        "//xla/tests:hlo_test_base",
         "//xla/tests:pjrt_gpu_client_registry",
+        "//xla/tests:test_utils",
         "//xla/tools:hlo_module_loader",
         "//xla/tsl/util:command_line_flags",
         "@com_google_absl//absl/log",
