@@ -15,6 +15,7 @@ limitations under the License.
 
 // This file implements logic for legalizing HLO to TensorFlow.
 
+#include <algorithm>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
@@ -2174,10 +2175,14 @@ bool IsSpatialPoolingWithoutDilation(
   };
 
   bool is_pool2d = rank == 4;
+  uint64_t spatial_dim_start = 1;
+  uint64_t spatial_dim_end = rank - 1;
   if (verify_batch_channel_dims(0, rank - 1)) {
     *data_format = is_pool2d ? "NHWC" : "NDHWC";
   } else if (verify_batch_channel_dims(0, 1)) {
     *data_format = is_pool2d ? "NCHW" : "NCDHW";
+    spatial_dim_start = 2;
+    spatial_dim_end = rank;
   } else {
     return false;
   }
@@ -2205,11 +2210,21 @@ bool IsSpatialPoolingWithoutDilation(
       mlir::dyn_cast<RankedTensorType>(rw.getResult(0).getType());
   if (!operand_type || !output_type) return false;
 
-  for (uint64_t i = 1; i < rank - 1; ++i) {
-    int64_t padding_size =
-        (output_type.getShape()[i] - 1) * (*window_strides)[i] +
-        rw.getWindowDimensions().getValues<int64_t>()[i] -
-        operand_type.getShape()[i];
+  for (uint64_t i = spatial_dim_start; i < spatial_dim_end; ++i) {
+    if (ShapedType::isDynamic(operand_type.getShape()[i]) ||
+        ShapedType::isDynamic(output_type.getShape()[i])) {
+      return false;
+    }
+    const int64_t input_dim = operand_type.getShape()[i];
+    const int64_t output_dim = output_type.getShape()[i];
+    const int64_t window_stride = (*window_strides)[i];
+    if (output_dim !=
+        tensorflow::MathUtil::CeilOfRatio(input_dim, window_stride)) {
+      return false;
+    }
+    int64_t padding_size = std::max<int64_t>(
+        0, (output_dim - 1) * window_stride +
+               rw.getWindowDimensions().getValues<int64_t>()[i] - input_dim);
     if (padding[2 * i] != tensorflow::MathUtil::FloorOfRatio(
                               padding_size, static_cast<int64_t>(2)) ||
         padding[2 * i + 1] != tensorflow::MathUtil::CeilOfRatio(

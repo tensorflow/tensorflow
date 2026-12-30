@@ -3432,6 +3432,101 @@ func.func @convert_maxpool_same(%arg0: tensor<4x16x16x8xf32>) -> tensor<4x8x8x8x
   func.return %1 : tensor<4x8x8x8xf32>
 }
 
+// CHECK-LABEL:   func @convert_maxpool_same_channel_first(
+// CHECK-SAME:                               %[[VAL_0:.*]]: tensor<4x3x16x16xf32>) -> tensor<4x3x8x8xf32> {
+// CHECK:           %[[VAL_1:.*]] = "tf.MaxPool"(%[[VAL_0]]) <{data_format = "NCHW", explicit_paddings = [], ksize = [1, 1, 3, 3], padding = "SAME", strides = [1, 1, 2, 2]}> : (tensor<4x3x16x16xf32>) -> tensor<4x3x8x8xf32>
+// CHECK:           return %[[VAL_1]] : tensor<4x3x8x8xf32>
+// CHECK:         }
+func.func @convert_maxpool_same_channel_first(%arg0: tensor<4x3x16x16xf32>) -> tensor<4x3x8x8xf32> {
+  // "0xFF800000" represents -INF for f32.
+  %0 = mhlo.constant dense<0xFF800000> : tensor<f32>
+  %1 = "mhlo.reduce_window"(%arg0, %0) ({
+    ^bb0(%arg1: tensor<f32>, %arg2: tensor<f32>):
+      %6 = mhlo.maximum %arg1, %arg2 : tensor<f32>
+      "mhlo.return"(%6) : (tensor<f32>) -> ()
+    }) {
+    base_dilations = dense<1> : tensor<4xi64>,
+    padding = dense<[[0, 0], [0, 0], [0, 1], [0, 1]]> : tensor<4x2xi64>,
+    window_dilations = dense<1> : tensor<4xi64>,
+    window_dimensions = dense<[1, 1, 3, 3]> : tensor<4xi64>,
+    window_strides = dense<[1, 1, 2, 2]> : tensor<4xi64>} : (tensor<4x3x16x16xf32>, tensor<f32>) -> tensor<4x3x8x8xf32>
+  func.return %1 : tensor<4x3x8x8xf32>
+}
+
+// CHECK-LABEL:   func @convert_maxpool_asymmetric_padding_channel_first(
+// CHECK-SAME:                               %[[VAL_0:.*]]: tensor<2x64x75x8xf32>) -> tensor<2x64x75x8xf32> {
+// CHECK-NOT:       tf.MaxPool
+// CHECK:           "mhlo.reduce_window"
+// CHECK:         }
+func.func @convert_maxpool_asymmetric_padding_channel_first(%arg0: tensor<2x64x75x8xf32>) -> tensor<2x64x75x8xf32> {
+  // "0xFF800000" represents -INF for f32.
+  %0 = mhlo.constant dense<0xFF800000> : tensor<f32>
+  %1 = "mhlo.reduce_window"(%arg0, %0) ({
+    ^bb0(%arg1: tensor<f32>, %arg2: tensor<f32>):
+      %6 = mhlo.maximum %arg1, %arg2 : tensor<f32>
+      "mhlo.return"(%6) : (tensor<f32>) -> ()
+    }) {
+    base_dilations = dense<1> : tensor<4xi64>,
+    padding = dense<[[0, 0], [0, 0], [0, 0], [7, 0]]> : tensor<4x2xi64>,
+    window_dilations = dense<1> : tensor<4xi64>,
+    window_dimensions = dense<[1, 1, 1, 8]> : tensor<4xi64>,
+    window_strides = dense<[1, 1, 1, 1]> : tensor<4xi64>} : (tensor<2x64x75x8xf32>, tensor<f32>) -> tensor<2x64x75x8xf32>
+  func.return %1 : tensor<2x64x75x8xf32>
+}
+
+// CHECK-LABEL:   func @convert_maxpool_asymmetric_padding_3d_channel_first(
+// CHECK-SAME:                               %[[VAL_0:.*]]: tensor<2x4x4x4x8xf32>) -> tensor<2x4x4x4x8xf32> {
+// CHECK-NOT:       tf.MaxPool3D
+// CHECK:           "mhlo.reduce_window"
+// CHECK:         }
+func.func @convert_maxpool_asymmetric_padding_3d_channel_first(%arg0: tensor<2x4x4x4x8xf32>) -> tensor<2x4x4x4x8xf32> {
+  // "0xFF800000" represents -INF for f32.
+  %0 = mhlo.constant dense<0xFF800000> : tensor<f32>
+  %1 = "mhlo.reduce_window"(%arg0, %0) ({
+    ^bb0(%arg1: tensor<f32>, %arg2: tensor<f32>):
+      %6 = mhlo.maximum %arg1, %arg2 : tensor<f32>
+      "mhlo.return"(%6) : (tensor<f32>) -> ()
+    }) {
+    base_dilations = dense<1> : tensor<5xi64>,
+    padding = dense<[[0, 0], [0, 0], [0, 0], [0, 0], [7, 0]]> : tensor<5x2xi64>,
+    window_dilations = dense<1> : tensor<5xi64>,
+    window_dimensions = dense<[1, 1, 1, 1, 8]> : tensor<5xi64>,
+    window_strides = dense<[1, 1, 1, 1, 1]> : tensor<5xi64>} : (tensor<2x4x4x4x8xf32>, tensor<f32>) -> tensor<2x4x4x4x8xf32>
+  func.return %1 : tensor<2x4x4x4x8xf32>
+}
+
+// CHECK-LABEL:   func @convert_avgpool_asymmetric_padding_channel_first(
+// CHECK-SAME:                               %[[VAL_0:.*]]: tensor<2x64x75x8xf32>) -> tensor<2x64x75x8xf32> {
+// CHECK-NOT:       tf.AvgPool
+// CHECK:           "mhlo.reduce_window"
+// CHECK:         }
+func.func @convert_avgpool_asymmetric_padding_channel_first(%arg0: tensor<2x64x75x8xf32>) -> tensor<2x64x75x8xf32> {
+  %0 = mhlo.constant dense<1.0> : tensor<2x64x75x8xf32>
+  %1 = mhlo.constant dense<0.0> : tensor<f32>
+  %2 = "mhlo.reduce_window"(%arg0, %1) ({
+    ^bb0(%arg1: tensor<f32>, %arg2: tensor<f32>):
+      %6 = mhlo.add %arg1, %arg2 : tensor<f32>
+      "mhlo.return"(%6) : (tensor<f32>) -> ()
+    }) {
+    base_dilations = dense<1> : tensor<4xi64>,
+    padding = dense<[[0, 0], [0, 0], [0, 0], [2, 0]]> : tensor<4x2xi64>,
+    window_dilations = dense<1> : tensor<4xi64>,
+    window_dimensions = dense<[1, 1, 1, 3]> : tensor<4xi64>,
+    window_strides = dense<[1, 1, 1, 1]> : tensor<4xi64>} : (tensor<2x64x75x8xf32>, tensor<f32>) -> tensor<2x64x75x8xf32>
+  %3 = "mhlo.reduce_window"(%0, %1) ({
+    ^bb0(%arg1: tensor<f32>, %arg2: tensor<f32>):
+      %6 = mhlo.add %arg1, %arg2 : tensor<f32>
+      "mhlo.return"(%6) : (tensor<f32>) -> ()
+    }) {
+    base_dilations = dense<1> : tensor<4xi64>,
+    padding = dense<[[0, 0], [0, 0], [0, 0], [2, 0]]> : tensor<4x2xi64>,
+    window_dilations = dense<1> : tensor<4xi64>,
+    window_dimensions = dense<[1, 1, 1, 3]> : tensor<4xi64>,
+    window_strides = dense<[1, 1, 1, 1]> : tensor<4xi64>} : (tensor<2x64x75x8xf32>, tensor<f32>) -> tensor<2x64x75x8xf32>
+  %4 = mhlo.divide %2, %3 : tensor<2x64x75x8xf32>
+  func.return %4 : tensor<2x64x75x8xf32>
+}
+
 // CHECK-LABEL:   func @convert_pad(
 // CHECK-SAME:                      %[[VAL_0:.*]]: tensor<8x128xf32>,
 // CHECK-SAME:                      %[[VAL_1:.*]]: tensor<f32>) -> tensor<11x131xf32> {
