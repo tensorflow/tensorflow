@@ -80,3 +80,30 @@ def get_debug_dir(export_dir):
   """Returns path to the debug sub-directory in the SavedModel."""
   return file_io.join(
       compat.as_text(export_dir), compat.as_text(constants.DEBUG_DIRECTORY))
+
+
+def validate_asset_filename(filename):
+  """Validates that a SavedModel asset filename stays within the assets dir."""
+  name = compat.as_text(filename)
+  if not name or "\x00" in name:
+    raise ValueError(
+        f"Invalid SavedModel asset filename {name!r}: must be a non-empty "
+        "relative path without NUL bytes."
+    )
+  if "://" in name:
+    raise ValueError(
+        f"Invalid SavedModel asset filename {name!r}: URI schemes are not "
+        "allowed."
+    )
+  if name.startswith(("/", "\\")) or (len(name) >= 2 and name[1] == ":"):
+    raise ValueError(
+        f"Invalid SavedModel asset filename {name!r}: absolute or "
+        "drive-qualified paths are not allowed."
+    )
+  parts = [p for p in name.replace("\\", "/").split("/") if p]
+  if not parts or all(p == "." for p in parts) or any(p == ".." for p in parts):
+    raise ValueError(
+        f"Invalid SavedModel asset filename {name!r}: parent directory "
+        "traversal is not allowed."
+    )
+  return filename

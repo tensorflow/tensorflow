@@ -142,6 +142,7 @@ tf_py_strict_test(
     deps = [
         ":builder",
         ":loader",
+        ":path_helpers",
         ":signature_def_utils",
         ":utils",
         "//tensorflow/python/client:session",

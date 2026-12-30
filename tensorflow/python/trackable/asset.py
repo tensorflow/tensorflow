@@ -86,9 +86,11 @@ class Asset(base.Trackable):
   def _deserialize_from_proto(cls, object_proto, export_dir, asset_file_def,
                               **unused_kwargs):
     proto = object_proto.asset
+    asset_filename = path_helpers.validate_asset_filename(
+        asset_file_def[proto.asset_file_def_index].filename)
     filename = file_io.join(
         path_helpers.get_assets_dir(export_dir),
-        asset_file_def[proto.asset_file_def_index].filename)
+        asset_filename)
     asset = cls(filename)
     if not context.executing_eagerly():
       ops.add_to_collection(ops.GraphKeys.ASSET_FILEPATHS, asset.asset_path)

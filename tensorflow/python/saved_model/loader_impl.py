@@ -159,9 +159,11 @@ def get_asset_tensors(export_dir, meta_graph_def_to_load, import_scope=None):
     tensor_name = asset_proto.tensor_info.name
     if import_scope:
       tensor_name = "%s/%s" % (import_scope, tensor_name)
+    asset_filename = path_helpers.validate_asset_filename(
+        asset_proto.filename)
     asset_tensor_dict[tensor_name] = file_io.join(
         compat.as_bytes(assets_directory),
-        compat.as_bytes(asset_proto.filename))
+        compat.as_bytes(asset_filename))
 
   return asset_tensor_dict
 

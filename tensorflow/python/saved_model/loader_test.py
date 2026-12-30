@@ -30,6 +30,7 @@ from tensorflow.python.ops import variables
 from tensorflow.python.platform import test
 from tensorflow.python.saved_model import builder as saved_model_builder
 from tensorflow.python.saved_model import loader_impl
+from tensorflow.python.saved_model import path_helpers
 from tensorflow.python.saved_model import signature_def_utils
 from tensorflow.python.saved_model import utils
 from tensorflow.python.training import saver as tf_saver
@@ -295,6 +296,31 @@ class SavedModelLoaderTest(test.TestCase, parameterized.TestCase):
     with self.assertRaises(IOError) as err:
       loader_impl.parse_saved_model(path)
     self.assertTrue(pattern in str(err.exception))
+
+  def testValidateAssetFilenameRejectsTraversalAndAbsolutePaths(
+      self, builder_cls):
+    del builder_cls
+    for valid in ("vocab.txt", "sub/vocab.txt", b"vocab.txt", "./vocab.txt"):
+      self.assertEqual(valid, path_helpers.validate_asset_filename(valid))
+
+    for invalid in (
+        "",
+        ".",
+        "vocab.txt\x00.png",
+        "/etc/passwd",
+        "\\Windows\\win.ini",
+        "C:\\Windows\\win.ini",
+        "C:foo",
+        "../variables/variables.index",
+        "sub/../../etc/passwd",
+        "sub\\..\\..\\etc\\passwd",
+        "gs://bucket/secret",
+        "file:///etc/passwd",
+    ):
+      with self.assertRaises(ValueError):
+        path_helpers.validate_asset_filename(invalid)
+      with self.assertRaises(ValueError):
+        path_helpers.validate_asset_filename(invalid.encode("utf-8"))
 
 
 if __name__ == "__main__":
