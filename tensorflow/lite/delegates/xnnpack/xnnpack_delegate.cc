@@ -50,11 +50,11 @@ limitations under the License.
 #include "tensorflow/lite/core/c/common.h"
 #include "tensorflow/lite/core/subgraph.h"
 #include "tensorflow/lite/delegates/xnnpack/file_util.h"
-#include "tensorflow/lite/delegates/xnnpack/flexbuffers_util.h"
 #include "tensorflow/lite/delegates/xnnpack/mmap_handle.h"
 #include "tensorflow/lite/delegates/xnnpack/moe_delegate_kernel.h"
 #include "tensorflow/lite/delegates/xnnpack/qsa_delegate_kernel.h"
 #include "tensorflow/lite/delegates/xnnpack/quantization_util.h"
+#include "tensorflow/lite/delegates/xnnpack/runtime_sdpa_delegate_kernel.h"
 #include "tensorflow/lite/delegates/xnnpack/weight_cache.h"
 #include "tensorflow/lite/experimental/resource/resource_variable.h"
 #include "tensorflow/lite/kernels/cpu_backend_context.h"
@@ -84,7 +84,6 @@ namespace {
 // anything.
 const float kConstantClampData = 0.f;
 
-constexpr char kOdmlSDPA[] = "odml.scaled_dot_product_attention";
 constexpr char kOdmlRmsNorm[] = "odml.rms_norm";
 constexpr char kOdmlSwiglu[] = "odml.swiglu";
 
@@ -821,7 +820,8 @@ class Delegate {
 
   ~Delegate() {
     if (workspace_mutex_ != nullptr && workspace_ != nullptr) {
-      std::lock_guard<std::mutex> lock(*workspace_mutex_);
+      std::lock_guard<std::mutex> lock(  // NOLINT: We don't have `absl::Mutex`.
+          *workspace_mutex_);
       workspace_.reset();
     }
   }
@@ -1025,7 +1025,11 @@ class Delegate {
       nullptr, &xnn_release_workspace};
 
   TfLiteXNNPackDelegateOptions options_{};
-  std::shared_ptr<std::mutex> workspace_mutex_ = std::make_shared<std::mutex>();
+  std::shared_ptr<std::mutex>  // NOLINT: We don't have `absl::Mutex`.
+      workspace_mutex_ = std::make_shared<std::mutex>();  // NOLINT: We don't
+                                                          // have `absl::Mutex`.
+  std::shared_ptr<RuntimeSdpaDelegateKernel::Scratch> runtime_sdpa_scratch_ =
+      std::make_shared<RuntimeSdpaDelegateKernel::Scratch>();
 
   // If no weight cache is provided and a cache is set in the delegate options,
   // this will be used as a weight cache.
@@ -1135,6 +1139,15 @@ class Subgraph {
         QsaDelegateKernel::Create(context, params, delegate.threadpool());
     if (qsa_kernel != nullptr) {
       return new Subgraph(delegate, std::move(qsa_kernel));
+    }
+
+    if (auto runtime_sdpa_kernel = RuntimeSdpaDelegateKernel::Create(
+            context, params,
+            {delegate.workspace(), delegate.threadpool(),
+             delegate.runtime_flags(), delegate.consistent_arithmetic(),
+             delegate.workspace_mutex_, delegate.runtime_sdpa_scratch_,
+             &AddEventsToProfiler})) {
+      return new Subgraph(delegate, std::move(runtime_sdpa_kernel));
     }
 
     // Convert subgraph inputs and outputs to hash sets for faster lookup.
@@ -1596,7 +1609,8 @@ class Subgraph {
       return nullptr;
     }
     {
-      std::lock_guard<std::mutex> lock(*delegate.workspace_mutex_);
+      std::lock_guard<std::mutex> lock(  // NOLINT: We don't have `absl::Mutex`.
+          *delegate.workspace_mutex_);
       status = xnn_create_runtime_v4(
           subgraph.get(), delegate.weights_cache(), delegate.workspace(),
           delegate.threadpool(), flags, &runtime_ptr);
@@ -1632,8 +1646,12 @@ class Subgraph {
     if (qsa_kernel_ != nullptr) {
       return qsa_kernel_->Prepare(context);
     }
+    if (runtime_sdpa_kernel_ != nullptr) {
+      return runtime_sdpa_kernel_->Prepare(context);
+    }
 
-    std::lock_guard<std::mutex> lock(*workspace_mutex_);
+    std::lock_guard<std::mutex> lock(  // NOLINT: We don't have `absl::Mutex`.
+        *workspace_mutex_);
     if (runtime_ == nullptr) {
       TF_LITE_KERNEL_LOG(context, "XNNPACK runtime is null.");
       return kTfLiteError;
@@ -1746,8 +1764,12 @@ class Subgraph {
     if (qsa_kernel_ != nullptr) {
       return qsa_kernel_->Invoke(context);
     }
+    if (runtime_sdpa_kernel_ != nullptr) {
+      return runtime_sdpa_kernel_->Invoke(context);
+    }
 
-    std::lock_guard<std::mutex> lock(*workspace_mutex_);
+    std::lock_guard<std::mutex> lock(  // NOLINT: We don't have `absl::Mutex`.
+        *workspace_mutex_);
     if (runtime_ == nullptr) {
       TF_LITE_KERNEL_LOG(context, "XNNPACK runtime is null.");
       return kTfLiteError;
@@ -3546,11 +3568,9 @@ class Subgraph {
         const TfLiteStablehloCompositeParams* composite_params =
             static_cast<const TfLiteStablehloCompositeParams*>(
                 node->builtin_data);
-        if (strcmp(composite_params->name, kOdmlSDPA) == 0) {
-          return VisitScaledDotAttentionCompositeNode(
-              subgraph, delegate, context, node_index, node, context->tensors,
-              composite_params->attributes, composite_params->attributes_size,
-              input_output_tensors);
+        if (IsOdmlSdpaNode(registration, node)) {
+          return VisitStaticSdpaNode(subgraph, context, node_index, node,
+                                     registration, input_output_tensors);
         } else if (strcmp(composite_params->name, kOdmlRmsNorm) == 0) {
           return VisitRmsNormCompositeNode(
               subgraph, logging_context, node_index, node, context->tensors,
@@ -3597,11 +3617,9 @@ class Subgraph {
           return VisitMediaPipeUnpoolingNode(
               subgraph, delegate, context, node_index, node, context->tensors,
               &pool_params, input_output_tensors);
-        } else if (strcmp(registration->custom_name, kOdmlSDPA) == 0) {
-          return VisitScaledDotAttentionCompositeNode(
-              subgraph, delegate, context, node_index, node, context->tensors,
-              reinterpret_cast<const uint8_t*>(node->custom_initial_data),
-              node->custom_initial_data_size, input_output_tensors);
+        } else if (IsOdmlSdpaNode(registration, node)) {
+          return VisitStaticSdpaNode(subgraph, context, node_index, node,
+                                     registration, input_output_tensors);
         } else {
 #ifdef XNNPACK_DELEGATE_ENABLE_LOGGING
           TF_LITE_KERNEL_LOG(
@@ -7258,457 +7276,6 @@ class Subgraph {
     return kTfLiteOk;
   }
 
-  static TfLiteStatus VisitScaledDotAttentionCompositeNode(
-      xnn_subgraph_t subgraph, const Delegate& delegate,
-      TfLiteContext* logging_context, int node_index, TfLiteNode* node,
-      const TfLiteTensor* tensors, const uint8_t* buffer,
-      const size_t buffer_size,
-      const std::unordered_map<int, uint32_t>& input_output_tensors) {
-    flexbuffers::Map flexbuffer_map =
-        flexbuffers::GetRoot(buffer, buffer_size).AsMap();
-    const float* const scale_ptr =
-        flexbuffer_map["scale"].As<FloatPointer>().ptr;
-    const float* const cap_ptr =
-        flexbuffer_map["logit_cap"].As<FloatPointer>().ptr;
-    return VisitDotAttentionNode(subgraph, delegate, logging_context,
-                                 node_index, node, tensors, scale_ptr, cap_ptr,
-                                 input_output_tensors);
-  }
-
-  static TfLiteStatus VisitDotAttentionNode(
-      xnn_subgraph_t subgraph, const Delegate& delegate,
-      TfLiteContext* logging_context, int node_index, TfLiteNode* node,
-      const TfLiteTensor* tensors, const float* scale_param,
-      const float* cap_param,
-      const std::unordered_map<int, uint32_t>& input_output_tensors) {
-    const TfLiteTensor& query_proj = tensors[node->inputs->data[0]];
-    TF_LITE_ENSURE_STATUS(CheckTensorFloat32Type(
-        logging_context, query_proj, node->inputs->data[0], node_index));
-
-    const TfLiteTensor& key_proj = tensors[node->inputs->data[1]];
-    TF_LITE_ENSURE_STATUS(CheckTensorFloat32Type(
-        logging_context, key_proj, node->inputs->data[1], node_index));
-
-    const TfLiteTensor& value_proj = tensors[node->inputs->data[2]];
-    TF_LITE_ENSURE_STATUS(CheckTensorFloat32Type(
-        logging_context, value_proj, node->inputs->data[2], node_index));
-
-    const TfLiteTensor* atten_mask = nullptr;
-    if (node->inputs->size > 3) {
-      atten_mask = &tensors[node->inputs->data[3]];
-      TF_LITE_ENSURE_STATUS(CheckTensorFloat32Type(
-          logging_context, *atten_mask, node->inputs->data[3], node_index));
-    }
-
-    const TfLiteTensor& output_tensor = tensors[node->outputs->data[0]];
-    TF_LITE_ENSURE_STATUS(CheckTensorFloat32Type(
-        logging_context, output_tensor, node->outputs->data[0], node_index));
-
-    // Head dimension match.
-    TF_LITE_ENSURE_EQ(logging_context,
-                      query_proj.dims->data[query_proj.dims->size - 1],
-                      key_proj.dims->data[key_proj.dims->size - 1]);
-    TF_LITE_ENSURE_EQ(logging_context,
-                      query_proj.dims->data[query_proj.dims->size - 1],
-                      value_proj.dims->data[value_proj.dims->size - 1]);
-    // Max sequence length match.
-    if (atten_mask != nullptr) {
-      TF_LITE_ENSURE_EQ(logging_context, key_proj.dims->data[1],
-                        atten_mask->dims->data[atten_mask->dims->size - 1]);
-      TF_LITE_ENSURE_EQ(logging_context, value_proj.dims->data[1],
-                        atten_mask->dims->data[atten_mask->dims->size - 1]);
-    }
-
-    if (subgraph != nullptr) {
-      // constants
-      uint32_t query_proj_id = input_output_tensors.at(node->inputs->data[0]);
-      uint32_t key_proj_id = input_output_tensors.at(node->inputs->data[1]);
-      uint32_t value_proj_id = input_output_tensors.at(node->inputs->data[2]);
-      uint32_t output_id = input_output_tensors.at(node->outputs->data[0]);
-      float default_out_min = -std::numeric_limits<float>::infinity();
-      float default_out_max = std::numeric_limits<float>::infinity();
-
-      // Attention Type
-      TF_LITE_ENSURE_EQ(logging_context,
-                        query_proj.dims->data[2] % key_proj.dims->data[2], 0);
-      bool is_mqa = (key_proj.dims->data[2] == 1);
-      bool is_gqa =
-          !is_mqa && (key_proj.dims->data[2] != query_proj.dims->data[2]);
-
-      // Scale the query values
-      const auto query_dim = query_proj.dims;
-      TF_LITE_ENSURE_EQ(logging_context, query_dim->size, 4);
-      float scale_const = 1.0f / sqrt(query_dim->data[3]);
-      uint32_t scale_out_id = XNN_INVALID_VALUE_ID;
-      if (scale_param != nullptr) {
-        TF_LITE_ENSURE_EQ(
-            logging_context, xnn_status_success,
-            xnn_define_tensor_value(subgraph, xnn_datatype_fp32, /*num_dims=*/0,
-                                    /*dims=*/nullptr, scale_param,
-                                    XNN_INVALID_VALUE_ID, 0, &scale_out_id));
-      } else {
-        // fallback, use default scale = 1 / sqrt(dim_per_head)
-        uint32_t scale_orig_id = XNN_INVALID_VALUE_ID;
-        TF_LITE_ENSURE_EQ(
-            logging_context, xnn_status_success,
-            xnn_define_tensor_value(subgraph, xnn_datatype_fp32, /*num_dims=*/0,
-                                    /*dims=*/nullptr, &kConstantClampData,
-                                    XNN_INVALID_VALUE_ID, 0, &scale_orig_id));
-        TF_LITE_ENSURE_EQ(
-            logging_context, xnn_status_success,
-            xnn_define_tensor_value(subgraph, xnn_datatype_fp32, /*num_dims=*/0,
-                                    /*dims=*/nullptr, nullptr,
-                                    XNN_INVALID_VALUE_ID, 0, &scale_out_id));
-        xnn_unary_params clamp_params;
-        clamp_params.clamp.min = scale_const;
-        clamp_params.clamp.max = scale_const;
-        TF_LITE_ENSURE_EQ(
-            logging_context, xnn_status_success,
-            xnn_define_unary(subgraph, xnn_unary_clamp,
-                             /*params=*/&clamp_params, scale_orig_id,
-                             scale_out_id, /*flags=*/0));
-      }
-      uint32_t multiply_out_id = XNN_INVALID_VALUE_ID;
-      TF_LITE_ENSURE_EQ(
-          logging_context, xnn_status_success,
-          xnn_define_tensor_value(subgraph, xnn_datatype_fp32, /*num_dims=*/0,
-                                  /*dims=*/nullptr, nullptr,
-                                  XNN_INVALID_VALUE_ID, 0, &multiply_out_id));
-      TF_LITE_ENSURE_EQ(
-          logging_context, xnn_status_success,
-          xnn_define_binary(subgraph, xnn_binary_multiply, /*params=*/nullptr,
-                            query_proj_id, scale_out_id, multiply_out_id,
-                            /*flags=*/0));
-      // Dot similarity
-      // BTNH -> BNTH
-      std::array<size_t, 4> permute_q = {0, 2, 1, 3};
-      TF_LITE_ENSURE_EQ(logging_context, query_proj.dims->size,
-                        permute_q.size());
-      uint32_t permute_q_out_id = XNN_INVALID_VALUE_ID;
-      TF_LITE_ENSURE_EQ(
-          logging_context, xnn_status_success,
-          xnn_define_tensor_value(subgraph, xnn_datatype_fp32, /*num_dims=*/0,
-                                  /*dims=*/nullptr, nullptr,
-                                  XNN_INVALID_VALUE_ID, 0, &permute_q_out_id));
-      TF_LITE_ENSURE_EQ(logging_context, xnn_status_success,
-                        xnn_define_static_transpose(
-                            subgraph, permute_q.size(), permute_q.data(),
-                            multiply_out_id, permute_q_out_id, /*flags=*/0));
-      // BSNH -> BNSH
-      std::array<size_t, 4> permute_k = {0, 2, 1, 3};
-      TF_LITE_ENSURE_EQ(logging_context, key_proj.dims->size, permute_k.size());
-      uint32_t permute_k_out_id = XNN_INVALID_VALUE_ID;
-      TF_LITE_ENSURE_EQ(
-          logging_context, xnn_status_success,
-          xnn_define_tensor_value(subgraph, xnn_datatype_fp32, /*num_dims=*/0,
-                                  /*dims=*/nullptr, nullptr,
-                                  XNN_INVALID_VALUE_ID, 0, &permute_k_out_id));
-      TF_LITE_ENSURE_EQ(logging_context, xnn_status_success,
-                        xnn_define_static_transpose(
-                            subgraph, permute_k.size(), permute_k.data(),
-                            key_proj_id, permute_k_out_id, /*flags=*/0));
-      // einsum(BNTH.BNSH -> BNTS)
-      uint32_t fc_out_id = XNN_INVALID_VALUE_ID;
-      if (!is_mqa) {
-        // BatchMM (permute_q, permute_k)
-        // [B, N, T, S] . [B, N, H, S]
-        // output shape [query_proj_dim[0], query_proj_dim[2],
-        // query_proj_dim[1], key_proj_dim[1]];
-        TF_LITE_ENSURE_EQ(
-            logging_context, xnn_status_success,
-            xnn_define_tensor_value(subgraph, xnn_datatype_fp32, /*num_dims=*/0,
-                                    /*dims=*/nullptr, nullptr,
-                                    XNN_INVALID_VALUE_ID, 0, &fc_out_id));
-        if (is_gqa) {
-          uint32_t q_reshape_id = XNN_INVALID_VALUE_ID;
-          TF_LITE_ENSURE_EQ(
-              logging_context, xnn_status_success,
-              xnn_define_tensor_value(subgraph, xnn_datatype_fp32,
-                                      /*num_dims=*/0, /*dims=*/nullptr, nullptr,
-                                      XNN_INVALID_VALUE_ID, 0, &q_reshape_id));
-          uint32_t k_reshape_id = XNN_INVALID_VALUE_ID;
-          TF_LITE_ENSURE_EQ(
-              logging_context, xnn_status_success,
-              xnn_define_tensor_value(subgraph, xnn_datatype_fp32,
-                                      /*num_dims=*/0, /*dims=*/nullptr, nullptr,
-                                      XNN_INVALID_VALUE_ID, 0, &k_reshape_id));
-          uint32_t bmm_reshape_id = XNN_INVALID_VALUE_ID;
-          TF_LITE_ENSURE_EQ(
-              logging_context, xnn_status_success,
-              xnn_define_tensor_value(
-                  subgraph, xnn_datatype_fp32, /*num_dims=*/0, /*dims=*/nullptr,
-                  nullptr, XNN_INVALID_VALUE_ID, 0, &bmm_reshape_id));
-          size_t num_query_groups = key_proj.dims->data[2];
-          size_t head_per_query = query_proj.dims->data[2] / num_query_groups;
-          std::array<size_t, 5> q_reshape_dims = {
-              (size_t)query_proj.dims->data[0], num_query_groups,
-              head_per_query, (size_t)query_proj.dims->data[1],
-              (size_t)query_proj.dims->data[3]};
-          std::array<size_t, 5> k_reshape_dims = {
-              (size_t)key_proj.dims->data[0], num_query_groups, 1, 0,
-              (size_t)key_proj.dims->data[3]};
-          std::array<size_t, 4> bmm_reshape_dims = {
-              (size_t)query_proj.dims->data[0],
-              num_query_groups * head_per_query,
-              (size_t)query_proj.dims->data[1], 0};
-          TF_LITE_ENSURE_EQ(
-              logging_context, xnn_status_success,
-              xnn_define_static_reshape(subgraph, q_reshape_dims.size(),
-                                        q_reshape_dims.data(), permute_q_out_id,
-                                        q_reshape_id, /*flags=*/0));
-          TF_LITE_ENSURE_EQ(
-              logging_context, xnn_status_success,
-              xnn_define_static_reshape(subgraph, k_reshape_dims.size(),
-                                        k_reshape_dims.data(), permute_k_out_id,
-                                        k_reshape_id, /*flags=*/0));
-          TF_LITE_ENSURE_EQ(
-              logging_context, xnn_status_success,
-              xnn_define_batch_matrix_multiply(subgraph, q_reshape_id,
-                                               k_reshape_id, bmm_reshape_id,
-                                               /*flags=*/XNN_FLAG_TRANSPOSE_B));
-          TF_LITE_ENSURE_EQ(
-              logging_context, xnn_status_success,
-              xnn_define_static_reshape(subgraph, bmm_reshape_dims.size(),
-                                        bmm_reshape_dims.data(), bmm_reshape_id,
-                                        fc_out_id, /*flags=*/0));
-        } else {
-          TF_LITE_ENSURE_EQ(logging_context, xnn_status_success,
-                            xnn_define_batch_matrix_multiply(
-                                subgraph, permute_q_out_id, permute_k_out_id,
-                                fc_out_id, /*flags=*/XNN_FLAG_TRANSPOSE_B));
-        }
-      } else {
-        // FC (permute_q, permute_k)
-        TFLITE_DCHECK(key_proj.dims->data[0] == 1);
-        TFLITE_DCHECK(key_proj.dims->data[2] == 1);
-        // squeezed_rhs shape: [S, H]
-        std::array<size_t, 2> reshape_dims_k = {0,
-                                                (size_t)key_proj.dims->data[3]};
-        uint32_t reshape_dims_k_out_id = XNN_INVALID_VALUE_ID;
-        TF_LITE_ENSURE_EQ(
-            logging_context, xnn_status_success,
-            xnn_define_tensor_value(
-                subgraph, xnn_datatype_fp32, /*num_dims=*/0, /*dims=*/nullptr,
-                nullptr, XNN_INVALID_VALUE_ID, 0, &reshape_dims_k_out_id));
-        TF_LITE_ENSURE_EQ(
-            logging_context, xnn_status_success,
-            xnn_define_static_reshape(subgraph, reshape_dims_k.size(),
-                                      reshape_dims_k.data(), permute_k_out_id,
-                                      reshape_dims_k_out_id, /*flags=*/0));
-        // Output shape: [B, N, T, S]
-        // FC: input = permuted_q, weight = reshaped_k, bias = nullptr,
-        // params=(transpose=false)
-        // assumes no sparse computation for now
-        TF_LITE_ENSURE_EQ(
-            logging_context, xnn_status_success,
-            xnn_define_tensor_value(subgraph, xnn_datatype_fp32, /*num_dims=*/0,
-                                    /*dims=*/nullptr, nullptr,
-                                    XNN_INVALID_VALUE_ID, 0, &fc_out_id));
-        TF_LITE_ENSURE_EQ(logging_context, xnn_status_success,
-                          xnn_define_fully_connected(
-                              subgraph, default_out_min, default_out_max,
-                              permute_q_out_id, reshape_dims_k_out_id,
-                              XNN_INVALID_VALUE_ID, fc_out_id, /*flags=*/0));
-      }
-      if (cap_param != nullptr) {
-        uint32_t cap_val_id = XNN_INVALID_VALUE_ID;
-        TF_LITE_ENSURE_EQ(
-            logging_context, xnn_status_success,
-            xnn_define_tensor_value(subgraph, xnn_datatype_fp32, /*num_dims=*/0,
-                                    /*dims=*/nullptr, cap_param,
-                                    XNN_INVALID_VALUE_ID, 0, &cap_val_id));
-        uint32_t cap_div_out_id = XNN_INVALID_VALUE_ID;
-        TF_LITE_ENSURE_EQ(
-            logging_context, xnn_status_success,
-            xnn_define_tensor_value(subgraph, xnn_datatype_fp32, /*num_dims=*/0,
-                                    /*dims=*/nullptr, nullptr,
-                                    XNN_INVALID_VALUE_ID, 0, &cap_div_out_id));
-        TF_LITE_ENSURE_EQ(
-            logging_context, xnn_status_success,
-            xnn_define_binary(subgraph, xnn_binary_divide, /*params=*/nullptr,
-                              fc_out_id, cap_val_id, cap_div_out_id,
-                              /*flags=*/0));
-        uint32_t cap_tanh_out_id = XNN_INVALID_VALUE_ID;
-        TF_LITE_ENSURE_EQ(
-            logging_context, xnn_status_success,
-            xnn_define_tensor_value(subgraph, xnn_datatype_fp32, /*num_dims=*/0,
-                                    /*dims=*/nullptr, nullptr,
-                                    XNN_INVALID_VALUE_ID, 0, &cap_tanh_out_id));
-        TF_LITE_ENSURE_EQ(
-            logging_context, xnn_status_success,
-            xnn_define_unary(subgraph, xnn_unary_tanh, /*params=*/nullptr,
-                             cap_div_out_id, cap_tanh_out_id, /*flags=*/0));
-        uint32_t cap_logits_id = XNN_INVALID_VALUE_ID;
-        TF_LITE_ENSURE_EQ(
-            logging_context, xnn_status_success,
-            xnn_define_tensor_value(subgraph, xnn_datatype_fp32, /*num_dims=*/0,
-                                    /*dims=*/nullptr, nullptr,
-                                    XNN_INVALID_VALUE_ID, 0, &cap_logits_id));
-        TF_LITE_ENSURE_EQ(
-            logging_context, xnn_status_success,
-            xnn_define_binary(subgraph, xnn_binary_multiply, /*params=*/nullptr,
-                              cap_tanh_out_id, cap_val_id, cap_logits_id, 0));
-        fc_out_id = cap_logits_id;
-      }
-      // element_add atten_mask and matmul_out if atten_mask is not nullptr.
-      uint32_t padded_logits_id = fc_out_id;
-      if (atten_mask != nullptr) {
-        TF_LITE_ENSURE_EQ(logging_context, xnn_status_success,
-                          xnn_define_tensor_value(
-                              subgraph, xnn_datatype_fp32, /*num_dims=*/0,
-                              /*dims=*/nullptr, nullptr, XNN_INVALID_VALUE_ID,
-                              0, &padded_logits_id));
-        uint32_t atten_mask_id = input_output_tensors.at(node->inputs->data[3]);
-        TF_LITE_ENSURE_EQ(
-            logging_context, xnn_status_success,
-            xnn_define_binary(subgraph, xnn_binary_add, /*params=*/nullptr,
-                              atten_mask_id, fc_out_id, padded_logits_id,
-                              /*flags=*/0));
-      }
-      // softmax(padded_logits)
-      uint32_t probs_id = XNN_INVALID_VALUE_ID;
-      TF_LITE_ENSURE_EQ(
-          logging_context, xnn_status_success,
-          xnn_define_tensor_value(subgraph, xnn_datatype_fp32, /*num_dims=*/0,
-                                  /*dims=*/nullptr, nullptr,
-                                  XNN_INVALID_VALUE_ID, 0, &probs_id));
-      TF_LITE_ENSURE_EQ(logging_context, xnn_status_success,
-                        xnn_define_softmax(subgraph, padded_logits_id, probs_id,
-                                           /*flags=*/0));
-      // Permute(value_proj, {0, 2, 3, 1})
-      std::array<size_t, 4> permute_v = {0, 2, 3, 1};
-      TF_LITE_ENSURE_EQ(logging_context, value_proj.dims->size,
-                        permute_v.size());
-      uint32_t permute_v_out_id = XNN_INVALID_VALUE_ID;
-      TF_LITE_ENSURE_EQ(
-          logging_context, xnn_status_success,
-          xnn_define_tensor_value(subgraph, xnn_datatype_fp32, /*num_dims=*/0,
-                                  /*dims=*/nullptr, nullptr,
-                                  XNN_INVALID_VALUE_ID, 0, &permute_v_out_id));
-      TF_LITE_ENSURE_EQ(logging_context, xnn_status_success,
-                        xnn_define_static_transpose(
-                            subgraph, permute_v.size(), permute_v.data(),
-                            value_proj_id, permute_v_out_id, /*flags=*/0));
-      // Outcome
-      // BNTS.BNHS -> BNTH
-      uint32_t fc2_out_id = XNN_INVALID_VALUE_ID;
-      if (!is_mqa) {
-        // BatchMM (padded_logits, permute_v)
-        // [B, N, T, S] . [B, N, H, S]
-        // output shape [padded_logits_dims[0], padded_logits_dims[1],
-        // padded_logits_dims[2], value_proj_dims[3]];
-        TF_LITE_ENSURE_EQ(
-            logging_context, xnn_status_success,
-            xnn_define_tensor_value(subgraph, xnn_datatype_fp32, /*num_dims=*/0,
-                                    /*dims=*/nullptr, nullptr,
-                                    XNN_INVALID_VALUE_ID, 0, &fc2_out_id));
-        if (is_gqa) {
-          uint32_t padded_logits_reshape_id = XNN_INVALID_VALUE_ID;
-          TF_LITE_ENSURE_EQ(
-              logging_context, xnn_status_success,
-              xnn_define_tensor_value(
-                  subgraph, xnn_datatype_fp32, /*num_dims=*/0, /*dims=*/nullptr,
-                  nullptr, XNN_INVALID_VALUE_ID, 0, &padded_logits_reshape_id));
-          uint32_t v_reshape_id = XNN_INVALID_VALUE_ID;
-          TF_LITE_ENSURE_EQ(
-              logging_context, xnn_status_success,
-              xnn_define_tensor_value(subgraph, xnn_datatype_fp32,
-                                      /*num_dims=*/0, /*dims=*/nullptr, nullptr,
-                                      XNN_INVALID_VALUE_ID, 0, &v_reshape_id));
-          uint32_t bmm2_reshape_id = XNN_INVALID_VALUE_ID;
-          TF_LITE_ENSURE_EQ(
-              logging_context, xnn_status_success,
-              xnn_define_tensor_value(
-                  subgraph, xnn_datatype_fp32, /*num_dims=*/0, /*dims=*/nullptr,
-                  nullptr, XNN_INVALID_VALUE_ID, 0, &bmm2_reshape_id));
-          size_t num_query_groups = value_proj.dims->data[2];
-          size_t head_per_query = query_proj.dims->data[2] / num_query_groups;
-          std::array<size_t, 5> padded_logits_reshape_dims = {
-              (size_t)query_proj.dims->data[0], num_query_groups,
-              head_per_query, (size_t)query_proj.dims->data[1], 0};
-          std::array<size_t, 5> v_reshape_dims = {
-              (size_t)value_proj.dims->data[0], num_query_groups, 1,
-              (size_t)value_proj.dims->data[3], 0};
-          std::array<size_t, 4> bmm2_reshape_dims = {
-              (size_t)query_proj.dims->data[0],
-              num_query_groups * head_per_query,
-              (size_t)query_proj.dims->data[1],
-              (size_t)query_proj.dims->data[3]};
-          TF_LITE_ENSURE_EQ(logging_context, xnn_status_success,
-                            xnn_define_static_reshape(
-                                subgraph, padded_logits_reshape_dims.size(),
-                                padded_logits_reshape_dims.data(), probs_id,
-                                padded_logits_reshape_id, /*flags=*/0));
-          TF_LITE_ENSURE_EQ(
-              logging_context, xnn_status_success,
-              xnn_define_static_reshape(subgraph, v_reshape_dims.size(),
-                                        v_reshape_dims.data(), permute_v_out_id,
-                                        v_reshape_id, /*flags=*/0));
-          TF_LITE_ENSURE_EQ(
-              logging_context, xnn_status_success,
-              xnn_define_batch_matrix_multiply(
-                  subgraph, padded_logits_reshape_id, v_reshape_id,
-                  bmm2_reshape_id, /*flags=*/XNN_FLAG_TRANSPOSE_B));
-          TF_LITE_ENSURE_EQ(
-              logging_context, xnn_status_success,
-              xnn_define_static_reshape(
-                  subgraph, bmm2_reshape_dims.size(), bmm2_reshape_dims.data(),
-                  bmm2_reshape_id, fc2_out_id, /*flags=*/0));
-        } else {
-          TF_LITE_ENSURE_EQ(logging_context, xnn_status_success,
-                            xnn_define_batch_matrix_multiply(
-                                subgraph, probs_id, permute_v_out_id,
-                                fc2_out_id, /*flags=*/XNN_FLAG_TRANSPOSE_B));
-        }
-      } else {
-        // FC (padded_logits, permute_v)
-        TFLITE_DCHECK(value_proj.dims->data[0] == 1);
-        TFLITE_DCHECK(value_proj.dims->data[2] == 1);
-        // squeezed_rhs shape: [S, H]
-        std::array<size_t, 2> reshape_dims_v = {
-            (size_t)value_proj.dims->data[3], 0};
-        uint32_t reshape_dims_v_out_id = XNN_INVALID_VALUE_ID;
-        TF_LITE_ENSURE_EQ(
-            logging_context, xnn_status_success,
-            xnn_define_tensor_value(
-                subgraph, xnn_datatype_fp32, /*num_dims=*/0, /*dims=*/nullptr,
-                nullptr, XNN_INVALID_VALUE_ID, 0, &reshape_dims_v_out_id));
-        TF_LITE_ENSURE_EQ(
-            logging_context, xnn_status_success,
-            xnn_define_static_reshape(subgraph, reshape_dims_v.size(),
-                                      reshape_dims_v.data(), permute_v_out_id,
-                                      reshape_dims_v_out_id, /*flags=*/0));
-        // Output shape: [B, N, T, S]
-        // FC: input = padded_logits, weight = reshaped_v, bias = nullptr,
-        // params=(transpose=false)
-        // assumes no sparse computation for now
-        TF_LITE_ENSURE_EQ(
-            logging_context, xnn_status_success,
-            xnn_define_tensor_value(subgraph, xnn_datatype_fp32, /*num_dims=*/0,
-                                    /*dims=*/nullptr, nullptr,
-                                    XNN_INVALID_VALUE_ID, 0, &fc2_out_id));
-        TF_LITE_ENSURE_EQ(logging_context, xnn_status_success,
-                          xnn_define_fully_connected(
-                              subgraph, default_out_min, default_out_max,
-                              probs_id, reshape_dims_v_out_id,
-                              XNN_INVALID_VALUE_ID, fc2_out_id, /*flags=*/0));
-      }
-      // [B, N, T, H] -> BTNH
-      // Permute(fc2_out_id, {0, 2, 1, 3}) -> output tensor
-      std::array<size_t, 4> permute_fc = {0, 2, 1, 3};
-      const xnn_status status = xnn_define_static_transpose(
-          subgraph, permute_fc.size(), permute_fc.data(), fc2_out_id, output_id,
-          /*flags=*/0);
-      if (status != xnn_status_success) {
-        TF_LITE_KERNEL_LOG(logging_context, "failed to delegate %s node #%d",
-                           "odml.scaled_dot_product_attention", node_index);
-        return kTfLiteError;
-      }
-    }
-
-    return kTfLiteOk;
-  }
-
   static TfLiteStatus VisitTransposeConvNode(
       xnn_subgraph_t subgraph, const Delegate& delegate,
       TfLiteContext* logging_context, int node_index, TfLiteNode* node,
@@ -8018,7 +7585,8 @@ class Subgraph {
 
   ~Subgraph() {
     if (workspace_mutex_ != nullptr && runtime_ != nullptr) {
-      std::lock_guard<std::mutex> lock(*workspace_mutex_);
+      std::lock_guard<std::mutex> lock(  // NOLINT: We don't have `absl::Mutex`.
+          *workspace_mutex_);
       runtime_.reset();
     }
   }
@@ -8057,6 +7625,13 @@ class Subgraph {
         enable_subgraph_reshaping_(delegate.enable_subgraph_reshaping()),
         workspace_mutex_(delegate.workspace_mutex_) {}
 
+  Subgraph(Delegate& delegate,
+           std::unique_ptr<RuntimeSdpaDelegateKernel> runtime_sdpa_kernel)
+      : runtime_(nullptr, &xnn_delete_runtime),
+        runtime_sdpa_kernel_(std::move(runtime_sdpa_kernel)),
+        enable_subgraph_reshaping_(delegate.enable_subgraph_reshaping()),
+        workspace_mutex_(delegate.workspace_mutex_) {}
+
   // Keep track of expanded scales for shared tensors to manage their lifetime.
   // Must be declared before runtime_ so it outlives runtime_ during
   // destruction.
@@ -8072,6 +7647,7 @@ class Subgraph {
   // Optional single-node executor for the QSA sparse-attention StableHLO
   // composites, which need top-k and dynamic gathers.
   std::unique_ptr<QsaDelegateKernel> qsa_kernel_;
+  std::unique_ptr<RuntimeSdpaDelegateKernel> runtime_sdpa_kernel_;
   // Mapping from TFLite Tensor IDs for input/output tensors in the delegated
   // subgraph to their data locations.
   std::unordered_map<int, void*> externals_;
@@ -8094,7 +7670,8 @@ class Subgraph {
   // data pointer to nullptr, and XNNPACK requires valid data pointers.
   char dummy_data_{0};
   bool enable_subgraph_reshaping_ = false;
-  std::shared_ptr<std::mutex> workspace_mutex_;
+  std::shared_ptr<std::mutex>  // NOLINT: We don't have `absl::Mutex`.
+      workspace_mutex_;
 };
 
 TfLiteIntArray* Delegate::PrepareOpsToDelegate(
@@ -8218,6 +7795,25 @@ TfLiteIntArray* Delegate::PrepareOpsToDelegate(
           if (it != quasi_static_tensors_producers.end()) {
             static_unpack_nodes_.erase(it->second);
           }
+        }
+      }
+      moe_nodes_to_delegate->data[moe_nodes_to_delegate->size++] = node_index;
+      continue;
+    }
+
+    if (moe_nodes_to_delegate != nullptr &&
+        RuntimeSdpaDelegateKernel::IsRuntimeSdpaNode(context, registration,
+                                                     node) &&
+        RuntimeSdpaDelegateKernel::IsSupported(context, node, registration,
+                                               node_index) == kTfLiteOk &&
+        std::none_of(
+            node->inputs->data, node->inputs->data + node->inputs->size,
+            [&](int t) { return mutated_to_fp32_tensors.count(t) != 0; })) {
+      for (int j = 0; j < node->inputs->size; ++j) {
+        const auto it =
+            quasi_static_tensors_producers.find(node->inputs->data[j]);
+        if (it != quasi_static_tensors_producers.end()) {
+          static_unpack_nodes_.erase(it->second);
         }
       }
       moe_nodes_to_delegate->data[moe_nodes_to_delegate->size++] = node_index;

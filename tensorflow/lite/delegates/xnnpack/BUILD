@@ -240,11 +240,11 @@ cc_library(
     linkstatic = True,
     deps = [
         ":file_util",
-        ":flexbuffers_util",
         ":mmap_handle",
         ":moe_delegate_kernel",
         ":qsa_delegate_kernel",
         ":quantization_util",
+        ":runtime_sdpa_delegate_kernel",
         ":tflite_with_xnnpack_dynamic_fully_connected",  # buildcleaner: keep
         ":tflite_with_xnnpack_logging",  # buildcleaner: keep
         ":tflite_with_xnnpack_qs8",  # buildcleaner: keep
@@ -294,11 +294,11 @@ cc_library(
     linkstatic = True,
     deps = [
         ":file_util",
-        ":flexbuffers_util",
         ":mmap_handle",
         ":moe_delegate_kernel",
         ":qsa_delegate_kernel",
         ":quantization_util",
+        ":runtime_sdpa_delegate_kernel",
         ":weight_cache",
         "//tensorflow/compiler/mlir/lite/kernels/internal:compatibility_macros",
         "//tensorflow/compiler/mlir/lite/tools/optimize:reduced_precision_metadata",
@@ -1403,6 +1403,23 @@ cc_library(
         "//tensorflow/lite/kernels:kernel_util",
         "//tensorflow/lite/kernels/internal:tensor_ctypes",
         "@FP16",
+        "@XNNPACK",
+        "@flatbuffers//:runtime_cc",
+        "@pthreadpool",
+    ],
+)
+
+cc_library(
+    name = "runtime_sdpa_delegate_kernel",
+    srcs = ["runtime_sdpa_delegate_kernel.cc"],
+    hdrs = ["runtime_sdpa_delegate_kernel.h"],
+    compatible_with = get_compatible_with_portable(),
+    copts = tflite_copts() + ["-DFLATBUFFERS_LOCALE_INDEPENDENT=0"],
+    deps = [
+        ":flexbuffers_util",
+        "//tensorflow/lite:builtin_ops",
+        "//tensorflow/lite/core/c:common",
+        "//tensorflow/lite/kernels:kernel_util",
         "@XNNPACK",
         "@flatbuffers//:runtime_cc",
         "@pthreadpool",
