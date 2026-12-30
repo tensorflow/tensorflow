@@ -97,16 +97,18 @@ struct PoissonFunctor<CPUDevice, T, U> {
     typedef random::UniformDistribution<random::PhiloxRandom, CT> Uniform;
 
     auto DoWork = [num_samples, num_rate, &rng, samples_flat, rate_flat](
-                      int64_t start_output, int64_t limit_output) {
+                      int64_t work_start, int64_t work_limit) {
       // Capturing "rng" by value would only make a copy for the _shared_
       // lambda.  Since we want to let each worker have its own copy, we pass
       // "rng" by reference and explicitly do a copy assignment.
 
       Uniform uniform;
       typename Uniform::ResultType uniform_result;
-      for (int64_t output_idx = start_output; output_idx < limit_output;
-           /* output_idx incremented within inner loop below */) {
-        const int64_t rate_idx = output_idx / num_samples;
+      // Workers and RNG offsets are rate-major. Tensor elements are stored
+      // sample-major, so adjacent samples of a rate are num_rate apart.
+      for (int64_t work_idx = work_start; work_idx < work_limit;
+           /* work_idx incremented within inner loop below */) {
+        const int64_t rate_idx = work_idx / num_samples;
 
         // Several calculations can be done on a per-rate basis.
         const CT rate = CT(rate_flat[rate_idx]);
@@ -115,9 +117,9 @@ struct PoissonFunctor<CPUDevice, T, U> {
 
         if (Eigen::numext::isnan(rate)) {
           // Fill the rest of the samples for the current rate value.
-          for (int64_t sample_idx = output_idx % num_samples;
-               sample_idx < num_samples && output_idx < limit_output;
-               sample_idx++, output_idx++) {
+          for (int64_t sample_idx = work_idx % num_samples;
+               sample_idx < num_samples && work_idx < work_limit;
+               sample_idx++, work_idx++) {
             samples_rate_output[sample_idx * num_rate] =
                 Eigen::NumTraits<U>::quiet_NaN();
           }
@@ -135,11 +137,11 @@ struct PoissonFunctor<CPUDevice, T, U> {
           const CT exp_neg_rate = Eigen::numext::exp(-rate);
 
           // Compute the rest of the samples for the current rate value.
-          for (int64_t sample_idx = output_idx % num_samples;
-               sample_idx < num_samples && output_idx < limit_output;
-               sample_idx++, output_idx++) {
+          for (int64_t sample_idx = work_idx % num_samples;
+               sample_idx < num_samples && work_idx < work_limit;
+               sample_idx++, work_idx++) {
             random::PhiloxRandom gen = rng;
-            gen.Skip(kReservedSamplesPerOutput * output_idx);
+            gen.Skip(kReservedSamplesPerOutput * work_idx);
             int16_t uniform_remaining = 0;
 
             CT prod = 1;
@@ -162,9 +164,9 @@ struct PoissonFunctor<CPUDevice, T, U> {
         }
         if (Eigen::numext::isinf(rate) && rate > CT(0)) {
           // Fill the rest of the samples for the current rate value.
-          for (int64_t sample_idx = output_idx % num_samples;
-               sample_idx < num_samples && output_idx < limit_output;
-               sample_idx++, output_idx++) {
+          for (int64_t sample_idx = work_idx % num_samples;
+               sample_idx < num_samples && work_idx < work_limit;
+               sample_idx++, work_idx++) {
             U k = Eigen::NumTraits<U>::infinity();
             samples_rate_output[sample_idx * num_rate] = k;
           }
@@ -179,9 +181,9 @@ struct PoissonFunctor<CPUDevice, T, U> {
           } else {
             overflow_val = Eigen::NumTraits<U>::infinity();
           }
-          for (int64_t sample_idx = output_idx % num_samples;
-               sample_idx < num_samples && output_idx < limit_output;
-               sample_idx++, output_idx++) {
+          for (int64_t sample_idx = work_idx % num_samples;
+               sample_idx < num_samples && work_idx < work_limit;
+               sample_idx++, work_idx++) {
             samples_rate_output[sample_idx * num_rate] = overflow_val;
           }
           continue;
@@ -223,11 +225,11 @@ struct PoissonFunctor<CPUDevice, T, U> {
         const CT inv_alpha = CT(1.1239) + CT(1.1328) / (b - CT(3.4));
 
         // Compute the rest of the samples for the current rate value.
-        for (int64_t sample_idx = output_idx % num_samples;
-             sample_idx < num_samples && output_idx < limit_output;
-             sample_idx++, output_idx++) {
+        for (int64_t sample_idx = work_idx % num_samples;
+             sample_idx < num_samples && work_idx < work_limit;
+             sample_idx++, work_idx++) {
           random::PhiloxRandom gen = rng;
-          gen.Skip(kReservedSamplesPerOutput * output_idx);
+          gen.Skip(kReservedSamplesPerOutput * work_idx);
           int16_t uniform_remaining = 0;
 
           while (true) {

@@ -200,14 +200,14 @@ class RandomPoissonTest(test.TestCase):
                         sample_i32)
     mixed = self.evaluate(
         random_ops.random_poisson(
-            shape=[3],
+            shape=[4],
             lam=constant_op.constant([1.0, np.nan, 1e5], dtype=dtypes.float32),
             dtype=dtypes.float16,
             seed=12345))
-    self.assertEqual(mixed.shape, (3, 3))
+    self.assertEqual(mixed.shape, (4, 3))
     self.assertTrue(np.all(np.isfinite(mixed[:, 0])))
     self.assertTrue(np.all(np.isnan(mixed[:, 1])))
-    self.assertAllEqual(mixed[:, 2], [np.inf, np.inf, np.inf])
+    self.assertAllEqual(mixed[:, 2], [np.inf] * 4)
 
   def testSizeTooLarge(self):
     with self.assertRaisesRegex((ValueError, errors.InvalidArgumentError),
