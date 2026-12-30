@@ -287,7 +287,6 @@ absl::StatusOr<bool> HostOffloader::WalkDownHostMemoryOffloadPaths(
   HloInstructionSet custom_calls_to_insert_copies_before;
   HloInstructionSet x64_split_instructions;
   std::vector<InstructionAndShapeIndex> buffers_to_set_to_host_memory;
-  // std::vector<HloInstruction*> move_to_host_dynamic_update_slices;
   HloInstruction* starting_instruction =
       starting_instruction_and_index.instruction;
   const CallGraph& call_graph =
@@ -715,7 +714,6 @@ absl::StatusOr<bool> HostOffloader::HandleMoveToDeviceCustomCall(
       custom_call_instruction->mutable_operand(0)));
   ABSL_RETURN_IF_ERROR(custom_call_instruction->parent()->RemoveInstruction(
       custom_call_instruction));
-  move_to_device_custom_calls_to_remove_.insert(custom_call_instruction);
   return true;
 }
 

@@ -85,7 +85,6 @@ class HostOffloader : public HloModulePass {
       already_visited_move_to_host_custom_calls_;
   absl::flat_hash_set<HloInstruction*> dynamic_update_slices_already_allocated_;
   absl::flat_hash_map<HloInstruction*, HloInstruction*> copies_created_after_;
-  absl::flat_hash_set<HloInstruction*> move_to_device_custom_calls_to_remove_;
   absl::flat_hash_set<
       std::pair<host_offload_utils::InstructionAndShapeIndex, int64_t>>
       already_inserted_copy_before_;
