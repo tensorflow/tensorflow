@@ -33,6 +33,7 @@ limitations under the License.
 #include "xla/core/autotuner/codegen_backend.h"
 #include "xla/core/mlir_context_pool.h"
 #include "xla/hlo/analysis/alias_info.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/service/compiler.h"
@@ -44,14 +45,17 @@ namespace gpu {
 
 class TritonBackend : public GpuCodegenBackend {
  public:
-  explicit TritonBackend(const DebugOptions* debug_options, Compiler* compiler,
-                         const Compiler::GpuTargetConfig* target_config,
-                         const AliasInfo* alias_info,
-                         MlirContextPool* absl_nonnull mlir_context_pool)
+  explicit TritonBackend(
+      const DebugOptions* debug_options, Compiler* compiler,
+      const Compiler::GpuTargetConfig* target_config,
+      const AliasInfo* alias_info,
+      MlirContextPool* absl_nonnull mlir_context_pool,
+      SymbolicExprContextPool* absl_nonnull symbolic_expr_context_pool)
       : GpuCodegenBackend(autotuner::Backend::TRITON, debug_options, compiler,
                           target_config),
         alias_info_(alias_info),
-        mlir_context_pool_(mlir_context_pool) {}
+        mlir_context_pool_(mlir_context_pool),
+        symbolic_expr_context_pool_(symbolic_expr_context_pool) {}
 
   absl::StatusOr<std::vector<std::unique_ptr<BackendConfig>>>
   GetSupportedConfigs(const HloInstruction& instr) override;
@@ -99,6 +103,7 @@ class TritonBackend : public GpuCodegenBackend {
 
   const AliasInfo* alias_info_;
   MlirContextPool* absl_nonnull mlir_context_pool_;
+  SymbolicExprContextPool* absl_nonnull symbolic_expr_context_pool_;
 };
 
 }  // namespace gpu

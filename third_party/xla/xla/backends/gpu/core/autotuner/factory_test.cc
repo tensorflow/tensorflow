@@ -32,6 +32,7 @@ limitations under the License.
 #include "xla/core/autotuner/codegen_backend.h"
 #include "xla/core/mlir_context_pool.h"
 #include "xla/hlo/analysis/alias_info.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/service/compiler.h"
@@ -118,12 +119,15 @@ TEST_P(FactoryTest, GetCodegenBackends) {
     AliasInfo alias_info;
     xla::RegisterSymbolicExprStorage(&mlir_context);
     MlirContextPool mlir_context_pool(CreateMlirContext);
+    SymbolicExprContextPool symbolic_expr_context_pool =
+        CreateSymbolicExprContextPool();
     std::vector<std::unique_ptr<CodegenBackend>> backends =
         get_codegen_backends(
             stream_executor_, &allocator_, &debug_options_, compiler_.get(),
             &target_config_, &alias_info, &mlir_context,
             /*shape_size_fn=*/[](const Shape&) { return 0; }, GetParam().names,
-            /*thread_pool=*/nullptr, &mlir_context_pool);
+            /*thread_pool=*/nullptr, &mlir_context_pool,
+            &symbolic_expr_context_pool);
     EXPECT_EQ(backends.size(), GetParam().expected_num_backends);
   } else {
     GTEST_SKIP() << "Skipping test for platform " << platform_->id();

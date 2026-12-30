@@ -34,6 +34,7 @@ limitations under the License.
 #include "xla/codegen/xtile/xtile_config.pb.h"
 #include "xla/core/autotuner/backends.pb.h"
 #include "xla/core/autotuner/codegen_backend.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/service/compiler.h"
 #include "xla/service/hlo_cost_analysis.h"
@@ -58,6 +59,7 @@ class BlockLevelEmitterBackend : public GpuCodegenBackend {
       Compiler* absl_nonnull compiler,
       HloCostAnalysis::ShapeSizeFunction shape_size_fn,
       const Compiler::GpuTargetConfig* target_config,
+      SymbolicExprContextPool* absl_nonnull symbolic_expr_context_pool,
       tsl::thread::ThreadPool* absl_nullable thread_pool = nullptr)
       : GpuCodegenBackend(autotuner::Backend::BLOCK_LEVEL_EMITTER,
                           debug_options, compiler, target_config),
@@ -67,7 +69,8 @@ class BlockLevelEmitterBackend : public GpuCodegenBackend {
             &target_config->device_description, &fusion_analysis_cache_,
             shape_size_fn_,
             debug_options
-                ->xla_gpu_experimental_enable_same_shape_multi_output_fusion()),
+                ->xla_gpu_experimental_enable_same_shape_multi_output_fusion(),
+            symbolic_expr_context_pool),
         xla_gpu_experimental_all_fusions_with_triton_(
             debug_options->xla_gpu_experimental_all_fusions_with_triton()),
         thread_pool_(thread_pool) {}

@@ -22,10 +22,8 @@ limitations under the License.
 #include <gtest/gtest.h>
 #include "absl/status/status_matchers.h"
 #include "absl/strings/string_view.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
-#include "xla/codegen/emitters/symbolic_expr_context_mlir.h"
-#include "xla/hlo/analysis/indexing/symbolic_expr.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
@@ -76,11 +74,10 @@ std::vector<const HloInstruction*> FindCollectivePermutes(
 
 class FusionPipelineTest : public HloHardwareIndependentTestBase {
  protected:
-  FusionPipelineTest() { RegisterSymbolicExprStorage(&mlir_context_); }
-
   se::DeviceDescription device_info_ = TestGpuDeviceInfo::H100SXMDeviceInfo();
   GpuAliasInfo alias_info_{device_info_};
-  mlir::MLIRContext mlir_context_;
+  SymbolicExprContextPool symbolic_expr_context_pool_ =
+      CreateSymbolicExprContextPool();
 };
 
 TEST_F(FusionPipelineTest, CombinesCollectivePermutesBeforeMultiOutputFusion) {
@@ -92,7 +89,8 @@ TEST_F(FusionPipelineTest, CombinesCollectivePermutesBeforeMultiOutputFusion) {
 
   HloPassPipeline pipeline = FusionPipeline(
       module->config().debug_options(), HloCostAnalysis::DefaultShapeSize,
-      &alias_info_, /*thread_pool=*/nullptr, device_info_, &mlir_context_);
+      &alias_info_, /*thread_pool=*/nullptr, device_info_,
+      &symbolic_expr_context_pool_);
   EXPECT_THAT(pipeline.Run(module.get()), IsOk());
 
   // cp1 and cp2 must be combined before MultiOutputFusion can merge sib1_out
@@ -113,7 +111,8 @@ TEST_F(FusionPipelineTest,
 
   HloPassPipeline pipeline = FusionPipeline(
       module->config().debug_options(), HloCostAnalysis::DefaultShapeSize,
-      &alias_info_, /*thread_pool=*/nullptr, device_info_, &mlir_context_);
+      &alias_info_, /*thread_pool=*/nullptr, device_info_,
+      &symbolic_expr_context_pool_);
   EXPECT_THAT(pipeline.Run(module.get()), IsOk());
 
   // Without pre-MOF combining, MultiOutputFusion merges sib1_out and sib2_out
@@ -142,7 +141,8 @@ TEST_F(FusionPipelineTest,
 
   HloPassPipeline pipeline = FusionPipeline(
       module->config().debug_options(), HloCostAnalysis::DefaultShapeSize,
-      &alias_info_, /*thread_pool=*/nullptr, device_info_, &mlir_context_);
+      &alias_info_, /*thread_pool=*/nullptr, device_info_,
+      &symbolic_expr_context_pool_);
   EXPECT_THAT(pipeline.Run(module.get()), IsOk());
 
   EXPECT_EQ(FindCollectivePermutes(*module).size(), 2);

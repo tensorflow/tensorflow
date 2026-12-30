@@ -25,6 +25,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_hlo_cost_analysis.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_performance_model.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_performance_model_base.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/service/hlo_cost_analysis.h"
@@ -46,11 +47,14 @@ class CombinedGpuPerformanceModelTest : public HloHardwareIndependentTestBase {
   GpuHloCostAnalysis::Options options_;
   se::DeviceDescription device_info_{TestGpuDeviceInfo::RTXA6000DeviceInfo()};
   HloFusionAnalysisCache fusion_analysis_cache_{device_info_};
+  SymbolicExprContextPool symbolic_expr_context_pool_ =
+      CreateSymbolicExprContextPool();
   GpuHloCostAnalysis analysis_;
   CombinedGpuPerformanceModel model_{
       device_info_, fusion_analysis_cache_,
       [](const Shape& shape) { return ShapeUtil::ByteSizeOf(shape); },
-      /*enable_same_shape_multi_output_fusion=*/false};
+      /*enable_same_shape_multi_output_fusion=*/false,
+      &symbolic_expr_context_pool_};
 };
 
 TEST_F(CombinedGpuPerformanceModelTest,

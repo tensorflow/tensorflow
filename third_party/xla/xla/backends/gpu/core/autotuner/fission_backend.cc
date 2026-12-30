@@ -225,7 +225,7 @@ absl::Status FissionBackend::RunPriorityFusion(HloModule* module) const {
   priority_fusion_options.count_multiple_input_accesses = true;
   PriorityFusion priority_fusion(
       /*thread_pool=*/nullptr, target_config().device_description, alias_info_,
-      priority_fusion_options);
+      priority_fusion_options, symbolic_expr_context_pool_);
   return priority_fusion.Run(module).status();
 }
 
@@ -305,7 +305,8 @@ absl::StatusOr<absl::Duration> FissionBackend::EstimateFissionPrologueEpilogue(
       device_info, fusion_analysis_cache, HloCostAnalysis::DefaultShapeSize,
       /*enable_same_shape_multi_output_fusion=*/
       debug_options()
-          .xla_gpu_experimental_enable_same_shape_multi_output_fusion()};
+          .xla_gpu_experimental_enable_same_shape_multi_output_fusion(),
+      symbolic_expr_context_pool_};
 
   absl::Duration total_exec_time = absl::ZeroDuration();
 

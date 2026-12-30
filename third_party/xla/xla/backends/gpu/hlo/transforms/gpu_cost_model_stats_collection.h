@@ -22,6 +22,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/analysis/cost_model/fusion_analysis_cache.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_hlo_cost_analysis.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_indexing_performance_model.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/pass/hlo_pass_interface.h"
@@ -42,9 +43,11 @@ class GpuCostModelStatsCollection : public HloModulePass {
       : device_info_(d),
         cost_analysis_(cost_analysis_options, device_info_),
         fusion_analysis_cache_(device_info_),
+        symbolic_expr_context_pool_(CreateSymbolicExprContextPool()),
         indexing_cost_analysis_(&device_info_, &fusion_analysis_cache_,
                                 cost_analysis_options.shape_size,
-                                enable_same_shape_multi_output_fusion) {}
+                                enable_same_shape_multi_output_fusion,
+                                &symbolic_expr_context_pool_) {}
 
   absl::string_view name() const override {
     return "gpu_cost_model_stats_collection";
@@ -59,6 +62,7 @@ class GpuCostModelStatsCollection : public HloModulePass {
   se::DeviceDescription device_info_;
   GpuHloCostAnalysis cost_analysis_;
   HloFusionAnalysisCache fusion_analysis_cache_;
+  SymbolicExprContextPool symbolic_expr_context_pool_;
   GpuPerformanceModelWithIndexingAnalysis indexing_cost_analysis_;
 };
 

@@ -64,6 +64,7 @@ limitations under the License.
 #include "xla/debug_options_flags.h"
 #include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/analysis/hlo_dfs_reachability.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/tiling/tiling_space.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
@@ -294,7 +295,8 @@ class PriorityFusionQueue {
       tsl::thread::ThreadPool* thread_pool,
       HloFusionAnalysisCache& fusion_analysis_cache,
       FusionDeduplicationCache& fusion_deduplication_cache,
-      bool triton_heroless_fusion_enabled, const AliasInfo* alias_info) {
+      bool triton_heroless_fusion_enabled, const AliasInfo* alias_info,
+      SymbolicExprContextPool* absl_nonnull symbolic_expr_context_pool) {
     auto cost_analysis = std::make_unique<GpuHloCostAnalysis>(
         cost_analysis_options, *device_info);
     VLOG(2) << "Running full HLO cost analysis for " << computation->name();
@@ -303,7 +305,8 @@ class PriorityFusionQueue {
     auto queue = std::make_unique<PriorityFusionQueue>(
         computation, std::move(cost_analysis), cost_analysis_options,
         device_info, fusion_process_dump, thread_pool, fusion_analysis_cache,
-        fusion_deduplication_cache, triton_heroless_fusion_enabled, alias_info);
+        fusion_deduplication_cache, triton_heroless_fusion_enabled, alias_info,
+        symbolic_expr_context_pool);
 
     std::vector<HloInstruction*> instructions;
     for (auto* instruction : computation->MakeInstructionPostOrder()) {
@@ -322,16 +325,17 @@ class PriorityFusionQueue {
     return queue;
   }
 
-  PriorityFusionQueue(HloComputation* computation,
-                      std::unique_ptr<GpuHloCostAnalysis>&& cost_analysis,
-                      const GpuHloCostAnalysis::Options& cost_analysis_options,
-                      const se::DeviceDescription* device_info,
-                      FusionProcessDumpProto* fusion_process_dump,
-                      tsl::thread::ThreadPool* thread_pool,
-                      HloFusionAnalysisCache& fusion_analysis_cache,
-                      FusionDeduplicationCache& fusion_deduplication_cache,
-                      bool triton_heroless_fusion_enabled,
-                      const AliasInfo* alias_info)
+  PriorityFusionQueue(
+      HloComputation* computation,
+      std::unique_ptr<GpuHloCostAnalysis>&& cost_analysis,
+      const GpuHloCostAnalysis::Options& cost_analysis_options,
+      const se::DeviceDescription* device_info,
+      FusionProcessDumpProto* fusion_process_dump,
+      tsl::thread::ThreadPool* thread_pool,
+      HloFusionAnalysisCache& fusion_analysis_cache,
+      FusionDeduplicationCache& fusion_deduplication_cache,
+      bool triton_heroless_fusion_enabled, const AliasInfo* alias_info,
+      SymbolicExprContextPool* absl_nonnull symbolic_expr_context_pool)
       : computation_(computation),
         device_info_(device_info),
         cost_analysis_(std::move(cost_analysis)),
@@ -341,7 +345,8 @@ class PriorityFusionQueue {
             computation->parent()
                 ->config()
                 .debug_options()
-                .xla_gpu_experimental_enable_same_shape_multi_output_fusion()),
+                .xla_gpu_experimental_enable_same_shape_multi_output_fusion(),
+            symbolic_expr_context_pool),
         fusion_process_dump_(fusion_process_dump),
         thread_pool_(thread_pool),
         tiling_search_executor_(TilingSearchExecutor(thread_pool)),
@@ -1608,12 +1613,13 @@ absl::StatusOr<bool> PriorityFusion::RunImpl(
   for (auto* computation : fusible_computations) {
     CHECK(!computation->IsFusionComputation());
 
-    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<PriorityFusionQueue> fusion_queue,
-                     PriorityFusionQueue::Create(
-                         computation, cost_analysis_options_, &device_info_,
-                         fusion_process_dump_.get(), thread_pool_,
-                         fusion_analysis_cache_, fusion_deduplication_cache,
-                         triton_heroless_fusion_enabled, alias_info_));
+    ABSL_ASSIGN_OR_RETURN(
+        std::unique_ptr<PriorityFusionQueue> fusion_queue,
+        PriorityFusionQueue::Create(
+            computation, cost_analysis_options_, &device_info_,
+            fusion_process_dump_.get(), thread_pool_, fusion_analysis_cache_,
+            fusion_deduplication_cache, triton_heroless_fusion_enabled,
+            alias_info_, symbolic_expr_context_pool_));
 
     while (fusion_queue->DequeueNextProducer()) {
       auto producer = fusion_queue->current_producer();

@@ -19,6 +19,7 @@ limitations under the License.
 #include <memory>
 #include <utility>
 
+#include "absl/base/nullability.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
@@ -27,6 +28,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_indexing_performance_model.h"
 #include "xla/backends/gpu/hlo/transforms/fusion/fusion_process_dump.pb.h"
 #include "xla/hlo/analysis/alias_info.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
@@ -81,15 +83,17 @@ namespace gpu {
 //
 class PriorityFusion : public HloModulePass {
  public:
-  PriorityFusion(tsl::thread::ThreadPool* thread_pool,
-                 const se::DeviceDescription& device,
-                 const AliasInfo* alias_info,
-                 GpuHloCostAnalysis::Options cost_analysis_options)
+  PriorityFusion(
+      tsl::thread::ThreadPool* thread_pool, const se::DeviceDescription& device,
+      const AliasInfo* alias_info,
+      GpuHloCostAnalysis::Options cost_analysis_options,
+      SymbolicExprContextPool* absl_nonnull symbolic_expr_context_pool)
       : thread_pool_(thread_pool),
         device_info_(device),
         alias_info_(alias_info),
         cost_analysis_options_(std::move(cost_analysis_options)),
-        fusion_analysis_cache_(device_info_) {}
+        fusion_analysis_cache_(device_info_),
+        symbolic_expr_context_pool_(symbolic_expr_context_pool) {}
 
   absl::string_view name() const override { return "priority-fusion"; }
 
@@ -125,6 +129,7 @@ class PriorityFusion : public HloModulePass {
   std::unique_ptr<FusionProcessDumpProto> fusion_process_dump_;
 
   HloFusionAnalysisCache fusion_analysis_cache_;
+  SymbolicExprContextPool* absl_nonnull symbolic_expr_context_pool_;
 };
 
 }  // namespace gpu

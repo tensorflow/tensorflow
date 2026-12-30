@@ -200,6 +200,7 @@ limitations under the License.
 #include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/analysis/hlo_alias_analysis.h"
 #include "xla/hlo/analysis/hlo_dataflow_analysis.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/builder/xla_computation.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
@@ -1549,7 +1550,6 @@ absl::Status RunFusionPasses(HloModule* hlo_module,
                              tsl::thread::ThreadPool* thread_pool,
                              HloCostAnalysis::ShapeSizeFunction shape_size_fn,
                              const GpuAliasInfo* alias_info,
-                             mlir::MLIRContext* mlir_context,
                              CompilationStats* compilation_stats) {
   const se::DeviceDescription& gpu_device_info =
       gpu_target_config.device_description;
@@ -1558,9 +1558,11 @@ absl::Status RunFusionPasses(HloModule* hlo_module,
   pre_fusion.AddPass<AddTrackingSuffixToInstructionNames>();
   ABSL_RETURN_IF_ERROR(pre_fusion.Run(hlo_module).status());
 
+  SymbolicExprContextPool symbolic_expr_context_pool =
+      CreateSymbolicExprContextPool();
   ABSL_RETURN_IF_ERROR(FusionPipeline(hlo_module->config().debug_options(),
                                  shape_size_fn, alias_info, thread_pool,
-                                 gpu_device_info, mlir_context)
+                                 gpu_device_info, &symbolic_expr_context_pool)
                       .Run(hlo_module, {HloInstruction::kMainExecutionThread})
                       .status());
   return absl::OkStatus();
@@ -1995,7 +1997,7 @@ absl::Status GpuCompiler::OptimizeHloModule(
   // Run target-specific HLO optimization passes after layout assignment.
   ABSL_RETURN_IF_ERROR(OptimizeHloPostLayoutAssignment(
       hlo_module, stream_exec, options, gpu_topology, alias_info,
-      thread_pool.get_mutable(), compilation_stats, mlir_context));
+      thread_pool.get_mutable(), compilation_stats));
 
   // This is a "low effort, high impact" fusion that should be run first.
   ABSL_RETURN_IF_ERROR(RunDynamicSliceFusionPasses(
@@ -2003,7 +2005,7 @@ absl::Status GpuCompiler::OptimizeHloModule(
 
   ABSL_RETURN_IF_ERROR(RunFusionPasses(
       hlo_module, gpu_topology.gpu_target_config(), thread_pool.get_mutable(),
-      ShapeSizeBytesFunction(), alias_info, mlir_context, compilation_stats));
+      ShapeSizeBytesFunction(), alias_info, compilation_stats));
   ABSL_RETURN_IF_ERROR(RunPostFusionPasses(
       hlo_module, device_description, alias_info, pointer_size_, options,
       gpu_topology, mlir_context, compilation_stats));
@@ -2184,7 +2186,7 @@ absl::Status GpuCompiler::OptimizeHloPostLayoutAssignment(
     HloModule* hlo_module, se::StreamExecutor* stream_exec,
     const CompileOptions& options, const GpuTopology& gpu_topology,
     const GpuAliasInfo* alias_info, tsl::thread::ThreadPool* thread_pool,
-    CompilationStats* compilation_stats, mlir::MLIRContext* mlir_context) {
+    CompilationStats* compilation_stats) {
   // Constants:
   const DebugOptions& debug_options = hlo_module->config().debug_options();
   const GpuTargetConfig& gpu_target_config = gpu_topology.gpu_target_config();
@@ -2316,7 +2318,7 @@ absl::Status GpuCompiler::OptimizeHloPostLayoutAssignment(
       pipeline.AddPass<HloDCE>();
       pipeline.AddPass<SoftmaxRewriterTriton>(
           gpu_target_config.device_description, ShapeSizeBytesFunction(),
-          alias_info, mlir_context,
+          alias_info,
           /*only_fuse_if_profitable=*/true, thread_pool);
       pipeline.AddPass<ScanRewriterTriton>(gpu_target_config.device_description,
                                            ShapeSizeBytesFunction());
@@ -3569,12 +3571,13 @@ absl::Status GpuCompiler::AddConfigAssignerPass(
     const MultiProcessKeyValueStore& key_value_store) {
   const DebugOptions& debug_options = hlo_module->config().debug_options();
   auto get_backends_fn =
-      [&]() -> absl::StatusOr<std::vector<std::unique_ptr<CodegenBackend>>> {
+      [&](SymbolicExprContextPool* absl_nonnull symbolic_expr_context_pool)
+      -> absl::StatusOr<std::vector<std::unique_ptr<CodegenBackend>>> {
     return ConfigAssignerPass::CreateBackends(
         GetEnabledBackendTypes(debug_options, gpu_version), stream_exec,
         options.device_allocator, target_config, alias_info, debug_options,
         mlir_context, shape_size_fn, this, PlatformId(), thread_pool,
-        &mlir_context_pool_);
+        &mlir_context_pool_, symbolic_expr_context_pool);
   };
 
   ABSL_ASSIGN_OR_RETURN(std::unique_ptr<ConfigAssignerPass> config_assigner_pass,

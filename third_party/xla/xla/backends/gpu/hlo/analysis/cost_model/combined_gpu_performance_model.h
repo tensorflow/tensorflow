@@ -17,6 +17,7 @@ limitations under the License.
 #define XLA_BACKENDS_GPU_HLO_ANALYSIS_COST_MODEL_COMBINED_GPU_PERFORMANCE_MODEL_H_
 
 #include "absl/base/attributes.h"
+#include "absl/base/nullability.h"
 #include "absl/status/statusor.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
@@ -25,6 +26,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_indexing_performance_model.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_performance_model.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_performance_model_base.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/utils/hlo_traversal.h"
 #include "xla/service/hlo_cost_analysis.h"
@@ -44,12 +46,14 @@ namespace gpu {
 // This class is thread-safe.
 class CombinedGpuPerformanceModel : public GpuPerformanceModelBase {
  public:
-  CombinedGpuPerformanceModel(const se::DeviceDescription& device_info
-                                  ABSL_ATTRIBUTE_LIFETIME_BOUND,
-                              HloFusionAnalysisCache& fusion_analysis_cache
-                                  ABSL_ATTRIBUTE_LIFETIME_BOUND,
-                              HloCostAnalysis::ShapeSizeFunction shape_size,
-                              bool enable_same_shape_multi_output_fusion);
+  CombinedGpuPerformanceModel(
+      const se::DeviceDescription& device_info ABSL_ATTRIBUTE_LIFETIME_BOUND,
+      HloFusionAnalysisCache& fusion_analysis_cache
+          ABSL_ATTRIBUTE_LIFETIME_BOUND,
+      HloCostAnalysis::ShapeSizeFunction shape_size,
+      bool enable_same_shape_multi_output_fusion,
+      SymbolicExprContextPool* absl_nonnull symbolic_expr_context_pool
+          ABSL_ATTRIBUTE_LIFETIME_BOUND);
 
   // Returns runtime data analysis results of a single instruction.
   //

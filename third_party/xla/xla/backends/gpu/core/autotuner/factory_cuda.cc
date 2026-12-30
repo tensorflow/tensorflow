@@ -20,6 +20,7 @@ limitations under the License.
 #include <vector>
 
 #include "absl/algorithm/container.h"
+#include "absl/base/nullability.h"
 #include "absl/types/span.h"
 #include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/codegen/triton/triton_build_config.h"
@@ -40,6 +41,7 @@ limitations under the License.
 #include "xla/core/autotuner/codegen_backend.h"
 #include "xla/core/mlir_context_pool.h"
 #include "xla/hlo/analysis/alias_info.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/pass/hlo_pass_pipeline.h"
 #include "xla/service/compiler.h"
 #include "xla/service/hlo_cost_analysis.h"
@@ -92,7 +94,8 @@ std::vector<std::unique_ptr<CodegenBackend>> GetCodegenBackendsForCuda(
     const Compiler::GpuTargetConfig* target_config, const AliasInfo* alias_info,
     MLIRContext* mlir_context, HloCostAnalysis::ShapeSizeFunction shape_size_fn,
     absl::Span<const autotuner::Backend> backend_allowlist,
-    tsl::thread::ThreadPool* thread_pool, MlirContextPool* mlir_context_pool) {
+    tsl::thread::ThreadPool* thread_pool, MlirContextPool* mlir_context_pool,
+    SymbolicExprContextPool* absl_nonnull symbolic_expr_context_pool) {
   // Selecting the "first' config in the autotuner is backend order dependent.
   // To make all tests pass we need to keep the CuDnn backend first and the
   // Triton backend second.
@@ -101,7 +104,8 @@ std::vector<std::unique_ptr<CodegenBackend>> GetCodegenBackendsForCuda(
       stream_executor, debug_options, compiler, target_config));
   if (IsTritonEnabledInBuild()) {
     backends.push_back(std::make_unique<TritonBackend>(
-        debug_options, compiler, target_config, alias_info, mlir_context_pool));
+        debug_options, compiler, target_config, alias_info, mlir_context_pool,
+        symbolic_expr_context_pool));
   }
   // cuDNN fusions only compile with a stream executor, unless deviceless
   // compilation is enabled.
@@ -109,7 +113,8 @@ std::vector<std::unique_ptr<CodegenBackend>> GetCodegenBackendsForCuda(
       debug_options, compiler, target_config,
       std::make_unique<CudnnBackend>(stream_executor, debug_options, compiler,
                                      target_config),
-      GetCudnnScaledDotRewriterPipeline(), alias_info, stream_executor));
+      GetCudnnScaledDotRewriterPipeline(), alias_info,
+      symbolic_expr_context_pool, stream_executor));
   backends.push_back(std::make_unique<CublasLtBackend>(
       stream_executor, debug_options, compiler, target_config, mlir_context));
   backends.push_back(std::make_unique<FissionBackend>(
@@ -117,12 +122,13 @@ std::vector<std::unique_ptr<CodegenBackend>> GetCodegenBackendsForCuda(
       std::make_unique<CublasLtBackend>(stream_executor, debug_options,
                                         compiler, target_config, mlir_context),
       GetCublasLtRewriterPipeline(target_config->device_description),
-      alias_info));
+      alias_info, symbolic_expr_context_pool));
   backends.push_back(std::make_unique<NativeEmitterBackend>(
       debug_options, compiler, target_config));
   if (IsTritonEnabledInBuild()) {
     backends.push_back(std::make_unique<BlockLevelEmitterBackend>(
-        debug_options, compiler, shape_size_fn, target_config, thread_pool));
+        debug_options, compiler, shape_size_fn, target_config,
+        symbolic_expr_context_pool, thread_pool));
   }
   backends.push_back(std::make_unique<TensorIrBackend>(debug_options, compiler,
                                                        target_config));

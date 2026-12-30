@@ -16,9 +16,10 @@ limitations under the License.
 #ifndef XLA_BACKENDS_GPU_HLO_TRANSFORMS_FUSION_FUSION_PIPELINE_H_
 #define XLA_BACKENDS_GPU_HLO_TRANSFORMS_FUSION_FUSION_PIPELINE_H_
 
-#include "mlir/IR/MLIRContext.h"
+#include "absl/base/nullability.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_indexing_performance_model.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/pass/hlo_pass_pipeline.h"
 #include "xla/service/hlo_cost_analysis.h"
 #include "xla/stream_executor/device_description.h"
@@ -29,13 +30,14 @@ namespace xla {
 namespace gpu {
 
 // Function wrapper around the (non-horizontal) XLA GPU fusion pipeline.
-// Thread pool may be nullptr.
+// `thread_pool` may be nullptr. `symbolic_expr_context_pool` must outlive the
+// returned pipeline.
 HloPassPipeline FusionPipeline(
     const DebugOptions& debug_options,
     HloCostAnalysis::ShapeSizeFunction shape_size_bytes_function,
     const GpuAliasInfo* alias_info, tsl::thread::ThreadPool* thread_pool,
     const se::DeviceDescription& gpu_device_info,
-    mlir::MLIRContext* mlir_context);
+    SymbolicExprContextPool* absl_nonnull symbolic_expr_context_pool);
 
 }  // namespace gpu
 }  // namespace xla

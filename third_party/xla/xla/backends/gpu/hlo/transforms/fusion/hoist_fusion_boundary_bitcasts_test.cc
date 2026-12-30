@@ -25,6 +25,7 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
@@ -48,6 +49,8 @@ using ::absl_testing::IsOkAndHolds;
 class HoistFusionBoundaryBitcastsTest : public HloHardwareIndependentTestBase {
  protected:
   se::DeviceDescription device_info_{TestGpuDeviceInfo::RTXA6000DeviceInfo()};
+  SymbolicExprContextPool symbolic_expr_context_pool_ =
+      CreateSymbolicExprContextPool();
 };
 
 TEST_F(HoistFusionBoundaryBitcastsTest,
@@ -72,7 +75,8 @@ ENTRY main {
   ASSERT_TRUE(module->has_schedule());
 
   EXPECT_THAT(HoistFusionBoundaryBitcasts(device_info_,
-                                          HloCostAnalysis::DefaultShapeSize)
+                                          HloCostAnalysis::DefaultShapeSize,
+                                          &symbolic_expr_context_pool_)
                   .Run(module.get()),
               IsOkAndHolds(true));
   EXPECT_THAT(module->schedule().Verify(), IsOk());
@@ -111,7 +115,8 @@ ENTRY main {
                        ParseAndReturnVerifiedModule(kHloText));
 
   EXPECT_THAT(HoistFusionBoundaryBitcasts(device_info_,
-                                          HloCostAnalysis::DefaultShapeSize)
+                                          HloCostAnalysis::DefaultShapeSize,
+                                          &symbolic_expr_context_pool_)
                   .Run(module.get()),
               IsOkAndHolds(true));
 
@@ -147,7 +152,8 @@ ENTRY main {
                        ParseAndReturnVerifiedModule(kHloText));
 
   EXPECT_THAT(HoistFusionBoundaryBitcasts(device_info_,
-                                          HloCostAnalysis::DefaultShapeSize)
+                                          HloCostAnalysis::DefaultShapeSize,
+                                          &symbolic_expr_context_pool_)
                   .Run(module.get()),
               IsOkAndHolds(true));
 
@@ -193,7 +199,8 @@ ENTRY main {
                        ParseAndReturnVerifiedModule(kHloText));
 
   EXPECT_THAT(HoistFusionBoundaryBitcasts(device_info_,
-                                          HloCostAnalysis::DefaultShapeSize)
+                                          HloCostAnalysis::DefaultShapeSize,
+                                          &symbolic_expr_context_pool_)
                   .Run(module.get()),
               IsOkAndHolds(false));
 }
@@ -232,7 +239,8 @@ ENTRY main {
                        ParseAndReturnVerifiedModule(kHloText));
 
   EXPECT_THAT(HoistFusionBoundaryBitcasts(device_info_,
-                                          HloCostAnalysis::DefaultShapeSize)
+                                          HloCostAnalysis::DefaultShapeSize,
+                                          &symbolic_expr_context_pool_)
                   .Run(module.get()),
               IsOkAndHolds(true));
 
@@ -279,7 +287,8 @@ ENTRY main {
                        ParseAndReturnVerifiedModule(kHloText));
 
   EXPECT_THAT(HoistFusionBoundaryBitcasts(device_info_,
-                                          HloCostAnalysis::DefaultShapeSize)
+                                          HloCostAnalysis::DefaultShapeSize,
+                                          &symbolic_expr_context_pool_)
                   .Run(module.get()),
               IsOkAndHolds(false));
 }
@@ -303,7 +312,8 @@ ENTRY main {
                        ParseAndReturnVerifiedModule(kHloText));
 
   EXPECT_THAT(HoistFusionBoundaryBitcasts(device_info_,
-                                          HloCostAnalysis::DefaultShapeSize)
+                                          HloCostAnalysis::DefaultShapeSize,
+                                          &symbolic_expr_context_pool_)
                   .Run(module.get()),
               IsOkAndHolds(true));
 
@@ -341,7 +351,8 @@ ENTRY main {
                        ParseAndReturnVerifiedModule(kHloText));
 
   EXPECT_THAT(HoistFusionBoundaryBitcasts(device_info_,
-                                          HloCostAnalysis::DefaultShapeSize)
+                                          HloCostAnalysis::DefaultShapeSize,
+                                          &symbolic_expr_context_pool_)
                   .Run(module.get()),
               IsOkAndHolds(true));
 
@@ -392,7 +403,8 @@ ENTRY main {
                        ParseAndReturnVerifiedModule(kHloText, config));
 
   EXPECT_THAT(HoistFusionBoundaryBitcasts(device_info_,
-                                          HloCostAnalysis::DefaultShapeSize)
+                                          HloCostAnalysis::DefaultShapeSize,
+                                          &symbolic_expr_context_pool_)
                   .Run(module.get()),
               IsOkAndHolds(true));
   EXPECT_THAT(module->schedule().Verify(), IsOk());
@@ -439,7 +451,8 @@ ENTRY main {
                        ParseAndReturnVerifiedModule(kHloText));
 
   EXPECT_THAT(HoistFusionBoundaryBitcasts(device_info_,
-                                          HloCostAnalysis::DefaultShapeSize)
+                                          HloCostAnalysis::DefaultShapeSize,
+                                          &symbolic_expr_context_pool_)
                   .Run(module.get()),
               IsOkAndHolds(true));
 
@@ -474,7 +487,8 @@ ENTRY main {
                        ParseAndReturnVerifiedModule(kHloText));
 
   EXPECT_THAT(HoistFusionBoundaryBitcasts(device_info_,
-                                          HloCostAnalysis::DefaultShapeSize)
+                                          HloCostAnalysis::DefaultShapeSize,
+                                          &symbolic_expr_context_pool_)
                   .Run(module.get()),
               IsOkAndHolds(false));
 }
@@ -503,7 +517,8 @@ ENTRY main {
                        ParseAndReturnVerifiedModule(kHloText));
 
   EXPECT_THAT(HoistFusionBoundaryBitcasts(device_info_,
-                                          HloCostAnalysis::DefaultShapeSize)
+                                          HloCostAnalysis::DefaultShapeSize,
+                                          &symbolic_expr_context_pool_)
                   .Run(module.get()),
               IsOkAndHolds(false));
 }
@@ -531,7 +546,8 @@ ENTRY main {
                        ParseAndReturnVerifiedModule(kHloText));
 
   EXPECT_THAT(HoistFusionBoundaryBitcasts(device_info_,
-                                          HloCostAnalysis::DefaultShapeSize)
+                                          HloCostAnalysis::DefaultShapeSize,
+                                          &symbolic_expr_context_pool_)
                   .Run(module.get()),
               IsOkAndHolds(false));
 }
@@ -569,7 +585,8 @@ ENTRY main {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> seq_module,
                        ParseAndReturnVerifiedModule(kHloText, config));
   ASSERT_THAT(HoistFusionBoundaryBitcasts(device_info_,
-                                          HloCostAnalysis::DefaultShapeSize)
+                                          HloCostAnalysis::DefaultShapeSize,
+                                          &symbolic_expr_context_pool_)
                   .Run(seq_module.get()),
               IsOkAndHolds(true));
 
@@ -577,7 +594,8 @@ ENTRY main {
                        ParseAndReturnVerifiedModule(kHloText, config));
   tsl::thread::ThreadPool thread_pool(tsl::Env::Default(), "test_pool", 4);
   ASSERT_THAT(HoistFusionBoundaryBitcasts(
-                  device_info_, HloCostAnalysis::DefaultShapeSize, &thread_pool)
+                  device_info_, HloCostAnalysis::DefaultShapeSize,
+                  &symbolic_expr_context_pool_, &thread_pool)
                   .Run(parallel_module.get()),
               IsOkAndHolds(true));
 

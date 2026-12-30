@@ -34,6 +34,7 @@ limitations under the License.
 #include "xla/backends/gpu/nvptx_compiler.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
 #include "xla/core/autotuner/codegen_backend.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/service/compiler.h"
@@ -98,12 +99,15 @@ class TritonBlockLevelFusionEmitterBackendTest
         stream_executor_(GetDefaultStreamExecutor()),
         target_config_(stream_executor_),
         backend_(&debug_options_, &compiler_,
-                 compiler_.ShapeSizeBytesFunction(), &target_config_) {}
+                 compiler_.ShapeSizeBytesFunction(), &target_config_,
+                 &symbolic_expr_context_pool_) {}
 
   DebugOptions debug_options_;
   NVPTXCompiler compiler_;
   se::StreamExecutor* stream_executor_;
   Compiler::GpuTargetConfig target_config_;
+  SymbolicExprContextPool symbolic_expr_context_pool_ =
+      CreateSymbolicExprContextPool();
   BlockLevelEmitterBackend backend_;
 };
 
@@ -326,9 +330,9 @@ ENTRY %main {
       *module->entry_computation()->root_instruction();
 
   tsl::thread::ThreadPool thread_pool(tsl::Env::Default(), "test_pool", 4);
-  BlockLevelEmitterBackend parallel_backend(&debug_options_, &compiler_,
-                                            compiler_.ShapeSizeBytesFunction(),
-                                            &target_config_, &thread_pool);
+  BlockLevelEmitterBackend parallel_backend(
+      &debug_options_, &compiler_, compiler_.ShapeSizeBytesFunction(),
+      &target_config_, &symbolic_expr_context_pool_, &thread_pool);
 
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<BackendConfig> parallel_config,
                        parallel_backend.GetDefaultConfig(instr));
@@ -429,16 +433,16 @@ TEST_F(TritonBlockLevelFusionEmitterBackendTest, Version) {
   DebugOptions disabled_options = debug_options_;
   disabled_options
       .set_xla_gpu_experimental_enable_same_shape_multi_output_fusion(false);
-  BlockLevelEmitterBackend disabled_backend(&disabled_options, &compiler_,
-                                            compiler_.ShapeSizeBytesFunction(),
-                                            &target_config_);
+  BlockLevelEmitterBackend disabled_backend(
+      &disabled_options, &compiler_, compiler_.ShapeSizeBytesFunction(),
+      &target_config_, &symbolic_expr_context_pool_);
 
   DebugOptions enabled_options = debug_options_;
   enabled_options
       .set_xla_gpu_experimental_enable_same_shape_multi_output_fusion(true);
-  BlockLevelEmitterBackend enabled_backend(&enabled_options, &compiler_,
-                                           compiler_.ShapeSizeBytesFunction(),
-                                           &target_config_);
+  BlockLevelEmitterBackend enabled_backend(
+      &enabled_options, &compiler_, compiler_.ShapeSizeBytesFunction(),
+      &target_config_, &symbolic_expr_context_pool_);
 
   EXPECT_NE(disabled_backend.version(), "");
   EXPECT_NE(enabled_backend.version(), "");
@@ -553,7 +557,7 @@ ENTRY %main {
   all_fusions_options.set_xla_gpu_experimental_all_fusions_with_triton(true);
   BlockLevelEmitterBackend all_fusions_backend(
       &all_fusions_options, &compiler_, compiler_.ShapeSizeBytesFunction(),
-      &target_config_);
+      &target_config_, &symbolic_expr_context_pool_);
   EXPECT_FALSE(all_fusions_backend.IsSupported(fusion));
 }
 

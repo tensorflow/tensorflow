@@ -25,6 +25,7 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
+#include "absl/base/nullability.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
@@ -45,6 +46,7 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/convert_triton_gemm_config.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
@@ -104,11 +106,13 @@ absl::StatusOr<absl::Duration> EstimateRunTimeWithConfig(
 absl::StatusOr<OrderedEstimatesAndConfigs> EstimateConfigs(
     const EstimationContext& context,
     absl::Span<const TritonGemmConfig> configs, mlir::MLIRContext* mlir_context,
-    bool enable_same_shape_multi_output_fusion) {
+    bool enable_same_shape_multi_output_fusion,
+    SymbolicExprContextPool* absl_nonnull symbolic_expr_context_pool) {
   HloFusionAnalysisCache fusion_analysis_cache{context.device_description};
   GpuPerformanceModelWithIndexingAnalysis cost_model{
       &context.device_description, &fusion_analysis_cache,
-      HloCostAnalysis::DefaultShapeSize, enable_same_shape_multi_output_fusion};
+      HloCostAnalysis::DefaultShapeSize, enable_same_shape_multi_output_fusion,
+      symbolic_expr_context_pool};
 
   OrderedEstimatesAndConfigs estimates_and_confs;
   for (const TritonGemmConfig& config : configs) {
@@ -342,7 +346,8 @@ absl::StatusOr<std::vector<TritonGemmConfig>> OptimizeConfigsWithCostModel(
     const std::vector<TritonGemmConfig>& all_configs,
     const std::vector<TritonGemmConfig>& optimized_configs,
     const se::DeviceDescription& device_description,
-    const DebugOptions& debug_options, mlir::MLIRContext* mlir_context) {
+    const DebugOptions& debug_options, mlir::MLIRContext* mlir_context,
+    SymbolicExprContextPool* absl_nonnull symbolic_expr_context_pool) {
   namespace detail = cost_model_config_optimization_detail;
 
   const bool enable_same_shape_multi_output_fusion =
@@ -367,9 +372,9 @@ absl::StatusOr<std::vector<TritonGemmConfig>> OptimizeConfigsWithCostModel(
   auto get_estimated_all_configs =
       [&]() -> const absl::StatusOr<detail::OrderedEstimatesAndConfigs>& {
     if (!estimated_all_configs.has_value()) {
-      estimated_all_configs =
-          detail::EstimateConfigs(context, all_configs, mlir_context,
-                                  enable_same_shape_multi_output_fusion);
+      estimated_all_configs = detail::EstimateConfigs(
+          context, all_configs, mlir_context,
+          enable_same_shape_multi_output_fusion, symbolic_expr_context_pool);
     }
     return *estimated_all_configs;
   };
@@ -388,7 +393,8 @@ absl::StatusOr<std::vector<TritonGemmConfig>> OptimizeConfigsWithCostModel(
         detail::OrderedEstimatesAndConfigs base_config_set,
         options.top_from_default
             ? EstimateConfigs(context, optimized_configs, mlir_context,
-                              enable_same_shape_multi_output_fusion)
+                              enable_same_shape_multi_output_fusion,
+                              symbolic_expr_context_pool)
             : get_estimated_all_configs());
 
     VLOG(1) << "Cost Model: Selecting top " << *options.top << " configs from "
@@ -403,7 +409,8 @@ absl::StatusOr<std::vector<TritonGemmConfig>> OptimizeConfigsWithCostModel(
     VLOG(1) << "Cost Model: Using default set";
     ABSL_ASSIGN_OR_RETURN(detail::OrderedEstimatesAndConfigs base_config_set,
                      EstimateConfigs(context, optimized_configs, mlir_context,
-                                     enable_same_shape_multi_output_fusion));
+                                     enable_same_shape_multi_output_fusion,
+                                     symbolic_expr_context_pool));
     current_set = std::move(base_config_set);
   }
 
@@ -448,11 +455,11 @@ absl::StatusOr<std::vector<TritonGemmConfig>> OptimizeConfigsWithCostModel(
 }
 
 absl::StatusOr<absl::flat_hash_map<TritonGemmConfig, absl::Duration>>
-EstimateConfigsWithCostModel(const HloDotInstruction* dot,
-                             absl::Span<const TritonGemmConfig> configs,
-                             const se::DeviceDescription& device_description,
-                             const DebugOptions& debug_options,
-                             mlir::MLIRContext* mlir_context) {
+EstimateConfigsWithCostModel(
+    const HloDotInstruction* dot, absl::Span<const TritonGemmConfig> configs,
+    const se::DeviceDescription& device_description,
+    const DebugOptions& debug_options, mlir::MLIRContext* mlir_context,
+    SymbolicExprContextPool* absl_nonnull symbolic_expr_context_pool) {
   namespace detail = cost_model_config_optimization_detail;
 
   detail::ExtractedModuleAndContext extracted =
@@ -463,7 +470,8 @@ EstimateConfigsWithCostModel(const HloDotInstruction* dot,
       detail::EstimateConfigs(
           extracted.context, configs, mlir_context,
           debug_options
-              .xla_gpu_experimental_enable_same_shape_multi_output_fusion()));
+              .xla_gpu_experimental_enable_same_shape_multi_output_fusion(),
+          symbolic_expr_context_pool));
 
   absl::flat_hash_map<TritonGemmConfig, absl::Duration> estimates_map;
   estimates_map.reserve(estimated_configs.size());

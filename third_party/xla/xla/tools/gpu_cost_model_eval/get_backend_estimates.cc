@@ -46,6 +46,7 @@ limitations under the License.
 #include "xla/core/autotuner/codegen_backend.h"
 #include "xla/core/mlir_context_pool.h"
 #include "xla/hlo/analysis/alias_info.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
@@ -73,6 +74,7 @@ struct BackendContext {
   std::unique_ptr<AliasInfo> alias_info;
   std::unique_ptr<mlir::MLIRContext> mlir_context;
   std::unique_ptr<MlirContextPool> mlir_context_pool;
+  std::unique_ptr<SymbolicExprContextPool> symbolic_expr_context_pool;
   // Destroyed first before the resources referenced by backends above.
   CodegenBackendMap backend_by_id;
 };
@@ -118,6 +120,8 @@ absl::StatusOr<BackendContext> CreateDevicelessBackends(
   result.mlir_context = CreateMlirContext();
   result.mlir_context_pool =
       std::make_unique<MlirContextPool>(CreateMlirContext);
+  result.symbolic_expr_context_pool.reset(
+      new SymbolicExprContextPool(CreateSymbolicExprContextPool()));
   ABSL_ASSIGN_OR_RETURN(
       std::vector<std::unique_ptr<CodegenBackend>> backends,
       ConfigAssignerPass::CreateBackends(
@@ -126,7 +130,8 @@ absl::StatusOr<BackendContext> CreateDevicelessBackends(
           debug_options, result.mlir_context.get(),
           result.compiler->ShapeSizeBytesFunction(), result.compiler.get(),
           result.compiler->PlatformId(), /*thread_pool=*/nullptr,
-          result.mlir_context_pool.get()));
+          result.mlir_context_pool.get(),
+          result.symbolic_expr_context_pool.get()));
   for (std::unique_ptr<CodegenBackend>& backend : backends) {
     result.backend_by_id.try_emplace(backend->backend(), std::move(backend));
   }

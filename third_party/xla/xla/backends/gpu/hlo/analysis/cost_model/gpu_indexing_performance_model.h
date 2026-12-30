@@ -71,17 +71,15 @@ using TopKTiledRunTimeDataOrError =
 // of compute and memory access time.
 class GpuPerformanceModelWithIndexingAnalysis : public GpuPerformanceModelBase {
  public:
-  // When `symbolic_expr_context_pool` is non-null, contexts are borrowed from
-  // it (and the caller must ensure it outlives this model and any pending
-  // futures). Otherwise the model uses its own lazy pool of single-threaded
-  // contexts.
+  // Contexts are borrowed from `symbolic_expr_context_pool`, which must outlive
+  // this model and any pending futures.
   explicit GpuPerformanceModelWithIndexingAnalysis(
       const se::DeviceDescription* device_info,
       HloFusionAnalysisCache* fusion_analysis_cache,
       HloCostAnalysis::ShapeSizeFunction shape_size,
       bool enable_same_shape_multi_output_fusion,
-      SymbolicExprContextPool* absl_nullable symbolic_expr_context_pool
-          ABSL_ATTRIBUTE_LIFETIME_BOUND = nullptr)
+      SymbolicExprContextPool* absl_nonnull symbolic_expr_context_pool
+          ABSL_ATTRIBUTE_LIFETIME_BOUND)
       : hlo_op_profile_(&HloOpProfiles::Singleton().GetProfile(*device_info)),
         device_info_(device_info),
         fusion_analysis_cache_(fusion_analysis_cache),
@@ -92,10 +90,7 @@ class GpuPerformanceModelWithIndexingAnalysis : public GpuPerformanceModelBase {
                                         /*min_latencies_seconds=*/{},
                                         /*count_multiple_input_accesses=*/true},
             *hlo_op_profile_, device_info_->threads_per_warp()),
-        owned_symbolic_expr_context_pool_(CreateSymbolicExprContextPool()),
-        symbolic_expr_context_pool_(symbolic_expr_context_pool != nullptr
-                                        ? symbolic_expr_context_pool
-                                        : &owned_symbolic_expr_context_pool_),
+        symbolic_expr_context_pool_(symbolic_expr_context_pool),
         enable_same_shape_multi_output_fusion_(
             enable_same_shape_multi_output_fusion) {}
 
@@ -164,8 +159,6 @@ class GpuPerformanceModelWithIndexingAnalysis : public GpuPerformanceModelBase {
   HloFusionAnalysisCache* fusion_analysis_cache_;
   HloCostAnalysis::ShapeSizeFunction shape_size_;
   const GpuHloCostAnalysis cost_analysis_;
-  // Must be declared before `symbolic_expr_context_pool_`.
-  SymbolicExprContextPool owned_symbolic_expr_context_pool_;
   SymbolicExprContextPool* absl_nonnull symbolic_expr_context_pool_;
   bool enable_same_shape_multi_output_fusion_;
 };

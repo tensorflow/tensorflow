@@ -39,6 +39,7 @@ limitations under the License.
 #include "xla/core/autotuner/hlo_extractor.h"
 #include "xla/core/autotuner/profiler.h"
 #include "xla/core/mlir_context_pool.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/pass/hlo_pass_interface.h"
 #include "xla/pjrt/distributed/key_value_store_interface.h"
@@ -88,20 +89,22 @@ InstructionFilterFn GetShouldAssignConfigToInstructionFn(
 class ConfigAssignerPass : public HloModulePass {
  public:
   using GetBackendsFn = std::function<
-      absl::StatusOr<std::vector<std::unique_ptr<CodegenBackend>>>()>;
+      absl::StatusOr<std::vector<std::unique_ptr<CodegenBackend>>>(
+          SymbolicExprContextPool* absl_nonnull)>;
 
   // Creates the backends of `backend_types` that the platform provides.
   static absl::StatusOr<std::vector<std::unique_ptr<CodegenBackend>>>
-  CreateBackends(absl::Span<const autotuner::Backend> backend_types,
-                 se::StreamExecutor* stream_exec,
-                 se::DeviceAddressAllocator* device_allocator,
-                 const Compiler::GpuTargetConfig* target_config,
-                 const AliasInfo* alias_info, const DebugOptions& debug_options,
-                 mlir::MLIRContext* mlir_context,
-                 HloCostAnalysis::ShapeSizeFunction shape_size_fn,
-                 Compiler* compiler, se::PlatformId platform_id,
-                 tsl::thread::ThreadPool* thread_pool,
-                 MlirContextPool* absl_nonnull mlir_context_pool);
+  CreateBackends(
+      absl::Span<const autotuner::Backend> backend_types,
+      se::StreamExecutor* stream_exec,
+      se::DeviceAddressAllocator* device_allocator,
+      const Compiler::GpuTargetConfig* target_config,
+      const AliasInfo* alias_info, const DebugOptions& debug_options,
+      mlir::MLIRContext* mlir_context,
+      HloCostAnalysis::ShapeSizeFunction shape_size_fn, Compiler* compiler,
+      se::PlatformId platform_id, tsl::thread::ThreadPool* thread_pool,
+      MlirContextPool* absl_nonnull mlir_context_pool,
+      SymbolicExprContextPool* absl_nonnull symbolic_expr_context_pool);
 
   // Note: the target_config must outlive the pass.
   static absl::StatusOr<std::unique_ptr<ConfigAssignerPass>> Create(
@@ -137,18 +140,22 @@ class ConfigAssignerPass : public HloModulePass {
       const absl::flat_hash_set<absl::string_view>& execution_threads) override;
 
  private:
-  explicit ConfigAssignerPass(const DebugOptions& debug_options,
-                              std::unique_ptr<ConfigAssigner> config_assigner,
-                              InstructionFilterFn should_assign_config_to,
-                              MultiProcessKeyValueStore key_value_store,
-                              bool enable_sharding)
+  explicit ConfigAssignerPass(
+      const DebugOptions& debug_options,
+      std::unique_ptr<SymbolicExprContextPool> symbolic_expr_context_pool,
+      std::unique_ptr<ConfigAssigner> config_assigner,
+      InstructionFilterFn should_assign_config_to,
+      MultiProcessKeyValueStore key_value_store, bool enable_sharding)
       : debug_options_(debug_options),
+        symbolic_expr_context_pool_(std::move(symbolic_expr_context_pool)),
         config_assigner_(std::move(config_assigner)),
         should_assign_config_to_(std::move(should_assign_config_to)),
         key_value_store_(std::move(key_value_store)),
         enable_sharding_(enable_sharding) {}
 
   DebugOptions debug_options_;
+  // Must outlive `config_assigner_`, whose backends borrow contexts from it.
+  std::unique_ptr<SymbolicExprContextPool> symbolic_expr_context_pool_;
   std::unique_ptr<ConfigAssigner> config_assigner_;
   InstructionFilterFn should_assign_config_to_;
   MultiProcessKeyValueStore key_value_store_;

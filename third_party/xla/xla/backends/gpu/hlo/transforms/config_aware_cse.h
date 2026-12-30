@@ -16,10 +16,11 @@ limitations under the License.
 #ifndef XLA_BACKENDS_GPU_HLO_TRANSFORMS_CONFIG_AWARE_CSE_H_
 #define XLA_BACKENDS_GPU_HLO_TRANSFORMS_CONFIG_AWARE_CSE_H_
 
+#include "absl/base/nullability.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
-#include "mlir/IR/MLIRContext.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/pass/hlo_pass_interface.h"
 
@@ -35,8 +36,9 @@ namespace gpu {
 // directly again.
 class ConfigAwareCSE : public HloModulePass {
  public:
-  explicit ConfigAwareCSE(mlir::MLIRContext* mlir_context)
-      : mlir_context_(mlir_context) {}
+  explicit ConfigAwareCSE(
+      SymbolicExprContextPool* absl_nonnull symbolic_expr_context_pool)
+      : symbolic_expr_context_pool_(symbolic_expr_context_pool) {}
 
   absl::string_view name() const override { return "config-aware-cse"; }
 
@@ -46,7 +48,7 @@ class ConfigAwareCSE : public HloModulePass {
       const absl::flat_hash_set<absl::string_view>& execution_threads) override;
 
  private:
-  mlir::MLIRContext* mlir_context_;
+  SymbolicExprContextPool* absl_nonnull symbolic_expr_context_pool_;
 };
 
 }  // namespace gpu

@@ -57,6 +57,7 @@ limitations under the License.
 #include "xla/core/autotuner/profiler.h"
 #include "xla/core/autotuner/tiered_cache.h"
 #include "xla/core/mlir_context_pool.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
@@ -565,14 +566,15 @@ ConfigAssignerPass::CreateBackends(
     const DebugOptions& debug_options, mlir::MLIRContext* mlir_context,
     HloCostAnalysis::ShapeSizeFunction shape_size_fn, Compiler* compiler,
     se::PlatformId platform_id, tsl::thread::ThreadPool* thread_pool,
-    MlirContextPool* absl_nonnull mlir_context_pool) {
+    MlirContextPool* absl_nonnull mlir_context_pool,
+    SymbolicExprContextPool* absl_nonnull symbolic_expr_context_pool) {
   auto& registry = stream_executor::PlatformObjectRegistry::GetGlobalRegistry();
   ABSL_ASSIGN_OR_RETURN(const GetCodegenBackends::Type& get_codegen_backends,
                    registry.FindObject<GetCodegenBackends>(platform_id));
   std::vector<std::unique_ptr<CodegenBackend>> backends = get_codegen_backends(
       stream_exec, device_allocator, &debug_options, compiler, target_config,
       alias_info, mlir_context, shape_size_fn, backend_types, thread_pool,
-      mlir_context_pool);
+      mlir_context_pool, symbolic_expr_context_pool);
 
   return backends;
 }
@@ -586,8 +588,10 @@ absl::StatusOr<std::unique_ptr<ConfigAssignerPass>> ConfigAssignerPass::Create(
     HloCostAnalysis::ShapeSizeFunction shape_size_fn,
     se::DeviceAddressAllocator* allocator,
     MultiProcessKeyValueStore key_value_store) {
+  std::unique_ptr<SymbolicExprContextPool> symbolic_expr_context_pool(
+      new SymbolicExprContextPool(CreateSymbolicExprContextPool()));
   ABSL_ASSIGN_OR_RETURN(std::vector<std::unique_ptr<CodegenBackend>> backends,
-                   get_backends_fn());
+                   get_backends_fn(symbolic_expr_context_pool.get()));
 
   std::vector<autotuner::Backend> enabled_backends;
   enabled_backends.reserve(backends.size());
@@ -644,9 +648,9 @@ absl::StatusOr<std::unique_ptr<ConfigAssignerPass>> ConfigAssignerPass::Create(
                                           std::move(autotuner), thread_pool));
 
   return absl::WrapUnique(new ConfigAssignerPass(
-      debug_options, std::move(config_assigner),
-      std::move(should_assign_config_to), std::move(key_value_store),
-      debug_options.xla_gpu_shard_autotuning()));
+      debug_options, std::move(symbolic_expr_context_pool),
+      std::move(config_assigner), std::move(should_assign_config_to),
+      std::move(key_value_store), debug_options.xla_gpu_shard_autotuning()));
 }
 
 absl::StatusOr<bool> ConfigAssignerPass::RunImpl(

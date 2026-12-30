@@ -21,9 +21,9 @@ limitations under the License.
 #include <gtest/gtest.h>
 #include "absl/status/status_matchers.h"
 #include "absl/strings/string_view.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
@@ -35,7 +35,11 @@ namespace {
 using ::absl_testing::IsOkAndHolds;
 using ::testing::ElementsAre;
 
-using ConfigAwareCSETest = HloHardwareIndependentTestBase;
+class ConfigAwareCSETest : public HloHardwareIndependentTestBase {
+ protected:
+  SymbolicExprContextPool symbolic_expr_context_pool_ =
+      CreateSymbolicExprContextPool();
+};
 
 TEST_F(ConfigAwareCSETest, DropsTileSizesOfMergedReducesInScanFusion) {
   // The sequential dimensions are the scan dimension and one per reduce.
@@ -78,9 +82,8 @@ ENTRY entry {
 })";
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
                        ParseAndReturnVerifiedModule(kHloText));
-  mlir::MLIRContext mlir_context;
 
-  EXPECT_THAT(ConfigAwareCSE(&mlir_context).Run(module.get()),
+  EXPECT_THAT(ConfigAwareCSE(&symbolic_expr_context_pool_).Run(module.get()),
               IsOkAndHolds(true));
 
   const HloInstruction* fusion =
@@ -132,9 +135,8 @@ ENTRY entry {
 })";
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
                        ParseAndReturnVerifiedModule(kHloText));
-  mlir::MLIRContext mlir_context;
 
-  EXPECT_THAT(ConfigAwareCSE(&mlir_context).Run(module.get()),
+  EXPECT_THAT(ConfigAwareCSE(&symbolic_expr_context_pool_).Run(module.get()),
               IsOkAndHolds(false));
 
   ASSERT_OK_AND_ASSIGN(GpuBackendConfig config,
@@ -188,9 +190,8 @@ ENTRY entry {
 })";
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
                        ParseAndReturnVerifiedModule(kHloText));
-  mlir::MLIRContext mlir_context;
 
-  EXPECT_THAT(ConfigAwareCSE(&mlir_context).Run(module.get()),
+  EXPECT_THAT(ConfigAwareCSE(&symbolic_expr_context_pool_).Run(module.get()),
               IsOkAndHolds(true));
 
   const HloInstruction* root = module->entry_computation()->root_instruction();

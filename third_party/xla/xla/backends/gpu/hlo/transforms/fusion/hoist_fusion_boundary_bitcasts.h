@@ -18,9 +18,11 @@ limitations under the License.
 
 #include <utility>
 
+#include "absl/base/nullability.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/pass/hlo_pass_interface.h"
 #include "xla/service/hlo_cost_analysis.h"
@@ -37,9 +39,11 @@ class HoistFusionBoundaryBitcasts : public HloModulePass {
   explicit HoistFusionBoundaryBitcasts(
       const se::DeviceDescription& device_info,
       HloCostAnalysis::ShapeSizeFunction shape_size,
+      SymbolicExprContextPool* absl_nonnull symbolic_expr_context_pool,
       tsl::thread::ThreadPool* thread_pool = nullptr)
       : device_info_(device_info),
         shape_size_(std::move(shape_size)),
+        symbolic_expr_context_pool_(symbolic_expr_context_pool),
         thread_pool_(thread_pool) {}
 
   absl::string_view name() const override {
@@ -54,6 +58,7 @@ class HoistFusionBoundaryBitcasts : public HloModulePass {
  private:
   se::DeviceDescription device_info_;
   HloCostAnalysis::ShapeSizeFunction shape_size_;
+  SymbolicExprContextPool* absl_nonnull symbolic_expr_context_pool_;
   tsl::thread::ThreadPool* thread_pool_;
 };
 

@@ -34,6 +34,7 @@ limitations under the License.
 #include "xla/core/autotuner/backends.pb.h"
 #include "xla/core/autotuner/codegen_backend.h"
 #include "xla/hlo/analysis/alias_info.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/pass/hlo_pass_pipeline.h"
 #include "xla/service/compiler.h"
@@ -61,17 +62,20 @@ inline autotuner::Backend GetFissionBackend(autotuner::Backend backend) {
 // identical.
 class FissionBackend : public GpuCodegenBackend {
  public:
-  FissionBackend(const DebugOptions* debug_options, Compiler* compiler,
-                 const Compiler::GpuTargetConfig* target_config,
-                 std::unique_ptr<GpuCodegenBackend> backend,
-                 std::unique_ptr<HloPassPipeline> rewriter_pipeline,
-                 const AliasInfo* alias_info,
-                 stream_executor::StreamExecutor* stream_executor = nullptr)
+  FissionBackend(
+      const DebugOptions* debug_options, Compiler* compiler,
+      const Compiler::GpuTargetConfig* target_config,
+      std::unique_ptr<GpuCodegenBackend> backend,
+      std::unique_ptr<HloPassPipeline> rewriter_pipeline,
+      const AliasInfo* alias_info,
+      SymbolicExprContextPool* absl_nonnull symbolic_expr_context_pool,
+      stream_executor::StreamExecutor* stream_executor = nullptr)
       : GpuCodegenBackend(GetFissionBackend(backend->backend()), debug_options,
                           compiler, target_config, stream_executor),
         rewriter_pipeline_(std::move(rewriter_pipeline)),
         codegen_backend_(std::move(backend)),
-        alias_info_(alias_info) {}
+        alias_info_(alias_info),
+        symbolic_expr_context_pool_(symbolic_expr_context_pool) {}
   ~FissionBackend() override = default;
 
   absl::StatusOr<std::vector<std::unique_ptr<BackendConfig>>>
@@ -125,6 +129,7 @@ class FissionBackend : public GpuCodegenBackend {
   std::unique_ptr<HloPassPipeline> rewriter_pipeline_;
   std::unique_ptr<GpuCodegenBackend> codegen_backend_;
   const AliasInfo* alias_info_;
+  SymbolicExprContextPool* absl_nonnull symbolic_expr_context_pool_;
 };
 
 }  // namespace xla::gpu

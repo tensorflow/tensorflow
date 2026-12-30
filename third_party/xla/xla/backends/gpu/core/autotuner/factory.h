@@ -20,6 +20,7 @@ limitations under the License.
 #include <memory>
 #include <vector>
 
+#include "absl/base/nullability.h"
 #include "absl/types/span.h"
 #include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_indexing_performance_model.h"
@@ -27,6 +28,7 @@ limitations under the License.
 #include "xla/core/autotuner/codegen_backend.h"
 #include "xla/core/mlir_context_pool.h"
 #include "xla/hlo/analysis/alias_info.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/service/compiler.h"
 #include "xla/service/hlo_cost_analysis.h"
 #include "xla/stream_executor/device_address_allocator.h"
@@ -52,8 +54,8 @@ struct GetCodegenBackends {
       mlir::MLIRContext* mlir_context,
       HloCostAnalysis::ShapeSizeFunction shape_size_fn,
       absl::Span<const autotuner::Backend> backend_allowlist,
-      tsl::thread::ThreadPool* thread_pool,
-      MlirContextPool* mlir_context_pool)>;
+      tsl::thread::ThreadPool* thread_pool, MlirContextPool* mlir_context_pool,
+      SymbolicExprContextPool* absl_nonnull symbolic_expr_context_pool)>;
 };
 
 }  // namespace gpu

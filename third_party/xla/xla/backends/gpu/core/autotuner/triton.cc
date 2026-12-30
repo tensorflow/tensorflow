@@ -418,7 +418,7 @@ TritonBackend::EstimateConfigs(
                    EstimateConfigsWithCostModel(
                        Cast<HloDotInstruction>(dot_instr), gemm_configs,
                        target_config().device_description, debug_options(),
-                       mlir_context->get()));
+                       mlir_context->get(), symbolic_expr_context_pool_));
 
   std::vector<std::optional<absl::Duration>> results;
   results.reserve(gemm_configs.size());
@@ -512,9 +512,9 @@ TritonBackend::GetSupportedConfigsForDot(const HloInstruction* instr) {
                                        autotune_warp_specialization);
     ABSL_ASSIGN_OR_RETURN(MlirContextPool::BorrowedObject mlir_context,
                      mlir_context_pool_->GetOrCreate());
-    return OptimizeConfigsWithCostModel(dot, all_configs, candidate_configs,
-                                        target_config().device_description,
-                                        debug_options(), mlir_context->get());
+    return OptimizeConfigsWithCostModel(
+        dot, all_configs, candidate_configs, target_config().device_description,
+        debug_options(), mlir_context->get(), symbolic_expr_context_pool_);
   }
 
   VLOG(1) << "Restricting configs to the default set.";
@@ -714,7 +714,7 @@ absl::StatusOr<std::unique_ptr<HloModule>> TritonBackend::RunHloPasses(
   priority_fusion_options.count_multiple_input_accesses = true;
   PriorityFusion priority_fusion(
       /*thread_pool=*/nullptr, gpu_device_info, alias_info_,
-      priority_fusion_options);
+      priority_fusion_options, symbolic_expr_context_pool_);
   ABSL_RETURN_IF_ERROR(priority_fusion.Run(hlo_module.get()).status());
 
   // If the priority fusion pass above skipped some instructions, turn them

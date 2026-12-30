@@ -38,13 +38,11 @@ limitations under the License.
 #include "absl/time/time.h"
 #include "absl/types/span.h"
 #include "llvm/ADT/SmallVector.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/fusion_analysis_cache.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_dot_fusion_cost_model.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_hlo_cost_analysis.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_performance_model_base.h"
 #include "xla/backends/gpu/runtime/gpu_constants.h"
-#include "xla/codegen/emitters/symbolic_expr_context_mlir.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
 #include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/tiling/tiled_hlo.h"
@@ -110,11 +108,7 @@ absl::StatusOr<TiledHloComputation> TileFusion(
 
 class GpuIndexingPerformanceModelTest : public HloHardwareIndependentTestBase {
  public:
-  GpuIndexingPerformanceModelTest() {
-    RegisterSymbolicExprStorage(&mlir_context_);
-  }
-
-  mlir::MLIRContext mlir_context_;
+  SymbolicExprContext symbolic_expr_context_;
   SymbolicExprContextPool symbolic_expr_context_pool_ =
       CreateSymbolicExprContextPool();
   // The reference times in the test cases below are measured
@@ -132,9 +126,9 @@ class GpuIndexingPerformanceModelTest : public HloHardwareIndependentTestBase {
   absl::StatusOr<int64_t> EstimateNumWarpsForTileSizes(
       const HloFusionAdaptor& fusion_adaptor,
       absl::Span<const int64_t> tile_sizes) {
-    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<TilingSpace> tiling_space,
-                     TilingSpace::Create(fusion_adaptor, GetSymbolicExprContext(
-                                                             &mlir_context_)));
+    ABSL_ASSIGN_OR_RETURN(
+        std::unique_ptr<TilingSpace> tiling_space,
+        TilingSpace::Create(fusion_adaptor, &symbolic_expr_context_));
     ABSL_RETURN_IF_ERROR(
         tiling_space->AssignTileSizes(GetPaddedTileSizes(tile_sizes)));
     ABSL_ASSIGN_OR_RETURN(
@@ -3584,51 +3578,6 @@ ENTRY main {
   EXPECT_EQ(pool.num_available(), pool.num_created());
 }
 
-TEST_F(GpuIndexingPerformanceModelTest,
-       OwnedContextPoolFallbackHandlesInlineParallelAndTiledEstimation) {
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
-                       ParseAndReturnVerifiedModule(R"(
-HloModule m
-
-fused_computation {
-  p0 = f32[256,512] parameter(0)
-  t = f32[512,256] transpose(p0), dimensions={1,0}
-  ROOT out = f32[512,256] exponential(t)
-}
-
-ENTRY main {
-  p0 = f32[256,512] parameter(0)
-  ROOT fusion = f32[512,256] fusion(p0), kind=kCustom, calls=fused_computation
-}
-)"));
-  std::unique_ptr<HloFusionAdaptor> fusion_adaptor =
-      HloFusionAdaptor::ForInstruction(
-          module->entry_computation()->root_instruction());
-
-  GpuPerformanceModelWithIndexingAnalysis model(
-      &device_info_, &fusion_analysis_cache_, HloCostAnalysis::DefaultShapeSize,
-      /*enable_same_shape_multi_output_fusion=*/false);
-
-  ASSERT_OK_AND_ASSIGN(
-      TiledRunTimeDataOrError inline_result,
-      model.TryFindBestTilingForFusionAsync(*fusion_adaptor).Await());
-  ASSERT_TRUE(std::holds_alternative<TiledRunTimeData>(inline_result));
-
-  tsl::thread::ThreadPool thread_pool(tsl::Env::Default(), "test", 4);
-  ASSERT_OK_AND_ASSIGN(TiledRunTimeDataOrError parallel_result,
-                       model
-                           .TryFindBestTilingForFusionAsync(
-                               *fusion_adaptor, thread_pool.AsExecutor())
-                           .Await());
-  ASSERT_TRUE(std::holds_alternative<TiledRunTimeData>(parallel_result));
-
-  const auto& tiled_data = std::get<TiledRunTimeData>(inline_result);
-  ASSERT_OK_AND_ASSIGN(EstimateRunTimeData runtime,
-                       model.EstimateRunTimeForTiledFusion(
-                           *fusion_adaptor, tiled_data.block_level_parameters));
-  EXPECT_EQ(runtime.exec_time, tiled_data.runtime_data.exec_time);
-}
-
 TEST_F(FlopsPerElementTest, CopyHasZeroFlops) {
   ASSERT_OK_AND_ASSIGN(auto module, ParseAndReturnVerifiedModule(R"(
 HloModule m
@@ -3660,8 +3609,7 @@ TEST_P(RegisterFitConsistencyTest, PreFilterMatchesExactFitCheck) {
 
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
-      TilingSpace::Create(*fusion_adaptor,
-                          GetSymbolicExprContext(&mlir_context_)));
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
 
   ASSERT_OK_AND_ASSIGN(
       TiledHloComputation symbolic,
@@ -4168,8 +4116,7 @@ ENTRY main {
       module->entry_computation()->root_instruction());
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
-      TilingSpace::Create(*fusion_adaptor,
-                          GetSymbolicExprContext(&mlir_context_)));
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   ASSERT_OK_AND_ASSIGN(
       TiledHloComputation symbolic_computation,
       TiledHloComputation::Tile(*fusion_adaptor, tiling_space->Clone()));
@@ -4219,8 +4166,7 @@ ENTRY main {
       module->entry_computation()->root_instruction());
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
-      TilingSpace::Create(*fusion_adaptor,
-                          GetSymbolicExprContext(&mlir_context_)));
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   ASSERT_OK_AND_ASSIGN(
       TiledHloComputation symbolic_computation,
       TiledHloComputation::Tile(*fusion_adaptor, tiling_space->Clone()));
@@ -4287,8 +4233,7 @@ TEST_F(GpuIndexingPerformanceModelTest,
       module->entry_computation()->root_instruction());
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
-      TilingSpace::Create(*fusion_adaptor,
-                          GetSymbolicExprContext(&mlir_context_)));
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   ASSERT_OK(tiling_space->AssignTileSizes({16, 64}));
   ASSERT_OK_AND_ASSIGN(
       TiledHloComputation tiled_computation,
@@ -4311,8 +4256,7 @@ TEST_F(GpuIndexingPerformanceModelTest,
       module->entry_computation()->root_instruction());
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
-      TilingSpace::Create(*fusion_adaptor,
-                          GetSymbolicExprContext(&mlir_context_)));
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   ASSERT_OK_AND_ASSIGN(
       TiledHloComputation symbolic_computation,
       TiledHloComputation::Tile(*fusion_adaptor, std::move(tiling_space)));
@@ -4360,8 +4304,7 @@ ENTRY main {
       module->entry_computation()->root_instruction());
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
-      TilingSpace::Create(*fusion_adaptor,
-                          GetSymbolicExprContext(&mlir_context_)));
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   ASSERT_OK_AND_ASSIGN(
       TiledHloComputation symbolic_computation,
       TiledHloComputation::Tile(*fusion_adaptor, std::move(tiling_space)));
@@ -4552,8 +4495,7 @@ ENTRY main {
       module->entry_computation()->root_instruction());
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> tiling_space,
-      TilingSpace::Create(*fusion_adaptor,
-                          GetSymbolicExprContext(&mlir_context_)));
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   ASSERT_OK_AND_ASSIGN(
       TiledHloComputation symbolic_computation,
       TiledHloComputation::Tile(*fusion_adaptor, tiling_space->Clone()));
@@ -4688,8 +4630,7 @@ ENTRY main {
 
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> space,
-      TilingSpace::Create(*fusion_adaptor,
-                          GetSymbolicExprContext(&mlir_context_)));
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   ASSERT_OK_AND_ASSIGN(TiledHloComputation tiled_computation,
                        TileFusion(*fusion_adaptor, std::move(space),
                                   /*tile_sizes=*/{1, 256}));
@@ -4764,8 +4705,7 @@ ENTRY main {
 
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> space,
-      TilingSpace::Create(*fusion_adaptor,
-                          GetSymbolicExprContext(&mlir_context_)));
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   // 2 peers * max(4, 2) = 8 zipped tiles (<= 16 blocks so RTX A6000 DRAM
   // bandwidth scales with schedule.num_pids rather than saturating).
   ASSERT_OK_AND_ASSIGN(TiledHloComputation tiled_computation,
@@ -4823,8 +4763,7 @@ ENTRY main {
 
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> space,
-      TilingSpace::Create(*fusion_adaptor,
-                          GetSymbolicExprContext(&mlir_context_)));
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   // 32 * 32 = 1024 dot tiles; with num_tiles_per_pid = 4, num_pids = 256 while
   // LaunchConfig.threadblock_count still uses schedule.num_tiles (1024).
   ASSERT_OK_AND_ASSIGN(TiledHloComputation tiled_computation,
@@ -4887,8 +4826,7 @@ ENTRY main {
   // fails.
   ASSERT_OK_AND_ASSIGN(
       std::unique_ptr<TilingSpace> space,
-      TilingSpace::Create(*fusion_adaptor,
-                          GetSymbolicExprContext(&mlir_context_)));
+      TilingSpace::Create(*fusion_adaptor, &symbolic_expr_context_));
   ASSERT_OK_AND_ASSIGN(TiledHloComputation unschedulable_tiled,
                        TileFusion(*fusion_adaptor, std::move(space),
                                   /*tile_sizes=*/{1, 2}));

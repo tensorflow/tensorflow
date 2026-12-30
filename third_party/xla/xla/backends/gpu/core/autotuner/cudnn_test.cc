@@ -36,6 +36,7 @@ limitations under the License.
 #include "xla/backends/gpu/nvptx_compiler.h"
 #include "xla/backends/gpu/target_config/target_config.h"
 #include "xla/core/autotuner/codegen_backend.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
@@ -398,7 +399,8 @@ class CudnnBackendTest : public HloHardwareIndependentTestBase {
         &debug_options_, &compiler_, &target_config_,
         std::make_unique<CudnnBackend>(stream_executor_, &debug_options_,
                                        &compiler_, &target_config_),
-        std::move(pipeline), &alias_info_, stream_executor_);
+        std::move(pipeline), &alias_info_, &symbolic_expr_context_pool_,
+        stream_executor_);
   }
 
   NVPTXCompiler compiler_;
@@ -407,6 +409,8 @@ class CudnnBackendTest : public HloHardwareIndependentTestBase {
   DebugOptions debug_options_;
   std::unique_ptr<CudnnBackend> backend_;
   GpuAliasInfo alias_info_{target_config_.device_description};
+  SymbolicExprContextPool symbolic_expr_context_pool_ =
+      CreateSymbolicExprContextPool();
 };
 
 TEST_F(CudnnBackendTest, CanCreateCublasBackend) {
