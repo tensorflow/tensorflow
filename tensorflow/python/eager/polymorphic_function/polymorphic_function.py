@@ -535,10 +535,23 @@ class Function(core.PolymorphicFunction, trackable.Trackable):
 
   def __getstate__(self):
     """Custom pickling, to omit unpickleable objects."""
-    result = self.__dict__.copy()
-    del result["_lock"]
-    del result["_descriptor_cache"]
-    del result["_key_for_call_stats"]
+    with self._lock:
+      result = self.__dict__.copy()
+      del result["_lock"]
+      del result["_descriptor_cache"]
+      del result["_key_for_call_stats"]
+      if not self._created_variables:
+        # Replace transient tracing caches (populated after tracing with
+        # unpicklable ConcreteFunction/FuncGraph objects) for stateless
+        # functions so they re-trace lazily after unpickling.
+        result["_function_cache"] = function_cache.FunctionCache(
+            max_capacity=self._function_cache._max_capacity  # pylint: disable=protected-access
+        )
+        result["_function_captures"] = capture_container.FunctionCaptures()
+        result.pop("_concrete_variable_creation_fn", None)
+        result["_created_variables"] = None
+        result["_variable_creation_config"] = None
+        result["_no_variable_creation_config"] = None
     return result
 
   def __setstate__(self, state):

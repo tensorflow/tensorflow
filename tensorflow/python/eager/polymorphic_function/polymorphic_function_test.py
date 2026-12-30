@@ -14,6 +14,7 @@
 # ==============================================================================
 
 import collections
+import copy
 import dataclasses
 import functools
 import itertools
@@ -128,6 +129,17 @@ def dummy_tf_decorator(method):
 
 def undecorated_function(x):
   return x * 3.
+
+
+class _StatefulCallable(object):
+
+  def __init__(self):
+    self.v = None
+
+  def __call__(self, x):
+    if self.v is None:
+      self.v = variables.Variable(1.0)
+    return x + self.v
 
 
 class _HasDecoratedMethod(object):
@@ -4238,6 +4250,69 @@ class FunctionTest(test.TestCase, parameterized.TestCase):
 
     x = array_ops.ones([])
     self.assertEqual(self.evaluate(cloned(x)), self.evaluate(func(x)))
+
+  @parameterized.parameters(
+      (None,),
+      ((tensor_lib.TensorSpec([]),),),
+  )
+  def test_pickle_after_tracing(self, input_signature):
+    """Stateless traced @function objects can be pickled and re-traced."""
+    func = polymorphic_function.function(
+        func=undecorated_function,
+        input_signature=input_signature,
+    )
+    x = array_ops.ones([])
+    expected = self.evaluate(func(x))
+    self.assertEqual(func.experimental_get_tracing_count(), 1)
+
+    cloned = pickle.loads(  # pylint: disable=g-unsafe-pickle-load
+        pickle.dumps(func)
+    )
+
+    # Pickling must not clear the original function's tracing cache.
+    self.assertEqual(func.experimental_get_tracing_count(), 1)
+    self.assertEqual(self.evaluate(func(x)), expected)
+    self.assertEqual(func.experimental_get_tracing_count(), 1)
+
+    # Unpickled function starts clean, re-traces once, and hits its cache.
+    self.assertEqual(cloned.experimental_get_tracing_count(), 0)
+    self.assertEqual(self.evaluate(cloned(x)), expected)
+    self.assertEqual(cloned.experimental_get_tracing_count(), 1)
+    self.assertEqual(self.evaluate(cloned(x)), expected)
+    self.assertEqual(cloned.experimental_get_tracing_count(), 1)
+    self.assertEqual(
+        self.evaluate(cloned.get_concrete_function(x)(x)), expected
+    )
+
+    # deepcopy routes through __getstate__/__setstate__ and stays independent.
+    deep_copied = copy.deepcopy(func)
+    self.assertEqual(deep_copied.experimental_get_tracing_count(), 0)
+    self.assertEqual(self.evaluate(deep_copied(x)), expected)
+    self.assertEqual(deep_copied.experimental_get_tracing_count(), 1)
+
+  def test_pickle_after_get_concrete_function(self):
+    """Stateless @function traced via get_concrete_function can be pickled."""
+    func = polymorphic_function.function(func=undecorated_function)
+    x = array_ops.ones([])
+    _ = func.get_concrete_function(x)
+    self.assertEqual(func.experimental_get_tracing_count(), 1)
+
+    cloned = pickle.loads(  # pylint: disable=g-unsafe-pickle-load
+        pickle.dumps(func)
+    )
+    self.assertEqual(cloned.experimental_get_tracing_count(), 0)
+    self.assertEqual(self.evaluate(cloned(x)), 3.0)
+    self.assertEqual(cloned.experimental_get_tracing_count(), 1)
+
+  def test_pickle_stateful_function_after_tracing_fails(self):
+    """Stateful traced @function objects stay unpicklable."""
+    func = polymorphic_function.function(func=_StatefulCallable())
+    x = array_ops.ones([])
+    self.assertEqual(self.evaluate(func(x)), 2.0)
+    self.assertNotEmpty(func._created_variables)
+
+    with self.assertRaises(TypeError):
+      pickle.dumps(func)
 
   def test_frequent_retracing_warning(self):
     if sys.version_info[0] < 3:
