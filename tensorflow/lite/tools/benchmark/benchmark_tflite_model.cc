@@ -74,8 +74,8 @@ void RegisterSelectedOps(::tflite::MutableOpResolver* resolver);
 // Version with Weak linker attribute doing nothing: if someone links this
 // library with another definition of this function (presumably to actually
 // register custom ops), that version will be used instead.
-void ABSL_ATTRIBUTE_WEAK
-RegisterSelectedOps(::tflite::MutableOpResolver* resolver) {}
+ABSL_ATTRIBUTE_WEAK void RegisterSelectedOps(
+    ::tflite::MutableOpResolver* resolver) {}
 
 namespace tflite {
 namespace benchmark {
