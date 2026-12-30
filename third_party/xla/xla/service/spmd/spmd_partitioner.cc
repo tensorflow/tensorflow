@@ -6161,11 +6161,6 @@ bool SpmdPartitioningVisitor::IsSliceExpansionCommunicationFree(
     const int64_t dus_start = piece_dus_starts[i];
     const int64_t slice_start = sd->starts[i];
     const int64_t slice_size = sd->shape.dimensions(i);
-    if (slice_start == dus_start &&
-        source->shape().dimensions(i) == hlo->shape().dimensions(i)) {
-      continue;
-    }
-    // The window may also sit within one shard of both tensors.
     const int64_t source_shard =
         MakePartitionedShape(source->shape(), hlo->sharding()).dimensions(i);
     const int64_t target_shard =
@@ -6173,6 +6168,10 @@ bool SpmdPartitioningVisitor::IsSliceExpansionCommunicationFree(
     if (source_shard <= 0 || target_shard <= 0) {
       return false;
     }
+    if (slice_start == dus_start && source_shard == target_shard) {
+      continue;
+    }
+    // The window may also sit within one shard of both tensors.
     const int64_t s0 = slice_start / source_shard;
     const int64_t s1 = (slice_start + slice_size - 1) / source_shard;
     const int64_t t0 = dus_start / target_shard;
@@ -6377,8 +6376,7 @@ absl::StatusOr<HloInstruction*> TryExtractCommunicationFreeSliceOperand(
     absl::Span<const int64_t> new_slice_starts,
     absl::Span<const int64_t> new_slice_limits,
     absl::Span<const int64_t> new_slice_strides,
-    const PaddingConfig& padding_config, bool needs_pad,
-    HloInstruction* zero_elem_op,
+    const PaddingConfig& padding_config, HloInstruction* zero_elem_op,
     absl::Span<const HloInstruction* const> pending_unaries,
     SpmdBuilder* builder) {
   if (replacement.sharding() != hlo->sharding()) {
@@ -6402,14 +6400,14 @@ absl::StatusOr<HloInstruction*> TryExtractCommunicationFreeSliceOperand(
             slice_desc.source->shape().dimensions(i) - slice_desc.limits[i];
       }
       const int64_t slice_size = piece_update_tensor->shape().dimensions(i);
-      const bool perfectly_aligned =
-          (slice_start == dus_start) && (slice_desc.source->shape().dimensions(
-                                             i) == hlo->shape().dimensions(i));
       const int64_t operand_shard_size =
           MakePartitionedShape(slice_desc.source->shape(), hlo->sharding())
               .dimensions(i);
       const int64_t input_shard_size =
           MakePartitionedShape(hlo->shape(), hlo->sharding()).dimensions(i);
+      const bool perfectly_aligned = (slice_start == dus_start) &&
+                                     (operand_shard_size > 0) &&
+                                     (operand_shard_size == input_shard_size);
 
       bool single_matching_shard = false;
       int64_t local_slice_start = 0;
@@ -6507,7 +6505,7 @@ absl::StatusOr<HloInstruction*> TryExtractCommunicationFreeSliceOperand(
       break;
     }
   }
-  if (local_needs_pad || needs_pad) {
+  if (local_needs_pad) {
     new_operand = builder->AddInstruction(HloInstruction::CreatePad(
         MakePartitionedShape(hlo->shape(), hlo->sharding()), new_operand,
         zero_elem_op, local_padding_config));
@@ -8081,7 +8079,7 @@ SpmdPartitioningVisitor::ProcessUpdatePieceExtractOperand(
               TryExtractCommunicationFreeSliceOperand(
                   hlo, piece_update_tensor, piece_dus_starts, *sd, reverse_dims,
                   replacement, new_slice_starts, new_slice_limits,
-                  new_slice_strides, padding_config2, needs_pad, zeroElemOp,
+                  new_slice_strides, padding_config2, zeroElemOp,
                   pending_unaries, &b_));
           if (newOperand == nullptr) {
             // Building a narrow piece on the shards that it is written to

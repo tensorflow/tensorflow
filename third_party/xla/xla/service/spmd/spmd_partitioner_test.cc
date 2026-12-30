@@ -8098,14 +8098,14 @@ ENTRY entry {
 }
 
 TEST(SpmdPartitionerTest, HaloShardAlignerPartialRegionMaskedDus) {
-  // Partial-region masked DUS with in-bounds constant start on the
+  // Non-aligned partial-region masked DUS with in-bounds constant start on the
   // unpartitioned dimension emits `dynamic-slice` + `select` + DUS.
   absl::string_view partial_region_hlo = R"hlo(
 HloModule module
 
 ENTRY entry {
   %p = f32[4,34] parameter(0), sharding={devices=[1,4]<=[4]}
-  %s = f32[2,32] slice(%p), slice={[1:3], [1:33]},
+  %s = f32[2,32] slice(%p), slice={[1:3], [0:32]},
     sharding={devices=[1,4]<=[4]}
   %upd = f32[2,32] add(%s, %s), sharding={devices=[1,4]<=[4]}
   %c1 = s32[] constant(1), sharding={replicated}
@@ -8122,14 +8122,15 @@ ENTRY entry {
   EXPECT_EQ(partial_root->operand(1)->operand(2)->opcode(),
             HloOpcode::kDynamicSlice);
 
-  // Runtime start on the unpartitioned narrow dimension is declined.
+  // Runtime start on the unpartitioned narrow dimension is declined for
+  // non-aligned masked DUS.
   absl::string_view runtime_start_hlo = R"hlo(
 HloModule module
 
 ENTRY entry {
   %p = f32[4,34] parameter(0), sharding={devices=[1,4]<=[4]}
   %idx = s32[] parameter(1), sharding={replicated}
-  %s = f32[2,32] slice(%p), slice={[1:3], [1:33]},
+  %s = f32[2,32] slice(%p), slice={[1:3], [0:32]},
     sharding={devices=[1,4]<=[4]}
   %upd = f32[2,32] add(%s, %s), sharding={devices=[1,4]<=[4]}
   %c1 = s32[] constant(1), sharding={replicated}
@@ -9380,6 +9381,236 @@ ENTRY entry {
             ShapeUtil::MakeShape(F32, {2, 32}));
   EXPECT_EQ(root->operand(7)->operand(0)->shape(),
             ShapeUtil::MakeShape(F32, {2, 32}));
+}
+
+TEST_P(SpmdPartitioningTest,
+       MultiSliceToElementwiseDusKeepsAlignedLeafCommunicationFree) {
+  absl::string_view hlo = R"hlo(
+HloModule multislice_padded_input_dus
+
+ENTRY entry {
+  %dst = f32[2,520] parameter(0), sharding={devices=[1,16]<=[16]}
+  %src = f32[2,520] parameter(1), sharding={devices=[1,16]<=[16]}
+  %ms = (f32[2,512], f32[2,512], f32[2,512], f32[2,512], f32[2,512],
+         f32[2,512], f32[2,512], f32[2,512], f32[2,512])
+      custom-call(%src), custom_call_target="_SPMDInternalOp_MultiSlice",
+      backend_config="dimension=1,amount=8,start_indices=[0,0],limit_indices=[2,512],strides=[1,1],bufferize=0",
+      sharding={{devices=[1,16]<=[16]}, {devices=[1,16]<=[16]},
+                {devices=[1,16]<=[16]}, {devices=[1,16]<=[16]},
+                {devices=[1,16]<=[16]}, {devices=[1,16]<=[16]},
+                {devices=[1,16]<=[16]}, {devices=[1,16]<=[16]},
+                {devices=[1,16]<=[16]}}
+  %g4 = f32[2,512] get-tuple-element(%ms), index=4,
+      sharding={devices=[1,16]<=[16]}
+  %g5 = f32[2,512] get-tuple-element(%ms), index=5,
+      sharding={devices=[1,16]<=[16]}
+  %upd = f32[2,512] add(%g4, %g5), sharding={devices=[1,16]<=[16]}
+  %c0 = s32[] constant(0), sharding={replicated}
+  %c4 = s32[] constant(4), sharding={replicated}
+  ROOT %out = f32[2,520] dynamic-update-slice(%dst, %upd, %c0, %c4),
+      sharding={devices=[1,16]<=[16]}
+})hlo";
+  absl::string_view reference = R"hlo(
+HloModule multislice_padded_input_dus_ref
+
+ENTRY entry {
+  %dst = f32[2,520] parameter(0)
+  %src = f32[2,520] parameter(1)
+  %g4 = f32[2,512] slice(%src), slice={[0:2], [4:516]}
+  %g5 = f32[2,512] slice(%src), slice={[0:2], [5:517]}
+  %upd = f32[2,512] add(%g4, %g5)
+  %c0 = s32[] constant(0)
+  %c4 = s32[] constant(4)
+  ROOT %out = f32[2,520] dynamic-update-slice(%dst, %upd, %c0, %c4)
+})hlo";
+  ASSERT_OK_AND_ASSIGN(
+      auto module, PartitionAndCheckValues(hlo, /*num_devices=*/16, reference,
+                                           /*enable_enzyme_opt=*/true));
+  int64_t cp_count = 0;
+  for (const HloInstruction* inst :
+       module->entry_computation()->instructions()) {
+    if (inst->opcode() == HloOpcode::kCollectivePermute) {
+      ++cp_count;
+      EXPECT_EQ(inst->shape().dimensions(1), 1) << inst->ToString();
+    }
+  }
+  EXPECT_EQ(cp_count, 1);
+}
+
+TEST_P(SpmdPartitioningTest, OverflowingInteriorSliceToDusIsCommunicationFree) {
+  // Direct aligned interior slice-to-DUS stays communication-free.
+  absl::string_view direct_hlo = R"hlo(
+HloModule overflowing_slice_to_dus_direct
+
+ENTRY entry {
+  %src = f32[2,514] parameter(0), sharding={devices=[1,16]<=[16]}
+  %dst = f32[2,514] parameter(1), sharding={devices=[1,16]<=[16]}
+  %s = f32[2,505] slice(%src), slice={[0:2], [5:510]},
+      sharding={devices=[1,16]<=[16]}
+  %c0 = s32[] constant(0), sharding={replicated}
+  %c5 = s32[] constant(5), sharding={replicated}
+  ROOT %out = f32[2,514] dynamic-update-slice(%dst, %s, %c0, %c5),
+      sharding={devices=[1,16]<=[16]}
+})hlo";
+  ASSERT_OK_AND_ASSIGN(auto direct_module,
+                       PartitionAndCheckValues(direct_hlo, /*num_devices=*/16,
+                                               /*reference_module=*/"",
+                                               /*enable_enzyme_opt=*/true));
+  EXPECT_EQ(FindInstruction(direct_module.get(), HloOpcode::kCollectivePermute),
+            nullptr);
+
+  // Widening an interior slice through an elementwise chain overflows
+  // `4 + 513 = 517 > 514` while staying in shard width 33; right-padding both
+  // `%src` and `%dst` temporarily to 517 keeps the DUS communication-free.
+  absl::string_view aligned_hlo = R"hlo(
+HloModule overflowing_slice_to_dus_aligned
+
+ENTRY entry {
+  %src = f32[2,514] parameter(0), sharding={devices=[1,16]<=[16]}
+  %dst = f32[2,514] parameter(1), sharding={devices=[1,16]<=[16]}
+  %s = f32[2,506] slice(%src), slice={[0:2], [4:510]},
+      sharding={devices=[1,16]<=[16]}
+  %upd = f32[2,506] add(%s, %s), sharding={devices=[1,16]<=[16]}
+  %c0 = s32[] constant(0), sharding={replicated}
+  %c4 = s32[] constant(4), sharding={replicated}
+  ROOT %out = f32[2,514] dynamic-update-slice(%dst, %upd, %c0, %c4),
+      sharding={devices=[1,16]<=[16]}
+})hlo";
+  ASSERT_OK_AND_ASSIGN(auto aligned, RunHaloShardAligner(aligned_hlo));
+  EXPECT_TRUE(aligned.second);
+  EXPECT_TRUE(absl::c_any_of(aligned.first->entry_computation()->instructions(),
+                             HloPredicateIsOp<HloOpcode::kDynamicUpdateSlice>));
+  ASSERT_OK_AND_ASSIGN(auto aligned_module,
+                       PartitionAndCheckValues(aligned_hlo, /*num_devices=*/16,
+                                               /*reference_module=*/"",
+                                               /*enable_enzyme_opt=*/true));
+  EXPECT_EQ(
+      FindInstruction(aligned_module.get(), HloOpcode::kCollectivePermute),
+      nullptr);
+}
+
+TEST_P(SpmdPartitioningTest,
+       HaloShardAlignerAlignedSliceToDusAndRightEdgeNoMask) {
+  // Aligned 512 -> 513 arrays with an overflowing interior slice-to-DUS
+  // (`2 + 513 = 515 > 513`, shard width 33) and a right-edge slice-to-DUS
+  // (`2 + 510 == 512 == orig_base`, needing no post-DUS select mask).
+  absl::string_view hlo = R"hlo(
+HloModule aligned_slice_to_dus
+
+ENTRY entry {
+  %p0 = f32[2,516] parameter(0), sharding={devices=[1,16]<=[16]}
+  %p1 = f32[2,516] parameter(1), sharding={devices=[1,16]<=[16]}
+  %z = f32[] constant(0.0), sharding={replicated}
+  %a = f32[2,512] slice(%p0), slice={[0:2], [2:514]},
+      sharding={devices=[1,16]<=[16]}
+  %b = f32[2,512] slice(%p1), slice={[0:2], [2:514]},
+      sharding={devices=[1,16]<=[16]}
+  %s_int = f32[2,507] slice(%a), slice={[0:2], [2:509]},
+      sharding={devices=[1,16]<=[16]}
+  %u_int = f32[2,507] add(%s_int, %s_int), sharding={devices=[1,16]<=[16]}
+  %c0 = s32[] constant(0), sharding={replicated}
+  %c2 = s32[] constant(2), sharding={replicated}
+  %d_int = f32[2,512] dynamic-update-slice(%b, %u_int, %c0, %c2),
+      sharding={devices=[1,16]<=[16]}
+  %s_edge = f32[2,510] slice(%d_int), slice={[0:2], [2:512]},
+      sharding={devices=[1,16]<=[16]}
+  %u_edge = f32[2,510] add(%s_edge, %s_edge), sharding={devices=[1,16]<=[16]}
+  %d_edge = f32[2,512] dynamic-update-slice(%a, %u_edge, %c0, %c2),
+      sharding={devices=[1,16]<=[16]}
+  ROOT %out = f32[2,516] pad(%d_edge, %z), padding=0_0x2_2,
+      sharding={devices=[1,16]<=[16]}
+})hlo";
+  ASSERT_OK_AND_ASSIGN(auto aligned, RunHaloShardAligner(hlo));
+  EXPECT_TRUE(aligned.second);
+  int64_t select_count = 0;
+  int64_t dus_count = 0;
+  for (const HloInstruction* inst :
+       aligned.first->entry_computation()->instructions()) {
+    select_count += inst->opcode() == HloOpcode::kSelect;
+    dus_count += inst->opcode() == HloOpcode::kDynamicUpdateSlice;
+  }
+  EXPECT_EQ(dus_count, 2);
+  // One select for `%d_int`'s right halo and one for `%out`'s right pad;
+  // `%d_edge` reaches `orig_base` (`2 + 510 == 512`) and needs no select.
+  EXPECT_EQ(select_count, 2);
+
+  ASSERT_OK_AND_ASSIGN(
+      auto module,
+      PartitionAndCheckValues(hlo, /*num_devices=*/16, /*reference_module=*/"",
+                              /*enable_enzyme_opt=*/true));
+  int64_t cp_count = 0;
+  for (const HloInstruction* inst :
+       module->entry_computation()->instructions()) {
+    if (inst->opcode() == HloOpcode::kCollectivePermute) {
+      ++cp_count;
+      EXPECT_LE(inst->shape().dimensions(1), 2) << inst->ToString();
+    }
+  }
+  // Only the entry `%a`/`%b` slices (1 each) and exit `%out` pad (1) permute;
+  // both interior slice-to-DUS chains are communication-free.
+  EXPECT_EQ(cp_count, 3);
+}
+
+TEST_P(SpmdPartitioningTest,
+       HaloShardAlignerNonAlignedConcatToDusUsesPadSelect) {
+  // A non-aligned concat-into-DUS must stay on Pad+Select rather than keeping
+  // DUS (which decomposes concat operands into redundant per-piece shifts).
+  absl::string_view hlo = R"hlo(
+HloModule non_aligned_concat_dus
+
+ENTRY entry {
+  %p = f32[4,516] parameter(0), sharding={devices=[1,16]<=[16]}
+  %sl0 = f32[1,512] slice(%p), slice={[0:1], [0:512]},
+      sharding={devices=[1,16]<=[16]}
+  %sl1 = f32[2,512] slice(%p), slice={[1:3], [0:512]},
+      sharding={devices=[1,16]<=[16]}
+  %sl2 = f32[1,512] slice(%p), slice={[3:4], [0:512]},
+      sharding={devices=[1,16]<=[16]}
+  %cat = f32[4,512] concatenate(%sl0, %sl1, %sl2), dimensions={0},
+      sharding={devices=[1,16]<=[16]}
+  %c0 = s32[] constant(0), sharding={replicated}
+  %c2 = s32[] constant(2), sharding={replicated}
+  ROOT %out = f32[4,516] dynamic-update-slice(%p, %cat, %c0, %c2),
+      sharding={devices=[1,16]<=[16]}
+})hlo";
+  ASSERT_OK_AND_ASSIGN(auto aligned, RunHaloShardAligner(hlo));
+  EXPECT_TRUE(aligned.second);
+  EXPECT_EQ(
+      FindInstruction(aligned.first.get(), HloOpcode::kDynamicUpdateSlice),
+      nullptr);
+  ASSERT_OK_AND_ASSIGN(
+      auto module,
+      PartitionAndCheckValues(hlo, /*num_devices=*/16, /*reference_module=*/"",
+                              /*enable_enzyme_opt=*/true));
+  EXPECT_TRUE(HasSmallHaloPermutes(module.get(), /*max_width=*/2, {1}));
+}
+
+TEST_P(SpmdPartitioningTest,
+       ProcessUpdatePieceExtractOperandSkipsNoOpPadOnEqualShardWidth) {
+  // Source (521) and destination (520) have different global extents but equal
+  // local shard width (33 on 16 shards) and matching starts: SPMD keeps the
+  // slice expansion communication-free and emits no no-op local Pad.
+  absl::string_view hlo = R"hlo(
+HloModule equal_shard_width_dus
+
+ENTRY entry {
+  %src = f32[2,521] parameter(0), sharding={devices=[1,16]<=[16]}
+  %dst = f32[2,520] parameter(1), sharding={devices=[1,16]<=[16]}
+  %s = f32[2,512] slice(%src), slice={[0:2], [4:516]},
+      sharding={devices=[1,16]<=[16]}
+  %upd = f32[2,512] add(%s, %s), sharding={devices=[1,16]<=[16]}
+  %c0 = s32[] constant(0), sharding={replicated}
+  %c4 = s32[] constant(4), sharding={replicated}
+  ROOT %out = f32[2,520] dynamic-update-slice(%dst, %upd, %c0, %c4),
+      sharding={devices=[1,16]<=[16]}
+})hlo";
+  ASSERT_OK_AND_ASSIGN(
+      auto module,
+      PartitionAndCheckValues(hlo, /*num_devices=*/16, /*reference_module=*/"",
+                              /*enable_enzyme_opt=*/true));
+  EXPECT_EQ(FindInstruction(module.get(), HloOpcode::kCollectivePermute),
+            nullptr);
+  EXPECT_EQ(FindInstruction(module.get(), HloOpcode::kPad), nullptr);
 }
 
 TEST_P(SpmdPartitioningTest, CustomCallMultiSlice) {
