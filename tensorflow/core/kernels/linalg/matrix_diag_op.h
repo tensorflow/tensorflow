@@ -42,9 +42,10 @@ void ReadAlignment(OpKernelConstruction* context,
 //     either to the left or right. content_offset is the index in the row
 //     where the first element of the diag-index-th diagonal is stored. It is
 //     always zero when the diagonal is left-aligned.
-std::pair<int, int> ComputeDiagLenAndContentOffset(
-    int diag_index, int max_diag_len, int num_rows, int num_cols,
-    bool left_align_superdiagonal, bool left_align_subdiagonal);
+std::pair<Eigen::Index, Eigen::Index> ComputeDiagLenAndContentOffset(
+    Eigen::Index diag_index, Eigen::Index max_diag_len, Eigen::Index num_rows,
+    Eigen::Index num_cols, bool left_align_superdiagonal,
+    bool left_align_subdiagonal);
 
 template <typename Device, typename T>
 struct MatrixDiagPart {

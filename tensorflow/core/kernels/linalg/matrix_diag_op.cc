@@ -133,17 +133,19 @@ class MatrixDiagPartOp : public OpKernel {
       OP_REQUIRES_OK(context,
                      output_shape.AddDimWithStatus(input_shape.dim_size(i)));
     }
-    const Eigen::Index num_diags = upper_diag_index - lower_diag_index + 1;
+    const Eigen::Index num_diags =
+        static_cast<Eigen::Index>(upper_diag_index) - lower_diag_index + 1;
     if (num_diags > 1) {
       OP_REQUIRES_OK(context, output_shape.AddDimWithStatus(num_diags));
     }
-    const int32_t max_diag_len =
+    const Eigen::Index max_diag_len =
         std::min(num_rows + std::min(upper_diag_index, 0),
                  num_cols - std::max(lower_diag_index, 0));
     OP_REQUIRES_OK(context, output_shape.AddDimWithStatus(max_diag_len));
 
     Tensor* output = nullptr;
     OP_REQUIRES_OK(context, context->allocate_output(0, output_shape, &output));
+    if (output->NumElements() == 0) return;
     auto output_reshaped = output->flat<T>();
     auto input_reshaped = input.flat_inner_dims<T, 3>();
     functor::MatrixDiagPart<Device, T>::Compute(
@@ -229,7 +231,8 @@ class MatrixDiagOp : public OpKernel {
     // Size validations.
     const TensorShape& diagonal_shape = diagonal.shape();
     const int diag_rank = diagonal_shape.dims();
-    const Eigen::Index num_diags = upper_diag_index - lower_diag_index + 1;
+    const Eigen::Index num_diags =
+        static_cast<Eigen::Index>(upper_diag_index) - lower_diag_index + 1;
     OP_REQUIRES(context, TensorShapeUtils::IsVectorOrHigher(diagonal_shape),
                 absl::InvalidArgumentError(absl::StrCat(
                     "diagonal must be at least 1-dim, received shape: ",
@@ -287,6 +290,7 @@ class MatrixDiagOp : public OpKernel {
 
     Tensor* output = nullptr;
     OP_REQUIRES_OK(context, context->allocate_output(0, output_shape, &output));
+    if (output->NumElements() == 0) return;
     auto output_reshaped = output->flat_inner_dims<T, 3>();
     auto diag_reshaped = diagonal.flat<T>();
     functor::MatrixDiag<Device, T>::Compute(
@@ -352,14 +356,17 @@ void ReadAlignment(OpKernelConstruction* context,
   *left_align_subdiagonal = align == "LEFT_LEFT" || align == "RIGHT_LEFT";
 }
 
-std::pair<int, int> ComputeDiagLenAndContentOffset(
-    int diag_index, int max_diag_len, int num_rows, int num_cols,
-    bool left_align_superdiagonal, bool left_align_subdiagonal) {
+std::pair<Eigen::Index, Eigen::Index> ComputeDiagLenAndContentOffset(
+    Eigen::Index diag_index, Eigen::Index max_diag_len, Eigen::Index num_rows,
+    Eigen::Index num_cols, bool left_align_superdiagonal,
+    bool left_align_subdiagonal) {
   const bool left_align = (diag_index >= 0 && left_align_superdiagonal) ||
                           (diag_index <= 0 && left_align_subdiagonal);
-  const int diag_len = std::min(num_rows + std::min(0, diag_index),
-                                num_cols - std::max(0, diag_index));
-  const int content_offset = (left_align) ? 0 : (max_diag_len - diag_len);
+  const Eigen::Index diag_len =
+      std::min(num_rows + std::min<Eigen::Index>(0, diag_index),
+               num_cols - std::max<Eigen::Index>(0, diag_index));
+  const Eigen::Index content_offset =
+      (left_align) ? 0 : (max_diag_len - diag_len);
   return {diag_len, content_offset};
 }
 
@@ -385,19 +392,20 @@ struct MatrixDiag<CPUDevice, T> {
                           &padding_value, &left_align_superdiagonal,
                           &left_align_subdiagonal](Eigen::Index begin,
                                                    Eigen::Index end) {
-      const int num_diags = upper_diag_index - lower_diag_index + 1;
-      const int diag_elements_in_batch = num_diags * max_diag_len;
+      const Eigen::Index num_diags = upper_diag_index - lower_diag_index + 1;
+      const Eigen::Index diag_elements_in_batch = num_diags * max_diag_len;
       Eigen::Index diag_batch_base_index = begin * diag_elements_in_batch;
       for (Eigen::Index batch = begin; batch < end; ++batch) {
         for (Eigen::Index i = 0; i < output.dimension(1); ++i) {
           for (Eigen::Index j = 0; j < output.dimension(2); ++j) {
-            const int diag_index = j - i;
-            const int diag_index_in_input = upper_diag_index - diag_index;
-            int diag_len, content_offset;
+            const Eigen::Index diag_index = j - i;
+            const Eigen::Index diag_index_in_input =
+                upper_diag_index - diag_index;
+            Eigen::Index diag_len, content_offset;
             std::tie(diag_len, content_offset) = ComputeDiagLenAndContentOffset(
                 diag_index, max_diag_len, num_rows, num_cols,
                 left_align_superdiagonal, left_align_subdiagonal);
-            const int index_in_the_diagonal =
+            const Eigen::Index index_in_the_diagonal =
                 j - std::max<Eigen::Index>(diag_index, 0) + content_offset;
             if (lower_diag_index <= diag_index &&
                 diag_index <= upper_diag_index) {
@@ -449,7 +457,7 @@ struct MatrixDiagPart<CPUDevice, T> {
           const Eigen::Index diag_index = upper_diag_index - m;
           Eigen::Index y_offset = std::max<Eigen::Index>(0, -diag_index);
           Eigen::Index x_offset = std::max<Eigen::Index>(0, diag_index);
-          int diag_len, content_offset;
+          Eigen::Index diag_len, content_offset;
           std::tie(diag_len, content_offset) = ComputeDiagLenAndContentOffset(
               diag_index, max_diag_len, num_rows, num_cols,
               left_align_superdiagonal, left_align_subdiagonal);
