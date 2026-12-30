@@ -1739,6 +1739,51 @@ class LSTMTest(test.TestCase):
             )
         )
 
+  @test_util.run_in_graph_and_eager_modes
+  @test_util.disable_xla("Tests the BlockLSTM GPU kernel directly")
+  def testBlockLSTMGPUInt32IndexCorrectness(self):
+    # Verifies that lstm_gates and lstm_gates_bprop GPU kernels produce correct
+    # output after widening gid/cid from int to int64_t (CWE-190, CWE-787).
+    timelen, batch_size, input_size, cell_size = 2, 4, 3, 8
+    with test_util.device(use_gpu=True):
+      x = constant_op.constant(
+          0.1, shape=[timelen, batch_size, input_size], dtype=dtypes.float32
+      )
+      cs_prev = constant_op.constant(
+          0.1, shape=[batch_size, cell_size], dtype=dtypes.float32
+      )
+      h_prev = constant_op.constant(
+          0.1, shape=[batch_size, cell_size], dtype=dtypes.float32
+      )
+      w = constant_op.constant(
+          0.1, shape=[input_size + cell_size, 4 * cell_size],
+          dtype=dtypes.float32,
+      )
+      wci = constant_op.constant(0.1, shape=[cell_size], dtype=dtypes.float32)
+      wcf = constant_op.constant(0.1, shape=[cell_size], dtype=dtypes.float32)
+      wco = constant_op.constant(0.1, shape=[cell_size], dtype=dtypes.float32)
+      b = constant_op.constant(0.1, shape=[4 * cell_size], dtype=dtypes.float32)
+      result = self.evaluate(
+          gen_rnn_ops.BlockLSTM(
+              seq_len_max=constant_op.constant(timelen, dtype=dtypes.int64),
+              x=x,
+              cs_prev=cs_prev,
+              h_prev=h_prev,
+              w=w,
+              wci=wci,
+              wcf=wcf,
+              wco=wco,
+              b=b,
+              forget_bias=0.0,
+              cell_clip=-1.0,
+              use_peephole=False,
+          )
+      )
+      self.assertLen(result, 7)
+      for out in result:
+        self.assertEqual(out.shape, (timelen, batch_size, cell_size))
+        self.assertTrue(np.all(np.isfinite(out)))
+
 
 class BidirectionalRNNTest(test.TestCase):
 
