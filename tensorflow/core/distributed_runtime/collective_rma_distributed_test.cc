@@ -15,9 +15,14 @@ limitations under the License.
 
 #include "tensorflow/core/distributed_runtime/collective_rma_distributed.h"
 
+#include <atomic>
 #include <memory>
+#include <string>
+#include <utility>
+#include <vector>
 
 #include "google/protobuf/any.pb.h"
+#include "absl/status/status.h"
 #include "absl/synchronization/notification.h"
 #include "tensorflow/core/common_runtime/device_mgr.h"
 #include "tensorflow/core/common_runtime/dma_helper.h"
@@ -27,6 +32,7 @@ limitations under the License.
 #include "tensorflow/core/framework/allocator.h"
 #include "tensorflow/core/framework/cancellation.h"
 #include "tensorflow/core/framework/device_attributes.pb.h"
+#include "tensorflow/core/framework/device_base.h"
 #include "tensorflow/core/lib/core/notification.h"
 #include "tensorflow/core/lib/core/status_test_util.h"
 #include "tensorflow/core/lib/random/random.h"
@@ -34,7 +40,9 @@ limitations under the License.
 #include "tensorflow/core/platform/errors.h"
 #include "tensorflow/core/platform/logging.h"
 #include "tensorflow/core/platform/mem.h"
+#include "tensorflow/core/platform/mutex.h"
 #include "tensorflow/core/platform/test.h"
+#include "tensorflow/core/platform/thread_annotations.h"
 #include "tensorflow/core/protobuf/transport_options.pb.h"
 #include "tensorflow/core/protobuf/worker.pb.h"
 
@@ -659,6 +667,273 @@ INSTANTIATE_TEST_SUITE_P(
                                          TEST_PARAM_TENSOR_LOC_IN_EXTRA),
                        ::testing::Values(TEST_PARAM_DEVICE_TYPE_CPU,
                                          TEST_PARAM_DEVICE_TYPE_GPU)));
+
+class DeferredRecvWorker : public TestWorkerInterface {
+ public:
+  void RecvBufAsync(CallOptions* opts, const RecvBufRequest* request,
+                    RecvBufResponse* response, StatusCallback done) override {
+    mutex_lock l(mu_);
+    saved_response_ = response;
+    saved_done_ = std::move(done);
+    rpc_started_.Notify();
+  }
+
+  void WaitUntilRpcStarted() { rpc_started_.WaitForNotification(); }
+
+  void Complete(const absl::Status& status,
+                const std::string& extra_payload = "") {
+    RecvBufResponse* resp = nullptr;
+    StatusCallback done;
+    {
+      mutex_lock l(mu_);
+      resp = saved_response_;
+      done = std::move(saved_done_);
+    }
+    if (!extra_payload.empty()) {
+      RecvBufRespExtra extra;
+      extra.add_tensor_content(extra_payload);
+      resp->mutable_transport_options()->PackFrom(extra);
+    }
+    done(status);
+  }
+
+ private:
+  mutex mu_;
+  absl::Notification rpc_started_;
+  RecvBufResponse* saved_response_ TF_GUARDED_BY(mu_) = nullptr;
+  StatusCallback saved_done_ TF_GUARDED_BY(mu_);
+};
+
+class ReleaseTrackingWorkerCache : public TestWorkerCache {
+ public:
+  void ReleaseWorker(const std::string& target,
+                     WorkerInterface* worker) override {
+    release_count_.fetch_add(1, std::memory_order_acq_rel);
+    TestWorkerCache::ReleaseWorker(target, worker);
+  }
+
+  int release_count() const {
+    return release_count_.load(std::memory_order_acquire);
+  }
+
+ private:
+  std::atomic<int> release_count_{0};
+};
+
+class TrackingDeviceContext : public DeviceContext {
+ public:
+  explicit TrackingDeviceContext(bool* destroyed) : destroyed_(destroyed) {}
+  ~TrackingDeviceContext() override { *destroyed_ = true; }
+
+ private:
+  bool* destroyed_;
+};
+
+class DeferredCopyDeviceContext : public TrackingDeviceContext {
+ public:
+  explicit DeferredCopyDeviceContext(bool* destroyed)
+      : TrackingDeviceContext(destroyed) {}
+
+  void CopyCPUTensorToDevice(const Tensor* cpu_tensor, Device* device,
+                             Tensor* device_tensor, StatusCallback done,
+                             bool sync_dst_compute) const override {
+    {
+      mutex_lock l(mu_);
+      saved_done_ = std::move(done);
+    }
+    copy_started_.Notify();
+  }
+
+  StatusCallback WaitAndTakeCopyDone() {
+    copy_started_.WaitForNotification();
+    mutex_lock l(mu_);
+    return std::move(saved_done_);
+  }
+
+ private:
+  mutable mutex mu_;
+  mutable absl::Notification copy_started_;
+  mutable StatusCallback saved_done_ TF_GUARDED_BY(mu_);
+};
+
+struct EdgeTestEnv {
+  static constexpr char kLocalTask[] = "/job:worker/replica:0/task:0";
+  static constexpr char kPeerTask[] = "/job:worker/replica:0/task:1";
+  static constexpr char kPeerDevice[] =
+      "/job:worker/replica:0/task:1/device:CPU:0";
+
+  FakeAllocator allocator;
+  DeviceBase::AcceleratorDeviceInfo accel_info;
+  std::unique_ptr<StaticDeviceMgr> dev_mgr;
+  std::unique_ptr<DeviceResolverDistributed> dev_resolver;
+  DeferredRecvWorker peer_worker;
+  ReleaseTrackingWorkerCache wc;
+  std::shared_ptr<UnboundedWorkQueue> work_queue;
+  std::unique_ptr<CollectiveRemoteAccessDistributed> rma;
+
+  void Init(bool include_cpu, bool include_gpu, int64_t step_id,
+            bool add_peer_worker = true) {
+    std::vector<std::unique_ptr<Device>> devices;
+    if (include_cpu) {
+      devices.push_back(NewDevice(
+          "CPU", absl::StrCat(kLocalTask, "/device:CPU:0"), &allocator));
+    }
+    if (include_gpu) {
+      auto gpu = NewDevice("GPU", absl::StrCat(kLocalTask, "/device:GPU:0"),
+                           &allocator);
+      accel_info.default_context = nullptr;
+      gpu->set_tensorflow_accelerator_device_info(&accel_info);
+      devices.push_back(std::move(gpu));
+    }
+    dev_mgr = std::make_unique<StaticDeviceMgr>(std::move(devices));
+    dev_resolver = std::make_unique<DeviceResolverDistributed>(dev_mgr.get());
+    DeviceAttributes peer_attr;
+    peer_attr.set_name(kPeerDevice);
+    peer_attr.set_device_type("CPU");
+    peer_attr.set_incarnation(12345);
+    TF_CHECK_OK(dev_resolver->UpdateDeviceAttributes({peer_attr}));
+    if (add_peer_worker) {
+      wc.AddWorker(kPeerTask, &peer_worker);
+    }
+    work_queue = std::make_shared<UnboundedWorkQueue>(Env::Default(), "test");
+    rma = std::make_unique<CollectiveRemoteAccessDistributed>(
+        dev_mgr.get(), dev_resolver.get(), work_queue, &wc, step_id,
+        kLocalTask);
+  }
+
+  Device* Lookup(const std::string& suffix) const {
+    Device* dev = nullptr;
+    TF_CHECK_OK(dev_mgr->LookupDevice(absl::StrCat(kLocalTask, suffix), &dev));
+    return dev;
+  }
+
+  void StartRecv(Device* to_dev, DeviceContext* to_ctx, Tensor* to_tensor,
+                 StatusCallback done) {
+    rma->RecvFromPeer(kPeerDevice, kPeerTask, /*peer_is_local=*/false, "key",
+                      to_dev, to_ctx, AllocatorAttributes(), to_tensor,
+                      DeviceLocality(), /*dev_to_dev_stream_index=*/0,
+                      /*cancellation_manager=*/nullptr, std::move(done));
+  }
+};
+
+TEST(CollectiveRMADistributedEdgeTest,
+     RecvFromPeerLateOkAfterAbortSkipsCallerBuffers) {
+  for (bool accelerator : {false, true}) {
+    EdgeTestEnv env;
+    env.Init(/*include_cpu=*/true, /*include_gpu=*/true, /*step_id=*/77);
+    Device* to_dev =
+        env.Lookup(accelerator ? "/device:GPU:0" : "/device:CPU:0");
+    auto to_tensor =
+        std::make_unique<Tensor>(&env.allocator, DT_FLOAT, TensorShape({4}));
+    bool ctx_destroyed = false;
+    auto* dev_ctx = new TrackingDeviceContext(&ctx_destroyed);
+
+    absl::Notification done;
+    absl::Status status;
+    env.StartRecv(to_dev, dev_ctx, to_tensor.get(),
+                  [&done, &status](const absl::Status& s) {
+                    status = s;
+                    done.Notify();
+                  });
+    env.peer_worker.WaitUntilRpcStarted();
+
+    // Abort and destroy RMA, caller-owned tensor, and caller's DeviceContext
+    // reference before the peer RPC finishes with a late OkStatus + payload.
+    env.rma->StartAbort(absl::DeadlineExceededError("timed out"));
+    env.rma.reset();
+    to_tensor.reset();
+    dev_ctx->Unref();
+    EXPECT_FALSE(ctx_destroyed);
+
+    env.peer_worker.Complete(absl::OkStatus(), std::string(16, '\x01'));
+    done.WaitForNotification();
+    EXPECT_TRUE(absl::IsCancelled(status)) << status;
+    EXPECT_TRUE(ctx_destroyed);
+    EXPECT_EQ(env.wc.release_count(), 1);
+  }
+}
+
+TEST(CollectiveRMADistributedEdgeTest,
+     RecvFromPeerMissingCpuDevicePropagatesError) {
+  EdgeTestEnv env;
+  env.Init(/*include_cpu=*/false, /*include_gpu=*/true, /*step_id=*/79,
+           /*add_peer_worker=*/false);
+  Tensor to_tensor(&env.allocator, DT_FLOAT, TensorShape({4}));
+  bool ctx_destroyed = false;
+  auto* dev_ctx = new TrackingDeviceContext(&ctx_destroyed);
+  absl::Notification done;
+  absl::Status status;
+  env.StartRecv(env.Lookup("/device:GPU:0"), dev_ctx, &to_tensor,
+                [&done, &status](const absl::Status& s) {
+                  status = s;
+                  done.Notify();
+                });
+  done.WaitForNotification();
+  dev_ctx->Unref();
+  EXPECT_TRUE(absl::IsInvalidArgument(status)) << status;
+  EXPECT_TRUE(ctx_destroyed);
+}
+
+TEST(CollectiveRMADistributedEdgeTest,
+     RecvFromPeerUnpackErrorDeletesStateBeforeDone) {
+  EdgeTestEnv env;
+  env.Init(/*include_cpu=*/true, /*include_gpu=*/false, /*step_id=*/78);
+  Tensor to_tensor(&env.allocator, DT_FLOAT, TensorShape({4}));
+  int release_count_at_done = -1;
+  absl::Notification done;
+  absl::Status status;
+  env.StartRecv(
+      env.Lookup("/device:CPU:0"), /*to_ctx=*/nullptr, &to_tensor,
+      [&done, &status, &env, &release_count_at_done](const absl::Status& s) {
+        release_count_at_done = env.wc.release_count();
+        status = s;
+        done.Notify();
+      });
+  env.peer_worker.WaitUntilRpcStarted();
+  // Return mismatched byte count (4 bytes instead of 16) to trigger unpack
+  // error path.
+  env.peer_worker.Complete(absl::OkStatus(), std::string(4, '\x01'));
+  done.WaitForNotification();
+  EXPECT_TRUE(absl::IsInternal(status)) << status;
+  EXPECT_EQ(release_count_at_done, 1);
+}
+
+TEST(CollectiveRMADistributedEdgeTest,
+     RecvFromPeerViaDmaDoesNotPinWorkQueueAndCompletesAfterTeardown) {
+  EdgeTestEnv env;
+  env.Init(/*include_cpu=*/true, /*include_gpu=*/true, /*step_id=*/80);
+  std::weak_ptr<UnboundedWorkQueue> weak_work_queue = env.work_queue;
+  Tensor to_tensor(&env.allocator, DT_FLOAT, TensorShape({4}));
+  bool ctx_destroyed = false;
+  auto* dev_ctx = new DeferredCopyDeviceContext(&ctx_destroyed);
+
+  absl::Notification done;
+  absl::Status status;
+  env.StartRecv(env.Lookup("/device:GPU:0"), dev_ctx, &to_tensor,
+                [&done, &status](const absl::Status& s) {
+                  status = s;
+                  done.Notify();
+                });
+  env.peer_worker.WaitUntilRpcStarted();
+  env.peer_worker.Complete(absl::OkStatus(), std::string(16, '\x01'));
+  StatusCallback copy_done = dev_ctx->WaitAndTakeCopyDone();
+
+  // Drop RMA, the work queue, and the caller's DeviceContext ref while the
+  // async DMA callback is still pending. The DMA callback must not keep
+  // `work_queue` alive, while `State` must keep `dev_ctx` alive until DMA
+  // finishes.
+  env.rma.reset();
+  env.work_queue.reset();
+  dev_ctx->Unref();
+  EXPECT_TRUE(weak_work_queue.expired());
+  EXPECT_FALSE(ctx_destroyed);
+
+  copy_done(absl::OkStatus());
+  done.WaitForNotification();
+  TF_EXPECT_OK(status);
+  EXPECT_TRUE(ctx_destroyed);
+  EXPECT_EQ(env.wc.release_count(), 1);
+}
 
 }  // namespace
 }  // namespace tensorflow

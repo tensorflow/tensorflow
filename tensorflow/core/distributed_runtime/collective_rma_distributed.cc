@@ -14,9 +14,14 @@ limitations under the License.
 ==============================================================================*/
 #include "tensorflow/core/distributed_runtime/collective_rma_distributed.h"
 
+#include <functional>
 #include <memory>
+#include <string>
+#include <utility>
 
+#include "absl/base/thread_annotations.h"
 #include "absl/status/status.h"
+#include "absl/synchronization/mutex.h"
 #include "tensorflow/core/common_runtime/base_collective_executor.h"
 #include "tensorflow/core/common_runtime/copy_tensor.h"
 #include "tensorflow/core/common_runtime/device_mgr.h"
@@ -27,8 +32,10 @@ limitations under the License.
 #include "tensorflow/core/distributed_runtime/request_id.h"
 #include "tensorflow/core/distributed_runtime/worker_cache.h"
 #include "tensorflow/core/framework/cancellation.h"
+#include "tensorflow/core/framework/device_base.h"
 #include "tensorflow/core/framework/tensor.h"
 #include "tensorflow/core/platform/protobuf_internal.h"
+#include "tensorflow/core/platform/refcount.h"
 #include "tensorflow/core/profiler/lib/scoped_memory_debug_annotation.h"
 #include "tensorflow/core/protobuf/transport_options.pb.h"
 #include "tensorflow/core/protobuf/worker.pb.h"
@@ -109,6 +116,47 @@ absl::Status PopulateTensorFromResponse(const RecvBufResponse& response,
 
 }  // namespace
 
+class CollectiveRemoteAccessDistributed::WorkQueueHandle {
+ public:
+  explicit WorkQueueHandle(UnboundedWorkQueue* queue) : queue_(queue) {}
+
+  void ScheduleOrFallback(std::function<void()> fn) {
+    {
+      absl::MutexLock l(mu_);
+      if (queue_ != nullptr) {
+        queue_->Schedule(std::move(fn));
+        return;
+      }
+    }
+    SchedClosure(std::move(fn));
+  }
+
+  void Clear() {
+    absl::MutexLock l(mu_);
+    queue_ = nullptr;
+  }
+
+ private:
+  absl::Mutex mu_;
+  UnboundedWorkQueue* queue_ ABSL_GUARDED_BY(mu_);
+};
+
+CollectiveRemoteAccessDistributed::CollectiveRemoteAccessDistributed(
+    const DeviceMgr* dev_mgr, DeviceResolverInterface* dev_resolver,
+    std::shared_ptr<UnboundedWorkQueue> work_queue,
+    WorkerCacheInterface* worker_cache, int64_t step_id, std::string task_name)
+    : CollectiveRemoteAccessLocal(dev_mgr, dev_resolver, step_id),
+      worker_cache_(worker_cache),
+      work_queue_(std::move(work_queue)),
+      task_name_(std::move(task_name)),
+      work_queue_handle_(std::make_shared<WorkQueueHandle>(work_queue_.get())) {
+}
+
+CollectiveRemoteAccessDistributed::~CollectiveRemoteAccessDistributed() {
+  abortion_cancel_mgr_->StartCancel();
+  work_queue_handle_->Clear();
+}
+
 void CollectiveRemoteAccessDistributed::RecvFromPeer(
     const std::string& peer_device, const std::string& peer_task,
     bool peer_is_local, const std::string& key, Device* to_device,
@@ -130,8 +178,10 @@ void CollectiveRemoteAccessDistributed::RecvFromPeer(
     DeviceAttributes server_attributes;
     std::unique_ptr<RecvBufCall> call;
     std::unique_ptr<Tensor> cpu_tensor;
+    core::RefCountPtr<DeviceContext> to_device_ctx;
   };
   State* state = new State;
+  state->to_device_ctx = tsl::core::GetNewRef(to_device_ctx);
 
   absl::Status s = dev_resolver_->GetDeviceAttributes(
       peer_device, &state->server_attributes);
@@ -151,7 +201,7 @@ void CollectiveRemoteAccessDistributed::RecvFromPeer(
     absl::Status status = dev_mgr_->LookupDevice("CPU:0", &cpu_dev);
     if (!status.ok()) {
       delete state;
-      done(s);
+      done(status);
       return;
     }
     AllocatorAttributes cpu_attr;
@@ -170,69 +220,67 @@ void CollectiveRemoteAccessDistributed::RecvFromPeer(
     dst_tensor = to_tensor;
   }
 
-  // Logic to be executed on the RecvBufAsync callback.
-  auto recv_buf_callback =
-      [this, state, to_device, to_alloc_attr, to_device_ctx, to_tensor, cpu_dev,
-       dev_to_dev_stream_index, dst_tensor, done](const absl::Status& s) {
-        if (s.ok()) {
-          // In this generic implementation the bytes come back in one of 2
-          // ways:
-          // 1. In the response protobuf transport_options field (OR)
-          // 2. It has already been copied over into RecvBufCall::req_.buf_ptr()
-          // provided in request. buf_ptr is set to dst_tensor and points to
-          // either the temporary cpu_tensor in case to_device is a GPU device
-          // OR directly to to_tensor if to_device is not a GPU device.
-          //
-          // PopulateTensorFromResponse handles both cases.
-          // (NOP in 2nd case) In case the final to_tensor is on GPU, buf_ptr
-          // points to a tmp CPU buffer and needs to be copied over to
-          // to_tensor.
-          absl::Status status =
-              PopulateTensorFromResponse(state->call->resp_, dst_tensor);
-          if (!status.ok()) {
-            done(status);
-            delete state;
-            return;
-          }
-
-          if (to_device->tensorflow_accelerator_device_info()) {
-            AllocatorAttributes cpu_attr;
-            cpu_attr.set_gpu_compatible(true);
-            CopyTensor::ViaDMA("",  // edge name (non-existent)
-                               nullptr /*send_dev_ctx*/, to_device_ctx, cpu_dev,
-                               to_device, cpu_attr, to_alloc_attr, dst_tensor,
-                               to_tensor, dev_to_dev_stream_index,
-                               [this, state, done](const absl::Status& s) {
-                                 delete state;
-                                 // This callback must not block, so execute
-                                 // done in another thread.
-                                 work_queue_->Schedule([s, done] { done(s); });
-                               });
-            return;
-          }
-        }
-        delete state;
-        done(s);
-      };
-
   state->call = std::make_unique<RecvBufCall>(
       step_id_, peer_device, peer_task, key, to_device, to_device_ctx,
       to_alloc_attr, dst_tensor, client_locality, state->server_attributes,
       cancellation_manager, worker_cache_);
   CancellationToken abortion_token =
-      abortion_cancel_mgr_.get_cancellation_token();
-  bool already_aborted = !abortion_cancel_mgr_.RegisterCallback(
+      abortion_cancel_mgr_->get_cancellation_token();
+  bool already_aborted = !abortion_cancel_mgr_->RegisterCallback(
       abortion_token, [state] { state->call->Cancel(); });
   if (already_aborted) {
-    recv_buf_callback(absl::CancelledError("collective ops already aborted"));
-  } else {
-    state->call->Start(
-        [this, abortion_token,
-         done = std::move(recv_buf_callback)](const absl::Status& s) {
-          abortion_cancel_mgr_.DeregisterCallback(abortion_token);
-          done(s);
-        });
+    delete state;
+    done(absl::CancelledError("collective ops already aborted"));
+    return;
   }
+
+  state->call->Start([abortion_cancel_mgr = abortion_cancel_mgr_,
+                      abortion_token, work_queue_handle = work_queue_handle_,
+                      state, to_device, to_alloc_attr, to_tensor, cpu_dev,
+                      dev_to_dev_stream_index, dst_tensor,
+                      done](const absl::Status& s) {
+    absl::Status status = s;
+    if (!abortion_cancel_mgr->DeregisterCallback(abortion_token) &&
+        status.ok()) {
+      // If StartAbort() already ran while the RPC was in flight, the caller
+      // may have timed out and destroyed `to_tensor` or torn down device
+      // state. Do not unpack into caller buffers or start DMA.
+      status = absl::CancelledError("collective ops already aborted");
+    }
+    if (status.ok()) {
+      // In this generic implementation the bytes come back in one of 2
+      // ways:
+      // 1. In the response protobuf transport_options field (OR)
+      // 2. It has already been copied over into RecvBufCall::req_.buf_ptr()
+      // provided in request. buf_ptr is set to dst_tensor and points to
+      // either the temporary cpu_tensor in case to_device is a GPU device
+      // OR directly to to_tensor if to_device is not a GPU device.
+      //
+      // PopulateTensorFromResponse handles both cases.
+      // (NOP in 2nd case) In case the final to_tensor is on GPU, buf_ptr
+      // points to a tmp CPU buffer and needs to be copied over to
+      // to_tensor.
+      status = PopulateTensorFromResponse(state->call->resp_, dst_tensor);
+    }
+    if (status.ok() && state->cpu_tensor != nullptr) {
+      AllocatorAttributes cpu_attr;
+      cpu_attr.set_gpu_compatible(true);
+      CopyTensor::ViaDMA(
+          "",  // edge name (non-existent)
+          nullptr /*send_dev_ctx*/, state->to_device_ctx.get(), cpu_dev,
+          to_device, cpu_attr, to_alloc_attr, dst_tensor, to_tensor,
+          dev_to_dev_stream_index,
+          [work_queue_handle, state, done](const absl::Status& s) {
+            delete state;
+            // This callback must not block, so execute done in another
+            // thread without retaining `work_queue_` on `EventMgr`.
+            work_queue_handle->ScheduleOrFallback([s, done] { done(s); });
+          });
+      return;
+    }
+    delete state;
+    done(status);
+  });
 }
 
 void CollectiveRemoteAccessDistributed::CheckPeerHealth(
@@ -299,7 +347,7 @@ void CollectiveRemoteAccessDistributed::CheckPeerHealth(
 
 void CollectiveRemoteAccessDistributed::StartAbort(const absl::Status& s) {
   CollectiveRemoteAccessLocal::StartAbort(s);
-  abortion_cancel_mgr_.StartCancel();
+  abortion_cancel_mgr_->StartCancel();
 }
 
 }  // namespace tensorflow
