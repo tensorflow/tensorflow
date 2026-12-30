@@ -519,7 +519,7 @@ def GatherOp : XTile_Op<"gather"> {
 
     **Masking:** `batch_shape` may be padded (for example, to a power of two);
     `batch_bounds[k]` gives the logical extent along batch axis `k`. Unlike
-    `xtile.extract` (where out-of-bounds values are unspecified), lanes with
+    `xtile.extract` (where out-of-bounds values are unspecified), elements with
     `b[k] >= batch_bounds[k]` or with any `source` coordinate outside
     `[0, source_shape[d])` do not read memory and return zero.
 
@@ -572,7 +572,7 @@ def GatherOp : XTile_Op<"gather"> {
     Variadic<AnyTypeOf<[Index, AnyRankedTensor]>>:$offsets,
     // Intra-tile stride along each dimension of `source`.
     DenseI64ArrayAttr:$strides,
-    // Logical (unpadded) extent along each batch axis; lanes with
+    // Logical (unpadded) extent along each batch axis; batch elements with
     // `b[k] >= batch_bounds[k]` are masked to zero.
     DenseI64ArrayAttr:$batch_bounds,
     // Flattened list of batch axes in `[0, rank(batch_shape))` indexed by
@@ -724,7 +724,7 @@ def ScatterOp : XTile_Op<"scatter", [AttrSizedOperandSegments]> {
     // One offset per dimension of the destinations: either a scalar `index` or
     // a 1D signless integer tensor of shape `[B]`.
     Variadic<AnyTypeOf<[Index, AnyRankedTensor]>>:$offsets,
-    // Optional 1D `i1` mask of shape `[B]`; false lanes are skipped.
+    // Optional 1D `i1` mask of shape `[B]`; false batch elements are skipped.
     Optional<AnyRankedTensor>:$mask,
     // True if all written destination coordinates are guaranteed distinct
     // across batch positions and programs (allows non-atomic updates).
@@ -809,20 +809,20 @@ def YieldOp : XTile_Op<"yield", [Pure, ReturnLike, Terminator,
 }
 
 def BatchOp : XTile_Op<"batch", [RecursiveMemoryEffects, SingleBlock]> {
-  let summary = "Execute a tiled region across a multi-dimensional batch of lanes.";
+  let summary = "Execute a tiled region across a multi-dimensional batch.";
   let description = [{
     Evaluates `body` independently for each multi-index
     `k = (k0, ..., kN)` with `0 <= ki < sizes[i]` (`R = len(sizes) >= 1`,
     `N = R - 1`) and stacks the yielded values along `R` new leading dimensions
-    of static padded extents `[B0, ..., BN]` where `Bi >= sizes[i]`. Lanes with
-    `ki` in `[sizes[i], Bi)` are padding lanes.
+    of static padded extents `[B0, ..., BN]` where `Bi >= sizes[i]`. Batch
+    elements with `ki` in `[sizes[i], Bi)` are padding.
 
     Each tensor in `inputs` must have static leading dimensions `[B0, ..., BN]`.
     The entry block of `body` takes `R + len(inputs)` arguments: `R` `index`
-    induction variables `k0, ..., kN` followed by slice `k` of each input along
-    its leading `R` dimensions (the element scalar when the input has rank `R`,
-    or a tensor with rank reduced by `R` otherwise). Values captured from
-    enclosing scopes are shared across all lanes.
+    batch induction variables `k0, ..., kN` followed by slice `k` of each input
+    along its leading `R` dimensions (the element scalar when the input has rank
+    `R`, or a tensor with rank reduced by `R` otherwise). Values captured from
+    enclosing scopes are shared across all batch elements.
 
     The region must end with `xtile.yield` returning one value per result; each
     result has leading dimensions `[B0, ..., BN]` followed by the corresponding
@@ -874,9 +874,10 @@ def ConcatenateOp : XTile_Op<"concatenate", [RecursiveMemoryEffects]> {
     `tile_size * stride`), only the single branch containing `offset` is
     evaluated (selecting the first branch when `offset < 0`, returning zero
     when `offset >= sum(operand_sizes)`, and leaving partially out-of-range
-    lanes to the branch or consumer). Otherwise, each branch whose operand range
-    overlaps the tile is evaluated, its in-range lanes are selected into the
-    result, and lanes outside `[0, sum(operand_sizes))` evaluate to zero.
+    elements to the branch or consumer). Otherwise, each branch whose operand
+    range overlaps the tile is evaluated, its in-range elements are selected
+    into the result, and elements outside `[0, sum(operand_sizes))` evaluate to
+    zero.
 
     Each branch must take no block arguments and end with `xtile.yield`
     returning a single value of the result type.
