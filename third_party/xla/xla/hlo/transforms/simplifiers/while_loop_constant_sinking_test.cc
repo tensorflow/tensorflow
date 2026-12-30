@@ -16,11 +16,19 @@ limitations under the License.
 #include "xla/hlo/transforms/simplifiers/while_loop_constant_sinking.h"
 
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 #include <gmock/gmock.h>
+#include "absl/status/status_macros.h"
+#include "absl/status/statusor.h"
 #include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
+#include "xla/hlo/pass/hlo_pass_context.h"
+#include "xla/hlo/pass/hlo_pass_interface.h"
+#include "xla/hlo/pass/hlo_pass_options.h"
+#include "xla/hlo/pass/hlo_pass_registry.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/hlo/testlib/test.h"
 #include "xla/hlo/utils/hlo_matchers.h"
@@ -969,6 +977,64 @@ ENTRY entry {
                             WhileLoopConstantSinking(
                                 /*sink_broadcast_of_constants=*/false,
                                 /*sink_only_scalar_constants=*/false));
+}
+
+TEST_F(WhileLoopConstantSinkingTest, FactoryRespectsOptionsAndShouldSinkHook) {
+  auto run_factory = [&](const HloPassOptions& options,
+                         const HloPassContext& context)
+      -> absl::StatusOr<std::unique_ptr<HloModule>> {
+    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloModule> module,
+                     ParseAndReturnVerifiedModule(kShouldSinkHlo));
+    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloPassInterface> pass,
+                     HloPassRegistry::Global().Create(
+                         WhileLoopConstantSinking::kName, context, options));
+    ABSL_ASSIGN_OR_RETURN(bool changed, pass->Run(module.get()));
+    EXPECT_TRUE(changed);
+    return module;
+  };
+
+  // Default options sink only the scalar constant in condition.
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> def_mod,
+                       run_factory(HloPassOptions(), HloPassContext()));
+  EXPECT_EQ(
+      def_mod->entry_computation()->root_instruction()->while_body()->name(),
+      "body");
+
+  // sink_broadcast_of_constants=true sinks the broadcast into body.
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> bcast_mod,
+      run_factory(HloPassOptions({{"sink_broadcast_of_constants", true}}),
+                  HloPassContext()));
+  EXPECT_THAT(
+      bcast_mod->GetComputationWithName("body.sunk")->root_instruction(),
+      op::Tuple(op::Add(_, op::Broadcast(op::Constant())), _, _));
+
+  // sink_only_scalar_constants=true keeps non-scalar broadcasts carried.
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> scalar_mod,
+      run_factory(HloPassOptions({{"sink_broadcast_of_constants", true},
+                                  {"sink_only_scalar_constants", true}}),
+                  HloPassContext()));
+  EXPECT_EQ(
+      scalar_mod->entry_computation()->root_instruction()->while_body()->name(),
+      "body");
+
+  // Hooks in HloPassContext filter broadcasts.
+  const WhileLoopConstantSinking::Hooks hooks{
+      /*should_sink=*/[](const HloInstruction& init_value,
+                         const HloInstruction&) {
+        return init_value.opcode() != HloOpcode::kBroadcast;
+      },
+  };
+  HloPassContext context;
+  ASSERT_OK(context.Set(hooks));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<HloModule> hook_mod,
+      run_factory(HloPassOptions({{"sink_broadcast_of_constants", true}}),
+                  context));
+  EXPECT_EQ(
+      hook_mod->entry_computation()->root_instruction()->while_body()->name(),
+      "body");
 }
 
 }  // namespace

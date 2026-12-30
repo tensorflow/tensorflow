@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <cstdint>
 #include <iterator>
+#include <memory>
 #include <stack>
 #include <vector>
 
@@ -32,6 +33,9 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "xla/hlo/ir/hlo_clone_context.h"
 #include "xla/hlo/ir/hlo_opcode.h"
+#include "xla/hlo/pass/hlo_pass_context.h"
+#include "xla/hlo/pass/hlo_pass_interface.h"
+#include "xla/hlo/pass/hlo_pass_options.h"
 #include "xla/hlo/pass/hlo_pass_registry.h"
 #include "xla/service/while_util.h"
 #include "xla/shape_util.h"
@@ -81,9 +85,29 @@ HloInstruction* CloneHelper(const HloInstruction* instruction,
   LOG(FATAL) << "Unexpected instruction.";
 }
 
+class WhileLoopConstantSinkingFactory : public HloPassFactory {
+ public:
+  absl::string_view name() const override {
+    return WhileLoopConstantSinking::kName;
+  }
+
+  absl::StatusOr<std::unique_ptr<HloPassInterface>> Create(
+      const HloPassContext& context,
+      const HloPassOptions& options) const override {
+    const bool sink_broadcast_of_constants =
+        options.Get<bool>("sink_broadcast_of_constants").value_or(false);
+    const bool sink_only_scalar_constants =
+        options.Get<bool>("sink_only_scalar_constants").value_or(false);
+    const WhileLoopConstantSinking::Hooks* hooks =
+        context.GetOrNull<const WhileLoopConstantSinking::Hooks>();
+    return std::make_unique<WhileLoopConstantSinking>(
+        sink_broadcast_of_constants, sink_only_scalar_constants,
+        hooks != nullptr ? hooks->should_sink : nullptr);
+  }
+};
+
 const HloPassFactory* const kWhileLoopConstantSinkingRegistration =
-    RegisterHloPassFactory<DefaultHloPassFactory<WhileLoopConstantSinking>>(
-        "while-loop-constant-sinking");
+    RegisterHloPassFactory<WhileLoopConstantSinkingFactory>();
 
 }  // namespace
 

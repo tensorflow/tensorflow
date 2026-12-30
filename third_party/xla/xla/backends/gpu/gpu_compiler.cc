@@ -201,7 +201,6 @@ limitations under the License.
 #include "xla/ffi/ffi_registry.h"
 #include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/analysis/hlo_alias_analysis.h"
-#include "xla/hlo/analysis/hlo_dataflow_analysis.h"
 #include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/builder/xla_computation.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
@@ -819,72 +818,6 @@ Decision IsScaledDotSupportedByBackend(const HloInstruction* instr,
       absl::StrCat("Triton: ", triton.Explain(), "; cuDNN: ", cudnn.Explain()));
 }
 
-// Whether no use of `instr`, other than operand `skip_index` of `skip_user`,
-// could fuse a broadcast in its place: every use is an operand that its user
-// updates in place (e.g. operand 0 of a dynamic-update-slice or a scatter), an
-// operand of a custom call, or an operand of a dot or convolution. Whether a
-// dot becomes a library call (cuBLAS/hipBLASLt), which reads a materialized
-// buffer, or a GEMM fusion is only decided later, so a dot operand does not
-// count as a fusing use. Bitcasts, reshapes, transposes, copies and converts
-// are looked through, since the simplifier folds them into a sunk broadcast.
-bool NoUseCanFuseBroadcast(const HloInstruction* instr,
-                           const HloInstruction* skip_user,
-                           int64_t skip_index) {
-  for (const HloInstruction* user : instr->users()) {
-    switch (user->opcode()) {
-      case HloOpcode::kBitcast:
-      case HloOpcode::kReshape:
-      case HloOpcode::kTranspose:
-      case HloOpcode::kCopy:
-      case HloOpcode::kConvert:
-        if (!NoUseCanFuseBroadcast(user, /*skip_user=*/nullptr,
-                                   /*skip_index=*/-1)) {
-          return false;
-        }
-        continue;
-      case HloOpcode::kCustomCall:
-      case HloOpcode::kDot:
-      case HloOpcode::kScaledDot:
-      case HloOpcode::kRaggedDot:
-      case HloOpcode::kConvolution:
-        continue;
-      default:
-        break;
-    }
-    const auto in_place_pairs =
-        HloDataflowAnalysis::GetInPlaceInputOutputPairs(user);
-    for (int64_t i = 0, e = user->operand_count(); i < e; ++i) {
-      if (user->operand(i) != instr || (user == skip_user && i == skip_index)) {
-        continue;
-      }
-      const bool in_place =
-          absl::c_any_of(in_place_pairs, [&](const auto& pair) {
-            return pair.first.operand_number == i &&
-                   pair.first.operand_index.empty();
-          });
-      if (!in_place) {
-        return false;
-      }
-    }
-  }
-  return true;
-}
-
-// WhileLoopConstantSinking hook: keeps a broadcast of a constant in the loop
-// state when no use of it in the body can fuse it. Sinking it would only add a
-// broadcast kernel to every iteration, where a custom call or a GEMM library
-// call reads the carried buffer as is and copy insertion gives an in-place
-// user a copy of the same size.
-bool ShouldSinkIntoWhileLoop(const HloInstruction& init_value,
-                             const HloInstruction& body_gte) {
-  if (init_value.opcode() != HloOpcode::kBroadcast ||
-      body_gte.user_count() <= 1) {
-    return true;
-  }
-  return !NoUseCanFuseBroadcast(
-      &body_gte, body_gte.parent()->root_instruction(), body_gte.tuple_index());
-}
-
 absl::Status RunOptimizationPasses(
     const GpuCompiler& compiler, HloModule* hlo_module,
     const GpuTargetConfig& gpu_target_config,
@@ -1109,7 +1042,8 @@ absl::Status RunOptimizationPasses(
     pipeline.AddPass<SortSimplifier>();
     pipeline.AddPass<TupleSimplifier>();
     if (debug_options
-            .xla_gpu_experimental_while_loop_sink_broadcast_constants()) {
+            .xla_gpu_experimental_while_loop_sink_broadcast_constants() ||
+        debug_options.xla_enable_enzyme_comms_opt()) {
       pipeline.AddPass<WhileLoopConstantSinking>(
           /*sink_broadcast_of_constants=*/true,
           /*sink_only_scalar_constants=*/false, ShouldSinkIntoWhileLoop);
@@ -1934,10 +1868,14 @@ absl::Status GpuCompiler::OptimizeHloModule(
       /*set_backend_config_fn=*/SetHostDeviceType,
       /*clear_backend_config_device_type=*/ClearBackendConfigDeviceType,
   };
+  const WhileLoopConstantSinking::Hooks while_loop_sinking_hooks{
+      /*should_sink=*/ShouldSinkIntoWhileLoop,
+  };
   HloPassContext pass_context;
   ABSL_RETURN_IF_ERROR(pass_context.Set(device_description));
   ABSL_RETURN_IF_ERROR(pass_context.Set(gpu_topology));
   ABSL_RETURN_IF_ERROR(pass_context.Set(host_device_type_options));
+  ABSL_RETURN_IF_ERROR(pass_context.Set(while_loop_sinking_hooks));
   ABSL_ASSIGN_OR_RETURN(
       HloPipelineProto pipeline_proto,
       GetDefaultCompilationPipeline(hlo_module->config(), pass_context));

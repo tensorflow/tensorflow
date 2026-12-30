@@ -231,7 +231,6 @@ cc_library(
         "//xla/ffi:ffi_registry",
         "//xla/hlo/analysis:alias_info",
         "//xla/hlo/analysis:hlo_alias_analysis",
-        "//xla/hlo/analysis:hlo_dataflow_analysis",
         "//xla/hlo/analysis/indexing:symbolic_map",
         "//xla/hlo/builder:xla_computation",
         "//xla/hlo/ir:hlo",

@@ -1060,12 +1060,15 @@ class GpuCompilerWhileLoopSinkingTest : public GpuCompilerTest {
  protected:
   // Compiles the template with `zeros_use` and returns how many f32[128,128]
   // buffers the while loop carries in its state.
-  absl::StatusOr<int64_t> CountCarriedBuffers(absl::string_view zeros_use,
-                                              bool sink_broadcasts) {
+  absl::StatusOr<int64_t> CountCarriedBuffers(
+      absl::string_view zeros_use, bool sink_broadcasts,
+      bool enable_enzyme_comms_opt = false) {
     HloModuleConfig config = GetModuleConfigForTest();
     config.mutable_debug_options()
         .set_xla_gpu_experimental_while_loop_sink_broadcast_constants(
             sink_broadcasts);
+    config.mutable_debug_options().set_xla_enable_enzyme_comms_opt(
+        enable_enzyme_comms_opt);
     ABSL_ASSIGN_OR_RETURN(
         std::unique_ptr<HloModule> module,
         GetOptimizedModule(absl::StrReplaceAll(kSinkBroadcastTemplate,
@@ -1152,6 +1155,16 @@ TEST_F(GpuCompilerWhileLoopSinkingTest, KeepsBroadcastNoUseCanFuse) {
 TEST_F(GpuCompilerWhileLoopSinkingTest, SinksBroadcastWithOneFusibleUse) {
   EXPECT_THAT(CountCarriedBuffers(kInPlaceAndFusibleUse, true),
               absl_testing::IsOkAndHolds(1));
+}
+
+TEST_F(GpuCompilerWhileLoopSinkingTest,
+       SinksFusibleAndKeepsNonFusibleWithEnzymeCommsOpt) {
+  EXPECT_THAT(CountCarriedBuffers(kFusibleUse, /*sink_broadcasts=*/false,
+                                  /*enable_enzyme_comms_opt=*/true),
+              absl_testing::IsOkAndHolds(1));
+  EXPECT_THAT(CountCarriedBuffers(kDotUse, /*sink_broadcasts=*/false,
+                                  /*enable_enzyme_comms_opt=*/true),
+              absl_testing::IsOkAndHolds(2));
 }
 
 TEST_F(GpuCompilerWhileLoopSinkingTest, MatchesReferenceWithFlag) {

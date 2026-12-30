@@ -17,6 +17,7 @@ limitations under the License.
 #define XLA_BACKENDS_GPU_HLO_GPU_PIPELINE_H_
 
 #include "absl/status/statusor.h"
+#include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/pass/hlo_pass_context.h"
 #include "xla/hlo/pass/hlo_pipeline.pb.h"
 #include "xla/hlo/transforms/simplifiers/algebraic_simplifier.h"
@@ -40,6 +41,11 @@ enum class AlgebraicSimplifierMode {
 AlgebraicSimplifierOptions GetAlgebraicSimplifierOptions(
     AlgebraicSimplifierMode mode, const DebugOptions& debug_options,
     bool is_cuda_platform);
+
+// WhileLoopConstantSinking hook for GPU: keeps a broadcast of a constant in the
+// loop state when no use of it in the body can fuse it.
+bool ShouldSinkIntoWhileLoop(const HloInstruction& init_value,
+                             const HloInstruction& body_gte);
 
 // Returns the default HLO pass pipeline of the GPU compiler.
 absl::StatusOr<HloPipelineProto> GetDefaultCompilationPipeline(

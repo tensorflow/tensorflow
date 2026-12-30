@@ -62,6 +62,12 @@ class WhileLoopConstantSinking : public HloModulePass {
   using ShouldSinkFn = std::function<bool(const HloInstruction& init_value,
                                           const HloInstruction& body_gte)>;
 
+  // Optional HloPassContext entry carrying backend callbacks for the
+  // "while-loop-constant-sinking" pass factory.
+  struct Hooks {
+    ShouldSinkFn should_sink;
+  };
+
   // If `should_sink` is null, every candidate is sunk.
   explicit WhileLoopConstantSinking(bool sink_broadcast_of_constants = false,
                                     bool sink_only_scalar_constants = false,

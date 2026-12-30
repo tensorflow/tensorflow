@@ -16,14 +16,21 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/gpu_pipeline.h"
 
 #include <cstdint>
+#include <vector>
 
+#include "absl/container/flat_hash_set.h"
+#include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
+#include "xla/hlo/analysis/hlo_dataflow_analysis.h"
+#include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/pass/hlo_pass_context.h"
 #include "xla/hlo/pass/hlo_pass_options.h"
 #include "xla/hlo/pass/hlo_pipeline.pb.h"
 #include "xla/hlo/pass/hlo_pipeline_editor.h"
 #include "xla/hlo/transforms/simplifiers/algebraic_simplifier.h"
+#include "xla/hlo/transforms/simplifiers/while_loop_constant_sinking.h"
 #include "xla/service/gpu_topology.h"
 #include "xla/service/hlo_module_config.h"
 #include "xla/stream_executor/device_description.h"
@@ -33,6 +40,83 @@ namespace xla::gpu {
 namespace {
 
 constexpr int32_t kDefaultMaxFixedPointIterations = 25;
+
+bool ShouldSinkBroadcastConstants(const DebugOptions& debug_options) {
+  return debug_options
+             .xla_gpu_experimental_while_loop_sink_broadcast_constants() ||
+         debug_options.xla_enable_enzyme_comms_opt();
+}
+
+// Whether no use of `instr`, other than operand `skip_index` of `skip_user`,
+// could fuse a broadcast in its place: every use is an operand that its user
+// updates in place (e.g. operand 0 of a dynamic-update-slice or a scatter), an
+// operand of a custom call or un-inlined call, or an operand of a dot or
+// convolution. Whether a dot becomes a library call (cuBLAS/hipBLASLt), which
+// reads a materialized buffer, or a GEMM fusion is only decided later, so a dot
+// operand does not count as a fusing use. Bitcasts, reshapes, transposes,
+// copies, converts, and transparent sharding annotations are looked through,
+// since later passes fold or strip them around a sunk broadcast.
+// Manual-sharding boundary custom calls (`SPMDFullToShardShape`,
+// `xla.sdy.GlobalToLocalShape`) and `kCall` ops are left opaque so their
+// buffers stay carried until inlined post-SPMD.
+bool NoUseCanFuseBroadcast(const HloInstruction* instr,
+                           const HloInstruction* skip_user,
+                           int64_t skip_index) {
+  std::vector<const HloInstruction*> worklist = {instr};
+  absl::flat_hash_set<const HloInstruction*> visited = {instr};
+  while (!worklist.empty()) {
+    const HloInstruction* current = worklist.back();
+    worklist.pop_back();
+    for (const HloInstruction* user : current->users()) {
+      switch (user->opcode()) {
+        case HloOpcode::kBitcast:
+        case HloOpcode::kReshape:
+        case HloOpcode::kTranspose:
+        case HloOpcode::kCopy:
+        case HloOpcode::kConvert:
+          if (visited.insert(user).second) {
+            worklist.push_back(user);
+          }
+          continue;
+        case HloOpcode::kCustomCall:
+          if ((user->IsCustomCall("Sharding") ||
+               user->IsCustomCall("xla.sdy.FuncResultSharding")) &&
+              visited.insert(user).second) {
+            worklist.push_back(user);
+          }
+          continue;
+        case HloOpcode::kCall:
+        case HloOpcode::kDot:
+        case HloOpcode::kScaledDot:
+        case HloOpcode::kRaggedDot:
+        case HloOpcode::kConvolution:
+          continue;
+        default:
+          break;
+      }
+      const auto in_place_pairs =
+          HloDataflowAnalysis::GetInPlaceInputOutputPairs(user);
+      for (int64_t i = 0, e = user->operand_count(); i < e; ++i) {
+        if (user->operand(i) != current ||
+            (current == instr && user == skip_user && i == skip_index)) {
+          continue;
+        }
+        bool in_place = false;
+        for (const auto& [input_index, _] : in_place_pairs) {
+          if (input_index.operand_number == i &&
+              input_index.operand_index.empty()) {
+            in_place = true;
+            break;
+          }
+        }
+        if (!in_place) {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
 
 void AppendPreSPMDPartitionerPasses(
     HloPipelineEditor pipeline,
@@ -72,7 +156,15 @@ void AppendSPMDSimplifyPasses(
                            {{"mode", "eliminate_simple_scatters"}});
   spmd_simplify.AppendPass("gather_expander",
                            {{"mode", "eliminate_simple_gathers"}});
-  spmd_simplify.AppendPass("while-loop-constant-sinking");
+  // Sink fusible constant broadcasts before SPMD so boundary localization and
+  // pad/concatenate partitioning see them directly instead of opaque
+  // loop-carried tuple elements.
+  if (ShouldSinkBroadcastConstants(config.debug_options())) {
+    spmd_simplify.AppendPass("while-loop-constant-sinking",
+                             {{"sink_broadcast_of_constants", true}});
+  } else {
+    spmd_simplify.AppendPass("while-loop-constant-sinking");
+  }
   spmd_simplify.AppendPass("simplify-while-loops");
   spmd_simplify.AppendPass("reshape-mover",
                            {{"reshape_of_1d_broadcast_is_cheap", true}});
@@ -226,6 +318,16 @@ AlgebraicSimplifierOptions GetAlgebraicSimplifierOptions(
   return opts;
 }
 
+bool ShouldSinkIntoWhileLoop(const HloInstruction& init_value,
+                             const HloInstruction& body_gte) {
+  if (init_value.opcode() != HloOpcode::kBroadcast ||
+      body_gte.user_count() <= 1) {
+    return true;
+  }
+  return !NoUseCanFuseBroadcast(
+      &body_gte, body_gte.parent()->root_instruction(), body_gte.tuple_index());
+}
+
 absl::StatusOr<HloPipelineProto> GetDefaultCompilationPipeline(
     const HloModuleConfig& config, const HloPassContext& context) {
   ABSL_ASSIGN_OR_RETURN(const se::DeviceDescription& device_description,
@@ -243,6 +345,15 @@ absl::StatusOr<HloPipelineProto> GetDefaultCompilationPipeline(
   AppendPreSPMDPartitionerPasses(root.AppendSequence("pre-spmd-partitioner"),
                                  layout_insensitive_algsimp_opts);
   if (config.num_partitions() > 1 && config.use_spmd_partitioning()) {
+    if (ShouldSinkBroadcastConstants(config.debug_options())) {
+      ABSL_ASSIGN_OR_RETURN(
+          const WhileLoopConstantSinking::Hooks& while_loop_sinking_hooks,
+          context.Get<const WhileLoopConstantSinking::Hooks>());
+      if (while_loop_sinking_hooks.should_sink == nullptr) {
+        return absl::InvalidArgumentError(
+            "WhileLoopConstantSinking::Hooks::should_sink must not be null");
+      }
+    }
     AppendSPMDPartitionerPasses(root.AppendSequence("spmd-partitioner"), config,
                                 layout_insensitive_algsimp_opts, gpu_topology);
   } else {
