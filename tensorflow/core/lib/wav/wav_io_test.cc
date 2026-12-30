@@ -72,6 +72,13 @@ TEST(WavIO, BadArguments) {
   // Frames that push the file size above 2^32 are invalid.
   EXPECT_EQ(error::INVALID_ARGUMENT,
             EncodeAudioAsS16LEWav(audio, 44100, 2, 1073741813, &result).code());
+
+  // Caller-controlled num_frames that would overflow size_t when multiplied by
+  // num_channels and kBytesPerSample must be rejected before any allocation.
+  EXPECT_EQ(error::INVALID_ARGUMENT,
+            EncodeAudioAsS16LEWav(audio, 44100, 1,
+                                  std::numeric_limits<size_t>::max(), &result)
+                .code());
 }
 
 TEST(WavIO, BasicEven) {
@@ -595,6 +602,63 @@ TEST(WavIO, ReadValueUInt32) {
 
   absl::Status read_status = ReadValue(test_string, &read_value, &offset);
   EXPECT_FALSE(read_status.ok());
+}
+
+TEST(WavIO, TruncatedNonDataChunk) {
+  // A non-data chunk whose declared size exceeds the remaining bytes must be
+  // rejected rather than silently skipping past the end of the buffer.
+  std::vector<uint8_t> wav_data = {
+      'R', 'I', 'F', 'F',  // ChunkID
+      0x2c, 0x00, 0x00, 0x00,  // ChunkSize: 44
+      'W', 'A', 'V', 'E',  // Format
+      'f', 'm', 't', ' ',  // Subchunk1ID
+      16, 0x00, 0x00, 0x00,  // Subchunk1Size: 16
+      1, 0x00,  // AudioFormat: 1=PCM
+      1, 0x00,  // NumChannels
+      0x44, 0xac, 0x00, 0x00,  // SampleRate: 44100
+      0x88, 0x58, 0x01, 0x00,  // ByteRate
+      2, 0x00,  // BlockAlign
+      16, 0x00,  // BitsPerSample
+      'J', 'U', 'N', 'K',  // Subchunk2ID (non-data chunk)
+      0xe8, 0x03, 0x00, 0x00,  // Subchunk2Size: 1000 (exceeds remaining bytes)
+  };
+  std::string wav_data_string(wav_data.begin(), wav_data.end());
+  std::vector<float> decoded_audio;
+  uint32_t decoded_sample_count;
+  uint16_t decoded_channel_count;
+  uint32_t decoded_sample_rate;
+  absl::Status decode_status = DecodeLin16WaveAsFloatVector(
+      wav_data_string, &decoded_audio, &decoded_sample_count,
+      &decoded_channel_count, &decoded_sample_rate);
+  EXPECT_FALSE(decode_status.ok());
+}
+
+TEST(WavIO, FormatChunkExtensionTruncated) {
+  // A format chunk declaring size 18 (2-byte extension) but providing fewer
+  // extension bytes must be rejected rather than reading past the buffer end.
+  std::vector<uint8_t> wav_data = {
+      'R', 'I', 'F', 'F',  // ChunkID
+      0x25, 0x00, 0x00, 0x00,  // ChunkSize: 37
+      'W', 'A', 'V', 'E',  // Format
+      'f', 'm', 't', ' ',  // Subchunk1ID
+      18, 0x00, 0x00, 0x00,  // Subchunk1Size: 18 (extension follows)
+      1, 0x00,  // AudioFormat: 1=PCM
+      1, 0x00,  // NumChannels
+      0x44, 0xac, 0x00, 0x00,  // SampleRate: 44100
+      0x88, 0x58, 0x01, 0x00,  // ByteRate
+      2, 0x00,  // BlockAlign
+      16, 0x00,  // BitsPerSample
+      0x00,  // Only 1 of the 2 extension bytes present (truncated)
+  };
+  std::string wav_data_string(wav_data.begin(), wav_data.end());
+  std::vector<float> decoded_audio;
+  uint32_t decoded_sample_count;
+  uint16_t decoded_channel_count;
+  uint32_t decoded_sample_rate;
+  absl::Status decode_status = DecodeLin16WaveAsFloatVector(
+      wav_data_string, &decoded_audio, &decoded_sample_count,
+      &decoded_channel_count, &decoded_sample_rate);
+  EXPECT_FALSE(decode_status.ok());
 }
 
 }  // namespace wav
