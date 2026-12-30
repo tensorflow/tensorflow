@@ -27,6 +27,21 @@ namespace tensorflow {
 namespace png {
 namespace {
 
+TEST(PngIoTest, FreeDefaultDecodeContext) {
+  DecodeContext context;
+  CommonFreeDecode(&context);
+  EXPECT_EQ(context.png_ptr, nullptr);
+  EXPECT_EQ(context.info_ptr, nullptr);
+  EXPECT_EQ(context.width, 0u);
+  EXPECT_EQ(context.height, 0u);
+  EXPECT_EQ(context.num_passes, 0);
+  EXPECT_EQ(context.color_type, 0);
+  EXPECT_EQ(context.bit_depth, 0);
+  EXPECT_EQ(context.channels, 0);
+  EXPECT_FALSE(context.need_to_synthesize_16);
+  EXPECT_FALSE(context.error_condition);
+}
+
 TEST(PngIoTest, TruncatedInputCleansUpDuringInitAndFinish) {
   const uint8_t pixels[] = {0, 17, 255, 128, 99, 42};
   std::string encoded;

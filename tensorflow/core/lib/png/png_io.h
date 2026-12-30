@@ -47,16 +47,16 @@ namespace png {
 // Handy container for decoding information and struct pointers
 struct DecodeContext {
   absl::string_view remaining_input;
-  png_structp png_ptr;
-  png_infop info_ptr;
-  png_uint_32 width, height;
-  int num_passes;
-  int color_type;
-  int bit_depth;
-  int channels;
-  bool need_to_synthesize_16;
-  bool error_condition;
-  DecodeContext() : png_ptr(nullptr), info_ptr(nullptr) {}
+  png_structp png_ptr = nullptr;
+  png_infop info_ptr = nullptr;
+  png_uint_32 width = 0;
+  png_uint_32 height = 0;
+  int num_passes = 0;
+  int color_type = 0;
+  int bit_depth = 0;
+  int channels = 0;
+  bool need_to_synthesize_16 = false;
+  bool error_condition = false;
 };
 
 bool DecodeHeader(absl::string_view png_string, int* width, int* height,
