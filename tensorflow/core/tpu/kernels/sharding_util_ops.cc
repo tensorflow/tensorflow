@@ -139,7 +139,7 @@ constexpr absl::string_view kResourceName = "'resource' variable tensor";
 template <typename Device, typename T>
 class XlaSplitNDShared : public OpKernel {
  public:
-  explicit TF_ATTRIBUTE_NOINLINE XlaSplitNDShared(OpKernelConstruction* ctx)
+  TF_ATTRIBUTE_NOINLINE explicit XlaSplitNDShared(OpKernelConstruction* ctx)
       : OpKernel(ctx) {
     std::vector<int32_t> num_splits;
     int num_slices = 1;
@@ -156,7 +156,7 @@ class XlaSplitNDShared : public OpKernel {
   }
 
  protected:
-  static void TF_ATTRIBUTE_NOINLINE GetDtypeHelper(OpKernelConstruction* ctx,
+  TF_ATTRIBUTE_NOINLINE static void GetDtypeHelper(OpKernelConstruction* ctx,
                                                    const char* attr_name,
                                                    DataType* dtype_ptr) {
     OP_REQUIRES_OK(ctx, ctx->GetAttr(attr_name, dtype_ptr));
@@ -193,7 +193,7 @@ class XlaSplitNDBaseOp : public XlaSplitNDShared<Device, T> {
 template <typename Device, typename T>
 class XlaSplitNDOp : public XlaSplitNDBaseOp<Device, T> {
  public:
-  explicit TF_ATTRIBUTE_NOINLINE XlaSplitNDOp(OpKernelConstruction* ctx)
+  TF_ATTRIBUTE_NOINLINE explicit XlaSplitNDOp(OpKernelConstruction* ctx)
       : XlaSplitNDBaseOp<Device, T>(ctx) {}
 
   void Compute(OpKernelContext* ctx) override {
@@ -212,7 +212,7 @@ class XlaSplitNDOp : public XlaSplitNDBaseOp<Device, T> {
 template <typename Device, typename T>
 class ReadVariableXlaSplitNDOp : public XlaSplitNDBaseOp<Device, T> {
  public:
-  explicit TF_ATTRIBUTE_NOINLINE ReadVariableXlaSplitNDOp(
+  TF_ATTRIBUTE_NOINLINE explicit ReadVariableXlaSplitNDOp(
       OpKernelConstruction* ctx)
       : XlaSplitNDBaseOp<Device, T>(ctx) {
     XlaSplitNDShared<Device, T>::GetDtypeHelper(ctx, "T", &dtype_);
@@ -284,7 +284,7 @@ TF_CALL_uint4(REGISTER_READ_VARIABLE_XLA_SPLIT_ND);
 template <typename Device, typename T>
 class XlaConcatNDShared : public OpKernel {
  public:
-  explicit TF_ATTRIBUTE_NOINLINE XlaConcatNDShared(OpKernelConstruction* ctx)
+  TF_ATTRIBUTE_NOINLINE explicit XlaConcatNDShared(OpKernelConstruction* ctx)
       : OpKernel(ctx), num_slices_(1), has_paddings_(false) {
     GetAndValidateAttributes(/*split=*/false, ctx, num_concats_, num_slices_,
                              paddings_, has_paddings_);
@@ -342,7 +342,7 @@ class XlaConcatNDShared : public OpKernel {
 template <typename Device, typename T>
 class XlaConcatNDBaseOp : public XlaConcatNDShared<Device, T> {
  public:
-  explicit TF_ATTRIBUTE_NOINLINE XlaConcatNDBaseOp(OpKernelConstruction* ctx)
+  TF_ATTRIBUTE_NOINLINE explicit XlaConcatNDBaseOp(OpKernelConstruction* ctx)
       : XlaConcatNDShared<Device, T>(ctx) {}
 
  protected:
@@ -390,7 +390,7 @@ class XlaConcatNDOp : public XlaConcatNDBaseOp<Device, T> {
 template <typename Device, typename T>
 class AssignVariableXlaConcatNDOp : public XlaConcatNDBaseOp<Device, T> {
  public:
-  explicit TF_ATTRIBUTE_NOINLINE AssignVariableXlaConcatNDOp(
+  TF_ATTRIBUTE_NOINLINE explicit AssignVariableXlaConcatNDOp(
       OpKernelConstruction* ctx)
       : XlaConcatNDBaseOp<Device, T>(ctx) {
     OP_REQUIRES_OK(ctx, ctx->GetAttr("T", &dtype_));

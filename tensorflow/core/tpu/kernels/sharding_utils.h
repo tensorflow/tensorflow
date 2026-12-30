@@ -41,8 +41,8 @@ absl::Status ValidateShapesForSlice(absl::string_view input_name,
                                     const std::vector<int32_t>& num_splits,
                                     const std::vector<int32_t>& paddings);
 template <int Rank>
-Eigen::DSizes<Eigen::DenseIndex, Rank> TF_ATTRIBUTE_NOINLINE
-ShapeAsEigenDSizes(const TensorShape& shape);
+TF_ATTRIBUTE_NOINLINE Eigen::DSizes<Eigen::DenseIndex, Rank> ShapeAsEigenDSizes(
+    const TensorShape& shape);
 template <int Rank>
 Eigen::DSizes<Eigen::DenseIndex, Rank> ShapeAsEigenDSizes(
     const TensorShape& shape) {
@@ -58,35 +58,35 @@ Eigen::DSizes<Eigen::DenseIndex, Rank> GetSliceIndices(
     absl::Span<const int32_t> num_partitions,
     const Eigen::DSizes<Eigen::DenseIndex, Rank>& slice_shape, int index);
 template <>
-Eigen::DSizes<Eigen::DenseIndex, 1> TF_ATTRIBUTE_NOINLINE GetSliceIndices(
+TF_ATTRIBUTE_NOINLINE Eigen::DSizes<Eigen::DenseIndex, 1> GetSliceIndices(
     absl::Span<const int32_t> num_partitions,
     const Eigen::DSizes<Eigen::DenseIndex, 1>& slice_shape, int index);
 template <>
-Eigen::DSizes<Eigen::DenseIndex, 2> TF_ATTRIBUTE_NOINLINE GetSliceIndices(
+TF_ATTRIBUTE_NOINLINE Eigen::DSizes<Eigen::DenseIndex, 2> GetSliceIndices(
     absl::Span<const int32_t> num_partitions,
     const Eigen::DSizes<Eigen::DenseIndex, 2>& slice_shape, int index);
 template <>
-Eigen::DSizes<Eigen::DenseIndex, 3> TF_ATTRIBUTE_NOINLINE GetSliceIndices(
+TF_ATTRIBUTE_NOINLINE Eigen::DSizes<Eigen::DenseIndex, 3> GetSliceIndices(
     absl::Span<const int32_t> num_partitions,
     const Eigen::DSizes<Eigen::DenseIndex, 3>& slice_shape, int index);
 template <>
-Eigen::DSizes<Eigen::DenseIndex, 4> TF_ATTRIBUTE_NOINLINE GetSliceIndices(
+TF_ATTRIBUTE_NOINLINE Eigen::DSizes<Eigen::DenseIndex, 4> GetSliceIndices(
     absl::Span<const int32_t> num_partitions,
     const Eigen::DSizes<Eigen::DenseIndex, 4>& slice_shape, int index);
 template <>
-Eigen::DSizes<Eigen::DenseIndex, 5> TF_ATTRIBUTE_NOINLINE GetSliceIndices(
+TF_ATTRIBUTE_NOINLINE Eigen::DSizes<Eigen::DenseIndex, 5> GetSliceIndices(
     absl::Span<const int32_t> num_partitions,
     const Eigen::DSizes<Eigen::DenseIndex, 5>& slice_shape, int index);
 template <>
-Eigen::DSizes<Eigen::DenseIndex, 6> TF_ATTRIBUTE_NOINLINE GetSliceIndices(
+TF_ATTRIBUTE_NOINLINE Eigen::DSizes<Eigen::DenseIndex, 6> GetSliceIndices(
     absl::Span<const int32_t> num_partitions,
     const Eigen::DSizes<Eigen::DenseIndex, 6>& slice_shape, int index);
 template <>
-Eigen::DSizes<Eigen::DenseIndex, 7> TF_ATTRIBUTE_NOINLINE GetSliceIndices(
+TF_ATTRIBUTE_NOINLINE Eigen::DSizes<Eigen::DenseIndex, 7> GetSliceIndices(
     absl::Span<const int32_t> num_partitions,
     const Eigen::DSizes<Eigen::DenseIndex, 7>& slice_shape, int index);
 template <>
-Eigen::DSizes<Eigen::DenseIndex, 8> TF_ATTRIBUTE_NOINLINE GetSliceIndices(
+TF_ATTRIBUTE_NOINLINE Eigen::DSizes<Eigen::DenseIndex, 8> GetSliceIndices(
     absl::Span<const int32_t> num_partitions,
     const Eigen::DSizes<Eigen::DenseIndex, 8>& slice_shape, int index);
 
@@ -256,14 +256,14 @@ class XlaNDSplitter {
         paddings_(paddings),
         has_paddings_(has_paddings) {}
 
-  void TF_ATTRIBUTE_NOINLINE SetToConstant(Tensor* output_slice,
+  TF_ATTRIBUTE_NOINLINE void SetToConstant(Tensor* output_slice,
                                            const Device& device) {
     auto output_flat = output_slice->flat<T>();
     output_flat.device(device) = output_flat.constant(T());
   }
 
   template <int Rank>
-  void TF_ATTRIBUTE_NOINLINE AssignFromInput(
+  TF_ATTRIBUTE_NOINLINE void AssignFromInput(
       Tensor* output_slice, const Device& device, const Tensor* input,
       const Eigen::DSizes<Eigen::DenseIndex, Rank>& slice_indices,
       const Eigen::DSizes<Eigen::DenseIndex, Rank>& output_slice_shape_dsizes) {
@@ -273,11 +273,11 @@ class XlaNDSplitter {
   }
 
   template <int Rank>
-  void TF_ATTRIBUTE_NOINLINE
-  SliceAndMaybePad(const Device& device, const Tensor* input,
-                   const absl::Span<const int64_t> input_shape,
-                   const TensorShape& output_slice_shape,
-                   const std::vector<Tensor*>& output_slices) {
+  TF_ATTRIBUTE_NOINLINE void SliceAndMaybePad(
+      const Device& device, const Tensor* input,
+      const absl::Span<const int64_t> input_shape,
+      const TensorShape& output_slice_shape,
+      const std::vector<Tensor*>& output_slices) {
     const auto& input_tensor = input->tensor<T, Rank>();
     // Slice shape with optional padding.
     for (int i = 0; i < num_slices_; ++i) {
@@ -420,7 +420,7 @@ class XlaNDConcatenator {
   std::vector<int32_t> paddings_;
   bool has_paddings_;
 
-  explicit TF_ATTRIBUTE_NOINLINE XlaNDConcatenator(
+  TF_ATTRIBUTE_NOINLINE explicit XlaNDConcatenator(
       const std::vector<int32_t>& num_concats, int num_slices,
       const std::vector<int32_t>& paddings, bool has_paddings)
       : num_concats_(num_concats),
@@ -429,7 +429,7 @@ class XlaNDConcatenator {
         has_paddings_(has_paddings) {}
 
   template <int Rank>
-  void TF_ATTRIBUTE_NOINLINE MaybeUnpadAndAssign(
+  TF_ATTRIBUTE_NOINLINE void MaybeUnpadAndAssign(
       const Device& device, absl::Span<const Tensor> inputs, Tensor* output) {
     for (int i = 0; i < num_slices_; ++i) {
       MaybeUnpadAndAssignState<Rank> r(num_concats_, inputs[0], output, i);
