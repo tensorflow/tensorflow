@@ -127,6 +127,7 @@ limitations under the License.
 #include "xla/tsl/testing/temporary_directory.h"
 #include "xla/tsl/util/proto/parse_text_proto.h"
 #include "xla/tsl/util/proto/proto_matchers.h"
+#include "xla/tuple_tree.h"
 #include "xla/util/split_proto/split_proto_reader.h"
 #include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
@@ -312,6 +313,92 @@ TEST(GpuExecutableRuntimeTest,
   SetDummyBufferAssignment(params);
 
   EXPECT_OK(GpuExecutable::Create(std::move(params)));
+}
+
+TEST(GpuExecutableRuntimeTest, OutputInfoTupleTreeRoundTripsThroughProto) {
+  se::DeviceDescription device_description;
+  device_description.set_gpu_compute_capability(
+      se::GpuComputeCapability{se::CudaComputeCapability::Volta()});
+  device_description.set_driver_version({12, 3, 0});
+  device_description.set_runtime_version({12, 3, 0});
+
+  const Shape leaf = ShapeUtil::MakeShape(F32, {4});
+  const Shape result_shape =
+      ShapeUtil::MakeTupleShape({leaf, ShapeUtil::MakeTupleShape({leaf})});
+  GpuExecutable::Params params;
+  params.module_name = "tuple_tree_output_info";
+  params.device_description = device_description;
+  params.enable_debug_info_manager = false;
+  params.executable = std::make_unique<ThunkExecutor>(ThunkSequence{});
+  *params.program_shape.mutable_result() = result_shape;
+  params.allocations = {
+      BufferAllocation(/*index=*/0, /*size=*/16, /*color=*/0),
+      BufferAllocation(/*index=*/1, /*size=*/16, /*color=*/0)};
+  params.output_info =
+      TupleTree<std::optional<GpuExecutable::OutputInfo>>(result_shape);
+  *params.output_info.mutable_element({0}) =
+      GpuExecutable::OutputInfo{/*allocation_index=*/0};
+  *params.output_info.mutable_element({1, 0}) =
+      GpuExecutable::OutputInfo{/*allocation_index=*/1, /*passthrough=*/true};
+  SetDummyBufferAssignment(params);
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<GpuExecutable> executable,
+                       GpuExecutable::Create(std::move(params)));
+  EXPECT_EQ(executable->output_info().element({}), std::nullopt);
+  EXPECT_EQ(executable->output_info().element({0}),
+            (GpuExecutable::OutputInfo{/*allocation_index=*/0}));
+  EXPECT_EQ(executable->output_info().element({1}), std::nullopt);
+  EXPECT_EQ(executable->output_info().element({1, 0}),
+            (GpuExecutable::OutputInfo{/*allocation_index=*/1,
+                                       /*passthrough=*/true}));
+
+  ASSERT_OK_AND_ASSIGN(GpuExecutableProto proto, executable->ToProto());
+  ASSERT_EQ(proto.output_info_map_size(), 2);
+  EXPECT_EQ(ShapeIndex::FromProto(proto.output_info_map(0).shape_index()),
+            ShapeIndex({0}));
+  EXPECT_EQ(ShapeIndex::FromProto(proto.output_info_map(1).shape_index()),
+            ShapeIndex({1, 0}));
+
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<GpuExecutable> loaded,
+      GpuExecutable::FromProto(proto, device_description, "TEST_PLATFORM",
+                               GetDebugOptionsFromFlags()));
+  EXPECT_EQ(loaded->output_info(), executable->output_info());
+}
+
+TEST(GpuExecutableRuntimeTest, FromProtoRejectsOutOfBoundsOutputInfoIndex) {
+  se::DeviceDescription device_description;
+  device_description.set_gpu_compute_capability(
+      se::GpuComputeCapability{se::CudaComputeCapability::Volta()});
+  device_description.set_driver_version({12, 3, 0});
+  device_description.set_runtime_version({12, 3, 0});
+
+  GpuExecutable::Params params;
+  params.module_name = "invalid_output_info_index";
+  params.device_description = device_description;
+  params.enable_debug_info_manager = false;
+  params.executable = std::make_unique<ThunkExecutor>(ThunkSequence{});
+  *params.program_shape.mutable_result() = ShapeUtil::MakeShape(F32, {4});
+  params.allocations = {
+      BufferAllocation(/*index=*/0, /*size=*/16, /*color=*/0)};
+  params.output_info = TupleTree<std::optional<GpuExecutable::OutputInfo>>(
+      params.program_shape.result());
+  *params.output_info.mutable_element({}) =
+      GpuExecutable::OutputInfo{/*allocation_index=*/0};
+  SetDummyBufferAssignment(params);
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<GpuExecutable> executable,
+                       GpuExecutable::Create(std::move(params)));
+  ASSERT_OK_AND_ASSIGN(GpuExecutableProto proto, executable->ToProto());
+  auto* bad_entry = proto.add_output_info_map();
+  *bad_entry->mutable_shape_index() = ShapeIndex({0}).ToProto();
+  bad_entry->mutable_output_info()->set_allocation_index(0);
+
+  EXPECT_THAT(
+      GpuExecutable::FromProto(proto, device_description, "TEST_PLATFORM",
+                               GetDebugOptionsFromFlags()),
+      absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                             HasSubstr("out of bounds")));
 }
 
 TEST_F(GpuExecutableTest, OutputInfoToAndFromProto) {
@@ -625,7 +712,10 @@ TEST_F(GpuExecutableTest, ComputeComputationLayout) {
   params.executable = std::make_unique<ThunkExecutor>(ThunkSequence{});
   SetDummyBufferAssignment(params);
   params.allocations = std::vector<BufferAllocation>{BufferAllocation(0, 8, 0)};
-  params.output_info[{}] = GpuExecutable::OutputInfo{/*allocation_index=*/0};
+  params.output_info = TupleTree<std::optional<GpuExecutable::OutputInfo>>(
+      params.program_shape.result());
+  *params.output_info.mutable_element({}) =
+      GpuExecutable::OutputInfo{/*allocation_index=*/0};
 
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<GpuExecutable> executable,
                        GpuExecutable::Create(std::move(params)));
@@ -818,11 +908,13 @@ TEST(GpuExecutableTupleOutputTest, DebugPassesAcceptTupleModuleOutputs) {
   params.allocations = {
       BufferAllocation(/*index=*/0, /*size=*/16, /*color=*/0),
       BufferAllocation(/*index=*/1, /*size=*/16, /*color=*/0)};
-  params.output_info[ShapeIndex{}] =
+  params.output_info = TupleTree<std::optional<GpuExecutable::OutputInfo>>(
+      params.program_shape.result());
+  *params.output_info.mutable_element({}) =
       GpuExecutable::OutputInfo{/*allocation_index=*/0};
-  params.output_info[ShapeIndex{0}] =
+  *params.output_info.mutable_element({0}) =
       GpuExecutable::OutputInfo{/*allocation_index=*/0};
-  params.output_info[ShapeIndex{1}] =
+  *params.output_info.mutable_element({1}) =
       GpuExecutable::OutputInfo{/*allocation_index=*/1};
   params.debug_options.set_xla_gpu_detect_nan(
       DebugOptions::DETECTION_MODE_WARNING);
@@ -2879,7 +2971,9 @@ void CheckRngGetAndUpdateStateProtoRoundTrip(
   BufferAllocation out_alloc(/*index=*/0, /*size=*/32, /*color=*/0);
   out_alloc.set_maybe_live_out(true);
   params.allocations.push_back(out_alloc);
-  params.output_info[{}] =
+  params.output_info = TupleTree<std::optional<GpuExecutable::OutputInfo>>(
+      params.program_shape.result());
+  *params.output_info.mutable_element({}) =
       GpuExecutable::OutputInfo{/*allocation_index=*/0, /*passthrough=*/false,
                                 /*alias_config=*/std::nullopt};
 

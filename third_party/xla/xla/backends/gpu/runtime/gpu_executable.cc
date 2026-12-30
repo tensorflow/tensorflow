@@ -133,7 +133,7 @@ limitations under the License.
 #include "xla/stream_executor/sycl/sycl_platform_id.h"
 #include "xla/stream_executor/target_gpu_compute_capability.h"
 #include "xla/tsl/platform/logging.h"
-#include "xla/tsl/util/sorted_range.h"
+#include "xla/tuple_tree.h"
 #include "xla/util.h"
 #include "xla/util/split_proto/split_executable_and_options_writer.h"
 #include "xla/util/split_proto/split_gpu_executable_writer.h"
@@ -521,8 +521,7 @@ static absl::Status RunThunkPasses(
 // ThunkBufferDebugPass rejects tuple slices.
 static absl::StatusOr<std::vector<ShapedSlice>> GetModuleOutputSlices(
     const ProgramShape& program_shape,
-    const absl::flat_hash_map<ShapeIndex, GpuExecutable::OutputInfo>&
-        output_info,
+    const TupleTree<std::optional<GpuExecutable::OutputInfo>>& output_info,
     absl::Span<const BufferAllocation> allocations) {
   std::vector<ShapedSlice> output_slices;
 
@@ -537,10 +536,10 @@ static absl::StatusOr<std::vector<ShapedSlice>> GetModuleOutputSlices(
           return absl::OkStatus();
         }
         auto it = output_info.find(index);
-        if (it == output_info.end()) {
+        if (it == output_info.end() || !it->second.has_value()) {
           return absl::InternalError("No output info for index");
         }
-        const GpuExecutable::OutputInfo& output_info = it->second;
+        const GpuExecutable::OutputInfo& output_info = *it->second;
 
         TF_RET_CHECK(output_info.allocation_index < allocations.size())
             << "Output allocation index out of bounds: "
@@ -715,7 +714,7 @@ GpuExecutable::GpuExecutable(
     std::deque<BufferAllocation> thunk_pass_allocations,
     std::unique_ptr<GpuAliasInfo> alias_info, DebugOptions debug_options,
     std::vector<ConstantInfo> constants,
-    absl::flat_hash_map<ShapeIndex, OutputInfo> output_info,
+    TupleTree<std::optional<OutputInfo>> output_info,
     bool enable_debug_info_manager, ModuleStats module_stats,
     absl::StatusOr<std::vector<ThunkProto>> thunk_sequence_proto,
     se::ExecutableAbiVersion executable_abi_version,
@@ -1655,10 +1654,11 @@ absl::StatusOr<ExecutionOutput> GpuExecutable::ExecuteAsyncOnStreamImpl(
 
   const bool is_entire_tuple_contents_aliased = [&] {
     for (auto& p : result.MutableResult()->buffers().leaves()) {
-      if (!output_info_.contains(p.first)) {
+      auto it = output_info_.find(p.first);
+      if (it == output_info_.end() || !it->second.has_value()) {
         continue;
       }
-      const OutputInfo& output_info = output_info_.at(p.first);
+      const OutputInfo& output_info = *it->second;
       if (!output_info.alias_config.has_value()) {
         return false;
       }
@@ -1668,10 +1668,11 @@ absl::StatusOr<ExecutionOutput> GpuExecutable::ExecuteAsyncOnStreamImpl(
 
   for (auto& p : result.MutableResult()->buffers()) {
     const ShapeIndex& index = p.first;
-    if (!output_info_.contains(index)) {
+    auto it = output_info_.find(index);
+    if (it == output_info_.end() || !it->second.has_value()) {
       continue;
     }
-    const OutputInfo& output_info = output_info_.at(index);
+    const OutputInfo& output_info = *it->second;
     const BufferAllocation* allocation =
         allocations[output_info.allocation_index];
     se::DeviceAddressBase& result_buffer = p.second;
@@ -1871,7 +1872,7 @@ int64_t GpuExecutable::SizeOfGeneratedCodeInBytes() const {
   return size;
 }
 
-absl::StatusOr<absl::flat_hash_map<ShapeIndex, GpuExecutable::OutputInfo>>
+absl::StatusOr<TupleTree<std::optional<GpuExecutable::OutputInfo>>>
 GetOutputInfo(const HloModule& hlo_module, const BufferAssignment& assignment) {
   const HloInstruction* root =
       hlo_module.entry_computation()->root_instruction();
@@ -1883,12 +1884,10 @@ GetOutputInfo(const HloModule& hlo_module, const BufferAssignment& assignment) {
     return Unimplemented("Points-to set of root instruction is ambiguous");
   }
 
-  using OutputInfoMap =
-      absl::flat_hash_map<ShapeIndex, GpuExecutable::OutputInfo>;
-  OutputInfoMap output;
-  ABSL_RETURN_IF_ERROR(ShapeUtil::ForEachSubshapeWithStatus(
-      root->shape(),
-      [&](const Shape& /*sub_shape*/, const ShapeIndex& index) -> absl::Status {
+  TupleTree<std::optional<GpuExecutable::OutputInfo>> output(root->shape());
+  ABSL_RETURN_IF_ERROR(output.ForEachMutableElementWithStatus(
+      [&](const ShapeIndex& index,
+          std::optional<GpuExecutable::OutputInfo>* info_slot) -> absl::Status {
         const auto& sources = root_value_set.element(index);
         // The points-to set is unambiguous so the set should be a
         // singleton. That is, we know exactly which instruction
@@ -1896,7 +1895,7 @@ GetOutputInfo(const HloModule& hlo_module, const BufferAssignment& assignment) {
         CHECK_EQ(1, sources.values().size());
         HloInstruction* src_hlo = sources.values()[0]->instruction();
 
-        GpuExecutable::OutputInfo& info = output[index];
+        GpuExecutable::OutputInfo& info = info_slot->emplace();
         info.passthrough = src_hlo->opcode() == HloOpcode::kParameter;
         ABSL_ASSIGN_OR_RETURN(
             const BufferAllocation::Slice slice,
@@ -1904,7 +1903,7 @@ GetOutputInfo(const HloModule& hlo_module, const BufferAssignment& assignment) {
         CHECK_EQ(slice.offset(), 0) << "Outputs should get its own slice";
         info.allocation_index = slice.index();
 
-        output[index].alias_config =
+        info.alias_config =
             hlo_module.input_output_alias_config().GetAliasedParameter(index);
 
         return absl::OkStatus();
@@ -2001,11 +2000,13 @@ absl::StatusOr<GpuExecutableProto> GpuExecutable::ToProto() const {
   }
 
   proto.mutable_output_info_map()->Reserve(output_info_.size());
-  for (const auto& [shape_index, output_info] :
-       tsl::KeySortedRange(output_info_)) {
+  for (const auto& [shape_index, output_info] : output_info_) {
+    if (!output_info.has_value()) {
+      continue;
+    }
     auto map_entry = proto.add_output_info_map();
     *map_entry->mutable_shape_index() = shape_index.ToProto();
-    *map_entry->mutable_output_info() = output_info.ToProto();
+    *map_entry->mutable_output_info() = output_info->ToProto();
   }
 
   proto.mutable_constants()->Reserve(constants_.size());
@@ -2186,18 +2187,25 @@ absl::StatusOr<std::unique_ptr<GpuExecutable>> GpuExecutable::FromProto(
                                                     : nullptr));
   }
 
-  params.output_info.reserve(proto.output_info_map().size());
+  params.module_name = proto.module_name();
+  ABSL_ASSIGN_OR_RETURN(params.program_shape,
+                   ProgramShape::FromProto(proto.program_shape()));
+
+  params.output_info =
+      TupleTree<std::optional<OutputInfo>>(params.program_shape.result());
   for (const auto& output_info_proto : proto.output_info_map()) {
     ShapeIndex shape_index =
         ShapeIndex::FromProto(output_info_proto.shape_index());
     ABSL_ASSIGN_OR_RETURN(OutputInfo output_info,
                      OutputInfo::FromProto(output_info_proto.output_info()));
-    params.output_info.emplace(std::move(shape_index), std::move(output_info));
+    auto it = params.output_info.find(shape_index);
+    if (it == params.output_info.end()) {
+      return absl::InvalidArgumentError(absl::StrFormat(
+          "Output info index %s is out of bounds for result shape %s",
+          shape_index.ToString(), params.program_shape.result().ToString()));
+    }
+    it->second = std::move(output_info);
   }
-
-  params.module_name = proto.module_name();
-  ABSL_ASSIGN_OR_RETURN(params.program_shape,
-                   ProgramShape::FromProto(proto.program_shape()));
 
   ABSL_ASSIGN_OR_RETURN(
       params.executable_abi_version,

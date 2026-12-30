@@ -216,6 +216,7 @@ cc_library(
         "//xla:future",
         "//xla:shape_util",
         "//xla:status_macros",
+        "//xla:tuple_tree",
         "//xla:util",
         "//xla:xla_data_proto_cc",
         "//xla:xla_proto_cc",

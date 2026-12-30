@@ -162,6 +162,7 @@ limitations under the License.
 #include "xla/pjrt/proto/compile_options.pb.h"
 #include "xla/pjrt/se/stream_executor_executable.pb.h"
 #include "xla/tsl/framework/scoped_allocation_trace.h"
+#include "xla/tuple_tree.h"
 #include "xla/xla.pb.h"
 #endif  // GOOGLE_CUDA || TENSORFLOW_USE_ROCM || TENSORFLOW_USE_SYCL
 
@@ -2991,9 +2992,9 @@ static absl::StatusOr<PjRtStreamExecutorExecutionOutput> RunGpuAsync(
   absl::flat_hash_set<se::DeviceAddressBase> buffers_in_result;
   buffers_in_result.reserve(results.size());
 
-  auto set_result = [&](const ShapeIndex& index, int i) -> absl::Status {
-    const gpu::GpuExecutable::OutputInfo& output_info =
-        gpu_exec->output_info().at(index);
+  auto set_result = [&](const ShapeIndex& index,
+                        const gpu::GpuExecutable::OutputInfo& output_info,
+                        int i) -> absl::Status {
     if (!result_definition_event_promises.empty() &&
         result_definition_event_promises[i]) {
       result_indices_by_allocation[output_info.allocation_index].push_back(i);
@@ -3061,13 +3062,19 @@ static absl::StatusOr<PjRtStreamExecutorExecutionOutput> RunGpuAsync(
     return absl::OkStatus();
   };
 
+  const TupleTree<std::optional<gpu::GpuExecutable::OutputInfo>>& output_info =
+      gpu_exec->output_info();
   if (result_is_tuple) {
     int tuple_count = result_shape.tuple_shapes().size();
     for (int i = 0; i < tuple_count; ++i) {
-      ABSL_RETURN_IF_ERROR(set_result({i}, i));
+      auto it = output_info.find({i});
+      TF_RET_CHECK(it != output_info.end() && it->second.has_value());
+      ABSL_RETURN_IF_ERROR(set_result(it->first, *it->second, i));
     }
   } else {
-    ABSL_RETURN_IF_ERROR(set_result({}, 0));
+    auto it = output_info.find({});
+    TF_RET_CHECK(it != output_info.end() && it->second.has_value());
+    ABSL_RETURN_IF_ERROR(set_result(it->first, *it->second, 0));
   }
 
   // Record a pre-launch compute-stream boundary. Any sync point captured by a

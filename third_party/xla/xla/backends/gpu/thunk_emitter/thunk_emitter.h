@@ -54,6 +54,7 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/ir/hlo_module.h"
+#include "xla/service/buffer_allocation.h"
 #include "xla/service/buffer_assignment.h"
 #include "xla/service/buffer_value.h"
 #include "xla/service/call_graph.h"
@@ -63,6 +64,7 @@ limitations under the License.
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/stream_executor/platform.h"
+#include "xla/tuple_tree.h"
 
 namespace xla::gpu {
 
@@ -424,7 +426,7 @@ struct CompileModuleResults {
   std::unique_ptr<ExecutionStreamAssignment> execution_stream_assignment;
   std::unique_ptr<SequentialThunk> executable;
   std::vector<GpuExecutable::ConstantInfo> constants;
-  absl::flat_hash_map<ShapeIndex, GpuExecutable::OutputInfo> output_info;
+  TupleTree<std::optional<GpuExecutable::OutputInfo>> output_info;
   Shape output_shape;
   std::string module_name;
 };

@@ -491,6 +491,8 @@ class TupleTree {
   const_reverse_iterator rbegin() const { return nodes_.rbegin(); }
   const_reverse_iterator rend() const { return nodes_.rend(); }
 
+  size_t size() const { return nodes_.size(); }
+
   // leaf_begin()/leaf_end() iterates over all nodes for which IsLeaf() is true
   // (i.e., nodes with no children).
   leaf_iterator leaf_begin() { return leaf_iterator(*this, nodes_.begin()); }
