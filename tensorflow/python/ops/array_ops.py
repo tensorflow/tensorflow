@@ -3301,8 +3301,10 @@ def pad_v2(tensor, paddings, mode="CONSTANT", constant_values=0, name=None):
   `paddings[D, 1]` indicates how many values to add after the contents of
   `tensor` in that dimension. If `mode` is "REFLECT" then both `paddings[D, 0]`
   and `paddings[D, 1]` must be no greater than `tensor.dim_size(D) - 1`. If
-  `mode` is "SYMMETRIC" then both `paddings[D, 0]` and `paddings[D, 1]` must be
-  no greater than `tensor.dim_size(D)`.
+  `mode` is "SYMMETRIC" or "CIRCULAR" then both `paddings[D, 0]` and
+  `paddings[D, 1]` must be no greater than `tensor.dim_size(D)`. If `mode` is
+  "EDGE" the paddings may be of any size, but a dimension of size 0 cannot be
+  padded.
 
   The padded size of each dimension D of the output is:
 
@@ -3329,12 +3331,23 @@ def pad_v2(tensor, paddings, mode="CONSTANT", constant_values=0, name=None):
                                     #  [2, 1, 1, 2, 3, 3, 2],
                                     #  [5, 4, 4, 5, 6, 6, 5],
                                     #  [5, 4, 4, 5, 6, 6, 5]]
+
+  tf.pad(t, paddings, "CIRCULAR")  # [[5, 6, 4, 5, 6, 4, 5],
+                                   #  [2, 3, 1, 2, 3, 1, 2],
+                                   #  [5, 6, 4, 5, 6, 4, 5],
+                                   #  [2, 3, 1, 2, 3, 1, 2]]
+
+  tf.pad(t, paddings, "EDGE")  # [[1, 1, 1, 2, 3, 3, 3],
+                               #  [1, 1, 1, 2, 3, 3, 3],
+                               #  [4, 4, 4, 5, 6, 6, 6],
+                               #  [4, 4, 4, 5, 6, 6, 6]]
   ```
 
   Args:
     tensor: A `Tensor`.
     paddings: A `Tensor` of type `int32`.
-    mode: One of "CONSTANT", "REFLECT", or "SYMMETRIC" (case-insensitive)
+    mode: One of "CONSTANT", "REFLECT", "SYMMETRIC", "CIRCULAR", or "EDGE"
+      (case-insensitive).
     constant_values: In "CONSTANT" mode, the scalar pad value to use. Must be
       same type as `tensor`.
     name: A name for the operation (optional).
@@ -3343,7 +3356,8 @@ def pad_v2(tensor, paddings, mode="CONSTANT", constant_values=0, name=None):
     A `Tensor`. Has the same type as `tensor`.
 
   Raises:
-    ValueError: When mode is not one of "CONSTANT", "REFLECT", or "SYMMETRIC".
+    ValueError: When mode is not one of "CONSTANT", "REFLECT", "SYMMETRIC",
+      "CIRCULAR", or "EDGE".
   """
   return pad(tensor, paddings, mode, name, constant_values)
 
@@ -3360,8 +3374,10 @@ def pad(tensor, paddings, mode="CONSTANT", name=None, constant_values=0):  # pyl
   `paddings[D, 1]` indicates how many values to add after the contents of
   `tensor` in that dimension. If `mode` is "REFLECT" then both `paddings[D, 0]`
   and `paddings[D, 1]` must be no greater than `tensor.dim_size(D) - 1`. If
-  `mode` is "SYMMETRIC" then both `paddings[D, 0]` and `paddings[D, 1]` must be
-  no greater than `tensor.dim_size(D)`.
+  `mode` is "SYMMETRIC" or "CIRCULAR" then both `paddings[D, 0]` and
+  `paddings[D, 1]` must be no greater than `tensor.dim_size(D)`. If `mode` is
+  "EDGE" the paddings may be of any size, but a dimension of size 0 cannot be
+  padded.
 
   The padded size of each dimension D of the output is:
 
@@ -3388,12 +3404,23 @@ def pad(tensor, paddings, mode="CONSTANT", name=None, constant_values=0):  # pyl
                                     #  [2, 1, 1, 2, 3, 3, 2],
                                     #  [5, 4, 4, 5, 6, 6, 5],
                                     #  [5, 4, 4, 5, 6, 6, 5]]
+
+  tf.pad(t, paddings, "CIRCULAR")  # [[5, 6, 4, 5, 6, 4, 5],
+                                   #  [2, 3, 1, 2, 3, 1, 2],
+                                   #  [5, 6, 4, 5, 6, 4, 5],
+                                   #  [2, 3, 1, 2, 3, 1, 2]]
+
+  tf.pad(t, paddings, "EDGE")  # [[1, 1, 1, 2, 3, 3, 3],
+                               #  [1, 1, 1, 2, 3, 3, 3],
+                               #  [4, 4, 4, 5, 6, 6, 6],
+                               #  [4, 4, 4, 5, 6, 6, 6]]
   ```
 
   Args:
     tensor: A `Tensor`.
     paddings: A `Tensor` of type `int32`.
-    mode: One of "CONSTANT", "REFLECT", or "SYMMETRIC" (case-insensitive)
+    mode: One of "CONSTANT", "REFLECT", "SYMMETRIC", "CIRCULAR", or "EDGE"
+      (case-insensitive).
     name: A name for the operation (optional).
     constant_values: In "CONSTANT" mode, the scalar pad value to use. Must be
       same type as `tensor`.
@@ -3402,7 +3429,8 @@ def pad(tensor, paddings, mode="CONSTANT", name=None, constant_values=0):  # pyl
     A `Tensor`. Has the same type as `tensor`.
 
   Raises:
-    ValueError: When mode is not one of "CONSTANT", "REFLECT", or "SYMMETRIC".
+    ValueError: When mode is not one of "CONSTANT", "REFLECT", "SYMMETRIC",
+      "CIRCULAR", or "EDGE".
   """
 
   # Convert lower/mixed case to upper for NumPy compatibility
@@ -3424,9 +3452,12 @@ def pad(tensor, paddings, mode="CONSTANT", name=None, constant_values=0):  # pyl
   elif mode == "SYMMETRIC":
     result = gen_array_ops.mirror_pad(
         tensor, paddings, mode="SYMMETRIC", name=name)
+  elif mode in ("CIRCULAR", "EDGE"):
+    result = gen_array_ops.boundary_pad(tensor, paddings, mode=mode, name=name)
   else:
-    raise ValueError("Value of argument `mode` expected to be "
-                     """one of "CONSTANT", "REFLECT", or "SYMMETRIC". """
+    raise ValueError("Value of argument `mode` expected to be one of "
+                     """"CONSTANT", "REFLECT", "SYMMETRIC", "CIRCULAR", or """
+                     """"EDGE". """
                      f"Received `mode` = {mode}")
 
   # Restore shape information where possible.

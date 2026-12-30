@@ -1197,6 +1197,18 @@ def _MirrorPadGradGrad(op: ops.Operation, grad):
   return [gen_array_ops.mirror_pad(grad, op.inputs[1], mode=mode), None]
 
 
+@ops.RegisterGradient("BoundaryPad")
+def _BoundaryPadGrad(op: ops.Operation, grad):
+  mode = op.get_attr("mode")
+  return [gen_array_ops.boundary_pad_grad(grad, op.inputs[1], mode=mode), None]
+
+
+@ops.RegisterGradient("BoundaryPadGrad")
+def _BoundaryPadGradGrad(op: ops.Operation, grad):
+  mode = op.get_attr("mode")
+  return [gen_array_ops.boundary_pad(grad, op.inputs[1], mode=mode), None]
+
+
 ops.NotDifferentiable("FakeQuantWithMinMaxArgsGradient")
 ops.NotDifferentiable("FakeQuantWithMinMaxVarsGradient")
 ops.NotDifferentiable("FakeQuantWithMinMaxVarsPerChannelGradient")
