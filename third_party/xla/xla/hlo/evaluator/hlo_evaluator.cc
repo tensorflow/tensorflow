@@ -292,7 +292,7 @@ ReturnT ApplyBinaryOp(HloOpcode opcode, ReturnT a, ReturnT b) {
 // scalar value in an 8 byte slot so inner loops avoid per step `Literal`
 // allocations and embedded `HloEvaluator::Evaluate` calls.
 struct CompiledScalarComputation {
-  static constexpr int kInlineSteps = 16;
+  static constexpr int kInlineSteps = 32;
 
   struct Step {
     using EvalFn = uint64_t (*)(const Step&, absl::Span<const uint64_t>);
@@ -316,6 +316,11 @@ struct CompiledScalarComputation {
 
   static uint64_t EvalConstant(const Step& step, absl::Span<const uint64_t>) {
     return step.imm;
+  }
+
+  static uint64_t EvalBitcastConvert(const Step& step,
+                                     absl::Span<const uint64_t> vals) {
+    return vals[step.op0];
   }
 
   static uint64_t EvalSelect(const Step& step,
@@ -481,6 +486,26 @@ struct CompiledScalarComputation {
             return std::nullopt;
           }
           step.eval = &EvalSelect;
+          break;
+        }
+        case HloOpcode::kBitcastConvert: {
+          const PrimitiveType in_type =
+              instr->operand(0)->shape().element_type();
+          if (in_type == PRED || out_type == PRED ||
+              primitive_util::IsSubByteNonPredType(in_type) ||
+              primitive_util::IsSubByteNonPredType(out_type) ||
+              !IsSupportedScalarType(in_type) ||
+              primitive_util::ByteWidth(in_type) !=
+                  primitive_util::ByteWidth(out_type)) {
+            return std::nullopt;
+          }
+          step.op0 = lookup(instr->operand(0));
+          if (step.op0 < 0) {
+            return std::nullopt;
+          }
+          // `PackScalar` zero extends the raw `sizeof(NativeT)` bytes of each
+          // byte sized non pred scalar into `uint64_t`.
+          step.eval = &EvalBitcastConvert;
           break;
         }
         case HloOpcode::kNot: {

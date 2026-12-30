@@ -7978,6 +7978,108 @@ class NoCompiledScalarHloEvaluator : public CountingHloEvaluator {
   bool CanUseCompiledScalarComputation() const override { return false; }
 };
 
+TEST_F(HloEvaluatorTest, SortFastPathBitcastConvert) {
+  constexpr absl::string_view kTotalOrderHlo = R"hlo(
+    HloModule m
+    cmp {
+      zero = f32[] constant(0)
+      qnan = f32[] constant(nan)
+      izero = s32[] constant(0)
+      imax = s32[] constant(2147483647)
+      a = f32[] parameter(0)
+      b = f32[] parameter(1)
+      i0 = s32[] parameter(2)
+      i1 = s32[] parameter(3)
+      a_ne = pred[] compare(a, a), direction=NE
+      a_eq0 = pred[] compare(a, zero), direction=EQ
+      a_z = f32[] select(a_eq0, zero, a)
+      a_n = f32[] select(a_ne, qnan, a_z)
+      a_i = s32[] bitcast-convert(a_n)
+      a_neg = pred[] compare(a_i, izero), direction=LT
+      a_x = s32[] xor(imax, a_i)
+      a_k = s32[] select(a_neg, a_x, a_i)
+      b_ne = pred[] compare(b, b), direction=NE
+      b_eq0 = pred[] compare(b, zero), direction=EQ
+      b_z = f32[] select(b_eq0, zero, b)
+      b_n = f32[] select(b_ne, qnan, b_z)
+      b_i = s32[] bitcast-convert(b_n)
+      b_neg = pred[] compare(b_i, izero), direction=LT
+      b_x = s32[] xor(imax, b_i)
+      b_k = s32[] select(b_neg, b_x, b_i)
+      lt = pred[] compare(a_k, b_k), direction=LT
+      eq = pred[] compare(a_k, b_k), direction=EQ
+      ilt = pred[] compare(i0, i1), direction=LT
+      tie = pred[] and(eq, ilt)
+      ROOT r = pred[] or(lt, tie)
+    }
+    ENTRY main {
+      keys = f32[8] parameter(0)
+      vals = s32[8] iota(), iota_dimension=0
+      s = (f32[8], s32[8]) sort(keys, vals), dimensions={0}, to_apply=cmp
+      sk = f32[8] get-tuple-element(s), index=0
+      sv = s32[8] get-tuple-element(s), index=1
+      kb = s32[8] bitcast-convert(sk)
+      ROOT t = (s32[8], s32[8]) tuple(kb, sv)
+    }
+  )hlo";
+  ASSERT_OK_AND_ASSIGN(m_, ParseAndReturnVerifiedModule(kTotalOrderHlo));
+  const float qnan = std::numeric_limits<float>::quiet_NaN();
+  const float inf = std::numeric_limits<float>::infinity();
+  Literal keys = LiteralUtil::CreateR1<float>(
+      {qnan, -0.0f, 1.5f, -inf, 0.0f, -2.0f, inf, -qnan});
+  CountingHloEvaluator fast_eval;
+  ASSERT_OK_AND_ASSIGN(Literal fast_res,
+                       fast_eval.Evaluate(*m_->entry_computation(), {&keys}));
+  EXPECT_EQ(fast_eval.embedded_calls, 0);
+  NoCompiledScalarHloEvaluator slow_eval;
+  ASSERT_OK_AND_ASSIGN(Literal slow_res,
+                       slow_eval.Evaluate(*m_->entry_computation(), {&keys}));
+  EXPECT_GT(slow_eval.embedded_calls, 0);
+  EXPECT_TRUE(LiteralTestUtil::Equal(slow_res, fast_res));
+
+  // Sub byte and pred bitcast converts fall back to the general evaluator.
+  for (absl::string_view fallback_hlo : {
+           absl::string_view(R"hlo(
+             HloModule m
+             cmp {
+               a = s4[] parameter(0)
+               b = s4[] parameter(1)
+               au = u4[] bitcast-convert(a)
+               bu = u4[] bitcast-convert(b)
+               ROOT lt = pred[] compare(au, bu), direction=LT
+             }
+             ENTRY main {
+               k = s4[3] constant({-1, 0, 1})
+               ROOT s = s4[3] sort(k), dimensions={0}, to_apply=cmp
+             }
+           )hlo"),
+           absl::string_view(R"hlo(
+             HloModule m
+             cmp {
+               a = pred[] parameter(0)
+               b = pred[] parameter(1)
+               au = u8[] bitcast-convert(a)
+               bu = u8[] bitcast-convert(b)
+               ROOT lt = pred[] compare(au, bu), direction=LT
+             }
+             ENTRY main {
+               k = pred[3] constant({true, false, true})
+               ROOT s = pred[3] sort(k), dimensions={0}, to_apply=cmp
+             }
+           )hlo"),
+       }) {
+    ASSERT_OK_AND_ASSIGN(m_, ParseAndReturnVerifiedModule(fallback_hlo));
+    CountingHloEvaluator fb_eval;
+    ASSERT_OK_AND_ASSIGN(Literal fb_res,
+                         fb_eval.Evaluate(*m_->entry_computation(), {}));
+    EXPECT_GT(fb_eval.embedded_calls, 0);
+    NoCompiledScalarHloEvaluator ref_eval;
+    ASSERT_OK_AND_ASSIGN(Literal ref_res,
+                         ref_eval.Evaluate(*m_->entry_computation(), {}));
+    EXPECT_TRUE(LiteralTestUtil::Equal(ref_res, fb_res));
+  }
+}
+
 TEST_F(HloEvaluatorTest, ReduceWindowSingleOpReducerIgnoresCompiledOptOut) {
   constexpr absl::string_view kHlo = R"hlo(
     HloModule m
