@@ -25,6 +25,7 @@ limitations under the License.
 #include "mlir/Interfaces/DataLayoutInterfaces.h"
 #include "mlir/Pass/Pass.h"
 #include "mlir/Pass/PassRegistry.h"
+#include "xla/mosaic/dialect/tpu/transforms/serde_version.h"
 #include "xla/mosaic/pass_boilerplate.h"
 
 namespace mlir::tpu {
@@ -40,9 +41,7 @@ struct MosaicSerdePass : public jaxlib::mlir::Pass<MosaicSerdePass, ModuleOp> {
   static constexpr llvm::StringLiteral kArgumentName = "mosaic-serde";
   static constexpr llvm::StringLiteral kPassName = "MosaicSerdePass";
 
-  // When this is bumped, we should file a TODO to update the forward-compatible
-  // version in tpu_custom_call.py in a month!
-  static constexpr int kVersion = 24;
+  static constexpr int kVersion = kMosaicSerdeVersion;
 
   MosaicSerdePass() = default;
 

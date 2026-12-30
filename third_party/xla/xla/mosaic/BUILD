@@ -108,6 +108,12 @@ cc_library(
 )
 
 cc_library(
+    name = "tpu_serde_version",
+    hdrs = ["dialect/tpu/transforms/serde_version.h"],
+    compatible_with = get_compatible_with_libtpu_portable(),
+)
+
+cc_library(
     name = "tpu_serde_pass",
     srcs = [
         "dialect/tpu/transforms/serde.cc",
@@ -119,6 +125,7 @@ cc_library(
         ":pass_boilerplate",
         ":serde",
         ":tpu_dialect",
+        ":tpu_serde_version",
         "@llvm-project//llvm:Support",
         "@llvm-project//mlir:ArithDialect",
         "@llvm-project//mlir:DataLayoutInterfaces",
