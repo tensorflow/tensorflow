@@ -1,0 +1,43 @@
+# RUN: not tf-mlir-translate -graphdef-to-mlir -tf-enable-shape-inference-on-import=false %s -tf-graph-as-function -o - 2>&1 | FileCheck %s
+
+# Verify that a _Retval node whose 'index' attribute equals the number of
+# _Retval nodes is rejected.
+
+# CHECK: _Retval node 'retval' has invalid attribute 'index' 1, expected in [0, 1)
+
+node {
+  name: "arg"
+  op: "_Arg"
+  attr {
+    key: "T"
+    value {
+      type: DT_FLOAT
+    }
+  }
+  attr {
+    key: "index"
+    value {
+      i: 0
+    }
+  }
+}
+node {
+  name: "retval"
+  op: "_Retval"
+  input: "arg"
+  attr {
+    key: "T"
+    value {
+      type: DT_FLOAT
+    }
+  }
+  attr {
+    key: "index"
+    value {
+      i: 1
+    }
+  }
+}
+versions {
+  producer: 511
+}
