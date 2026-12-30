@@ -1108,10 +1108,12 @@ def convolution(
   It is required that 1 <= N <= 3.
 
   Args:
-    input: An (N+2)-D `Tensor` of type `T`, of shape `[batch_size] +
+    input: A `Tensor` of type `T`, of shape `batch_shape +
       input_spatial_shape + [in_channels]` if data_format does not start with
-      "NC" (default), or `[batch_size, in_channels] + input_spatial_shape` if
-      data_format starts with "NC".
+      "NC" (default), or `batch_shape + [in_channels] + input_spatial_shape` if
+      data_format starts with "NC". `batch_shape` is one or more batch
+      dimensions, so the most common input is (N+2)-D with a single
+      `batch_size` dimension.
     filter: An (N+2)-D `Tensor` with the same type as `input` and shape
       `spatial_filter_shape + [in_channels, out_channels]`.
     padding: A string, either `"VALID"` or `"SAME"`. The padding algorithm.
@@ -1142,11 +1144,11 @@ def convolution(
   Returns:
     A `Tensor` with the same type as `input` of shape
 
-        `[batch_size] + output_spatial_shape + [out_channels]`
+        `batch_shape + output_spatial_shape + [out_channels]`
 
     if data_format is None or does not start with "NC", or
 
-        `[batch_size, out_channels] + output_spatial_shape`
+        `batch_shape + [out_channels] + output_spatial_shape`
 
     if data_format starts with "NC",
     where `output_spatial_shape` depends on the value of `padding`.
@@ -3519,7 +3521,12 @@ def conv3d_v1(  # pylint: disable=missing-docstring,dangerous-default-value
 
 
 conv3d_v2.__doc__ = deprecation.rewrite_argument_docstring(
-    gen_nn_ops.conv3d.__doc__, "filter", "filters")
+    gen_nn_ops.conv3d.__doc__, "filter", "filters").replace(
+        "Shape `[batch, in_depth, in_height, in_width, in_channels]`.",
+        "Shape `[batch, in_depth, in_height, in_width, in_channels]`.\n"
+        "      `tf.nn.conv3d` also accepts more than one leading batch\n"
+        "      dimension, for example `[batch_1, batch_2, in_depth,\n"
+        "      in_height, in_width, in_channels]`.")
 conv3d_v1.__doc__ = gen_nn_ops.conv3d.__doc__
 
 
