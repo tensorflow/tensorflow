@@ -13,10 +13,24 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include <gmock/gmock.h>
+#include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
+#include "absl/strings/string_view.h"
+#include "xla/tsl/lib/core/status_test_util.h"
 #include "tensorflow/core/common_runtime/kernel_benchmark_testlib.h"
+#include "tensorflow/core/framework/fake_input.h"
+#include "tensorflow/core/framework/node_def_builder.h"
 #include "tensorflow/core/framework/tensor.h"
+#include "tensorflow/core/framework/tensor_shape.h"
 #include "tensorflow/core/framework/tensor_testutil.h"
+#include "tensorflow/core/framework/types.pb.h"
 #include "tensorflow/core/graph/node_builder.h"
+#include "tensorflow/core/kernels/ops_testutil.h"
 #include "tensorflow/core/lib/random/random.h"
 #include "tensorflow/core/platform/test.h"
 #include "tensorflow/core/platform/test_benchmark.h"
@@ -270,5 +284,497 @@ void BM_SDCA_LARGE_SPARSE(::testing::benchmark::State& state) {
 BENCHMARK(BM_SDCA)->Arg(128)->Arg(256)->Arg(512)->Arg(1024);
 BENCHMARK(BM_SDCA_LARGE_DENSE)->Arg(128)->Arg(256)->Arg(512)->Arg(1024);
 BENCHMARK(BM_SDCA_LARGE_SPARSE)->Arg(128)->Arg(256)->Arg(512)->Arg(1024);
+
+namespace {
+
+using ::absl_testing::StatusIs;
+using ::testing::HasSubstr;
+
+class SdcaOptimizerOpTest : public OpsTestBase,
+                            public ::testing::WithParamInterface<std::string> {
+ protected:
+  void BuildSdcaOp(int num_sparse_features, int num_sparse_features_with_values,
+                   int num_dense_features) {
+    const std::string& op_name = GetParam();
+    const absl::string_view adaptive_attr =
+        op_name == "SdcaOptimizer" ? "adaptative" : "adaptive";
+    TF_ASSERT_OK(
+        NodeDefBuilder("sdca_op", op_name)
+            .Attr("loss_type", "logistic_loss")
+            .Attr(adaptive_attr, false)
+            .Attr("num_sparse_features", num_sparse_features)
+            .Attr("num_sparse_features_with_values",
+                  num_sparse_features_with_values)
+            .Attr("num_dense_features", num_dense_features)
+            .Attr("l1", 0.0f)
+            .Attr("l2", 1.0f)
+            .Attr("num_loss_partitions", 1)
+            .Attr("num_inner_iterations", 1)
+            .Input(FakeInput(num_sparse_features, DT_INT64))
+            .Input(FakeInput(num_sparse_features, DT_INT64))
+            .Input(FakeInput(num_sparse_features_with_values, DT_FLOAT))
+            .Input(FakeInput(num_dense_features, DT_FLOAT))
+            .Input(FakeInput(DT_FLOAT))
+            .Input(FakeInput(DT_FLOAT))
+            .Input(FakeInput(num_sparse_features, DT_INT64))
+            .Input(FakeInput(num_sparse_features, DT_FLOAT))
+            .Input(FakeInput(num_dense_features, DT_FLOAT))
+            .Input(FakeInput(DT_FLOAT))
+            .Finalize(node_def()));
+    TF_ASSERT_OK(InitOp());
+  }
+};
+
+TEST_P(SdcaOptimizerOpTest, ValidSparseAndDenseInputs) {
+  BuildSdcaOp(/*num_sparse_features=*/1,
+              /*num_sparse_features_with_values=*/1,
+              /*num_dense_features=*/1);
+  // sparse_example_indices
+  AddInputFromArray<int64_t>(TensorShape({2}), {0, 1});
+  // sparse_feature_indices
+  AddInputFromArray<int64_t>(TensorShape({2}), {0, 1});
+  // sparse_feature_values
+  AddInputFromArray<float>(TensorShape({2}), {1.0f, 2.0f});
+  // dense_features: 2 examples x 2 features
+  AddInputFromArray<float>(TensorShape({2, 2}), {1.0f, 0.5f, -0.5f, 1.0f});
+  // example_weights
+  AddInputFromArray<float>(TensorShape({2}), {1.0f, 1.0f});
+  // example_labels
+  AddInputFromArray<float>(TensorShape({2}), {1.0f, 0.0f});
+  // sparse_indices
+  AddInputFromArray<int64_t>(TensorShape({2}), {0, 1});
+  // sparse_weights (2D shape with matching element count)
+  AddInputFromArray<float>(TensorShape({1, 2}), {0.0f, 0.0f});
+  // dense_weights
+  AddInputFromArray<float>(TensorShape({2}), {0.0f, 0.0f});
+  // example_state_data
+  AddInputFromArray<float>(TensorShape({2, 4}),
+                           {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f});
+
+  TF_ASSERT_OK(RunOpKernel());
+  ASSERT_NE(GetOutput(0), nullptr);
+  ASSERT_NE(GetOutput(1), nullptr);
+  ASSERT_NE(GetOutput(2), nullptr);
+  EXPECT_EQ(GetOutput(0)->shape(), TensorShape({2, 4}));
+  EXPECT_EQ(GetOutput(1)->shape(), TensorShape({1, 2}));
+  EXPECT_EQ(GetOutput(2)->shape(), TensorShape({2}));
+}
+
+TEST_P(SdcaOptimizerOpTest, SparseIndicesLongerThanSparseWeights) {
+  BuildSdcaOp(/*num_sparse_features=*/1,
+              /*num_sparse_features_with_values=*/0,
+              /*num_dense_features=*/0);
+  // sparse_example_indices
+  AddInputFromArray<int64_t>(TensorShape({1}), {0});
+  // sparse_feature_indices
+  AddInputFromArray<int64_t>(TensorShape({1}), {2});
+  // example_weights
+  AddInputFromArray<float>(TensorShape({1}), {1.0f});
+  // example_labels
+  AddInputFromArray<float>(TensorShape({1}), {1.0f});
+  // sparse_indices has 3 elements, while sparse_weights has only 1.
+  AddInputFromArray<int64_t>(TensorShape({3}), {0, 1, 2});
+  AddInputFromArray<float>(TensorShape({1}), {0.0f});
+  // example_state_data
+  AddInputFromArray<float>(TensorShape({1, 4}), {0.0f, 0.0f, 0.0f, 0.0f});
+
+  EXPECT_THAT(
+      RunOpKernel(),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("at index 0 must have the same number of elements")));
+}
+
+TEST_P(SdcaOptimizerOpTest, SparseIndicesShorterThanSparseWeights) {
+  BuildSdcaOp(/*num_sparse_features=*/1,
+              /*num_sparse_features_with_values=*/0,
+              /*num_dense_features=*/0);
+  // sparse_example_indices
+  AddInputFromArray<int64_t>(TensorShape({1}), {0});
+  // sparse_feature_indices
+  AddInputFromArray<int64_t>(TensorShape({1}), {0});
+  // example_weights
+  AddInputFromArray<float>(TensorShape({1}), {1.0f});
+  // example_labels
+  AddInputFromArray<float>(TensorShape({1}), {1.0f});
+  // sparse_indices has 1 element, while sparse_weights has 3.
+  AddInputFromArray<int64_t>(TensorShape({1}), {0});
+  AddInputFromArray<float>(TensorShape({3}), {0.0f, 0.0f, 0.0f});
+  // example_state_data
+  AddInputFromArray<float>(TensorShape({1, 4}), {0.0f, 0.0f, 0.0f, 0.0f});
+
+  EXPECT_THAT(
+      RunOpKernel(),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("at index 0 must have the same number of elements")));
+}
+
+TEST_P(SdcaOptimizerOpTest, SparseIndicesMismatchInSecondFeatureGroup) {
+  BuildSdcaOp(/*num_sparse_features=*/2,
+              /*num_sparse_features_with_values=*/0,
+              /*num_dense_features=*/0);
+  // sparse_example_indices (2 groups)
+  AddInputFromArray<int64_t>(TensorShape({1}), {0});
+  AddInputFromArray<int64_t>(TensorShape({1}), {0});
+  // sparse_feature_indices (2 groups)
+  AddInputFromArray<int64_t>(TensorShape({1}), {0});
+  AddInputFromArray<int64_t>(TensorShape({1}), {1});
+  // example_weights
+  AddInputFromArray<float>(TensorShape({1}), {1.0f});
+  // example_labels
+  AddInputFromArray<float>(TensorShape({1}), {1.0f});
+  // sparse_indices (group 0 matches, group 1 has 2 elements vs 1 weight)
+  AddInputFromArray<int64_t>(TensorShape({1}), {0});
+  AddInputFromArray<int64_t>(TensorShape({2}), {0, 1});
+  // sparse_weights
+  AddInputFromArray<float>(TensorShape({1}), {0.0f});
+  AddInputFromArray<float>(TensorShape({1}), {0.0f});
+  // example_state_data
+  AddInputFromArray<float>(TensorShape({1, 4}), {0.0f, 0.0f, 0.0f, 0.0f});
+
+  EXPECT_THAT(
+      RunOpKernel(),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("at index 1 must have the same number of elements")));
+  EXPECT_EQ(GetOutput(1), nullptr);
+  EXPECT_EQ(GetOutput(2), nullptr);
+}
+
+TEST_P(SdcaOptimizerOpTest, EmptySparseIndicesWithNonEmptySparseWeights) {
+  BuildSdcaOp(/*num_sparse_features=*/1,
+              /*num_sparse_features_with_values=*/0,
+              /*num_dense_features=*/0);
+  // sparse_example_indices
+  AddInputFromArray<int64_t>(TensorShape({0}), {});
+  // sparse_feature_indices
+  AddInputFromArray<int64_t>(TensorShape({0}), {});
+  // example_weights
+  AddInputFromArray<float>(TensorShape({1}), {1.0f});
+  // example_labels
+  AddInputFromArray<float>(TensorShape({1}), {1.0f});
+  // sparse_indices is empty while sparse_weights has 1 element.
+  AddInputFromArray<int64_t>(TensorShape({0}), {});
+  AddInputFromArray<float>(TensorShape({1}), {0.0f});
+  // example_state_data
+  AddInputFromArray<float>(TensorShape({1, 4}), {0.0f, 0.0f, 0.0f, 0.0f});
+
+  EXPECT_THAT(
+      RunOpKernel(),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("at index 0 must have the same number of elements")));
+}
+
+TEST_P(SdcaOptimizerOpTest, NonEmptySparseIndicesWithEmptySparseWeights) {
+  BuildSdcaOp(/*num_sparse_features=*/1,
+              /*num_sparse_features_with_values=*/0,
+              /*num_dense_features=*/0);
+  // sparse_example_indices
+  AddInputFromArray<int64_t>(TensorShape({0}), {});
+  // sparse_feature_indices
+  AddInputFromArray<int64_t>(TensorShape({0}), {});
+  // example_weights
+  AddInputFromArray<float>(TensorShape({1}), {1.0f});
+  // example_labels
+  AddInputFromArray<float>(TensorShape({1}), {1.0f});
+  // sparse_indices has 1 element while sparse_weights is empty.
+  AddInputFromArray<int64_t>(TensorShape({1}), {0});
+  AddInputFromArray<float>(TensorShape({0}), {});
+  // example_state_data
+  AddInputFromArray<float>(TensorShape({1, 4}), {0.0f, 0.0f, 0.0f, 0.0f});
+
+  EXPECT_THAT(
+      RunOpKernel(),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("at index 0 must have the same number of elements")));
+}
+
+TEST_P(SdcaOptimizerOpTest, EmptySparseTensorsWithNonEmptyExamples) {
+  BuildSdcaOp(/*num_sparse_features=*/1,
+              /*num_sparse_features_with_values=*/1,
+              /*num_dense_features=*/0);
+  // Empty sparse inputs with 1 example.
+  AddInputFromArray<int64_t>(TensorShape({0}), {});
+  AddInputFromArray<int64_t>(TensorShape({0}), {});
+  AddInputFromArray<float>(TensorShape({0}), {});
+  // example_weights
+  AddInputFromArray<float>(TensorShape({1}), {1.0f});
+  // example_labels
+  AddInputFromArray<float>(TensorShape({1}), {1.0f});
+  // sparse_indices and sparse_weights are both empty.
+  AddInputFromArray<int64_t>(TensorShape({0}), {});
+  AddInputFromArray<float>(TensorShape({0}), {});
+  // example_state_data
+  AddInputFromArray<float>(TensorShape({1, 4}), {0.0f, 0.0f, 0.0f, 0.0f});
+
+  TF_ASSERT_OK(RunOpKernel());
+  ASSERT_NE(GetOutput(0), nullptr);
+  ASSERT_NE(GetOutput(1), nullptr);
+  EXPECT_EQ(GetOutput(0)->shape(), TensorShape({1, 4}));
+  EXPECT_EQ(GetOutput(1)->shape(), TensorShape({0}));
+}
+
+TEST_P(SdcaOptimizerOpTest, SparseFeatureValuesEmptyMismatch) {
+  BuildSdcaOp(/*num_sparse_features=*/1,
+              /*num_sparse_features_with_values=*/1,
+              /*num_dense_features=*/0);
+  // sparse_example_indices and sparse_feature_indices have 2 elements.
+  AddInputFromArray<int64_t>(TensorShape({2}), {0, 1});
+  AddInputFromArray<int64_t>(TensorShape({2}), {0, 1});
+  // sparse_feature_values is empty.
+  AddInputFromArray<float>(TensorShape({0}), {});
+  // example_weights
+  AddInputFromArray<float>(TensorShape({2}), {1.0f, 1.0f});
+  // example_labels
+  AddInputFromArray<float>(TensorShape({2}), {1.0f, 0.0f});
+  // sparse_indices and sparse_weights
+  AddInputFromArray<int64_t>(TensorShape({2}), {0, 1});
+  AddInputFromArray<float>(TensorShape({2}), {0.0f, 0.0f});
+  // example_state_data
+  AddInputFromArray<float>(TensorShape({2, 4}),
+                           {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f});
+
+  EXPECT_THAT(
+      RunOpKernel(),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("sparse_feature_values and sparse_example_indices at "
+                         "index 0 must have the same number of elements")));
+}
+
+TEST_P(SdcaOptimizerOpTest, SparseFeatureValuesShorterThanExampleIndices) {
+  BuildSdcaOp(/*num_sparse_features=*/1,
+              /*num_sparse_features_with_values=*/1,
+              /*num_dense_features=*/0);
+  // sparse_example_indices and sparse_feature_indices have 2 elements.
+  AddInputFromArray<int64_t>(TensorShape({2}), {0, 1});
+  AddInputFromArray<int64_t>(TensorShape({2}), {0, 1});
+  // sparse_feature_values has only 1 element.
+  AddInputFromArray<float>(TensorShape({1}), {1.0f});
+  // example_weights
+  AddInputFromArray<float>(TensorShape({2}), {1.0f, 1.0f});
+  // example_labels
+  AddInputFromArray<float>(TensorShape({2}), {1.0f, 0.0f});
+  // sparse_indices and sparse_weights
+  AddInputFromArray<int64_t>(TensorShape({2}), {0, 1});
+  AddInputFromArray<float>(TensorShape({2}), {0.0f, 0.0f});
+  // example_state_data
+  AddInputFromArray<float>(TensorShape({2, 4}),
+                           {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f});
+
+  EXPECT_THAT(
+      RunOpKernel(),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("sparse_feature_values and sparse_example_indices at "
+                         "index 0 must have the same number of elements")));
+}
+
+TEST_P(SdcaOptimizerOpTest, SparseFeatureValuesLongerThanExampleIndices) {
+  BuildSdcaOp(/*num_sparse_features=*/1,
+              /*num_sparse_features_with_values=*/1,
+              /*num_dense_features=*/0);
+  // sparse_example_indices and sparse_feature_indices have 1 element.
+  AddInputFromArray<int64_t>(TensorShape({1}), {0});
+  AddInputFromArray<int64_t>(TensorShape({1}), {0});
+  // sparse_feature_values has 3 elements.
+  AddInputFromArray<float>(TensorShape({3}), {1.0f, 2.0f, 3.0f});
+  // example_weights
+  AddInputFromArray<float>(TensorShape({1}), {1.0f});
+  // example_labels
+  AddInputFromArray<float>(TensorShape({1}), {1.0f});
+  // sparse_indices and sparse_weights
+  AddInputFromArray<int64_t>(TensorShape({1}), {0});
+  AddInputFromArray<float>(TensorShape({1}), {0.0f});
+  // example_state_data
+  AddInputFromArray<float>(TensorShape({1, 4}), {0.0f, 0.0f, 0.0f, 0.0f});
+
+  EXPECT_THAT(
+      RunOpKernel(),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("sparse_feature_values and sparse_example_indices at "
+                         "index 0 must have the same number of elements")));
+}
+
+TEST_P(SdcaOptimizerOpTest, DenseFeaturesFewerRowsThanExamples) {
+  BuildSdcaOp(/*num_sparse_features=*/0,
+              /*num_sparse_features_with_values=*/0,
+              /*num_dense_features=*/1);
+  // dense_features has 1 row, while there are 2 examples.
+  AddInputFromArray<float>(TensorShape({1, 2}), {1.0f, 2.0f});
+  // example_weights
+  AddInputFromArray<float>(TensorShape({2}), {1.0f, 1.0f});
+  // example_labels
+  AddInputFromArray<float>(TensorShape({2}), {1.0f, 0.0f});
+  // dense_weights
+  AddInputFromArray<float>(TensorShape({2}), {0.0f, 0.0f});
+  // example_state_data
+  AddInputFromArray<float>(TensorShape({2, 4}),
+                           {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f});
+
+  EXPECT_THAT(
+      RunOpKernel(),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Dense features at index 0 must have 2 rows")));
+}
+
+TEST_P(SdcaOptimizerOpTest, DenseFeaturesMoreRowsThanExamples) {
+  BuildSdcaOp(/*num_sparse_features=*/0,
+              /*num_sparse_features_with_values=*/0,
+              /*num_dense_features=*/1);
+  // dense_features has 3 rows, while there are 2 examples.
+  AddInputFromArray<float>(TensorShape({3, 2}),
+                           {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f});
+  // example_weights
+  AddInputFromArray<float>(TensorShape({2}), {1.0f, 1.0f});
+  // example_labels
+  AddInputFromArray<float>(TensorShape({2}), {1.0f, 0.0f});
+  // dense_weights
+  AddInputFromArray<float>(TensorShape({2}), {0.0f, 0.0f});
+  // example_state_data
+  AddInputFromArray<float>(TensorShape({2, 4}),
+                           {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f});
+
+  EXPECT_THAT(
+      RunOpKernel(),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Dense features at index 0 must have 2 rows")));
+}
+
+TEST_P(SdcaOptimizerOpTest, DenseFeaturesMismatchInSecondFeatureGroup) {
+  BuildSdcaOp(/*num_sparse_features=*/0,
+              /*num_sparse_features_with_values=*/0,
+              /*num_dense_features=*/2);
+  // dense_features: group 0 has 2 rows (matches), group 1 has 1 row.
+  AddInputFromArray<float>(TensorShape({2, 1}), {1.0f, 2.0f});
+  AddInputFromArray<float>(TensorShape({1, 1}), {1.0f});
+  // example_weights
+  AddInputFromArray<float>(TensorShape({2}), {1.0f, 1.0f});
+  // example_labels
+  AddInputFromArray<float>(TensorShape({2}), {1.0f, 0.0f});
+  // dense_weights
+  AddInputFromArray<float>(TensorShape({1}), {0.0f});
+  AddInputFromArray<float>(TensorShape({1}), {0.0f});
+  // example_state_data
+  AddInputFromArray<float>(TensorShape({2, 4}),
+                           {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f});
+
+  EXPECT_THAT(
+      RunOpKernel(),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Dense features at index 1 must have 2 rows")));
+}
+
+TEST_P(SdcaOptimizerOpTest, DenseFeaturesFewerColumnsThanWeights) {
+  BuildSdcaOp(/*num_sparse_features=*/0,
+              /*num_sparse_features_with_values=*/0,
+              /*num_dense_features=*/1);
+  // dense_features has 1 column, while dense_weights has 4 parameters.
+  AddInputFromArray<float>(TensorShape({2, 1}), {1.0f, 2.0f});
+  // example_weights
+  AddInputFromArray<float>(TensorShape({2}), {1.0f, 1.0f});
+  // example_labels
+  AddInputFromArray<float>(TensorShape({2}), {1.0f, 0.0f});
+  // dense_weights
+  AddInputFromArray<float>(TensorShape({4}), {0.0f, 0.0f, 0.0f, 0.0f});
+  // example_state_data
+  AddInputFromArray<float>(TensorShape({2, 4}),
+                           {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f});
+
+  EXPECT_THAT(
+      RunOpKernel(),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Dense features at index 0 must have 4 columns")));
+}
+
+TEST_P(SdcaOptimizerOpTest, DenseFeaturesMoreColumnsThanWeights) {
+  BuildSdcaOp(/*num_sparse_features=*/0,
+              /*num_sparse_features_with_values=*/0,
+              /*num_dense_features=*/1);
+  // dense_features has 3 columns, while dense_weights has 2 parameters.
+  AddInputFromArray<float>(TensorShape({2, 3}),
+                           {1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f});
+  // example_weights
+  AddInputFromArray<float>(TensorShape({2}), {1.0f, 1.0f});
+  // example_labels
+  AddInputFromArray<float>(TensorShape({2}), {1.0f, 0.0f});
+  // dense_weights
+  AddInputFromArray<float>(TensorShape({2}), {0.0f, 0.0f});
+  // example_state_data
+  AddInputFromArray<float>(TensorShape({2, 4}),
+                           {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f});
+
+  EXPECT_THAT(
+      RunOpKernel(),
+      StatusIs(
+          absl::StatusCode::kInvalidArgument,
+          HasSubstr("More dense features than we have parameters for: 3")));
+}
+
+TEST_P(SdcaOptimizerOpTest, ZeroExamplesWithMatchingEmptyDenseFeatures) {
+  BuildSdcaOp(/*num_sparse_features=*/0,
+              /*num_sparse_features_with_values=*/0,
+              /*num_dense_features=*/1);
+  // dense_features has 0 rows matching 0 examples.
+  AddInputFromArray<float>(TensorShape({0, 2}), {});
+  // example_weights
+  AddInputFromArray<float>(TensorShape({0}), {});
+  // example_labels
+  AddInputFromArray<float>(TensorShape({0}), {});
+  // dense_weights
+  AddInputFromArray<float>(TensorShape({2}), {0.0f, 0.0f});
+  // example_state_data
+  AddInputFromArray<float>(TensorShape({0, 4}), {});
+
+  TF_ASSERT_OK(RunOpKernel());
+  ASSERT_NE(GetOutput(0), nullptr);
+  ASSERT_NE(GetOutput(1), nullptr);
+  EXPECT_EQ(GetOutput(0)->shape(), TensorShape({0, 4}));
+  EXPECT_EQ(GetOutput(1)->shape(), TensorShape({2}));
+}
+
+TEST_P(SdcaOptimizerOpTest, ZeroExamplesWithNonEmptyDenseFeatures) {
+  BuildSdcaOp(/*num_sparse_features=*/0,
+              /*num_sparse_features_with_values=*/0,
+              /*num_dense_features=*/1);
+  // dense_features has 1 row, while there are 0 examples.
+  AddInputFromArray<float>(TensorShape({1, 2}), {1.0f, 2.0f});
+  // example_weights
+  AddInputFromArray<float>(TensorShape({0}), {});
+  // example_labels
+  AddInputFromArray<float>(TensorShape({0}), {});
+  // dense_weights
+  AddInputFromArray<float>(TensorShape({2}), {0.0f, 0.0f});
+  // example_state_data
+  AddInputFromArray<float>(TensorShape({0, 4}), {});
+
+  EXPECT_THAT(
+      RunOpKernel(),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Dense features at index 0 must have 0 rows")));
+}
+
+TEST_P(SdcaOptimizerOpTest, NonZeroExamplesWithZeroRowDenseFeatures) {
+  BuildSdcaOp(/*num_sparse_features=*/0,
+              /*num_sparse_features_with_values=*/0,
+              /*num_dense_features=*/1);
+  // dense_features has 0 rows, while there are 2 examples.
+  AddInputFromArray<float>(TensorShape({0, 2}), {});
+  // example_weights
+  AddInputFromArray<float>(TensorShape({2}), {1.0f, 1.0f});
+  // example_labels
+  AddInputFromArray<float>(TensorShape({2}), {1.0f, 0.0f});
+  // dense_weights
+  AddInputFromArray<float>(TensorShape({2}), {0.0f, 0.0f});
+  // example_state_data
+  AddInputFromArray<float>(TensorShape({2, 4}),
+                           {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f});
+
+  EXPECT_THAT(
+      RunOpKernel(),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Dense features at index 0 must have 2 rows")));
+}
+
+INSTANTIATE_TEST_SUITE_P(SdcaOps, SdcaOptimizerOpTest,
+                         ::testing::Values("SdcaOptimizer", "SdcaOptimizerV2"));
+
+}  // namespace
 
 }  // namespace tensorflow
