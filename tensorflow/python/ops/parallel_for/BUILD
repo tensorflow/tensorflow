@@ -258,6 +258,7 @@ cuda_py_strict_test(
         "//tensorflow/python/framework:ops",
         "//tensorflow/python/framework:test_lib",
         "//tensorflow/python/ops:array_ops",
+        "//tensorflow/python/ops:array_ops_gen",
         "//tensorflow/python/ops:array_ops_stack",
         "//tensorflow/python/ops:math_ops",
         "//tensorflow/python/ops:nn",
