@@ -564,6 +564,7 @@ cc_test(
     ],
     deps = [
         ":framework_stable",
+        "//tensorflow/compiler/mlir/lite/core/api:error_reporter",
         "//tensorflow/lite:framework",
         "//tensorflow/lite:util",
         "//tensorflow/lite/c:c_api_types",

@@ -17,16 +17,20 @@ limitations under the License.
 
 #include <algorithm>
 #include <array>
+#include <cstdarg>
 #include <cstddef>
+#include <cstdio>
 #include <cstring>
 #include <functional>
 #include <memory>
 #include <numeric>
+#include <string>
 #include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/log/check.h"
+#include "tensorflow/compiler/mlir/lite/core/api/error_reporter.h"
 #include "tensorflow/lite/c/c_api_types.h"
 #include "tensorflow/lite/core/c/common.h"
 #include "tensorflow/lite/core/interpreter.h"
@@ -46,7 +50,128 @@ namespace {
 
 using testing::ElementsAre;
 using testing::ElementsAreArray;
+using testing::HasSubstr;
 using testing::Not;
+
+constexpr char kCustomOpInstructions[] =
+    "See instructions: https://developers.google.com/edge/litert/conversion/"
+    "tensorflow/ops_custom";
+constexpr char kMediaPipeHint[] =
+    "This is a MediaPipe custom op. Run the model with MediaPipe Tasks, or "
+    "register MediaPipe's custom ops with the interpreter.";
+
+class RecordingErrorReporter : public ErrorReporter {
+ public:
+  int Report(const char* format, va_list args) override {
+    char buffer[1024];
+    const int length = std::vsnprintf(buffer, sizeof(buffer), format, args);
+    if (length >= 0) {
+      message_.append(buffer).push_back('\n');
+    }
+    return length;
+  }
+
+  const std::string& message() const { return message_; }
+
+ private:
+  std::string message_;
+};
+
+class UnresolvedOpPrepareTest : public testing::Test {
+ protected:
+  void AllocateWithUnresolvedOp(const char* name, bool wrap = false) {
+    TfLiteOperator wrapper{};
+    Interpreter interpreter(&reporter_);
+    Subgraph& subgraph = interpreter.primary_subgraph();
+    TfLiteRegistration registration = CreateUnresolvedCustomOp(name);
+    if (wrap) {
+      // The referenced node can prepare on its own. It has an invoke
+      // implementation and uses the default null prepare callback.
+      TfLiteRegistration referenced_registration = registration;
+      referenced_registration.invoke = [](TfLiteContext*, TfLiteNode*) {
+        return kTfLiteOk;
+      };
+      ASSERT_EQ(subgraph.AddNodeWithParameters(
+                    /*inputs=*/{}, /*outputs=*/{}, /*intermediates=*/{},
+                    /*init_data=*/nullptr, /*init_data_size=*/0,
+                    /*builtin_data=*/nullptr, &referenced_registration,
+                    &wrapper.node_index),
+                kTfLiteOk);
+      registration.registration_external = &wrapper;
+    }
+    ASSERT_EQ(subgraph.AddNodeWithParameters(
+                  /*inputs=*/{}, /*outputs=*/{}, /*intermediates=*/{},
+                  /*init_data=*/nullptr, /*init_data_size=*/0,
+                  /*builtin_data=*/nullptr, &registration),
+              kTfLiteOk);
+
+    EXPECT_EQ(interpreter.AllocateTensors(), kTfLiteUnresolvedOps);
+  }
+
+  RecordingErrorReporter reporter_;
+};
+
+TEST_F(UnresolvedOpPrepareTest, CustomOpReportsInstructions) {
+  ASSERT_NO_FATAL_FAILURE(AllocateWithUnresolvedOp("MyCustomOp"));
+
+  EXPECT_THAT(reporter_.message(),
+              HasSubstr("Encountered unresolved custom op: MyCustomOp.\n"));
+  EXPECT_THAT(reporter_.message(), HasSubstr(kCustomOpInstructions));
+  EXPECT_THAT(reporter_.message(), Not(HasSubstr("MediaPipe")));
+}
+
+TEST_F(UnresolvedOpPrepareTest, UnnamedCustomOpReportsInstructions) {
+  ASSERT_NO_FATAL_FAILURE(AllocateWithUnresolvedOp(nullptr));
+
+  EXPECT_THAT(reporter_.message(),
+              HasSubstr("Encountered unresolved custom op: UnknownOp.\n"));
+  EXPECT_THAT(reporter_.message(), HasSubstr(kCustomOpInstructions));
+  EXPECT_THAT(reporter_.message(), Not(HasSubstr("MediaPipe")));
+}
+
+TEST_F(UnresolvedOpPrepareTest, SelectTensorFlowOpReportsFlexInstructions) {
+  ASSERT_NO_FATAL_FAILURE(AllocateWithUnresolvedOp("FlexAddV2"));
+
+  EXPECT_THAT(reporter_.message(), HasSubstr("Select TensorFlow op(s)"));
+  EXPECT_THAT(reporter_.message(),
+              HasSubstr("See instructions: "
+                        "https://developers.google.com/edge/litert/conversion/"
+                        "tensorflow/ops_select"));
+  EXPECT_THAT(reporter_.message(), Not(HasSubstr(kCustomOpInstructions)));
+  EXPECT_THAT(reporter_.message(), Not(HasSubstr("MediaPipe")));
+}
+
+TEST_F(UnresolvedOpPrepareTest, WrappedMediaPipeOpReportsHint) {
+  ASSERT_NO_FATAL_FAILURE(
+      AllocateWithUnresolvedOp("Convolution2DTransposeBias", /*wrap=*/true));
+
+  EXPECT_THAT(reporter_.message(),
+              HasSubstr(std::string("Encountered unresolved custom op: "
+                                    "Convolution2DTransposeBias. ") +
+                        kMediaPipeHint));
+  EXPECT_THAT(reporter_.message(), HasSubstr(kCustomOpInstructions));
+}
+
+class UnresolvedMediaPipeOpPrepareTest
+    : public UnresolvedOpPrepareTest,
+      public testing::WithParamInterface<const char*> {};
+
+TEST_P(UnresolvedMediaPipeOpPrepareTest, ReportsHint) {
+  ASSERT_NO_FATAL_FAILURE(AllocateWithUnresolvedOp(GetParam()));
+
+  EXPECT_THAT(reporter_.message(),
+              HasSubstr(std::string("Encountered unresolved custom op: ") +
+                        GetParam() + ". " + kMediaPipeHint));
+  EXPECT_THAT(reporter_.message(), HasSubstr(kCustomOpInstructions));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    MediaPipe, UnresolvedMediaPipeOpPrepareTest,
+    testing::Values("Convolution2DTransposeBias", "Landmarks2TransformMatrix",
+                    "MaxPoolingWithArgmax2D", "MaxUnpooling2D", "Resampler",
+                    "TransformLandmarks", "TransformTensor",
+                    "TransformTensorBilinear"),
+    [](const testing::TestParamInfo<const char*>& info) { return info.param; });
 
 TEST(RemoveUnusedInputs, NothingToRemove) {
   Interpreter interpreter;
