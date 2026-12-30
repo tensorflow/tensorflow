@@ -1,0 +1,45 @@
+// RUN: gpu_fusion_to_mlir %s |\
+// RUN:   emitters_opt --xla-test-optimize | FileCheck %s
+// RUN: cpu_fusion_to_mlir %s |\
+// RUN:   emitters_opt --xla-test-optimize | FileCheck %s
+// RUN: gpu_test_correctness %s
+// RUN: cpu_test_correctness %s
+
+fusion {
+  s8_a = s8[16] parameter(0)
+  s8_b = s8[16] parameter(1)
+  u8_a = u8[16] parameter(2)
+  u8_b = u8[16] parameter(3)
+  s16_a = s16[16] parameter(4)
+  s16_b = s16[16] parameter(5)
+  u16_a = u16[16] parameter(6)
+  u16_b = u16[16] parameter(7)
+  s32_a = s32[16] parameter(8)
+  s32_b = s32[16] parameter(9)
+  u32_a = u32[16] parameter(10)
+  u32_b = u32[16] parameter(11)
+  s64_a = s64[16] parameter(12)
+  s64_b = s64[16] parameter(13)
+  u64_a = u64[16] parameter(14)
+  u64_b = u64[16] parameter(15)
+  r_s8 = s8[16] mulhi(s8_a, s8_b)
+  r_u8 = u8[16] mulhi(u8_a, u8_b)
+  r_s16 = s16[16] mulhi(s16_a, s16_b)
+  r_u16 = u16[16] mulhi(u16_a, u16_b)
+  r_s32 = s32[16] mulhi(s32_a, s32_b)
+  r_u32 = u32[16] mulhi(u32_a, u32_b)
+  r_s64 = s64[16] mulhi(s64_a, s64_b)
+  r_u64 = u64[16] mulhi(u64_a, u64_b)
+  ROOT tuple = (s8[16], u8[16], s16[16], u16[16], s32[16], u32[16], s64[16], u64[16])
+      tuple(r_s8, r_u8, r_s16, r_u16, r_s32, r_u32, r_s64, r_u64)
+}
+
+// CHECK-DAG: %{{[^,]+}}, %[[S8:[^ ]+]] = arith.mulsi_extended %{{.*}}, %{{.*}} : i8
+// CHECK-DAG: %{{[^,]+}}, %[[U8:[^ ]+]] = arith.mului_extended %{{.*}}, %{{.*}} : i8
+// CHECK-DAG: %{{[^,]+}}, %[[S16:[^ ]+]] = arith.mulsi_extended %{{.*}}, %{{.*}} : i16
+// CHECK-DAG: %{{[^,]+}}, %[[U16:[^ ]+]] = arith.mului_extended %{{.*}}, %{{.*}} : i16
+// CHECK-DAG: %{{[^,]+}}, %[[S32:[^ ]+]] = arith.mulsi_extended %{{.*}}, %{{.*}} : i32
+// CHECK-DAG: %{{[^,]+}}, %[[U32:[^ ]+]] = arith.mului_extended %{{.*}}, %{{.*}} : i32
+// CHECK-DAG: %{{[^,]+}}, %[[S64:[^ ]+]] = arith.mulsi_extended %{{.*}}, %{{.*}} : i64
+// CHECK-DAG: %{{[^,]+}}, %[[U64:[^ ]+]] = arith.mului_extended %{{.*}}, %{{.*}} : i64
+// CHECK: return %[[S8]], %[[U8]], %[[S16]], %[[U16]], %[[S32]], %[[U32]], %[[S64]], %[[U64]]
