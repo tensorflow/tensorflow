@@ -16,6 +16,7 @@ limitations under the License.
 // See docs in ../ops/image_ops.cc
 
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
@@ -29,7 +30,6 @@ limitations under the License.
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
-#include "xla/tsl/util/byte_swap_array.h"
 #include "tensorflow/core/framework/bounds_check.h"
 #include "tensorflow/core/framework/op_kernel.h"
 #include "tensorflow/core/framework/op_requires.h"
@@ -47,7 +47,9 @@ limitations under the License.
 #include "tensorflow/core/platform/byte_order.h"
 #include "tensorflow/core/platform/logging.h"
 #include "tensorflow/core/platform/tstring.h"
+#include "tensorflow/core/util/overflow.h"
 #include "tsl/profiler/lib/traceme.h"
+#include "xla/tsl/util/byte_swap_array.h"
 
 namespace tensorflow {
 namespace {
@@ -246,9 +248,11 @@ class DecodeImageV2Op : public OpKernel {
     const absl::string_view input = contents.scalar<tstring>()();
     OP_REQUIRES(context, !input.empty(),
                 absl::InvalidArgumentError("Input is empty."));
-    OP_REQUIRES(context, input.size() <= std::numeric_limits<int>::max(),
-                absl::InvalidArgumentError(absl::StrCat(
-                    "Input contents are too large for int: ", input.size())));
+    OP_REQUIRES(
+        context,
+        input.size() <= static_cast<size_t>(std::numeric_limits<int>::max()),
+        absl::InvalidArgumentError(absl::StrCat(
+            "Input contents are too large for int: ", input.size())));
 
     const FileFormat format = ClassifyFileFormat(input);
 
@@ -530,10 +534,17 @@ class DecodeImageV2Op : public OpKernel {
     int64_t buffer_size = 0;
     std::string error_string;
     uint8_t* buffer = gif::Decode(
-        input.data(), input.size(),
+        input.data(), static_cast<int>(input.size()),
         [&](int num_frames, int width, int height, int channels) -> uint8_t* {
-          buffer_size =
-              static_cast<int64_t>(num_frames) * height * width * channels;
+          const int64_t row_bytes = MultiplyWithoutOverflow(width, channels);
+          const int64_t frame_bytes =
+              MultiplyWithoutOverflow(row_bytes, height);
+          buffer_size = MultiplyWithoutOverflow(frame_bytes, num_frames);
+          if (buffer_size < 0) {
+            context->SetStatus(
+                absl::InvalidArgumentError("GIF output size overflow"));
+            return nullptr;
+          }
 
           // Post-decode bound on the *final* TF output tensor only. gif::Decode
           // calls DGifSlurp before this callback, so giflib may already have

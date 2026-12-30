@@ -15,7 +15,10 @@ limitations under the License.
 
 #include "tensorflow/core/lib/gif/gif_io.h"
 
+#include <cstdint>
 #include <memory>
+#include <string>
+#include <vector>
 
 #include "tensorflow/core/lib/png/png_io.h"
 #include "tensorflow/core/platform/env.h"
@@ -118,6 +121,72 @@ TEST(GifTest, Gif) {
   for (const auto& tc : testcases) {
     TestDecodeGif(env, tc);
   }
+}
+
+TEST(GifTest, InvalidLengthsAndTruncatedHeaderDoNotAllocate) {
+  const std::string gif = MakeGifWithLogicalScreen(1, 1);
+  // Five bytes end inside the signature, 17 inside the global color table.
+  for (int size : {-1, 0, 5, 17}) {
+    SCOPED_TRACE(size);
+    std::string error;
+    auto unexpected_allocation = [](int, int, int, int) -> uint8_t* {
+      ADD_FAILURE() << "Unexpected GIF allocation";
+      return nullptr;
+    };
+    EXPECT_EQ(Decode(gif.data(), size, unexpected_allocation, &error), nullptr);
+    EXPECT_NE(error.find("failed to open gif file"), std::string::npos);
+  }
+}
+
+TEST(GifTest, MissingTrailerPreservesCompleteFrame) {
+  std::string gif = MakeGifWithLogicalScreen(1, 1);
+  gif.pop_back();
+  std::string error;
+  std::unique_ptr<uint8_t[]> pixels;
+  ASSERT_NE(DecodeInMemory(gif, &error, &pixels), nullptr) << error;
+  EXPECT_NE(error.find("failed to slurp"), std::string::npos);
+  for (int i = 0; i < 3; ++i) EXPECT_EQ(pixels[i], 0);
+}
+
+TEST(GifTest, PartialFramesInheritBothRowsFromPreviousFrame) {
+  const uint8_t gif[] = {
+      'G', 'I', 'F',  '8',  '9',  'a',  2, 0, 2, 0, 0x80, 0, 0,  // 2x2 screen.
+      0,   0,   0,    255,  255,  255,               // Black and white.
+      ',', 0,   0,    0,    0,    2,    0, 2, 0, 0,  // Full white frame.
+      2,   4,   0x0c, 0xc3, 0x30, 0x05, 0,           // LZW data.
+      ',', 1,   0,    1,    0,    1,    0, 1, 0, 0,  // Black bottom right.
+      2,   2,   0x44, 1,    0,                       // LZW data.
+      ',', 0,   0,    0,    0,    1,    0, 1, 0, 0,  // Black top left.
+      2,   2,   0x44, 1,    0,    ';',
+  };
+  std::string error;
+  std::vector<uint8_t> pixels;
+  auto allocate = [&](int n, int w, int h, int c) {
+    EXPECT_EQ(n, 3);
+    EXPECT_EQ(w, 2);
+    EXPECT_EQ(h, 2);
+    EXPECT_EQ(c, 3);
+    pixels.resize(n * w * h * c, 42);
+    return pixels.data();
+  };
+  ASSERT_NE(Decode(gif, sizeof(gif), allocate, &error), nullptr) << error;
+  EXPECT_TRUE(error.empty()) << error;
+  const uint8_t expected[] = {255, 255, 255, 255, 255, 255,
+                              255, 0,   0,   255, 255, 0};
+  ASSERT_EQ(pixels.size(), 36);
+  for (int i = 0; i < 36; ++i) {
+    EXPECT_EQ(pixels[i], expected[i / 3]) << "byte " << i;
+  }
+}
+
+TEST(GifTest, LogicalScreenRgbSizeExceedingUint32IsRejected) {
+  // 43691 * 32768 * 3 is 2^32 + 32768, small if truncated to 32 bits.
+  std::string error;
+  std::unique_ptr<uint8_t[]> pixels;
+  EXPECT_EQ(
+      DecodeInMemory(MakeGifWithLogicalScreen(43691, 32768), &error, &pixels),
+      nullptr);
+  EXPECT_NE(error.find("logical screen too large"), std::string::npos) << error;
 }
 
 TEST(GifTest, HugeLogicalScreenRejectedBeforeSlurp) {

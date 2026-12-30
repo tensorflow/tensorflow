@@ -18,34 +18,33 @@ limitations under the License.
 #include "tensorflow/core/lib/gif/gif_io.h"
 
 #include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <limits>
 
 #include "absl/strings/str_cat.h"
+#include "absl/types/span.h"
 #include "gif_lib.h"  // from @gif
 #include "tensorflow/core/lib/gtl/cleanup.h"
 #include "tensorflow/core/platform/gif.h"
 #include "tensorflow/core/platform/logging.h"
 #include "tensorflow/core/platform/mem.h"
 #include "tensorflow/core/platform/types.h"
+#include "tensorflow/core/util/overflow.h"
 
 namespace tensorflow {
 namespace gif {
 
-struct InputBufferInfo {
-  const uint8_t* buf;
-  int bytes_left;
-};
+using InputBuffer = absl::Span<const uint8_t>;
 
 int input_callback(GifFileType* gif_file, GifByteType* buf, int size) {
-  InputBufferInfo* const info =
-      reinterpret_cast<InputBufferInfo*>(gif_file->UserData);
-  if (info != nullptr) {
-    if (size > info->bytes_left) size = info->bytes_left;
-    memcpy(buf, info->buf, size);
-    info->buf += size;
-    info->bytes_left -= size;
-    return size;
-  }
-  return 0;
+  auto* input = static_cast<InputBuffer*>(gif_file->UserData);
+  if (input == nullptr || size <= 0 || input->empty()) return 0;
+  const size_t count = std::min(static_cast<size_t>(size), input->size());
+  std::memcpy(buf, input->data(), count);
+  input->remove_prefix(count);
+  return static_cast<int>(count);
 }
 
 static const char* GifErrorStringNonNull(int error_code) {
@@ -61,7 +60,12 @@ uint8_t* Decode(
     const std::function<uint8_t*(int, int, int, int)>& allocate_output,
     std::string* error_string, bool expand_animations) {
   int error_code = D_GIF_SUCCEEDED;
-  InputBufferInfo info = {reinterpret_cast<const uint8_t*>(srcdata), datasize};
+  if (datasize <= 0 || srcdata == nullptr) {
+    *error_string = "failed to open gif file: invalid input buffer";
+    return nullptr;
+  }
+  InputBuffer info(static_cast<const uint8_t*>(srcdata),
+                   static_cast<size_t>(datasize));
   /// NOTE: After this, gif file is mostly not initialized!
   GifFileType* gif_file =
       DGifOpen(static_cast<void*>(&info), &input_callback, &error_code);
@@ -88,8 +92,9 @@ uint8_t* Decode(
   {
     const int64_t screen_w = static_cast<int64_t>(gif_file->SWidth);
     const int64_t screen_h = static_cast<int64_t>(gif_file->SHeight);
-    const int64_t screen_bytes = screen_w * screen_h * 3;
-    if (screen_bytes >= (1LL << 30)) {
+    const int64_t screen_bytes =
+        MultiplyWithoutOverflow(MultiplyWithoutOverflow(screen_w, screen_h), 3);
+    if (screen_bytes < 0 || screen_bytes >= (1LL << 30)) {
       *error_string = absl::StrCat(
           "GIF logical screen too large: ", gif_file->SWidth, "x",
           gif_file->SHeight, ". Canvas must be less than 2^30 bytes (RGB)");
@@ -131,11 +136,21 @@ uint8_t* Decode(
   const int channel = 3;
   if (!expand_animations) target_num_frames = 1;
 
+  const int64_t row_bytes = MultiplyWithoutOverflow(width, channel);
+  const int64_t frame_bytes = MultiplyWithoutOverflow(row_bytes, height);
+  const int64_t total_bytes =
+      MultiplyWithoutOverflow(frame_bytes, target_num_frames);
+  if (total_bytes < 0 ||
+      static_cast<uint64_t>(total_bytes) > std::numeric_limits<size_t>::max()) {
+    *error_string = "GIF output size overflow";
+    return nullptr;
+  }
+
   uint8_t* const dstdata =
       allocate_output(target_num_frames, width, height, channel);
   if (!dstdata) return nullptr;
   for (int64_t k = 0; k < target_num_frames; k++) {
-    uint8_t* this_dst = dstdata + k * width * channel * height;
+    uint8_t* this_dst = dstdata + k * frame_bytes;
 
     SavedImage* this_image = &gif_file->SavedImages[k];
     GifImageDesc* img_desc = &this_image->ImageDesc;
@@ -153,16 +168,8 @@ uint8_t* Decode(
     int imgBottom = img_desc->Top + img_desc->Height;
 
     if (k > 0) {
-      uint8_t* last_dst = dstdata + (k - 1) * width * channel * height;
-      for (int64_t i = 0; i < height; ++i) {
-        uint8_t* p_dst = this_dst + i * width * channel;
-        uint8_t* l_dst = last_dst + i * width * channel;
-        for (int64_t j = 0; j < width; ++j) {
-          p_dst[j * channel + 0] = l_dst[j * channel + 0];
-          p_dst[j * channel + 1] = l_dst[j * channel + 1];
-          p_dst[j * channel + 2] = l_dst[j * channel + 2];
-        }
-      }
+      std::memcpy(this_dst, this_dst - frame_bytes,
+                  static_cast<size_t>(frame_bytes));
     }
 
     if (img_desc->Left != 0 || img_desc->Top != 0 || img_desc->Width != width ||
@@ -170,14 +177,7 @@ uint8_t* Decode(
       // If the first frame does not fill the entire canvas then fill the
       // unoccupied canvas with zeros (black).
       if (k == 0) {
-        for (int64_t i = 0; i < height; ++i) {
-          uint8_t* p_dst = this_dst + i * width * channel;
-          for (int64_t j = 0; j < width; ++j) {
-            p_dst[j * channel + 0] = 0;
-            p_dst[j * channel + 1] = 0;
-            p_dst[j * channel + 2] = 0;
-          }
-        }
+        std::memset(this_dst, 0, static_cast<size_t>(frame_bytes));
       }
 
       imgLeft = std::max(imgLeft, 0);
@@ -195,7 +195,7 @@ uint8_t* Decode(
     }
 
     for (int64_t i = imgTop; i < imgBottom; ++i) {
-      uint8_t* p_dst = this_dst + i * width * channel;
+      uint8_t* p_dst = this_dst + i * row_bytes;
       for (int64_t j = imgLeft; j < imgRight; ++j) {
         GifByteType color_index =
             this_image->RasterBits[(i - img_desc->Top) * (img_desc->Width) +
