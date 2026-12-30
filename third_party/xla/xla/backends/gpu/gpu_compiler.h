@@ -200,6 +200,8 @@ class GpuCompiler : public LLVMCompiler {
     return absl::OkStatus();
   }
 
+  MlirContextPool& mlir_context_pool() { return mlir_context_pool_; }
+
  private:
   struct CompileResultWithMetadata {
     BackendCompileResult backend_result;
@@ -306,6 +308,12 @@ class GpuCompiler : public LLVMCompiler {
   MlirContextPool mlir_context_pool_;
   // Reused across AOT compilations that opt in via GpuAotCompilationOptions.
   SharedKernelCache shared_kernel_cache_{/*max_entries=*/4096};
+
+  // Tracks active config-assigner invocations and serializes check-and-clear on
+  // `mlir_context_pool_` so a newly entering invocation cannot race with the
+  // previous last exiter calling Clear().
+  absl::Mutex active_config_assigners_mu_;
+  int active_config_assigners_ ABSL_GUARDED_BY(active_config_assigners_mu_) = 0;
 };
 
 }  // namespace gpu

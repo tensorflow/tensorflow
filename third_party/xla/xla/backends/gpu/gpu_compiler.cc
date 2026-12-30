@@ -29,6 +29,7 @@ limitations under the License.
 #include "absl/base/call_once.h"
 #include "absl/base/casts.h"
 #include "absl/base/nullability.h"
+#include "absl/cleanup/cleanup.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/container/inlined_vector.h"
@@ -2044,6 +2045,17 @@ absl::Status GpuCompiler::OptimizeHloModule(
   DumpHloModuleIfEnabled(*hlo_module, "before_config_assignment");
 
   {
+    {
+      absl::MutexLock lock(active_config_assigners_mu_);
+      ++active_config_assigners_;
+    }
+    absl::Cleanup clear_mlir_context_pool = [this] {
+      absl::MutexLock lock(active_config_assigners_mu_);
+      if (--active_config_assigners_ == 0) {
+        mlir_context_pool_.Clear();
+      }
+    };
+
     HloPassPipeline pipeline("config-assigner", compilation_stats);
     ABSL_RETURN_IF_ERROR(AddConfigAssignerPass(
         &pipeline, hlo_module, gpu_version, options, thread_pool.get_mutable(),
@@ -2051,7 +2063,6 @@ absl::Status GpuCompiler::OptimizeHloModule(
         mlir_context, ShapeSizeBytesFunction(), options.key_value_store));
 
     ABSL_RETURN_IF_ERROR(pipeline.Run(hlo_module).status());
-    mlir_context_pool_.Clear();
   }
 
   {
