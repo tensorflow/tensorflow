@@ -13,6 +13,7 @@
 // limitations under the License.
 // ==============================================================================
 // RUN: tf-opt %s -pass-pipeline='builtin.module(tf-executor-convert-control-to-data-outputs{composite-tpuexecute-side-effects})' -split-input-file -verify-diagnostics | FileCheck %s
+// RUN: tf-opt %s -pass-pipeline='builtin.module(tf-executor-convert-control-to-data-outputs)' -split-input-file -verify-diagnostics | FileCheck %s --check-prefix=NOCOMPOSITE
 
 !tf_res = tensor<!tf_type.resource<tensor<f32>>>
 
@@ -204,6 +205,8 @@ func.func @multiple_callers(%arg0: !tf_res, %arg1: tensor<f32>) {
 
 // CHECK-LABEL: func @nested_loop_while_body_inner
 // CHECK-SAME: (%[[RES_0:.*]]: tensor<!tf_type.resource<tensor<f32>>>, %[[ARG_1:.*]]: tensor<f32>, %[[CHAIN_0:.*]]: tensor<i32>) -> (tensor<!tf_type.resource<tensor<f32>>>, tensor<f32>, tensor<i32>) {
+// NOCOMPOSITE-LABEL: func @nested_loop_while_body_inner
+// NOCOMPOSITE-SAME: tensor<i32>) -> (tensor<!tf_type.resource<tensor<f32>>>, tensor<f32>, tensor<i32>) {
 func.func @nested_loop_while_body_inner(%arg0: !tf_res, %arg1: tensor<f32>) -> (!tf_res, tensor<f32>) {
   // CHECK: %[[GRAPH_OUT:.*]]:3 = tf_executor.graph {
   %graph:2 = tf_executor.graph {
@@ -233,6 +236,8 @@ func.func @nested_loop_while_cond_inner(%arg0: !tf_res, %arg1: tensor<f32>) -> (
 
 // CHECK-LABEL: func @nested_loop_while_body_outer
 // CHECK-SAME: (%[[RES_0:.*]]: tensor<!tf_type.resource<tensor<f32>>>, %[[ARG_1:.*]]: tensor<f32>, %[[CHAIN_0:.*]]: tensor<i32>) -> (tensor<!tf_type.resource<tensor<f32>>>, tensor<f32>, tensor<i32>) {
+// NOCOMPOSITE-LABEL: func @nested_loop_while_body_outer
+// NOCOMPOSITE-SAME: tensor<i32>) -> (tensor<!tf_type.resource<tensor<f32>>>, tensor<f32>, tensor<i32>) {
 func.func @nested_loop_while_body_outer(%arg0: !tf_res, %arg1: tensor<f32>) -> (!tf_res, tensor<f32>) {
   // CHECK: %[[GRAPH_OUT:.*]]:3 = tf_executor.graph {
   %graph:2 = tf_executor.graph {
@@ -826,6 +831,7 @@ func.func @tpu_execute_with_non_resource_operands(%arg0: !tf_res {tf._composite_
 !tf_str = tensor<3x!tf_type.string>
 
 // CHECK-LABEL: @double_tpu_execute_while_body
+// NOCOMPOSITE-LABEL: @double_tpu_execute_while_body
 func.func @double_tpu_execute_while_body(%arg0: !tf_res, %arg1: !tf_res,
                                          %arg2: tensor<f32>)
     -> (!tf_res, !tf_res, tensor<f32>) {
@@ -834,8 +840,11 @@ func.func @double_tpu_execute_while_body(%arg0: !tf_res, %arg1: !tf_res,
     // CHECK: {{.*}}, [[ctrl2:%.*]] = tf_executor.island wraps "tf.Identity"
     // CHECK: "tf.Identity"
     // CHECK: "tf.Identity"
+    // NOCOMPOSITE: {{.*}}, [[nc_ctrl:%.*]] = tf_executor.island wraps "tf.Identity"
+    // NOCOMPOSITE-NOT: tf.Identity
     %key, %key_control = tf_executor.island wraps "tf.Const"() {value = dense<"">: !tf_str} : () -> !tf_str
     // CHECK: [[exe_ctrl1:%.*]] = tf_executor.island([[ctrl1]]) wraps "tf.TPUExecuteAndUpdateVariables"
+    // NOCOMPOSITE: tf_executor.island([[nc_ctrl]]) wraps "tf.TPUExecuteAndUpdateVariables"
     %exe_control1 = tf_executor.island wraps "tf.TPUExecuteAndUpdateVariables"(%arg2, %arg0, %arg1, %key) {
         device_var_reads_indices = [1, 2],
         device_var_updates_indices = [1, 2],
@@ -843,6 +852,7 @@ func.func @double_tpu_execute_while_body(%arg0: !tf_res, %arg1: !tf_res,
     } : (tensor<f32>, !tf_res, !tf_res, !tf_str) -> ()
 
     // CHECK: [[exe_ctrl2:%.*]] = tf_executor.island([[ctrl2]]) wraps "tf.TPUExecuteAndUpdateVariables"
+    // NOCOMPOSITE: tf_executor.island([[nc_ctrl]]) wraps "tf.TPUExecuteAndUpdateVariables"
     %exe_control2 = tf_executor.island wraps "tf.TPUExecuteAndUpdateVariables"(%arg2, %arg0, %arg1, %key) {
         device_var_reads_indices = [1, 2],
         device_var_updates_indices = [1, 2],
@@ -1026,6 +1036,7 @@ func.func @tpu_execute_and_assign_variable(%arg0: !tf_res {tf._composite_device 
 !tf_str = tensor<3x!tf_type.string>
 
 // CHECK-LABEL: @tpu_execute_and_assign_variable_on_different_devices_while_body
+// NOCOMPOSITE-LABEL: @tpu_execute_and_assign_variable_on_different_devices_while_body
 func.func @tpu_execute_and_assign_variable_on_different_devices_while_body(%arg0: !tf_res, %arg1: !tf_res,
                                          %arg2: tensor<f32>)
     -> (!tf_res, !tf_res, tensor<f32>) {
@@ -1034,6 +1045,9 @@ func.func @tpu_execute_and_assign_variable_on_different_devices_while_body(%arg0
     // CHECK: {{.*}}, [[ctrl2:%.*]] = tf_executor.island wraps "tf.Identity"
     // CHECK-NOT: tf.Identity
     // CHECK: [[exe_ctrl:%.*]] = tf_executor.island([[ctrl1]]) wraps "tf.TPUExecuteAndUpdateVariables"
+    // NOCOMPOSITE: {{.*}}, [[nc_ctrl:%.*]] = tf_executor.island wraps "tf.Identity"
+    // NOCOMPOSITE-NOT: tf.Identity
+    // NOCOMPOSITE: tf_executor.island([[nc_ctrl]]) wraps "tf.TPUExecuteAndUpdateVariables"
     %key, %key_control = tf_executor.island wraps "tf.Const"() {value = dense<"">: !tf_str} : () -> !tf_str
     %exe_control = tf_executor.island wraps "tf.TPUExecuteAndUpdateVariables"(%arg0, %arg1, %key) {
         device_var_reads_indices = [1, 2],
@@ -1042,14 +1056,18 @@ func.func @tpu_execute_and_assign_variable_on_different_devices_while_body(%arg0
     } : (!tf_res, !tf_res, !tf_str) -> ()
 
     // CHECK: [[assign_ctrl:%.*]] = tf_executor.island([[ctrl2]]) wraps "tf.AssignVariableOp"
+    // NOCOMPOSITE: tf_executor.island([[nc_ctrl]]) wraps "tf.AssignVariableOp"
     %assign_control = tf_executor.island wraps "tf.AssignVariableOp"(%arg0, %arg2) {
         device = "task:1"
     } : (tensor<!tf_type.resource<tensor<f32>>>, tensor<f32>) -> ()
     // CHECK-DAG: tf_executor.island([[exe_ctrl]]) wraps "tf.Identity"
     // CHECK-DAG: tf_executor.island([[assign_ctrl]]) wraps "tf.Identity"
     // CHECK-NOT: tf.Identity
+    // NOCOMPOSITE: tf_executor.island({{.*}}) wraps "tf.Identity"
+    // NOCOMPOSITE-NOT: tf.Identity
     %control_barrier = tf_executor.island(%assign_control, %exe_control) wraps "tf.NoOp"() : () -> ()
     // CHECK: fetch
+    // NOCOMPOSITE: fetch
     tf_executor.fetch %arg0, %arg1, %arg2, %control_barrier : !tf_res, !tf_res, tensor<f32>, !tf_executor.control
   }
   func.return %graph#0, %graph#1, %graph#2 : !tf_res, !tf_res, tensor<f32>
@@ -1077,6 +1095,49 @@ func.func @tpu_execute_and_assign_variable_on_different_devices(%arg0: !tf_res {
          cond = @tpu_execute_and_assign_variable_on_different_devices_while_cond, is_stateless = false}
     : (tensor<!tf_type.resource<tensor<f32>>>, tensor<!tf_type.resource<tensor<f32>>>, tensor<f32>)
     -> (tensor<!tf_type.resource<tensor<f32>>>, tensor<!tf_type.resource<tensor<f32>>>, tensor<f32>)
+    tf_executor.fetch
+  }
+  func.return
+}
+
+// -----
+
+!tf_res = tensor<!tf_type.resource<tensor<f32>>>
+
+// Tests that a module without tf.While ops is left unchanged.
+// CHECK-LABEL: func @no_while_ops
+// NOCOMPOSITE-LABEL: func @no_while_ops
+func.func @no_while_ops(%arg0: !tf_res, %arg1: tensor<f32>) {
+  tf_executor.graph {
+    // CHECK: %[[ASSIGN:.*]] = tf_executor.island wraps "tf.AssignVariableOp"(%arg0, %arg1)
+    // NOCOMPOSITE: %[[ASSIGN:.*]] = tf_executor.island wraps "tf.AssignVariableOp"(%arg0, %arg1)
+    %control = tf_executor.island wraps "tf.AssignVariableOp"(%arg0, %arg1) : (!tf_res, tensor<f32>) -> ()
+    // CHECK: tf_executor.fetch %[[ASSIGN]] : !tf_executor.control
+    // NOCOMPOSITE: tf_executor.fetch %[[ASSIGN]] : !tf_executor.control
+    tf_executor.fetch %control : !tf_executor.control
+  }
+  func.return
+}
+
+// -----
+
+// Tests that a function used as both while cond and while body is skipped.
+// CHECK-LABEL: func @shared_cond_and_body
+// CHECK-SAME: (%[[ARG0:.*]]: tensor<i1>) -> tensor<i1>
+func.func @shared_cond_and_body(%arg0: tensor<i1>) -> tensor<i1> {
+  %graph = tf_executor.graph {
+    %vh, %vh_ctrl = tf_executor.island wraps "tf.VarHandleOp"() {container = "c", shared_name = "v"} : () -> tensor<!tf_type.resource<tensor<i1>>>
+    // CHECK: %[[ASSIGN:.*]] = tf_executor.island wraps "tf.AssignVariableOp"
+    %ctrl = tf_executor.island wraps "tf.AssignVariableOp"(%vh, %arg0) : (tensor<!tf_type.resource<tensor<i1>>>, tensor<i1>) -> ()
+    // CHECK: tf_executor.fetch %[[ARG0]], %[[ASSIGN]] : tensor<i1>, !tf_executor.control
+    tf_executor.fetch %arg0, %ctrl : tensor<i1>, !tf_executor.control
+  }
+  func.return %graph : tensor<i1>
+}
+
+func.func @shared_cond_and_body_caller(%arg0: tensor<i1>) {
+  tf_executor.graph {
+    %out, %ctrl = tf_executor.island wraps "tf.While"(%arg0) {body = @shared_cond_and_body, cond = @shared_cond_and_body, is_stateless = false} : (tensor<i1>) -> tensor<i1>
     tf_executor.fetch
   }
   func.return
