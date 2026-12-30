@@ -15,9 +15,11 @@ limitations under the License.
 
 #include "tensorflow/compiler/mlir/lite/export/export.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -32,6 +34,7 @@ limitations under the License.
 #include "flatbuffers/flatbuffer_builder.h"  // from @flatbuffers
 #include "flatbuffers/string.h"  // from @flatbuffers
 #include "flatbuffers/vector.h"  // from @flatbuffers
+#include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/Hashing.h"
 #include "llvm/ADT/STLExtras.h"
@@ -93,6 +96,60 @@ constexpr uint64_t kPlaceholder = 1;
 // Domains of payload fingerprints.
 enum class PayloadKind { kConstant, kBytes, kCustomOptions };
 
+// The parameter tensors of a blockwise quantized tensor.
+enum class BlockwiseParameterKind { kScales, kZeroPoints };
+
+// Exact key for deduplicating blockwise quantization parameter buffers without
+// relying solely on hash equality. Shares `data` with the payload writer.
+struct BlockwiseParameterKey {
+  tflite::TensorType type;
+  std::vector<int32_t> shape;
+  std::shared_ptr<const std::string> data;
+};
+
+struct BlockwiseParameterKeyView {
+  tflite::TensorType type;
+  llvm::ArrayRef<int32_t> shape;
+  absl::string_view data;
+};
+
+struct BlockwiseParameterKeyHash {
+  using is_transparent = void;
+
+  size_t operator()(const BlockwiseParameterKeyView& key) const {
+    return llvm::hash_combine(
+        static_cast<int>(key.type),
+        llvm::hash_combine_range(key.shape.begin(), key.shape.end()),
+        llvm::StringRef(key.data.data(), key.data.size()));
+  }
+
+  size_t operator()(const BlockwiseParameterKey& key) const {
+    return (*this)(BlockwiseParameterKeyView{key.type, key.shape, *key.data});
+  }
+};
+
+struct BlockwiseParameterKeyEq {
+  using is_transparent = void;
+
+  bool operator()(const BlockwiseParameterKey& lhs,
+                  const BlockwiseParameterKeyView& rhs) const {
+    return lhs.type == rhs.type &&
+           llvm::ArrayRef<int32_t>(lhs.shape) == rhs.shape &&
+           *lhs.data == rhs.data;
+  }
+
+  bool operator()(const BlockwiseParameterKeyView& lhs,
+                  const BlockwiseParameterKey& rhs) const {
+    return (*this)(rhs, lhs);
+  }
+
+  bool operator()(const BlockwiseParameterKey& lhs,
+                  const BlockwiseParameterKey& rhs) const {
+    return lhs.type == rhs.type && lhs.shape == rhs.shape &&
+           *lhs.data == *rhs.data;
+  }
+};
+
 // Returns the `tf.entry_function` attribute of `function`, or null if it isn't
 // an entry function.
 DictionaryAttr GetEntryFunctionAttr(FuncOp function) {
@@ -152,6 +209,10 @@ class ModelBuilder : public ModelContext {
     int index;
     std::vector<Offset<tflite::Tensor>> tensors;
     llvm::DenseMap<Value, int32_t> tensor_indices;
+    // Blockwise parameter tensors already materialized in this subgraph,
+    // keyed by `(buffer index, kind)` so equal parameters share one tensor.
+    absl::flat_hash_map<std::pair<int, BlockwiseParameterKind>, int32_t>
+        parameter_tensors;
     std::vector<Offset<tflite::Operator>> operators;
     std::vector<int32_t> inputs;
     std::vector<int32_t> outputs;
@@ -188,7 +249,8 @@ class ModelBuilder : public ModelContext {
   bool AddTensor(Value value, StringRef name, Subgraph& subgraph);
   std::optional<Offset<tflite::QuantizationParameters>> BuildQuantization(
       Type element_type, Location loc, StringRef tensor_name,
-      int32_t tensor_index, std::vector<Offset<tflite::Tensor>>& side_tensors);
+      int32_t tensor_index, Subgraph& subgraph,
+      std::vector<Offset<tflite::Tensor>>& side_tensors);
 
   bool AddOperator(Operation* op, Subgraph& subgraph);
   std::optional<Offset<tflite::Operator>> BuildTflOperator(
@@ -200,7 +262,8 @@ class ModelBuilder : public ModelContext {
 
   // Buffers. Each returns the index of the buffer.
   int AddConstantBuffer(const Constant& constant, Type type, bool shareable);
-  int AddBytesBuffer(std::string bytes);
+  int AddBytesBuffer(std::shared_ptr<const std::string> bytes);
+  int AddParameterBuffer(BlockwiseParameter& parameter);
   int AddPayloadBuffer(int payload);
   int AddInlineBuffer(StringRef bytes);
 
@@ -227,6 +290,9 @@ class ModelBuilder : public ModelContext {
   };
   llvm::DenseMap<std::pair<Attribute, int>, int> buffer_by_attr_;
   absl::flat_hash_map<uint64_t, SharedBuffer> buffer_by_fingerprint_;
+  absl::flat_hash_map<BlockwiseParameterKey, int, BlockwiseParameterKeyHash,
+                      BlockwiseParameterKeyEq>
+      parameter_buffers_;
 
   std::vector<Offset<tflite::OperatorCode>> opcodes_;
   std::map<std::pair<tflite::BuiltinOperator, std::string>, uint32_t>
@@ -439,12 +505,6 @@ bool ModelBuilder::AddTensor(Value value, StringRef name, Subgraph& subgraph) {
   const bool has_dynamic_dim = llvm::any_of(
       dims, [](int64_t dim) { return ShapedType::isDynamic(dim); });
 
-  const int32_t index = subgraph.tensors.size();
-  std::vector<Offset<tflite::Tensor>> side_tensors;
-  const auto quantization = BuildQuantization(
-      type.getElementType(), value.getLoc(), name, index, side_tensors);
-  if (!quantization.has_value()) return false;
-
   // The subtype of a TFLite variant (at most one, like the TF exporter). The
   // subtypes of a `tf_type` variant aren't accessible here and are not
   // exported.
@@ -483,6 +543,15 @@ bool ModelBuilder::AddTensor(Value value, StringRef name, Subgraph& subgraph) {
     }
   }
 
+  // Built last: the parameter tensors it registers in `subgraph` are only
+  // added below, so nothing may fail (or add tensors) in between.
+  const int32_t index = subgraph.tensors.size();
+  std::vector<Offset<tflite::Tensor>> side_tensors;
+  const auto quantization =
+      BuildQuantization(type.getElementType(), value.getLoc(), name, index,
+                        subgraph, side_tensors);
+  if (!quantization.has_value()) return false;
+
   subgraph.tensor_indices[value] = index;
   subgraph.tensors.push_back(tflite::CreateTensor(
       fbb_, fbb_.CreateVector(shape), *tflite_type, buffer,
@@ -497,7 +566,8 @@ bool ModelBuilder::AddTensor(Value value, StringRef name, Subgraph& subgraph) {
 std::optional<Offset<tflite::QuantizationParameters>>
 ModelBuilder::BuildQuantization(
     Type element_type, Location loc, StringRef tensor_name,
-    int32_t tensor_index, std::vector<Offset<tflite::Tensor>>& side_tensors) {
+    int32_t tensor_index, Subgraph& subgraph,
+    std::vector<Offset<tflite::Tensor>>& side_tensors) {
   if (auto type = dyn_cast<quant::UniformQuantizedType>(element_type)) {
     // min and max aren't known, so they are left as 0.
     return tflite::CreateQuantizationParameters(
@@ -518,11 +588,19 @@ ModelBuilder::BuildQuantization(
   if (!blockwise) return tflite::CreateQuantizationParameters(fbb_);
 
   // Blockwise scales and zero points are tensors of their own, placed right
-  // after the quantized tensor.
-  auto add_parameter_tensor = [&](const BlockwiseParameter& parameter,
-                                  absl::string_view suffix) {
-    const int32_t index = tensor_index + 1 + side_tensors.size();
-    const int buffer = AddBytesBuffer(parameter.data);
+  // after, and named after, the first quantized tensor using them. Equal
+  // parameters (e.g. of a weight used by several ops or materialized in several
+  // subgraphs) share their tensor within a subgraph and their buffer across
+  // subgraphs.
+  auto get_or_add_parameter_tensor = [&](BlockwiseParameter& parameter,
+                                         BlockwiseParameterKind kind) {
+    const int buffer = AddParameterBuffer(parameter);
+    auto [it, inserted] = subgraph.parameter_tensors.try_emplace(
+        std::make_pair(buffer, kind),
+        tensor_index + 1 + static_cast<int32_t>(side_tensors.size()));
+    if (!inserted) return it->second;
+    const absl::string_view suffix =
+        kind == BlockwiseParameterKind::kScales ? "_scales" : "_zero_points";
     const StringRef param_name =
         namer_.MakeUnique(absl::StrCat(tensor_name.str(), suffix));
     side_tensors.push_back(tflite::CreateTensor(
@@ -530,28 +608,38 @@ ModelBuilder::BuildQuantization(
         fbb_.CreateString(param_name.str()),
         /*quantization=*/0, /*is_variable=*/false, /*sparsity=*/0,
         /*shape_signature=*/0, /*has_rank=*/true));
-    return index;
+    return it->second;
   };
 
-  const absl::StatusOr<BlockwiseParameter> scales =
+  absl::StatusOr<BlockwiseParameter> scales =
       SerializeBlockwiseScales(blockwise.getScales());
   if (!scales.ok()) {
     emitError(loc, scales.status().message()) << ": " << blockwise;
     return std::nullopt;
   }
-  const int32_t scales_index = add_parameter_tensor(*scales, "_scales");
 
-  // -1 means no zero points, i.e. zero points of 0.
-  int32_t zero_points_index = -1;
+  std::optional<BlockwiseParameter> zero_points;
   if (ElementsAttr zero_points_attr = blockwise.getZeroPoints()) {
-    const absl::StatusOr<BlockwiseParameter> zero_points =
+    absl::StatusOr<BlockwiseParameter> serialized =
         SerializeBlockwiseZeroPoints(zero_points_attr);
-    if (!zero_points.ok()) {
-      emitError(loc, zero_points.status().message()) << ": " << blockwise;
+    if (!serialized.ok()) {
+      emitError(loc, serialized.status().message()) << ": " << blockwise;
       return std::nullopt;
     }
-    zero_points_index = add_parameter_tensor(*zero_points, "_zero_points");
+    zero_points = *std::move(serialized);
   }
+
+  // Registered once all parameters are serialized, so that a failure doesn't
+  // leave a registered tensor that is never added.
+  BlockwiseParameter scales_param = *std::move(scales);
+  const int32_t scales_index = get_or_add_parameter_tensor(
+      scales_param, BlockwiseParameterKind::kScales);
+  // -1 means no zero points, i.e. zero points of 0.
+  const int32_t zero_points_index =
+      zero_points.has_value()
+          ? get_or_add_parameter_tensor(*zero_points,
+                                        BlockwiseParameterKind::kZeroPoints)
+          : -1;
 
   const std::vector<int32_t> block_shape(blockwise.getBlockShape().begin(),
                                          blockwise.getBlockShape().end());
@@ -731,14 +819,30 @@ int ModelBuilder::AddConstantBuffer(const Constant& constant, Type type,
   return buffer;
 }
 
-int ModelBuilder::AddBytesBuffer(std::string bytes) {
+int ModelBuilder::AddBytesBuffer(std::shared_ptr<const std::string> bytes) {
   const uint64_t fingerprint = llvm::hash_combine(
-      static_cast<int>(PayloadKind::kBytes), StringRef(bytes));
-  const uint64_t size = bytes.size();
+      static_cast<int>(PayloadKind::kBytes), StringRef(*bytes));
+  const uint64_t size = bytes->size();
   const int payload = payloads_.Add(
       fingerprint, size,
-      [bytes = std::move(bytes)](ByteSink sink) { return sink(bytes); });
+      [bytes = std::move(bytes)](ByteSink sink) { return sink(*bytes); });
   return AddPayloadBuffer(payload);
+}
+
+int ModelBuilder::AddParameterBuffer(BlockwiseParameter& parameter) {
+  const BlockwiseParameterKeyView view{parameter.type, parameter.shape,
+                                       parameter.data};
+  if (auto it = parameter_buffers_.find(view); it != parameter_buffers_.end()) {
+    return it->second;
+  }
+  auto shared_data =
+      std::make_shared<const std::string>(std::move(parameter.data));
+  const int buffer = AddBytesBuffer(shared_data);
+  parameter_buffers_.emplace(
+      BlockwiseParameterKey{parameter.type, parameter.shape,
+                            std::move(shared_data)},
+      buffer);
+  return buffer;
 }
 
 int ModelBuilder::AddPayloadBuffer(int payload) {

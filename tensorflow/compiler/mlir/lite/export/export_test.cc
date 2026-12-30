@@ -381,6 +381,151 @@ TEST_F(ExportTest, ExportsBlockwiseQuantizationParametersAsTensors) {
               ElementsAre(0.5f, 0.25f));
 }
 
+TEST_F(ExportTest, SharesBlockwiseQuantizationParameters) {
+  // `prefill` has two weights with the same parameters, and `decode` one of
+  // them again.
+  const std::string file = ExportOrDie(R"mlir(
+    func.func @prefill() -> (tensor<2x4xf32>, tensor<2x4xf32>)
+        attributes {tf.entry_function = {outputs = "prefill_y,prefill_z"}} {
+      %w = "tfl.pseudo_qconst"() {qtype = tensor<2x4x!tfl.blockwise_quant<i8 -> f32, block_shape = [1, 4], scales = dense<[[0.5], [0.25]]> : tensor<2x1xf32>, zero_points = dense<-0.5> : tensor<1x1xf32>>>, value = dense<1> : tensor<2x4xi8>} : () -> tensor<2x4x!tfl.blockwise_quant<i8 -> f32, block_shape = [1, 4], scales = dense<[[0.5], [0.25]]> : tensor<2x1xf32>, zero_points = dense<-0.5> : tensor<1x1xf32>>>
+      %v = "tfl.pseudo_qconst"() {qtype = tensor<2x4x!tfl.blockwise_quant<i8 -> f32, block_shape = [1, 4], scales = dense<[[0.5], [0.25]]> : tensor<2x1xf32>, zero_points = dense<-0.5> : tensor<1x1xf32>>>, value = dense<2> : tensor<2x4xi8>} : () -> tensor<2x4x!tfl.blockwise_quant<i8 -> f32, block_shape = [1, 4], scales = dense<[[0.5], [0.25]]> : tensor<2x1xf32>, zero_points = dense<-0.5> : tensor<1x1xf32>>>
+      %0 = "tfl.dequantize"(%w) : (tensor<2x4x!tfl.blockwise_quant<i8 -> f32, block_shape = [1, 4], scales = dense<[[0.5], [0.25]]> : tensor<2x1xf32>, zero_points = dense<-0.5> : tensor<1x1xf32>>>) -> tensor<2x4xf32>
+      %1 = "tfl.dequantize"(%v) : (tensor<2x4x!tfl.blockwise_quant<i8 -> f32, block_shape = [1, 4], scales = dense<[[0.5], [0.25]]> : tensor<2x1xf32>, zero_points = dense<-0.5> : tensor<1x1xf32>>>) -> tensor<2x4xf32>
+      func.return %0, %1 : tensor<2x4xf32>, tensor<2x4xf32>
+    }
+    func.func @decode() -> tensor<2x4xf32>
+        attributes {tf.entry_function = {outputs = "decode_y"}} {
+      %w = "tfl.pseudo_qconst"() {qtype = tensor<2x4x!tfl.blockwise_quant<i8 -> f32, block_shape = [1, 4], scales = dense<[[0.5], [0.25]]> : tensor<2x1xf32>, zero_points = dense<-0.5> : tensor<1x1xf32>>>, value = dense<1> : tensor<2x4xi8>} : () -> tensor<2x4x!tfl.blockwise_quant<i8 -> f32, block_shape = [1, 4], scales = dense<[[0.5], [0.25]]> : tensor<2x1xf32>, zero_points = dense<-0.5> : tensor<1x1xf32>>>
+      %0 = "tfl.dequantize"(%w) : (tensor<2x4x!tfl.blockwise_quant<i8 -> f32, block_shape = [1, 4], scales = dense<[[0.5], [0.25]]> : tensor<2x1xf32>, zero_points = dense<-0.5> : tensor<1x1xf32>>>) -> tensor<2x4xf32>
+      func.return %0 : tensor<2x4xf32>
+    }
+  )mlir");
+  const tflite::Model* model = tflite::GetModel(file.data());
+
+  ASSERT_EQ(model->subgraphs()->size(), 2);
+  auto get_blockwise = [&](const tflite::SubGraph* subgraph, int index) {
+    return subgraph->tensors()
+        ->Get(index)
+        ->quantization()
+        ->details_as_BlockwiseQuantization();
+  };
+  // Within a subgraph, the weights share their parameter tensors.
+  const tflite::SubGraph* prefill = model->subgraphs()->Get(0);
+  const tflite::BlockwiseQuantization* w = get_blockwise(prefill, 0);
+  ASSERT_NE(w, nullptr);
+  EXPECT_EQ(w->scales(), 1);
+  EXPECT_EQ(w->zero_points(), 2);
+  const tflite::BlockwiseQuantization* v = get_blockwise(prefill, 3);
+  ASSERT_NE(v, nullptr);
+  EXPECT_EQ(v->scales(), w->scales());
+  EXPECT_EQ(v->zero_points(), w->zero_points());
+  // `prefill` has the two weights, their parameters and the two dequantized
+  // values.
+  EXPECT_EQ(prefill->tensors()->size(), 6);
+
+  // Across subgraphs, the parameter tensors share their buffers.
+  const tflite::SubGraph* decode = model->subgraphs()->Get(1);
+  const tflite::BlockwiseQuantization* decode_w = get_blockwise(decode, 0);
+  ASSERT_NE(decode_w, nullptr);
+  const auto buffer = [](const tflite::SubGraph* subgraph, int index) {
+    return subgraph->tensors()->Get(index)->buffer();
+  };
+  EXPECT_EQ(buffer(decode, decode_w->scales()), buffer(prefill, w->scales()));
+  EXPECT_EQ(buffer(decode, decode_w->zero_points()),
+            buffer(prefill, w->zero_points()));
+  EXPECT_NE(buffer(prefill, w->scales()), buffer(prefill, w->zero_points()));
+  EXPECT_THAT(GetValues<float>(GetData(
+                  file, model, prefill->tensors()->Get(w->zero_points()))),
+              ElementsAre(-0.5f));
+
+  EXPECT_THAT(GetValues<float>(GetData(
+                  file, model, decode->tensors()->Get(decode_w->scales()))),
+              ElementsAre(0.5f, 0.25f));
+  // `decode` has its own parameter tensors, placed right after its weight.
+  EXPECT_EQ(decode_w->scales(), 1);
+  EXPECT_EQ(decode_w->zero_points(), 2);
+  EXPECT_EQ(decode->tensors()->size(), 4);
+}
+
+TEST_F(ExportTest, SharesBlockwiseQuantizationParametersSeparately) {
+  // The weights have the same scales, but different zero points. Those of `w`
+  // are equal to its scales.
+  const std::string file = ExportOrDie(R"mlir(
+    func.func @main() -> (tensor<2x4xf32>, tensor<2x4xf32>, tensor<2x4xf32>) {
+      %w = "tfl.pseudo_qconst"() {qtype = tensor<2x4x!tfl.blockwise_quant<i8 -> f32, block_shape = [2, 4], scales = dense<0.5> : tensor<1x1xf32>, zero_points = dense<0.5> : tensor<1x1xf32>>>, value = dense<1> : tensor<2x4xi8>} : () -> tensor<2x4x!tfl.blockwise_quant<i8 -> f32, block_shape = [2, 4], scales = dense<0.5> : tensor<1x1xf32>, zero_points = dense<0.5> : tensor<1x1xf32>>>
+      %v = "tfl.pseudo_qconst"() {qtype = tensor<2x4x!tfl.blockwise_quant<i8 -> f32, block_shape = [2, 4], scales = dense<0.5> : tensor<1x1xf32>>>, value = dense<2> : tensor<2x4xi8>} : () -> tensor<2x4x!tfl.blockwise_quant<i8 -> f32, block_shape = [2, 4], scales = dense<0.5> : tensor<1x1xf32>>>
+      %u = "tfl.pseudo_qconst"() {qtype = tensor<2x4x!tfl.blockwise_quant<i8 -> f32, block_shape = [2, 4], scales = dense<0.5> : tensor<1x1xf32>, zero_points = dense<-0.5> : tensor<1x1xf32>>>, value = dense<3> : tensor<2x4xi8>} : () -> tensor<2x4x!tfl.blockwise_quant<i8 -> f32, block_shape = [2, 4], scales = dense<0.5> : tensor<1x1xf32>, zero_points = dense<-0.5> : tensor<1x1xf32>>>
+      %0 = "tfl.dequantize"(%w) : (tensor<2x4x!tfl.blockwise_quant<i8 -> f32, block_shape = [2, 4], scales = dense<0.5> : tensor<1x1xf32>, zero_points = dense<0.5> : tensor<1x1xf32>>>) -> tensor<2x4xf32>
+      %1 = "tfl.dequantize"(%v) : (tensor<2x4x!tfl.blockwise_quant<i8 -> f32, block_shape = [2, 4], scales = dense<0.5> : tensor<1x1xf32>>>) -> tensor<2x4xf32>
+      %2 = "tfl.dequantize"(%u) : (tensor<2x4x!tfl.blockwise_quant<i8 -> f32, block_shape = [2, 4], scales = dense<0.5> : tensor<1x1xf32>, zero_points = dense<-0.5> : tensor<1x1xf32>>>) -> tensor<2x4xf32>
+      func.return %0, %1, %2 : tensor<2x4xf32>, tensor<2x4xf32>, tensor<2x4xf32>
+    }
+  )mlir");
+  const tflite::Model* model = tflite::GetModel(file.data());
+
+  const tflite::SubGraph* subgraph = model->subgraphs()->Get(0);
+  const auto* tensors = subgraph->tensors();
+  auto get_blockwise = [&](int index) {
+    return tensors->Get(index)
+        ->quantization()
+        ->details_as_BlockwiseQuantization();
+  };
+  // Equal scales and zero points share their buffer, not their tensor.
+  const tflite::BlockwiseQuantization* w = get_blockwise(0);
+  ASSERT_NE(w, nullptr);
+  EXPECT_EQ(w->scales(), 1);
+  EXPECT_EQ(w->zero_points(), 2);
+  EXPECT_EQ(tensors->Get(1)->buffer(), tensors->Get(2)->buffer());
+  EXPECT_EQ(tensors->Get(2)->name()->str(),
+            tensors->Get(0)->name()->str() + "_zero_points");
+
+  // `v` only uses the scales of `w`.
+  const tflite::BlockwiseQuantization* v = get_blockwise(3);
+  ASSERT_NE(v, nullptr);
+  EXPECT_EQ(v->scales(), 1);
+  EXPECT_EQ(v->zero_points(), -1);
+
+  // `u` uses the scales of `w` and adds its zero points right after itself.
+  const tflite::BlockwiseQuantization* u = get_blockwise(4);
+  ASSERT_NE(u, nullptr);
+  EXPECT_EQ(u->scales(), 1);
+  EXPECT_EQ(u->zero_points(), 5);
+  EXPECT_EQ(tensors->Get(5)->name()->str(),
+            tensors->Get(4)->name()->str() + "_zero_points");
+  EXPECT_THAT(GetValues<float>(GetData(file, model, tensors->Get(5))),
+              ElementsAre(-0.5f));
+  // The weights, three parameter tensors and the dequantized values.
+  EXPECT_EQ(tensors->size(), 9);
+}
+
+TEST_F(ExportTest, DoesNotShareBlockwiseParametersOfDifferentShapes) {
+  // The scales have the same data, but different shapes.
+  const std::string file = ExportOrDie(R"mlir(
+    func.func @main() -> (tensor<2x4xf32>, tensor<2x4xf32>) {
+      %w = "tfl.pseudo_qconst"() {qtype = tensor<2x4x!tfl.blockwise_quant<i8 -> f32, block_shape = [1, 4], scales = dense<[[0.5], [0.25]]> : tensor<2x1xf32>>>, value = dense<1> : tensor<2x4xi8>} : () -> tensor<2x4x!tfl.blockwise_quant<i8 -> f32, block_shape = [1, 4], scales = dense<[[0.5], [0.25]]> : tensor<2x1xf32>>>
+      %v = "tfl.pseudo_qconst"() {qtype = tensor<2x4x!tfl.blockwise_quant<i8 -> f32, block_shape = [2, 2], scales = dense<[[0.5, 0.25]]> : tensor<1x2xf32>>>, value = dense<2> : tensor<2x4xi8>} : () -> tensor<2x4x!tfl.blockwise_quant<i8 -> f32, block_shape = [2, 2], scales = dense<[[0.5, 0.25]]> : tensor<1x2xf32>>>
+      %0 = "tfl.dequantize"(%w) : (tensor<2x4x!tfl.blockwise_quant<i8 -> f32, block_shape = [1, 4], scales = dense<[[0.5], [0.25]]> : tensor<2x1xf32>>>) -> tensor<2x4xf32>
+      %1 = "tfl.dequantize"(%v) : (tensor<2x4x!tfl.blockwise_quant<i8 -> f32, block_shape = [2, 2], scales = dense<[[0.5, 0.25]]> : tensor<1x2xf32>>>) -> tensor<2x4xf32>
+      func.return %0, %1 : tensor<2x4xf32>, tensor<2x4xf32>
+    }
+  )mlir");
+  const tflite::Model* model = tflite::GetModel(file.data());
+
+  const auto* tensors = model->subgraphs()->Get(0)->tensors();
+  const tflite::BlockwiseQuantization* w =
+      tensors->Get(0)->quantization()->details_as_BlockwiseQuantization();
+  const tflite::BlockwiseQuantization* v =
+      tensors->Get(2)->quantization()->details_as_BlockwiseQuantization();
+  ASSERT_NE(w, nullptr);
+  ASSERT_NE(v, nullptr);
+  EXPECT_EQ(w->scales(), 1);
+  EXPECT_EQ(v->scales(), 3);
+  EXPECT_NE(tensors->Get(1)->buffer(), tensors->Get(3)->buffer());
+  EXPECT_THAT(std::vector<int32_t>(tensors->Get(3)->shape()->begin(),
+                                   tensors->Get(3)->shape()->end()),
+              ElementsAre(1, 2));
+}
+
 TEST_F(ExportTest, ExportsCompositeWithDecompositionSubgraph) {
   OwningOpRef<ModuleOp> module = Parse(R"mlir(
     func.func private @decomposition(%x: tensor<2xf32>) -> tensor<2xf32> {
