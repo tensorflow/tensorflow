@@ -255,22 +255,94 @@ static bool IsPairedHalfSlice(const HloInstruction* a,
   return true;
 }
 
-using PairedRootCache =
-    absl::flat_hash_map<std::pair<const HloInstruction*, const HloInstruction*>,
-                        bool>;
+struct PairedRootCache {
+  // Memoized ArePairedRoots results for the current computation state; cleared
+  // whenever a fusion mutates the computation.
+  absl::flat_hash_map<std::pair<const HloInstruction*, const HloInstruction*>,
+                      bool>
+      instructions;
+  // Memoized layout-insensitive structural equality between called
+  // computations; valid across fusions because the pass only mutates the
+  // enclosing computation.
+  absl::flat_hash_map<std::pair<const HloComputation*, const HloComputation*>,
+                      bool>
+      callees;
+};
 
-// Returns true if `a` and `b` are paired (hi, lo) operands produced by 64-bit
-// decomposition (X64SplitLow/X64SplitHigh, adjacent tuple elements, TwoSum
-// outputs, or identical structural operations over paired inputs).
+static const HloInstruction* StripCopies(const HloInstruction* inst) {
+  while (inst->opcode() == HloOpcode::kCopy) {
+    inst = inst->operand(0);
+  }
+  return inst;
+}
+
+// Returns true if `a` and `b` are the same instruction up to `copy` chains, or
+// identical constants.
+static bool AreEquivalentOperands(const HloInstruction* a,
+                                  const HloInstruction* b) {
+  a = StripCopies(a);
+  b = StripCopies(b);
+  return a == b || (a->IsConstant() && a->Identical(*b));
+}
+
+// Returns true if `a` and `b` call the same computation or two structurally
+// equal ones (layout-insensitively).
+static bool CallEqualComputations(const HloInstruction* a,
+                                  const HloInstruction* b,
+                                  PairedRootCache* cache) {
+  const HloComputation* callee_a = a->to_apply();
+  const HloComputation* callee_b = b->to_apply();
+  if (callee_a == callee_b) {
+    return true;
+  }
+  if (callee_a->instruction_count() != callee_b->instruction_count()) {
+    return false;
+  }
+  auto key = callee_a < callee_b ? std::pair(callee_a, callee_b)
+                                 : std::pair(callee_b, callee_a);
+  auto [it, inserted] = cache->callees.emplace(key, false);
+  if (inserted) {
+    it->second = callee_a->Equal(*callee_b, /*is_layout_sensitive=*/false);
+  }
+  return it->second;
+}
+
 static bool ArePairedRoots(const HloInstruction* a, const HloInstruction* b,
-                           PairedRootCache* cache, int depth = 0) {
+                           PairedRootCache* cache, int depth = 0);
+
+// Returns true if every operand of `a` is equivalent to or paired with the
+// operand of `b` in the same position, and at least one such pair is paired.
+// `a` and `b` must have the same number of operands.
+static bool ArePairedOperandLists(const HloInstruction* a,
+                                  const HloInstruction* b,
+                                  PairedRootCache* cache, int depth) {
+  DCHECK_EQ(a->operand_count(), b->operand_count());
+  bool any_paired = false;
+  for (int64_t k = 0; k < a->operand_count(); ++k) {
+    if (AreEquivalentOperands(a->operand(k), b->operand(k))) {
+      continue;
+    }
+    if (!ArePairedRoots(a->operand(k), b->operand(k), cache, depth + 1)) {
+      return false;
+    }
+    any_paired = true;
+  }
+  return any_paired;
+}
+
+// Returns true if `a` and `b` are paired operands (such as (hi, lo) pairs from
+// 64-bit decomposition via X64SplitLow/X64SplitHigh or TwoSum, adjacent tuple
+// elements, or identical operations over paired inputs).
+static bool ArePairedRoots(const HloInstruction* a, const HloInstruction* b,
+                           PairedRootCache* cache, int depth) {
   if (a == b || a == nullptr || b == nullptr || depth > 16 ||
       !a->shape().IsArray() || !b->shape().IsArray() ||
       !ShapeUtil::Compatible(a->shape(), b->shape())) {
     return false;
   }
   auto key = a < b ? std::pair(a, b) : std::pair(b, a);
-  if (auto it = cache->find(key); it != cache->end()) {
+  if (auto it = cache->instructions.find(key);
+      it != cache->instructions.end()) {
     return it->second;
   }
   bool res = false;
@@ -292,7 +364,7 @@ static bool ArePairedRoots(const HloInstruction* a, const HloInstruction* b,
     res = std::abs(a->tuple_index() - b->tuple_index()) == 1;
   } else if (a->opcode() == HloOpcode::kSelect &&
              b->opcode() == HloOpcode::kSelect &&
-             a->operand(0) == b->operand(0)) {
+             AreEquivalentOperands(a->operand(0), b->operand(0))) {
     res = ArePairedRoots(a->operand(1), b->operand(1), cache, depth + 1) ||
           ArePairedRoots(a->operand(2), b->operand(2), cache, depth + 1);
   } else if (a->opcode() == HloOpcode::kCollectivePermute &&
@@ -304,6 +376,14 @@ static bool ArePairedRoots(const HloInstruction* a, const HloInstruction* b,
     absl::c_sort(pb);
     res = pa == pb &&
           ArePairedRoots(a->operand(0), b->operand(0), cache, depth + 1);
+  } else if (a->opcode() == HloOpcode::kCall &&
+             b->opcode() == HloOpcode::kCall &&
+             a->operand_count() == b->operand_count()) {
+    // Unlike elementwise binary arithmetic below, calls require non-paired
+    // operands (such as index or mask arguments) to match so calls to a shared
+    // helper with different parameters are not paired.
+    res = CallEqualComputations(a, b, cache) &&
+          ArePairedOperandLists(a, b, cache, depth);
   } else if (a->SameOp(*b) && a->operand_count() == b->operand_count()) {
     switch (a->opcode()) {
       case HloOpcode::kCopy:
@@ -315,14 +395,24 @@ static bool ArePairedRoots(const HloInstruction* a, const HloInstruction* b,
       case HloOpcode::kSlice:
         res = ArePairedRoots(a->operand(0), b->operand(0), cache, depth + 1);
         break;
+      case HloOpcode::kAdd:
+      case HloOpcode::kSubtract:
+      case HloOpcode::kMultiply:
+      case HloOpcode::kDivide:
+        // Match when either operand pair is paired, allowing paired state
+        // fields updated by distinct per-field expressions (as in select and
+        // dynamic-update-slice).
+        res = ArePairedRoots(a->operand(0), b->operand(0), cache, depth + 1) ||
+              ArePairedRoots(a->operand(1), b->operand(1), cache, depth + 1);
+        break;
       case HloOpcode::kPad:
-        res = a->operand(1) == b->operand(1) &&
+        res = AreEquivalentOperands(a->operand(1), b->operand(1)) &&
               ArePairedRoots(a->operand(0), b->operand(0), cache, depth + 1);
         break;
       case HloOpcode::kDynamicSlice: {
         bool same_indices = true;
         for (int64_t k = 1; k < a->operand_count(); ++k) {
-          if (a->operand(k) != b->operand(k)) {
+          if (!AreEquivalentOperands(a->operand(k), b->operand(k))) {
             same_indices = false;
             break;
           }
@@ -334,7 +424,7 @@ static bool ArePairedRoots(const HloInstruction* a, const HloInstruction* b,
       case HloOpcode::kDynamicUpdateSlice: {
         bool same_indices = true;
         for (int64_t k = 2; k < a->operand_count(); ++k) {
-          if (a->operand(k) != b->operand(k)) {
+          if (!AreEquivalentOperands(a->operand(k), b->operand(k))) {
             same_indices = false;
             break;
           }
@@ -344,21 +434,14 @@ static bool ArePairedRoots(const HloInstruction* a, const HloInstruction* b,
                ArePairedRoots(a->operand(1), b->operand(1), cache, depth + 1));
         break;
       }
-      case HloOpcode::kConcatenate: {
-        res = a->operand_count() > 0;
-        for (int64_t k = 0; k < a->operand_count(); ++k) {
-          if (!ArePairedRoots(a->operand(k), b->operand(k), cache, depth + 1)) {
-            res = false;
-            break;
-          }
-        }
+      case HloOpcode::kConcatenate:
+        res = ArePairedOperandLists(a, b, cache, depth);
         break;
-      }
       default:
         break;
     }
   }
-  (*cache)[key] = res;
+  cache->instructions[key] = res;
   return res;
 }
 
@@ -717,7 +800,7 @@ absl::StatusOr<bool> CollectivePermuteCSE::RunImpl(
             ABSL_RETURN_IF_ERROR(computation->RemoveInstruction(old));
           }
           reachability.reset();
-          paired_root_cache.clear();
+          paired_root_cache.instructions.clear();
           permutes[i] = nullptr;
           permutes[j] = nullptr;
           changed = true;
