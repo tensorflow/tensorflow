@@ -1639,8 +1639,16 @@ const CallGraph& HostOffloader::GetOrBuildCallGraph(const HloModule* module) {
 absl::StatusOr<bool> HostOffloader::RunImpl(
     HloModule* module,
     const absl::flat_hash_set<absl::string_view>& execution_threads) {
-  // Dropped on every exit so that no run sees another run's graph.
-  absl::Cleanup drop_call_graph = [this] { call_graph_.reset(); };
+  // Dropped on every exit so that no run sees another run's state.
+  absl::Cleanup drop_per_run_state = [this] {
+    already_visited_move_to_host_custom_calls_.clear();
+    dynamic_update_slices_already_allocated_.clear();
+    copies_created_after_.clear();
+    already_inserted_copy_before_.clear();
+    call_graph_.reset();
+    dynamic_update_slices_seen_.clear();
+    dynamic_update_slices_seen_with_annotation_.clear();
+  };
 
   // Start by removing all host memory space from all shapes. Host memory space
   // might have been set by other passes, however, this pass is the one which is

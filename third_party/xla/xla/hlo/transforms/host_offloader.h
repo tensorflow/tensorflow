@@ -81,6 +81,7 @@ class HostOffloader : public HloModulePass {
   // instruction chain) are ignored.
   absl::StatusOr<bool> ProcessNextMoveToHostInstr(HloComputation* computation);
 
+  // Pointers into the module of the current run, cleared when RunImpl returns.
   absl::flat_hash_set<HloInstruction*>
       already_visited_move_to_host_custom_calls_;
   absl::flat_hash_set<HloInstruction*> dynamic_update_slices_already_allocated_;
@@ -100,7 +101,8 @@ class HostOffloader : public HloModulePass {
   // DynamicUpdateSlices are a bit special because they are the only op which
   // has multiple operands that host memory offloading supports. As a result,
   // different memory propagation paths can pass through the same
-  // DynamicUpdateSlice. These track which paths have been seen.
+  // DynamicUpdateSlice. These track which paths have been seen, and are cleared
+  // when RunImpl returns.
   std::vector<HloInstruction*> dynamic_update_slices_seen_;
   std::vector<HloInstruction*> dynamic_update_slices_seen_with_annotation_;
 
