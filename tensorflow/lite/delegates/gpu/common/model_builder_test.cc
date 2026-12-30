@@ -3343,6 +3343,46 @@ TEST(SelectV2OperationParserTest, TestIsSupported) {
           .ok());
 }
 
+TEST(SelectV2OperationParserTest, TestSupportedVersionsOfSelectV2) {
+  auto context = std::make_unique<StubTfLiteContext>(kTfLiteBuiltinSelectV2,
+                                                     /*op_version=*/1,
+                                                     /*num_inputs=*/3);
+  auto parser = NewOperationParser(context->registration());
+  EXPECT_TRUE(
+      parser
+          ->IsSupported(context.get(), context->node(), context->registration())
+          .ok());
+
+  context->registration()->version = 2;
+  EXPECT_TRUE(
+      parser
+          ->IsSupported(context.get(), context->node(), context->registration())
+          .ok());
+
+  context->registration()->version = 3;
+  EXPECT_FALSE(
+      parser
+          ->IsSupported(context.get(), context->node(), context->registration())
+          .ok());
+}
+
+TEST(SelectV2OperationParserTest, TestSupportedVersionsOfSelect) {
+  auto context = std::make_unique<StubTfLiteContext>(kTfLiteBuiltinSelect,
+                                                     /*op_version=*/1,
+                                                     /*num_inputs=*/3);
+  auto parser = NewOperationParser(context->registration());
+  EXPECT_TRUE(
+      parser
+          ->IsSupported(context.get(), context->node(), context->registration())
+          .ok());
+
+  context->registration()->version = 2;
+  EXPECT_FALSE(
+      parser
+          ->IsSupported(context.get(), context->node(), context->registration())
+          .ok());
+}
+
 }  // namespace
 }  // namespace gpu
 }  // namespace tflite
