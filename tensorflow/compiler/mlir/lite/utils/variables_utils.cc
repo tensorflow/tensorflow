@@ -60,7 +60,8 @@ bool IsSupportedVariableType(ShapedType type) {
          quant_type.isSigned()))
       return true;
   }
-  return element_type.isF32() || element_type.isF64() ||
+  return element_type.isF32() || element_type.isF16() ||
+         element_type.isBF16() || element_type.isF64() ||
          element_type.isInteger(1) || element_type.isInteger(8) ||
          element_type.isInteger(32) || element_type.isSignlessInteger(64);
 }

@@ -2339,6 +2339,41 @@ class FromSavedModelTest(lite_v2_test_util.ModelTest):
     for tf_result, tflite_result in zip(expected_value, actual_value[0]):
       self.assertAllClose(tf_result, tflite_result, atol=1e-05)
 
+  @parameterized.named_parameters(
+      ('Float16', dtypes.float16), ('BFloat16', dtypes.bfloat16)
+  )
+  @test_util.run_v2_only
+  def testNativeVariablesModel16BitFloat(self, dtype):
+    class Model(autotrackable.AutoTrackable):
+
+      def __init__(self):
+        super().__init__()
+        self.var = tf.Variable(tf.zeros((1, 4), dtype=dtype))
+
+      @tf.function
+      def assign_and_read(self, x):
+        self.var.assign(x)
+        return self.var.read_value()
+
+    root = Model()
+    input_data = tf.constant([[1.0, 2.0, 3.0, 4.0]], dtype=dtype)
+    to_save = root.assign_and_read.get_concrete_function(input_data)
+
+    save_dir = os.path.join(self.get_temp_dir(), 'saved_model')
+    save.save(root, save_dir, to_save)
+
+    converter = lite.TFLiteConverterV2.from_saved_model(save_dir)
+    converter.experimental_enable_resource_variables = True
+    tflite_model = converter.convert()
+
+    expected_value = root.assign_and_read(input_data)
+    actual_value = self._evaluateTFLiteModel(tflite_model, [input_data])
+    self.assertAllClose(
+        tf.cast(expected_value, tf.float32),
+        actual_value[0].astype(np.float32),
+        atol=1e-03,
+    )
+
   @test_util.run_v2_only
   def testSignatures(self):
     """Test values for `signature_keys` argument."""

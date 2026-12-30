@@ -117,6 +117,32 @@ func.func @variables(%arg0: tensor<2xf32>) -> tensor<2xf32> {
 
 // -----
 
+// CHECK-LABEL: variablesF16
+func.func @variablesF16(%arg0: tensor<2xf16>) -> tensor<2xf16> {
+  // CHECK: "tfl.var_handle"() <{container = "", shared_name = "v"}> : () -> tensor<!tfl.resource<tensor<2xf16>>>
+  %0 = "tfl.var_handle"() {container = "", shared_name = "v"} : () -> tensor<!tfl.resource<tensor<2xf16>>>
+  // CHECK: "tfl.assign_variable"
+  "tfl.assign_variable"(%0, %arg0) : (tensor<!tfl.resource<tensor<2xf16>>>, tensor<2xf16>) -> ()
+  // CHECK: "tfl.read_variable"
+  %1 = "tfl.read_variable"(%0) : (tensor<!tfl.resource<tensor<2xf16>>>) -> tensor<2xf16>
+  func.return %1 : tensor<2xf16>
+}
+
+// -----
+
+// CHECK-LABEL: variablesBf16
+func.func @variablesBf16(%arg0: tensor<2xbf16>) -> tensor<2xbf16> {
+  // CHECK: "tfl.var_handle"() <{container = "", shared_name = "v"}> : () -> tensor<!tfl.resource<tensor<2xbf16>>>
+  %0 = "tfl.var_handle"() {container = "", shared_name = "v"} : () -> tensor<!tfl.resource<tensor<2xbf16>>>
+  // CHECK: "tfl.assign_variable"
+  "tfl.assign_variable"(%0, %arg0) : (tensor<!tfl.resource<tensor<2xbf16>>>, tensor<2xbf16>) -> ()
+  // CHECK: "tfl.read_variable"
+  %1 = "tfl.read_variable"(%0) : (tensor<!tfl.resource<tensor<2xbf16>>>) -> tensor<2xbf16>
+  func.return %1 : tensor<2xbf16>
+}
+
+// -----
+
 // CHECK-LABEL: hashtable
 func.func @hashtable(%arg0: tensor<2x!tfl.string>, %arg1: tensor<2xi64>) -> tensor<2xi64> {
   // CHECK: "tfl.hashtable"() <{key_dtype = !tfl.string, table_id = 1 : i32, value_dtype = i64}> : () -> tensor<1x!tfl.resource>
