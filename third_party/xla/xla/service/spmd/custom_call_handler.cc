@@ -89,61 +89,8 @@ ParseOpaqueAsAttributes(const HloInstruction* hlo) {
   return result;
 }
 
-// Parses the opaque string of a custom call instruction into a map of integer
-// attributes and a map of array attributes.
-absl::StatusOr<
-    std::pair<absl::flat_hash_map<std::string, int64_t>,
-              absl::flat_hash_map<std::string, std::vector<int64_t>>>>
-ParseOpaqueAsAttributesWithArrays(const HloInstruction* hlo) {
-  absl::string_view opaque = Cast<HloCustomCallInstruction>(hlo)->opaque();
-  HloLexer lexer(opaque);
-  absl::flat_hash_map<std::string, int64_t> int_attrs;
-  absl::flat_hash_map<std::string, std::vector<int64_t>> array_attrs;
-
-  while (lexer.Lex() != TokKind::kEof) {
-    if (lexer.GetKind() != TokKind::kAttributeName) {
-      return InvalidArgument("Expects attribute name, %s", opaque);
-    }
-    std::string attr_name = lexer.GetStrVal();
-    if (lexer.Lex() == TokKind::kLsquare) {
-      std::vector<int64_t> arr;
-      while (true) {
-        if (lexer.Lex() == TokKind::kInt) {
-          arr.push_back(lexer.GetInt64Val());
-          auto next_tok = lexer.Lex();
-          if (next_tok == TokKind::kComma) {
-            continue;
-          } else if (next_tok == TokKind::kRsquare) {
-            break;
-          } else {
-            return InvalidArgument("expects comma or ] in array, %s", opaque);
-          }
-        } else if (lexer.GetKind() == TokKind::kRsquare) {
-          break;
-        } else {
-          return InvalidArgument("expects integer or ] in array, %s", opaque);
-        }
-      }
-      array_attrs[attr_name] = arr;
-    } else if (lexer.GetKind() == TokKind::kInt) {
-      int_attrs[attr_name] = lexer.GetInt64Val();
-    } else {
-      return InvalidArgument("expects integer or array attribute value, %s",
-                             opaque);
-    }
-
-    if (lexer.Lex() != TokKind::kComma) {
-      break;
-    }
-  }
-  return std::make_pair(int_attrs, array_attrs);
-}
-
 constexpr char kSPMDOpMultiPad[] = "_SPMDInternalOp_MultiPad";
 constexpr char kSPMDOpRotateRight[] = "_SPMDInternalOp_RotateRight";
-constexpr char kSPMDOpMultiRotate[] = "_SPMDInternalOp_MultiRotate";
-constexpr char kSPMDOpMultiSlice[] = "_SPMDInternalOp_MultiSlice";
-constexpr char kSPMDOpWrap[] = "_SPMDInternalOp_Wrap";
 
 bool IsTopKIndexOutputUsed(const HloInstruction* hlo) {
   if (hlo->IsRoot()) {
@@ -281,32 +228,63 @@ absl::Status ValidateLocalShardForHaloExchange(
   return absl::OkStatus();
 }
 
-}  // namespace
+absl::StatusOr<int64_t> ReadCheckedInt64(const HloLexer& lexer,
+                                         absl::string_view opaque) {
+  if (lexer.GetKind() != TokKind::kInt) {
+    return InvalidArgument("Expects integer attribute value, %s", opaque);
+  }
+  const int64_t value = lexer.GetInt64Val();
+  // Reject unsigned [2^63, 2^64 - 1] literals bit-cast to negative int64_t.
+  if (value < 0 && *lexer.GetLoc() != '-') {
+    return InvalidArgument("Integer attribute overflows int64_t, %s", opaque);
+  }
+  return value;
+}
 
-absl::StatusOr<absl::flat_hash_map<std::string, int64_t>> ParseSpmdOpAttributes(
-    absl::string_view opaque) {
+template <bool kAllowArrays, typename ValueType>
+absl::StatusOr<absl::flat_hash_map<std::string, ValueType>>
+ParseSpmdOpAttributesImpl(absl::string_view opaque) {
   HloLexer lexer(opaque);
-  absl::flat_hash_map<std::string, int64_t> attrs;
+  absl::flat_hash_map<std::string, ValueType> values;
   if (lexer.Lex() == TokKind::kEof) {
-    return attrs;
+    return values;
   }
   while (true) {
     if (lexer.GetKind() != TokKind::kAttributeName) {
       return InvalidArgument("Expects attribute name, %s", opaque);
     }
     std::string attr_name = lexer.GetStrVal();
-    if (attrs.contains(attr_name)) {
+    if (values.contains(attr_name)) {
       return InvalidArgument("Duplicate attribute %s in %s", attr_name, opaque);
     }
-    if (lexer.Lex() != TokKind::kInt) {
-      return InvalidArgument("Expects integer attribute value, %s", opaque);
+    lexer.Lex();
+    if constexpr (kAllowArrays) {
+      if (lexer.GetKind() == TokKind::kLsquare) {
+        std::vector<int64_t> elements;
+        if (lexer.Lex() != TokKind::kRsquare) {
+          while (true) {
+            ABSL_ASSIGN_OR_RETURN(int64_t element, ReadCheckedInt64(lexer, opaque));
+            elements.push_back(element);
+            TokKind element_sep = lexer.Lex();
+            if (element_sep == TokKind::kRsquare) {
+              break;
+            }
+            if (element_sep != TokKind::kComma) {
+              return InvalidArgument("Expects comma or ']' in array, %s",
+                                     opaque);
+            }
+            lexer.Lex();
+          }
+        }
+        values.emplace(std::move(attr_name), std::move(elements));
+      } else {
+        ABSL_ASSIGN_OR_RETURN(int64_t value, ReadCheckedInt64(lexer, opaque));
+        values.emplace(std::move(attr_name), value);
+      }
+    } else {
+      ABSL_ASSIGN_OR_RETURN(int64_t value, ReadCheckedInt64(lexer, opaque));
+      values.emplace(std::move(attr_name), value);
     }
-    int64_t value = lexer.GetInt64Val();
-    // Reject unsigned [2^63, 2^64 - 1] literals bit-cast to negative int64_t.
-    if (value < 0 && *lexer.GetLoc() != '-') {
-      return InvalidArgument("Integer attribute overflows int64_t, %s", opaque);
-    }
-    attrs.emplace(std::move(attr_name), value);
     TokKind sep = lexer.Lex();
     if (sep == TokKind::kEof) {
       break;
@@ -318,6 +296,23 @@ absl::StatusOr<absl::flat_hash_map<std::string, int64_t>> ParseSpmdOpAttributes(
       return InvalidArgument("Unexpected trailing comma, %s", opaque);
     }
   }
+  return values;
+}
+
+}  // namespace
+
+absl::StatusOr<absl::flat_hash_map<std::string, int64_t>> ParseSpmdOpAttributes(
+    absl::string_view opaque) {
+  return ParseSpmdOpAttributesImpl</*kAllowArrays=*/false, int64_t>(opaque);
+}
+
+absl::StatusOr<SpmdOpAttributes> ParseSpmdOpAttributesWithArrays(
+    absl::string_view opaque) {
+  SpmdOpAttributes attrs;
+  ABSL_ASSIGN_OR_RETURN(
+      attrs.values,
+      (ParseSpmdOpAttributesImpl</*kAllowArrays=*/true,
+                                 SpmdOpAttributes::Value>(opaque)));
   return attrs;
 }
 
@@ -406,7 +401,6 @@ absl::StatusOr<SpmdWrapConfig> ParseSpmdWrapConfigImpl(
   }
   return config;
 }
-
 }  // namespace
 
 absl::StatusOr<SpmdWrapConfig> ParseSpmdWrapConfig(const HloInstruction* hlo) {
@@ -416,6 +410,74 @@ absl::StatusOr<SpmdWrapConfig> ParseSpmdWrapConfig(const HloInstruction* hlo) {
 absl::StatusOr<SpmdWrapConfig> ParseSpmdMultiRotateConfig(
     const HloInstruction* hlo) {
   return ParseSpmdWrapConfigImpl(hlo, /*is_multi_rotate=*/true);
+}
+
+absl::StatusOr<SpmdMultiSliceConfig> ParseSpmdMultiSliceConfig(
+    const HloInstruction* hlo) {
+  constexpr absl::string_view kOpName = "SPMD multi slice op";
+  TF_RET_CHECK(hlo != nullptr && hlo->opcode() == HloOpcode::kCustomCall)
+      << kOpName << " must be a custom call";
+  ABSL_ASSIGN_OR_RETURN(
+      SpmdOpAttributes attrs,
+      ParseSpmdOpAttributesWithArrays(hlo->raw_backend_config_string()));
+  auto require_int = [&](absl::string_view key) -> absl::StatusOr<int64_t> {
+    std::optional<int64_t> value = attrs.FindInt(key);
+    TF_RET_CHECK(value.has_value())
+        << "No " << key << " attribute in " << kOpName;
+    return *value;
+  };
+  auto require_array =
+      [&](absl::string_view key) -> absl::StatusOr<std::vector<int64_t>> {
+    std::optional<absl::Span<const int64_t>> value = attrs.FindArray(key);
+    TF_RET_CHECK(value.has_value())
+        << "No " << key << " attribute in " << kOpName;
+    return SpanToVector(*value);
+  };
+  SpmdMultiSliceConfig config;
+  ABSL_ASSIGN_OR_RETURN(config.dimension, require_int("dimension"));
+  ABSL_ASSIGN_OR_RETURN(config.amount, require_int("amount"));
+  ABSL_ASSIGN_OR_RETURN(config.bufferize, require_int("bufferize"));
+  ABSL_ASSIGN_OR_RETURN(config.start_indices, require_array("start_indices"));
+  ABSL_ASSIGN_OR_RETURN(config.limit_indices, require_array("limit_indices"));
+  ABSL_ASSIGN_OR_RETURN(config.strides, require_array("strides"));
+  TF_RET_CHECK(attrs.values.size() == 6)
+      << "Unexpected attribute in " << kOpName;
+  TF_RET_CHECK(config.amount >= 0)
+      << "Amount must be non-negative in " << kOpName;
+  TF_RET_CHECK(hlo->operand_count() == 1)
+      << kOpName << " requires exactly one operand";
+  const Shape& input_shape = hlo->operand(0)->shape();
+  TF_RET_CHECK(input_shape.IsArray() && config.dimension >= 0 &&
+               config.dimension <
+                   static_cast<int64_t>(input_shape.dimensions().size()))
+      << kOpName << " requires a valid array operand and dimension";
+  const int64_t rank = input_shape.dimensions().size();
+  TF_RET_CHECK(static_cast<int64_t>(config.start_indices.size()) == rank &&
+               static_cast<int64_t>(config.limit_indices.size()) == rank &&
+               static_cast<int64_t>(config.strides.size()) == rank)
+      << kOpName << " index/stride arrays must match operand rank";
+  TF_RET_CHECK(hlo->shape().IsTuple() && !hlo->shape().tuple_shapes().empty())
+      << kOpName << " requires a non-empty tuple output";
+  TF_RET_CHECK(static_cast<uint64_t>(hlo->shape().tuple_shapes().size() - 1) ==
+               static_cast<uint64_t>(config.amount))
+      << kOpName << " tuple arity must equal amount + 1";
+  const Shape& output_shape = hlo->shape().tuple_shapes(0);
+  TF_RET_CHECK(output_shape.IsArray() &&
+               output_shape.dimensions().size() == rank &&
+               output_shape.element_type() == input_shape.element_type())
+      << kOpName << " result element shape must match operand rank and type";
+  for (const Shape& result : hlo->shape().tuple_shapes()) {
+    TF_RET_CHECK(ShapeUtil::Compatible(result, output_shape))
+        << kOpName << " tuple elements must have compatible shapes";
+  }
+  const int64_t in_dim = input_shape.dimensions(config.dimension);
+  const int64_t out_dim = output_shape.dimensions(config.dimension);
+  const int64_t start = config.start_indices[config.dimension];
+  const int64_t limit = config.limit_indices[config.dimension];
+  TF_RET_CHECK(start >= 0 && start <= in_dim && limit >= start &&
+               limit <= in_dim && limit - start == out_dim)
+      << kOpName << " start/limit indices are inconsistent with shapes";
+  return config;
 }
 
 absl::Status SpmdPartitioningVisitor::HandleCustomCallTopK(
@@ -1187,34 +1249,12 @@ SpmdPartitioningVisitor::ConstructHaloExchangeSuperShard(
 
 absl::Status SpmdPartitioningVisitor::HandleCustomCallSPMDInternal_MultiSlice(
     HloInstruction* hlo) {
-  ABSL_ASSIGN_OR_RETURN(auto attrs_pair, ParseOpaqueAsAttributesWithArrays(hlo));
-  auto& int_attrs = attrs_pair.first;
-  auto& array_attrs = attrs_pair.second;
-
-  auto dim_it = int_attrs.find("dimension");
-  TF_RET_CHECK(dim_it != int_attrs.end())
-      << "No dimension attribute in SPMD multi slice op";
-  int64_t dim = dim_it->second;
-
-  auto bufferize_it = int_attrs.find("bufferize");
-  TF_RET_CHECK(bufferize_it != int_attrs.end())
-      << "No bufferize attribute in SPMD multi slice op";
-  int64_t bufferize = bufferize_it->second;
-
-  auto amount_it = int_attrs.find("amount");
-  TF_RET_CHECK(amount_it != int_attrs.end())
-      << "No amount attribute in SPMD multi slice op";
-  int64_t amount = amount_it->second;
-
-  auto start_indices_it = array_attrs.find("start_indices");
-  TF_RET_CHECK(start_indices_it != array_attrs.end())
-      << "No start_indices attribute in SPMD multi slice op";
-  int64_t start_index = start_indices_it->second.at(dim);
-
-  auto limit_indices_it = array_attrs.find("limit_indices");
-  TF_RET_CHECK(limit_indices_it != array_attrs.end())
-      << "No limit_indices attribute in SPMD multi slice op";
-  int64_t limit_index = limit_indices_it->second.at(dim);
+  ABSL_ASSIGN_OR_RETURN(SpmdMultiSliceConfig config, ParseSpmdMultiSliceConfig(hlo));
+  const int64_t dim = config.dimension;
+  const int64_t bufferize = config.bufferize;
+  const int64_t amount = config.amount;
+  const int64_t start_index = config.start_indices[dim];
+  const int64_t limit_index = config.limit_indices[dim];
 
   const HloInstruction* input_operand = hlo->operand(0);
   PartitionedHlo input = GetPartitionedHlo(input_operand);

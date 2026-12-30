@@ -1,0 +1,1459 @@
+/* Copyright 2026 The OpenXLA Authors.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#include "xla/service/spmd/halo_shard_aligner.h"
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <initializer_list>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <tuple>
+#include <utility>
+#include <variant>
+#include <vector>
+
+#include "absl/algorithm/container.h"
+#include "absl/container/flat_hash_map.h"
+#include "absl/container/flat_hash_set.h"
+#include "absl/container/inlined_vector.h"
+#include "absl/hash/hash.h"
+#include "absl/log/log.h"
+#include "absl/status/status.h"
+#include "absl/status/status_macros.h"
+#include "absl/status/statusor.h"
+#include "absl/strings/str_cat.h"
+#include "absl/strings/str_join.h"
+#include "absl/strings/string_view.h"
+#include "absl/types/span.h"
+#include "xla/comparison_util.h"
+#include "xla/hlo/ir/hlo_casting_utils.h"
+#include "xla/hlo/ir/hlo_computation.h"
+#include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_instructions.h"
+#include "xla/hlo/ir/hlo_module.h"
+#include "xla/hlo/ir/hlo_opcode.h"
+#include "xla/hlo/ir/hlo_sharding.h"
+#include "xla/hlo/ir/named_sharding.h"
+#include "xla/hlo/ir/tile_assignment.h"
+#include "xla/hlo/transforms/simplifiers/hlo_dce.h"
+#include "xla/literal.h"
+#include "xla/literal_util.h"
+#include "xla/service/spmd/custom_call_handler.h"
+#include "xla/service/spmd/spmd_partitioner_util.h"
+#include "xla/shape.h"
+#include "xla/shape_util.h"
+#include "xla/util.h"
+#include "xla/xla_data.pb.h"
+
+namespace xla::spmd {
+namespace {
+
+// =============================================================================
+// Alignment heuristics
+// =============================================================================
+//
+// When a dimension of size `D` sharded across `P` partitions crosses the
+// `S` <-> `S + 1` uniform shard-size boundary (`ceil(D / P)`), shard `k` shifts
+// by `k` elements relative to the coarser layout, forcing an `O(P)`-wide
+// collective-permute instead of an `O(halo)` neighbor exchange. Aligning the
+// smaller side up to `S * P + 1` (shard size `S + 1`) eliminates that drift at
+// the cost of `+1` element per local shard along the aligned axis.
+
+// Minimum partition count `P` along a tiled axis to consider for alignment.
+// At `P < 4`, `MaxHaloShift(P)` is <= 1 and cross-shard drift (`P - 1`) is
+// small enough that uniform resharding is already narrow compared to padding.
+constexpr int64_t kMinAlignedPartitions = 4;
+
+// Minimum local shard size `S` to align up to `S + 1`. Caps per-axis memory
+// and elementwise overhead `(S + 1) / S` at <= 12.5% and avoids padding tiny
+// sharded dimensions (e.g. small channel or index axes).
+constexpr int64_t kMinAlignedShardSize = 8;
+
+// Maximum number of weight-sorted `(axis, low_shard)` candidates to evaluate
+// via speculative `BuildPlan` trials, bounding compile time on large modules
+// while easily covering the few spatial grid dimensions of stencil workloads.
+constexpr int64_t kMaxCandidates = 32;
+
+// Maximum halo shift for both candidate discovery and near-boundary alignment
+// along an axis of `num_shards` (`P`) partitions:
+//   1. Candidate filter (`shift <= (P - 1) / 2`): an unaligned `S <-> S + 1`
+//      crossing drifts by up to `P - 1` elements across shards, so capping
+//      `shift` at `(P - 1) / 2` filters out large non-halo crops/pads and
+//      ensures the aligned `O(shift)` exchange is strictly under half the
+//      unaligned drift.
+//   2. Near-boundary window (`dim_size > S * P - (P - 1) / 2`): aligns only
+//      dimensions within one halo width below `S * P`, adding at most
+//      `(P - 1) / 2 + 1` trailing padding elements so half-empty arrays that
+//      merely share shard size `S` are not over-padded and the final active
+//      shard stays well-populated for `FitsPaddedHalo`.
+int64_t MaxHaloShift(int64_t num_shards) { return (num_shards - 1) / 2; }
+
+// =============================================================================
+// Device-axis identification and alignment targets
+// =============================================================================
+//
+// Instructions with different ranks or sharding layouts can share the same
+// physical device axis (e.g. a 1D `[8]` broadcast operand partially replicated
+// on Y and a 2D `[8, 8]` grid). We identify each tiled axis by its ordered
+// device fiber (`AxisKey`: the sequence of device IDs along that dimension at
+// index 0 of all other tile dimensions) and intern distinct fibers into dense
+// `AxisId`s (`0..N-1`) via `AxisKeyCache`.
+using AxisKey = std::vector<int64_t>;
+using AxisId = int32_t;
+constexpr AxisId kInvalidAxisId = -1;
+
+// Requests aligning near-boundary dimensions along physical device axis `axis`
+// whose uniform shard size is `low_shard` (`S`) up to `S * P + 1` (`S + 1`).
+struct ShardTarget {
+  AxisId axis = kInvalidAxisId;
+  int64_t low_shard = 0;
+
+  bool operator==(const ShardTarget&) const = default;
+
+  template <typename H>
+  friend H AbslHashValue(H h, const ShardTarget& target) {
+    return H::combine(std::move(h), target.axis, target.low_shard);
+  }
+};
+
+// Small set of `ShardTarget`s (size 1 during each speculative trial, and at
+// most `kMaxCandidates` in the final joint plan). Backed by an inline vector
+// to avoid heap allocation and hashing in the hot
+// `AlignedShape`/`CrossesTarget` lookups.
+class ShardTargetSet {
+ public:
+  ShardTargetSet() = default;
+  ShardTargetSet(std::initializer_list<ShardTarget> targets) {
+    for (const ShardTarget& target : targets) {
+      Insert(target);
+    }
+  }
+
+  bool Contains(AxisId axis, int64_t low_shard) const {
+    return absl::c_linear_search(targets_, ShardTarget{axis, low_shard});
+  }
+
+  void Insert(ShardTarget target) {
+    if (!Contains(target.axis, target.low_shard)) {
+      targets_.push_back(target);
+    }
+  }
+
+  bool empty() const { return targets_.empty(); }
+  size_t size() const { return targets_.size(); }
+
+ private:
+  absl::InlinedVector<ShardTarget, 4> targets_;
+};
+
+using ParsedHaloCall = std::variant<SpmdWrapConfig, SpmdMultiSliceConfig>;
+
+bool IsSupportedTiledSharding(const HloSharding& sharding) {
+  return !sharding.IsTuple() && sharding.IsTiled() &&
+         !sharding.HasNonReplicatedSubgroup();
+}
+
+bool IsSupportedLeafSharding(const HloSharding& sharding) {
+  return !sharding.IsTuple() && (sharding.IsReplicatedOrSingleDevice() ||
+                                 IsSupportedTiledSharding(sharding));
+}
+
+bool IsStaticArray(const Shape& shape) {
+  return shape.IsArrayExcludingBuffer() && !shape.is_dynamic() &&
+         !ShapeUtil::IsZeroElementArray(shape);
+}
+
+// Returns whether `operand` is a static array carrying the same sharding as
+// `user`.
+bool HasMatchingShardedStaticArray(const HloInstruction* operand,
+                                   const HloInstruction* user) {
+  return IsStaticArray(operand->shape()) && operand->has_sharding() &&
+         user->has_sharding() && operand->sharding() == user->sharding();
+}
+
+bool HasMatchingStaticInput(const HloInstruction* hlo) {
+  return IsStaticArray(hlo->shape()) &&
+         HasMatchingShardedStaticArray(hlo->operand(0), hlo);
+}
+
+bool IsAlignableElementwise(const HloInstruction* hlo) {
+  return HloInstruction::IsOpElementwise(hlo->opcode()) &&
+         hlo->IsElementwise() && !hlo->HasSideEffect();
+}
+
+// Replaces `base`'s dimensions with `dims`, preserving type and layout.
+Shape WithDimensions(Shape base, absl::Span<const int64_t> dims) {
+  for (int64_t d = 0; d < static_cast<int64_t>(dims.size()); ++d) {
+    base.set_dimensions(d, dims[d]);
+  }
+  return base;
+}
+
+bool IsValidShapeWithDims(const Shape& base, absl::Span<const int64_t> dims) {
+  return ShapeUtil::ValidateShapeWithOptionalLayout(WithDimensions(base, dims))
+      .ok();
+}
+
+bool CanResizeTo(const Shape& shape, absl::Span<const int64_t> target_dims) {
+  return target_dims == shape.dimensions() ||
+         IsValidShapeWithDims(shape, target_dims);
+}
+
+bool CanBuildValidMask(const Shape& shape) {
+  return ShapeUtil::ValidateShapeWithOptionalLayout(
+             ShapeUtil::ChangeElementType(shape, GetOffsetType(shape)))
+      .ok();
+}
+
+HloInstruction* AddDerived(HloComputation* comp, const HloInstruction* origin,
+                           std::unique_ptr<HloInstruction> created) {
+  HloInstruction* added = comp->AddInstruction(std::move(created));
+  origin->SetupDerivedInstruction(added);
+  return added;
+}
+
+HloInstruction* AddReplicatedScalar(HloComputation* comp, Literal scalar) {
+  HloInstruction* constant =
+      comp->AddInstruction(HloInstruction::CreateConstant(std::move(scalar)));
+  constant->set_sharding(HloSharding::Replicate());
+  return constant;
+}
+
+HloInstruction* CreatePrefixSlice(HloComputation* comp, HloInstruction* input,
+                                  const Shape& target) {
+  const int64_t rank = target.dimensions().size();
+  return comp->AddInstruction(HloInstruction::CreateSlice(
+      target, input, std::vector<int64_t>(rank, 0),
+      SpanToVector(target.dimensions()), std::vector<int64_t>(rank, 1)));
+}
+
+bool AllDimsEqualExcept(absl::Span<const int64_t> lhs,
+                        absl::Span<const int64_t> rhs, int64_t excluded_dim) {
+  for (int64_t d = 0; d < static_cast<int64_t>(lhs.size()); ++d) {
+    if (d != excluded_dim && lhs[d] != rhs[d]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Returns whether every user of `hlo` is a control-dependency-free
+// `get-tuple-element` whose sharding equals `expected_sharding`.
+bool AllUsersAreAlignableGtesWithSharding(
+    const HloInstruction* hlo, const HloSharding& expected_sharding) {
+  return absl::c_all_of(hlo->users(), [&](const HloInstruction* user) {
+    return user->opcode() == HloOpcode::kGetTupleElement &&
+           !user->HasControlDependencies() && user->has_sharding() &&
+           user->sharding() == expected_sharding;
+  });
+}
+
+// Returns whether `orig_in` across `shard_size`-wide shards fits in
+// `num_shards` with enough elements on the last participating shard for both
+// halo widths.
+bool FitsPaddedHalo(int64_t orig_in, int64_t shard_size, int64_t num_shards,
+                    int64_t left, int64_t right) {
+  const int64_t participating = CeilOfRatio(orig_in, shard_size);
+  return participating <= num_shards &&
+         orig_in - (participating - 1) * shard_size >= std::max(left, right);
+}
+
+Shape MakeUniformTupleShape(const Shape& tuple_shape, const Shape& element) {
+  return ShapeUtil::MakeTupleShape(
+      std::vector<Shape>(tuple_shape.tuple_shapes().size(), element));
+}
+
+// Validates aligner-specific invariants for unary halo custom calls (no side
+// effects, unconstrained layout, uniform tiled sharding, static non-empty array
+// shapes, and identical layouts/memory spaces across tuple elements).
+bool IsAlignableUnaryHaloCall(const HloInstruction* hlo, bool expect_tuple) {
+  if (hlo->HasSideEffect() ||
+      Cast<HloCustomCallInstruction>(hlo)->layout_constrained() ||
+      hlo->operand_count() != 1 || !hlo->has_sharding() ||
+      !hlo->operand(0)->has_sharding() ||
+      !IsStaticArray(hlo->operand(0)->shape()) ||
+      !IsSupportedTiledSharding(hlo->operand(0)->sharding())) {
+    return false;
+  }
+  const HloSharding& in_sharding = hlo->operand(0)->sharding();
+  if (expect_tuple) {
+    if (!hlo->shape().IsTuple() || hlo->shape().tuple_shapes().empty() ||
+        !hlo->sharding().IsTuple() ||
+        hlo->sharding().tuple_elements().size() !=
+            hlo->shape().tuple_shapes().size() ||
+        !absl::c_all_of(
+            hlo->sharding().tuple_elements(),
+            [&](const HloSharding& s) { return s == in_sharding; })) {
+      return false;
+    }
+    const Shape& first = hlo->shape().tuple_shapes(0);
+    return IsStaticArray(first) &&
+           absl::c_all_of(hlo->shape().tuple_shapes(), [&](const Shape& elem) {
+             return ShapeUtil::Equal(elem, first);
+           });
+  }
+  return hlo->sharding() == in_sharding && IsStaticArray(hlo->shape());
+}
+
+// Parses a supported SPMD halo custom call (`Wrap`, `MultiRotate`, or
+// `MultiSlice`) via the shared `custom_call_handler` parsers and verifies the
+// additional invariants required by `HaloShardAligner`.
+std::optional<ParsedHaloCall> ParseAlignableHaloCall(
+    const HloInstruction* hlo) {
+  const absl::string_view target = hlo->custom_call_target();
+  const bool is_wrap = target == kSPMDOpWrap;
+  const bool is_multi_rotate = target == kSPMDOpMultiRotate;
+  const bool is_multi_slice = target == kSPMDOpMultiSlice;
+  if (!is_wrap && !is_multi_rotate && !is_multi_slice) {
+    return std::nullopt;
+  }
+  if (!IsAlignableUnaryHaloCall(hlo, /*expect_tuple=*/!is_wrap)) {
+    return std::nullopt;
+  }
+  const Shape& in_shape = hlo->operand(0)->shape();
+  if (is_multi_slice) {
+    absl::StatusOr<SpmdMultiSliceConfig> config =
+        ParseSpmdMultiSliceConfig(hlo);
+    if (!config.ok()) {
+      return std::nullopt;
+    }
+    const Shape& out_shape = hlo->shape().tuple_shapes(0);
+    const int64_t dim = config->dimension;
+    const int64_t in_dim = in_shape.dimensions(dim);
+    const int64_t out_dim = out_shape.dimensions(dim);
+    const int64_t start = config->start_indices[dim];
+    if (!AllDimsEqualExcept(in_shape.dimensions(), out_shape.dimensions(),
+                            dim) ||
+        config->amount > in_dim - start - out_dim) {
+      return std::nullopt;
+    }
+    for (int64_t d = 0; d < in_shape.dimensions().size(); ++d) {
+      if (config->strides[d] != 1 ||
+          (d != dim && (config->start_indices[d] != 0 ||
+                        config->limit_indices[d] != in_shape.dimensions(d)))) {
+        return std::nullopt;
+      }
+    }
+    return *std::move(config);
+  }
+  absl::StatusOr<SpmdWrapConfig> config = is_multi_rotate
+                                              ? ParseSpmdMultiRotateConfig(hlo)
+                                              : ParseSpmdWrapConfig(hlo);
+  // Refuse to align calls that already carry an explicit padded `input_size`.
+  if (!config.ok() || config->input_size.has_value()) {
+    return std::nullopt;
+  }
+  const int64_t in_dim = in_shape.dimensions(config->dimension);
+  if (config->left_amount > in_dim || config->right_amount > in_dim) {
+    return std::nullopt;
+  }
+  return *std::move(config);
+}
+
+HloInstruction* BuildValidMask(HloComputation* comp, const Shape& shape,
+                               const HloInstruction* origin, int64_t dim,
+                               int64_t limit) {
+  const PrimitiveType index_type = GetOffsetType(shape);
+  const Shape index_shape = ShapeUtil::ChangeElementType(shape, index_type);
+  HloInstruction* iota =
+      AddDerived(comp, origin, HloInstruction::CreateIota(index_shape, dim));
+  HloInstruction* bound =
+      AddReplicatedScalar(comp, LiteralUtil::CreateR0(index_type, limit));
+  HloInstruction* broadcast = AddDerived(
+      comp, origin, HloInstruction::CreateBroadcast(index_shape, bound, {}));
+  return AddDerived(comp, origin,
+                    HloInstruction::CreateCompare(
+                        ShapeUtil::ChangeElementType(shape, PRED), iota,
+                        broadcast, Comparison::Direction::kLt));
+}
+
+// Interns ordered device fibers along tiled dimensions into dense `AxisId`s
+// and caches per-`HloSharding` lookup results using a non-materializing
+// structural hash (avoiding `AbslHashValue(HloSharding)`, which materializes
+// and hashes the full `P`-device `TileAssignment::array()` on every lookup).
+class AxisKeyCache {
+ public:
+  // Returns the interned ID of the ordered device fiber along `dim`, or
+  // `kInvalidAxisId` if `dim` is not a supported tiled axis of at least
+  // `kMinAlignedPartitions` shards.
+  AxisId GetAxis(const HloSharding& sharding, int64_t dim) {
+    if (dim < 0 || !IsSupportedTiledSharding(sharding)) {
+      return kInvalidAxisId;
+    }
+    auto [it, inserted] = cache_.try_emplace(sharding);
+    if (inserted) {
+      HloSharding v2 =
+          sharding.UseNamedShardingLeaf()
+              ? HloSharding::V3ToV2Sharding(sharding.named_sharding())
+              : sharding;
+      const int64_t rank = v2.TiledDataRank();
+      it->second.assign(rank, kInvalidAxisId);
+      std::vector<int64_t> indices(v2.tile_assignment().num_dimensions(), 0);
+      for (int64_t d = 0; d < rank; ++d) {
+        const int64_t num_shards = v2.dimension(d);
+        if (num_shards < kMinAlignedPartitions) {
+          continue;
+        }
+        AxisKey fiber(num_shards);
+        for (int64_t k = 0; k < num_shards; ++k) {
+          indices[d] = k;
+          fiber[k] = v2.tile_assignment()(indices);
+        }
+        indices[d] = 0;
+        auto [intern_it, intern_inserted] =
+            interner_.try_emplace(fiber, static_cast<AxisId>(fibers_.size()));
+        if (intern_inserted) {
+          fibers_.push_back(std::move(fiber));
+        }
+        it->second[d] = intern_it->second;
+      }
+    }
+    return dim < static_cast<int64_t>(it->second.size()) ? it->second[dim]
+                                                         : kInvalidAxisId;
+  }
+
+  int64_t NumShards(AxisId id) const {
+    return static_cast<int64_t>(fibers_[id].size());
+  }
+
+  const AxisKey& Fiber(AxisId id) const { return fibers_[id]; }
+
+ private:
+  struct FastTiledShardingHash {
+    static size_t HashTile(const TileAssignment& tile) {
+      if (const std::optional<IotaTileAssignment>& iota = tile.iota()) {
+        return absl::HashOf(true, iota->dims(), iota->reshape_dims(),
+                            iota->transpose_perm());
+      }
+      return absl::HashOf(false, tile.array());
+    }
+
+    size_t operator()(const HloSharding& s) const {
+      if (s.UseNamedShardingLeaf()) {
+        const NamedSharding& ns = s.named_sharding();
+        size_t h = absl::HashOf(true, HashTile(ns.mesh().device_assignment()),
+                                ns.dim_shardings().size(), ns.unreduced_axes(),
+                                ns.manual_axes());
+        for (const NamedSharding::DimensionSharding& ds : ns.dim_shardings()) {
+          h = absl::HashOf(h, ds.axes(), ds.is_closed());
+        }
+        return h;
+      }
+      return absl::HashOf(false, HashTile(s.tile_assignment()),
+                          s.ReplicateOnLastTileDim(), s.subgroup_types());
+    }
+  };
+
+  struct FastTiledShardingEq {
+    static bool SameTileRep(const TileAssignment& a, const TileAssignment& b) {
+      if (a.iota().has_value() != b.iota().has_value()) {
+        return false;
+      }
+      return a.iota().has_value() ? (*a.iota() == *b.iota())
+                                  : (a.array() == b.array());
+    }
+
+    bool operator()(const HloSharding& a, const HloSharding& b) const {
+      if (a.UseNamedShardingLeaf() != b.UseNamedShardingLeaf()) {
+        return false;
+      }
+      if (a.UseNamedShardingLeaf()) {
+        const NamedSharding& na = a.named_sharding();
+        const NamedSharding& nb = b.named_sharding();
+        return SameTileRep(na.mesh().device_assignment(),
+                           nb.mesh().device_assignment()) &&
+               na.dim_shardings() == nb.dim_shardings() &&
+               na.unreduced_axes() == nb.unreduced_axes() &&
+               na.manual_axes() == nb.manual_axes();
+      }
+      return a.ReplicateOnLastTileDim() == b.ReplicateOnLastTileDim() &&
+             a.subgroup_types() == b.subgroup_types() &&
+             SameTileRep(a.tile_assignment(), b.tile_assignment());
+    }
+  };
+
+  absl::flat_hash_map<AxisKey, AxisId> interner_;
+  std::vector<AxisKey> fibers_;
+  absl::flat_hash_map<HloSharding, std::vector<AxisId>, FastTiledShardingHash,
+                      FastTiledShardingEq>
+      cache_;
+};
+
+// Eliminates near-boundary `S_lo` / `S_lo + 1` shard-size transitions across
+// `slice`, `pad`, `_SPMDInternalOp_Wrap`, `_SPMDInternalOp_MultiRotate`, and
+// `_SPMDInternalOp_MultiSlice` in four phases:
+//   1. Scan (`ScanEntry`): collect candidate `(axis, low_shard)` targets where
+//      halo ops cross `S_lo <-> S_lo + 1`, weighted by occurrence count.
+//   2. Speculative evaluation (`BuildPlan` per candidate): simulate alignment
+//      without mutating IR and accept targets with `net_saved_weight > 0`,
+//      skipping adjacent `S_lo +/- 1` targets on the same axis.
+//   3. Joint verification: if multiple targets are accepted, rebuild one joint
+//      `Plan` over all accepted targets to confirm net savings stay positive.
+//   4. Single-pass rewrite (`RewriteEntry` + `HloDCE`): materialize aligned
+//      instructions in post-order while keeping entry parameter and root shapes
+//      unchanged.
+class HaloShardAlignerImpl {
+ public:
+  HaloShardAlignerImpl(
+      HloModule* module,
+      const absl::flat_hash_set<absl::string_view>& execution_threads)
+      : module_(module), execution_threads_(execution_threads) {}
+
+  absl::StatusOr<bool> Run() {
+    HloComputation* entry = module_->entry_computation();
+    if (entry == nullptr ||
+        (!execution_threads_.empty() &&
+         !execution_threads_.contains(entry->execution_thread()))) {
+      return false;
+    }
+    post_order_ = entry->MakeInstructionPostOrder();
+    absl::flat_hash_map<ShardTarget, int64_t> candidate_weights;
+    ScanEntry(candidate_weights);
+    if (candidate_weights.empty()) {
+      return false;
+    }
+
+    std::vector<std::pair<ShardTarget, int64_t>> sorted_candidates(
+        candidate_weights.begin(), candidate_weights.end());
+    absl::c_sort(sorted_candidates, [&](const auto& a, const auto& b) {
+      return std::tie(b.second, a.first.low_shard, axes_.Fiber(a.first.axis)) <
+             std::tie(a.second, b.first.low_shard, axes_.Fiber(b.first.axis));
+    });
+    if (static_cast<int64_t>(sorted_candidates.size()) > kMaxCandidates) {
+      sorted_candidates.resize(kMaxCandidates);
+    }
+
+    ShardTargetSet accepted;
+    std::optional<Plan> single_plan;
+    for (const auto& [target, unused_weight] : sorted_candidates) {
+      // `AlignedShape` strictly maps shard size `S` to `S + 1` (`S * P + 1`),
+      // so targets on the same axis can chain only at `S - 1` or `S + 1` (both
+      // directions matter because `sorted_candidates` is weight-ordered).
+      // Targets >= 2 apart touch disjoint shard sizes and are jointly verified
+      // by `BuildPlan(entry, accepted)` below.
+      if (accepted.Contains(target.axis, target.low_shard - 1) ||
+          accepted.Contains(target.axis, target.low_shard + 1)) {
+        continue;
+      }
+      Plan plan = BuildPlan(entry, {target});
+      if (plan.net_saved_weight > 0) {
+        if (accepted.empty()) {
+          single_plan = std::move(plan);
+        } else {
+          single_plan.reset();
+        }
+        accepted.Insert(target);
+      }
+    }
+    if (accepted.empty()) {
+      return false;
+    }
+
+    Plan final_plan =
+        single_plan ? *std::move(single_plan) : BuildPlan(entry, accepted);
+    if (final_plan.net_saved_weight <= 0 || final_plan.entries.empty()) {
+      return false;
+    }
+
+    VLOG(1) << "HaloShardAligner: applying " << accepted.size()
+            << " target(s), net_saved_weight=" << final_plan.net_saved_weight
+            << ", entries=" << final_plan.entries.size();
+    RewriteState state(entry, final_plan);
+    ABSL_RETURN_IF_ERROR(RewriteEntry(state));
+    HloInstruction* entry_root = entry->root_instruction();
+    if (state.aligned.contains(entry_root)) {
+      HloInstruction* unaligned = state.GetUnaligned(entry_root);
+      unaligned->CopyOriginalValue(entry_root);
+      entry->set_root_instruction(unaligned);
+    }
+    ABSL_RETURN_IF_ERROR(HloDCE().Run(module_, execution_threads_).status());
+    return true;
+  }
+
+ private:
+  // Planned rewrite action for a single HLO instruction.
+  struct Entry {
+    enum Kind {
+      // Output array is rewritten to an aligned shape (`shape`).
+      kArray,
+      // Uniform tuple custom call (`MultiRotate`/`MultiSlice`) whose elements
+      // are rewritten to `shape`.
+      kTuple,
+      // Output keeps its original shape, but consumes an aligned operand
+      // directly (avoiding an unaligning boundary slice).
+      kSameShape,
+    };
+    Kind kind = kArray;
+    // Target output shape, or tuple element shape for `kTuple`.
+    Shape shape;
+    // Required operand dimensions when the rewritten op needs an explicit
+    // resize (e.g. `broadcast`, `wrap`, or `multi-slice`).
+    std::vector<int64_t> input_dims;
+    // For `kSlice`: true when the aligned slice extends past the operand's
+    // current extent and must be lowered to a negative-low `pad`.
+    bool slice_needs_pad = false;
+  };
+
+  // Result of speculative planning over a set of `ShardTarget`s.
+  struct Plan {
+    const Entry* Find(const HloInstruction* hlo) const {
+      auto it = entries.find(hlo);
+      return it != entries.end() ? &it->second : nullptr;
+    }
+    const Entry* FindArray(const HloInstruction* hlo) const {
+      const Entry* entry = Find(hlo);
+      return (entry != nullptr && entry->kind == Entry::kArray) ? entry
+                                                                : nullptr;
+    }
+    absl::Span<const int64_t> CurrentDims(const HloInstruction* hlo) const {
+      const Entry* entry = FindArray(hlo);
+      return entry != nullptr ? entry->shape.dimensions()
+                              : hlo->shape().dimensions();
+    }
+    bool Set(const HloInstruction* hlo, Entry::Kind kind, Shape shape,
+             std::vector<int64_t> input_dims = {},
+             bool slice_needs_pad = false) {
+      entries.emplace(hlo, Entry{kind, std::move(shape), std::move(input_dims),
+                                 slice_needs_pad});
+      return true;
+    }
+
+    ShardTargetSet targets;
+    absl::flat_hash_map<const HloInstruction*, Entry> entries;
+    // Net `S_lo <-> S_lo + 1` crossing reduction (eliminated crossings minus
+    // newly introduced boundary crossings); strictly positive means profitable.
+    int64_t net_saved_weight = 0;
+  };
+
+  // Working state during `BuildPlan`. Because `RewriteState` caches and reuses
+  // each unaligning prefix-slice (per `hlo`) and boundary resize (per
+  // `(hlo, target_dims)`) across all consumers, `counted_unalign` and
+  // `counted_align` ensure each inserted boundary conversion is charged to
+  // `plan.net_saved_weight` at most once.
+  struct PlanState {
+    Plan plan;
+    absl::flat_hash_set<const HloInstruction*> counted_unalign;
+    absl::flat_hash_set<std::pair<const HloInstruction*, std::vector<int64_t>>>
+        counted_align;
+  };
+
+  // Working state during `RewriteEntry`, mapping original instructions to
+  // their aligned replacements and caching boundary conversions so shared
+  // operands are resized at most once per distinct target shape.
+  struct RewriteState {
+    RewriteState(HloComputation* comp, const Plan& plan)
+        : comp(comp), plan(plan) {}
+
+    HloInstruction* CurrentValue(HloInstruction* hlo) const {
+      auto it = aligned.find(hlo);
+      return it != aligned.end() ? it->second : hlo;
+    }
+
+    // Returns `hlo` at its original (unaligned) shape, inserting and caching a
+    // prefix slice if `hlo` was rewritten to an aligned shape.
+    HloInstruction* GetUnaligned(HloInstruction* hlo) {
+      auto aligned_it = aligned.find(hlo);
+      if (aligned_it == aligned.end()) {
+        return hlo;
+      }
+      auto [cache_it, inserted] = unaligned_cache.try_emplace(hlo, nullptr);
+      if (inserted) {
+        cache_it->second =
+            CreatePrefixSlice(comp, aligned_it->second, hlo->shape());
+        hlo->SetupDerivedInstruction(cache_it->second);
+      }
+      return cache_it->second;
+    }
+
+    // Returns `hlo` resized to `target_dims` (preserving `hlo`'s own layout
+    // and memory space) via either a prefix slice (shrink-only) or high-edge
+    // zero pad, caching per `(hlo, target_dims)`.
+    HloInstruction* GetWithShape(HloInstruction* hlo,
+                                 absl::Span<const int64_t> target_dims) {
+      if (target_dims == hlo->shape().dimensions()) {
+        return GetUnaligned(hlo);
+      }
+      HloInstruction* base = CurrentValue(hlo);
+      if (base->shape().dimensions() == target_dims) {
+        return base;
+      }
+      auto [cache_it, inserted] =
+          resize_cache.try_emplace({hlo, SpanToVector(target_dims)}, nullptr);
+      if (!inserted) {
+        return cache_it->second;
+      }
+      const Shape target = WithDimensions(hlo->shape(), target_dims);
+      const int64_t rank = target.dimensions().size();
+      bool shrink_only = true;
+      for (int64_t d = 0; d < rank; ++d) {
+        shrink_only &= base->shape().dimensions(d) >= target_dims[d];
+      }
+      if (shrink_only) {
+        cache_it->second = CreatePrefixSlice(comp, base, target);
+      } else {
+        PaddingConfig padding_config = MakeNoPaddingConfig(rank);
+        for (int64_t d = 0; d < rank; ++d) {
+          padding_config.mutable_dimensions(d)->set_edge_padding_high(
+              target_dims[d] - base->shape().dimensions(d));
+        }
+        HloInstruction* zero =
+            AddReplicatedScalar(comp, LiteralUtil::Zero(target.element_type()));
+        cache_it->second = comp->AddInstruction(
+            HloInstruction::CreatePad(target, base, zero, padding_config));
+      }
+      hlo->SetupDerivedInstruction(cache_it->second);
+      return cache_it->second;
+    }
+
+    HloComputation* comp;
+    const Plan& plan;
+    absl::flat_hash_map<const HloInstruction*, HloInstruction*> aligned;
+    absl::flat_hash_map<const HloInstruction*, HloInstruction*> unaligned_cache;
+    absl::flat_hash_map<std::pair<const HloInstruction*, std::vector<int64_t>>,
+                        HloInstruction*>
+        resize_cache;
+  };
+
+  bool IsSplatConstant(const HloInstruction* hlo) {
+    auto [it, inserted] = splat_cache_.try_emplace(hlo, false);
+    if (inserted) {
+      it->second = hlo->literal().IsAllFirst();
+    }
+    return it->second;
+  }
+
+  // Returns whether changing dimension `dim` between `size_a` and `size_b`
+  // crosses a target `S_lo <-> S_lo + 1` shard-size boundary.
+  bool CrossesTarget(const HloSharding& sharding, int64_t dim, int64_t size_a,
+                     int64_t size_b, const ShardTargetSet& targets) {
+    const AxisId axis = axes_.GetAxis(sharding, dim);
+    if (axis == kInvalidAxisId) {
+      return false;
+    }
+    const int64_t num_shards = axes_.NumShards(axis);
+    const int64_t shard_a = CeilOfRatio(size_a, num_shards);
+    const int64_t shard_b = CeilOfRatio(size_b, num_shards);
+    return std::abs(shard_a - shard_b) == 1 &&
+           targets.Contains(axis, std::min(shard_a, shard_b));
+  }
+
+  int64_t CountCrossings(const HloSharding& sharding,
+                         absl::Span<const int64_t> from_dims,
+                         absl::Span<const int64_t> to_dims,
+                         const ShardTargetSet& targets) {
+    int64_t count = 0;
+    for (int64_t d = 0; d < static_cast<int64_t>(to_dims.size()); ++d) {
+      count += CrossesTarget(sharding, d, from_dims[d], to_dims[d], targets);
+    }
+    return count;
+  }
+
+  void RecordDimTransitions(const HloSharding& sharding,
+                            absl::Span<const int64_t> orig_in,
+                            absl::Span<const int64_t> orig_out,
+                            absl::Span<const int64_t> current_in,
+                            absl::Span<const int64_t> current_out, Plan& plan) {
+    for (int64_t d = 0; d < static_cast<int64_t>(orig_out.size()); ++d) {
+      const bool was =
+          CrossesTarget(sharding, d, orig_in[d], orig_out[d], plan.targets);
+      const bool now = CrossesTarget(sharding, d, current_in[d], current_out[d],
+                                     plan.targets);
+      plan.net_saved_weight +=
+          static_cast<int64_t>(was) - static_cast<int64_t>(now);
+    }
+  }
+
+  void RecordCandidate(const HloSharding& sharding, int64_t dim, int64_t in_dim,
+                       int64_t out_dim, int64_t shift,
+                       absl::flat_hash_map<ShardTarget, int64_t>& candidates) {
+    const AxisId axis = axes_.GetAxis(sharding, dim);
+    if (axis == kInvalidAxisId) {
+      return;
+    }
+    const int64_t num_shards = axes_.NumShards(axis);
+    const int64_t in_shard = CeilOfRatio(in_dim, num_shards);
+    const int64_t out_shard = CeilOfRatio(out_dim, num_shards);
+    const int64_t low_shard = std::min(in_shard, out_shard);
+    if (std::max(in_shard, out_shard) != low_shard + 1 ||
+        low_shard < kMinAlignedShardSize || shift > MaxHaloShift(num_shards) ||
+        low_shard > (std::numeric_limits<int64_t>::max() - 1) / num_shards) {
+      return;
+    }
+    ++candidates[{axis, low_shard}];
+  }
+
+  // Charges the one-time cost of unaligning `hlo` back to its original shape
+  // when consumed by an unaligned instruction or computation root.
+  void RecordUnalign(const HloInstruction* hlo, PlanState& state) {
+    const Entry* entry = state.plan.FindArray(hlo);
+    if (entry != nullptr && state.counted_unalign.insert(hlo).second) {
+      state.plan.net_saved_weight -=
+          CountCrossings(hlo->sharding(), hlo->shape().dimensions(),
+                         entry->shape.dimensions(), state.plan.targets);
+    }
+  }
+
+  // Charges the one-time cost of resizing `hlo` from its current planned shape
+  // to `target_dims` (via pad or slice in `RewriteState::GetWithShape`).
+  void RecordAlign(const HloInstruction* hlo,
+                   absl::Span<const int64_t> target_dims, PlanState& state) {
+    const absl::Span<const int64_t> current = state.plan.CurrentDims(hlo);
+    if (current != target_dims &&
+        state.counted_align.insert({hlo, SpanToVector(target_dims)}).second) {
+      state.plan.net_saved_weight -= CountCrossings(
+          hlo->sharding(), current, target_dims, state.plan.targets);
+    }
+  }
+
+  // Returns `shape` with every near-boundary dimension matching `targets`
+  // aligned up to `S * P + 1`, or `shape` unchanged if no dimension qualifies
+  // or the resulting shape fails layout validation.
+  Shape AlignedShape(const Shape& shape, const HloSharding& sharding,
+                     const ShardTargetSet& targets) {
+    Shape out = shape;
+    if (!IsStaticArray(shape)) {
+      return out;
+    }
+    for (int64_t d = 0; d < shape.dimensions().size(); ++d) {
+      const AxisId axis = axes_.GetAxis(sharding, d);
+      if (axis == kInvalidAxisId) {
+        continue;
+      }
+      const int64_t num_shards = axes_.NumShards(axis);
+      const int64_t dim_size = shape.dimensions(d);
+      const int64_t shard_size = CeilOfRatio(dim_size, num_shards);
+      if (targets.Contains(axis, shard_size) &&
+          dim_size > shard_size * num_shards - MaxHaloShift(num_shards)) {
+        out.set_dimensions(d, shard_size * num_shards + 1);
+      }
+    }
+    if (out.dimensions() != shape.dimensions() &&
+        !ShapeUtil::ValidateShapeWithOptionalLayout(out).ok()) {
+      return shape;
+    }
+    return out;
+  }
+
+  void ScanEntry(absl::flat_hash_map<ShardTarget, int64_t>& candidates) {
+    for (HloInstruction* hlo : post_order_) {
+      if (!hlo->has_sharding()) {
+        continue;
+      }
+      if (hlo->opcode() == HloOpcode::kSlice && HasMatchingStaticInput(hlo)) {
+        const Shape& in_shape = hlo->operand(0)->shape();
+        for (int64_t d = 0; d < hlo->shape().dimensions().size(); ++d) {
+          if (hlo->slice_strides(d) == 1) {
+            const int64_t shift =
+                std::max(hlo->slice_starts(d),
+                         in_shape.dimensions(d) - hlo->slice_limits(d));
+            RecordCandidate(hlo->sharding(), d, in_shape.dimensions(d),
+                            hlo->shape().dimensions(d), shift, candidates);
+          }
+        }
+      } else if (hlo->opcode() == HloOpcode::kPad &&
+                 HasMatchingStaticInput(hlo)) {
+        const Shape& in_shape = hlo->operand(0)->shape();
+        for (int64_t d = 0; d < hlo->shape().dimensions().size(); ++d) {
+          const auto& padding_dim = hlo->padding_config().dimensions(d);
+          constexpr int64_t kMin = std::numeric_limits<int64_t>::min();
+          if (padding_dim.interior_padding() == 0 &&
+              padding_dim.edge_padding_low() != kMin &&
+              padding_dim.edge_padding_high() != kMin) {
+            const int64_t shift =
+                std::max(std::abs(padding_dim.edge_padding_low()),
+                         std::abs(padding_dim.edge_padding_high()));
+            RecordCandidate(hlo->sharding(), d, in_shape.dimensions(d),
+                            hlo->shape().dimensions(d), shift, candidates);
+          }
+        }
+      } else if (hlo->opcode() == HloOpcode::kCustomCall) {
+        std::optional<ParsedHaloCall> parsed = ParseAlignableHaloCall(hlo);
+        if (!parsed) {
+          continue;
+        }
+        const ParsedHaloCall& call =
+            parsed_calls_.emplace(hlo, *std::move(parsed)).first->second;
+        if (const auto* wrap = std::get_if<SpmdWrapConfig>(&call);
+            wrap != nullptr && !wrap->bufferize.has_value()) {
+          RecordCandidate(hlo->sharding(), wrap->dimension,
+                          hlo->operand(0)->shape().dimensions(wrap->dimension),
+                          hlo->shape().dimensions(wrap->dimension),
+                          std::max(wrap->left_amount, wrap->right_amount),
+                          candidates);
+        } else if (const auto* multi_slice =
+                       std::get_if<SpmdMultiSliceConfig>(&call)) {
+          const int64_t slice_dim = multi_slice->dimension;
+          const int64_t in_dim = hlo->operand(0)->shape().dimensions(slice_dim);
+          const int64_t out_dim =
+              hlo->shape().tuple_shapes(0).dimensions(slice_dim);
+          const int64_t start = multi_slice->start_indices[slice_dim];
+          // Slice `i = 0` drops the most elements on the right.
+          RecordCandidate(
+              hlo->operand(0)->sharding(), slice_dim, in_dim, out_dim,
+              std::max(start + multi_slice->amount, in_dim - (start + out_dim)),
+              candidates);
+        }
+      }
+    }
+  }
+
+  bool TryPlanBroadcast(const HloInstruction* hlo, const Shape& target,
+                        PlanState& state) {
+    const HloInstruction* input = hlo->operand(0);
+    if (!IsStaticArray(input->shape()) || !input->has_sharding()) {
+      return false;
+    }
+    std::vector<int64_t> input_dims = SpanToVector(input->shape().dimensions());
+    for (int64_t k = 0; k < static_cast<int64_t>(hlo->dimensions().size());
+         ++k) {
+      const int64_t out_dim = hlo->dimensions(k);
+      if (target.dimensions(out_dim) <= hlo->shape().dimensions(out_dim)) {
+        continue;
+      }
+      if (!IsSupportedLeafSharding(input->sharding()) ||
+          (input->sharding().IsTiled() &&
+           k >= input->sharding().TiledDataRank()) ||
+          (ShardCountAtDim(input->sharding(), k) != 1 &&
+           AlignedShape(input->shape(), input->sharding(), state.plan.targets)
+                   .dimensions(k) != target.dimensions(out_dim))) {
+        return false;
+      }
+      input_dims[k] = target.dimensions(out_dim);
+    }
+    if (!CanResizeTo(input->shape(), input_dims)) {
+      return false;
+    }
+    if (absl::MakeConstSpan(input_dims) != input->shape().dimensions()) {
+      RecordAlign(input, input_dims, state);
+    } else {
+      RecordUnalign(input, state);
+    }
+    return state.plan.Set(hlo, Entry::kArray, target, std::move(input_dims));
+  }
+
+  bool TryPlanElementwise(const HloInstruction* hlo, const Shape& target,
+                          PlanState& state) {
+    for (const HloInstruction* operand : hlo->operands()) {
+      if (ShapeUtil::IsScalar(operand->shape())) {
+        if (!operand->has_sharding() || !IsStaticArray(operand->shape())) {
+          return false;
+        }
+        continue;
+      }
+      // `BuildPlan` only validates `hlo`'s own shape; re-check operand
+      // sharding/dimensions and layout validity (needed when operand element
+      // types differ from `target`, e.g. `convert` or `compare`).
+      if (!HasMatchingShardedStaticArray(operand, hlo) ||
+          operand->shape().dimensions() != hlo->shape().dimensions() ||
+          !CanResizeTo(operand->shape(), target.dimensions())) {
+        return false;
+      }
+    }
+    for (const HloInstruction* operand : hlo->operands()) {
+      if (!ShapeUtil::IsScalar(operand->shape())) {
+        RecordAlign(operand, target.dimensions(), state);
+      }
+    }
+    return state.plan.Set(hlo, Entry::kArray, target);
+  }
+
+  bool TryPlanSlice(const HloInstruction* hlo, const Shape& target,
+                    bool wants_align, PlanState& state) {
+    if (!HasMatchingStaticInput(hlo)) {
+      return false;
+    }
+    const HloInstruction* input = hlo->operand(0);
+    const absl::Span<const int64_t> in_current = state.plan.CurrentDims(input);
+    bool needs_pad = false;
+    bool all_unit_stride = true;
+    for (int64_t d = 0; d < hlo->shape().dimensions().size(); ++d) {
+      all_unit_stride &= hlo->slice_strides(d) == 1;
+      if (target.dimensions(d) <= hlo->shape().dimensions(d)) {
+        continue;
+      }
+      if (hlo->slice_strides(d) != 1 ||
+          hlo->slice_starts(d) >
+              std::numeric_limits<int64_t>::max() - target.dimensions(d)) {
+        return false;
+      }
+      needs_pad |= hlo->slice_starts(d) + target.dimensions(d) > in_current[d];
+    }
+    if (needs_pad && !all_unit_stride) {
+      return false;
+    }
+    RecordDimTransitions(hlo->sharding(), input->shape().dimensions(),
+                         hlo->shape().dimensions(), in_current,
+                         target.dimensions(), state.plan);
+    return state.plan.Set(hlo, wants_align ? Entry::kArray : Entry::kSameShape,
+                          target, {}, needs_pad);
+  }
+
+  bool TryPlanPad(const HloInstruction* hlo, const Shape& target,
+                  bool wants_align, PlanState& state) {
+    if (!HasMatchingStaticInput(hlo) ||
+        hlo->operand(0)->shape().element_type() != target.element_type() ||
+        hlo->operand(1)->shape().element_type() != target.element_type()) {
+      return false;
+    }
+    const HloInstruction* input = hlo->operand(0);
+    const absl::Span<const int64_t> in_current = state.plan.CurrentDims(input);
+    bool needs_mask = false;
+    for (int64_t d = 0; d < hlo->shape().dimensions().size(); ++d) {
+      if ((in_current[d] > input->shape().dimensions(d) ||
+           target.dimensions(d) > hlo->shape().dimensions(d)) &&
+          hlo->padding_config().dimensions(d).interior_padding() != 0) {
+        return false;
+      }
+      // Positive high edge padding exposes any trailing alignment garbage in
+      // `input`; `RewritePad` masks those slots with the pad value.
+      needs_mask |= in_current[d] > input->shape().dimensions(d) &&
+                    hlo->padding_config().dimensions(d).edge_padding_high() > 0;
+    }
+    if (needs_mask &&
+        !CanBuildValidMask(WithDimensions(input->shape(), in_current))) {
+      return false;
+    }
+    RecordDimTransitions(hlo->sharding(), input->shape().dimensions(),
+                         hlo->shape().dimensions(), in_current,
+                         target.dimensions(), state.plan);
+    return state.plan.Set(hlo, wants_align ? Entry::kArray : Entry::kSameShape,
+                          target);
+  }
+
+  bool TryPlanWrapOrRotate(const HloInstruction* hlo,
+                           const SpmdWrapConfig& spec, const Shape& target,
+                           bool wants_align, PlanState& state) {
+    const bool is_multi_rotate = spec.bufferize.has_value();
+    const HloInstruction* input = hlo->operand(0);
+    const absl::Span<const int64_t> in_current = state.plan.CurrentDims(input);
+    if (is_multi_rotate &&
+        (hlo->IsRoot() ||
+         !AllUsersAreAlignableGtesWithSharding(hlo, input->sharding()) ||
+         in_current == input->shape().dimensions())) {
+      return false;
+    }
+    const int64_t halo_dim = spec.dimension;
+    const int64_t num_shards = ShardCountAtDim(input->sharding(), halo_dim);
+    if (num_shards <= 1) {
+      return false;
+    }
+    const int64_t orig_in = input->shape().dimensions(halo_dim);
+    const bool input_aligned = in_current[halo_dim] > orig_in;
+    if (input_aligned) {
+      const int64_t in_shard = CeilOfRatio(in_current[halo_dim], num_shards);
+      if (!FitsPaddedHalo(orig_in, in_shard, num_shards, spec.left_amount,
+                          spec.right_amount)) {
+        return false;
+      }
+      if (!is_multi_rotate) {
+        const int64_t out_shard =
+            CeilOfRatio(target.dimensions(halo_dim), num_shards);
+        if (in_shard != out_shard ||
+            CeilOfRatio(hlo->shape().dimensions(halo_dim), out_shard) >
+                CeilOfRatio(orig_in, in_shard)) {
+          return false;
+        }
+      }
+    } else if (!is_multi_rotate && target.dimensions(halo_dim) >
+                                       hlo->shape().dimensions(halo_dim)) {
+      return false;
+    }
+    if (is_multi_rotate) {
+      return state.plan.Set(
+          hlo, Entry::kTuple,
+          WithDimensions(hlo->shape().tuple_shapes(0), in_current));
+    }
+    std::vector<int64_t> input_dims = SpanToVector(target.dimensions());
+    input_dims[halo_dim] = in_current[halo_dim];
+    if (!CanResizeTo(input->shape(), input_dims)) {
+      return false;
+    }
+    RecordAlign(input, input_dims, state);
+    if (input_aligned &&
+        CrossesTarget(hlo->sharding(), halo_dim, orig_in,
+                      hlo->shape().dimensions(halo_dim), state.plan.targets)) {
+      ++state.plan.net_saved_weight;
+    }
+    return state.plan.Set(hlo, wants_align ? Entry::kArray : Entry::kSameShape,
+                          target, std::move(input_dims));
+  }
+
+  bool TryPlanMultiSlice(const HloInstruction* hlo,
+                         const SpmdMultiSliceConfig& multi_slice,
+                         PlanState& state) {
+    const HloInstruction* input = hlo->operand(0);
+    if (hlo->IsRoot() ||
+        !AllUsersAreAlignableGtesWithSharding(hlo, input->sharding())) {
+      return false;
+    }
+    const Shape& out_orig = hlo->shape().tuple_shapes(0);
+    const Shape out_target =
+        AlignedShape(out_orig, input->sharding(), state.plan.targets);
+    if (out_target.dimensions() == out_orig.dimensions()) {
+      return false;
+    }
+    const absl::Span<const int64_t> in_current = state.plan.CurrentDims(input);
+    const int64_t slice_dim = multi_slice.dimension;
+    const int64_t num_shards = ShardCountAtDim(input->sharding(), slice_dim);
+    const int64_t out_shard =
+        CeilOfRatio(out_target.dimensions(slice_dim), num_shards);
+    const int64_t start = multi_slice.start_indices[slice_dim];
+    const int64_t max_i64 = std::numeric_limits<int64_t>::max();
+    // Keep `from_right = start + amount <= out_shard` after alignment so
+    // `HandleCustomCallSPMDInternal_MultiSlice` stays within adjacent shards.
+    if (num_shards <= 1 ||
+        CeilOfRatio(in_current[slice_dim], num_shards) != out_shard ||
+        start > out_shard || multi_slice.amount > out_shard - start ||
+        start > max_i64 - out_target.dimensions(slice_dim)) {
+      return false;
+    }
+    const int64_t new_limit = start + out_target.dimensions(slice_dim);
+    if (new_limit > max_i64 - multi_slice.amount) {
+      return false;
+    }
+    const int64_t needed_in =
+        std::max(in_current[slice_dim], new_limit + multi_slice.amount);
+    if (CeilOfRatio(needed_in, num_shards) != out_shard ||
+        new_limit < (CeilOfRatio(needed_in, out_shard) - 1) * out_shard) {
+      return false;
+    }
+    std::vector<int64_t> input_dims = SpanToVector(out_target.dimensions());
+    input_dims[slice_dim] = needed_in;
+    if (!CanResizeTo(input->shape(), input_dims)) {
+      return false;
+    }
+    RecordAlign(input, input_dims, state);
+    state.plan.net_saved_weight += CrossesTarget(
+        input->sharding(), slice_dim, input->shape().dimensions(slice_dim),
+        out_orig.dimensions(slice_dim), state.plan.targets);
+    return state.plan.Set(hlo, Entry::kTuple, out_target,
+                          std::move(input_dims));
+  }
+
+  bool TryPlanInstruction(const HloInstruction* hlo, const Shape& target,
+                          bool is_static_array, bool wants_align,
+                          bool any_operand_aligned, PlanState& state) {
+    switch (hlo->opcode()) {
+      case HloOpcode::kIota:
+        return wants_align && state.plan.Set(hlo, Entry::kArray, target);
+      case HloOpcode::kConstant:
+        return wants_align && IsSplatConstant(hlo) &&
+               state.plan.Set(hlo, Entry::kArray, target);
+      case HloOpcode::kBroadcast:
+        return wants_align && TryPlanBroadcast(hlo, target, state);
+      case HloOpcode::kSlice:
+        return is_static_array && (wants_align || any_operand_aligned) &&
+               TryPlanSlice(hlo, target, wants_align, state);
+      case HloOpcode::kPad:
+        return is_static_array &&
+               (wants_align ||
+                state.plan.FindArray(hlo->operand(0)) != nullptr) &&
+               TryPlanPad(hlo, target, wants_align, state);
+      case HloOpcode::kCustomCall: {
+        auto it = parsed_calls_.find(hlo);
+        if (it == parsed_calls_.end()) {
+          return false;
+        }
+        if (const auto* wrap = std::get_if<SpmdWrapConfig>(&it->second)) {
+          return (wrap->bufferize.has_value() || wants_align ||
+                  any_operand_aligned) &&
+                 TryPlanWrapOrRotate(hlo, *wrap, target, wants_align, state);
+        }
+        return TryPlanMultiSlice(
+            hlo, std::get<SpmdMultiSliceConfig>(it->second), state);
+      }
+      default:
+        return wants_align &&
+               (IsAlignableElementwise(hlo) ||
+                hlo->opcode() == HloOpcode::kOptimizationBarrier) &&
+               TryPlanElementwise(hlo, target, state);
+    }
+  }
+
+  // Simulates alignment propagation for `targets` in post-order without
+  // mutating IR, accumulating net transition savings in `Plan`.
+  Plan BuildPlan(const HloComputation* entry, ShardTargetSet targets) {
+    PlanState state;
+    state.plan.targets = std::move(targets);
+    auto unalign_operands = [&](const HloInstruction* hlo) {
+      for (const HloInstruction* operand : hlo->operands()) {
+        RecordUnalign(operand, state);
+      }
+    };
+    for (const HloInstruction* hlo : post_order_) {
+      if (hlo->opcode() == HloOpcode::kParameter) {
+        continue;
+      }
+      if (!hlo->has_sharding() || hlo->HasControlDependencies()) {
+        unalign_operands(hlo);
+        continue;
+      }
+      if (hlo->opcode() == HloOpcode::kGetTupleElement) {
+        const HloInstruction* tuple = hlo->operand(0);
+        if (const Entry* tuple_entry = state.plan.Find(tuple);
+            tuple_entry != nullptr && tuple_entry->kind == Entry::kTuple &&
+            tuple->has_sharding() &&
+            hlo->sharding() == tuple->sharding().GetSubSharding(
+                                   tuple->shape(), {hlo->tuple_index()})) {
+          state.plan.Set(hlo, Entry::kArray, tuple_entry->shape);
+        }
+        continue;
+      }
+      const bool is_static_array = IsStaticArray(hlo->shape());
+      const Shape target =
+          is_static_array
+              ? AlignedShape(hlo->shape(), hlo->sharding(), state.plan.targets)
+              : hlo->shape();
+      const bool wants_align =
+          is_static_array && target.dimensions() != hlo->shape().dimensions();
+      const bool any_operand_aligned =
+          absl::c_any_of(hlo->operands(), [&](const HloInstruction* operand) {
+            return state.plan.FindArray(operand) != nullptr;
+          });
+      if (!TryPlanInstruction(hlo, target, is_static_array, wants_align,
+                              any_operand_aligned, state)) {
+        unalign_operands(hlo);
+      }
+    }
+    RecordUnalign(entry->root_instruction(), state);
+    return std::move(state.plan);
+  }
+
+  HloInstruction* RewriteSlice(HloInstruction* hlo, const Entry& entry,
+                               RewriteState& state) {
+    HloInstruction* input_value = state.CurrentValue(hlo->mutable_operand(0));
+    const Shape& target = entry.shape;
+    const int64_t rank = target.dimensions().size();
+    if (entry.slice_needs_pad) {
+      PaddingConfig padding_config = MakeNoPaddingConfig(rank);
+      for (int64_t d = 0; d < rank; ++d) {
+        auto* padding_dim = padding_config.mutable_dimensions(d);
+        padding_dim->set_edge_padding_low(-hlo->slice_starts(d));
+        padding_dim->set_edge_padding_high(hlo->slice_starts(d) +
+                                           target.dimensions(d) -
+                                           input_value->shape().dimensions(d));
+      }
+      HloInstruction* zero = AddReplicatedScalar(
+          state.comp, LiteralUtil::Zero(target.element_type()));
+      return state.comp->AddInstruction(
+          HloInstruction::CreatePad(target, input_value, zero, padding_config));
+    }
+    std::vector<int64_t> limits = hlo->slice_limits();
+    for (int64_t d = 0; d < rank; ++d) {
+      if (target.dimensions(d) > hlo->shape().dimensions(d)) {
+        limits[d] = hlo->slice_starts(d) + target.dimensions(d);
+      }
+    }
+    return state.comp->AddInstruction(
+        HloInstruction::CreateSlice(target, input_value, hlo->slice_starts(),
+                                    limits, hlo->slice_strides()));
+  }
+
+  HloInstruction* RewritePad(HloInstruction* hlo, const Entry& entry,
+                             RewriteState& state) {
+    HloInstruction* input = hlo->mutable_operand(0);
+    HloInstruction* pad_value = hlo->mutable_operand(1);
+    HloInstruction* input_value = state.CurrentValue(input);
+    const Shape& target = entry.shape;
+    const int64_t rank = target.dimensions().size();
+    HloInstruction* valid_mask = nullptr;
+    for (int64_t d = 0; d < rank; ++d) {
+      if (input_value->shape().dimensions(d) > input->shape().dimensions(d) &&
+          hlo->padding_config().dimensions(d).edge_padding_high() > 0) {
+        HloInstruction* dim_mask =
+            BuildValidMask(state.comp, input_value->shape(), hlo, d,
+                           input->shape().dimensions(d));
+        valid_mask = valid_mask == nullptr
+                         ? dim_mask
+                         : AddDerived(state.comp, hlo,
+                                      HloInstruction::CreateBinary(
+                                          dim_mask->shape(), HloOpcode::kAnd,
+                                          valid_mask, dim_mask));
+      }
+    }
+    if (valid_mask != nullptr) {
+      HloInstruction* broadcast = AddDerived(
+          state.comp, hlo,
+          HloInstruction::CreateBroadcast(input_value->shape(), pad_value, {}));
+      input_value = AddDerived(state.comp, hlo,
+                               HloInstruction::CreateTernary(
+                                   input_value->shape(), HloOpcode::kSelect,
+                                   valid_mask, input_value, broadcast));
+    }
+    PaddingConfig padding_config = hlo->padding_config();
+    bool is_identity = true;
+    for (int64_t d = 0; d < rank; ++d) {
+      auto* padding_dim = padding_config.mutable_dimensions(d);
+      if (padding_dim->interior_padding() == 0) {
+        padding_dim->set_edge_padding_high(target.dimensions(d) -
+                                           input_value->shape().dimensions(d) -
+                                           padding_dim->edge_padding_low());
+      }
+      is_identity &= padding_dim->edge_padding_low() == 0 &&
+                     padding_dim->edge_padding_high() == 0 &&
+                     padding_dim->interior_padding() == 0;
+    }
+    return (is_identity && ShapeUtil::Equal(input_value->shape(), target))
+               ? input_value
+               : state.comp->AddInstruction(HloInstruction::CreatePad(
+                     target, input_value, pad_value, padding_config));
+  }
+
+  HloInstruction* RewriteCustomCall(HloInstruction* hlo, const Entry& entry,
+                                    RewriteState& state) {
+    HloInstruction* input = hlo->mutable_operand(0);
+    const ParsedHaloCall& parsed = parsed_calls_.at(hlo);
+    if (const auto* wrap = std::get_if<SpmdWrapConfig>(&parsed)) {
+      const bool is_multi_rotate = wrap->bufferize.has_value();
+      HloInstruction* input_value =
+          is_multi_rotate ? state.CurrentValue(input)
+                          : state.GetWithShape(input, entry.input_dims);
+      Shape new_shape = is_multi_rotate
+                            ? MakeUniformTupleShape(hlo->shape(), entry.shape)
+                            : entry.shape;
+      HloInstruction* replacement = state.comp->AddInstruction(
+          hlo->CloneWithNewOperands(new_shape, {input_value}));
+      const int64_t orig_in = input->shape().dimensions(wrap->dimension);
+      if (input_value->shape().dimensions(wrap->dimension) > orig_in) {
+        replacement->set_raw_backend_config_string(absl::StrCat(
+            "dimension=", wrap->dimension, ",left_amount=", wrap->left_amount,
+            ",right_amount=", wrap->right_amount,
+            is_multi_rotate ? absl::StrCat(",bufferize=", *wrap->bufferize)
+                            : "",
+            ",input_size=", orig_in));
+      }
+      return replacement;
+    }
+    const auto& multi_slice = std::get<SpmdMultiSliceConfig>(parsed);
+    HloInstruction* input_value = state.GetWithShape(input, entry.input_dims);
+    std::vector<int64_t> new_limits = SpanToVector(entry.shape.dimensions());
+    new_limits[multi_slice.dimension] +=
+        multi_slice.start_indices[multi_slice.dimension];
+    HloInstruction* replacement =
+        state.comp->AddInstruction(hlo->CloneWithNewOperands(
+            MakeUniformTupleShape(hlo->shape(), entry.shape), {input_value}));
+    replacement->set_raw_backend_config_string(absl::StrCat(
+        "dimension=", multi_slice.dimension, ",amount=", multi_slice.amount,
+        ",start_indices=[", absl::StrJoin(multi_slice.start_indices, ", "),
+        "],limit_indices=[", absl::StrJoin(new_limits, ", "), "],strides=[",
+        absl::StrJoin(multi_slice.strides, ", "),
+        "],bufferize=", multi_slice.bufferize));
+    return replacement;
+  }
+
+  HloInstruction* RewriteInstruction(HloInstruction* hlo, const Entry& entry,
+                                     RewriteState& state) {
+    const Shape& target = entry.shape;
+    switch (hlo->opcode()) {
+      case HloOpcode::kGetTupleElement:
+        return state.comp->AddInstruction(HloInstruction::CreateGetTupleElement(
+            state.CurrentValue(hlo->mutable_operand(0)), hlo->tuple_index()));
+      case HloOpcode::kIota:
+        return state.comp->AddInstruction(HloInstruction::CreateIota(
+            target, Cast<HloIotaInstruction>(hlo)->iota_dimension()));
+      case HloOpcode::kConstant: {
+        Literal scalar(ShapeUtil::MakeScalarShape(target.element_type()));
+        scalar.CopyElementFrom(
+            hlo->literal(),
+            std::vector<int64_t>(hlo->shape().dimensions().size(), 0), {});
+        return state.comp->AddInstruction(HloInstruction::CreateBroadcast(
+            target, AddReplicatedScalar(state.comp, std::move(scalar)), {}));
+      }
+      case HloOpcode::kBroadcast:
+        return state.comp->AddInstruction(HloInstruction::CreateBroadcast(
+            target,
+            state.GetWithShape(hlo->mutable_operand(0), entry.input_dims),
+            hlo->dimensions()));
+      case HloOpcode::kSlice:
+        return RewriteSlice(hlo, entry, state);
+      case HloOpcode::kPad:
+        return RewritePad(hlo, entry, state);
+      case HloOpcode::kCustomCall:
+        return RewriteCustomCall(hlo, entry, state);
+      default: {
+        std::vector<HloInstruction*> operands;
+        operands.reserve(hlo->operand_count());
+        for (HloInstruction* operand : hlo->mutable_operands()) {
+          operands.push_back(
+              ShapeUtil::IsScalar(operand->shape())
+                  ? operand
+                  : state.GetWithShape(operand, target.dimensions()));
+        }
+        return state.comp->AddInstruction(
+            hlo->CloneWithNewOperands(target, operands));
+      }
+    }
+  }
+
+  // Applies `state.plan` in post-order, rewiring unaligned consumers to
+  // prefix-sliced original values and leaving dead originals for `HloDCE`.
+  absl::Status RewriteEntry(RewriteState& state) {
+    for (HloInstruction* hlo : post_order_) {
+      if (hlo->opcode() == HloOpcode::kParameter) {
+        continue;
+      }
+      const Entry* entry = state.plan.Find(hlo);
+      if (entry == nullptr) {
+        for (int64_t i = 0; i < hlo->operand_count(); ++i) {
+          if (state.aligned.contains(hlo->operand(i))) {
+            ABSL_RETURN_IF_ERROR(hlo->ReplaceOperandWith(
+                i, state.GetUnaligned(hlo->mutable_operand(i))));
+          }
+        }
+        continue;
+      }
+      HloInstruction* replacement = RewriteInstruction(hlo, *entry, state);
+      const bool is_passthrough_pad =
+          hlo->opcode() == HloOpcode::kPad &&
+          replacement == state.CurrentValue(hlo->mutable_operand(0));
+      if (!is_passthrough_pad) {
+        hlo->SetupDerivedInstruction(replacement);
+        if (entry->kind == Entry::kSameShape) {
+          replacement->CopyOriginalValue(hlo);
+        }
+      }
+      if (entry->kind == Entry::kSameShape) {
+        ABSL_RETURN_IF_ERROR(hlo->ReplaceAllUsesWith(replacement));
+        if (hlo->IsRoot()) {
+          state.comp->set_root_instruction(replacement);
+        }
+      } else {
+        state.aligned.emplace(hlo, replacement);
+      }
+    }
+    return absl::OkStatus();
+  }
+
+  HloModule* module_;
+  const absl::flat_hash_set<absl::string_view>& execution_threads_;
+  std::vector<HloInstruction*> post_order_;
+  absl::flat_hash_map<const HloInstruction*, ParsedHaloCall> parsed_calls_;
+  absl::flat_hash_map<const HloInstruction*, bool> splat_cache_;
+  AxisKeyCache axes_;
+};
+
+}  // namespace
+
+absl::StatusOr<bool> HaloShardAligner::RunImpl(
+    HloModule* module,
+    const absl::flat_hash_set<absl::string_view>& execution_threads) {
+  return HaloShardAlignerImpl(module, execution_threads).Run();
+}
+
+}  // namespace xla::spmd

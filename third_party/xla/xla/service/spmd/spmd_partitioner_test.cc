@@ -33,12 +33,14 @@ limitations under the License.
 #include "absl/algorithm/container.h"
 #include "absl/base/casts.h"
 #include "absl/container/flat_hash_map.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/status_matchers.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_join.h"
 #include "absl/strings/string_view.h"
@@ -72,6 +74,7 @@ limitations under the License.
 #include "xla/service/hlo_module_config.h"
 #include "xla/service/hlo_verifier.h"
 #include "xla/service/spmd/custom_call_handler.h"
+#include "xla/service/spmd/halo_shard_aligner.h"
 #include "xla/service/spmd/sharding_format_picker.h"
 #include "xla/service/spmd/spmd_prepare.h"
 #include "xla/shape.h"
@@ -6210,6 +6213,164 @@ TEST(SpmdPartitionerTest, ParseSpmdOpAttributes) {
   }
 }
 
+TEST(SpmdPartitionerTest, ParseSpmdOpAttributesWithArrays) {
+  ASSERT_OK_AND_ASSIGN(SpmdOpAttributes empty,
+                       ParseSpmdOpAttributesWithArrays(""));
+  EXPECT_THAT(empty.values, IsEmpty());
+  EXPECT_EQ(empty.FindInt("missing"), std::nullopt);
+  EXPECT_EQ(empty.FindArray("missing"), std::nullopt);
+
+  ASSERT_OK_AND_ASSIGN(
+      SpmdOpAttributes parsed,
+      ParseSpmdOpAttributesWithArrays(
+          "n=3,empty=[],pair=[1,2],min=[-9223372036854775808]"));
+  EXPECT_EQ(parsed.values.size(), 4);
+  EXPECT_EQ(parsed.FindInt("n"), 3);
+  EXPECT_EQ(parsed.FindInt("pair"), std::nullopt);
+  EXPECT_EQ(parsed.FindArray("n"), std::nullopt);
+  EXPECT_THAT(parsed.FindArray("empty"), ::testing::Optional(IsEmpty()));
+  EXPECT_THAT(parsed.FindArray("pair"), ::testing::Optional(ElementsAre(1, 2)));
+  EXPECT_THAT(
+      parsed.FindArray("min"),
+      ::testing::Optional(ElementsAre(std::numeric_limits<int64_t>::min())));
+
+  struct InvalidCase {
+    absl::string_view input;
+    absl::string_view expected_error;
+  };
+  static constexpr InvalidCase kInvalidCases[] = {
+      {"a=[1,]", "Expects integer"},
+      {"a=[,1]", "Expects integer"},
+      {"a=[1", "Expects comma or ']'"},
+      {"a=[", "Expects integer"},
+      {"a=1,a=[1]", "Duplicate attribute"},
+      {"a=[1],a=1", "Duplicate attribute"},
+      {"a=[1],a=[2]", "Duplicate attribute"},
+      {"a=[9223372036854775808]", "overflows int64_t"},
+      {"a=[1],", "trailing comma"},
+      {"a=[1] )", "Expects comma or EOF"},
+  };
+  for (const InvalidCase& c : kInvalidCases) {
+    SCOPED_TRACE(c.input);
+    EXPECT_THAT(ParseSpmdOpAttributesWithArrays(c.input),
+                absl_testing::StatusIs(absl::StatusCode::kInvalidArgument,
+                                       HasSubstr(c.expected_error)));
+  }
+}
+
+TEST(SpmdPartitionerTest, ParseSpmdMultiSliceConfig) {
+  auto parse_root = [](absl::string_view hlo) {
+    return ParseAndReturnUnverifiedModule(hlo);
+  };
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> valid_module,
+                       parse_root(R"hlo(
+HloModule module
+ENTRY entry {
+  %p = f32[8,120] parameter(0)
+  ROOT %ms = (f32[8,117], f32[8,117], f32[8,117]) custom-call(%p),
+    custom_call_target="_SPMDInternalOp_MultiSlice",
+    backend_config="dimension=1,amount=2,start_indices=[0, 1],limit_indices=[8, 118],strides=[1, 1],bufferize=0"
+})hlo"));
+  ASSERT_OK_AND_ASSIGN(
+      SpmdMultiSliceConfig config,
+      ParseSpmdMultiSliceConfig(
+          valid_module->entry_computation()->root_instruction()));
+  EXPECT_EQ(config.dimension, 1);
+  EXPECT_EQ(config.amount, 2);
+  EXPECT_EQ(config.bufferize, 0);
+  EXPECT_THAT(config.start_indices, ElementsAre(0, 1));
+  EXPECT_THAT(config.limit_indices, ElementsAre(8, 118));
+  EXPECT_THAT(config.strides, ElementsAre(1, 1));
+
+  struct InvalidCase {
+    absl::string_view name;
+    absl::string_view hlo;
+    absl::string_view expected_error;
+  };
+  static constexpr InvalidCase kInvalidCases[] = {
+      {"missing_attr", R"hlo(
+HloModule module
+ENTRY entry {
+  %p = f32[16] parameter(0)
+  ROOT %ms = (f32[14], f32[14]) custom-call(%p),
+    custom_call_target="_SPMDInternalOp_MultiSlice",
+    backend_config="dimension=0,amount=1,start_indices=[1],limit_indices=[15],strides=[1]"
+})hlo",
+       "No bufferize attribute"},
+      {"unexpected_attr", R"hlo(
+HloModule module
+ENTRY entry {
+  %p = f32[16] parameter(0)
+  ROOT %ms = (f32[14], f32[14]) custom-call(%p),
+    custom_call_target="_SPMDInternalOp_MultiSlice",
+    backend_config="dimension=0,amount=1,start_indices=[1],limit_indices=[15],strides=[1],bufferize=0,extra=1"
+})hlo",
+       "Unexpected attribute"},
+      {"negative_amount", R"hlo(
+HloModule module
+ENTRY entry {
+  %p = f32[16] parameter(0)
+  ROOT %ms = (f32[14]) custom-call(%p),
+    custom_call_target="_SPMDInternalOp_MultiSlice",
+    backend_config="dimension=0,amount=-1,start_indices=[1],limit_indices=[15],strides=[1],bufferize=0"
+})hlo",
+       "Amount must be non-negative"},
+      {"bad_arity", R"hlo(
+HloModule module
+ENTRY entry {
+  %p = f32[16] parameter(0)
+  ROOT %ms = (f32[14], f32[14]) custom-call(%p),
+    custom_call_target="_SPMDInternalOp_MultiSlice",
+    backend_config="dimension=0,amount=2,start_indices=[1],limit_indices=[15],strides=[1],bufferize=0"
+})hlo",
+       "tuple arity must equal amount + 1"},
+      {"bad_rank_arrays", R"hlo(
+HloModule module
+ENTRY entry {
+  %p = f32[16] parameter(0)
+  ROOT %ms = (f32[14], f32[14]) custom-call(%p),
+    custom_call_target="_SPMDInternalOp_MultiSlice",
+    backend_config="dimension=0,amount=1,start_indices=[1,0],limit_indices=[15],strides=[1],bufferize=0"
+})hlo",
+       "index/stride arrays must match operand rank"},
+      {"mismatched_tuple_shapes", R"hlo(
+HloModule module
+ENTRY entry {
+  %p = f32[16] parameter(0)
+  ROOT %ms = (f32[14], f32[13]) custom-call(%p),
+    custom_call_target="_SPMDInternalOp_MultiSlice",
+    backend_config="dimension=0,amount=1,start_indices=[1],limit_indices=[15],strides=[1],bufferize=0"
+})hlo",
+       "tuple elements must have compatible shapes"},
+      {"inconsistent_limits", R"hlo(
+HloModule module
+ENTRY entry {
+  %p = f32[16] parameter(0)
+  ROOT %ms = (f32[14], f32[14]) custom-call(%p),
+    custom_call_target="_SPMDInternalOp_MultiSlice",
+    backend_config="dimension=0,amount=1,start_indices=[1],limit_indices=[14],strides=[1],bufferize=0"
+})hlo",
+       "start/limit indices are inconsistent"},
+      {"tuple_operand", R"hlo(
+HloModule module
+ENTRY entry {
+  %p = (f32[8], f32[8]) parameter(0)
+  ROOT %ms = (f32[8], f32[8]) custom-call(%p),
+    custom_call_target="_SPMDInternalOp_MultiSlice",
+    backend_config="dimension=0,amount=1,start_indices=[0],limit_indices=[8],strides=[1],bufferize=0"
+})hlo",
+       "requires a valid array operand"},
+  };
+  for (const InvalidCase& c : kInvalidCases) {
+    SCOPED_TRACE(c.name);
+    ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module, parse_root(c.hlo));
+    EXPECT_THAT(ParseSpmdMultiSliceConfig(
+                    module->entry_computation()->root_instruction()),
+                absl_testing::StatusIs(absl::StatusCode::kInternal,
+                                       HasSubstr(c.expected_error)));
+  }
+}
+
 TEST_P(SpmdPartitioningTest, CustomCallWrapPaddedInputInNarrowBoundaryDus) {
   absl::string_view hlo = R"hlo(
 HloModule module
@@ -6606,6 +6767,833 @@ ENTRY entry {
         PartitionComputation(hlo, /*num_devices=*/8),
         absl_testing::StatusIs(c.expected_code, HasSubstr(c.expected_error)));
   }
+}
+
+TEST_P(SpmdPartitioningTest, HaloShardAlignmentWrapAndSliceLargePartition) {
+  absl::string_view hlo_string = R"hlo(
+HloModule module
+
+ENTRY entry {
+  %p = f32[145416] parameter(0), sharding={devices=[128]<=[128]}
+  %sl0 = f32[145408] slice(%p), slice={[4:145412]}, sharding={devices=[128]<=[128]}
+  %w0 = f32[145410] custom-call(%sl0),
+    custom_call_target="_SPMDInternalOp_Wrap",
+    backend_config="dimension=0,left_amount=1,right_amount=1",
+    sharding={devices=[128]<=[128]}
+  %sl1 = f32[145408] slice(%w0), slice={[0:145408]}, sharding={devices=[128]<=[128]}
+  %sl2 = f32[145408] slice(%w0), slice={[1:145409]}, sharding={devices=[128]<=[128]}
+  %sl3 = f32[145408] slice(%w0), slice={[2:145410]}, sharding={devices=[128]<=[128]}
+  %a0 = f32[145408] add(%sl1, %sl2), sharding={devices=[128]<=[128]}
+  %a1 = f32[145408] add(%a0, %sl3), sharding={devices=[128]<=[128]}
+  ROOT %w1 = f32[145416] custom-call(%a1),
+    custom_call_target="_SPMDInternalOp_Wrap",
+    backend_config="dimension=0,left_amount=4,right_amount=4",
+    sharding={devices=[128]<=[128]}
+})hlo";
+
+  auto max_cp_width = [](const HloComputation* comp) {
+    int64_t max_w = 0;
+    for (const HloInstruction* inst : comp->instructions()) {
+      if (inst->opcode() == HloOpcode::kCollectivePermute) {
+        max_w = std::max(max_w, inst->shape().dimensions(0));
+      }
+    }
+    return max_w;
+  };
+
+  ASSERT_OK_AND_ASSIGN(auto aligned,
+                       PartitionComputation(hlo_string, /*num_devices=*/128,
+                                            SpmdPartitionerOptions(),
+                                            /*enable_enzyme_opt=*/true));
+  EXPECT_LE(max_cp_width(aligned->entry_computation()), 4);
+  EXPECT_EQ(NumOfInstructions(aligned.get(), HloOpcode::kAllGather), 0);
+  EXPECT_EQ(NumOfInstructions(aligned.get(), HloOpcode::kAllReduce), 0);
+
+  ASSERT_OK_AND_ASSIGN(auto unaligned,
+                       PartitionComputation(hlo_string, /*num_devices=*/128,
+                                            SpmdPartitionerOptions(),
+                                            /*enable_enzyme_opt=*/false));
+  EXPECT_GE(max_cp_width(unaligned->entry_computation()), 126);
+}
+
+TEST_P(SpmdPartitioningTest, HaloShardAlignmentValues) {
+  // P = 16, S_lo = 20 -> boundary at 320. Ghost-celled input/output of 328
+  // exercises wrap, multi-rotate, multi-slice, slice (including start=2 which
+  // exceeds padded length), and pad with non-zero edge fill.
+  absl::string_view hlo_string = R"hlo(
+HloModule module
+
+ENTRY entry {
+  %p = f32[328] parameter(0), sharding={devices=[16]<=[16]}
+  %s0 = f32[320] slice(%p), slice={[4:324]}, sharding={devices=[16]<=[16]}
+  %w = f32[322] custom-call(%s0),
+    custom_call_target="_SPMDInternalOp_Wrap",
+    backend_config="dimension=0,left_amount=1,right_amount=1",
+    sharding={devices=[16]<=[16]}
+  %sl = f32[320] slice(%w), slice={[0:320]}, sharding={devices=[16]<=[16]}
+  %sr = f32[320] slice(%w), slice={[2:322]}, sharding={devices=[16]<=[16]}
+  %sum = f32[320] add(%sl, %sr), sharding={devices=[16]<=[16]}
+  %mr = (f32[320], f32[320], f32[320]) custom-call(%sum),
+    custom_call_target="_SPMDInternalOp_MultiRotate",
+    backend_config="dimension=0,left_amount=1,right_amount=1,bufferize=0",
+    sharding={{devices=[16]<=[16]}, {devices=[16]<=[16]}, {devices=[16]<=[16]}}
+  %mr0 = f32[320] get-tuple-element(%mr), index=0, sharding={devices=[16]<=[16]}
+  %mr2 = f32[320] get-tuple-element(%mr), index=2, sharding={devices=[16]<=[16]}
+  %comb = f32[320] subtract(%mr0, %mr2), sharding={devices=[16]<=[16]}
+  %seven = f32[] constant(7.0), sharding={replicated}
+  %padded = f32[322] pad(%comb, %seven), padding=1_1,
+    sharding={devices=[16]<=[16]}
+  %ms = (f32[320], f32[320]) custom-call(%padded),
+    custom_call_target="_SPMDInternalOp_MultiSlice",
+    backend_config="dimension=0,amount=1,start_indices=[0],limit_indices=[320],strides=[1],bufferize=0",
+    sharding={{devices=[16]<=[16]}, {devices=[16]<=[16]}}
+  %ms0 = f32[320] get-tuple-element(%ms), index=0, sharding={devices=[16]<=[16]}
+  %ms1 = f32[320] get-tuple-element(%ms), index=1, sharding={devices=[16]<=[16]}
+  %upd = f32[320] add(%ms0, %ms1), sharding={devices=[16]<=[16]}
+  ROOT %out = f32[328] pad(%upd, %seven), padding=4_4,
+    sharding={devices=[16]<=[16]}
+})hlo";
+
+  absl::string_view reference = R"hlo(
+HloModule ref
+
+ENTRY entry {
+  %p = f32[328] parameter(0)
+  %s0 = f32[320] slice(%p), slice={[4:324]}
+  %wl = f32[1] slice(%s0), slice={[319:320]}
+  %wr = f32[1] slice(%s0), slice={[0:1]}
+  %w = f32[322] concatenate(%wl, %s0, %wr), dimensions={0}
+  %sl = f32[320] slice(%w), slice={[0:320]}
+  %sr = f32[320] slice(%w), slice={[2:322]}
+  %sum = f32[320] add(%sl, %sr)
+  %mrl_a = f32[319] slice(%sum), slice={[1:320]}
+  %mrl_b = f32[1] slice(%sum), slice={[0:1]}
+  %mr0 = f32[320] concatenate(%mrl_a, %mrl_b), dimensions={0}
+  %mrr_a = f32[1] slice(%sum), slice={[319:320]}
+  %mrr_b = f32[319] slice(%sum), slice={[0:319]}
+  %mr2 = f32[320] concatenate(%mrr_a, %mrr_b), dimensions={0}
+  %comb = f32[320] subtract(%mr0, %mr2)
+  %seven = f32[] constant(7.0)
+  %padded = f32[322] pad(%comb, %seven), padding=1_1
+  %ms0 = f32[320] slice(%padded), slice={[0:320]}
+  %ms1 = f32[320] slice(%padded), slice={[1:321]}
+  %upd = f32[320] add(%ms0, %ms1)
+  ROOT %out = f32[328] pad(%upd, %seven), padding=4_4
+})hlo";
+
+  ASSERT_OK_AND_ASSIGN(
+      auto module,
+      PartitionAndCheckValues(hlo_string, /*num_devices=*/16, reference,
+                              /*enable_enzyme_opt=*/true));
+  for (const HloInstruction* inst :
+       module->entry_computation()->instructions()) {
+    if (inst->opcode() == HloOpcode::kCollectivePermute) {
+      EXPECT_LE(inst->shape().dimensions(0), 4) << inst->ToString();
+    }
+  }
+}
+
+TEST_P(SpmdPartitioningTest, HaloShardAlignmentBreakEvenDoesNotAlign) {
+  absl::string_view hlo_string = R"hlo(
+HloModule module
+
+ENTRY entry {
+  %p = f32[145416] parameter(0), sharding={devices=[128]<=[128]}
+  ROOT %sl = f32[145408] slice(%p), slice={[4:145412]},
+    sharding={devices=[128]<=[128]}
+})hlo";
+
+  ASSERT_OK_AND_ASSIGN(auto aligned,
+                       PartitionComputation(hlo_string, /*num_devices=*/128,
+                                            SpmdPartitionerOptions(),
+                                            /*enable_enzyme_opt=*/true));
+  ASSERT_OK_AND_ASSIGN(auto unaligned,
+                       PartitionComputation(hlo_string, /*num_devices=*/128,
+                                            SpmdPartitionerOptions(),
+                                            /*enable_enzyme_opt=*/false));
+  EXPECT_EQ(aligned->entry_computation()->root_instruction()->shape(),
+            ShapeUtil::MakeShape(F32, {1136}));
+  EXPECT_EQ(NumOfInstructions(aligned.get(), HloOpcode::kCollectivePermute),
+            NumOfInstructions(unaligned.get(), HloOpcode::kCollectivePermute));
+  EXPECT_EQ(NumOfInstructions(aligned.get(), HloOpcode::kPad),
+            NumOfInstructions(unaligned.get(), HloOpcode::kPad));
+}
+
+TEST_P(SpmdPartitioningTest, HaloShardAlignmentUnalignedBoundaryEntryValues) {
+  // Entry parameter and root both sit at 128 (S_lo = 16 for P = 8), exercising
+  // boundary align-on-entry, two sequential aligned steps, and unalign-on-exit.
+  absl::string_view hlo_string = R"hlo(
+HloModule module
+
+ENTRY entry {
+  %p = f32[128] parameter(0), sharding={devices=[8]<=[8]}
+  %w0 = f32[130] custom-call(%p),
+    custom_call_target="_SPMDInternalOp_Wrap",
+    backend_config="dimension=0,left_amount=1,right_amount=1",
+    sharding={devices=[8]<=[8]}
+  %sl0 = f32[128] slice(%w0), slice={[0:128]}, sharding={devices=[8]<=[8]}
+  %mr0 = (f32[128], f32[128], f32[128]) custom-call(%sl0),
+    custom_call_target="_SPMDInternalOp_MultiRotate",
+    backend_config="dimension=0,left_amount=1,right_amount=1,bufferize=0",
+    sharding={{devices=[8]<=[8]}, {devices=[8]<=[8]}, {devices=[8]<=[8]}}
+  %r0 = f32[128] get-tuple-element(%mr0), index=0, sharding={devices=[8]<=[8]}
+  %mid = f32[128] add(%p, %r0), sharding={devices=[8]<=[8]}
+  %w1 = f32[130] custom-call(%mid),
+    custom_call_target="_SPMDInternalOp_Wrap",
+    backend_config="dimension=0,left_amount=1,right_amount=1",
+    sharding={devices=[8]<=[8]}
+  %sl1 = f32[128] slice(%w1), slice={[2:130]}, sharding={devices=[8]<=[8]}
+  ROOT %out = f32[128] subtract(%mid, %sl1), sharding={devices=[8]<=[8]}
+})hlo";
+
+  absl::string_view reference = R"hlo(
+HloModule ref
+
+ENTRY entry {
+  %p = f32[128] parameter(0)
+  %w0l = f32[1] slice(%p), slice={[127:128]}
+  %w0r = f32[1] slice(%p), slice={[0:1]}
+  %w0 = f32[130] concatenate(%w0l, %p, %w0r), dimensions={0}
+  %sl0 = f32[128] slice(%w0), slice={[0:128]}
+  %ma = f32[127] slice(%sl0), slice={[1:128]}
+  %mb = f32[1] slice(%sl0), slice={[0:1]}
+  %r0 = f32[128] concatenate(%ma, %mb), dimensions={0}
+  %mid = f32[128] add(%p, %r0)
+  %w1l = f32[1] slice(%mid), slice={[127:128]}
+  %w1r = f32[1] slice(%mid), slice={[0:1]}
+  %w1 = f32[130] concatenate(%w1l, %mid, %w1r), dimensions={0}
+  %sl1 = f32[128] slice(%w1), slice={[2:130]}
+  ROOT %out = f32[128] subtract(%mid, %sl1)
+})hlo";
+
+  ASSERT_OK_AND_ASSIGN(
+      auto module,
+      PartitionAndCheckValues(hlo_string, /*num_devices=*/8, reference,
+                              /*enable_enzyme_opt=*/true));
+  EXPECT_EQ(module->entry_computation()->root_instruction()->shape(),
+            ShapeUtil::MakeShape(F32, {16}));
+  EXPECT_TRUE(absl::c_any_of(module->entry_computation()->instructions(),
+                             [](const HloInstruction* inst) {
+                               return inst->opcode() == HloOpcode::kAdd &&
+                                      inst->shape() ==
+                                          ShapeUtil::MakeShape(F32, {17});
+                             }));
+}
+
+TEST_P(SpmdPartitioningTest, HaloShardAlignmentMultiRotateRootNotAligned) {
+  absl::string_view root_mr_hlo = R"hlo(
+HloModule module
+
+ENTRY entry {
+  %p = f32[328] parameter(0), sharding={devices=[16]<=[16]}
+  %sl = f32[320] slice(%p), slice={[4:324]}, sharding={devices=[16]<=[16]}
+  %w = f32[322] custom-call(%sl),
+    custom_call_target="_SPMDInternalOp_Wrap",
+    backend_config="dimension=0,left_amount=1,right_amount=1",
+    sharding={devices=[16]<=[16]}
+  %mid = f32[320] slice(%w), slice={[1:321]}, sharding={devices=[16]<=[16]}
+  ROOT %mr = (f32[320], f32[320]) custom-call(%mid),
+    custom_call_target="_SPMDInternalOp_MultiRotate",
+    backend_config="dimension=0,left_amount=1,right_amount=0,bufferize=0",
+    sharding={{devices=[16]<=[16]}, {devices=[16]<=[16]}}
+})hlo";
+  ASSERT_OK_AND_ASSIGN(auto unpartitioned,
+                       ParseAndReturnUnverifiedModule(root_mr_hlo));
+  ASSERT_THAT(HaloShardAligner().Run(unpartitioned.get()),
+              absl_testing::IsOkAndHolds(true));
+  EXPECT_EQ(unpartitioned->entry_computation()->root_instruction()->shape(),
+            ShapeUtil::MakeTupleShape({ShapeUtil::MakeShape(F32, {320}),
+                                       ShapeUtil::MakeShape(F32, {320})}));
+  EXPECT_TRUE(absl::c_any_of(
+      unpartitioned->entry_computation()->instructions(),
+      [](const HloInstruction* inst) {
+        return inst->opcode() == HloOpcode::kCustomCall &&
+               inst->custom_call_target() == kSPMDOpWrap &&
+               absl::StrContains(inst->raw_backend_config_string(),
+                                 "input_size=320");
+      }));
+
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       PartitionComputation(root_mr_hlo, /*num_devices=*/16,
+                                            SpmdPartitionerOptions(),
+                                            /*enable_enzyme_opt=*/true));
+  EXPECT_EQ(module->entry_computation()->root_instruction()->shape(),
+            ShapeUtil::MakeTupleShape({ShapeUtil::MakeShape(F32, {20}),
+                                       ShapeUtil::MakeShape(F32, {20})}));
+}
+
+TEST_P(SpmdPartitioningTest, HaloShardAlignment2DBroadcastAndMultiSliceValues) {
+  // 2D transposed mesh [1,8,8]<=[8,8]T(1,0) with 1D Y partially-replicated
+  // broadcast, Wrap on dim 2, and Pad + MultiSlice(start=1, needing extra high
+  // pad) on dim 1.
+  absl::string_view hlo_string = R"hlo(
+HloModule module
+
+ENTRY entry {
+  %grid = f32[1,88,88] parameter(0), sharding={devices=[1,8,8]<=[8,8]T(1,0)}
+  %dy = f32[88] parameter(1),
+    sharding={devices=[8,8]<=[8,8]T(1,0) last_tile_dim_replicate}
+  %sub = f32[1,80,80] slice(%grid), slice={[0:1], [4:84], [4:84]},
+    sharding={devices=[1,8,8]<=[8,8]T(1,0)}
+  %dy_in = f32[80] slice(%dy), slice={[4:84]},
+    sharding={devices=[8,8]<=[8,8]T(1,0) last_tile_dim_replicate}
+  %dy_b = f32[1,80,80] broadcast(%dy_in), dimensions={1},
+    sharding={devices=[1,8,8]<=[8,8]T(1,0)}
+  %scaled = f32[1,80,80] multiply(%sub, %dy_b),
+    sharding={devices=[1,8,8]<=[8,8]T(1,0)}
+  %wx = f32[1,80,82] custom-call(%scaled),
+    custom_call_target="_SPMDInternalOp_Wrap",
+    backend_config="dimension=2,left_amount=1,right_amount=1",
+    sharding={devices=[1,8,8]<=[8,8]T(1,0)}
+  %sx = f32[1,80,80] slice(%wx), slice={[0:1], [0:80], [1:81]},
+    sharding={devices=[1,8,8]<=[8,8]T(1,0)}
+  %five = f32[] constant(5.0), sharding={replicated}
+  %py = f32[1,82,80] pad(%sx, %five), padding=0_0x1_1x0_0,
+    sharding={devices=[1,8,8]<=[8,8]T(1,0)}
+  %ms = (f32[1,80,80], f32[1,80,80]) custom-call(%py),
+    custom_call_target="_SPMDInternalOp_MultiSlice",
+    backend_config="dimension=1,amount=1,start_indices=[0, 1, 0],limit_indices=[1, 81, 80],strides=[1, 1, 1],bufferize=0",
+    sharding={{devices=[1,8,8]<=[8,8]T(1,0)}, {devices=[1,8,8]<=[8,8]T(1,0)}}
+  %m0 = f32[1,80,80] get-tuple-element(%ms), index=0,
+    sharding={devices=[1,8,8]<=[8,8]T(1,0)}
+  %m1 = f32[1,80,80] get-tuple-element(%ms), index=1,
+    sharding={devices=[1,8,8]<=[8,8]T(1,0)}
+  %sum = f32[1,80,80] add(%m0, %m1),
+    sharding={devices=[1,8,8]<=[8,8]T(1,0)}
+  %wrapped = f32[1,80,82] custom-call(%sum),
+    custom_call_target="_SPMDInternalOp_Wrap",
+    backend_config="dimension=2,left_amount=1,right_amount=1",
+    sharding={devices=[1,8,8]<=[8,8]T(1,0)}
+  ROOT %out = f32[1,82,82] pad(%wrapped, %five), padding=0_0x1_1x0_0,
+    sharding={devices=[1,8,8]<=[8,8]T(1,0)}
+})hlo";
+
+  absl::string_view reference = R"hlo(
+HloModule ref
+
+ENTRY entry {
+  %grid = f32[1,88,88] parameter(0)
+  %dy = f32[88] parameter(1)
+  %sub = f32[1,80,80] slice(%grid), slice={[0:1], [4:84], [4:84]}
+  %dy_in = f32[80] slice(%dy), slice={[4:84]}
+  %dy_b = f32[1,80,80] broadcast(%dy_in), dimensions={1}
+  %scaled = f32[1,80,80] multiply(%sub, %dy_b)
+  %wl = f32[1,80,1] slice(%scaled), slice={[0:1], [0:80], [79:80]}
+  %wr = f32[1,80,1] slice(%scaled), slice={[0:1], [0:80], [0:1]}
+  %wx = f32[1,80,82] concatenate(%wl, %scaled, %wr), dimensions={2}
+  %sx = f32[1,80,80] slice(%wx), slice={[0:1], [0:80], [1:81]}
+  %five = f32[] constant(5.0)
+  %py = f32[1,82,80] pad(%sx, %five), padding=0_0x1_1x0_0
+  %m0 = f32[1,80,80] slice(%py), slice={[0:1], [1:81], [0:80]}
+  %m1 = f32[1,80,80] slice(%py), slice={[0:1], [2:82], [0:80]}
+  %sum = f32[1,80,80] add(%m0, %m1)
+  %ol = f32[1,80,1] slice(%sum), slice={[0:1], [0:80], [79:80]}
+  %or = f32[1,80,1] slice(%sum), slice={[0:1], [0:80], [0:1]}
+  %wrapped = f32[1,80,82] concatenate(%ol, %sum, %or), dimensions={2}
+  ROOT %out = f32[1,82,82] pad(%wrapped, %five), padding=0_0x1_1x0_0
+})hlo";
+
+  ASSERT_OK_AND_ASSIGN(
+      auto module,
+      PartitionAndCheckValues(hlo_string, /*num_devices=*/64, reference,
+                              /*enable_enzyme_opt=*/true));
+  for (const HloInstruction* inst :
+       module->entry_computation()->instructions()) {
+    if (inst->opcode() == HloOpcode::kCollectivePermute &&
+        inst->shape().dimensions().size() == 3) {
+      EXPECT_LE(
+          std::min(inst->shape().dimensions(1), inst->shape().dimensions(2)), 4)
+          << inst->ToString();
+    }
+  }
+}
+
+absl::StatusOr<std::pair<std::unique_ptr<HloModule>, bool>> RunHaloShardAligner(
+    absl::string_view hlo_text, bool layout_sensitive = false,
+    const absl::flat_hash_set<absl::string_view>& execution_threads = {},
+    bool allow_mixed_precision = false) {
+  ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloModule> module,
+                   ParseAndReturnUnverifiedModule(hlo_text));
+  HloVerifier verifier(layout_sensitive, allow_mixed_precision);
+  ABSL_RETURN_IF_ERROR(verifier.Run(module.get()).status());
+  ABSL_ASSIGN_OR_RETURN(bool changed,
+                   HaloShardAligner().Run(module.get(), execution_threads));
+  ABSL_RETURN_IF_ERROR(verifier.Run(module.get()).status());
+  return std::make_pair(std::move(module), changed);
+}
+
+TEST_P(SpmdPartitioningTest,
+       HaloShardAlignmentMultiSliceRightHaloExceedsShardNotAligned) {
+  // P = 12, S_lo = 8 -> s_out = 9. Unaligned MultiSlice (start=5, amount=5)
+  // fits with from_right = 8 + 5 - 9 + 5 = 9, whereas aligning the output to
+  // 97 raises post_elems_per_shard to 9 and from_right to 10 > 9.
+  absl::string_view hlo_string = R"hlo(
+HloModule module
+
+ENTRY entry {
+  %p = f32[98] parameter(0), sharding={devices=[12]<=[12]}
+  %sl0 = f32[96] slice(%p), slice={[1:97]}, sharding={devices=[12]<=[12]}
+  %w0 = f32[98] custom-call(%sl0),
+    custom_call_target="_SPMDInternalOp_Wrap",
+    backend_config="dimension=0,left_amount=1,right_amount=1",
+    sharding={devices=[12]<=[12]}
+  %sl1 = f32[96] slice(%w0), slice={[0:96]}, sharding={devices=[12]<=[12]}
+  %sl2 = f32[96] slice(%w0), slice={[1:97]}, sharding={devices=[12]<=[12]}
+  %sum = f32[96] add(%sl1, %sl2), sharding={devices=[12]<=[12]}
+  %zero = f32[] constant(0.0), sharding={replicated}
+  %padded = f32[106] pad(%sum, %zero), padding=5_5, sharding={devices=[12]<=[12]}
+  %ms = (f32[96], f32[96], f32[96], f32[96], f32[96], f32[96])
+    custom-call(%padded),
+    custom_call_target="_SPMDInternalOp_MultiSlice",
+    backend_config="dimension=0,amount=5,start_indices=[5],limit_indices=[101],strides=[1],bufferize=0",
+    sharding={{devices=[12]<=[12]}, {devices=[12]<=[12]}, {devices=[12]<=[12]},
+              {devices=[12]<=[12]}, {devices=[12]<=[12]}, {devices=[12]<=[12]}}
+  ROOT %out = f32[96] get-tuple-element(%ms), index=0,
+    sharding={devices=[12]<=[12]}
+})hlo";
+  ASSERT_OK_AND_ASSIGN(auto aligned_and_changed,
+                       RunHaloShardAligner(hlo_string));
+  EXPECT_TRUE(aligned_and_changed.second);
+  const HloInstruction* root =
+      aligned_and_changed.first->entry_computation()->root_instruction();
+  EXPECT_EQ(root->operand(0)->shape().tuple_shapes(0),
+            ShapeUtil::MakeShape(F32, {96}));
+
+  EXPECT_THAT(PartitionComputation(hlo_string, /*num_devices=*/12,
+                                   SpmdPartitionerOptions(),
+                                   /*enable_enzyme_opt=*/true),
+              absl_testing::IsOk());
+}
+
+TEST_P(SpmdPartitioningTest, HaloShardAlignmentMinPartitionsAligns) {
+  // P = 4, S_lo = 8, MaxHaloShift(4) = 1: 32 <-> 34 transitions qualify.
+  absl::string_view hlo_string = R"hlo(
+HloModule module
+
+ENTRY entry {
+  %p = f32[34] parameter(0), sharding={devices=[4]<=[4]}
+  %sl0 = f32[32] slice(%p), slice={[1:33]}, sharding={devices=[4]<=[4]}
+  %w0 = f32[34] custom-call(%sl0),
+    custom_call_target="_SPMDInternalOp_Wrap",
+    backend_config="dimension=0,left_amount=1,right_amount=1",
+    sharding={devices=[4]<=[4]}
+  %sl1 = f32[32] slice(%w0), slice={[0:32]}, sharding={devices=[4]<=[4]}
+  %sl2 = f32[32] slice(%w0), slice={[1:33]}, sharding={devices=[4]<=[4]}
+  %sum = f32[32] add(%sl1, %sl2), sharding={devices=[4]<=[4]}
+  ROOT %w1 = f32[34] custom-call(%sum),
+    custom_call_target="_SPMDInternalOp_Wrap",
+    backend_config="dimension=0,left_amount=1,right_amount=1",
+    sharding={devices=[4]<=[4]}
+})hlo";
+  auto max_cp_width = [](const HloModule* module) {
+    int64_t width = 0;
+    for (const HloInstruction* inst :
+         module->entry_computation()->instructions()) {
+      if (inst->opcode() == HloOpcode::kCollectivePermute) {
+        width = std::max(width, inst->shape().dimensions(0));
+      }
+    }
+    return width;
+  };
+  ASSERT_OK_AND_ASSIGN(auto aligned,
+                       PartitionComputation(hlo_string, /*num_devices=*/4,
+                                            SpmdPartitionerOptions(),
+                                            /*enable_enzyme_opt=*/true));
+  EXPECT_LE(max_cp_width(aligned.get()), 1);
+  ASSERT_OK_AND_ASSIGN(auto unaligned,
+                       PartitionComputation(hlo_string, /*num_devices=*/4,
+                                            SpmdPartitionerOptions(),
+                                            /*enable_enzyme_opt=*/false));
+  EXPECT_GE(max_cp_width(unaligned.get()), 2);
+}
+
+TEST(SpmdPartitionerTest, HaloShardAlignerSkipsFusionAndMismatchedGte) {
+  absl::string_view fusion_hlo = R"hlo(
+HloModule module
+
+fused_add {
+  %a = f32[128] parameter(0)
+  ROOT %r = f32[128] add(%a, %a)
+}
+
+ENTRY entry {
+  %p = f32[130] parameter(0), sharding={devices=[8]<=[8]}
+  %sl0 = f32[128] slice(%p), slice={[1:129]}, sharding={devices=[8]<=[8]}
+  %w0 = f32[130] custom-call(%sl0),
+    custom_call_target="_SPMDInternalOp_Wrap",
+    backend_config="dimension=0,left_amount=1,right_amount=1",
+    sharding={devices=[8]<=[8]}
+  %sl1 = f32[128] slice(%w0), slice={[0:128]}, sharding={devices=[8]<=[8]}
+  ROOT %f = f32[128] fusion(%sl1), kind=kLoop, calls=fused_add,
+    sharding={devices=[8]<=[8]}
+})hlo";
+  ASSERT_OK_AND_ASSIGN(auto fusion_res, RunHaloShardAligner(fusion_hlo));
+  EXPECT_TRUE(fusion_res.second);
+  EXPECT_EQ(fusion_res.first->entry_computation()->root_instruction()->shape(),
+            ShapeUtil::MakeShape(F32, {128}));
+
+  for (absl::string_view gte_sharding : {"", ", sharding={replicated}"}) {
+    SCOPED_TRACE(gte_sharding);
+    std::string hlo = absl::Substitute(R"hlo(
+HloModule module
+
+ENTRY entry {
+  %p = f32[130] parameter(0), sharding={devices=[8]<=[8]}
+  %sl0 = f32[128] slice(%p), slice={[1:129]}, sharding={devices=[8]<=[8]}
+  %w0 = f32[130] custom-call(%sl0),
+    custom_call_target="_SPMDInternalOp_Wrap",
+    backend_config="dimension=0,left_amount=1,right_amount=1",
+    sharding={devices=[8]<=[8]}
+  %sl1 = f32[128] slice(%w0), slice={[0:128]}, sharding={devices=[8]<=[8]}
+  %mr = (f32[128], f32[128], f32[128]) custom-call(%sl1),
+    custom_call_target="_SPMDInternalOp_MultiRotate",
+    backend_config="dimension=0,left_amount=1,right_amount=1,bufferize=0",
+    sharding={{devices=[8]<=[8]}, {devices=[8]<=[8]}, {devices=[8]<=[8]}}
+  ROOT %g0 = f32[128] get-tuple-element(%mr), index=0$0
+})hlo",
+                                       gte_sharding);
+    ASSERT_OK_AND_ASSIGN(auto res, RunHaloShardAligner(hlo));
+    EXPECT_TRUE(res.second);
+    const HloInstruction* gte =
+        res.first->entry_computation()->root_instruction();
+    EXPECT_EQ(gte->operand(0)->shape().tuple_shapes(0),
+              ShapeUtil::MakeShape(F32, {128}));
+  }
+}
+
+TEST(SpmdPartitionerTest,
+     HaloShardAlignerPreservesOperandLayoutAndMemorySpace) {
+  absl::string_view hlo_string = R"hlo(
+HloModule module
+
+ENTRY entry {
+  %p0 = f32[130]{0} parameter(0), sharding={devices=[8]<=[8]}
+  %sl0 = f32[128]{0} slice(%p0), slice={[1:129]}, sharding={devices=[8]<=[8]}
+  %w0 = f32[130]{0} custom-call(%sl0),
+    custom_call_target="_SPMDInternalOp_Wrap",
+    backend_config="dimension=0,left_amount=1,right_amount=1",
+    sharding={devices=[8]<=[8]}
+  %sl1 = f32[128]{0} slice(%w0), slice={[0:128]}, sharding={devices=[8]<=[8]}
+  %sl2 = f32[128]{0} slice(%w0), slice={[1:129]}, sharding={devices=[8]<=[8]}
+  %sl3 = f32[128]{0} slice(%w0), slice={[2:130]}, sharding={devices=[8]<=[8]}
+  %a0 = f32[128]{0} add(%sl1, %sl2), sharding={devices=[8]<=[8]}
+  %a1 = f32[128]{0} add(%a0, %sl3), sharding={devices=[8]<=[8]}
+  %w1 = f32[130]{0} custom-call(%a1),
+    custom_call_target="_SPMDInternalOp_Wrap",
+    backend_config="dimension=0,left_amount=1,right_amount=1",
+    sharding={devices=[8]<=[8]}
+  %p1 = f32[128]{0} parameter(1), sharding={devices=[8]<=[8]}
+  %conv = s4[128]{0:E(4)} convert(%p1), sharding={devices=[8]<=[8]}
+  %p2 = f32[128]{0} parameter(2), sharding={devices=[8]<=[8]}
+  %cp = f32[128]{0:S(5)} copy(%p2), sharding={devices=[8]<=[8]}
+  ROOT %out = (f32[130]{0}, s4[128]{0:E(4)}, f32[128]{0:S(5)})
+    tuple(%w1, %conv, %cp),
+    sharding={{devices=[8]<=[8]}, {devices=[8]<=[8]}, {devices=[8]<=[8]}}
+})hlo";
+  ASSERT_OK_AND_ASSIGN(auto res,
+                       RunHaloShardAligner(hlo_string,
+                                           /*layout_sensitive=*/true));
+  EXPECT_TRUE(res.second);
+  const HloComputation* entry = res.first->entry_computation();
+  const HloInstruction* p1 = entry->parameter_instruction(1);
+  const HloInstruction* p2 = entry->parameter_instruction(2);
+  ASSERT_EQ(p1->user_count(), 1);
+  EXPECT_EQ(p1->users()[0]->opcode(), HloOpcode::kPad);
+  EXPECT_EQ(p1->users()[0]->shape(),
+            ShapeUtil::MakeShapeWithDenseLayout(F32, {129}, {0}));
+  ASSERT_EQ(p2->user_count(), 1);
+  EXPECT_EQ(p2->users()[0]->opcode(), HloOpcode::kPad);
+  EXPECT_EQ(p2->users()[0]->shape(),
+            ShapeUtil::MakeShapeWithDenseLayout(F32, {129}, {0}));
+}
+
+TEST(SpmdPartitionerTest, HaloShardAlignerSkipsNonUniformTupleMemorySpace) {
+  absl::string_view hlo_string = R"hlo(
+HloModule module
+
+ENTRY entry {
+  %p = f32[130]{0} parameter(0), sharding={devices=[8]<=[8]}
+  %sl0 = f32[128]{0} slice(%p), slice={[1:129]}, sharding={devices=[8]<=[8]}
+  %w0 = f32[130]{0} custom-call(%sl0),
+    custom_call_target="_SPMDInternalOp_Wrap",
+    backend_config="dimension=0,left_amount=1,right_amount=1",
+    sharding={devices=[8]<=[8]}
+  %sl1 = f32[128]{0} slice(%w0), slice={[0:128]}, sharding={devices=[8]<=[8]}
+  %mr = (f32[128]{0}, f32[128]{0:S(5)}, f32[128]{0}) custom-call(%sl1),
+    custom_call_target="_SPMDInternalOp_MultiRotate",
+    backend_config="dimension=0,left_amount=1,right_amount=1,bufferize=0",
+    sharding={{devices=[8]<=[8]}, {devices=[8]<=[8]}, {devices=[8]<=[8]}}
+  ROOT %g1 = f32[128]{0:S(5)} get-tuple-element(%mr), index=1,
+    sharding={devices=[8]<=[8]}
+})hlo";
+  ASSERT_OK_AND_ASSIGN(
+      auto res, RunHaloShardAligner(hlo_string, /*layout_sensitive=*/true));
+  EXPECT_TRUE(res.second);
+  const HloInstruction* gte =
+      res.first->entry_computation()->root_instruction();
+  EXPECT_EQ(gte->tuple_index(), 1);
+  EXPECT_EQ(gte->operand(0)->shape().tuple_shapes(1).dimensions(0), 128);
+  EXPECT_EQ(gte->operand(0)->shape().tuple_shapes(1).layout().memory_space(),
+            5);
+}
+
+TEST(SpmdPartitionerTest, HaloShardAlignerChargesMismatchedShardingSlice) {
+  // Aligning %s saves 1 crossing on %s, but %out has a different sharding so
+  // unaligning %s cancels the gain.
+  absl::string_view hlo_string = R"hlo(
+HloModule module
+
+ENTRY entry {
+  %p = f32[34] parameter(0), sharding={devices=[4]<=[4]}
+  %s = f32[32] slice(%p), slice={[1:33]}, sharding={devices=[4]<=[4]}
+  ROOT %out = f32[16] slice(%s), slice={[0:16]},
+    sharding={devices=[2,2]<=[4] last_tile_dim_replicate}
+})hlo";
+  EXPECT_THAT(RunHaloShardAligner(hlo_string),
+              absl_testing::IsOkAndHolds(Pair(_, false)));
+}
+
+TEST(SpmdPartitionerTest, HaloShardAlignerSkipsOverflowingAlignedShape) {
+  // 32 * 288230376151711743 fits int64_t, while aligning 32 to 33 overflows.
+  absl::string_view hlo_string = R"hlo(
+HloModule module
+
+ENTRY entry {
+  %p = f32[34] parameter(0), sharding={devices=[4]<=[4]}
+  %s = f32[32] slice(%p), slice={[1:33]}, sharding={devices=[4]<=[4]}
+  %z = f32[] constant(0.0), sharding={replicated}
+  %pad = f32[34] pad(%s, %z), padding=1_1, sharding={devices=[4]<=[4]}
+  %big = s8[32,288230376151711743] iota(), iota_dimension=0,
+    sharding={devices=[4,1]<=[4]}
+  ROOT %out = (f32[34], s8[32,288230376151711743]) tuple(%pad, %big),
+    sharding={{devices=[4]<=[4]}, {devices=[4,1]<=[4]}}
+})hlo";
+  ASSERT_OK_AND_ASSIGN(auto res, RunHaloShardAligner(hlo_string));
+  EXPECT_TRUE(res.second);
+  const HloInstruction* root =
+      res.first->entry_computation()->root_instruction();
+  EXPECT_EQ(root->operand(1)->opcode(), HloOpcode::kIota);
+  EXPECT_EQ(root->operand(1)->shape(),
+            ShapeUtil::MakeShape(S8, {32, 288230376151711743LL}));
+}
+
+TEST(SpmdPartitionerTest, HaloShardAlignerSkipsMixedPrecisionPad) {
+  absl::string_view hlo_string = R"hlo(
+HloModule module
+
+ENTRY entry {
+  %x = bf16[32] iota(), iota_dimension=0, sharding={devices=[4]<=[4]}
+  %v = f32[] constant(1.001), sharding={replicated}
+  ROOT %pad = f32[33] pad(%x, %v), padding=0_1, sharding={devices=[4]<=[4]}
+})hlo";
+  EXPECT_THAT(RunHaloShardAligner(hlo_string, /*layout_sensitive=*/false,
+                                  /*execution_threads=*/{},
+                                  /*allow_mixed_precision=*/true),
+              absl_testing::IsOkAndHolds(Pair(_, false)));
+}
+
+TEST(SpmdPartitionerTest, HaloShardAlignerGetWithShapeAvoidsRedundantPad) {
+  // Broadcast from aligned 1D operand onto an unaligned output dim reuses a
+  // prefix slice instead of emitting a no-op padding=0_0 pad.
+  absl::string_view noop_pad_hlo = R"hlo(
+HloModule module
+
+ENTRY entry {
+  %p = f32[82] parameter(0),
+    sharding={devices=[8,8]<=[64] last_tile_dim_replicate}
+  %sl0 = f32[80] slice(%p), slice={[1:81]},
+    sharding={devices=[8,8]<=[64] last_tile_dim_replicate}
+  %w0 = f32[82] custom-call(%sl0),
+    custom_call_target="_SPMDInternalOp_Wrap",
+    backend_config="dimension=0,left_amount=1,right_amount=1",
+    sharding={devices=[8,8]<=[64] last_tile_dim_replicate}
+  %sl1 = f32[80] slice(%w0), slice={[0:80]},
+    sharding={devices=[8,8]<=[64] last_tile_dim_replicate}
+  %sl2 = f32[80] slice(%w0), slice={[1:81]},
+    sharding={devices=[8,8]<=[64] last_tile_dim_replicate}
+  %x = f32[80] add(%sl1, %sl2),
+    sharding={devices=[8,8]<=[64] last_tile_dim_replicate}
+  %w1 = f32[82] custom-call(%x),
+    custom_call_target="_SPMDInternalOp_Wrap",
+    backend_config="dimension=0,left_amount=1,right_amount=1",
+    sharding={devices=[8,8]<=[64] last_tile_dim_replicate}
+  %b = f32[80,80] broadcast(%x), dimensions={0},
+    sharding={devices=[8,8]<=[8,8]T(1,0)}
+  ROOT %r = (f32[82], f32[80,80]) tuple(%w1, %b),
+    sharding={{devices=[8,8]<=[64] last_tile_dim_replicate},
+              {devices=[8,8]<=[8,8]T(1,0)}}
+})hlo";
+  ASSERT_OK_AND_ASSIGN(auto noop_res, RunHaloShardAligner(noop_pad_hlo));
+  EXPECT_TRUE(noop_res.second);
+  EXPECT_FALSE(
+      absl::c_any_of(noop_res.first->entry_computation()->instructions(),
+                     HloPredicateIsOp<HloOpcode::kPad>));
+  EXPECT_TRUE(absl::c_any_of(
+      noop_res.first->entry_computation()->instructions(),
+      [](const HloInstruction* inst) {
+        return inst->opcode() == HloOpcode::kBroadcast &&
+               inst->shape() == ShapeUtil::MakeShape(F32, {80, 81}) &&
+               inst->operand(0)->opcode() == HloOpcode::kSlice &&
+               inst->operand(0)->shape() == ShapeUtil::MakeShape(F32, {80});
+      }));
+
+  // 2D aligned [80,80] -> [81,81] trimmed to [81,80] uses a single slice.
+  absl::string_view trim_2d_hlo = R"hlo(
+HloModule module
+
+ENTRY entry {
+  %p = f32[82,82] parameter(0), sharding={devices=[8,8]<=[64]}
+  %s0 = f32[80,80] slice(%p), slice={[1:81], [1:81]},
+    sharding={devices=[8,8]<=[64]}
+  %wx = f32[82,80] custom-call(%s0),
+    custom_call_target="_SPMDInternalOp_Wrap",
+    backend_config="dimension=0,left_amount=1,right_amount=1",
+    sharding={devices=[8,8]<=[64]}
+  %sx1 = f32[80,80] slice(%wx), slice={[0:80], [0:80]},
+    sharding={devices=[8,8]<=[64]}
+  %sx2 = f32[80,80] slice(%wx), slice={[1:81], [0:80]},
+    sharding={devices=[8,8]<=[64]}
+  %ax = f32[80,80] add(%sx1, %sx2), sharding={devices=[8,8]<=[64]}
+  %wy = f32[80,82] custom-call(%ax),
+    custom_call_target="_SPMDInternalOp_Wrap",
+    backend_config="dimension=1,left_amount=1,right_amount=1",
+    sharding={devices=[8,8]<=[64]}
+  %sy1 = f32[80,80] slice(%wy), slice={[0:80], [0:80]},
+    sharding={devices=[8,8]<=[64]}
+  %sy2 = f32[80,80] slice(%wy), slice={[0:80], [1:81]},
+    sharding={devices=[8,8]<=[64]}
+  %ay = f32[80,80] add(%sy1, %sy2), sharding={devices=[8,8]<=[64]}
+  %wx2 = f32[82,80] custom-call(%ay),
+    custom_call_target="_SPMDInternalOp_Wrap",
+    backend_config="dimension=0,left_amount=1,right_amount=1",
+    sharding={devices=[8,8]<=[64]}
+  %wy2 = f32[80,82] custom-call(%ay),
+    custom_call_target="_SPMDInternalOp_Wrap",
+    backend_config="dimension=1,left_amount=1,right_amount=1",
+    sharding={devices=[8,8]<=[64]}
+  %b = f32[80,80] broadcast(%ay), dimensions={0,1},
+    sharding={devices=[8,1,8]<=[64] last_tile_dim_replicate}
+  ROOT %r = (f32[82,80], f32[80,82], f32[80,80]) tuple(%wx2, %wy2, %b),
+    sharding={{devices=[8,8]<=[64]}, {devices=[8,8]<=[64]},
+              {devices=[8,1,8]<=[64] last_tile_dim_replicate}}
+})hlo";
+  ASSERT_OK_AND_ASSIGN(auto trim_res, RunHaloShardAligner(trim_2d_hlo));
+  EXPECT_TRUE(trim_res.second);
+  EXPECT_FALSE(
+      absl::c_any_of(trim_res.first->entry_computation()->instructions(),
+                     HloPredicateIsOp<HloOpcode::kPad>));
+  EXPECT_TRUE(absl::c_any_of(
+      trim_res.first->entry_computation()->instructions(),
+      [](const HloInstruction* inst) {
+        return inst->opcode() == HloOpcode::kBroadcast &&
+               inst->shape() == ShapeUtil::MakeShape(F32, {81, 80}) &&
+               inst->operand(0)->opcode() == HloOpcode::kSlice &&
+               inst->operand(0)->shape() ==
+                   ShapeUtil::MakeShape(F32, {81, 80}) &&
+               inst->operand(0)->operand(0)->shape() ==
+                   ShapeUtil::MakeShape(F32, {81, 81});
+      }));
+}
+
+TEST(SpmdPartitionerTest, HaloShardAlignerOpsControlDepsAndThreads) {
+  absl::string_view ops_hlo = R"hlo(
+HloModule module
+
+ENTRY entry {
+  %p = f32[130] parameter(0), sharding={devices=[8]<=[8]}
+  %sl0 = f32[128] slice(%p), slice={[1:129]}, sharding={devices=[8]<=[8]}
+  %w0 = f32[130] custom-call(%sl0),
+    custom_call_target="_SPMDInternalOp_Wrap",
+    backend_config="dimension=0,left_amount=1,right_amount=1",
+    sharding={devices=[8]<=[8]}
+  %sl1 = f32[128] slice(%w0), slice={[0:128]}, sharding={devices=[8]<=[8]}
+  %sl2 = f32[128] slice(%w0), slice={[1:129]}, sharding={devices=[8]<=[8]}
+  %sl3 = f32[128] slice(%w0), slice={[2:130]}, sharding={devices=[8]<=[8]}
+  %a0 = f32[128] add(%sl1, %sl2), sharding={devices=[8]<=[8]}
+  %a1 = f32[128] add(%a0, %sl3), sharding={devices=[8]<=[8]}
+  %iota = f32[128] iota(), iota_dimension=0, sharding={devices=[8]<=[8]}
+  %splat = f32[128] constant({...}), sharding={devices=[8]<=[8]}
+  %mix = f32[128] add(%a1, %iota), sharding={devices=[8]<=[8]}
+  %mix2 = f32[128] add(%mix, %splat), sharding={devices=[8]<=[8]}
+  %bar = f32[128] opt-barrier(%mix2), sharding={devices=[8]<=[8]}
+  %w1 = f32[130] custom-call(%bar),
+    custom_call_target="_SPMDInternalOp_Wrap",
+    backend_config="dimension=0,left_amount=1,right_amount=1",
+    sharding={devices=[8]<=[8]}
+  %zero = f32[] constant(0.0), sharding={replicated}
+  %neg_pad = f32[124] pad(%bar, %zero), padding=-4_0,
+    sharding={devices=[8]<=[8]}
+  %int_pad = f32[255] pad(%bar, %zero), padding=0_0_1,
+    sharding={devices=[8]<=[8]}
+  %strided_in = f32[256] parameter(1), sharding={devices=[8]<=[8]}
+  %strided_out = f32[128] slice(%strided_in), slice={[0:256:2]},
+    sharding={devices=[8]<=[8]}
+  %strided_use = f32[64] slice(%bar), slice={[0:128:2]},
+    sharding={devices=[8]<=[8]}
+  %ctrl_add = f32[128] add(%bar, %bar), control-predecessors={%p},
+    sharding={devices=[8]<=[8]}
+  ROOT %r = (f32[130], f32[124], f32[255], f32[128], f32[64], f32[128])
+    tuple(%w1, %neg_pad, %int_pad, %strided_out, %strided_use, %ctrl_add),
+    sharding={{devices=[8]<=[8]}, {devices=[8]<=[8]}, {devices=[8]<=[8]},
+              {devices=[8]<=[8]}, {devices=[8]<=[8]}, {devices=[8]<=[8]}}
+})hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> module,
+                       ParseAndReturnUnverifiedModule(ops_hlo));
+  // Replace `{...}` constant with an explicit splat of 3.0.
+  HloInstruction* splat =
+      module->entry_computation()->GetInstructionWithName("splat");
+  ASSERT_NE(splat, nullptr);
+  HloInstruction* real_splat = module->entry_computation()->AddInstruction(
+      HloInstruction::CreateConstant(
+          LiteralUtil::CreateFullWithDescendingLayout<float>({128}, 3.0f)));
+  splat->SetupDerivedInstruction(real_splat);
+  ASSERT_THAT(splat->ReplaceAllUsesWith(real_splat), absl_testing::IsOk());
+
+  // Non-matching execution_threads leaves the module untouched.
+  EXPECT_THAT(HaloShardAligner().Run(module.get(), {"other_thread"}),
+              absl_testing::IsOkAndHolds(false));
+
+  ASSERT_THAT(HaloShardAligner().Run(module.get()),
+              absl_testing::IsOkAndHolds(true));
+  ASSERT_THAT(
+      HloVerifier(/*layout_sensitive=*/false, /*allow_mixed_precision=*/false)
+          .Run(module.get()),
+      absl_testing::IsOk());
+  const HloComputation* entry = module->entry_computation();
+  const HloInstruction* root = entry->root_instruction();
+  EXPECT_TRUE(
+      absl::c_any_of(entry->instructions(), [](const HloInstruction* i) {
+        return i->opcode() == HloOpcode::kIota &&
+               i->shape() == ShapeUtil::MakeShape(F32, {129});
+      }));
+  EXPECT_TRUE(
+      absl::c_any_of(entry->instructions(), [](const HloInstruction* i) {
+        return i->opcode() == HloOpcode::kBroadcast &&
+               i->shape() == ShapeUtil::MakeShape(F32, {129});
+      }));
+  EXPECT_TRUE(
+      absl::c_any_of(entry->instructions(), [](const HloInstruction* i) {
+        return i->opcode() == HloOpcode::kOptimizationBarrier &&
+               i->shape() == ShapeUtil::MakeShape(F32, {129});
+      }));
+  // Negative-low pad stays same-shape and trims the extra trailing element.
+  const HloInstruction* neg_pad = root->operand(1);
+  EXPECT_EQ(neg_pad->opcode(), HloOpcode::kPad);
+  EXPECT_EQ(neg_pad->operand(0)->shape(), ShapeUtil::MakeShape(F32, {129}));
+  EXPECT_EQ(neg_pad->padding_config().dimensions(0).edge_padding_low(), -4);
+  EXPECT_EQ(neg_pad->padding_config().dimensions(0).edge_padding_high(), -1);
+  // Interior-padded pad, strided slice, and control-dep add are not aligned.
+  const HloInstruction* int_pad = root->operand(2);
+  EXPECT_EQ(int_pad->operand(0)->shape(), ShapeUtil::MakeShape(F32, {128}));
+  EXPECT_EQ(root->operand(3)->opcode(), HloOpcode::kSlice);
+  EXPECT_EQ(root->operand(3)->shape(), ShapeUtil::MakeShape(F32, {128}));
+  EXPECT_EQ(root->operand(3)->operand(0)->opcode(), HloOpcode::kParameter);
+  EXPECT_EQ(root->operand(4)->opcode(), HloOpcode::kSlice);
+  EXPECT_EQ(root->operand(4)->shape(), ShapeUtil::MakeShape(F32, {64}));
+  const HloInstruction* ctrl_add = root->operand(5);
+  EXPECT_EQ(ctrl_add->opcode(), HloOpcode::kAdd);
+  EXPECT_EQ(ctrl_add->shape(), ShapeUtil::MakeShape(F32, {128}));
+  EXPECT_EQ(ctrl_add->operand(0)->shape(), ShapeUtil::MakeShape(F32, {128}));
 }
 
 TEST_P(SpmdPartitioningTest, CustomCallMultiSlice) {
