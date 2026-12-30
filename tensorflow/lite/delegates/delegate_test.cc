@@ -49,6 +49,7 @@ using test_utils::SimpleDelegate;
 using test_utils::TestDelegate;
 using test_utils::TestDelegateWithControlEdges;
 using test_utils::TestFP16Delegation;
+using test_utils::TestFP16SharedConstantDelegation;
 using test_utils::TestTwoDelegates;
 
 namespace {
@@ -1546,6 +1547,25 @@ TEST_P(TestFP16Delegation, DelegatePrepareFails) {
       kTfLiteDelegateError);
   // Delegation failed, but runtime should go back to correct previous state.
   ASSERT_EQ(interpreter_->execution_plan().size(), 8);
+  VerifyInvoke();
+}
+
+TEST_F(TestFP16SharedConstantDelegation, NonDelegatedInterpreterWorks) {
+  ASSERT_EQ(interpreter_->AllocateTensors(), kTfLiteOk);
+  VerifyInvoke();
+}
+
+TEST_F(TestFP16SharedConstantDelegation, DelegatePrepareFails) {
+  delegate_ = CreateFailingGatherDelegate();
+  ASSERT_EQ(interpreter_->ModifyGraphWithDelegate(&delegate_),
+            kTfLiteDelegateError);
+  // Delegation failed, but runtime should go back to correct previous state.
+  ASSERT_EQ(interpreter_->execution_plan().size(), 2);
+  // GATHER reads the fp16 constant itself, not the DEQUANTIZE output.
+  const TfLiteNode& gather = interpreter_->node_and_registration(1)->first;
+  ASSERT_EQ(gather.inputs->size, 2);
+  EXPECT_EQ(gather.inputs->data[0], 0);
+  EXPECT_EQ(gather.inputs->data[1], 1);
   VerifyInvoke();
 }
 
