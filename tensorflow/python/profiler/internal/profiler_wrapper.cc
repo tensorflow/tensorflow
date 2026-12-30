@@ -33,6 +33,42 @@ using ::tensorflow::profiler::pywrap::ProfilerSessionWrapper;
 using ToolOptions =
     absl::flat_hash_map<std::string, std::variant<bool, int, std::string>>;
 
+bool IsPythonFinalizing() {
+#if PY_VERSION_HEX >= 0x030D0000
+  return Py_IsFinalizing() != 0;
+#else
+  return _Py_IsFinalizing() != 0;
+#endif
+}
+
+// Wraps ProfilerSessionWrapper so Python teardown releases the GIL before
+// ~ProfilerSession() stops and joins background profiler threads.
+class PyProfilerSessionWrapper {
+ public:
+  PyProfilerSessionWrapper()
+      : impl_(std::make_unique<ProfilerSessionWrapper>()) {}
+
+  PyProfilerSessionWrapper(const PyProfilerSessionWrapper&) = delete;
+  PyProfilerSessionWrapper& operator=(const PyProfilerSessionWrapper&) = delete;
+
+  ~PyProfilerSessionWrapper() {
+    if (impl_ == nullptr) {
+      return;
+    }
+    if (Py_IsInitialized() && !IsPythonFinalizing() && PyGILState_Check()) {
+      py::gil_scoped_release release;
+      impl_.reset();
+    } else {
+      impl_.reset();
+    }
+  }
+
+  ProfilerSessionWrapper& impl() { return *impl_; }
+
+ private:
+  std::unique_ptr<ProfilerSessionWrapper> impl_;
+};
+
 // These must be called under GIL because it reads Python objects. Reading
 // Python objects require GIL because the objects can be mutated by other Python
 // threads. In addition, Python objects are reference counted; reading py::dict
@@ -72,39 +108,39 @@ ToolOptions ToolOptionsFromPythonDict(const py::dict& dictionary) {
 }  // namespace
 
 PYBIND11_MODULE(_pywrap_profiler, m, pybind11::mod_gil_not_used()) {
-  py::class_<ProfilerSessionWrapper> profiler_session_class(m,
-                                                            "ProfilerSession");
+  py::class_<PyProfilerSessionWrapper> profiler_session_class(
+      m, "ProfilerSession");
   profiler_session_class.def(py::init<>())
       .def("start",
-           [](ProfilerSessionWrapper& wrapper, const char* logdir,
+           [](PyProfilerSessionWrapper& wrapper, const char* logdir,
               const py::dict& options) {
              absl::Status status;
              ToolOptions tool_options = ToolOptionsFromPythonDict(options);
              {
                py::gil_scoped_release release;
-               status = wrapper.Start(logdir, tool_options);
+               status = wrapper.impl().Start(logdir, tool_options);
              }
              // Py_INCREF and Py_DECREF must be called holding the GIL.
              tensorflow::MaybeRaiseRegisteredFromStatus(status);
            })
       .def("stop",
-           [](ProfilerSessionWrapper& wrapper) {
+           [](PyProfilerSessionWrapper& wrapper) {
              std::string content;
              absl::Status status;
              {
                py::gil_scoped_release release;
-               status = wrapper.Stop(&content);
+               status = wrapper.impl().Stop(&content);
              }
              // Py_INCREF and Py_DECREF must be called holding the GIL.
              tensorflow::MaybeRaiseRegisteredFromStatus(status);
              // The content is not valid UTF-8. It must be converted to bytes.
              return py::bytes(content);
            })
-      .def("export_to_tb", [](ProfilerSessionWrapper& wrapper) {
+      .def("export_to_tb", [](PyProfilerSessionWrapper& wrapper) {
         absl::Status status;
         {
           py::gil_scoped_release release;
-          status = wrapper.ExportToTensorBoard();
+          status = wrapper.impl().ExportToTensorBoard();
         }
         // Py_INCREF and Py_DECREF must be called holding the GIL.
         tensorflow::MaybeRaiseRegisteredFromStatus(status);

@@ -93,6 +93,7 @@ cuda_py_strict_test(
         "//tensorflow/python/framework:errors",
         "//tensorflow/python/framework:test_lib",
         "//tensorflow/python/platform:gfile",
+        "//tensorflow/python/profiler/internal:_pywrap_profiler",
     ],
 )
 

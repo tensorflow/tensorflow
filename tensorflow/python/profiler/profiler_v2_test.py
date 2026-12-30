@@ -14,6 +14,7 @@
 # ==============================================================================
 """Tests for tf 2.x profiler."""
 
+import gc
 import os
 
 from tensorflow.python.eager import test
@@ -23,6 +24,7 @@ from tensorflow.python.framework import test_util
 from tensorflow.python.platform import gfile
 from tensorflow.python.profiler import profiler_v2 as profiler
 from tensorflow.python.profiler import trace
+from tensorflow.python.profiler.internal import _pywrap_profiler
 
 
 class ProfilerTest(test_util.TensorFlowTestCase):
@@ -105,6 +107,33 @@ class ProfilerTest(test_util.TensorFlowTestCase):
     self.assertTrue(trace.enabled())
     profiler.stop()
     self.assertFalse(trace.enabled())
+
+  def test_continuous_python_tracer_gc_without_stop_does_not_deadlock(self):
+    """Deleting an unstopped continuous session releases the GIL during stop."""
+    logdir = self.get_temp_dir()
+    options = {
+        'python_tracer_level': 1,
+        'host_tracer_level': 0,
+        'enable_continuous_profiling': True,
+    }
+
+    def _python_work(iterations: int) -> int:
+      total = 0
+      for i in range(iterations):
+        total += i
+      return total
+
+    for _ in range(15):
+      session = _pywrap_profiler.ProfilerSession()
+      session.start(logdir, options)
+      self.assertGreater(_python_work(5000), 0)
+      del session
+      gc.collect()
+
+    follow_up = _pywrap_profiler.ProfilerSession()
+    follow_up.start(logdir, options)
+    self.assertEqual(_python_work(10), 45)
+    follow_up.stop()
 
   def test_start_with_none_logdir(self):
     with self.assertRaises(errors.InvalidArgumentError):
