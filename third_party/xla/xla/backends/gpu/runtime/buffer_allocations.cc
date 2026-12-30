@@ -18,12 +18,12 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <optional>
-#include <set>
 #include <utility>
 #include <vector>
 
 #include "absl/algorithm/container.h"
 #include "absl/base/call_once.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
@@ -36,7 +36,7 @@ namespace xla {
 namespace gpu {
 
 absl::Status BufferAllocations::TearDown(
-    const std::set<se::DeviceAddressBase>& live_addresses,
+    const absl::flat_hash_set<se::DeviceAddressBase>& live_addresses,
     absl::Span<const BufferAllocation* const> allocations) {
   // Deallocate temporary buffers, taking care to try to deallocate all of them
   // even if one of the deallocations fails.

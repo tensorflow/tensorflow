@@ -20,12 +20,12 @@ limitations under the License.
 #include <cstdint>
 #include <memory>
 #include <optional>
-#include <set>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/functional/function_ref.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
@@ -455,7 +455,7 @@ GpuExecutableBufferAllocator::ExecutionScope::ExecuteWithBufferAllocations(
 }
 
 absl::Status GpuExecutableBufferAllocator::ExecutionScope::TearDown(
-    const std::set<se::DeviceAddressBase>& live_addresses,
+    const absl::flat_hash_set<se::DeviceAddressBase>& live_addresses,
     BufferAllocations& buffer_allocations) {
   return buffer_allocations.TearDown(live_addresses, owner_->allocations());
 }

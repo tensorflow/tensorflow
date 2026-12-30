@@ -18,11 +18,11 @@ limitations under the License.
 #include <cstdint>
 #include <memory>
 #include <optional>
-#include <set>
 #include <utility>
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/functional/function_ref.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
@@ -136,8 +136,9 @@ class GpuExecutableVaRemapAllocator::VaRemapExecutionScope
 
   // Releases the reservation-backed transient buffers itself, then the other
   // transient buffers through BufferAllocations::TearDown.
-  absl::Status TearDown(const std::set<se::DeviceAddressBase>& live_addresses,
-                        BufferAllocations& buffer_allocations) override;
+  absl::Status TearDown(
+      const absl::flat_hash_set<se::DeviceAddressBase>& live_addresses,
+      BufferAllocations& buffer_allocations) override;
 
  private:
   // One reservation-address alias installed for this execution that must be
@@ -232,7 +233,7 @@ GpuExecutableVaRemapAllocator::VaRemapExecutionScope::~VaRemapExecutionScope() {
 }
 
 absl::Status GpuExecutableVaRemapAllocator::VaRemapExecutionScope::TearDown(
-    const std::set<se::DeviceAddressBase>& live_addresses,
+    const absl::flat_hash_set<se::DeviceAddressBase>& live_addresses,
     BufferAllocations& buffer_allocations) {
   if (reservation_transient_buffers_.empty()) {
     return ExecutionScope::TearDown(live_addresses, buffer_allocations);

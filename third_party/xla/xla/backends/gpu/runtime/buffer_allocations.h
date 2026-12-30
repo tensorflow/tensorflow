@@ -19,12 +19,12 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <optional>
-#include <set>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "absl/base/call_once.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/status/status.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
@@ -84,8 +84,9 @@ class BufferAllocations {
 
   // Tears down all buffers allocated by this object that are not in
   // `live_addresses`.
-  absl::Status TearDown(const std::set<se::DeviceAddressBase>& live_addresses,
-                        absl::Span<const BufferAllocation* const> allocations);
+  absl::Status TearDown(
+      const absl::flat_hash_set<se::DeviceAddressBase>& live_addresses,
+      absl::Span<const BufferAllocation* const> allocations);
 
   std::string ToString() const {
     std::string out;

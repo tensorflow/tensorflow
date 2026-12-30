@@ -21,13 +21,13 @@ limitations under the License.
 #include <cstdint>
 #include <memory>
 #include <optional>
-#include <set>
 #include <string>
 #include <utility>
 #include <vector>
 
 #include "absl/container/btree_set.h"
 #include "absl/container/flat_hash_map.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/functional/function_ref.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -141,7 +141,7 @@ class GpuExecutableBufferAllocator {
     // are not in `live_addresses`. `buffer_allocations` must be the table
     // returned by this scope's GenerateBufferAllocations.
     virtual absl::Status TearDown(
-        const std::set<se::DeviceAddressBase>& live_addresses,
+        const absl::flat_hash_set<se::DeviceAddressBase>& live_addresses,
         BufferAllocations& buffer_allocations);
 
    protected:
