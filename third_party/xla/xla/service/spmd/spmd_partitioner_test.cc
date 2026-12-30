@@ -28190,6 +28190,49 @@ $0
        R"hlo(  %left = f32[4,3,1] slice(%nested), slice={[0:4], [0:3], [127:128]}
   %right = f32[4,3,1] slice(%nested), slice={[0:4], [0:3], [0:1]}
   %wrap = f32[4,3,130] concatenate(%left, %nested, %right), dimensions={2})hlo"},
+      // A row of a source whose dimensions are in another order than the
+      // target's, replicated along y before a reshape moves its size-1
+      // dimension. It is read on the y shard that it is written on.
+      {"row_of_transposed_source", 8, 0, R"hlo(
+HloModule module
+
+ENTRY entry {
+  %dst = f32[32,4,64] parameter(0), sharding={devices=[2,1,4]<=[4,2]T(1,0)}
+  %src = f32[5,40,64] parameter(1), sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+  %sq = f32[5,40,64] multiply(%src, %src), sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+  %sl = f32[4,1,64] slice(%sq), slice={[0:4], [35:36], [0:64]}, sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+  %cp = f32[4,1,64] copy(%sl), sharding={devices=[1,1,4,2]<=[8] last_tile_dim_replicate}
+  %row = f32[1,4,64] reshape(%cp), sharding={devices=[1,1,4,2]<=[8] last_tile_dim_replicate}
+  %c0 = s32[] constant(0)
+  %c31 = s32[] constant(31)
+  ROOT %dus = f32[32,4,64] dynamic-update-slice(%dst, %row, %c31, %c0, %c0), sharding={devices=[2,1,4]<=[4,2]T(1,0)}
+})hlo"},
+      // A row of such a source that comes from its other y shard.
+      {"row_of_transposed_source_of_another_shard", 8, 1, R"hlo(
+HloModule module
+
+ENTRY entry {
+  %dst = f32[32,4,64] parameter(0), sharding={devices=[2,1,4]<=[4,2]T(1,0)}
+  %src = f32[5,40,64] parameter(1), sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+  %sl = f32[4,1,64] slice(%src), slice={[0:4], [3:4], [0:64]}, sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+  %row = f32[1,4,64] reshape(%sl), sharding={devices=[2,1,4]<=[4,2]T(1,0)}
+  %c0 = s32[] constant(0)
+  %c31 = s32[] constant(31)
+  ROOT %dus = f32[32,4,64] dynamic-update-slice(%dst, %row, %c31, %c0, %c0), sharding={devices=[2,1,4]<=[4,2]T(1,0)}
+})hlo"},
+      // A row of such a source that drops the x halo of the source.
+      {"row_of_transposed_source_with_halo", 8, 2, R"hlo(
+HloModule module
+
+ENTRY entry {
+  %dst = f32[32,4,64] parameter(0), sharding={devices=[2,1,4]<=[4,2]T(1,0)}
+  %src = f32[5,40,72] parameter(1), sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+  %sl = f32[4,1,64] slice(%src), slice={[0:4], [35:36], [4:68]}, sharding={devices=[1,2,4]<=[4,2]T(1,0)}
+  %row = f32[1,4,64] transpose(%sl), dimensions={1,0,2}, sharding={devices=[2,1,4]<=[4,2]T(1,0)}
+  %c0 = s32[] constant(0)
+  %c31 = s32[] constant(31)
+  ROOT %dus = f32[32,4,64] dynamic-update-slice(%dst, %row, %c31, %c0, %c0), sharding={devices=[2,1,4]<=[4,2]T(1,0)}
+})hlo"},
   };
   for (const Case& c : kCases) {
     SCOPED_TRACE(c.name);

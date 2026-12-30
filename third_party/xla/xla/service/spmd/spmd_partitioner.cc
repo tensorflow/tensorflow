@@ -6802,25 +6802,32 @@ class NarrowBoundaryLocalizer {
     return view;
   }
 
-  // Returns the local shard of `view` of `source`, which has to be partitioned
-  // like the target, or nullptr if it cannot be built. Along a dimension that
-  // the local shard holds unpartitioned, the range has to lie within one shard
-  // of `source`. Along a partitioned one, each shard of the view is cut out of
-  // the shard of `source` at the same tile index along the dimension that the
-  // view runs along, or at the reversed index if the view is reversed, and the
-  // range is then taken with a halo exchange. One collective-permute brings
-  // every cut to the device of its local shard. Where the view reaches beyond
-  // `source` along a partitioned dimension, it holds zeros.
+  // Returns the local shard of `view` of `source`, or nullptr if it cannot be
+  // built. `source`, or its transpose by `view.dims`, has to be partitioned
+  // like the target. Along a dimension that the local shard holds
+  // unpartitioned, the range has to lie within one shard of `source`. Along a
+  // partitioned one, each shard of the view is cut out of the shard of `source`
+  // at the same tile index along the dimension that the view runs along, or at
+  // the reversed index if the view is reversed, and the range is then taken
+  // with a halo exchange. One collective-permute brings every cut to the
+  // device of its local shard. Where the view reaches beyond `source` along a
+  // partitioned dimension, it holds zeros.
   //
-  // A transposed view may run along a mesh axis of `source` with another shard
-  // count than the axis its local shards lie along. Along one dimension a
-  // local shard may then be a whole number of shards of `source`, concatenated,
-  // or one of a whole number of equal parts of a shard, each of which takes a
-  // collective-permute.
+  // When `source` itself is partitioned like the target, a transposed view may
+  // run along a mesh axis of `source` with another shard count than the axis
+  // its local shards lie along. Along one dimension a local shard may then be a
+  // whole number of shards of `source`, concatenated, or one of a whole number
+  // of equal parts of a shard, each of which takes a collective-permute.
   absl::StatusOr<HloInstruction*> ExtractSourceView(
       const HloInstruction* source, View view) {
-    if (source->shape().is_dynamic() || !source->has_sharding() ||
-        source->sharding() != target_sharding_) {
+    if (source->shape().is_dynamic() || !source->has_sharding()) {
+      return nullptr;
+    }
+    const HloSharding& source_sharding = source->sharding();
+    if (source_sharding != target_sharding_ &&
+        (!source_sharding.IsTiled() ||
+         hlo_sharding_util::TransposeSharding(source_sharding, view.dims) !=
+             target_sharding_)) {
       return nullptr;
     }
     const int64_t rank = view.dims.size();
@@ -6842,7 +6849,7 @@ class NarrowBoundaryLocalizer {
       reaches_beyond_source |= before > 0 || after > 0;
     }
     const Shape shard_shape =
-        MakePartitionedShape(source->shape(), target_sharding_);
+        MakePartitionedShape(source->shape(), source_sharding);
     std::vector<int64_t> shard_starts(rank, 0);
     std::vector<int64_t> shard_limits(shard_shape.dimensions().begin(),
                                       shard_shape.dimensions().end());
@@ -6867,7 +6874,7 @@ class NarrowBoundaryLocalizer {
       CHECK_GT(size, 0);
       CHECK_LE(view.limits[d], source->shape().dimensions(source_dim));
       window_shape.set_dimensions(d, size);
-      const int64_t num_shards = ShardCountAtDim(target_sharding_, source_dim);
+      const int64_t num_shards = ShardCountAtDim(source_sharding, source_dim);
       const int64_t shard_size = shard_shape.dimensions(source_dim);
       if (IsPartitioned(d)) {
         const int64_t num_local_shards = ShardCountAtDim(target_sharding_, d);
@@ -6932,6 +6939,10 @@ class NarrowBoundaryLocalizer {
         target_sharding_.UseNamedShardingLeaf()
             ? HloSharding::V3ToV2Sharding(target_sharding_.named_sharding())
             : target_sharding_;
+    const HloSharding source_v2 =
+        source_sharding.UseNamedShardingLeaf()
+            ? HloSharding::V3ToV2Sharding(source_sharding.named_sharding())
+            : source_sharding;
     const int64_t num_pieces = shards_per_local * locals_per_shard;
     std::vector<std::vector<std::pair<int64_t, int64_t>>> piece_pairs(
         num_pieces);
@@ -6959,20 +6970,20 @@ class NarrowBoundaryLocalizer {
       }
       if (regrouped_dim < 0) {
         const int64_t source_device =
-            sharding.tile_assignment()(source_indices);
+            source_v2.tile_assignment()(source_indices);
         piece_moves[0] |= source_device != device;
         piece_pairs[0].emplace_back(source_device, device);
         return;
       }
       const int64_t regrouped_source_dim = view.dims[regrouped_dim];
       const int64_t regrouped_source_shards =
-          ShardCountAtDim(sharding, regrouped_source_dim);
+          ShardCountAtDim(source_v2, regrouped_source_dim);
       auto record_piece = [&](int64_t piece, int64_t index) {
         source_indices[regrouped_source_dim] =
             view.reversed[regrouped_dim] ? regrouped_source_shards - 1 - index
                                          : index;
         const int64_t source_device =
-            sharding.tile_assignment()(source_indices);
+            source_v2.tile_assignment()(source_indices);
         piece_moves[piece] |= source_device != device;
         piece_pairs[piece].emplace_back(source_device, device);
       };
