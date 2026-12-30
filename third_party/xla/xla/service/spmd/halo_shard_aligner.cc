@@ -33,6 +33,7 @@ limitations under the License.
 #include "absl/container/flat_hash_set.h"
 #include "absl/container/inlined_vector.h"
 #include "absl/hash/hash.h"
+#include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
@@ -192,9 +193,90 @@ bool HasMatchingStaticInput(const HloInstruction* hlo) {
          HasMatchingShardedStaticArray(hlo->operand(0), hlo);
 }
 
+bool HasScalarStartIndices(const HloInstruction* dus, int64_t rank) {
+  return dus->operand_count() == 2 + rank &&
+         (rank == 0 || ShapeUtil::IsScalar(dus->operand(2)->shape()));
+}
+
+// Returns the constant scalar start index if it fits in `int64_t` and lies in
+// `[0, max_start]`.
+std::optional<int64_t> TryGetInBoundsStartIndex(const HloInstruction* hlo,
+                                                int64_t max_start) {
+  if (!hlo->IsConstant() || !ShapeUtil::IsScalar(hlo->shape()) ||
+      hlo->shape().element_type() == U64) {
+    return std::nullopt;
+  }
+  const std::optional<int64_t> value = hlo->literal().GetIntegralAsS64({});
+  if (!value || *value < 0 || *value > max_start) {
+    return std::nullopt;
+  }
+  return value;
+}
+
+// Returns whether `dus` matches the communication-free
+// `dus(p, slice(q, starts), starts)` form handled locally by
+// `SpmdPartitioningVisitor::ProcessUpdatePieceExtractOperand`.
+bool IsLocallyAlignedSliceUpdate(const HloInstruction* dus,
+                                 const HloInstruction* slice) {
+  if (dus->opcode() != HloOpcode::kDynamicUpdateSlice ||
+      dus->operand_count() < 2 || dus->operand(1) != slice ||
+      slice->opcode() != HloOpcode::kSlice || !dus->has_sharding() ||
+      !slice->has_sharding() || slice->sharding() != dus->sharding() ||
+      !IsSupportedTiledSharding(dus->sharding())) {
+    return false;
+  }
+  const HloInstruction* base = dus->operand(0);
+  const HloInstruction* source = slice->operand(0);
+  const int64_t rank = dus->shape().dimensions().size();
+  if (!HasScalarStartIndices(dus, rank) ||
+      !HasMatchingShardedStaticArray(base, dus) ||
+      !HasMatchingShardedStaticArray(source, dus)) {
+    return false;
+  }
+  for (int64_t d = 0; d < rank; ++d) {
+    if (slice->slice_strides(d) != 1 || !dus->operand(2 + d)->IsConstant()) {
+      return false;
+    }
+    if (ShardCountAtDim(dus->sharding(), d) <= 1) {
+      continue;
+    }
+    const int64_t orig_base = base->shape().dimensions(d);
+    if (source->shape().dimensions(d) != orig_base) {
+      return false;
+    }
+    const std::optional<int64_t> dus_start = TryGetInBoundsStartIndex(
+        dus->operand(2 + d), orig_base - slice->shape().dimensions(d));
+    if (!dus_start || slice->slice_starts(d) != *dus_start) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool AllUsersAreLocallyAlignedSliceUpdates(const HloInstruction* slice) {
+  return !slice->IsRoot() && !slice->users().empty() &&
+         absl::c_all_of(slice->users(), [&](const HloInstruction* user) {
+           return IsLocallyAlignedSliceUpdate(user, slice);
+         });
+}
+
 bool IsAlignableElementwise(const HloInstruction* hlo) {
   return HloInstruction::IsOpElementwise(hlo->opcode()) &&
          hlo->IsElementwise() && !hlo->HasSideEffect();
+}
+
+// Matches `target` on full-width `dynamic-update-slice` dimensions and keeps
+// `update_cur` on narrower dimensions.
+std::vector<int64_t> MakeAlignedUpdateShape(
+    absl::Span<const int64_t> orig_update, absl::Span<const int64_t> orig_base,
+    absl::Span<const int64_t> update_cur, absl::Span<const int64_t> target) {
+  std::vector<int64_t> update_target = SpanToVector(update_cur);
+  for (int64_t d = 0; d < static_cast<int64_t>(target.size()); ++d) {
+    if (orig_update[d] == orig_base[d]) {
+      update_target[d] = target[d];
+    }
+  }
+  return update_target;
 }
 
 // Replaces `base`'s dimensions with `dims`, preserving type and layout.
@@ -366,21 +448,44 @@ std::optional<ParsedHaloCall> ParseAlignableHaloCall(
   return *std::move(config);
 }
 
+// Builds a boolean mask along `dim` that is true for indices in `[low, high)`.
 HloInstruction* BuildValidMask(HloComputation* comp, const Shape& shape,
                                const HloInstruction* origin, int64_t dim,
-                               int64_t limit) {
+                               int64_t low, int64_t high) {
   const PrimitiveType index_type = GetOffsetType(shape);
   const Shape index_shape = ShapeUtil::ChangeElementType(shape, index_type);
+  const Shape predicate_shape = ShapeUtil::ChangeElementType(shape, PRED);
   HloInstruction* iota =
       AddDerived(comp, origin, HloInstruction::CreateIota(index_shape, dim));
-  HloInstruction* bound =
-      AddReplicatedScalar(comp, LiteralUtil::CreateR0(index_type, limit));
-  HloInstruction* broadcast = AddDerived(
-      comp, origin, HloInstruction::CreateBroadcast(index_shape, bound, {}));
+  auto compare_bound = [&](int64_t value, Comparison::Direction direction) {
+    HloInstruction* bound =
+        AddReplicatedScalar(comp, LiteralUtil::CreateR0(index_type, value));
+    HloInstruction* broadcast = AddDerived(
+        comp, origin, HloInstruction::CreateBroadcast(index_shape, bound, {}));
+    return AddDerived(comp, origin,
+                      HloInstruction::CreateCompare(predicate_shape, iota,
+                                                    broadcast, direction));
+  };
+  HloInstruction* high_ok = compare_bound(high, Comparison::Direction::kLt);
+  if (low <= 0) {
+    return high_ok;
+  }
+  HloInstruction* low_ok = compare_bound(low, Comparison::Direction::kGe);
   return AddDerived(comp, origin,
-                    HloInstruction::CreateCompare(
-                        ShapeUtil::ChangeElementType(shape, PRED), iota,
-                        broadcast, Comparison::Direction::kLt));
+                    HloInstruction::CreateBinary(
+                        predicate_shape, HloOpcode::kAnd, low_ok, high_ok));
+}
+
+HloInstruction* AndValidMask(HloComputation* comp, const Shape& shape,
+                             const HloInstruction* origin, HloInstruction* mask,
+                             int64_t dim, int64_t low, int64_t high) {
+  HloInstruction* dim_mask =
+      BuildValidMask(comp, shape, origin, dim, low, high);
+  return mask == nullptr ? dim_mask
+                         : AddDerived(comp, origin,
+                                      HloInstruction::CreateBinary(
+                                          dim_mask->shape(), HloOpcode::kAnd,
+                                          mask, dim_mask));
 }
 
 // Interns ordered device fibers along tiled dimensions into dense `AxisId`s
@@ -496,8 +601,10 @@ class AxisKeyCache {
 };
 
 // Eliminates near-boundary `S_lo` / `S_lo + 1` shard-size transitions across
-// `slice`, `pad`, `_SPMDInternalOp_Wrap`, `_SPMDInternalOp_MultiRotate`, and
-// `_SPMDInternalOp_MultiSlice` in four phases:
+// `slice`, `pad`, `dynamic-update-slice`, `_SPMDInternalOp_Wrap`,
+// `_SPMDInternalOp_MultiRotate`, and `_SPMDInternalOp_MultiSlice` (propagating
+// aligned widths through supported array, concatenation, and halo ops) in four
+// phases:
 //   1. Scan (`ScanEntry`): collect candidate `(axis, low_shard)` targets where
 //      halo ops cross `S_lo <-> S_lo + 1`, weighted by occurrence count.
 //   2. Speculative evaluation (`BuildPlan` per candidate): simulate alignment
@@ -764,18 +871,25 @@ class HaloShardAlignerImpl {
     return count;
   }
 
+  void RecordTransition(const HloSharding& sharding, int64_t dim,
+                        int64_t orig_in, int64_t orig_out, int64_t current_in,
+                        int64_t current_out, Plan& plan) {
+    const bool was =
+        CrossesTarget(sharding, dim, orig_in, orig_out, plan.targets);
+    const bool now =
+        CrossesTarget(sharding, dim, current_in, current_out, plan.targets);
+    plan.net_saved_weight +=
+        static_cast<int64_t>(was) - static_cast<int64_t>(now);
+  }
+
   void RecordDimTransitions(const HloSharding& sharding,
                             absl::Span<const int64_t> orig_in,
                             absl::Span<const int64_t> orig_out,
                             absl::Span<const int64_t> current_in,
                             absl::Span<const int64_t> current_out, Plan& plan) {
     for (int64_t d = 0; d < static_cast<int64_t>(orig_out.size()); ++d) {
-      const bool was =
-          CrossesTarget(sharding, d, orig_in[d], orig_out[d], plan.targets);
-      const bool now = CrossesTarget(sharding, d, current_in[d], current_out[d],
-                                     plan.targets);
-      plan.net_saved_weight +=
-          static_cast<int64_t>(was) - static_cast<int64_t>(now);
+      RecordTransition(sharding, d, orig_in[d], orig_out[d], current_in[d],
+                       current_out[d], plan);
     }
   }
 
@@ -856,6 +970,9 @@ class HaloShardAlignerImpl {
         continue;
       }
       if (hlo->opcode() == HloOpcode::kSlice && HasMatchingStaticInput(hlo)) {
+        if (AllUsersAreLocallyAlignedSliceUpdates(hlo)) {
+          continue;
+        }
         const Shape& in_shape = hlo->operand(0)->shape();
         for (int64_t d = 0; d < hlo->shape().dimensions().size(); ++d) {
           if (hlo->slice_strides(d) == 1) {
@@ -881,6 +998,31 @@ class HaloShardAlignerImpl {
             RecordCandidate(hlo->sharding(), d, in_shape.dimensions(d),
                             hlo->shape().dimensions(d), shift, candidates);
           }
+        }
+      } else if (hlo->opcode() == HloOpcode::kDynamicUpdateSlice &&
+                 HasMatchingStaticInput(hlo)) {
+        const HloInstruction* base = hlo->operand(0);
+        const int64_t rank = base->shape().dimensions().size();
+        if (!HasScalarStartIndices(hlo, rank)) {
+          continue;
+        }
+        const HloInstruction* update = hlo->operand(1);
+        if (!HasMatchingShardedStaticArray(update, hlo) ||
+            IsLocallyAlignedSliceUpdate(hlo, update)) {
+          continue;
+        }
+        for (int64_t d = 0; d < rank; ++d) {
+          const int64_t orig_base = base->shape().dimensions(d);
+          const int64_t orig_update = update->shape().dimensions(d);
+          const int64_t slack = orig_base - orig_update;
+          const std::optional<int64_t> start =
+              TryGetInBoundsStartIndex(hlo->operand(2 + d), slack);
+          if (!start) {
+            continue;
+          }
+          const int64_t shift = std::max(*start, slack - *start);
+          RecordCandidate(hlo->sharding(), d, orig_update, orig_base, shift,
+                          candidates);
         }
       } else if (hlo->opcode() == HloOpcode::kCustomCall) {
         std::optional<ParsedHaloCall> parsed = ParseAlignableHaloCall(hlo);
@@ -973,6 +1115,17 @@ class HaloShardAlignerImpl {
     return state.plan.Set(hlo, Entry::kArray, target);
   }
 
+  // Returns true when leaving `slice` unaligned keeps all of its DUS users on
+  // `SpmdPartitioner`'s communication-free local slice-update path.
+  bool PreservesLocalSliceUpdate(const HloInstruction* slice,
+                                 const ShardTargetSet& targets) {
+    return AllUsersAreLocallyAlignedSliceUpdates(slice) &&
+           absl::c_all_of(slice->users(), [&](const HloInstruction* user) {
+             return AlignedShape(user->shape(), user->sharding(), targets)
+                        .dimensions() == user->shape().dimensions();
+           });
+  }
+
   bool TryPlanSlice(const HloInstruction* hlo, const Shape& target,
                     bool wants_align, PlanState& state) {
     if (!HasMatchingStaticInput(hlo)) {
@@ -980,6 +1133,10 @@ class HaloShardAlignerImpl {
     }
     const HloInstruction* input = hlo->operand(0);
     const absl::Span<const int64_t> in_current = state.plan.CurrentDims(input);
+    if (in_current == input->shape().dimensions() &&
+        PreservesLocalSliceUpdate(hlo, state.plan.targets)) {
+      return false;
+    }
     bool needs_pad = false;
     bool all_unit_stride = true;
     for (int64_t d = 0; d < hlo->shape().dimensions().size(); ++d) {
@@ -1146,6 +1303,192 @@ class HaloShardAlignerImpl {
                           std::move(input_dims));
   }
 
+  // Propagates aligned widths across non-concat dimensions and, along
+  // `concat_dim`, carries trailing padding on the final operand when the
+  // concatenated shard width stays aligned (trimming any excess via prefix
+  // slice in `RewriteConcatenate`).
+  bool TryPlanConcatenate(const HloInstruction* hlo, const Shape& target,
+                          bool wants_align, PlanState& state) {
+    const int64_t concat_dim = hlo->concatenate_dimension();
+    const int64_t num_operands = hlo->operand_count();
+    DCHECK_GE(num_operands, 1);
+    const HloInstruction* last = hlo->operand(num_operands - 1);
+    for (int64_t i = 0; i < num_operands; ++i) {
+      const HloInstruction* operand = hlo->operand(i);
+      if (!HasMatchingShardedStaticArray(operand, hlo)) {
+        return false;
+      }
+      if (i + 1 < num_operands && state.plan.CurrentDims(operand)[concat_dim] !=
+                                      operand->shape().dimensions(concat_dim)) {
+        return false;
+      }
+    }
+    const int64_t last_orig_dim = last->shape().dimensions(concat_dim);
+    const int64_t last_cur_dim = state.plan.CurrentDims(last)[concat_dim];
+    const int64_t orig_out_dim = hlo->shape().dimensions(concat_dim);
+    const int64_t target_out_dim = target.dimensions(concat_dim);
+    const bool concat_dim_changed =
+        target_out_dim > orig_out_dim || last_cur_dim != last_orig_dim;
+    if (concat_dim_changed) {
+      const int64_t prefix_dim = orig_out_dim - last_orig_dim;
+      if (!IsSupportedLeafSharding(hlo->sharding()) ||
+          prefix_dim > std::numeric_limits<int64_t>::max() - last_cur_dim) {
+        return false;
+      }
+      const int64_t num_shards = ShardCountAtDim(hlo->sharding(), concat_dim);
+      if (num_shards <= 1) {
+        return false;
+      }
+      const int64_t total_dim = prefix_dim + last_cur_dim;
+      const int64_t target_shard = CeilOfRatio(target_out_dim, num_shards);
+      if (total_dim < target_out_dim ||
+          CeilOfRatio(total_dim, num_shards) != target_shard ||
+          CeilOfRatio(last_cur_dim, num_shards) != target_shard) {
+        return false;
+      }
+      if (total_dim > target_out_dim) {
+        std::vector<int64_t> concat_dims = SpanToVector(target.dimensions());
+        concat_dims[concat_dim] = total_dim;
+        if (!CanResizeTo(target, concat_dims)) {
+          return false;
+        }
+      }
+    }
+    for (int64_t i = 0; i < num_operands; ++i) {
+      const HloInstruction* operand = hlo->operand(i);
+      std::vector<int64_t> operand_target = SpanToVector(target.dimensions());
+      operand_target[concat_dim] =
+          i + 1 == num_operands ? last_cur_dim
+                                : operand->shape().dimensions(concat_dim);
+      if (!CanResizeTo(operand->shape(), operand_target)) {
+        return false;
+      }
+    }
+    for (int64_t i = 0; i < num_operands; ++i) {
+      const HloInstruction* operand = hlo->operand(i);
+      std::vector<int64_t> operand_target = SpanToVector(target.dimensions());
+      operand_target[concat_dim] =
+          i + 1 == num_operands ? last_cur_dim
+                                : operand->shape().dimensions(concat_dim);
+      RecordAlign(operand, operand_target, state);
+    }
+    if (concat_dim_changed) {
+      RecordTransition(hlo->sharding(), concat_dim, last_orig_dim, orig_out_dim,
+                       last_cur_dim, target_out_dim, state.plan);
+    }
+    return state.plan.Set(hlo, wants_align ? Entry::kArray : Entry::kSameShape,
+                          target);
+  }
+
+  // Plans `dynamic-update-slice` alignment. Full-width updates keep the DUS in
+  // place; updates aligned along narrower dimensions require in-bounds constant
+  // start indices so `RewriteDynamicUpdateSlice` can mask out trailing padding
+  // via a shifted `pad` + `select`.
+  bool TryPlanDynamicUpdateSlice(const HloInstruction* hlo, const Shape& target,
+                                 bool wants_align, PlanState& state) {
+    if (!HasMatchingStaticInput(hlo)) {
+      return false;
+    }
+    const HloInstruction* base = hlo->operand(0);
+    const int64_t rank = base->shape().dimensions().size();
+    if (!HasScalarStartIndices(hlo, rank)) {
+      return false;
+    }
+    const HloInstruction* update = hlo->operand(1);
+    if (!IsStaticArray(update->shape()) || !update->has_sharding()) {
+      return false;
+    }
+    const bool is_local_slice_update = IsLocallyAlignedSliceUpdate(hlo, update);
+    const absl::Span<const int64_t> base_cur = state.plan.CurrentDims(base);
+    const absl::Span<const int64_t> update_cur = state.plan.CurrentDims(update);
+    bool any_needs_mask = false;
+    for (int64_t d = 0; d < rank; ++d) {
+      const int64_t orig_base = base->shape().dimensions(d);
+      const int64_t orig_update = update->shape().dimensions(d);
+      const int64_t target_dim = target.dimensions(d);
+      if (base_cur[d] > target_dim ||
+          (orig_update == orig_base && update_cur[d] > target_dim)) {
+        return false;
+      }
+      const bool base_aligned = target_dim > orig_base;
+      const bool update_aligned = update_cur[d] > orig_update;
+      if (orig_update < orig_base && (update_aligned || base_aligned)) {
+        any_needs_mask |= update_aligned;
+        if (!TryGetInBoundsStartIndex(hlo->operand(2 + d),
+                                      orig_base - orig_update)) {
+          return false;
+        }
+      }
+    }
+    const bool same_sharding = update->sharding() == hlo->sharding();
+    if (!same_sharding) {
+      // Allow any supported leaf sharding when no masking is needed and every
+      // aligned dimension is replicated on `update` or matches the output
+      // device axis.
+      if (any_needs_mask || !wants_align ||
+          !IsSupportedLeafSharding(update->sharding())) {
+        return false;
+      }
+      for (int64_t d = 0; d < rank; ++d) {
+        if (target.dimensions(d) > base->shape().dimensions(d) &&
+            ShardCountAtDim(update->sharding(), d) != 1) {
+          const AxisId update_axis = axes_.GetAxis(update->sharding(), d);
+          const AxisId out_axis = axes_.GetAxis(hlo->sharding(), d);
+          if (update_axis == kInvalidAxisId || update_axis != out_axis) {
+            return false;
+          }
+        }
+      }
+    }
+    if (any_needs_mask) {
+      if (!CanBuildValidMask(target)) {
+        return false;
+      }
+      for (int64_t d = 0; d < rank; ++d) {
+        const int64_t orig_base = base->shape().dimensions(d);
+        const int64_t orig_update = update->shape().dimensions(d);
+        if (orig_update < orig_base && update_cur[d] <= orig_update &&
+            (ShardCountAtDim(hlo->sharding(), d) > 1 ||
+             !hlo->operand(2 + d)->has_sharding() ||
+             !TryGetInBoundsStartIndex(hlo->operand(2 + d),
+                                       orig_base - orig_update))) {
+          return false;
+        }
+      }
+    }
+    std::vector<int64_t> update_target;
+    if (wants_align) {
+      update_target = MakeAlignedUpdateShape(update->shape().dimensions(),
+                                             base->shape().dimensions(),
+                                             update_cur, target.dimensions());
+      if (absl::MakeConstSpan(update_target) != update_cur &&
+          !CanResizeTo(update->shape(), update_target)) {
+        return false;
+      }
+      RecordAlign(base, target.dimensions(), state);
+      RecordAlign(update, update_target, state);
+    } else {
+      RecordUnalign(base, state);
+    }
+    for (int64_t d = 0; d < rank; ++d) {
+      const int64_t orig_base = base->shape().dimensions(d);
+      const int64_t orig_update = update->shape().dimensions(d);
+      if (orig_update >= orig_base ||
+          (is_local_slice_update && target.dimensions(d) == orig_base)) {
+        continue;
+      }
+      if (same_sharding ||
+          (axes_.GetAxis(update->sharding(), d) != kInvalidAxisId &&
+           axes_.GetAxis(update->sharding(), d) ==
+               axes_.GetAxis(hlo->sharding(), d))) {
+        RecordTransition(hlo->sharding(), d, orig_update, orig_base,
+                         update_cur[d], target.dimensions(d), state.plan);
+      }
+    }
+    return state.plan.Set(hlo, wants_align ? Entry::kArray : Entry::kSameShape,
+                          target);
+  }
+
   bool TryPlanInstruction(const HloInstruction* hlo, const Shape& target,
                           bool is_static_array, bool wants_align,
                           bool any_operand_aligned, PlanState& state) {
@@ -1157,6 +1500,9 @@ class HaloShardAlignerImpl {
                state.plan.Set(hlo, Entry::kArray, target);
       case HloOpcode::kBroadcast:
         return wants_align && TryPlanBroadcast(hlo, target, state);
+      case HloOpcode::kConcatenate:
+        return is_static_array && (wants_align || any_operand_aligned) &&
+               TryPlanConcatenate(hlo, target, wants_align, state);
       case HloOpcode::kSlice:
         return is_static_array && (wants_align || any_operand_aligned) &&
                TryPlanSlice(hlo, target, wants_align, state);
@@ -1165,6 +1511,12 @@ class HaloShardAlignerImpl {
                (wants_align ||
                 state.plan.FindArray(hlo->operand(0)) != nullptr) &&
                TryPlanPad(hlo, target, wants_align, state);
+      case HloOpcode::kDynamicUpdateSlice:
+        return is_static_array &&
+               (wants_align ||
+                state.plan.FindArray(hlo->operand(0)) != nullptr ||
+                state.plan.FindArray(hlo->operand(1)) != nullptr) &&
+               TryPlanDynamicUpdateSlice(hlo, target, wants_align, state);
       case HloOpcode::kCustomCall: {
         auto it = parsed_calls_.find(hlo);
         if (it == parsed_calls_.end()) {
@@ -1276,15 +1628,9 @@ class HaloShardAlignerImpl {
     for (int64_t d = 0; d < rank; ++d) {
       if (input_value->shape().dimensions(d) > input->shape().dimensions(d) &&
           hlo->padding_config().dimensions(d).edge_padding_high() > 0) {
-        HloInstruction* dim_mask =
-            BuildValidMask(state.comp, input_value->shape(), hlo, d,
-                           input->shape().dimensions(d));
-        valid_mask = valid_mask == nullptr
-                         ? dim_mask
-                         : AddDerived(state.comp, hlo,
-                                      HloInstruction::CreateBinary(
-                                          dim_mask->shape(), HloOpcode::kAnd,
-                                          valid_mask, dim_mask));
+        valid_mask =
+            AndValidMask(state.comp, input_value->shape(), hlo, valid_mask, d,
+                         /*low=*/0, input->shape().dimensions(d));
       }
     }
     if (valid_mask != nullptr) {
@@ -1357,6 +1703,133 @@ class HaloShardAlignerImpl {
     return replacement;
   }
 
+  HloInstruction* RewriteConcatenate(HloInstruction* hlo, const Entry& entry,
+                                     RewriteState& state) {
+    const Shape& target = entry.shape;
+    const int64_t concat_dim = hlo->concatenate_dimension();
+    const int64_t num_operands = hlo->operand_count();
+    std::vector<HloInstruction*> operands;
+    operands.reserve(num_operands);
+    int64_t total_dim = 0;
+    for (int64_t i = 0; i < num_operands; ++i) {
+      HloInstruction* operand = hlo->mutable_operand(i);
+      std::vector<int64_t> operand_target = SpanToVector(target.dimensions());
+      const int64_t operand_dim =
+          i + 1 == num_operands
+              ? state.CurrentValue(operand)->shape().dimensions(concat_dim)
+              : operand->shape().dimensions(concat_dim);
+      operand_target[concat_dim] = operand_dim;
+      total_dim += operand_dim;
+      operands.push_back(state.GetWithShape(operand, operand_target));
+    }
+    Shape concat_shape = target;
+    concat_shape.set_dimensions(concat_dim, total_dim);
+    std::unique_ptr<HloInstruction> concat_unique =
+        HloInstruction::CreateConcatenate(concat_shape, operands, concat_dim);
+    if (total_dim > target.dimensions(concat_dim)) {
+      HloInstruction* concat =
+          AddDerived(state.comp, hlo, std::move(concat_unique));
+      return CreatePrefixSlice(state.comp, concat, target);
+    }
+    return state.comp->AddInstruction(std::move(concat_unique));
+  }
+
+  HloInstruction* RewriteDynamicUpdateSlice(HloInstruction* hlo,
+                                            const Entry& entry,
+                                            RewriteState& state) {
+    const Shape& target = entry.shape;
+    HloInstruction* base = hlo->mutable_operand(0);
+    HloInstruction* update = hlo->mutable_operand(1);
+    HloInstruction* base_value = state.GetWithShape(base, target.dimensions());
+    const Shape& orig_base = base->shape();
+    const Shape& orig_update = update->shape();
+    const int64_t rank = target.dimensions().size();
+    HloInstruction* update_value = state.CurrentValue(update);
+    update_value = state.GetWithShape(
+        update, MakeAlignedUpdateShape(
+                    orig_update.dimensions(), orig_base.dimensions(),
+                    update_value->shape().dimensions(), target.dimensions()));
+    auto needs_mask = [&](int64_t d) {
+      return orig_update.dimensions(d) < orig_base.dimensions(d) &&
+             update_value->shape().dimensions(d) > orig_update.dimensions(d);
+    };
+    bool any_needs_mask = false;
+    for (int64_t d = 0; d < rank; ++d) {
+      any_needs_mask |= needs_mask(d);
+    }
+    if (!any_needs_mask) {
+      HloInstruction::InstructionVector operands = hlo->mutable_operands();
+      return state.comp->AddInstruction(
+          HloInstruction::CreateDynamicUpdateSlice(
+              target, base_value, update_value,
+              absl::MakeConstSpan(operands).subspan(2)));
+    }
+    Shape shifted_shape = update_value->shape();
+    PaddingConfig padding_config = MakeNoPaddingConfig(rank);
+    bool pad_identity = true;
+    std::vector<int64_t> starts(rank, 0);
+    for (int64_t d = 0; d < rank; ++d) {
+      if (!needs_mask(d)) {
+        continue;
+      }
+      const std::optional<int64_t> start = TryGetInBoundsStartIndex(
+          hlo->operand(2 + d),
+          orig_base.dimensions(d) - orig_update.dimensions(d));
+      DCHECK(start.has_value());
+      starts[d] = *start;
+      const int64_t high =
+          target.dimensions(d) - update_value->shape().dimensions(d) - *start;
+      padding_config.mutable_dimensions(d)->set_edge_padding_low(*start);
+      padding_config.mutable_dimensions(d)->set_edge_padding_high(high);
+      shifted_shape.set_dimensions(d, target.dimensions(d));
+      pad_identity &= (*start == 0 && high == 0);
+    }
+    HloInstruction* shifted = update_value;
+    if (!pad_identity) {
+      HloInstruction* zero = AddReplicatedScalar(
+          state.comp, LiteralUtil::Zero(target.element_type()));
+      shifted =
+          AddDerived(state.comp, hlo,
+                     HloInstruction::CreatePad(shifted_shape, update_value,
+                                               zero, padding_config));
+    }
+    const bool full_region = shifted_shape.dimensions() == target.dimensions();
+    HloInstruction* base_region = base_value;
+    std::vector<HloInstruction*> ds_starts;
+    if (!full_region) {
+      const PrimitiveType start_type = hlo->operand(2)->shape().element_type();
+      HloInstruction* zero_index =
+          AddReplicatedScalar(state.comp, LiteralUtil::Zero(start_type));
+      ds_starts.reserve(rank);
+      for (int64_t d = 0; d < rank; ++d) {
+        ds_starts.push_back(shifted_shape.dimensions(d) == target.dimensions(d)
+                                ? zero_index
+                                : hlo->mutable_operand(2 + d));
+      }
+      base_region = AddDerived(state.comp, hlo,
+                               HloInstruction::CreateDynamicSlice(
+                                   shifted_shape, base_value, ds_starts,
+                                   shifted_shape.dimensions()));
+    }
+    HloInstruction* mask = nullptr;
+    for (int64_t d = 0; d < rank; ++d) {
+      if (needs_mask(d)) {
+        mask = AndValidMask(state.comp, shifted_shape, hlo, mask, d, starts[d],
+                            starts[d] + orig_update.dimensions(d));
+      }
+    }
+    HloInstruction* merged =
+        state.comp->AddInstruction(HloInstruction::CreateTernary(
+            full_region ? target : shifted_shape, HloOpcode::kSelect, mask,
+            shifted, base_region));
+    if (full_region) {
+      return merged;
+    }
+    hlo->SetupDerivedInstruction(merged);
+    return state.comp->AddInstruction(HloInstruction::CreateDynamicUpdateSlice(
+        target, base_value, merged, ds_starts));
+  }
+
   HloInstruction* RewriteInstruction(HloInstruction* hlo, const Entry& entry,
                                      RewriteState& state) {
     const Shape& target = entry.shape;
@@ -1380,10 +1853,14 @@ class HaloShardAlignerImpl {
             target,
             state.GetWithShape(hlo->mutable_operand(0), entry.input_dims),
             hlo->dimensions()));
+      case HloOpcode::kConcatenate:
+        return RewriteConcatenate(hlo, entry, state);
       case HloOpcode::kSlice:
         return RewriteSlice(hlo, entry, state);
       case HloOpcode::kPad:
         return RewritePad(hlo, entry, state);
+      case HloOpcode::kDynamicUpdateSlice:
+        return RewriteDynamicUpdateSlice(hlo, entry, state);
       case HloOpcode::kCustomCall:
         return RewriteCustomCall(hlo, entry, state);
       default: {
