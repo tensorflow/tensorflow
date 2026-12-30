@@ -13,10 +13,14 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 #include <cstdint>
+#include <cstring>
 #include <initializer_list>
 #include <vector>
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "tensorflow/lite/core/c/c_api_types.h"
+#include "tensorflow/lite/core/c/common.h"
 #include "tensorflow/lite/core/interpreter.h"
 #include "tensorflow/lite/core/kernels/register.h"
 #include "tensorflow/lite/core/model.h"
@@ -73,6 +77,31 @@ class BroadcastToOpModel : public SingleOpModel {
     return ExtractVector<InputType>(output_);
   }
   std::vector<int> GetOutputShape() { return GetTensorShape(output_); }
+
+  // Writes the bytes of the input as they are, for the types that pack several
+  // elements into a byte. Returns false if the input holds another number of
+  // bytes.
+  [[nodiscard]] bool SetInputBytes(const std::vector<uint8_t>& bytes) {
+    TfLiteTensor* tensor = interpreter_->tensor(input_);
+    if (tensor->bytes != bytes.size()) {
+      return false;
+    }
+    std::memcpy(tensor->data.raw, bytes.data(), bytes.size());
+    return true;
+  }
+
+  // Fills the output, so that a test does not depend on what the memory held
+  // before the kernel ran.
+  void FillOutputBytes(uint8_t value) {
+    TfLiteTensor* tensor = interpreter_->tensor(output_);
+    std::memset(tensor->data.raw, value, tensor->bytes);
+  }
+
+  std::vector<uint8_t> GetOutputBytes() {
+    const TfLiteTensor* tensor = interpreter_->tensor(output_);
+    return std::vector<uint8_t>(tensor->data.raw,
+                                tensor->data.raw + tensor->bytes);
+  }
 
  protected:
   int input_;
@@ -348,6 +377,53 @@ TEST(BroadcastToOpTest, Float8) {
   }
 }
 #endif
+
+// Tensors of int4 and uint4 keep two elements in a byte, the first of them in
+// the low bits.
+TEST(BroadcastToOpTest, BroadcastsFourBitElements) {
+  for (TensorType tensor_type : {TensorType_INT4, TensorType_UINT4}) {
+    SCOPED_TRACE(EnumNameTensorType(tensor_type));
+    BroadcastToOpModel<uint8_t> model({1, 3}, {2}, {2, 3}, tensor_type);
+    // The elements 0xF, 0x2 and 0x8.
+    ASSERT_TRUE(model.SetInputBytes({0x2F, 0x08}));
+    model.FillOutputBytes(0);
+    ASSERT_EQ(model.Invoke(), kTfLiteOk);
+    EXPECT_THAT(model.GetOutputShape(), ElementsAreArray({2, 3}));
+    // The elements 0xF, 0x2, 0x8, 0xF, 0x2 and 0x8.
+    EXPECT_THAT(model.GetOutputBytes(), ElementsAreArray({0x2F, 0xF8, 0x82}));
+  }
+}
+
+// Tensors of int2 keep four elements in a byte, the first of them in the low
+// bits.
+TEST(BroadcastToOpTest, BroadcastsTwoBitElements) {
+  BroadcastToOpModel<uint8_t> model({1, 3}, {2}, {2, 3}, TensorType_INT2);
+  // The elements 0b01, 0b10 and 0b11.
+  ASSERT_TRUE(model.SetInputBytes({0b00'11'10'01}));
+  model.FillOutputBytes(0);
+  ASSERT_EQ(model.Invoke(), kTfLiteOk);
+  EXPECT_THAT(model.GetOutputShape(), ElementsAreArray({2, 3}));
+  // The elements 0b01, 0b10, 0b11, 0b01, 0b10 and 0b11.
+  EXPECT_THAT(model.GetOutputBytes(),
+              ElementsAreArray({0b01'11'10'01, 0b00'00'11'10}));
+}
+
+TEST(BroadcastToOpTest, BroadcastsAFourBitScalar) {
+  BroadcastToOpModel<uint8_t> model({}, {1}, {3}, TensorType_INT4);
+  ASSERT_TRUE(model.SetInputBytes({0x05}));
+  model.FillOutputBytes(0);
+  ASSERT_EQ(model.Invoke(), kTfLiteOk);
+  EXPECT_THAT(model.GetOutputShape(), ElementsAreArray({3}));
+  // Three elements 0x5. The last byte holds one of them.
+  EXPECT_THAT(model.GetOutputBytes(), ElementsAreArray({0x55, 0x05}));
+}
+
+TEST(BroadcastToOpTest, BroadcastsFourBitElementsToAnEmptyShape) {
+  BroadcastToOpModel<uint8_t> model({3, 1, 2}, {3}, {3, 0, 2}, TensorType_INT4);
+  ASSERT_TRUE(model.SetInputBytes({0x21, 0x43, 0x65}));
+  ASSERT_EQ(model.Invoke(), kTfLiteOk);
+  EXPECT_THAT(model.GetOutputShape(), ElementsAreArray({3, 0, 2}));
+}
 
 }  // namespace
 }  // namespace tflite
