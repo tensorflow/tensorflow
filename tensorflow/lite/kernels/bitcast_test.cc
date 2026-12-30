@@ -20,6 +20,8 @@ limitations under the License.
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "tensorflow/lite/core/c/c_api_types.h"
+#include "tensorflow/lite/core/c/common.h"
 #include "tensorflow/lite/kernels/test_util.h"
 #include "tensorflow/lite/schema/schema_generated.h"
 
@@ -153,6 +155,57 @@ TEST(BitcastOpModel, BitcastInt16ToUint32WrongShape) {
                                 {TensorType_UINT32, {2, 7}}),
                "7 != 2");
 #endif
+}
+
+// A BITCAST built without allocating its tensors, so that a test can read what
+// Prepare returns.
+class UnpreparedBitcastOpModel : public SingleOpModel {
+ public:
+  UnpreparedBitcastOpModel(const TensorData& input, const TensorData& output) {
+    AddInput(input);
+    AddOutput(output);
+    SetBuiltinOp(BuiltinOperator_BITCAST, BuiltinOptions_BitcastOptions,
+                 CreateBitcastOptions(builder_).Union());
+    BuildInterpreter({input.shape}, /*num_threads=*/-1,
+                     /*allow_fp32_relax_to_fp16=*/false,
+                     /*apply_delegate=*/false,
+                     /*allocate_and_delegate=*/false);
+  }
+};
+
+// Tensors of int2, int4 and uint4 pack several elements into a byte. The
+// output of a bitcast between one of them and a type of whole bytes would not
+// hold as many bytes as the input.
+TEST(BitcastOpModel, RejectsAPackedTypeWithATypeOfWholeBytes) {
+  for (const TensorType packed :
+       {TensorType_INT2, TensorType_INT4, TensorType_UINT4}) {
+    SCOPED_TRACE(EnumNameTensorType(packed));
+    UnpreparedBitcastOpModel to_packed({TensorType_FLOAT64, {2, 2}},
+                                       {packed, {}});
+    EXPECT_EQ(to_packed.AllocateTensors(), kTfLiteError);
+    UnpreparedBitcastOpModel from_packed({packed, {2, 8}},
+                                         {TensorType_FLOAT64, {}});
+    EXPECT_EQ(from_packed.AllocateTensors(), kTfLiteError);
+  }
+}
+
+TEST(BitcastOpModel, RejectsTwoPackedTypesOfDifferentWidths) {
+  UnpreparedBitcastOpModel m({TensorType_INT2, {2, 4}}, {TensorType_INT4, {}});
+  EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+}
+
+// Two types that pack their elements the same way hold the same bytes.
+TEST(BitcastOpModel, BitcastInt4ToUint4) {
+  BitcastOpModel m({TensorType_INT4, {2, 2}}, {TensorType_UINT4, {2, 2}});
+  TfLiteTensor* input = m.GetInputTensor(0);
+  ASSERT_EQ(input->bytes, 2);
+  input->data.uint8[0] = 0x21;
+  input->data.uint8[1] = 0x43;
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  const TfLiteTensor* output = m.GetOutputTensor(0);
+  ASSERT_EQ(output->bytes, 2);
+  EXPECT_EQ(output->data.uint8[0], 0x21);
+  EXPECT_EQ(output->data.uint8[1], 0x43);
 }
 
 }  // namespace

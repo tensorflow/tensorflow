@@ -356,5 +356,39 @@ TYPED_TEST(DilateTest, RankSeven) {
   EXPECT_THAT(model.GetOutputData(), ElementsAreArray(expected));
 }
 
+// A DILATE of a 2x2 input, built without allocating its tensors, so that a
+// test can read what Prepare returns.
+class UnpreparedDilateOpModel : public SingleOpModel {
+ public:
+  explicit UnpreparedDilateOpModel(TensorType type) {
+    AddInput({type, {2, 2}});
+    AddInput({TensorType_INT32, {2}});
+    AddInput({type, {1}});
+    AddOutput(type);
+    SetBuiltinOp(BuiltinOperator_DILATE, BuiltinOptions2_DilateOptions,
+                 CreateDilateOptions(builder_).Union());
+    BuildInterpreter({{2, 2}, {2}, {1}}, /*num_threads=*/-1,
+                     /*allow_fp32_relax_to_fp16=*/false,
+                     /*apply_delegate=*/false,
+                     /*allocate_and_delegate=*/false);
+  }
+};
+
+// Tensors of int2, int4 and uint4 pack several elements into a byte, and the
+// kernel moves elements of whole bytes.
+TEST(DilatePackedTypesTest, RejectsPackedTypes) {
+  for (const TensorType packed :
+       {TensorType_INT2, TensorType_INT4, TensorType_UINT4}) {
+    SCOPED_TRACE(EnumNameTensorType(packed));
+    UnpreparedDilateOpModel m(packed);
+    EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+  }
+}
+
+TEST(DilatePackedTypesTest, AcceptsTheSameModelWithATypeOfWholeBytes) {
+  UnpreparedDilateOpModel m(TensorType_INT8);
+  EXPECT_EQ(m.AllocateTensors(), kTfLiteOk);
+}
+
 }  // namespace
 }  // namespace tflite
