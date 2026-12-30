@@ -15,6 +15,9 @@ limitations under the License.
 
 // See docs in ../ops/audio_ops.cc
 
+#include <algorithm>
+#include <cstdint>
+
 #include "tensorflow/core/framework/op_kernel.h"
 #include "tensorflow/core/framework/register_types.h"
 #include "tensorflow/core/framework/tensor.h"
@@ -92,23 +95,20 @@ class DecodeWavOp : public OpKernel {
             &output));
 
     auto output_matrix = output->matrix<float>();
-    for (int sample = 0; sample < output_sample_count; ++sample) {
-      for (int channel = 0; channel < output_channel_count; ++channel) {
-        float output_value;
-        if (sample >= decoded_sample_count) {
-          output_value = 0.0f;
-        } else {
-          int source_channel;
-          if (channel < decoded_channel_count) {
-            source_channel = channel;
-          } else {
-            source_channel = decoded_channel_count - 1;
-          }
-          const int decoded_index =
-              (sample * decoded_channel_count) + source_channel;
-          output_value = decoded_samples[decoded_index];
-        }
-        output_matrix(sample, channel) = output_value;
+    const int64_t copied_samples =
+        std::min<int64_t>(output_sample_count, decoded_sample_count);
+    const int64_t last_channel = decoded_channel_count - 1;
+    for (int64_t sample = 0; sample < copied_samples; ++sample) {
+      const int64_t frame_offset = sample * decoded_channel_count;
+      for (int64_t channel = 0; channel < output_channel_count; ++channel) {
+        output_matrix(sample, channel) =
+            decoded_samples[frame_offset + std::min(channel, last_channel)];
+      }
+    }
+    for (int64_t sample = copied_samples; sample < output_sample_count;
+         ++sample) {
+      for (int64_t channel = 0; channel < output_channel_count; ++channel) {
+        output_matrix(sample, channel) = 0.0f;
       }
     }
 

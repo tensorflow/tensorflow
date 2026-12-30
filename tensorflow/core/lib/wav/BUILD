@@ -48,5 +48,13 @@ cc_library(
         "//tensorflow/core/platform:macros",
         "//tensorflow/core/platform:types",
         "@com_google_absl//absl/base",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/strings:string_view",
     ],
+)
+
+# Run the existing low-level library test without compiling it twice.
+test_suite(
+    name = "wav_io_test",
+    tests = ["//tensorflow/core:__tensorflow_core_lib_wav_wav_io_test"],
 )

@@ -17,8 +17,10 @@ limitations under the License.
 
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <string>
+#include <vector>
 
 #include "tensorflow/core/lib/core/status_test_util.h"
 #include "tensorflow/core/lib/strings/str_util.h"
@@ -329,6 +331,103 @@ TEST(WavIO, ChunkSizeOverflow) {
   EXPECT_TRUE(absl::StrContains(decode_status.message(), "too large"))
       << decode_status.message();
 }
+
+namespace {
+
+class WavDecodeTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    const float audio[] = {-1.0f, 0.5f, 0.0f, -0.25f};
+    TF_ASSERT_OK(EncodeAudioAsS16LEWav(audio, 16000, 2, 2, &wav));
+  }
+
+  absl::Status Decode(const std::string& input) {
+    return DecodeLin16WaveAsFloatVector(input, &samples, &frames, &channels,
+                                        &rate);
+  }
+
+  std::string wav;
+  std::vector<float> samples;
+  uint32_t frames;
+  uint16_t channels;
+  uint32_t rate;
+};
+
+TEST_F(WavDecodeTest, TruncatedHeadersAndPayloads) {
+  for (size_t size = 0; size < wav.size(); ++size) {
+    EXPECT_EQ(error::INVALID_ARGUMENT, Decode(wav.substr(0, size)).code())
+        << "prefix length " << size;
+  }
+  // The optional fmt extension requires two more bytes.
+  core::EncodeFixed32(&wav[16], 18);
+  wav.insert(36, 2, '\0');
+  EXPECT_EQ(error::INVALID_ARGUMENT, Decode(wav.substr(0, 37)).code());
+  TF_EXPECT_OK(Decode(wav));
+}
+
+TEST_F(WavDecodeTest, LargeChunkSizes) {
+  constexpr uint32_t kMax = std::numeric_limits<uint32_t>::max();
+  for (uint32_t size : {kMax - 7, kMax}) {
+    // The RIFF size is advisory, even when adding eight would wrap.
+    core::EncodeFixed32(&wav[4], size);
+    TF_ASSERT_OK(Decode(wav));
+    EXPECT_EQ(2, frames);
+    for (size_t field : {16, 40}) {
+      std::string invalid = wav;
+      core::EncodeFixed32(&invalid[field], size);
+      EXPECT_EQ(error::INVALID_ARGUMENT, Decode(invalid).code());
+    }
+    std::string junk = wav;
+    junk.insert(12, "JUNKxxxx");
+    core::EncodeFixed32(&junk[16], size);
+    EXPECT_EQ(error::INVALID_ARGUMENT, Decode(junk).code());
+  }
+}
+
+TEST_F(WavDecodeTest, UnknownChunksAtBoundaries) {
+  wav.insert(36, "skip\0\0\0\0", 8);
+  wav.append("tail\2\0\0\0xy", 10);
+  TF_ASSERT_OK(Decode(wav));
+  EXPECT_EQ(2, frames);
+  wav.pop_back();
+  EXPECT_EQ(error::INVALID_ARGUMENT, Decode(wav).code());
+  core::EncodeFixed32(&wav[wav.size() - 5],
+                      std::numeric_limits<int32_t>::max());
+  EXPECT_EQ(error::INVALID_ARGUMENT, Decode(wav).code());
+}
+
+TEST_F(WavDecodeTest, IncompleteFrame) {
+  core::EncodeFixed32(&wav[40], 6);
+  wav.resize(50);
+  EXPECT_EQ(error::INVALID_ARGUMENT, Decode(wav).code());
+}
+
+TEST_F(WavDecodeTest, ExactInterleavedSamples) {
+  const float audio[] = {-1.0f,        0.0f,          32767.0f / 32768,
+                         1.0f / 32768, -1.0f / 32768, 0.5f};
+  TF_ASSERT_OK(EncodeAudioAsS16LEWav(audio, 48000, 3, 2, &wav));
+  TF_ASSERT_OK(Decode(wav));
+  EXPECT_EQ(2, frames);
+  EXPECT_EQ(3, channels);
+  EXPECT_EQ(48000, rate);
+  ASSERT_EQ(sizeof(audio), samples.size() * sizeof(float));
+  EXPECT_EQ(0, std::memcmp(audio, samples.data(), sizeof(audio)));
+}
+
+TEST(WavIO, OffsetMustFitInt) {
+  int offset = 1;
+  EXPECT_EQ(error::INVALID_ARGUMENT,
+            IncrementOffset(offset, std::numeric_limits<int64_t>::max(),
+                            std::numeric_limits<size_t>::max(), &offset)
+                .code());
+  EXPECT_EQ(error::INVALID_ARGUMENT,
+            IncrementOffset(offset, std::numeric_limits<int>::max(),
+                            std::numeric_limits<size_t>::max(), &offset)
+                .code());
+  EXPECT_EQ(1, offset);
+}
+
+}  // namespace
 
 TEST(WavIO, IncrementOffset) {
   int new_offset = -1;
