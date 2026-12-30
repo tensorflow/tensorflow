@@ -15,6 +15,7 @@ limitations under the License.
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <vector>
 
 #include "tensorflow/lite/array.h"
@@ -232,21 +233,57 @@ struct DilationContext {
   TfLiteTensor* output_tensor;
 };
 
-// Computes the new length of a dimension given its dilation factor.
-int DilateDim(int dim, int dilate_factor) {
-  return (dim - 1) * dilate_factor + 1;
+// Computes the new length of a dimension given its dilation factor. A
+// dimension without elements stays without elements.
+int64_t DilateDim(int64_t dim, int64_t dilate_factor) {
+  return dim == 0 ? 0 : (dim - 1) * dilate_factor + 1;
 }
 
 // Computes the output tensor shape and resizes it.
+//
+// The kernel computes the byte offsets into the output in 32 bits, so this
+// fails for an output whose offsets need more.
 TfLiteStatus SetupOutputTensor(const DilationContext& ctx) {
+  TfLiteContext* const context = ctx.context;
   const TfLiteIntArray& input_shape = *(ctx.input_tensor->dims);
   const int32_t* dilations = ctx.dilations_tensor->data.i32;
+  size_t element_size;
+  TF_LITE_ENSURE_OK(
+      context, GetSizeOfType(context, ctx.input_tensor->type, &element_size));
+  constexpr int64_t kMaxOffset = std::numeric_limits<int32_t>::max();
   IntArrayUniquePtr output_shape = BuildTfLiteArray(input_shape.size);
-  for (int i = 0; i < output_shape->size; ++i) {
-    output_shape->data[i] = DilateDim(input_shape.data[i], dilations[i]);
+  // The bytes that one index of the current dimension takes in the output.
+  int64_t block_size = element_size;
+  for (int i = output_shape->size - 1; i >= 0; --i) {
+    const int64_t dim = input_shape.data[i];
+    TF_LITE_ENSURE(context, dim >= 0);
+    const int64_t dilated_dim = DilateDim(dim, dilations[i]);
+    TF_LITE_ENSURE(context, dilated_dim <= kMaxOffset);
+    // The bytes from one index of the current dimension to the next.
+    const int64_t stride = dilations[i] * block_size;
+    TF_LITE_ENSURE(context, stride <= kMaxOffset);
+    block_size *= dilated_dim;
+    TF_LITE_ENSURE(context, block_size <= kMaxOffset);
+    output_shape->data[i] = static_cast<int>(dilated_dim);
   }
-  return ctx.context->ResizeTensor(ctx.context, ctx.output_tensor,
-                                   output_shape.release());
+  return context->ResizeTensor(context, ctx.output_tensor,
+                               output_shape.release());
+}
+
+// Checks that the dilations tensor holds a dilation factor of at least 1 for
+// each dimension of the input.
+TfLiteStatus CheckDilations(const DilationContext& ctx) {
+  TfLiteContext* const context = ctx.context;
+  const TfLiteTensor* const dilations = ctx.dilations_tensor;
+  TF_LITE_ENSURE_EQ(context, dilations->type, kTfLiteInt32);
+  TF_LITE_ENSURE(context, dilations->dims != nullptr);
+  TF_LITE_ENSURE_EQ(context, dilations->dims->size, 1);
+  const int num_dilations = dilations->dims->data[0];
+  TF_LITE_ENSURE_EQ(context, num_dilations, ctx.input_tensor->dims->size);
+  for (int i = 0; i < num_dilations; ++i) {
+    TF_LITE_ENSURE(context, dilations->data.i32[i] >= 1);
+  }
+  return kTfLiteOk;
 }
 
 // Prepares the dilate operation.
@@ -262,26 +299,35 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
   TF_LITE_ENSURE_EQ(context, ctx.input_tensor->type, ctx.output_tensor->type);
   TF_LITE_ENSURE_EQ(context, ctx.input_tensor->type,
                     ctx.padding_value_tensor->type);
+  // The kernel moves elements of whole bytes. Tensors of int2, int4 and uint4
+  // pack several elements into a byte.
+  const int element_bits = TfLiteTypeGetSizeBits(ctx.input_tensor->type);
+  if (element_bits > 0 && element_bits < 8) {
+    TF_LITE_KERNEL_LOG(context, "DILATE does not support %s.",
+                       TfLiteTypeGetName(ctx.input_tensor->type));
+    return kTfLiteError;
+  }
+  // The kernel copies one element of the padding value tensor.
+  TF_LITE_ENSURE(context, ctx.padding_value_tensor->dims != nullptr);
+  TF_LITE_ENSURE(context, NumElements(ctx.padding_value_tensor) >= 1);
   if (!IsConstantTensor(ctx.dilations_tensor)) {
     SetTensorToDynamic(ctx.output_tensor);
     return kTfLiteOk;
   }
+  TF_LITE_ENSURE_OK(context, CheckDilations(ctx));
   return SetupOutputTensor(ctx);
 }
 
 // Runs the dilate operation.
 TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
   const DilationContext ctx(context, node);
-  TF_LITE_ENSURE_EQ(context, ctx.dilations_tensor->type, kTfLiteInt32);
-  TF_LITE_ENSURE(context, ctx.dilations_tensor->dims != nullptr);
-  TF_LITE_ENSURE_EQ(context, ctx.dilations_tensor->dims->size, 1);
-  TF_LITE_ENSURE_EQ(context, ctx.dilations_tensor->dims->data[0],
-                    ctx.input_tensor->dims->size);
-  for (int i = 0; i < ctx.dilations_tensor->dims->size; ++i) {
-    TF_LITE_ENSURE(context, ctx.dilations_tensor->data.i32[i] >= 1);
-  }
+  TF_LITE_ENSURE_OK(context, CheckDilations(ctx));
   if (!IsConstantTensor(ctx.dilations_tensor)) {
     TF_LITE_ENSURE_OK(context, SetupOutputTensor(ctx));
+  }
+  if (NumElements(ctx.input_tensor) == 0) {
+    // The output has no elements either.
+    return kTfLiteOk;
   }
   size_t element_size;
   TF_LITE_ENSURE_OK(

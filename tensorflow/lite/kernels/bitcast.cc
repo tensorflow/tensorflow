@@ -75,10 +75,27 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
   TfLiteTensor* output;
   TF_LITE_ENSURE_OK(context,
                     GetOutputSafe(context, node, kOutputTensor, &output));
+  // A bitcast keeps the bytes of the input as they are. Tensors of int2, int4
+  // and uint4 pack several elements into a byte, so their bytes only pass as a
+  // type that packs its elements the same way.
+  const int input_bits = TfLiteTypeGetSizeBits(input->type);
+  const int output_bits = TfLiteTypeGetSizeBits(output->type);
+  const bool input_is_packed = input_bits > 0 && input_bits < 8;
+  const bool output_is_packed = output_bits > 0 && output_bits < 8;
+  if ((input_is_packed || output_is_packed) && input_bits != output_bits) {
+    TF_LITE_KERNEL_LOG(context, "BITCAST from %s to %s is not supported.",
+                       TfLiteTypeGetName(input->type),
+                       TfLiteTypeGetName(output->type));
+    return kTfLiteError;
+  }
   TfLiteIntArray* output_size = nullptr;
   TF_LITE_ENSURE_OK(context,
                     CalculateShape(context, input, output, &output_size));
-  return context->ResizeTensor(context, output, output_size);
+  TF_LITE_ENSURE_OK(context,
+                    context->ResizeTensor(context, output, output_size));
+  // Eval copies the bytes of the output from the input.
+  TF_LITE_ENSURE(context, input->bytes >= output->bytes);
+  return kTfLiteOk;
 }
 
 TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
@@ -88,9 +105,12 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
   TF_LITE_ENSURE_OK(context,
                     GetOutputSafe(context, node, kOutputTensor, &output));
 
+  // The output holds the bytes its shape needs. The input holds as many, or
+  // more when it is a constant with a larger buffer.
+  TF_LITE_ENSURE(context, input->bytes >= output->bytes);
   // Only copy data if input and output do not share a buffer.
   if (output->data.data != input->data.data) {
-    memcpy(output->data.data, input->data.data, input->bytes);
+    memcpy(output->data.data, input->data.data, output->bytes);
   }
   return kTfLiteOk;
 }

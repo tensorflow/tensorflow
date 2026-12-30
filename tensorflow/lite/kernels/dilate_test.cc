@@ -356,5 +356,135 @@ TYPED_TEST(DilateTest, RankSeven) {
   EXPECT_THAT(model.GetOutputData(), ElementsAreArray(expected));
 }
 
+// A DILATE of a 2x2 input, built without allocating its tensors, so that a
+// test can read what Prepare returns.
+class UnpreparedDilateOpModel : public SingleOpModel {
+ public:
+  explicit UnpreparedDilateOpModel(
+      TensorType type, const std::vector<int>& padding_value_shape = {1}) {
+    AddInput({type, {2, 2}});
+    AddInput({TensorType_INT32, {2}});
+    AddInput({type, padding_value_shape});
+    AddOutput(type);
+    SetBuiltinOp(BuiltinOperator_DILATE, BuiltinOptions2_DilateOptions,
+                 CreateDilateOptions(builder_).Union());
+    BuildInterpreter({{2, 2}, {2}, padding_value_shape}, /*num_threads=*/-1,
+                     /*allow_fp32_relax_to_fp16=*/false,
+                     /*apply_delegate=*/false,
+                     /*allocate_and_delegate=*/false);
+  }
+};
+
+// Tensors of int2, int4 and uint4 pack several elements into a byte, and the
+// kernel moves elements of whole bytes.
+TEST(DilatePackedTypesTest, RejectsPackedTypes) {
+  for (const TensorType packed :
+       {TensorType_INT2, TensorType_INT4, TensorType_UINT4}) {
+    SCOPED_TRACE(EnumNameTensorType(packed));
+    UnpreparedDilateOpModel m(packed);
+    EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+  }
+}
+
+TEST(DilatePackedTypesTest, AcceptsTheSameModelWithATypeOfWholeBytes) {
+  UnpreparedDilateOpModel m(TensorType_INT8);
+  EXPECT_EQ(m.AllocateTensors(), kTfLiteOk);
+}
+
+TEST(DilatePaddingValueTest, RejectsAPaddingValueWithoutElements) {
+  UnpreparedDilateOpModel m(TensorType_INT8, /*padding_value_shape=*/{0});
+  EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+}
+
+// A DILATE of an int8 input with constant dilations, built without allocating
+// its tensors, so that a test can read what Prepare returns.
+class UnpreparedConstantDilationsOpModel : public SingleOpModel {
+ public:
+  template <class T>
+  UnpreparedConstantDilationsOpModel(TensorType dilations_type,
+                                     const std::vector<T>& dilations,
+                                     const std::vector<int>& input_shape = {
+                                         2, 2}) {
+    const int num_dilations = static_cast<int>(dilations.size());
+    AddInput({TensorType_INT8, input_shape});
+    AddConstInput(dilations_type, dilations, {num_dilations});
+    AddInput({TensorType_INT8, {1}});
+    output_ = AddOutput(TensorType_INT8);
+    SetBuiltinOp(BuiltinOperator_DILATE, BuiltinOptions2_DilateOptions,
+                 CreateDilateOptions(builder_).Union());
+    BuildInterpreter({input_shape, {num_dilations}, {1}}, /*num_threads=*/-1,
+                     /*allow_fp32_relax_to_fp16=*/false,
+                     /*apply_delegate=*/false,
+                     /*allocate_and_delegate=*/false);
+  }
+
+  std::vector<int> GetOutputShape() { return GetTensorShape(output_); }
+
+ private:
+  int output_ = -1;
+};
+
+TEST(DilateConstantDilationsTest, AcceptsOneDilationForEachInputDimension) {
+  UnpreparedConstantDilationsOpModel m(TensorType_INT32,
+                                       std::vector<int32_t>{1, 2});
+  EXPECT_EQ(m.AllocateTensors(), kTfLiteOk);
+}
+
+TEST(DilateConstantDilationsTest, RejectsDilationsOfAnotherType) {
+  UnpreparedConstantDilationsOpModel m(TensorType_INT64,
+                                       std::vector<int64_t>{1, 1});
+  EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+}
+
+TEST(DilateConstantDilationsTest, RejectsMoreDilationsThanInputDimensions) {
+  UnpreparedConstantDilationsOpModel m(TensorType_INT32,
+                                       std::vector<int32_t>{1, 1, 1});
+  EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+}
+
+TEST(DilateConstantDilationsTest, RejectsFewerDilationsThanInputDimensions) {
+  UnpreparedConstantDilationsOpModel m(TensorType_INT32,
+                                       std::vector<int32_t>{1});
+  EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+}
+
+TEST(DilateConstantDilationsTest, RejectsADilationBelowOne) {
+  UnpreparedConstantDilationsOpModel m(TensorType_INT32,
+                                       std::vector<int32_t>{1, 0});
+  EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+}
+
+TEST(DilateConstantDilationsTest, DilatesAnInputWithoutElements) {
+  UnpreparedConstantDilationsOpModel m(TensorType_INT32,
+                                       std::vector<int32_t>{3, 2},
+                                       /*input_shape=*/{0, 3});
+  ASSERT_EQ(m.AllocateTensors(), kTfLiteOk);
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutputShape(), ElementsAre(0, 5));
+}
+
+// The kernel computes the byte offsets into the output in 32 bits.
+TEST(DilateConstantDilationsTest, RejectsADilatedDimensionAbove32Bits) {
+  UnpreparedConstantDilationsOpModel m(TensorType_INT32,
+                                       std::vector<int32_t>{1 << 30},
+                                       /*input_shape=*/{5});
+  EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+}
+
+TEST(DilateConstantDilationsTest, RejectsAStrideAbove32Bits) {
+  UnpreparedConstantDilationsOpModel m(TensorType_INT32,
+                                       std::vector<int32_t>{1 << 30, 1},
+                                       /*input_shape=*/{1, 4});
+  EXPECT_EQ(m.AllocateTensors(), kTfLiteError);
+}
+
+TEST(DilateDynamicDilationsTest, RejectsADilationBelowOneAtInvoke) {
+  DilateOpModel<int8_t, /*IsDilationTensorConst=*/false> m;
+  m.SetInput({2, 2});
+  m.SetDilations({1, 0});
+  m.SetPaddingValue(0);
+  EXPECT_EQ(m.BuildAndInvoke(), kTfLiteError);
+}
+
 }  // namespace
 }  // namespace tflite
