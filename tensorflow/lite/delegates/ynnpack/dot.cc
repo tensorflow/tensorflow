@@ -20,13 +20,11 @@ limitations under the License.
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <numeric>
 #include <optional>
 #include <vector>
 
 #include "ynnpack/composites/composites.h"  // from @XNNPACK
 #include "ynnpack/include/ynnpack.h"  // from @XNNPACK
-#include "absl/types/span.h"
 #include "flatbuffers/flexbuffers.h"  // from @flatbuffers
 #include "tensorflow/lite/builtin_ops.h"
 #include "tensorflow/lite/core/c/builtin_op_data.h"
