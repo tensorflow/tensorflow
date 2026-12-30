@@ -78,13 +78,7 @@ class LibCurlProxy : public LibCurl {
   }
 
   CURLcode curl_easy_setopt(CURL* curl, CURLoption option,
-                            size_t (*param)(void*, size_t, size_t,
-                                            FILE*)) override {
-    return ::curl_easy_setopt(curl, option, param);
-  }
-
-  CURLcode curl_easy_setopt(CURL* curl, CURLoption option,
-                            size_t (*param)(const void*, size_t, size_t,
+                            size_t (*param)(char*, size_t, size_t,
                                             void*)) override {
     return ::curl_easy_setopt(curl, option, param);
   }
@@ -353,7 +347,7 @@ bool CurlHttpRequest::IsDirectResponse() const {
   return direct_response_.buffer_ != nullptr;
 }
 
-size_t CurlHttpRequest::WriteCallbackDirect(const void* ptr, size_t size,
+size_t CurlHttpRequest::WriteCallbackDirect(char* ptr, size_t size,
                                             size_t nmemb, void* userdata) {
   CHECK(ptr != nullptr);
   auto that = reinterpret_cast<CurlHttpRequest*>(userdata);
@@ -389,21 +383,20 @@ void CurlHttpRequest::SetTimeouts(uint32_t connection, uint32_t inactivity,
   request_timeout_secs_ = total;
 }
 
-size_t CurlHttpRequest::WriteCallback(const void* ptr, size_t size,
-                                      size_t nmemb, void* this_object) {
+size_t CurlHttpRequest::WriteCallback(char* ptr, size_t size, size_t nmemb,
+                                      void* this_object) {
   CHECK(ptr);
   auto that = reinterpret_cast<CurlHttpRequest*>(this_object);
   CHECK(that->response_buffer_);
   const size_t bytes_to_copy = size * nmemb;
-  that->response_buffer_->insert(
-      that->response_buffer_->end(), reinterpret_cast<const char*>(ptr),
-      reinterpret_cast<const char*>(ptr) + bytes_to_copy);
+  that->response_buffer_->insert(that->response_buffer_->end(), ptr,
+                                 ptr + bytes_to_copy);
 
   return bytes_to_copy;
 }
 
-size_t CurlHttpRequest::ReadCallback(void* ptr, size_t size, size_t nmemb,
-                                     FILE* this_object) {
+size_t CurlHttpRequest::ReadCallback(char* ptr, size_t size, size_t nmemb,
+                                     void* this_object) {
   CHECK(ptr);
   auto that = reinterpret_cast<CurlHttpRequest*>(this_object);
   CHECK(that->post_body_read_ <= that->post_body_buffer_.size());
@@ -415,11 +408,11 @@ size_t CurlHttpRequest::ReadCallback(void* ptr, size_t size, size_t nmemb,
   return bytes_to_copy;
 }
 
-size_t CurlHttpRequest::HeaderCallback(const void* ptr, size_t size,
-                                       size_t nmemb, void* this_object) {
+size_t CurlHttpRequest::HeaderCallback(char* ptr, size_t size, size_t nmemb,
+                                       void* this_object) {
   CHECK(ptr);
   auto that = reinterpret_cast<CurlHttpRequest*>(this_object);
-  absl::string_view header(reinterpret_cast<const char*>(ptr), size * nmemb);
+  absl::string_view header(ptr, size * nmemb);
   absl::string_view name, value;
   // The supplied header has the form "<name>: <value>", parse it.
   if (strings::Scanner(header)

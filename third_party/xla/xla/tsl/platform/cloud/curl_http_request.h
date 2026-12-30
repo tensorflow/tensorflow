@@ -151,17 +151,17 @@ class CurlHttpRequest : public HttpRequest {
 
  private:
   /// A write callback in the form which can be accepted by libcurl.
-  static size_t WriteCallback(const void* ptr, size_t size, size_t nmemb,
+  static size_t WriteCallback(char* ptr, size_t size, size_t nmemb,
                               void* userdata);
 
   /// Processes response body content received when using SetResultBufferDirect.
-  static size_t WriteCallbackDirect(const void* ptr, size_t size, size_t nmemb,
+  static size_t WriteCallbackDirect(char* ptr, size_t size, size_t nmemb,
                                     void* userdata);
   /// A read callback in the form which can be accepted by libcurl.
-  static size_t ReadCallback(void* ptr, size_t size, size_t nmemb,
-                             FILE* userdata);
+  static size_t ReadCallback(char* ptr, size_t size, size_t nmemb,
+                             void* userdata);
   /// A header callback in the form which can be accepted by libcurl.
-  static size_t HeaderCallback(const void* ptr, size_t size, size_t nmemb,
+  static size_t HeaderCallback(char* ptr, size_t size, size_t nmemb,
                                void* this_object);
   /// A progress meter callback in the form which can be accepted by libcurl.
   static int ProgressCallback(void* this_object, curl_off_t dltotal,
@@ -254,10 +254,7 @@ class LibCurl {
                                                        void* param) = 0;
   TF_MUST_USE_RESULT virtual CURLcode curl_easy_setopt(
       CURL* curl, CURLoption option,
-      size_t (*param)(void*, size_t, size_t, FILE*)) = 0;
-  TF_MUST_USE_RESULT virtual CURLcode curl_easy_setopt(
-      CURL* curl, CURLoption option,
-      size_t (*param)(const void*, size_t, size_t, void*)) = 0;
+      size_t (*param)(char*, size_t, size_t, void*)) = 0;
   TF_MUST_USE_RESULT virtual CURLcode curl_easy_setopt(
       CURL* curl, CURLoption option,
       int (*param)(void* clientp, curl_off_t dltotal, curl_off_t dlnow,

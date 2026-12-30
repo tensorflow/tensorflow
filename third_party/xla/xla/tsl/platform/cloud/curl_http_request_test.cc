@@ -149,16 +149,17 @@ class FakeLibCurl : public LibCurl {
     }
     return CURLE_OK;
   }
-  CURLcode curl_easy_setopt(CURL* curl, CURLoption option,
-                            size_t (*param)(void*, size_t, size_t,
-                                            FILE*)) override {
-    read_callback_ = param;
-    return CURLE_OK;
+  static size_t DefaultReadCallback(char* ptr, size_t size, size_t nmemb,
+                                    void* userdata) {
+    return fread(ptr, size, nmemb, static_cast<FILE*>(userdata));
   }
   CURLcode curl_easy_setopt(CURL* curl, CURLoption option,
-                            size_t (*param)(const void*, size_t, size_t,
+                            size_t (*param)(char*, size_t, size_t,
                                             void*)) override {
     switch (option) {
+      case CURLOPT_READFUNCTION:
+        read_callback_ = param;
+        break;
       case CURLOPT_WRITEFUNCTION:
         write_callback_ = param;
         break;
@@ -190,14 +191,14 @@ class FakeLibCurl : public LibCurl {
     }
     if (write_data_ || write_callback_) {
       size_t bytes_handled = write_callback_(
-          response_content_.c_str(), 1, response_content_.size(), write_data_);
+          response_content_.data(), 1, response_content_.size(), write_data_);
       // Mimic real libcurl behavior by checking write callback return value.
       if (bytes_handled != response_content_.size()) {
         curl_easy_perform_result_ = CURLE_WRITE_ERROR;
       }
     }
-    for (const auto& header : response_headers_) {
-      header_callback_(header.c_str(), 1, header.size(), header_data_);
+    for (auto& header : response_headers_) {
+      header_callback_(header.data(), 1, header.size(), header_data_);
     }
     if (error_buffer_) {
       strncpy(error_buffer_, curl_easy_perform_error_message_.c_str(),
@@ -274,14 +275,14 @@ class FakeLibCurl : public LibCurl {
   bool is_post_ = false;
   bool is_put_ = false;
   void* write_data_ = nullptr;
-  size_t (*write_callback_)(const void* ptr, size_t size, size_t nmemb,
+  size_t (*write_callback_)(char* ptr, size_t size, size_t nmemb,
                             void* userdata) = nullptr;
   void* header_data_ = nullptr;
-  size_t (*header_callback_)(const void* ptr, size_t size, size_t nmemb,
+  size_t (*header_callback_)(char* ptr, size_t size, size_t nmemb,
                              void* userdata) = nullptr;
   FILE* read_data_ = nullptr;
-  size_t (*read_callback_)(void* ptr, size_t size, size_t nmemb,
-                           FILE* userdata) = &fread;
+  size_t (*read_callback_)(char* ptr, size_t size, size_t nmemb,
+                           void* userdata) = &DefaultReadCallback;
   int (*progress_callback_)(void* clientp, curl_off_t dltotal, curl_off_t dlnow,
                             curl_off_t ultotal, curl_off_t ulnow) = nullptr;
   void* progress_data_ = nullptr;
