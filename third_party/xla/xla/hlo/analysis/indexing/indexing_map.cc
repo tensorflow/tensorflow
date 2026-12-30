@@ -729,10 +729,15 @@ SymbolicExpr SymbolicExprSimplifier::SimplifyOnce(SymbolicExpr expr) {
 
 SymbolicExpr SymbolicExprSimplifier::Simplify(SymbolicExpr expr) {
   while (true) {
-    SymbolicExpr canonical = expr.Canonicalize(canonicalize_cache_);
-    SymbolicExpr simplified = SimplifyOnce(canonical);
-    if (simplified == canonical) {
-      return canonical;
+    std::optional<SymbolicExpr> canonical =
+        expr.TryCanonicalize(canonicalize_cache_);
+    // Without a canonical form, the rewrites below could repeat forever.
+    if (!canonical.has_value()) {
+      return expr;
+    }
+    SymbolicExpr simplified = SimplifyOnce(*canonical);
+    if (simplified == *canonical) {
+      return simplified;
     }
     expr = simplified;
   }
@@ -1204,10 +1209,11 @@ bool IndexingMap::ConstraintsSatisfied(
     return false;
   }
   for (auto& [expr, range] : constraints_) {
-    int64_t expr_value =
-        ReplaceDimsAndSymbols(expr, dim_const_exprs, symbol_const_exprs)
-            .GetValue();
-    if (expr_value < range.lower || expr_value > range.upper) {
+    SymbolicExpr value =
+        ReplaceDimsAndSymbols(expr, dim_const_exprs, symbol_const_exprs);
+    // An overflow can leave the value non-constant.
+    if (value.GetType() != SymbolicExprType::kConstant ||
+        !range.Contains(value.GetValue())) {
       return false;
     }
   }
@@ -1301,11 +1307,8 @@ Interval RangeEvaluator::ComputeExpressionRange(SymbolicExpr expr) {
     }
     case SymbolicExprType::kFloorDiv: {
       CHECK(rhs.IsPoint()) << "RHS of floor_div must be a constant";
-      int64_t d = rhs.lower;
-      // TODO(jreiffers): Implement saturating semantics.
-      int64_t a = llvm::divideFloorSigned(lhs.lower, d);
-      int64_t b = llvm::divideFloorSigned(lhs.upper, d);
-      result = {std::min(a, b), std::max(a, b)};
+      CHECK_NE(rhs.lower, 0) << "Division by zero";
+      result = lhs.FloorDiv(rhs.lower);
       break;
     }
     case SymbolicExprType::kMin:
@@ -1314,8 +1317,13 @@ Interval RangeEvaluator::ComputeExpressionRange(SymbolicExpr expr) {
     case SymbolicExprType::kMax:
       result = lhs.max(rhs);
       break;
+    case SymbolicExprType::kCeilDiv:
+      // Canonicalization rewrites `ceildiv` by a constant, unless it overflows.
+      CHECK(rhs.IsPoint()) << "RHS of ceil_div must be a constant";
+      CHECK_NE(rhs.lower, 0) << "Division by zero";
+      result = -((-lhs).FloorDiv(rhs.lower));
+      break;
     default:
-      // We don't use ceildiv, so we don't support it.
       LOG(FATAL) << "Unsupported expression type: "
                  << static_cast<int>(expr.GetType());
   }

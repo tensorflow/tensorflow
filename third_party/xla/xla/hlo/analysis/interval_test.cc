@@ -157,5 +157,31 @@ TEST(IntervalMathTest, MultiplicationSaturating) {
   EXPECT_THAT(any * neg_one, IntervalIs(any));
 }
 
+TEST(IntervalMathTest, Int64Limits) {
+  constexpr int64_t kMin = std::numeric_limits<int64_t>::min();
+  constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
+
+  EXPECT_THAT((-Interval{kMin, kMin}), IntervalIs(Interval{kMax, kMax}));
+  EXPECT_THAT((-Interval{kMin, -42}), IntervalIs(Interval{42, kMax}));
+  EXPECT_THAT((-Interval{42, kMax}), IntervalIs(Interval{kMin, -42}));
+
+  Interval neg_one{-1, -1};
+  EXPECT_THAT((neg_one * Interval{42, kMax}), IntervalIs(Interval{kMin, -42}));
+
+  // Open ends stay open.
+  EXPECT_THAT((Interval{kMin, kMax}.FloorDiv(4)),
+              IntervalIs(Interval{kMin, kMax}));
+  EXPECT_THAT((Interval{-9, kMax}.FloorDiv(4)), IntervalIs(Interval{-3, kMax}));
+  EXPECT_THAT((Interval{-9, kMax}.FloorDiv(-4)), IntervalIs(Interval{kMin, 2}));
+  EXPECT_THAT((Interval{kMin, 9}.FloorDiv(-4)), IntervalIs(Interval{-3, kMax}));
+  // The other ends are divided.
+  EXPECT_THAT((Interval{kMax, kMax}.FloorDiv(4)),
+              IntervalIs(Interval{kMax / 4, kMax}));
+  EXPECT_THAT((Interval{kMin, kMin}.FloorDiv(4)),
+              IntervalIs(Interval{kMin, kMin / 4}));
+  EXPECT_THAT((Interval{kMin, kMin}.FloorDiv(-1)),
+              IntervalIs(Interval{kMax, kMax}));
+}
+
 }  // namespace
 }  // namespace xla

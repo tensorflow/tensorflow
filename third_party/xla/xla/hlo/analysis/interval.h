@@ -107,6 +107,8 @@ struct Interval {
   // saturating semantics.
   Interval operator-(const Interval& rhs) const { return *this + (-rhs); }
   Interval operator-() const;
+  // Computes the range of the floor division by a non-zero `rhs`. Implements
+  // saturating semantics.
   Interval FloorDiv(int64_t rhs) const;
 
   Interval min(const Interval& rhs) const {

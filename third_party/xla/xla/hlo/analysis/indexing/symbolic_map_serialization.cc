@@ -61,20 +61,65 @@ int GetPrecedence(SymbolicExprType type) {
   }
 }
 
-// Helper to determine if an expression conceptually starts with a negative
-// term. Used to elegantly format `a + (-b)` as `a - b`.
-bool IsNegativeTerm(SymbolicExpr expr) {
-  while (expr.GetType() == SymbolicExprType::kAdd) {
-    expr = expr.GetLHS();
+bool IsMinusOne(SymbolicExpr expr) {
+  return expr.GetType() == SymbolicExprType::kConstant && expr.GetValue() == -1;
+}
+
+bool IsNegatableNegativeConstant(SymbolicExpr expr) {
+  return expr.GetType() == SymbolicExprType::kConstant && expr.GetValue() < 0 &&
+         expr.GetValue() != std::numeric_limits<int64_t>::min();
+}
+
+void PrintImpl(SymbolicExpr expr, llvm::raw_ostream& os,
+               std::optional<int64_t> num_dims,
+               absl::Span<const std::string> dim_names,
+               absl::Span<const std::string> sym_names,
+               std::optional<SymbolicExprType> parent_type = std::nullopt,
+               bool is_rhs = false, bool is_rhs_of_minus = false);
+
+// Prints `-expr` prefixed with `" - "` and returns true if `expr` is a negative
+// constant or a product with a negative constant, so that `a + b * -2` prints
+// as `a - b * 2` and `a + b * -1` prints as `a - b`. Prints the negated
+// constant directly without creating new `SymbolicExpr` nodes. Returns false if
+// `expr` does not match or the constant is `INT64_MIN`.
+bool TryPrintNegatedNegativeTerm(SymbolicExpr expr, llvm::raw_ostream& os,
+                                 std::optional<int64_t> num_dims,
+                                 absl::Span<const std::string> dim_names,
+                                 absl::Span<const std::string> sym_names) {
+  if (IsNegatableNegativeConstant(expr)) {
+    os << " - " << -expr.GetValue();
+    return true;
   }
-  if (expr.GetType() == SymbolicExprType::kConstant) {
-    return expr.GetValue() < 0;
+  if (expr.GetType() != SymbolicExprType::kMul) {
+    return false;
   }
-  if (expr.GetType() == SymbolicExprType::kMul) {
-    return (expr.GetLHS().GetType() == SymbolicExprType::kConstant &&
-            expr.GetLHS().GetValue() < 0) ||
-           (expr.GetRHS().GetType() == SymbolicExprType::kConstant &&
-            expr.GetRHS().GetValue() < 0);
+  SymbolicExpr lhs = expr.GetLHS();
+  SymbolicExpr rhs = expr.GetRHS();
+  if (IsNegatableNegativeConstant(rhs)) {
+    os << " - ";
+    if (rhs.GetValue() == -1) {
+      PrintImpl(lhs, os, num_dims, dim_names, sym_names, SymbolicExprType::kAdd,
+                /*is_rhs=*/true, /*is_rhs_of_minus=*/true);
+    } else if (IsMinusOne(lhs)) {
+      os << "-" << -rhs.GetValue();
+    } else {
+      PrintImpl(lhs, os, num_dims, dim_names, sym_names, SymbolicExprType::kMul,
+                /*is_rhs=*/false, /*is_rhs_of_minus=*/false);
+      os << " * " << -rhs.GetValue();
+    }
+    return true;
+  }
+  if (IsNegatableNegativeConstant(lhs)) {
+    os << " - ";
+    if (lhs.GetValue() == -1) {
+      PrintImpl(rhs, os, num_dims, dim_names, sym_names, SymbolicExprType::kAdd,
+                /*is_rhs=*/true, /*is_rhs_of_minus=*/true);
+    } else {
+      os << -lhs.GetValue() << " * ";
+      PrintImpl(rhs, os, num_dims, dim_names, sym_names, SymbolicExprType::kMul,
+                /*is_rhs=*/true, /*is_rhs_of_minus=*/false);
+    }
+    return true;
   }
   return false;
 }
@@ -83,8 +128,8 @@ void PrintImpl(SymbolicExpr expr, llvm::raw_ostream& os,
                std::optional<int64_t> num_dims,
                absl::Span<const std::string> dim_names,
                absl::Span<const std::string> sym_names,
-               std::optional<SymbolicExprType> parent_type = std::nullopt,
-               bool is_rhs = false, bool is_rhs_of_minus = false) {
+               std::optional<SymbolicExprType> parent_type, bool is_rhs,
+               bool is_rhs_of_minus) {
   switch (expr.GetType()) {
     case SymbolicExprType::kConstant:
       os << expr.GetValue();
@@ -119,14 +164,10 @@ void PrintImpl(SymbolicExpr expr, llvm::raw_ostream& os,
     case SymbolicExprType::kCeilDiv:
     case SymbolicExprType::kMod: {
       if (expr.GetType() == SymbolicExprType::kMul) {
-        auto is_minus_one = [](SymbolicExpr e) {
-          return e.GetType() == SymbolicExprType::kConstant &&
-                 e.GetValue() == -1;
-        };
-        if (is_minus_one(expr.GetLHS()) || is_minus_one(expr.GetRHS())) {
+        if (IsMinusOne(expr.GetLHS()) || IsMinusOne(expr.GetRHS())) {
           os << "-";
           SymbolicExpr other =
-              is_minus_one(expr.GetLHS()) ? expr.GetRHS() : expr.GetLHS();
+              IsMinusOne(expr.GetLHS()) ? expr.GetRHS() : expr.GetLHS();
           PrintImpl(other, os, num_dims, dim_names, sym_names,
                     SymbolicExprType::kMul,
                     /*is_rhs=*/false, /*is_rhs_of_minus=*/false);
@@ -157,13 +198,9 @@ void PrintImpl(SymbolicExpr expr, llvm::raw_ostream& os,
       PrintImpl(expr.GetLHS(), os, num_dims, dim_names, sym_names,
                 expr.GetType(),
                 /*is_rhs=*/false, /*is_rhs_of_minus=*/false);
-      if (expr.GetType() == SymbolicExprType::kAdd &&
-          IsNegativeTerm(expr.GetRHS())) {
-        os << " - ";
-        PrintImpl(-expr.GetRHS(), os, num_dims, dim_names, sym_names,
-                  expr.GetType(),
-                  /*is_rhs=*/true, /*is_rhs_of_minus=*/true);
-      } else {
+      if (expr.GetType() != SymbolicExprType::kAdd ||
+          !TryPrintNegatedNegativeTerm(expr.GetRHS(), os, num_dims, dim_names,
+                                       sym_names)) {
         os << " " << bin_op_str << " ";
         PrintImpl(expr.GetRHS(), os, num_dims, dim_names, sym_names,
                   expr.GetType(),

@@ -90,8 +90,12 @@ class SymbolicExpr {
   SymbolicExpr ReplaceVariables(
       absl::Span<const SymbolicExpr> substitutions) const;
 
+  // Returns the canonical form of this expression, or the expression itself if
+  // the canonical form needs a constant that does not fit in `int64_t`.
   SymbolicExpr Canonicalize() const;
   SymbolicExpr Canonicalize(CanonicalizeCache& cache) const;
+  // Like `Canonicalize`, but returns `std::nullopt` on overflow.
+  std::optional<SymbolicExpr> TryCanonicalize(CanonicalizeCache& cache) const;
 
   /// Sparse replace method. Replace `expr` by `replacement` and return the
   /// modified expression tree.

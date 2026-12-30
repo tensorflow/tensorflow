@@ -16,6 +16,7 @@ limitations under the License.
 #include "xla/hlo/analysis/indexing/indexing_map.h"
 
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <sstream>
@@ -2379,6 +2380,69 @@ TEST_F(IndexingMapTest, Simplify_DivAndModConstrainedMultiSummandTail) {
     d2 in [0, 3],
     d1 + d2 in [3, 3]
   )"));
+}
+
+TEST_F(IndexingMapTest, ConstraintsSatisfiedRejectsOverflow) {
+  constexpr int64_t kTwoPow40 = int64_t{1} << 40;
+  IndexingMap map = Parse(R"(
+    (d0) -> (d0), domain: d0 in [0, 1099511627776],
+    d0 * 1099511627776 in [0, 100])");
+  EXPECT_TRUE(map.ConstraintsSatisfied(
+      {CreateSymbolicConstant(0, &symbolic_expr_context_)}, {}));
+  // As `int64_t`, `2^40 * 2^40` wraps to 0.
+  EXPECT_FALSE(map.ConstraintsSatisfied(
+      {CreateSymbolicConstant(kTwoPow40, &symbolic_expr_context_)}, {}));
+}
+
+TEST_F(IndexingMapTest, SimplifyKeepsOverflowingExpressionWithCeilDiv) {
+  IndexingMap map = Parse(R"(
+    (d0, d1) -> (d0 * 4611686018427387904 + d0 * 4611686018427387904
+                 + d1 ceildiv 2),
+    domain: d0 in [0, 5], d1 in [0, 9],
+    d0 * 4611686018427387904 + d0 * 4611686018427387904
+      + d1 ceildiv 2 in [1, 5])");
+  SymbolicExpr expr = map.GetSymbolicMap().GetResult(0);
+  map.Simplify();
+  EXPECT_EQ(map.GetSymbolicMap().GetResult(0), expr);
+  // The constraint holds only for `d0 = 0` and `d1 ceildiv 2 >= 1`.
+  EXPECT_EQ(map.GetDimensionBound(0), (Interval{0, 0}));
+  EXPECT_EQ(map.GetDimensionBound(1), (Interval{1, 9}));
+}
+
+TEST_F(IndexingMapTest, RangeEvaluatorCeilDiv) {
+  constexpr int64_t kInt64Min = std::numeric_limits<int64_t>::min();
+  constexpr int64_t kInt64Max = std::numeric_limits<int64_t>::max();
+  IndexingMap map = Parse(R"(
+    (d0, d1, d2) -> (d0), domain: d0 in [-7, 9], d1 in [-8, 8],
+    d2 in [-9223372036854775807, -9223372036854775807])");
+  RangeEvaluator range_evaluator(map, &symbolic_expr_context_);
+  SymbolicExpr d0 = CreateDimExpr(0, &symbolic_expr_context_);
+  SymbolicExpr d1 = CreateDimExpr(1, &symbolic_expr_context_);
+  SymbolicExpr d2 = CreateDimExpr(2, &symbolic_expr_context_);
+  SymbolicExpr min = CreateSymbolicConstant(kInt64Min, &symbolic_expr_context_);
+  EXPECT_EQ(range_evaluator.ComputeExpressionRange(d0.ceilDiv(4)),
+            (Interval{-1, 3}));
+  EXPECT_EQ(range_evaluator.ComputeExpressionRange(d0.ceilDiv(-4)),
+            (Interval{-2, 2}));
+  EXPECT_EQ(range_evaluator.ComputeExpressionRange(d1.ceilDiv(4)),
+            (Interval{-2, 2}));
+  EXPECT_EQ(range_evaluator.ComputeExpressionRange(d1.ceilDiv(-4)),
+            (Interval{-2, 2}));
+  EXPECT_EQ(range_evaluator.ComputeExpressionRange(d2.ceilDiv(2)),
+            (Interval{kInt64Min, kInt64Min / 2 + 1}));
+  EXPECT_EQ(range_evaluator.ComputeExpressionRange(min.ceilDiv(-1)),
+            (Interval{kInt64Max, kInt64Max}));
+}
+
+TEST_F(IndexingMapTest, SimplifyOverflowingFloorDivByMinusOne) {
+  // The dividend is `d0 * INT64_MIN`.
+  IndexingMap map = Parse(R"(
+    (d0) -> (d0), domain: d0 in [0, 1],
+    (d0 * -4611686018427387904 * 2) floordiv -1 in [0, 9223372036854775807])");
+  EXPECT_EQ(map.GetConstraintsCount(), 1);
+  map.Simplify();
+  EXPECT_FALSE(map.IsKnownEmpty());
+  EXPECT_EQ(map.GetConstraintsCount(), 0);
 }
 
 }  // namespace

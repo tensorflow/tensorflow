@@ -42,6 +42,10 @@ using ::testing::ElementsAre;
 using ::testing::UnorderedElementsAre;
 using ::testing::Values;
 
+constexpr int64_t kInt64Min = std::numeric_limits<int64_t>::min();
+constexpr int64_t kInt64Max = std::numeric_limits<int64_t>::max();
+constexpr int64_t kTwoPow40 = int64_t{1} << 40;
+
 // Test fixture to hold the context for all tests.
 struct SymbolicExprTest : public ::testing::Test {
  protected:
@@ -676,6 +680,75 @@ TEST_F(SymbolicExprTest, HighRankMixedRadixCanonicalizationAndNegation) {
   EXPECT_EQ((sum * -1 + v1).Canonicalize(), (v0 * -1 + v1).Canonicalize());
   EXPECT_EQ((sum * -2 + v1).Canonicalize(), (v0 * -2 + v1).Canonicalize());
   EXPECT_EQ(neg_sum.Canonicalize(), v0 * -1);
+}
+
+TEST_F(SymbolicExprTest, ConstantFoldingKeepsOverflowingOperations) {
+  SymbolicExpr min = CreateSymbolicConstant(kInt64Min, &ctx);
+  SymbolicExpr max = CreateSymbolicConstant(kInt64Max, &ctx);
+  EXPECT_EQ((max + 1).GetType(), SymbolicExprType::kAdd);
+  EXPECT_EQ((max * 2).GetType(), SymbolicExprType::kMul);
+  EXPECT_EQ(((v0 * kInt64Max) * 2).GetRHS(), c2);
+  SymbolicExpr minus_min = v0 - kInt64Min;
+  EXPECT_EQ(minus_min.GetRHS().GetType(), SymbolicExprType::kMul);
+  EXPECT_EQ(minus_min.Canonicalize(), minus_min);
+
+  // `mod` never overflows.
+  EXPECT_EQ(CreateSymbolicBinaryOp(SymbolicExprType::kMod, min, c1 * -1, &ctx),
+            c0);
+  EXPECT_EQ(CreateSymbolicBinaryOp(SymbolicExprType::kMod, c1 * -7, min, &ctx),
+            max - 6);
+
+  EXPECT_EQ(min.floorDiv(-1).GetType(), SymbolicExprType::kFloorDiv);
+  EXPECT_EQ(min.ceilDiv(-1).GetType(), SymbolicExprType::kCeilDiv);
+}
+
+TEST_F(SymbolicExprTest, CanonicalizeKeepsExpressionOnOverflow) {
+  SymbolicExpr min = CreateSymbolicConstant(kInt64Min, &ctx);
+  SymbolicExpr max = CreateSymbolicConstant(kInt64Max, &ctx);
+  constexpr int64_t kTwoPow24 = int64_t{1} << 24;
+  SymbolicExpr x = v0 * -kTwoPow40;
+  for (SymbolicExpr expr : {
+           // Constants.
+           min + min,
+           max * 2,
+           (v0 + kInt64Max) + 1,
+           // Sums and products of coefficients.
+           v0 * (int64_t{1} << 62) + v0 * (int64_t{1} << 62),
+           (v0 * kTwoPow40) * kTwoPow40,
+           (v0 * kTwoPow40 + v1) * kTwoPow40,
+           (v0 * kTwoPow40) * (v1 * kTwoPow40),
+           // Rewrites of `ceildiv` to `floordiv`.
+           (v0 + kInt64Max).ceilDiv(4),
+           v0.ceilDiv(kInt64Min),
+           // `x floordiv 3 * 3 * y + x mod 3 * y` is `x * y`.
+           x.floorDiv(3) * (3 * kTwoPow24) + (x % 3) * kTwoPow24,
+           // Divisions that stop the process if the overflow wraps.
+           (v0 * kInt64Min).floorDiv(-1),
+           v0.floorDiv(min + min),
+       }) {
+    SCOPED_TRACE(expr.ToString());
+    SymbolicExpr::CanonicalizeCache cache;
+    // The second call checks that the first one left no partial result.
+    EXPECT_EQ(expr.TryCanonicalize(cache), std::nullopt);
+    EXPECT_EQ(expr.TryCanonicalize(cache), std::nullopt);
+    EXPECT_EQ(expr.Canonicalize(), expr);
+  }
+}
+
+TEST_F(SymbolicExprTest, KnownDivisorOverflow) {
+  SymbolicExpr a = (v0 + v1) * (int64_t{1} << 32);
+  EXPECT_FALSE((a * a).IsMultipleOf(3));
+  EXPECT_EQ(((a * a) % 3).Canonicalize().GetType(), SymbolicExprType::kMod);
+}
+
+TEST_F(SymbolicExprTest, CanonicalizeDivModWithInt64Min) {
+  EXPECT_EQ((v0 * kInt64Min).floorDiv(6).Canonicalize().Evaluate({1}),
+            -1537228672809129302);
+  // The gcd `2^63` does not fit in `int64_t`.
+  SymbolicExpr div = (v0 * kInt64Min).floorDiv(kInt64Min);
+  EXPECT_EQ(div.Canonicalize(), div);
+  EXPECT_EQ(((v0 * 6) % kInt64Min).Canonicalize().Evaluate({-1}),
+            kInt64Max - 5);
 }
 
 }  // namespace

@@ -127,7 +127,7 @@ Interval Interval::operator*(const Interval& rhs) const {
     if (llvm::MulOverflow(l, p, out_lower) ||
         // -1 * max is min + 1, and doesn't overflow. We consider max a
         // special sentinel value, so the result should be min (= saturated).
-        (p == -1 && l == kMax)) {
+        (p == -1 && l == kMax) || (p == kMax && l == -1)) {
       out_lower = kMin;
     }
     if (llvm::MulOverflow(u, p, out_upper)) {
@@ -141,23 +141,23 @@ Interval Interval::operator*(const Interval& rhs) const {
 
 Interval Interval::operator-() const {
   int64_t ub = lower == kMin ? kMax : -lower;
+  if (upper == kMin) {
+    return Interval{kMax, ub};
+  }
   int64_t lb = upper == kMax ? kMin : -upper;
   return Interval{lb, ub};
 }
 
 Interval Interval::FloorDiv(int64_t rhs) const {
-  auto saturate_div = [](int64_t lhs, int64_t rhs) {
-    if (lhs == kMin) {
-      return rhs > 0 ? kMin : kMax;
-    }
-    if (lhs == kMax) {
-      return rhs > 0 ? kMax : kMin;
-    }
-    return llvm::divideFloorSigned(lhs, rhs);
+  auto divide = [rhs](int64_t value) {
+    return value == kMin && rhs == -1 ? kMax
+                                      : llvm::divideFloorSigned(value, rhs);
   };
-
-  int64_t a = saturate_div(lower, rhs);
-  int64_t b = saturate_div(upper, rhs);
+  // Only `lower == kMin` and `upper == kMax` are open ends. For example,
+  // `lower == kMax` means "at least `kMax`", and is `kMax / 4` after a division
+  // by 4.
+  int64_t a = lower == kMin ? (rhs > 0 ? kMin : kMax) : divide(lower);
+  int64_t b = upper == kMax ? (rhs > 0 ? kMax : kMin) : divide(upper);
   return {std::min(a, b), std::max(a, b)};
 }
 
