@@ -70,12 +70,25 @@ cc_library(
         "//tensorflow/core/platform:png",
         "//tensorflow/core/platform:stringpiece",
         "//tensorflow/core/platform:types",
+        "//tensorflow/core/util:overflow",
         "@com_google_absl//absl/base",
+        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/log",
         "@com_google_absl//absl/log:check",
+        "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
         "@png",
         "@zlib",
+    ],
+)
+
+tf_cc_test(
+    name = "png_io_test",
+    srcs = ["png_io_test.cc"],
+    deps = [
+        ":png_io",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_googletest//:gtest_main",
     ],
 )
 

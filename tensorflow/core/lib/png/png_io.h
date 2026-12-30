@@ -46,8 +46,7 @@ namespace png {
 
 // Handy container for decoding information and struct pointers
 struct DecodeContext {
-  const uint8_t* data;
-  int data_left;
+  absl::string_view remaining_input;
   png_structp png_ptr;
   png_infop info_ptr;
   png_uint_32 width, height;

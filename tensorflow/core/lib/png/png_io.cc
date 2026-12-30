@@ -28,6 +28,7 @@ limitations under the License.
 // provokes a compile error. We instead let png.h include what is needed.
 
 #include "absl/base/casts.h"
+#include "absl/base/optimization.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/strings/string_view.h"
@@ -37,6 +38,7 @@ limitations under the License.
 #include "tensorflow/core/platform/byte_order.h"
 #include "tensorflow/core/platform/logging.h"
 #include "tensorflow/core/platform/png.h"
+#include "tensorflow/core/util/overflow.h"
 
 namespace tensorflow {
 namespace png {
@@ -47,42 +49,18 @@ namespace png {
 
 namespace {
 
-#define PTR_INC(type, ptr, del) \
-  (ptr = reinterpret_cast<type*>(reinterpret_cast<char*>(ptr) + (del)))
-#define CPTR_INC(type, ptr, del)                                            \
-  (ptr = reinterpret_cast<const type*>(reinterpret_cast<const char*>(ptr) + \
-                                       (del)))
-
-// Convert from 8 bit components to 16. This works in-place.
-static void Convert8to16(const uint8_t* p8, int num_comps, int p8_row_bytes,
-                         int width, int height_in, uint16_t* p16,
-                         int p16_row_bytes) {
-  // Force height*row_bytes computations to use 64 bits. Height*width is
-  // enforced to < 29 bits in decode_png_op.cc, but height*row_bytes is
-  // height*width*channels*(8bit?1:2) which is therefore only constrained to <
-  // 33 bits.
-  int64_t height = static_cast<int64_t>(height_in);
-
-  // Adjust pointers to copy backwards
-  width *= num_comps;
-  CPTR_INC(uint8_t, p8,
-           (height - 1) * p8_row_bytes + (width - 1) * sizeof(*p8));
-  PTR_INC(uint16_t, p16,
-          (height - 1) * p16_row_bytes + (width - 1) * sizeof(*p16));
-  int bump8 = width * sizeof(*p8) - p8_row_bytes;
-  int bump16 = width * sizeof(*p16) - p16_row_bytes;
-  for (; height-- != 0;
-       CPTR_INC(uint8_t, p8, bump8), PTR_INC(uint16_t, p16, bump16)) {
-    for (int w = width; w-- != 0; --p8, --p16) {
-      uint32_t pix = *p8;
-      pix |= pix << 8;
-      *p16 = static_cast<uint16_t>(pix);
+// Expand in place, reading each sample before overwriting its source bytes.
+void Convert8to16(png_bytep data, int64_t row_bytes, int64_t height,
+                  int64_t samples_per_row) {
+  for (int64_t y = height; y-- > 0;) {
+    png_bytep row = data + y * row_bytes;
+    for (int64_t i = samples_per_row; i-- > 0;) {
+      const uint16_t sample = row[i] * 257;
+      // The caller's byte stride need not preserve uint16_t alignment.
+      memcpy(row + 2 * i, &sample, sizeof(sample));
     }
   }
 }
-
-#undef PTR_INC
-#undef CPTR_INC
 
 void ErrorHandler(png_structp png_ptr, png_const_charp msg) {
   DecodeContext* const ctx =
@@ -100,7 +78,7 @@ void WarningHandler(png_structp png_ptr, png_const_charp msg) {
 void StringReader(png_structp png_ptr, png_bytep data, png_size_t length) {
   DecodeContext* const ctx =
       absl::bit_cast<DecodeContext*>(png_get_io_ptr(png_ptr));
-  if (static_cast<png_size_t>(ctx->data_left) < length) {
+  if (ABSL_PREDICT_FALSE(ctx->remaining_input.size() < length)) {
     // Don't zero out the data buffer as it has been lazily allocated (copy on
     // write) and zeroing it out here can produce an OOM. Since the buffer is
     // only used for reading data from the image, this doesn't result in any
@@ -108,9 +86,8 @@ void StringReader(png_structp png_ptr, png_bytep data, png_size_t length) {
     // exit with error.
     png_error(png_ptr, "More bytes requested to read than available");
   } else {
-    memcpy(data, ctx->data, length);
-    ctx->data += length;
-    ctx->data_left -= length;
+    memcpy(data, ctx->remaining_input.data(), length);
+    ctx->remaining_input.remove_prefix(length);
   }
 }
 
@@ -231,8 +208,7 @@ bool CommonInitDecode(absl::string_view png_string, int desired_channels,
     CommonFreeDecode(context);
     return false;
   }
-  context->data = absl::bit_cast<const uint8_t*>(png_string.data());
-  context->data_left = png_string.size();
+  context->remaining_input = png_string;
   png_set_read_fn(context->png_ptr, context, StringReader);
   png_read_info(context->png_ptr, context->info_ptr);
   png_get_IHDR(context->png_ptr, context->info_ptr, &context->width,
@@ -325,28 +301,35 @@ bool CommonFinishDecode(png_bytep data, int row_bytes, DecodeContext* context) {
     CommonFreeDecode(context);
     return false;
   }
+  png_structp const png_ptr = context->png_ptr;
+  const int64_t height = context->height;
+  const int passes = context->num_passes;
+  const int64_t stride = row_bytes;
+  const int64_t samples_per_row =
+      MultiplyWithoutOverflow(context->width, context->channels);
+  if (ABSL_PREDICT_FALSE(samples_per_row < 0)) {
+    png_error(png_ptr, "PNG row size overflow");
+  }
   // png_read_row() takes care of offsetting the pointer based on interlacing
-  for (int p = 0; p < context->num_passes; ++p) {
-    png_bytep row = data;
-    for (int h = context->height; h-- != 0; row += row_bytes) {
-      png_read_row(context->png_ptr, row, nullptr);
+  for (int p = 0; p < passes; ++p) {
+    for (int64_t y = 0; y < height; ++y) {
+      png_read_row(png_ptr, data + y * stride, nullptr);
     }
   }
 
   // Marks iDAT as valid.
-  png_set_rows(context->png_ptr, context->info_ptr,
-               png_get_rows(context->png_ptr, context->info_ptr));
-  png_read_end(context->png_ptr, context->info_ptr);
+  png_set_rows(png_ptr, context->info_ptr,
+               png_get_rows(png_ptr, context->info_ptr));
+  png_read_end(png_ptr, context->info_ptr);
 
   // Clean up.
   const bool ok = !context->error_condition;
   CommonFreeDecode(context);
 
   // Synthesize 16 bits from 8 if requested.
-  if (context->need_to_synthesize_16)
-    Convert8to16(absl::bit_cast<uint8_t*>(data), context->channels, row_bytes,
-                 context->width, context->height,
-                 absl::bit_cast<uint16_t*>(data), row_bytes);
+  if (context->need_to_synthesize_16) {
+    Convert8to16(data, stride, height, samples_per_row);
+  }
   return ok;
 }
 
