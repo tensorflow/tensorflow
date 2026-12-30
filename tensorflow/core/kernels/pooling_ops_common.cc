@@ -15,11 +15,16 @@ limitations under the License.
 
 #include "tensorflow/core/kernels/pooling_ops_common.h"
 
+#include <algorithm>
+#include <cstdint>
 #include <vector>
 
+#include "Eigen/Core"  // from @eigen_archive
 #include "tensorflow/core/common_runtime/device.h"
 #include "tensorflow/core/framework/bounds_check.h"
+#include "tensorflow/core/framework/device_base.h"
 #include "tensorflow/core/framework/kernel_shape_util.h"
+#include "tensorflow/core/framework/numeric_types.h"
 #include "tensorflow/core/framework/register_types.h"
 #include "tensorflow/core/framework/tensor.h"
 
@@ -51,6 +56,11 @@ struct RawType {
 template <>
 struct RawType<qint8> {
   using type = int8_t;
+};
+
+template <>
+struct RawType<quint8> {
+  using type = uint8_t;
 };
 
 #if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
@@ -228,6 +238,305 @@ absl::Status PoolParameters::forward_output_shape(TensorShape* shape) {
   }
   return absl::OkStatus();
 }
+
+namespace pooling_internal {
+namespace {
+
+// Eigen's x86 pmax calls _mm*_max_ps(b, a), which matches std::max's NaN
+// handling. Use PropagateNumbers on other targets (lowering to
+// single-instruction vmaxnmq on ARMv8) so SIMD tiles and scalar tails agree
+// on NaN.
+#if defined(EIGEN_VECTORIZE_SSE)
+constexpr int kMaxNaNPropagation = Eigen::PropagateFast;
+#else
+constexpr int kMaxNaNPropagation = Eigen::PropagateNumbers;
+#endif
+
+// Reduces `num_slices` contiguous rows of length `len` into `dst` initialized
+// to `init`, using 16-wide Eigen::Array tiles and a scalar tail.
+template <typename T, typename GetSlice>
+void MaxReduceRows(T* __restrict dst, int64_t len, int64_t num_slices, T init,
+                   GetSlice get_slice) {
+  constexpr int64_t kTile = 16;
+  using TileArray = Eigen::Array<T, kTile, 1>;
+  const TileArray init_vec = TileArray::Constant(init);
+  int64_t i = 0;
+  for (; i + kTile <= len; i += kTile) {
+    TileArray acc = init_vec;
+    for (int64_t k = 0; k < num_slices; ++k) {
+      acc = acc.template cwiseMax<kMaxNaNPropagation>(
+          Eigen::Map<const TileArray>(get_slice(k) + i));
+    }
+    Eigen::Map<TileArray>(dst + i) = acc;
+  }
+  for (; i < len; ++i) {
+    T m = init;
+    for (int64_t k = 0; k < num_slices; ++k) {
+      m = std::max(m, get_slice(k)[i]);
+    }
+    dst[i] = m;
+  }
+}
+
+template <typename T>
+void ComputeHorizontalMaxRow(const T* __restrict in_row, T* __restrict out_row,
+                             int64_t in_cols, int64_t out_width,
+                             int64_t window_cols, int64_t col_stride,
+                             int64_t pad_left, int64_t pw_full_start,
+                             int64_t pw_full_end, T lowest) {
+  auto compute_border = [&](int64_t pw_begin, int64_t pw_end) {
+    for (int64_t pw = pw_begin; pw < pw_end; ++pw) {
+      const int64_t w_begin = pw * col_stride - pad_left;
+      const int64_t w_start = std::max<int64_t>(w_begin, 0);
+      const int64_t w_end = std::min<int64_t>(w_begin + window_cols, in_cols);
+      T m = lowest;
+      for (int64_t w = w_start; w < w_end; ++w) {
+        m = std::max(m, in_row[w]);
+      }
+      out_row[pw] = m;
+    }
+  };
+
+  compute_border(0, pw_full_start);
+  const int64_t full_len = pw_full_end - pw_full_start;
+  if (full_len > 0) {
+    const T* base = in_row + (pw_full_start * col_stride - pad_left);
+    T* dst = out_row + pw_full_start;
+    if (col_stride == 1) {
+      MaxReduceRows(dst, full_len, window_cols, lowest,
+                    [base](int64_t k) { return base + k; });
+    } else {
+      const T* src = base;
+      for (int64_t i = 0; i < full_len; ++i, src += col_stride) {
+        T m = lowest;
+        for (int64_t k = 0; k < window_cols; ++k) {
+          m = std::max(m, src[k]);
+        }
+        dst[i] = m;
+      }
+    }
+  }
+  compute_border(pw_full_end, out_width);
+}
+
+template <typename T>
+void SpatialMaxPoolDepth1CpuImpl(OpKernelContext* context, const T* in_data,
+                                 T* out_data, int64_t out_elements,
+                                 const PoolParameters& params) {
+  const int64_t in_rows = params.tensor_in_rows;
+  const int64_t in_cols = params.tensor_in_cols;
+  const int64_t out_height = params.out_height;
+  const int64_t out_width = params.out_width;
+  const T lowest = Eigen::NumTraits<T>::lowest();
+
+  if (in_rows == 0 || in_cols == 0) {
+    std::fill_n(out_data, out_elements, lowest);
+    return;
+  }
+
+  const int64_t pad_top = params.pad_top;
+  const int64_t pad_left = params.pad_left;
+  const int64_t window_rows = params.window_rows;
+  const int64_t window_cols = params.window_cols;
+  const int64_t row_stride = params.row_stride;
+  const int64_t col_stride = params.col_stride;
+
+  const int64_t pw_full_start =
+      std::min<int64_t>(out_width, (pad_left + col_stride - 1) / col_stride);
+  const int64_t max_full_w = in_cols - window_cols + pad_left;
+  const int64_t pw_full_end =
+      (in_cols < window_cols || max_full_w < 0)
+          ? pw_full_start
+          : std::min<int64_t>(
+                out_width,
+                std::max<int64_t>(pw_full_start, max_full_w / col_stride + 1));
+
+  const int64_t in_image_size = in_rows * in_cols;
+  const int64_t out_image_size = out_height * out_width;
+  const int64_t buf_rows = std::min<int64_t>(window_rows, in_rows);
+
+  auto shard = [=](int64_t start, int64_t limit) {
+    // At most buf_rows input rows are live in any window, so indexing modulo
+    // buf_rows never collides.
+    std::vector<T> ring_buf(buf_rows * out_width);
+
+    for (int64_t b = start; b < limit; ++b) {
+      const T* in_batch = in_data + b * in_image_size;
+      T* out_batch = out_data + b * out_image_size;
+      int64_t computed_h = 0;
+
+      for (int64_t ph = 0; ph < out_height; ++ph) {
+        T* out_row = out_batch + ph * out_width;
+        const int64_t h_begin = ph * row_stride - pad_top;
+        const int64_t h_start = std::max<int64_t>(h_begin, 0);
+        const int64_t h_end = std::min<int64_t>(h_begin + window_rows, in_rows);
+        if (h_start >= h_end) {
+          std::fill_n(out_row, out_width, lowest);
+          continue;
+        }
+        for (computed_h = std::max(computed_h, h_start); computed_h < h_end;
+             ++computed_h) {
+          ComputeHorizontalMaxRow(
+              in_batch + computed_h * in_cols,
+              ring_buf.data() + (computed_h % buf_rows) * out_width, in_cols,
+              out_width, window_cols, col_stride, pad_left, pw_full_start,
+              pw_full_end, lowest);
+        }
+        const int64_t r0 = h_start % buf_rows;
+        MaxReduceRows(
+            out_row, out_width, h_end - h_start, lowest,
+            [buf = ring_buf.data(), r0, buf_rows, out_width](int64_t k) {
+              int64_t r = r0 + k;
+              if (r >= buf_rows) r -= buf_rows;
+              return buf + r * out_width;
+            });
+      }
+    }
+  };
+
+  const DeviceBase::CpuWorkerThreads& worker_threads =
+      *(context->device()->tensorflow_cpu_worker_threads());
+  Shard(worker_threads.num_threads, worker_threads.workers,
+        params.tensor_in_batch, in_image_size, shard);
+}
+
+// Tracks [start, end): output indices whose pooling window covers input index
+// i; next_start/next_end are the next i where start/end increment.
+struct OutputRange {
+  int64_t start;
+  int64_t end;
+  int64_t next_start;
+  int64_t next_end;
+  int64_t stride;
+  int64_t out_size;
+
+  OutputRange(int64_t pad, int64_t window, int64_t stride_in,
+              int64_t out_size_in)
+      : stride(stride_in), out_size(out_size_in) {
+    start = pad < window ? 0 : (pad - window) / stride + 1;
+    const int64_t next_end_idx = pad / stride + 1;
+    end = std::min<int64_t>(next_end_idx, out_size);
+    next_start = start * stride + window - pad;
+    next_end = next_end_idx * stride - pad;
+  }
+
+  void Advance(int64_t next_i) {
+    if (next_i == next_start) {
+      ++start;
+      next_start += stride;
+    }
+    if (next_i == next_end) {
+      if (end < out_size) ++end;
+      next_end += stride;
+    }
+  }
+};
+
+// Updates dst[0..depth) with elementwise max(dst, src) via 16/4-wide tiles.
+template <typename T>
+void MaxAssign(T* __restrict dst, const T* __restrict src, int64_t depth) {
+  constexpr int64_t kTile16 = 16;
+  constexpr int64_t kTile4 = 4;
+  using Array16 = Eigen::Array<T, kTile16, 1>;
+  using Array4 = Eigen::Array<T, kTile4, 1>;
+  int64_t c = 0;
+  for (; c + kTile16 <= depth; c += kTile16) {
+    Eigen::Map<Array16> d(dst + c);
+    d = d.template cwiseMax<kMaxNaNPropagation>(
+        Eigen::Map<const Array16>(src + c));
+  }
+  for (; c + kTile4 <= depth; c += kTile4) {
+    Eigen::Map<Array4> d(dst + c);
+    d = d.template cwiseMax<kMaxNaNPropagation>(
+        Eigen::Map<const Array4>(src + c));
+  }
+  for (; c < depth; ++c) {
+    dst[c] = std::max(dst[c], src[c]);
+  }
+}
+
+// Multi-channel CPU max pool scattering each input pixel across its output
+// window range without per-pixel divisions.
+template <typename T>
+void SpatialMaxPoolDepthNCpuImpl(OpKernelContext* context, const T* in_data,
+                                 T* out_data, const PoolParameters& params) {
+  const int64_t in_rows = params.tensor_in_rows;
+  const int64_t in_cols = params.tensor_in_cols;
+  const int64_t out_height = params.out_height;
+  const int64_t out_width = params.out_width;
+  const int64_t depth = params.depth;
+  const T lowest = Eigen::NumTraits<T>::lowest();
+  const int64_t in_row_stride = in_cols * depth;
+  const int64_t in_image_size = in_rows * in_row_stride;
+  const int64_t out_image_size = out_height * out_width * depth;
+
+  const OutputRange h_range_init(params.pad_top, params.window_rows,
+                                 params.row_stride, out_height);
+  const OutputRange w_range_init(params.pad_left, params.window_cols,
+                                 params.col_stride, out_width);
+
+  auto shard = [=](int64_t start, int64_t limit) {
+    for (int64_t b = start; b < limit; ++b) {
+      const T* in_batch = in_data + b * in_image_size;
+      T* out_batch = out_data + b * out_image_size;
+      std::fill_n(out_batch, out_image_size, lowest);
+
+      OutputRange h_range = h_range_init;
+      for (int64_t h = 0; h < in_rows; ++h, h_range.Advance(h)) {
+        if (h_range.start >= h_range.end) continue;
+        OutputRange w_range = w_range_init;
+        const T* in_pixel = in_batch + h * in_row_stride;
+        for (int64_t w = 0; w < in_cols;
+             ++w, w_range.Advance(w), in_pixel += depth) {
+          if (w_range.start >= w_range.end) continue;
+          for (int64_t ph = h_range.start; ph < h_range.end; ++ph) {
+            T* out_pixel = out_batch + (ph * out_width + w_range.start) * depth;
+            for (int64_t pw = w_range.start; pw < w_range.end;
+                 ++pw, out_pixel += depth) {
+              MaxAssign(out_pixel, in_pixel, depth);
+            }
+          }
+        }
+      }
+    }
+  };
+
+  const DeviceBase::CpuWorkerThreads& worker_threads =
+      *(context->device()->tensorflow_cpu_worker_threads());
+  // TODO(andydavis) Consider sharding across batch x rows x cols.
+  // TODO(andydavis) Consider a higher resolution shard cost model.
+  Shard(worker_threads.num_threads, worker_threads.workers,
+        params.tensor_in_batch, in_image_size, shard);
+}
+
+}  // namespace
+
+template <typename T>
+void SpatialMaxPoolCpu(OpKernelContext* context, const Tensor& tensor_in,
+                       Tensor* output, const PoolParameters& params) {
+  using RawT = typename RawType<T>::type;
+  static_assert(sizeof(T) == sizeof(RawT), "RawType size mismatch");
+  const RawT* in_data =
+      reinterpret_cast<const RawT*>(tensor_in.flat<T>().data());
+  RawT* out_data = reinterpret_cast<RawT*>(output->flat<T>().data());
+  if (params.depth == 1) {
+    SpatialMaxPoolDepth1CpuImpl<RawT>(context, in_data, out_data,
+                                      output->NumElements(), params);
+  } else {
+    SpatialMaxPoolDepthNCpuImpl<RawT>(context, in_data, out_data, params);
+  }
+}
+
+#define INSTANTIATE_SPATIAL_MAX_POOL_CPU(T)                                   \
+  template void SpatialMaxPoolCpu<T>(OpKernelContext * context,               \
+                                     const Tensor& tensor_in, Tensor* output, \
+                                     const PoolParameters& params);
+TF_CALL_REAL_NUMBER_TYPES(INSTANTIATE_SPATIAL_MAX_POOL_CPU);
+INSTANTIATE_SPATIAL_MAX_POOL_CPU(quint8);
+INSTANTIATE_SPATIAL_MAX_POOL_CPU(qint8);
+#undef INSTANTIATE_SPATIAL_MAX_POOL_CPU
+
+}  // namespace pooling_internal
 
 #if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
 

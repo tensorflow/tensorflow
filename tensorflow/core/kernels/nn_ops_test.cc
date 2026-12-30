@@ -1165,6 +1165,22 @@ BM_MaxPoolFwdCPU(32, 112, 112, 64, 3, 3, 2, SAME, 4, "maxpool0_SAME");
 BM_MaxPoolFwdCPU(32, 56, 56, 192, 3, 3, 2, SAME, 4, "maxpool1_SAME");
 BM_MaxPoolFwdCPU(32, 28, 28, 352, 3, 3, 2, SAME, 4, "maxpool4_SAME");
 BM_MaxPoolFwdCPU(32, 14, 14, 576, 3, 3, 2, SAME, 4, "maxpool10_SAME");
+// Depth-1 shapes (e.g., heatmap NMS and 2D mask morphology).
+BM_MaxPoolFwdCPU(1, 87, 47, 1, 3, 3, 1, SAME, 1, "maxpool_d1_87x47_3x3_s1");
+BM_MaxPoolFwdCPU(1, 87, 47, 1, 5, 5, 1, SAME, 1, "maxpool_d1_87x47_5x5_s1");
+BM_MaxPoolFwdCPU(1, 87, 47, 1, 7, 7, 1, SAME, 1, "maxpool_d1_87x47_7x7_s1");
+BM_MaxPoolFwdCPU(1, 87, 47, 1, 3, 3, 2, SAME, 1, "maxpool_d1_87x47_3x3_s2");
+BM_MaxPoolFwdCPU(1, 256, 256, 1, 2, 2, 2, VALID, 1, "maxpool_d1_256_2x2_s2");
+BM_MaxPoolFwdCPU(1, 256, 256, 1, 3, 3, 1, SAME, 1, "maxpool_d1_256_3x3_s1");
+BM_MaxPoolFwdCPU(1, 256, 256, 1, 5, 5, 1, SAME, 1, "maxpool_d1_256_5x5_s1");
+BM_MaxPoolFwdCPU(8, 128, 128, 1, 3, 3, 1, SAME, 4, "maxpool_d1_b8_128_3x3_s1");
+// Multi-channel shapes across small, medium, and large depths.
+BM_MaxPoolFwdCPU(1, 87, 47, 4, 3, 3, 1, SAME, 1, "maxpool_d4_87x47_3x3_s1");
+BM_MaxPoolFwdCPU(1, 87, 47, 16, 3, 3, 1, SAME, 1, "maxpool_d16_87x47_3x3_s1");
+BM_MaxPoolFwdCPU(1, 128, 128, 16, 2, 2, 2, VALID, 1, "maxpool_d16_128_2x2_s2");
+BM_MaxPoolFwdCPU(1, 56, 56, 64, 3, 3, 2, SAME, 1, "maxpool_d64_56_3x3_s2");
+BM_MaxPoolFwdCPU(1, 28, 28, 192, 3, 3, 1, SAME, 1, "maxpool_d192_28_3x3_s1");
+BM_MaxPoolFwdCPU(1, 14, 14, 576, 3, 3, 1, SAME, 1, "maxpool_d576_14_3x3_s1");
 
 static void BM_MaxPoolBk(::testing::benchmark::State& state, int batch_size,
                          int rows, int cols, int depth, int kernel_rows,
