@@ -582,10 +582,19 @@ absl::StatusOr<TritonKernelSource> LowerTritonToLlvmDialect(
     }
   }
   const bool enable_pdl = IsPdlEnabled(hlo_config.debug_options(), gpu_cc);
-  CreateTritonXlaPipeline(&pm, gpu_cc, /*rewrite_int4=*/is_xla_fusion,
-                          block_level_parameters.is_tma_allowed, num_stages,
-                          block_level_parameters.is_warp_specialization_allowed,
-                          enable_pdl);
+  CreateTritonXlaPipeline(
+      &pm, gpu_cc,
+      {
+          .rewrite_int4 = is_xla_fusion,
+          .allow_tma = block_level_parameters.is_tma_allowed,
+          .num_stages = num_stages,
+          .warp_specialization_allowed =
+              block_level_parameters.is_warp_specialization_allowed,
+          .enable_pdl = enable_pdl,
+          .poison_oob_loads =
+              hlo_config.debug_options()
+                  .xla_gpu_unsupported_triton_poison_oob_loads(),
+      });
 
   CreateTritonPipeline(&pm, gpu_cc, num_warps, num_ctas, num_stages,
                        block_level_parameters.mfma_size,

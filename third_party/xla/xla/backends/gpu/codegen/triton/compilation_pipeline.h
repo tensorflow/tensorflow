@@ -21,12 +21,22 @@ limitations under the License.
 
 namespace xla::gpu {
 
+struct TritonXlaPipelineOptions {
+  bool rewrite_int4 = false;
+  bool allow_tma = false;
+  int num_stages = 1;
+  bool warp_specialization_allowed = false;
+  bool enable_pdl = false;
+  // For testing only: fill out-of-bounds lanes of masked loads with a poison
+  // value instead of zero.
+  bool poison_oob_loads = false;
+};
+
 // Adds TritonXLA passes to the pipeline.
 void CreateTritonXlaPipeline(
     mlir::OpPassManager* pm,
-    const stream_executor::GpuComputeCapability& gpu_cc, bool rewrite_int4,
-    bool allow_tma, int num_stages, bool warp_specialization_allowed,
-    bool enable_pdl);
+    const stream_executor::GpuComputeCapability& gpu_cc,
+    const TritonXlaPipelineOptions& options = {});
 
 // Creates a Triton compilation pipeline. `mfma_size` and `kpack` are ROCm only.
 void CreateTritonPipeline(mlir::OpPassManager* pm,

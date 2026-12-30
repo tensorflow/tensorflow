@@ -171,7 +171,8 @@ struct ExtractTmaInfoPass
                 tma_descriptor_attr.getTileStrides(),
                 tma_descriptor_attr.getLayout(),
                 tma_descriptor_attr.getElementByteSize(),
-                SwizzleModeAttr::get(&getContext(), swizzle_mode.value())));
+                SwizzleModeAttr::get(&getContext(), swizzle_mode.value()),
+                tma_descriptor_attr.getFloatOobFill()));
       }
     });
   }

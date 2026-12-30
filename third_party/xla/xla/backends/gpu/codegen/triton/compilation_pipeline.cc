@@ -26,6 +26,7 @@ limitations under the License.
 #include "xla/codegen/emitters/transforms/passes.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/gpu_compute_capability.h"
 #include "xla/stream_executor/rocm/rocm_compute_capability.h"
 #include "xla/stream_executor/sycl/oneapi_compute_capability.h"
 
@@ -33,9 +34,8 @@ namespace xla::gpu {
 
 void CreateTritonXlaPipeline(
     mlir::OpPassManager* pm,
-    const stream_executor::GpuComputeCapability& gpu_cc, bool rewrite_int4,
-    bool allow_tma, int num_stages, bool warp_specialization_allowed,
-    bool enable_pdl) {
+    const stream_executor::GpuComputeCapability& gpu_cc,
+    const TritonXlaPipelineOptions& options) {
   pm->addPass(mlir::triton::xla::createTritonXLASqueezeDimsPass());
   pm->addPass(mlir::triton::xla::createTritonXLAFoldTransposePass());
   pm->addPass(mlir::triton::xla::createTritonXLALowerXTilePass());
@@ -44,7 +44,7 @@ void CreateTritonXlaPipeline(
   pm->addPass(mlir::triton::xla::createTritonXLALowerGetTidPass());
   mlir::triton::xla::StableHLOLowerToTritonPassOptions stablehlo_raw_options;
   stablehlo_raw_options.warp_specialization_allowed_ =
-      warp_specialization_allowed;
+      options.warp_specialization_allowed;
   pm->addPass(mlir::triton::xla::createStableHLOLowerToTritonPass(
       stablehlo_raw_options));
   pm->addPass(mlir::triton::xla::createTritonXLAFoldReshapeAroundForLoopPass());
@@ -59,25 +59,27 @@ void CreateTritonXlaPipeline(
   auto* rocm_cc = gpu_cc.rocm_compute_capability();
   bool rocm_supports_tdm = rocm_cc != nullptr && rocm_cc->has_tdm_support();
 
-  if (rewrite_int4) {
-    mlir::triton::xla::LoadInt4RewritePassOptions options;
-    options.enable_bf16x2_ = is_at_least_hopper;
-    pm->addPass(mlir::triton::xla::createLoadInt4RewritePass(options));
+  if (options.rewrite_int4) {
+    mlir::triton::xla::LoadInt4RewritePassOptions load_int4_options;
+    load_int4_options.enable_bf16x2_ = is_at_least_hopper;
+    pm->addPass(
+        mlir::triton::xla::createLoadInt4RewritePass(load_int4_options));
   }
 
-  if (enable_pdl) {
+  if (options.enable_pdl) {
     pm->addPass(createInsertPDLPass());
   }
   pm->addPass(
       mlir::triton::xla::createTritonXLACollapseContiguousMinorDimsPass());
   mlir::triton::xla::TritonXLAExtractInsertToTritonPassOptions
       extract_insert_options;
-  extract_insert_options.allow_tma_ = allow_tma && is_at_least_hopper;
+  extract_insert_options.allow_tma_ = options.allow_tma && is_at_least_hopper;
   extract_insert_options.allow_tdm_ = rocm_supports_tdm;
-  extract_insert_options.num_stages_ = num_stages;
+  extract_insert_options.num_stages_ = options.num_stages;
+  extract_insert_options.poison_oob_loads_ = options.poison_oob_loads;
   pm->addPass(mlir::triton::xla::createTritonXLAExtractInsertToTritonPass(
       extract_insert_options));
-  if (enable_pdl) {
+  if (options.enable_pdl) {
     pm->addPass(createLowerPdlWaitPass());
   }
 

@@ -29,7 +29,9 @@ namespace xla::gpu {
 absl::StatusOr<stream_executor::gpu::TmaDescriptor> CreateTmaDescriptor(
     llvm::ArrayRef<int64_t> global_shape, llvm::ArrayRef<int64_t> tile_shape,
     llvm::ArrayRef<int64_t> tile_strides, llvm::ArrayRef<int64_t> layout,
-    int element_byte_size, mlir::triton::xla::SwizzleMode swizzle_mode);
+    int element_byte_size, mlir::triton::xla::SwizzleMode swizzle_mode,
+    mlir::triton::xla::FloatOobFill float_oob_fill =
+        mlir::triton::xla::FloatOobFill::kNone);
 
 }  // namespace xla::gpu
 

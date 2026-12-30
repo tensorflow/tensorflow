@@ -2272,7 +2272,15 @@ message DebugOptions {
   // updated in place, or an operand of a custom call, dot or convolution).
   optional bool xla_gpu_experimental_while_loop_sink_broadcast_constants = 601;
 
-  // Next id: 605
+  // Internal testing flag. If true, masked Triton tile loads fill
+  // out-of-bounds lanes with a poison value instead of zero: NaN for floats
+  // and a non-zero pattern for integers. This makes a missing mask on a
+  // consumer of a padded tile (for example a reduction) visible in tests. Do
+  // not use in production, as it can change results of code that relies on
+  // zero padding and can disable some TMA loads.
+  optional bool xla_gpu_unsupported_triton_poison_oob_loads = 605;
+
+  // Next id: 606
 
   // Extra options to pass to the compilation backend (e.g. LLVM); specific
   // interpretation of these values is left to the backend.

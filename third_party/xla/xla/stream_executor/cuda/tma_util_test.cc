@@ -36,6 +36,22 @@ TEST(TmaUtilTest, GetTensorMapDataTypeReturnsCorrectDataType) {
               absl_testing::IsOkAndHolds(CU_TENSOR_MAP_DATA_TYPE_UINT64));
 }
 
+TEST(TmaUtilTest, GetTensorMapDataTypeWithNanOobFillReturnsFloatDataType) {
+  constexpr auto kNanFill = TmaDescriptor::TmaFloatOobFill::kNanRequestZeroFma;
+  EXPECT_THAT(GetTensorMapDataType(2, kNanFill),
+              absl_testing::IsOkAndHolds(CU_TENSOR_MAP_DATA_TYPE_BFLOAT16));
+  EXPECT_THAT(GetTensorMapDataType(4, kNanFill),
+              absl_testing::IsOkAndHolds(CU_TENSOR_MAP_DATA_TYPE_FLOAT32));
+  EXPECT_THAT(GetTensorMapDataType(8, kNanFill),
+              absl_testing::IsOkAndHolds(CU_TENSOR_MAP_DATA_TYPE_FLOAT64));
+}
+
+TEST(TmaUtilTest, GetTensorMapDataTypeWithNanOobFillRejectsOneByteElements) {
+  EXPECT_THAT(GetTensorMapDataType(
+                  1, TmaDescriptor::TmaFloatOobFill::kNanRequestZeroFma),
+              absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
 TEST(TmaUtilTest, GetTensorMapDataTypeFailsGracefully) {
   EXPECT_THAT(GetTensorMapDataType(0),
               absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));

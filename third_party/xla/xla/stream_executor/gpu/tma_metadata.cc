@@ -216,6 +216,11 @@ absl::StatusOr<TmaDescriptor> TmaDescriptor::Create(
     return absl::InvalidArgumentError(
         absl::StrFormat("unsupported element size: %d", element_byte_width));
   }
+  if (float_oob_fill == TmaFloatOobFill::kNanRequestZeroFma &&
+      element_byte_width == 1) {
+    return absl::InvalidArgumentError(
+        "unsupported element size for NaN out-of-bounds fill: 1");
+  }
 
   ABSL_RETURN_IF_ERROR(ValidateRank(global_dims, global_strides, box_dims,
                                element_strides, interleave));
@@ -476,7 +481,8 @@ bool IsTmaAvailableForDevice(
 // - The minor dimension must be contiguous. i.e. its tile stride must be 1.
 // - Global strides (in bytes) must be divisible by 16 and < 2^40.
 // - The tile shape must be less than 256 in every dimension.
-// - The element byte size must be 1, 2, 4, or 8.
+// - The element byte size must be 1, 2, 4, or 8 (2, 4, or 8 when
+//   `float_oob_fill` is `kNanRequestZeroFma`).
 // - Tile strides must be non-zero and <= 8.
 // See source:
 // https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__TENSOR__MEMORY.html
@@ -484,7 +490,8 @@ absl::Status IsTmaCompatible(absl::Span<const int64_t> global_shape,
                              absl::Span<const int64_t> tile_shape,
                              absl::Span<const int64_t> tile_strides,
                              absl::Span<const int64_t> minor_to_major_layout,
-                             int element_byte_size) {
+                             int element_byte_size,
+                             TmaDescriptor::TmaFloatOobFill float_oob_fill) {
   llvm::SmallVector<uint64_t, 5> normalized_global_shape;
   for (auto layout_dim : minor_to_major_layout) {
     normalized_global_shape.push_back(global_shape[layout_dim]);
@@ -521,13 +528,13 @@ absl::Status IsTmaCompatible(absl::Span<const int64_t> global_shape,
   const TmaDescriptor::TmaL2Promotion default_l2_promotion =
       TmaDescriptor::TmaL2Promotion::kNone;
 
-  // Attempt to construct a TmaDescriptor with the default values. If this
-  // fails, then TMA is not compatible.
+  // Attempt to construct a TmaDescriptor with the default values for
+  // unspecified options. If this fails, then TMA is not compatible.
   ABSL_ASSIGN_OR_RETURN(auto tma_desc,
                    TmaDescriptor::Create(
                        normalized_global_shape, global_strides, box_dims,
                        element_strides, element_byte_size, default_interleave,
-                       default_swizzle, default_l2_promotion));
+                       default_swizzle, default_l2_promotion, float_oob_fill));
 
   return absl::OkStatus();
 }

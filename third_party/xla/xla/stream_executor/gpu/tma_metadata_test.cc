@@ -34,6 +34,7 @@ namespace {
 
 using absl::StatusCode;
 using testing::HasSubstr;
+using ::testing::Property;
 using tsl::proto_testing::EqualsProto;
 
 TEST(TmaMetadataTest, CreateValidTmaInfoReturnsOk) {
@@ -407,6 +408,93 @@ TEST(TmaMetadataTest, ProtoSerializationDeserialization) {
                        TmaMetadata::FromProto(metadata_proto));
   EXPECT_THAT(metadata.ToProto(), EqualsProto(metadata_proto));
 }
+
+TEST(TmaMetadataTest, CreateWithNoFloatOobFillAcceptsOneByteElements) {
+  EXPECT_THAT(TmaDescriptor::Create(
+                  /*global_dims=*/{128, 64},
+                  /*global_strides=*/{128},
+                  /*box_dims=*/{16, 16},
+                  /*element_strides=*/{1, 1},
+                  /*element_byte_width=*/1,
+                  /*interleave=*/TmaDescriptor::TmaInterleave::kNone,
+                  /*swizzle=*/TmaDescriptor::TmaSwizzle::kNone,
+                  /*l2_promotion=*/TmaDescriptor::TmaL2Promotion::kNone,
+                  /*float_oob_fill=*/TmaDescriptor::TmaFloatOobFill::kNone),
+              absl_testing::IsOkAndHolds(
+                  Property("float_oob_fill", &TmaDescriptor::float_oob_fill,
+                           TmaDescriptor::TmaFloatOobFill::kNone)));
+}
+
+TEST(TmaMetadataTest, CreateWithNanOobFillRejectsOneByteElements) {
+  EXPECT_THAT(
+      TmaDescriptor::Create(
+          /*global_dims=*/{128, 64},
+          /*global_strides=*/{128},
+          /*box_dims=*/{16, 16},
+          /*element_strides=*/{1, 1},
+          /*element_byte_width=*/1,
+          /*interleave=*/TmaDescriptor::TmaInterleave::kNone,
+          /*swizzle=*/TmaDescriptor::TmaSwizzle::kNone,
+          /*l2_promotion=*/TmaDescriptor::TmaL2Promotion::kNone,
+          /*float_oob_fill=*/
+          TmaDescriptor::TmaFloatOobFill::kNanRequestZeroFma),
+      absl_testing::StatusIs(
+          StatusCode::kInvalidArgument,
+          HasSubstr("unsupported element size for NaN out-of-bounds fill: 1")));
+}
+
+TEST(TmaMetadataTest, IsTmaCompatibleWithNoFloatOobFillAcceptsOneByteElements) {
+  EXPECT_THAT(
+      IsTmaCompatible(/*global_shape=*/{64, 128}, /*tile_shape=*/{16, 16},
+                      /*tile_strides=*/{1, 1}, /*minor_to_major_layout=*/{1, 0},
+                      /*element_byte_size=*/1,
+                      TmaDescriptor::TmaFloatOobFill::kNone),
+      absl_testing::IsOk());
+}
+
+TEST(TmaMetadataTest, IsTmaCompatibleWithNanOobFillRejectsOneByteElements) {
+  EXPECT_THAT(
+      IsTmaCompatible(/*global_shape=*/{64, 128}, /*tile_shape=*/{16, 16},
+                      /*tile_strides=*/{1, 1}, /*minor_to_major_layout=*/{1, 0},
+                      /*element_byte_size=*/1,
+                      TmaDescriptor::TmaFloatOobFill::kNanRequestZeroFma),
+      absl_testing::StatusIs(
+          StatusCode::kInvalidArgument,
+          HasSubstr("unsupported element size for NaN out-of-bounds fill: 1")));
+}
+
+class TmaFloatOobFillElementSizeTest : public ::testing::TestWithParam<int> {};
+
+TEST_P(TmaFloatOobFillElementSizeTest, CreateWithNanOobFillAcceptsValidSize) {
+  const int element_byte_width = GetParam();
+  EXPECT_THAT(TmaDescriptor::Create(
+                  /*global_dims=*/{128, 64},
+                  /*global_strides=*/
+                  {static_cast<uint64_t>(128 * element_byte_width)},
+                  /*box_dims=*/{16, 16},
+                  /*element_strides=*/{1, 1}, element_byte_width,
+                  /*interleave=*/TmaDescriptor::TmaInterleave::kNone,
+                  /*swizzle=*/TmaDescriptor::TmaSwizzle::kNone,
+                  /*l2_promotion=*/TmaDescriptor::TmaL2Promotion::kNone,
+                  /*float_oob_fill=*/
+                  TmaDescriptor::TmaFloatOobFill::kNanRequestZeroFma),
+              absl_testing::IsOkAndHolds(Property(
+                  "float_oob_fill", &TmaDescriptor::float_oob_fill,
+                  TmaDescriptor::TmaFloatOobFill::kNanRequestZeroFma)));
+}
+
+TEST_P(TmaFloatOobFillElementSizeTest,
+       IsTmaCompatibleWithNanOobFillAcceptsValidSize) {
+  EXPECT_THAT(
+      IsTmaCompatible(/*global_shape=*/{64, 128}, /*tile_shape=*/{16, 16},
+                      /*tile_strides=*/{1, 1}, /*minor_to_major_layout=*/{1, 0},
+                      /*element_byte_size=*/GetParam(),
+                      TmaDescriptor::TmaFloatOobFill::kNanRequestZeroFma),
+      absl_testing::IsOk());
+}
+
+INSTANTIATE_TEST_SUITE_P(ValidSizes, TmaFloatOobFillElementSizeTest,
+                         ::testing::Values(2, 4, 8));
 
 }  // namespace
 }  // namespace stream_executor::gpu

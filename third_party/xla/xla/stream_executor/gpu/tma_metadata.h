@@ -192,12 +192,15 @@ struct TmaMetadata {
 bool IsTmaAvailableForDevice(
     const stream_executor::DeviceDescription& device_info);
 
-// Checks TMA's physical constraints for the given tensor and tile properties.
+// Checks TMA's physical constraints for the given tensor, tile, and
+// out-of-bounds fill properties.
 absl::Status IsTmaCompatible(absl::Span<const int64_t> global_shape,
                              absl::Span<const int64_t> tile_shape,
                              absl::Span<const int64_t> tile_strides,
                              absl::Span<const int64_t> minor_to_major_layout,
-                             int element_byte_size);
+                             int element_byte_size,
+                             TmaDescriptor::TmaFloatOobFill float_oob_fill =
+                                 TmaDescriptor::TmaFloatOobFill::kNone);
 
 }  // namespace gpu
 }  // namespace stream_executor

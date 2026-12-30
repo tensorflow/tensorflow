@@ -31,6 +31,8 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/strings/str_format.h"
 #include "absl/types/span.h"
+#include "llvm/ADT/APFloat.h"
+#include "llvm/ADT/APInt.h"
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
@@ -43,6 +45,7 @@ limitations under the License.
 #include "mlir/IR/AffineMap.h"
 #include "mlir/IR/Attributes.h"
 #include "mlir/IR/Builders.h"
+#include "mlir/IR/BuiltinAttributeInterfaces.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/BuiltinTypeInterfaces.h"
@@ -143,12 +146,17 @@ bool IsMajorToMinorIgnoringUnitDims(ArrayRef<int64_t> shape,
 //      minor tile dimension (in bytes) must be divisible by 16, it is
 //      sufficient to check that the offset in the minor dimension (in bytes) is
 //      divisible by 16.
-bool CanUseTma(Operation* op, bool allow_tma, int num_stages,
-               const ArrayRef<int64_t>& original_shape,
-               const ArrayRef<int64_t>& tile_shape,
-               const ArrayRef<int64_t>& tile_strides, ValueRange offsets,
-               const TypedValue<PointerType>& pointer,
-               const ArrayRef<int64_t>& minor_to_major_layout) {
+//
+// Compatibility is checked with `float_oob_fill` (for example, NaN
+// out-of-bounds fill rejects 1-byte elements since there is no 1-byte float
+// TMA data type).
+bool CanUseTma(
+    Operation* op, bool allow_tma, int num_stages,
+    const ArrayRef<int64_t>& original_shape,
+    const ArrayRef<int64_t>& tile_shape, const ArrayRef<int64_t>& tile_strides,
+    ValueRange offsets, const TypedValue<PointerType>& pointer,
+    const ArrayRef<int64_t>& minor_to_major_layout,
+    stream_executor::gpu::TmaDescriptor::TmaFloatOobFill float_oob_fill) {
   if (!allow_tma) {
     return false;
   }
@@ -200,7 +208,7 @@ bool CanUseTma(Operation* op, bool allow_tma, int num_stages,
                      canonical_tile_strides.size()),
       absl::MakeSpan(minor_to_major_layout.data(),
                      minor_to_major_layout.size()),
-      element_byte_size);
+      element_byte_size, float_oob_fill);
   if (!tma_compatibilty_status.ok()) {
     VLOG(1) << "TMA is not compatible for this argument. Reason: "
             << tma_compatibilty_status.message();
@@ -230,7 +238,8 @@ void AddTmaAttributes(ImplicitLocOpBuilder& builder,
                       const ArrayRef<int64_t>& original_shape,
                       const ArrayRef<int64_t>& layout,
                       const ArrayRef<int64_t>& tile_shape,
-                      const ArrayRef<int64_t>& tile_strides) {
+                      const ArrayRef<int64_t>& tile_strides,
+                      FloatOobFill float_oob_fill = FloatOobFill::kNone) {
   auto block_arg = mlir::dyn_cast<BlockArgument>(pointer);
   auto func_op =
       mlir::dyn_cast<func::FuncOp>(block_arg.getOwner()->getParentOp());
@@ -243,7 +252,8 @@ void AddTmaAttributes(ImplicitLocOpBuilder& builder,
       block_arg.getArgNumber(), "tt.tma_descriptor",
       builder.getAttr<TmaDescriptorAttr>(
           original_shape, tile_shape, tile_strides, layout,
-          pointer.getType().getPointeeType().getIntOrFloatBitWidth() / 8));
+          pointer.getType().getPointeeType().getIntOrFloatBitWidth() / 8,
+          float_oob_fill));
 }
 
 // Rewrite func.func to tt.func.
@@ -332,14 +342,42 @@ class RewriteFuncOp : public mlir::OpRewritePattern<func::FuncOp> {
   }
 };
 
+// Returns the value that fills the out-of-bounds lanes of a masked load. It is
+// zero, unless `poison` is true. Then it is a value that a correct consumer
+// must mask away: NaN for floats (the largest finite value if the type has no
+// NaN), true for i1, and the repeated byte 0x5A for other integers.
+mlir::TypedAttr GetOobFillValue(mlir::Builder& builder, mlir::Type element_type,
+                                bool poison) {
+  if (!poison) {
+    return builder.getZeroAttr(element_type);
+  }
+  if (auto float_type = mlir::dyn_cast<mlir::FloatType>(element_type)) {
+    const llvm::fltSemantics& semantics = float_type.getFloatSemantics();
+    return builder.getFloatAttr(float_type,
+                                llvm::APFloat::semanticsHasNaN(semantics)
+                                    ? llvm::APFloat::getNaN(semantics)
+                                    : llvm::APFloat::getLargest(semantics));
+  }
+  auto int_type = mlir::cast<mlir::IntegerType>(element_type);
+  const unsigned width = int_type.getWidth();
+  if (width == 1) {
+    return builder.getIntegerAttr(int_type, 1);
+  }
+  llvm::APInt pattern =
+      llvm::APInt::getSplat(std::max(width, 8u), llvm::APInt(8, 0x5A));
+  return builder.getIntegerAttr(int_type, pattern.zextOrTrunc(width));
+}
+
 class RewriteExtract : public mlir::OpRewritePattern<ExtractOp> {
  public:
   RewriteExtract(mlir::MLIRContext* context, bool allow_tma, bool allow_tdm,
-                 int num_stages)
+                 int num_stages, bool poison_oob_loads)
       : OpRewritePattern(context),
         allow_tma_(allow_tma),
-        allow_tdm_(allow_tdm),
-        num_stages_(num_stages) {}
+        // TDM can fill out-of-bounds elements only with zero.
+        allow_tdm_(allow_tdm && !poison_oob_loads),
+        num_stages_(num_stages),
+        poison_oob_loads_(poison_oob_loads) {}
   using OpRewritePattern::OpRewritePattern;
 
  private:
@@ -366,15 +404,23 @@ class RewriteExtract : public mlir::OpRewritePattern<ExtractOp> {
     auto sizes = op.getStaticSizes();
     auto strides = to_vector(op.getStaticStrides());
 
+    const auto tma_float_oob_fill =
+        poison_oob_loads_
+            ? stream_executor::gpu::TmaDescriptor::TmaFloatOobFill::
+                  kNanRequestZeroFma
+            : stream_executor::gpu::TmaDescriptor::TmaFloatOobFill::kNone;
     if (CanUseTma(op, allow_tma_, num_stages_, src_shape, sizes, strides,
-                  offsets, op.getSrc(), src_layout)) {
+                  offsets, op.getSrc(), src_layout, tma_float_oob_fill)) {
       if (auto result = CanonicalizeTileStrides(strides, sizes, src_shape);
           !result.ok()) {
         return rewriter.notifyMatchFailure(op, result.message());
       }
 
+      const FloatOobFill float_oob_fill = poison_oob_loads_
+                                              ? FloatOobFill::kNanRequestZeroFma
+                                              : FloatOobFill::kNone;
       AddTmaAttributes(builder, op.getSrc(), src_shape, src_layout, sizes,
-                       strides);
+                       strides, float_oob_fill);
 
       auto ordered_offsets = xtriton::GetMajorToMinorOrder(offsets, src_layout);
       auto ordered_sizes = xtriton::GetMajorToMinorOrder(sizes, src_layout);
@@ -487,8 +533,11 @@ class RewriteExtract : public mlir::OpRewritePattern<ExtractOp> {
     Value other;
     if (mask) {
       other = arith::ConstantOp::create(
-          builder, builder.getZeroAttr(RankedTensorType::get(
-                       tile_shape, tile_type.getElementType())));
+          builder,
+          DenseElementsAttr::get(
+              RankedTensorType::get(tile_shape, tile_type.getElementType()),
+              GetOobFillValue(builder, tile_type.getElementType(),
+                              poison_oob_loads_)));
     }
     auto load = LoadOp::create(builder, ptr, mask, other,
                                /*isVolatile=*/false);
@@ -499,6 +548,7 @@ class RewriteExtract : public mlir::OpRewritePattern<ExtractOp> {
   const bool allow_tma_;
   const bool allow_tdm_;
   const int num_stages_;
+  const bool poison_oob_loads_;
 };
 
 class RewriteInsert : public mlir::OpRewritePattern<InsertOp> {
@@ -545,8 +595,10 @@ class RewriteInsert : public mlir::OpRewritePattern<InsertOp> {
 
     const bool has_upper_bounds = !op.getUpperBounds().empty();
     if (!has_upper_bounds &&
-        CanUseTma(op, allow_tma_, num_stages_, dst_shape, sizes, strides,
-                  offsets, op.getDst(), dst_layout)) {
+        CanUseTma(
+            op, allow_tma_, num_stages_, dst_shape, sizes, strides, offsets,
+            op.getDst(), dst_layout,
+            stream_executor::gpu::TmaDescriptor::TmaFloatOobFill::kNone)) {
       if (auto result = CanonicalizeTileStrides(strides, sizes, dst_shape);
           !result.ok()) {
         return rewriter.notifyMatchFailure(op, result.message());
@@ -640,9 +692,11 @@ class TritonXLAExtractInsertToTritonPass
   void runOnOperation() override {
     mlir::MLIRContext* mlir_context = &getContext();
     mlir::RewritePatternSet patterns(mlir_context);
-    patterns.add<RewriteExtract, RewriteInsert>(
-        mlir_context, allow_tma_.getValue(), allow_tdm_.getValue(),
-        num_stages_.getValue());
+    patterns.add<RewriteExtract>(mlir_context, allow_tma_.getValue(),
+                                 allow_tdm_.getValue(), num_stages_.getValue(),
+                                 poison_oob_loads_.getValue());
+    patterns.add<RewriteInsert>(mlir_context, allow_tma_.getValue(),
+                                allow_tdm_.getValue(), num_stages_.getValue());
     if (mlir::failed(
             mlir::applyPatternsGreedily(getOperation(), std::move(patterns)))) {
       return signalPassFailure();

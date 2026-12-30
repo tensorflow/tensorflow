@@ -13,7 +13,11 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include <optional>
+
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/StringRef.h"
+#include "llvm/Support/SMLoc.h"
 #include "mlir/Dialect/Utils/IndexingUtils.h"
 #include "mlir/IR/Attributes.h"
 #include "mlir/IR/BuiltinAttributes.h"
@@ -35,31 +39,33 @@ static mlir::ParseResult parseI64ArrayAttr(mlir::AsmParser& parser,
   return mlir::success();
 }
 
-ParseResult ParseOptionalSwizzleMode(mlir::AsmParser& parser,
-                                     SwizzleModeAttr& swizzle_mode) {
-  if (parser.parseOptionalComma()) {
-    // If there is no comma, we don't have a swizzle mode, but it's still valid.
-    swizzle_mode = nullptr;
-    return mlir::success();
-  }
-  StringAttr swizzle_mode_str;
-  if (parser.parseKeyword("swizzle_mode") || parser.parseEqual() ||
-      parser.parseAttribute(swizzle_mode_str)) {
+template <typename EnumT, typename SymbolizeFn>
+static mlir::ParseResult parseOptionalEnumParam(mlir::AsmParser& parser,
+                                                llvm::SMLoc kw_loc,
+                                                llvm::StringRef name,
+                                                SymbolizeFn symbolize,
+                                                std::optional<EnumT>& out) {
+  if (out.has_value()) {
+    parser.emitError(kw_loc, "duplicate '") << name << "' parameter";
     return mlir::failure();
   }
-  auto maybe_swizzle_mode = symbolizeSwizzleMode(swizzle_mode_str);
-  if (!maybe_swizzle_mode.has_value()) {
+  llvm::SMLoc val_loc = parser.getCurrentLocation();
+  StringAttr value_str;
+  if (parser.parseAttribute(value_str)) {
     return mlir::failure();
   }
-  swizzle_mode =
-      SwizzleModeAttr::get(parser.getContext(), maybe_swizzle_mode.value());
+  std::optional<EnumT> value = symbolize(value_str.getValue());
+  if (!value.has_value()) {
+    parser.emitError(val_loc, "invalid ") << name << ": " << value_str;
+    return mlir::failure();
+  }
+  out = *value;
   return mlir::success();
 }
 
 Attribute TmaDescriptorAttr::parse(mlir::AsmParser& parser, mlir::Type) {
   int element_byte_size;
   DenseI64ArrayAttr global_shape, tile_shape, tile_strides, layout;
-  SwizzleModeAttr swizzle_mode = nullptr;
 
   if (parser.parseLess() || parser.parseKeyword("global_shape") ||
       parser.parseEqual() || parseI64ArrayAttr(parser, global_shape) ||
@@ -70,15 +76,50 @@ Attribute TmaDescriptorAttr::parse(mlir::AsmParser& parser, mlir::Type) {
       parser.parseComma() || parser.parseKeyword("layout") ||
       parser.parseEqual() || parseI64ArrayAttr(parser, layout) ||
       parser.parseComma() || parser.parseKeyword("element_byte_size") ||
-      parser.parseEqual() || parser.parseInteger(element_byte_size) ||
-      ParseOptionalSwizzleMode(parser, swizzle_mode) || parser.parseGreater()) {
+      parser.parseEqual() || parser.parseInteger(element_byte_size)) {
     return {};
   }
 
-  return TmaDescriptorAttr::get(parser.getContext(), global_shape.asArrayRef(),
-                                tile_shape.asArrayRef(),
-                                tile_strides.asArrayRef(), layout.asArrayRef(),
-                                element_byte_size, swizzle_mode);
+  std::optional<SwizzleMode> swizzle_mode;
+  std::optional<FloatOobFill> float_oob_fill;
+  while (mlir::succeeded(parser.parseOptionalComma())) {
+    llvm::SMLoc kw_loc = parser.getCurrentLocation();
+    llvm::StringRef keyword;
+    if (parser.parseKeyword(&keyword) || parser.parseEqual()) {
+      return {};
+    }
+    if (keyword == "swizzle_mode") {
+      if (mlir::failed(parseOptionalEnumParam(
+              parser, kw_loc, keyword,
+              [](llvm::StringRef s) { return symbolizeSwizzleMode(s); },
+              swizzle_mode))) {
+        return {};
+      }
+    } else if (keyword == "float_oob_fill") {
+      if (mlir::failed(parseOptionalEnumParam(
+              parser, kw_loc, keyword,
+              [](llvm::StringRef s) { return symbolizeFloatOobFill(s); },
+              float_oob_fill))) {
+        return {};
+      }
+    } else {
+      parser.emitError(kw_loc, "unknown parameter '")
+          << keyword << "' in tma_descriptor";
+      return {};
+    }
+  }
+
+  if (parser.parseGreater()) {
+    return {};
+  }
+
+  SwizzleModeAttr swizzle_mode_attr =
+      swizzle_mode ? SwizzleModeAttr::get(parser.getContext(), *swizzle_mode)
+                   : nullptr;
+  return TmaDescriptorAttr::get(
+      parser.getContext(), global_shape.asArrayRef(), tile_shape.asArrayRef(),
+      tile_strides.asArrayRef(), layout.asArrayRef(), element_byte_size,
+      swizzle_mode_attr, float_oob_fill.value_or(FloatOobFill::kNone));
 }
 
 void TmaDescriptorAttr::print(mlir::AsmPrinter& printer) const {
@@ -94,6 +135,10 @@ void TmaDescriptorAttr::print(mlir::AsmPrinter& printer) const {
   if (getSwizzleMode()) {
     printer << ", swizzle_mode = \""
             << stringifySwizzleMode(getSwizzleMode().getValue()) << "\"";
+  }
+  if (getFloatOobFill() != FloatOobFill::kNone) {
+    printer << ", float_oob_fill = \""
+            << stringifyFloatOobFill(getFloatOobFill()) << "\"";
   }
   printer << ">";
 }

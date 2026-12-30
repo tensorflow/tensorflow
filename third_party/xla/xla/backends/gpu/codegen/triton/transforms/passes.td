@@ -32,6 +32,11 @@ def TritonXLAExtractInsertToTritonPass : Pass<"triton-xla-extract-insert-to-trit
            "Whether to permit lowering to TDM (device-side tensor descriptors).">,
     Option<"num_stages_", "num_stages", "int", "1",
            "Number of stages for pipelining.">,
+    Option<"poison_oob_loads_", "poison_oob_loads", "bool", "false",
+           "For testing only. Fill out-of-bounds lanes of masked loads with "
+           "a poison value (NaN for floats, a non-zero pattern for integers) "
+           "instead of zero. Disables TMA loads of 1-byte elements and TDM "
+           "loads, because they can only fill with zero.">,
   ];
   let dependentDialects = [
     "triton::TritonDialect",

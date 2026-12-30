@@ -633,6 +633,7 @@ DebugOptions DefaultDebugOptionsIgnoringFlags() {
   opts.set_xla_gpu_enable_nontemporal_hints(false);
   opts.set_xla_gpu_disable_layout_normalization(false);
   opts.set_xla_gpu_experimental_while_loop_sink_broadcast_constants(false);
+  opts.set_xla_gpu_unsupported_triton_poison_oob_loads(false);
   opts.set_xla_gpu_async_copy_min_bytes(-1);
 
   // Disable float checks.
@@ -4167,6 +4168,15 @@ void MakeDebugOptionsFlags(std::vector<tsl::Flag>* flag_list,
         "If true, WhileLoopConstantSinking in the GPU optimization pipeline "
         "also sinks loop-invariant broadcasts of constants into while loops, "
         "unless no use in the loop body can fuse the broadcast."));
+    flag_list->push_back(tsl::Flag(
+        "xla_gpu_unsupported_triton_poison_oob_loads",
+        bool_setter_for(
+            &DebugOptions::set_xla_gpu_unsupported_triton_poison_oob_loads),
+        debug_options->xla_gpu_unsupported_triton_poison_oob_loads(),
+        "Internal testing flag. If true, masked Triton tile loads fill "
+        "out-of-bounds lanes with a poison value (NaN for floats, a non-zero "
+        "pattern for integers) instead of zero, so that a missing mask on a "
+        "consumer of a padded tile shows up in tests."));
     flag_list->push_back(tsl::Flag(
         "xla_gpu_experimental_ragged_all_to_all_use_device_kernel",
         bool_setter_for(

@@ -23,20 +23,39 @@ limitations under the License.
 
 namespace stream_executor::gpu {
 
-absl::StatusOr<CUtensorMapDataType> GetTensorMapDataType(int element_size) {
-  switch (element_size) {
-    case 1:
-      return CU_TENSOR_MAP_DATA_TYPE_UINT8;
-    case 2:
-      return CU_TENSOR_MAP_DATA_TYPE_UINT16;
-    case 4:
-      return CU_TENSOR_MAP_DATA_TYPE_UINT32;
-    case 8:
-      return CU_TENSOR_MAP_DATA_TYPE_UINT64;
-    default:
-      return absl::InvalidArgumentError(
-          absl::StrFormat("unsupported element size: %d", element_size));
+absl::StatusOr<CUtensorMapDataType> GetTensorMapDataType(
+    int element_size, TmaDescriptor::TmaFloatOobFill oob_fill) {
+  switch (oob_fill) {
+    case TmaDescriptor::TmaFloatOobFill::kNone:
+      switch (element_size) {
+        case 1:
+          return CU_TENSOR_MAP_DATA_TYPE_UINT8;
+        case 2:
+          return CU_TENSOR_MAP_DATA_TYPE_UINT16;
+        case 4:
+          return CU_TENSOR_MAP_DATA_TYPE_UINT32;
+        case 8:
+          return CU_TENSOR_MAP_DATA_TYPE_UINT64;
+        default:
+          return absl::InvalidArgumentError(
+              absl::StrFormat("unsupported element size: %d", element_size));
+      }
+    case TmaDescriptor::TmaFloatOobFill::kNanRequestZeroFma:
+      switch (element_size) {
+        case 2:
+          return CU_TENSOR_MAP_DATA_TYPE_BFLOAT16;
+        case 4:
+          return CU_TENSOR_MAP_DATA_TYPE_FLOAT32;
+        case 8:
+          return CU_TENSOR_MAP_DATA_TYPE_FLOAT64;
+        default:
+          return absl::InvalidArgumentError(absl::StrFormat(
+              "unsupported element size for NaN out-of-bounds fill: %d",
+              element_size));
+      }
   }
+  return absl::InvalidArgumentError(absl::StrFormat(
+      "unsupported float out-of-bounds fill: %d", static_cast<int>(oob_fill)));
 }
 
 CUtensorMapSwizzle GetTensorMapSwizzle(TmaDescriptor::TmaSwizzle swizzle) {

@@ -53,3 +53,72 @@ tt.func @tma_descriptor_params(%arg0: tensor<512x128xf32>)
 // CHECK-SAME:   layout = [0, 1],
 // CHECK-SAME:   element_byte_size = 4,
 // CHECK-SAME:   swizzle_mode = "32b">
+
+// -----
+
+tt.func @tma_descriptor_float_oob_fill_only(%arg0: tensor<512x128xf32>)
+  -> tensor<512x128xf32> attributes {
+    tma = #triton_xla.tma_descriptor<
+      global_shape = [512, 128],
+      tile_shape = [32, 64],
+      tile_strides = [1, 1],
+      layout = [0, 1],
+      element_byte_size = 4,
+      float_oob_fill = "nan_request_zero_fma">
+  } {
+  tt.return %arg0  : tensor<512x128xf32>
+}
+// CHECK:  #tma_descriptor =  #triton_xla.tma_descriptor<
+// CHECK-SAME:   global_shape = [512, 128],
+// CHECK-SAME:   tile_shape = [32, 64],
+// CHECK-SAME:   tile_strides = [1, 1],
+// CHECK-SAME:   layout = [0, 1],
+// CHECK-SAME:   element_byte_size = 4,
+// CHECK-SAME:   float_oob_fill = "nan_request_zero_fma">
+
+// -----
+
+tt.func @tma_descriptor_swizzle_and_float_oob_fill(%arg0: tensor<512x128xf32>)
+  -> tensor<512x128xf32> attributes {
+    tma = #triton_xla.tma_descriptor<
+      global_shape = [512, 128],
+      tile_shape = [32, 64],
+      tile_strides = [1, 1],
+      layout = [0, 1],
+      element_byte_size = 4,
+      swizzle_mode = "32b",
+      float_oob_fill = "nan_request_zero_fma">
+  } {
+  tt.return %arg0  : tensor<512x128xf32>
+}
+// CHECK:  #tma_descriptor =  #triton_xla.tma_descriptor<
+// CHECK-SAME:   global_shape = [512, 128],
+// CHECK-SAME:   tile_shape = [32, 64],
+// CHECK-SAME:   tile_strides = [1, 1],
+// CHECK-SAME:   layout = [0, 1],
+// CHECK-SAME:   element_byte_size = 4,
+// CHECK-SAME:   swizzle_mode = "32b",
+// CHECK-SAME:   float_oob_fill = "nan_request_zero_fma">
+
+// -----
+
+tt.func @tma_descriptor_float_oob_fill_none_omitted(%arg0: tensor<512x128xf32>)
+  -> tensor<512x128xf32> attributes {
+    tma = #triton_xla.tma_descriptor<
+      global_shape = [512, 128],
+      tile_shape = [32, 64],
+      tile_strides = [1, 1],
+      layout = [0, 1],
+      element_byte_size = 4,
+      swizzle_mode = "32b",
+      float_oob_fill = "none">
+  } {
+  tt.return %arg0  : tensor<512x128xf32>
+}
+// CHECK:  #tma_descriptor =  #triton_xla.tma_descriptor<
+// CHECK-SAME:   global_shape = [512, 128],
+// CHECK-SAME:   tile_shape = [32, 64],
+// CHECK-SAME:   tile_strides = [1, 1],
+// CHECK-SAME:   layout = [0, 1],
+// CHECK-SAME:   element_byte_size = 4,
+// CHECK-SAME:   swizzle_mode = "32b">

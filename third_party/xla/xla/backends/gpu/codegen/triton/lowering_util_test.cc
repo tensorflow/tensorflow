@@ -23,6 +23,8 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/log/check.h"
+#include "absl/status/status.h"
+#include "absl/status/status_matchers.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
 #include "mlir/Dialect/Arith/IR/ArithDialect.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialect.h"
@@ -42,7 +44,9 @@ limitations under the License.
 #include "triton/Dialect/Triton/IR/Dialect.h"
 #include "triton/Dialect/TritonGPU/IR/Dialect.h"
 
+using ::absl_testing::StatusIs;
 using ::testing::ElementsAre;
+using ::testing::HasSubstr;
 
 namespace xgt = ::xla::gpu::triton;
 namespace xla::gpu {
@@ -113,6 +117,8 @@ module {
   EXPECT_THAT(tma_arg_1.element_size(), 4);
   EXPECT_EQ(tma_arg_1.swizzle(),
             stream_executor::gpu::TmaDescriptor::TmaSwizzle::k128B);
+  EXPECT_EQ(tma_arg_1.float_oob_fill(),
+            stream_executor::gpu::TmaDescriptor::TmaFloatOobFill::kNone);
 
   EXPECT_THAT(tma_arg_2.global_dims(), ElementsAre(512, 32));
   EXPECT_THAT(tma_arg_2.box_dims(), ElementsAre(32, 16));
@@ -120,6 +126,76 @@ module {
   EXPECT_THAT(tma_arg_2.element_size(), 4);
   EXPECT_EQ(tma_arg_2.swizzle(),
             stream_executor::gpu::TmaDescriptor::TmaSwizzle::k128B);
+  EXPECT_EQ(tma_arg_2.float_oob_fill(),
+            stream_executor::gpu::TmaDescriptor::TmaFloatOobFill::kNone);
+}
+
+TEST_F(EmitterHelpersTest, ExtractTmaMetadataReadsFloatOobFill) {
+  const std::string kMlirModule = R"(
+module {
+  llvm.func @fusion_impl(
+      %arg0: !llvm.ptr {tt.tma_descriptor = #triton_xla.tma_descriptor<global_shape = [123, 512], tile_shape = [32, 64], tile_strides = [1, 1], layout = [1, 0], element_byte_size = 4, swizzle_mode = "128b", float_oob_fill = "nan_request_zero_fma">},
+      %arg1: !llvm.ptr {tt.tma_descriptor = #triton_xla.tma_descriptor<global_shape = [32, 512], tile_shape = [16, 64], tile_strides = [1, 1], layout = [1, 0], element_byte_size = 4, swizzle_mode = "64b">}) {
+    llvm.return
+  }
+})";
+  using ::stream_executor::gpu::TmaDescriptor;
+  using TmaFloatOobFill = TmaDescriptor::TmaFloatOobFill;
+  using ::testing::Pair;
+  using ::testing::Property;
+  using ::testing::UnorderedElementsAre;
+
+  mlir::OwningOpRef<mlir::ModuleOp> module = ParseModule(kMlirModule);
+  mlir::LLVM::LLVMFuncOp func_op =
+      *module->getOps<mlir::LLVM::LLVMFuncOp>().begin();
+  ASSERT_OK_AND_ASSIGN(stream_executor::gpu::TmaMetadata tma_metadata,
+                       xgt::ExtractTmaMetadata(func_op));
+
+  EXPECT_THAT(
+      tma_metadata.arg_index_to_tma_info,
+      UnorderedElementsAre(
+          Pair(0, Property("float_oob_fill", &TmaDescriptor::float_oob_fill,
+                           TmaFloatOobFill::kNanRequestZeroFma)),
+          Pair(1, Property("float_oob_fill", &TmaDescriptor::float_oob_fill,
+                           TmaFloatOobFill::kNone))));
+}
+
+TEST_F(EmitterHelpersTest,
+       ExtractTmaMetadataReturnsErrorWhenSwizzleModeIsMissing) {
+  const std::string kMlirModule = R"(
+module {
+  llvm.func @fusion_impl(
+      %arg0: !llvm.ptr {tt.tma_descriptor = #triton_xla.tma_descriptor<global_shape = [123, 512], tile_shape = [32, 64], tile_strides = [1, 1], layout = [1, 0], element_byte_size = 4, float_oob_fill = "nan_request_zero_fma">}) {
+    llvm.return
+  }
+})";
+  mlir::OwningOpRef<mlir::ModuleOp> module = ParseModule(kMlirModule);
+  mlir::LLVM::LLVMFuncOp func_op =
+      *module->getOps<mlir::LLVM::LLVMFuncOp>().begin();
+  EXPECT_THAT(xgt::ExtractTmaMetadata(func_op),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("missing swizzle_mode")));
+}
+
+TEST_F(EmitterHelpersTest,
+       TmaDescriptorAttrDefaultFloatOobFillEqualsExplicitNone) {
+  using ::mlir::triton::xla::FloatOobFill;
+  using ::mlir::triton::xla::TmaDescriptorAttr;
+
+  auto default_attr = TmaDescriptorAttr::get(
+      &context_, /*global_shape=*/{123, 512}, /*tile_shape=*/{32, 64},
+      /*tile_strides=*/{1, 1}, /*layout=*/{1, 0}, /*element_byte_size=*/4);
+  auto explicit_none_attr = TmaDescriptorAttr::get(
+      &context_, /*global_shape=*/{123, 512}, /*tile_shape=*/{32, 64},
+      /*tile_strides=*/{1, 1}, /*layout=*/{1, 0}, /*element_byte_size=*/4,
+      FloatOobFill::kNone);
+  auto full_explicit_none_attr = TmaDescriptorAttr::get(
+      &context_, /*global_shape=*/{123, 512}, /*tile_shape=*/{32, 64},
+      /*tile_strides=*/{1, 1}, /*layout=*/{1, 0}, /*element_byte_size=*/4,
+      /*swizzle_mode=*/nullptr, FloatOobFill::kNone);
+  EXPECT_EQ(default_attr, explicit_none_attr);
+  EXPECT_EQ(default_attr, full_explicit_none_attr);
+  EXPECT_EQ(default_attr.getFloatOobFill(), FloatOobFill::kNone);
 }
 
 TEST_F(EmitterHelpersTest, ExtractThreadDimsWorksCorrectlyWithValidInput) {

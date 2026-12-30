@@ -33,6 +33,7 @@ namespace xla {
 namespace gpu {
 
 using ::testing::Contains;
+using ::testing::HasSubstr;
 
 namespace {
 
@@ -50,11 +51,9 @@ TEST(CompilationPipelineTest, ContainsUnswitchLoopsCompositePass) {
   mlir::MLIRContext ctx;
   mlir::PassManager pm(&ctx);
 
-  CreateTritonXlaPipeline(&pm, stream_executor::CudaComputeCapability(),
-                          /*rewrite_int4=*/false, /*allow_tma=*/true,
-                          /*num_stages=*/1,
-                          /*warp_specialization_allowed=*/true,
-                          /*enable_pdl=*/false);
+  CreateTritonXlaPipeline(
+      &pm, stream_executor::CudaComputeCapability(),
+      {.allow_tma = true, .warp_specialization_allowed = true});
 
   std::vector<std::string> pass_names = GetPassNames(pm);
   ASSERT_THAT(pass_names, Contains("TritonXLAUnswitchLoopsComposite"));
@@ -63,7 +62,25 @@ TEST(CompilationPipelineTest, ContainsUnswitchLoopsCompositePass) {
   std::string pipeline_str;
   llvm::raw_string_ostream os(pipeline_str);
   pm.printAsTextualPipeline(os);
-  EXPECT_THAT(pipeline_str, ::testing::HasSubstr("xla-simplify-arith"));
+  EXPECT_THAT(pipeline_str, HasSubstr("xla-simplify-arith"));
+}
+
+TEST(CompilationPipelineTest, PropagatesPoisonOobLoadsOption) {
+  auto get_textual_pipeline = [](bool poison_oob_loads) {
+    mlir::MLIRContext ctx;
+    mlir::PassManager pm(&ctx);
+    CreateTritonXlaPipeline(&pm, stream_executor::CudaComputeCapability(),
+                            {.poison_oob_loads = poison_oob_loads});
+    std::string pipeline_str;
+    llvm::raw_string_ostream os(pipeline_str);
+    pm.printAsTextualPipeline(os);
+    return pipeline_str;
+  };
+
+  EXPECT_THAT(get_textual_pipeline(/*poison_oob_loads=*/false),
+              HasSubstr("poison_oob_loads=false"));
+  EXPECT_THAT(get_textual_pipeline(/*poison_oob_loads=*/true),
+              HasSubstr("poison_oob_loads=true"));
 }
 
 TEST(CompilationPipelineTest, OneApiPipelineDispatchesCorrectly) {

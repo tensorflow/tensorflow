@@ -49,6 +49,7 @@ limitations under the License.
 #include "xla/primitive_util.h"
 #include "xla/stream_executor/cuda/cuda_compute_capability.h"
 #include "xla/stream_executor/device_description.h"
+#include "xla/stream_executor/gpu/tma_metadata.h"
 #include "xla/stream_executor/gpu_device_info_for_tests.h"
 #include "xla/xla.pb.h"
 #include "xla/xla_data.pb.h"
@@ -1199,6 +1200,81 @@ ENTRY entry {
         {"instruction":"reduce.1","extra":["16"]}]})json";
   EXPECT_OK(EmitAndVerifyParityWithLegacy(kHloTemplate, kLegacyConfig,
                                           kTilingConfig));
+}
+
+TEST_F(TritonEmitterDevicelessTest, PoisonOobLoadsConfiguresTmaMetadata) {
+  constexpr absl::string_view kHloText = R"(
+fusion {
+  p0 = f32[13,128] parameter(0)
+  p1 = s8[13,128] parameter(1)
+  c1 = f32[13,128] convert(p1)
+  ROOT add = f32[13,128] add(p0, c1)
+}
+
+ENTRY entry {
+  p0 = f32[13,128] parameter(0)
+  p1 = s8[13,128] parameter(1)
+  ROOT root = f32[13,128] fusion(p0, p1), kind=kCustom, calls=fusion,
+    backend_config={
+      "fusion_backend_config":{
+        "kind":"__triton",
+        "block_level_fusion_config":{
+          "output_tiles":[{"sizes":["16","32"]}],
+          "num_warps":"4",
+          "num_ctas":"1",
+          "num_stages":"1",
+          "is_tma_allowed":true}}}
+})";
+  using ::stream_executor::gpu::TmaDescriptor;
+  using TmaFloatOobFill = TmaDescriptor::TmaFloatOobFill;
+  using ::testing::AllOf;
+  using ::testing::Contains;
+  using ::testing::Key;
+  using ::testing::Not;
+  using ::testing::Pair;
+  using ::testing::Property;
+
+  auto compile =
+      [&](bool poison_oob_loads) -> absl::StatusOr<TritonWrapperResult> {
+    auto config = GetModuleConfigForTest();
+    config.mutable_debug_options()
+        .set_xla_gpu_unsupported_triton_poison_oob_loads(poison_oob_loads);
+    ABSL_ASSIGN_OR_RETURN(std::unique_ptr<VerifiedHloModule> module,
+                     ParseAndReturnVerifiedModule(kHloText, config));
+    const auto* fusion = Cast<HloFusionInstruction>(
+        module->entry_computation()->root_instruction());
+    ABSL_ASSIGN_OR_RETURN(auto backend_config,
+                     fusion->backend_config<GpuBackendConfig>());
+    const se::DeviceDescription h100_info =
+        TestGpuDeviceInfo::H100SXMDeviceInfo();
+    mlir::MLIRContext mlir_context;
+    RegisterSymbolicExprStorage(&mlir_context);
+    return TritonWrapper(
+        "test_fn", *fusion, h100_info.gpu_compute_capability(), h100_info,
+        BlockLevelParameters::FromBlockLevelFusionConfig(
+            backend_config.fusion_backend_config().block_level_fusion_config()),
+        llvm::Triple(nvptx::TargetTriple()), nvptx::DataLayout(), mlir_context);
+  };
+
+  ASSERT_OK_AND_ASSIGN(TritonWrapperResult default_result,
+                       compile(/*poison_oob_loads=*/false));
+  EXPECT_THAT(default_result.tma_metadata.arg_index_to_tma_info,
+              AllOf(Contains(Pair(0, Property("float_oob_fill",
+                                              &TmaDescriptor::float_oob_fill,
+                                              TmaFloatOobFill::kNone))),
+                    Contains(Pair(1, Property("float_oob_fill",
+                                              &TmaDescriptor::float_oob_fill,
+                                              TmaFloatOobFill::kNone)))));
+
+  ASSERT_OK_AND_ASSIGN(TritonWrapperResult poisoned_result,
+                       compile(/*poison_oob_loads=*/true));
+  // 1-byte loads must not use TMA when poisoning OOB loads.
+  EXPECT_THAT(
+      poisoned_result.tma_metadata.arg_index_to_tma_info,
+      AllOf(Contains(Pair(
+                0, Property("float_oob_fill", &TmaDescriptor::float_oob_fill,
+                            TmaFloatOobFill::kNanRequestZeroFma))),
+            Not(Contains(Key(1)))));
 }
 }  // namespace
 }  // namespace xla::gpu

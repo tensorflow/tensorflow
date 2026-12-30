@@ -138,12 +138,17 @@ absl::StatusOr<stream_executor::gpu::TmaMetadata> ExtractTmaMetadata(
     if (auto attr =
             func_op.getArgAttrOfType<mlir::triton::xla::TmaDescriptorAttr>(
                 idx, "tt.tma_descriptor")) {
+      if (!attr.getSwizzleMode()) {
+        return absl::InvalidArgumentError(
+            absl::StrCat("tt.tma_descriptor for argument ", idx,
+                         " is missing swizzle_mode."));
+      }
       ABSL_ASSIGN_OR_RETURN(
           auto tma_desc,
-          CreateTmaDescriptor(attr.getGlobalShape(), attr.getTileShape(),
-                              attr.getTileStrides(), attr.getLayout(),
-                              attr.getElementByteSize(),
-                              attr.getSwizzleMode().getValue()));
+          CreateTmaDescriptor(
+              attr.getGlobalShape(), attr.getTileShape(), attr.getTileStrides(),
+              attr.getLayout(), attr.getElementByteSize(),
+              attr.getSwizzleMode().getValue(), attr.getFloatOobFill()));
       tma_metadata.arg_index_to_tma_info.insert({idx, tma_desc});
     }
   }

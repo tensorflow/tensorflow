@@ -22,7 +22,15 @@ limitations under the License.
 
 namespace stream_executor::gpu {
 
-absl::StatusOr<CUtensorMapDataType> GetTensorMapDataType(int element_size);
+// Returns the TMA data type for elements of `element_size` bytes. TMA copies
+// in-bounds elements bit by bit, so an unsigned integer type of the same size
+// is used by default. A NaN out-of-bounds fill needs a float data type, so for
+// `TmaFloatOobFill::kNanRequestZeroFma` a float type of the same size is used
+// (bfloat16 for 2 bytes, because a bfloat16 NaN is also a float16 NaN). There
+// is no 1-byte float type, so that combination returns an error.
+absl::StatusOr<CUtensorMapDataType> GetTensorMapDataType(
+    int element_size, TmaDescriptor::TmaFloatOobFill oob_fill =
+                          TmaDescriptor::TmaFloatOobFill::kNone);
 
 CUtensorMapSwizzle GetTensorMapSwizzle(TmaDescriptor::TmaSwizzle swizzle);
 

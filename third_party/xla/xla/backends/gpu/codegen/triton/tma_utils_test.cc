@@ -32,6 +32,7 @@ namespace {
 
 using ::absl::StatusCode;
 using ::llvm::SmallVector;
+using ::mlir::triton::xla::FloatOobFill;
 using ::mlir::triton::xla::SwizzleMode;
 using ::stream_executor::gpu::TmaDescriptor;
 using ::testing::ElementsAre;
@@ -212,6 +213,20 @@ TEST(CreateTmaDescriptorTest, BoxDimsAreAdjustedForSwizzleMode) {
       tma_desc, CreateTmaDescriptor(global_shape, tile_shape, tile_strides,
                                     layout, element_byte_size, swizzle_mode));
   EXPECT_EQ(tma_desc.box_dims()[0], 8);
+}
+
+TEST(CreateTmaDescriptorTest, FloatOobFillIsPropagated) {
+  llvm::SmallVector<int64_t, 2> global_shape = {256, 128};
+  llvm::SmallVector<int64_t, 2> tile_shape = {64, 32};
+  llvm::SmallVector<int64_t, 2> tile_strides = {1, 1};
+  llvm::SmallVector<int64_t, 2> layout = {1, 0};
+  ASSERT_OK_AND_ASSIGN(
+      TmaDescriptor tma_desc,
+      CreateTmaDescriptor(global_shape, tile_shape, tile_strides, layout,
+                          /*element_byte_size=*/4, SwizzleMode::k128b,
+                          FloatOobFill::kNanRequestZeroFma));
+  EXPECT_EQ(tma_desc.float_oob_fill(),
+            TmaDescriptor::TmaFloatOobFill::kNanRequestZeroFma);
 }
 
 }  // namespace

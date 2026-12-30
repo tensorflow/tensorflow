@@ -2472,8 +2472,9 @@ absl::StatusOr<size_t> CudaExecutor::GetKernelParamOffset(
 
 absl::StatusOr<TensorMap> CudaExecutor::CreateTensorMap(
     const TmaDescriptor& tma_desc, void* global_address) {
-  ABSL_ASSIGN_OR_RETURN(CUtensorMapDataType data_type,
-                   GetTensorMapDataType(tma_desc.element_size()));
+  ABSL_ASSIGN_OR_RETURN(
+      CUtensorMapDataType data_type,
+      GetTensorMapDataType(tma_desc.element_size(), tma_desc.float_oob_fill()));
   CUtensorMapSwizzle swizzle = GetTensorMapSwizzle(tma_desc.swizzle());
   CUtensorMapL2promotion l2_promotion =
       GetTensorMapL2Promotion(tma_desc.l2_promotion());

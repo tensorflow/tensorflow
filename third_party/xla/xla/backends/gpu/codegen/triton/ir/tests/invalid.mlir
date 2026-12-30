@@ -128,3 +128,12 @@ func.func @block_barrier_pairwise_symmetric_without_stride(%ptr: !tt.ptr<i64>, %
   triton_xla.block_barrier %ptr, %rank, %sig, %slot <world_size = 2, barrier_mode = pairwise_symmetric> : (!tt.ptr<i64>, i32, i32, i32) -> ()
   return
 }
+
+// -----
+
+tt.func @tma_descriptor_invalid_float_oob_fill() attributes {
+  // expected-error @+1 {{invalid float_oob_fill}}
+  tma = #triton_xla.tma_descriptor<global_shape = [512, 128], tile_shape = [32, 64], tile_strides = [1, 1], layout = [0, 1], element_byte_size = 4, float_oob_fill = "invalid">
+} {
+  tt.return
+}

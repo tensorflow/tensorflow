@@ -1,0 +1,45 @@
+// RUN: rm -rf %t
+// RUN: triton_test_correctness --xla_dump_to=%t \
+// RUN:   --xla_dump_emitter_re=triton-to-llvm %s
+// RUN: cat %t/*triton_reduction.triton-to-llvm.txt | \
+// RUN:   FileCheck --check-prefixes=CHECK,CHECK-DEFAULT %s
+// RUN: rm -rf %t
+// RUN: triton_test_correctness --xla_gpu_unsupported_triton_poison_oob_loads=true \
+// RUN:   --xla_dump_to=%t --xla_dump_emitter_re=triton-to-llvm %s
+// RUN: cat %t/*triton_reduction.triton-to-llvm.txt | \
+// RUN:   FileCheck --check-prefixes=CHECK,CHECK-POISON %s
+
+// Same as reduce_major_subtile.hlo, but the input is loaded with TMA. The last
+// run makes TMA fill out-of-bounds elements with NaN, so the reduction fails if
+// the input tile is not masked.
+
+// CHECK-DEFAULT-NOT: float_oob_fill
+// CHECK-POISON: float_oob_fill = "nan_request_zero_fma"
+// CHECK: tt.descriptor_load
+
+minimum {
+  p0 = f32[] parameter(0)
+  p1 = f32[] parameter(1)
+  ROOT minimum = f32[] minimum(p0, p1)
+}
+
+fusion {
+  p = f32[13,4] parameter(0)
+  c = f32[] constant(10)
+  ROOT reduce = f32[4] reduce(p, c), dimensions={0}, to_apply=minimum
+}
+
+ENTRY main {
+  p = f32[13,4] parameter(0)
+  ROOT triton_reduction = f32[4] fusion(p), kind=kCustom,
+    calls=fusion,
+    backend_config={
+      "fusion_backend_config":{
+        "kind":"__triton",
+        "block_level_fusion_config":{
+          "output_tiles":[{"sizes":["4"]}],
+          "num_warps":"1",
+          "num_ctas":"1",
+          "num_stages":"1",
+          "is_tma_allowed":true}}}
+}

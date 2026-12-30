@@ -41,6 +41,16 @@ def XLAGPU_SwizzleModeAttr : EnumAttr<XlaTritonDialect, XLAGPU_SwizzleMode, "swi
   let assemblyFormat = "$value";
 }
 
+def XLAGPU_FloatOobFill :
+  I32EnumAttr<"FloatOobFill", "tensor map float out-of-bounds fill mode",
+    [
+      I32EnumAttrCase<"kNone", 0, "none">,
+      I32EnumAttrCase<"kNanRequestZeroFma", 1, "nan_request_zero_fma">,
+    ]> {
+  let cppNamespace = "::mlir::triton::xla";
+  let genSpecializedAttr = 0;
+}
+
 def XLA_TmaDescriptorAttr : TTXLA_Attr<"TmaDescriptor"> {
   let summary = "Contains the necessary data to generate TMA descriptors.";
   let mnemonic = "tma_descriptor";
@@ -52,7 +62,11 @@ def XLA_TmaDescriptorAttr : TTXLA_Attr<"TmaDescriptor"> {
     "int":$element_byte_size,
     // Swizzle mode corresponds to the enum CUtensorMapSwizzle
     // https://docs.nvidia.com/cuda/cuda-driver-api/group__CUDA__TYPES.html#group__CUDA__TYPES_1g0bc04417bd8ce2c64d204bc3cbc25b58
-    OptionalParameter<"SwizzleModeAttr", "swizzle mode">:$swizzle_mode
+    OptionalParameter<"SwizzleModeAttr", "swizzle mode">:$swizzle_mode,
+    // Float out-of-bounds fill corresponds to CUtensorMapFloatOOBfill.
+    DefaultValuedParameter<"::mlir::triton::xla::FloatOobFill",
+                           "::mlir::triton::xla::FloatOobFill::kNone",
+                           "float out-of-bounds fill">:$float_oob_fill
   );
   let hasCustomAssemblyFormat = 1;
   let builders = [
@@ -61,11 +75,14 @@ def XLA_TmaDescriptorAttr : TTXLA_Attr<"TmaDescriptor"> {
             "ArrayRef<int64_t>":$tile_shape,
             "ArrayRef<int64_t>":$tile_strides,
             "ArrayRef<int64_t>":$layout,
-            "int":$element_byte_size), [{
+            "int":$element_byte_size,
+            CArg<"::mlir::triton::xla::FloatOobFill",
+                 "::mlir::triton::xla::FloatOobFill::kNone">:$float_oob_fill), [{
             // Swizzle mode is decided later in the pipeline than these TMA
             // descriptors are first created. Set it to nullptr here.
             return $_get(context, global_shape, tile_shape, tile_strides,
-              layout, element_byte_size, /*swizzle_mode=*/nullptr);
+              layout, element_byte_size, /*swizzle_mode=*/nullptr,
+              float_oob_fill);
       }]>
   ];
 }
