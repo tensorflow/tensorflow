@@ -450,10 +450,11 @@ ThunkProtoExecutionDeserializer::GetRngSeedThunkRunImpl(
      {
          uint64_t seed = static_cast<uint64_t>(run_options->rng_seed());
          if (seed == 0) {
-           static thread_local std::random_device rd;
-           static thread_local std::mt19937_64 gen(rd());
+           // Heap-allocate per thread on first use to keep static TLS small.
+           static thread_local std::unique_ptr<std::mt19937_64> gen =
+               std::make_unique<std::mt19937_64>(std::random_device{}());
            std::uniform_int_distribution<uint64_t> distrib(1, std::numeric_limits<uint64_t>::max());
-           seed = distrib(gen);
+           seed = distrib(*gen);
          }
          *reinterpret_cast<uint64_t*>({{RNG_SEED_PTR}}) = seed;
      })";

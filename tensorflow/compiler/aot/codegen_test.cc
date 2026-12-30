@@ -217,6 +217,55 @@ TEST(ThunkProtoExecutionDeserializerTest, EmitsDirectSharedRngStateCalls) {
   EXPECT_FALSE(absl::StrContains(*run_impl, "rng_states[")) << *run_impl;
 }
 
+TEST(ThunkProtoExecutionDeserializerTest, EmitsLazyHeapAllocatedRngSeedThunk) {
+  xla::cpu::ThunkSequenceProto sequence;
+  {
+    xla::cpu::RngSeedThunkProto* rng0 =
+        sequence.add_thunks()->mutable_rng_seed_thunk();
+    rng0->mutable_dest_buffer()->set_buffer_allocation_index(2);
+    rng0->mutable_dest_buffer()->set_offset(0);
+    rng0->mutable_dest_buffer()->set_size(8);
+  }
+  {
+    xla::cpu::RngSeedThunkProto* rng1 =
+        sequence.add_thunks()->mutable_rng_seed_thunk();
+    rng1->mutable_dest_buffer()->set_buffer_allocation_index(3);
+    rng1->mutable_dest_buffer()->set_offset(16);
+    rng1->mutable_dest_buffer()->set_size(8);
+  }
+
+  ThunkProtoExecutionDeserializer deserializer;
+  absl::StatusOr<std::string> run_impl =
+      deserializer.ThunkSpecificRunImplFromThunkSequence(sequence);
+  TF_ASSERT_OK(run_impl.status());
+  EXPECT_FALSE(
+      absl::StrContains(*run_impl, "static thread_local std::random_device"))
+      << *run_impl;
+  EXPECT_FALSE(
+      absl::StrContains(*run_impl, "static thread_local std::mt19937_64"))
+      << *run_impl;
+  EXPECT_TRUE(absl::StrContains(
+      *run_impl, "static thread_local std::unique_ptr<std::mt19937_64> gen ="))
+      << *run_impl;
+  EXPECT_TRUE(absl::StrContains(
+      *run_impl, "std::make_unique<std::mt19937_64>(std::random_device{}())"))
+      << *run_impl;
+  EXPECT_TRUE(absl::StrContains(*run_impl, "seed = distrib(*gen);"))
+      << *run_impl;
+  EXPECT_TRUE(absl::StrContains(*run_impl, "run_options->rng_seed()"))
+      << *run_impl;
+  EXPECT_TRUE(absl::StrContains(
+      *run_impl,
+      "*reinterpret_cast<uint64_t*>(reinterpret_cast<uint64_t*>("
+      "reinterpret_cast<std::byte*>(buffer_table[2]) + 0)) = seed;"))
+      << *run_impl;
+  EXPECT_TRUE(absl::StrContains(
+      *run_impl,
+      "*reinterpret_cast<uint64_t*>(reinterpret_cast<uint64_t*>("
+      "reinterpret_cast<std::byte*>(buffer_table[3]) + 16)) = seed;"))
+      << *run_impl;
+}
+
 }  // namespace
 }  // namespace tfcompile
 }  // namespace tensorflow
