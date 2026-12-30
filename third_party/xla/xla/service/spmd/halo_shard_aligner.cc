@@ -56,12 +56,14 @@ limitations under the License.
 #include "xla/hlo/transforms/simplifiers/hlo_dce.h"
 #include "xla/literal.h"
 #include "xla/literal_util.h"
+#include "xla/service/dot_as_convolution_util.h"
 #include "xla/service/spmd/custom_call_handler.h"
 #include "xla/service/spmd/spmd_partitioner_util.h"
 #include "xla/shape.h"
 #include "xla/shape_tree.h"
 #include "xla/shape_util.h"
 #include "xla/util.h"
+#include "xla/window_util.h"
 #include "xla/xla_data.pb.h"
 
 namespace xla::spmd {
@@ -353,6 +355,16 @@ bool AllDimsEqualExcept(absl::Span<const int64_t> lhs,
   return true;
 }
 
+// Returns whether every dimension index in `dims` is in bounds and has equal
+// extent in `lhs` and `rhs`.
+bool AreDimsEqual(absl::Span<const int64_t> lhs, absl::Span<const int64_t> rhs,
+                  absl::Span<const int64_t> dims) {
+  return absl::c_all_of(dims, [&](int64_t d) {
+    return d >= 0 && d < static_cast<int64_t>(lhs.size()) &&
+           d < static_cast<int64_t>(rhs.size()) && lhs[d] == rhs[d];
+  });
+}
+
 // Returns whether every user of `hlo` is a control-dependency-free
 // `get-tuple-element`.
 bool AllUsersAreAlignableGtes(const HloInstruction* hlo) {
@@ -626,6 +638,86 @@ class AxisKeyCache {
                       FastTiledShardingEq>
       cache_;
 };
+
+struct DotOperandDims {
+  std::vector<int64_t> lhs;
+  std::vector<int64_t> rhs;
+};
+
+// Maps aligned output dimensions of `dot` back to its LHS and RHS operands,
+// leaving contracting and unaligned dimensions at their original sizes.
+std::optional<DotOperandDims> TryComputeDotOperandDims(
+    const HloInstruction* hlo, const Shape& target, AxisKeyCache& axes) {
+  const auto* dot = Cast<HloDotInstruction>(hlo);
+  if (hlo->operand_count() != 2 || !hlo->has_sharding() ||
+      dot->sparsity_config().has_lhs() || dot->sparsity_config().has_rhs() ||
+      dot->block_scaling_config().has_lhs() ||
+      dot->block_scaling_config().has_rhs()) {
+    return std::nullopt;
+  }
+  const HloInstruction* lhs = hlo->operand(0);
+  const HloInstruction* rhs = hlo->operand(1);
+  if (!IsStaticArray(lhs->shape()) || !IsStaticArray(rhs->shape()) ||
+      !lhs->has_sharding() || !rhs->has_sharding() ||
+      !IsSupportedLeafSharding(lhs->sharding()) ||
+      !IsSupportedLeafSharding(rhs->sharding())) {
+    return std::nullopt;
+  }
+  const DotDimensionNumbers& dnums = dot->dot_dimension_numbers();
+  if (dnums.lhs_batch_dimensions_size() != dnums.rhs_batch_dimensions_size() ||
+      dnums.lhs_contracting_dimensions_size() !=
+          dnums.rhs_contracting_dimensions_size()) {
+    return std::nullopt;
+  }
+  const dot_as_convolution_util::DotConvolutionDimsInfo dims_info =
+      dot_as_convolution_util::ParseDotGeneralFromDot(hlo);
+  if (static_cast<int64_t>(dims_info.batch_dims.size() +
+                           dims_info.lhs_non_contracting_dims.size() +
+                           dims_info.rhs_non_contracting_dims.size()) !=
+      target.dimensions().size()) {
+    return std::nullopt;
+  }
+
+  DotOperandDims result{SpanToVector(lhs->shape().dimensions()),
+                        SpanToVector(rhs->shape().dimensions())};
+  auto map_dim = [&](const HloInstruction* operand, std::vector<int64_t>& dims,
+                     int64_t op_dim, int64_t out_dim) {
+    if (op_dim < 0 || op_dim >= static_cast<int64_t>(dims.size())) {
+      return false;
+    }
+    const AxisId op_axis = axes.GetAxis(operand->sharding(), op_dim);
+    const AxisId out_axis = axes.GetAxis(hlo->sharding(), out_dim);
+    if (op_axis == kInvalidAxisId || op_axis != out_axis) {
+      return false;
+    }
+    dims[op_dim] = target.dimensions(out_dim);
+    return true;
+  };
+  for (const auto& dim : dims_info.batch_dims) {
+    if (target.dimensions(dim.output) > hlo->shape().dimensions(dim.output) &&
+        (!map_dim(lhs, result.lhs, dim.lhs, dim.output) ||
+         !map_dim(rhs, result.rhs, dim.rhs, dim.output))) {
+      return std::nullopt;
+    }
+  }
+  for (const auto& dim : dims_info.lhs_non_contracting_dims) {
+    if (target.dimensions(dim.output) > hlo->shape().dimensions(dim.output) &&
+        !map_dim(lhs, result.lhs, dim.lhs, dim.output)) {
+      return std::nullopt;
+    }
+  }
+  for (const auto& dim : dims_info.rhs_non_contracting_dims) {
+    if (target.dimensions(dim.output) > hlo->shape().dimensions(dim.output) &&
+        !map_dim(rhs, result.rhs, dim.rhs, dim.output)) {
+      return std::nullopt;
+    }
+  }
+  if (!CanResizeTo(lhs->shape(), result.lhs) ||
+      !CanResizeTo(rhs->shape(), result.rhs)) {
+    return std::nullopt;
+  }
+  return result;
+}
 
 // Eliminates near-boundary `S_lo` / `S_lo + 1` shard-size transitions across
 // `slice`, `pad`, `dynamic-update-slice`, `_SPMDInternalOp_Wrap`,
@@ -1042,9 +1134,14 @@ class HaloShardAlignerImpl {
   }
 
   // Records the one-time cost of resizing `hlo` from its current planned shape
-  // to `target_dims` (via pad or slice in `RewriteState::GetWithShape`).
+  // to `target_dims` (mirroring `RewriteState::GetWithShape`, including
+  // delegating original-shape resizes to `RecordUnalign`).
   void RecordAlign(const HloInstruction* hlo,
                    absl::Span<const int64_t> target_dims, PlanState& state) {
+    if (target_dims == hlo->shape().dimensions()) {
+      RecordUnalign(hlo, state);
+      return;
+    }
     const absl::Span<const int64_t> current = state.plan.CurrentDims(hlo);
     if (current != target_dims &&
         state.counted_align.insert({hlo, SpanToVector(target_dims)}).second) {
@@ -1228,11 +1325,7 @@ class HaloShardAlignerImpl {
     if (!CanResizeTo(input->shape(), input_dims)) {
       return false;
     }
-    if (absl::MakeConstSpan(input_dims) != input->shape().dimensions()) {
-      RecordAlign(input, input_dims, state);
-    } else {
-      RecordUnalign(input, state);
-    }
+    RecordAlign(input, input_dims, state);
     return state.plan.Set(hlo, Entry::kArray, target, std::move(input_dims));
   }
 
@@ -1639,6 +1732,113 @@ class HaloShardAlignerImpl {
                           target);
   }
 
+  // Plans a `reshape` that only inserts or removes unsharded size-1 dimensions,
+  // mapping aligned non-unit output dimensions onto matching input axes.
+  bool TryPlanReshape(const HloInstruction* hlo, const Shape& target,
+                      PlanState& state) {
+    const HloInstruction* input = hlo->operand(0);
+    if (!IsStaticArray(input->shape()) || !input->has_sharding() ||
+        !hlo->has_sharding() || !IsSupportedTiledSharding(input->sharding()) ||
+        !IsSupportedTiledSharding(hlo->sharding())) {
+      return false;
+    }
+    auto collect_non_unit_dims = [](const Shape& shape,
+                                    const HloSharding& sharding,
+                                    std::vector<int64_t>& dims) {
+      if (sharding.TiledDataRank() != shape.dimensions().size()) {
+        return false;
+      }
+      for (int64_t d = 0; d < shape.dimensions().size(); ++d) {
+        if (shape.dimensions(d) == 1) {
+          if (ShardCountAtDim(sharding, d) != 1) {
+            return false;
+          }
+          continue;
+        }
+        dims.push_back(d);
+      }
+      return true;
+    };
+    std::vector<int64_t> in_non_unit;
+    std::vector<int64_t> out_non_unit;
+    if (!collect_non_unit_dims(input->shape(), input->sharding(),
+                               in_non_unit) ||
+        !collect_non_unit_dims(hlo->shape(), hlo->sharding(), out_non_unit) ||
+        in_non_unit.size() != out_non_unit.size()) {
+      return false;
+    }
+    std::vector<int64_t> input_dims = SpanToVector(input->shape().dimensions());
+    for (int64_t k = 0; k < static_cast<int64_t>(out_non_unit.size()); ++k) {
+      const int64_t in_d = in_non_unit[k];
+      const int64_t out_d = out_non_unit[k];
+      if (input->shape().dimensions(in_d) != hlo->shape().dimensions(out_d)) {
+        return false;
+      }
+      if (target.dimensions(out_d) > hlo->shape().dimensions(out_d)) {
+        const AxisId in_axis = axes_.GetAxis(input->sharding(), in_d);
+        const AxisId out_axis = axes_.GetAxis(hlo->sharding(), out_d);
+        if (in_axis == kInvalidAxisId || in_axis != out_axis) {
+          return false;
+        }
+        input_dims[in_d] = target.dimensions(out_d);
+      }
+    }
+    if (!CanResizeTo(input->shape(), input_dims)) {
+      return false;
+    }
+    RecordAlign(input, input_dims, state);
+    return state.plan.Set(hlo, Entry::kArray, target, std::move(input_dims));
+  }
+
+  // Plans a `reduce-window` whose aligned dimensions all have trivial,
+  // non-reversed 1x1 windows.
+  bool TryPlanReduceWindow(const HloInstruction* hlo, const Shape& target,
+                           PlanState& state) {
+    if (hlo->HasSideEffect() || hlo->operand_count() != 2 ||
+        !HasMatchingStaticInput(hlo) ||
+        !ShapeUtil::IsScalar(hlo->operand(1)->shape())) {
+      return false;
+    }
+    const HloInstruction* input = hlo->operand(0);
+    const Window& window = hlo->window();
+    if (input->shape().dimensions().size() != target.dimensions().size() ||
+        window.dimensions_size() != target.dimensions().size()) {
+      return false;
+    }
+    std::vector<int64_t> input_dims = SpanToVector(input->shape().dimensions());
+    for (int64_t d = 0; d < target.dimensions().size(); ++d) {
+      if (target.dimensions(d) <= hlo->shape().dimensions(d)) {
+        continue;
+      }
+      const WindowDimension& window_dim = window.dimensions(d);
+      if (input->shape().dimensions(d) != hlo->shape().dimensions(d) ||
+          !window_util::IsTrivialWindowDimension(window_dim) ||
+          window_dim.window_reversal()) {
+        return false;
+      }
+      input_dims[d] = target.dimensions(d);
+    }
+    if (!CanResizeTo(input->shape(), input_dims)) {
+      return false;
+    }
+    RecordAlign(input, input_dims, state);
+    return state.plan.Set(hlo, Entry::kArray, target, std::move(input_dims));
+  }
+
+  // Plans a `dot` by mapping aligned batch and non-contracting output
+  // dimensions back to the corresponding LHS/RHS operand dimensions.
+  bool TryPlanDot(const HloInstruction* hlo, const Shape& target,
+                  PlanState& state) {
+    std::optional<DotOperandDims> dims =
+        TryComputeDotOperandDims(hlo, target, axes_);
+    if (!dims) {
+      return false;
+    }
+    RecordAlign(hlo->operand(0), dims->lhs, state);
+    RecordAlign(hlo->operand(1), dims->rhs, state);
+    return state.plan.Set(hlo, Entry::kArray, target);
+  }
+
   bool TryPlanInstruction(const HloInstruction* hlo, const Shape& target,
                           bool is_static_array, bool wants_align,
                           bool any_operand_aligned, PlanState& state) {
@@ -1650,6 +1850,17 @@ class HaloShardAlignerImpl {
                state.plan.Set(hlo, Entry::kArray, target);
       case HloOpcode::kBroadcast:
         return wants_align && TryPlanBroadcast(hlo, target, state);
+      case HloOpcode::kReshape:
+        return wants_align && TryPlanReshape(hlo, target, state);
+      case HloOpcode::kReverse:
+        return wants_align &&
+               AreDimsEqual(hlo->shape().dimensions(), target.dimensions(),
+                            hlo->dimensions()) &&
+               TryPlanElementwise(hlo, target, state);
+      case HloOpcode::kReduceWindow:
+        return wants_align && TryPlanReduceWindow(hlo, target, state);
+      case HloOpcode::kDot:
+        return wants_align && TryPlanDot(hlo, target, state);
       case HloOpcode::kConcatenate:
         return is_static_array && (wants_align || any_operand_aligned) &&
                TryPlanConcatenate(hlo, target, wants_align, state);
@@ -2175,6 +2386,26 @@ class HaloShardAlignerImpl {
             target,
             state.GetWithShape(hlo->mutable_operand(0), entry.input_dims),
             hlo->dimensions()));
+      case HloOpcode::kReshape:
+        return state.comp->AddInstruction(HloInstruction::CreateReshape(
+            target,
+            state.GetWithShape(hlo->mutable_operand(0), entry.input_dims)));
+      case HloOpcode::kReduceWindow:
+        return state.comp->AddInstruction(hlo->CloneWithNewOperands(
+            target,
+            {state.GetWithShape(hlo->mutable_operand(0), entry.input_dims),
+             hlo->mutable_operand(1)}));
+      case HloOpcode::kDot: {
+        std::optional<DotOperandDims> dims =
+            TryComputeDotOperandDims(hlo, target, axes_);
+        DCHECK(dims.has_value());
+        HloInstruction* lhs =
+            state.GetWithShape(hlo->mutable_operand(0), dims->lhs);
+        HloInstruction* rhs =
+            state.GetWithShape(hlo->mutable_operand(1), dims->rhs);
+        return state.comp->AddInstruction(
+            hlo->CloneWithNewOperands(target, {lhs, rhs}));
+      }
       case HloOpcode::kConcatenate:
         return RewriteConcatenate(hlo, entry, state);
       case HloOpcode::kSlice:
