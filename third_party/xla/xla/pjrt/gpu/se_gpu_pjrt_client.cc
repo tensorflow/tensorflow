@@ -2983,6 +2983,9 @@ static absl::StatusOr<PjRtStreamExecutorExecutionOutput> RunGpuAsync(
   absl::flat_hash_map<BufferAllocation::Index, absl::InlinedVector<size_t, 1>>
       result_indices_by_allocation;
 
+  const Shape& result_shape = gpu_exec->program_shape().result();
+  const bool result_is_tuple = result_shape.IsTuple();
+
   // Device addresses retained as live outputs when temporary allocations are
   // torn down.
   absl::flat_hash_set<se::DeviceAddressBase> buffers_in_result;
@@ -3028,17 +3031,20 @@ static absl::StatusOr<PjRtStreamExecutorExecutionOutput> RunGpuAsync(
         // may alias, not buffers that must alias.
         buffers_in_result.insert(input->mem());
         return absl::OkStatus();
-      } else if (!ShapeUtil::GetSubshape(gpu_exec->result_shape(), index)
-                      .IsTuple()) {
-        ABSL_ASSIGN_OR_RETURN(
-            result_buffer,
-            allocation_scope->AllocateCopyProtectedOutputBuffer(
-                run_options, buffer_allocations, index, *allocation,
-                memory_allocator, [&](absl::Status status) {
-                  return ResourceExhausted(
-                      "%s\n%s\n", status.message(),
-                      gpu_exec->buffer_allocations_debug_summary());
-                }));
+      } else {
+        const Shape& subshape =
+            result_is_tuple ? result_shape.tuple_shapes(i) : result_shape;
+        if (!subshape.IsTuple()) {
+          ABSL_ASSIGN_OR_RETURN(
+              result_buffer,
+              allocation_scope->AllocateCopyProtectedOutputBuffer(
+                  run_options, buffer_allocations, index, *allocation,
+                  memory_allocator, [&](absl::Status status) {
+                    return ResourceExhausted(
+                        "%s\n%s\n", status.message(),
+                        gpu_exec->buffer_allocations_debug_summary());
+                  }));
+        }
       }
     }
 
@@ -3055,8 +3061,8 @@ static absl::StatusOr<PjRtStreamExecutorExecutionOutput> RunGpuAsync(
     return absl::OkStatus();
   };
 
-  if (gpu_exec->result_shape().IsTuple()) {
-    int tuple_count = gpu_exec->result_shape().tuple_shapes().size();
+  if (result_is_tuple) {
+    int tuple_count = result_shape.tuple_shapes().size();
     for (int i = 0; i < tuple_count; ++i) {
       ABSL_RETURN_IF_ERROR(set_result({i}, i));
     }

@@ -165,6 +165,8 @@ class GpuExecutable : public HloModuleExecutable {
 
   xla::Shape result_shape() const override { return program_shape_.result(); }
 
+  const ProgramShape& program_shape() const { return program_shape_; }
+
   const absl::flat_hash_map<ShapeIndex, OutputInfo>& output_info() const {
     return output_info_;
   }
