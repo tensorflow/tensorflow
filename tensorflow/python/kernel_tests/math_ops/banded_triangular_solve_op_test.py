@@ -212,6 +212,19 @@ class BandedTriangularSolveOpTest(test.TestCase):
       with self.assertRaises(ValueError):
         self._verifySolve(matrix, rhs, batch_dims=[2, 3])
 
+  @test_util.run_in_graph_and_eager_modes
+  @test_util.disable_xla("XLA cannot throw assertion errors during a kernel.")
+  def testSingularMatrixInLaterBatch(self):
+    rhs = np.ones((3, 1))
+    for lower in (True, False):
+      with self.subTest(lower=lower):
+        # Broadcast one RHS across two matrices. Only the second is singular.
+        bands = np.ones((2, 2, 3))
+        bands[1, 0 if lower else -1, 1] = 0.
+        with self.assertRaisesOpError("Input matrix is not invertible."):
+          self.evaluate(
+              linalg_ops.banded_triangular_solve(bands, rhs, lower=lower))
+
   @test_util.run_deprecated_v1
   @test_util.disable_xla("XLA cannot throw assertion errors during a kernel.")
   def testNotInvertible(self):
