@@ -1174,9 +1174,9 @@ absl::Status CreateConstantTensorAttrValue(DataType type, double value,
       SET_TENSOR_VAL_CASE(DT_FLOAT, float, float);
       SET_TENSOR_VAL_CASE(DT_DOUBLE, double, double);
       SET_TENSOR_VAL_CASE(DT_INT64, int64_t, int64);
-      SET_TENSOR_VAL_CASE(DT_UINT64, int64_t, int64);
+      SET_TENSOR_VAL_CASE(DT_UINT64, uint64_t, uint64);
       SET_TENSOR_VAL_CASE(DT_INT32, int32_t, int);
-      SET_TENSOR_VAL_CASE(DT_UINT32, int32_t, int);
+      SET_TENSOR_VAL_CASE(DT_UINT32, uint32_t, uint32);
       SET_TENSOR_VAL_CASE(DT_INT16, int32_t, int);
       SET_TENSOR_VAL_CASE(DT_UINT16, int32_t, int);
       SET_TENSOR_VAL_CASE(DT_INT8, int32_t, int);

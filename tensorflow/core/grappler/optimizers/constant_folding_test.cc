@@ -3951,6 +3951,30 @@ TEST_F(ConstantFoldingTest, MaterializeConstantValuedNode) {
   }
 }
 
+TEST_F(ConstantFoldingTest, MaterializeUnsignedOnesLike) {
+  for (const Tensor& expected : {test::AsTensor<uint32_t>({1, 1, 1, 1}),
+                                 test::AsTensor<uint64_t>({1, 1, 1, 1})}) {
+    Scope scope = Scope::NewRootScope();
+    Output x = ops::Placeholder(scope.WithOpName("x"), expected.dtype(),
+                                ops::Placeholder::Shape(expected.shape()));
+    ops::OnesLike(scope.WithOpName("ones"), x);
+    GrapplerItem item;
+    TF_ASSERT_OK(scope.ToGraphDef(&item.graph));
+    item.fetch = {"ones"};
+
+    ConstantFolding optimizer(/*cpu_device=*/nullptr);
+    GraphDef output;
+    TF_ASSERT_OK(optimizer.Optimize(/*cluster=*/nullptr, item, &output));
+    NodeMap node_map(&output);
+    const NodeDef* ones = node_map.GetNode("ones");
+    ASSERT_NE(ones, nullptr);
+    ASSERT_EQ(ones->op(), "Const");
+    Tensor value;
+    ASSERT_TRUE(value.FromProto(ones->attr().at("value").tensor()));
+    test::ExpectEqual(expected, value);
+  }
+}
+
 TEST_F(ConstantFoldingTest, MaterializeConstantValuedNodeDisableCompression) {
   tensorflow::Scope scope = tensorflow::Scope::NewRootScope();
 
