@@ -120,8 +120,7 @@ absl::Status AppendStatus(absl::Status prior, absl::string_view context) {
 
 std::string Reindent(absl::string_view original,
                      const absl::string_view indentation) {
-  std::vector<std::string> pieces =
-      absl::StrSplit(absl::string_view(original.data(), original.size()), '\n');
+  std::vector<std::string> pieces = absl::StrSplit(original, '\n');
   return absl::StrJoin(
       pieces, "\n", [indentation](std::string* out, absl::string_view s) {
         absl::StrAppend(out, indentation, absl::StripAsciiWhitespace(s));
