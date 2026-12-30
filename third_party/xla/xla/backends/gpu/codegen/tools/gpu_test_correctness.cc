@@ -32,14 +32,13 @@ limitations under the License.
 #include "llvm/ADT/STLExtras.h"
 #include "xla/backends/gpu/codegen/tools/test_lib.h"
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
-#include "xla/codegen/emitters/symbolic_expr_context_mlir.h"
 #include "xla/codegen/tools/test_lib.h"
 #include "xla/debug_options_flags.h"
 #include "xla/error_spec.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/analysis/indexing_map_serialization.h"
 #include "xla/hlo/analysis/indexing_test_utils.h"
-#include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/shape.h"
 #include "xla/tests/hlo_pjrt_interpreter_reference_mixin.h"
 #include "xla/tests/hlo_pjrt_test_base.h"
@@ -112,8 +111,7 @@ std::pair<std::string, std::vector<int64_t>> ParseHeroAndIds(
 }
 
 TEST_F(CorrectnessTest, InputIndexingIsBijection) {
-  auto mlir_context = GetMlirContextForTest();
-  RegisterSymbolicExprStorage(&mlir_context);
+  SymbolicExprContext symbolic_expr_context;
   ASSERT_OK_AND_ASSIGN(auto module, LoadTestModule(flags.input_file));
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<EmitterData> emitter_data,
                        GetEmitter(*module));
@@ -121,7 +119,7 @@ TEST_F(CorrectnessTest, InputIndexingIsBijection) {
     ASSERT_OK_AND_ASSIGN(int64_t hero_index,
                          GetHeroIndex(hero_name, *emitter_data->analysis));
     auto indexing = emitter_data->emitter->ComputeThreadIdToInputIndexing(
-        hero_index, &mlir_context);
+        hero_index, &symbolic_expr_context);
     ASSERT_TRUE(indexing.has_value());
     for (int64_t id : ids) {
       ASSERT_OK(TestBijection(indexing.value()[id],
@@ -136,15 +134,14 @@ TEST_F(CorrectnessTest, InputIndexingIsBijection) {
 }
 
 TEST_F(CorrectnessTest, OutputIndexingIsBijection) {
-  auto mlir_context = GetMlirContextForTest();
-  RegisterSymbolicExprStorage(&mlir_context);
+  SymbolicExprContext symbolic_expr_context;
   ASSERT_OK_AND_ASSIGN(auto module, LoadTestModule(flags.input_file));
   ASSERT_OK_AND_ASSIGN(auto emitter_data, GetEmitter(*module));
   for (const auto& hero_name : flags.bijection_outputs) {
     ASSERT_OK_AND_ASSIGN(int64_t hero_index,
                          GetHeroIndex(hero_name, *emitter_data->analysis));
     auto indexing = emitter_data->emitter->ComputeThreadIdToOutputIndexing(
-        hero_index, &mlir_context);
+        hero_index, &symbolic_expr_context);
     ASSERT_TRUE(indexing.has_value());
     ASSERT_OK(TestBijection(
         *indexing, GetFirstArrayShape(

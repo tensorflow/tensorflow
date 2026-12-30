@@ -36,7 +36,6 @@ limitations under the License.
 #include "xla/codegen/emitters/ir/xla_ops.h"
 #include "xla/codegen/emitters/kernel_arguments.h"
 #include "xla/codegen/emitters/loop_kernel_emitter.h"
-#include "xla/codegen/emitters/symbolic_expr_context_mlir.h"
 #include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing_analysis.h"
 #include "xla/hlo/analysis/indexing_map.h"
@@ -53,8 +52,6 @@ namespace xla {
 namespace gpu {
 namespace {
 
-using ::mlir::MLIRContext;
-
 const Shape& GetIndexShape(const Shape& shape) {
   return shape.IsTuple() ? shape.tuple_shapes(0) : shape;
 }
@@ -62,24 +59,25 @@ const Shape& GetIndexShape(const Shape& shape) {
 }  // namespace
 
 std::optional<IndexingMap> LoopFusion::ComputeThreadIdToOutputIndexing(
-    int64_t root_index, MLIRContext* mlir_context) const {
+    int64_t root_index, SymbolicExprContext* symbolic_expr_context) const {
   return emitters::LoopFusionKernelEmitter::ComputeWorkItemIdToOutputIndexing(
       GetWorkDimensions(),
-      GetIndexShape(analysis_.fusion_root(root_index).shape()), mlir_context);
+      GetIndexShape(analysis_.fusion_root(root_index).shape()),
+      symbolic_expr_context);
 }
 
 std::optional<std::vector<IndexingMap>>
-LoopFusion::ComputeThreadIdToInputIndexing(int64_t root_index,
-                                           MLIRContext* mlir_context) const {
+LoopFusion::ComputeThreadIdToInputIndexing(
+    int64_t root_index, SymbolicExprContext* symbolic_expr_context) const {
   std::optional<IndexingMap> thread_id_to_output_indexing =
-      ComputeThreadIdToOutputIndexing(root_index, mlir_context);
+      ComputeThreadIdToOutputIndexing(root_index, symbolic_expr_context);
   if (!thread_id_to_output_indexing.has_value()) {
     return std::nullopt;
   }
   const HloInstruction* fusion_root =
       &analysis_.fusion_root(root_index).instruction();
   auto output_to_input_indexing = ComputeOutputToInputIndexing(
-      fusion_root, /*output_id=*/0, GetSymbolicExprContext(mlir_context));
+      fusion_root, /*output_id=*/0, symbolic_expr_context);
   std::vector<IndexingMap> result;
   result.reserve(fusion_root->operand_count());
   for (int64_t operand_index = 0; operand_index < fusion_root->operand_count();

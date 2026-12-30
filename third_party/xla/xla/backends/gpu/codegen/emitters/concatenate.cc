@@ -37,6 +37,7 @@ limitations under the License.
 #include "xla/codegen/emitters/concatenate_kernel_emitter.h"
 #include "xla/codegen/emitters/ir/xla_ops.h"
 #include "xla/codegen/emitters/kernel_arguments.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/runtime/work_dimensions.h"
@@ -44,8 +45,6 @@ limitations under the License.
 
 namespace xla {
 namespace gpu {
-
-using ::mlir::MLIRContext;
 
 using KernelEmitter = emitters::ConcatenateFusionKernelEmitter;
 
@@ -65,13 +64,13 @@ LaunchDimensions ConcatenateFusion::launch_dimensions() const {
 }
 
 std::optional<IndexingMap> ConcatenateFusion::ComputeThreadIdToOutputIndexing(
-    int64_t root_index, MLIRContext* ctx) const {
+    int64_t root_index, SymbolicExprContext* ctx) const {
   return std::nullopt;
 }
 
 std::optional<std::vector<IndexingMap>>
-ConcatenateFusion::ComputeThreadIdToInputIndexing(int64_t root_index,
-                                                  MLIRContext* ctx) const {
+ConcatenateFusion::ComputeThreadIdToInputIndexing(
+    int64_t root_index, SymbolicExprContext* ctx) const {
   IndexingMap map_for_largest_shape =
       KernelEmitter::ComputeWorkItemIdToOutputIndexing(GetWorkDimensions(),
                                                        largest_shape_, ctx);

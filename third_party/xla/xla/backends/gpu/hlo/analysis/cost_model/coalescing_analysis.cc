@@ -32,14 +32,12 @@ limitations under the License.
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/MathExtras.h"
-#include "mlir/IR/MLIRContext.h"
 #include "mlir/Support/LLVM.h"
 #include "xla/backends/gpu/codegen/emitters/mlir_kernel_emitter.h"
 #include "xla/backends/gpu/codegen/fusion_emitter.h"
 #include "xla/backends/gpu/codegen/fusions.h"
 #include "xla/backends/gpu/hlo/analysis/gpu_fusible.h"
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
-#include "xla/codegen/emitters/symbolic_expr_context_mlir.h"
 #include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing_analysis.h"
 #include "xla/hlo/analysis/indexing_map.h"
@@ -167,8 +165,6 @@ double BandwidthUtilizationRateHeuristicForTiledMemoryAccess(
 }
 
 namespace {
-
-using ::mlir::MLIRContext;
 
 // Approximately estimate the number of memory transactions needed to load all
 // elements in every range and compare it with the "ideal" number of memory
@@ -492,7 +488,7 @@ bool IsIndexingCoalesced(IndexingMap& thread_x_to_linearized_input,
 std::optional<CoalescingMap> ComputeCoalescingForAllOperands(
     const HloFusionAnalysis& fusion_analysis,
     absl::Span<const HloInstruction* const> operands,
-    MLIRContext* mlir_context) {
+    SymbolicExprContext* symbolic_expr_context) {
   auto emitter =
       GetFusionEmitter(PreBufferAssignmentFusionInfo{fusion_analysis});
   const auto* fusion_interface =
@@ -501,8 +497,7 @@ std::optional<CoalescingMap> ComputeCoalescingForAllOperands(
   if (fusion_interface == nullptr) {
     return std::nullopt;
   }
-  SymbolicExprContext* symbolic_expr_context =
-      GetSymbolicExprContext(mlir_context);
+  CHECK(symbolic_expr_context != nullptr);
   llvm::SmallVector<IndexingMap, 4>
       operand_logical_to_linearized_physical_maps =
           MapLogicalToLinearizedPhysicalShape(operands, symbolic_expr_context);
@@ -512,7 +507,7 @@ std::optional<CoalescingMap> ComputeCoalescingForAllOperands(
     // Compute thread ID -> hero operand indexing maps.
     std::optional<std::vector<IndexingMap>> hero_indexing_maps =
         fusion_interface->ComputeThreadIdToInputIndexing(root_index,
-                                                         mlir_context);
+                                                         symbolic_expr_context);
     if (!hero_indexing_maps.has_value()) {
       return std::nullopt;
     }
@@ -562,23 +557,23 @@ std::optional<CoalescingMap> ComputeCoalescingForAllOperands(
 CoalescingAnalysis CoalescingAnalysis::Create(
     const HloInstruction* instr,
     absl::Span<const HloInstruction* const> operands,
-    const HloFusionAnalysis& fusion_analysis, MLIRContext* mlir_context,
-    bool use_heuristic) {
+    const HloFusionAnalysis& fusion_analysis,
+    SymbolicExprContext* symbolic_expr_context, bool use_heuristic) {
   return Create(/*producer=*/instr, /*consumer=*/nullptr, operands,
-                fusion_analysis, mlir_context, use_heuristic);
+                fusion_analysis, symbolic_expr_context, use_heuristic);
 }
 
 /*static*/
 CoalescingAnalysis CoalescingAnalysis::Create(
     const HloInstruction* producer, const HloInstruction* consumer,
     absl::Span<const HloInstruction* const> operands,
-    const HloFusionAnalysis& fusion_analysis, MLIRContext* mlir_context,
-    bool use_heuristic) {
+    const HloFusionAnalysis& fusion_analysis,
+    SymbolicExprContext* symbolic_expr_context, bool use_heuristic) {
   std::optional<CoalescingMap> coalescing_per_operand;
 
   if (!use_heuristic) {
     coalescing_per_operand = ComputeCoalescingForAllOperands(
-        fusion_analysis, operands, mlir_context);
+        fusion_analysis, operands, symbolic_expr_context);
   }
 
   if (coalescing_per_operand.has_value()) {

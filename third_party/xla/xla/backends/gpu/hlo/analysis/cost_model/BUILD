@@ -726,7 +726,6 @@ cc_library(
         "//xla/backends/gpu/codegen/emitters:mlir_kernel_emitter",
         "//xla/backends/gpu/hlo/analysis:gpu_fusible",
         "//xla/backends/gpu/hlo/analysis:hlo_fusion_analysis",
-        "//xla/codegen/emitters:symbolic_expr_context_mlir",
         "//xla/hlo/analysis:indexing_analysis",
         "//xla/hlo/analysis:interval",
         "//xla/hlo/analysis:symbolic_map",
@@ -741,7 +740,6 @@ cc_library(
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/types:span",
         "@llvm-project//llvm:Support",
-        "@llvm-project//mlir:IR",
         "@llvm-project//mlir:Support",
     ],
 )
@@ -757,7 +755,6 @@ xla_cc_test(
         "//xla/backends/gpu/codegen:fusion_emitter",
         "//xla/backends/gpu/codegen:fusions",
         "//xla/backends/gpu/hlo/analysis:hlo_fusion_analysis",
-        "//xla/codegen/emitters:symbolic_expr_context_mlir",
         "//xla/hlo/analysis/indexing:symbolic_map",
         "//xla/hlo/analysis/tiling:tile",
         "//xla/hlo/analysis/tiling:tiled_hlo",
@@ -772,7 +769,6 @@ xla_cc_test(
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest_main",
-        "@llvm-project//mlir:IR",
     ],
 )
 

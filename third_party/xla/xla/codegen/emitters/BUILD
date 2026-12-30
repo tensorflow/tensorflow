@@ -309,7 +309,6 @@ cc_library(
         ":computation_partitioner",
         ":elemental_hlo_to_mlir",
         ":kernel_arguments",
-        ":symbolic_expr_context_mlir",
         ":type_util",
         "//xla:frontend_attributes",
         "//xla:shape_util",
@@ -348,7 +347,6 @@ xla_cc_test(
     deps = [
         ":kernel_api_builder",
         ":kernel_arguments",
-        ":symbolic_expr_context_mlir",
         "//xla:shape_util",
         "//xla:xla_data_proto_cc",
         "//xla/codegen:kernel_spec",
@@ -372,7 +370,6 @@ xla_cc_test(
         "//xla/service:logical_buffer",
         "//xla/service/llvm_ir:llvm_util",
         "@com_google_googletest//:gtest_main",
-        "@llvm-project//mlir:AffineDialect",
         "@llvm-project//mlir:DLTIDialect",
         "@llvm-project//mlir:FuncDialect",
         "@llvm-project//mlir:IR",

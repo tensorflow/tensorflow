@@ -74,6 +74,7 @@ limitations under the License.
 #include "xla/codegen/emitters/ir/xla_ops.h"
 #include "xla/codegen/emitters/kernel_api_builder.h"
 #include "xla/codegen/emitters/kernel_arguments.h"
+#include "xla/codegen/emitters/symbolic_expr_context_mlir.h"
 #include "xla/codegen/emitters/type_util.h"
 #include "xla/codegen/mlir_kernel_source.h"
 #include "xla/future.h"
@@ -1096,7 +1097,8 @@ absl::StatusOr<mlir::OwningOpRef<mlir::ModuleOp>> CreateBitonicSortMlirModule(
   Value thread_id_x = thread_and_block_ids[0];
 
   IndexingMap indexing_map = emitters::GetDefaultWorkItemIndexingMap(
-      launch_dimensions.AsWorkDimensions(), iteration_shape, &mlir_context);
+      launch_dimensions.AsWorkDimensions(), iteration_shape,
+      GetSymbolicExprContext(&mlir_context));
 
   int64_t num_threads = launch_dimensions.thread_counts_per_block().x;
   int64_t num_values = sort->operand_count();

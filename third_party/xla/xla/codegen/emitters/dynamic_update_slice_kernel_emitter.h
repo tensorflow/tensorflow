@@ -30,6 +30,7 @@ limitations under the License.
 #include "xla/codegen/hlo_fusion_spec.h"
 #include "xla/codegen/kernel_emitter.h"
 #include "xla/codegen/mlir_kernel_source.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/hlo/utils/hlo_traversal.h"
@@ -69,11 +70,11 @@ class DynamicUpdateSliceKernelEmitter final
   // Get the mapping from work item id to output.
   static IndexingMap ComputeWorkItemIdToOutputIndexing(
       const WorkDimensions& work_dimensions, const Shape& update_shape,
-      mlir::MLIRContext* ctx);
+      SymbolicExprContext* symbolic_expr_context);
 
  private:
   IndexingMap ComputeWorkItemIdToInputIndexing(
-      mlir::MLIRContext* mlir_context) const;
+      SymbolicExprContext* symbolic_expr_context) const;
 
   absl::Status EmitEntryFunction(
       const emitters::PartitionedComputations& computations,

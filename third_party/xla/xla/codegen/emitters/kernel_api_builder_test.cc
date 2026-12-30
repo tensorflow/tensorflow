@@ -19,19 +19,16 @@ limitations under the License.
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
-#include "mlir/Dialect/Affine/IR/AffineOps.h"
 #include "mlir/Dialect/DLTI/DLTI.h"
 #include "mlir/Dialect/Func/IR/FuncDialect.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/LLVMIR/LLVMDialectDecl.h"
-#include "mlir/IR/AffineExpr.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "mlir/IR/Location.h"
 #include "mlir/IR/MLIRContext.h"
 #include "mlir/IR/OwningOpRef.h"
 #include "xla/codegen/emitters/ir/xla_ops.h"
 #include "xla/codegen/emitters/kernel_arguments.h"
-#include "xla/codegen/emitters/symbolic_expr_context_mlir.h"
 #include "xla/codegen/kernel_spec.h"
 #include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/analysis/hlo_ordering.h"
@@ -62,9 +59,7 @@ namespace xla::emitters {
 namespace {
 
 TEST(DefaultWorkItemIndexingMap, MultiDimensionTile) {
-  mlir::MLIRContext mlir_context;
-  RegisterSymbolicExprStorage(&mlir_context);
-  mlir_context.loadDialect<mlir::affine::AffineDialect>();
+  SymbolicExprContext symbolic_expr_context;
 
   WorkDimensions work_dimensions{NumWorkClusters{}, NumWorkGroups{2},
                                  NumWorkItems{3}, WorkTileSize{{4, 5, 6}}};
@@ -72,8 +67,8 @@ TEST(DefaultWorkItemIndexingMap, MultiDimensionTile) {
   Shape shape(PrimitiveType::F32, {6, 4, 5, 6});
   *shape.mutable_layout() = LayoutUtil::GetDefaultLayoutForShape(shape);
 
-  IndexingMap indexing_map =
-      GetDefaultWorkItemIndexingMap(work_dimensions, shape, &mlir_context);
+  IndexingMap indexing_map = GetDefaultWorkItemIndexingMap(
+      work_dimensions, shape, &symbolic_expr_context);
 
   // The shape is the same as the number of elements work dimensions, so there
   // are no constraints.
@@ -86,21 +81,19 @@ TEST(DefaultWorkItemIndexingMap, MultiDimensionTile) {
   EXPECT_EQ(indexing_map.GetDimensionCount(), 6);
 
   SymbolicMap symbolic_map = indexing_map.GetSymbolicMap();
-  SymbolicExprContext* symbolic_expr_context =
-      GetSymbolicExprContext(&mlir_context);
 
-  SymbolicExpr work_item_sym = CreateDimExpr(0, symbolic_expr_context);
-  SymbolicExpr work_group_sym = CreateDimExpr(3, symbolic_expr_context);
+  SymbolicExpr work_item_sym = CreateDimExpr(0, &symbolic_expr_context);
+  SymbolicExpr work_group_sym = CreateDimExpr(3, &symbolic_expr_context);
 
   EXPECT_EQ(symbolic_map.GetResult(0), work_group_sym * 3 + work_item_sym);
 
-  SymbolicExpr tile_sym_x = CreateSymbolExpr(0, symbolic_expr_context);
+  SymbolicExpr tile_sym_x = CreateSymbolExpr(0, &symbolic_expr_context);
   EXPECT_EQ(symbolic_map.GetResult(1), tile_sym_x);
 
-  SymbolicExpr tile_sym_y = CreateSymbolExpr(1, symbolic_expr_context);
+  SymbolicExpr tile_sym_y = CreateSymbolExpr(1, &symbolic_expr_context);
   EXPECT_EQ(symbolic_map.GetResult(2), tile_sym_y);
 
-  SymbolicExpr tile_sym_z = CreateSymbolExpr(2, symbolic_expr_context);
+  SymbolicExpr tile_sym_z = CreateSymbolExpr(2, &symbolic_expr_context);
   EXPECT_EQ(symbolic_map.GetResult(3), tile_sym_z);
 }
 

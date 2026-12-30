@@ -581,7 +581,7 @@ void AnnotatePiecewiseReads(mlir::ModuleOp module,
       analysis != nullptr && !has_scatter ? analysis->fusion_root_count() : 0;
   for (int64_t root = 0; root < num_roots; ++root) {
     const std::optional<std::vector<IndexingMap>> hero_maps =
-        emitter.ComputeThreadIdToInputIndexing(root, mlir_context);
+        emitter.ComputeThreadIdToInputIndexing(root, symbolic_expr_context);
     if (!hero_maps.has_value()) {
       continue;
     }
@@ -709,10 +709,12 @@ emitters::EpilogueSpecification MlirKernelEmitter::GetEpilogueForOutputIndexing(
     root_to_index[&root.instruction()] = root_to_index.size();
   }
 
+  SymbolicExprContext* symbolic_expr_context =
+      GetSymbolicExprContext(mlir_context);
   result.root_indexing.reserve(roots.size());
   for (auto* root : roots) {
-    auto indexing =
-        ComputeThreadIdToOutputIndexing(root_to_index[root], mlir_context);
+    auto indexing = ComputeThreadIdToOutputIndexing(root_to_index[root],
+                                                    symbolic_expr_context);
     if (result.index_ranges.empty()) {
       result.index_ranges.reserve(indexing->GetDimensionCount() +
                                   indexing->GetSymbolCount());
@@ -726,7 +728,7 @@ emitters::EpilogueSpecification MlirKernelEmitter::GetEpilogueForOutputIndexing(
     auto* hero = root_to_hero[root];
     auto epilogue_indexing = ComputeEpilogueInputToOutputIndexing(
         {*hero, &analysis.fusion()}, {*root, &analysis.fusion()},
-        GetSymbolicExprContext(mlir_context));
+        symbolic_expr_context);
     result.root_indexing.push_back(
         ComposeIndexingMaps(*indexing, epilogue_indexing));
   }
@@ -772,11 +774,11 @@ absl::Status MlirKernelEmitter::EmitMlir(mlir::ModuleOp module,
 
 IndexingMap MlirKernelEmitter::GetDefaultThreadIdIndexingMap(
     const LaunchDimensions& launch_dims, int unroll_factor, const Shape& shape,
-    mlir::MLIRContext* mlir_context) {
+    SymbolicExprContext* symbolic_expr_context) {
   WorkDimensions work_dimensions = launch_dims.AsWorkDimensions();
   work_dimensions.work_tile_size.dimensions.push_back(unroll_factor);
   return emitters::GetDefaultWorkItemIndexingMap(work_dimensions, shape,
-                                                 mlir_context);
+                                                 symbolic_expr_context);
 }
 
 void AddLoopTransformationPasses(mlir::OpPassManager& pm,

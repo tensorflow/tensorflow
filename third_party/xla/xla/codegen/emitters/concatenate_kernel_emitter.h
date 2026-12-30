@@ -30,6 +30,7 @@ limitations under the License.
 #include "xla/codegen/hlo_fusion_spec.h"
 #include "xla/codegen/kernel_emitter.h"
 #include "xla/codegen/mlir_kernel_source.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/ir/hlo_instructions.h"
 #include "xla/runtime/work_dimensions.h"
@@ -58,7 +59,7 @@ class ConcatenateFusionKernelEmitter final
 
   static IndexingMap ComputeWorkItemIdToOutputIndexing(
       const WorkDimensions& work_dimensions, const Shape& largest_shape,
-      mlir::MLIRContext* ctx);
+      SymbolicExprContext* ctx);
 
   // Get the shape used for indexing.
   // For concatenate, this is the largest shape.
@@ -77,7 +78,7 @@ class ConcatenateFusionKernelEmitter final
                                  BackendKind backend_kind);
 
  private:
-  IndexingMap ComputeWorkItemIdToOutputIndexing(mlir::MLIRContext* ctx) const;
+  IndexingMap ComputeWorkItemIdToOutputIndexing(SymbolicExprContext* ctx) const;
 
   bool ShouldEmitFastCpuCopy() const;
 

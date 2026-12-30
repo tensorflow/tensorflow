@@ -78,7 +78,6 @@ namespace gpu {
 using emitters::PartitionedComputations;
 using llvm::SmallVector;
 using mlir::ImplicitLocOpBuilder;
-using mlir::MLIRContext;
 using mlir::Value;
 using mlir::ValueRange;
 
@@ -99,7 +98,7 @@ struct ReductionFusion::EmitterState {
                const HloFusionInstruction& fusion,
                const PartitionedComputations& computations,
                const emitters::CallTargetProvider& call_target,
-               MLIRContext* mlir_context)
+               SymbolicExprContext* symbolic_expr_context)
       : owner(owner),
         entry_function(entry_function),
         fusion(fusion),
@@ -108,7 +107,7 @@ struct ReductionFusion::EmitterState {
         builder(entry_function.getLoc(), entry_function),
         computation(computations.FindPartitionedComputation(
             fusion.fused_instructions_computation())),
-        mlir_context(mlir_context) {
+        symbolic_expr_context(symbolic_expr_context) {
     int output_index = 0;
     for (const auto& [root_index, root] :
          llvm::enumerate(owner.analysis_.fusion_roots())) {
@@ -174,14 +173,13 @@ struct ReductionFusion::EmitterState {
   absl::flat_hash_map<const HloInstruction*, int> fusion_result_index_starts;
   absl::flat_hash_map<const HloInstruction*, int> root_indices;
   SmallVector<Value> thread_and_block_ids;
-  MLIRContext* mlir_context;
+  SymbolicExprContext* symbolic_expr_context;
 };
 
 PerThreadOutputs ReductionFusion::EmitterState::EmitPerThreadElements(
     int group_id, const HloValueMap& inits, const SmallVector<Value>& outputs) {
-  SymbolicExprContext* symbolic_expr_context =
-      GetSymbolicExprContext(mlir_context);
-  auto tile_indexing = owner.ComputeReductionInputIndexing(mlir_context);
+  auto tile_indexing =
+      owner.ComputeReductionInputIndexing(symbolic_expr_context);
   tile_indexing
       .GetMutableDimensionBound(MlirKernelFusion::kIndexingMapBlockIdxDims[2])
       .upper = owner.reduction_heroes_.size();
@@ -269,7 +267,7 @@ SmallVector<Value> ReductionFusion::EmitterState::WriteToSharedMemory(
     absl::Span<const HloInstruction* const> reductions,
     const HloValueMap& values, std::optional<int> padding) {
   SmallVector<int64_t> shape;
-  auto map = owner.GetSharedMemoryWriteMap(mlir_context);
+  auto map = owner.GetSharedMemoryWriteMap(symbolic_expr_context);
   for (auto result : map.GetSymbolicMap().GetResults()) {
     shape.push_back(
         map.GetRangeEvaluator().ComputeExpressionRange(result).upper + 1);
@@ -337,7 +335,8 @@ mlir::ValueRange ReductionFusion::EmitterState::ReduceViaSharedMemory(
     int group_id, const PerThreadOutputs& per_thread, const HloValueMap& inits,
     std::optional<int> padding, int max_dist) {
   const auto& reductions = owner.reduction_heroes_[group_id];
-  auto read_indexing = owner.GetSharedMemoryReductionReadMap(mlir_context);
+  auto read_indexing =
+      owner.GetSharedMemoryReductionReadMap(symbolic_expr_context);
   auto loop_indexing = read_indexing;
   // All threads must participate in the shuffle, so we clear the constraints
   // for the iteration. Otherwise, some threads might not be part of the loop,
@@ -374,7 +373,7 @@ mlir::ValueRange ReductionFusion::EmitterState::ReduceViaSharedMemory(
         }
         auto reduced = ShuffleReduce(reductions, reduce_args, max_dist);
         return owner.EvaluateEpilogue(reduced, outputs, *this, group_id,
-                                      symbol_values, this->mlir_context);
+                                      symbol_values);
       });
 }
 
@@ -419,12 +418,13 @@ ReductionFusion::ReductionFusion(const HloFusionAnalysis& analysis)
 }
 
 IndexingMap ReductionFusion::GetIndexingMap(
-    mlir::MLIRContext* mlir_context, llvm::ArrayRef<SymbolicExpr> results,
+    SymbolicExprContext* symbolic_expr_context,
+    llvm::ArrayRef<SymbolicExpr> results,
     absl::Span<int64_t const> symbol_sizes) const {
   auto num_groups = static_cast<int64_t>(reduction_heroes_.size());
   return IndexingMap{
-      SymbolicMap::Get(GetSymbolicExprContext(mlir_context), 6,
-                       symbol_sizes.size(), llvm::to_vector(results)),
+      SymbolicMap::Get(symbolic_expr_context, 6, symbol_sizes.size(),
+                       llvm::to_vector(results)),
       DimVarsFromGPUGrid({Product(num_threads_), 1, 1,
                           static_cast<int64_t>(gpu_blocks_[0]),
                           static_cast<int64_t>(gpu_blocks_[1]), num_groups}),
@@ -433,12 +433,12 @@ IndexingMap ReductionFusion::GetIndexingMap(
 }
 
 IndexingMap ReductionFusion::GetThreadIndexingMap(
-    mlir::MLIRContext* mlir_context, llvm::ArrayRef<SymbolicExpr> results,
+    SymbolicExprContext* symbolic_expr_context,
+    llvm::ArrayRef<SymbolicExpr> results,
     absl::Span<std::pair<SymbolicExpr, Interval> const> constraints,
     absl::Span<int64_t const> symbol_sizes) const {
-  auto symbolic_map =
-      SymbolicMap::Get(GetSymbolicExprContext(mlir_context), 1,
-                       symbol_sizes.size(), llvm::to_vector(results));
+  auto symbolic_map = SymbolicMap::Get(
+      symbolic_expr_context, 1, symbol_sizes.size(), llvm::to_vector(results));
   return IndexingMap{
       symbolic_map,
       {IndexingMap::Variable{0, Product(num_threads_) - 1,
@@ -458,7 +458,7 @@ LaunchDimensions ReductionFusion::launch_dimensions() const {
 }
 
 std::vector<emitters::EpilogueSpecification> ReductionFusion::GetEpilogues(
-    const HloFusionInstruction& fusion, MLIRContext* mlir_context) const {
+    const HloFusionInstruction& fusion, mlir::MLIRContext* mlir_context) const {
   std::vector<emitters::EpilogueSpecification> epilogues;
   epilogues.reserve(reduction_heroes_.size());
   for (const auto& [heroes, roots] :
@@ -482,9 +482,10 @@ absl::Status ReductionFusion::EmitEntryFunction(
     const emitters::CallTargetProvider& call_targets,
     mlir::func::FuncOp entry_function,
     const HloFusionInstruction& fusion) const {
-  mlir::MLIRContext* mlir_context = entry_function->getContext();
-  EmitterState state{*this,        entry_function, fusion,
-                     computations, call_targets,   mlir_context};
+  EmitterState state{
+      *this,        entry_function,
+      fusion,       computations,
+      call_targets, GetSymbolicExprContext(entry_function->getContext())};
   auto& b = state.builder;
   b.setInsertionPointToStart(entry_function.addEntryBlock());
   state.thread_and_block_ids = EmitThreadAndBlockIds(b);
@@ -519,15 +520,13 @@ HloValueMap ReductionFusion::GetInits(int group_id, EmitterState& state) const {
 
 std::optional<std::vector<IndexingMap>>
 ReductionFusion::ComputeThreadIdToInputIndexing(
-    int64_t root_index, MLIRContext* mlir_context) const {
-  SymbolicExprContext* symbolic_expr_context =
-      GetSymbolicExprContext(mlir_context);
+    int64_t root_index, SymbolicExprContext* symbolic_expr_context) const {
   const auto& hero = analysis_.fusion_hero(root_index).instruction();
   std::vector<IndexingMap> result(hero.operand_count(),
                                   IndexingMap::GetUndefined());
   if (!groups_.is_reduction_root[root_index]) {
     auto thread_id_to_output_indexing =
-        ComputeThreadIdToOutputIndexing(root_index, mlir_context);
+        ComputeThreadIdToOutputIndexing(root_index, symbolic_expr_context);
     if (!thread_id_to_output_indexing.has_value()) {
       return std::nullopt;
     }
@@ -548,7 +547,7 @@ ReductionFusion::ComputeThreadIdToInputIndexing(
   // We don't have indexing for the init values.
   for (int64_t operand_index = 0; operand_index < hero.operand_count() / 2;
        ++operand_index) {
-    auto projected_map = ComputeReductionInputIndexing(mlir_context);
+    auto projected_map = ComputeReductionInputIndexing(symbolic_expr_context);
     AddGroupIdConstraint(projected_map, root_index, groups_);
     result[operand_index] =
         projected_map * GetBitcastMap(input_shape_,
@@ -560,12 +559,10 @@ ReductionFusion::ComputeThreadIdToInputIndexing(
 }
 
 std::optional<IndexingMap> ReductionFusion::ComputeThreadIdToOutputIndexing(
-    int64_t root_index, MLIRContext* mlir_context) const {
-  SymbolicExprContext* symbolic_expr_context =
-      GetSymbolicExprContext(mlir_context);
+    int64_t root_index, SymbolicExprContext* symbolic_expr_context) const {
   if (!groups_.is_reduction_root[root_index]) {
     auto map = ComposeIndexingMaps(
-        ComputeReductionInputIndexing(mlir_context),
+        ComputeReductionInputIndexing(symbolic_expr_context),
         GetBitcastMap(input_shape_, analysis_.fusion_root(root_index).shape(),
                       symbolic_expr_context));
     AddGroupIdConstraint(map, root_index, groups_);
@@ -573,7 +570,8 @@ std::optional<IndexingMap> ReductionFusion::ComputeThreadIdToOutputIndexing(
     return map;
   }
 
-  auto projected_indexing = ComputeReductionOutputIndexing(mlir_context);
+  auto projected_indexing =
+      ComputeReductionOutputIndexing(symbolic_expr_context);
   auto output_shape = reduction_dimensions_.GetOutputShape();
   CHECK_EQ(output_shape.size(),
            projected_indexing.GetSymbolicMap().GetNumResults());
@@ -594,8 +592,7 @@ std::optional<IndexingMap> ReductionFusion::ComputeThreadIdToOutputIndexing(
 
 SmallVector<Value> ReductionFusion::EvaluateEpilogue(
     const HloValueMap& results, llvm::SmallVector<Value> outputs,
-    EmitterState& state, int group_id, ValueRange symbol_values,
-    mlir::MLIRContext* mlir_context) const {
+    EmitterState& state, int group_id, ValueRange symbol_values) const {
   ImplicitLocOpBuilder& b = state.builder;
   const auto& epilogue = state.computations.epilogues()[group_id];
   if (epilogue.roots.empty()) {
@@ -609,7 +606,8 @@ SmallVector<Value> ReductionFusion::EvaluateEpilogue(
                              results, epilogue_input_indices, b);
   int first_root_index = state.root_indices[epilogue.roots.front()];
   auto thread_has_output = emitters::CheckConstraints(
-      *ComputeThreadIdToOutputIndexing(first_root_index, mlir_context),
+      *ComputeThreadIdToOutputIndexing(first_root_index,
+                                       state.symbolic_expr_context),
       state.thread_and_block_ids, symbol_values, b);
   for (auto [index, root] : llvm::enumerate(epilogue.roots)) {
     auto output_indices =
@@ -663,9 +661,7 @@ ColumnReductionFusion::ColumnReductionFusion(const HloFusionAnalysis& analysis)
 }
 
 IndexingMap ColumnReductionFusion::ComputeReductionOutputIndexing(
-    MLIRContext* mlir_context) const {
-  SymbolicExprContext* symbolic_expr_context =
-      GetSymbolicExprContext(mlir_context);
+    SymbolicExprContext* symbolic_expr_context) const {
   auto thread_id = DelinearizeInBoundsIndex(
       CreateDimExpr(0, symbolic_expr_context), num_threads_);
   SymbolicExpr bx = CreateDimExpr(3, symbolic_expr_context);
@@ -676,16 +672,14 @@ IndexingMap ColumnReductionFusion::ComputeReductionOutputIndexing(
   SmallVector<SymbolicExpr, 2> results{
       block_id[0],
       (block_id[1] * kTileSize + thread_id[0]) * vector_size_ + vector_index};
-  IndexingMap projected_index =
-      GetIndexingMap(mlir_context, results, /*symbol_sizes=*/{vector_size_});
+  IndexingMap projected_index = GetIndexingMap(symbolic_expr_context, results,
+                                               /*symbol_sizes=*/{vector_size_});
   projected_index.AddConstraint(thread_id[1], {0, 0});
   return projected_index;
 }
 
 IndexingMap ColumnReductionFusion::ComputeReductionInputIndexing(
-    MLIRContext* mlir_context) const {
-  SymbolicExprContext* symbolic_expr_context =
-      GetSymbolicExprContext(mlir_context);
+    SymbolicExprContext* symbolic_expr_context) const {
   auto thread_id = DelinearizeInBoundsIndex(
       CreateDimExpr(0, symbolic_expr_context), num_threads_);
   SymbolicExpr bx = CreateDimExpr(3, symbolic_expr_context);
@@ -700,7 +694,7 @@ IndexingMap ColumnReductionFusion::ComputeReductionInputIndexing(
       block_id[0], thread_id[0] + element_index * num_threads_[1],
       (block_id[1] * kTileSize + thread_id[1]) * vector_size_ + vector_index};
   IndexingMap map =
-      GetIndexingMap(mlir_context, results, tile_sizes_per_thread_);
+      GetIndexingMap(symbolic_expr_context, results, tile_sizes_per_thread_);
   for (auto [result, dim_size] :
        llvm::zip(results, reduction_dimensions_.dimensions)) {
     map.AddConstraint(result, {0, dim_size - 1});
@@ -709,28 +703,24 @@ IndexingMap ColumnReductionFusion::ComputeReductionInputIndexing(
 }
 
 IndexingMap ColumnReductionFusion::GetSharedMemoryReductionReadMap(
-    MLIRContext* mlir_context) const {
-  SymbolicExprContext* symbolic_expr_context =
-      GetSymbolicExprContext(mlir_context);
+    SymbolicExprContext* symbolic_expr_context) const {
   auto thread_id = DelinearizeInBoundsIndex(
       CreateDimExpr(0, symbolic_expr_context), num_threads_);
   auto vector_index = CreateSymbolExpr(0, symbolic_expr_context);
   return GetThreadIndexingMap(
-      mlir_context, {thread_id[0], thread_id[1] * vector_size_ + vector_index},
-      {},
+      symbolic_expr_context,
+      {thread_id[0], thread_id[1] * vector_size_ + vector_index}, {},
       /*symbol_sizes=*/{vector_size_});
 }
 
 IndexingMap ColumnReductionFusion::GetSharedMemoryWriteMap(
-    MLIRContext* mlir_context) const {
-  SymbolicExprContext* symbolic_expr_context =
-      GetSymbolicExprContext(mlir_context);
+    SymbolicExprContext* symbolic_expr_context) const {
   auto thread_id = DelinearizeInBoundsIndex(
       CreateDimExpr(0, symbolic_expr_context), num_threads_);
   auto vector_index = CreateSymbolExpr(0, symbolic_expr_context);
   return GetThreadIndexingMap(
-      mlir_context, {thread_id[1], thread_id[0] * vector_size_ + vector_index},
-      {},
+      symbolic_expr_context,
+      {thread_id[1], thread_id[0] * vector_size_ + vector_index}, {},
       /*symbol_sizes=*/{vector_size_});
 }
 
@@ -786,24 +776,20 @@ SmallColumnReductionFusion::SmallColumnReductionFusion(
 }
 
 IndexingMap SmallColumnReductionFusion::ComputeReductionOutputIndexing(
-    MLIRContext* mlir_context) const {
-  SymbolicExprContext* symbolic_expr_context =
-      GetSymbolicExprContext(mlir_context);
+    SymbolicExprContext* symbolic_expr_context) const {
   auto thread_id = CreateDimExpr(0, symbolic_expr_context);
   auto block_id = CreateDimExpr(3, symbolic_expr_context);
   auto vector_index = CreateSymbolExpr(0, symbolic_expr_context);
   SmallVector<SymbolicExpr> results{
       block_id, (thread_id + vector_index * num_threads_[0]) / shared_rows_};
-  IndexingMap projected_index =
-      GetIndexingMap(mlir_context, results, /*symbol_sizes=*/{vector_size_});
+  IndexingMap projected_index = GetIndexingMap(symbolic_expr_context, results,
+                                               /*symbol_sizes=*/{vector_size_});
   projected_index.AddConstraint(thread_id % shared_rows_, {0, 0});
   return projected_index;
 }
 
 IndexingMap SmallColumnReductionFusion::ComputeReductionInputIndexing(
-    MLIRContext* mlir_context) const {
-  SymbolicExprContext* symbolic_expr_context =
-      GetSymbolicExprContext(mlir_context);
+    SymbolicExprContext* symbolic_expr_context) const {
   auto thread_id = CreateDimExpr(0, symbolic_expr_context);
   auto block_id = CreateDimExpr(3, symbolic_expr_context);
   SymbolicExpr loop_index = CreateSymbolExpr(0, symbolic_expr_context);
@@ -811,7 +797,7 @@ IndexingMap SmallColumnReductionFusion::ComputeReductionInputIndexing(
 
   SymbolicExpr linear_index = thread_id * vector_size_ + vector_index +
                               loop_index * (vector_size_ * num_threads_[0]);
-  auto map = GetIndexingMap(mlir_context, {block_id, linear_index},
+  auto map = GetIndexingMap(symbolic_expr_context, {block_id, linear_index},
                             {loop_size_, vector_size_}) *
              GetBitcastMap({num_blocks_[0], input_shape_[1] * input_shape_[2]},
                            ShapeUtil::MakeShapeWithDescendingLayout(
@@ -826,26 +812,22 @@ IndexingMap SmallColumnReductionFusion::ComputeReductionInputIndexing(
 }
 
 IndexingMap SmallColumnReductionFusion::GetSharedMemoryReductionReadMap(
-    MLIRContext* mlir_context) const {
-  SymbolicExprContext* symbolic_expr_context =
-      GetSymbolicExprContext(mlir_context);
+    SymbolicExprContext* symbolic_expr_context) const {
   auto indices = DelinearizeInBoundsIndex(
       CreateDimExpr(0, symbolic_expr_context) +
           CreateSymbolExpr(0, symbolic_expr_context) * num_threads_[0],
       {input_shape_[2], shared_rows_});
-  return GetThreadIndexingMap(mlir_context, {indices[1], indices[0]}, {},
-                              /*symbol_sizes=*/{vector_size_});
+  return GetThreadIndexingMap(symbolic_expr_context, {indices[1], indices[0]},
+                              {}, /*symbol_sizes=*/{vector_size_});
 }
 
 IndexingMap SmallColumnReductionFusion::GetSharedMemoryWriteMap(
-    MLIRContext* mlir_context) const {
-  SymbolicExprContext* symbolic_expr_context =
-      GetSymbolicExprContext(mlir_context);
+    SymbolicExprContext* symbolic_expr_context) const {
   auto indices = DelinearizeInBoundsIndex(
       CreateDimExpr(0, symbolic_expr_context) * vector_size_ +
           CreateSymbolExpr(0, symbolic_expr_context),
       {shared_rows_, input_shape_[2]});
-  return GetThreadIndexingMap(mlir_context, indices, {},
+  return GetThreadIndexingMap(symbolic_expr_context, indices, {},
                               /*symbol_sizes=*/{vector_size_});
 }
 
@@ -933,9 +915,7 @@ RowReductionFusion::RowReductionFusion(const HloFusionAnalysis& analysis)
 }
 
 IndexingMap RowReductionFusion::ComputeReductionInputIndexing(
-    MLIRContext* mlir_context) const {
-  SymbolicExprContext* symbolic_expr_context =
-      GetSymbolicExprContext(mlir_context);
+    SymbolicExprContext* symbolic_expr_context) const {
   auto thread_id = DelinearizeInBoundsIndex(
       CreateDimExpr(0, symbolic_expr_context), num_threads_);
 
@@ -955,7 +935,8 @@ IndexingMap RowReductionFusion::ComputeReductionInputIndexing(
           (minor_reduced * num_threads_[1]) + thread_id[1],
       vector_index,
   };
-  auto map = GetIndexingMap(mlir_context, indices, tile_sizes_per_thread_);
+  auto map =
+      GetIndexingMap(symbolic_expr_context, indices, tile_sizes_per_thread_);
   for (auto [result, input_dim] : llvm::zip(indices, input_shape_)) {
     map.AddConstraint(result, {0, input_dim - 1});
   }
@@ -963,17 +944,16 @@ IndexingMap RowReductionFusion::ComputeReductionInputIndexing(
 }
 
 IndexingMap RowReductionFusion::ComputeReductionOutputIndexing(
-    MLIRContext* mlir_context) const {
-  SymbolicExprContext* symbolic_expr_context =
-      GetSymbolicExprContext(mlir_context);
+    SymbolicExprContext* symbolic_expr_context) const {
   auto thread_id = DelinearizeInBoundsIndex(
       CreateDimExpr(0, symbolic_expr_context), num_threads_);
   SymbolicExpr bx = CreateDimExpr(3, symbolic_expr_context);
   SymbolicExpr by = CreateDimExpr(4, symbolic_expr_context);
   auto block_id =
       DelinearizeInBoundsIndex(bx + gpu_blocks_[0] * by, num_blocks_);
-  IndexingMap projected_index = GetIndexingMap(
-      mlir_context, block_id[0] * tile_sizes_per_block_[0] + thread_id[0]);
+  IndexingMap projected_index =
+      GetIndexingMap(symbolic_expr_context,
+                     block_id[0] * tile_sizes_per_block_[0] + thread_id[0]);
   projected_index.AddConstraint(thread_id[1], {0, 0});
   return projected_index;
 }
@@ -983,23 +963,23 @@ int RowReductionFusion::GetWarpsPerRow() const {
 }
 
 IndexingMap RowReductionFusion::GetSharedMemoryReductionReadMap(
-    MLIRContext* mlir_context) const {
+    SymbolicExprContext* symbolic_expr_context) const {
   auto thread_id = DelinearizeInBoundsIndex(
-      CreateDimExpr(0, GetSymbolicExprContext(mlir_context)), num_threads_);
+      CreateDimExpr(0, symbolic_expr_context), num_threads_);
   auto lane_id = thread_id[1] % WarpSize();
-  return GetThreadIndexingMap(mlir_context, {thread_id[0], lane_id},
+  return GetThreadIndexingMap(symbolic_expr_context, {thread_id[0], lane_id},
                               {{thread_id[1], {0, GetWarpsPerRow() - 1}}});
 }
 
 IndexingMap RowReductionFusion::GetSharedMemoryWriteMap(
-    MLIRContext* mlir_context) const {
+    SymbolicExprContext* symbolic_expr_context) const {
   auto thread_id = DelinearizeInBoundsIndex(
-      CreateDimExpr(0, GetSymbolicExprContext(mlir_context)), num_threads_);
+      CreateDimExpr(0, symbolic_expr_context), num_threads_);
   // The reduced dimension is tiled; each warp writes one element to shared
   // memory (from lane 0).
   auto lane_id = thread_id[1] % WarpSize();
   auto warp_id = thread_id[1] / WarpSize();
-  return GetThreadIndexingMap(mlir_context, {thread_id[0], warp_id},
+  return GetThreadIndexingMap(symbolic_expr_context, {thread_id[0], warp_id},
                               {{lane_id, {0, 0}}});
 }
 
@@ -1018,7 +998,7 @@ llvm::SmallVector<mlir::Value> RowReductionFusion::EmitReduction(
     // shared memory.
     return EvaluateEpilogue(per_thread.reduction_scalars,
                             std::move(per_thread.outputs), state, group_id,
-                            /*symbol_values=*/{}, state.mlir_context);
+                            /*symbol_values=*/{});
   }
 
   return state.ReduceViaSharedMemory(group_id, per_thread, inits);
@@ -1156,9 +1136,7 @@ int64_t MultiRowReductionFusion::GetNumBlocks(
 }
 
 IndexingMap MultiRowReductionFusion::ComputeReductionInputIndexing(
-    MLIRContext* mlir_context) const {
-  SymbolicExprContext* symbolic_expr_context =
-      GetSymbolicExprContext(mlir_context);
+    SymbolicExprContext* symbolic_expr_context) const {
   auto thread_id = DelinearizeInBoundsIndex(
       CreateDimExpr(0, symbolic_expr_context), num_threads_);
   auto block_id = CreateSymbolicConstant(0, symbolic_expr_context);
@@ -1175,7 +1153,8 @@ IndexingMap MultiRowReductionFusion::ComputeReductionInputIndexing(
       major_reduced, block_id * num_threads_[0] + thread_id[0],
       thread_id[1] * tile_sizes_per_thread_[1] + vector_index};
 
-  auto map = GetIndexingMap(mlir_context, indices, tile_sizes_per_thread_);
+  auto map =
+      GetIndexingMap(symbolic_expr_context, indices, tile_sizes_per_thread_);
   for (auto [result, input_dim] : llvm::zip(indices, input_shape_)) {
     map.AddConstraint(result, {0, input_dim - 1});
   }
@@ -1183,9 +1162,7 @@ IndexingMap MultiRowReductionFusion::ComputeReductionInputIndexing(
 }
 
 IndexingMap MultiRowReductionFusion::ComputeReductionOutputIndexing(
-    MLIRContext* mlir_context) const {
-  SymbolicExprContext* symbolic_expr_context =
-      GetSymbolicExprContext(mlir_context);
+    SymbolicExprContext* symbolic_expr_context) const {
   auto thread_id = DelinearizeInBoundsIndex(
       CreateDimExpr(0, symbolic_expr_context), num_threads_);
   auto block_id = CreateSymbolicConstant(0, symbolic_expr_context);
@@ -1195,8 +1172,8 @@ IndexingMap MultiRowReductionFusion::ComputeReductionOutputIndexing(
     block_id =
         DelinearizeInBoundsIndex(bx + gpu_blocks_[0] * by, num_blocks_)[0];
   }
-  IndexingMap projected_index =
-      GetIndexingMap(mlir_context, block_id * num_threads_[0] + thread_id[0]);
+  IndexingMap projected_index = GetIndexingMap(
+      symbolic_expr_context, block_id * num_threads_[0] + thread_id[0]);
   projected_index.AddConstraint(thread_id[1] % num_threads_[1], {0, 0});
   // We don't need a constraint on the loop dimensions, because they are removed
   // by GetIndexingMap (since they don't show up in the output index
@@ -1213,7 +1190,7 @@ llvm::SmallVector<mlir::Value> MultiRowReductionFusion::EmitReduction(
   auto reduced = state.ShuffleReduce(reductions, per_thread.reduction_scalars,
                                      num_threads_[1] / 2);
   return EvaluateEpilogue(reduced, std::move(per_thread.outputs), state,
-                          group_id, /*symbol_values=*/{}, state.mlir_context);
+                          group_id, /*symbol_values=*/{});
 }
 
 std::unique_ptr<ReductionFusion> CreateReductionFusion(

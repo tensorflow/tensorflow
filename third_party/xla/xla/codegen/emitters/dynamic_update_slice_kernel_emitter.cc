@@ -130,12 +130,12 @@ DynamicUpdateSliceKernelEmitter::EmitKernelDefinition() {
 }
 
 IndexingMap DynamicUpdateSliceKernelEmitter::ComputeWorkItemIdToInputIndexing(
-    MLIRContext* mlir_context) const {
+    SymbolicExprContext* symbolic_expr_context) const {
   // It is guaranteed that all DUS ops have the same output shape at this point.
   const auto& update_shape =
       dus_ops_.front().GetOperand(kDUSUpdateIndex).shape();
   return ComputeWorkItemIdToOutputIndexing(work_dimensions_, update_shape,
-                                           mlir_context);
+                                           symbolic_expr_context);
 }
 
 Shape DynamicUpdateSliceKernelEmitter::GetIndexingShape(
@@ -145,9 +145,9 @@ Shape DynamicUpdateSliceKernelEmitter::GetIndexingShape(
 
 IndexingMap DynamicUpdateSliceKernelEmitter::ComputeWorkItemIdToOutputIndexing(
     const WorkDimensions& work_dimensions, const Shape& update_shape,
-    MLIRContext* mlir_context) {
+    SymbolicExprContext* symbolic_expr_context) {
   return GetDefaultWorkItemIndexingMap(work_dimensions, update_shape,
-                                       mlir_context);
+                                       symbolic_expr_context);
 }
 
 absl::Status DynamicUpdateSliceKernelEmitter::EmitEntryFunction(
@@ -158,11 +158,11 @@ absl::Status DynamicUpdateSliceKernelEmitter::EmitEntryFunction(
   mlir::ImplicitLocOpBuilder builder(entry_function.getLoc(), entry_function);
   builder.setInsertionPointToStart(entry_function.addEntryBlock());
 
-  auto indexing = ComputeWorkItemIdToInputIndexing(&mlir_context_);
-  indexing.Simplify();
-  indexing.RemoveUnusedSymbols();
   SymbolicExprContext* symbolic_expr_context =
       GetSymbolicExprContext(&mlir_context_);
+  auto indexing = ComputeWorkItemIdToInputIndexing(symbolic_expr_context);
+  indexing.Simplify();
+  indexing.RemoveUnusedSymbols();
 
   int num_inputs = fusion.fused_instructions_computation()->num_parameters();
   auto output_tensor_args =
@@ -238,7 +238,7 @@ absl::Status DynamicUpdateSliceKernelEmitter::EmitEntryFunction(
         const auto& root = fusion_spec_.fusion_roots()[i];
         const auto* dus_instr = &dus_ops_[i].instruction();
         IndexingMap copy_indexing = GetDefaultWorkItemIndexingMap(
-            work_dimensions_, root.shape(), &mlir_context_);
+            work_dimensions_, root.shape(), symbolic_expr_context);
         copy_indexing.Simplify();
         copy_indexing.RemoveUnusedSymbols();
 

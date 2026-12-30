@@ -35,6 +35,7 @@ limitations under the License.
 #include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/codegen/emitters/computation_partitioner.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -124,10 +125,12 @@ class TransposeFusion : public TransposeFusionBase {
   LaunchDimensions launch_dimensions() const override;
 
   std::optional<IndexingMap> ComputeThreadIdToOutputIndexing(
-      int64_t root_index, mlir::MLIRContext* mlir_context) const override;
+      int64_t root_index,
+      SymbolicExprContext* symbolic_expr_context) const override;
 
   std::optional<std::vector<IndexingMap>> ComputeThreadIdToInputIndexing(
-      int64_t root_index, mlir::MLIRContext* mlir_context) const override;
+      int64_t root_index,
+      SymbolicExprContext* symbolic_expr_context) const override;
 
  protected:
   WriteResult EmitWriteToShMemMlir(
@@ -146,12 +149,12 @@ class TransposeFusion : public TransposeFusionBase {
 
  private:
   IndexingMap GetIndexing(bool input, const xla::Shape& shape,
-                          mlir::MLIRContext* mlir_context) const;
-  IndexingMap GetSharedMemoryIndexing(bool read,
-                                      mlir::MLIRContext* mlir_context) const;
+                          SymbolicExprContext* symbolic_expr_context) const;
+  IndexingMap GetSharedMemoryIndexing(
+      bool read, SymbolicExprContext* symbolic_expr_context) const;
 
   llvm::SmallVector<SymbolicExpr> GetThreadOffsets(
-      bool read, mlir::MLIRContext* mlir_context) const;
+      bool read, SymbolicExprContext* symbolic_expr_context) const;
   bool MostMinorDimensionUnchanged() const;
 
   TransposeDescription transpose_;
@@ -246,10 +249,12 @@ class PackedTranspose : public TransposeFusionBase {
   LaunchDimensions launch_dimensions() const override;
 
   std::optional<IndexingMap> ComputeThreadIdToOutputIndexing(
-      int64_t root_index, mlir::MLIRContext* mlir_context) const override;
+      int64_t root_index,
+      SymbolicExprContext* symbolic_expr_context) const override;
 
   std::optional<std::vector<IndexingMap>> ComputeThreadIdToInputIndexing(
-      int64_t root_index, mlir::MLIRContext* mlir_context) const override;
+      int64_t root_index,
+      SymbolicExprContext* symbolic_expr_context) const override;
 
  protected:
   WriteResult EmitWriteToShMemMlir(
@@ -268,11 +273,15 @@ class PackedTranspose : public TransposeFusionBase {
       mlir::ValueRange thread_and_block_ids) const override;
 
  private:
-  IndexingMap GetInputIndexing(mlir::MLIRContext* mlir_context) const;
-  IndexingMap GetShmemWriteIndexing(mlir::MLIRContext* mlir_context) const;
+  IndexingMap GetInputIndexing(
+      SymbolicExprContext* symbolic_expr_context) const;
+  IndexingMap GetShmemWriteIndexing(
+      SymbolicExprContext* symbolic_expr_context) const;
 
-  IndexingMap GetShmemReadIndexing(mlir::MLIRContext* mlir_context) const;
-  IndexingMap GetOutputIndexing(mlir::MLIRContext* mlir_context) const;
+  IndexingMap GetShmemReadIndexing(
+      SymbolicExprContext* symbolic_expr_context) const;
+  IndexingMap GetOutputIndexing(
+      SymbolicExprContext* symbolic_expr_context) const;
 
   PackedTransposeDescription spec_;
 

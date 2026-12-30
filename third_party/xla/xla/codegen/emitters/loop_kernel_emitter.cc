@@ -126,12 +126,12 @@ LoopFusionKernelEmitter::EmitKernelDefinition() {
 
 IndexingMap LoopFusionKernelEmitter::ComputeWorkItemIdToOutputIndexing(
     const WorkDimensions& work_dimensions, const Shape& root_shape,
-    MLIRContext* ctx) {
+    SymbolicExprContext* ctx) {
   return GetDefaultWorkItemIndexingMap(work_dimensions, root_shape, ctx);
 }
 
 IndexingMap LoopFusionKernelEmitter::ComputeWorkItemIdToOutputIndexing(
-    MLIRContext* ctx) const {
+    SymbolicExprContext* ctx) const {
   return ComputeWorkItemIdToOutputIndexing(work_dimensions_,
                                            GetIndexingShape(fusion_spec_), ctx);
 }
@@ -152,9 +152,9 @@ absl::Status LoopFusionKernelEmitter::EmitEntryFunction(
   auto workgroup_ids =
       EmitWorkGroupIds(builder, work_dimensions_.num_work_groups);
 
-  auto indexing = ComputeWorkItemIdToOutputIndexing(&mlir_context_);
   SymbolicExprContext* symbolic_expr_context =
       GetSymbolicExprContext(&mlir_context_);
+  auto indexing = ComputeWorkItemIdToOutputIndexing(symbolic_expr_context);
 
   int num_inputs = fusion.fused_instructions_computation()->num_parameters();
   auto output_tensor_args =

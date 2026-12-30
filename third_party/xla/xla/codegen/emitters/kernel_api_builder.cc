@@ -45,7 +45,6 @@ limitations under the License.
 #include "xla/codegen/emitters/elemental_hlo_to_mlir.h"
 #include "xla/codegen/emitters/ir/xla_ops.h"
 #include "xla/codegen/emitters/kernel_arguments.h"
-#include "xla/codegen/emitters/symbolic_expr_context_mlir.h"
 #include "xla/codegen/emitters/type_util.h"
 #include "xla/codegen/kernel_spec.h"
 #include "xla/frontend_attributes.h"
@@ -236,9 +235,9 @@ void SetIndexDataLayout(mlir::ModuleOp module,
       mlir::DataLayoutSpecAttr::get(module->getContext(), {index_layout}));
 }
 
-IndexingMap GetDefaultWorkItemIndexingMap(const WorkDimensions& work_dimensions,
-                                          const Shape& shape,
-                                          mlir::MLIRContext* mlir_context) {
+IndexingMap GetDefaultWorkItemIndexingMap(
+    const WorkDimensions& work_dimensions, const Shape& shape,
+    SymbolicExprContext* symbolic_expr_context) {
   llvm::SmallVector<SymbolicExpr> output_dims(shape.dimensions().size());
 
   const NumWorkItems& num_work_items = work_dimensions.num_work_items;
@@ -253,8 +252,6 @@ IndexingMap GetDefaultWorkItemIndexingMap(const WorkDimensions& work_dimensions,
       num_work_items.y * num_work_groups.y,
       num_work_items.z * num_work_groups.z};
 
-  SymbolicExprContext* symbolic_expr_context =
-      GetSymbolicExprContext(mlir_context);
   SymbolicExpr c0 = CreateSymbolicConstant(0, symbolic_expr_context);
   uint64_t stride = 1;
   SymbolicExpr linear_index = c0;

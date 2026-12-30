@@ -32,6 +32,7 @@ limitations under the License.
 #include "xla/backends/gpu/core/launch_dimensions.h"
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/codegen/emitters/computation_partitioner.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
@@ -77,14 +78,14 @@ class ScatterFusion : public MlirKernelEmitter {
   }
 
   std::optional<IndexingMap> ComputeThreadIdToOutputIndexing(
-      int64_t root_index, mlir::MLIRContext* ctx) const override {
+      int64_t root_index, SymbolicExprContext* ctx) const override {
     // Since the access pattern to the output is not statically known, we cannot
     // compute the output->input indexing map.
     return std::nullopt;
   }
 
   std::optional<std::vector<IndexingMap>> ComputeThreadIdToInputIndexing(
-      int64_t root_index, mlir::MLIRContext* ctx) const override;
+      int64_t root_index, SymbolicExprContext* ctx) const override;
 
  protected:
   virtual absl::Status EmitEntryFunctionImpl(
@@ -93,7 +94,8 @@ class ScatterFusion : public MlirKernelEmitter {
       mlir::ValueRange thread_and_block_ids,
       mlir::ValueRange output_tensors) const = 0;
 
-  virtual void ComputeIndexing(mlir::MLIRContext* ctx, IndexingMap* updates_map,
+  virtual void ComputeIndexing(SymbolicExprContext* ctx,
+                               IndexingMap* updates_map,
                                IndexingMap* indices_map) const = 0;
 
   std::vector<emitters::EpilogueSpecification> GetEpilogues(
@@ -130,7 +132,7 @@ class ScatterWithDistributedUpdates : public ScatterFusion {
       mlir::ValueRange thread_and_block_ids,
       mlir::ValueRange output_tensors) const override;
 
-  void ComputeIndexing(mlir::MLIRContext* mlir_context,
+  void ComputeIndexing(SymbolicExprContext* symbolic_expr_context,
                        IndexingMap* updates_map,
                        IndexingMap* indices_map) const override;
 };
@@ -191,7 +193,7 @@ class ScatterWithDistributedIndices : public ScatterFusion {
                                          int64_t indices_vector_size);
 
  protected:
-  void ComputeIndexing(mlir::MLIRContext* mlir_context,
+  void ComputeIndexing(SymbolicExprContext* symbolic_expr_context,
                        IndexingMap* updates_map,
                        IndexingMap* indices_map) const override;
 
@@ -206,7 +208,7 @@ class ScatterWithDistributedIndices : public ScatterFusion {
   mlir::Value InitializeAccumulator(mlir::ImplicitLocOpBuilder& b) const;
 
   IndexingMap ComputeThreadIdToUpdateIdMap(
-      mlir::MLIRContext* mlir_context) const;
+      SymbolicExprContext* symbolic_expr_context) const;
 
   // The number of warps that process a single slice of the update.
   int64_t num_warps_per_slice_;

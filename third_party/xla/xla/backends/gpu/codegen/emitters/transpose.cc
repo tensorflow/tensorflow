@@ -400,34 +400,33 @@ TransposeFusion::TransposeFusion(const HloFusionAnalysis& analysis)
 }
 
 std::optional<IndexingMap> TransposeFusion::ComputeThreadIdToOutputIndexing(
-    int64_t root_index, MLIRContext* mlir_context) const {
+    int64_t root_index, SymbolicExprContext* symbolic_expr_context) const {
   const auto& hero = analysis_.fusion_hero(root_index).instruction();
   if (!GetDescriptionForTiledTransposeEmitter(hero)) {
     // The shape of non-transpose roots are bitcast compatible with the input
     // shape of transpose heroes.
     return GetIndexing(/*input=*/true,
-                       analysis_.fusion_root(root_index).shape(), mlir_context);
+                       analysis_.fusion_root(root_index).shape(),
+                       symbolic_expr_context);
   }
-  return GetIndexing(/*input=*/false, hero.shape(), mlir_context);
+  return GetIndexing(/*input=*/false, hero.shape(), symbolic_expr_context);
 }
 
 std::optional<std::vector<IndexingMap>>
 TransposeFusion::ComputeThreadIdToInputIndexing(
-    int64_t root_index, MLIRContext* mlir_context) const {
+    int64_t root_index, SymbolicExprContext* symbolic_expr_context) const {
   const auto& hero = analysis_.fusion_hero(root_index).instruction();
   if (GetDescriptionForTiledTransposeEmitter(hero)) {
     return std::vector<IndexingMap>{GetIndexing(
-        /*input=*/true, hero.operand(0)->shape(), mlir_context)};
+        /*input=*/true, hero.operand(0)->shape(), symbolic_expr_context)};
   }
   std::vector<IndexingMap> result;
   result.reserve(hero.operand_count());
   auto thread_id_to_output_indexing =
-      ComputeThreadIdToOutputIndexing(root_index, mlir_context);
+      ComputeThreadIdToOutputIndexing(root_index, symbolic_expr_context);
   if (!thread_id_to_output_indexing.has_value()) {
     return std::nullopt;
   }
-  SymbolicExprContext* symbolic_expr_context =
-      GetSymbolicExprContext(mlir_context);
   for (int64_t operand_index = 0; operand_index < hero.operand_count();
        ++operand_index) {
     auto map = ComposeIndexingMaps(
@@ -449,8 +448,8 @@ LaunchDimensions TransposeFusion::launch_dimensions() const {
 }
 
 IndexingMap TransposeFusion::GetSharedMemoryIndexing(
-    bool read, MLIRContext* mlir_context) const {
-  auto thread_offsets = GetThreadOffsets(/*read=*/true, mlir_context);
+    bool read, SymbolicExprContext* symbolic_expr_context) const {
+  auto thread_offsets = GetThreadOffsets(/*read=*/true, symbolic_expr_context);
   if (!read) {
     // Regarding shared memory indexing, the permutation we need to apply is
     // just a swap of the two dimensions that are tiled.
@@ -466,11 +465,11 @@ IndexingMap TransposeFusion::GetSharedMemoryIndexing(
       num_threads_per_block_;
   dim_var_sizes[MlirKernelFusion::kIndexingMapBlockIdxDims[0]] =
       Product(block_counts_);
-  return {SymbolicMap::Get(GetSymbolicExprContext(mlir_context), kGpuGridDims,
-                           2, thread_offsets),
-          DimVarsFromGPUGrid(dim_var_sizes),
-          RangeVarsFromTensorSizes({block_size_ / num_rows_, vector_size_}),
-          {}};
+  return {
+      SymbolicMap::Get(symbolic_expr_context, kGpuGridDims, 2, thread_offsets),
+      DimVarsFromGPUGrid(dim_var_sizes),
+      RangeVarsFromTensorSizes({block_size_ / num_rows_, vector_size_}),
+      {}};
 }
 
 TransposeFusion::WriteResult TransposeFusion::EmitWriteToShMemMlir(
@@ -479,7 +478,8 @@ TransposeFusion::WriteResult TransposeFusion::EmitWriteToShMemMlir(
     const emitters::PartitionedComputation& root_computation,
     const emitters::CallTargetProvider& call_target_provider,
     ValueRange output_args, mlir::ValueRange thread_and_block_ids) const {
-  mlir::MLIRContext* mlir_context = entry_function.getContext();
+  SymbolicExprContext* symbolic_expr_context =
+      GetSymbolicExprContext(entry_function.getContext());
   auto shmem_tensor_size = block_sizes_;
   // Avoid bank conflicts.
   if (MostMinorDimensionUnchanged()) {
@@ -506,13 +506,13 @@ TransposeFusion::WriteResult TransposeFusion::EmitWriteToShMemMlir(
   }
 
   IndexingMap write_indexing =
-      GetSharedMemoryIndexing(/*read=*/false, mlir_context);
+      GetSharedMemoryIndexing(/*read=*/false, symbolic_expr_context);
   auto body_builder = [&](ImplicitLocOpBuilder& nested_b,
                           ValueRange symbol_values, ValueRange map_results,
                           ValueRange output_tensors) -> SmallVector<Value> {
     auto input_indices = [&](const HloInstruction* instr) {
       return ApplyIndexing(
-          GetIndexing(/*input=*/true, instr->shape(), mlir_context),
+          GetIndexing(/*input=*/true, instr->shape(), symbolic_expr_context),
           thread_and_block_ids, symbol_values, nested_b);
     };
 
@@ -555,7 +555,7 @@ TransposeFusion::WriteResult TransposeFusion::EmitWriteToShMemMlir(
 
   auto indexing = GetIndexing(
       /*input=*/true, shmem_transposes_.front()->operand(0)->shape(),
-      mlir_context);
+      symbolic_expr_context);
   auto written_vector = emitters::EmitXlaLoopOp(builder, thread_and_block_ids,
                                                 inits, indexing, body_builder);
   ValueRange written = written_vector;
@@ -580,11 +580,12 @@ void TransposeFusion::EmitReadFromShMemMlir(
     const HloFusionInstruction& fusion,
     const emitters::PartitionedComputations& computations,
     const WriteResult& written, mlir::ValueRange thread_and_block_ids) const {
-  mlir::MLIRContext* mlir_context = entry_function.getContext();
+  SymbolicExprContext* symbolic_expr_context =
+      GetSymbolicExprContext(entry_function.getContext());
   auto output_indexing = *ComputeThreadIdToOutputIndexing(
-      shmem_transpose_root_indices_[0], mlir_context);
+      shmem_transpose_root_indices_[0], symbolic_expr_context);
   auto shmem_read_indexing =
-      GetSharedMemoryIndexing(/*read=*/true, mlir_context);
+      GetSharedMemoryIndexing(/*read=*/true, symbolic_expr_context);
   auto result_tensors = emitters::EmitXlaLoopOp(
       builder, thread_and_block_ids, written.updated_outputs, output_indexing,
       [&](ImplicitLocOpBuilder& nested_b, ValueRange symbol_values,
@@ -622,9 +623,7 @@ void TransposeFusion::EmitReadFromShMemMlir(
 }
 
 llvm::SmallVector<SymbolicExpr> TransposeFusion::GetThreadOffsets(
-    bool read, MLIRContext* mlir_context) const {
-  SymbolicExprContext* symbolic_expr_context =
-      GetSymbolicExprContext(mlir_context);
+    bool read, SymbolicExprContext* symbolic_expr_context) const {
   auto thread = CreateDimExpr(MlirKernelFusion::kIndexingMapThreadIdxDims[0],
                               symbolic_expr_context);
   auto loop = CreateSymbolExpr(0, symbolic_expr_context);
@@ -638,17 +637,16 @@ llvm::SmallVector<SymbolicExpr> TransposeFusion::GetThreadOffsets(
                                   read ? block_sizes_ : output_block_sizes_);
 }
 
-IndexingMap TransposeFusion::GetIndexing(bool input, const xla::Shape& shape,
-                                         MLIRContext* mlir_context) const {
-  SymbolicExprContext* symbolic_expr_context =
-      GetSymbolicExprContext(mlir_context);
+IndexingMap TransposeFusion::GetIndexing(
+    bool input, const xla::Shape& shape,
+    SymbolicExprContext* symbolic_expr_context) const {
   auto raw_id = CreateDimExpr(MlirKernelFusion::kIndexingMapBlockIdxDims[0],
                               symbolic_expr_context);
   auto block_ids = DelinearizeInBoundsIndex(raw_id, block_counts_);
   if (!input) {
     absl::c_copy(Permute(block_ids, permutation_), block_ids.begin());
   }
-  auto thread_offsets = GetThreadOffsets(input, mlir_context);
+  auto thread_offsets = GetThreadOffsets(input, symbolic_expr_context);
   const auto& permuted_block_sizes = input ? block_sizes_ : output_block_sizes_;
   llvm::SmallVector<SymbolicExpr> offsets;
   for (auto [block_id, block_size, thread] :
@@ -734,13 +732,13 @@ PackedTranspose::PackedTranspose(const HloFusionAnalysis& analysis,
 }
 
 std::optional<IndexingMap> PackedTranspose::ComputeThreadIdToOutputIndexing(
-    int64_t root_index, MLIRContext* mlir_context) const {
-  auto map = GetOutputIndexing(mlir_context);
+    int64_t root_index, SymbolicExprContext* symbolic_expr_context) const {
+  auto map = GetOutputIndexing(symbolic_expr_context);
   auto hero_shape = analysis_.fusion_hero(root_index).shape();
   if (!ShapeUtil::EqualIgnoringElementType(hero_shape,
                                            spec_.original_output_shape())) {
     auto bitcast = GetBitcastMap(spec_.original_output_shape(), hero_shape,
-                                 GetSymbolicExprContext(mlir_context));
+                                 symbolic_expr_context);
     map = ComposeIndexingMaps(map, bitcast);
     map.Simplify();
     map.RemoveUnusedSymbols();
@@ -750,12 +748,10 @@ std::optional<IndexingMap> PackedTranspose::ComputeThreadIdToOutputIndexing(
 
 std::optional<std::vector<IndexingMap>>
 PackedTranspose::ComputeThreadIdToInputIndexing(
-    int64_t root_index, MLIRContext* mlir_context) const {
-  SymbolicExprContext* symbolic_expr_context =
-      GetSymbolicExprContext(mlir_context);
+    int64_t root_index, SymbolicExprContext* symbolic_expr_context) const {
   const auto& hero = analysis_.fusion_hero(root_index).instruction();
   if (GetDescriptionForTiledTransposeEmitter(hero)) {
-    auto map = GetInputIndexing(mlir_context);
+    auto map = GetInputIndexing(symbolic_expr_context);
     auto operand_shape = hero.operand(0)->shape();
     if (!ShapeUtil::EqualIgnoringElementType(operand_shape,
                                              spec_.original_input_shape())) {
@@ -770,7 +766,7 @@ PackedTranspose::ComputeThreadIdToInputIndexing(
   std::vector<IndexingMap> result;
   result.reserve(hero.operand_count());
   auto thread_id_to_output_indexing =
-      ComputeThreadIdToOutputIndexing(root_index, mlir_context);
+      ComputeThreadIdToOutputIndexing(root_index, symbolic_expr_context);
   if (!thread_id_to_output_indexing.has_value()) {
     return std::nullopt;
   }
@@ -800,11 +796,11 @@ PackedTranspose::WriteResult PackedTranspose::EmitWriteToShMemMlir(
     const emitters::PartitionedComputation& root_computation,
     const emitters::CallTargetProvider& call_target_provider,
     ValueRange output_args, mlir::ValueRange thread_and_block_ids) const {
-  mlir::MLIRContext* mlir_context = entry_function.getContext();
   SymbolicExprContext* symbolic_expr_context =
-      GetSymbolicExprContext(mlir_context);
-  IndexingMap input_indexing = GetInputIndexing(mlir_context);
-  IndexingMap shmem_write_indexing = GetShmemWriteIndexing(mlir_context);
+      GetSymbolicExprContext(entry_function.getContext());
+  IndexingMap input_indexing = GetInputIndexing(symbolic_expr_context);
+  IndexingMap shmem_write_indexing =
+      GetShmemWriteIndexing(symbolic_expr_context);
 
   int64_t shmem_dim = kNumShmemBanks * vector_size_;
 
@@ -918,11 +914,12 @@ void PackedTranspose::EmitReadFromShMemMlir(
     const HloFusionInstruction& fusion,
     const emitters::PartitionedComputations& computations,
     const WriteResult& written, mlir::ValueRange thread_and_block_ids) const {
-  mlir::MLIRContext* mlir_context = entry_function.getContext();
-  auto shmem_read_indexing = GetShmemReadIndexing(mlir_context);
+  SymbolicExprContext* symbolic_expr_context =
+      GetSymbolicExprContext(entry_function.getContext());
+  auto shmem_read_indexing = GetShmemReadIndexing(symbolic_expr_context);
   auto outer_loop_indexing = ConvertRangeVariablesToDimensions(
       shmem_read_indexing, /*range_var_indices=*/{1, 2});
-  auto output_indexing = GetOutputIndexing(mlir_context);
+  auto output_indexing = GetOutputIndexing(symbolic_expr_context);
   auto output_indexing_over_vectors = ConvertRangeVariablesToDimensions(
       output_indexing, /*range_var_indices=*/{0});
 
@@ -988,9 +985,8 @@ void PackedTranspose::EmitReadFromShMemMlir(
   ReturnOp::create(builder, outer_loop_results);
 }
 
-IndexingMap PackedTranspose::GetInputIndexing(MLIRContext* mlir_context) const {
-  SymbolicExprContext* symbolic_expr_context =
-      GetSymbolicExprContext(mlir_context);
+IndexingMap PackedTranspose::GetInputIndexing(
+    SymbolicExprContext* symbolic_expr_context) const {
   // Dimensions variables.
   auto thread_id = CreateDimExpr(MlirKernelFusion::kIndexingMapThreadIdxDims[0],
                                  symbolic_expr_context);
@@ -1056,9 +1052,7 @@ IndexingMap PackedTranspose::GetInputIndexing(MLIRContext* mlir_context) const {
 }
 
 IndexingMap PackedTranspose::GetShmemWriteIndexing(
-    MLIRContext* mlir_context) const {
-  SymbolicExprContext* symbolic_expr_context =
-      GetSymbolicExprContext(mlir_context);
+    SymbolicExprContext* symbolic_expr_context) const {
   // Dimensions variables.
   auto thread_id = CreateDimExpr(MlirKernelFusion::kIndexingMapThreadIdxDims[0],
                                  symbolic_expr_context);
@@ -1092,9 +1086,7 @@ IndexingMap PackedTranspose::GetShmemWriteIndexing(
 }
 
 IndexingMap PackedTranspose::GetShmemReadIndexing(
-    MLIRContext* mlir_context) const {
-  SymbolicExprContext* symbolic_expr_context =
-      GetSymbolicExprContext(mlir_context);
+    SymbolicExprContext* symbolic_expr_context) const {
   // Dimensions variables.
   auto thread_id = CreateDimExpr(MlirKernelFusion::kIndexingMapThreadIdxDims[0],
                                  symbolic_expr_context);
@@ -1133,9 +1125,7 @@ IndexingMap PackedTranspose::GetShmemReadIndexing(
 }
 
 IndexingMap PackedTranspose::GetOutputIndexing(
-    MLIRContext* mlir_context) const {
-  SymbolicExprContext* symbolic_expr_context =
-      GetSymbolicExprContext(mlir_context);
+    SymbolicExprContext* symbolic_expr_context) const {
   // Dimensions variables.
   auto thread_id = CreateDimExpr(MlirKernelFusion::kIndexingMapThreadIdxDims[0],
                                  symbolic_expr_context);

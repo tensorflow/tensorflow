@@ -299,12 +299,12 @@ absl::Status ConcatenateFusionKernelEmitter::EmitFastCpuEntryFunction(
 
 IndexingMap ConcatenateFusionKernelEmitter::ComputeWorkItemIdToOutputIndexing(
     const WorkDimensions& work_dimensions, const Shape& largest_shape,
-    MLIRContext* ctx) {
+    SymbolicExprContext* ctx) {
   return GetDefaultWorkItemIndexingMap(work_dimensions, largest_shape, ctx);
 }
 
 IndexingMap ConcatenateFusionKernelEmitter::ComputeWorkItemIdToOutputIndexing(
-    MLIRContext* ctx) const {
+    SymbolicExprContext* ctx) const {
   return ComputeWorkItemIdToOutputIndexing(work_dimensions_, largest_shape_,
                                            ctx);
 }
@@ -332,10 +332,10 @@ absl::Status ConcatenateFusionKernelEmitter::EmitEntryFunction(
   llvm::SmallVector<mlir::Value> result_tensors{output_tensor_args.begin(),
                                                 output_tensor_args.end()};
 
-  auto work_item_id_to_input_map =
-      ComputeWorkItemIdToOutputIndexing(&mlir_context_);
   SymbolicExprContext* symbolic_expr_context =
       GetSymbolicExprContext(&mlir_context_);
+  auto work_item_id_to_input_map =
+      ComputeWorkItemIdToOutputIndexing(symbolic_expr_context);
   // UseConcatenateFusion requires equal root and hero shapes (layouts
   // included), which should make this indexing equal for every root. The
   // TF_RET_CHECK below guards against that not actually holding.

@@ -410,7 +410,7 @@ ScatterFusion::ScatterFusion(const HloFusionAnalysis& analysis,
 
 std::optional<std::vector<IndexingMap>>
 ScatterFusion::ComputeThreadIdToInputIndexing(int64_t root_index,
-                                              MLIRContext* ctx) const {
+                                              SymbolicExprContext* ctx) const {
   CHECK(IsSimplifiedScatter(description_.scatter))
       << "Non-simplified HLO Scatter is not supported.";
 
@@ -459,18 +459,16 @@ ScatterWithDistributedUpdates::ScatterWithDistributedUpdates(
 }
 
 void ScatterWithDistributedUpdates::ComputeIndexing(
-    MLIRContext* mlir_context, IndexingMap* updates_map,
+    SymbolicExprContext* symbolic_expr_context, IndexingMap* updates_map,
     IndexingMap* indices_map) const {
   // Compute thread id mapping based on the first update operand.
-  IndexingMap scatter_update_map =
-      GetDefaultThreadIdIndexingMap(launch_dimensions(), vector_size_,
-                                    description_.update_shape, mlir_context);
+  IndexingMap scatter_update_map = GetDefaultThreadIdIndexingMap(
+      launch_dimensions(), vector_size_, description_.update_shape,
+      symbolic_expr_context);
 
   // For scatter indices we project indexing for scatter updates and take the
   // first result of the affine map only, because they coincide.
   if (indices_map) {
-    SymbolicExprContext* symbolic_expr_context =
-        GetSymbolicExprContext(mlir_context);
     // Create a map from scatter update to scatter indices.
     *indices_map = IndexingMap{
         SymbolicMap::Get(symbolic_expr_context, kGpuGridDims, /*num_symbols=*/1,
@@ -490,7 +488,6 @@ absl::Status ScatterFusion::EmitEntryFunction(
     const PartitionedComputations& computations,
     const CallTargetProvider& call_targets, FuncOp entry_function,
     const HloFusionInstruction& fusion) const {
-  mlir::MLIRContext* mlir_context = entry_function.getContext();
   EmitterHelper helper(description_, &computations, &call_targets,
                        entry_function, fusion);
 
@@ -503,7 +500,8 @@ absl::Status ScatterFusion::EmitEntryFunction(
 
   IndexingMap updates_map = IndexingMap::GetUndefined();
   IndexingMap indices_map = IndexingMap::GetUndefined();
-  ComputeIndexing(mlir_context, &updates_map, &indices_map);
+  ComputeIndexing(GetSymbolicExprContext(entry_function.getContext()),
+                  &updates_map, &indices_map);
   updates_map.Simplify();
 
   return EmitEntryFunctionImpl(b, helper, updates_map, indices_map,
@@ -623,9 +621,7 @@ ScatterWithDistributedIndices::ScatterWithDistributedIndices(
 }
 
 IndexingMap ScatterWithDistributedIndices::ComputeThreadIdToUpdateIdMap(
-    MLIRContext* mlir_context) const {
-  SymbolicExprContext* symbolic_expr_context =
-      GetSymbolicExprContext(mlir_context);
+    SymbolicExprContext* symbolic_expr_context) const {
   auto thread_x = CreateDimExpr(MlirKernelFusion::kIndexingMapThreadIdxDims[0],
                                 symbolic_expr_context);
   auto block_x = CreateDimExpr(MlirKernelFusion::kIndexingMapBlockIdxDims[0],
@@ -657,12 +653,11 @@ IndexingMap ScatterWithDistributedIndices::ComputeThreadIdToUpdateIdMap(
 }
 
 void ScatterWithDistributedIndices::ComputeIndexing(
-    MLIRContext* mlir_context, IndexingMap* updates_map,
+    SymbolicExprContext* symbolic_expr_context, IndexingMap* updates_map,
     IndexingMap* indices_map) const {
-  SymbolicExprContext* symbolic_expr_context =
-      GetSymbolicExprContext(mlir_context);
   if (indices_map) {
-    IndexingMap update_id_map = ComputeThreadIdToUpdateIdMap(mlir_context);
+    IndexingMap update_id_map =
+        ComputeThreadIdToUpdateIdMap(symbolic_expr_context);
     auto index_dim_loop = CreateSymbolExpr(2, symbolic_expr_context);
     auto range_vars = update_id_map.GetRangeVars();
     range_vars.push_back(IndexingMap::Variable{
@@ -762,10 +757,8 @@ absl::Status ScatterWithDistributedIndices::EmitEntryFunctionImpl(
                             output_tensors);
     return absl::OkStatus();
   }
-  MLIRContext* mlir_context = b.getContext();
-
   IndexingMap thread_id_to_update_id_map =
-      ComputeThreadIdToUpdateIdMap(mlir_context);
+      ComputeThreadIdToUpdateIdMap(GetSymbolicExprContext(b.getContext()));
 
   // Convert index_id_loop and index_vector_id to dimension variables.
   IndexingMap slice_indexing =

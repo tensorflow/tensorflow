@@ -45,6 +45,7 @@ limitations under the License.
 #include "xla/codegen/emitters/kernel_arguments.h"
 #include "xla/codegen/llvm_kernel_source.h"
 #include "xla/codegen/mlir_kernel_source.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/indexing_map.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_instructions.h"
@@ -111,14 +112,14 @@ class MlirKernelEmitter {
   // unsupported (scatter, in-place DUS). Implementations will return nullopt.
   // Note: Work in progress, not implemented for all emitters.
   virtual std::optional<IndexingMap> ComputeThreadIdToOutputIndexing(
-      int64_t root_index, mlir::MLIRContext* ctx) const = 0;
+      int64_t root_index, SymbolicExprContext* ctx) const = 0;
 
   // Computes indexing maps from thread id to input elements of the root's
   // **hero**. Note that in many cases this is not computable from the output
   // indexing. The indexing may only be known for some operands of the hero.
   virtual std::optional<std::vector<IndexingMap>>
   ComputeThreadIdToInputIndexing(int64_t root_index,
-                                 mlir::MLIRContext* ctx) const = 0;
+                                 SymbolicExprContext* ctx) const = 0;
 
  protected:
   // Returns the set of instructions that will be isolated in the partitioned,
@@ -166,7 +167,7 @@ class MlirKernelEmitter {
   // block sizes in the given launch dimensions.
   static IndexingMap GetDefaultThreadIdIndexingMap(
       const LaunchDimensions& launch_dims, int unroll_factor,
-      const Shape& shape, mlir::MLIRContext* mlir_context);
+      const Shape& shape, SymbolicExprContext* symbolic_expr_context);
 
  private:
   // Emits MLIR for the given fusion. The entry function has one tensor argument
@@ -192,12 +193,12 @@ class MlirKernelFusion final : public KernelFusionInterface {
   }
 
   std::optional<IndexingMap> ComputeThreadIdToOutputIndexing(
-      int64_t root_index, mlir::MLIRContext* ctx) const {
+      int64_t root_index, SymbolicExprContext* ctx) const {
     return emitter_->ComputeThreadIdToOutputIndexing(root_index, ctx);
   }
 
   std::optional<std::vector<IndexingMap>> ComputeThreadIdToInputIndexing(
-      int64_t root_index, mlir::MLIRContext* ctx) const {
+      int64_t root_index, SymbolicExprContext* ctx) const {
     return emitter_->ComputeThreadIdToInputIndexing(root_index, ctx);
   }
 
