@@ -15,6 +15,8 @@ limitations under the License.
 
 #include "tensorflow/core/framework/tensor_util.h"
 
+#include <cstdint>
+#include <string>
 #include <vector>
 
 #include "tensorflow/core/framework/tensor.h"
@@ -678,6 +680,165 @@ TEST(TensorProtoUtil, CompressTensorContentNonMultipleBytesRejected) {
   EXPECT_FALSE(tensor::CompressTensorProtoInPlace(1, 0.5f, &tensor_proto));
   EXPECT_EQ(tensor_proto.tensor_content(), "12345");
   EXPECT_EQ(tensor_proto.float_val_size(), 0);
+}
+
+TEST(TensorProtoUtil, CompressTensorContentValidBoolCompresses) {
+  // False splat clears tensor_content and leaves bool_val empty.
+  {
+    TensorProto tensor_proto;
+    tensor_proto.set_dtype(DT_BOOL);
+    tensor_proto.mutable_tensor_shape()->add_dim()->set_size(64);
+    tensor_proto.set_tensor_content(std::string(64, '\x00'));
+    EXPECT_TRUE(tensor::CompressTensorProtoInPlace(&tensor_proto));
+    EXPECT_TRUE(tensor_proto.tensor_content().empty());
+    EXPECT_EQ(tensor_proto.bool_val_size(), 0);
+    Tensor parsed;
+    ASSERT_TRUE(parsed.FromProto(tensor_proto));
+    ASSERT_EQ(parsed.NumElements(), 64);
+    for (int i = 0; i < 64; ++i) {
+      EXPECT_FALSE(parsed.flat<bool>()(i));
+    }
+  }
+
+  // True splat compresses to a single bool_val entry.
+  {
+    TensorProto tensor_proto;
+    tensor_proto.set_dtype(DT_BOOL);
+    tensor_proto.mutable_tensor_shape()->add_dim()->set_size(64);
+    tensor_proto.set_tensor_content(std::string(64, '\x01'));
+    EXPECT_TRUE(tensor::CompressTensorProtoInPlace(&tensor_proto));
+    EXPECT_TRUE(tensor_proto.tensor_content().empty());
+    ASSERT_EQ(tensor_proto.bool_val_size(), 1);
+    EXPECT_TRUE(tensor_proto.bool_val(0));
+    Tensor parsed;
+    ASSERT_TRUE(parsed.FromProto(tensor_proto));
+    ASSERT_EQ(parsed.NumElements(), 64);
+    for (int i = 0; i < 64; ++i) {
+      EXPECT_TRUE(parsed.flat<bool>()(i));
+    }
+  }
+
+  // Canonical bool prefix with a long constant tail compresses and round-trips,
+  // including buffers large enough to span multiple Cord chunks.
+  {
+    std::string raw(20000, '\x00');
+    for (int i = 0; i < 5000; ++i) {
+      raw[i] = (i % 2 == 0) ? '\x01' : '\x00';
+    }
+    TensorProto tensor_proto;
+    tensor_proto.set_dtype(DT_BOOL);
+    tensor_proto.mutable_tensor_shape()->add_dim()->set_size(20000);
+    tensor_proto.set_tensor_content(raw);
+    EXPECT_TRUE(tensor::CompressTensorProtoInPlace(&tensor_proto));
+    EXPECT_TRUE(tensor_proto.tensor_content().empty());
+    ASSERT_EQ(tensor_proto.bool_val_size(), 5000);
+    Tensor parsed;
+    ASSERT_TRUE(parsed.FromProto(tensor_proto));
+    ASSERT_EQ(parsed.NumElements(), 20000);
+    for (int i = 0; i < 20000; ++i) {
+      const bool expected = (i < 5000) && (i % 2 == 0);
+      EXPECT_EQ(parsed.flat<bool>()(i), expected);
+    }
+  }
+
+  // Non-bool 1-byte types still compress arbitrary byte values.
+  {
+    TensorProto tensor_proto;
+    tensor_proto.set_dtype(DT_UINT8);
+    tensor_proto.mutable_tensor_shape()->add_dim()->set_size(64);
+    tensor_proto.set_tensor_content(std::string(64, '\xff'));
+    EXPECT_TRUE(tensor::CompressTensorProtoInPlace(&tensor_proto));
+    EXPECT_TRUE(tensor_proto.tensor_content().empty());
+    ASSERT_EQ(tensor_proto.int_val_size(), 1);
+    EXPECT_EQ(tensor_proto.int_val(0), 255);
+  }
+}
+
+TEST(TensorProtoUtil, CompressTensorContentNonCanonicalBoolSplatRejected) {
+  for (int byte_val = 2; byte_val <= 255; ++byte_val) {
+    const char c = static_cast<char>(byte_val);
+
+    // Default-threshold splat path.
+    TensorProto splat_proto;
+    splat_proto.set_dtype(DT_BOOL);
+    splat_proto.mutable_tensor_shape()->add_dim()->set_size(64);
+    const std::string splat_bytes(64, c);
+    splat_proto.set_tensor_content(splat_bytes);
+    EXPECT_FALSE(tensor::CompressTensorProtoInPlace(&splat_proto));
+    EXPECT_EQ(splat_proto.tensor_content(), splat_bytes);
+    EXPECT_EQ(splat_proto.bool_val_size(), 0);
+    Tensor parsed;
+    EXPECT_FALSE(parsed.FromProto(splat_proto));
+
+    // Single-element splat path with explicit thresholds.
+    TensorProto single_proto;
+    single_proto.set_dtype(DT_BOOL);
+    single_proto.mutable_tensor_shape()->add_dim()->set_size(1);
+    const std::string single_byte(1, c);
+    single_proto.set_tensor_content(single_byte);
+    EXPECT_FALSE(tensor::CompressTensorProtoInPlace(1, 1.0f, &single_proto));
+    EXPECT_EQ(single_proto.tensor_content(), single_byte);
+    EXPECT_EQ(single_proto.bool_val_size(), 0);
+    EXPECT_FALSE(parsed.FromProto(single_proto));
+  }
+}
+
+TEST(TensorProtoUtil, CompressTensorContentNonCanonicalBoolPrefixTailRejected) {
+  // Reject non-canonical bytes at the start, middle, and end of the retained
+  // prefix, as well as in the constant tail.
+  for (int byte_val = 2; byte_val <= 255; ++byte_val) {
+    const char bad = static_cast<char>(byte_val);
+
+    // Non-canonical byte at the start of the prefix with a canonical tail.
+    {
+      std::string raw(64, '\x00');
+      raw[0] = bad;
+      raw[1] = '\x01';
+      TensorProto tensor_proto;
+      tensor_proto.set_dtype(DT_BOOL);
+      tensor_proto.mutable_tensor_shape()->add_dim()->set_size(64);
+      tensor_proto.set_tensor_content(raw);
+      EXPECT_FALSE(tensor::CompressTensorProtoInPlace(&tensor_proto));
+      EXPECT_EQ(tensor_proto.tensor_content(), raw);
+      EXPECT_EQ(tensor_proto.bool_val_size(), 0);
+      Tensor parsed;
+      EXPECT_FALSE(parsed.FromProto(tensor_proto));
+    }
+
+    // Canonical prefix followed by a non-canonical constant tail.
+    {
+      std::string raw(64, bad);
+      raw[0] = '\x01';
+      TensorProto tensor_proto;
+      tensor_proto.set_dtype(DT_BOOL);
+      tensor_proto.mutable_tensor_shape()->add_dim()->set_size(64);
+      tensor_proto.set_tensor_content(raw);
+      EXPECT_FALSE(tensor::CompressTensorProtoInPlace(&tensor_proto));
+      EXPECT_EQ(tensor_proto.tensor_content(), raw);
+      EXPECT_EQ(tensor_proto.bool_val_size(), 0);
+      Tensor parsed;
+      EXPECT_FALSE(parsed.FromProto(tensor_proto));
+    }
+  }
+
+  // Non-canonical byte located past the first Cord chunk boundary in a large
+  // retained prefix.
+  {
+    std::string raw(20000, '\x00');
+    for (int i = 0; i < 5000; ++i) {
+      raw[i] = '\x01';
+    }
+    raw[4999] = '\x0b';
+    TensorProto tensor_proto;
+    tensor_proto.set_dtype(DT_BOOL);
+    tensor_proto.mutable_tensor_shape()->add_dim()->set_size(20000);
+    tensor_proto.set_tensor_content(raw);
+    EXPECT_FALSE(tensor::CompressTensorProtoInPlace(&tensor_proto));
+    EXPECT_EQ(tensor_proto.tensor_content(), raw);
+    EXPECT_EQ(tensor_proto.bool_val_size(), 0);
+    Tensor parsed;
+    EXPECT_FALSE(parsed.FromProto(tensor_proto));
+  }
 }
 
 // Positive control: a matching repeated-field element count still compresses.

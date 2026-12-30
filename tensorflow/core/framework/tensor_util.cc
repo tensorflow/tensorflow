@@ -16,9 +16,14 @@ limitations under the License.
 #include "tensorflow/core/framework/tensor_util.h"
 
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
 #include <limits>
+#include <type_traits>
 #include <vector>
 
+#include "absl/strings/string_view.h"
 #include "tensorflow/core/framework/tensor.h"
 #include "tensorflow/core/framework/tensor_shape.h"
 #include "tensorflow/core/framework/type_traits.h"
@@ -27,6 +32,10 @@ limitations under the License.
 #include "tensorflow/core/platform/protobuf.h"
 #include "tensorflow/core/platform/tensor_coding.h"
 #include "tensorflow/core/platform/types.h"
+
+#if defined(TENSORFLOW_PROTOBUF_USES_CORD)
+#include "absl/strings/cord.h"
+#endif  // defined(TENSORFLOW_PROTOBUF_USES_CORD)
 
 namespace tensorflow {
 namespace tensor {
@@ -181,6 +190,51 @@ absl::Status Split(const Tensor& tensor, const absl::Span<const int64_t> sizes,
 }
 
 namespace internal {
+namespace {
+
+bool IsCanonicalBoolByte(char byte) {
+  static_assert(sizeof(bool) == 1, "bool must be 1 byte");
+  static constexpr bool kFalseValue = false;
+  static constexpr bool kTrueValue = true;
+  return std::memcmp(&byte, &kFalseValue, sizeof(bool)) == 0 ||
+         std::memcmp(&byte, &kTrueValue, sizeof(bool)) == 0;
+}
+
+bool HasOnlyCanonicalBoolBytes(absl::string_view bytes) {
+  for (char byte : bytes) {
+    if (!IsCanonicalBoolByte(byte)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+#if defined(TENSORFLOW_PROTOBUF_USES_CORD)
+bool HasOnlyCanonicalBoolBytes(const absl::Cord& content, int64_t num_bytes) {
+  int64_t remaining = num_bytes;
+  for (absl::string_view chunk : content.Chunks()) {
+    if (remaining <= 0) {
+      break;
+    }
+    if (static_cast<int64_t>(chunk.size()) > remaining) {
+      chunk = chunk.substr(0, static_cast<size_t>(remaining));
+    }
+    if (!HasOnlyCanonicalBoolBytes(chunk)) {
+      return false;
+    }
+    remaining -= static_cast<int64_t>(chunk.size());
+  }
+  return true;
+}
+#else
+bool HasOnlyCanonicalBoolBytes(absl::string_view content, int64_t num_bytes) {
+  return HasOnlyCanonicalBoolBytes(
+      content.substr(0, static_cast<size_t>(num_bytes)));
+}
+#endif  // defined(TENSORFLOW_PROTOBUF_USES_CORD)
+
+}  // namespace
+
 void SetTensorProtoShape(const absl::Span<const size_t> shape,
                          TensorShapeProto* shape_proto) {
   for (auto dim : shape) {
@@ -217,14 +271,30 @@ bool CompressTensorContent(float min_compression_ratio,
     --prev_offset;
   }
   if (prev_offset == -1) {
-    // It this is a splat of value 0, it does not need an explicit value, just
+    // If this is a splat of value 0, it does not need an explicit value, just
     // erase the content.
-    T splat_value;
-    port::CopySubrangeToArray(tensor->tensor_content(), 0, sizeof(T),
-                              reinterpret_cast<char*>(&splat_value));
-    if (splat_value == T(0)) {
-      tensor->clear_tensor_content();
-      return true;
+    if constexpr (std::is_same_v<T, bool>) {
+      static_assert(sizeof(bool) == 1, "bool must be 1 byte");
+      char first_byte = '\0';
+      port::CopySubrangeToArray(tensor->tensor_content(), 0, sizeof(char),
+                                &first_byte);
+      static constexpr bool kFalseValue = false;
+      static constexpr bool kTrueValue = true;
+      if (std::memcmp(&first_byte, &kFalseValue, sizeof(bool)) == 0) {
+        tensor->clear_tensor_content();
+        return true;
+      }
+      if (std::memcmp(&first_byte, &kTrueValue, sizeof(bool)) != 0) {
+        return false;
+      }
+    } else {
+      T splat_value;
+      port::CopySubrangeToArray(tensor->tensor_content(), 0, sizeof(T),
+                                reinterpret_cast<char*>(&splat_value));
+      if (splat_value == T(0)) {
+        tensor->clear_tensor_content();
+        return true;
+      }
     }
   }
   // Round up to the next whole number of element of type T.
@@ -232,6 +302,14 @@ bool CompressTensorContent(float min_compression_ratio,
   if (new_num_values * (is_complex<T>::value ? 2 : 1) * sizeof(FieldType) >
       static_cast<int64_t>(num_bytes / min_compression_ratio)) {
     return false;
+  }
+  if constexpr (std::is_same_v<T, bool>) {
+    // All discarded tail bytes equal the last retained byte, so validating
+    // the retained prefix covers every distinct byte in tensor_content.
+    if (prev_offset != -1 &&
+        !HasOnlyCanonicalBoolBytes(tensor->tensor_content(), new_num_values)) {
+      return false;
+    }
   }
   // Copy values to truncated repeated field.
   if constexpr (sizeof(FieldType) == sizeof(T)) {
