@@ -550,12 +550,13 @@ absl::StatusOr<bool> CollectivePermuteCSE::RunImpl(
         }
 
         if (large && small) {
-          if (!reachability) {
-            reachability = HloReachabilityMap::Build(computation);
+          if (!large->control_predecessors().empty()) {
+            if (!reachability) {
+              reachability = HloReachabilityMap::Build(computation);
+            }
+            ABSL_RETURN_IF_ERROR(
+                RemoveControlDependencies(small, large, reachability.get()));
           }
-          CHECK(reachability != nullptr);
-          ABSL_RETURN_IF_ERROR(
-              RemoveControlDependencies(small, large, reachability.get()));
 
           HloInstruction* replacement = large;
           if (is_window_cse) {
@@ -593,7 +594,9 @@ absl::StatusOr<bool> CollectivePermuteCSE::RunImpl(
           // is, replacing the outputs that used small. We might affect memory
           // size if large is delayed. Replacement handles dependencies.
           ABSL_RETURN_IF_ERROR(small->ReplaceAllUsesWith(replacement));
-          reachability->Replace(small, replacement);
+          // Rewriting `small` to `replacement` changes reachability of both
+          // `large` and `small`'s users; Replace() only remaps one index.
+          reachability.reset();
           if (small->user_count() == 0) {
             ABSL_RETURN_IF_ERROR(computation->RemoveInstruction(small));
           }

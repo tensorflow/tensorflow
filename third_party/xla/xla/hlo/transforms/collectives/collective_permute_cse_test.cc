@@ -536,6 +536,62 @@ ENTRY entry {
                             /*enable_enzyme_comms_opt=*/false);
 }
 
+TEST_F(CollectivePermuteCSETest, PairedFusionSeesEarlierSubsumption) {
+  const absl::string_view hlo_string = R"(
+HloModule module
+
+ENTRY entry {
+  p = (f32[4,10], f32[4,10]) parameter(0)
+  u = f32[4,2] parameter(1)
+  i0 = s32[] constant(0)
+  hi = f32[4,10] get-tuple-element(p), index=0
+  lo = f32[4,10] get-tuple-element(p), index=1
+  upd_hi = f32[4,10] dynamic-update-slice(hi, u, i0, i0)
+  s_hi = f32[4,2] slice(upd_hi), slice={[0:4], [2:4]}
+  c_hi = f32[4,2] collective-permute(s_hi), channel_id=1, source_target_pairs={{0,1}}
+  c_dup = f32[4,2] collective-permute(s_hi), channel_id=2, source_target_pairs={{0,1}}
+  upd_lo = f32[4,10] dynamic-update-slice(lo, c_hi, i0, i0)
+  s_lo = f32[4,2] slice(upd_lo), slice={[0:4], [2:4]}
+  c_lo = f32[4,2] collective-permute(s_lo), channel_id=3, source_target_pairs={{0,1}}
+  ROOT root = (f32[4,2], f32[4,2], f32[4,2]) tuple(c_hi, c_dup, c_lo)
+}
+)";
+  const absl::string_view expected = R"(
+// CHECK: %[[C_HI:.*]] = f32[4,2]{{.*}} collective-permute(%s_hi)
+// CHECK: %[[C_LO:.*]] = f32[4,2]{{.*}} collective-permute(%s_lo)
+// CHECK: ROOT {{.*}} tuple(%[[C_HI]], %[[C_HI]], %[[C_LO]])
+)";
+  CheckCollectivePermuteCSE(hlo_string, expected,
+                            /*enable_enzyme_comms_opt=*/true);
+}
+
+TEST_F(CollectivePermuteCSETest,
+       RemoveControlDependenciesSeesEarlierSubsumption) {
+  const absl::string_view hlo_string = R"(
+HloModule module
+
+ENTRY entry {
+  y = f32[4,10] parameter(0)
+  x = f32[4,2] slice(y), slice={[0:4], [0:2]}
+  cp1 = f32[4,2] collective-permute(x), channel_id=1, source_target_pairs={{0,1}}
+  u = f32[4,2] add(cp1, cp1)
+  cp2 = f32[4,2] collective-permute(x), channel_id=2, source_target_pairs={{0,1}}
+  cp3 = f32[4,10] collective-permute(y), channel_id=3, source_target_pairs={{0,1}}, control-predecessors={u}
+  ROOT root = (f32[4,2], f32[4,2], f32[4,10]) tuple(u, cp2, cp3)
+}
+)";
+  const absl::string_view expected = R"(
+// CHECK: %[[CP3:.*]] = f32[4,10]{{.*}} collective-permute(%y)
+// CHECK-NOT: control-predecessors
+// CHECK-NOT: collective-permute(
+// CHECK: %[[SLICE:.*]] = f32[4,2]{{.*}} slice(%[[CP3]]), slice={[0:4], [0:2]}
+// CHECK: %u = f32[4,2]{{.*}} add(%[[SLICE]], %[[SLICE]])
+// CHECK: ROOT {{.*}} tuple(%u, %[[SLICE]], %[[CP3]])
+)";
+  CheckCollectivePermuteCSE(hlo_string, expected,
+                            /*enable_enzyme_comms_opt=*/false);
+}
+
 TEST_F(CollectivePermuteCSETest, UnpairedParametersNotFused) {
   const absl::string_view hlo_string = R"(
 HloModule module
