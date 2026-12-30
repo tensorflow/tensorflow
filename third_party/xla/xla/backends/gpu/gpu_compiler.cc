@@ -2062,7 +2062,7 @@ absl::Status GpuCompiler::OptimizeHloModule(
     ABSL_RETURN_IF_ERROR(AddConfigAssignerPass(
         &pipeline, hlo_module, gpu_version, options, thread_pool.get_mutable(),
         stream_exec, &gpu_topology.gpu_target_config(), alias_info,
-        mlir_context, ShapeSizeBytesFunction(), options.key_value_store));
+        ShapeSizeBytesFunction(), options.key_value_store));
 
     ABSL_RETURN_IF_ERROR(pipeline.Run(hlo_module).status());
   }
@@ -3566,7 +3566,6 @@ absl::Status GpuCompiler::AddConfigAssignerPass(
     const se::GpuComputeCapability& gpu_version, const CompileOptions& options,
     tsl::thread::ThreadPool* thread_pool, se::StreamExecutor* stream_exec,
     const Compiler::GpuTargetConfig* target_config, const AliasInfo* alias_info,
-    mlir::MLIRContext* mlir_context,
     HloCostAnalysis::ShapeSizeFunction shape_size_fn,
     const MultiProcessKeyValueStore& key_value_store) {
   const DebugOptions& debug_options = hlo_module->config().debug_options();
@@ -3576,19 +3575,18 @@ absl::Status GpuCompiler::AddConfigAssignerPass(
     return ConfigAssignerPass::CreateBackends(
         GetEnabledBackendTypes(debug_options, gpu_version), stream_exec,
         options.device_allocator, target_config, alias_info, debug_options,
-        mlir_context, shape_size_fn, this, PlatformId(), thread_pool,
-        &mlir_context_pool_, symbolic_expr_context_pool);
+        shape_size_fn, this, PlatformId(), thread_pool,
+        symbolic_expr_context_pool);
   };
 
   ABSL_ASSIGN_OR_RETURN(std::unique_ptr<ConfigAssignerPass> config_assigner_pass,
                    ConfigAssignerPass::Create(
                        get_backends_fn, debug_options, stream_exec, thread_pool,
-                       target_config, alias_info, mlir_context, shape_size_fn,
+                       target_config, alias_info, shape_size_fn,
                        options.device_allocator, key_value_store));
   pipeline->AddPass(std::move(config_assigner_pass));
   // Post autotuning transformations needed after autotuning happens.
-  pipeline->AddPass<ConvertTritonGemmConfig>(target_config->device_description,
-                                             mlir_context);
+  pipeline->AddPass<ConvertTritonGemmConfig>(target_config->device_description);
   return absl::OkStatus();
 }
 

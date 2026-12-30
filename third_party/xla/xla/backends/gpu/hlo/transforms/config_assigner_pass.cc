@@ -33,7 +33,6 @@ limitations under the License.
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/codegen/triton/support.h"
 #include "xla/backends/gpu/core/autotuner/factory.h"
 #include "xla/backends/gpu/core/autotuner/gpu_default_backend_policy.h"
@@ -56,7 +55,6 @@ limitations under the License.
 #include "xla/core/autotuner/in_memory_store.h"
 #include "xla/core/autotuner/profiler.h"
 #include "xla/core/autotuner/tiered_cache.h"
-#include "xla/core/mlir_context_pool.h"
 #include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -563,18 +561,17 @@ ConfigAssignerPass::CreateBackends(
     se::StreamExecutor* stream_exec,
     se::DeviceAddressAllocator* device_allocator,
     const Compiler::GpuTargetConfig* target_config, const AliasInfo* alias_info,
-    const DebugOptions& debug_options, mlir::MLIRContext* mlir_context,
+    const DebugOptions& debug_options,
     HloCostAnalysis::ShapeSizeFunction shape_size_fn, Compiler* compiler,
     se::PlatformId platform_id, tsl::thread::ThreadPool* thread_pool,
-    MlirContextPool* absl_nonnull mlir_context_pool,
     SymbolicExprContextPool* absl_nonnull symbolic_expr_context_pool) {
   auto& registry = stream_executor::PlatformObjectRegistry::GetGlobalRegistry();
   ABSL_ASSIGN_OR_RETURN(const GetCodegenBackends::Type& get_codegen_backends,
                    registry.FindObject<GetCodegenBackends>(platform_id));
   std::vector<std::unique_ptr<CodegenBackend>> backends = get_codegen_backends(
       stream_exec, device_allocator, &debug_options, compiler, target_config,
-      alias_info, mlir_context, shape_size_fn, backend_types, thread_pool,
-      mlir_context_pool, symbolic_expr_context_pool);
+      alias_info, shape_size_fn, backend_types, thread_pool,
+      symbolic_expr_context_pool);
 
   return backends;
 }
@@ -584,7 +581,6 @@ absl::StatusOr<std::unique_ptr<ConfigAssignerPass>> ConfigAssignerPass::Create(
     const DebugOptions& debug_options, se::StreamExecutor* stream_executor,
     tsl::thread::ThreadPool* thread_pool,
     const Compiler::GpuTargetConfig* target_config, const AliasInfo* alias_info,
-    mlir::MLIRContext* mlir_context,
     HloCostAnalysis::ShapeSizeFunction shape_size_fn,
     se::DeviceAddressAllocator* allocator,
     MultiProcessKeyValueStore key_value_store) {

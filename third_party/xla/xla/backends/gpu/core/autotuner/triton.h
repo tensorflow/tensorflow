@@ -31,7 +31,6 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/core/autotuner/backends.pb.h"
 #include "xla/core/autotuner/codegen_backend.h"
-#include "xla/core/mlir_context_pool.h"
 #include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -49,12 +48,10 @@ class TritonBackend : public GpuCodegenBackend {
       const DebugOptions* debug_options, Compiler* compiler,
       const Compiler::GpuTargetConfig* target_config,
       const AliasInfo* alias_info,
-      MlirContextPool* absl_nonnull mlir_context_pool,
       SymbolicExprContextPool* absl_nonnull symbolic_expr_context_pool)
       : GpuCodegenBackend(autotuner::Backend::TRITON, debug_options, compiler,
                           target_config),
         alias_info_(alias_info),
-        mlir_context_pool_(mlir_context_pool),
         symbolic_expr_context_pool_(symbolic_expr_context_pool) {}
 
   absl::StatusOr<std::vector<std::unique_ptr<BackendConfig>>>
@@ -102,7 +99,6 @@ class TritonBackend : public GpuCodegenBackend {
       const Compiler::CompileOptions& options) override;
 
   const AliasInfo* alias_info_;
-  MlirContextPool* absl_nonnull mlir_context_pool_;
   SymbolicExprContextPool* absl_nonnull symbolic_expr_context_pool_;
 };
 

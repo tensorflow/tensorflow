@@ -45,7 +45,6 @@ limitations under the License.
 #include "llvm/Support/SourceMgr.h"
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/TargetParser/Triple.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/core/metrics.h"
 #include "xla/backends/gpu/gpu_compiler.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
@@ -328,7 +327,6 @@ absl::Status NVPTXCompiler::AddConfigAssignerPass(
     tsl::thread::ThreadPool* thread_pool,
     stream_executor::StreamExecutor* stream_executor,
     const GpuTargetConfig* target_config, const AliasInfo* alias_info,
-    mlir::MLIRContext* mlir_context,
     HloCostAnalysis::ShapeSizeFunction shape_size_fn,
     const MultiProcessKeyValueStore& key_value_store) {
   // Rewrite FP8 cuDNN conv fusions to BF16 when cuDNN has no FP8 plans for
@@ -338,7 +336,7 @@ absl::Status NVPTXCompiler::AddConfigAssignerPass(
   pipeline->AddPass<ConvFp8Fallback>(target_config->device_description);
   return GpuCompiler::AddConfigAssignerPass(
       pipeline, hlo_module, gpu_version, options, thread_pool, stream_executor,
-      target_config, alias_info, mlir_context, shape_size_fn, key_value_store);
+      target_config, alias_info, shape_size_fn, key_value_store);
 }
 
 absl::Status NVPTXCompiler::RunCudnnCompilerPasses(

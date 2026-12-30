@@ -150,7 +150,6 @@ cc_library(
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/time",
         "@com_google_absl//absl/types:span",
-        "@llvm-project//mlir:IR",
     ],
 )
 
@@ -162,8 +161,6 @@ xla_cc_test(
         "//xla:autotuning_proto_cc",
         "//xla:xla_proto_cc",
         "//xla/backends/gpu/codegen/triton:triton_gemm_config",
-        "//xla/codegen/emitters:symbolic_expr_context_mlir",
-        "//xla/hlo/analysis:symbolic_map",
         "//xla/hlo/analysis/indexing:symbolic_map",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/testlib:hlo_hardware_independent_test_base",
@@ -175,6 +172,5 @@ xla_cc_test(
         "@com_google_absl//absl/time",
         "@com_google_googletest//:gtest_main",
         "@com_google_protobuf//:protobuf_lite",
-        "@llvm-project//mlir:IR",
     ],
 )

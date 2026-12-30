@@ -57,10 +57,8 @@ cc_library(
         "//xla:status_macros",
         "//xla:xla_proto_cc",
         "//xla/backends/gpu:gpu_compiler",
-        "//xla/backends/gpu/codegen/emitters:mlir_kernel_emitter",
         "//xla/backends/gpu/hlo/transforms:config_assigner_pass",
         "//xla/backends/gpu/target_config",
-        "//xla/core:mlir_context_pool",
         "//xla/core/autotuner:autotune_fingerprint",
         "//xla/core/autotuner:autotuning_proto_cc",
         "//xla/core/autotuner:backend_config_proto_cc",
@@ -85,7 +83,6 @@ cc_library(
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/time",
         "@com_google_absl//absl/types:span",
-        "@llvm-project//mlir:IR",
         "@tsl//tsl/platform:protobuf",
     ] + if_cuda_is_configured([
         "//xla/backends/gpu:nvptx_compiler",  # buildcleaner: keep

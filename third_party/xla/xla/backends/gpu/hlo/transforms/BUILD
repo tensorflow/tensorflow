@@ -4387,7 +4387,6 @@ cc_library(
         "//xla/backends/gpu/core:backend_configs_proto_cc",
         "//xla/backends/gpu/hlo/analysis:hlo_fusion_analysis",
         "//xla/backends/gpu/hlo/analysis/cost_model:triton_emitter_constraints",
-        "//xla/codegen/emitters:symbolic_expr_context_mlir",
         "//xla/codegen/xtile:block_level_parameters",
         "//xla/codegen/xtile:xtile_config_proto_cc",
         "//xla/hlo/analysis/indexing:symbolic_map",
@@ -4414,7 +4413,6 @@ cc_library(
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/types:span",
         "@llvm-project//llvm:Support",
-        "@llvm-project//mlir:IR",
     ],
 )
 
@@ -4425,8 +4423,6 @@ xla_cc_test(
         ":convert_triton_gemm_config",
         "//xla:xla_proto_cc",
         "//xla/backends/gpu/core:backend_configs_proto_cc",
-        "//xla/codegen/emitters:symbolic_expr_context_mlir",
-        "//xla/hlo/analysis:symbolic_map",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/testlib:filecheck",
         "//xla/hlo/testlib:hlo_hardware_independent_test_base",
@@ -4440,7 +4436,6 @@ xla_cc_test(
         "@com_google_absl//absl/status:status_matchers",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_googletest//:gtest_main",
-        "@llvm-project//mlir:IR",
     ],
 )
 
@@ -4602,7 +4597,6 @@ cc_library(
         "//xla/backends/gpu/hlo/analysis/cost_model:gpu_indexing_performance_model",
         "//xla/backends/gpu/libraries/cublas:cublas_support_utils",
         "//xla/backends/gpu/libraries/cudnn:cudnn_support_utils",
-        "//xla/core:mlir_context_pool",
         "//xla/core/autotuner",
         "//xla/core/autotuner:autotune_cache_store",
         "//xla/core/autotuner:autotuner_cache_interface",
@@ -4641,7 +4635,6 @@ cc_library(
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/types:span",
-        "@llvm-project//mlir:IR",
     ],
 )
 
@@ -4660,7 +4653,6 @@ xla_test(
         "//xla:xla_proto_cc",
         "//xla/backends/gpu:gpu_compiler",
         "//xla/backends/gpu:nvptx_compiler_impl",
-        "//xla/backends/gpu/codegen/emitters:mlir_kernel_emitter",
         "//xla/backends/gpu/core:backend_configs_proto_cc",
         "//xla/backends/gpu/core/autotuner:autotuner_cache",
         "//xla/backends/gpu/core/autotuner:block_level_emitter",
@@ -4670,14 +4662,11 @@ xla_test(
         "//xla/backends/gpu/core/autotuner:triton",
         "//xla/backends/gpu/hlo/analysis:alias_info",
         "//xla/backends/gpu/hlo/analysis:hlo_fusion_analysis",
-        "//xla/codegen/emitters:symbolic_expr_context_mlir",
-        "//xla/core:mlir_context_pool",
         "//xla/core/autotuner:backends_proto_cc",
         "//xla/core/autotuner:codegen_backend",
         "//xla/core/autotuner:config_assigner",
         "//xla/core/autotuner:in_memory_store",
         "//xla/core/autotuner:profiler",
-        "//xla/hlo/analysis:symbolic_map",
         "//xla/hlo/analysis/indexing:symbolic_map",
         "//xla/hlo/ir:hlo",
         "//xla/hlo/testlib:hlo_hardware_independent_test_base",
@@ -4702,7 +4691,6 @@ xla_test(
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:string_view",
         "@com_google_googletest//:gtest_main",
-        "@llvm-project//mlir:IR",
         "@tsl//tsl/platform:path",
     ] + if_google([
         # For non-GEMM cuDNN fusions.

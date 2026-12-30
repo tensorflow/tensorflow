@@ -50,10 +50,8 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/fusion/fusion_wrapper.h"
 #include "xla/backends/gpu/hlo/transforms/fusion/priority_fusion.h"
 #include "xla/backends/gpu/hlo/utils/gpu_float_support.h"
-#include "xla/codegen/emitters/symbolic_expr_context_mlir.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
 #include "xla/core/autotuner/codegen_backend.h"
-#include "xla/core/mlir_context_pool.h"
 #include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/analysis/tiling/tiled_hlo.h"
 #include "xla/hlo/analysis/tiling/tiling_space.h"
@@ -411,14 +409,12 @@ TritonBackend::EstimateConfigs(
     return std::vector<std::optional<absl::Duration>>{};
   }
 
-  ABSL_ASSIGN_OR_RETURN(MlirContextPool::BorrowedObject mlir_context,
-                   mlir_context_pool_->GetOrCreate());
   using EstimatesMap = absl::flat_hash_map<TritonGemmConfig, absl::Duration>;
   ABSL_ASSIGN_OR_RETURN(EstimatesMap estimates_map,
                    EstimateConfigsWithCostModel(
                        Cast<HloDotInstruction>(dot_instr), gemm_configs,
                        target_config().device_description, debug_options(),
-                       mlir_context->get(), symbolic_expr_context_pool_));
+                       symbolic_expr_context_pool_));
 
   std::vector<std::optional<absl::Duration>> results;
   results.reserve(gemm_configs.size());
@@ -510,11 +506,9 @@ TritonBackend::GetSupportedConfigsForDot(const HloInstruction* instr) {
     std::vector<TritonGemmConfig> candidate_configs =
         search_space.OptimizeConfigSet(all_configs, default_configs,
                                        autotune_warp_specialization);
-    ABSL_ASSIGN_OR_RETURN(MlirContextPool::BorrowedObject mlir_context,
-                     mlir_context_pool_->GetOrCreate());
     return OptimizeConfigsWithCostModel(
         dot, all_configs, candidate_configs, target_config().device_description,
-        debug_options(), mlir_context->get(), symbolic_expr_context_pool_);
+        debug_options(), symbolic_expr_context_pool_);
   }
 
   VLOG(1) << "Restricting configs to the default set.";
@@ -707,9 +701,6 @@ absl::StatusOr<std::unique_ptr<HloModule>> TritonBackend::RunHloPasses(
     ABSL_RETURN_IF_ERROR(float_normalization.Run(hlo_module.get()).status());
   }
 
-  ABSL_ASSIGN_OR_RETURN(MlirContextPool::BorrowedObject mlir_context,
-                   mlir_context_pool_->GetOrCreate());
-
   HloCostAnalysis::Options priority_fusion_options;
   priority_fusion_options.count_multiple_input_accesses = true;
   PriorityFusion priority_fusion(
@@ -721,8 +712,7 @@ absl::StatusOr<std::unique_ptr<HloModule>> TritonBackend::RunHloPasses(
   // into fusions.
   FusionWrapper fusion_wrapper(gpu_device_info);
   ABSL_RETURN_IF_ERROR(fusion_wrapper.Run(hlo_module.get()).status());
-  ConvertTritonGemmConfig convert_triton_gemm_config(gpu_device_info,
-                                                     mlir_context->get());
+  ConvertTritonGemmConfig convert_triton_gemm_config(gpu_device_info);
   ABSL_RETURN_IF_ERROR(convert_triton_gemm_config.Run(hlo_module.get()).status());
   return hlo_module;
 }
@@ -779,15 +769,15 @@ bool TritonBackend::IsSupported(const HloInstruction& instr) {
     auto fusion = Cast<HloFusionInstruction>(&instr);
     std::unique_ptr<HloFusionAdaptor> fusion_adaptor =
         HloFusionAdaptor::ForInstruction(fusion);
-    absl::StatusOr<MlirContextPool::BorrowedObject> mlir_context =
-        mlir_context_pool_->GetOrCreate();
-    if (!mlir_context.ok()) {
-      VLOG(1) << "Failed to borrow MLIRContext: " << mlir_context.status();
+    absl::StatusOr<SymbolicExprContextPool::BorrowedObject>
+        symbolic_expr_context = symbolic_expr_context_pool_->GetOrCreate();
+    if (!symbolic_expr_context.ok()) {
+      VLOG(1) << "Failed to borrow SymbolicExprContext: "
+              << symbolic_expr_context.status();
       return false;
     }
-    RegisterSymbolicExprStorage((*mlir_context)->get());
-    absl::StatusOr<std::unique_ptr<TilingSpace>> ts = TilingSpace::Create(
-        *fusion_adaptor, GetSymbolicExprContext((*mlir_context)->get()));
+    absl::StatusOr<std::unique_ptr<TilingSpace>> ts =
+        TilingSpace::Create(*fusion_adaptor, (*symbolic_expr_context)->get());
     if (!ts.ok()) {
       VLOG(1) << "Failed to create tiling space: " << ts.status().message();
       return false;

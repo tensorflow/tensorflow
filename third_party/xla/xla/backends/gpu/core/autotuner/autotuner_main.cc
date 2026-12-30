@@ -36,12 +36,9 @@ limitations under the License.
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
-#include "mlir/IR/MLIRContext.h"
-#include "xla/backends/gpu/codegen/emitters/mlir_kernel_emitter.h"
 #include "xla/backends/gpu/core/autotuner/gpu_profiler.h"
 #include "xla/backends/gpu/gpu_compiler.h"
 #include "xla/backends/gpu/hlo/transforms/config_assigner_pass.h"
-#include "xla/codegen/emitters/symbolic_expr_context_mlir.h"
 #include "xla/core/autotuner/autotuner.h"
 #include "xla/core/autotuner/autotuner_cache_interface.h"
 #include "xla/core/autotuner/backends.pb.h"
@@ -52,10 +49,8 @@ limitations under the License.
 #include "xla/core/autotuner/in_memory_store.h"
 #include "xla/core/autotuner/profiler.h"
 #include "xla/core/autotuner/tiered_cache.h"
-#include "xla/core/mlir_context_pool.h"
 #include "xla/debug_options_flags.h"
 #include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
-#include "xla/hlo/analysis/symbolic_expr.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/service/compiler.h"
@@ -147,8 +142,6 @@ absl::StatusOr<std::vector<std::string>> GetHloFiles(
 struct AutotunerEnvironment {
   // For codegen backends.
   std::unique_ptr<GpuCompiler> compiler;
-  std::unique_ptr<mlir::MLIRContext> mlir_context;
-  std::unique_ptr<MlirContextPool> mlir_context_pool;
   std::unique_ptr<SymbolicExprContextPool> symbolic_expr_context_pool;
   std::unique_ptr<AliasInfo> alias_info;
   std::unique_ptr<Compiler::GpuTargetConfig> target_config;
@@ -231,9 +224,6 @@ absl::StatusOr<AutotunerEnvironment> CreateAutotunerEnvironment(
   auto target_config =
       std::make_unique<Compiler::GpuTargetConfig>(stream_executor_0);
 
-  auto mlir_context = std::make_unique<mlir::MLIRContext>();
-  xla::RegisterSymbolicExprStorage(mlir_context.get());
-  auto mlir_context_pool = std::make_unique<MlirContextPool>(CreateMlirContext);
   std::unique_ptr<SymbolicExprContextPool> symbolic_expr_context_pool(
       new SymbolicExprContextPool(CreateSymbolicExprContextPool()));
 
@@ -269,9 +259,8 @@ absl::StatusOr<AutotunerEnvironment> CreateAutotunerEnvironment(
               debug_options,
               target_config->device_description.gpu_compute_capability()),
           stream_executor_0, allocator.get(), target_config.get(),
-          alias_info.get(), debug_options, mlir_context.get(),
-          compiler->ShapeSizeBytesFunction(), compiler.get(), platform->id(),
-          thread_pool.get(), mlir_context_pool.get(),
+          alias_info.get(), debug_options, compiler->ShapeSizeBytesFunction(),
+          compiler.get(), platform->id(), thread_pool.get(),
           symbolic_expr_context_pool.get()));
 
   AutotuneCacheContext ctx = AutotuneCacheContext::Create(
@@ -289,8 +278,6 @@ absl::StatusOr<AutotunerEnvironment> CreateAutotunerEnvironment(
                                      autotuner_options, thread_pool.get()));
 
   return AutotunerEnvironment{std::move(compiler),
-                              std::move(mlir_context),
-                              std::move(mlir_context_pool),
                               std::move(symbolic_expr_context_pool),
                               std::move(alias_info),
                               std::move(target_config),

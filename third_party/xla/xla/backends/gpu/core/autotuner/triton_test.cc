@@ -37,14 +37,12 @@ limitations under the License.
 #include "absl/time/time.h"
 #include "google/protobuf/text_format.h"
 #include "xla/autotuning.pb.h"
-#include "xla/backends/gpu/codegen/emitters/mlir_kernel_emitter.h"
 #include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
 #include "xla/backends/gpu/target_config/target_config.h"
 #include "xla/codegen/xtile/xtile_config.pb.h"
 #include "xla/core/autotuner/codegen_backend.h"
-#include "xla/core/mlir_context_pool.h"
 #include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
@@ -254,8 +252,7 @@ class TritonBackendTest : public HloHardwareIndependentTestBase {
         alias_info_(stream_executor_->GetDeviceDescription()),
         compiler_(GetCompilerForPlatform(platform_)),
         backend_(&debug_options_, compiler_.get(), &target_config_,
-                 &alias_info_, &mlir_context_pool_,
-                 &symbolic_expr_context_pool_) {}
+                 &alias_info_, &symbolic_expr_context_pool_) {}
 
   // Returns the values of `field` in the Triton configs for `hlo` on `device`
   // instead of the local GPU, so the result is the same on every CI machine.
@@ -333,7 +330,6 @@ class TritonBackendTest : public HloHardwareIndependentTestBase {
   Compiler::GpuTargetConfig target_config_;
   GpuAliasInfo alias_info_;
   std::unique_ptr<Compiler> compiler_;
-  MlirContextPool mlir_context_pool_{CreateMlirContext};
   SymbolicExprContextPool symbolic_expr_context_pool_ =
       CreateSymbolicExprContextPool();
   TritonBackend backend_;

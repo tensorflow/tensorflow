@@ -29,7 +29,6 @@ limitations under the License.
 #include "absl/strings/match.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_indexing_performance_model.h"
 #include "xla/core/autotuner/autotuner.h"
 #include "xla/core/autotuner/backends.pb.h"
@@ -38,7 +37,6 @@ limitations under the License.
 #include "xla/core/autotuner/config_assigner.h"
 #include "xla/core/autotuner/hlo_extractor.h"
 #include "xla/core/autotuner/profiler.h"
-#include "xla/core/mlir_context_pool.h"
 #include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/pass/hlo_pass_interface.h"
@@ -100,10 +98,8 @@ class ConfigAssignerPass : public HloModulePass {
       se::DeviceAddressAllocator* device_allocator,
       const Compiler::GpuTargetConfig* target_config,
       const AliasInfo* alias_info, const DebugOptions& debug_options,
-      mlir::MLIRContext* mlir_context,
       HloCostAnalysis::ShapeSizeFunction shape_size_fn, Compiler* compiler,
       se::PlatformId platform_id, tsl::thread::ThreadPool* thread_pool,
-      MlirContextPool* absl_nonnull mlir_context_pool,
       SymbolicExprContextPool* absl_nonnull symbolic_expr_context_pool);
 
   // Note: the target_config must outlive the pass.
@@ -111,7 +107,7 @@ class ConfigAssignerPass : public HloModulePass {
       GetBackendsFn get_backends_fn, const DebugOptions& debug_options,
       se::StreamExecutor* stream_executor, tsl::thread::ThreadPool* thread_pool,
       const Compiler::GpuTargetConfig* target_config,
-      const AliasInfo* alias_info, mlir::MLIRContext* mlir_context,
+      const AliasInfo* alias_info,
       HloCostAnalysis::ShapeSizeFunction shape_size_fn,
       se::DeviceAddressAllocator* allocator = nullptr,
       MultiProcessKeyValueStore key_value_store = MultiProcessKeyValueStore());

@@ -23,7 +23,6 @@ limitations under the License.
 #include "absl/algorithm/container.h"
 #include "absl/base/nullability.h"
 #include "absl/types/span.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/codegen/triton/triton_build_config.h"
 #include "xla/backends/gpu/core/autotuner/block_level_emitter.h"
 #include "xla/backends/gpu/core/autotuner/factory.h"
@@ -37,7 +36,6 @@ limitations under the License.
 #include "xla/backends/gpu/hlo/transforms/scaled_dot_rewriter.h"
 #include "xla/core/autotuner/backends.pb.h"
 #include "xla/core/autotuner/codegen_backend.h"
-#include "xla/core/mlir_context_pool.h"
 #include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/pass/hlo_pass_pipeline.h"
@@ -54,7 +52,6 @@ namespace xla {
 namespace gpu {
 namespace {
 
-using ::mlir::MLIRContext;
 using DType = GemmRewriterOptions::DType;
 
 constexpr std::array kAllDTypes = {DType::kFp8Only, DType::kNonFp8Only};
@@ -85,14 +82,14 @@ std::vector<std::unique_ptr<CodegenBackend>> GetCodegenBackendsForROCm(
     stream_executor::DeviceAddressAllocator* device_allocator,
     const DebugOptions* debug_options, Compiler* compiler,
     const Compiler::GpuTargetConfig* target_config, const AliasInfo* alias_info,
-    MLIRContext* mlir_context, HloCostAnalysis::ShapeSizeFunction shape_size_fn,
+    HloCostAnalysis::ShapeSizeFunction shape_size_fn,
     absl::Span<const autotuner::Backend> backend_allowlist,
-    tsl::thread::ThreadPool* thread_pool, MlirContextPool* mlir_context_pool,
+    tsl::thread::ThreadPool* thread_pool,
     SymbolicExprContextPool* absl_nonnull symbolic_expr_context_pool) {
   std::vector<std::unique_ptr<CodegenBackend>> backends;
   if (IsTritonEnabledInBuild()) {
     backends.push_back(std::make_unique<TritonBackend>(
-        debug_options, compiler, target_config, alias_info, mlir_context_pool,
+        debug_options, compiler, target_config, alias_info,
         symbolic_expr_context_pool));
   }
   backends.push_back(

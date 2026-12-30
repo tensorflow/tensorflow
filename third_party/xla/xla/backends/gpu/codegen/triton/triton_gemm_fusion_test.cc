@@ -122,9 +122,9 @@ class TritonTest : public HloInterpreterReferenceMixin<GpuPjRtCodegenTest> {
   GetModuleAndNestedFusionMetadata(absl::string_view hlo_text) {
     ABSL_ASSIGN_OR_RETURN(std::unique_ptr<VerifiedHloModule> module,
                      ParseAndReturnVerifiedModule(hlo_text));
-    ABSL_ASSIGN_OR_RETURN(bool converted, ConvertTritonGemmConfig(
-                                         device_description(), &mlir_context_)
-                                         .Run(module.get()));
+    ABSL_ASSIGN_OR_RETURN(
+        bool converted,
+        ConvertTritonGemmConfig(device_description()).Run(module.get()));
     if (!converted) {
       return absl::InternalError("Failed to convert the GEMM fusion.");
     }
@@ -1395,9 +1395,9 @@ ENTRY e {
 
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
                        ParseAndReturnVerifiedModule(kHloText));
-  ASSERT_OK_AND_ASSIGN(bool converted, ConvertTritonGemmConfig(
-                                           device_description(), &mlir_context_)
-                                           .Run(module.get()));
+  ASSERT_OK_AND_ASSIGN(
+      bool converted,
+      ConvertTritonGemmConfig(device_description()).Run(module.get()));
   EXPECT_TRUE(converted);
   EXPECT_TRUE(RunAndCompareNoHloPasses(
       std::move(module), ErrorSpec{/*aabs=*/1e-2, /*arel=*/1e-2}));

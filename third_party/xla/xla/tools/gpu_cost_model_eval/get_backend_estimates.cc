@@ -33,9 +33,7 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/autotune_cache.pb.h"
-#include "xla/backends/gpu/codegen/emitters/mlir_kernel_emitter.h"
 #include "xla/backends/gpu/gpu_compiler.h"
 #include "xla/backends/gpu/hlo/transforms/config_assigner_pass.h"
 #include "xla/backends/gpu/target_config/target_config.h"
@@ -44,7 +42,6 @@ limitations under the License.
 #include "xla/core/autotuner/backend_config.pb.h"
 #include "xla/core/autotuner/backends.pb.h"
 #include "xla/core/autotuner/codegen_backend.h"
-#include "xla/core/mlir_context_pool.h"
 #include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/ir/hlo_computation.h"
@@ -72,8 +69,6 @@ using CodegenBackendMap =
 struct BackendContext {
   std::unique_ptr<Compiler> compiler;
   std::unique_ptr<AliasInfo> alias_info;
-  std::unique_ptr<mlir::MLIRContext> mlir_context;
-  std::unique_ptr<MlirContextPool> mlir_context_pool;
   std::unique_ptr<SymbolicExprContextPool> symbolic_expr_context_pool;
   // Destroyed first before the resources referenced by backends above.
   CodegenBackendMap backend_by_id;
@@ -117,9 +112,6 @@ absl::StatusOr<BackendContext> CreateDevicelessBackends(
   ABSL_ASSIGN_OR_RETURN(result.compiler, Compiler::GetForPlatform(platform->id()));
   result.alias_info = absl::down_cast<GpuCompiler*>(result.compiler.get())
                           ->GetAliasInfo(target_config.device_description);
-  result.mlir_context = CreateMlirContext();
-  result.mlir_context_pool =
-      std::make_unique<MlirContextPool>(CreateMlirContext);
   result.symbolic_expr_context_pool.reset(
       new SymbolicExprContextPool(CreateSymbolicExprContextPool()));
   ABSL_ASSIGN_OR_RETURN(
@@ -127,11 +119,9 @@ absl::StatusOr<BackendContext> CreateDevicelessBackends(
       ConfigAssignerPass::CreateBackends(
           /*backend_types=*/{}, /*stream_exec=*/nullptr,
           /*device_allocator=*/nullptr, &target_config, result.alias_info.get(),
-          debug_options, result.mlir_context.get(),
-          result.compiler->ShapeSizeBytesFunction(), result.compiler.get(),
-          result.compiler->PlatformId(), /*thread_pool=*/nullptr,
-          result.mlir_context_pool.get(),
-          result.symbolic_expr_context_pool.get()));
+          debug_options, result.compiler->ShapeSizeBytesFunction(),
+          result.compiler.get(), result.compiler->PlatformId(),
+          /*thread_pool=*/nullptr, result.symbolic_expr_context_pool.get()));
   for (std::unique_ptr<CodegenBackend>& backend : backends) {
     result.backend_by_id.try_emplace(backend->backend(), std::move(backend));
   }

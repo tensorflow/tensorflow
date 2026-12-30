@@ -29,12 +29,12 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/strings/substitute.h"
 #include "absl/time/time.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/autotuning.pb.h"
 #include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/nvptx_compiler.h"
 #include "xla/backends/gpu/target_config/target_config.h"
 #include "xla/core/autotuner/codegen_backend.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
 #include "xla/service/compiler.h"
@@ -140,7 +140,8 @@ class CublasLtBackendTest : public HloHardwareIndependentTestBase {
   NVPTXCompiler compiler_;
   se::StreamExecutor* stream_executor_;
   Compiler::GpuTargetConfig target_config_;
-  mlir::MLIRContext mlir_context_;
+  SymbolicExprContextPool symbolic_expr_context_pool_ =
+      CreateSymbolicExprContextPool();
   CublasLtBackend backend_;
 
   CublasLtBackendTest()
@@ -149,7 +150,7 @@ class CublasLtBackendTest : public HloHardwareIndependentTestBase {
         stream_executor_(GetDefaultStreamExecutor()),
         target_config_(stream_executor_),
         backend_(stream_executor_, &debug_options_, &compiler_, &target_config_,
-                 &mlir_context_) {}
+                 &symbolic_expr_context_pool_) {}
 
   CublasLtBackendConfig ExpectedDefaultAlgorithm() {
     auto config = AutotuneResult::GemmKey();
@@ -177,8 +178,8 @@ TEST_F(CublasLtBackendTest, GetSupportedConfigs) {
 
 TEST_F(CublasLtBackendTest, GetSupportedConfigsReturnsErrorForDeviceless) {
   CublasLtBackend backend_without_stream_executor(
-      /*stream_executor=*/nullptr, &debug_options_, &compiler_,
-      &target_config_);
+      /*stream_executor=*/nullptr, &debug_options_, &compiler_, &target_config_,
+      &symbolic_expr_context_pool_);
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
                        ParseAndReturnVerifiedModule(kCublasLtCustomCallHlo));
   absl::StatusOr<std::vector<std::unique_ptr<BackendConfig>>> configs =
@@ -391,9 +392,9 @@ TEST_F(CublasLtBackendTest, EstimateConfigs) {
     config_ptrs.push_back(config.get());
   }
 
-  CublasLtBackend deviceless_backend(/*stream_executor=*/nullptr,
-                                     &debug_options_, &compiler_,
-                                     &target_config_, &mlir_context_);
+  CublasLtBackend deviceless_backend(
+      /*stream_executor=*/nullptr, &debug_options_, &compiler_, &target_config_,
+      &symbolic_expr_context_pool_);
   EXPECT_THAT(deviceless_backend.EstimateConfigs(instr, config_ptrs),
               IsOkAndHolds(AllOf(SizeIs(configs.size()),
                                  Each(Optional(Gt(absl::ZeroDuration()))))));
@@ -457,7 +458,8 @@ TEST_F(CublasLtBackendTest, EstimateConfigsMatchesMeasured) {
     ASSERT_OK_AND_ASSIGN(Compiler::GpuTargetConfig target_config,
                          Compiler::GpuTargetConfig::FromProto(proto));
     CublasLtBackend backend(/*stream_executor=*/nullptr, &debug_options_,
-                            &compiler_, &target_config, &mlir_context_);
+                            &compiler_, &target_config,
+                            &symbolic_expr_context_pool_);
 
     for (const MeasuredGemm& gemm : kMeasuredGemms) {
       const std::optional<double> measured_us =
@@ -504,20 +506,6 @@ TEST_F(CublasLtBackendTest, EstimateConfigsReturnsErrorForUnsupportedInputs) {
               StatusIs(absl::StatusCode::kInvalidArgument));
 }
 
-TEST_F(CublasLtBackendTest, EstimateConfigsFailsWithoutMlirContext) {
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> hlo_module,
-                       ParseAndReturnVerifiedModule(kCublasLtCustomCallHlo));
-  const HloInstruction& instr =
-      *hlo_module->entry_computation()->root_instruction()->operand(0);
-  ASSERT_OK_AND_ASSIGN(std::unique_ptr<BackendConfig> gemm_config,
-                       backend_.GetDefaultConfig(instr));
-
-  CublasLtBackend backend_without_mlir(/*stream_executor=*/nullptr,
-                                       &debug_options_, &compiler_,
-                                       &target_config_);
-  EXPECT_THAT(backend_without_mlir.EstimateConfigs(instr, {gemm_config.get()}),
-              StatusIs(absl::StatusCode::kFailedPrecondition));
-}
 }  // namespace
 }  // namespace gpu
 }  // namespace xla

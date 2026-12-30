@@ -30,7 +30,6 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/autotuning.pb.h"
 #include "xla/backends/gpu/codegen/triton/triton_gemm_config.h"
 #include "xla/backends/gpu/core/autotuner/triton/dot_search_space.h"
@@ -44,6 +43,7 @@ limitations under the License.
 #include "xla/backends/gpu/libraries/cublas/gemm_config.h"
 #include "xla/codegen/xtile/block_level_parameters.h"
 #include "xla/core/autotuner/codegen_backend.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/ir/hlo_casting_utils.h"
 #include "xla/hlo/ir/hlo_computation.h"
 #include "xla/hlo/ir/hlo_instruction.h"
@@ -165,12 +165,8 @@ absl::Duration AdjustDotEstimateForCublas(
 absl::StatusOr<absl::Duration> EstimateTritonDotRuntime(
     const HloInstruction& instr, const GemmBackendConfig& backend_config,
     const stream_executor::DeviceDescription& device_info,
-    const DebugOptions& debug_options, mlir::MLIRContext* mlir_context) {
-  if (mlir_context == nullptr) {
-    return absl::FailedPreconditionError(
-        "Cannot estimate dot without MLIR Context");
-  }
-
+    const DebugOptions& debug_options,
+    SymbolicExprContext* symbolic_expr_context) {
   // The dot search space and the cost model assume the dot is a part of a
   // module. So we create one.
   ABSL_ASSIGN_OR_RETURN(
@@ -193,7 +189,8 @@ absl::StatusOr<absl::Duration> EstimateTritonDotRuntime(
 
   for (const auto& config : configs) {
     absl::StatusOr<xtile::BlockLevelParameters> block_params =
-        FindBlockLevelParameters(dot, config, mlir_context, device_info);
+        FindBlockLevelParameters(dot, config, symbolic_expr_context,
+                                 device_info);
     if (!block_params.ok()) {
       last_status = block_params.status();
       continue;
@@ -313,9 +310,12 @@ CublasLtBackend::EstimateConfigs(
   // cuBLASLt has no standalone cost model; derive its estimate from the fastest
   // isolated Triton dot by scaling large GEMMs and adjusting via heuristics.
   ABSL_ASSIGN_OR_RETURN(
-      absl::Duration triton_dot_runtime,
-      EstimateTritonDotRuntime(instr, gpu_config.gemm_backend_config(),
-                               device_info, debug_options(), mlir_context_));
+      SymbolicExprContextPool::BorrowedObject symbolic_expr_context,
+      symbolic_expr_context_pool_->GetOrCreate());
+  ABSL_ASSIGN_OR_RETURN(absl::Duration triton_dot_runtime,
+                   EstimateTritonDotRuntime(
+                       instr, gpu_config.gemm_backend_config(), device_info,
+                       debug_options(), symbolic_expr_context->get()));
   absl::Duration runtime =
       AdjustDotEstimateForCublas(instr, device_info, triton_dot_runtime);
   // We do not have a good way to estimate each cublaslt config, so we use the

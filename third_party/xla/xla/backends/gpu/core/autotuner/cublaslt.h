@@ -26,11 +26,11 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/core/autotuner/gpu_codegen_backend.h"
 #include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/core/autotuner/backends.pb.h"
 #include "xla/core/autotuner/codegen_backend.h"
+#include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/service/compiler.h"
 #include "xla/shape.h"
@@ -53,15 +53,15 @@ namespace gpu {
 // ```
 class CublasLtBackend : public GpuCodegenBackend {
  public:
-  explicit CublasLtBackend(stream_executor::StreamExecutor* stream_executor,
-                           const DebugOptions* debug_options,
-                           Compiler* compiler,
-                           const Compiler::GpuTargetConfig* target_config,
-                           mlir::MLIRContext* mlir_context = nullptr)
+  explicit CublasLtBackend(
+      stream_executor::StreamExecutor* stream_executor,
+      const DebugOptions* debug_options, Compiler* compiler,
+      const Compiler::GpuTargetConfig* target_config,
+      SymbolicExprContextPool* absl_nonnull symbolic_expr_context_pool)
       : GpuCodegenBackend(autotuner::Backend::CUBLASLT, debug_options, compiler,
                           target_config, stream_executor,
                           /*uses_last_output_for_scratch=*/true),
-        mlir_context_(mlir_context) {}
+        symbolic_expr_context_pool_(symbolic_expr_context_pool) {}
 
   absl::StatusOr<std::vector<std::unique_ptr<BackendConfig>>>
   GetSupportedConfigs(const HloInstruction& instr) override;
@@ -83,7 +83,7 @@ class CublasLtBackend : public GpuCodegenBackend {
  private:
   bool IsSupported(const HloInstruction& instr) override;
 
-  mlir::MLIRContext* mlir_context_ = nullptr;
+  SymbolicExprContextPool* absl_nonnull symbolic_expr_context_pool_;
 };
 
 }  // namespace gpu

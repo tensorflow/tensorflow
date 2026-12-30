@@ -28,7 +28,6 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/codegen/triton/triton_gemm_config.h"
 #include "xla/hlo/analysis/indexing/symbolic_expr_context.h"
 #include "xla/hlo/ir/hlo_instructions.h"
@@ -46,7 +45,7 @@ absl::StatusOr<std::vector<TritonGemmConfig>> OptimizeConfigsWithCostModel(
     const std::vector<TritonGemmConfig>& all_configs,
     const std::vector<TritonGemmConfig>& optimized_configs,
     const se::DeviceDescription& device_description,
-    const DebugOptions& debug_options, mlir::MLIRContext* mlir_context,
+    const DebugOptions& debug_options,
     SymbolicExprContextPool* absl_nonnull symbolic_expr_context_pool);
 
 // Computes cost model estimated runtime for the given configs. Returns a
@@ -56,7 +55,7 @@ absl::StatusOr<absl::flat_hash_map<TritonGemmConfig, absl::Duration>>
 EstimateConfigsWithCostModel(
     const HloDotInstruction* dot, absl::Span<const TritonGemmConfig> configs,
     const se::DeviceDescription& device_description,
-    const DebugOptions& debug_options, mlir::MLIRContext* mlir_context,
+    const DebugOptions& debug_options,
     SymbolicExprContextPool* absl_nonnull symbolic_expr_context_pool);
 
 namespace cost_model_config_optimization_detail {
