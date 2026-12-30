@@ -30,12 +30,26 @@ namespace xla::spmd {
 // layout. Entry parameter and module root shapes remain unchanged.
 class HaloShardAligner : public HloModulePass {
  public:
+  struct Options {
+    // When true, align a `while` loop only if its converged sub-plan (body,
+    // condition, and loop entry/exit boundary resizes) is strictly net-positive
+    // on its own, rather than allowing promotion that only pays off by
+    // eliminating transitions in surrounding code.
+    bool require_profitable_while_loops = false;
+  };
+
+  HaloShardAligner() = default;
+  explicit HaloShardAligner(const Options& options) : options_(options) {}
+
   absl::string_view name() const override { return "halo-shard-aligner"; }
 
  protected:
   absl::StatusOr<bool> RunImpl(
       HloModule* module,
       const absl::flat_hash_set<absl::string_view>& execution_threads) override;
+
+ private:
+  Options options_;
 };
 
 }  // namespace xla::spmd

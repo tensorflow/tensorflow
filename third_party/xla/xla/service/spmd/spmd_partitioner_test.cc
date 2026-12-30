@@ -7141,13 +7141,14 @@ ENTRY entry {
 absl::StatusOr<std::pair<std::unique_ptr<HloModule>, bool>> RunHaloShardAligner(
     absl::string_view hlo_text, bool layout_sensitive = false,
     const absl::flat_hash_set<absl::string_view>& execution_threads = {},
-    bool allow_mixed_precision = false) {
+    bool allow_mixed_precision = false,
+    HaloShardAligner::Options options = {}) {
   ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloModule> module,
                    ParseAndReturnUnverifiedModule(hlo_text));
   HloVerifier verifier(layout_sensitive, allow_mixed_precision);
   ABSL_RETURN_IF_ERROR(verifier.Run(module.get()).status());
-  ABSL_ASSIGN_OR_RETURN(bool changed,
-                   HaloShardAligner().Run(module.get(), execution_threads));
+  ABSL_ASSIGN_OR_RETURN(bool changed, HaloShardAligner(options).Run(
+                                     module.get(), execution_threads));
   ABSL_RETURN_IF_ERROR(verifier.Run(module.get()).status());
   return std::make_pair(std::move(module), changed);
 }
@@ -8415,6 +8416,755 @@ ENTRY entry {
 })hlo";
   ASSERT_OK_AND_ASSIGN(auto two_res, RunHaloShardAligner(two_dus_hlo));
   EXPECT_FALSE(two_res.second);
+}
+
+TEST_P(SpmdPartitioningTest, HaloShardAlignmentWhileLoopKeepsBodyHalosSmall) {
+  absl::string_view hlo_string = R"hlo(
+HloModule module
+
+cond {
+  %arg = (s32[], f32[145408]) parameter(0),
+    sharding={{replicated}, {devices=[128]<=[128]}}
+  %i = s32[] get-tuple-element(%arg), index=0, sharding={replicated}
+  %c = s32[] constant(10), sharding={replicated}
+  ROOT %lt = pred[] compare(%i, %c), direction=LT, sharding={replicated}
+}
+
+body {
+  %arg = (s32[], f32[145408]) parameter(0),
+    sharding={{replicated}, {devices=[128]<=[128]}}
+  %i = s32[] get-tuple-element(%arg), index=0, sharding={replicated}
+  %x = f32[145408] get-tuple-element(%arg), index=1,
+    sharding={devices=[128]<=[128]}
+  %w = f32[145410] custom-call(%x),
+    custom_call_target="_SPMDInternalOp_Wrap",
+    backend_config="dimension=0,left_amount=1,right_amount=1",
+    sharding={devices=[128]<=[128]}
+  %s = f32[145408] slice(%w), slice={[1:145409]}, sharding={devices=[128]<=[128]}
+  %mr = (f32[145408], f32[145408], f32[145408]) custom-call(%s),
+    custom_call_target="_SPMDInternalOp_MultiRotate",
+    backend_config="dimension=0,left_amount=1,right_amount=1,bufferize=0",
+    sharding={{devices=[128]<=[128]}, {devices=[128]<=[128]}, {devices=[128]<=[128]}}
+  %r0 = f32[145408] get-tuple-element(%mr), index=0,
+    sharding={devices=[128]<=[128]}
+  %r2 = f32[145408] get-tuple-element(%mr), index=2,
+    sharding={devices=[128]<=[128]}
+  %next = f32[145408] add(%r0, %r2), sharding={devices=[128]<=[128]}
+  %one = s32[] constant(1), sharding={replicated}
+  %ip1 = s32[] add(%i, %one), sharding={replicated}
+  ROOT %out = (s32[], f32[145408]) tuple(%ip1, %next),
+    sharding={{replicated}, {devices=[128]<=[128]}}
+}
+
+ENTRY entry {
+  %p = f32[145408] parameter(0), sharding={devices=[128]<=[128]}
+  %zero = s32[] constant(0), sharding={replicated}
+  %init = (s32[], f32[145408]) tuple(%zero, %p),
+    sharding={{replicated}, {devices=[128]<=[128]}}
+  %loop = (s32[], f32[145408]) while(%init), condition=cond, body=body,
+    sharding={{replicated}, {devices=[128]<=[128]}}
+  ROOT %res = f32[145408] get-tuple-element(%loop), index=1,
+    sharding={devices=[128]<=[128]}
+})hlo";
+
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       PartitionComputation(hlo_string, /*num_devices=*/128,
+                                            SpmdPartitionerOptions(),
+                                            /*enable_enzyme_opt=*/true));
+  const HloInstruction* while_op =
+      FindInstruction(module.get(), HloOpcode::kWhile);
+  ASSERT_NE(while_op, nullptr);
+  EXPECT_EQ(while_op->shape().tuple_shapes(1),
+            ShapeUtil::MakeShape(F32, {1137}));
+  int64_t body_max_w = 0;
+  for (const HloInstruction* inst : while_op->while_body()->instructions()) {
+    if (inst->opcode() == HloOpcode::kCollectivePermute) {
+      body_max_w = std::max(body_max_w, inst->shape().dimensions(0));
+    }
+  }
+  EXPECT_GT(body_max_w, 0);
+  EXPECT_LE(body_max_w, 1);
+  // Entry root keeps the original partitioned shape.
+  EXPECT_EQ(module->entry_computation()->root_instruction()->shape(),
+            ShapeUtil::MakeShape(F32, {1136}));
+  EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllGather), 0);
+  EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllReduce), 0);
+}
+
+TEST_P(SpmdPartitioningTest,
+       HaloShardAlignmentWhileLoopShrinksUnalignableElement) {
+  absl::string_view hlo_string = R"hlo(
+HloModule module
+
+cond {
+  %arg = (s32[], f32[145408], f32[145408]) parameter(0),
+    sharding={{replicated}, {devices=[128]<=[128]}, {devices=[128]<=[128]}}
+  %idx = s32[] get-tuple-element(%arg), index=0, sharding={replicated}
+  %lim = s32[] constant(4), sharding={replicated}
+  ROOT %lt = pred[] compare(%idx, %lim), direction=LT, sharding={replicated}
+}
+
+body {
+  %arg = (s32[], f32[145408], f32[145408]) parameter(0),
+    sharding={{replicated}, {devices=[128]<=[128]}, {devices=[128]<=[128]}}
+  %idx = s32[] get-tuple-element(%arg), index=0, sharding={replicated}
+  %x = f32[145408] get-tuple-element(%arg), index=1,
+    sharding={devices=[128]<=[128]}
+  %y = f32[145408] get-tuple-element(%arg), index=2,
+    sharding={devices=[128]<=[128]}
+  %w = f32[145410] custom-call(%x),
+    custom_call_target="_SPMDInternalOp_Wrap",
+    backend_config="dimension=0,left_amount=1,right_amount=1",
+    sharding={devices=[128]<=[128]}
+  %sl = f32[145408] slice(%w), slice={[1:145409]},
+    sharding={devices=[128]<=[128]}
+  %y_rev = f32[145408] reverse(%y), dimensions={0},
+    sharding={devices=[128]<=[128]}
+  %one = s32[] constant(1), sharding={replicated}
+  %ip1 = s32[] add(%idx, %one), sharding={replicated}
+  ROOT %out = (s32[], f32[145408], f32[145408]) tuple(%ip1, %sl, %y_rev),
+    sharding={{replicated}, {devices=[128]<=[128]}, {devices=[128]<=[128]}}
+}
+
+ENTRY entry {
+  %p = f32[145408] parameter(0), sharding={devices=[128]<=[128]}
+  %zero = s32[] constant(0), sharding={replicated}
+  %init = (s32[], f32[145408], f32[145408]) tuple(%zero, %p, %p),
+    sharding={{replicated}, {devices=[128]<=[128]}, {devices=[128]<=[128]}}
+  %loop = (s32[], f32[145408], f32[145408]) while(%init), condition=cond,
+    body=body,
+    sharding={{replicated}, {devices=[128]<=[128]}, {devices=[128]<=[128]}}
+  ROOT %res = f32[145408] get-tuple-element(%loop), index=1,
+    sharding={devices=[128]<=[128]}
+})hlo";
+
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       PartitionComputation(hlo_string, /*num_devices=*/128,
+                                            SpmdPartitionerOptions(),
+                                            /*enable_enzyme_opt=*/true));
+  const HloInstruction* while_op =
+      FindInstruction(module.get(), HloOpcode::kWhile);
+  ASSERT_NE(while_op, nullptr);
+  EXPECT_EQ(while_op->shape().tuple_shapes(1),
+            ShapeUtil::MakeShape(F32, {1137}));
+  EXPECT_EQ(while_op->shape().tuple_shapes(2),
+            ShapeUtil::MakeShape(F32, {1136}));
+}
+
+TEST_P(SpmdPartitioningTest,
+       HaloShardAlignmentWhileLoopLeadingEmptyAndNestedTuple) {
+  absl::string_view nested_while_hlo = R"hlo(
+HloModule module
+
+cond {
+  %arg = ((), (s32[]), f32[320]) parameter(0),
+    sharding={{replicated}, {devices=[16]<=[16]}}
+  ROOT %t = pred[] constant(false), sharding={replicated}
+}
+
+body {
+  %arg = ((), (s32[]), f32[320]) parameter(0),
+    sharding={{replicated}, {devices=[16]<=[16]}}
+  %e = () get-tuple-element(%arg), index=0, sharding={{replicated}}
+  %n = (s32[]) get-tuple-element(%arg), index=1, sharding={{replicated}}
+  %x = f32[320] get-tuple-element(%arg), index=2, sharding={devices=[16]<=[16]}
+  %w = f32[322] custom-call(%x),
+    custom_call_target="_SPMDInternalOp_Wrap",
+    backend_config="dimension=0,left_amount=1,right_amount=1",
+    sharding={devices=[16]<=[16]}
+  %nx = f32[320] slice(%w), slice={[1:321]}, sharding={devices=[16]<=[16]}
+  ROOT %out = ((), (s32[]), f32[320]) tuple(%e, %n, %nx),
+    sharding={{replicated}, {devices=[16]<=[16]}}
+}
+
+ENTRY entry {
+  %p = f32[320] parameter(0), sharding={devices=[16]<=[16]}
+  %e = () tuple(), sharding={{replicated}}
+  %z = s32[] constant(0), sharding={replicated}
+  %n = (s32[]) tuple(%z), sharding={{replicated}}
+  %init = ((), (s32[]), f32[320]) tuple(%e, %n, %p),
+    sharding={{replicated}, {devices=[16]<=[16]}}
+  %loop = ((), (s32[]), f32[320]) while(%init), condition=cond, body=body,
+    sharding={{replicated}, {devices=[16]<=[16]}}
+  ROOT %res = f32[320] get-tuple-element(%loop), index=2,
+    sharding={devices=[16]<=[16]}
+})hlo";
+  ASSERT_OK_AND_ASSIGN(
+      auto module,
+      PartitionComputation(nested_while_hlo,
+                           /*num_devices=*/16, SpmdPartitionerOptions(),
+                           /*enable_enzyme_opt=*/true));
+  const HloInstruction* while_op =
+      FindInstruction(module.get(), HloOpcode::kWhile);
+  ASSERT_NE(while_op, nullptr);
+  EXPECT_EQ(while_op->shape().tuple_shapes(2), ShapeUtil::MakeShape(F32, {21}));
+  EXPECT_EQ(module->entry_computation()->root_instruction()->shape(),
+            ShapeUtil::MakeShape(F32, {20}));
+}
+
+std::string MakeWrapWhileHlo(absl::string_view cond_body,
+                             absl::string_view body_extra,
+                             absl::string_view entry_tail) {
+  return absl::Substitute(R"hlo(
+HloModule module
+cond {
+  %arg = (s32[], f32[320]) parameter(0), sharding={{replicated}, {devices=[16]<=[16]}}
+  $0
+  ROOT %t = pred[] constant(false), sharding={replicated}
+}
+body {
+  %arg = (s32[], f32[320]) parameter(0), sharding={{replicated}, {devices=[16]<=[16]}}
+  %i = s32[] get-tuple-element(%arg), index=0, sharding={replicated}
+  %x = f32[320] get-tuple-element(%arg), index=1, sharding={devices=[16]<=[16]}
+  %w = f32[322] custom-call(%x), custom_call_target="_SPMDInternalOp_Wrap",
+    backend_config="dimension=0,left_amount=1,right_amount=1",
+    sharding={devices=[16]<=[16]}
+  %nx = f32[320] slice(%w), slice={[1:321]}, sharding={devices=[16]<=[16]}
+  ROOT %out = (s32[], f32[320]) tuple(%i, %nx), sharding={{replicated}, {devices=[16]<=[16]}}
+  $1
+}
+ENTRY entry {
+  %p = f32[320] parameter(0), sharding={devices=[16]<=[16]}
+  %z = s32[] constant(0), sharding={replicated}
+  %init = (s32[], f32[320]) tuple(%z, %p), sharding={{replicated}, {devices=[16]<=[16]}}
+  %loop = (s32[], f32[320]) while(%init), condition=cond, body=body,
+    sharding={{replicated}, {devices=[16]<=[16]}}
+  $2
+})hlo",
+                          cond_body, body_extra, entry_tail);
+}
+
+TEST_P(SpmdPartitioningTest, HaloShardAlignmentNestedWhileLoops) {
+  absl::string_view hlo_string = R"hlo(
+HloModule module
+inner_cond {
+  %arg = (s32[], f32[320]) parameter(0), sharding={{replicated}, {devices=[16]<=[16]}}
+  ROOT %t = pred[] constant(false), sharding={replicated}
+}
+inner_body {
+  %arg = (s32[], f32[320]) parameter(0), sharding={{replicated}, {devices=[16]<=[16]}}
+  %i = s32[] get-tuple-element(%arg), index=0, sharding={replicated}
+  %x = f32[320] get-tuple-element(%arg), index=1, sharding={devices=[16]<=[16]}
+  %w = f32[322] custom-call(%x), custom_call_target="_SPMDInternalOp_Wrap",
+    backend_config="dimension=0,left_amount=1,right_amount=1",
+    sharding={devices=[16]<=[16]}
+  %nx = f32[320] slice(%w), slice={[1:321]}, sharding={devices=[16]<=[16]}
+  ROOT %out = (s32[], f32[320]) tuple(%i, %nx), sharding={{replicated}, {devices=[16]<=[16]}}
+}
+outer_cond {
+  %arg = (s32[], f32[320]) parameter(0), sharding={{replicated}, {devices=[16]<=[16]}}
+  ROOT %t = pred[] constant(false), sharding={replicated}
+}
+outer_body {
+  %arg = (s32[], f32[320]) parameter(0), sharding={{replicated}, {devices=[16]<=[16]}}
+  %i = s32[] get-tuple-element(%arg), index=0, sharding={replicated}
+  %x = f32[320] get-tuple-element(%arg), index=1, sharding={devices=[16]<=[16]}
+  %init = (s32[], f32[320]) tuple(%i, %x), sharding={{replicated}, {devices=[16]<=[16]}}
+  %inner = (s32[], f32[320]) while(%init), condition=inner_cond, body=inner_body,
+    sharding={{replicated}, {devices=[16]<=[16]}}
+  %ix = f32[320] get-tuple-element(%inner), index=1, sharding={devices=[16]<=[16]}
+  ROOT %out = (s32[], f32[320]) tuple(%i, %ix), sharding={{replicated}, {devices=[16]<=[16]}}
+}
+ENTRY entry {
+  %p = f32[320] parameter(0), sharding={devices=[16]<=[16]}
+  %z = s32[] constant(0), sharding={replicated}
+  %init = (s32[], f32[320]) tuple(%z, %p), sharding={{replicated}, {devices=[16]<=[16]}}
+  %outer = (s32[], f32[320]) while(%init), condition=outer_cond, body=outer_body,
+    sharding={{replicated}, {devices=[16]<=[16]}}
+  ROOT %res = f32[320] get-tuple-element(%outer), index=1, sharding={devices=[16]<=[16]}
+})hlo";
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       PartitionComputation(hlo_string, /*num_devices=*/16,
+                                            SpmdPartitionerOptions(),
+                                            /*enable_enzyme_opt=*/true));
+  auto find_while = [](const HloComputation* comp) -> const HloInstruction* {
+    for (const HloInstruction* inst : comp->instructions()) {
+      if (inst->opcode() == HloOpcode::kWhile) {
+        return inst;
+      }
+    }
+    return nullptr;
+  };
+  const HloInstruction* outer = find_while(module->entry_computation());
+  ASSERT_NE(outer, nullptr);
+  const HloInstruction* inner = find_while(outer->while_body());
+  ASSERT_NE(inner, nullptr);
+  EXPECT_EQ(outer->shape().tuple_shapes(1), ShapeUtil::MakeShape(F32, {21}));
+  EXPECT_EQ(inner->shape().tuple_shapes(1), ShapeUtil::MakeShape(F32, {21}));
+  EXPECT_EQ(module->entry_computation()->root_instruction()->shape(),
+            ShapeUtil::MakeShape(F32, {20}));
+}
+
+TEST_P(SpmdPartitioningTest,
+       HaloShardAlignmentWhileBodyRootWithUserNotAligned) {
+  const std::string hlo_string = MakeWrapWhileHlo(
+      /*cond_body=*/"",
+      /*body_extra=*/
+      "%tok = token[] after-all(), sharding={replicated}\n"
+      "  %of = token[] outfeed(%out, %tok), outfeed_shape=(s32[], f32[320]), "
+      "sharding={{replicated}, {devices=[16]<=[16]}}",
+      /*entry_tail=*/
+      "ROOT %res = f32[320] get-tuple-element(%loop), index=1, "
+      "sharding={devices=[16]<=[16]}");
+  ASSERT_OK_AND_ASSIGN(auto module,
+                       PartitionComputation(hlo_string, /*num_devices=*/16,
+                                            SpmdPartitionerOptions(),
+                                            /*enable_enzyme_opt=*/true));
+  const HloInstruction* while_op =
+      FindInstruction(module.get(), HloOpcode::kWhile);
+  ASSERT_NE(while_op, nullptr);
+  EXPECT_EQ(while_op->shape().tuple_shapes(1), ShapeUtil::MakeShape(F32, {20}));
+}
+
+TEST_P(SpmdPartitioningTest,
+       HaloShardAlignmentWhileReplicatedGteFeedsDynamicUpdateSlice) {
+  constexpr absl::string_view kPrefix =
+      "%rep = f32[320] get-tuple-element(%loop), index=1, "
+      "sharding={replicated}\n"
+      "  %c = f32[] constant(1.0), sharding={replicated}\n  ";
+  const absl::string_view kVariants[] = {
+      "%u = f32[16] broadcast(%c), dimensions={}, sharding={replicated}\n"
+      "  ROOT %res = f32[320] dynamic-update-slice(%rep, %u, %z), "
+      "sharding={replicated}",
+      "%b = f32[322] broadcast(%c), dimensions={}, "
+      "sharding={devices=[16]<=[16]}\n"
+      "  %s = f32[320] slice(%b), slice={[1:321]}, "
+      "sharding={devices=[16]<=[16]}\n"
+      "  ROOT %res = f32[320] dynamic-update-slice(%s, %rep, %z), "
+      "sharding={devices=[16]<=[16]}",
+  };
+  for (absl::string_view variant : kVariants) {
+    SCOPED_TRACE(variant);
+    ASSERT_OK_AND_ASSIGN(
+        auto module,
+        PartitionComputation(
+            MakeWrapWhileHlo("", "", absl::StrCat(kPrefix, variant)),
+            /*num_devices=*/16, SpmdPartitionerOptions(),
+            /*enable_enzyme_opt=*/true));
+    const HloInstruction* while_op =
+        FindInstruction(module.get(), HloOpcode::kWhile);
+    ASSERT_NE(while_op, nullptr);
+    EXPECT_EQ(while_op->shape().tuple_shapes(1),
+              ShapeUtil::MakeShape(F32, {20}));
+  }
+}
+
+TEST(SpmdPartitionerTest, HaloShardAlignerWhileUnshardedGteDoesNotCrash) {
+  constexpr absl::string_view kShardedRes =
+      "ROOT %res = f32[320] get-tuple-element(%loop), index=1, "
+      "sharding={devices=[16]<=[16]}";
+  EXPECT_THAT(
+      RunHaloShardAligner(MakeWrapWhileHlo(
+          "", "", "ROOT %res = f32[320] get-tuple-element(%loop), index=1")),
+      absl_testing::IsOkAndHolds(Pair(_, false)));
+  EXPECT_THAT(
+      RunHaloShardAligner(MakeWrapWhileHlo(
+          "%cx = f32[320] get-tuple-element(%arg), index=1", "", kShardedRes)),
+      absl_testing::IsOkAndHolds(Pair(_, false)));
+  EXPECT_THAT(
+      RunHaloShardAligner(MakeWrapWhileHlo(
+          "", "%bx = f32[320] get-tuple-element(%arg), index=1", kShardedRes)),
+      absl_testing::IsOkAndHolds(Pair(_, false)));
+}
+
+TEST(SpmdPartitionerTest, HaloShardAlignerWhileConditionReadsAlignedElement) {
+  absl::string_view hlo_string = R"hlo(
+HloModule module
+add {
+  %a = f32[] parameter(0)
+  %b = f32[] parameter(1)
+  ROOT %s = f32[] add(%a, %b)
+}
+cond {
+  %arg = (f32[320]) parameter(0), sharding={{devices=[16]<=[16]}}
+  %x = f32[320] get-tuple-element(%arg), index=0, sharding={devices=[16]<=[16]}
+  %z = f32[] constant(0.0), sharding={replicated}
+  %r = f32[] reduce(%x, %z), dimensions={0}, to_apply=add, sharding={replicated}
+  ROOT %lt = pred[] compare(%r, %z), direction=LT, sharding={replicated}
+}
+body {
+  %arg = (f32[320]) parameter(0), sharding={{devices=[16]<=[16]}}
+  %x = f32[320] get-tuple-element(%arg), index=0, sharding={devices=[16]<=[16]}
+  %w = f32[322] custom-call(%x), custom_call_target="_SPMDInternalOp_Wrap",
+    backend_config="dimension=0,left_amount=1,right_amount=1",
+    sharding={devices=[16]<=[16]}
+  %nx = f32[320] slice(%w), slice={[1:321]}, sharding={devices=[16]<=[16]}
+  ROOT %out = (f32[320]) tuple(%nx), sharding={{devices=[16]<=[16]}}
+}
+ENTRY entry {
+  %p = f32[320] parameter(0), sharding={devices=[16]<=[16]}
+  %init = (f32[320]) tuple(%p), sharding={{devices=[16]<=[16]}}
+  %loop = (f32[320]) while(%init), condition=cond, body=body,
+    sharding={{devices=[16]<=[16]}}
+  ROOT %res = f32[320] get-tuple-element(%loop), index=0, sharding={devices=[16]<=[16]}
+})hlo";
+  ASSERT_OK_AND_ASSIGN(auto res, RunHaloShardAligner(hlo_string));
+  EXPECT_TRUE(res.second);
+  const HloInstruction* while_op =
+      HloHardwareIndependentTestBase::FindInstruction(res.first.get(),
+                                                      HloOpcode::kWhile);
+  ASSERT_NE(while_op, nullptr);
+  EXPECT_EQ(while_op->shape().tuple_shapes(0),
+            ShapeUtil::MakeShape(F32, {321}));
+  const HloInstruction* reduce =
+      HloHardwareIndependentTestBase::FindInstruction(res.first.get(),
+                                                      HloOpcode::kReduce);
+  ASSERT_NE(reduce, nullptr);
+  EXPECT_EQ(reduce->operand(0)->opcode(), HloOpcode::kSlice);
+  EXPECT_EQ(reduce->operand(0)->shape(), ShapeUtil::MakeShape(F32, {320}));
+}
+
+TEST(SpmdPartitionerTest, HaloShardAlignerWhileGuardBranches) {
+  auto cond = [](absl::string_view name) {
+    return absl::Substitute(R"hlo(
+$0 {
+  %a = (f32[320]) parameter(0), sharding={{devices=[16]<=[16]}}
+  ROOT %t = pred[] constant(false), sharding={replicated}
+}
+)hlo",
+                            name);
+  };
+  auto body = [](absl::string_view name, absl::string_view extra = "") {
+    return absl::Substitute(R"hlo(
+$0 {
+  %a = (f32[320]) parameter(0), sharding={{devices=[16]<=[16]}}
+  %x = f32[320] get-tuple-element(%a), index=0, sharding={devices=[16]<=[16]}
+  %w = f32[322] custom-call(%x), custom_call_target="_SPMDInternalOp_Wrap",
+    backend_config="dimension=0,left_amount=1,right_amount=1",
+    sharding={devices=[16]<=[16]}
+  %nx = f32[320] slice(%w), slice={[1:321]}, sharding={devices=[16]<=[16]}
+  ROOT %out = (f32[320]) tuple(%nx), sharding={{devices=[16]<=[16]}}
+  $1
+}
+)hlo",
+                            name, extra);
+  };
+
+  // Shared while_body, multi-user init, and ROOT init with side-effecting loop.
+  for (const std::string& hlo : {
+           absl::StrCat("HloModule m\n", cond("c0"), cond("c1"), body("b"),
+                        R"hlo(
+ENTRY e {
+  %p = f32[320] parameter(0), sharding={devices=[16]<=[16]}
+  %i0 = (f32[320]) tuple(%p), sharding={{devices=[16]<=[16]}}
+  %i1 = (f32[320]) tuple(%p), sharding={{devices=[16]<=[16]}}
+  %l0 = (f32[320]) while(%i0), condition=c0, body=b, sharding={{devices=[16]<=[16]}}
+  %l1 = (f32[320]) while(%i1), condition=c1, body=b, sharding={{devices=[16]<=[16]}}
+  %r0 = f32[320] get-tuple-element(%l0), index=0, sharding={devices=[16]<=[16]}
+  %r1 = f32[320] get-tuple-element(%l1), index=0, sharding={devices=[16]<=[16]}
+  ROOT %r = f32[320] add(%r0, %r1), sharding={devices=[16]<=[16]}
+})hlo"),
+           absl::StrCat("HloModule m\n", cond("c"), body("b"), R"hlo(
+ENTRY e {
+  %p = f32[320] parameter(0), sharding={devices=[16]<=[16]}
+  %i = (f32[320]) tuple(%p), sharding={{devices=[16]<=[16]}}
+  %l = (f32[320]) while(%i), condition=c, body=b, sharding={{devices=[16]<=[16]}}
+  %r0 = f32[320] get-tuple-element(%i), index=0, sharding={devices=[16]<=[16]}
+  %r1 = f32[320] get-tuple-element(%l), index=0, sharding={devices=[16]<=[16]}
+  ROOT %r = f32[320] add(%r0, %r1), sharding={devices=[16]<=[16]}
+})hlo"),
+           absl::StrCat(
+               "HloModule m\n", cond("c"),
+               body("b",
+                    "%tok = token[] after-all(), sharding={replicated}\n"
+                    "  %z = s32[] constant(0), sharding={replicated}\n"
+                    "  %of = token[] outfeed(%z, %tok), outfeed_shape=s32[], "
+                    "sharding={replicated}"),
+               R"hlo(
+ENTRY e {
+  %p = f32[320] parameter(0), sharding={devices=[16]<=[16]}
+  ROOT %i = (f32[320]) tuple(%p), sharding={{devices=[16]<=[16]}}
+  %l = (f32[320]) while(%i), condition=c, body=b, sharding={{devices=[16]<=[16]}}
+})hlo"),
+           // Non-alignable outer while whose body ROOT is an inner while.
+           absl::StrCat("HloModule m\n", cond("ic"), body("ib"), cond("oc"),
+                        R"hlo(
+ob {
+  %a = (f32[320]) parameter(0), sharding={{devices=[16]<=[16]}}
+  %x = f32[320] get-tuple-element(%a), index=0, sharding={devices=[16]<=[16]}
+  %i = (f32[320]) tuple(%x), sharding={{devices=[16]<=[16]}}
+  ROOT %in = (f32[320]) while(%i), condition=ic, body=ib, sharding={{devices=[16]<=[16]}}
+}
+ENTRY e {
+  %p = f32[320] parameter(0), sharding={devices=[16]<=[16]}
+  %i = (f32[320]) tuple(%p), sharding={{devices=[16]<=[16]}}
+  %out = (f32[320]) while(%i), condition=oc, body=ob, sharding={{devices=[16]<=[16]}}
+  ROOT %r = f32[320] get-tuple-element(%out), index=0, sharding={devices=[16]<=[16]}
+})hlo"),
+           // Non-alignable ROOT while is skipped without descending.
+           absl::StrCat("HloModule m\n", cond("c"), body("b"), R"hlo(
+ENTRY e {
+  %p = f32[320] parameter(0), sharding={devices=[16]<=[16]}
+  %i = (f32[320]) tuple(%p), sharding={{devices=[16]<=[16]}}
+  ROOT %l = (f32[320]) while(%i), condition=c, body=b, sharding={{devices=[16]<=[16]}}
+})hlo"),
+       }) {
+    SCOPED_TRACE(hlo);
+    EXPECT_THAT(RunHaloShardAligner(hlo),
+                absl_testing::IsOkAndHolds(Pair(_, false)));
+  }
+
+  // Non-tuple body root (parameter): while stays unaligned.
+  ASSERT_OK_AND_ASSIGN(auto param_res, RunHaloShardAligner(absl::StrCat(
+                                           "HloModule m\n", cond("c"), R"hlo(
+b { ROOT %arg = (f32[320]) parameter(0), sharding={{devices=[16]<=[16]}} }
+ENTRY e {
+  %p = f32[322] parameter(0), sharding={devices=[16]<=[16]}
+  %s = f32[320] slice(%p), slice={[1:321]}, sharding={devices=[16]<=[16]}
+  %i = (f32[320]) tuple(%s), sharding={{devices=[16]<=[16]}}
+  %l = (f32[320]) while(%i), condition=c, body=b, sharding={{devices=[16]<=[16]}}
+  %r = f32[320] get-tuple-element(%l), index=0, sharding={devices=[16]<=[16]}
+  %z = f32[] constant(0.0), sharding={replicated}
+  ROOT %pad = f32[322] pad(%r, %z), padding=1_1, sharding={devices=[16]<=[16]}
+})hlo")));
+  const HloInstruction* param_while =
+      HloHardwareIndependentTestBase::FindInstruction(param_res.first.get(),
+                                                      HloOpcode::kWhile);
+  ASSERT_NE(param_while, nullptr);
+  EXPECT_EQ(param_while->shape().tuple_shapes(0),
+            ShapeUtil::MakeShape(F32, {320}));
+}
+
+TEST(SpmdPartitionerTest, HaloShardAlignerWhileReplacesNonDceableStaleGtes) {
+  // Entry root GTE and body-parameter GTEs marked non-DCEable must be replaced
+  // and removed eagerly after in-place tuple widening so verification passes.
+  constexpr absl::string_view kNoDce =
+      ", frontend_attributes={xla_allow_dce_side_effecting_op=\"false\"}";
+  const std::string hlo = MakeWrapWhileHlo(
+      /*cond_body=*/"",
+      /*body_extra=*/
+      absl::StrCat("%dead_x = f32[320] get-tuple-element(%arg), index=1, "
+                   "sharding={devices=[16]<=[16]}",
+                   kNoDce),
+      /*entry_tail=*/
+      absl::StrCat("ROOT %res = f32[320] get-tuple-element(%loop), index=1, "
+                   "sharding={devices=[16]<=[16]}",
+                   kNoDce));
+  ASSERT_OK_AND_ASSIGN(auto res, RunHaloShardAligner(hlo));
+  EXPECT_TRUE(res.second);
+  const HloInstruction* while_op =
+      HloHardwareIndependentTestBase::FindInstruction(res.first.get(),
+                                                      HloOpcode::kWhile);
+  ASSERT_NE(while_op, nullptr);
+  EXPECT_EQ(while_op->shape().tuple_shapes(1),
+            ShapeUtil::MakeShape(F32, {321}));
+  EXPECT_EQ(res.first->entry_computation()->root_instruction()->shape(),
+            ShapeUtil::MakeShape(F32, {320}));
+
+  // Also verify when the live body-parameter GTE itself is marked non-DCEable.
+  constexpr absl::string_view kLiveGte =
+      "%x = f32[320] get-tuple-element(%arg), index=1, "
+      "sharding={devices=[16]<=[16]}";
+  std::string live_body_hlo = hlo;
+  const size_t pos = live_body_hlo.find(kLiveGte);
+  ASSERT_NE(pos, std::string::npos);
+  live_body_hlo.insert(pos + kLiveGte.size(), kNoDce);
+  ASSERT_OK_AND_ASSIGN(auto live_res, RunHaloShardAligner(live_body_hlo));
+  EXPECT_TRUE(live_res.second);
+}
+
+TEST(SpmdPartitionerTest, HaloShardAlignerRequireProfitableWhileLoopsOption) {
+  // Loop body and condition have zero halo transitions, so alignment only pays
+  // off by removing transitions in surrounding entry code.
+  absl::string_view surrounding_only_hlo = R"hlo(
+HloModule module
+
+cond {
+  %arg = (s32[], f32[32]) parameter(0),
+    sharding={{replicated}, {devices=[4]<=[4]}}
+  %i = s32[] get-tuple-element(%arg), index=0, sharding={replicated}
+  %two = s32[] constant(2), sharding={replicated}
+  ROOT %lt = pred[] compare(%i, %two), direction=LT, sharding={replicated}
+}
+
+body {
+  %arg = (s32[], f32[32]) parameter(0),
+    sharding={{replicated}, {devices=[4]<=[4]}}
+  %i = s32[] get-tuple-element(%arg), index=0, sharding={replicated}
+  %x = f32[32] get-tuple-element(%arg), index=1, sharding={devices=[4]<=[4]}
+  %one = s32[] constant(1), sharding={replicated}
+  %ni = s32[] add(%i, %one), sharding={replicated}
+  %nx = f32[32] add(%x, %x), sharding={devices=[4]<=[4]}
+  ROOT %out = (s32[], f32[32]) tuple(%ni, %nx),
+    sharding={{replicated}, {devices=[4]<=[4]}}
+}
+
+ENTRY entry {
+  %p = f32[34] parameter(0), sharding={devices=[4]<=[4]}
+  %s = f32[32] slice(%p), slice={[1:33]}, sharding={devices=[4]<=[4]}
+  %zero = s32[] constant(0), sharding={replicated}
+  %init = (s32[], f32[32]) tuple(%zero, %s),
+    sharding={{replicated}, {devices=[4]<=[4]}}
+  %loop = (s32[], f32[32]) while(%init), condition=cond, body=body,
+    sharding={{replicated}, {devices=[4]<=[4]}}
+  %g = f32[32] get-tuple-element(%loop), index=1, sharding={devices=[4]<=[4]}
+  %z = f32[] constant(0.0), sharding={replicated}
+  ROOT %out = f32[34] pad(%g, %z), padding=1_1, sharding={devices=[4]<=[4]}
+})hlo";
+
+  ASSERT_OK_AND_ASSIGN(auto default_res,
+                       RunHaloShardAligner(surrounding_only_hlo));
+  EXPECT_TRUE(default_res.second);
+  const HloInstruction* default_while =
+      HloHardwareIndependentTestBase::FindInstruction(default_res.first.get(),
+                                                      HloOpcode::kWhile);
+  ASSERT_NE(default_while, nullptr);
+  EXPECT_EQ(default_while->shape().tuple_shapes(1),
+            ShapeUtil::MakeShape(F32, {33}));
+
+  HaloShardAligner::Options require_profitable;
+  require_profitable.require_profitable_while_loops = true;
+  EXPECT_THAT(
+      RunHaloShardAligner(surrounding_only_hlo, /*layout_sensitive=*/false,
+                          /*execution_threads=*/{},
+                          /*allow_mixed_precision=*/false, require_profitable),
+      absl_testing::IsOkAndHolds(Pair(_, false)));
+
+  // A loop whose condition saves enough crossings (+4) to outweigh entry/exit
+  // boundary resizes (-2) still aligns when `require_profitable_while_loops`
+  // is enabled.
+  absl::string_view cond_profitable_hlo = R"hlo(
+HloModule module
+
+add {
+  %a = f32[] parameter(0)
+  %b = f32[] parameter(1)
+  ROOT %s = f32[] add(%a, %b)
+}
+
+cond {
+  %arg = (s32[], f32[32]) parameter(0),
+    sharding={{replicated}, {devices=[4]<=[4]}}
+  %x = f32[32] get-tuple-element(%arg), index=1, sharding={devices=[4]<=[4]}
+  %z = f32[] constant(0.0), sharding={replicated}
+  %px = f32[34] pad(%x, %z), padding=1_1, sharding={devices=[4]<=[4]}
+  %r = f32[] reduce(%px, %z), dimensions={0}, to_apply=add, sharding={replicated}
+  ROOT %lt = pred[] compare(%r, %z), direction=LT, sharding={replicated}
+}
+
+body {
+  %arg = (s32[], f32[32]) parameter(0),
+    sharding={{replicated}, {devices=[4]<=[4]}}
+  %i = s32[] get-tuple-element(%arg), index=0, sharding={replicated}
+  %x = f32[32] get-tuple-element(%arg), index=1, sharding={devices=[4]<=[4]}
+  %nx = f32[32] add(%x, %x), sharding={devices=[4]<=[4]}
+  ROOT %out = (s32[], f32[32]) tuple(%i, %nx),
+    sharding={{replicated}, {devices=[4]<=[4]}}
+}
+
+ENTRY entry {
+  %p = f32[32] parameter(0), sharding={devices=[4]<=[4]}
+  %zero = s32[] constant(0), sharding={replicated}
+  %init = (s32[], f32[32]) tuple(%zero, %p),
+    sharding={{replicated}, {devices=[4]<=[4]}}
+  %loop = (s32[], f32[32]) while(%init), condition=cond, body=body,
+    sharding={{replicated}, {devices=[4]<=[4]}}
+  ROOT %res = f32[32] get-tuple-element(%loop), index=1,
+    sharding={devices=[4]<=[4]}
+})hlo";
+  ASSERT_OK_AND_ASSIGN(
+      auto cond_res,
+      RunHaloShardAligner(cond_profitable_hlo, /*layout_sensitive=*/false,
+                          /*execution_threads=*/{},
+                          /*allow_mixed_precision=*/false, require_profitable));
+  EXPECT_TRUE(cond_res.second);
+  const HloInstruction* cond_while =
+      HloHardwareIndependentTestBase::FindInstruction(cond_res.first.get(),
+                                                      HloOpcode::kWhile);
+  ASSERT_NE(cond_while, nullptr);
+  EXPECT_EQ(cond_while->shape().tuple_shapes(1),
+            ShapeUtil::MakeShape(F32, {33}));
+
+  // A loop with net-positive body transitions also aligns when enabled.
+  const std::string body_profitable_hlo = MakeWrapWhileHlo(
+      /*cond_body=*/"", /*body_extra=*/"",
+      /*entry_tail=*/
+      "ROOT %res = f32[320] get-tuple-element(%loop), index=1, "
+      "sharding={devices=[16]<=[16]}");
+  ASSERT_OK_AND_ASSIGN(
+      auto body_res,
+      RunHaloShardAligner(body_profitable_hlo, /*layout_sensitive=*/false,
+                          /*execution_threads=*/{},
+                          /*allow_mixed_precision=*/false, require_profitable));
+  EXPECT_TRUE(body_res.second);
+  const HloInstruction* body_while =
+      HloHardwareIndependentTestBase::FindInstruction(body_res.first.get(),
+                                                      HloOpcode::kWhile);
+  ASSERT_NE(body_while, nullptr);
+  EXPECT_EQ(body_while->shape().tuple_shapes(1),
+            ShapeUtil::MakeShape(F32, {321}));
+}
+
+TEST(SpmdPartitionerTest, HaloShardAlignerWhileTwoIterationValues) {
+  // Native pad/slice loop carrying two distinct f32[32] buffers for two
+  // iterations exercises the backedge, high-padding masking, and unaligning.
+  absl::string_view hlo = R"hlo(
+HloModule module
+
+cond {
+  %arg = (s32[], f32[32], f32[32]) parameter(0),
+    sharding={{replicated}, {devices=[4]<=[4]}, {devices=[4]<=[4]}}
+  %i = s32[] get-tuple-element(%arg), index=0, sharding={replicated}
+  %two = s32[] constant(2), sharding={replicated}
+  ROOT %lt = pred[] compare(%i, %two), direction=LT, sharding={replicated}
+}
+
+body {
+  %arg = (s32[], f32[32], f32[32]) parameter(0),
+    sharding={{replicated}, {devices=[4]<=[4]}, {devices=[4]<=[4]}}
+  %i = s32[] get-tuple-element(%arg), index=0, sharding={replicated}
+  %x = f32[32] get-tuple-element(%arg), index=1, sharding={devices=[4]<=[4]}
+  %y = f32[32] get-tuple-element(%arg), index=2, sharding={devices=[4]<=[4]}
+  %one = s32[] constant(1), sharding={replicated}
+  %ni = s32[] add(%i, %one), sharding={replicated}
+  %fill_x = f32[] constant(99.0), sharding={replicated}
+  %px = f32[34] pad(%x, %fill_x), padding=1_1, sharding={devices=[4]<=[4]}
+  %nx = f32[32] slice(%px), slice={[2:34]}, sharding={devices=[4]<=[4]}
+  %fill_y = f32[] constant(-7.0), sharding={replicated}
+  %py = f32[34] pad(%y, %fill_y), padding=1_1, sharding={devices=[4]<=[4]}
+  %ny = f32[32] slice(%py), slice={[0:32]}, sharding={devices=[4]<=[4]}
+  ROOT %out = (s32[], f32[32], f32[32]) tuple(%ni, %nx, %ny),
+    sharding={{replicated}, {devices=[4]<=[4]}, {devices=[4]<=[4]}}
+}
+
+ENTRY entry {
+  %px = f32[32] parameter(0), sharding={devices=[4]<=[4]}
+  %py = f32[32] parameter(1), sharding={devices=[4]<=[4]}
+  %zero = s32[] constant(0), sharding={replicated}
+  %init = (s32[], f32[32], f32[32]) tuple(%zero, %px, %py),
+    sharding={{replicated}, {devices=[4]<=[4]}, {devices=[4]<=[4]}}
+  %loop = (s32[], f32[32], f32[32]) while(%init), condition=cond, body=body,
+    sharding={{replicated}, {devices=[4]<=[4]}, {devices=[4]<=[4]}}
+  %rx = f32[32] get-tuple-element(%loop), index=1, sharding={devices=[4]<=[4]}
+  %ry = f32[32] get-tuple-element(%loop), index=2, sharding={devices=[4]<=[4]}
+  ROOT %res = (f32[32], f32[32]) tuple(%rx, %ry),
+    sharding={{devices=[4]<=[4]}, {devices=[4]<=[4]}}
+})hlo";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<HloModule> original,
+                       ParseAndReturnUnverifiedModule(hlo));
+  ASSERT_OK_AND_ASSIGN(auto aligned, RunHaloShardAligner(hlo));
+  EXPECT_TRUE(aligned.second);
+  const HloInstruction* while_op =
+      HloHardwareIndependentTestBase::FindInstruction(aligned.first.get(),
+                                                      HloOpcode::kWhile);
+  ASSERT_NE(while_op, nullptr);
+  EXPECT_EQ(while_op->shape().tuple_shapes(1), ShapeUtil::MakeShape(F32, {33}));
+  EXPECT_EQ(while_op->shape().tuple_shapes(2), ShapeUtil::MakeShape(F32, {33}));
+
+  Literal input_x(ShapeUtil::MakeShape(F32, {32}));
+  Literal input_y(ShapeUtil::MakeShape(F32, {32}));
+  float next = 1.0f;
+  ASSERT_OK(input_x.Populate<float>(
+      [&](absl::Span<const int64_t>) { return next++; }));
+  next = 100.0f;
+  ASSERT_OK(input_y.Populate<float>(
+      [&](absl::Span<const int64_t>) { return next++; }));
+  ASSERT_OK_AND_ASSIGN(Literal expected, HloEvaluator().Evaluate(
+                                             *original, {&input_x, &input_y}));
+  ASSERT_OK_AND_ASSIGN(
+      Literal actual,
+      HloEvaluator().Evaluate(*aligned.first, {&input_x, &input_y}));
+  EXPECT_EQ(actual, expected);
 }
 
 TEST_P(SpmdPartitioningTest, CustomCallMultiSlice) {

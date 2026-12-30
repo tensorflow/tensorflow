@@ -29,6 +29,7 @@ limitations under the License.
 #include <vector>
 
 #include "absl/algorithm/container.h"
+#include "absl/container/btree_map.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/container/inlined_vector.h"
@@ -58,6 +59,7 @@ limitations under the License.
 #include "xla/service/spmd/custom_call_handler.h"
 #include "xla/service/spmd/spmd_partitioner_util.h"
 #include "xla/shape.h"
+#include "xla/shape_tree.h"
 #include "xla/shape_util.h"
 #include "xla/util.h"
 #include "xla/xla_data.pb.h"
@@ -91,6 +93,19 @@ constexpr int64_t kMinAlignedShardSize = 8;
 // while easily covering the few spatial grid dimensions of stencil workloads.
 constexpr int64_t kMaxCandidates = 32;
 
+// Maximum `while`-loop nesting depth to descend into (covers outer time-step
+// plus inner sub-step loops without unbounded recursion).
+constexpr int64_t kMaxWhileDepth = 2;
+
+// Maximum number of body fixed-point shrinking iterations across all `while`
+// loops within a single `BuildPlan` invocation.
+constexpr int64_t kMaxWhileTrialBudget = 64;
+
+// Per-level weighting multipliers for `while` condition and body transitions so
+// recurring loop-interior savings outweigh one-time loop entry/exit resizes.
+constexpr int64_t kWhileCondWeightFactor = 4;
+constexpr int64_t kWhileBodyWeightFactor = 16;
+
 // Maximum halo shift for both candidate discovery and near-boundary alignment
 // along an axis of `num_shards` (`P`) partitions:
 //   1. Candidate filter (`shift <= (P - 1) / 2`): an unaligned `S <-> S + 1`
@@ -118,6 +133,9 @@ int64_t MaxHaloShift(int64_t num_shards) { return (num_shards - 1) / 2; }
 using AxisKey = std::vector<int64_t>;
 using AxisId = int32_t;
 constexpr AxisId kInvalidAxisId = -1;
+
+// Maps loop-carried tuple element indices to their aligned element shapes.
+using AlignedTupleElements = absl::btree_map<int64_t, Shape>;
 
 // Requests aligning near-boundary dimensions along physical device axis `axis`
 // whose uniform shard size is `low_shard` (`S`) up to `S * P + 1` (`S + 1`).
@@ -333,6 +351,15 @@ bool AllDimsEqualExcept(absl::Span<const int64_t> lhs,
     }
   }
   return true;
+}
+
+// Returns whether every user of `hlo` is a control-dependency-free
+// `get-tuple-element`.
+bool AllUsersAreAlignableGtes(const HloInstruction* hlo) {
+  return absl::c_all_of(hlo->users(), [](const HloInstruction* user) {
+    return user->opcode() == HloOpcode::kGetTupleElement &&
+           !user->HasControlDependencies();
+  });
 }
 
 // Returns whether every user of `hlo` is a control-dependency-free
@@ -603,24 +630,28 @@ class AxisKeyCache {
 // Eliminates near-boundary `S_lo` / `S_lo + 1` shard-size transitions across
 // `slice`, `pad`, `dynamic-update-slice`, `_SPMDInternalOp_Wrap`,
 // `_SPMDInternalOp_MultiRotate`, and `_SPMDInternalOp_MultiSlice` (propagating
-// aligned widths through supported array, concatenation, and halo ops) in four
-// phases:
-//   1. Scan (`ScanEntry`): collect candidate `(axis, low_shard)` targets where
-//      halo ops cross `S_lo <-> S_lo + 1`, weighted by occurrence count.
+// aligned widths through supported array, concatenation, halo ops, and
+// single-caller tuple-state `while` loops) in four phases:
+//   1. Scan (`ScanComputation`): collect candidate `(axis, low_shard)` targets
+//      where halo ops cross `S_lo <-> S_lo + 1`, weighted by loop depth.
 //   2. Speculative evaluation (`BuildPlan` per candidate): simulate alignment
-//      without mutating IR and accept targets with `net_saved_weight > 0`,
-//      skipping adjacent `S_lo +/- 1` targets on the same axis.
+//      (including `while` body fixed-point shrinking) without mutating IR and
+//      accept targets with `net_saved_weight > 0`, skipping adjacent
+//      `S_lo +/- 1` targets on the same axis.
 //   3. Joint verification: if multiple targets are accepted, rebuild one joint
 //      `Plan` over all accepted targets to confirm net savings stay positive.
-//   4. Single-pass rewrite (`RewriteEntry` + `HloDCE`): materialize aligned
-//      instructions in post-order while keeping entry parameter and root shapes
-//      unchanged.
+//   4. Single-pass rewrite (`RewriteComputation` + `HloDCE`): materialize
+//      aligned instructions in post-order while keeping entry parameter and
+//      root shapes unchanged.
 class HaloShardAlignerImpl {
  public:
   HaloShardAlignerImpl(
       HloModule* module,
-      const absl::flat_hash_set<absl::string_view>& execution_threads)
-      : module_(module), execution_threads_(execution_threads) {}
+      const absl::flat_hash_set<absl::string_view>& execution_threads,
+      const HaloShardAligner::Options& options)
+      : module_(module),
+        execution_threads_(execution_threads),
+        options_(options) {}
 
   absl::StatusOr<bool> Run() {
     HloComputation* entry = module_->entry_computation();
@@ -629,9 +660,8 @@ class HaloShardAlignerImpl {
          !execution_threads_.contains(entry->execution_thread()))) {
       return false;
     }
-    post_order_ = entry->MakeInstructionPostOrder();
     absl::flat_hash_map<ShardTarget, int64_t> candidate_weights;
-    ScanEntry(candidate_weights);
+    ScanComputation(entry, /*weight=*/1, /*depth=*/0, candidate_weights);
     if (candidate_weights.empty()) {
       return false;
     }
@@ -674,15 +704,17 @@ class HaloShardAlignerImpl {
 
     Plan final_plan =
         single_plan ? *std::move(single_plan) : BuildPlan(entry, accepted);
-    if (final_plan.net_saved_weight <= 0 || final_plan.entries.empty()) {
+    if (final_plan.net_saved_weight <= 0 ||
+        (final_plan.entries.empty() && final_plan.aligned_whiles.empty())) {
       return false;
     }
 
     VLOG(1) << "HaloShardAligner: applying " << accepted.size()
             << " target(s), net_saved_weight=" << final_plan.net_saved_weight
-            << ", entries=" << final_plan.entries.size();
+            << ", entries=" << final_plan.entries.size()
+            << ", while_loops=" << final_plan.aligned_whiles.size();
     RewriteState state(entry, final_plan);
-    ABSL_RETURN_IF_ERROR(RewriteEntry(state));
+    ABSL_RETURN_IF_ERROR(RewriteComputation(entry, /*parent_while=*/nullptr, state));
     HloInstruction* entry_root = entry->root_instruction();
     if (state.aligned.contains(entry_root)) {
       HloInstruction* unaligned = state.GetUnaligned(entry_root);
@@ -743,6 +775,8 @@ class HaloShardAlignerImpl {
 
     ShardTargetSet targets;
     absl::flat_hash_map<const HloInstruction*, Entry> entries;
+    absl::flat_hash_map<const HloInstruction*, AlignedTupleElements>
+        aligned_whiles;
     // Net `S_lo <-> S_lo + 1` crossing reduction (eliminated crossings minus
     // newly introduced boundary crossings); strictly positive means profitable.
     int64_t net_saved_weight = 0;
@@ -750,17 +784,18 @@ class HaloShardAlignerImpl {
 
   // Working state during `BuildPlan`. Because `RewriteState` caches and reuses
   // each unaligning prefix-slice (per `hlo`) and boundary resize (per
-  // `(hlo, target_dims)`) across all consumers, `counted_unalign` and
-  // `counted_align` ensure each inserted boundary conversion is charged to
-  // `plan.net_saved_weight` at most once.
+  // `(hlo, target_dims)`) within a computation, `counted_unalign` and
+  // `counted_align` ensure each inserted boundary conversion is counted against
+  // `plan.net_saved_weight` at most once per computation.
   struct PlanState {
     Plan plan;
     absl::flat_hash_set<const HloInstruction*> counted_unalign;
     absl::flat_hash_set<std::pair<const HloInstruction*, std::vector<int64_t>>>
         counted_align;
+    int64_t weight = 1;
   };
 
-  // Working state during `RewriteEntry`, mapping original instructions to
+  // Working state during `RewriteComputation`, mapping original instructions to
   // their aligned replacements and caching boundary conversions so shared
   // operands are resized at most once per distinct target shape.
   struct RewriteState {
@@ -871,30 +906,112 @@ class HaloShardAlignerImpl {
     return count;
   }
 
+  const std::vector<HloInstruction*>& GetPostOrder(HloComputation* comp) {
+    auto [it, inserted] = post_orders_.try_emplace(comp);
+    if (inserted) {
+      it->second = std::make_unique<std::vector<HloInstruction*>>(
+          comp->MakeInstructionPostOrder());
+    }
+    return *it->second;
+  }
+
+  static const AlignedTupleElements* FindAlignedWhile(
+      const Plan& plan, const HloInstruction* while_op) {
+    if (while_op == nullptr) {
+      return nullptr;
+    }
+    auto it = plan.aligned_whiles.find(while_op);
+    return it != plan.aligned_whiles.end() ? &it->second : nullptr;
+  }
+
+  // Merges a converged `while`-body scratch plan into `dst`, keeping boundary
+  // deduplication sets computation-local.
+  static void MergePlanState(PlanState sub, PlanState& dst) {
+    dst.plan.entries.reserve(dst.plan.entries.size() + sub.plan.entries.size());
+    dst.plan.entries.merge(sub.plan.entries);
+    dst.plan.aligned_whiles.reserve(dst.plan.aligned_whiles.size() +
+                                    sub.plan.aligned_whiles.size());
+    dst.plan.aligned_whiles.merge(sub.plan.aligned_whiles);
+    dst.plan.net_saved_weight += sub.plan.net_saved_weight;
+  }
+
+  static HloInstruction* RebuildWhileTuple(
+      HloComputation* comp, HloInstruction* old_tuple,
+      const AlignedTupleElements& aligned_elems, RewriteState& state) {
+    std::vector<HloInstruction*> operands;
+    operands.reserve(old_tuple->operand_count());
+    for (int64_t i = 0; i < old_tuple->operand_count(); ++i) {
+      if (auto it = aligned_elems.find(i); it != aligned_elems.end()) {
+        operands.push_back(state.GetWithShape(old_tuple->mutable_operand(i),
+                                              it->second.dimensions()));
+      } else {
+        operands.push_back(state.GetUnaligned(old_tuple->mutable_operand(i)));
+      }
+    }
+    return AddDerived(comp, old_tuple, HloInstruction::CreateTuple(operands));
+  }
+
+  // Returns whether `while_op` is a single-caller tuple-state loop whose init,
+  // body root, and parameter/result projections can be aligned in place.
+  bool IsAlignableWhile(const HloInstruction* while_op, int64_t depth) const {
+    if (depth >= kMaxWhileDepth || while_op->opcode() != HloOpcode::kWhile ||
+        !while_op->shape().IsTuple() || while_op->IsRoot() ||
+        while_op->HasControlDependencies() || !while_op->has_sharding() ||
+        !while_op->sharding().IsTuple() ||
+        !AllUsersAreAlignableGtes(while_op)) {
+      return false;
+    }
+    const HloComputation* cond = while_op->while_condition();
+    const HloComputation* body = while_op->while_body();
+    if (cond == body ||
+        !HloInstruction::IsThreadIncluded(cond->execution_thread(),
+                                          execution_threads_) ||
+        !HloInstruction::IsThreadIncluded(body->execution_thread(),
+                                          execution_threads_) ||
+        cond->caller_instruction_count() != 1 ||
+        body->caller_instruction_count() != 1) {
+      return false;
+    }
+    const HloInstruction* init = while_op->operand(0);
+    const HloInstruction* body_root = body->root_instruction();
+    const HloInstruction* cond_param = cond->parameter_instruction(0);
+    const HloInstruction* body_param = body->parameter_instruction(0);
+    return init->opcode() == HloOpcode::kTuple && init->user_count() == 1 &&
+           !init->IsRoot() && !init->HasControlDependencies() &&
+           init->has_sharding() && body_root->opcode() == HloOpcode::kTuple &&
+           body_root->user_count() == 0 &&
+           !body_root->HasControlDependencies() && body_root->has_sharding() &&
+           !cond_param->HasControlDependencies() &&
+           !body_param->HasControlDependencies() &&
+           AllUsersAreAlignableGtes(cond_param) &&
+           AllUsersAreAlignableGtes(body_param);
+  }
+
   void RecordTransition(const HloSharding& sharding, int64_t dim,
                         int64_t orig_in, int64_t orig_out, int64_t current_in,
-                        int64_t current_out, Plan& plan) {
+                        int64_t current_out, int64_t weight, Plan& plan) {
     const bool was =
         CrossesTarget(sharding, dim, orig_in, orig_out, plan.targets);
     const bool now =
         CrossesTarget(sharding, dim, current_in, current_out, plan.targets);
     plan.net_saved_weight +=
-        static_cast<int64_t>(was) - static_cast<int64_t>(now);
+        weight * (static_cast<int64_t>(was) - static_cast<int64_t>(now));
   }
 
   void RecordDimTransitions(const HloSharding& sharding,
                             absl::Span<const int64_t> orig_in,
                             absl::Span<const int64_t> orig_out,
                             absl::Span<const int64_t> current_in,
-                            absl::Span<const int64_t> current_out, Plan& plan) {
+                            absl::Span<const int64_t> current_out,
+                            int64_t weight, Plan& plan) {
     for (int64_t d = 0; d < static_cast<int64_t>(orig_out.size()); ++d) {
       RecordTransition(sharding, d, orig_in[d], orig_out[d], current_in[d],
-                       current_out[d], plan);
+                       current_out[d], weight, plan);
     }
   }
 
   void RecordCandidate(const HloSharding& sharding, int64_t dim, int64_t in_dim,
-                       int64_t out_dim, int64_t shift,
+                       int64_t out_dim, int64_t shift, int64_t weight,
                        absl::flat_hash_map<ShardTarget, int64_t>& candidates) {
     const AxisId axis = axes_.GetAxis(sharding, dim);
     if (axis == kInvalidAxisId) {
@@ -909,29 +1026,49 @@ class HaloShardAlignerImpl {
         low_shard > (std::numeric_limits<int64_t>::max() - 1) / num_shards) {
       return;
     }
-    ++candidates[{axis, low_shard}];
+    candidates[{axis, low_shard}] += weight;
   }
 
-  // Charges the one-time cost of unaligning `hlo` back to its original shape
+  // Records the one-time cost of unaligning `hlo` back to its original shape
   // when consumed by an unaligned instruction or computation root.
   void RecordUnalign(const HloInstruction* hlo, PlanState& state) {
     const Entry* entry = state.plan.FindArray(hlo);
     if (entry != nullptr && state.counted_unalign.insert(hlo).second) {
       state.plan.net_saved_weight -=
+          state.weight *
           CountCrossings(hlo->sharding(), hlo->shape().dimensions(),
                          entry->shape.dimensions(), state.plan.targets);
     }
   }
 
-  // Charges the one-time cost of resizing `hlo` from its current planned shape
+  // Records the one-time cost of resizing `hlo` from its current planned shape
   // to `target_dims` (via pad or slice in `RewriteState::GetWithShape`).
   void RecordAlign(const HloInstruction* hlo,
                    absl::Span<const int64_t> target_dims, PlanState& state) {
     const absl::Span<const int64_t> current = state.plan.CurrentDims(hlo);
     if (current != target_dims &&
         state.counted_align.insert({hlo, SpanToVector(target_dims)}).second) {
-      state.plan.net_saved_weight -= CountCrossings(
-          hlo->sharding(), current, target_dims, state.plan.targets);
+      state.plan.net_saved_weight -=
+          state.weight * CountCrossings(hlo->sharding(), current, target_dims,
+                                        state.plan.targets);
+    }
+  }
+
+  void RecordUnalignedOperands(const HloInstruction* hlo, PlanState& state) {
+    for (const HloInstruction* operand : hlo->operands()) {
+      RecordUnalign(operand, state);
+    }
+  }
+
+  void RecordTupleOperandAlignments(const HloInstruction* tuple,
+                                    const AlignedTupleElements& aligned,
+                                    PlanState& state) {
+    for (int64_t i = 0; i < tuple->operand_count(); ++i) {
+      if (auto it = aligned.find(i); it != aligned.end()) {
+        RecordAlign(tuple->operand(i), it->second.dimensions(), state);
+      } else {
+        RecordUnalign(tuple->operand(i), state);
+      }
     }
   }
 
@@ -964,8 +1101,16 @@ class HaloShardAlignerImpl {
     return out;
   }
 
-  void ScanEntry(absl::flat_hash_map<ShardTarget, int64_t>& candidates) {
-    for (HloInstruction* hlo : post_order_) {
+  void ScanComputation(HloComputation* comp, int64_t weight, int64_t depth,
+                       absl::flat_hash_map<ShardTarget, int64_t>& candidates) {
+    for (HloInstruction* hlo : GetPostOrder(comp)) {
+      if (IsAlignableWhile(hlo, depth)) {
+        ScanComputation(hlo->while_condition(), weight * kWhileCondWeightFactor,
+                        depth + 1, candidates);
+        ScanComputation(hlo->while_body(), weight * kWhileBodyWeightFactor,
+                        depth + 1, candidates);
+        continue;
+      }
       if (!hlo->has_sharding()) {
         continue;
       }
@@ -980,7 +1125,8 @@ class HaloShardAlignerImpl {
                 std::max(hlo->slice_starts(d),
                          in_shape.dimensions(d) - hlo->slice_limits(d));
             RecordCandidate(hlo->sharding(), d, in_shape.dimensions(d),
-                            hlo->shape().dimensions(d), shift, candidates);
+                            hlo->shape().dimensions(d), shift, weight,
+                            candidates);
           }
         }
       } else if (hlo->opcode() == HloOpcode::kPad &&
@@ -996,7 +1142,8 @@ class HaloShardAlignerImpl {
                 std::max(std::abs(padding_dim.edge_padding_low()),
                          std::abs(padding_dim.edge_padding_high()));
             RecordCandidate(hlo->sharding(), d, in_shape.dimensions(d),
-                            hlo->shape().dimensions(d), shift, candidates);
+                            hlo->shape().dimensions(d), shift, weight,
+                            candidates);
           }
         }
       } else if (hlo->opcode() == HloOpcode::kDynamicUpdateSlice &&
@@ -1022,7 +1169,7 @@ class HaloShardAlignerImpl {
           }
           const int64_t shift = std::max(*start, slack - *start);
           RecordCandidate(hlo->sharding(), d, orig_update, orig_base, shift,
-                          candidates);
+                          weight, candidates);
         }
       } else if (hlo->opcode() == HloOpcode::kCustomCall) {
         std::optional<ParsedHaloCall> parsed = ParseAlignableHaloCall(hlo);
@@ -1037,7 +1184,7 @@ class HaloShardAlignerImpl {
                           hlo->operand(0)->shape().dimensions(wrap->dimension),
                           hlo->shape().dimensions(wrap->dimension),
                           std::max(wrap->left_amount, wrap->right_amount),
-                          candidates);
+                          weight, candidates);
         } else if (const auto* multi_slice =
                        std::get_if<SpmdMultiSliceConfig>(&call)) {
           const int64_t slice_dim = multi_slice->dimension;
@@ -1049,7 +1196,7 @@ class HaloShardAlignerImpl {
           RecordCandidate(
               hlo->operand(0)->sharding(), slice_dim, in_dim, out_dim,
               std::max(start + multi_slice->amount, in_dim - (start + out_dim)),
-              candidates);
+              weight, candidates);
         }
       }
     }
@@ -1156,7 +1303,7 @@ class HaloShardAlignerImpl {
     }
     RecordDimTransitions(hlo->sharding(), input->shape().dimensions(),
                          hlo->shape().dimensions(), in_current,
-                         target.dimensions(), state.plan);
+                         target.dimensions(), state.weight, state.plan);
     return state.plan.Set(hlo, wants_align ? Entry::kArray : Entry::kSameShape,
                           target, {}, needs_pad);
   }
@@ -1188,7 +1335,7 @@ class HaloShardAlignerImpl {
     }
     RecordDimTransitions(hlo->sharding(), input->shape().dimensions(),
                          hlo->shape().dimensions(), in_current,
-                         target.dimensions(), state.plan);
+                         target.dimensions(), state.weight, state.plan);
     return state.plan.Set(hlo, wants_align ? Entry::kArray : Entry::kSameShape,
                           target);
   }
@@ -1245,7 +1392,7 @@ class HaloShardAlignerImpl {
     if (input_aligned &&
         CrossesTarget(hlo->sharding(), halo_dim, orig_in,
                       hlo->shape().dimensions(halo_dim), state.plan.targets)) {
-      ++state.plan.net_saved_weight;
+      state.plan.net_saved_weight += state.weight;
     }
     return state.plan.Set(hlo, wants_align ? Entry::kArray : Entry::kSameShape,
                           target, std::move(input_dims));
@@ -1296,9 +1443,11 @@ class HaloShardAlignerImpl {
       return false;
     }
     RecordAlign(input, input_dims, state);
-    state.plan.net_saved_weight += CrossesTarget(
-        input->sharding(), slice_dim, input->shape().dimensions(slice_dim),
-        out_orig.dimensions(slice_dim), state.plan.targets);
+    if (CrossesTarget(input->sharding(), slice_dim,
+                      input->shape().dimensions(slice_dim),
+                      out_orig.dimensions(slice_dim), state.plan.targets)) {
+      state.plan.net_saved_weight += state.weight;
+    }
     return state.plan.Set(hlo, Entry::kTuple, out_target,
                           std::move(input_dims));
   }
@@ -1374,7 +1523,7 @@ class HaloShardAlignerImpl {
     }
     if (concat_dim_changed) {
       RecordTransition(hlo->sharding(), concat_dim, last_orig_dim, orig_out_dim,
-                       last_cur_dim, target_out_dim, state.plan);
+                       last_cur_dim, target_out_dim, state.weight, state.plan);
     }
     return state.plan.Set(hlo, wants_align ? Entry::kArray : Entry::kSameShape,
                           target);
@@ -1482,7 +1631,8 @@ class HaloShardAlignerImpl {
            axes_.GetAxis(update->sharding(), d) ==
                axes_.GetAxis(hlo->sharding(), d))) {
         RecordTransition(hlo->sharding(), d, orig_update, orig_base,
-                         update_cur[d], target.dimensions(d), state.plan);
+                         update_cur[d], target.dimensions(d), state.weight,
+                         state.plan);
       }
     }
     return state.plan.Set(hlo, wants_align ? Entry::kArray : Entry::kSameShape,
@@ -1540,31 +1690,204 @@ class HaloShardAlignerImpl {
 
   // Simulates alignment propagation for `targets` in post-order without
   // mutating IR, accumulating net transition savings in `Plan`.
-  Plan BuildPlan(const HloComputation* entry, ShardTargetSet targets) {
+  Plan BuildPlan(HloComputation* entry, ShardTargetSet targets) {
     PlanState state;
     state.plan.targets = std::move(targets);
-    auto unalign_operands = [&](const HloInstruction* hlo) {
-      for (const HloInstruction* operand : hlo->operands()) {
-        RecordUnalign(operand, state);
+    int64_t trial_budget = kMaxWhileTrialBudget;
+    PlanComputation(entry, /*parent_while=*/nullptr, /*weight=*/1, /*depth=*/0,
+                    trial_budget, state);
+    RecordUnalign(entry->root_instruction(), state);
+    return std::move(state.plan);
+  }
+
+  AlignedTupleElements CollectWhileCandidateElements(
+      const HloInstruction* while_op, const Plan& plan) {
+    AlignedTupleElements elems;
+    const HloInstruction* init = while_op->operand(0);
+    const HloInstruction* body_root =
+        while_op->while_body()->root_instruction();
+    const ShapeTree<HloSharding> sharding_tree =
+        while_op->sharding().GetAsShapeTree(while_op->shape());
+    for (int64_t i = 0; i < init->operand_count(); ++i) {
+      const Shape& elem_shape = while_op->shape().tuple_shapes(i);
+      if (!IsStaticArray(elem_shape)) {
+        continue;
       }
-    };
-    for (const HloInstruction* hlo : post_order_) {
+      const HloSharding& elem_sharding = sharding_tree.element({i});
+      if (!body_root->operand(i)->has_sharding() ||
+          body_root->operand(i)->sharding() != elem_sharding ||
+          !init->operand(i)->has_sharding() ||
+          init->operand(i)->sharding() != elem_sharding) {
+        continue;
+      }
+      Shape target = AlignedShape(elem_shape, elem_sharding, plan.targets);
+      if (target.dimensions() != elem_shape.dimensions()) {
+        elems.emplace(i, std::move(target));
+      }
+    }
+    const HloInstruction* const tuples[] = {
+        while_op, while_op->while_condition()->parameter_instruction(0),
+        while_op->while_body()->parameter_instruction(0)};
+    for (const HloInstruction* tuple : tuples) {
+      for (const HloInstruction* user : tuple->users()) {
+        const int64_t idx = user->tuple_index();
+        if (elems.contains(idx) &&
+            (!user->has_sharding() ||
+             user->sharding() != sharding_tree.element({idx}))) {
+          elems.erase(idx);
+        }
+      }
+    }
+    return elems;
+  }
+
+  int64_t WhileBoundaryCost(const HloInstruction* while_op,
+                            const AlignedTupleElements& elems, int64_t weight,
+                            const PlanState& state) {
+    int64_t cost = 0;
+    const HloInstruction* init = while_op->operand(0);
+    absl::flat_hash_set<std::pair<const HloInstruction*, std::vector<int64_t>>>
+        seen_align;
+    for (const auto& [idx, target_shape] : elems) {
+      const HloInstruction* op = init->operand(idx);
+      const absl::Span<const int64_t> current = state.plan.CurrentDims(op);
+      const absl::Span<const int64_t> target_dims = target_shape.dimensions();
+      if (current != target_dims) {
+        auto key = std::make_pair(op, SpanToVector(target_dims));
+        if (!state.counted_align.contains(key) &&
+            seen_align.insert(std::move(key)).second) {
+          cost += weight * CountCrossings(op->sharding(), current, target_dims,
+                                          state.plan.targets);
+        }
+      }
+    }
+    for (const HloInstruction* user : while_op->users()) {
+      if (user->user_count() == 0 && !user->IsRoot()) {
+        continue;
+      }
+      if (auto it = elems.find(user->tuple_index()); it != elems.end()) {
+        cost += weight *
+                CountCrossings(user->sharding(), user->shape().dimensions(),
+                               it->second.dimensions(), state.plan.targets);
+      }
+    }
+    return cost;
+  }
+
+  void PlanWhileLoop(const HloInstruction* while_op, int64_t weight,
+                     int64_t depth, int64_t& trial_budget, PlanState& state) {
+    const HloInstruction* init = while_op->operand(0);
+    if (trial_budget <= 0) {
+      RecordUnalignedOperands(init, state);
+      return;
+    }
+    AlignedTupleElements elems =
+        CollectWhileCandidateElements(while_op, state.plan);
+    const HloInstruction* body_root =
+        while_op->while_body()->root_instruction();
+    const int64_t body_weight = weight * kWhileBodyWeightFactor;
+    const int64_t cond_weight = weight * kWhileCondWeightFactor;
+
+    // Shrink `elems` until every aligned loop-carried element is natively
+    // produced in aligned form by the while body root.
+    while (!elems.empty() && trial_budget > 0) {
+      --trial_budget;
+      PlanState sub;
+      sub.plan.targets = state.plan.targets;
+      sub.plan.aligned_whiles.emplace(while_op, elems);
+      PlanComputation(while_op->while_body(), while_op, body_weight, depth + 1,
+                      trial_budget, sub);
+      const bool dropped =
+          absl::erase_if(elems, [&](const auto& kv) {
+            const Entry* body_entry =
+                sub.plan.FindArray(body_root->operand(kv.first));
+            return body_entry == nullptr ||
+                   body_entry->shape.dimensions() != kv.second.dimensions();
+          }) > 0;
+      if (dropped) {
+        continue;
+      }
+      PlanComputation(while_op->while_condition(), while_op, cond_weight,
+                      depth + 1, trial_budget, sub);
+      if (options_.require_profitable_while_loops &&
+          sub.plan.net_saved_weight -
+                  WhileBoundaryCost(while_op, elems, weight, state) <=
+              0) {
+        RecordUnalignedOperands(init, state);
+        return;
+      }
+      MergePlanState(std::move(sub), state);
+      RecordTupleOperandAlignments(init, elems, state);
+      return;
+    }
+    RecordUnalignedOperands(init, state);
+  }
+
+  void PlanGetTupleElement(const HloInstruction* hlo, HloComputation* comp,
+                           const HloInstruction* parent_while,
+                           PlanState& state) {
+    const HloInstruction* tuple = hlo->operand(0);
+    const int64_t idx = hlo->tuple_index();
+    const AlignedTupleElements* while_elems =
+        (parent_while != nullptr && tuple == comp->parameter_instruction(0))
+            ? FindAlignedWhile(state.plan, parent_while)
+            : FindAlignedWhile(state.plan, tuple);
+    if (while_elems != nullptr) {
+      if (auto it = while_elems->find(idx); it != while_elems->end()) {
+        state.plan.Set(hlo, Entry::kArray, it->second);
+      }
+      return;
+    }
+    if (const Entry* tuple_entry = state.plan.Find(tuple);
+        tuple_entry != nullptr && tuple_entry->kind == Entry::kTuple &&
+        tuple->has_sharding() &&
+        hlo->sharding() ==
+            tuple->sharding().GetSubSharding(tuple->shape(), {idx})) {
+      state.plan.Set(hlo, Entry::kArray, tuple_entry->shape);
+    }
+  }
+
+  void PlanComputation(HloComputation* comp, const HloInstruction* parent_while,
+                       int64_t weight, int64_t depth, int64_t& trial_budget,
+                       PlanState& state) {
+    const int64_t prev_weight = state.weight;
+    state.weight = weight;
+    const HloInstruction* while_body_root =
+        (parent_while != nullptr && comp == parent_while->while_body())
+            ? comp->root_instruction()
+            : nullptr;
+
+    for (const HloInstruction* hlo : GetPostOrder(comp)) {
       if (hlo->opcode() == HloOpcode::kParameter) {
         continue;
       }
+      if (IsAlignableWhile(hlo, depth)) {
+        PlanWhileLoop(hlo, weight, depth, trial_budget, state);
+        continue;
+      }
+      if (hlo == while_body_root) {
+        if (const AlignedTupleElements* aligned =
+                FindAlignedWhile(state.plan, parent_while)) {
+          RecordTupleOperandAlignments(hlo, *aligned, state);
+          continue;
+        }
+      }
+      if (hlo->opcode() == HloOpcode::kTuple) {
+        // Defer recording operand alignments if this tuple solely feeds an
+        // alignable while loop that may consume aligned elements directly.
+        if (hlo->user_count() == 1 &&
+            IsAlignableWhile(hlo->users()[0], depth)) {
+          continue;
+        }
+        RecordUnalignedOperands(hlo, state);
+        continue;
+      }
       if (!hlo->has_sharding() || hlo->HasControlDependencies()) {
-        unalign_operands(hlo);
+        RecordUnalignedOperands(hlo, state);
         continue;
       }
       if (hlo->opcode() == HloOpcode::kGetTupleElement) {
-        const HloInstruction* tuple = hlo->operand(0);
-        if (const Entry* tuple_entry = state.plan.Find(tuple);
-            tuple_entry != nullptr && tuple_entry->kind == Entry::kTuple &&
-            tuple->has_sharding() &&
-            hlo->sharding() == tuple->sharding().GetSubSharding(
-                                   tuple->shape(), {hlo->tuple_index()})) {
-          state.plan.Set(hlo, Entry::kArray, tuple_entry->shape);
-        }
+        PlanGetTupleElement(hlo, comp, parent_while, state);
         continue;
       }
       const bool is_static_array = IsStaticArray(hlo->shape());
@@ -1580,11 +1903,10 @@ class HaloShardAlignerImpl {
           });
       if (!TryPlanInstruction(hlo, target, is_static_array, wants_align,
                               any_operand_aligned, state)) {
-        unalign_operands(hlo);
+        RecordUnalignedOperands(hlo, state);
       }
     }
-    RecordUnalign(entry->root_instruction(), state);
-    return std::move(state.plan);
+    state.weight = prev_weight;
   }
 
   HloInstruction* RewriteSlice(HloInstruction* hlo, const Entry& entry,
@@ -1878,14 +2200,100 @@ class HaloShardAlignerImpl {
     }
   }
 
-  // Applies `state.plan` in post-order, rewiring unaligned consumers to
-  // prefix-sliced original values and leaving dead originals for `HloDCE`.
-  absl::Status RewriteEntry(RewriteState& state) {
-    for (HloInstruction* hlo : post_order_) {
+  // Applies `state.plan` in post-order across `comp` and any aligned `while`
+  // loops, rewiring unaligned consumers to prefix-sliced original values and
+  // leaving dead originals for `HloDCE`.
+  absl::Status RewriteComputation(HloComputation* comp,
+                                  const HloInstruction* parent_while,
+                                  RewriteState& state) {
+    if (state.comp == comp) {
+      return RewriteComputationBody(comp, parent_while, state);
+    }
+    RewriteState sub_state(comp, state.plan);
+    return RewriteComputationBody(comp, parent_while, sub_state);
+  }
+
+  absl::Status RewriteWhileLoop(HloComputation* comp, HloInstruction* while_op,
+                                const AlignedTupleElements& aligned,
+                                RewriteState& state) {
+    HloComputation* cond = while_op->while_condition();
+    HloComputation* body = while_op->while_body();
+    for (const auto& [idx, new_shape] : aligned) {
+      *cond->parameter_instruction(0)->mutable_shape()->mutable_tuple_shapes(
+          idx) = new_shape;
+      *body->parameter_instruction(0)->mutable_shape()->mutable_tuple_shapes(
+          idx) = new_shape;
+      *while_op->mutable_shape()->mutable_tuple_shapes(idx) = new_shape;
+    }
+    ABSL_RETURN_IF_ERROR(RewriteComputation(cond, while_op, state));
+    ABSL_RETURN_IF_ERROR(RewriteComputation(body, while_op, state));
+    HloInstruction* new_init =
+        RebuildWhileTuple(comp, while_op->mutable_operand(0), aligned, state);
+    return while_op->ReplaceOperandWithDifferentShape(0, new_init);
+  }
+
+  // In-place tuple alignment leaves old `get-tuple-element` projections typed
+  // at the original width. Replaces and removes them eagerly instead of relying
+  // on `HloDCE`, which retains instructions marked non-DCEable.
+  absl::Status RemoveStaleAlignedGtes(
+      HloComputation* comp, const AlignedTupleElements* parent_aligned,
+      RewriteState& state) {
+    std::vector<std::pair<HloInstruction*, HloInstruction*>> stale_gtes;
+    for (HloInstruction* gte : GetPostOrder(comp)) {
+      if (gte->opcode() != HloOpcode::kGetTupleElement ||
+          !state.aligned.contains(gte)) {
+        continue;
+      }
+      const HloInstruction* tuple = gte->operand(0);
+      const bool is_aligned_tuple = (parent_aligned != nullptr &&
+                                     tuple == comp->parameter_instruction(0)) ||
+                                    state.plan.aligned_whiles.contains(tuple);
+      if (is_aligned_tuple) {
+        stale_gtes.emplace_back(gte, state.GetUnaligned(gte));
+      }
+    }
+    for (const auto& [gte, unaligned] : stale_gtes) {
+      state.aligned.erase(gte);
+      state.unaligned_cache.erase(gte);
+      ABSL_RETURN_IF_ERROR(
+          comp->ReplaceInstruction(gte, unaligned, /*preserve_sharding=*/false,
+                                   /*relay_control_dependency=*/false,
+                                   /*remove_unused_operands=*/false)
+              .status());
+    }
+    return absl::OkStatus();
+  }
+
+  absl::Status RewriteComputationBody(HloComputation* comp,
+                                      const HloInstruction* parent_while,
+                                      RewriteState& state) {
+    const Plan& plan = state.plan;
+    const AlignedTupleElements* parent_aligned =
+        FindAlignedWhile(plan, parent_while);
+    const HloInstruction* while_body_root =
+        (parent_while != nullptr && comp == parent_while->while_body())
+            ? comp->root_instruction()
+            : nullptr;
+
+    for (HloInstruction* hlo : GetPostOrder(comp)) {
       if (hlo->opcode() == HloOpcode::kParameter) {
         continue;
       }
-      const Entry* entry = state.plan.Find(hlo);
+      if (const AlignedTupleElements* aligned = FindAlignedWhile(plan, hlo)) {
+        ABSL_RETURN_IF_ERROR(RewriteWhileLoop(comp, hlo, *aligned, state));
+        continue;
+      }
+      if (hlo == while_body_root && parent_aligned != nullptr) {
+        comp->set_root_instruction(
+            RebuildWhileTuple(comp, hlo, *parent_aligned, state),
+            /*accept_different_shape=*/true);
+        continue;
+      }
+      if (hlo->opcode() == HloOpcode::kTuple && hlo->user_count() == 1 &&
+          plan.aligned_whiles.contains(hlo->users()[0])) {
+        continue;
+      }
+      const Entry* entry = plan.Find(hlo);
       if (entry == nullptr) {
         for (int64_t i = 0; i < hlo->operand_count(); ++i) {
           if (state.aligned.contains(hlo->operand(i))) {
@@ -1908,18 +2316,24 @@ class HaloShardAlignerImpl {
       if (entry->kind == Entry::kSameShape) {
         ABSL_RETURN_IF_ERROR(hlo->ReplaceAllUsesWith(replacement));
         if (hlo->IsRoot()) {
-          state.comp->set_root_instruction(replacement);
+          comp->set_root_instruction(replacement);
         }
       } else {
         state.aligned.emplace(hlo, replacement);
       }
     }
+    ABSL_RETURN_IF_ERROR(RemoveStaleAlignedGtes(comp, parent_aligned, state));
+    post_orders_.erase(comp);
     return absl::OkStatus();
   }
 
   HloModule* module_;
   const absl::flat_hash_set<absl::string_view>& execution_threads_;
-  std::vector<HloInstruction*> post_order_;
+  HaloShardAligner::Options options_;
+  // Heap-allocated vectors keep references valid across recursive scans.
+  absl::flat_hash_map<const HloComputation*,
+                      std::unique_ptr<std::vector<HloInstruction*>>>
+      post_orders_;
   absl::flat_hash_map<const HloInstruction*, ParsedHaloCall> parsed_calls_;
   absl::flat_hash_map<const HloInstruction*, bool> splat_cache_;
   AxisKeyCache axes_;
@@ -1930,7 +2344,7 @@ class HaloShardAlignerImpl {
 absl::StatusOr<bool> HaloShardAligner::RunImpl(
     HloModule* module,
     const absl::flat_hash_set<absl::string_view>& execution_threads) {
-  return HaloShardAlignerImpl(module, execution_threads).Run();
+  return HaloShardAlignerImpl(module, execution_threads, options_).Run();
 }
 
 }  // namespace xla::spmd
