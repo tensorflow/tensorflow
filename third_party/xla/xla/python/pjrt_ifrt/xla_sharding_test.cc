@@ -19,6 +19,7 @@ limitations under the License.
 #include <memory>
 #include <optional>
 #include <utility>
+#include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -764,47 +765,88 @@ TEST_P(HloShardingTest, DisassembleWithSubgroupReplicated) {
   }
 }
 
-TEST_P(HloShardingTest, IndexDomainsWithSubgroupMaximalSlowPath) {
-  auto device_list = GetDevices({0, 1, 2, 3, 4, 5});
-  // 2-way sharded along axis 0, 1-way sharded along axis 1, each shard
-  // maximal-replicated 3 times, device#0 in each replication is maximal.
-  auto xla_hlo_sharding = xla::HloSharding::Subgroup(
+TEST_P(HloShardingTest, IndexDomainsWithSubgroupMaximalFails) {
+  DeviceListRef device_list = GetDevices({0, 1, 2, 3, 4, 5});
+  const xla::HloSharding xla_hlo_sharding = xla::HloSharding::Subgroup(
       xla::TileAssignment({2, 1, 3}), {xla::OpSharding::MAXIMAL});
   std::shared_ptr<const HloSharding> sharding =
       HloSharding::Create(device_list, MemoryKind(), xla_hlo_sharding);
 
-  Shape shape({10, 20});
-  {
-    ASSERT_OK_AND_ASSIGN(
-        auto index_domains,
-        sharding->IndexDomains(shape, SingleDeviceShardSemantics::kAllShards));
-    EXPECT_THAT(index_domains,
-                ElementsAre(IndexDomain(Index({0, 0}), Shape({5, 20})),
-                            IndexDomain(Index({0, 0}), Shape({5, 20})),
-                            IndexDomain(Index({0, 0}), Shape({5, 20})),
-                            IndexDomain(Index({5, 0}), Shape({5, 20})),
-                            IndexDomain(Index({5, 0}), Shape({5, 20})),
-                            IndexDomain(Index({5, 0}), Shape({5, 20}))));
-    EXPECT_THAT(index_domains,
-                ElementsAreArray(TEST_HloShardingIndexDomainsSlowPath(
-                    *sharding, shape, SingleDeviceShardSemantics::kAllShards)));
-  }
-  {
-    ASSERT_OK_AND_ASSIGN(
-        auto index_domains,
-        sharding->IndexDomains(shape,
-                               SingleDeviceShardSemantics::kAddressableShards));
-    // The first 4 devices are addressable.
-    EXPECT_THAT(index_domains,
-                ElementsAre(IndexDomain(Index({0, 0}), Shape({5, 20})),
-                            IndexDomain(Index({0, 0}), Shape({5, 20})),
-                            IndexDomain(Index({0, 0}), Shape({5, 20})),
-                            IndexDomain(Index({5, 0}), Shape({5, 20}))));
-    EXPECT_THAT(
-        index_domains,
-        ElementsAreArray(TEST_HloShardingIndexDomainsSlowPath(
-            *sharding, shape, SingleDeviceShardSemantics::kAddressableShards)));
-  }
+  EXPECT_THAT(
+      sharding->IndexDomains(Shape({10, 20}),
+                             SingleDeviceShardSemantics::kAllShards),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Non-replicated subgroup (e.g., manual or unreduced "
+                         "subgroup) sharding does not support IndexDomains")));
+  EXPECT_THAT(
+      sharding->IndexDomains(Shape({10, 20}),
+                             SingleDeviceShardSemantics::kAddressableShards),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Non-replicated subgroup (e.g., manual or unreduced "
+                         "subgroup) sharding does not support IndexDomains")));
+  EXPECT_THAT(
+      sharding->UniqueIndexDomains(Shape({10, 20})),
+      StatusIs(
+          absl::StatusCode::kInvalidArgument,
+          HasSubstr("Non-replicated subgroup (e.g., manual or unreduced "
+                    "subgroup) sharding does not support UniqueIndexDomains")));
+  EXPECT_THAT(sharding->ShardToUniqueIndexDomainIndex(),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Non-replicated subgroup (e.g., manual or "
+                                 "unreduced subgroup) sharding does not "
+                                 "support ShardToUniqueIndexDomainIndex")));
+}
+
+TEST_P(HloShardingTest, IndexDomainsWithSubgroupUnreducedFails) {
+  DeviceListRef device_list = GetDevices({0, 1, 2, 3, 4, 5});
+  const xla::HloSharding xla_hlo_sharding = xla::HloSharding::Subgroup(
+      xla::TileAssignment({2, 1, 3}), {xla::OpSharding::UNREDUCED});
+  std::shared_ptr<const HloSharding> sharding =
+      HloSharding::Create(device_list, MemoryKind(), xla_hlo_sharding);
+
+  EXPECT_THAT(
+      sharding->IndexDomains(Shape({10, 20}),
+                             SingleDeviceShardSemantics::kAllShards),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Non-replicated subgroup (e.g., manual or unreduced "
+                         "subgroup) sharding does not support IndexDomains")));
+  EXPECT_THAT(
+      sharding->UniqueIndexDomains(Shape({10, 20})),
+      StatusIs(
+          absl::StatusCode::kInvalidArgument,
+          HasSubstr("Non-replicated subgroup (e.g., manual or unreduced "
+                    "subgroup) sharding does not support UniqueIndexDomains")));
+  EXPECT_THAT(sharding->ShardToUniqueIndexDomainIndex(),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Non-replicated subgroup (e.g., manual or "
+                                 "unreduced subgroup) sharding does not "
+                                 "support ShardToUniqueIndexDomainIndex")));
+}
+
+TEST_P(HloShardingTest, IndexDomainsWithSubgroupManualFails) {
+  DeviceListRef device_list = GetDevices({0, 1, 2, 3, 4, 5});
+  const xla::HloSharding xla_hlo_sharding = xla::HloSharding::Subgroup(
+      xla::TileAssignment({2, 1, 3}), {xla::OpSharding::MANUAL});
+  std::shared_ptr<const HloSharding> sharding =
+      HloSharding::Create(device_list, MemoryKind(), xla_hlo_sharding);
+
+  EXPECT_THAT(
+      sharding->IndexDomains(Shape({10, 20}),
+                             SingleDeviceShardSemantics::kAllShards),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Non-replicated subgroup (e.g., manual or unreduced "
+                         "subgroup) sharding does not support IndexDomains")));
+  EXPECT_THAT(
+      sharding->UniqueIndexDomains(Shape({10, 20})),
+      StatusIs(
+          absl::StatusCode::kInvalidArgument,
+          HasSubstr("Non-replicated subgroup (e.g., manual or unreduced "
+                    "subgroup) sharding does not support UniqueIndexDomains")));
+  EXPECT_THAT(sharding->ShardToUniqueIndexDomainIndex(),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Non-replicated subgroup (e.g., manual or "
+                                 "unreduced subgroup) sharding does not "
+                                 "support ShardToUniqueIndexDomainIndex")));
 }
 
 TEST_P(HloShardingTest, DisassembleWithSubgroupMaximalSlowPath) {
@@ -840,6 +882,49 @@ TEST_P(HloShardingTest, DisassembleWithSubgroupMaximalSlowPath) {
       EXPECT_EQ(shape, Shape({5, 20}));
       EXPECT_EQ(*sharding, *SingleDeviceSharding::Create(
                                device_list->devices()[i], MemoryKind()));
+    }
+  }
+}
+
+TEST_P(HloShardingTest, DisassembleWithUnevenSubgroupUnreduced) {
+  DeviceListRef device_list = GetDevices({0, 1, 2, 3, 4, 5});
+  const xla::HloSharding xla_hlo_sharding = xla::HloSharding::Subgroup(
+      xla::TileAssignment({2, 1, 3}), {xla::OpSharding::UNREDUCED});
+  std::shared_ptr<const HloSharding> sharding =
+      HloSharding::Create(device_list, MemoryKind(), xla_hlo_sharding);
+
+  const Shape shape({9, 20});
+  {
+    ASSERT_OK_AND_ASSIGN(
+        (std::vector<std::pair<Shape, ShardingRef>> disassembled),
+        sharding->Disassemble(shape, SingleDeviceShardSemantics::kAllShards));
+    ASSERT_THAT(disassembled, SizeIs(6));
+    EXPECT_EQ(disassembled[0].first, Shape({5, 20}));
+    EXPECT_EQ(disassembled[1].first, Shape({5, 20}));
+    EXPECT_EQ(disassembled[2].first, Shape({5, 20}));
+    EXPECT_EQ(disassembled[3].first, Shape({4, 20}));
+    EXPECT_EQ(disassembled[4].first, Shape({4, 20}));
+    EXPECT_EQ(disassembled[5].first, Shape({4, 20}));
+    for (int i = 0; i < 6; ++i) {
+      EXPECT_EQ(*disassembled[i].second,
+                *SingleDeviceSharding::Create(device_list->devices()[i],
+                                              MemoryKind()));
+    }
+  }
+  {
+    ASSERT_OK_AND_ASSIGN(
+        (std::vector<std::pair<Shape, ShardingRef>> disassembled),
+        sharding->Disassemble(shape,
+                              SingleDeviceShardSemantics::kAddressableShards));
+    ASSERT_THAT(disassembled, SizeIs(4));
+    EXPECT_EQ(disassembled[0].first, Shape({5, 20}));
+    EXPECT_EQ(disassembled[1].first, Shape({5, 20}));
+    EXPECT_EQ(disassembled[2].first, Shape({5, 20}));
+    EXPECT_EQ(disassembled[3].first, Shape({4, 20}));
+    for (int i = 0; i < 4; ++i) {
+      EXPECT_EQ(*disassembled[i].second,
+                *SingleDeviceSharding::Create(device_list->devices()[i],
+                                              MemoryKind()));
     }
   }
 }

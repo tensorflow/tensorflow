@@ -18,6 +18,7 @@ limitations under the License.
 #include <cstdint>
 #include <memory>
 #include <utility>
+#include <vector>
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -601,27 +602,76 @@ TEST_F(HloShardingSpecTest, DisassembleWithSubgroupReplicated) {
   }
 }
 
-TEST_F(HloShardingSpecTest, IndexDomainsWithSubgroupMaximalSlowPath) {
-  int num_shards = 6;
-  // 2-way sharded along axis 0, 1-way sharded along axis 1, each shard
-  // maximal-replicated by 3 times, device#0 in each replication is maximal.
-  auto xla_hlo_sharding = xla::HloSharding::Subgroup(
+TEST_F(HloShardingSpecTest, IndexDomainsWithSubgroupMaximalFails) {
+  const xla::HloSharding xla_hlo_sharding = xla::HloSharding::Subgroup(
       xla::TileAssignment({2, 1, 3}), {xla::OpSharding::MAXIMAL});
   std::shared_ptr<const HloShardingSpec> spec =
-      HloShardingSpec::Create(num_shards, xla_hlo_sharding);
+      HloShardingSpec::Create(/*num_shards=*/6, xla_hlo_sharding);
 
-  Shape shape({10, 20});
-  ASSERT_OK_AND_ASSIGN(auto index_domains, spec->IndexDomains(shape));
-  EXPECT_THAT(index_domains,
-              ElementsAre(IndexDomain(Index({0, 0}), Shape({5, 20})),
-                          IndexDomain(Index({0, 0}), Shape({5, 20})),
-                          IndexDomain(Index({0, 0}), Shape({5, 20})),
-                          IndexDomain(Index({5, 0}), Shape({5, 20})),
-                          IndexDomain(Index({5, 0}), Shape({5, 20})),
-                          IndexDomain(Index({5, 0}), Shape({5, 20}))));
   EXPECT_THAT(
-      index_domains,
-      ElementsAreArray(TEST_HloShardingSpecIndexDomainsSlowPath(*spec, shape)));
+      spec->IndexDomains(Shape({10, 20})),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Non-replicated subgroup (e.g., manual or unreduced "
+                         "subgroup) sharding does not support IndexDomains")));
+  EXPECT_THAT(
+      spec->UniqueIndexDomains(Shape({10, 20})),
+      StatusIs(
+          absl::StatusCode::kInvalidArgument,
+          HasSubstr("Non-replicated subgroup (e.g., manual or unreduced "
+                    "subgroup) sharding does not support UniqueIndexDomains")));
+  EXPECT_THAT(spec->ShardToUniqueIndexDomainIndex(),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Non-replicated subgroup (e.g., manual or "
+                                 "unreduced subgroup) sharding does not "
+                                 "support ShardToUniqueIndexDomainIndex")));
+}
+
+TEST_F(HloShardingSpecTest, IndexDomainsWithSubgroupUnreducedFails) {
+  const xla::HloSharding xla_hlo_sharding = xla::HloSharding::Subgroup(
+      xla::TileAssignment({2, 1, 3}), {xla::OpSharding::UNREDUCED});
+  std::shared_ptr<const HloShardingSpec> spec =
+      HloShardingSpec::Create(/*num_shards=*/6, xla_hlo_sharding);
+
+  EXPECT_THAT(
+      spec->IndexDomains(Shape({10, 20})),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Non-replicated subgroup (e.g., manual or unreduced "
+                         "subgroup) sharding does not support IndexDomains")));
+  EXPECT_THAT(
+      spec->UniqueIndexDomains(Shape({10, 20})),
+      StatusIs(
+          absl::StatusCode::kInvalidArgument,
+          HasSubstr("Non-replicated subgroup (e.g., manual or unreduced "
+                    "subgroup) sharding does not support UniqueIndexDomains")));
+  EXPECT_THAT(spec->ShardToUniqueIndexDomainIndex(),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Non-replicated subgroup (e.g., manual or "
+                                 "unreduced subgroup) sharding does not "
+                                 "support ShardToUniqueIndexDomainIndex")));
+}
+
+TEST_F(HloShardingSpecTest, IndexDomainsWithSubgroupManualFails) {
+  const xla::HloSharding xla_hlo_sharding = xla::HloSharding::Subgroup(
+      xla::TileAssignment({2, 1, 3}), {xla::OpSharding::MANUAL});
+  std::shared_ptr<const HloShardingSpec> spec =
+      HloShardingSpec::Create(/*num_shards=*/6, xla_hlo_sharding);
+
+  EXPECT_THAT(
+      spec->IndexDomains(Shape({10, 20})),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Non-replicated subgroup (e.g., manual or unreduced "
+                         "subgroup) sharding does not support IndexDomains")));
+  EXPECT_THAT(
+      spec->UniqueIndexDomains(Shape({10, 20})),
+      StatusIs(
+          absl::StatusCode::kInvalidArgument,
+          HasSubstr("Non-replicated subgroup (e.g., manual or unreduced "
+                    "subgroup) sharding does not support UniqueIndexDomains")));
+  EXPECT_THAT(spec->ShardToUniqueIndexDomainIndex(),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Non-replicated subgroup (e.g., manual or "
+                                 "unreduced subgroup) sharding does not "
+                                 "support ShardToUniqueIndexDomainIndex")));
 }
 
 TEST_F(HloShardingSpecTest,
@@ -629,7 +679,7 @@ TEST_F(HloShardingSpecTest,
   std::shared_ptr<const HloShardingSpec> spec = HloShardingSpec::Create(
       /*num_shards=*/6,
       xla::HloSharding::Subgroup(xla::TileAssignment({2, 1, 3}),
-                                 {xla::OpSharding::MAXIMAL}));
+                                 {xla::OpSharding::REPLICATED}));
   EXPECT_THAT(
       spec->IndexDomains(Shape({10})),
       StatusIs(
@@ -653,6 +703,27 @@ TEST_F(HloShardingSpecTest, DisassembleWithSubgroupMaximalSlowPath) {
     const auto& [shape, sharding] = disassembled[i];
     EXPECT_EQ(shape, Shape({5, 20}));
     EXPECT_EQ(*sharding, *SingleDeviceShardingSpec::Create());
+  }
+}
+
+TEST_F(HloShardingSpecTest, DisassembleWithUnevenSubgroupUnreduced) {
+  const xla::HloSharding xla_hlo_sharding = xla::HloSharding::Subgroup(
+      xla::TileAssignment({2, 1, 3}), {xla::OpSharding::UNREDUCED});
+  std::shared_ptr<const HloShardingSpec> spec =
+      HloShardingSpec::Create(/*num_shards=*/6, xla_hlo_sharding);
+
+  ASSERT_OK_AND_ASSIGN(
+      (std::vector<std::pair<Shape, ShardingSpecRef>> disassembled),
+      spec->Disassemble(Shape({9, 20})));
+  ASSERT_THAT(disassembled, SizeIs(6));
+  EXPECT_EQ(disassembled[0].first, Shape({5, 20}));
+  EXPECT_EQ(disassembled[1].first, Shape({5, 20}));
+  EXPECT_EQ(disassembled[2].first, Shape({5, 20}));
+  EXPECT_EQ(disassembled[3].first, Shape({4, 20}));
+  EXPECT_EQ(disassembled[4].first, Shape({4, 20}));
+  EXPECT_EQ(disassembled[5].first, Shape({4, 20}));
+  for (int i = 0; i < 6; ++i) {
+    EXPECT_EQ(*disassembled[i].second, *SingleDeviceShardingSpec::Create());
   }
 }
 

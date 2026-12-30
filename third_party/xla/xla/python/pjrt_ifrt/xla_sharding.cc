@@ -170,10 +170,10 @@ absl::StatusOr<std::vector<std::pair<Shape, ShardingRef>>>
 HloSharding::DisassembleUneven(
     const Shape& shape,
     SingleDeviceShardSemantics single_device_shard_semantics) const {
-  // Slow path that uses `IndexDomains()` to handle uneven sharding.
-  ABSL_ASSIGN_OR_RETURN(std::vector<IndexDomain> index_domains,
-                   IndexDomains(shape, SingleDeviceShardSemantics::kAllShards));
-  CHECK_EQ(index_domains.size(), devices_->size());
+  ABSL_ASSIGN_OR_RETURN(
+      (std::vector<std::pair<Shape, ShardingSpecRef>> disassembled),
+      sharding_spec_->Disassemble(shape));
+  CHECK_EQ(disassembled.size(), devices_->size());
   std::vector<std::pair<Shape, ShardingRef>> result;
   if (single_device_shard_semantics == SingleDeviceShardSemantics::kAllShards) {
     result.reserve(devices_->size());
@@ -181,12 +181,12 @@ HloSharding::DisassembleUneven(
     result.reserve(devices_->AddressableDeviceList()->size());
   }
   const absl::Span<Device* const> devices = devices_->devices();
-  for (int i = 0; i < index_domains.size(); ++i) {
+  for (int i = 0; i < disassembled.size(); ++i) {
     if (single_device_shard_semantics ==
             SingleDeviceShardSemantics::kAllShards ||
         devices[i]->IsAddressable()) {
       result.push_back({
-          index_domains[i].shape(),
+          std::move(disassembled[i].first),
           SingleDeviceSharding::Create(devices[i], memory_kind_),
       });
     }
