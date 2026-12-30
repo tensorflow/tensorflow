@@ -80,7 +80,7 @@ absl::Status ExtractWhileLoopFrames(
     const NodeFilter& node_filter = {});
 
 // Check that the graph has no cycle containing the given node.
-absl::Status CheckNodeNotInCycle(const Node* node, const int num_nodes);
+absl::Status CheckNodeNotInCycle(const Node* node, int num_nodes);
 
 // Comparison function used for sorting nodes consistently.
 // a) resource variables are last, and
