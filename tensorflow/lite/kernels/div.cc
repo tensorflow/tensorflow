@@ -17,6 +17,8 @@ limitations under the License.
 #include <stddef.h>
 #include <stdint.h>
 
+#include <limits>
+
 #include "tensorflow/lite/core/c/builtin_op_data.h"
 #include "tensorflow/lite/core/c/common.h"
 #include "tensorflow/lite/kernels/internal/compatibility.h"
@@ -114,20 +116,41 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
   return context->ResizeTensor(context, output, output_size);
 }
 
+void CalculateDivActivationRange(TfLiteFusedActivation activation,
+                                 int32_t* activation_min,
+                                 int32_t* activation_max) {
+  CalculateActivationRange(activation, activation_min, activation_max);
+}
+
+// For float outputs, sides of the activation range that are unbounded are
+// widened from -/+FLT_MAX to -/+infinity. Otherwise IEEE-754 results such as
+// `x / 0 = +/-inf` would be clamped to finite values, which diverges from
+// TensorFlow and the XNNPACK delegate.
+void CalculateDivActivationRange(TfLiteFusedActivation activation,
+                                 float* activation_min, float* activation_max) {
+  CalculateActivationRange(activation, activation_min, activation_max);
+  if (*activation_min == std::numeric_limits<float>::lowest()) {
+    *activation_min = -std::numeric_limits<float>::infinity();
+  }
+  if (*activation_max == std::numeric_limits<float>::max()) {
+    *activation_max = std::numeric_limits<float>::infinity();
+  }
+}
+
 template <KernelType kernel_type>
 void EvalDiv(TfLiteContext* context, TfLiteNode* node, TfLiteDivParams* params,
              const OpData* data, const TfLiteTensor* input1,
              const TfLiteTensor* input2, TfLiteTensor* output) {
-#define TF_LITE_DIV(type, opname, data_type)                             \
-  tflite::ArithmeticParams op_params;                                    \
-  data_type output_activation_min, output_activation_max;                \
-  CalculateActivationRange(params->activation, &output_activation_min,   \
-                           &output_activation_max);                      \
-  SetActivationParams(output_activation_min, output_activation_max,      \
-                      &op_params);                                       \
-  type::opname(op_params, GetTensorShape(input1),                        \
-               GetTensorData<data_type>(input1), GetTensorShape(input2), \
-               GetTensorData<data_type>(input2), GetTensorShape(output), \
+#define TF_LITE_DIV(type, opname, data_type)                              \
+  tflite::ArithmeticParams op_params;                                     \
+  data_type output_activation_min, output_activation_max;                 \
+  CalculateDivActivationRange(params->activation, &output_activation_min, \
+                              &output_activation_max);                    \
+  SetActivationParams(output_activation_min, output_activation_max,       \
+                      &op_params);                                        \
+  type::opname(op_params, GetTensorShape(input1),                         \
+               GetTensorData<data_type>(input1), GetTensorShape(input2),  \
+               GetTensorData<data_type>(input2), GetTensorShape(output),  \
                GetTensorData<data_type>(output))
   if (output->type == kTfLiteInt32) {
     if (kernel_type == kReference) {
@@ -281,9 +304,8 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
                     GetOutputSafe(context, node, kOutputTensor, &output));
 
   if (output->type == kTfLiteFloat32) {
-    // Div by zero seems ok in this case, we don't do a check at this point.
-    // However, unlike in TF where infinities are returned, here we return an
-    // activation min/max value if any or std::numeric_limits<float>::min/max.
+    // Div by zero is ok in this case, we don't do a check at this point. As in
+    // TF, infinities are returned unless a fused activation clamps them.
     EvalDiv<kernel_type>(context, node, params, data, input1, input2, output);
   } else if (output->type == kTfLiteInt32) {
     TF_LITE_ENSURE_OK(context, CheckNonZero<int32_t>(context, input2));

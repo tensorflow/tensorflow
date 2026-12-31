@@ -26,7 +26,9 @@ limitations under the License.
 namespace tflite {
 namespace {
 
+using ::testing::ElementsAre;
 using ::testing::ElementsAreArray;
+using ::testing::IsNan;
 
 class BaseDivOpModel : public SingleOpModel {
  public:
@@ -228,6 +230,79 @@ TYPED_TEST(FloatDivTest, WithBroadcast6D) {
               ElementsAreArray(ArrayFloatNear(
                   {1, 2, 2, 4, 3, 6, 4, 8},
                   static_cast<float>(NumericLimits<T>::epsilon() * 10))));
+}
+
+// Regression tests for https://github.com/google-ai-edge/LiteRT/issues/9021:
+// float division by zero must produce IEEE-754 infinities (as in TF) instead
+// of being clamped to -/+FLT_MAX when no bounded activation is fused.
+constexpr float kInf = std::numeric_limits<float>::infinity();
+
+TEST(FloatDivByZeroTest, NoActivationReturnsInfinity) {
+  DivOpModel<float> m({TensorType_FLOAT32, {1, 2, 2, 1}},
+                      {TensorType_FLOAT32, {1, 2, 2, 1}},
+                      {TensorType_FLOAT32, {}}, ActivationFunctionType_NONE);
+  m.PopulateTensor<float>(m.input1(), {1.0f, 2.0f, -3.0f, 4.0f});
+  m.PopulateTensor<float>(m.input2(), {0.0f, 0.0f, 0.0f, -0.0f});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutput(), ElementsAre(kInf, kInf, -kInf, -kInf));
+}
+
+TEST(FloatDivByZeroTest, BroadcastNoActivationReturnsInfinity) {
+  // Exact reproduction from the issue: [[1], [2]] / [[0]].
+  DivOpModel<float> m({TensorType_FLOAT32, {2, 1}},
+                      {TensorType_FLOAT32, {1, 1}}, {TensorType_FLOAT32, {}},
+                      ActivationFunctionType_NONE);
+  m.PopulateTensor<float>(m.input1(), {1.0f, 2.0f});
+  m.PopulateTensor<float>(m.input2(), {0.0f});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutput(), ElementsAre(kInf, kInf));
+}
+
+TEST(FloatDivByZeroTest, ZeroByZeroReturnsNan) {
+  DivOpModel<float> m({TensorType_FLOAT32, {2}}, {TensorType_FLOAT32, {2}},
+                      {TensorType_FLOAT32, {}}, ActivationFunctionType_NONE);
+  m.PopulateTensor<float>(m.input1(), {0.0f, 1.0f});
+  m.PopulateTensor<float>(m.input2(), {0.0f, 0.0f});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutput(), ElementsAre(IsNan(), kInf));
+}
+
+TEST(FloatDivByZeroTest, ReluKeepsPositiveInfinity) {
+  DivOpModel<float> m({TensorType_FLOAT32, {2}}, {TensorType_FLOAT32, {1}},
+                      {TensorType_FLOAT32, {}}, ActivationFunctionType_RELU);
+  m.PopulateTensor<float>(m.input1(), {1.0f, -1.0f});
+  m.PopulateTensor<float>(m.input2(), {0.0f});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutput(), ElementsAre(kInf, 0.0f));
+}
+
+TEST(FloatDivByZeroTest, BoundedActivationsStillClamp) {
+  DivOpModel<float> relu6({TensorType_FLOAT32, {2}}, {TensorType_FLOAT32, {1}},
+                          {TensorType_FLOAT32, {}},
+                          ActivationFunctionType_RELU6);
+  relu6.PopulateTensor<float>(relu6.input1(), {1.0f, -1.0f});
+  relu6.PopulateTensor<float>(relu6.input2(), {0.0f});
+  ASSERT_EQ(relu6.Invoke(), kTfLiteOk);
+  EXPECT_THAT(relu6.GetOutput(), ElementsAre(6.0f, 0.0f));
+
+  DivOpModel<float> relu_n1_to_1(
+      {TensorType_FLOAT32, {2}}, {TensorType_FLOAT32, {1}},
+      {TensorType_FLOAT32, {}}, ActivationFunctionType_RELU_N1_TO_1);
+  relu_n1_to_1.PopulateTensor<float>(relu_n1_to_1.input1(), {1.0f, -1.0f});
+  relu_n1_to_1.PopulateTensor<float>(relu_n1_to_1.input2(), {0.0f});
+  ASSERT_EQ(relu_n1_to_1.Invoke(), kTfLiteOk);
+  EXPECT_THAT(relu_n1_to_1.GetOutput(), ElementsAre(1.0f, -1.0f));
+}
+
+TEST(FloatDivByZeroTest, LargeFiniteResultsAreNotAffected) {
+  const float kMax = std::numeric_limits<float>::max();
+  DivOpModel<float> m({TensorType_FLOAT32, {3}}, {TensorType_FLOAT32, {3}},
+                      {TensorType_FLOAT32, {}}, ActivationFunctionType_NONE);
+  m.PopulateTensor<float>(m.input1(), {kMax, -kMax, kMax});
+  m.PopulateTensor<float>(m.input2(), {1.0f, 1.0f, 0.5f});
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  // FLT_MAX / 0.5 overflows to +inf per IEEE-754.
+  EXPECT_THAT(m.GetOutput(), ElementsAre(kMax, -kMax, kInf));
 }
 
 TEST(IntegerDivOpTest, NoActivation) {
