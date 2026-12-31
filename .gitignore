@@ -1,7 +1,10 @@
+
+# ==========================================
+# TensorFlow - Git Ignore Configuration
+# ==========================================
+
+# Bazel configuration and generated files
 MODULE.bazel.lock
-.DS_Store
-.ipynb_checkpoints
-node_modules
 /.bazelrc.user
 /.tf_configure.bazelrc
 /xla_configure.bazelrc
@@ -11,16 +14,64 @@ node_modules
 /tensorflow/tools/git/gen
 /pip_test
 /_python_build
-*.pyc
-__pycache__
+
+# Operating system and editor files
+.DS_Store
+Thumbs.db
 *.swp
+*.swo
 .vscode/
+.idea/
+.idea/**
+*.iml
+
+# Jupyter Notebook temporary files
+.ipynb_checkpoints
+**/.ipynb_checkpoints/
+
+# Python cache and compiled files
+*.pyc
+*.pyo
+__pycache__/
+**/__pycache__/
+
+# Python virtual environments
+venv/
+.venv/
+env/
+
+# Python build and distribution files
+*.whl
+dist/
+build/
+[Bb]uild/
+build_output/
+*.egg-info/
+
+# Python testing and coverage files
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.coverage
+.coverage.*
+htmlcov/
+
+# Temporary and log files
+*.tmp
+*.bak
+*.log
+*.orig
+*~
+
+# Node.js dependencies
+node_modules/
+
+# CMake build files
 cmake_build/
 tensorflow/contrib/cmake/_build/
-.idea/**
-/build/
-[Bb]uild/
-/build_output/
+
+# TensorFlow generated files
 /tensorflow/core/util/version_info.cc
 /tensorflow/python/framework/fast_tensor_util.cpp
 /tensorflow/lite/gen/**
@@ -28,18 +79,15 @@ tensorflow/contrib/cmake/_build/
 /tensorflow/lite/tools/make/gen/**
 /api_init_files_list.txt
 /estimator_api_init_files_list.txt
-*.whl
-dist
-venv/
 
-# Android
-.gradle
+# Android development files
+.gradle/
 .idea
 *.iml
 local.properties
-gradleBuild
+gradleBuild/
 
-# iOS
+# iOS development files
 *.pbxproj
 *.xcworkspace
 /*.podspec
@@ -50,5 +98,10 @@ gradleBuild
 /tensorflow/lite/examples/ios/simple/data/*.tflite
 /tensorflow/lite/examples/ios/simple/data/*.txt
 Podfile.lock
-Pods
-xcuserdata
+Pods/
+xcuserdata/
+
+# Local environment and secret configuration
+.env
+.env.*
+!.env.example

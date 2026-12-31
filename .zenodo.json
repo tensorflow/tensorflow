@@ -1,5 +1,6 @@
+
 {
-    "description": "TensorFlow is an end-to-end open source platform for machine learning. It has a comprehensive, flexible ecosystem of tools, libraries, and community resources that lets researchers push the state-of-the-art in ML and developers easily build and deploy ML-powered applications.",
+    "description": "TensorFlow is an end-to-end, open-source machine learning platform developed by the TensorFlow team. It provides a comprehensive and flexible ecosystem of tools, libraries, APIs, and community resources for building, training, evaluating, and deploying machine learning and deep learning models. TensorFlow supports applications across research, computer vision, natural language processing, data analysis, and artificial intelligence. Its flexible architecture enables developers and researchers to create scalable ML solutions for desktops, servers, cloud environments, and mobile devices.",
     "license": "Apache-2.0",
     "title": "TensorFlow",
     "upload_type": "software",
@@ -9,5 +10,6 @@
         }
     ],
     "access_right": "open",
-    "notes": "Specific TensorFlow versions can be found in the \"Versions\" list on the right side of this page.<br>See the full list of authors <a href=\"https://github.com/tensorflow/tensorflow/graphs/contributors\">on GitHub</a>."
+    "notes": "TensorFlow is distributed as open-source software under the Apache License 2.0. Different TensorFlow releases and version-specific information are available in the Versions section of this repository. For the complete list of contributors and project authors, visit https://github.com/tensorflow/tensorflow/graphs/contributors. Official documentation, installation instructions, tutorials, and examples are available at https://www.tensorflow.org/. The source code and development history can be explored at https://github.com/tensorflow/tensorflow."
 }
+

@@ -1,3 +1,4 @@
+
 # Copyright 2026 The TensorFlow Authors. All Rights Reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -13,21 +14,40 @@
 # limitations under the License.
 # ==============================================================================
 
+# Make all targets in this package accessible to other packages.
 package(default_visibility = ["//visibility:public"])
 
-licenses(["notice"])  # Apache 2.0
+# Declare the Apache 2.0 license notice.
+licenses(["notice"])
 
+# Collect all model-related files while excluding unnecessary files.
 filegroup(
     name = "model_files",
     srcs = glob(
-        [
-            "**/*",
-        ],
+        ["**/*"],
         exclude = [
+            # Bazel configuration files
             "**/BUILD",
+            "**/BUILD.bazel",
             "**/WORKSPACE",
+            "**/WORKSPACE.bazel",
+            "**/MODULE.bazel",
+
+            # License and documentation files
             "**/LICENSE",
+            "**/LICENSE.txt",
+
+            # Compressed archives
             "**/*.zip",
+            "**/*.tar",
+            "**/*.tar.gz",
+            "**/*.tgz",
+            "**/*.7z",
+            "**/*.rar",
+
+            # Python cache files
+            "**/*.pyc",
+            "**/__pycache__/**",
         ],
     ),
 )
