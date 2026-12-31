@@ -6745,6 +6745,224 @@ absl::Status EvaluateConvolutionWithLiterals(
   return result->PopulateParallel<ElementwiseT>(func);
 }
 
+// Evaluates an F32 convolution (including narrower floats promoted to F32)
+// using tiled im2col and HloEvaluator::MatmulArray2D. Returns false when the
+// fast path does not apply (zero-sized shapes, dimensions exceeding `int`, or
+// padded/dilated inputs paired with non-finite kernel elements where
+// 0 * NaN/Inf would differ from skipping masked positions).
+bool TryEvaluateConvolutionF32Matmul(const HloInstruction* conv,
+                                     const Literal& lhs_literal,
+                                     const Literal& rhs_literal,
+                                     const DimensionVector& lhs_dim_multipliers,
+                                     const DimensionVector& rhs_dim_multipliers,
+                                     const DimensionVector& out_dim_multipliers,
+                                     Literal* result) {
+  const Shape& lhs_shape = lhs_literal.shape();
+  const Shape& rhs_shape = rhs_literal.shape();
+  const Shape& out_shape = result->shape();
+  if (ShapeUtil::IsZeroElementArray(lhs_shape) ||
+      ShapeUtil::IsZeroElementArray(rhs_shape) ||
+      ShapeUtil::IsZeroElementArray(out_shape)) {
+    return false;
+  }
+  const int64_t feature_group_count = conv->feature_group_count();
+  const int64_t batch_group_count = conv->batch_group_count();
+  const ConvolutionDimensionNumbers& dnums =
+      conv->convolution_dimension_numbers();
+  const Window& window = conv->window();
+  const int64_t num_spatial_dims = window.dimensions_size();
+
+  const int64_t in_b_dim = dnums.input_batch_dimension();
+  const int64_t in_z_dim = dnums.input_feature_dimension();
+  const int64_t ker_iz_dim = dnums.kernel_input_feature_dimension();
+  const int64_t ker_oz_dim = dnums.kernel_output_feature_dimension();
+  const int64_t out_b_dim = dnums.output_batch_dimension();
+  const int64_t out_z_dim = dnums.output_feature_dimension();
+
+  const int64_t out_b_size = out_shape.dimensions(out_b_dim);
+  const int64_t out_z_size = rhs_shape.dimensions(ker_oz_dim);
+  const int64_t group_count = std::max(feature_group_count, batch_group_count);
+  const int64_t ic = lhs_shape.dimensions(in_z_dim) / feature_group_count;
+  const int64_t oc = out_z_size / group_count;
+
+  constexpr int64_t kMaxLhsTileElems = 1 << 20;  // 4 MiB per im2col tile.
+  constexpr int64_t kMaxOutTileElems = 4 << 20;  // 16 MiB per output tile.
+  constexpr int64_t kMaxInt = std::numeric_limits<int>::max();
+
+  struct SpatialDim {
+    int64_t lhs_size;
+    int64_t lhs_stride;
+    int64_t ker_size;
+    int64_t rhs_stride;
+    int64_t out_size;
+    int64_t out_stride;
+    int64_t stride;
+    int64_t pad_low;
+    int64_t base_dil;
+    int64_t win_dil;
+    bool reverse;
+  };
+  absl::InlinedVector<SpatialDim, 3> spatial(num_spatial_dims);
+  int64_t out_spatial_total = 1;
+  int64_t ker_spatial_total = 1;
+  bool maybe_oob = false;
+  for (int64_t d = 0; d < num_spatial_dims; ++d) {
+    const int64_t in_d = dnums.input_spatial_dimensions(d);
+    const int64_t ker_d = dnums.kernel_spatial_dimensions(d);
+    const int64_t out_d = dnums.output_spatial_dimensions(d);
+    const WindowDimension& wd = window.dimensions(d);
+    const int64_t lhs_size = lhs_shape.dimensions(in_d);
+    const int64_t ker_size = rhs_shape.dimensions(ker_d);
+    const int64_t out_size = out_shape.dimensions(out_d);
+    maybe_oob |=
+        wd.padding_low() > 0 || wd.padding_high() > 0 || wd.base_dilation() > 1;
+    spatial[d] = {lhs_size,
+                  lhs_dim_multipliers[in_d],
+                  ker_size,
+                  rhs_dim_multipliers[ker_d],
+                  out_size,
+                  out_dim_multipliers[out_d],
+                  wd.stride(),
+                  wd.padding_low(),
+                  wd.base_dilation(),
+                  wd.window_dilation(),
+                  wd.window_reversal()};
+    out_spatial_total *= out_size;
+    ker_spatial_total *= ker_size;
+  }
+
+  const int64_t total_rows = out_b_size * out_spatial_total;
+  const int64_t k = ker_spatial_total * ic;
+  if (oc > kMaxInt || k > kMaxInt) {
+    return false;
+  }
+  const int64_t m_tile_cap = std::min<int64_t>(
+      total_rows, std::max<int64_t>(1, std::min(kMaxLhsTileElems / k,
+                                                kMaxOutTileElems / oc)));
+
+  const absl::Span<const float> lhs_data = lhs_literal.data<float>();
+  const absl::Span<const float> rhs_data = rhs_literal.data<float>();
+  const absl::Span<float> out_data = result->data<float>();
+  if (maybe_oob &&
+      absl::c_any_of(rhs_data, [](float v) { return !std::isfinite(v); })) {
+    return false;
+  }
+
+  const int64_t lhs_b_stride = lhs_dim_multipliers[in_b_dim];
+  const int64_t lhs_z_stride = lhs_dim_multipliers[in_z_dim];
+  const int64_t rhs_iz_stride = rhs_dim_multipliers[ker_iz_dim];
+  const int64_t rhs_oz_stride = rhs_dim_multipliers[ker_oz_dim];
+  const int64_t out_b_stride = out_dim_multipliers[out_b_dim];
+  const int64_t out_z_stride = out_dim_multipliers[out_z_dim];
+
+  auto bump_coords = [&](absl::Span<int64_t> coords, bool is_kernel) {
+    for (int64_t d = num_spatial_dims - 1; d >= 0; --d) {
+      const int64_t limit =
+          is_kernel ? spatial[d].ker_size : spatial[d].out_size;
+      if (++coords[d] < limit) {
+        return true;
+      }
+      coords[d] = 0;
+    }
+    return false;
+  };
+
+  Array2D<float> rhs_mat(k, oc);
+  std::vector<int64_t> out_row_bases(m_tile_cap);
+  absl::InlinedVector<int64_t, 3> os_coords(num_spatial_dims, 0);
+  absl::InlinedVector<int64_t, 3> ks_coords(num_spatial_dims, 0);
+
+  for (int64_t g = 0; g < group_count; ++g) {
+    const int64_t fg = feature_group_count > 1 ? g : 0;
+    const int64_t bg = batch_group_count > 1 ? g : 0;
+    const int64_t lhs_group_base =
+        bg * out_b_size * lhs_b_stride + fg * ic * lhs_z_stride;
+    const int64_t out_z_base = g * oc;
+
+    for (int64_t ks = 0; ks < ker_spatial_total; ++ks) {
+      int64_t rhs_spatial_off = 0;
+      for (int64_t d = 0; d < num_spatial_dims; ++d) {
+        const SpatialDim& sd = spatial[d];
+        const int64_t ki =
+            sd.reverse ? (sd.ker_size - 1 - ks_coords[d]) : ks_coords[d];
+        rhs_spatial_off += ki * sd.rhs_stride;
+      }
+      const int64_t rhs_base = rhs_spatial_off + out_z_base * rhs_oz_stride;
+      for (int64_t iz = 0; iz < ic; ++iz) {
+        StridedCopy(rhs_mat.data() + (ks * ic + iz) * oc, 1,
+                    rhs_data.data() + rhs_base + iz * rhs_iz_stride,
+                    rhs_oz_stride, oc);
+      }
+      bump_coords(absl::MakeSpan(ks_coords), /*is_kernel=*/true);
+    }
+
+    int64_t ob = 0;
+    for (int64_t row_start = 0; row_start < total_rows;
+         row_start += m_tile_cap) {
+      const int64_t m_tile = std::min(m_tile_cap, total_rows - row_start);
+      Array2D<float> tile(m_tile, k);
+      if (maybe_oob) {
+        std::fill_n(tile.data(), m_tile * k, 0.0f);
+      }
+
+      for (int64_t r = 0; r < m_tile; ++r) {
+        int64_t out_spatial_off = 0;
+        for (int64_t d = 0; d < num_spatial_dims; ++d) {
+          out_spatial_off += os_coords[d] * spatial[d].out_stride;
+        }
+        out_row_bases[r] =
+            ob * out_b_stride + out_spatial_off + out_z_base * out_z_stride;
+        const int64_t lhs_row_base = lhs_group_base + ob * lhs_b_stride;
+        float* tile_row = tile.data() + r * k;
+
+        for (int64_t ks = 0; ks < ker_spatial_total; ++ks) {
+          int64_t lhs_spatial_off = 0;
+          bool in_bounds = true;
+          for (int64_t d = 0; d < num_spatial_dims; ++d) {
+            const SpatialDim& sd = spatial[d];
+            int64_t u = os_coords[d] * sd.stride - sd.pad_low +
+                        ks_coords[d] * sd.win_dil;
+            if (u < 0) {
+              in_bounds = false;
+              break;
+            }
+            if (sd.base_dil > 1) {
+              if (u % sd.base_dil != 0) {
+                in_bounds = false;
+                break;
+              }
+              u /= sd.base_dil;
+            }
+            if (u >= sd.lhs_size) {
+              in_bounds = false;
+              break;
+            }
+            lhs_spatial_off += u * sd.lhs_stride;
+          }
+          if (in_bounds) {
+            StridedCopy(tile_row + ks * ic, 1,
+                        lhs_data.data() + lhs_row_base + lhs_spatial_off,
+                        lhs_z_stride, ic);
+          }
+          bump_coords(absl::MakeSpan(ks_coords), /*is_kernel=*/true);
+        }
+
+        if (!bump_coords(absl::MakeSpan(os_coords), /*is_kernel=*/false)) {
+          ++ob;
+        }
+      }
+
+      std::unique_ptr<Array2D<float>> out_tile =
+          HloEvaluator::MatmulArray2D(tile, rhs_mat);
+      for (int64_t r = 0; r < m_tile; ++r) {
+        StridedCopy(out_data.data() + out_row_bases[r], out_z_stride,
+                    out_tile->data() + r * oc, 1, oc);
+      }
+    }
+  }
+  return true;
+}
+
 template <typename ReturnT, typename ElementwiseT = ReturnT>
 absl::Status EvaluateDotSlowPathWithLiterals(
     const HloInstruction* dot, const Literal& lhs_literal,
@@ -7243,51 +7461,6 @@ absl::Status HloEvaluator::HandleConvolution(const HloInstruction* conv) {
   const PrimitiveType result_type = result_shape.element_type();
   const PrimitiveType elementwise_type =
       GetElementwisePrimitiveType(result_type);
-  const int64_t feature_group_count = conv->feature_group_count();
-  const int64_t batch_group_count = conv->batch_group_count();
-
-  if (elementwise_type == F32) {
-    auto is_row_major_r2 = [](const Shape& s) {
-      return s.dimensions().size() == 2 &&
-             (!s.has_layout() ||
-              LayoutUtil::IsMonotonicWithDim0Major(s.layout()));
-    };
-
-    if (trace_mac_handler_ == nullptr && feature_group_count == 1 &&
-        batch_group_count == 1 && num_spatial_dims == 0 &&
-        dnums.input_batch_dimension() == 0 &&
-        dnums.input_feature_dimension() == 1 &&
-        dnums.kernel_input_feature_dimension() == 0 &&
-        dnums.kernel_output_feature_dimension() == 1 &&
-        dnums.output_batch_dimension() == 0 &&
-        dnums.output_feature_dimension() == 1 &&
-        is_row_major_r2(eval_lhs_shape) && is_row_major_r2(eval_rhs_shape) &&
-        is_row_major_r2(result_shape)) {
-      const int64_t m = eval_lhs_shape.dimensions(0);
-      const int64_t k = eval_lhs_shape.dimensions(1);
-      const int64_t n = eval_rhs_shape.dimensions(1);
-
-      if (m > 0 && k > 0 && n > 0) {
-        Literal lhs_f32 = lhs_literal_ptr->Convert(F32).value();
-        Literal rhs_f32 = rhs_literal_ptr->Convert(F32).value();
-
-        Array2D<float> lhs_array(m, k);
-        lhs_array.SetValues(lhs_f32.data<float>());
-        Array2D<float> rhs_array(k, n);
-        rhs_array.SetValues(rhs_f32.data<float>());
-
-        std::unique_ptr<Array2D<float>> result_array =
-            HloEvaluator::MatmulArray2D(lhs_array, rhs_array);
-
-        Literal result_f32(ShapeUtil::MakeShape(F32, {m, n}));
-        result_f32.PopulateR2FromArray2D(*result_array);
-
-        SetEvaluatedLiteralFor(
-            conv, std::move(result_f32).Convert(result_type).value());
-        return absl::OkStatus();
-      }
-    }
-  }
 
   std::optional<Literal> elementwise_lhs;
   if (result_type != elementwise_type) {
@@ -7302,30 +7475,34 @@ absl::Status HloEvaluator::HandleConvolution(const HloInstruction* conv) {
     rhs_literal_ptr = &elementwise_rhs.value();
   }
 
-  std::vector<int64_t> window_dimension_sizes;
-  window_dimension_sizes.reserve(num_spatial_dims);
-  for (auto i : dnums.kernel_spatial_dimensions()) {
-    window_dimension_sizes.push_back(
-        ShapeUtil::GetDimension(eval_rhs_shape, i));
-  }
-
-  const Shape window_shape =
-      ShapeUtil::MakeShape(elementwise_type, window_dimension_sizes);
-
   DimensionVector lhs_dim_multipliers = MakeDimMultipliers(eval_lhs_shape);
   DimensionVector rhs_dim_multipliers = MakeDimMultipliers(eval_rhs_shape);
 
   Literal eval_result(
       ShapeUtil::ChangeElementType(result_shape, elementwise_type));
-  ABSL_RETURN_IF_ERROR(ElementwiseTypeSwitch(
-      [&](auto primitive_type_constant) -> absl::Status {
-        using ElementwiseT = NativeTypeOf<primitive_type_constant>;
-        return EvaluateConvolutionWithLiterals<ElementwiseT>(
-            conv, *lhs_literal_ptr, *rhs_literal_ptr, window_shape,
-            lhs_dim_multipliers, rhs_dim_multipliers, result_type,
-            trace_mac_handler_, &eval_result);
-      },
-      elementwise_type));
+  if (elementwise_type != F32 || trace_mac_handler_ != nullptr ||
+      !TryEvaluateConvolutionF32Matmul(conv, *lhs_literal_ptr, *rhs_literal_ptr,
+                                       lhs_dim_multipliers, rhs_dim_multipliers,
+                                       MakeDimMultipliers(eval_result.shape()),
+                                       &eval_result)) {
+    std::vector<int64_t> window_dimension_sizes;
+    window_dimension_sizes.reserve(num_spatial_dims);
+    for (auto i : dnums.kernel_spatial_dimensions()) {
+      window_dimension_sizes.push_back(
+          ShapeUtil::GetDimension(eval_rhs_shape, i));
+    }
+    const Shape window_shape =
+        ShapeUtil::MakeShape(elementwise_type, window_dimension_sizes);
+    ABSL_RETURN_IF_ERROR(ElementwiseTypeSwitch(
+        [&](auto primitive_type_constant) -> absl::Status {
+          using ElementwiseT = NativeTypeOf<primitive_type_constant>;
+          return EvaluateConvolutionWithLiterals<ElementwiseT>(
+              conv, *lhs_literal_ptr, *rhs_literal_ptr, window_shape,
+              lhs_dim_multipliers, rhs_dim_multipliers, result_type,
+              trace_mac_handler_, &eval_result);
+        },
+        elementwise_type));
+  }
   if (result_type != elementwise_type) {
     ABSL_ASSIGN_OR_RETURN(eval_result, eval_result.Convert(result_type));
   }

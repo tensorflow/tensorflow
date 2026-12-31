@@ -15,6 +15,7 @@ limitations under the License.
 #include "xla/hlo/evaluator/hlo_evaluator.h"
 
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <complex>
 #include <cstdint>
@@ -9548,6 +9549,131 @@ TEST_F(HloEvaluatorTest, SimpleConvTraced) {
   };
 
   EXPECT_EQ(macs_traced, macs_expected);
+}
+
+TEST_F(HloEvaluatorTest, ConvolutionF32MatmulFastPath) {
+  auto check_parity = [this](absl::string_view hlo,
+                             bool exact) -> absl::StatusOr<Literal> {
+    ABSL_ASSIGN_OR_RETURN(m_, ParseAndReturnVerifiedModule(hlo));
+    HloEvaluator fast_eval;
+    ABSL_ASSIGN_OR_RETURN(Literal fast_res, fast_eval.Evaluate(*m_, {}));
+    HloEvaluator ref_eval;
+    std::atomic<int64_t> macs = 0;
+    ref_eval.set_trace_mac_handler([&macs](int64_t, int64_t, int64_t) {
+      macs.fetch_add(1, std::memory_order_relaxed);
+    });
+    ABSL_ASSIGN_OR_RETURN(Literal ref_res, ref_eval.Evaluate(*m_, {}));
+    EXPECT_GT(macs.load(std::memory_order_relaxed), 0);
+    if (exact) {
+      EXPECT_TRUE(LiteralTestUtil::Equal(ref_res, fast_res));
+    } else {
+      EXPECT_TRUE(LiteralTestUtil::Near(ref_res, fast_res, ErrorSpec(1e-4)));
+    }
+    return fast_res;
+  };
+
+  // 2D BF16 feature grouped conv with strides, padding, dilations, reversal,
+  // and non default layouts and dimension labels.
+  ASSERT_OK(check_parity(R"hlo(
+    HloModule conv2d_grouped
+    ENTRY main {
+      a = s32[2,4,3,3] iota(), iota_dimension=3
+      b = s32[2,4,3,3] iota(), iota_dimension=1
+      c0 = s32[2,4,3,3] iota(), iota_dimension=0
+      ab = s32[2,4,3,3] add(a, b)
+      sum = s32[2,4,3,3] add(ab, c0)
+      lhs = bf16[2,4,3,3]{1,3,0,2} convert(sum)
+      ra = s32[2,2,2,6] iota(), iota_dimension=3
+      rb = s32[2,2,2,6] iota(), iota_dimension=2
+      rc = s32[2,2,2,6] iota(), iota_dimension=0
+      rsum = s32[2,2,2,6] add(add(ra, rb), rc)
+      rhs = bf16[2,2,2,6]{0,2,3,1} convert(rsum)
+      ROOT c = bf16[6,4,2,2]{2,0,3,1} convolution(lhs, rhs),
+          window={size=2x2 stride=2x1 pad=1_2x0_1 lhs_dilate=2x1 rhs_dilate=1x2
+                  rhs_reversal=1x0},
+          dim_labels=bf01_01io->f01b, feature_group_count=2
+    }
+  )hlo",
+                         /*exact=*/true));
+
+  // 3D F32 batch grouped conv with negative and positive padding.
+  ASSERT_OK(check_parity(R"hlo(
+    HloModule conv3d_batch_grouped
+    ENTRY main {
+      a = s32[4,2,3,3,2] iota(), iota_dimension=2
+      b = s32[4,2,3,3,2] iota(), iota_dimension=0
+      sum = s32[4,2,3,3,2] add(a, b)
+      lhs = f32[4,2,3,3,2]{3,1,4,0,2} convert(sum)
+      rhs_i = s32[6,2,2,2,1] iota(), iota_dimension=0
+      rhs = f32[6,2,2,2,1]{4,0,2,1,3} convert(rhs_i)
+      ROOT c = f32[2,6,1,3,2]{1,4,0,3,2} convolution(lhs, rhs),
+          window={size=2x2x1 pad=-1_0x0_1x1_-1},
+          dim_labels=bf012_oi012->bf012, batch_group_count=2
+    }
+  )hlo",
+                         /*exact=*/false));
+
+  // 0D spatial grouped conv with column major layouts.
+  ASSERT_OK(check_parity(R"hlo(
+    HloModule conv0d_grouped
+    ENTRY main {
+      lhs = f32[2,4]{0,1} constant({{1, 2, 3, 4}, {5, 6, 7, 8}})
+      rhs = f32[2,6]{0,1} constant({{1, 2, 3, 4, 5, 6}, {7, 8, 9, 10, 11, 12}})
+      ROOT c = f32[2,6]{0,1} convolution(lhs, rhs),
+          dim_labels=bf_io->bf, feature_group_count=2
+    }
+  )hlo",
+                         /*exact=*/true));
+
+  // Padded conv with non finite kernel weights must skip masked positions
+  // instead of computing 0 * NaN or 0 * Inf.
+  ASSERT_OK_AND_ASSIGN(Literal nonfinite, check_parity(R"hlo(
+    HloModule conv1d_nonfinite_rhs
+    ENTRY main {
+      lhs = f32[1,1,1] constant({{{3.0}}})
+      rhs = f32[1,1,3] constant({{{nan, 2.0, inf}}})
+      ROOT c = f32[1,1,1] convolution(lhs, rhs),
+          window={size=3 pad=1_1}, dim_labels=bf0_oi0->bf0
+    }
+  )hlo",
+                                                       /*exact=*/true));
+  EXPECT_EQ(nonfinite.Get<float>({0, 0, 0}), 6.0f);
+
+  // Asymmetric low padding (`pad=1_-1`) with a NaN kernel exercises the
+  // `padding_low() > 0` check on its own.
+  ASSERT_OK_AND_ASSIGN(Literal low_pad_nan, check_parity(R"hlo(
+    HloModule conv1d_low_pad_nonfinite_rhs
+    ENTRY main {
+      lhs = f32[1,1,2] constant({{{3.0, 3.0}}})
+      rhs = f32[1,1,1] constant({{{nan}}})
+      ROOT c = f32[1,1,2] convolution(lhs, rhs),
+          window={size=1 pad=1_-1}, dim_labels=bf0_oi0->bf0
+    }
+  )hlo",
+                                                         /*exact=*/true));
+  EXPECT_EQ(low_pad_nan.Get<float>({0, 0, 0}), 0.0f);
+  EXPECT_TRUE(std::isnan(low_pad_nan.Get<float>({0, 0, 1})));
+
+  // Exceeds `m_tile_cap` (1365 for k = 768) with padding so batch/spatial
+  // carry over and `tail_tile` (35 rows) are exercised.
+  ASSERT_OK(check_parity(R"hlo(
+    HloModule conv1d_multi_tile
+    ENTRY main {
+      a = s32[2,256,700] iota(), iota_dimension=2
+      b = s32[2,256,700] iota(), iota_dimension=1
+      c0 = s32[2,256,700] iota(), iota_dimension=0
+      sum = s32[2,256,700] add(add(a, b), c0)
+      seven = s32[2,256,700] broadcast(s32[] constant(7)), dimensions={}
+      lhs = f32[2,256,700] convert(remainder(sum, seven))
+      r0 = s32[2,256,3] iota(), iota_dimension=1
+      r1 = s32[2,256,3] iota(), iota_dimension=2
+      five = s32[2,256,3] broadcast(s32[] constant(5)), dimensions={}
+      rhs = f32[2,256,3] convert(remainder(add(r0, r1), five))
+      ROOT c = f32[2,2,700] convolution(lhs, rhs),
+          window={size=3 pad=1_1}, dim_labels=bf0_oi0->bf0
+    }
+  )hlo",
+                         /*exact=*/true));
 }
 
 TEST_F(HloEvaluatorTest, Simple4x4Conv2DWith2x2KernelNoOutputLayout) {
