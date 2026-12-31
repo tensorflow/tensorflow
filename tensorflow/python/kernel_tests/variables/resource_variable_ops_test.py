@@ -1901,7 +1901,7 @@ class ResourceVariableOpsTest(test_util.TensorFlowTestCase,
 
   @test_util.run_in_graph_and_eager_modes
   def testHandleNamePreservedThroughPackAndUnpack(self):
-    v = resource_variable_ops.ResourceVariable(1.)
+    v = resource_variable_ops.ResourceVariable(1., name="var10")
     self.evaluate(v.initializer)
     expected_handle_name = v._handle_name
     reconstructed_v = nest.pack_sequence_as(

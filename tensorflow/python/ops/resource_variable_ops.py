@@ -2261,7 +2261,7 @@ class ResourceVariable(BaseResourceVariable, composite_tensor.CompositeTensor):
       handle_data_util.set_handle_data(handle, handle_data)
     # pylint: disable=protected-access
     if hasattr(handle, "_name") and isinstance(handle._name, str):
-      handle_name = handle._name.rstrip(":0")
+      handle_name = handle._name.removesuffix(":0")
     else:
       handle_name = None
     # pylint: enable=protected-access
