@@ -314,6 +314,8 @@ class SavedModelLoaderTest(test.TestCase, parameterized.TestCase):
         "../variables/variables.index",
         "sub/../../etc/passwd",
         "sub\\..\\..\\etc\\passwd",
+        "sub/.. /vocab.txt",
+        "sub/.. .",
         "gs://bucket/secret",
         "file:///etc/passwd",
     ):

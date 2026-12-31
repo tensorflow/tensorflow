@@ -101,9 +101,15 @@ def validate_asset_filename(filename):
         "drive-qualified paths are not allowed."
     )
   parts = [p for p in name.replace("\\", "/").split("/") if p]
-  if not parts or all(p == "." for p in parts) or any(p == ".." for p in parts):
+  if not parts or all(p == "." for p in parts):
     raise ValueError(
         f"Invalid SavedModel asset filename {name!r}: parent directory "
         "traversal is not allowed."
     )
+  for p in parts:
+    if not p.rstrip(" .") and p.count(".") >= 2:
+      raise ValueError(
+          f"Invalid SavedModel asset filename {name!r}: parent directory "
+          "traversal is not allowed."
+      )
   return filename
