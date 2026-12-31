@@ -1632,6 +1632,63 @@ class LSTMTest(test.TestCase):
         )
 
   @test_util.run_in_graph_and_eager_modes
+  def testBlockLSTMPadsAllOutputsWithZeros(self):
+    timelen, batch_size, input_size, cell_size = 4, 2, 3, 5
+    x = constant_op.constant(
+        0.1, shape=[timelen, batch_size, input_size], dtype=dtypes.float32
+    )
+    cs_prev = constant_op.constant(
+        0.1, shape=[batch_size, cell_size], dtype=dtypes.float32
+    )
+    h_prev = constant_op.constant(
+        0.1, shape=[batch_size, cell_size], dtype=dtypes.float32
+    )
+    w = constant_op.constant(
+        0.1, shape=[input_size + cell_size, 4 * cell_size], dtype=dtypes.float32
+    )
+    wci = constant_op.constant(0.1, shape=[cell_size], dtype=dtypes.float32)
+    wcf = constant_op.constant(0.1, shape=[cell_size], dtype=dtypes.float32)
+    wco = constant_op.constant(0.1, shape=[cell_size], dtype=dtypes.float32)
+    b = constant_op.constant(0.1, shape=[4 * cell_size], dtype=dtypes.float32)
+    output_names = ["i", "cs", "f", "o", "ci", "co", "h"]
+
+    def run(seq_len_max):
+      return self.evaluate(
+          gen_rnn_ops.BlockLSTM(
+              seq_len_max=constant_op.constant(
+                  seq_len_max, dtype=dtypes.int64
+              ),
+              x=x,
+              cs_prev=cs_prev,
+              h_prev=h_prev,
+              w=w,
+              wci=wci,
+              wcf=wcf,
+              wco=wco,
+              b=b,
+              forget_bias=0.0,
+              cell_clip=-1.0,
+              use_peephole=False,
+          )
+      )
+
+    # The op allocates all seven outputs uninitialized and only writes the
+    # timesteps below seq_len_max, so the padded suffix must be zeroed
+    # explicitly. Repeat the padded call so a stale allocation shows up even
+    # if the first allocation happens to be zero.
+    full = run(timelen)
+    for seq_len_max in [0, 2, timelen]:
+      expected_suffix = np.zeros(
+          (timelen - seq_len_max, batch_size, cell_size), np.float32
+      )
+      for _ in range(8):
+        outputs = run(seq_len_max)
+        for name, actual, ref in zip(output_names, outputs, full):
+          self.assertEqual(actual.shape, ref.shape, name)
+          self.assertAllClose(actual[:seq_len_max], ref[:seq_len_max])
+          self.assertAllEqual(actual[seq_len_max:], expected_suffix, msg=name)
+
+  @test_util.run_in_graph_and_eager_modes
   def testBlockLSTMGradSeqLenMaxBounds(self):
     timelen, batch_size, input_size, cell_size = 4, 2, 3, 5
     x = constant_op.constant(

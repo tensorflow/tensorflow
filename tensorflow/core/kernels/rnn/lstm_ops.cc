@@ -1111,13 +1111,13 @@ class BlockLSTMOp : public OpKernel {
     }
 
     if (seq_len_max < timelen) {
-      Tensor cs_tensor = cs_out->Slice(seq_len_max, timelen);
-      Tensor h_tensor = h_out->Slice(seq_len_max, timelen);
-
-      functor::TensorUnalignedZero<Device, T>()(device,
-                                                cs_tensor.unaligned_flat<T>());
-      functor::TensorUnalignedZero<Device, T>()(device,
-                                                h_tensor.unaligned_flat<T>());
+      // All seven outputs are padded with zeros beyond seq_len_max.
+      Tensor* outputs[] = {i_out, cs_out, f_out, o_out, ci_out, co_out, h_out};
+      for (Tensor* out : outputs) {
+        Tensor suffix = out->Slice(seq_len_max, timelen);
+        functor::TensorUnalignedZero<Device, T>()(
+            device, suffix.unaligned_flat<T>());
+      }
     }
   }
 
