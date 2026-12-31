@@ -212,15 +212,27 @@ top level tensorflow directory.
 
 #### Running sanity check
 
-If you have Docker installed on your system, you can perform a sanity check on
-your changes by running the command:
+If you have Docker installed on a Linux x86_64 system, you can perform a sanity
+check on your changes by running the following command from the root of your
+TensorFlow checkout:
 
 ```bash
-tensorflow/tools/ci_build/ci_build.sh CPU tensorflow/tools/ci_build/ci_sanity.sh
+TFCI=py313,linux_x86,public_cache,disk_cache ci/official/code_check_full.sh
 ```
 
-This will catch most license, Python coding style and BUILD file issues that
-may exist in your changes.
+This runs the same code checks as TensorFlow's CI inside the ML Build Docker
+container. They verify the pip package's licenses and dependencies (including
+that it doesn't depend on CUDA), check that all `tensorflow.org/code` links
+point to real files, check for files that would be duplicates on Windows, run
+`bazel build --nobuild` and `bazel query` over TensorFlow to catch BUILD file
+errors, and run the API compatibility test to catch unexpected changes to the
+TensorFlow API.
+
+**Note:** The script starts a Docker container named `tf` and leaves it
+running. Later runs reuse that container, including its image, environment, and
+the checkout it mounted, so changes to `TFCI` may not take effect. A run from
+another checkout still runs in the first one and may fail to write outputs.
+Remove it with `docker rm -f tf` before you change `TFCI` or switch checkouts.
 
 #### Running unit tests
 
@@ -229,23 +241,22 @@ There are two ways to run TensorFlow unit tests.
 1.  Using tools and libraries installed directly on your system.
 
     Refer to the
-    [CPU-only developer Dockerfile](https://github.com/tensorflow/tensorflow/blob/master/tensorflow/tools/dockerfiles/dockerfiles/devel-cpu.Dockerfile)
-    and
-    [GPU developer Dockerfile](https://github.com/tensorflow/tensorflow/blob/master/tensorflow/tools/dockerfiles/dockerfiles/devel-gpu.Dockerfile)
-    for the required packages. Alternatively, use the said
-    [tensorflow/build Docker images](https://hub.docker.com/r/tensorflow/build)
-    (`tensorflow/tensorflow:devel` and `tensorflow/tensorflow:devel-gpu` are no
-    longer supported for development). Use TF SIG Build Dockerfiles in
-    development to avoid installing the packages directly on your system (in
-    which case remember to change the directory from `/root` to `/tensorflow`
-    once you get into the running container so `bazel` can find the `tensorflow`
-    workspace).
+    [ML Build Dockerfile](https://github.com/tensorflow/tensorflow/blob/master/ci/official/containers/ml_build/Dockerfile)
+    used by TensorFlow's official CI for the required packages. Alternatively,
+    use the prebuilt ML Build Docker image to avoid installing the packages
+    directly on your system (`tensorflow/tensorflow:devel` and
+    `tensorflow/tensorflow:devel-gpu` are no longer supported for development).
 
-    you can do this by using the following command. As an example-
+    For example, on Linux x86_64, run the following command from the root of
+    your TensorFlow checkout (on Linux ARM64, use the `ml-build-arm64:latest`
+    image instead):
 
     ```bash
-    docker run -it --rm -v $PWD:/tmp -w /tmp tensorflow/build:2.15-python3.10
+    docker run -it --rm -v "$PWD:/tensorflow" -w /tensorflow \
+      us-docker.pkg.dev/ml-oss-artifacts-published/ml-public-container/ml-build:latest
     ```
+
+    To run the tests on the GPU, add `--gpus all` to the `docker run` command.
 
     Once you have the packages installed, you can run a specific unit test in
     bazel by doing as follows:
@@ -256,11 +267,12 @@ There are two ways to run TensorFlow unit tests.
 
     If the tests are to be run on the GPU:
 
-    *   For TensorFlow versions starting from v.2.18.0: Add the `cuda` option
-        flag.
+    *   For TensorFlow versions starting from v.2.18.0: Add the `cuda_clang`
+        option flag, which is what TensorFlow's official GPU CI uses (or
+        `cuda_nvcc` to compile CUDA kernels with NVCC instead of Clang).
 
         ```bash
-        export flags="--config=linux --config=cuda -k"
+        export flags="--config=linux --config=cuda_clang -k"
         ```
 
     *   For TensorFlow versions prior v.2.18.0: Add CUDA paths to
@@ -303,51 +315,41 @@ There are two ways to run TensorFlow unit tests.
 2.  Using [Docker](https://www.docker.com) and TensorFlow's CI scripts.
 
     ```bash
-    # Install Docker first, then this will build and run cpu tests
-    tensorflow/tools/ci_build/ci_build.sh CPU bazel test //tensorflow/...
+    # On Linux x86_64 with Docker installed, run this from the root of your
+    # TensorFlow checkout to build and run the CPU Python and C++ tests inside
+    # TensorFlow's CI container (it leaves a `tf` container running; remove it
+    # with `docker rm -f tf`)
+    TFCI=py313,linux_x86,public_cache,disk_cache ci/official/pycpp.sh
     ```
 
     See
-    [TensorFlow Builds](https://github.com/tensorflow/tensorflow/tree/master/tensorflow/tools/ci_build)
+    [TensorFlow's official CI scripts](https://github.com/tensorflow/tensorflow/tree/master/ci/official)
     for details.
 
 #### Running doctest for testable docstring
 
-There are two ways to test the code in the docstring locally:
+To test the code in docstrings against your local changes, including changes
+that only edit a docstring, you need to
+[build TensorFlow from source](https://www.tensorflow.org/install/source). Once
+you are set up to build from source, you can run the tests:
 
-1.  If you are only changing the docstring of a class/function/method, then you
-    can test it by passing that file's path to
-    [tf_doctest.py](https://www.tensorflow.org/code/tensorflow/tools/docs/tf_doctest.py).
-    For example:
+```bash
+bazel run //tensorflow/tools/docs:tf_doctest
+```
 
-    ```bash
-    python tf_doctest.py --file=<file_path>
-    ```
+or, to test a single module:
 
-    This will run it using your installed version of TensorFlow. To be sure
-    you're running the same code that you're testing:
+```bash
+bazel run //tensorflow/tools/docs:tf_doctest -- --module=ops.array_ops
+```
 
-    *   Use an up to date [tf-nightly](https://pypi.org/project/tf-nightly/)
-        `pip install -U tf-nightly`
-    *   Rebase your pull request onto a recent pull from
-        [TensorFlow's](https://github.com/tensorflow/tensorflow) master branch.
+The `--module` value is relative to `tensorflow.python` (or
+`tensorflow.lite.python`).
 
-2.  If you are changing the code and the docstring of a class/function/method,
-    then you will need to
-    [build TensorFlow from source](https://www.tensorflow.org/install/source).
-    Once you are setup to build from source, you can run the tests:
-
-    ```bash
-    bazel run //tensorflow/tools/docs:tf_doctest
-    ```
-
-    or
-
-    ```bash
-    bazel run //tensorflow/tools/docs:tf_doctest -- --module=ops.array_ops
-    ```
-
-    The `--module` is relative to `tensorflow.python`.
+**Note:** Running
+[tf_doctest.py](https://github.com/tensorflow/tensorflow/blob/master/tensorflow/tools/docs/tf_doctest.py)
+directly with `python` tests the docstrings of your installed TensorFlow
+package, not your local edits.
 
 #### Debug builds
 
@@ -357,7 +359,7 @@ optimizations, allowing you to use GDB or other debuggers to debug C++ code. For
 example, you can build the pip package with debugging information by running:
 
 ```bash
-bazel build --config=dbg //tensorflow/tools/pip_package:build_pip_package
+bazel build --config=dbg //tensorflow/tools/pip_package:wheel
 ```
 
 TensorFlow kernels and TensorFlow's dependencies are still not built with
@@ -369,7 +371,7 @@ you want to debug a kernel, you can compile specific files with `-g` using the
 op, which are in files starting with `identity_op`, you can run
 
 ```bash
-bazel build --config=dbg --per_file_copt=+tensorflow/core/kernels/identity_op.*@-g //tensorflow/tools/pip_package:build_pip_package
+bazel build --config=dbg --per_file_copt=+tensorflow/core/kernels/identity_op.*@-g //tensorflow/tools/pip_package:wheel
 ```
 
 Note that the `--config=dbg` option is not officially supported.
