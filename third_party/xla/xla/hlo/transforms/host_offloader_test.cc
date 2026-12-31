@@ -32,6 +32,7 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "xla/hlo/analysis/alias_info.h"
 #include "xla/hlo/ir/hlo_computation.h"
+#include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_module.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/testlib/hlo_hardware_independent_test_base.h"
@@ -4860,6 +4861,48 @@ ENTRY main {
   }
   EXPECT_EQ(host_memory_space_count, 1);
   EXPECT_EQ(default_memory_space_count, 1);
+}
+
+TEST_F(HostOffloaderTest,
+       PreExistingAllocateBufferMultipleUsersDuplicatedNonZeroTupleIndex) {
+  const absl::string_view hlo_string = R"hlo(
+HloModule module, entry_computation_layout={(f32[1,10], s32[])->(f32[1,10], f32[2,10])}
+
+ENTRY main {
+  p0 = f32[1,10] parameter(0)
+  p1 = s32[] parameter(1)
+  c0 = s32[] constant(0)
+  alloc = f32[2,10] custom-call(), custom_call_target="AllocateBuffer"
+  mth = f32[1,10] custom-call(p0), custom_call_target="MoveToHost"
+  tuple = (s32[], f32[2,10], f32[2,10]) tuple(p1, alloc, alloc)
+  gte1 = f32[2,10] get-tuple-element(tuple), index=1
+  add = f32[2,10] add(gte1, gte1)
+  gte2 = f32[2,10] get-tuple-element(tuple), index=2
+  dus = f32[2,10] dynamic-update-slice(gte2, mth, p1, c0)
+  ds = f32[1,10] dynamic-slice(dus, p1, c0), dynamic_slice_sizes={1,10}
+  mtd = f32[1,10] custom-call(ds), custom_call_target="MoveToDevice"
+  ROOT root_tuple = (f32[1,10], f32[2,10]) tuple(mtd, add)
+}
+)hlo";
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(hlo_string));
+  EXPECT_THAT(RunHostOffloader(module.get()), absl_testing::IsOkAndHolds(true));
+
+  const HloInstruction* tuple = FindInstruction(module.get(), "tuple");
+  ASSERT_NE(tuple, nullptr);
+  const HloInstruction* device_alloc = tuple->operand(1);
+  const HloInstruction* host_alloc = tuple->operand(2);
+  EXPECT_NE(device_alloc, host_alloc);
+  EXPECT_TRUE(device_alloc->IsCustomCall("AllocateBuffer"));
+  EXPECT_TRUE(host_alloc->IsCustomCall("AllocateBuffer"));
+  ASSERT_TRUE(device_alloc->shape().has_layout());
+  EXPECT_EQ(device_alloc->shape().layout().memory_space(),
+            Layout::kDefaultMemorySpace);
+  ASSERT_TRUE(host_alloc->shape().has_layout());
+  EXPECT_EQ(host_alloc->shape().layout().memory_space(),
+            Layout::kHostMemorySpace);
+  EXPECT_FALSE(HaveRemainingOffloadAnnotations(module.get()));
 }
 
 TEST_F(HostOffloaderTest, AutomaticHostComputeOffloadDisabled) {

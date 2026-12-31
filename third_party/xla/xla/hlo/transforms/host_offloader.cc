@@ -57,6 +57,7 @@ limitations under the License.
 #include "xla/shape.h"
 #include "xla/shape_tree.h"
 #include "xla/shape_util.h"
+#include "xla/status_macros.h"
 #include "xla/util.h"
 #include "xla/xla_data.pb.h"
 
@@ -1045,9 +1046,13 @@ absl::Status HostOffloader::CreateAllocateBufferForDynamicUpdateSlice(
                 "We do not yet support adjusting AllocateBuffer when it "
                 "appears in multiple operand indices unless in a tuple.");
           }
-          int operand_index = 0;
-          if (instruction->opcode() == HloOpcode::kTuple) {
+          int64_t operand_index = operand_indices[0];
+          if (previous_instruction_and_shape->instruction->opcode() ==
+              HloOpcode::kTuple) {
+            TF_RET_CHECK(!previous_instruction_and_shape->shape_index.empty());
             operand_index = previous_instruction_and_shape->shape_index.front();
+            TF_RET_CHECK(previous_instruction_and_shape->instruction->operand(
+                             operand_index) == instruction);
           }
           HloInstruction* new_allocate_buffer =
               instruction->parent()->AddInstruction(
@@ -1057,7 +1062,7 @@ absl::Status HostOffloader::CreateAllocateBufferForDynamicUpdateSlice(
                          Layout::kHostMemorySpace);
           ABSL_RETURN_IF_ERROR(
               previous_instruction_and_shape->instruction->ReplaceOperandWith(
-                  operand_indices[operand_index], new_allocate_buffer));
+                  operand_index, new_allocate_buffer));
           break;
         }
       }
