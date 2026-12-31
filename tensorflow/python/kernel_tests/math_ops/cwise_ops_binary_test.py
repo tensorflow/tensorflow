@@ -1069,6 +1069,82 @@ class BinaryOpTest(test.TestCase):
 
       self.assertAllClose(self.evaluate(math_ops.mod(x, y)), expected)
 
+  @test_util.run_in_graph_and_eager_modes
+  def testFloorModZeroRemainderSign(self):
+    # GPU f16/f32/f64 FloorMod uses the MLIR-generated kernel registered in
+    # gpu_op_floor_mod.cc (template floor_mod_float.mlir.tmpl); pin to CPU
+    # until that lowering is updated.
+    dividends = np.array(
+        [0.0, -0.0, 0.0, -0.0, 4.0, -4.0, 4.0, -4.0, 0.0, -0.0, 5.0, -5.0],
+        dtype=np.float32,
+    )
+    divisors = np.array(
+        [
+            2.0,
+            2.0,
+            -2.0,
+            -2.0,
+            -2.0,
+            2.0,
+            2.0,
+            -2.0,
+            -np.inf,
+            np.inf,
+            -2.0,
+            2.0,
+        ],
+        dtype=np.float32,
+    )
+    bcast_x_f32 = np.array([[0.0], [-0.0], [4.0], [-4.0]], dtype=np.float32)
+    bcast_y_f32 = np.array([[2.0, -2.0]], dtype=np.float32)
+    bcast_exp_f32 = np.mod(bcast_x_f32, bcast_y_f32)
+    nan_dividends = np.array([1.0, 1.0, np.nan, 0.0, np.inf], dtype=np.float32)
+    nan_divisors = np.array([0.0, -0.0, -2.0, np.nan, 2.0], dtype=np.float32)
+    bfloat16 = dtypes_lib.bfloat16.as_numpy_dtype
+    for dtype in (bfloat16, np.float16, np.float32, np.float64):
+      x = dividends.astype(dtype)
+      y = divisors.astype(dtype)
+      if dtype == bfloat16:
+        expected = np.mod(dividends, divisors)
+      else:
+        expected = np.mod(x, y)
+      with test_util.force_cpu():
+        actual = self.evaluate(math_ops.floormod(x, y))
+        scalar_actual = self.evaluate(
+            math_ops.floormod(
+                np.array(4.0, dtype=dtype), np.array(-2.0, dtype=dtype)
+            )
+        )
+        bcast_actual = self.evaluate(
+            math_ops.floormod(
+                bcast_x_f32.astype(dtype), bcast_y_f32.astype(dtype)
+            )
+        )
+        empty = np.empty((0,), dtype=dtype)
+        empty_actual = self.evaluate(math_ops.floormod(empty, empty))
+        nan_actual = self.evaluate(
+            math_ops.floormod(
+                nan_dividends.astype(dtype), nan_divisors.astype(dtype)
+            )
+        )
+      cmp_dtype = np.float32 if dtype == bfloat16 else dtype
+      actual_cmp = actual.astype(cmp_dtype)
+      self.assertAllEqual(actual_cmp, expected)
+      self.assertAllEqual(np.signbit(actual_cmp), np.signbit(expected))
+      scalar_cmp = scalar_actual.astype(cmp_dtype)
+      scalar_exp = np.array(-0.0, dtype=cmp_dtype)
+      self.assertAllEqual(scalar_cmp, scalar_exp)
+      self.assertAllEqual(np.signbit(scalar_cmp), np.signbit(scalar_exp))
+      bcast_cmp = bcast_actual.astype(cmp_dtype)
+      bcast_exp = bcast_exp_f32.astype(cmp_dtype)
+      self.assertAllEqual(bcast_cmp, bcast_exp)
+      self.assertAllEqual(np.signbit(bcast_cmp), np.signbit(bcast_exp))
+      self.assertEqual(empty_actual.shape, (0,))
+      self.assertAllEqual(
+          np.isnan(nan_actual.astype(cmp_dtype)),
+          np.ones_like(nan_dividends, dtype=bool),
+      )
+
 
 class ComparisonOpTest(test.TestCase):
 
