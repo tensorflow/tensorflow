@@ -239,6 +239,7 @@ class DirectSession : public Session {
         : debug_options(options) {}
 
     bool is_partial_run = false;
+    bool output_partition_graphs = false;
     std::string handle;
     std::unique_ptr<Graph> graph;
     const DebugOptions& debug_options;
@@ -270,6 +271,16 @@ class DirectSession : public Session {
       std::unique_ptr<FunctionLibraryDefinition>* flib_def,
       RunStateArgs* run_state_args, DataTypeVector* input_types,
       DataTypeVector* output_types, int64_t* collective_graph_key);
+
+  // Rebuilds and optimizes partition graphs on demand for RunMetadata when
+  // they were not retained during CreateExecutors. The rebuilt graphs are
+  // equivalent to the executed partitions rather than identical: Send/Recv
+  // edge names are allocated from edge_name_counter_ (new "/_N" suffixes),
+  // each call reruns graph optimization without caching, and active debug
+  // watches republish the debug graph.
+  absl::Status PopulatePartitionGraphs(
+      const ExecutorsAndKeys& executors_and_keys, const RunOptions& run_options,
+      protobuf::RepeatedPtrField<GraphDef>& partition_graph_defs);
 
   absl::Status RunInternal(int64_t step_id, const RunOptions& run_options,
                            CallFrameInterface* call_frame,
@@ -362,6 +373,11 @@ class DirectSession : public Session {
 
   // If true, blocks until device has finished all queued operations in a step.
   bool sync_on_finish_ = true;
+
+  // If true, avoid retaining partition graphs on ExecutorsAndKeys unless
+  // needed for cost modeling or requested at creation time, and rebuild them
+  // on demand if a later Run() requests output_partition_graphs.
+  bool lazy_output_partition_graphs_ = true;
 
   std::vector<std::unique_ptr<FunctionInfo>> functions_
       TF_GUARDED_BY(executor_lock_);
