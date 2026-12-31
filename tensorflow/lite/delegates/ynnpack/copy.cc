@@ -19,6 +19,7 @@ limitations under the License.
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <numeric>
 #include <vector>
 
@@ -35,66 +36,139 @@ namespace ynnpack {
 
 namespace {
 
-int Clamp(int v, int min, int max) {
-  return v < min ? min : (v > max ? max : v);
-}
+// Validates SLICE / STRIDED_SLICE parameter tensors and populates `axes`,
+// `begins`, `ends`, and `strides` for `ynn_define_static_slice`.
+//
+// Each output array (`axes`, `begins`, `ends`, `strides`) must have capacity
+// for at least `YNN_MAX_TENSOR_RANK` elements. When `check_static_bounds` is
+// true, non-dynamic axes are also validated against `input.dims` to reject
+// statically empty or out-of-bounds slices.
+TfLiteStatus GetYnnSliceParams(
+    TfLiteContext* context, bool is_strided, const TfLiteTensor& input,
+    const TfLiteTensor& begin_tensor, const TfLiteTensor& end_or_size_tensor,
+    const TfLiteTensor* strides_tensor, const TfLiteStridedSliceParams* params,
+    bool check_static_bounds, int32_t* axes, int64_t* begins, int64_t* ends,
+    int64_t* strides) {
+  TF_LITE_ENSURE(context, input.dims != nullptr);
+  const int rank = input.dims->size;
+  TF_LITE_ENSURE_MSG(context, rank >= 0 && rank <= YNN_MAX_TENSOR_RANK,
+                     "Rank %d out of range [0, %d]", rank, YNN_MAX_TENSOR_RANK);
 
-int StridedSliceStartForAxis(const TfLiteStridedSliceParams* params,
-                             const TfLiteIntArray* input_dims, int axis,
-                             int32_t start, int32_t stride) {
-  const int32_t axis_size = input_dims->data[axis];
-  const int32_t begin_mask = (params->begin_mask & (1 << axis));
-  if (start < 0) {
-    start += axis_size;
-  }
-  if (stride > 0) {
-    start = Clamp(start, 0, axis_size);
-  } else {
-    start = Clamp(start, -1, axis_size - 1);
-  }
-  if (begin_mask) {
-    if (stride > 0) {
-      start = 0;
-    } else {
-      start = axis_size - 1;
-    }
-  }
-  return start;
-}
+  auto validate_param_tensor = [&](const TfLiteTensor& tensor,
+                                   const int32_t** data) -> TfLiteStatus {
+    TF_LITE_ENSURE_EQ(context, tensor.type, kTfLiteInt32);
+    TF_LITE_ENSURE(context, tensor.dims != nullptr);
+    TF_LITE_ENSURE_EQ(context, tensor.dims->size, 1);
+    TF_LITE_ENSURE_EQ(context, tensor.dims->data[0], rank);
+    TF_LITE_ENSURE(context, tensor.sparsity == nullptr);
+    TF_LITE_ENSURE(context,
+                   tensor.bytes >= static_cast<size_t>(rank) * sizeof(int32_t));
+    TF_LITE_ENSURE(context, rank == 0 || tensor.data.data != nullptr);
+    *data = static_cast<const int32_t*>(tensor.data.data);
+    return kTfLiteOk;
+  };
 
-int StridedSliceEndForAxis(const TfLiteStridedSliceParams* params,
-                           const TfLiteIntArray* input_dims, int axis,
-                           int start, int32_t end, int32_t stride) {
-  const auto shrink_axis_mask = params->shrink_axis_mask;
-  const bool shrink_axis = shrink_axis_mask & (1 << axis);
-  const int axis_size = input_dims->data[axis];
-  if (shrink_axis) {
-    if (start >= axis_size) {
-      return start;
+  const int32_t* begin_data = nullptr;
+  const int32_t* end_or_size_data = nullptr;
+  const int32_t* strides_data = nullptr;
+  TF_LITE_ENSURE_STATUS(validate_param_tensor(begin_tensor, &begin_data));
+  TF_LITE_ENSURE_STATUS(
+      validate_param_tensor(end_or_size_tensor, &end_or_size_data));
+  if (is_strided) {
+    TF_LITE_ENSURE(context, strides_tensor != nullptr);
+    TF_LITE_ENSURE_STATUS(
+        validate_param_tensor(*strides_tensor, &strides_data));
+    TF_LITE_ENSURE(context, params != nullptr);
+  }
+
+  for (int i = 0; i < rank; ++i) {
+    axes[i] = i;
+    const bool is_dynamic_dim = input.allocation_type == kTfLiteDynamic ||
+                                (input.dims_signature != nullptr &&
+                                 input.dims_signature->size == rank &&
+                                 input.dims_signature->data[i] == -1);
+    if (is_strided) {
+      const int32_t stride = strides_data[i];
+      TF_LITE_ENSURE_MSG(context, stride > 0,
+                         "Negative or zero strides are not supported");
+      const bool begin_masked = (params->begin_mask & (1 << i)) != 0;
+      const bool end_masked = (params->end_mask & (1 << i)) != 0;
+      const int64_t begin = begin_masked ? 0 : begin_data[i];
+      int64_t end = 0;
+      if (end_masked) {
+        // In YNNPACK, end == 0 means the end of the dimension.
+        end = 0;
+      } else if (params->offset) {
+        // With offset=true, TFLite computes end = clamp(begin, 0, extent) +
+        // end_data[i], which matches YNNPACK's static_slice across dynamic
+        // shapes when begin >= 0, end_data[i] > 0, and begin + end_data[i]
+        // fits in int32_t.
+        TF_LITE_ENSURE_MSG(context,
+                           begin >= 0 && end_or_size_data[i] > 0 &&
+                               begin <= std::numeric_limits<int32_t>::max() -
+                                            end_or_size_data[i],
+                           "Unsupported strided_slice offset parameters");
+        end = begin + end_or_size_data[i];
+      } else {
+        // In YNNPACK, end == 0 means the end of the dimension, whereas in
+        // TFLite (with end_mask == 0) end == 0 produces a 0-sized slice.
+        TF_LITE_ENSURE_MSG(context, end_or_size_data[i] != 0,
+                           "0-sized outputs not supported");
+        end = end_or_size_data[i];
+      }
+      if ((begin >= 0 && end > 0 && end <= begin) ||
+          (begin < 0 && end < 0 && end <= begin)) {
+        TF_LITE_ENSURE_MSG(context, false, "0-sized outputs not supported");
+      }
+      if (check_static_bounds && !is_dynamic_dim) {
+        const int64_t dim_size = input.dims->data[i];
+        TF_LITE_ENSURE_MSG(context, dim_size >= 0,
+                           "Negative dimension size is not supported");
+        const int64_t start = std::clamp<int64_t>(
+            begin < 0 ? begin + dim_size : begin, 0, dim_size);
+        const int64_t stop =
+            std::clamp<int64_t>(end <= 0 ? end + dim_size : end, 0, dim_size);
+        TF_LITE_ENSURE_MSG(context, stop > start,
+                           "0-sized outputs not supported");
+      }
+      begins[i] = begin;
+      ends[i] = end;
+      strides[i] = stride;
     } else {
-      return start + 1;
+      const int32_t begin_val = begin_data[i];
+      const int32_t size_val = end_or_size_data[i];
+      TF_LITE_ENSURE_MSG(context, begin_val >= 0,
+                         "Negative begin is not supported");
+      TF_LITE_ENSURE_MSG(context, size_val == -1 || size_val > 0,
+                         "0-sized outputs not supported");
+      if (size_val != -1) {
+        TF_LITE_ENSURE_MSG(
+            context,
+            begin_val <= std::numeric_limits<int32_t>::max() - size_val,
+            "Slice out of bounds");
+      }
+      if (check_static_bounds && !is_dynamic_dim) {
+        const int64_t dim_size = input.dims->data[i];
+        TF_LITE_ENSURE_MSG(context, dim_size >= 0,
+                           "Negative dimension size is not supported");
+        if (size_val == -1) {
+          TF_LITE_ENSURE_MSG(context, begin_val < dim_size,
+                             "0-sized outputs not supported");
+        } else {
+          TF_LITE_ENSURE_MSG(
+              context, static_cast<int64_t>(begin_val) + size_val <= dim_size,
+              "Slice out of bounds");
+        }
+      }
+      begins[i] = begin_val;
+      // In YNNPACK, end == 0 means the end of the dimension, matching TFLite's
+      // size == -1 across dynamic shapes.
+      ends[i] =
+          (size_val == -1) ? 0 : static_cast<int64_t>(begin_val) + size_val;
+      strides[i] = 1;
     }
   }
-  if (params->offset) {
-    end += start;
-  }
-  const int32_t end_mask = (params->end_mask & (1 << axis));
-  if (end < 0) {
-    end += axis_size;
-  }
-  if (stride > 0) {
-    end = Clamp(end, 0, axis_size);
-  } else {
-    end = Clamp(end, -1, axis_size - 1);
-  }
-  if (end_mask) {
-    if (stride > 0) {
-      end = axis_size;
-    } else {
-      end = -1;
-    }
-  }
-  return end;
+  return kTfLiteOk;
 }
 
 TfLiteStatus GetReshapeTargetShape(TfLiteContext* context, const int* inputs,
@@ -173,6 +247,7 @@ TfLiteStatus IsTransposeSupported(const TfLiteRegistration* registration,
 TfLiteStatus IsSliceSupported(const TfLiteRegistration* registration,
                               const TfLiteNode* node, TfLiteContext* context,
                               const TfLiteYNNPackDelegateOptions& options) {
+  TF_LITE_ENSURE(context, node->inputs != nullptr && node->outputs != nullptr);
   const bool is_strided =
       (registration->builtin_code == kTfLiteBuiltinStridedSlice);
   if (is_strided) {
@@ -182,48 +257,34 @@ TfLiteStatus IsSliceSupported(const TfLiteRegistration* registration,
   }
   TF_LITE_ENSURE_EQ(context, node->outputs->size, 1);
 
-  const TfLiteTensor& input = context->tensors[node->inputs->data[0]];
-  const TfLiteTensor& begin = context->tensors[node->inputs->data[1]];
-  const TfLiteTensor& end_or_size = context->tensors[node->inputs->data[2]];
-  const TfLiteTensor& output = context->tensors[node->outputs->data[0]];
+  const TfLiteTensor* input = nullptr;
+  const TfLiteTensor* begin = nullptr;
+  const TfLiteTensor* end_or_size = nullptr;
+  TfLiteTensor* output = nullptr;
+  TF_LITE_ENSURE_OK(context, GetInputSafe(context, node, 0, &input));
+  TF_LITE_ENSURE_OK(context, GetInputSafe(context, node, 1, &begin));
+  TF_LITE_ENSURE_OK(context, GetInputSafe(context, node, 2, &end_or_size));
+  TF_LITE_ENSURE_OK(context, GetOutputSafe(context, node, 0, &output));
 
-  TF_LITE_ENSURE(context, IsTensorSupported(input));
-  TF_LITE_ENSURE(context, IsTensorSupported(output));
+  TF_LITE_ENSURE(context, IsTensorSupported(*input));
+  TF_LITE_ENSURE(context, IsTensorSupported(*output));
+  TF_LITE_ENSURE(context, YnnTypeElementCount(GetYnnType(input->type)) == 1);
+  TF_LITE_ENSURE(context, input->sparsity == nullptr);
+  TF_LITE_ENSURE(context, output->sparsity == nullptr);
 
-  TF_LITE_ENSURE_EQ(context, input.type, output.type);
-  TF_LITE_ENSURE(context, QuantizationParamsEqual(input, output));
+  TF_LITE_ENSURE_EQ(context, input->type, output->type);
+  TF_LITE_ENSURE(context, QuantizationParamsEqual(*input, *output));
 
-  TF_LITE_ENSURE(context, IsConstant(begin, options.static_shape));
-  TF_LITE_ENSURE(context, IsConstant(end_or_size, options.static_shape));
+  TF_LITE_ENSURE(context, IsConstant(*begin, options.static_shape));
+  TF_LITE_ENSURE(context, IsConstant(*end_or_size, options.static_shape));
 
-  TF_LITE_ENSURE_EQ(context, begin.type, kTfLiteInt32);
-  TF_LITE_ENSURE_EQ(context, end_or_size.type, kTfLiteInt32);
-
-  TF_LITE_ENSURE_EQ(context, begin.dims->size, 1);
-  TF_LITE_ENSURE_EQ(context, end_or_size.dims->size, 1);
-  TF_LITE_ENSURE_EQ(context, begin.dims->data[0], input.dims->size);
-  TF_LITE_ENSURE_EQ(context, end_or_size.dims->data[0], input.dims->size);
-
-  const int32_t* begin_data = reinterpret_cast<const int32_t*>(begin.data.raw);
-  const int32_t* end_or_size_data =
-      reinterpret_cast<const int32_t*>(end_or_size.data.raw);
-
+  const TfLiteTensor* strides = nullptr;
+  const TfLiteStridedSliceParams* params = nullptr;
   if (is_strided) {
-    const TfLiteTensor& strides = context->tensors[node->inputs->data[3]];
-    TF_LITE_ENSURE(context, IsConstant(strides, options.static_shape));
-    TF_LITE_ENSURE_EQ(context, strides.type, kTfLiteInt32);
-    TF_LITE_ENSURE_EQ(context, strides.dims->size, 1);
-    TF_LITE_ENSURE_EQ(context, strides.dims->data[0], input.dims->size);
+    TF_LITE_ENSURE_OK(context, GetInputSafe(context, node, 3, &strides));
+    TF_LITE_ENSURE(context, IsConstant(*strides, options.static_shape));
 
-    const int32_t* strides_data =
-        reinterpret_cast<const int32_t*>(strides.data.raw);
-    for (int i = 0; i < strides.dims->data[0]; ++i) {
-      TF_LITE_ENSURE_MSG(context, strides_data[i] > 0,
-                         "Negative or zero strides are not supported");
-    }
-
-    const auto* params =
-        static_cast<const TfLiteStridedSliceParams*>(node->builtin_data);
+    params = static_cast<const TfLiteStridedSliceParams*>(node->builtin_data);
     TF_LITE_ENSURE(context, params != nullptr);
 
     TF_LITE_ENSURE_MSG(context, params->ellipsis_mask == 0,
@@ -232,28 +293,15 @@ TfLiteStatus IsSliceSupported(const TfLiteRegistration* registration,
                        "new_axis_mask is not supported");
     TF_LITE_ENSURE_MSG(context, params->shrink_axis_mask == 0,
                        "shrink_axis_mask is not supported");
-
-    for (int i = 0; i < input.dims->size; ++i) {
-      int start = StridedSliceStartForAxis(params, input.dims, i, begin_data[i],
-                                           strides_data[i]);
-      int stop = StridedSliceEndForAxis(params, input.dims, i, start,
-                                        end_or_size_data[i], strides_data[i]);
-      TF_LITE_ENSURE_MSG(context, stop > start,
-                         "0-sized outputs not supported");
-    }
-  } else {
-    for (int i = 0; i < input.dims->size; ++i) {
-      int32_t size_val = end_or_size_data[i];
-      if (size_val < 0) {
-        TF_LITE_ENSURE_EQ(context, size_val, -1);
-        size_val = input.dims->data[i] - begin_data[i];
-      }
-      TF_LITE_ENSURE_MSG(context, size_val > 0,
-                         "0-sized outputs not supported");
-    }
   }
 
-  return kTfLiteOk;
+  int32_t axes[YNN_MAX_TENSOR_RANK];
+  int64_t begins[YNN_MAX_TENSOR_RANK];
+  int64_t ends[YNN_MAX_TENSOR_RANK];
+  int64_t ynn_strides[YNN_MAX_TENSOR_RANK];
+  return GetYnnSliceParams(context, is_strided, *input, *begin, *end_or_size,
+                           strides, params, /*check_static_bounds=*/true, axes,
+                           begins, ends, ynn_strides);
 }
 
 TfLiteStatus IsExpandDimsSupported(
@@ -464,83 +512,48 @@ TfLiteStatus DefineSliceNode(TfLiteContext* context, ynn_subgraph_t subgraph,
     TF_LITE_ENSURE_EQ(context, node.inputs.size(), 3);
   }
   TF_LITE_ENSURE_EQ(context, node.outputs.size(), 1);
+  TF_LITE_ENSURE(context, context->tensors != nullptr);
 
-  int input_tensor_index = node.inputs[0];
-  int begin_tensor_index = node.inputs[1];
-  int end_or_size_tensor_index = node.inputs[2];
-  int output_tensor_index = node.outputs[0];
+  auto get_tensor = [&](int index,
+                        const TfLiteTensor** tensor) -> TfLiteStatus {
+    TF_LITE_ENSURE(context, index >= 0 && static_cast<size_t>(index) <
+                                              context->tensors_size);
+    *tensor = &context->tensors[index];
+    return kTfLiteOk;
+  };
 
-  const TfLiteTensor& input_tensor = context->tensors[input_tensor_index];
-  const TfLiteTensor& begin_tensor = context->tensors[begin_tensor_index];
-  const TfLiteTensor& end_or_size_tensor =
-      context->tensors[end_or_size_tensor_index];
-  TfLiteTensor& output_tensor = context->tensors[output_tensor_index];
+  const int input_tensor_index = node.inputs[0];
+  const int begin_tensor_index = node.inputs[1];
+  const int end_or_size_tensor_index = node.inputs[2];
+  const int output_tensor_index = node.outputs[0];
+  TF_LITE_ENSURE(context, output_tensor_index >= 0 &&
+                              static_cast<size_t>(output_tensor_index) <
+                                  context->tensors_size);
 
-  const int32_t* begin_data =
-      reinterpret_cast<const int32_t*>(begin_tensor.data.raw);
-  const int32_t* end_or_size_data =
-      reinterpret_cast<const int32_t*>(end_or_size_tensor.data.raw);
+  const TfLiteTensor* input_tensor = nullptr;
+  const TfLiteTensor* begin_tensor = nullptr;
+  const TfLiteTensor* end_or_size_tensor = nullptr;
+  TF_LITE_ENSURE_STATUS(get_tensor(input_tensor_index, &input_tensor));
+  TF_LITE_ENSURE_STATUS(get_tensor(begin_tensor_index, &begin_tensor));
+  TF_LITE_ENSURE_STATUS(
+      get_tensor(end_or_size_tensor_index, &end_or_size_tensor));
 
-  int rank = input_tensor.dims->size;
-  TF_LITE_ENSURE_MSG(context, rank <= YNN_MAX_TENSOR_RANK,
-                     "Rank %d exceeds max %d", rank, YNN_MAX_TENSOR_RANK);
-
-  // Validate size values for Slice before allocating output_shape
-  if (!is_strided) {
-    for (int i = 0; i < rank; ++i) {
-      TF_LITE_ENSURE_MSG(context, end_or_size_data[i] >= -1,
-                         "Invalid size value %d for Slice at index %d",
-                         end_or_size_data[i], i);
-    }
+  const TfLiteTensor* strides_tensor = nullptr;
+  const TfLiteStridedSliceParams* params = nullptr;
+  if (is_strided) {
+    TF_LITE_ENSURE_STATUS(get_tensor(node.inputs[3], &strides_tensor));
+    params = static_cast<const TfLiteStridedSliceParams*>(node.builtin_data);
   }
 
   int32_t axes[YNN_MAX_TENSOR_RANK];
   int64_t begins[YNN_MAX_TENSOR_RANK];
   int64_t ends[YNN_MAX_TENSOR_RANK];
   int64_t strides[YNN_MAX_TENSOR_RANK];
-
-  const int32_t* strides_data = nullptr;
-  const TfLiteStridedSliceParams* params = nullptr;
-  if (is_strided) {
-    int strides_tensor_index = node.inputs[3];
-    const TfLiteTensor& strides_tensor = context->tensors[strides_tensor_index];
-    strides_data = reinterpret_cast<const int32_t*>(strides_tensor.data.raw);
-
-    params = static_cast<const TfLiteStridedSliceParams*>(node.builtin_data);
-  }
-
-  TfLiteIntArray* output_shape = TfLiteIntArrayCreate(rank);
-  for (int i = 0; i < rank; ++i) {
-    axes[i] = i;
-    if (is_strided) {
-      int32_t start = StridedSliceStartForAxis(params, input_tensor.dims, i,
-                                               begin_data[i], strides_data[i]);
-      int32_t stop =
-          StridedSliceEndForAxis(params, input_tensor.dims, i, start,
-                                 end_or_size_data[i], strides_data[i]);
-      begins[i] = start;
-      ends[i] = stop;
-      strides[i] = strides_data[i];
-
-      int32_t stride = strides_data[i];
-      int32_t size = 0;
-      if (stop > start) {
-        size = (stop - start + stride - 1) / stride;
-      }
-      output_shape->data[i] = size;
-    } else {
-      begins[i] = begin_data[i];
-      int32_t size_val = end_or_size_data[i];
-      if (size_val == -1) {
-        size_val = input_tensor.dims->data[i] - begin_data[i];
-      }
-      ends[i] = begin_data[i] + size_val;
-      output_shape->data[i] = size_val;
-    }
-  }
-
-  TF_LITE_ENSURE_STATUS(
-      context->ResizeTensor(context, &output_tensor, output_shape));
+  TF_LITE_ENSURE_STATUS(GetYnnSliceParams(
+      context, is_strided, *input_tensor, *begin_tensor, *end_or_size_tensor,
+      strides_tensor, params, /*check_static_bounds=*/false, axes, begins, ends,
+      strides));
+  const int rank = input_tensor->dims->size;
 
   uint32_t input_val_id = GetOrCreateValueId(
       context, subgraph, tensor_to_value_id, input_tensor_index);
