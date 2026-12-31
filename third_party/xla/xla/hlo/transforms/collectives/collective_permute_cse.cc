@@ -307,22 +307,39 @@ static bool CallEqualComputations(const HloInstruction* a,
   return it->second;
 }
 
-static bool ArePairedRoots(const HloInstruction* a, const HloInstruction* b,
-                           PairedRootCache* cache, int depth = 0);
+// Limits of one `ArePairedRoots` query. A visit past either limit answers that
+// its roots are not paired, which can only leave two permutes separate. The
+// visit limit keeps a query from growing exponentially with the depth of an
+// unpaired add or multiply tree, where both operand orders are tried.
+constexpr int kMaxPairedRootDepth = 16;
+constexpr int kMaxPairedRootVisits = 1024;
+
+struct PairedRootBudget {
+  int remaining_visits = kMaxPairedRootVisits;
+  // Set once the depth or visit limit cut the search short: negative results
+  // found from then on may be false negatives.
+  bool truncated = false;
+};
+
+static bool ArePairedRootsImpl(const HloInstruction* a, const HloInstruction* b,
+                               PairedRootCache* cache, PairedRootBudget* budget,
+                               int depth);
 
 // Returns true if every operand of `a` is equivalent to or paired with the
 // operand of `b` in the same position, and at least one such pair is paired.
 // `a` and `b` must have the same number of operands.
 static bool ArePairedOperandLists(const HloInstruction* a,
                                   const HloInstruction* b,
-                                  PairedRootCache* cache, int depth) {
+                                  PairedRootCache* cache,
+                                  PairedRootBudget* budget, int depth) {
   DCHECK_EQ(a->operand_count(), b->operand_count());
   bool any_paired = false;
   for (int64_t k = 0; k < a->operand_count(); ++k) {
     if (AreEquivalentOperands(a->operand(k), b->operand(k))) {
       continue;
     }
-    if (!ArePairedRoots(a->operand(k), b->operand(k), cache, depth + 1)) {
+    if (!ArePairedRootsImpl(a->operand(k), b->operand(k), cache, budget,
+                            depth + 1)) {
       return false;
     }
     any_paired = true;
@@ -330,14 +347,41 @@ static bool ArePairedOperandLists(const HloInstruction* a,
   return any_paired;
 }
 
+static bool IsConstantOrBroadcastOfConstant(const HloInstruction* inst) {
+  inst = StripCopies(inst);
+  if (inst == nullptr) {
+    return false;
+  }
+  if (inst->opcode() == HloOpcode::kBroadcast) {
+    inst = StripCopies(inst->operand(0));
+  }
+  return inst != nullptr && inst->opcode() == HloOpcode::kConstant;
+}
+
+// If `inst` is a select whose true or false branch is a constant (or broadcast
+// of a constant), returns the other branch; otherwise returns nullptr.
+static const HloInstruction* NonConstantSelectBranch(
+    const HloInstruction* inst) {
+  inst = StripCopies(inst);
+  if (inst == nullptr || inst->opcode() != HloOpcode::kSelect) {
+    return nullptr;
+  }
+  bool c1 = IsConstantOrBroadcastOfConstant(inst->operand(1));
+  bool c2 = IsConstantOrBroadcastOfConstant(inst->operand(2));
+  if (c1 == c2) {
+    return nullptr;
+  }
+  return c1 ? inst->operand(2) : inst->operand(1);
+}
+
 // Returns true if `a` and `b` are paired operands (such as (hi, lo) pairs from
 // 64-bit decomposition via X64SplitLow/X64SplitHigh or TwoSum, adjacent tuple
 // elements, or identical operations over paired inputs).
-static bool ArePairedRoots(const HloInstruction* a, const HloInstruction* b,
-                           PairedRootCache* cache, int depth) {
-  if (a == b || a == nullptr || b == nullptr || depth > 16 ||
-      !a->shape().IsArray() || !b->shape().IsArray() ||
-      !ShapeUtil::Compatible(a->shape(), b->shape())) {
+static bool ArePairedRootsImpl(const HloInstruction* a, const HloInstruction* b,
+                               PairedRootCache* cache, PairedRootBudget* budget,
+                               int depth) {
+  if (a == b || a == nullptr || b == nullptr || !a->shape().IsArray() ||
+      !b->shape().IsArray() || !ShapeUtil::Compatible(a->shape(), b->shape())) {
     return false;
   }
   auto key = a < b ? std::pair(a, b) : std::pair(b, a);
@@ -345,6 +389,11 @@ static bool ArePairedRoots(const HloInstruction* a, const HloInstruction* b,
       it != cache->instructions.end()) {
     return it->second;
   }
+  if (depth > kMaxPairedRootDepth || budget->remaining_visits <= 0) {
+    budget->truncated = true;
+    return false;
+  }
+  --budget->remaining_visits;
   bool res = false;
   if (IsTwoSumPair(/*hi=*/a, /*lo=*/b) || IsTwoSumPair(/*hi=*/b, /*lo=*/a) ||
       IsPairedHalfSlice(a, b)) {
@@ -365,8 +414,10 @@ static bool ArePairedRoots(const HloInstruction* a, const HloInstruction* b,
   } else if (a->opcode() == HloOpcode::kSelect &&
              b->opcode() == HloOpcode::kSelect &&
              AreEquivalentOperands(a->operand(0), b->operand(0))) {
-    res = ArePairedRoots(a->operand(1), b->operand(1), cache, depth + 1) ||
-          ArePairedRoots(a->operand(2), b->operand(2), cache, depth + 1);
+    res = ArePairedRootsImpl(a->operand(1), b->operand(1), cache, budget,
+                             depth + 1) ||
+          ArePairedRootsImpl(a->operand(2), b->operand(2), cache, budget,
+                             depth + 1);
   } else if (a->opcode() == HloOpcode::kCollectivePermute &&
              b->opcode() == HloOpcode::kCollectivePermute &&
              a->operand_count() == 1 && b->operand_count() == 1) {
@@ -374,8 +425,8 @@ static bool ArePairedRoots(const HloInstruction* a, const HloInstruction* b,
     auto pb = b->source_target_pairs();
     absl::c_sort(pa);
     absl::c_sort(pb);
-    res = pa == pb &&
-          ArePairedRoots(a->operand(0), b->operand(0), cache, depth + 1);
+    res = pa == pb && ArePairedRootsImpl(a->operand(0), b->operand(0), cache,
+                                         budget, depth + 1);
   } else if (a->opcode() == HloOpcode::kCall &&
              b->opcode() == HloOpcode::kCall &&
              a->operand_count() == b->operand_count()) {
@@ -383,7 +434,7 @@ static bool ArePairedRoots(const HloInstruction* a, const HloInstruction* b,
     // operands (such as index or mask arguments) to match so calls to a shared
     // helper with different parameters are not paired.
     res = CallEqualComputations(a, b, cache) &&
-          ArePairedOperandLists(a, b, cache, depth);
+          ArePairedOperandLists(a, b, cache, budget, depth);
   } else if (a->SameOp(*b) && a->operand_count() == b->operand_count()) {
     switch (a->opcode()) {
       case HloOpcode::kCopy:
@@ -393,21 +444,34 @@ static bool ArePairedRoots(const HloInstruction* a, const HloInstruction* b,
       case HloOpcode::kBitcast:
       case HloOpcode::kTranspose:
       case HloOpcode::kSlice:
-        res = ArePairedRoots(a->operand(0), b->operand(0), cache, depth + 1);
+        res = ArePairedRootsImpl(a->operand(0), b->operand(0), cache, budget,
+                                 depth + 1);
         break;
       case HloOpcode::kAdd:
-      case HloOpcode::kSubtract:
       case HloOpcode::kMultiply:
+        res = ArePairedRootsImpl(a->operand(0), b->operand(0), cache, budget,
+                                 depth + 1) ||
+              ArePairedRootsImpl(a->operand(1), b->operand(1), cache, budget,
+                                 depth + 1) ||
+              ArePairedRootsImpl(a->operand(0), b->operand(1), cache, budget,
+                                 depth + 1) ||
+              ArePairedRootsImpl(a->operand(1), b->operand(0), cache, budget,
+                                 depth + 1);
+        break;
+      case HloOpcode::kSubtract:
       case HloOpcode::kDivide:
         // Match when either operand pair is paired, allowing paired state
         // fields updated by distinct per-field expressions (as in select and
         // dynamic-update-slice).
-        res = ArePairedRoots(a->operand(0), b->operand(0), cache, depth + 1) ||
-              ArePairedRoots(a->operand(1), b->operand(1), cache, depth + 1);
+        res = ArePairedRootsImpl(a->operand(0), b->operand(0), cache, budget,
+                                 depth + 1) ||
+              ArePairedRootsImpl(a->operand(1), b->operand(1), cache, budget,
+                                 depth + 1);
         break;
       case HloOpcode::kPad:
         res = AreEquivalentOperands(a->operand(1), b->operand(1)) &&
-              ArePairedRoots(a->operand(0), b->operand(0), cache, depth + 1);
+              ArePairedRootsImpl(a->operand(0), b->operand(0), cache, budget,
+                                 depth + 1);
         break;
       case HloOpcode::kDynamicSlice: {
         bool same_indices = true;
@@ -417,8 +481,8 @@ static bool ArePairedRoots(const HloInstruction* a, const HloInstruction* b,
             break;
           }
         }
-        res = same_indices &&
-              ArePairedRoots(a->operand(0), b->operand(0), cache, depth + 1);
+        res = same_indices && ArePairedRootsImpl(a->operand(0), b->operand(0),
+                                                 cache, budget, depth + 1);
         break;
       }
       case HloOpcode::kDynamicUpdateSlice: {
@@ -429,20 +493,39 @@ static bool ArePairedRoots(const HloInstruction* a, const HloInstruction* b,
             break;
           }
         }
-        res = same_indices &&
-              (ArePairedRoots(a->operand(0), b->operand(0), cache, depth + 1) ||
-               ArePairedRoots(a->operand(1), b->operand(1), cache, depth + 1));
+        res = same_indices && (ArePairedRootsImpl(a->operand(0), b->operand(0),
+                                                  cache, budget, depth + 1) ||
+                               ArePairedRootsImpl(a->operand(1), b->operand(1),
+                                                  cache, budget, depth + 1));
         break;
       }
       case HloOpcode::kConcatenate:
-        res = ArePairedOperandLists(a, b, cache, depth);
+        res = ArePairedOperandLists(a, b, cache, budget, depth);
         break;
       default:
         break;
     }
   }
-  cache->instructions[key] = res;
+  if (!res) {
+    if (const HloInstruction* branch = NonConstantSelectBranch(a)) {
+      res = ArePairedRootsImpl(branch, b, cache, budget, depth + 1);
+    }
+  }
+  if (!res) {
+    if (const HloInstruction* branch = NonConstantSelectBranch(b)) {
+      res = ArePairedRootsImpl(a, branch, cache, budget, depth + 1);
+    }
+  }
+  if (res || !budget->truncated) {
+    cache->instructions[key] = res;
+  }
   return res;
+}
+
+static bool ArePairedRoots(const HloInstruction* a, const HloInstruction* b,
+                           PairedRootCache* cache) {
+  PairedRootBudget budget;
+  return ArePairedRootsImpl(a, b, cache, &budget, /*depth=*/0);
 }
 
 absl::StatusOr<bool> CollectivePermuteCSE::RunImpl(

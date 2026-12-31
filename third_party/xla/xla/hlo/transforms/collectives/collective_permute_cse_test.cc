@@ -934,5 +934,188 @@ ENTRY entry {
                             /*enable_enzyme_comms_opt=*/true);
 }
 
+TEST_F(CollectivePermuteCSETest,
+       PairedSlicesThroughCommutedAddAndConstantSelectFused) {
+  const absl::string_view hlo_string = R"(
+HloModule module
+
+ENTRY entry {
+  t = (f32[4,100], f32[4,100]) parameter(0)
+  d0 = f32[4,100] parameter(1)
+  d1 = f32[4,100] parameter(2)
+  mask = pred[4,100] parameter(3)
+  zero = f32[] constant(0)
+  bzero = f32[4,100] broadcast(zero), dimensions={}
+  a = f32[4,100] get-tuple-element(t), index=0
+  b = f32[4,100] get-tuple-element(t), index=1
+  ma = f32[4,100] multiply(a, d0)
+  mb = f32[4,100] multiply(d1, b)
+  sb = f32[4,100] select(mask, mb, bzero)
+  sum_a = f32[4,100] add(ma, d0)
+  sum_b = f32[4,100] add(d1, sb)
+  s_a = f32[4,2] slice(sum_a), slice={[0:4], [98:100]}
+  s_b = f32[4,2] slice(sum_b), slice={[0:4], [98:100]}
+  c_a = f32[4,2] collective-permute(s_a), channel_id=1, source_target_pairs={{0,1}}
+  c_b = f32[4,2] collective-permute(s_b), channel_id=2, source_target_pairs={{0,1}}
+  ROOT root = (f32[4,2], f32[4,2]) tuple(c_a, c_b)
+}
+)";
+  const absl::string_view expected = R"(
+// CHECK: %[[CONCAT:.*]] = f32[8,2]{{.*}} concatenate(%{{.*}}, %{{.*}}), dimensions={0}
+// CHECK: %[[CP:.*]] = f32[8,2]{{.*}} collective-permute(%[[CONCAT]])
+// CHECK-NOT: collective-permute(
+// CHECK-DAG: %[[A:.*]] = f32[4,2]{{.*}} slice(%[[CP]]), slice={[0:4], [0:2]}
+// CHECK-DAG: %[[B:.*]] = f32[4,2]{{.*}} slice(%[[CP]]), slice={[4:8], [0:2]}
+// CHECK: ROOT {{.*}} tuple(%[[A]], %[[B]])
+)";
+  CheckCollectivePermuteCSE(hlo_string, expected,
+                            /*enable_enzyme_comms_opt=*/true);
+  CheckCollectivePermuteCSE(hlo_string, std::nullopt,
+                            /*enable_enzyme_comms_opt=*/false);
+}
+
+TEST_F(CollectivePermuteCSETest,
+       SameRootUnderConstantSelectNotFusedAsPairedRoots) {
+  const absl::string_view hlo_string = R"(
+HloModule module
+
+ENTRY entry {
+  x = f32[4,100] parameter(0)
+  mask = pred[4,100] parameter(1)
+  zero = f32[] constant(0)
+  bzero = f32[4,100] broadcast(zero), dimensions={}
+  sx = f32[4,100] select(mask, x, bzero)
+  sl0 = f32[4,2] slice(x), slice={[0:4], [0:2]}
+  sl1 = f32[4,2] slice(sx), slice={[0:4], [0:2]}
+  c0 = f32[4,2] collective-permute(sl0), channel_id=1, source_target_pairs={{0,1}}
+  c1 = f32[4,2] collective-permute(sl1), channel_id=2, source_target_pairs={{0,1}}
+  ROOT root = (f32[4,2], f32[4,2]) tuple(c0, c1)
+}
+)";
+  CheckCollectivePermuteCSE(hlo_string, std::nullopt,
+                            /*enable_enzyme_comms_opt=*/true);
+}
+
+TEST_F(CollectivePermuteCSETest, DepthTruncatedPairDoesNotPoisonCache) {
+  const absl::string_view hlo_string = R"(
+HloModule module
+
+ENTRY entry {
+  t = (f32[4,10], f32[4,10]) parameter(0)
+  a0 = f32[4,10] get-tuple-element(t), index=0
+  b0 = f32[4,10] get-tuple-element(t), index=1
+  a1 = f32[4,10] negate(a0)
+  b1 = f32[4,10] negate(b0)
+  a2 = f32[4,10] negate(a1)
+  b2 = f32[4,10] negate(b1)
+  a3 = f32[4,10] negate(a2)
+  b3 = f32[4,10] negate(b2)
+  a4 = f32[4,10] negate(a3)
+  b4 = f32[4,10] negate(b3)
+  a5 = f32[4,10] negate(a4)
+  b5 = f32[4,10] negate(b4)
+  a6 = f32[4,10] negate(a5)
+  b6 = f32[4,10] negate(b5)
+  a7 = f32[4,10] negate(a6)
+  b7 = f32[4,10] negate(b6)
+  a8 = f32[4,10] negate(a7)
+  b8 = f32[4,10] negate(b7)
+  a9 = f32[4,10] negate(a8)
+  b9 = f32[4,10] negate(b8)
+  a10 = f32[4,10] negate(a9)
+  b10 = f32[4,10] negate(b9)
+  a11 = f32[4,10] negate(a10)
+  b11 = f32[4,10] negate(b10)
+  a12 = f32[4,10] negate(a11)
+  b12 = f32[4,10] negate(b11)
+  a13 = f32[4,10] negate(a12)
+  b13 = f32[4,10] negate(b12)
+  a14 = f32[4,10] negate(a13)
+  b14 = f32[4,10] negate(b13)
+  a15 = f32[4,10] negate(a14)
+  b15 = f32[4,10] negate(b14)
+  a16 = f32[4,10] negate(a15)
+  b16 = f32[4,10] negate(b15)
+  a17 = f32[4,10] negate(a16)
+  b17 = f32[4,10] negate(b16)
+  sd_a = f32[4,2] slice(a17), slice={[0:4], [0:2]}
+  sd_b = f32[4,2] slice(b17), slice={[0:4], [0:2]}
+  cd_a = f32[4,2] collective-permute(sd_a), channel_id=1, source_target_pairs={{0,1}}
+  cd_b = f32[4,2] collective-permute(sd_b), channel_id=2, source_target_pairs={{0,1}}
+  ss_a = f32[4,2] slice(a1), slice={[0:4], [2:4]}
+  ss_b = f32[4,2] slice(b1), slice={[0:4], [2:4]}
+  cs_a = f32[4,2] collective-permute(ss_a), channel_id=3, source_target_pairs={{0,1}}
+  cs_b = f32[4,2] collective-permute(ss_b), channel_id=4, source_target_pairs={{0,1}}
+  ROOT root = (f32[4,2], f32[4,2], f32[4,2], f32[4,2]) tuple(cd_a, cd_b, cs_a, cs_b)
+}
+)";
+  const absl::string_view expected = R"(
+// CHECK-DAG: %[[CD_A:.*]] = f32[4,2]{{.*}} collective-permute(%sd_a)
+// CHECK-DAG: %[[CD_B:.*]] = f32[4,2]{{.*}} collective-permute(%sd_b)
+// CHECK: %[[CONCAT:.*]] = f32[8,2]{{.*}} concatenate(%ss_a, %ss_b), dimensions={0}
+// CHECK: %[[CP:.*]] = f32[8,2]{{.*}} collective-permute(%[[CONCAT]])
+// CHECK-DAG: %[[SA:.*]] = f32[4,2]{{.*}} slice(%[[CP]]), slice={[0:4], [0:2]}
+// CHECK-DAG: %[[SB:.*]] = f32[4,2]{{.*}} slice(%[[CP]]), slice={[4:8], [0:2]}
+// CHECK: ROOT {{.*}} tuple(%[[CD_A]], %[[CD_B]], %[[SA]], %[[SB]])
+)";
+  CheckCollectivePermuteCSE(hlo_string, expected,
+                            /*enable_enzyme_comms_opt=*/true);
+}
+
+// Every operand order of two adds of a value with itself leads to the same
+// pair one level down, and the depth limit keeps the answers out of the cache:
+// without the visit limit this query visits (4^17 - 1) / 3 pairs.
+TEST_F(CollectivePermuteCSETest, VisitLimitBoundsCommutedOperandSearch) {
+  const absl::string_view hlo_string = R"(
+HloModule module
+
+ENTRY entry {
+  a0 = f32[4,10] parameter(0)
+  b0 = f32[4,10] parameter(1)
+  a1 = f32[4,10] add(a0, a0)
+  b1 = f32[4,10] add(b0, b0)
+  a2 = f32[4,10] add(a1, a1)
+  b2 = f32[4,10] add(b1, b1)
+  a3 = f32[4,10] add(a2, a2)
+  b3 = f32[4,10] add(b2, b2)
+  a4 = f32[4,10] add(a3, a3)
+  b4 = f32[4,10] add(b3, b3)
+  a5 = f32[4,10] add(a4, a4)
+  b5 = f32[4,10] add(b4, b4)
+  a6 = f32[4,10] add(a5, a5)
+  b6 = f32[4,10] add(b5, b5)
+  a7 = f32[4,10] add(a6, a6)
+  b7 = f32[4,10] add(b6, b6)
+  a8 = f32[4,10] add(a7, a7)
+  b8 = f32[4,10] add(b7, b7)
+  a9 = f32[4,10] add(a8, a8)
+  b9 = f32[4,10] add(b8, b8)
+  a10 = f32[4,10] add(a9, a9)
+  b10 = f32[4,10] add(b9, b9)
+  a11 = f32[4,10] add(a10, a10)
+  b11 = f32[4,10] add(b10, b10)
+  a12 = f32[4,10] add(a11, a11)
+  b12 = f32[4,10] add(b11, b11)
+  a13 = f32[4,10] add(a12, a12)
+  b13 = f32[4,10] add(b12, b12)
+  a14 = f32[4,10] add(a13, a13)
+  b14 = f32[4,10] add(b13, b13)
+  a15 = f32[4,10] add(a14, a14)
+  b15 = f32[4,10] add(b14, b14)
+  a16 = f32[4,10] add(a15, a15)
+  b16 = f32[4,10] add(b15, b15)
+  a17 = f32[4,10] add(a16, a16)
+  b17 = f32[4,10] add(b16, b16)
+  s_a = f32[4,2] slice(a17), slice={[0:4], [0:2]}
+  s_b = f32[4,2] slice(b17), slice={[0:4], [0:2]}
+  c_a = f32[4,2] collective-permute(s_a), channel_id=1, source_target_pairs={{0,1}}
+  c_b = f32[4,2] collective-permute(s_b), channel_id=2, source_target_pairs={{0,1}}
+  ROOT root = (f32[4,2], f32[4,2]) tuple(c_a, c_b)
+}
+)";
+  CheckCollectivePermuteCSE(hlo_string, std::nullopt,
+                            /*enable_enzyme_comms_opt=*/true);
+}
+
 }  // namespace
 }  // namespace xla
