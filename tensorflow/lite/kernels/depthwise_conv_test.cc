@@ -53,7 +53,8 @@ class BaseDepthwiseConvolutionOpModel : public SingleOpModel {
       const TensorData& filter, const TensorData& output, Padding padding_type,
       int dilation_factor = 1, int stride_width = 1, int stride_height = 1,
       ActivationFunctionType fused_activation_function =
-          ActivationFunctionType_NONE) {
+          ActivationFunctionType_NONE,
+      TensorType bias_type = TensorType_FLOAT32) {
     input_ = AddInput(input);
     filter_ = AddInput(filter);
 
@@ -76,9 +77,11 @@ class BaseDepthwiseConvolutionOpModel : public SingleOpModel {
               input.scale * filter.per_channel_quantization_scales[i];
           bias_zero_points[i] = 0;
         }
-        tflite::TensorType bias_type = TensorType_INT32;
-        if (input.type == TensorType_INT16) {
-          bias_type = TensorType_INT64;
+        if (bias_type == TensorType_FLOAT32) {
+          bias_type = TensorType_INT32;
+          if (input.type == TensorType_INT16) {
+            bias_type = TensorType_INT64;
+          }
         }
         TensorData bias{bias_type,
                         {bias_size},
@@ -1726,8 +1729,9 @@ class PerChannelQuantizedDepthwiseConvolutionOpModel
  public:
   using BaseDepthwiseConvolutionOpModel::BaseDepthwiseConvolutionOpModel;
 
+  template <typename T = int8_t>
   void SetInput(std::initializer_list<float> data) {
-    QuantizeAndPopulate<int8_t>(input_, data);
+    QuantizeAndPopulate<T>(input_, data);
   }
 
   void SetFilter(std::initializer_list<float> data) {
@@ -1738,10 +1742,14 @@ class PerChannelQuantizedDepthwiseConvolutionOpModel
     PerChannelQuantizeBias(bias_, data);
   }
 
-  std::vector<int8_t> GetOutput() { return ExtractVector<int8_t>(output_); }
+  template <typename T = int8_t>
+  std::vector<T> GetOutput() {
+    return ExtractVector<T>(output_);
+  }
+  template <typename T = int8_t>
   std::vector<float> GetDequantizedOutput() {
-    return Dequantize<int8_t>(ExtractVector<int8_t>(output_), GetScale(output_),
-                              GetZeroPoint(output_));
+    return Dequantize<T>(ExtractVector<T>(output_), GetScale(output_),
+                         GetZeroPoint(output_));
   }
 };
 
@@ -2121,6 +2129,134 @@ TEST_P(PerChannelQuantizedDepthwiseConvolutionOpTest,
                       4, 8,  0, 0, 21, 24, 0, 0,
                   },
                   0.6)));
+}
+
+TEST_P(PerChannelQuantizedDepthwiseConvolutionOpTest,
+       SimplePerChannel16x8Bias32) {
+  const float scale = 128.0 / 65536;
+  PerChannelQuantizedDepthwiseConvolutionOpModel m(
+      GetRegistration(), {TensorType_INT16, {1, 2, 3, 2}, 0, 0, scale, 0},
+      {TensorType_INT8,
+       // [1 * 2 * 2 * 4] as [input_channel, y, x, output_channel]
+       {1, 2, 2, 4},
+       0,
+       0,
+       0,
+       0,
+       /*per_channel_quantization=*/true,
+       /*per_channel_quantization_scales=*/{1, 2, 3, 4},
+       /*per_channel_quantization_offsets=*/{0, 0, 0, 0},
+       /*channel_index=*/3},
+      {TensorType_INT16, {}, 0, 0, scale, 0}, Padding_VALID,
+      /*dilation_factor=*/1, /*stride_width=*/1, /*stride_height=*/1,
+      ActivationFunctionType_NONE, TensorType_INT32);
+  m.SetInput<int16_t>({
+      // [1 * 2 * 3 * 2] as [batch, y, x, input_channel]
+      3,
+      2,  // batch = 0, y = 0, x = 0
+      1,
+      -1,  // batch = 0, y = 0, x = 1
+      -2,
+      -3,  // batch = 0, y = 0, x = 2
+      4,
+      3,  // batch = 0, y = 1, x = 0
+      2,
+      -2,  // batch = 0, y = 1, x = 1
+      -3,
+      -4,  // batch = 0, y = 1, x = 2
+  });
+  m.SetFilter(
+      /*filter data*/
+      {
+          // [1 * 2 * 2 * 4] as [input_channel, y, x, output_channel]
+          // depth multiplier = 2
+          1,
+          2,
+          3,
+          4,  // y = 0, x = 0
+          3,
+          4,
+          5,
+          6,  // y = 0, x = 1
+          7,
+          8,
+          5,
+          6,  // y = 1, x = 0
+          3,
+          4,
+          1,
+          2,  // y = 1, x = 1
+      });
+  m.SetBias({3, -2, 4, 6});
+
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetDequantizedOutput<int16_t>(),
+              ElementsAreArray(ArrayFloatNear(
+                  {43, 48, 21.9960938, 22, 3, -4, -29.0039062, -54})));
+}
+
+TEST_P(PerChannelQuantizedDepthwiseConvolutionOpTest,
+       SimplePerChannel16x8Bias64) {
+  const float scale = 128.0 / 65536;
+  PerChannelQuantizedDepthwiseConvolutionOpModel m(
+      GetRegistration(), {TensorType_INT16, {1, 2, 3, 2}, 0, 0, scale, 0},
+      {TensorType_INT8,
+       // [1 * 2 * 2 * 4] as [input_channel, y, x, output_channel]
+       {1, 2, 2, 4},
+       0,
+       0,
+       0,
+       0,
+       /*per_channel_quantization=*/true,
+       /*per_channel_quantization_scales=*/{1, 2, 3, 4},
+       /*per_channel_quantization_offsets=*/{0, 0, 0, 0},
+       /*channel_index=*/3},
+      {TensorType_INT16, {}, 0, 0, scale, 0}, Padding_VALID,
+      /*dilation_factor=*/1, /*stride_width=*/1, /*stride_height=*/1,
+      ActivationFunctionType_NONE, TensorType_INT64);
+  m.SetInput<int16_t>({
+      // [1 * 2 * 3 * 2] as [batch, y, x, input_channel]
+      3,
+      2,  // batch = 0, y = 0, x = 0
+      1,
+      -1,  // batch = 0, y = 0, x = 1
+      -2,
+      -3,  // batch = 0, y = 0, x = 2
+      4,
+      3,  // batch = 0, y = 1, x = 0
+      2,
+      -2,  // batch = 0, y = 1, x = 1
+      -3,
+      -4,  // batch = 0, y = 1, x = 2
+  });
+  m.SetFilter(
+      /*filter data*/
+      {
+          // [1 * 2 * 2 * 4] as [input_channel, y, x, output_channel]
+          // depth multiplier = 2
+          1,
+          2,
+          3,
+          4,  // y = 0, x = 0
+          3,
+          4,
+          5,
+          6,  // y = 0, x = 1
+          7,
+          8,
+          5,
+          6,  // y = 1, x = 0
+          3,
+          4,
+          1,
+          2,  // y = 1, x = 1
+      });
+  m.SetBias({3, -2, 4, 6});
+
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetDequantizedOutput<int16_t>(),
+              ElementsAreArray(ArrayFloatNear(
+                  {43, 48, 21.9960938, 22, 3, -4, -29.0039062, -54})));
 }
 
 INSTANTIATE_TEST_SUITE_P(
