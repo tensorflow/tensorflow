@@ -7263,7 +7263,7 @@ class NarrowBoundaryLocalizer {
         return Localize(node->operand(0));
       case HloOpcode::kConstant:
         if (!node->literal().IsAllFirst()) {
-          return nullptr;
+          return LocalizeConstant(node, local_sharding_);
         }
         return Broadcast(
             local_shape,
@@ -7333,6 +7333,27 @@ class NarrowBoundaryLocalizer {
         Broadcast(local_shape, offset)));
   }
 
+  // Returns the shard of `constant` under `sharding`. Every device holds the
+  // whole constant, so it cuts its shard out of it without communication.
+  HloInstruction* LocalizeConstant(const HloInstruction* constant,
+                                   const HloSharding& sharding) {
+    SpmdBuilder* builder = visitor_.builder();
+    HloInstruction* whole = builder->AddInstruction(constant->Clone());
+    whole->clear_sharding();
+    if (sharding.IsReplicated()) {
+      return whole;
+    }
+    HloInstruction* padded =
+        PadBaseShapeBeforeUnevenTiledSharding(whole, sharding, builder);
+    const Shape shard_shape = MakePartitionedShape(constant->shape(), sharding);
+    return builder->AddInstruction(HloInstruction::CreateDynamicSlice(
+        shard_shape, padded,
+        MakePartitionOffsets(padded->shape(), sharding,
+                             visitor_.MakePartitioningState().partition_id,
+                             builder),
+        shard_shape.dimensions()));
+  }
+
   absl::StatusOr<HloInstruction*> LocalizeBroadcast(
       const HloInstruction* broadcast, const Shape& local_shape) {
     const HloInstruction* operand = broadcast->operand(0);
@@ -7355,6 +7376,25 @@ class NarrowBoundaryLocalizer {
     if (ShapeUtil::SameDimensions(operand->shape(), broadcast->shape()) &&
         IsIdentityPermutation(dims)) {
       return Localize(operand);
+    }
+    // A constant operand has the dimensions `dims` of the broadcast, so its
+    // local shard is its shard under `local_sharding_` without the other
+    // dimensions. Removing dimensions keeps the rest in order, so `dims` has
+    // to be sorted.
+    if (operand->opcode() == HloOpcode::kConstant && absl::c_is_sorted(dims)) {
+      std::vector<int64_t> new_dims;
+      for (int64_t d = 0; d < local_shape.dimensions().size(); ++d) {
+        if (!absl::c_linear_search(dims, d)) {
+          new_dims.push_back(d);
+        }
+      }
+      HloInstruction* local_operand = LocalizeConstant(
+          operand, hlo_sharding_util::RemoveShapeDimensions(
+                       hlo_sharding_util::PartiallyReplicateTiledShardingOnDims(
+                           local_sharding_, new_dims),
+                       new_dims));
+      return visitor_.builder()->AddInstruction(
+          HloInstruction::CreateBroadcast(local_shape, local_operand, dims));
     }
     // Degenerate broadcast lowered as broadcast(reshape(source)), where the
     // reshape drops only size-1 dimensions that are not partitioned in

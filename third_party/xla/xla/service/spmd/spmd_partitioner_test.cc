@@ -35325,6 +35325,65 @@ ENTRY e {
   }
 }
 
+// A mask built from a non-splat constant selects between two strips that are
+// narrow along dimension 1 and unevenly partitioned along dimension 2. Along
+// the partitioned dimension every shard has to see its own part of the
+// constant.
+TEST_P(SpmdPartitioningTest, NarrowBoundaryLocalizerLocalizesConstants) {
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule m
+ENTRY e {
+  %p0 = f32[2,16,7] parameter(0), sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  %p1 = f32[2,16,7] parameter(1), sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  %base = f32[2,16,7] parameter(2), sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  %sl0 = f32[2,3,7] slice(%p0), slice={[0:2], [0:3], [0:7]}, sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  %sl1 = f32[2,3,7] slice(%p1), slice={[0:2], [0:3], [0:7]}, sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+$0
+  %sel = f32[2,3,7] select(%mask, %sl0, %sl1), sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+  %c0 = s32[] constant(0), sharding={replicated}
+  ROOT %dus = f32[2,16,7] dynamic-update-slice(%base, %sel, %c0, %c0, %c0),
+    sharding={devices=[1,2,2]<=[2,2]T(1,0)}
+}
+)hlo";
+  struct Case {
+    absl::string_view name;
+    absl::string_view mask;
+  };
+  static constexpr Case kCases[] = {
+      {"broadcast_along_narrow_dim", R"hlo(
+  %c = pred[3] constant({false, false, true}), sharding={replicated}
+  %mask = pred[2,3,7] broadcast(%c), dimensions={1}, sharding={devices=[1,2,2]<=[2,2]T(1,0)})hlo"},
+      {"broadcast_along_partitioned_dim", R"hlo(
+  %c = pred[7] constant({true, false, false, true, false, true, true}), sharding={replicated}
+  %mask = pred[2,3,7] broadcast(%c), dimensions={2}, sharding={devices=[1,2,2]<=[2,2]T(1,0)})hlo"},
+      {"broadcast_along_both_dims", R"hlo(
+  %c = pred[3,7] constant({
+    {true, false, false, true, false, true, true},
+    {false, true, true, false, true, false, false},
+    {true, true, false, false, true, true, false}
+  }), sharding={replicated}
+  %mask = pred[2,3,7] broadcast(%c), dimensions={1,2}, sharding={devices=[1,2,2]<=[2,2]T(1,0)})hlo"},
+      {"direct", R"hlo(
+  %mask = pred[2,3,7] constant({
+    {{true, false, false, true, false, true, true},
+     {false, true, true, false, true, false, false},
+     {true, true, false, false, true, true, false}},
+    {{false, true, false, true, true, false, true},
+     {true, false, true, false, false, true, true},
+     {false, false, true, true, false, false, true}}
+  }), sharding={devices=[1,2,2]<=[2,2]T(1,0)})hlo"},
+  };
+  for (const Case& c : kCases) {
+    SCOPED_TRACE(c.name);
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<HloModule> module,
+        PartitionAndCheckValues(absl::Substitute(kHlo, c.mask),
+                                /*num_devices=*/4, /*reference_module=*/"",
+                                /*enable_enzyme_opt=*/true));
+    VerifyNoCollectives(module.get());
+  }
+}
+
 }  // namespace
 }  // namespace spmd
 }  // namespace xla
