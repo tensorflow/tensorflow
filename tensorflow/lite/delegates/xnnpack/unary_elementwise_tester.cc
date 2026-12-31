@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -31,17 +32,63 @@ limitations under the License.
 #include "flatbuffers/buffer.h"  // from @flatbuffers
 #include "flatbuffers/flatbuffer_builder.h"  // from @flatbuffers
 #include "flatbuffers/string.h"  // from @flatbuffers
+#include "tensorflow/compiler/mlir/lite/schema/schema_conversion_utils.h"
 #include "tensorflow/lite/core/interpreter_builder.h"
 #include "tensorflow/lite/core/kernels/register.h"
 #include "tensorflow/lite/delegates/xnnpack/test_util.h"
 #include "tensorflow/lite/interpreter.h"
 #include "tensorflow/lite/profiling/buffered_profiler.h"
-#include "tensorflow/lite/schema/schema_conversion_utils.h"
 #include "tensorflow/lite/schema/schema_generated.h"
 #include "tensorflow/lite/version.h"
 
 namespace tflite {
 namespace xnnpack {
+
+namespace {
+
+TfLiteStatus PrepareUnarySameShape(TfLiteContext* context, TfLiteNode* node) {
+  if (node->inputs->size != 1 || node->outputs->size != 1) {
+    return kTfLiteError;
+  }
+  const TfLiteTensor* input = &context->tensors[node->inputs->data[0]];
+  TfLiteTensor* output = &context->tensors[node->outputs->data[0]];
+  output->type = input->type;
+  return context->ResizeTensor(context, output,
+                               TfLiteIntArrayCopy(input->dims));
+}
+
+TfLiteStatus ReferenceCbrtEval(TfLiteContext* context, TfLiteNode* node) {
+  const TfLiteTensor* input = &context->tensors[node->inputs->data[0]];
+  TfLiteTensor* output = &context->tensors[node->outputs->data[0]];
+  if (input->type != kTfLiteFloat32 || output->type != kTfLiteFloat32) {
+    return kTfLiteError;
+  }
+  const size_t num_elements = input->bytes / sizeof(float);
+  const float* in_data = input->data.f;
+  float* out_data = output->data.f;
+  for (size_t i = 0; i < num_elements; ++i) {
+    out_data[i] = std::cbrt(in_data[i]);
+  }
+  return kTfLiteOk;
+}
+
+TfLiteStatus FailIfNotDelegatedEval(TfLiteContext* context, TfLiteNode* node) {
+  return kTfLiteError;
+}
+
+TfLiteRegistration* RegisterReferenceCbrt() {
+  static TfLiteRegistration r = {/*init=*/nullptr, /*free=*/nullptr,
+                                 PrepareUnarySameShape, ReferenceCbrtEval};
+  return &r;
+}
+
+TfLiteRegistration* RegisterUnimplementedCbrt() {
+  static TfLiteRegistration r = {/*init=*/nullptr, /*free=*/nullptr,
+                                 PrepareUnarySameShape, FailIfNotDelegatedEval};
+  return &r;
+}
+
+}  // namespace
 
 void UnaryElementwiseTester::Test(tflite::BuiltinOperator unary_op,
                                   TfLiteDelegate* delegate) const {
@@ -64,20 +111,24 @@ void UnaryElementwiseTester::Test(tflite::BuiltinOperator unary_op,
   std::vector<char> buffer = CreateTfLiteModel(unary_op);
   const Model* model = GetModel(buffer.data());
 
+  ::tflite::ops::builtin::BuiltinOpResolverWithoutDefaultDelegates
+      delegate_resolver;
+  ::tflite::ops::builtin::BuiltinOpResolverWithoutDefaultDelegates
+      default_resolver;
+  if (unary_op == BuiltinOperator_STABLEHLO_CBRT &&
+      default_resolver.FindOp(unary_op, /*version=*/1) == nullptr) {
+    default_resolver.AddBuiltin(BuiltinOperator_STABLEHLO_CBRT,
+                                RegisterReferenceCbrt());
+    delegate_resolver.AddBuiltin(BuiltinOperator_STABLEHLO_CBRT,
+                                 RegisterUnimplementedCbrt());
+  }
+
   std::unique_ptr<Interpreter> delegate_interpreter;
-  ASSERT_EQ(
-      InterpreterBuilder(
-          model,
-          ::tflite::ops::builtin::BuiltinOpResolverWithoutDefaultDelegates())(
-          &delegate_interpreter),
-      kTfLiteOk);
+  ASSERT_EQ(InterpreterBuilder(model, delegate_resolver)(&delegate_interpreter),
+            kTfLiteOk);
   std::unique_ptr<Interpreter> default_interpreter;
-  ASSERT_EQ(
-      InterpreterBuilder(
-          model,
-          ::tflite::ops::builtin::BuiltinOpResolverWithoutDefaultDelegates())(
-          &default_interpreter),
-      kTfLiteOk);
+  ASSERT_EQ(InterpreterBuilder(model, default_resolver)(&default_interpreter),
+            kTfLiteOk);
 
   ASSERT_TRUE(delegate_interpreter);
   ASSERT_TRUE(default_interpreter);
