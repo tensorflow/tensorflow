@@ -149,6 +149,10 @@ class PerChannelHybridDepthwiseConvolutionOpModel
     PerChannelSymmetricQuantizeAndPopulate(filter_, data);
   }
 
+  void SetQuantizedFilter(std::initializer_list<int8_t> data) {
+    PopulateTensor<int8_t>(filter_, data);
+  }
+
   void SetBias(const std::vector<float>& data) { PopulateTensor(bias_, data); }
 
   std::vector<float> GetOutput() { return ExtractVector<float>(output_); }
@@ -452,6 +456,76 @@ TEST_P(PerChannelHybridDepthwiseConvolutionOpTest,
                       24, 36, 0, 0,  4,  8,  0,  0,  16, 24, 0,  0,
                   },
                   0.16)));
+}
+
+TEST_P(PerChannelHybridDepthwiseConvolutionOpTest, PerTensorFilterTest) {
+  PerChannelHybridDepthwiseConvolutionOpModel m(
+      GetRegistration(), {TensorType_FLOAT32, {1, 3, 3, 8}},
+      {TensorType_INT8,
+       {1, 3, 3, 8},
+       /*min=*/0,
+       /*max=*/0,
+       /*scale=*/0.5f,
+       /*zero_point=*/0},
+      {TensorType_FLOAT32, {}}, Padding_VALID);
+  m.SetInput({1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 6, 7, 8, 1, 2,
+              3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4,
+              5, 6, 7, 8, 1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 6,
+              7, 8, 1, 2, 3, 4, 5, 6, 7, 8, 1, 2, 3, 4, 5, 6, 7, 8});
+  m.SetQuantizedFilter({
+      2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+      2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+      2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+  });
+  m.SetBias({0.5f, -0.5f, 1.0f, -1.0f, 0.0f, 2.0f, -2.0f, 3.0f});
+
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  // Effective weight is 2 * 0.5 = 1.0 across all 9 taps and 8 channels.
+  EXPECT_THAT(
+      m.GetOutput(),
+      ElementsAreArray(ArrayFloatNear(
+          {9.5f, 17.5f, 28.0f, 35.0f, 45.0f, 56.0f, 61.0f, 75.0f}, 0.5f)));
+}
+
+TEST_P(PerChannelHybridDepthwiseConvolutionOpTest,
+       PerTensorFilterDepthMultiplierTest) {
+  PerChannelHybridDepthwiseConvolutionOpModel m(
+      GetRegistration(), {TensorType_FLOAT32, {1, 2, 2, 2}},
+      {TensorType_INT8,
+       {1, 2, 2, 4},
+       /*min=*/0,
+       /*max=*/0,
+       /*scale=*/0.25f,
+       /*zero_point=*/0},
+      {TensorType_FLOAT32, {}}, Padding_VALID);
+  m.SetInput({1, 2, 1, 2, 1, 2, 1, 2});
+  m.SetQuantizedFilter({4, -4, 4, 8, 4, -4, 4, 8, 4, -4, 4, 8, 4, -4, 4, 8});
+  m.SetBias({0, 1, -1, 2});
+
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutput(), ElementsAreArray(ArrayFloatNear(
+                                 {4.0f, -3.0f, 7.0f, 18.0f}, 0.1f)));
+}
+
+TEST_P(PerChannelHybridDepthwiseConvolutionOpTest,
+       PerTensorFilterNonMultipleOfFourChannelsTest) {
+  PerChannelHybridDepthwiseConvolutionOpModel m(
+      GetRegistration(), {TensorType_FLOAT32, {1, 2, 2, 5}},
+      {TensorType_INT8,
+       {1, 2, 2, 5},
+       /*min=*/0,
+       /*max=*/0,
+       /*scale=*/0.5f,
+       /*zero_point=*/0},
+      {TensorType_FLOAT32, {}}, Padding_VALID);
+  m.SetInput({1, 2, 3, 4, 5, 1, 2, 3, 4, 5, 1, 2, 3, 4, 5, 1, 2, 3, 4, 5});
+  m.SetQuantizedFilter(
+      {2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2});
+  m.SetBias({0.5f, -0.5f, 1.0f, -1.0f, 2.0f});
+
+  ASSERT_EQ(m.Invoke(), kTfLiteOk);
+  EXPECT_THAT(m.GetOutput(), ElementsAreArray(ArrayFloatNear(
+                                 {4.5f, 7.5f, 13.0f, 15.0f, 22.0f}, 0.2f)));
 }
 
 INSTANTIATE_TEST_SUITE_P(
