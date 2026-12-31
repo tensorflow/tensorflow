@@ -100,6 +100,11 @@ absl::Status SparseTensorToCSRSparseMatrixCPUFunctor::operator()(
             absl::StrCat("Batch index ", cur_batch,
                          " is outside of valid range [0, ", batch_size, ")"));
       }
+      if (cur_batch < prev_batch) {
+        return absl::InvalidArgumentError(absl::StrCat(
+            "Batch index ", cur_batch,
+            " is out of order; batch indices must be non-decreasing"));
+      }
       int64_t row = indices(i, 1);
       if (row < 0 || row >= num_rows) {
         return absl::InvalidArgumentError(

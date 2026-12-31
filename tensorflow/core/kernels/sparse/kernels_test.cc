@@ -109,6 +109,28 @@ TEST(SparseTensorToCSRSparseMatrix, InvalidBatchThrowsIllegalArgument) {
                                  "Batch index .* is outside of valid range")));
 }
 
+TEST(SparseTensorToCSRSparseMatrix, OutOfOrderBatchThrowsIllegalArgument) {
+  const auto indices =
+      test::AsTensor<int64_t>({2, 0, 0,  //
+                               0, 0, 0},
+                              TensorShape({2, 3}));
+  Tensor batch_ptr(DT_INT32, {4});
+  Tensor csr_col_ind(DT_INT32, {2});
+  Tensor csr_row_ptr(DT_INT32, {12});
+  test::FillFn<int32_t>(&csr_row_ptr, [](int unused) { return 0; });
+
+  functor::SparseTensorToCSRSparseMatrixCPUFunctor coo_to_csr;
+  EXPECT_THAT(
+      coo_to_csr(/*batch_size=*/3, /*num_rows=*/3, /*num_cols=*/4,
+                 indices.template matrix<int64_t>(), batch_ptr.vec<int32_t>(),
+                 csr_row_ptr.vec<int32_t>(), csr_col_ind.vec<int32_t>()),
+      absl_testing::StatusIs(
+          tsl::error::Code::INVALID_ARGUMENT,
+          ::testing::HasSubstr(
+              "Batch index 0 is out of order; batch indices must be "
+              "non-decreasing")));
+}
+
 TEST(SparseTensorToCSRSparseMatrix, InvalidRowThrowsIllegalArgument) {
   const auto indices = test::AsTensor<int64_t>({0, 0, 0,   //
                                                 1, 4, 3,   // Row out of bounds.
