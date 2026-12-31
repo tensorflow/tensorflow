@@ -13,6 +13,8 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include <cstdint>
+
 #include "tensorflow/core/common_runtime/kernel_benchmark_testlib.h"
 #include "tensorflow/core/framework/fake_input.h"
 #include "tensorflow/core/framework/node_def_builder.h"
@@ -259,6 +261,33 @@ TEST_F(ResizeBicubicOpTest, TestAreaRandomDataSeveralInputsSizes3Channels) {
 
 TEST_F(ResizeBicubicOpTest, TestAreaRandomDataSeveralInputsSizes4Channels) {
   RunManyRandomTests(4);
+}
+
+TEST_F(ResizeBicubicOpTest, TestBicubicMultiBatchAndChannels) {
+  for (int channels : {1, 3, 4, 5}) {
+    RunRandomTest(3, 64, 64, 128, 128, channels);
+    // Extreme horizontal downsampling (in_width > 4 * out_width) fallback.
+    RunRandomTest(2, 160, 160, 32, 32, channels);
+  }
+}
+
+TEST_F(ResizeBicubicOpTest, EmptyBatchWithLargeChannels) {
+  for (const TensorShape& shape :
+       {TensorShape({0, 1, 2, 100000000000LL}),
+        TensorShape({0, 1, 4, (int64_t{1} << 62) - 4})}) {
+    TF_ASSERT_OK(NodeDefBuilder("bicubic_empty", "ResizeBicubic")
+                     .Input(FakeInput(DT_FLOAT))
+                     .Input(FakeInput(DT_INT32))
+                     .Attr("align_corners", false)
+                     .Attr("half_pixel_centers", true)
+                     .Finalize(node_def()));
+    TF_ASSERT_OK(InitOp());
+    inputs_.clear();
+    AddInputFromArray<float>(shape, {});
+    AddInputFromArray<int32_t>(TensorShape({2}), {1, 1});
+    TF_ASSERT_OK(RunOpKernel());
+    EXPECT_EQ(GetOutput(0)->shape(), TensorShape({0, 1, 1, shape.dim_size(3)}));
+  }
 }
 
 static Graph* ResizeBicubic(int batch_size, int size, int channels,
