@@ -176,8 +176,9 @@ __global__ void SortedSegmentReductionCustomKernel(
       if (last_output_segment_id < current_output_segment_id) {
         if (last_output_segment_id >= 0 &&
             last_output_segment_id < output_outer_dim_size) {
-          const Index output_index =
-              last_output_segment_id * inner_dim_size + segment_offset;
+          const int64_t output_index =
+              static_cast<int64_t>(last_output_segment_id) * inner_dim_size +
+              segment_offset;
           // Decide whether to write result to global memory using atomic
           // operations.
           if (last_output_segment_id == first_segment_id) {
@@ -199,8 +200,9 @@ __global__ void SortedSegmentReductionCustomKernel(
     // the following strip.
     if (last_output_segment_id >= 0 &&
         last_output_segment_id < output_outer_dim_size) {
-      const Index output_index =
-          last_output_segment_id * inner_dim_size + segment_offset;
+      const int64_t output_index =
+          static_cast<int64_t>(last_output_segment_id) * inner_dim_size +
+          segment_offset;
       AtomicReductionF()(output + output_index, reduce_res);
     }
   }
@@ -215,8 +217,9 @@ __global__ void SegmentMeanNormalizeKernel(
     SegmentId segment_size = segment_offsets[seg + 1] - segment_offsets[seg];
     segment_size = max(segment_size, Index(1));  // Avoid division by zero
     T inv_norm = T(1) / static_cast<T>(segment_size);
+    const int64_t row_offset = static_cast<int64_t>(seg) * ninner;
     for (Index i : GpuGridRangeX(ninner)) {
-      output[seg * ninner + i] *= inv_norm;
+      output[row_offset + i] *= inv_norm;
     }
   }
 }
@@ -244,8 +247,9 @@ __global__ void SegmentSetEmptyKernel(
   for (SegmentId seg : GpuGridRangeY(nsegments)) {
     SegmentId segment_size = segment_offsets[seg + 1] - segment_offsets[seg];
     if (segment_size == 0) {
+      const int64_t row_offset = static_cast<int64_t>(seg) * ninner;
       for (Index i : GpuGridRangeX(ninner)) {
-        output[seg * ninner + i] = empty_value;
+        output[row_offset + i] = empty_value;
       }
     }
   }
