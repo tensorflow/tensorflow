@@ -319,6 +319,13 @@ struct OpData {
   // The index of the temporary tensor where the quantized inputs are cached.
   int scratch_tensor_index;
   bool compute_row_sums = false;
+  // Cached filter row sums for constant dense hybrid filters, stored in OpData
+  // so they survive memory-planner resets across Prepare calls.
+  std::vector<int32_t> cached_row_sums;
+  const void* cached_row_sums_filter_ptr = nullptr;
+  int cached_row_sums_accum_depth = 0;
+  TfLiteType cached_row_sums_filter_type = kTfLiteNoType;
+  bool cached_row_sums_valid = false;
   // Only used for sparse hybrid fully connected kernels.
   bool ledger_initialized;
   // Used for 4bit hybrid
@@ -855,20 +862,25 @@ TfLiteStatus PrepareImpl(TfLiteContext* context, TfLiteNode* node,
           break;
         }
       }
+      data->cached_row_sums_valid = false;
+      data->cached_row_sums.clear();
       return PrepareImpl4Bit(context, node, optimized_4bit::FilterWidth,
                              data->op_data_4bit->rows_right,
                              optimized_4bit::FilterDepth, batch_size, cols,
                              num_units);
     }
     data->op_data_4bit.reset();
-    TfLiteIntArrayFree(node->temporaries);
-    data->compute_row_sums = true;
-    if (is_sparse) {
-      node->temporaries = TfLiteIntArrayCreate(6);
-    } else {
-      node->temporaries = TfLiteIntArrayCreate(5);
+    const int expected_temporaries = is_sparse ? 6 : 5;
+    if (node->temporaries == nullptr ||
+        node->temporaries->size != expected_temporaries ||
+        node->temporaries->data[0] != data->scratch_tensor_index) {
+      TfLiteIntArrayFree(node->temporaries);
+      node->temporaries = TfLiteIntArrayCreate(expected_temporaries);
+      for (int i = 0; i < expected_temporaries; ++i) {
+        node->temporaries->data[i] = data->scratch_tensor_index + i;
+      }
     }
-    node->temporaries->data[0] = data->scratch_tensor_index;
+    data->compute_row_sums = true;
 
     TfLiteTensor* input_quantized;
     TF_LITE_ENSURE_OK(context, GetTemporarySafe(context, node, /*index=*/0,
@@ -876,9 +888,12 @@ TfLiteStatus PrepareImpl(TfLiteContext* context, TfLiteNode* node,
     input_quantized->type = kTfLiteInt8;
     input_quantized->allocation_type = kTfLiteArenaRw;
 
-    TfLiteIntArray* input_quantized_size = TfLiteIntArrayCopy(input->dims);
-    TF_LITE_ENSURE_OK(context, context->ResizeTensor(context, input_quantized,
-                                                     input_quantized_size));
+    if (input_quantized->bytes == 0 ||
+        !TfLiteIntArrayEqual(input_quantized->dims, input->dims)) {
+      TfLiteIntArray* input_quantized_size = TfLiteIntArrayCopy(input->dims);
+      TF_LITE_ENSURE_OK(context, context->ResizeTensor(context, input_quantized,
+                                                       input_quantized_size));
+    }
 
     node->temporaries->data[1] = data->scratch_tensor_index + 1;
     TfLiteTensor* scaling_factors;
@@ -929,12 +944,18 @@ TfLiteStatus PrepareImpl(TfLiteContext* context, TfLiteNode* node,
                       GetTemporarySafe(context, node, /*index=*/4, &row_sums));
     row_sums->type = kTfLiteInt32;
     row_sums->allocation_type = kTfLiteArenaRwPersistent;
-    int row_sums_dims[1] = {num_units};
+    const bool cache_row_sums_in_op_data =
+        !is_sparse && IsConstantTensor(filter);
+    int row_sums_dims[1] = {cache_row_sums_in_op_data ? 0 : num_units};
     if (!TfLiteIntArrayEqualsArray(row_sums->dims, 1, row_sums_dims)) {
       TfLiteIntArray* row_sums_size = TfLiteIntArrayCreate(1);
       row_sums_size->data[0] = row_sums_dims[0];
       TF_LITE_ENSURE_OK(
           context, context->ResizeTensor(context, row_sums, row_sums_size));
+    }
+    if (!cache_row_sums_in_op_data) {
+      data->cached_row_sums_valid = false;
+      data->cached_row_sums.clear();
     }
 
     if (is_sparse) {
@@ -1922,7 +1943,6 @@ TfLiteStatus EvalHybridDense(
   // Quantize input from float to uint8 + quantization params (scaling factor).
   float* scaling_factors_ptr = GetTensorData<float>(scaling_factors);
   int32_t* input_offset_ptr = GetTensorData<int32_t>(input_offsets);
-  int32_t* row_sums_ptr = GetTensorData<int32_t>(row_sums);
   int8_t* quant_data = GetTensorData<int8_t>(input_quantized);
   const int8_t* filter_data = nullptr;
   std::unique_ptr<int8_t[]> unpacked_filter_data = nullptr;
@@ -1969,12 +1989,42 @@ TfLiteStatus EvalHybridDense(
   }
 
   // Compute output += weight * quantized_input
+  const bool use_cached_row_sums =
+      IsConstantTensor(filter) && filter->data.raw != nullptr;
+  int32_t* row_sums_ptr = nullptr;
+  bool compute_row_sums = data->compute_row_sums;
+  if (use_cached_row_sums) {
+    const bool cache_hit =
+        data->cached_row_sums_valid &&
+        data->cached_row_sums_filter_ptr == filter->data.raw &&
+        data->cached_row_sums.size() == static_cast<size_t>(num_units) &&
+        data->cached_row_sums_accum_depth == input_size &&
+        data->cached_row_sums_filter_type == filter->type;
+    if (cache_hit) {
+      compute_row_sums = false;
+    } else {
+      data->cached_row_sums.resize(num_units);
+      data->cached_row_sums_valid = false;
+      compute_row_sums = true;
+    }
+    row_sums_ptr = data->cached_row_sums.data();
+  } else {
+    row_sums_ptr = GetTensorData<int32_t>(row_sums);
+  }
   int32_t* scratch = GetTensorData<int32_t>(accum_scratch);
   tensor_utils::MatrixBatchVectorMultiplyAccumulate(
       filter_data, num_units, input_size, quant_data, scaling_factors_ptr,
       batch_size, GetTensorData<float>(output), per_channel_scale_ptr,
-      input_offset_ptr, scratch, row_sums_ptr, &data->compute_row_sums,
+      input_offset_ptr, scratch, row_sums_ptr, &compute_row_sums,
       CpuBackendContext::GetFromContext(context));
+  if (use_cached_row_sums && !compute_row_sums &&
+      !data->cached_row_sums_valid) {
+    data->cached_row_sums_filter_ptr = filter->data.raw;
+    data->cached_row_sums_accum_depth = input_size;
+    data->cached_row_sums_filter_type = filter->type;
+    data->cached_row_sums_valid = true;
+  }
+  data->compute_row_sums = compute_row_sums;
 
   // Apply activation function to floats.
   tensor_utils::ApplyActivationToVector(
