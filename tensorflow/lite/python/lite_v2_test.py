@@ -2241,17 +2241,31 @@ class FromSavedModelTest(lite_v2_test_util.ModelTest):
     converter.inference_input_type = tf.int16
     converter.inference_output_type = tf.int16
     converter.optimizations = [lite.Optimize.DEFAULT]
-    inputs = {
-        i.name: np.random.normal(size=i.shape).astype(np.float32)
-        for i in m.inputs
-    }
-    converter.representative_dataset = lambda: [inputs]
+    calib_inputs = [
+        {i.name: np.full(i.shape, -1.0, dtype=np.float32) for i in m.inputs},
+        {i.name: np.full(i.shape, 1.0, dtype=np.float32) for i in m.inputs},
+    ]
+    converter.representative_dataset = lambda: calib_inputs
     content = converter.convert()
 
     interp = interpreter.Interpreter(model_content=content)
+    input_scale = interp.get_input_details()[0]['quantization_parameters'][
+        'scales'
+    ][0]
+    output_scale = interp.get_output_details()[0]['quantization_parameters'][
+        'scales'
+    ][0]
+    self.assertAllClose(output_scale, input_scale * 3.0, rtol=1e-4)
+
     runner = interp.get_signature_runner('serving_default')
-    y = runner(x=np.array([[1, 1, 1], [2, 2, 2], [3, 3, 3]]).astype(np.int16))
-    self.assertEqual([3, 6, 9], list(list(y.values())[0]))
+    x_int16 = np.array(
+        [[10000, 10000, 10000], [20000, 20000, 20000], [30000, 30000, 30000]],
+        dtype=np.int16,
+    )
+    y_int16 = list(runner(x=x_int16).values())[0]
+    expected_float = np.sum(x_int16.astype(np.float32) * input_scale, axis=-1)
+    actual_float = y_int16.astype(np.float32) * output_scale
+    self.assertAllClose(actual_float, expected_float, atol=output_scale)
 
   @test_util.run_v2_only
   def testConstModel(self):

@@ -18,6 +18,7 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -2302,6 +2303,144 @@ TEST_P(BiasInputTest, QuantizationSucceeds) {
   } else {
     EXPECT_EQ(status, kTfLiteError);
   }
+}
+
+ModelT BuildSumModel(float in_min, float in_max, float out_min, float out_max,
+                     bool const_input = false) {
+  ModelT model;
+  model.version = 3;
+  model.buffers.push_back(std::make_unique<BufferT>());
+  auto axis_buf = std::make_unique<BufferT>();
+  int32_t axis_val = 1;
+  axis_buf->data.resize(sizeof(axis_val));
+  std::memcpy(axis_buf->data.data(), &axis_val, sizeof(axis_val));
+  model.buffers.push_back(std::move(axis_buf));
+
+  uint32_t input_buffer_idx = 0;
+  if (const_input) {
+    auto input_buf = std::make_unique<BufferT>();
+    std::vector<float> values(128, in_max);
+    values[0] = in_min;
+    input_buf->data.resize(values.size() * sizeof(float));
+    std::memcpy(input_buf->data.data(), values.data(), input_buf->data.size());
+    input_buffer_idx = model.buffers.size();
+    model.buffers.push_back(std::move(input_buf));
+  }
+
+  auto op_code = std::make_unique<OperatorCodeT>();
+  op_code->builtin_code = BuiltinOperator_SUM;
+  op_code->deprecated_builtin_code = static_cast<int8_t>(BuiltinOperator_SUM);
+  op_code->version = 1;
+  model.operator_codes.push_back(std::move(op_code));
+
+  auto subgraph = std::make_unique<SubGraphT>();
+  auto input = std::make_unique<TensorT>();
+  input->name = "input";
+  input->type = TensorType_FLOAT32;
+  input->shape = {1, 128};
+  input->buffer = input_buffer_idx;
+  input->quantization = std::make_unique<QuantizationParametersT>();
+  input->quantization->min = {in_min};
+  input->quantization->max = {in_max};
+
+  auto axis = std::make_unique<TensorT>();
+  axis->name = "axis";
+  axis->type = TensorType_INT32;
+  axis->shape = {1};
+  axis->buffer = 1;
+
+  auto output = std::make_unique<TensorT>();
+  output->name = "output";
+  output->type = TensorType_FLOAT32;
+  output->shape = {1};
+  output->buffer = 0;
+  output->quantization = std::make_unique<QuantizationParametersT>();
+  output->quantization->min = {out_min};
+  output->quantization->max = {out_max};
+
+  subgraph->tensors.push_back(std::move(input));
+  subgraph->tensors.push_back(std::move(axis));
+  subgraph->tensors.push_back(std::move(output));
+  subgraph->inputs =
+      const_input ? std::vector<int32_t>{} : std::vector<int32_t>{0};
+  subgraph->outputs = {2};
+
+  auto op = std::make_unique<OperatorT>();
+  op->opcode_index = 0;
+  op->inputs = {0, 1};
+  op->outputs = {2};
+  op->builtin_options.type = BuiltinOptions_ReducerOptions;
+  op->builtin_options.Set(ReducerOptionsT{});
+  subgraph->operators.push_back(std::move(op));
+  model.subgraphs.push_back(std::move(subgraph));
+  return model;
+}
+
+TEST(QuantizeSumTest, Int16UsesCalibratedOutputScaleSymmetricAndAsymmetric) {
+  for (const auto& [in_min, out_min] :
+       std::vector<std::pair<float, float>>{{-3.0f, -300.0f}, {0.0f, 0.0f}}) {
+    ModelT model = BuildSumModel(in_min, /*in_max=*/3.0f, out_min,
+                                 /*out_max=*/300.0f);
+    flatbuffers::FlatBufferBuilder builder;
+    ::mlir::lite::internal::FailOnErrorReporter error_reporter;
+    ASSERT_EQ(QuantizeModelAllOperators(&builder, &model, TensorType_INT16,
+                                        TensorType_INT16, /*allow_float=*/false,
+                                        TensorType_INT16, TensorType_INT64,
+                                        &error_reporter),
+              kTfLiteOk);
+
+    const auto& in_t = model.subgraphs[0]->tensors[0];
+    const auto& out_t = model.subgraphs[0]->tensors[2];
+    ASSERT_EQ(in_t->type, TensorType_INT16);
+    ASSERT_EQ(out_t->type, TensorType_INT16);
+    ASSERT_EQ(in_t->quantization->scale.size(), 1);
+    ASSERT_EQ(out_t->quantization->scale.size(), 1);
+    EXPECT_NEAR(in_t->quantization->scale[0], 3.0f / 32767.0f, 1e-6f);
+    EXPECT_NEAR(out_t->quantization->scale[0], 300.0f / 32767.0f, 1e-5f);
+    EXPECT_EQ(in_t->quantization->zero_point, std::vector<int64_t>{0});
+    EXPECT_EQ(out_t->quantization->zero_point, std::vector<int64_t>{0});
+    EXPECT_EQ(model.operator_codes[0]->version, 2);
+  }
+}
+
+TEST(QuantizeSumTest, Int8UsesCalibratedOutputScale) {
+  ModelT model = BuildSumModel(/*in_min=*/0.0f, /*in_max=*/3.0f,
+                               /*out_min=*/0.0f, /*out_max=*/300.0f);
+  flatbuffers::FlatBufferBuilder builder;
+  ::mlir::lite::internal::FailOnErrorReporter error_reporter;
+  ASSERT_EQ(QuantizeModelAllOperators(&builder, &model, TensorType_INT8,
+                                      TensorType_INT8, /*allow_float=*/false,
+                                      TensorType_INT8, TensorType_INT64,
+                                      &error_reporter),
+            kTfLiteOk);
+
+  const auto& in_t = model.subgraphs[0]->tensors[0];
+  const auto& out_t = model.subgraphs[0]->tensors[2];
+  ASSERT_EQ(in_t->type, TensorType_INT8);
+  ASSERT_EQ(out_t->type, TensorType_INT8);
+  ASSERT_EQ(in_t->quantization->scale.size(), 1);
+  ASSERT_EQ(out_t->quantization->scale.size(), 1);
+  EXPECT_NEAR(in_t->quantization->scale[0], 3.0f / 255.0f, 1e-5f);
+  EXPECT_NEAR(out_t->quantization->scale[0], 300.0f / 255.0f, 1e-4f);
+}
+
+TEST(QuantizeSumTest, Int16QuantizesConstantFloatInputAsInt16) {
+  ModelT model = BuildSumModel(/*in_min=*/-3.0f, /*in_max=*/3.0f,
+                               /*out_min=*/-300.0f, /*out_max=*/300.0f,
+                               /*const_input=*/true);
+  flatbuffers::FlatBufferBuilder builder;
+  ::mlir::lite::internal::FailOnErrorReporter error_reporter;
+  ASSERT_EQ(QuantizeModelAllOperators(&builder, &model, TensorType_INT16,
+                                      TensorType_INT16, /*allow_float=*/false,
+                                      TensorType_INT16, TensorType_INT64,
+                                      &error_reporter),
+            kTfLiteOk);
+
+  EXPECT_EQ(model.subgraphs[0]->tensors[0]->type, TensorType_INT16);
+  EXPECT_EQ(model.subgraphs[0]->tensors[2]->type, TensorType_INT16);
+  ASSERT_EQ(model.subgraphs[0]->tensors[2]->quantization->scale.size(), 1);
+  EXPECT_NEAR(model.subgraphs[0]->tensors[2]->quantization->scale[0],
+              300.0f / 32767.0f, 1e-5f);
 }
 
 }  // namespace
