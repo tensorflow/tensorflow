@@ -1104,6 +1104,13 @@ TEST(ShapeUtilTest, IsReshapeOrTransposeBitcast) {
   EXPECT_TRUE(ShapeUtil::IsReshapeOrTransposeBitcast(
       ShapeUtil::MakeShapeWithDenseLayout(F32, {10, 5}, {1, 0}),
       ShapeUtil::MakeShapeWithDenseLayout(F32, {5, 10}, {0, 1})));
+  // Non-self-inverse transpose bitcast (3-cycle on dimensions).
+  EXPECT_TRUE(ShapeUtil::IsReshapeOrTransposeBitcast(
+      ShapeUtil::MakeShapeWithDenseLayout(F32, {2, 3, 4}, {2, 1, 0}),
+      ShapeUtil::MakeShapeWithDenseLayout(F32, {3, 4, 2}, {1, 0, 2})));
+  EXPECT_FALSE(ShapeUtil::IsReshapeOrTransposeBitcast(
+      ShapeUtil::MakeShapeWithDenseLayout(F32, {2, 3, 4}, {2, 1, 0}),
+      ShapeUtil::MakeShapeWithDenseLayout(F32, {3, 4, 2}, {0, 1, 2})));
   EXPECT_TRUE(ShapeUtil::ReshapeIsBitcast(
       ShapeUtil::MakeShapeWithDenseLayout(F32, {3, 2, 2}, {1, 0, 2}),
       ShapeUtil::MakeShapeWithDenseLayout(F16, {6, 2}, {0, 1}),

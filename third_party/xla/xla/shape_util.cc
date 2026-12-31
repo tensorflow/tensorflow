@@ -1766,10 +1766,8 @@ ShapeUtil::ReshapeLeavesDimensionsUnmodified(
   if (ReshapeIsBitcast(a, b, /*ignore_element_type=*/true)) {
     return true;
   }
-  if (std::optional<std::vector<int64_t>> dimensions =
-          ShapeUtil::DeduceTransposeDimensionsForBitcast(a, b)) {
-    return TransposeIsBitcast(b, a, *dimensions,
-                              /*ignore_element_type=*/true);
+  if (ShapeUtil::DeduceTransposeDimensionsForBitcast(a, b).has_value()) {
+    return true;
   }
   return false;
 }
