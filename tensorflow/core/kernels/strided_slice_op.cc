@@ -365,6 +365,10 @@ class StridedSliceGradOp : public OpKernel {
     HANDLE_DIM(8);
 
 #undef HANDLE_DIM
+
+    OP_REQUIRES(context, false,
+                absl::UnimplementedError(absl::StrCat(
+                    "Unhandled input dimensions ", processing_dims)));
   }
 
  private:

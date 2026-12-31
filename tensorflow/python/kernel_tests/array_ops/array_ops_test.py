@@ -1370,6 +1370,29 @@ class StridedSliceGradTest(test_util.TensorFlowTestCase,
                            parameterized.TestCase):
   """Test that strided slice's custom gradient produces correct gradients."""
 
+  @test_util.run_in_graph_and_eager_modes
+  def testRank9GradientFailsInsteadOfReturningUninitializedOutput(self):
+    # Rank-8 gradients are supported and must keep working.
+    rank8_shape = [1] * 7 + [1024]
+    rank8_dy = array_ops.ones([1] * 7, dtype=dtypes.float32)
+    rank8_grad = array_ops.strided_slice_grad(
+        rank8_shape, [0, 0], [0, 1], [1, 1], rank8_dy,
+        ellipsis_mask=1, shrink_axis_mask=2)
+    rank8_expected = np.zeros(rank8_shape, dtype=np.float32)
+    rank8_expected.reshape(-1)[0] = 1.0
+    self.assertAllEqual(self.evaluate(rank8_grad), rank8_expected)
+
+    # StridedSliceGrad supports at most rank 8. A rank-9 gradient must fail
+    # rather than returning the unwritten output buffer.
+    rank9_shape = [1] * 8 + [1024]
+    rank9_dy = array_ops.ones([1] * 8, dtype=dtypes.float32)
+    with self.assertRaisesRegex(
+        errors.UnimplementedError, "Unhandled input dimensions 9"):
+      grad = array_ops.strided_slice_grad(
+          rank9_shape, [0, 0], [0, 1], [1, 1], rank9_dy,
+          ellipsis_mask=1, shrink_axis_mask=2)
+      self.evaluate(grad)
+
   @parameterized.parameters(set((True, context.executing_eagerly())))
   @test_util.disable_xla(
       "b/210077724: Auto-clustering with where op isn't supported. Has loose "
