@@ -1190,6 +1190,12 @@ def isrealobj(x):
 @tf_export.tf_export('experimental.numpy.isnan', v1=[])
 @np_utils.np_doc('isnan')
 def isnan(x):
+  x = np_array_ops.asarray(x)
+  if x.dtype.is_complex:
+    return math_ops.logical_or(
+        math_ops.is_nan(math_ops.real(x)),
+        math_ops.is_nan(math_ops.imag(x)),
+    )
   return _scalar(math_ops.is_nan, x, True)
 
 
@@ -1238,6 +1244,12 @@ def nanmean(a, axis=None, dtype=None, keepdims=None):  # pylint: disable=missing
 @tf_export.tf_export('experimental.numpy.isfinite', v1=[])
 @np_utils.np_doc('isfinite')
 def isfinite(x):
+  x = np_array_ops.asarray(x)
+  if x.dtype.is_complex:
+    return math_ops.logical_and(
+        math_ops.is_finite(math_ops.real(x)),
+        math_ops.is_finite(math_ops.imag(x)),
+    )
   return _scalar(math_ops.is_finite, x, True)
 
 
