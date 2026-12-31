@@ -149,6 +149,10 @@ WeightCacheBuilder::WeightCacheBuilder(WeightCacheBuilder&& other)
 #undef XNN_MOVE_CONSTRUCT_MEMBER
 
 WeightCacheBuilder& WeightCacheBuilder::operator=(WeightCacheBuilder&& other) {
+  if (this == &other) {
+    return *this;
+  }
+  data_.UnMap();
 #define XNN_MOVE_MEMBER(x) x = std::move(other.x)
   XNN_MOVE_MEMBER(data_);
   XNN_MOVE_MEMBER(schema_);
@@ -243,7 +247,7 @@ void WeightCacheBuilder::Reset() { *this = WeightCacheBuilder(); }
 
 void WeightCacheBuilder::ReleaseStagingBuffer() {
   if (!is_build_step_.load(std::memory_order_acquire)) {
-    data_.reset();
+    data_.UnMap();
     capacity_ = 0;
   }
 }
@@ -251,12 +255,17 @@ void WeightCacheBuilder::ReleaseStagingBuffer() {
 void* WeightCacheBuilder::Reserve(size_t size) {
   if (size > capacity_) {
     // We don't care about the data when we are reserving space. We save memory
-    // by deleting the existing buffer first.
-    data_.reset(nullptr);
-    data_ = std::make_unique<uint8_t[]>(size + kMinAlignment);
-    capacity_ = size;
+    // by unmapping the existing buffer first.
+    data_.UnMap();
+    capacity_ = 0;
+    if (size > SIZE_MAX - kChunkAlignmentPadding ||
+        !data_.Map(MMapHandle::kAnonymous, size + kChunkAlignmentPadding,
+                   kWeightCacheVmaName)) {
+      return nullptr;
+    }
+    capacity_ = data_.size() - kChunkAlignmentPadding;
   }
-  return Align(data_.get(), kMinAlignment);
+  return Align(data_.data(), kMinAlignment);
 }
 
 BufferLocation WeightCacheBuilder::Append(PackIdentifier pack_id,
@@ -333,7 +342,7 @@ bool WeightCacheBuilder::StopBuildStep(bool release_staging_buffer) {
   // `data_` (`ReleaseStagingBuffer()` is a no-op while building).
   ScopeGuard end_build_step([this, release_staging_buffer] {
     if (release_staging_buffer) {
-      data_.reset();
+      data_.UnMap();
       capacity_ = 0;
     }
     is_build_step_.store(false, std::memory_order_release);
