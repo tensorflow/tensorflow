@@ -25,10 +25,12 @@ limitations under the License.
 #include <variant>
 
 #include "absl/base/call_once.h"
+#include "absl/base/thread_annotations.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
+#include "absl/synchronization/mutex.h"
 #include "third_party/gpus/cuda/include/cuda.h"
 #include "xla/stream_executor/cuda/cuda_event.h"
 #include "xla/stream_executor/cuda/cuda_executor.h"
@@ -157,7 +159,8 @@ class CudaStream : public StreamCommon {
              CUstream stream_handle, CudaStreamType type,
              const GreenContext* green_context);
 
-  absl::Status RecordCompletedEvent();
+  absl::Status RecordCompletedEvent()
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(completed_event_mu_);
 
   absl::Status LaunchKernel(const ThreadDim& thread_dims,
                             const BlockDim& block_dims,
@@ -171,7 +174,8 @@ class CudaStream : public StreamCommon {
       Event* launch_completion_event) override;
 
   StreamExecutor* executor_;
-  CudaEvent completed_event_;
+  absl::Mutex completed_event_mu_;
+  CudaEvent completed_event_ ABSL_GUARDED_BY(completed_event_mu_);
   CUstream stream_handle_;
   CudaStreamType type_;
   const GreenContext* green_context_;

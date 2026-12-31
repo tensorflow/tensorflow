@@ -22,6 +22,7 @@ limitations under the License.
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <gmock/gmock.h>
@@ -468,6 +469,56 @@ TEST_F(CudaStreamTest, NestedCaptureFails) {
   // Second capture on the same stream fails-fast
   EXPECT_THAT(handle2_or, StatusIs(absl::StatusCode::kFailedPrecondition));
   EXPECT_THAT(handle1.EndCapture(), IsOk());
+}
+
+TEST_F(CudaStreamTest, ConcurrentWaitForStream) {
+  constexpr int kNumWaiters = 8;
+  constexpr int kNumIterations = 50;
+  constexpr int kNumElements = 256;
+
+  DeviceAddress<uint32_t> device_buf =
+      executor_->AllocateArray<uint32_t>(kNumElements, 0);
+  absl::Cleanup free_buf = [&] { executor_->Deallocate(&device_buf); };
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<CudaStream> source_stream,
+                       CudaStream::Create(executor_,
+                                          /*priority=*/std::nullopt));
+  std::atomic<int> completed_callbacks{0};
+  std::vector<std::unique_ptr<CudaStream>> waiter_streams;
+  waiter_streams.reserve(kNumWaiters);
+  for (int i = 0; i < kNumWaiters; ++i) {
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<CudaStream> waiter,
+        CudaStream::Create(executor_, /*priority=*/std::nullopt));
+    waiter_streams.push_back(std::move(waiter));
+  }
+
+  ASSERT_OK(source_stream->Memset32(&device_buf, 0xCAFEBABE,
+                                    kNumElements * sizeof(uint32_t)));
+
+  absl::Notification start;
+  std::vector<std::unique_ptr<tsl::Thread>> threads;
+  threads.reserve(kNumWaiters);
+  for (int t = 0; t < kNumWaiters; ++t) {
+    CudaStream* waiter = waiter_streams[t].get();
+    threads.push_back(
+        std::unique_ptr<tsl::Thread>(tsl::Env::Default()->StartThread(
+            tsl::ThreadOptions(), "concurrent_wait_for", [&, waiter]() {
+              start.WaitForNotification();
+              for (int iter = 0; iter < kNumIterations; ++iter) {
+                ASSERT_OK(waiter->WaitFor(source_stream.get()));
+                ASSERT_OK(waiter->DoHostCallback([&]() {
+                  completed_callbacks.fetch_add(1, std::memory_order_relaxed);
+                }));
+              }
+              ASSERT_OK(waiter->BlockHostUntilDone());
+            })));
+  }
+  start.Notify();
+  threads.clear();
+
+  EXPECT_EQ(completed_callbacks.load(std::memory_order_relaxed),
+            kNumWaiters * kNumIterations);
 }
 
 }  // namespace
