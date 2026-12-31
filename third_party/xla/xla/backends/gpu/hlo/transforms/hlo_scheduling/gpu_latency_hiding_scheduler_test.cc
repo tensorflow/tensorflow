@@ -34,7 +34,6 @@ limitations under the License.
 #include "absl/strings/substitute.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/sol_latency_estimator.h"
@@ -98,8 +97,7 @@ class GpuLatencyHidingSchedulerBaseTest
     options.set_xla_gpu_pgle_accuracy_checker(strictness);
 
     ABSL_RETURN_IF_ERROR(ScheduleGpuModule(module, /*pointer_size=*/8,
-                                      gpu_device_info, &mlir_context_,
-                                      &alias_info)
+                                      gpu_device_info, &alias_info)
                         .status());
     return module;
   }
@@ -117,8 +115,6 @@ class GpuLatencyHidingSchedulerBaseTest
     config.set_fdo_profile(fdo_profile);
     return config;
   }
-
-  mlir::MLIRContext mlir_context_;
 };
 
 TEST_F(GpuLatencyHidingSchedulerBaseTest,
@@ -3361,7 +3357,7 @@ ENTRY main {
 
   GpuAliasInfo alias_info(h100_device_info);
   ASSERT_OK(ScheduleGpuModule(module.get(), /*pointer_size=*/8,
-                              h100_device_info, &mlir_context_, &alias_info));
+                              h100_device_info, &alias_info));
 
   const std::vector<HloInstruction*>& sequence =
       module->schedule().sequence(entry).instructions();
@@ -3519,9 +3515,9 @@ ENTRY main {
     ABSL_ASSIGN_OR_RETURN(std::unique_ptr<HloModule> module,
                      ParseAndReturnVerifiedModule(
                          make_hlo(opts.rows, opts.fusion_kind), config));
-    ABSL_RETURN_IF_ERROR(ScheduleGpuModule(module.get(), /*pointer_size=*/8, h100,
-                                      &mlir_context_, &alias_info)
-                        .status());
+    ABSL_RETURN_IF_ERROR(
+        ScheduleGpuModule(module.get(), /*pointer_size=*/8, h100, &alias_info)
+            .status());
     const std::vector<HloInstruction*>& seq =
         module->schedule().sequence(module->entry_computation()).instructions();
     return SchedulePositions{
@@ -3636,8 +3632,8 @@ ENTRY main {
   const stream_executor::DeviceDescription h100 =
       TestGpuDeviceInfo::H100SXMDeviceInfo();
   GpuAliasInfo alias_info(h100);
-  ASSERT_OK(ScheduleGpuModule(module.get(), /*pointer_size=*/8, h100,
-                              &mlir_context_, &alias_info));
+  ASSERT_OK(
+      ScheduleGpuModule(module.get(), /*pointer_size=*/8, h100, &alias_info));
 
   const std::vector<HloInstruction*>& seq =
       module->schedule().sequence(module->entry_computation()).instructions();

@@ -39,7 +39,6 @@ limitations under the License.
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/strings/substitute.h"
-#include "mlir/IR/MLIRContext.h"
 #include "google/protobuf/text_format.h"
 #include "xla/backends/gpu/gpu_compiler.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
@@ -102,9 +101,8 @@ class GpuHloScheduleTest : public HloTestBaseLegacy {
     std::unique_ptr<GpuAliasInfo> alias_info =
         gpu_compiler->GetAliasInfo(gpu_device_info);
     int64_t pointer_size = gpu_compiler->GetPointerSize();
-    mlir::MLIRContext mlir_context;
     return xla::gpu::ScheduleGpuModule(module, pointer_size, gpu_device_info,
-                                       &mlir_context, alias_info.get());
+                                       alias_info.get());
   }
 
   SequentialHloOrdering BuildHloOrdering(HloModule* module) {

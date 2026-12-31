@@ -87,7 +87,6 @@ cc_library(
         "@com_google_absl//absl/time",
         "@com_google_absl//absl/types:span",
         "@com_google_protobuf//:any_cc_proto",
-        "@llvm-project//mlir:IR",
         "@tsl//tsl/platform:path",
         "@tsl//tsl/platform:protobuf",
         "@tsl//tsl/profiler/lib:traceme",
@@ -139,7 +138,6 @@ xla_test(
         "@com_google_googletest//:gtest",
         "@com_google_protobuf//:any_cc_proto",
         "@com_google_protobuf//:protobuf",
-        "@llvm-project//mlir:IR",
         "@tsl//tsl/profiler/protobuf:profiled_instructions_proto_cc",
     ],
 )
@@ -216,6 +214,5 @@ xla_cc_test(
         "@com_google_absl//absl/time",
         "@com_google_absl//absl/types:span",
         "@com_google_googletest//:gtest",  # fixdeps: keep
-        "@llvm-project//mlir:IR",
     ],
 )

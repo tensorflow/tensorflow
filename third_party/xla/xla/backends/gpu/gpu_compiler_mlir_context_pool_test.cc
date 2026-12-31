@@ -188,12 +188,12 @@ TEST(GpuCompilerMlirContextPoolTest, SingleUserClearsPoolOnExit) {
                                     /*stream_exec=*/nullptr, options),
               IsOk());
 
-  // OptimizeHloModule holds one BorrowedMlirContext for the full call; the
-  // remaining preallocated contexts are available during config-assigner and
-  // cleared when config-assigner exits.
-  EXPECT_EQ(available_during_config_assigner, initial_pool_size - 1);
-  EXPECT_EQ(compiler.mlir_context_pool().num_created(), 1);
-  EXPECT_EQ(compiler.mlir_context_pool().num_available(), 1);
+  // OptimizeHloModule does not hold a BorrowedMlirContext, so all preallocated
+  // contexts are available during config-assigner and cleared when
+  // config-assigner exits.
+  EXPECT_EQ(available_during_config_assigner, initial_pool_size);
+  EXPECT_EQ(compiler.mlir_context_pool().num_created(), 0);
+  EXPECT_EQ(compiler.mlir_context_pool().num_available(), 0);
 }
 
 TEST(GpuCompilerMlirContextPoolTest, SingleUserClearsPoolOnAddPassError) {
@@ -214,8 +214,8 @@ TEST(GpuCompilerMlirContextPoolTest, SingleUserClearsPoolOnAddPassError) {
               StatusIs(absl::StatusCode::kInternal,
                        HasSubstr("injected AddConfigAssignerPass failure")));
 
-  EXPECT_EQ(compiler.mlir_context_pool().num_created(), 1);
-  EXPECT_EQ(compiler.mlir_context_pool().num_available(), 1);
+  EXPECT_EQ(compiler.mlir_context_pool().num_created(), 0);
+  EXPECT_EQ(compiler.mlir_context_pool().num_available(), 0);
 }
 
 TEST(GpuCompilerMlirContextPoolTest, SingleUserClearsPoolOnPipelineRunError) {
@@ -237,8 +237,8 @@ TEST(GpuCompilerMlirContextPoolTest, SingleUserClearsPoolOnPipelineRunError) {
               StatusIs(absl::StatusCode::kInternal,
                        HasSubstr("injected config-assigner pipeline error")));
 
-  EXPECT_EQ(compiler.mlir_context_pool().num_created(), 1);
-  EXPECT_EQ(compiler.mlir_context_pool().num_available(), 1);
+  EXPECT_EQ(compiler.mlir_context_pool().num_created(), 0);
+  EXPECT_EQ(compiler.mlir_context_pool().num_available(), 0);
 }
 
 TEST(GpuCompilerMlirContextPoolTest, OverlappingUsersDeferClearUntilLastExit) {
@@ -308,17 +308,16 @@ TEST(GpuCompilerMlirContextPoolTest, OverlappingUsersDeferClearUntilLastExit) {
   EXPECT_THAT(t1_status, IsOk());
   EXPECT_THAT(t2_status, IsOk());
 
-  // After t1 exited config-assigner and returned its BorrowedMlirContext, idle
-  // pooled contexts remained intact for t2 and borrowing reused an existing
-  // context without creating a new one.
+  // After t1 exited config-assigner, idle pooled contexts remained intact for
+  // t2 and borrowing reused an existing context without creating a new one.
   EXPECT_EQ(t2_created_after_t1_exit, initial_pool_size);
-  EXPECT_EQ(t2_available_after_t1_exit, initial_pool_size - 1);
+  EXPECT_EQ(t2_available_after_t1_exit, initial_pool_size);
   EXPECT_EQ(t2_created_after_borrow, initial_pool_size);
 
   // Once t2 (the last active config-assigner) exited, all idle pooled contexts
-  // were cleared, leaving only t2's returned BorrowedMlirContext.
-  EXPECT_EQ(compiler.mlir_context_pool().num_created(), 1);
-  EXPECT_EQ(compiler.mlir_context_pool().num_available(), 1);
+  // were cleared.
+  EXPECT_EQ(compiler.mlir_context_pool().num_created(), 0);
+  EXPECT_EQ(compiler.mlir_context_pool().num_available(), 0);
 }
 
 TEST(GpuCompilerMlirContextPoolTest, ConcurrentExitAndEnterHasNoToctouRace) {
@@ -402,8 +401,8 @@ TEST(GpuCompilerMlirContextPoolTest, ConcurrentExitAndEnterHasNoToctouRace) {
     ASSERT_THAT(enter_status, IsOk());
     EXPECT_GE(b_created_after_a_done, b_created_before_a_done);
     EXPECT_GE(b_available_after_a_done, 2);
-    EXPECT_EQ(compiler.mlir_context_pool().num_created(), 1);
-    EXPECT_EQ(compiler.mlir_context_pool().num_available(), 1);
+    EXPECT_EQ(compiler.mlir_context_pool().num_created(), 0);
+    EXPECT_EQ(compiler.mlir_context_pool().num_available(), 0);
   }
 }
 

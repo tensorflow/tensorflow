@@ -32,7 +32,6 @@ limitations under the License.
 #include "absl/synchronization/mutex.h"
 #include "absl/types/optional_ref.h"
 #include "llvm/IR/Module.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/autotune_results.pb.h"
 #include "xla/backends/gpu/codegen/gpu_kernel_spec.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
@@ -212,7 +211,7 @@ class GpuCompiler : public LLVMCompiler {
       HloModule* module, llvm::LLVMContext* llvm_context,
       const GpuTopology& gpu_topology, const CompileOptions& options,
       se::StreamExecutor* absl_nullable stream_exec,
-      mlir::MLIRContext* mlir_context, bool use_shared_kernel_cache);
+      bool use_shared_kernel_cache);
 
   absl::StatusOr<std::unique_ptr<Executable>> RunBackendWithKernelCache(
       std::unique_ptr<HloModule> module, se::StreamExecutor* stream_exec,

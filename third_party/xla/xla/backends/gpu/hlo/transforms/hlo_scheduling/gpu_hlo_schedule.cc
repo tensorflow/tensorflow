@@ -44,7 +44,6 @@ limitations under the License.
 #include "absl/strings/string_view.h"
 #include "absl/time/time.h"
 #include "absl/types/span.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/analytical_latency_estimator.h"
@@ -654,7 +653,7 @@ struct SelectedLatencyEstimator {
 SelectedLatencyEstimator GetLatencyEstimator(
     const HloModule& module, int pointer_size,
     const se::DeviceDescription& gpu_device_info, absl::string_view fingerprint,
-    const SchedulerConfig& config, mlir::MLIRContext* mlir_context,
+    const SchedulerConfig& config,
     std::shared_ptr<SchedulerCostSources> cost_sources) {
   const DebugOptions& options = module.config().debug_options();
 
@@ -952,7 +951,7 @@ DelayMoveToHostAsyncStartCandidateCondition(
 absl::Status RunLatencyHidingSchedulerPasses(
     HloModule* module, int pointer_size, absl::string_view fingerprint,
     uint64_t memory_limit, const se::DeviceDescription& gpu_device_info,
-    mlir::MLIRContext* mlir_context, const GpuAliasInfo* alias_info) {
+    const GpuAliasInfo* alias_info) {
   tsl::profiler::TraceMe traceme("RunLatencyHidingSchedulerPasses");
   HloPassPipeline pipeline("latency-hiding-scheduler");
   const DebugOptions& options = module->config().debug_options();
@@ -982,7 +981,7 @@ absl::Status RunLatencyHidingSchedulerPasses(
   }
   auto [estimator, has_microsecond_cost_model] =
       GetLatencyEstimator(*module, pointer_size, gpu_device_info, fingerprint,
-                          config, mlir_context, cost_sources);
+                          config, cost_sources);
 
   if (NeedAccuracyChecker(options, *estimator)) {
     pipeline.AddPass<PGLEAccuracyChecker>(
@@ -1281,7 +1280,7 @@ absl::Status RunAsyncCollectivesConversionPasses(HloModule* module) {
 absl::StatusOr<ScheduleMetadata> ScheduleGpuModule(
     HloModule* module, int64_t pointer_size,
     const se::DeviceDescription& gpu_device_info,
-    mlir::MLIRContext* mlir_context, const GpuAliasInfo* alias_info) {
+    const GpuAliasInfo* alias_info) {
   tsl::profiler::TraceMe traceme("ScheduleGpuModule");
 
   // Tag the module with its 128 bit fingerprint. The fingerprint should include
@@ -1315,7 +1314,7 @@ absl::StatusOr<ScheduleMetadata> ScheduleGpuModule(
   if (enable_latency_hiding_scheduler) {
     ABSL_RETURN_IF_ERROR(RunLatencyHidingSchedulerPasses(
         module, pointer_size, fingerprint, memory_limit, gpu_device_info,
-        mlir_context, alias_info));
+        alias_info));
   }
 
   return ScheduleMetadata{memory_limit, peak_memory_bytes};

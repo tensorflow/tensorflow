@@ -28,7 +28,6 @@ limitations under the License.
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "absl/strings/substitute.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/hlo/analysis/alias_info.h"
 #include "xla/backends/gpu/hlo/transforms/block_scaling_rewriter.h"
 #include "xla/backends/gpu/hlo/transforms/hlo_scheduling/gpu_hlo_schedule.h"
@@ -90,7 +89,7 @@ class NVPTXCompilerTest : public HloPjRtGpuTestBase {
     std::unique_ptr<GpuAliasInfo> alias_info =
         compiler.GetAliasInfo(gpu_device_info);
     ABSL_RETURN_IF_ERROR(ScheduleGpuModule(module, pointer_size, gpu_device_info,
-                                      &mlir_context_, alias_info.get())
+                                      alias_info.get())
                         .status());
 
     auto buffer_size_bytes_function =
@@ -105,9 +104,6 @@ class NVPTXCompilerTest : public HloPjRtGpuTestBase {
         [](LogicalBuffer::Color) { return kXlaAllocatedBufferAlignBytes; },
         BufferAssigner::Options{});
   }
-
- protected:
-  mlir::MLIRContext mlir_context_;
 };
 
 class NVPTXCompilerTestTriton : public NVPTXCompilerTest {

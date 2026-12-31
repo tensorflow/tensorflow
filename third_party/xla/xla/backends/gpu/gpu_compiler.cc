@@ -55,8 +55,6 @@ limitations under the License.
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/TargetParser/Triple.h"
 #include "llvm/Transforms/Utils/Cloning.h"
-#include "mlir/IR/MLIRContext.h"
-#include "mlir/Support/LLVM.h"
 #include "google/protobuf/text_format.h"
 #include "riegeli/bytes/string_reader.h"
 #include "riegeli/bytes/string_writer.h"
@@ -1554,14 +1552,14 @@ void AddCollectiveCombinerPasses(
     HloPassPipeline& pipeline, const HloModule& module,
     const se::DeviceDescription& device_description,
     const GpuAliasInfo* alias_info, int pointer_size,
-    const GpuCompiler::CompileOptions& options, const GpuTopology& gpu_topology,
-    mlir::MLIRContext* mlir_context) {
+    const GpuCompiler::CompileOptions& options,
+    const GpuTopology& gpu_topology) {
   const DebugOptions& opts = module.config().debug_options();
 
   if (EnableHeuristicCollectiveCombining(module.config(), device_description,
                                          gpu_topology.slice_size())) {
-    pipeline.AddPass<CollectiveCombinerAnnotator>(
-        device_description, alias_info, pointer_size, mlir_context);
+    pipeline.AddPass<CollectiveCombinerAnnotator>(device_description,
+                                                  alias_info, pointer_size);
   }
 
   pipeline.AddPass<GpuAllGatherCombiner>(
@@ -1610,15 +1608,14 @@ absl::Status RunPostFusionPasses(
     HloModule* hlo_module, const se::DeviceDescription& device_description,
     const GpuAliasInfo* alias_info, int pointer_size,
     const GpuCompiler::CompileOptions& options, const GpuTopology& gpu_topology,
-    mlir::MLIRContext* mlir_context, CompilationStats* compilation_stats) {
+    CompilationStats* compilation_stats) {
   HloPassPipeline pipeline("post-fusion optimization", compilation_stats);
   pipeline.AddPass<RenameFusions>();
   pipeline.AddPass<DusAccumulatorZeroInitElimination>();
   pipeline.AddPass<HloDCE>();
   pipeline.AddPass<TupleSimplifier>();
   AddCollectiveCombinerPasses(pipeline, *hlo_module, device_description,
-                              alias_info, pointer_size, options, gpu_topology,
-                              mlir_context);
+                              alias_info, pointer_size, options, gpu_topology);
 
   pipeline.AddPass<CollectiveDomainAssigner>(gpu_topology);
 
@@ -1843,10 +1840,6 @@ absl::Status GpuCompiler::OptimizeHloModule(
   const se::DeviceDescription& device_description =
       gpu_topology.gpu_target_config().device_description;
 
-  ABSL_ASSIGN_OR_RETURN(BorrowedMlirContext borrowed_context,
-                   mlir_context_pool_.GetOrCreate());
-  mlir::MLIRContext* mlir_context = borrowed_context->get();
-
   CheckNotScheduled(hlo_module);
   LogDebugOptions(hlo_module);
 
@@ -1947,9 +1940,9 @@ absl::Status GpuCompiler::OptimizeHloModule(
   ABSL_RETURN_IF_ERROR(RunFusionPasses(
       hlo_module, gpu_topology.gpu_target_config(), thread_pool.get_mutable(),
       ShapeSizeBytesFunction(), alias_info, compilation_stats));
-  ABSL_RETURN_IF_ERROR(RunPostFusionPasses(
-      hlo_module, device_description, alias_info, pointer_size_, options,
-      gpu_topology, mlir_context, compilation_stats));
+  ABSL_RETURN_IF_ERROR(RunPostFusionPasses(hlo_module, device_description,
+                                      alias_info, pointer_size_, options,
+                                      gpu_topology, compilation_stats));
   ABSL_RETURN_IF_ERROR(RunAsyncCollectivesConversionPasses(hlo_module));
   ABSL_RETURN_IF_ERROR(RunPostFusionSimplificationPasses(
       hlo_module,
@@ -2791,7 +2784,7 @@ GpuCompiler::CompileToBackendResult(
     HloModule* module, llvm::LLVMContext* llvm_context,
     const GpuTopology& gpu_topology, const CompileOptions& options,
     se::StreamExecutor* absl_nullable stream_exec,
-    mlir::MLIRContext* mlir_context, bool use_shared_kernel_cache) {
+    bool use_shared_kernel_cache) {
   tsl::profiler::TraceMe traceme("CompileToBackendResult");
 
   std::unique_ptr<GpuAliasInfo> alias_info =
@@ -2803,7 +2796,7 @@ GpuCompiler::CompileToBackendResult(
       ScheduleMetadata schedule_metadata,
       ScheduleGpuModule(module, pointer_size_,
                         gpu_topology.gpu_target_config().device_description,
-                        mlir_context, alias_info.get()));
+                        alias_info.get()));
   HloPassPipeline pipeline("scheduled-gpu-module");
   AddHloVerifier(&pipeline);
   ABSL_RETURN_IF_ERROR(pipeline.Run(module).status());
@@ -2999,14 +2992,10 @@ GpuCompiler::RunBackendWithKernelCache(std::unique_ptr<HloModule> module,
         tsl::strings::HumanReadableNumBytes(cost_analysis.bytes_accessed()));
   }
 
-  ABSL_ASSIGN_OR_RETURN(BorrowedMlirContext borrowed_context,
-                   mlir_context_pool_.GetOrCreate());
-
   ABSL_ASSIGN_OR_RETURN(
       CompileResultWithMetadata res,
       CompileToBackendResult(module.get(), &llvm_context, gpu_topology, options,
-                             stream_exec, borrowed_context->get(),
-                             use_shared_kernel_cache));
+                             stream_exec, use_shared_kernel_cache));
   ModuleStats module_stats = res.backend_result.module_stats;
 
   if (DumpingEnabledForHloModule(*module)) {
