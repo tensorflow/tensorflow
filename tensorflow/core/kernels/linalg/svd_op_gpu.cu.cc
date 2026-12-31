@@ -28,6 +28,7 @@ limitations under the License.
 #define EIGEN_USE_GPU
 
 #include <algorithm>
+#include <memory>
 #include <vector>
 
 #include "unsupported/Eigen/CXX11/Tensor"  // from @eigen_archive
@@ -125,7 +126,7 @@ class SvdOpGpu : public AsyncOpKernel {
     // Copies of U and V if required so can take transposes after SVD.
     Tensor u_copy, v_copy;
     Scalar* outputU_ptr = NULL;
-    Scalar* outputV_ptr = NULL;
+    Scalar* outputV_ptr = nullptr;
     if (compute_uv_ || batched) {
       TensorShape u_shape, v_shape;
       if (batched) {
@@ -204,8 +205,8 @@ class SvdOpGpu : public AsyncOpKernel {
       for (int64_t batch = 0; batch < batch_size; ++batch) {
         Scalar* input = input_ptr + batch * m * n;
         RealScalar* outputS = outputS_ptr + batch * p;
-        Scalar* outputU = NULL;
-        Scalar* outputVT = NULL;
+        Scalar* outputU = nullptr;
+        Scalar* outputVT = nullptr;
         char jobu = 'N';
         char jobvt = 'N';
 
@@ -305,7 +306,7 @@ class SvdOpGpu : public AsyncOpKernel {
     input_shape.AddDim(m);
     Tensor input_copy;
     // TODO(rmlarsen): Convert to std::make_unique when available.
-    std::unique_ptr<GpuSolver> solver(new GpuSolver(context));
+    std::unique_ptr<GpuSolver> solver = std::make_unique<GpuSolver>(context);
     OP_REQUIRES_OK_ASYNC(
         context,
         solver->allocate_scoped_tensor(M.dtype(), input_shape, &input_copy),
@@ -329,7 +330,7 @@ class SvdOpGpu : public AsyncOpKernel {
     // this op owns the input buffer exclusively. This is needed because the
     // SVD modifies the input
     // TODO(rmlarsen): Convert to std::make_unique when available.
-    std::unique_ptr<GpuSolver> solver(new GpuSolver(context));
+    std::unique_ptr<GpuSolver> solver = std::make_unique<GpuSolver>(context);
     Tensor input_copy;
     OP_REQUIRES_OK_ASYNC(
         context,
@@ -371,9 +372,9 @@ class SvdOpGpu : public AsyncOpKernel {
     }
 
     // output tensors.
-    Tensor* outputU = NULL;
-    Tensor* outputS = NULL;
-    Tensor* outputV = NULL;
+    Tensor* outputU = nullptr;
+    Tensor* outputS = nullptr;
+    Tensor* outputV = nullptr;
 
     // compute  shapes
     TensorShape shapeRaw = input.shape();

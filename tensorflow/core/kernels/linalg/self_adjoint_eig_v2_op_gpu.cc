@@ -17,6 +17,7 @@ limitations under the License.
 
 #if GOOGLE_CUDA || TENSORFLOW_USE_ROCM && TF_ROCM_VERSION >= 40500
 
+#include <memory>
 #include <numeric>
 #include <type_traits>
 
@@ -82,7 +83,7 @@ class SelfAdjointEigV2OpGpu : public AsyncOpKernel {
 
     // Allocate workspace.
     // TODO(rmlarsen): Convert to std::make_unique when available.
-    std::unique_ptr<GpuSolver> solver(new GpuSolver(context));
+    std::unique_ptr<GpuSolver> solver = std::make_unique<GpuSolver>(context);
     Tensor eigenvalues_real;
     using RealScalar = typename Eigen::NumTraits<Scalar>::Real;
     if (std::is_same<Scalar, RealScalar>::value) {

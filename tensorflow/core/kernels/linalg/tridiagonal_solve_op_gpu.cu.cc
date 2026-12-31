@@ -167,7 +167,8 @@ class TridiagonalSolveOpGpuLinalg : public LinearAlgebraOp<Scalar> {
                            k);
       return;
     }
-    std::unique_ptr<GpuSparse> cusparse_solver(new GpuSparse(context));
+    std::unique_ptr<GpuSparse> cusparse_solver =
+        std::make_unique<GpuSparse>(context);
     OP_REQUIRES_OK(context, cusparse_solver->Initialize());
     if (k == 1) {
       // rhs is copied into x, then gtsv replaces x with solution.
@@ -178,7 +179,8 @@ class TridiagonalSolveOpGpuLinalg : public LinearAlgebraOp<Scalar> {
       // Gtsv expects rhs in column-major form, so we have to transpose.
       // rhs is transposed into temp, gtsv replaces temp with solution, then
       // temp is transposed into x.
-      std::unique_ptr<GpuSolver> cublas_solver(new GpuSolver(context));
+      std::unique_ptr<GpuSolver> cublas_solver =
+          std::make_unique<GpuSolver>(context);
       Tensor temp;
       TensorShape temp_shape({k, m});
       OP_REQUIRES_OK(context,
@@ -347,7 +349,8 @@ class TridiagonalSolveOpGpu : public OpKernel {
                        rhs.flat<Scalar>().size());
     Scalar* x = output->flat<Scalar>().data();
 
-    std::unique_ptr<GpuSparse> cusparse_solver(new GpuSparse(context));
+    std::unique_ptr<GpuSparse> cusparse_solver =
+        std::make_unique<GpuSparse>(context);
 
     OP_REQUIRES_OK(context, cusparse_solver->Initialize());
 
@@ -384,7 +387,8 @@ class TridiagonalSolveOpGpu : public OpKernel {
     }
     TensorShape lhs_transposed_shape(absl::MakeConstSpan(dims).first(ndims));
 
-    std::unique_ptr<GpuSolver> cublas_solver(new GpuSolver(context));
+    std::unique_ptr<GpuSolver> cublas_solver =
+        std::make_unique<GpuSolver>(context);
     OP_REQUIRES_OK(context, cublas_solver->allocate_scoped_tensor(
                                 DataTypeToEnum<Scalar>::value,
                                 lhs_transposed_shape, &lhs_transposed));

@@ -19,6 +19,7 @@ limitations under the License.
 #endif
 
 #include <limits>
+#include <memory>
 #include <numeric>
 
 #include "Eigen/Core"  // from @eigen_archive
@@ -179,7 +180,7 @@ class MatrixSolveOpGpu : public AsyncOpKernel {
     }
 
     // TODO(rmlarsen): Convert to std::make_unique when available.
-    std::unique_ptr<GpuSolver> solver(new GpuSolver(context));
+    std::unique_ptr<GpuSolver> solver = std::make_unique<GpuSolver>(context);
 
     // Make a copy of the input for the factorization step, or, if adjoint_ is
     // false, try to reuse the input buffer if this op owns it exclusively.
