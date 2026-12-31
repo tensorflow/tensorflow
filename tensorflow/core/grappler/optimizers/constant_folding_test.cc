@@ -21,11 +21,13 @@ limitations under the License.
 #include <string>
 #include <vector>
 
+#include "absl/strings/match.h"
 #include "tensorflow/cc/ops/array_ops.h"
 #include "tensorflow/cc/ops/array_ops_internal.h"
 #include "tensorflow/cc/ops/const_op.h"
 #include "tensorflow/cc/ops/resource_variable_ops.h"
 #include "tensorflow/cc/ops/standard_ops.h"
+#include "xla/tsl/lib/core/status_test_util.h"
 #include "tensorflow/core/framework/full_type.pb.h"
 #include "tensorflow/core/framework/function_testlib.h"
 #include "tensorflow/core/framework/node_def.pb.h"
@@ -38,6 +40,7 @@ limitations under the License.
 #include "tensorflow/core/lib/strings/str_util.h"
 #include "tensorflow/core/lib/strings/strcat.h"
 #include "tensorflow/core/platform/tensor_coding.h"
+#include "tensorflow/core/platform/test.h"
 
 namespace tensorflow {
 namespace grappler {
@@ -3505,6 +3508,150 @@ TEST_F(ConstantFoldingTest, PartialFolding_Concat) {
   auto tensors = EvaluateNodes(output, {"concat0"});
   EXPECT_EQ(1, tensors.size());
   test::ExpectTensorNear<float>(tensors_expected[0], tensors[0], 1e-6);
+}
+
+TEST_F(ConstantFoldingTest, PartialFolding_ConcatSkipsUnresolvedInputs) {
+  struct Case {
+    const char* name;
+    int replace_index;
+    const char* replacement;
+  };
+  const Case cases[] = {
+      {"first_input", 0, "no_such_node"},
+      {"second_const_input", 1, "no_such_node"},
+      {"after_const_run", 2, "no_such_node"},
+      {"last_data_input", 3, "no_such_node"},
+      {"axis_input", 4, "no_such_node"},
+      {"empty_slot", 2, ""},
+      {"empty_axis_slot", 4, ""},
+      {"missing_with_port", 1, "no_such_node:1"},
+  };
+
+  auto build_item = [](int replace_index, const char* replacement) {
+    Scope s = Scope::NewRootScope();
+    Output axis = ops::Const(s.WithOpName("axis"), 0, {});
+    Output a = ops::Const(s.WithOpName("a"), 1.0f, {2, 2});
+    Output b = ops::Const(s.WithOpName("b"), 2.0f, {2, 2});
+    Output p = ops::Placeholder(s.WithOpName("p"), DT_FLOAT,
+                                ops::Placeholder::Shape(TensorShape({2, 2})));
+    Output q = ops::Placeholder(s.WithOpName("q"), DT_FLOAT,
+                                ops::Placeholder::Shape(TensorShape({2, 2})));
+    Output concat = ops::Concat(s.WithOpName("concat"), {a, b, p, q}, axis);
+
+    GrapplerItem item;
+    TF_CHECK_OK(s.ToGraphDef(&item.graph));
+    item.fetch = {"concat"};
+    if (replace_index >= 0) {
+      for (NodeDef& node : *item.graph.mutable_node()) {
+        if (node.name() == "concat") {
+          node.set_input(replace_index, replacement);
+          break;
+        }
+      }
+    }
+    return item;
+  };
+
+  // Sanity check: with all inputs resolved, the leading constants are split out
+  // and folded.
+  {
+    GrapplerItem intact = build_item(-1, "");
+    GraphDef output;
+    ConstantFolding optimizer(/*cpu_device=*/nullptr);
+    TF_ASSERT_OK(optimizer.Optimize(/*cluster=*/nullptr, intact, &output));
+    bool saw_split = false;
+    for (const NodeDef& node : output.node()) {
+      if (absl::StrContains(node.name(), "_partial_split_")) {
+        saw_split = true;
+      }
+    }
+    EXPECT_TRUE(saw_split);
+  }
+
+  for (const Case& tc : cases) {
+    SCOPED_TRACE(tc.name);
+    GrapplerItem item = build_item(tc.replace_index, tc.replacement);
+    std::vector<std::string> expected_inputs;
+    for (const NodeDef& node : item.graph.node()) {
+      if (node.name() == "concat") {
+        expected_inputs.assign(node.input().begin(), node.input().end());
+      }
+    }
+    ASSERT_EQ(expected_inputs.size(), 5);
+
+    GraphDef output;
+    ConstantFolding optimizer(/*cpu_device=*/nullptr);
+    TF_ASSERT_OK(optimizer.Optimize(/*cluster=*/nullptr, item, &output));
+
+    bool found_concat = false;
+    for (const NodeDef& node : output.node()) {
+      EXPECT_FALSE(absl::StrContains(node.name(), "_partial_split_"))
+          << "Unexpected split node: " << node.name();
+      if (node.name() == "concat") {
+        found_concat = true;
+        std::vector<std::string> actual_inputs(node.input().begin(),
+                                               node.input().end());
+        EXPECT_EQ(actual_inputs, expected_inputs);
+      }
+    }
+    EXPECT_TRUE(found_concat);
+  }
+
+  // Legacy Concat (axis at index 0, data inputs starting at index 1).
+  // replace_index == -1 is the intact positive control.
+  for (int replace_index : {-1, 0, 1, 2, 3}) {
+    SCOPED_TRACE(replace_index);
+    Scope s = Scope::NewRootScope();
+    Output axis = ops::Const(s.WithOpName("axis"), 0, {});
+    Output a = ops::Const(s.WithOpName("a"), 1.0f, {2, 2});
+    Output b = ops::Const(s.WithOpName("b"), 2.0f, {2, 2});
+    Output p = ops::Placeholder(s.WithOpName("p"), DT_FLOAT,
+                                ops::Placeholder::Shape(TensorShape({2, 2})));
+    GrapplerItem item;
+    TF_ASSERT_OK(s.ToGraphDef(&item.graph));
+    NodeDef* concat = item.graph.add_node();
+    concat->set_name("concat_v1");
+    concat->set_op("Concat");
+    (*concat->mutable_attr())["N"].set_i(3);
+    (*concat->mutable_attr())["T"].set_type(DT_FLOAT);
+    concat->add_input("axis");
+    concat->add_input("a");
+    concat->add_input("b");
+    concat->add_input("p");
+    if (replace_index >= 0) {
+      concat->set_input(replace_index, "no_such_node");
+    }
+    const std::vector<std::string> expected_inputs(concat->input().begin(),
+                                                   concat->input().end());
+    item.fetch = {"concat_v1"};
+
+    GraphDef output;
+    ConstantFolding optimizer(/*cpu_device=*/nullptr);
+    TF_ASSERT_OK(optimizer.Optimize(/*cluster=*/nullptr, item, &output));
+
+    if (replace_index < 0) {
+      bool saw_split = false;
+      for (const NodeDef& node : output.node()) {
+        if (absl::StrContains(node.name(), "_partial_split_")) {
+          saw_split = true;
+        }
+      }
+      EXPECT_TRUE(saw_split);
+      continue;
+    }
+
+    bool found_concat = false;
+    for (const NodeDef& node : output.node()) {
+      EXPECT_FALSE(absl::StrContains(node.name(), "_partial_split_"));
+      if (node.name() == "concat_v1") {
+        found_concat = true;
+        std::vector<std::string> actual_inputs(node.input().begin(),
+                                               node.input().end());
+        EXPECT_EQ(actual_inputs, expected_inputs);
+      }
+    }
+    EXPECT_TRUE(found_concat);
+  }
 }
 
 TEST_F(ConstantFoldingTest, PartialFolding_IdentityN) {
