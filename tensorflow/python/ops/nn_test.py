@@ -247,6 +247,28 @@ class L2LossTest(test_lib.TestCase):
       value = self.evaluate(l2loss)
       self.assertAllClose(7.0, value)
 
+  def testFloat16EmbeddingRegularization(self):
+    devices = ["/CPU:0"]
+    if test_util.is_gpu_available(cuda_only=True):
+      devices.append("/GPU:0")
+    for device in devices:
+      with ops.device(device):
+        weights = constant_op.constant(2e-4, shape=[1024, 64],
+                                       dtype=dtypes.float16)
+        with backprop.GradientTape() as tape:
+          tape.watch(weights)
+          loss = nn_ops.l2_loss(weights)
+        expected = math_ops.cast(
+            nn_ops.l2_loss(math_ops.cast(weights, dtypes.float32)),
+            dtypes.float16)
+        self.assertAllClose(self.evaluate(loss), self.evaluate(expected))
+        self.assertAllClose(self.evaluate(tape.gradient(loss, weights)),
+                            self.evaluate(weights))
+        task = math_ops.square(math_ops.reduce_sum(
+            math_ops.cast(weights[7], dtypes.float32)) - 0.1)
+        self.assertFalse(self.evaluate(task + math_ops.cast(
+            loss, dtypes.float32) < 0.008))
+
   def testGradient(self):
     x_shape = [20, 7, 3]
     np.random.seed(1)  # Make it reproducible.
