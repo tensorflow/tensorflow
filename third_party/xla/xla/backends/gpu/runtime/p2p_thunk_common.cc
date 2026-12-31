@@ -19,14 +19,10 @@ limitations under the License.
 #include <optional>
 #include <string>
 #include <tuple>
-#include <utility>
 #include <vector>
 
-#include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
-#include "absl/strings/str_cat.h"
-#include "mlir/IR/BuiltinAttributes.h"
 #include "xla/backends/gpu/runtime/collective_params.h"
 #include "xla/backends/gpu/runtime/collective_thunk.h"
 #include "xla/backends/gpu/runtime/collective_thunk.pb.h"
@@ -39,7 +35,6 @@ limitations under the License.
 #include "xla/service/device_assignment.h"
 #include "xla/service/source_target_pairs.h"
 #include "xla/shape.h"
-#include "xla/status_macros.h"
 #include "xla/tsl/util/sorted_range.h"
 #include "xla/xla_data.pb.h"
 
@@ -66,27 +61,6 @@ std::vector<SourceTarget> GetSortedSourceTargetPairs(
       pair.set_target(current_id);
       source_target_pairs.push_back(pair);
     }
-  }
-  return source_target_pairs;
-}
-
-absl::StatusOr<std::vector<std::pair<int64_t, int64_t>>> GetSourceTargetPairs(
-    mlir::DictionaryAttr frontend_attributes) {
-  mlir::StringAttr src_dst_string = frontend_attributes.getAs<mlir::StringAttr>(
-      kSendRecvSourceTargetPairsAttr);
-  if (!src_dst_string) {
-    return absl::AbortedError(
-        absl::StrCat("expecting send/recv op with string attribute ",
-                     kSendRecvSourceTargetPairsAttr));
-  }
-  ABSL_ASSIGN_OR_RETURN(std::vector<ReplicaGroup> replica_groups,
-                   ParseReplicaGroupsOnly(src_dst_string.str()));
-  std::vector<std::pair<int64_t, int64_t>> source_target_pairs;
-  source_target_pairs.reserve(replica_groups.size());
-  for (const ReplicaGroup& replica_group : replica_groups) {
-    TF_RET_CHECK(replica_group.replica_ids_size() == 2);
-    source_target_pairs.emplace_back(replica_group.replica_ids(0),
-                                     replica_group.replica_ids(1));
   }
   return source_target_pairs;
 }

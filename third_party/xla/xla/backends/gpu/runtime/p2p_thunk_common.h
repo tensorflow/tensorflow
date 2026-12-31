@@ -18,12 +18,10 @@ limitations under the License.
 
 #include <cstdint>
 #include <optional>
-#include <utility>
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
 #include "absl/status/statusor.h"
-#include "mlir/IR/BuiltinAttributes.h"
 #include "xla/backends/gpu/runtime/collective_params.h"
 #include "xla/backends/gpu/runtime/collective_thunk.h"
 #include "xla/backends/gpu/runtime/collective_thunk.pb.h"
@@ -78,10 +76,6 @@ struct P2PConfig {
 // channels source_id -> current_id and current_id -> target_id.
 std::vector<SourceTarget> GetSortedSourceTargetPairs(
     const P2PConfig::IdToSourceTargetMap& id_to_source_target);
-
-// Extracts source/target pairs for send/recv from frontend attributes.
-absl::StatusOr<std::vector<std::pair<int64_t, int64_t>>> GetSourceTargetPairs(
-    mlir::DictionaryAttr frontend_attributes);
 
 // Constructs the P2PConfig for an HLO Send or Recv instruction.
 P2PConfig GetP2PConfigForSendRecv(const HloSendRecvInstruction* instr,

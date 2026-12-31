@@ -3549,7 +3549,6 @@ cc_library(
         ":collective_thunk_proto_cc",
         "//xla:executable_run_options",
         "//xla:shape_util",
-        "//xla:status_macros",
         "//xla:xla_data_proto_cc",
         "//xla/core/collectives:rank_id",
         "//xla/hlo/ir:collective_op_group_mode",
@@ -3561,11 +3560,8 @@ cc_library(
         "//xla/service:source_target_pairs",
         "//xla/tsl/util:sorted_range",
         "@com_google_absl//absl/container:flat_hash_map",
-        "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:status_macros",
         "@com_google_absl//absl/status:statusor",
-        "@com_google_absl//absl/strings",
-        "@llvm-project//mlir:IR",
     ],
 )
 
