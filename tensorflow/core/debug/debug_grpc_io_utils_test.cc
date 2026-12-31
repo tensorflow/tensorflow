@@ -195,8 +195,8 @@ TEST_F(GrpcDebugTest, SendMultipleDebugTensorsSynchronizedViaGrpcTest) {
 
   mutex mu;
   absl::Notification all_done;
-  int tensor_count TF_GUARDED_BY(mu) = 0;
-  std::vector<absl::Status> statuses TF_GUARDED_BY(mu);
+  int tensor_count /* TF_GUARDED_BY(mu) */ = 0;
+  std::vector<absl::Status> statuses /* TF_GUARDED_BY(mu) */;
 
   const std::vector<std::string> urls({server_data_.url});
 
