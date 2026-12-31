@@ -151,9 +151,25 @@ std::optional<std::string> GetTFLPadding(ArrayRef<DimPadding> paddings,
                                          ArrayRef<int64_t> window_dims) {
   const int64_t rank = paddings.size();
   std::string tfl_padding = "VALID";
+  bool zero_pad_dim_needs_valid = false;
   for (int i = 1; i < rank - 1; ++i) {
     const auto& dim_pad = paddings[i];
     if (dim_pad.Trivial()) {
+      // Check whether TFLite's ComputePaddingWithOffset would add nonzero
+      // padding under SAME on this zero-padded axis. Unlike IsSamePaddingOnDim
+      // (strict equality), this inequality still allows SAME when k < stride
+      // (e.g. in=4, k=1, s=2) where SAME produces zero padding.
+      if (ShapedType::isDynamic(in_shape[i])) {
+        if (window_dims[i] > 1) {
+          zero_pad_dim_needs_valid = true;
+        }
+      } else {
+        const int64_t out =
+            (in_shape[i] + window_strides[i] - 1) / window_strides[i];
+        if ((out - 1) * window_strides[i] + window_dims[i] > in_shape[i]) {
+          zero_pad_dim_needs_valid = true;
+        }
+      }
       continue;
     }
     if (!IsSamePaddingOnDim(in_shape[i], 1, window_strides[i], window_dims[i],
@@ -161,6 +177,9 @@ std::optional<std::string> GetTFLPadding(ArrayRef<DimPadding> paddings,
       return std::nullopt;
     }
     tfl_padding = "SAME";
+  }
+  if (tfl_padding == "SAME" && zero_pad_dim_needs_valid) {
+    return std::nullopt;
   }
   return tfl_padding;
 }
@@ -469,15 +488,16 @@ TFL::PadV2Op LegalizeMaxPool::BuildExplicitPadOp(
   auto padding_values_op =
       arith::ConstantOp::create(rewriter, op.getLoc(), padding_dense_attr);
 
-  llvm::SmallVector<int64_t, 4> pad_output_shape_vector;
-  pad_output_shape_vector.push_back(input_type.getDimSize(0));
-  pad_output_shape_vector.push_back(input_type.getDimSize(1) +
-                                    view.Paddings()[1].Lo() +
-                                    view.Paddings()[1].Hi());
-  pad_output_shape_vector.push_back(input_type.getDimSize(2) +
-                                    view.Paddings()[2].Lo() +
-                                    view.Paddings()[2].Hi());
-  pad_output_shape_vector.push_back(input_type.getDimSize(3));
+  auto padded_dim = [&](int d) -> int64_t {
+    const int64_t dim = input_type.getDimSize(d);
+    if (ShapedType::isDynamic(dim)) {
+      return ShapedType::kDynamic;
+    }
+    return dim + view.Paddings()[d].Lo() + view.Paddings()[d].Hi();
+  };
+  llvm::SmallVector<int64_t, 4> pad_output_shape_vector = {
+      input_type.getDimSize(0), padded_dim(1), padded_dim(2),
+      input_type.getDimSize(3)};
   auto pad_output_type = mlir::RankedTensorType::get(
       pad_output_shape_vector, output_type.getElementType());
   return TFL::PadV2Op::create(rewriter, op.getLoc(), pad_output_type, input,
