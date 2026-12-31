@@ -119,3 +119,23 @@ xla_test(
         "@com_google_absl//absl/strings:string_view",
     ],
 )
+
+xla_test(
+    name = "topk_aot_test",
+    srcs = ["topk_aot_test.cc"],
+    backends = ["cpu"],
+    data = glob(["executables/topk_aot_test_cpu/**/*.pbtxt"]),
+    tags = _CPU_TAGS,
+    target_compatible_with = _CPU_TARGET_COMPATIBLE_WITH,
+    deps = [
+        ":cpu_aot_test_lib",
+        "//xla:literal",
+        "//xla:literal_util",
+        "//xla/hlo/testlib:verified_hlo_module",
+        "//xla/tests:literal_test_util",
+        "//xla/tests:xla_internal_test_main",
+        "//xla/tests/aot_compatibility:test_lib",
+        "//xla/tsl/platform:test",
+        "@com_google_absl//absl/strings:string_view",
+    ],
+)
