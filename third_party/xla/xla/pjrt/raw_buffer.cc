@@ -30,7 +30,6 @@ limitations under the License.
 #include "absl/strings/str_cat.h"
 #include "absl/types/span.h"
 #include "xla/future.h"
-#include "xla/pjrt/async_work_runner.h"
 #include "xla/pjrt/c/pjrt_c_api.h"
 #include "xla/pjrt/c/pjrt_c_api_device_event.h"
 #include "xla/pjrt/c/pjrt_c_api_raw_buffer_extension.h"
@@ -40,7 +39,6 @@ limitations under the License.
 #include "xla/pjrt/pjrt_client.h"
 #include "xla/pjrt/staging_buffer.h"
 #include "xla/pjrt/strided_gather.h"
-#include "xla/shape.h"
 #include "xla/tsl/concurrency/async_value.h"
 #include "xla/tsl/concurrency/async_value_ref.h"
 #include "xla/tsl/concurrency/ref_count.h"
@@ -497,26 +495,12 @@ PjRtRawBufferInterface::CopyRawDeviceToHostAndReturnEvent(
   return PjRtDeviceEventRef::TakeRef(PjRtDeviceEventPtr(device_event));
 }
 
-void* PjRtRawBufferInterface::OpaqueDeviceMemoryDataPointer() const {
-  return tsl::NoCfiCall(vtable->opaque_device_memory_data_pointer, this);
-}
-
-void PjRtRawBufferInterface::AddRef() { tsl::NoCfiCall(vtable->inc_ref, this); }
-
-void PjRtRawBufferInterface::DropRef() {
-  tsl::NoCfiCall(vtable->dec_ref, this);
-}
-
 PjRtMemorySpace* PjRtRawBufferInterface::memory_space() const {
-  return PjRtMemorySpace::FromC(tsl::NoCfiCall(vtable->get_memory_space, this));
+  return PjRtMemorySpace::FromC(c_memory_space());
 }
 
 void* PjRtRawBufferInterface::GetHostPointer() const {
   return tsl::NoCfiCall(vtable->get_host_pointer, this);
-}
-
-size_t PjRtRawBufferInterface::GetOnDeviceSizeInBytes() const {
-  return tsl::NoCfiCall(vtable->get_on_device_size_in_bytes, this);
 }
 
 Future<> PjRtRawBufferInterface::CopyRawHostToDevice(const void* src,
@@ -532,10 +516,6 @@ Future<> PjRtRawBufferInterface::CopyRawDeviceToHost(void* dst, int64_t offset,
   ABSL_ASSIGN_OR_RETURN(auto event, CopyRawDeviceToHostAndReturnEvent(
                                    dst, offset, transfer_size));
   return ConvertEventToFuture(std::move(event));
-}
-
-bool PjRtRawBufferInterface::is_mutable() const {
-  return tsl::NoCfiCall(vtable->is_mutable, this);
 }
 
 absl::StatusOr<PjRtDeviceEventRef>

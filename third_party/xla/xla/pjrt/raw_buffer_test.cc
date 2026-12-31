@@ -419,4 +419,39 @@ TEST(RawBufferTest, ScheduleCopyToCApiNullTransferDepsForwardsControlDeps) {
   control_dep.SetStateConcrete();
 }
 
+class FinalFakeRawBuffer final : public FakeExternalDmaRawBuffer {
+ public:
+  explicit FinalFakeRawBuffer(bool foreign = false)
+      : FakeExternalDmaRawBuffer(foreign) {}
+};
+
+class OtherFinalFakeRawBuffer final : public FakeExternalDmaRawBuffer {
+ public:
+  explicit OtherFinalFakeRawBuffer(bool foreign = false)
+      : FakeExternalDmaRawBuffer(foreign) {}
+};
+
+TEST(RawBufferTest, DownCastBuiltinFinalAndForeign) {
+  auto builtin = tsl::MakeRef<FinalFakeRawBuffer>(/*foreign=*/false);
+  PjRtRawBufferInterface* iface = builtin.get();
+  const PjRtRawBufferInterface* const_iface = builtin.get();
+
+  EXPECT_EQ(iface->down_cast<PjRtRawBuffer>(), builtin.get());
+  EXPECT_EQ(const_iface->down_cast<PjRtRawBuffer>(), builtin.get());
+  EXPECT_EQ(iface->down_cast<FinalFakeRawBuffer>(), builtin.get());
+  EXPECT_EQ(const_iface->down_cast<FinalFakeRawBuffer>(), builtin.get());
+  EXPECT_EQ(iface->down_cast<const FinalFakeRawBuffer>(), builtin.get());
+  EXPECT_EQ(iface->down_cast<FakeExternalDmaRawBuffer>(), builtin.get());
+  EXPECT_EQ(const_iface->down_cast<FakeExternalDmaRawBuffer>(), builtin.get());
+  EXPECT_EQ(iface->down_cast<OtherFinalFakeRawBuffer>(), nullptr);
+  EXPECT_EQ(const_iface->down_cast<OtherFinalFakeRawBuffer>(), nullptr);
+
+  auto foreign = tsl::MakeRef<FinalFakeRawBuffer>(/*foreign=*/true);
+  PjRtRawBufferInterface* foreign_iface = foreign.get();
+  const PjRtRawBufferInterface* const_foreign_iface = foreign.get();
+  EXPECT_EQ(foreign_iface->down_cast<PjRtRawBuffer>(), nullptr);
+  EXPECT_EQ(const_foreign_iface->down_cast<PjRtRawBuffer>(), nullptr);
+  EXPECT_EQ(foreign_iface->down_cast<FinalFakeRawBuffer>(), nullptr);
+  EXPECT_EQ(const_foreign_iface->down_cast<FinalFakeRawBuffer>(), nullptr);
+}
 }  // namespace xla

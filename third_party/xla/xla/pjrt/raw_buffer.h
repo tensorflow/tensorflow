@@ -20,23 +20,22 @@ limitations under the License.
 #include <cstdint>
 #include <functional>
 #include <optional>
-#include <string>
+#include <type_traits>
+#include <typeinfo>
 #include <vector>
 
+#include "absl/base/optimization.h"
 #include "absl/functional/any_invocable.h"
 #include "absl/functional/function_ref.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/types/span.h"
 #include "xla/future.h"
-#include "xla/literal.h"
-#include "xla/pjrt/async_work_runner.h"
+#include "xla/pjrt/c/pjrt_c_api.h"
 #include "xla/pjrt/c/pjrt_c_api_raw_buffer_extension.h"
 #include "xla/pjrt/device_event.h"
 #include "xla/pjrt/staging_buffer.h"
 #include "xla/pjrt/strided_gather.h"
-#include "xla/shape.h"
-#include "xla/tsl/concurrency/async_value.h"
 #include "xla/tsl/concurrency/async_value_ref.h"
 #include "xla/tsl/concurrency/ref_count.h"
 #include "xla/tsl/util/no_cfi_call.h"
@@ -56,9 +55,7 @@ class PjRtRawBufferInterface : public PJRT_RawBuffer {
   void DropRef();
 
   PjRtMemorySpace* memory_space() const;
-  PJRT_Memory* c_memory_space() const {
-    return tsl::NoCfiCall(vtable->get_memory_space, this);
-  }
+  PJRT_Memory* c_memory_space() const;
   void* GetHostPointer() const;
   size_t GetOnDeviceSizeInBytes() const;
 
@@ -328,24 +325,98 @@ class PjRtRawBuffer : public PjRtRawBufferInterface,
   static const PJRT_RawBuffer_FunctionTable kRawBufferVtable;
 };
 
+inline void PjRtRawBufferInterface::AddRef() {
+  if (ABSL_PREDICT_TRUE(vtable == &PjRtRawBuffer::kRawBufferVtable)) {
+    static_cast<PjRtRawBuffer*>(static_cast<PJRT_RawBuffer*>(this))->AddRef();
+    return;
+  }
+  tsl::NoCfiCall(vtable->inc_ref, this);
+}
+
+inline void PjRtRawBufferInterface::DropRef() {
+  if (ABSL_PREDICT_TRUE(vtable == &PjRtRawBuffer::kRawBufferVtable)) {
+    static_cast<PjRtRawBuffer*>(static_cast<PJRT_RawBuffer*>(this))->DropRef();
+    return;
+  }
+  tsl::NoCfiCall(vtable->dec_ref, this);
+}
+
+inline PJRT_Memory* PjRtRawBufferInterface::c_memory_space() const {
+  if (ABSL_PREDICT_TRUE(vtable == &PjRtRawBuffer::kRawBufferVtable)) {
+    return static_cast<const PjRtRawBuffer*>(
+               static_cast<const PJRT_RawBuffer*>(this))
+        ->c_memory_space();
+  }
+  return tsl::NoCfiCall(vtable->get_memory_space, this);
+}
+
+inline size_t PjRtRawBufferInterface::GetOnDeviceSizeInBytes() const {
+  if (ABSL_PREDICT_TRUE(vtable == &PjRtRawBuffer::kRawBufferVtable)) {
+    return static_cast<const PjRtRawBuffer*>(
+               static_cast<const PJRT_RawBuffer*>(this))
+        ->GetOnDeviceSizeInBytes();
+  }
+  return tsl::NoCfiCall(vtable->get_on_device_size_in_bytes, this);
+}
+
+inline bool PjRtRawBufferInterface::is_mutable() const {
+  if (ABSL_PREDICT_TRUE(vtable == &PjRtRawBuffer::kRawBufferVtable)) {
+    return static_cast<const PjRtRawBuffer*>(
+               static_cast<const PJRT_RawBuffer*>(this))
+        ->is_mutable();
+  }
+  return tsl::NoCfiCall(vtable->is_mutable, this);
+}
+
+inline void* PjRtRawBufferInterface::OpaqueDeviceMemoryDataPointer() const {
+  if (ABSL_PREDICT_TRUE(vtable == &PjRtRawBuffer::kRawBufferVtable)) {
+    return static_cast<const PjRtRawBuffer*>(
+               static_cast<const PJRT_RawBuffer*>(this))
+        ->OpaqueDeviceMemoryDataPointer();
+  }
+  return tsl::NoCfiCall(vtable->opaque_device_memory_data_pointer, this);
+}
+
 template <typename T>
 T* PjRtRawBufferInterface::down_cast() {
-  if (vtable != &PjRtRawBuffer::kRawBufferVtable) {
+  if (ABSL_PREDICT_FALSE(vtable != &PjRtRawBuffer::kRawBufferVtable)) {
     return nullptr;
   }
   auto* cpp_buf =
       static_cast<PjRtRawBuffer*>(static_cast<PJRT_RawBuffer*>(this));
-  return dynamic_cast<T*>(cpp_buf);
+  using RawT = std::remove_cv_t<T>;
+  if constexpr (std::is_same_v<RawT, PjRtRawBuffer>) {
+    return cpp_buf;
+  } else if constexpr (std::is_final_v<RawT> &&
+                       std::is_base_of_v<PjRtRawBuffer, RawT>) {
+    if (ABSL_PREDICT_TRUE(typeid(*cpp_buf) == typeid(RawT))) {
+      return static_cast<T*>(cpp_buf);
+    }
+    return nullptr;
+  } else {
+    return dynamic_cast<T*>(cpp_buf);
+  }
 }
 
 template <typename T>
 const T* PjRtRawBufferInterface::down_cast() const {
-  if (vtable != &PjRtRawBuffer::kRawBufferVtable) {
+  if (ABSL_PREDICT_FALSE(vtable != &PjRtRawBuffer::kRawBufferVtable)) {
     return nullptr;
   }
   auto* cpp_buf = static_cast<const PjRtRawBuffer*>(
       static_cast<const PJRT_RawBuffer*>(this));
-  return dynamic_cast<const T*>(cpp_buf);
+  using RawT = std::remove_cv_t<T>;
+  if constexpr (std::is_same_v<RawT, PjRtRawBuffer>) {
+    return cpp_buf;
+  } else if constexpr (std::is_final_v<RawT> &&
+                       std::is_base_of_v<PjRtRawBuffer, RawT>) {
+    if (ABSL_PREDICT_TRUE(typeid(*cpp_buf) == typeid(RawT))) {
+      return static_cast<const T*>(cpp_buf);
+    }
+    return nullptr;
+  } else {
+    return dynamic_cast<const T*>(cpp_buf);
+  }
 }
 
 tsl::AsyncValueRef<PjRtStagingBuffer> ToStagingBuffer(
