@@ -20,6 +20,7 @@ limitations under the License.
 
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/string_view.h"
 #include "grpcpp/client_context.h"
 #include "grpcpp/support/async_unary_call.h"
 #include "grpcpp/support/status.h"
@@ -45,6 +46,10 @@ class SubprocessProfilingSession : public tsl::profiler::ProfilerInterface {
   SubprocessProfilingSession(const SubprocessProfilingSession&) = delete;
   SubprocessProfilingSession& operator=(const SubprocessProfilingSession&) =
       delete;
+
+  absl::string_view name() const override {
+    return "SubprocessProfilingSession";
+  }
 
   absl::Status Start() override;
   absl::Status Stop() override;

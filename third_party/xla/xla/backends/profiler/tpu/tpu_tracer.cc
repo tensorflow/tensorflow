@@ -93,6 +93,8 @@ class TpuTracer : public ProfilerInterface {
   explicit TpuTracer();
   ~TpuTracer() override;
 
+  absl::string_view name() const override { return "TpuTracer"; }
+
   absl::Status Start() override;
 
   absl::Status Stop() override;

@@ -113,6 +113,7 @@ cc_library(
         "//xla/tsl/platform:logging",
         "//xla/tsl/profiler/utils:profiler_options_util",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/types:span",
         "@tsl//tsl/profiler/lib:profiler_factory",
         "@tsl//tsl/profiler/lib:profiler_interface",

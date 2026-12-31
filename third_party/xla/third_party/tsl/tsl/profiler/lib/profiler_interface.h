@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <any>
 #include <cstddef>
+#include <utility>
 
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -43,6 +44,9 @@ class ProfilerInterface {
  public:
   virtual ~ProfilerInterface() = default;
 
+  // Optional profiler name used to label errors in ProfilerCollection.
+  virtual absl::string_view name() const { return ""; }
+
   // Starts profiling.
   virtual absl::Status Start() = 0;
 
@@ -50,7 +54,19 @@ class ProfilerInterface {
   virtual absl::Status Stop() = 0;
 
   // Saves collected profile data into XSpace.
-  virtual absl::Status CollectData(tensorflow::profiler::XSpace* space) = 0;
+  virtual absl::Status CollectData(tensorflow::profiler::XSpace* space) {
+    if (space == nullptr) {
+      return absl::InvalidArgumentError("space cannot be null");
+    }
+    absl::StatusOr<ConsumeResult> result = Consume();
+    if (!result.ok()) {
+      return result.status();
+    }
+    if (!result->data.has_value()) {
+      return absl::OkStatus();
+    }
+    return Serialize(std::move(result->data), space);
+  }
 
   // Consumes collected profile data without stopping the profiler.
   virtual absl::StatusOr<ConsumeResult> Consume() {
