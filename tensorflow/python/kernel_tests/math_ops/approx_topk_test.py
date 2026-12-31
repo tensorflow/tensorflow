@@ -24,6 +24,7 @@ from tensorflow.python.eager.def_function import function
 from tensorflow.python.framework import constant_op
 from tensorflow.python.framework import dtypes
 from tensorflow.python.framework import errors
+from tensorflow.python.framework import tensor_spec
 from tensorflow.python.framework import test_util
 from tensorflow.python.ops import array_ops
 from tensorflow.python.ops import math_ops
@@ -221,6 +222,99 @@ class ApproxTopkTest(test_util.TensorFlowTestCase, parameterized.TestCase):
 
     expected_in_grads, result_in_grads = self.evaluate(
         ann_with_grads(db_op, out_grads_op))
+    self.assertAllClose(expected_in_grads, result_in_grads)
+
+  @parameterized.parameters(
+      itertools.product(
+          [dtypes.bfloat16, dtypes.float16, dtypes.float32],
+          [(None, 100), (None, None)],  # signature_shape
+          [(4, 100), (0, 100)],  # runtime_shape
+          [-1, 1],  # reduction_dimension
+          [True, False],  # aggregate_to_topk
+      )
+  )
+  def test_gradients_dynamic_shape(
+      self, dtype, signature_shape, runtime_shape, reduction_dim, aggregate
+  ):
+    row_size = runtime_shape[1]
+    num_rows = runtime_shape[0]
+    k = 3
+    if num_rows == 0:
+      db = np.zeros(runtime_shape, dtype=np.float32)
+    else:
+      row = np.arange(row_size, dtype=np.float32)
+      db = np.stack(list(self._rng.permutation(row) for _ in range(num_rows)))
+    db_op = constant_op.constant(db, dtype=dtype)
+
+    @function(
+        jit_compile=True,
+        input_signature=[tensor_spec.TensorSpec(signature_shape, dtype)],
+    )
+    def ann_with_grads(x):
+      with backprop.GradientTape() as tape:
+        tape.watch(x)
+        val, idx = nn_ops.approx_max_k(
+            x,
+            k,
+            reduction_dimension=reduction_dim,
+            aggregate_to_topk=aggregate,
+        )
+      out_grads = math_ops.cast(
+          array_ops.reshape(
+              math_ops.range(1, math_ops.reduce_prod(array_ops.shape(val)) + 1),
+              array_ops.shape(val),
+          ),
+          dtype,
+      )
+      in_grads = tape.gradient(val, x, out_grads)
+      return idx, out_grads, in_grads
+
+    idx, out_grads, result_in_grads = self.evaluate(ann_with_grads(db_op))
+    self.assertAllEqual(result_in_grads.shape, runtime_shape)
+    if num_rows == 0:
+      return
+    flat_k = array_ops.shape(idx)[1]
+    lifted_k_idx = array_ops.reshape(idx, [num_rows, flat_k, 1])
+    iota_idx = array_ops.broadcast_to(
+        array_ops.reshape(math_ops.range(num_rows), [num_rows, 1, 1]),
+        [num_rows, flat_k, 1],
+    )
+    lifted_idx = array_ops.concat([iota_idx, lifted_k_idx], axis=2)
+    k_idx_s = array_ops.reshape(lifted_idx, [num_rows * flat_k, 2])
+    k_gra_s = array_ops.reshape(out_grads, [num_rows * flat_k])
+    expected_in_grads = self.evaluate(
+        array_ops.scatter_nd(k_idx_s, k_gra_s, [num_rows, row_size])
+    )
+    self.assertAllClose(expected_in_grads, result_in_grads)
+
+  def test_gradients_dynamic_shape_nonjit(self):
+    row = np.arange(100, dtype=np.float32)
+    db = np.stack(list(self._rng.permutation(row) for _ in range(4)))
+    db_op = constant_op.constant(db, dtype=dtypes.float32)
+
+    @function(
+        jit_compile=False,
+        input_signature=[tensor_spec.TensorSpec((None, 100), dtypes.float32)],
+    )
+    def ann_with_grads(x):
+      with backprop.GradientTape() as tape:
+        tape.watch(x)
+        val, idx = nn_ops.approx_max_k(x, 3)
+      out_grads = array_ops.ones_like(val)
+      return idx, out_grads, tape.gradient(val, x, out_grads)
+
+    idx, out_grads, result_in_grads = self.evaluate(ann_with_grads(db_op))
+    self.assertAllEqual(result_in_grads.shape, (4, 100))
+    lifted_k_idx = array_ops.reshape(idx, [4, 3, 1])
+    iota_idx = array_ops.broadcast_to(
+        array_ops.reshape(math_ops.range(4), [4, 1, 1]), [4, 3, 1]
+    )
+    lifted_idx = array_ops.concat([iota_idx, lifted_k_idx], axis=2)
+    expected_in_grads = array_ops.scatter_nd(
+        array_ops.reshape(lifted_idx, [12, 2]),
+        array_ops.reshape(out_grads, [12]),
+        [4, 100],
+    )
     self.assertAllClose(expected_in_grads, result_in_grads)
 
   def test_invalid_input(self):
