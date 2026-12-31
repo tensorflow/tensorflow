@@ -152,6 +152,19 @@ InferenceUsage ToUsage(int32_t usage) {
   return InferenceUsage::UNKNOWN;
 }
 
+// GL-free builds without api_gl.cc (such as delegate_no_gl) link only
+// cl:api_no_gl, which does not define cl::NewInferenceEnvironment.
+absl::Status NewClInferenceEnvironment(
+    const cl::InferenceEnvironmentOptions& options,
+    std::unique_ptr<cl::InferenceEnvironment>* environment,
+    cl::InferenceEnvironmentProperties* properties) {
+#ifdef CL_DELEGATE_NO_GL
+  return cl::NewInferenceEnvironmentNoGl(options, environment, properties);
+#else
+  return cl::NewInferenceEnvironment(options, environment, properties);
+#endif
+}
+
 bool ParseOptions(const char* const* options_keys,
                   const char* const* options_values, size_t num_options,
                   TfLiteGpuDelegateOptionsV2* options) {
@@ -546,8 +559,8 @@ absl::Status DelegateKernelCore::InitializeOpenClApi(
 
   if (!serialization) {
     // This path is faster when there is no serialization involved.
-    RETURN_IF_ERROR(cl::NewInferenceEnvironment(env_options, &cl_environment_,
-                                                &properties));
+    RETURN_IF_ERROR(
+        NewClInferenceEnvironment(env_options, &cl_environment_, &properties));
     *graph_is_destroyed = true;
     RETURN_IF_ERROR(cl_environment_->NewInferenceBuilder(
         options, std::move(*graph), builder));
@@ -560,8 +573,8 @@ absl::Status DelegateKernelCore::InitializeOpenClApi(
       return absl::OkStatus();
     }
 
-    RETURN_IF_ERROR(cl::NewInferenceEnvironment(env_options, &cl_environment_,
-                                                &properties));
+    RETURN_IF_ERROR(
+        NewClInferenceEnvironment(env_options, &cl_environment_, &properties));
     *graph_is_destroyed = true;
     std::vector<uint8_t> serialized_model;
     RETURN_IF_ERROR(cl_environment_->BuildSerializedModel(
@@ -636,8 +649,8 @@ absl::Status DelegateKernelCore::MaybeInitializeSerializedOpenCL(
   if (model_data_status == kTfLiteOk) {
     absl::Span<const uint8_t> model_span = absl::Span<const uint8_t>{
         reinterpret_cast<const uint8_t*>(model_data.data()), model_data.size()};
-    RETURN_IF_ERROR(cl::NewInferenceEnvironment(*env_options, &cl_environment_,
-                                                properties));
+    RETURN_IF_ERROR(
+        NewClInferenceEnvironment(*env_options, &cl_environment_, properties));
     RETURN_IF_ERROR(cl_environment_->NewInferenceBuilder(model_span, builder));
     TFLITE_LOG_PROD_ONCE(tflite::TFLITE_LOG_INFO,
                          "Initialized OpenCL-based API from serialized data.");

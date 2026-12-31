@@ -107,8 +107,13 @@ class Delegate {
         options_.serialized_binary_cache_data,
         options_.serialized_binary_cache_size};
     InferenceEnvironmentProperties properties;
+#ifdef CL_DELEGATE_NO_GL
+    absl::Status status =
+        NewInferenceEnvironmentNoGl(env_options, &environment_, &properties);
+#else
     absl::Status status =
         NewInferenceEnvironment(env_options, &environment_, &properties);
+#endif
     if (!properties.is_opencl_available) {
       TF_LITE_KERNEL_LOG(context, "TfLiteGpuDelegate: OpenCL is not available");
     }
