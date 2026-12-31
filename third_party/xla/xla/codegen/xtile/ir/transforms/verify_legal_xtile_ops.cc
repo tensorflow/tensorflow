@@ -37,6 +37,7 @@ limitations under the License.
 #include "xla/codegen/xtile/codegen/emitter_helpers.h"
 #include "xla/codegen/xtile/ir/transforms/passes.h"  // IWYU pragma: keep
 #include "xla/codegen/xtile/ir/xtile_dialect.h"
+#include "xla/codegen/xtile/ir/xtile_ops.h"
 
 namespace xla::xtile {
 
@@ -139,6 +140,9 @@ std::optional<absl::string_view> IsLegalMemRefOp(mlir::Operation* op) {
 // Check if a given op is xtile legal, if it is return std::nullopt else,
 // returns a diagnostic string.
 std::optional<absl::string_view> IsLegalOp(mlir::Operation* op) {
+  if (mlir::isa<ExtendShapeOp, ShrinkShapeOp, GenerateIndexTensorOp>(op)) {
+    return "internal LowerBatchPass op must not escape the pass";
+  }
   mlir::Dialect* dialect = op->getDialect();
   if (WholeDialectIsLegal(dialect)) {
     return std::nullopt;

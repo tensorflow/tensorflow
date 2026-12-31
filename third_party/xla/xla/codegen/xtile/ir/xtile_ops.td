@@ -1042,4 +1042,57 @@ def DotScaledOp : XTile_Op<"dot_scaled", [Pure, AttrSizedOperandSegments]> {
     let hasVerifier = 1;
 }
 
+def ShrinkShapeOp : XTile_Op<"shrink_shape", [Pure]> {
+  let summary = "Drops leading batch dimensions inside LowerBatchPass.";
+  let description = [{
+    Internal bridge op created and eliminated solely inside `LowerBatchPass`
+    (must not escape the pass). Strips the leading batch dimensions from a
+    ranked tensor (`tensor<B...xS...xT> -> tensor<S...xT>` or scalar `T`) to
+    expose the value for a single implicit batch element.
+  }];
+  let arguments = (ins AnyRankedTensor:$input, DenseI64ArrayAttr:$sizes);
+  let results = (outs AnyType:$result);
+  let assemblyFormat = [{
+    $input `sizes` `=` $sizes attr-dict `:` type($input) `to` type($result)
+  }];
+}
+
+def ExtendShapeOp : XTile_Op<"extend_shape", [Pure]> {
+  let summary = "Prepends leading batch dimensions inside LowerBatchPass.";
+  let description = [{
+    Internal bridge op created and eliminated solely inside `LowerBatchPass`
+    (must not escape the pass). Re-attaches leading batch dimensions
+    (`tensor<S...xT>` or scalar `T` -> `tensor<B...xS...xT>`) at `xtile.batch`
+    yield boundaries.
+  }];
+  let arguments = (ins AnyType:$input);
+  let results = (outs AnyRankedTensor:$result);
+  let assemblyFormat = "$input attr-dict `:` type($input) `to` type($result)";
+}
+
+def GenerateIndexTensorOp
+    : XTile_Op<"generate_index_tensor", [Pure, AttrSizedOperandSegments]> {
+  let summary = "Represents a batch-varying index inside LowerBatchPass.";
+  let description = [{
+    Internal bridge op created and eliminated solely inside `LowerBatchPass`
+    (must not escape the pass). Represents a scalar `index` varying across
+    batch elements `(k0, ..., kN)` as
+    `base + sum_d(window_steps[d] * k_d) + tensor_offset[k0, ..., kN]`,
+    where `base` and `tensor_offset` are optional.
+  }];
+  let arguments = (ins
+    Optional<Index>:$base,
+    Optional<AnyRankedTensor>:$tensor_offset,
+    DenseI64ArrayAttr:$window_steps,
+    DenseI64ArrayAttr:$padded_sizes,
+    DenseI64ArrayAttr:$sizes
+  );
+  let results = (outs Index:$result);
+  let assemblyFormat = [{
+    (`base` `=` $base^)? (`offset` `=` $tensor_offset^ `:` type($tensor_offset))?
+    `steps` `=` $window_steps `padded_sizes` `=` $padded_sizes
+    `sizes` `=` $sizes attr-dict
+  }];
+}
+
 #endif // XLA_CODEGEN_XTILE_IR_XTILE_OPS

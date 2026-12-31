@@ -313,12 +313,13 @@ func.func @index_cast_to_i1() -> tensor<4xi1> {
 // -----
 
 func.func @batched_index_from_elements_unsupported() -> tensor<4xi32> {
-  %c0 = arith.constant 0 : i32
   %0 = xtile.batch () sizes = [4] : () -> (tensor<4xi32>) {
   ^bb0(%iv: index):
     // expected-error@+1 {{unsupported op inside xtile.batch: tensor.from_elements}}
     %t = tensor.from_elements %iv : tensor<index>
-    xtile.yield %c0 : i32
+    %e = tensor.extract %t[] : tensor<index>
+    %i = arith.index_cast %e : index to i32
+    xtile.yield %i : i32
   }
   return %0 : tensor<4xi32>
 }
@@ -651,3 +652,60 @@ func.func @slice_inside_batch(%x: tensor<4x2x8xi32>) -> tensor<4x1x8xi32> {
 // CHECK: %[[S:.*]] = stablehlo.slice %[[X]] [0:4, 1:2, 0:8]
 // CHECK-SAME: : (tensor<4x2x8xi32>) -> tensor<4x1x8xi32>
 // CHECK: return %[[S]]
+
+// -----
+
+func.func @passthrough_block_arg(%in: tensor<4x8xi32>) -> tensor<4x8xi32> {
+  %0 = xtile.batch(%in) sizes = [4] : (tensor<4x8xi32>) -> (tensor<4x8xi32>) {
+  ^bb0(%iv: index, %row: tensor<8xi32>):
+    xtile.yield %row : tensor<8xi32>
+  }
+  return %0 : tensor<4x8xi32>
+}
+// CHECK-LABEL: @passthrough_block_arg
+// CHECK-SAME: (%[[IN:[^:]+]]: tensor<4x8xi32>)
+// CHECK-NOT: xtile.batch
+// CHECK: return %[[IN]] : tensor<4x8xi32>
+
+// -----
+
+func.func @nested_batch_out_of_order(
+    %x: tensor<4xf32>, %y: tensor<2xf32>, %z: tensor<2xf32>)
+    -> tensor<2x4xf32> {
+  %outer = xtile.batch(%y, %z) sizes = [2]
+      : (tensor<2xf32>, tensor<2xf32>) -> tensor<2x4xf32> {
+  ^bb0(%iv0: index, %vy: f32, %vz: f32):
+    %a = arith.negf %vy : f32
+    %b = arith.addf %a, %vz : f32
+    %inner = xtile.batch(%x) sizes = [4] : (tensor<4xf32>) -> tensor<4xf32> {
+    ^bb1(%iv1: index, %vx: f32):
+      %s = arith.addf %vx, %b : f32
+      xtile.yield %s : f32
+    }
+    xtile.yield %inner : tensor<4xf32>
+  }
+  return %outer : tensor<2x4xf32>
+}
+// CHECK-LABEL: @nested_batch_out_of_order
+// CHECK-SAME: (%[[X:[^:]+]]: tensor<4xf32>, %[[Y:[^:]+]]: tensor<2xf32>,
+// CHECK-SAME: %[[Z:[^:]+]]: tensor<2xf32>)
+// CHECK-NOT: xtile.batch
+// CHECK: %[[NEG:.*]] = arith.negf %[[Y]] : tensor<2xf32>
+// CHECK: %[[ADD:.*]] = arith.addf %[[NEG]], %[[Z]] : tensor<2xf32>
+// CHECK: %[[BB:.*]] = stablehlo.broadcast_in_dim %[[ADD]], dims = [0]
+// CHECK-SAME: (tensor<2xf32>) -> tensor<2x4xf32>
+// CHECK: %[[BX:.*]] = stablehlo.broadcast_in_dim %[[X]], dims = [1]
+// CHECK-SAME: (tensor<4xf32>) -> tensor<2x4xf32>
+// CHECK: %[[OUT:.*]] = arith.addf %[[BX]], %[[BB]] : tensor<2x4xf32>
+// CHECK: return %[[OUT]] : tensor<2x4xf32>
+
+// -----
+
+func.func @no_batch_op_skips_dce(%x: f32) -> f32 {
+  %dead = arith.negf %x : f32
+  return %x : f32
+}
+// CHECK-LABEL: @no_batch_op_skips_dce
+// CHECK-SAME: (%[[X:[^:]+]]: f32)
+// CHECK: arith.negf %[[X]] : f32
+// CHECK: return %[[X]] : f32
