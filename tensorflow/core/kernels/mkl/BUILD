@@ -115,6 +115,8 @@ tf_mkl_kernel_library(
     deps = [
         "//tensorflow/core:graph",
         "@com_google_absl//absl/container:inlined_vector",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings",
     ] + MKL_DEPS,
 )
 
@@ -535,6 +537,8 @@ tf_cc_test_mkl(
         "//tensorflow/core/kernels:pad_op",
         "//tensorflow/core/kernels:relu_op",
         "//tensorflow/core/kernels/image",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings",
     ] + MKL_TEST_DEPS,
 )
 

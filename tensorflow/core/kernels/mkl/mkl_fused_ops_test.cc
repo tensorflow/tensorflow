@@ -13,6 +13,16 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 #if defined(INTEL_MKL)
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <string>
+#include <vector>
+
+#include "oneapi/dnnl/dnnl.hpp"
+#include "absl/status/status.h"
+#include "absl/strings/match.h"
 #include "tensorflow/cc/ops/const_op.h"
 #include "tensorflow/cc/ops/image_ops.h"
 #include "tensorflow/cc/ops/nn_ops.h"
@@ -33,6 +43,7 @@ limitations under the License.
 #include "tensorflow/core/platform/test_benchmark.h"
 #include "tensorflow/core/platform/types.h"
 #include "tensorflow/core/public/session.h"
+#include "tensorflow/core/util/mkl_util.h"
 
 namespace tensorflow {
 
@@ -855,40 +866,70 @@ TEST_F(FilterCacheTest, Conv2DFilterCacheTest) {
 // Testing fusion of MatMul and BiasAdd
 template <typename T>
 class MklFusedMatMulOpTest : public OpsTestBase {
- private:
-  void RunMklFusedMatMulOp(const Tensor& input, const Tensor& weight,
-                           const std::vector<Tensor>& args,
-                           const std::vector<string>& fused_ops,
-                           Tensor* output) {
-    DataType dtype = DataTypeToEnum<T>::v();
-    const int num_args = args.size();
-    TF_EXPECT_OK(NodeDefBuilder("MklFusedMatMul", "_MklNativeFusedMatMul")
-                     .Input(FakeInput(dtype))
-                     .Input(FakeInput(dtype))
-                     .Input(FakeInput(num_args, dtype))
-                     .Attr("T", dtype)
-                     .Attr("transpose_a", false)
-                     .Attr("transpose_b", false)
-                     .Attr("num_args", num_args)
-                     .Attr("fused_ops", fused_ops)
-                     .Attr("epsilon", 0.0001)
-                     .Attr("_kernel", "MklNameChangeOp")
-                     .Finalize(node_def()));
-
-    TF_EXPECT_OK(InitOp());
-
-    AddInputFromArray<T>(input.shape(), input.flat<T>());
-    AddInputFromArray<T>(weight.shape(), weight.flat<T>());
-    for (const Tensor& arg : args)
-      AddInputFromArray<T>(arg.shape(), arg.flat<T>());
-
-    TF_ASSERT_OK(RunOpKernel());
-
-    const Tensor& output_tensor = *GetOutput(0);
-    *output = output_tensor;
+ protected:
+  absl::Status InitMklFusedMatMulOpStatus(int num_args,
+                                          const std::vector<string>& fused_ops,
+                                          bool transpose_b = false,
+                                          float leakyrelu_alpha = 0.2f) {
+    const DataType dtype = DataTypeToEnum<T>::v();
+    TF_RETURN_IF_ERROR(NodeDefBuilder("MklFusedMatMul", "_MklNativeFusedMatMul")
+                           .Input(FakeInput(dtype))
+                           .Input(FakeInput(dtype))
+                           .Input(FakeInput(num_args, dtype))
+                           .Attr("T", dtype)
+                           .Attr("transpose_a", false)
+                           .Attr("transpose_b", transpose_b)
+                           .Attr("num_args", num_args)
+                           .Attr("fused_ops", fused_ops)
+                           .Attr("epsilon", 0.0001)
+                           .Attr("leakyrelu_alpha", leakyrelu_alpha)
+                           .Attr("_kernel", "MklNameChangeOp")
+                           .Finalize(node_def()));
+    return InitOp();
   }
 
- protected:
+  absl::Status RunMklFusedMatMulOpStatus(const Tensor& input,
+                                         const Tensor& weight,
+                                         const std::vector<Tensor>& args,
+                                         const std::vector<string>& fused_ops,
+                                         Tensor* output = nullptr,
+                                         bool transpose_b = false,
+                                         float leakyrelu_alpha = 0.2f) {
+    context_.reset();
+    params_.reset();
+    inputs_.clear();
+    for (Tensor* tensor : tensors_) {
+      delete tensor;
+    }
+    tensors_.clear();
+    TF_RETURN_IF_ERROR(InitMklFusedMatMulOpStatus(static_cast<int>(args.size()),
+                                                  fused_ops, transpose_b,
+                                                  leakyrelu_alpha));
+    AddInputFromArray<T>(input.shape(), input.flat<T>());
+    AddInputFromArray<T>(weight.shape(), weight.flat<T>());
+    for (const Tensor& arg : args) {
+      AddInputFromArray<T>(arg.shape(), arg.flat<T>());
+    }
+    TF_RETURN_IF_ERROR(RunOpKernel());
+    if (output != nullptr) {
+      const Tensor* out_tensor = GetOutput(0);
+      if (out_tensor == nullptr) {
+        return absl::InternalError("RunOpKernel succeeded with null output 0.");
+      }
+      *output = *out_tensor;
+    }
+    return absl::OkStatus();
+  }
+
+  void RunMklFusedMatMulOp(const Tensor& input, const Tensor& weight,
+                           const std::vector<Tensor>& args,
+                           const std::vector<string>& fused_ops, Tensor* output,
+                           bool transpose_b = false,
+                           float leakyrelu_alpha = 0.2f) {
+    TF_ASSERT_OK(RunMklFusedMatMulOpStatus(
+        input, weight, args, fused_ops, output, transpose_b, leakyrelu_alpha));
+  }
+
   void VerifyFusedMatMul(const int kBatch, const int kInputChannel,
                          const int kOutputChannel,
                          const std::vector<string>& fused_ops) {
@@ -1047,19 +1088,679 @@ TYPED_TEST_P(MklFusedMatMulOpTest, WithBiasAndLeakyRelu) {
                           {"BiasAdd", "LeakyRelu"});
 }
 
-REGISTER_TYPED_TEST_SUITE_P(MklFusedMatMulOpTest,  //
-                            WithBias,              //
-                            WithBiasAndRelu,       //
-                            WithBiasAndRelu6,      //
-                            WithBiasAndElu,        //
-                            WithBiasAndTanh,       //
-                            WithBiasAndLeakyRelu,  //
-                            WithBiasAndSigmoid,    //
-                            WithBiasAndAdd);
+TYPED_TEST_P(MklFusedMatMulOpTest, EmptyOutputChannel) {
+  const DataType dtype = DataTypeToEnum<TypeParam>::v();
+  Tensor input(dtype, {2, 10});
+  input.flat<TypeParam>().setZero();
+  Tensor weight(dtype, {10, 0});
+  Tensor bias(dtype, {0});
+  Tensor output;
+  this->RunMklFusedMatMulOp(input, weight, {bias}, {"BiasAdd"}, &output);
+  EXPECT_EQ(output.shape(), TensorShape({2, 0}));
+}
+
+TYPED_TEST_P(MklFusedMatMulOpTest, EmptyOutputChannelWithAdd) {
+  const DataType dtype = DataTypeToEnum<TypeParam>::v();
+  Tensor input(dtype, {2, 10});
+  input.flat<TypeParam>().setZero();
+  Tensor weight(dtype, {10, 0});
+  Tensor bias(dtype, {0});
+  Tensor addend(dtype, {2, 0});
+  Tensor output;
+  this->RunMklFusedMatMulOp(input, weight, {bias, addend}, {"BiasAdd", "Add"},
+                            &output);
+  EXPECT_EQ(output.shape(), TensorShape({2, 0}));
+}
+
+TYPED_TEST_P(MklFusedMatMulOpTest, EmptyBatch) {
+  const DataType dtype = DataTypeToEnum<TypeParam>::v();
+  Tensor input(dtype, {0, 4});
+  Tensor weight(dtype, {4, 5});
+  weight.flat<TypeParam>().setZero();
+  Tensor bias(dtype, {5});
+  bias.flat<TypeParam>().setZero();
+  Tensor output;
+  this->RunMklFusedMatMulOp(input, weight, {bias}, {"BiasAdd"}, &output);
+  EXPECT_EQ(output.shape(), TensorShape({0, 5}));
+}
+
+TYPED_TEST_P(MklFusedMatMulOpTest, EmptyInnerDimensionWithBias) {
+  const DataType dtype = DataTypeToEnum<TypeParam>::v();
+  Tensor input(dtype, {3, 0});
+  Tensor weight(dtype, {0, 4});
+  Tensor bias(dtype, {4});
+  test::FillValues<TypeParam>(&bias, {-1.0f, 2.0f, -3.0f, 4.0f});
+  Tensor output;
+  this->RunMklFusedMatMulOp(input, weight, {bias}, {"BiasAdd"}, &output);
+  Tensor expected(dtype, {3, 4});
+  test::FillValues<TypeParam>(
+      &expected, {-1.0f, 2.0f, -3.0f, 4.0f, -1.0f, 2.0f, -3.0f, 4.0f, -1.0f,
+                  2.0f, -3.0f, 4.0f});
+  test::ExpectClose(expected, output, 1e-5);
+}
+
+TYPED_TEST_P(MklFusedMatMulOpTest, EmptyInnerDimensionWithRelu) {
+  const DataType dtype = DataTypeToEnum<TypeParam>::v();
+  Tensor input(dtype, {2, 0});
+  Tensor weight(dtype, {0, 3});
+  Tensor bias(dtype, {3});
+  test::FillValues<TypeParam>(&bias, {-2.0f, 0.0f, 3.5f});
+  Tensor output;
+  this->RunMklFusedMatMulOp(input, weight, {bias}, {"BiasAdd", "Relu"},
+                            &output);
+  Tensor expected(dtype, {2, 3});
+  test::FillValues<TypeParam>(&expected, {0.0f, 0.0f, 3.5f, 0.0f, 0.0f, 3.5f});
+  test::ExpectClose(expected, output, 1e-5);
+}
+
+TYPED_TEST_P(MklFusedMatMulOpTest, EmptyInnerDimensionWithAdd) {
+  const DataType dtype = DataTypeToEnum<TypeParam>::v();
+  Tensor input(dtype, {2, 0});
+  Tensor weight(dtype, {0, 3});
+  Tensor bias(dtype, {3});
+  test::FillValues<TypeParam>(&bias, {1.0f, -1.0f, 2.0f});
+  Tensor addend(dtype, {2, 3});
+  test::FillValues<TypeParam>(&addend, {0.5f, 2.0f, -0.5f, 3.0f, 1.0f, 4.0f});
+  Tensor output;
+  this->RunMklFusedMatMulOp(input, weight, {bias, addend}, {"BiasAdd", "Add"},
+                            &output);
+  Tensor expected(dtype, {2, 3});
+  test::FillValues<TypeParam>(&expected, {1.5f, 1.0f, 1.5f, 4.0f, 0.0f, 6.0f});
+  test::ExpectClose(expected, output, 1e-5);
+}
+
+TYPED_TEST_P(MklFusedMatMulOpTest, EmptyInnerDimensionWithGeluExact) {
+  const DataType dtype = DataTypeToEnum<TypeParam>::v();
+  Tensor input(dtype, {2, 0});
+  Tensor weight(dtype, {0, 2});
+  Tensor bias(dtype, {2});
+  test::FillValues<TypeParam>(&bias, {0.0f, 1.0f});
+  Tensor output;
+  this->RunMklFusedMatMulOp(input, weight, {bias}, {"BiasAdd", "GeluExact"},
+                            &output);
+  Tensor expected(dtype, {2, 2});
+  test::FillValues<TypeParam>(&expected, {0.0f, 0.8413447f, 0.0f, 0.8413447f});
+  test::ExpectClose(expected, output, 1e-5);
+}
+
+TYPED_TEST_P(MklFusedMatMulOpTest,
+             EmptyInnerDimensionWithGeluExactNegativeTail) {
+  const DataType dtype = DataTypeToEnum<TypeParam>::v();
+  Tensor input(dtype, {1, 0});
+  Tensor weight(dtype, {0, 1});
+  Tensor bias(dtype, {1});
+  test::FillValues<TypeParam>(&bias, {-6.0f});
+  Tensor output;
+  TF_ASSERT_OK(this->RunMklFusedMatMulOpStatus(
+      input, weight, {bias}, {"BiasAdd", "GeluExact"}, &output));
+  ASSERT_EQ(output.shape(), TensorShape({1, 1}));
+  const float expected_val =
+      0.5f * (-6.0f) * std::erfc(6.0f * 0.7071067811865475f);
+  Tensor expected(dtype, {1, 1});
+  test::FillValues<TypeParam>(&expected, {expected_val});
+  test::ExpectClose(expected, output, /*atol=*/0.0, /*rtol=*/1e-5);
+  EXPECT_LT(static_cast<float>(output.flat<TypeParam>()(0)), 0.0f);
+}
+
+TYPED_TEST_P(MklFusedMatMulOpTest, EmptyInnerDimensionWithRelu6) {
+  const DataType dtype = DataTypeToEnum<TypeParam>::v();
+  Tensor input(dtype, {2, 0});
+  Tensor weight(dtype, {0, 3});
+  Tensor bias(dtype, {3});
+  test::FillValues<TypeParam>(&bias, {-1.0f, 3.0f, 8.0f});
+  Tensor output;
+  this->RunMklFusedMatMulOp(input, weight, {bias}, {"BiasAdd", "Relu6"},
+                            &output);
+  Tensor expected(dtype, {2, 3});
+  test::FillValues<TypeParam>(&expected, {0.0f, 3.0f, 6.0f, 0.0f, 3.0f, 6.0f});
+  test::ExpectClose(expected, output, 1e-5);
+}
+
+TYPED_TEST_P(MklFusedMatMulOpTest, EmptyInnerDimensionWithLeakyRelu) {
+  const DataType dtype = DataTypeToEnum<TypeParam>::v();
+  Tensor input(dtype, {2, 0});
+  Tensor weight(dtype, {0, 3});
+  Tensor bias(dtype, {3});
+  test::FillValues<TypeParam>(&bias, {-4.0f, 0.0f, 2.0f});
+  Tensor output;
+  this->RunMklFusedMatMulOp(input, weight, {bias}, {"BiasAdd", "LeakyRelu"},
+                            &output, /*transpose_b=*/false,
+                            /*leakyrelu_alpha=*/0.5f);
+  Tensor expected(dtype, {2, 3});
+  test::FillValues<TypeParam>(&expected,
+                              {-2.0f, 0.0f, 2.0f, -2.0f, 0.0f, 2.0f});
+  test::ExpectClose(expected, output, 1e-5);
+}
+
+TYPED_TEST_P(MklFusedMatMulOpTest, EmptyInnerDimensionWithElu) {
+  const DataType dtype = DataTypeToEnum<TypeParam>::v();
+  Tensor input(dtype, {2, 0});
+  Tensor weight(dtype, {0, 3});
+  Tensor bias(dtype, {3});
+  test::FillValues<TypeParam>(&bias, {-1.0f, 0.0f, 2.0f});
+  Tensor output;
+  this->RunMklFusedMatMulOp(input, weight, {bias}, {"BiasAdd", "Elu"}, &output);
+  const float neg = std::expm1(-1.0f);
+  Tensor expected(dtype, {2, 3});
+  test::FillValues<TypeParam>(&expected, {neg, 0.0f, 2.0f, neg, 0.0f, 2.0f});
+  test::ExpectClose(expected, output, 1e-5);
+}
+
+TYPED_TEST_P(MklFusedMatMulOpTest, EmptyInnerDimensionWithTanh) {
+  const DataType dtype = DataTypeToEnum<TypeParam>::v();
+  Tensor input(dtype, {2, 0});
+  Tensor weight(dtype, {0, 2});
+  Tensor bias(dtype, {2});
+  test::FillValues<TypeParam>(&bias, {-1.0f, 0.5f});
+  Tensor output;
+  this->RunMklFusedMatMulOp(input, weight, {bias}, {"BiasAdd", "Tanh"},
+                            &output);
+  const float t0 = std::tanh(-1.0f);
+  const float t1 = std::tanh(0.5f);
+  Tensor expected(dtype, {2, 2});
+  test::FillValues<TypeParam>(&expected, {t0, t1, t0, t1});
+  test::ExpectClose(expected, output, 1e-5);
+}
+
+TYPED_TEST_P(MklFusedMatMulOpTest, EmptyInnerDimensionWithSigmoid) {
+  const DataType dtype = DataTypeToEnum<TypeParam>::v();
+  Tensor input(dtype, {2, 0});
+  Tensor weight(dtype, {0, 2});
+  Tensor bias(dtype, {2});
+  test::FillValues<TypeParam>(&bias, {0.0f, 1.0f});
+  Tensor output;
+  this->RunMklFusedMatMulOp(input, weight, {bias}, {"BiasAdd", "Sigmoid"},
+                            &output);
+  const float s1 = 1.0f / (1.0f + std::exp(-1.0f));
+  Tensor expected(dtype, {2, 2});
+  test::FillValues<TypeParam>(&expected, {0.5f, s1, 0.5f, s1});
+  test::ExpectClose(expected, output, 1e-5);
+}
+
+TYPED_TEST_P(MklFusedMatMulOpTest, EmptyInnerDimensionWithGeluApproximate) {
+  const DataType dtype = DataTypeToEnum<TypeParam>::v();
+  Tensor input(dtype, {2, 0});
+  Tensor weight(dtype, {0, 2});
+  Tensor bias(dtype, {2});
+  test::FillValues<TypeParam>(&bias, {0.0f, 1.0f});
+  Tensor output;
+  this->RunMklFusedMatMulOp(input, weight, {bias},
+                            {"BiasAdd", "GeluApproximate"}, &output);
+  const float g1 =
+      0.5f * (1.0f + std::tanh(0.7978845608028654f * (1.0f + 0.044715f)));
+  Tensor expected(dtype, {2, 2});
+  test::FillValues<TypeParam>(&expected, {0.0f, g1, 0.0f, g1});
+  test::ExpectClose(expected, output, 1e-5);
+}
+
+TYPED_TEST_P(MklFusedMatMulOpTest, EmptyInnerDimensionNanPropagation) {
+  const DataType dtype = DataTypeToEnum<TypeParam>::v();
+  Tensor input(dtype, {1, 0});
+  Tensor weight(dtype, {0, 2});
+  Tensor bias(dtype, {2});
+  test::FillValues<TypeParam>(&bias,
+                              {std::numeric_limits<float>::quiet_NaN(), 2.0f});
+  for (const char* activation : {"Relu", "Relu6"}) {
+    Tensor output;
+    TF_ASSERT_OK(this->RunMklFusedMatMulOpStatus(
+        input, weight, {bias}, {"BiasAdd", activation}, &output));
+    ASSERT_EQ(output.shape(), TensorShape({1, 2}));
+    EXPECT_TRUE(std::isnan(static_cast<float>(output.flat<TypeParam>()(0))));
+    EXPECT_FLOAT_EQ(static_cast<float>(output.flat<TypeParam>()(1)), 2.0f);
+  }
+}
+
+TYPED_TEST_P(MklFusedMatMulOpTest, EmptyInnerDimensionTransposeB) {
+  const DataType dtype = DataTypeToEnum<TypeParam>::v();
+  Tensor input(dtype, {2, 0});
+  Tensor weight(dtype, {3, 0});
+  Tensor bias(dtype, {3});
+  test::FillValues<TypeParam>(&bias, {1.0f, -2.0f, 3.0f});
+  Tensor output;
+  this->RunMklFusedMatMulOp(input, weight, {bias}, {"BiasAdd"}, &output,
+                            /*transpose_b=*/true);
+  Tensor expected(dtype, {2, 3});
+  test::FillValues<TypeParam>(&expected,
+                              {1.0f, -2.0f, 3.0f, 1.0f, -2.0f, 3.0f});
+  test::ExpectClose(expected, output, 1e-5);
+}
+
+TYPED_TEST_P(MklFusedMatMulOpTest, EmptyFusedOpsFailsAtInit) {
+  const absl::Status status =
+      this->InitMklFusedMatMulOpStatus(/*num_args=*/1, {});
+  EXPECT_TRUE(absl::IsInvalidArgument(status)) << status;
+  EXPECT_TRUE(absl::StrContains(status.message(), "BiasAdd")) << status;
+}
+
+TYPED_TEST_P(MklFusedMatMulOpTest, MissingBiasInputFails) {
+  const DataType dtype = DataTypeToEnum<TypeParam>::v();
+  Tensor input(dtype, {1, 0});
+  Tensor weight(dtype, {0, 1});
+  const absl::Status status =
+      this->RunMklFusedMatMulOpStatus(input, weight, {}, {"BiasAdd"});
+  EXPECT_TRUE(absl::IsInvalidArgument(status)) << status;
+  EXPECT_TRUE(absl::StrContains(status.message(), "requires at least 3 inputs"))
+      << status;
+}
+
+TYPED_TEST_P(MklFusedMatMulOpTest, ScalarBiasInputFails) {
+  const DataType dtype = DataTypeToEnum<TypeParam>::v();
+  Tensor input(dtype, {1, 0});
+  Tensor weight(dtype, {0, 1});
+  Tensor bias(dtype, {});
+  bias.flat<TypeParam>().setZero();
+  const absl::Status status =
+      this->RunMklFusedMatMulOpStatus(input, weight, {bias}, {"BiasAdd"});
+  EXPECT_TRUE(absl::IsInvalidArgument(status)) << status;
+  EXPECT_TRUE(absl::StrContains(status.message(), "rank >= 1")) << status;
+}
+
+TYPED_TEST_P(MklFusedMatMulOpTest, NonZeroMissingAddendFails) {
+  const DataType dtype = DataTypeToEnum<TypeParam>::v();
+  Tensor input(dtype, {2, 4});
+  input.flat<TypeParam>().setZero();
+  Tensor weight(dtype, {4, 3});
+  weight.flat<TypeParam>().setZero();
+  Tensor bias(dtype, {3});
+  bias.flat<TypeParam>().setZero();
+  const absl::Status status = this->RunMklFusedMatMulOpStatus(
+      input, weight, {bias}, {"BiasAdd", "Add"});
+  EXPECT_TRUE(absl::IsInvalidArgument(status)) << status;
+  EXPECT_TRUE(absl::StrContains(status.message(), "Missing addend")) << status;
+}
+
+TYPED_TEST_P(MklFusedMatMulOpTest, NonZeroMismatchedAddendShapeFails) {
+  const DataType dtype = DataTypeToEnum<TypeParam>::v();
+  Tensor input(dtype, {2, 4});
+  input.flat<TypeParam>().setZero();
+  Tensor weight(dtype, {4, 3});
+  weight.flat<TypeParam>().setZero();
+  Tensor bias(dtype, {3});
+  bias.flat<TypeParam>().setZero();
+  for (const TensorShape& bad_shape :
+       {TensorShape({4, 3}), TensorShape({3, 2})}) {
+    Tensor bad_addend(dtype, bad_shape);
+    bad_addend.flat<TypeParam>().setZero();
+    const absl::Status status = this->RunMklFusedMatMulOpStatus(
+        input, weight, {bias, bad_addend}, {"BiasAdd", "Add"});
+    EXPECT_TRUE(absl::IsInvalidArgument(status)) << status;
+    EXPECT_TRUE(absl::StrContains(status.message(), "Add tensor shape"))
+        << status;
+  }
+}
+
+TYPED_TEST_P(MklFusedMatMulOpTest, UnsupportedPostOpFailsAtInit) {
+  const absl::Status status =
+      this->InitMklFusedMatMulOpStatus(/*num_args=*/1, {"BiasAdd", "Swish"});
+  EXPECT_TRUE(absl::IsInvalidArgument(status)) << status;
+  EXPECT_TRUE(absl::StrContains(status.message(), "Unsupported post-argument"))
+      << status;
+}
+
+TYPED_TEST_P(MklFusedMatMulOpTest, EmptyInnerDimensionMissingAddend) {
+  const DataType dtype = DataTypeToEnum<TypeParam>::v();
+  Tensor input(dtype, {2, 0});
+  Tensor weight(dtype, {0, 3});
+  Tensor bias(dtype, {3});
+  bias.flat<TypeParam>().setZero();
+  const absl::Status status = this->RunMklFusedMatMulOpStatus(
+      input, weight, {bias}, {"BiasAdd", "Add"});
+  EXPECT_TRUE(absl::IsInvalidArgument(status)) << status;
+  EXPECT_TRUE(absl::StrContains(status.message(), "Missing addend")) << status;
+}
+
+TYPED_TEST_P(MklFusedMatMulOpTest, EmptyOutputChannelMissingAddend) {
+  const DataType dtype = DataTypeToEnum<TypeParam>::v();
+  Tensor input(dtype, {2, 4});
+  input.flat<TypeParam>().setZero();
+  Tensor weight(dtype, {4, 0});
+  Tensor bias(dtype, {0});
+  const absl::Status status = this->RunMklFusedMatMulOpStatus(
+      input, weight, {bias}, {"BiasAdd", "Add"});
+  EXPECT_TRUE(absl::IsInvalidArgument(status)) << status;
+  EXPECT_TRUE(absl::StrContains(status.message(), "Missing addend")) << status;
+}
+
+TYPED_TEST_P(MklFusedMatMulOpTest, EmptyInnerDimensionMismatchedAddendShape) {
+  const DataType dtype = DataTypeToEnum<TypeParam>::v();
+  Tensor input(dtype, {2, 0});
+  Tensor weight(dtype, {0, 3});
+  Tensor bias(dtype, {3});
+  bias.flat<TypeParam>().setZero();
+  Tensor bad_addend(dtype, {3, 2});
+  bad_addend.flat<TypeParam>().setZero();
+  const absl::Status status = this->RunMklFusedMatMulOpStatus(
+      input, weight, {bias, bad_addend}, {"BiasAdd", "Add"});
+  EXPECT_TRUE(absl::IsInvalidArgument(status)) << status;
+  EXPECT_TRUE(absl::StrContains(status.message(), "Add tensor shape"))
+      << status;
+}
+
+TYPED_TEST_P(MklFusedMatMulOpTest, EmptyOutputChannelMismatchedAddendShape) {
+  const DataType dtype = DataTypeToEnum<TypeParam>::v();
+  Tensor input(dtype, {2, 4});
+  input.flat<TypeParam>().setZero();
+  Tensor weight(dtype, {4, 0});
+  Tensor bias(dtype, {0});
+  Tensor bad_addend(dtype, {3, 0});
+  const absl::Status status = this->RunMklFusedMatMulOpStatus(
+      input, weight, {bias, bad_addend}, {"BiasAdd", "Add"});
+  EXPECT_TRUE(absl::IsInvalidArgument(status)) << status;
+  EXPECT_TRUE(absl::StrContains(status.message(), "Add tensor shape"))
+      << status;
+}
+
+TYPED_TEST_P(MklFusedMatMulOpTest, EmptyInnerDimensionOutputShapeExceedsLimit) {
+  const DataType dtype = DataTypeToEnum<TypeParam>::v();
+  Tensor input(dtype, {int64_t{1} << 60, 0});
+  Tensor weight(dtype, {0, 16});
+  Tensor bias(dtype, {16});
+  bias.flat<TypeParam>().setZero();
+  const absl::Status status =
+      this->RunMklFusedMatMulOpStatus(input, weight, {bias}, {"BiasAdd"});
+  EXPECT_TRUE(absl::IsInvalidArgument(status)) << status;
+  EXPECT_TRUE(absl::StrContains(status.message(), "when multiplying"))
+      << status;
+}
+
+REGISTER_TYPED_TEST_SUITE_P(MklFusedMatMulOpTest,                          //
+                            WithBias,                                      //
+                            WithBiasAndRelu,                               //
+                            WithBiasAndRelu6,                              //
+                            WithBiasAndElu,                                //
+                            WithBiasAndTanh,                               //
+                            WithBiasAndLeakyRelu,                          //
+                            WithBiasAndSigmoid,                            //
+                            WithBiasAndAdd,                                //
+                            EmptyOutputChannel,                            //
+                            EmptyOutputChannelWithAdd,                     //
+                            EmptyBatch,                                    //
+                            EmptyInnerDimensionWithBias,                   //
+                            EmptyInnerDimensionWithRelu,                   //
+                            EmptyInnerDimensionWithAdd,                    //
+                            EmptyInnerDimensionWithGeluExact,              //
+                            EmptyInnerDimensionWithGeluExactNegativeTail,  //
+                            EmptyInnerDimensionWithRelu6,                  //
+                            EmptyInnerDimensionWithLeakyRelu,              //
+                            EmptyInnerDimensionWithElu,                    //
+                            EmptyInnerDimensionWithTanh,                   //
+                            EmptyInnerDimensionWithSigmoid,                //
+                            EmptyInnerDimensionWithGeluApproximate,        //
+                            EmptyInnerDimensionNanPropagation,             //
+                            EmptyInnerDimensionTransposeB,                 //
+                            EmptyFusedOpsFailsAtInit,                      //
+                            MissingBiasInputFails,                         //
+                            ScalarBiasInputFails,                          //
+                            NonZeroMissingAddendFails,                     //
+                            NonZeroMismatchedAddendShapeFails,             //
+                            UnsupportedPostOpFailsAtInit,                  //
+                            EmptyInnerDimensionMissingAddend,              //
+                            EmptyOutputChannelMissingAddend,               //
+                            EmptyInnerDimensionMismatchedAddendShape,      //
+                            EmptyOutputChannelMismatchedAddendShape,       //
+                            EmptyInnerDimensionOutputShapeExceedsLimit);
 
 using MklFusedMatMulDataTypes = ::testing::Types<float>;
 INSTANTIATE_TYPED_TEST_SUITE_P(Test, MklFusedMatMulOpTest,
                                MklFusedMatMulDataTypes);
+
+// Separate zero-dim suite so bfloat16/Eigen::half zero-dim CPU paths are tested
+// without altering existing non-zero tests on CPUs lacking BF16/FP16 oneDNN.
+template <typename T>
+class MklFusedMatMulZeroDimLowPrecisionTest : public MklFusedMatMulOpTest<T> {};
+
+TYPED_TEST_SUITE_P(MklFusedMatMulZeroDimLowPrecisionTest);
+
+TYPED_TEST_P(MklFusedMatMulZeroDimLowPrecisionTest, EmptyOutputChannel) {
+  const DataType dtype = DataTypeToEnum<TypeParam>::v();
+  Tensor input(dtype, {2, 4});
+  input.flat<TypeParam>().setZero();
+  Tensor weight(dtype, {4, 0});
+  Tensor bias(dtype, {0});
+  Tensor output;
+  this->RunMklFusedMatMulOp(input, weight, {bias}, {"BiasAdd"}, &output);
+  EXPECT_EQ(output.shape(), TensorShape({2, 0}));
+}
+
+TYPED_TEST_P(MklFusedMatMulZeroDimLowPrecisionTest,
+             EmptyInnerDimensionWithBiasAndAdd) {
+  const DataType dtype = DataTypeToEnum<TypeParam>::v();
+  Tensor input(dtype, {2, 0});
+  Tensor weight(dtype, {0, 2});
+  Tensor bias(dtype, {2});
+  test::FillValues<TypeParam>(&bias, {TypeParam(1.0f), TypeParam(-0.5f)});
+  Tensor addend(dtype, {2, 2});
+  test::FillValues<TypeParam>(&addend, {TypeParam(0.5f), TypeParam(2.0f),
+                                        TypeParam(3.0f), TypeParam(-1.5f)});
+  Tensor output;
+  this->RunMklFusedMatMulOp(input, weight, {bias, addend}, {"BiasAdd", "Add"},
+                            &output);
+  Tensor expected(dtype, {2, 2});
+  test::FillValues<TypeParam>(&expected, {TypeParam(1.5f), TypeParam(1.5f),
+                                          TypeParam(4.0f), TypeParam(-2.0f)});
+  test::ExpectClose(expected, output, 1e-2);
+}
+
+TYPED_TEST_P(MklFusedMatMulZeroDimLowPrecisionTest,
+             EmptyInnerDimensionWithRelu) {
+  const DataType dtype = DataTypeToEnum<TypeParam>::v();
+  Tensor input(dtype, {2, 0});
+  Tensor weight(dtype, {0, 2});
+  Tensor bias(dtype, {2});
+  test::FillValues<TypeParam>(&bias, {TypeParam(-2.0f), TypeParam(3.5f)});
+  Tensor output;
+  this->RunMklFusedMatMulOp(input, weight, {bias}, {"BiasAdd", "Relu"},
+                            &output);
+  Tensor expected(dtype, {2, 2});
+  test::FillValues<TypeParam>(&expected, {TypeParam(0.0f), TypeParam(3.5f),
+                                          TypeParam(0.0f), TypeParam(3.5f)});
+  test::ExpectClose(expected, output, 1e-2);
+}
+
+REGISTER_TYPED_TEST_SUITE_P(MklFusedMatMulZeroDimLowPrecisionTest,
+                            EmptyOutputChannel,
+                            EmptyInnerDimensionWithBiasAndAdd,
+                            EmptyInnerDimensionWithRelu);
+
+using MklFusedMatMulLowPrecisionTypes = ::testing::Types<bfloat16, Eigen::half>;
+INSTANTIATE_TYPED_TEST_SUITE_P(Test, MklFusedMatMulZeroDimLowPrecisionTest,
+                               MklFusedMatMulLowPrecisionTypes);
+
+class MklLayoutDependentFusedMatMulZeroDimTest : public OpsTestBase {
+ protected:
+  static Tensor SerializeShape(const MklDnnShape& shape) {
+    Tensor meta(
+        DT_UINT8,
+        TensorShape({static_cast<int64_t>(shape.GetSerializeBufferSize())}));
+    shape.SerializeMklDnnShape(meta.flat<uint8>().data(),
+                               shape.GetSerializeBufferSize());
+    return meta;
+  }
+
+  void RunWithAdd(const Tensor& addend, const MklDnnShape& addend_mkl_shape,
+                  Tensor* output) {
+    TF_ASSERT_OK(
+        NodeDefBuilder("MklFusedMatMul", "_MklFusedMatMul")
+            .Input(FakeInput(DT_FLOAT))
+            .Input(FakeInput(DT_FLOAT))
+            .Input(FakeInput(2, DT_FLOAT))
+            .Input(FakeInput(DT_UINT8))
+            .Input(FakeInput(DT_UINT8))
+            .Input(FakeInput(2, DT_UINT8))
+            .Attr("T", DT_FLOAT)
+            .Attr("transpose_a", false)
+            .Attr("transpose_b", false)
+            .Attr("num_args", 2)
+            .Attr("fused_ops", {"BiasAdd", "Add"})
+            .Attr("_kernel", mkl_op_registry::kMklLayoutDependentOpLabel)
+            .Finalize(node_def()));
+    TF_ASSERT_OK(InitOp());
+    Tensor input(DT_FLOAT, {2, 0});
+    Tensor weight(DT_FLOAT, {0, 3});
+    Tensor bias(DT_FLOAT, {3});
+    test::FillValues<float>(&bias, {1.0f, -1.0f, 2.0f});
+    AddInputFromArray<float>(input.shape(), input.flat<float>());
+    AddInputFromArray<float>(weight.shape(), weight.flat<float>());
+    AddInputFromArray<float>(bias.shape(), bias.flat<float>());
+    AddInputFromArray<float>(addend.shape(), addend.flat<float>());
+    AddInputFromArray<uint8>(dummy_shape, dummy_tensor);
+    AddInputFromArray<uint8>(dummy_shape, dummy_tensor);
+    AddInputFromArray<uint8>(dummy_shape, dummy_tensor);
+    const Tensor add_meta = SerializeShape(addend_mkl_shape);
+    AddInputFromArray<uint8>(add_meta.shape(), add_meta.flat<uint8>());
+    TF_ASSERT_OK(RunOpKernel());
+    *output = *GetOutput(0);
+  }
+};
+
+TEST_F(MklLayoutDependentFusedMatMulZeroDimTest,
+       EmptyInnerDimensionWithReorderedMklAddend) {
+  // Logical shape [2, 3] stored in column-major (ba) layout:
+  // [[10, 20, 30], [40, 50, 60]] -> raw [10, 40, 20, 50, 30, 60].
+  Tensor addend(DT_FLOAT, {6});
+  test::FillValues<float>(&addend, {10.0f, 40.0f, 20.0f, 50.0f, 30.0f, 60.0f});
+  dnnl::memory::desc add_md({2, 3}, MklDnnType<float>(),
+                            dnnl::memory::format_tag::ba);
+  MklDnnShape add_mkl_shape;
+  add_mkl_shape.SetMklTensor(true);
+  add_mkl_shape.SetElemType(MklDnnType<float>());
+  add_mkl_shape.SetTfLayout(2, {2, 3}, MklTensorFormat::FORMAT_NC);
+#ifndef ENABLE_ONEDNN_V3
+  add_mkl_shape.SetMklLayout(&add_md);
+#else
+  add_mkl_shape.SetMklLayout(add_md);
+#endif
+  Tensor output;
+  RunWithAdd(addend, add_mkl_shape, &output);
+  Tensor expected(DT_FLOAT, {2, 3});
+  test::FillValues<float>(&expected,
+                          {11.0f, 19.0f, 32.0f, 41.0f, 49.0f, 62.0f});
+  test::ExpectClose(expected, output, 1e-5);
+}
+
+TEST_F(MklLayoutDependentFusedMatMulZeroDimTest,
+       EmptyInnerDimensionWithMatchingMklAddend) {
+  Tensor addend(DT_FLOAT, {6});
+  test::FillValues<float>(&addend, {0.5f, 2.0f, -0.5f, 3.0f, 1.0f, 4.0f});
+  dnnl::memory::desc add_md({2, 3}, MklDnnType<float>(),
+                            dnnl::memory::format_tag::nc);
+  MklDnnShape add_mkl_shape;
+  add_mkl_shape.SetMklTensor(true);
+  add_mkl_shape.SetElemType(MklDnnType<float>());
+  add_mkl_shape.SetTfLayout(2, {2, 3}, MklTensorFormat::FORMAT_NC);
+#ifndef ENABLE_ONEDNN_V3
+  add_mkl_shape.SetMklLayout(&add_md);
+#else
+  add_mkl_shape.SetMklLayout(add_md);
+#endif
+  Tensor output;
+  RunWithAdd(addend, add_mkl_shape, &output);
+  Tensor expected(DT_FLOAT, {2, 3});
+  test::FillValues<float>(&expected, {1.5f, 1.0f, 1.5f, 4.0f, 0.0f, 6.0f});
+  test::ExpectClose(expected, output, 1e-5);
+}
+
+class MklQuantizedMatMulZeroDimTest : public OpsTestBase {
+ protected:
+  void InitQuantizedMatMul(const std::vector<string>& fused_ops = {"BiasAdd"}) {
+    std::vector<DataType> host_inputs = {DT_QUINT8, DT_QINT8, DT_QINT32};
+    std::vector<DataType> host_outputs = {DT_QINT32, DT_FLOAT, DT_FLOAT};
+    if (std::find(fused_ops.begin(), fused_ops.end(), "Add") !=
+        fused_ops.end()) {
+      host_inputs.push_back(DT_FLOAT);
+    }
+    host_inputs.insert(host_inputs.end(),
+                       {DT_FLOAT, DT_FLOAT, DT_FLOAT, DT_FLOAT});
+    const DataType tout = (std::find(fused_ops.begin(), fused_ops.end(),
+                                     "Dequantize") != fused_ops.end())
+                              ? DT_FLOAT
+                              : DT_QINT32;
+    if (tout == DT_FLOAT) {
+      host_outputs = {DT_FLOAT};
+    }
+    TF_ASSERT_OK(NodeDefBuilder("quantized_mat_mul_op", "_QuantizedMatMul")
+                     .Attr("Thost_inputs", host_inputs)
+                     .Attr("Thost_outputs", host_outputs)
+                     .Attr("Tdevice_inputs", std::vector<DataType>())
+                     .Attr("Tdevice_outputs", std::vector<DataType>())
+                     .Attr("T1", DT_QUINT8)
+                     .Attr("T2", DT_QINT8)
+                     .Attr("Tbias", DT_QINT32)
+                     .Attr("Tout", tout)
+                     .Attr("fused_ops", fused_ops)
+                     .Input(FakeInput())
+                     .Input(FakeInput())
+                     .Finalize(node_def()));
+    TF_ASSERT_OK(InitOp());
+  }
+};
+
+TEST_F(MklQuantizedMatMulZeroDimTest, EmptyInnerDimensionUnimplemented) {
+  ASSERT_NO_FATAL_FAILURE(InitQuantizedMatMul());
+  AddInputFromArray<quint8>(TensorShape({2, 0}), {});
+  AddInputFromArray<qint8>(TensorShape({0, 3}), {});
+  AddInputFromArray<qint32>(TensorShape({3}), {1, 2, 3});
+  AddInputFromArray<float>(TensorShape({}), {0.0f});
+  AddInputFromArray<float>(TensorShape({}), {255.0f});
+  AddInputFromArray<float>(TensorShape({}), {-127.0f});
+  AddInputFromArray<float>(TensorShape({}), {127.0f});
+  const absl::Status status = RunOpKernel();
+  EXPECT_TRUE(absl::IsUnimplemented(status)) << status;
+  EXPECT_TRUE(absl::StrContains(status.message(), "zero inner")) << status;
+}
+
+TEST_F(MklQuantizedMatMulZeroDimTest, EmptyOutputChannelSucceeds) {
+  ASSERT_NO_FATAL_FAILURE(InitQuantizedMatMul());
+  AddInputFromArray<quint8>(TensorShape({2, 3}), {1, 2, 3, 4, 5, 6});
+  AddInputFromArray<qint8>(TensorShape({3, 0}), {});
+  AddInputFromArray<qint32>(TensorShape({0}), {});
+  AddInputFromArray<float>(TensorShape({}), {0.0f});
+  AddInputFromArray<float>(TensorShape({}), {255.0f});
+  AddInputFromArray<float>(TensorShape({}), {-127.0f});
+  AddInputFromArray<float>(TensorShape({}), {127.0f});
+  TF_ASSERT_OK(RunOpKernel());
+  ASSERT_NE(GetOutput(0), nullptr);
+  ASSERT_NE(GetOutput(1), nullptr);
+  ASSERT_NE(GetOutput(2), nullptr);
+  EXPECT_EQ(GetOutput(0)->shape(), TensorShape({2, 0}));
+  EXPECT_EQ(GetOutput(1)->shape(), TensorShape({}));
+  EXPECT_EQ(GetOutput(2)->shape(), TensorShape({}));
+}
+
+TEST_F(MklQuantizedMatMulZeroDimTest,
+       FreshKernelAddDequantizeEmptyOutputMismatchedAddendFails) {
+  ASSERT_NO_FATAL_FAILURE(
+      InitQuantizedMatMul({"BiasAdd", "Add", "Dequantize"}));
+  AddInputFromArray<quint8>(TensorShape({2, 3}), {1, 2, 3, 4, 5, 6});
+  AddInputFromArray<qint8>(TensorShape({3, 0}), {});
+  AddInputFromArray<qint32>(TensorShape({0}), {});
+  AddInputFromArray<float>(TensorShape({3, 0}), {});
+  AddInputFromArray<float>(TensorShape({}), {0.0f});
+  AddInputFromArray<float>(TensorShape({}), {255.0f});
+  AddInputFromArray<float>(TensorShape({}), {-127.0f});
+  AddInputFromArray<float>(TensorShape({}), {127.0f});
+  const absl::Status status = RunOpKernel();
+  EXPECT_TRUE(absl::IsInvalidArgument(status)) << status;
+  EXPECT_TRUE(absl::StrContains(status.message(), "Add tensor shape"))
+      << status;
+}
+
+TEST_F(MklQuantizedMatMulZeroDimTest,
+       FreshKernelAddDequantizeEmptyOutputMatchingAddendSucceeds) {
+  ASSERT_NO_FATAL_FAILURE(
+      InitQuantizedMatMul({"BiasAdd", "Add", "Dequantize"}));
+  AddInputFromArray<quint8>(TensorShape({2, 3}), {1, 2, 3, 4, 5, 6});
+  AddInputFromArray<qint8>(TensorShape({3, 0}), {});
+  AddInputFromArray<qint32>(TensorShape({0}), {});
+  AddInputFromArray<float>(TensorShape({2, 0}), {});
+  AddInputFromArray<float>(TensorShape({}), {0.0f});
+  AddInputFromArray<float>(TensorShape({}), {255.0f});
+  AddInputFromArray<float>(TensorShape({}), {-127.0f});
+  AddInputFromArray<float>(TensorShape({}), {127.0f});
+  TF_ASSERT_OK(RunOpKernel());
+  ASSERT_NE(GetOutput(0), nullptr);
+  EXPECT_EQ(GetOutput(0)->shape(), TensorShape({2, 0}));
+}
 
 // Test the correctness of MklFusedMatMul weight cache.
 // Weight is cached only when the input filter (weight) is constant.

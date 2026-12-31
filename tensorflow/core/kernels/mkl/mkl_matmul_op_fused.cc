@@ -19,11 +19,19 @@ limitations under the License.
 // Multiplication (MatMul) with bias (BiasAdd) operations.
 #if defined(INTEL_MKL)
 
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <optional>
+#include <string>
 #include <type_traits>
 
 #include "oneapi/dnnl/dnnl.hpp"
 #include "absl/container/inlined_vector.h"
+#include "absl/status/status.h"
+#include "absl/strings/str_cat.h"
 #include "tensorflow/core/framework/register_types.h"
+#include "tensorflow/core/framework/tensor_shape.h"
 #include "tensorflow/core/kernels/fill_functor.h"
 #include "tensorflow/core/kernels/mkl/mkl_matmul_ops_common.h"
 #include "tensorflow/core/kernels/mkl/mkl_quantized_conv_ops.h"
@@ -31,6 +39,50 @@ limitations under the License.
 #include "tensorflow/core/platform/errors.h"
 
 namespace tensorflow {
+
+namespace {
+
+enum class FusedMatMulActivation {
+  kNone,
+  kRelu,
+  kRelu6,
+  kLeakyRelu,
+  kElu,
+  kTanh,
+  kSigmoid,
+  kGeluApproximate,
+  kGeluExact,
+};
+
+bool ParseFusedMatMulPostOp(const std::string& post_op,
+                            FusedMatMulActivation* activation) {
+  if (post_op == "Add") {
+    *activation = FusedMatMulActivation::kNone;
+    return true;
+  }
+  if (post_op == "Relu") {
+    *activation = FusedMatMulActivation::kRelu;
+  } else if (post_op == "Relu6") {
+    *activation = FusedMatMulActivation::kRelu6;
+  } else if (post_op == "LeakyRelu") {
+    *activation = FusedMatMulActivation::kLeakyRelu;
+  } else if (post_op == "Elu") {
+    *activation = FusedMatMulActivation::kElu;
+  } else if (post_op == "Tanh") {
+    *activation = FusedMatMulActivation::kTanh;
+  } else if (post_op == "Sigmoid") {
+    *activation = FusedMatMulActivation::kSigmoid;
+  } else if (post_op == "GeluApproximate") {
+    *activation = FusedMatMulActivation::kGeluApproximate;
+  } else if (post_op == "GeluExact") {
+    *activation = FusedMatMulActivation::kGeluExact;
+  } else {
+    return false;
+  }
+  return true;
+}
+
+}  // namespace
 
 // Fuse Operation
 template <typename Device, typename T1, typename T2, typename Tbias,
@@ -55,20 +107,32 @@ class MklFusedMatMulOp : public MklDnnMatMulOpBase<T2, Tbias, Toutput> {
                 absl::InvalidArgumentError(
                     "MklFusedMatMul must have 2 post-arguments at most."));
     OP_REQUIRES(
-        ctx, fused_ops_[0] == "BiasAdd",
+        ctx, !fused_ops_.empty() && fused_ops_[0] == "BiasAdd",
         absl::InvalidArgumentError(
             "The 1st post-argument of MklFusedMatMul must be BiasAdd."));
-    if (fused_ops_.size() > 1 && fused_ops_[1] == "Add") fuse_add_ = true;
+    if (fused_ops_.size() == 2) {
+      OP_REQUIRES(
+          ctx, ParseFusedMatMulPostOp(fused_ops_[1], &activation_),
+          absl::InvalidArgumentError(absl::StrCat(
+              "Unsupported post-argument in MklFusedMatMul: ", fused_ops_[1])));
+      fuse_add_ = (fused_ops_[1] == "Add");
+      if (activation_ == FusedMatMulActivation::kLeakyRelu) {
+        OP_REQUIRES_OK(ctx, ctx->GetAttr("leakyrelu_alpha", &leakyrelu_alpha_));
+      }
+    }
     OP_REQUIRES(
         ctx, transpose_a_ == false,
         absl::InvalidArgumentError("In[0] of MklMatMul can't be transposed."));
-    if (fused_ops_.size() == 2 && fused_ops_[1] == "LeakyRelu") {
-      OP_REQUIRES_OK(ctx, ctx->GetAttr("leakyrelu_alpha", &leakyrelu_alpha_));
-    }
   }
 
   void Compute(OpKernelContext* ctx) override {
-    // FusedMatMul has 3 inputs: src, weights, bias
+    // FusedMatMul has 3 inputs: src, weights, bias (plus paired MKL metadata
+    // tensors in layout-dependent mode).
+    const int min_num_inputs = native_format ? 3 : 6;
+    OP_REQUIRES(ctx, ctx->num_inputs() >= min_num_inputs,
+                absl::InvalidArgumentError(absl::StrCat(
+                    "MklFusedMatMul requires at least ", min_num_inputs,
+                    " inputs, got ", ctx->num_inputs())));
     const Tensor& src_tensor = ctx->input(this->kInputIndexSrc);
     const Tensor& weight_tensor = ctx->input(this->kInputIndexWeight);
     const Tensor& bias_tensor = MklGetInput(ctx, this->kInputIndexBias);
@@ -95,6 +159,9 @@ class MklFusedMatMulOp : public MklDnnMatMulOpBase<T2, Tbias, Toutput> {
                 absl::InvalidArgumentError("In[0] is not a matrix"));
     OP_REQUIRES(ctx, TensorShapeUtils::IsMatrix(weight_tf_shape),
                 absl::InvalidArgumentError("In[1] is not a matrix"));
+    OP_REQUIRES(ctx, bias_tensor.dims() > 0,
+                absl::InvalidArgumentError(
+                    "Bias tensor must have rank >= 1, got scalar."));
     for (int i = 0; i < bias_tensor.dims() - 1; i++) {
       OP_REQUIRES(ctx, bias_tensor.dim_size(i) == 1,
                   absl::InvalidArgumentError(
@@ -123,6 +190,42 @@ class MklFusedMatMulOp : public MklDnnMatMulOpBase<T2, Tbias, Toutput> {
                     "Must provide as many biases as the channel size: ",
                     bias_tensor.shape().DebugString(), " vs. ", channel)));
 
+    TensorShape output_tf_shape;
+    OP_REQUIRES_OK(
+        ctx, TensorShape::BuildTensorShape({batch, channel}, &output_tf_shape));
+
+    const Tensor* add_tensor = nullptr;
+    std::optional<MklDnnShape> add_mkl_shape;
+    if (fuse_add_) {
+      OP_REQUIRES_OK(ctx, ValidateAddInput(ctx, output_tf_shape, &add_tensor,
+                                           &add_mkl_shape.emplace()));
+    }
+
+    // Handle zero-sized dimensions before creating a oneDNN inner-product
+    // primitive descriptor, which rejects empty weight tensors.
+    if (batch == 0 || channel == 0 || k == 0) {
+      if (batch == 0 || channel == 0) {
+        MklDnnShape output_mkl_shape;
+        output_mkl_shape.SetMklTensor(false);
+        Tensor* dst_tensor = nullptr;
+        AllocateOutputSetMklShape(ctx, kOutputIndex_Dst, &dst_tensor,
+                                  output_tf_shape, output_mkl_shape,
+                                  native_format);
+        return;
+      }
+
+      if constexpr (std::is_same_v<T2, qint8>) {
+        OP_REQUIRES(ctx, false,
+                    absl::UnimplementedError(
+                        "QuantizedFusedMatMulOp does not support zero inner "
+                        "dimension."));
+      } else {
+        ComputeZeroInnerDim(ctx, bias_tensor, output_tf_shape, add_tensor,
+                            add_mkl_shape ? &*add_mkl_shape : nullptr);
+        return;
+      }
+    }
+
     // For inputs s[batch, k], w[k, channel] and b[channel], the primitive
     // dims should be described like this:
     //   s[batch, k] * w^T[channel, k] + b[channel] = dst[batch, channel]
@@ -150,84 +253,76 @@ class MklFusedMatMulOp : public MklDnnMatMulOpBase<T2, Tbias, Toutput> {
         EigenThreadPoolFromTfContext(ctx);
     tsl::OneDnnThreadPool eigen_tp(eigen_interface, ThreadPoolUseCallerThread(),
                                    st ? 1 : -1);
-    MklDnnMatMulFwdPrimitive<float, T1, T2, Tbias, Toutput>* matmul_prim =
-        MklDnnMatMulFwdPrimitiveFactory<float, T1, T2, Tbias, Toutput>::Get(
-            matmul_params, 0);
-
-    // Allocate output tensor.
-    Tensor* dst_tensor = nullptr;
-    std::shared_ptr<dnnl::inner_product_forward::primitive_desc> matmul_pd =
-        matmul_prim->GetPrimitiveDesc();
-
-    // The output shape of MatMul is same both for MKL and TF version.
-    // They are all NC format, no matter what's the format of input.
-    // And the shape of AddOp is also the same with output's shape.
-    MklDnnShape output_mkl_shape;
-    output_mkl_shape.SetMklTensor(false);
-
-    TensorShape output_tf_shape({batch, channel});
-
-    if (fuse_add_) {
-      const Tensor& add_tensor = MklGetInput(ctx, input_idx_add_);
-      MklDnnShape add_mkl_shape;
-      GetMklShape(ctx, input_idx_add_, &add_mkl_shape, native_format);
-
-      // For native format, we need not to set metadata.
-      if (native_format &&
-          ctx->forward_input_to_output_with_shape(
-              input_idx_add_, kOutputIndex_Dst, output_tf_shape, &dst_tensor)) {
-        ;  // Need to do nothing for native format
-      } else if (!native_format && ForwardMklTensorInToOutWithMklShape(
-                                       ctx, input_idx_add_, kOutputIndex_Dst,
-                                       &dst_tensor, output_mkl_shape, false)) {
-        ;  // If it's not native format, need to forward and set meta first
-      } else {
-        // If forward is not successful, we should use reorder to copy add
-        // tensor to dst tensor
-        AllocateOutputSetMklShape(ctx, kOutputIndex_Dst, &dst_tensor,
-                                  output_tf_shape, output_mkl_shape,
-                                  native_format);
-        auto output_format_tag =
-            MklTensorFormatToMklDnnDataFormat(MklTensorFormat::FORMAT_NC);
-        auto add_md =
-            add_mkl_shape.IsMklTensor()
-                ? add_mkl_shape.GetMklLayout()
-                : memory::desc(dst_dims, MklDnnType<U>(), output_format_tag);
-        auto dst_md =
-            memory::desc(dst_dims, MklDnnType<Toutput>(), output_format_tag);
-
-        void* add_buf =
-            static_cast<void*>(const_cast<U*>(add_tensor.flat<U>().data()));
-        void* dst_buf =
-            static_cast<void*>((dst_tensor)->flat<Toutput>().data());
-
-        if (native_format) {
-          // We are simply deep copying the add_tensor to dst_tensor without
-          // changing memory layout, hence using same memory descriptor.
-          add_md = dst_md =
-              memory::desc({add_tensor.NumElements()}, MklDnnType<U>(),
-                           dnnl::memory::format_tag::x);
-        }
-
-        auto fuse_add_src_ = memory(add_md, this->cpu_engine_, add_buf);
-        auto fuse_add_dst_ = memory(dst_md, this->cpu_engine_, dst_buf);
-        auto reorder_desc =
-            ReorderPd(this->cpu_engine_, add_md, this->cpu_engine_, dst_md);
-
-        CreateAndExecuteReorder(reorder_desc, fuse_add_src_, fuse_add_dst_,
-                                this->cpu_engine_, ctx);
-      }
-    } else {
-      AllocateOutputSetMklShape(ctx, 0, &dst_tensor, output_tf_shape,
-                                output_mkl_shape, native_format);
-    }
-
-    // if there's nothing to compute, just return.
-    if (batch == 0 || channel == 0) {
-      return;
-    }
-
     try {
+      MklDnnMatMulFwdPrimitive<float, T1, T2, Tbias, Toutput>* matmul_prim =
+          MklDnnMatMulFwdPrimitiveFactory<float, T1, T2, Tbias, Toutput>::Get(
+              matmul_params, 0);
+
+      // Allocate output tensor.
+      Tensor* dst_tensor = nullptr;
+      std::shared_ptr<dnnl::inner_product_forward::primitive_desc> matmul_pd =
+          matmul_prim->GetPrimitiveDesc();
+
+      // The output shape of MatMul is same both for MKL and TF version.
+      // They are all NC format, no matter what's the format of input.
+      // And the shape of AddOp is also the same with output's shape.
+      MklDnnShape output_mkl_shape;
+      output_mkl_shape.SetMklTensor(false);
+
+      if (fuse_add_) {
+        // For native format, we need not to set metadata.
+        if (native_format && ctx->forward_input_to_output_with_shape(
+                                 input_idx_add_, kOutputIndex_Dst,
+                                 output_tf_shape, &dst_tensor)) {
+          ;  // Need to do nothing for native format
+        } else if (!native_format &&
+                   ForwardMklTensorInToOutWithMklShape(
+                       ctx, input_idx_add_, kOutputIndex_Dst, &dst_tensor,
+                       output_mkl_shape, false)) {
+          ;  // If it's not native format, need to forward and set meta first
+        } else {
+          // If forward is not successful, we should use reorder to copy add
+          // tensor to dst tensor
+          AllocateOutputSetMklShape(ctx, kOutputIndex_Dst, &dst_tensor,
+                                    output_tf_shape, output_mkl_shape,
+                                    native_format);
+          if (!ctx->status().ok() || dst_tensor == nullptr) return;
+          auto output_format_tag =
+              MklTensorFormatToMklDnnDataFormat(MklTensorFormat::FORMAT_NC);
+          auto add_md =
+              add_mkl_shape->IsMklTensor()
+                  ? add_mkl_shape->GetMklLayout()
+                  : memory::desc(dst_dims, MklDnnType<U>(), output_format_tag);
+          auto dst_md =
+              memory::desc(dst_dims, MklDnnType<Toutput>(), output_format_tag);
+
+          void* add_buf =
+              static_cast<void*>(const_cast<U*>(add_tensor->flat<U>().data()));
+          void* dst_buf =
+              static_cast<void*>((dst_tensor)->flat<Toutput>().data());
+
+          if (native_format) {
+            // We are simply deep copying the add_tensor to dst_tensor without
+            // changing memory layout, hence using same memory descriptor.
+            add_md = dst_md =
+                memory::desc({add_tensor->NumElements()}, MklDnnType<U>(),
+                             dnnl::memory::format_tag::x);
+          }
+
+          auto fuse_add_src_ = memory(add_md, this->cpu_engine_, add_buf);
+          auto fuse_add_dst_ = memory(dst_md, this->cpu_engine_, dst_buf);
+          auto reorder_desc =
+              ReorderPd(this->cpu_engine_, add_md, this->cpu_engine_, dst_md);
+
+          CreateAndExecuteReorder(reorder_desc, fuse_add_src_, fuse_add_dst_,
+                                  this->cpu_engine_, ctx);
+        }
+      } else {
+        AllocateOutputSetMklShape(ctx, 0, &dst_tensor, output_tf_shape,
+                                  output_mkl_shape, native_format);
+      }
+      if (!ctx->status().ok() || dst_tensor == nullptr) return;
+
       // Prepare the input and output for primitive.
       T1* src_data = const_cast<T1*>(src_tensor.flat<T1>().data());
       T2* weight_data = const_cast<T2*>(weight_tensor.flat<T2>().data());
@@ -316,38 +411,176 @@ class MklFusedMatMulOp : public MklDnnMatMulOpBase<T2, Tbias, Toutput> {
     params.dtypes.append(typeid(T2).name());
     params.dtypes.append(typeid(Tbias).name());
     params.dtypes.append(typeid(Toutput).name());
-    if (fused_ops_.size() == 2) {
-      string post_op = fused_ops_[1];
-      float scale = 1.0f;
+    if (fuse_add_) {
+      params.post_op_params.push_back({"sum", {1.0}});
+    } else if (activation_ != FusedMatMulActivation::kNone) {
       float alpha = 0.0f;
-      float beta = 0.0f;
-      if (post_op == "Relu6") {
+      if (activation_ == FusedMatMulActivation::kRelu6) {
         alpha = 6.0f;
-      } else if (post_op == "LeakyRelu") {
+      } else if (activation_ == FusedMatMulActivation::kLeakyRelu) {
         alpha = leakyrelu_alpha_;
-      } else if (post_op == "Elu") {
+      } else if (activation_ == FusedMatMulActivation::kElu) {
         alpha = 1.0f;
       }
-      if (post_op == "Relu" || post_op == "Relu6" || post_op == "LeakyRelu" ||
-          post_op == "Elu" || post_op == "GeluApproximate" ||
-          post_op == "GeluExact" || post_op == "Tanh" || post_op == "Sigmoid") {
-        params.post_op_params.push_back({post_op, {scale, alpha, beta}});
-      } else if (post_op == "Add") {
-        params.post_op_params.push_back({"sum", {1.0}});
-      } else {
-        OP_REQUIRES_OK(ctx, absl::InvalidArgumentError(absl::StrCat(
-                                "Unsupported post-argument in MklFusedMatMul: ",
-                                post_op)));
-      }
+      params.post_op_params.push_back({fused_ops_[1], {1.0f, alpha, 0.0f}});
     }
   }
 
  protected:
+  absl::Status ValidateAddInput(OpKernelContext* ctx,
+                                const TensorShape& output_tf_shape,
+                                const Tensor** add_tensor,
+                                MklDnnShape* add_mkl_shape) const {
+    const int min_num_inputs =
+        native_format ? (input_idx_add_ + 1) : (input_idx_add_ + 1) * 2;
+    if (ctx->num_inputs() < min_num_inputs) {
+      return absl::InvalidArgumentError(
+          "Missing addend input for MklFusedMatMul Add fusion.");
+    }
+    *add_tensor = &MklGetInput(ctx, input_idx_add_);
+    GetMklShape(ctx, input_idx_add_, add_mkl_shape, native_format);
+    const TensorShape add_tf_shape = add_mkl_shape->IsMklTensor()
+                                         ? add_mkl_shape->GetTfShape()
+                                         : (*add_tensor)->shape();
+    if (add_tf_shape != output_tf_shape) {
+      return absl::InvalidArgumentError(absl::StrCat(
+          "Add tensor shape must match output shape ",
+          output_tf_shape.DebugString(), ", got ", add_tf_shape.DebugString()));
+    }
+    return absl::OkStatus();
+  }
+
+  void ComputeZeroInnerDim(OpKernelContext* ctx, const Tensor& bias_tensor,
+                           const TensorShape& output_tf_shape,
+                           const Tensor* add_tensor,
+                           const MklDnnShape* add_mkl_shape) {
+    const int64_t batch = output_tf_shape.dim_size(0);
+    const int64_t channel = output_tf_shape.dim_size(1);
+    Tensor add_tf_tensor;
+    const U* add_data = nullptr;
+    if (add_tensor != nullptr) {
+      if (add_mkl_shape == nullptr || !add_mkl_shape->IsMklTensor()) {
+        add_data = add_tensor->flat<U>().data();
+      } else {
+        try {
+          const memory::desc add_md = add_mkl_shape->GetMklLayout();
+          const memory::desc dst_md(
+              {batch, channel}, MklDnnType<U>(),
+              MklTensorFormatToMklDnnDataFormat(MklTensorFormat::FORMAT_NC));
+          if (add_md == dst_md) {
+            OP_REQUIRES(
+                ctx, add_tf_tensor.CopyFrom(*add_tensor, output_tf_shape),
+                absl::InternalError("Failed to forward MKL addend tensor to TF "
+                                    "shape."));
+          } else {
+            OP_REQUIRES_OK(
+                ctx, ctx->allocate_temp(DataTypeToEnum<U>::v(), output_tf_shape,
+                                        &add_tf_tensor));
+            memory add_mem(add_md, this->cpu_engine_,
+                           static_cast<void*>(
+                               const_cast<U*>(add_tensor->flat<U>().data())));
+            memory dst_mem(dst_md, this->cpu_engine_,
+                           static_cast<void*>(add_tf_tensor.flat<U>().data()));
+            ReorderPd reorder_desc(this->cpu_engine_, add_md, this->cpu_engine_,
+                                   dst_md);
+            CreateAndExecuteReorder(reorder_desc, add_mem, dst_mem,
+                                    this->cpu_engine_, ctx);
+            if (!ctx->status().ok()) return;
+          }
+        } catch (dnnl::error& e) {
+          OP_REQUIRES_OK(ctx, absl::AbortedError(absl::StrCat(
+                                  "Operation received an exception: Status: ",
+                                  e.status, ", message: ", e.message,
+                                  ", in file ", __FILE__, ":", __LINE__)));
+        }
+        add_data = add_tf_tensor.flat<U>().data();
+      }
+    }
+
+    MklDnnShape output_mkl_shape;
+    output_mkl_shape.SetMklTensor(false);
+    Tensor* dst_tensor = nullptr;
+    AllocateOutputSetMklShape(ctx, kOutputIndex_Dst, &dst_tensor,
+                              output_tf_shape, output_mkl_shape, native_format);
+    if (!ctx->status().ok() || dst_tensor == nullptr) return;
+
+    const Tbias* bias_data = bias_tensor.flat<Tbias>().data();
+    Toutput* dst_data = dst_tensor->flat<Toutput>().data();
+    if (add_data != nullptr) {
+      // MklFusedMatMulOp allows at most two fused_ops, so Add is not combined
+      // with an activation here.
+      for (int64_t b = 0; b < batch; ++b) {
+        const int64_t row_offset = b * channel;
+        for (int64_t c = 0; c < channel; ++c) {
+          dst_data[row_offset + c] = static_cast<Toutput>(
+              static_cast<float>(bias_data[c]) +
+              static_cast<float>(add_data[row_offset + c]));
+        }
+      }
+      return;
+    }
+
+    auto apply_row = [&](auto fn) {
+      for (int64_t c = 0; c < channel; ++c) {
+        const float v = static_cast<float>(bias_data[c]);
+        dst_data[c] = static_cast<Toutput>(std::isnan(v) ? v : fn(v));
+      }
+    };
+    switch (activation_) {
+      case FusedMatMulActivation::kNone:
+        if constexpr (std::is_same_v<Tbias, Toutput>) {
+          std::copy_n(bias_data, channel, dst_data);
+        } else {
+          for (int64_t c = 0; c < channel; ++c) {
+            dst_data[c] = static_cast<Toutput>(bias_data[c]);
+          }
+        }
+        break;
+      case FusedMatMulActivation::kRelu:
+        apply_row([](float v) { return v > 0.0f ? v : 0.0f; });
+        break;
+      case FusedMatMulActivation::kRelu6:
+        apply_row([](float v) { return std::clamp(v, 0.0f, 6.0f); });
+        break;
+      case FusedMatMulActivation::kLeakyRelu:
+        apply_row([alpha = leakyrelu_alpha_](float v) {
+          return v < 0.0f ? alpha * v : v;
+        });
+        break;
+      case FusedMatMulActivation::kElu:
+        apply_row([](float v) { return v < 0.0f ? std::expm1(v) : v; });
+        break;
+      case FusedMatMulActivation::kTanh:
+        apply_row([](float v) { return std::tanh(v); });
+        break;
+      case FusedMatMulActivation::kSigmoid:
+        apply_row([](float v) { return 1.0f / (1.0f + std::exp(-v)); });
+        break;
+      case FusedMatMulActivation::kGeluApproximate:
+        apply_row([](float v) {
+          constexpr float kSqrt2OverPi = 0.7978845608028654f;
+          return 0.5f * v *
+                 (1.0f + std::tanh(kSqrt2OverPi * (v + 0.044715f * v * v * v)));
+        });
+        break;
+      case FusedMatMulActivation::kGeluExact:
+        apply_row([](float v) {
+          constexpr float kInvSqrt2 = 0.7071067811865475f;
+          return 0.5f * v * std::erfc(-v * kInvSqrt2);
+        });
+        break;
+    }
+    for (int64_t b = 1; b < batch; ++b) {
+      std::copy_n(dst_data, channel, dst_data + b * channel);
+    }
+  }
+
   virtual void GetScaledBias(
       OpKernelContext*,
       std::shared_ptr<dnnl::inner_product_forward::primitive_desc>&,
       const Tensor&, Tensor*, void**) {}
 
+  FusedMatMulActivation activation_ = FusedMatMulActivation::kNone;
   bool fuse_add_ = false;
   bool transpose_a_;
   bool transpose_b_;
@@ -530,8 +763,11 @@ class QuantizedFusedMatMulOp
         input_max_idx_ += 1;
         weight_min_idx_ += 1;
         weight_max_idx_ += 1;
-        post_op_info_list_ = {{PostOpKind::kOutputScale, {}, {}},
-                              {PostOpKind::kSum, {3, {}}, {}}};
+        this->fuse_add_ = true;
+        this->input_idx_add_ = 3;
+        post_op_info_list_ = {
+            {PostOpKind::kOutputScale, {}, {}},
+            {PostOpKind::kSum, {this->input_idx_add_, {}}, {}}};
       } break;
       default:
         OP_REQUIRES(context, false,
@@ -549,6 +785,7 @@ class QuantizedFusedMatMulOp
 
   void Compute(OpKernelContext* ctx) override {
     MklFusedMatMulOp<Device, T1, T2, Tbias, Toutput, U, true>::Compute(ctx);
+    if (!ctx->status().ok()) return;
     // Compute additional outputs
     if (std::is_same<Toutput, qint8>::value ||
         std::is_same<Toutput, quint8>::value ||
@@ -724,8 +961,6 @@ class QuantizedFusedMatMulOp
         } break;
 
         case PostOpKind::kSum: {
-          this->fuse_add_ = true;
-          this->input_idx_add_ = post_op_info.operand_info.idx;
           params.post_op_params.push_back({"sum", {1.0}});
         } break;
 
