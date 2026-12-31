@@ -53,6 +53,9 @@ namespace {
 namespace op = xla::testing::opcode_matchers;
 namespace m = xla::match;
 
+using ::testing::ElementsAre;
+using ::testing::IsEmpty;
+
 class HloCseTest : public HloTestBase {
  protected:
   HloCseTest() = default;
@@ -1350,6 +1353,134 @@ TEST_F(HloCseTest, CompareOrderPreserved) {
   EXPECT_NE(root->operand(0), root->operand(2));
   EXPECT_NE(root->operand(1), root->operand(2));
   EXPECT_EQ(root->operand(2), root->operand(3));
+}
+
+TEST_F(HloCseTest, DontCombineConstantsWithControlPredecessors) {
+  constexpr absl::string_view kHlo = R"(
+    HloModule m
+
+    ENTRY entry {
+      p0 = f32[] parameter(0)
+      exp = f32[] exponential(p0)
+      c0 = f32[] constant(2)
+      c1 = f32[] constant(2), control-predecessors={exp}
+      ROOT root = (f32[], f32[]) tuple(c0, c1)
+    }
+  )";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  HloCSE cse(/*is_layout_sensitive=*/false);
+  EXPECT_THAT(RunHloPass(&cse, module.get()),
+              absl_testing::IsOkAndHolds(false));
+
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  const HloInstruction* exp = FindInstruction(module.get(), "exp");
+  EXPECT_NE(root->operand(0), root->operand(1));
+  EXPECT_THAT(root->operand(1)->control_predecessors(), ElementsAre(exp));
+}
+
+TEST_F(HloCseTest, ConstantWithControlPredecessorNotUsedAsRepresentative) {
+  constexpr absl::string_view kHlo = R"(
+    HloModule m
+
+    ENTRY entry {
+      p0 = f32[] parameter(0)
+      exp = f32[] exponential(p0)
+      c0 = f32[] constant(2), control-predecessors={exp}
+      c1 = f32[] constant(2)
+      c2 = f32[] constant(2)
+      ROOT root = (f32[], f32[], f32[]) tuple(c0, c1, c2)
+    }
+  )";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  HloCSE cse(/*is_layout_sensitive=*/false);
+  EXPECT_THAT(RunHloPass(&cse, module.get()), absl_testing::IsOkAndHolds(true));
+
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  const HloInstruction* exp = FindInstruction(module.get(), "exp");
+  EXPECT_NE(root->operand(0), root->operand(1));
+  EXPECT_EQ(root->operand(1), root->operand(2));
+  EXPECT_THAT(root->operand(0)->control_predecessors(), ElementsAre(exp));
+  EXPECT_THAT(root->operand(1)->control_predecessors(), IsEmpty());
+}
+
+TEST_F(HloCseTest, DontCombineConstantsWithControlSuccessors) {
+  constexpr absl::string_view kHlo = R"(
+    HloModule m
+
+    ENTRY entry {
+      p0 = f32[] parameter(0)
+      c0 = f32[] constant(2)
+      c1 = f32[] constant(2)
+      exp = f32[] exponential(p0), control-predecessors={c1}
+      ROOT root = (f32[], f32[], f32[]) tuple(c0, c1, exp)
+    }
+  )";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  HloCSE cse(/*is_layout_sensitive=*/false);
+  EXPECT_THAT(RunHloPass(&cse, module.get()),
+              absl_testing::IsOkAndHolds(false));
+
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  EXPECT_NE(root->operand(0), root->operand(1));
+  EXPECT_THAT(root->operand(2)->control_predecessors(),
+              ElementsAre(root->operand(1)));
+}
+
+TEST_F(HloCseTest, CombineConstantsIgnoreControlDependencies) {
+  constexpr absl::string_view kHlo = R"(
+    HloModule m
+
+    ENTRY entry {
+      p0 = f32[] parameter(0)
+      ctrl_pred = f32[] exponential(p0)
+      c0 = f32[] constant(2)
+      c1 = f32[] constant(2), control-predecessors={ctrl_pred}
+      ctrl_succ = f32[] negate(p0), control-predecessors={c1}
+      ROOT root = (f32[], f32[], f32[]) tuple(c0, c1, ctrl_succ)
+    }
+  )";
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<VerifiedHloModule> module,
+                       ParseAndReturnVerifiedModule(kHlo));
+  HloCSE cse(/*is_layout_sensitive=*/false,
+             /*ignore_control_dependencies=*/true);
+  EXPECT_THAT(RunHloPass(&cse, module.get()), absl_testing::IsOkAndHolds(true));
+
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  const HloInstruction* ctrl_pred = FindInstruction(module.get(), "ctrl_pred");
+  EXPECT_EQ(root->operand(0), root->operand(1));
+  EXPECT_THAT(root->operand(2)->control_predecessors(), ElementsAre(ctrl_pred));
+}
+
+TEST_F(HloCseTest, CombineConstantsIgnoreControlDependenciesNoCycle) {
+  // Insert `c_late` into the computation before `c_early` even though
+  // `c_late` control-depends on `add(p0, c_early)`. Topological iteration must
+  // keep `c_early` as the representative to avoid creating a cycle.
+  auto builder = HloComputation::Builder(TestName());
+  const Shape scalar_f32 = ShapeUtil::MakeShape(F32, {});
+  HloInstruction* p0 = builder.AddInstruction(
+      HloInstruction::CreateParameter(0, scalar_f32, "p0"));
+  HloInstruction* c_late = builder.AddInstruction(
+      HloInstruction::CreateConstant(LiteralUtil::CreateR0<float>(2.0f)));
+  HloInstruction* c_early = builder.AddInstruction(
+      HloInstruction::CreateConstant(LiteralUtil::CreateR0<float>(2.0f)));
+  HloInstruction* add = builder.AddInstruction(
+      HloInstruction::CreateBinary(scalar_f32, HloOpcode::kAdd, p0, c_early));
+  builder.AddInstruction(HloInstruction::CreateTuple({c_late, add}));
+
+  std::unique_ptr<VerifiedHloModule> module = CreateNewVerifiedModule();
+  module->AddEntryComputation(builder.Build());
+  ASSERT_OK(add->AddControlDependencyTo(c_late));
+
+  HloCSE cse(/*is_layout_sensitive=*/false,
+             /*ignore_control_dependencies=*/true);
+  EXPECT_THAT(RunHloPass(&cse, module.get()), absl_testing::IsOkAndHolds(true));
+
+  const HloInstruction* root = module->entry_computation()->root_instruction();
+  EXPECT_EQ(root->operand(0), c_early);
+  EXPECT_EQ(root->operand(1)->operand(1), c_early);
 }
 
 }  // namespace

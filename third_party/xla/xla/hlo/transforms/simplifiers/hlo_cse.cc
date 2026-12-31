@@ -27,6 +27,7 @@ limitations under the License.
 #include "absl/hash/hash.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
+#include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
@@ -46,55 +47,79 @@ limitations under the License.
 namespace xla {
 namespace {
 
-// Find and combine identical constants. Constants are identical if they have
-// the same type and value.
+// Finds and combines identical constants in `computation`, returning whether
+// any constants were combined. Constants are identical if they have the same
+// type and value (and layout when `kIsLayoutSensitive` is true). If
+// `should_combine_constant` is non-null, only constants for which it returns
+// true are considered.
 //
-// While we're here, also combine identical iota instructions, since they need
-// similar treatment.
+// When `ignore_control_dependencies` is false, constants with control
+// dependencies are skipped. When true, constants are visited in topological
+// order and removed duplicates detach their control dependencies while
+// preserving transitive ordering edges.
 template <bool kIsLayoutSensitive>
 absl::StatusOr<bool> CombineConstants(
-    HloComputation* computation,
+    HloComputation* computation, bool ignore_control_dependencies,
     absl::AnyInvocable<bool(const HloInstruction*)> should_combine_constant) {
-  // Map from the literal hash of a constant or the shape hash of an iota all
-  // equivalent instructions. This avoids extreme quadratic behavior with many
-  // scalar constants.
+  // Map from the literal hash of a constant to an equivalent instruction. This
+  // avoids extreme quadratic behavior with many scalar constants.
   absl::flat_hash_map<CseConstantKey<kIsLayoutSensitive>,
                       HloConstantInstruction*>
       constants;
   int64_t combined = 0;
-  auto inst_it = computation->instructions().begin();
-  while (inst_it != computation->instructions().end()) {
-    HloInstruction* instruction = *inst_it;
 
-    // Advance list iterator before loop body because iterator may be
-    // invalidated due to deletion.
-    ++inst_it;
-
+  auto combine_instruction = [&](HloInstruction* instruction) -> absl::Status {
+    auto* constant_inst = DynCast<HloConstantInstruction>(instruction);
+    if (constant_inst == nullptr) {
+      return absl::OkStatus();
+    }
     if (should_combine_constant != nullptr &&
-        !should_combine_constant(instruction)) {
-      continue;
+        !should_combine_constant(constant_inst)) {
+      return absl::OkStatus();
+    }
+    if (!computation->IsSafelyRemovable(constant_inst,
+                                        ignore_control_dependencies)) {
+      return absl::OkStatus();
     }
 
-    HloInstruction* match = nullptr;
-    if (auto* constant_inst = DynCast<HloConstantInstruction>(instruction)) {
-      auto [it, did_insert] = constants.insert(
-          {CseConstantKey<kIsLayoutSensitive>{constant_inst->literal(),
-                                              constant_inst->shape()},
-           constant_inst});
-      if (!did_insert) {
-        match = it->second;
-      }
-    }
-
-    if (match != nullptr) {
+    auto [it, did_insert] =
+        constants.insert({CseConstantKey<kIsLayoutSensitive>{
+                              constant_inst->literal(), constant_inst->shape()},
+                          constant_inst});
+    if (!did_insert) {
       // Match found, replace this instruction with the one in the set.
-      CHECK_OK(instruction->ReplaceAllUsesWith(match));
-      CHECK_OK(computation->RemoveInstruction(instruction));
+      ABSL_RETURN_IF_ERROR(constant_inst->ReplaceAllUsesWith(it->second));
+      if (ignore_control_dependencies) {
+        ABSL_RETURN_IF_ERROR(constant_inst->SafelyDropAllControlDependencies());
+      }
+      ABSL_RETURN_IF_ERROR(computation->RemoveInstruction(constant_inst));
       ++combined;
     }
+    return absl::OkStatus();
+  };
+
+  if (ignore_control_dependencies) {
+    // Topological order guarantees that any representative already in
+    // `constants` precedes `instruction` in data and control order, so
+    // replacing `instruction` cannot introduce a dependency cycle.
+    for (HloInstruction* instruction :
+         computation->MakeInstructionPostOrder()) {
+      ABSL_RETURN_IF_ERROR(combine_instruction(instruction));
+    }
+  } else {
+    // Constants without control dependencies have no predecessors, so any
+    // order is cycle-free; avoid the cost of `MakeInstructionPostOrder()`.
+    auto inst_it = computation->instructions().begin();
+    while (inst_it != computation->instructions().end()) {
+      HloInstruction* instruction = *inst_it;
+      // Advance list iterator before loop body because iterator may be
+      // invalidated due to deletion.
+      ++inst_it;
+      ABSL_RETURN_IF_ERROR(combine_instruction(instruction));
+    }
   }
-  VLOG(4) << "Combined " << combined << " constants and iotas in "
-          << computation->name() << " computation";
+  VLOG(4) << "Combined " << combined << " constants in " << computation->name()
+          << " computation";
   return combined > 0;
 }
 
@@ -314,12 +339,13 @@ absl::StatusOr<bool> HloCSE::RunOnComputation(HloComputation* computation) {
     return false;
   }
 
-  ABSL_ASSIGN_OR_RETURN(bool changed,
-                   is_layout_sensitive_
-                       ? CombineConstants<true>(
-                             computation, std::move(should_combine_constant_))
-                       : CombineConstants<false>(
-                             computation, std::move(should_combine_constant_)));
+  ABSL_ASSIGN_OR_RETURN(
+      bool changed,
+      is_layout_sensitive_
+          ? CombineConstants<true>(computation, ignore_control_dependencies_,
+                                   std::move(should_combine_constant_))
+          : CombineConstants<false>(computation, ignore_control_dependencies_,
+                                    std::move(should_combine_constant_)));
 
   const auto eq_instructions = [&](const HloInstruction* a,
                                    const HloInstruction* b) {
