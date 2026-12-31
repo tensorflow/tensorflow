@@ -18,16 +18,11 @@
 func.func @invert_permutation(%arg0: tensor<5xi32>) -> tensor<5xi32> {
   // CHECK-DAG: %[[UPDATES:.*]] = "tf.Const"() <{value = dense<[0, 1, 2, 3, 4]> : tensor<5xi32>}> : () -> tensor<5xi32>
   // CHECK-DAG: %[[SHAPE:.*]] = "tf.Const"() <{value = dense<[5, 1]> : tensor<2xi32>}> : () -> tensor<2xi32>
-  // CHECK-DAG: %[[cst_1:.*]] = "tf.Const"() <{value = dense<1> : tensor<i32>}> : () -> tensor<i32>
-  // CHECK-DAG: %[[cst_2:.*]] = "tf.Const"() <{value = dense<1> : tensor<5xi32>}> : () -> tensor<5xi32>
-  // CHECK-DAG: %[[cst_3:.*]] = "tf.Const"() <{value = dense<0> : tensor<5xi32>}> : () -> tensor<5xi32>
+  // CHECK-DAG: %[[ZEROS:.*]] = "tf.Const"() <{value = dense<0> : tensor<5xi32>}> : () -> tensor<5xi32>
 
   // CHECK-DAG: %[[INDICES:.*]] = "tf.Reshape"(%arg0, %[[SHAPE]]) : (tensor<5xi32>, tensor<2xi32>) -> tensor<5x1xi32>
-  // CHECK-DAG: %[[INDICES_1:.*]] = "tf.TensorScatterAdd"(%[[cst_3]], %[[INDICES]], %[[cst_2]]) <{bad_indices_policy = ""}> : (tensor<5xi32>, tensor<5x1xi32>, tensor<5xi32>) -> tensor<5xi32>
-  // CHECK-DAG: %[[INDICES_2:.*]] = "tf.Sub"(%[[cst_1]], %[[INDICES_1]]) : (tensor<i32>, tensor<5xi32>) -> tensor<5xi32>
-  // CHECK-DAG: %[[INDICES_3:.*]] = "tf.Mul"(%[[INDICES_2]], %arg0) : (tensor<5xi32>, tensor<5xi32>) -> tensor<5xi32>
-  // CHECK-DAG: %[[INDICES_4:.*]] = "tf.TensorScatterAdd"(%[[cst_3]], %0, %[[UPDATES]]) <{bad_indices_policy = ""}> : (tensor<5xi32>, tensor<5x1xi32>, tensor<5xi32>) -> tensor<5xi32>
-  // CHECK-DAG: %[[INDICES_5:.*]] = "tf.AddV2"(%[[INDICES_3]], %[[INDICES_4]]) : (tensor<5xi32>, tensor<5xi32>) -> tensor<5xi32>
+  // CHECK: %[[RESULT:.*]] = "tf.TensorScatterAdd"(%[[ZEROS]], %[[INDICES]], %[[UPDATES]]) <{bad_indices_policy = ""}> : (tensor<5xi32>, tensor<5x1xi32>, tensor<5xi32>) -> tensor<5xi32>
+  // CHECK: return %[[RESULT]] : tensor<5xi32>
   %0 = "tf.InvertPermutation"(%arg0) : (tensor<5xi32>) -> tensor<5xi32>
   func.return %0 : tensor<5xi32>
 }
@@ -1227,19 +1222,80 @@ func.func @scatter_nd_updates_bool(%arg0: tensor<1x24xi1>, %arg1: tensor<1x2x2xi
   %0 = "tf.TensorScatterUpdate"(%arg0, %arg1, %arg2) : (tensor<1x24xi1>, tensor<1x2x2xi32>, tensor<1x2xi1>) -> tensor<1x24xi1>
   func.return %0 : tensor<1x24xi1>
 
-// CHECK-LABEL: scatter_nd_updates_bool(
+  // CHECK-LABEL: scatter_nd_updates_bool(
+  // CHECK-NOT: tf.TensorScatterAdd
+  // CHECK: "tf.TensorScatterUpdate"(%arg0, %arg1, %arg2)
+  // CHECK-NOT: tf.TensorScatterAdd
+  // CHECK: return
+}
+
+func.func @scatter_nd_updates_bool_unique(%arg0: tensor<1x24xi1>, %arg1: tensor<1x1x2xi32>, %arg2: tensor<1x1xi1>) -> tensor<1x24xi1> {
+  %0 = "tf.TensorScatterUpdate"(%arg0, %arg1, %arg2) : (tensor<1x24xi1>, tensor<1x1x2xi32>, tensor<1x1xi1>) -> tensor<1x24xi1>
+  func.return %0 : tensor<1x24xi1>
+
+// CHECK-LABEL: scatter_nd_updates_bool_unique(
 // CHECK-DAG:       %[[CST:.*]] = "tf.Const"() <{value = dense<1> : tensor<i32>}> : () -> tensor<i32>
-// CHECK-DAG:       %[[CST0:.*]] = "tf.Const"() <{value = dense<1> : tensor<1x2xi32>}> : () -> tensor<1x2xi32>
+// CHECK-DAG:       %[[CST0:.*]] = "tf.Const"() <{value = dense<1> : tensor<1x1xi32>}> : () -> tensor<1x1xi32>
 // CHECK-DAG:       %[[CST1:.*]] = "tf.Const"() <{value = dense<0> : tensor<1x24xi32>}> : () -> tensor<1x24xi32>
 // CHECK:           %[[CAST0:.*]] = "tf.Cast"(%arg0) <{Truncate = false}> : (tensor<1x24xi1>) -> tensor<1x24xi32>
-// CHECK:           %[[CAST1:.*]] = "tf.Cast"(%arg2) <{Truncate = false}> : (tensor<1x2xi1>) -> tensor<1x2xi32>
-// CHECK:           %[[SCATTER:.*]] = "tf.TensorScatterAdd"(%[[CST1]], %arg1, %[[CST0]]) <{bad_indices_policy = ""}> : (tensor<1x24xi32>, tensor<1x2x2xi32>, tensor<1x2xi32>) -> tensor<1x24xi32>
+// CHECK:           %[[CAST1:.*]] = "tf.Cast"(%arg2) <{Truncate = false}> : (tensor<1x1xi1>) -> tensor<1x1xi32>
+// CHECK:           %[[SCATTER:.*]] = "tf.TensorScatterAdd"(%[[CST1]], %arg1, %[[CST0]]) <{bad_indices_policy = ""}> : (tensor<1x24xi32>, tensor<1x1x2xi32>, tensor<1x1xi32>) -> tensor<1x24xi32>
 // CHECK:           %[[SUB:.*]] = "tf.Sub"(%[[CST]], %[[SCATTER]]) : (tensor<i32>, tensor<1x24xi32>) -> tensor<1x24xi32>
 // CHECK:           %[[MUL:.*]] = "tf.Mul"(%[[SUB]], %[[CAST0]]) : (tensor<1x24xi32>, tensor<1x24xi32>) -> tensor<1x24xi32>
-// CHECK:           %[[SCATTER1:.*]] = "tf.TensorScatterAdd"(%[[CST1]], %arg1, %[[CAST1]]) <{bad_indices_policy = ""}> : (tensor<1x24xi32>, tensor<1x2x2xi32>, tensor<1x2xi32>) -> tensor<1x24xi32>
+// CHECK:           %[[SCATTER1:.*]] = "tf.TensorScatterAdd"(%[[CST1]], %arg1, %[[CAST1]]) <{bad_indices_policy = ""}> : (tensor<1x24xi32>, tensor<1x1x2xi32>, tensor<1x1xi32>) -> tensor<1x24xi32>
 // CHECK:           %[[ADD:.*]] = "tf.AddV2"(%[[MUL]], %[[SCATTER1]]) : (tensor<1x24xi32>, tensor<1x24xi32>) -> tensor<1x24xi32>
 // CHECK:           %[[CAST2:.*]] = "tf.Cast"(%[[ADD]]) <{Truncate = false}> : (tensor<1x24xi32>) -> tensor<1x24xi1>
 // CHECK:           return %[[CAST2]] : tensor<1x24xi1>
+}
+
+func.func @scatter_nd_updates_non_unique_dynamic(%arg0: tensor<5xf32>, %arg1: tensor<4x1xi32>, %arg2: tensor<4xf32>) -> tensor<5xf32> {
+  %0 = "tf.TensorScatterUpdate"(%arg0, %arg1, %arg2) : (tensor<5xf32>, tensor<4x1xi32>, tensor<4xf32>) -> tensor<5xf32>
+  func.return %0 : tensor<5xf32>
+
+  // CHECK-LABEL: scatter_nd_updates_non_unique_dynamic(
+  // CHECK-NOT: tf.TensorScatterAdd
+  // CHECK: "tf.TensorScatterUpdate"(%arg0, %arg1, %arg2)
+  // CHECK-NOT: tf.TensorScatterAdd
+  // CHECK: return
+}
+
+func.func @scatter_nd_updates_duplicate_const_indices(%arg0: tensor<5xf32>, %arg1: tensor<4xf32>) -> tensor<5xf32> {
+  %indices = "tf.Const"() <{value = dense<[[1], [1], [3], [3]]> : tensor<4x1xi32>}> : () -> tensor<4x1xi32>
+  %0 = "tf.TensorScatterUpdate"(%arg0, %indices, %arg1) : (tensor<5xf32>, tensor<4x1xi32>, tensor<4xf32>) -> tensor<5xf32>
+  func.return %0 : tensor<5xf32>
+
+  // CHECK-LABEL: scatter_nd_updates_duplicate_const_indices(
+  // CHECK-NOT: tf.TensorScatterAdd
+  // CHECK: "tf.TensorScatterUpdate"
+  // CHECK-NOT: tf.TensorScatterAdd
+  // CHECK: return
+}
+
+func.func @scatter_nd_updates_splat_const_indices(%arg0: tensor<5xf32>, %arg1: tensor<2xf32>) -> tensor<5xf32> {
+  %indices = "tf.Const"() <{value = dense<1> : tensor<2x1xi32>}> : () -> tensor<2x1xi32>
+  %0 = "tf.TensorScatterUpdate"(%arg0, %indices, %arg1) : (tensor<5xf32>, tensor<2x1xi32>, tensor<2xf32>) -> tensor<5xf32>
+  func.return %0 : tensor<5xf32>
+
+  // CHECK-LABEL: scatter_nd_updates_splat_const_indices(
+  // CHECK-NOT: tf.TensorScatterAdd
+  // CHECK: "tf.TensorScatterUpdate"
+  // CHECK-NOT: tf.TensorScatterAdd
+  // CHECK: return
+}
+
+func.func @scatter_nd_updates_unique_const_indices(%arg0: tensor<5xf32>, %arg1: tensor<2xf32>) -> tensor<5xf32> {
+  %indices = "tf.Const"() <{value = dense<[[1], [3]]> : tensor<2x1xi32>}> : () -> tensor<2x1xi32>
+  %0 = "tf.TensorScatterUpdate"(%arg0, %indices, %arg1) : (tensor<5xf32>, tensor<2x1xi32>, tensor<2xf32>) -> tensor<5xf32>
+  func.return %0 : tensor<5xf32>
+
+  // CHECK-LABEL: scatter_nd_updates_unique_const_indices(
+  // CHECK-DAG: %[[ZEROS:.*]] = "tf.Const"() <{value = dense<0.000000e+00> : tensor<5xf32>}> : () -> tensor<5xf32>
+  // CHECK-DAG: %[[INDICES:.*]] = "tf.Const"() <{value = dense<{{\[\[}}1], [3]]> : tensor<2x1xi32>}> : () -> tensor<2x1xi32>
+  // CHECK-DAG: %[[MASK:.*]] = "tf.Const"() <{value = dense<[1.000000e+00, 0.000000e+00, 1.000000e+00, 0.000000e+00, 1.000000e+00]> : tensor<5xf32>}> : () -> tensor<5xf32>
+  // CHECK: %[[MUL:.*]] = "tf.Mul"(%arg0, %[[MASK]]) : (tensor<5xf32>, tensor<5xf32>) -> tensor<5xf32>
+  // CHECK: %[[SCATTER:.*]] = "tf.TensorScatterAdd"(%[[ZEROS]], %[[INDICES]], %arg1) <{bad_indices_policy = ""}> : (tensor<5xf32>, tensor<2x1xi32>, tensor<2xf32>) -> tensor<5xf32>
+  // CHECK: %[[ADD:.*]] = "tf.AddV2"(%[[MUL]], %[[SCATTER]]) : (tensor<5xf32>, tensor<5xf32>) -> tensor<5xf32>
+  // CHECK: return %[[ADD]] : tensor<5xf32>
 }
 
 //===----------------------------------------------------------------------===//

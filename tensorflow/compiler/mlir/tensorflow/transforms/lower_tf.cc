@@ -189,6 +189,66 @@ DenseIntElementsAttr GetBiasAddGradReductionIndices(int64_t rank,
   return GetI64ElementsAttr(dims_to_reduce, builder);
 }
 
+// Returns true if `indices` is statically known to contain no duplicate index
+// tuples along its last dimension.
+static bool HasUniqueIndices(Value indices) {
+  auto indices_type = mlir::dyn_cast<RankedTensorType>(indices.getType());
+  if (!indices_type || indices_type.getRank() < 2) return false;
+
+  ArrayRef<int64_t> shape = indices_type.getShape();
+  int64_t num_updates = 1;
+  for (int64_t dim : shape.drop_back()) {
+    if (ShapedType::isDynamic(dim) || dim < 0) return false;
+    if (dim == 0) return true;
+    if (num_updates > std::numeric_limits<int64_t>::max() / dim) return false;
+    num_updates *= dim;
+  }
+  if (num_updates <= 1) return true;
+
+  int64_t index_depth = shape.back();
+  if (ShapedType::isDynamic(index_depth) || index_depth <= 0) return false;
+
+  auto int_type = mlir::dyn_cast<IntegerType>(indices_type.getElementType());
+  if (!int_type || int_type.getWidth() > 64) return false;
+  const bool is_unsigned = int_type.isUnsigned();
+  if (is_unsigned && int_type.getWidth() > 63) return false;
+
+  DenseIntElementsAttr attr;
+  if (!matchPattern(indices, m_Constant(&attr))) return false;
+  if (attr.isSplat()) return false;
+
+  if (num_updates > std::numeric_limits<int64_t>::max() / index_depth) {
+    return false;
+  }
+  // Guard against excessive compile-time work on huge constant index tensors.
+  if (num_updates * index_depth > (1 << 16)) return false;
+
+  SmallVector<int64_t> values;
+  values.reserve(static_cast<size_t>(num_updates * index_depth));
+  for (const APInt &val : attr.getValues<APInt>()) {
+    values.push_back(is_unsigned ? static_cast<int64_t>(val.getZExtValue())
+                                 : val.getSExtValue());
+  }
+
+  SmallVector<int64_t> row_order(static_cast<size_t>(num_updates));
+  std::iota(row_order.begin(), row_order.end(), 0);
+  auto row_slice = [&](int64_t row) {
+    return ArrayRef<int64_t>(values).slice(
+        static_cast<size_t>(row * index_depth),
+        static_cast<size_t>(index_depth));
+  };
+  std::sort(row_order.begin(), row_order.end(), [&](int64_t a, int64_t b) {
+    auto lhs = row_slice(a);
+    auto rhs = row_slice(b);
+    return std::lexicographical_compare(lhs.begin(), lhs.end(), rhs.begin(),
+                                        rhs.end());
+  });
+  for (int64_t i = 1; i < num_updates; ++i) {
+    if (row_slice(row_order[i - 1]) == row_slice(row_order[i])) return false;
+  }
+  return true;
+}
+
 #include "tensorflow/compiler/mlir/tensorflow/transforms/generated_lower_tf.inc"
 
 // Infers ExpandDims op output type for the given input type `ty` and dimension
@@ -513,7 +573,7 @@ class ConvertFakeQuantWithMinMaxVarsOp : public RewritePattern {
   }
 };
 
-// Lowers InvertPermutation op to TensorScatterUpdate op.
+// Lowers InvertPermutation op to TensorScatterAdd op.
 //
 // Example:
 //
@@ -531,7 +591,8 @@ class ConvertFakeQuantWithMinMaxVarsOp : public RewritePattern {
 //   %shape = "tf.Const"() {value = dense<[5, 1]> : tensor<2xi32>}
 //   %indices = "tf.Reshape"(%x, %shape) : (tensor<5xi32, tensor<2xi32) ->
 //     tensor<5x1xi32>
-//   "tf.TensorScatterUpdate"(%x, %indices, %updates) :
+//   %zeros = "tf.Const"() {value = dense<0> : tensor<5xi32>}
+//   "tf.TensorScatterAdd"(%zeros, %indices, %updates) :
 //     (tensor<5xi32>, tensor<5x1xi32>, tensor<5xi32>) -> tensor<5xi32>
 //
 class LowerInvertPermutationOp : public RewritePattern {
@@ -541,7 +602,7 @@ class LowerInvertPermutationOp : public RewritePattern {
             InvertPermutationOp::getOperationName(), 1, context,
             {ConstOp::getOperationName(), RangeOp::getOperationName(),
              ReshapeOp::getOperationName(),
-             TensorScatterUpdateOp::getOperationName()}) {}
+             TensorScatterAddOp::getOperationName()}) {}
 
   LogicalResult matchAndRewrite(Operation *src_op,
                                 PatternRewriter &rewriter) const override {
@@ -572,8 +633,13 @@ class LowerInvertPermutationOp : public RewritePattern {
                                {static_cast<int>(x_type.getDimSize(0)), 1}));
     auto indices = ReshapeOp::create(rewriter, loc, op.getX(), shape);
 
-    rewriter.replaceOpWithNewOp<TensorScatterUpdateOp>(
-        op, result_type, op.getX(), indices, updates);
+    // InvertPermutation requires unique indices, so it can lower directly to
+    // TensorScatterAdd without going through TensorScatterUpdateOp.
+    auto zeros = ConstOp::create(
+        rewriter, loc,
+        DenseElementsAttr::get(result_type, IntegerAttr::get(int_type, 0)));
+    rewriter.replaceOpWithNewOp<TensorScatterAddOp>(
+        op, result_type, zeros, indices, updates, rewriter.getStringAttr(""));
     return success();
   }
 };

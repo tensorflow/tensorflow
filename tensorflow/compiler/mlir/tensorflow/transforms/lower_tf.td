@@ -522,6 +522,11 @@ def LowerIsFiniteOp : Pat<(TF_IsFiniteOp $x),
 // TensorScatterUpdate op patterns.
 //===----------------------------------------------------------------------===//
 
+// Lowering TensorScatterUpdate to ScatterNd (which accumulates duplicates) is
+// only sound when indices are statically known to contain no duplicates.
+def HasUniqueIndices : Constraint<
+  CPred<"HasUniqueIndices($0)">, "indices are statically known to be unique">;
+
 def LowerTensorScatterUpdate_1 : Pat<(TF_TensorScatterUpdateOp$input, $indices, $updates, $bad_indices_policy),
           (TF_CastOp
             (CreateTensorScatterUpdateOp
@@ -536,7 +541,8 @@ def LowerTensorScatterUpdate_1 : Pat<(TF_TensorScatterUpdateOp$input, $indices, 
                 /*truncate=*/ConstBoolAttrFalse),
               $bad_indices_policy),
              /*truncate=*/ConstBoolAttrFalse),
-          [(TensorOf<[TF_Bool]> $input), (TensorOf<[TF_Bool]> $updates)] >;
+          [(TensorOf<[TF_Bool]> $input), (TensorOf<[TF_Bool]> $updates),
+           (HasUniqueIndices $indices)] >;
 
 def LowerTensorScatterUpdate_2 : Pat<(TF_TensorScatterUpdateOp $input, $indices, $updates, $bad_indices_policy),
           (TF_AddV2Op
@@ -556,7 +562,8 @@ def LowerTensorScatterUpdate_2 : Pat<(TF_TensorScatterUpdateOp $input, $indices,
               $input,
               ConstBoolAttrTrue),
               $bad_indices_policy)),
-          [(TensorOf<[TF_Int, TF_Float, TF_Complex]> $updates)]>;
+          [(TensorOf<[TF_Int, TF_Float, TF_Complex]> $updates),
+           (HasUniqueIndices $indices)]>;
 
 //===----------------------------------------------------------------------===//
 // Selu op patterns.
