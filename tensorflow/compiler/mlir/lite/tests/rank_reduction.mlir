@@ -262,6 +262,21 @@ module {
     func.return %0 : tensor<1x1x1x1x1xf32>
   }
 
+  // `begin` and `size` may also be i64 constants.
+  // CHECK-LABEL: @reduce_slice_rank_i64
+  func.func @reduce_slice_rank_i64(%arg0: tensor<1x25x1x1x1xf32>) -> tensor<1x1x1x1x1xf32> {
+    // CHECK-DAG: %[[BEGIN_CST:.*]] = "tfl.pseudo_const"() <{value = dense<[23, 0, 0, 0]> : tensor<4xi64>}> : () -> tensor<4xi64>
+    // CHECK-DAG: %[[SIZE_CST:.*]] = "tfl.pseudo_const"() <{value = dense<1> : tensor<4xi64>}> : () -> tensor<4xi64>
+    // CHECK: %[[IN_RESHAPE:.*]] = "tfl.reshape"(%arg0, %{{.*}}) : (tensor<1x25x1x1x1xf32>, tensor<4xi32>) -> tensor<25x1x1x1xf32>
+    // CHECK: %[[SLICE:.*]] = "tfl.slice"(%[[IN_RESHAPE]], %[[BEGIN_CST]], %[[SIZE_CST]]) : (tensor<25x1x1x1xf32>, tensor<4xi64>, tensor<4xi64>) -> tensor<1x1x1x1xf32>
+    // CHECK: %[[OUT_RESHAPE:.*]] = "tfl.reshape"(%[[SLICE]], %{{.*}}) : (tensor<1x1x1x1xf32>, tensor<5xi32>) -> tensor<1x1x1x1x1xf32>
+    // CHECK: return %[[OUT_RESHAPE]]
+    %begin = "tfl.pseudo_const"() <{value = dense<[0, 23, 0, 0, 0]> : tensor<5xi64>}> : () -> tensor<5xi64>
+    %size = "tfl.pseudo_const"() <{value = dense<1> : tensor<5xi64>}> : () -> tensor<5xi64>
+    %0 = "tfl.slice"(%arg0, %begin, %size) : (tensor<1x25x1x1x1xf32>, tensor<5xi64>, tensor<5xi64>) -> tensor<1x1x1x1x1xf32>
+    func.return %0 : tensor<1x1x1x1x1xf32>
+  }
+
   func.func @repro(%arg0: tensor<2x1x12x8x48xf32>, %arg1: tensor<2x1x12x8x48xf32>) -> tensor<2x24x8x48xf32> {
     // CHECK-LABEL: func.func @repro
     // CHECK: %[[CST:.*]] = "tfl.pseudo_const"() <{value = dense<[2, 12, 8, 48]>
