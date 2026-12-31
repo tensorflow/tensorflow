@@ -732,13 +732,79 @@ def reduce_variance(input_tensor: ragged_tensor.Ragged,
           'reduce_variance is not supported for RaggedTensors with complex'
           ' dtypes.'
       )
-    square_of_input = math_ops.square(input_tensor)
-    mean_of_square = reduce_mean(square_of_input, axis=axis, keepdims=keepdims)
-    mean = reduce_mean(input_tensor, axis=axis, keepdims=keepdims)
-    square_of_mean = math_ops.square(mean)
-    # Note: the above method of computing variance is not numerically stable,
-    # and can result in negative variances.  Here we clip to >= 0.
-    return math_ops.maximum(mean_of_square - square_of_mean, 0)
+    # Average the squared differences from the mean, like the dense
+    # `reduce_variance`. Subtracting the squared mean from the mean of the
+    # squares instead cancels most of the significant digits when the values
+    # are far from zero, and the squares can overflow `float16`.
+    mean = reduce_mean(input_tensor, axis=axis, keepdims=axis is not None)
+    if ragged_tensor.is_ragged(input_tensor):
+      if axis is not None:
+        mean = _reduced_values_for_flat_values(mean, input_tensor, axis)
+      diff = input_tensor.with_flat_values(
+          math_ops.cast(input_tensor.flat_values, mean.dtype) - mean)
+    else:
+      diff = math_ops.cast(input_tensor, mean.dtype) - mean
+    mean_of_square_diff = reduce_mean(
+        math_ops.square(diff), axis=axis, keepdims=keepdims)
+    # Rounding error in `mean` shifts every element of `diff` by the same
+    # amount. Subtracting the squared mean of `diff` removes that shift.
+    square_of_mean_diff = math_ops.square(
+        reduce_mean(diff, axis=axis, keepdims=keepdims))
+    return math_ops.maximum(mean_of_square_diff - square_of_mean_diff, 0)
+
+
+def _reduced_values_for_flat_values(reduced, rt_input, axis):
+  """Returns the value in `reduced` for each row of `rt_input.flat_values`.
+
+  Args:
+    reduced: The result of reducing `rt_input` along `axis` with
+      `keepdims=True`.  A `Tensor` or `RaggedTensor`.
+    rt_input: The `RaggedTensor` that was reduced.
+    axis: The axis or axes that were reduced.  See `ragged_reduce_aggregate`.
+      Must not be `None`.
+
+  Returns:
+    A `Tensor` that broadcasts against `rt_input.flat_values`.  Row `i` holds
+    the value that row `i` of `rt_input.flat_values` was reduced into.
+  """
+  if isinstance(axis, tensor.Tensor):
+    axis = tensor_util.constant_value(axis)
+    if axis is None:
+      raise ValueError('axis must be known at graph construction time.')
+  reduced_dims = set(
+      array_ops.get_positive_axis(a, rt_input.shape.ndims)
+      for a in np.reshape(axis, [-1]).tolist())
+
+  # indices[d][i] is the index along dimension `d` of row `i` of the values at
+  # the current nesting level.
+  indices = [math_ops.range(rt_input.nrows(out_type=rt_input.row_splits.dtype))]
+  for splits in rt_input.nested_row_splits:
+    row_ids = segment_id_ops.row_splits_to_segment_ids(splits)
+    indices = [array_ops.gather(index, row_ids) for index in indices]
+    indices.append(
+        math_ops.range(splits[-1]) - array_ops.gather(splits, row_ids))
+  # Reduced dimensions have size 1 in `reduced`.
+  indices = [
+      array_ops.zeros_like(index) if d in reduced_dims else index
+      for d, index in enumerate(indices)
+  ]
+
+  # Walk down the ragged dimensions of `reduced` to find the row of its
+  # flat_values for each index.  Any dimensions left over are uniform.
+  row = indices[0]
+  num_ragged_dims = 0
+  if ragged_tensor.is_ragged(reduced):
+    for splits, index in zip(reduced.nested_row_splits, indices[1:]):
+      row = array_ops.gather(splits, row) + math_ops.cast(index, splits.dtype)
+    num_ragged_dims = reduced.ragged_rank
+    reduced = reduced.flat_values
+  indices = [row] + indices[1 + num_ragged_dims:]
+  return array_ops.gather_nd(
+      reduced,
+      array_ops.concat(
+          [array_ops.expand_dims(math_ops.cast(index, row.dtype), axis=1)
+           for index in indices],
+          axis=1))
 
 
 @dispatch.dispatch_for_api(math_ops.reduce_std)
