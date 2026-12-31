@@ -14,6 +14,7 @@ limitations under the License.
 ==============================================================================*/
 #include "xla/tsl/profiler/backends/cpu/threadpool_listener.h"
 
+#include <any>
 #include <cstdint>
 #include <memory>
 
@@ -89,16 +90,26 @@ absl::Status ThreadpoolProfilerInterface::Start() {
   }
   RegisterThreadpoolEventCollector(GetThreadpoolEventCollector());
   threadpool_listener::Activate();
+  activated_ = true;
   return absl::OkStatus();
 }
 
 absl::Status ThreadpoolProfilerInterface::Stop() {
-  threadpool_listener::Deactivate();
+  if (activated_) {
+    threadpool_listener::Deactivate();
+    activated_ = false;
+  }
+  if (!status_.ok()) {
+    MarkReady();
+  }
   return absl::OkStatus();
 }
 
-absl::Status ThreadpoolProfilerInterface::CollectData(
-    tensorflow::profiler::XSpace* space) {
+absl::Status ThreadpoolProfilerInterface::Serialize(
+    std::any data, tensorflow::profiler::XSpace* space) {
+  if (space == nullptr) {
+    return absl::InvalidArgumentError("space cannot be null");
+  }
   if (!status_.ok()) {
     *space->add_errors() = status_.ToString();
   }

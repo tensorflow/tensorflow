@@ -16,6 +16,8 @@ limitations under the License.
 #ifndef XLA_TSL_PROFILER_BACKENDS_CPU_THREADPOOL_LISTENER_H_
 #define XLA_TSL_PROFILER_BACKENDS_CPU_THREADPOOL_LISTENER_H_
 
+#include <any>
+
 #include "absl/status/status.h"
 #include "xla/tsl/platform/types.h"
 #include "xla/tsl/profiler/backends/cpu/threadpool_listener_state.h"
@@ -39,17 +41,19 @@ class ThreadpoolEventCollector : public tsl::tracing::EventCollector {
   static bool IsEnabled() { return threadpool_listener::IsEnabled(); }
 };
 
-class ThreadpoolProfilerInterface : public ProfilerInterface {
+class ThreadpoolProfilerInterface : public ReadAtStop<ProfilerInterface> {
  public:
   explicit ThreadpoolProfilerInterface() = default;
 
   absl::Status Start() override;
   absl::Status Stop() override;
 
-  absl::Status CollectData(tensorflow::profiler::XSpace* space) override;
+  absl::Status Serialize(std::any data,
+                         tensorflow::profiler::XSpace* space) override;
 
  private:
   absl::Status status_;
+  bool activated_ = false;
 };
 
 }  // namespace profiler
