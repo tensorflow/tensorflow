@@ -27,6 +27,7 @@ limitations under the License.
 #include "absl/algorithm/container.h"
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
+#include "absl/container/inlined_vector.h"
 #include "absl/log/check.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
@@ -37,9 +38,11 @@ limitations under the License.
 #include "xla/hlo/ir/hlo_instruction.h"
 #include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/hlo/pass/hlo_pass_registry.h"
+#include "xla/literal_util.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/tsl/platform/errors.h"
+#include "xla/xla_data.pb.h"
 
 namespace xla {
 
@@ -172,6 +175,60 @@ static bool PermuteDependsOn(
   return (*reachability)->IsReachable(other, permute->operand(0));
 }
 
+// Cap the constant predicate table so large target ids in an unconfigured
+// module cannot materialize a huge literal.
+constexpr int64_t kMaxSubsetMaskTableSize = 1 << 16;
+
+static bool HasValidMaskTargets(
+    const std::vector<std::pair<int64_t, int64_t>>& pairs) {
+  for (const std::pair<int64_t, int64_t>& pair : pairs) {
+    if (pair.second < 0 || pair.second > kMaxSubsetMaskTableSize - 2) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Returns `value` zeroed on the participants that `small` does not target, as
+// the result of `small` is.
+static HloInstruction* MaskSubsetPermuteTargets(HloComputation* computation,
+                                                HloInstruction* value,
+                                                const HloInstruction* small) {
+  // Whether `small` targets a participant, indexed by participant id. The table
+  // ends with a false entry past the last target: dynamic-slice clamps its
+  // index, so every later participant reads that entry.
+  int64_t table_size = 1;
+  for (const std::pair<int64_t, int64_t>& pair : small->source_target_pairs()) {
+    CHECK_GE(pair.second, 0);
+    CHECK_LE(pair.second, kMaxSubsetMaskTableSize - 2);
+    table_size = std::max(table_size, pair.second + 2);
+  }
+  absl::InlinedVector<bool, 8> is_target(table_size, false);
+  for (const std::pair<int64_t, int64_t>& pair : small->source_target_pairs()) {
+    is_target[pair.second] = true;
+  }
+  HloInstruction* participant_id = computation->AddInstruction(
+      small->channel_id().has_value() ? HloInstruction::CreatePartitionId()
+                                      : HloInstruction::CreateReplicaId());
+  HloInstruction* table = computation->AddInstruction(
+      HloInstruction::CreateConstant(LiteralUtil::CreateR1<bool>(is_target)));
+  HloInstruction* entry =
+      computation->AddInstruction(HloInstruction::CreateDynamicSlice(
+          ShapeUtil::MakeShape(PRED, {1}), table, {participant_id}, {1}));
+  HloInstruction* is_small_target = computation->AddInstruction(
+      HloInstruction::CreateReshape(ShapeUtil::MakeShape(PRED, {}), entry));
+  const Shape& shape = value->shape();
+  HloInstruction* pred =
+      computation->AddInstruction(HloInstruction::CreateBroadcast(
+          ShapeUtil::ChangeElementType(shape, PRED), is_small_target, {}));
+  HloInstruction* zero = computation->AddInstruction(
+      HloInstruction::CreateConstant(LiteralUtil::Zero(shape.element_type())));
+  HloInstruction* zeros = computation->AddInstruction(
+      HloInstruction::CreateBroadcast(shape, zero, {}));
+  return computation->AddInstruction(HloInstruction::CreateTernary(
+      shape, HloOpcode::kSelect, pred, value, zeros));
+}
+
 static bool Contains(const PermuteWindow& large, const PermuteWindow& small) {
   for (int64_t i = 0; i < large.rank(); ++i) {
     if (small.starts[i] < large.starts[i] ||
@@ -235,6 +292,90 @@ static HloInstruction* SliceOfWindow(HloComputation* computation,
 static bool IsPlainPermute(const HloInstruction* permute) {
   return permute->operand_count() == 1 && permute->shape().IsArray() &&
          ShapeUtil::Compatible(permute->shape(), permute->operand(0)->shape());
+}
+
+// If the operand of `small` is the operand of `large`, a slice of it, or a
+// window of the same array inside the window that `large` sends, returns the
+// corresponding part of the result of `large`: `large` itself or a new slice
+// of it. Returns nullptr otherwise. If `resolve_concatenates`, windows are
+// also resolved through concatenates. The source-target pairs are not
+// compared; for equal pairs the returned value is the result of `small`.
+static HloInstruction* ReuseLargerPermute(
+    HloComputation* computation, HloInstruction* large, HloInstruction* small,
+    bool resolve_concatenates,
+    std::unique_ptr<HloReachabilityMap>* reachability) {
+  // `small` is removed once `large` stands in for it, which cannot keep the
+  // order that control dependencies of `small` ask for. A control dependency
+  // of `large` on `small` is the exception: it is dropped before the removal.
+  if (!small->control_predecessors().empty()) {
+    return nullptr;
+  }
+  for (const HloInstruction* successor : small->control_successors()) {
+    if (successor != large) {
+      return nullptr;
+    }
+  }
+  HloInstruction* large_operand = large->mutable_operand(0);
+  HloInstruction* small_operand = small->mutable_operand(0);
+  if (small_operand == large_operand) {
+    return large;
+  }
+  if (small_operand->opcode() == HloOpcode::kSlice) {
+    if (small_operand->operand(0) == large_operand) {
+      return computation->AddInstruction(
+          small_operand->CloneWithNewOperands(small->shape(), {large}));
+    }
+    if (large_operand->opcode() == HloOpcode::kSlice &&
+        large_operand->operand(0) == small_operand->operand(0) &&
+        IsContained(large_operand, small_operand)) {
+      // Both operands are slices of the same array: the bounds of the small
+      // slice are relative to that array rather than to the operand of
+      // `large`.
+      std::vector<int64_t> new_starts, new_limits, new_strides;
+      for (int64_t i = 0; i < small_operand->slice_starts().size(); ++i) {
+        new_starts.push_back((small_operand->slice_starts()[i] -
+                              large_operand->slice_starts()[i]) /
+                             large_operand->slice_strides()[i]);
+        new_limits.push_back(new_starts.back() +
+                             small_operand->shape().dimensions(i));
+        new_strides.push_back(1);
+      }
+      return computation->AddInstruction(HloInstruction::CreateSlice(
+          small->shape(), large, new_starts, new_limits, new_strides));
+    }
+  }
+
+  // The operands are not one slice of the same value, but may read windows of
+  // the same array through chains of slices.
+  if (!IsPlainPermute(large) || !IsPlainPermute(small)) {
+    return nullptr;
+  }
+  PermuteWindow window_large = ResolveWindow(large_operand);
+  PermuteWindow window_small = ResolveWindow(small_operand);
+  // The windows may still be windows of one array behind concatenates.
+  const bool peeled_concat =
+      resolve_concatenates && window_large.root != window_small.root;
+  if (peeled_concat) {
+    PeelConcatenates(&window_large);
+    PeelConcatenates(&window_small);
+  }
+  if (window_large.root != window_small.root ||
+      !window_large.root->shape().IsArray() ||
+      !Contains(window_large, window_small)) {
+    return nullptr;
+  }
+  // A concatenate that was looked through may read `small`, in which case
+  // reusing `large` for it would form a cycle.
+  if (peeled_concat &&
+      PermuteDependsOn(large, small, computation, reachability)) {
+    return nullptr;
+  }
+  if (window_small.starts == window_large.starts &&
+      ShapeUtil::Compatible(small->shape(), large->shape())) {
+    return large;
+  }
+  return SliceOfWindow(computation, large, window_large, window_small,
+                       small->shape());
 }
 
 // Recognizes FastTwoSum and Knuth TwoSum (hi, lo) instruction pairs emitted by
@@ -628,89 +769,57 @@ absl::StatusOr<bool> CollectivePermuteCSE::RunImpl(
         if (a->channel_id().has_value() != b->channel_id().has_value()) {
           continue;
         }
-        if (a_pairs != b_pairs) {
+        // Permutes with the same pairs can stand in for each other. When
+        // xla_enable_enzyme_comms_opt is enabled, a plain static permute can
+        // also stand in for one with a non-empty subset of its pairs, once its
+        // result is zeroed on the participants that the latter does not
+        // target.
+        const bool same_pairs = a_pairs == b_pairs;
+        if (!same_pairs && !enable_enzyme_comms_opt) {
+          continue;
+        }
+        const bool can_mask = !same_pairs && IsPlainPermute(a) &&
+                              IsPlainPermute(b) && !a->shape().is_dynamic() &&
+                              !b->shape().is_dynamic();
+        const bool can_a_subsume_b =
+            same_pairs ||
+            (can_mask && !b_pairs.empty() && a_pairs.size() > b_pairs.size() &&
+             HasValidMaskTargets(b_pairs) &&
+             absl::c_includes(a_pairs, b_pairs));
+        const bool can_b_subsume_a =
+            same_pairs ||
+            (can_mask && !a_pairs.empty() && b_pairs.size() > a_pairs.size() &&
+             HasValidMaskTargets(a_pairs) &&
+             absl::c_includes(b_pairs, a_pairs));
+        if (!can_a_subsume_b && !can_b_subsume_a) {
           continue;
         }
 
-        HloInstruction* large = nullptr;
-        HloInstruction* small = nullptr;
-        bool is_slice_cse = false;
-        // Whether both operands are slices of the same array, so that the small
-        // slice's bounds are relative to that array rather than to the large
-        // permute's operand.
-        bool is_sibling_slice_cse = false;
-
-        if (a->operand(0) == b->operand(0)) {
-          large = a;
-          small = b;
-        } else if (a->operand(0)->opcode() == HloOpcode::kSlice &&
-                   a->operand(0)->operand(0) == b->operand(0)) {
-          small = a;
+        HloInstruction* large = a;
+        HloInstruction* small = b;
+        HloInstruction* replacement =
+            can_a_subsume_b
+                ? ReuseLargerPermute(computation, a, b, enable_enzyme_comms_opt,
+                                     &reachability)
+                : nullptr;
+        if (replacement == nullptr && can_b_subsume_a) {
           large = b;
-          is_slice_cse = true;
-        } else if (b->operand(0)->opcode() == HloOpcode::kSlice &&
-                   b->operand(0)->operand(0) == a->operand(0)) {
-          small = b;
-          large = a;
-          is_slice_cse = true;
-        } else if (a->operand(0)->opcode() == HloOpcode::kSlice &&
-                   b->operand(0)->opcode() == HloOpcode::kSlice &&
-                   a->operand(0)->operand(0) == b->operand(0)->operand(0)) {
-          if (IsContained(b->operand(0), a->operand(0))) {
-            large = b;
-            small = a;
-            is_slice_cse = true;
-            is_sibling_slice_cse = true;
-          } else if (IsContained(a->operand(0), b->operand(0))) {
-            large = a;
-            small = b;
-            is_slice_cse = true;
-            is_sibling_slice_cse = true;
-          }
+          small = a;
+          replacement = ReuseLargerPermute(
+              computation, b, a, enable_enzyme_comms_opt, &reachability);
         }
 
-        // The operands are not one slice of the same value, but may read
-        // windows of the same array through chains of slices: one window
-        // inside the other reuses the larger permute, and two windows that
-        // differ in one dimension with touching or overlapping intervals
-        // are sent by one permute of their union, which moves no element
-        // that neither of them moved.
-        bool is_window_cse = false;
-        PermuteWindow window_large, window_small;
-        if (!large && !small && IsPlainPermute(a) && IsPlainPermute(b)) {
+        // Two equal-pair windows of one array that differ in one dimension with
+        // touching or overlapping intervals are sent by one permute of their
+        // union, which moves no element that neither of them moved. Windows
+        // behind concatenates are not united: the union would add a user to an
+        // operand of a concatenate and extend its live range.
+        if (replacement == nullptr && same_pairs && IsPlainPermute(a) &&
+            IsPlainPermute(b)) {
           PermuteWindow wa = ResolveWindow(a->mutable_operand(0));
           PermuteWindow wb = ResolveWindow(b->mutable_operand(0));
-          // The windows may still be windows of one array behind concatenates.
-          const bool peeled_concat =
-              enable_enzyme_comms_opt && wa.root != wb.root;
-          if (peeled_concat) {
-            PeelConcatenates(&wa);
-            PeelConcatenates(&wb);
-          }
           if (wa.root == wb.root && wa.root->shape().IsArray()) {
-            // A concatenate that was looked through may read the other permute,
-            // in which case reusing that permute for the other would form a
-            // cycle.
-            if (Contains(wa, wb) &&
-                (!peeled_concat ||
-                 !PermuteDependsOn(a, b, computation, &reachability))) {
-              large = a;
-              small = b;
-              window_large = wa;
-              window_small = wb;
-              is_window_cse = true;
-            } else if (Contains(wb, wa) &&
-                       (!peeled_concat ||
-                        !PermuteDependsOn(b, a, computation, &reachability))) {
-              large = b;
-              small = a;
-              window_large = wb;
-              window_small = wa;
-              is_window_cse = true;
-            } else if (peeled_concat) {
-              // The union is not formed: it would add a user to an operand of
-              // a concatenate and extend its live range.
-            } else if (std::optional<int64_t> dim = UnionDim(wa, wb)) {
+            if (std::optional<int64_t> dim = UnionDim(wa, wb)) {
               PermuteWindow wu = wa;
               wu.starts[*dim] = std::min(wa.starts[*dim], wb.starts[*dim]);
               wu.limits[*dim] = std::max(wa.limits[*dim], wb.limits[*dim]);
@@ -793,7 +902,7 @@ absl::StatusOr<bool> CollectivePermuteCSE::RunImpl(
           }
         }
 
-        if (large && small) {
+        if (replacement != nullptr) {
           if (!large->control_predecessors().empty()) {
             if (!reachability) {
               reachability = HloReachabilityMap::Build(computation);
@@ -802,33 +911,9 @@ absl::StatusOr<bool> CollectivePermuteCSE::RunImpl(
                 RemoveControlDependencies(small, large, reachability.get()));
           }
 
-          HloInstruction* replacement = large;
-          if (is_window_cse) {
-            if (window_small.starts != window_large.starts ||
-                !ShapeUtil::Compatible(small->shape(), large->shape())) {
-              replacement = SliceOfWindow(computation, large, window_large,
-                                          window_small, small->shape());
-            }
-          } else if (is_slice_cse) {
-            const HloInstruction* small_slice = small->operand(0);
-            if (is_sibling_slice_cse) {
-              const HloInstruction* large_slice = large->operand(0);
-              std::vector<int64_t> new_starts, new_limits, new_strides;
-              for (int64_t i = 0; i < small_slice->slice_starts().size(); ++i) {
-                new_starts.push_back((small_slice->slice_starts()[i] -
-                                      large_slice->slice_starts()[i]) /
-                                     large_slice->slice_strides()[i]);
-                new_limits.push_back(new_starts.back() +
-                                     small_slice->shape().dimensions(i));
-                new_strides.push_back(1);
-              }
-              replacement = computation->AddInstruction(
-                  HloInstruction::CreateSlice(small->shape(), large, new_starts,
-                                              new_limits, new_strides));
-            } else {
-              replacement = computation->AddInstruction(
-                  small_slice->CloneWithNewOperands(small->shape(), {large}));
-            }
+          if (!same_pairs) {
+            replacement =
+                MaskSubsetPermuteTargets(computation, replacement, small);
           }
 
           // Force large to dominate small's location. By default, creating a

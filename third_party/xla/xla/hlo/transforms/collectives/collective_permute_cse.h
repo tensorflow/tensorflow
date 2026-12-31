@@ -62,6 +62,12 @@ namespace xla {
 // through static concatenates when one operand holds the whole window. Windows
 // found this way only reuse the wider permute; their union is not formed.
 //
+// When xla_enable_enzyme_comms_opt is enabled, a plain static
+// collective-permute is also reused for one that sends a part of the same data
+// with a non-empty subset of its source-target pairs. The reused result is
+// zeroed by a select on the partition or replica id for the participants that
+// the narrower permute does not target; their union is not formed.
+//
 // When xla_enable_enzyme_comms_opt is enabled, two collective-permutes with the
 // same source-target pairs that read identical slice windows on paired (hi, lo)
 // operands (from 64-bit decomposition such as X64SplitLow/X64SplitHigh, TwoSum
