@@ -1501,6 +1501,38 @@ class ListOpsTest(test_util.TensorFlowTestCase, parameterized.TestCase):
       l = math_ops.add_n([l1, l2])
       self.evaluate(list_ops.tensor_list_stack(l, element_dtype=dtypes.float32))
 
+  def testAddTensorListsFailsIfMergedElementShapeIncompatible(self):
+    # TensorListStack skips the per-element shape check when element_shape is
+    # fully defined and sizes its output from element_shape, so AddN must not
+    # merge a fixed element_shape into a list whose populated elements have a
+    # wider shape.
+    l1 = list_ops.tensor_list_reserve(
+        element_shape=[None], element_dtype=dtypes.float32, num_elements=2)
+    l1 = list_ops.tensor_list_set_item(l1, 0, [1.0, 2.0, 3.0])
+    l1 = list_ops.tensor_list_set_item(l1, 1, [4.0, 5.0, 6.0])
+    l2 = list_ops.tensor_list_reserve(
+        element_shape=[2], element_dtype=dtypes.float32, num_elements=2)
+    with self.assertRaisesRegex(
+        errors.InvalidArgumentError,
+        r"Tried to add tensors with incompatible shape at list index 0. "
+        r"Item element shape: \[3\] list shape: \[2\]"):
+      l = math_ops.add_n([l1, l2])
+      self.evaluate(
+          list_ops.tensor_list_stack(l, element_dtype=dtypes.float32))
+
+  def testAddTensorListsWithCompatibleMergedElementShape(self):
+    l1 = list_ops.tensor_list_reserve(
+        element_shape=[None], element_dtype=dtypes.float32, num_elements=2)
+    l1 = list_ops.tensor_list_set_item(l1, 0, [1.0, 2.0])
+    l1 = list_ops.tensor_list_set_item(l1, 1, [3.0, 4.0])
+    l2 = list_ops.tensor_list_reserve(
+        element_shape=[2], element_dtype=dtypes.float32, num_elements=2)
+    l = math_ops.add_n([l1, l2])
+    self.assertAllEqual(
+        self.evaluate(
+            list_ops.tensor_list_stack(l, element_dtype=dtypes.float32)),
+        [[1.0, 2.0], [3.0, 4.0]])
+
   @test_util.run_v1_only("Uses placeholders")
   def testSkipEagerAddTensorListsFailsIfElementShapesMismatch(self):
     with self.cached_session() as sess:
