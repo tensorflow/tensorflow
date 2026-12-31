@@ -235,6 +235,11 @@ class InplaceOpBase : public OpKernel {
     OP_REQUIRES(ctx, TensorShapeUtils::IsVector(i.shape()),
                 absl::InvalidArgumentError(absl::StrCat(
                     "i must be a vector. ", i.shape().DebugString())));
+    // dim_size(0) is only meaningful for tensors of rank 1 or higher. The rank
+    // check below makes sure that v has the same rank as x.
+    OP_REQUIRES(ctx, TensorShapeUtils::IsVectorOrHigher(x.shape()),
+                absl::InvalidArgumentError(absl::StrCat(
+                    "x must be at least a vector. ", x.shape().DebugString())));
     OP_REQUIRES(
         ctx, x.dims() == v.dims(),
         absl::InvalidArgumentError(absl::StrCat(
