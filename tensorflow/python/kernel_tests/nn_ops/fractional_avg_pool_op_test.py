@@ -25,6 +25,7 @@ from tensorflow.python.framework import test_util
 from tensorflow.python.ops import array_ops
 from tensorflow.python.ops import gen_nn_ops
 from tensorflow.python.ops import gradient_checker
+from tensorflow.python.ops import gradients_impl
 from tensorflow.python.ops import nn_ops
 import tensorflow.python.ops.nn_grad  # pylint: disable=unused-import
 from tensorflow.python.platform import test
@@ -421,6 +422,17 @@ class FractionalAvgPoolGradTest(test.TestCase):
       num_elements *= dim_size
     x = self._PRNG.rand(num_elements) * 1000
     return x.reshape(shape)
+
+  @test_util.run_deprecated_v1
+  def testGradientWithDynamicInputShape(self):
+    inputs = array_ops.placeholder(dtypes.float32, shape=[None, None, None, 2])
+    pooled, _, _ = nn_ops.fractional_avg_pool_v2(
+        inputs, [1, 2, 2, 1], seed=self._SEED)
+    gradient, = gradients_impl.gradients(pooled, inputs)
+    with self.cached_session() as sess:
+      for shape in [(1, 4, 4, 2), (3, 6, 4, 2)]:
+        result = sess.run(gradient, feed_dict={inputs: np.ones(shape, np.float32)})
+        self.assertAllClose(result, np.full(shape, 0.25))
 
   def testDirectNotUseOverlapping(self):
     for num_batches in [1, 3]:

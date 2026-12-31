@@ -873,9 +873,13 @@ def _FractionalAvgPoolGrad(
   Returns:
     Input backprop for FractionalAvgPool op.
   """
-  return gen_nn_ops.fractional_avg_pool_grad(op.inputs[0].get_shape(), grad_0,
-                                             op.outputs[1], op.outputs[2],
-                                             op.get_attr("overlapping"))
+  return gen_nn_ops.fractional_avg_pool_grad(
+      array_ops.shape(op.inputs[0], out_type=dtypes.int64),
+      grad_0,
+      op.outputs[1],
+      op.outputs[2],
+      op.get_attr("overlapping"),
+  )
 
 
 @ops.RegisterGradient("BatchNormWithGlobalNormalization")

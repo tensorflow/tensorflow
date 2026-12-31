@@ -557,6 +557,7 @@ tf_py_strict_test(
         "//tensorflow/python/framework:test_lib",
         "//tensorflow/python/ops:array_ops",
         "//tensorflow/python/ops:gradient_checker",
+        "//tensorflow/python/ops:gradients_impl",
         "//tensorflow/python/ops:nn_grad",
         "//tensorflow/python/ops:nn_ops",
         "//tensorflow/python/ops:nn_ops_gen",
