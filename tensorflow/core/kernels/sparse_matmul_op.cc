@@ -1142,13 +1142,13 @@ class SparseMatMulOp : public OpKernel {
       auto right = &b;
       // TODO(agarwal): multi-thread the conversions from bfloat16 to float.
       if (std::is_same<TL, bfloat16>::value) {
-        a_float.reset(new Tensor(DT_FLOAT, a.shape()));
+        a_float = std::make_unique<Tensor>(DT_FLOAT, a.shape());
         BFloat16ToFloat(a.flat<bfloat16>().data(),
                         a_float->flat<float>().data(), a.NumElements());
         left = a_float.get();
       }
       if (std::is_same<TR, bfloat16>::value) {
-        b_float.reset(new Tensor(DT_FLOAT, b.shape()));
+        b_float = std::make_unique<Tensor>(DT_FLOAT, b.shape());
         BFloat16ToFloat(b.flat<bfloat16>().data(),
                         b_float->flat<float>().data(), b.NumElements());
         right = b_float.get();
@@ -1187,9 +1187,9 @@ class SparseMatMulOp : public OpKernel {
       OP_REQUIRES(
           ctx, right->dim_size(1) != 0,
           absl::InvalidArgumentError("b has an entry 0 in it's shape."));
-      right_tr.reset(
-          new Tensor(right->dtype(),
-                     TensorShape({right->dim_size(1), right->dim_size(0)})));
+      right_tr = std::make_unique<Tensor>(
+          right->dtype(),
+          TensorShape({right->dim_size(1), right->dim_size(0)}));
 
       const auto perm = dsizes_10();
       if (transpose_output) {
@@ -1452,7 +1452,7 @@ inline void SparseMatMul<TL, TR>::Compute(
   std::vector<ConstMatrixMapR*> right_slices;
 
   std::vector<SparseSlice<TL>*> block_left_slices;
-  std::vector<std::function<void(void)>> tasks;
+  std::vector<std::function<void()>> tasks;
   // Number of blocks based on block sizes of KR * NR.
   const int num_k_blocks = (right_dim0 + KR - 1) / KR;
   const int num_n_blocks = (right_dim1 + NR - 1) / NR;
