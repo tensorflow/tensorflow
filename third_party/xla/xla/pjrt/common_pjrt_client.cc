@@ -7732,31 +7732,40 @@ CommonPjRtBufferImpl::DonateToExternalWrite(
   // done. Taking these events under the donation hold makes sure no new reader
   // is added afterwards. Errors on usage events are ignored so a failed reader
   // does not poison `writable` or the new buffer.
-  PjRtDeviceEventRefVector def_events;
-  absl::InlinedVector<PjRtDeviceEventRef, 2> new_definition_events;
-  for (const auto& ev : hold.buffer()->definition_events()) {
-    if (ev) {
-      def_events.push_back(ev);
-      new_definition_events.push_back(ev);
+  absl::InlinedVector<PjRtDeviceEventRef, 2> def_events;
+  absl::InlinedVector<PjRtDeviceEventRef, 4> pending_events;
+  for (const PjRtDeviceEventRef& ev : hold.buffer()->definition_events()) {
+    if (!ev) {
+      continue;
+    }
+    PJRT_DeviceEvent_State state = ev.state();
+    if (state == PJRT_DeviceEvent_State_Ready) {
+      continue;
+    }
+    def_events.push_back(ev);
+    if (state == PJRT_DeviceEvent_State_Unavailable) {
+      pending_events.push_back(ev);
     }
   }
   PjRtDeviceEventRefVector usage_events =
       hold.buffer()->GetPendingUsageDeviceEvents();
-  PjRtDeviceEventRefVector all_events =
-      hold.buffer()->GetAsyncValueDefinitionAndUsageDeviceEvents();
-  if (buf_client->event_tracking_enabled()) {
-    buf_client->AddEventDependencies(
-        memory_space(), definition_event_promise.event(), all_events);
+  for (size_t i = 0; i < usage_events.size(); ++i) {
+    pending_events.push_back(usage_events[i].CopyRef());
   }
-  new_definition_events.push_back(definition_event);
+  if (buf_client->event_tracking_enabled() && !pending_events.empty()) {
+    buf_client->AddEventDependencies(
+        memory_space(), definition_event_promise.event(), pending_events);
+  }
+  absl::InlinedVector<PjRtDeviceEventRef, 2> new_definition_events = def_events;
+  new_definition_events.push_back(std::move(definition_event));
   ABSL_ASSIGN_OR_RETURN(
       std::unique_ptr<PjRtBuffer> new_buffer,
       buf_client->DefineBuffer(on_device_shape_, memory_space(), raw_buffer,
                                std::move(new_definition_events)));
   hold.ConfirmDonation();
 
-  auto [writable_promise, writable] = MakePromise<>();
-  RunWhenReady(all_events,
+  auto [writable_promise, writable] = MakePromise();
+  RunWhenReady(pending_events,
                [def_events = std::move(def_events),
                 writable_promise = std::move(writable_promise)]() mutable {
                  writable_promise.Set(GetErrors(def_events));

@@ -81,6 +81,7 @@ using ::absl_testing::IsOk;
 using ::absl_testing::StatusIs;
 using ::testing::ElementsAre;
 using ::testing::HasSubstr;
+using ::testing::SizeIs;
 
 TEST(TransferIncarnationsTest, EmptySnapshotReturnsNullopt) {
   ASSERT_OK_AND_ASSIGN(auto transfer_incarnations,
@@ -772,10 +773,41 @@ TEST(ExternalBufferAccessTest, DonateToExternalWriteWaitsForDefinition) {
                              return Future<>(absl::OkStatus());
                            }));
   EXPECT_FALSE(writable.IsReady());
+  EXPECT_FALSE(new_buffer->GetReadyFuture().IsReady());
 
   def_promise.Set();
   EXPECT_THAT(writable.Await(), IsOk());
   EXPECT_THAT(new_buffer->GetReadyFuture().Await(), IsOk());
+}
+
+TEST(ExternalBufferAccessTest,
+     DonateToExternalWritePrunesCompletedDefinitionEvents) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetXlaPjrtCpuClient(CpuClientOptions{}));
+  PjRtDevice* device = client->addressable_devices()[0];
+  ASSERT_OK_AND_ASSIGN(PjRtMemorySpace * memory_space,
+                       device->default_memory_space());
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> buffer,
+      client->BufferFromHostLiteral(LiteralUtil::CreateR1<int32_t>({1, 2}),
+                                    memory_space));
+  ASSERT_OK(buffer->GetReadyFuture().Await());
+
+  ASSERT_OK_AND_ASSIGN(
+      buffer, buffer->DonateToExternalWrite([](PjRtRawBufferRef, Future<>) {
+        return Future<>(absl::OkStatus());
+      }));
+  ASSERT_OK(buffer->GetReadyFuture().Await());
+  ASSERT_OK_AND_ASSIGN(
+      buffer, buffer->DonateToExternalWrite([](PjRtRawBufferRef, Future<>) {
+        return Future<>(absl::OkStatus());
+      }));
+
+  CommonPjRtBuffer::ScopedHold hold =
+      absl::down_cast<CommonPjRtBuffer*>(buffer.get())
+          ->GetBufferWithHold(CommonPjRtBuffer::ScopedHold::kUsage);
+  ASSERT_OK(hold.status());
+  EXPECT_THAT(hold.buffer()->definition_events(), SizeIs(1));
 }
 
 TEST(ExternalBufferAccessTest, DonateToExternalWriteErrorPoisonsNewBuffer) {
