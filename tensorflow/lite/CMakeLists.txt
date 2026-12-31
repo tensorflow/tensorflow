@@ -66,6 +66,7 @@ option(TFLITE_ENABLE_XNNPACK "Enable XNNPACK backend" ON)
 option(TFLITE_ENABLE_EXTERNAL_DELEGATE "Enable External Delegate backend" ON)
 
 option(TFLITE_KERNEL_TEST "Enable tflite kernel unit test" OFF)
+option(TFLITE_USE_SYSTEM_PACKAGES "Prefer system-installed packages via find_package() before FetchContent" OFF)
 
 if(${CMAKE_CROSSCOMPILING})
   set(TFLITE_HOST_TOOLS_DIR "" CACHE PATH "Host tools directory")
@@ -148,6 +149,103 @@ find_package(Eigen3 REQUIRED)
 find_package(farmhash REQUIRED)
 find_package(fft2d REQUIRED)
 find_package(FlatBuffers REQUIRED)
+if(TFLITE_USE_SYSTEM_PACKAGES AND TFLITE_USING_SYSTEM_FLATBUFFERS AND TFLITE_FLATC_EXECUTABLE)
+  if(NOT CMAKE_CROSSCOMPILING OR NOT FLATBUFFERS_FLATC_EXECUTABLE)
+    set(FLATBUFFERS_FLATC_EXECUTABLE "${TFLITE_FLATC_EXECUTABLE}")
+  endif()
+  set(FLATC_TARGET "")
+endif()
+if(TFLITE_USE_SYSTEM_PACKAGES AND TFLITE_REGENERATE_FLATBUFFERS_SCHEMAS AND FLATBUFFERS_FLATC_EXECUTABLE)
+  set(_tflite_gen_fb_dir "${CMAKE_BINARY_DIR}/generated_flatbuffers")
+  file(MAKE_DIRECTORY
+    "${_tflite_gen_fb_dir}/tflite/converter/schema"
+    "${_tflite_gen_fb_dir}/tflite/acceleration/configuration"
+    "${_tflite_gen_fb_dir}/tensorflow/compiler/mlir/lite/schema"
+  )
+  message(STATUS "Regenerating FlatBuffers schemas with ${FLATBUFFERS_FLATC_EXECUTABLE}")
+  execute_process(
+    COMMAND "${FLATBUFFERS_FLATC_EXECUTABLE}" --cpp --gen-object-api --gen-mutable --gen-compare
+      -o "${_tflite_gen_fb_dir}/tflite/converter/schema"
+      "${TFLITE_SOURCE_DIR}/converter/schema/schema.fbs"
+      "${TFLITE_SOURCE_DIR}/converter/schema/conversion_metadata.fbs"
+    RESULT_VARIABLE _flatc_schema_rc
+  )
+  if(NOT _flatc_schema_rc EQUAL 0)
+    message(FATAL_ERROR "flatc failed regenerating converter/schema/*.fbs")
+  endif()
+  file(COPY
+    "${_tflite_gen_fb_dir}/tflite/converter/schema/schema_generated.h"
+    "${_tflite_gen_fb_dir}/tflite/converter/schema/conversion_metadata_generated.h"
+    DESTINATION "${_tflite_gen_fb_dir}/tensorflow/compiler/mlir/lite/schema"
+  )
+  if(EXISTS "${TFLITE_SOURCE_DIR}/acceleration/configuration/configuration.proto")
+    execute_process(
+      COMMAND "${FLATBUFFERS_FLATC_EXECUTABLE}" --proto
+        -o "${_tflite_gen_fb_dir}/tflite/acceleration/configuration"
+        "${TFLITE_SOURCE_DIR}/acceleration/configuration/configuration.proto"
+      RESULT_VARIABLE _flatc_proto_rc
+    )
+    if(NOT _flatc_proto_rc EQUAL 0)
+      message(FATAL_ERROR "flatc --proto failed on configuration.proto")
+    endif()
+    file(READ "${_tflite_gen_fb_dir}/tflite/acceleration/configuration/configuration.fbs" _cfg_fbs)
+    string(REPLACE "tflite.proto" "tflite" _cfg_fbs "${_cfg_fbs}")
+    file(WRITE "${_tflite_gen_fb_dir}/tflite/acceleration/configuration/configuration.fbs" "${_cfg_fbs}")
+    execute_process(
+      COMMAND "${FLATBUFFERS_FLATC_EXECUTABLE}" --cpp --gen-object-api --gen-mutable --gen-compare
+        -o "${_tflite_gen_fb_dir}/tflite/acceleration/configuration"
+        "${_tflite_gen_fb_dir}/tflite/acceleration/configuration/configuration.fbs"
+      RESULT_VARIABLE _flatc_cfg_rc
+    )
+    if(NOT _flatc_cfg_rc EQUAL 0)
+      message(FATAL_ERROR "flatc failed regenerating configuration_generated.h")
+    endif()
+  endif()
+  if(TFLITE_ENABLE_GPU AND EXISTS "${TFLITE_SOURCE_DIR}/delegates/gpu/common/gpu_model.fbs")
+    file(MAKE_DIRECTORY
+      "${_tflite_gen_fb_dir}/tflite/delegates/gpu/common/task"
+      "${_tflite_gen_fb_dir}/tflite/delegates/gpu/cl"
+      "${_tflite_gen_fb_dir}/tensorflow/lite/delegates/gpu/common/task"
+      "${_tflite_gen_fb_dir}/tensorflow/lite/delegates/gpu/cl"
+    )
+    file(COPY "${TFLITE_SOURCE_DIR}/delegates/gpu/common/task/tflite_serialization_base.fbs"
+      DESTINATION "${_tflite_gen_fb_dir}/tensorflow/lite/delegates/gpu/common/task")
+    file(COPY "${TFLITE_SOURCE_DIR}/delegates/gpu/common/gpu_model.fbs"
+      DESTINATION "${_tflite_gen_fb_dir}/tensorflow/lite/delegates/gpu/common")
+    file(COPY "${TFLITE_SOURCE_DIR}/delegates/gpu/common/task/tflite_serialization_base.fbs"
+      DESTINATION "${_tflite_gen_fb_dir}/tflite/delegates/gpu/common/task")
+    file(COPY "${TFLITE_SOURCE_DIR}/delegates/gpu/common/gpu_model.fbs"
+      DESTINATION "${_tflite_gen_fb_dir}/tflite/delegates/gpu/common")
+    foreach(_gpu_fbs_spec
+      "delegates/gpu/common/task/tflite_serialization_base.fbs|delegates/gpu/common/task"
+      "delegates/gpu/common/gpu_model.fbs|delegates/gpu/common"
+      "delegates/gpu/cl/compiled_program_cache.fbs|delegates/gpu/cl"
+      "delegates/gpu/cl/serialization.fbs|delegates/gpu/cl"
+    )
+      string(REPLACE "|" ";" _parts "${_gpu_fbs_spec}")
+      list(GET _parts 0 _fbs_rel)
+      list(GET _parts 1 _out_rel)
+      execute_process(
+        COMMAND "${FLATBUFFERS_FLATC_EXECUTABLE}" --cpp --scoped-enums
+          -I "${_tflite_gen_fb_dir}"
+          -I "${TFLITE_SOURCE_DIR}/.."
+          -o "${_tflite_gen_fb_dir}/tflite/${_out_rel}"
+          "${TFLITE_SOURCE_DIR}/${_fbs_rel}"
+        RESULT_VARIABLE _flatc_gpu_rc
+      )
+      if(NOT _flatc_gpu_rc EQUAL 0)
+        message(FATAL_ERROR "flatc failed regenerating ${_fbs_rel}")
+      endif()
+    endforeach()
+    file(COPY "${_tflite_gen_fb_dir}/tflite/delegates/gpu/"
+      DESTINATION "${_tflite_gen_fb_dir}/tensorflow/lite/delegates/gpu/")
+    include_directories(BEFORE
+      "${_tflite_gen_fb_dir}/tflite/delegates/gpu/common"
+      "${_tflite_gen_fb_dir}/tflite/delegates/gpu/common/task"
+    )
+  endif()
+  include_directories(BEFORE "${_tflite_gen_fb_dir}")
+endif()
 find_package(gemmlowp REQUIRED)
 if (NOT CMAKE_SYSTEM_PROCESSOR OR CMAKE_SYSTEM_PROCESSOR MATCHES "x86")
   find_package(NEON_2_SSE REQUIRED)

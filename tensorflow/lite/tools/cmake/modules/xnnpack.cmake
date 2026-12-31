@@ -50,5 +50,7 @@ include_directories(
    "${FP16_SOURCE_DIR}/include"
    "${XNNPACK_SOURCE_DIR}/include"
    "${XNNPACK_SOURCE_DIR}"
-   "${CPUINFO_SOURCE_DIR}/"
 )
+if(CPUINFO_SOURCE_DIR)
+  include_directories(AFTER "${CPUINFO_SOURCE_DIR}/")
+endif()

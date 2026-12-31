@@ -13,6 +13,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+if(TFLITE_USE_SYSTEM_PACKAGES)
+  find_package(re2 CONFIG QUIET)
+  if(re2_FOUND)
+    if(TARGET re2::re2 AND NOT TARGET re2)
+      add_library(re2 ALIAS re2::re2)
+    endif()
+    message(STATUS "Using system re2 via find_package(CONFIG)")
+    return()
+  endif()
+endif()
+
 if(TARGET re2 OR re2_POPULATED)
   return()
 endif()
