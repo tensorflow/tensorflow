@@ -40,6 +40,131 @@ class BincountTest(xla_test.XLATestCase):
       ):
         self.evaluate(bincount)
 
+  def testScalarInputEmptyWeights(self):
+    with self.session():
+      with self.device_scope():
+
+        def run_with_size(size):
+          # Pass `weights` as an argument so XLA's graph optimizer does not
+          # constant-fold `Bincount` via the CPU kernel before compiling it.
+          @def_function.function(
+              jit_compile=True,
+              input_signature=[tensor_spec.TensorSpec([0], dtypes.int64)],
+          )
+          def f(weights):
+            return gen_math_ops.bincount(arr=1, size=size, weights=weights)
+
+          return self.evaluate(f(array_ops.zeros([0], dtype=dtypes.int64)))
+
+        self.assertAllEqual([], run_with_size(0))
+        self.assertAllEqual([0, 1, 0], run_with_size(3))
+
+  def testScalarInputScalarWeights(self):
+    with self.session():
+      with self.device_scope():
+
+        @def_function.function(
+            jit_compile=True,
+            input_signature=[tensor_spec.TensorSpec([], dtypes.float32)],
+        )
+        def f(weights):
+          return gen_math_ops.bincount(arr=1, size=3, weights=weights)
+
+        self.assertAllEqual(
+            [0.0, 5.0, 0.0], self.evaluate(f(array_ops.constant(5.0)))
+        )
+
+  def testScalarInputDenseBincount(self):
+    with self.session():
+      with self.device_scope():
+
+        @def_function.function(
+            jit_compile=True,
+            input_signature=[tensor_spec.TensorSpec([0], dtypes.float32)],
+        )
+        def f(weights):
+          return gen_math_ops.dense_bincount(input=2, size=4, weights=weights)
+
+        self.assertAllEqual(
+            [0.0, 0.0, 1.0, 0.0], self.evaluate(f(array_ops.zeros([0])))
+        )
+
+  def testScalarInputRuntime(self):
+    """A runtime (non-constant) scalar `arr` is handled; negatives ignored."""
+    with self.session():
+      with self.device_scope():
+
+        @def_function.function(
+            jit_compile=True,
+            input_signature=[tensor_spec.TensorSpec([], dtypes.int32)],
+        )
+        def f(arr):
+          return gen_math_ops.bincount(
+              arr=arr,
+              size=3,
+              weights=array_ops.zeros([0], dtype=dtypes.int64),
+          )
+
+        self.assertAllEqual(
+            [0, 1, 0], self.evaluate(f(array_ops.constant(1, dtypes.int32)))
+        )
+        self.assertAllEqual(
+            [0, 0, 0], self.evaluate(f(array_ops.constant(-1, dtypes.int32)))
+        )
+
+  def testScalarInputNegativeConstant(self):
+    with self.session():
+      with self.device_scope():
+
+        @def_function.function(
+            jit_compile=True,
+            input_signature=[tensor_spec.TensorSpec([0], dtypes.int64)],
+        )
+        def f(weights):
+          return gen_math_ops.bincount(arr=-1, size=3, weights=weights)
+
+        with self.assertRaisesRegex(
+            errors.InvalidArgumentError, "Input arr must be non-negative!"
+        ):
+          self.evaluate(f(array_ops.zeros([0], dtype=dtypes.int64)))
+
+  def testVectorInputScalarWeightsRejected(self):
+    with self.session():
+      with self.device_scope():
+
+        @def_function.function(
+            jit_compile=True,
+            input_signature=[tensor_spec.TensorSpec([], dtypes.float32)],
+        )
+        def f(weights):
+          return gen_math_ops.bincount(arr=[1, 2], size=3, weights=weights)
+
+        with self.assertRaisesRegex(
+            errors.InvalidArgumentError, "`weights` must be the same shape"
+        ):
+          self.evaluate(f(array_ops.constant(5.0)))
+
+  def testScalarInputLengthOneWeightsRejected(self):
+    with self.session():
+      with self.device_scope():
+
+        # Pass `arr` as a function argument so constant folding does not fold
+        # `Bincount` via the CPU kernel (which only checks element count) before
+        # XLA compiles it.
+        @def_function.function(
+            jit_compile=True,
+            input_signature=[tensor_spec.TensorSpec([], dtypes.int32)],
+        )
+        def f(arr):
+          return gen_math_ops.bincount(
+              arr=arr, size=3, weights=array_ops.constant([5.0])
+          )
+
+        with self.assertRaisesRegex(
+            errors.InvalidArgumentError, "`weights` must be the same shape"
+        ):
+          self.evaluate(f(array_ops.constant(1, dtypes.int32)))
+
   def testNegativeInputConstant(self):
     with self.session():
       with self.test_scope():
