@@ -29,6 +29,7 @@ limitations under the License.
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/LogicalResult.h"
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/SCF/IR/SCF.h"
 #include "mlir/Dialect/Tensor/IR/Tensor.h"
 #include "mlir/IR/Block.h"
 #include "mlir/IR/Builders.h"
@@ -161,9 +162,31 @@ bool HasNestedBatchOrBridgeOp(BatchOp batch) {
       .wasInterrupted();
 }
 
+std::optional<BatchShape> GetCapturedBatchShape(
+    mlir::MutableArrayRef<mlir::Region> regions) {
+  llvm::SetVector<Value> captures;
+  mlir::getUsedValuesDefinedAbove(regions, captures);
+  return GetBatchShape(captures.getArrayRef());
+}
+
 bool DependsOnBatchBridge(Value v, llvm::SmallDenseSet<Value>& visited) {
+  if (!visited.insert(v).second) {
+    return false;
+  }
   Operation* def = v.getDefiningOp();
-  if (!def || mlir::isa<ExtendShapeOp>(def) || !visited.insert(v).second) {
+  if (!def) {
+    auto arg = mlir::dyn_cast<mlir::BlockArgument>(v);
+    if (!arg) {
+      return false;
+    }
+    auto for_op =
+        mlir::dyn_cast_or_null<mlir::scf::ForOp>(arg.getOwner()->getParentOp());
+    if (!for_op || arg.getArgNumber() == 0 || for_op.getNumResults() == 0) {
+      return false;
+    }
+    return DependsOnBatchBridge(for_op.getResult(0), visited);
+  }
+  if (mlir::isa<ExtendShapeOp>(def)) {
     return false;
   }
   if (mlir::isa<ShrinkShapeOp, GenerateIndexTensorOp>(def)) {
@@ -175,6 +198,18 @@ bool DependsOnBatchBridge(Value v, llvm::SmallDenseSet<Value>& visited) {
     return true;
   }
   if (def->getNumRegions() > 0) {
+    for (mlir::Region& region : def->getRegions()) {
+      for (mlir::Block& block : region) {
+        if (auto yield =
+                mlir::dyn_cast<mlir::scf::YieldOp>(block.getTerminator())) {
+          if (llvm::any_of(yield.getOperands(), [&](Value yielded) {
+                return DependsOnBatchBridge(yielded, visited);
+              })) {
+            return true;
+          }
+        }
+      }
+    }
     llvm::SetVector<Value> captures;
     mlir::getUsedValuesDefinedAbove(def->getRegions(), captures);
     return llvm::any_of(captures, [&](Value cap) {
@@ -198,6 +233,22 @@ bool HasPendingBatchedInput(mlir::ValueRange values) {
     }
   }
   return false;
+}
+
+std::optional<BatchShape> GetYieldedBatchShape(
+    mlir::MutableArrayRef<mlir::Region> regions) {
+  for (mlir::Region& region : regions) {
+    for (mlir::Block& block : region) {
+      if (auto yield =
+              mlir::dyn_cast<mlir::scf::YieldOp>(block.getTerminator())) {
+        if (std::optional<BatchShape> shape =
+                GetBatchShape(yield.getOperands())) {
+          return shape;
+        }
+      }
+    }
+  }
+  return std::nullopt;
 }
 
 bool HasBatchedCapture(mlir::MutableArrayRef<mlir::Region> regions) {
@@ -748,6 +799,49 @@ LogicalResult LowerIndexedLoad(PatternRewriter& rewriter, Operation* op,
   return mlir::success();
 }
 
+// Clones every captured `ShrinkShapeOp` / `GenerateIndexTensorOp` into the
+// entry block of `region` so the enclosing `scf.for` / `scf.if` no longer
+// captures an outer bridge op (preventing infinite re-matching).
+void CloneCapturedBatchedValues(PatternRewriter& rewriter,
+                                mlir::Region& region) {
+  llvm::SetVector<Value> captures;
+  mlir::getUsedValuesDefinedAbove(region, captures);
+  mlir::OpBuilder::InsertionGuard g(rewriter);
+  rewriter.setInsertionPointToStart(&region.front());
+  for (Value cap : captures) {
+    if (!IsBatchedValue(cap)) {
+      continue;
+    }
+    Value cloned = rewriter.clone(*cap.getDefiningOp())->getResult(0);
+    rewriter.replaceUsesWithIf(cap, cloned, [&](mlir::OpOperand& use) {
+      return region.isAncestor(use.getOwner()->getParentRegion());
+    });
+  }
+}
+
+void WrapScfYieldWithExtends(PatternRewriter& rewriter, mlir::Block& block,
+                             const BatchShape& shape) {
+  auto yield = mlir::cast<mlir::scf::YieldOp>(block.getTerminator());
+  ImplicitLocOpBuilder b(yield.getLoc(), rewriter);
+  b.setInsertionPoint(yield);
+  SmallVector<Value> new_operands;
+  new_operands.reserve(yield.getNumOperands());
+  for (Value v : yield.getOperands()) {
+    new_operands.push_back(ExtendShapeOp::create(
+        b, PrependBatchDims(v.getType(), shape.padded_sizes), v));
+  }
+  rewriter.modifyOpInPlace(yield, [&]() { yield->setOperands(new_operands); });
+}
+
+void InlineAndBatchScfRegion(PatternRewriter& rewriter, mlir::Block* src,
+                             mlir::Region& dst, const BatchShape& shape,
+                             mlir::ValueRange arg_repls = {}) {
+  mlir::Block* dst_block = &dst.front();
+  rewriter.inlineBlockBefore(src, dst_block, dst_block->end(), arg_repls);
+  CloneCapturedBatchedValues(rewriter, dst);
+  WrapScfYieldWithExtends(rewriter, *dst_block, shape);
+}
+
 // --- Patterns ---
 
 LogicalResult LowerBatch(BatchOp batch, PatternRewriter& rewriter) {
@@ -898,6 +992,26 @@ LogicalResult BatchIndexCast(CastOpT op, PatternRewriter& rewriter) {
     return mlir::success();
   }
   return op.emitError("unsupported index_cast inside xtile.batch");
+}
+
+LogicalResult BatchIndexCmpI(mlir::arith::CmpIOp op,
+                             PatternRewriter& rewriter) {
+  if (!op.getLhs().getType().isIndex()) {
+    return mlir::failure();
+  }
+  std::optional<BatchShape> shape = GetBatchShape(op.getOperation());
+  if (!shape || HasPendingBatchedInput(op->getOperands())) {
+    return mlir::failure();
+  }
+  ImplicitLocOpBuilder b(op.getLoc(), rewriter);
+  Type i64 = b.getI64Type();
+  TensorValue lhs = MaterializeBatchedIndex(
+      b, AsBatchedIndex(op.getLhs(), *shape), shape->padded_sizes, i64);
+  TensorValue rhs = MaterializeBatchedIndex(
+      b, AsBatchedIndex(op.getRhs(), *shape), shape->padded_sizes, i64);
+  Value cmp = mlir::arith::CmpIOp::create(b, op.getPredicate(), lhs, rhs);
+  ReplaceWithShrinkShapes(rewriter, op, {cmp}, *shape);
+  return mlir::success();
 }
 
 LogicalResult BatchIndexAdd(mlir::arith::AddIOp op, PatternRewriter& rewriter) {
@@ -1359,6 +1473,161 @@ LogicalResult BatchBitcast(mlir::tensor::BitcastOp op,
   return mlir::success();
 }
 
+LogicalResult BatchFor(mlir::scf::ForOp op, PatternRewriter& rewriter) {
+  std::optional<BatchShape> shape = GetBatchShape(op.getOperation());
+  if (!shape) {
+    shape = GetCapturedBatchShape(op->getRegions());
+  }
+  if (!shape) {
+    shape = GetYieldedBatchShape(op->getRegions());
+  }
+  if (!shape) {
+    return mlir::failure();
+  }
+  if (op.getNumResults() == 0) {
+    if (HasUnsupportedEffects(*op)) {
+      return op.emitError("unsupported op inside xtile.batch: ")
+             << op->getName();
+    }
+    rewriter.eraseOp(op);
+    return mlir::success();
+  }
+  llvm::SetVector<Value> captures;
+  mlir::getUsedValuesDefinedAbove(op->getRegions(), captures);
+  if (HasPendingBatchedInput(op->getOperands()) ||
+      HasPendingBatchedInput(captures.getArrayRef())) {
+    return mlir::failure();
+  }
+  if (IsBatchedValue(op.getLowerBound()) ||
+      IsBatchedValue(op.getUpperBound()) || IsBatchedValue(op.getStep())) {
+    return op.emitError(
+        "scf.for with batch-varying bounds inside xtile.batch is "
+        "unsupported");
+  }
+  for (Value init : op.getInitArgs()) {
+    if (HasIndexType(init.getType())) {
+      return op.emitError(
+          "scf.for with index-typed iter_arg inside xtile.batch is "
+          "unsupported");
+    }
+  }
+  ImplicitLocOpBuilder b(op.getLoc(), rewriter);
+  SmallVector<Value> batched_inits;
+  batched_inits.reserve(op.getInitArgs().size());
+  for (Value init : op.getInitArgs()) {
+    if (auto shrink = init.getDefiningOp<ShrinkShapeOp>()) {
+      batched_inits.push_back(shrink.getInput());
+    } else {
+      batched_inits.push_back(ExtendShapeOp::create(
+          b, PrependBatchDims(init.getType(), shape->padded_sizes), init));
+    }
+  }
+  auto new_for = mlir::scf::ForOp::create(
+      b, op.getLowerBound(), op.getUpperBound(), op.getStep(), batched_inits,
+      mlir::scf::ForOp::BodyBuilderFn{}, op.getUnsignedCmp());
+  mlir::Block* new_body = new_for.getBody();
+  SmallVector<Value> arg_repls;
+  arg_repls.reserve(1 + op.getNumRegionIterArgs());
+  arg_repls.push_back(new_for.getInductionVar());
+  b.setInsertionPointToStart(new_body);
+  for (auto [old_arg, new_arg] :
+       llvm::zip(op.getRegionIterArgs(), new_for.getRegionIterArgs())) {
+    arg_repls.push_back(ShrinkShapeOp::create(b, old_arg.getType(), new_arg,
+                                              shape->logical_sizes));
+  }
+  InlineAndBatchScfRegion(rewriter, op.getBody(), new_for.getRegion(), *shape,
+                          arg_repls);
+  ReplaceWithShrinkShapes(rewriter, op, new_for.getResults(), *shape);
+  return mlir::success();
+}
+
+LogicalResult BatchUniformIf(mlir::scf::IfOp op, const BatchShape& shape,
+                             PatternRewriter& rewriter) {
+  ImplicitLocOpBuilder b(op.getLoc(), rewriter);
+  SmallVector<Type> result_types;
+  result_types.reserve(op.getNumResults());
+  for (Value res : op.getResults()) {
+    result_types.push_back(PrependBatchDims(res.getType(), shape.padded_sizes));
+  }
+  auto new_if = mlir::scf::IfOp::create(b, result_types, op.getCondition(),
+                                        /*withElseRegion=*/true);
+  InlineAndBatchScfRegion(rewriter, op.thenBlock(), new_if.getThenRegion(),
+                          shape);
+  InlineAndBatchScfRegion(rewriter, op.elseBlock(), new_if.getElseRegion(),
+                          shape);
+  ReplaceWithShrinkShapes(rewriter, op, new_if.getResults(), shape);
+  return mlir::success();
+}
+
+LogicalResult BatchPredicatedIf(mlir::scf::IfOp op, const BatchShape& shape,
+                                PatternRewriter& rewriter) {
+  auto then_yield =
+      mlir::cast<mlir::scf::YieldOp>(op.thenBlock()->getTerminator());
+  auto else_yield =
+      mlir::cast<mlir::scf::YieldOp>(op.elseBlock()->getTerminator());
+  SmallVector<Value> then_vals(then_yield.getOperands().begin(),
+                               then_yield.getOperands().end());
+  SmallVector<Value> else_vals(else_yield.getOperands().begin(),
+                               else_yield.getOperands().end());
+  rewriter.eraseOp(then_yield);
+  rewriter.eraseOp(else_yield);
+  rewriter.inlineBlockBefore(op.thenBlock(), op);
+  rewriter.inlineBlockBefore(op.elseBlock(), op);
+  ImplicitLocOpBuilder b(op.getLoc(), rewriter);
+  b.setInsertionPoint(op);
+  TensorValue batched_cond = AsBatchedTensor(b, op.getCondition(), shape);
+  SmallVector<Value> selects;
+  selects.reserve(op.getNumResults());
+  for (auto [then_val, else_val] : llvm::zip(then_vals, else_vals)) {
+    RankedTensorType val_type =
+        PrependBatchDims(then_val.getType(), shape.padded_sizes);
+    Value t = ExtendShapeOp::create(b, val_type, then_val);
+    Value e = ExtendShapeOp::create(b, val_type, else_val);
+    TensorValue select_cond = Broadcast(b, batched_cond, val_type);
+    selects.push_back(mlir::arith::SelectOp::create(b, select_cond, t, e));
+  }
+  ReplaceWithShrinkShapes(rewriter, op, selects, shape);
+  return mlir::success();
+}
+
+LogicalResult BatchIf(mlir::scf::IfOp op, PatternRewriter& rewriter) {
+  std::optional<BatchShape> shape = GetBatchShape(op.getOperation());
+  if (!shape) {
+    shape = GetCapturedBatchShape(op->getRegions());
+  }
+  if (!shape) {
+    shape = GetYieldedBatchShape(op->getRegions());
+  }
+  if (!shape) {
+    return mlir::failure();
+  }
+  if (op.getNumResults() == 0) {
+    if (HasUnsupportedEffects(*op)) {
+      return op.emitError("unsupported op inside xtile.batch: ")
+             << op->getName();
+    }
+    rewriter.eraseOp(op);
+    return mlir::success();
+  }
+  llvm::SetVector<Value> captures;
+  mlir::getUsedValuesDefinedAbove(op->getRegions(), captures);
+  if (HasPendingBatchedInput(op->getOperands()) ||
+      HasPendingBatchedInput(captures.getArrayRef())) {
+    return mlir::failure();
+  }
+  for (Value res : op.getResults()) {
+    if (HasIndexType(res.getType())) {
+      return op.emitError(
+          "scf.if yielding index-typed value inside xtile.batch is "
+          "unsupported");
+    }
+  }
+  if (IsBatchedValue(op.getCondition())) {
+    return BatchPredicatedIf(op, *shape, rewriter);
+  }
+  return BatchUniformIf(op, *shape, rewriter);
+}
+
 LogicalResult BatchElementwise(Operation* op, PatternRewriter& rewriter) {
   std::optional<BatchShape> shape = GetBatchShape(op->getOperands());
   if (!shape) {
@@ -1366,6 +1635,9 @@ LogicalResult BatchElementwise(Operation* op, PatternRewriter& rewriter) {
   }
   for (Value operand : op->getOperands()) {
     if (HasIndexType(operand.getType())) {
+      if (HasPendingBatchedInput(op->getOperands())) {
+        return mlir::failure();
+      }
       return op->emitError(
                  "unsupported index operand on elementwise op inside "
                  "xtile.batch: ")
@@ -1441,6 +1713,7 @@ struct LowerBatchPass : public impl::LowerBatchPassBase<LowerBatchPass> {
         .add(LowerBatch)
         .add(BatchIndexCast<mlir::arith::IndexCastOp>)
         .add(BatchIndexCast<mlir::arith::IndexCastUIOp>)
+        .add(BatchIndexCmpI)
         .add(BatchIndexAdd)
         .add(BatchIndexSub)
         .add(BatchIndexMul)
@@ -1458,7 +1731,9 @@ struct LowerBatchPass : public impl::LowerBatchPassBase<LowerBatchPass> {
         .add(BatchFromElements)
         .add(BatchTensorExtract)
         .add(BatchBitcast)
-        .add(BatchSelect, /*benefit=*/0);
+        .add(BatchSelect, /*benefit=*/0)
+        .add(BatchFor)
+        .add(BatchIf);
     patterns.add<BatchElementwisePattern>(ctx, /*benefit=*/0);
 
     bool emitted_error = false;

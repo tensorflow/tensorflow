@@ -1,0 +1,44 @@
+// RUN: fusion_to_triton --xla_experimental_tiling_options=gather %s | FileCheck %s
+// RUN: triton_test_correctness --abs_error_bound=1e-5 --rel_error_bound=1e-5 --xla_experimental_tiling_options=gather %s
+
+add_fn {
+  lhs = f32[] parameter(0)
+  rhs = f32[] parameter(1)
+  ROOT sum = f32[] add(lhs, rhs)
+}
+
+fusion {
+  p0 = f32[8,15]{1,0} parameter(0)
+  indices = s32[4,1]{1,0} parameter(1)
+  init = f32[] constant(0)
+  red = f32[8]{0} reduce(p0, init), dimensions={1}, to_apply=add_fn,
+    backend_config={sizes:[4]}
+  ROOT g = f32[4]{0} gather(red, indices),
+    offset_dims={}, collapsed_slice_dims={0}, start_index_map={0},
+    index_vector_dim=1, slice_sizes={1}
+}
+
+ENTRY main {
+  p0 = f32[8,15]{1,0} parameter(0)
+  indices = s32[4,1]{1,0} parameter(1)
+  ROOT triton_fusion = f32[4]{0} fusion(p0, indices), kind=kCustom,
+    calls=fusion, backend_config={
+      "fusion_backend_config":{
+        "kind":"__triton",
+        "block_level_fusion_config":{
+          "output_tiles":[{"sizes":["4"]}],
+          "num_warps":"1",
+          "num_ctas":"1",
+          "num_stages":"1"}}}
+}
+// CHECK-LABEL: xtile.entry_func @triton_fn
+// CHECK-SAME: (%[[P0:[^:]+]]: memref<8x15xf32>, %[[IDX:[^:]+]]: memref<4x1xi32>
+// CHECK-SAME: %[[OUT:[^:]+]]: memref<4xf32>
+// CHECK-NOT: xtile.batch
+// CHECK: %[[FOR:.*]] = scf.for %[[IV:.*]] = %{{[^ ]+}} to %{{[^ ]+}} step %{{[^ ]+}}
+// CHECK-SAME: iter_args(%[[ACC:.*]] = %{{.*}}) -> (tensor<4x1x4xf32>)
+// CHECK: xtile.gather %[[P0]][%{{.*}}, %{{.*}} : tensor<4xi32>, index]
+// CHECK: %[[IF:.*]] = scf.if %{{.*}} -> (tensor<4x1x4xf32>)
+// CHECK: %[[ADD:.*]] = arith.addf %[[ACC]], %[[IF]] : tensor<4x1x4xf32>
+// CHECK: scf.yield %[[ADD]] : tensor<4x1x4xf32>
+// CHECK: "tt.reduce"(%[[FOR]]) <{axis = 2 : i32}>

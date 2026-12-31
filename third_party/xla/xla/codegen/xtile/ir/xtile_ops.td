@@ -1062,8 +1062,8 @@ def ExtendShapeOp : XTile_Op<"extend_shape", [Pure]> {
   let description = [{
     Internal bridge op created and eliminated solely inside `LowerBatchPass`
     (must not escape the pass). Re-attaches leading batch dimensions
-    (`tensor<S...xT>` or scalar `T` -> `tensor<B...xS...xT>`) at `xtile.batch`
-    yield boundaries.
+    (`tensor<S...xT>` or scalar `T` -> `tensor<B...xS...xT>`) at `xtile.batch`,
+    `scf.for`, and `scf.if` yield boundaries.
   }];
   let arguments = (ins AnyType:$input);
   let results = (outs AnyRankedTensor:$result);
