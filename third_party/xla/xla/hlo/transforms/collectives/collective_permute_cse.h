@@ -58,6 +58,10 @@ namespace xla {
 //
 // becomes one collective-permute of %input, with %cp0 and %cp1 slices of it.
 //
+// When xla_enable_enzyme_comms_opt is enabled, a window is also resolved
+// through static concatenates when one operand holds the whole window. Windows
+// found this way only reuse the wider permute; their union is not formed.
+//
 // When xla_enable_enzyme_comms_opt is enabled, two collective-permutes with the
 // same source-target pairs that read identical slice windows on paired (hi, lo)
 // operands (from 64-bit decomposition such as X64SplitLow/X64SplitHigh, TwoSum

@@ -415,6 +415,120 @@ ENTRY entry {
                             /*enable_enzyme_comms_opt=*/true);
 }
 
+TEST_F(CollectivePermuteCSETest, SubsumeThroughConcatenates) {
+  const absl::string_view hlo_string = R"(
+HloModule module
+
+ENTRY entry {
+  x = f32[4,10] parameter(0)
+  s_large = f32[4,4] slice(x), slice={[0:4], [0:4]}
+  cp_large = f32[4,4] collective-permute(s_large), channel_id=1, source_target_pairs={{0,1},{1,0}}
+  interior = f32[4,8] slice(x), slice={[0:4], [1:9]}
+  cat = f32[4,12] concatenate(cp_large, interior), dimensions={1}
+  stacked = f32[8,12] concatenate(cat, cat), dimensions={0}
+  s_small = f32[4,2] slice(stacked), slice={[4:8], [5:7]}
+  cp_small = f32[4,2] collective-permute(s_small), channel_id=2, source_target_pairs={{0,1},{1,0}}
+  ROOT root = (f32[8,12], f32[4,2]) tuple(stacked, cp_small)
+}
+)";
+  const absl::string_view expected = R"(
+// CHECK: %[[CP_LARGE:.*]] = f32[4,4]{{.*}} collective-permute(%s_large)
+// CHECK-NOT: collective-permute(
+// CHECK: %[[SLICE:.*]] = f32[4,2]{{.*}} slice(%[[CP_LARGE]]), slice={[0:4], [2:4]}
+// CHECK: ROOT {{.*}} tuple(%stacked, %[[SLICE]])
+)";
+  CheckCollectivePermuteCSE(hlo_string, expected,
+                            /*enable_enzyme_comms_opt=*/true);
+  CheckCollectivePermuteCSE(hlo_string, std::nullopt,
+                            /*enable_enzyme_comms_opt=*/false);
+}
+
+TEST_F(CollectivePermuteCSETest, DoesNotUnionWindowsThroughConcatenates) {
+  const absl::string_view hlo_string = R"(
+HloModule module
+
+ENTRY entry {
+  x = f32[4,10] parameter(0)
+  h = f32[4,2] parameter(1)
+  cat_a = f32[4,12] concatenate(x, h), dimensions={1}
+  cat_b = f32[4,12] concatenate(h, x), dimensions={1}
+  s_a = f32[4,2] slice(cat_a), slice={[0:4], [0:2]}
+  s_b = f32[4,2] slice(cat_b), slice={[0:4], [4:6]}
+  cp_a = f32[4,2] collective-permute(s_a), channel_id=1, source_target_pairs={{0,1},{1,0}}
+  cp_b = f32[4,2] collective-permute(s_b), channel_id=2, source_target_pairs={{0,1},{1,0}}
+  ROOT root = (f32[4,2], f32[4,2]) tuple(cp_a, cp_b)
+}
+)";
+  CheckCollectivePermuteCSE(hlo_string, std::nullopt,
+                            /*enable_enzyme_comms_opt=*/true);
+}
+
+TEST_F(CollectivePermuteCSETest, DoesNotPeelDynamicConcatenate) {
+  const absl::string_view hlo_string = R"(
+HloModule module
+
+ENTRY entry {
+  d = f32[4,<=6] parameter(0)
+  x = f32[4,10] parameter(1)
+  s_large = f32[4,4] slice(x), slice={[0:4], [0:4]}
+  cp_large = f32[4,4] collective-permute(s_large), channel_id=1, source_target_pairs={{0,1},{1,0}}
+  cat = f32[4,<=16] concatenate(d, x), dimensions={1}
+  s_small = f32[4,1] slice(cat), slice={[0:4], [6:7]}
+  cp_small = f32[4,1] collective-permute(s_small), channel_id=2, source_target_pairs={{0,1},{1,0}}
+  ROOT root = (f32[4,4], f32[4,1]) tuple(cp_large, cp_small)
+}
+)";
+  CheckCollectivePermuteCSE(hlo_string, std::nullopt,
+                            /*enable_enzyme_comms_opt=*/true);
+}
+
+TEST_F(CollectivePermuteCSETest, DoesNotPeelWindowSpanningOperands) {
+  const absl::string_view hlo_string = R"(
+HloModule module
+
+ENTRY entry {
+  h = f32[4,2] parameter(0)
+  x = f32[4,10] parameter(1)
+  y = f32[4,10] parameter(2)
+  cat_x = f32[4,12] concatenate(h, x), dimensions={1}
+  cat_y = f32[4,12] concatenate(h, y), dimensions={1}
+  s_x = f32[4,2] slice(cat_x), slice={[0:4], [1:3]}
+  s_y = f32[4,2] slice(cat_y), slice={[0:4], [1:3]}
+  cp_x = f32[4,2] collective-permute(s_x), channel_id=1, source_target_pairs={{0,1},{1,0}}
+  cp_y = f32[4,2] collective-permute(s_y), channel_id=2, source_target_pairs={{0,1},{1,0}}
+  ROOT root = (f32[4,2], f32[4,2]) tuple(cp_x, cp_y)
+}
+)";
+  CheckCollectivePermuteCSE(hlo_string, std::nullopt,
+                            /*enable_enzyme_comms_opt=*/true);
+}
+
+TEST_F(CollectivePermuteCSETest, DoesNotFormCycleThroughConcatenate) {
+  const absl::string_view hlo_string = R"(
+HloModule module
+
+ENTRY entry {
+  x = f32[4,10] parameter(0)
+  s_halo = f32[4,2] slice(x), slice={[0:4], [0:2]}
+  cp_halo = f32[4,2] collective-permute(s_halo), channel_id=1, source_target_pairs={{0,1},{1,0}}
+  cat = f32[4,12] concatenate(cp_halo, x), dimensions={1}
+  s_behind = f32[4,4] slice(cat), slice={[0:4], [2:6]}
+  cp_behind = f32[4,4] collective-permute(s_behind), channel_id=2, source_target_pairs={{0,1},{1,0}}
+  s_direct = f32[4,4] slice(x), slice={[0:4], [0:4]}
+  cp_direct = f32[4,4] collective-permute(s_direct), channel_id=3, source_target_pairs={{0,1},{1,0}}
+  ROOT root = (f32[4,12], f32[4,4], f32[4,4]) tuple(cat, cp_behind, cp_direct)
+}
+)";
+  const absl::string_view expected = R"(
+// CHECK: %[[CP:.*]] = f32[4,4]{{.*}} collective-permute(%s_direct)
+// CHECK: %[[HALO:.*]] = f32[4,2]{{.*}} slice(%[[CP]]), slice={[0:4], [0:2]}
+// CHECK: %cat = f32[4,12]{{.*}} concatenate(%[[HALO]], %x)
+// CHECK: ROOT {{.*}} tuple(%cat, %[[CP]], %[[CP]])
+)";
+  CheckCollectivePermuteCSE(hlo_string, expected,
+                            /*enable_enzyme_comms_opt=*/true);
+}
+
 TEST_F(CollectivePermuteCSETest, PairedHiLoSlicesFromX64SplitFused) {
   const absl::string_view hlo_string = R"(
 HloModule module
