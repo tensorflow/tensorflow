@@ -16,6 +16,7 @@ limitations under the License.
 #include "tensorflow/core/distributed_runtime/session_mgr.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <utility>
@@ -126,11 +127,9 @@ absl::Status SessionMgr::CreateSession(
     const std::string& session, const ServerDef& server_def,
     const protobuf::RepeatedPtrField<DeviceAttributes>&
         cluster_device_attributes,
-    bool isolate_session_state) {
-  return CreateSession(session, server_def, cluster_device_attributes,
-                       isolate_session_state,
-                       /*master_task=*/"",
-                       /*master_incarnation=*/0);
+    bool isolate_session_state, DeviceMgrRetention device_mgr_retention) {
+  return CreateSessionImpl(session, server_def, cluster_device_attributes,
+                           isolate_session_state, device_mgr_retention);
 }
 
 absl::Status SessionMgr::CreateSession(
@@ -139,6 +138,19 @@ absl::Status SessionMgr::CreateSession(
         cluster_device_attributes,
     bool isolate_session_state, std::string master_task,
     int64_t master_incarnation, StatusCallback coordination_error_callback) {
+  return CreateSessionImpl(
+      session, server_def, cluster_device_attributes, isolate_session_state,
+      DeviceMgrRetention::kSessionOwned, std::move(master_task),
+      master_incarnation, std::move(coordination_error_callback));
+}
+
+absl::Status SessionMgr::CreateSessionImpl(
+    const std::string& session, const ServerDef& server_def,
+    const protobuf::RepeatedPtrField<DeviceAttributes>&
+        cluster_device_attributes,
+    bool isolate_session_state, DeviceMgrRetention device_mgr_retention,
+    std::string master_task, int64_t master_incarnation,
+    StatusCallback coordination_error_callback) {
   mutex_lock l(mu_);
   if (session.empty()) {
     return absl::InvalidArgumentError("Session must be non-empty.");
@@ -223,17 +235,30 @@ absl::Status SessionMgr::CreateSession(
     }
 
     auto graph_mgr = std::make_unique<GraphMgr>(worker_env_, device_mgr.get());
-    VLOG(1) << "Creating WorkerSession with owned DeviceMgr.";
-    worker_session.reset(new WorkerSession(
-        session, worker_name,
-        std::unique_ptr<WorkerCacheInterface>(worker_cache),
-        std::move(device_mgr), std::move(graph_mgr), std::move(remote_devices),
-        [](WorkerSession* worker_session, bool create_worker_session_called,
-           DeviceMgr* remote_device_mgr)
-            -> std::unique_ptr<DistributedFunctionLibraryRuntime> {
-          return std::make_unique<ClusterFunctionLibraryRuntime>(
-              worker_session, create_worker_session_called, remote_device_mgr);
-        }));
+    auto cluster_flr_creator = [](WorkerSession* worker_session,
+                                  bool create_worker_session_called,
+                                  DeviceMgr* remote_device_mgr)
+        -> std::unique_ptr<DistributedFunctionLibraryRuntime> {
+      return std::make_unique<ClusterFunctionLibraryRuntime>(
+          worker_session, create_worker_session_called, remote_device_mgr);
+    };
+    if (device_mgr_retention == DeviceMgrRetention::kRetainUntilTeardown) {
+      DeviceMgr* session_device_mgr = device_mgr.get();
+      retired_session_device_mgrs_.push_back(std::move(device_mgr));
+      VLOG(1) << "Creating WorkerSession with SessionMgr-owned DeviceMgr.";
+      worker_session = WorkerSession::CreateWithBorrowedDeviceMgr(
+          session, worker_name,
+          std::unique_ptr<WorkerCacheInterface>(worker_cache),
+          session_device_mgr, std::move(graph_mgr), std::move(remote_devices),
+          std::move(cluster_flr_creator), isolate_session_state);
+    } else {
+      VLOG(1) << "Creating WorkerSession with owned DeviceMgr.";
+      worker_session = std::make_shared<WorkerSession>(
+          session, worker_name,
+          std::unique_ptr<WorkerCacheInterface>(worker_cache),
+          std::move(device_mgr), std::move(graph_mgr),
+          std::move(remote_devices), std::move(cluster_flr_creator));
+    }
   } else {
     AsRemoteDevices(worker_env_->env, cluster_device_attributes, nullptr,
                     &cluster_devices);
@@ -263,7 +288,7 @@ absl::Status SessionMgr::CreateSession(
         /*isolate_session_state=*/false);
   }
 
-  sessions_.insert(std::make_pair(session, std::move(worker_session)));
+  sessions_.insert_or_assign(session, std::move(worker_session));
   if (!master_task.empty()) {
     MasterAssociatedSession s{master_incarnation, session};
     master_to_associated_sessions_.emplace(master_task, s);

@@ -30,6 +30,7 @@ limitations under the License.
 #include "absl/types/variant.h"
 #include "tensorflow/c/tf_tensor.h"
 #include "tensorflow/c/tf_tensor_internal.h"
+#include "tensorflow/core/common_runtime/device_mgr.h"
 #include "tensorflow/core/common_runtime/eager/kernel_and_device.h"
 #include "tensorflow/core/common_runtime/eager/tensor_handle.h"
 #include "tensorflow/core/distributed_runtime/eager/cluster_function_library_runtime.h"
@@ -38,12 +39,15 @@ limitations under the License.
 #include "tensorflow/core/distributed_runtime/session_mgr.h"
 #include "tensorflow/core/distributed_runtime/test_utils.h"
 #include "tensorflow/core/distributed_runtime/worker_env.h"
+#include "tensorflow/core/distributed_runtime/worker_session.h"
 #include "tensorflow/core/framework/attr_value.pb.h"
+#include "tensorflow/core/framework/device.h"
 #include "tensorflow/core/framework/op.h"
 #include "tensorflow/core/lib/core/status_test_util.h"
 #include "tensorflow/core/platform/errors.h"
 #include "tensorflow/core/platform/logging.h"
 #include "tensorflow/core/platform/test.h"
+#include "tensorflow/core/protobuf/cluster.pb.h"
 #include "tensorflow/core/protobuf/eager_service.pb.h"
 #include "tensorflow/core/protobuf/error_codes.pb.h"
 #include "tensorflow/core/protobuf/remote_tensor_handle.pb.h"
@@ -182,11 +186,15 @@ class EagerServiceImplTest : public ::testing::Test {
     worker_env_.device_mgr = device_mgr_.get();
   }
 
+  ~EagerServiceImplTest() override {
+    worker_env_.collective_executor_mgr.reset();
+  }
+
  protected:
   WorkerEnv worker_env_;
   tensorflow::RpcRendezvousMgr rendezvous_mgr_;
-  std::unique_ptr<SessionMgr> session_mgr_;
   std::unique_ptr<DynamicDeviceMgr> device_mgr_;
+  std::unique_ptr<SessionMgr> session_mgr_;
 };
 
 void SetTensorProto(TensorProto* tensor_proto) {
@@ -1549,6 +1557,71 @@ TEST_F(EagerServiceImplTest, KeepAliveTest) {
 
   TF_ASSERT_OK(
       eager_service_impl.KeepAlive(&keep_alive_request, &keep_alive_response));
+}
+
+TEST_F(EagerServiceImplTest, CreateContextRetainsSessionDeviceMgrPastClose) {
+  TestEagerServiceImpl eager_service_impl(&worker_env_);
+
+  auto make_cluster_req = [](uint64_t context_id, bool isolate_session_state) {
+    CreateContextRequest req;
+    req.set_context_id(context_id);
+    auto* server_def = req.mutable_server_def();
+    server_def->set_job_name("worker");
+    server_def->set_task_index(0);
+    server_def->mutable_default_session_config()->set_isolate_session_state(
+        isolate_session_state);
+    auto* job = server_def->mutable_cluster()->add_job();
+    job->set_name("worker");
+    (*job->mutable_tasks())[0] = "localhost:2222";
+    return req;
+  };
+
+  CreateContextRequest req1 =
+      make_cluster_req(/*context_id=*/101, /*isolate_session_state=*/false);
+  CreateContextResponse resp1;
+  TF_ASSERT_OK(eager_service_impl.CreateContext(&req1, &resp1));
+  std::shared_ptr<WorkerSession> ws1;
+  TF_ASSERT_OK(session_mgr_->WorkerSessionForSession("eager_101", &ws1));
+  DeviceMgr* dm1 = ws1->device_mgr();
+  ASSERT_NE(dm1, nullptr);
+  EXPECT_NE(dm1, device_mgr_.get());
+  std::weak_ptr<WorkerSession> weak_ws1 = ws1;
+  ws1.reset();
+
+  CloseContextRequest close_req1;
+  close_req1.set_context_id(101);
+  CloseContextResponse close_resp1;
+  TF_ASSERT_OK(eager_service_impl.CloseContext(&close_req1, &close_resp1));
+  EXPECT_TRUE(weak_ws1.expired());
+  Device* dev1 = nullptr;
+  TF_EXPECT_OK(
+      dm1->LookupDevice("/job:worker/replica:0/task:0/device:CPU:0", &dev1));
+  EXPECT_NE(dev1, nullptr);
+
+  // Isolated eager contexts also retain their StaticDeviceMgr past CloseContext
+  // so collective_executor_mgr pointers stay valid until SessionMgr teardown.
+  CreateContextRequest req2 =
+      make_cluster_req(/*context_id=*/102, /*isolate_session_state=*/true);
+  CreateContextResponse resp2;
+  TF_ASSERT_OK(eager_service_impl.CreateContext(&req2, &resp2));
+  std::shared_ptr<WorkerSession> ws2;
+  TF_ASSERT_OK(session_mgr_->WorkerSessionForSession("eager_102", &ws2));
+  DeviceMgr* dm2 = ws2->device_mgr();
+  ASSERT_NE(dm2, nullptr);
+  EXPECT_NE(dm2, device_mgr_.get());
+  EXPECT_NE(dm2, dm1);
+  std::weak_ptr<WorkerSession> weak_ws2 = ws2;
+  ws2.reset();
+
+  CloseContextRequest close_req2;
+  close_req2.set_context_id(102);
+  CloseContextResponse close_resp2;
+  TF_ASSERT_OK(eager_service_impl.CloseContext(&close_req2, &close_resp2));
+  EXPECT_TRUE(weak_ws2.expired());
+  Device* dev2 = nullptr;
+  TF_EXPECT_OK(
+      dm2->LookupDevice("/job:worker/replica:0/task:0/device:CPU:0", &dev2));
+  EXPECT_NE(dev2, nullptr);
 }
 
 }  // namespace
