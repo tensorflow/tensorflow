@@ -23,7 +23,6 @@ limitations under the License.
 #include <gtest/gtest.h>
 #include "absl/strings/string_view.h"
 #include "absl/time/time.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_hlo_cost_analysis.h"
 #include "xla/backends/gpu/hlo/analysis/hlo_fusion_analysis.h"
@@ -38,8 +37,6 @@ limitations under the License.
 namespace xla {
 namespace gpu {
 namespace {
-
-using ::mlir::MLIRContext;
 
 class GpuPerformanceModelBaseTest : public HloHardwareIndependentTestBase {
  public:

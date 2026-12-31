@@ -20,7 +20,6 @@ limitations under the License.
 #include <optional>
 
 #include "absl/strings/string_view.h"
-#include "mlir/IR/MLIRContext.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_hlo_cost_analysis.h"
 #include "xla/backends/gpu/hlo/analysis/cost_model/gpu_performance_model.h"
 #include "xla/hlo/ir/hlo_computation.h"
