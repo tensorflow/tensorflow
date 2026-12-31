@@ -35384,6 +35384,118 @@ $0
   }
 }
 
+TEST_P(SpmdPartitioningTest,
+       NarrowBoundaryLocalizerPrefersMultiUseElementwiseSource) {
+  // When an elementwise op matching the target sharding has multiple users,
+  // NarrowBoundaryLocalizer slices and permutes it directly rather than walking
+  // past it to permute wider upstream leaves.
+  {
+    constexpr absl::string_view kHlo = R"hlo(
+HloModule m
+ENTRY e {
+  %dst = f32[8,8] parameter(0), sharding={devices=[2,2]<=[4]}
+  %a = f32[8,8] parameter(1), sharding={devices=[2,2]<=[4]}
+  %b = f32[8,8] parameter(2), sharding={devices=[2,2]<=[4]}
+  %a64 = f64[8,8] convert(%a), sharding={devices=[2,2]<=[4]}
+  %b64 = f64[8,8] convert(%b), sharding={devices=[2,2]<=[4]}
+  %sum64 = f64[8,8] add(%a64, %b64), sharding={devices=[2,2]<=[4]}
+  %sum = f32[8,8] convert(%sum64), sharding={devices=[2,2]<=[4]}
+  %sl = f32[8,2] slice(%sum), slice={[0:8], [0:2]},
+    sharding={devices=[2,2]<=[4]}
+  %rev = f32[8,2] reverse(%sl), dimensions={0}, sharding={devices=[2,2]<=[4]}
+  %c0 = s32[] constant(0), sharding={replicated}
+  %c6 = s32[] constant(6), sharding={replicated}
+  %dus = f32[8,8] dynamic-update-slice(%dst, %rev, %c0, %c6),
+    sharding={devices=[2,2]<=[4]}
+  ROOT %out = f32[8,8] add(%dus, %sum), sharding={devices=[2,2]<=[4]}
+}
+)hlo";
+    ASSERT_OK_AND_ASSIGN(auto module,
+                         PartitionAndCheckValues(kHlo, /*num_devices=*/4,
+                                                 /*reference_module=*/"",
+                                                 /*enable_enzyme_opt=*/true));
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllGather), 0);
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllToAll), 0);
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kCollectivePermute),
+              1);
+    for (const HloInstruction* inst :
+         module->entry_computation()->instructions()) {
+      if (inst->opcode() == HloOpcode::kCollectivePermute) {
+        EXPECT_EQ(inst->shape().element_type(), F32) << inst->ToString();
+      }
+    }
+  }
+  // A multi-use elementwise op that is wider than its operand is not permuted
+  // itself: the narrower operand is, and the op is applied on the receiver.
+  {
+    constexpr absl::string_view kWiderThanOperandHlo = R"hlo(
+HloModule m
+ENTRY e {
+  %dst = f32[8,8] parameter(0), sharding={devices=[2,2]<=[4]}
+  %a = f32[8,8] parameter(1), sharding={devices=[2,2]<=[4]}
+  %a64 = f64[8,8] convert(%a), sharding={devices=[2,2]<=[4]}
+  %sl = f64[8,2] slice(%a64), slice={[0:8], [0:2]},
+    sharding={devices=[2,2]<=[4]}
+  %rev = f64[8,2] reverse(%sl), dimensions={0}, sharding={devices=[2,2]<=[4]}
+  %upd = f32[8,2] convert(%rev), sharding={devices=[2,2]<=[4]}
+  %c0 = s32[] constant(0), sharding={replicated}
+  %c6 = s32[] constant(6), sharding={replicated}
+  %dus = f32[8,8] dynamic-update-slice(%dst, %upd, %c0, %c6),
+    sharding={devices=[2,2]<=[4]}
+  %back = f32[8,8] convert(%a64), sharding={devices=[2,2]<=[4]}
+  ROOT %out = f32[8,8] add(%dus, %back), sharding={devices=[2,2]<=[4]}
+}
+)hlo";
+    ASSERT_OK_AND_ASSIGN(
+        auto module,
+        PartitionAndCheckValues(kWiderThanOperandHlo, /*num_devices=*/4,
+                                /*reference_module=*/"",
+                                /*enable_enzyme_opt=*/true));
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kCollectivePermute),
+              1);
+    for (const HloInstruction* inst :
+         module->entry_computation()->instructions()) {
+      if (inst->opcode() == HloOpcode::kCollectivePermute) {
+        EXPECT_EQ(inst->shape().element_type(), F32) << inst->ToString();
+      }
+    }
+  }
+  // Multi-use elementwise op whose sharding does not match the target sharding
+  // still falls back to localizing its operands.
+  {
+    constexpr absl::string_view kMismatchedShardingHlo = R"hlo(
+HloModule m
+ENTRY e {
+  %dst = f32[8,8] parameter(0), sharding={devices=[2,2]<=[4]}
+  %a = f32[8,8] parameter(1), sharding={devices=[2,2]<=[4]}
+  %b = f32[8,8] parameter(2), sharding={devices=[2,2]<=[4]}
+  %sl_a = f32[8,2] slice(%a), slice={[0:8], [0:2]},
+    sharding={devices=[2,2]<=[4]}
+  %sl_b = f32[8,2] slice(%b), slice={[0:8], [0:2]},
+    sharding={devices=[2,2]<=[4]}
+  %sum = f32[8,2] add(%sl_a, %sl_b), sharding={replicated}
+  %rev1 = f32[8,2] reverse(%sum), dimensions={0},
+    sharding={devices=[2,2]<=[4]}
+  %rev2 = f32[8,2] reverse(%sum), dimensions={0},
+    sharding={devices=[2,2]<=[4]}
+  %c0 = s32[] constant(0), sharding={replicated}
+  %c6 = s32[] constant(6), sharding={replicated}
+  %dus1 = f32[8,8] dynamic-update-slice(%dst, %rev1, %c0, %c6),
+    sharding={devices=[2,2]<=[4]}
+  ROOT %dus2 = f32[8,8] dynamic-update-slice(%dus1, %rev2, %c0, %c0),
+    sharding={devices=[2,2]<=[4]}
+}
+)hlo";
+    ASSERT_OK_AND_ASSIGN(
+        auto module,
+        PartitionAndCheckValues(kMismatchedShardingHlo, /*num_devices=*/4,
+                                /*reference_module=*/"",
+                                /*enable_enzyme_opt=*/true));
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllGather), 0);
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllToAll), 0);
+  }
+}
+
 }  // namespace
 }  // namespace spmd
 }  // namespace xla

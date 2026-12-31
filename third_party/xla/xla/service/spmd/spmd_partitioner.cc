@@ -5544,6 +5544,18 @@ bool IsExpandableElementwise(const HloInstruction* node) {
          node->opcode() != HloOpcode::kCopy && !node->HasSideEffect();
 }
 
+// Returns true if an element of `node` takes no more bytes than one element of
+// each of its distinct operands together.
+bool IsNoWiderThanOperands(const HloInstruction* node) {
+  int64_t operand_bytes = 0;
+  for (const HloInstruction* operand : node->unique_operands()) {
+    operand_bytes +=
+        ShapeUtil::ByteSizeOfPrimitiveType(operand->shape().element_type());
+  }
+  return ShapeUtil::ByteSizeOfPrimitiveType(node->shape().element_type()) <=
+         operand_bytes;
+}
+
 // Returns true if `node` is a static-shape, shape-preserving unary elementwise
 // op without control dependencies that can be pushed through a concatenate.
 bool IsDistributableUnary(const HloInstruction* node) {
@@ -7186,8 +7198,17 @@ class NarrowBoundaryLocalizer {
         ++num_visited_ > kNarrowBoundaryMaxVisited) {
       return nullptr;
     }
-    ABSL_ASSIGN_OR_RETURN(HloInstruction * local,
-                     LocalizeViewOfOperands(node, view));
+    HloInstruction* local = nullptr;
+    // An elementwise op with other users is computed for them anyway, so a view
+    // of it costs one slice of its shard. Walking past it moves a view of each
+    // operand instead, which only pays off when the operands are narrower.
+    if (IsExpandableElementwise(node) && node->user_count() > 1 &&
+        IsNoWiderThanOperands(node)) {
+      ABSL_ASSIGN_OR_RETURN(local, ExtractSourceView(node, view));
+    }
+    if (local == nullptr) {
+      ABSL_ASSIGN_OR_RETURN(local, LocalizeViewOfOperands(node, view));
+    }
     if (local == nullptr) {
       // A view that leaves the partitioned dimensions as they are is a slice, a
       // transpose and a reverse of the local shard of `node`.
