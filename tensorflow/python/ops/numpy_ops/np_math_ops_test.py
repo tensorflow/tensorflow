@@ -1314,6 +1314,18 @@ class MathTest(test.TestCase, parameterized.TestCase):
         np_math_ops.concatenate(np_array_ops.array([[5, 6]]), axis=None), [5, 6]
     )
 
+  def testIsFiniteAndIsNanComplex(self):
+    for dtype in (np.complex64, np.complex128):
+      values = np.array(
+          [
+              [1 + 2j, complex(np.inf, 0), complex(0, -np.inf)],
+              [complex(np.nan, 0), complex(0, np.nan), complex(np.inf, np.nan)],
+          ],
+          dtype=dtype,
+      )
+      self.match(np_math_ops.isfinite(values), np.isfinite(values))
+      self.match(np_math_ops.isnan(values), np.isnan(values))
+
   def testIsInfFamilyNonFloatInputs(self):
     # A non-floating input has no infinities, but the result must still be an
     # elementwise boolean array shaped like the input, as numpy returns, and
