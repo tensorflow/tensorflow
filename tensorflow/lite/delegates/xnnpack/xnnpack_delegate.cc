@@ -3808,6 +3808,9 @@ class Subgraph {
     }
 
     if (dynamically_quantized) {
+      TF_LITE_ENSURE_STATUS(CheckTensorStaticAllocation(
+          logging_context, input_b, node->inputs->data[1],
+          BuiltinOperator_BATCH_MATMUL, node_index));
       if (output_datatype != xnn_datatype_fp32 ||
           (input_b_datatype != xnn_datatype_qint8 &&
            input_b_datatype != xnn_datatype_qcint8)) {

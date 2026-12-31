@@ -850,6 +850,64 @@ TEST_F(BatchMatrixMultiplyTest, DeclinesDynamicQuantWithNonZeroRhsZeroPoint) {
                                      xnnpack_delegate.get());
 }
 
+// Verifies XNNPACK declines delegation (causing kTfLiteDelegateError under
+// XNNPACK_DELEGATE_TEST_MODE) while the model remains valid for CPU execution.
+void ExpectXnnpackDeclines(const std::vector<char>& buffer,
+                           TfLiteDelegate* delegate,
+                           bool allocate_before_delegate = true) {
+  const Model* model = GetModel(buffer.data());
+  std::unique_ptr<Interpreter> interpreter;
+  ASSERT_EQ(
+      InterpreterBuilder(
+          model,
+          ::tflite::ops::builtin::BuiltinOpResolverWithoutDefaultDelegates())(
+          &interpreter),
+      kTfLiteOk);
+  ASSERT_TRUE(interpreter);
+  if (allocate_before_delegate) {
+    ASSERT_EQ(interpreter->AllocateTensors(), kTfLiteOk);
+    EXPECT_EQ(interpreter->ModifyGraphWithDelegate(delegate),
+              kTfLiteDelegateError);
+    EXPECT_FALSE(interpreter->primary_subgraph().IsFullyDelegated());
+  } else {
+    // Under XNNPACK_DELEGATE_TEST_MODE, ModifyGraphWithDelegate() before
+    // AllocateTensors() creates a delegate node whose Subgraph::Create fails
+    // (with data.raw_const == nullptr), surfacing as kTfLiteError in
+    // AllocateTensors().
+    ASSERT_EQ(interpreter->ModifyGraphWithDelegate(delegate), kTfLiteOk);
+    EXPECT_EQ(interpreter->AllocateTensors(), kTfLiteError);
+  }
+}
+
+TEST_F(BatchMatrixMultiplyTest, DeclinesDynamicQuantWithNonStaticRhs) {
+  auto xnnpack_delegate = CreateQuantizedBatchMatMulDelegate();
+  // Per-channel non-static INT8 RHS must not be delegated because XNNPACK binds
+  // input_b as a static weight tensor during subgraph creation.
+  std::vector<char> per_channel_buffer = CreateSingleBatchMatMulModel(
+      TensorType_FLOAT32, {1, 2, 4}, {}, TensorType_INT8, {1, 4, 4},
+      {{0.25f, 0.5f, 1.0f, 2.0f}, {0, 0, 0, 0}, /*quantized_dimension=*/2}, {},
+      TensorType_FLOAT32, {1, 2, 4}, {});
+  ExpectXnnpackDeclines(per_channel_buffer, xnnpack_delegate.get(),
+                        /*allocate_before_delegate=*/true);
+  ExpectXnnpackDeclines(per_channel_buffer, xnnpack_delegate.get(),
+                        /*allocate_before_delegate=*/false);
+
+  // Per-tensor non-static INT8 RHS must also be declined.
+  std::vector<char> per_tensor_buffer = CreateSingleBatchMatMulModel(
+      TensorType_FLOAT32, {1, 2, 4}, {}, TensorType_INT8, {1, 4, 4},
+      {{0.5f}, {0}}, {}, TensorType_FLOAT32, {1, 2, 4}, {});
+  ExpectXnnpackDeclines(per_tensor_buffer, xnnpack_delegate.get(),
+                        /*allocate_before_delegate=*/true);
+
+  // Transposed (adj_y=true) non-static INT8 RHS must also be declined.
+  std::vector<char> adj_y_buffer = CreateSingleBatchMatMulModel(
+      TensorType_FLOAT32, {1, 2, 4}, {}, TensorType_INT8, {1, 4, 4},
+      {{0.25f, 0.5f, 1.0f, 2.0f}, {0, 0, 0, 0}, /*quantized_dimension=*/1}, {},
+      TensorType_FLOAT32, {1, 2, 4}, {}, /*adj_y=*/true);
+  ExpectXnnpackDeclines(adj_y_buffer, xnnpack_delegate.get(),
+                        /*allocate_before_delegate=*/true);
+}
+
 TEST_F(BatchMatrixMultiplyTest, DeclinesUInt8InputsAndOutput) {
   auto xnnpack_delegate = CreateQuantizedBatchMatMulDelegate();
   std::vector<char> buffer = CreateSingleBatchMatMulModel(
