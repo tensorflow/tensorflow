@@ -890,7 +890,6 @@ cc_library(
     hdrs = ["checkpoint_loader.h"],
     visibility = [
         "//learning/brain/tfrt:__subpackages__",
-        "//learning/serving/servables/tfrt:__subpackages__",
         "//tensorflow/compiler/mlir/tfrt:__subpackages__",
         "//tensorflow/core/tfrt:__subpackages__",
     ],
