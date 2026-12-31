@@ -1103,7 +1103,7 @@ class TensorListPushBackBatch : public OpKernel {
         tls_alias->NumElements() > 0) {
       auto alias_t = tls_alias->flat<Variant>();
       for (int i = 0; i < tls_alias->NumElements(); ++i) {
-        TensorList* tl_i = alias_t(i).get<TensorList>();
+        TensorList* tl_i = alias_t(i).template get<TensorList>();
         if (tl_i == nullptr || !tl_i->RefCountIsOne()) {
           ok_to_alias = false;
           break;
@@ -1131,7 +1131,7 @@ class TensorListPushBackBatch : public OpKernel {
     input_element_shape.RemoveDim(0);
     std::vector<const TensorList*> tl_batch;
     for (int64_t b = 0; b < batch_size; ++b) {
-      const TensorList* l = tls_t(b).get<TensorList>();
+      const TensorList* l = tls_t(b).template get<TensorList>();
       OP_REQUIRES(c, l != nullptr,
                   absl::InvalidArgumentError(absl::StrCat(
                       "Input handle at index ", b, " is not a list. Saw: '",
@@ -1175,7 +1175,7 @@ class TensorListPushBackBatch : public OpKernel {
       if (!ok_to_alias) {
         result_t(b) = tl_batch[b]->Copy();
       }
-      TensorList* output = result_t(b).get<TensorList>();
+      TensorList* output = result_t(b).template get<TensorList>();
       DCHECK(output != nullptr);
       Tensor frame;
       OP_REQUIRES_OK(
