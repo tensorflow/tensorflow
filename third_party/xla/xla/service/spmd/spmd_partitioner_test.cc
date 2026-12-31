@@ -251,13 +251,15 @@ class SpmdPartitioningTest
     std::vector<std::unique_ptr<HloModule>> device_modules;
     std::vector<std::vector<Literal>> device_inputs(num_devices);
     for (int64_t d = 0; d < num_devices; ++d) {
-      HloComputation* device_entry =
-          device_modules.emplace_back(module->Clone())->entry_computation();
-      for (HloInstruction* inst : device_entry->MakeInstructionPostOrder()) {
-        if (inst->opcode() == HloOpcode::kPartitionId) {
-          ABSL_RETURN_IF_ERROR(device_entry->ReplaceWithNewInstruction(
-              inst, HloInstruction::CreateConstant(
-                        LiteralUtil::CreateR0<uint32_t>(d))));
+      HloModule* device_module =
+          device_modules.emplace_back(module->Clone()).get();
+      for (HloComputation* comp : device_module->computations()) {
+        for (HloInstruction* inst : comp->MakeInstructionPostOrder()) {
+          if (inst->opcode() == HloOpcode::kPartitionId) {
+            ABSL_RETURN_IF_ERROR(comp->ReplaceWithNewInstruction(
+                inst, HloInstruction::CreateConstant(
+                          LiteralUtil::CreateR0<uint32_t>(d))));
+          }
         }
       }
       for (int64_t p = 0; p < num_params; ++p) {
@@ -35493,6 +35495,193 @@ ENTRY e {
                                 /*enable_enzyme_opt=*/true));
     EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllGather), 0);
     EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllToAll), 0);
+  }
+}
+
+TEST_P(SpmdPartitioningTest,
+       WhileLoopSinksInvariantScalarConstantsForNarrowUpdate) {
+  // The update offsets of the loop body are scalar constants passed through
+  // the loop state. Sinking them into the body lets the narrow aligned update
+  // be partitioned without an all-gather.
+  constexpr absl::string_view kHlo = R"hlo(
+HloModule m
+
+cond {
+  %p = (s32[], f32[8,8], f32[8,8], s32[], s32[]) parameter(0),
+    sharding={{replicated}, {devices=[1,2]<=[2]}, {devices=[1,2]<=[2]}, {replicated}, {replicated}}
+  %i = s32[] get-tuple-element(%p), index=0, sharding={replicated}
+  %limit = s32[] constant(2), sharding={replicated}
+  ROOT %lt = pred[] compare(%i, %limit), direction=LT, sharding={replicated}
+}
+
+body {
+  %p = (s32[], f32[8,8], f32[8,8], s32[], s32[]) parameter(0),
+    sharding={{replicated}, {devices=[1,2]<=[2]}, {devices=[1,2]<=[2]}, {replicated}, {replicated}}
+  %i = s32[] get-tuple-element(%p), index=0, sharding={replicated}
+  %dst = f32[8,8] get-tuple-element(%p), index=1, sharding={devices=[1,2]<=[2]}
+  %src = f32[8,8] get-tuple-element(%p), index=2, sharding={devices=[1,2]<=[2]}
+  %c0 = s32[] get-tuple-element(%p), index=3, sharding={replicated}
+  %c6 = s32[] get-tuple-element(%p), index=4, sharding={replicated}
+  %sl = f32[8,2] slice(%src), slice={[0:8], [6:8]}, sharding={devices=[1,2]<=[2]}
+  %upd = f32[8,8] dynamic-update-slice(%dst, %sl, %c0, %c6),
+    sharding={devices=[1,2]<=[2]}
+  %one = s32[] constant(1), sharding={replicated}
+  %next_i = s32[] add(%i, %one), sharding={replicated}
+  ROOT %out = (s32[], f32[8,8], f32[8,8], s32[], s32[]) tuple(%next_i, %upd, %src, %c0, %c6),
+    sharding={{replicated}, {devices=[1,2]<=[2]}, {devices=[1,2]<=[2]}, {replicated}, {replicated}}
+}
+
+ENTRY e {
+  %dst = f32[8,8] parameter(0), sharding={devices=[1,2]<=[2]}
+  %src = f32[8,8] parameter(1), sharding={devices=[1,2]<=[2]}
+  %zero = s32[] constant(0), sharding={replicated}
+  %six = s32[] constant(6), sharding={replicated}
+  %init = (s32[], f32[8,8], f32[8,8], s32[], s32[]) tuple(%zero, %dst, %src, %zero, %six),
+    sharding={{replicated}, {devices=[1,2]<=[2]}, {devices=[1,2]<=[2]}, {replicated}, {replicated}}
+  %w = (s32[], f32[8,8], f32[8,8], s32[], s32[]) while(%init), condition=cond, body=body,
+    sharding={{replicated}, {devices=[1,2]<=[2]}, {devices=[1,2]<=[2]}, {replicated}, {replicated}}
+  ROOT %res = f32[8,8] get-tuple-element(%w), index=1, sharding={devices=[1,2]<=[2]}
+}
+)hlo";
+  {
+    ASSERT_OK_AND_ASSIGN(auto module,
+                         PartitionAndCheckValues(kHlo, /*num_devices=*/2,
+                                                 /*reference_module=*/"",
+                                                 /*enable_enzyme_opt=*/true));
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllGather), 0);
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllToAll), 0);
+    EXPECT_EQ(NumOfInstructions(module.get(), HloOpcode::kAllReduce), 0);
+  }
+  {
+    // Without `xla_enable_enzyme_comms_opt` the constants are not sunk.
+    ASSERT_OK_AND_ASSIGN(
+        auto module,
+        PartitionComputation(kHlo, /*num_devices=*/2, SpmdPartitionerOptions(),
+                             /*enable_enzyme_opt=*/false));
+    EXPECT_GT(NumOfInstructions(module.get(), HloOpcode::kAllGather), 0);
+  }
+  {
+    // The body root is a call, so its operands are the inputs of the call
+    // rather than loop state that is passed through. The loop counter must
+    // stay a get-tuple-element in the condition.
+    constexpr absl::string_view kCallRootHlo = R"hlo(
+HloModule m
+
+next {
+  %i = s32[] parameter(0), sharding={replicated}
+  %x = f32[8] parameter(1), sharding={devices=[2]<=[2]}
+  %one = s32[] constant(1), sharding={replicated}
+  %next_i = s32[] add(%i, %one), sharding={replicated}
+  ROOT %out = (s32[], f32[8]) tuple(%next_i, %x),
+    sharding={{replicated}, {devices=[2]<=[2]}}
+}
+
+cond {
+  %p = (s32[], f32[8]) parameter(0),
+    sharding={{replicated}, {devices=[2]<=[2]}}
+  %i = s32[] get-tuple-element(%p), index=0, sharding={replicated}
+  %limit = s32[] constant(2), sharding={replicated}
+  ROOT %lt = pred[] compare(%i, %limit), direction=LT, sharding={replicated}
+}
+
+body {
+  %p = (s32[], f32[8]) parameter(0),
+    sharding={{replicated}, {devices=[2]<=[2]}}
+  %i = s32[] get-tuple-element(%p), index=0, sharding={replicated}
+  %x = f32[8] get-tuple-element(%p), index=1, sharding={devices=[2]<=[2]}
+  ROOT %out = (s32[], f32[8]) call(%i, %x), to_apply=next,
+    sharding={{replicated}, {devices=[2]<=[2]}}
+}
+
+ENTRY e {
+  %x = f32[8] parameter(0), sharding={devices=[2]<=[2]}
+  %zero = s32[] constant(0), sharding={replicated}
+  %init = (s32[], f32[8]) tuple(%zero, %x),
+    sharding={{replicated}, {devices=[2]<=[2]}}
+  %w = (s32[], f32[8]) while(%init), condition=cond, body=body,
+    sharding={{replicated}, {devices=[2]<=[2]}}
+  ROOT %res = f32[8] get-tuple-element(%w), index=1,
+    sharding={devices=[2]<=[2]}
+}
+)hlo";
+    ASSERT_OK_AND_ASSIGN(auto module,
+                         PartitionComputation(kCallRootHlo, /*num_devices=*/2,
+                                              SpmdPartitionerOptions(),
+                                              /*enable_enzyme_opt=*/true));
+    const HloInstruction* loop = nullptr;
+    for (const HloInstruction* inst :
+         module->entry_computation()->instructions()) {
+      if (inst->opcode() == HloOpcode::kWhile) {
+        loop = inst;
+      }
+    }
+    ASSERT_NE(loop, nullptr);
+    EXPECT_EQ(
+        NumOfInstructions(loop->while_condition(), HloOpcode::kGetTupleElement),
+        1);
+  }
+  {
+    // A while loop on an excluded execution thread is left untouched by
+    // constant sinking.
+    constexpr absl::string_view kExcludedThreadHlo = R"hlo(
+HloModule m
+
+other_cond {
+  %p = (s32[], s32[]) parameter(0)
+  %i = s32[] get-tuple-element(%p), index=0
+  %limit = s32[] constant(2)
+  ROOT %lt = pred[] compare(%i, %limit), direction=LT
+}, execution_thread="other"
+
+other_body {
+  %p = (s32[], s32[]) parameter(0)
+  %i = s32[] get-tuple-element(%p), index=0
+  %step = s32[] get-tuple-element(%p), index=1
+  %next_i = s32[] add(%i, %step)
+  ROOT %out = (s32[], s32[]) tuple(%next_i, %step)
+}, execution_thread="other"
+
+async_body {
+  %arg = s32[] parameter(0)
+  %one = s32[] constant(1)
+  %init = (s32[], s32[]) tuple(%arg, %one)
+  %w = (s32[], s32[]) while(%init), condition=other_cond, body=other_body
+  ROOT %res = s32[] get-tuple-element(%w), index=0
+}, execution_thread="other"
+
+ENTRY e {
+  %p0 = s32[] parameter(0), sharding={replicated}
+  %start = ((s32[]), s32[], u32[]) async-start(%p0),
+    async_execution_thread="other", calls=async_body,
+    sharding={{replicated}, {replicated}, {replicated}}
+  ROOT %done = s32[] async-done(%start), sharding={replicated}
+}
+)hlo";
+    const auto& [sharding_type, enable_rgv3] = GetParam();
+    HloModuleConfig config = GetModuleConfigForTest();
+    config.set_use_spmd_partitioning(true);
+    config.set_num_partitions(2);
+    config.set_use_shardy_partitioner(true);
+    config.mutable_debug_options().set_xla_enable_hlo_sharding_v3(
+        sharding_type == ShardingFormatPicker::ShardingType::kNamed);
+    config.mutable_debug_options().set_xla_enable_rgv3_materialization(
+        enable_rgv3);
+    config.mutable_debug_options().set_xla_enable_enzyme_comms_opt(true);
+    ASSERT_OK_AND_ASSIGN(
+        std::unique_ptr<VerifiedHloModule> module,
+        ParseAndReturnVerifiedModule(kExcludedThreadHlo, config));
+    ASSERT_OK(ShardingFormatPicker(sharding_type).Run(module.get()).status());
+    SpmdPartitionerOptions options;
+    options.allow_module_signature_change = true;
+    ASSERT_OK(SpmdPartitioner(
+                  /*num_partitions=*/2, /*num_replicas=*/1, options,
+                  GetDefaultCollectiveOpsCreator(/*num_partitions=*/2,
+                                                 /*num_replicas=*/1))
+                  .Run(module.get(), {HloInstruction::kMainExecutionThread})
+                  .status());
+    const HloInstruction* loop = FindInstruction(module.get(), "w");
+    ASSERT_NE(loop, nullptr);
+    EXPECT_EQ(NumOfInstructions(loop->while_body(), HloOpcode::kConstant), 0);
   }
 }
 

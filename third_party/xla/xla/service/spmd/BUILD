@@ -90,6 +90,7 @@ cc_library(
         "//xla/hlo/transforms/simplifiers:hlo_cse",
         "//xla/hlo/transforms/simplifiers:hlo_dce",
         "//xla/hlo/transforms/simplifiers:tuple_simplifier",
+        "//xla/hlo/transforms/simplifiers:while_loop_constant_sinking",
         "//xla/hlo/utils:hlo_query",
         "//xla/hlo/utils:hlo_sharding_util",
         "//xla/hlo/utils:sort_utils",

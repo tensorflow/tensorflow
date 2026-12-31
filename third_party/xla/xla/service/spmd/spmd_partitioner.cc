@@ -72,6 +72,7 @@ limitations under the License.
 #include "xla/hlo/transforms/simplifiers/hlo_cse.h"
 #include "xla/hlo/transforms/simplifiers/hlo_dce.h"
 #include "xla/hlo/transforms/simplifiers/tuple_simplifier.h"
+#include "xla/hlo/transforms/simplifiers/while_loop_constant_sinking.h"
 #include "xla/hlo/utils/hlo_query.h"
 #include "xla/hlo/utils/hlo_sharding_util.h"
 #include "xla/layout.h"
@@ -10021,9 +10022,29 @@ absl::StatusOr<bool> SpmdPartitioner::RunImpl(
   enable_rgv3_ =
       module->config().debug_options().xla_enable_rgv3_materialization();
   set_execution_threads(execution_threads);
+  bool changed = false;
+  if (module->config().debug_options().xla_enable_enzyme_comms_opt()) {
+    // A scalar constant passed through the loop state hides the constant
+    // slice and update offsets of the loop body, which are partitioned without
+    // gathering only when they are known. Only a tuple root passes loop state
+    // through unchanged; the operands of any other root are its inputs.
+    WhileLoopConstantSinking sinking(
+        /*sink_broadcast_of_constants=*/false,
+        /*sink_only_scalar_constants=*/true,
+        [&execution_threads](const HloInstruction&,
+                             const HloInstruction& body_gte) {
+          return HloInstruction::IsThreadIncluded(
+                     body_gte.parent()->execution_thread(),
+                     execution_threads) &&
+                 body_gte.parent()->root_instruction()->opcode() ==
+                     HloOpcode::kTuple;
+        });
+    ABSL_ASSIGN_OR_RETURN(changed, sinking.Run(module, execution_threads));
+  }
   ABSL_RETURN_IF_ERROR(PreprocessSharding(module, execution_threads));
-  ABSL_ASSIGN_OR_RETURN(bool changed,
+  ABSL_ASSIGN_OR_RETURN(bool call_sites_changed,
                    PreprocessCallSites(module, execution_threads));
+  changed |= call_sites_changed;
   ABSL_RETURN_IF_ERROR(PreprocessHlos(module, execution_threads));
 
   XLA_VLOG_LINES(1, SpmdLogger::ReportBeforePartition(
