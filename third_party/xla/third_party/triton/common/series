@@ -50,3 +50,4 @@ llvm_cl1040216775.patch
 llvm_cl1040711431.patch
 llvm_cl1015659422.patch
 gluon_simplify_cf_normal_region_simplification.patch
+transposed_narrow_load_upcast_smem.patch

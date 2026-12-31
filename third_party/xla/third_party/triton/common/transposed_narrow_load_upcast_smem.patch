@@ -1,0 +1,352 @@
+Keep small transposed narrow-load upcasts in SMEM for MMAv3/MMAv5.
+
+For transposed or column-major 8-bit -> f16/bf16 dot LHS operands
+(M-contiguous after load -> transpose -> cast), forcing an in-register
+dot_op layout on Hopper (MMAv3) or TMEM promotion on Blackwell (MMAv5)
+propagates a K-contiguous layout upstream through the cast and transpose,
+breaking coalescing into scalar 1-byte shared-memory loads.
+
+On small tiles (M <= 64 and <= 16 KB per CTA), keep these operands in
+transposed NVMMA shared memory so vector loads remain coalesced and tensor
+cores handle the transpose in hardware without crossing shared-memory
+occupancy cliffs on larger tiles.
+
+Remove once upstreamed.
+
+--- a/include/triton/Dialect/TritonGPU/Transforms/Utility.h
++++ b/include/triton/Dialect/TritonGPU/Transforms/Utility.h
+@@ -327,6 +327,14 @@ replaceUsesWithLocalLoad(OpBuilder &buil
+ // after converting loads into async loads.
+ bool comesFromLoadOrBlockArg(Value v);
+ 
++// Return true if the value is a small (M <= 64, <= 16 KB) M-contiguous
++// (order[0] == 0, e.g., transposed or column-major) upcast from an 8-bit load
++// to f16/bf16. Keeping such an operand in transposed NVMMA shared memory
++// preserves coalesced vector loads and uses MMA's hardware transpose instead of
++// hoisting a K-contiguous layout into scalar 1-byte SMEM loads, without
++// crossing SMEM occupancy cliffs on larger tiles.
++bool isTransposedNarrowLoadUpcast(Value v);
++
+ // For structured control flow ops, returns the values associated with the
+ // `resultIdx`th result.
+ SmallVector<Value> getTiedArgs(Operation *op, int resultIdx);
+
+--- a/lib/Dialect/TritonGPU/Transforms/AccelerateMatmul.cpp
++++ b/lib/Dialect/TritonGPU/Transforms/AccelerateMatmul.cpp
+@@ -568,7 +568,8 @@ public:
+     if (mmaResult.versionMajor == 3) {
+       auto eltType = cast<RankedTensorType>(a.getType()).getElementType();
+       bool allowTranspose = eltType.isF16() || eltType.isBF16();
+-      if (!aFromLoad) {
++      if (!aFromLoad &&
++          !(allowTranspose && isTransposedNarrowLoadUpcast(a))) {
+         int bitwidth = getElementTypeOrSelf(a).getIntOrFloatBitWidth();
+         a = convertDotOperandForMMA(a, 0, bitwidth, mmaResult.newRetType,
+                                     rewriter);
+
+--- a/lib/Dialect/TritonGPU/Transforms/Utility.cpp
++++ b/lib/Dialect/TritonGPU/Transforms/Utility.cpp
+@@ -1728,6 +1728,69 @@ bool comesFromLoadOrBlockArg(Value v) {
+           isa<LoadOp, DescriptorLoadLikeOpInterface>(v.getDefiningOp()));
+ }
+ 
++bool isTransposedNarrowLoadUpcast(Value v) {
++  // Strip outer layout conversions (e.g., to dot_op) to inspect the producer's
++  // natural layout.
++  while (auto cvtOp = v.getDefiningOp<ttg::ConvertLayoutOp>())
++    v = cvtOp.getSrc();
++
++  auto dstTy = dyn_cast<RankedTensorType>(v.getType());
++  if (!dstTy || dstTy.getRank() != 2)
++    return false;
++  Type dstElemTy = dstTy.getElementType();
++  if (!dstElemTy.isF16() && !dstElemTy.isBF16())
++    return false;
++  auto order = ttg::getOrderForMemory(dstTy);
++  if (order.size() != 2 || order[0] != 0)
++    return false;
++  // NVMMASharedEncodingAttr requires the contiguous dimension to cover at least
++  // a 16-byte shared-memory core.
++  auto shapePerCTA = ttg::getShapePerCTA(dstTy);
++  unsigned elemBitWidth = dstTy.getElementTypeBitWidth();
++  if (shapePerCTA[0] * elemBitWidth < 128)
++    return false;
++  // Cap the extra dequantized SMEM tile to M <= 64 and <= 16 KB so keeping LHS
++  // in SMEM avoids SMEM occupancy cliffs on large tiles (and preserves
++  // Blackwell's full-width 128-row 32x32b TMEM path).
++  constexpr int64_t kMaxTransposedUpcastM = 64;
++  constexpr int64_t kMaxTransposedUpcastSmemBytes = 16384;
++  if (shapePerCTA[0] > kMaxTransposedUpcastM ||
++      shapePerCTA[0] * shapePerCTA[1] * (elemBitWidth / 8) >
++          kMaxTransposedUpcastSmemBytes)
++    return false;
++
++  bool seenNarrowCast = false;
++  while (true) {
++    Operation *def = v.getDefiningOp();
++    if (!def)
++      break;
++    if (auto cvtOp = dyn_cast<ttg::ConvertLayoutOp>(def)) {
++      v = cvtOp.getSrc();
++      continue;
++    }
++    if (auto transOp = dyn_cast<tt::TransOp>(def)) {
++      v = transOp.getSrc();
++      continue;
++    }
++    if (def->hasTrait<OpTrait::MemDescViewTrait>()) {
++      v = def->getOperand(0);
++      continue;
++    }
++    if (isa<arith::SIToFPOp, arith::UIToFPOp, arith::ExtFOp, tt::FpToFpOp>(
++            def)) {
++      Value src = def->getOperand(0);
++      if (getElementTypeOrSelf(src).getIntOrFloatBitWidth() == 8)
++        seenNarrowCast = true;
++      v = src;
++      continue;
++    }
++    break;
++  }
++
++  return seenNarrowCast && v.getDefiningOp() &&
++         isa<LoadOp, DescriptorLoadLikeOpInterface>(v.getDefiningOp());
++}
++
+ SmallVector<Value> getTiedArgs(Operation *op, int resultIdx) {
+   if (auto forOp = dyn_cast<scf::ForOp>(op)) {
+     auto iterArg = forOp.getRegionIterArg(resultIdx);
+
+--- a/lib/Dialect/TritonNvidiaGPU/Transforms/PromoteLHSToTMem.cpp
++++ b/lib/Dialect/TritonNvidiaGPU/Transforms/PromoteLHSToTMem.cpp
+@@ -76,7 +76,8 @@ public:
+         isDistributedLayoutTMemCompatible(tcGen5MMAOp, srcType, lhsMemDescType);
+     Attribute newLayout = srcLayout;
+     if (!layoutTmemCompatible) {
+-      if (!comesFromLoadOrBlockArg(src) ||
++      if ((!comesFromLoadOrBlockArg(src) &&
++           !isTransposedNarrowLoadUpcast(src)) ||
+           triton::tools::getBoolEnv("ALLOW_LHS_TMEM_LAYOUT_CONVERSION")) {
+         newLayout = getLHSTMemLayout(tcGen5MMAOp, lhsMemDescType);
+       } else {
+
+--- a/test/TritonGPU/accelerate-matmul.mlir
++++ b/test/TritonGPU/accelerate-matmul.mlir
+@@ -1515,3 +1515,94 @@ module attributes {"ttg.num-ctas" = 2 : 
+     tt.return %d : tensor<128x256xf32, #blocked>
+   }
+ }
++
++// -----
++
++#blocked_t = #ttg.blocked<{sizePerThread = [1, 16], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
++#blocked_m = #ttg.blocked<{sizePerThread = [16, 1], threadsPerWarp = [8, 4], warpsPerCTA = [1, 4], order = [0, 1]}>
++#blocked_b = #ttg.blocked<{sizePerThread = [1, 8], threadsPerWarp = [2, 16], warpsPerCTA = [4, 1], order = [1, 0]}>
++#blocked_acc = #ttg.blocked<{sizePerThread = [4, 4], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
++// CHECK-DAG: #[[$SHARED_TRANS:.+]] = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = true, elementBitWidth = 16}>
++module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:90", "ttg.threads-per-warp" = 32 : i32} {
++  // Small (M <= 64, <= 16 KB) transposed i8 -> bf16 upcast stays in SMEM
++  // (WGMMA-SS) to preserve coalesced loads and use hardware transpose.
++  // CHECK-LABEL: @mmav3_transposed_i8_upcast_m64_smem
++  // CHECK: %[[CAST:.+]] = arith.sitofp
++  // CHECK: %[[A_SMEM:.+]] = ttg.local_alloc %[[CAST]] : (tensor<64x128xbf16, {{.*}}>) -> !ttg.memdesc<64x128xbf16, #[[$SHARED_TRANS]], #smem>
++  // CHECK: ttng.warp_group_dot %[[A_SMEM]],
++  tt.func public @mmav3_transposed_i8_upcast_m64_smem(
++      %a_desc: !tt.tensordesc<128x64xi8>,
++      %b_desc: !tt.tensordesc<128x32xbf16>,
++      %c: tensor<64x32xf32, #blocked_acc>) -> tensor<64x32xf32, #blocked_acc> {
++    %zero = arith.constant 0 : i32
++    %a_raw = tt.descriptor_load %a_desc[%zero, %zero] : !tt.tensordesc<128x64xi8> -> tensor<128x64xi8, #blocked_t>
++    %a_t = tt.trans %a_raw {order = array<i32: 1, 0>} : tensor<128x64xi8, #blocked_t> -> tensor<64x128xi8, #blocked_m>
++    %a_bf16 = arith.sitofp %a_t : tensor<64x128xi8, #blocked_m> to tensor<64x128xbf16, #blocked_m>
++    %ad = ttg.convert_layout %a_bf16 : tensor<64x128xbf16, #blocked_m> -> tensor<64x128xbf16, #ttg.dot_op<{opIdx = 0, parent = #blocked_acc}>>
++    %b = tt.descriptor_load %b_desc[%zero, %zero] : !tt.tensordesc<128x32xbf16> -> tensor<128x32xbf16, #blocked_b>
++    %bd = ttg.convert_layout %b : tensor<128x32xbf16, #blocked_b> -> tensor<128x32xbf16, #ttg.dot_op<{opIdx = 1, parent = #blocked_acc}>>
++    %d = tt.dot %ad, %bd, %c : tensor<64x128xbf16, #ttg.dot_op<{opIdx = 0, parent = #blocked_acc}>> * tensor<128x32xbf16, #ttg.dot_op<{opIdx = 1, parent = #blocked_acc}>> -> tensor<64x32xf32, #blocked_acc>
++    tt.return %d : tensor<64x32xf32, #blocked_acc>
++  }
++
++  // Larger M = 128 tile stays in registers (WGMMA-RS) to avoid SMEM occupancy
++  // cliffs.
++  // CHECK-LABEL: @mmav3_transposed_i8_upcast_m128_keeps_rs
++  // CHECK: arith.sitofp
++  // CHECK: %[[A_DOT:.+]] = ttg.convert_layout {{.*}} -> tensor<128x128xbf16, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 2}>>
++  // CHECK: ttng.warp_group_dot %[[A_DOT]],
++  tt.func public @mmav3_transposed_i8_upcast_m128_keeps_rs(
++      %a_desc: !tt.tensordesc<128x128xi8>,
++      %b_desc: !tt.tensordesc<128x32xbf16>,
++      %c: tensor<128x32xf32, #blocked_acc>) -> tensor<128x32xf32, #blocked_acc> {
++    %zero = arith.constant 0 : i32
++    %a_raw = tt.descriptor_load %a_desc[%zero, %zero] : !tt.tensordesc<128x128xi8> -> tensor<128x128xi8, #blocked_t>
++    %a_t = tt.trans %a_raw {order = array<i32: 1, 0>} : tensor<128x128xi8, #blocked_t> -> tensor<128x128xi8, #blocked_m>
++    %a_bf16 = arith.sitofp %a_t : tensor<128x128xi8, #blocked_m> to tensor<128x128xbf16, #blocked_m>
++    %ad = ttg.convert_layout %a_bf16 : tensor<128x128xbf16, #blocked_m> -> tensor<128x128xbf16, #ttg.dot_op<{opIdx = 0, parent = #blocked_acc}>>
++    %b = tt.descriptor_load %b_desc[%zero, %zero] : !tt.tensordesc<128x32xbf16> -> tensor<128x32xbf16, #blocked_b>
++    %bd = ttg.convert_layout %b : tensor<128x32xbf16, #blocked_b> -> tensor<128x32xbf16, #ttg.dot_op<{opIdx = 1, parent = #blocked_acc}>>
++    %d = tt.dot %ad, %bd, %c : tensor<128x128xbf16, #ttg.dot_op<{opIdx = 0, parent = #blocked_acc}>> * tensor<128x32xbf16, #ttg.dot_op<{opIdx = 1, parent = #blocked_acc}>> -> tensor<128x32xf32, #blocked_acc>
++    tt.return %d : tensor<128x32xf32, #blocked_acc>
++  }
++
++  // Transposed fp8 -> bf16 upcast (M = 64, 16 KB) also stays in SMEM.
++  // CHECK-LABEL: @mmav3_transposed_fp8_upcast_m64_smem
++  // CHECK: %[[CAST:.+]] = tt.fp_to_fp
++  // CHECK: %[[A_SMEM:.+]] = ttg.local_alloc %[[CAST]] : (tensor<64x128xbf16, {{.*}}>) -> !ttg.memdesc<64x128xbf16, #[[$SHARED_TRANS]], #smem>
++  // CHECK: ttng.warp_group_dot %[[A_SMEM]],
++  tt.func public @mmav3_transposed_fp8_upcast_m64_smem(
++      %a_desc: !tt.tensordesc<128x64xf8E4M3FN>,
++      %b_desc: !tt.tensordesc<128x32xbf16>,
++      %c: tensor<64x32xf32, #blocked_acc>) -> tensor<64x32xf32, #blocked_acc> {
++    %zero = arith.constant 0 : i32
++    %a_raw = tt.descriptor_load %a_desc[%zero, %zero] : !tt.tensordesc<128x64xf8E4M3FN> -> tensor<128x64xf8E4M3FN, #blocked_t>
++    %a_t = tt.trans %a_raw {order = array<i32: 1, 0>} : tensor<128x64xf8E4M3FN, #blocked_t> -> tensor<64x128xf8E4M3FN, #blocked_m>
++    %a_bf16 = tt.fp_to_fp %a_t : tensor<64x128xf8E4M3FN, #blocked_m> -> tensor<64x128xbf16, #blocked_m>
++    %ad = ttg.convert_layout %a_bf16 : tensor<64x128xbf16, #blocked_m> -> tensor<64x128xbf16, #ttg.dot_op<{opIdx = 0, parent = #blocked_acc}>>
++    %b = tt.descriptor_load %b_desc[%zero, %zero] : !tt.tensordesc<128x32xbf16> -> tensor<128x32xbf16, #blocked_b>
++    %bd = ttg.convert_layout %b : tensor<128x32xbf16, #blocked_b> -> tensor<128x32xbf16, #ttg.dot_op<{opIdx = 1, parent = #blocked_acc}>>
++    %d = tt.dot %ad, %bd, %c : tensor<64x128xbf16, #ttg.dot_op<{opIdx = 0, parent = #blocked_acc}>> * tensor<128x32xbf16, #ttg.dot_op<{opIdx = 1, parent = #blocked_acc}>> -> tensor<64x32xf32, #blocked_acc>
++    tt.return %d : tensor<64x32xf32, #blocked_acc>
++  }
++
++  // Tile exceeding the 16 KB SMEM cap (64x256 bf16 = 32 KB) stays in registers.
++  // CHECK-LABEL: @mmav3_transposed_i8_upcast_m64_k256_keeps_rs
++  // CHECK: arith.sitofp
++  // CHECK: %[[A_DOT:.+]] = ttg.convert_layout {{.*}} -> tensor<64x256xbf16, #ttg.dot_op<{opIdx = 0, parent = #mma, kWidth = 2}>>
++  // CHECK: ttng.warp_group_dot %[[A_DOT]],
++  tt.func public @mmav3_transposed_i8_upcast_m64_k256_keeps_rs(
++      %a_desc: !tt.tensordesc<256x64xi8>,
++      %b_desc: !tt.tensordesc<256x32xbf16>,
++      %c: tensor<64x32xf32, #blocked_acc>) -> tensor<64x32xf32, #blocked_acc> {
++    %zero = arith.constant 0 : i32
++    %a_raw = tt.descriptor_load %a_desc[%zero, %zero] : !tt.tensordesc<256x64xi8> -> tensor<256x64xi8, #blocked_t>
++    %a_t = tt.trans %a_raw {order = array<i32: 1, 0>} : tensor<256x64xi8, #blocked_t> -> tensor<64x256xi8, #blocked_m>
++    %a_bf16 = arith.sitofp %a_t : tensor<64x256xi8, #blocked_m> to tensor<64x256xbf16, #blocked_m>
++    %ad = ttg.convert_layout %a_bf16 : tensor<64x256xbf16, #blocked_m> -> tensor<64x256xbf16, #ttg.dot_op<{opIdx = 0, parent = #blocked_acc}>>
++    %b = tt.descriptor_load %b_desc[%zero, %zero] : !tt.tensordesc<256x32xbf16> -> tensor<256x32xbf16, #blocked_b>
++    %bd = ttg.convert_layout %b : tensor<256x32xbf16, #blocked_b> -> tensor<256x32xbf16, #ttg.dot_op<{opIdx = 1, parent = #blocked_acc}>>
++    %d = tt.dot %ad, %bd, %c : tensor<64x256xbf16, #ttg.dot_op<{opIdx = 0, parent = #blocked_acc}>> * tensor<256x32xbf16, #ttg.dot_op<{opIdx = 1, parent = #blocked_acc}>> -> tensor<64x32xf32, #blocked_acc>
++    tt.return %d : tensor<64x32xf32, #blocked_acc>
++  }
++}
+
+--- a/test/TritonGPU/promote-lhs-to-tmem.mlir
++++ b/test/TritonGPU/promote-lhs-to-tmem.mlir
+@@ -168,3 +168,118 @@ module attributes {"ttg.num-ctas" = 2 : 
+     tt.return
+   }
+ }
++
++// -----
++
++#blocked_t = #ttg.blocked<{sizePerThread = [1, 16], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0]}>
++#blocked_m = #ttg.blocked<{sizePerThread = [16, 1], threadsPerWarp = [8, 4], warpsPerCTA = [1, 4], order = [0, 1]}>
++#shared_a = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = true, elementBitWidth = 16}>
++#shared_b = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = true, elementBitWidth = 16}>
++#acc64 = #ttng.tensor_memory_encoding<blockM = 64, blockN = 32, colStride = 1>
++#acc128 = #ttng.tensor_memory_encoding<blockM = 128, blockN = 32, colStride = 1>
++module attributes {"ttg.num-ctas" = 1 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100", "ttg.threads-per-warp" = 32 : i32} {
++  // For blockM = 64 transposed i8 -> bf16 upcast, keep LHS in SMEM instead of
++  // promoting to TMEM (avoids scalar ld.shared.b8 and 16x32bx2 TMEM stores).
++  // CHECK-LABEL: @dont_promote_transposed_i8_upcast_m64
++  // CHECK: %[[A_SH:.+]] = ttg.local_alloc
++  // CHECK-NOT: ttng.tmem_alloc
++  // CHECK: ttng.tc_gen5_mma %[[A_SH]],
++  tt.func public @dont_promote_transposed_i8_upcast_m64(
++      %a_desc: !tt.tensordesc<128x64xi8>,
++      %b: !ttg.memdesc<128x32xbf16, #shared_b, #ttg.shared_memory>,
++      %d: !ttg.memdesc<64x32xf32, #acc64, #ttng.tensor_memory, mutable>) {
++    %zero = arith.constant 0 : i32
++    %true = arith.constant true
++    %a_raw = tt.descriptor_load %a_desc[%zero, %zero] : !tt.tensordesc<128x64xi8> -> tensor<128x64xi8, #blocked_t>
++    %a_t = tt.trans %a_raw {order = array<i32: 1, 0>} : tensor<128x64xi8, #blocked_t> -> tensor<64x128xi8, #blocked_m>
++    %a_bf16 = arith.sitofp %a_t : tensor<64x128xi8, #blocked_m> to tensor<64x128xbf16, #blocked_m>
++    %a_sh = ttg.local_alloc %a_bf16 : (tensor<64x128xbf16, #blocked_m>) -> !ttg.memdesc<64x128xbf16, #shared_a, #ttg.shared_memory>
++    ttng.tc_gen5_mma %a_sh, %b, %d, %true, %true : !ttg.memdesc<64x128xbf16, #shared_a, #ttg.shared_memory>, !ttg.memdesc<128x32xbf16, #shared_b, #ttg.shared_memory>, !ttg.memdesc<64x32xf32, #acc64, #ttng.tensor_memory, mutable>
++    tt.return
++  }
++
++  // For blockM = 128, keep TMEM promotion to preserve full-width 32x32b TMEM
++  // stores and avoid SMEM occupancy drops.
++  // CHECK-LABEL: @promote_transposed_i8_upcast_m128
++  // CHECK: %[[A_TMEM:.+]] = ttng.tmem_alloc
++  // CHECK: ttng.tc_gen5_mma %[[A_TMEM]],
++  tt.func public @promote_transposed_i8_upcast_m128(
++      %a_desc: !tt.tensordesc<128x128xi8>,
++      %b: !ttg.memdesc<128x32xbf16, #shared_b, #ttg.shared_memory>,
++      %d: !ttg.memdesc<128x32xf32, #acc128, #ttng.tensor_memory, mutable>) {
++    %zero = arith.constant 0 : i32
++    %true = arith.constant true
++    %a_raw = tt.descriptor_load %a_desc[%zero, %zero] : !tt.tensordesc<128x128xi8> -> tensor<128x128xi8, #blocked_t>
++    %a_t = tt.trans %a_raw {order = array<i32: 1, 0>} : tensor<128x128xi8, #blocked_t> -> tensor<128x128xi8, #blocked_m>
++    %a_bf16 = arith.sitofp %a_t : tensor<128x128xi8, #blocked_m> to tensor<128x128xbf16, #blocked_m>
++    %a_sh = ttg.local_alloc %a_bf16 : (tensor<128x128xbf16, #blocked_m>) -> !ttg.memdesc<128x128xbf16, #shared_a, #ttg.shared_memory>
++    ttng.tc_gen5_mma %a_sh, %b, %d, %true, %true : !ttg.memdesc<128x128xbf16, #shared_a, #ttg.shared_memory>, !ttg.memdesc<128x32xbf16, #shared_b, #ttg.shared_memory>, !ttg.memdesc<128x32xf32, #acc128, #ttng.tensor_memory, mutable>
++    tt.return
++  }
++
++  // For blockM = 64 transposed fp8 -> bf16 upcast (16 KB), keep LHS in SMEM.
++  // CHECK-LABEL: @dont_promote_transposed_fp8_upcast_m64
++  // CHECK: %[[A_SH:.+]] = ttg.local_alloc
++  // CHECK-NOT: ttng.tmem_alloc
++  // CHECK: ttng.tc_gen5_mma %[[A_SH]],
++  tt.func public @dont_promote_transposed_fp8_upcast_m64(
++      %a_desc: !tt.tensordesc<128x64xf8E4M3FN>,
++      %b: !ttg.memdesc<128x32xbf16, #shared_b, #ttg.shared_memory>,
++      %d: !ttg.memdesc<64x32xf32, #acc64, #ttng.tensor_memory, mutable>) {
++    %zero = arith.constant 0 : i32
++    %true = arith.constant true
++    %a_raw = tt.descriptor_load %a_desc[%zero, %zero] : !tt.tensordesc<128x64xf8E4M3FN> -> tensor<128x64xf8E4M3FN, #blocked_t>
++    %a_t = tt.trans %a_raw {order = array<i32: 1, 0>} : tensor<128x64xf8E4M3FN, #blocked_t> -> tensor<64x128xf8E4M3FN, #blocked_m>
++    %a_bf16 = tt.fp_to_fp %a_t : tensor<64x128xf8E4M3FN, #blocked_m> -> tensor<64x128xbf16, #blocked_m>
++    %a_sh = ttg.local_alloc %a_bf16 : (tensor<64x128xbf16, #blocked_m>) -> !ttg.memdesc<64x128xbf16, #shared_a, #ttg.shared_memory>
++    ttng.tc_gen5_mma %a_sh, %b, %d, %true, %true : !ttg.memdesc<64x128xbf16, #shared_a, #ttg.shared_memory>, !ttg.memdesc<128x32xbf16, #shared_b, #ttg.shared_memory>, !ttg.memdesc<64x32xf32, #acc64, #ttng.tensor_memory, mutable>
++    tt.return
++  }
++
++  // Tile exceeding the 16 KB SMEM cap (64x256 bf16 = 32 KB) keeps TMEM
++  // promotion.
++  // CHECK-LABEL: @promote_transposed_i8_upcast_m64_k256
++  // CHECK: %[[A_TMEM:.+]] = ttng.tmem_alloc
++  // CHECK: ttng.tc_gen5_mma %[[A_TMEM]],
++  tt.func public @promote_transposed_i8_upcast_m64_k256(
++      %a_desc: !tt.tensordesc<256x64xi8>,
++      %b: !ttg.memdesc<256x32xbf16, #shared_b, #ttg.shared_memory>,
++      %d: !ttg.memdesc<64x32xf32, #acc64, #ttng.tensor_memory, mutable>) {
++    %zero = arith.constant 0 : i32
++    %true = arith.constant true
++    %a_raw = tt.descriptor_load %a_desc[%zero, %zero] : !tt.tensordesc<256x64xi8> -> tensor<256x64xi8, #blocked_t>
++    %a_t = tt.trans %a_raw {order = array<i32: 1, 0>} : tensor<256x64xi8, #blocked_t> -> tensor<64x256xi8, #blocked_m>
++    %a_bf16 = arith.sitofp %a_t : tensor<64x256xi8, #blocked_m> to tensor<64x256xbf16, #blocked_m>
++    %a_sh = ttg.local_alloc %a_bf16 : (tensor<64x256xbf16, #blocked_m>) -> !ttg.memdesc<64x256xbf16, #shared_a, #ttg.shared_memory>
++    ttng.tc_gen5_mma %a_sh, %b, %d, %true, %true : !ttg.memdesc<64x256xbf16, #shared_a, #ttg.shared_memory>, !ttg.memdesc<256x32xbf16, #shared_b, #ttg.shared_memory>, !ttg.memdesc<64x32xf32, #acc64, #ttng.tensor_memory, mutable>
++    tt.return
++  }
++}
++
++// -----
++
++#blocked_t_2cta = #ttg.blocked<{sizePerThread = [1, 16], threadsPerWarp = [4, 8], warpsPerCTA = [4, 1], order = [1, 0], CGALayout = [[0, 1]]}>
++#blocked_m_2cta = #ttg.blocked<{sizePerThread = [16, 1], threadsPerWarp = [8, 4], warpsPerCTA = [1, 4], order = [0, 1], CGALayout = [[1, 0]]}>
++#shared_a_2cta = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = true, elementBitWidth = 16, CGALayout = [[1, 0]]}>
++#shared_b_2cta = #ttg.nvmma_shared<{swizzlingByteWidth = 128, transposed = true, elementBitWidth = 16, CGALayout = [[0, 1]]}>
++#acc64_2cta = #ttng.tensor_memory_encoding<blockM = 64, blockN = 64, colStride = 1, CGALayout = [[1, 0]], twoCTAs = true>
++module attributes {"ttg.num-ctas" = 2 : i32, "ttg.num-warps" = 4 : i32, ttg.target = "cuda:100", "ttg.threads-per-warp" = 32 : i32} {
++  // Two-CTA blockM = 64 (128x128 split to 64x128 per CTA = 16 KB) stays in SMEM.
++  // CHECK-LABEL: @dont_promote_transposed_i8_upcast_two_ctas_m64
++  // CHECK: %[[A_SH:.+]] = ttg.local_alloc
++  // CHECK-NOT: ttng.tmem_alloc
++  // CHECK: ttng.tc_gen5_mma %[[A_SH]],
++  tt.func public @dont_promote_transposed_i8_upcast_two_ctas_m64(
++      %a_desc: !tt.tensordesc<128x128xi8>,
++      %b: !ttg.memdesc<128x64xbf16, #shared_b_2cta, #ttg.shared_memory>,
++      %d: !ttg.memdesc<128x64xf32, #acc64_2cta, #ttng.tensor_memory, mutable>) {
++    %zero = arith.constant 0 : i32
++    %true = arith.constant true
++    %a_raw = tt.descriptor_load %a_desc[%zero, %zero] : !tt.tensordesc<128x128xi8> -> tensor<128x128xi8, #blocked_t_2cta>
++    %a_t = tt.trans %a_raw {order = array<i32: 1, 0>} : tensor<128x128xi8, #blocked_t_2cta> -> tensor<128x128xi8, #blocked_m_2cta>
++    %a_bf16 = arith.sitofp %a_t : tensor<128x128xi8, #blocked_m_2cta> to tensor<128x128xbf16, #blocked_m_2cta>
++    %a_sh = ttg.local_alloc %a_bf16 : (tensor<128x128xbf16, #blocked_m_2cta>) -> !ttg.memdesc<128x128xbf16, #shared_a_2cta, #ttg.shared_memory>
++    ttng.tc_gen5_mma %a_sh, %b, %d, %true, %true {two_ctas} : !ttg.memdesc<128x128xbf16, #shared_a_2cta, #ttg.shared_memory>, !ttg.memdesc<128x64xbf16, #shared_b_2cta, #ttg.shared_memory>, !ttg.memdesc<128x64xf32, #acc64_2cta, #ttng.tensor_memory, mutable>
++    tt.return
++  }
++}
+
