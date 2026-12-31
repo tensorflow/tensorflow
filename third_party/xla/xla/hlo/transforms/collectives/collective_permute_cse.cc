@@ -567,6 +567,11 @@ absl::StatusOr<bool> CollectivePermuteCSE::RunImpl(
         auto b_pairs = b->source_target_pairs();
         absl::c_sort(b_pairs);
 
+        // With a channel id the pairs name partitions, without one they name
+        // replicas: such permutes do not move the same data.
+        if (a->channel_id().has_value() != b->channel_id().has_value()) {
+          continue;
+        }
         if (a_pairs != b_pairs) {
           continue;
         }
@@ -802,7 +807,8 @@ absl::StatusOr<bool> CollectivePermuteCSE::RunImpl(
           }
           auto b_pairs = b->source_target_pairs();
           absl::c_sort(b_pairs);
-          if (a_pairs != b_pairs) {
+          if (a_pairs != b_pairs ||
+              a->channel_id().has_value() != b->channel_id().has_value()) {
             continue;
           }
           PermuteWindow wb = ResolveWindow(b->mutable_operand(0));

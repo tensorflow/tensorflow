@@ -397,6 +397,24 @@ ENTRY entry {
   CheckCollectivePermuteCSE(hlo_string, std::nullopt);
 }
 
+TEST_F(CollectivePermuteCSETest,
+       DoesNotMergeCrossPartitionWithCrossReplicaOfSameOperand) {
+  const absl::string_view hlo_string = R"(
+HloModule module
+
+ENTRY entry {
+  x = f32[4,10] parameter(0)
+  cp_partition = f32[4,10] collective-permute(x), channel_id=1, source_target_pairs={{0,1},{1,0}}
+  cp_replica = f32[4,10] collective-permute(x), source_target_pairs={{0,1},{1,0}}
+  ROOT root = (f32[4,10], f32[4,10]) tuple(cp_partition, cp_replica)
+}
+)";
+  CheckCollectivePermuteCSE(hlo_string, std::nullopt,
+                            /*enable_enzyme_comms_opt=*/false);
+  CheckCollectivePermuteCSE(hlo_string, std::nullopt,
+                            /*enable_enzyme_comms_opt=*/true);
+}
+
 TEST_F(CollectivePermuteCSETest, PairedHiLoSlicesFromX64SplitFused) {
   const absl::string_view hlo_string = R"(
 HloModule module
@@ -421,6 +439,26 @@ ENTRY entry {
 // CHECK: ROOT {{.*}} tuple(%[[A]], %[[B]])
 )";
   CheckCollectivePermuteCSE(hlo_string, expected,
+                            /*enable_enzyme_comms_opt=*/true);
+}
+
+TEST_F(CollectivePermuteCSETest,
+       PairedHiLoSlicesNotFusedAcrossPartitionsAndReplicas) {
+  const absl::string_view hlo_string = R"(
+HloModule module
+
+ENTRY entry {
+  p0 = u64[4,100] parameter(0)
+  lo = f32[4,100] custom-call(p0), custom_call_target="X64SplitLow"
+  hi = f32[4,100] custom-call(p0), custom_call_target="X64SplitHigh"
+  s_lo = f32[4,2] slice(lo), slice={[0:4], [0:2]}
+  s_hi = f32[4,2] slice(hi), slice={[0:4], [0:2]}
+  c_lo = f32[4,2] collective-permute(s_lo), channel_id=1, source_target_pairs={{0,1}}
+  c_hi = f32[4,2] collective-permute(s_hi), source_target_pairs={{0,1}}
+  ROOT root = (f32[4,2], f32[4,2]) tuple(c_lo, c_hi)
+}
+)";
+  CheckCollectivePermuteCSE(hlo_string, std::nullopt,
                             /*enable_enzyme_comms_opt=*/true);
 }
 
