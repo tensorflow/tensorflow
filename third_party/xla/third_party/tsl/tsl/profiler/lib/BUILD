@@ -72,9 +72,23 @@ cc_library(
         ":profiler_interface",
         "//tsl/profiler/protobuf:xplane_proto_cc",
         "@com_google_absl//absl/status",
+        "@com_google_absl//absl/strings:string_view",
         "@xla//xla/tsl/platform:errors",
         "@xla//xla/tsl/platform:logging",
         "@xla//xla/tsl/platform:status",
+    ],
+)
+
+tsl_cc_test(
+    name = "profiler_controller_test",
+    srcs = ["profiler_controller_test.cc"],
+    deps = [
+        ":fake_streaming_profiler",
+        ":profiler_controller",
+        ":profiler_interface",
+        "@com_google_absl//absl/status",
+        "@com_google_googletest//:gtest_main",
+        "@xla//xla/tsl/platform:test",
     ],
 )
 
@@ -158,6 +172,35 @@ cc_library(
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+    ],
+)
+
+tsl_cc_test(
+    name = "profiler_interface_test",
+    srcs = ["profiler_interface_test.cc"],
+    deps = [
+        ":profiler_interface",
+        "//tsl/profiler/protobuf:xplane_proto_cc",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_googletest//:gtest_main",
+        "@xla//xla/tsl/platform:test",
+    ],
+)
+
+cc_library(
+    name = "fake_streaming_profiler",
+    testonly = True,
+    hdrs = ["fake_streaming_profiler.h"],
+    copts = tf_profiler_copts(),
+    visibility = ["//visibility:private"],
+    deps = [
+        ":profiler_interface",
+        "//tsl/profiler/protobuf:xplane_proto_cc",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings:string_view",
     ],
 )
 
@@ -197,6 +240,7 @@ tsl_cc_test(
     srcs = ["continuous_profiler_orchestrator_test.cc"],
     deps = [
         ":continuous_profiler_orchestrator",
+        ":fake_streaming_profiler",
         ":profiler_interface",
         "//tsl/profiler/protobuf:xplane_proto_cc",
         "@com_google_absl//absl/status",
@@ -204,6 +248,7 @@ tsl_cc_test(
         "@com_google_absl//absl/synchronization",
         "@com_google_absl//absl/time",
         "@com_google_googletest//:gtest_main",
+        "@xla//xla/tsl/platform:env",
         "@xla//xla/tsl/platform:test",
     ],
 )
@@ -221,6 +266,7 @@ cc_library(
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
         "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
         "@xla//xla/tsl/platform:logging",
     ],
 )
@@ -269,6 +315,7 @@ cc_library(
         "//tsl/platform:thread_annotations",
         "//tsl/profiler/protobuf:profiler_options_proto_cc",
         "//tsl/profiler/protobuf:xplane_proto_cc",
+        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/synchronization",
         "@xla//xla/tsl/platform:errors",
@@ -297,6 +344,7 @@ cc_library(
         "//tsl/platform:thread_annotations",
         "//tsl/profiler/protobuf:profiler_options_proto_cc",
         "//tsl/profiler/protobuf:xplane_proto_cc",
+        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/memory",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/synchronization",
@@ -320,6 +368,27 @@ cc_library(
         "@xla//xla/tsl/profiler/utils:time_utils",
     ]),
     alwayslink = True,
+)
+
+tsl_cc_test(
+    name = "profiler_session_test",
+    srcs = ["profiler_session_test.cc"],
+    deps = [
+        ":fake_streaming_profiler",
+        ":profiler_factory",
+        ":profiler_interface",
+        ":profiler_session",
+        "//tsl/profiler/protobuf:profiler_options_proto_cc",
+        "//tsl/profiler/protobuf:xplane_proto_cc",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:status_matchers",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/time",
+        "@com_google_googletest//:gtest_main",
+        "@xla//xla/tsl/platform:test",
+        "@xla//xla/tsl/profiler/utils:time_utils",
+        "@xla//xla/tsl/profiler/utils:timestamp_utils",
+    ],
 )
 
 cc_library(
@@ -475,9 +544,29 @@ cc_library(
     deps = [
         ":profiler_interface",
         "//tsl/profiler/protobuf:xplane_proto_cc",
+        "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
+        "@com_google_absl//absl/synchronization",
         "@xla//xla/tsl/platform:logging",
+    ],
+)
+
+tsl_cc_test(
+    name = "profiler_collection_test",
+    srcs = ["profiler_collection_test.cc"],
+    deps = [
+        ":fake_streaming_profiler",
+        ":profiler_collection",
+        ":profiler_controller",
+        ":profiler_interface",
+        "//tsl/profiler/protobuf:xplane_proto_cc",
+        "@com_google_absl//absl/status",
+        "@com_google_absl//absl/status:statusor",
+        "@com_google_googletest//:gtest_main",
+        "@xla//xla/tsl/platform:test",
     ],
 )
 
@@ -513,10 +602,11 @@ cc_library(
         "@com_google_absl//absl/base:core_headers",
         "@com_google_absl//absl/status",
         "@com_google_absl//absl/status:statusor",
+        "@com_google_absl//absl/strings",
+        "@com_google_absl//absl/strings:string_view",
         "@com_google_absl//absl/synchronization",
         "@com_google_absl//absl/time",
         "@xla//xla/tsl/platform:env",
-        "@xla//xla/tsl/platform:errors",
         "@xla//xla/tsl/platform:logging",
     ],
 )
