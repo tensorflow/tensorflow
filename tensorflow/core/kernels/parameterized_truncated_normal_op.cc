@@ -30,6 +30,7 @@ limitations under the License.
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/strings/str_cat.h"
+#include "absl/synchronization/mutex.h"
 #include "Eigen/Core"  // from @eigen_archive  // IWYU pragma: keep
 #include "unsupported/Eigen/CXX11/Tensor"  // from @eigen_archive  // IWYU pragma: keep
 #include "xla/tsl/lib/random/philox_random.h"
@@ -78,8 +79,19 @@ struct TruncatedNormalFunctor<CPUDevice, T> {
     const T kStdDevsInsideBoundsToUseRandnSampler = T(1.3);
     auto worker_threads = *(ctx->device()->tensorflow_cpu_worker_threads());
 
-    auto do_work = [samples_per_batch, num_elements, &ctx, &means, &stddevs,
-                    &minvals, &maxvals, &gen, &output,
+    // Shard() runs do_work concurrently on multiple threads, but
+    // OpKernelContext::SetStatus() is not thread-safe. Record failures from the
+    // workers under a mutex and report them on this thread once Shard()
+    // returns. Shard() joins all workers, so no lock is needed after it.
+    absl::Mutex status_mu;
+    absl::Status status;
+    auto set_status = [&status_mu, &status](const absl::Status& s) {
+      absl::MutexLock l(status_mu);
+      status.Update(s);
+    };
+
+    auto do_work = [samples_per_batch, num_elements, &set_status, &means,
+                    &stddevs, &minvals, &maxvals, &gen, &output,
                     kStdDevsInsideBoundsToUseRandnSampler](
                        int64_t start_batch, int64_t limit_batch) {
       // Capturing "gen" by-value would only make a copy for the _shared_
@@ -117,11 +129,12 @@ struct TruncatedNormalFunctor<CPUDevice, T> {
         int64_t sample = b * samples_per_batch;
 
         // On GPU, this check will just fill samples with NAN if it fails.
-        OP_REQUIRES(ctx,
-                    stddev > T(0) && minval < maxval &&
-                        (Eigen::numext::isfinite(minval) ||
-                         Eigen::numext::isfinite(maxval)),
-                    absl::InvalidArgumentError("Invalid parameters"));
+        if (!(stddev > T(0) && minval < maxval &&
+              (Eigen::numext::isfinite(minval) ||
+               Eigen::numext::isfinite(maxval)))) {
+          set_status(absl::InvalidArgumentError("Invalid parameters"));
+          return;
+        }
 
         int num_iterations = 0;
 
@@ -184,7 +197,7 @@ struct TruncatedNormalFunctor<CPUDevice, T> {
                              << "exceeded maximum iterations for "
                              << "normMin=" << normMin << " normMax=" << normMax
                              << " kMaxIterations=" << kMaxIterations;
-                  ctx->SetStatus(absl::InternalError(
+                  set_status(absl::InternalError(
                       "TruncatedNormal randn rejection sampler failed to accept"
                       " a sample."));
                   return;
@@ -224,7 +237,7 @@ struct TruncatedNormalFunctor<CPUDevice, T> {
                   LOG(ERROR) << "TruncatedNormal uniform rejection sampler "
                              << "exceeded max iterations. Sample may contain "
                              << "outliers.";
-                  ctx->SetStatus(absl::InternalError(
+                  set_status(absl::InternalError(
                       "TruncatedNormal uniform rejection sampler failed to "
                       " accept a sample."));
                   return;
@@ -264,7 +277,7 @@ struct TruncatedNormalFunctor<CPUDevice, T> {
                   LOG(ERROR) << "TruncatedNormal exponential distribution "
                              << "rejection sampler exceeds max iterations. "
                              << "Sample may contain outliers.";
-                  ctx->SetStatus(absl::InternalError(
+                  set_status(absl::InternalError(
                       "TruncatedNormal exponential distribution rejection"
                       " sampler failed to accept a sample."));
                   return;
@@ -319,6 +332,7 @@ struct TruncatedNormalFunctor<CPUDevice, T> {
         batchInitCost + uniformRejectionSamplingCost * 2 * samples_per_batch;
     Shard(worker_threads.num_threads, worker_threads.workers, num_batches,
           batchCost, do_work);
+    OP_REQUIRES_OK(ctx, status);
   }
 };
 
@@ -343,7 +357,18 @@ struct TruncatedNormalFunctorV2<CPUDevice, T> {
     const T kStdDevsInsideBoundsToUseRandnSampler = T(1.3);
     auto worker_threads = *(ctx->device()->tensorflow_cpu_worker_threads());
 
-    auto do_work = [num_batches, samples_per_batch, &ctx, &bcast, &means,
+    // Shard() runs do_work concurrently on multiple threads, but
+    // OpKernelContext::SetStatus() is not thread-safe. Record failures from the
+    // workers under a mutex and report them on this thread once Shard()
+    // returns. Shard() joins all workers, so no lock is needed after it.
+    absl::Mutex status_mu;
+    absl::Status status;
+    auto set_status = [&status_mu, &status](const absl::Status& s) {
+      absl::MutexLock l(status_mu);
+      status.Update(s);
+    };
+
+    auto do_work = [num_batches, samples_per_batch, &set_status, &bcast, &means,
                     &stddevs, &minvals, &maxvals, &gen, &output,
                     kStdDevsInsideBoundsToUseRandnSampler](
                        int64_t start_output, int64_t limit_output) {
@@ -402,11 +427,12 @@ struct TruncatedNormalFunctorV2<CPUDevice, T> {
         }
 
         // On GPU, this check will just fill samples with NAN if it fails.
-        OP_REQUIRES(ctx,
-                    stddev > T(0) && minval < maxval &&
-                        (Eigen::numext::isfinite(minval) ||
-                         Eigen::numext::isfinite(maxval)),
-                    absl::InvalidArgumentError("Invalid parameters"));
+        if (!(stddev > T(0) && minval < maxval &&
+              (Eigen::numext::isfinite(minval) ||
+               Eigen::numext::isfinite(maxval)))) {
+          set_status(absl::InvalidArgumentError("Invalid parameters"));
+          return;
+        }
 
         int num_iterations = 0;
 
@@ -471,7 +497,7 @@ struct TruncatedNormalFunctorV2<CPUDevice, T> {
                              << "exceeded maximum iterations for "
                              << "normMin=" << normMin << " normMax=" << normMax
                              << " kMaxIterations=" << kMaxIterations;
-                  ctx->SetStatus(absl::InternalError(
+                  set_status(absl::InternalError(
                       "TruncatedNormal randn rejection sampler failed to accept"
                       " a sample."));
                   return;
@@ -510,7 +536,7 @@ struct TruncatedNormalFunctorV2<CPUDevice, T> {
                   LOG(ERROR) << "TruncatedNormal uniform rejection sampler "
                              << "exceeded max iterations. Sample may contain "
                              << "outliers.";
-                  ctx->SetStatus(absl::InternalError(
+                  set_status(absl::InternalError(
                       "TruncatedNormal uniform rejection sampler failed to "
                       " accept a sample."));
                   return;
@@ -554,7 +580,7 @@ struct TruncatedNormalFunctorV2<CPUDevice, T> {
                   LOG(ERROR) << "TruncatedNormal exponential distribution "
                              << "rejection sampler exceeds max iterations. "
                              << "Sample may contain outliers.";
-                  ctx->SetStatus(absl::InternalError(
+                  set_status(absl::InternalError(
                       "TruncatedNormal exponential distribution rejection"
                       " sampler failed to accept a sample."));
                   return;
@@ -611,6 +637,7 @@ struct TruncatedNormalFunctorV2<CPUDevice, T> {
     const int64_t batchCost = batchInitCost + uniformRejectionSamplingCost * 2;
     Shard(worker_threads.num_threads, worker_threads.workers, num_elements,
           batchCost, do_work);
+    OP_REQUIRES_OK(ctx, status);
   }
 };
 
