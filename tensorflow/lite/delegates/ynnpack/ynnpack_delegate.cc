@@ -32,6 +32,7 @@ limitations under the License.
 #include "tensorflow/lite/core/c/common.h"
 #include "tensorflow/lite/core/subgraph.h"
 #include "tensorflow/lite/delegates/ynnpack/attention.h"
+#include "tensorflow/lite/delegates/ynnpack/cache_update.h"
 #include "tensorflow/lite/delegates/ynnpack/copy.h"
 #include "tensorflow/lite/delegates/ynnpack/dot.h"
 #include "tensorflow/lite/delegates/ynnpack/elementwise.h"
@@ -602,6 +603,8 @@ class YNNPackDelegate {
     } else if (ClassifyGatedDeltaOp(registration, node) !=
                CompositeOpType::kNone) {
       return IsGatedDeltaSupported(registration, node, context) == kTfLiteOk;
+    } else if (IsCacheUpdate(registration, node)) {
+      return IsCacheUpdateSupported(registration, node, context) == kTfLiteOk;
     }
     return false;
   }
@@ -726,6 +729,7 @@ TfLiteStatus DelegatePrepare(TfLiteContext* context,
   std::vector<int> grouped_nodes;
   std::vector<int> moe_nodes;
   std::vector<int> gated_delta_nodes;
+  std::vector<int> cache_update_nodes;
   grouped_nodes.reserve(execution_plan->size);
   for (int i = 0; i < execution_plan->size; ++i) {
     const int node_id = execution_plan->data[i];
@@ -741,11 +745,15 @@ TfLiteStatus DelegatePrepare(TfLiteContext* context,
     // host. Isolate gated delta nodes with `T > 1` or a dynamic sequence
     // (`dims_signature[seq_axis] == -1`) into dedicated
     // `GatedDeltaDelegateKernel` partitions for parallel compilation and
-    // host-looped windowed prefill.
+    // host-looped windowed prefill. Delegate each `odml.cache_update` op with
+    // its dedicated host slice-update kernel so KV caches are updated directly
+    // without expanding into one-hot matmuls and full-cache selects.
     if (IsMoe(reg, node)) {
       moe_nodes.push_back(node_id);
     } else if (ShouldIsolateGatedDeltaPartition(reg, node, context)) {
       gated_delta_nodes.push_back(node_id);
+    } else if (IsCacheUpdate(reg, node)) {
+      cache_update_nodes.push_back(node_id);
     } else {
       grouped_nodes.push_back(node_id);
     }
@@ -792,6 +800,10 @@ TfLiteStatus DelegatePrepare(TfLiteContext* context,
         MakeKernelRegistration<GatedDeltaDelegateKernel,
                                &YNNPackDelegate::CreateGatedDeltaKernel>(
             delegate)));
+  }
+  if (!cache_update_nodes.empty()) {
+    TF_LITE_ENSURE_STATUS(replace_singletons(
+        cache_update_nodes, GetCacheUpdateKernelRegistration()));
   }
   return kTfLiteOk;
 }
