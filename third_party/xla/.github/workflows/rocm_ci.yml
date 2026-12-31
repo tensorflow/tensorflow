@@ -45,8 +45,6 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'main' }}
 
 env:
-  ROCM_DISTRO_URL: https://stable.repo.amd.com/rocm/core/tarball/therock-dist-linux-multiarch-10.2.0.tar.gz
-  ROCM_DISTRO_HASH: 6ac0b54de1a410b9727c37607c4c2cb6b4795c3db0a9b01393bccc8d8d01e87b
   ROCM_AMD_GPU_TARGETS: gfx950
   ROCM_SINGLE_GPU_RBE_POOL: linux_x64_gpu
 
@@ -134,6 +132,8 @@ jobs:
         timeout-minutes: 52
         working-directory: jax
         run: |
+          # TODO: drop the ML_TOOLCHAIN_HIPCC_ROCM_DISTRO_* flags once JAX's
+          # bazelrc sets the ROCm distribution; XLA takes it from tensorflow.bazelrc.
           ./ci/run_bazel_test_rocm_rbe.sh \
             --override_repository=xla="${GITHUB_WORKSPACE}" \
             --override_module=xla="${GITHUB_WORKSPACE}" \
@@ -148,8 +148,8 @@ jobs:
             --repo_env=TF_ROCM_RBE_SINGLE_GPU_POOL="${ROCM_SINGLE_GPU_RBE_POOL}" \
             --jobs=20 \
             --repo_env=ROCM_PATH="" \
-            --repo_env=ROCM_DISTRO_URL="${ROCM_DISTRO_URL}" \
-            --repo_env=ROCM_DISTRO_HASH="${ROCM_DISTRO_HASH}" \
+            --repo_env=ML_TOOLCHAIN_HIPCC_ROCM_DISTRO_URL="https://stable.repo.amd.com/rocm/core/tarball/therock-dist-linux-multiarch-10.2.0.tar.gz" \
+            --repo_env=ML_TOOLCHAIN_HIPCC_ROCM_DISTRO_HASH="6ac0b54de1a410b9727c37607c4c2cb6b4795c3db0a9b01393bccc8d8d01e87b" \
             --repo_env=TF_ROCM_AMDGPU_TARGETS="${ROCM_AMD_GPU_TARGETS}" \
             --cxxopt=-std=c++20 \
             --host_cxxopt=-std=c++20 \
@@ -194,8 +194,6 @@ jobs:
         --config=ci_repo_cache
         --repo_env=TF_ROCM_RBE_DOCKER_IMAGE="${DOCKER_IMAGE}"
         --repo_env=ROCM_PATH=""
-        --repo_env=ROCM_DISTRO_URL="${ROCM_DISTRO_URL}"
-        --repo_env=ROCM_DISTRO_HASH="${ROCM_DISTRO_HASH}"
         --repo_env=TF_ROCM_AMDGPU_TARGETS="${ROCM_AMD_GPU_TARGETS}"
         --repo_env=TF_ROCM_RBE_SINGLE_GPU_POOL="${ROCM_SINGLE_GPU_RBE_POOL}"
     defaults:
