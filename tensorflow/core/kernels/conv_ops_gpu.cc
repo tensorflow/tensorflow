@@ -27,6 +27,7 @@ limitations under the License.
 #include "xla/stream_executor/gpu/gpu_asm_opts.h"
 #include "xla/stream_executor/gpu/redzone_allocator.h"
 #include "xla/stream_executor/integrations/tf_allocator_adapter.h"
+#include "tensorflow/core/common_runtime/gpu/scoped_compute_stream_execution.h"
 #include "tensorflow/core/kernels/autotune_conv_impl.h"
 #include "tensorflow/core/kernels/numeric_options_utils.h"
 #include "tensorflow/core/platform/tensor_float_32_utils.h"
@@ -100,12 +101,14 @@ AutotuneFusedConv(
     if (dnn == nullptr) {
       return absl::InvalidArgumentError("No DNN in stream executor.");
     }
-    TF_RETURN_IF_ERROR(dnn->GetFusedConvolveRunners(
-        se::dnn::ConvolutionKind::FORWARD, element_type, element_type,
-        element_type, conv_scale, side_input_scale, leakyrelu_alpha, stream,
-        input_desc, filter_desc, bias_desc, output_desc, conv_desc,
-        /*use_fallback=*/false, activation_mode, GetNumericOptionsForCuDnn(),
-        &runners));
+    TF_RETURN_IF_ERROR(RunWithComputeStreamLock(stream, [&] {
+      return dnn->GetFusedConvolveRunners(
+          se::dnn::ConvolutionKind::FORWARD, element_type, element_type,
+          element_type, conv_scale, side_input_scale, leakyrelu_alpha, stream,
+          input_desc, filter_desc, bias_desc, output_desc, conv_desc,
+          /*use_fallback=*/false, activation_mode, GetNumericOptionsForCuDnn(),
+          &runners);
+    }));
 
     auto launch_func =
         [&](se::ScratchAllocator* allocator_used,
@@ -151,12 +154,14 @@ AutotuneFusedConv(
           << params.ToString();
       std::vector<std::unique_ptr<const se::dnn::FusedConvRunner>>
           fallback_runners;
-      TF_RETURN_IF_ERROR(dnn->GetFusedConvolveRunners(
-          se::dnn::ConvolutionKind::FORWARD, element_type, element_type,
-          element_type, conv_scale, side_input_scale, leakyrelu_alpha, stream,
-          input_desc, filter_desc, bias_desc, output_desc, conv_desc,
-          /*use_fallback=*/true, activation_mode, GetNumericOptionsForCuDnn(),
-          &fallback_runners));
+      TF_RETURN_IF_ERROR(RunWithComputeStreamLock(stream, [&] {
+        return dnn->GetFusedConvolveRunners(
+            se::dnn::ConvolutionKind::FORWARD, element_type, element_type,
+            element_type, conv_scale, side_input_scale, leakyrelu_alpha, stream,
+            input_desc, filter_desc, bias_desc, output_desc, conv_desc,
+            /*use_fallback=*/true, activation_mode, GetNumericOptionsForCuDnn(),
+            &fallback_runners);
+      }));
 
       TF_ASSIGN_OR_RETURN(auto fallback_results,
                           internal::AutotuneConvImpl(
@@ -294,11 +299,13 @@ absl::StatusOr<AutotuneEntry<stream_executor::dnn::ConvOp>> AutotuneUnfusedConv(
     if (dnn == nullptr) {
       return absl::InvalidArgumentError("No DNN in stream executor.");
     }
-    TF_RETURN_IF_ERROR(dnn->GetConvolveRunners(
-        kind, element_type, element_type, stream, input_desc, input_ptr,
-        filter_desc, filter_ptr, output_desc, output_ptr, conv_desc,
-        /*use_fallback=*/false, &rz_allocator, GetNumericOptionsForCuDnn(),
-        &runners));
+    TF_RETURN_IF_ERROR(RunWithComputeStreamLock(stream, [&] {
+      return dnn->GetConvolveRunners(
+          kind, element_type, element_type, stream, input_desc, input_ptr,
+          filter_desc, filter_ptr, output_desc, output_ptr, conv_desc,
+          /*use_fallback=*/false, &rz_allocator, GetNumericOptionsForCuDnn(),
+          &runners);
+    }));
     auto launch_func =
         [&](se::ScratchAllocator* allocator_used,
             const std::unique_ptr<const se::dnn::ConvRunner>& runner,
@@ -339,11 +346,13 @@ absl::StatusOr<AutotuneEntry<stream_executor::dnn::ConvOp>> AutotuneUnfusedConv(
              "worked; trying fallback algorithms.  Conv: "
           << conv_parameters.ToString();
       std::vector<std::unique_ptr<const se::dnn::ConvRunner>> fallback_runners;
-      TF_RETURN_IF_ERROR(dnn->GetConvolveRunners(
-          kind, element_type, element_type, stream, input_desc, input_ptr,
-          filter_desc, filter_ptr, output_desc, output_ptr, conv_desc,
-          /*use_fallback=*/true, &rz_allocator, GetNumericOptionsForCuDnn(),
-          &fallback_runners));
+      TF_RETURN_IF_ERROR(RunWithComputeStreamLock(stream, [&] {
+        return dnn->GetConvolveRunners(
+            kind, element_type, element_type, stream, input_desc, input_ptr,
+            filter_desc, filter_ptr, output_desc, output_ptr, conv_desc,
+            /*use_fallback=*/true, &rz_allocator, GetNumericOptionsForCuDnn(),
+            &fallback_runners);
+      }));
 
       TF_ASSIGN_OR_RETURN(auto fallback_results,
                           internal::AutotuneConvImpl(

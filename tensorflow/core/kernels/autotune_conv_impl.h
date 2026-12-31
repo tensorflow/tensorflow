@@ -21,6 +21,7 @@ limitations under the License.
 
 #include "xla/stream_executor/gpu/redzone_allocator.h"
 #include "xla/stream_executor/integrations/tf_allocator_adapter.h"
+#include "tensorflow/core/common_runtime/gpu/scoped_compute_stream_execution.h"
 #include "tensorflow/core/framework/op_kernel.h"
 #include "tensorflow/core/kernels/conv_ops_gpu.h"
 #include "tensorflow/core/util/proto/proto_utils.h"
@@ -56,7 +57,11 @@ absl::StatusOr<std::vector<xla::AutotuneResult>> AutotuneConvImpl(
     se::dnn::ProfileResult profile_result;
     absl::Status cudnn_launch_status =
         actually_do_autotune
-            ? launch_func(allocator_used, runner, &profile_result)
+            ? tensorflow::RunWithComputeStreamLock(
+                  stream,
+                  [&] {
+                    return launch_func(allocator_used, runner, &profile_result);
+                  })
             : absl::OkStatus();
     if (!actually_do_autotune) {
       // Make the result valid according to `is_valid`.

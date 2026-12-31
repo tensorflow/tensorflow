@@ -20,8 +20,9 @@ limitations under the License.
 #include <utility>
 #include <vector>
 
-#include "tensorflow/compiler/jit/scoped_compute_stream_execution.h"
 #include "xla/client/local_client.h"
+#include "xla/stream_executor/stream_executor.h"
+#include "tensorflow/core/common_runtime/gpu/scoped_compute_stream_execution.h"
 
 namespace tensorflow {
 namespace {
@@ -47,8 +48,13 @@ XlaDeviceCompilerClient::BuildExecutable(
   xla::ExecutableBuildOptions build_options = GetExecutableBuildOptions(
       options, result, client_->default_device_ordinal());
   TF_ASSIGN_OR_RETURN(
-      auto executables,
-      client_->Compile(*result.computation, argument_layouts, build_options));
+      stream_executor::StreamExecutor * executor,
+      client_->backend().stream_executor(build_options.device_ordinal()));
+  TF_ASSIGN_OR_RETURN(
+      auto executables, RunWithSharedExecutorLock(executor, [&] {
+        return client_->Compile(*result.computation, argument_layouts,
+                                build_options);
+      }));
   TF_RET_CHECK(executables.size() == 1);
   return std::move(executables[0]);
 }
@@ -82,9 +88,14 @@ absl::StatusOr<std::string> XlaDeviceCompilerClient::BuildSerializedExecutable(
   xla::ExecutableBuildOptions build_options = GetExecutableBuildOptions(
       options, result, client_->default_device_ordinal());
   TF_ASSIGN_OR_RETURN(
+      stream_executor::StreamExecutor * executor,
+      client_->backend().stream_executor(build_options.device_ordinal()));
+  TF_ASSIGN_OR_RETURN(
       std::vector<std::unique_ptr<xla::CompiledModule>> aot_results,
-      client_->CompileAheadOfTime(*result.computation, argument_layouts,
-                                  build_options));
+      RunWithSharedExecutorLock(executor, [&] {
+        return client_->CompileAheadOfTime(*result.computation,
+                                           argument_layouts, build_options);
+      }));
   TF_RET_CHECK(aot_results.size() == 1);
   return aot_results[0]->SerializeAsString();
 }

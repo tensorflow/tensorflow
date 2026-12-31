@@ -59,6 +59,7 @@ limitations under the License.
 #if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
 #include "xla/stream_executor/gpu/redzone_allocator.h"
 #include "xla/stream_executor/integrations/tf_allocator_adapter.h"
+#include "tensorflow/core/common_runtime/gpu/scoped_compute_stream_execution.h"
 #include "tensorflow/core/kernels/conv_ops_gpu.h"
 #include "tensorflow/core/kernels/gpu_utils.h"
 #include "tensorflow/core/kernels/matmul_op_impl.h"
@@ -296,7 +297,11 @@ absl::StatusOr<std::vector<xla::AutotuneResult>> AutotuneMatMulImpl(
     se::dnn::ProfileResult profile_result;
     absl::Status cudnn_launch_status =
         actually_do_autotune
-            ? launch_func(allocator_used, runner, &profile_result)
+            ? RunWithComputeStreamLock(
+                  stream,
+                  [&] {
+                    return launch_func(allocator_used, runner, &profile_result);
+                  })
             : absl::OkStatus();
     if (!actually_do_autotune) {
       // Make the result valid according to `is_valid`.
@@ -366,10 +371,12 @@ AutotuneFusedMatmul(
     if (dnn == nullptr) {
       return absl::InternalError("No DNN in stream executor.");
     }
-    TF_RETURN_IF_ERROR(dnn->GetFusedMatmulRunners(
-        element_type, element_type, element_type, stream, trans_a, trans_b, m,
-        n, k, lda, ldb, ldc, activation_mode,
-        /*use_fallback=*/false, GetNumericOptionsForCuDnn(), &runners));
+    TF_RETURN_IF_ERROR(RunWithComputeStreamLock(stream, [&] {
+      return dnn->GetFusedMatmulRunners(
+          element_type, element_type, element_type, stream, trans_a, trans_b, m,
+          n, k, lda, ldb, ldc, activation_mode,
+          /*use_fallback=*/false, GetNumericOptionsForCuDnn(), &runners);
+    }));
 
     auto launch_func =
         [&](se::ScratchAllocator* allocator_used,
@@ -410,11 +417,13 @@ AutotuneFusedMatmul(
           << params.ToString();
       std::vector<std::unique_ptr<const se::dnn::FusedMatmulRunner>>
           fallback_runners;
-      TF_RETURN_IF_ERROR(dnn->GetFusedMatmulRunners(
-          element_type, element_type, element_type, stream, trans_a, trans_b, m,
-          n, k, lda, ldb, ldc, activation_mode,
-          /*use_fallback=*/true, GetNumericOptionsForCuDnn(),
-          &fallback_runners));
+      TF_RETURN_IF_ERROR(RunWithComputeStreamLock(stream, [&] {
+        return dnn->GetFusedMatmulRunners(
+            element_type, element_type, element_type, stream, trans_a, trans_b,
+            m, n, k, lda, ldb, ldc, activation_mode,
+            /*use_fallback=*/true, GetNumericOptionsForCuDnn(),
+            &fallback_runners);
+      }));
 
       TF_ASSIGN_OR_RETURN(
           auto fallback_results,

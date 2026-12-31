@@ -238,7 +238,6 @@ cc_library(
     hdrs = ["xla_device_context.h"],
     visibility = ["//visibility:public"],
     deps = [
-        ":scoped_compute_stream_execution",
         ":xla_tensor",
         "//tensorflow/compiler/tf2xla:common",
         "//tensorflow/compiler/tf2xla:layout_util",
@@ -249,6 +248,7 @@ cc_library(
         "//tensorflow/core:lib",
         "//tensorflow/core:lib_proto_parsing",
         "//tensorflow/core/common_runtime:dma_helper",
+        "//tensorflow/core/common_runtime/gpu:scoped_compute_stream_execution",
         "//tensorflow/core/framework:allocator",
         "//tensorflow/core/platform:errors",
         "//tensorflow/core/platform:status",
@@ -301,7 +301,6 @@ cc_library(
         ":pjrt_base_device",
         ":pjrt_device_compiler_client",
         ":pjrt_device_context",
-        ":scoped_compute_stream_execution",
         ":variable_info",
         ":variable_info_util",
         ":xla_compile_util",
@@ -334,6 +333,7 @@ cc_library(
         "//tensorflow/core:resource_variable_ops_op_lib",
         "//tensorflow/core:sendrecv_ops_op_lib",
         "//tensorflow/core:state_ops_op_lib",
+        "//tensorflow/core/common_runtime/gpu:scoped_compute_stream_execution",
         "//tensorflow/core/kernels:constant_op",
         "//tensorflow/core/kernels:fifo_queue",
         "//tensorflow/core/kernels:function_ops",
@@ -1759,42 +1759,14 @@ tf_cc_test(
 )
 
 cc_library(
-    name = "scoped_compute_stream_execution",
-    srcs = ["scoped_compute_stream_execution.cc"],
-    hdrs = ["scoped_compute_stream_execution.h"],
-    deps = [
-        "@com_google_absl//absl/base:core_headers",
-        "@com_google_absl//absl/container:flat_hash_set",
-        "@com_google_absl//absl/functional:function_ref",
-        "@com_google_absl//absl/synchronization",
-        "@xla//xla/stream_executor:stream",
-        "@xla//xla/stream_executor:stream_executor_h",
-    ],
-)
-
-tf_cc_test(
-    name = "scoped_compute_stream_execution_test",
-    srcs = ["scoped_compute_stream_execution_test.cc"],
-    deps = [
-        ":scoped_compute_stream_execution",
-        "@com_google_absl//absl/synchronization",
-        "@com_google_absl//absl/time",
-        "@com_google_googletest//:gtest_main",
-        "@xla//xla/stream_executor:mock_stream",
-        "@xla//xla/stream_executor:mock_stream_executor",
-        "@xla//xla/stream_executor:stream",
-        "@xla//xla/tsl/platform:env",
-    ],
-)
-
-cc_library(
     name = "xla_device_compiler_client",
     srcs = ["xla_device_compiler_client.cc"],
     hdrs = ["xla_device_compiler_client.h"],
     deps = [
         ":device_compiler_client",
-        ":scoped_compute_stream_execution",
+        "//tensorflow/core/common_runtime/gpu:scoped_compute_stream_execution",
         "@xla//xla/client:local_client",
+        "@xla//xla/stream_executor:stream_executor_h",
     ],
 )
 
