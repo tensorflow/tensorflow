@@ -206,6 +206,51 @@ class SquareLinearOperatorBlockDiagTest(
         block_diag.LinearOperatorBlockDiag)
     self.assertEqual(2, len(adjoint.operators))
 
+  def test_non_square_adjoint_and_matmul_is_square(self):
+    op_rect = block_diag.LinearOperatorBlockDiag(
+        [linalg.LinearOperatorFullMatrix(array_ops.ones([2, 3]))],
+        is_square=False,
+    )
+    adj = op_rect.adjoint()
+    self.assertIsInstance(adj, block_diag.LinearOperatorBlockDiag)
+    self.assertEqual(adj.shape, (3, 2))
+    self.assertFalse(adj.is_square)
+
+    prod_square = op_rect.matmul(adj)
+    self.assertIsInstance(prod_square, block_diag.LinearOperatorBlockDiag)
+    self.assertEqual(prod_square.shape, (2, 2))
+    self.assertTrue(prod_square.is_square)
+
+    op_rect_2 = block_diag.LinearOperatorBlockDiag(
+        [linalg.LinearOperatorFullMatrix(array_ops.ones([3, 4]))],
+        is_square=False,
+    )
+    prod_rect = op_rect.matmul(op_rect_2)
+    self.assertIsInstance(prod_rect, block_diag.LinearOperatorBlockDiag)
+    self.assertEqual(prod_rect.shape, (2, 4))
+    self.assertFalse(prod_rect.is_square)
+    self.assertFalse(prod_rect.is_non_singular)
+    self.assertFalse(prod_rect.is_self_adjoint)
+    self.assertFalse(prod_rect.is_positive_definite)
+
+    if not context.executing_eagerly():
+      dyn_rect = block_diag.LinearOperatorBlockDiag(
+          [linalg.LinearOperatorFullMatrix(
+              array_ops.placeholder_with_default(
+                  array_ops.ones([2, 3]), shape=None))],
+          is_square=False,
+      )
+      dyn_rect_2 = block_diag.LinearOperatorBlockDiag(
+          [linalg.LinearOperatorFullMatrix(
+              array_ops.placeholder_with_default(
+                  array_ops.ones([3, 4]), shape=None))],
+          is_square=False,
+      )
+      dyn_adj = dyn_rect.adjoint()
+      self.assertFalse(dyn_adj.is_square)
+      dyn_prod = dyn_rect.matmul(dyn_rect_2)
+      self.assertIsNone(dyn_prod.is_square)
+
   def test_block_diag_cholesky_type(self):
     matrix = [[1., 0.], [0., 1.]]
     operator = block_diag.LinearOperatorBlockDiag(
@@ -279,6 +324,10 @@ class SquareLinearOperatorBlockDiagTest(
 
     self.assertIsInstance(
         actual_operator, block_diag.LinearOperatorBlockDiag)
+    self.assertFalse(actual_operator.is_square)
+    self.assertFalse(actual_operator.is_non_singular)
+    self.assertFalse(actual_operator.is_self_adjoint)
+    self.assertFalse(actual_operator.is_positive_definite)
     actual_, expected_ = self.evaluate([
         actual_operator.to_dense(), expected_matrix])
     self.assertAllClose(actual_, expected_)
@@ -320,6 +369,10 @@ class SquareLinearOperatorBlockDiagTest(
 
     self.assertIsInstance(
         actual_operator, block_diag.LinearOperatorBlockDiag)
+    self.assertFalse(actual_operator.is_square)
+    self.assertFalse(actual_operator.is_non_singular)
+    self.assertFalse(actual_operator.is_self_adjoint)
+    self.assertFalse(actual_operator.is_positive_definite)
     actual_, expected_ = self.evaluate([
         actual_operator.to_dense(), expected_matrix])
     self.assertAllClose(actual_, expected_)
