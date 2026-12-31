@@ -1582,7 +1582,6 @@ class ExpensiveNoopOp : public OpKernel {
   bool IsExpensive() override { return true; }
   void Compute(OpKernelContext* ctx) override {
     const std::string& stack_trace = tensorflow::CurrentStackTrace();
-    const std::string process_method = "ExecutorState::Process()";
     size_t pos = 0;
     int frame_count = 0;
     while ((pos = stack_trace.find("ExecutorState::Process()", pos)) !=
