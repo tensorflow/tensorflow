@@ -6,6 +6,9 @@
 # pattern already used for XLA's own ROCm config
 # (third_party/xla/build_tools/rocm/rocm_xla.bazelrc).
 
+common:rocm_base --dynamic_mode=fully
+common:rocm_base --@rules_ml_toolchain//common:enable_xla_test_global_symbol_version=True
+common:rocm_base --@local_config_rocm//rocm:rocm_path_type=hermetic
 common:rocm_base --copt=-Wno-gnu-offsetof-extensions
 common:rocm_base --repo_env TF_NEED_ROCM=1
 common:rocm_base --define=using_rocm_hipcc=true
