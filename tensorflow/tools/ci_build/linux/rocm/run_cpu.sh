@@ -41,9 +41,10 @@ bazel --bazelrc=tensorflow/tools/tf_sig_build_dockerfiles/devel.usertools/cpu.ba
           -k \
           --config=sigbuild_local_cache \
           --config=pycpp \
-          --config=rocm_cache \
+          --config=rocm_rbe_internal \
           --action_env=TF_NEED_ROCM=0 \
           --action_env=TF_PYTHON_VERSION=$PYTHON_VERSION \
+          --repo_env=TF_PYTHON_VERSION=$PYTHON_VERSION \
           --local_test_jobs=${N_TEST_JOBS} \
           --repo_env=ROCM_DISTRO_URL="${ROCM_DISTRO_URL}" \
           --repo_env=ROCM_DISTRO_HASH="${ROCM_DISTRO_HASH}" \

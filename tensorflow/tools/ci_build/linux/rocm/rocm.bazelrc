@@ -46,3 +46,34 @@ common:rocm_cache --tls_client_key="/data/bb-rbe-client.key"
 common:rocm_cache --tls_certificate="/data/bb-rbe-ca.crt"
 common:rocm_cache --remote_timeout=3600
 common:rocm_cache --remote_cache_compression
+
+# Buildbarn (bb-rbe.amd.com) remote execution, ported from XLA's
+# rocm_rbe_internal (third_party/xla/build_tools/rocm/rocm_xla.bazelrc).
+# Only reachable from the AMD internal network. Authenticates with short-lived
+# bearer tokens fetched by the credential helper, so no local certs are needed.
+# Combine with a toolchain config, e.g.
+#   --config=rocm_ci_hermetic --config=rocm_rbe_internal
+common:rocm_rbe_internal --remote_cache="grpcs://cas.bb-rbe.amd.com"
+common:rocm_rbe_internal --remote_executor="grpcs://exec.bb-rbe.amd.com"
+common:rocm_rbe_internal --bes_backend="grpcs://bes.bb-rbe.amd.com"
+common:rocm_rbe_internal --bes_results_url="https://portal.bb-rbe.amd.com/bazel-invocations"
+common:rocm_rbe_internal --bes_timeout=600s
+common:rocm_rbe_internal --credential_helper=cas.bb-rbe.amd.com=%workspace%/third_party/xla/build_tools/rocm/bb_rbe_credential_helper.py
+common:rocm_rbe_internal --credential_helper=exec.bb-rbe.amd.com=%workspace%/third_party/xla/build_tools/rocm/bb_rbe_credential_helper.py
+common:rocm_rbe_internal --credential_helper=bes.bb-rbe.amd.com=%workspace%/third_party/xla/build_tools/rocm/bb_rbe_credential_helper.py
+common:rocm_rbe_internal --host_platform="@local_config_rocm//rocm:linux_x64_bb"
+common:rocm_rbe_internal --extra_execution_platforms="@local_config_rocm//rocm:linux_x64_bb"
+common:rocm_rbe_internal --platforms="@local_config_rocm//rocm:linux_x64_bb"
+common:rocm_rbe_internal --action_env=RBE_DOCKER_IMAGE="ghcr.io/rocm/jax-build-ubu24.rocmless@sha256:68854ed30b800d3e8c390f6e651721e2bead58830da1c59e1b828354eb8f077f"
+common:rocm_rbe_internal --repo_env=REMOTE_GPU_TESTING=1
+common:rocm_rbe_internal --spawn_strategy=remote,local
+common:rocm_rbe_internal --strategy=TestRunner=remote,local
+common:rocm_rbe_internal --jobs=50
+common:rocm_rbe_internal --remote_timeout=3600
+common:rocm_rbe_internal --remote_cache_compression
+common:rocm_rbe_internal --grpc_keepalive_time=30s
+common:rocm_rbe_internal --execution_log_compact_file=execution_log.binpb.zst
+common:rocm_rbe_internal --cache_test_results=yes
+common:rocm_rbe_internal --test_sharding_strategy=explicit
+common:rocm_rbe_internal --incompatible_strict_action_env
+common:rocm_rbe_internal --experimental_strict_repo_env

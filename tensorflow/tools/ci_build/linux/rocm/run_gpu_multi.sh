@@ -29,7 +29,7 @@ set -x
 if amd-smi list >/dev/null 2>&1; then
     echo "amd-smi found: building against the ROCm installed on this machine."
 
-    # Local: the installed ROCm, and no CI-only remote cache.
+    # Local: the installed ROCm, and no CI-only remote execution.
     ROCM_CONFIG_FLAGS=(--config=rocm_clang_local)
     ROCM_REPO_ENV_FLAGS=(--repo_env=ROCM_PATH="${ROCM_PATH:-/opt/rocm}")
 
@@ -52,8 +52,15 @@ if amd-smi list >/dev/null 2>&1; then
 else
     echo "No amd-smi: building against the hermetic ROCm toolchain."
 
-    # CI: the hermetic ROCm distro and the shared cache.
-    ROCM_CONFIG_FLAGS=(--config=rocm_ci_hermetic --config=rocm_cache)
+    # CI: the hermetic ROCm distro, built with remote execution. The tests
+    # themselves stay on this runner: they are built for its GPU and are
+    # meant to exercise it, not whatever GPU a remote worker has.
+    ROCM_CONFIG_FLAGS=(
+        --config=rocm_ci_hermetic
+        --config=rocm_rbe_internal
+        --repo_env=REMOTE_GPU_TESTING=0
+        --strategy=TestRunner=local
+    )
     ROCM_REPO_ENV_FLAGS=(
         --repo_env=ROCM_DISTRO_URL="${ROCM_DISTRO_URL}"
         --repo_env=ROCM_DISTRO_HASH="${ROCM_DISTRO_HASH}"
