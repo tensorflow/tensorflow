@@ -235,7 +235,7 @@ class DilationBackpropInputOp : public OpKernel {
     const Tensor& filter = context->input(1);
     const Tensor& out_backprop = context->input(2);
 
-    if (std::is_same<Device, GPUDevice>::value) {
+    if (std::is_same_v<Device, GPUDevice>) {
       OP_REQUIRES(context, !tensorflow::OpDeterminismRequired(),
                   absl::UnimplementedError("Determinism is not yet supported "
                                            "for Dilation2DBackpropInput."));
@@ -365,7 +365,7 @@ class DilationBackpropFilterOp : public OpKernel {
   }
 
   void Compute(OpKernelContext* context) override {
-    if (std::is_same<Device, GPUDevice>::value) {
+    if (std::is_same_v<Device, GPUDevice>) {
       OP_REQUIRES(context, !tensorflow::OpDeterminismRequired(),
                   absl::UnimplementedError("Determinism is not yet supported "
                                            "for Dilation2DBackpropFilter."));

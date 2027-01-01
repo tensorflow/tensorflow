@@ -82,7 +82,7 @@ class CpuGpuFusionTest : public HloInterpreterReferenceMixin<HloTestBase> {
       HloOpcode opcode,
       std::optional<ComparisonDirection> direction = std::nullopt) {
     // Create a variable for comparisons since they require the direction.
-    bool is_compare = std::is_same<T, bool>::value;
+    bool is_compare = std::is_same_v<T, bool>;
     Array2D<float> operand_data[Arity];
     std::fill(std::begin(operand_data), std::end(operand_data),
               Array2D<float>(test_width, test_height));
