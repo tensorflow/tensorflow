@@ -3146,6 +3146,13 @@ def _convert_sparse_segment_grad(pfor_input: _PforInput, _, op_func):
   return wrap(output, True)
 
 
+@RegisterPFor("Bitcast")
+def _convert_bitcast(pfor_input: _PforInput):
+  inp = pfor_input.stacked_input(0)
+  dtype = pfor_input.get_attr("type")
+  return wrap(array_ops.bitcast(inp, dtype), True)
+
+
 @RegisterPFor("Cast")
 def _convert_cast(pfor_input: _PforInput):
   inp = pfor_input.stacked_input(0)

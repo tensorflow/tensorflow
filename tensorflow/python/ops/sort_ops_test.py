@@ -220,6 +220,73 @@ class SortTest(test.TestCase):
       self.assertTrue(np.isnan(sorted_desc[5]))
       self.assertAllEqual(argsort_desc, [1, 3, 2, 4, 0, 5])
 
+  def testArgsortSignedZeros(self) -> None:
+    cases = [
+        ([0.0, -0.0], [0, 1], [0, 1]),
+        ([-0.0, 0.0], [0, 1], [0, 1]),
+        ([0.0, 0.0, -0.0, -0.0], [0, 1, 2, 3], [0, 1, 2, 3]),
+        ([-1.0, 0.0, -0.0, 1.0], [0, 1, 2, 3], [3, 1, 2, 0]),
+    ]
+    for dtype, uint_dtype, neg_zero_bits in (
+        (dtypes.bfloat16, np.uint16, 0x8000),
+        (dtypes.float16, np.uint16, 0x8000),
+        (dtypes.float32, np.uint32, 0x80000000),
+        (dtypes.float64, np.uint64, 0x8000000000000000),
+    ):
+      np_dtype = dtype.as_numpy_dtype
+      with self.cached_session():
+        for values, exp_asc, exp_desc in cases:
+          arr = constant_op.constant(
+              np.array(values, dtype=np_dtype), dtype=dtype
+          )
+          self.assertAllEqual(
+              self.evaluate(
+                  sort_ops.argsort(arr, direction='ASCENDING', stable=True)
+              ),
+              exp_asc,
+          )
+          self.assertAllEqual(
+              self.evaluate(
+                  sort_ops.argsort(arr, direction='DESCENDING', stable=True)
+              ),
+              exp_desc,
+          )
+        # Verify canonicalization flips only exact -0.0 and keeps subnormal
+        # bits intact (native CPU TopK runs with ScopedFlushDenormal).
+        raw_bits = np.array(
+            [0, neg_zero_bits, 1, neg_zero_bits | 1], dtype=uint_dtype
+        )
+        expected_bits = np.array([0, 0, 1, neg_zero_bits | 1], dtype=uint_dtype)
+        canon = self.evaluate(
+            sort_ops._canonicalize_negative_zero(
+                constant_op.constant(raw_bits.view(np_dtype), dtype=dtype)
+            )
+        )
+        self.assertAllEqual(canon.view(uint_dtype), expected_bits)
+        # tf.sort must still preserve signed-zero bit patterns (one +0.0, -0.0).
+        pair = constant_op.constant([0.0, -0.0], dtype=dtype)
+        sorted_asc = self.evaluate(sort_ops.sort(pair, direction='ASCENDING'))
+        sorted_desc = self.evaluate(sort_ops.sort(pair, direction='DESCENDING'))
+        self.assertAllEqual(
+            np.sort(np.signbit(sorted_asc.astype(np.float64))), [False, True]
+        )
+        self.assertAllEqual(
+            np.sort(np.signbit(sorted_desc.astype(np.float64))), [False, True]
+        )
+
+  def testArgsortHighRankSignedZeros(self) -> None:
+    arr = np.broadcast_to(
+        np.array([0.0, -0.0], dtype=np.float32), (2,) * 9
+    ).copy()
+    expected = np.broadcast_to(np.array([0, 1], dtype=np.int32), (2,) * 9)
+    with self.cached_session():
+      result = self.evaluate(
+          sort_ops.argsort(
+              constant_op.constant(arr), direction='ASCENDING', stable=True
+          )
+      )
+      self.assertAllEqual(result, expected)
+
 
 if __name__ == '__main__':
   test.main()
