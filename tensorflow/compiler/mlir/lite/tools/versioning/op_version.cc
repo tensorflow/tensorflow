@@ -1274,8 +1274,15 @@ int GetBuiltinOperatorVersion(const OpSignature& op_sig) {
     case BuiltinOperator_SPACE_TO_DEPTH:
     case BuiltinOperator_LOG_SOFTMAX:
     case BuiltinOperator_LESS_EQUAL:
-    case BuiltinOperator_SQUARED_DIFFERENCE:
     case BuiltinOperator_DEPTH_TO_SPACE:
+      if (op_sig.inputs.at(0).type == kTfLiteInt8) {
+        return 2;
+      }
+      return 1;
+    case BuiltinOperator_SQUARED_DIFFERENCE:
+      if (op_sig.inputs.at(0).type == kTfLiteInt16) {
+        return 3;
+      }
       if (op_sig.inputs.at(0).type == kTfLiteInt8) {
         return 2;
       }

@@ -31,6 +31,7 @@
 ### Major Features and Improvements
 
 * `tf.lite`
+    * Adds int16x8 support for SQUARED_DIFFERENCE operator (SQUARED_DIFFERENCE op version 3).
     * Adds blockwise quantization support in the converter and `quant_spec` metadata in `FullyConnectedOptions`.
     * `tfl.sum` now supports FLOAT16 inputs and outputs (SUM op version 3).
     * `tfl.cast` now supports casting packed INT2/INT4/UINT4 inputs to any non-packed output type (CAST op version 10).
