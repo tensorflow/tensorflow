@@ -15,6 +15,9 @@ limitations under the License.
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
 
 #include "tensorflow/core/framework/common_shape_fns.h"
 #include "tensorflow/core/framework/op.h"
@@ -24,6 +27,45 @@ limitations under the License.
 #include "tensorflow/core/platform/byte_order.h"
 
 namespace tensorflow {
+namespace {
+
+// Byte-swaps a single kSize-byte element from src to dst. Safe for unaligned
+// pointers, with fixed-width specializations for 2, 4, and 8 bytes.
+template <size_t kSize>
+inline void ByteSwapElement(const char* src, char* dst) {
+  std::reverse_copy(src, src + kSize, dst);
+}
+
+template <>
+inline void ByteSwapElement<2>(const char* src, char* dst) {
+  uint16_t v;
+  memcpy(&v, src, sizeof(v));
+  v = static_cast<uint16_t>((v >> 8) | (v << 8));
+  memcpy(dst, &v, sizeof(v));
+}
+
+template <>
+inline void ByteSwapElement<4>(const char* src, char* dst) {
+  uint32_t v;
+  memcpy(&v, src, sizeof(v));
+  v = ((v & 0x000000FFu) << 24) | ((v & 0x0000FF00u) << 8) |
+      ((v & 0x00FF0000u) >> 8) | ((v & 0xFF000000u) >> 24);
+  memcpy(dst, &v, sizeof(v));
+}
+
+template <>
+inline void ByteSwapElement<8>(const char* src, char* dst) {
+  uint64_t v;
+  memcpy(&v, src, sizeof(v));
+  v = ((v & 0x00000000000000FFull) << 56) |
+      ((v & 0x000000000000FF00ull) << 40) |
+      ((v & 0x0000000000FF0000ull) << 24) | ((v & 0x00000000FF000000ull) << 8) |
+      ((v & 0x000000FF00000000ull) >> 8) | ((v & 0x0000FF0000000000ull) >> 24) |
+      ((v & 0x00FF000000000000ull) >> 40) | ((v & 0xFF00000000000000ull) >> 56);
+  memcpy(dst, &v, sizeof(v));
+}
+
+}  // namespace
 
 template <typename T>
 class DecodePaddedRawOp : public OpKernel {
@@ -75,25 +117,22 @@ class DecodePaddedRawOp : public OpKernel {
     }
 
     auto out = output_tensor->flat_inner_dims<T>();
-    T* out_data = out.data();
-
-    // Forcibly clear memory - we're going to copy variable length strings in,
-    // and need to ensure that if we don't write to byte N when we copy, that
-    // we're not getting random data.
-    memset(out_data, 0, fixed_length * flat_in.size());
+    char* out_bytes = reinterpret_cast<char*>(out.data());
+    const size_t fixed_len = static_cast<size_t>(fixed_length);
 
     // If the data is already in the host's byte order, or if the width of the
     // output type is a single byte (meaning the ordering doesn't matter), we
-    // can copy the memory directly.
+    // can copy the memory directly. Zero trailing bytes past to_copy.
     if (!convert_data_endianness_ || sizeof(T) == 1) {
       for (int64_t i = 0; i < flat_in.size(); ++i) {
-        const size_t to_copy =
-            std::min(flat_in(i).size(), static_cast<size_t>(fixed_length));
-        memcpy(out_data, flat_in(i).data(), to_copy);
-        // Note: increase out_data by width since it's already of type T* so
-        // each shift amount is implicitly multiplied by sizeof(T) according to
-        // pointer arithmetic rules.
-        out_data += width;
+        const size_t to_copy = std::min(flat_in(i).size(), fixed_len);
+        if (to_copy > 0) {
+          memcpy(out_bytes, flat_in(i).data(), to_copy);
+        }
+        if (to_copy < fixed_len) {
+          memset(out_bytes + to_copy, 0, fixed_len - to_copy);
+        }
+        out_bytes += fixed_len;
       }
     } else {
       // Otherwise, the data is not in the host's byte order, and rather than a
@@ -101,32 +140,33 @@ class DecodePaddedRawOp : public OpKernel {
       for (int64_t i = 0; i < flat_in.size(); ++i) {
         const char* in_data_bytes =
             reinterpret_cast<const char*>(flat_in(i).data());
-        char* out_data_bytes = reinterpret_cast<char*>(out_data);
-        const char* p_in = in_data_bytes;
-        char* p_out = out_data_bytes;
 
         // Only reverse up to the end of flat_in(i).  There is also an edge-case
         // where the input has fewer bytes than required for the final element,
         // in which case we need to extend the input bytes with zeros prior to
         // converting endianness.  There are internal workloads that seem to
         // rely on this zero-padding behavior.
-        const size_t to_copy =
-            std::min(flat_in(i).size(), static_cast<size_t>(fixed_length));
-        for (; p_in + sizeof(T) <= in_data_bytes + to_copy;
-             p_in += sizeof(T), p_out += sizeof(T)) {
-          std::reverse_copy(p_in, p_in + sizeof(T), p_out);
+        const size_t to_copy = std::min(flat_in(i).size(), fixed_len);
+        const size_t full_bytes = to_copy - (to_copy % sizeof(T));
+        for (size_t off = 0; off < full_bytes; off += sizeof(T)) {
+          ByteSwapElement<sizeof(T)>(in_data_bytes + off, out_bytes + off);
         }
         // Final element - reverse with appended zeros if required.
-        const ptrdiff_t trailing = (in_data_bytes + to_copy) - p_in;
+        size_t written = full_bytes;
+        const size_t trailing = to_copy - full_bytes;
         if (trailing > 0) {
           const size_t offset = sizeof(T) - trailing;
-          std::reverse_copy(p_in, p_in + trailing, p_out + offset);
+          memset(out_bytes + full_bytes, 0, offset);
+          std::reverse_copy(in_data_bytes + full_bytes,
+                            in_data_bytes + full_bytes + trailing,
+                            out_bytes + full_bytes + offset);
+          written += sizeof(T);
+        }
+        if (written < fixed_len) {
+          memset(out_bytes + written, 0, fixed_len - written);
         }
 
-        // Note: increase out_data by width since it's already of type T* so
-        // each shift amount is implicitly multiplied by sizeof(T) according to
-        // pointer arithmetic rules.
-        out_data += width;
+        out_bytes += fixed_len;
       }
     }
   }
