@@ -17,6 +17,7 @@ limitations under the License.
 
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -66,6 +67,20 @@ void SetProfileOptionsIntoSpace(const ProfileOptions& options, XSpace* space) {
       options);
 }
 
+#if !defined(IS_MOBILE_PLATFORM)
+void AddUniqueHostname(const ProfileOptions& options, XSpace* space) {
+  const std::string hostname = options.override_hostname().empty()
+                                   ? port::Hostname()
+                                   : options.override_hostname();
+  for (const std::string& existing : space->hostnames()) {
+    if (existing == hostname) {
+      return;
+    }
+  }
+  space->add_hostnames(hostname);
+}
+#endif
+
 };  // namespace
 
 /*static*/ std::unique_ptr<ProfilerSession> ProfilerSession::Create(
@@ -88,26 +103,45 @@ bool ProfilerSession::IsContinuousProfilingEnabled() const {
 #endif
 }
 
+#if !defined(IS_MOBILE_PLATFORM)
+void ProfilerSession::StopLocked() {
+  if (stopped_ || profilers_ == nullptr) {
+    return;
+  }
+  if (absl::Status status = profilers_->Stop(); !status.ok()) {
+    LOG(ERROR) << "Profiler session stop failed: " << status;
+    stop_error_ = std::move(status);
+  }
+  stop_time_ns_ = profiler::GetCurrentTimeNanos();
+  stopped_ = true;
+}
+#endif
+
 absl::Status ProfilerSession::Stop() {
 #if !defined(IS_MOBILE_PLATFORM)
   absl::MutexLock l(mutex_);
-  if (profilers_ != nullptr) {
-    auto status = profilers_->Stop();
-    stop_time_ns_ = profiler::GetCurrentTimeNanos();
-    return status;
+  if (!status_.ok()) {
+    return status_;
   }
-#endif
+  StopLocked();
+  return stop_error_;
+#else
   return absl::OkStatus();
+#endif
 }
 
 std::vector<tensorflow::profiler::XSpace> ProfilerSession::SerializeChunks() {
   std::vector<tensorflow::profiler::XSpace> spaces;
 #if !defined(IS_MOBILE_PLATFORM)
   absl::MutexLock l(mutex_);
+  if (!status_.ok()) {
+    return {};
+  }
   if (profilers_ == nullptr) {
     profiler_lock_.ReleaseIfActive();
     return spaces;
   }
+  StopLocked();
 
   auto* orchestrator = dynamic_cast<
       profiler::ContinuousProfilerOrchestrator<profiler::ProfilerInterface>*>(
@@ -116,6 +150,7 @@ std::vector<tensorflow::profiler::XSpace> ProfilerSession::SerializeChunks() {
     spaces = orchestrator->SerializeChunks();
   }
   for (auto& space : spaces) {
+    AddUniqueHostname(options_, &space);
     profiler::SetXSpacePidIfNotSet(space, tsl::Env::Default()->GetProcessId());
     profiler::PostProcessSingleHostXSpace(&space, start_time_ns_,
                                           stop_time_ns_);
@@ -133,8 +168,7 @@ absl::Status ProfilerSession::CollectDataInternal(XSpace* space) {
   TF_RETURN_IF_ERROR(status_);
   LOG(INFO) << "Profiler session collecting data.";
   if (profilers_ != nullptr) {
-    profilers_->Stop().IgnoreError();
-    stop_time_ns_ = profiler::GetCurrentTimeNanos();
+    StopLocked();
     profilers_->CollectData(space).IgnoreError();
     profilers_.reset();  // data has been collected.
   }
@@ -146,8 +180,8 @@ absl::Status ProfilerSession::CollectDataInternal(XSpace* space) {
 
 absl::Status ProfilerSession::CollectData(XSpace* space) {
 #if !defined(IS_MOBILE_PLATFORM)
-  space->add_hostnames(port::Hostname());
   TF_RETURN_IF_ERROR(CollectDataInternal(space));
+  AddUniqueHostname(options_, space);
   profiler::SetXSpacePidIfNotSet(*space, tsl::Env::Default()->GetProcessId());
   profiler::PostProcessSingleHostXSpace(space, start_time_ns_, stop_time_ns_);
 #endif
@@ -198,7 +232,9 @@ ProfilerSession::ProfilerSession(const ProfileOptions& options)
 
   if (enable_continuous_profiling) {
     profilers_ = std::make_unique<tsl::profiler::ContinuousProfilerOrchestrator<
-        tsl::profiler::ProfilerInterface> >(std::move(collection));
+        tsl::profiler::ProfilerInterface> >(
+        std::move(collection), tsl::profiler::kDefaultMaxBufferBytes,
+        /*poll_on_start_failure=*/!options_.raise_error_on_start_failure());
   } else {
     profilers_ = std::move(collection);
   }

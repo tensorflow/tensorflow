@@ -16,11 +16,15 @@ limitations under the License.
 #define TENSORFLOW_TSL_PROFILER_LIB_PROFILER_COLLECTION_H_
 
 #include <any>
+#include <cstddef>
 #include <memory>
+#include <string>
 #include <vector>
 
+#include "absl/base/thread_annotations.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/synchronization/mutex.h"
 #include "tsl/profiler/lib/profiler_interface.h"
 #include "tsl/profiler/protobuf/xplane.pb.h"
 
@@ -45,7 +49,19 @@ class ProfilerCollection : public ProfilerInterface {
                          tensorflow::profiler::XSpace* space) override;
 
  private:
+  void RecordError(const ProfilerInterface& profiler,
+                   const absl::Status& status);
+  bool ClaimUnannouncedErrors();
+  void FlushErrors(tensorflow::profiler::XSpace* space);
+
   std::vector<std::unique_ptr<ProfilerInterface>> profilers_;
+  std::vector<bool> skip_collect_data_;
+  bool stopped_ = false;
+
+  absl::Mutex mutex_;
+  std::vector<std::string> errors_ ABSL_GUARDED_BY(mutex_);
+  size_t announced_errors_ ABSL_GUARDED_BY(mutex_) = 0;
+  size_t flushed_ ABSL_GUARDED_BY(mutex_) = 0;
 };
 
 }  // namespace profiler

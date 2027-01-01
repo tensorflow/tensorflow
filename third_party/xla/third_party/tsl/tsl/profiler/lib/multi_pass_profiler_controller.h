@@ -50,6 +50,9 @@ class MultiPassProfilerController : public MultiPassProfilerInterface {
   absl::Status StopPass() override;
 
   // ProfilerInterface methods
+  absl::string_view name() const override {
+    return profiler_ != nullptr ? profiler_->name() : "";
+  }
   absl::Status Start() override;
   absl::Status Stop() override;
   absl::Status CollectData(tensorflow::profiler::XSpace* space) override;
