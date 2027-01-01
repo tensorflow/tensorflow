@@ -457,9 +457,19 @@ class MathTest(PForTestCase, parameterized.TestCase):
           self._test_loop_fn(loop_fn, 2)
 
   def test_bias_add(self):
-    for data_format in ("NCHW", "NHWC"):
+    # (data_format, value shape without the leading loop dimension, channel
+    # axis of that value). "NC..." data formats place the channel at axis 1 of
+    # the value, while "N...C" data formats place it at the last axis.
+    test_cases = (
+        ("NCHW", [3, 4, 5, 6], 1),
+        ("NCW", [4, 5, 6], 1),
+        ("NCDHW", [4, 5, 6, 7], 1),
+        ("NHWC", [3, 4, 5, 6], -1),
+        ("NDHWC", [3, 4, 5, 6, 7], -1),
+    )
+    for data_format, value_shape, channel_axis in test_cases:
       for stacked_value in (True, False):
-        x_shape = [3, 4, 5, 6]
+        x_shape = list(value_shape)
         if stacked_value:
           x_shape = [2] + x_shape
         x = random_ops.random_uniform(x_shape)
@@ -467,9 +477,9 @@ class MathTest(PForTestCase, parameterized.TestCase):
           if not (stacked_value or stacked_bias):
             continue
           with backprop.GradientTape(persistent=True) as g:
-            bias_dim = -1
-            if data_format == "NCHW":
-              bias_dim = 2 if stacked_value else 1
+            bias_dim = channel_axis
+            if stacked_value and channel_axis != -1:
+              bias_dim = channel_axis + 1
             bias_shape = [x_shape[bias_dim]]
             if stacked_bias:
               bias_shape = [2] + bias_shape
