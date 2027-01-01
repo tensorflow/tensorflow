@@ -26,6 +26,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <memory>
 
 #include "tensorflow/core/framework/op_kernel.h"
@@ -280,13 +281,17 @@ struct RandomBinomialFunctor<CPUDevice, T, U> {
             }
           }
         } else {  // prob is NaN
-          // TODO(srvasude): What should happen if prob is NaN but the output
-          // type is an integer (which doesn't have a sentinel for NaN)?  Fail
-          // the whole batch sample?  Return a specialized sentinel like -1?
+          // Integer types have no NaN, and converting NaN to an integer is
+          // undefined behavior: clang removes the store, so the output would
+          // keep the previous contents of the buffer. Return -1 in that case,
+          // which is never a valid sample.
+          const U invalid_sample = std::numeric_limits<U>::has_quiet_NaN
+                                       ? std::numeric_limits<U>::quiet_NaN()
+                                       : static_cast<U>(-1);
           for (int64_t sample_idx = output_idx % samples_per_batch;
                sample_idx < samples_per_batch && output_idx < limit_output;
                ++sample_idx, ++output_idx) {
-            output_batch_offset[sample_idx * num_batches] = static_cast<U>(NAN);
+            output_batch_offset[sample_idx * num_batches] = invalid_sample;
           }
         }
       }
