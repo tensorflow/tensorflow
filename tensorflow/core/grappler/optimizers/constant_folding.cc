@@ -73,12 +73,16 @@ const int64_t kMaxConstantSize = 100 * 1024;
 namespace {
 template <typename T>
 bool AllValuesAre(const TensorProto& proto, const T& value) {
+  // Verify the proto dtype before decoding so flat<T>() never sees a mismatch.
+  if (proto.dtype() != DataTypeToEnum<T>::value) {
+    return false;
+  }
   Tensor tensor;
   if (!tensor.FromProto(proto)) {
     return false;
   }
   auto values = tensor.flat<T>();
-  for (int i = 0; i < tensor.NumElements(); ++i) {
+  for (int64_t i = 0; i < tensor.NumElements(); ++i) {
     if (values(i) != value) {
       return false;
     }
@@ -1800,13 +1804,13 @@ absl::Status ConstantFolding::IsSimplifiableReshape(
   return absl::OkStatus();
 }
 
-#define IS_VALUE_CASE(DTYPE, VALUE)                   \
+#define IS_VALUE_CASE(DTYPE, PROTO, VALUE)            \
   case DTYPE:                                         \
     return AllValuesAre<EnumToDataType<DTYPE>::Type>( \
-        node.attr().at("value").tensor(), EnumToDataType<DTYPE>::Type(VALUE))
+        PROTO, EnumToDataType<DTYPE>::Type(VALUE))
 
-#define IS_ONES_CASE(TYPE) IS_VALUE_CASE(TYPE, 1)
-#define IS_ZEROS_CASE(TYPE) IS_VALUE_CASE(TYPE, 0)
+#define IS_ONES_CASE(TYPE) IS_VALUE_CASE(TYPE, value_proto, 1)
+#define IS_ZEROS_CASE(TYPE) IS_VALUE_CASE(TYPE, value_proto, 0)
 
 bool ConstantFolding::IsOnes(const NodeDef& node) const {
   if (feed_nodes_.find(node.name()) != feed_nodes_.end()) {
@@ -1819,8 +1823,13 @@ bool ConstantFolding::IsOnes(const NodeDef& node) const {
     return values != nullptr && IsOnes(*values);
   }
   if (node.op() != "Const") return false;
-  if (node.attr().count("dtype") == 0) return false;
-  const auto dtype = node.attr().at("dtype").type();
+  const auto dtype_it = node.attr().find("dtype");
+  const auto value_it = node.attr().find("value");
+  if (dtype_it == node.attr().end() || value_it == node.attr().end()) {
+    return false;
+  }
+  const DataType dtype = dtype_it->second.type();
+  const TensorProto& value_proto = value_it->second.tensor();
   switch (dtype) {
     IS_ONES_CASE(DT_BOOL);
     IS_ONES_CASE(DT_HALF);
@@ -1858,8 +1867,13 @@ bool ConstantFolding::IsZeros(const NodeDef& node) const {
     return values != nullptr && IsZeros(*values);
   }
   if (!IsConstant(node)) return false;
-  if (node.attr().count("dtype") == 0) return false;
-  const auto dtype = node.attr().at("dtype").type();
+  const auto dtype_it = node.attr().find("dtype");
+  const auto value_it = node.attr().find("value");
+  if (dtype_it == node.attr().end() || value_it == node.attr().end()) {
+    return false;
+  }
+  const DataType dtype = dtype_it->second.type();
+  const TensorProto& value_proto = value_it->second.tensor();
   switch (dtype) {
     IS_ZEROS_CASE(DT_BOOL);
     IS_ZEROS_CASE(DT_HALF);
@@ -1885,6 +1899,10 @@ bool ConstantFolding::IsZeros(const NodeDef& node) const {
   }
   return false;
 }
+
+#undef IS_ZEROS_CASE
+#undef IS_ONES_CASE
+#undef IS_VALUE_CASE
 
 bool ConstantFolding::ReplaceOperationWithBroadcastTo(
     int input_to_broadcast, const GraphProperties& properties, NodeDef* node,

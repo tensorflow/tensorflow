@@ -21,15 +21,23 @@ limitations under the License.
 #include <string>
 #include <vector>
 
+#include "absl/status/status.h"
+#include "absl/strings/str_cat.h"
 #include "tensorflow/cc/ops/array_ops.h"
 #include "tensorflow/cc/ops/array_ops_internal.h"
 #include "tensorflow/cc/ops/const_op.h"
 #include "tensorflow/cc/ops/resource_variable_ops.h"
 #include "tensorflow/cc/ops/standard_ops.h"
+#include "tensorflow/core/framework/attr_value.pb.h"
 #include "tensorflow/core/framework/full_type.pb.h"
 #include "tensorflow/core/framework/function_testlib.h"
+#include "tensorflow/core/framework/graph.pb.h"
 #include "tensorflow/core/framework/node_def.pb.h"
+#include "tensorflow/core/framework/tensor.h"
+#include "tensorflow/core/framework/tensor.pb.h"
+#include "tensorflow/core/framework/tensor_shape.h"
 #include "tensorflow/core/framework/tensor_testutil.h"
+#include "tensorflow/core/framework/types.h"
 #include "tensorflow/core/framework/types.pb.h"
 #include "tensorflow/core/grappler/grappler_item.h"
 #include "tensorflow/core/grappler/utils.h"
@@ -38,6 +46,7 @@ limitations under the License.
 #include "tensorflow/core/lib/strings/str_util.h"
 #include "tensorflow/core/lib/strings/strcat.h"
 #include "tensorflow/core/platform/tensor_coding.h"
+#include "tensorflow/core/platform/test.h"
 
 namespace tensorflow {
 namespace grappler {
@@ -5265,6 +5274,262 @@ TEST_F(ConstantFoldingTest, TensorArraySizeDynamicOrMalformedDynamicSize) {
     }
     GraphDef got;
     ExpectOnlyControlTensorArraySizeMaterialized(item, "array", &got);
+  }
+}
+
+const NodeDef* FindNodeByName(const GraphDef& graph, const std::string& name) {
+  for (const NodeDef& node : graph.node()) {
+    if (node.name() == name) {
+      return &node;
+    }
+  }
+  return nullptr;
+}
+
+absl::Status RunBinaryConstSimplification(DataType op_dtype,
+                                          const TensorProto& value_proto,
+                                          bool use_mul, bool const_on_lhs,
+                                          GraphDef* output) {
+  const TensorShape shape({2, 2});
+  Scope scope = Scope::NewRootScope();
+  Output x = ops::Placeholder(scope.WithOpName("x"), op_dtype,
+                              ops::Placeholder::Shape(shape));
+  TensorProto init_proto;
+  init_proto.set_dtype(op_dtype);
+  shape.AsProto(init_proto.mutable_tensor_shape());
+  Output c = ops::ConstFromProto(scope.WithOpName("c"), init_proto);
+  const Output& lhs = const_on_lhs ? c : x;
+  const Output& rhs = const_on_lhs ? x : c;
+  if (use_mul) {
+    ops::Mul(scope.WithOpName("out"), lhs, rhs);
+  } else {
+    ops::Add(scope.WithOpName("out"), lhs, rhs);
+  }
+
+  // Co-located valid control op in the same graph so shape-inference failure
+  // cannot silently bypass arithmetic simplification.
+  Output ctrl_x = ops::Placeholder(scope.WithOpName("ctrl_x"), DT_FLOAT,
+                                   ops::Placeholder::Shape(shape));
+  Output ctrl_c =
+      ops::Const(scope.WithOpName("ctrl_c"), use_mul ? 1.0f : 0.0f, shape);
+  const Output& ctrl_lhs = const_on_lhs ? ctrl_c : ctrl_x;
+  const Output& ctrl_rhs = const_on_lhs ? ctrl_x : ctrl_c;
+  if (use_mul) {
+    ops::Mul(scope.WithOpName("ctrl_out"), ctrl_lhs, ctrl_rhs);
+  } else {
+    ops::Add(scope.WithOpName("ctrl_out"), ctrl_lhs, ctrl_rhs);
+  }
+
+  GrapplerItem item;
+  item.fetch = {"out", "ctrl_out"};
+  if (absl::Status status = scope.ToGraphDef(&item.graph); !status.ok()) {
+    return status;
+  }
+  bool found = false;
+  for (NodeDef& node : *item.graph.mutable_node()) {
+    if (node.name() == "c") {
+      found = true;
+      *(*node.mutable_attr())["value"].mutable_tensor() = value_proto;
+    }
+  }
+  if (!found) {
+    return absl::InternalError("Expected Const node 'c' in graph");
+  }
+  ConstantFolding optimizer(/*cpu_device=*/nullptr);
+  return optimizer.Optimize(/*cluster=*/nullptr, item, output);
+}
+
+TEST_F(ConstantFoldingTest,
+       ConstValueDtypeMismatchSkipsArithmeticSimplification) {
+  struct Case {
+    DataType op_dtype;
+    Tensor zero_tensor;
+    Tensor one_tensor;
+    bool use_tensor_content;
+  };
+  const TensorShape shape({2, 2});
+  const std::vector<Case> cases = {
+      {DT_DOUBLE, test::AsTensor<float>({0.0f, 0.0f, 0.0f, 0.0f}, shape),
+       test::AsTensor<float>({1.0f, 1.0f, 1.0f, 1.0f}, shape),
+       /*use_tensor_content=*/false},
+      {DT_FLOAT, test::AsTensor<double>({0.0, 0.0, 0.0, 0.0}, shape),
+       test::AsTensor<double>({1.0, 1.0, 1.0, 1.0}, shape),
+       /*use_tensor_content=*/true},
+      {DT_INT64, test::AsTensor<int32_t>({0, 0, 0, 0}, shape),
+       test::AsTensor<int32_t>({1, 1, 1, 1}, shape),
+       /*use_tensor_content=*/false},
+      {DT_INT32, test::AsTensor<int8_t>({0, 0, 0, 0}, shape),
+       test::AsTensor<int8_t>({1, 1, 1, 1}, shape),
+       /*use_tensor_content=*/true},
+  };
+
+  // Control: matching Const dtype and TensorProto dtype simplifies to Identity.
+  for (bool use_mul : {false, true}) {
+    for (bool const_on_lhs : {false, true}) {
+      SCOPED_TRACE(
+          absl::StrCat("use_mul=", use_mul, " const_on_lhs=", const_on_lhs));
+      TensorProto matching_proto;
+      const double v = use_mul ? 1.0 : 0.0;
+      test::AsTensor<double>({v, v, v, v}, shape).AsProtoField(&matching_proto);
+      GraphDef output;
+      TF_ASSERT_OK(RunBinaryConstSimplification(
+          DT_DOUBLE, matching_proto, use_mul, const_on_lhs, &output));
+      const NodeDef* ctrl_out = FindNodeByName(output, "ctrl_out");
+      ASSERT_NE(ctrl_out, nullptr);
+      EXPECT_EQ(ctrl_out->op(), "Identity");
+      const NodeDef* out = FindNodeByName(output, "out");
+      ASSERT_NE(out, nullptr);
+      EXPECT_EQ(out->op(), "Identity");
+    }
+  }
+
+  // Mismatched value proto dtype must leave the arithmetic op unchanged.
+  for (const Case& tc : cases) {
+    for (bool use_mul : {false, true}) {
+      for (bool const_on_lhs : {false, true}) {
+        SCOPED_TRACE(absl::StrCat("op_dtype=", DataTypeString(tc.op_dtype),
+                                  " use_mul=", use_mul,
+                                  " const_on_lhs=", const_on_lhs));
+        TensorProto value_proto;
+        const Tensor& tensor = use_mul ? tc.one_tensor : tc.zero_tensor;
+        if (tc.use_tensor_content) {
+          tensor.AsProtoTensorContent(&value_proto);
+        } else {
+          tensor.AsProtoField(&value_proto);
+        }
+        GraphDef output;
+        TF_ASSERT_OK(RunBinaryConstSimplification(
+            tc.op_dtype, value_proto, use_mul, const_on_lhs, &output));
+        const NodeDef* ctrl_out = FindNodeByName(output, "ctrl_out");
+        ASSERT_NE(ctrl_out, nullptr);
+        EXPECT_EQ(ctrl_out->op(), "Identity");
+        const NodeDef* out = FindNodeByName(output, "out");
+        ASSERT_NE(out, nullptr);
+        EXPECT_EQ(out->op(), use_mul ? "Mul" : "Add");
+        ASSERT_EQ(out->input_size(), 2);
+        EXPECT_EQ(out->input(0), const_on_lhs ? "c" : "x");
+        EXPECT_EQ(out->input(1), const_on_lhs ? "x" : "c");
+      }
+    }
+  }
+}
+
+TEST_F(ConstantFoldingTest, ConstValueDtypeMismatchSkipsSelectSimplification) {
+  const TensorShape shape({2, 2});
+  for (bool is_ones : {false, true}) {
+    for (bool mismatch : {false, true}) {
+      SCOPED_TRACE(absl::StrCat("is_ones=", is_ones, " mismatch=", mismatch));
+      Scope scope = Scope::NewRootScope();
+      Output pred = ops::Const(scope.WithOpName("pred"), is_ones, shape);
+      Output then_val = ops::Placeholder(scope.WithOpName("then_val"), DT_FLOAT,
+                                         ops::Placeholder::Shape(shape));
+      Output else_val = ops::Placeholder(scope.WithOpName("else_val"), DT_FLOAT,
+                                         ops::Placeholder::Shape(shape));
+      Output select =
+          ops::SelectV2(scope.WithOpName("select"), pred, then_val, else_val);
+      Output id = ops::Identity(scope.WithOpName("id"), select);
+      Output ctrl_pred =
+          ops::Const(scope.WithOpName("ctrl_pred"), is_ones, shape);
+      Output ctrl_select = ops::SelectV2(scope.WithOpName("ctrl_select"),
+                                         ctrl_pred, then_val, else_val);
+
+      GrapplerItem item;
+      item.fetch = {"id", "ctrl_select"};
+      TF_ASSERT_OK(scope.ToGraphDef(&item.graph));
+      if (mismatch) {
+        const int32_t v = is_ones ? 1 : 0;
+        TensorProto mismatched_proto;
+        test::AsTensor<int32_t>({v, v, v, v}, shape)
+            .AsProtoField(&mismatched_proto);
+        bool found = false;
+        for (NodeDef& node : *item.graph.mutable_node()) {
+          if (node.name() == "pred") {
+            found = true;
+            *(*node.mutable_attr())["value"].mutable_tensor() =
+                mismatched_proto;
+          }
+        }
+        ASSERT_TRUE(found);
+      }
+
+      ConstantFolding optimizer(/*cpu_device=*/nullptr);
+      GraphDef output;
+      TF_ASSERT_OK(optimizer.Optimize(/*cluster=*/nullptr, item, &output));
+      const NodeDef* ctrl_select_node = FindNodeByName(output, "ctrl_select");
+      ASSERT_NE(ctrl_select_node, nullptr);
+      EXPECT_EQ(ctrl_select_node->op(), "Identity");
+      const NodeDef* select_node = FindNodeByName(output, "select");
+      ASSERT_NE(select_node, nullptr);
+      if (mismatch) {
+        EXPECT_EQ(select_node->op(), "SelectV2");
+        ASSERT_EQ(select_node->input_size(), 3);
+        EXPECT_EQ(select_node->input(0), "pred");
+        EXPECT_EQ(select_node->input(1), "then_val");
+        EXPECT_EQ(select_node->input(2), "else_val");
+      } else {
+        EXPECT_EQ(select_node->op(), "Identity");
+      }
+    }
+  }
+}
+
+TEST_F(ConstantFoldingTest,
+       ConstMissingValueSkipsVariableUpdateSimplification) {
+  for (bool is_ones : {false, true}) {
+    SCOPED_TRACE(absl::StrCat("is_ones=", is_ones));
+    Scope scope = Scope::NewRootScope();
+    Output var = ops::VarHandleOp(scope.WithOpName("var"), DT_FLOAT, {2, 2});
+    ops::Const(scope.WithOpName("indices"), 0, {1});
+    const float val = is_ones ? 1.0f : 0.0f;
+    const TensorShape delta_shape =
+        is_ones ? TensorShape({1, 2}) : TensorShape({2, 2});
+    ops::Const(scope.WithOpName("valid_delta"), val, delta_shape);
+    ops::Const(scope.WithOpName("missing_delta"), val, delta_shape);
+    GrapplerItem item;
+    item.fetch = {"control", "missing"};
+    TF_ASSERT_OK(scope.ToGraphDef(&item.graph));
+
+    // Break topological sort so GraphProperties::InferStatically clears
+    // properties before SymbolicShapeRefiner runs node.attr().at("value").
+    *item.graph.add_node() =
+        test::function::NDef("cycle_a", "NoOp", {"^cycle_b"}, {});
+    *item.graph.add_node() =
+        test::function::NDef("cycle_b", "NoOp", {"^cycle_a"}, {});
+
+    const std::string op =
+        is_ones ? "ResourceScatterMul" : "AssignAddVariableOp";
+    const auto add_update = [&](const std::string& name,
+                                const std::string& delta) {
+      if (is_ones) {
+        *item.graph.add_node() =
+            test::function::NDef(name, op, {"var", "indices", delta},
+                                 {{"dtype", DT_FLOAT}, {"Tindices", DT_INT32}});
+      } else {
+        *item.graph.add_node() = test::function::NDef(name, op, {"var", delta},
+                                                      {{"dtype", DT_FLOAT}});
+      }
+    };
+    add_update("control", "valid_delta");
+    add_update("missing", "missing_delta");
+
+    bool found = false;
+    for (NodeDef& node : *item.graph.mutable_node()) {
+      if (node.name() == "missing_delta") {
+        found = true;
+        ASSERT_EQ(node.mutable_attr()->erase("value"), 1);
+      }
+    }
+    ASSERT_TRUE(found);
+
+    ConstantFolding optimizer(/*cpu_device=*/nullptr);
+    GraphDef output;
+    TF_ASSERT_OK(optimizer.Optimize(/*cluster=*/nullptr, item, &output));
+    const NodeDef* control = FindNodeByName(output, "control");
+    const NodeDef* missing = FindNodeByName(output, "missing");
+    ASSERT_NE(control, nullptr);
+    ASSERT_NE(missing, nullptr);
+    EXPECT_EQ(control->op(), "NoOp");
+    EXPECT_EQ(missing->op(), op);
   }
 }
 
