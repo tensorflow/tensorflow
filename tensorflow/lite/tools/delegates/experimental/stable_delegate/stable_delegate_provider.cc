@@ -125,10 +125,9 @@ TfLiteDelegatePtr StableDelegatePluginLoader::CreateStableDelegate(
       !entry->stable_delegate->delegate_plugin) {
     return CreateNullDelegate();
   }
-  const TfLiteOpaqueDelegatePlugin* delegate_plugin =
-      entry->stable_delegate->delegate_plugin;
-  return TfLiteDelegatePtr(delegate_plugin->create(entry->parsed_settings),
-                           delegate_plugin->destroy);
+  return TfLiteDelegatePtr(delegates::utils::CreateTrackedStableDelegate(
+                               entry->stable_delegate, entry->parsed_settings),
+                           delegates::utils::DestroyTrackedStableDelegate);
 }
 
 }  // namespace
