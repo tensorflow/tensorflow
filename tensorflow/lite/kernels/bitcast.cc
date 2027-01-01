@@ -78,7 +78,19 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
   TfLiteIntArray* output_size = nullptr;
   TF_LITE_ENSURE_OK(context,
                     CalculateShape(context, input, output, &output_size));
-  return context->ResizeTensor(context, output, output_size);
+  TF_LITE_ENSURE_OK(context,
+                    context->ResizeTensor(context, output, output_size));
+  // Eval copies the bytes of the input as they are, so the output has to hold
+  // as many. It does not when one of the types packs several elements into a
+  // byte, as int4 does, and the other packs them differently:
+  // CalculateShape() counts an element of such a type as one byte.
+  if (input->bytes != output->bytes) {
+    TF_LITE_KERNEL_LOG(context, "BITCAST from %s to %s is not supported.",
+                       TfLiteTypeGetName(input->type),
+                       TfLiteTypeGetName(output->type));
+    return kTfLiteError;
+  }
+  return kTfLiteOk;
 }
 
 TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
@@ -88,6 +100,7 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
   TF_LITE_ENSURE_OK(context,
                     GetOutputSafe(context, node, kOutputTensor, &output));
 
+  TF_LITE_ENSURE_EQ(context, input->bytes, output->bytes);
   // Only copy data if input and output do not share a buffer.
   if (output->data.data != input->data.data) {
     memcpy(output->data.data, input->data.data, input->bytes);

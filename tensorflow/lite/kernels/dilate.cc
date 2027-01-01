@@ -262,6 +262,14 @@ TfLiteStatus Prepare(TfLiteContext* context, TfLiteNode* node) {
   TF_LITE_ENSURE_EQ(context, ctx.input_tensor->type, ctx.output_tensor->type);
   TF_LITE_ENSURE_EQ(context, ctx.input_tensor->type,
                     ctx.padding_value_tensor->type);
+  // The kernel moves elements of whole bytes. Tensors of int2, int4 and uint4
+  // pack several elements into a byte.
+  const int element_bits = TfLiteTypeGetSizeBits(ctx.input_tensor->type);
+  if (element_bits > 0 && element_bits < 8) {
+    TF_LITE_KERNEL_LOG(context, "DILATE does not support %s.",
+                       TfLiteTypeGetName(ctx.input_tensor->type));
+    return kTfLiteError;
+  }
   if (!IsConstantTensor(ctx.dilations_tensor)) {
     SetTensorToDynamic(ctx.output_tensor);
     return kTfLiteOk;
