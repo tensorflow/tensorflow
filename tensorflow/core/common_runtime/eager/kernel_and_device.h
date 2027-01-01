@@ -301,7 +301,8 @@ class KernelAndDeviceFunc : public KernelAndDevice {
       const bool function_runs_at_most_once,
       std::optional<std::string> xla_compile_device_type,
       const bool allow_soft_placement, Rendezvous::Factory rendezvous_factory,
-      std::function<int64_t()> get_op_id)
+      std::function<int64_t()> get_op_id,
+      Rendezvous::Factory per_call_rendezvous_factory = {})
       : KernelAndDevice(flr, runner, std::move(collective_executor),
                         host_cpu_device),
         pflr_(pflr),
@@ -321,6 +322,7 @@ class KernelAndDeviceFunc : public KernelAndDevice {
             std::move(input_resource_dtypes_and_shapes)),
         name_(name),
         rendezvous_factory_(std::move(rendezvous_factory)),
+        per_call_rendezvous_factory_(std::move(per_call_rendezvous_factory)),
         get_op_id_(std::move(get_op_id)) {}
 
   ~KernelAndDeviceFunc() override;
@@ -424,6 +426,9 @@ class KernelAndDeviceFunc : public KernelAndDevice {
   std::string name_;
 
   Rendezvous::Factory rendezvous_factory_;
+  // If non-empty, replaces `rendezvous_factory_` during Init() when the
+  // instantiated function is not local send/recv-free. Cleared in Init().
+  Rendezvous::Factory per_call_rendezvous_factory_;
   std::function<int64_t()> get_op_id_;
 };
 

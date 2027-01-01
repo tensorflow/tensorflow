@@ -178,6 +178,17 @@ class ProcessFunctionLibraryRuntime {
   absl::Status IsCrossProcess(FunctionLibraryRuntime::Handle handle,
                               bool* is_cross_process) const;
 
+  // Returns true if multi-device `handle` is instantiated as a single local
+  // partition on `device_name` that has no send/recv nodes and is safe for
+  // synchronous execution. Returns false for unknown or non-multi-device
+  // handles, cross-process functions, and handles instantiated without
+  // `allow_small_function_optimizations`. Only checks direct send/recv nodes in
+  // the partition; function-call nodes (e.g., PartitionedCall, If, While, Case)
+  // that may forward the caller's rendezvous to nested functions are not
+  // inspected here.
+  bool IsLocalSendRecvFree(const std::string& device_name,
+                           FunctionLibraryRuntime::Handle handle) const;
+
   // Delegates to the local FLR that owns state corresponding to `handle` and
   // tells it to release it. If the `handle` isn't needed at all, the local FLR
   // might call RemoveHandle on this to get rid of the state owned by the Proc

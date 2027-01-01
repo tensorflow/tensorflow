@@ -57,6 +57,7 @@ limitations under the License.
 #include "absl/container/inlined_vector.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/string_view.h"
 #include "absl/types/optional.h"
 #include "tensorflow/c/tf_tensor_internal.h"
 #include "tensorflow/compiler/jit/defs.h"
@@ -1130,8 +1131,11 @@ absl::StatusOr<Fprint128> GetKernelCacheKey(
   VLOG(3) << "ctx.RunEagerOpAsFunction(): " << ctx.RunEagerOpAsFunction();
   cache_key = tsl::FingerprintCat128(cache_key, ctx.RunEagerOpAsFunction());
 
-  // The launch-time rendezvous reuse setting is bundled with the kernel, so we
-  // need to include it in the cache key.
+  // Include the requested rendezvous reuse setting in the cache key. When
+  // running eager ops as functions, the kernel may switch to a per-call
+  // rendezvous after Init() based on the instantiated graph, which is itself
+  // a function of the keyed inputs (op attrs, op device, input devices, soft
+  // placement).
   cache_key = tsl::FingerprintCat128(cache_key, reuse_rendezvous_for_functions);
 
   for (int i = 0, end = input_device_ptrs.size(); i < end; ++i) {
@@ -1466,6 +1470,8 @@ absl::Status GetOrCreateKernelAndDevice(
     bool allow_small_function_optimizations = false;
     bool int_args_and_retvals_on_device = false;
     bool allow_control_flow_sync_execution = false;
+    bool is_send_or_recv_op = false;
+    bool has_func_attr = false;
     // TODO(b/176491312): Remove this if shape inference on import flag is
     // removed.
     bool shape_inference_on_tfe_dialect_import = true;
@@ -1476,14 +1482,27 @@ absl::Status GetOrCreateKernelAndDevice(
       // _apply_op_helper's validation (which is reached when executing in
       // graph mode) or the eager execution's validation (which is reached via
       // the CreateOpKernel call).
-      auto validate_op = [](EagerOperation* op) -> absl::Status {
+      const OpDef* orig_op_def = nullptr;
+      auto validate_op = [&orig_op_def](EagerOperation* op) -> absl::Status {
         const NodeDef& node_def = op->MutableAttrs()->BuildNodeDef();
-        const OpDef* op_def;
         TF_RETURN_IF_ERROR(
-            OpRegistry::Global()->LookUpOpDef(node_def.op(), &op_def));
-        return ValidateNodeDef(node_def, *op_def);
+            OpRegistry::Global()->LookUpOpDef(node_def.op(), &orig_op_def));
+        return ValidateNodeDef(node_def, *orig_op_def);
       };
       TF_RETURN_IF_ERROR(validate_op(op));
+      const absl::string_view orig_op_name = op->Name();
+      is_send_or_recv_op = orig_op_name == "_Send" || orig_op_name == "_Recv" ||
+                           orig_op_name == "_HostSend" ||
+                           orig_op_name == "_HostRecv" ||
+                           orig_op_name == "Send" || orig_op_name == "Recv";
+      if (orig_op_def != nullptr) {
+        for (const auto& attr : orig_op_def->attr()) {
+          if (attr.type() == "func" || attr.type() == "list(func)") {
+            has_func_attr = true;
+            break;
+          }
+        }
+      }
       TF_RETURN_IF_ERROR(WrapInCallOp(op, &wrapped_op));
       DCHECK(wrapped_op);
       DCHECK(wrapped_op->is_function());
@@ -1561,8 +1580,36 @@ absl::Status GetOrCreateKernelAndDevice(
       get_op_id = [&ctx]() { return ctx.RemoteMgr()->NextOpId(); };
 #endif  // IS_MOBILE_PLATFORM
 
-      auto rendezvous_creator =
-          ctx.RendezvousFactory(reuse_rendezvous_for_functions);
+      const bool use_shared_rendezvous =
+          reuse_rendezvous_for_functions && !has_func_attr;
+      auto rendezvous_creator = ctx.RendezvousFactory(use_shared_rendezvous);
+      Rendezvous::Factory per_call_rendezvous_factory;
+      if (use_shared_rendezvous && !is_send_or_recv_op) {
+        // Cross-device partitions (most notably GPU/XLA_GPU ops taking a
+        // host-memory int32 input such as Reshape, Fill, Tile, Transpose,
+        // StridedSlice, ConcatV2, and reductions with axis), same-device
+        // host-memory send/recv on non-CPU devices, and ops with
+        // func/list(func) attributes that forward ctx->rendezvous() to nested
+        // functions all use rendezvous keys that collide across concurrent
+        // calls if they share global_rendezvous_for_functions_. Keep the
+        // shared rendezvous only for explicit Send/Recv ops and
+        // single-partition local ops with no send/recv nodes or function
+        // attributes. Explicit Send/Recv inside a raw eager functional op body
+        // now uses a per-call rendezvous and no longer pairs with top-level
+        // eager Send/Recv; this is an intentional trade-off for concurrency
+        // safety. Note that wrapped explicit Send/Recv ops themselves still
+        // keep the shared rendezvous to pair across calls, so a wrapped
+        // Send/Recv with cross-device or host-memory input partitioning (e.g.,
+        // _Send on CPU:1 with a CPU:0 input, or _HostSend on GPU) can still
+        // collide on partition-inserted send/recv keys under concurrent calls.
+        //
+        // GetKernelCacheKey above hashed the requested reuse bit rather than
+        // this post-Init decision to keep the cache-hit path free of extra
+        // lookups; this stays consistent because the effective value depends
+        // only on keyed inputs (op attrs, op device, input devices, soft
+        // placement) and the graph instantiated from them.
+        per_call_rendezvous_factory = ctx.RendezvousFactory(false);
+      }
       kernel.reset(new KernelAndDeviceFunc(
           flr, ctx.pflr(), std::move(input_device_ptrs),
           std::move(composite_devices),
@@ -1572,7 +1619,8 @@ absl::Status GetOrCreateKernelAndDevice(
           allow_control_flow_sync_execution,
           shape_inference_on_tfe_dialect_import, int_args_and_retvals_on_device,
           function_runs_at_most_once, xla_compile_device_type,
-          ctx.AllowSoftPlacement(), std::move(rendezvous_creator), get_op_id));
+          ctx.AllowSoftPlacement(), std::move(rendezvous_creator), get_op_id,
+          std::move(per_call_rendezvous_factory)));
     } else {
       VLOG(2) << "Running " << ndef.op() << " using op kernel. "
               << ". Full node_def=" << ndef.DebugString();
