@@ -421,23 +421,29 @@ class LinearOperatorKronecker(linear_operator.LinearOperator):
     #    |X1| ** (T / m) * |X2| ** (m * (T / m) / n) *  ... =
     #    |X1| ** (T / m) * |X2| ** (T / n) * | X3 x X4... | ** (m * n)
     #    And by doing induction we have product(|X_i| ** (T / dim(X_i))).
-    total = self.domain_dimension_tensor()
+    # T / dim(X_i) is computed as the product of the other operators' domain
+    # dimensions, so that a 0 x 0 factor doesn't give 0 / 0.
     determinant = 1.
-    for operator in self.operators:
+    for i, operator in enumerate(self.operators):
       determinant = determinant * operator.determinant() ** math_ops.cast(
-          total / operator.domain_dimension_tensor(),
-          dtype=operator.dtype)
+          self._other_domain_dimensions(i), dtype=operator.dtype)
     return determinant
 
   def _log_abs_determinant(self):
     # This will be sum((total / dim(x_i)) * log |X_i|)
-    total = self.domain_dimension_tensor()
     log_abs_det = 0.
-    for operator in self.operators:
+    for i, operator in enumerate(self.operators):
       log_abs_det += operator.log_abs_determinant() * math_ops.cast(
-          total / operator.domain_dimension_tensor(),
-          dtype=operator.dtype)
+          self._other_domain_dimensions(i), dtype=operator.dtype)
     return log_abs_det
+
+  def _other_domain_dimensions(self, index):
+    """Product of the domain dimensions of all operators but `index`."""
+    other = 1
+    for i, operator in enumerate(self.operators):
+      if i != index:
+        other = other * operator.domain_dimension_tensor()
+    return other
 
   def _trace(self):
     # tr(A x B) = tr(A) * tr(B)
