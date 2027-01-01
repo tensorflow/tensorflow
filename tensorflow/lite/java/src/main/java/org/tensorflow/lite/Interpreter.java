@@ -100,6 +100,10 @@ public final class Interpreter extends InterpreterImpl implements InterpreterApi
       super(options);
     }
 
+    public Options(Options other) {
+      super((InterpreterImpl.Options) other);
+    }
+
     Options(InterpreterImpl.Options options) {
       super(options);
     }
