@@ -18,6 +18,8 @@ limitations under the License.
 #include <complex>
 #include <cstdint>
 #include <limits>
+#include <string>
+#include <utility>
 #include <vector>
 
 #include "absl/strings/match.h"
@@ -29,6 +31,7 @@ limitations under the License.
 #include "tensorflow/cc/ops/nn_ops.h"
 #include "tensorflow/cc/ops/resource_variable_ops.h"
 #include "tensorflow/cc/ops/standard_ops.h"
+#include "tensorflow/core/framework/attr_value.pb.h"
 #include "tensorflow/core/framework/node_def.pb.h"
 #include "tensorflow/core/framework/tensor_testutil.h"
 #include "tensorflow/core/grappler/grappler_item.h"
@@ -5798,6 +5801,282 @@ TEST_F(ArithmeticOptimizerTest,
     CompareGraphs(item.graph, optimized);
     EXPECT_EQ(CountOpNodes(optimized, "Mul"), 1);
     EXPECT_EQ(CountOpNodes(optimized, "Tile"), 0);
+  }
+}
+
+TEST_F(ArithmeticOptimizerTest, RemoveNegationSkipsInvalidInputLayouts) {
+  tensorflow::Scope s = tensorflow::Scope::NewRootScope();
+  Output x = ops::Placeholder(s.WithOpName("x"), DT_FLOAT,
+                              ops::Placeholder::Shape({2, 2}));
+  Output valid_neg = ops::Neg(s.WithOpName("valid_neg"), x);
+
+  GrapplerItem item;
+  TF_CHECK_OK(s.ToGraphDef(&item.graph));
+
+  AttrValue float_type;
+  float_type.set_type(DT_FLOAT);
+  const std::vector<std::pair<std::string, AttrValue>> float_attrs = {
+      {"T", float_type}};
+
+  // Add an unnamed node so empty-name inputs pass TopologicalSort and reach
+  // RemoveNegationStage directly.
+  AddNode("", "Placeholder", {}, {{"dtype", float_type}}, &item.graph);
+
+  // Neg nodes with missing, control-only, empty-name, extra, or interleaved
+  // inputs.
+  AddNode("neg_zero", "Neg", {}, float_attrs, &item.graph);
+  AddNode("neg_ctrl", "Neg", {"^x"}, float_attrs, &item.graph);
+  AddNode("neg_empty_name", "Neg", {""}, float_attrs, &item.graph);
+  AddNode("neg_port_only", "Neg", {":0"}, float_attrs, &item.graph);
+  AddNode("neg_two", "Neg", {"x", "x"}, float_attrs, &item.graph);
+  AddNode("neg_interleaved", "Neg", {"x", "^x", "x"}, float_attrs, &item.graph);
+
+  // Add, AddV2, and Sub nodes with missing inputs, control inputs in data
+  // slots, empty input names, extra regular inputs, or interleaved regular
+  // inputs.
+  for (const std::string& op : {"Add", "AddV2", "Sub"}) {
+    AddNode(absl::StrCat(op, "_zero"), op, {}, float_attrs, &item.graph);
+    AddNode(absl::StrCat(op, "_one"), op, {"x"}, float_attrs, &item.graph);
+    AddNode(absl::StrCat(op, "_ctrl_slot0"), op, {"^valid_neg", "x"},
+            float_attrs, &item.graph);
+    AddNode(absl::StrCat(op, "_ctrl_slot1"), op, {"x", "^valid_neg"},
+            float_attrs, &item.graph);
+    AddNode(absl::StrCat(op, "_empty_slot0"), op, {"", "valid_neg"},
+            float_attrs, &item.graph);
+    AddNode(absl::StrCat(op, "_empty_slot1"), op, {"valid_neg", ""},
+            float_attrs, &item.graph);
+    AddNode(absl::StrCat(op, "_three_regular"), op, {"valid_neg", "x", "x"},
+            float_attrs, &item.graph);
+    AddNode(absl::StrCat(op, "_interleaved"), op, {"x", "valid_neg", "^x", "x"},
+            float_attrs, &item.graph);
+
+    // Well-formed binary ops whose Neg operands have invalid input layouts.
+    for (const std::string& bad_neg :
+         {"neg_zero", "neg_ctrl", "neg_empty_name", "neg_port_only", "neg_two",
+          "neg_interleaved"}) {
+      AddNode(absl::StrCat(op, "_lhs_", bad_neg), op, {bad_neg, "x"},
+              float_attrs, &item.graph);
+      AddNode(absl::StrCat(op, "_rhs_", bad_neg), op, {"x", bad_neg},
+              float_attrs, &item.graph);
+    }
+  }
+
+  GraphDef output;
+  ArithmeticOptimizer optimizer;
+  EnableOnlyRemoveNegation(&optimizer);
+  TF_ASSERT_OK(optimizer.Optimize(/*cluster=*/nullptr, item, &output));
+  CompareGraphs(item.graph, output);
+}
+
+TEST_F(ArithmeticOptimizerTest, ConvertExpm1SkipsInvalidInputLayouts) {
+  AttrValue float_type;
+  float_type.set_type(DT_FLOAT);
+  const std::vector<std::pair<std::string, AttrValue>> float_attrs = {
+      {"T", float_type}};
+
+  auto expect_valid_sub_rewritten = [](const GrapplerItem& item) {
+    GraphDef expected = item.graph;
+    for (NodeDef& node : *expected.mutable_node()) {
+      if (node.name() == "valid_sub") {
+        node.set_op("Expm1");
+        node.set_input(0, "x");
+        node.set_input(1, "^ones");
+        break;
+      }
+    }
+    return expected;
+  };
+
+  // 1. Valid leading regular-input counts so InferStatically succeeds (proven
+  // by valid_sub rewriting to Expm1) and TrySimplify is not masked.
+  {
+    tensorflow::Scope s = tensorflow::Scope::NewRootScope();
+    Output x = ops::Placeholder(s.WithOpName("x"), DT_FLOAT,
+                                ops::Placeholder::Shape({2, 2}));
+    Output ones = ops::Const(s.WithOpName("ones"), 1.0f, {2, 2});
+    Output valid_exp = ops::Exp(s.WithOpName("valid_exp"), x);
+    Output valid_sub = ops::Sub(s.WithOpName("valid_sub"), valid_exp, ones);
+
+    GrapplerItem item;
+    TF_CHECK_OK(s.ToGraphDef(&item.graph));
+
+    // Add an unnamed Const(1.0f) node so empty-name inputs pass TopologicalSort
+    // and reach ConvertExpm1Stage directly.
+    NodeDef unnamed_ones;
+    for (const NodeDef& node : item.graph.node()) {
+      if (node.name() == "ones") {
+        unnamed_ones = node;
+        unnamed_ones.clear_name();
+        break;
+      }
+    }
+    ASSERT_EQ(unnamed_ones.op(), "Const");
+    *item.graph.add_node() = unnamed_ones;
+
+    AddNode("exp_empty_name", "Exp", {""}, float_attrs, &item.graph);
+    AddNode("exp_port_only", "Exp", {":0"}, float_attrs, &item.graph);
+    AddNode("exp_two", "Exp", {"x", "x"}, float_attrs, &item.graph);
+    AddNode("exp_interleaved", "Exp", {"x", "^x", "x"}, float_attrs,
+            &item.graph);
+
+    AddNode("sub_empty_slot1", "Sub", {"valid_exp", ""}, float_attrs,
+            &item.graph);
+    AddNode("sub_three_regular", "Sub", {"valid_exp", "ones", "x"}, float_attrs,
+            &item.graph);
+    AddNode("sub_interleaved", "Sub", {"valid_exp", "ones", "^x", "x"},
+            float_attrs, &item.graph);
+    AddNode("sub_exp_empty_name", "Sub", {"exp_empty_name", "ones"},
+            float_attrs, &item.graph);
+    AddNode("sub_exp_port_only", "Sub", {"exp_port_only", "ones"}, float_attrs,
+            &item.graph);
+    AddNode("sub_exp_two", "Sub", {"exp_two", "ones"}, float_attrs,
+            &item.graph);
+    AddNode("sub_exp_interleaved", "Sub", {"exp_interleaved", "ones"},
+            float_attrs, &item.graph);
+
+    GraphDef output;
+    ArithmeticOptimizer optimizer;
+    EnableOnlyExpm1(&optimizer);
+    TF_ASSERT_OK(optimizer.Optimize(/*cluster=*/nullptr, item, &output));
+    CompareGraphs(expect_valid_sub_rewritten(item), output);
+  }
+
+  // 2. Empty-name Exp in slot 0 (not a Const) with InferStatically succeeding.
+  {
+    tensorflow::Scope s = tensorflow::Scope::NewRootScope();
+    Output x = ops::Placeholder(s.WithOpName("x"), DT_FLOAT,
+                                ops::Placeholder::Shape({2, 2}));
+    Output ones = ops::Const(s.WithOpName("ones"), 1.0f, {2, 2});
+    Output valid_exp = ops::Exp(s.WithOpName("valid_exp"), x);
+    Output valid_sub = ops::Sub(s.WithOpName("valid_sub"), valid_exp, ones);
+
+    GrapplerItem item;
+    TF_CHECK_OK(s.ToGraphDef(&item.graph));
+    AddNode("", "Exp", {"x"}, float_attrs, &item.graph);
+    AddNode("sub_empty_slot0", "Sub", {"", "ones"}, float_attrs, &item.graph);
+
+    GraphDef output;
+    ArithmeticOptimizer optimizer;
+    EnableOnlyExpm1(&optimizer);
+    TF_ASSERT_OK(optimizer.Optimize(/*cluster=*/nullptr, item, &output));
+    CompareGraphs(expect_valid_sub_rewritten(item), output);
+  }
+
+  // 3. Missing-input and control-in-data-slot cases. Keep sub_ctrl_slot0 with
+  // exp_zero so InferStatically aborts before hitting GraphProperties'
+  // pre-existing negative-port indexing on control-before-regular inputs.
+  {
+    tensorflow::Scope s = tensorflow::Scope::NewRootScope();
+    Output x = ops::Placeholder(s.WithOpName("x"), DT_FLOAT,
+                                ops::Placeholder::Shape({2, 2}));
+    Output ones = ops::Const(s.WithOpName("ones"), 1.0f, {2, 2});
+    Output valid_exp = ops::Exp(s.WithOpName("valid_exp"), x);
+
+    GrapplerItem item;
+    TF_CHECK_OK(s.ToGraphDef(&item.graph));
+    AddNode("exp_zero", "Exp", {}, float_attrs, &item.graph);
+    AddNode("exp_ctrl", "Exp", {"^x"}, float_attrs, &item.graph);
+    AddNode("sub_zero", "Sub", {}, float_attrs, &item.graph);
+    AddNode("sub_one", "Sub", {"valid_exp"}, float_attrs, &item.graph);
+    AddNode("sub_ctrl_slot0", "Sub", {"^valid_exp", "ones"}, float_attrs,
+            &item.graph);
+    AddNode("sub_ctrl_slot1", "Sub", {"valid_exp", "^ones"}, float_attrs,
+            &item.graph);
+    AddNode("sub_exp_zero", "Sub", {"exp_zero", "ones"}, float_attrs,
+            &item.graph);
+    AddNode("sub_exp_ctrl", "Sub", {"exp_ctrl", "ones"}, float_attrs,
+            &item.graph);
+
+    GraphDef output;
+    ArithmeticOptimizer optimizer;
+    EnableOnlyExpm1(&optimizer);
+    TF_ASSERT_OK(optimizer.Optimize(/*cluster=*/nullptr, item, &output));
+    CompareGraphs(item.graph, output);
+  }
+}
+
+TEST_F(ArithmeticOptimizerTest,
+       RemoveNegationAndExpm1PreserveTrailingControlDeps) {
+  tensorflow::Scope s = tensorflow::Scope::NewRootScope();
+  Output x = ops::Placeholder(s.WithOpName("x"), DT_FLOAT,
+                              ops::Placeholder::Shape({2, 2}));
+  Output y = ops::Placeholder(s.WithOpName("y"), DT_FLOAT,
+                              ops::Placeholder::Shape({2, 2}));
+  Output ones = ops::Const(s.WithOpName("ones"), 1.0f, {2, 2});
+  Output ctrl = ops::Const(s.WithOpName("ctrl"), 3.0f, {2, 2});
+
+  Output neg_x = ops::Neg(s.WithOpName("neg_x"), x);
+  Output exp_x = ops::Exp(s.WithOpName("exp_x"), x);
+  Output add_neg =
+      ops::Add(s.WithOpName("add_neg").WithControlDependencies(ctrl), neg_x, y);
+  Output sub_neg =
+      ops::Sub(s.WithOpName("sub_neg").WithControlDependencies(ctrl), y, neg_x);
+  Output sub_exp = ops::Sub(
+      s.WithOpName("sub_exp").WithControlDependencies(ctrl), exp_x, ones);
+
+  Output out_add = ops::Identity(s.WithOpName("out_add"), add_neg);
+  Output out_sub = ops::Identity(s.WithOpName("out_sub"), sub_neg);
+  Output out_exp = ops::Identity(s.WithOpName("out_exp"), sub_exp);
+
+  GrapplerItem item;
+  item.fetch = {"out_add", "out_sub", "out_exp"};
+  TF_CHECK_OK(s.ToGraphDef(&item.graph));
+
+  const Tensor x_val = GenerateRandomTensor<DT_FLOAT>(TensorShape({2, 2}));
+  const Tensor y_val = GenerateRandomTensor<DT_FLOAT>(TensorShape({2, 2}));
+  const std::vector<std::pair<std::string, Tensor>> feed = {{"x", x_val},
+                                                            {"y", y_val}};
+  const std::vector<Tensor> expected =
+      EvaluateNodes(item.graph, item.fetch, feed);
+  ASSERT_EQ(expected.size(), 3);
+
+  {
+    GraphDef output;
+    ArithmeticOptimizer optimizer;
+    EnableOnlyRemoveNegation(&optimizer);
+    TF_ASSERT_OK(optimizer.Optimize(/*cluster=*/nullptr, item, &output));
+
+    NodeMap node_map(&output);
+    const NodeDef* add_node = node_map.GetNode("add_neg");
+    ASSERT_NE(add_node, nullptr);
+    EXPECT_EQ(add_node->op(), "Sub");
+    ASSERT_EQ(add_node->input_size(), 3);
+    EXPECT_EQ(add_node->input(0), "y");
+    EXPECT_EQ(add_node->input(1), "x");
+    EXPECT_EQ(add_node->input(2), "^ctrl");
+
+    const NodeDef* sub_node = node_map.GetNode("sub_neg");
+    ASSERT_NE(sub_node, nullptr);
+    EXPECT_EQ(sub_node->op(), "AddV2");
+    ASSERT_EQ(sub_node->input_size(), 3);
+    EXPECT_EQ(sub_node->input(0), "y");
+    EXPECT_EQ(sub_node->input(1), "x");
+    EXPECT_EQ(sub_node->input(2), "^ctrl");
+
+    const std::vector<Tensor> actual = EvaluateNodes(output, item.fetch, feed);
+    ASSERT_EQ(actual.size(), 3);
+    test::ExpectTensorNear<float>(actual[0], expected[0], 1e-6);
+    test::ExpectTensorNear<float>(actual[1], expected[1], 1e-6);
+  }
+
+  {
+    GraphDef output;
+    ArithmeticOptimizer optimizer;
+    EnableOnlyExpm1(&optimizer);
+    TF_ASSERT_OK(optimizer.Optimize(/*cluster=*/nullptr, item, &output));
+
+    NodeMap node_map(&output);
+    const NodeDef* exp_node = node_map.GetNode("sub_exp");
+    ASSERT_NE(exp_node, nullptr);
+    EXPECT_EQ(exp_node->op(), "Expm1");
+    ASSERT_EQ(exp_node->input_size(), 3);
+    EXPECT_EQ(exp_node->input(0), "x");
+    EXPECT_EQ(exp_node->input(1), "^ones");
+    EXPECT_EQ(exp_node->input(2), "^ctrl");
+
+    const std::vector<Tensor> actual = EvaluateNodes(output, item.fetch, feed);
+    ASSERT_EQ(actual.size(), 3);
+    test::ExpectClose(actual[2], expected[2], /*atol=*/1e-6, /*rtol=*/1e-6);
   }
 }
 
