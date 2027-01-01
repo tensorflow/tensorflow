@@ -420,7 +420,10 @@ struct UnsortedSegmentFunctor<CPUDevice, T, Index, InitialValueF, ReductionF> {
     //
     // `segments` keeps a copy of the validated ids, because the input buffer
     // may be modified concurrently.
-    std::vector<Index> segments(N);
+    Tensor segments_t;
+    OP_REQUIRES_OK(ctx, ctx->allocate_temp(DataTypeToEnum<Index>::value,
+                                           TensorShape({N}), &segments_t));
+    Index* segments = segments_t.flat<Index>().data();
     std::vector<int64_t> row_starts(num_segments + 1, 0);
     for (int64_t i = 0; i < N; ++i) {
       const Index j = internal::SubtleMustCopy(segment_ids(i));
@@ -436,7 +439,10 @@ struct UnsortedSegmentFunctor<CPUDevice, T, Index, InitialValueF, ReductionF> {
     const int64_t num_rows = row_starts[num_segments];
     // Nothing to reduce. All output values equal to `InitialValueF()`.
     if (num_rows == 0) return;
-    std::vector<int64_t> rows(num_rows);
+    Tensor rows_t;
+    OP_REQUIRES_OK(
+        ctx, ctx->allocate_temp(DT_INT64, TensorShape({num_rows}), &rows_t));
+    int64_t* rows = rows_t.flat<int64_t>().data();
     std::vector<int64_t> next_row(row_starts.begin(), row_starts.end() - 1);
     for (int64_t i = 0; i < N; ++i) {
       if (segments[i] >= 0) rows[next_row[segments[i]]++] = i;
