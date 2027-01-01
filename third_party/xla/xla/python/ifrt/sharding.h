@@ -144,6 +144,19 @@ class Sharding : public RTTIExtends<Sharding, Serializable> {
       const DynamicShape& dynamic_shape,
       SingleDeviceShardSemantics single_device_shard_semantics) const = 0;
 
+  // Returns the sharding for the slice `index_domain` of an array with logical
+  // `shape`, preserving `memory_kind()`.
+  //
+  // `index_domain` must be non-empty, contained within `shape`, and intersect
+  // at least one shard. Non-intersecting shards are omitted, and participating
+  // devices preserve their relative order from `devices()`. Always considers
+  // all shards (including non-addressable shards). The returned sharding may be
+  // a different `Sharding` subclass. Returns an error if slicing is
+  // unsupported, the slice is invalid, or selecting a device subset fails
+  // (including when the devices have no associated `Client`).
+  absl::StatusOr<ShardingRef> Slice(const Shape& shape,
+                                    const IndexDomain& index_domain) const;
+
   // Maps each shard to an `IndexDomain` over `shape`. The result is a list of
   // `index_domain_i` such that `array[index_domain_i] = disassembled_array_i`.
   // Note that multiple shards may map onto equal `IndexDomain`. For instance, a

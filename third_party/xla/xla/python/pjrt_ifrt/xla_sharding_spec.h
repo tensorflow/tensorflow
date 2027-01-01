@@ -87,6 +87,9 @@ class HloShardingSpec final
   absl::StatusOr<std::vector<std::pair<DynamicShape, ShardingSpecRef>>>
   Disassemble(const DynamicShape& dynamic_shape) const override;
 
+  absl::StatusOr<SliceResult> Slice(
+      const Shape& shape, const IndexDomain& index_domain) const override;
+
   absl::StatusOr<std::vector<IndexDomain>> IndexDomains(
       const Shape& shape) const override;
 

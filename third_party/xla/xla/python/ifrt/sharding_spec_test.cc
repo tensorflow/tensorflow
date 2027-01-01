@@ -39,11 +39,14 @@ namespace xla {
 namespace ifrt {
 namespace {
 
+using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
 using ::testing::ElementsAre;
 using ::testing::ElementsAreArray;
+using ::testing::Eq;
 using ::testing::FieldsAre;
 using ::testing::HasSubstr;
+using ::testing::Optional;
 using ::testing::SizeIs;
 
 struct ShardingSpecTestParam {
@@ -680,6 +683,29 @@ TEST_P(ConcreteEvenShardingSpecTest, DisassembleFailsForUnexpectedShape) {
                   HasSubstr("ConcreteEvenShardingSpec can only disassemble")));
 }
 
+TEST_P(ConcreteEvenShardingSpecTest, IndexDomainsForFullyReplicated) {
+  ShardingSpecRef sharding = ConcreteEvenShardingSpec::Create(
+      /*num_shards=*/2, Shape({30}), Shape({30}),
+      /*is_fully_replicated=*/true);
+
+  EXPECT_THAT(sharding->IndexDomains(Shape({30})),
+              IsOkAndHolds(ElementsAre(IndexDomain(Shape({30})),
+                                       IndexDomain(Shape({30})))));
+}
+
+TEST_P(ConcreteEvenShardingSpecTest,
+       IndexDomainsFailsForFullyReplicatedMismatchedShape) {
+  ShardingSpecRef sharding = ConcreteEvenShardingSpec::Create(
+      /*num_shards=*/2, Shape({30}), Shape({30}),
+      /*is_fully_replicated=*/true);
+
+  EXPECT_THAT(
+      sharding->IndexDomains(Shape({40})),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("ConcreteEvenShardingSpec does not have index domain "
+                         "information")));
+}
+
 TEST_P(ConcreteEvenShardingSpecTest, IndexDomainsFails) {
   ShardingSpecRef sharding = ConcreteEvenShardingSpec::Create(
       /*num_shards=*/2, Shape({30}), Shape({5}),
@@ -823,6 +849,247 @@ TEST_P(ConcreteEvenShardingSpecTest, ToSharding) {
   EXPECT_EQ(*non_shared_sharding->sharding_spec(), *non_shared_spec);
 }
 
+TEST_P(SingleDeviceShardingSpecTest, SliceValidDomainReusesSpec) {
+  ShardingSpecRef spec = SingleDeviceShardingSpec::Create();
+
+  ASSERT_OK_AND_ASSIGN(
+      const ShardingSpec::SliceResult result,
+      spec->Slice(Shape({10, 20}), IndexDomain(Index({2, 5}), Shape({4, 6}))));
+  EXPECT_EQ(result.sharding_spec, spec);
+  EXPECT_THAT(result.shard_indices, Eq(std::nullopt));
+}
+
+TEST_P(SingleDeviceShardingSpecTest, SliceScalarReusesSpec) {
+  ShardingSpecRef spec = SingleDeviceShardingSpec::Create();
+
+  ASSERT_OK_AND_ASSIGN(const ShardingSpec::SliceResult result,
+                       spec->Slice(Shape({}), IndexDomain(Shape({}))));
+  EXPECT_EQ(result.sharding_spec, spec);
+  EXPECT_THAT(result.shard_indices, Eq(std::nullopt));
+}
+
+TEST_P(SingleDeviceShardingSpecTest, SliceUnownedSpecReturnsEqualSpec) {
+  std::unique_ptr<SingleDeviceShardingSpec> spec =
+      SingleDeviceShardingSpec::Create();
+
+  ASSERT_OK_AND_ASSIGN(
+      const ShardingSpec::SliceResult result,
+      spec->Slice(Shape({10}), IndexDomain(Index({1}), Shape({3}))));
+  EXPECT_EQ(*result.sharding_spec, *spec);
+  EXPECT_THAT(result.shard_indices, Eq(std::nullopt));
+}
+
+TEST_P(SingleDeviceShardingSpecTest, SliceOutOfBoundsFails) {
+  ShardingSpecRef spec = SingleDeviceShardingSpec::Create();
+
+  EXPECT_THAT(
+      spec->Slice(Shape({10}), IndexDomain(Index({8}), Shape({4}))),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("out of bounds")));
+}
+
+TEST_P(SingleDeviceShardingSpecTest, SliceRankMismatchFails) {
+  ShardingSpecRef spec = SingleDeviceShardingSpec::Create();
+
+  EXPECT_THAT(spec->Slice(Shape({10}), IndexDomain(Shape({2, 2}))),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST_P(SingleDeviceShardingSpecTest, SliceEmptyDomainFails) {
+  ShardingSpecRef spec = SingleDeviceShardingSpec::Create();
+
+  EXPECT_THAT(
+      spec->Slice(Shape({10}), IndexDomain(Index({2}), Shape({0}))),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("non-empty")));
+}
+
+TEST_P(OpaqueShardingSpecTest, SliceFails) {
+  ShardingSpecRef spec = OpaqueShardingSpec::Create(2);
+
+  EXPECT_THAT(spec->Slice(Shape({10}), IndexDomain(Shape({5}))),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("does not have index domain information")));
+}
+
+TEST_P(ConcreteShardingSpecTest, SliceAllShardsReturnsNulloptShardIndices) {
+  ShardingSpecRef spec =
+      ConcreteShardingSpec::Create(Shape({20}), {Shape({10}), Shape({10})},
+                                   std::vector<IndexDomain>{
+                                       IndexDomain(Index({0}), Shape({10})),
+                                       IndexDomain(Index({10}), Shape({10})),
+                                   });
+
+  ASSERT_OK_AND_ASSIGN(
+      const ShardingSpec::SliceResult result,
+      spec->Slice(Shape({20}), IndexDomain(Index({3}), Shape({14}))));
+  EXPECT_THAT(result.shard_indices, Eq(std::nullopt));
+  EXPECT_EQ(*result.sharding_spec, *ConcreteShardingSpec::Create(
+                                       Shape({14}), {Shape({7}), Shape({7})},
+                                       std::vector<IndexDomain>{
+                                           IndexDomain(Index({0}), Shape({7})),
+                                           IndexDomain(Index({7}), Shape({7})),
+                                       }));
+}
+
+TEST_P(ConcreteShardingSpecTest, SliceSubsetPreservesParentOrder) {
+  ShardingSpecRef spec = ConcreteShardingSpec::Create(
+      Shape({40}), {Shape({10}), Shape({10}), Shape({10}), Shape({10})},
+      std::vector<IndexDomain>{
+          IndexDomain(Index({20}), Shape({10})),
+          IndexDomain(Index({0}), Shape({10})),
+          IndexDomain(Index({30}), Shape({10})),
+          IndexDomain(Index({10}), Shape({10})),
+      });
+
+  ASSERT_OK_AND_ASSIGN(
+      const ShardingSpec::SliceResult result,
+      spec->Slice(Shape({40}), IndexDomain(Index({5}), Shape({20}))));
+  EXPECT_THAT(result.shard_indices, Optional(ElementsAre(0, 1, 3)));
+  EXPECT_EQ(*result.sharding_spec,
+            *ConcreteShardingSpec::Create(
+                Shape({20}), {Shape({5}), Shape({5}), Shape({10})},
+                std::vector<IndexDomain>{
+                    IndexDomain(Index({15}), Shape({5})),
+                    IndexDomain(Index({0}), Shape({5})),
+                    IndexDomain(Index({5}), Shape({10})),
+                }));
+}
+
+TEST_P(ConcreteShardingSpecTest,
+       SliceSingleShardCoveringFullSliceReturnsSingleDeviceSpec) {
+  ShardingSpecRef spec =
+      ConcreteShardingSpec::Create(Shape({20}), {Shape({10}), Shape({10})},
+                                   std::vector<IndexDomain>{
+                                       IndexDomain(Index({0}), Shape({10})),
+                                       IndexDomain(Index({10}), Shape({10})),
+                                   });
+
+  ASSERT_OK_AND_ASSIGN(
+      const ShardingSpec::SliceResult result,
+      spec->Slice(Shape({20}), IndexDomain(Index({12}), Shape({5}))));
+  EXPECT_THAT(result.shard_indices, Optional(ElementsAre(1)));
+  EXPECT_EQ(*result.sharding_spec, *SingleDeviceShardingSpec::Create());
+}
+
+TEST_P(ConcreteShardingSpecTest,
+       SliceSingleShardPartiallyCoveringGappedSliceReturnsConcreteSpec) {
+  ShardingSpecRef spec =
+      ConcreteShardingSpec::Create(Shape({64}), {Shape({16}), Shape({16})},
+                                   std::vector<IndexDomain>{
+                                       IndexDomain(Index({0}), Shape({16})),
+                                       IndexDomain(Index({48}), Shape({16})),
+                                   });
+
+  ASSERT_OK_AND_ASSIGN(
+      const ShardingSpec::SliceResult result,
+      spec->Slice(Shape({64}), IndexDomain(Index({8}), Shape({16}))));
+  EXPECT_THAT(result.shard_indices, Optional(ElementsAre(0)));
+  EXPECT_EQ(*result.sharding_spec, *ConcreteShardingSpec::Create(
+                                       Shape({16}), {Shape({8})},
+                                       std::vector<IndexDomain>{
+                                           IndexDomain(Index({0}), Shape({8})),
+                                       }));
+}
+
+TEST_P(ConcreteShardingSpecTest, SliceDisjointFromAllShardsFails) {
+  ShardingSpecRef spec =
+      ConcreteShardingSpec::Create(Shape({64}), {Shape({16}), Shape({16})},
+                                   std::vector<IndexDomain>{
+                                       IndexDomain(Index({0}), Shape({16})),
+                                       IndexDomain(Index({48}), Shape({16})),
+                                   });
+
+  EXPECT_THAT(spec->Slice(Shape({64}), IndexDomain(Index({16}), Shape({16}))),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("does not intersect any shard")));
+}
+
+TEST_P(ConcreteShardingSpecTest, SliceWithoutIndexDomainsFails) {
+  ShardingSpecRef spec =
+      ConcreteShardingSpec::Create(Shape({20}), {Shape({10}), Shape({10})});
+  EXPECT_THAT(spec->Slice(Shape({20}), IndexDomain(Shape({5}))),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("does not have index domain information")));
+}
+
+TEST_P(ConcreteShardingSpecTest, SliceAddressableOnlyFails) {
+  ShardingRef sharding = ConcreteSharding::Create(
+      GetDevices({0, 1, 2, 3, 4, 5}), MemoryKind(), Shape({60}),
+      {Shape({10}), Shape({10}), Shape({10}), Shape({10})},
+      std::vector<IndexDomain>{
+          IndexDomain(Index({0}), Shape({10})),
+          IndexDomain(Index({10}), Shape({10})),
+          IndexDomain(Index({20}), Shape({10})),
+          IndexDomain(Index({30}), Shape({10})),
+      });
+
+  EXPECT_THAT(
+      sharding->sharding_spec()->Slice(Shape({60}), IndexDomain(Shape({10}))),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("addressable index domains")));
+}
+
+TEST_P(ConcreteShardingSpecTest, SliceMismatchedShapeFails) {
+  ShardingSpecRef spec = ConcreteShardingSpec::Create(
+      Shape({20}), {Shape({20})},
+      std::vector<IndexDomain>{IndexDomain(Shape({20}))});
+
+  EXPECT_THAT(spec->Slice(Shape({10}), IndexDomain(Shape({5}))),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST_P(ConcreteShardingSpecTest, SliceEmptyDomainFails) {
+  ShardingSpecRef spec = ConcreteShardingSpec::Create(
+      Shape({20}), {Shape({20})},
+      std::vector<IndexDomain>{IndexDomain(Shape({20}))});
+
+  EXPECT_THAT(
+      spec->Slice(Shape({20}), IndexDomain(Shape({0}))),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("non-empty")));
+}
+
+TEST_P(ConcreteEvenShardingSpecTest,
+       SliceFullyReplicatedReturnsConcreteEvenSpec) {
+  ShardingSpecRef spec = ConcreteEvenShardingSpec::Create(
+      4, Shape({10, 20}), Shape({10, 20}), /*is_fully_replicated=*/true);
+
+  ASSERT_OK_AND_ASSIGN(
+      const ShardingSpec::SliceResult result,
+      spec->Slice(Shape({10, 20}), IndexDomain(Index({2, 4}), Shape({3, 8}))));
+  EXPECT_THAT(result.shard_indices, Eq(std::nullopt));
+  EXPECT_EQ(*result.sharding_spec,
+            *ConcreteEvenShardingSpec::Create(4, Shape({3, 8}), Shape({3, 8}),
+                                              /*is_fully_replicated=*/true));
+  EXPECT_THAT(result.sharding_spec->IndexDomains(Shape({3, 8})),
+              IsOkAndHolds(ElementsAre(
+                  IndexDomain(Shape({3, 8})), IndexDomain(Shape({3, 8})),
+                  IndexDomain(Shape({3, 8})), IndexDomain(Shape({3, 8})))));
+}
+
+TEST_P(ConcreteEvenShardingSpecTest, SliceNonReplicatedFails) {
+  ShardingSpecRef spec = ConcreteEvenShardingSpec::Create(
+      4, Shape({10, 20}), Shape({5, 20}), /*is_fully_replicated=*/false);
+
+  EXPECT_THAT(spec->Slice(Shape({10, 20}), IndexDomain(Shape({5, 20}))),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("does not have index domain information")));
+}
+
+TEST_P(ConcreteEvenShardingSpecTest, SliceMismatchedShapeFails) {
+  ShardingSpecRef spec = ConcreteEvenShardingSpec::Create(
+      2, Shape({10}), Shape({10}), /*is_fully_replicated=*/true);
+
+  EXPECT_THAT(spec->Slice(Shape({20}), IndexDomain(Shape({5}))),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST_P(ConcreteEvenShardingSpecTest, SliceEmptyDomainFails) {
+  ShardingSpecRef spec = ConcreteEvenShardingSpec::Create(
+      2, Shape({10}), Shape({10}), /*is_fully_replicated=*/true);
+
+  EXPECT_THAT(
+      spec->Slice(Shape({10}), IndexDomain(Shape({0}))),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("non-empty")));
+}
 
 INSTANTIATE_TEST_SUITE_P(NumShards, SingleDeviceShardingSpecTest,
                          testing::Values(ShardingSpecTestParam{

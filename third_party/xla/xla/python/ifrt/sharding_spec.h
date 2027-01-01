@@ -111,6 +111,28 @@ class ShardingSpec : public RTTIExtends<ShardingSpec, Serializable>,
   virtual absl::StatusOr<std::vector<std::pair<DynamicShape, ShardingSpecRef>>>
   Disassemble(const DynamicShape& dynamic_shape) const = 0;
 
+  // Result of `Slice()`.
+  struct SliceResult {
+    // Sharding spec of the sliced array over the participating shards.
+    ShardingSpecRef sharding_spec;
+
+    // Strictly increasing indices into `[0, num_shards())` of the participating
+    // shards, with size equal to `sharding_spec->num_shards()`. `std::nullopt`
+    // if and only if all shards participate in their original order.
+    std::optional<std::vector<int>> shard_indices;
+  };
+
+  // Returns the sharding spec and participating shard indices for the slice
+  // `index_domain` of an array with logical `shape`.
+  //
+  // `index_domain` must be non-empty, contained within `shape`, and intersect
+  // at least one shard. Non-intersecting shards are omitted, and participating
+  // shards preserve their relative order from this sharding spec. The returned
+  // spec may be a different `ShardingSpec` subclass. Returns an error if this
+  // sharding spec lacks index domain information or if the slice is invalid.
+  virtual absl::StatusOr<SliceResult> Slice(
+      const Shape& shape, const IndexDomain& index_domain) const = 0;
+
   // Maps each shard to an `IndexDomain` over `shape`. The result is a list of
   // `index_domain_i` such that `array[index_domain_i] = disassembled_array_i`.
   // Note that multiple shards may map onto equal `IndexDomain`. For instance, a
@@ -198,6 +220,19 @@ class ShardingSpec : public RTTIExtends<ShardingSpec, Serializable>,
  protected:
   ShardingSpec(int num_shards, bool is_fully_replicated);
 
+  // Validates that `index_domain` is non-empty and contained within `shape`.
+  static absl::Status ValidateSliceIndexDomain(const Shape& shape,
+                                               const IndexDomain& index_domain);
+
+  // Implements `Slice()` by validating `index_domain` against `shape` and
+  // intersecting each entry of `shard_index_domains` with `index_domain`.
+  // Returns `SingleDeviceShardingSpec` when a single intersecting shard covers
+  // the entire slice, `ConcreteShardingSpec` otherwise, and
+  // `InvalidArgumentError` if no shard intersects `index_domain`.
+  static absl::StatusOr<SliceResult> SliceShardingSpecFromIndexDomains(
+      absl::Span<const IndexDomain> shard_index_domains, const Shape& shape,
+      const IndexDomain& index_domain);
+
   virtual std::string DebugString() const = 0;
 
   virtual void Hash(absl::HashState state) const = 0;
@@ -239,6 +274,9 @@ class SingleDeviceShardingSpec final
 
   absl::StatusOr<std::vector<std::pair<DynamicShape, ShardingSpecRef>>>
   Disassemble(const DynamicShape& dynamic_shape) const override;
+
+  absl::StatusOr<SliceResult> Slice(
+      const Shape& shape, const IndexDomain& index_domain) const override;
 
   absl::StatusOr<std::vector<IndexDomain>> IndexDomains(
       const Shape& shape) const override;
@@ -289,6 +327,9 @@ class OpaqueShardingSpec
 
   absl::StatusOr<std::vector<std::pair<DynamicShape, ShardingSpecRef>>>
   Disassemble(const DynamicShape& dynamic_shape) const override;
+
+  absl::StatusOr<SliceResult> Slice(
+      const Shape& shape, const IndexDomain& index_domain) const override;
 
   absl::StatusOr<std::vector<IndexDomain>> IndexDomains(
       const Shape& shape) const override;
@@ -403,6 +444,9 @@ class ConcreteShardingSpec
   absl::StatusOr<std::vector<std::pair<DynamicShape, ShardingSpecRef>>>
   Disassemble(const DynamicShape& dynamic_shape) const override;
 
+  absl::StatusOr<SliceResult> Slice(
+      const Shape& shape, const IndexDomain& index_domain) const override;
+
   absl::StatusOr<std::vector<IndexDomain>> IndexDomains(
       const Shape& shape) const override;
 
@@ -494,6 +538,9 @@ class ConcreteEvenShardingSpec
 
   absl::StatusOr<std::vector<std::pair<DynamicShape, ShardingSpecRef>>>
   Disassemble(const DynamicShape& dynamic_shape) const override;
+
+  absl::StatusOr<SliceResult> Slice(
+      const Shape& shape, const IndexDomain& index_domain) const override;
 
   absl::StatusOr<std::vector<IndexDomain>> IndexDomains(
       const Shape& shape) const override;

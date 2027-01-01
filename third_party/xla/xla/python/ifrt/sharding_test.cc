@@ -26,12 +26,14 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/types/span.h"
+#include "xla/python/ifrt/basic_device_list.h"
 #include "xla/python/ifrt/device.h"
 #include "xla/python/ifrt/device_list.h"
 #include "xla/python/ifrt/device_test_util.h"
 #include "xla/python/ifrt/index.h"
 #include "xla/python/ifrt/index_domain.h"
 #include "xla/python/ifrt/memory.h"
+#include "xla/python/ifrt/mock.h"
 #include "xla/python/ifrt/rtti.h"
 #include "xla/python/ifrt/shape.h"
 #include "xla/python/ifrt/sharding_spec.h"
@@ -48,6 +50,7 @@ using ::testing::ElementsAreArray;
 using ::testing::FieldsAre;
 using ::testing::HasSubstr;
 using ::testing::IsEmpty;
+using ::testing::NiceMock;
 using ::testing::SizeIs;
 
 class ShardingTest : public testing::TestWithParam<test_util::DeviceTestParam> {
@@ -1441,6 +1444,120 @@ TEST_P(ConcreteEvenShardingTest, ShardingSpec) {
   EXPECT_EQ(*sharding_spec,
             *ConcreteEvenShardingSpec::Create(device_list->size(),
                                               Shape({10, 20}), Shape({5, 20})));
+}
+
+TEST_P(SingleDeviceShardingTest, SlicePreservesDeviceListAndMemoryKind) {
+  DeviceListRef device_list = GetDevices({0});
+  ShardingRef sharding = SingleDeviceSharding::Create(
+      device_list->devices().front(), MemoryKind("pinned_host"));
+
+  ASSERT_OK_AND_ASSIGN(
+      const ShardingRef sliced,
+      sharding->Slice(Shape({10}), IndexDomain(Index({2}), Shape({4}))));
+  EXPECT_EQ(sliced->devices().get(), sharding->devices().get());
+  EXPECT_EQ(sliced->memory_kind(), MemoryKind("pinned_host"));
+  EXPECT_EQ(sliced->sharding_spec(), sharding->sharding_spec());
+}
+
+TEST_P(OpaqueShardingTest, SliceFails) {
+  ShardingRef sharding =
+      OpaqueSharding::Create(GetDevices({0, 1}), MemoryKind());
+
+  EXPECT_THAT(sharding->Slice(Shape({10}), IndexDomain(Shape({5}))),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST_P(ConcreteShardingTest,
+       SliceAllShardsReusesDeviceListAndPreservesMemoryKind) {
+  DeviceListRef device_list = GetDevices({0, 1});
+  ShardingRef sharding =
+      ConcreteSharding::Create(device_list, MemoryKind("pinned_host"),
+                               Shape({20}), {Shape({10}), Shape({10})},
+                               std::vector<IndexDomain>{
+                                   IndexDomain(Index({0}), Shape({10})),
+                                   IndexDomain(Index({10}), Shape({10})),
+                               });
+
+  ASSERT_OK_AND_ASSIGN(
+      const ShardingRef sliced,
+      sharding->Slice(Shape({20}), IndexDomain(Index({5}), Shape({10}))));
+  EXPECT_EQ(sliced->devices().get(), device_list.get());
+  EXPECT_EQ(sliced->memory_kind(), MemoryKind("pinned_host"));
+}
+
+TEST_P(ConcreteShardingTest,
+       SliceSubsetPreservesParentOrderAndDuplicateDevices) {
+  DeviceListRef device_list = GetDevices({2, 0, 2, 1});
+  ShardingRef sharding = ConcreteSharding::Create(
+      device_list, MemoryKind("pinned_host"), Shape({40}),
+      {Shape({10}), Shape({10}), Shape({10}), Shape({10})},
+      std::vector<IndexDomain>{
+          IndexDomain(Index({20}), Shape({10})),
+          IndexDomain(Index({0}), Shape({10})),
+          IndexDomain(Index({10}), Shape({10})),
+          IndexDomain(Index({30}), Shape({10})),
+      });
+
+  ASSERT_OK_AND_ASSIGN(
+      const ShardingRef sliced,
+      sharding->Slice(Shape({40}), IndexDomain(Index({5}), Shape({20}))));
+  EXPECT_EQ(*sliced->devices(), *GetDevices({2, 0, 2}));
+  EXPECT_EQ(sliced->memory_kind(), MemoryKind("pinned_host"));
+  EXPECT_THAT(
+      sliced->IndexDomains(Shape({20}), SingleDeviceShardSemantics::kAllShards),
+      IsOkAndHolds(ElementsAre(IndexDomain(Index({15}), Shape({5})),
+                               IndexDomain(Index({0}), Shape({5})),
+                               IndexDomain(Index({5}), Shape({10})))));
+}
+
+TEST_P(ConcreteShardingTest, SliceSubsetWithNullClientFails) {
+  NiceMock<MockDevice> d0;
+  NiceMock<MockDevice> d1;
+  DeviceListRef device_list = BasicDeviceList::Create({&d0, &d1});
+  ShardingRef sharding = ConcreteSharding::Create(
+      device_list, MemoryKind(), Shape({20}), {Shape({10}), Shape({10})},
+      std::vector<IndexDomain>{
+          IndexDomain(Index({0}), Shape({10})),
+          IndexDomain(Index({10}), Shape({10})),
+      });
+
+  EXPECT_THAT(sharding->Slice(Shape({20}), IndexDomain(Shape({10}))),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("associated client")));
+}
+
+TEST_P(ConcreteShardingTest, SliceAllShardsWithNullClientReusesDeviceList) {
+  NiceMock<MockDevice> d0;
+  NiceMock<MockDevice> d1;
+  DeviceListRef device_list = BasicDeviceList::Create({&d0, &d1});
+  ShardingRef sharding = ConcreteSharding::Create(
+      device_list, MemoryKind(), Shape({20}), {Shape({10}), Shape({10})},
+      std::vector<IndexDomain>{
+          IndexDomain(Index({0}), Shape({10})),
+          IndexDomain(Index({10}), Shape({10})),
+      });
+
+  ASSERT_OK_AND_ASSIGN(
+      const ShardingRef all_shards,
+      sharding->Slice(Shape({20}), IndexDomain(Index({5}), Shape({10}))));
+  EXPECT_EQ(all_shards->devices().get(), device_list.get());
+}
+
+TEST_P(ConcreteEvenShardingTest,
+       SliceFullyReplicatedPreservesDeviceListAndMemoryKind) {
+  DeviceListRef device_list = GetDevices({0, 1, 2});
+  ShardingRef sharding = ConcreteEvenSharding::Create(
+      device_list, MemoryKind("pinned_host"), Shape({10}), Shape({10}),
+      /*is_fully_replicated=*/true);
+
+  ASSERT_OK_AND_ASSIGN(
+      const ShardingRef sliced,
+      sharding->Slice(Shape({10}), IndexDomain(Index({2}), Shape({4}))));
+  EXPECT_EQ(sliced->devices().get(), device_list.get());
+  EXPECT_EQ(sliced->memory_kind(), MemoryKind("pinned_host"));
+  EXPECT_EQ(*sliced->sharding_spec(),
+            *ConcreteEvenShardingSpec::Create(3, Shape({4}), Shape({4}),
+                                              /*is_fully_replicated=*/true));
 }
 
 INSTANTIATE_TEST_SUITE_P(NumDevices, SingleDeviceShardingTest,

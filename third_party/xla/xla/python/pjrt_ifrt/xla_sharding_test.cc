@@ -47,6 +47,7 @@ namespace xla {
 namespace ifrt {
 namespace {
 
+using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
 using ::testing::ElementsAre;
 using ::testing::ElementsAreArray;
@@ -777,24 +778,23 @@ TEST_P(HloShardingTest, IndexDomainsWithSubgroupMaximalFails) {
                              SingleDeviceShardSemantics::kAllShards),
       StatusIs(absl::StatusCode::kInvalidArgument,
                HasSubstr("Non-replicated subgroup (e.g., manual or unreduced "
-                         "subgroup) sharding does not support IndexDomains")));
+                         "subgroup) sharding does not support index domains")));
   EXPECT_THAT(
       sharding->IndexDomains(Shape({10, 20}),
                              SingleDeviceShardSemantics::kAddressableShards),
       StatusIs(absl::StatusCode::kInvalidArgument,
                HasSubstr("Non-replicated subgroup (e.g., manual or unreduced "
-                         "subgroup) sharding does not support IndexDomains")));
+                         "subgroup) sharding does not support index domains")));
   EXPECT_THAT(
       sharding->UniqueIndexDomains(Shape({10, 20})),
-      StatusIs(
-          absl::StatusCode::kInvalidArgument,
-          HasSubstr("Non-replicated subgroup (e.g., manual or unreduced "
-                    "subgroup) sharding does not support UniqueIndexDomains")));
-  EXPECT_THAT(sharding->ShardToUniqueIndexDomainIndex(),
-              StatusIs(absl::StatusCode::kInvalidArgument,
-                       HasSubstr("Non-replicated subgroup (e.g., manual or "
-                                 "unreduced subgroup) sharding does not "
-                                 "support ShardToUniqueIndexDomainIndex")));
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Non-replicated subgroup (e.g., manual or unreduced "
+                         "subgroup) sharding does not support index domains")));
+  EXPECT_THAT(
+      sharding->ShardToUniqueIndexDomainIndex(),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Non-replicated subgroup (e.g., manual or unreduced "
+                         "subgroup) sharding does not support index domains")));
 }
 
 TEST_P(HloShardingTest, IndexDomainsWithSubgroupUnreducedFails) {
@@ -809,18 +809,17 @@ TEST_P(HloShardingTest, IndexDomainsWithSubgroupUnreducedFails) {
                              SingleDeviceShardSemantics::kAllShards),
       StatusIs(absl::StatusCode::kInvalidArgument,
                HasSubstr("Non-replicated subgroup (e.g., manual or unreduced "
-                         "subgroup) sharding does not support IndexDomains")));
+                         "subgroup) sharding does not support index domains")));
   EXPECT_THAT(
       sharding->UniqueIndexDomains(Shape({10, 20})),
-      StatusIs(
-          absl::StatusCode::kInvalidArgument,
-          HasSubstr("Non-replicated subgroup (e.g., manual or unreduced "
-                    "subgroup) sharding does not support UniqueIndexDomains")));
-  EXPECT_THAT(sharding->ShardToUniqueIndexDomainIndex(),
-              StatusIs(absl::StatusCode::kInvalidArgument,
-                       HasSubstr("Non-replicated subgroup (e.g., manual or "
-                                 "unreduced subgroup) sharding does not "
-                                 "support ShardToUniqueIndexDomainIndex")));
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Non-replicated subgroup (e.g., manual or unreduced "
+                         "subgroup) sharding does not support index domains")));
+  EXPECT_THAT(
+      sharding->ShardToUniqueIndexDomainIndex(),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Non-replicated subgroup (e.g., manual or unreduced "
+                         "subgroup) sharding does not support index domains")));
 }
 
 TEST_P(HloShardingTest, IndexDomainsWithSubgroupManualFails) {
@@ -835,18 +834,17 @@ TEST_P(HloShardingTest, IndexDomainsWithSubgroupManualFails) {
                              SingleDeviceShardSemantics::kAllShards),
       StatusIs(absl::StatusCode::kInvalidArgument,
                HasSubstr("Non-replicated subgroup (e.g., manual or unreduced "
-                         "subgroup) sharding does not support IndexDomains")));
+                         "subgroup) sharding does not support index domains")));
   EXPECT_THAT(
       sharding->UniqueIndexDomains(Shape({10, 20})),
-      StatusIs(
-          absl::StatusCode::kInvalidArgument,
-          HasSubstr("Non-replicated subgroup (e.g., manual or unreduced "
-                    "subgroup) sharding does not support UniqueIndexDomains")));
-  EXPECT_THAT(sharding->ShardToUniqueIndexDomainIndex(),
-              StatusIs(absl::StatusCode::kInvalidArgument,
-                       HasSubstr("Non-replicated subgroup (e.g., manual or "
-                                 "unreduced subgroup) sharding does not "
-                                 "support ShardToUniqueIndexDomainIndex")));
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Non-replicated subgroup (e.g., manual or unreduced "
+                         "subgroup) sharding does not support index domains")));
+  EXPECT_THAT(
+      sharding->ShardToUniqueIndexDomainIndex(),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Non-replicated subgroup (e.g., manual or unreduced "
+                         "subgroup) sharding does not support index domains")));
 }
 
 TEST_P(HloShardingTest, DisassembleWithSubgroupMaximalSlowPath) {
@@ -960,7 +958,7 @@ TEST_P(HloShardingTest, IndexDomainsWithUnreduced) {
           .status(),
       absl_testing::StatusIs(
           tsl::error::INVALID_ARGUMENT,
-          HasSubstr("Unreduced sharding does not support IndexDomains")));
+          HasSubstr("Unreduced sharding does not support index domains")));
 }
 
 TEST_P(HloShardingTest, IndexDomainsWithManual) {
@@ -975,7 +973,7 @@ TEST_P(HloShardingTest, IndexDomainsWithManual) {
           .status(),
       absl_testing::StatusIs(
           tsl::error::INVALID_ARGUMENT,
-          HasSubstr("Manual sharding does not support IndexDomains")));
+          HasSubstr("Manual sharding does not support index domains")));
 }
 
 TEST_P(HloShardingTest, DisassembleWithManual) {
@@ -1069,6 +1067,40 @@ TEST_P(HloShardingTest, ShardingSpec) {
   ShardingSpecRef sharding_spec = sharding->sharding_spec();
   EXPECT_EQ(*sharding_spec,
             *HloShardingSpec::Create(device_list->size(), xla_hlo_sharding));
+}
+
+TEST_P(HloShardingTest, SliceAllShardsReusesDeviceListAndSpec) {
+  DeviceListRef device_list = GetDevices({0, 1, 2, 3});
+  ShardingRef sharding = HloSharding::Create(
+      device_list, MemoryKind("pinned_host"),
+      xla::HloSharding::IotaTile({1, 2, 2}, {2, 2}, {1, 0}));
+
+  ASSERT_OK_AND_ASSIGN(
+      const ShardingRef sliced,
+      sharding->Slice(Shape({10, 4, 4}),
+                      IndexDomain(Index({3, 0, 0}), Shape({2, 4, 4}))));
+  EXPECT_EQ(sliced->devices().get(), device_list.get());
+  EXPECT_EQ(sliced->sharding_spec(), sharding->sharding_spec());
+  EXPECT_EQ(sliced->memory_kind(), MemoryKind("pinned_host"));
+}
+
+TEST_P(HloShardingTest, SliceSubsetPreservesParentDeviceOrderAndMemoryKind) {
+  DeviceListRef device_list = GetDevices({5, 4, 3, 2, 1, 0});
+  ShardingRef sharding = HloSharding::Create(
+      device_list, MemoryKind("pinned_host"),
+      xla::HloSharding::Tile(xla::Array<int64_t>({3, 2}, {0, 1, 4, 2, 3, 5})));
+
+  ASSERT_OK_AND_ASSIGN(
+      const ShardingRef sliced,
+      sharding->Slice(Shape({6, 4}),
+                      IndexDomain(Index({2, 0}), Shape({2, 4}))));
+  EXPECT_EQ(*sliced->devices(), *GetDevices({3, 1}));
+  EXPECT_EQ(sliced->memory_kind(), MemoryKind("pinned_host"));
+  EXPECT_THAT(
+      sliced->IndexDomains(Shape({2, 4}),
+                           SingleDeviceShardSemantics::kAllShards),
+      IsOkAndHolds(ElementsAre(IndexDomain(Index({0, 2}), Shape({2, 2})),
+                               IndexDomain(Index({0, 0}), Shape({2, 2})))));
 }
 
 INSTANTIATE_TEST_SUITE_P(NumDevices, HloShardingTest,

@@ -97,6 +97,33 @@ bool Sharding::operator==(const Sharding& other) const {
          *devices() == *other.devices();
 }
 
+absl::StatusOr<ShardingRef> Sharding::Slice(
+    const Shape& shape, const IndexDomain& index_domain) const {
+  const ShardingSpecRef spec = sharding_spec();
+  CHECK_EQ(devices_->size(), spec->num_shards());
+  ABSL_ASSIGN_OR_RETURN(ShardingSpec::SliceResult result,
+                   spec->Slice(shape, index_domain));
+  if (!result.shard_indices.has_value()) {
+    return result.sharding_spec->ToSharding(devices_, memory_kind_);
+  }
+  const absl::Span<Device* const> all_devices = devices_->devices();
+  Client* const client = all_devices.front()->client();
+  if (client == nullptr) {
+    return absl::InvalidArgumentError(
+        "Cannot slice sharding to a device subset because its devices do not "
+        "have an associated client");
+  }
+  std::vector<Device*> sliced_devices;
+  sliced_devices.reserve(result.shard_indices->size());
+  for (const int shard_index : *result.shard_indices) {
+    sliced_devices.push_back(all_devices[shard_index]);
+  }
+  ABSL_ASSIGN_OR_RETURN(DeviceListRef sliced_device_list,
+                   client->MakeDeviceList(sliced_devices));
+  return result.sharding_spec->ToSharding(std::move(sliced_device_list),
+                                          memory_kind_);
+}
+
 absl::StatusOr<absl::InlinedVector<Sharding::IndexDomainAndShardIndices, 1>>
 Sharding::UniqueIndexDomains(const Shape& shape) const {
   return sharding_spec()->UniqueIndexDomains(shape);

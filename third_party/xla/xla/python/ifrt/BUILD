@@ -536,8 +536,10 @@ xla_cc_test(
     size = "small",
     srcs = ["sharding_test.cc"],
     deps = [
+        ":basic_device_list",
         ":device_test_util",
         ":ifrt",
+        ":mock",
         ":rtti",
         "//xla/tsl/platform:errors",
         "@com_google_absl//absl/hash:hash_testing",

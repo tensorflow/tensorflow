@@ -17,6 +17,8 @@ limitations under the License.
 
 #include <cstdint>
 #include <memory>
+#include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -24,7 +26,9 @@ limitations under the License.
 #include <gtest/gtest.h>
 #include "absl/hash/hash_testing.h"
 #include "absl/status/status.h"
+#include "absl/status/status_macros.h"
 #include "absl/status/status_matchers.h"
+#include "absl/status/statusor.h"
 #include "absl/types/span.h"
 #include "xla/array.h"
 #include "xla/hlo/ir/hlo_sharding.h"
@@ -36,6 +40,7 @@ limitations under the License.
 #include "xla/python/ifrt/index.h"
 #include "xla/python/ifrt/index_domain.h"
 #include "xla/python/ifrt/memory.h"
+#include "xla/python/ifrt/rtti.h"
 #include "xla/python/ifrt/shape.h"
 #include "xla/python/ifrt/sharding_spec.h"
 #include "xla/tsl/platform/errors.h"
@@ -46,6 +51,7 @@ namespace ifrt {
 namespace {
 
 using ::absl_testing::IsOk;
+using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
 using ::testing::ElementsAre;
 using ::testing::ElementsAreArray;
@@ -529,16 +535,14 @@ TEST_F(HloShardingSpecTest, UniqueIndexDomainsManualFails) {
       HloShardingSpec::Create(num_shards, xla_hlo_sharding);
 
   Shape shape({10, 20});
-  EXPECT_THAT(
-      spec->UniqueIndexDomains(shape),
-      absl_testing::StatusIs(
-          tsl::error::INVALID_ARGUMENT,
-          HasSubstr("Manual sharding does not support UniqueIndexDomains")));
-  EXPECT_THAT(
-      spec->ShardToUniqueIndexDomainIndex(),
-      absl_testing::StatusIs(tsl::error::INVALID_ARGUMENT,
-                             HasSubstr("Manual sharding does not support "
-                                       "ShardToUniqueIndexDomainIndex")));
+  EXPECT_THAT(spec->UniqueIndexDomains(shape),
+              absl_testing::StatusIs(
+                  tsl::error::INVALID_ARGUMENT,
+                  HasSubstr("Manual sharding does not support index domains")));
+  EXPECT_THAT(spec->ShardToUniqueIndexDomainIndex(),
+              absl_testing::StatusIs(
+                  tsl::error::INVALID_ARGUMENT,
+                  HasSubstr("Manual sharding does not support index domains")));
 }
 
 TEST_F(HloShardingSpecTest, DisassembleWithPartialTile) {
@@ -612,18 +616,17 @@ TEST_F(HloShardingSpecTest, IndexDomainsWithSubgroupMaximalFails) {
       spec->IndexDomains(Shape({10, 20})),
       StatusIs(absl::StatusCode::kInvalidArgument,
                HasSubstr("Non-replicated subgroup (e.g., manual or unreduced "
-                         "subgroup) sharding does not support IndexDomains")));
+                         "subgroup) sharding does not support index domains")));
   EXPECT_THAT(
       spec->UniqueIndexDomains(Shape({10, 20})),
-      StatusIs(
-          absl::StatusCode::kInvalidArgument,
-          HasSubstr("Non-replicated subgroup (e.g., manual or unreduced "
-                    "subgroup) sharding does not support UniqueIndexDomains")));
-  EXPECT_THAT(spec->ShardToUniqueIndexDomainIndex(),
-              StatusIs(absl::StatusCode::kInvalidArgument,
-                       HasSubstr("Non-replicated subgroup (e.g., manual or "
-                                 "unreduced subgroup) sharding does not "
-                                 "support ShardToUniqueIndexDomainIndex")));
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Non-replicated subgroup (e.g., manual or unreduced "
+                         "subgroup) sharding does not support index domains")));
+  EXPECT_THAT(
+      spec->ShardToUniqueIndexDomainIndex(),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Non-replicated subgroup (e.g., manual or unreduced "
+                         "subgroup) sharding does not support index domains")));
 }
 
 TEST_F(HloShardingSpecTest, IndexDomainsWithSubgroupUnreducedFails) {
@@ -636,18 +639,17 @@ TEST_F(HloShardingSpecTest, IndexDomainsWithSubgroupUnreducedFails) {
       spec->IndexDomains(Shape({10, 20})),
       StatusIs(absl::StatusCode::kInvalidArgument,
                HasSubstr("Non-replicated subgroup (e.g., manual or unreduced "
-                         "subgroup) sharding does not support IndexDomains")));
+                         "subgroup) sharding does not support index domains")));
   EXPECT_THAT(
       spec->UniqueIndexDomains(Shape({10, 20})),
-      StatusIs(
-          absl::StatusCode::kInvalidArgument,
-          HasSubstr("Non-replicated subgroup (e.g., manual or unreduced "
-                    "subgroup) sharding does not support UniqueIndexDomains")));
-  EXPECT_THAT(spec->ShardToUniqueIndexDomainIndex(),
-              StatusIs(absl::StatusCode::kInvalidArgument,
-                       HasSubstr("Non-replicated subgroup (e.g., manual or "
-                                 "unreduced subgroup) sharding does not "
-                                 "support ShardToUniqueIndexDomainIndex")));
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Non-replicated subgroup (e.g., manual or unreduced "
+                         "subgroup) sharding does not support index domains")));
+  EXPECT_THAT(
+      spec->ShardToUniqueIndexDomainIndex(),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Non-replicated subgroup (e.g., manual or unreduced "
+                         "subgroup) sharding does not support index domains")));
 }
 
 TEST_F(HloShardingSpecTest, IndexDomainsWithSubgroupManualFails) {
@@ -660,18 +662,17 @@ TEST_F(HloShardingSpecTest, IndexDomainsWithSubgroupManualFails) {
       spec->IndexDomains(Shape({10, 20})),
       StatusIs(absl::StatusCode::kInvalidArgument,
                HasSubstr("Non-replicated subgroup (e.g., manual or unreduced "
-                         "subgroup) sharding does not support IndexDomains")));
+                         "subgroup) sharding does not support index domains")));
   EXPECT_THAT(
       spec->UniqueIndexDomains(Shape({10, 20})),
-      StatusIs(
-          absl::StatusCode::kInvalidArgument,
-          HasSubstr("Non-replicated subgroup (e.g., manual or unreduced "
-                    "subgroup) sharding does not support UniqueIndexDomains")));
-  EXPECT_THAT(spec->ShardToUniqueIndexDomainIndex(),
-              StatusIs(absl::StatusCode::kInvalidArgument,
-                       HasSubstr("Non-replicated subgroup (e.g., manual or "
-                                 "unreduced subgroup) sharding does not "
-                                 "support ShardToUniqueIndexDomainIndex")));
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Non-replicated subgroup (e.g., manual or unreduced "
+                         "subgroup) sharding does not support index domains")));
+  EXPECT_THAT(
+      spec->ShardToUniqueIndexDomainIndex(),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Non-replicated subgroup (e.g., manual or unreduced "
+                         "subgroup) sharding does not support index domains")));
 }
 
 TEST_F(HloShardingSpecTest,
@@ -753,7 +754,7 @@ TEST_F(HloShardingSpecTest, IndexDomainsWithUnreduced) {
       spec->IndexDomains(shape).status(),
       absl_testing::StatusIs(
           tsl::error::INVALID_ARGUMENT,
-          HasSubstr("Unreduced sharding does not support IndexDomains")));
+          HasSubstr("Unreduced sharding does not support index domains")));
 }
 
 TEST_F(HloShardingSpecTest, IndexDomainsWithManual) {
@@ -766,7 +767,7 @@ TEST_F(HloShardingSpecTest, IndexDomainsWithManual) {
   EXPECT_THAT(spec->IndexDomains(shape).status(),
               absl_testing::StatusIs(
                   tsl::error::INVALID_ARGUMENT,
-                  HasSubstr("Manual sharding does not support IndexDomains")));
+                  HasSubstr("Manual sharding does not support index domains")));
 }
 
 TEST_F(HloShardingSpecTest, DisassembleWithManual) {
@@ -847,6 +848,428 @@ TEST_F(HloShardingSpecTest, ToSharding) {
       non_shared_spec->ToSharding(GetDevices({0, 1}), MemoryKind()));
   EXPECT_EQ(*non_shared_sharding->sharding_spec(), *non_shared_spec);
 }
+
+struct ExpectedSlice {
+  std::optional<std::vector<int>> shard_indices;
+  std::vector<IndexDomain> index_domains;
+};
+
+absl::StatusOr<ExpectedSlice> ComputeExpectedSlice(
+    const ShardingSpec& spec, const Shape& shape,
+    const IndexDomain& index_domain) {
+  ABSL_ASSIGN_OR_RETURN(const std::vector<IndexDomain> parent_domains,
+                   spec.IndexDomains(shape));
+  std::vector<int> shard_indices;
+  std::vector<IndexDomain> index_domains;
+  for (int i = 0; i < parent_domains.size(); ++i) {
+    ABSL_ASSIGN_OR_RETURN(const IndexDomain intersection,
+                     parent_domains[i].Intersect(index_domain));
+    if (intersection.shape().num_elements() == 0) {
+      continue;
+    }
+    shard_indices.push_back(i);
+    index_domains.push_back(intersection - index_domain.origin());
+  }
+  std::optional<std::vector<int>> result_shard_indices;
+  if (shard_indices.size() != parent_domains.size()) {
+    result_shard_indices = std::move(shard_indices);
+  }
+  return ExpectedSlice{
+      /*shard_indices=*/std::move(result_shard_indices),
+      /*index_domains=*/std::move(index_domains),
+  };
+}
+
+struct SliceTestParam {
+  std::string name;
+  int num_shards;
+  xla::HloSharding hlo_sharding;
+  Shape shape;
+  IndexDomain index_domain;
+
+  // `std::nullopt` expects a `ConcreteShardingSpec` fallback.
+  std::optional<xla::HloSharding> expected_hlo_sharding;
+
+  template <typename Sink>
+  friend void AbslStringify(Sink& sink, const SliceTestParam& param) {
+    sink.Append(param.name);
+  }
+};
+
+class HloShardingSpecSliceTest : public testing::TestWithParam<SliceTestParam> {
+};
+
+TEST_P(HloShardingSpecSliceTest, MatchesIndexDomainIntersection) {
+  const SliceTestParam& param = GetParam();
+  std::shared_ptr<const HloShardingSpec> spec =
+      HloShardingSpec::Create(param.num_shards, param.hlo_sharding);
+
+  ASSERT_OK_AND_ASSIGN(const ShardingSpec::SliceResult result,
+                       spec->Slice(param.shape, param.index_domain));
+  // Even slices must not materialize the parent iota; check before calling
+  // `IndexDomains()`, which lazily materializes it via `EachTile()`.
+  if (param.expected_hlo_sharding.has_value() &&
+      spec->xla_hlo_sharding().IsTiled() &&
+      spec->xla_hlo_sharding().tile_assignment().iota().has_value()) {
+    EXPECT_EQ(spec->xla_hlo_sharding().tile_assignment().array_ptr(), nullptr);
+  }
+
+  ASSERT_OK_AND_ASSIGN(
+      const ExpectedSlice expected,
+      ComputeExpectedSlice(*spec, param.shape, param.index_domain));
+  EXPECT_EQ(result.shard_indices, expected.shard_indices);
+  EXPECT_THAT(result.sharding_spec->IndexDomains(param.index_domain.shape()),
+              IsOkAndHolds(ElementsAreArray(expected.index_domains)));
+
+  if (param.expected_hlo_sharding.has_value()) {
+    EXPECT_EQ(*result.sharding_spec,
+              *HloShardingSpec::Create(
+                  static_cast<int>(expected.index_domains.size()),
+                  *param.expected_hlo_sharding));
+  } else {
+    EXPECT_TRUE(isa<ConcreteShardingSpec>(result.sharding_spec.get()));
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    SliceCases, HloShardingSpecSliceTest,
+    testing::Values(
+        SliceTestParam{
+            /*name=*/"Replicated",
+            /*num_shards=*/4,
+            /*hlo_sharding=*/xla::HloSharding::Replicate(),
+            /*shape=*/Shape({10, 20}),
+            /*index_domain=*/IndexDomain(Index({2, 4}), Shape({3, 8})),
+            /*expected_hlo_sharding=*/xla::HloSharding::Replicate(),
+        },
+        SliceTestParam{
+            /*name=*/"SingleDeviceScalar",
+            /*num_shards=*/1,
+            /*hlo_sharding=*/xla::HloSharding::SingleDevice(0),
+            /*shape=*/Shape({}),
+            /*index_domain=*/IndexDomain(Shape({})),
+            /*expected_hlo_sharding=*/xla::HloSharding::SingleDevice(0),
+        },
+        SliceTestParam{
+            /*name=*/"AllShardsUnshardedDim",
+            /*num_shards=*/8,
+            /*hlo_sharding=*/
+            xla::HloSharding::IotaTile({1, 2, 4}, {4, 2}, {1, 0}),
+            /*shape=*/Shape({100, 4, 8}),
+            /*index_domain=*/IndexDomain(Index({42, 0, 0}), Shape({1, 4, 8})),
+            /*expected_hlo_sharding=*/
+            xla::HloSharding::IotaTile({1, 2, 4}, {4, 2}, {1, 0}),
+        },
+        SliceTestParam{
+            /*name=*/"AllShardsSymmetricStraddle",
+            /*num_shards=*/2,
+            /*hlo_sharding=*/xla::HloSharding::IotaTile({2, 1}),
+            /*shape=*/Shape({64, 16}),
+            /*index_domain=*/IndexDomain(Index({16, 4}), Shape({32, 8})),
+            /*expected_hlo_sharding=*/xla::HloSharding::IotaTile({2, 1}),
+        },
+        SliceTestParam{
+            /*name=*/"TwoTileSubsetSymmetricStraddle",
+            /*num_shards=*/4,
+            /*hlo_sharding=*/xla::HloSharding::IotaTile({4}),
+            /*shape=*/Shape({40}),
+            /*index_domain=*/IndexDomain(Index({15}), Shape({10})),
+            /*expected_hlo_sharding=*/xla::HloSharding::IotaTile({2}),
+        },
+        SliceTestParam{
+            /*name=*/"SingleShardSubset",
+            /*num_shards=*/4,
+            /*hlo_sharding=*/xla::HloSharding::IotaTile({4, 1}),
+            /*shape=*/Shape({64, 8}),
+            /*index_domain=*/IndexDomain(Index({36, 0}), Shape({8, 8})),
+            /*expected_hlo_sharding=*/xla::HloSharding::Replicate(),
+        },
+        SliceTestParam{
+            /*name=*/"PartiallyReplicatedSingleDataTile",
+            /*num_shards=*/4,
+            /*hlo_sharding=*/
+            xla::HloSharding::PartialTile(xla::TileAssignment({2, 1, 2})),
+            /*shape=*/Shape({64, 8}),
+            /*index_domain=*/IndexDomain(Index({40, 0}), Shape({16, 8})),
+            /*expected_hlo_sharding=*/xla::HloSharding::Replicate(),
+        },
+        SliceTestParam{
+            /*name=*/"SubgroupReplicatedSubset",
+            /*num_shards=*/6,
+            /*hlo_sharding=*/
+            xla::HloSharding::Subgroup(xla::TileAssignment({3, 2}),
+                                       {xla::OpSharding::REPLICATED}),
+            /*shape=*/Shape({30}),
+            /*index_domain=*/IndexDomain(Index({10}), Shape({20})),
+            /*expected_hlo_sharding=*/
+            xla::HloSharding::PartialTile(xla::TileAssignment({2, 2})),
+        },
+        SliceTestParam{
+            /*name=*/"SortedSubset",
+            /*num_shards=*/8,
+            /*hlo_sharding=*/xla::HloSharding::IotaTile({4, 2}),
+            /*shape=*/Shape({40, 10}),
+            /*index_domain=*/IndexDomain(Index({10, 0}), Shape({30, 10})),
+            /*expected_hlo_sharding=*/xla::HloSharding::IotaTile({3, 2}),
+        },
+        SliceTestParam{
+            /*name=*/"PartiallyReplicatedSortedSubset",
+            /*num_shards=*/6,
+            /*hlo_sharding=*/
+            xla::HloSharding::PartialTile(xla::TileAssignment({3, 2})),
+            /*shape=*/Shape({30}),
+            /*index_domain=*/IndexDomain(Index({10}), Shape({20})),
+            /*expected_hlo_sharding=*/
+            xla::HloSharding::PartialTile(xla::TileAssignment({2, 2})),
+        },
+        SliceTestParam{
+            /*name=*/"TransposedSubset",
+            /*num_shards=*/8,
+            /*hlo_sharding=*/
+            xla::HloSharding::IotaTile({2, 2, 2}, {2, 2, 2}, {2, 1, 0}),
+            /*shape=*/Shape({4, 4, 4}),
+            /*index_domain=*/IndexDomain(Index({0, 0, 0}), Shape({2, 4, 4})),
+            /*expected_hlo_sharding=*/
+            xla::HloSharding::Tile(xla::Array<int64_t>({1, 2, 2},
+                                                       {0, 2, 1, 3})),
+        },
+        SliceTestParam{
+            /*name=*/"PartiallyReplicatedUnsortedSubset",
+            /*num_shards=*/8,
+            /*hlo_sharding=*/
+            xla::HloSharding::PartialTile(
+                xla::Array<int64_t>({2, 2, 2}, {4, 6, 0, 2, 1, 3, 5, 7})),
+            /*shape=*/Shape({4, 4}),
+            /*index_domain=*/IndexDomain(Index({0, 0}), Shape({2, 4})),
+            /*expected_hlo_sharding=*/
+            xla::HloSharding::PartialTile(xla::Array<int64_t>({1, 2, 2},
+                                                              {2, 3, 0, 1})),
+        },
+        SliceTestParam{
+            /*name=*/"ThreeTilesSymmetricPartial",
+            /*num_shards=*/4,
+            /*hlo_sharding=*/xla::HloSharding::IotaTile({4}),
+            /*shape=*/Shape({40}),
+            /*index_domain=*/IndexDomain(Index({5}), Shape({20})),
+            /*expected_hlo_sharding=*/std::nullopt,
+        },
+        SliceTestParam{
+            /*name=*/"ThreeTilesLeadingShort",
+            /*num_shards=*/4,
+            /*hlo_sharding=*/xla::HloSharding::IotaTile({4}),
+            /*shape=*/Shape({40}),
+            /*index_domain=*/IndexDomain(Index({5}), Shape({25})),
+            /*expected_hlo_sharding=*/std::nullopt,
+        },
+        SliceTestParam{
+            /*name=*/"TrailingShort",
+            /*num_shards=*/2,
+            /*hlo_sharding=*/xla::HloSharding::IotaTile({2}),
+            /*shape=*/Shape({10}),
+            /*index_domain=*/IndexDomain(Index({0}), Shape({9})),
+            /*expected_hlo_sharding=*/std::nullopt,
+        },
+        SliceTestParam{
+            /*name=*/"LeadingShort",
+            /*num_shards=*/2,
+            /*hlo_sharding=*/xla::HloSharding::IotaTile({2}),
+            /*shape=*/Shape({10}),
+            /*index_domain=*/IndexDomain(Index({3}), Shape({7})),
+            /*expected_hlo_sharding=*/std::nullopt,
+        },
+        SliceTestParam{
+            /*name=*/"UnevenUnsortedAllShards",
+            /*num_shards=*/3,
+            /*hlo_sharding=*/
+            xla::HloSharding::Tile(xla::Array<int64_t>({3}, {2, 0, 1})),
+            /*shape=*/Shape({30}),
+            /*index_domain=*/IndexDomain(Index({4}), Shape({20})),
+            /*expected_hlo_sharding=*/std::nullopt,
+        },
+        SliceTestParam{
+            /*name=*/"UnevenPartiallyReplicatedUnsortedSubset",
+            /*num_shards=*/8,
+            /*hlo_sharding=*/
+            xla::HloSharding::PartialTile(
+                xla::Array<int64_t>({2, 2, 2}, {4, 6, 0, 2, 1, 3, 5, 7})),
+            /*shape=*/Shape({4, 4}),
+            /*index_domain=*/IndexDomain(Index({0, 0}), Shape({2, 3})),
+            /*expected_hlo_sharding=*/std::nullopt,
+        },
+        SliceTestParam{
+            /*name=*/"UnevenParentSkipsEmptyTrailingTile",
+            /*num_shards=*/4,
+            /*hlo_sharding=*/xla::HloSharding::IotaTile({4}),
+            /*shape=*/Shape({5}),
+            /*index_domain=*/IndexDomain(Shape({5})),
+            /*expected_hlo_sharding=*/std::nullopt,
+        },
+        SliceTestParam{
+            /*name=*/"UnevenParentEvenSubslice",
+            /*num_shards=*/2,
+            /*hlo_sharding=*/xla::HloSharding::IotaTile({2}),
+            /*shape=*/Shape({5}),
+            /*index_domain=*/IndexDomain(Index({1}), Shape({4})),
+            /*expected_hlo_sharding=*/xla::HloSharding::IotaTile({2}),
+        }),
+    [](const testing::TestParamInfo<SliceTestParam>& info) {
+      return info.param.name;
+    });
+
+TEST_F(HloShardingSpecTest, SliceReplicatedReusesSpec) {
+  ShardingSpecRef spec =
+      HloShardingSpec::Create(4, xla::HloSharding::Replicate());
+
+  ASSERT_OK_AND_ASSIGN(
+      const ShardingSpec::SliceResult result,
+      spec->Slice(Shape({10, 20}), IndexDomain(Index({2, 4}), Shape({3, 8}))));
+  EXPECT_EQ(result.sharding_spec, spec);
+}
+
+TEST_F(HloShardingSpecTest, SliceTiledEvenAllShardsReusesSpec) {
+  ShardingSpecRef spec = HloShardingSpec::Create(
+      8, xla::HloSharding::IotaTile({1, 2, 4}, {4, 2}, {1, 0}));
+
+  ASSERT_OK_AND_ASSIGN(
+      const ShardingSpec::SliceResult result,
+      spec->Slice(Shape({100, 4, 8}),
+                  IndexDomain(Index({42, 0, 0}), Shape({1, 4, 8}))));
+  EXPECT_EQ(result.sharding_spec, spec);
+}
+
+TEST_F(HloShardingSpecTest, SliceUnownedSpecReturnsEqualSpec) {
+  std::unique_ptr<HloShardingSpec> spec =
+      HloShardingSpec::Create(2, xla::HloSharding::IotaTile({1, 2}));
+
+  ASSERT_OK_AND_ASSIGN(
+      const ShardingSpec::SliceResult result,
+      spec->Slice(Shape({10, 4}), IndexDomain(Index({3, 0}), Shape({2, 4}))));
+  EXPECT_EQ(*result.sharding_spec, *spec);
+  EXPECT_EQ(result.shard_indices, std::nullopt);
+}
+
+TEST_F(HloShardingSpecTest, SliceTiledSortedSubsetPreservesIota) {
+  ShardingSpecRef spec =
+      HloShardingSpec::Create(8, xla::HloSharding::IotaTile({4, 2}));
+
+  ASSERT_OK_AND_ASSIGN(
+      const ShardingSpec::SliceResult result,
+      spec->Slice(Shape({40, 10}),
+                  IndexDomain(Index({10, 0}), Shape({30, 10}))));
+  const auto* sliced_hlo =
+      dyn_cast<HloShardingSpec>(result.sharding_spec.get());
+  ASSERT_NE(sliced_hlo, nullptr);
+  EXPECT_TRUE(
+      sliced_hlo->xla_hlo_sharding().tile_assignment().iota().has_value());
+}
+
+TEST_F(HloShardingSpecTest, SlicePartiallyReplicatedSortedSubsetPreservesIota) {
+  ShardingSpecRef spec = HloShardingSpec::Create(
+      6, xla::HloSharding::PartialTile(xla::TileAssignment({3, 2})));
+
+  ASSERT_OK_AND_ASSIGN(
+      const ShardingSpec::SliceResult result,
+      spec->Slice(Shape({30}), IndexDomain(Index({10}), Shape({20}))));
+  const auto* sliced_hlo =
+      dyn_cast<HloShardingSpec>(result.sharding_spec.get());
+  ASSERT_NE(sliced_hlo, nullptr);
+  EXPECT_TRUE(
+      sliced_hlo->xla_hlo_sharding().tile_assignment().iota().has_value());
+}
+
+struct InvalidSliceTestParam {
+  std::string name;
+  int num_shards;
+  xla::HloSharding hlo_sharding;
+  Shape shape;
+  IndexDomain index_domain;
+
+  template <typename Sink>
+  friend void AbslStringify(Sink& sink, const InvalidSliceTestParam& param) {
+    sink.Append(param.name);
+  }
+};
+
+class HloShardingSpecSliceInvalidTest
+    : public testing::TestWithParam<InvalidSliceTestParam> {};
+
+TEST_P(HloShardingSpecSliceInvalidTest, ReturnsInvalidArgument) {
+  const InvalidSliceTestParam& param = GetParam();
+  ShardingSpecRef spec =
+      HloShardingSpec::Create(param.num_shards, param.hlo_sharding);
+
+  EXPECT_THAT(spec->Slice(param.shape, param.index_domain),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    InvalidSliceCases, HloShardingSpecSliceInvalidTest,
+    testing::Values(
+        InvalidSliceTestParam{
+            /*name=*/"Manual",
+            /*num_shards=*/2,
+            /*hlo_sharding=*/xla::HloSharding::Manual(),
+            /*shape=*/Shape({10}),
+            /*index_domain=*/IndexDomain(Shape({4})),
+        },
+        InvalidSliceTestParam{
+            /*name=*/"Unreduced",
+            /*num_shards=*/2,
+            /*hlo_sharding=*/xla::HloSharding::Unreduced(),
+            /*shape=*/Shape({10}),
+            /*index_domain=*/IndexDomain(Shape({4})),
+        },
+        InvalidSliceTestParam{
+            /*name=*/"ManualSubgroup",
+            /*num_shards=*/4,
+            /*hlo_sharding=*/
+            xla::HloSharding::Subgroup(xla::TileAssignment({2, 2}),
+                                       {xla::OpSharding::MANUAL}),
+            /*shape=*/Shape({10}),
+            /*index_domain=*/IndexDomain(Shape({4})),
+        },
+        InvalidSliceTestParam{
+            /*name=*/"UnreducedSubgroup",
+            /*num_shards=*/4,
+            /*hlo_sharding=*/
+            xla::HloSharding::Subgroup(xla::TileAssignment({2, 2}),
+                                       {xla::OpSharding::UNREDUCED}),
+            /*shape=*/Shape({10}),
+            /*index_domain=*/IndexDomain(Shape({4})),
+        },
+        InvalidSliceTestParam{
+            /*name=*/"MaximalSubgroup",
+            /*num_shards=*/4,
+            /*hlo_sharding=*/
+            xla::HloSharding::Subgroup(xla::TileAssignment({2, 2}),
+                                       {xla::OpSharding::MAXIMAL}),
+            /*shape=*/Shape({10}),
+            /*index_domain=*/IndexDomain(Shape({4})),
+        },
+        InvalidSliceTestParam{
+            /*name=*/"RankMismatch",
+            /*num_shards=*/2,
+            /*hlo_sharding=*/xla::HloSharding::IotaTile({2, 1}),
+            /*shape=*/Shape({10}),
+            /*index_domain=*/IndexDomain(Shape({4})),
+        },
+        InvalidSliceTestParam{
+            /*name=*/"OutOfBounds",
+            /*num_shards=*/2,
+            /*hlo_sharding=*/xla::HloSharding::IotaTile({2, 1}),
+            /*shape=*/Shape({10, 4}),
+            /*index_domain=*/IndexDomain(Index({8, 0}), Shape({4, 4})),
+        },
+        InvalidSliceTestParam{
+            /*name=*/"EmptyDomain",
+            /*num_shards=*/2,
+            /*hlo_sharding=*/xla::HloSharding::IotaTile({2, 1}),
+            /*shape=*/Shape({10, 4}),
+            /*index_domain=*/IndexDomain(Shape({0, 4})),
+        }),
+    [](const testing::TestParamInfo<InvalidSliceTestParam>& info) {
+      return info.param.name;
+    });
 
 }  // namespace
 }  // namespace ifrt
