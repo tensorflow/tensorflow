@@ -50,7 +50,7 @@ absl::Status GraphTopologyView::InitializeFromGraph(
   graph_ = &graph;
   num_nodes_ = graph.node_size();
   index_to_node_name_.resize(num_nodes_);
-  node_name_to_index_.rehash(num_nodes_);
+  node_name_to_index_.reserve(num_nodes_);
   fanins_.resize(num_nodes_);
   fanouts_.resize(num_nodes_);
 

@@ -2679,6 +2679,8 @@ absl::Status GraphProperties::InferStatically(
   TF_RETURN_IF_ERROR(ValidateSymbolicShapeManager(item_.graph, refiner.get(),
                                                   shape_manager.get()));
 
+  input_properties_.reserve(item_.graph.node_size());
+  output_properties_.reserve(item_.graph.node_size());
   for (const NodeDef& node : item_.graph.node()) {
     VLOG(4) << "Filling in graph properties for node: " << node.name();
     auto ctx = refiner->GetNodeContext(&node);
