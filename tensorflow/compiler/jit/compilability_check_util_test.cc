@@ -76,6 +76,7 @@ class DummyCompilableOp : public XlaOpKernel {
 // Register the DummyCompilableOp kernel for CPU.
 REGISTER_OP("InputFloatOp").Output("o: float");
 REGISTER_OP("InputInt32Op").Output("o: int32");
+REGISTER_OP("InputComplex64Op").Output("o: complex64");
 REGISTER_OP("CompilableOp").Input("i: float").Output("o: float");
 REGISTER_XLA_OP(Name("CompilableOp").Device(DEVICE_CPU_XLA_JIT),
                 DummyCompilableOp);
@@ -650,6 +651,63 @@ TEST_F(CompilabilityCheckUtilTest, CheckNonMaxSuppressionV4UncompilableSlowOp) {
   const auto& uncompilable_node_info = uncompilable_nodes_inside_function.at(0);
   EXPECT_TRUE(absl::StrContains(uncompilable_node_info.uncompilable_reason,
                                 "slow operation"));
+}
+
+TEST_F(CompilabilityCheckUtilTest, CheckUniqueWithCountsOps) {
+  GraphDefBuilder builder(GraphDefBuilder::kFailImmediately);
+  auto opts = builder.opts();
+  Node* input = ops::SourceOp("InputFloatOp", opts);
+  Node* complex_input = ops::SourceOp("InputComplex64Op", opts);
+  Node* axis = ops::SourceOp("InputInt32Op", opts);
+
+  NodeBuilder unique_counts_builder("unique_with_counts", "UniqueWithCounts",
+                                    opts.op_registry());
+  unique_counts_builder.Input(input)
+      .Attr("T", DT_FLOAT)
+      .Attr("out_idx", DT_INT32);
+  Node* unique_counts = opts.FinalizeBuilder(&unique_counts_builder);
+
+  NodeBuilder unique_counts_v2_builder(
+      "unique_with_counts_v2", "UniqueWithCountsV2", opts.op_registry());
+  unique_counts_v2_builder.Input(input)
+      .Input(axis)
+      .Attr("T", DT_FLOAT)
+      .Attr("Taxis", DT_INT32)
+      .Attr("out_idx", DT_INT32);
+  Node* unique_counts_v2 = opts.FinalizeBuilder(&unique_counts_v2_builder);
+
+  NodeBuilder unique_counts_c64_builder("unique_with_counts_c64",
+                                        "UniqueWithCounts", opts.op_registry());
+  unique_counts_c64_builder.Input(complex_input)
+      .Attr("T", DT_COMPLEX64)
+      .Attr("out_idx", DT_INT32);
+  Node* unique_counts_c64 = opts.FinalizeBuilder(&unique_counts_c64_builder);
+
+  NodeBuilder unique_counts_v2_c64_builder(
+      "unique_with_counts_v2_c64", "UniqueWithCountsV2", opts.op_registry());
+  unique_counts_v2_c64_builder.Input(complex_input)
+      .Input(axis)
+      .Attr("T", DT_COMPLEX64)
+      .Attr("Taxis", DT_INT32)
+      .Attr("out_idx", DT_INT32);
+  Node* unique_counts_v2_c64 =
+      opts.FinalizeBuilder(&unique_counts_v2_c64_builder);
+
+  GraphDef graph_def;
+  TF_EXPECT_OK(builder.ToGraphDef(&graph_def));
+  auto* flib_runtime = GetFunctionLibraryRuntime();
+
+  op_filter_.allow_unique_op = true;
+  checker_ = CreateCompilabilityChecker();
+  EXPECT_TRUE(checker_->IsCompilableNode(*unique_counts, flib_runtime));
+  EXPECT_TRUE(checker_->IsCompilableNode(*unique_counts_v2, flib_runtime));
+  EXPECT_FALSE(checker_->IsCompilableNode(*unique_counts_c64, flib_runtime));
+  EXPECT_FALSE(checker_->IsCompilableNode(*unique_counts_v2_c64, flib_runtime));
+
+  op_filter_.allow_unique_op = false;
+  checker_ = CreateCompilabilityChecker();
+  EXPECT_FALSE(checker_->IsCompilableNode(*unique_counts, flib_runtime));
+  EXPECT_FALSE(checker_->IsCompilableNode(*unique_counts_v2, flib_runtime));
 }
 
 }  // namespace
