@@ -16,7 +16,9 @@ limitations under the License.
 #define TENSORFLOW_TSL_PROFILER_LIB_PROFILER_INTERFACE_H_
 
 #include <any>
+#include <atomic>
 #include <cstddef>
+#include <utility>
 
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -43,6 +45,9 @@ class ProfilerInterface {
  public:
   virtual ~ProfilerInterface() = default;
 
+  // Optional profiler name used to label errors in ProfilerCollection.
+  virtual absl::string_view name() const { return ""; }
+
   // Starts profiling.
   virtual absl::Status Start() = 0;
 
@@ -50,7 +55,19 @@ class ProfilerInterface {
   virtual absl::Status Stop() = 0;
 
   // Saves collected profile data into XSpace.
-  virtual absl::Status CollectData(tensorflow::profiler::XSpace* space) = 0;
+  virtual absl::Status CollectData(tensorflow::profiler::XSpace* space) {
+    if (space == nullptr) {
+      return absl::InvalidArgumentError("space cannot be null");
+    }
+    absl::StatusOr<ConsumeResult> result = Consume();
+    if (!result.ok()) {
+      return result.status();
+    }
+    if (!result->data.has_value()) {
+      return absl::OkStatus();
+    }
+    return Serialize(std::move(result->data), space);
+  }
 
   // Consumes collected profile data without stopping the profiler.
   virtual absl::StatusOr<ConsumeResult> Consume() {
@@ -62,6 +79,28 @@ class ProfilerInterface {
                                  tensorflow::profiler::XSpace* space) {
     return absl::UnimplementedError("Serialize not implemented");
   }
+};
+
+// Base class for profilers that are read once, after Stop().
+//
+// Stop() completes the recorded data, so the data can stay in the profiler:
+// Consume() only reports that it is ready, and Serialize() writes it.
+template <typename Interface>
+class ReadAtStop : public Interface {
+ public:
+  absl::StatusOr<ConsumeResult> Consume() override {
+    if (!ready_.exchange(false, std::memory_order_acq_rel)) {
+      return ConsumeResult{};
+    }
+    return ConsumeResult{true, 0};
+  }
+
+ protected:
+  // Call in Stop() once the data is complete.
+  void MarkReady() { ready_.store(true, std::memory_order_release); }
+
+ private:
+  std::atomic<bool> ready_ = false;
 };
 
 // MultiPassProfilerInterface manages multi-pass profiling plugins.
