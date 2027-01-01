@@ -580,6 +580,27 @@ class MatrixDiagTest(test.TestCase):
               y.get_shape().as_list())
           self.assertLess(error, 1e-4)
 
+  @test_util.run_in_graph_and_eager_modes
+  def testBoolWithTensorPaddingValue(self):
+    diagonal = constant_op.constant([True, False])
+
+    @def_function.function
+    def diag(padding_value):
+      return array_ops.matrix_diag(
+          diagonal, num_rows=2, num_cols=3, padding_value=padding_value)
+
+    expected = [[True, True, True], [True, False, True]]
+    for padding_value in (constant_op.constant(True), constant_op.constant(1)):
+      self.assertAllEqual(expected, self.evaluate(diag(padding_value)))
+
+  def testBoolList(self):
+    # A Python list of bools gets the bool padding value too.
+    diagonal = [True, False]
+    expected = array_ops.matrix_diag(
+        constant_op.constant(diagonal), num_rows=2, num_cols=3)
+    actual = array_ops.matrix_diag(diagonal, num_rows=2, num_cols=3)
+    self.assertAllEqual(self.evaluate(expected), self.evaluate(actual))
+
 
 class MatrixSetDiagTest(test.TestCase):
 
@@ -986,6 +1007,28 @@ class MatrixDiagPartTest(test.TestCase):
               x.get_shape().as_list(), y,
               y.get_shape().as_list())
           self.assertLess(error, 1e-4)
+
+  @test_util.run_in_graph_and_eager_modes
+  def testBoolWithTensorPaddingValue(self):
+    matrix = constant_op.constant([[True, False, True], [False, True, False]])
+
+    @def_function.function
+    def diag_part(padding_value):
+      return array_ops.matrix_diag_part(
+          matrix, k=(-1, 0), padding_value=padding_value)
+
+    expected = self.evaluate(
+        array_ops.matrix_diag_part(matrix, k=(-1, 0), padding_value=True))
+    for padding_value in (constant_op.constant(True), constant_op.constant(1)):
+      self.assertAllEqual(expected, self.evaluate(diag_part(padding_value)))
+
+  def testBoolList(self):
+    # A Python list of bools gets the bool padding value too.
+    matrix = [[True, False, True], [False, True, False]]
+    expected = array_ops.matrix_diag_part(
+        constant_op.constant(matrix), k=(-1, 0))
+    actual = array_ops.matrix_diag_part(matrix, k=(-1, 0))
+    self.assertAllEqual(self.evaluate(expected), self.evaluate(actual))
 
 
 class DiagTest(test.TestCase):
