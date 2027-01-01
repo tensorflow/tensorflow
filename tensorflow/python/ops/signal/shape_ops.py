@@ -20,6 +20,8 @@ from tensorflow.python.framework import constant_op
 from tensorflow.python.framework import ops
 from tensorflow.python.framework import tensor_util
 from tensorflow.python.ops import array_ops
+from tensorflow.python.ops import check_ops
+from tensorflow.python.ops import control_flow_ops
 from tensorflow.python.ops import math_ops
 from tensorflow.python.ops.signal import util_ops
 from tensorflow.python.util import dispatch
@@ -122,6 +124,17 @@ def frame(signal, frame_length, frame_step, pad_end=False, pad_value=0, axis=-1,
     frame_length.shape.assert_has_rank(0)
     frame_step.shape.assert_has_rank(0)
     axis.shape.assert_has_rank(0)
+
+    frame_step_static = tensor_util.constant_value(frame_step)
+    if frame_step_static is not None:
+      if frame_step_static <= 0:
+        raise ValueError(
+            f"`frame_step` must be positive. Received: {frame_step_static}.")
+    else:
+      frame_step = control_flow_ops.with_dependencies(
+          [check_ops.assert_positive(
+              frame_step, message="`frame_step` must be positive.")],
+          frame_step)
 
     result_shape = _infer_frame_shape(signal, frame_length, frame_step, pad_end,
                                       axis)
