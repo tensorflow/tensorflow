@@ -619,6 +619,47 @@ class UnsortedSegmentTest(SegmentReductionHelper, parameterized.TestCase):
             r"segment_ids\[0,0\] = %d is out of range \[0, 2\)" % bad[0][0]):
           self.evaluate(unsorted)
 
+  @parameterized.parameters(
+      # Inner sizes and row counts on both sides of the threshold above which
+      # the CPU kernel splits the work between threads.
+      itertools.product(
+          [(50000, 1), (5000, 16), (20000, 64)],
+          [dtypes_lib.float32, dtypes_lib.int32],
+          [dtypes_lib.int32, dtypes_lib.int64],
+      )
+  )
+  def testLargeInputs(self, shape, dtype, index_dtype):
+    num_segments = 500
+    rng = np.random.RandomState(0)
+    data = rng.randint(-100, 100, size=shape).astype(dtype.as_numpy_dtype)
+    # Includes negative ids, which are dropped, and leaves segments 400 to 499
+    # empty.
+    indices = rng.randint(-10, 400, size=shape[0]).astype(
+        index_dtype.as_numpy_dtype)
+    valid = indices >= 0
+    with self.session(use_gpu=False):
+      for np_op, tf_op, initial_value in (
+          (np.add, math_ops.unsorted_segment_sum, 0),
+          (np.maximum, math_ops.unsorted_segment_max, dtype.min),
+          (np.minimum, math_ops.unsorted_segment_min, dtype.max),
+      ):
+        expected = np.full(
+            (num_segments, shape[1]), initial_value, dtype.as_numpy_dtype)
+        np_op.at(expected, indices[valid], data[valid])
+        result = tf_op(data, indices, num_segments)
+        # The values are small integers, so that the sums are exact.
+        self.assertAllEqual(expected, self.evaluate(result))
+
+  def testLargeInputsBadIndices(self):
+    data = np.ones((20000, 64), dtype=np.float32)
+    indices = np.zeros(20000, dtype=np.int32)
+    indices[12345] = 10
+    with self.session(use_gpu=False):
+      with self.assertRaisesRegex(
+          errors_impl.InvalidArgumentError,
+          r"segment_ids\[12345\] = 10 is out of range \[0, 10\)"):
+        self.evaluate(math_ops.unsorted_segment_sum(data, indices, 10))
+
   @test_util.run_deprecated_v1
   def testEmptySecondDimension(self):
     dtypes = [np.float16, np.float32, np.float64, np.int64, np.int32,
