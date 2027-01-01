@@ -14,13 +14,14 @@ limitations under the License.
 ==============================================================================*/
 #include "tensorflow/lite/kernels/internal/reference/broadcast_to.h"
 
-#include <string.h>
-
 #include <cstdint>
 #include <memory>
+#include <vector>
 
 #include "tensorflow/lite/core/c/common.h"
-#include "tensorflow/lite/kernels/internal/tensor.h"
+#include "tensorflow/lite/kernels/internal/portable_tensor_utils.h"
+#include "tensorflow/lite/kernels/internal/runtime_shape.h"
+#include "tensorflow/lite/kernels/internal/tensor_ctypes.h"
 #include "tensorflow/lite/kernels/kernel_util.h"
 
 namespace tflite {
@@ -106,6 +107,29 @@ TfLiteStatus Eval(TfLiteContext* context, TfLiteNode* node) {
   BroadcastToContext op_context(context, node);
   if (IsDynamicTensor(op_context.output)) {
     TF_LITE_ENSURE_OK(context, ResizeOutputTensor(context, &op_context));
+  }
+
+  const int element_bits = TfLiteTypeGetSizeBits(op_context.input->type);
+  if (element_bits == 2 || element_bits == 4) {
+    // Tensors of int2, int4 and uint4 pack several elements into a byte, and
+    // the reference code moves whole bytes. Hand it one byte per element.
+    const RuntimeShape input_shape = GetTensorShape(op_context.input);
+    const RuntimeShape output_shape = GetTensorShape(op_context.output);
+    const int input_size = input_shape.FlatSize();
+    const int output_size = output_shape.FlatSize();
+    std::vector<int8_t> unpacked_input(input_size);
+    std::vector<int8_t> unpacked_output(output_size);
+    tensor_utils::UnpackPackedIntToInt8(GetTensorData<int8_t>(op_context.input),
+                                        input_size, element_bits,
+                                        unpacked_input.data());
+    reference_ops::BroadcastTo(
+        input_shape, reinterpret_cast<const char*>(unpacked_input.data()),
+        output_shape, reinterpret_cast<char*>(unpacked_output.data()),
+        kTfLiteInt8);
+    tensor_utils::PackInt8IntoDenseInt(
+        unpacked_output.data(), output_size, element_bits,
+        GetTensorData<int8_t>(op_context.output));
+    return kTfLiteOk;
   }
 
   reference_ops::BroadcastTo(
