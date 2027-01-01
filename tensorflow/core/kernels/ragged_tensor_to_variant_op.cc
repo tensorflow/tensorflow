@@ -259,9 +259,9 @@ class RaggedTensorToVariantGradientOp : public OpKernel {
     const Tensor& dense_values_shape_t = context->input(2);
     OP_REQUIRES(context,
                 TensorShapeUtils::IsVector(dense_values_shape_t.shape()),
-                errors::InvalidArgument(
+                absl::InvalidArgumentError(absl::StrCat(
                     "dense_values_shape must be a vector, got shape ",
-                    dense_values_shape_t.shape().DebugString()));
+                    dense_values_shape_t.shape().DebugString())));
     TensorShape dense_values_shape;
     OP_REQUIRES_OK(
         context, TensorShapeUtils::MakeShape(
@@ -284,9 +284,9 @@ class RaggedTensorToVariantGradientOp : public OpKernel {
     // `TensorShape::set_dim` for a 0-D `dense_values_shape`. Reject that here
     // instead of crashing.
     OP_REQUIRES(context, dense_values_shape.dims() > 0,
-                errors::InvalidArgument(
+                absl::InvalidArgumentError(absl::StrCat(
                     "dense_values_shape must have rank >= 1, but got rank ",
-                    dense_values_shape.dims()));
+                    dense_values_shape.dims())));
     const int64_t expected_values = dense_values_shape.num_elements();
 
     // Get a Tensor containing the flat_values for each variant.
@@ -295,16 +295,16 @@ class RaggedTensorToVariantGradientOp : public OpKernel {
     int64_t total_values = 0;
     for (int64_t i = 0; i < flat_variants.size(); ++i) {
       if (const auto* encoded = flat_variants(i).get<RaggedTensorVariant>()) {
-        OP_REQUIRES(
-            context, encoded->values().dtype() == value_dtype,
-            errors::InvalidArgument("Expected ragged gradient values dtype ",
-                                    DataTypeString(value_dtype), ", got ",
-                                    DataTypeString(encoded->values().dtype())));
+        OP_REQUIRES(context, encoded->values().dtype() == value_dtype,
+                    absl::InvalidArgumentError(absl::StrCat(
+                        "Expected ragged gradient values dtype ",
+                        DataTypeString(value_dtype), ", got ",
+                        DataTypeString(encoded->values().dtype()))));
         const int64_t num_values = encoded->values().NumElements();
         OP_REQUIRES(
             context,
             total_values <= std::numeric_limits<int64_t>::max() - num_values,
-            errors::InvalidArgument(
+            absl::InvalidArgumentError(
                 "Sum of ragged gradient flat_values sizes overflows int64"));
         values.push_back(encoded->values());
         total_values += num_values;
@@ -332,10 +332,10 @@ class RaggedTensorToVariantGradientOp : public OpKernel {
         // check) and avoids an oversized allocation (OOM).
         const int64_t piece_elements = zeros_shape.num_elements();
         OP_REQUIRES(context, piece_elements <= expected_values - total_values,
-                    errors::InvalidArgument(
+                    absl::InvalidArgumentError(absl::StrCat(
                         "Number of encoded ragged values exceeds the number "
                         "of values implied by dense_values_shape (",
-                        expected_values, ")"));
+                        expected_values, ")")));
         total_values += piece_elements;
         Tensor zero;
         OP_REQUIRES_OK(context,
@@ -354,10 +354,10 @@ class RaggedTensorToVariantGradientOp : public OpKernel {
     // and the single-value path would otherwise emit a wrongly shaped output.
     OP_REQUIRES(
         context, total_values == expected_values,
-        errors::InvalidArgument(
+        absl::InvalidArgumentError(absl::StrCat(
             "Expected the number of encoded ragged values (", total_values,
             ") to match the number of values implied by dense_values_shape (",
-            expected_values, ")"));
+            expected_values, ")")));
 
     if (values.size() == 1) {
       // Just one flat_value tensor. Its element count already matches
@@ -368,7 +368,7 @@ class RaggedTensorToVariantGradientOp : public OpKernel {
       } else {
         Tensor out;
         OP_REQUIRES(context, out.CopyFrom(values[0], dense_values_shape),
-                    errors::InvalidArgument(
+                    absl::InvalidArgumentError(
                         "Failed to reshape encoded ragged values to "
                         "dense_values_shape"));
         context->set_output(0, out);
