@@ -28,6 +28,7 @@ limitations under the License.
 
 #include "absl/base/casts.h"
 #include "absl/log/check.h"
+#include "absl/strings/escaping.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "jpeglib.h"  // from @libjpeg_turbo
@@ -742,6 +743,64 @@ TEST(JpegMemTest, PartialReadBlackFillAvoidsStrideOverflow) {
   EXPECT_EQ(storage[8ULL * stride8 + kW - 1], 0);
   EXPECT_EQ(storage[total8 - 1], 0);
   storage.reset();
+}
+
+// Verify that decoding a JPEG truncated inside the header terminates with an
+// error instead of looping forever when try_recover_truncated_jpeg is set.
+TEST(JpegMemTest, TruncatedHeaderWithRecoveryTerminates) {
+  for (const absl::string_view contents :
+       {absl::string_view("\xff", 1), absl::string_view("\xff\xd8", 2),
+        absl::string_view("\xff\xd8\xff", 3),
+        absl::string_view("\xff\xd8\xff\xff", 4),
+        absl::string_view("\xff\xd8\xff\xe0", 4),
+        absl::string_view("\xff\xd8\xff\xe0\x00\x10", 6),
+        absl::string_view("\xff\xd8\xff\xdb\x00\x43\x00", 7)}) {
+    UncompressFlags flags;
+    flags.components = 1;
+    flags.ratio = 2;
+    flags.fancy_upscaling = true;
+    flags.try_recover_truncated_jpeg = true;
+    flags.min_acceptable_fraction = -128.0f;
+    flags.dct_method = JDCT_IFAST;
+    std::unique_ptr<uint8_t[]> imgdata(
+        Uncompress(contents.data(), static_cast<int>(contents.size()), flags,
+                   nullptr, nullptr, nullptr, nullptr));
+    EXPECT_EQ(imgdata, nullptr) << absl::CHexEscape(contents);
+  }
+}
+
+// Verify that decoding a JPEG truncated on a trailing 0xFF (mid-scan or missing
+// the final EOI byte) terminates and recovers when try_recover_truncated_jpeg
+// is set.
+TEST(JpegMemTest, TruncatedScanEndingInFfWithRecoverySucceeds) {
+  std::string jpeg;
+  ReadFileToStringOrDie(Env::Default(),
+                        absl::StrCat(kTestData, "jpeg_merge_test1.jpg"), &jpeg);
+  const size_t scan_offset = FindJpegScanDataOffset(jpeg);
+  ASSERT_GT(scan_offset, 0u);
+  ASSERT_GT(jpeg.size(), scan_offset + 1);
+  std::string truncated_mid_scan =
+      jpeg.substr(0, scan_offset + (jpeg.size() - scan_offset) / 2);
+  truncated_mid_scan.push_back(static_cast<char>(0xff));
+  std::string truncated_eoi = jpeg.substr(0, jpeg.size() - 1);
+  ASSERT_EQ(static_cast<uint8_t>(truncated_eoi.back()), 0xff);
+
+  for (const std::string& truncated : {truncated_mid_scan, truncated_eoi}) {
+    SCOPED_TRACE(absl::StrCat("truncated size=", truncated.size()));
+    UncompressFlags flags;
+    flags.components = 3;
+    flags.try_recover_truncated_jpeg = true;
+    int width = 0;
+    int height = 0;
+    int components = 0;
+    std::unique_ptr<uint8_t[]> recovered(
+        Uncompress(truncated.data(), static_cast<int>(truncated.size()), flags,
+                   &width, &height, &components, nullptr));
+    ASSERT_NE(recovered, nullptr);
+    EXPECT_EQ(width, 128);
+    EXPECT_EQ(height, 256);
+    EXPECT_EQ(components, 3);
+  }
 }
 
 }  // namespace
