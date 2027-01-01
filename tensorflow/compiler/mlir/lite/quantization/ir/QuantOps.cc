@@ -37,13 +37,6 @@ using mlir::quant::QuantizedType;
 
 #include "tensorflow/compiler/mlir/lite/quantization/ir/QuantOpsDialect.cc.inc"
 
-void QuantizationForkDialect::initialize() {
-  addOperations<
-#define GET_OP_LIST
-#include "tensorflow/compiler/mlir/lite/quantization/ir/QuantOps.cc.inc"
-      >();
-}
-
 OpFoldResult StorageCastOp::fold(FoldAdaptor) {
   // Matches x -> [scast -> scast] -> y, replacing the second scast with the
   // value of x if the casts invert each other.
