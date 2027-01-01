@@ -491,6 +491,15 @@ class AdjustHueTest(test_util.TensorFlowTestCase):
       y_tf = self.evaluate(y)
       self.assertAllEqual(y_tf, y_np)
 
+  @test_util.run_in_graph_and_eager_modes
+  def testAdjustHueFloat16(self):
+    x_np = np.random.RandomState(0).rand(2, 4, 4, 3).astype(np.float16)
+    for delta in [-0.25, 0.4]:
+      y = image_ops.adjust_hue(x_np, delta)
+      self.assertEqual(y.dtype, dtypes.float16)
+      y_np = self.evaluate(image_ops.adjust_hue(x_np.astype(np.float32), delta))
+      self.assertAllClose(self.evaluate(y), y_np, rtol=1e-3, atol=1e-3)
+
   def _adjustHueNp(self, x_np, delta_h):
     self.assertEqual(x_np.shape[-1], 3)
     x_v = x_np.reshape([-1, 3])
@@ -993,6 +1002,16 @@ class AdjustSaturationTest(test_util.TensorFlowTestCase):
       y = image_ops.adjust_saturation(x, saturation_factor)
       y_tf = self.evaluate(y)
       self.assertAllEqual(y_tf, y_np)
+
+  @test_util.run_in_graph_and_eager_modes
+  def testAdjustSaturationFloat16(self):
+    x_np = np.random.RandomState(0).rand(2, 4, 4, 3).astype(np.float16)
+    for scale in [0.5, 2.0]:
+      y = image_ops.adjust_saturation(x_np, scale)
+      self.assertEqual(y.dtype, dtypes.float16)
+      y_np = self.evaluate(
+          image_ops.adjust_saturation(x_np.astype(np.float32), scale))
+      self.assertAllClose(self.evaluate(y), y_np, rtol=1e-3, atol=1e-3)
 
   def _adjustSaturationNp(self, x_np, scale):
     self.assertEqual(x_np.shape[-1], 3)
@@ -1643,6 +1662,15 @@ class AdjustContrastTest(test_util.TensorFlowTestCase):
       y_tf = self._adjustContrastTf(x_np, contrast_factor)
       self.assertAllClose(y_tf, y_np, rtol=1e-5, atol=1e-5)
 
+  @test_util.run_in_graph_and_eager_modes
+  def testContrastFloat16(self):
+    x_np = np.random.RandomState(0).rand(2, 4, 4, 3).astype(np.float16)
+    for contrast_factor in [0.5, 2.0]:
+      y = image_ops.adjust_contrast(x_np, contrast_factor)
+      self.assertEqual(y.dtype, dtypes.float16)
+      y_np = self._adjustContrastNp(x_np.astype(np.float64), contrast_factor)
+      self.assertAllClose(self.evaluate(y), y_np, rtol=2e-3, atol=2e-3)
+
   def testContrastFactorShape(self):
     x_shape = [1, 2, 2, 3]
     x_data = [0, 5, 13, 54, 135, 226, 37, 8, 234, 90, 255, 1]
@@ -1666,15 +1694,13 @@ class AdjustContrastTest(test_util.TensorFlowTestCase):
       input_shape = (1, 2, 2, 1)
       on_gpu = len(tf_config.list_physical_devices("GPU"))
       # AdjustContrast seems to now be inaccessible via the Python API.
-      # AdjustContrastv2 only supports float16 and float32 on GPU, and other
-      # types are converted to and from float32 at the Python level before
-      # AdjustContrastv2 is called.
+      # Types other than float32 are converted to and from float32 at the
+      # Python level before AdjustContrastv2 is called.
       dtypes_to_test = [
-          dtypes.uint8, dtypes.int8, dtypes.int16, dtypes.int32, dtypes.float32,
-          dtypes.float64
+          dtypes.uint8, dtypes.int8, dtypes.int16, dtypes.int32,
+          dtypes.float16, dtypes.float32, dtypes.float64
       ]
       if on_gpu:
-        dtypes_to_test.append(dtypes.float16)
         ctx_mgr = self.assertRaisesRegex(
             errors.UnimplementedError,
             "A deterministic GPU implementation of AdjustContrastv2 is not" +
