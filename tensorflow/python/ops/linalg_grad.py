@@ -443,7 +443,7 @@ def _MatrixSquareRootGrad(op: ops.Operation, grad):
   # Let R = sqrtm(A)
   # By definition, A = RR
   # Take the differential: dA = d(RR) = RdR + dRR
-  # Solve the resulting Sylvester equation for dR
+  # Solve the adjoint Sylvester equation for grad_a
 
   # Used to find Kronecker products within the Sylvester equation
   def _KroneckerProduct(b1, b2):
@@ -469,6 +469,7 @@ def _MatrixSquareRootGrad(op: ops.Operation, grad):
     return array_ops.reshape(b1_reshape * b2_reshape, kprod_shape)
 
   sqrtm = op.outputs[0]  # R
+  sqrtm_conj = math_ops.conj(sqrtm)
   shape = array_ops.shape(sqrtm)
   order = shape[-1]  # m
   matrix_count = math_ops.reduce_prod(shape[0:-2])
@@ -479,23 +480,25 @@ def _MatrixSquareRootGrad(op: ops.Operation, grad):
   eye_tiled = array_ops.tile(eye_flat, [matrix_count])
   eye_batch = array_ops.reshape(eye_tiled, shape)
 
-  # The transpose of R is taken in the k1 term instead of k2 in
-  # order to prevent redundant transposition of R (i.e. (R')' = R)
-  sqrtm_transpose = array_ops.matrix_transpose(sqrtm)
-  k1 = _KroneckerProduct(eye_batch, sqrtm_transpose)
-  k2 = _KroneckerProduct(sqrtm, eye_batch)
+  # The reverse-mode adjoint of dA = R dR + dR R solves the Sylvester equation
+  # R^H grad_a + grad_a R^H = grad. Column-major vectorization gives
+  # (I (x) R^H + conj(R) (x) I) vec(grad_a) = vec(grad), since
+  # (R^H)^T = conj(R).
+  sqrtm_adjoint = array_ops.matrix_transpose(sqrtm_conj)
+  k1 = _KroneckerProduct(eye_batch, sqrtm_adjoint)
+  k2 = _KroneckerProduct(sqrtm_conj, eye_batch)
   ksum = math_ops.add(k1, k2)
 
-  # Vectorize dA
+  # Vectorize grad in column-major order
   shape_slice_size = [math_ops.subtract(array_ops.size(shape), 2)]
   shape_slice = array_ops.slice(shape, [0], shape_slice_size)
   shape_vec_da = array_ops.concat([shape_slice, [order * order], [1]], 0)
   vec_da = array_ops.reshape(array_ops.matrix_transpose(grad), shape_vec_da)
 
-  # Solve for vec(dR)
+  # Solve for vec(grad_a)
   vec_dsqrtm = linalg_ops.matrix_solve(ksum, vec_da)
 
-  # Solve for dR by inverse vectorizing vec(dR)
+  # Recover grad_a by inverse vectorizing vec(grad_a)
   dsqrtm_transpose = array_ops.reshape(vec_dsqrtm, shape)
   return array_ops.matrix_transpose(dsqrtm_transpose)
 
@@ -1072,15 +1075,18 @@ def _TridiagonalSolveGrad(op: ops.Operation, grad):
   # Transposing the matrix within tridiagonal_solve kernel by interchanging
   # superdiagonal and subdiagonal wouldn't work on GPU due to mismatch with
   # paddings required by cusparse*gtsv routines.
-  # So constructing the transposed matrix in Python.
-  diags_transposed = _TransposeTridiagonalMatrix(diags)
+  # So constructing the adjoint (conjugate transpose) matrix in Python.
+  diags_adjoint = _TransposeTridiagonalMatrix(math_ops.conj(diags))
 
   grad_rhs = linalg_ops.tridiagonal_solve(
-      diags_transposed,
+      diags_adjoint,
       grad,
       partial_pivoting=partial_pivoting,
-      perturb_singular=perturb_singular)
-  grad_diags = -_MatmulExtractingThreeDiagonals(grad_rhs, x)  # pylint: disable=invalid-unary-operand-type
+      perturb_singular=perturb_singular,
+  )
+  grad_diags = -_MatmulExtractingThreeDiagonals(  # pylint: disable=invalid-unary-operand-type
+      grad_rhs, math_ops.conj(x)
+  )
   return grad_diags, grad_rhs
 
 
@@ -1135,7 +1141,8 @@ def _MatmulExtractingThreeDiagonals(x, y_tr):
 
   if y_tr.shape.is_fully_defined():
     zeros = array_ops.zeros(
-        list(x.shape[:-2]) + [1, x.shape[-1]], dtype=x.dtype)
+        list(y_tr.shape[:-2]) + [1, y_tr.shape[-1]], dtype=y_tr.dtype
+    )
     superdiag = math_ops.reduce_sum(
         x * array_ops.concat((y_tr[..., 1:, :], zeros), axis=-2), axis=-1)
     subdiag = math_ops.reduce_sum(
