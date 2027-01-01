@@ -3742,6 +3742,7 @@ cuda_py_strict_test(
         ":gradient_checker",
         ":gradient_checker_v2",
         ":gradients",
+        ":linalg_ops",
         ":math_grad",
         ":math_ops",
         "//tensorflow/python/eager:backprop",
