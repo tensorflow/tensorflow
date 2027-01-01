@@ -24,14 +24,24 @@ limitations under the License.
 #include "absl/base/casts.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/str_format.h"
+#include "absl/strings/string_view.h"
 #include "absl/types/span.h"
+#include "xla/backends/gpu/core/backend_configs.pb.h"
 #include "xla/backends/gpu/ffi/ffi.h"
 #include "xla/backends/gpu/runtime/while_loop.h"
 #include "xla/backends/gpu/tests/hlo_pjrt_gpu_test_base.h"
+#include "xla/codegen/xtile/xtile_config.pb.h"
 #include "xla/ffi/ffi.h"
+#include "xla/hlo/ir/hlo_computation.h"
+#include "xla/hlo/ir/hlo_instruction.h"
+#include "xla/hlo/ir/hlo_module.h"
+#include "xla/hlo/ir/hlo_opcode.h"
 #include "xla/literal.h"
 #include "xla/literal_util.h"
+#include "xla/service/hlo_module_config.h"
+#include "xla/service/hlo_runner_interface.h"
 #include "xla/shape_util.h"
 #include "xla/stream_executor/device_address.h"
 #include "xla/stream_executor/stream.h"
@@ -1808,6 +1818,278 @@ TEST_F(DynamicSliceFusionV2Test, OutputToOperandAliasingInPlaceSameBuffer) {
   ASSERT_OK_AND_ASSIGN(Literal result, Execute(std::move(module), {&input},
                                                /*run_hlo_passes=*/false));
   EXPECT_TRUE(LiteralTestUtil::Equal(expected, result));
+}
+
+bool HasDynamicSliceFusionWithTopK(const HloModule& module) {
+  for (const HloComputation* computation : module.MakeNonfusionComputations()) {
+    for (const HloInstruction* instr : computation->instructions()) {
+      if (instr->opcode() != HloOpcode::kFusion) {
+        continue;
+      }
+      absl::StatusOr<GpuBackendConfig> backend_config =
+          instr->backend_config<GpuBackendConfig>();
+      if (!backend_config.ok() || backend_config->fusion_backend_config()
+                                          .custom_fusion_config()
+                                          .name() != "dynamic_slice_fusion") {
+        continue;
+      }
+      for (const HloInstruction* fused :
+           instr->fused_instructions_computation()->instructions()) {
+        if (fused->opcode() == HloOpcode::kCustomCall &&
+            fused->custom_call_target() == "__gpu$TopK") {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+using CompiledExecutable =
+    std::pair<const HloModule*, std::unique_ptr<OpaqueExecutable>>;
+
+struct TopKWhileLoopTestData {
+  Literal input;
+  Literal expected_vals;
+  Literal expected_idxs;
+};
+
+TopKWhileLoopTestData MakeTopKWhileLoopTestData() {
+  Literal input =
+      LiteralUtil::CreateFullWithDescendingLayout<float>({2, 1024}, 0.0f);
+  static constexpr int32_t kRow0Idxs[] = {500, 100, 900, 200,
+                                          800, 300, 700, 400};
+  static constexpr int32_t kRow1Idxs[] = {601, 201, 951, 301,
+                                          851, 401, 751, 501};
+  for (int j = 0; j < 8; ++j) {
+    input.Set<float>({0, kRow0Idxs[j]}, 10.0f * (j + 1));
+    input.Set<float>({1, kRow1Idxs[j]}, 10.0f * (j + 1) + 5.0f);
+  }
+
+  Literal expected_vals = LiteralUtil::CreateR2<float>(
+      {{80.0f, 70.0f, 60.0f, 50.0f, 40.0f, 30.0f, 20.0f, 10.0f},
+       {85.0f, 75.0f, 65.0f, 55.0f, 45.0f, 35.0f, 25.0f, 15.0f}});
+  Literal expected_idxs = LiteralUtil::CreateR2<int32_t>(
+      {{400, 700, 300, 800, 200, 900, 100, 500},
+       {501, 751, 401, 851, 301, 951, 201, 601}});
+  return {std::move(input), std::move(expected_vals), std::move(expected_idxs)};
+}
+
+TEST_F(DynamicSliceFusionV2Test, TopKInWhileLoop) {
+  constexpr absl::string_view kHlo = R"hlo(
+    HloModule test
+
+    body {
+      param = (s32[], f32[2,1024], f32[2,8], s32[2,8]) parameter(0)
+      i = s32[] get-tuple-element(param), index=0
+      in_buf = f32[2,1024] get-tuple-element(param), index=1
+      out_vals = f32[2,8] get-tuple-element(param), index=2
+      out_idxs = s32[2,8] get-tuple-element(param), index=3
+      zero = s32[] constant(0)
+      ds = f32[1,1024] dynamic-slice(in_buf, i, zero),
+        dynamic_slice_sizes={1,1024}
+      row = f32[1024] reshape(ds)
+      topk = (f32[8], s32[8]) topk(row), k=8, largest=true, is_stable=true
+      vals = f32[8] get-tuple-element(topk), index=0
+      idxs = s32[8] get-tuple-element(topk), index=1
+      vals_2d = f32[1,8] reshape(vals)
+      idxs_2d = s32[1,8] reshape(idxs)
+      next_vals = f32[2,8] dynamic-update-slice(out_vals, vals_2d, i, zero)
+      next_idxs = s32[2,8] dynamic-update-slice(out_idxs, idxs_2d, i, zero)
+      one = s32[] constant(1)
+      next_i = s32[] add(i, one)
+      ROOT tuple = (s32[], f32[2,1024], f32[2,8], s32[2,8])
+        tuple(next_i, in_buf, next_vals, next_idxs)
+    }
+
+    cond {
+      param = (s32[], f32[2,1024], f32[2,8], s32[2,8]) parameter(0)
+      i = s32[] get-tuple-element(param), index=0
+      limit = s32[] constant(2)
+      ROOT cmp = pred[] compare(i, limit), direction=LT
+    }
+
+    ENTRY main {
+      in_buf = f32[2,1024] parameter(0)
+      zero = s32[] constant(0)
+      init_vals = f32[2,8] broadcast(f32[] constant(0)), dimensions={}
+      init_idxs = s32[2,8] broadcast(s32[] constant(0)), dimensions={}
+      init = (s32[], f32[2,1024], f32[2,8], s32[2,8])
+        tuple(zero, in_buf, init_vals, init_idxs)
+      while = (s32[], f32[2,1024], f32[2,8], s32[2,8])
+        while(init), condition=cond, body=body
+      r_vals = f32[2,8] get-tuple-element(while), index=2
+      r_idxs = s32[2,8] get-tuple-element(while), index=3
+      ROOT result = (f32[2,8], s32[2,8]) tuple(r_vals, r_idxs)
+    }
+  )hlo";
+
+  TopKWhileLoopTestData data = MakeTopKWhileLoopTestData();
+  ASSERT_OK_AND_ASSIGN(
+      CompiledExecutable compiled,
+      GetOptimizedModuleForExecutable(kHlo, GetModuleConfigForTest()));
+  if (!device_description().gpu_compute_capability().IsOneAPI()) {
+    EXPECT_TRUE(HasDynamicSliceFusionWithTopK(*compiled.first));
+  }
+  ASSERT_OK_AND_ASSIGN(
+      Literal result, test_runner().ExecuteWithExecutable(compiled.second.get(),
+                                                          {&data.input}));
+  EXPECT_TRUE(
+      LiteralTestUtil::Equal(data.expected_vals, LiteralSlice(result, {0})));
+  EXPECT_TRUE(
+      LiteralTestUtil::Equal(data.expected_idxs, LiteralSlice(result, {1})));
+}
+
+TEST_F(DynamicSliceFusionV2Test, BatchedTopKInWhileLoopWithFusedDUS) {
+  constexpr absl::string_view kHlo = R"hlo(
+    HloModule test
+
+    body {
+      param = (s32[], f32[2,32,1024], f32[2,32,8], s32[2,32,8]) parameter(0)
+      i = s32[] get-tuple-element(param), index=0
+      in_buf = f32[2,32,1024] get-tuple-element(param), index=1
+      out_vals = f32[2,32,8] get-tuple-element(param), index=2
+      out_idxs = s32[2,32,8] get-tuple-element(param), index=3
+      zero = s32[] constant(0)
+      ds = f32[1,32,1024] dynamic-slice(in_buf, i, zero, zero),
+        dynamic_slice_sizes={1,32,1024}
+      batch = f32[32,1024] reshape(ds)
+      topk = (f32[32,8], s32[32,8]) topk(batch), k=8, largest=true,
+        is_stable=true
+      vals = f32[32,8] get-tuple-element(topk), index=0
+      idxs = s32[32,8] get-tuple-element(topk), index=1
+      vals_3d = f32[1,32,8] reshape(vals)
+      idxs_3d = s32[1,32,8] reshape(idxs)
+      next_vals = f32[2,32,8] dynamic-update-slice(
+        out_vals, vals_3d, i, zero, zero)
+      next_idxs = s32[2,32,8] dynamic-update-slice(
+        out_idxs, idxs_3d, i, zero, zero)
+      one = s32[] constant(1)
+      next_i = s32[] add(i, one)
+      ROOT tuple = (s32[], f32[2,32,1024], f32[2,32,8], s32[2,32,8])
+        tuple(next_i, in_buf, next_vals, next_idxs)
+    }
+
+    cond {
+      param = (s32[], f32[2,32,1024], f32[2,32,8], s32[2,32,8]) parameter(0)
+      i = s32[] get-tuple-element(param), index=0
+      limit = s32[] constant(2)
+      ROOT cmp = pred[] compare(i, limit), direction=LT
+    }
+
+    ENTRY main {
+      in_buf = f32[2,32,1024] parameter(0)
+      zero = s32[] constant(0)
+      init_vals = f32[2,32,8] broadcast(f32[] constant(0)), dimensions={}
+      init_idxs = s32[2,32,8] broadcast(s32[] constant(0)), dimensions={}
+      init = (s32[], f32[2,32,1024], f32[2,32,8], s32[2,32,8])
+        tuple(zero, in_buf, init_vals, init_idxs)
+      while = (s32[], f32[2,32,1024], f32[2,32,8], s32[2,32,8])
+        while(init), condition=cond, body=body
+      r_vals = f32[2,32,8] get-tuple-element(while), index=2
+      r_idxs = s32[2,32,8] get-tuple-element(while), index=3
+      ROOT result = (f32[2,32,8], s32[2,32,8]) tuple(r_vals, r_idxs)
+    }
+  )hlo";
+
+  Literal input =
+      LiteralUtil::CreateFullWithDescendingLayout<float>({2, 32, 1024}, 0.0f);
+  Literal expected_vals =
+      LiteralUtil::CreateFullWithDescendingLayout<float>({2, 32, 8}, 0.0f);
+  Literal expected_idxs =
+      LiteralUtil::CreateFullWithDescendingLayout<int32_t>({2, 32, 8}, 0);
+  for (int64_t s = 0; s < 2; ++s) {
+    for (int64_t b = 0; b < 32; ++b) {
+      for (int64_t j = 0; j < 8; ++j) {
+        int32_t idx =
+            static_cast<int32_t>((100 + b * 23 + s * 37 + j * 97) % 1024);
+        float val = static_cast<float>((s + 1) * 1000 + b * 10 + (j + 1));
+        input.Set<float>({s, b, idx}, val);
+        expected_vals.Set<float>({s, b, 7 - j}, val);
+        expected_idxs.Set<int32_t>({s, b, 7 - j}, idx);
+      }
+    }
+  }
+
+  HloModuleConfig config = GetModuleConfigForTest();
+  // Disable verify_offsets so command-buffer recording of the embedded
+  // CustomKernelThunk is also exercised when supported.
+  config.mutable_debug_options()
+      .set_xla_gpu_experimental_dynamic_slice_fusion_verify_offsets(false);
+  ASSERT_OK_AND_ASSIGN(CompiledExecutable compiled,
+                       GetOptimizedModuleForExecutable(kHlo, config));
+  if (!device_description().gpu_compute_capability().IsOneAPI()) {
+    EXPECT_TRUE(HasDynamicSliceFusionWithTopK(*compiled.first));
+  }
+  ASSERT_OK_AND_ASSIGN(Literal result, test_runner().ExecuteWithExecutable(
+                                           compiled.second.get(), {&input}));
+  EXPECT_TRUE(LiteralTestUtil::Equal(expected_vals, LiteralSlice(result, {0})));
+  EXPECT_TRUE(LiteralTestUtil::Equal(expected_idxs, LiteralSlice(result, {1})));
+}
+
+TEST_F(DynamicSliceFusionV2Test, UnstableTopKInWhileLoopUsesCustomKernel) {
+  constexpr absl::string_view kHlo = R"hlo(
+    HloModule test
+
+    body {
+      param = (s32[], f32[2,1024], f32[2,8], s32[2,8]) parameter(0)
+      i = s32[] get-tuple-element(param), index=0
+      in_buf = f32[2,1024] get-tuple-element(param), index=1
+      out_vals = f32[2,8] get-tuple-element(param), index=2
+      out_idxs = s32[2,8] get-tuple-element(param), index=3
+      zero = s32[] constant(0)
+      ds = f32[1,1024] dynamic-slice(in_buf, i, zero),
+        dynamic_slice_sizes={1,1024}
+      row = f32[1024] reshape(ds)
+      topk = (f32[8], s32[8]) topk(row), k=8, largest=true, is_stable=false
+      vals = f32[8] get-tuple-element(topk), index=0
+      idxs = s32[8] get-tuple-element(topk), index=1
+      vals_2d = f32[1,8] reshape(vals)
+      idxs_2d = s32[1,8] reshape(idxs)
+      next_vals = f32[2,8] dynamic-update-slice(out_vals, vals_2d, i, zero)
+      next_idxs = s32[2,8] dynamic-update-slice(out_idxs, idxs_2d, i, zero)
+      one = s32[] constant(1)
+      next_i = s32[] add(i, one)
+      ROOT tuple = (s32[], f32[2,1024], f32[2,8], s32[2,8])
+        tuple(next_i, in_buf, next_vals, next_idxs)
+    }
+
+    cond {
+      param = (s32[], f32[2,1024], f32[2,8], s32[2,8]) parameter(0)
+      i = s32[] get-tuple-element(param), index=0
+      limit = s32[] constant(2)
+      ROOT cmp = pred[] compare(i, limit), direction=LT
+    }
+
+    ENTRY main {
+      in_buf = f32[2,1024] parameter(0)
+      zero = s32[] constant(0)
+      init_vals = f32[2,8] broadcast(f32[] constant(0)), dimensions={}
+      init_idxs = s32[2,8] broadcast(s32[] constant(0)), dimensions={}
+      init = (s32[], f32[2,1024], f32[2,8], s32[2,8])
+        tuple(zero, in_buf, init_vals, init_idxs)
+      while = (s32[], f32[2,1024], f32[2,8], s32[2,8])
+        while(init), condition=cond, body=body
+      r_vals = f32[2,8] get-tuple-element(while), index=2
+      r_idxs = s32[2,8] get-tuple-element(while), index=3
+      ROOT result = (f32[2,8], s32[2,8]) tuple(r_vals, r_idxs)
+    }
+  )hlo";
+
+  TopKWhileLoopTestData data = MakeTopKWhileLoopTestData();
+  ASSERT_OK_AND_ASSIGN(
+      CompiledExecutable compiled,
+      GetOptimizedModuleForExecutable(kHlo, GetModuleConfigForTest()));
+  if (!device_description().gpu_compute_capability().IsOneAPI()) {
+    EXPECT_TRUE(HasDynamicSliceFusionWithTopK(*compiled.first));
+  }
+  ASSERT_OK_AND_ASSIGN(
+      Literal result, test_runner().ExecuteWithExecutable(compiled.second.get(),
+                                                          {&data.input}));
+  EXPECT_TRUE(
+      LiteralTestUtil::Equal(data.expected_vals, LiteralSlice(result, {0})));
+  EXPECT_TRUE(
+      LiteralTestUtil::Equal(data.expected_idxs, LiteralSlice(result, {1})));
 }
 
 }  // namespace
