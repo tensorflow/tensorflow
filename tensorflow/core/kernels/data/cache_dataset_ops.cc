@@ -200,7 +200,7 @@ class IteratorRandomAccessCache {
 // <prefix>.data-SSSSS-of-NNNNN, plus ".tempstate" files while a bundle is
 // being written. Anything else that happens to share the prefix belongs to
 // the user and must be left alone.
-bool IsOwnedCacheFile(const std::string& prefix, const std::string& path) {
+static bool IsOwnedCacheFile(const std::string& prefix, const std::string& path) {
   if (!absl::StartsWith(path, prefix)) {
     return false;
   }
