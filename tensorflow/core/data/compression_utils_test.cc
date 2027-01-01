@@ -184,6 +184,52 @@ TEST(CompressionUtilsTest, StringBytesExceedUncompressedSizeInTotal) {
                              HasSubstr("exceeds the uncompressed data size")));
 }
 
+TEST(CompressionUtilsTest, MemcpyableBytesLessThanBufferSize) {
+  // A zero byte count with an empty Snappy stream must not leave a non-empty
+  // output tensor uninitialized.
+  std::vector<Tensor> empty_element;
+  CompressedElement compressed;
+  TF_ASSERT_OK(CompressElement(empty_element, &compressed));
+
+  CompressedComponentMetadata* metadata =
+      compressed.mutable_component_metadata()->Add();
+  metadata->set_dtype(DT_FLOAT);
+  TensorShape shape({1024});
+  shape.AsProto(metadata->mutable_tensor_shape());
+  metadata->add_uncompressed_bytes(0);
+
+  std::vector<Tensor> element;
+  EXPECT_THAT(
+      UncompressElement(compressed, &element),
+      absl_testing::StatusIs(error::INVALID_ARGUMENT,
+                             HasSubstr("does not match allocated buffer size")));
+}
+
+TEST(CompressionUtilsTest, MemcpyableBytesPartiallyUnderstateBufferSize) {
+  // The Snappy payload decompresses to exactly the claimed byte count, but
+  // that count is smaller than the buffer required by the tensor shape.
+  // Decompressing into the shortened iovec would leave the tail uninitialized.
+  std::vector<Tensor> small_element = {CreateTensor<float>(TensorShape{4})};
+  CompressedElement compressed;
+  TF_ASSERT_OK(CompressElement(small_element, &compressed));
+
+  std::vector<Tensor> round_trip;
+  TF_ASSERT_OK(UncompressElement(compressed, &round_trip));
+  ASSERT_EQ(round_trip.size(), 1);
+  test::ExpectEqual(small_element[0], round_trip[0]);
+
+  CompressedComponentMetadata* metadata =
+      compressed.mutable_component_metadata(0);
+  TensorShape larger_shape({1024});
+  larger_shape.AsProto(metadata->mutable_tensor_shape());
+
+  round_trip.clear();
+  EXPECT_THAT(
+      UncompressElement(compressed, &round_trip),
+      absl_testing::StatusIs(error::INVALID_ARGUMENT,
+                             HasSubstr("does not match allocated buffer size")));
+}
+
 std::vector<std::vector<Tensor>> TestCases() {
   return {
       // Single int64.
