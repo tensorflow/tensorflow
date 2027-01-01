@@ -393,9 +393,10 @@ struct UnsortedSegmentFunctor<CPUDevice, T, Index, InitialValueF, ReductionF> {
 
     // Splitting the work between threads means grouping the rows by segment
     // first. Measured in bytes reduced in the same time, grouping costs about
-    // 48 bytes per row, and visiting the rows out of order another 480, which
-    // the threads share. So `t` threads are faster than one when
-    //   48 + (480 + row_cost) / t < row_cost.
+    // 48 bytes per row and per segment, and visiting the rows out of order
+    // another 480 per row, which the threads share. So `t` threads are faster
+    // than one when
+    //   48 * (N + num_segments) + N * (480 + row_cost) / t < N * row_cost.
     // Small inputs are not worth waking up threads for.
     constexpr int64_t kMinParallelCost = 1 << 22;
     // Arithmetic on half and bfloat16 converts to float and back, and takes
@@ -408,7 +409,8 @@ struct UnsortedSegmentFunctor<CPUDevice, T, Index, InitialValueF, ReductionF> {
     const int64_t num_threads =
         std::min<int64_t>(cpu_device.numThreads(), num_segments);
     if (N * row_cost < kMinParallelCost ||
-        row_cost * (num_threads - 1) < 48 * num_threads + 480) {
+        N * (row_cost * (num_threads - 1) - 480) <
+            48 * num_threads * (N + num_segments)) {
       for (int64_t i = 0; i < N; ++i) {
         const Index j = internal::SubtleMustCopy(segment_ids(i));
         if (j < 0) continue;
