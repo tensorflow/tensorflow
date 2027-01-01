@@ -15,7 +15,7 @@ limitations under the License.
 
 #include "tensorflow/core/util/strided_slice_op.h"
 
-#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <ostream>
 #include <tuple>
@@ -23,6 +23,7 @@ limitations under the License.
 
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include "absl/types/span.h"
 #include "xla/tsl/lib/core/status_test_util.h"
 #include "tensorflow/core/framework/tensor_shape.h"
 #include "tensorflow/core/framework/tensor_testutil.h"
