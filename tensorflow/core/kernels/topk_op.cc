@@ -196,12 +196,15 @@ void SortIndicesDescending(const T* input, int64_t size,
     buffer[i] = (uint64_t{DescendingSortKey(input[i])} << 32) |
                 static_cast<uint32_t>(i);
   }
+  // VQSort does not take advantage of sorted input, which is common.
+  if (!std::is_sorted(buffer.begin(), buffer.end())) {
 #if defined(IS_MOBILE_PLATFORM)
-  // The mobile libraries do not link Highway.
-  std::sort(buffer.begin(), buffer.end());
+    // The mobile libraries do not link Highway.
+    std::sort(buffer.begin(), buffer.end());
 #else
-  hwy::VQSort(buffer.data(), buffer.size(), hwy::SortAscending());
+    hwy::VQSort(buffer.data(), buffer.size(), hwy::SortAscending());
 #endif  // defined(IS_MOBILE_PLATFORM)
+  }
   for (int64_t i = 0; i < size; ++i) {
     indices[i] = static_cast<Tidx>(static_cast<uint32_t>(buffer[i]));
   }
