@@ -621,9 +621,9 @@ class UnsortedSegmentTest(SegmentReductionHelper, parameterized.TestCase):
 
   @parameterized.parameters(
       # Inner sizes and row counts on both sides of the threshold above which
-      # the CPU kernel splits the work between threads.
+      # the CPU kernel splits the work between threads, if it has at least two.
       itertools.product(
-          [(50000, 1), (5000, 16), (10000, 128)],
+          [(50000, 1), (5000, 16), (10000, 256)],
           [dtypes_lib.float32, dtypes_lib.int32],
           [dtypes_lib.int32, dtypes_lib.int64],
       )
@@ -631,7 +631,8 @@ class UnsortedSegmentTest(SegmentReductionHelper, parameterized.TestCase):
   def testLargeInputs(self, shape, dtype, index_dtype):
     num_segments = 500
     rng = np.random.RandomState(0)
-    data = rng.randint(-100, 100, size=shape).astype(dtype.as_numpy_dtype)
+    # The float sums depend on the order in which the rows are added.
+    data = (100 * rng.randn(*shape)).astype(dtype.as_numpy_dtype)
     # Includes negative ids, which are dropped, and leaves segments 400 to 499
     # empty.
     indices = rng.randint(-10, 400, size=shape[0]).astype(
@@ -647,12 +648,11 @@ class UnsortedSegmentTest(SegmentReductionHelper, parameterized.TestCase):
             (num_segments, shape[1]), initial_value, dtype.as_numpy_dtype)
         np_op.at(expected, indices[valid], data[valid])
         result = tf_op(data, indices, num_segments)
-        # The values are small integers, so that the sums are exact.
         self.assertAllEqual(expected, self.evaluate(result))
 
   def testLargeInputsBadIndices(self):
     # The GPU kernel does not return the out-of-range error.
-    data = np.ones((20000, 128), dtype=np.float32)
+    data = np.ones((20000, 256), dtype=np.float32)
     indices = np.zeros(20000, dtype=np.int32)
     indices[12345] = 10
     with test_util.force_cpu():

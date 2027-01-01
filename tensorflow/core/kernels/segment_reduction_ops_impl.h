@@ -392,14 +392,23 @@ struct UnsortedSegmentFunctor<CPUDevice, T, Index, InitialValueF, ReductionF> {
     }
 
     // Splitting the work between threads means grouping the rows by segment
-    // first. That costs about as much as reducing 12 elements per row, and then
-    // reducing a row costs about 2.5 times as much, because the rows are no
-    // longer read in order. So `t` threads are faster than one when
-    //   12 + 2.5 * inner_dim / t < inner_dim.
-    constexpr int64_t kMinParallelSize = 1 << 20;
-    const int64_t num_threads = cpu_device.numThreads();
-    if (data.size() < kMinParallelSize ||
-        inner_dim * (2 * num_threads - 5) < 24 * num_threads) {
+    // first. Measured in bytes reduced in the same time, grouping costs about
+    // 48 bytes per row, and visiting the rows out of order another 480, which
+    // the threads share. So `t` threads are faster than one when
+    //   48 + (480 + row_cost) / t < row_cost.
+    // Small inputs are not worth waking up threads for.
+    constexpr int64_t kMinParallelCost = 1 << 22;
+    // Arithmetic on half and bfloat16 converts to float and back, and takes
+    // about 8 times as long as on float.
+    constexpr int64_t kElementCost =
+        std::is_same_v<T, Eigen::half> || std::is_same_v<T, bfloat16>
+            ? 8 * sizeof(float)
+            : sizeof(T);
+    const int64_t row_cost = inner_dim * kElementCost;
+    const int64_t num_threads =
+        std::min<int64_t>(cpu_device.numThreads(), num_segments);
+    if (N * row_cost < kMinParallelCost ||
+        row_cost * (num_threads - 1) < 48 * num_threads + 480) {
       for (int64_t i = 0; i < N; ++i) {
         const Index j = internal::SubtleMustCopy(segment_ids(i));
         if (j < 0) continue;
@@ -562,8 +571,7 @@ class UnsortedSegmentReductionOp : public OpKernel {
     // Use kint32max for every index type. Although an int64 index could
     // represent 2^31, that value is not representable as a signed int32 and
     // would wrap if any downstream code performs 32-bit indexing; a uniform
-    // bound avoids that edge case. Nothing practical is lost, since the CPU
-    // functor already allocates std::vector<Index> row_counter(num_segments).
+    // bound avoids that edge case.
     const int64_t kMaxSegments =
         static_cast<int64_t>(std::numeric_limits<int32_t>::max());
     OP_REQUIRES(context, num_segments_val <= kMaxSegments,
