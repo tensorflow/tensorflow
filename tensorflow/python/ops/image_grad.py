@@ -15,7 +15,9 @@
 """Contains Gradient functions for image ops."""
 
 from tensorflow.python.framework import dtypes
+from tensorflow.python.framework import indexed_slices
 from tensorflow.python.framework import ops
+from tensorflow.python.framework import tensor as tensor_lib
 from tensorflow.python.ops import array_ops
 from tensorflow.python.ops import array_ops_stack
 from tensorflow.python.ops import gen_image_ops
@@ -457,3 +459,83 @@ def _RGBToHSVGrad(op: ops.Operation, grad):
 
   gradient_input = math_ops.add(math_ops.add(dv_drgb, ds_drgb), dh_drgb)
   return gradient_input
+
+
+@ops.RegisterGradient("HSVToRGB")
+def _HSVToRGBGrad(
+    op: ops.Operation,
+    grad: tensor_lib.Tensor | indexed_slices.IndexedSlices,
+) -> tensor_lib.Tensor:
+  """The gradients for the `hsv_to_rgb` operation.
+
+  With `dh = 6 * h`, the forward kernel computes per-channel chroma weights
+
+    chroma = clip(signs * |dh - centers| + offsets, 0, 1)
+
+  for `centers = [3, 2, 4]`, `signs = [1, -1, -1]`, and `offsets = [-1, 2, 2]`,
+  and outputs `rgb = ((1 - s) + s * chroma) * v`. This is linear in `v` and `s`
+  and piecewise linear in `h`, using the zero subgradient at sector boundaries.
+
+  Args:
+    op: The `HSVToRGB` `Operation` that we are differentiating.
+    grad: Gradient with respect to the output of the `HSVToRGB` op.
+
+  Returns:
+    Gradient with respect to the input of `HSVToRGB`.
+  """
+  hsv = op.inputs[0]
+  dtype = hsv.dtype.base_dtype
+  grad = ops.convert_to_tensor(grad, dtype=dtype)
+  hue, saturation, value = array_ops.split(hsv, 3, axis=-1)
+
+  centers = ops.convert_to_tensor([3.0, 2.0, 4.0], dtype=dtype)
+  signs = ops.convert_to_tensor([1.0, -1.0, -1.0], dtype=dtype)
+  offsets = ops.convert_to_tensor([-1.0, 2.0, 2.0], dtype=dtype)
+  zero = ops.convert_to_tensor(0.0, dtype=dtype)
+  one = ops.convert_to_tensor(1.0, dtype=dtype)
+  two = ops.convert_to_tensor(2.0, dtype=dtype)
+  six = ops.convert_to_tensor(6.0, dtype=dtype)
+
+  dh = hue * six
+  delta = dh - centers
+  raw = signs * math_ops.abs(delta) + offsets
+  chroma = math_ops.minimum(math_ops.maximum(raw, zero), one)
+
+  left = centers - two
+  right = centers + one
+  signed_grad = signs * grad
+  grad_dh_channels = array_ops.where_v2(
+      math_ops.logical_and(dh > left, dh < left + one),
+      -signed_grad,
+      array_ops.where_v2(
+          math_ops.logical_and(dh > right, dh < right + one),
+          signed_grad,
+          zero,
+      ),
+  )
+  slope = math_ops.reduce_sum(grad_dh_channels, axis=-1, keepdims=True)
+  if dtype == dtypes.float16:
+    grad_h = math_ops.cast(
+        (
+            6.0
+            * math_ops.cast(saturation, dtypes.float32)
+            * math_ops.cast(value, dtypes.float32)
+            * math_ops.cast(slope, dtypes.float32)
+        ),
+        dtype,
+    )
+  else:
+    small = math_ops.abs(slope) <= one
+    s_factor = array_ops.where_v2(small, six * saturation, saturation)
+    v_factor = array_ops.where_v2(small, value, six * value)
+    grad_h = (slope * s_factor) * v_factor
+  grad_h = array_ops.where_v2(math_ops.is_nan(hue), hue, grad_h)
+  grad_s = math_ops.reduce_sum(
+      (grad * (chroma - one)) * value, axis=-1, keepdims=True
+  )
+  grad_v = math_ops.reduce_sum(
+      grad * ((one - saturation) + saturation * chroma),
+      axis=-1,
+      keepdims=True,
+  )
+  return array_ops.concat([grad_h, grad_s, grad_v], axis=-1)
