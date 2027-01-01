@@ -14,6 +14,7 @@ limitations under the License.
 ==============================================================================*/
 // See ../ops/image_ops.cc for details.
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <vector>
 
@@ -126,6 +127,8 @@ class DrawBoundingBoxesOp : public OpKernel {
             0, TensorShape({batch_size, height, width, depth}), &output));
 
     output->tensor<T, 4>() = images.tensor<T, 4>();
+    if (height == 0 || width == 0) return;
+
     auto canvas = output->tensor<T, 4>();
 
     for (int64_t b = 0; b < batch_size; ++b) {
@@ -133,110 +136,83 @@ class DrawBoundingBoxesOp : public OpKernel {
       const auto tboxes = boxes.tensor<float, 3>();
       for (int64_t bb = 0; bb < num_boxes; ++bb) {
         int64_t color_index = bb % color_table.size();
-        const int64_t min_box_row =
-            static_cast<float>(tboxes(b, bb, 0)) * (height - 1);
-        const int64_t min_box_row_clamp =
-            std::max<int64_t>(min_box_row, int64_t{0});
-        const int64_t max_box_row =
-            static_cast<float>(tboxes(b, bb, 2)) * (height - 1);
-        const int64_t max_box_row_clamp =
-            std::min<int64_t>(max_box_row, height - 1);
-        const int64_t min_box_col =
-            static_cast<float>(tboxes(b, bb, 1)) * (width - 1);
-        const int64_t min_box_col_clamp =
-            std::max<int64_t>(min_box_col, int64_t{0});
-        const int64_t max_box_col =
-            static_cast<float>(tboxes(b, bb, 3)) * (width - 1);
-        const int64_t max_box_col_clamp =
-            std::min<int64_t>(max_box_col, width - 1);
+        const float min_box_row_f =
+            tboxes(b, bb, 0) * static_cast<float>(height - 1);
+        const float max_box_row_f =
+            tboxes(b, bb, 2) * static_cast<float>(height - 1);
+        const float min_box_col_f =
+            tboxes(b, bb, 1) * static_cast<float>(width - 1);
+        const float max_box_col_f =
+            tboxes(b, bb, 3) * static_cast<float>(width - 1);
 
-        if (min_box_row > max_box_row || min_box_col > max_box_col) {
-          LOG(WARNING) << "Bounding box (" << min_box_row << "," << min_box_col
-                       << "," << max_box_row << "," << max_box_col
+        if (!std::isfinite(min_box_row_f) || !std::isfinite(max_box_row_f) ||
+            !std::isfinite(min_box_col_f) || !std::isfinite(max_box_col_f)) {
+          LOG(WARNING) << "Bounding box (" << min_box_row_f << ","
+                       << min_box_col_f << "," << max_box_row_f << ","
+                       << max_box_col_f
+                       << ") has non-finite coordinates and will not be drawn.";
+          continue;
+        }
+        if (min_box_row_f > max_box_row_f || min_box_col_f > max_box_col_f) {
+          LOG(WARNING) << "Bounding box (" << min_box_row_f << ","
+                       << min_box_col_f << "," << max_box_row_f << ","
+                       << max_box_col_f
                        << ") is inverted and will not be drawn.";
           continue;
         }
-        if (min_box_row >= height || max_box_row < 0 || min_box_col >= width ||
-            max_box_col < 0) {
-          LOG(WARNING) << "Bounding box (" << min_box_row << "," << min_box_col
-                       << "," << max_box_row << "," << max_box_col
+        if (min_box_row_f >= static_cast<float>(height) ||
+            max_box_row_f < 0.0f ||
+            min_box_col_f >= static_cast<float>(width) ||
+            max_box_col_f < 0.0f) {
+          LOG(WARNING) << "Bounding box (" << min_box_row_f << ","
+                       << min_box_col_f << "," << max_box_row_f << ","
+                       << max_box_col_f
                        << ") is completely outside the image"
                        << " and will not be drawn.";
           continue;
         }
 
-        // At this point, {min,max}_box_{row,col}_clamp are inside the
-        // image.
-        OP_REQUIRES(
-            context, min_box_row_clamp >= 0,
-            absl::InvalidArgumentError("Min box row clamp is less than 0."));
-        OP_REQUIRES(
-            context, max_box_row_clamp >= 0,
-            absl::InvalidArgumentError("Max box row clamp is less than 0."));
-        OP_REQUIRES(context, min_box_row_clamp <= height,
-                    absl::InvalidArgumentError(
-                        "Min box row clamp is greater than height."));
-        OP_REQUIRES(context, max_box_row_clamp <= height,
-                    absl::InvalidArgumentError(
-                        "Max box row clamp is greater than height."));
-
-        OP_REQUIRES(
-            context, min_box_col_clamp >= 0,
-            absl::InvalidArgumentError("Min box col clamp is less than 0."));
-        OP_REQUIRES(
-            context, max_box_col_clamp >= 0,
-            absl::InvalidArgumentError("Max box col clamp is less than 0."));
-        OP_REQUIRES(context, min_box_col_clamp <= width,
-                    absl::InvalidArgumentError(
-                        "Min box col clamp is greater than width."));
-        OP_REQUIRES(context, max_box_col_clamp <= width,
-                    absl::InvalidArgumentError(
-                        "Max box col clamp is greater than width."));
-
-        // At this point, the min_box_row and min_box_col are either
-        // in the image or above/left of it, and max_box_row and
-        // max_box_col are either in the image or below/right or it.
-
-        OP_REQUIRES(
-            context, min_box_row <= height,
-            absl::InvalidArgumentError("Min box row is greater than height."));
-        OP_REQUIRES(context, max_box_row >= 0,
-                    absl::InvalidArgumentError("Max box row is less than 0."));
-        OP_REQUIRES(
-            context, min_box_col <= width,
-            absl::InvalidArgumentError("Min box col is greater than width."));
-        OP_REQUIRES(context, max_box_col >= 0,
-                    absl::InvalidArgumentError("Max box col is less than 0."));
+        // Clip the line spans before casting. Whether each edge is visible
+        // is determined from its original coordinate.
+        const auto clip = [](float coordinate, int64_t size) -> int64_t {
+          const double pixel = std::max(0.0, static_cast<double>(coordinate));
+          if (pixel >= static_cast<double>(size - 1)) return size - 1;
+          return static_cast<int64_t>(pixel);
+        };
+        const int64_t min_row = clip(min_box_row_f, height);
+        const int64_t max_row = clip(max_box_row_f, height);
+        const int64_t min_col = clip(min_box_col_f, width);
+        const int64_t max_col = clip(max_box_col_f, width);
 
         // Draw top line.
-        if (min_box_row >= 0) {
-          for (int64_t j = min_box_col_clamp; j <= max_box_col_clamp; ++j)
+        if (min_box_row_f > -1.0f) {
+          for (int64_t j = min_col; j <= max_col; ++j)
             for (int64_t c = 0; c < depth; c++) {
-              canvas(b, min_box_row, j, c) =
+              canvas(b, min_row, j, c) =
                   static_cast<T>(color_table[color_index][c]);
             }
         }
         // Draw bottom line.
-        if (max_box_row < height) {
-          for (int64_t j = min_box_col_clamp; j <= max_box_col_clamp; ++j)
+        if (max_box_row_f < static_cast<float>(height)) {
+          for (int64_t j = min_col; j <= max_col; ++j)
             for (int64_t c = 0; c < depth; c++) {
-              canvas(b, max_box_row, j, c) =
+              canvas(b, max_row, j, c) =
                   static_cast<T>(color_table[color_index][c]);
             }
         }
         // Draw left line.
-        if (min_box_col >= 0) {
-          for (int64_t i = min_box_row_clamp; i <= max_box_row_clamp; ++i)
+        if (min_box_col_f > -1.0f) {
+          for (int64_t i = min_row; i <= max_row; ++i)
             for (int64_t c = 0; c < depth; c++) {
-              canvas(b, i, min_box_col, c) =
+              canvas(b, i, min_col, c) =
                   static_cast<T>(color_table[color_index][c]);
             }
         }
         // Draw right line.
-        if (max_box_col < width) {
-          for (int64_t i = min_box_row_clamp; i <= max_box_row_clamp; ++i)
+        if (max_box_col_f < static_cast<float>(width)) {
+          for (int64_t i = min_row; i <= max_row; ++i)
             for (int64_t c = 0; c < depth; c++) {
-              canvas(b, i, max_box_col, c) =
+              canvas(b, i, max_col, c) =
                   static_cast<T>(color_table[color_index][c]);
             }
         }
