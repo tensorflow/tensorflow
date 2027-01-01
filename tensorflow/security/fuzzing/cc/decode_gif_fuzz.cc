@@ -34,9 +34,10 @@ namespace {
 void FuzzDecodeGif(absl::string_view data) {
   std::string error_string;
   // Allocate at most 256 MB of output to avoid OOM in the fuzzer itself.
-  // PR #115498: gif_io.cc rejects huge logical-screen sizes before DGifSlurp;
-  // the TF op also bounds the final output tensor after decode. Frame-count
-  // is only known post-slurp, so this fuzzer still caps its own allocator.
+  // PR #115498: gif_io.cc rejects huge logical-screen sizes before reading the
+  // frames; the TF op also bounds the final output tensor after decode.
+  // Frame-count is only known once the frames are read, so this fuzzer still
+  // caps its own allocator.
   constexpr int64_t kMaxFuzzerAlloc = 256 * 1024 * 1024;  // 256 MB
 
   std::vector<uint8_t> output;

@@ -15,6 +15,7 @@ limitations under the License.
 
 #include "tensorflow/core/lib/gif/gif_io.h"
 
+#include <algorithm>
 #include <memory>
 
 #include "tensorflow/core/lib/png/png_io.h"
@@ -56,6 +57,201 @@ std::string MakeGifWithLogicalScreen(int screen_w, int screen_h) {
   gif += std::string("\x02\x02\x44\x01\x00", 5);      // LZW data for 1 pixel.
   gif.push_back('\x3b');                              // Trailer.
   return gif;
+}
+
+// ---------------------------------------------------------------------------
+// Helpers that build small GIF files in memory.
+//
+// The frames are 8x4 pixels and index a 4 entry color table. The pixel data is
+// written with one LZW code per pixel and no dictionary entries, so the only
+// thing the encoder has to get right is the code width, which grows with the
+// number of codes issued since the last clear code.
+// ---------------------------------------------------------------------------
+
+constexpr int kFrameWidth = 8;
+constexpr int kFrameHeight = 4;
+constexpr int kMinCodeSize = 2;  // Enough for the 4 color table entries.
+
+// Black, red, green and blue.
+constexpr uint8_t kPalette[] = {0x00, 0x00, 0x00, 0xc0, 0x00, 0x00,
+                                0x00, 0xc0, 0x00, 0x00, 0x00, 0xc0};
+
+// Yellow, cyan, magenta and white.
+constexpr uint8_t kLocalPalette[] = {0xff, 0xff, 0x00, 0x00, 0xff, 0xff,
+                                     0xff, 0x00, 0xff, 0xff, 0xff, 0xff};
+
+uint8_t FramePixel(int frame, int x, int y) {
+  return static_cast<uint8_t>((x + 2 * y + frame) % 4);
+}
+
+void Put16(std::string* out, int value) {
+  out->push_back(static_cast<char>(value & 0xff));
+  out->push_back(static_cast<char>((value >> 8) & 0xff));
+}
+
+class LzwEncoder {
+ public:
+  LzwEncoder()
+      : clear_code_(1 << kMinCodeSize),
+        end_code_(clear_code_ + 1),
+        next_code_(end_code_ + 1),
+        code_size_(kMinCodeSize + 1) {
+    Emit(clear_code_);
+  }
+
+  void Encode(uint8_t index) {
+    Emit(index);
+    ++next_code_;
+    if (code_size_ < 12 && next_code_ > (1 << code_size_)) {
+      ++code_size_;
+    }
+  }
+
+  std::string Finish() {
+    Emit(end_code_);
+    if (bit_count_ > 0) {
+      data_.push_back(static_cast<char>(bit_buffer_ & 0xff));
+    }
+    return data_;
+  }
+
+ private:
+  void Emit(int code) {
+    bit_buffer_ |= static_cast<uint32_t>(code) << bit_count_;
+    bit_count_ += code_size_;
+    while (bit_count_ >= 8) {
+      data_.push_back(static_cast<char>(bit_buffer_ & 0xff));
+      bit_buffer_ >>= 8;
+      bit_count_ -= 8;
+    }
+  }
+
+  const int clear_code_;
+  const int end_code_;
+  int next_code_;
+  int code_size_;
+  uint32_t bit_buffer_ = 0;
+  int bit_count_ = 0;
+  std::string data_;
+};
+
+// Rows of a frame in the order the file holds them.
+const std::vector<int> kRowOrder = {0, 1, 2, 3};
+// Rows of an interlaced frame in the order the file holds them: pass 1 (every
+// 8th row starting at 0) holds row 0, pass 2 (every 8th row starting at 4) is
+// empty, pass 3 (every 4th row starting at 2) holds row 2 and pass 4 (every
+// 2nd row starting at 1) holds rows 1 and 3.
+const std::vector<int> kInterlacedRowOrder = {0, 2, 1, 3};
+
+// Returns the LZW data of the first `num_pixels` pixels of frame `frame`.
+std::string EncodePixels(int frame, const std::vector<int>& row_order,
+                         int num_pixels) {
+  LzwEncoder encoder;
+  for (int i = 0; i < num_pixels; ++i) {
+    encoder.Encode(
+        FramePixel(frame, i % kFrameWidth, row_order[i / kFrameWidth]));
+  }
+  return encoder.Finish();
+}
+
+std::string DataSubBlocks(const std::string& data) {
+  std::string out;
+  for (size_t i = 0; i < data.size(); i += 255) {
+    const size_t n = std::min<size_t>(255, data.size() - i);
+    out.push_back(static_cast<char>(n));
+    out.append(data, i, n);
+  }
+  out.push_back('\0');
+  return out;
+}
+
+// Header and logical screen with kPalette as the global color table.
+std::string GifHeader() {
+  std::string gif = "GIF89a";
+  Put16(&gif, kFrameWidth);
+  Put16(&gif, kFrameHeight);
+  gif += std::string("\x81\x00\x00", 3);  // Global color table, 4 entries.
+  gif.append(reinterpret_cast<const char*>(kPalette), sizeof(kPalette));
+  return gif;
+}
+
+// One image record of frame `frame`. It holds the first `num_pixels` pixels of
+// the frame, with the end code and the block terminator in place. A non null
+// `local_palette` is written as the local color table of the frame.
+std::string ImageRecord(int frame, const std::vector<int>& row_order,
+                        int num_pixels,
+                        const uint8_t* local_palette = nullptr) {
+  std::string record(1, '\x2c');
+  Put16(&record, 0);  // Left.
+  Put16(&record, 0);  // Top.
+  Put16(&record, kFrameWidth);
+  Put16(&record, kFrameHeight);
+  record.push_back(
+      static_cast<char>((row_order == kInterlacedRowOrder ? 0x40 : 0x00) |
+                        (local_palette != nullptr ? 0x81 : 0x00)));
+  if (local_palette != nullptr) {
+    record.append(reinterpret_cast<const char*>(local_palette),
+                  sizeof(kPalette));
+  }
+  record.push_back(static_cast<char>(kMinCodeSize));
+  record.append(DataSubBlocks(EncodePixels(frame, row_order, num_pixels)));
+  return record;
+}
+
+std::string Frame(int frame) {
+  return ImageRecord(frame, kRowOrder, kFrameWidth * kFrameHeight);
+}
+
+const char kTrailer = '\x3b';
+
+// The result of decoding a GIF, with the output buffer and the shape that was
+// requested from the allocator.
+struct DecodedGif {
+  std::unique_ptr<uint8_t[]> data;
+  int num_frames = 0;
+  int width = 0;
+  int height = 0;
+  int channels = 0;
+  std::string error_string;
+};
+
+DecodedGif DecodeGif(const std::string& gif) {
+  DecodedGif decoded;
+  decoded.data.reset(gif::Decode(
+      gif.data(), gif.size(),
+      [&](int num_frames, int width, int height, int channels) -> uint8_t* {
+        decoded.num_frames = num_frames;
+        decoded.width = width;
+        decoded.height = height;
+        decoded.channels = channels;
+        return new uint8_t[static_cast<int64_t>(num_frames) * height * width *
+                           channels];
+      },
+      &decoded.error_string));
+  return decoded;
+}
+
+// Checks that the output holds `num_frames` frames and that frame `frame` is
+// the test image drawn with `palette`.
+void ExpectFrame(const DecodedGif& decoded, int num_frames, int frame,
+                 const uint8_t* palette) {
+  ASSERT_NE(decoded.data, nullptr) << decoded.error_string;
+  // The shape is checked with ASSERT: the loops below index the output with
+  // it, and a wrong shape would read past the buffer.
+  ASSERT_EQ(decoded.num_frames, num_frames);
+  ASSERT_EQ(decoded.width, kFrameWidth);
+  ASSERT_EQ(decoded.height, kFrameHeight);
+  ASSERT_EQ(decoded.channels, 3);
+  for (int y = 0; y < kFrameHeight; ++y) {
+    for (int x = 0; x < kFrameWidth; ++x) {
+      const uint8_t* rgb = decoded.data.get() +
+                           (frame * kFrameHeight + y) * kFrameWidth * 3 + x * 3;
+      const uint8_t* expected = palette + 3 * FramePixel(frame, x, y);
+      EXPECT_EQ(rgb[0], expected[0]) << "x=" << x << " y=" << y;
+      EXPECT_EQ(rgb[1], expected[1]) << "x=" << x << " y=" << y;
+      EXPECT_EQ(rgb[2], expected[2]) << "x=" << x << " y=" << y;
+    }
+  }
 }
 
 uint8_t* DecodeInMemory(const std::string& gif, std::string* error_string,
@@ -137,6 +333,108 @@ TEST(GifTest, ZeroLogicalScreenStillDecodes) {
       DecodeInMemory(MakeGifWithLogicalScreen(0, 0), &error_string, &holder),
       nullptr)
       << error_string;
+}
+
+// A frame is returned only if all of its pixel data could be read. giflib
+// counts a frame as soon as its descriptor is parsed, and the undecoded part
+// of a frame whose data is cut short is never written to.
+
+TEST(GifTest, TruncatedFileIsRejected) {
+  // The file ends in the middle of the pixel data of its first frame.
+  const std::string complete = GifHeader() + Frame(0) + Frame(1) + kTrailer;
+  std::string error_string;
+  std::unique_ptr<uint8_t[]> holder;
+  EXPECT_EQ(DecodeInMemory(
+                complete.substr(0, GifHeader().size() + Frame(0).size() / 2),
+                &error_string, &holder),
+            nullptr);
+  EXPECT_NE(error_string.find("failed to slurp"), std::string::npos)
+      << error_string;
+}
+
+TEST(GifTest, IncompleteFirstFrameIsRejected) {
+  // The first frame ends before its last row, by the book: the end code and
+  // the block terminator are in place and a complete second frame follows.
+  for (const int num_pixels : {0, 2 * kFrameWidth}) {
+    SCOPED_TRACE(num_pixels);
+    const std::string gif = GifHeader() +
+                            ImageRecord(0, kRowOrder, num_pixels) + Frame(1) +
+                            kTrailer;
+    std::string error_string;
+    std::unique_ptr<uint8_t[]> holder;
+    EXPECT_EQ(DecodeInMemory(gif, &error_string, &holder), nullptr);
+    EXPECT_NE(error_string.find("failed to slurp"), std::string::npos)
+        << error_string;
+  }
+}
+
+TEST(GifTest, IncompleteLastFrameIsDropped) {
+  // The first frame is complete. The second one holds two of its four rows
+  // and a local color table; it is dropped and the first frame is returned
+  // alone, in one piece.
+  const std::string gif =
+      GifHeader() + Frame(0) +
+      ImageRecord(1, kRowOrder, 2 * kFrameWidth, kLocalPalette) + kTrailer;
+  DecodedGif decoded = DecodeGif(gif);
+  EXPECT_NE(decoded.error_string.find("failed to slurp"), std::string::npos);
+  ExpectFrame(decoded, 1, 0, kPalette);
+}
+
+TEST(GifTest, IncompleteInterlacedFrameIsRejected) {
+  // The file holds rows 0 and 2 of the interlaced frame. Rows 1 and 3 are
+  // missing.
+  const std::string gif = GifHeader() +
+                          ImageRecord(0, kInterlacedRowOrder, 2 * kFrameWidth) +
+                          kTrailer;
+  std::string error_string;
+  std::unique_ptr<uint8_t[]> holder;
+  EXPECT_EQ(DecodeInMemory(gif, &error_string, &holder), nullptr);
+  EXPECT_NE(error_string.find("failed to slurp"), std::string::npos)
+      << error_string;
+}
+
+TEST(GifTest, InterlacedFrameIsRestoredToRowOrder) {
+  const std::string gif =
+      GifHeader() +
+      ImageRecord(0, kInterlacedRowOrder, kFrameWidth * kFrameHeight) +
+      kTrailer;
+  DecodedGif decoded = DecodeGif(gif);
+  ASSERT_NE(decoded.data, nullptr) << decoded.error_string;
+  EXPECT_EQ(decoded.error_string, "");
+  ExpectFrame(decoded, 1, 0, kPalette);
+}
+
+TEST(GifTest, LocalColorTableIsUsed) {
+  // The second frame overrides the global color table.
+  const std::string gif =
+      GifHeader() + Frame(0) +
+      ImageRecord(1, kRowOrder, kFrameWidth * kFrameHeight, kLocalPalette) +
+      kTrailer;
+  DecodedGif decoded = DecodeGif(gif);
+  ASSERT_NE(decoded.data, nullptr) << decoded.error_string;
+  EXPECT_EQ(decoded.error_string, "");
+  ExpectFrame(decoded, 2, 0, kPalette);
+  ExpectFrame(decoded, 2, 1, kLocalPalette);
+}
+
+TEST(GifTest, MissingTrailerStillDecodes) {
+  // The file ends right after the last frame. That is an error, but both
+  // frames are complete and are still returned.
+  DecodedGif decoded = DecodeGif(GifHeader() + Frame(0) + Frame(1));
+  EXPECT_NE(decoded.error_string.find("failed to slurp"), std::string::npos);
+  ExpectFrame(decoded, 2, 0, kPalette);
+  ExpectFrame(decoded, 2, 1, kPalette);
+}
+
+// A comment extension without any sub-block (21 FE 00) stands before the
+// frame. DGifSlurp() asks for one more block after it, reads the image
+// descriptor as that block and fails on the file. The frame is decoded here.
+TEST(GifTest, EmptyCommentExtensionIsSkipped) {
+  DecodedGif decoded =
+      DecodeGif(GifHeader() + std::string("\x21\xFE\x00", 3) + Frame(0) +
+                kTrailer);
+  EXPECT_TRUE(decoded.error_string.empty()) << decoded.error_string;
+  ExpectFrame(decoded, 1, 0, kPalette);
 }
 
 void TestDecodeAnimatedGif(Env* env, const uint8_t* gif_data,
