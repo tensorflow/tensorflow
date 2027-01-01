@@ -25,8 +25,9 @@ limitations under the License.
 #include <string>
 #include <vector>
 
-#include "fuzztest/fuzztest.h"
 #include "absl/strings/string_view.h"
+#include "absl/types/span.h"
+#include "fuzztest/fuzztest.h"
 #include "tensorflow/core/lib/gif/gif_io.h"
 
 namespace {
@@ -34,25 +35,25 @@ namespace {
 void FuzzDecodeGif(absl::string_view data) {
   std::string error_string;
   // Allocate at most 256 MB of output to avoid OOM in the fuzzer itself.
-  // PR #115498: gif_io.cc rejects huge logical-screen sizes before DGifSlurp;
-  // the TF op also bounds the final output tensor after decode. Frame-count
-  // is only known post-slurp, so this fuzzer still caps its own allocator.
+  // The cap is handed to gif::Decode as well, which refuses a frame that would
+  // bring the output past it before reading the pixel data of that frame, so
+  // a small input cannot make the decoder allocate frames of any size while
+  // the file is read.
   constexpr int64_t kMaxFuzzerAlloc = 256 * 1024 * 1024;  // 256 MB
 
   std::vector<uint8_t> output;
   auto allocate_output = [&](int num_frames, int width, int height,
-                             int channels) -> uint8_t* {
+                             int channels) -> absl::Span<uint8_t> {
     int64_t total =
         static_cast<int64_t>(num_frames) * width * height * channels;
     if (total <= 0 || total > kMaxFuzzerAlloc) {
-      return nullptr;
+      return absl::Span<uint8_t>();
     }
     output.resize(static_cast<size_t>(total));
-    return output.data();
+    return absl::MakeSpan(output);
   };
 
-  tensorflow::gif::Decode(data.data(), static_cast<int>(data.size()),
-                          allocate_output, &error_string,
+  tensorflow::gif::Decode(data, kMaxFuzzerAlloc, allocate_output, &error_string,
                           /*expand_animations=*/true);
 }
 
