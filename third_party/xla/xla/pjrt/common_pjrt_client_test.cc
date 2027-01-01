@@ -63,6 +63,7 @@ limitations under the License.
 #include "xla/pjrt/plugin/xla_cpu/xla_cpu_pjrt_client.h"
 #include "xla/pjrt/raw_buffer.h"
 #include "xla/pjrt/raw_pjrt_client.h"
+#include "xla/pjrt/strided_gather.h"
 #include "xla/primitive_util.h"
 #include "xla/runtime/device_id.h"
 #include "xla/shape.h"
@@ -2136,6 +2137,134 @@ TEST(CommonPjRtClientTest,
   EXPECT_EQ(ext_ref->OpaqueDeviceMemoryDataPointer(), nullptr);
   EXPECT_THAT(ext_ref->WaitUntilBufferReadyOnStream(/*stream=*/0),
               StatusIs(absl::StatusCode::kUnimplemented));
+}
+
+TEST(CommonPjRtClientTest,
+     UpdateSlicePredeterminedErrorTargetPropagatesWithoutAllocating) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<CommonPjRtClient> client,
+                       MakeMultiDeviceCpuClient(1));
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace* const mem0,
+      client->addressable_devices()[0]->default_memory_space());
+  const Shape target_shape = ShapeUtil::MakeShape(S32, {4});
+  ASSERT_OK_AND_ASSIGN(
+      PjRtDeviceEventRef err_event,
+      client->CreateDeviceEvent(
+          mem0, Future<>(absl::DataLossError("predetermined dst"))));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> target,
+      client->DefineBuffer(target_shape, mem0, /*raw_buffer=*/{},
+                           {std::move(err_event)}));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> slice,
+                       client->BufferFromHostLiteral(
+                           LiteralUtil::CreateR1<int32_t>({99}), mem0));
+
+  StridedGather::Spec spec = {
+      .element_size = sizeof(int32_t),
+      .counts = {1},
+      .src_byte_offset = sizeof(int32_t),
+      .src_byte_size = 4 * sizeof(int32_t),
+      .src_byte_strides = {sizeof(int32_t)},
+  };
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> updated,
+                       target->UpdateSlice(StridedGather(spec), slice.get()));
+  EXPECT_TRUE(target->IsDeleted());
+  EXPECT_THAT(
+      updated->GetReadyFuture().Await(),
+      StatusIs(absl::StatusCode::kDataLoss, HasSubstr("predetermined dst")));
+
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer::ExternalReference> ext_ref,
+                       updated->AcquireExternalReference());
+  EXPECT_EQ(ext_ref->OpaqueDeviceMemoryDataPointer(), nullptr);
+
+  // `slice`'s usage event must be released so it remains donatable.
+  const Literal overwrite_lit = LiteralUtil::CreateR1<int32_t>({7});
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> overwrite_buf,
+                       client->BufferFromHostLiteral(overwrite_lit, mem0));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> reused_slice,
+      overwrite_buf->CopyToMemorySpace(/*donated_dst=*/slice.get()));
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> reused_out,
+                       reused_slice->ToLiteral().Await());
+  EXPECT_EQ(*reused_out, overwrite_lit);
+}
+
+TEST(CommonPjRtClientTest, UpdateSlicePredeterminedErrorSlicePropagatesError) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<CommonPjRtClient> client,
+                       MakeMultiDeviceCpuClient(1));
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace* const mem0,
+      client->addressable_devices()[0]->default_memory_space());
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> target,
+                       client->BufferFromHostLiteral(
+                           LiteralUtil::CreateR1<int32_t>({1, 2, 3, 4}), mem0));
+  ASSERT_OK_AND_ASSIGN(
+      PjRtDeviceEventRef err_event,
+      client->CreateDeviceEvent(
+          mem0, Future<>(absl::DataLossError("predetermined src"))));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> slice,
+      client->DefineBuffer(ShapeUtil::MakeShape(S32, {1}), mem0,
+                           /*raw_buffer=*/{}, {std::move(err_event)}));
+
+  StridedGather::Spec spec = {
+      .element_size = sizeof(int32_t),
+      .counts = {1},
+      .src_byte_offset = sizeof(int32_t),
+      .src_byte_size = 4 * sizeof(int32_t),
+      .src_byte_strides = {sizeof(int32_t)},
+  };
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> updated,
+                       target->UpdateSlice(StridedGather(spec), slice.get()));
+  EXPECT_TRUE(target->IsDeleted());
+  EXPECT_FALSE(slice->IsDeleted());
+  EXPECT_THAT(
+      updated->GetReadyFuture().Await(),
+      StatusIs(absl::StatusCode::kDataLoss, HasSubstr("predetermined src")));
+}
+
+TEST(CommonPjRtClientTest, UpdateSliceImmutableTargetReturnsInvalidArgument) {
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<CommonPjRtClient> client,
+                       MakeMultiDeviceCpuClient(1));
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace* const mem0,
+      client->addressable_devices()[0]->default_memory_space());
+  const Shape target_shape = ShapeUtil::MakeShape(S32, {4});
+  alignas(64) int32_t backing[4] = {1, 2, 3, 4};
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> immutable_target,
+      client->CreateViewOfDeviceBuffer(backing, target_shape, mem0,
+                                       /*on_delete_callback=*/nullptr,
+                                       /*stream=*/std::nullopt,
+                                       /*is_mutable=*/false));
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> slice,
+                       client->BufferFromHostLiteral(
+                           LiteralUtil::CreateR1<int32_t>({99}), mem0));
+
+  StridedGather::Spec spec = {
+      .element_size = sizeof(int32_t),
+      .counts = {1},
+      .src_byte_offset = sizeof(int32_t),
+      .src_byte_size = 4 * sizeof(int32_t),
+      .src_byte_strides = {sizeof(int32_t)},
+  };
+  EXPECT_THAT(
+      immutable_target->UpdateSlice(StridedGather(spec), slice.get()),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("immutable")));
+  EXPECT_FALSE(immutable_target->IsDeleted());
+  EXPECT_THAT(backing, ElementsAre(1, 2, 3, 4));
+
+  // `slice`'s usage event must be released on early error so it remains
+  // donatable.
+  const Literal overwrite_lit = LiteralUtil::CreateR1<int32_t>({7});
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtBuffer> overwrite_buf,
+                       client->BufferFromHostLiteral(overwrite_lit, mem0));
+  ASSERT_OK_AND_ASSIGN(
+      std::unique_ptr<PjRtBuffer> reused_slice,
+      overwrite_buf->CopyToMemorySpace(/*donated_dst=*/slice.get()));
+  ASSERT_OK_AND_ASSIGN(std::shared_ptr<Literal> reused_out,
+                       reused_slice->ToLiteral().Await());
+  EXPECT_EQ(*reused_out, overwrite_lit);
 }
 
 }  // namespace

@@ -1442,14 +1442,15 @@ class PjRtBuffer {
   // of `slice` without layout conversion. `slice` must be non-null and reside
   // in an addressable memory space belonging to the same client (which may
   // differ from this buffer's memory space). Both buffers must have static
-  // shapes without dynamic shape metadata prefixes, and `slice`'s layout must
-  // match this buffer's layout (ignoring layout memory space); otherwise fails
-  // with INVALID_ARGUMENT. The original buffer will be donated, and underlying
-  // device memory will be handed over to the new buffer. Unsupported
-  // memory-space combinations fail with UNIMPLEMENTED. Backends may impose
-  // alignment requirements on slice offsets, strides, sizes, and host
-  // pointers, failing with INVALID_ARGUMENT synchronously or via the returned
-  // buffer's ready future.
+  // shapes without dynamic shape metadata prefixes, `slice`'s layout must
+  // match this buffer's layout (ignoring layout memory space), and this buffer
+  // must be mutable; otherwise fails with INVALID_ARGUMENT without donating
+  // this buffer. On success, the original buffer is donated, and underlying
+  // device memory is handed over to the new buffer. Unsupported memory-space
+  // combinations fail with UNIMPLEMENTED. Backends may impose alignment
+  // requirements on slice offsets, strides, sizes, and host pointers, failing
+  // with INVALID_ARGUMENT synchronously or via the returned buffer's ready
+  // future.
   virtual absl::StatusOr<std::unique_ptr<PjRtBuffer>> UpdateSlice(
       const StridedGather& gather, PjRtBuffer* slice) {
     return absl::UnimplementedError("UpdateSlice is not supported.");

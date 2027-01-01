@@ -333,6 +333,7 @@ xla_cc_test(
         ":pjrt_executable",
         ":raw_buffer",
         ":raw_pjrt_client",
+        ":strided_gather",
         "//xla:future",
         "//xla:literal",
         "//xla:literal_util",
