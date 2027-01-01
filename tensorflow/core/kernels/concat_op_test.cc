@@ -836,6 +836,14 @@ TEST_F(ConcatAndPackCpuTest, ValidationErrors) {
                             TensorShape({1, 1})),
               absl_testing::StatusIs(absl::StatusCode::kInvalidArgument));
 
+  // int64 axes that are only in range after truncation to 32 bits.
+  for (int64_t axis :
+       {int64_t{1} << 32, (int64_t{1} << 32) + 1, -(int64_t{1} << 32) - 1}) {
+    EXPECT_THAT((VerifyConcatV2<float, int64_t>(2, {3, 3}, 1, axis)),
+                absl_testing::StatusIs(absl::StatusCode::kInvalidArgument))
+        << axis;
+  }
+
   auto run_pack = [&](const std::vector<TensorShape>& shapes, int axis) {
     const int num = static_cast<int>(shapes.size());
     TF_EXPECT_OK(NodeDefBuilder("pack_err", "Pack")
