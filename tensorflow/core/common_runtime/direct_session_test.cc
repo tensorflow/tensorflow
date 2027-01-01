@@ -30,6 +30,7 @@ limitations under the License.
 #include "absl/strings/match.h"
 #include "absl/strings/str_format.h"
 #include "absl/synchronization/notification.h"
+#include "third_party/gloop/util/gtl/c_memcmp.h"
 #include "xla/tsl/lib/core/status_test_util.h"
 #include "xla/tsl/platform/status_matchers.h"
 #include "tensorflow/core/common_runtime/device_factory.h"
@@ -2732,8 +2733,9 @@ void TestFeedAndFetchTensorsInDeviceMemory(
     const absl::string_view actual_data = outputs[0].tensor_data();
     const absl::string_view expected_data = host_tensor.tensor_data();
     EXPECT_EQ(expected_data.size(), actual_data.size()) << DataType_Name(dtype);
-    EXPECT_EQ(0, memcmp(expected_data.data(), actual_data.data(),
-                        std::min(expected_data.size(), actual_data.size())))
+    EXPECT_EQ(0,
+              gtl::c_memcmp(expected_data, actual_data,
+                            std::min(expected_data.size(), actual_data.size())))
         << DataType_Name(dtype);
   }
 }

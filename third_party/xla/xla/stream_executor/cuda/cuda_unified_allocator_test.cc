@@ -22,6 +22,7 @@ limitations under the License.
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include "absl/types/span.h"
+#include "third_party/gloop/util/gtl/c_memset.h"
 #include "xla/stream_executor/cuda/cuda_device_allocator.h"
 #include "xla/stream_executor/device_address.h"
 #include "xla/stream_executor/memory_allocation.h"
@@ -94,7 +95,7 @@ TEST(CudaUnifiedAllocatorTest, MemcpyRoundTrip) {
   ASSERT_OK(stream->Memcpy(&device_addr, unified_span.data(), kSize));
 
   // Zero the unified buffer and copy back from device.
-  std::memset(unified_span.data(), 0, kSize);
+  gtl::c_memset_n(unified_span, 0, kSize);
   ASSERT_OK(stream->Memcpy(unified_span.data(), device_addr, kSize));
   ASSERT_OK(stream->BlockHostUntilDone());
 

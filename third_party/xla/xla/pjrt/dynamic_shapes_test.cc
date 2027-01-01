@@ -24,6 +24,7 @@ limitations under the License.
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
 #include "absl/types/span.h"
+#include "third_party/gloop/util/gtl/c_memcpy.h"
 #include "xla/shape.h"
 #include "xla/shape_util.h"
 #include "xla/xla_data.pb.h"
@@ -37,7 +38,7 @@ using ::absl_testing::StatusIs;
 // Serializes one int32 metadata slot per entry of `sizes`.
 std::vector<uint8_t> MakeMetadata(absl::Span<const int32_t> sizes) {
   std::vector<uint8_t> bytes(sizes.size() * sizeof(int32_t));
-  std::memcpy(bytes.data(), sizes.data(), bytes.size());
+  gtl::c_memcpy(bytes, sizes, bytes.size());
   return bytes;
 }
 
@@ -55,7 +56,7 @@ TEST(ReadDynamicShapeMetadataTest, Rank1DynamicDimension) {
 TEST(ReadDynamicShapeMetadataTest, UnalignedMetadataPointer) {
   std::vector<uint8_t> aligned = MakeMetadata({24});
   std::vector<uint8_t> unaligned(aligned.size() + 2);
-  std::memcpy(unaligned.data() + 2, aligned.data(), aligned.size());
+  gtl::c_memcpy(absl::MakeSpan(unaligned).subspan(2), aligned);
   Shape shape = ShapeUtil::MakeShape(F16, {64}, {true});
   EXPECT_THAT(
       ReadDynamicShapeMetadata(absl::MakeConstSpan(unaligned).subspan(2), shape,
