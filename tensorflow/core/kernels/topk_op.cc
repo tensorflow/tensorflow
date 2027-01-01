@@ -174,11 +174,11 @@ EIGEN_ALWAYS_INLINE uint32_t DescendingSortKey(const T v) {
     if (TF_PREDICT_FALSE(nan_rank != 0)) {
       return nan_rank > 0 ? 0 : std::numeric_limits<uint32_t>::max();
     }
-    uint32_t bits = absl::bit_cast<uint32_t>(static_cast<float>(v));
     constexpr uint32_t kSignBit = uint32_t{1} << 31;
-    // -0.0 ties with +0.0. Compare the bits, because some builds use
-    // -funsafe-math-optimizations, which ignores the sign of zero.
-    if (bits == kSignBit) bits = 0;
+    // Everything that compares equal to zero ties: -0.0, and also denormals if
+    // the thread flushes them to zero.
+    const uint32_t bits =
+        v == T(0) ? 0 : absl::bit_cast<uint32_t>(static_cast<float>(v));
     // Negative values already have larger bit patterns the further they are
     // from zero.
     return (bits & kSignBit) ? bits : bits ^ (kSignBit - 1);
@@ -216,10 +216,6 @@ struct TopKFunctor<CPUDevice, T, Tidx> {
       const typename TTypes<T, 2>::ConstTensor& input, const int64_t num_rows,
       const int64_t num_cols, typename TTypes<T, 2>::Tensor values,
       typename TTypes<Tidx, 2>::Tensor indices) {
-    // Whether a value and its index fit into 64 bits.
-    const bool can_sort_packed =
-        sizeof(T) <= sizeof(uint32_t) &&
-        num_cols <= std::numeric_limits<uint32_t>::max();
     auto SortIndices = [&](int64_t start_batch, int64_t limit_batch) {
       std::vector<uint64_t> sort_buffer;
       for (int64_t b = start_batch; b < limit_batch; ++b) {
@@ -272,28 +268,29 @@ struct TopKFunctor<CPUDevice, T, Tidx> {
         // values 0..num_cols - 1 and then use std::partial_sort_copy
         // of this into indices. Choosing the appropriate minimum k or
         // ratio of k/num_cols will require some experimentation.
-        if (can_sort_packed && k == num_cols) {
+        if (k == num_cols) {
           if constexpr (sizeof(T) <= sizeof(uint32_t)) {
+            // The indices fit into 32 bits, because k is an int.
             SortIndicesDescending(input_data, num_cols, sort_buffer,
                                   &indices(b, 0));
-          }
-        } else if (k == num_cols) {
-          auto* begin = &indices(b, 0);
-          auto* end = &indices(b, k);
-          // Set the initial array of indices 0 ... k - 1.
-          std::iota(begin, end, 0);
-          // We want an in-place sort, but we can cheat because we're sorting
-          // indices that started out sorted.  First, do a std::sort, which
-          // is notably faster than std::stable_sort.
-          std::sort(begin, end, comp);
-          // Then, for runs of adjacent elements that are equivalent under
-          // `comp` (equal values, or NaNs of the same sign), sort the indices
-          // in those runs in increasing order.
-          for (auto* run_begin = begin; run_begin != end;) {
-            auto* run_end = run_begin + 1;
-            while (run_end != end && !comp(*run_begin, *run_end)) ++run_end;
-            if (run_end - run_begin > 1) std::sort(run_begin, run_end);
-            run_begin = run_end;
+          } else {
+            auto* begin = &indices(b, 0);
+            auto* end = &indices(b, k);
+            // Set the initial array of indices 0 ... k - 1.
+            std::iota(begin, end, 0);
+            // We want an in-place sort, but we can cheat because we're sorting
+            // indices that started out sorted.  First, do a std::sort, which
+            // is notably faster than std::stable_sort.
+            std::sort(begin, end, comp);
+            // Then, for runs of adjacent elements that are equivalent under
+            // `comp` (equal values, or NaNs of the same sign), sort the indices
+            // in those runs in increasing order.
+            for (auto* run_begin = begin; run_begin != end;) {
+              auto* run_end = run_begin + 1;
+              while (run_end != end && !comp(*run_begin, *run_end)) ++run_end;
+              if (run_end - run_begin > 1) std::sort(run_begin, run_end);
+              run_begin = run_end;
+            }
           }
         } else if (k == 1) {
           // A single scan instead of an Eigen `maximum` reduction: the NaN

@@ -317,6 +317,16 @@ class TopKTest(test.TestCase):
       self.assertEqual(indices[1, 0], 0)
       self.assertEqual(indices[1, 1], 2)
 
+  def _referenceOrder(self, inputs):
+    # +NaN, then values descending, then -NaN; ties by index.
+    if np.issubdtype(inputs.dtype, np.integer):
+      # For integers, ~x reverses the order without overflow.
+      return np.argsort(~inputs, axis=-1, kind="stable")
+    wide = inputs.astype(np.float64)
+    is_nan = np.isnan(wide)
+    group = np.where(is_nan, np.where(np.signbit(wide), 2, 0), 1)
+    return np.lexsort((np.where(is_nan, 0.0, -wide), group))
+
   def testTopKLargeBatchWithNanMatchesReference(self) -> None:
     # Large enough to be split across several CPU shards. Pinned to CPU: the
     # GPU heap path used for these shapes is not covered by this change.
@@ -330,14 +340,7 @@ class TopKTest(test.TestCase):
     signs = np.where(rng.random((num_rows, num_cols)) < 0.5, -1.0, 1.0)
     inputs[nan_mask] = np.copysign(np.nan, signs[nan_mask])
 
-    # Reference order: +NaN, then values descending, then -NaN; ties by index.
-    is_nan = np.isnan(inputs)
-    group = np.where(is_nan, np.where(np.signbit(inputs), 2, 0), 1)
-    neg_values = np.where(is_nan, 0.0, -inputs)
-    col = np.broadcast_to(np.arange(num_cols), inputs.shape)
-    expected = np.stack(
-        [np.lexsort((col[r], neg_values[r], group[r])) for r in range(num_rows)]
-    )
+    expected = self._referenceOrder(inputs)
 
     with self.cached_session(), ops.device("/cpu:0"):
       for k in (1, 37, num_cols):
@@ -379,19 +382,24 @@ class TopKTest(test.TestCase):
       values[:, ::11] = info.max
       self._checkFullSort(values)
 
+  def testFullSortOrdersDenormalsLikePartialSort(self) -> None:
+    # Denormals tie with zero if the CPU kernels flush them.
+    for dtype, tiny in (
+        (np.float16, 1e-7),
+        (dtypes.bfloat16.as_numpy_dtype, 1e-40),
+        (np.float32, 1e-40),
+        (np.float64, 1e-310),
+    ):
+      inputs = np.array([0, tiny, -tiny, -0.0, 2 * tiny, -1]).astype(dtype)
+      with self.subTest(dtype=dtype):
+        with self.cached_session(), ops.device("/cpu:0"):
+          full, partial = self.evaluate(
+              [nn_ops.top_k(inputs, k).indices for k in (6, 5)]
+          )
+        self.assertAllEqual(full[:5], partial)
+
   def _checkFullSort(self, inputs) -> None:
-    # Reference order: +NaN, then values descending, then -NaN; ties by index.
-    if np.issubdtype(inputs.dtype, np.integer):
-      group = np.zeros_like(inputs)
-      # For integers, ~x reverses the order without overflow.
-      keys = ~inputs
-    else:
-      wide = inputs.astype(np.float64)
-      is_nan = np.isnan(wide)
-      group = np.where(is_nan, np.where(np.signbit(wide), 2, 0), 1)
-      keys = np.where(is_nan, 0.0, -wide)
-    # np.lexsort is stable.
-    expected = np.stack([np.lexsort(row) for row in zip(keys, group)])
+    expected = self._referenceOrder(inputs)
     with self.subTest(dtype=inputs.dtype):
       with self.cached_session(), ops.device("/cpu:0"):
         values, indices = self.evaluate(
