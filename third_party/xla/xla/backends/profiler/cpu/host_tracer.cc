@@ -25,6 +25,7 @@ limitations under the License.
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/string_view.h"
 #include "xla/tsl/profiler/backends/cpu/host_tracer_utils.h"
 #include "xla/tsl/profiler/backends/cpu/threadpool_listener.h"
 #include "xla/tsl/profiler/backends/cpu/traceme_recorder.h"
@@ -51,6 +52,8 @@ class HostTracer : public tsl::profiler::ProfilerInterface {
   explicit HostTracer(int host_trace_level, uint64_t filter_mask,
                       bool enable_source_location = true);
   ~HostTracer() override;
+
+  absl::string_view name() const override { return "HostTracer"; }
 
   absl::Status Start() override;  // TENSORFLOW_STATUS_OK
 

@@ -26,6 +26,7 @@ limitations under the License.
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/string_view.h"
 #include "third_party/gpus/cuda/extras/CUPTI/include/cupti_activity.h"
 #include "third_party/gpus/cuda/include/cuda.h"
 #include "xla/backends/profiler/gpu/cupti_collector.h"
@@ -68,6 +69,8 @@ class GpuTracer : public tsl::profiler::ProfilerInterface {
     VLOG(1) << "GpuTracer created.";
   }
   ~GpuTracer() override = default;
+
+  absl::string_view name() const override { return "GpuTracer"; }
 
   // GpuTracer interface:
   absl::Status Start() override;

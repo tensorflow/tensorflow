@@ -17,6 +17,7 @@ limitations under the License.
 #define XLA_TSL_PROFILER_BACKENDS_CPU_THREADPOOL_LISTENER_H_
 
 #include "absl/status/status.h"
+#include "absl/strings/string_view.h"
 #include "xla/tsl/platform/types.h"
 #include "xla/tsl/profiler/backends/cpu/threadpool_listener_state.h"
 #include "tsl/platform/tracing.h"
@@ -42,6 +43,10 @@ class ThreadpoolEventCollector : public tsl::tracing::EventCollector {
 class ThreadpoolProfilerInterface : public ProfilerInterface {
  public:
   explicit ThreadpoolProfilerInterface() = default;
+
+  absl::string_view name() const override {
+    return "ThreadpoolProfilerInterface";
+  }
 
   absl::Status Start() override;
   absl::Status Stop() override;

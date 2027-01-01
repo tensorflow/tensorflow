@@ -17,6 +17,7 @@ limitations under the License.
 #include <vector>
 
 #include "absl/status/status.h"
+#include "absl/strings/string_view.h"
 #include "xla/backends/profiler/cpu/metadata_utils.h"
 #include "xla/backends/profiler/util/metadata_registry.h"
 #include "xla/service/hlo.pb.h"
@@ -40,6 +41,8 @@ namespace {
 class MetadataCollector : public tsl::profiler::ProfilerInterface {
  public:
   MetadataCollector() = default;
+
+  absl::string_view name() const override { return "MetadataCollector"; }
 
   absl::Status Start() override {
     if (!trace_active_) {

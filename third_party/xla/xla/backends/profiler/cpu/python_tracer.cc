@@ -24,6 +24,7 @@ limitations under the License.
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/string_view.h"
 #include "xla/python/profiler/internal/python_hooks.h"
 #include "xla/status_macros.h"
 #include "xla/tsl/platform/logging.h"
@@ -44,6 +45,8 @@ class PythonTracer : public tsl::profiler::ProfilerInterface {
   explicit PythonTracer(const PythonHooksOptions& options)
       : options_(options) {}
   ~PythonTracer() override;
+
+  absl::string_view name() const override { return "PythonTracer"; }
 
   absl::Status Start() override;  // TENSORFLOW_STATUS_OK
 

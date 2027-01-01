@@ -19,6 +19,7 @@ limitations under the License.
 
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/string_view.h"
 #include "xla/backends/profiler/plugin/profiler_c_api.h"
 #include "tsl/profiler/lib/profiler_interface.h"
 #include "tsl/profiler/protobuf/profiler_options.pb.h"
@@ -35,6 +36,8 @@ class PluginTracer : public tsl::profiler::ProfilerInterface {
   explicit PluginTracer(const PLUGIN_Profiler_Api* profiler_api,
                         const tensorflow::ProfileOptions& options);
   ~PluginTracer() override;
+
+  absl::string_view name() const override { return "PluginTracer"; }
 
   absl::Status Start() override;
 
