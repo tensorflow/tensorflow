@@ -20,6 +20,9 @@ limitations under the License.
 
 #define EIGEN_USE_GPU
 
+#include <cstdint>
+#include <type_traits>
+
 #include "xla/tsl/platform/statusor.h"
 #include "tensorflow/core/common_runtime/gpu/gpu_event_mgr.h"
 #include "tensorflow/core/framework/bounds_check.h"
@@ -269,11 +272,12 @@ absl::Status LaunchSegmentSetEmptyKernel(
 // UnsortedSegmentSumKernel processes 'input_total_size' elements.
 // Each element is mapped from input to output by a combination of its
 // 'segment_ids' mapping and 'inner_dim_size'.
-template <typename T, typename Index, typename KernelReductionFunctor>
+template <typename T, typename Index, typename KernelReductionFunctor,
+          typename Treduce = T>
 __global__ void UnsortedSegmentCustomKernel(
     const int64_t input_outer_dim_size, const int64_t inner_dim_size,
     const int64_t output_outer_dim_size, const Index* __restrict__ segment_ids,
-    const T* __restrict__ input, T* __restrict__ output) {
+    const T* __restrict__ input, Treduce* __restrict__ output) {
   const int64_t input_total_size = input_outer_dim_size * inner_dim_size;
   for (int64_t input_index : GpuGridRangeX(input_total_size)) {
     const int64_t input_segment_index = input_index / inner_dim_size;
@@ -285,7 +289,17 @@ __global__ void UnsortedSegmentCustomKernel(
     }
     const int64_t output_index =
         output_segment_index * inner_dim_size + segment_offset;
-    KernelReductionFunctor()(output + output_index, ldg(input + input_index));
+    KernelReductionFunctor()(output + output_index,
+                             static_cast<Treduce>(ldg(input + input_index)));
+  }
+}
+
+template <typename Tsrc, typename Tdst>
+__global__ void CastBufferKernel(const int64_t count,
+                                 const Tsrc* __restrict__ src,
+                                 Tdst* __restrict__ dst) {
+  for (int64_t i : GpuGridRangeX(count)) {
+    dst[i] = static_cast<Tdst>(src[i]);
   }
 }
 
@@ -958,26 +972,67 @@ struct UnsortedSegmentFunctor<GPUDevice, T, Index, InitialValueF, ReductionF> {
     // deterministic kernels, remove this runtime check and the old
     // non-deterministic kernels.
     if (!use_deterministic_kernels) {
-      // Set 'output' to initial value.
       GPUDevice d = ctx->template eigen_device<GPUDevice>();
-      absl::StatusOr<GpuLaunchConfig64> config =
-          GetGpuLaunchConfig64(output.size(), d);
-      OP_REQUIRES_OK(ctx, config.status());
-      TF_CHECK_OK(GpuLaunchKernel(
-          SetToValue<T>, config->block_count, config->thread_per_block, 0,
-          d.stream(), output.size(), output.data(), InitialValueF()()));
       const int64_t data_size = data.size();
-      if (data_size == 0 || segment_ids_shape.num_elements() == 0) {
-        return;
+      const int64_t output_size = static_cast<int64_t>(output.size());
+      absl::StatusOr<GpuLaunchConfig64> out_config =
+          GetGpuLaunchConfig64(output_size, d);
+      OP_REQUIRES_OK(ctx, out_config.status());
+      using Treduce = typename ReduceType<ReductionF, T>::type;
+      const bool is_empty =
+          data_size == 0 || segment_ids_shape.num_elements() == 0;
+      if (is_empty || std::is_same_v<Treduce, T>) {
+        // Set 'output' to initial value.
+        OP_REQUIRES_OK(ctx, GpuLaunchKernel(
+                                SetToValue<T>, out_config->block_count,
+                                out_config->thread_per_block, 0, d.stream(),
+                                output_size, output.data(), InitialValueF()()));
+        if (is_empty) {
+          return;
+        }
       }
-      config = GetGpuLaunchConfig64(data_size, d);
-      OP_REQUIRES_OK(ctx, config.status());
-      TF_CHECK_OK(GpuLaunchKernel(
-          UnsortedSegmentCustomKernel<
-              T, Index, typename ReduceUpdateOpFor<ReductionF>::atomic_op>,
-          config->block_count, config->thread_per_block, 0, d.stream(),
-          input_outer_dim_size, input_inner_dim_size, output_outer_dim_size,
-          unsorted_segment_ids.data(), data.data(), output.data()));
+      absl::StatusOr<GpuLaunchConfig64> data_config =
+          GetGpuLaunchConfig64(data_size, d);
+      OP_REQUIRES_OK(ctx, data_config.status());
+      if constexpr (std::is_same_v<Treduce, T>) {
+        OP_REQUIRES_OK(
+            ctx, GpuLaunchKernel(
+                     UnsortedSegmentCustomKernel<
+                         T, Index,
+                         typename ReduceUpdateOpFor<ReductionF>::atomic_op>,
+                     data_config->block_count, data_config->thread_per_block, 0,
+                     d.stream(), input_outer_dim_size, input_inner_dim_size,
+                     output_outer_dim_size, unsorted_segment_ids.data(),
+                     data.data(), output.data()));
+      } else {
+        // Accumulate reduced-precision sums in Treduce (float32) to match the
+        // deterministic path and avoid saturation.
+        Tensor acc;
+        OP_REQUIRES_OK(ctx,
+                       ctx->allocate_temp(DataTypeToEnum<Treduce>::value,
+                                          TensorShape({output_size}), &acc));
+        Treduce* acc_ptr = acc.flat<Treduce>().data();
+        OP_REQUIRES_OK(
+            ctx, GpuLaunchKernel(SetToValue<Treduce>, out_config->block_count,
+                                 out_config->thread_per_block, 0, d.stream(),
+                                 output_size, acc_ptr,
+                                 static_cast<Treduce>(InitialValueF()())));
+        OP_REQUIRES_OK(
+            ctx,
+            GpuLaunchKernel(
+                UnsortedSegmentCustomKernel<
+                    T, Index, typename ReduceUpdateOpFor<ReductionF>::atomic_op,
+                    Treduce>,
+                data_config->block_count, data_config->thread_per_block, 0,
+                d.stream(), input_outer_dim_size, input_inner_dim_size,
+                output_outer_dim_size, unsorted_segment_ids.data(), data.data(),
+                acc_ptr));
+        OP_REQUIRES_OK(
+            ctx, GpuLaunchKernel(CastBufferKernel<Treduce, T>,
+                                 out_config->block_count,
+                                 out_config->thread_per_block, 0, d.stream(),
+                                 output_size, acc_ptr, output.data()));
+      }
     } else {
       // Allocate temporary space and sort segment_ids, then call the sorted
       // implem.
