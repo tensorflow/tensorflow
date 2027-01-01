@@ -1648,11 +1648,15 @@ absl::StatusOr<ThunkSequence> ThunkEmitter::EmitTopKCustomCall(
     }
   }
 
-  // Prepare kernel arguments.
-  ABSL_ASSIGN_OR_RETURN(auto kernel_arguments,
+  // Resolve slices through GetAllocationSlice so allocation overrides
+  // installed by dynamic-slice fusions are applied.
+  auto slice_provider = [this](const HloInstruction& instruction,
+                               const ShapeIndex& index) {
+    return GetAllocationSlice(&instruction, index);
+  };
+  ABSL_ASSIGN_OR_RETURN(emitters::KernelArguments kernel_arguments,
                    emitters::KernelArguments::Create(
-                       thunk_emitter_context_->buffer_assignment(),
-                       GetDefaultBufferAlignment(), instr));
+                       slice_provider, GetDefaultBufferAlignment(), instr));
 
   auto wavefront_size =
       thunk_emitter_context_->gpu_device_info().threads_per_warp();
