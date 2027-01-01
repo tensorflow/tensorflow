@@ -28,7 +28,26 @@ limitations under the License.
 int main(int argc, char **argv) {
   mlir::registerAllPasses();
   mlir::mhlo::registerAllMhloPasses();
-  mlir::kernel_gen::registerKernelGenPasses();
+  // Register all kernel_gen passes except GpuKernelToBlobPass, which links
+  // prebuilt CUDA/ROCm compiler libraries (incompatible with MSan) and is not
+  // used by kernel-gen-opt tests. Keep this list in sync with
+  // transforms/passes.td.
+  mlir::kernel_gen::registerTFKernelToLLVMPass();
+  mlir::kernel_gen::registerEmbedTFFrameworkPass();
+  mlir::kernel_gen::registerRewriteTFFrameworkAssert();
+  mlir::kernel_gen::registerFuncToJITInvocationPass();
+  mlir::kernel_gen::registerBufferReusePass();
+  mlir::kernel_gen::registerShapeToDescriptorsPass();
+  mlir::kernel_gen::registerKernelgenFinalBufferizePass();
+  mlir::kernel_gen::registerParallelLoopsToSequential();
+  mlir::kernel_gen::registerPropagateTfAbiKnowledgeToKernels();
+  mlir::kernel_gen::registerPropagateShapeKnowledgeToKernels();
+  mlir::kernel_gen::registerFuseInnerParallelLoopsPass();
+  mlir::kernel_gen::registerCopyCleanupPass();
+  mlir::kernel_gen::registerShapeSimplificationPass();
+  mlir::kernel_gen::registerMergeAssumingOpsPass();
+  mlir::kernel_gen::registerBroadcastPropagationPass();
+  mlir::kernel_gen::registerLegalizeTensorReshapePass();
   mlir::deallocation::registerDeallocationPasses();
 
   mlir::DialectRegistry registry;
