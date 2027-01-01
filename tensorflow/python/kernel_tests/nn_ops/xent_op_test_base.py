@@ -21,6 +21,7 @@ from tensorflow.python.framework import config
 from tensorflow.python.framework import constant_op
 from tensorflow.python.framework import dtypes
 from tensorflow.python.framework import ops
+from tensorflow.python.framework import tensor
 from tensorflow.python.framework import test_util
 from tensorflow.python.ops import array_ops
 from tensorflow.python.ops import gradient_checker
@@ -271,6 +272,134 @@ class XentOpTestBase(test.TestCase):
         self.assertIn("BatchMatMulV2", op_names)
 
     self.assertLess(err, 5e-8)
+
+  # Under op determinism the wrapper skips the fused op, so these dependent-
+  # label tests only exercise _SoftmaxCrossEntropyWithLogitsGrad in
+  # non-deterministic runs (e.g., XentOpTest).
+  @test_util.run_in_graph_and_eager_modes
+  def testSecondGradientWithDependentLabelsMatchesReference(self) -> None:
+    x_val = constant_op.constant(
+        [
+            [0.1, -0.3, 0.7, 0.2],
+            [-0.5, 0.4, 0.2, -0.1],
+            [0.3, 0.8, -0.6, 0.5],
+        ],
+        dtype=dtypes.float64,
+    )
+    bias = constant_op.constant(
+        [0.2, -0.4, 0.1, 0.3],
+        dtype=dtypes.float64,
+    )
+    weights = constant_op.constant(
+        [
+            [1.0, -2.0, 0.5, 1.5],
+            [-0.5, 1.0, 2.0, -1.0],
+            [0.25, -0.75, 1.25, 0.5],
+        ],
+        dtype=dtypes.float64,
+    )
+
+    def _coupled_second_grad(use_fused: bool) -> tensor.Tensor:
+      with backprop.GradientTape() as outer_tape:
+        outer_tape.watch(x_val)
+        with backprop.GradientTape() as inner_tape:
+          inner_tape.watch(x_val)
+          labels = nn_ops.softmax(1.5 * x_val + bias)
+          if use_fused:
+            loss = math_ops.reduce_sum(
+                nn_ops.softmax_cross_entropy_with_logits_v2(
+                    labels=labels, logits=x_val
+                )
+            )
+          else:
+            loss = -math_ops.reduce_sum(labels * nn_ops.log_softmax_v2(x_val))
+        first_grad = inner_tape.gradient(loss, x_val)
+      return outer_tape.gradient(first_grad, x_val, output_gradients=weights)
+
+    fused_hvp, ref_hvp = self.evaluate(
+        [_coupled_second_grad(True), _coupled_second_grad(False)]
+    )
+    self.assertAllClose(ref_hvp, fused_hvp, rtol=1e-10, atol=1e-10)
+
+    def _combined_grad(use_fused: bool) -> tensor.Tensor:
+      with backprop.GradientTape() as outer_tape:
+        outer_tape.watch(x_val)
+        with backprop.GradientTape() as inner_tape:
+          inner_tape.watch(x_val)
+          labels = nn_ops.softmax(1.5 * x_val + bias)
+          if use_fused:
+            loss = math_ops.reduce_sum(
+                nn_ops.softmax_cross_entropy_with_logits_v2(
+                    labels=labels, logits=x_val
+                )
+            )
+          else:
+            loss = -math_ops.reduce_sum(labels * nn_ops.log_softmax_v2(x_val))
+        first_grad = inner_tape.gradient(loss, x_val)
+        objective = loss + math_ops.reduce_sum(weights * first_grad)
+      return outer_tape.gradient(objective, x_val)
+
+    fused_combined, ref_combined = self.evaluate(
+        [_combined_grad(True), _combined_grad(False)]
+    )
+    self.assertAllClose(ref_combined, fused_combined, rtol=1e-10, atol=1e-10)
+
+    label_logits = constant_op.constant(
+        [
+            [0.4, -0.2, 0.6, -0.5],
+            [-0.3, 0.9, -0.1, 0.2],
+            [0.7, 0.1, -0.4, 0.3],
+        ],
+        dtype=dtypes.float64,
+    )
+
+    def _cross_second_grad(use_fused: bool) -> tensor.Tensor:
+      with backprop.GradientTape() as outer_tape:
+        outer_tape.watch(label_logits)
+        with backprop.GradientTape() as inner_tape:
+          inner_tape.watch(x_val)
+          labels = nn_ops.softmax(label_logits)
+          if use_fused:
+            loss = math_ops.reduce_sum(
+                nn_ops.softmax_cross_entropy_with_logits_v2(
+                    labels=labels, logits=x_val
+                )
+            )
+          else:
+            loss = -math_ops.reduce_sum(labels * nn_ops.log_softmax_v2(x_val))
+        logits_grad = inner_tape.gradient(loss, x_val)
+      return outer_tape.gradient(
+          logits_grad, label_logits, output_gradients=weights
+      )
+
+    fused_cross, ref_cross = self.evaluate(
+        [_cross_second_grad(True), _cross_second_grad(False)]
+    )
+    self.assertAllClose(ref_cross, fused_cross, rtol=1e-10, atol=1e-10)
+
+  @test_util.run_deprecated_v1
+  def testSecondGradientWithDependentLabelsFiniteDifference(self) -> None:
+    with self.cached_session():
+      x = constant_op.constant(
+          [
+              [0.1, -0.3, 0.7, 0.2],
+              [-0.5, 0.4, 0.2, -0.1],
+              [0.3, 0.8, -0.6, 0.5],
+          ],
+          dtype=dtypes.float64,
+          name="x",
+      )
+      labels = nn_ops.softmax(1.5 * x)
+      loss = math_ops.reduce_sum(
+          nn_ops.softmax_cross_entropy_with_logits_v2(
+              labels=labels, logits=x, name="xent"
+          )
+      )
+      grad_x = gradients_impl.gradients(loss, [x])[0]
+      err = gradient_checker.compute_gradient_error(
+          x, [3, 4], grad_x, [3, 4], x_init_value=self.evaluate(x)
+      )
+    self.assertLess(err, 1e-6)
 
   def test3D(self):
     labels = np.array([[[0., 0., 0., 1.], [0., 1., 0., 0.]],
