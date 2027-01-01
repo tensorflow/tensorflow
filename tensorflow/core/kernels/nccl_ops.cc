@@ -38,14 +38,19 @@ namespace {
 //
 // About memory management and stream syncing:
 // 1. The nccl communicator has a stream for each rank.
-// 2. For input tensors to the communicator, the compute stream is passed to the
-//    NcclManager which will do a needed
-//    communicator_stream.ThenWaitFor(input_tensor_stream).
-// 3. The done_callback of the async kernel is not called by the
-//    NcclManager until after the communicator kernel is complete. This
-//    is enough to a) keep the input tensor data valid for the lifetime of the
-//    collective; and b) ensure the data in the output tensor is available
-//    when the async op kernel's done callback is called.
+// 2. The tensor's compute stream is passed to the NcclManager, which makes the
+//    communicator stream wait for it via
+//    communicator_stream.WaitFor(tensor_stream) whenever the participant has an
+//    input or output tensor. For an input, this ensures the kernel producing
+//    the data has finished before the collective reads it. For an output, it
+//    ensures the buffer, which may be recycled memory, is no longer in use by
+//    any kernel on the compute stream before the collective writes to it, since
+//    the GPU allocator is not stream-aware.
+// 3. The done_callback of the async kernel is not called by the NcclManager
+//    until after the communicator kernel is complete. This keeps the input and
+//    output tensors valid for the lifetime of the collective and ensures the
+//    data in the output tensor is available when the async op kernel's done
+//    callback is called.
 class NcclAsyncOpBase : public AsyncOpKernel {
  public:
   explicit NcclAsyncOpBase(OpKernelConstruction* c) : AsyncOpKernel(c) {

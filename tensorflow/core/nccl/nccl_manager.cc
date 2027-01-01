@@ -660,10 +660,13 @@ void NcclManager::RunCollective(Collective* collective) {
     CHECK(nccl_stream != nullptr);
     const int rank = p->global_rank >= 0 ? p->global_rank : i;
 
-    if (p->input != nullptr) {
+    if (p->input != nullptr || p->output != nullptr) {
       // Wait to ensure that the kernel that produces the data in the input
       // tensor has finished running before the nccl kernel runs on the
-      // communication stream.
+      // communication stream. Recv-only participants also need this ordering:
+      // their output buffer may be a recycled allocation whose previous user is
+      // still running on the compute stream, and the GPU allocator is not
+      // stream-aware.
       status = nccl_stream->stream->WaitFor(p->tensor_stream);
     }
     if (p->root) {
