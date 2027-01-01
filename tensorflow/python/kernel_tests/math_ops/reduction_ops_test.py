@@ -16,6 +16,7 @@
 
 import itertools
 import numbers
+from typing import Optional, Union
 
 from absl.testing import parameterized
 import numpy as np
@@ -240,7 +241,7 @@ class BaseReductionTest(test.TestCase):
     self._compareGradient(x, [0, 1, 2, 3], rtol=rtol, atol=atol)
 
 
-class SumReductionTest(BaseReductionTest):
+class SumReductionTest(BaseReductionTest, parameterized.TestCase):
 
   def _tf_reduce(self, x, reduction_axes, keepdims):
     return math_ops.reduce_sum(x, reduction_axes, keepdims)
@@ -291,6 +292,56 @@ class SumReductionTest(BaseReductionTest):
       tf_mean = math_ops.reduce_mean(tf_arr, 0, False)
       tf_out_mean = self.evaluate(tf_mean)
     self.assertAllClose(tf_out_mean, 1.)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="_full_reduction_precision",
+          shape=(3, 2),
+          fill_value=10000.0,
+          axis=None,
+          keepdims=False,
+          expected=np.array(60000.0, dtype=np.float16),
+      ),
+      dict(
+          testcase_name="_three_d_reduction",
+          shape=(3, 2, 2),
+          fill_value=10000.0,
+          axis=(0, 2),
+          keepdims=False,
+          expected=np.full((2,), 60000.0, dtype=np.float16),
+      ),
+      dict(
+          testcase_name="_row_reduction_keepdims",
+          shape=(2, 6),
+          fill_value=10000.0,
+          axis=1,
+          keepdims=True,
+          expected=np.full((2, 1), 60000.0, dtype=np.float16),
+      ),
+      dict(
+          testcase_name="_col_reduction",
+          shape=(6, 2),
+          fill_value=10000.0,
+          axis=0,
+          keepdims=False,
+          expected=np.full((2,), 60000.0, dtype=np.float16),
+      ),
+  )
+  @test_util.run_in_graph_and_eager_modes(use_gpu=False)
+  def testFloat16CpuAccumulation(
+      self,
+      shape: tuple[int, ...],
+      fill_value: float,
+      axis: Optional[Union[int, tuple[int, ...]]],
+      keepdims: bool,
+      expected: np.ndarray,
+  ) -> None:
+    x = constant_op.constant(
+        np.full(shape, fill_value, dtype=np.float16), dtype=dtypes.float16
+    )
+    result = math_ops.reduce_sum(x, axis=axis, keepdims=keepdims)
+    self.assertEqual(result.dtype, dtypes.float16)
+    self.assertAllEqual(self.evaluate(result), expected)
 
   @test_util.run_deprecated_v1
   def testBfloat16(self):
@@ -509,7 +560,7 @@ class SumReductionTest(BaseReductionTest):
         self.assertAllEqual(y, np.zeros(9938))
 
 
-class MeanReductionTest(BaseReductionTest):
+class MeanReductionTest(BaseReductionTest, parameterized.TestCase):
 
   def _tf_reduce(self, x, reduction_axes, keepdims):
     return math_ops.reduce_mean(x, reduction_axes, keepdims)
@@ -593,6 +644,56 @@ class MeanReductionTest(BaseReductionTest):
       np_arr = self._makeIncremental((2,) * rank, dtypes.bfloat16)
       self._compareAllAxes(np_arr)
 
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="_constant_precision",
+          shape=(3, 2),
+          fill_value=10000.0,
+          axis=None,
+          keepdims=False,
+          expected=np.array(10000.0, dtype=np.float16),
+      ),
+      dict(
+          testcase_name="_intermediate_sum_above_max_half",
+          shape=(16,),
+          fill_value=10000.0,
+          axis=None,
+          keepdims=False,
+          expected=np.array(10000.0, dtype=np.float16),
+      ),
+      dict(
+          testcase_name="_element_count_above_max_half",
+          shape=(70000,),
+          fill_value=1.0,
+          axis=None,
+          keepdims=False,
+          expected=np.array(1.0, dtype=np.float16),
+      ),
+      dict(
+          testcase_name="_row_reduction_keepdims",
+          shape=(2, 8),
+          fill_value=10000.0,
+          axis=1,
+          keepdims=True,
+          expected=np.full((2, 1), 10000.0, dtype=np.float16),
+      ),
+  )
+  @test_util.run_in_graph_and_eager_modes(use_gpu=False)
+  def testFloat16CpuAccumulation(
+      self,
+      shape: tuple[int, ...],
+      fill_value: float,
+      axis: Optional[int],
+      keepdims: bool,
+      expected: np.ndarray,
+  ) -> None:
+    x = constant_op.constant(
+        np.full(shape, fill_value, dtype=np.float16), dtype=dtypes.float16
+    )
+    result = math_ops.reduce_mean(x, axis=axis, keepdims=keepdims)
+    self.assertEqual(result.dtype, dtypes.float16)
+    self.assertAllEqual(self.evaluate(result), expected)
+
   @test_util.run_deprecated_v1
   def testFloat64(self):
     for rank in range(1, _MAX_RANK + 1):
@@ -674,6 +775,56 @@ class EuclideanNormReductionTest(BaseReductionTest, parameterized.TestCase):
     for dtype in [np.float32, np.float64]:
       np_arr = np.array([-1.]).astype(dtype)
       self._compareAll(np_arr, None)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name="_singleton_large_magnitude",
+          shape=(1,),
+          fill_value=-300.0,
+          axis=None,
+          keepdims=False,
+          expected=np.array(300.0, dtype=np.float16),
+      ),
+      dict(
+          testcase_name="_vector_large_squares",
+          shape=(4,),
+          fill_value=300.0,
+          axis=None,
+          keepdims=False,
+          expected=np.array(600.0, dtype=np.float16),
+      ),
+      dict(
+          testcase_name="_row_reduction_keepdims",
+          shape=(2, 4),
+          fill_value=300.0,
+          axis=1,
+          keepdims=True,
+          expected=np.full((2, 1), 600.0, dtype=np.float16),
+      ),
+      dict(
+          testcase_name="_col_reduction",
+          shape=(4, 2),
+          fill_value=300.0,
+          axis=0,
+          keepdims=False,
+          expected=np.full((2,), 600.0, dtype=np.float16),
+      ),
+  )
+  @test_util.run_in_graph_and_eager_modes(use_gpu=False)
+  def testFloat16CpuAccumulation(
+      self,
+      shape: tuple[int, ...],
+      fill_value: float,
+      axis: Optional[int],
+      keepdims: bool,
+      expected: np.ndarray,
+  ) -> None:
+    x = constant_op.constant(
+        np.full(shape, fill_value, dtype=np.float16), dtype=dtypes.float16
+    )
+    result = math_ops.reduce_euclidean_norm(x, axis=axis, keepdims=keepdims)
+    self.assertEqual(result.dtype, dtypes.float16)
+    self.assertAllEqual(self.evaluate(result), expected)
 
   @parameterized.parameters(
       dtypes.bfloat16,
