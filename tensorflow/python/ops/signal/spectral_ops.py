@@ -458,14 +458,21 @@ def inverse_mdct(mdcts,
     `(frames - 1) * (frame_length // 2) + frame_length`.
 
   Raises:
-    ValueError: If `mdcts` is not at least rank 2.
+    ValueError: If `mdcts` is not at least rank 2, or `norm` is not None or
+      'ortho'.
 
   [mdct]: https://en.wikipedia.org/wiki/Modified_discrete_cosine_transform
   """
   with ops.name_scope(name, 'inverse_mdct', [mdcts]):
     mdcts = ops.convert_to_tensor(mdcts, name='mdcts')
     mdcts.shape.with_rank_at_least(2)
-    half_len = math_ops.cast(mdcts.shape[-1], dtype=dtypes.int32)
+    if norm not in (None, 'ortho'):
+      raise ValueError(
+          f"Argument `norm` must be None or 'ortho'. Received: norm={norm}.")
+    half_len = mdcts.shape[-1]
+    if half_len is None:
+      half_len = array_ops.shape(mdcts)[-1]
+    half_len = math_ops.cast(half_len, dtype=dtypes.int32)
 
     if norm is None:
       half_len_float = math_ops.cast(half_len, dtype=mdcts.dtype)
