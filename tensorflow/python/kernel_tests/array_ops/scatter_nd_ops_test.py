@@ -30,6 +30,7 @@ from tensorflow.python.framework import ops
 from tensorflow.python.framework import tensor_spec
 from tensorflow.python.framework import test_util
 from tensorflow.python.ops import array_ops
+from tensorflow.python.ops import gen_array_ops
 from tensorflow.python.ops import gradient_checker_v2
 from tensorflow.python.ops import math_ops
 from tensorflow.python.ops import resource_variable_ops
@@ -1142,6 +1143,22 @@ class ScatterNdTensorTest(test.TestCase):
         r"Shape must be at least rank 1",
     ):
       self.evaluate(array_ops.tensor_scatter_update(t, scalar_indices, updates))
+
+  @test_util.run_in_graph_and_eager_modes
+  def testScatterNdNonAliasingAddRankZeroIndicesInvalid(self):
+    t = array_ops.ones([4], dtype=dtypes.float32)
+    scalar_indices = constant_op.constant(0, dtype=dtypes.int32)
+    scalar_updates = constant_op.constant(1.0, dtype=dtypes.float32)
+    with self.assertRaisesRegex(
+        (errors.InvalidArgumentError, ValueError),
+        r"Indices shape must have rank at least one|"
+        r"Shape must be at least rank 1",
+    ):
+      self.evaluate(
+          gen_array_ops.scatter_nd_non_aliasing_add(
+              t, scalar_indices, scalar_updates
+          )
+      )
 
   @test_util.run_in_graph_and_eager_modes
   def testNonScalarUpdateEmptyInput(self):
