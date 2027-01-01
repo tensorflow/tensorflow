@@ -1596,7 +1596,11 @@ def function(
       specifying the shapes and dtypes of the Tensors that will be supplied to
       this function. If `None`, a separate function is instantiated for each
       inferred input signature.  If input_signature is specified, every input to
-      `func` must be a `Tensor`, and `func` cannot accept `**kwargs`.
+      `func` must be a `Tensor`, `func` cannot accept `**kwargs`, and every
+      keyword-only parameter of `func` must have a default value. A parameter
+      with a default value may be left out of `input_signature`; the function
+      is then traced with that default, and calls must either omit that
+      parameter or pass its default value.
     autograph: Whether autograph should be applied on `func` before tracing a
       graph. Data-dependent Python control flow statements require
       `autograph=True`. For more information, see the [tf.function and AutoGraph
