@@ -572,37 +572,72 @@ def hypot(x1, x2):  # pylint: disable=missing-function-docstring
 @tf_export.tf_export('experimental.numpy.kron', v1=[])
 @np_utils.np_doc('kron')
 def kron(a, b):  # pylint: disable=missing-function-docstring
-  # pylint: disable=protected-access,g-complex-comprehension
+  # pylint: disable=protected-access
   a, b = np_array_ops._promote_dtype(a, b)
-  t_a = np_utils.cond(
-      a.shape.rank < b.shape.rank,
-      lambda: np_array_ops.reshape(  # pylint: disable=g-long-lambda
-          a, np_array_ops._pad_left_to(b.shape.rank, a.shape)
-      ),
-      lambda: a,
-  )
-  t_b = np_utils.cond(
-      b.shape.rank < a.shape.rank,
-      lambda: np_array_ops.reshape(  # pylint: disable=g-long-lambda
-          b, np_array_ops._pad_left_to(a.shape.rank, b.shape)
-      ),
-      lambda: b,
-  )
+  a_rank = a.shape.rank
+  b_rank = b.shape.rank
+  is_bool = a.dtype == dtypes.bool
 
-  def _make_shape(shape, prepend):
-    ones = array_ops.ones_like(shape)
-    if prepend:
-      shapes = [ones, shape]
-    else:
-      shapes = [shape, ones]
-    return array_ops.reshape(array_ops_stack.stack(shapes, axis=1), [-1])
+  if a_rank == 0 and b_rank == 0:
+    return math_ops.logical_and(a, b) if is_bool else a * b
 
-  a_shape = array_ops.shape(t_a)
-  b_shape = array_ops.shape(t_b)
-  a_reshaped = np_array_ops.reshape(t_a, _make_shape(a_shape, False))
-  b_reshaped = np_array_ops.reshape(t_b, _make_shape(b_shape, True))
-  out_shape = a_shape * b_shape
-  return np_array_ops.reshape(a_reshaped * b_reshaped, out_shape)
+  a_shape = array_ops.shape(a)
+  b_shape = array_ops.shape(b)
+  if a_rank is not None and b_rank is not None:
+    ndim = max(a_rank, b_rank)
+    if a_rank < ndim:
+      a_shape = array_ops.concat(
+          [array_ops.ones([ndim - a_rank], dtype=dtypes.int32), a_shape], 0
+      )
+    if b_rank < ndim:
+      b_shape = array_ops.concat(
+          [array_ops.ones([ndim - b_rank], dtype=dtypes.int32), b_shape], 0
+      )
+    perm = []
+    for i in range(ndim):
+      perm.extend((i, i + ndim))
+    static_out_shape = None
+    if a.shape.dims is not None and b.shape.dims is not None:
+      a_dims = [1] * (ndim - a_rank) + a.shape.as_list()
+      b_dims = [1] * (ndim - b_rank) + b.shape.as_list()
+      static_out_shape = [
+          da * db if (da is not None and db is not None) else None
+          for da, db in zip(a_dims, b_dims)
+      ]
+  else:
+    a_dyn_rank = array_ops.size(a_shape)
+    b_dyn_rank = array_ops.size(b_shape)
+    ndim = math_ops.maximum(a_dyn_rank, b_dyn_rank)
+    a_shape = array_ops.concat(
+        [array_ops.ones([ndim - a_dyn_rank], dtype=dtypes.int32), a_shape], 0
+    )
+    b_shape = array_ops.concat(
+        [array_ops.ones([ndim - b_dyn_rank], dtype=dtypes.int32), b_shape], 0
+    )
+    perm = array_ops.reshape(
+        array_ops_stack.stack(
+            [math_ops.range(ndim), math_ops.range(ndim, 2 * ndim)], axis=1
+        ),
+        [-1],
+    )
+    static_out_shape = None
+
+  # Multiply as a rank-2 outer product to avoid TensorFlow's high-rank
+  # elementwise broadcast limit (e.g. 3-D and higher inputs).
+  a_flat = array_ops.reshape(a, [-1, 1])
+  b_flat = array_ops.reshape(b, [1, -1])
+  outer_prod = (
+      math_ops.logical_and(a_flat, b_flat) if is_bool else a_flat * b_flat
+  )
+  interleaved_shape = array_ops.concat([a_shape, b_shape], 0)
+  reshaped_outer = array_ops.reshape(outer_prod, interleaved_shape)
+  out = array_ops.reshape(
+      array_ops.transpose(reshaped_outer, perm),
+      a_shape * b_shape,
+  )
+  if static_out_shape is not None:
+    out.set_shape(static_out_shape)
+  return out
 
 
 @tf_export.tf_export('experimental.numpy.outer', v1=[])

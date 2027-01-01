@@ -26,6 +26,7 @@ from tensorflow.python.framework import dtypes
 from tensorflow.python.framework import errors
 from tensorflow.python.framework import ops
 from tensorflow.python.framework import tensor
+from tensorflow.python.framework import tensor_spec
 from tensorflow.python.framework import test_util
 from tensorflow.python.ops import math_ops
 from tensorflow.python.ops.numpy_ops import np_array_ops
@@ -1377,6 +1378,97 @@ class MathTest(test.TestCase, parameterized.TestCase):
       self.match(
           np_math_ops.fabs(arg), np.fabs(arg), msg='fabs({})'.format(arg)
       )
+
+  def testKron(self):
+    cases = [
+        (np.array(2), np.array(3)),
+        (np.array(2), np.array([1, 2, 3])),
+        (np.array([1, 2, 3]), np.array(2)),
+        (np.array([1, 2]), np.array([3, 4, 5])),
+        (np.arange(4).reshape(2, 2), np.arange(6).reshape(2, 3)),
+        (np.arange(24).reshape(2, 3, 4), np.arange(24).reshape(2, 3, 4)),
+        (
+            np.arange(100).reshape(2, 5, 2, 5),
+            np.arange(24).reshape(2, 3, 4),
+        ),
+        (
+            np.arange(24).reshape(2, 1, 2, 2, 3),
+            np.arange(6).reshape(2, 3),
+        ),
+        (np.empty((0, 2), dtype=np.float32), np.ones((2, 3), dtype=np.float32)),
+        (
+            np.empty((2, 0), dtype=np.float32),
+            np.empty((3, 0), dtype=np.float32),
+        ),
+        (
+            np.array([True, False]),
+            np.array([[True, True], [False, True]]),
+        ),
+        (
+            np.array([1 + 2j, 3 - 1j], dtype=np.complex64),
+            np.array([[1j, 2], [3, 4 - 1j]], dtype=np.complex64),
+        ),
+        (
+            np.array([1, 2], dtype=np.int32),
+            np.array([0.5, 1.5], dtype=np.float32),
+        ),
+    ]
+    for a, b in cases:
+      expected = np.kron(a, b)
+      actual = np_math_ops.kron(a, b)
+      self.assertAllClose(actual, expected)
+      self.assertEqual(actual.shape, expected.shape)
+
+    # Dynamic dimension sizes and unknown ranks under tf.function.
+    a_4d = np.arange(100, dtype=np.float32).reshape(2, 5, 2, 5)
+    b_3d = np.arange(24, dtype=np.float32).reshape(2, 3, 4)
+
+    @def_function.function(
+        input_signature=[
+            tensor_spec.TensorSpec([None, 5, None, 5], dtypes.float32),
+            tensor_spec.TensorSpec([None, 3, 4], dtypes.float32),
+        ]
+    )
+    def kron_dyn_dims(x, y):
+      return np_math_ops.kron(x, y)
+
+    self.assertAllClose(kron_dyn_dims(a_4d, b_3d), np.kron(a_4d, b_3d))
+
+    @def_function.function(
+        input_signature=[
+            tensor_spec.TensorSpec(None, dtypes.float32),
+            tensor_spec.TensorSpec(None, dtypes.float32),
+        ]
+    )
+    def kron_unknown_rank(x, y):
+      return np_math_ops.kron(x, y)
+
+    self.assertAllClose(kron_unknown_rank(a_4d, b_3d), np.kron(a_4d, b_3d))
+    self.assertAllClose(
+        kron_unknown_rank(np.float32(2.0), np.float32(3.0)),
+        np.kron(np.float32(2.0), np.float32(3.0)),
+    )
+
+    # XLA compilation for high-rank static shapes.
+    @def_function.function(jit_compile=True)
+    def kron_xla(x, y):
+      return np_math_ops.kron(x, y)
+
+    self.assertAllClose(kron_xla(a_4d, b_3d), np.kron(a_4d, b_3d))
+
+    # Gradients through high-rank kron.
+    x_var = constant_op.constant(
+        np.arange(12, dtype=np.float32).reshape(2, 2, 3)
+    )
+    y_var = constant_op.constant(
+        np.arange(6, dtype=np.float32).reshape(1, 2, 3)
+    )
+    with backprop.GradientTape() as tape:
+      tape.watch([x_var, y_var])
+      loss = math_ops.reduce_sum(np_math_ops.kron(x_var, y_var))
+    dx, dy = tape.gradient(loss, [x_var, y_var])
+    self.assertAllClose(dx, np.full_like(x_var.numpy(), np.sum(y_var.numpy())))
+    self.assertAllClose(dy, np.full_like(y_var.numpy(), np.sum(x_var.numpy())))
 
 
 if __name__ == '__main__':
