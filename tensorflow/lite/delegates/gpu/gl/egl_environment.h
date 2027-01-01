@@ -43,16 +43,38 @@ class EglEnvironment {
   ~EglEnvironment();
 
   const EglContext& context() const { return context_; }
-  EGLDisplay display() const { return display_; }
+  EGLDisplay display() const { return display_.get(); }
   const GpuInfo& gpu_info() const { return gpu_info_; }
 
  private:
+  // RAII wrapper for EGLDisplay. Declared before `surface_draw_`,
+  // `surface_read_`, and `context_` so that those EGL objects are unbound and
+  // destroyed before `eglTerminate` is called on the display.
+  class DisplayHolder {
+   public:
+    DisplayHolder() = default;
+    DisplayHolder(const DisplayHolder&) = delete;
+    DisplayHolder& operator=(const DisplayHolder&) = delete;
+    ~DisplayHolder();
+
+    EGLDisplay get() const { return display_; }
+    void Reset(EGLDisplay display, bool owned);
+
+   private:
+    void Terminate();
+
+    EGLDisplay display_ = EGL_NO_DISPLAY;
+    // True iff we initialized `display_` by a successful call to
+    // `eglInitialize`.
+    bool owned_ = false;
+  };
+
   absl::Status Init();
   absl::Status InitConfiglessContext();
   absl::Status InitSurfacelessContext();
   absl::Status InitPBufferContext();
 
-  EGLDisplay display_ = EGL_NO_DISPLAY;
+  DisplayHolder display_;
   EglSurface surface_draw_;
   EglSurface surface_read_;
   EglContext context_;

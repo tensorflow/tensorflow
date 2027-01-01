@@ -53,6 +53,7 @@ cc_test(
     deps = [
         ":android_sync",
         ":egl_environment",
+        ":portable",
         "@com_google_googletest//:gtest_main",
     ],
 )
