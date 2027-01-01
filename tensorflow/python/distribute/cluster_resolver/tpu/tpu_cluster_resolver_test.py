@@ -16,9 +16,6 @@
 
 import os
 
-import six
-from six.moves.urllib.error import URLError
-
 from tensorflow.core.protobuf.tpu import topology_pb2
 from tensorflow.python.client import session
 from tensorflow.python.distribute.cluster_resolver.tpu import tpu_cluster_resolver as resolver
@@ -83,18 +80,6 @@ def mock_is_not_running_in_gce():
   return False
 
 
-def mock_running_in_gce_urlopen(cls, *args, **kwargs):
-  del cls, args, kwargs  # Unused.
-  mock_response = mock.MagicMock()
-  mock_response.info.return_value = {'Metadata-Flavor': 'Google'}
-  return mock_response
-
-
-def mock_not_running_in_gce_urlopen(cls, *args, **kwargs):
-  del cls, args, kwargs  # Unused.
-  raise URLError(reason='Host does not exist.')
-
-
 @test_util.run_all_in_graph_and_eager_modes
 class TPUClusterResolverTest(test.TestCase):
 
@@ -142,8 +127,6 @@ class TPUClusterResolverTest(test.TestCase):
                                 'Please provide a TPU Name to connect to.*'):
       resolver.TPUClusterResolver(tpu='')
 
-  @mock.patch.object(six.moves.urllib.request, 'urlopen',
-                     mock_running_in_gce_urlopen)
   def testIsRunningInGce(self):
     self.assertTrue(resolver.is_running_in_gce())
 
