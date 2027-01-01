@@ -345,6 +345,50 @@ TEST_F(DecodeCompressedOpTest, CorruptedZlibAndGzipReturnDataLoss) {
   }
 }
 
+TEST_F(DecodeCompressedOpTest, AdaptiveSizingMixedRatiosAndCapacityBound) {
+  const std::string incomp_64k = GeneratePayload(64 << 10, false);
+  const std::string semi_64k = GeneratePayload(64 << 10, true);
+  const std::string high_ratio(128 << 10, 'z');
+  const std::string small_32b(32, 'x');
+  const std::vector<std::string> expected = {incomp_64k, high_ratio, incomp_64k,
+                                             high_ratio, small_32b,  incomp_64k,
+                                             "tiny",     semi_64k};
+  for (absl::string_view comp_type : {"ZLIB", "GZIP"}) {
+    std::string large_low_ratio;
+    if (comp_type == "ZLIB") {
+      large_low_ratio =
+          CompressZlibOrGzip(small_32b, "ZLIB") + std::string(64 << 10, '\0');
+    } else {
+      large_low_ratio = CompressZlibOrGzip(small_32b, "GZIP");
+      const std::string empty_member = CompressZlibOrGzip("", "GZIP");
+      for (int i = 0; i < 2000; ++i) {
+        large_low_ratio += empty_member;
+      }
+    }
+    std::vector<tstring> compressed = {
+        tstring(CompressZlibOrGzip(incomp_64k, comp_type)),
+        tstring(CompressZlibOrGzip(high_ratio, comp_type)),
+        tstring(CompressZlibOrGzip(incomp_64k, comp_type)),
+        tstring(CompressZlibOrGzip(high_ratio, comp_type)),
+        tstring(large_low_ratio),
+        tstring(CompressZlibOrGzip(incomp_64k, comp_type)),
+        tstring(CompressZlibOrGzip("tiny", comp_type)),
+        tstring(CompressZlibOrGzip(semi_64k, comp_type)),
+    };
+    ASSERT_THAT(RunDecode(comp_type, compressed), IsOk());
+    const auto out = GetOutput(0)->flat<tstring>();
+    ASSERT_EQ(out.size(), expected.size());
+    for (size_t i = 0; i < expected.size(); ++i) {
+      EXPECT_EQ(out(i), expected[i]);
+    }
+    // Abrupt 4x -> 1x drop (`out(2)`) and large low-ratio input (`out(4)`)
+    // must bound retained capacity and decay the ratio hint (`out(5)`).
+    EXPECT_LE(out(2).capacity(), compressed[2].size() * 2 + 512);
+    EXPECT_LE(out(4).capacity(), small_32b.size() * 2 + 64);
+    EXPECT_LE(out(5).capacity(), compressed[5].size() * 2 + 512);
+  }
+}
+
 TEST_F(DecodeCompressedOpTest, EmptyTensorZstd) {
   ASSERT_THAT(RunDecode("ZSTD", {}), IsOk());
   EXPECT_EQ(GetOutput(0)->shape(), TensorShape({0}));
