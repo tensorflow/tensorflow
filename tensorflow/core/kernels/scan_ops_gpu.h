@@ -22,6 +22,8 @@ limitations under the License.
 
 #define CUB_USE_COOPERATIVE_GROUPS
 
+#include <type_traits>
+
 #include "tensorflow/core/framework/numeric_types.h"
 #include "tensorflow/core/framework/register_types.h"
 #include "tensorflow/core/kernels/gpu_prim.h"
@@ -112,6 +114,12 @@ struct Prod {
   }
 };
 
+template <typename T>
+using ScanAccumType =
+    std::conditional_t<std::is_same_v<T, ::tensorflow::bfloat16> ||
+                           std::is_same_v<T, Eigen::half>,
+                       float, T>;
+
 template <typename T, typename Op>
 struct IsSum {
   constexpr static bool value =
@@ -168,13 +176,14 @@ template <typename T, typename Op, int BlockDim = 128, int ItemsPerThread = 4>
 __launch_bounds__(BlockDim) __global__
     void scan_kernel(const T* in, T* out, int dimx, int dimy, int dimz,
                      bool exclusive, bool reverse, Op op) {
+  using AccT = ScanAccumType<T>;
   typedef gpuprim::BlockLoad<T, BlockDim, ItemsPerThread,
                              gpuprim::BLOCK_LOAD_TRANSPOSE>
       BlockLoad;
   typedef gpuprim::BlockStore<T, BlockDim, ItemsPerThread,
                               gpuprim::BLOCK_STORE_TRANSPOSE>
       BlockStore;
-  typedef gpuprim::BlockScan<T, BlockDim> BlockScan;
+  typedef gpuprim::BlockScan<AccT, BlockDim> BlockScan;
 
   // Allocate aliased shared memory for BlockLoad, BlockStore, and BlockScan
   __shared__ union {
@@ -185,8 +194,8 @@ __launch_bounds__(BlockDim) __global__
 
   int problem_length = dimy;
 
-  // Initialize running total
-  BlockPrefixCallbackOp<T, Op> prefix_op(IdentityValue<T, Op>()(), op);
+  // Initialize running total in accumulator precision.
+  BlockPrefixCallbackOp<AccT, Op> prefix_op(IdentityValue<AccT, Op>()(), op);
 
   MapIndexToLocation map_op(dimx, dimy, dimz, reverse);
   int block_start = problem_length * blockIdx.x;
@@ -212,24 +221,47 @@ __launch_bounds__(BlockDim) __global__
     PermutationOutputIterator<T, T*, MapIterType> permuteout_iter(out,
                                                                   map_iter);
 
-    // Load a segment of consecutive items that are blocked across threads
-    T thread_data[ItemsPerThread];
-    BlockLoad(temp_storage.load).Load(permutein_iter, thread_data, valid_items);
+    // Load a segment of consecutive items that are blocked across threads.
+    // Fill out-of-bounds lanes with a finite default so promoting raw_data to
+    // AccT never reads uninitialized register bits.
+    T raw_data[ItemsPerThread];
+    BlockLoad(temp_storage.load)
+        .Load(permutein_iter, raw_data, valid_items, T(0));
     __syncthreads();
 
-    // Collectively compute the block-wide scan
-    if (exclusive) {
-      BlockScan(temp_storage.scan)
-          .ExclusiveScan(thread_data, thread_data, op, prefix_op);
+    // Collectively compute the block-wide scan in AccT precision (float32 for
+    // bfloat16/half, matching the CPU and XLA scan kernels).
+    if constexpr (std::is_same_v<T, AccT>) {
+      if (exclusive) {
+        BlockScan(temp_storage.scan)
+            .ExclusiveScan(raw_data, raw_data, op, prefix_op);
+      } else {
+        BlockScan(temp_storage.scan)
+            .InclusiveScan(raw_data, raw_data, op, prefix_op);
+      }
     } else {
-      BlockScan(temp_storage.scan)
-          .InclusiveScan(thread_data, thread_data, op, prefix_op);
+      AccT thread_data[ItemsPerThread];
+#pragma unroll
+      for (int i = 0; i < ItemsPerThread; ++i) {
+        thread_data[i] = static_cast<AccT>(raw_data[i]);
+      }
+      if (exclusive) {
+        BlockScan(temp_storage.scan)
+            .ExclusiveScan(thread_data, thread_data, op, prefix_op);
+      } else {
+        BlockScan(temp_storage.scan)
+            .InclusiveScan(thread_data, thread_data, op, prefix_op);
+      }
+#pragma unroll
+      for (int i = 0; i < ItemsPerThread; ++i) {
+        raw_data[i] = static_cast<T>(thread_data[i]);
+      }
     }
     __syncthreads();
 
     // Store scanned items to output segment
     BlockStore(temp_storage.store)
-        .Store(permuteout_iter, thread_data, valid_items);
+        .Store(permuteout_iter, raw_data, valid_items);
     __syncthreads();
   }
 }
@@ -302,7 +334,8 @@ struct Scan<GPUDevice, Eigen::internal::SumReducer<T>, T> {
                   typename TTypes<T, 3>::Tensor out,
                   const Eigen::internal::SumReducer<T>& reducer,
                   const bool reverse, const bool exclusive) {
-    LaunchScan<T, Sum<T>>(d, in, out, Sum<T>(), reverse, exclusive);
+    using AccT = ScanAccumType<T>;
+    LaunchScan<T, Sum<AccT>>(d, in, out, Sum<AccT>(), reverse, exclusive);
   }
 };
 
@@ -312,7 +345,8 @@ struct Scan<GPUDevice, Eigen::internal::ProdReducer<T>, T> {
                   typename TTypes<T, 3>::Tensor out,
                   const Eigen::internal::ProdReducer<T>& reducer,
                   const bool reverse, const bool exclusive) {
-    LaunchScan<T, Prod<T>>(d, in, out, Prod<T>(), reverse, exclusive);
+    using AccT = ScanAccumType<T>;
+    LaunchScan<T, Prod<AccT>>(d, in, out, Prod<AccT>(), reverse, exclusive);
   }
 };
 
@@ -322,7 +356,9 @@ struct Scan<GPUDevice, LogSumExpReducer<T>, T> {
                   typename TTypes<T, 3>::Tensor out,
                   const LogSumExpReducer<T>& reducer, const bool reverse,
                   const bool exclusive) {
-    LaunchScan<T, LogSumExp<T>>(d, in, out, LogSumExp<T>(), reverse, exclusive);
+    using AccT = ScanAccumType<T>;
+    LaunchScan<T, LogSumExp<AccT>>(d, in, out, LogSumExp<AccT>(), reverse,
+                                   exclusive);
   }
 };
 
