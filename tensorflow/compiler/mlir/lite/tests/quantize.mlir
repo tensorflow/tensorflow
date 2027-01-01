@@ -688,3 +688,19 @@ func.func @QuantizeDynamicUpdateSlice(%arg0: tensor<1x2x128x8x!quant.uniform<i8:
 // CHECK-NOT: tfl.quantize
 // CHECK: return %[[dus]]
 }
+
+// -----
+
+// CHECK-LABEL: QuantizeDynamicUpdateSliceUInt4
+func.func @QuantizeDynamicUpdateSliceUInt4(%arg0: tensor<1x2x128x8x!quant.uniform<u4:f32, 0.5:8>>, %arg1: tensor<1x2x1x8x!quant.uniform<u4:f32, 0.5:8>>, %arg2: tensor<4xi32>) -> tensor<1x2x128x8x!quant.uniform<u4:f32, 0.5:8>> {
+  %0 = "tfl.dequantize"(%arg0) : (tensor<1x2x128x8x!quant.uniform<u4:f32, 0.5:8>>) -> tensor<1x2x128x8xf32>
+  %1 = "tfl.dequantize"(%arg1) : (tensor<1x2x1x8x!quant.uniform<u4:f32, 0.5:8>>) -> tensor<1x2x1x8xf32>
+  %2 = "tfl.dynamic_update_slice"(%0, %1, %arg2) : (tensor<1x2x128x8xf32>, tensor<1x2x1x8xf32>, tensor<4xi32>) -> tensor<1x2x128x8xf32>
+  %3 = "tfl.quantize"(%2) {qtype = tensor<1x2x128x8x!quant.uniform<u4:f32, 0.5:8>>} : (tensor<1x2x128x8xf32>) -> tensor<1x2x128x8x!quant.uniform<u4:f32, 0.5:8>>
+  func.return %3 : tensor<1x2x128x8x!quant.uniform<u4:f32, 0.5:8>>
+
+// CHECK-NOT: tfl.dequantize
+// CHECK: %[[dus:.*]] = "tfl.dynamic_update_slice"(%arg0, %arg1, %arg2)
+// CHECK-NOT: tfl.quantize
+// CHECK: return %[[dus]]
+}
