@@ -174,10 +174,11 @@ EIGEN_ALWAYS_INLINE uint32_t DescendingSortKey(const T v) {
     if (TF_PREDICT_FALSE(nan_rank != 0)) {
       return nan_rank > 0 ? 0 : std::numeric_limits<uint32_t>::max();
     }
-    // Adding 0 turns -0.0 into +0.0.
-    const uint32_t bits =
-        absl::bit_cast<uint32_t>(static_cast<float>(v) + 0.0f);
+    uint32_t bits = absl::bit_cast<uint32_t>(static_cast<float>(v));
     constexpr uint32_t kSignBit = uint32_t{1} << 31;
+    // -0.0 ties with +0.0. Compare the bits, because some builds use
+    // -funsafe-math-optimizations, which ignores the sign of zero.
+    if (bits == kSignBit) bits = 0;
     // Negative values already have larger bit patterns the further they are
     // from zero.
     return (bits & kSignBit) ? bits : bits ^ (kSignBit - 1);
