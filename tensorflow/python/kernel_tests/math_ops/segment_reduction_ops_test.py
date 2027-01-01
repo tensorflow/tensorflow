@@ -623,7 +623,7 @@ class UnsortedSegmentTest(SegmentReductionHelper, parameterized.TestCase):
       # Inner sizes and row counts on both sides of the threshold above which
       # the CPU kernel splits the work between threads.
       itertools.product(
-          [(50000, 1), (5000, 16), (20000, 64)],
+          [(50000, 1), (5000, 16), (10000, 128)],
           [dtypes_lib.float32, dtypes_lib.int32],
           [dtypes_lib.int32, dtypes_lib.int64],
       )
@@ -637,7 +637,7 @@ class UnsortedSegmentTest(SegmentReductionHelper, parameterized.TestCase):
     indices = rng.randint(-10, 400, size=shape[0]).astype(
         index_dtype.as_numpy_dtype)
     valid = indices >= 0
-    with self.session(use_gpu=False):
+    with test_util.force_cpu():
       for np_op, tf_op, initial_value in (
           (np.add, math_ops.unsorted_segment_sum, 0),
           (np.maximum, math_ops.unsorted_segment_max, dtype.min),
@@ -651,10 +651,11 @@ class UnsortedSegmentTest(SegmentReductionHelper, parameterized.TestCase):
         self.assertAllEqual(expected, self.evaluate(result))
 
   def testLargeInputsBadIndices(self):
-    data = np.ones((20000, 64), dtype=np.float32)
+    # The GPU kernel does not return the out-of-range error.
+    data = np.ones((20000, 128), dtype=np.float32)
     indices = np.zeros(20000, dtype=np.int32)
     indices[12345] = 10
-    with self.session(use_gpu=False):
+    with test_util.force_cpu():
       with self.assertRaisesRegex(
           errors_impl.InvalidArgumentError,
           r"segment_ids\[12345\] = 10 is out of range \[0, 10\)"):

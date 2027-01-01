@@ -23,6 +23,7 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <numeric>
 #include <type_traits>
 #include <vector>
 
@@ -391,12 +392,14 @@ struct UnsortedSegmentFunctor<CPUDevice, T, Index, InitialValueF, ReductionF> {
     }
 
     // Splitting the work between threads means grouping the rows by segment
-    // first. That only pays off when reducing a row costs much more than
-    // looking up its segment, and there are enough rows.
-    constexpr int64_t kMinParallelInnerDim = 64;
+    // first. That costs about as much as reducing 12 elements per row, and then
+    // reducing a row costs about 2.5 times as much, because the rows are no
+    // longer read in order. So `t` threads are faster than one when
+    //   12 + 2.5 * inner_dim / t < inner_dim.
     constexpr int64_t kMinParallelSize = 1 << 20;
-    if (inner_dim < kMinParallelInnerDim || data.size() < kMinParallelSize ||
-        cpu_device.numThreads() == 1) {
+    const int64_t num_threads = cpu_device.numThreads();
+    if (data.size() < kMinParallelSize ||
+        inner_dim * (2 * num_threads - 5) < 24 * num_threads) {
       for (int64_t i = 0; i < N; ++i) {
         const Index j = internal::SubtleMustCopy(segment_ids(i));
         if (j < 0) continue;
@@ -431,11 +434,11 @@ struct UnsortedSegmentFunctor<CPUDevice, T, Index, InitialValueF, ReductionF> {
       if (j < 0) continue;
       OP_REQUIRES(ctx, FastBoundsCheck(j, num_segments),
                   out_of_range_error(i, j));
-      ++row_starts[j + 1];
+      ++row_starts[j];
     }
-    for (int64_t j = 0; j < num_segments; ++j) {
-      row_starts[j + 1] += row_starts[j];
-    }
+    // First set each entry to the end of its segment. Filling `rows` backwards
+    // then moves it to the start, and keeps the rows in input order.
+    std::partial_sum(row_starts.begin(), row_starts.end(), row_starts.begin());
     const int64_t num_rows = row_starts[num_segments];
     // Nothing to reduce. All output values equal to `InitialValueF()`.
     if (num_rows == 0) return;
@@ -443,9 +446,8 @@ struct UnsortedSegmentFunctor<CPUDevice, T, Index, InitialValueF, ReductionF> {
     OP_REQUIRES_OK(
         ctx, ctx->allocate_temp(DT_INT64, TensorShape({num_rows}), &rows_t));
     int64_t* rows = rows_t.flat<int64_t>().data();
-    std::vector<int64_t> next_row(row_starts.begin(), row_starts.end() - 1);
-    for (int64_t i = 0; i < N; ++i) {
-      if (segments[i] >= 0) rows[next_row[segments[i]]++] = i;
+    for (int64_t i = N - 1; i >= 0; --i) {
+      if (segments[i] >= 0) rows[--row_starts[segments[i]]] = i;
     }
 
     // TODO(intel-tf): Balance workload in `row_starts` to make parallelism
