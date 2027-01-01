@@ -76,7 +76,8 @@ TEST(SampleStableDelegate, LoadFromSharedLibraryTestFile) {
   const TFLiteSettings* settings = flatbuffers::GetRoot<TFLiteSettings>(
       flatbuffer_builder.GetBufferPointer());
   TfLiteOpaqueDelegate* opaque_delegate =
-      stable_delegate_handle->delegate_plugin->create(settings);
+      tflite::delegates::utils::CreateStableDelegate(stable_delegate_handle,
+                                                     settings);
   ASSERT_NE(opaque_delegate, nullptr);
 
   // Create the model and the interpreter
@@ -124,7 +125,8 @@ TEST(SampleStableDelegate, LoadFromSharedLibraryTestFile) {
 
   TfLiteInterpreterDelete(interpreter);
   TfLiteModelDelete(model);
-  stable_delegate_handle->delegate_plugin->destroy(opaque_delegate);
+  tflite::delegates::utils::DestroyStableDelegate(stable_delegate_handle,
+                                                  opaque_delegate);
 }
 
 }  // namespace

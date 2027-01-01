@@ -20,6 +20,22 @@ load("//tensorflow/lite/core/shims:cc_library_with_tflite.bzl", "cc_library_with
 
 # copybara:uncomment package(default_applicable_licenses = ["//tensorflow:LICENSE"])
 
+cc_library(
+    name = "opaque_delegate_plugin_invoker",
+    srcs = ["opaque_delegate_plugin_invoker.cc"],
+    hdrs = ["opaque_delegate_plugin_invoker.h"],
+    local_defines = ["TFLITE_USE_OPAQUE_DELEGATE"],
+    visibility = ["//visibility:private"],
+    deps = [
+        "//tensorflow/lite/core/acceleration/configuration/c:delegate_plugin",
+        "//tensorflow/lite/core/acceleration/configuration/c:stable_delegate",
+        "//tensorflow/lite/core/c:c_api_types",
+        "@com_google_absl//absl/base:core_headers",
+        "@com_google_absl//absl/container:flat_hash_map",
+        "@com_google_absl//absl/synchronization",
+    ],
+)
+
 cc_library_with_tflite(
     name = "delegate_loader",
     srcs = ["delegate_loader.cc"],
@@ -32,6 +48,7 @@ cc_library_with_tflite(
     tflite_deps = ["//tensorflow/lite/acceleration/configuration/c:stable_delegate"],
     visibility = ["//visibility:public"],
     deps = [
+        ":opaque_delegate_plugin_invoker",
         "//tensorflow/lite/experimental/acceleration/compatibility:android_info",
         "//tensorflow/lite/tools:logging",
         "@com_google_absl//absl/strings",
@@ -65,11 +82,13 @@ tflite_cc_shared_object(
     per_os_targets = True,
     visibility = ["//visibility:public"],
     deps = [
-        ":stable_delegate_interface",
+        ":stable_delegate_interface_opaque_delegate",
         ":version_script.lds",
-        "//tensorflow/lite/acceleration/configuration/c:stable_delegate",
+        "//tensorflow/lite/acceleration/configuration/c:delegate_plugin_opaque_delegate",
+        "//tensorflow/lite/acceleration/configuration/c:stable_delegate_opaque_delegate",
         "//tensorflow/lite/acceleration/configuration/c:xnnpack_plugin",
         "//tensorflow/lite/c:c_api",
+        "//tensorflow/lite/c:common",
     ],
 )
 

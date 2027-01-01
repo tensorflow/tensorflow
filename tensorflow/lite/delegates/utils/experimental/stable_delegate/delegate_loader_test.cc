@@ -58,13 +58,16 @@ TEST(TfLiteDelegateLoaderUtilsTest, Simple) {
   flatbuffer_builder.Finish(tflite_settings);
   const TFLiteSettings* settings = flatbuffers::GetRoot<TFLiteSettings>(
       flatbuffer_builder.GetBufferPointer());
-  auto delegate = stable_delegate_handle->delegate_plugin->create(settings);
+  auto delegate = tflite::delegates::utils::CreateStableDelegate(
+      stable_delegate_handle, settings);
 
   ASSERT_NE(delegate, nullptr);
-  EXPECT_EQ(
-      stable_delegate_handle->delegate_plugin->get_delegate_errno(delegate), 0);
+  EXPECT_EQ(tflite::delegates::utils::GetStableDelegateErrno(
+                stable_delegate_handle, delegate),
+            0);
 
-  stable_delegate_handle->delegate_plugin->destroy(delegate);
+  tflite::delegates::utils::DestroyStableDelegate(stable_delegate_handle,
+                                                  delegate);
 }
 
 TEST(TfLiteDelegateLoaderUtilsTest, WrongSymbolReturnsNullptr) {
