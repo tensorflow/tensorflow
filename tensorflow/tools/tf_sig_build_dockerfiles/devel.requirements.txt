@@ -19,7 +19,7 @@ protobuf ~= 3.20.3
 six ~= 1.16.0
 termcolor ~= 2.1.1
 typing_extensions ~= 4.8.0
-wheel ~= 0.41.2
+wheel ~= 0.46.2
 setuptools >= 70.0.0
 wrapt ~= 1.14.1
 # We need to pin the gast dependency exactly
@@ -44,7 +44,7 @@ auditwheel ~= 5.0.0
 twine ~= 3.6.0
 # For user tool scripts
 junitparser ~= 2.2.0
-lxml ~= 4.9.1
+lxml ~= 6.1
 pylint ~= 2.13.9
 
 # For using Python 3.11 with Bazel 6 (b/286090018)
