@@ -160,6 +160,26 @@ class MatrixTriangularSolveOpTest(xla_test.XLATestCase):
       with self.assertRaises(errors.InvalidArgumentError):
         linalg_ops.matrix_triangular_solve(lhs, rhs)
 
+  def testRankLessThanTwo(self):
+    # The static shapes are unknown, so only the kernel can check the ranks.
+    matrix = np.eye(2, dtype=np.float32)
+    vector = np.ones([2], dtype=np.float32)
+    scalar = np.float32(1)
+    with self.session() as sess:
+      a = array_ops.placeholder(dtypes.float32)
+      b = array_ops.placeholder(dtypes.float32)
+      with self.test_scope():
+        x = linalg_ops.matrix_triangular_solve(a, b)
+      for lhs, rhs, error in (
+          (scalar, scalar, r"In\[0\] ndims must be >= 2: 0"),
+          (vector, vector, r"In\[0\] ndims must be >= 2: 1"),
+          (vector, matrix, r"In\[0\] ndims must be >= 2: 1"),
+          (matrix, scalar, r"In\[1\] ndims must be >= 2: 0"),
+          (matrix, vector, r"In\[1\] ndims must be >= 2: 1"),
+      ):
+        with self.assertRaisesRegex(errors.InvalidArgumentError, error):
+          sess.run(x, {a: lhs, b: rhs})
+
   @test_util.run_v1_only("Different error types")
   @test_util.disable_mlir_bridge("Error handling")
   def testWrongDimensionsV1(self):
