@@ -58,9 +58,9 @@ bazel_dep(name = "rules_ml_toolchain")
 # echo "sha256-${HASH}"
 archive_override(
     module_name = "rules_ml_toolchain",
-    integrity = "sha512-iSQCObe6cCQsGAVgGGCToq9yfABIZgCIBZSu0oR3JPzQbHzCYJH1E1oQ36qUiGqs2GaRW3UmRtF2SnyuFon/sA==",
-    strip_prefix = "rules_ml_toolchain-685d0cf7b5d3eb068bbc4877e259e8801e9e9dc2",
-    urls = ["https://github.com/google-ml-infra/rules_ml_toolchain/archive/685d0cf7b5d3eb068bbc4877e259e8801e9e9dc2.tar.gz"],
+    integrity = "sha256-bZIqb/d+SfjWFhYA+857G2nHYUhZS+hCfo8TxP07zVQ=",
+    strip_prefix = "rules_ml_toolchain-ac0b6ddead4157c2401e6618c09bef4358934f64",
+    urls = ["https://github.com/google-ml-infra/rules_ml_toolchain/archive/ac0b6ddead4157c2401e6618c09bef4358934f64.tar.gz"],
 )
 
 # TODO: Upstream the patch?
@@ -325,23 +325,28 @@ use_repo(nvshmem_redist, "nvidia_nvshmem")
 toolchain_ext = use_extension("@rules_ml_toolchain//extensions:toolchain.bzl", "toolchain_ext")
 use_repo(toolchain_ext, "llvm22_linux_x86_64", "llvm_linux_aarch64", "llvm_linux_x86_64")
 
-register_toolchains("@rules_ml_toolchain//cc:linux_x86_64_linux_x86_64")
-
-register_toolchains("@rules_ml_toolchain//cc:linux_x86_64_linux_x86_64_cuda")
-
-register_toolchains("@rules_ml_toolchain//cc:linux_x86_64_linux_x86_64_sycl")
-
-register_toolchains("@rules_ml_toolchain//cc:linux_x86_64_linux_x86_64_rocm")
-
-register_toolchains("@rules_ml_toolchain//cc:linux_x86_64_linux_aarch64")
-
-register_toolchains("@rules_ml_toolchain//cc:linux_aarch64_linux_aarch64")
-
-register_toolchains("@rules_ml_toolchain//cc:linux_aarch64_linux_aarch64_cuda")
+register_toolchains(
+    "@rules_ml_toolchain//cc:linux_x86_64_linux_x86_64",
+    "@rules_ml_toolchain//cc:linux_x86_64_linux_x86_64_cuda",
+    "@rules_ml_toolchain//cc:linux_x86_64_linux_x86_64_sycl",
+    "@rules_ml_toolchain//cc:linux_x86_64_linux_x86_64_rocm",
+    "@rules_ml_toolchain//cc:linux_x86_64_linux_aarch64",
+    "@rules_ml_toolchain//cc:linux_aarch64_linux_aarch64",
+    "@rules_ml_toolchain//cc:linux_aarch64_linux_aarch64_cuda")
 
 # TODO(yuriit): Remove dev_dependency once rules_ml_toolchain is updated in downstream projects.
 register_toolchains(
     "@rules_ml_toolchain//cc:windows_x86_64_windows_x86_64",
+    dev_dependency = True,
+)
+
+# TODO(yuriit): Remove dev_dependency once rules_ml_toolchain is updated in downstream projects.
+# Downstream root modules (e.g. JAX, TF) pin their own rules_ml_toolchain via archive_override,
+# which may not yet define the *_libcxx_runtimes targets.
+register_toolchains(
+    "@rules_ml_toolchain//cc:linux_x86_64_linux_x86_64_runtimes",
+    "@rules_ml_toolchain//cc:linux_x86_64_linux_aarch64_runtimes",
+    "@rules_ml_toolchain//cc:linux_aarch64_linux_aarch64_runtimes",
     dev_dependency = True,
 )
 
