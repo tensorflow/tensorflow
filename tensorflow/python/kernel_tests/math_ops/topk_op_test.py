@@ -344,6 +344,64 @@ class TopKTest(test.TestCase):
         _, indices = self.evaluate(nn_ops.top_k(inputs, k))
         self.assertAllEqual(indices, expected[:, :k])
 
+  def testFullSortMatchesReference(self) -> None:
+    # k == num_cols sorts types of up to 32 bits and larger types differently.
+    rng = np.random.default_rng(1234)
+    num_rows, num_cols = 4, 3000
+    for dtype in (
+        np.float16,
+        dtypes.bfloat16.as_numpy_dtype,
+        np.float32,
+        np.float64,
+    ):
+      # Spans many magnitudes, with many ties.
+      values = np.round(rng.standard_normal((num_rows, num_cols)) * 4)
+      values *= 2.0 ** rng.integers(-10, 10, size=values.shape)
+      special = [np.nan, -np.nan, np.inf, -np.inf, 0.0, -0.0]
+      mask = rng.random(values.shape) < 0.1
+      values[mask] = rng.choice(special, size=mask.sum())
+      self._checkFullSort(values.astype(dtype))
+    for dtype in (
+        np.int8,
+        np.uint8,
+        np.int16,
+        np.uint16,
+        np.int32,
+        np.uint32,
+        np.int64,
+        np.uint64,
+    ):
+      info = np.iinfo(dtype)
+      values = rng.integers(
+          info.min, info.max, (num_rows, num_cols), dtype, endpoint=True
+      )
+      values[:, ::7] = info.min
+      values[:, ::11] = info.max
+      self._checkFullSort(values)
+
+  def _checkFullSort(self, inputs) -> None:
+    # Reference order: +NaN, then values descending, then -NaN; ties by index.
+    if np.issubdtype(inputs.dtype, np.integer):
+      group = np.zeros_like(inputs)
+      # For integers, ~x reverses the order without overflow.
+      keys = ~inputs
+    else:
+      wide = inputs.astype(np.float64)
+      is_nan = np.isnan(wide)
+      group = np.where(is_nan, np.where(np.signbit(wide), 2, 0), 1)
+      keys = np.where(is_nan, 0.0, -wide)
+    # np.lexsort is stable.
+    expected = np.stack([np.lexsort(row) for row in zip(keys, group)])
+    with self.subTest(dtype=inputs.dtype):
+      with self.cached_session(), ops.device("/cpu:0"):
+        values, indices = self.evaluate(
+            nn_ops.top_k(inputs, inputs.shape[-1])
+        )
+      self.assertAllEqual(indices, expected)
+      self.assertAllEqual(
+          values, np.take_along_axis(inputs, expected, axis=-1)
+      )
+
   def testTopKNanUnsorted(self) -> None:
     inputs = [np.nan, 3.0, 1.0, np.nan, 2.0, np.nan, 0.5]
     with self.cached_session():
