@@ -583,9 +583,9 @@ static DenseI64ArrayAttr GetInnerDimFromValue(ShapedType type,
   return builder->getDenseI64ArrayAttr(type.getShape().back());
 }
 
-// Returns True if the inner-most dim is static.
+// Returns True if the inner-most dim exists and is static.
 bool CheckInnerDimStatic(ShapedType type, Builder *builder) {
-  if (!type.hasRank()) {
+  if (!type.hasRank() || type.getRank() == 0) {
     return false;
   }
   return !type.isDynamicDim(type.getShape().size() - 1);

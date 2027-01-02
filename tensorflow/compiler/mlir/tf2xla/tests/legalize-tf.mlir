@@ -2186,6 +2186,24 @@ func.func @fft_1D_dynamic(%arg0: tensor<?xcomplex<f32>>) -> tensor<8xcomplex<f32
 
 // -----
 
+// CHECK-LABEL: func @fft_scalar
+func.func @fft_scalar(%arg0: tensor<complex<f32>>) -> tensor<complex<f32>> {
+  // CHECK: "tf.FFT"
+  %0 = "tf.FFT"(%arg0) : (tensor<complex<f32>>) -> tensor<complex<f32>>
+  func.return %0 : tensor<complex<f32>>
+}
+
+// -----
+
+// CHECK-LABEL: func @ifft_scalar
+func.func @ifft_scalar(%arg0: tensor<complex<f32>>) -> tensor<complex<f32>> {
+  // CHECK: "tf.IFFT"
+  %0 = "tf.IFFT"(%arg0) : (tensor<complex<f32>>) -> tensor<complex<f32>>
+  func.return %0 : tensor<complex<f32>>
+}
+
+// -----
+
 // CHECK-LABEL: rfft_1D_dynamic
 func.func @rfft_1D_dynamic(%arg0: tensor<?xf32>) -> tensor<8xcomplex<f32>> {
   %fftlength = "tf.Const"() {value = dense<[8]> : tensor<1xi32>} : () -> (tensor<1xi32>)
