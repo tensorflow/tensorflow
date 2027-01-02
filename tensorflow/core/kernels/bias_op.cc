@@ -15,6 +15,15 @@ limitations under the License.
 
 // See docs in ../ops/nn_ops.cc.
 
+#include <memory>
+#include <string>
+#include <tuple>
+
+#include "absl/container/inlined_vector.h"
+#include "absl/log/log.h"
+#include "absl/strings/str_join.h"
+#include "absl/time/time.h"
+#include "tensorflow/core/framework/types.pb.h"
 #define EIGEN_USE_THREADS
 
 #include "tensorflow/core/kernels/bias_op.h"
