@@ -245,6 +245,13 @@ class MaxPoolingGradOp : public OpKernel {
       OP_REQUIRES(context, ksize_.size() == 4,
                   absl::InvalidArgumentError("Sliding window ksize field must "
                                              "specify 4 dimensions"));
+      OP_REQUIRES(
+          context,
+          ksize_[0] > 0 && ksize_[1] > 0 && ksize_[2] > 0 && ksize_[3] > 0,
+          absl::InvalidArgumentError(absl::StrCat(
+              "Sliding window ksize must be positive. The specified or "
+              "inferred ksize is: ",
+              absl::StrJoin(ksize_, ","))));
       OP_REQUIRES_OK(context, context->GetAttr("strides", &stride_));
       OP_REQUIRES(
           context, stride_.size() == 4,
@@ -311,6 +318,12 @@ class MaxPoolingGradOp : public OpKernel {
     OP_REQUIRES(context, ksize.size() == 4,
                 absl::InvalidArgumentError("Sliding window ksize field must "
                                            "specify 4 dimensions"));
+    OP_REQUIRES(
+        context, ksize[0] > 0 && ksize[1] > 0 && ksize[2] > 0 && ksize[3] > 0,
+        absl::InvalidArgumentError(absl::StrCat(
+            "Sliding window ksize must be positive. The specified or "
+            "inferred ksize is: ",
+            absl::StrJoin(ksize, ","))));
     OP_REQUIRES(context, stride.size() == 4,
                 absl::InvalidArgumentError("Sliding window strides field must "
                                            "specify 4 dimensions"));
@@ -498,6 +511,13 @@ class MaxPoolingGradGradOp : public OpKernel {
       OP_REQUIRES(context, ksize_.size() == 4,
                   absl::InvalidArgumentError("Sliding window ksize field must "
                                              "specify 4 dimensions"));
+      OP_REQUIRES(
+          context,
+          ksize_[0] > 0 && ksize_[1] > 0 && ksize_[2] > 0 && ksize_[3] > 0,
+          absl::InvalidArgumentError(absl::StrCat(
+              "Sliding window ksize must be positive. The specified or "
+              "inferred ksize is: ",
+              absl::StrJoin(ksize_, ","))));
       OP_REQUIRES_OK(context, context->GetAttr("strides", &stride_));
       OP_REQUIRES(
           context, stride_.size() == 4,
@@ -545,6 +565,12 @@ class MaxPoolingGradGradOp : public OpKernel {
     OP_REQUIRES(context, ksize.size() == 4,
                 absl::InvalidArgumentError("Sliding window ksize field must "
                                            "specify 4 dimensions"));
+    OP_REQUIRES(
+        context, ksize[0] > 0 && ksize[1] > 0 && ksize[2] > 0 && ksize[3] > 0,
+        absl::InvalidArgumentError(absl::StrCat(
+            "Sliding window ksize must be positive. The specified or "
+            "inferred ksize is: ",
+            absl::StrJoin(ksize, ","))));
     OP_REQUIRES(context, stride.size() == 4,
                 absl::InvalidArgumentError("Sliding window strides field must "
                                            "specify 4 dimensions"));
