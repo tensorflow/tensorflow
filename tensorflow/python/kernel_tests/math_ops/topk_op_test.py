@@ -317,6 +317,16 @@ class TopKTest(test.TestCase):
       self.assertEqual(indices[1, 0], 0)
       self.assertEqual(indices[1, 1], 2)
 
+  def _referenceOrder(self, inputs):
+    # +NaN, then values descending, then -NaN; ties by index.
+    if np.issubdtype(inputs.dtype, np.integer):
+      # For integers, ~x reverses the order without overflow.
+      return np.argsort(~inputs, axis=-1, kind="stable")
+    wide = inputs.astype(np.float64)
+    is_nan = np.isnan(wide)
+    group = np.where(is_nan, np.where(np.signbit(wide), 2, 0), 1)
+    return np.lexsort((np.where(is_nan, 0.0, -wide), group))
+
   def testTopKLargeBatchWithNanMatchesReference(self) -> None:
     # Large enough to be split across several CPU shards. Pinned to CPU: the
     # GPU heap path used for these shapes is not covered by this change.
@@ -330,19 +340,75 @@ class TopKTest(test.TestCase):
     signs = np.where(rng.random((num_rows, num_cols)) < 0.5, -1.0, 1.0)
     inputs[nan_mask] = np.copysign(np.nan, signs[nan_mask])
 
-    # Reference order: +NaN, then values descending, then -NaN; ties by index.
-    is_nan = np.isnan(inputs)
-    group = np.where(is_nan, np.where(np.signbit(inputs), 2, 0), 1)
-    neg_values = np.where(is_nan, 0.0, -inputs)
-    col = np.broadcast_to(np.arange(num_cols), inputs.shape)
-    expected = np.stack(
-        [np.lexsort((col[r], neg_values[r], group[r])) for r in range(num_rows)]
-    )
+    expected = self._referenceOrder(inputs)
 
     with self.cached_session(), ops.device("/cpu:0"):
       for k in (1, 37, num_cols):
         _, indices = self.evaluate(nn_ops.top_k(inputs, k))
         self.assertAllEqual(indices, expected[:, :k])
+
+  def testFullSortMatchesReference(self) -> None:
+    # k == num_cols sorts types of up to 32 bits and larger types differently.
+    rng = np.random.default_rng(1234)
+    num_rows, num_cols = 4, 3000
+    for dtype in (
+        np.float16,
+        dtypes.bfloat16.as_numpy_dtype,
+        np.float32,
+        np.float64,
+    ):
+      # Spans many magnitudes, with many ties.
+      values = np.round(rng.standard_normal((num_rows, num_cols)) * 4)
+      values *= 2.0 ** rng.integers(-10, 10, size=values.shape)
+      special = [np.nan, -np.nan, np.inf, -np.inf, 0.0, -0.0]
+      mask = rng.random(values.shape) < 0.1
+      values[mask] = rng.choice(special, size=mask.sum())
+      self._checkFullSort(values.astype(dtype))
+    for dtype in (
+        np.int8,
+        np.uint8,
+        np.int16,
+        np.uint16,
+        np.int32,
+        np.uint32,
+        np.int64,
+        np.uint64,
+    ):
+      info = np.iinfo(dtype)
+      values = rng.integers(
+          info.min, info.max, (num_rows, num_cols), dtype, endpoint=True
+      )
+      values[:, ::7] = info.min
+      values[:, ::11] = info.max
+      self._checkFullSort(values)
+
+  def testFullSortOrdersDenormalsLikePartialSort(self) -> None:
+    # Denormals tie with zero if the CPU kernels flush them.
+    for dtype, tiny in (
+        (np.float16, 1e-7),
+        (dtypes.bfloat16.as_numpy_dtype, 1e-40),
+        (np.float32, 1e-40),
+        (np.float64, 1e-310),
+    ):
+      inputs = np.array([0, tiny, -tiny, -0.0, 2 * tiny, -1]).astype(dtype)
+      with self.subTest(dtype=dtype):
+        with self.cached_session(), ops.device("/cpu:0"):
+          full, partial = self.evaluate(
+              [nn_ops.top_k(inputs, k).indices for k in (6, 5)]
+          )
+        self.assertAllEqual(full[:5], partial)
+
+  def _checkFullSort(self, inputs) -> None:
+    expected = self._referenceOrder(inputs)
+    with self.subTest(dtype=inputs.dtype):
+      with self.cached_session(), ops.device("/cpu:0"):
+        values, indices = self.evaluate(
+            nn_ops.top_k(inputs, inputs.shape[-1])
+        )
+      self.assertAllEqual(indices, expected)
+      self.assertAllEqual(
+          values, np.take_along_axis(inputs, expected, axis=-1)
+      )
 
   def testTopKNanUnsorted(self) -> None:
     inputs = [np.nan, 3.0, 1.0, np.nan, 2.0, np.nan, 0.5]

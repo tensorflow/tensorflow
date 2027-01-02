@@ -27,6 +27,7 @@ limitations under the License.
 #include <numeric>
 #include <vector>
 
+#include "absl/base/casts.h"
 #include "unsupported/Eigen/CXX11/Tensor"  // from @eigen_archive
 #include "tensorflow/core/framework/op_kernel.h"
 #include "tensorflow/core/framework/register_types.h"
@@ -36,6 +37,11 @@ limitations under the License.
 #include "tensorflow/core/lib/gtl/top_n.h"
 #include "tensorflow/core/platform/macros.h"  // NOLINT(misc-include-cleaner)
 #include "tensorflow/core/util/work_sharder.h"
+
+#if !defined(IS_MOBILE_PLATFORM)
+#include "hwy/contrib/sort/order.h"  // from @highway
+#include "hwy/contrib/sort/vqsort.h"  // from @highway
+#endif  // !defined(IS_MOBILE_PLATFORM)
 
 namespace tensorflow {
 
@@ -153,6 +159,57 @@ EIGEN_ALWAYS_INLINE int NanRank(const T v) {  // NOLINT(misc-include-cleaner)
   return std::signbit(static_cast<double>(v)) ? -1 : 1;
 }
 
+// Maps a value of at most 32 bits to an unsigned integer such that smaller keys
+// come first in the sorted output: +NaN, then values in descending order, then
+// -NaN. Values that tie (see NanRank) have the same key.
+template <typename T>
+EIGEN_ALWAYS_INLINE uint32_t DescendingSortKey(const T v) {
+  static_assert(sizeof(T) <= sizeof(uint32_t));
+  if constexpr (Eigen::NumTraits<T>::IsInteger) {
+    return static_cast<uint32_t>(
+        static_cast<int64_t>(std::numeric_limits<T>::max()) -
+        static_cast<int64_t>(v));
+  } else {
+    const int nan_rank = NanRank(v);
+    if (TF_PREDICT_FALSE(nan_rank != 0)) {
+      return nan_rank > 0 ? 0 : std::numeric_limits<uint32_t>::max();
+    }
+    constexpr uint32_t kSignBit = uint32_t{1} << 31;
+    // Everything that compares equal to zero ties: -0.0, and also denormals if
+    // the thread flushes them to zero.
+    const uint32_t bits =
+        v == T(0) ? 0 : absl::bit_cast<uint32_t>(static_cast<float>(v));
+    // Negative values already have larger bit patterns the further they are
+    // from zero.
+    return (bits & kSignBit) ? bits : bits ^ (kSignBit - 1);
+  }
+}
+
+// Writes the indices that sort `input` in descending order to `indices`. Ties
+// are ordered by index. Sorting the values together with their indices, instead
+// of indices that refer to the values, avoids a cache miss per comparison.
+template <typename T, typename Tidx>
+void SortIndicesDescending(const T* input, int64_t size,
+                           std::vector<uint64_t>& buffer, Tidx* indices) {
+  buffer.resize(size);
+  for (int64_t i = 0; i < size; ++i) {
+    buffer[i] = (uint64_t{DescendingSortKey(input[i])} << 32) |
+                static_cast<uint32_t>(i);
+  }
+  // VQSort does not take advantage of sorted input, which is common.
+  if (!std::is_sorted(buffer.begin(), buffer.end())) {
+#if defined(IS_MOBILE_PLATFORM)
+    // The mobile libraries do not link Highway.
+    std::sort(buffer.begin(), buffer.end());
+#else
+    hwy::VQSort(buffer.data(), buffer.size(), hwy::SortAscending());
+#endif  // defined(IS_MOBILE_PLATFORM)
+  }
+  for (int64_t i = 0; i < size; ++i) {
+    indices[i] = static_cast<Tidx>(static_cast<uint32_t>(buffer[i]));
+  }
+}
+
 }  // namespace
 
 template <typename T, typename Tidx>
@@ -163,6 +220,7 @@ struct TopKFunctor<CPUDevice, T, Tidx> {
       const int64_t num_cols, typename TTypes<T, 2>::Tensor values,
       typename TTypes<Tidx, 2>::Tensor indices) {
     auto SortIndices = [&](int64_t start_batch, int64_t limit_batch) {
+      std::vector<uint64_t> sort_buffer;
       for (int64_t b = start_batch; b < limit_batch; ++b) {
         const T* input_data = &input(b, 0);
         // Both comparators order values descending with the relational
@@ -214,22 +272,28 @@ struct TopKFunctor<CPUDevice, T, Tidx> {
         // of this into indices. Choosing the appropriate minimum k or
         // ratio of k/num_cols will require some experimentation.
         if (k == num_cols) {
-          auto* begin = &indices(b, 0);
-          auto* end = &indices(b, k);
-          // Set the initial array of indices 0 ... k - 1.
-          std::iota(begin, end, 0);
-          // We want an in-place sort, but we can cheat because we're sorting
-          // indices that started out sorted.  First, do a std::sort, which
-          // is notably faster than std::stable_sort.
-          std::sort(begin, end, comp);
-          // Then, for runs of adjacent elements that are equivalent under
-          // `comp` (equal values, or NaNs of the same sign), sort the indices
-          // in those runs in increasing order.
-          for (auto* run_begin = begin; run_begin != end;) {
-            auto* run_end = run_begin + 1;
-            while (run_end != end && !comp(*run_begin, *run_end)) ++run_end;
-            if (run_end - run_begin > 1) std::sort(run_begin, run_end);
-            run_begin = run_end;
+          if constexpr (sizeof(T) <= sizeof(uint32_t)) {
+            // The indices fit into 32 bits, because k is an int.
+            SortIndicesDescending(input_data, num_cols, sort_buffer,
+                                  &indices(b, 0));
+          } else {
+            auto* begin = &indices(b, 0);
+            auto* end = &indices(b, k);
+            // Set the initial array of indices 0 ... k - 1.
+            std::iota(begin, end, 0);
+            // We want an in-place sort, but we can cheat because we're sorting
+            // indices that started out sorted.  First, do a std::sort, which
+            // is notably faster than std::stable_sort.
+            std::sort(begin, end, comp);
+            // Then, for runs of adjacent elements that are equivalent under
+            // `comp` (equal values, or NaNs of the same sign), sort the indices
+            // in those runs in increasing order.
+            for (auto* run_begin = begin; run_begin != end;) {
+              auto* run_end = run_begin + 1;
+              while (run_end != end && !comp(*run_begin, *run_end)) ++run_end;
+              if (run_end - run_begin > 1) std::sort(run_begin, run_end);
+              run_begin = run_end;
+            }
           }
         } else if (k == 1) {
           // A single scan instead of an Eigen `maximum` reduction: the NaN

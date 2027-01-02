@@ -4765,6 +4765,9 @@ tf_kernel_library(
     deps = NN_DEPS + [
         ":gpu_prim_hdrs",
         ":gpu_prim_helpers",
+        "@com_google_absl//absl/base",
+        "@highway//:hwy",
+        "@highway//hwy/contrib/sort:vqsort",
     ],
 )
 
