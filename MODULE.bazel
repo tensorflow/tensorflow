@@ -147,9 +147,9 @@ bazel_dep(name = "libpfm", version = "4.13.0", repo_name = None)
 bazel_dep(name = "rules_ml_toolchain")
 archive_override(
     module_name = "rules_ml_toolchain",
-    integrity = "sha256-VuIdIxMiIjt8o9XWVUYUCScNI0/hkLEOXmKreEQOiKs=",
-    strip_prefix = "rules_ml_toolchain-32f682250b7dec0dcce6fcfcd1b945f07cee9cb2",
-    urls = ["https://github.com/google-ml-infra/rules_ml_toolchain/archive/32f682250b7dec0dcce6fcfcd1b945f07cee9cb2.tar.gz"],
+    integrity = "sha256-GbCXQ5QZccqfF4Rz11wyBgPw8Nk6GFhxmGL7qac0Wbc=",
+    strip_prefix = "rules_ml_toolchain-353654764ca6468093834c9ed900d6b64bf9a52c",
+    urls = ["https://github.com/google-ml-infra/rules_ml_toolchain/archive/353654764ca6468093834c9ed900d6b64bf9a52c.tar.gz"],
 )
 
 bazel_dep(name = "xla", repo_name = "xla")
@@ -455,14 +455,11 @@ register_toolchains("@rules_ml_toolchain//cc:linux_aarch64_linux_aarch64_cuda")
 
 ### Other local config repos
 rocm_configure = use_extension("@xla//third_party/extensions:rocm_configure.bzl", "rocm_configure_ext")
-use_repo(rocm_configure, "config_rocm_hipcc", "local_config_rocm")
+use_repo(rocm_configure, "local_config_rocm")
 
+# Sets up the ROCm distribution from ML_TOOLCHAIN_HIPCC_ROCM_DISTRO_URL/HASH or ROCM_PATH.
 rocm_hermetic = use_extension("@rules_ml_toolchain//extensions:rocm_hermetic_download.bzl", "rocm_hermetic_download_ext")
-
-override_repo(
-    rocm_hermetic,
-    config_rocm_hipcc = "config_rocm_hipcc",
-)
+use_repo(rocm_hermetic, "config_rocm_hipcc", "rocm_hermetic_dist")
 
 tensorrt_configure = use_extension("@xla//third_party/extensions:tensorrt_configure.bzl", "tensorrt_configure_ext")
 use_repo(tensorrt_configure, "local_config_tensorrt")
