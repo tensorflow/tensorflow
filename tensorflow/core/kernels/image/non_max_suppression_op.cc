@@ -98,9 +98,6 @@ static inline void CheckCombinedNMSScoreSizes(OpKernelContext* context,
                                               int num_boxes,
                                               const Tensor& scores) {
   // The shape of 'scores' is [batch_size, num_boxes, num_classes]
-  OP_REQUIRES(context, scores.dims() == 3,
-              absl::InvalidArgumentError(absl::StrCat(
-                  "scores must be 3-D", scores.shape().DebugString())));
   OP_REQUIRES(context, scores.dim_size(1) == num_boxes,
               absl::InvalidArgumentError("scores has incompatible shape"));
 }
@@ -110,10 +107,6 @@ static inline void ParseAndCheckCombinedNMSBoxSizes(OpKernelContext* context,
                                                     int* num_boxes,
                                                     const int num_classes) {
   // The shape of 'boxes' is [batch_size, num_boxes, q, 4]
-  OP_REQUIRES(context, boxes.dims() == 4,
-              absl::InvalidArgumentError(absl::StrCat(
-                  "boxes must be 4-D", boxes.shape().DebugString())));
-
   bool box_check = boxes.dim_size(2) == 1 || boxes.dim_size(2) == num_classes;
   OP_REQUIRES(context, box_check,
               absl::InvalidArgumentError(
@@ -1015,8 +1008,16 @@ class CombinedNonMaxSuppressionOp : public OpKernel {
   void Compute(OpKernelContext* context) override {
     // boxes: [batch_size, num_anchors, q, 4]
     const Tensor& boxes = context->input(0);
+    OP_REQUIRES(
+        context, boxes.dims() == 4,
+        absl::InvalidArgumentError(absl::StrCat("boxes must be 4-D, got shape ",
+                                                boxes.shape().DebugString())));
     // scores: [batch_size, num_anchors, num_classes]
     const Tensor& scores = context->input(1);
+    OP_REQUIRES(
+        context, scores.dims() == 3,
+        absl::InvalidArgumentError(absl::StrCat(
+            "scores must be 3-D, got shape ", scores.shape().DebugString())));
     OP_REQUIRES(context, (boxes.dim_size(0) == scores.dim_size(0)),
                 absl::InvalidArgumentError(
                     "boxes and scores must have same batch size"));
