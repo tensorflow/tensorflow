@@ -1555,6 +1555,33 @@ TEST(ArrayOpsTest, QuantizeAndDequantizeV2_ShapeFn) {
   INFER_ERROR("axis should be at least -1, got -2", op, "?;?;?");
 }
 
+TEST(ArrayOpsTest, QuantizeV2_ShapeFn) {
+  ShapeInferenceTestOp op("QuantizeV2");
+  TF_ASSERT_OK(NodeDefBuilder("test", "QuantizeV2")
+                   .Input("input", 0, DT_FLOAT)
+                   .Input("min_range", 1, DT_FLOAT)
+                   .Input("max_range", 2, DT_FLOAT)
+                   .Attr("T", DT_QINT8)
+                   .Attr("axis", -1)
+                   .Finalize(&op.node_def));
+  INFER_OK(op, "?;?;?", "in0;[];[]");
+  INFER_OK(op, "[1,?,3];[];[]", "in0;in2;in2");
+  INFER_ERROR("Shape must be rank 0 but is rank 1", op, "[1,?,3];[1];[]");
+
+  (*op.node_def.mutable_attr())["axis"].set_i(1);
+  INFER_OK(op, "[1,2,3];[2];[2]", "in0;in2;in2");
+  INFER_ERROR("Shape must be at least rank 2 but is rank 1", op, "[1];[1];[1]");
+
+  (*op.node_def.mutable_attr())["axis"].set_i(-2);
+  INFER_ERROR("axis should be at least -1, got -2", op, "?;?;?");
+
+  (*op.node_def.mutable_attr())["axis"].set_i(2147483647);
+  INFER_ERROR("Axis cannot be >= kint32max value, got 2147483647", op,
+              "[1,1];[1];[1]");
+  INFER_ERROR("Axis cannot be >= kint32max value, got 2147483647", op,
+              "?;[1];[1]");
+}
+
 TEST(ArrayOpsTest, SpaceToBatch_ShapeFn) {
   ShapeInferenceTestOp op("SpaceToBatch");
   op.input_tensors.resize(2);
