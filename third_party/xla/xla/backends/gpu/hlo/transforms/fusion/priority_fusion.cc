@@ -771,6 +771,11 @@ class PriorityFusionQueue {
         });
   }
 
+  struct MultiOutputCandidate {
+    HloInstruction* consumer;
+    absl::Duration exec_time;
+  };
+
   // Computes the priority of a producer that cannot be fused into all of its
   // non-bitcast users. Falls back to Triton multi-output fusion, and gives up
   // if that is not possible either.
@@ -781,18 +786,31 @@ class PriorityFusionQueue {
     // Triton multi-output fusion next.
     return FindPossibleConsumersForTritonMultiOutputFusionAsync(producer).Map(
         [this, producer, fusion_decision](
-            const std::vector<HloInstruction*>& possible_consumers)
+            const std::vector<MultiOutputCandidate>& possible_consumers)
             -> absl::StatusOr<Priority> {
-          if (CanFuseTritonMultiOutputWithSingleUser(producer,
-                                                     possible_consumers)) {
-            ABSL_ASSIGN_OR_RETURN(CombinedGpuPerformanceModel::RunTimes run_times,
-                             combined_gpu_performance_model_.EstimateRunTimes(
-                                 producer, cost_analysis_.get(),
-                                 /*fused_consumers=*/possible_consumers));
+          if (possible_consumers.size() == 1) {
+            const MultiOutputCandidate& candidate = possible_consumers[0];
+            ABSL_ASSIGN_OR_RETURN(
+                EstimateRunTimeData producer_runtime,
+                combined_gpu_performance_model_.EstimateRunTimeForInstruction(
+                    producer, cost_analysis_.get()));
+            ABSL_ASSIGN_OR_RETURN(
+                EstimateRunTimeData consumer_runtime,
+                combined_gpu_performance_model_.EstimateRunTimeForInstruction(
+                    candidate.consumer, cost_analysis_.get()));
+            absl::Duration time_unfused =
+                2 * GpuPerformanceModel::kKernelLaunchOverhead +
+                producer_runtime.exec_time + consumer_runtime.exec_time;
+            absl::Duration time_fused =
+                GpuPerformanceModel::kKernelLaunchOverhead +
+                candidate.exec_time;
             absl::MutexLock lock(preferred_consumer_mutex_);
-            preferred_consumer_[producer] = possible_consumers[0];
-            return run_times.time_unfused - run_times.time_fused;
+            preferred_consumer_[producer] = candidate.consumer;
+            return time_unfused - time_fused;
           }
+          // TODO(b/390559452): If there are several possible consumers to fuse
+          // with, decide which one is best. Also depends on what further
+          // fusions might be possible, needs checking the reachability graph.
           // Don't fuse if we can't fuse in all users.
           if (fusion_process_dump_) {
             absl::MutexLock lock(fusion_process_dump_mutex_);
@@ -955,15 +973,17 @@ class PriorityFusionQueue {
     return std::move(future);
   }
 
-  [[nodiscard]] tsl::Future<FusionDecision> CanFuseTritonAsync(
+  tsl::Future<TiledRunTimeDataOrError> CanFuseTritonAsync(
       HloInstruction* producer, HloInstruction* consumer,
       bool use_multi_output_fusion = false) {
     if (!IsFusible(*producer)) {
-      return FusionDecision::Forbid("the producer is not fusible");
+      return TiledRunTimeDataOrError(
+          FusionDecision::Forbid("the producer is not fusible"));
     }
 
     if (!IsFusible(*consumer)) {
-      return FusionDecision::Forbid("the consumer is not fusible");
+      return TiledRunTimeDataOrError(
+          FusionDecision::Forbid("the consumer is not fusible"));
     }
 
     // Check O(1) Triton eligibility flags before querying `ContainsScan` (which
@@ -971,35 +991,36 @@ class PriorityFusionQueue {
     if (!(IsGenericTritonFusion(*producer) ||
           IsGenericTritonFusion(*consumer) ||
           triton_heroless_fusion_enabled_)) {
-      return FusionDecision::Forbid("triton heroless fusion is not enabled");
+      return TiledRunTimeDataOrError(
+          FusionDecision::Forbid("triton heroless fusion is not enabled"));
     }
 
     if (ContainsScan(*producer, &fusion_info_cache_) &&
         !IsGenericTritonFusion(*producer)) {
-      return FusionDecision::Forbid(
-          "epilogue fusion for a non-Triton scan is not supported");
+      return TiledRunTimeDataOrError(FusionDecision::Forbid(
+          "epilogue fusion for a non-Triton scan is not supported"));
     }
 
     if (ContainsScan(*consumer, &fusion_info_cache_)) {
       if (!IsGenericTritonFusion(*consumer)) {
-        return FusionDecision::Forbid(
-            "producer fusion into a non-Triton scan fusion is not supported");
+        return TiledRunTimeDataOrError(FusionDecision::Forbid(
+            "producer fusion into a non-Triton scan fusion is not supported"));
       }
       if (!AllScansHaveDimSizeAtMost(*consumer, kMaxRowLocalScanDimSize) &&
           !IsCheapNoMemoryProducer(*producer)) {
-        return FusionDecision::Forbid(
+        return TiledRunTimeDataOrError(FusionDecision::Forbid(
             absl::StrCat("producer fusion into scan fusions with a scan "
                          "dimension > ",
-                         kMaxRowLocalScanDimSize, " is not supported"));
+                         kMaxRowLocalScanDimSize, " is not supported")));
       }
     }
 
     if (auto fusion_decision = IsTritonSupported(*producer); !fusion_decision) {
-      return fusion_decision;
+      return TiledRunTimeDataOrError(fusion_decision);
     }
 
     if (auto fusion_decision = IsTritonSupported(*consumer); !fusion_decision) {
-      return fusion_decision;
+      return TiledRunTimeDataOrError(fusion_decision);
     }
 
     // Avoid cases where we'd create a fusion that hit limitations in ptxas
@@ -1008,36 +1029,11 @@ class PriorityFusionQueue {
     if (auto fits_budget = FusionFitsInParameterLimit(
             *consumer, *producer, /*is_consumer_producer_fusion=*/true);
         !fits_budget) {
-      return fits_budget;
+      return TiledRunTimeDataOrError(fits_budget);
     }
 
     return GetTiledRunTimeDataCachedAsync(producer, consumer,
-                                          use_multi_output_fusion)
-        .Map([this, producer, consumer](
-                 const TiledRunTimeDataOrError& tiled_run_time_data_or_error)
-                 -> FusionDecision {
-          if (const auto* fusion_decision =
-                  std::get_if<FusionDecision>(&tiled_run_time_data_or_error)) {
-            return *fusion_decision;
-          }
-
-          const TiledRunTimeData& tiled_run_time_data =
-              std::get<TiledRunTimeData>(tiled_run_time_data_or_error);
-
-          // This is our way to pass the runtime estimate to the
-          // CalculatePriorities() function.
-          // This is somewhat brittle as we currently don't distinguish between
-          // ProducerConsumer fusion where we allow multi-output fusions to be
-          // formed, and ProducerConsumer fusion where we don't allow it. Same
-          // for the `block_level_parameters_cache_` down below. Currently we
-          // only try out multi-output fusion if we cannot fuse into all
-          // consumers, and it is tried last, so the final cached value should
-          // be what we want.
-          combined_gpu_performance_model_.GetCache().Set(
-              *producer, *consumer, tiled_run_time_data.runtime_data.exec_time);
-
-          return FusionDecision::Allow();
-        });
+                                          use_multi_output_fusion);
   }
 
   [[nodiscard]] tsl::Future<FusionDecision> CanFuseAsync(
@@ -1068,9 +1064,23 @@ class PriorityFusionQueue {
     // Otherwise, we'll check if the fusion is supported by the emitter.
     return CanFuseTritonAsync(producer, consumer)
         .Map([this, producer, consumer](
-                 const FusionDecision& can_fuse_triton) -> FusionDecision {
+                 const TiledRunTimeDataOrError& tiled_run_time_data_or_error)
+                 -> FusionDecision {
+          if (const auto* tiled_run_time_data = std::get_if<TiledRunTimeData>(
+                  &tiled_run_time_data_or_error)) {
+            // Pass the single-output runtime estimate to
+            // CalculatePriorities(). Multi-output estimates stay out of this
+            // cache so they cannot overwrite single-output entries.
+            combined_gpu_performance_model_.GetCache().Set(
+                *producer, *consumer,
+                tiled_run_time_data->runtime_data.exec_time);
+            return FusionDecision::Allow();
+          }
+
+          const FusionDecision& can_fuse_triton =
+              std::get<FusionDecision>(tiled_run_time_data_or_error);
           if (IsGenericTritonFusion(*producer) ||
-              IsGenericTritonFusion(*consumer) || can_fuse_triton) {
+              IsGenericTritonFusion(*consumer)) {
             return can_fuse_triton;
           }
 
@@ -1302,7 +1312,7 @@ class PriorityFusionQueue {
     return false;
   }
 
-  [[nodiscard]] tsl::Future<std::vector<HloInstruction*>>
+  [[nodiscard]] tsl::Future<std::vector<MultiOutputCandidate>>
   FindPossibleConsumersForTritonMultiOutputFusionAsync(
       HloInstruction* producer) {
     bool triton_multi_output_fusion_enabled =
@@ -1313,58 +1323,49 @@ class PriorityFusionQueue {
     // The empty results below are spelled out because `return {}` would
     // default-construct an invalid future rather than a ready empty vector.
     if (!triton_multi_output_fusion_enabled) {
-      return std::vector<HloInstruction*>{};
+      return std::vector<MultiOutputCandidate>{};
     }
     // Don't fuse across a root instruction. There are situations when a root
     // instruction is not the last in the computation. Instructions after the
     // root are not necessary dead. They can be inputs to instructions with side
     // effects, like outfeed.
     if (producer == producer->parent()->root_instruction()) {
-      return std::vector<HloInstruction*>{};
+      return std::vector<MultiOutputCandidate>{};
     }
-    std::vector<tsl::Future<HloInstruction*>> candidates;
+    std::vector<tsl::Future<std::optional<MultiOutputCandidate>>> candidates;
     for (HloInstruction* user : producer->users()) {
       if (IsFusibleBitcast(*user)) {
         continue;
       }
       candidates.push_back(
           CanFuseTritonAsync(producer, user, /*use_multi_output_fusion=*/true)
-              .Map([user](const FusionDecision& decision) -> HloInstruction* {
-                return decision ? user : nullptr;
+              .Map([user](const TiledRunTimeDataOrError& result)
+                       -> std::optional<MultiOutputCandidate> {
+                if (const auto* data = std::get_if<TiledRunTimeData>(&result)) {
+                  return MultiOutputCandidate{user,
+                                              data->runtime_data.exec_time};
+                }
+                return std::nullopt;
               }));
     }
 
     // `tsl::JoinFutures` returns an invalid future for an empty span.
     if (candidates.empty()) {
-      return std::vector<HloInstruction*>{};
+      return std::vector<MultiOutputCandidate>{};
     }
     return tsl::JoinFutures(absl::MakeSpan(candidates))
-        .Map([this, producer](const std::vector<HloInstruction*>& results) {
-          std::vector<HloInstruction*> possible_consumers;
-          for (HloInstruction* user : results) {
-            if (user != nullptr &&
-                !OperandReachableFromProducer(producer, user)) {
-              possible_consumers.push_back(user);
+        .Map([this,
+              producer](const std::vector<std::optional<MultiOutputCandidate>>&
+                            results) {
+          std::vector<MultiOutputCandidate> possible_consumers;
+          for (const std::optional<MultiOutputCandidate>& candidate : results) {
+            if (candidate.has_value() &&
+                !OperandReachableFromProducer(producer, candidate->consumer)) {
+              possible_consumers.push_back(*candidate);
             }
           }
           return possible_consumers;
         });
-  }
-
-  FusionDecision CanFuseTritonMultiOutputWithSingleUser(
-      HloInstruction* producer,
-      const std::vector<HloInstruction*>& possible_consumers) {
-    if (possible_consumers.empty()) {
-      return FusionDecision::Forbid("No users to fuse");
-    }
-
-    if (possible_consumers.size() != 1) {
-      // TODO(b/390559452): If there are several possible consumers to fuse
-      // with, decide which one is best. Also depends on what further fusions
-      // might be possible, needs checking the reachability graph.
-      return FusionDecision::Forbid("more than one consumer to fuse with");
-    }
-    return FusionDecision::Allow();
   }
 
   // Records that `producer` cannot be fused into `user`.
