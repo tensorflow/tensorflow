@@ -60,7 +60,6 @@ def _tensorflow_rbe_config(name, os, rocm_version = None, cuda_version = None, c
         remote_rocm_configure(
             name = "%s_config_rocm" % name,
             environ = env,
-            exec_properties = exec_properties,
         )
 
     else:
@@ -91,7 +90,6 @@ def _tensorflow_rbe_win_config(name, python_bin_path, container_name = "windows-
 
     remote_python_configure(
         name = "%s_config_python" % name,
-        exec_properties = exec_properties,
         environ = env,
         platform_constraint = "@%s_config_platform//:platform_constraint" % name,
     )
