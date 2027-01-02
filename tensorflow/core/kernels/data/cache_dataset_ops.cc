@@ -23,7 +23,9 @@ limitations under the License.
 #include <vector>
 
 #include "absl/status/status.h"
+#include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/string_view.h"
 #include "absl/strings/str_format.h"
 #include "tensorflow/core/data/global_shuffle_utils.h"
 #include "tensorflow/core/data/name_utils.h"
@@ -194,6 +196,23 @@ class IteratorRandomAccessCache {
   std::vector<std::vector<Tensor>> cache_;
 };
 
+// Cache shards are written as <prefix>.lockfile, <prefix>.index and
+// <prefix>.data-SSSSS-of-NNNNN, plus ".tempstate" files while a bundle is
+// being written. Anything else that happens to share the prefix belongs to
+// the user and must be left alone.
+static bool IsOwnedCacheFile(const std::string& prefix, const std::string& path) {
+  if (!absl::StartsWith(path, prefix)) {
+    return false;
+  }
+  absl::string_view rest(path);
+  rest.remove_prefix(prefix.size());
+  if (rest == kLockFileSuffix || rest == ".index" ||
+      absl::StartsWith(rest, ".index.tempstate")) {
+    return true;
+  }
+  return absl::StartsWith(rest, ".data-");
+}
+
 class CacheDatasetOp::FileDatasetBase : public DatasetBase {
  public:
   FileDatasetBase(OpKernelContext* ctx, const DatasetBase* input,
@@ -342,6 +361,7 @@ class CacheDatasetOp::FileDatasetBase : public DatasetBase {
     // partial cache gets flushed to disk in files with prefix
     // <filename>_<shard_id> where shard_id is unique for each checkpoint.
     // When all elements have been produced, these shards get coalesced.
+
     class FileWriterIterator : public DatasetIterator<FileDatasetBase> {
      public:
       explicit FileWriterIterator(const Params& params)
@@ -355,7 +375,11 @@ class CacheDatasetOp::FileDatasetBase : public DatasetBase {
 
       ~FileWriterIterator() override {
         mutex_lock l(mu_);
-        if (!iteration_completed_ &&
+        // Only the iterator that created the lockfile owns the shard files.
+        // A concurrent iterator that failed to take the lock must not delete
+        // the writer's files, and a wildcard on filename_ also matches
+        // unrelated files that merely share the same name prefix.
+        if (lockfile_created_ && !iteration_completed_ &&
             !dataset()->env_->FileExists(MetaFilename(filename_)).ok()) {
           LOG(WARNING) << kIncompleteCacheErrorMessage;
 
@@ -371,6 +395,9 @@ class CacheDatasetOp::FileDatasetBase : public DatasetBase {
                          << "* : " << s.ToString();
           }
           for (const std::string& path : cache_files) {
+            if (!IsOwnedCacheFile(filename_, path)) {
+              continue;
+            }
             s = dataset()->env_->DeleteFile(path);
             if (!s.ok() && !absl::IsNotFound(s)) {
               LOG(WARNING) << "Failed to delete " << path << " : "

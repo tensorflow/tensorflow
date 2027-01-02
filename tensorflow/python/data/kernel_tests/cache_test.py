@@ -195,6 +195,36 @@ class FileCacheTest(test_base.DatasetTestBase, parameterized.TestCase):
     self.assertEqual(first_order, second_order)
 
   @combinations.generate(test_base.default_test_combinations())
+  def testIncompleteCacheDoesNotDeleteUnrelatedFiles(self):
+    if not context.executing_eagerly():
+      self.skipTest(
+          "Test requires eager mode for iterators to be deconstructed")
+
+    unrelated = [
+        self.cache_prefix + "_0.txt",
+        self.cache_prefix + "_00000-of-00002.tfrecord",
+    ]
+    for name in unrelated:
+      with open(name, "w") as f:
+        f.write("keep")
+
+    dataset = dataset_ops.Dataset.range(10).cache(self.cache_prefix)
+    get_next = self.getNext(dataset)
+    for _ in range(3):
+      self.evaluate(get_next())
+    del get_next
+    import gc
+
+    gc.collect()
+    if os.name == "nt":
+      import time
+
+      time.sleep(0.1)
+
+    for name in unrelated:
+      self.assertTrue(os.path.exists(name), name)
+
+  @combinations.generate(test_base.default_test_combinations())
   def testCleaningUpCacheFiles(self):
 
     def do_test(i):
