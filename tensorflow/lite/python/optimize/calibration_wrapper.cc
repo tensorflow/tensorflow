@@ -280,7 +280,8 @@ std::string UpdateBufferOffsets(const absl::string_view base_buffer,
 PyObject* AddIntermediateTensors(PyObject* data) {
   char* buf = nullptr;
   Py_ssize_t length;
-  std::unique_ptr<PythonErrorReporter> error_reporter(new PythonErrorReporter);
+  std::unique_ptr<PythonErrorReporter> error_reporter =
+      std::make_unique<PythonErrorReporter>();
   ImportNumpy();
 
   if (ConvertFromPyString(data, &buf, &length) == -1) {
@@ -793,7 +794,8 @@ PyObject* CalibrationWrapper::QuantizeModel(int input_py_type,
     std::string* error_msg) {
   char* buf = nullptr;
   Py_ssize_t length;
-  std::unique_ptr<PythonErrorReporter> error_reporter(new PythonErrorReporter);
+  std::unique_ptr<PythonErrorReporter> error_reporter =
+      std::make_unique<PythonErrorReporter>();
   ImportNumpy();
 
   if (ConvertFromPyString(data, &buf, &length) == -1) {

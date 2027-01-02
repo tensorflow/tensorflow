@@ -48,7 +48,6 @@ cc_library(
         "@com_google_absl//absl/algorithm:container",
         "@com_google_absl//absl/strings",
         "@com_google_absl//absl/strings:str_format",
-        "@com_google_absl//absl/types:optional",
         "@xla//third_party/python_runtime:headers",  # buildcleaner: keep
     ],
 )
