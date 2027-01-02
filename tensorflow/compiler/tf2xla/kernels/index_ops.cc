@@ -50,12 +50,13 @@ void XlaArgMinMaxOp::Compile(XlaOpKernelContext* ctx) {
   OP_REQUIRES_OK(ctx, ctx->ConstantInputAsIntScalar(1, &dim));
 
   const int input_dims = input_shape.dims();
-  const int axis = dim < 0 ? dim + input_dims : dim;
+  const int64_t raw_axis = dim < 0 ? dim + input_dims : dim;
 
-  OP_REQUIRES(ctx, axis >= 0 && axis < input_dims,
+  OP_REQUIRES(ctx, raw_axis >= 0 && raw_axis < input_dims,
               absl::InvalidArgumentError(
                   absl::StrCat("Expected dimension in the range [", -input_dims,
                                ", ", input_dims, "), but got ", dim)));
+  const int axis = static_cast<int>(raw_axis);
   const int64_t axis_size = input_shape.dim_size(axis);
   OP_REQUIRES(ctx, axis_size > 0,
               absl::InvalidArgumentError(
