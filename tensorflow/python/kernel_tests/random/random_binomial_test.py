@@ -154,6 +154,28 @@ class RandomBinomialTest(test.TestCase):
     self.assertAllEqual(expected, self.evaluate(result))
 
   @test_util.run_v2_only
+  def testNanProbsWithIntegerOutput(self):
+    # Integers have no NaN, so an undefined sample has to be reported as -1. It
+    # must not expose the previous contents of the output buffer.
+    counts = np.array([5, 5, 5, 0, 0, 0], dtype=np.float32)
+    probs = np.array([0, 1, float("nan"), -10, 10, float("nan")],
+                     dtype=np.float32)
+    for dt in dtypes.int32, dtypes.int64:
+      rng = stateful_random_ops.Generator.from_seed(12345)
+      expected = np.array([0, 5, -1, 0, 0, 0], dtype=dt.as_numpy_dtype)
+      result = rng.binomial(shape=[6], counts=counts, probs=probs, dtype=dt)
+      self.assertAllEqual(expected, self.evaluate(result))
+      result = stateless_random_ops.stateless_random_binomial(
+          shape=[6], seed=[12, 34], counts=counts, probs=probs, output_dtype=dt)
+      self.assertAllEqual(expected, self.evaluate(result))
+      # Many samples, to also cover the multi-threaded path.
+      result = stateless_random_ops.stateless_random_binomial(
+          shape=[100000], seed=[12, 34], counts=10., probs=float("nan"),
+          output_dtype=dt)
+      self.assertAllEqual(
+          np.full([100000], -1, dt.as_numpy_dtype), self.evaluate(result))
+
+  @test_util.run_v2_only
   def testMomentsForTensorInputs(self):
     try:
       from scipy import stats  # pylint: disable=g-import-not-at-top
