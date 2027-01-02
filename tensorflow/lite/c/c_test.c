@@ -404,7 +404,7 @@ TfLiteStatus TfLiteOpaqueContextReportErrorMacros_EnsureTypesEq_Prepare(
     TfLiteOpaqueDelegate* opaque_delegate, void* data) {
     bool* delegate_prepared = (bool*) data;
     *delegate_prepared = true;
-    TF_LITE_OPAQUE_ENSURE_TYPES_EQ(context, '1', 2);
+    TF_LITE_OPAQUE_ENSURE_TYPES_EQ(context, kTfLiteFloat32, kTfLiteInt32);
     return kTfLiteOk;
 }
 
