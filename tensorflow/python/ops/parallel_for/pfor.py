@@ -63,7 +63,6 @@ from tensorflow.python.ops import math_ops
 from tensorflow.python.ops import nn_ops
 from tensorflow.python.ops import resource_variable_ops
 from tensorflow.python.ops import sparse_ops
-from tensorflow.python.ops import special_math_ops
 from tensorflow.python.ops import tensor_array_ops
 from tensorflow.python.ops import while_loop
 from tensorflow.python.platform import flags
@@ -3606,7 +3605,9 @@ def _convert_einsum(pfor_input: _PforInput, op_type):
       result = xla.einsum(equation=new_equation, a=inputs[0], b=inputs[1])
   else:
     assert op_type == "Einsum"
-    result = special_math_ops.einsum(new_equation, *inputs)
+    # Call the op directly: gradients of generalized traces emit equations like
+    # "a->aa", which the op accepts but `tf.einsum` rejects.
+    result = gen_linalg_ops.einsum(inputs, new_equation)
 
   return wrap(result, True)
 
