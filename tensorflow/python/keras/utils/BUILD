@@ -17,6 +17,7 @@
 #   Contains the Keras Utilities (internal TensorFlow version).
 
 load("@xla//third_party/rules_python/python:defs.bzl", "py_library")
+load("//tensorflow:tensorflow.default.bzl", "tf_py_strict_test")
 
 package(
     # copybara:uncomment default_applicable_licenses = ["//tensorflow:license"],
@@ -253,6 +254,16 @@ py_library(
     type_checking = False,
     deps = [
         "//tensorflow/python/util:tf_decorator_py",
+    ],
+)
+
+tf_py_strict_test(
+    name = "tf_inspect_test",
+    size = "small",
+    srcs = ["tf_inspect_test.py"],
+    deps = [
+        ":tf_inspect",
+        "//tensorflow/python/platform:client_testlib",
     ],
 )
 

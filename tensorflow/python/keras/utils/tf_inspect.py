@@ -209,7 +209,8 @@ def _get_argspec_for_partial(obj):
   no_default = object()
   all_defaults = [no_default] * len(args)
 
-  if defaults:
+  if defaults and args:
+    defaults = defaults[-len(args):]
     all_defaults[-len(defaults):] = defaults
 
   # Fill in default values provided by partial function in all_defaults.
