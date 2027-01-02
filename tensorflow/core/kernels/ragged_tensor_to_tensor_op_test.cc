@@ -539,6 +539,79 @@ TEST_F(RaggedTensorToTensorOpTest, ValuesFewerThanRowPartition) {
   EXPECT_EQ(absl::IsInvalidArgument(RunOpKernel()), true);
 }
 
+TEST_F(RaggedTensorToTensorOpTest,
+       Int32IndexOutputElementCountBeyondIndexRangeRejected) {
+  // The output has 32768 * 32768 * 2 = 2^31 elements, which exceeds the
+  // largest int32 value. The op must reject this before it allocates the
+  // output.
+  BuildRaggedTensorToTensorGraph<int16_t, int32_t>(
+      TensorShape({32768, 32768, 2}),  // shape
+      {"ROW_SPLITS"},                  // row_partition_types
+      ShapeAndValues<int16_t>{TensorShape({1, 2}), {1, 2}},  // values
+      createScalar<int16_t>(0),                              // default_value
+      {createVector<int32_t>({0, 1})}  // row_partition_tensors
+  );
+  EXPECT_TRUE(absl::IsInvalidArgument(RunOpKernel()));
+}
+
+TEST_F(RaggedTensorToTensorOpTest,
+       Int32IndexEmptyOutputTrailingProductSucceeds) {
+  // The output is empty, and the product of the dense dimensions 65536 and
+  // 65536 does not fit in int32. The op must still succeed and return an
+  // empty tensor, as the int64 control does.
+  BuildRaggedTensorToTensorGraph<int32_t, int32_t>(
+      TensorShape({0, 65536, 65536}),  // shape
+      {"ROW_SPLITS", "ROW_SPLITS"},    // row_partition_types
+      createVector<int32_t>({}),       // values
+      createScalar<int32_t>(0),        // default_value
+      {createVector<int32_t>({0}), createVector<int32_t>({0})}  // partitions
+  );
+  TF_ASSERT_OK(RunOpKernel());
+  EXPECT_EQ(GetOutput(0)->NumElements(), 0);
+}
+
+TEST_F(RaggedTensorToTensorOpTest,
+       Int64IndexTrailingProductWithEmptyOutputSucceeds) {
+  // Same shape as the int32 case above. The product fits in int64, so the op
+  // still succeeds and returns an empty tensor.
+  BuildRaggedTensorToTensorGraph<int32_t, int64_t>(
+      TensorShape({0, 65536, 65536}),  // shape
+      {"ROW_SPLITS", "ROW_SPLITS"},    // row_partition_types
+      createVector<int32_t>({}),       // values
+      createScalar<int32_t>(0),        // default_value
+      {createVector<int64_t>({0}), createVector<int64_t>({0})}  // partitions
+  );
+  TF_ASSERT_OK(RunOpKernel());
+  EXPECT_EQ(GetOutput(0)->NumElements(), 0);
+}
+
+TEST_F(RaggedTensorToTensorOpTest,
+       Int32IndexOutputDimensionBeyondIndexRangeRejected) {
+  // The shape input leaves every dimension unknown (-1). The last output
+  // dimension, 2^31, comes from the values shape. The values hold no
+  // elements, so no large buffer is needed. The int32 index type cannot hold
+  // 2^31, so the op must reject the request in CalculateOutputSize, before it
+  // allocates the output.
+  const std::vector<std::string> row_partition_types = {"ROW_SPLITS"};
+  TF_ASSERT_OK(NodeDefBuilder("tested_op", "RaggedTensorToTensor")
+                   .Attr("T", DT_FLOAT)
+                   .Attr("Tindex", DT_INT32)
+                   .Attr("num_row_partition_tensors", 1)
+                   .Attr("row_partition_types", row_partition_types)
+                   .Input(FakeInput(DT_INT32))     // shape
+                   .Input(FakeInput(DT_FLOAT))     // values
+                   .Input(FakeInput(DT_FLOAT))     // default_value
+                   .Input(FakeInput(1, DT_INT32))  // row_partition_tensors
+                   .Finalize(node_def()));
+  TF_ASSERT_OK(InitOp());
+  AddInputFromArray<int32_t>(TensorShape({3}), {-1, -1, -1});  // shape
+  // Shape [0, 2^31]: zero elements, but an inner dimension of 2^31.
+  AddInputFromArray<float>(TensorShape({0, int64_t{1} << 31}), {});  // values
+  AddInputFromArray<float>(TensorShape({}), {0.0f});                 // default
+  AddInputFromArray<int32_t>(TensorShape({1}), {0});  // row_partition_tensors
+  EXPECT_TRUE(absl::IsInvalidArgument(RunOpKernel()));
+}
+
 TEST_F(RaggedTensorToTensorOpTest, ValidRowPartitionControl) {
   BuildRaggedTensorToTensorGraph<float, int32_t>(
       TensorShape({2, 2}),                      // shape

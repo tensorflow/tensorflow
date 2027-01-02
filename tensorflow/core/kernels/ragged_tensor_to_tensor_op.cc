@@ -19,6 +19,7 @@ limitations under the License.
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -187,6 +188,13 @@ class RaggedTensorToTensorBaseOp : public OpKernel {
 
     result->reserve(output_shape_proto.dim_size());
     for (const TensorShapeProto::Dim& dim : output_shape_proto.dim()) {
+      // The size is stored as INDEX_TYPE, so reject a size that would be
+      // narrowed to a different value instead of truncating it.
+      if (dim.size() > std::numeric_limits<INDEX_TYPE>::max()) {
+        return absl::InvalidArgumentError(
+            absl::StrCat("Output dimension size ", dim.size(),
+                         " does not fit in the index type"));
+      }
       // Note that this may be -1 (if dimension size is unknown).
       result->push_back(dim.size());
     }
@@ -440,6 +448,12 @@ class RaggedTensorToTensorBaseOp : public OpKernel {
                       "Row partition tensor ", i, " of type ",
                       RowPartitionTypeToString(row_partition_types_[i]),
                       " has invalid shape ", t.shape().DebugString())));
+      // Partition sizes are read into INDEX_TYPE, so they must fit in it.
+      OP_REQUIRES(context,
+                  t.NumElements() <= std::numeric_limits<INDEX_TYPE>::max(),
+                  absl::InvalidArgumentError(absl::StrCat(
+                      "Row partition tensor ", i, " has ", t.NumElements(),
+                      " elements, which exceeds the index type range")));
     }
 
     INDEX_TYPE first_dimension;
@@ -496,22 +510,35 @@ class RaggedTensorToTensorBaseOp : public OpKernel {
     vector<INDEX_TYPE> output_size;
     OP_REQUIRES_OK(context,
                    CalculateOutputSize(first_dimension, context, &output_size));
-    vector<INDEX_TYPE> multiplier;
-    multiplier.resize(ragged_rank_ + 1);
-
-    multiplier[multiplier.size() - 1] = 1;
-    for (int i = multiplier.size() - 2; i >= 0; --i) {
-      multiplier[i] = multiplier[i + 1] * output_size[i + 1];
-    }
     // Full size of the tensor.
     TensorShape output_shape;
     OP_REQUIRES_OK(context,
                    TensorShapeUtils::MakeShape(output_size, &output_shape));
+    // SetOutput computes element offsets in INDEX_TYPE, so the element count
+    // must fit in INDEX_TYPE. This is checked before anything is allocated.
+    const int64_t num_elements = output_shape.num_elements();
+    OP_REQUIRES(context, num_elements < std::numeric_limits<INDEX_TYPE>::max(),
+                absl::InvalidArgumentError(absl::StrCat(
+                    "Output has ", num_elements,
+                    " elements, which exceeds the index type range")));
+    // The products below are only computed for a non-empty output. Then every
+    // dimension is positive and num_elements fits in INDEX_TYPE, so each
+    // product is at most num_elements. For an empty output, multiplier and
+    // full_size stay zero and are not read.
+    vector<INDEX_TYPE> multiplier;
+    multiplier.resize(ragged_rank_ + 1);
+    INDEX_TYPE full_size = 0;
+    if (num_elements > 0) {
+      multiplier[multiplier.size() - 1] = 1;
+      for (int i = multiplier.size() - 2; i >= 0; --i) {
+        multiplier[i] = multiplier[i + 1] * output_size[i + 1];
+      }
+      full_size = multiplier[0] * output_size[0];
+    }
     Tensor* output_tensor = nullptr;
 
     OP_REQUIRES_OK(context,
                    context->allocate_output(0, output_shape, &output_tensor));
-    const INDEX_TYPE full_size = multiplier[0] * output_size[0];
     if (full_size > 0) {
       vector<INDEX_TYPE> output_index, new_output_index;
       output_index.reserve(nvals);
@@ -532,6 +559,16 @@ class RaggedTensorToTensorBaseOp : public OpKernel {
                   errors::InvalidArgument(
                       "Row partition size (", output_index.size(),
                       ") exceeds the number of values (", nvals, ")"));
+
+      // The INDEX_TYPE loop counter in SetOutput runs up to
+      // output_index.size() and is then incremented once more.
+      OP_REQUIRES(
+          context,
+          static_cast<int64_t>(output_index.size()) <
+              static_cast<int64_t>(std::numeric_limits<INDEX_TYPE>::max()),
+          absl::InvalidArgumentError(
+              absl::StrCat("Row partition size (", output_index.size(),
+                           ") exceeds the index type range")));
 
       SetOutput(context, ragged_rank_, output_index, output_tensor);
     }
@@ -649,6 +686,10 @@ class RaggedTensorToTensorOp : public RaggedTensorToTensorBaseOp<INDEX_TYPE> {
     // Loop through the output_index vector, finding contiguous regions that
     // should be copied.  Once we find the end of a contiguous region, copy it
     // and add any necessary padding (with default_value).
+    // Destination indices are at most the element count divided by
+    // value_element_size (Compute() checked the element count fits in
+    // INDEX_TYPE). The bound checks below are evaluated in int64_t so that
+    // (index + 1) * value_element_size cannot wrap.
     INDEX_TYPE src_start = 0;  // Start of contiguous region (in values)
     INDEX_TYPE dst_start = 0;  // Destination for contiguous region (in output)
     INDEX_TYPE dst_end = 0;    // Destination for contiguous region (in output)
@@ -656,22 +697,23 @@ class RaggedTensorToTensorOp : public RaggedTensorToTensorBaseOp<INDEX_TYPE> {
       // dst_i is the destination where the value at src_i should be copied.
       INDEX_TYPE dst_i = src_i < output_index_size ? output_index[src_i] : -1;
       if (dst_i >= 0) {
-        OP_REQUIRES(
-            context,
-            (dst_i + 1) * value_element_size <= output_tensor->NumElements(),
-            absl::InternalError(absl::StrCat(
-                "Destination index out of bounds: ", dst_i, " vs ",
-                output_tensor->NumElements() / value_element_size)));
+        OP_REQUIRES(context,
+                    (static_cast<int64_t>(dst_i) + 1) * value_element_size <=
+                        output_tensor->NumElements(),
+                    absl::InternalError(absl::StrCat(
+                        "Destination index out of bounds: ", dst_i, " vs ",
+                        output_tensor->NumElements() / value_element_size)));
       }
 
       // If we're still in a contiguous region, then update dst_end go to the
       // next src_i.
       if (dst_i == dst_end) {
         if (src_i < output_index_size) {
-          OP_REQUIRES(context,
-                      (dst_end + 1) * value_element_size <=
-                          output_tensor->NumElements(),
-                      absl::InternalError("Destination index out of bounds."));
+          OP_REQUIRES(
+              context,
+              (static_cast<int64_t>(dst_end) + 1) * value_element_size <=
+                  output_tensor->NumElements(),
+              absl::InternalError("Destination index out of bounds."));
         }
         ++dst_end;
         continue;
@@ -683,7 +725,10 @@ class RaggedTensorToTensorOp : public RaggedTensorToTensorBaseOp<INDEX_TYPE> {
       // (dst_i = -1).
       if (dst_start < dst_end) {
         // Copy the contiguous region.
-        const VALUE_TYPE* src = values_base + src_start * value_element_size;
+        // Source offsets can exceed the element count (values that are
+        // dropped from the output still count), so compute them in int64_t.
+        const VALUE_TYPE* src =
+            values_base + static_cast<int64_t>(src_start) * value_element_size;
         VALUE_TYPE* dst = output_base + dst_start * value_element_size;
         INDEX_TYPE nvals = (dst_end - dst_start) * value_element_size;
         copy_array<VALUE_TYPE, INDEX_TYPE>(dst, src, nvals);
@@ -697,7 +742,8 @@ class RaggedTensorToTensorOp : public RaggedTensorToTensorBaseOp<INDEX_TYPE> {
       }
       if (dst_i > dst_end) {
         OP_REQUIRES(context,
-                    dst_i * value_element_size <= output_tensor->NumElements(),
+                    static_cast<int64_t>(dst_i) * value_element_size <=
+                        output_tensor->NumElements(),
                     absl::InternalError("Destination index out of bounds."));
         if (default_value_tensor.NumElements() == 1) {
           std::fill(output_base + dst_end * value_element_size,
@@ -721,10 +767,11 @@ class RaggedTensorToTensorOp : public RaggedTensorToTensorBaseOp<INDEX_TYPE> {
       } else {
         // src_i should be copied -- include it in the contiguous region.
         if (src_i < output_index_size) {
-          OP_REQUIRES(context,
-                      (dst_end + 1) * value_element_size <=
-                          output_tensor->NumElements(),
-                      absl::InternalError("Destination index out of bounds."));
+          OP_REQUIRES(
+              context,
+              (static_cast<int64_t>(dst_end) + 1) * value_element_size <=
+                  output_tensor->NumElements(),
+              absl::InternalError("Destination index out of bounds."));
         }
         src_start = src_i;
         dst_start = dst_end;
