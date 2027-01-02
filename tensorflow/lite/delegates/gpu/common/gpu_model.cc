@@ -250,11 +250,9 @@ absl::Status ReserveGraphTensors(const CreateGpuModelInfo& create_info,
       tensor_desc = TensorDescriptor{data_type, storage_type, layout};
       RETURN_IF_ERROR(
           tensor_desc.UpdateToSupportedStorageType(gpu_info, shape));
-      if (gpu_info.IsApiMetal() &&
+      if (gpu_info.SupportsMetalBufferBackedTexture2d() &&
           storage_type == TensorStorageType::TEXTURE_2D) {
-        if (!(gpu_info.IsApple() && gpu_info.apple_info.IsFamilyApple1())) {
-          tensor_desc.SetUseBufferForWriteOnlyTexture2d(true);
-        }
+        tensor_desc.SetUseBufferForWriteOnlyTexture2d(true);
       }
     }
     tensor_desc.SetBHWCShape(shape);

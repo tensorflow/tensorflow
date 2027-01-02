@@ -45,6 +45,7 @@ limitations under the License.
 #include "tensorflow/lite/delegates/gpu/metal/buffer_convert.h"
 #include "tensorflow/lite/delegates/gpu/metal/common.h"
 #include "tensorflow/lite/delegates/gpu/metal/inference_context.h"
+#include "tensorflow/lite/delegates/gpu/metal/metal_device.h"
 #include "tensorflow/lite/delegates/gpu/metal/metal_spatial_tensor.h"
 #include "tensorflow/lite/kernels/kernel_util.h"
 #include "tensorflow/lite/minimal_logging.h"
@@ -342,10 +343,8 @@ class Delegate {
       tensor->delegate = &delegate_;
     }
 
-    auto utf8_name = [[metal_device_ name] UTF8String];
-    const std::string device_name = utf8_name != nil ? utf8_name : "";
-    GpuInfo gpu_info;
-    GetGpuInfoFromDeviceDescription(device_name, GpuApi::kMetal, &gpu_info);
+    MetalDevice metal_device(metal_device_);
+    const GpuInfo& gpu_info = metal_device.GetInfo();
     size_t storage_type_size;
     CalculationsPrecision precision;
     if (options_.allow_precision_loss) {
