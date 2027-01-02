@@ -81,6 +81,14 @@ single_version_override(
 bazel_dep(name = "jsoncpp", version = "1.9.6.bcr.2", repo_name = "jsoncpp_git")
 bazel_dep(name = "rules_apple", version = "4.3.3", repo_name = "build_bazel_rules_apple")
 bazel_dep(name = "google_benchmark", version = "1.9.4", repo_name = "com_google_benchmark")
+# google/benchmark removed include/benchmark/registration.h in 1.9.5, but
+# tensorflow/core/tpu/kernels:tpu_dummy_input_op_test still includes it.
+# Version resolution currently selects 1.9.5 (a transitive requirement), so
+# hold the graph at 1.9.4; otherwise the Windows build fails on that include.
+single_version_override(
+    module_name = "google_benchmark",
+    version = "1.9.4",
+)
 bazel_dep(name = "rules_foreign_cc", version = "0.15.1")
 bazel_dep(name = "rules_proto", version = "7.1.0")
 bazel_dep(name = "zstd", version = "1.5.7", repo_name = "net_zstd")
@@ -115,7 +123,7 @@ single_version_override(
     version = "1.18.0",
 )
 
-bazel_dep(name = "fuzztest", version = "20250805.0", dev_dependency = True, repo_name = "com_google_fuzztest")
+bazel_dep(name = "fuzztest", version = "20260629.0", dev_dependency = True, repo_name = "com_google_fuzztest")
 
 bazel_dep(name = "gflags", version = "2.2.2", repo_name = "com_github_gflags_gflags")
 bazel_dep(name = "snappy", version = "1.2.2.bcr.3")
