@@ -720,6 +720,7 @@ cuda_py_strict_test(
     tags = ["prefer-sm70"],
     deps = [
         "//tensorflow/python/eager:context",
+        "//tensorflow/python/eager:def_function",
         "//tensorflow/python/framework:config",
         "//tensorflow/python/framework:constant_op",
         "//tensorflow/python/framework:errors",
