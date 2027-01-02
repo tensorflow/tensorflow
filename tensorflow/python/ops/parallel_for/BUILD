@@ -287,6 +287,7 @@ cuda_py_strict_test(
         "//tensorflow/python/ops:clip_ops",
         "//tensorflow/python/ops:linalg_ops",
         "//tensorflow/python/ops:math_ops",
+        "//tensorflow/python/ops:math_ops_gen",
         "//tensorflow/python/ops:nn",
         "//tensorflow/python/ops:random_ops",
         "//tensorflow/python/ops:special_math_ops",

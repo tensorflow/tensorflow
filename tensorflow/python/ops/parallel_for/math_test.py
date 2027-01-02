@@ -25,6 +25,7 @@ from tensorflow.python.framework import tensor
 from tensorflow.python.framework import test_util
 from tensorflow.python.ops import array_ops
 from tensorflow.python.ops import clip_ops
+from tensorflow.python.ops import gen_math_ops
 from tensorflow.python.ops import linalg_ops
 from tensorflow.python.ops import math_ops
 from tensorflow.python.ops import nn
@@ -305,6 +306,24 @@ class MathTest(PForTestCase, parameterized.TestCase):
             # pylint: enable=cell-var-from-loop
 
             self._test_loop_fn(loop_fn, 2)
+
+  @parameterized.product(adj_x=(False, True), adj_y=(False, True))
+  def test_batch_matmul_rank_two(self, adj_x, adj_y):
+    # Exercise BatchMatMul directly. math_ops.matmul selects a different op.
+    x_shape = [2, 4, 3] if adj_x else [2, 3, 4]
+    y_shape = [2, 5, 4] if adj_y else [2, 4, 5]
+    x = array_ops.reshape(math_ops.range(24, dtype=dtypes.float32), x_shape)
+    y = array_ops.reshape(math_ops.range(40, dtype=dtypes.float32), y_shape)
+
+    def loop_fn(i):
+      return gen_math_ops.batch_mat_mul(
+          array_ops.gather(x, i),
+          array_ops.gather(y, i),
+          adj_x=adj_x,
+          adj_y=adj_y,
+      )
+
+    self._test_loop_fn(loop_fn, 2)
 
   def test_batch_matmul(self):
     for tr_a in (True, False):
