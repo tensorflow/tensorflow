@@ -189,6 +189,29 @@ class CholeskyOpTest(test.TestCase):
         math_ops.reduce_all(math_ops.reduce_all(math_ops.is_nan(chol_lower))))
     self.assertTrue(all_nan)
 
+  @test_util.run_v2_only
+  def testNotInvertibleCpuUpperTriangleIsZero(self):
+    # The failure branch must define every element of the output. Its strictly
+    # upper triangle used to keep whatever memory the allocator returned.
+    rng = np.random.RandomState(0)
+    upper = np.triu_indices(3, 1)
+    lower = np.tril_indices(3)
+    with ops.device('/CPU:0'):
+      for trial in range(100):
+        base = rng.standard_normal([4, 3, 3]).astype(np.float32)
+        # Negative definite by construction, so the factorization always fails.
+        x = constant_op.constant(
+            -np.matmul(base, np.swapaxes(base, -1, -2)) -
+            np.eye(3, dtype=np.float32))
+        # Free a tensor with a known value so the allocator may reuse its
+        # memory for the output of the next call.
+        sentinel = array_ops.fill([4, 3, 3], np.float32(1000.0 + trial))
+        sentinel.numpy()
+        del sentinel
+        chol = linalg_ops.cholesky(x).numpy()
+        self.assertAllEqual(chol[..., upper[0], upper[1]], np.zeros([4, 3]))
+        self.assertTrue(np.all(np.isnan(chol[..., lower[0], lower[1]])))
+
   @test_util.run_in_graph_and_eager_modes(use_gpu=True)
   def testEmpty(self):
     self._verifyCholesky(np.empty([0, 2, 2]))
