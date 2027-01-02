@@ -203,6 +203,22 @@ class TfInspectTest(test.TestCase):
 
     self.assertEqual(argspec, tf_inspect.getargspec(partial_func))
 
+  def testGetArgSpecOnPartialPositionalPrunesDefaults(self):
+    """Tests getargspec when bound positional args prune default values."""
+
+    def sample(a=1, b=2, c=3):
+      return a, b, c
+
+    partial_func = functools.partial(sample, 10, 20)
+    argspec = tf_inspect.ArgSpec(
+        args=['c'], varargs=None, keywords=None, defaults=(3,))
+    self.assertEqual(argspec, tf_inspect.getargspec(partial_func))
+
+    all_bound = functools.partial(sample, 10, 20, 30)
+    all_bound_argspec = tf_inspect.ArgSpec(
+        args=[], varargs=None, keywords=None, defaults=None)
+    self.assertEqual(all_bound_argspec, tf_inspect.getargspec(all_bound))
+
   def testGetArgSpecOnPartialKeywordArgument(self):
     """Tests getargspec on partial function that prunes some arguments."""
 
