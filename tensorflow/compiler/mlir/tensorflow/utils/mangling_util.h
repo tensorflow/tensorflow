@@ -46,8 +46,11 @@ std::string MangleShape(const TensorShapeProto& shape);
 absl::Status DemangleShape(absl::string_view str, TensorShapeProto* proto);
 
 // Return a TensorProto mangled as a string.
+// `tensor_content` is written in little-endian byte order regardless of the
+// host, so the mangled string is portable across architectures.
 std::string MangleTensor(const TensorProto& tensor);
-// Demangle a string mangled with MangleTensor.
+// Demangle a string mangled with MangleTensor. `tensor_content` in the result
+// is in host byte order.
 absl::Status DemangleTensor(absl::string_view str, TensorProto* proto);
 
 // Return a DataType mangled as a string.

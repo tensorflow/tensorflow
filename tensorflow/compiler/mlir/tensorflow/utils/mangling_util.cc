@@ -18,6 +18,7 @@ limitations under the License.
 #include <cstring>
 #include <string>
 
+#include "absl/log/log.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "tensorflow/compiler/mlir/tensorflow/utils/parse_text_proto.h"
@@ -26,7 +27,9 @@ limitations under the License.
 #include "tensorflow/core/framework/types.h"
 #include "tensorflow/core/ir/importexport/mangling.h"
 #include "tensorflow/core/lib/core/errors.h"
+#include "tensorflow/core/platform/byte_order.h"
 #include "tensorflow/core/platform/protobuf.h"
+#include "tensorflow/core/util/tensor_bundle/byte_swap_tensor.h"
 
 namespace tensorflow {
 namespace mangling_util {
@@ -38,6 +41,18 @@ const char kAttributePrefix[] = "tf.";
 const char kDataTypePrefix[] = "tfdtype$";
 const char kTensorShapePrefix[] = "tfshape$";
 const char kTensorPrefix[] = "tftensor$";
+
+// `tensor_content` of a mangled TensorProto (e.g. the payload of
+// #tf_type<tensor_proto : "...">) is always stored in little-endian byte
+// order, so that MLIR text and bytecode containing such attributes mean the
+// same thing on every host. In memory, TensorProto::tensor_content follows the
+// TensorFlow convention of host byte order, so on big-endian hosts the bytes
+// are swapped when mangling and demangling. On little-endian hosts this is a
+// no-op.
+bool NeedsByteSwap(const TensorProto& tensor) {
+  return !port::kLittleEndian && !tensor.tensor_content().empty() &&
+         IsByteSwappable(tensor.dtype());
+}
 
 }  // namespace
 
@@ -75,11 +90,25 @@ absl::Status DemangleShape(absl::string_view str, TensorShapeProto* proto) {
 }
 
 std::string MangleTensor(const TensorProto& tensor) {
+  if (NeedsByteSwap(tensor)) {
+    TensorProto little_endian_tensor = tensor;
+    absl::Status status = ByteSwapTensorProto(&little_endian_tensor);
+    if (status.ok()) {
+      return absl::StrCat(kTensorPrefix,
+                          PrintShortTextProto(little_endian_tensor));
+    }
+    LOG(ERROR) << "Failed to byte-swap TensorProto to little-endian: "
+               << status;
+  }
   return absl::StrCat(kTensorPrefix, PrintShortTextProto(tensor));
 }
 
 absl::Status DemangleTensor(absl::string_view str, TensorProto* proto) {
-  return ParseTextProto(str, kTensorPrefix, proto);
+  TF_RETURN_IF_ERROR(ParseTextProto(str, kTensorPrefix, proto));
+  if (NeedsByteSwap(*proto)) {
+    TF_RETURN_IF_ERROR(ByteSwapTensorProto(proto));
+  }
+  return absl::OkStatus();
 }
 
 std::string MangleDataType(const DataType& dtype) {
