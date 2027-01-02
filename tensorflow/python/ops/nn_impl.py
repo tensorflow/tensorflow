@@ -2141,6 +2141,19 @@ def _compute_sampled_logits(weights,
     true_logits += true_b
     sampled_logits += sampled_b
 
+    if subtract_log_q:
+      # Subtract log of Q(l), prior probability that l appears in sampled.
+      # The candidate samplers return float32 expected counts. Take the log
+      # before casting so that small counts keep their precision in float16.
+      true_log_q = math_ops.log(true_expected_count)
+      sampled_log_q = math_ops.log(sampled_expected_count)
+      if true_log_q.dtype != true_logits.dtype:
+        true_log_q = math_ops.cast(true_log_q, true_logits.dtype)
+      if sampled_log_q.dtype != sampled_logits.dtype:
+        sampled_log_q = math_ops.cast(sampled_log_q, sampled_logits.dtype)
+      true_logits -= true_log_q
+      sampled_logits -= sampled_log_q
+
     if remove_accidental_hits:
       acc_hits = candidate_sampling_ops.compute_accidental_hits(
           labels, sampled, num_true=num_true)
@@ -2156,19 +2169,29 @@ def _compute_sampled_logits(weights,
       sampled_logits_shape = array_ops.concat(
           [array_ops.shape(labels)[:1],
            array_ops.expand_dims(num_sampled, 0)], 0)
-      if sampled_logits.dtype != acc_weights.dtype:
-        acc_weights = math_ops.cast(acc_weights, sampled_logits.dtype)
-      sampled_logits += gen_sparse_ops.sparse_to_dense(
-          sparse_indices,
-          sampled_logits_shape,
-          acc_weights,
-          default_value=0.0,
-          validate_indices=False)
-
-    if subtract_log_q:
-      # Subtract log of Q(l), prior probability that l appears in sampled.
-      true_logits -= math_ops.log(true_expected_count)
-      sampled_logits -= math_ops.log(sampled_expected_count)
+      if sampled_logits.dtype in (dtypes.float16, dtypes.bfloat16):
+        acc_mask = gen_sparse_ops.sparse_to_dense(
+            sparse_indices,
+            sampled_logits_shape,
+            True,
+            default_value=False,
+            validate_indices=False)
+        # Replace the accidental hits with the lowest finite value instead of
+        # adding it. Casting -FLT_MAX to float16 or bfloat16 overflows to -inf,
+        # and in float16 adding -65504 to a logit of -16 or lower also
+        # overflows to -inf, which makes the losses NaN.
+        acc_fill = constant_op.constant(
+            sampled_logits.dtype.min, dtype=sampled_logits.dtype)
+        sampled_logits = array_ops.where_v2(acc_mask, acc_fill, sampled_logits)
+      else:
+        if sampled_logits.dtype != acc_weights.dtype:
+          acc_weights = math_ops.cast(acc_weights, sampled_logits.dtype)
+        sampled_logits += gen_sparse_ops.sparse_to_dense(
+            sparse_indices,
+            sampled_logits_shape,
+            acc_weights,
+            default_value=0.0,
+            validate_indices=False)
 
     # Construct output logits and labels. The true labels/logits start at col 0.
     out_logits = array_ops.concat([true_logits, sampled_logits], 1)
