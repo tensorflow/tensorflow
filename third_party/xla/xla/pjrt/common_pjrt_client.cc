@@ -2442,19 +2442,20 @@ CommonPjRtClient::CreateBufferFromExternalWrite(
 
   Future<> write_done = cb(raw_buffer);
   // Keep the memory alive until the external write has finished, even if the
-  // returned buffer is deleted first.
+  // returned buffer is deleted first. Drop the extra reference before resolving
+  // the promise: an inline waiter may delete the buffer and reuse its memory.
   write_done.OnReady(
       [raw_buffer = std::move(raw_buffer),
        allocation_event = std::move(allocation_event),
        definition_event_promise =
            std::move(definition_event_promise)](absl::Status status) mutable {
+        raw_buffer.reset();
         if (!status.ok()) {
           definition_event_promise.SetError(std::move(status));
           return;
         }
         PjRtDeviceEventPtr alloc_ptr = allocation_event.ptr();
-        alloc_ptr.AndThen([raw_buffer = std::move(raw_buffer),
-                           allocation_event = std::move(allocation_event),
+        alloc_ptr.AndThen([allocation_event = std::move(allocation_event),
                            definition_event_promise =
                                std::move(definition_event_promise)]() mutable {
           if (std::optional<absl::Status> error =
@@ -7816,6 +7817,8 @@ CommonPjRtBufferImpl::DonateToExternalWrite(
                                     definition_event_promise =
                                         std::move(definition_event_promise),
                                     status = std::move(status)]() mutable {
+          // Drop the extra reference before notifying inline waiters.
+          raw_buffer.reset();
           if (!status.ok()) {
             definition_event_promise.SetError(std::move(status));
             return;

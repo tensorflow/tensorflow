@@ -582,6 +582,80 @@ TEST(ExternalBufferAccessTest,
   write_promise.Set();
 }
 
+class ExternalWriteReleaseTest
+    : public testing::TestWithParam<std::tuple<bool, absl::Status>> {};
+
+TEST_P(ExternalWriteReleaseTest, DeleteInReadyCallbackReleasesAllocation) {
+  // Track the one allocation made for the external write.
+  class SingleBufferAllocator final : public HostMemoryAllocator {
+   public:
+    OwnedPtr Allocate(size_t size, const AllocateOptions&) override {
+      if (size == 0 || size > sizeof(data_) ||
+          in_use_.exchange(true, std::memory_order_acq_rel)) {
+        return nullptr;
+      }
+      auto release = [](void*, void* arg) {
+        auto* in_use = static_cast<std::atomic<bool>*>(arg);
+        in_use->store(false, std::memory_order_release);
+      };
+      return OwnedPtr(data_, Deleter{.deleter = release, .arg = &in_use_});
+    }
+
+    bool in_use() const { return in_use_.load(std::memory_order_acquire); }
+
+   private:
+    std::atomic<bool> in_use_ = false;
+    alignas(64) uint8_t data_[64] = {};
+  };
+
+  CpuClientOptions options;
+  options.host_memory_allocator_factory = [](HostMemoryAllocator::Options) {
+    return std::make_unique<SingleBufferAllocator>();
+  };
+  ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
+                       GetXlaPjrtCpuClient(std::move(options)));
+  auto* allocator =
+      absl::down_cast<SingleBufferAllocator*>(client->GetHostMemoryAllocator());
+  ASSERT_OK_AND_ASSIGN(
+      PjRtMemorySpace * memory_space,
+      client->addressable_devices()[0]->default_memory_space());
+  const auto& [donate, write_status] = GetParam();
+  const Shape shape = ShapeUtil::MakeShape(S32, {4});
+  auto [write_promise, write_future] = MakePromise();
+  std::unique_ptr<PjRtBuffer> buffer;
+  if (donate) {
+    ASSERT_OK_AND_ASSIGN(
+        auto src, client->CreateUninitializedBuffer(shape, memory_space));
+    ASSERT_OK_AND_ASSIGN(
+        buffer, src->DonateToExternalWrite(
+                    [&](PjRtRawBufferRef, Future<>) { return write_future; }));
+  } else {
+    ASSERT_OK_AND_ASSIGN(buffer,
+                         client->CreateBufferFromExternalWrite(
+                             shape, memory_space,
+                             [&](PjRtRawBufferRef) { return write_future; }));
+  }
+  ASSERT_TRUE(allocator->in_use());
+
+  // A waiter can run inline and need the memory for another allocation.
+  auto [checked, done] = MakePromise();
+  buffer->GetReadyFuture().OnReady(
+      [&, checked = std::move(checked)](absl::Status status) mutable {
+        EXPECT_EQ(status, write_status);
+        buffer->Delete();
+        EXPECT_FALSE(allocator->in_use());
+        checked.Set();
+      });
+  write_promise.Set(write_status);
+  EXPECT_OK(done.Await());
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    FreshOrDonated, ExternalWriteReleaseTest,
+    testing::Combine(testing::Bool(),
+                     testing::Values(absl::OkStatus(),
+                                     absl::CancelledError("cancelled"))));
+
 TEST(ExternalBufferAccessTest,
      RawBufferUsageWaitsForDefinitionAndDelaysDonatingExecute) {
   ASSERT_OK_AND_ASSIGN(std::unique_ptr<PjRtClient> client,
