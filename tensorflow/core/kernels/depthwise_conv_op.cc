@@ -69,6 +69,13 @@ bool UseCudnnWith16BitFloat(OpKernelContext* ctx, DataType dtype) {
   return false;
 }
 
+// Returns true if the product of the non-negative sizes 'a' and 'b' fits in
+// int32_t. The check divides instead of multiplying so that it cannot
+// overflow.
+static bool ProductFitsInt32(int64_t a, int64_t b) {
+  return a == 0 || b <= std::numeric_limits<int32_t>::max() / a;
+}
+
 // Computes the vectorized product of 'input_buffer' and 'filter' and stores
 // result in 'output' at location specified by 'out_r' and 'out_c'.
 //
@@ -203,9 +210,9 @@ struct LaunchDepthwiseConvOp<CPUDevice, T> {
                      int64_t start, int64_t limit) {
       static const int64_t kPacketSize = (sizeof(Packet) / sizeof(T));
       const int64_t input_image_size =
-          args.in_rows * args.in_cols * args.in_depth;
+          static_cast<int64_t>(args.in_rows) * args.in_cols * args.in_depth;
       const int64_t output_image_size =
-          args.out_rows * args.out_cols * args.out_depth;
+          static_cast<int64_t>(args.out_rows) * args.out_cols * args.out_depth;
       const int64_t filter_spatial_size = args.filter_rows * args.filter_cols;
       const int64_t padded_filter_inner_dim_size =
           ((args.out_depth + kPacketSize - 1) / kPacketSize) * kPacketSize;
@@ -240,7 +247,8 @@ struct LaunchDepthwiseConvOp<CPUDevice, T> {
       }
     };
 
-    const int64_t total_shards = args.batch * args.out_rows;
+    const int64_t total_shards =
+        static_cast<int64_t>(args.batch) * args.out_rows;
 
     // Empirically tested to give reasonable performance boosts at batch size 1
     // without reducing throughput at batch size 32.
@@ -378,11 +386,21 @@ class DepthwiseConv2dNativeOp : public BinaryOp<T> {
                     "input and filter must have the same depth: ", in_depth,
                     " vs ", filter.dim_size(2))));
 
-    // The last dimension for filter is depth multiplier.
-    const int32_t depth_multiplier = filter.dim_size(3);
+    // The last dimension for filter is depth multiplier. It is kept as int64_t
+    // until the output depth has been checked.
+    const int64_t depth_multiplier_raw = filter.dim_size(3);
 
-    // The output depth is input depth x depth multiplier
-    const int32_t out_depth = in_depth * depth_multiplier;
+    // The output depth is in_depth * depth_multiplier, computed as int64_t.
+    // The output depth and the depth multiplier are stored as int32_t locals
+    // and in DepthwiseArgs, so a product above the int32_t maximum is rejected
+    // here, before it is narrowed. Without this check the product wraps when
+    // it is narrowed, the wrapped depth is passed to the output shape
+    // computation, and the op returns a tensor of the wrong shape.
+    OP_REQUIRES(context, ProductFitsInt32(in_depth, depth_multiplier_raw),
+                absl::InvalidArgumentError("Output depth too large"));
+    const int32_t depth_multiplier = static_cast<int32_t>(depth_multiplier_raw);
+    const int32_t out_depth =
+        static_cast<int32_t>(in_depth * depth_multiplier_raw);
 
     const int64_t input_rows_raw = GetTensorDim(input, data_format_, 'H');
     OP_REQUIRES(
@@ -400,8 +418,13 @@ class DepthwiseConv2dNativeOp : public BinaryOp<T> {
     const int32_t input_cols = static_cast<int32_t>(input_cols_raw);
     const int32_t filter_cols = filter.dim_size(1);
 
-    // The first dimension for input is batch.
-    const int32_t batch = input.dim_size(0);
+    // The first dimension for input is batch. It is stored as an int32_t local
+    // and in DepthwiseArgs, so a batch size above the int32_t maximum is
+    // rejected here, before it is narrowed.
+    const int64_t batch_raw = input.dim_size(0);
+    OP_REQUIRES(context, batch_raw <= std::numeric_limits<int32_t>::max(),
+                absl::InvalidArgumentError("Batch size too large"));
+    const int32_t batch = static_cast<int32_t>(batch_raw);
 
     int64_t out_rows = 0, out_cols = 0, pad_top = 0, pad_bottom = 0,
             pad_left = 0, pad_right = 0;
@@ -429,6 +452,22 @@ class DepthwiseConv2dNativeOp : public BinaryOp<T> {
          FastBoundsCheck(out_shape.num_elements(),
                          std::numeric_limits<int32_t>::max())),
         absl::InvalidArgumentError("Output elements too large for GPU kernel"));
+
+    // When the output is non-empty, the kernels read these values from
+    // DepthwiseArgs, and the shard code forms filter_rows * filter_cols as an
+    // int32_t product. Values that wrap here would reach DepthwiseArgs and the
+    // per-shard input buffer, which is sized from the output depth and the
+    // filter size. An empty output returns before any kernel runs, so these
+    // checks are made only when the output is non-empty.
+    if (out_shape.num_elements() != 0) {
+      OP_REQUIRES(context,
+                  ProductFitsInt32(filter.dim_size(0), filter.dim_size(1)),
+                  absl::InvalidArgumentError("Filter spatial size too large"));
+      OP_REQUIRES(context, out_rows <= std::numeric_limits<int32_t>::max(),
+                  absl::InvalidArgumentError("Output rows too large"));
+      OP_REQUIRES(context, out_cols <= std::numeric_limits<int32_t>::max(),
+                  absl::InvalidArgumentError("Output cols too large"));
+    }
 
     Tensor* output = nullptr;
     OP_REQUIRES_OK(context, context->allocate_output(0, out_shape, &output));

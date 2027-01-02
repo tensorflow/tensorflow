@@ -278,7 +278,8 @@ struct DepthwiseInputCopyOp {
       // when 'depth_multiplier' > kPacketSize.
       const int64_t dm_vectorized_size = (kDepth / kPacketSize) * kPacketSize;
 
-      const int64_t col_step = args.in_cols * args.in_depth;
+      const int64_t col_step =
+          static_cast<int64_t>(args.in_cols) * args.in_depth;
       const int64_t step = args.in_depth;
       const auto start = in_c_start * step;
       const auto* in_col = input + in_r_start * col_step;
@@ -315,7 +316,8 @@ struct DepthwiseInputCopyOp {
         }
       }
     } else if (kDepth == 1) {
-      const int64_t col_step = args.in_cols * args.in_depth;
+      const int64_t col_step =
+          static_cast<int64_t>(args.in_cols) * args.in_depth;
       const int64_t step = args.in_depth;
       const auto start = in_c_start * step;
       const auto* in_col = input + in_r_start * col_step;
