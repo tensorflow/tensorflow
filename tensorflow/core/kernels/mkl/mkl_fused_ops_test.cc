@@ -852,6 +852,81 @@ TEST_F(FilterCacheTest, Conv2DFilterCacheTest) {
   Run<float>(DT_FLOAT, image, filter, expected, true);
 }
 
+// A depthwise convolution without a bias and a regular convolution with a bias
+// must not share a cached oneDNN primitive. With one channel and 1x1 filters
+// their dims used to produce the same cache key, so whichever ran second reused
+// the other's primitive and failed to create a reorder.
+// https://github.com/tensorflow/tensorflow/issues/130904
+class MklConvPrimitiveCacheKeyTest : public OpsTestBase {
+ protected:
+  void RunDepthwiseConv(const Tensor& image, const Tensor& filter,
+                        const Tensor& expected) {
+    inputs_.clear();
+    TF_EXPECT_OK(
+        NodeDefBuilder("depthwise_conv", "_MklNativeDepthwiseConv2dNative")
+            .Input(FakeInput(DT_FLOAT))
+            .Input(FakeInput(DT_FLOAT))
+            .Attr("T", DT_FLOAT)
+            .Attr("strides", {1, 1, 1, 1})
+            .Attr("padding", "VALID")
+            .Attr("_kernel", "MklNameChangeOp")
+            .Finalize(node_def()));
+    TF_EXPECT_OK(InitOp());
+    AddInputFromArray<float>(image.shape(), image.flat<float>());
+    AddInputFromArray<float>(filter.shape(), filter.flat<float>());
+    TF_ASSERT_OK(RunOpKernel());
+    test::ExpectTensorEqual<float>(expected, *GetOutput(0));
+  }
+
+  void RunConvWithBias(const Tensor& image, const Tensor& filter,
+                       const Tensor& bias, const Tensor& expected) {
+    inputs_.clear();
+    TF_EXPECT_OK(NodeDefBuilder("conv_with_bias", "_MklNativeFusedConv2D")
+                     .Input(FakeInput(DT_FLOAT))
+                     .Input(FakeInput(DT_FLOAT))
+                     .Input(FakeInput(1, DT_FLOAT))
+                     .Input(FakeInput(0, DT_FLOAT))
+                     .Attr("T", DT_FLOAT)
+                     .Attr("num_args", 1)
+                     .Attr("num_host_args", 0)
+                     .Attr("strides", {1, 1, 1, 1})
+                     .Attr("padding", "VALID")
+                     .Attr("fused_ops", {"BiasAdd"})
+                     .Attr("_kernel", "MklNameChangeOp")
+                     .Finalize(node_def()));
+    TF_EXPECT_OK(InitOp());
+    AddInputFromArray<float>(image.shape(), image.flat<float>());
+    AddInputFromArray<float>(filter.shape(), filter.flat<float>());
+    AddInputFromArray<float>(bias.shape(), bias.flat<float>());
+    TF_ASSERT_OK(RunOpKernel());
+    test::ExpectTensorEqual<float>(expected, *GetOutput(0));
+  }
+};
+
+TEST_F(MklConvPrimitiveCacheKeyTest, OneChannelDepthwiseAndConvWithBias) {
+  Tensor image(DT_FLOAT, {1, 2, 2, 1});
+  test::FillValues<float>(&image, {1, 2, 3, 4});
+
+  Tensor depthwise_filter(DT_FLOAT, {1, 1, 1, 1});
+  test::FillValues<float>(&depthwise_filter, {2});
+  Tensor depthwise_expected(DT_FLOAT, {1, 2, 2, 1});
+  test::FillValues<float>(&depthwise_expected, {2, 4, 6, 8});
+
+  Tensor conv_filter(DT_FLOAT, {1, 1, 1, 1});
+  test::FillValues<float>(&conv_filter, {3});
+  Tensor bias(DT_FLOAT, {1});
+  test::FillValues<float>(&bias, {1});
+  Tensor conv_expected(DT_FLOAT, {1, 2, 2, 1});
+  test::FillValues<float>(&conv_expected, {4, 7, 10, 13});
+
+  // Run each twice, alternating, so each one meets the other's cached
+  // primitive whichever order the cache is filled in.
+  RunDepthwiseConv(image, depthwise_filter, depthwise_expected);
+  RunConvWithBias(image, conv_filter, bias, conv_expected);
+  RunDepthwiseConv(image, depthwise_filter, depthwise_expected);
+  RunConvWithBias(image, conv_filter, bias, conv_expected);
+}
+
 // Testing fusion of MatMul and BiasAdd
 template <typename T>
 class MklFusedMatMulOpTest : public OpsTestBase {
