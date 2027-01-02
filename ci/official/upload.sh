@@ -19,11 +19,15 @@ source "${BASH_SOURCE%/*}/utilities/setup.sh"
 
 # Calculate the version number for choosing the final directory name. This adds
 # "-devYYYYMMDD" to the end of the version string for nightly builds.
+wheel_type=release
 if [[ "$TFCI_NIGHTLY_UPDATE_VERSION_ENABLE" == 1 ]]; then
-  export TF_VER_FULL="$(tfrun bazel run //tensorflow/tools/ci_build:calculate_full_version -- --wheel-type nightly)"
-else
-  export TF_VER_FULL="$(tfrun bazel run //tensorflow/tools/ci_build:calculate_full_version -- --wheel-type release)"
+  wheel_type=nightly
 fi
+TF_VER_FULL="$(
+  tfrun bazel run //tensorflow/tools/ci_build:calculate_full_version \
+    -- --wheel-type "$wheel_type"
+)"
+export TF_VER_FULL
 
 # Note on gcloud storage commands:
 # "gcloud storage cp" always "copies into". It cannot act on the contents of a directory
