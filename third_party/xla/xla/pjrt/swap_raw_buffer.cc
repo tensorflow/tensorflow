@@ -50,22 +50,11 @@ limitations under the License.
 namespace xla {
 namespace {
 
-// Maximum and minimum power-of-two chunk sizes used for chunked allocations in
-// SwapMemorySpace. Buffers are allocated as 8 MiB chunks, followed by
-// decreasing power-of-two tail chunks down to 2 MiB, plus an exact-size final
-// remainder chunk (< 2 MiB) if any.
-constexpr size_t kSwapMaxChunkSizeBytes = 8 * 1024 * 1024;
-constexpr size_t kSwapMinChunkSizeBytes = 2 * 1024 * 1024;
-static_assert(kSwapMinChunkSizeBytes > 0 &&
-              (kSwapMinChunkSizeBytes & (kSwapMinChunkSizeBytes - 1)) == 0);
-static_assert(kSwapMinChunkSizeBytes <= kSwapMaxChunkSizeBytes &&
-              (kSwapMaxChunkSizeBytes & (kSwapMaxChunkSizeBytes - 1)) == 0);
-
 size_t CountSwapChunks(size_t total_bytes) {
-  size_t num_chunks = total_bytes / kSwapMaxChunkSizeBytes;
-  size_t remaining = total_bytes % kSwapMaxChunkSizeBytes;
-  for (size_t chunk_bytes = kSwapMaxChunkSizeBytes / 2;
-       chunk_bytes >= kSwapMinChunkSizeBytes; chunk_bytes /= 2) {
+  size_t num_chunks = total_bytes / SwapChunkStorage::kMaxChunkSizeBytes;
+  size_t remaining = total_bytes % SwapChunkStorage::kMaxChunkSizeBytes;
+  for (size_t chunk_bytes = SwapChunkStorage::kMaxChunkSizeBytes / 2;
+       chunk_bytes >= SwapChunkStorage::kMinChunkSizeBytes; chunk_bytes /= 2) {
     if (remaining >= chunk_bytes) {
       ++num_chunks;
       remaining -= chunk_bytes;
@@ -80,8 +69,8 @@ size_t CountSwapChunks(size_t total_bytes) {
 // Returns `{chunk_index, offset_in_chunk}` for `abs_offset` within `chunks`.
 std::pair<size_t, size_t> LocateChunk(
     absl::Span<const SwapChunkStorage::Chunk> chunks, size_t abs_offset) {
-  size_t chunk_index = abs_offset / kSwapMaxChunkSizeBytes;
-  size_t offset_in_chunk = abs_offset % kSwapMaxChunkSizeBytes;
+  size_t chunk_index = abs_offset / SwapChunkStorage::kMaxChunkSizeBytes;
+  size_t offset_in_chunk = abs_offset % SwapChunkStorage::kMaxChunkSizeBytes;
   // Advance past any subdivided power-of-two tail chunks (< 8 MiB).
   while (chunk_index < chunks.size() &&
          offset_in_chunk >= chunks[chunk_index].size) {
@@ -212,8 +201,8 @@ absl::StatusOr<SwapChunkStorage> SwapChunkStorage::Allocate(
     return SwapChunkStorage(/*total_bytes=*/0, /*chunks=*/{});
   }
 
-  const size_t num_full_chunks = total_bytes / kSwapMaxChunkSizeBytes;
-  size_t remaining_bytes = total_bytes % kSwapMaxChunkSizeBytes;
+  const size_t num_full_chunks = total_bytes / kMaxChunkSizeBytes;
+  size_t remaining_bytes = total_bytes % kMaxChunkSizeBytes;
   const size_t total_chunks = CountSwapChunks(total_bytes);
 
   HostMemoryAllocator::AllocateOptions alloc_options = {
@@ -240,10 +229,10 @@ absl::StatusOr<SwapChunkStorage> SwapChunkStorage::Allocate(
   };
 
   for (size_t i = 0; i < num_full_chunks; ++i) {
-    ABSL_RETURN_IF_ERROR(allocate_chunk(kSwapMaxChunkSizeBytes));
+    ABSL_RETURN_IF_ERROR(allocate_chunk(kMaxChunkSizeBytes));
   }
-  for (size_t chunk_bytes = kSwapMaxChunkSizeBytes / 2;
-       chunk_bytes >= kSwapMinChunkSizeBytes; chunk_bytes /= 2) {
+  for (size_t chunk_bytes = kMaxChunkSizeBytes / 2;
+       chunk_bytes >= kMinChunkSizeBytes; chunk_bytes /= 2) {
     if (remaining_bytes >= chunk_bytes) {
       ABSL_RETURN_IF_ERROR(allocate_chunk(chunk_bytes));
       remaining_bytes -= chunk_bytes;

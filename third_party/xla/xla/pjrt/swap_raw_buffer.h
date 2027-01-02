@@ -47,6 +47,18 @@ namespace xla {
 // remainder chunk < 2 MiB, if any) allocated from a `HostMemoryAllocator`.
 class SwapChunkStorage {
  public:
+  // Maximum and minimum power-of-two chunk sizes. Every chunk except the
+  // optional final remainder (< `kMinChunkSizeBytes`) is at least
+  // `kMinChunkSizeBytes` bytes, and at most one chunk exists for each power of
+  // two strictly below `kMaxChunkSizeBytes` down to `kMinChunkSizeBytes`.
+  static constexpr size_t kMaxChunkSizeBytes = 8 * 1024 * 1024;
+  static constexpr size_t kMinChunkSizeBytes = 2 * 1024 * 1024;
+  static_assert(kMinChunkSizeBytes > 0 &&
+                (kMinChunkSizeBytes & (kMinChunkSizeBytes - 1)) == 0);
+  static_assert(kMaxChunkSizeBytes > 0 &&
+                (kMaxChunkSizeBytes & (kMaxChunkSizeBytes - 1)) == 0);
+  static_assert(kMinChunkSizeBytes <= kMaxChunkSizeBytes);
+
   struct Chunk {
     // Pinned host allocation for this chunk.
     HostMemoryAllocator::OwnedPtr data;
