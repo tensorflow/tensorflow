@@ -489,6 +489,11 @@ REGISTER_OP("SparseMatrixSparseMatMul")
       if (!c->RankKnown(b_shape)) {
         return absl::InvalidArgumentError("b has an unknown rank.");
       }
+      if (c->Rank(a_shape) != c->Rank(b_shape)) {
+        return absl::InvalidArgumentError(
+            absl::StrCat("Ranks of a and b must match, saw: ", c->Rank(a_shape),
+                         " vs. ", c->Rank(b_shape), "."));
+      }
 
       bool transpose_a = false;
       bool transpose_b = false;

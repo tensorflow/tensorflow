@@ -20,9 +20,14 @@ limitations under the License.
 #endif
 
 #include <algorithm>
+#include <cstdint>
 #include <memory>
 #include <numeric>
+#include <utility>
+#include <vector>
 
+#include "absl/status/status.h"
+#include "absl/strings/str_cat.h"
 #include "Eigen/SparseCore"  // from @eigen_archive
 #include "unsupported/Eigen/CXX11/Tensor"  // from @eigen_archive
 #include "tensorflow/core/framework/op.h"
@@ -57,6 +62,18 @@ void SwapDimSizes(const int dim_a, const int dim_b, TensorShape* shape) {
   const int64_t size_b = shape->dim_size(dim_b);
   shape->set_dim(dim_a, size_b);
   shape->set_dim(dim_b, size_a);
+}
+
+// Validates that both valid CSRSparseMatrix inputs have the same rank.
+// CSRSparseMatrix::ValidateDenseShape already restricts each rank to 2 or 3.
+absl::Status ValidateMatchingRanks(const CSRSparseMatrix& a,
+                                   const CSRSparseMatrix& b) {
+  if (a.dims() != b.dims()) {
+    return absl::InvalidArgumentError(
+        absl::StrCat("Ranks of a and b must match, saw: ", a.dims(), " vs. ",
+                     b.dims(), "."));
+  }
+  return absl::OkStatus();
 }
 
 #if GOOGLE_CUDA
@@ -141,6 +158,8 @@ class CSRSparseMatMulCPUOp : public OpKernel {
                     "dtype of b is not equal to 'type': ",
                     DataTypeString(input_matrix_b->dtype()), " vs. ",
                     DataTypeString(DataTypeToEnum<T>::value)));
+    OP_REQUIRES_OK(ctx,
+                   ValidateMatchingRanks(*input_matrix_a, *input_matrix_b));
     OP_REQUIRES(
         ctx,
         input_matrix_a->batch_size() == input_matrix_b->batch_size() ||
@@ -358,6 +377,7 @@ class CSRSparseMatMulGPUOp : public OpKernel {
         errors::InvalidArgument("dtype of b is not equal to 'type': ",
                                 DataTypeString(b_matrix->dtype()), " vs. ",
                                 DataTypeString(DataTypeToEnum<T>::value)));
+    OP_REQUIRES_OK(ctx, ValidateMatchingRanks(*a_matrix, *b_matrix));
     OP_REQUIRES(
         ctx,
         a_matrix->batch_size() == b_matrix->batch_size() ||

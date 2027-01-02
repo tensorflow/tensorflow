@@ -259,8 +259,20 @@ TEST(SparseMatrixOpsTest, SparseMatrixSparseMatMul_ShapeFn) {
   INFER_OK(op, "[];[]", "[]");  // [d0_0,d0_1,d1_2]"
   set_shapes("[?,?,6]", "[?,6,?]");
   INFER_OK(op, "[];[]", "[]");  // "[d0_0,d0_1,d1_2]"
+  set_shapes("[1,3,4]", "[5,4,6]");
+  INFER_OK(op, "[];[]", "[]");
+  set_shapes("[5,3,4]", "[1,4,6]");
+  INFER_OK(op, "[];[]", "[]");
   set_shapes("[?,?,5]", "[?,6,?]");
   INFER_ERROR("must be equal, but are 5 and 6 for", op, "[];[]");
+  set_shapes("[1,2]", "[2,2,1000]");
+  INFER_ERROR("Ranks of a and b must match", op, "[];[]");
+  set_shapes("[2,1,2]", "[2,3]");
+  INFER_ERROR("Ranks of a and b must match", op, "[];[]");
+  set_shapes("[?,?]", "[?,?,?]");
+  INFER_ERROR("Ranks of a and b must match", op, "[];[]");
+  set_shapes("[?,?,?]", "[?,?]");
+  INFER_ERROR("Ranks of a and b must match", op, "[];[]");
 
   set_options(/*transpose_a=*/true, /*transpose_b=*/true, /*adjoint_a=*/false,
               /*adjoint_b=*/false);
