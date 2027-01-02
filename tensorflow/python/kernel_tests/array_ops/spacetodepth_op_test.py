@@ -202,6 +202,50 @@ class SpaceToDepthTest(test.TestCase):
     with self.assertRaises((ValueError, errors.InvalidArgumentError)):
       _ = array_ops.space_to_depth(x_np, block_size)
 
+  def testBlockSizeSquareOverflowsInt(self):
+    # The block size is larger than sqrt(INT_MAX), so the output depth,
+    # block_size * block_size, does not fit in int. The input has no elements,
+    # so nothing is allocated.
+    x = array_ops.zeros([1, 0, 0, 1])
+    block_size = 46341
+    with self.assertRaisesRegex(errors.InvalidArgumentError,
+                                "Output depth should be <= 2147483647"):
+      self.evaluate(array_ops.space_to_depth(x, block_size))
+
+  def testOutputDepthOverflowsInt(self):
+    # The output depth is 2**30 * 2 * 2 = 2**32, which does not fit in int.
+    # The input has no elements, so nothing is allocated.
+    x = array_ops.zeros([1, 0, 0, 2**30])
+    block_size = 2
+    with self.assertRaisesRegex(errors.InvalidArgumentError,
+                                "Output depth should be <= 2147483647"):
+      self.evaluate(array_ops.space_to_depth(x, block_size))
+
+  def testBlockSizeAtLimitZeroElements(self):
+    # The largest block size whose square fits in int. The output depth is
+    # 46340 * 46340 = 2147395600, which is still representable in int.
+    x = array_ops.zeros([1, 0, 0, 1])
+    block_size = 46340
+    out_tf = array_ops.space_to_depth(x, block_size)
+    self.assertEqual(self.evaluate(out_tf).shape, (1, 0, 0, 2147395600))
+
+  def testZeroChannelLargeBlockSize(self):
+    # The block size squared does not fit in int, but the input has no
+    # channels, so the output depth is 0 and the output depth check passes.
+    x = array_ops.zeros([1, 0, 0, 0])
+    block_size = 46341
+    out_tf = array_ops.space_to_depth(x, block_size)
+    self.assertEqual(self.evaluate(out_tf).shape, (1, 0, 0, 0))
+
+  def testInputDimensionTooLarge(self):
+    # The channel dimension is 2**31, which does not fit in int. The input has
+    # no elements, so nothing is allocated.
+    x = array_ops.zeros([1, 0, 0, 2**31])
+    block_size = 2
+    with self.assertRaisesRegex(errors.InvalidArgumentError,
+                                "Input dimensions should be <="):
+      self.evaluate(array_ops.space_to_depth(x, block_size))
+
   def testUnknownShape(self):
     # Testing an unkown shape in graph.
     with ops.Graph().as_default():

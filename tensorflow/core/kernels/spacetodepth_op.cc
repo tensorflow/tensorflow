@@ -19,6 +19,7 @@ limitations under the License.
 
 #include "tensorflow/core/kernels/spacetodepth_op.h"
 
+#include <limits>
 #include <memory>
 #include <string>
 #include <utility>
@@ -66,6 +67,8 @@ class SpaceToDepthOp : public OpKernel {
                 absl::InvalidArgumentError("Invalid data format"));
 
     OP_REQUIRES_OK(context, context->GetAttr("block_size", &block_size_));
+    // There is no upper bound on block_size_ here. Compute() checks that the
+    // output depth fits in int.
     OP_REQUIRES(context, block_size_ > 1,
                 absl::InvalidArgumentError(absl::StrCat(
                     "Block size should be > 1, but was: ", block_size_)));
@@ -95,15 +98,34 @@ class SpaceToDepthOp : public OpKernel {
     }
 
     constexpr int kNumSpatialDims = 2;
-    const int batch_size =
+    const int64_t batch_size64 =
         input.dim_size(GetTensorDimIndex<kNumSpatialDims>(data_format_, 'N'));
-    const int height =
+    const int64_t height64 =
         input.dim_size(GetTensorDimIndex<kNumSpatialDims>(data_format_, 'H'));
-    const int width =
+    const int64_t width64 =
         input.dim_size(GetTensorDimIndex<kNumSpatialDims>(data_format_, 'W'));
-    const int input_depth =
-        input.dim_size(GetTensorDimIndex<kNumSpatialDims>(data_format_, 'C')) *
-        vect;
+    const int64_t channels64 =
+        input.dim_size(GetTensorDimIndex<kNumSpatialDims>(data_format_, 'C'));
+
+    // The functors compute their indices in int, so every input dimension must
+    // fit in int. The check runs on the int64 sizes, before they are narrowed.
+    constexpr int64_t kMaxInt = std::numeric_limits<int>::max();
+    OP_REQUIRES(context,
+                batch_size64 <= kMaxInt && height64 <= kMaxInt &&
+                    width64 <= kMaxInt && channels64 <= kMaxInt,
+                absl::InvalidArgumentError(absl::StrCat(
+                    "Input dimensions should be <= ", kMaxInt,
+                    " but got shape ", input.shape().DebugString())));
+    const int batch_size = static_cast<int>(batch_size64);
+    const int height = static_cast<int>(height64);
+    const int width = static_cast<int>(width64);
+
+    // channels64 is at most INT_MAX here, so channels64 * vect fits in int64.
+    const int64_t input_depth64 = channels64 * vect;
+    OP_REQUIRES(context, input_depth64 <= kMaxInt,
+                absl::InvalidArgumentError(
+                    absl::StrCat("Input depth should be <= ", kMaxInt,
+                                 " but was: ", input_depth64)));
 
     // Both width and height must be divisible by block_size.
     OP_REQUIRES(context,
@@ -113,8 +135,20 @@ class SpaceToDepthOp : public OpKernel {
                     " should be divisible by block_size: ", block_size_)));
 
     // The 'spatial' block of size block_size_ X block_size_ will be moved
-    // to depth.
-    const int output_depth = input_depth * block_size_ * block_size_;
+    // to depth, so the output depth is input_depth64 * block_size_^2. The
+    // block area is computed in int64 as block_sq. The check is written as a
+    // division so that it cannot overflow, and the product is formed only
+    // after the check passes. The output depth is checked against INT_MAX
+    // before it is narrowed to int, because the functors compute their indices
+    // in int.
+    const int64_t block_sq = static_cast<int64_t>(block_size_) * block_size_;
+    OP_REQUIRES(context,
+                input_depth64 == 0 || block_sq <= kMaxInt / input_depth64,
+                absl::InvalidArgumentError(absl::StrCat(
+                    "Output depth should be <= ", kMaxInt, " for input depth ",
+                    input_depth64, " and block_size ", block_size_)));
+    const int64_t output_depth64 = input_depth64 * block_sq;
+    const int output_depth = static_cast<int>(output_depth64);
     const int output_width = width / block_size_;
     const int output_height = height / block_size_;
 
@@ -178,6 +212,13 @@ struct SpaceToDepthOpFunctor<CPUDevice, T, FORMAT_NHWC> {
     const int input_height = input.dimension(1);
     const int input_width = input.dimension(2);
     const int input_depth = input.dimension(3);
+
+    // A zero-channel input has no elements, so there is nothing to copy. This
+    // return comes before the offset arithmetic below, so that arithmetic is
+    // not evaluated for such inputs.
+    if (input_depth == 0) {
+      return absl::OkStatus();
+    }
 
     for (int b = 0; b < batch_size; ++b) {
       for (int h = 0; h < input_height; ++h) {
