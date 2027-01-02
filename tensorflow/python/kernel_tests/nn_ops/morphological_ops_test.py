@@ -22,6 +22,7 @@ from tensorflow.python.framework import constant_op
 from tensorflow.python.framework import dtypes
 from tensorflow.python.framework import errors_impl
 from tensorflow.python.framework import test_util
+from tensorflow.python.ops import gen_nn_ops
 from tensorflow.python.ops import gradient_checker_v2
 from tensorflow.python.ops import nn_ops
 import tensorflow.python.ops.nn_grad  # pylint: disable=unused-import
@@ -361,6 +362,26 @@ class DilationTest(test.TestCase, parameterized.TestCase):
       self._testDilationGradSamePadding_2x2x1(use_gpu, dtype)
       self._testDilationGradSamePaddingBatch_2x2x1(use_gpu, dtype)
       self._testDilationGradSamePadding_2x2x4(use_gpu, dtype)
+
+  def testDilationDimensionsAboveInt32Max(self):
+    # The kernels used to truncate these dimensions to int, which aborted the
+    # process (negative output dimension) or rejected valid inputs.
+    kernel = constant_op.constant(np.zeros([1, 1, 0], np.float32))
+    for image_shape in [[2**31, 1, 1, 0], [1, 2**31, 1, 0]]:
+      image = constant_op.constant(np.zeros(image_shape, np.float32))
+      kwargs = dict(strides=[1, 1, 1, 1], rates=[1, 1, 1, 1], padding="VALID")
+      out = nn_ops.dilation2d(image, kernel, **kwargs)
+      # Call the gradient kernels directly: GradientTape builds its initial
+      # gradient with an int32 shape, which cannot hold 2**31.
+      image_grad = gen_nn_ops.dilation2d_backprop_input(
+          image, kernel, out, **kwargs)
+      kernel_grad = gen_nn_ops.dilation2d_backprop_filter(
+          image, kernel, out, **kwargs)
+      out, image_grad, kernel_grad = self.evaluate(
+          [out, image_grad, kernel_grad])
+      self.assertEqual(image_shape, list(out.shape))
+      self.assertEqual(image_shape, list(image_grad.shape))
+      self.assertEqual([1, 1, 0], list(kernel_grad.shape))
 
 
 class ErosionTest(test.TestCase):

@@ -82,9 +82,9 @@ void ParseSizes(OpKernelContext* context, const std::vector<int32_t>& strides,
   OP_REQUIRES(context, input.dims() == 4,
               absl::InvalidArgumentError(absl::StrCat(
                   "input must be 4-dimensional", input.shape().DebugString())));
-  const int input_rows = input.dim_size(1);
-  const int input_cols = input.dim_size(2);
-  const int depth = input.dim_size(3);
+  const int64_t input_rows = input.dim_size(1);
+  const int64_t input_cols = input.dim_size(2);
+  const int64_t depth = input.dim_size(3);
 
   // For now we take the stride and rate from the second and third dimensions
   // only (we do not support striding on the batch or depth dimension).
@@ -147,10 +147,12 @@ class DilationOp : public OpKernel {
 
     // Output tensor is of the following dimensions:
     // [ batch, out_rows, out_cols, depth ]
-    const int batch = input.dim_size(0);
-    const int depth = input.dim_size(3);
-    const std::vector<int64_t> out_sizes = {batch, out_rows, out_cols, depth};
-    TensorShape out_shape(out_sizes);
+    const int64_t batch = input.dim_size(0);
+    const int64_t depth = input.dim_size(3);
+    TensorShape out_shape;
+    OP_REQUIRES_OK(context,
+                   TensorShape::BuildTensorShape(
+                       {batch, out_rows, out_cols, depth}, &out_shape));
 
     Tensor* output = nullptr;
     OP_REQUIRES_OK(context, context->allocate_output(0, out_shape, &output));
@@ -179,31 +181,31 @@ struct Dilation<CPUDevice, T> {
                   typename TTypes<T, 3>::ConstTensor filter, int stride_rows,
                   int stride_cols, int rate_rows, int rate_cols, int pad_top,
                   int pad_left, typename TTypes<T, 4>::Tensor output) {
-    const int batch = input.dimension(0);
-    const int input_rows = input.dimension(1);
-    const int input_cols = input.dimension(2);
-    const int depth = input.dimension(3);
+    const int64_t batch = input.dimension(0);
+    const int64_t input_rows = input.dimension(1);
+    const int64_t input_cols = input.dimension(2);
+    const int64_t depth = input.dimension(3);
 
-    const int filter_rows = filter.dimension(0);
-    const int filter_cols = filter.dimension(1);
+    const int64_t filter_rows = filter.dimension(0);
+    const int64_t filter_cols = filter.dimension(1);
 
-    const int output_rows = output.dimension(1);
-    const int output_cols = output.dimension(2);
+    const int64_t output_rows = output.dimension(1);
+    const int64_t output_cols = output.dimension(2);
 
     // This is a reference implementation, likely to be slow.
     // TODO(gpapan): Write multi-threaded implementation.
-    for (int b = 0; b < batch; ++b) {
-      for (int h_out = 0; h_out < output_rows; ++h_out) {
-        int h_beg = h_out * stride_rows - pad_top;
-        for (int w_out = 0; w_out < output_cols; ++w_out) {
-          int w_beg = w_out * stride_cols - pad_left;
-          for (int d = 0; d < depth; ++d) {
+    for (int64_t b = 0; b < batch; ++b) {
+      for (int64_t h_out = 0; h_out < output_rows; ++h_out) {
+        int64_t h_beg = h_out * stride_rows - pad_top;
+        for (int64_t w_out = 0; w_out < output_cols; ++w_out) {
+          int64_t w_beg = w_out * stride_cols - pad_left;
+          for (int64_t d = 0; d < depth; ++d) {
             T cur_val = Eigen::NumTraits<T>::lowest();
-            for (int h = 0; h < filter_rows; ++h) {
-              const int h_in = h_beg + h * rate_rows;
+            for (int64_t h = 0; h < filter_rows; ++h) {
+              const int64_t h_in = h_beg + h * rate_rows;
               if (h_in >= 0 && h_in < input_rows) {
-                for (int w = 0; w < filter_cols; ++w) {
-                  const int w_in = w_beg + w * rate_cols;
+                for (int64_t w = 0; w < filter_cols; ++w) {
+                  const int64_t w_in = w_beg + w * rate_cols;
                   if (w_in >= 0 && w_in < input_cols) {
                     const T val = input(b, h_in, w_in, d) + filter(h, w, d);
                     if (val > cur_val) {
@@ -257,8 +259,8 @@ class DilationBackpropInputOp : public OpKernel {
 
     // Verify that the incoming gradient tensor has the expected size
     // [ batch, out_rows, out_cols, depth ]
-    const int batch = input.dim_size(0);
-    const int depth = input.dim_size(3);
+    const int64_t batch = input.dim_size(0);
+    const int64_t depth = input.dim_size(3);
     OP_REQUIRES(
         context,
         batch == out_backprop.dim_size(0) &&
@@ -300,16 +302,16 @@ struct DilationBackpropInput<CPUDevice, T> {
                   int stride_rows, int stride_cols, int rate_rows,
                   int rate_cols, int pad_top, int pad_left,
                   typename TTypes<T, 4>::Tensor in_backprop) {
-    const int batch = input.dimension(0);
-    const int input_rows = input.dimension(1);
-    const int input_cols = input.dimension(2);
-    const int depth = input.dimension(3);
+    const int64_t batch = input.dimension(0);
+    const int64_t input_rows = input.dimension(1);
+    const int64_t input_cols = input.dimension(2);
+    const int64_t depth = input.dimension(3);
 
-    const int filter_rows = filter.dimension(0);
-    const int filter_cols = filter.dimension(1);
+    const int64_t filter_rows = filter.dimension(0);
+    const int64_t filter_cols = filter.dimension(1);
 
-    const int output_rows = out_backprop.dimension(1);
-    const int output_cols = out_backprop.dimension(2);
+    const int64_t output_rows = out_backprop.dimension(1);
+    const int64_t output_cols = out_backprop.dimension(2);
 
     // Initialize gradient with all zeros.
     in_backprop.setZero();
@@ -319,20 +321,20 @@ struct DilationBackpropInput<CPUDevice, T> {
     // In the case of multiple argmax branches, we only back-propagate along the
     // last branch, i.e., the one with largest value of `h * filter_cols + w`,
     // similarly to the max-pooling backward routines.
-    for (int b = 0; b < batch; ++b) {
-      for (int h_out = 0; h_out < output_rows; ++h_out) {
-        int h_beg = h_out * stride_rows - pad_top;
-        for (int w_out = 0; w_out < output_cols; ++w_out) {
-          int w_beg = w_out * stride_cols - pad_left;
-          for (int d = 0; d < depth; ++d) {
+    for (int64_t b = 0; b < batch; ++b) {
+      for (int64_t h_out = 0; h_out < output_rows; ++h_out) {
+        int64_t h_beg = h_out * stride_rows - pad_top;
+        for (int64_t w_out = 0; w_out < output_cols; ++w_out) {
+          int64_t w_beg = w_out * stride_cols - pad_left;
+          for (int64_t d = 0; d < depth; ++d) {
             T cur_val = Eigen::NumTraits<T>::lowest();
-            int h_in_max = (h_beg < 0) ? 0 : h_beg;
-            int w_in_max = (w_beg < 0) ? 0 : w_beg;
-            for (int h = 0; h < filter_rows; ++h) {
-              const int h_in = h_beg + h * rate_rows;
+            int64_t h_in_max = (h_beg < 0) ? 0 : h_beg;
+            int64_t w_in_max = (w_beg < 0) ? 0 : w_beg;
+            for (int64_t h = 0; h < filter_rows; ++h) {
+              const int64_t h_in = h_beg + h * rate_rows;
               if (h_in >= 0 && h_in < input_rows) {
-                for (int w = 0; w < filter_cols; ++w) {
-                  const int w_in = w_beg + w * rate_cols;
+                for (int64_t w = 0; w < filter_cols; ++w) {
+                  const int64_t w_in = w_beg + w * rate_cols;
                   if (w_in >= 0 && w_in < input_cols) {
                     const T val = input(b, h_in, w_in, d) + filter(h, w, d);
                     if (val > cur_val) {
@@ -391,8 +393,8 @@ class DilationBackpropFilterOp : public OpKernel {
 
     // Verify that the incoming gradient tensor has the expected size
     // [ batch, out_rows, out_cols, depth ]
-    const int batch = input.dim_size(0);
-    const int depth = input.dim_size(3);
+    const int64_t batch = input.dim_size(0);
+    const int64_t depth = input.dim_size(3);
     OP_REQUIRES(
         context,
         batch == out_backprop.dim_size(0) &&
@@ -434,16 +436,16 @@ struct DilationBackpropFilter<CPUDevice, T> {
                   int stride_rows, int stride_cols, int rate_rows,
                   int rate_cols, int pad_top, int pad_left,
                   typename TTypes<T, 3>::Tensor filter_backprop) {
-    const int batch = input.dimension(0);
-    const int input_rows = input.dimension(1);
-    const int input_cols = input.dimension(2);
-    const int depth = input.dimension(3);
+    const int64_t batch = input.dimension(0);
+    const int64_t input_rows = input.dimension(1);
+    const int64_t input_cols = input.dimension(2);
+    const int64_t depth = input.dimension(3);
 
-    const int filter_rows = filter.dimension(0);
-    const int filter_cols = filter.dimension(1);
+    const int64_t filter_rows = filter.dimension(0);
+    const int64_t filter_cols = filter.dimension(1);
 
-    const int output_rows = out_backprop.dimension(1);
-    const int output_cols = out_backprop.dimension(2);
+    const int64_t output_rows = out_backprop.dimension(1);
+    const int64_t output_cols = out_backprop.dimension(2);
 
     // Initialize gradient with all zeros.
     filter_backprop.setZero();
@@ -453,20 +455,20 @@ struct DilationBackpropFilter<CPUDevice, T> {
     // In the case of multiple argmax branches, we only back-propagate along the
     // last branch, i.e., the one with largest value of `h * filter_cols + w`,
     // similarly to the max-pooling backward routines.
-    for (int b = 0; b < batch; ++b) {
-      for (int h_out = 0; h_out < output_rows; ++h_out) {
-        int h_beg = h_out * stride_rows - pad_top;
-        for (int w_out = 0; w_out < output_cols; ++w_out) {
-          int w_beg = w_out * stride_cols - pad_left;
-          for (int d = 0; d < depth; ++d) {
+    for (int64_t b = 0; b < batch; ++b) {
+      for (int64_t h_out = 0; h_out < output_rows; ++h_out) {
+        int64_t h_beg = h_out * stride_rows - pad_top;
+        for (int64_t w_out = 0; w_out < output_cols; ++w_out) {
+          int64_t w_beg = w_out * stride_cols - pad_left;
+          for (int64_t d = 0; d < depth; ++d) {
             T cur_val = Eigen::NumTraits<T>::lowest();
-            int h_max = 0;
-            int w_max = 0;
-            for (int h = 0; h < filter_rows; ++h) {
-              const int h_in = h_beg + h * rate_rows;
+            int64_t h_max = 0;
+            int64_t w_max = 0;
+            for (int64_t h = 0; h < filter_rows; ++h) {
+              const int64_t h_in = h_beg + h * rate_rows;
               if (h_in >= 0 && h_in < input_rows) {
-                for (int w = 0; w < filter_cols; ++w) {
-                  const int w_in = w_beg + w * rate_cols;
+                for (int64_t w = 0; w < filter_cols; ++w) {
+                  const int64_t w_in = w_beg + w * rate_cols;
                   if (w_in >= 0 && w_in < input_cols) {
                     const T val = input(b, h_in, w_in, d) + filter(h, w, d);
                     if (val > cur_val) {
