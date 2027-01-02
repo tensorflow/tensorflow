@@ -53,7 +53,6 @@ local_python_configure = repository_rule(
 remote_python_configure = repository_rule(
     implementation = _create_local_python_repository,
     environ = _ENVIRONS,
-    remotable = True,
     attrs = {
         "environ": attr.string_dict(),
         "platform_constraint": attr.string(),
