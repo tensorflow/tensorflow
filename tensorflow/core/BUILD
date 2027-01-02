@@ -1306,6 +1306,7 @@ filegroup(
         [
             "lib/**/*.h",
         ],
+        allow_empty = True,
         exclude = [
             "**/*test*",
             "lib/gif/**/*",

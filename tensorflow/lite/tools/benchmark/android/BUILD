@@ -58,10 +58,13 @@ APK_VARIANTS = [
 
 [tflite_jni_binary(
     name = "libtensorflowlite_benchmark%s.so" % suffix,
-    srcs = glob([
-        "jni/**/*.cc",
-        "jni/**/*.h",
-    ]),
+    srcs = glob(
+        [
+            "jni/**/*.cc",
+            "jni/**/*.h",
+        ],
+        allow_empty = True,
+    ),
     deps = [
         "//tensorflow/lite/java/jni",
         "//tensorflow/lite/tools/benchmark:benchmark_tflite_model_lib",

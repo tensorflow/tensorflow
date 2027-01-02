@@ -27,6 +27,7 @@ filegroup(
     name = "asset_files",
     srcs = glob(
         ["**/*"],
+        allow_empty = True,
         exclude = ["BUILD"],
     ),
 )

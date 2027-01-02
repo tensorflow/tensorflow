@@ -39,13 +39,16 @@ package(
     licenses = ["notice"],
 )
 
-exports_files(glob([
-    "testdata/*.bin",
-    "testdata/*.pb",
-    "testdata/*.tflite",
-    "testdata/*.csv",
-    "models/testdata/*",
-]) + [
+exports_files(glob(
+    [
+        "testdata/*.bin",
+        "testdata/*.pb",
+        "testdata/*.tflite",
+        "testdata/*.csv",
+        "models/testdata/*",
+    ],
+    allow_empty = True,
+) + [
     "METADATA",
     "create_op_resolver.h",
     "create_op_resolver_with_selected_ops.cc",

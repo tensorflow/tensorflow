@@ -25,9 +25,12 @@ package(
 objc_library(
     name = "benchmark_lib",
     srcs = ["main.mm"],
-    data = glob([
-        "models/*.tflite",
-    ]),
+    data = glob(
+        [
+            "models/*.tflite",
+        ],
+        allow_empty = True,
+    ),
     sdk_frameworks = [
         "Metal",
         "QuartzCore",

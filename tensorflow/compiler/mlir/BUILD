@@ -40,7 +40,10 @@ exports_files(glob(["g3doc/*.md"] + ["g3doc/_includes/tf_passes.md"]))
 # To reference all tablegen files here when checking for updates to them.
 filegroup(
     name = "td_files",
-    srcs = glob(["**/*.td"]),
+    srcs = glob(
+        ["**/*.td"],
+        allow_empty = True,
+    ),
 )
 
 cc_library(

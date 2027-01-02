@@ -50,9 +50,12 @@ alias(
 
 filegroup(
     name = "testdata",
-    srcs = glob([
-        "testdata/**",
-    ]) + [
+    srcs = glob(
+        [
+            "testdata/**",
+        ],
+        allow_empty = True,
+    ) + [
         ":saved_model_gen_control_flow_v1",
         ":saved_model_gen_data",
         ":saved_model_gen_dtype_coverage_v1",

@@ -494,16 +494,22 @@ cc_library(
     name = "spmd_expander",
     srcs = [
         "spmd_expanders.cc",
-    ] + glob([
-        "*spmd_expander.cc",
-        "expansions/*spmd_expander.cc",
-        "expansions/*spmd_expander_v2.cc",
-    ]),
-    hdrs = glob([
-        "*spmd_expander.h",
-        "expansions/*spmd_expander.h",
-        "expansions/*spmd_expander_v2.h",
-    ]),
+    ] + glob(
+        [
+            "*spmd_expander.cc",
+            "expansions/*spmd_expander.cc",
+            "expansions/*spmd_expander_v2.cc",
+        ],
+        allow_empty = True,
+    ),
+    hdrs = glob(
+        [
+            "*spmd_expander.h",
+            "expansions/*spmd_expander.h",
+            "expansions/*spmd_expander_v2.h",
+        ],
+        allow_empty = True,
+    ),
     features = ["-libcxx_bounded_iterator_assertions"],
     deps = [
         ":collectives",

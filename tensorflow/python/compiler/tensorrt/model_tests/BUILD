@@ -26,9 +26,12 @@ package(
     licenses = ["notice"],
 )
 
-exports_files(glob([
-    "models/*",
-]))
+exports_files(glob(
+    [
+        "models/*",
+    ],
+    allow_empty = True,
+))
 
 py_library(
     name = "model_handler",

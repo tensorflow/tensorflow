@@ -658,6 +658,7 @@ tf_proto_library(
     name = "protos_all",
     srcs = glob(
         ["**/*.proto"],
+        allow_empty = True,
         exclude = [
             "//tensorflow/python/util:compare_test_proto_src",
             "framework/cpp_shape_inference.proto",

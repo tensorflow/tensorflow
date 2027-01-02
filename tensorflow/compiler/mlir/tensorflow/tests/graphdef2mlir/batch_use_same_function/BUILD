@@ -48,5 +48,6 @@ filegroup(
         [
             "**/*.debug",
         ],
+        allow_empty = True,
     ),
 )

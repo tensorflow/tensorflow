@@ -40,7 +40,10 @@ filegroup(name = "empty")
 # when trying run cross-compiled tests, see b/300002682.
 filegroup(
     name = "cc_wrapper_and_macos_sysroot",
-    srcs = ["cc_wrapper.sh"] + glob(["MacOSX.sdk/**"]),
+    srcs = ["cc_wrapper.sh"] + glob(
+        ["MacOSX.sdk/**"],
+        allow_empty = True,
+    ),
 )
 
 cc_toolchain(
