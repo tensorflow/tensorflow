@@ -610,14 +610,21 @@ class RaggedDispatchTest(test_util.TensorFlowTestCase, parameterized.TestCase):
         image_ops_impl.convert_image_dtype,
         nn_impl.sigmoid_cross_entropy_with_logits_v2,
     ]
+    # Compare ops by canonical name rather than object identity: importing
+    # tensorflow installs WeakTensor wrappers that replace elementwise API
+    # function objects, while the dispatch registries retain the originals.
+    def canonical_name(op):
+      return f'{op.__module__}.{op.__qualname__}'
+
+    tested_ops = (test_ops.UNARY_FLOAT_OPS + test_ops.UNARY_BOOL_OPS +
+                  test_ops.UNARY_STRING_OPS + test_ops.UNARY_INT_OPS +
+                  test_ops.BINARY_FLOAT_OPS + test_ops.BINARY_BOOL_OPS +
+                  test_ops.BINARY_INT_OPS + other_tested_ops)
     untested_ops = (
-        set(dispatch.unary_elementwise_apis() +
-            dispatch.binary_elementwise_apis()) -
-        set(test_ops.UNARY_FLOAT_OPS + test_ops.UNARY_BOOL_OPS +
-            test_ops.UNARY_STRING_OPS + test_ops.UNARY_INT_OPS +
-            test_ops.BINARY_FLOAT_OPS + test_ops.BINARY_BOOL_OPS +
-            test_ops.BINARY_INT_OPS + other_tested_ops))
-    untested_ops = sorted(f'{x.__module__}.{x.__name__}' for x in untested_ops)
+        {canonical_name(op) for op in dispatch.unary_elementwise_apis() +
+         dispatch.binary_elementwise_apis()} -
+        {canonical_name(op) for op in tested_ops})
+    untested_ops = sorted(untested_ops)
     self.assertEmpty(
         untested_ops, 'One or more ops elementwise are not tested; please'
         ' add them to ragged_tensor_test_ops.py or ragged_dispatch_test.py')
