@@ -17,7 +17,6 @@ limitations under the License.
 
 #include <cmath>
 #include <cstdint>
-#include <limits>
 #include <string>
 #if GOOGLE_CUDA || TENSORFLOW_USE_ROCM
 
