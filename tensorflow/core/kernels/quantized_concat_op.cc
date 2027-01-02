@@ -136,7 +136,7 @@ class QuantizedConcatOp : public OpKernel {
                                    const int32_t concat_dim,
                                    const int64_t inputs_flat_dim0,
                                    ConstMatrixVector* inputs_flat,
-                                   int* output_concat_dim) {
+                                   int64_t* output_concat_dim) {
     // Note that we reduce the concat of n-dimensional tensors into a two
     // dimensional concat. Assuming the dimensions of any input/output
     // tensor are {x0, x1,...,xn-1, y0, y1,...,ym-1}, where the concat is along
@@ -170,7 +170,21 @@ class QuantizedConcatOp : public OpKernel {
         inputs_flat->emplace_back(new typename TTypes<T, 2>::ConstMatrix(
             in.shaped<T, 2>({inputs_flat_dim0, inputs_flat_dim1})));
       }
-      *output_concat_dim += in.dims() > 0 ? in.dim_size(concat_dim) : 1;
+      // The output concat dimension is accumulated in int64_t. An int
+      // accumulator wraps once the total exceeds INT_MAX, which gives a wrong
+      // output shape, or an out-of-bounds write for non-empty inputs; that
+      // needs at least 2^32 input elements. Zero-element inputs can still carry
+      // a large concat dimension, so each addition is checked against INT64_MAX
+      // before it is made.
+      const int64_t in_concat_dim = in.dims() > 0 ? in.dim_size(concat_dim) : 1;
+      if (in_concat_dim >
+          std::numeric_limits<int64_t>::max() - *output_concat_dim) {
+        return absl::InvalidArgumentError(absl::StrCat(
+            "ConcatOp : Sum of sizes of concat dimension ", concat_dim,
+            " overflows int64: running total ", *output_concat_dim,
+            " plus input ", i, " of size ", in_concat_dim));
+      }
+      *output_concat_dim += in_concat_dim;
     }
     return absl::OkStatus();
   }
@@ -217,7 +231,7 @@ class QuantizedConcatOp : public OpKernel {
     const int64_t inputs_flat_dim0 =
         CalculateInputsDim(input_shape, concat_dim);
     ConstMatrixVector inputs_flat;
-    int output_concat_dim;
+    int64_t output_concat_dim;
     OP_REQUIRES_OK(
         context, CalculateConcatDims(N, input_shape, input_dims, values,
                                      concat_dim, inputs_flat_dim0, &inputs_flat,

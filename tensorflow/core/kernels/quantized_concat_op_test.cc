@@ -16,6 +16,7 @@ limitations under the License.
 #define EIGEN_USE_THREADS
 
 #include <functional>
+#include <limits>
 #include <memory>
 #include <vector>
 
@@ -53,6 +54,9 @@ class QuantizedConcatTest : public OpsTestBase {
   void TestSecondDim8Bit(float first_min, float first_max, float second_min,
                          float second_max);
   void TestInvalidMinMax(const Tensor& first_min, const Tensor& first_max);
+  absl::Status RunZeroElementConcat(const TensorShape& first_shape,
+                                    const TensorShape& second_shape,
+                                    int32_t concat_dim);
 };
 
 TEST_F(QuantizedConcatTest, InvalidMin) {
@@ -288,6 +292,59 @@ void QuantizedConcatTest::TestSecondDim8Bit(float first_min, float first_max,
   Tensor output_float =
       QuantizedTensorToFloat<quint8>(output_quantized, output_min, output_max);
   test::ExpectTensorNear<float>(expected_float, output_float, 1.0);
+}
+
+// Runs a two-input QuantizedConcat over quint8 inputs of the given shapes,
+// concatenated along concat_dim. Both inputs have zero elements, so no input
+// or output buffer is allocated. The ranges of both inputs are [0, 1].
+absl::Status QuantizedConcatTest::RunZeroElementConcat(
+    const TensorShape& first_shape, const TensorShape& second_shape,
+    int32_t concat_dim) {
+  TF_RETURN_IF_ERROR(NodeDefBuilder("quantized_concat_op", "QuantizedConcat")
+                         .Input(FakeInput(DT_INT32))
+                         .Input(FakeInput(2, DT_QUINT8))
+                         .Input(FakeInput(2, DT_FLOAT))
+                         .Input(FakeInput(2, DT_FLOAT))
+                         .Attr("N", 2)
+                         .Attr("T", DataTypeToEnum<quint8>::v())
+                         .Finalize(node_def()));
+  TF_RETURN_IF_ERROR(InitOp());
+  AddInputFromArray<int32_t>(TensorShape({}), {concat_dim});
+  AddInputFromArray<quint8>(first_shape, {});
+  AddInputFromArray<quint8>(second_shape, {});
+  AddInputFromArray<float>(TensorShape({}), {0.0f});
+  AddInputFromArray<float>(TensorShape({}), {0.0f});
+  AddInputFromArray<float>(TensorShape({}), {1.0f});
+  AddInputFromArray<float>(TensorShape({}), {1.0f});
+  return RunOpKernel();
+}
+
+// A concatenated dimension of exactly INT_MAX is accepted, and the output shape
+// is the sum of the input dimensions.
+TEST_F(QuantizedConcatTest, ConcatDimAtInt32Max) {
+  const int64_t kIntMax = std::numeric_limits<int32_t>::max();
+  TF_ASSERT_OK(RunZeroElementConcat(TensorShape({0, kIntMax}),
+                                    TensorShape({0, 0}), /*concat_dim=*/1));
+  EXPECT_EQ(TensorShape({0, kIntMax}), GetOutput(0)->shape());
+}
+
+// A total of INT_MAX + 1 does not fit in an int, and the output shape must
+// carry the full sum of the input dimensions.
+TEST_F(QuantizedConcatTest, ConcatDimPastInt32Max) {
+  const int64_t kIntMax = std::numeric_limits<int32_t>::max();
+  TF_ASSERT_OK(RunZeroElementConcat(TensorShape({0, kIntMax}),
+                                    TensorShape({0, 1}), /*concat_dim=*/1));
+  EXPECT_EQ(TensorShape({0, kIntMax + 1}), GetOutput(0)->shape());
+}
+
+// A total of 2^32 wraps to 0 in an int accumulator, which would return a shape
+// that is not the sum of the input dimensions. The output shape must carry the
+// full total.
+TEST_F(QuantizedConcatTest, ConcatDimWrapsInt32) {
+  const int64_t kTwoToThe32 = int64_t{1} << 32;
+  TF_ASSERT_OK(RunZeroElementConcat(TensorShape({0, kTwoToThe32}),
+                                    TensorShape({0, 0}), /*concat_dim=*/1));
+  EXPECT_EQ(TensorShape({0, kTwoToThe32}), GetOutput(0)->shape());
 }
 
 // For the benchmark, we set up two 2-dimensional tensors, each kDim1 x 'dim'
