@@ -893,6 +893,96 @@ class PoolingTest(test.TestCase, parameterized.TestCase):
             )
         )
 
+  @test_util.run_in_graph_and_eager_modes
+  @test_util.disable_xla("XLA doesn't support explicit padding")
+  def testMaxPoolPaddedRowIndexBeyondInt32(self):
+    # The padded row index h + pad_top exceeds INT32_MAX for h >= 6. When it
+    # was computed in 32 bits it wrapped to a negative value, and those input
+    # rows were dropped from the max.
+    x = constant_op.constant(
+        np.arange(10, dtype=np.float32).reshape([1, 10, 1, 1])
+    )
+    with ops.device("/cpu:0"):
+      y = nn_ops.max_pool(
+          x,
+          ksize=[1, 2**31 - 1, 1, 1],
+          strides=[1, 2, 1, 1],
+          padding=[[0, 0], [2**31 - 6, 0], [0, 0], [0, 0]],
+      )
+      self.assertAllEqual(self.evaluate(y).flatten(), [4.0, 6.0, 8.0])
+
+  @test_util.run_in_graph_and_eager_modes
+  @test_util.disable_xla("Checks the error from the CPU MaxPoolingOp kernel")
+  def testDepthwiseMaxPoolEmptyInputDepthOutOfInt32Range(self):
+    # A depth of 2**31 used to be truncated to a negative int, which aborted
+    # the process when the output shape was built.
+    with ops.device("/cpu:0"):
+      x = array_ops.zeros([0, 1, 1, 2**31], dtypes.float32)
+      with self.assertRaisesRegex(
+          (errors_impl.InvalidArgumentError, ValueError),
+          "Pooling input shape .* out of range for an int32",
+      ):
+        self.evaluate(
+            nn_ops.max_pool(
+                x, ksize=[1, 1, 1, 2], strides=[1, 1, 1, 2], padding="VALID"
+            )
+        )
+
+  @test_util.run_in_graph_and_eager_modes
+  @test_util.disable_xla("Checks the error from the CPU MaxPoolingV2Op kernel")
+  def testMaxPoolV2EmptyInputVectCDepthOutOfInt32Range(self):
+    # With NCHW_VECT_C the depth is the channel dimension times 4. A channel
+    # dimension of 2**29 fits in an int32, but the unpacked depth does not.
+    # With 2**29 - 1 channels the unpacked depth still fits.
+    def MaxPoolVectC(x):
+      return gen_nn_ops.max_pool_v2(
+          x,
+          ksize=[1, 1, 1, 1],
+          strides=[1, 1, 1, 1],
+          padding="VALID",
+          data_format="NCHW_VECT_C",
+      )
+
+    with ops.device("/cpu:0"):
+      x = array_ops.zeros([0, 2**29, 1, 1, 4], dtypes.float32)
+      with self.assertRaisesRegex(
+          (errors_impl.InvalidArgumentError, ValueError),
+          "Pooling input shape .* out of range for an int32",
+      ):
+        self.evaluate(MaxPoolVectC(x))
+
+      shape = [0, 2**29 - 1, 1, 1, 4]
+      y = self.evaluate(MaxPoolVectC(array_ops.zeros(shape, dtypes.float32)))
+      self.assertEqual(list(y.shape), shape)
+
+  @test_util.run_in_graph_and_eager_modes
+  @test_util.disable_xla("Checks the error from the CPU MaxPoolingV2Op kernel")
+  def testMaxPoolV2EmptyInputDimensionInt32Bounds(self):
+    # Each of the N, H, W and C dimensions must fit in an int32. The inputs
+    # are empty, so only the dimension checks in the kernel are exercised.
+    def MaxPoolV2(x):
+      return gen_nn_ops.max_pool_v2(
+          x, ksize=[1, 1, 1, 1], strides=[1, 1, 1, 1], padding="SAME"
+      )
+
+    with ops.device("/cpu:0"):
+      for dim in range(4):
+        with self.subTest(dim=dim):
+          # The largest valid size is accepted and pooled to the same shape.
+          shape = [1, 1, 1, 1]
+          shape[dim] = 2**31 - 1
+          shape[(dim + 1) % 4] = 0
+          y = self.evaluate(MaxPoolV2(array_ops.zeros(shape, dtypes.float32)))
+          self.assertEqual(list(y.shape), shape)
+
+          # One more than that is rejected.
+          shape[dim] = 2**31
+          with self.assertRaisesRegex(
+              (errors_impl.InvalidArgumentError, ValueError),
+              "Pooling input shape .* out of range for an int32",
+          ):
+            self.evaluate(MaxPoolV2(array_ops.zeros(shape, dtypes.float32)))
+
   # Tests for DepthwiseMaxPooling on CPU only.
   @parameterized.parameters(
       GetTestConfigsDicts(
