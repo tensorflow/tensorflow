@@ -321,7 +321,7 @@ TEST_F(WeightCacheBuilderTest, RetainAndReleaseStagingBufferAcrossSteps) {
           .IsInvalid());
   ASSERT_TRUE(builder.StopBuildStep(/*release_staging_buffer=*/false));
   EXPECT_FALSE(builder.IsBuilding());
-  uint8_t* const retained_data = builder.data();
+  const uint8_t* const retained_data = builder.data();
   const size_t retained_capacity = builder.capacity();
   ASSERT_NE(retained_data, nullptr);
   EXPECT_GE(retained_capacity, 4096);
@@ -367,6 +367,70 @@ TEST_F(WeightCacheBuilderTest, RetainAndReleaseStagingBufferAcrossSteps) {
   ASSERT_NE(packed_weights->buffers(), nullptr);
   EXPECT_EQ(packed_weights->buffers()->size(), 2);
 }
+
+TEST_F(WeightCacheBuilderTest, ReserveOverflowReleasesBufferAndReturnsNull) {
+  WeightCacheBuilder builder;
+  ASSERT_NE(builder.Reserve(4096), nullptr);
+  EXPECT_GE(builder.capacity(), 4096);
+
+  EXPECT_EQ(builder.Reserve(SIZE_MAX), nullptr);
+  EXPECT_EQ(builder.capacity(), 0);
+  EXPECT_EQ(builder.data(), nullptr);
+}
+
+TEST_F(WeightCacheBuilderTest, MoveAssignmentReleasesDestinationBuffer) {
+  WeightCacheBuilder dst;
+  const void* const old_dst = dst.Reserve(4096);
+  ASSERT_NE(old_dst, nullptr);
+#if defined(XNNPACK_TEST_HAS_VMA_NAME)
+  ASSERT_FALSE(GetMapsLine(old_dst).empty());
+#endif
+
+  WeightCacheBuilder src;
+  ASSERT_NE(src.Reserve(8192), nullptr);
+  const uint8_t* const src_data = src.data();
+  const size_t src_capacity = src.capacity();
+
+  dst = std::move(src);
+  EXPECT_EQ(dst.data(), src_data);
+  EXPECT_EQ(dst.capacity(), src_capacity);
+#if defined(XNNPACK_TEST_HAS_VMA_NAME)
+  // The old mapping must be gone before the source is destroyed.
+  EXPECT_TRUE(GetMapsLine(old_dst).empty());
+#endif
+}
+
+#if defined(XNNPACK_TEST_HAS_VMA_NAME)
+TEST_F(WeightCacheBuilderTest, StagingBufferUsesAnonymousMappingAndUnmaps) {
+  constexpr size_t kTwoMiB = 2 * 1024 * 1024;
+  WeightCacheBuilder builder;
+  void* const buf = builder.Reserve(kTwoMiB);
+  ASSERT_NE(buf, nullptr);
+  EXPECT_EQ(reinterpret_cast<uintptr_t>(buf) % 128, 0);
+
+  const std::string initial_line = GetMapsLine(buf);
+  ASSERT_FALSE(initial_line.empty());
+  EXPECT_THAT(initial_line, Not(HasSubstr("[heap]")));
+  if (AnonVmaNamingSupported()) {
+    EXPECT_THAT(initial_line, EndsWith("[anon:xnnpack-weights-cache]"));
+  }
+
+  const size_t requested = builder.capacity() + 1;
+  void* const larger = builder.Reserve(requested);
+  ASSERT_NE(larger, nullptr);
+  ASSERT_GE(builder.capacity(), requested);
+  const uintptr_t buf_addr = reinterpret_cast<uintptr_t>(buf);
+  const uintptr_t larger_addr = reinterpret_cast<uintptr_t>(larger);
+  if (buf_addr < larger_addr || buf_addr >= larger_addr + builder.capacity()) {
+    EXPECT_TRUE(GetMapsLine(buf).empty());
+  }
+
+  builder.ReleaseStagingBuffer();
+  EXPECT_EQ(builder.data(), nullptr);
+  EXPECT_EQ(builder.capacity(), 0);
+  EXPECT_TRUE(GetMapsLine(larger).empty());
+}
+#endif
 
 TEST_F(WeightCacheBuilderTest, FailedAppendDoesNotCorruptSchema) {
   const std::string cache_path = testing::TempDir() + "/cache";

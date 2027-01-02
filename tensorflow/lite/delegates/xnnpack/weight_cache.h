@@ -222,10 +222,10 @@ class WeightCacheBuilder {
   //
   // WARNING: this exposes class implementation details for testing purposes and
   // may be removed at any time.
-  uint8_t* data() const { return data_.get(); }
+  const uint8_t* data() const { return data_.data(); }
 
  private:
-  std::unique_ptr<uint8_t[]> data_ = nullptr;
+  MMapHandle data_;
   cache::schema::BufferListT schema_;
   size_t capacity_ = 0;
   // Size of the data written between StartBuildStep and StopBuildStep.
