@@ -43,6 +43,13 @@ def std(*values):
   return np.std(values, dtype=np.float64)
 
 
+def as_floats(values):
+  """Converts the NumPy scalars in a nested list to Python floats."""
+  if isinstance(values, list):
+    return [as_floats(value) for value in values]
+  return float(values)
+
+
 @test_util.run_all_in_graph_and_eager_modes
 class RaggedReduceOpsTest(test_util.TensorFlowTestCase, parameterized.TestCase):
 
@@ -675,6 +682,72 @@ class RaggedReduceOpsTest(test_util.TensorFlowTestCase, parameterized.TestCase):
     rt_input = ragged_factory_ops.constant(rt_as_list)
     reduced = ragged_math_ops.reduce_std(rt_input, axis=1)
     self.assertEqualWithNan(self.evaluate(reduced), expected)
+
+  @parameterized.parameters(
+      dict(
+          rt_input=[[10000., 10001., 10002.], [5000., 5000.5], [300.25]],
+          axis=1,
+          expected=[variance(10000, 10001, 10002), variance(5000, 5000.5),
+                    variance(300.25)]),
+      dict(
+          rt_input=[[10000., 5000., 300.25], [10001., 5000.5], [10002.]],
+          axis=0,
+          expected=[variance(10000, 10001, 10002), variance(5000, 5000.5),
+                    variance(300.25)]),
+      dict(
+          rt_input=[[10000., 10001.], [10002.]],
+          axis=None,
+          expected=variance(10000, 10001, 10002)),
+      dict(
+          rt_input=[[[20000., 20001.], [20002.]],
+                    [[30000.5, 30001.], [30000., 30003., 30004.]]],
+          axis=2,
+          expected=[[variance(20000, 20001), variance(20002)],
+                    [variance(30000.5, 30001),
+                     variance(30000, 30003, 30004)]]),
+      dict(
+          rt_input=[[[20000., 20001.], [20002.]],
+                    [[30000.5, 30001.], [30000., 30003., 30004.]]],
+          axis=1,
+          expected=[[variance(20000, 20002), variance(20001)],
+                    [variance(30000.5, 30000), variance(30001, 30003),
+                     variance(30004)]]),
+      dict(
+          rt_input=[[[20000., 20001.], [20002.]],
+                    [[30000.5, 30001.], [30000., 30003., 30004.]]],
+          axis=[1, 2],
+          expected=[variance(20000, 20001, 20002),
+                    variance(30000.5, 30001, 30000, 30003, 30004)]),
+      dict(
+          rt_input=[[[20000., 20001.], [30000.]],
+                    [[20002., 20001.5], [30000.5, 30003.]]],
+          axis=0,
+          expected=[[variance(20000, 20002), variance(20001, 20001.5)],
+                    [variance(30000, 30000.5), variance(30003)]]),
+  )
+  def testVarianceAndStdOfValuesFarFromZero(self, rt_input, axis, expected):
+    # The squares of these values need more digits than float32 has to tell
+    # them apart, so the mean of the squares minus the squared mean is 0 or
+    # far from the variance.
+    rt_input = ragged_factory_ops.constant(rt_input, dtype=dtypes.float32)
+    # assertAllClose expects Python floats when it compares ragged values.
+    expected = as_floats(expected)
+    reduced_variance = ragged_math_ops.reduce_variance(rt_input, axis)
+    self.assertAllClose(reduced_variance, expected, rtol=1e-4)
+    reduced_std = ragged_math_ops.reduce_std(rt_input, axis)
+    self.assertAllClose(reduced_std * reduced_std, expected, rtol=1e-4)
+
+  def testVarianceAndStdFloat16(self):
+    # The squares of these values overflow float16.
+    rt_input = ragged_factory_ops.constant(
+        [[300., 100., 200.], [150., 250.]], dtype=dtypes.float16)
+    reduced_variance = ragged_math_ops.reduce_variance(rt_input, axis=1)
+    self.assertAllClose(
+        reduced_variance, [variance(300, 100, 200), variance(150, 250)],
+        rtol=1e-3)
+    reduced_std = ragged_math_ops.reduce_std(rt_input, axis=1)
+    self.assertAllClose(
+        reduced_std, [std(300, 100, 200), std(150, 250)], rtol=1e-3)
 
   def testMeanWithTensorInputs(self):
     tensor = [[1.0, 2.0, 3.0], [10.0, 20.0, 30.0]]
