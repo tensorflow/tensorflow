@@ -106,7 +106,7 @@ class ConcatBaseOp : public OpKernel {
     const int input_dims = first_input.dims();
     const TensorShape& input_shape = first_input.shape();
 
-    int32_t axis = concat_dim < 0 ? concat_dim + input_dims : concat_dim;
+    const int64_t axis = concat_dim < 0 ? concat_dim + input_dims : concat_dim;
     // concat_dim==0 allows concatenating a list of scalars into a vector.
     OP_REQUIRES(c, (0 <= axis && axis < input_dims) || concat_dim == 0,
                 absl::InvalidArgumentError(absl::StrCat(
