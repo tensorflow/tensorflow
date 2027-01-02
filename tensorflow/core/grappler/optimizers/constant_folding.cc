@@ -23,6 +23,7 @@ limitations under the License.
 #include <limits>
 #include <utility>
 
+#include "absl/container/inlined_vector.h"
 #include "absl/status/status.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
@@ -114,7 +115,9 @@ bool MaybeRemoveControlInput(const std::string& old_input, NodeDef* node,
   bool update_node_map = true;
   const std::string old_input_ctrl_dep =
       AsControlDependency(NodeName(old_input));
-  for (int i = 0; i < node->input_size(); ++i) {
+  // Scan backward so that the input swapped into slot i by a removal has
+  // already been checked. This removes every copy of a repeated control input.
+  for (int i = node->input_size() - 1; i >= 0; --i) {
     const std::string& input = node->input(i);
     if (old_input_ctrl_dep == input) {
       if (IsControlInput(input)) {
@@ -2199,35 +2202,52 @@ void ConstantFolding::RemoveSplitOrSplitV(const GraphProperties& properties,
 absl::Status ConstantFolding::RemoveShuffleOrTranspose(
     const GraphProperties& properties, bool use_shape_info,
     GraphDef* optimized_graph, NodeDef* node) {
-  if (!use_shape_info || !(IsShuffle(*node) || IsTranspose(*node)))
+  // NumNonControlInputs counts only the leading regular inputs, so this also
+  // rejects a control input in place of the input or the permutation.
+  if (!use_shape_info || !(IsShuffle(*node) || IsTranspose(*node)) ||
+      NumNonControlInputs(*node) < 2) {
     return absl::OkStatus();
+  }
+  const auto& input_props = properties.GetInputProperties(node->name());
+  if (input_props.empty() || input_props[0].shape().unknown_rank()) {
+    return absl::OkStatus();
+  }
   Tensor permutation_tensor;
-  if (GetTensorFromConstNode(node->input(1), &permutation_tensor) &&
-      properties.HasInputProperties(node->name())) {
-    const auto& shape = properties.GetInputProperties(node->name())[0].shape();
-    std::vector<int> permutation;
-    for (int j = 0; j < permutation_tensor.NumElements(); ++j) {
-      if (permutation_tensor.dtype() == DT_INT64) {
-        permutation.push_back(permutation_tensor.vec<int64_t>()(j));
-      } else {
-        permutation.push_back(permutation_tensor.vec<int>()(j));
-      }
+  if (GetTensorFromConstNode(node->input(1), &permutation_tensor)) {
+    if (permutation_tensor.dims() != 1 ||
+        (permutation_tensor.dtype() != DT_INT32 &&
+         permutation_tensor.dtype() != DT_INT64)) {
+      return absl::OkStatus();
     }
-    int permutation_size = permutation.size();
-    if (permutation_size != shape.dim_size()) {
+    const auto& shape = input_props[0].shape();
+    const int rank = shape.dim_size();
+    if (permutation_tensor.NumElements() != rank) {
       // Number of elements in perm should be same as dim_size. Skip if not.
       return absl::OkStatus();
     }
-    // The node is replaceable iff
+    // The node is replaceable iff perm is a valid permutation and
     // dim_size == 0 || all dims have size 1 ||
     // all dims with > 1 size are not permuted.
-    bool replaceable = true;
-    for (int j = 0; replaceable && j < shape.dim_size(); ++j) {
-      replaceable &= shape.dim(j).size() == 1 || j == permutation[j];
+    const bool is_int64 = permutation_tensor.dtype() == DT_INT64;
+    const int64_t* perm_i64 =
+        is_int64 ? permutation_tensor.vec<int64_t>().data() : nullptr;
+    const int32_t* perm_i32 =
+        is_int64 ? nullptr : permutation_tensor.vec<int32_t>().data();
+    absl::InlinedVector<bool, 8> seen(rank, false);
+    for (int j = 0; j < rank; ++j) {
+      int64_t axis = is_int64 ? perm_i64[j] : perm_i32[j];
+      if (axis < 0) {
+        axis += rank;
+      }
+      if (axis < 0 || axis >= rank || seen[axis]) {
+        return absl::OkStatus();
+      }
+      seen[axis] = true;
+      if (shape.dim(j).size() != 1 && axis != j) {
+        return absl::OkStatus();
+      }
     }
-    if (replaceable) {
-      ReplaceOperationWithIdentity(0, properties, node, optimized_graph);
-    }
+    ReplaceOperationWithIdentity(0, properties, node, optimized_graph);
   }
   return absl::OkStatus();
 }
@@ -2564,7 +2584,11 @@ bool ConstantFolding::SimplifyPack(GraphDef* optimized_graph, NodeDef* node) {
 }
 
 bool ConstantFolding::SimplifyCase(GraphDef* optimized_graph, NodeDef* node) {
-  if (node->op() != "Case") return false;
+  // The branch index must be a regular input. HasRegularInputs checks that the
+  // first input exists and is not a control input, so this also rejects a
+  // control input in its place, which NodeMap::GetNode would otherwise resolve
+  // to its source node.
+  if (node->op() != "Case" || !HasRegularInputs(*node)) return false;
   const NodeDef* output_idx_node = node_map_->GetNode(node->input(0));
   if (output_idx_node == nullptr ||
       !CheckAttrExists(*output_idx_node, "value").ok()) {
@@ -2573,8 +2597,13 @@ bool ConstantFolding::SimplifyCase(GraphDef* optimized_graph, NodeDef* node) {
   Tensor output_idx_t;
   if (!output_idx_t.FromProto(output_idx_node->attr().at("value").tensor()))
     return false;
+  if (output_idx_t.dims() != 0 || output_idx_t.dtype() != DT_INT32) {
+    return false;
+  }
   int output_idx = output_idx_t.scalar<int>()();
-  const auto& func_list = node->attr().at("branches").list();
+  const auto branches_it = node->attr().find("branches");
+  if (branches_it == node->attr().end()) return false;
+  const auto& func_list = branches_it->second.list();
   if (output_idx < 0 || output_idx >= func_list.func_size()) return false;
   NodeDef call_node = *node;
   call_node.set_op("PartitionedCall");
@@ -3231,7 +3260,7 @@ bool ConstantFolding::PrepareConstantPushDown(
   }
 
   // Make sure that it is safe to change the value of the child node result.
-  if (ctx->op_child->input_size() < 2 ||
+  if (NumNonControlInputs(*ctx->op_child) < 2 ||
       nodes_to_preserve_.find(ctx->op_child->name()) !=
           nodes_to_preserve_.end() ||
       NumNonControlOutputs(*ctx->op_child, *node_map_) > 1) {
@@ -3256,6 +3285,9 @@ bool ConstantFolding::PrepareConstantPushDown(
   // Get leaf nodes.
   ctx->left_leaf = node_map_->GetNode(ctx->op_child->input(0));
   ctx->right_leaf = node_map_->GetNode(ctx->op_child->input(1));
+  if (ctx->left_leaf == nullptr || ctx->right_leaf == nullptr) {
+    return false;
+  }
   ctx->left_leaf_is_const = IsReallyConstant(*ctx->left_leaf);
   ctx->right_leaf_is_const = IsReallyConstant(*ctx->right_leaf);
 
@@ -3591,7 +3623,7 @@ bool ConstantFolding::MulConvPushDown(GraphDef* optimized_graph, NodeDef* node,
 
   // Make sure that it is safe to change the value of the convolution
   // output.
-  if (conv_node->input_size() < 2 ||
+  if (NumNonControlInputs(*conv_node) < 2 ||
       NumNonControlOutputs(*conv_node, *node_map_) > 1 ||
       nodes_to_preserve_.find(conv_node->name()) != nodes_to_preserve_.end()) {
     return false;
@@ -3600,6 +3632,9 @@ bool ConstantFolding::MulConvPushDown(GraphDef* optimized_graph, NodeDef* node,
   // Identify the nodes to swap.
   NodeDef* conv_left_child = node_map_->GetNode(conv_node->input(0));
   NodeDef* conv_right_child = node_map_->GetNode(conv_node->input(1));
+  if (conv_left_child == nullptr || conv_right_child == nullptr) {
+    return false;
+  }
   const bool conv_left_is_constant = IsReallyConstant(*conv_left_child);
   const bool conv_right_is_constant = IsReallyConstant(*conv_right_child);
   if (!conv_left_is_constant && !conv_right_is_constant) {
@@ -3629,6 +3664,15 @@ bool ConstantFolding::MulConvPushDown(GraphDef* optimized_graph, NodeDef* node,
 
   NodeDef* const_node =
       left_child_is_constant ? mul_left_child : mul_right_child;
+  // The convolution is renamed below, so any other node that reads it would be
+  // left with an input that names no node. The fanout check above leaves only
+  // control dependencies, and a control dependency from the convolution to the
+  // constant is moved below, so give up if there is any other consumer.
+  for (const NodeDef* conv_output : node_map_->GetOutputs(conv_node->name())) {
+    if (conv_output != node && conv_output != const_node) {
+      return false;
+    }
+  }
   const auto& const_props = properties.GetOutputProperties(const_node->name());
   if (const_props.empty()) {
     return false;
@@ -3654,6 +3698,9 @@ bool ConstantFolding::MulConvPushDown(GraphDef* optimized_graph, NodeDef* node,
     MaybeAddControlInput(conv_const_input, const_node, optimized_graph,
                          node_map_.get());
   }
+
+  MaybeRemoveControlInput(conv_node->name(), node, optimized_graph,
+                          node_map_.get());
 
   conv_node->set_name(node->name());
   node->set_name(mul_new_name);
