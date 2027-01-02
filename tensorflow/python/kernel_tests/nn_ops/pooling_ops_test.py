@@ -834,6 +834,38 @@ class PoolingTest(test.TestCase, parameterized.TestCase):
             nn_ops.max_pool(t, ksize=[1, 1, 2, 1], strides=1, padding="VALID"))
 
   @test_util.run_in_graph_and_eager_modes
+  def testMaxPoolGradNonPositiveKsize(self):
+    # Non-positive ksize must be rejected before window arithmetic. Otherwise
+    # the CPU kernel writes through an argmax index of -1.
+    orig_input = array_ops.zeros([2, 4, 5, 3])
+    orig_output = array_ops.zeros([2, 7, 4, 3])
+    grad = array_ops.zeros([2, 7, 4, 3])
+    grad_of_grad = array_ops.zeros([2, 4, 5, 3])
+    ksize = [1, -2, 2, 1]
+    strides = [1, 1, 1, 1]
+    msg = "Sliding window ksize must be positive"
+    with self.assertRaisesRegex(errors_impl.InvalidArgumentError, msg):
+      self.evaluate(
+          gen_nn_ops.max_pool_grad(
+              orig_input, orig_output, grad, ksize=ksize, strides=strides,
+              padding="VALID", data_format="NHWC"))
+    with self.assertRaisesRegex(errors_impl.InvalidArgumentError, msg):
+      self.evaluate(
+          gen_nn_ops.max_pool_grad_v2(
+              orig_input, orig_output, grad, ksize=ksize, strides=strides,
+              padding="VALID", data_format="NHWC"))
+    with self.assertRaisesRegex(errors_impl.InvalidArgumentError, msg):
+      self.evaluate(
+          gen_nn_ops.max_pool_grad_grad(
+              orig_input, orig_output, grad_of_grad, ksize=ksize,
+              strides=strides, padding="VALID", data_format="NHWC"))
+    with self.assertRaisesRegex(errors_impl.InvalidArgumentError, msg):
+      self.evaluate(
+          gen_nn_ops.max_pool_grad_grad_v2(
+              orig_input, orig_output, grad_of_grad, ksize=ksize,
+              strides=strides, padding="VALID", data_format="NHWC"))
+
+  @test_util.run_in_graph_and_eager_modes
   def testMaxPoolWithArgmaxKsizeOverflow(self):
     with self.assertRaisesRegex(
         (ValueError, errors_impl.InvalidArgumentError),
