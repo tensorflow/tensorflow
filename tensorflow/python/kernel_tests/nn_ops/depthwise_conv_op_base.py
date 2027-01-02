@@ -1231,3 +1231,87 @@ class DepthwiseConv2DBase(test.TestCase):
             dilations=[rate, rate],
         )
         self.assertAllClose(expected, actual, rtol=1e-5, atol=1e-5)
+
+  def testDepthwiseConv2DOutputDepthTooLarge(self):
+    """An output depth above the int32 maximum is rejected.
+
+    The input depth is 2**16 + 1 and the depth multiplier is 2**16, so the
+    output depth is 2**32 + 2**16. Narrowed to int32, that value wraps to
+    2**16. On origin/master the op returns a tensor of shape [1, 2, 1, 65536]
+    instead of an error. The filter has no elements (its first dimension is 0),
+    so this test allocates only the 2**16 + 1 element input.
+    """
+    x = array_ops.zeros([1, 1, 1, 65537], dtype=dtypes.float16)
+    f = array_ops.zeros([0, 1, 65537, 65536], dtype=dtypes.float16)
+    with self.assertRaisesRegex(
+        errors.InvalidArgumentError, "Output depth too large"
+    ):
+      self.evaluate(
+          nn_ops.depthwise_conv2d_native(
+              input=x, filter=f, strides=[1, 1, 1, 1], padding="VALID"
+          )
+      )
+
+  def testDepthwiseConv2DOutputDepthAtInt32Max(self):
+    """An output depth of exactly 2**31 - 1 is still accepted.
+
+    Batch 0 makes the output empty, so nothing large is allocated.
+    """
+    x = array_ops.zeros([0, 1, 1, 1], dtype=dtypes.float32)
+    f = array_ops.zeros([0, 1, 1, 2147483647], dtype=dtypes.float32)
+    out = nn_ops.depthwise_conv2d_native(
+        input=x, filter=f, strides=[1, 1, 1, 1], padding="VALID"
+    )
+    self.assertEqual(out.shape.as_list(), [0, 2, 1, 2147483647])
+
+  def testDepthwiseConv2DZeroDepthMultiplierLargeInputDepth(self):
+    """A zero depth multiplier keeps an output depth of zero, as before.
+
+    The input depth is 65537. The product with the depth multiplier is 0, so the
+    output is empty and the op still succeeds.
+    """
+    x = array_ops.zeros([1, 1, 1, 65537], dtype=dtypes.float32)
+    f = array_ops.zeros([1, 1, 65537, 0], dtype=dtypes.float32)
+    out = nn_ops.depthwise_conv2d_native(
+        input=x, filter=f, strides=[1, 1, 1, 1], padding="VALID"
+    )
+    self.assertEqual(out.shape.as_list(), [1, 1, 1, 0])
+    self.assertEqual(self.evaluate(out).shape, (1, 1, 1, 0))
+
+  def testDepthwiseConv2DBatchTooLarge(self):
+    """A batch size above the int32 maximum is rejected.
+
+    The batch size is 2**32, which wraps to 0 when narrowed to int32. On
+    origin/master the op returns a tensor of shape [0, 0, 1, 1] instead of an
+    error. The input has no elements (its height is 0), so nothing large is
+    allocated.
+    """
+    x = array_ops.zeros([2**32, 0, 1, 1], dtype=dtypes.float32)
+    f = array_ops.zeros([1, 1, 1, 1], dtype=dtypes.float32)
+    with self.assertRaisesRegex(
+        errors.InvalidArgumentError, "Batch size too large"
+    ):
+      self.evaluate(
+          nn_ops.depthwise_conv2d_native(
+              input=x, filter=f, strides=[1, 1, 1, 1], padding="VALID"
+          )
+      )
+
+  def testDepthwiseConv2DOutputDepthWrapsToZero(self):
+    """An output depth that wraps to zero in int32 is rejected.
+
+    The input depth is 2 and the depth multiplier is 2**31, so the output depth
+    is 2**32. Narrowed to int32, that value wraps to 0. On origin/master the op
+    returns a tensor of shape [1, 2, 1, 0] instead of an error. The filter has
+    no elements (its first dimension is 0), so nothing large is allocated.
+    """
+    x = array_ops.zeros([1, 1, 1, 2], dtype=dtypes.float32)
+    f = array_ops.zeros([0, 1, 2, 2147483648], dtype=dtypes.float32)
+    with self.assertRaisesRegex(
+        errors.InvalidArgumentError, "Output depth too large"
+    ):
+      self.evaluate(
+          nn_ops.depthwise_conv2d_native(
+              input=x, filter=f, strides=[1, 1, 1, 1], padding="VALID"
+          )
+      )
