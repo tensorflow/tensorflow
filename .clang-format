@@ -1,4 +1,83 @@
+
+# ==========================================
+# TensorFlow - C/C++ Code Formatting Rules
+# ==========================================
+
 # Run manually to reformat a file:
 # clang-format -i --style=file <file>
+
+# Use Google's coding style as the foundation.
 BasedOnStyle: Google
+
+# ==========================================
+# Pointer and Reference Alignment
+# ==========================================
+
+# Do not automatically derive pointer alignment.
 DerivePointerAlignment: false
+
+# Keep pointers and references next to the variable name.
+PointerAlignment: Left
+
+# ==========================================
+# Indentation and Spacing
+# ==========================================
+
+# Use 2 spaces for indentation.
+IndentWidth: 2
+
+# Do not use tab characters for indentation.
+UseTab: Never
+
+# Keep continuation lines properly indented.
+ContinuationIndentWidth: 4
+
+# Add spaces before control statement parentheses.
+SpaceBeforeParens: ControlStatements
+
+# ==========================================
+# Line Length and Wrapping
+# ==========================================
+
+# Set a reasonable maximum line length.
+ColumnLimit: 100
+
+# Break long function declarations when necessary.
+AlwaysBreakAfterReturnType: None
+
+# ==========================================
+# Braces and Functions
+# ==========================================
+
+# Keep braces consistent with Google's style.
+BreakBeforeBraces: Attach
+
+# Allow short functions to remain on one line.
+AllowShortFunctionsOnASingleLine: Empty
+
+# Keep empty blocks compact.
+AllowShortBlocksOnASingleLine: Empty
+
+# ==========================================
+# Include Management
+# ==========================================
+
+# Preserve the original include order.
+SortIncludes: CaseSensitive
+
+# ==========================================
+# General Formatting
+# ==========================================
+
+# Do not remove parentheses around expressions.
+RemoveParentheses: Leave
+
+# Keep consecutive assignments together.
+AlignConsecutiveAssignments: None
+
+# Format comments consistently.
+ReflowComments: true
+
+# Format string literals consistently.
+BreakStringLiterals: true
+
