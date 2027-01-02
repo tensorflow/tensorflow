@@ -54,6 +54,7 @@ cc_library(
             "source/common/**/*.cpp",
             "source/stubdata/**/*.cpp",
         ],
+        allow_empty = True,
     ),
     hdrs = glob([
         "source/common/*.h",

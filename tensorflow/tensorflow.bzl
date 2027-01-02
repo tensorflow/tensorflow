@@ -2094,24 +2094,28 @@ def tf_kernel_library(
     # See https://github.com/tensorflow/tensorflow/issues/10521
     copts = copts + if_override_eigen_strong_inline(["/DEIGEN_STRONG_INLINE=inline"])
     if prefix:
-        if native.glob([prefix + "*.cu.cc"], exclude = ["*test*"]):
+        if native.glob([prefix + "*.cu.cc"], exclude = ["*test*"], allow_empty = True):
             if not gpu_srcs:
                 gpu_srcs = []
             gpu_srcs = gpu_srcs + native.glob(
                 [prefix + "*.cu.cc", prefix + "*.h"],
                 exclude = [prefix + "*test*"],
+                allow_empty = True,
             )
         srcs = srcs + native.glob(
             [prefix + "*.cc"],
             exclude = [prefix + "*test*", prefix + "*.cu.cc"],
+            allow_empty = True,
         )
         hdrs = hdrs + native.glob(
             [prefix + "*.h"],
             exclude = [prefix + "*test*", prefix + "*.cu.h", prefix + "*impl.h"],
+            allow_empty = True,
         )
         textual_hdrs = native.glob(
             [prefix + "*impl.h"],
             exclude = [prefix + "*test*", prefix + "*.cu.h"],
+            allow_empty = True,
         )
     cuda_deps = [clean_dep("//tensorflow/core:gpu_lib")]
     if gpu_srcs:
@@ -2188,10 +2192,12 @@ def tf_mkl_kernel_library(
         srcs = srcs + native.glob(
             [prefix + "*.cc"],
             exclude = [prefix + "*test*"],
+            allow_empty = True,
         )
         hdrs = hdrs + native.glob(
             [prefix + "*.h"],
             exclude = [prefix + "*test*"],
+            allow_empty = True,
         )
 
     # -fno-exceptions in nocopts breaks compilation if header modules are enabled.

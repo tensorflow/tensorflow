@@ -46,10 +46,13 @@ android_binary(
 
 tflite_jni_binary(
     name = "libtensorflowlite_benchmark_firebase.so",
-    srcs = glob([
-        "jni/**/*.cc",
-        "jni/**/*.h",
-    ]),
+    srcs = glob(
+        [
+            "jni/**/*.cc",
+            "jni/**/*.h",
+        ],
+        allow_empty = True,
+    ),
     deps = [
         "//tensorflow/lite/java/jni",
         "//tensorflow/lite/tools/benchmark:benchmark_tflite_model_lib",

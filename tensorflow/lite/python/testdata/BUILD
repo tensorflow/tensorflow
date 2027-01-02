@@ -31,10 +31,13 @@ package(
     licenses = ["notice"],
 )
 
-exports_files(glob([
-    "*.pb",
-    "*.pbtxt",
-]))
+exports_files(glob(
+    [
+        "*.pb",
+        "*.pbtxt",
+    ],
+    allow_empty = True,
+))
 
 tf_to_tflite(
     name = "permute_float",

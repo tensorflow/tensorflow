@@ -465,6 +465,7 @@ filegroup(
         [
             "**/*.h",
         ],
+        allow_empty = True,
         exclude = [
             "**/*testutil*",
             "**/*testlib*",

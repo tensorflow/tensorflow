@@ -33,6 +33,7 @@ cc_library(
             "src/dsp/*.c",
             "src/dsp/*.h",
         ],
+        allow_empty = True,
     ),
     hdrs = [
         "src/webp/decode.h",

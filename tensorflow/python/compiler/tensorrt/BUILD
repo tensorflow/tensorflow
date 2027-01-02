@@ -31,9 +31,12 @@ package(
     licenses = ["notice"],
 )
 
-exports_files(glob([
-    "test/testdata/*",
-]))
+exports_files(glob(
+    [
+        "test/testdata/*",
+    ],
+    allow_empty = True,
+))
 
 py_library(
     name = "init_py",

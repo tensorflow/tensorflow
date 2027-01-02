@@ -131,6 +131,7 @@ def glob_lit_tests(
     tests = native.glob(
         ["*." + ext for ext in test_file_exts],
         exclude = exclude,
+        allow_empty = True,
     )
 
     # Run tests individually such that errors can be attributed to a specific
