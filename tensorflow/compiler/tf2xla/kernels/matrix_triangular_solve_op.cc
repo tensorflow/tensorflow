@@ -46,6 +46,14 @@ class MatrixTriangularSolveOp : public XlaOpKernel {
     const TensorShape lhs_shape = ctx->InputShape(0);
     const TensorShape rhs_shape = ctx->InputShape(1);
 
+    // MatMulBCast assumes that both shapes have at least two dimensions.
+    OP_REQUIRES(ctx, lhs_shape.dims() >= 2,
+                absl::InvalidArgumentError(absl::StrCat(
+                    "In[0] ndims must be >= 2: ", lhs_shape.dims())));
+    OP_REQUIRES(ctx, rhs_shape.dims() >= 2,
+                absl::InvalidArgumentError(absl::StrCat(
+                    "In[1] ndims must be >= 2: ", rhs_shape.dims())));
+
     // By TensorFlow conventions the inputs may not have the same
     // shapes, in which case they will be automatically broadcast if
     // possible before mapping. Use the standard TensorFlow helper to
