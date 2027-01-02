@@ -106,6 +106,9 @@ static void BM_UnsortedSegmentReduction(::testing::benchmark::State& state,
 
 BM_UnsortedReduce_Arg(4096, 1024, 1);
 BM_UnsortedReduce_Arg(4096, 1024, 128);
+BM_UnsortedReduce_Arg(1048576, 1, 1024);
+BM_UnsortedReduce_Arg(1048576, 16, 1024);
+BM_UnsortedReduce_Arg(1048576, 64, 1024);
 
 template <typename Index>
 static void BM_SegmentReduction(::testing::benchmark::State& state,

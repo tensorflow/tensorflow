@@ -23,6 +23,7 @@ limitations under the License.
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <numeric>
 #include <type_traits>
 #include <vector>
 
@@ -371,79 +372,112 @@ struct UnsortedSegmentFunctor<CPUDevice, T, Index, InitialValueF, ReductionF> {
     T* out_ptr = output.data();
     ReductionF reduction;
 
-    const bool is_inner_dim_1d = inner_dim == 1;
+    auto out_of_range_error = [&segment_ids_shape, num_segments](int64_t i,
+                                                                 Index j) {
+      return absl::InvalidArgumentError(
+          absl::StrCat("segment_ids", SliceDebugString(segment_ids_shape, i),
+                       " = ", j, " is out of range [0, ", num_segments, ")"));
+    };
 
-    // `num_real_segment` counts the rows actually reduced from input,
-    // the rows with negative segment index will be excluded.
-    // It will be used for cost model.
-    int64_t num_real_segment = N;
-    // `num_reductions` counts the rows actually reduced in output,
-    // the rows only filled with InitialValueF() will be excluded.
-    int64_t num_reductions = 0;
-    // `row_counter` records how many input rows will be reduced in each
-    // output row, the row only fills with InitialValueF() will keep 0.
-    // Length of non-zero elements is `num_reductions`.
-    std::vector<Index> row_counter(num_segments, 0);
-
-    for (int64_t i = 0; i < N; ++i) {
-      Index j = internal::SubtleMustCopy(segment_ids(i));
-      if (j < 0) {
-        --num_real_segment;
-        continue;
+    if (inner_dim == 1) {
+      for (int64_t i = 0; i < N; ++i) {
+        const Index j = internal::SubtleMustCopy(segment_ids(i));
+        // Rows with a negative segment index are dropped.
+        if (j < 0) continue;
+        OP_REQUIRES(ctx, FastBoundsCheck(j, num_segments),
+                    out_of_range_error(i, j));
+        reduction(data_ptr[i], out_ptr[j]);
       }
-      OP_REQUIRES(ctx, FastBoundsCheck(j, num_segments),
-                  errors::InvalidArgument(
-                      "segment_ids", SliceDebugString(segment_ids_shape, i),
-                      " = ", j, " is out of range [0, ", num_segments, ")"));
-      if (row_counter[j] == 0) num_reductions++;
-      row_counter[j]++;
+      return;
     }
 
-    // Nothing to reduce. All output values equal to `InitialValueF()`.
-    if (num_reductions == 0) return;
-
-    // Parallelize by `num_segments`. It's simple, efficient and safe
-    // (no data dependency):
-    //
-    //   input   segment_ids                 num_segments  operation
-    //   | a0 |  | 0 |            worker 1:  |0|           f(a0, a1)
-    //   | b0 |  | 1 |            worker 2:  |1|           f(b0, b1)
-    // N | c0 |  | 2 |       -->  worker 3:  |2|           f(c0)
-    //   | b1 |  | 1 |
-    //   | a1 |  | 0 |
-    //
-    // TODO(intel-tf): Balance workload in `row_counter` to make parallelism
-    //                 more efficient.
-    auto reductionWorker = [&](int64_t begin, int64_t end) -> void {
-      for (int64_t i = 0; i < N; i++) {
-        Index j = internal::SubtleMustCopy(segment_ids(i));
-        // If `j` is in work scope of this worker, do the reduction.
-        if (j >= begin && j < end) {
-          reduction(data.template chip<0>(i), output.template chip<0>(j));
-        }
+    // Splitting the work between threads means grouping the rows by segment
+    // first. Measured in bytes reduced in the same time, grouping costs about
+    // 48 bytes per row and per segment, and visiting the rows out of order
+    // another 480 per row, which the threads share. So `t` threads are faster
+    // than one when
+    //   48 * (N + num_segments) + N * (480 + row_cost) / t < N * row_cost.
+    // Small inputs are not worth waking up threads for.
+    constexpr int64_t kMinParallelCost = 1 << 22;
+    // Arithmetic on half and bfloat16 converts to float and back, and takes
+    // about 8 times as long as on float.
+    constexpr int64_t kElementCost =
+        std::is_same_v<T, Eigen::half> || std::is_same_v<T, bfloat16>
+            ? 8 * sizeof(float)
+            : sizeof(T);
+    const int64_t row_cost = inner_dim * kElementCost;
+    const int64_t num_threads =
+        std::min<int64_t>(cpu_device.numThreads(), num_segments);
+    if (N * row_cost < kMinParallelCost ||
+        N * (row_cost * (num_threads - 1) - 480) <
+            48 * num_threads * (N + num_segments)) {
+      for (int64_t i = 0; i < N; ++i) {
+        const Index j = internal::SubtleMustCopy(segment_ids(i));
+        if (j < 0) continue;
+        OP_REQUIRES(ctx, FastBoundsCheck(j, num_segments),
+                    out_of_range_error(i, j));
+        reduction(data.template chip<0>(i), output.template chip<0>(j));
       }
-    };
-    auto reductionWorker1D = [&](int64_t begin, int64_t end) -> void {
-      for (int64_t i = 0; i < N; i++) {
-        Index j = internal::SubtleMustCopy(segment_ids(i));
-        // If `j` is in work scope of this worker, do the reduction.
-        if (j >= begin && j < end) {
-          reduction(data_ptr[i], out_ptr[j]);
+      return;
+    }
+
+    // Group the rows by segment, so that each worker only visits the rows of
+    // its own segments (no data dependency). The rows of segment `j` are
+    // `rows[row_starts[j]]` to `rows[row_starts[j + 1] - 1]`, in input order:
+    //
+    //   input   segment_ids        rows           num_segments  operation
+    //   | a0 |  | 0 |              | 0 | a0       |0|           f(a0, a1)
+    //   | b0 |  | 1 |              | 4 | a1
+    // N | c0 |  | 2 |       -->    | 1 | b0  -->  |1|           f(b0, b1)
+    //   | b1 |  | 1 |              | 3 | b1
+    //   | a1 |  | 0 |              | 2 | c0       |2|           f(c0)
+    //
+    // `segments` keeps a copy of the validated ids, because the input buffer
+    // may be modified concurrently.
+    Tensor segments_t;
+    OP_REQUIRES_OK(ctx, ctx->allocate_temp(DataTypeToEnum<Index>::value,
+                                           TensorShape({N}), &segments_t));
+    Index* segments = segments_t.flat<Index>().data();
+    std::vector<int64_t> row_starts(num_segments + 1, 0);
+    for (int64_t i = 0; i < N; ++i) {
+      const Index j = internal::SubtleMustCopy(segment_ids(i));
+      segments[i] = j;
+      if (j < 0) continue;
+      OP_REQUIRES(ctx, FastBoundsCheck(j, num_segments),
+                  out_of_range_error(i, j));
+      ++row_starts[j];
+    }
+    // First set each entry to the end of its segment. Filling `rows` backwards
+    // then moves it to the start, and keeps the rows in input order.
+    std::partial_sum(row_starts.begin(), row_starts.end(), row_starts.begin());
+    const int64_t num_rows = row_starts[num_segments];
+    // Nothing to reduce. All output values equal to `InitialValueF()`.
+    if (num_rows == 0) return;
+    Tensor rows_t;
+    OP_REQUIRES_OK(
+        ctx, ctx->allocate_temp(DT_INT64, TensorShape({num_rows}), &rows_t));
+    int64_t* rows = rows_t.flat<int64_t>().data();
+    for (int64_t i = N - 1; i >= 0; --i) {
+      if (segments[i] >= 0) rows[--row_starts[segments[i]]] = i;
+    }
+
+    // TODO(intel-tf): Balance workload in `row_starts` to make parallelism
+    //                 more efficient.
+    auto reduction_worker = [&](int64_t begin, int64_t end) -> void {
+      for (int64_t j = begin; j < end; ++j) {
+        for (int64_t k = row_starts[j]; k < row_starts[j + 1]; ++k) {
+          reduction(data.template chip<0>(rows[k]), output.template chip<0>(j));
         }
       }
     };
     // Reduction functors includes Sum, Max, Min, etc. Simply consider it
     // will cost 5 cycles per operation.
-    const int64_t kAverTaskSize = num_real_segment / num_segments;
-    const int64_t compute_cycles = 5 * inner_dim * kAverTaskSize;
-    const int64_t input_bytes = sizeof(T) * inner_dim * kAverTaskSize;
-    const int64_t output_bytes = sizeof(T) * inner_dim * kAverTaskSize;
-    const Eigen::TensorOpCost cost(input_bytes, output_bytes, compute_cycles);
-    if (is_inner_dim_1d) {
-      cpu_device.parallelFor(num_segments, cost, reductionWorker1D);
-    } else {
-      cpu_device.parallelFor(num_segments, cost, reductionWorker);
-    }
+    const double avg_size =
+        static_cast<double>(num_rows) / num_segments * inner_dim;
+    const Eigen::TensorOpCost cost(/*bytes_loaded=*/sizeof(T) * avg_size,
+                                   /*bytes_stored=*/sizeof(T) * avg_size,
+                                   /*compute_cycles=*/5 * avg_size);
+    cpu_device.parallelFor(num_segments, cost, reduction_worker);
   }
 };
 
@@ -539,8 +573,7 @@ class UnsortedSegmentReductionOp : public OpKernel {
     // Use kint32max for every index type. Although an int64 index could
     // represent 2^31, that value is not representable as a signed int32 and
     // would wrap if any downstream code performs 32-bit indexing; a uniform
-    // bound avoids that edge case. Nothing practical is lost, since the CPU
-    // functor already allocates std::vector<Index> row_counter(num_segments).
+    // bound avoids that edge case.
     const int64_t kMaxSegments =
         static_cast<int64_t>(std::numeric_limits<int32_t>::max());
     OP_REQUIRES(context, num_segments_val <= kMaxSegments,
