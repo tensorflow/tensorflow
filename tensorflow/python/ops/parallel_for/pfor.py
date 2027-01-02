@@ -2594,7 +2594,7 @@ def _convert_gather(pfor_input: _PforInput):
         param, dtype=pfor_input.get_attr("dtype")
     )
   indices, indices_stacked, _ = pfor_input.input(1)
-  batch_dims = pfor_input.get_attr("batch_dims")
+  batch_dims = 0 if op_type == "Gather" else pfor_input.get_attr("batch_dims")
 
   if op_type in ("Gather", "ResourceGather"):
     validate_indices = pfor_input.get_attr("validate_indices")

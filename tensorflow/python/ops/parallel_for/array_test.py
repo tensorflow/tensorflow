@@ -21,6 +21,7 @@ from tensorflow.python.framework import ops
 from tensorflow.python.framework import test_util
 from tensorflow.python.ops import array_ops
 from tensorflow.python.ops import array_ops_stack
+from tensorflow.python.ops import gen_array_ops
 from tensorflow.python.ops import math_ops
 from tensorflow.python.ops import nn
 from tensorflow.python.ops import random_ops
@@ -79,6 +80,28 @@ class ArrayTest(PForTestCase):
             array_ops.gather(y, [[0, 1, 2]] * 3, axis=2, batch_dims=-2))
 
       return outputs
+
+    self._test_loop_fn(loop_fn, 3)
+
+  def test_gather_raw_op(self):
+    x = random_ops.random_uniform([3, 3, 2])
+    indices = constant_op.constant([2, 0], dtype=dtypes.int32)
+    stacked_indices = constant_op.constant(
+        [[2, 0], [0, 1], [1, 2]], dtype=dtypes.int32
+    )
+
+    def loop_fn(i):
+      x_i = array_ops.gather(x, i)
+      idx_i = array_ops.gather(stacked_indices, i)
+      return [
+          gen_array_ops.gather(x_i, indices, validate_indices=True),
+          gen_array_ops.gather(x_i, indices, validate_indices=False),
+          gen_array_ops.gather(x, idx_i, validate_indices=True),
+          gen_array_ops.gather(x, idx_i, validate_indices=False),
+          gen_array_ops.gather(x, i, validate_indices=True),
+          gen_array_ops.gather(x_i, idx_i, validate_indices=True),
+          gen_array_ops.gather(x_i, idx_i, validate_indices=False),
+      ]
 
     self._test_loop_fn(loop_fn, 3)
 
